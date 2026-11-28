@@ -42,9 +42,10 @@ const { fields, wkm } = await openEnvelope({ doc, envelope: _e2ee, key: { wkm: "
 // result: { fields, source: "wk", wkm, scope, epoch, files }
 ```
 
-`openEnvelope` accepts only `scope-aes-gcm` unless told otherwise, and returns the mode that opened the envelope. A
-`scope-aes-gcm` envelope it opens was written, payload included, by a Scope Key holder: `wk` authenticates
-`SHA-256(iv ‖ ct ‖ kc)`, so someone holding only the DEK (a grantee, a `#k=` link) cannot swap the payload. An
+`openEnvelope` accepts only `scope-aes-gcm` unless told otherwise, and returns the mode that opened the envelope. The
+payload of a `scope-aes-gcm` envelope it opens, and everything the AAD binds, was written by a Scope Key holder: `wk`
+authenticates `SHA-256(iv ‖ ct ‖ kc)`, so someone holding only the DEK (a grantee, a `#k=` link) cannot swap the
+payload. `gid` and `fv` are not authenticated (routing hints). An
 `hpke-*` envelope (zero-access) does not authenticate its writer: anyone holding the scope's **public** key, the
 server included, can seal one. A table or flow that is zero-access opts in at open time:
 
@@ -54,7 +55,8 @@ const { fields } = await openEnvelope({ doc, envelope, key: resolver, expect: { 
 
 `openEnvelopeWithDek(doc, envelope, dek)` decrypts with a DEK obtained elsewhere (grants, PR 3) and checks no `wk`:
 its result is `{ fields, source: "dek", scope, epoch, files }`, with no `wkm` and no `expect.wkm` (refused). Anyone
-holding that DEK could have written the payload; its authenticity is that of the DEK's source (a signed grant).
+holding that DEK could have written the payload. A signed grant authenticates how the DEK was obtained, not who wrote
+the payload.
 
 Zero-access (the server encrypts what it received in clear, then can no longer read it):
 
@@ -77,7 +79,10 @@ const _e2ee = await sealToPublicKey({ doc, scope, epoch, wkm: "hpke-x25519-mlkem
   joined by `,` (which FileIds may not contain). Absent `files` and `[]` are the same AAD.
 - `wk` (the wrapped DEK) is computed last and authenticated under its own label and the payload:
   `AAD_wk = "ember-e2ee:v1:wk" 0x00 shard 0x00 … 0x00 files 0x00 SHA-256(iv ‖ ct ‖ kc)`. All of `iv`, `ct`, `kc` are
-  public, so a rekey can rewrap the DEK (`wrapDek(ctx, envelope, dek, key)`).
+  public, so `wrapDek(ctx, envelope, dek, key)` can rewrap the DEK without decrypting, but only for the same
+  `(scope, epoch, wkm)` (e.g. the wrapping key of one epoch replaced): the payload's AAD and `kc` bind all three, so
+  a `wk` for another epoch or mode fails the payload on open. An epoch rotation, `upgrade-pq` or any change of `wkm`
+  seals again under a new DEK.
   - `scope-aes-gcm`: `salt(32) || AES-256-GCM(HKDF(scopeKey, salt, "ember-e2ee:v1:wk:scope-aes-gcm") → key‖iv, DEK)`, 80 bytes;
   - `hpke-x25519`: HPKE base mode, DHKEM(X25519) + HKDF-SHA256 + AES-256-GCM, `enc(32) || ct(48)`, 80 bytes;
   - `hpke-x25519-mlkem768`: HPKE base mode with the X-Wing KEM (0x647a), `enc(1120) || ct(48)`, 1168 bytes.
