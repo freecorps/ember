@@ -28,6 +28,10 @@ export const generateAesKey = (): Bytes => randomBytes(AES_256_KEY_LENGTH);
 /**
  * Low-level AES-GCM encryption with an explicit IV; returns `ciphertext || tag`. `key` is 32 bytes (16 only with
  * `allowAes128`, which HPKE's RFC 9180 test suite uses). NEVER call twice with the same `(key, iv)`.
+ *
+ * Sizes: every key, IV and tag size is checked here, but the plaintext and AAD lengths are not bounded (AES-GCM
+ * itself allows up to 2^36 − 32 bytes): the caller owns that bound. `sealEnvelope` caps the payload at
+ * `E2EE_LIMITS.ct`; a direct caller of this primitive caps its own input.
  */
 export async function aesGcmEncrypt(
   key: Uint8Array,
