@@ -95,6 +95,14 @@ export type C = EmberClient;
 export const make = () => new EmberClient({ url: "https://x.test", multiTab: multiTab({ name: "x" }), files: files(), zframe: true });
 export const upload = (f: ClientFiles) => f.upload(new Uint8Array(1), { partAttempts: 3 });
 export const d = createNodeSqliteDriver;
+import { isE2eeEnvelope, type E2eeEnvelope, type PlainOrEncrypted } from "@freecorps/ember-e2ee/envelope";
+import { sealToPublicKey } from "@freecorps/ember-e2ee/seal";
+import { openEnvelope } from "@freecorps/ember-e2ee";
+export const isEnv = (x: unknown): x is E2eeEnvelope => isE2eeEnvelope(x);
+export type Msg = PlainOrEncrypted<{ subject: string; body: string; folder: string }, "subject" | "body">;
+export const msg: Msg = { folder: "inbox", _e2ee: undefined as unknown as E2eeEnvelope };
+export const sealed = (pk: Uint8Array): Promise<E2eeEnvelope> => sealToPublicKey({ doc: { shard: "s", table: "t", docId: "t_1" }, scope: "org:a", epoch: 0, wkm: "hpke-x25519", publicKey: pk, fields: { a: 1 } });
+export const opened = (e: E2eeEnvelope, sk: Uint8Array): Promise<Record<string, unknown>> => openEnvelope({ doc: { shard: "s", table: "t", docId: "t_1" }, envelope: e, key: { wkm: "hpke-x25519", secretKey: sk } });
 `;
 
 function tsconfig(extra: Record<string, unknown>, include: string[]) {
@@ -200,7 +208,7 @@ try {
     const out = tsc("tsconfig.error.json", true);
     if (!/TS2322|TS2345|TS2769/.test(out)) throw new Error(`unexpected tsc output:\n${out}`);
   });
-  await step("types: values + server(/testing) + client (NodeNext)", () => {
+  await step("types: values + server(/testing) + client + e2ee (NodeNext)", () => {
     run("npm", ["install", "--no-audit", "--no-fund", "--loglevel=error", "@types/node@22"]);
     tsc("tsconfig.nodenext.json");
   });
@@ -270,6 +278,26 @@ try {
        if (au.audit?.name !== "audit" || typeof au.Audit !== "function" || typeof au.auditTriggers !== "function") throw new Error("missing audit exports");
        if (JSON.stringify(au.auditDiff({ a: 1, p: "x" }, { a: 2, p: "y" }, { redact: ["p"] }).diff) !== '{"a":{"from":1,"to":2},"p":{"from":"[redacted]","to":"[redacted]"}}') throw new Error("auditDiff");
        const gz = await au.gzipNdjson([{ n: 1n }]); if ((await au.gunzipNdjson(gz))[0].n !== 1n) throw new Error("NDJSON round trip");`,
+    ]);
+  });
+  await step("e2ee on node: /envelope alone, /seal (X-Wing, public key only) opened by the root, /crypto", () => {
+    run(NODE, [
+      "--input-type=module",
+      "-e",
+      `const env = await import("@freecorps/ember-e2ee/envelope");
+       const seal = await import("@freecorps/ember-e2ee/seal");
+       const e2ee = await import("@freecorps/ember-e2ee");
+       const c = await import("@freecorps/ember-e2ee/crypto");
+       const kp = c.generateHpkeKeyPair(c.HPKE_PQ_HYBRID);
+       const doc = { shard: "org:a", table: "messages", docId: "msg_1" };
+       const sealed = await seal.sealToPublicKey({ doc, scope: "mailbox:m", epoch: 0, wkm: "hpke-x25519-mlkem768", publicKey: kp.publicKey, fields: { body: "hi" } });
+       if (!env.isE2eeEnvelope(sealed) || sealed.wk.length !== 1168) throw new Error("not an envelope");
+       const out = await e2ee.openEnvelope({ doc, envelope: sealed, key: { wkm: "hpke-x25519-mlkem768", secretKey: kp.secretKey } });
+       if (out.body !== "hi") throw new Error("did not open");
+       let refused = false; try { await e2ee.openEnvelope({ doc: { ...doc, docId: "msg_2" }, envelope: sealed, key: { wkm: "hpke-x25519-mlkem768", secretKey: kp.secretKey } }); } catch (e) { refused = e.code === "E2eeDecryptFailed"; }
+       if (!refused) throw new Error("an envelope moved to another document opened");
+       const s = c.generateSigningKeyPair("pq-hybrid"); const m = new TextEncoder().encode("m");
+       if (!c.verify("pq-hybrid", s.publicKey, "ctx", m, c.sign("pq-hybrid", s.secretKey, "ctx", m))) throw new Error("hybrid signature");`,
     ]);
   });
   await step("auth/session-lookup on node: the origin's side of L14 imports alone and checks Ember's signature", () => {

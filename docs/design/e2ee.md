@@ -117,6 +117,18 @@ AAD = "ember-e2ee:v1" || 0x00 || shard || 0x00 || table || 0x00 || docId || 0x00
 ```
 > **Vínculo obrigatório com `docId` em `insert`, `patch` e `replace`:** como os IDs do Ember são ULIDs geráveis no cliente (`packages/server/src/ids.ts`, PLAN §2), o protocolo **sempre vincula o `docId` real de destino na AAD** — sem fallback de campo carregado dentro do envelope (que permitiria a um servidor malicioso copiar `_e2ee` inteiro para uma nova linha). Em `insert` de tabelas `.e2ee()`, o cliente (ou o Worker, nos fluxos `zero-access` como `email` inbound) pré-gera o ULID `<prefix>_<ULID>`, cifra o envelope com esse `docId` na AAD e envia para `ctx.db.insert(table, doc, { id })` (gancho incluído no PR 2, que valida o prefixo da tabela e recusa qualquer `_id` já existente). Assim, mover `_e2ee` entre quaisquer dois documentos (mesmo na mesma tabela, shard, escopo e epoch) ou alterar `_e2ee.files` sempre falha a verificação GCM.
 
+**Regras de codificação inequívoca (fixadas na PR 1, `packages/e2ee/src/crypto/aad.ts`):**
+- Todos os componentes são UTF-8 **bem formado** (string com surrogate isolado é recusada: o `TextEncoder` trocaria surrogates diferentes pelo mesmo U+FFFD) e **sem U+0000** (o separador). `shard`, `table`, `docId` e `scope` não podem ser vazios. Qualquer violação lança `E2eeInvalidAad` — nunca é "corrigida" silenciosamente.
+- `epoch` é inteiro seguro ≥ 0 (`Number.isSafeInteger`, nunca `-0`) em decimal canônico (sem sinal, sem zeros à esquerda, sem expoente).
+- `wkm` é um de `"scope-aes-gcm" | "hpke-x25519" | "hpke-x25519-mlkem768"`.
+- `files`: cada `FileId` não vazio, sem `,` nem U+0000; a lista precisa estar em ordem **estritamente crescente pelos bytes UTF-8** (o que também proíbe duplicatas). `sealEnvelope` ordena e deduplica a lista recebida e grava a forma canônica em `_e2ee.files`; `openEnvelope` **recusa** (`E2eeInvalidAad`, `reason: "order" | "duplicate"`) uma lista fora da forma canônica em vez de reordená-la, então reordenar `files` também falha. `files` ausente e `files: []` produzem a mesma AAD (string vazia após o último `0x00`); `sealEnvelope` omite o campo quando não há arquivos.
+- O rótulo `"ember-e2ee:v1"` cobre `v` e `alg` (v1 só tem `aes-256-gcm`); um novo `alg` exige novo rótulo. `gid` e `fv` são dicas de roteamento/migração e **não** entram na AAD (trocar `gid` só aponta para grants de outra DEK, que não abre o payload).
+
+**Encapsulamento da DEK em `wk` (separação de domínio):** `wk` é autenticado com a **mesma lista de componentes** mas rótulo próprio, `AAD_wk = "ember-e2ee:v1:wk" || 0x00 || shard || … || files`, de modo que payload e `wk` nunca autenticam os mesmos bytes e trocar só o `wk` entre documentos falha.
+- `scope-aes-gcm`: `salt` = 32 bytes aleatórios; `key ‖ iv = HKDF-SHA256(ikm = ScopeKey, salt, info = "ember-e2ee:v1:wk:scope-aes-gcm", 44)`; `wk = salt ‖ AES-256-GCM(key, iv, DEK, AAD_wk)` (80 bytes). Uma chave nova por wrap: sem orçamento de IVs aleatórios por Scope Key, e a Scope Key nunca cifra nada diretamente.
+- `hpke-x25519` / `hpke-x25519-mlkem768`: HPKE base mode (`DHKEM(X25519)` 0x0020 ou X-Wing 0x647a, `HKDF-SHA256`, `AES-256-GCM`) com `info = "ember-e2ee:v1:wk:" ‖ wkm` e `aad = AAD_wk`; `wk = enc ‖ ct` (80 ou 1168 bytes).
+- Payload: DEK de 256 bits nova a cada `sealEnvelope` + IV aleatório de 96 bits (a DEK cifra uma única mensagem, então reuso de nonce é impossível por construção).
+
 ---
 
 ## 4. Schema Opt-in / Opt-out (`.e2ee()`) e Ganchos Mínimos no Core
