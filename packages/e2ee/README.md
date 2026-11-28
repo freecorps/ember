@@ -16,8 +16,8 @@ npm install @freecorps/ember-e2ee
 | Import | What | Cost |
 |---|---|---|
 | `@freecorps/ember-e2ee/envelope` | `E2eeEnvelope` type, `e2eeEnvelopeValidator` (`v.*`), `isE2eeEnvelope`, `PlainOrEncrypted<T>`. **No cryptography.** | ~6 KiB gzip (the `v.*` validator) |
-| `@freecorps/ember-e2ee/seal` | `sealToPublicKey`: zero-access sealing to a scope's public key. Never handles a private key. | ~33 KiB gzip |
-| `@freecorps/ember-e2ee/crypto` | The primitives (below). | ~43 KiB gzip (all of it) |
+| `@freecorps/ember-e2ee/seal` | `sealToPublicKey`: zero-access sealing to a scope's public key. Never handles a private key. | ~34 KiB gzip |
+| `@freecorps/ember-e2ee/crypto` | The primitives (below). | ~44 KiB gzip (all of it) |
 | `@freecorps/ember-e2ee` | Everything, plus `sealEnvelope` / `openEnvelope` and the errors. | |
 
 ## Seal and open an envelope
@@ -37,8 +37,16 @@ const _e2ee = await sealEnvelope({
   files: ["file_01…"], // FileIds referenced inside `fields`: kept in clear for R2 refcounts, bound in the AAD
 });
 
-const fields = await openEnvelope({ doc, envelope: _e2ee, key: { wkm: "scope-aes-gcm", scopeKey } });
+const { fields, wkm } = await openEnvelope({ doc, envelope: _e2ee, key: { wkm: "scope-aes-gcm", scopeKey } });
 // or a resolver: key: ({ scope, epoch, wkm }) => keyring.get(scope, epoch)
+```
+
+`openEnvelope` accepts only `scope-aes-gcm` unless told otherwise, and returns the mode that opened the envelope.
+An `hpke-*` envelope (zero-access) does not authenticate its writer: anyone holding the scope's **public** key, the
+server included, can seal one. A table or flow that is zero-access opts in at open time:
+
+```ts
+const { fields } = await openEnvelope({ doc, envelope, key: resolver, expect: { wkm: "hpke-x25519-mlkem768" } });
 ```
 
 Zero-access (the server encrypts what it received in clear, then can no longer read it):
@@ -52,7 +60,10 @@ const _e2ee = await sealToPublicKey({ doc, scope, epoch, wkm: "hpke-x25519-mlkem
 ## Format (v1)
 
 - Payload: a fresh 256-bit DEK per seal, a random 96-bit IV, AES-256-GCM over the canonical JSON (Ember tagged JSON,
-  sorted keys) of the covered fields.
+  sorted keys) of the covered fields, under `encKey = HKDF(DEK, "ember-e2ee:v1:payload-key")`. No `_`-prefixed key,
+  `constructor` nor `prototype`, when sealing and when opening.
+- Key commitment: `kc = HMAC-SHA256(HKDF(DEK, "ember-e2ee:v1:commit-key"), "ember-e2ee:v1:commit" 0x00 AAD)`, 32
+  bytes, checked in constant time before decrypting (AES-GCM alone is not key-committing).
 - AAD: `"ember-e2ee:v1" 0x00 shard 0x00 table 0x00 docId 0x00 scope 0x00 epoch 0x00 wkm 0x00 files`. Components are
   well-formed UTF-8 without U+0000, `epoch` is canonical decimal, `files` is strictly ascending by UTF-8 bytes and
   joined by `,` (which FileIds may not contain). Absent `files` and `[]` are the same AAD.
@@ -62,7 +73,8 @@ const _e2ee = await sealToPublicKey({ doc, scope, epoch, wkm: "hpke-x25519-mlkem
   - `hpke-x25519-mlkem768`: HPKE base mode with the X-Wing KEM (0x647a), `enc(1120) || ct(48)`, 1168 bytes.
 
 Moving `_e2ee` (or just `wk`) to another document, or changing shard, table, docId, scope, epoch, wkm or files,
-fails authentication. `gid` and `fv` are routing hints and are not authenticated.
+fails authentication. `gid` and `fv` are routing hints and are not authenticated. Limits (`E2EE_LIMITS`): `scope`
+256, `gid` 128, `fv` 64, `ct` 2 MiB, 256 `files` of at most 128 each.
 
 ## Primitives (`/crypto`)
 
@@ -71,8 +83,11 @@ fails authentication. `gid` and `fv` are routing hints and are not authenticated
 - `mlKem768*`, `mlDsa65*`, `xwing*` (`@noble/post-quantum`);
 - `sign` / `verify` / `assertSignature` with `"classic"` (Ed25519) or `"pq-hybrid"` (Ed25519 + ML-DSA-65: **both**
   must verify), domain-separated by a context string; raw `ed25519Sign` / `ed25519Verify` (strict RFC 8032);
-- `newScryptParams` / `deriveScryptKey` (default N=2^17, r=8, p=1), `encodeScryptParams` / `decodeScryptParams`;
-- `blindIndex(scopeKey, table, field, value, "exact" | "lowercase" | "email")`;
+- `newScryptParams` / `deriveScryptKey` (default N=2^17, r=8, p=1), `encodeScryptParams` / `decodeScryptParams`:
+  a floor of 64 MiB and 32-byte keys nobody can lower, a default ceiling of 256 MiB and `p ≤ 2` that only an explicit
+  `limits: { maxMemory, maxP }` raises (up to 1 GiB, `p ≤ 4`);
+- `blindIndex(scopeKey, table, field, value, "exact" | "lowercase" | "email")` (`lowercase` / `email` follow the
+  engine's Unicode tables), `blindIndexEquals` (string or byte form);
 - `hkdf`, `hmacSha256`, `constantTimeEqual`, `zeroize`, `encodeAad`.
 
 Randomness is always `crypto.getRandomValues`; without it every operation fails with `E2eeCryptoUnavailable`. On
@@ -84,7 +99,8 @@ React Native install a polyfill (`react-native-get-random-values` or Expo's); AE
 All errors are `defineErrors` application errors (`E2eeInvalidInput`, `E2eeInvalidAad`, `E2eeInvalidEnvelope`,
 `E2eeDecryptFailed`, `E2eeUnsupported`, `E2eeKeyMissing`, `E2eeSignatureInvalid`, `E2eeCryptoUnavailable`,
 `E2eeCryptoFailed`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
-tokens, and lower-level errors (WebCrypto, noble) are replaced, never attached as `cause`.
+tokens, and lower-level errors (WebCrypto, noble, a key resolver's) are replaced, never attached as `cause`. The
+error builders are internal (only `e2eeErrors`, `E2EE_ERROR_CODES` and `isE2eeError` are exported).
 
 ## License
 

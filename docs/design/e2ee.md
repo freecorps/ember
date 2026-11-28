@@ -68,7 +68,7 @@ Ataques que a arquitetura **derrota**:
 | **KEM / Key Wrapping (keyboxes, grants, zero-access inbound)** | `HPKE` RFC 9180 Base Mode: `DHKEM(X25519, HKDF-SHA256)` + `HKDF-SHA256` + `AES-256-GCM` | **`X-Wing` / `HPKE-X25519-MLKEM768`**: `X25519` + `ML-KEM-768` (FIPS 203) combinados via HKDF-SHA256 + `AES-256-GCM` | `@noble/curves` + `@noble/post-quantum` (JS puro, zero WASM, roda em Workers, browsers e Expo Go) |
 | **Push iOS NSE (compatibilidade)** | `HPKE-P256` (`DHKEM(P-256, HKDF-SHA256)` + `AES-128-GCM`, idêntico a `packages/push/src/hpke.ts` / CryptoKit) | `HPKE-P256` para alerta iOS NSE (ou wake-up cego + fetch via `pq-hybrid`) | Reutiliza `packages/push/src/hpke.ts` |
 | **Assinaturas (Sigchains, Cross-signing, KT, Manifestos)** | `Ed25519` | **`Ed25519 + ML-DSA-65`** (FIPS 204, verificação exige **ambas** assinaturas válidas) | WebCrypto `Ed25519` / `@noble/curves` + `@noble/post-quantum` |
-| **KDF de Passphrase / Senha de Link** | `scrypt` (`N=2^17, r=8, p=1`, parametrizado no envelope p/ upgrades futuros) | Mesmo (`scrypt` + `HKDF-SHA256`) | `@noble/hashes/scrypt` (~3 KB, zero WASM, Web + RN) |
+| **KDF de Passphrase / Senha de Link** | `scrypt` (`N=2^17, r=8, p=1`, parametrizado no envelope p/ upgrades futuros; parâmetros lidos do servidor têm piso fixo `128·N·r ≥ 64 MiB` e `dkLen ≥ 32`, e teto padrão de 256 MiB e `p ≤ 2`, que só um override explícito do chamador eleva, até 1 GiB e `p ≤ 4`) | Mesmo (`scrypt` + `HKDF-SHA256`) | `@noble/hashes/scrypt` (~3 KB, zero WASM, Web + RN) |
 | **Hash / Blind Index** | `SHA-256` / `HMAC-SHA256` (com chave dedicada derivada por `HKDF(scopeKey, "blind-index:" + table + ":" + field)`) | Mesmo | WebCrypto / `@noble/hashes` |
 
 > **Por que `AES-256-GCM` em vez de `XChaCha20-Poly1305` como padrão?**
@@ -101,6 +101,8 @@ export type E2eeEnvelope = {
   iv: Uint8Array;
   /** Ciphertext + GCM tag (16 bytes) do JSON canônico (`toJSONValue`) dos campos cobertos por `.e2ee()`. */
   ct: Uint8Array;
+  /** Key commitment (32 bytes): HMAC-SHA256 da AAD sob uma chave derivada da DEK (ver abaixo). */
+  kc: Uint8Array;
   /**
    * IDs opacos de arquivos (`v.file()`) referenciados dentro do payload cifrado.
    * Mantidos fora do ciphertext para o refcount transacional / GC do R2 e vinculados obrigatoriamente na AAD.
@@ -127,7 +129,18 @@ AAD = "ember-e2ee:v1" || 0x00 || shard || 0x00 || table || 0x00 || docId || 0x00
 **Encapsulamento da DEK em `wk` (separação de domínio):** `wk` é autenticado com a **mesma lista de componentes** mas rótulo próprio, `AAD_wk = "ember-e2ee:v1:wk" || 0x00 || shard || … || files`, de modo que payload e `wk` nunca autenticam os mesmos bytes e trocar só o `wk` entre documentos falha.
 - `scope-aes-gcm`: `salt` = 32 bytes aleatórios; `key ‖ iv = HKDF-SHA256(ikm = ScopeKey, salt, info = "ember-e2ee:v1:wk:scope-aes-gcm", 44)`; `wk = salt ‖ AES-256-GCM(key, iv, DEK, AAD_wk)` (80 bytes). Uma chave nova por wrap: sem orçamento de IVs aleatórios por Scope Key, e a Scope Key nunca cifra nada diretamente.
 - `hpke-x25519` / `hpke-x25519-mlkem768`: HPKE base mode (`DHKEM(X25519)` 0x0020 ou X-Wing 0x647a, `HKDF-SHA256`, `AES-256-GCM`) com `info = "ember-e2ee:v1:wk:" ‖ wkm` e `aad = AAD_wk`; `wk = enc ‖ ct` (80 ou 1168 bytes).
-- Payload: DEK de 256 bits nova a cada `sealEnvelope` + IV aleatório de 96 bits (a DEK cifra uma única mensagem, então reuso de nonce é impossível por construção).
+- Payload: DEK de 256 bits nova a cada `sealEnvelope` + IV aleatório de 96 bits (a DEK cifra uma única mensagem, então reuso de nonce é impossível por construção). A DEK não cifra direto: `prk = HKDF-Extract(salt vazio, DEK)`, `encKey = HKDF-Expand(prk, "ember-e2ee:v1:payload-key", 32)` cifra o payload e `commitKey = HKDF-Expand(prk, "ember-e2ee:v1:commit-key", 32)` faz o commitment.
+- Payload decifrado: objeto JSON sem chave com prefixo `_` (`_id`, `_creationTime`, `_e2ee`, `__proto__`…), `constructor` nem `prototype`, tanto no seal (`E2eeInvalidInput reserved`) quanto no open (`E2eeInvalidEnvelope payload`): ao mesclar `{ ...doc, ...fields }` (PR 5) o payload nunca sobrescreve campos de sistema.
+
+**Key commitment (`kc`, fixado no formato v1):** `kc = HMAC-SHA256(commitKey, "ember-e2ee:v1:commit" || 0x00 || AAD)`, 32 bytes. O open recalcula `kc` e compara em tempo constante **antes** de decifrar (nenhum plaintext é produzido sob uma DEK com a qual o envelope não se compromete).
+- *Por quê:* AES-GCM não é key-committing ("invisible salamanders": dá para montar um `ct` válido sob duas DEKs, com plaintexts diferentes). Isso importa sempre que a DEK pode vir de mais de um lugar: grants (PR 3), vaults e links `#k=` com senha (PR 4). Com `kc`, um envelope abre para um único plaintext, qualquer que seja a DEK oferecida: um grant ou wrap malicioso que leve a outra DEK falha no `kc`. Como `kc` também cobre a AAD, mover o envelope de documento falha mesmo com a DEK certa.
+- Custo: +32 B por documento e um HMAC + HKDF por seal/open. `/envelope` continua sem criptografia (só valida o tamanho).
+
+**Autenticação do remetente e `wkm` esperado (requisito para as PRs 2 e 5):** um envelope `scope-aes-gcm` prova que quem escreveu tinha a Scope Key. Um envelope `hpke-*` (zero-access) **não autentica o remetente**: qualquer um com a chave **pública** do escopo (o servidor incluído, já que todo escopo tem par HPKE, §5.1) sela um envelope válido para o `docId` real. Por isso:
+- `openEnvelope` só aceita `scope-aes-gcm` por padrão; `hpke-*` exige opt-in explícito com `expect: { wkm }` (um modo ou uma lista), checado antes de pedir a chave ao resolver; o retorno é `{ fields, wkm, scope, epoch, files }`, então quem abre sabe qual modo abriu. `openEnvelopeWithDek` segue a mesma regra.
+- **PR 2 / PR 5:** o modo de cada tabela/fluxo (`.e2ee({ mode })`) precisa ser imposto no open: o middleware passa `expect.wkm` a partir do schema, nunca do envelope. Em fluxos zero-access, quando importar quem escreveu, a autenticidade vem de outro lugar (assinatura, sigchain §5.3).
+
+**Limites (`E2EE_LIMITS`, contra DoS, checados antes de qualquer trabalho):** `scope` ≤ 256, `gid` ≤ 128, `fv` ≤ 64 (unidades UTF-16), `ct` ≤ 2 MiB (o limite de documento do engine), `files` ≤ 256 ids de até 128 cada. `openEnvelope` trabalha sobre uma cópia congelada do envelope e do `doc` (bytes e `files` copiados uma vez, ao validar), então mutar o objeto do chamador durante o open não muda o que é verificado nem o que é decifrado.
 
 ---
 
@@ -536,6 +549,7 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
   - `packages/server/src/files.ts` (`collectFiles` e `shapeHasFiles` cobrindo `_e2ee.files`)
   - `packages/server/src/search.ts`, `external.ts`, `aggregate.ts` (guard `WHEN new."_e2ee" IS NULL` no FTS5; skip em índices externos/agregados e índice esparso no `optional`)
   - `packages/server/src/functions.ts`, `packages/cli/src/codegen/` (`DatabaseWriter.insert(table, doc, { id })`, opção `e2ee` em `mutation()`, tipos gerados em `dataModel.d.ts` e `api.d.ts`, `manifest.json`)
+- **Requisito herdado da PR 1 (§3.2):** o modo de encapsulamento de cada tabela (`scope-aes-gcm` vs `hpke-*` zero-access) vai para o `TableManifest.e2ee`, porque o open precisa impor o `wkm` esperado a partir do schema e nunca a partir do envelope.
 - **Critérios de pronto:** apps sem `.e2ee()` mantêm **exatamente o mesmo hash de schema e DDL**; testes no `packages/server` e `packages/cli` provando `required`, `optional`, recusa de mistura plaintext+`_e2ee`, refcount R2 em docs cifrados, e FTS5 pulando docs cifrados.
 
 #### PR 3 — `e2eeComponent`, Sigchains, Anti-Downgrade e Grants Híbridos
@@ -564,6 +578,7 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
   - `packages/e2ee/src/client-plugin.ts` (codec de mutations/queries/patches, cache de decifragem vinculado ao envelope autenticado completo com purge obrigatório, token monotônico `unlockGeneration` descartando decifragens em voo concluídas após `lock()` e rejeição de hits quando trancado, enforcement de política anti-downgrade, `e2eeMeta(doc)`, zeroing de chaves e cache no `lock()`, `signOut` e `authExpired`)
   - `packages/e2ee/src/react.ts` (`E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, integração com `@freecorps/ember-react-query`)
   - `packages/e2ee/src/multitab.ts` (protocolo de unlock/lock sincronizado em RAM via `BroadcastChannel`)
+- **Requisito herdado da PR 1 (§3.2):** o codec chama `openEnvelope` com `expect: { scope, wkm }` do schema/política (sem `expect.wkm` só `scope-aes-gcm` abre) e usa `E2eeOpened.wkm` para não tratar envelope zero-access como escrito por um membro; `{ ...doc, ...fields }` é seguro porque o open recusa chaves `_*`/`constructor`/`prototype`.
 - **Critérios de pronto:** testes em Node, workerd e Chromium (`test/browser`) cobrindo toggle on/off sem reload de código, update otimista em plaintext, `paginate()`, `rowdiff`, teste adversarial provando que alterar `ct` ou `_e2ee.files` mantendo o mesmo `(docId, iv)` nunca retorna plaintext em cache e falha a verificação GCM, testes de `lock()` provando que (i) ler um envelope decifrado antes do `lock()` nunca retorna plaintext em cache em nenhuma aba e exige novo unlock e (ii) uma decifragem assíncrona iniciada antes do `lock()` que conclui depois é descartada atomicamente (seção síncrona de checagem de `unlockGeneration` + escrita no cache sem `await` intermediário) sem retornar nem cachear plaintext, e `multiTab` `lock()`/`signOut` limpando chaves e cache em todas as abas.
 
 #### PR 6 — Offline, Pesquisa Completa (Cifrada + Mista) e Blind Indexes
