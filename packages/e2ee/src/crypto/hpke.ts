@@ -199,6 +199,14 @@ export const HPKE_PQ_HYBRID: HpkeSuite = Object.freeze({ kem: XWING_KEM, kdfId: 
  */
 export type HpkeRole = "S" | "R";
 
+/**
+ * Only `setupBaseS` / `setupBaseR` build contexts: the constructor wants this module-private token. Otherwise a
+ * recipient could run `decap` + `keySchedule` and `new HpkeContext("S", …)` to get a context that seals with the
+ * sender's (key, nonce) pairs, which the fixed roles exist to prevent. (`keySchedule` stays exported for the RFC 9180
+ * vectors: whoever uses its raw `key` / `baseNonce` directly owns nonce safety.)
+ */
+const CONTEXT_TOKEN: unique symbol = Symbol("HpkeContext");
+
 export class HpkeContext {
   #seq = 0;
   readonly #role: HpkeRole;
@@ -212,8 +220,9 @@ export class HpkeContext {
   /** The tail of this context's queue of seal / open operations. */
   #tail: Promise<unknown> = Promise.resolve();
 
-  /** @internal */
-  constructor(role: HpkeRole, suite: HpkeSuite, suiteId: Bytes, key: Bytes, baseNonce: Bytes, exporterSecret: Bytes, provider: CryptoProvider | undefined) {
+  /** @internal Not callable from outside this module: use `setupBaseS` / `setupBaseR`. */
+  constructor(token: typeof CONTEXT_TOKEN, role: HpkeRole, suite: HpkeSuite, suiteId: Bytes, key: Bytes, baseNonce: Bytes, exporterSecret: Bytes, provider: CryptoProvider | undefined) {
+    if (token !== CONTEXT_TOKEN) throw invalidInput("context", "mismatch");
     if (role !== "S" && role !== "R") throw invalidInput("context", "format");
     this.#role = role;
     this.#suite = suite;
@@ -343,7 +352,7 @@ function contextOf(role: HpkeRole, suite: HpkeSuite, sharedSecret: Bytes, info: 
   try {
     const ks = keySchedule(suite, sharedSecret, info);
     zeroize(ks.secret);
-    return new HpkeContext(role, suite, suiteIdOf(suite), ks.key, ks.baseNonce, ks.exporterSecret, provider);
+    return new HpkeContext(CONTEXT_TOKEN, role, suite, suiteIdOf(suite), ks.key, ks.baseNonce, ks.exporterSecret, provider);
   } finally {
     zeroize(sharedSecret);
   }
