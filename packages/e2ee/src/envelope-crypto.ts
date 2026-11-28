@@ -11,9 +11,13 @@
  * can repeat.
  *
  * Wrapped DEK (`wk`), authenticated with its own label AND the payload it belongs to:
- * `AAD_wk = encodeAad(ctx, "ember-e2ee:v1:wk") || 0x00 || SHA-256(iv || ct || kc)` (same components, then the digest
- * of the payload; `iv` and `kc` have fixed sizes, so `iv || ct || kc` is unambiguous). `wk` is computed last, over the
- * finished `iv`, `ct` and `kc`; all three are public, so a rekey can wrap the same DEK again.
+ * `AAD_wk = encodeAad(ctx, "ember-e2ee:v1:wk", SHA-256(iv || ct || kc))`, which is the same components under the `wk`
+ * label, then `0x00` and the 32-byte digest (`encodeAad` appends both; `iv` and `kc` have fixed sizes, so
+ * `iv || ct || kc` is unambiguous). `wk` is computed last, over the finished `iv`, `ct` and `kc`. All three are public,
+ * so `wrapDek` can wrap the same DEK again, but only for the SAME `(scope, epoch, wkm)`: the payload's AAD and `kc`
+ * bind all three, so a `wk` made for another epoch or mode unwraps and then fails the payload (stage `payload`). That
+ * covers replacing the wrapping key of one epoch (a Scope Key re-issued for the same epoch); an epoch rotation, an
+ * `upgrade-pq` or any change of `wkm` seals again under a NEW DEK (decrypt, then `sealEnvelope`).
  * - `scope-aes-gcm`: salt = 32 random bytes; key || iv = HKDF-SHA256(ikm = scopeKey, salt, info =
  *   "ember-e2ee:v1:wk:scope-aes-gcm", 44); `wk = salt || AES-256-GCM(key, iv, DEK)`. A fresh key per wrap: no IV
  *   budget per scope key, and the scope key itself never encrypts anything here.
@@ -25,17 +29,20 @@
  * recomputes a valid `kc` and `ct` under the same DEK.
  *
  * Sender authentication: a `scope-aes-gcm` envelope opened by `openEnvelope` proves its writer held the Scope Key,
- * for the whole envelope: holding only the DEK (a grantee, a `#k=` link, a File DEK, the server colluding with
- * one) is not enough to rewrite `iv` / `ct` / `kc`, because `wk` authenticates their digest under the Scope Key. An
+ * for the payload and everything its AAD binds (shard, table, docId, scope, epoch, wkm, files; NOT `gid` nor `fv`,
+ * which are unauthenticated routing hints): holding only the DEK (a grantee, a `#k=` link, a File DEK, the server
+ * colluding with one) is not enough to rewrite `iv` / `ct` / `kc`, because `wk` authenticates their digest under the
+ * Scope Key. An
  * `hpke-*` envelope (zero-access) proves NOTHING about its writer: anyone holding the scope's PUBLIC key, the server
  * included, can seal one (the digest binds `wk` to its payload, but anyone can make a new `wk`). So `openEnvelope`
  * accepts only `scope-aes-gcm` unless the caller lists the modes it expects (`expect.wkm`), and returns the mode it
- * opened. `openEnvelopeWithDek` checks no `wk` at all: its result says `source: "dek"` and no `wkm`, and its
- * authenticity is that of the DEK's source (a signed grant, PR 3).
+ * opened. `openEnvelopeWithDek` checks no `wk` at all: its result says `source: "dek"` and no `wkm`, and it proves
+ * nothing about who wrote the payload: anyone holding that DEK can write one that opens. A signed grant (PR 3)
+ * authenticates how the caller obtained the DEK, not the writer of a payload under it.
  */
 import { decodeJson, encodeJsonStable, v, type FileId } from "@freecorps/ember-values";
 import { E2EE_ALG, E2EE_LIMITS, E2EE_WK_LENGTH, E2EE_WKMS, isE2eeEnvelope, type E2eeEnvelope, type E2eeWkm } from "./envelope.ts";
-import { assertAnyBytes, assertBytes, decryptFailed, fail, guard, guardAsync, invalidAad, invalidEnvelope, invalidInput, unsupported, type DecryptFailedInfo } from "./errors.ts";
+import { assertAnyBytes, assertBytes, decryptFailed, fail, guard, guardAsync, guardRead, invalidAad, invalidEnvelope, invalidInput, unsupported, type DecryptFailedInfo } from "./errors.ts";
 import { AAD_LABEL_PAYLOAD, AAD_LABEL_WK, assertCanonicalFiles, canonicalFiles, encodeAad, type AadContext } from "./crypto/aad.ts";
 import { aesGcmDecrypt, aesGcmEncrypt, AES_256_KEY_LENGTH, generateAesKey, GCM_IV_LENGTH, GCM_TAG_LENGTH } from "./crypto/aes.ts";
 import { concat, constantTimeEqual, copy, fromUtf8, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
@@ -63,8 +70,8 @@ export type E2eeKeyRef = { scope: string; epoch: number; wkm: E2eeWkm };
 export type E2eeKeyResolver = (ref: E2eeKeyRef) => E2eeOpenKey | undefined | Promise<E2eeOpenKey | undefined>;
 
 /**
- * The payload `wk` is bound to (`AAD_wk` ends with `SHA-256(iv || ct || kc)`). An `E2eeEnvelope` is one, so a rekey
- * passes the envelope it rewraps.
+ * The payload `wk` is bound to (`AAD_wk` ends with `SHA-256(iv || ct || kc)`). An `E2eeEnvelope` is one, so a rewrap
+ * (same `scope`, `epoch` and `wkm`) passes the envelope it rewraps.
  */
 export type E2eePayloadRef = { iv: Uint8Array; ct: Uint8Array; kc: Uint8Array };
 
@@ -91,7 +98,7 @@ function info(ctx: AadContext, stage: "wk" | "payload"): DecryptFailedInfo {
 /** Reads `doc` once into a plain object (the AAD and every later step use these values). */
 function docOf(doc: unknown): E2eeDocContext {
   if (typeof doc !== "object" || doc === null) throw invalidInput("envelope", "type");
-  return guard(
+  return guardRead(
     () => {
       const d = doc as Record<string, unknown>;
       return { shard: d.shard, table: d.table, docId: d.docId } as E2eeDocContext;
@@ -103,7 +110,7 @@ function docOf(doc: unknown): E2eeDocContext {
 /** Reads an `AadContext` once into a plain object (`files` copied). */
 function ctxOf(ctx: unknown): AadContext {
   if (typeof ctx !== "object" || ctx === null) throw invalidAad("shard", "type");
-  return guard(
+  return guardRead(
     () => {
       const c = ctx as Record<string, unknown>;
       const files = c.files;
@@ -117,13 +124,14 @@ function ctxOf(ctx: unknown): AadContext {
 type KeySnapshot = { wkm: E2eeWkm; bytes: Bytes };
 
 /**
- * Reads `key` once (`wkm`, then the one byte field its mode uses) and copies the bytes. A getter that throws, or any
- * foreign error while reading, becomes `fallback()`: the caller's error (which could quote anything) is never kept.
- * With `mode`, a key of any other mode is `fallback()` too.
+ * Reads `key` once (`wkm`, then the one byte field its mode uses) and copies the bytes. Any failure while reading (a
+ * getter or proxy trap that throws, whatever it throws, one of this package's errors included) becomes `fallback()`:
+ * a key that cannot be read is a missing key, and the caller's error (which could quote anything) is never kept.
+ * With `mode`, a key of any other mode is `fallback()` too. The bytes read are then validated as usual.
  */
 function keyOf(key: unknown, side: "seal" | "open", fallback: () => Error, mode?: E2eeWkm): KeySnapshot {
   if (typeof key !== "object" || key === null) throw invalidInput("key", "type");
-  const raw = guard(
+  const raw = guardRead(
     () => {
       const k = key as Record<string, unknown>;
       const wkm = k.wkm;
@@ -144,7 +152,7 @@ function keyOf(key: unknown, side: "seal" | "open", fallback: () => Error, mode?
 /** Reads a payload reference once, checks its sizes and returns `SHA-256(iv || ct || kc)`. */
 function payloadDigestOf(payload: unknown): Bytes {
   if (typeof payload !== "object" || payload === null) throw invalidInput("envelope", "type");
-  const p = guard(
+  const p = guardRead(
     () => {
       const o = payload as Record<string, unknown>;
       return { iv: o.iv, ct: o.ct, kc: o.kc };
@@ -156,6 +164,13 @@ function payloadDigestOf(payload: unknown): Bytes {
   if (p.ct.length < GCM_TAG_LENGTH || p.ct.length > E2EE_LIMITS.ct) throw invalidInput("ciphertext", "length");
   assertBytes(p.kc, KC_LENGTH, "envelope");
   return payloadDigest(p.iv, p.ct, p.kc);
+}
+
+/** `options.provider`, read once (a getter that throws is `E2eeInvalidInput`). */
+function providerOf(options: unknown): CryptoProvider | undefined {
+  if (options === undefined) return undefined;
+  if (typeof options !== "object" || options === null) throw invalidInput("envelope", "type");
+  return guardRead(() => (options as { provider?: CryptoProvider }).provider, () => invalidInput("envelope", "type"));
 }
 
 /** `SHA-256(iv || ct || kc)`: the payload digest that ends `AAD_wk`. */
@@ -211,18 +226,21 @@ async function unwrapWith(ctx: AadContext, digest: Uint8Array, wk: Uint8Array, k
 
 /**
  * Wraps a 32-byte DEK for `ctx` and the payload it encrypts (`iv`, `ct`, `kc`: see the module comment for the exact
- * construction). A rekey passes the envelope it rewraps as `payload`.
+ * construction). Rewrapping an existing envelope passes it as `payload`, with the SAME `(scope, epoch, wkm)` it was
+ * sealed under: its AAD and `kc` bind all three, so a `wk` for another epoch or mode fails the payload on open. An
+ * epoch rotation or a change of mode (`upgrade-pq`) seals again under a new DEK instead.
  */
 export async function wrapDek(ctx: AadContext, payload: E2eePayloadRef, dek: Uint8Array, key: E2eeSealKey, options: { provider?: CryptoProvider } = {}): Promise<Bytes> {
   const c = ctxOf(ctx);
   encodeAad(c, AAD_LABEL_PAYLOAD);
   const digest = payloadDigestOf(payload);
   assertBytes(dek, DEK_LENGTH, "dek");
+  const provider = providerOf(options);
   const k = keyOf(key, "seal", () => invalidInput("key", "type"));
   const d = copy(dek);
   try {
     if (k.wkm !== c.wkm) throw invalidInput("key", "mismatch");
-    return await wrapWith(c, digest, d, k, options.provider);
+    return await wrapWith(c, digest, d, k, provider);
   } finally {
     zeroize(k.bytes, d);
   }
@@ -236,14 +254,18 @@ export async function unwrapDek(ctx: AadContext, envelope: E2eePayloadRef & { wk
   const c = ctxOf(ctx);
   encodeAad(c, AAD_LABEL_PAYLOAD);
   const digest = payloadDigestOf(envelope);
-  const wk = guard(() => (envelope as { wk: unknown }).wk, () => invalidInput("envelope", "type"));
+  const wk = guardRead(() => (envelope as { wk: unknown }).wk, () => invalidInput("envelope", "type"));
+  const provider = providerOf(options);
   const k = keyOf(key, "open", () => invalidInput("key", "type"));
+  let w: Bytes | undefined;
   try {
     if (k.wkm !== c.wkm) throw invalidInput("key", "mismatch");
     assertBytes(wk, E2EE_WK_LENGTH[c.wkm], "wk");
-    return await unwrapWith(c, digest, copy(wk), k, options.provider);
+    w = copy(wk);
+    return await unwrapWith(c, digest, w, k, provider);
   } finally {
-    zeroize(k.bytes);
+    // `wk` is ciphertext, but every copy this module makes is cleared all the same.
+    zeroize(k.bytes, w);
   }
 }
 
@@ -298,7 +320,7 @@ function snapshotValue(x: unknown): unknown {
  */
 function encodeFields(fields: unknown): Bytes {
   if (typeof fields !== "object" || fields === null || Array.isArray(fields) || fields instanceof Uint8Array) throw invalidInput("fields", "type");
-  const proto = guard(() => Object.getPrototypeOf(fields) as unknown, () => invalidInput("fields", "type"));
+  const proto = guardRead(() => Object.getPrototypeOf(fields) as unknown, () => invalidInput("fields", "type"));
   if (proto !== Object.prototype && proto !== null) throw invalidInput("fields", "type");
   return guard(
     () => {
@@ -318,12 +340,16 @@ function encodeFields(fields: unknown): Bytes {
  */
 function boundedFiles(files: unknown): string[] | undefined {
   if (files === undefined) return undefined;
-  if (!Array.isArray(files)) throw invalidAad("files", "type");
+  const isArray = guardRead(() => Array.isArray(files), () => invalidAad("files", "type"));
+  if (!isArray) throw invalidAad("files", "type");
+  const list = files as readonly unknown[];
   const seen = new Set<string>();
   const out: string[] = [];
-  const n = files.length;
+  // Every read of the caller's array (its length, each index: a getter or proxy trap may throw) is guarded; the
+  // typed errors for malformed or over-limit ids are raised outside the guard and kept.
+  const n = guardRead(() => list.length, () => invalidAad("files", "type"));
   for (let i = 0; i < n; i++) {
-    const f: unknown = i in files ? files[i] : undefined;
+    const f: unknown = guardRead(() => (i in list ? list[i] : undefined), () => invalidAad("files", "type"));
     if (typeof f === "string") {
       if (f.length > E2EE_LIMITS.fileId) throw invalidInput("envelope", "range");
       if (seen.has(f)) continue;
@@ -358,7 +384,7 @@ export type SealEnvelopeOptions = {
  */
 export async function sealEnvelope(options: SealEnvelopeOptions): Promise<E2eeEnvelope> {
   if (typeof options !== "object" || options === null) throw invalidInput("envelope", "type");
-  const o = guard(
+  const o = guardRead(
     () => ({ doc: options.doc, scope: options.scope, epoch: options.epoch, key: options.key as unknown, fields: options.fields as unknown, files: options.files as unknown, gid: options.gid as unknown, fv: options.fv as unknown, provider: options.provider }),
     () => invalidInput("envelope", "type"),
   );
@@ -425,8 +451,9 @@ type E2eeOpenedBase<T extends Record<string, unknown>> = {
 
 /**
  * An envelope opened through its `wk` (`openEnvelope`): the wrap was verified, so `wkm` says who could have written
- * it. `scope-aes-gcm`: a Scope Key holder wrote the whole envelope (payload included). `hpke-*`: anyone holding the
- * scope's public key could have.
+ * the payload. `scope-aes-gcm`: a Scope Key holder wrote the payload and everything its AAD binds (shard, table,
+ * docId, scope, epoch, wkm, files). `gid` and `fv` are NOT authenticated: anyone can change them without failing the
+ * open, so they are routing hints only. `hpke-*`: anyone holding the scope's public key could have written it.
  */
 export type E2eeOpened<T extends Record<string, unknown> = Record<string, unknown>> = E2eeOpenedBase<T> & {
   source: "wk";
@@ -435,8 +462,8 @@ export type E2eeOpened<T extends Record<string, unknown> = Record<string, unknow
 
 /**
  * An envelope opened with a DEK given by the caller (`openEnvelopeWithDek`): `wk` was NOT checked, so nothing here
- * says who wrote it (no `wkm`). Anyone holding that DEK can write a payload that opens this way; authenticity is that
- * of the DEK's source (for grants, PR 3: the grant's signature and the sigchain).
+ * says who wrote it (no `wkm`). Anyone holding that DEK can write a payload that opens this way. A signed grant (PR 3:
+ * the grant's signature and the sigchain) authenticates how the caller obtained the DEK, not who wrote the payload.
  */
 export type E2eeOpenedWithDek<T extends Record<string, unknown> = Record<string, unknown>> = E2eeOpenedBase<T> & {
   source: "dek";
@@ -458,20 +485,23 @@ function snapshot(x: object): { out: Record<string, unknown>; unknown: boolean }
   const src = x as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   let unknown = false;
-  for (const k of Object.keys(src)) {
+  // Every read of the caller's object is guarded (a getter or proxy trap that throws, whatever it throws, is
+  // `shape`); the limit errors are raised outside the guard and kept.
+  const read = <T>(fn: () => T): T => guardRead(fn, () => invalidEnvelope("shape"));
+  for (const k of read(() => Object.keys(src))) {
     if (!ENVELOPE_KEYS.has(k)) {
       unknown = true;
       continue;
     }
-    const value = src[k];
+    const value = read(() => src[k]);
     if (value instanceof Uint8Array) {
       // Bounded before copying: an oversized value costs nothing but this check.
-      if (value.length > E2EE_LIMITS.ct) throw invalidEnvelope("limit");
-      out[k] = copy(value);
-    }
-    else if (k === "files" && Array.isArray(value)) {
-      if (value.length > E2EE_LIMITS.files) throw invalidEnvelope("limit");
-      out[k] = Array.from(value);
+      if (read(() => value.length) > E2EE_LIMITS.ct) throw invalidEnvelope("limit");
+      out[k] = read(() => copy(value));
+    } else if (k === "files" && read(() => Array.isArray(value))) {
+      const files = value as readonly unknown[];
+      if (read(() => files.length) > E2EE_LIMITS.files) throw invalidEnvelope("limit");
+      out[k] = read(() => Array.from(files));
     } else out[k] = value;
   }
   return { out, unknown };
@@ -484,7 +514,7 @@ function snapshot(x: object): { out: Record<string, unknown>; unknown: boolean }
  */
 export function parseEnvelope(x: unknown): E2eeEnvelope {
   if (typeof x !== "object" || x === null || Array.isArray(x) || x instanceof Uint8Array) throw invalidEnvelope("shape");
-  const { out: e, unknown } = guard(() => snapshot(x), () => invalidEnvelope("shape"));
+  const { out: e, unknown } = snapshot(x);
   if (e.__e2ee !== undefined && e.__e2ee !== 1) throw unsupported("version");
   if (e.alg !== undefined && e.alg !== E2EE_ALG) throw unsupported("alg");
   if (e.wkm !== undefined && !(E2EE_WKMS as readonly unknown[]).includes(e.wkm)) throw unsupported("wkm");
@@ -500,21 +530,36 @@ export function parseEnvelope(x: unknown): E2eeEnvelope {
   return Object.freeze(e) as E2eeEnvelope;
 }
 
-/** The modes `expect.wkm` allows (default: `scope-aes-gcm` only). */
-function allowedWkms(expect: E2eeOpenExpect | undefined): readonly E2eeWkm[] {
-  if (expect !== undefined && (typeof expect !== "object" || expect === null)) throw invalidInput("expect", "type");
-  const w = expect?.wkm;
-  if (w === undefined) return ["scope-aes-gcm"];
-  const list = typeof w === "string" ? [w] : w;
-  if (!Array.isArray(list) || list.length === 0 || !list.every((m) => (E2EE_WKMS as readonly unknown[]).includes(m))) throw invalidInput("expect", "format");
-  return list;
+/**
+ * `expect`, read once into a plain object (a `wkm` list copied). Any failure while reading (a getter or proxy trap
+ * that throws) is `E2eeInvalidInput { what: "expect" }`.
+ */
+function expectOf(expect: unknown): { scope?: unknown; epoch?: unknown; wkm?: unknown } {
+  if (expect === undefined) return {};
+  if (typeof expect !== "object" || expect === null) throw invalidInput("expect", "type");
+  return guardRead(
+    () => {
+      const x = expect as Record<string, unknown>;
+      const w = x.wkm;
+      return { scope: x.scope, epoch: x.epoch, wkm: Array.isArray(w) ? Array.from(w as readonly unknown[]) : w };
+    },
+    () => invalidInput("expect", "type"),
+  );
 }
 
-/** The `expect` checks, before any key is asked for. */
-function checkExpected(envelope: E2eeEnvelope, expect: E2eeOpenExpect | undefined): void {
-  const wkms = allowedWkms(expect);
-  if (expect?.scope !== undefined && expect.scope !== envelope.scope) throw invalidEnvelope("scope");
-  if (expect?.epoch !== undefined && expect.epoch !== envelope.epoch) throw invalidEnvelope("epoch");
+/** The modes `expect.wkm` allows (default: `scope-aes-gcm` only). */
+function allowedWkms(w: unknown): readonly E2eeWkm[] {
+  if (w === undefined) return ["scope-aes-gcm"];
+  const list: unknown = typeof w === "string" ? [w] : w;
+  if (!Array.isArray(list) || list.length === 0 || !list.every((m) => (E2EE_WKMS as readonly unknown[]).includes(m))) throw invalidInput("expect", "format");
+  return list as E2eeWkm[];
+}
+
+/** The `expect` checks (on an `expectOf` snapshot), before any key is asked for. */
+function checkExpected(envelope: E2eeEnvelope, expect: { scope?: unknown; epoch?: unknown; wkm?: unknown }): void {
+  const wkms = allowedWkms(expect.wkm);
+  if (expect.scope !== undefined && expect.scope !== envelope.scope) throw invalidEnvelope("scope");
+  if (expect.epoch !== undefined && expect.epoch !== envelope.epoch) throw invalidEnvelope("epoch");
   if (!wkms.includes(envelope.wkm)) throw invalidEnvelope("wkm");
 }
 
@@ -558,8 +603,8 @@ export type E2eeOpenWithDekExpect = { scope?: string; epoch?: number };
 /**
  * Decrypts the payload with an already unwrapped DEK (grants: PR 3). The envelope is validated and copied; `wk` is
  * NOT checked, so the result is `source: "dek"` with no `wkm`: anyone holding this DEK could have written the
- * payload, and its authenticity is that of the DEK's source (a signed grant). `expect.wkm` is refused
- * (`E2eeInvalidInput expect`), since it could not mean anything here.
+ * payload. A signed grant authenticates how the caller got the DEK, never the payload's writer. `expect.wkm` is
+ * refused (`E2eeInvalidInput expect`), since it could not mean anything here. Options are read once.
  */
 export async function openEnvelopeWithDek<T extends Record<string, unknown> = Record<string, unknown>>(
   doc: E2eeDocContext,
@@ -569,12 +614,13 @@ export async function openEnvelopeWithDek<T extends Record<string, unknown> = Re
 ): Promise<E2eeOpenedWithDek<T>> {
   const env = parseEnvelope(envelope);
   const d = docOf(doc);
-  const expect = options.expect;
-  if (expect !== undefined && (typeof expect !== "object" || expect === null)) throw invalidInput("expect", "type");
-  if (expect !== undefined && (expect as E2eeOpenExpect).wkm !== undefined) throw invalidInput("expect", "format");
-  if (expect?.scope !== undefined && expect.scope !== env.scope) throw invalidEnvelope("scope");
-  if (expect?.epoch !== undefined && expect.epoch !== env.epoch) throw invalidEnvelope("epoch");
-  const opened = await decryptPayload<T>(d, env, dek, options.provider);
+  if (typeof options !== "object" || options === null) throw invalidInput("expect", "type");
+  const o = guardRead(() => ({ expect: options.expect as unknown, provider: options.provider }), () => invalidInput("expect", "type"));
+  const expect = expectOf(o.expect);
+  if (expect.wkm !== undefined) throw invalidInput("expect", "format");
+  if (expect.scope !== undefined && expect.scope !== env.scope) throw invalidEnvelope("scope");
+  if (expect.epoch !== undefined && expect.epoch !== env.epoch) throw invalidEnvelope("epoch");
+  const opened = await decryptPayload<T>(d, env, dek, o.provider);
   return { ...opened, source: "dek" };
 }
 
@@ -582,28 +628,34 @@ export async function openEnvelopeWithDek<T extends Record<string, unknown> = Re
  * Opens an envelope found on `doc` and returns its fields in clear with the mode that opened it. Only
  * `scope-aes-gcm` is accepted unless `expect.wkm` says otherwise (see `OpenEnvelopeOptions.expect`).
  *
- * The key (given or resolved) is read once. A key of another mode than the envelope's, or one whose fields cannot be
- * read, is `E2eeKeyMissing` (the key for this `(scope, epoch, wkm)` is not at hand); a key of the right mode but the
- * wrong size is `E2eeInvalidInput` (a caller bug).
+ * Options are read once (a getter that throws is `E2eeInvalidInput`). The key (given or resolved) is read once. A key
+ * of another mode than the envelope's, or one whose fields cannot be read (whatever the getter throws), is
+ * `E2eeKeyMissing` (the key for this `(scope, epoch, wkm)` is not at hand); a key of the right mode but the wrong
+ * size is `E2eeInvalidInput` (a caller bug).
  */
 export async function openEnvelope<T extends Record<string, unknown> = Record<string, unknown>>(options: OpenEnvelopeOptions): Promise<E2eeOpened<T>> {
-  const envelope = parseEnvelope(options.envelope);
-  const doc = docOf(options.doc);
-  checkExpected(envelope, options.expect);
+  if (typeof options !== "object" || options === null) throw invalidInput("envelope", "type");
+  const o = guardRead(
+    () => ({ doc: options.doc as unknown, envelope: options.envelope, key: options.key as unknown, expect: options.expect as unknown, provider: options.provider }),
+    () => invalidInput("envelope", "type"),
+  );
+  const envelope = parseEnvelope(o.envelope);
+  const doc = docOf(o.doc);
+  checkExpected(envelope, expectOf(o.expect));
   const ctx = envelopeContext(doc, envelope);
   // Validates the whole AAD (files order included) before asking for a key.
   encodeAad(ctx, AAD_LABEL_PAYLOAD);
   const ref: E2eeKeyRef = { scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm };
   const missing = () => fail("E2eeKeyMissing", { scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm });
-  const given = options.key;
+  const given = o.key;
   // A resolver is caller code: its own errors (which could quote anything) are replaced, ours pass through.
-  const resolved: unknown = typeof given === "function" ? await guardAsync(() => given(ref), missing) : given;
+  const resolved: unknown = typeof given === "function" ? await guardAsync(() => (given as E2eeKeyResolver)(ref), missing) : given;
   if (resolved === undefined || resolved === null) throw missing();
   const key = keyOf(resolved, "open", missing, envelope.wkm);
   let dek: Bytes | undefined;
   try {
-    dek = await unwrapWith(ctx, payloadDigest(envelope.iv, envelope.ct, envelope.kc), envelope.wk, key, options.provider);
-    const opened = await decryptPayload<T>(doc, envelope, dek, options.provider);
+    dek = await unwrapWith(ctx, payloadDigest(envelope.iv, envelope.ct, envelope.kc), envelope.wk, key, o.provider);
+    const opened = await decryptPayload<T>(doc, envelope, dek, o.provider);
     return { ...opened, source: "wk", wkm: envelope.wkm };
   } finally {
     zeroize(key.bytes, dek);

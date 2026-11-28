@@ -11,7 +11,7 @@
  */
 import { sealEnvelope, type E2eeDocContext } from "./envelope-crypto.ts";
 import type { E2eeEnvelope } from "./envelope.ts";
-import { assertBytes, invalidInput } from "./errors.ts";
+import { assertBytes, guardRead, invalidInput } from "./errors.ts";
 import type { CryptoProvider } from "./crypto/provider.ts";
 
 export type { E2eeEnvelope, E2eeWkm } from "./envelope.ts";
@@ -39,7 +39,10 @@ export type SealToPublicKeyOptions = {
  * (`openEnvelope({ ..., expect: { wkm } })` on a client holding it).
  */
 export async function sealToPublicKey(options: SealToPublicKeyOptions): Promise<E2eeEnvelope> {
-  const { wkm, publicKey, ...rest } = options;
+  if (typeof options !== "object" || options === null) throw invalidInput("envelope", "type");
+  // Read once, inside the error boundary: a getter that throws (whatever it throws) is `E2eeInvalidInput`, and
+  // `sealEnvelope` then reads this plain copy, never the caller's object again.
+  const { wkm, publicKey, ...rest } = guardRead(() => ({ ...options }), () => invalidInput("envelope", "type"));
   if (wkm !== "hpke-x25519" && wkm !== "hpke-x25519-mlkem768") throw invalidInput("key", "mismatch");
   // At the entry point, with a clear error: a key of the other mode's size never reaches HPKE.
   assertBytes(publicKey, PUBLIC_KEY_LENGTH[wkm], "publicKey");
