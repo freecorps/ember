@@ -1,0 +1,115 @@
+/**
+ * The canonical AAD of an envelope (docs/design/e2ee.md §3.2):
+ *
+ *   AAD = label || 0x00 || shard || 0x00 || table || 0x00 || docId || 0x00 || scope || 0x00 || epoch || 0x00 || wkm || 0x00 || files
+ *
+ * - `label` is `"ember-e2ee:v1"` for the payload and `"ember-e2ee:v1:wk"` for the wrapped DEK (domain separation:
+ *   the two never authenticate the same bytes);
+ * - every string is UTF-8 and must be well formed (no lone surrogate: TextEncoder would turn two different strings
+ *   into the same bytes) and free of U+0000 (the separator); `shard`, `table`, `docId` and `scope` are non-empty;
+ * - `epoch` is a safe integer ≥ 0 in canonical decimal (no sign, no leading zeros, no exponent);
+ * - `wkm` is one of `E2EE_WKMS`;
+ * - `files` is the FileIds joined by `,`, in strictly ascending order of their UTF-8 bytes (so no duplicates), each
+ *   non-empty and free of `,` and U+0000. No files (absent or `[]`) is the empty string, so the AAD then ends with
+ *   the last 0x00.
+ *
+ * With those rules the encoding is injective: the 0x00s split the fixed number of components, and `,` splits files.
+ */
+import { E2EE_WKMS, type E2eeWkm } from "../envelope.ts";
+import { invalidAad, type E2eeAadComponent } from "../errors.ts";
+import { compareBytes, concat, isWellFormed, utf8, type Bytes } from "./bytes.ts";
+
+export const AAD_LABEL_PAYLOAD = "ember-e2ee:v1";
+export const AAD_LABEL_WK = "ember-e2ee:v1:wk";
+
+export type AadContext = {
+  shard: string;
+  table: string;
+  docId: string;
+  scope: string;
+  epoch: number;
+  wkm: E2eeWkm;
+  files?: readonly string[] | undefined;
+};
+
+function component(name: E2eeAadComponent, value: unknown): Bytes {
+  if (typeof value !== "string") throw invalidAad(name, "type");
+  if (value.length === 0) throw invalidAad(name, "empty");
+  if (value.includes("\u0000")) throw invalidAad(name, "nul");
+  if (!isWellFormed(value)) throw invalidAad(name, "malformed");
+  return utf8(value);
+}
+
+/** Canonical decimal of an epoch. */
+export function encodeEpoch(epoch: unknown): string {
+  if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0 || Object.is(epoch, -0)) throw invalidAad("epoch", "range");
+  return String(epoch);
+}
+
+/** Checks one FileId and returns its UTF-8. */
+function fileBytes(id: unknown): Bytes {
+  const b = component("files", id);
+  if ((id as string).includes(",")) throw invalidAad("files", "comma");
+  return b;
+}
+
+/**
+ * `files` in canonical order (ascending UTF-8 bytes) without duplicates: what `sealEnvelope` stores. Invalid ids
+ * are refused.
+ */
+export function canonicalFiles(files: readonly string[] | undefined): string[] {
+  if (files === undefined) return [];
+  if (!Array.isArray(files)) throw invalidAad("files", "type");
+  const entries = files.map((id) => ({ id: id as string, b: fileBytes(id) }));
+  entries.sort((a, b) => compareBytes(a.b, b.b));
+  const out: string[] = [];
+  for (let i = 0; i < entries.length; i++) if (i === 0 || compareBytes(entries[i - 1]!.b, entries[i]!.b) !== 0) out.push(entries[i]!.id);
+  return out;
+}
+
+/** The `files` component: refuses anything not already canonical (unsorted or duplicated lists included). */
+function filesComponent(files: readonly string[] | undefined): Bytes {
+  if (files === undefined) return new Uint8Array(0);
+  if (!Array.isArray(files)) throw invalidAad("files", "type");
+  const parts: Bytes[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const b = fileBytes(files[i]);
+    if (i > 0) {
+      const c = compareBytes(parts[parts.length - 1]!, b);
+      if (c === 0) throw invalidAad("files", "duplicate");
+      if (c > 0) throw invalidAad("files", "order");
+    }
+    parts.push(b);
+  }
+  const out: Bytes[] = [];
+  parts.forEach((p, i) => {
+    if (i > 0) out.push(Uint8Array.of(0x2c));
+    out.push(p);
+  });
+  return concat(...out);
+}
+
+/** The canonical AAD bytes for `ctx` under `label` (see the module comment). */
+export function encodeAad(ctx: AadContext, label: typeof AAD_LABEL_PAYLOAD | typeof AAD_LABEL_WK = AAD_LABEL_PAYLOAD): Bytes {
+  if (label !== AAD_LABEL_PAYLOAD && label !== AAD_LABEL_WK) throw invalidAad("label", "malformed");
+  if (typeof ctx !== "object" || ctx === null) throw invalidAad("shard", "type");
+  if (!(E2EE_WKMS as readonly unknown[]).includes(ctx.wkm)) throw invalidAad("wkm", "malformed");
+  const SEP = Uint8Array.of(0);
+  return concat(
+    utf8(label),
+    SEP,
+    component("shard", ctx.shard),
+    SEP,
+    component("table", ctx.table),
+    SEP,
+    component("docId", ctx.docId),
+    SEP,
+    component("scope", ctx.scope),
+    SEP,
+    utf8(encodeEpoch(ctx.epoch)),
+    SEP,
+    utf8(ctx.wkm),
+    SEP,
+    filesComponent(ctx.files),
+  );
+}

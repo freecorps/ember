@@ -295,6 +295,23 @@
         "esbuild": "0.28.2",
       },
     },
+    "packages/e2ee": {
+      "name": "@freecorps/ember-e2ee",
+      "version": "0.9.0",
+      "dependencies": {
+        "@freecorps/ember-server": "workspace:*",
+        "@freecorps/ember-values": "workspace:*",
+        "@noble/ciphers": "2.4.0",
+        "@noble/curves": "2.4.0",
+        "@noble/hashes": "2.4.0",
+        "@noble/post-quantum": "0.7.1",
+      },
+      "devDependencies": {
+        "@cloudflare/vitest-plugin": "^1.5.1",
+        "@cloudflare/workers-types": "^5.20261104.1",
+        "wrangler": "^4.157.0",
+      },
+    },
     "packages/email": {
       "name": "@freecorps/ember-email",
       "version": "0.9.0",
@@ -1006,6 +1023,8 @@
 
     "@freecorps/ember-dashboard-sdk": ["@freecorps/ember-dashboard-sdk@workspace:packages/dashboard-sdk"],
 
+    "@freecorps/ember-e2ee": ["@freecorps/ember-e2ee@workspace:packages/e2ee"],
+
     "@freecorps/ember-email": ["@freecorps/ember-email@workspace:packages/email"],
 
     "@freecorps/ember-example-chat": ["@freecorps/ember-example-chat@workspace:examples/chat"],
@@ -1151,6 +1170,8 @@
     "@noble/curves": ["@noble/curves@2.4.0", "", { "dependencies": { "@noble/hashes": "2.4.0" } }, "sha512-P4/62zrgfH33CneE3Dn4WhJVA22YUU0eR51wKIan4NVRvwsA0YnPTwWGpNbpuacSujmSFLvyzpyuR30+fbq2Ew=="],
 
     "@noble/hashes": ["@noble/hashes@2.4.0", "", {}, "sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA=="],
+
+    "@noble/post-quantum": ["@noble/post-quantum@0.7.1", "", { "dependencies": { "@noble/ciphers": "2.4.0", "@noble/curves": "2.4.0", "@noble/hashes": "2.4.0" } }, "sha512-+P9981IiAnVh+rmcubozzVwrEy3XsN/tMhTnvsjV9VDaYpOnNCqWqKo2FLWxbu92YHfjGIlE5XnW175UK+ln+Q=="],
 
     "@nodable/entities": ["@nodable/entities@3.1.0", "", {}, "sha512-LsS/DjHr+uDM647Gru/cA8+J3a3HfhttwCKLyuoyN7yXTFCxKBtSgMQBvrW9yNPa2/zDRUNuGPaH5QUFoa4arQ=="],
 

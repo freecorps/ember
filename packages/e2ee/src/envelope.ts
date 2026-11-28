@@ -1,0 +1,106 @@
+/**
+ * `@freecorps/ember-e2ee/envelope`: the `E2eeEnvelope` v1 contract (docs/design/e2ee.md §3.2, §9.1).
+ *
+ * Light on purpose: types, the `v.*` validator, a type guard and size constants. No cryptography (no `@noble/*`), so
+ * any component, the Dashboard or the server can recognize and validate envelopes for free. Sealing and opening live
+ * in the package root (`sealEnvelope` / `openEnvelope`) and, public-key only, in `@freecorps/ember-e2ee/seal`.
+ */
+import { v, type FileId, type Infer } from "@freecorps/ember-values";
+
+/** Key-wrapping modes of `wk`. */
+export const E2EE_WKMS = ["scope-aes-gcm", "hpke-x25519", "hpke-x25519-mlkem768"] as const;
+export type E2eeWkm = (typeof E2EE_WKMS)[number];
+
+/** The only payload algorithm of v1. */
+export const E2EE_ALG = "aes-256-gcm" as const;
+export const E2EE_VERSION = 1 as const;
+
+/** Payload IV length (bytes). */
+export const E2EE_IV_LENGTH = 12;
+/** GCM tag length (bytes); `ct` is at least this long. */
+export const E2EE_TAG_LENGTH = 16;
+
+/**
+ * Exact `wk` length per mode:
+ * - `scope-aes-gcm`: salt (32) || AES-256-GCM(DEK) (32 + 16 tag) = 80;
+ * - `hpke-x25519`: enc (32) || HPKE ciphertext (32 + 16) = 80;
+ * - `hpke-x25519-mlkem768`: X-Wing enc (1120) || HPKE ciphertext (32 + 16) = 1168.
+ */
+export const E2EE_WK_LENGTH: Readonly<Record<E2eeWkm, number>> = Object.freeze({
+  "scope-aes-gcm": 80,
+  "hpke-x25519": 80,
+  "hpke-x25519-mlkem768": 1168,
+});
+
+export type E2eeEnvelope = {
+  /** Versioned structural marker (detection by clients, the Dashboard and audit). */
+  __e2ee: 1;
+  /** Payload algorithm. */
+  alg: "aes-256-gcm";
+  /** Scope that owns the key (`"org:acme"`, `"mailbox:mbx_01..."`, `"user:u_01..."`). */
+  scope: string;
+  /** Epoch of the scope key that wrapped `wk` (an integer ≥ 0). */
+  epoch: number;
+  /** The item's 256-bit DEK, wrapped as `wkm` says (sizes in `E2EE_WK_LENGTH`). */
+  wk: Uint8Array;
+  /** How `wk` is wrapped: by the symmetric Scope Key, or HPKE to the scope's public key (zero-access). */
+  wkm: E2eeWkm;
+  /** Grant item id (only when the item has extra grants in `e2ee_grants`). Not authenticated: see §3.2. */
+  gid?: string;
+  /** IV (12 bytes) of the payload. */
+  iv: Uint8Array;
+  /** AES-256-GCM ciphertext + 16-byte tag of the canonical JSON of the covered fields. */
+  ct: Uint8Array;
+  /**
+   * Opaque ids of the files (`v.file()`) referenced inside the payload, kept outside the ciphertext for R2 refcounts
+   * and bound in the AAD. Canonical: sorted by UTF-8 bytes, no duplicates; absent when there are none (absent and
+   * `[]` are the same AAD).
+   */
+  files?: FileId[];
+  /** Version of the encrypted field list (a short hash of the field names, for `reshape-fields`). Not authenticated. */
+  fv?: string;
+};
+
+/** `v.*` validator of the envelope's shape (sizes are checked by `isE2eeEnvelope`). */
+export const e2eeEnvelopeValidator = v.object({
+  __e2ee: v.literal(1),
+  alg: v.literal("aes-256-gcm"),
+  scope: v.string().nonempty(),
+  epoch: v.number().int().nonnegative(),
+  wk: v.bytes(),
+  wkm: v.union(v.literal("scope-aes-gcm"), v.literal("hpke-x25519"), v.literal("hpke-x25519-mlkem768")),
+  gid: v.optional(v.string()),
+  iv: v.bytes(),
+  ct: v.bytes(),
+  files: v.optional(v.array(v.file())),
+  fv: v.optional(v.string()),
+});
+
+// Compile-time check that the validator and the type agree.
+type _Check = [Infer<typeof e2eeEnvelopeValidator>] extends [E2eeEnvelope] ? ([E2eeEnvelope] extends [Infer<typeof e2eeEnvelopeValidator>] ? true : never) : never;
+const _check: _Check = true;
+void _check;
+
+/**
+ * Whether `x` is a structurally valid `E2eeEnvelope` v1: the validator's shape, an integer epoch within
+ * `Number.MAX_SAFE_INTEGER`, a 12-byte IV, a `ct` holding at least the tag, and the exact `wk` size of its `wkm`.
+ * Says nothing about authenticity: only opening it does.
+ */
+export function isE2eeEnvelope(x: unknown): x is E2eeEnvelope {
+  if (!e2eeEnvelopeValidator.validate(x).ok) return false;
+  const e = x as E2eeEnvelope;
+  return (
+    Number.isSafeInteger(e.epoch) &&
+    e.iv.length === E2EE_IV_LENGTH &&
+    e.ct.length >= E2EE_TAG_LENGTH &&
+    e.wk.length === E2EE_WK_LENGTH[e.wkm]
+  );
+}
+
+/**
+ * A document whose fields `K` of `T` are either in clear (no `_e2ee`) or sealed in `_e2ee` (and then absent).
+ * `if (!doc._e2ee)` narrows to the plaintext side.
+ */
+export type PlainOrEncrypted<T extends object, K extends keyof T = keyof T> =
+  | (T & { _e2ee?: undefined })
+  | (Omit<T, K> & { [P in K]?: undefined } & { _e2ee: E2eeEnvelope });

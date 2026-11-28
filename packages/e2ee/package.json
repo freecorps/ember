@@ -1,0 +1,80 @@
+{
+  "name": "@freecorps/ember-e2ee",
+  "version": "0.9.0",
+  "description": "End-to-end encryption for Ember: AES-256-GCM envelopes bound to their document by a canonical AAD, HPKE key wrapping (X25519 and the post-quantum hybrid X-Wing / ML-KEM-768), hybrid Ed25519 + ML-DSA-65 signatures, scrypt and blind indexes. Pure JS + WebCrypto: Workers, browsers, Node and React Native.",
+  "keywords": [
+    "ember",
+    "convex",
+    "cloudflare",
+    "workers",
+    "e2ee",
+    "encryption",
+    "hpke",
+    "ml-kem",
+    "ml-dsa",
+    "post-quantum",
+    "x-wing",
+    "zero-access"
+  ],
+  "homepage": "https://github.com/freecorps/ember/tree/main/packages/e2ee#readme",
+  "bugs": {
+    "url": "https://github.com/freecorps/ember/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/freecorps/ember.git",
+    "directory": "packages/e2ee"
+  },
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "@freecorps/ember-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./envelope": {
+      "@freecorps/ember-source": "./src/envelope.ts",
+      "types": "./dist/envelope.d.ts",
+      "default": "./dist/envelope.js"
+    },
+    "./seal": {
+      "@freecorps/ember-source": "./src/seal.ts",
+      "types": "./dist/seal.d.ts",
+      "default": "./dist/seal.js"
+    },
+    "./crypto": {
+      "@freecorps/ember-source": "./src/crypto/index.ts",
+      "types": "./dist/crypto/index.d.ts",
+      "default": "./dist/crypto/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "vitest run && vitest run -c vitest.workerd.config.ts"
+  },
+  "dependencies": {
+    "@freecorps/ember-server": "workspace:*",
+    "@freecorps/ember-values": "workspace:*",
+    "@noble/ciphers": "2.4.0",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
+    "@noble/post-quantum": "0.7.1"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.5.1",
+    "@cloudflare/workers-types": "^5.20261104.1",
+    "wrangler": "^4.157.0"
+  }
+}
