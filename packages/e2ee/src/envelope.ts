@@ -6,6 +6,7 @@
  * in the package root (`sealEnvelope` / `openEnvelope`) and, public-key only, in `@freecorps/ember-e2ee/seal`.
  */
 import { v, type FileId, type Infer } from "@freecorps/ember-values";
+import { isCanonicalFileList } from "./canonical.ts";
 
 /** Key-wrapping modes of `wk`. */
 export const E2EE_WKMS = ["scope-aes-gcm", "hpke-x25519", "hpke-x25519-mlkem768"] as const;
@@ -102,7 +103,9 @@ void _check;
 /**
  * Whether `x` is a structurally valid `E2eeEnvelope` v1: the validator's shape, an integer epoch within
  * `Number.MAX_SAFE_INTEGER`, a 12-byte IV, a `ct` holding at least the tag, a 32-byte `kc`, the exact `wk` size of
- * its `wkm`, and every `E2EE_LIMITS` bound. Says nothing about authenticity: only opening it does.
+ * its `wkm`, every `E2EE_LIMITS` bound, and `files` in canonical form (non-empty ids without `,` or U+0000, well
+ * formed, strictly ascending by UTF-8 bytes: what the AAD accepts). Says nothing about authenticity: only opening it
+ * does.
  */
 export function isE2eeEnvelope(x: unknown): x is E2eeEnvelope {
   if (!e2eeEnvelopeValidator.validate(x).ok) return false;
@@ -114,7 +117,7 @@ export function isE2eeEnvelope(x: unknown): x is E2eeEnvelope {
     e.ct.length <= E2EE_LIMITS.ct &&
     e.kc.length === E2EE_KC_LENGTH &&
     e.wk.length === E2EE_WK_LENGTH[e.wkm] &&
-    (e.files === undefined || e.files.every((f) => f.length <= E2EE_LIMITS.fileId))
+    (e.files === undefined || isCanonicalFileList(e.files, E2EE_LIMITS.fileId))
   );
 }
 

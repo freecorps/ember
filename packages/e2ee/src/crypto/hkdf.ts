@@ -20,7 +20,7 @@ export function hkdfExtract(salt: Uint8Array | undefined, ikm: Uint8Array): Byte
 export function hkdfExpand(prk: Uint8Array, info: Uint8Array, length: number): Bytes {
   assertAnyBytes(prk, "key");
   assertAnyBytes(info, "info");
-  if (!Number.isInteger(length) || length < 1 || length > 255 * SHA256_LENGTH) throw invalidInput("length", "range");
+  if (!Number.isSafeInteger(length) || length < 1 || length > 255 * SHA256_LENGTH) throw invalidInput("length", "range");
   if (prk.length < SHA256_LENGTH) throw invalidInput("key", "length", { expected: SHA256_LENGTH, got: prk.length });
   return guard(() => expand(nobleSha256, prk, info, length) as Bytes, () => cryptoFailed("hkdf"));
 }

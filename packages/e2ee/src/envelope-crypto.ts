@@ -36,7 +36,7 @@
 import { decodeJson, encodeJsonStable, v, type FileId } from "@freecorps/ember-values";
 import { E2EE_ALG, E2EE_LIMITS, E2EE_WK_LENGTH, E2EE_WKMS, isE2eeEnvelope, type E2eeEnvelope, type E2eeWkm } from "./envelope.ts";
 import { assertAnyBytes, assertBytes, decryptFailed, fail, guard, guardAsync, invalidAad, invalidEnvelope, invalidInput, unsupported, type DecryptFailedInfo } from "./errors.ts";
-import { AAD_LABEL_PAYLOAD, AAD_LABEL_WK, canonicalFiles, encodeAad, type AadContext } from "./crypto/aad.ts";
+import { AAD_LABEL_PAYLOAD, AAD_LABEL_WK, assertCanonicalFiles, canonicalFiles, encodeAad, type AadContext } from "./crypto/aad.ts";
 import { aesGcmDecrypt, aesGcmEncrypt, AES_256_KEY_LENGTH, generateAesKey, GCM_IV_LENGTH, GCM_TAG_LENGTH } from "./crypto/aes.ts";
 import { concat, constantTimeEqual, copy, fromUtf8, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
 import { hkdf, hkdfExpand, hkdfExtract, hmacSha256, sha256 } from "./crypto/hkdf.ts";
@@ -493,6 +493,8 @@ export function parseEnvelope(x: unknown): E2eeEnvelope {
   if (tooLong("scope") || tooLong("gid") || tooLong("fv")) throw invalidEnvelope("limit");
   if (e.ct instanceof Uint8Array && e.ct.length > E2EE_LIMITS.ct) throw invalidEnvelope("limit");
   if (Array.isArray(e.files) && e.files.some((f) => typeof f === "string" && f.length > E2EE_LIMITS.fileId)) throw invalidEnvelope("limit");
+  // The precise AAD error (order, duplicate, comma…) before the guard, which also requires the canonical form.
+  if (Array.isArray(e.files) && e.files.every((f) => typeof f === "string")) assertCanonicalFiles(e.files as string[]);
   if (!isE2eeEnvelope(e)) throw invalidEnvelope("shape");
   if (e.files) Object.freeze(e.files);
   return Object.freeze(e) as E2eeEnvelope;

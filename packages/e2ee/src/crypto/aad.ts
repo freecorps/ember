@@ -21,7 +21,8 @@
  */
 import { E2EE_WKMS, type E2eeWkm } from "../envelope.ts";
 import { invalidAad, type E2eeAadComponent } from "../errors.ts";
-import { compareBytes, concat, isWellFormed, utf8, type Bytes } from "./bytes.ts";
+import { compareBytes, isWellFormed } from "../canonical.ts";
+import { concat, utf8, type Bytes } from "./bytes.ts";
 
 export const AAD_LABEL_PAYLOAD = "ember-e2ee:v1";
 export const AAD_LABEL_WK = "ember-e2ee:v1:wk";
@@ -73,6 +74,15 @@ export function canonicalFiles(files: readonly string[] | undefined): string[] {
   const out: string[] = [];
   for (let i = 0; i < entries.length; i++) if (i === 0 || compareBytes(entries[i - 1]!.b, entries[i]!.b) !== 0) out.push(entries[i]!.id);
   return out;
+}
+
+/**
+ * Throws `E2eeInvalidAad` (`files`: `type`, `empty`, `nul`, `comma`, `malformed`, `order`, `duplicate`) unless
+ * `files` is already canonical. Internal: `parseEnvelope` uses it so an envelope with a non-canonical list is refused
+ * with the precise reason before the structural guard (which only says no).
+ */
+export function assertCanonicalFiles(files: readonly string[]): void {
+  filesComponent(files);
 }
 
 /** The `files` component: refuses anything not already canonical (unsorted or duplicated lists included). */

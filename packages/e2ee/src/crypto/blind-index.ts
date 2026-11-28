@@ -64,14 +64,14 @@ export function normalizeBlindIndexValue(value: string, normalize: BlindIndexNor
 /** The 16-byte blind index of `value`. */
 export function blindIndexBytes(scopeKey: Uint8Array, table: string, field: string, value: string, normalize: BlindIndexNormalization = "exact"): Bytes {
   const key = blindIndexKey(scopeKey, table, field);
-  const data = utf8(normalizeBlindIndexValue(value, normalize));
+  let data: Bytes | undefined;
+  let mac: Bytes | undefined;
   try {
-    const mac = hmacSha256(key, data);
-    const out = mac.slice(0, BLIND_INDEX_LENGTH);
-    zeroize(mac);
-    return out;
+    data = utf8(normalizeBlindIndexValue(value, normalize));
+    mac = hmacSha256(key, data);
+    return mac.slice(0, BLIND_INDEX_LENGTH);
   } finally {
-    zeroize(key, data);
+    zeroize(key, data, mac);
   }
 }
 

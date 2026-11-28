@@ -40,7 +40,11 @@ export const SCRYPT_HARD_LIMITS = Object.freeze({ maxMemory: 1024 * MiB, maxP: 4
 /** An explicit, caller-chosen ceiling (never a lower floor). */
 export type ScryptLimitOverrides = { maxMemory?: number; maxP?: number };
 
-const isPow2 = (n: number) => Number.isSafeInteger(n) && n > 1 && (n & (n - 1)) === 0;
+/**
+ * `n` a power of two in 2..2^30. Bounded before the bitwise test, which works on 32 bits (`2^32 + 4` would pass it);
+ * the memory ceiling keeps real values far below 2^30 anyway.
+ */
+const isPow2 = (n: number) => Number.isSafeInteger(n) && n > 1 && n <= 2 ** 30 && (n & (n - 1)) === 0;
 /** scrypt's memory: `128 · N · r` bytes. */
 export const scryptMemory = (params: Pick<ScryptParams, "N" | "r">): number => 128 * params.N * params.r;
 
@@ -113,23 +117,58 @@ function passphraseBytes(passphrase: string | Uint8Array): Bytes {
 }
 
 /**
+ * A progress callback. It may be async: a callback that throws, or returns a promise that rejects, fails the
+ * derivation with `E2eeCryptoFailed` (`kdf`) and its error is dropped (never an unhandled rejection).
+ */
+export type ScryptProgress = (fraction: number) => void | Promise<void>;
+
+/**
  * Derives a key from a passphrase with stored (or new) parameters. Async, yielding to the event loop; on the Web, run
  * it in a Worker (docs/design/e2ee.md §6.1) so the UI never stalls.
  */
 export async function deriveScryptKey(
   passphrase: string | Uint8Array,
   params: ScryptParams,
-  options: { onProgress?: (fraction: number) => void; limits?: ScryptLimitOverrides } = {},
+  options: { onProgress?: ScryptProgress; limits?: ScryptLimitOverrides } = {},
 ): Promise<Bytes> {
   validateScryptParams(params, options.limits);
+  const onProgress = options.onProgress;
+  if (onProgress !== undefined && typeof onProgress !== "function") throw invalidInput("scryptParams", "type");
   const pw = passphraseBytes(passphrase);
   // noble's own cap, just above what was validated (its count adds `128·r·p` and a little more).
   const maxmem = scryptMemory(params) + 2 * MiB;
+  // Every promise an async callback returns is observed: a rejection marks the derivation failed (the next progress
+  // tick throws, which aborts noble's loop), and the derivation waits for the pending ones before returning.
+  let failed = false;
+  const pending = new Set<Promise<unknown>>();
+  const progress = onProgress
+    ? (fraction: number) => {
+        if (failed) throw cryptoFailed("kdf");
+        const r: unknown = onProgress(fraction);
+        if (typeof r === "object" && r !== null && typeof (r as { then?: unknown }).then === "function") {
+          const watched: Promise<unknown> = Promise.resolve(r as PromiseLike<unknown>).then(
+            () => pending.delete(watched),
+            () => {
+              failed = true;
+              pending.delete(watched);
+            },
+          );
+          pending.add(watched);
+        }
+      }
+    : undefined;
+  let out: Bytes | undefined;
   try {
-    return (await guardAsync(
-      () => scryptAsync(pw, params.salt, { N: params.N, r: params.r, p: params.p, dkLen: params.dkLen, maxmem, ...(options.onProgress ? { onProgress: options.onProgress } : {}) }),
+    out = (await guardAsync(
+      () => scryptAsync(pw, params.salt, { N: params.N, r: params.r, p: params.p, dkLen: params.dkLen, maxmem, ...(progress ? { onProgress: progress } : {}) }),
       () => cryptoFailed("kdf"),
     )) as Bytes;
+    if (pending.size > 0) await Promise.all(pending);
+    if (failed) throw cryptoFailed("kdf");
+    return out;
+  } catch (e) {
+    zeroize(out);
+    throw e;
   } finally {
     zeroize(pw);
   }

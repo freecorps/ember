@@ -67,7 +67,12 @@ export const E2EE_UNAVAILABLE_WHAT = ["random", "subtle"] as const;
 export type E2eeUnavailableWhat = (typeof E2EE_UNAVAILABLE_WHAT)[number];
 export const E2EE_SIGNATURE_SUITES = ["classic", "pq-hybrid"] as const;
 
+/** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */
+const MAX_META_LENGTH = 512;
+
 const label = v.string();
+/** `scope` / `table` as echoed in `data`: the same bound `fail` enforces at runtime. */
+const meta = v.string().max(MAX_META_LENGTH);
 const sizes = v.optional(v.object({ expected: v.optional(v.number()), got: v.optional(v.number()) }));
 
 export const e2eeErrors = defineErrors({
@@ -93,9 +98,9 @@ export const e2eeErrors = defineErrors({
   E2eeDecryptFailed: {
     data: v.object({
       stage: label,
-      scope: v.optional(v.string()),
+      scope: v.optional(meta),
       epoch: v.optional(v.number()),
-      table: v.optional(v.string()),
+      table: v.optional(meta),
       wkm: v.optional(v.string()),
     }),
     message: "e2ee: decryption failed",
@@ -107,7 +112,7 @@ export const e2eeErrors = defineErrors({
   },
   /** No key was given (or resolved) for the envelope's `(scope, epoch, wkm)`, or the key resolver failed. */
   E2eeKeyMissing: {
-    data: v.object({ scope: v.string(), epoch: v.number(), wkm: v.string() }),
+    data: v.object({ scope: meta, epoch: v.number(), wkm: v.string() }),
     message: "e2ee: no key for this scope and epoch",
   },
   /** A signature did not verify (`assertSignature`). For the hybrid suite: at least one of the two did not. */
@@ -131,9 +136,25 @@ export const e2eeErrors = defineErrors({
 export type E2eeErrorCode = keyof typeof e2eeErrors;
 export const E2EE_ERROR_CODES = Object.keys(e2eeErrors) as readonly E2eeErrorCode[];
 
-/** Whether `e` is one of this package's errors (thrown here or received over the wire). */
+/**
+ * Whether `e` is one of this package's errors: one it built, or one received over the wire that holds nothing but
+ * what this package would have put there (its code, its fixed message, `data` within the closed labels). An
+ * `AppError` minted elsewhere with one of these codes but anything else in `message` or `data` (a provider, a
+ * resolver or a library quoting a secret) is not.
+ */
 export function isE2eeError(e: unknown): e is AppError<E2eeErrorCode, unknown> {
-  return typeof e === "object" && e !== null && typeof (e as { code?: unknown }).code === "string" && (E2EE_ERROR_CODES as readonly string[]).includes((e as { code: string }).code) && (e as { kind?: unknown }).kind === "app";
+  if (typeof e !== "object" || e === null) return false;
+  if (isOwnError(e)) return true;
+  try {
+    const x = e as { code?: unknown; kind?: unknown; message?: unknown; data?: unknown };
+    const code = x.code;
+    if (typeof code !== "string" || !(E2EE_ERROR_CODES as readonly string[]).includes(code) || x.kind !== "app") return false;
+    const c = code as E2eeErrorCode;
+    return x.message === (e2eeErrors[c] as unknown as { message?: string }).message && dataIsAllowed(c, x.data);
+  } catch {
+    // A getter that throws: not ours.
+    return false;
+  }
 }
 
 // ------------------------------------------------------------------------------------------------ internal
@@ -154,9 +175,6 @@ const RULES: { readonly [K in E2eeErrorCode]: Readonly<Record<string, FieldRule>
   E2eeCryptoUnavailable: { what: E2EE_UNAVAILABLE_WHAT },
   E2eeCryptoFailed: { stage: E2EE_CRYPTO_STAGES },
 };
-/** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */
-const MAX_META_LENGTH = 512;
-
 const isSize = (n: unknown): boolean => n === undefined || (typeof n === "number" && Number.isSafeInteger(n) && n >= 0);
 
 function dataIsAllowed(code: E2eeErrorCode, data: unknown): boolean {

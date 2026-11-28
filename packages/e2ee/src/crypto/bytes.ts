@@ -13,21 +13,7 @@ export const utf8 = (s: string): Bytes => encoder.encode(s) as Bytes;
 /** Strict UTF-8 decoding (throws on invalid sequences). */
 export const fromUtf8 = (b: Uint8Array): string => decoder.decode(b);
 
-/**
- * Whether `s` has no lone surrogate. TextEncoder turns each lone surrogate into U+FFFD, so two different strings
- * would encode to the same bytes: every string bound into an AAD or a KDF label must pass this.
- */
-export function isWellFormed(s: string): boolean {
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c >= 0xd800 && c <= 0xdbff) {
-      const d = s.charCodeAt(i + 1);
-      if (!(d >= 0xdc00 && d <= 0xdfff)) return false;
-      i++;
-    } else if (c >= 0xdc00 && c <= 0xdfff) return false;
-  }
-  return true;
-}
+export { compareBytes, isWellFormed } from "../canonical.ts";
 
 export function concat(...parts: Uint8Array[]): Bytes {
   let n = 0;
@@ -44,8 +30,14 @@ export function concat(...parts: Uint8Array[]): Bytes {
 /** A copy backed by a fresh ArrayBuffer (also guards against the caller mutating a shared buffer mid-operation). */
 export const copy = (b: Uint8Array): Bytes => new Uint8Array(b);
 
-/** Big-endian unsigned integer of `length` bytes (RFC 8017 I2OSP). `value` must fit. */
+/**
+ * Big-endian unsigned integer of `length` bytes (RFC 8017 I2OSP). Defined only for a safe integer
+ * `0 ≤ value < 256^length`: anything else is `E2eeInvalidInput` (`length`, `range`), never a silent truncation.
+ */
 export function i2osp(value: number, length: number): Bytes {
+  if (!Number.isSafeInteger(length) || length < 0 || length > 64) throw invalidInput("length", "range");
+  // 256^7 > 2^53: from 7 bytes on, every safe integer fits.
+  if (!Number.isSafeInteger(value) || value < 0 || (length < 7 && value >= 256 ** length)) throw invalidInput("length", "range");
   const out = new Uint8Array(length);
   let v = value;
   for (let i = length - 1; i >= 0; i--) {
@@ -76,13 +68,6 @@ export function isAllZero(b: Uint8Array): boolean {
 /** Overwrites key material in place. Best effort: JS engines may have copied it, but our own buffers are cleared. */
 export function zeroize(...buffers: Array<Uint8Array | undefined>): void {
   for (const b of buffers) b?.fill(0);
-}
-
-/** Byte-wise lexicographic order (memcmp), for canonical sorting. */
-export function compareBytes(a: Uint8Array, b: Uint8Array): number {
-  const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
-  return a.length - b.length;
 }
 
 export function hex(b: Uint8Array): string {
