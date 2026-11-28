@@ -427,6 +427,13 @@ describe("insert(table, doc, { id })", () => {
     });
   }
 
+  test("a callback that takes the id first leaves the insert refused (and nothing of either)", () => {
+    const e = fresh();
+    const id = makeIdMicros("plain", T0 * 1000, seededRandom(1));
+    expect(err(() => e.tx((db) => db.insert("plain", (i: string) => (db.insert("plain", { x: 0 }, { id: i }), { x: 1 }), { id })))).toMatchObject({ code: "DocumentExists" });
+    expect(e.sql(`SELECT count(*) AS n FROM "plain"`)[0]!.n).toBe(0);
+  });
+
   test("compact: another id on the same microsecond (row slot) is taken too", () => {
     const e = fresh({ tableStorage: "compact" });
     const a = makeIdMicros("plain", T0 * 1000, seededRandom(1));
@@ -626,6 +633,22 @@ describe("migrations", () => {
     expect(plan.steps.find((x) => x.op === "refuse")!.reason).toMatch(/_e2ee becomes required but 1 document\(s\) do not have it|field body was removed but documents still have it/);
     engine.runMutation(mutationGeneric({ handler: (ctx: any) => ctx.db.replace(a, { mailboxId: "mbx_1", _e2ee: env() }) }) as never, {});
     expect(steps(driver, required).ok).toBe(true);
+  });
+
+  test("optional: a field that becomes encrypted while encrypted documents hold it in clear is refused (invariant at rest)", () => {
+    const wide = { mailboxId: v.string(), body: v.string(), tag: v.optional(v.string()) };
+    const before = defineSchema({ tables: { m: defineTable(wide).e2ee({ mode: "optional", scope, fields: ["body"] }) } });
+    const after = defineSchema({ tables: { m: defineTable(wide).e2ee({ mode: "optional", scope, fields: ["body", "tag"] }) } });
+    const { driver, engine } = boot(before);
+    const ins = (doc: object) => engine.runMutation(mutationGeneric({ handler: (ctx: any) => ctx.db.insert("m", doc) }) as never, {}).value as string;
+    ins({ mailboxId: "mbx_1", body: "x", tag: "in clear, doc in clear" });
+    expect(steps(driver, after).ok).toBe(true);
+    const sealed = ins({ mailboxId: "mbx_1", tag: "in clear beside _e2ee", _e2ee: env() });
+    const plan = steps(driver, after);
+    expect(plan.ok).toBe(false);
+    expect(plan.steps).toContainEqual(expect.objectContaining({ op: "refuse", field: "tag", reason: expect.stringMatching(/tag becomes encrypted but 1 encrypted document\(s\) hold it in clear/) }));
+    engine.runMutation(mutationGeneric({ handler: (ctx: any) => ctx.db.patch(sealed, { tag: undefined }) }) as never, {});
+    expect(steps(driver, after).ok).toBe(true);
   });
 
   test("adding .e2ee({ mode: required }) to a table with documents in clear, or removing .e2ee() with encrypted ones, is refused", () => {

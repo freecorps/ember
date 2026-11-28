@@ -317,6 +317,21 @@ function planTable(
 
   if (prev && prev.idPrefix !== t.idPrefix) typeChange("_id", `id prefix changes ${prev.idPrefix} -> ${t.idPrefix}`);
 
+  // `.e2ee()` (invariant §2.2.1 at rest): a field that becomes encrypted must not sit in clear in a document that is
+  // already encrypted (an "optional" table allowed it while the field was in clear). Moving such data is a data
+  // migration (`ember e2ee migrate`, PR 7), never a deploy.
+  if (prev?.e2ee && t.e2ee && have.hasData && have.columns.has("_e2ee")) {
+    const was = new Set(prev.e2ee.fields);
+    for (const field of t.e2ee.fields) {
+      if (was.has(field) || !Object.hasOwn(prev.document.fields, field)) continue;
+      const inClear = `(${have.columns.has(field) ? `${q(field)} IS NOT NULL OR ` : ""}json_type("_json", ${lit(`$."${field}"`)}) IS NOT NULL)`;
+      const where = `"_e2ee" IS NOT NULL AND ${inClear}`;
+      if (!rows(driver, `SELECT 1 AS x FROM ${q(table)} WHERE ${where} LIMIT 1`).length) continue;
+      const n = Number(rows(driver, `SELECT count(*) AS n FROM ${q(table)} WHERE ${where}`)[0]!.n);
+      refuse.push({ op: "refuse", table, field, reason: `field ${field} becomes encrypted but ${n} encrypted document(s) hold it in clear beside _e2ee (re-seal them with it first: a data migration)` });
+    }
+  }
+
   // Fields in the new schema, as stored: `.e2ee()` tables (e2ee.ts) store `_e2ee`, `_bi_*`, and no encrypted field in
   // "required" mode, so enabling, tightening or dropping `.e2ee()` is planned like any field change (a new required
   // `_e2ee` with documents in clear is refused with their count; `_e2ee` removed with encrypted documents too).

@@ -1493,9 +1493,12 @@ class EngineImpl implements Engine {
       const micros = idMicros(id);
       if (micros === undefined) throw new EmberError("ValidationError", `insert(): ${id} does not carry a microsecond timestamp (generate it with makeIdMicros)`, { table: t.name });
       if (micros / 1000 > now + MAX_ID_SKEW_MS) throw new EmberError("ValidationError", `insert(): ${id} is from more than ${MAX_ID_SKEW_MS / 1000}s in the future`, { table: t.name });
+      idFree(t, id, micros);
+      return micros;
+    };
+    const idFree = (t: ReturnType<EngineImpl["table"]>, id: string, micros: number): void => {
       const taken = read(id) !== null || (t.storage.compact && tx.exec(`SELECT 1 AS x FROM ${q(t.name)} WHERE "_rowid" = ?`, micros).length > 0);
       if (taken) throw new EmberError("DocumentExists", `insert(): ${id} already exists in ${t.name}`, { table: t.name, id });
-      return micros;
     };
     const write = {
       ...db,
@@ -1523,6 +1526,8 @@ class EngineImpl implements Engine {
           const micros = ownId(t, id, options);
           const ct = micros / 1000;
           doc = normalize(t, id, ct, fieldsOf(build ? build(id) : value));
+          // The callback may have written: still free?
+          if (build) idFree(t, id, micros);
           if (t.storage.compact) {
             rowid = micros;
             this.topRowid.set(table, Math.max(this.topRowid.get(table) ?? 0, rowid));
