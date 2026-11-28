@@ -25,6 +25,13 @@ export function ulid(time: number, random: () => number): string {
 
 export const makeId = (prefix: string, time: number, random: () => number): string => `${prefix}_${ulid(time, random)}`;
 
+/**
+ * How far ahead of the shard's clock an id passed to `ctx.db.insert(table, doc, { id })` may be (clock skew): its
+ * timestamp becomes the document's `_creationTime`, and in compact storage its `_rowid`, which later inserts of the
+ * table never go below.
+ */
+export const MAX_ID_SKEW_MS = 60_000;
+
 /** Splits an id into prefix and ULID; undefined if malformed. */
 export function parseId(id: unknown): { prefix: string; ulid: string } | undefined {
   if (typeof id !== "string") return undefined;

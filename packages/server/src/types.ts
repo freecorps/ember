@@ -1,6 +1,7 @@
 // Runtime types shared by the engine, DDL, index-kind plugins and reactivity.
 
 import type { ColumnSpec, JSONValue } from "@freecorps/ember-values";
+import type { E2eeManifest } from "./e2ee.ts";
 
 export type Doc = Record<string, unknown> & { _id: string; _creationTime: number };
 
@@ -50,6 +51,11 @@ export interface TableLayout {
   column(field: string): Column | undefined;
   /** SQL expression reading a (possibly dotted) field path from a row (`rowRef` = table alias / `new` / `old`). */
   expr(path: string, rowRef?: string): string;
+  /**
+   * The table's `.e2ee()` config (docs/design/e2ee.md §4): its `"_e2ee"` column is NULL for a document in clear. An
+   * index kind reading one of `e2ee.fields` (`readsEncrypted`) should cover only those (`WHERE "_e2ee" IS NULL`).
+   */
+  e2ee?: E2eeManifest;
 }
 
 /** The claims of an identity when nothing declares them (no `ember/auth.config.ts`): any name, `unknown` values. */

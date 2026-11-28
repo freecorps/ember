@@ -32,7 +32,8 @@ import { compareValues, type JSONValue } from "@freecorps/ember-values";
 import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { readStorage, selectByIds } from "./storage.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeRow, fieldOf, layoutOf, type Layout } from "./layout.ts";
+import { decodeRow, fieldOf, tableLayout, type Layout } from "./layout.ts";
+import { isEncryptedDoc, readsEncrypted } from "./e2ee.ts";
 import type { SchemaManifest } from "./schema.ts";
 import type { Doc, IndexSpec, TableLayout } from "./types.ts";
 
@@ -111,9 +112,11 @@ const ENQUEUE_CONFLICT =
 
 /** The `backfill` statement of every external kind: one outbox row per document in the window. */
 export function externalBackfill(layout: TableLayout, spec: IndexSpec): string {
+  // `.e2ee()`: an index reading an encrypted field covers documents in clear only (never enqueues an encrypted one).
+  const clear = readsEncrypted(layout.e2ee, spec) ? ` AND "_e2ee" IS NULL` : "";
   return (
     `INSERT INTO "${OUTBOX_TABLE}" ("tbl", "idx", "doc_id", "seq") SELECT ${lit(layout.table)}, ${lit(spec.name)}, "_id", ((random() & 9007199254740990) + 1) ` +
-    `FROM ${q(layout.table)} WHERE "_rowid" > ?1 AND "_rowid" <= ?2 ${ENQUEUE_CONFLICT}`
+    `FROM ${q(layout.table)} WHERE "_rowid" > ?1 AND "_rowid" <= ?2${clear} ${ENQUEUE_CONFLICT}`
   );
 }
 const ENQUEUE_SQL = `INSERT INTO "${OUTBOX_TABLE}" ("tbl", "idx", "doc_id", "seq") VALUES (?, ?, ?, ((random() & 9007199254740990) + 1)) ${ENQUEUE_CONFLICT}`;
@@ -336,6 +339,7 @@ export function outboxFetch(
   const kind = spec && kinds.get(spec.kind);
   if (!t || !spec || !isExternalKind(kind)) throw Object.assign(new Error(`Unknown external index ${table}.${index}`), { code: "IndexNotFound" });
   const rows = readOutboxRows(driver, table, index, ids);
+  const skipsEncrypted = readsEncrypted(t.e2ee, spec);
   const isCurrent = (id: string) => {
     const ob = rows.get(id);
     return !!ob && claim != null && ob.sent === claim;
@@ -346,7 +350,7 @@ export function outboxFetch(
   let layout: Layout | undefined;
   if (wanted.length) {
     const exec = (sql: string, ...p: SqlValue[]) => driver.exec(sql, ...p).rows;
-    layout = layoutOf(table, t.document);
+    layout = tableLayout(table, t);
     docs = selectByIds(exec, table, readStorage(exec, table), wanted, layout.dataColumns.map(q).join(", "), OUTBOX_MAX_PARAMS);
   }
   const items: FetchedItem[] = [];
@@ -357,7 +361,10 @@ export function outboxFetch(
     const row = current ? docs.get(id) : undefined;
     if (row) {
       try {
-        doc = kind.external.document(spec, decodeRow(layout!, row));
+        const d = decodeRow(layout!, row);
+        // An encrypted document is never sent to the service (`.e2ee()` index over an encrypted field): it was
+        // enqueued only to delete what it held in clear before.
+        doc = skipsEncrypted && isEncryptedDoc(d) ? null : kind.external.document(spec, d);
       } catch {
         doc = null;
       }

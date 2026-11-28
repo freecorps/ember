@@ -8,7 +8,7 @@ import { AGGREGATE_INDEX, aggregateOfTable, groupFields } from "./aggregate.ts";
 import { q } from "./driver.ts";
 import { OUTBOX_DDL } from "./external.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { fieldOf, keyColumn, layoutOf, type Layout } from "./layout.ts";
+import { fieldOf, keyColumn, layoutOf, tableLayout, type Layout } from "./layout.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import type { Doc, IndexSpec, OwnedObject } from "./types.ts";
 
@@ -113,7 +113,7 @@ export function createTableSql(table: string, layout: Layout, t: TableManifest, 
 export type OwnedByIndex = { index: IndexSpec; objects: OwnedObject[] };
 
 /** Every object backing the table's indexes, grouped by index. */
-export function ownedObjects(table: string, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, layout = layoutOf(table, t.document), compact = false): OwnedByIndex[] {
+export function ownedObjects(table: string, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, layout = tableLayout(table, t), compact = false): OwnedByIndex[] {
   const out: OwnedByIndex[] = [];
   for (const spec of [CREATION_INDEX, ...t.indexes]) {
     if (spec === CREATION_INDEX && compact) {
@@ -142,7 +142,7 @@ export function ownedObjects(table: string, t: TableManifest, kinds: ReadonlyMap
 
 /** DDL for a brand-new table (all indexes ready, nothing to backfill). */
 export function createTableDdl(table: string, t: TableManifest, kinds: ReadonlyMap<string, IndexKind>, compact: CompactFormat | false = false): string[] {
-  const layout = layoutOf(table, t.document);
+  const layout = tableLayout(table, t);
   return [createTableSql(table, layout, t, compact), ...ownedObjects(table, t, kinds, layout, compact !== false).flatMap((o) => o.objects.map((x) => x.sql))];
 }
 

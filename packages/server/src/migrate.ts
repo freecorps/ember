@@ -35,11 +35,12 @@ import {
   type TableStorage,
 } from "./ddl.ts";
 import { STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
+import { isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { AGGREGATE_KIND, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
 import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE } from "./replica.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeRow, keyColumn, layoutOf, projectLayout } from "./layout.ts";
+import { decodeRow, keyColumn, tableLayout, type Layout, projectLayout } from "./layout.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import type { IndexSpec, OwnedObject } from "./types.ts";
 
@@ -298,7 +299,7 @@ function planTable(
   /** A `.replicated()` table in a shard that only holds a copy of it. */
   replicatedCopy = false,
 ): MigrationStep[] {
-  const layout = layoutOf(table, t.document);
+  const layout = tableLayout(table, t);
   const refuse: MigrationStep[] = [];
   const columnSteps: MigrationStep[] = [];
   const notes: MigrationStep[] = [];
@@ -316,9 +317,13 @@ function planTable(
 
   if (prev && prev.idPrefix !== t.idPrefix) typeChange("_id", `id prefix changes ${prev.idPrefix} -> ${t.idPrefix}`);
 
-  // Fields in the new schema.
-  for (const [field, f] of Object.entries(t.document.fields)) {
-    const pf = prev?.document.fields[field];
+  // Fields in the new schema, as stored: `.e2ee()` tables (e2ee.ts) store `_e2ee`, `_bi_*`, and no encrypted field in
+  // "required" mode, so enabling, tightening or dropping `.e2ee()` is planned like any field change (a new required
+  // `_e2ee` with documents in clear is refused with their count; `_e2ee` removed with encrypted documents too).
+  const doc = storedDocument(t.document, t.e2ee);
+  const prevDoc = prev && storedDocument(prev.document, prev.e2ee);
+  for (const [field, f] of Object.entries(doc.fields)) {
+    const pf = prevDoc && Object.hasOwn(prevDoc.fields, field) ? prevDoc.fields[field] : undefined;
     const col = layout.column(field);
     const actual = have.columns.get(field);
     if (!pf && prev) {
@@ -366,9 +371,9 @@ function planTable(
 
   // Fields that were removed.
   const removed = new Set<string>();
-  for (const field of Object.keys(prev?.document.fields ?? {})) if (!(field in t.document.fields)) removed.add(field);
+  for (const field of Object.keys(prevDoc?.fields ?? {})) if (!Object.hasOwn(doc.fields, field)) removed.add(field);
   for (const [c] of have.columns) {
-    if (c.startsWith("_") || c in t.document.fields) continue;
+    if (c.startsWith("_") || Object.hasOwn(doc.fields, c)) continue;
     removed.add(c);
   }
   for (const field of removed) {
@@ -547,7 +552,9 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
       // One read of the batch's rows (the index's own fields only, not whole documents): its size and last rowid are
       // the step's boundary.
       const fields = isDb ? indexFields(t, index)! : aggregateFields(spec as AggregateSpec);
-      const { layout, select } = projectLayout(layoutOf(table, t.document), fields);
+      // An aggregate reading an encrypted field also reads `_e2ee` (to leave encrypted documents out, below).
+      const clearOnly = !isDb && readsEncrypted(t.e2ee, spec!);
+      const { layout, select } = projectLayout(tableLayout(table, t), clearOnly ? [...fields, "_e2ee"] : fields);
       const batch = rows(
         driver,
         `SELECT "_rowid", ${select} FROM ${q(table)} WHERE "_rowid" > ? AND "_rowid" <= ? ORDER BY "_rowid" LIMIT ?`,
@@ -568,7 +575,10 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
       } else if (processed > 0) {
         // Live writes skip rows in (cursor, until]; the batch's documents are added here once, one write per group.
         const agg = new AggregateMaintainer((sql, ...p) => driver.exec(sql, ...p).rows, table, t.document);
-        agg.addAll(spec as AggregateSpec, batch.map((row) => decodeRow(layout, row)));
+        let docs = batch.map((row) => decodeRow(layout, row));
+        // `.e2ee()`: an aggregate reading an encrypted field counts documents in clear only.
+        if (clearOnly) docs = docs.filter((d) => !isEncryptedDoc(d));
+        agg.addAll(spec as AggregateSpec, docs);
       }
     } else {
       // A kind's own backfill statement reads the window itself: only its boundary here.
@@ -582,7 +592,7 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
       processed = Number(boundary.n);
       end = boundary.m === null ? until : Number(boundary.m);
       if (processed > 0 && spec) {
-        const sql = kinds.get(spec.kind)?.backfill?.(layoutOf(table, t.document), spec);
+        const sql = kinds.get(spec.kind)?.backfill?.(tableLayout(table, t), spec);
         if (sql) driver.exec(sql, cursor, end);
       }
     }
@@ -661,7 +671,7 @@ export function compactTables(driver: SqlDriver, m: SchemaManifest, kinds: Reado
 }
 
 function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: IntrospectedTable, kinds: ReadonlyMap<string, IndexKind>, hasData: boolean): string | undefined {
-  const layout = layoutOf(table, t.document);
+  const layout = tableLayout(table, t);
   const tmp = `${table}__compacting`;
   driver.exec(`DROP TABLE IF EXISTS ${q(tmp)}`);
   // Converted tables are compact format 2: the conversion is the format-2 path as it was (the key column is copied).
@@ -707,7 +717,7 @@ export function toClassic(driver: SqlDriver, table: string, t: TableManifest, ki
     pinClassic(driver, [table]);
     const have = introspect(driver).tables.get(table);
     if (!have || !have.storage.compact) return false;
-    const layout = layoutOf(table, t.document);
+    const layout = tableLayout(table, t);
     const tmp = `${table}__declassing`;
     driver.exec(`DROP TABLE IF EXISTS ${q(tmp)}`);
     driver.exec(createTableSql(tmp, layout, t, false));
@@ -760,7 +770,7 @@ function copyComputingCreationKey(driver: SqlDriver, table: string, tmp: string,
 }
 
 /** Makes `_creationTime` unique at µs resolution, in key order: a document sharing its µs moves to the next free one. */
-function spreadCreationTimes(driver: SqlDriver, table: string, t: TableManifest, layout: ReturnType<typeof layoutOf>): void {
+function spreadCreationTimes(driver: SqlDriver, table: string, t: TableManifest, layout: Layout): void {
   const indexes = dbIndexesOf(t).map((i) => ({ column: keyColumn(i.name), fields: indexFields(t, i.name)!, sparse: i.sparse === true }));
   let prev = -SAFE;
   // Only the creation times in key order; a whole document is read only when it has to move.

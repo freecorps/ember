@@ -2,7 +2,7 @@
 // Pages by `_rowid` (every Ember table has it); schema tables are decoded to documents, internal tables (`_jobs`,
 // `_files`, ...) come back as raw rows. Index key BLOB columns are never returned.
 
-import { decodeRow, layoutOf } from "@freecorps/ember-server";
+import { decodeRow, tableLayout } from "@freecorps/ember-server";
 import type { SchemaManifest, SqlDriver, SqlValue } from "./engine-types.ts";
 
 export const BROWSE_MAX_LIMIT = 200;
@@ -59,7 +59,7 @@ export function browse(driver: SqlDriver, manifest: SchemaManifest, table: strin
   const res = driver.exec(`SELECT ${key} AS __cursor, * FROM ${q(table)} WHERE ${key} > ?${filter} ORDER BY ${key} LIMIT ?`, after, n + 1);
   const page = res.rows.slice(0, n);
   const done = res.rows.length <= n;
-  const layout = t ? layoutOf(table, t.document) : null;
+  const layout = t ? tableLayout(table, t) : null;
   const rows = page.map((r) => {
     const { __cursor: _c, ...row } = r;
     if (layout) return decodeRow(layout, row as Record<string, SqlValue>);

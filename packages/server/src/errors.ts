@@ -42,7 +42,9 @@ export type EmberErrorCode =
   /** Import: documents sent to a table that `import/begin` did not prepare. */
   | "ImportNotBegun"
   /** A write to a replica table (`auth:member`, ...): only its source's replication writes it. */
-  | "ReadOnlyTable";
+  | "ReadOnlyTable"
+  /** `ctx.db.insert(table, doc, { id })` with an id a document already has (an insert never overwrites). */
+  | "DocumentExists";
 
 /** A typed engine error. `code` is stable and goes on the wire (`{code, message, data?, kind?}`). */
 export class EmberError<Code extends string = EmberErrorCode> extends Error {

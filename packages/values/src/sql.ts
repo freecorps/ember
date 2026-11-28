@@ -8,12 +8,16 @@
 //   bytes   bytes                                  -> BLOB
 // plus optionally `null`. A field that is both optional and nullable lives in JSON (NULL could not tell
 // "absent" from null). Everything else (objects, arrays, records, any, mixed unions) lives in JSON.
+//
+// One more class is never inferred from a shape: `json` (TEXT holding one value as Ember's tagged JSON text), for a
+// system field the server gives its own column (`_e2ee`, docs/design/e2ee.md §4.2).
 
+import { parseValue, stringifyValue } from "./json.ts";
 import { literalValue, type FieldShape, type Shape } from "./shape.ts";
 
 export type SqlValue = null | number | string | Uint8Array;
 
-export type ColumnClass = "text" | "real" | "int64" | "boolean" | "bytes";
+export type ColumnClass = "text" | "real" | "int64" | "boolean" | "bytes" | "json";
 export type SqlColumnType = "TEXT" | "REAL" | "INTEGER" | "BLOB";
 
 export type ColumnSpec = {
@@ -31,6 +35,7 @@ export const SQL_TYPE: Record<ColumnClass, SqlColumnType> = {
   int64: "TEXT",
   boolean: "INTEGER",
   bytes: "BLOB",
+  json: "TEXT",
 };
 
 function classOf(shape: Shape): ColumnClass | "null" | undefined {
@@ -90,6 +95,8 @@ export function toSqlValue(cls: ColumnClass, x: unknown): SqlValue | typeof ESCA
       return x ? 1 : 0;
     case "bytes":
       return x as Uint8Array;
+    case "json":
+      return stringifyValue(x);
   }
 }
 
@@ -107,6 +114,8 @@ export function fromSqlValue(cls: ColumnClass, x: SqlValue | bigint | ArrayBuffe
       return x === 1 || x === 1n || x === "1";
     case "bytes":
       return x instanceof Uint8Array ? x : new Uint8Array(x as ArrayBuffer);
+    case "json":
+      return parseValue(String(x));
   }
 }
 

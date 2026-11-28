@@ -9,6 +9,8 @@
 //   "_k_<index>"      BLOB                 encoded key [fields..., _creationTime, _id] per db index (and by_creation_time,
 //                                          except in compact format 3: storage.ts)
 //   "_legacy"         INTEGER              compact tables converted from classic ones: 1 on rows written before
+//   "_e2ee"           TEXT                 `.e2ee()` tables only (e2ee.ts): the envelope as tagged JSON, NULL in clear
+//   "_bi_<name>"      TEXT                 `.e2ee()` blind indexes (base64url HMACs written by the client)
 
 import {
   columnSpecFor,
@@ -21,6 +23,7 @@ import {
   type ObjectShape,
 } from "@freecorps/ember-values";
 import { lit, q, type SqlRow, type SqlValue } from "./driver.ts";
+import { E2EE_FIELD, storedDocument, type E2eeManifest } from "./e2ee.ts";
 import type { Column, Doc, TableLayout } from "./types.ts";
 
 /** Above this many scalar fields, the rest live in `_json` (SQLite allows 2000 columns; DO SQLite 100). */
@@ -41,17 +44,35 @@ export interface Layout extends TableLayout {
   bytesColumns: readonly string[];
 }
 
-export function layoutOf(table: string, document: ObjectShape): Layout {
+/**
+ * The layout of `document`. `e2ee`: the table's `.e2ee()` manifest, `document` then being its stored document
+ * (`tableLayout` does both): `_e2ee` gets its own TEXT column (class `json`) and the `_bi_*` fields their TEXT columns,
+ * past the `MAX_USER_COLUMNS` cap (they are system columns).
+ */
+export function layoutOf(table: string, document: ObjectShape, e2ee?: E2eeManifest): Layout {
   const columns: Column[] = [];
+  let user = 0;
   for (const [field, f] of Object.entries(document.fields)) {
-    if (columns.length >= MAX_USER_COLUMNS) break;
+    if (e2ee && field.startsWith("_")) {
+      if (field === E2EE_FIELD) columns.push({ field, spec: { cls: "json", sqlType: "TEXT", nullable: false, optional: f.optional } });
+      else {
+        const spec = columnSpecFor(f);
+        if (spec) columns.push({ field, spec });
+      }
+      continue;
+    }
+    if (user >= MAX_USER_COLUMNS) continue;
     const spec = columnSpecFor(f);
-    if (spec) columns.push({ field, spec });
+    if (spec) {
+      columns.push({ field, spec });
+      user++;
+    }
   }
   const byField = new Map(columns.map((c) => [c.field, c]));
   return {
     table,
     document,
+    ...(e2ee ? { e2ee } : {}),
     columns,
     fieldOrder: Object.keys(document.fields),
     dataColumns: dataColumnsOf(columns),
@@ -63,6 +84,11 @@ export function layoutOf(table: string, document: ObjectShape): Layout {
       return `json_extract(${p}"_json", ${lit("$." + path.split(".").map((s) => `"${s}"`).join("."))})`;
     },
   };
+}
+
+/** The layout of a table of a manifest: `layoutOf` over its stored document (`.e2ee()` tables: e2ee.ts). */
+export function tableLayout(table: string, t: { document: ObjectShape; e2ee?: E2eeManifest }): Layout {
+  return t.e2ee ? layoutOf(table, storedDocument(t.document, t.e2ee), t.e2ee) : layoutOf(table, t.document);
 }
 
 /** The columns `decodeRow` reads, given a layout's typed columns (`Layout.dataColumns`). */
