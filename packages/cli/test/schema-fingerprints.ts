@@ -7,6 +7,8 @@ import { compileSchema, sha256Hex, type SchemaDefinition } from "@freecorps/embe
 type AnySchema = SchemaDefinition<any, any>;
 export type Fingerprint = { hash: string; classic: string; compact2: string; compact3: string };
 
+/** Loaded by path (outside this package's TypeScript project: other workspaces' sources). */
+const load = (path: string): Promise<Record<string, unknown>> => import(/* @vite-ignore */ new URL(path, import.meta.url).href);
 const isSchema = (x: unknown): x is AnySchema => typeof x === "object" && x !== null && "manifest" in x && "indexKinds" in x;
 
 /** Every schema: the examples' apps, the server fixtures, the email schema and each official component's schema. */
@@ -16,10 +18,10 @@ export async function schemas(): Promise<Record<string, AnySchema>> {
     if (!isSchema(x)) throw new Error(`${name}: not a schema`);
     out[name] = x;
   };
-  for (const app of ["chat", "email-lite", "files-auth-jobs", "todo"]) add(`examples/${app}`, (await import(`../../../examples/${app}/ember/schema.ts`)).default);
-  add("apps/example-expo", (await import("../../../apps/example-expo/ember/schema.ts")).default);
-  add("server/test/fixtures", (await import("../../server/test/fixtures.ts")).schema);
-  add("email", (await import("../../email/src/schema.ts")).emailSchema);
+  for (const app of ["chat", "email-lite", "files-auth-jobs", "todo"]) add(`examples/${app}`, (await load(`../../../examples/${app}/ember/schema.ts`)).default);
+  add("apps/example-expo", (await load("../../../apps/example-expo/ember/schema.ts")).default);
+  add("server/test/fixtures", (await load("../../server/test/fixtures.ts")).schema);
+  add("email", (await load("../../email/src/schema.ts")).emailSchema);
   const components: Array<[string, string]> = [
     ["agent", "agent"],
     ["analytics", "analytics"],
@@ -35,8 +37,8 @@ export async function schemas(): Promise<Record<string, AnySchema>> {
     ["workflows", "workflows"],
   ];
   for (const [pkg, name] of components) {
-    const mod = (await import(`../../${pkg}/src/component.ts`)) as Record<string, { schema?: unknown }>;
-    add(`components/${pkg}`, mod[name]!.schema);
+    const mod = (await load(`../../${pkg}/src/component.ts`)) as Record<string, { schema?: unknown } | undefined>;
+    add(`components/${pkg}`, mod[name]?.schema);
   }
   return out;
 }
