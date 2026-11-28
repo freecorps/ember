@@ -389,11 +389,11 @@ Consulta de busca do usuário: query("fatura outubro", { filter: { mailboxId } }
 - **Ponto de extensão genérico no `EmberClient` (`packages/client`):**
   - `plugins?: ClientPlugin[]` com hooks agnósticos a crypto:
     - `beforeMutation(fn, args, ctx)` → retorna `{ wireArgs, optimisticArgs }` (permite rodar updates otimistas em **plaintext** na UI enquanto despacha e enfileira offline o `wireArgs` **cifrado**!).
-    - `afterResult(fn, value, ctx)` → decifra e reidrata `_e2ee` em snapshots, patches (`rowdiff`/`vdiff`), `paginate()` e `httpFirst`. Para evitar re-decifrar linhas inalteradas num patch sem jamais burlar autenticação, a chave do cache de decifragem é o **digest SHA-256 do envelope autenticado completo e de todos os campos vinculados na AAD** (`shard`, `table`, `docId`, `scope`, `epoch`, `wkm`, `wk`, `iv`, `ct`, `sorted(files)`); qualquer alteração em `ct`, `wk`, `_e2ee.files` ou na AAD gera *cache miss* e obriga nova verificação GCM (que falha em caso de adulteração).
+    - `afterResult(fn, value, ctx)` → decifra e reidrata `_e2ee` em snapshots, patches (`rowdiff`/`vdiff`), `paginate()` e `httpFirst`. Para evitar re-decifrar linhas inalteradas num patch sem jamais burlar autenticação, a chave do cache de decifragem é o **digest SHA-256 do envelope autenticado completo e de todos os campos vinculados na AAD** (`shard`, `table`, `docId`, `scope`, `epoch`, `wkm`, `wk`, `iv`, `ct`, `sorted(files)`); qualquer alteração em `ct`, `wk`, `_e2ee.files` ou na AAD gera *cache miss* e obriga nova verificação GCM (que falha em caso de adulteração). **Proteção em estado trancado:** `afterResult` **recusa qualquer *cache hit* enquanto o cliente estiver trancado (`locked`)**, e `lock()`, `signOut` e `authExpired` **limpam integralmente o cache de plaintext decifrado** (bem como o índice FTS5 `:memory:` no Worker) em todas as abas.
     - `wrapFileUpload` / `wrapFileDownload` → streaming AEAD em chunks sobre `client.files`.
 - **Coordenação `multiTab` (`packages/client/src/multitab.ts`):**
   - **Nunca** grava chaves em `localStorage` nem `IndexedDB` em claro.
-  - Quando o usuário desbloqueia a aba A, a aba B (mesma origem + mesma identidade verificada) pede unlock via `BroadcastChannel` usando troca efêmera em RAM (ou a aba líder mantém a chave desbloqueada em memória enquanto aberta); no `signOut` ou `lock()`, o broadcast zera todas as abas instantaneamente.
+  - Quando o usuário desbloqueia a aba A, a aba B (mesma origem + mesma identidade verificada) pede unlock via `BroadcastChannel` usando troca efêmera em RAM (ou a aba líder mantém a chave desbloqueada em memória enquanto aberta); no `signOut`, `authExpired` ou `lock()`, o broadcast zera as chaves **e limpa o cache de plaintext decifrado** em todas as abas instantaneamente.
 
 ---
 
@@ -427,11 +427,17 @@ Qualquer componente (`defineComponent`) pode suportar E2EE sem depender do motor
 
 Para fechar o ataque de **split-view** (servidor malicioso mostrando uma `user_sigchain` / `org_sigchain` para Alice e outra para Bob):
 
-1. **Append-only Merkle Tree (RFC 6962 / estilo Proton KT):**
-   - Cada atualização de cabeça de sigchain (`user` ou `org`) gera uma folha `H(0x00 || entityId || seq || sigchainHash || timestamp)` num Merkle Log append-only (`kt_log` por org + opcionalmente global em lotes periódicos via alarm/cron para não pressionar `global:main`).
-   - O servidor produz **Signed Tree Heads (STHs)** assinados pela chave do log.
-2. **Verificação no Cliente:**
-   - Ao ler uma chave pública ou verificar uma sigchain, o cliente valida a **prova de inclusão** (*audit path*) na árvore e a **prova de consistência** entre o último STH visto e o novo STH (detecta qualquer tentativa de reescrever histórico).
+1. **Verifiable Key Directory — Sparse Merkle Tree (SMT) + Append-Only Merkle Log (CONIKS / Proton KT):**
+   - Apenas uma árvore cronológica append-only (RFC 6962) prova que `(entityId, seq)` existiu no passado, mas **não** prova que `seq` ainda é a cabeça mais recente daquela entidade (um servidor malicioso poderia devolver uma chave antiga já revogada/rotacionada com prova de inclusão válida).
+   - Por isso o diretório combina duas estruturas vinculadas atomicamente em cada **Signed Tree Head (STH)** = `(treeSize, logRoot, mapRoot, timestamp, sig)`:
+     - **Verifiable Map (SMT) indexado por `SHA-256(entityId)`:** armazena exatamente **uma única entrada autoritativa por entidade (`user` ou `org`)** apontando para a cabeça mais recente `(latestSeq, latestSigchainHash, timestamp)`. Como cada `entityId` ocupa uma posição única na SMT, é impossível servir uma folha superada (`seq < latestSeq`) sob o `mapRoot` atual.
+     - **Append-Only Merkle Log (RFC 6962):** cada atualização de `mapRoot` (gerada em lotes periódicos via alarm/cron no shard da org e no diretório para não pressionar `global:main`) entra como folha `H(0x00 || epochSeq || mapRoot || timestamp)` no log cronológico append-only (`logRoot`).
+2. **Verificação no Cliente (inclusive em primeiro contato):**
+   - Ao ler a chave pública ou sigchain de qualquer entidade (`user` ou `org`), inclusive em **primeiro contato** (onde ainda não existe pin local), o cliente **não** aceita apenas prova de inclusão cronológica + consistência de STH. Ele exige e valida:
+     1. **Prova na SMT** sob o `mapRoot` do STH atual ligando `SHA-256(entityId) → (latestSeq, latestSigchainHash)`;
+     2. **Atualidade da cabeça:** o `seq` e o hash da sigchain recebida precisam ser **exatamente iguais** a `(latestSeq, latestSigchainHash)` na SMT — qualquer chave ou cabeça superada (`seq !== latestSeq` ou hash divergente) é **rejeitada** (`KtSupersededKeyError`);
+     3. **Prova de inclusão do `mapRoot`** no log append-only (`logRoot`) + **prova de consistência** entre o último STH visto e o novo STH (e contra o witness na etapa 3);
+     4. **Pinning monotônico local (`lastSeq`):** para `org_sigchain` (§5.3) e para `user_sigchain` já visitadas anteriormente, o cliente mantém pin de `lastSeq` e recusa qualquer resposta com `latestSeq < pinnedLastSeq` (o pin de `org_sigchain` protege especificamente contra rollback/downgrade da org; a SMT protege tanto orgs quanto leituras de chave de usuário em primeiro contato).
 3. **Verificação Obrigatória contra Witness Independente (`KeyTransparencyWitness`):**
    - Um servidor malicioso sozinho ainda poderia assinar duas cadeias de STHs coerentes para usuários diferentes (*split-view*), pois as provas de inclusão e consistência passariam contra o último STH de cada cliente isoladamente. Por isso, **a detecção de split-view exige um witness independente** (ex.: um Worker em outra conta/infra, log público ou quórum de witnesses) + gossip complementar via canal `ephemeral`:
      - **Protocolo de avanço atômico do Witness:**
@@ -528,10 +534,10 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
 - **Objetivo:** DX transparente no cliente: UI lê/escreve plaintext mesmo com E2EE ligado, updates otimistas funcionam em plaintext, `rowdiff`/`vdiff`/`paginate` decifram com cache indexado pelo digest SHA-256 do envelope autenticado completo (`ct`, `iv`, `wk`, `files` e todos os campos da AAD, garantindo que nenhum *cache hit* burle verificação GCM), e `multiTab` compartilha unlock em RAM sem gravar chaves em `localStorage`.
 - **Arquivos principais:**
   - `packages/client/src/client.ts` (hook genérico `plugins: ClientPlugin[]` — zero import de crypto no `client`!)
-  - `packages/e2ee/src/client-plugin.ts` (codec de mutations/queries/patches, cache de decifragem vinculado ao envelope autenticado completo, enforcement de política anti-downgrade, `e2eeMeta(doc)`, zeroing no `signOut`/`authExpired`)
+  - `packages/e2ee/src/client-plugin.ts` (codec de mutations/queries/patches, cache de decifragem vinculado ao envelope autenticado completo com purge obrigatório e rejeição de hits quando trancado, enforcement de política anti-downgrade, `e2eeMeta(doc)`, zeroing de chaves e cache no `lock()`, `signOut` e `authExpired`)
   - `packages/e2ee/src/react.ts` (`E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, integração com `@freecorps/ember-react-query`)
   - `packages/e2ee/src/multitab.ts` (protocolo de unlock/lock sincronizado em RAM via `BroadcastChannel`)
-- **Critérios de pronto:** testes em Node, workerd e Chromium (`test/browser`) cobrindo toggle on/off sem reload de código, update otimista em plaintext, `paginate()`, `rowdiff`, teste adversarial provando que alterar `ct` ou `_e2ee.files` mantendo o mesmo `(docId, iv)` nunca retorna plaintext em cache e falha a verificação GCM, e `multiTab` lock/signOut limpando todas as abas.
+- **Critérios de pronto:** testes em Node, workerd e Chromium (`test/browser`) cobrindo toggle on/off sem reload de código, update otimista em plaintext, `paginate()`, `rowdiff`, teste adversarial provando que alterar `ct` ou `_e2ee.files` mantendo o mesmo `(docId, iv)` nunca retorna plaintext em cache e falha a verificação GCM, teste de `lock()` provando que ler um envelope decifrado antes do `lock()` nunca retorna plaintext em cache em nenhuma aba e exige novo unlock, e `multiTab` `lock()`/`signOut` limpando chaves e cache em todas as abas.
 
 #### PR 6 — Offline, Pesquisa Completa (Cifrada + Mista) e Blind Indexes
 - **Objetivo:** Garantir busca completa em tabelas 100% plaintext, 100% cifradas e **mistas**, com zero plaintext no disco da Web por padrão.
@@ -562,13 +568,14 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
   - `apps/dashboard/src/` (badge `🔒 E2EE` no Data Browser, bloqueio de edição direta de campos cifrados, renderização da tela do `e2eeComponent`)
 - **Critérios de pronto:** testes em workerd com R2 real (upload/download chunked + range seek + compartilhamento O(1) sem re-upload + GC após delete), inbound de email zero-access, `auditTriggers` redatando `_e2ee`, e teste do Dashboard no Chromium.
 
-#### PR 9 — Key Transparency (Merkle Log + Witness)
-- **Objetivo:** Implementar Merkle Log verificável append-only com provas de inclusão/consistência (STH) e comparação obrigatória contra witness independente antes de confiar em chaves públicas ou cabeças de sigchain novas/alteradas (§10).
+#### PR 9 — Key Transparency (Verifiable Map SMT + Merkle Log + Witness)
+- **Objetivo:** Implementar Verifiable Key Directory (Sparse Merkle Tree `entityId → (latestSeq, latestSigchainHash)` + Merkle Log append-only de `mapRoot`s) com provas de atualidade/inclusão/consistência (STH) e comparação obrigatória contra witness independente antes de confiar em chaves públicas ou cabeças de sigchain novas/alteradas (§10).
 - **Arquivos principais:**
-  - `packages/e2ee/src/kt/merkle.ts` (árvore Merkle RFC 6962, inclusão + consistência)
-  - `packages/e2ee/src/kt/log.ts` (tabelas no `e2eeComponent`, geração de STHs em lotes)
-  - `packages/e2ee/src/kt/witness.ts` (interface `KeyTransparencyWitness`, cliente HTTP de comparação obrigatória, estados `KtSplitViewDetected` e `unverified-offline`, gossip via `ephemeral`)
-- **Critérios de pronto:** testes adversariais com witness independente simulado comprovando: (a) avanço atômico de `highestSth` pelo witness somente com prova de consistência válida e rejeição de STH conflitante — inclusive um segundo STH distinto no mesmo `treeSize`, (b) detecção e rejeição de *split-view* (`KtSplitViewDetected`), (c) tratamento de resposta *stale* do witness como comparação falhada (fail-closed em `strict`), (d) recusa de habilitar `verificationMode: "strict"` sem witness configurado (`KtWitnessRequired`), (e) rejeição de reescrita de histórico/rollback, e (f) comportamento fail-closed em `strict` vs degradação controlada sem aceitar troca silenciosa de chave raiz em `tofu-alert` quando o witness está indisponível.
+  - `packages/e2ee/src/kt/smt.ts` (Sparse Merkle Tree verificável mapeando `SHA-256(entityId) → (latestSeq, latestSigchainHash)`)
+  - `packages/e2ee/src/kt/merkle.ts` (árvore Merkle RFC 6962, inclusão de `mapRoot` + consistência de `logRoot`)
+  - `packages/e2ee/src/kt/log.ts` (tabelas no `e2eeComponent`, geração de STHs `(treeSize, logRoot, mapRoot)` em lotes)
+  - `packages/e2ee/src/kt/witness.ts` (interface `KeyTransparencyWitness`, cliente HTTP de comparação obrigatória, estados `KtSplitViewDetected`, `KtSupersededKeyError`, `KtWitnessRequired` e `unverified-offline`, gossip via `ephemeral`)
+- **Critérios de pronto:** testes adversariais com witness independente simulado comprovando: (a) rejeição de chave/cabeça superada (`seq < latestSeq` → `KtSupersededKeyError`) inclusive em **primeiro contato** de leitura de chave de usuário mesmo quando o elo antigo existe no log cronológico, (b) avanço atômico de `highestSth` pelo witness somente com prova de consistência válida e rejeição de STH conflitante — inclusive um segundo STH distinto no mesmo `treeSize`, (c) detecção e rejeição de *split-view* (`KtSplitViewDetected`), (d) tratamento de resposta *stale* do witness como comparação falhada (fail-closed em `strict`), (e) recusa de habilitar `verificationMode: "strict"` sem witness configurado (`KtWitnessRequired`), (f) rejeição de reescrita de histórico/rollback, e (g) comportamento fail-closed em `strict` vs degradação controlada sem aceitar troca silenciosa de chave raiz em `tofu-alert` quando o witness está indisponível.
 
 #### PR 10 — App Exemplo E2E (`examples/e2ee`), Benchmarks Locais, CI e Docs Finais
 - **Objetivo:** Provar todo o sistema ponta a ponta num app real (org cifrada com emails + arquivos + busca mista + toggle on/off + compartilhamento + pareamento), medir o custo real do E2EE contra a baseline local da v0.10 (§12) e finalizar documentação e empacotamento.
