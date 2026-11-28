@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
-import { composeApp, isAppDefinition, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TypedRouteSpec } from "@freecorps/ember-server";
+import { composeApp, e2eeEnvelopeValidator, isAppDefinition, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authModeOf, loadProjectCode, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
@@ -49,6 +49,12 @@ export interface FunctionManifest {
    * exhausts its attempts keeps its `failed` row until maintenance removes it (`scheduler.retainMs`), as any job.
    */
   retainMs?: 0;
+  /**
+   * `mutation({ e2ee: { table } })` (docs/design/e2ee.md §4.3): `fields` are its arguments sealed in `_e2ee` (those
+   * named like an encrypted field of `table`, whose mode and blind indexes are in `schema.tables[table].e2ee`); `id`
+   * names the argument holding the document id the envelope binds. For the client plugin (no crypto here).
+   */
+  e2ee?: { table: string; fields: string[]; id?: string };
 }
 
 /** One code of `defineErrors` (the payload shape, null when it carries none). */
@@ -331,7 +337,7 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
   const functions: FunctionManifest[] = [];
   for (const [name, x] of Object.entries(composed.functions)) {
     if (!x || typeof x !== "object" || (x as unknown as Record<symbol, unknown>)[IS_FUNCTION] !== true) continue;
-    const fn = x as unknown as { type: FunctionManifest["type"]; visibility?: FunctionManifest["visibility"]; args?: ObjectShape; returns?: Shape; sensitive?: true; errors?: Array<{ code: string }>; declaresErrors?: true; shard?: { kind: string; fromArg?: string; fromClaim?: string }; cache?: { maxAge: number; swr?: number }; retainMs?: 0 };
+    const fn = x as unknown as { type: FunctionManifest["type"]; visibility?: FunctionManifest["visibility"]; args?: ObjectShape; returns?: Shape; sensitive?: true; errors?: Array<{ code: string }>; declaresErrors?: true; shard?: { kind: string; fromArg?: string; fromClaim?: string }; cache?: { maxAge: number; swr?: number }; retainMs?: 0; e2ee?: { table: string; id?: string } };
     const entry: FunctionManifest = { name, type: fn.type, visibility: fn.visibility ?? "public" };
     if (name.startsWith("@")) entry.component = splitFunctionName(name).path.join("/");
     if (fn.sensitive) entry.sensitive = true;
@@ -342,6 +348,15 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
     // `swr: 0` is no stale window: the builder (`queryCacheOf`) drops it, and the manifest leaves it out the same way.
     if (fn.cache) entry.cache = { maxAge: fn.cache.maxAge, ...(fn.cache.swr ? { swr: fn.cache.swr } : {}) };
     if (fn.retainMs === 0) entry.retainMs = 0;
+    if (fn.e2ee) {
+      // A component's function names its own (logical) table: physical `<install>$<table>`.
+      const install = entry.component === undefined ? "" : `${entry.component.split("/").join("$")}$`;
+      const table = install + fn.e2ee.table;
+      const e2ee = (composed.schema.manifest.tables[table] as { e2ee?: E2eeManifest } | undefined)?.e2ee;
+      if (!e2ee) throw new Error(`${name}: e2ee.table ${fn.e2ee.table} is not a table declared with .e2ee()`);
+      const own = fn.args?.fields ?? {};
+      entry.e2ee = { table, fields: e2ee.fields.filter((f) => Object.hasOwn(own, f)), ...(fn.e2ee.id !== undefined ? { id: fn.e2ee.id } : {}) };
+    }
     if (fn.shard) {
       const shards = (composed.schema.manifest as { shards?: Record<string, { key: Shape }> }).shards ?? {};
       const key = shards[fn.shard.kind]?.key ?? (fn.shard.kind === "global" ? { kind: "string" } : undefined);
@@ -594,9 +609,31 @@ export const api = ref([]);
 export const internal = ref([]);
 `;
 
+/** An object type's text with `extra` member lines added (`shapeToTs` of an object, then these before its `}`). */
+function withMembers(shape: ObjectShape, indent: string, extra: string[]): string {
+  if (!extra.length) return shapeToTs(shape, indent);
+  const inner = indent + "  ";
+  const text = Object.keys(shape.fields).length ? shapeToTs(shape, indent) : `{\n${indent}}`;
+  return `${text.slice(0, text.length - indent.length - 1)}${extra.map((l) => `${inner}${l}\n`).join("")}${indent}}`;
+}
+
+/**
+ * The stored document type of an `.e2ee()` table (docs/design/e2ee.md §4.3, the same as the server's `DataModel`):
+ * "required" has the fields in clear and `_e2ee`; "optional" is the document in clear | the encrypted one.
+ */
+function e2eeDocTs(withSystem: ObjectShape, e: E2eeManifest, indent: string): string {
+  const encrypted = new Set(e.fields);
+  const blind = Object.keys(e.blindIndexes ?? {}).map((b) => `${propKey(`_bi_${b}`)}?: string;`);
+  const clear: ObjectShape = { kind: "object", fields: Object.fromEntries(Object.entries(withSystem.fields).filter(([k]) => !encrypted.has(k))) };
+  const sealed = withMembers(clear, indent, [...(e.mode === "optional" ? e.fields.map((f) => `${propKey(f)}?: undefined;`) : []), "_e2ee: E2eeEnvelope;", ...blind]);
+  if (e.mode === "required") return sealed;
+  return `${withMembers(withSystem, indent, ["_e2ee?: undefined;", ...blind])} | ${sealed}`;
+}
+
 export function dataModelDts(manifest: EmberManifest): string {
   // Component tables (`<install>$<table>`) are not the app's: they stay out of its data model.
-  const tables = Object.entries(manifest.schema.tables as Record<string, { document: ObjectShape }>).filter(([name]) => !name.includes("$"));
+  const tables = Object.entries(manifest.schema.tables as Record<string, { document: ObjectShape; e2ee?: E2eeManifest }>).filter(([name]) => !name.includes("$"));
+  const plain: string[] = [];
   const docs = tables.map(([name, t]) => {
     const withSystem: ObjectShape = {
       kind: "object",
@@ -606,7 +643,9 @@ export function dataModelDts(manifest: EmberManifest): string {
         ...t.document.fields,
       },
     };
-    return `  ${propKey(name)}: ${shapeToTs(withSystem, "  ")};`;
+    if (!t.e2ee) return `  ${propKey(name)}: ${shapeToTs(withSystem, "  ")};`;
+    plain.push(`  ${propKey(name)}: ${shapeToTs(withSystem, "  ")};`);
+    return `  ${propKey(name)}: ${e2eeDocTs(withSystem, t.e2ee, "  ")};`;
   });
   const auth = manifest.auth?.mode === "local" ? manifest.auth.tables : null;
   const replicas = manifest.auth?.mode === "local" && manifest.auth.replicas?.length ? manifest.auth.replicas : null;
@@ -629,14 +668,44 @@ export function dataModelDts(manifest: EmberManifest): string {
 
 export type Id<TableName extends string> = string & { readonly __tableName: TableName };
 export type FileId = string & { readonly __file: true };
-
+${plain.length ? E2EE_TYPES_DTS : ""}
 export type Documents = {
 ${docs.join("\n")}
 };
 export type TableNames = keyof Documents & string;
-${auth ? authDocumentsDts(auth) : ""}${replicas ? replicaDocumentsDts(replicas) : ""}${docType}
+${plain.length ? e2eePlainDts(plain) : ""}${auth ? authDocumentsDts(auth) : ""}${replicas ? replicaDocumentsDts(replicas) : ""}${docType}
 `;
 }
+
+/** dataModel.d.ts of an app with `.e2ee()` tables: the envelope type and the helper of `mutation({ e2ee })` args. */
+const E2EE_TYPES_DTS = `
+/**
+ * \`_e2ee\` of an \`.e2ee()\` table: an envelope v1 sealed by the client (@freecorps/ember-e2ee/envelope); the server
+ * stores it and checks its structure only.
+ */
+export type E2eeEnvelope = ${shapeToTs(e2eeEnvelopeValidator.shape)};
+/**
+ * The arguments of a \`mutation({ e2ee: { table } })\` (docs/design/e2ee.md §4.3): in clear, or the \`Sealed\` ones sealed
+ * in \`_e2ee\` (with the table's blind indexes); a "required" table takes the sealed form only.
+ */
+export type E2eeArgs<Plain, Mode extends "optional" | "required", Sealed extends string, Blind extends string = never> =
+  | (Mode extends "required" ? never : Plain & { _e2ee?: undefined })
+  | (Omit<Plain, Sealed> & { [K in Sealed & keyof Plain]?: undefined } & { _e2ee: E2eeEnvelope } & { [K in Blind]?: string });
+`;
+
+/** The plaintext documents of the \`.e2ee()\` tables: the client hook (PR 5) maps \`Doc\` to \`PlainDoc\`. */
+const e2eePlainDts = (plain: string[]) => `
+/**
+ * The documents of the \`.e2ee()\` tables as the E2EE client plugin (@freecorps/ember-e2ee) hands them out: decrypted,
+ * with every field in clear. \`Documents\` is what the server stores and sends.
+ */
+export type E2eePlainDocuments = {
+${plain.join("\n")}
+};
+export type E2eeTableNames = keyof E2eePlainDocuments & string;
+/** \`Doc<T>\` decrypted (the same as \`Doc<T>\` for a table without \`.e2ee()\`). */
+export type PlainDoc<TableName extends TableNames> = TableName extends E2eeTableNames ? E2eePlainDocuments[TableName] : Documents[TableName];
+`;
 
 type Fn = { manifest: FunctionManifest; text: string; doc: string[]; source: FunctionTypeInfo["source"] };
 type Tree = { fns: Map<string, Fn>; dirs: Map<string, Tree> };
@@ -684,6 +753,15 @@ function withInferredErrors(manifest: EmberManifest, infos: Map<string, Function
   };
 }
 
+/**
+ * api.d.ts of an app with `mutation({ e2ee })` functions: the client type hook (PR 5). The reference carries the table
+ * and the plaintext arguments, so the E2EE plugin can type `useMutation(api.x.y)` with the arguments in clear.
+ */
+const E2EE_API_DTS = `
+/** A \`mutation({ e2ee: { table } })\`: \`_e2ee.args\` are its arguments in clear (the E2EE client plugin seals them). */
+export type E2ee<Table extends string, PlainArgs> = { readonly _e2ee?: { readonly table: Table; readonly args: PlainArgs } };
+`;
+
 // Split so tools scanning this file for a source map comment (Vite) do not take it as its own.
 const SOURCE_MAPPING_URL = "//# " + "sourceMappingURL=";
 
@@ -722,6 +800,7 @@ export function apiDts(
 ): { text: string; map: string; contracts: Map<string, string> } {
   const trees = { public: newTree(), internal: newTree() };
   const contracts = new Map<string, string>();
+  let anyE2ee = false;
   const messages = new Map((manifest.errors ?? []).map((e) => [e.code, e.message]));
   for (const f of manifest.functions) {
     if (f.type === "httpAction" || f.component !== undefined || f.name.startsWith("@")) continue;
@@ -736,7 +815,13 @@ export function apiDts(
     if (node.dirs.has(exp)) throw new Error(`api: "${exp}" is both a function and a module in ${f.name}`);
     const fnIndent = "  ".repeat(modPath.split("/").length + 1);
     const info = infos.get(f.name);
-    const args = f.args ? shapeToTs(f.args, fnIndent) : "{}";
+    const plainArgs = f.args ? shapeToTs(f.args, fnIndent) : "{}";
+    const e2ee = f.e2ee && (manifest.schema.tables as Record<string, { e2ee?: E2eeManifest }>)[f.e2ee.table]?.e2ee;
+    const union = (xs: string[]) => (xs.length ? xs.map((x) => JSON.stringify(x)).join(" | ") : "never");
+    // `mutation({ e2ee })`: the wire arguments (in clear or sealed); `E2ee<...>` keeps the plaintext ones for the client plugin.
+    const args = e2ee
+      ? `E2eeArgs<${plainArgs}, ${JSON.stringify(e2ee.mode)}, ${union(f.e2ee!.fields)}, ${union(Object.keys(e2ee.blindIndexes ?? {}).map((b) => `_bi_${b}`))}>`
+      : plainArgs;
     const ret = f.returns ? shapeToTs(f.returns, fnIndent) : (info?.returns ?? "unknown").split("\n").join("\n" + fnIndent);
     const errs = (f.errors ?? []).filter((c) => knownErrors.has(c));
     const errText = errs.length ? errs.map((c) => `E.${c}`).join(" | ") : "never";
@@ -745,7 +830,9 @@ export function apiDts(
       : f.shard.fromClaim !== undefined
         ? ` & OnClaimShard<${JSON.stringify(f.shard.kind)}, ${JSON.stringify(f.shard.fromClaim)}>`
         : ` & OnShard<${JSON.stringify(f.shard.kind)}${f.shard.fromArg ? `, ${JSON.stringify(f.shard.fromArg)}` : ""}>`;
-    const text = `${ALIAS[f.visibility]![f.type]}<${args}, ${ret}, ${errText}>${onShard}`;
+    const onE2ee = e2ee ? ` & E2ee<${JSON.stringify(f.e2ee!.table)}, ${plainArgs}>` : "";
+    const text = `${ALIAS[f.visibility]![f.type]}<${args}, ${ret}, ${errText}>${onShard}${onE2ee}`;
+    if (e2ee) anyE2ee = true;
     contracts.set(f.name, text.replace(new RegExp(`\\n${fnIndent}`, "g"), "\n"));
     node.fns.set(exp, { manifest: f, text, doc: docLines(f, info, outDir, messages), source: info?.source ?? null });
   }
@@ -753,9 +840,9 @@ export function apiDts(
   e.push(`${HEADER}// Static function types: args from validators, returns from \`returns\` validators or the TypeScript
 // compiler, errors from \`errors:\` and the handlers. Imports only other generated files, so client code never
 // type-checks server code. Go to Definition on \`api.x.y\` opens the handler (api.d.ts.map).
-import type { Doc, FileId, Id } from "./dataModel";
+import type { Doc, FileId, Id${anyE2ee ? ", E2eeArgs" : ""} } from "./dataModel";
 import type * as E from "./errors";
-${named.length ? `import type { ${named.map((n) => n.name).join(", ")} } from "./types";\n` : ""}
+${named.length ? `import type { ${named.map((n) => n.name).join(", ")} } from "./types";\n` : ""}${anyE2ee ? E2EE_API_DTS : ""}
 /** An application error a function may throw (see ./errors). */
 export type ErrorSpec = { readonly code: string; readonly data: unknown };
 /** The shard kind a function runs in (\`fromArg\`: the argument holding its key; \`fromClaim\`: the identity's claim). */
@@ -1043,7 +1130,8 @@ export type _E = E._Errors;
 
 /** The args shapes of the public functions, for client-side validation (`new EmberClient({ validate: argShapes })`). */
 export function validatorsJs(manifest: EmberManifest): string {
-  const shapes = Object.fromEntries(manifest.functions.filter((f) => f.visibility === "public" && f.type !== "httpAction" && !f.name.startsWith("@") && f.args).map((f) => [f.name, f.args]));
+  // `mutation({ e2ee })` arguments may arrive sealed (`_e2ee`): the server checks them, the client does not.
+  const shapes = Object.fromEntries(manifest.functions.filter((f) => f.visibility === "public" && f.type !== "httpAction" && !f.name.startsWith("@") && f.args && !f.e2ee).map((f) => [f.name, f.args]));
   return `${HEADER}// Argument shapes of the public functions: \`new EmberClient({ url, validate: argShapes })\` rejects invalid arguments
 // before they leave (and before an offline mutation is queued). Optional: import it only if you use it.
 export const argShapes = ${JSON.stringify(shapes)};
