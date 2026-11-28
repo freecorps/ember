@@ -502,9 +502,15 @@ function snapshot(x: object): { out: Record<string, unknown>; unknown: boolean }
       out[k] = read(() => copy(bytes));
     } else if (k === "files" && read(() => Array.isArray(value))) {
       const files = value as readonly unknown[];
-      if (read(() => files.length) > E2EE_LIMITS.files) throw invalidEnvelope("limit");
+      const count = read(() => files.length);
+      if (count > E2EE_LIMITS.files) throw invalidEnvelope("limit");
+      // Copied by index up to the bounded length, never through an iterator (which could yield more than `length`).
       // Elements other than strings are refused here, so no caller object reaches the checks below.
-      const copied = read(() => Array.from(files));
+      const copied = read(() => {
+        const items: unknown[] = [];
+        for (let i = 0; i < count; i++) items.push(files[i]);
+        return items;
+      });
       if (copied.some((f) => typeof f !== "string")) throw invalidEnvelope("shape");
       out[k] = copied;
     } else if ((typeof value === "object" && value !== null) || typeof value === "function") {

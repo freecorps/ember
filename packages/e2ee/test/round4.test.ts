@@ -41,6 +41,24 @@ describe("proxies on a caller's envelope are typed errors", () => {
     await rejectsWith(openEnvelope({ doc, envelope: { ...env, files: [trapping({})] }, key }), "E2eeInvalidEnvelope", { reason: "shape" });
   });
 
+  it("files are copied by index up to the checked length, never through an overridden iterator", async () => {
+    const env = await sealEnvelope({ doc, scope: "team:a", epoch: 1, key, fields: { body: "hi" } });
+    let pulled = 0;
+    const files: string[] = [];
+    Object.defineProperty(files, Symbol.iterator, {
+      value: function* () {
+        for (;;) {
+          pulled++;
+          if (pulled > 10_000) throw new Error("iterator was used");
+          yield "f_x";
+        }
+      },
+    });
+    // length 0 + an endless iterator: opens as an envelope without files, and the iterator is never pulled.
+    expect((await openEnvelope({ doc, envelope: { ...env, files }, key })).fields).toEqual({ body: "hi" });
+    expect(pulled).toBe(0);
+  });
+
   it("valid envelopes still open (the copy path is unchanged)", async () => {
     const env = await sealEnvelope({ doc, scope: "team:a", epoch: 1, key, fields: { body: "hi" }, files: ["f_1"] });
     expect((await openEnvelope({ doc, envelope: env, key })).fields).toEqual({ body: "hi" });
