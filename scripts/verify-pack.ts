@@ -102,7 +102,7 @@ export const isEnv = (x: unknown): x is E2eeEnvelope => isE2eeEnvelope(x);
 export type Msg = PlainOrEncrypted<{ subject: string; body: string; folder: string }, "subject" | "body">;
 export const msg: Msg = { folder: "inbox", _e2ee: undefined as unknown as E2eeEnvelope };
 export const sealed = (pk: Uint8Array): Promise<E2eeEnvelope> => sealToPublicKey({ doc: { shard: "s", table: "t", docId: "t_1" }, scope: "org:a", epoch: 0, wkm: "hpke-x25519", publicKey: pk, fields: { a: 1 } });
-export const opened = (e: E2eeEnvelope, sk: Uint8Array): Promise<Record<string, unknown>> => openEnvelope({ doc: { shard: "s", table: "t", docId: "t_1" }, envelope: e, key: { wkm: "hpke-x25519", secretKey: sk } });
+export const opened = (e: E2eeEnvelope, sk: Uint8Array): Promise<Record<string, unknown>> => openEnvelope({ doc: { shard: "s", table: "t", docId: "t_1" }, envelope: e, key: { wkm: "hpke-x25519", secretKey: sk }, expect: { wkm: "hpke-x25519" } }).then((o) => o.fields);
 `;
 
 function tsconfig(extra: Record<string, unknown>, include: string[]) {
@@ -292,10 +292,14 @@ try {
        const doc = { shard: "org:a", table: "messages", docId: "msg_1" };
        const sealed = await seal.sealToPublicKey({ doc, scope: "mailbox:m", epoch: 0, wkm: "hpke-x25519-mlkem768", publicKey: kp.publicKey, fields: { body: "hi" } });
        if (!env.isE2eeEnvelope(sealed) || sealed.wk.length !== 1168) throw new Error("not an envelope");
-       const out = await e2ee.openEnvelope({ doc, envelope: sealed, key: { wkm: "hpke-x25519-mlkem768", secretKey: kp.secretKey } });
-       if (out.body !== "hi") throw new Error("did not open");
-       let refused = false; try { await e2ee.openEnvelope({ doc: { ...doc, docId: "msg_2" }, envelope: sealed, key: { wkm: "hpke-x25519-mlkem768", secretKey: kp.secretKey } }); } catch (e) { refused = e.code === "E2eeDecryptFailed"; }
+       const key = { wkm: "hpke-x25519-mlkem768", secretKey: kp.secretKey };
+       const out = await e2ee.openEnvelope({ doc, envelope: sealed, key, expect: { wkm: "hpke-x25519-mlkem768" } });
+       if (out.fields.body !== "hi" || out.wkm !== "hpke-x25519-mlkem768" || sealed.kc.length !== 32) throw new Error("did not open");
+       let refused = false; try { await e2ee.openEnvelope({ doc: { ...doc, docId: "msg_2" }, envelope: sealed, key, expect: { wkm: "hpke-x25519-mlkem768" } }); } catch (e) { refused = e.code === "E2eeDecryptFailed"; }
        if (!refused) throw new Error("an envelope moved to another document opened");
+       let downgrade = false; try { await e2ee.openEnvelope({ doc, envelope: sealed, key }); } catch (e) { downgrade = e.code === "E2eeInvalidEnvelope"; }
+       if (!downgrade) throw new Error("an hpke envelope opened without expect.wkm");
+       if ("fail" in e2ee || "guard" in e2ee) throw new Error("internal error helpers are exported");
        const s = c.generateSigningKeyPair("pq-hybrid"); const m = new TextEncoder().encode("m");
        if (!c.verify("pq-hybrid", s.publicKey, "ctx", m, c.sign("pq-hybrid", s.secretKey, "ctx", m))) throw new Error("hybrid signature");`,
     ]);

@@ -19,6 +19,17 @@ export const E2EE_VERSION = 1 as const;
 export const E2EE_IV_LENGTH = 12;
 /** GCM tag length (bytes); `ct` is at least this long. */
 export const E2EE_TAG_LENGTH = 16;
+/** Key commitment length (bytes): `kc` is an HMAC-SHA256 (see `E2eeEnvelope.kc`). */
+export const E2EE_KC_LENGTH = 32;
+
+/**
+ * Upper bounds of an envelope's fields, checked before any work (a stored envelope comes from the server, so it is
+ * bounded like any untrusted input). String lengths are in UTF-16 code units.
+ * - `scope` 256, `gid` 128, `fv` 64: identifiers, far above real ones;
+ * - `ct` 2 MiB: the engine's document size limit (`packages/server/src/limits.ts`), so a bigger one cannot be real;
+ * - `files` 256 ids of at most 128 each (FileIds are short opaque ids).
+ */
+export const E2EE_LIMITS = Object.freeze({ scope: 256, gid: 128, fv: 64, ct: 2 * 1024 * 1024, files: 256, fileId: 128 });
 
 /**
  * Exact `wk` length per mode:
@@ -52,6 +63,12 @@ export type E2eeEnvelope = {
   /** AES-256-GCM ciphertext + 16-byte tag of the canonical JSON of the covered fields. */
   ct: Uint8Array;
   /**
+   * Key commitment (32 bytes): `HMAC-SHA256(commitKey, "ember-e2ee:v1:commit" || 0x00 || AAD)`, where `commitKey`
+   * and the payload's AES key are both derived from the DEK by HKDF with distinct labels. AES-GCM alone is not
+   * key-committing (the same `ct` can be valid under two keys); `kc` makes an envelope open to one plaintext only.
+   */
+  kc: Uint8Array;
+  /**
    * Opaque ids of the files (`v.file()`) referenced inside the payload, kept outside the ciphertext for R2 refcounts
    * and bound in the AAD. Canonical: sorted by UTF-8 bytes, no duplicates; absent when there are none (absent and
    * `[]` are the same AAD).
@@ -65,15 +82,16 @@ export type E2eeEnvelope = {
 export const e2eeEnvelopeValidator = v.object({
   __e2ee: v.literal(1),
   alg: v.literal("aes-256-gcm"),
-  scope: v.string().nonempty(),
+  scope: v.string().nonempty().max(E2EE_LIMITS.scope),
   epoch: v.number().int().nonnegative(),
   wk: v.bytes(),
   wkm: v.union(v.literal("scope-aes-gcm"), v.literal("hpke-x25519"), v.literal("hpke-x25519-mlkem768")),
-  gid: v.optional(v.string()),
+  gid: v.optional(v.string().max(E2EE_LIMITS.gid)),
   iv: v.bytes(),
   ct: v.bytes(),
-  files: v.optional(v.array(v.file())),
-  fv: v.optional(v.string()),
+  kc: v.bytes(),
+  files: v.optional(v.array(v.file()).max(E2EE_LIMITS.files)),
+  fv: v.optional(v.string().max(E2EE_LIMITS.fv)),
 });
 
 // Compile-time check that the validator and the type agree.
@@ -83,8 +101,8 @@ void _check;
 
 /**
  * Whether `x` is a structurally valid `E2eeEnvelope` v1: the validator's shape, an integer epoch within
- * `Number.MAX_SAFE_INTEGER`, a 12-byte IV, a `ct` holding at least the tag, and the exact `wk` size of its `wkm`.
- * Says nothing about authenticity: only opening it does.
+ * `Number.MAX_SAFE_INTEGER`, a 12-byte IV, a `ct` holding at least the tag, a 32-byte `kc`, the exact `wk` size of
+ * its `wkm`, and every `E2EE_LIMITS` bound. Says nothing about authenticity: only opening it does.
  */
 export function isE2eeEnvelope(x: unknown): x is E2eeEnvelope {
   if (!e2eeEnvelopeValidator.validate(x).ok) return false;
@@ -93,7 +111,10 @@ export function isE2eeEnvelope(x: unknown): x is E2eeEnvelope {
     Number.isSafeInteger(e.epoch) &&
     e.iv.length === E2EE_IV_LENGTH &&
     e.ct.length >= E2EE_TAG_LENGTH &&
-    e.wk.length === E2EE_WK_LENGTH[e.wkm]
+    e.ct.length <= E2EE_LIMITS.ct &&
+    e.kc.length === E2EE_KC_LENGTH &&
+    e.wk.length === E2EE_WK_LENGTH[e.wkm] &&
+    (e.files === undefined || e.files.every((f) => f.length <= E2EE_LIMITS.fileId))
   );
 }
 

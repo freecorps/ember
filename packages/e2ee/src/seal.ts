@@ -3,6 +3,11 @@
  * with HPKE (`classic`: X25519; `pq-hybrid`: X-Wing = X25519 + ML-KEM-768) and never handles a private key, so a
  * server-side component (email inbound, the agent's saved history, a backfill) can import it: once sealed, the
  * server cannot read the data back.
+ *
+ * What it does NOT give: sender authentication. Anyone holding the scope's public key (the server included) can seal
+ * an envelope that opens; it proves only that its writer knew the public key. So `openEnvelope` refuses `hpke-*`
+ * envelopes unless the caller opts in with `expect: { wkm }`, and a table or flow that uses this mode must enforce
+ * it at open time (and authenticate the writer some other way when that matters: docs/design/e2ee.md §3.2).
  */
 import { sealEnvelope, type E2eeDocContext } from "./envelope-crypto.ts";
 import type { E2eeEnvelope } from "./envelope.ts";
@@ -31,7 +36,7 @@ export type SealToPublicKeyOptions = {
 
 /**
  * Seals `fields` for `doc` to the scope's public key. The result opens only with the scope's private key
- * (`openEnvelope` on a client holding it).
+ * (`openEnvelope({ ..., expect: { wkm } })` on a client holding it).
  */
 export async function sealToPublicKey(options: SealToPublicKeyOptions): Promise<E2eeEnvelope> {
   if (options.wkm !== "hpke-x25519" && options.wkm !== "hpke-x25519-mlkem768") throw invalidInput("key", "mismatch");

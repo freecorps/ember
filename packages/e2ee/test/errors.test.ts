@@ -74,7 +74,7 @@ function surfaces(e: unknown): string[] {
 }
 
 /** Runs `fn`, expects one of our errors, and checks that none of its surfaces contains a secret. */
-async function check(code: string, fn: () => unknown): Promise<void> {
+async function check(code: string, fn: () => unknown): Promise<unknown> {
   let caught: unknown;
   try {
     await fn();
@@ -87,6 +87,7 @@ async function check(code: string, fn: () => unknown): Promise<void> {
   expect((caught as { cause?: unknown }).cause).toBeUndefined();
   for (const s of surfaces(caught)) for (const n of needles) expect(s.includes(n), `${code} leaks a secret`).toBe(false);
   provoked.add(code);
+  return caught;
 }
 
 afterEach(() => {
@@ -129,8 +130,8 @@ describe("errors never carry secrets", () => {
       const kp = wkm === "hpke-x25519" ? X25519 : XWING;
       const e = await sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm, publicKey: kp.publicKey }, fields: { body: PLAINTEXT } });
       const wrong = generateHpkeKeyPair(wkm === "hpke-x25519" ? HPKE_CLASSIC : HPKE_PQ_HYBRID);
-      await check("E2eeDecryptFailed", () => openEnvelope({ doc, envelope: e, key: { wkm, secretKey: wrong.secretKey } }));
-      await check("E2eeDecryptFailed", () => openEnvelope({ doc, envelope: { ...e, ct: e.ct.map((b, i) => (i === 0 ? b ^ 1 : b)) }, key: { wkm, secretKey: kp.secretKey } }));
+      await check("E2eeDecryptFailed", () => openEnvelope({ doc, envelope: e, key: { wkm, secretKey: wrong.secretKey }, expect: { wkm } }));
+      await check("E2eeDecryptFailed", () => openEnvelope({ doc, envelope: { ...e, ct: e.ct.map((b, i) => (i === 0 ? b ^ 1 : b)) }, key: { wkm, secretKey: kp.secretKey }, expect: { wkm } }));
     }
   });
 
@@ -140,9 +141,19 @@ describe("errors never carry secrets", () => {
     await check("E2eeUnsupported", () => sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: PLAINTEXT, scopeKey: SCOPE_KEY } as never, fields: { body: PLAINTEXT } }));
   });
 
-  it("E2eeKeyMissing", async () => {
+  it("E2eeKeyMissing (and a key resolver's own errors, replaced)", async () => {
     const env: E2eeEnvelope = await sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { body: PLAINTEXT } });
     await check("E2eeKeyMissing", () => openEnvelope({ doc, envelope: env, key: () => undefined }));
+    await check("E2eeKeyMissing", () =>
+      openEnvelope({
+        doc,
+        envelope: env,
+        key: () => {
+          throw Object.assign(new Error(`vault: ${PASSPHRASE} ${hex(SCOPE_KEY)}`), { data: { token: LINK_TOKEN }, cause: new Error(PLAINTEXT) });
+        },
+      }),
+    );
+    await check("E2eeKeyMissing", () => openEnvelope({ doc, envelope: env, key: async () => Promise.reject(new AppError("E2eeKeyMissing", PLAINTEXT, { scope: hex(SCOPE_KEY) })) }));
   });
 
   it("E2eeSignatureInvalid", async () => {
@@ -151,9 +162,15 @@ describe("errors never carry secrets", () => {
   });
 
   it("E2eeCryptoUnavailable (no CSPRNG: refuse, never fall back)", async () => {
-    vi.stubGlobal("crypto", undefined);
-    await check("E2eeCryptoUnavailable", () => randomBytes(32));
-    await check("E2eeCryptoUnavailable", () => sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { body: PLAINTEXT } }));
+    // Only getRandomValues goes: crypto.subtle stays, so what fails is the CSPRNG, nothing else.
+    const subtle = globalThis.crypto.subtle;
+    vi.stubGlobal("crypto", { subtle });
+    const a = await check("E2eeCryptoUnavailable", () => randomBytes(32));
+    expect((a as { data: unknown }).data).toEqual({ what: "random" });
+    const b = await check("E2eeCryptoUnavailable", () => sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { body: PLAINTEXT } }));
+    expect((b as { data: unknown }).data).toEqual({ what: "random" });
+    const c = await check("E2eeCryptoUnavailable", () => hpkeSeal(HPKE_PQ_HYBRID, XWING.publicKey, enc.encode(PLAINTEXT)));
+    expect((c as { data: unknown }).data).toEqual({ what: "random" });
   });
 
   it("E2eeCryptoFailed (a provider error quoting secrets is replaced)", async () => {
