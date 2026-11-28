@@ -1,10 +1,13 @@
 /**
  * The canonical AAD of an envelope (docs/design/e2ee.md §3.2):
  *
- *   AAD = label || 0x00 || shard || 0x00 || table || 0x00 || docId || 0x00 || scope || 0x00 || epoch || 0x00 || wkm || 0x00 || files
+ *   AAD    = "ember-e2ee:v1"    || 0x00 || shard || 0x00 || table || 0x00 || docId || 0x00 || scope || 0x00 || epoch || 0x00 || wkm || 0x00 || files
+ *   AAD_wk = "ember-e2ee:v1:wk" || 0x00 || shard || 0x00 || … || 0x00 || files || 0x00 || payloadDigest
  *
- * - `label` is `"ember-e2ee:v1"` for the payload and `"ember-e2ee:v1:wk"` for the wrapped DEK (domain separation:
+ * - the label is `"ember-e2ee:v1"` for the payload and `"ember-e2ee:v1:wk"` for the wrapped DEK (domain separation:
  *   the two never authenticate the same bytes);
+ * - `payloadDigest` (AAD_wk only, and required there) is `SHA-256(iv || ct || kc)` of the envelope (32 bytes): it
+ *   binds the wrapped DEK to its payload, so holding the DEK alone does not let anyone swap the payload;
  * - every string is UTF-8 and must be well formed (no lone surrogate: TextEncoder would turn two different strings
  *   into the same bytes) and free of U+0000 (the separator); `shard`, `table`, `docId` and `scope` are non-empty;
  * - `epoch` is a safe integer ≥ 0 in canonical decimal (no sign, no leading zeros, no exponent);
@@ -13,7 +16,8 @@
  *   non-empty and free of `,` and U+0000. No files (absent or `[]`) is the empty string, so the AAD then ends with
  *   the last 0x00.
  *
- * With those rules the encoding is injective: the 0x00s split the fixed number of components, and `,` splits files.
+ * With those rules the encoding is injective: the 0x00s split the fixed number of components, `,` splits files, and
+ * the digest is the fixed-size tail of AAD_wk.
  */
 import { E2EE_WKMS, type E2eeWkm } from "../envelope.ts";
 import { invalidAad, type E2eeAadComponent } from "../errors.ts";
@@ -21,6 +25,8 @@ import { compareBytes, concat, isWellFormed, utf8, type Bytes } from "./bytes.ts
 
 export const AAD_LABEL_PAYLOAD = "ember-e2ee:v1";
 export const AAD_LABEL_WK = "ember-e2ee:v1:wk";
+/** Length of the payload digest that ends AAD_wk (SHA-256). */
+export const PAYLOAD_DIGEST_LENGTH = 32;
 
 export type AadContext = {
   shard: string;
@@ -91,13 +97,20 @@ function filesComponent(files: readonly string[] | undefined): Bytes {
   return concat(...out);
 }
 
-/** The canonical AAD bytes for `ctx` under `label` (see the module comment). */
-export function encodeAad(ctx: AadContext, label: typeof AAD_LABEL_PAYLOAD | typeof AAD_LABEL_WK = AAD_LABEL_PAYLOAD): Bytes {
+/**
+ * The canonical AAD bytes for `ctx` under `label` (see the module comment). `payloadDigest` is required with
+ * `AAD_LABEL_WK` and refused with `AAD_LABEL_PAYLOAD` (`E2eeInvalidAad`, component `payload`).
+ */
+export function encodeAad(ctx: AadContext, label: typeof AAD_LABEL_PAYLOAD | typeof AAD_LABEL_WK = AAD_LABEL_PAYLOAD, payloadDigest?: Uint8Array): Bytes {
   if (label !== AAD_LABEL_PAYLOAD && label !== AAD_LABEL_WK) throw invalidAad("label", "malformed");
+  if (label === AAD_LABEL_WK) {
+    if (!(payloadDigest instanceof Uint8Array)) throw invalidAad("payload", "type");
+    if (payloadDigest.length !== PAYLOAD_DIGEST_LENGTH) throw invalidAad("payload", "malformed");
+  } else if (payloadDigest !== undefined) throw invalidAad("payload", "malformed");
   if (typeof ctx !== "object" || ctx === null) throw invalidAad("shard", "type");
   if (!(E2EE_WKMS as readonly unknown[]).includes(ctx.wkm)) throw invalidAad("wkm", "malformed");
   const SEP = Uint8Array.of(0);
-  return concat(
+  const parts: Uint8Array[] = [
     utf8(label),
     SEP,
     component("shard", ctx.shard),
@@ -113,5 +126,7 @@ export function encodeAad(ctx: AadContext, label: typeof AAD_LABEL_PAYLOAD | typ
     utf8(ctx.wkm),
     SEP,
     filesComponent(ctx.files),
-  );
+  ];
+  if (payloadDigest) parts.push(SEP, payloadDigest);
+  return concat(...parts);
 }

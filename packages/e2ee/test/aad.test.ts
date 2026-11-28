@@ -9,7 +9,9 @@ const text = (b: Uint8Array) => Array.from(b, (c) => (c === 0 ? "|" : String.fro
 describe("encodeAad", () => {
   it("is exactly label 0x00 shard 0x00 table 0x00 docId 0x00 scope 0x00 epoch 0x00 wkm 0x00 files", () => {
     expect(text(encodeAad(ctx))).toBe("ember-e2ee:v1|org:acme|messages|msg_01|mailbox:m1|7|scope-aes-gcm|f_a,f_b");
-    expect(text(encodeAad(ctx, AAD_LABEL_WK))).toBe("ember-e2ee:v1:wk|org:acme|messages|msg_01|mailbox:m1|7|scope-aes-gcm|f_a,f_b");
+    // AAD_wk ends with 0x00 and the 32-byte payload digest.
+    const digest = new Uint8Array(32).fill(0x41);
+    expect(text(encodeAad(ctx, AAD_LABEL_WK, digest))).toBe(`ember-e2ee:v1:wk|org:acme|messages|msg_01|mailbox:m1|7|scope-aes-gcm|f_a,f_b|${"A".repeat(32)}`);
     expect(text(encodeAad({ ...ctx, files: undefined }))).toBe("ember-e2ee:v1|org:acme|messages|msg_01|mailbox:m1|7|scope-aes-gcm|");
     expect(AAD_LABEL_PAYLOAD).toBe("ember-e2ee:v1");
   });
@@ -20,7 +22,13 @@ describe("encodeAad", () => {
   });
 
   it("the payload and wk labels never produce the same bytes", () => {
-    expect(hex(encodeAad(ctx, AAD_LABEL_PAYLOAD))).not.toBe(hex(encodeAad(ctx, AAD_LABEL_WK)));
+    expect(hex(encodeAad(ctx, AAD_LABEL_PAYLOAD))).not.toBe(hex(encodeAad(ctx, AAD_LABEL_WK, new Uint8Array(32))));
+  });
+
+  it("AAD_wk requires a 32-byte payload digest; the payload AAD refuses one", async () => {
+    await rejectsWith(() => encodeAad(ctx, AAD_LABEL_WK), "E2eeInvalidAad", { component: "payload", reason: "type" });
+    await rejectsWith(() => encodeAad(ctx, AAD_LABEL_WK, new Uint8Array(31)), "E2eeInvalidAad", { component: "payload", reason: "malformed" });
+    await rejectsWith(() => encodeAad(ctx, AAD_LABEL_PAYLOAD, new Uint8Array(32)), "E2eeInvalidAad", { component: "payload", reason: "malformed" });
   });
 
   it("encodes UTF-8", () => {

@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { e2eeEnvelopeValidator, isE2eeEnvelope, type E2eeEnvelope } from "../src/envelope.ts";
-import { openEnvelope, sealEnvelope, type E2eeDocContext, type E2eeOpenKey, type OpenEnvelopeOptions } from "../src/envelope-crypto.ts";
+import { openEnvelope, sealEnvelope, unwrapDek, type E2eeDocContext, type E2eeOpenKey, type OpenEnvelopeOptions } from "../src/envelope-crypto.ts";
 import { sealToPublicKey } from "../src/seal.ts";
 import { generateHpkeKeyPair, HPKE_CLASSIC, HPKE_PQ_HYBRID, nobleProvider, randomBytes, webCryptoProvider } from "../src/crypto/index.ts";
 import type { E2eeOpenKey as OpenKey, E2eeSealKey } from "../src/envelope-crypto.ts";
@@ -90,8 +90,8 @@ describe.each(WKMS)("wkm %s", (wkm) => {
     const a = await sealEnvelope({ doc: docA, ...base, key: k.seal, fields });
     const b = await sealEnvelope({ doc: docB, ...base, key: k.seal, fields: { subject: "other" } });
     await rejectsWith(open({ doc: docB, envelope: { ...b, wk: a.wk }, key: k.open }), "E2eeDecryptFailed");
-    // And the payload of A under B's (valid) wk: B's DEK does not open A's ciphertext.
-    await rejectsWith(open({ doc: docB, envelope: { ...b, iv: a.iv, ct: a.ct }, key: k.open }), "E2eeDecryptFailed", { stage: "payload" });
+    // And the payload of A under B's (valid) wk: B's wk is bound to B's payload, so it no longer unwraps.
+    await rejectsWith(open({ doc: docB, envelope: { ...b, iv: a.iv, ct: a.ct }, key: k.open }), "E2eeDecryptFailed", { stage: "wk" });
   });
 
   it("refuses a change of shard, table or docId", async () => {
@@ -131,12 +131,13 @@ describe.each(WKMS)("wkm %s", (wkm) => {
     await rejectsWith(open({ doc: docA, envelope: { ...bare, files: ["file_a"] }, key: k.open }), "E2eeDecryptFailed");
   });
 
-  it("refuses every single-bit flip in ct (body and tag), iv and wk", async () => {
+  it("refuses every single-bit flip in ct (body and tag), iv, kc and wk (all fail wk: it authenticates the payload digest)", async () => {
     const k = keysFor(wkm);
     const env = await sealEnvelope({ doc: docA, ...base, key: k.seal, fields: { s: "x" } });
     const positions = (n: number) => [...new Set([0, 1, Math.floor(n / 2), n - 17, n - 16, n - 1])].filter((i) => i >= 0 && i < n);
-    for (const i of positions(env.ct.length)) await rejectsWith(open({ doc: docA, envelope: { ...env, ct: flip(env.ct, i) }, key: k.open }), "E2eeDecryptFailed", { stage: "payload" });
-    for (const i of positions(env.iv.length)) await rejectsWith(open({ doc: docA, envelope: { ...env, iv: flip(env.iv, i, 0x80) }, key: k.open }), "E2eeDecryptFailed", { stage: "payload" });
+    for (const i of positions(env.ct.length)) await rejectsWith(open({ doc: docA, envelope: { ...env, ct: flip(env.ct, i) }, key: k.open }), "E2eeDecryptFailed", { stage: "wk" });
+    for (const i of positions(env.iv.length)) await rejectsWith(open({ doc: docA, envelope: { ...env, iv: flip(env.iv, i, 0x80) }, key: k.open }), "E2eeDecryptFailed", { stage: "wk" });
+    for (const i of [0, 31]) await rejectsWith(open({ doc: docA, envelope: { ...env, kc: flip(env.kc, i) }, key: k.open }), "E2eeDecryptFailed", { stage: "wk" });
     const wkPositions = [...new Set([0, 1, 16, 31, 32, 33, env.wk.length - 49, env.wk.length - 48, env.wk.length - 17, env.wk.length - 16, env.wk.length - 1])].filter((i) => i >= 0 && i < env.wk.length);
     for (const i of wkPositions) await rejectsWith(open({ doc: docA, envelope: { ...env, wk: flip(env.wk, i) }, key: k.open }), "E2eeDecryptFailed", { stage: "wk" });
   });
@@ -180,11 +181,14 @@ describe("wrapping modes cannot be swapped", () => {
     await rejectsWith(openEnvelope({ doc: docA, envelope: { ...b, wkm: "scope-aes-gcm" }, key: (r) => keyFor(r.wkm), expect: both }), "E2eeDecryptFailed");
   });
 
-  it("a key of another mode is refused", async () => {
+  it("a key of another mode is E2eeKeyMissing (given or resolved); unwrapDek calls it a mismatch", async () => {
     const scope = keysFor("scope-aes-gcm");
     const hpke = keysFor("hpke-x25519");
     const env = await sealEnvelope({ doc: docA, ...base, key: scope.seal, fields });
-    await rejectsWith(openEnvelope({ doc: docA, envelope: env, key: hpke.open }), "E2eeInvalidInput", { what: "key", reason: "mismatch" });
+    const missing = { scope: base.scope, epoch: base.epoch, wkm: "scope-aes-gcm" };
+    await rejectsWith(openEnvelope({ doc: docA, envelope: env, key: hpke.open }), "E2eeKeyMissing", missing);
+    await rejectsWith(openEnvelope({ doc: docA, envelope: env, key: () => hpke.open }), "E2eeKeyMissing", missing);
+    await rejectsWith(unwrapDek({ ...docA, ...base, wkm: "scope-aes-gcm" }, env, hpke.open), "E2eeInvalidInput", { what: "key", reason: "mismatch" });
   });
 });
 

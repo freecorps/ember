@@ -99,7 +99,7 @@ describe("errors never carry secrets", () => {
     await check("E2eeInvalidInput", () => aesGcmEncrypt(SCOPE_KEY.subarray(0, 31), randomBytes(12), enc.encode(PLAINTEXT)));
     await check("E2eeInvalidInput", () => sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { [`_${PLAINTEXT}`]: PASSPHRASE } }));
     await check("E2eeInvalidInput", () => sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { note: PLAINTEXT, fn: () => PASSPHRASE } }));
-    await check("E2eeInvalidInput", () => wrapDek({ ...doc, scope: "s", epoch: 1, wkm: "scope-aes-gcm" }, DEK.subarray(1), { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }));
+    await check("E2eeInvalidInput", () => wrapDek({ ...doc, scope: "s", epoch: 1, wkm: "scope-aes-gcm" }, { iv: new Uint8Array(12), ct: new Uint8Array(16), kc: new Uint8Array(32) }, DEK.subarray(1), { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }));
     await check("E2eeInvalidInput", () => decodeScryptParams(`scrypt$1$N=1,r=8,p=1,l=32$${PASSPHRASE}`));
     await check("E2eeInvalidInput", () => sign("pq-hybrid", SIGNER.secretKey, PLAINTEXT.repeat(10), enc.encode(PLAINTEXT)));
     // A key that is not a point: X25519 small-order public key.
@@ -120,7 +120,7 @@ describe("errors never carry secrets", () => {
     const env = await sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { body: PLAINTEXT, pass: PASSPHRASE, token: LINK_TOKEN } });
     await check("E2eeDecryptFailed", () => openEnvelope({ doc, envelope: env, key: { wkm: "scope-aes-gcm", scopeKey: WRONG_SCOPE_KEY } }));
     await check("E2eeDecryptFailed", () => openEnvelope({ doc: { ...doc, docId: "msg_02" }, envelope: env, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY } }));
-    await check("E2eeDecryptFailed", () => unwrapDek({ ...doc, scope: "s", epoch: 1, wkm: "scope-aes-gcm" }, env.wk, { wkm: "scope-aes-gcm", scopeKey: WRONG_SCOPE_KEY }));
+    await check("E2eeDecryptFailed", () => unwrapDek({ ...doc, scope: "s", epoch: 1, wkm: "scope-aes-gcm" }, env, { wkm: "scope-aes-gcm", scopeKey: WRONG_SCOPE_KEY }));
     await check("E2eeDecryptFailed", () => aesGcmDecrypt(DEK, env.iv, env.ct, enc.encode(PLAINTEXT)));
     const sealed = await hpkeSeal(HPKE_PQ_HYBRID, XWING.publicKey, enc.encode(PLAINTEXT));
     await check("E2eeDecryptFailed", () => hpkeOpen(HPKE_PQ_HYBRID, XWING.secretKey, sealed.enc, sealed.ct, { aad: enc.encode(PASSPHRASE) }));

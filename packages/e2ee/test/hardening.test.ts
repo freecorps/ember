@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as root from "../src/index.ts";
 import * as cryptoEntry from "../src/crypto/index.ts";
 import { E2EE_LIMITS, type E2eeEnvelope } from "../src/envelope.ts";
-import { openEnvelope, openEnvelopeWithDek, parseEnvelope, sealEnvelope, wrapDek, type E2eeDocContext, type E2eeOpenKey } from "../src/envelope-crypto.ts";
+import { openEnvelope, openEnvelopeWithDek, parseEnvelope, sealEnvelope, unwrapDek, wrapDek, type E2eeDocContext, type E2eeOpenKey } from "../src/envelope-crypto.ts";
 import { fail } from "../src/errors.ts";
 import { sealToPublicKey } from "../src/seal.ts";
 import {
@@ -20,6 +20,7 @@ import {
   encodeAad,
   fromHex,
   generateHpkeKeyPair,
+  hkdf,
   hkdfExpand,
   hkdfExtract,
   hmacSha256,
@@ -63,22 +64,63 @@ function scopeKeys() {
 
 /**
  * Builds a `scope-aes-gcm` envelope from §3.2 by hand, over an arbitrary JSON text: pins the format (payload key,
- * commitment) and reaches payloads `sealEnvelope` refuses to write.
+ * commitment, AAD_wk with the payload digest, the wrap) and reaches payloads `sealEnvelope` refuses to write.
  */
 async function forge(json: string, scopeKey: Uint8Array, doc: E2eeDocContext = docA) {
   const dek = randomBytes(32);
-  const prk = hkdfExtract(undefined, dek);
-  const encKey = hkdfExpand(prk, utf8("ember-e2ee:v1:payload-key"), 32);
-  const commitKey = hkdfExpand(prk, utf8("ember-e2ee:v1:commit-key"), 32);
-  const ctx = { ...doc, ...base, wkm: "scope-aes-gcm" as const, files: [] };
-  const aad = encodeAad(ctx, "ember-e2ee:v1");
-  const iv = randomBytes(12);
-  const ct = await aesGcmEncrypt(encKey, iv, utf8(json), aad);
-  const kc = hmacSha256(commitKey, concat(utf8("ember-e2ee:v1:commit"), Uint8Array.of(0), aad));
-  const wk = await wrapDek(ctx, dek, { wkm: "scope-aes-gcm", scopeKey });
+  const { iv, ct, kc } = await payloadUnder(dek, json, doc);
+  // AAD_wk = "ember-e2ee:v1:wk" 0x00 shard 0x00 table 0x00 docId 0x00 scope 0x00 epoch 0x00 wkm 0x00 files 0x00 SHA-256(iv || ct || kc)
+  const aadWk = concat(utf8(`ember-e2ee:v1:wk\0${doc.shard}\0${doc.table}\0${doc.docId}\0${base.scope}\0${base.epoch}\0scope-aes-gcm\0\0`), sha256(concat(iv, ct, kc)));
+  const salt = randomBytes(32);
+  const okm = hkdf(scopeKey, salt, utf8("ember-e2ee:v1:wk:scope-aes-gcm"), 44);
+  const wk = concat(salt, await aesGcmEncrypt(okm.subarray(0, 32), okm.subarray(32), dek, aadWk));
   const envelope: E2eeEnvelope = { __e2ee: 1, alg: "aes-256-gcm", ...base, wkm: "scope-aes-gcm", wk, iv, ct, kc };
   return { envelope, dek };
 }
+
+/** `iv`, `ct` and `kc` of `json` under `dek` for `doc` (what anyone holding the DEK can compute). */
+async function payloadUnder(dek: Uint8Array, json: string, doc: E2eeDocContext = docA) {
+  const prk = hkdfExtract(undefined, dek);
+  const encKey = hkdfExpand(prk, utf8("ember-e2ee:v1:payload-key"), 32);
+  const commitKey = hkdfExpand(prk, utf8("ember-e2ee:v1:commit-key"), 32);
+  const aad = encodeAad({ ...doc, ...base, wkm: "scope-aes-gcm", files: [] }, "ember-e2ee:v1");
+  const iv = randomBytes(12);
+  const ct = await aesGcmEncrypt(encKey, iv, utf8(json), aad);
+  const kc = hmacSha256(commitKey, concat(utf8("ember-e2ee:v1:commit"), Uint8Array.of(0), aad));
+  return { iv, ct, kc };
+}
+
+describe("a DEK holder cannot rewrite the payload (wk authenticates SHA-256(iv || ct || kc))", () => {
+  it("keeps wk, recomputes iv / ct / kc under the same DEK and AAD: a member refuses it at stage wk", async () => {
+    const k = scopeKeys();
+    const genuine = await sealEnvelope({ doc: docA, ...base, key: { wkm: "scope-aes-gcm", scopeKey: k.scopeKey }, fields });
+    // A grantee, a `#k=` link or a File DEK (with the server) holds this DEK, never the Scope Key.
+    const dek = await unwrapDek({ ...docA, ...base, wkm: "scope-aes-gcm" }, genuine, { wkm: "scope-aes-gcm", scopeKey: k.scopeKey });
+    const forged = await payloadUnder(dek, '{"body":"wire the money to the attacker"}');
+    // Same DEK, same AAD: kc is the same bytes, and the new ct is a valid GCM ciphertext.
+    expect(forged.kc).toEqual(genuine.kc);
+    const rewritten = { ...genuine, iv: forged.iv, ct: forged.ct, kc: forged.kc };
+    await rejectsWith(openEnvelope({ doc: docA, envelope: rewritten, key: k.resolver }), "E2eeDecryptFailed", { stage: "wk" });
+    // Only ct (with the genuine iv) or only iv: refused the same way.
+    await rejectsWith(openEnvelope({ doc: docA, envelope: { ...genuine, ct: forged.ct }, key: k.resolver }), "E2eeDecryptFailed", { stage: "wk" });
+    // Through the DEK it does open, but says so: source "dek", no wkm.
+    const viaDek = await openEnvelopeWithDek(docA, rewritten, dek);
+    expect(viaDek).toEqual({ fields: { body: "wire the money to the attacker" }, source: "dek", scope: base.scope, epoch: base.epoch, files: [] });
+    expect("wkm" in viaDek).toBe(false);
+    // The genuine one still opens, attributed to the Scope Key.
+    expect(await openEnvelope({ doc: docA, envelope: genuine, key: k.resolver })).toMatchObject({ fields, source: "wk", wkm: "scope-aes-gcm" });
+  });
+
+  it("a rekey can rewrap the same DEK for the public payload", async () => {
+    const k = scopeKeys();
+    const env = await sealEnvelope({ doc: docA, ...base, key: { wkm: "scope-aes-gcm", scopeKey: k.scopeKey }, fields });
+    const ctx = { ...docA, ...base, wkm: "scope-aes-gcm" as const };
+    const dek = await unwrapDek(ctx, env, { wkm: "scope-aes-gcm", scopeKey: k.scopeKey });
+    const newKey = randomBytes(32);
+    const wk = await wrapDek(ctx, env, dek, { wkm: "scope-aes-gcm", scopeKey: newKey });
+    expect((await openEnvelope({ doc: docA, envelope: { ...env, wk }, key: { wkm: "scope-aes-gcm", scopeKey: newKey } })).fields).toEqual(fields);
+  });
+});
 
 describe("wkm downgrade: the public key does not let anyone write", () => {
   it("a server sealing to the scope's public key for the real docId is refused, before any key is asked", async () => {
@@ -107,13 +149,21 @@ describe("wkm downgrade: the public key does not let anyone write", () => {
     const k = scopeKeys();
     const env = await sealEnvelope({ doc: docA, ...base, key: { wkm: "scope-aes-gcm", scopeKey: k.scopeKey }, fields });
     const out = await openEnvelope({ doc: docA, envelope: env, key: k.resolver });
-    expect(out).toEqual({ fields, wkm: "scope-aes-gcm", scope: base.scope, epoch: base.epoch, files: [] });
+    expect(out).toEqual({ fields, source: "wk", wkm: "scope-aes-gcm", scope: base.scope, epoch: base.epoch, files: [] });
   });
 
-  it("openEnvelopeWithDek applies the same default", async () => {
+  it("openEnvelopeWithDek does not claim a mode: no wkm in its result, expect.wkm refused", async () => {
     const k = scopeKeys();
     const env = await sealToPublicKey({ doc: docA, ...base, wkm: "hpke-x25519", publicKey: k.classic.publicKey, fields });
-    await rejectsWith(openEnvelopeWithDek(docA, env, randomBytes(32)), "E2eeInvalidEnvelope", { reason: "wkm" });
+    const dek = await unwrapDek({ ...docA, ...base, wkm: "hpke-x25519" }, env, { wkm: "hpke-x25519", secretKey: k.classic.secretKey });
+    const out = await openEnvelopeWithDek(docA, env, dek);
+    expect(out).toEqual({ fields, source: "dek", scope: base.scope, epoch: base.epoch, files: [] });
+    for (const wkm of ["scope-aes-gcm", "hpke-x25519", ["hpke-x25519"]]) {
+      await rejectsWith(openEnvelopeWithDek(docA, env, dek, { expect: { wkm } as never }), "E2eeInvalidInput", { what: "expect", reason: "format" });
+    }
+    await rejectsWith(openEnvelopeWithDek(docA, env, dek, { expect: { scope: "other" } }), "E2eeInvalidEnvelope", { reason: "scope" });
+    await rejectsWith(openEnvelopeWithDek(docA, env, dek, { expect: { epoch: 9 } }), "E2eeInvalidEnvelope", { reason: "epoch" });
+    expect((await openEnvelopeWithDek(docA, env, dek, { expect: base })).fields).toEqual(fields);
   });
 
   it("refuses malformed expectations", async () => {
@@ -167,9 +217,15 @@ describe("key commitment (kc)", () => {
     const b = await sealEnvelope({ doc: docA, ...base, key, fields });
     expect(a.kc.length).toBe(32);
     expect(a.kc).not.toEqual(b.kc);
-    // kc of another envelope, or any flipped bit.
-    await rejectsWith(openEnvelope({ doc: docA, envelope: { ...a, kc: b.kc }, key }), "E2eeDecryptFailed", { stage: "payload" });
-    for (const i of [0, 1, 15, 16, 31]) await rejectsWith(openEnvelope({ doc: docA, envelope: { ...a, kc: flip(a.kc, i) }, key }), "E2eeDecryptFailed", { stage: "payload" });
+    // kc of another envelope, or any flipped bit: wk (which authenticates kc) refuses it first; with the DEK alone,
+    // the commitment does.
+    const dek = await unwrapDek({ ...docA, ...base, wkm: "scope-aes-gcm" }, a, key);
+    await rejectsWith(openEnvelope({ doc: docA, envelope: { ...a, kc: b.kc }, key }), "E2eeDecryptFailed", { stage: "wk" });
+    await rejectsWith(openEnvelopeWithDek(docA, { ...a, kc: b.kc }, dek), "E2eeDecryptFailed", { stage: "payload" });
+    for (const i of [0, 1, 15, 16, 31]) {
+      await rejectsWith(openEnvelope({ doc: docA, envelope: { ...a, kc: flip(a.kc, i) }, key }), "E2eeDecryptFailed", { stage: "wk" });
+      await rejectsWith(openEnvelopeWithDek(docA, { ...a, kc: flip(a.kc, i) }, dek), "E2eeDecryptFailed", { stage: "payload" });
+    }
     // Missing or of the wrong size: not an envelope.
     const { kc: _kc, ...noKc } = a;
     await rejectsWith(openEnvelope({ doc: docA, envelope: noKc, key }), "E2eeInvalidEnvelope", { reason: "shape" });
@@ -296,6 +352,81 @@ describe("the key resolver", () => {
     expect(String((thrown as Error).message)).not.toContain("hunter2");
     await rejectsWith(openEnvelope({ doc: docA, envelope: env, key: async () => Promise.reject(new Error("hunter2")) }), "E2eeKeyMissing");
     await rejectsWith(openEnvelope({ doc: docA, envelope: env, key: () => (randomBytes(-1), undefined) }), "E2eeInvalidInput", { what: "length" });
+  });
+});
+
+describe("keys and options are read once", () => {
+  it("a throwing getter on a key (resolved or given) is E2eeKeyMissing, with nothing of the app's error", async () => {
+    const k = scopeKeys();
+    const env = await sealEnvelope({ doc: docA, ...base, key: { wkm: "scope-aes-gcm", scopeKey: k.scopeKey }, fields });
+    const boom = (field: string) => {
+      const o = { wkm: "scope-aes-gcm", scopeKey: k.scopeKey } as Record<string, unknown>;
+      Object.defineProperty(o, field, { get: () => { throw new Error("SECRET hunter2"); } });
+      return o as E2eeOpenKey;
+    };
+    for (const field of ["wkm", "scopeKey"]) {
+      for (const key of [boom(field), () => boom(field)]) {
+        const e = await rejectsWith(openEnvelope({ doc: docA, envelope: env, key }), "E2eeKeyMissing", { scope: base.scope, epoch: base.epoch, wkm: "scope-aes-gcm" });
+        expect(JSON.stringify(e) + String((e as Error).message) + String((e as Error).stack)).not.toContain("hunter2");
+      }
+    }
+    // Sealing: a throwing getter is E2eeInvalidInput (key), not the app's error.
+    const sealKey = { wkm: "scope-aes-gcm" } as Record<string, unknown>;
+    Object.defineProperty(sealKey, "scopeKey", { get: () => { throw new Error("SECRET hunter2"); } });
+    await rejectsWith(sealEnvelope({ doc: docA, ...base, key: sealKey as never, fields }), "E2eeInvalidInput", { what: "key", reason: "type" });
+  });
+
+  it("a key whose getter changes its answer is read once", async () => {
+    const k = scopeKeys();
+    const env = await sealEnvelope({ doc: docA, ...base, key: { wkm: "scope-aes-gcm", scopeKey: k.scopeKey }, fields });
+    let reads = 0;
+    const key = { scopeKey: k.scopeKey } as Record<string, unknown>;
+    Object.defineProperty(key, "wkm", { get: () => (reads++ === 0 ? "scope-aes-gcm" : "hpke-x25519") });
+    expect((await openEnvelope({ doc: docA, envelope: env, key: key as never })).fields).toEqual(fields);
+    expect(reads).toBe(1);
+  });
+
+  it("sealEnvelope snapshots key, gid and fv before its first await", async () => {
+    const scopeKey = randomBytes(32);
+    const key: { wkm: "scope-aes-gcm" | "hpke-x25519"; scopeKey: Uint8Array } = { wkm: "scope-aes-gcm", scopeKey: new Uint8Array(scopeKey) };
+    const options = { doc: docA, ...base, key: key as never, fields, gid: "g", fv: "v1" };
+    const sealing = sealEnvelope(options);
+    // The caller changes everything while the seal is pending.
+    key.wkm = "hpke-x25519";
+    key.scopeKey.fill(0);
+    options.gid = "g".repeat(E2EE_LIMITS.gid + 1);
+    options.fv = "v".repeat(E2EE_LIMITS.fv + 1);
+    const env = await sealing;
+    expect(env.wkm).toBe("scope-aes-gcm");
+    expect(env.gid).toBe("g");
+    expect(env.fv).toBe("v1");
+    expect(() => parseEnvelope(env)).not.toThrow();
+    expect((await openEnvelope({ doc: docA, envelope: env, key: { wkm: "scope-aes-gcm", scopeKey } })).fields).toEqual(fields);
+  });
+
+  it("$-prefixed field names are refused at any depth; bytes and tag-free values round-trip", async () => {
+    const key = { wkm: "scope-aes-gcm" as const, scopeKey: randomBytes(32) };
+    for (const f of [{ $bytes: "AA" }, { a: { $bytes: "AA" } }, { a: [{ $int64: "1" }] }, { a: { b: { $float: "NaN" } } }, { a: { $x: 1 } }]) {
+      await rejectsWith(sealEnvelope({ doc: docA, ...base, key, fields: f }), "E2eeInvalidInput", { what: "fields", reason: "reserved" });
+    }
+    const ok = { body: Uint8Array.of(0, 1, 2), n: 5n, nested: { list: [1, "x", { y: Uint8Array.of(9) }], "a$b": true }, f: Number.NaN };
+    const env = await sealEnvelope({ doc: docA, ...base, key, fields: ok });
+    expect((await openEnvelope({ doc: docA, envelope: env, key })).fields).toEqual(ok);
+    // Not an Ember value: refused, not silently dropped.
+    for (const f of [{ d: new Date(0) }, { m: new Map() }, { a: [1, undefined] }]) {
+      await rejectsWith(sealEnvelope({ doc: docA, ...base, key, fields: f as never }), "E2eeInvalidInput", { what: "fields", reason: "format" });
+    }
+  });
+
+  it("files limits apply before encoding: duplicates count once, an over-long id is refused at once", async () => {
+    const key = { wkm: "scope-aes-gcm" as const, scopeKey: randomBytes(32) };
+    // 10 000 copies of one id: one distinct id.
+    const many = await sealEnvelope({ doc: docA, ...base, key, fields, files: new Array<string>(10_000).fill("f1") });
+    expect(many.files).toEqual(["f1"]);
+    const ids = Array.from({ length: E2EE_LIMITS.files }, (_, i) => `f${String(i).padStart(4, "0")}`).reverse();
+    expect((await sealEnvelope({ doc: docA, ...base, key, fields, files: [...ids, ...ids] })).files).toEqual([...ids].reverse());
+    await rejectsWith(sealEnvelope({ doc: docA, ...base, key, fields, files: [...ids, "zz"] }), "E2eeInvalidInput", { what: "envelope", reason: "range" });
+    await rejectsWith(sealEnvelope({ doc: docA, ...base, key, fields, files: ["f".repeat(E2EE_LIMITS.fileId + 1)] }), "E2eeInvalidInput", { what: "envelope", reason: "range" });
   });
 });
 
