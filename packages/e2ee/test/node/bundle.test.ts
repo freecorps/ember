@@ -25,24 +25,37 @@ async function bundle(entry: string) {
   return { inputs: Object.keys(r.metafile.inputs), bytes: code.length, gzip: gzipSync(code).length };
 }
 
+/**
+ * gzip ceilings per entry: the sizes measured when they were set (PR 1 review round: `kc`, `expect.wkm`, limits)
+ * plus ~10%. A regression past one fails here; raise a ceiling only on purpose, with the new measurement.
+ *   /envelope 5.7 KiB, /seal 33.7 KiB, root (seal + open) 34.9 KiB, /crypto 44.4 KiB.
+ */
+const KiB = 1024;
+const CEILINGS = {
+  envelope: 6.3 * KiB,
+  seal: 37 * KiB,
+  root: 38.5 * KiB,
+  crypto: 49 * KiB,
+} as const;
+
+const report = (name: string, b: { bytes: number; gzip: number }) => console.log(`${name}: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip (${b.gzip} B)`);
+
 describe("bundle size", () => {
   it("/envelope pulls no cryptography", async () => {
     const b = await bundle(`export { e2eeEnvelopeValidator, isE2eeEnvelope } from "@freecorps/ember-e2ee/envelope";`);
-    console.log(`@freecorps/ember-e2ee/envelope: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip`);
+    report("@freecorps/ember-e2ee/envelope", b);
     expect(b.inputs.filter((i) => i.includes("@noble"))).toEqual([]);
-    expect(b.inputs.filter((i) => i.includes("e2ee/src/crypto") || i.includes("envelope-crypto"))).toEqual([]);
-    expect(b.gzip).toBeLessThan(8 * 1024);
+    expect(b.inputs.filter((i) => i.includes("e2ee/src/crypto") || i.includes("envelope-crypto") || i.includes("e2ee/src/errors"))).toEqual([]);
+    expect(b.gzip).toBeLessThan(CEILINGS.envelope);
   });
 
-  it("/seal and the root (reported)", async () => {
-    for (const [name, src] of [
-      ["@freecorps/ember-e2ee/seal", `export { sealToPublicKey } from "@freecorps/ember-e2ee/seal";`],
-      ["@freecorps/ember-e2ee (sealEnvelope + openEnvelope)", `export { sealEnvelope, openEnvelope } from "@freecorps/ember-e2ee";`],
-      ["@freecorps/ember-e2ee/crypto (everything)", `export * from "@freecorps/ember-e2ee/crypto";`],
-    ] as const) {
-      const b = await bundle(src);
-      console.log(`${name}: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip`);
-      expect(b.bytes).toBeGreaterThan(0);
-    }
+  it.each([
+    ["@freecorps/ember-e2ee/seal", `export { sealToPublicKey } from "@freecorps/ember-e2ee/seal";`, CEILINGS.seal],
+    ["@freecorps/ember-e2ee (sealEnvelope + openEnvelope)", `export { sealEnvelope, openEnvelope } from "@freecorps/ember-e2ee";`, CEILINGS.root],
+    ["@freecorps/ember-e2ee/crypto (everything)", `export * from "@freecorps/ember-e2ee/crypto";`, CEILINGS.crypto],
+  ] as const)("%s stays under its ceiling", async (name, src, ceiling) => {
+    const b = await bundle(src);
+    report(name, b);
+    expect(b.gzip).toBeLessThan(ceiling);
   });
 });
