@@ -1,0 +1,666 @@
+# `@freecorps/ember-e2ee` — Design, Contratos e Plano de Implementação
+
+> **Status:** Proposta de arquitetura e plano executável (branch `feat/e2ee`, baseado na `main` pós-v0.10).
+> **Público-alvo deste documento:** autores, revisores de segurança e o **Manager Agent** responsável por fatiar, delegar, revisar e dar merge nas PRs.
+> **Princípio-guia:** alinhado às decisões D1–D15 de `docs/PLAN.md` e aos princípios de tipagem pública de `docs/design/dx.md` (sem `any` público, erros via `defineErrors`, zero custo de bundle/runtime para apps que não usam E2EE).
+
+---
+
+## 1. Visão Geral e Níveis de Garantia
+
+`@freecorps/ember-e2ee` adiciona criptografia de ponta a ponta (E2EE) e zero-access de primeira classe ao Ember, com:
+- **Opt-in ou opt-out aditivo no schema** (`.e2ee({ mode, scope, fields | exclude })`), sem duplicar schemas nem tabelas quando o app alterna E2EE ligado/desligado.
+- **Compartilhamento granular O(1) estilo Proton** (hierarquia `User → Org → Scope/Mailbox/Folder → Item DEK` + grants granulares para usuários, times, outras orgs e links externos `#k=...` com senha opcional).
+- **Criptografia Pós-Quântica Híbrida (PQ-Hybrid)** para confidencialidade de longa duração (*Harvest Now, Decrypt Later*) com `X25519 + ML-KEM-768` nos keyboxes/grants e `AES-256-GCM` nos dados (0 bytes extras de PQ por documento normal).
+- **Zero-trust verificável** com sigchains assinadas (usuário + org), anti-downgrade assinado e Key Transparency (Merkle Log + witness externo).
+- **Pesquisa completa** mesmo em tabelas mistas (documentos cifrados + documentos em claro coexistindo na mesma tabela).
+- **Migrações seguras e controladas** via CLI (`ember deploy` com guards + `ember e2ee migrate`) com separação clara entre operações zero-access no servidor e operações com chave privada no cliente/operador.
+- **Integração nativa com o ecossistema de componentes** (`files`, `email`, `agent`, `presence`, `push`/`expo-push`, `audit`, `webhooks`, `sentry`, `flags`, `dashboard`) e contrato aberto `@freecorps/ember-e2ee/envelope` para componentes de terceiros.
+
+### 1.1 Níveis de garantia explícitos e honestos
+
+Em vez de prometer "zero-trust absoluto" para fluxos que fisicamente passam em claro pelo servidor, o pacote modela **3 modos explícitos** no contrato, nos tipos e na UI:
+
+| Modo | O que o servidor vê | Onde se aplica |
+|---|---|---|
+| **`e2ee`** | Apenas ciphertext, AAD e metadados não cifrados. Nunca tem acesso ao plaintext nem às chaves privadas. | Escritas de clientes (tabelas `.e2ee()`, `files`, `presence`, `push` cifrado pelo remetente, emails internos). |
+| **`zero-access`** | Vê o plaintext **apenas na borda de entrada** (por milissegundos, em memória no Worker), cifra imediatamente com a **chave pública** do escopo/usuário (HPKE) e descarta o plaintext. Nunca mais consegue ler em repouso, banco, R2 ou Dashboard. | `email` inbound vindo da internet (SMTP/MX), histórico salvo do `agent` após resposta da LLM, backfill `plaintext → encrypted` no servidor. |
+| **`plaintext`** | Dados em claro (E2EE desligado para o app/org/escopo). | Orgs/tabelas com E2EE desativado ou registros anteriores à ativação ainda não migrados. |
+
+Recursos que relaxam zero-trust estrito exigem **opt-in explícito** na política assinada da org e são expostos na UI/API de inspeção:
+- `adminRecovery` (escrow corporativo da chave de escopos/usuários não-privados na `Org Key`, estilo Proton for Business);
+- `blindIndexes` (HMAC com chave do escopo para igualdade exata no servidor — vaza igualdade/frequência);
+- `verificationMode: "tofu-alert" | "strict"` (padrão `"tofu-alert"`: confia automaticamente em novos dispositivos assinados pela `Master Identity Key` já fixada e alerta/bloqueia se a raiz mudar; `"strict"` exige verificação manual QR/SAS).
+
+---
+
+## 2. Modelo de Ameaça e Invariantes de Segurança
+
+### 2.1 Modelo de ameaça
+
+Assumimos um **servidor potencialmente comprometido ou ativamente malicioso** (Cloudflare Worker, DO SQLite, R2, Dashboard, backups), exceto nos fluxos explicitamente rotulados `zero-access` (onde o servidor é confiável apenas durante a ingestão transitória de dados externos, como SMTP/LLM).
+
+Ataques que a arquitetura **derrota**:
+1. **Leitura de banco, R2, backups, PITR ou Dashboard:** tudo está cifrado com `AES-256-GCM` e DEKs protegidas por chaves que só existem nos dispositivos autorizados.
+2. **Ciphertext swapping / replay entre registros, campos ou shards:** toda cifragem inclui **AAD obrigatória** vinculando `(v, alg, shard, table, docId_ou_op, scope, epoch, files)`. Mover `_e2ee` de um documento para outro ou alterar `_e2ee.files` falha a tag GCM.
+3. **Injeção de dispositivo fantasma ou membro falso na org:** dispositivos precisam ser assinados pela `Master Identity Key` do usuário na sigchain do usuário; membros, papéis de admin e chaves da org precisam ser assinados na **sigchain da org** por um admin já válido na cadeia.
+4. **Downgrade silencioso ("o servidor finge que E2EE está desligado"):** a política de E2EE da org (`enabled`, `modules`, `suite`, `adminRecovery`, `verificationMode`) vive **assinada na sigchain da org**. Um cliente que já fixou a org como cifrada recusa cair para plaintext sem um evento válido assinado na sigchain e exibe confirmação/aviso explícito ao usuário.
+5. **Harvest Now, Decrypt Later (computação quântica futura):** KEM híbrido `X25519 + ML-KEM-768` protege o encapsulamento de chaves; `AES-256-GCM` protege o bulk data.
+6. **Split-view do servidor (mostrar chaves diferentes para usuários diferentes):** mitigado por pinning + verificação QR/SAS desde o PR 3/4 e fechado por completo com **Key Transparency (Merkle Log + STHs + interface de witness externo)** no PR 8.
+
+### 2.2 Invariantes obrigatórios (testados automaticamente)
+
+1. **Zero mistura plaintext + `_e2ee`:** o engine recusa qualquer escrita que contenha `_e2ee` **e** qualquer campo coberto por `.e2ee()` em claro no mesmo documento.
+2. **Zero vazamento em erros e telemetria (`sentry` / logs):** nenhum erro lançado por `@freecorps/ember-e2ee` (nem `message`, nem `data`, nem `cause` serializado) pode conter plaintext, passphrases, recovery keys, DEKs, chaves privadas ou tokens de link `#k=...`.
+3. **Zero plaintext em disco na Web por padrão:** `IndexedDB`, `localStorage`, `sessionStorage` e `OPFS` guardam apenas ciphertext (chaves em memória ou `CryptoKey` não-exportável; FTS5 padrão roda em `:memory:` dentro do Worker).
+4. **Zero chave em URL enviada ao servidor:** chaves de links compartilhados vão exclusivamente no fragmento (`#k=...`), nunca em path, query string ou header HTTP.
+5. **Integridade de GC do R2:** toda referência `FileId` usada dentro de um documento cifrado aparece em `_e2ee.files` (incluído na AAD) e é contabilizada pelo `FileStore` na mesma transação.
+
+---
+
+## 3. Suite Criptográfica (Clássica + Pós-Quântica Híbrida)
+
+### 3.1 Primitivas escolhidas
+
+| Função | Padrão (`classic`) | Pós-Quântico Híbrido (`pq-hybrid`) | Onde roda / Implementação |
+|---|---|---|---|
+| **Cifra simétrica (docs, chunks R2, exports)** | `AES-256-GCM` (256-bit DEK única por item/arquivo; IV 96-bit aleatório ou contador de chunk `0..N-1`) | **`AES-256-GCM`** (já oferece 128 bits de segurança pós-quântica contra Grover — **0 bytes extras por documento!**) | WebCrypto nativo (Web / Workers / Node — hardware AES-NI / ARMv8); fallback `@noble/ciphers` ou `react-native-quick-crypto` no RN |
+| **KEM / Key Wrapping (keyboxes, grants, zero-access inbound)** | `HPKE` RFC 9180 Base Mode: `DHKEM(X25519, HKDF-SHA256)` + `HKDF-SHA256` + `AES-256-GCM` | **`X-Wing` / `HPKE-X25519-MLKEM768`**: `X25519` + `ML-KEM-768` (FIPS 203) combinados via HKDF-SHA256 + `AES-256-GCM` | `@noble/curves` + `@noble/post-quantum` (JS puro, zero WASM, roda em Workers, browsers e Expo Go) |
+| **Push iOS NSE (compatibilidade)** | `HPKE-P256` (`DHKEM(P-256, HKDF-SHA256)` + `AES-128-GCM`, idêntico a `packages/push/src/hpke.ts` / CryptoKit) | `HPKE-P256` para alerta iOS NSE (ou wake-up cego + fetch via `pq-hybrid`) | Reutiliza `packages/push/src/hpke.ts` |
+| **Assinaturas (Sigchains, Cross-signing, KT, Manifestos)** | `Ed25519` | **`Ed25519 + ML-DSA-65`** (FIPS 204, verificação exige **ambas** assinaturas válidas) | WebCrypto `Ed25519` / `@noble/curves` + `@noble/post-quantum` |
+| **KDF de Passphrase / Senha de Link** | `scrypt` (`N=2^17, r=8, p=1`, parametrizado no envelope p/ upgrades futuros) | Mesmo (`scrypt` + `HKDF-SHA256`) | `@noble/hashes/scrypt` (~3 KB, zero WASM, Web + RN) |
+| **Hash / Blind Index** | `SHA-256` / `HMAC-SHA256` (com chave dedicada derivada por `HKDF(scopeKey, "blind-index:" + table + ":" + field)`) | Mesmo | WebCrypto / `@noble/hashes` |
+
+> **Por que `AES-256-GCM` em vez de `XChaCha20-Poly1305` como padrão?**
+> Em browsers e Cloudflare Workers, `AES-256-GCM` via WebCrypto tem aceleração de hardware (10×–30× mais rápido em arquivos de 100 MB e na abertura de 5.000 emails) e pesa 0 KB no bundle. Como toda escrita usa uma **DEK de 256 bits fresca por item** (ou subchave derivada por HKDF com salt aleatório de 256 bits) e contador determinístico de chunk nos arquivos, o risco de colisão de nonce de 96 bits é eliminado por construção. `XChaCha20-Poly1305` pode ser registrado como `alg` alternativo se desejado, sem mudar o formato do envelope.
+
+### 3.2 Formato do Envelope (`E2eeEnvelope`, versão 1)
+
+Contrato exportado por `@freecorps/ember-e2ee/envelope` (leve, zero dependências pesadas, importável por qualquer componente):
+
+```ts
+export type E2eeEnvelope = {
+  /** Marcador estrutural versionado (permite detecção no cliente, Dashboard e audit). */
+  __e2ee: 1;
+  /** Algoritmo simétrico do payload ("aes-256-gcm"). */
+  alg: "aes-256-gcm";
+  /** Escopo dono da chave primária (ex.: "org:acme", "mailbox:mbx_01...", "user:u_01..."). */
+  scope: string;
+  /** Epoch da chave do escopo usada para encapsular `wrappedKey`. */
+  epoch: number;
+  /**
+   * DEK de 256 bits encapsulada para a Scope Key (AES-256-GCM com IV próprio) — caso comum (0 linhas extras no DO).
+   * Em `zero-access` (sem Scope Key simétrica), encapsulada com HPKE (`classic` ou `pq-hybrid`) para a chave pública do escopo.
+   */
+  wk: Uint8Array;
+  /** Modo de encapsulamento de `wk`: simétrico pela Scope Key, ou HPKE assimétrico (zero-access). */
+  wkm: "scope-aes-gcm" | "hpke-x25519" | "hpke-x25519-mlkem768";
+  /** ID do item de grant (opcional: só preenchido quando o item possui grants extras em `e2ee_grants`). */
+  gid?: string;
+  /** IV (12 bytes) do payload principal. */
+  iv: Uint8Array;
+  /** Ciphertext + GCM tag (16 bytes) do JSON canônico (`toJSONValue`) dos campos cobertos por `.e2ee()`. */
+  ct: Uint8Array;
+  /**
+   * IDs opacos de arquivos (`v.file()`) referenciados dentro do payload cifrado.
+   * Mantidos fora do ciphertext para o refcount transacional / GC do R2 e vinculados obrigatoriamente na AAD.
+   */
+  files?: FileId[];
+  /** Versão da lista de campos cifrados (hash curto dos nomes de campos, usado em migrações `reshape-fields`). */
+  fv?: string;
+};
+```
+
+**AAD canônica (Domain-Separated):**
+```text
+AAD = "ember-e2ee:v1" || 0x00 || shard || 0x00 || table || 0x00 || docId_or_bind || 0x00 || scope || 0x00 || epoch || 0x00 || wkm || 0x00 || sorted(files).join(",")
+```
+> **Nota sobre `docId` em `insert`:** como os IDs do Ember são ULIDs geráveis no cliente (`packages/server/src/ids.ts`, PLAN §2), ou o cliente pré-gera um `bindId` / `_id` (ou usa o `mid` / `clientId` da mutation gravado num campo imutável ou `docId` quando o ID é determinístico). Para `insert` onde o servidor gera o `_id`, usamos um campo `aadBind` imutável (ou `docId` após pré-geração suportada em `insert`). **Decisão fechada para PR 2:** permitir `aadBind` (16 bytes aleatórios gerados pelo cliente, incluídos no envelope e verificados como imutáveis em updates, além de `shard + table + scope + epoch + files` na AAD; em updates/patches de docs existentes, `docId` entra na AAD!). Assim um atacante não consegue copiar `_e2ee` para outra tabela, outro shard, outro escopo, nem alterar `_e2ee.files`, e em `update`/`patch` não consegue trocar entre dois documentos da mesma tabela.
+
+---
+
+## 4. Schema Opt-in / Opt-out (`.e2ee()`) e Ganchos Mínimos no Core
+
+### 4.1 API de Schema (`packages/server/src/schema.ts`)
+
+Extensão aditiva em `TableDefinition`, sem duplicar tabelas ou campos:
+
+```ts
+export type E2eeTableConfig<F extends string = string> = {
+  /** "optional": permite coexistência plaintext + cifrado (toggle por org/escopo). "required": só aceita cifrado. */
+  mode: "optional" | "required";
+  /** Como resolver o escopo da chave de cada documento (usado no cliente e em validações). */
+  scope:
+    | "org"
+    | "user"
+    | { kind: string; field: F };
+  /** Opt-in: cifra apenas estes campos de primeiro nível. Mutuamente exclusivo com `exclude`. */
+  fields?: readonly F[];
+  /** Opt-out: cifra TODOS os campos da tabela EXCETO os listados (default seguro contra esquecer campos novos). */
+  exclude?: readonly F[];
+  /**
+   * Blind indexes opt-in explícitos: campos derivados HMAC-SHA256 (armazenados em colunas `_bi_<name>`)
+   * para igualdade exata no servidor. Aceita apenas campos cobertos pela lista cifrada.
+   */
+  blindIndexes?: Record<string, { field: F; normalize?: "lowercase" | "email" | "exact" }>;
+};
+```
+
+**Regras validadas em `defineSchema()` (falha rápida em tempo de definição/build):**
+1. Exatamente um de `fields` ou `exclude` deve ser fornecido (e resultar em ≥ 1 campo cifrável).
+2. O campo de `.shard(...)` e o campo de `scope.field` **não podem** estar na lista de campos cifrados (são metadados de roteamento).
+3. Se `mode: "required"`:
+   - Qualquer `.index()`, `.searchIndex()`, `.vectorIndex()`, `.aiSearchIndex()` ou `.aggregate()` referenciando um campo cifrado **lança erro em `defineSchema()`**.
+   - Se a tabela precisa de igualdade exata sobre um campo cifrado, o dev declara `blindIndexes` e indexa o campo `_bi_<name>` explicitamente.
+4. Se `mode: "optional"`:
+   - `.index()` sobre campo cifrável é permitido e tratado como **esparso** quando o doc tem `_e2ee` (o valor do campo é `undefined` → `NULL` → fora do índice parcial!).
+   - `.searchIndex()` (FTS5) gera triggers com guard `WHEN new."_e2ee" IS NULL` (e `old."_e2ee" IS NULL` no delete/update), economizando linhas escritas no FTS5 para docs cifrados e mantendo busca server-side intacta para docs em claro.
+   - `.vectorIndex()` / `.aiSearchIndex()` / `.aggregate()` pulam automaticamente documentos onde `_e2ee` está presente (outbox não enfileira docs cifrados).
+
+### 4.2 Armazenamento no SQLite (`layout.ts`, `ddl.ts`, `engine.ts`, `files.ts`)
+
+1. **`layoutOf()` (`packages/server/src/layout.ts`):**
+   - Campos de primeiro nível cobertos por `.e2ee()` continuam tendo suas colunas tipadas normais no modo `optional` (mas sempre **nullable** no SQLite — já são nullable em `ddl.ts`, pois `createTableSql` só põe `NOT NULL` em `_id`, `_creationTime`, `_json`).
+   - Em `mode: "required"`, campos cobertos por `.e2ee()` **não criam colunas SQLite** (economiza limite de 64 colunas e espaço); apenas os metadados em claro + `_e2ee` (em `_json` ou coluna `BLOB` dedicada `"_e2ee"`) existem.
+   - **Decisão recomendada para storage de `_e2ee`:** coluna dedicada `"_e2ee" BLOB` (ou `TEXT` JSON canônico) nas tabelas com `.e2ee()` — facilita `WHERE "_e2ee" IS NULL` / `IS NOT NULL` em triggers FTS5, contagens de migração e índices parciais sem tocar `_json`!
+2. **Validação em `engine.ts` (`insert`, `patch`, `replace`):**
+   - `doc` sem `_e2ee`:
+     - Se `mode === "required"` → `EmberError("ValidationError", "e2ee: table <t> requires encrypted writes")`.
+     - Se `mode === "optional"` → validação normal contra o validador completo da tabela.
+   - `doc` com `_e2ee`:
+     - Valida `_e2ee` contra o shape `E2eeEnvelope`.
+     - **Proíbe** presença de qualquer campo coberto por `.e2ee()` no documento em claro (se presente → `EmberError("ValidationError", "e2ee: plaintext fields not allowed alongside _e2ee")`).
+     - Valida todos os campos **não cifrados** normalmente (obrigatórios/opcionais/refinamentos).
+     - Em `patch(id, partial)`: se o documento armazenado tem `_e2ee`, permite atualizar metadados em claro (ex.: `folder`, `readAt`) **sem** precisar re-cifrar `_e2ee`; para alterar campos cifrados, o cliente envia o novo `_e2ee` completo. Recusa `patch` tentando setar campo cifrável em claro num doc que tem `_e2ee` (a menos que seja uma operação explícita de `replace` removendo `_e2ee` em modo `optional`).
+3. **Refcount de arquivos (`packages/server/src/files.ts`):**
+   - `shapeHasFiles()` retorna `true` se a tabela tem `.e2ee()` e algum campo cifrado contém `v.file()`.
+   - `collectFiles()` extrai `doc._e2ee.files` automaticamente quando `_e2ee` está presente (e os campos normais quando está em claro).
+   - Transação atômica garante que `refcount` de blobs cifrados no R2 nunca fique negativo nem deixe o GC apagar anexos vivos.
+
+### 4.3 DX de Funções e Codegen (`packages/cli/src/codegen`)
+
+1. **No Servidor (`_generated/dataModel.d.ts` e `server.d.ts`):**
+   - Tabela com `.e2ee({ mode: "required", fields: ["subject", "body"] })`:
+     ```ts
+     type Doc<"messages"> = {
+       _id: Id<"messages">;
+       _creationTime: number;
+       orgId: Id<"orgs">;
+       mailboxId: Id<"mailboxes">;
+       receivedAt: number;
+       _e2ee: E2eeEnvelope;
+     };
+     ```
+     (O TypeScript **impede** acessar `doc.subject` no servidor!)
+   - Tabela com `.e2ee({ mode: "optional", fields: ["subject", "body"] })`:
+     ```ts
+     type Doc<"messages"> =
+       | { _id: Id<"messages">; _creationTime: number; orgId: Id<"orgs">; mailboxId: Id<"mailboxes">; receivedAt: number; _e2ee?: undefined; subject: string; body: string; attachments: FileId[] }
+       | { _id: Id<"messages">; _creationTime: number; orgId: Id<"orgs">; mailboxId: Id<"mailboxes">; receivedAt: number; _e2ee: E2eeEnvelope; subject?: undefined; body?: undefined; attachments?: undefined };
+     ```
+     Um simples `if (!doc._e2ee)` estreita o tipo perfeitamente no servidor.
+   - **Helper de args em mutations (`e2eeTableArgs` / opção `e2ee` em `mutation()`):**
+     ```ts
+     export const send = mutation({
+       e2ee: { table: "messages" }, // informa ao codegen e ao cliente o mapeamento dos campos cifráveis!
+       args: { mailboxId: v.id("mailboxes"), subject: v.string(), body: v.string(), attachments: v.array(v.file()) },
+       handler: (ctx, args) => {
+         // `args` já vem tipado como união (plaintext | { mailboxId, _e2ee })!
+         return ctx.db.insert("messages", { ...args, orgId: ctx.auth.orgId, receivedAt: ctx.now() });
+       },
+     });
+     ```
+2. **No Cliente (`_generated/api.d.ts` + plugin E2EE):**
+   - `manifest.json` inclui metadado leve `e2ee` nas tabelas e funções marcadas (sem incluir nenhuma dependência de crypto no core).
+   - No cliente com o plugin E2EE instalado, o `api.d.ts` expõe os **argumentos em claro** (`{ mailboxId, subject, body, attachments }`) na chamada de `useMutation(api.messages.send)` e os **documentos reconstruídos em claro** (`{ _id, orgId, mailboxId, subject, body, attachments }`) no retorno de `useQuery` / `usePaginatedQuery` / `emberQuery`.
+   - O objeto retornado pode opcionalmente carregar um símbolo/metadado não-enumerável ou helper `e2eeMeta(doc)` (`{ encrypted: boolean, verified: boolean, scope, epoch, mode: "e2ee" | "zero-access" | "plaintext" }`) para a UI renderizar o cadeado/verificação sem poluir os dados.
+
+---
+
+## 5. Hierarquia de Chaves, Sigchains, Anti-Downgrade e Compartilhamento estilo Proton
+
+### 5.1 Árvore de chaves
+
+```text
+User Root (no dispositivo, nunca sai em claro)
+ ├── Master Identity Key (Ed25519 [+ ML-DSA-65 em pq-hybrid]) — assina Sigchain do usuário e dispositivos
+ ├── User Key (X25519 [+ ML-KEM-768]) — recebe keyboxes (Org Keys, Direct Grants)
+ └── Device Key(s) (Ed25519 + X25519 [+ ML-KEM-768]) — assinadas pela Master Identity Key
+       │
+       ▼ unwrap (HPKE classic ou pq-hybrid)
+Org Key (por epoch N, simétrica AES-256 + par HPKE público da Org p/ zero-access e convites)
+ ├── Org Identity Key / Admin Quorum (assinado na Sigchain da Org)
+ ├── [Opcional] Org Admin Recovery Key (escrow de escopos corporativos quando `adminRecovery: true`)
+ │     │
+ │     ▼ unwrap
+ ├── Scope / Mailbox / Folder / Team Key (por epoch M, simétrica AES-256 + par HPKE público p/ zero-access inbound)
+ │     │
+ │     ▼ unwrap (embutido no campo `_e2ee.wk` — 0 linhas extras no DO!)
+ │   Item DEK (AES-256 aleatória por documento / email / arquivo)
+ │
+ └── Compartilhamentos extras (tabela `e2ee_grants` — só criada quando o item é compartilhado fora do seu escopo dono!)
+       ├── Direct User Grant: Item DEK encapsulada via HPKE para User Key de outro membro ou convidado externo (inter-org)
+       ├── Team / Scope Grant: Item DEK encapsulada para outra Scope Key (ex.: encaminhar/compartilhar com `team:financeiro`)
+       └── External Link Grant: Item DEK encapsulada por `HKDF(urlFragmentKey, optionalPasswordScrypt)` — com `expiresAt`, `maxAccesses`, `revokedAt`
+```
+
+### 5.2 Grants híbridos (otimização de custo no DO SQLite)
+
+Pelo `PLAN.md §19`, o custo de escrita no Ember é proporcional às linhas escritas no DO SQLite.
+- **95% dos documentos (pertencem a 1 escopo):** a `Item DEK` vai embutida em `_e2ee.wk`, encapsulada pela `Scope Key` `(scope, epoch)` (ou HPKE para chave pública do escopo no modo `zero-access`). **Custo extra no SQLite: 0 linhas.**
+- **5% dos documentos (compartilhados pontualmente):** ao chamar `e2ee.share(item, target)`, o cliente:
+  1. Decifra a `Item DEK` localmente (sem baixar ou re-cifrar o arquivo no R2 nem o corpo do email!);
+  2. Re-encapsula a `Item DEK` para o alvo (usuário, time, outra org, ou chave de link `#k=...` + senha opcional);
+  3. Grava 1 linha em `e2ee_grants` (indexada por `gid` e por `target`). **Compartilhar um arquivo de 500 MB ou uma thread inteira é O(1).**
+- **Revogação:**
+  - *Forward revocation* (membro saiu da org/time/caixa): admin gera `epoch + 1` na sigchain da org/escopo e publica keyboxes só para membros ativos. Novos dados já usam `epoch + 1`.
+  - *Revogação de grant pontual / link:* marca `revokedAt` em `e2ee_grants` (ou deleta a linha); o servidor deixa de servir o grant imediatamente. Para revogação retroativa contra quem possa ter salvo a DEK, o cliente pode acionar rotação da DEK (`rekey`) daquele item.
+
+### 5.3 Sigchains e Anti-Downgrade
+
+1. **Sigchain do Usuário (`user_sigchain`):** hash-chain append-only (`seq`, `prevHash`, `type`, `payload`, `sig` pela `Master Identity Key`):
+   - Eventos: `init`, `add_device`, `revoke_device`, `rotate_user_key`, `upgrade_pq`, `recovery_reset`.
+2. **Sigchain da Org (`org_sigchain`, vive no shard da org):** hash-chain assinada por um admin válido na própria cadeia:
+   - Eventos: `org_init`, `set_policy` (liga/desliga E2EE, escolhe módulos, `suite: "classic" | "pq-hybrid"`, `verificationMode`, `adminRecovery`), `add_admin`, `remove_admin`, `add_member_key`, `remove_member`, `rotate_org_epoch`, `create_scope`, `rotate_scope_epoch`.
+   - **Anti-downgrade:**
+     - Todo cliente persiste localmente o `(orgId, lastSeq, lastHash, pinnedPolicy)` da sigchain verificada.
+     - Se o servidor responder que a org está em `plaintext`, mas o cliente tem `pinnedPolicy.enabled === true`, o cliente **bloqueia escritas em claro** e exige o novo elo assinado `set_policy { enabled: false }` da sigchain (validando a assinatura contra um admin válido da cadeia anterior!).
+     - Mesmo com elo assinado desligando E2EE, o cliente exibe um estado explícito `policyChanged` para o usuário confirmar antes de enviar novos dados em claro.
+3. **Integração com Better Auth (`packages/auth`):**
+   - `e2eeComponent` valida que o chamador autenticado (`ctx.auth`) tem papel `owner`/`admin` na `organization` do Better Auth ao anexar eventos administrativos na `org_sigchain` (defesa em profundidade: servidor exige papel do Better Auth **e** clientes exigem assinatura criptográfica da sigchain!).
+   - Ao sair (`signOut`) ou `authExpired`, o cliente zera todas as chaves em memória (`Uint8Array.fill(0)` + descarte de `CryptoKey`s) e notifica outras abas no `multiTab`.
+
+### 5.4 Topologia de Shards do `e2eeComponent`
+
+- **No shard da Org / Tenant (padrão):** `org_sigchain`, `scopes`, `scope_keyboxes`, `e2ee_grants`, `migration_jobs`, `kt_org_log`. Leituras/escritas 100% locais à org, sem gargalo global!
+- **Diretório de Identidades e Dispositivos (`users`, `user_sigchain`, `user_devices`, `user_vaults`):**
+  - Configurável no `app.use(e2eeComponent, { config: { directoryMode } })`:
+    - `"replicated"` (padrão para apps até ~50k usuários): tabela `.replicated()` no `global:main` replicada com 0 RTT para todos os shards (ideal para `email` `onInbound` e lookup instantâneo de chaves públicas inter-org).
+    - `"sharded"` (apps massivos): shard dedicado `e2ee_dir:<userId>` consultado via action/RPC sob demanda (evita replicar milhões de usuários para cada shard).
+
+---
+
+## 6. Key Custody, Onboarding, Pareamento e Backup/Exportação
+
+### 6.1 Desbloqueio e Custódia de Chaves (Web + React Native/Expo)
+
+Todos os métodos desbloqueiam a mesma **User Master Key (256 bits)** — o usuário pode ter múltiplos métodos ativos em paralelo (slots no `user_vault` cifrado no servidor):
+
+1. **Passkey PRF (WebAuthn, caminho principal na Web/iOS/Android modernos):** deriva uma KEK via extensão PRF da Passkey (integra com o plugin `passkey` do `@freecorps/ember-auth`) e desbloqueia o slot no `user_vault` com biometria, sem digitar senha.
+2. **Recovery Key de 256 bits (obrigatória na criação da conta cifrada):** gerada localmente (ex.: 24 palavras BIP-39 ou código base32 legível com checksum), envolve diretamente a Master Key. O pacote exporta `createRecoveryKit()` (dados estruturados + QR payload) para o app gerar PDF/cartão imprimível.
+3. **Passphrase (`scrypt`):** opção universal (funciona em Web, Expo Go, navegadores sem PRF). A passphrase **nunca** sai do cliente; `scrypt` roda em Web Worker na Web para não travar a UI.
+4. **Pareamento Dispositivo-a-Dispositivo (QR / SAS sobre canal `ephemeral`):**
+   - Dispositivo novo gera par efêmero X25519 e exibe QR + SAS (6 dígitos/emojis);
+   - Dispositivo já desbloqueado lê o QR, abre canal efêmero autenticado (`ephemeral`, 0 linhas no SQLite), confirma SAS, assina o novo dispositivo na `user_sigchain` e transfere a Master Key cifrada ponta a ponta.
+5. **Org Admin Recovery (opt-in por org):** quando `adminRecovery: true` na sigchain da org, escopos corporativos têm um keybox adicional cifrado para a `Org Recovery Key` (guardada pelos admins). Se um funcionário perde todos os dispositivos e sua Recovery Key, um admin re-emite o acesso do funcionário aos escopos corporativos sem perda de dados.
+
+### 6.2 Backup e Exportação Portátil Cifrada
+
+Recurso de primeira classe em `@freecorps/ember-e2ee/backup`:
+- **Exportação streaming (`.ember-backup`):** cliente (ou CLI local) percorre tabelas selecionadas + arquivos referenciados no R2 em streaming, gerando um arquivo empacotado:
+  - Modo **cifrado** (padrão): cifrado com `AES-256-GCM` em chunks de 1 MiB usando a Recovery Key ou uma passphrase escolhida pelo usuário no momento do export;
+  - Modo **plaintext** (opt-in explícito e auditado via `audit.log`): para portabilidade/compliance (LGPD/GDPR).
+- **Manifesto assinado:** inclui timestamp, versão do schema, contagem de registros/arquivos, SHA-256 de cada entrada e assinatura `Ed25519` (+ `ML-DSA-65` em `pq-hybrid`).
+- **Importação/Restauração verificada:** valida assinatura e hashes antes de gravar, re-cifra para o escopo/epoch de destino se necessário e mantém integridade dos `FileId`s no R2.
+
+---
+
+## 7. Migrações Seguras de Criptografia (Schema + Dados + CLI)
+
+Migrar criptografia é computacionalmente caro e irreversível se feito sem controle. O design separa **proteção no deploy** de **execução controlada em lotes**.
+
+### 7.1 Guards em `migrate.ts` e `ember deploy`
+
+Segue exatamente o padrão de `--allow-schema-rollback` em `packages/cli/src/deploy/preflight.ts` e `schema-history.ts`:
+
+| Mudança no `.e2ee()` | Comportamento padrão do `migrate.ts` / `ember deploy` | Como autorizar / executar |
+|---|---|---|
+| Adicionar `.e2ee({ mode: "optional", ... })` a tabela existente | **Permitido** (sem rewrite imediato; adiciona coluna `"_e2ee"`, atualiza triggers FTS5 com guard `WHEN new."_e2ee" IS NULL`). | Normal (zero downtime; dados antigos seguem em claro até rodar `ember e2ee migrate --direction encrypt`). |
+| Mudar `mode: "optional" → "required"` com docs em claro existentes | **RECUSADO** (reporta contagem exata de docs ainda em claro por shard). | Primeiro rodar `ember e2ee migrate --direction encrypt` até 0 docs em claro; depois deploy normal (ou `--allow-e2ee-migration` em staging/dev se vazio). |
+| Alterar `fields` / `exclude` com docs cifrados existentes | **RECUSADO** por padrão (mudaria o conjunto de campos dentro de `_e2ee` e quebraria leitura se não versionado). | `ember deploy --allow-e2ee-migration` (ativa modo de transição onde `fv` antigo continua sendo lido/decifrado normalmente) + `ember e2ee migrate --direction reshape-fields`. |
+| Remover `.e2ee()` ou `required → optional` (downgrade) com docs cifrados | **RECUSADO** por padrão (`E2eeDowngradeError`). | Exige `--allow-e2ee-downgrade` no deploy; para remover `.e2ee()` de vez, exige primeiro `ember e2ee migrate --direction decrypt` até 0 docs cifrados. |
+
+### 7.2 Runner de Migração de Dados (`ember e2ee migrate` + Dashboard)
+
+Dois caminhos fundamentalmente diferentes (porque o servidor **nunca** tem chave privada):
+
+1. **Caminho A — `plaintext → encrypted` (`--direction encrypt` — Zero-Access Server-Side):**
+   - Cifrar exige **apenas a chave pública** do escopo/org (HPKE `classic` ou `pq-hybrid`)!
+   - Roda no servidor sobre `@freecorps/ember-migrations` + `@freecorps/ember-workpool`:
+     - Lotes pequenos e seguros (padrão: `batchSize: 50`, teto configurável de CPU/linhas por turno para nunca bater nos limites do DO — 1s CPU, 8k rowsWritten).
+     - **Nota sobre D6 (mutations síncronas):** como HPKE/WebCrypto é assíncrono, a action lê um lote (`runQuery`), cifra os documentos em memória no Worker (fora do DO!) com CAS/versão (`_creationTime` + hash do doc ou `expectedPlain: true`), e grava via `runMutation` atômica (que verifica que o doc não foi editado nesse meio tempo; conflitos são reprocessados no próximo tick).
+     - Cursor persistido, pausável/retomável (`pause` / `resume` / `cancel`), progresso visível na CLI e na tela do Dashboard.
+   - Arquivos `v.file()` referenciados nos campos sendo cifrados: migrados em chunks no Worker (baixa do R2, cifra com `File DEK` fresca em chunks, sobe novo objeto cifrado no R2, atualiza `_e2ee` + `_e2ee.files` na mesma transação; o blob plaintext antigo tem `refcount` zerado e sai no GC!).
+
+2. **Caminho B — `encrypted → plaintext` (`decrypt`), `rekey` (rotação retroativa), `upgrade-pq` (clássico → PQ-hybrid) ou `reshape-fields` (Client/Operator-Side):**
+   - **O servidor não tem a chave privada**, então roda em um **runner autorizado no lado do cliente** (Web Worker no painel de admin do app **ou** CLI local `ember e2ee migrate --direction decrypt|rekey|upgrade-pq --key-file ...` usando a Recovery Key / Org Key):
+     - Lê lotes paginados por cursor (`_creationTime, _id`), transforma no cliente com `concurrency` e `rateLimit` configuráveis (evitando saturar o DO), envia via mutation CAS idempotente (com checkpoint persistido no servidor em `e2ee_migrations` para retomar se a conexão cair).
+     - Exige confirmação explícita (digitada na CLI ou no Dashboard) e grava evento em `audit.log` + `org_sigchain` quando muda política.
+
+3. **Convivência em estado misto:**
+   - Em qualquer ponto da migração (0%, 37%, pausada ou 100%), leituras, escritas, paginação, offline e **pesquisa** funcionam normalmente sem downtime.
+
+---
+
+## 8. Pesquisa Completa (Plaintext, Cifrado e Tabelas Mistas)
+
+Garantir que a busca funcione **por completo** — quer todos os documentos estejam em claro, todos cifrados, ou **misturados na mesma tabela** — é um requisito central.
+
+### 8.1 Arquitetura do Motor de Busca Híbrido (`e2ee.search` / `useE2eeSearch`)
+
+```text
+Consulta de busca do usuário: query("fatura outubro", { filter: { mailboxId } })
+       │
+       ├── Escopo 100% plaintext (0 docs cifrados no shard/escopo)
+       │        └──▶ .searchIndex() direto no servidor (FTS5 do DO) — 0 overhead!
+       │
+       └── Escopo 100% cifrado OU Misto (plaintext + cifrados)
+                ├──▶ [Paralelo 1] FTS5 Local no Cliente (mesmo tokenizer do servidor:
+                │                  `unicode61 remove_diacritics 2` ou `trigram`, BM25, snippet, highlight)
+                │                  • Indexa todos os docs cifrados decifrados do escopo
+                │                  • Indexa também docs em claro que já estão na réplica local
+                │
+                ├──▶ [Paralelo 2 — só no modo Misto] .searchIndex() no Servidor
+                │                  • Cobre docs em claro antigos ainda não baixados no cache local
+                │                  • Triggers FTS5 do servidor já excluem docs com `_e2ee IS NOT NULL`
+                │
+                └──▶ Fusão Determinística no Cliente:
+                                   • Dedup por `_id`
+                                   • Reciprocal Rank Fusion (RRF) / BM25 normalizado
+                                   • Aplica `filterFields` (metadados em claro no servidor+local; campos cifrados no local)
+                                   • Gera `snippet` / `highlight` idênticos para ambos os lados
+```
+
+### 8.2 Cobertura Completa de Histórico Cifrado (estilo Proton Encrypted Search)
+
+- **Problema real:** numa caixa com 50.000 emails cifrados, o cliente não pode travar esperando baixar tudo no primeiro load.
+- **Solução:**
+  1. Um **Search Indexer Worker** em background faz backfill paginado dos docs cifrados do escopo (dos mais recentes aos mais antigos), decifra em lotes pequenos (sem travar a main thread) e alimenta o índice FTS5 local.
+  2. Atualiza incrementalmente em tempo real a cada `patch` / `rowdiff` recebido pelo `EmberClient`.
+  3. Expõe estado reativo `searchStatus`: `{ state: "idle" | "indexing" | "ready", indexedCount, totalCount, oldestIndexedAt, partial: boolean }` — a busca já funciona imediatamente sobre o que foi indexado e indica quando o histórico completo estiver coberto.
+  4. **Armazenamento na Web vs React Native:**
+     - **Web (padrão — zero plaintext em disco):** `@freecorps/ember-offline` persiste **apenas ciphertext** em OPFS / IndexedDB; após o unlock, o Worker sobe um banco **`@sqlite.org/sqlite-wasm` `:memory:`** com FTS5 (reutilizando o mesmo compilador/tokenizer de `packages/server/src/search.ts`). Rápido e seguro para até ~50k–100k documentos.
+     - **Web (modo opt-in `persistentEncryptedIndex` para >100k docs):** um **VFS cifrado por página AES-256-GCM sobre OPFS** (chave derivada da chave de sessão/dispositivo) persiste o índice FTS5 cifrado entre reloads sem gravar 1 byte de plaintext no disco.
+     - **React Native (`expo-sqlite`):** FTS5 local sobre banco protegido (SQLCipher / criptografia de arquivo do SO + chave no `SecureStore`).
+  5. **`e2ee.blindIndex()` (opt-in explícito):** para buscas de igualdade exata server-side sem baixar o corpus (ex.: achar um registro por `email` ou `cpf` exato), o cliente calcula `HMAC-SHA256(blindKey, normalize(val))` truncado a 128 bits e grava em `_bi_<name>`, permitindo `.withIndex("by_bi_email")` no servidor. Documentado e tipado com aviso explícito sobre vazamento de frequência.
+
+### 8.3 `EmberClient` Middleware, Otimismo e `multiTab`
+
+- **Ponto de extensão genérico no `EmberClient` (`packages/client`):**
+  - `plugins?: ClientPlugin[]` com hooks agnósticos a crypto:
+    - `beforeMutation(fn, args, ctx)` → retorna `{ wireArgs, optimisticArgs }` (permite rodar updates otimistas em **plaintext** na UI enquanto despacha e enfileira offline o `wireArgs` **cifrado**!).
+    - `afterResult(fn, value, ctx)` → decifra e reidrata `_e2ee` em snapshots, patches (`rowdiff`/`vdiff`), `paginate()` e `httpFirst` (com memoização por `(docId, _e2ee.iv)` para nunca re-decifrar linhas inalteradas num patch!).
+    - `wrapFileUpload` / `wrapFileDownload` → streaming AEAD em chunks sobre `client.files`.
+- **Coordenação `multiTab` (`packages/client/src/multitab.ts`):**
+  - **Nunca** grava chaves em `localStorage` nem `IndexedDB` em claro.
+  - Quando o usuário desbloqueia a aba A, a aba B (mesma origem + mesma identidade verificada) pede unlock via `BroadcastChannel` usando troca efêmera em RAM (ou a aba líder mantém a chave desbloqueada em memória enquanto aberta); no `signOut` ou `lock()`, o broadcast zera todas as abas instantaneamente.
+
+---
+
+## 9. Integração com Componentes Oficiais, Plataforma e Terceiros
+
+### 9.1 Contrato aberto para componentes de terceiros (`@freecorps/ember-e2ee/envelope`)
+
+Qualquer componente (`defineComponent`) pode suportar E2EE sem depender do motor completo:
+- Importa apenas `@freecorps/ember-e2ee/envelope` (validador `e2eeEnvelopeValidator`, tipos `E2eeEnvelope`, `PlainOrEncrypted<T>`, type guards `isE2eeEnvelope()`).
+- Tabelas dentro de um componente podem usar `.e2ee({ ... })` exatamente como tabelas do app (o `composeApp` preserva a metadata de `.e2ee()` nas tabelas `<install>$<tabela>`).
+- Componentes que precisam cifrar na borda (`zero-access`) recebem um handle/referência do `e2eeComponent` (ou função `getScopePublicKey(scope)`) e usam `@freecorps/ember-e2ee/seal` (apenas encapsulamento HPKE `classic`/`pq-hybrid`, zero chave privada).
+
+### 9.2 Matriz de integração com os componentes oficiais do Ember
+
+| Componente | Integração E2EE |
+|---|---|
+| **`files` (R2)** | `e2ee.files`: streaming AEAD em chunks de 1 MiB (compatível com multipart de 10 MiB / 32 MiB do R2, sem carregar arquivo inteiro na RAM, com suporte a **seek / range download** por índice de chunk!). `File DEK` + nome + MIME + miniatura gerada no cliente vão dentro do `_e2ee` do documento; `storageId` vai em `_e2ee.files` para manter refcount/GC intacto. Compartilhar o arquivo é O(1) via grant da `File DEK`. |
+| **`email` (`@freecorps/ember-email`)** | Modo `e2ee` por mailbox/org: no `onInbound`, se a mailbox/org tem política E2EE ativa, o Worker consulta a chave pública da mailbox (0 RTT se `directoryMode: "replicated"`), cifra assunto/corpo/HTML/anexos/raw `.eml` via HPKE (`zero-access`) antes de gravar no DO/R2 e pula o FTS5 do servidor. Emails internos entre usuários/orgs do sistema podem ir E2EE cliente→cliente; envio para destinatários externos suporta envio normal em claro ou **link cifrado `#k=...` com senha opcional** (estilo Proton Password-Protected Email). Compartilhamento de threads/caixas usa grants O(1). |
+| **`agent` (`@freecorps/ember-agent`)** | Opção `zeroAccessHistory: true`: a LLM continua recebendo o prompt em trânsito (explicitamente documentado e rotulado `zero-access`, nunca `e2ee`), mas assim que a geração termina (ou no fechamento do turno), as mensagens/deltas são cifrados no servidor com a chave pública da thread/usuário (HPKE) e o plaintext é apagado — protegendo o histórico salvo em repouso/Dashboard. |
+| **`presence` (`ephemeral`)** | Payloads de presença, typing e cursores cifrados ponta a ponta com a `Scope Key` da sala (via `AES-256-GCM` com IV fresco) antes do `pub` no canal efêmero. O mesmo canal efêmero transporta o handshake QR/SAS de pareamento de dispositivos sem gravar linha no SQLite. |
+| **`push` / `expo-push`** | Dois modos: (1) **E2EE remetente→aparelho:** remetente cifra o payload da notificação diretamente para as chaves HPKE P-256 dos dispositivos do destinatário (compatível com a NSE Swift já em produção em `packages/expo-push`); (2) **Wake-up cego:** servidor envia push sem conteúdo (`{ wake: true, scope }`) e o app busca e decifra do shard ao acordar. |
+| **`audit` (`@freecorps/ember-audit`)** | Helper `e2eeAuditRedactor()` para `auditTriggers`: substitui blobs `_e2ee` no diff por `{ __e2ee: 1, scope, epoch, bytes }` (evita inflar `audit_log` / R2 com ciphertexts e evita gravar plaintext quando misto). O `e2eeComponent` expõe gancho opcional para registrar eventos de chave (`device.added`, `epoch.rotated`, `policy.changed`, `grant.created`, `grant.revoked`, `admin.recovery.used`, `migration.started`) no `audit.log()`. |
+| **`webhooks` (`@freecorps/ember-webhooks`)** | Política explícita quando a org está com E2EE ativo: payloads de eventos com campos cifrados enviam apenas metadados ou `{ encrypted: true, envelope }` (configurável por endpoint), jamais tentando ler plaintext inexistente. |
+| **`sentry` (`@freecorps/ember-sentry`)** | Scrubber + invariante de erro: toda exceção em `packages/e2ee` usa `defineErrors` com payload estritamente sanitizado (só códigos, `scope`, `epoch`, `table` — nunca segredos ou plaintext), verificado por suíte de testes dedicada. |
+| **`flags` (`@freecorps/ember-flags`)** | Usado opcionalmente para habilitar disponibilidade de UI/rollout comercial do recurso de E2EE por plano/org — **nunca** como fonte de verdade anti-downgrade (que vive exclusivamente na `org_sigchain`). |
+| **`apps/dashboard`** | (1) Tela declarativa própria do `e2eeComponent` via `defineComponent({ dashboard })`: status de política por org/módulo, sigchain head, epochs, dispositivos públicos, grants ativos (sem chaves) e progresso de migrações; (2) Data Browser reconhece `_e2ee` exibindo badge `🔒 E2EE (scope · epoch · alg)` e **bloqueia edição manual** de campos cifrados pelo painel. |
+
+---
+
+## 10. Key Transparency (Merkle Log + Witness)
+
+Para fechar o ataque de **split-view** (servidor malicioso mostrando uma `user_sigchain` / `org_sigchain` para Alice e outra para Bob):
+
+1. **Append-only Merkle Tree (RFC 6962 / estilo Proton KT):**
+   - Cada atualização de cabeça de sigchain (`user` ou `org`) gera uma folha `H(0x00 || entityId || seq || sigchainHash || timestamp)` num Merkle Log append-only (`kt_log` por org + opcionalmente global em lotes periódicos via alarm/cron para não pressionar `global:main`).
+   - O servidor produz **Signed Tree Heads (STHs)** assinados pela chave do log.
+2. **Verificação no Cliente:**
+   - Ao ler uma chave pública ou verificar uma sigchain, o cliente valida a **prova de inclusão** (*audit path*) na árvore e a **prova de consistência** entre o último STH visto e o novo STH (detecta qualquer tentativa de reescrever histórico).
+3. **Interface de Witness Externo (`KeyTransparencyWitness`):**
+   - Como um servidor malicioso sozinho ainda poderia assinar dois STHs diferentes para dois usuários diferentes, o protocolo define uma interface plugável de **witness externo** (ex.: um Worker independente em outra conta, Cloudflare KV/R2 público, ou publicação periódica de STHs em repositório/log público) + gossip opcional via canal `ephemeral` entre clientes online.
+
+---
+
+## 11. Plano de Implementação para o Manager Agent (DAG de 10 PRs)
+
+Este plano foi estruturado para um **Manager Agent** delegar PRs independentes a subagentes, acompanhar revisões e CI (`bun run check`, `lint:any`, `test/workerd`, `test/browser`) e dar merge progressivamente sem quebrar `main`.
+
+### 11.1 Grafo de Dependências (DAG)
+
+```text
+PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Schema, Engine, R2 GC, Codegen)
+                                        │         │
+                                        │         ├──▶ PR 3 (e2eeComponent, Sigchains, Grants, Better Auth)
+                                        │         │         │
+                                        │         │         ├──▶ PR 4 (Key Custody, Pairing, Backup/Export)
+                                        │         │         │         │
+                                        │         │         │         └──▶ PR 5 (Client Middleware, React, React Query, multiTab)
+                                        │         │         │                   │
+                                        │         │         │                   ├──▶ PR 6 (Offline, Busca Híbrida/Mista, Blind Index, RN)
+                                        │         │         │                   ├──▶ PR 7 (Migrações Seguras: Deploy Guards + CLI + Runners)
+                                        │         │         │                   └──▶ PR 8 (Files R2, Email, Agent, Presence, Push, Audit, Webhooks, Dashboard)
+                                        │         │         │                             │
+                                        │         │         └──▶ PR 9 (Key Transparency: Merkle Log + Witness)
+                                        │         │                                       │
+                                        └─────────┴───────────────────────────────────────┴──▶ PR 10 (Example App E2E, Benchmarks, Docs & Release Prep)
+```
+
+> **Paralelismo recomendado para o Manager:**
+> - **Onda 1:** PR 1 (fundação crypto) → PR 2 (ganchos no core).
+> - **Onda 2:** PR 3 (`e2eeComponent` + sigchains + grants).
+> - **Onda 3 (em paralelo):** PR 4 (custody/pairing/backup) **e** PR 9 (Key Transparency sobre sigchains).
+> - **Onda 4:** PR 5 (Client middleware + React + `multiTab`).
+> - **Onda 5 (em paralelo):** PR 6 (Offline + busca mista), PR 7 (Migrações seguras + CLI) **e** PR 8 (Componentes oficiais + Dashboard).
+> - **Onda 6:** PR 10 (`examples/e2ee`, benchmarks, docs finais, `verify:pack`).
+
+---
+
+### 11.2 Detalhamento por PR (Escopo, Arquivos, Critérios de Pronto)
+
+#### PR 1 — Núcleo Criptográfico, PQ-Hybrid e Envelopes (`packages/e2ee` base)
+- **Objetivo:** Criar `@freecorps/ember-e2ee` com primitivas puras (Web + Workers + Node + RN), subpaths `/envelope` e `/seal`, e suite `classic` + `pq-hybrid`.
+- **Arquivos principais:**
+  - `packages/e2ee/package.json` (com `@freecorps/ember-source` + exports `dist/`, conforme `docs/RELEASING.md`)
+  - `packages/e2ee/src/crypto/` (`provider.ts`, `aes.ts`, `hpke.ts`, `pq.ts` usando `@noble/post-quantum` ML-KEM-768 + ML-DSA-65, `ed25519.ts`, `scrypt.ts`, `aad.ts`, `blind-index.ts`)
+  - `packages/e2ee/src/envelope.ts` (`E2eeEnvelope`, validadores, `isE2eeEnvelope`, `sealEnvelope`, `openEnvelope`)
+  - `packages/e2ee/src/errors.ts` (`defineErrors`, garantindo zero vazamento de segredos)
+  - `packages/e2ee/test/` (vetores RFC 9180 HPKE, ML-KEM-768/ML-DSA-65, AAD swap/tampering, teste de sanitização de erros)
+- **Critérios de pronto:** 100% dos testes unitários e adversariais passando em Node e workerd; zero import Node-only no core; `bun run typecheck` e `lint:any` verdes.
+
+#### PR 2 — Schema Opt-in/Opt-out (`.e2ee()`), Engine, Refcount R2 e Codegen
+- **Objetivo:** Ganchos mínimos e agnósticos a crypto no core do Ember para suportar `.e2ee({ mode, scope, fields | exclude, blindIndexes })`.
+- **Arquivos principais:**
+  - `packages/values/src/shape.ts`, `packages/server/src/schema.ts` (`.e2ee()` em `TableDefinition`, validações em `defineSchema`, `TableManifest.e2ee`)
+  - `packages/server/src/layout.ts`, `packages/server/src/ddl.ts` (coluna `"_e2ee"`, campos cifráveis nullable no `optional` / omitidos no `required`, colunas `_bi_*`)
+  - `packages/server/src/engine.ts` (validação de `_e2ee`, proibição de mistura plaintext + `_e2ee`, comportamento de `patch`/`replace`)
+  - `packages/server/src/files.ts` (`collectFiles` e `shapeHasFiles` cobrindo `_e2ee.files`)
+  - `packages/server/src/search.ts`, `external.ts`, `aggregate.ts` (guard `WHEN new."_e2ee" IS NULL` no FTS5; skip em índices externos/agregados e índice esparso no `optional`)
+  - `packages/server/src/functions.ts`, `packages/cli/src/codegen/` (opção `e2ee` em `mutation()`, tipos gerados em `dataModel.d.ts` e `api.d.ts`, `manifest.json`)
+- **Critérios de pronto:** apps sem `.e2ee()` mantêm **exatamente o mesmo hash de schema e DDL**; testes no `packages/server` e `packages/cli` provando `required`, `optional`, recusa de mistura plaintext+`_e2ee`, refcount R2 em docs cifrados, e FTS5 pulando docs cifrados.
+
+#### PR 3 — `e2eeComponent`, Sigchains, Anti-Downgrade e Grants Híbridos
+- **Objetivo:** Implementar o componente de servidor `e2eeComponent` com sigchains assinadas, hierarquia `User → Org → Scope → DEK`, grants O(1), links `#k=...`, Org Admin Recovery e integração com Better Auth.
+- **Arquivos principais:**
+  - `packages/e2ee/src/sigchain.ts` (criação, verificação, detecção de fork/rollback, anti-downgrade de política)
+  - `packages/e2ee/src/component.ts` (`defineComponent` com tabelas por shard + modo `directoryMode: "replicated" | "sharded"`)
+  - `packages/e2ee/src/grants.ts` (DEK embutida vs `e2ee_grants`: user, scope/team, external/inter-org, link `#k=...` com senha opcional, expiração e revogação)
+  - `packages/e2ee/src/auth.ts` (bridge com Better Auth `organization` roles + hooks de revogação)
+  - `packages/e2ee/test/workerd/` (testes com Shard DO + Auth DO reais)
+- **Critérios de pronto:** testes de ataque simulando servidor forjando membro, injetando dispositivo sem assinatura, fazendo rollback de sigchain e tentando downgrade silencioso de política — todos rejeitados pelo verificador do cliente.
+
+#### PR 4 — Key Custody, Onboarding, Pareamento e Backup/Exportação
+- **Objetivo:** Implementar todos os fluxos de desbloqueio, recuperação, pareamento QR/SAS e exportação/backup cifrado portátil.
+- **Arquivos principais:**
+  - `packages/e2ee/src/custody/` (`passkey-prf.ts`, `recovery-key.ts`, `passphrase.ts`, `org-recovery.ts`, `vault.ts`)
+  - `packages/e2ee/src/pairing.ts` (QR + SAS 6 dígitos sobre canal `ephemeral`)
+  - `packages/e2ee/src/backup.ts` (exportação/importação `.ember-backup` em streaming cifrado + manifesto assinado + modo plaintext auditado)
+  - `packages/e2ee/src/rn.ts` (adapter para React Native / Expo: `SecureStore`, fallback `@noble/*`)
+- **Critérios de pronto:** round-trip completo de setup → recovery key → passphrase → Passkey PRF (mock WebAuthn) → pareamento entre 2 clientes via canal efêmero → backup cifrado e restauração com verificação de integridade.
+
+#### PR 5 — Middleware de Cliente (`EmberClient`), React, React Query e `multiTab`
+- **Objetivo:** DX transparente no cliente: UI lê/escreve plaintext mesmo com E2EE ligado, updates otimistas funcionam em plaintext, `rowdiff`/`vdiff`/`paginate` decifram com cache por `(docId, iv)`, e `multiTab` compartilha unlock em RAM sem gravar chaves em `localStorage`.
+- **Arquivos principais:**
+  - `packages/client/src/client.ts` (hook genérico `plugins: ClientPlugin[]` — zero import de crypto no `client`!)
+  - `packages/e2ee/src/client-plugin.ts` (codec de mutations/queries/patches, cache de decifragem, enforcement de política anti-downgrade, `e2eeMeta(doc)`, zeroing no `signOut`/`authExpired`)
+  - `packages/e2ee/src/react.ts` (`E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, integração com `@freecorps/ember-react-query`)
+  - `packages/e2ee/src/multitab.ts` (protocolo de unlock/lock sincronizado em RAM via `BroadcastChannel`)
+- **Critérios de pronto:** testes em Node, workerd e Chromium (`test/browser`) cobrindo toggle on/off sem reload de código, update otimista em plaintext, `paginate()`, `rowdiff`, `multiTab` lock/signOut limpando todas as abas.
+
+#### PR 6 — Offline, Pesquisa Completa (Cifrada + Mista) e Blind Indexes
+- **Objetivo:** Garantir busca completa em tabelas 100% plaintext, 100% cifradas e **mistas**, com zero plaintext no disco da Web por padrão.
+- **Arquivos principais:**
+  - `packages/e2ee/src/search/` (`hybrid-search.ts` merge FTS5 local + FTS5 servidor com dedup + RRF + snippet/highlight, `memory-fts-worker.ts` sobre `@sqlite.org/sqlite-wasm` `:memory:`, `indexer.ts` backfill paginado + `searchStatus`, `opfs-encrypted-vfs.ts` opt-in para >100k docs)
+  - `packages/e2ee/src/offline.ts` (wrapper ciphertext-at-rest sobre `@freecorps/ember-offline` + adapter `expo-sqlite` / SQLCipher no RN)
+  - `packages/e2ee/src/blind-index.ts` (cálculo automático de `_bi_*` no cliente)
+- **Critérios de pronto:** teste E2E em Chromium real (`test/browser`) + Node com tabela **mista** (50% docs em claro, 50% cifrados, parte fora da janela local): busca retorna 100% dos matches dos dois lados sem duplicatas, `snippet`/`highlight` idênticos, e inspeção de IndexedDB/OPFS comprova **zero** ocorrência do plaintext em disco.
+
+#### PR 7 — Migrações Seguras de Criptografia (Deploy Guards + CLI + Runners)
+- **Objetivo:** Impedir migrações/downgrades acidentais no deploy e entregar runners pausáveis/retomáveis de encrypt, decrypt, rekey, upgrade-pq e reshape-fields.
+- **Arquivos principais:**
+  - `packages/server/src/migrate.ts` (detecção de mudanças em `.e2ee()` com contagem de linhas incompatíveis e recusa segura)
+  - `packages/cli/src/deploy/preflight.ts`, `packages/cli/src/deploy/index.ts`, `packages/cli/src/main.ts` (`--allow-e2ee-migration`, `--allow-e2ee-downgrade`)
+  - `packages/cli/src/e2ee.ts` (`ember e2ee migrate --direction encrypt|decrypt|rekey|upgrade-pq|reshape-fields`, `ember e2ee status`, `ember e2ee pause|resume|cancel`)
+  - `packages/e2ee/src/migrations.ts` (runner zero-access server-side via `migrations`/`workpool` para `encrypt` com CAS + runner client/operator-side com throttling/checkpoint para `decrypt`/`rekey`/`upgrade-pq`/`reshape-fields`, incluindo re-cifragem de arquivos no R2)
+- **Critérios de pronto:** testes em workerd simulando migração de 500 docs + arquivos R2 com pausa/retomada no meio, escritas concorrentes durante o backfill (CAS sem perda de dados), e `ember deploy` recusando downgrade sem flag.
+
+#### PR 8 — Arquivos Cifrados (R2) e Integração com Componentes Oficiais + Dashboard
+- **Objetivo:** Entregar streaming AEAD de arquivos no R2 e integrar oficialmente `email`, `agent`, `presence`, `push`, `audit`, `webhooks`, `sentry` e `apps/dashboard`.
+- **Arquivos principais:**
+  - `packages/e2ee/src/files.ts` (streaming AEAD em chunks 1 MiB, multipart 10/32 MiB R2, range/seek download, thumbnails no cliente)
+  - `packages/email/src/` (hook zero-access no `onInbound` + anexos cifrados + link externo `#k=...` opcional no envio)
+  - `packages/agent/src/` (opção `zeroAccessHistory` com documentação/badge claro)
+  - `packages/presence/src/` (wrapper de canal efêmero cifrado)
+  - `packages/push/src/` (helper remetente→aparelho HPKE P-256 + modo wake-up cego)
+  - `packages/audit/src/` (`e2eeAuditRedactor`), `packages/webhooks/src/` (contrato de payload cifrado)
+  - `apps/dashboard/src/` (badge `🔒 E2EE` no Data Browser, bloqueio de edição direta de campos cifrados, renderização da tela do `e2eeComponent`)
+- **Critérios de pronto:** testes em workerd com R2 real (upload/download chunked + range seek + compartilhamento O(1) sem re-upload + GC após delete), inbound de email zero-access, `auditTriggers` redatando `_e2ee`, e teste do Dashboard no Chromium.
+
+#### PR 9 — Key Transparency (Merkle Log + Witness)
+- **Objetivo:** Implementar Merkle Log verificável append-only com provas de inclusão/consistência (STH) verificadas no cliente e interface plugável de witness externo.
+- **Arquivos principais:**
+  - `packages/e2ee/src/kt/merkle.ts` (árvore Merkle RFC 6962, inclusão + consistência)
+  - `packages/e2ee/src/kt/log.ts` (tabelas no `e2eeComponent`, geração de STHs em lotes)
+  - `packages/e2ee/src/kt/witness.ts` (interface `KeyTransparencyWitness` + implementação HTTP + gossip via `ephemeral`)
+- **Critérios de pronto:** testes adversariais simulando servidor tentando *split-view* e reescrita de histórico — ambos detectados e rejeitados pelo cliente.
+
+#### PR 10 — App Exemplo E2E (`examples/e2ee`), Benchmarks Locais, CI e Docs Finais
+- **Objetivo:** Provar todo o sistema ponta a ponta num app real (org cifrada com emails + arquivos + busca mista + toggle on/off + compartilhamento + pareamento), medir o custo real do E2EE contra a baseline local da v0.10 (§12) e finalizar documentação e empacotamento.
+- **Arquivos principais:**
+  - `examples/e2ee/` (schema com `.e2ee()`, functions, React web app, testes `workerd` + Chromium)
+  - `packages/e2ee/bench/crypto.ts` e `docs/spikes/local-bench/e2ee.ts` (comparativo local Plaintext vs `e2ee classic` vs `e2ee pq-hybrid`)
+  - `docs/spikes/local-bench/E2EE_RESULTS.md`, `docs/PLAN.md`, `docs/design/contracts.md`, `docs/RELEASING.md`, `.github/workflows/ci.yml` (se a suíte passar de ~2 min, linha própria na matriz), `AGENTS.md`
+- **Critérios de pronto:** `bun run check`, `bun run build`, `bun run verify:pack`, e relatório completo em `docs/spikes/local-bench/E2EE_RESULTS.md` comparando todos os cenários da §12 contra a baseline v0.10 sem criptografia (confirmando regressão ~0% quando desligado e 0 linhas extras no DO no caminho comum).
+
+---
+
+## 12. Benchmark Local: Baseline v0.10 (Sem E2EE) e Suíte de Medição
+
+Todas as medições de performance do E2EE são **100% locais** (sem necessidade de testes remotos na Cloudflare). Como a v0.10 trouxe ganhos expressivos de motor, cliente e offline, a baseline abaixo foi medida diretamente sobre o `main` pós-v0.10 (`dedf8997`) na mesma máquina antes de qualquer código de E2EE entrar.
+
+### 12.1 Baseline v0.10 sem criptografia (`dedf8997`, 2026-11-28)
+
+**Ambiente:** Apple M3 (8 núcleos, load 1,5–1,9), Node v24.22.1, Bun 1.4.2, Miniflare/workerd com DO SQLite em disco, 0 erros em toda a rodada.
+
+#### Ponta a ponta (`docs/spikes/local-bench/bench.ts`, `BACKENDS=ember`, 8 s por cenário)
+
+| Cenário | Vazão / Latência (v0.10 sem E2EE) | CPU servidor | Extra |
+|---|---|---|---|
+| `noop` 1×1 | 556/s · p50 1,81 ms · p99 2,11 ms | 431 µs/op | piso do timer do workerd |
+| `noop` 6×100 (600 em voo) | **281.165/s** · p50 1,94 ms · p99 5,12 ms | **4 µs/op** | 2.249.800 ops |
+| `hot` (`incr`) 1×1 | 431/s · p50 2,42 ms · p99 3,24 ms | 905 µs/op | 0 perdidas |
+| `hot` (`incr`) 6×10 | **37.086/s** · p50 1,47 ms · p99 4,61 ms | **28 µs/op** | 296.720 ops |
+| `hot` (`incr`) 6×100 | **46.936/s** · p50 11,60 ms · p99 20,96 ms | **22 µs/op** | 375.900 ops |
+| `hot` (`incr`) 60×1 | **20.479/s** · p50 2,69 ms · p99 6,61 ms | **51 µs/op** | 163.876 ops |
+| `spread` (`put`) 1×1 | 405/s · p50 2,48 ms · p99 3,50 ms | 1.038 µs/op | — |
+| `spread` (`put`) 8×50 | **58.794/s** · p50 5,83 ms · p99 24,24 ms | **17 µs/op** | 470.750 ops |
+| `spread` (`put`) 32×50 | **55.949/s** · p50 26,79 ms · p99 118,27 ms | **17 µs/op** | 448.900 ops |
+| `query HTTP` 1×1 | **13.129/s** · p50 0,07 ms · p99 0,10 ms | 66 µs/op | 0 erros |
+| `query HTTP` 8×50 | **18.991/s** · p50 20,29 ms · p99 31,24 ms | 54 µs/op | 0 erros |
+| `ws recent(10)` c1 / c4 | **p50 0,08 ms** (p99 0,13) / **0,22 ms** (p99 0,71) | — | — |
+| `ws page(20)` c1 / c4 | **p50 0,10 ms** (p99 0,16) / **0,29 ms** (p99 0,32) | — | — |
+| `ws counter` c1 / c4 | **p50 0,06 ms** (p99 0,14) / **0,13 ms** (p99 0,20) | — | — |
+| `http recent(10)` c1 / c4 | p50 0,26 ms / 0,37 ms | — | — |
+| `http page(20)` c1 / c4 | p50 0,28 ms / 0,46 ms | — | — |
+| `first result` warm / new shard | **p50 0,83 ms** (p99 1,42) / **p50 3,59 ms** (p99 3,84) | — | — |
+| `fan-out 100` | entrega **p50 8,76 ms · p99 12,35 ms** | — | 255 B/update, 1 frame |
+| `fan-out 1000` | entrega **p50 26,82 ms · p99 50,39 ms** | — | 255 B/update, 1 frame |
+
+#### Motor (`scripts/bench-hot-path.ts`, Node v24 / V8)
+
+| Caminho | Baseline v0.10 (ns/op) |
+|---|---|
+| `validate object doc` | 217 |
+| `validate string min/max (40 chars)` / `regex` | 12 / 41 |
+| `encodeKey [ascii, number, id]` / `decodeKey` | 137 / 302 |
+| `encodeParts paginate (50 docs)` / `rowDiffJson 50 docs` | 14.968 / 5.574 |
+| `bytesToBase64 1 KiB` / `valueSize doc` | 1.175 / 622 |
+| `engine query db.get` / `withIndex take(10)` | 5.126 / 22.030 |
+| `engine query db.sql` / `compileSql` | 3.353 / 2.721 |
+| `engine query filter take(10)` / `collect (1000 rows)` | 512.781 / 831.713 |
+| `engine patch (one column)` / `increment` | 12.006 / 14.104 |
+| `group commit 1 patch` / `10 patches` | 14.176 / 122.206 |
+| `engine empty mutation` / `empty query` | 1.780 / 536 |
+| `matchIndex.set` (1000 keys) / `matchIndex.match` | 36 / 89.631 |
+
+#### Bundle do Cliente (`packages/client/bench/bundle-size.ts`) e Offline (`packages/offline/bench/cold.ts`)
+
+| Medida | Baseline v0.10 |
+|---|---|
+| `new EmberClient(...)` (code splitting) | **84,1 KiB** on-load (gzip **26,7 KiB**) + `import()` 35,2 KiB |
+| `new EmberClient(...)` (one file) | 119,7 KiB (gzip 37,9 KiB) |
+| `EmberClient + multiTab` (split) | 111,5 KiB on-load (gzip 35,3 KiB) + `import()` 7,8 KiB |
+| `EmberClient + files()` (split) | 89,3 KiB on-load (gzip 29,2 KiB) + `import()` 30,1 KiB |
+| Offline boot (20 shards × 5 queries × 50 rows, sqlite) | **1 DB aberto**, **0,4 ms** até `hello`, **1,0 ms** até 1º resultado local |
+| Offline pending burst (40 put + 40 remove, sqlite / idb / tinybase) | 2 tx: **0,6 ms** / **0,8 ms** / **0,6 ms** |
+| Offline mesmo valor de novo (200 linhas: cliente / clone) | **4,2 µs** / 103,2 µs |
+| Offline bridge (500 linhas, 1 mudou) | **404 B** Worker→Página |
+
+### 12.2 O que a suíte de benchmark do E2EE deve medir
+
+Para sabermos exatamente o custo da criptografia (sem achismo) e garantir regressão zero quando desligada:
+
+1. **Gate de regressão zero (rodar após PR 2 e PR 5, com E2EE desligado):**
+   - Re-rodar `scripts/bench-hot-path.ts`, `packages/client/bench/bundle-size.ts`, `packages/offline/bench/cold.ts` e `BACKENDS=ember docs/spikes/local-bench/bench.ts`.
+   - **Meta:** hot path do motor e vazão ponta a ponta dentro do ruído (±3%); bundle do `EmberClient` sem o plugin E2EE aumenta **< 1 KiB gzip** (apenas o gancho genérico `plugins`).
+2. **Micro-benchmark criptográfico (`packages/e2ee/bench/crypto.ts`, Node/V8 + Bun):**
+   - `AES-256-GCM` seal/open (envelope completo com AAD + DEK wrap): payloads de **256 B**, **4 KiB**, **64 KiB** e chunk de **1 MiB** (throughput MB/s).
+   - KEM / Key Wrapping: `HPKE-X25519` vs **`HPKE-X25519-MLKEM768` (PQ-hybrid)** — latência de `seal`/`open` e bytes de overhead.
+   - Assinaturas: `Ed25519` vs **`Ed25519 + ML-DSA-65`** — latência de `sign`/`verify` e verificação de sigchain (10 e 100 elos).
+   - KDF `scrypt` (unlock) e `blindIndex` HMAC-SHA256.
+   - Key Transparency: verificação de prova de inclusão e consistência Merkle (árvore de 1k, 10k e 100k folhas).
+3. **Benchmark local ponta a ponta (`docs/spikes/local-bench/e2ee.ts`, Miniflare/workerd + DO SQLite + `EmberClient`):**
+   Comparar na mesma rodada **3 modos** lado a lado: `plaintext` (baseline) × `e2ee (classic)` × `e2ee (pq-hybrid)`:
+   - **Escritas (`put` 1×1 e `spread` 8×50):** vazão (ops/s), p50/p95/p99, CPU cliente vs CPU servidor, bytes no wire e **`rowsWritten` no DO** (provando **0 linhas extras** com DEK embutida vs plaintext).
+   - **Leituras (`ws recent(10)`, `ws page(20)`, `first result`):** custo de decifragem na 1ª carga e no `patch`/`rowdiff` com cache por `(docId, iv)`.
+   - **Fan-out (100 e 1.000 inscritos):** p50/p99 de entrega + decifragem no cliente + bytes/update.
+   - **Compartilhamento O(1):** tempo e `rowsWritten` para criar 1 grant em documento/arquivo de 50 MiB (vs zero re-upload).
+   - **Arquivos R2 chunked:** upload/download streaming AEAD de **10 MiB** e **50 MiB** (throughput MB/s e pico de memória) + range seek de 1 chunk.
+   - **Busca completa (10.000 docs — 100% plaintext vs 100% cifrado vs 50/50 misto):** tempo de indexação inicial em `:memory:` FTS5 Worker (docs/s e RAM usada), latência p50/p99 da query híbrida (merge local + servidor + dedup + RRF + snippet).
+   - **Migração em lotes (`encrypt` server-side zero-access vs `decrypt`/`upgrade-pq` client-side):** docs/s, CPU por lote e `rowsWritten` para 1.000 docs.
+
+---
+
+## 13. Checklist Global para o Manager Agent (Aplicado a Toda PR)
+
+1. **Zero `any` novo** em `packages/*/src` (`bun scripts/check-any.ts`).
+2. **Exportações duplas** em `package.json`: `dist/` + condição `"@freecorps/ember-source": "./src/*.ts"`.
+3. **Sem APIs Node/CF** em `packages/values`, `packages/server` ou módulos client-side de `packages/e2ee`.
+4. **Sem regressão de custo/bundle/performance** para apps que não usam E2EE (comparado contra a baseline v0.10 da §12; mesmo hash de schema quando `.e2ee()` não é usado).
+5. **Revisão de segurança dedicada** em toda PR que tocar criptografia, sigchains, AAD, auth, storage local ou erros (verificando: reuso de nonce impossível, AAD completa, comparação em tempo constante onde aplicável, zero segredo em logs/erros/Sentry).
+6. **Rodar uma suíte pesada ou benchmark por vez** no laptop de dev (convenção de `AGENTS.md`).
