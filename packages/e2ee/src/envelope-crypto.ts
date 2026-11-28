@@ -494,14 +494,22 @@ function snapshot(x: object): { out: Record<string, unknown>; unknown: boolean }
       continue;
     }
     const value = read(() => src[k]);
-    if (value instanceof Uint8Array) {
+    // `instanceof` / `Array.isArray` walk proxy traps too: probed inside the guard.
+    if (read(() => value instanceof Uint8Array)) {
+      const bytes = value as Uint8Array;
       // Bounded before copying: an oversized value costs nothing but this check.
-      if (read(() => value.length) > E2EE_LIMITS.ct) throw invalidEnvelope("limit");
-      out[k] = read(() => copy(value));
+      if (read(() => bytes.length) > E2EE_LIMITS.ct) throw invalidEnvelope("limit");
+      out[k] = read(() => copy(bytes));
     } else if (k === "files" && read(() => Array.isArray(value))) {
       const files = value as readonly unknown[];
       if (read(() => files.length) > E2EE_LIMITS.files) throw invalidEnvelope("limit");
-      out[k] = read(() => Array.from(files));
+      // Elements other than strings are refused here, so no caller object reaches the checks below.
+      const copied = read(() => Array.from(files));
+      if (copied.some((f) => typeof f !== "string")) throw invalidEnvelope("shape");
+      out[k] = copied;
+    } else if ((typeof value === "object" && value !== null) || typeof value === "function") {
+      // Every other field is a primitive (string or number): no caller object goes past this point.
+      throw invalidEnvelope("shape");
     } else out[k] = value;
   }
   return { out, unknown };
@@ -513,7 +521,9 @@ function snapshot(x: object): { out: Record<string, unknown>; unknown: boolean }
  * `E2eeInvalidEnvelope` / `E2eeUnsupported`.
  */
 export function parseEnvelope(x: unknown): E2eeEnvelope {
-  if (typeof x !== "object" || x === null || Array.isArray(x) || x instanceof Uint8Array) throw invalidEnvelope("shape");
+  if (typeof x !== "object" || x === null) throw invalidEnvelope("shape");
+  // Probed inside the guard: `x` may be a proxy whose traps throw.
+  if (guardRead(() => Array.isArray(x) || x instanceof Uint8Array, () => invalidEnvelope("shape"))) throw invalidEnvelope("shape");
   const { out: e, unknown } = snapshot(x);
   if (e.__e2ee !== undefined && e.__e2ee !== 1) throw unsupported("version");
   if (e.alg !== undefined && e.alg !== E2EE_ALG) throw unsupported("alg");

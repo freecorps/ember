@@ -42,11 +42,26 @@ export async function sealToPublicKey(options: SealToPublicKeyOptions): Promise<
   if (typeof options !== "object" || options === null) throw invalidInput("envelope", "type");
   // Read once, inside the error boundary: a getter that throws (whatever it throws) is `E2eeInvalidInput`, and
   // `sealEnvelope` then reads this plain copy, never the caller's object again.
-  const { wkm, publicKey, ...rest } = guardRead(() => ({ ...options }), () => invalidInput("envelope", "type"));
+  // Each declared option by name (not a spread: an inherited or non-enumerable accessor is still read).
+  const o = guardRead(
+    () => ({ doc: options.doc, scope: options.scope, epoch: options.epoch, wkm: options.wkm, publicKey: options.publicKey, fields: options.fields, files: options.files, gid: options.gid, fv: options.fv, provider: options.provider }),
+    () => invalidInput("envelope", "type"),
+  );
+  const { wkm, publicKey } = o;
   if (wkm !== "hpke-x25519" && wkm !== "hpke-x25519-mlkem768") throw invalidInput("key", "mismatch");
   // At the entry point, with a clear error: a key of the other mode's size never reaches HPKE.
   assertBytes(publicKey, PUBLIC_KEY_LENGTH[wkm], "publicKey");
-  return sealEnvelope({ ...rest, key: { wkm, publicKey } });
+  return sealEnvelope({
+    doc: o.doc,
+    scope: o.scope,
+    epoch: o.epoch,
+    key: { wkm, publicKey },
+    fields: o.fields,
+    ...(o.files !== undefined ? { files: o.files } : {}),
+    ...(o.gid !== undefined ? { gid: o.gid } : {}),
+    ...(o.fv !== undefined ? { fv: o.fv } : {}),
+    ...(o.provider !== undefined ? { provider: o.provider } : {}),
+  });
 }
 
 /** Public key sizes per mode. */
