@@ -10,7 +10,7 @@
 import { ml_kem768_x25519 } from "@noble/post-quantum/hybrid.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
-import { assertAnyBytes, assertBytes, cryptoFailed, guard, invalidInput } from "../errors.ts";
+import { assertAnyBytes, assertBytes, cryptoFailed, decryptFailed, guard, invalidInput } from "../errors.ts";
 import type { Bytes } from "./bytes.ts";
 import { randomBytes } from "./provider.ts";
 
@@ -36,9 +36,16 @@ export function mlKem768Keygen(seed?: Uint8Array): KemKeyPair {
 export function mlKem768Encapsulate(publicKey: Uint8Array, randomness?: Uint8Array): { cipherText: Bytes; sharedSecret: Bytes } {
   assertBytes(publicKey, ML_KEM_768.publicKey, "publicKey");
   if (randomness !== undefined) assertBytes(randomness, ML_KEM_768.encapRandom, "randomness");
-  // noble runs FIPS 203's encapsulation key check (§7.2) and throws when it fails.
-  const r = guard(() => ml_kem768.encapsulate(publicKey, randomness), () => invalidInput("publicKey", "format"));
-  return { cipherText: r.cipherText as Bytes, sharedSecret: r.sharedSecret as Bytes };
+  // Our CSPRNG first (`E2eeCryptoUnavailable` without one), so noble never reaches for its own: a missing CSPRNG
+  // must not surface as a bad public key.
+  const m = randomness ?? randomBytes(ML_KEM_768.encapRandom);
+  try {
+    // noble runs FIPS 203's encapsulation key check (§7.2) and throws when it fails.
+    const r = guard(() => ml_kem768.encapsulate(publicKey, m), () => invalidInput("publicKey", "format"));
+    return { cipherText: r.cipherText as Bytes, sharedSecret: r.sharedSecret as Bytes };
+  } finally {
+    if (randomness === undefined) m.fill(0);
+  }
 }
 
 /** Decapsulates (implicit rejection: a modified ciphertext yields an unrelated secret, never an error). */
@@ -74,15 +81,23 @@ export function xwingPublicKey(secretKey: Uint8Array): Bytes {
 export function xwingEncapsulate(publicKey: Uint8Array, eseed?: Uint8Array): { cipherText: Bytes; sharedSecret: Bytes } {
   assertBytes(publicKey, XWING.publicKey, "publicKey");
   if (eseed !== undefined) assertBytes(eseed, XWING.encapRandom, "randomness");
-  const r = guard(() => ml_kem768_x25519.encapsulate(publicKey, eseed), () => invalidInput("publicKey", "format"));
-  return { cipherText: r.cipherText as Bytes, sharedSecret: r.sharedSecret as Bytes };
+  const e = eseed ?? randomBytes(XWING.encapRandom);
+  try {
+    const r = guard(() => ml_kem768_x25519.encapsulate(publicKey, e), () => invalidInput("publicKey", "format"));
+    return { cipherText: r.cipherText as Bytes, sharedSecret: r.sharedSecret as Bytes };
+  } finally {
+    if (eseed === undefined) e.fill(0);
+  }
 }
 
-/** X-Wing Decapsulate. */
+/**
+ * X-Wing Decapsulate. The ciphertext is untrusted (it comes from an envelope): one noble refuses (a low-order X25519
+ * part) fails as `E2eeDecryptFailed` (stage `kem`), like any other tampered ciphertext.
+ */
 export function xwingDecapsulate(cipherText: Uint8Array, secretKey: Uint8Array): Bytes {
   assertBytes(cipherText, XWING.cipherText, "ciphertext");
   assertBytes(secretKey, XWING.secretKey, "secretKey");
-  return guard(() => ml_kem768_x25519.decapsulate(cipherText, secretKey) as Bytes, () => cryptoFailed("kem"));
+  return guard(() => ml_kem768_x25519.decapsulate(cipherText, secretKey) as Bytes, () => decryptFailed({ stage: "kem" }));
 }
 
 // ------------------------------------------------------------------------------------------- ML-DSA-65

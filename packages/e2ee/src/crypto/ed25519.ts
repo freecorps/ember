@@ -21,7 +21,7 @@
  * Ed25519 (32) || ML-DSA-65 (1952) = 1984 bytes; signature = Ed25519 (64) || ML-DSA-65 (3309) = 3373 bytes.
  */
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { assertAnyBytes, assertBytes, cryptoFailed, fail, guard, invalidInput } from "../errors.ts";
+import { assertAnyBytes, assertBytes, cryptoFailed, fail, guard, invalidInput, unsupported } from "../errors.ts";
 import { concat, i2osp, isWellFormed, utf8, zeroize, type Bytes } from "./bytes.ts";
 import { ML_DSA_65, mlDsa65Keygen, mlDsa65Sign, mlDsa65Verify } from "./pq.ts";
 import { randomBytes } from "./provider.ts";
@@ -81,7 +81,7 @@ const SUITE_LABEL: Record<SignatureSuite, string> = { classic: "ed25519", "pq-hy
 const MAX_CONTEXT = 255;
 
 function suiteOf(suite: unknown): SignatureSuite {
-  if (suite !== "classic" && suite !== "pq-hybrid") throw fail("E2eeUnsupported", { what: "suite" });
+  if (suite !== "classic" && suite !== "pq-hybrid") throw unsupported("suite");
   return suite;
 }
 

@@ -7,7 +7,8 @@ import { assertAnyBytes, guard, cryptoFailed, invalidInput } from "../errors.ts"
 import type { Bytes } from "./bytes.ts";
 
 export const SHA256_LENGTH = 32;
-const EMPTY = new Uint8Array(0);
+/** Largest SHAKE256 output this package hands out (far above any use here; bounds the allocation). */
+export const SHAKE256_MAX_LENGTH = 1 << 20;
 
 /** HKDF-Extract. An empty or absent salt is HashLen zero bytes (RFC 5869 §2.2). */
 export function hkdfExtract(salt: Uint8Array | undefined, ikm: Uint8Array): Bytes {
@@ -40,6 +41,19 @@ export function hmacSha256(key: Uint8Array, data: Uint8Array): Bytes {
   return guard(() => hmac(nobleSha256, key, data) as Bytes, () => cryptoFailed("hmac"));
 }
 
-export const sha256 = (data: Uint8Array): Bytes => nobleSha256(data ?? EMPTY) as Bytes;
-export const sha3_256 = (data: Uint8Array): Bytes => nobleSha3(data) as Bytes;
-export const shake256 = (data: Uint8Array, length: number): Bytes => nobleShake(data, { dkLen: length }) as Bytes;
+export function sha256(data: Uint8Array): Bytes {
+  assertAnyBytes(data, "message");
+  return guard(() => nobleSha256(data) as Bytes, () => cryptoFailed("hash"));
+}
+
+export function sha3_256(data: Uint8Array): Bytes {
+  assertAnyBytes(data, "message");
+  return guard(() => nobleSha3(data) as Bytes, () => cryptoFailed("hash"));
+}
+
+/** SHAKE256 to `length` bytes (an integer in 1..`SHAKE256_MAX_LENGTH`). */
+export function shake256(data: Uint8Array, length: number): Bytes {
+  assertAnyBytes(data, "message");
+  if (!Number.isSafeInteger(length) || length < 1 || length > SHAKE256_MAX_LENGTH) throw invalidInput("length", "range");
+  return guard(() => nobleShake(data, { dkLen: length }) as Bytes, () => cryptoFailed("hash"));
+}

@@ -10,5 +10,19 @@
 export * from "./envelope.ts";
 export * from "./envelope-crypto.ts";
 export { sealToPublicKey, PUBLIC_KEY_LENGTH, type E2eePublicWkm, type SealToPublicKeyOptions } from "./seal.ts";
-export * from "./errors.ts";
+export {
+  e2eeErrors,
+  E2EE_ERROR_CODES,
+  isE2eeError,
+  type E2eeAadComponent,
+  type E2eeAadReason,
+  type E2eeCryptoStage,
+  type E2eeEnvelopeReason,
+  type E2eeErrorCode,
+  type E2eeInputLabel,
+  type E2eeInputReason,
+  type E2eeStage,
+  type E2eeUnavailableWhat,
+  type E2eeUnsupportedWhat,
+} from "./errors.ts";
 export * from "./crypto/index.ts";

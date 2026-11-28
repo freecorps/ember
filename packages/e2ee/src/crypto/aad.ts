@@ -60,7 +60,9 @@ function fileBytes(id: unknown): Bytes {
 export function canonicalFiles(files: readonly string[] | undefined): string[] {
   if (files === undefined) return [];
   if (!Array.isArray(files)) throw invalidAad("files", "type");
-  const entries = files.map((id) => ({ id: id as string, b: fileBytes(id) }));
+  // An indexed loop (not `map`): a hole in a sparse array reaches `fileBytes` and is refused like any non-string.
+  const entries: Array<{ id: string; b: Bytes }> = [];
+  for (let i = 0; i < files.length; i++) entries.push({ id: files[i] as string, b: fileBytes(files[i]) });
   entries.sort((a, b) => compareBytes(a.b, b.b));
   const out: string[] = [];
   for (let i = 0; i < entries.length; i++) if (i === 0 || compareBytes(entries[i - 1]!.b, entries[i]!.b) !== 0) out.push(entries[i]!.id);

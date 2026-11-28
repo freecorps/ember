@@ -1,4 +1,5 @@
 /** Byte helpers shared by the primitives. No platform API beyond TextEncoder / TextDecoder. */
+import { invalidInput } from "../errors.ts";
 
 /** A Uint8Array backed by a plain ArrayBuffer (what WebCrypto's types ask for). */
 export type Bytes = Uint8Array<ArrayBuffer>;
@@ -90,8 +91,10 @@ export function hex(b: Uint8Array): string {
   return s;
 }
 
+/** Strict hex decoding; anything else is `E2eeInvalidInput` (`hex`). */
 export function fromHex(s: string): Bytes {
-  if (s.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(s)) throw new Error("invalid hex");
+  if (typeof s !== "string") throw invalidInput("hex", "type");
+  if (s.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(s)) throw invalidInput("hex", "format");
   const out = new Uint8Array(s.length / 2);
   for (let i = 0; i < out.length; i++) out[i] = parseInt(s.slice(2 * i, 2 * i + 2), 16);
   return out;

@@ -9,11 +9,21 @@
  * `"a" + "b:c"`). The other HKDF labels of this package all start with `"ember-e2ee:"`, so a blind-index key never
  * equals another key derived from the same scope key.
  *
- * Normalizations: `exact` (the string as is), `lowercase` (NFC, then `toLowerCase()`), `email` (trimmed, NFC,
- * lowercased; no provider-specific rules such as Gmail dots).
+ * Normalizations: `exact` (the string as is), `lowercase` (NFC, `toLowerCase()`, NFC again), `email` (trimmed, then
+ * as `lowercase`; no provider-specific rules such as Gmail dots). NFC first, so a precomposed and a decomposed
+ * "é" index the same; NFC again after lowercasing, because lowercasing can produce a non-NFC sequence.
+ *
+ * Portability: `lowercase` and `email` use the engine's `String.prototype.normalize` and `toLowerCase`, whose tables
+ * follow the Unicode version the engine ships. Strings made only of characters assigned in old Unicode versions (all
+ * of ASCII, Latin, Greek, Cyrillic, CJK…) map identically on every current engine (test/primitives.test.ts pins
+ * fixed values, run in Node and workerd); a character added in a newer Unicode version may lowercase differently on
+ * an older engine (an old Hermes, an old Safari), and then its index will not match. `exact` has no such dependency.
+ *
+ * Representations: `blindIndexBytes` (16 bytes) and `blindIndex` (its canonical base64url, as stored in `_bi_*`)
+ * are the same index; `blindIndexEquals` compares any mix of the two.
  */
-import { bytesToBase64 } from "@freecorps/ember-values";
-import { assertBytes, fail, invalidAad, invalidInput } from "../errors.ts";
+import { base64ToBytes, bytesToBase64 } from "@freecorps/ember-values";
+import { assertBytes, guard, invalidAad, invalidInput, unsupported } from "../errors.ts";
 import { constantTimeEqual, isWellFormed, utf8, zeroize, type Bytes } from "./bytes.ts";
 import { hkdf, hmacSha256 } from "./hkdf.ts";
 
@@ -43,11 +53,11 @@ export function normalizeBlindIndexValue(value: string, normalize: BlindIndexNor
     case "exact":
       return value;
     case "lowercase":
-      return value.normalize("NFC").toLowerCase();
+      return value.normalize("NFC").toLowerCase().normalize("NFC");
     case "email":
-      return value.trim().normalize("NFC").toLowerCase();
+      return value.trim().normalize("NFC").toLowerCase().normalize("NFC");
     default:
-      throw fail("E2eeUnsupported", { what: "normalization" });
+      throw unsupported("normalization");
   }
 }
 
@@ -70,9 +80,25 @@ export function blindIndex(scopeKey: Uint8Array, table: string, field: string, v
   return bytesToBase64(blindIndexBytes(scopeKey, table, field, value, normalize), true);
 }
 
-/** Constant-time comparison of two blind indexes (strings or bytes). */
+/** The 16 bytes of a blind index given in either form (canonical base64url string or bytes). */
+function indexBytes(x: string | Uint8Array): Uint8Array {
+  if (x instanceof Uint8Array) {
+    if (x.length !== BLIND_INDEX_LENGTH) throw invalidInput("blindIndex", "length", { expected: BLIND_INDEX_LENGTH, got: x.length });
+    return x;
+  }
+  if (typeof x !== "string") throw invalidInput("blindIndex", "type");
+  if (!/^[A-Za-z0-9_-]{22}$/.test(x)) throw invalidInput("blindIndex", "format");
+  const b = guard(() => base64ToBytes(x), () => invalidInput("blindIndex", "format"));
+  // Canonical only (the 2 spare bits of the last character are zero): one index, one string, as the server compares.
+  if (b.length !== BLIND_INDEX_LENGTH || bytesToBase64(b, true) !== x) throw invalidInput("blindIndex", "format");
+  return b;
+}
+
+/**
+ * Constant-time comparison of two blind indexes, each as bytes or as its base64url string (any mix:
+ * `blindIndexEquals(blindIndex(...), blindIndexBytes(...))` is true for the same inputs). A malformed index (wrong
+ * length, not canonical base64url) is `E2eeInvalidInput` (`blindIndex`).
+ */
 export function blindIndexEquals(a: string | Uint8Array, b: string | Uint8Array): boolean {
-  const x = typeof a === "string" ? utf8(a) : a;
-  const y = typeof b === "string" ? utf8(b) : b;
-  return constantTimeEqual(x, y);
+  return constantTimeEqual(indexBytes(a), indexBytes(b));
 }

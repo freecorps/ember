@@ -11,9 +11,9 @@
  * what the Notification Service Extension opens), and PR 8 uses it from there.
  */
 import { x25519 } from "@noble/curves/ed25519.js";
-import { assertAnyBytes, assertBytes, cryptoFailed, decryptFailed, fail, guard, invalidInput } from "../errors.ts";
+import { assertAnyBytes, assertBytes, cryptoFailed, decryptFailed, guard, invalidInput, unsupported } from "../errors.ts";
 import { aesGcmDecrypt, aesGcmEncrypt, GCM_IV_LENGTH } from "./aes.ts";
-import { concat, i2osp, isAllZero, utf8, zeroize, type Bytes } from "./bytes.ts";
+import { concat, copy, i2osp, isAllZero, utf8, zeroize, type Bytes } from "./bytes.ts";
 import { hkdfExpand, hkdfExtract, SHA256_LENGTH, shake256 } from "./hkdf.ts";
 import { randomBytes, type CryptoProvider } from "./provider.ts";
 import { XWING, xwingDecapsulate, xwingEncapsulate, xwingKeygen } from "./pq.ts";
@@ -75,10 +75,18 @@ export const DHKEM_X25519_HKDF_SHA256: HpkeKem = (() => {
     assertBytes(sk, X25519_LENGTH, "secretKey");
     return guard(() => x25519.getPublicKey(sk) as Bytes, () => cryptoFailed("kem"));
   };
-  const dh = (sk: Uint8Array, pk: Uint8Array): Bytes => {
-    const out = guard(() => x25519.getSharedSecret(sk, pk) as Bytes, () => invalidInput("publicKey", "format"));
+  /**
+   * X25519 with the all-zero check. `refuse` is the error for a bad peer key: `E2eeInvalidInput` when encapsulating
+   * to a recipient's public key (the caller's input), `E2eeDecryptFailed` (stage `kem`) when decapsulating an `enc`
+   * read from an envelope, so a low-order `enc` fails exactly like any other tampered one (no distinguishable error).
+   */
+  const dh = (sk: Uint8Array, pk: Uint8Array, refuse: () => Error): Bytes => {
+    const out = guard(() => x25519.getSharedSecret(sk, pk) as Bytes, refuse);
     // RFC 9180 §7.1.4 / RFC 7748 §6.1: a small-order public key yields all zeros; refuse it.
-    if (isAllZero(out)) throw invalidInput("publicKey", "format");
+    if (isAllZero(out)) {
+      zeroize(out);
+      throw refuse();
+    }
     return out;
   };
   const extractAndExpand = (dhOut: Uint8Array, kemContext: Uint8Array): Bytes => {
@@ -115,7 +123,7 @@ export const DHKEM_X25519_HKDF_SHA256: HpkeKem = (() => {
       const eph = deriveKeyPair(randomness);
       let dhOut: Bytes | undefined;
       try {
-        dhOut = dh(eph.secretKey, pkR);
+        dhOut = dh(eph.secretKey, pkR, () => invalidInput("publicKey", "format"));
         return { sharedSecret: extractAndExpand(dhOut, concat(eph.publicKey, pkR)), enc: eph.publicKey };
       } finally {
         zeroize(eph.secretKey, dhOut);
@@ -124,7 +132,7 @@ export const DHKEM_X25519_HKDF_SHA256: HpkeKem = (() => {
     decap(enc: Uint8Array, skR: Uint8Array) {
       assertBytes(enc, X25519_LENGTH, "enc");
       assertBytes(skR, X25519_LENGTH, "secretKey");
-      const dhOut = dh(skR, enc);
+      const dhOut = dh(skR, enc, () => decryptFailed({ stage: "kem" }));
       try {
         return extractAndExpand(dhOut, concat(enc, publicKeyOf(skR)));
       } finally {
@@ -147,7 +155,13 @@ export const XWING_KEM: HpkeKem = Object.freeze({
     assertAnyBytes(ikm, "seed");
     if (ikm.length < XWING.secretKey) throw invalidInput("seed", "length", { expected: XWING.secretKey, got: ikm.length });
     const seed = shake256(ikm, XWING.secretKey);
-    return xwingKeygen(seed);
+    try {
+      const kp = xwingKeygen(seed);
+      // The secret key is the seed itself: hand out a copy, then clear ours.
+      return { publicKey: kp.publicKey, secretKey: copy(kp.secretKey) };
+    } finally {
+      zeroize(seed);
+    }
   },
   publicKeyOf(secretKey: Uint8Array) {
     return xwingKeygen(secretKey).publicKey;
@@ -167,7 +181,16 @@ export const HPKE_PQ_HYBRID: HpkeSuite = Object.freeze({ kem: XWING_KEM, kdfId: 
 
 // ------------------------------------------------------------------------------------------- key schedule
 
-/** An HPKE encryption context (RFC 9180 §5.2). Call `destroy()` when done to clear its keys. */
+/**
+ * An HPKE encryption context (RFC 9180 §5.2). Call `destroy()` when done to clear its keys.
+ *
+ * Nonce safety: `seal` and `open` on one context run one at a time (a per-context queue), so no interleaving of
+ * `await`s can read the same sequence number twice. The sequence number advances only after an operation succeeds.
+ * A `seal` that fails inside the AEAD (after its nonce reached the provider) destroys the context: its nonce is
+ * never handed out again, and the sender starts over with `setupBaseS`. An `open` that fails leaves the context as
+ * it was (RFC 9180 §5.2), so the next authentic ciphertext still opens. `destroy()` makes every queued and later
+ * call fail with `E2eeCryptoFailed` (stage `hpke`).
+ */
 export class HpkeContext {
   #seq = 0;
   readonly #key: Bytes;
@@ -177,6 +200,8 @@ export class HpkeContext {
   readonly #suiteId: Bytes;
   readonly #provider: CryptoProvider | undefined;
   #destroyed = false;
+  /** The tail of this context's queue of seal / open operations. */
+  #tail: Promise<unknown> = Promise.resolve();
 
   /** @internal */
   constructor(suite: HpkeSuite, suiteId: Bytes, key: Bytes, baseNonce: Bytes, exporterSecret: Bytes, provider: CryptoProvider | undefined) {
@@ -188,33 +213,72 @@ export class HpkeContext {
     this.#provider = provider;
   }
 
-  /** The next nonce: base_nonce XOR I2OSP(seq, Nn); fails before the sequence number could wrap. */
-  #nextNonce(): Bytes {
-    if (this.#destroyed) throw cryptoFailed("hpke");
+  /** The current nonce: base_nonce XOR I2OSP(seq, Nn); fails before the sequence number could wrap. */
+  #nonce(): Bytes {
     if (this.#seq >= Number.MAX_SAFE_INTEGER) throw cryptoFailed("hpke");
     const seq = i2osp(this.#seq, this.#suite.aead.nN);
     const nonce = new Uint8Array(this.#suite.aead.nN);
     for (let i = 0; i < nonce.length; i++) nonce[i] = this.#baseNonce[i]! ^ seq[i]!;
-    this.#seq++;
     return nonce;
   }
 
+  /** Runs `fn` after every earlier operation of this context has settled. */
+  #enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.#tail.then(() => {
+      if (this.#destroyed) throw cryptoFailed("hpke");
+      return fn();
+    });
+    this.#tail = run.catch(() => undefined);
+    return run;
+  }
+
+  #aeadOptions(): { allowAes128: boolean; provider?: CryptoProvider } {
+    return { allowAes128: this.#suite.aead.nK === 16, ...(this.#provider ? { provider: this.#provider } : {}) };
+  }
+
   async seal(plaintext: Uint8Array, aad: Uint8Array = EMPTY): Promise<Bytes> {
-    const nonce = this.#nextNonce();
-    return aesGcmEncrypt(this.#key, nonce, plaintext, aad, { allowAes128: this.#suite.aead.nK === 16, ...(this.#provider ? { provider: this.#provider } : {}) });
+    // Input errors are refused before the queue: they use no nonce and leave the context usable.
+    assertAnyBytes(plaintext, "message");
+    assertAnyBytes(aad, "aad");
+    const pt = copy(plaintext);
+    const ad = copy(aad);
+    return this.#enqueue(async () => {
+      const nonce = this.#nonce();
+      const key = copy(this.#key);
+      try {
+        const ct = await aesGcmEncrypt(key, nonce, pt, ad, this.#aeadOptions());
+        this.#seq++;
+        return ct;
+      } catch (e) {
+        // The nonce may have been used: never again. The context is done. (`aesGcmEncrypt` already replaced any
+        // foreign error with one of ours.)
+        this.destroy();
+        throw e;
+      } finally {
+        zeroize(key, pt);
+      }
+    });
   }
 
   async open(ciphertext: Uint8Array, aad: Uint8Array = EMPTY): Promise<Bytes> {
-    if (this.#destroyed) throw cryptoFailed("hpke");
-    // The sequence number only advances on success (RFC 9180 §5.2).
-    const seq = i2osp(this.#seq, this.#suite.aead.nN);
-    const nonce = new Uint8Array(this.#suite.aead.nN);
-    for (let i = 0; i < nonce.length; i++) nonce[i] = this.#baseNonce[i]! ^ seq[i]!;
-    const pt = await aesGcmDecrypt(this.#key, nonce, ciphertext, aad, { allowAes128: this.#suite.aead.nK === 16, ...(this.#provider ? { provider: this.#provider } : {}) }).catch(() => {
-      throw decryptFailed({ stage: "hpke" });
+    assertAnyBytes(ciphertext, "ciphertext");
+    assertAnyBytes(aad, "aad");
+    const ct = copy(ciphertext);
+    const ad = copy(aad);
+    return this.#enqueue(async () => {
+      const nonce = this.#nonce();
+      const key = copy(this.#key);
+      try {
+        const pt = await aesGcmDecrypt(key, nonce, ct, ad, this.#aeadOptions()).catch(() => {
+          throw decryptFailed({ stage: "hpke" });
+        });
+        // The sequence number only advances on success (RFC 9180 §5.2).
+        this.#seq++;
+        return pt;
+      } finally {
+        zeroize(key);
+      }
     });
-    this.#seq++;
-    return pt;
   }
 
   /** RFC 9180 §5.3 secret export. */
@@ -236,7 +300,7 @@ const suiteIdOf = (suite: HpkeSuite): Bytes => concat(utf8("HPKE"), i2osp(suite.
 
 /** RFC 9180 §5.1 KeySchedule, base mode (no PSK). */
 export function keySchedule(suite: HpkeSuite, sharedSecret: Uint8Array, info: Uint8Array): KeySchedule {
-  if (suite.kdfId !== KDF_HKDF_SHA256) throw fail("E2eeUnsupported", { what: "kdf" });
+  if (suite.kdfId !== KDF_HKDF_SHA256) throw unsupported("kdf");
   assertAnyBytes(info, "info");
   const suiteId = suiteIdOf(suite);
   const pskIdHash = labeledExtract(suiteId, EMPTY, "psk_id_hash", EMPTY);

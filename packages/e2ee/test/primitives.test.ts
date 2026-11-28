@@ -22,6 +22,8 @@ import {
   HPKE_PQ_HYBRID,
   isWellFormed,
   newScryptParams,
+  scryptMemory,
+  validateScryptParams,
   nobleProvider,
   randomBytes,
   SCRYPT_DEFAULTS,
@@ -139,28 +141,61 @@ describe("scrypt parameters", () => {
   });
 
   it("serialize for upgrades, strictly", async () => {
-    const p = newScryptParams({ N: 2 ** 15 });
+    const p = newScryptParams({ N: 2 ** 16 });
     const s = encodeScryptParams(p);
-    expect(s).toMatch(/^scrypt\$1\$N=32768,r=8,p=1,l=32\$[A-Za-z0-9_-]{22}$/);
+    expect(s).toMatch(/^scrypt\$1\$N=65536,r=8,p=1,l=32\$[A-Za-z0-9_-]{22}$/);
     expect(decodeScryptParams(s)).toEqual(p);
     for (const bad of [
-      s.replace("N=32768", "N=032768"),
-      s.replace("N=32768", "N=1024"), // below the floor
-      s.replace("N=32768", "N=2097152"), // above the ceiling
-      s.replace("N=32768", "N=30000"), // not a power of two
+      s.replace("N=65536", "N=065536"),
+      s.replace("N=65536", "N=1024"), // below the floor
+      s.replace("N=65536", "N=2097152"), // above the ceiling
+      s.replace("N=65536", "N=60000"), // not a power of two
       s.replace("p=1", "p=9"),
       s.replace("scrypt$1$", "scrypt$2$"),
       s + "=",
-      s.slice(0, -1),
+      s.slice(0, s.length - 1),
       "argon2id$...",
     ]) {
       await rejectsWith(() => decodeScryptParams(bad), "E2eeInvalidInput");
     }
   });
 
+  it("a floor no stored parameter (nor caller) can lower: 64 MiB of memory, 32-byte output", async () => {
+    const salt = "AAAAAAAAAAAAAAAAAAAAAA";
+    // 2 MiB (N=2^14, r=1) and a 16-byte key: 64 times cheaper than the default to guess against.
+    await rejectsWith(() => decodeScryptParams(`scrypt$1$N=16384,r=1,p=1,l=16$${salt}`), "E2eeInvalidInput", { what: "scryptParams", reason: "range" });
+    await rejectsWith(() => decodeScryptParams(`scrypt$1$N=16384,r=1,p=1,l=32$${salt}`), "E2eeInvalidInput", { what: "scryptParams", reason: "range" });
+    await rejectsWith(() => decodeScryptParams(`scrypt$1$N=65536,r=8,p=1,l=16$${salt}`), "E2eeInvalidInput", { what: "scryptParams", reason: "range" });
+    await rejectsWith(() => decodeScryptParams(`scrypt$1$N=32768,r=8,p=1,l=32$${salt}`), "E2eeInvalidInput", { what: "scryptParams", reason: "range" });
+    // Exactly 64 MiB passes, by N or by r.
+    expect(scryptMemory(decodeScryptParams(`scrypt$1$N=65536,r=8,p=1,l=32$${salt}`))).toBe(64 * 1024 * 1024);
+    expect(scryptMemory(decodeScryptParams(`scrypt$1$N=32768,r=16,p=1,l=32$${salt}`))).toBe(64 * 1024 * 1024);
+    // An override raises the ceiling only; it cannot lower the floor.
+    await rejectsWith(() => decodeScryptParams(`scrypt$1$N=16384,r=1,p=1,l=32$${salt}`, { maxMemory: 2 ** 30 }), "E2eeInvalidInput", { what: "scryptParams" });
+    await rejectsWith(() => decodeScryptParams(`scrypt$1$N=131072,r=8,p=1,l=32$${salt}`, { maxMemory: 32 * 1024 * 1024 }), "E2eeInvalidInput", { what: "scryptParams" });
+    expect(() => newScryptParams({ N: 2 ** 14 })).toThrow();
+  });
+
+  it("a default ceiling of 256 MiB and p <= 2, raised only by an explicit override (up to 1 GiB, p <= 4)", async () => {
+    const salt = "AAAAAAAAAAAAAAAAAAAAAA";
+    const huge = `scrypt$1$N=1048576,r=8,p=4,l=32$${salt}`; // 1 GiB x 4: what would take down Expo Go
+    await rejectsWith(() => decodeScryptParams(huge), "E2eeInvalidInput", { what: "scryptParams", reason: "range" });
+    await rejectsWith(() => decodeScryptParams(`scrypt$1$N=524288,r=8,p=1,l=32$${salt}`), "E2eeInvalidInput", { what: "scryptParams", reason: "range" }); // 512 MiB
+    await rejectsWith(() => decodeScryptParams(`scrypt$1$N=131072,r=8,p=3,l=32$${salt}`), "E2eeInvalidInput", { what: "scryptParams", reason: "range" });
+    expect(decodeScryptParams(`scrypt$1$N=262144,r=8,p=2,l=32$${salt}`).N).toBe(2 ** 18); // 256 MiB, p = 2
+    // Explicit override (validated only: nothing is derived at 1 GiB in tests).
+    expect(decodeScryptParams(huge, { maxMemory: 2 ** 30, maxP: 4 })).toMatchObject({ N: 2 ** 20, r: 8, p: 4 });
+    expect(() => validateScryptParams({ kdf: "scrypt", N: 2 ** 20, r: 8, p: 4, dkLen: 32, salt: new Uint8Array(16) }, { maxMemory: 2 ** 30, maxP: 4 })).not.toThrow();
+    // The override itself is bounded.
+    await rejectsWith(() => decodeScryptParams(huge, { maxMemory: 2 ** 31, maxP: 4 }), "E2eeInvalidInput", { what: "scryptParams" });
+    await rejectsWith(() => decodeScryptParams(huge, { maxMemory: 2 ** 30, maxP: 5 }), "E2eeInvalidInput", { what: "scryptParams" });
+    // deriveScryptKey applies the default ceiling unless given the same override.
+    await rejectsWith(deriveScryptKey("x", decodeScryptParams(huge, { maxMemory: 2 ** 30, maxP: 4 })), "E2eeInvalidInput", { what: "scryptParams" });
+  });
+
   it("derives, NFKC-normalizing passphrases (bounded parameters only)", async () => {
-    const p = newScryptParams({ N: 2 ** 14 });
-    const a = await deriveScryptKey("ﬁle", p); // "ﬁle" with the fi ligature
+    const p = newScryptParams({ N: 2 ** 16 });
+    const a = await deriveScryptKey("ﬁle", p); // "file" with the fi ligature
     const b = await deriveScryptKey("file", p);
     expect(a).toEqual(b);
     expect(a.length).toBe(32);

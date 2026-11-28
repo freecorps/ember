@@ -13,7 +13,7 @@
  * results never depend on the host.
  */
 import { gcm } from "@noble/ciphers/aes.js";
-import { decryptFailed, fail } from "../errors.ts";
+import { cryptoUnavailable, decryptFailed, invalidInput } from "../errors.ts";
 import { copy, type Bytes } from "./bytes.ts";
 
 export interface CryptoProvider {
@@ -49,13 +49,13 @@ export const webCryptoProvider: CryptoProvider = Object.freeze({
   name: "webcrypto",
   async aesGcmEncrypt(key: Uint8Array, iv: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): Promise<Bytes> {
     const s = subtle();
-    if (!s) throw fail("E2eeCryptoUnavailable", { what: "subtle" });
+    if (!s) throw cryptoUnavailable("subtle");
     const k = await importAesKey(s, key, "encrypt");
     return new Uint8Array(await s.encrypt({ name: "AES-GCM", iv: copy(iv), additionalData: copy(aad), tagLength: 128 }, k, copy(plaintext)));
   },
   async aesGcmDecrypt(key: Uint8Array, iv: Uint8Array, ciphertext: Uint8Array, aad: Uint8Array): Promise<Bytes> {
     const s = subtle();
-    if (!s) throw fail("E2eeCryptoUnavailable", { what: "subtle" });
+    if (!s) throw cryptoUnavailable("subtle");
     const k = await importAesKey(s, key, "decrypt");
     try {
       return new Uint8Array(await s.decrypt({ name: "AES-GCM", iv: copy(iv), additionalData: copy(aad), tagLength: 128 }, k, copy(ciphertext)));
@@ -105,14 +105,28 @@ export function getCryptoProvider(): CryptoProvider {
   return override ?? (subtle() ? webCryptoProvider : nobleProvider);
 }
 
-/** Maximum bytes `crypto.getRandomValues` fills per call. */
+/** Maximum bytes `crypto.getRandomValues` fills per call (the Web Crypto quota). */
 const RANDOM_CHUNK = 65536;
+/** Largest single request (keys, seeds, salts and nonces are tiny; this bounds a computed length gone wrong). */
+export const RANDOM_MAX_LENGTH = 1 << 24;
 
-/** `length` bytes from the platform CSPRNG. Throws `E2eeCryptoUnavailable` when there is none. */
+/**
+ * `length` bytes from the platform CSPRNG, filled in chunks of at most 65536 bytes (the `getRandomValues` quota).
+ * `length` must be a safe integer in 0..`RANDOM_MAX_LENGTH` (`E2eeInvalidInput` otherwise). Throws
+ * `E2eeCryptoUnavailable` when there is no CSPRNG or it fails: never a weaker fallback.
+ */
 export function randomBytes(length: number): Bytes {
+  if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0 || length > RANDOM_MAX_LENGTH) throw invalidInput("length", "range");
   const c = (globalThis as { crypto?: { getRandomValues?: (a: Uint8Array) => Uint8Array } }).crypto;
-  if (!c || typeof c.getRandomValues !== "function") throw fail("E2eeCryptoUnavailable", { what: "random" });
+  const getRandomValues = c?.getRandomValues;
+  if (typeof getRandomValues !== "function") throw cryptoUnavailable("random");
   const out = new Uint8Array(length);
-  for (let i = 0; i < length; i += RANDOM_CHUNK) c.getRandomValues(out.subarray(i, Math.min(length, i + RANDOM_CHUNK)));
+  try {
+    for (let i = 0; i < length; i += RANDOM_CHUNK) getRandomValues.call(c, out.subarray(i, Math.min(length, i + RANDOM_CHUNK)));
+  } catch {
+    // QuotaExceededError, a broken polyfill, a revoked realm: nothing of it is kept, and nothing weaker is used.
+    out.fill(0);
+    throw cryptoUnavailable("random");
+  }
   return out;
 }
