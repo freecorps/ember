@@ -1,0 +1,22 @@
+// Regression gate of docs/design/e2ee.md §11.2 PR 2: without `.e2ee()`, exactly the same schema hash and DDL as
+// before `.e2ee()` existed. The expected values (schema-fingerprints.json) were computed on `main` (ec94618e).
+import { readFileSync, writeFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { fingerprint, schemas, type Fingerprint } from "./schema-fingerprints.ts";
+
+const FILE = new URL("./schema-fingerprints.json", import.meta.url);
+
+describe("schemas without .e2ee()", () => {
+  it("keep their manifest hash and DDL (classic, compact 2 and 3)", async () => {
+    const all = await schemas();
+    const now: Record<string, Fingerprint> = {};
+    for (const [name, s] of Object.entries(all)) {
+      expect(s.manifest.tables).toSatisfy((t: Record<string, { e2ee?: unknown }>) => Object.values(t).every((x) => x.e2ee === undefined));
+      now[name] = fingerprint(s);
+    }
+    if (process.env.EMBER_UPDATE_FINGERPRINTS === "1") writeFileSync(FILE, JSON.stringify(now, null, 2) + "\n");
+    const expected = JSON.parse(readFileSync(FILE, "utf8")) as Record<string, Fingerprint>;
+    expect(Object.keys(now).sort()).toEqual(Object.keys(expected).sort());
+    expect(now).toEqual(expected);
+  }, 60_000);
+});
