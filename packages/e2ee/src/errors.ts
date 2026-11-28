@@ -1,0 +1,333 @@
+/**
+ * The errors `@freecorps/ember-e2ee` throws (`defineErrors`, docs/design/dx.md §3.2).
+ *
+ * Invariant (docs/design/e2ee.md §2.2.2): no `message`, `data` or `cause` of these errors may hold plaintext, a
+ * passphrase, a recovery key, a DEK, a private key or a `#k=` link token. So:
+ * - every message is a fixed string (never built from an input);
+ * - `data` carries only fixed labels from closed lists (which input, which stage), checked at runtime by `fail`, and
+ *   the routing metadata the server already sees in clear (`scope`, `epoch`, `table`, `wkm`);
+ * - lower-level failures (WebCrypto `OperationError`, noble's `Error`s, a key resolver's errors) are never attached as
+ *   `cause` nor copied: `guard` / `guardAsync` replace them with one of these errors.
+ *
+ * `fail`, `guard` and the helpers below are internal: the package entry points export only `e2eeErrors`,
+ * `E2EE_ERROR_CODES`, `isE2eeError` and the label types, so no caller can mint an error that `guard` would trust.
+ */
+import { defineErrors, type AppError } from "@freecorps/ember-server";
+import { v } from "@freecorps/ember-values";
+import { E2EE_WKMS, type E2eeWkm } from "./envelope.ts";
+
+/** Which input was refused. A fixed label, never the value. */
+export const E2EE_INPUT_LABELS = [
+  "aesKey",
+  "iv",
+  "ciphertext",
+  "aad",
+  "dek",
+  "scopeKey",
+  "wk",
+  "publicKey",
+  "secretKey",
+  "seed",
+  "randomness",
+  "enc",
+  "signature",
+  "context",
+  "message",
+  "fields",
+  "envelope",
+  "info",
+  "length",
+  "passphrase",
+  "salt",
+  "scryptParams",
+  "blindIndex",
+  "key",
+  "hex",
+  "expect",
+] as const;
+export type E2eeInputLabel = (typeof E2EE_INPUT_LABELS)[number];
+export const E2EE_INPUT_REASONS = ["length", "type", "format", "range", "mismatch", "reserved"] as const;
+export type E2eeInputReason = (typeof E2EE_INPUT_REASONS)[number];
+export const E2EE_AAD_COMPONENTS = ["label", "shard", "table", "docId", "scope", "epoch", "wkm", "files", "field", "payload"] as const;
+export type E2eeAadComponent = (typeof E2EE_AAD_COMPONENTS)[number];
+export const E2EE_AAD_REASONS = ["type", "empty", "nul", "comma", "colon", "duplicate", "order", "malformed", "range"] as const;
+export type E2eeAadReason = (typeof E2EE_AAD_REASONS)[number];
+/** Why an envelope was refused before (or instead of) decryption. */
+export const E2EE_ENVELOPE_REASONS = ["shape", "limit", "payload", "scope", "epoch", "wkm"] as const;
+export type E2eeEnvelopeReason = (typeof E2EE_ENVELOPE_REASONS)[number];
+/** Where authentication failed. */
+export const E2EE_STAGES = ["payload", "wk", "aead", "kem", "hpke"] as const;
+export type E2eeStage = (typeof E2EE_STAGES)[number];
+export const E2EE_UNSUPPORTED_WHAT = ["version", "alg", "wkm", "suite", "kem", "kdf", "aead", "normalization"] as const;
+export type E2eeUnsupportedWhat = (typeof E2EE_UNSUPPORTED_WHAT)[number];
+/** Which internal operation failed (`E2eeCryptoFailed`). */
+export const E2EE_CRYPTO_STAGES = ["aead", "kem", "hpke", "sign", "kdf", "hkdf", "hmac", "hash", "internal"] as const;
+export type E2eeCryptoStage = (typeof E2EE_CRYPTO_STAGES)[number];
+export const E2EE_UNAVAILABLE_WHAT = ["random", "subtle"] as const;
+export type E2eeUnavailableWhat = (typeof E2EE_UNAVAILABLE_WHAT)[number];
+export const E2EE_SIGNATURE_SUITES = ["classic", "pq-hybrid"] as const;
+
+/** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */
+const MAX_META_LENGTH = 512;
+
+const label = v.string();
+/** `scope` / `table` as echoed in `data`: the same bound, in code points, that `fail` enforces at runtime. */
+const meta = v.string().max(MAX_META_LENGTH);
+/** `wkm` as echoed in `data`: one of the three modes, as `fail` enforces at runtime. */
+const wkmValue = v.union(v.literal("scope-aes-gcm"), v.literal("hpke-x25519"), v.literal("hpke-x25519-mlkem768"));
+const sizes = v.optional(v.object({ expected: v.optional(v.number()), got: v.optional(v.number()) }));
+
+export const e2eeErrors = defineErrors({
+  /** An argument has the wrong type, size or format (a key of 31 bytes, an IV of 8, an unknown option). */
+  E2eeInvalidInput: {
+    data: v.object({ what: label, reason: label, sizes }),
+    message: "e2ee: invalid input",
+  },
+  /** A component of the canonical AAD (docs/design/e2ee.md §3.2) would make the encoding ambiguous or is malformed. */
+  E2eeInvalidAad: {
+    data: v.object({ component: label, reason: label }),
+    message: "e2ee: invalid AAD component",
+  },
+  /** The value is not a well-formed `E2eeEnvelope` v1, or not the one the caller expects (scope, epoch, wkm). */
+  E2eeInvalidEnvelope: {
+    data: v.object({ reason: label }),
+    message: "e2ee: invalid envelope",
+  },
+  /**
+   * Authentication failed: wrong key, or the ciphertext, IV, wrapped key, key commitment or any AAD component (shard,
+   * table, docId, scope, epoch, wkm, files) was changed. Deliberately says nothing about which.
+   */
+  E2eeDecryptFailed: {
+    data: v.object({
+      stage: label,
+      scope: v.optional(meta),
+      epoch: v.optional(v.number()),
+      table: v.optional(meta),
+      wkm: v.optional(wkmValue),
+    }),
+    message: "e2ee: decryption failed",
+  },
+  /** A version, algorithm, key-wrapping mode or suite this build does not implement. */
+  E2eeUnsupported: {
+    data: v.object({ what: label }),
+    message: "e2ee: unsupported algorithm or version",
+  },
+  /** No key was given (or resolved) for the envelope's `(scope, epoch, wkm)`, or the key resolver failed. */
+  E2eeKeyMissing: {
+    data: v.object({ scope: meta, epoch: v.number(), wkm: wkmValue }),
+    message: "e2ee: no key for this scope and epoch",
+  },
+  /** A signature did not verify (`assertSignature`). For the hybrid suite: at least one of the two did not. */
+  E2eeSignatureInvalid: {
+    data: v.object({ suite: label }),
+    message: "e2ee: signature verification failed",
+  },
+  /** The platform has no CSPRNG (`crypto.getRandomValues`): refuse rather than fall back to anything weaker. */
+  E2eeCryptoUnavailable: {
+    data: v.object({ what: label }),
+    message: "e2ee: no secure random source on this platform",
+  },
+  /** An encryption or key operation failed for a reason other than authentication (an internal error). */
+  E2eeCryptoFailed: {
+    data: v.object({ stage: label }),
+    message: "e2ee: cryptographic operation failed",
+  },
+});
+
+/** Codes of every error of this package. */
+export type E2eeErrorCode = keyof typeof e2eeErrors;
+export const E2EE_ERROR_CODES = Object.keys(e2eeErrors) as readonly E2eeErrorCode[];
+
+/**
+ * Whether `e` is one of this package's errors: one it built, or one received over the wire that holds nothing but
+ * what this package would have put there: own keys within `name` / `kind` / `code` / `message` / `data` (no `cause`,
+ * no `stack`, nothing else), its code, its fixed message, and `data` with every required field and only the closed
+ * labels. An `AppError` minted elsewhere with one of these codes but anything else in `message` or `data` (a
+ * provider, a resolver or a library quoting a secret) is not.
+ *
+ * A foreign `Error` instance is never recognised: its `stack` was built outside this package, and no check can prove
+ * it holds no secret. That includes one built by the public factories (`e2eeErrors.E2eeKeyMissing(data)`, with data
+ * the caller chose) and a client's rehydrated error (an `EmberError` with its own `stack`). To branch on the code
+ * alone, use `e2eeErrors.E2eeKeyMissing.is(e)`, which says nothing about what `e` carries.
+ */
+export function isE2eeError(e: unknown): e is AppError<E2eeErrorCode, unknown> {
+  if (typeof e !== "object" || e === null) return false;
+  if (isOwnError(e)) return true;
+  try {
+    if ("cause" in e) return false;
+    for (const k of Reflect.ownKeys(e)) if (typeof k !== "string" || !WIRE_KEYS.has(k)) return false;
+    const x = e as { name?: unknown; code?: unknown; kind?: unknown; message?: unknown; data?: unknown };
+    if (x.name !== undefined && !(WIRE_NAMES as readonly unknown[]).includes(x.name)) return false;
+    const code = x.code;
+    if (typeof code !== "string" || !(E2EE_ERROR_CODES as readonly string[]).includes(code) || x.kind !== "app") return false;
+    const c = code as E2eeErrorCode;
+    return x.message === (e2eeErrors[c] as unknown as { message?: string }).message && dataIsAllowed(c, x.data);
+  } catch {
+    // A getter or proxy trap that throws: not ours.
+    return false;
+  }
+}
+
+/** The only own keys a foreign (wire) error may have, and the names it may carry. */
+const WIRE_KEYS: ReadonlySet<string> = new Set(["name", "kind", "code", "message", "data"]);
+const WIRE_NAMES = ["Error", "AppError", "EmberError"] as const;
+
+// ------------------------------------------------------------------------------------------------ internal
+
+/**
+ * The closed set each `data` field may take. `meta` fields are the routing metadata the server sees in clear
+ * (bounded strings / safe integers); everything else is a fixed label.
+ */
+type FieldRule = readonly string[] | "meta-string" | "meta-number" | "sizes";
+const RULES: { readonly [K in E2eeErrorCode]: Readonly<Record<string, FieldRule>> } = {
+  E2eeInvalidInput: { what: E2EE_INPUT_LABELS, reason: E2EE_INPUT_REASONS, sizes: "sizes" },
+  E2eeInvalidAad: { component: E2EE_AAD_COMPONENTS, reason: E2EE_AAD_REASONS },
+  E2eeInvalidEnvelope: { reason: E2EE_ENVELOPE_REASONS },
+  E2eeDecryptFailed: { stage: E2EE_STAGES, scope: "meta-string", epoch: "meta-number", table: "meta-string", wkm: E2EE_WKMS },
+  E2eeUnsupported: { what: E2EE_UNSUPPORTED_WHAT },
+  E2eeKeyMissing: { scope: "meta-string", epoch: "meta-number", wkm: E2EE_WKMS },
+  E2eeSignatureInvalid: { suite: E2EE_SIGNATURE_SUITES },
+  E2eeCryptoUnavailable: { what: E2EE_UNAVAILABLE_WHAT },
+  E2eeCryptoFailed: { stage: E2EE_CRYPTO_STAGES },
+};
+/** The fields `data` must have (the non-optional fields of each error's validator). */
+const REQUIRED: { readonly [K in E2eeErrorCode]: readonly string[] } = {
+  E2eeInvalidInput: ["what", "reason"],
+  E2eeInvalidAad: ["component", "reason"],
+  E2eeInvalidEnvelope: ["reason"],
+  E2eeDecryptFailed: ["stage"],
+  E2eeUnsupported: ["what"],
+  E2eeKeyMissing: ["scope", "epoch", "wkm"],
+  E2eeSignatureInvalid: ["suite"],
+  E2eeCryptoUnavailable: ["what"],
+  E2eeCryptoFailed: ["stage"],
+};
+const isSize = (n: unknown): boolean => n === undefined || (typeof n === "number" && Number.isSafeInteger(n) && n >= 0);
+
+/** Code points of `s` (what the `v.string().max()` validator counts), stopping past `max`. */
+function codePointsWithin(s: string, max: number): boolean {
+  if (s.length <= max) return true;
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const d = s.charCodeAt(i + 1);
+      if (d >= 0xdc00 && d <= 0xdfff) i++;
+    }
+    if (++n > max) return false;
+  }
+  return true;
+}
+
+function dataIsAllowed(code: E2eeErrorCode, data: unknown): boolean {
+  const rules = RULES[code];
+  if (typeof data !== "object" || data === null) return false;
+  const proto: unknown = Object.getPrototypeOf(data);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const present = new Set<string>();
+  for (const [k, value] of Object.entries(data)) {
+    const rule = rules[k];
+    if (rule === undefined) return false;
+    if (value !== undefined) present.add(k);
+    if (rule === "meta-string") {
+      if (typeof value !== "string" || !codePointsWithin(value, MAX_META_LENGTH)) return false;
+    } else if (rule === "meta-number") {
+      if (typeof value !== "number" || !Number.isSafeInteger(value)) return false;
+    } else if (rule === "sizes") {
+      if (typeof value !== "object" || value === null) return false;
+      const s = value as { expected?: unknown; got?: unknown };
+      if (Object.keys(s).some((x) => x !== "expected" && x !== "got") || !isSize(s.expected) || !isSize(s.got)) return false;
+    } else if (!rule.includes(value as string)) return false;
+  }
+  return REQUIRED[code].every((k) => present.has(k));
+}
+
+/**
+ * Errors this package built (`fail` and the helpers below). `guard` passes only these through: an object merely shaped
+ * like ours (same `code`, `kind: "app"`, even an `AppError` instance) could come from a misbehaving provider or
+ * library with a secret in its message or data, so it is replaced like any other foreign error.
+ */
+const OWN = new WeakSet<object>();
+const isOwnError = (e: unknown): boolean => typeof e === "object" && e !== null && OWN.has(e);
+
+function mint(code: E2eeErrorCode, data: unknown): AppError {
+  const e = (e2eeErrors[code] as unknown as (d: unknown) => AppError)(data);
+  OWN.add(e);
+  return e;
+}
+
+/**
+ * Builds (and marks as ours) one of this package's errors: `throw fail("E2eeUnsupported", { what: "wkm" })`. Every
+ * label is checked against its closed list at runtime; anything else (a bug passing a value where a label belongs)
+ * becomes `E2eeCryptoFailed { stage: "internal" }`, so a value never reaches `data`. Internal: not exported publicly.
+ */
+export function fail<K extends E2eeErrorCode>(code: K, ...args: Parameters<(typeof e2eeErrors)[K]>): AppError {
+  const data: unknown = args[0];
+  if (!(E2EE_ERROR_CODES as readonly string[]).includes(code) || !dataIsAllowed(code, data)) return mint("E2eeCryptoFailed", { stage: "internal" });
+  return mint(code, data);
+}
+
+type Sizes = { expected?: number; got?: number };
+
+export const invalidInput = (what: E2eeInputLabel, reason: E2eeInputReason, s?: Sizes): AppError => fail("E2eeInvalidInput", s ? { what, reason, sizes: s } : { what, reason });
+export const invalidAad = (component: E2eeAadComponent, reason: E2eeAadReason): AppError => fail("E2eeInvalidAad", { component, reason });
+export const invalidEnvelope = (reason: E2eeEnvelopeReason): AppError => fail("E2eeInvalidEnvelope", { reason });
+export const unsupported = (what: E2eeUnsupportedWhat): AppError => fail("E2eeUnsupported", { what });
+export const cryptoFailed = (stage: E2eeCryptoStage): AppError => fail("E2eeCryptoFailed", { stage });
+export const cryptoUnavailable = (what: E2eeUnavailableWhat): AppError => fail("E2eeCryptoUnavailable", { what });
+
+export type DecryptFailedInfo = { stage: E2eeStage; scope?: string; epoch?: number; table?: string; wkm?: E2eeWkm };
+export const decryptFailed = (info: DecryptFailedInfo): AppError => {
+  const data: { stage: string; scope?: string; epoch?: number; table?: string; wkm?: E2eeWkm } = { stage: info.stage };
+  if (info.scope !== undefined) data.scope = info.scope;
+  if (info.epoch !== undefined) data.epoch = info.epoch;
+  if (info.table !== undefined) data.table = info.table;
+  if (info.wkm !== undefined) data.wkm = info.wkm;
+  return fail("E2eeDecryptFailed", data);
+};
+
+/** Throws `E2eeInvalidInput` unless `x` is a Uint8Array of exactly `length` bytes. */
+export function assertBytes(x: unknown, length: number, what: E2eeInputLabel): asserts x is Uint8Array {
+  if (!(x instanceof Uint8Array)) throw invalidInput(what, "type");
+  if (x.length !== length) throw invalidInput(what, "length", { expected: length, got: x.length });
+}
+
+/** Throws `E2eeInvalidInput` unless `x` is a Uint8Array. */
+export function assertAnyBytes(x: unknown, what: E2eeInputLabel): asserts x is Uint8Array {
+  if (!(x instanceof Uint8Array)) throw invalidInput(what, "type");
+}
+
+/**
+ * Runs `fn`; any error that is not already one of ours becomes `fallback()` with nothing of the original kept
+ * (no message, no `cause`: a library error could quote an input).
+ */
+export function guard<T>(fn: () => T, fallback: () => Error): T {
+  try {
+    return fn();
+  } catch (e) {
+    if (isOwnError(e)) throw e;
+    throw fallback();
+  }
+}
+
+/**
+ * Reads caller-controlled values (getters, proxies): ANY error, even one of ours thrown from inside a getter, becomes
+ * `fallback()`. For reads whose failure has one documented meaning (a key that cannot be read is a missing key).
+ */
+export function guardRead<T>(fn: () => T, fallback: () => Error): T {
+  try {
+    return fn();
+  } catch {
+    throw fallback();
+  }
+}
+
+/** `guard` for async work. */
+export async function guardAsync<T>(fn: () => Promise<T> | T, fallback: () => Error): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (isOwnError(e)) throw e;
+    throw fallback();
+  }
+}

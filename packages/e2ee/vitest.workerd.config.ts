@@ -1,0 +1,13 @@
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
+import { defineConfig } from "vitest/config";
+import { workerdSourceResolve } from "../../vitest.shared.mjs";
+
+/**
+ * The same unit tests (test/*.test.ts) inside workerd: WebCrypto and the noble primitives as a Worker runs them. No
+ * Worker under test, so no wrangler config: only the runtime.
+ */
+export default defineConfig({
+  ...workerdSourceResolve,
+  plugins: [cloudflareTest({ miniflare: { compatibilityDate: "2026-10-01", compatibilityFlags: ["nodejs_compat"] } })],
+  test: { include: ["test/*.test.ts"], testTimeout: 60_000, hookTimeout: 20_000, provide: { runtime: "workerd" } },
+});
