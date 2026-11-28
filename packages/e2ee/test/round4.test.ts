@@ -59,6 +59,14 @@ describe("proxies on a caller's envelope are typed errors", () => {
     expect(pulled).toBe(0);
   });
 
+  it("a files array whose length is not a non-negative integer is a shape error", async () => {
+    const env = await sealEnvelope({ doc, scope: "team:a", epoch: 1, key, fields: { body: "hi" } });
+    for (const length of [-1, 1.5, Number.NaN, "2", 2 ** 53]) {
+      const files = new Proxy<string[]>([], { get: (t, k) => (k === "length" ? length : Reflect.get(t, k)) });
+      await rejectsWith(openEnvelope({ doc, envelope: { ...env, files }, key }), "E2eeInvalidEnvelope", { reason: "shape" });
+    }
+  });
+
   it("valid envelopes still open (the copy path is unchanged)", async () => {
     const env = await sealEnvelope({ doc, scope: "team:a", epoch: 1, key, fields: { body: "hi" }, files: ["f_1"] });
     expect((await openEnvelope({ doc, envelope: env, key })).fields).toEqual({ body: "hi" });

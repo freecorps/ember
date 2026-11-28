@@ -502,7 +502,9 @@ function snapshot(x: object): { out: Record<string, unknown>; unknown: boolean }
       out[k] = read(() => copy(bytes));
     } else if (k === "files" && read(() => Array.isArray(value))) {
       const files = value as readonly unknown[];
-      const count = read(() => files.length);
+      const count: unknown = read(() => files.length);
+      // A caller-built array (or proxy) can report any `length`: a non-negative safe integer, or it is not an array.
+      if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) throw invalidEnvelope("shape");
       if (count > E2EE_LIMITS.files) throw invalidEnvelope("limit");
       // Copied by index up to the bounded length, never through an iterator (which could yield more than `length`).
       // Elements other than strings are refused here, so no caller object reaches the checks below.
