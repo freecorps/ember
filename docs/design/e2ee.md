@@ -42,11 +42,11 @@ Assumimos um **servidor potencialmente comprometido ou ativamente malicioso** (C
 
 Ataques que a arquitetura **derrota**:
 1. **Leitura de banco, R2, backups, PITR ou Dashboard:** tudo está cifrado com `AES-256-GCM` e DEKs protegidas por chaves que só existem nos dispositivos autorizados.
-2. **Ciphertext swapping / replay entre registros, campos ou shards:** toda cifragem inclui **AAD obrigatória** vinculando `(v, alg, shard, table, docId_ou_op, scope, epoch, files)`. Mover `_e2ee` de um documento para outro ou alterar `_e2ee.files` falha a tag GCM.
+2. **Ciphertext swapping / replay entre registros, campos ou shards:** toda cifragem (em `insert`, `patch` e `replace`) inclui **AAD obrigatória** vinculando `(v, shard, table, docId, scope, epoch, wkm, files)` com o `_id` real do documento (ULID pré-gerado no cliente para `insert` e verificado como único no servidor). Mover `_e2ee` de um documento para outro ou alterar `_e2ee.files` falha a tag GCM.
 3. **Injeção de dispositivo fantasma ou membro falso na org:** dispositivos precisam ser assinados pela `Master Identity Key` do usuário na sigchain do usuário; membros, papéis de admin e chaves da org precisam ser assinados na **sigchain da org** por um admin já válido na cadeia.
 4. **Downgrade silencioso ("o servidor finge que E2EE está desligado"):** a política de E2EE da org (`enabled`, `modules`, `suite`, `adminRecovery`, `verificationMode`) vive **assinada na sigchain da org**. Um cliente que já fixou a org como cifrada recusa cair para plaintext sem um evento válido assinado na sigchain e exibe confirmação/aviso explícito ao usuário.
 5. **Harvest Now, Decrypt Later (computação quântica futura):** KEM híbrido `X25519 + ML-KEM-768` protege o encapsulamento de chaves; `AES-256-GCM` protege o bulk data.
-6. **Split-view do servidor (mostrar chaves diferentes para usuários diferentes):** mitigado por pinning + verificação QR/SAS desde o PR 3/4 e fechado por completo com **Key Transparency (Merkle Log + STHs + interface de witness externo)** no PR 8.
+6. **Split-view do servidor (mostrar chaves diferentes para usuários diferentes):** mitigado por pinning + verificação QR/SAS desde o PR 3/4 e fechado no PR 9 com **Key Transparency (Merkle Log + STHs + comparação obrigatória contra witness independente)** (§10).
 
 ### 2.2 Invariantes obrigatórios (testados automaticamente)
 
@@ -113,9 +113,9 @@ export type E2eeEnvelope = {
 
 **AAD canônica (Domain-Separated):**
 ```text
-AAD = "ember-e2ee:v1" || 0x00 || shard || 0x00 || table || 0x00 || docId_or_bind || 0x00 || scope || 0x00 || epoch || 0x00 || wkm || 0x00 || sorted(files).join(",")
+AAD = "ember-e2ee:v1" || 0x00 || shard || 0x00 || table || 0x00 || docId || 0x00 || scope || 0x00 || epoch || 0x00 || wkm || 0x00 || sorted(files).join(",")
 ```
-> **Nota sobre `docId` em `insert`:** como os IDs do Ember são ULIDs geráveis no cliente (`packages/server/src/ids.ts`, PLAN §2), ou o cliente pré-gera um `bindId` / `_id` (ou usa o `mid` / `clientId` da mutation gravado num campo imutável ou `docId` quando o ID é determinístico). Para `insert` onde o servidor gera o `_id`, usamos um campo `aadBind` imutável (ou `docId` após pré-geração suportada em `insert`). **Decisão fechada para PR 2:** permitir `aadBind` (16 bytes aleatórios gerados pelo cliente, incluídos no envelope e verificados como imutáveis em updates, além de `shard + table + scope + epoch + files` na AAD; em updates/patches de docs existentes, `docId` entra na AAD!). Assim um atacante não consegue copiar `_e2ee` para outra tabela, outro shard, outro escopo, nem alterar `_e2ee.files`, e em `update`/`patch` não consegue trocar entre dois documentos da mesma tabela.
+> **Vínculo obrigatório com `docId` em `insert`, `patch` e `replace`:** como os IDs do Ember são ULIDs geráveis no cliente (`packages/server/src/ids.ts`, PLAN §2), o protocolo **sempre vincula o `docId` real de destino na AAD** — sem fallback de campo carregado dentro do envelope (que permitiria a um servidor malicioso copiar `_e2ee` inteiro para uma nova linha). Em `insert` de tabelas `.e2ee()`, o cliente (ou o Worker, nos fluxos `zero-access` como `email` inbound) pré-gera o ULID `<prefix>_<ULID>`, cifra o envelope com esse `docId` na AAD e envia para `ctx.db.insert(table, doc, { id })` (gancho incluído no PR 2, que valida o prefixo da tabela e recusa qualquer `_id` já existente). Assim, mover `_e2ee` entre quaisquer dois documentos (mesmo na mesma tabela, shard, escopo e epoch) ou alterar `_e2ee.files` sempre falha a verificação GCM.
 
 ---
 
@@ -328,7 +328,7 @@ Dois caminhos fundamentalmente diferentes (porque o servidor **nunca** tem chave
    - Cifrar exige **apenas a chave pública** do escopo/org (HPKE `classic` ou `pq-hybrid`)!
    - Roda no servidor sobre `@freecorps/ember-migrations` + `@freecorps/ember-workpool`:
      - Lotes pequenos e seguros (padrão: `batchSize: 50`, teto configurável de CPU/linhas por turno para nunca bater nos limites do DO — 1s CPU, 8k rowsWritten).
-     - **Nota sobre D6 (mutations síncronas):** como HPKE/WebCrypto é assíncrono, a action lê um lote (`runQuery`), cifra os documentos em memória no Worker (fora do DO!) com CAS/versão (`_creationTime` + hash do doc ou `expectedPlain: true`), e grava via `runMutation` atômica (que verifica que o doc não foi editado nesse meio tempo; conflitos são reprocessados no próximo tick).
+     - **Nota sobre D6 (mutations síncronas):** como HPKE/WebCrypto é assíncrono, a action lê um lote (`runQuery`), calcula o hash canônico SHA-256 (`toJSONValue`) de cada documento retornado (junto com `_id` e `_creationTime`), cifra os documentos em memória no Worker (fora do DO!) vinculando o `docId` na AAD e grava via `runMutation` atômica com **CAS obrigatório por hash/versão exata do documento lido** (`expectedDocHash`, nunca apenas `expectedPlain: true`, que sobrescreveria edições concorrentes em plaintext com ciphertext obsoleto). Dentro da transação, a mutation recalcula o hash canônico da linha atual e verifica que `_e2ee` continua ausente; em caso de divergência, aborta aquele item sem sobrescrever o valor mais novo e o reprocessa no próximo turno.
      - Cursor persistido, pausável/retomável (`pause` / `resume` / `cancel`), progresso visível na CLI e na tela do Dashboard.
    - Arquivos `v.file()` referenciados nos campos sendo cifrados: migrados em chunks no Worker (baixa do R2, cifra com `File DEK` fresca em chunks, sobe novo objeto cifrado no R2, atualiza `_e2ee` + `_e2ee.files` na mesma transação; o blob plaintext antigo tem `refcount` zerado e sai no GC!).
 
@@ -432,8 +432,15 @@ Para fechar o ataque de **split-view** (servidor malicioso mostrando uma `user_s
    - O servidor produz **Signed Tree Heads (STHs)** assinados pela chave do log.
 2. **Verificação no Cliente:**
    - Ao ler uma chave pública ou verificar uma sigchain, o cliente valida a **prova de inclusão** (*audit path*) na árvore e a **prova de consistência** entre o último STH visto e o novo STH (detecta qualquer tentativa de reescrever histórico).
-3. **Interface de Witness Externo (`KeyTransparencyWitness`):**
-   - Como um servidor malicioso sozinho ainda poderia assinar dois STHs diferentes para dois usuários diferentes, o protocolo define uma interface plugável de **witness externo** (ex.: um Worker independente em outra conta, Cloudflare KV/R2 público, ou publicação periódica de STHs em repositório/log público) + gossip opcional via canal `ephemeral` entre clientes online.
+3. **Verificação Obrigatória contra Witness Independente (`KeyTransparencyWitness`):**
+   - Um servidor malicioso sozinho ainda poderia assinar duas cadeias de STHs coerentes para usuários diferentes (*split-view*), pois as provas de inclusão e consistência passariam contra o último STH de cada cliente isoladamente. Por isso, **a detecção de split-view exige um witness independente** (ex.: um Worker em outra conta/infra, log público ou quórum de witnesses) + gossip complementar via canal `ephemeral`:
+     - **Comparação obrigatória:** sempre que Key Transparency estiver ativo na org (obrigatório em `verificationMode: "strict"`, e sempre que um witness estiver configurado), o cliente **compara obrigatoriamente cada STH aceito contra o witness independente** (verificando consistência entre o STH do servidor e o STH do witness) **antes** de confiar em uma chave pública ou cabeça de sigchain nova/alterada.
+     - **Sem witness configurado:** documentado explicitamente como proteção apenas contra **rollback/equivocação por cliente** (consistência contra o último STH fixado localmente), **não** contra split-view de primeiro contato.
+   - **Comportamento de falha explícito:**
+     - **Conflito (STH do witness diverge ou prova de consistência falha):** **fail-closed imediato** em todos os modos — bloqueia confiança/cifragem para a chave ou cabeça de sigchain contestada, lança `KtSplitViewDetected` e exibe alerta de segurança explícito ao usuário.
+     - **Witness indisponível (rede/timeout):**
+       - Em `verificationMode: "strict"`: **fail-closed** — recusa confiar em novas chaves públicas ou alterações de sigchain até o witness confirmar (chaves já fixadas e verificadas anteriormente continuam válidas apenas para leitura dos escopos já confiados).
+       - Em `verificationMode: "tofu-alert"`: degradação controlada com aviso visível na UI (`ktStatus: "unverified-offline"`) apenas para cadeias já fixadas sem mudança de chave raiz; **nunca** aceita silenciosamente uma nova `Master Identity Key` sem confirmação do witness, e revalida automaticamente assim que o witness voltar.
 
 ---
 
@@ -488,7 +495,7 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
 - **Arquivos principais:**
   - `packages/values/src/shape.ts`, `packages/server/src/schema.ts` (`.e2ee()` em `TableDefinition`, validações em `defineSchema`, `TableManifest.e2ee`)
   - `packages/server/src/layout.ts`, `packages/server/src/ddl.ts` (coluna `"_e2ee"`, campos cifráveis nullable no `optional` / omitidos no `required`, colunas `_bi_*`)
-  - `packages/server/src/engine.ts` (validação de `_e2ee`, proibição de mistura plaintext + `_e2ee`, comportamento de `patch`/`replace`)
+  - `packages/server/src/engine.ts` (validação de `_e2ee`, proibição de mistura plaintext + `_e2ee`, suporte a `ctx.db.insert(table, doc, { id })` com ULID pré-gerado validado por prefixo + unicidade para vincular `docId` na AAD desde o `insert`, comportamento de `patch`/`replace`)
   - `packages/server/src/files.ts` (`collectFiles` e `shapeHasFiles` cobrindo `_e2ee.files`)
   - `packages/server/src/search.ts`, `external.ts`, `aggregate.ts` (guard `WHEN new."_e2ee" IS NULL` no FTS5; skip em índices externos/agregados e índice esparso no `optional`)
   - `packages/server/src/functions.ts`, `packages/cli/src/codegen/` (opção `e2ee` em `mutation()`, tipos gerados em `dataModel.d.ts` e `api.d.ts`, `manifest.json`)
@@ -552,12 +559,12 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
 - **Critérios de pronto:** testes em workerd com R2 real (upload/download chunked + range seek + compartilhamento O(1) sem re-upload + GC após delete), inbound de email zero-access, `auditTriggers` redatando `_e2ee`, e teste do Dashboard no Chromium.
 
 #### PR 9 — Key Transparency (Merkle Log + Witness)
-- **Objetivo:** Implementar Merkle Log verificável append-only com provas de inclusão/consistência (STH) verificadas no cliente e interface plugável de witness externo.
+- **Objetivo:** Implementar Merkle Log verificável append-only com provas de inclusão/consistência (STH) e comparação obrigatória contra witness independente antes de confiar em chaves públicas ou cabeças de sigchain novas/alteradas (§10).
 - **Arquivos principais:**
   - `packages/e2ee/src/kt/merkle.ts` (árvore Merkle RFC 6962, inclusão + consistência)
   - `packages/e2ee/src/kt/log.ts` (tabelas no `e2eeComponent`, geração de STHs em lotes)
-  - `packages/e2ee/src/kt/witness.ts` (interface `KeyTransparencyWitness` + implementação HTTP + gossip via `ephemeral`)
-- **Critérios de pronto:** testes adversariais simulando servidor tentando *split-view* e reescrita de histórico — ambos detectados e rejeitados pelo cliente.
+  - `packages/e2ee/src/kt/witness.ts` (interface `KeyTransparencyWitness`, cliente HTTP de comparação obrigatória, estados `KtSplitViewDetected` e `unverified-offline`, gossip via `ephemeral`)
+- **Critérios de pronto:** testes adversariais com witness independente simulado comprovando: (a) detecção e rejeição de *split-view* (`KtSplitViewDetected`), (b) rejeição de reescrita de histórico/rollback, e (c) comportamento fail-closed em `verificationMode: "strict"` (e degradação controlada sem aceitar troca de chave raiz em `tofu-alert`) quando o witness está indisponível.
 
 #### PR 10 — App Exemplo E2E (`examples/e2ee`), Benchmarks Locais, CI e Docs Finais
 - **Objetivo:** Provar todo o sistema ponta a ponta num app real (org cifrada com emails + arquivos + busca mista + toggle on/off + compartilhamento + pareamento), medir o custo real do E2EE contra a baseline local da v0.10 (§12) e finalizar documentação e empacotamento.
@@ -636,7 +643,7 @@ Todas as medições de performance do E2EE são **100% locais** (sem necessidade
 Para sabermos exatamente o custo da criptografia (sem achismo) e garantir regressão zero quando desligada:
 
 1. **Gate de regressão zero (rodar após PR 2 e PR 5, com E2EE desligado):**
-   - Re-rodar `scripts/bench-hot-path.ts`, `packages/client/bench/bundle-size.ts`, `packages/offline/bench/cold.ts` e `BACKENDS=ember docs/spikes/local-bench/bench.ts`.
+   - Re-rodar `node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings scripts/bench-hot-path.ts`, `bun packages/client/bench/bundle-size.ts`, `bun --conditions=@freecorps/ember-source packages/offline/bench/cold.ts` e `BACKENDS=ember bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/bench.ts`.
    - **Meta:** hot path do motor e vazão ponta a ponta dentro do ruído (±3%); bundle do `EmberClient` sem o plugin E2EE aumenta **< 1 KiB gzip** (apenas o gancho genérico `plugins`).
 2. **Micro-benchmark criptográfico (`packages/e2ee/bench/crypto.ts`, Node/V8 + Bun):**
    - `AES-256-GCM` seal/open (envelope completo com AAD + DEK wrap): payloads de **256 B**, **4 KiB**, **64 KiB** e chunk de **1 MiB** (throughput MB/s).
