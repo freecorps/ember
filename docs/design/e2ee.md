@@ -389,7 +389,7 @@ Consulta de busca do usuário: query("fatura outubro", { filter: { mailboxId } }
 - **Ponto de extensão genérico no `EmberClient` (`packages/client`):**
   - `plugins?: ClientPlugin[]` com hooks agnósticos a crypto:
     - `beforeMutation(fn, args, ctx)` → retorna `{ wireArgs, optimisticArgs }` (permite rodar updates otimistas em **plaintext** na UI enquanto despacha e enfileira offline o `wireArgs` **cifrado**!).
-    - `afterResult(fn, value, ctx)` → decifra e reidrata `_e2ee` em snapshots, patches (`rowdiff`/`vdiff`), `paginate()` e `httpFirst` (com memoização por `(docId, _e2ee.iv)` para nunca re-decifrar linhas inalteradas num patch!).
+    - `afterResult(fn, value, ctx)` → decifra e reidrata `_e2ee` em snapshots, patches (`rowdiff`/`vdiff`), `paginate()` e `httpFirst`. Para evitar re-decifrar linhas inalteradas num patch sem jamais burlar autenticação, a chave do cache de decifragem é o **digest SHA-256 do envelope autenticado completo e de todos os campos vinculados na AAD** (`shard`, `table`, `docId`, `scope`, `epoch`, `wkm`, `wk`, `iv`, `ct`, `sorted(files)`); qualquer alteração em `ct`, `wk`, `_e2ee.files` ou na AAD gera *cache miss* e obriga nova verificação GCM (que falha em caso de adulteração).
     - `wrapFileUpload` / `wrapFileDownload` → streaming AEAD em chunks sobre `client.files`.
 - **Coordenação `multiTab` (`packages/client/src/multitab.ts`):**
   - **Nunca** grava chaves em `localStorage` nem `IndexedDB` em claro.
@@ -434,13 +434,17 @@ Para fechar o ataque de **split-view** (servidor malicioso mostrando uma `user_s
    - Ao ler uma chave pública ou verificar uma sigchain, o cliente valida a **prova de inclusão** (*audit path*) na árvore e a **prova de consistência** entre o último STH visto e o novo STH (detecta qualquer tentativa de reescrever histórico).
 3. **Verificação Obrigatória contra Witness Independente (`KeyTransparencyWitness`):**
    - Um servidor malicioso sozinho ainda poderia assinar duas cadeias de STHs coerentes para usuários diferentes (*split-view*), pois as provas de inclusão e consistência passariam contra o último STH de cada cliente isoladamente. Por isso, **a detecção de split-view exige um witness independente** (ex.: um Worker em outra conta/infra, log público ou quórum de witnesses) + gossip complementar via canal `ephemeral`:
-     - **Comparação obrigatória:** sempre que Key Transparency estiver ativo na org (obrigatório em `verificationMode: "strict"`, e sempre que um witness estiver configurado), o cliente **compara obrigatoriamente cada STH aceito contra o witness independente** (verificando consistência entre o STH do servidor e o STH do witness) **antes** de confiar em uma chave pública ou cabeça de sigchain nova/alterada.
-     - **Sem witness configurado:** documentado explicitamente como proteção apenas contra **rollback/equivocação por cliente** (consistência contra o último STH fixado localmente), **não** contra split-view de primeiro contato.
-   - **Comportamento de falha explícito:**
-     - **Conflito (STH do witness diverge ou prova de consistência falha):** **fail-closed imediato** em todos os modos — bloqueia confiança/cifragem para a chave ou cabeça de sigchain contestada, lança `KtSplitViewDetected` e exibe alerta de segurança explícito ao usuário.
-     - **Witness indisponível (rede/timeout):**
-       - Em `verificationMode: "strict"`: **fail-closed** — recusa confiar em novas chaves públicas ou alterações de sigchain até o witness confirmar (chaves já fixadas e verificadas anteriormente continuam válidas apenas para leitura dos escopos já confiados).
-       - Em `verificationMode: "tofu-alert"`: degradação controlada com aviso visível na UI (`ktStatus: "unverified-offline"`) apenas para cadeias já fixadas sem mudança de chave raiz; **nunca** aceita silenciosamente uma nova `Master Identity Key` sem confirmação do witness, e revalida automaticamente assim que o witness voltar.
+     - **Protocolo de avanço atômico do Witness:**
+       - O witness armazena e devolve sempre o **maior STH aceito** (`highestSth`, nunca um prefixo antigo).
+       - Ao receber um novo STH, o witness verifica a assinatura do log e a **prova de consistência** contra o seu `highestSth` armazenado e **avança `highestSth` atomicamente** (em uma única transação/CAS) somente quando consistente (`treeSize > highestSth.treeSize`).
+       - O witness **rejeita** qualquer STH conflitante com o `highestSth` armazenado — incluindo um segundo STH diferente para o **mesmo `treeSize`** (equivocação) ou com prova de consistência inválida.
+     - **Comparação obrigatória:** em `verificationMode: "strict"` (onde um witness independente é **obrigatório na configuração da política** — tentar habilitar `strict` sem witness é recusado com `KtWitnessRequired`) e em qualquer org `tofu-alert` que tenha um witness configurado, o cliente **compara obrigatoriamente cada STH aceito contra o `highestSth` do witness** **antes** de confiar em uma chave pública ou cabeça de sigchain nova/alterada. Se o witness responder com um head obsoleto (*stale*, menor que o STH sendo verificado ou recusando avanço), o cliente trata como **falha de comparação** e aplica o comportamento fail-closed de `verificationMode: "strict"` abaixo.
+     - **Sem witness configurado (permitido apenas em `verificationMode: "tofu-alert"`):** documentado explicitamente como proteção apenas contra **rollback/equivocação por cliente** (consistência contra o último STH fixado localmente), **não** contra split-view de primeiro contato; nesse modo sem witness, qualquer nova `Master Identity Key` (ou troca de chave raiz) **nunca** é aceita silenciosamente e exige **confirmação manual explícita do usuário** (alerta visível / verificação de fingerprint ou SAS).
+   - **Comportamento de falha explícito (quando um witness está configurado):**
+     - **Conflito (witness rejeita o STH, `highestSth` diverge ou prova de consistência falha):** **fail-closed imediato** em todos os modos — bloqueia confiança/cifragem para a chave ou cabeça de sigchain contestada, lança `KtSplitViewDetected` e exibe alerta de segurança explícito ao usuário.
+     - **Witness indisponível (rede/timeout) ou resposta *stale*:**
+       - Em `verificationMode: "strict"` (e em qualquer resposta *stale*): **fail-closed** — recusa confiar em novas chaves públicas ou alterações de sigchain até o witness confirmar o novo STH (chaves já fixadas e verificadas anteriormente continuam válidas apenas para leitura dos escopos já confiados).
+       - Em `verificationMode: "tofu-alert"` (apenas quando indisponível por rede/timeout, nunca em conflito): degradação controlada com aviso visível na UI (`ktStatus: "unverified-offline"`) apenas para cadeias já fixadas sem mudança de chave raiz; **nunca** aceita silenciosamente uma nova `Master Identity Key` sem confirmação do witness (ou verificação manual explícita), e revalida automaticamente assim que o witness voltar.
 
 ---
 
@@ -498,7 +502,7 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
   - `packages/server/src/engine.ts` (validação de `_e2ee`, proibição de mistura plaintext + `_e2ee`, suporte a `ctx.db.insert(table, doc, { id })` com ULID pré-gerado validado por prefixo + unicidade para vincular `docId` na AAD desde o `insert`, comportamento de `patch`/`replace`)
   - `packages/server/src/files.ts` (`collectFiles` e `shapeHasFiles` cobrindo `_e2ee.files`)
   - `packages/server/src/search.ts`, `external.ts`, `aggregate.ts` (guard `WHEN new."_e2ee" IS NULL` no FTS5; skip em índices externos/agregados e índice esparso no `optional`)
-  - `packages/server/src/functions.ts`, `packages/cli/src/codegen/` (opção `e2ee` em `mutation()`, tipos gerados em `dataModel.d.ts` e `api.d.ts`, `manifest.json`)
+  - `packages/server/src/functions.ts`, `packages/cli/src/codegen/` (`DatabaseWriter.insert(table, doc, { id })`, opção `e2ee` em `mutation()`, tipos gerados em `dataModel.d.ts` e `api.d.ts`, `manifest.json`)
 - **Critérios de pronto:** apps sem `.e2ee()` mantêm **exatamente o mesmo hash de schema e DDL**; testes no `packages/server` e `packages/cli` provando `required`, `optional`, recusa de mistura plaintext+`_e2ee`, refcount R2 em docs cifrados, e FTS5 pulando docs cifrados.
 
 #### PR 3 — `e2eeComponent`, Sigchains, Anti-Downgrade e Grants Híbridos
@@ -521,13 +525,13 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
 - **Critérios de pronto:** round-trip completo de setup → recovery key → passphrase → Passkey PRF (mock WebAuthn) → pareamento entre 2 clientes via canal efêmero → backup cifrado e restauração com verificação de integridade.
 
 #### PR 5 — Middleware de Cliente (`EmberClient`), React, React Query e `multiTab`
-- **Objetivo:** DX transparente no cliente: UI lê/escreve plaintext mesmo com E2EE ligado, updates otimistas funcionam em plaintext, `rowdiff`/`vdiff`/`paginate` decifram com cache por `(docId, iv)`, e `multiTab` compartilha unlock em RAM sem gravar chaves em `localStorage`.
+- **Objetivo:** DX transparente no cliente: UI lê/escreve plaintext mesmo com E2EE ligado, updates otimistas funcionam em plaintext, `rowdiff`/`vdiff`/`paginate` decifram com cache indexado pelo digest SHA-256 do envelope autenticado completo (`ct`, `iv`, `wk`, `files` e todos os campos da AAD, garantindo que nenhum *cache hit* burle verificação GCM), e `multiTab` compartilha unlock em RAM sem gravar chaves em `localStorage`.
 - **Arquivos principais:**
   - `packages/client/src/client.ts` (hook genérico `plugins: ClientPlugin[]` — zero import de crypto no `client`!)
-  - `packages/e2ee/src/client-plugin.ts` (codec de mutations/queries/patches, cache de decifragem, enforcement de política anti-downgrade, `e2eeMeta(doc)`, zeroing no `signOut`/`authExpired`)
+  - `packages/e2ee/src/client-plugin.ts` (codec de mutations/queries/patches, cache de decifragem vinculado ao envelope autenticado completo, enforcement de política anti-downgrade, `e2eeMeta(doc)`, zeroing no `signOut`/`authExpired`)
   - `packages/e2ee/src/react.ts` (`E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, integração com `@freecorps/ember-react-query`)
   - `packages/e2ee/src/multitab.ts` (protocolo de unlock/lock sincronizado em RAM via `BroadcastChannel`)
-- **Critérios de pronto:** testes em Node, workerd e Chromium (`test/browser`) cobrindo toggle on/off sem reload de código, update otimista em plaintext, `paginate()`, `rowdiff`, `multiTab` lock/signOut limpando todas as abas.
+- **Critérios de pronto:** testes em Node, workerd e Chromium (`test/browser`) cobrindo toggle on/off sem reload de código, update otimista em plaintext, `paginate()`, `rowdiff`, teste adversarial provando que alterar `ct` ou `_e2ee.files` mantendo o mesmo `(docId, iv)` nunca retorna plaintext em cache e falha a verificação GCM, e `multiTab` lock/signOut limpando todas as abas.
 
 #### PR 6 — Offline, Pesquisa Completa (Cifrada + Mista) e Blind Indexes
 - **Objetivo:** Garantir busca completa em tabelas 100% plaintext, 100% cifradas e **mistas**, com zero plaintext no disco da Web por padrão.
@@ -564,7 +568,7 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
   - `packages/e2ee/src/kt/merkle.ts` (árvore Merkle RFC 6962, inclusão + consistência)
   - `packages/e2ee/src/kt/log.ts` (tabelas no `e2eeComponent`, geração de STHs em lotes)
   - `packages/e2ee/src/kt/witness.ts` (interface `KeyTransparencyWitness`, cliente HTTP de comparação obrigatória, estados `KtSplitViewDetected` e `unverified-offline`, gossip via `ephemeral`)
-- **Critérios de pronto:** testes adversariais com witness independente simulado comprovando: (a) detecção e rejeição de *split-view* (`KtSplitViewDetected`), (b) rejeição de reescrita de histórico/rollback, e (c) comportamento fail-closed em `verificationMode: "strict"` (e degradação controlada sem aceitar troca de chave raiz em `tofu-alert`) quando o witness está indisponível.
+- **Critérios de pronto:** testes adversariais com witness independente simulado comprovando: (a) avanço atômico de `highestSth` pelo witness somente com prova de consistência válida e rejeição de STH conflitante — inclusive um segundo STH distinto no mesmo `treeSize`, (b) detecção e rejeição de *split-view* (`KtSplitViewDetected`), (c) tratamento de resposta *stale* do witness como comparação falhada (fail-closed em `strict`), (d) recusa de habilitar `verificationMode: "strict"` sem witness configurado (`KtWitnessRequired`), (e) rejeição de reescrita de histórico/rollback, e (f) comportamento fail-closed em `strict` vs degradação controlada sem aceitar troca silenciosa de chave raiz em `tofu-alert` quando o witness está indisponível.
 
 #### PR 10 — App Exemplo E2E (`examples/e2ee`), Benchmarks Locais, CI e Docs Finais
 - **Objetivo:** Provar todo o sistema ponta a ponta num app real (org cifrada com emails + arquivos + busca mista + toggle on/off + compartilhamento + pareamento), medir o custo real do E2EE contra a baseline local da v0.10 (§12) e finalizar documentação e empacotamento.
@@ -654,7 +658,7 @@ Para sabermos exatamente o custo da criptografia (sem achismo) e garantir regres
 3. **Benchmark local ponta a ponta (`docs/spikes/local-bench/e2ee.ts`, Miniflare/workerd + DO SQLite + `EmberClient`):**
    Comparar na mesma rodada **3 modos** lado a lado: `plaintext` (baseline) × `e2ee (classic)` × `e2ee (pq-hybrid)`:
    - **Escritas (`put` 1×1 e `spread` 8×50):** vazão (ops/s), p50/p95/p99, CPU cliente vs CPU servidor, bytes no wire e **`rowsWritten` no DO** (provando **0 linhas extras** com DEK embutida vs plaintext).
-   - **Leituras (`ws recent(10)`, `ws page(20)`, `first result`):** custo de decifragem na 1ª carga e no `patch`/`rowdiff` com cache por `(docId, iv)`.
+   - **Leituras (`ws recent(10)`, `ws page(20)`, `first result`):** custo de decifragem na 1ª carga e no `patch`/`rowdiff` com cache indexado pelo digest SHA-256 do envelope autenticado completo.
    - **Fan-out (100 e 1.000 inscritos):** p50/p99 de entrega + decifragem no cliente + bytes/update.
    - **Compartilhamento O(1):** tempo e `rowsWritten` para criar 1 grant em documento/arquivo de 50 MiB (vs zero re-upload).
    - **Arquivos R2 chunked:** upload/download streaming AEAD de **10 MiB** e **50 MiB** (throughput MB/s e pico de memória) + range seek de 1 chunk.
