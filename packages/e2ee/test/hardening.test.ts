@@ -497,6 +497,65 @@ describe("HPKE context: nonce safety", () => {
     await rejectsWith(context.seal(msgs[2]!), "E2eeCryptoFailed", { stage: "hpke" });
   });
 
+  it("roles are fixed: a sender context cannot open, a recipient context cannot seal (no nonce reuse)", async () => {
+    for (const suite of [HPKE_CLASSIC, HPKE_PQ_HYBRID]) {
+      const kp = generateHpkeKeyPair(suite);
+      const { enc, context: s } = setupBaseS(suite, kp.publicKey, { info });
+      const r = setupBaseR(suite, enc, kp.secretKey, { info });
+      expect([s.role, r.role]).toEqual(["S", "R"]);
+      const c0 = await s.seal(msgs[0]!);
+      await rejectsWith(r.seal(msgs[1]!), "E2eeInvalidInput", { what: "context", reason: "mismatch" });
+      await rejectsWith(s.open(c0), "E2eeInvalidInput", { what: "context", reason: "mismatch" });
+      // Neither refusal used a nonce: the next seal and open are still seq 0 / seq 1 in step.
+      expect(await r.open(c0)).toEqual(msgs[0]);
+      expect(await r.open(await s.seal(msgs[1]!))).toEqual(msgs[1]);
+      // export / destroy for both.
+      expect(s.export(utf8("e"), 32)).toEqual(r.export(utf8("e"), 32));
+      s.destroy();
+      r.destroy();
+    }
+  });
+
+  it("a queued seal skipped by destroy() still clears its plaintext copy", async () => {
+    const kp = generateHpkeKeyPair(HPKE_CLASSIC);
+    const flaky: CryptoProvider = {
+      name: "flaky",
+      aesGcmEncrypt: () => {
+        throw new Error("hardware fault");
+      },
+      aesGcmDecrypt: (k, iv, ct, aad) => cryptoEntry.webCryptoProvider.aesGcmDecrypt(k, iv, ct, aad),
+    };
+    const { context } = setupBaseS(HPKE_CLASSIC, kp.publicKey, { info, provider: flaky });
+    const secret = utf8("queued secret plaintext 0123456789");
+    const cleared: string[] = [];
+    const fill = Uint8Array.prototype.fill;
+    const spy = vi.spyOn(Uint8Array.prototype, "fill").mockImplementation(function (this: Uint8Array, ...args: Parameters<Uint8Array["fill"]>) {
+      if (args[0] === 0 && this.length === secret.length) cleared.push(Array.from(this).join());
+      return fill.apply(this, args);
+    });
+    try {
+      const first = context.seal(msgs[0]!);
+      const queued = context.seal(secret);
+      await rejectsWith(first, "E2eeCryptoFailed", { stage: "aead" });
+      await rejectsWith(queued, "E2eeCryptoFailed", { stage: "hpke" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(cleared).toContain(Array.from(secret).join());
+    // The caller's own buffer is theirs: untouched.
+    expect(secret).toEqual(utf8("queued secret plaintext 0123456789"));
+  });
+
+  it("X-Wing DeriveKeyPair returns the detached seed as the secret key, and publicKeyOf leaves it intact", () => {
+    const ikm = Uint8Array.from({ length: 32 }, (_, i) => i);
+    const kp = cryptoEntry.XWING_KEM.deriveKeyPair(ikm);
+    expect(kp.secretKey).toEqual(shake256(ikm, 32));
+    const before = new Uint8Array(kp.secretKey);
+    expect(cryptoEntry.XWING_KEM.publicKeyOf(kp.secretKey)).toEqual(kp.publicKey);
+    expect(kp.secretKey).toEqual(before);
+    expect(ikm).toEqual(Uint8Array.from({ length: 32 }, (_, i) => i));
+  });
+
   async function hpkeOpenSeq(sk: Uint8Array, enc: Uint8Array, cts: Uint8Array[]): Promise<Uint8Array[]> {
     const r = setupBaseR(HPKE_CLASSIC, enc, sk, { info });
     const out: Uint8Array[] = [];

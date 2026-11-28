@@ -16,7 +16,7 @@ import { aesGcmDecrypt, aesGcmEncrypt, GCM_IV_LENGTH } from "./aes.ts";
 import { concat, copy, i2osp, isAllZero, utf8, zeroize, type Bytes } from "./bytes.ts";
 import { hkdfExpand, hkdfExtract, SHA256_LENGTH, shake256 } from "./hkdf.ts";
 import { randomBytes, type CryptoProvider } from "./provider.ts";
-import { XWING, xwingDecapsulate, xwingEncapsulate, xwingKeygen } from "./pq.ts";
+import { XWING, xwingDecapsulate, xwingEncapsulate, xwingKeygen, xwingPublicKey } from "./pq.ts";
 
 export interface HpkeKem {
   readonly id: number;
@@ -156,15 +156,16 @@ export const XWING_KEM: HpkeKem = Object.freeze({
     if (ikm.length < XWING.secretKey) throw invalidInput("seed", "length", { expected: XWING.secretKey, got: ikm.length });
     const seed = shake256(ikm, XWING.secretKey);
     try {
-      const kp = xwingKeygen(seed);
-      // The secret key is the seed itself: hand out a copy, then clear ours.
-      return { publicKey: kp.publicKey, secretKey: copy(kp.secretKey) };
+      // The secret key is the seed's bytes, but noble detaches it (its own copy, not `seed`): it is returned as is,
+      // and clearing `seed` below does not touch it.
+      return xwingKeygen(seed);
     } finally {
       zeroize(seed);
     }
   },
   publicKeyOf(secretKey: Uint8Array) {
-    return xwingKeygen(secretKey).publicKey;
+    // noble's getPublicKey wipes the copy of the secret key its key expansion makes.
+    return xwingPublicKey(secretKey);
   },
   encap(pkR: Uint8Array, randomness: Uint8Array) {
     const r = xwingEncapsulate(pkR, randomness);
@@ -184,6 +185,11 @@ export const HPKE_PQ_HYBRID: HpkeSuite = Object.freeze({ kem: XWING_KEM, kdfId: 
 /**
  * An HPKE encryption context (RFC 9180 §5.2). Call `destroy()` when done to clear its keys.
  *
+ * Roles (RFC 9180 §5.2): a context from `setupBaseS` is the sender's (`role: "S"`) and only seals; one from
+ * `setupBaseR` is the recipient's (`role: "R"`) and only opens. The two share key and base nonce, so a recipient that
+ * sealed would reuse the sender's (key, nonce) pairs: `open` on "S" and `seal` on "R" throw `E2eeInvalidInput`
+ * (`context`, `mismatch`) before using any nonce. `export()` and `destroy()` work for both.
+ *
  * Nonce safety: `seal` and `open` on one context run one at a time (a per-context queue), so no interleaving of
  * `await`s can read the same sequence number twice. The sequence number advances only after an operation succeeds.
  * A `seal` that fails inside the AEAD (after its nonce reached the provider) destroys the context: its nonce is
@@ -191,8 +197,11 @@ export const HPKE_PQ_HYBRID: HpkeSuite = Object.freeze({ kem: XWING_KEM, kdfId: 
  * it was (RFC 9180 §5.2), so the next authentic ciphertext still opens. `destroy()` makes every queued and later
  * call fail with `E2eeCryptoFailed` (stage `hpke`).
  */
+export type HpkeRole = "S" | "R";
+
 export class HpkeContext {
   #seq = 0;
+  readonly #role: HpkeRole;
   readonly #key: Bytes;
   readonly #baseNonce: Bytes;
   readonly #exporterSecret: Bytes;
@@ -204,13 +213,20 @@ export class HpkeContext {
   #tail: Promise<unknown> = Promise.resolve();
 
   /** @internal */
-  constructor(suite: HpkeSuite, suiteId: Bytes, key: Bytes, baseNonce: Bytes, exporterSecret: Bytes, provider: CryptoProvider | undefined) {
+  constructor(role: HpkeRole, suite: HpkeSuite, suiteId: Bytes, key: Bytes, baseNonce: Bytes, exporterSecret: Bytes, provider: CryptoProvider | undefined) {
+    if (role !== "S" && role !== "R") throw invalidInput("context", "format");
+    this.#role = role;
     this.#suite = suite;
     this.#suiteId = suiteId;
     this.#key = key;
     this.#baseNonce = baseNonce;
     this.#exporterSecret = exporterSecret;
     this.#provider = provider;
+  }
+
+  /** `"S"` (sender: seals) or `"R"` (recipient: opens). */
+  get role(): HpkeRole {
+    return this.#role;
   }
 
   /** The current nonce: base_nonce XOR I2OSP(seq, Nn); fails before the sequence number could wrap. */
@@ -237,30 +253,37 @@ export class HpkeContext {
   }
 
   async seal(plaintext: Uint8Array, aad: Uint8Array = EMPTY): Promise<Bytes> {
-    // Input errors are refused before the queue: they use no nonce and leave the context usable.
+    // Role and input errors are refused before the queue: they use no nonce and leave the context usable.
+    if (this.#role !== "S") throw invalidInput("context", "mismatch");
     assertAnyBytes(plaintext, "message");
     assertAnyBytes(aad, "aad");
     const pt = copy(plaintext);
     const ad = copy(aad);
-    return this.#enqueue(async () => {
-      const nonce = this.#nonce();
-      const key = copy(this.#key);
-      try {
-        const ct = await aesGcmEncrypt(key, nonce, pt, ad, this.#aeadOptions());
-        this.#seq++;
-        return ct;
-      } catch (e) {
-        // The nonce may have been used: never again. The context is done. (`aesGcmEncrypt` already replaced any
-        // foreign error with one of ours.)
-        this.destroy();
-        throw e;
-      } finally {
-        zeroize(key, pt);
-      }
-    });
+    try {
+      return await this.#enqueue(async () => {
+        const nonce = this.#nonce();
+        const key = copy(this.#key);
+        try {
+          const ct = await aesGcmEncrypt(key, nonce, pt, ad, this.#aeadOptions());
+          this.#seq++;
+          return ct;
+        } catch (e) {
+          // The nonce may have been used: never again. The context is done. (`aesGcmEncrypt` already replaced any
+          // foreign error with one of ours.)
+          this.destroy();
+          throw e;
+        } finally {
+          zeroize(key);
+        }
+      });
+    } finally {
+      // Here, not in the callback: a seal skipped because the context was destroyed meanwhile never runs it.
+      zeroize(pt);
+    }
   }
 
   async open(ciphertext: Uint8Array, aad: Uint8Array = EMPTY): Promise<Bytes> {
+    if (this.#role !== "R") throw invalidInput("context", "mismatch");
     assertAnyBytes(ciphertext, "ciphertext");
     assertAnyBytes(aad, "aad");
     const ct = copy(ciphertext);
@@ -316,11 +339,11 @@ export function keySchedule(suite: HpkeSuite, sharedSecret: Uint8Array, info: Ui
   };
 }
 
-function contextOf(suite: HpkeSuite, sharedSecret: Bytes, info: Uint8Array, provider: CryptoProvider | undefined): HpkeContext {
+function contextOf(role: HpkeRole, suite: HpkeSuite, sharedSecret: Bytes, info: Uint8Array, provider: CryptoProvider | undefined): HpkeContext {
   try {
     const ks = keySchedule(suite, sharedSecret, info);
     zeroize(ks.secret);
-    return new HpkeContext(suite, suiteIdOf(suite), ks.key, ks.baseNonce, ks.exporterSecret, provider);
+    return new HpkeContext(role, suite, suiteIdOf(suite), ks.key, ks.baseNonce, ks.exporterSecret, provider);
   } finally {
     zeroize(sharedSecret);
   }
@@ -339,7 +362,7 @@ export function setupBaseS(suite: HpkeSuite, publicKey: Uint8Array, options: Hpk
   assertBytes(randomness, suite.kem.nEncapRandom, "randomness");
   try {
     const { sharedSecret, enc } = suite.kem.encap(publicKey, randomness);
-    return { enc, context: contextOf(suite, sharedSecret, options.info ?? EMPTY, options.provider) };
+    return { enc, context: contextOf("S", suite, sharedSecret, options.info ?? EMPTY, options.provider) };
   } finally {
     if (!options.randomness) zeroize(randomness);
   }
@@ -350,7 +373,7 @@ export function setupBaseR(suite: HpkeSuite, enc: Uint8Array, secretKey: Uint8Ar
   assertBytes(enc, suite.kem.nEnc, "enc");
   assertBytes(secretKey, suite.kem.nSk, "secretKey");
   const sharedSecret = guard(() => suite.kem.decap(enc, secretKey), () => decryptFailed({ stage: "kem" }));
-  return contextOf(suite, sharedSecret, options.info ?? EMPTY, options.provider);
+  return contextOf("R", suite, sharedSecret, options.info ?? EMPTY, options.provider);
 }
 
 /** Single-shot HPKE seal: `{ enc, ct }` with `ct = ciphertext || tag`. */
