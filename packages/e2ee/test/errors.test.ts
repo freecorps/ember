@@ -216,7 +216,11 @@ describe("error shape", () => {
     const e = e2eeErrors.E2eeDecryptFailed({ stage: "payload", scope: "s", epoch: 1 });
     expect(e.message).toBe("e2ee: decryption failed");
     expect(errorInfo(e)).toEqual({ code: "E2eeDecryptFailed", message: "e2ee: decryption failed", kind: "app", data: { stage: "payload", scope: "s", epoch: 1 } });
-    expect(isE2eeError(e)).toBe(true);
+    // Built by the caller through the public factory (with data the caller chose, and its own stack): the code
+    // matches, but it is not one this package vouches for.
+    expect(e2eeErrors.E2eeDecryptFailed.is(e)).toBe(true);
+    expect(isE2eeError(e)).toBe(false);
+    expect(isE2eeError(JSON.parse(JSON.stringify(errorInfo(e))))).toBe(true);
     expect(isE2eeError(new Error("E2eeDecryptFailed"))).toBe(false);
   });
 });

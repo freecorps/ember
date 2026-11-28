@@ -14,7 +14,7 @@
  */
 import { defineErrors, type AppError } from "@freecorps/ember-server";
 import { v } from "@freecorps/ember-values";
-import { E2EE_WKMS } from "./envelope.ts";
+import { E2EE_WKMS, type E2eeWkm } from "./envelope.ts";
 
 /** Which input was refused. A fixed label, never the value. */
 export const E2EE_INPUT_LABELS = [
@@ -71,8 +71,10 @@ export const E2EE_SIGNATURE_SUITES = ["classic", "pq-hybrid"] as const;
 const MAX_META_LENGTH = 512;
 
 const label = v.string();
-/** `scope` / `table` as echoed in `data`: the same bound `fail` enforces at runtime. */
+/** `scope` / `table` as echoed in `data`: the same bound, in code points, that `fail` enforces at runtime. */
 const meta = v.string().max(MAX_META_LENGTH);
+/** `wkm` as echoed in `data`: one of the three modes, as `fail` enforces at runtime. */
+const wkmValue = v.union(v.literal("scope-aes-gcm"), v.literal("hpke-x25519"), v.literal("hpke-x25519-mlkem768"));
 const sizes = v.optional(v.object({ expected: v.optional(v.number()), got: v.optional(v.number()) }));
 
 export const e2eeErrors = defineErrors({
@@ -101,7 +103,7 @@ export const e2eeErrors = defineErrors({
       scope: v.optional(meta),
       epoch: v.optional(v.number()),
       table: v.optional(meta),
-      wkm: v.optional(v.string()),
+      wkm: v.optional(wkmValue),
     }),
     message: "e2ee: decryption failed",
   },
@@ -112,7 +114,7 @@ export const e2eeErrors = defineErrors({
   },
   /** No key was given (or resolved) for the envelope's `(scope, epoch, wkm)`, or the key resolver failed. */
   E2eeKeyMissing: {
-    data: v.object({ scope: meta, epoch: v.number(), wkm: v.string() }),
+    data: v.object({ scope: meta, epoch: v.number(), wkm: wkmValue }),
     message: "e2ee: no key for this scope and epoch",
   },
   /** A signature did not verify (`assertSignature`). For the hybrid suite: at least one of the two did not. */
@@ -138,24 +140,37 @@ export const E2EE_ERROR_CODES = Object.keys(e2eeErrors) as readonly E2eeErrorCod
 
 /**
  * Whether `e` is one of this package's errors: one it built, or one received over the wire that holds nothing but
- * what this package would have put there (its code, its fixed message, `data` within the closed labels). An
- * `AppError` minted elsewhere with one of these codes but anything else in `message` or `data` (a provider, a
- * resolver or a library quoting a secret) is not.
+ * what this package would have put there: own keys within `name` / `kind` / `code` / `message` / `data` (no `cause`,
+ * no `stack`, nothing else), its code, its fixed message, and `data` with every required field and only the closed
+ * labels. An `AppError` minted elsewhere with one of these codes but anything else in `message` or `data` (a
+ * provider, a resolver or a library quoting a secret) is not.
+ *
+ * A foreign `Error` instance is never recognised: its `stack` was built outside this package, and no check can prove
+ * it holds no secret. That includes one built by the public factories (`e2eeErrors.E2eeKeyMissing(data)`, with data
+ * the caller chose) and a client's rehydrated error (an `EmberError` with its own `stack`). To branch on the code
+ * alone, use `e2eeErrors.E2eeKeyMissing.is(e)`, which says nothing about what `e` carries.
  */
 export function isE2eeError(e: unknown): e is AppError<E2eeErrorCode, unknown> {
   if (typeof e !== "object" || e === null) return false;
   if (isOwnError(e)) return true;
   try {
-    const x = e as { code?: unknown; kind?: unknown; message?: unknown; data?: unknown };
+    if ("cause" in e) return false;
+    for (const k of Reflect.ownKeys(e)) if (typeof k !== "string" || !WIRE_KEYS.has(k)) return false;
+    const x = e as { name?: unknown; code?: unknown; kind?: unknown; message?: unknown; data?: unknown };
+    if (x.name !== undefined && !(WIRE_NAMES as readonly unknown[]).includes(x.name)) return false;
     const code = x.code;
     if (typeof code !== "string" || !(E2EE_ERROR_CODES as readonly string[]).includes(code) || x.kind !== "app") return false;
     const c = code as E2eeErrorCode;
     return x.message === (e2eeErrors[c] as unknown as { message?: string }).message && dataIsAllowed(c, x.data);
   } catch {
-    // A getter that throws: not ours.
+    // A getter or proxy trap that throws: not ours.
     return false;
   }
 }
+
+/** The only own keys a foreign (wire) error may have, and the names it may carry. */
+const WIRE_KEYS: ReadonlySet<string> = new Set(["name", "kind", "code", "message", "data"]);
+const WIRE_NAMES = ["Error", "AppError", "EmberError"] as const;
 
 // ------------------------------------------------------------------------------------------------ internal
 
@@ -175,16 +190,47 @@ const RULES: { readonly [K in E2eeErrorCode]: Readonly<Record<string, FieldRule>
   E2eeCryptoUnavailable: { what: E2EE_UNAVAILABLE_WHAT },
   E2eeCryptoFailed: { stage: E2EE_CRYPTO_STAGES },
 };
+/** The fields `data` must have (the non-optional fields of each error's validator). */
+const REQUIRED: { readonly [K in E2eeErrorCode]: readonly string[] } = {
+  E2eeInvalidInput: ["what", "reason"],
+  E2eeInvalidAad: ["component", "reason"],
+  E2eeInvalidEnvelope: ["reason"],
+  E2eeDecryptFailed: ["stage"],
+  E2eeUnsupported: ["what"],
+  E2eeKeyMissing: ["scope", "epoch", "wkm"],
+  E2eeSignatureInvalid: ["suite"],
+  E2eeCryptoUnavailable: ["what"],
+  E2eeCryptoFailed: ["stage"],
+};
 const isSize = (n: unknown): boolean => n === undefined || (typeof n === "number" && Number.isSafeInteger(n) && n >= 0);
+
+/** Code points of `s` (what the `v.string().max()` validator counts), stopping past `max`. */
+function codePointsWithin(s: string, max: number): boolean {
+  if (s.length <= max) return true;
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const d = s.charCodeAt(i + 1);
+      if (d >= 0xdc00 && d <= 0xdfff) i++;
+    }
+    if (++n > max) return false;
+  }
+  return true;
+}
 
 function dataIsAllowed(code: E2eeErrorCode, data: unknown): boolean {
   const rules = RULES[code];
   if (typeof data !== "object" || data === null) return false;
+  const proto: unknown = Object.getPrototypeOf(data);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const present = new Set<string>();
   for (const [k, value] of Object.entries(data)) {
     const rule = rules[k];
     if (rule === undefined) return false;
+    if (value !== undefined) present.add(k);
     if (rule === "meta-string") {
-      if (typeof value !== "string" || value.length > MAX_META_LENGTH) return false;
+      if (typeof value !== "string" || !codePointsWithin(value, MAX_META_LENGTH)) return false;
     } else if (rule === "meta-number") {
       if (typeof value !== "number" || !Number.isSafeInteger(value)) return false;
     } else if (rule === "sizes") {
@@ -193,7 +239,7 @@ function dataIsAllowed(code: E2eeErrorCode, data: unknown): boolean {
       if (Object.keys(s).some((x) => x !== "expected" && x !== "got") || !isSize(s.expected) || !isSize(s.got)) return false;
     } else if (!rule.includes(value as string)) return false;
   }
-  return true;
+  return REQUIRED[code].every((k) => present.has(k));
 }
 
 /**
@@ -230,9 +276,9 @@ export const unsupported = (what: E2eeUnsupportedWhat): AppError => fail("E2eeUn
 export const cryptoFailed = (stage: E2eeCryptoStage): AppError => fail("E2eeCryptoFailed", { stage });
 export const cryptoUnavailable = (what: E2eeUnavailableWhat): AppError => fail("E2eeCryptoUnavailable", { what });
 
-export type DecryptFailedInfo = { stage: E2eeStage; scope?: string; epoch?: number; table?: string; wkm?: string };
+export type DecryptFailedInfo = { stage: E2eeStage; scope?: string; epoch?: number; table?: string; wkm?: E2eeWkm };
 export const decryptFailed = (info: DecryptFailedInfo): AppError => {
-  const data: { stage: string; scope?: string; epoch?: number; table?: string; wkm?: string } = { stage: info.stage };
+  const data: { stage: string; scope?: string; epoch?: number; table?: string; wkm?: E2eeWkm } = { stage: info.stage };
   if (info.scope !== undefined) data.scope = info.scope;
   if (info.epoch !== undefined) data.epoch = info.epoch;
   if (info.table !== undefined) data.table = info.table;
@@ -260,6 +306,18 @@ export function guard<T>(fn: () => T, fallback: () => Error): T {
     return fn();
   } catch (e) {
     if (isOwnError(e)) throw e;
+    throw fallback();
+  }
+}
+
+/**
+ * Reads caller-controlled values (getters, proxies): ANY error, even one of ours thrown from inside a getter, becomes
+ * `fallback()`. For reads whose failure has one documented meaning (a key that cannot be read is a missing key).
+ */
+export function guardRead<T>(fn: () => T, fallback: () => Error): T {
+  try {
+    return fn();
+  } catch {
     throw fallback();
   }
 }

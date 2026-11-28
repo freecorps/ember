@@ -610,7 +610,7 @@ describe("errors: internal helpers and closed labels", () => {
       fail("E2eeInvalidInput", { what: leak, reason: "type" }),
       fail("E2eeInvalidAad", { component: "files", reason: leak }),
       fail("E2eeDecryptFailed", { stage: leak }),
-      fail("E2eeDecryptFailed", { stage: "payload", wkm: leak }),
+      fail("E2eeDecryptFailed", { stage: "payload", wkm: leak as never }),
       fail("E2eeDecryptFailed", { stage: "payload", note: leak } as never),
       fail("E2eeUnsupported", { what: leak }),
       fail("E2eeCryptoFailed", { stage: leak }),
