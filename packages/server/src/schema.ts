@@ -159,7 +159,7 @@ export class TableDefinition<
   e2ee<const C extends E2eeTableConfig<TopFieldsOf<V>>>(config: C): TableDefinition<V, Indexes, Ext & { e2ee: E2eeTypeInfo<V, C> }> {
     if (this.e2eeConfig !== undefined) throw new Error(".e2ee() is set twice on one table");
     this.e2eeConfig = config;
-    return this as any;
+    return this as unknown as TableDefinition<V, Indexes, Ext & { e2ee: E2eeTypeInfo<V, C> }>;
   }
 }
 
