@@ -1,0 +1,43 @@
+/**
+ * `@freecorps/ember-e2ee/seal`: zero-access sealing (docs/design/e2ee.md §1.1, §9.1). Encrypts to a scope's PUBLIC key
+ * with HPKE (`classic`: X25519; `pq-hybrid`: X-Wing = X25519 + ML-KEM-768) and never handles a private key, so a
+ * server-side component (email inbound, the agent's saved history, a backfill) can import it: once sealed, the
+ * server cannot read the data back.
+ */
+import { sealEnvelope, type E2eeDocContext } from "./envelope-crypto.ts";
+import type { E2eeEnvelope } from "./envelope.ts";
+import { invalidInput } from "./errors.ts";
+import type { CryptoProvider } from "./crypto/provider.ts";
+
+export type { E2eeEnvelope, E2eeWkm } from "./envelope.ts";
+export type { E2eeDocContext } from "./envelope-crypto.ts";
+
+/** The HPKE key-wrapping modes (zero-access). */
+export type E2eePublicWkm = "hpke-x25519" | "hpke-x25519-mlkem768";
+
+export type SealToPublicKeyOptions = {
+  doc: E2eeDocContext;
+  scope: string;
+  epoch: number;
+  /** `hpke-x25519` (32-byte X25519 key) or `hpke-x25519-mlkem768` (1216-byte X-Wing key). */
+  wkm: E2eePublicWkm;
+  publicKey: Uint8Array;
+  fields: Record<string, unknown>;
+  files?: readonly string[];
+  gid?: string;
+  fv?: string;
+  provider?: CryptoProvider;
+};
+
+/**
+ * Seals `fields` for `doc` to the scope's public key. The result opens only with the scope's private key
+ * (`openEnvelope` on a client holding it).
+ */
+export async function sealToPublicKey(options: SealToPublicKeyOptions): Promise<E2eeEnvelope> {
+  if (options.wkm !== "hpke-x25519" && options.wkm !== "hpke-x25519-mlkem768") throw invalidInput("key", "mismatch");
+  const { wkm, publicKey, ...rest } = options;
+  return sealEnvelope({ ...rest, key: { wkm, publicKey } });
+}
+
+/** Public key sizes per mode. */
+export const PUBLIC_KEY_LENGTH: Readonly<Record<E2eePublicWkm, number>> = Object.freeze({ "hpke-x25519": 32, "hpke-x25519-mlkem768": 1216 });

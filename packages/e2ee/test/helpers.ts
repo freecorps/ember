@@ -1,6 +1,5 @@
 import { expect } from "vitest";
 
-
 /** Asserts `p` rejects with one of this package's errors, `code` (and `data` matching `data`, if given). */
 export async function rejectsWith(p: Promise<unknown> | (() => unknown), code: string, data?: Record<string, unknown>): Promise<unknown> {
   let err: unknown;

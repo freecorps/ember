@@ -1,0 +1,205 @@
+/**
+ * Invariant §2.2.2 (docs/design/e2ee.md): no error of this package carries plaintext, a passphrase, a DEK, a private
+ * key or a `#k=` token, in `message`, `data`, `cause`, `stack`, `JSON.stringify(err)` nor the wire form — in clear,
+ * hex, base64 or base64url. Every error code is provoked with known secrets in its inputs.
+ */
+import { AppError, errorInfo } from "@freecorps/ember-server";
+import { bytesToBase64 } from "@freecorps/ember-values";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  aesGcmDecrypt,
+  aesGcmEncrypt,
+  assertSignature,
+  blindIndex,
+  decodeScryptParams,
+  deriveScryptKey,
+  E2EE_ERROR_CODES,
+  e2eeErrors,
+  encodeAad,
+  generateHpkeKeyPair,
+  generateSigningKeyPair,
+  hex,
+  hpkeOpen,
+  hpkeSeal,
+  HPKE_CLASSIC,
+  HPKE_PQ_HYBRID,
+  isE2eeError,
+  openEnvelope,
+  randomBytes,
+  sealEnvelope,
+  sign,
+  unwrapDek,
+  wrapDek,
+  type CryptoProvider,
+  type E2eeEnvelope,
+} from "../src/index.ts";
+
+const PLAINTEXT = "TOP-SECRET plaintext: the merger closes on Friday";
+const PASSPHRASE = "correct horse battery staple 42";
+const LINK_TOKEN = "#k=Zx81kQpL0vYw4mN7sR2tU9bC3dE6fG1h";
+const DEK = randomBytes(32);
+const SCOPE_KEY = randomBytes(32);
+const WRONG_SCOPE_KEY = randomBytes(32);
+const X25519 = generateHpkeKeyPair(HPKE_CLASSIC);
+const XWING = generateHpkeKeyPair(HPKE_PQ_HYBRID);
+const SIGNER = generateSigningKeyPair("pq-hybrid");
+const RECOVERY_KEY = randomBytes(32);
+
+const secretBytes = [DEK, SCOPE_KEY, WRONG_SCOPE_KEY, X25519.secretKey, XWING.secretKey, SIGNER.secretKey, RECOVERY_KEY];
+const secretStrings = [PLAINTEXT, PASSPHRASE, LINK_TOKEN, "merger closes", "battery staple", "Zx81kQpL0vYw4mN7sR2tU9bC3dE6fG1h"];
+const enc = new TextEncoder();
+/** Every form a secret could take in a log line. Byte secrets: hex and base64 of their first 12 bytes too. */
+const needles: string[] = [
+  ...secretStrings,
+  ...secretStrings.map((s) => bytesToBase64(enc.encode(s))),
+  ...secretStrings.map((s) => hex(enc.encode(s))),
+  ...secretBytes.flatMap((b) => [hex(b), hex(b.subarray(0, 12)), bytesToBase64(b), bytesToBase64(b, true), bytesToBase64(b.subarray(0, 12)).slice(0, 16), bytesToBase64(b.subarray(0, 12), true).slice(0, 16), Array.from(b.subarray(0, 8)).join(",")]),
+];
+
+const doc = { shard: "org:acme", table: "messages", docId: "msg_01" };
+const provoked = new Set<string>();
+
+function surfaces(e: unknown): string[] {
+  const err = e as Error & { data?: unknown; cause?: unknown };
+  return [
+    String(err.message),
+    String(err),
+    String(err.stack ?? ""),
+    JSON.stringify(err),
+    JSON.stringify(err.data ?? null),
+    JSON.stringify(errorInfo(err)),
+    String(err.cause ?? ""),
+    JSON.stringify(Object.getOwnPropertyNames(err).map((k) => [k, String((err as unknown as Record<string, unknown>)[k])])),
+  ];
+}
+
+/** Runs `fn`, expects one of our errors, and checks that none of its surfaces contains a secret. */
+async function check(code: string, fn: () => unknown): Promise<void> {
+  let caught: unknown;
+  try {
+    await fn();
+  } catch (e) {
+    caught = e;
+  }
+  expect(caught, `expected ${code}`).toBeDefined();
+  expect(isE2eeError(caught)).toBe(true);
+  expect((caught as { code: string }).code).toBe(code);
+  expect((caught as { cause?: unknown }).cause).toBeUndefined();
+  for (const s of surfaces(caught)) for (const n of needles) expect(s.includes(n), `${code} leaks a secret`).toBe(false);
+  provoked.add(code);
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("errors never carry secrets", () => {
+  it("E2eeInvalidInput", async () => {
+    await check("E2eeInvalidInput", () => aesGcmEncrypt(SCOPE_KEY.subarray(0, 31), randomBytes(12), enc.encode(PLAINTEXT)));
+    await check("E2eeInvalidInput", () => sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { [`_${PLAINTEXT}`]: PASSPHRASE } }));
+    await check("E2eeInvalidInput", () => sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { note: PLAINTEXT, fn: () => PASSPHRASE } }));
+    await check("E2eeInvalidInput", () => wrapDek({ ...doc, scope: "s", epoch: 1, wkm: "scope-aes-gcm" }, DEK.subarray(1), { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }));
+    await check("E2eeInvalidInput", () => decodeScryptParams(`scrypt$1$N=1,r=8,p=1,l=32$${PASSPHRASE}`));
+    await check("E2eeInvalidInput", () => sign("pq-hybrid", SIGNER.secretKey, PLAINTEXT.repeat(10), enc.encode(PLAINTEXT)));
+    // A key that is not a point: X25519 small-order public key.
+    await check("E2eeInvalidInput", () => hpkeSeal(HPKE_CLASSIC, new Uint8Array(32), DEK));
+  });
+
+  it("E2eeInvalidAad", async () => {
+    await check("E2eeInvalidAad", () => encodeAad({ ...doc, docId: `${PLAINTEXT}\u0000${LINK_TOKEN}`, scope: "s", epoch: 1, wkm: "scope-aes-gcm" }));
+    await check("E2eeInvalidAad", () => sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { b: PLAINTEXT }, files: [`${PASSPHRASE},x`] }));
+    await check("E2eeInvalidAad", () => blindIndex(SCOPE_KEY, `t:${PLAINTEXT}`, "f", PASSPHRASE));
+  });
+
+  it("E2eeInvalidEnvelope", async () => {
+    await check("E2eeInvalidEnvelope", () => openEnvelope({ doc, envelope: { secret: PLAINTEXT, key: hex(SCOPE_KEY), token: LINK_TOKEN }, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY } }));
+  });
+
+  it("E2eeDecryptFailed (WebCrypto OperationError and noble errors are not kept)", async () => {
+    const env = await sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { body: PLAINTEXT, pass: PASSPHRASE, token: LINK_TOKEN } });
+    await check("E2eeDecryptFailed", () => openEnvelope({ doc, envelope: env, key: { wkm: "scope-aes-gcm", scopeKey: WRONG_SCOPE_KEY } }));
+    await check("E2eeDecryptFailed", () => openEnvelope({ doc: { ...doc, docId: "msg_02" }, envelope: env, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY } }));
+    await check("E2eeDecryptFailed", () => unwrapDek({ ...doc, scope: "s", epoch: 1, wkm: "scope-aes-gcm" }, env.wk, { wkm: "scope-aes-gcm", scopeKey: WRONG_SCOPE_KEY }));
+    await check("E2eeDecryptFailed", () => aesGcmDecrypt(DEK, env.iv, env.ct, enc.encode(PLAINTEXT)));
+    const sealed = await hpkeSeal(HPKE_PQ_HYBRID, XWING.publicKey, enc.encode(PLAINTEXT));
+    await check("E2eeDecryptFailed", () => hpkeOpen(HPKE_PQ_HYBRID, XWING.secretKey, sealed.enc, sealed.ct, { aad: enc.encode(PASSPHRASE) }));
+    const x = await hpkeSeal(HPKE_CLASSIC, X25519.publicKey, enc.encode(PLAINTEXT));
+    await check("E2eeDecryptFailed", () => hpkeOpen(HPKE_CLASSIC, X25519.secretKey, x.enc, x.ct, { info: enc.encode(LINK_TOKEN) }));
+    for (const wkm of ["hpke-x25519", "hpke-x25519-mlkem768"] as const) {
+      const kp = wkm === "hpke-x25519" ? X25519 : XWING;
+      const e = await sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm, publicKey: kp.publicKey }, fields: { body: PLAINTEXT } });
+      const wrong = generateHpkeKeyPair(wkm === "hpke-x25519" ? HPKE_CLASSIC : HPKE_PQ_HYBRID);
+      await check("E2eeDecryptFailed", () => openEnvelope({ doc, envelope: e, key: { wkm, secretKey: wrong.secretKey } }));
+      await check("E2eeDecryptFailed", () => openEnvelope({ doc, envelope: { ...e, ct: e.ct.map((b, i) => (i === 0 ? b ^ 1 : b)) }, key: { wkm, secretKey: kp.secretKey } }));
+    }
+  });
+
+  it("E2eeUnsupported", async () => {
+    const env = await sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { body: PLAINTEXT } });
+    await check("E2eeUnsupported", () => openEnvelope({ doc, envelope: { ...env, __e2ee: 2, note: PLAINTEXT }, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY } }));
+    await check("E2eeUnsupported", () => sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: PLAINTEXT, scopeKey: SCOPE_KEY } as never, fields: { body: PLAINTEXT } }));
+  });
+
+  it("E2eeKeyMissing", async () => {
+    const env: E2eeEnvelope = await sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { body: PLAINTEXT } });
+    await check("E2eeKeyMissing", () => openEnvelope({ doc, envelope: env, key: () => undefined }));
+  });
+
+  it("E2eeSignatureInvalid", async () => {
+    const sig = sign("pq-hybrid", SIGNER.secretKey, "ctx", enc.encode(PLAINTEXT));
+    await check("E2eeSignatureInvalid", () => assertSignature("pq-hybrid", SIGNER.publicKey, "ctx", enc.encode(PASSPHRASE), sig));
+  });
+
+  it("E2eeCryptoUnavailable (no CSPRNG: refuse, never fall back)", async () => {
+    vi.stubGlobal("crypto", undefined);
+    await check("E2eeCryptoUnavailable", () => randomBytes(32));
+    await check("E2eeCryptoUnavailable", () => sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { body: PLAINTEXT } }));
+  });
+
+  it("E2eeCryptoFailed (a provider error quoting secrets is replaced)", async () => {
+    const leaky: CryptoProvider = {
+      name: "leaky",
+      aesGcmEncrypt: async () => {
+        throw new Error(`boom ${PLAINTEXT} ${hex(DEK)} ${PASSPHRASE} ${LINK_TOKEN}`);
+      },
+      aesGcmDecrypt: async () => {
+        throw new Error(`boom ${hex(SCOPE_KEY)}`);
+      },
+    };
+    await check("E2eeCryptoFailed", () => aesGcmEncrypt(DEK, randomBytes(12), enc.encode(PLAINTEXT), undefined, { provider: leaky }));
+    await check("E2eeCryptoFailed", () => sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { body: PLAINTEXT }, provider: leaky }));
+    // An error forged to look like ours (same code and kind) is not trusted either.
+    const forger: CryptoProvider = {
+      name: "forger",
+      aesGcmEncrypt: async () => {
+        throw Object.assign(new Error(`leak ${PLAINTEXT}`), { code: "E2eeDecryptFailed", kind: "app", data: { stage: hex(DEK) } });
+      },
+      aesGcmDecrypt: async () => {
+        // Even an AppError with our exact code and message: its data could carry anything.
+        throw new AppError("E2eeDecryptFailed", "e2ee: decryption failed", { stage: hex(SCOPE_KEY), note: PASSPHRASE });
+      },
+    };
+    await check("E2eeCryptoFailed", () => aesGcmEncrypt(DEK, randomBytes(12), enc.encode(PLAINTEXT), undefined, { provider: forger }));
+    await check("E2eeDecryptFailed", () => aesGcmDecrypt(DEK, randomBytes(12), randomBytes(32), undefined, { provider: forger }));
+    // And on decryption the same provider error becomes E2eeDecryptFailed.
+    await check("E2eeDecryptFailed", () => aesGcmDecrypt(DEK, randomBytes(12), randomBytes(32), undefined, { provider: leaky }));
+  });
+
+  it("scrypt failures do not echo the passphrase", async () => {
+    await check("E2eeInvalidInput", () => deriveScryptKey(PASSPHRASE, { kdf: "scrypt", N: 3, r: 8, p: 1, dkLen: 32, salt: randomBytes(16) }));
+  });
+
+  it("every error code was provoked", () => {
+    expect([...provoked].sort()).toEqual([...E2EE_ERROR_CODES].sort());
+  });
+});
+
+describe("error shape", () => {
+  it("fixed messages, app errors, codes on the wire", () => {
+    const e = e2eeErrors.E2eeDecryptFailed({ stage: "payload", scope: "s", epoch: 1 });
+    expect(e.message).toBe("e2ee: decryption failed");
+    expect(errorInfo(e)).toEqual({ code: "E2eeDecryptFailed", message: "e2ee: decryption failed", kind: "app", data: { stage: "payload", scope: "s", epoch: 1 } });
+    expect(isE2eeError(e)).toBe(true);
+    expect(isE2eeError(new Error("E2eeDecryptFailed"))).toBe(false);
+  });
+});
