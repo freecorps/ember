@@ -117,8 +117,9 @@ function passphraseBytes(passphrase: string | Uint8Array): Bytes {
 }
 
 /**
- * A progress callback. It may be async: a callback that throws, or returns a promise that rejects, fails the
- * derivation with `E2eeCryptoFailed` (`kdf`) and its error is dropped (never an unhandled rejection).
+ * A progress callback. It may be async: a callback that throws (anything, even one of this package's errors), or
+ * returns a promise that rejects, fails the derivation with the same `E2eeCryptoFailed` (`kdf`) and its error is
+ * dropped (never an unhandled rejection).
  */
 export type ScryptProgress = (fraction: number) => void | Promise<void>;
 
@@ -144,8 +145,18 @@ export async function deriveScryptKey(
   const progress = onProgress
     ? (fraction: number) => {
         if (failed) throw cryptoFailed("kdf");
-        const r: unknown = onProgress(fraction);
-        if (typeof r === "object" && r !== null && typeof (r as { then?: unknown }).then === "function") {
+        let r: unknown;
+        let thenable: boolean;
+        try {
+          r = onProgress(fraction);
+          thenable = typeof r === "object" && r !== null && typeof (r as { then?: unknown }).then === "function";
+        } catch {
+          // Whatever the callback (or its result's `then` getter) threw, one of this package's errors included: the
+          // same error as an async failure.
+          failed = true;
+          throw cryptoFailed("kdf");
+        }
+        if (thenable) {
           const watched: Promise<unknown> = Promise.resolve(r as PromiseLike<unknown>).then(
             () => pending.delete(watched),
             () => {
