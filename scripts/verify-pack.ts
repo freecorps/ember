@@ -280,7 +280,7 @@ try {
        const gz = await au.gzipNdjson([{ n: 1n }]); if ((await au.gunzipNdjson(gz))[0].n !== 1n) throw new Error("NDJSON round trip");`,
     ]);
   });
-  await step("e2ee on node: /envelope alone, /seal (X-Wing, public key only) opened by the root, /crypto", () => {
+  await step("e2ee on node: /envelope alone, /seal (X-Wing, public key only) opened by the root, wk bound to the payload, /crypto", () => {
     run(NODE, [
       "--input-type=module",
       "-e",
@@ -294,12 +294,17 @@ try {
        if (!env.isE2eeEnvelope(sealed) || sealed.wk.length !== 1168) throw new Error("not an envelope");
        const key = { wkm: "hpke-x25519-mlkem768", secretKey: kp.secretKey };
        const out = await e2ee.openEnvelope({ doc, envelope: sealed, key, expect: { wkm: "hpke-x25519-mlkem768" } });
-       if (out.fields.body !== "hi" || out.wkm !== "hpke-x25519-mlkem768" || sealed.kc.length !== 32) throw new Error("did not open");
+       if (out.fields.body !== "hi" || out.source !== "wk" || out.wkm !== "hpke-x25519-mlkem768" || sealed.kc.length !== 32) throw new Error("did not open");
+       const scopeKey = c.randomBytes(32);
+       const a = await e2ee.sealEnvelope({ doc, scope: "org:a", epoch: 0, key: { wkm: "scope-aes-gcm", scopeKey }, fields: { body: "a" } });
+       const b = await e2ee.sealEnvelope({ doc, scope: "org:a", epoch: 0, key: { wkm: "scope-aes-gcm", scopeKey }, fields: { body: "b" } });
+       let bound = false; try { await e2ee.openEnvelope({ doc, envelope: { ...a, iv: b.iv, ct: b.ct, kc: b.kc }, key: { wkm: "scope-aes-gcm", scopeKey } }); } catch (e) { bound = e.code === "E2eeDecryptFailed" && e.data.stage === "wk"; }
+       if (!bound) throw new Error("wk does not authenticate the payload");
        let refused = false; try { await e2ee.openEnvelope({ doc: { ...doc, docId: "msg_2" }, envelope: sealed, key, expect: { wkm: "hpke-x25519-mlkem768" } }); } catch (e) { refused = e.code === "E2eeDecryptFailed"; }
        if (!refused) throw new Error("an envelope moved to another document opened");
        let downgrade = false; try { await e2ee.openEnvelope({ doc, envelope: sealed, key }); } catch (e) { downgrade = e.code === "E2eeInvalidEnvelope"; }
        if (!downgrade) throw new Error("an hpke envelope opened without expect.wkm");
-       if ("fail" in e2ee || "guard" in e2ee) throw new Error("internal error helpers are exported");
+       if ("fail" in e2ee || "guard" in e2ee || "assertCanonicalFiles" in e2ee || "assertCanonicalFiles" in c) throw new Error("internal helpers are exported");
        const s = c.generateSigningKeyPair("pq-hybrid"); const m = new TextEncoder().encode("m");
        if (!c.verify("pq-hybrid", s.publicKey, "ctx", m, c.sign("pq-hybrid", s.secretKey, "ctx", m))) throw new Error("hybrid signature");`,
     ]);

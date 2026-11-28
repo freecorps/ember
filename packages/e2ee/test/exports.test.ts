@@ -1,0 +1,54 @@
+/**
+ * The public surface of every entry point, pinned (the entry points use named exports only, no `export *`). A new
+ * export must be added here on purpose; an internal helper (errors' `fail` / `guard`, the byte helpers, the AAD's
+ * `assertCanonicalFiles`…) can never show up by accident.
+ */
+import { describe, expect, it } from "vitest";
+import * as root from "../src/index.ts";
+import * as envelope from "../src/envelope.ts";
+import * as seal from "../src/seal.ts";
+import * as crypto from "../src/crypto/index.ts";
+
+const ENVELOPE = ["E2EE_ALG", "E2EE_IV_LENGTH", "E2EE_KC_LENGTH", "E2EE_LIMITS", "E2EE_TAG_LENGTH", "E2EE_VERSION", "E2EE_WKMS", "E2EE_WK_LENGTH", "e2eeEnvelopeValidator", "isE2eeEnvelope"];
+const SEAL = ["PUBLIC_KEY_LENGTH", "sealToPublicKey"];
+const CRYPTO = [
+  "AAD_LABEL_PAYLOAD", "AAD_LABEL_WK", "AEAD_AES_128_GCM", "AEAD_AES_256_GCM", "AES_128_KEY_LENGTH", "AES_256_KEY_LENGTH", "BLIND_INDEX_LENGTH",
+  "DHKEM_X25519_HKDF_SHA256", "ED25519", "GCM_IV_LENGTH", "GCM_TAG_LENGTH", "HPKE_CLASSIC", "HPKE_PQ_HYBRID", "HpkeContext", "KDF_HKDF_SHA256",
+  "ML_DSA_65", "ML_DSA_MAX_CONTEXT", "ML_KEM_768", "PAYLOAD_DIGEST_LENGTH", "SCRYPT_DEFAULTS", "SCRYPT_HARD_LIMITS", "SCRYPT_LIMITS",
+  "SIGNATURE_SIZES", "XWING", "XWING_KEM", "aesGcmDecrypt", "aesGcmEncrypt", "aesGcmOpen", "aesGcmSeal", "assertSignature", "blindIndex",
+  "blindIndexBytes", "blindIndexEquals", "blindIndexKey", "canonicalFiles", "compareBytes", "concat", "constantTimeEqual", "decodeScryptParams",
+  "deriveScryptKey", "ed25519Keygen", "ed25519PublicKey", "ed25519Sign", "ed25519Verify", "encodeAad", "encodeEpoch", "encodeScryptParams",
+  "fromHex", "generateAesKey", "generateHpkeKeyPair", "generateSigningKeyPair", "getCryptoProvider", "hex", "hkdf", "hkdfExpand", "hkdfExtract",
+  "hmacSha256", "hpkeOpen", "hpkePublicKey", "hpkeSeal", "isAllZero", "isWellFormed", "keySchedule", "mlDsa65Keygen", "mlDsa65Sign",
+  "mlDsa65Verify", "mlKem768Decapsulate", "mlKem768Encapsulate", "mlKem768Keygen", "newScryptParams", "nobleProvider",
+  "normalizeBlindIndexValue", "randomBytes", "scryptMemory", "scryptRaw", "setCryptoProvider", "setupBaseR", "setupBaseS", "sha256", "sha3_256",
+  "shake256", "sign", "signedMessage", "signingPublicKey", "validateScryptParams", "verify", "webCryptoProvider", "xwingDecapsulate",
+  "xwingEncapsulate", "xwingKeygen", "xwingPublicKey", "zeroize",
+];
+const ROOT_ONLY = ["DEK_LENGTH", "E2EE_ERROR_CODES", "e2eeErrors", "envelopeContext", "isE2eeError", "openEnvelope", "openEnvelopeWithDek", "parseEnvelope", "sealEnvelope", "unwrapDek", "wrapDek"];
+
+/** Module-internal helpers that must never be reachable from an entry point. */
+const INTERNAL = [
+  "fail", "guard", "guardAsync", "mint", "invalidInput", "invalidAad", "invalidEnvelope", "unsupported", "cryptoFailed", "cryptoUnavailable",
+  "decryptFailed", "assertBytes", "assertAnyBytes", "copy", "i2osp", "utf8", "fromUtf8", "assertCanonicalFiles", "isCanonicalFileList",
+  "keyOf", "payloadDigest", "wrapWith", "unwrapWith", "decryptPayload", "encodeFields", "snapshotValue", "boundedFiles",
+];
+
+const sorted = (xs: readonly string[]) => [...xs].sort();
+
+describe("entry point surfaces", () => {
+  it.each([
+    ["@freecorps/ember-e2ee/envelope", envelope, ENVELOPE],
+    ["@freecorps/ember-e2ee/seal", seal, SEAL],
+    ["@freecorps/ember-e2ee/crypto", crypto, CRYPTO],
+    ["@freecorps/ember-e2ee", root, [...ENVELOPE, ...SEAL, ...CRYPTO, ...ROOT_ONLY]],
+  ] as const)("%s exports exactly its public API", (_name, mod, expected) => {
+    expect(sorted(Object.keys(mod))).toEqual(sorted(expected));
+  });
+
+  it("no internal helper is reachable from any entry point", () => {
+    for (const mod of [root, envelope, seal, crypto] as Array<Record<string, unknown>>) {
+      for (const name of INTERNAL) expect(name in mod, name).toBe(false);
+    }
+  });
+});
