@@ -358,6 +358,14 @@ function contextOf(role: HpkeRole, suite: HpkeSuite, sharedSecret: Bytes, info: 
   }
 }
 
+/**
+ * What `setupBaseS` returns: a sender context, typed without `open` (RFC 9180 contexts are one-way; the runtime
+ * refuses the wrong direction too, before any nonce is used).
+ */
+export type HpkeSenderContext = Omit<HpkeContext, "open" | "role"> & { readonly role: "S" };
+/** What `setupBaseR` returns: a recipient context, typed without `seal`. */
+export type HpkeRecipientContext = Omit<HpkeContext, "seal" | "role"> & { readonly role: "R" };
+
 export type HpkeOptions = { info?: Uint8Array; aad?: Uint8Array; provider?: CryptoProvider };
 export type HpkeSealOptions = HpkeOptions & {
   /** Test vectors only: the KEM's encapsulation randomness (`ikmE` / `eseed`). Never reuse one in real use. */
@@ -365,24 +373,24 @@ export type HpkeSealOptions = HpkeOptions & {
 };
 
 /** RFC 9180 SetupBaseS: encapsulates to `publicKey` and returns `enc` and the sender's context. */
-export function setupBaseS(suite: HpkeSuite, publicKey: Uint8Array, options: HpkeSealOptions = {}): { enc: Bytes; context: HpkeContext } {
+export function setupBaseS(suite: HpkeSuite, publicKey: Uint8Array, options: HpkeSealOptions = {}): { enc: Bytes; context: HpkeSenderContext } {
   assertBytes(publicKey, suite.kem.nPk, "publicKey");
   const randomness = options.randomness ?? randomBytes(suite.kem.nEncapRandom);
   assertBytes(randomness, suite.kem.nEncapRandom, "randomness");
   try {
     const { sharedSecret, enc } = suite.kem.encap(publicKey, randomness);
-    return { enc, context: contextOf("S", suite, sharedSecret, options.info ?? EMPTY, options.provider) };
+    return { enc, context: contextOf("S", suite, sharedSecret, options.info ?? EMPTY, options.provider) as HpkeSenderContext };
   } finally {
     if (!options.randomness) zeroize(randomness);
   }
 }
 
 /** RFC 9180 SetupBaseR: decapsulates `enc` with `secretKey` and returns the recipient's context. */
-export function setupBaseR(suite: HpkeSuite, enc: Uint8Array, secretKey: Uint8Array, options: HpkeOptions = {}): HpkeContext {
+export function setupBaseR(suite: HpkeSuite, enc: Uint8Array, secretKey: Uint8Array, options: HpkeOptions = {}): HpkeRecipientContext {
   assertBytes(enc, suite.kem.nEnc, "enc");
   assertBytes(secretKey, suite.kem.nSk, "secretKey");
   const sharedSecret = guard(() => suite.kem.decap(enc, secretKey), () => decryptFailed({ stage: "kem" }));
-  return contextOf("R", suite, sharedSecret, options.info ?? EMPTY, options.provider);
+  return contextOf("R", suite, sharedSecret, options.info ?? EMPTY, options.provider) as HpkeRecipientContext;
 }
 
 /** Single-shot HPKE seal: `{ enc, ct }` with `ct = ciphertext || tag`. */

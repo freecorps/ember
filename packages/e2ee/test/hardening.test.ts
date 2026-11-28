@@ -504,7 +504,10 @@ describe("HPKE context: nonce safety", () => {
       const r = setupBaseR(suite, enc, kp.secretKey, { info });
       expect([s.role, r.role]).toEqual(["S", "R"]);
       const c0 = await s.seal(msgs[0]!);
+      // The types already refuse the wrong direction; the runtime refuses it too (e.g. plain JS callers).
+      // @ts-expect-error a recipient context has no `seal`
       await rejectsWith(r.seal(msgs[1]!), "E2eeInvalidInput", { what: "context", reason: "mismatch" });
+      // @ts-expect-error a sender context has no `open`
       await rejectsWith(s.open(c0), "E2eeInvalidInput", { what: "context", reason: "mismatch" });
       // Neither refusal used a nonce: the next seal and open are still seq 0 / seq 1 in step.
       expect(await r.open(c0)).toEqual(msgs[0]);

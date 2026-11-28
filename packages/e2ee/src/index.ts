@@ -120,6 +120,8 @@ export {
   type HpkeOptions,
   hpkePublicKey,
   type HpkeRole,
+  type HpkeRecipientContext,
+  type HpkeSenderContext,
   hpkeSeal,
   type HpkeSealOptions,
   type HpkeSuite,

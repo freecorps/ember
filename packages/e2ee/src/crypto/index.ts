@@ -72,6 +72,8 @@ export {
   type HpkeSealOptions,
   type HpkeSuite,
   type HpkeRole,
+  type HpkeRecipientContext,
+  type HpkeSenderContext,
   type KeySchedule,
 } from "./hpke.ts";
 export {
