@@ -65,6 +65,7 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
     pubfiles: {
       readFile: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.readFile)(ctx, a) as never }),
       writeFile: actionGeneric({ args: { bytes: v.bytes(), sealed: v.boolean() }, handler: (ctx: any, a: any) => handler(fns.writeFile)(ctx, a) as never }),
+      deleteFile: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.deleteFile)(ctx, a) as never }),
     },
     /** The component's job functions as they are (no `E2eeMigrations` around them): a job with no step chain. */
     dbg: {

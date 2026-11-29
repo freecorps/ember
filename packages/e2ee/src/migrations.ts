@@ -398,7 +398,7 @@ type ActionCtxLike = {
   shard: string;
   runQuery(fn: unknown, args?: unknown): Promise<unknown>;
   runMutation(fn: unknown, args?: unknown): Promise<unknown>;
-  storage: { get(id: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>; store(data: Uint8Array, opts?: { contentType?: string }): Promise<string> };
+  storage: { get(id: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>; store(data: Uint8Array, opts?: { contentType?: string }): Promise<string>; delete(id: string): Promise<void> };
 };
 type Db = {
   get(id: string): Record<string, unknown> | null;
@@ -616,12 +616,16 @@ export class E2eeMigrations {
 
       /**
        * Appends a signed `legacy_import` to the org's chain (the caller: an admin of the chain, as the signed-in
-       * identity) and records its leaf keys for the proofs, in one transaction. Returns the new head.
+       * identity) and records its leaf keys for the proofs, in one transaction. Returns the new head. Only for the
+       * client job `name` while `run` runs it (`E2eeMigrationFailed { state }` otherwise): a runner paused, canceled
+       * or taken over appends nothing more.
        */
       appendLegacy: internalMutationGeneric({
-        args: { link: v.object({ body: v.bytes(), sigs: v.array(v.bytes()) }), keys: v.bytes() },
+        args: { name: v.string(), run: v.number(), link: v.object({ body: v.bytes(), sigs: v.array(v.bytes()) }), keys: v.bytes() },
         handler: (c0: unknown, a) => {
           const ctx = c0 as Ctx;
+          const st = ctx.runQuery(c.migrations.status, { name: a.name }) as E2eeMigrationStatus | null;
+          if (!st || st.state !== "running" || st.run !== a.run || st.side !== "client") throw migrationFailed("state");
           const head = self.options.e2ee.appendOrgLink(ctx as never, a.link);
           const { orgId, actor } = self.options.e2ee.actor(ctx as never);
           ctx.runMutation(c.legacy.record, { orgId, actor, chainGen: head.chainGen, seq: head.seq, keys: a.keys });
@@ -697,6 +701,18 @@ export class E2eeMigrations {
         handler: async (c0: unknown, a) => {
           const ctx = c0 as ActionCtxLike;
           return ctx.storage.store(a.bytes, a.sealed ? { contentType: SEALED_FILE_CONTENT_TYPE } : {});
+        },
+      }),
+      /**
+       * Deletes a file the client runner wrote for a batch that was not committed (`E2eeMigrations`' cleanup: a
+       * decrypt's plaintext copy is not left behind). The file store refuses a file any document references.
+       */
+      deleteFile: internalActionGeneric({
+        args: { id: v.string() },
+        handler: async (c0: unknown, a) => {
+          const ctx = c0 as ActionCtxLike;
+          await ctx.storage.delete(a.id);
+          return null;
         },
       }),
     };
@@ -1312,7 +1328,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       const covered: Record<string, unknown> = {};
       for (const f of t.fields) if (d.doc[f] !== undefined) covered[f] = d.doc[f];
       const seal = (doc: E2eeDocContext, fields: Record<string, unknown>, files?: string[]) => sealEnvelope({ doc, scope, epoch: k.epoch, key: k.key, fields, ...(files?.length ? { files } : {}), fv, ...(o.provider ? { provider: o.provider } : {}) });
-      const r = await rewriteFiles(t, covered, async (id, slot) => reupload(id, (b) => sealFileBlob(b, { doc: docCtx, ...slot }, seal)));
+      const r = await rewriteFiles(t, covered, async (id, slot) => reupload(d.id, id, (b) => sealFileBlob(b, { doc: docCtx, ...slot }, seal)));
       const envelope = await seal(docCtx, r.fields, r.files);
       const bi = blindIndexesOf(scope, envelope.epoch, covered);
       return { item: { id: d.id, hash: d.hash, envelope, ...(bi ? { bi } : {}) }, legacy: { scope, epoch: k.epoch, pair: { docId: d.id, digest: legacyImportDigest(envelope) } }, dropped: 0 };
@@ -1323,7 +1339,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     if (o.direction === "decrypt") {
       const opened = await open(docCtx, env);
       const slots = await fileSlots(t, opened.fields);
-      const r = await rewriteFiles(t, opened.fields, async (id) => reupload(id, (b) => openFile(id, b, slots.get(id)!), false, true));
+      const r = await rewriteFiles(t, opened.fields, async (id) => reupload(d.id, id, (b) => openFile(id, b, slots.get(id)!), false, true));
       return { item: { id: d.id, readKc: env.kc, plain: r.fields, ...(d.grants ? { grants: { readGrantsVersion: d.grants.grantsVersion, replace: [] } } : {}) }, dropped: d.grants?.rows.length ?? 0 };
     }
     const cur = currentKey(scope);
@@ -1371,7 +1387,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const r = await rewriteFiles(t, fields, async (id, slot) => {
       const was = slots.get(id);
       if (!was) throw migrationFailed("files");
-      return reupload(id, async (b) => sealFileBlob(await openFile(id, b, was), { doc: docCtx, ...slot }, seal), true, true);
+      return reupload(d.id, id, async (b) => sealFileBlob(await openFile(id, b, was), { doc: docCtx, ...slot }, seal), true, true);
     });
     const envelope = await seal(docCtx, r.fields, r.files);
     const bi = blindIndexesOf(scope, envelope.epoch, r.fields);
@@ -1393,11 +1409,26 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
    * Downloads a file, transforms it, uploads the result (a sealed or a plaintext object). `appKept`: a blob of the app's
    * own format (not `isSealedFileBlob`) keeps its id, untouched (see `isSealedFileBlob`).
    */
-  const reupload = async (id: string, f: (bytes: Bytes) => Promise<Bytes>, sealed = true, appKept = false): Promise<string> => {
+  /** The files the current batch wrote, per document: deleted again unless that document's write was committed. */
+  const made = new Map<string, string[]>();
+  const reupload = async (docId: string, id: string, f: (bytes: Bytes) => Promise<Bytes>, sealed = true, appKept = false): Promise<string> => {
     const bytes = (await o.transport.action(fn("readFile"), { id })) as Uint8Array | null;
     if (!(bytes instanceof Uint8Array)) throw migrationFailed("files");
     if (appKept && !isSealedFileBlob(bytes)) return id;
-    return (await o.transport.action(fn("writeFile"), { bytes: await f(new Uint8Array(bytes) as Bytes), sealed })) as string;
+    const out = (await o.transport.action(fn("writeFile"), { bytes: await f(new Uint8Array(bytes) as Bytes), sealed })) as string;
+    made.set(docId, [...(made.get(docId) ?? []), out]);
+    return out;
+  };
+  /**
+   * Deletes, best effort, what the batch wrote for documents not committed (a refused, lost or stale write, a batch
+   * that failed or was rebuilt): a decrypt's plaintext copies are never left behind. The file store refuses to
+   * delete a file a document references (its refcount), so a write committed after all (an answer lost) keeps its
+   * files; the store's GC removes whatever this misses after its grace period.
+   */
+  const discard = async (docIds: Iterable<string>) => {
+    const ids = [...docIds].flatMap((id) => made.get(id) ?? []);
+    made.clear();
+    await Promise.all(ids.map((id) => o.transport.action(fn("deleteFile"), { id }).catch(() => undefined)));
   };
 
   /** The DEK a `wk` wraps, with the key the runner holds for its `(scope, epoch, wkm)`. Zeroize it when done. */
@@ -1628,7 +1659,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
         try {
           // The head moves only through this runner's own imports (each one extends exactly the head the batch was
           // judged at, or the previous import of this batch).
-          head = (await o.transport.mutation(fn("appendLegacy"), { link, keys: concat(...tree.keys) })) as typeof head;
+          head = (await o.transport.mutation(fn("appendLegacy"), { name: st.name, run, link, keys: concat(...tree.keys) })) as typeof head;
           break;
         } catch (e) {
           // Another admin appended in between (the head moved: a removal, a rotation, a policy): the batch was judged
@@ -1657,6 +1688,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const pass = st.pass ?? 1;
     let page: MigrationBatch;
     let todo: NonNullable<Work>[];
+    made.clear();
     try {
       // Every DEK change takes the item's grants along (a decrypt drops them); a plaintext document has none. Read
       // inside the `try`: a failed read is recorded in the job too.
@@ -1669,6 +1701,8 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       const legacy = todo.flatMap((w) => (w.legacy ? [w.legacy] : []));
       if (legacy.length) await publishLegacy(legacy);
     } catch (e0) {
+      // Nothing of the batch is committed: the files it wrote go too.
+      await discard(made.keys());
       // Another admin's link between the judgment and our `legacy_import`: nothing of the batch is written; it is read
       // and judged again under a fresh view (a few times; then the job fails as below, with the conflict).
       if (e0 instanceof HeadMoved && rebuilds < MAX_BATCH_REBUILDS) {
@@ -1688,11 +1722,16 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // The org head the batch was judged at (moved by our own `legacy_import`s only): `apply` compares it with the
     // shard's head in the write's transaction, so a link appended since (a `set_policy`, a `remove_member`, a rotation)
     // writes nothing of the batch and its documents are read again under a refreshed view.
-    const r = (await o.transport.mutation(fn("apply"), { name: st.name, run, direction: o.direction, items: todo.map((w) => w.item), cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length, head, ...(all && o.direction === "rekey" ? { forced: true } : {}) })) as {
-      ok: boolean;
-      state: string;
-      results: MigrationItemResult[];
-    };
+    let r: { ok: boolean; state: string; results: MigrationItemResult[] };
+    try {
+      r = (await o.transport.mutation(fn("apply"), { name: st.name, run, direction: o.direction, items: todo.map((w) => w.item), cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length, head, ...(all && o.direction === "rekey" ? { forced: true } : {}) })) as typeof r;
+    } catch (e) {
+      // No answer: what was committed keeps its files (the store refuses to delete a referenced one).
+      await discard(made.keys());
+      throw e;
+    }
+    // Only the documents written keep the files written for them.
+    await discard(todo.flatMap((w, i) => (r.results[i] === "ok" ? [] : [w.item.id])));
     rebuilds = 0;
     const retried = r.results.filter((x) => x === "conflict" || x === "refused").length;
     const written = r.results.filter((x) => x === "ok").length;

@@ -337,7 +337,10 @@ describe("N4: legacy.proofs keeps its trees built and bounds each call's work", 
     const tree = legacyImportTree(pairs);
     const head = (await w.serverOrg()).state;
     const link = signLink({ chain: "org", entity: "acme", chainGen: head.chainGen, seq: head.seq + 1, prevHash: head.head, time: Date.now(), event: { type: "legacy_import", table: "notes", scope: "org:acme", epoch: 1, root: tree.root }, signers: [signer(w.ana.master)] });
-    await w.as("ana").mutation(w.api.mig("appendLegacy"), { link, keys: concat(...tree.keys) } as never, ORG as never);
+    // `appendLegacy` serves a running client job only: one for the imports.
+    const job = (await w.as("ana").query(w.api.mig("status"), { table: "notes", direction: "encrypt" } as never, ORG as never)) as E2eeMigrationStatus | null;
+    const run = job?.state === "running" ? job.run : ((await w.as("ana").mutation(makeFunctionReference("dbg:begin") as never, { a: { orgId: "acme", name: "notes:encrypt", direction: "encrypt", table: "notes", side: "client" } } as never, ORG as never)) as E2eeMigrationStatus).run;
+    await w.as("ana").mutation(w.api.mig("appendLegacy"), { name: "notes:encrypt", run, link, keys: concat(...tree.keys) } as never, ORG as never);
     return { seq: head.seq + 1, root: tree.root, tree };
   }
 
