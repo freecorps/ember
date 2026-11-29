@@ -143,9 +143,10 @@ async function world(): Promise<World> {
 }
 
 /** A client fetching and verifying the org chain against its pin. */
-async function verifyServed(w: World, who: Account, opts: Partial<Parameters<typeof verifyOrgSigchain>[1]> = {}) {
+async function verifyServed(w: World, who: Account, opts: Omit<Partial<Parameters<typeof verifyOrgSigchain>[1]>, "pin"> & { pin?: SigchainPin | null } = {}) {
   const served = (await call("query", "chain:orgLinks", {}, w.shard, who)) as { links: SignedLink[] } | null;
-  return verifyOrgSigchain(served?.links ?? [], { orgId: w.orgId, pin: w.pin, ...opts });
+  const { pin = w.pin, ...rest } = opts;
+  return verifyOrgSigchain(served?.links ?? [], { orgId: w.orgId, ...(pin ? { pin } : {}), ...rest });
 }
 
 // ------------------------------------------------------------------------------------------ the attacks
@@ -172,11 +173,11 @@ describe("a malicious server, refused by the client's verifier", () => {
     // The server appends "add_admin eve" past every check, signed by its own key, then "add_member_key eve".
     const forged = signLink({ chain: "org", entity: w.orgId, chainGen: 1, seq: 5, prevHash: linkRef(w.orgChain[3]!, "org").hash, time: 0, event: { type: "add_admin", userId: w.eve.id, masterKey: pub(w.eve.master) }, signers: [signer(serverKey)] });
     await rewriteOrgLink(w.shard, 5, forged);
-    expect(await refusal(() => verifyServed(w, w.bobA, { pin: undefined }))).toBe("E2eeSigchainInvalid:unauthorized");
+    expect(await refusal(() => verifyServed(w, w.bobA, { pin: null }))).toBe("E2eeSigchainInvalid:unauthorized");
     // Signed by eve's real key (a member key is not an admin key): refused too.
     const byEve = signLink({ chain: "org", entity: w.orgId, chainGen: 1, seq: 5, prevHash: linkRef(w.orgChain[3]!, "org").hash, time: 0, event: memberKey(w.eve), signers: [signer(w.eve.master)] });
     await rewriteOrgLink(w.shard, 5, byEve);
-    expect(await refusal(() => verifyServed(w, w.bobA, { pin: undefined }))).toBe("E2eeSigchainInvalid:unauthorized");
+    expect(await refusal(() => verifyServed(w, w.bobA, { pin: null }))).toBe("E2eeSigchainInvalid:unauthorized");
     // And for a client with a pin, rewriting a pinned link is a fork.
     expect(await refusal(() => verifyServed(w, w.bobA))).toBe("E2eeSigchainInvalid:fork");
   });
@@ -261,11 +262,11 @@ describe("a malicious server, refused by the client's verifier", () => {
     // The server rewrites org_init: another org's id in the payload.
     const wrongOrg = signLink({ chain: "org", entity: w.orgId, chainGen: 1, seq: 1, prevHash: null, time: 0, event: { type: "org_init", orgId: "evil-org", orgRootKey: pub(w.root), creatorUserId: w.ana.id, creatorMasterKey: pub(w.ana.master) }, signers: [signer(w.root), signer(w.ana.master)] });
     await rewriteOrgLink(w.shard, 1, wrongOrg);
-    expect(await refusal(() => verifyServed(w, w.bobA, { pin: undefined }))).toBe("E2eeSigchainInvalid:entity");
+    expect(await refusal(() => verifyServed(w, w.bobA, { pin: null }))).toBe("E2eeSigchainInvalid:entity");
     // Its own root key in the payload, signed by its own root key and... it cannot sign as ana: signature fails.
     const wrongRoot = signLink({ chain: "org", entity: w.orgId, chainGen: 1, seq: 1, prevHash: null, time: 0, event: { type: "org_init", orgId: w.orgId, orgRootKey: pub(otherRoot), creatorUserId: w.ana.id, creatorMasterKey: pub(w.ana.master) }, signers: [signer(otherRoot), signer(otherRoot)] });
     await rewriteOrgLink(w.shard, 1, wrongRoot);
-    expect(await refusal(() => verifyServed(w, w.bobA, { pin: undefined }))).toBe("E2eeSigchainInvalid:signature");
+    expect(await refusal(() => verifyServed(w, w.bobA, { pin: null }))).toBe("E2eeSigchainInvalid:signature");
     // A complete, validly signed org_init by an accomplice: the root is not the one learned out of band (or pinned).
     const accomplice = makeUser(w.ana.id);
     const swapped = signLink({ chain: "org", entity: w.orgId, chainGen: 1, seq: 1, prevHash: null, time: 0, event: { type: "org_init", orgId: w.orgId, orgRootKey: pub(otherRoot), creatorUserId: w.ana.id, creatorMasterKey: pub(accomplice.master) }, signers: [signer(otherRoot), signer(accomplice.master)] });
