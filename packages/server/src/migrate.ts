@@ -35,7 +35,7 @@ import {
   type TableStorage,
 } from "./ddl.ts";
 import { STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
-import { isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
+import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
@@ -63,10 +63,12 @@ export type MigrationStep =
       /**
        * `.e2ee()` changes refused over encrypted documents (their count in `reason`), named for the deploy guards that
        * may relax them with an explicit flag (docs/design/e2ee.md §7.1, PR 7): `field` an encrypted field leaves the
-       * encrypted set or the document, `scope` the scope changes, `wkm` an accepted mode is dropped, `files` the
-       * table's last file field goes (encrypted documents' `_e2ee.files` would no longer be counted).
+       * encrypted set or the document, or the payload's contract changes (a type no longer accepting the old values,
+       * optional to required, a new required encrypted field), `scope` the scope changes, `wkm` an accepted mode is
+       * dropped, `files` the table's last file field goes (encrypted documents' `_e2ee.files` would no longer be
+       * counted), `blindIndex` a blind index changes its `{ field, normalize }` while documents hold its `_bi_*`.
        */
-      e2ee?: "field" | "scope" | "wkm" | "files";
+      e2ee?: "field" | "scope" | "wkm" | "files" | "blindIndex";
     };
 
 export type MigrationPlan = { fromVersion: string | null; toVersion: string; steps: MigrationStep[]; ok: boolean };
@@ -371,6 +373,31 @@ function planTable(
     if (shapeHasFiles(prev.document) && !shapeHasFiles(t.document)) {
       const n = count(`${SEALED} AND json_array_length("_e2ee", '$.files') > 0`);
       if (n) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "files", reason: `the table's last file field goes but ${n} encrypted document(s) reference files in _e2ee.files (their refcounts would never be released; ${data})` });
+    }
+    // The payload's contract (docs/design/e2ee.md §7.1): the stored document has no encrypted field ("required") or
+    // only optional ones ("optional"), so the field rules below never see it. An encrypted field still encrypted must
+    // keep accepting every value the old envelopes hold: same shape or widened (`shapeAccepts`), optional or made
+    // optional. A field that becomes a required encrypted one (new, or from clear) is missing from every old payload.
+    // Adding an optional encrypted field, or relaxing one to optional, opens the old envelopes fine and is accepted.
+    for (const field of t.e2ee.fields) {
+      const f = t.document.fields[field]!;
+      const pf = was.has(field) ? prev.document.fields[field] : undefined;
+      let what: string | undefined;
+      if (!pf) {
+        if (!f.optional) what = `field ${field} becomes a required encrypted field but the old payloads do not hold it`;
+      } else if (!same(pf, f)) {
+        if (pf.optional && !f.optional) what = `encrypted field ${field} becomes required but old payloads may not hold it`;
+        else if (!shapeAccepts(pf.shape, f.shape)) what = `encrypted field ${field} changes type (old payloads would open outside the schema)`;
+      }
+      if (what && nSealed()) refuse.push({ op: "refuse", table, field, e2ee: "field", reason: `${what}; ${nSealed()} encrypted document(s) are sealed with the old payload (${data})` });
+    }
+    // A blind index computed by the clients the old way (another field, another normalization) would match wrongly.
+    for (const [name, pb] of Object.entries(prev.e2ee.blindIndexes ?? {})) {
+      const b = t.e2ee.blindIndexes?.[name];
+      if (!b || (b.field === pb.field && b.normalize === pb.normalize)) continue;
+      const column = blindIndexField(name);
+      const n = have.columns.has(column) ? count(`${q(column)} IS NOT NULL`) : 0;
+      if (n) refuse.push({ op: "refuse", table, field: column, e2ee: "blindIndex", reason: `blind index ${name} changes ({ field, normalize }) but ${n} document(s) hold a ${column} computed the old way (recompute or clear them first: a data migration)` });
     }
   }
 

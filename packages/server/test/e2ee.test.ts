@@ -902,10 +902,67 @@ describe("planner: .e2ee() changes over encrypted documents are refused with the
     const b = boot(before);
     // Documents of another mode / scope than the one dropped do not count.
     const wkm = kind === "wkm" ? "hpke-x25519" : "scope-aes-gcm";
+    if (kind === "wkm") {
+      // Only the retained mode's documents: nothing to refuse. Beside an HPKE one: the count is the HPKE ones alone.
+      const kept = boot(before);
+      kept.ins({ mailboxId: "mbx_1", _e2ee: env() });
+      expect(plan(kept.driver, after).ok).toBe(true);
+      b.ins({ mailboxId: "mbx_1", _e2ee: env() });
+    }
     b.ins({ mailboxId: "mbx_1", _e2ee: env("mailbox:mbx_1", { wkm }) });
     const p = plan(b.driver, after);
     expect(p.ok).toBe(false);
     expect(refusals(p)).toContainEqual(expect.objectContaining({ e2ee: kind, reason: expect.stringMatching(re) }));
+  });
+
+  // The payload's contract (§7.1): what old envelopes hold must stay valid once decrypted, and old `_bi_*` must match.
+  const BI = "A".repeat(22);
+  const contract: Array<[string, SchemaDefinition<any, any>, SchemaDefinition<any, any>, RegExp, string, object?]> = [
+    ["an encrypted field changing type", tbl(files, base), tbl({ ...files, subject: v.number() }, base), /encrypted field subject changes type .* 1 encrypted document/, "field"],
+    ["an encrypted field becoming required", tbl(files, base), tbl({ ...files, body: v.string() }, base), /encrypted field body becomes required .* 1 encrypted document/, "field"],
+    [
+      "a new required encrypted field (exclude)",
+      tbl(files, { mode: "required", scope, exclude: ["mailboxId"] }),
+      tbl({ ...files, extra: v.string() }, { mode: "required", scope, exclude: ["mailboxId"] }),
+      /field extra becomes a required encrypted field .* 1 encrypted document/,
+      "field",
+    ],
+    ["a field in clear becoming a required encrypted one", tbl({ ...files, tag: v.optional(v.string()) }, base), tbl({ ...files, tag: v.string() }, { ...base, fields: [...base.fields, "tag"] }), /field tag becomes a required encrypted field/, "field"],
+    [
+      "a blind index changing its normalization",
+      tbl(files, { ...base, blindIndexes: { s: { field: "subject" } } }),
+      tbl(files, { ...base, blindIndexes: { s: { field: "subject", normalize: "lowercase" } } }),
+      /blind index s changes .* 1 document\(s\) hold a _bi_s/,
+      "blindIndex",
+      { _bi_s: BI },
+    ],
+    [
+      "a blind index changing its field",
+      tbl(files, { ...base, blindIndexes: { s: { field: "subject" } } }),
+      tbl(files, { ...base, blindIndexes: { s: { field: "body" } } }),
+      /blind index s changes .* 1 document\(s\) hold a _bi_s/,
+      "blindIndex",
+      { _bi_s: BI },
+    ],
+  ];
+  test.each(contract)("the payload's contract: %s is refused with encrypted documents, accepted without", (_name, before, after, re, kind, extra) => {
+    expect(plan(boot(before).driver, after).ok).toBe(true);
+    const b = boot(before);
+    b.ins({ mailboxId: "mbx_1", _e2ee: env(), ...extra });
+    const p = plan(b.driver, after);
+    expect(p.ok).toBe(false);
+    expect(refusals(p)).toContainEqual(expect.objectContaining({ e2ee: kind, reason: expect.stringMatching(re) }));
+  });
+
+  test("the payload's contract: a new optional encrypted field, relaxing to optional and widening are accepted with encrypted documents", () => {
+    const b = boot(tbl(files, { ...base, blindIndexes: { s: { field: "subject" } } }));
+    b.ins({ mailboxId: "mbx_1", _e2ee: env() });
+    const ok = (doc: object, cfg: object) => expect(plan(b.driver, tbl(doc, cfg))).toMatchObject({ ok: true });
+    ok({ ...files, extra: v.optional(v.string()) }, { ...base, fields: [...base.fields, "extra"], blindIndexes: { s: { field: "subject" } } });
+    ok({ ...files, subject: v.optional(v.string()) }, { ...base, blindIndexes: { s: { field: "subject" } } });
+    ok({ ...files, body: v.optional(v.union(v.string(), v.number())) }, { ...base, blindIndexes: { s: { field: "subject" } } });
+    // A blind index changing with no document holding its column: nothing computed the old way.
+    ok(files, { ...base, blindIndexes: { s: { field: "subject", normalize: "lowercase" } } });
   });
 
   test("(c) the last file field going while an encrypted document references files", () => {
