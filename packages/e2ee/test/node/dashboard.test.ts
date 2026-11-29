@@ -1,10 +1,11 @@
 // The e2ee dashboard screen's counters (dashboard.ts) over the real engine: review of PR 8 (N6 and Mira's threads).
-// A counter is a capped read shown as "10000+" above the cap, never a page of 200 rows filtered after, and per log /
-// per user through the tables' indexes.
+// A counter is a capped read shown as "1000+" above the cap, never a page of 200 rows filtered after, and per log /
+// per user through the tables' indexes; every read of one screen query shares one budget (DASHBOARD_READ_BUDGET), so a
+// busy shard never makes the screen throw TooManyDocumentsRead (second fix round, N6).
 import { defineSchema, defineTable, queryGeneric, v, anyApi } from "@freecorps/ember-server";
 import { emberTest } from "@freecorps/ember-testing";
 import { expect, it } from "vitest";
-import { directory, kt, overview, revocations } from "../../src/dashboard.ts";
+import { DASHBOARD_READ_BUDGET, directory, kt, overview, revocations } from "../../src/dashboard.ts";
 
 const any = v.any();
 const schema = defineSchema({
@@ -66,11 +67,51 @@ it("KT pending and blocked are counted per log, each capped on its own", async (
     for (let i = 0; i < 3; i++) ctx.db.insert("kt_pending", { logId: "quiet", chain: "u", entity: `q${i}`, prio: 1 });
     ctx.db.insert("kt_blocked", { logId: "quiet", chain: "u", entity: "b" });
   });
-  for (let batch = 0; batch < 3; batch++) {
+  await t.run(async (ctx: any) => {
+    for (let i = 0; i < 1001; i++) ctx.db.insert("kt_pending", { logId: "busy", chain: "u", entity: `e${i}`, prio: 1 });
+  });
+  const logs = await t.query(api.d.kt, {});
+  expect(logs.map((l: any) => [l.logId, l.pending, l.blocked])).toEqual([["busy", "1000+", 0], ["quiet", 3, 1]]);
+});
+
+const insertMany = async (t: ReturnType<typeof emberTest>, n: number, row: (i: number) => [string, Record<string, unknown>]) => {
+  for (let at = 0; at < n; at += 3000) {
     await t.run(async (ctx: any) => {
-      for (let i = 0; i < 3335; i++) ctx.db.insert("kt_pending", { logId: "busy", chain: "u", entity: `e${batch}-${i}`, prio: 1 });
+      for (let i = at; i < Math.min(n, at + 3000); i++) ctx.db.insert(...row(i));
     });
   }
+};
+
+it("overview on a busy shard (9,000 grants and 9,000 members) stays below the read limit", async () => {
+  const t = emberTest({ schema, modules });
+  await insertMany(t, 9000, (i) => ["e2ee_grants", { gid: `g${i}` }]);
+  await insertMany(t, 9000, (i) => ["org_members", { userId: `u${i}` }]);
+  // Used to read up to 10,001 rows per counter: 18,002 here, above the 16,384 documents of one transaction.
+  expect(await t.query(api.d.overview, {})).toMatchObject({ grants: "1000+", members: "1000+", scopes: 0, orgs: 0 });
+}, 120_000);
+
+it("KT with two busy logs (9,000 pending each) stays below the read limit", async () => {
+  const t = emberTest({ schema, modules });
+  await t.run(async (ctx: any) => {
+    ctx.db.insert("kt_log", { logId: "a", treeSize: 1, timestamp: 1 });
+    ctx.db.insert("kt_log", { logId: "b", treeSize: 1, timestamp: 1 });
+  });
+  for (const logId of ["a", "b"]) await insertMany(t, 9000, (i) => ["kt_pending", { logId, chain: "u", entity: `e${i}`, prio: 1 }]);
   const logs = await t.query(api.d.kt, {});
-  expect(logs.map((l: any) => [l.logId, l.pending, l.blocked])).toEqual([["busy", "10000+", 0], ["quiet", 3, 1]]);
-});
+  expect(logs.map((l: any) => [l.logId, l.pending])).toEqual([["a", "1000+"], ["b", "1000+"]]);
+}, 120_000);
+
+it("many busy users share one read budget: the ones past it read as a lower bound (n+), never a throw", async () => {
+  const t = emberTest({ schema, modules });
+  const users = Math.ceil(DASHBOARD_READ_BUDGET / 1001) + 2; // 14 users of 1,001 devices: 14,014 rows to count
+  await t.run(async (ctx: any) => {
+    for (let u = 0; u < users; u++) ctx.db.insert("users", { userId: `u${String(u).padStart(2, "0")}`, chainGen: 0, seq: 1 });
+  });
+  await insertMany(t, users * 1001, (i) => ["user_devices", { userId: `u${String(Math.floor(i / 1001)).padStart(2, "0")}`, deviceId: `d${i}` }]);
+  const dir = await t.query(api.d.directory, {});
+  expect(dir).toHaveLength(users);
+  expect(dir.slice(0, 11).every((u: any) => u.devices === "1000+")).toBe(true);
+  // The budget ran out in the 12th user: what it read, with a +, then "0+" (not counted), never an exact-looking 0.
+  expect(dir.slice(11).map((u: any) => u.devices)).toEqual([`${DASHBOARD_READ_BUDGET - 14 - 11 * 1001}+`, "0+", "0+"]);
+  expect(dir.slice(11).every((u: any) => String(u.revoked).endsWith("+"))).toBe(true);
+}, 120_000);

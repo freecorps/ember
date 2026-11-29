@@ -36,33 +36,54 @@ type Ctx = { db: unknown };
 
 /** Rows shown per table (the screen is a glance, not an export). */
 export const DASHBOARD_ROWS = 200;
-/** A counter reads at most this many rows and shows `"10000+"` above it (never a truncated number as if exact). */
-export const DASHBOARD_COUNT_CAP = 10_000;
+/** A counter reads at most this many rows and shows `"1000+"` above it (never a truncated number as if exact). */
+export const DASHBOARD_COUNT_CAP = 1_000;
+/**
+ * Rows one screen query reads at most, every counter and table of it together: far below the engine's limit of
+ * 16,384 documents per transaction, however busy the shard (many logs, many users). A counter the budget cuts short
+ * shows what it read with a `+` (`"340+"`, `"0+"`), never a number as if exact.
+ */
+export const DASHBOARD_READ_BUDGET = 12_000;
 
 const q = (ctx: Ctx, table: string): Q => (ctx.db as Db).query(table);
 const rows = (ctx: Ctx, table: string, n = DASHBOARD_ROWS): Row[] => q(ctx, table).take(n);
 const fp = (b: unknown): string | null => (b instanceof Uint8Array ? Array.from(b.subarray(0, 8), (x) => x.toString(16).padStart(2, "0")).join("") : null);
-/** `n` rows of a capped read as the counter shows it. */
-const capped = (n: number, cap = DASHBOARD_COUNT_CAP): number | string => (n > cap ? `${cap}+` : n);
-const count = (ctx: Ctx, table: string, cap = DASHBOARD_COUNT_CAP): number | string => capped(rows(ctx, table, cap + 1).length, cap);
+
+/** The reads left to one screen query (`DASHBOARD_READ_BUDGET`), shared by everything it reads. */
+class Budget {
+  private left = DASHBOARD_READ_BUDGET;
+  /** At most `n` rows of `query`, fewer when the budget is short; `short`: the budget, not the data, stopped it. */
+  take(query: Q, n: number): { rows: Row[]; short: boolean } {
+    const k = Math.max(0, Math.min(n, this.left));
+    const got = k > 0 ? query.take(k) : [];
+    this.left -= got.length;
+    return { rows: got, short: k < n && got.length === k };
+  }
+  /** A counter: up to `DASHBOARD_COUNT_CAP`, `"1000+"` above it, `"n+"` when the budget ran out first. */
+  count(query: Q): number | string {
+    const r = this.take(query, DASHBOARD_COUNT_CAP + 1);
+    return counted(r.rows.length, r.short);
+  }
+}
+const counted = (n: number, short: boolean): number | string => (n > DASHBOARD_COUNT_CAP ? `${DASHBOARD_COUNT_CAP}+` : short ? `${n}+` : n);
 /** A pending revocation: `resolvedSeq` is set (to the `remove_member` link's seq) once it is signed, never before. */
 const unresolved = (f: Filter) => f.eq(f.field("resolvedSeq"), undefined);
 const isUnresolved = (r: Row) => r.resolvedSeq === undefined || r.resolvedSeq === null;
 
 /** Counters of the shard. */
 export function overview(ctx: Ctx) {
-  const states = rows(ctx, "org_state");
+  const b = new Budget();
   return {
-    orgs: states.length,
-    scopes: count(ctx, "scopes"),
-    members: count(ctx, "org_members"),
-    grants: count(ctx, "e2ee_grants"),
+    orgs: b.count(q(ctx, "org_state")),
+    scopes: b.count(q(ctx, "scopes")),
+    members: b.count(q(ctx, "org_members")),
+    grants: b.count(q(ctx, "e2ee_grants")),
     // A filtered read (pushed down to SQL), capped like the other counters: not a page of the table filtered after.
-    pendingRevocations: capped(q(ctx, "pending_revocations").filter(unresolved).take(DASHBOARD_COUNT_CAP + 1).length),
-    users: count(ctx, "users"),
-    devices: count(ctx, "user_devices"),
-    ktLogs: rows(ctx, "kt_log").length,
-    migrationJobs: rows(ctx, "migration_jobs").length,
+    pendingRevocations: b.count(q(ctx, "pending_revocations").filter(unresolved)),
+    users: b.count(q(ctx, "users")),
+    devices: b.count(q(ctx, "user_devices")),
+    ktLogs: b.count(q(ctx, "kt_log")),
+    migrationJobs: b.count(q(ctx, "migration_jobs")),
   };
 }
 
@@ -102,12 +123,22 @@ export function scopes(ctx: Ctx) {
  * page of every device matched in memory. In sharded mode pick the user's `e2ee_dir:` shard to see them.
  */
 export function directory(ctx: Ctx) {
+  const b = new Budget();
   const of = (table: "users" | "dir_users") =>
-    rows(ctx, table).map((u) => {
-      const mine = q(ctx, table === "users" ? "user_devices" : "dir_user_devices")
-        .withIndex("by_user", (r) => r.eq("userId", u.userId))
-        .take(DASHBOARD_COUNT_CAP + 1);
-      return { _id: u._id, userId: u.userId, chainGen: u.chainGen, seq: u.seq, suite: u.suite ?? null, devices: capped(mine.length), revoked: capped(mine.filter((d) => d.revoked === true).length) };
+    b.take(q(ctx, table), DASHBOARD_ROWS).rows.map((u) => {
+      const mine = b.take(
+        q(ctx, table === "users" ? "user_devices" : "dir_user_devices").withIndex("by_user", (r) => r.eq("userId", u.userId)),
+        DASHBOARD_COUNT_CAP + 1,
+      );
+      return {
+        _id: u._id,
+        userId: u.userId,
+        chainGen: u.chainGen,
+        seq: u.seq,
+        suite: u.suite ?? null,
+        devices: counted(mine.rows.length, mine.short),
+        revoked: counted(mine.rows.filter((d) => d.revoked === true).length, mine.short || mine.rows.length > DASHBOARD_COUNT_CAP),
+      };
     });
   return of("users").concat(of("dir_users"));
 }
@@ -119,15 +150,11 @@ export function revocations(ctx: Ctx) {
 
 /** Key Transparency logs of this shard: size, last STH time, batch state. Never the log's signing key. */
 export function kt(ctx: Ctx) {
-  // Per log, through each table's index on `logId` and capped per log: one busy log never starves the others, and a
-  // count above the cap reads "10000+".
-  const per = (table: "kt_pending" | "kt_blocked", logId: unknown) =>
-    capped(
-      q(ctx, table)
-        .withIndex(table === "kt_pending" ? "by_order" : "by_entity", (r) => r.eq("logId", logId))
-        .take(DASHBOARD_COUNT_CAP + 1).length,
-    );
-  return rows(ctx, "kt_log").map((l) => ({
+  // Per log, through each table's index on `logId` and capped per log (a count above the cap reads "1000+"), all of
+  // it within the query's read budget: one busy log reads at most the cap, and many logs never pass the read limit.
+  const b = new Budget();
+  const per = (table: "kt_pending" | "kt_blocked", logId: unknown) => b.count(q(ctx, table).withIndex(table === "kt_pending" ? "by_order" : "by_entity", (r) => r.eq("logId", logId)));
+  return b.take(q(ctx, "kt_log"), DASHBOARD_ROWS).rows.map((l) => ({
     _id: l._id,
     logId: l.logId,
     treeSize: l.treeSize,
