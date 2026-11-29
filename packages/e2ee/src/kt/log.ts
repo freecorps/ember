@@ -323,6 +323,9 @@ export function ktInstallPolicy(root: RootConfig): KtWitnessPolicy {
     ...(root.kt?.legacyUntil !== undefined ? { legacyUntil: root.kt.legacyUntil } : {}),
     costPerSubmission: ktLimitsOf(root.kt).costPerSubmission,
     maxBodyBytes: root.kt?.witnessMaxBodyBytes ?? KT_WITNESS_MAX_BODY_BYTES,
+    epochsPerSubmission: ktLimitsOf(root.kt).epochsPerSubmission,
+    updatesPerEpoch: ktLimitsOf(root.kt).updatesPerEpoch,
+    linksPerUpdate: ktLimitsOf(root.kt).linksPerStep,
   });
 }
 
@@ -771,7 +774,16 @@ const PENDING_PER_BATCH = 512;
  * size, a log restored from an older backup; `equivocation`: another STH at the same size): an error for the
  * operator, never retried nor reported as caught up.
  */
-type RelayOutcome = { status: "ok" | "backlog" | "unavailable" | "refused" | "config" | "diverged"; code?: string; reason?: string; witnessSize?: number; policy?: KtWitnessPolicy; mismatch?: string };
+type RelayOutcome = {
+  status: "ok" | "backlog" | "unavailable" | "refused" | "config" | "diverged";
+  code?: string;
+  reason?: string;
+  witnessSize?: number;
+  policy?: KtWitnessPolicy;
+  mismatch?: string;
+  /** The witness answered, but not its policy (`GET /policy` failed or was malformed). */
+  policyFailed?: boolean;
+};
 
 /** Two STHs state the same head (size, roots, time, log key; the signature aside: a hybrid one is randomized). */
 const sameStatement = (x: SignedSth, y: SignedSth): boolean =>
@@ -1033,23 +1045,32 @@ export const ktFunctions = {
    * witness that is unreachable or refusing is retried with backoff (`RELAY_BACKOFF_MS`, one retry chain per log),
    * whether or not anything is appended meanwhile, and so are a witness seen with a policy that gates this install
    * (`config` with a policy) and a divergence (`diverged`): both wait for the operator, re-read slowly, never in a loop
-   * (a batch asks the relay only for a policy not seen yet). No secret or a bad URL (`config` without a policy) is not
-   * retried: it waits for the operator (the next batch relays again).
+   * (a batch asks the relay only for a policy not seen yet), and a witness that answered but not its policy while none
+   * is kept for it (`policyFailed`: the gated batch resumes once one comes). No secret or a bad URL (`config` without
+   * a policy) is not retried: it waits for the operator (the next batch relays again). `witnessUrl`: the witness the
+   * relay used (a policy is kept under it, and counts only while it is the configured one, as `creatorConfirmed`).
    */
   relayed: mutation({
-    args: { logId: v.string(), attempt: v.number(), outcome: v.any() },
+    args: { logId: v.string(), attempt: v.number(), outcome: v.any(), witnessUrl: v.optional(v.string()) },
     returns: v.null(),
     handler: (ctx, a) => {
       const c = ctx as unknown as KtCtx;
       const db = c.db as LooseDb;
       const o = a.outcome as RelayOutcome;
       const r = relayRow(db, a.logId);
+      const url = configOf(c)?.witnessUrl;
+      // The policy kept for the configured witness (one the relay read from another, earlier witness never replaces it).
+      const cached = r?.policy && r.policyUrl === url ? { policy: r.policy, policyUrl: r.policyUrl } : null;
+      const fresh = o.policy && a.witnessUrl !== undefined && (a.witnessUrl === url || !cached) ? { policy: o.policy, policyUrl: a.witnessUrl } : null;
+      const keep = fresh ?? cached ?? {};
+      const noPolicy = o.policyFailed === true && !(fresh && fresh.policyUrl === url) && !cached;
       let retryAt = r?.retryAt as number | undefined;
       let attempt = 0;
       if (o.status === "backlog") c.scheduler?.runAfter(0, SUBMIT, { logId: a.logId });
-      // Backoff also for a witness seen with a policy that gates this install (`config` with a policy) and for a
-      // divergence: both wait for an operator, and are re-read slowly, never in a loop.
-      else if (o.status === "unavailable" || o.status === "refused" || o.status === "diverged" || (o.status === "config" && o.policy !== undefined)) {
+      // Backoff also for a witness seen with a policy that gates this install (`config` with a policy), for a
+      // divergence, and for a policy still missing: they wait for an operator or the witness, re-read slowly, never
+      // in a loop.
+      else if (o.status === "unavailable" || o.status === "refused" || o.status === "diverged" || (o.status === "config" && o.policy !== undefined) || noPolicy) {
         attempt = a.attempt + 1;
         if (retryAt === undefined || retryAt <= c.now) {
           const delay = RELAY_BACKOFF_MS(a.attempt);
@@ -1057,16 +1078,14 @@ export const ktFunctions = {
           c.scheduler?.runAfter(delay, SUBMIT, { logId: a.logId, attempt });
         }
       } else retryAt = undefined;
-      const url = configOf(c)?.witnessUrl;
       // The witness's policy, kept once seen, with the URL it came from (the append gates read it for that witness only).
-      const keep = o.policy ? { policy: o.policy, ...(url ? { policyUrl: url } : {}) } : r?.policy && r.policyUrl === url ? { policy: r.policy, policyUrl: r.policyUrl } : {};
       const doc = {
         logId: a.logId,
         at: c.now,
         status: o.status,
         attempt,
         ...(o.code ? { code: o.code } : {}),
-        ...(o.reason ? { reason: o.reason } : {}),
+        ...(o.reason ? { reason: o.reason } : noPolicy && o.status === "ok" ? { reason: "policy" } : {}),
         ...(o.witnessSize !== undefined ? { witnessSize: o.witnessSize } : {}),
         ...(retryAt !== undefined ? { retryAt } : {}),
         ...keep,
@@ -1076,7 +1095,7 @@ export const ktFunctions = {
       else db.insert("kt_relay", doc);
       // A log whose batches waited for this witness's policy: a batch now (it decides again with the policy).
       const lr = logRow(db, a.logId);
-      if (o.policy && lr && lr.gate !== undefined && lr.scheduled !== true && batchPolicy(c, a.logId).gate === null && db.query("kt_pending").withIndex("by_order", (q) => q.eq("logId", a.logId)).first()) {
+      if (fresh && lr && lr.gate !== undefined && lr.scheduled !== true && batchPolicy(c, a.logId).gate === null && db.query("kt_pending").withIndex("by_order", (q) => q.eq("logId", a.logId)).first()) {
         db.patch(lr._id, { scheduled: true, scheduledAt: c.now });
         c.scheduler?.runAfter(0, PUBLISH, { logId: a.logId });
       }
@@ -1103,13 +1122,14 @@ export const ktFunctions = {
       if (w === "url" || w === "secret") outcome = { status: "config", reason: w };
       else if (w) {
         let size = 0;
-        let seen: { policy?: KtWitnessPolicy; mismatch?: string } = {};
+        let seen: { policy?: KtWitnessPolicy; mismatch?: string; policyFailed?: boolean } = {};
         try {
           if (w.policy) {
-            // Best effort: a witness without `/policy` (or with a malformed one) is compared by its refusals only.
+            // A witness whose `/policy` fails (or is malformed) is compared by its refusals; `kt.relayed` retries the
+            // read with backoff while it keeps no policy for it (the batch waits for one).
             const policy = await w.policy().catch(() => undefined);
             const mismatch = policy ? ktPolicyMismatch(ktInstallPolicy(root), policy) : null;
-            seen = { ...(policy ? { policy } : {}), ...(mismatch ? { mismatch } : {}) };
+            seen = { ...(policy ? { policy } : { policyFailed: true }), ...(mismatch ? { mismatch } : {}) };
           }
           const mismatch = seen.mismatch;
           const theirs = await w.highest(a.logId);
@@ -1143,7 +1163,7 @@ export const ktFunctions = {
           outcome = code && !(code === "KtWitnessRequired" && reason === "unavailable") ? { status: "refused", code, ...(reason ? { reason } : {}), witnessSize: size, ...seen } : { status: "unavailable", witnessSize: size, ...seen };
         }
       }
-      await c.runMutation(RELAYED, { logId: a.logId, attempt: a.attempt ?? 0, outcome });
+      await c.runMutation(RELAYED, { logId: a.logId, attempt: a.attempt ?? 0, outcome, witnessUrl: cfg.witnessUrl });
       return outcome.status === "ok" || outcome.status === "backlog" || outcome.status === "config" ? (outcome.witnessSize ?? null) : null;
     },
   }),

@@ -33,6 +33,7 @@ export function makeApp(o: { kt?: boolean; directoryMode?: "replicated" | "shard
       submission: queryGeneric({ args: { logId: v.string(), fromSize: v.number() }, handler: (ctx: any, x: any) => e2ee.ktSubmission(ctx, x.logId, x.fromSize) }),
       status: queryGeneric({ args: { logId: v.string() }, handler: (ctx: any, x: any) => ctx.runQuery(components.e2ee.kt.status, { logId: x.logId }) }),
       publish: mutationGeneric({ args: { logId: v.string(), shrink: v.optional(v.number()) }, handler: (ctx: any, x: any) => ctx.runMutation(components.e2ee.kt.publish, x) }),
+      relayed: mutationGeneric({ args: { logId: v.string(), attempt: v.number(), outcome: v.any(), witnessUrl: v.optional(v.string()) }, handler: (ctx: any, x: any) => ctx.runMutation(components.e2ee.kt.relayed, x) }),
     },
   };
   return { app, e2ee, schema, modules, api: anyApi as unknown as ApiFromModules<typeof modules> };
@@ -65,7 +66,10 @@ export async function world(o: Parameters<typeof makeApp>[0] = {}) {
 export type W = Awaited<ReturnType<typeof world>>;
 export const as = (w: W, user: string) => w.t.withIdentity({ subject: user });
 
-/** Relays a log's submissions to the witness until it is caught up, returning the reads of each submission. */
+/**
+ * Relays a log's submissions to the witness until it is caught up, returning the reads of each submission. A witness
+ * ahead of the local log (no submission from its size either) is a divergence, never "caught up": it throws.
+ */
 export async function relay(w: W, logId: string, shard: { shard: string }) {
   w.clock.now = w.t.now();
   const reads: number[] = [];
@@ -73,7 +77,11 @@ export async function relay(w: W, logId: string, shard: { shard: string }) {
     const size = (await w.witness.highest(logId))?.treeSize ?? 0;
     const { value, stats } = await w.t.measure(() => w.t.query(w.api.kt.submission, { logId, fromSize: size }, shard));
     const sub = value as KtSubmission | null;
-    if (!sub) return { size, reads };
+    if (!sub) {
+      const local = ((await w.t.query(w.api.kt.status, { logId }, shard)) as { treeSize: number }).treeSize;
+      if (size > local) throw new Error(`relay: the witness (size ${size}) is ahead of the local log (size ${local})`);
+      return { size, reads };
+    }
     reads.push(stats.documentsRead);
     await w.witness.submit(sub);
   }
