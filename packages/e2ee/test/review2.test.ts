@@ -194,6 +194,12 @@ describe("SF5: openSharedItem opens the item asked for, never another one the se
     let calls = 0;
     await rejectsWith(openSharedItem({ ...base, item: msg("msg_01"), fetch: async () => (calls++, other) }), "E2eeGrantInvalid", { reason: "item" });
     expect(calls).toBe(1);
+    // The requested doc, a MALFORMED envelope and another item's valid grant: still refused at once by the grant's item
+    // (the envelope's parse error does not hide it into the retries).
+    calls = 0;
+    const broken = { doc: asked.doc, envelope: { __e2ee: 1, broken: true }, grant: other.grant };
+    await rejectsWith(openSharedItem({ ...base, item: msg("msg_01"), fetch: async () => (calls++, broken) }), "E2eeGrantInvalid", { reason: "item" });
+    expect(calls).toBe(1);
     const opened = await openSharedItem({ ...base, item: msg("msg_01"), fetch: async () => asked });
     expect(opened.fields.body).toBe("what bob may read");
     expect(opened.item).toEqual(msg("msg_01"));

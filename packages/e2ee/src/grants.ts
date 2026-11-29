@@ -572,15 +572,20 @@ export async function openSharedItem<T extends Record<string, unknown> = Record<
     if (typeof snap !== "object" || snap === null || !sameItem(snap.doc)) throw grantInvalid("item");
     let envelope: ReturnType<typeof parseEnvelope> | undefined;
     let body: GrantBody | undefined;
-    try {
-      envelope = parseEnvelope(snap.envelope);
-      body = parseGrant(snap.grant);
-      malformed = undefined;
-    } catch (e) {
-      // Only this package's format errors are a snapshot to fetch again; anything else is not ours to swallow.
-      if (!isOwnErrorCode(e, "E2eeInvalidEnvelope") && !isOwnErrorCode(e, "E2eeInvalidInput") && !isOwnErrorCode(e, "E2eeGrantInvalid") && !isOwnErrorCode(e, "E2eeUnsupported")) throw e;
-      malformed = e;
-    }
+    malformed = undefined;
+    // Each parsed on its own: a malformed envelope never hides the grant's item check below (nor the other way round).
+    // Only this package's format errors are a snapshot to fetch again; anything else is not ours to swallow.
+    const parsed = <R>(fn: () => R): R | undefined => {
+      try {
+        return fn();
+      } catch (e) {
+        if (!isOwnErrorCode(e, "E2eeInvalidEnvelope") && !isOwnErrorCode(e, "E2eeInvalidInput") && !isOwnErrorCode(e, "E2eeGrantInvalid") && !isOwnErrorCode(e, "E2eeUnsupported")) throw e;
+        malformed ??= e;
+        return undefined;
+      }
+    };
+    body = parsed(() => parseGrant(snap.grant));
+    envelope = parsed(() => parseEnvelope(snap.envelope));
     // A grant of another item is tampering too, whatever its `kc`: refused now, before the commitment comparison
     // that would otherwise send it into the retries (and end as `E2eeKeyMissing`).
     if (body && !sameItem(body.item)) throw grantInvalid("item");
