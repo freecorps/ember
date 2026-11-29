@@ -1,11 +1,13 @@
 # @freecorps/ember-e2ee
 
-End-to-end encryption and zero-access sealing for [Ember](https://github.com/freecorps/ember). This release is the
-cryptographic core: AES-256-GCM envelopes bound to their document by a canonical AAD, HPKE key wrapping (classic
-X25519 and post-quantum hybrid **X-Wing** = X25519 + ML-KEM-768), hybrid **Ed25519 + ML-DSA-65** signatures, scrypt
-and blind indexes. Pure JS (`@noble/*`) + WebCrypto: the same code runs in Cloudflare Workers, browsers, Node and
-React Native / Expo Go. The server side of the schema integration (`.e2ee()`, below) is in `@freecorps/ember-server`;
-the `e2eeComponent`, key custody and the client plugin come in later releases (design:
+End-to-end encryption and zero-access sealing for [Ember](https://github.com/freecorps/ember): AES-256-GCM envelopes
+bound to their document by a canonical AAD, HPKE key wrapping (classic X25519 and post-quantum hybrid **X-Wing** =
+X25519 + ML-KEM-768), hybrid **Ed25519 + ML-DSA-65** signatures, scrypt and blind indexes; signed **sigchains** for
+users and orgs with pinning and anti-downgrade, the key tree `User → Org → Scope → DEK` with keyboxes, O(1) **grants**
+(users, teams, other orgs, `#k=` links with an optional password), Org Admin Recovery, and the server component that
+stores all of it without ever seeing a key in clear. Pure JS (`@noble/*`) + WebCrypto: the same code runs in
+Cloudflare Workers, browsers, Node and React Native / Expo Go. The server side of the schema integration (`.e2ee()`)
+is in `@freecorps/ember-server`; key custody (PR 4) and the client plugin (PR 5) come next (design:
 [`docs/design/e2ee.md`](../../docs/design/e2ee.md)).
 
 ```sh
@@ -19,7 +21,12 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/envelope` | `E2eeEnvelope` type, `e2eeEnvelopeValidator` (`v.*`), `isE2eeEnvelope`, `PlainOrEncrypted<T>`. **No cryptography.** The same objects as `@freecorps/ember-server/e2ee-envelope` (what the engine checks every stored `_e2ee` with). | ~6 KiB gzip (the `v.*` validator) |
 | `@freecorps/ember-e2ee/seal` | `sealToPublicKey`: zero-access sealing to a scope's public key. Never handles a private key. | ~34 KiB gzip |
 | `@freecorps/ember-e2ee/crypto` | The primitives (below). | ~44 KiB gzip (all of it) |
-| `@freecorps/ember-e2ee` | Everything, plus `sealEnvelope` / `openEnvelope` and the errors. | |
+| `@freecorps/ember-e2ee/sigchain` | User and org sigchains: `signLink`, `verifyUserSigchain`, `verifyOrgSigchain`, pins, `plaintextAllowed`, `inspectOrg`. | ~40 KiB gzip |
+| `@freecorps/ember-e2ee/keys` | Scope secrets, keyboxes (`sealForMembers`, `openKeybox`), Org Admin Recovery, `E2eeKeyring` (zeroization). | ~36 KiB gzip |
+| `@freecorps/ember-e2ee/grants` | Grants (`createGrant`, `openSharedItem`) and `#k=` links (`createLinkGrant`, `openLink`, `buildLinkUrl`). | ~50 KiB gzip |
+| `@freecorps/ember-e2ee/component` | Server: `e2eeComponent` and the app-side `E2ee` helper. | |
+| `@freecorps/ember-e2ee/auth` | Server: Better Auth roles from the org shard's replicas, `e2eeAuthTriggers`. | |
+| `@freecorps/ember-e2ee` | Everything client-side, plus `sealEnvelope` / `openEnvelope` and the errors. | |
 
 ## Seal and open an envelope
 
@@ -118,6 +125,107 @@ export const send = mutation({
 Open with the table's modes: `expect: { wkm: manifest.tables.messages.e2ee.wkms }` (from the schema, never from the
 envelope). Rules, layout and costs: `docs/design/contracts.md` ("`.e2ee()` e `_e2ee`").
 
+## Sigchains, keys and grants (PR 3)
+
+```ts
+// ember/ember.config.ts — the component (tables in each org shard, the user directory replicated from global:main)
+export default defineApp().use(e2eeComponent, { config: { directoryMode: "replicated" } });
+// ember/triggers.ts — Better Auth member removed → pending revocation, no more keyboxes for them
+export default defineTriggers({ ...e2eeAuthTriggers(components.e2ee) });
+// ember/e2ee.ts — app functions over the helper (it reads the org, the caller and the role from Better Auth's replicas)
+const e2ee = new E2ee(components.e2ee, { directoryMode: "replicated" }); // the same mode as the install
+export const appendOrgLink = mutation({ shard: { org: fromAuth("org") }, args: { link: v.any() }, handler: (ctx, a) => e2ee.appendOrgLink(ctx, a.link) });
+```
+
+The server checks format, position (CAS), the Better Auth role, and runs the client verifier's own org rules
+(`checkOrgLink`: signers, member versions, epochs, roster and policy rules) over its own view of the chain, so for those
+shared rules it refuses what clients refuse (an insider with only a role cannot freeze it). An accepted append never
+replaces the client's verification: a reset taken through the veto window below still needs `acceptReset`, and after
+a signed `pq-hybrid` → `classic` the server takes classic links a pinned client withholds until `acceptPolicyChange`. An org `recovery_reset` needs a strict
+majority of the replaced generation's admins among its signers; for an org that lost every admin key, the install can
+opt into a veto window (`config: { orgResetWithoutQuorum: { delayMs } }`, at least 1 hour: the reset waits, an admin
+of Better Auth (not pending removal) who is also an admin of the chain vetoes with `E2ee.vetoOrgReset`, any signed link cancels it, the same link appended after the window is taken;
+clients still need `acceptReset`). Limit: the veto passes the Better Auth role gate, which the reset's owner controls,
+so an owner who first demotes every chain admin can let the window pass; enable the valve only where owners are
+trusted with that (a veto signed by a chain admin's key, independent of Better Auth, is a follow-up). A user's own `recovery_reset` is off by default (`config: { allowUserRecoveryReset: true }` plus
+`new E2ee(..., { recentAuth: (ctx) => … })`). User chains are capped (`config: { limits: { userLinks, linkBody } }`,
+defaults 4096 links and 16 KiB per link body). Chains, grants, keyboxes and devices are served in pages
+(`collectSigchainPages`), never truncated. A keybox row and a keybox page cursor name the chain generation
+(`chainGen`): a row sealed in another generation than the current one (a batch from before an org reset) or a cursor
+issued in one is `E2eeConflict { what: "generation" }` (re-verify the chain, seal again / page again from the start).
+
+User, org and device ids are at most `MAX_ID_BYTES` (128) UTF-8 bytes: the codec bounds them so a reset naming every
+admin fits a link. Better Auth's default ids (32 characters) fit; a custom `advanced.database.generateId` must stay
+within it, or onboarding fails with `E2eeInvalidInput { what: "id" }` (`signLink`) or `E2eeBadRequest { what: "id" }`
+(the `E2ee` helper).
+
+On the client, everything the server serves is verified before use:
+
+```ts
+import { verifyOrgSigchain, plaintextAllowed } from "@freecorps/ember-e2ee/sigchain";
+import { openKeybox, E2eeKeyring, clearKeysOnIdentityChange } from "@freecorps/ember-e2ee/keys";
+import { createGrant, openSharedItem, createLinkGrant, buildLinkUrl } from "@freecorps/ember-e2ee/grants";
+
+const links = (await collectSigchainPages("org", (fromSeq) => fetchOrgLinks({ fromSeq })))!.links;
+let org = verifyOrgSigchain(links, { orgId, pin }); // rollback, fork, forged admins/members, downgrades: refused
+savePin(org.pin); // also when policyChanged: it records the head seen (another link there later is a fork)
+if (org.status === "policyChanged" && (await askTheUser(org.policyChange))) {
+  // a signed weakening waits for confirmation; confirm THAT link (its hash), never "whatever is at seq n".
+  // Keep the accepted result (its state, effective policy and pin); on "no", keep the restricted view above.
+  org = verifyOrgSigchain(links, { orgId, pin: org.pin, acceptPolicyChange: org.policyChange });
+  savePin(org.pin);
+}
+// A keybox names the chain's generation; an HPKE recipient opens with its own KEM (recipient.kem), the secret is
+// checked against the key the chain signed for (scope, epoch), of the epoch's KEM.
+const signed = org.state.scopes.get(scope)!.epochs.get(epoch)!;
+const ref = { orgId, chainGen: org.state.chainGen, scope, epoch };
+const recipient = { kind: "user", userId: me, keyVersion, kem: myUserKey.kem } as const;
+const secret = await openKeybox({ ...ref, kem: signed.kem, recipient }, box.wrapped, myUserKey, signed);
+keyring.addScope(ref, secret, signed.kem); // the SIGNED epoch's KEM (X-Wing epochs open hpke-x25519-mlkem768)
+const sealWith = keyring.sealKey(org, scope); // the verified state's CURRENT epoch of this generation, or undefined
+const resolver = keyring.resolver({ orgId, chainGen: org.state.chainGen }); // for openEnvelope
+clearKeysOnIdentityChange(client, keyring); // sign-out / account switch zeroizes every key
+
+// Grants take the VERIFIED org: the target's key must be the one it signed, the grantor one of its members.
+const toBob = { kind: "user", userId: "bob", keyVersion: m.keyVersion, userKey: m.userKey }; // m = org.state.members.get("bob")
+const { grant } = await createGrant({ org: orgId, item, kc: envelope.kc, dek, to: toBob, grantor: { userId: me, signer }, now: Date.now(), verifiedOrg: org });
+// Opening names the item asked for (from the app's own context): another item the server answers with is refused.
+const opened = await openSharedItem({ item, fetch, grantor: grantorChain.state, key, now: Date.now(), verifiedOrg: org });
+const { gid, fragmentKey } = await createLinkGrant({ org: orgId, item, kc: envelope.kc, dek, password: "optional", grantor, now: Date.now(), verifiedOrg: org });
+const url = buildLinkUrl(`https://app.example/s/${gid}`, fragmentKey); // the key only in the #fragment
+```
+
+- **Sigchains:** canonical binary links (no JSON), a hash chain per generation, signatures `classic` (Ed25519) or
+  `pq-hybrid` (Ed25519 + ML-DSA-65, both required) under per-chain contexts. Devices must be signed by the Master
+  Identity Key (and their own key); org events by an admin valid in the chain; `org_init` by the org root key and the
+  creator. The pin `(chainGen, lastSeq, lastHash, rootKeyId, pinnedPolicy)` refuses rollback, forks and heads that do
+  not extend it; a new generation (`recovery_reset`, only `pin.chainGen + 1`, and on first contact too) needs explicit
+  acceptance (`strict`: out of band). `verifyUserSigchain` takes the verification mode explicitly.
+- **Keys:** one 32-byte secret per `(scope, epoch)` yields, with `(orgId, chainGen, scope, epoch)` in the HKDF info,
+  the Scope Key and an HPKE pair whose public key the chain signs; a keybox the server forged fails that check. After
+  an org reset, generation 2's keys are unrelated to generation 1's, and the keyring (indexed by `(orgId, chainGen,
+  scope, epoch)`) never hands out the old generation's epoch for sealing. In a `pq-hybrid` org no secret is sealed for
+  an X25519 key, nor (without `historic: true`) an X25519 epoch from before the switch: rotate it. New content waits
+  for that rotation too: `sealKey` returns `undefined` for an X25519 current epoch, and a `scope` grant to an X25519
+  epoch is `E2eeGrantInvalid { reason: "suite" }`. (`sealEnvelope` / `sealToPublicKey` are primitives that take a key,
+  not an org: seal org content only with `sealKey`, or with the key of an epoch the verified state allows.) Forward
+  revocation: `remove_member` + a new epoch sealed only for active members. Org Admin Recovery is opt-in in the signed
+  policy and visible in `inspectOrg`.
+- **Grants:** 0 extra rows for an item in its own scope (the DEK is in `_e2ee.wk`), 1 row per grant. Signed by the
+  grantor and bound to `(item, target, kc, gid)`; `share` is a compare-and-set on the item's current `kc`. Opening
+  through a grant gives `source: "dek"`: it proves how the DEK was obtained, not who wrote the payload. Both ends are
+  bound to the verified org (`verifiedOrg`, required): a non-member target needs the explicit `external` opt-in with
+  their verification result (`verifyUserSigchain`), another org its `verifyOrgSigchain` result (`targetOrg`), both
+  with `acceptFirstContact: true` when verified on first contact; a grantor whose Master Identity Key the org did not
+  sign is refused. After the grantor's `upgrade_pq` their earlier grants no longer verify (the classic key no longer
+  signs for them): re-create each with `createGrant` (the DEK from the item's `wk`, the new signer) and revoke the
+  old `gid`. A wrong link password
+  and a tampered payload fail identically; anyone with the full URL can still search a weak password offline.
+  Revocation, `expiresAt` and `maxAccesses` are server policy (and the client's clock); only a `rekey` revokes a DEK
+  someone already fetched.
+
+Contract (tables, functions, costs): `docs/design/contracts.md` ("E2EE").
+
 ## Primitives (`/crypto`)
 
 - `aesGcmSeal` / `aesGcmOpen` (random IV), `aesGcmEncrypt` / `aesGcmDecrypt` (explicit IV, for counters);
@@ -140,10 +248,12 @@ React Native install a polyfill (`react-native-get-random-values` or Expo's); AE
 ## Errors
 
 All errors are `defineErrors` application errors (`E2eeInvalidInput`, `E2eeInvalidAad`, `E2eeInvalidEnvelope`,
-`E2eeDecryptFailed`, `E2eeUnsupported`, `E2eeKeyMissing`, `E2eeSignatureInvalid`, `E2eeCryptoUnavailable`,
-`E2eeCryptoFailed`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
+`E2eeDecryptFailed`, `E2eeUnsupported`, `E2eeKeyMissing`, `E2eeSignatureInvalid`, `E2eeSigchainInvalid`,
+`E2eeSigchainReset`, `E2eeGrantInvalid`, `E2eeCryptoUnavailable`, `E2eeCryptoFailed`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
 tokens, and lower-level errors (WebCrypto, noble, a key resolver's) are replaced, never attached as `cause`. The
-error builders are internal (only `e2eeErrors`, `E2EE_ERROR_CODES` and `isE2eeError` are exported).
+error builders are internal (only `e2eeErrors`, `E2EE_ERROR_CODES` and `isE2eeError` are exported). The server
+component has its own (`e2eeComponentErrors`: `E2eeConflict`, `E2eeForbidden`, `E2eeBadRequest`,
+`E2eeGrantUnavailable`), also with fixed messages.
 
 ## License
 

@@ -1,0 +1,6 @@
+declare namespace Cloudflare {
+  interface Env {
+    SHARD: DurableObjectNamespace<import("@freecorps/ember-runtime").Shard>;
+    AUTH: DurableObjectNamespace;
+  }
+}

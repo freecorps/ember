@@ -29,6 +29,7 @@ async function bundle(entry: string) {
  * gzip ceilings per entry: the sizes measured when they were set (PR 1 review round: `kc`, `expect.wkm`, limits)
  * plus ~10%. A regression past one fails here; raise a ceiling only on purpose, with the new measurement.
  *   /envelope 5.7 KiB, /seal 33.7 KiB, root (seal + open) 34.9 KiB, /crypto 44.4 KiB.
+ * PR 3 (whole entries): /sigchain 39.7 KiB, /grants 50.4 KiB (scrypt and HPKE included), /keys 35.9 KiB.
  */
 const KiB = 1024;
 const CEILINGS = {
@@ -36,6 +37,9 @@ const CEILINGS = {
   seal: 37 * KiB,
   root: 38.5 * KiB,
   crypto: 49 * KiB,
+  sigchain: 44 * KiB,
+  grants: 55.5 * KiB,
+  keys: 40 * KiB,
 } as const;
 
 const report = (name: string, b: { bytes: number; gzip: number }) => console.log(`${name}: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip (${b.gzip} B)`);
@@ -53,6 +57,9 @@ describe("bundle size", () => {
     ["@freecorps/ember-e2ee/seal", `export { sealToPublicKey } from "@freecorps/ember-e2ee/seal";`, CEILINGS.seal],
     ["@freecorps/ember-e2ee (sealEnvelope + openEnvelope)", `export { sealEnvelope, openEnvelope } from "@freecorps/ember-e2ee";`, CEILINGS.root],
     ["@freecorps/ember-e2ee/crypto (everything)", `export * from "@freecorps/ember-e2ee/crypto";`, CEILINGS.crypto],
+    ["@freecorps/ember-e2ee/sigchain (everything)", `export * from "@freecorps/ember-e2ee/sigchain";`, CEILINGS.sigchain],
+    ["@freecorps/ember-e2ee/grants (everything)", `export * from "@freecorps/ember-e2ee/grants";`, CEILINGS.grants],
+    ["@freecorps/ember-e2ee/keys (everything)", `export * from "@freecorps/ember-e2ee/keys";`, CEILINGS.keys],
   ] as const)("%s stays under its ceiling", async (name, src, ceiling) => {
     const b = await bundle(src);
     report(name, b);

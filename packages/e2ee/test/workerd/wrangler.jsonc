@@ -1,0 +1,16 @@
+// Test-only Worker for the e2ee component's workerd attack suite (vitest.app.config.ts). Never deployed.
+{
+  "name": "ember-e2ee-it",
+  "main": "worker.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "SHARD", "class_name": "Shard" },
+      { "name": "AUTH", "class_name": "Auth" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "Auth"] }],
+  // What `ember dev` sets for the Auth DO: the secret and the public URL that pins the JWT issuer.
+  "vars": { "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789", "EMBER_AUTH_URL": "http://localhost:8787" }
+}
