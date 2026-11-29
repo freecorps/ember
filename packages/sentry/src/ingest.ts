@@ -6,6 +6,7 @@
 // to the component's Queue (the consumer groups them into issues, one write per issue per batch); attachments, replays
 // and oversized events go to R2; sessions, transactions and drops are Analytics Engine points. 0 rows written per event.
 
+import { scrubE2ee } from "./scrub.ts";
 import { aeOf, INLINE_EVENT_MAX, limitsOf, QUEUE_BATCH, queueOf, r2Of, DEFAULT_RATE, type RateLimitLike, type SentryInstallConfig, type SentryProjectConfig } from "./config.ts";
 import { decodeBody, EnvelopeError, itemJson, parseEnvelope, readCapped, utf8, type EnvelopeItem, type JsonObject } from "./envelope.ts";
 import { eventId, isObj, type SentryEvent } from "./event.ts";
@@ -304,7 +305,9 @@ export function fitsInline(ev: SentryEvent, project: string, now: number): boole
  * 128 KB), else spilled to R2 under a key of its own (never shared by two messages, even for the same event id), else
  * inline without breadcrumbs. Null when it does not fit at all (no bucket, still too big): the caller refuses it.
  */
-export async function queueMessage(install: string, bucket: ReturnType<typeof r2Of>, project: string, id: string, ev: SentryEvent, now: number): Promise<QueuedEvent | null> {
+export async function queueMessage(install: string, bucket: ReturnType<typeof r2Of>, project: string, id: string, raw: SentryEvent, now: number): Promise<QueuedEvent | null> {
+  // E2EE material never goes further (queue, R2, issue rows): scrub.ts.
+  const ev = scrubE2ee(raw);
   const msg: QueuedEvent = { v: 1, project, id, receivedAt: now, event: ev };
   if (messageBytes(msg) <= INLINE_EVENT_MAX) return msg;
   if (bucket) {

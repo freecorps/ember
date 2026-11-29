@@ -95,3 +95,4 @@ async function send(build: () => SentryEvent): Promise<string | null> {
     return null;
   }
 }
+export { scrubE2ee, E2EE_REDACTED, FILTERED } from "./scrub.ts";
