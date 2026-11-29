@@ -16,10 +16,13 @@
 //     "signer": { "suite": "classic" | "pq-hybrid", "secretKey": "<base64url>" },
 //     "pin": <pinToJSON(...) of the org chain> }
 // The org chain the run acts on is verified against that pin (or --pin-file), or with Key Transparency against
-// --witness; a chain the server serves with neither is refused (it would pick the members the grants go to). A pin
-// alone does not say the view is current (a server can serve exactly the pinned prefix): rekey, upgrade-pq and
-// decrypt then need --min-head <chainGen>:<seq>, the head the operator knows (e.g. after the remove_member +
-// rotate_org_epoch they must honor); with --witness the run waits until the witness covers every link served.
+// --witness; a chain the server serves with neither is refused (it would pick the members the grants go to).
+// Neither says the view is current: a server can serve exactly the pinned prefix, and stop mapping links into its
+// KT log at the same point (the witness then covers everything served). So rekey, upgrade-pq and decrypt need
+// --min-head <chainGen>:<seq> in every mode, the head the operator knows (e.g. after the remove_member +
+// rotate_org_epoch they must honor); with --witness the run also waits until the witness covers every link served.
+// The user chains have the same gap: a server can withhold a revoke_device from both the user KT log and the links
+// it serves, so a revoked device's grants are dropped with --revoke (user:<id> or their gids), not left to the check.
 // A device-signed grant is kept only when its grantor's user chain verifies with Key Transparency (--witness, and
 // the app's `userKtProof`); otherwise the run stops on it (or drops it: --drop-unreachable-grants <table>).
 
@@ -105,7 +108,7 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
   allDocuments?: boolean;
   /**
    * Client-side runs: the org head the operator knows the chain reached (`<chainGen>:<seq>`): a verified view short of
-   * it is refused. Required for rekey / upgrade-pq / decrypt without --witness.
+   * it is refused. Required for rekey / upgrade-pq / decrypt, with or without --witness.
    */
   minHead?: string;
   /** Client-side runs: grants the operator revoked (gid, or target `user:<id>` / `scope:<scope>:<epoch>`): always dropped. */
@@ -342,9 +345,12 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
   // Fail closed: with neither a pin nor a witness, the chain would be whatever the server serves (TOFU).
   if (pinJson === undefined && !o.witness) throw new Error("the org chain needs a trust anchor: a pin (\"pin\" in the key file, or --pin-file <file>) or a Key Transparency witness (--witness <url>)");
   // A pin says the chain is the org's, not that it is current: a server can serve exactly the pinned prefix (before a
-  // remove_member / rotate_org_epoch, or a set_policy that encrypts the table again).
-  if (!o.witness && !minHead && (o.direction === "rekey" || o.direction === "upgrade-pq" || o.direction === "decrypt"))
-    throw new Error(`--direction ${o.direction} without --witness acts on whatever prefix of the org chain the server serves: pass --min-head <chainGen>:<seq> (the org head you know it reached, e.g. after the removal and rotation it must honor), or verify with --witness <url>`);
+  // remove_member / rotate_org_epoch, or a set_policy that encrypts the table again). A witness does not either: the
+  // server can stop mapping links into its log at that same prefix, and the witness then covers all it was served.
+  if (!minHead && (o.direction === "rekey" || o.direction === "upgrade-pq" || o.direction === "decrypt"))
+    throw new Error(`--direction ${o.direction} acts on whatever prefix of the org chain the server serves (and maps into its Key Transparency log): pass --min-head <chainGen>:<seq>, the org head you know it reached (e.g. after the removal and rotation it must honor), also with --witness`);
+  if (o.dropUnreachableGrants !== undefined && !o.witness)
+    (o.json ? (l: string) => console.error(l) : log)(`warning: --drop-unreachable-grants without --witness drops EVERY grant a device signed (no user chain can be verified with Key Transparency): their recipients lose access (re-share)`);
   await confirmed(o);
   const e2ee = o.e2ee ?? (await loadE2ee(o.project.dir));
   if (o.witness && (!e2ee.httpWitness || !e2ee.verifyOrgWithKt)) throw new Error("--witness: the installed @freecorps/ember-e2ee does not export httpWitness / verifyOrgWithKt (upgrade it)");

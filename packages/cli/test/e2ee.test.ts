@@ -202,7 +202,7 @@ describe("ember e2ee", () => {
     expect(cleared).toBe(2);
 
     // --witness: the module must provide the witness; then the org and every refresh are KT-verified results.
-    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", yes: true, e2ee: fake })).rejects.toThrow(/does not export httpWitness/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", minHead: "1:1", yes: true, e2ee: fake })).rejects.toThrow(/does not export httpWitness/);
     const ktCalls: unknown[] = [];
     const withKt: E2eeModules = {
       ...fake,
@@ -212,7 +212,7 @@ describe("ember e2ee", () => {
       verifyOrgSigchain: () => ({ state: { orgId: "acme", legacyImports: [{ seq: 3 }, { seq: 9 }] }, firstContact: true }),
     };
     seen.length = 0;
-    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", yes: true, e2ee: withKt });
+    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", minHead: "1:1", yes: true, e2ee: withKt });
     expect(seen[0]!.org).toMatchObject({ ktStatus: "verified", state: { legacyImports: [{ seq: 3 }, { seq: 9 }] } });
     expect(await (seen[0]!.refreshOrg as () => Promise<unknown>)()).toMatchObject({ ktStatus: "verified" });
     expect((seen[0]!.legacy as { verifyKt?: unknown }).verifyKt).toBe(seen[0]!.refreshOrg);
@@ -252,7 +252,7 @@ describe("ember e2ee", () => {
       verifyUserWithKt: async (links, opts, kt) => (userCalls.push({ links, opts, kt }), { state: { userId: opts.userId }, pendingLinks: pending, ktStatus: "verified" }),
     };
     seen.length = 0;
-    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", yes: true, e2ee: withUsers });
+    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", minHead: "1:1", yes: true, e2ee: withUsers });
     const chainOf = (seen[0]!.grants as { grantorChain?: (u: string) => Promise<unknown> }).grantorChain!;
     expect(await chainOf("bob")).toEqual({ userId: "bob" });
     expect(userCalls[0]).toMatchObject({ links: ["l1"], opts: { userId: "bob", verificationMode: "strict" }, kt: { bundle: { sth: "user-bundle@global:main" }, logId: "users", witness: { url: "https://w.example" }, verificationMode: "strict" } });
@@ -263,17 +263,22 @@ describe("ember e2ee", () => {
     const ps = project({ ...manifest, schema: { ...manifest.schema, shards: { e2ee_dir: { key: { kind: "string" } } } } });
     seen.length = 0;
     pending = 0;
-    await e2eeMigrate({ ...o, project: ps, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", yes: true, e2ee: withUsers });
+    await e2eeMigrate({ ...o, project: ps, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", minHead: "1:1", yes: true, e2ee: withUsers });
     await (seen[0]!.grants as { grantorChain: (u: string) => Promise<unknown> }).grantorChain("bob");
     expect(r.calls.filter((c) => c.fn === "e2eeMigrate:userLinks").at(-1)).toMatchObject({ shard: "e2ee_dir:bob" });
     expect(userCalls.at(-1)).toMatchObject({ kt: { bundle: { sth: "user-bundle@e2ee_dir:bob" }, logId: "users:bob" } });
 
-    // Pin only: rekey / upgrade-pq / decrypt need --min-head (a server can serve exactly the pinned prefix).
+    // rekey / upgrade-pq / decrypt need --min-head in every mode: a server can serve exactly the pinned prefix, and
+    // stop mapping links into its KT log at that point too (the witness then covers everything served: R1).
     for (const direction of ["rekey", "upgrade-pq", "decrypt"] as const) await expect(e2eeMigrate({ ...o, table: "notes", direction, keyFile, noKt: true, yes: true, e2ee: fake })).rejects.toThrow(/--min-head <chainGen>:<seq>/);
+    for (const direction of ["rekey", "upgrade-pq", "decrypt"] as const) await expect(e2eeMigrate({ ...o, table: "notes", direction, keyFile: unpinned, witness: "https://w.example", yes: true, e2ee: withKt })).rejects.toThrow(/--min-head <chainGen>:<seq>.*also with --witness/);
     for (const minHead of ["1", "0:3", "1:x", "1:2:3"]) await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead, yes: true, e2ee: fake })).rejects.toThrow(/--min-head must be/);
     seen.length = 0;
-    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, revoke: ["g1", "user:cy"], dropUnreachableGrants: "notes" });
+    const warned: string[] = [];
+    await e2eeMigrate({ ...o, log: (l: string) => warned.push(l), table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, revoke: ["g1", "user:cy"], dropUnreachableGrants: "notes" });
     expect(seen[0]).toMatchObject({ minHead: { chainGen: 1, seq: 42 }, grants: { revoke: ["g1", "user:cy"], dropUnreachable: true } });
+    // Without --witness no device grant can be checked: dropping them all is said out loud.
+    expect(warned.some((l) => /^warning: --drop-unreachable-grants without --witness drops EVERY grant a device signed/.test(l))).toBe(true);
     // Dropping grants takes the table name as its typed confirmation.
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, dropUnreachableGrants: "yes" })).rejects.toThrow(/takes the table name/);
     // A run that stops on a grant: the job's reason (its gid and document) is in the error.

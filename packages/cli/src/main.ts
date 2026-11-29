@@ -172,7 +172,7 @@ Commands:
                                           Stop it after the current batch (run again to resume)
   e2ee migrate --table T --direction encrypt|decrypt|rekey|upgrade-pq|reshape-fields|reseal-scope
                [--shard kind:key | --all [--kind org]] [--batch-size N] [--restart] [--wait [--wait-timeout s]]
-               [--key-file F [--witness URL | --no-kt --min-head G:S] [--pin-file P] [--accept-policy-change G:S:H]
+               [--key-file F [--witness URL | --no-kt] [--min-head G:S] [--pin-file P] [--accept-policy-change G:S:H]
                 [--user-field f] [--policy-module m] [--all-documents] [--revoke gid|target]...
                 [--drop-unreachable-grants T] [--as userId] [--concurrency-docs N] [--delay-ms N] [--yes]]
                [--module m] [--env name | --url URL] [--admin-token T]
@@ -187,10 +187,13 @@ Commands:
                                           grants that prove the old DEK re-encapsulated, the rest dropped, #k= links
                                           revoked), upgrade-pq, reshape-fields, reseal-scope (hpke-* ->
                                           scope-aes-gcm). The org chain is verified against the key file's pin (or
-                                          --pin-file) or with the witness: never taken from the server alone. With
-                                          --witness the run waits until the witness covers every link served; a pin
-                                          alone needs --min-head G:S (the org head you know: after the removal and
-                                          rotation to honor) for rekey, upgrade-pq and decrypt. Content from the
+                                          --pin-file) or with the witness: never taken from the server alone.
+                                          Neither proves it current: rekey, upgrade-pq and decrypt need --min-head
+                                          G:S (the org head you know: after the removal and rotation to honor), also
+                                          with --witness (the witness sees only the links the server maps into its
+                                          log; with it the run also waits until the links served are covered). A
+                                          revoked device's grants: --revoke user:<id> (a server can withhold the
+                                          revoke_device from the user log too). Content from the
                                           server is published in a signed legacy_import and witnessed (--witness)
                                           before it is written; --no-kt only without a KT log (never for a strict
                                           org). --revoke: grants you revoked (gid, user:<id>, scope:<s>:<epoch>):

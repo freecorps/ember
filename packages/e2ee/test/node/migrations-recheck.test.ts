@@ -1,5 +1,5 @@
-// The security re-check of `ember e2ee migrate` (PR 7, fix round 2): each finding (X1, X2, N3, N4 and the should-fix
-// items) as a regression test over the real engine (`emberTest`, node:sqlite). Each failed on the code before the
+// The security re-check of `ember e2ee migrate` (PR 7, fix round 2, and R1 of re-check 2): each finding (X1, X2, R1,
+// N3, N4 and the should-fix items) as a regression test over the real engine (`emberTest`, node:sqlite). Each failed on the code before the
 // fix (the re-check's probes: a `done` job re-sealing nothing, a stale org view acted on, a replayed grant row,
 // `legacy.proofs` building every tree on every call).
 import { makeFunctionReference, makeIdMicros } from "@freecorps/ember-server";
@@ -150,7 +150,7 @@ describe("X2: the runner never acts on a stale org view", () => {
     const { w, d, g, fresh } = await removal();
     let calls = 0;
     const lagging = async (): Promise<TrustedOrgChain> => ({ ...(await w.serverOrg()), ktStatus: "verified", pendingLinks: ++calls < 3 ? 2 : 0 });
-    const st = await runner(w, "rekey", { org: { ...fresh, ktStatus: "verified", pendingLinks: 2 }, refreshOrg: lagging, minHead: undefined });
+    const st = await runner(w, "rekey", { org: { ...fresh, ktStatus: "verified", pendingLinks: 2 }, refreshOrg: lagging, minHead: headOf(fresh) });
     expect(st).toMatchObject({ state: "done", changed: 1 });
     expect(calls).toBeGreaterThanOrEqual(3);
     expect((await get(w, d.id))!._e2ee!.epoch).toBe(2);
@@ -262,6 +262,53 @@ describe("should-fix 3: an unreachable recipient names its grant; dropping it is
   });
 });
 
+describe("R1 (re-check 2): a witness-verified view is not proof of a current one", () => {
+  /** ana shares with bob; the admin removes bob and rotates. The server stops mapping AND serving at the old head. */
+  async function removal() {
+    const w = await migrationWorld();
+    const d = await memberDoc(w);
+    const g = await createGrant({ org: "acme", item: d.doc, kc: d.env.kc, dek: d.dek, to: member(w.bob), grantor: grantor(w), now: Date.now(), verifiedOrg: w.verify() });
+    await share(w, d.id, g.grant);
+    const stale = await snapshot(w);
+    await w.appendOrg({ type: "remove_member", userId: "bob" });
+    await w.rotate();
+    const fresh = await w.serverOrg();
+    // What `verifyOrgWithKt` returns then: the witness covers every link served (none past the old head).
+    const witnessed: TrustedOrgChain = { ...stale, ktStatus: "verified", pendingLinks: 0 };
+    return { w, d, g, stale, fresh, witnessed };
+  }
+
+  it("rekey / upgrade-pq / decrypt need minHead with a witness too (the probe: a re-seal under epoch 1, re-granted to bob)", async () => {
+    const { w, d, fresh, witnessed } = await removal();
+    const { applied, transport } = recording(w);
+    for (const direction of ["rekey", "upgrade-pq", "decrypt"] as const)
+      await expect(runner(w, direction, { transport, org: witnessed, refreshOrg: async () => witnessed, minHead: undefined, all: direction === "rekey" })).rejects.toMatchObject({ data: { reason: "head" } });
+    // With the head the operator knows, the witnessed prefix is short of it.
+    await expect(runner(w, "rekey", { transport, org: witnessed, refreshOrg: async () => witnessed, minHead: headOf(fresh), all: true })).rejects.toMatchObject({ data: { reason: "head" } });
+    expect(applied).toEqual([]);
+    expect((await get(w, d.id))!._e2ee!.kc).toEqual(d.env.kc);
+  });
+
+  it("a keyring holding a later epoch (or the next generation) of a scope proves the view stale, whatever minHead says", async () => {
+    const { w, d, stale, witnessed } = await removal();
+    const { applied, transport } = recording(w);
+    // The operator passes the stale head too (copied from the server): the key file holds epoch 2, the view says 1.
+    await expect(runner(w, "rekey", { transport, org: witnessed, refreshOrg: async () => witnessed, minHead: headOf(stale), all: true })).rejects.toMatchObject({ data: { reason: "head" } });
+    await expect(runner(w, "rekey", { transport, org: stale, refreshOrg: async () => stale, minHead: headOf(stale), all: true })).rejects.toMatchObject({ data: { reason: "head" } });
+    // A key of generation 2 (after a reset the view does not show) proves it too.
+    const k = w.keyring();
+    const only1 = new (k.constructor as new () => typeof k)();
+    only1.addScope(w.ref(1), w.secrets.get(1)!, "x25519");
+    only1.addScope({ ...w.ref(1), chainGen: 2 }, w.secrets.get(2)!, "x25519");
+    await expect(runner(w, "rekey", { transport, keyring: only1, org: stale, refreshOrg: async () => stale, minHead: headOf(stale), all: true })).rejects.toMatchObject({ data: { reason: "head" } });
+    expect(applied).toEqual([]);
+    expect((await get(w, d.id))!._e2ee!.kc).toEqual(d.env.kc);
+    // The honest view (the key file's epoch is current) runs, and bob's grant goes.
+    expect(await runner(w, "rekey", { transport, all: true })).toMatchObject({ state: "done", changed: 1 });
+    expect((await item(w, d.id)).grants).toEqual([]);
+  });
+});
+
 describe("should-fix 6: kt: false is refused for an org whose verified policy is strict", () => {
   it("even when the server says it has no Key Transparency log", async () => {
     const w = await migrationWorld();
@@ -270,6 +317,15 @@ describe("should-fix 6: kt: false is refused for an org whose verified policy is
     await w.rotate();
     expect(await w.as("ana").query(w.api.mig("ktProof"), {} as never, ORG as never)).toBeNull();
     await expect(runner(w, "rekey", { legacy: { signer: signer(w.ana.master), kt: false } })).rejects.toMatchObject({ data: { reason: "kt" } });
+  });
+
+  it("or whose PINNED policy is strict (the pin the operator holds, whatever the served chain now says)", async () => {
+    const w = await migrationWorld();
+    await memberDoc(w);
+    const org = await w.serverOrg();
+    expect(org.state.policy.verificationMode).not.toBe("strict");
+    const pinned: TrustedOrgChain = { ...org, pin: { ...org.pin, pinnedPolicy: { ...org.state.policy, verificationMode: "strict" } } };
+    await expect(runner(w, "reseal-scope", { org: pinned, refreshOrg: async () => pinned, legacy: { signer: signer(w.ana.master), kt: false } })).rejects.toMatchObject({ data: { reason: "kt" } });
   });
 });
 

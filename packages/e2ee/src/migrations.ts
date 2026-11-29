@@ -27,8 +27,9 @@
  *   `upgrade-pq`, `reshape-fields`, `reseal-scope`, and `encrypt` into `scope-aes-gcm`. The runner holds the keys
  *   (an `E2eeKeyring` + the org chain verified against a PIN or by Key Transparency: a chain the server serves on
  *   first contact is refused, `E2eeMigrationFailed { pin }`; and a CURRENT one: a Key Transparency view only once the
- *   witness covers every link served, `pendingLinks === 0`, waited for; a pin-only view at or above the operator's
- *   `minHead`, required for `rekey` / `upgrade-pq` / `decrypt`; never older than a view seen before: `{ head }`),
+ *   witness covers every link served, `pendingLinks === 0`, waited for; any view at or above the operator's
+ *   `minHead`, required for `rekey` / `upgrade-pq` / `decrypt` in every mode (a witness only sees the links the server
+ *   maps into its log); never older than a view seen before, nor behind a key the operator's keyring holds: `{ head }`),
  *   transforms each batch with bounded concurrency and a
  *   pause between batches (throttling), and `apply` writes it with a CAS per document on the `kc` it read (the `kc`
  *   changes with every new DEK), checkpointing in the component (`migration_jobs`) so a dropped connection resumes
@@ -843,7 +844,8 @@ export type E2eeMigrationTransport = {
  * An org chain the runner may act on: verified against a pin (`firstContact: false`) or by Key Transparency
  * (`ktStatus: "verified"`, with its `pendingLinks`). A Key Transparency view is acted on only once the witness covers
  * every link served (`pendingLinks === 0`; the runner waits for it): links beyond the witnessed head may hold the
- * `remove_member` / `rotate_org_epoch` the run must honor.
+ * `remove_member` / `rotate_org_epoch` the run must honor. That says nothing of links the server never served:
+ * `minHead` does (`FRESH_HEAD_DIRECTIONS`).
  */
 export type TrustedOrgChain = VerifiedOrgChain & Partial<Pick<KtResult, "ktStatus" | "pendingLinks">>;
 
@@ -851,8 +853,9 @@ export type TrustedOrgChain = VerifiedOrgChain & Partial<Pick<KtResult, "ktStatu
 export type MigrationMinHead = { chainGen: number; seq: number };
 
 /**
- * The directions that act on the org's revocations (a removed member, a rotated epoch, the plaintext policy): on a
- * chain verified by pin only they need the operator's `minHead` (a server can serve exactly the pinned prefix).
+ * The directions that act on the org's revocations (a removed member, a rotated epoch, the plaintext policy): they
+ * need the operator's `minHead` in every mode (a server can serve exactly the pinned prefix, and stop mapping links
+ * into its Key Transparency log at the same point: the witness then covers everything served).
  */
 export const FRESH_HEAD_DIRECTIONS: readonly E2eeMigrationDirection[] = ["rekey", "upgrade-pq", "decrypt"];
 
@@ -888,7 +891,10 @@ export type ClientMigrationOptions = {
    * The org head the operator knows the chain reached (e.g. the head the admin's own device saw after the
    * `remove_member` + `rotate_org_epoch` this run must honor). A verified view short of it is stale (a server serving
    * the pinned prefix, or one that stopped relaying links to the witness): `E2eeMigrationFailed { head }`. Required for
-   * `FRESH_HEAD_DIRECTIONS` on a chain verified by pin only (no Key Transparency); checked whenever given.
+   * `FRESH_HEAD_DIRECTIONS` in every mode, Key Transparency included: a server that stops mapping new links into its
+   * log AND stops serving them leaves the witness covering everything served (`pendingLinks === 0`) at the old head.
+   * Checked whenever given. A view is also stale when the keyring holds a key of one of its scopes at a later epoch
+   * (or of the next generation).
    */
   minHead?: MigrationMinHead;
   batchSize?: number;
@@ -1022,12 +1028,24 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   const policyModule = o.policyModule ?? o.table;
   const ktWaitMs = o.legacy && "verifyKt" in o.legacy ? (o.legacy.timeoutMs ?? 60_000) : 60_000;
   const ktIntervalMs = o.legacy && "verifyKt" in o.legacy && o.legacy.intervalMs !== undefined ? o.legacy.intervalMs : 1000;
+  /**
+   * Whether the operator's keyring proves the view stale: a key of one of its scopes at an epoch above the view's
+   * current one, or of the next chain generation (only a later link publishes either).
+   */
+  const keyringAhead = (v: TrustedOrgChain): boolean => {
+    for (const sc of v.state.scopes.values()) {
+      if ((o.keyring.scopeEpochs({ orgId, chainGen: v.state.chainGen, scope: sc.scope })[0] ?? 0) > sc.epoch) return true;
+      if (o.keyring.scopeEpochs({ orgId, chainGen: v.state.chainGen + 1, scope: sc.scope }).length) return true;
+    }
+    return false;
+  };
   /** The newest head verified so far: a later view must not be older (a server rolling back to the pinned prefix). */
   let seen: MigrationMinHead | undefined;
   /**
    * The view the run acts on (at the start and after every refresh): pinned or witness-verified, a Key Transparency
    * view only once the witness covers every link served (polled up to `ktWaitMs`), never short of the operator's
-   * `minHead` nor older than a view seen before, and (pin only) `minHead` given for a direction acting on revocations.
+   * `minHead` nor older than a view seen before (nor behind the keyring), and `minHead` given for a direction acting on
+   * revocations (every mode).
    */
   const settle = async (first?: TrustedOrgChain): Promise<TrustedOrgChain> => {
     const deadline = Date.now() + ktWaitMs;
@@ -1038,8 +1056,11 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       v = trusted(await o.refreshOrg(), orgId);
     }
     const at = { chainGen: v.state.chainGen, seq: v.state.seq };
-    if (v.ktStatus !== "verified" && FRESH_HEAD_DIRECTIONS.includes(o.direction) && o.minHead === undefined) throw migrationFailed("head");
+    // In EVERY mode, witness included: a server that stops mapping new links into its log and stops serving them
+    // leaves `pendingLinks === 0` on the old head, so only the operator's head proves the view is current (R1).
+    if (FRESH_HEAD_DIRECTIONS.includes(o.direction) && o.minHead === undefined) throw migrationFailed("head");
     if ((o.minHead && headBefore(at, o.minHead)) || (seen && headBefore(at, seen))) throw migrationFailed("head");
+    if (keyringAhead(v)) throw migrationFailed("head");
     seen = at;
     // `decrypt` writes the table in clear: only where the org's signed policy says this module may be (as the plugin).
     if (o.direction === "decrypt" && !plaintextAllowed(v, policyModule)) throw migrationFailed("policy");
@@ -1048,10 +1069,10 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   let org = await settle(o.org);
   const fn = (name: string) => `${o.module}:${name}`;
   // Without a witness to wait on: only when the org has no Key Transparency log (a reader with one would judge
-  // provenance against a head that does not cover our imports yet), and never for an org whose verified policy is
-  // `strict` (its readers require the witness).
+  // provenance against a head that does not cover our imports yet), and never for an org whose verified, effective or
+  // pinned policy is `strict` (its readers require the witness).
   if (o.legacy && !("verifyKt" in o.legacy)) {
-    if (org.state.policy.verificationMode === "strict" || org.effectivePolicy?.verificationMode === "strict") throw migrationFailed("kt");
+    if (org.state.policy.verificationMode === "strict" || org.effectivePolicy?.verificationMode === "strict" || org.pin?.pinnedPolicy?.verificationMode === "strict") throw migrationFailed("kt");
     const bundle = await o.transport.query(fn("ktProof"), {});
     if (bundle !== null && bundle !== undefined) throw migrationFailed("kt");
   }

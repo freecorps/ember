@@ -3,7 +3,7 @@
 // code before the fix (the review's probes).
 import { anyApi, makeIdMicros, v } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
-import { blindIndex } from "../../src/crypto/blind-index.ts";
+import { blindIndexWithKey, namedBlindIndexKey } from "../../src/crypto/blind-index.ts";
 import { envelopeContext, openEnvelope, sealEnvelope, unwrapDek, type E2eeDocContext } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
 import { createGrant, grantProof, openSharedItem, parseGrant, type SignedGrant } from "../../src/grants.ts";
@@ -284,19 +284,24 @@ describe("S1: no Key Transparency wait only without a log", () => {
 });
 
 describe("S5: blind indexes follow the envelope", () => {
-  it("recomputed under the new epoch's key when given, cleared otherwise (never left from the old envelope)", async () => {
+  it("recomputed under the new epoch's key (PR 6's per-index key; the manifest's by default), cleared when none is declared", async () => {
     const w = await migrationWorld();
     await insert(w, { title: "Hello", body: "b" });
     const blindIndexes = { title: { field: "title", normalize: "lowercase" as const } };
     await runner(w, "encrypt", { blindIndexes });
-    const key = (epoch: number) => w.keyring().scopeKey(w.ref(epoch))!;
+    const bi = (epoch: number) => blindIndexWithKey(namedBlindIndexKey(w.keyring().scopeKey(w.ref(epoch))!, { table: "notes", name: "title", field: "title", normalize: "lowercase" }), "Hello", "lowercase");
     const first = (await all(w))[0]!;
-    expect(first._bi_title).toBe(blindIndex(key(1), "notes", "title", "Hello", "lowercase"));
+    expect(first._bi_title).toBe(bi(1));
     await w.rotate();
     expect(await runner(w, "rekey", { blindIndexes })).toMatchObject({ state: "done", changed: 1 });
-    expect((await all(w))[0]!._bi_title).toBe(blindIndex(key(2), "notes", "title", "Hello", "lowercase"));
+    expect((await all(w))[0]!._bi_title).toBe(bi(2));
+    // No option: the manifest's (`.e2ee({ blindIndexes })` of the schema, the same one).
     await w.rotate();
     expect(await runner(w, "rekey", { restart: true })).toMatchObject({ state: "done", changed: 1 });
+    expect((await all(w))[0]!._bi_title).toBe(bi(3));
+    // None declared: cleared, never left from the old envelope.
+    await w.rotate();
+    expect(await runner(w, "rekey", { restart: true, blindIndexes: {} })).toMatchObject({ state: "done", changed: 1 });
     expect((await all(w))[0]!._bi_title).toBeUndefined();
   });
 });
