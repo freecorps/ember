@@ -65,6 +65,8 @@ export type SearchIndexerOptions = {
   name?: string;
 };
 
+/** Subscriptions whose last update is kept for the next unlock. */
+const MAX_TRACKED = 256;
 const IDLE: SearchStatus = Object.freeze({ state: "idle", indexedCount: 0, totalCount: null, oldestIndexedAt: null, partial: true });
 const NAME = /^[A-Za-z][A-Za-z0-9_]{0,59}$/;
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x) && !(x instanceof Uint8Array);
@@ -85,7 +87,13 @@ export class SearchIndexer {
   private running: Promise<SearchStatus> | null = null;
   /** `trackUpdate({ complete })`: the ids each subscription showed last. */
   private readonly shown = new Map<string, Set<string>>();
+  /**
+   * The last update of each subscription (the WIRE value: envelopes and the server's documents in clear, never a
+   * decrypted one), indexed again on every unlock: an update received while locked, or the window a lock purged.
+   */
+  private readonly latest = new Map<string, { u: { shard: string; fn: string; argsJson?: string; value: unknown; version: number }; complete: boolean }>();
   private readonly offLock: () => void;
+  private readonly offUnlock: () => void;
 
   constructor(o: SearchIndexerOptions) {
     if (!o?.e2ee || !o.fts || typeof o.table !== "string" || typeof o.searchField !== "string") throw invalidInput("search", "type");
@@ -101,6 +109,9 @@ export class SearchIndexer {
     this.fts.define({ name: this.name, tokenizer: this.tokenizer });
     // Synchronous with the lock: the purge is posted before anything decoded after it could be.
     this.offLock = o.e2ee.onLock(() => this.purge());
+    this.offUnlock = o.e2ee.onUnlock(() => {
+      for (const { u, complete } of [...this.latest.values()]) this.trackUpdate(u, complete ? { complete: true } : {}).catch(() => {});
+    });
   }
 
   status(): SearchStatus {
@@ -191,14 +202,23 @@ export class SearchIndexer {
   /**
    * An update an offline adapter received (`QueryUpdate`: the wire value at a shard version): every document of the
    * table in it is (re)indexed. `complete`: the query returns EVERY document of its scope (not a window), so one it
-   * showed before and no longer shows was deleted (a tombstone at this version).
+   * showed before and no longer shows was deleted (a tombstone at this version). The last update of each
+   * subscription (the wire value) is kept and indexed again on every unlock: what arrived while locked, or what a lock
+   * purged, is back in the index without waiting for the next change.
    */
   trackUpdate(u: { shard: string; fn: string; argsJson?: string; value: unknown; version: number }, o: { complete?: boolean } = {}): Promise<FtsApplied> {
+    const key = `${u.shard}\u0000${u.fn}\u0000${u.argsJson ?? ""}`;
+    const prev = this.latest.get(key);
+    if (!prev || prev.u.version <= u.version) {
+      this.latest.delete(key);
+      this.latest.set(key, { u: { shard: u.shard, fn: u.fn, ...(u.argsJson !== undefined ? { argsJson: u.argsJson } : {}), value: u.value, version: u.version }, complete: o.complete === true });
+      // Bounded: the subscriptions seen last.
+      if (this.latest.size > MAX_TRACKED) this.latest.delete(this.latest.keys().next().value!);
+    }
     const docs: unknown[] = [];
     collect(u.value, (d) => this.ofTable(d), docs);
     let removed: string[] | undefined;
     if (o.complete) {
-      const key = `${u.shard}\u0000${u.fn}\u0000${u.argsJson ?? ""}`;
       const now = new Set(docs.map((d) => (d as { _id: string })._id));
       const before = this.shown.get(key);
       if (before) removed = [...before].filter((id) => !now.has(id));
@@ -260,6 +280,8 @@ export class SearchIndexer {
 
   dispose(): void {
     this.offLock();
+    this.offUnlock();
+    this.latest.clear();
     this.listeners.clear();
   }
 }

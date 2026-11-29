@@ -120,6 +120,36 @@ describe("e2eeOfflineStorage: zero plaintext at rest, search feed", () => {
     expect((await fts.stats(indexer.name)).count).toBe(0);
     expect(Buffer.from(mem.image()).includes(Buffer.from("7319"))).toBe(false);
     expect(indexer.status()).toMatchObject({ state: "idle", partial: true });
+    // Unlocked again: the subscription's last update (kept as the wire value) is indexed again, without a new change.
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    await eventually(async () => (await fts.stats(indexer.name)).count === 1);
+    expect((await indexer.search("vault")).length).toBe(1);
+    off();
+    c.close();
+  });
+
+  it("an update received while locked is indexed at the unlock", async () => {
+    const w = world();
+    const e2ee = e2eeClient({ manifest });
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    const s = guardedServer(() => 1);
+    const writer = client(s, [e2ee.plugin]);
+    await writer.mutation(api.messages.send, { mailboxId: "mbx_1", folder: "inbox", subject: "s", body: SECRETS[0]! });
+    writer.close();
+    e2ee.lock();
+    const fts = inlineFts((await wasmMemory()).sql);
+    const indexer = searchIndexer({ e2ee, fts, table: "messages", searchField: "body" });
+    const storage = e2eeOfflineStorage(memoryStorage({ schema, queries: {} }), { e2ee, search: [{ indexer, fn: "messages:list" }] });
+    const c = client(s, [e2ee.plugin], { storage });
+    const off = c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, () => {});
+    await new Promise((r) => setTimeout(r, 40));
+    expect((await fts.stats(indexer.name)).count).toBe(0);
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    await eventually(async () => (await fts.stats(indexer.name)).count === 1);
+    expect((await indexer.search("merger")).length).toBe(1);
     off();
     c.close();
   });
