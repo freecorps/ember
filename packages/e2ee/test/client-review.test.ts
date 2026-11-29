@@ -724,3 +724,30 @@ describe("PR 5 re-check 3 (CodeRabbit on 337efcee)", () => {
     expect([...((await other.decode([doc], call)) as Array<{ data: Uint8Array }>)[0]!.data]).toEqual([1, 2, 3]);
   });
 });
+
+describe("PR 5 re-check 3 (security)", () => {
+  it("confirm after a lock and a new unlock drops the mutation: the epoch it held is stale", async () => {
+    const { w, e2ee } = setup();
+    const call = { kind: "mutation", fn: "messages:send", shard: SHARD } as const;
+    const m = e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "queued", body: "b" }, call);
+    const w1 = await m.wireArgs;
+    e2ee.lock();
+    // A member removed while locked: the scope rotates, then the user unlocks again with the new key.
+    const sec = newScopeSecret();
+    w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 2, publicKey: scopePublicKey(sec, "x25519", w.ref("mailbox:mbx_1", 2)) });
+    w.fill(e2ee.keyring);
+    e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    await rejectsWith(Promise.resolve().then(() => m.confirm!(w1)!), "E2eeLocked");
+  });
+
+  it("a cyclic or absurdly deep result is a typed refusal, not a stack overflow", () => {
+    const { e2ee } = setup();
+    const list = { kind: "query", fn: "messages:list", shard: SHARD } as const;
+    const cyc: Record<string, unknown> = { a: 1 };
+    cyc.self = cyc;
+    let deep: unknown = 1;
+    for (let i = 0; i < 5000; i++) deep = [deep];
+    for (const v of [[cyc], deep]) expect(() => e2ee.decode(v, list)).toThrow(expect.objectContaining({ code: "E2eeInvalidEnvelope" }));
+  });
+});

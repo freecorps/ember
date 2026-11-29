@@ -193,6 +193,8 @@ const INTERNAL = new WeakMap<object, Internal>();
 export const e2eeMeta = (doc: unknown): E2eeMeta | undefined => (typeof doc === "object" && doc !== null ? INTERNAL.get(doc)?.meta : undefined);
 
 const CACHE_LABEL = "ember-e2ee:v1:client-cache";
+/** Deeper than any stored value (a cycle, or a hostile result built to overflow the stack). */
+const MAX_WALK_DEPTH = 1024;
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !(x instanceof Uint8Array) && !Array.isArray(x);
 
 /** The scope key of `<kind>:<doc[field]>` (the server's `scopeKeyOf`): a string, a finite number (not -0) or a bigint. */
@@ -643,11 +645,13 @@ export class E2eeClient {
     return call.kind !== "query" && isOwnErrorCode(e, "E2eeLocked") ? locked("result") : e;
   }
 
-  private walk(x: unknown, w: Walk): unknown {
+  private walk(x: unknown, w: Walk, d = 0): unknown {
+    // A cycle or a nesting no stored value reaches: a typed refusal, not a stack overflow.
+    if (d > MAX_WALK_DEPTH) throw invalidEnvelope("shape");
     if (Array.isArray(x)) {
       let out: unknown[] | null = null;
       for (let i = 0; i < x.length; i++) {
-        const v = this.walk(x[i], w);
+        const v = this.walk(x[i], w, d + 1);
         if (v !== x[i]) (out ??= x.slice())[i] = v;
       }
       return out ?? x;
@@ -679,7 +683,7 @@ export class E2eeClient {
     let changed = false;
     for (const k of Object.keys(x)) {
       if (env && k === "_e2ee") continue;
-      const v = this.walk(x[k], w);
+      const v = this.walk(x[k], w, d + 1);
       if (v !== x[k]) changed = true;
       clear.push(k, v);
     }
@@ -938,8 +942,13 @@ export class E2eeClient {
     };
     // When its turn comes in the client's queue (after the mutations called before it): a scope rotated since it was
     // sealed (a member removed while it waited) seals it again, from the same snapshot; never sent under the old epoch.
+    // A lock (or another session) since it was sealed drops it: the epoch it would be checked against is stale.
     const confirm = (w: Record<string, unknown>): Promise<Record<string, unknown>> | undefined =>
-      s.org.state.scopes.get(scope)?.epoch === (w._e2ee as E2eeEnvelope).epoch ? undefined : sealNow();
+      gen !== this.gen || this.session !== s
+        ? Promise.reject(locked("cancelled"))
+        : s.org.state.scopes.get(scope)?.epoch === (w._e2ee as E2eeEnvelope).epoch
+          ? undefined
+          : sealNow();
     return { wireArgs: sealNow(), optimisticArgs: plain, confirm };
   }
 
