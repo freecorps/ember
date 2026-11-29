@@ -4,7 +4,7 @@
  * `E2eeMigrations` functions in module `mig` with a workpool for the server-side steps, and the client runner's
  * transport over the harness.
  */
-import { actionGeneric, anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, e2eeClientManifest, makeFunctionReference, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
+import { actionGeneric, anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, defineTriggers, e2eeClientManifest, makeFunctionReference, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
 import { emberTest } from "@freecorps/ember-testing";
 import { Workpool, workpool } from "@freecorps/ember-workpool";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
@@ -38,7 +38,8 @@ const replicas = [
   },
 ];
 
-export async function migrationWorld(o: { wkms?: string[]; batchSize?: number } = {}) {
+/** `epochGuard`: the app installs PR 6's `E2ee.epochTriggers(schema)` (every write to `notes` checked against the epoch). */
+export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; epochGuard?: boolean } = {}) {
   const app = defineApp().use(e2eeComponent).use(workpool, { name: "pool" });
   const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi; pool: never };
   const e2ee = new E2ee(components.e2ee);
@@ -87,7 +88,8 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number } 
       grantRows: queryGeneric({ args: { docId: v.string() }, handler: (ctx: any, x: any) => ctx.runQuery(components.e2ee.grants.version, { orgId: "acme", item: { shard: "org:acme", table: "notes", docId: x.docId } }) }),
     },
   };
-  const t = emberTest({ schema, modules, app, replicas, now: Date.now() });
+  const triggers = o.epochGuard ? defineTriggers(e2ee.epochTriggers(schema) as never) : undefined;
+  const t = emberTest({ schema, modules, app, replicas, ...(triggers ? { triggers } : {}), now: Date.now() });
   await t.seedReplica("auth:organization", [{ id: "acme", name: "Acme" }], ORG);
   await t.seedReplica("auth:member", [{ id: "m1", userId: "ana", organizationId: "acme", role: "owner" }, { id: "m2", userId: "bob", organizationId: "acme", role: "member" }, { id: "m3", userId: "cy", organizationId: "acme", role: "member" }], ORG);
   const ana = makeUser("ana");

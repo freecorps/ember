@@ -53,7 +53,8 @@
  *   - `decrypt` requires the org's signed policy to allow the table's module in clear (`plaintextAllowed`, as the
  *     client plugin: a `set_policy` first).
  *   - blind indexes (`_bi_*`) are recomputed for the new envelope when the runner is given them (`blindIndexes`,
- *     from the schema) and cleared otherwise, never left computed for the old one.
+ *     from the schema; each under its own key, PR 6's `namedBlindIndexKey`, so the plugin's `verifyDecoded` and
+ *     `blindIndexQuery` accept them) and cleared otherwise, never left computed for the old one.
  *   - a write refused because the epoch moved (PR 6's server check, or ours) is read again (on the next pass) and
  *     sealed under the scope's current epoch.
  *
@@ -78,10 +79,10 @@ import {
 import { encodeJsonStable, validate, type Shape } from "@freecorps/ember-values";
 import { concat, constantTimeEqual, fromUtf8, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
 import { sha256 } from "./crypto/hkdf.ts";
-import { blindIndex, type BlindIndexNormalization } from "./crypto/blind-index.ts";
+import { blindIndexWithKey, namedBlindIndexKey, type BlindIndexNormalization } from "./crypto/blind-index.ts";
 import { E2EE_WKMS, isE2eeEnvelope, type E2eeEnvelope, type E2eeWkm } from "./envelope.ts";
 import { envelopeContext, openEnvelope, sealEnvelope, unwrapDek, type E2eeDocContext, type E2eeKeyResolver, type E2eeSealKey } from "./envelope-crypto.ts";
-import { migrationFailed } from "./errors.ts";
+import { isOwnErrorCode, migrationFailed } from "./errors.ts";
 import { sealToPublicKey, type E2eePublicWkm } from "./seal.ts";
 import { checkLegacyImport, collectLegacyProofs, legacyImportDigest, legacyImportTree, type LegacyImportPair } from "./legacy-import.ts";
 import { base64url, createGrant, grantProof, grantSignedBy, grantTargetKey, parseGrant, unwrapScopeGrant, verifyGrant, type GrantBody, type GrantRecipient, type SignedGrant } from "./grants.ts";
@@ -949,7 +950,10 @@ export type ClientMigrationOptions = {
   userScope?: (doc: Readonly<Record<string, unknown>>) => string;
   /** The policy module of the table (`plaintextAllowed`, `decrypt`): default the table name, as the client plugin's. */
   policyModule?: string;
-  /** The table's blind indexes (the schema's `.e2ee({ blindIndexes })`): recomputed on every re-seal; absent, cleared. */
+  /**
+   * The table's blind indexes (the schema's `.e2ee({ blindIndexes })`): recomputed on every re-seal. Default: the
+   * manifest's (`E2eeClientTable.blindIndexes`, PR 6); a table with none has every `_bi_*` cleared.
+   */
   blindIndexes?: Readonly<Record<string, { field: string; normalize?: BlindIndexNormalization }>>;
   onBatch?: (s: E2eeMigrationStatus & { written: number; retried: number; droppedGrants: number }) => void;
   provider?: CryptoProvider;
@@ -1122,16 +1126,35 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     return false;
   };
 
+  /**
+   * One `_bi_<name>` exactly as the client plugin computes and checks it (`blind-index.ts`, PR 6): the key of THAT
+   * index, `(table, name, field, normalize)`, under the envelope's epoch. A value the normalization refuses (a lone
+   * surrogate) gets no index (null), as the plugin, which never matches it.
+   */
+  const namedIndex = (scopeKey: Uint8Array, name: string, b: { field: string; normalize?: BlindIndexNormalization }, x: string): string | null => {
+    const normalize = b.normalize ?? "exact";
+    const k = namedBlindIndexKey(scopeKey, { table: o.table, name, field: b.field, normalize });
+    try {
+      return blindIndexWithKey(k, x, normalize);
+    } catch (e) {
+      if (isOwnErrorCode(e, "E2eeInvalidInput")) return null;
+      throw e;
+    } finally {
+      zeroize(k);
+    }
+  };
+
   /** The blind indexes of a payload sealed under `(scope, epoch)`; undefined (every `_bi_*` cleared) without them. */
   const blindIndexesOf = (scope: string, epoch: number, fields: Record<string, unknown>): MigrationBlindIndexes | undefined => {
-    if (!o.blindIndexes || !Object.keys(o.blindIndexes).length) return undefined;
+    const ixs = o.blindIndexes ?? t.blindIndexes;
+    if (!ixs || !Object.keys(ixs).length) return undefined;
     const key = scopeKeyAt(scope, epoch);
     if (!key) return undefined;
     try {
       const out: MigrationBlindIndexes = {};
-      for (const [name, b] of Object.entries(o.blindIndexes)) {
+      for (const [name, b] of Object.entries(ixs)) {
         const x = fields[b.field];
-        out[`_bi_${name}`] = typeof x === "string" ? blindIndex(key, o.table, b.field, x, b.normalize ?? "exact") : null;
+        out[`_bi_${name}`] = typeof x === "string" ? namedIndex(key, name, b, x) : null;
       }
       return out;
     } finally {
