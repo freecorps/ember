@@ -134,3 +134,13 @@ export function renderParts(parts: readonly HighlightPart[], o: { open?: string;
 }
 
 export const escapeHtml = (s: string): string => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+/** The value at a dotted path of `doc` (`meta.folder`), as the server's `.searchIndex({ filterFields })` reads it. */
+export function fieldAt(doc: unknown, path: string): unknown {
+  let x: unknown = doc;
+  for (const k of path.split(".")) {
+    if (typeof x !== "object" || x === null || Array.isArray(x) || !Object.hasOwn(x, k)) return undefined;
+    x = (x as Record<string, unknown>)[k];
+  }
+  return x;
+}

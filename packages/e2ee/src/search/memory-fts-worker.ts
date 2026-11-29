@@ -42,9 +42,16 @@ export interface FtsPort {
   close?(): void;
 }
 
-/** The index in this thread, over a synchronous SQLite (`oo1Sql`, `expoSqliteSql`, node:sqlite in tests). */
-export function inlineFts(sql: FtsSql, o: MemoryFtsOptions & { persistence?: (key: Uint8Array) => EncryptedIndexStore } = {}): FtsPort & { readonly core: MemoryFts } {
-  const core = new MemoryFts(sql, o);
+/**
+ * The index in this thread, over a synchronous SQLite (`oo1Sql`, `expoSqliteSql`, node:sqlite in tests). `reopen`:
+ * a new connection after a purge; with it, every purge also WIPES the connection's memory (`FtsSql.wipe`: sqlite-wasm's
+ * whole heap zero-filled, then a fresh module), and calls made meanwhile wait for the new one. Without it (or with a
+ * driver that has no `wipe`, expo-sqlite's native SQLite) a purge drops the tables with `secure_delete` and VACUUM,
+ * but freed heap blocks of the engine may keep decrypted bytes until they are reused (docs/design/contracts.md).
+ */
+export function inlineFts(sql: FtsSql, o: MemoryFtsOptions & { persistence?: (key: Uint8Array) => EncryptedIndexStore; reopen?: () => FtsSql | Promise<FtsSql> } = {}): FtsPort & { readonly core: MemoryFts } {
+  // A wipe (also one a purge reached inside a batch runs, after its rollback) attaches a new connection.
+  const core = new MemoryFts(sql, { ...(o.onWrite ? { onWrite: o.onWrite } : {}), ...(o.reopen ? { onWipe: () => reattach() } : {}) });
   const names = new Set<string>();
   let store: EncryptedIndexStore | null = null;
   // Persistence steps are async: run in order with each other, and a purge drops the key first.
@@ -53,6 +60,33 @@ export function inlineFts(sql: FtsSql, o: MemoryFtsOptions & { persistence?: (ke
     const r = chain.then(f);
     chain = r.catch(() => undefined);
     return r;
+  };
+  // What index calls wait for: a restore in progress (an `apply` must not commit rows the image then replaces) or a
+  // reopen after a wipe. Null when nothing is pending: calls run at once, in this turn, as before.
+  let gate: Promise<unknown> | null = null;
+  const hold = (p: Promise<unknown>) => {
+    const mine = Promise.all([gate, p]).catch(() => undefined);
+    gate = mine;
+    void mine.then(() => {
+      if (gate === mine) gate = null;
+    });
+  };
+  const run = <T>(f: () => T): Promise<T> => {
+    if (gate) return gate.then(f);
+    try {
+      return Promise.resolve(f());
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  };
+  const reattach = () => {
+    if (!core.detached || !o.reopen) return;
+    const open = o.reopen;
+    hold(
+      Promise.resolve()
+        .then(open)
+        .then((next) => core.attach(next)),
+    );
   };
   return {
     core,
@@ -63,24 +97,31 @@ export function inlineFts(sql: FtsSql, o: MemoryFtsOptions & { persistence?: (ke
       core.define(spec);
       names.add(spec.name);
     },
-    apply: async (name, gen, ops) => core.apply(name, gen, ops),
+    // `gen` is the caller's (captured before any wait): a purge meanwhile drops the batch.
+    apply: (name, gen, ops) => run(() => core.apply(name, gen, ops)),
     purge() {
       store?.forget();
       store = null;
       return core.purge();
     },
-    search: async (name, match, opts) => core.search(name, match, opts),
-    stats: async (name) => core.stats(name),
-    mark: async (name, id) => core.mark(name, id),
+    search: (name, match, opts) => run(() => core.search(name, match, opts)),
+    stats: (name) => run(() => core.stats(name)),
+    mark: (name, id) => run(() => core.mark(name, id)),
+    close: () => {
+      store?.forget();
+      store = null;
+    },
     ...(o.persistence
       ? {
-          openPersistence: (key: Uint8Array) =>
-            serial(async () => {
-              const gen = core.generation;
+          openPersistence: (key: Uint8Array) => {
+            // The generation of the CALL: a purge before the job even starts (same turn) cancels it too.
+            const gen = core.generation;
+            const job = serial(async () => {
+              if (gen !== core.generation) throw fail("E2eeLocked", { reason: "cancelled" });
               const s = o.persistence!(key);
               const image = await s.load();
               // A purge while loading: nothing restored, the key dropped.
-              if (gen !== core.generation) {
+              if (gen !== core.generation || core.detached) {
                 image?.fill(0);
                 s.forget();
                 throw fail("E2eeLocked", { reason: "cancelled" });
@@ -90,15 +131,23 @@ export function inlineFts(sql: FtsSql, o: MemoryFtsOptions & { persistence?: (ke
               if (!image) return { restored: false };
               try {
                 core.importImage(image, [...names]);
+              } catch (e) {
+                // An image with another index's tables (dropped by `importImage`): not restored, the key dropped.
+                store = null;
+                s.forget();
+                throw e;
               } finally {
                 image.fill(0);
               }
               return { restored: true };
-            }),
+            });
+            hold(job);
+            return job;
+          },
           checkpoint: () =>
             serial(async () => {
               const s = store;
-              if (!s) return null;
+              if (!s || core.detached) return null;
               const image = core.exportImage();
               try {
                 return await s.save(image);
@@ -115,7 +164,7 @@ export function inlineFts(sql: FtsSql, o: MemoryFtsOptions & { persistence?: (ke
 
 /** A Worker, a MessagePort or the Worker's own global (`self`). */
 export interface FtsEndpoint {
-  postMessage(message: unknown): void;
+  postMessage(message: unknown, transfer?: Transferable[]): void;
   addEventListener(type: "message", listener: (e: { data: unknown }) => void): void;
 }
 
@@ -138,7 +187,8 @@ type Reply = { id: number; ok: true; value: unknown } | { id: number; ok: false;
 export function serveMemoryFts(endpoint: FtsEndpoint, open: () => FtsSql | Promise<FtsSql>, o: { persistence?: (key: Uint8Array) => EncryptedIndexStore } = {}): void {
   let port: (FtsPort & { core: MemoryFts }) | null = null;
   let queue: Promise<unknown> = Promise.resolve();
-  const get = async () => (port ??= inlineFts(await open(), o.persistence ? { persistence: o.persistence } : {}));
+  // `open` again after every purge: the old connection's Wasm heap is zero-filled and the module dropped (`wipe`).
+  const get = async () => (port ??= inlineFts(await open(), { reopen: open, ...(o.persistence ? { persistence: o.persistence } : {}) }));
   endpoint.addEventListener("message", (e) => {
     const m = e.data as Request;
     if (typeof m !== "object" || m === null || typeof m.id !== "number") return;
@@ -203,11 +253,12 @@ export function memoryFtsWorker(endpoint: FtsEndpoint & { terminate?(): void }):
     if (r.ok) w.resolve(r.value);
     else w.reject(rebuild(r.code, r.data));
   });
-  const call = <T>(m: DistributiveOmit<Request, "id">): Promise<T> =>
+  const call = <T>(m: DistributiveOmit<Request, "id">, transfer?: Transferable[]): Promise<T> =>
     new Promise<T>((resolve, reject) => {
       const id = next++;
       waiting.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      endpoint.postMessage({ ...m, id });
+      if (transfer) endpoint.postMessage({ ...m, id }, transfer);
+      else endpoint.postMessage({ ...m, id });
     });
   return {
     get generation() {
@@ -223,8 +274,17 @@ export function memoryFtsWorker(endpoint: FtsEndpoint & { terminate?(): void }):
     search: (name, match, o) => call<FtsHit[]>({ op: "search", name, match, ...(o ? { o } : {}) }),
     stats: (name) => call<FtsStats>({ op: "stats", name }),
     mark: (name, docId) => call({ op: "mark", name, docId }),
-    // The key is posted as a copy (the Worker zeroizes its own; the caller keeps and zeroizes the original).
-    openPersistence: (key) => call<{ restored: boolean }>({ op: "persist", key: new Uint8Array(key) }),
+    // A copy of the key is TRANSFERRED (its buffer moves to the Worker, which zeroizes it) and zeroed here once posted
+    // (a no-op once transferred; an endpoint that only copies leaves no copy behind either). The caller keeps and
+    // zeroizes the original.
+    openPersistence: (key) => {
+      const k = new Uint8Array(key);
+      try {
+        return call<{ restored: boolean }>({ op: "persist", key: k }, [k.buffer]);
+      } finally {
+        k.fill(0);
+      }
+    },
     checkpoint: () => call({ op: "checkpoint" }),
     close: () => endpoint.terminate?.(),
   };
@@ -242,8 +302,11 @@ function rebuild(code: unknown, data: unknown): unknown {
   return invalidInput("search", "format");
 }
 
-/** Opens `:memory:` with `@sqlite.org/sqlite-wasm` (`sqliteWasmFts(sqlite3InitModule)`; FTS5 is in the official build). */
+/**
+ * Opens `:memory:` with `@sqlite.org/sqlite-wasm` (`sqliteWasmFts(sqlite3InitModule)`; FTS5 is in the official build),
+ * in a module instance of its own (each `init()` is a new one, its own Wasm memory): its `wipe` zero-fills that heap.
+ */
 export async function sqliteWasmFts(init: () => Promise<{ oo1: { DB: new (name: string, mode: string) => Oo1Database } } & Oo1Module>): Promise<FtsSql> {
   const sqlite3 = await init();
-  return oo1Sql(new sqlite3.oo1.DB(":memory:", "c"), sqlite3);
+  return oo1Sql(new sqlite3.oo1.DB(":memory:", "c"), sqlite3, { ownsModule: true });
 }

@@ -22,9 +22,9 @@ import { e2eeMeta, type E2eeClient } from "../client-plugin.ts";
 import { hex, utf8 } from "../crypto/bytes.ts";
 import { sha256 } from "../crypto/hkdf.ts";
 import { invalidInput, isOwnErrorCode } from "../errors.ts";
-import type { FtsApplied, FtsHit, FtsOp } from "./fts.ts";
+import type { FtsApplied, FtsHit, FtsOp, FtsProvenance } from "./fts.ts";
 import type { FtsPort } from "./memory-fts-worker.ts";
-import { compileQuery, type SearchTokenizer } from "./text.ts";
+import { compileQuery, fieldAt, type SearchTokenizer } from "./text.ts";
 
 /** §8.2 item 3: what is indexed, and whether the history is covered yet (search works on what is indexed already). */
 export type SearchStatus = {
@@ -84,14 +84,25 @@ export class SearchIndexer {
   private readonly listeners = new Set<(s: SearchStatus) => void>();
   /** Bumped on every purge: a backfill (or a stats refresh) of an older epoch stops. */
   private epoch = 0;
-  private running: Promise<SearchStatus> | null = null;
-  /** `trackUpdate({ complete })`: the ids each subscription showed last. */
-  private readonly shown = new Map<string, Set<string>>();
+  private running: { run: Promise<SearchStatus>; epoch: number } | null = null;
   /**
-   * The last update of each subscription (the WIRE value: envelopes and the server's documents in clear, never a
-   * decrypted one), indexed again on every unlock: an update received while locked, or the window a lock purged.
+   * `trackUpdate({ complete })`: the ids each subscription showed in the last snapshot the index APPLIED, and its
+   * version (the baseline deletions are computed from; an older snapshot never replaces it).
+   */
+  private readonly shown = new Map<string, { version: number; ids: Set<string> }>();
+  /**
+   * The last update of each subscription (the WIRE value: envelopes and the server's documents in clear; a decrypted
+   * one is refused), indexed again on the next unlock of the SAME identity: an update received while locked, or the
+   * window a lock purged. Cleared on every lock but a plain `lock()` (sign-out, `authExpired`, an identity change,
+   * another tab's) and on an unlock of another identity: one user's updates are never indexed for another.
    */
   private readonly latest = new Map<string, { u: { shard: string; fn: string; argsJson?: string; value: unknown; version: number }; complete: boolean }>();
+  /**
+   * Whose `latest` is (`userId`, org, generation of the last unlock); null before the first unlock (the session's at
+   * boot); `CLOSED` after a lock that ended the identity's session: nothing is kept until the next unlock (an update
+   * then may be the previous identity's, in flight).
+   */
+  private owner: string | null = null;
   private readonly offLock: () => void;
   private readonly offUnlock: () => void;
 
@@ -108,9 +119,21 @@ export class SearchIndexer {
     this.prefix = o.e2ee.manifest.tables[o.table]?.prefix;
     this.fts.define({ name: this.name, tokenizer: this.tokenizer });
     // Synchronous with the lock: the purge is posted before anything decoded after it could be.
-    this.offLock = o.e2ee.onLock(() => this.purge());
-    this.offUnlock = o.e2ee.onUnlock(() => {
-      for (const { u, complete } of [...this.latest.values()]) this.trackUpdate(u, complete ? { complete: true } : {}).catch(() => {});
+    this.offLock = o.e2ee.onLock((reason) => {
+      this.purge();
+      // Only a plain lock keeps the wire updates for the same user's next unlock.
+      if (reason !== "lock") {
+        this.latest.clear();
+        this.owner = CLOSED;
+      }
+    });
+    const st = o.e2ee.getState();
+    if (!st.locked) this.owner = ownerOf(st.userId, st.orgId, st.chainGen);
+    this.offUnlock = o.e2ee.onUnlock((u) => {
+      const who = ownerOf(u.userId, u.org.state.orgId, u.org.state.chainGen);
+      if (this.owner !== null && this.owner !== who) this.latest.clear();
+      this.owner = who;
+      for (const { u: x, complete } of [...this.latest.values()]) this.trackUpdate(x, complete ? { complete: true } : {}).catch(() => {});
     });
   }
 
@@ -135,10 +158,17 @@ export class SearchIndexer {
     }
   }
 
-  /** Drops the index and its watermarks (every lock does it). */
+  /**
+   * The `unlockGeneration` a search can hand its results out under (null while locked): `HybridSearch` compares it
+   * before and after its awaits, as `search` does.
+   */
+  get unlockGeneration(): number | null {
+    return this.e2ee.locked ? null : this.e2ee.generation;
+  }
+
+  /** Drops the index and its watermarks (every lock does it). A running backfill stops at its next page. */
   purge(): void {
     this.epoch++;
-    this.running = null;
     this.shown.clear();
     this.fts.purge();
     this.set(IDLE);
@@ -154,8 +184,12 @@ export class SearchIndexer {
     const fg = this.fts.generation;
     const epoch = this.epoch;
     const none: FtsApplied = { applied: 0, skipped: b.docs.length + (b.removed?.length ?? 0), dropped: true };
+    // Wire values only: a document this client decrypted never reaches the index's input (nor `latest`).
+    assertWire(b.docs);
     if (this.e2ee.locked) return none;
     const mine = b.docs.filter((d) => this.ofTable(d));
+    // Documents of another table (another prefix) are not this index's: counted as skipped, never indexed.
+    const others = b.docs.length - mine.length;
     let decoded: unknown;
     try {
       decoded = await this.e2ee.decode(mine, { kind: "query", fn: b.fn, shard: b.shard });
@@ -171,8 +205,10 @@ export class SearchIndexer {
     const applied = this.fts.apply(this.name, fg, ops);
     // ---- end of the section.
     const r = await applied;
+    // A lock while the index applied it (a Worker port answers later): purged after it, so it is not in the index.
+    if (eg !== this.e2ee.generation || this.e2ee.locked || fg !== this.fts.generation || epoch !== this.epoch) return none;
     if (!r.dropped) void this.refresh(epoch);
-    return r;
+    return others ? { ...r, skipped: r.skipped + others } : r;
   }
 
   private ofTable(d: unknown): boolean {
@@ -185,9 +221,16 @@ export class SearchIndexer {
   private put(d: Record<string, unknown>, version: number): FtsOp {
     const text = typeof d[this.searchField] === "string" ? (d[this.searchField] as string) : "";
     const filters: Record<string, unknown> = {};
-    for (const f of this.filterFields) if (d[f] !== undefined) filters[f] = d[f];
+    for (const f of this.filterFields) {
+      // A path (`meta.folder`), as the server's `.searchIndex({ filterFields })` reads it.
+      const v = fieldAt(d, f);
+      if (v !== undefined) filters[f] = v;
+    }
     const digest = hex(sha256(utf8(encodeJsonStable(d as JSONValue))));
-    return { op: "put", id: d._id as string, version, digest, text, filters, doc: d, encrypted: e2eeMeta(d)?.encrypted === true, ...(typeof d._creationTime === "number" ? { createdAt: d._creationTime } : {}) };
+    const m = e2eeMeta(d);
+    // Its provenance travels with it: a zero-access or legacy-import document never looks member-written in a hit.
+    const meta: FtsProvenance = m ? { mode: m.mode, ...(m.wkm ? { wkm: m.wkm } : {}), ...(m.provenance ? { provenance: m.provenance } : {}), verified: m.verified } : { mode: "plaintext", verified: false };
+    return { op: "put", id: d._id as string, version, digest, text, filters, doc: d, encrypted: m?.encrypted === true, meta, ...(typeof d._creationTime === "number" ? { createdAt: d._creationTime } : {}) };
   }
 
   private async refresh(epoch: number): Promise<void> {
@@ -207,9 +250,15 @@ export class SearchIndexer {
    * purged, is back in the index without waiting for the next change.
    */
   trackUpdate(u: { shard: string; fn: string; argsJson?: string; value: unknown; version: number }, o: { complete?: boolean } = {}): Promise<FtsApplied> {
+    // Before anything is kept: a decoded value (plaintext) is refused, never held past a lock.
+    try {
+      assertWire(u?.value);
+    } catch (e) {
+      return Promise.reject(e);
+    }
     const key = `${u.shard}\u0000${u.fn}\u0000${u.argsJson ?? ""}`;
     const prev = this.latest.get(key);
-    if (!prev || prev.u.version <= u.version) {
+    if (this.owner !== CLOSED && (!prev || prev.u.version <= u.version)) {
       this.latest.delete(key);
       this.latest.set(key, { u: { shard: u.shard, fn: u.fn, ...(u.argsJson !== undefined ? { argsJson: u.argsJson } : {}), value: u.value, version: u.version }, complete: o.complete === true });
       // Bounded: the subscriptions seen last.
@@ -218,13 +267,21 @@ export class SearchIndexer {
     const docs: unknown[] = [];
     collect(u.value, (d) => this.ofTable(d), docs);
     let removed: string[] | undefined;
+    let now: Set<string> | undefined;
+    const epoch = this.epoch;
     if (o.complete) {
-      const now = new Set(docs.map((d) => (d as { _id: string })._id));
+      now = new Set(docs.map((d) => (d as { _id: string })._id));
       const before = this.shown.get(key);
-      if (before) removed = [...before].filter((id) => !now.has(id));
-      this.shown.set(key, now);
+      // An older snapshot than the baseline deletes nothing and does not replace it (the newer one stands).
+      if (before && u.version >= before.version) removed = [...before.ids].filter((id) => !now!.has(id));
     }
-    return this.ingest({ docs, version: u.version, shard: u.shard, fn: u.fn, ...(removed?.length ? { removed } : {}) });
+    return this.ingest({ docs, version: u.version, shard: u.shard, fn: u.fn, ...(removed?.length ? { removed } : {}) }).then((r) => {
+      // The baseline moves only once the index APPLIED this snapshot (dropped or failed: the next one diffs against
+      // the last applied one again, so its deletions are retried), and never back to an older version.
+      const cur = this.shown.get(key);
+      if (now && !r.dropped && epoch === this.epoch && (!cur || cur.version <= u.version)) this.shown.set(key, { version: u.version, ids: now });
+      return r;
+    });
   }
 
   /**
@@ -232,7 +289,15 @@ export class SearchIndexer {
    * once every page is in. A lock stops it (`partial` stays). One backfill at a time (a second call joins it).
    */
   backfill(fetchPage: (cursor: string | null) => Promise<BackfillPage>, o: { signal?: AbortSignal; cursor?: string | null; yieldMs?: number } = {}): Promise<SearchStatus> {
-    if (this.running) return this.running;
+    if (this.running) {
+      // Of this epoch: joined. Of an epoch a lock ended: it stops at its next page; this one starts after it (never two
+      // runs ingesting at once).
+      if (this.running.epoch === this.epoch) return this.running.run;
+      return this.running.run.then(
+        () => this.backfill(fetchPage, o),
+        () => this.backfill(fetchPage, o),
+      );
+    }
     const epoch = this.epoch;
     const run = (async (): Promise<SearchStatus> => {
       this.set({ state: "indexing", partial: true });
@@ -253,9 +318,9 @@ export class SearchIndexer {
       if (epoch === this.epoch) this.set({ state: "ready", partial: false });
       return this.st;
     })();
-    this.running = run;
+    this.running = { run, epoch };
     const clear = () => {
-      if (this.running === run) this.running = null;
+      if (this.running?.run === run) this.running = null;
     };
     run.then(clear, clear);
     return run;
@@ -282,7 +347,21 @@ export class SearchIndexer {
     this.offLock();
     this.offUnlock();
     this.latest.clear();
+    this.shown.clear();
     this.listeners.clear();
+  }
+}
+
+const CLOSED = "\u0000closed";
+const ownerOf = (userId: string | null, orgId: string | null, chainGen: number | null): string => `${userId ?? ""}\u0000${orgId ?? ""}\u0000${chainGen ?? ""}`;
+
+/** Refuses (`E2eeInvalidInput { search }`) a value holding a document this client decrypted (`e2eeMeta(d).encrypted`). */
+function assertWire(x: unknown, depth = 0): void {
+  if (depth > 64) return;
+  if (Array.isArray(x)) for (const v of x) assertWire(v, depth + 1);
+  else if (isObj(x)) {
+    if (e2eeMeta(x)?.encrypted === true) throw invalidInput("search", "mismatch");
+    for (const [k, v] of Object.entries(x)) if (k !== "_e2ee") assertWire(v, depth + 1);
   }
 }
 
