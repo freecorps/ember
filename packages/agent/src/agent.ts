@@ -5,7 +5,7 @@
 import { createFunctionHandle, internalActionGeneric, v, type ActionCtx, type ArgsType, type ArgsValidator, type FileId, type FunctionReference, type PaginationOpts, type RegisteredAction } from "@freecorps/ember-server";
 import { isValidator, toJsonSchema, withDefaults, type GenericValidator, type Visibility } from "@freecorps/ember-values";
 import { aiSdk, isLanguageModel, type LanguageModelLike } from "./ai-sdk.ts";
-import type { AgentMessage, AgentThread, ContextMessage, MessagePart, StreamDelta, Usage } from "./component.ts";
+import type { AgentMessage, AgentThread, ContextMessage, MessagePart, MessageRole, StreamDelta, Usage } from "./component.ts";
 import { withRetry, type AgentModel, type ModelMessage, type ModelPart, type ModelToolSpec, type RetryOptions } from "./model.ts";
 import { generateObject, type GenerateObjectOptions, type GenerateObjectResult, type ObjectSchema, type SchemaType } from "./object.ts";
 
@@ -36,6 +36,8 @@ export interface AgentComponentApi {
     finishStep: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; usage?: Usage; finishReason?: string; model?: string; provider?: string }, { ok: boolean; toolMessageId?: string }>;
     toolResults: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; next: boolean; model?: string }, { ok: boolean; nextMessageId?: string }>;
     fail: Ref<"mutation", { messageId: string; runId: string; error: string; usage?: Usage; model?: string; provider?: string }, boolean>;
+    turnToSeal: Ref<"query", { messageId: string }, { threadId: string; userId?: string; table: string; messages: Array<{ _id: string; role: MessageRole; parts: MessagePart[]; text: string }> } | null>;
+    sealTurn: Ref<"mutation", { items: Array<{ id: string; text: string; parts: number; sealed: unknown }> }, number>;
   };
 }
 
@@ -96,6 +98,16 @@ export interface AgentOptions {
   maxSteps?: number;
   /** The app's export of `agent.action()` (e.g. `internal.assistant.generate`): what `sendMessage` schedules. */
   action: ActionRef;
+  /**
+   * Zero-access history (docs/design/e2ee.md §9.2 `agent`; `zeroAccessHistory()` of `@freecorps/ember-agent/e2ee`):
+   * when a turn finishes (success, failure or abort), each of its messages is sealed to the thread's scope PUBLIC key
+   * and its text and parts are removed from the row. Honest limits: the model provider and the Worker see the prompt
+   * and the answer in transit; while the turn runs, prompt, deltas and answer sit in clear in the shard; the shard's
+   * point-in-time recovery (30 days) and FTS segments not yet merged may still hold them; later turns get no context
+   * from sealed messages (the client opens them and resends what the model should see). Label such threads
+   * "zero-access", never "e2ee" (`AgentMessage.zeroAccess`).
+   */
+  zeroAccessHistory?: ZeroAccessHistory;
   /** A mutation called with a `UsageEvent` for every step, in the transaction that records it (billing, limits). */
   onUsage?: UsageRef;
   contextOptions?: {
@@ -138,6 +150,15 @@ export const DEFAULT_MAX_CHARS = 4000;
 const errorText = (e: unknown) => (e instanceof Error ? e.message : typeof e === "string" ? e : JSON.stringify(e));
 
 type PreparedTool = { name: string; spec: ModelToolSpec; validator: GenericValidator; def: AgentTool<unknown, unknown> };
+
+/** What `AgentOptions.zeroAccessHistory` takes (`zeroAccessHistory()` of `@freecorps/ember-agent/e2ee` builds it). */
+export interface ZeroAccessHistory {
+  /** The thread's scope public key, or null to keep this turn in clear. */
+  key(ctx: ActionCtx, thread: { threadId: string; userId?: string }): Promise<ZeroAccessKey | null> | ZeroAccessKey | null;
+  /** Seals one message's fields to `key` for `doc` (`sealToPublicKey`), binding `files` in the AAD. */
+  seal(o: { doc: { shard: string; table: string; docId: string }; key: ZeroAccessKey; fields: Record<string, unknown>; files: string[] }): Promise<unknown>;
+}
+export type ZeroAccessKey = { scope: string; epoch: number; wkm: "hpke-x25519" | "hpke-x25519-mlkem768"; publicKey: Uint8Array };
 
 export class Agent {
   readonly model: AgentModel;
@@ -292,8 +313,37 @@ export class Agent {
     }) as RegisteredAction<"internal", { messageId: string }, null>;
   }
 
-  /** Generates the response for a pending assistant message (what `action()` runs). */
+  /** Generates the response for a pending assistant message (what `action()` runs); with `zeroAccessHistory`, then seals the turn. */
   async run(ctx: ActionCtx, messageId: string): Promise<void> {
+    try {
+      await this.generate(ctx, messageId);
+    } finally {
+      if (this.options.zeroAccessHistory) await this.sealTurn(ctx, messageId);
+    }
+  }
+
+  /**
+   * `zeroAccessHistory`: seals the finished messages of `messageId`'s turn (the prompt and every step) to the thread's
+   * public key; a message being streamed, or changed meanwhile, is left for the next call. Returns how many were sealed.
+   */
+  async sealTurn(ctx: ActionCtx, messageId: string): Promise<number> {
+    const za = this.options.zeroAccessHistory;
+    if (!za) return 0;
+    const turn = await ctx.runQuery(this.component.lib.turnToSeal, { messageId });
+    if (!turn || !turn.messages.length) return 0;
+    const key = await za.key(ctx, { threadId: turn.threadId, ...(turn.userId !== undefined ? { userId: turn.userId } : {}) });
+    if (!key) return 0;
+    const items = await Promise.all(
+      turn.messages.map(async (m) => {
+        const files = m.parts.flatMap((p) => (p.type === "file" ? [String(p.file)] : []));
+        const sealed = await za.seal({ doc: { shard: ctx.shard, table: turn.table, docId: m._id }, key, fields: { role: m.role, parts: m.parts, text: m.text }, files });
+        return { id: m._id, text: m.text, parts: m.parts.length, sealed };
+      }),
+    );
+    return ctx.runMutation(this.component.lib.sealTurn, { items });
+  }
+
+  private async generate(ctx: ActionCtx, messageId: string): Promise<void> {
     const lib = this.component.lib;
     const ctxOpts = this.options.contextOptions ?? {};
     const started = await ctx.runMutation(lib.start, {

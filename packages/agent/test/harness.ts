@@ -65,6 +65,7 @@ export function harness(def: {
       env: def.env ?? {},
       now,
       storage: { getUrl: async (id: string) => `https://files.test/${id}` },
+      shard: "global:main",
     };
   };
   const runAction = async (name: string, args: unknown) => (fns.get(name) as any).handler(ctxFor(name), args);

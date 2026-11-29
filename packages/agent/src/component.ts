@@ -97,6 +97,12 @@ const schema = defineSchema({
       action: v.optional(v.string()),
       /** Handle of the app's usage mutation (`onUsage`), called in the transaction that records a step's usage. */
       onUsage: v.optional(v.string()),
+      /**
+       * `zeroAccessHistory` (docs/design/e2ee.md §9.2 `agent`): once its turn finished, the message's parts and text
+       * sealed to the thread's scope PUBLIC key (an `hpke-*` `E2eeEnvelope` bound to this message's id); `text` is then
+       * empty and `parts` keeps only its file parts (their refcounts). `v.any()`: in `_json`, no column, no index.
+       */
+      sealed: v.optional(v.any()),
     })
       .index("by_thread", ["thread", "order", "stepOrder"])
       .index("by_thread_status", ["thread", "status"])
@@ -166,6 +172,10 @@ export type AgentMessage = {
   finishReason?: string;
   error?: string;
   metadata?: unknown;
+  /** `zeroAccessHistory`: the sealed content (open it on the client: `openAgentMessage` of `/e2ee`). */
+  sealed?: unknown;
+  /** True for a sealed message: label it "zero-access" (the model and the server saw it in transit), never "e2ee". */
+  zeroAccess?: true;
 };
 
 export type AgentThread = {
@@ -232,6 +242,10 @@ function publicMessage(m: MessageDoc): AgentMessage {
   if (m.finishReason !== undefined) out.finishReason = m.finishReason;
   if (m.error !== undefined) out.error = m.error;
   if (m.metadata !== undefined) out.metadata = m.metadata;
+  if (m.sealed !== undefined) {
+    out.sealed = m.sealed;
+    out.zeroAccess = true;
+  }
   return out;
 }
 
@@ -330,7 +344,8 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** The context window for the message at (order, stepOrder): the last `recent` messages before it, plus search hits. */
 function contextFor(ctx: ReadCtx, m: MessageDoc, recent: number, search: { text: string; limit: number } | undefined): ContextMessage[] {
-  const usable = (x: MessageDoc) => x.status === "success" || (x.status === "aborted" && x.text !== "");
+  // A sealed message (`zeroAccessHistory`) is not readable here: the client resends what the model should see.
+  const usable = (x: MessageDoc) => x.sealed === undefined && (x.status === "success" || (x.status === "aborted" && x.text !== ""));
   const sameTurn = ctx.db
     .query("messages")
     .withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order).lt("stepOrder", m.stepOrder))
@@ -677,6 +692,48 @@ export const functions = {
      * A finished model step: final parts and usage (onUsage in this transaction), deltas deleted. With tool calls,
      * a `tool` message is opened (streaming while the tools run) and returned.
      */
+    /**
+     * `zeroAccessHistory`: the finished messages of the turn of `messageId` (same thread and `order`; success, failed
+     * or aborted) not sealed yet, and the component's physical messages table (what the seal binds in its AAD).
+     */
+    turnToSeal: query({
+      args: { messageId: v.string() },
+      handler: (ctx, a) => {
+        const id = ctx.db.normalizeId("messages", a.messageId);
+        const m = id ? ctx.db.get(id) : null;
+        if (!m) return null;
+        const name = (ctx as unknown as { component: { name?: string } }).component.name ?? "agent";
+        const done = new Set(["success", "failed", "aborted"]);
+        const messages = ctx.db
+          .query("messages")
+          .withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order))
+          .collect()
+          .filter((x) => x.sealed === undefined && done.has(x.status))
+          .map((x) => ({ _id: x._id, role: x.role, parts: x.parts, text: x.text }));
+        return { threadId: m.thread, ...(m.userId !== undefined ? { userId: m.userId } : {}), table: `${name.split("/").join("$")}$messages`, messages };
+      },
+    }),
+    /**
+     * `zeroAccessHistory`: replaces each message's content by its seal, if it is still the content that was sealed
+     * (a retry or an edit in between: skipped). Returns how many were sealed.
+     */
+    sealTurn: mutation({
+      args: { items: v.array(v.object({ id: v.string(), text: v.string(), parts: v.number(), sealed: v.any() })) },
+      handler: (ctx, a) => {
+        let n = 0;
+        for (const it of a.items) {
+          const id = ctx.db.normalizeId("messages", it.id);
+          const m = id ? ctx.db.get(id) : null;
+          const e = it.sealed as { __e2ee?: unknown; wkm?: unknown } | null;
+          if (!e || e.__e2ee !== 1 || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768")) throw new EmberError("ValidationError", "agent: sealTurn takes zero-access (hpke-*) envelopes");
+          if (!m || m.sealed !== undefined || m.text !== it.text || m.parts.length !== it.parts || (m.status !== "success" && m.status !== "failed" && m.status !== "aborted")) continue;
+          ctx.db.patch(m._id, { parts: m.parts.filter((p) => p.type === "file"), text: "", sealed: it.sealed });
+          n++;
+        }
+        return n;
+      },
+    }),
+
     finishStep: mutation({
       args: {
         messageId: v.string(),
