@@ -1013,6 +1013,32 @@ describe("runLocalMutation (offline) matches the engine", () => {
     expect(() => local((ctx) => ctx.db.insert("plain", { x: 1 }, { id: at((T0 - 2000) * 1000) }), { maxIdAgeMs: 1000 }).run()).toThrow(/older than 1s/);
   });
 
+  test("maxIdAgeMs is checked as the engine checks it", () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1, "1000"]) {
+      expect(() => local((ctx) => ctx.db.insert("plain", { x: 1 }), { maxIdAgeMs: bad as number }).run()).toThrow(/maxIdAgeMs is a finite number of ms >= 0/);
+    }
+    expect(local((ctx) => ctx.db.insert("plain", { x: 1 }), { maxIdAgeMs: 0 }).run().value).toMatch(/^plain_/);
+  });
+
+  test("insert({ id }): another id in the same µs is DocumentExists (the conservative slot rule), before and after the callback", () => {
+    const us = T0 * 1000;
+    // Neighbouring µs are free; the same µs under another id is not.
+    expect(local((ctx) => [ctx.db.insert("plain", { x: 1 }, { id: at(us, 1) }), ctx.db.insert("plain", { x: 2 }, { id: at(us + 1, 2) }), ctx.db.insert("plain", { x: 3 }, { id: at(us - 1, 3) })]).run().value).toHaveLength(3);
+    expect(err(() => local((ctx) => [ctx.db.insert("plain", { x: 1 }, { id: at(us, 1) }), ctx.db.insert("plain", { x: 2 }, { id: at(us, 2) })]).run())).toMatchObject({ code: "DocumentExists", message: expect.stringMatching(/holds the µs of/) });
+    // A generated id in that µs (inserted first, at `now`) holds it too.
+    expect(err(() => local((ctx) => [ctx.db.insert("plain", { x: 1 }), ctx.db.insert("plain", { x: 2 }, { id: at(us, 2) })]).run()).code).toBe("DocumentExists");
+    // The callback takes the slot under another id: re-checked after it, and its own insert is undone.
+    const out = local((ctx) => {
+      try {
+        ctx.db.insert("plain", () => (ctx.db.insert("plain", { x: 7 }, { id: at(us, 9) }), { x: 1 }), { id: at(us, 1) });
+      } catch (e) {
+        expect((e as EmberError).code).toBe("DocumentExists");
+      }
+      return null;
+    }).run();
+    expect(out.changes).toEqual([]);
+  });
+
   test("insert({ id }, callback): a refused parent undoes the callback's writes even when caught; the id is re-checked after it", () => {
     const id = at(T0 * 1000);
     const out = local((ctx) => {

@@ -42,6 +42,9 @@ export const MAX_ID_SKEW_MS = 60_000;
  */
 export const MAX_ID_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
+/** A `maxIdAgeMs` option (engine, `runLocalMutation`): a finite number of ms >= 0. */
+export const isMaxIdAge = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0;
+
 /**
  * The window check of an `insert(table, doc, { id })` id (`micros`: its timestamp in µs, `idMicros`; `now` and the
  * bounds in ms). Returns why it is refused, or undefined.

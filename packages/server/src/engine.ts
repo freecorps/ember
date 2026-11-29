@@ -26,7 +26,7 @@ import {
   type Visibility,
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
-import { idPrefix, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
+import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { Importer } from "./importer.ts";
 import type { IndexKind, MatchHelpers } from "./indexKinds.ts";
@@ -691,7 +691,7 @@ class EngineImpl implements Engine {
     this.driver = o.driver;
     this.textTruncates = o.driver.truncatesTextAtNul === true;
     this.filterPushdown = o.filterPushdown !== false;
-    if (o.maxIdAgeMs !== undefined && !(typeof o.maxIdAgeMs === "number" && o.maxIdAgeMs >= 0 && Number.isFinite(o.maxIdAgeMs))) throw new Error("createEngine: maxIdAgeMs is a finite number of ms >= 0");
+    if (o.maxIdAgeMs !== undefined && !isMaxIdAge(o.maxIdAgeMs)) throw new Error("createEngine: maxIdAgeMs is a finite number of ms >= 0");
     this.maxIdAgeMs = o.maxIdAgeMs ?? MAX_ID_AGE_MS;
     this.functions = flattenFunctions(o.functions ?? {});
     this.now = o.now ?? Date.now;

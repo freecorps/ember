@@ -11,13 +11,13 @@
 //   server makes its own, and its confirmed result replaces the optimistic one.
 // - Triggers (`ember/triggers.ts`) do not run here: what they write reaches the client with the server's result.
 
-import { compareBytes, validate, withDefaults, type ObjectShape } from "@freecorps/ember-values";
+import { compareBytes, encodeKey, validate, withDefaults, type ObjectShape } from "@freecorps/ember-values";
 import type { SchemaManifest } from "./schema.ts";
 import { indexKey, readSetFields, readSetSparse } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
 import { authApi, failApi, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
 import type { ForeignIds } from "./foreignIds.ts";
-import { idMicros, makeId, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
+import { idMicros, isMaxIdAge, makeId, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, type E2eeWritePlan } from "./e2ee.ts";
 import { shapeHasFiles } from "./files.ts";
 import { decodeRow, tableLayout } from "./layout.ts";
@@ -149,6 +149,7 @@ export function assertLocalMutation(name: string, fn: unknown): asserts fn is An
  */
 export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: LocalMutationOptions): { value: unknown; changes: LocalRowChange[]; jobs: Array<{ id: string; fn: string; args: unknown; runAt: number }> } {
   assertLocalMutation("(local)", fn);
+  if (o.maxIdAgeMs !== undefined && !isMaxIdAge(o.maxIdAgeMs)) throw new Error("runLocalMutation: maxIdAgeMs is a finite number of ms >= 0");
   const m = o.schema.manifest;
   const { tableOfId, acceptId } = localIds(m, o.foreignIds, (t, id) => o.reader.get(t, id));
   // `mutation({ e2ee })`: the same args check as the engine (e2ee.ts).
@@ -268,14 +269,22 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
       };
       if (options?.id !== undefined) {
         // `{ id }`: the caller's id, checked as the engine does (its table, a µs timestamp inside the engine's window,
-        // not taken here), so an optimistic result never holds an id the server refuses.
+        // not taken here). The window is checked now, the server's when the mutation reaches it (a later replay, another
+        // clock), so the server may still refuse an id accepted here. The µs slot: compact storage keeps one row per
+        // µs (`_rowid`), classic does not, and the client does not know which one the shard uses, so the conservative
+        // rule: another document of the table in the same µs is `DocumentExists` here, whatever the server's storage
+        // (supplied ids of a table need distinct µs to be portable anyway).
         const id = options.id;
         const micros = typeof id === "string" && tableOfId(id) === name ? idMicros(id) : undefined;
         if (micros === undefined) throw new EmberError("ValidationError", `insert(): ${JSON.stringify(id)} is not an id of ${name}`);
         const window = suppliedIdOutOfWindow(micros, now, o.maxIdAgeMs);
         if (window) throw new EmberError("ValidationError", `insert(): ${id} ${window}`);
+        // Every document whose `_creationTime` rounds to this µs (the engine's `_rowid`): a half-µs window each side.
+        const slotLo = encodeKey([(micros - 0.5) / 1000]);
+        const slotHi = encodeKey([(micros + 0.5) / 1000]);
         const free = () => {
           if (layer.get(name, id)) throw new EmberError("DocumentExists", `insert(): ${id} already exists in ${name}`);
+          if (layer.scan(name, "by_creation_time", slotLo, slotHi, true, 1).length) throw new EmberError("DocumentExists", `insert(): another document of ${name} holds the µs of ${id} (compact storage keeps one per µs)`);
         };
         free();
         if (typeof value !== "function") {
