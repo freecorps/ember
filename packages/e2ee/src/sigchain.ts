@@ -130,15 +130,15 @@ const REPLACES: Kind = { struct: [["chainGen", "u64"], ["seq", "u64"], ["hash", 
 
 const USER_EVENTS: Readonly<Record<UserEventType, Fields>> = {
   init: [["masterKey", "sigKey"], ["userKey", "kemKey"], ["assertion", { opt: ASSERTION }]],
-  add_device: [["deviceId", "str"], ["signingKey", "sigKey"], ["encKey", { opt: "kemKey" }], ["name", { opt: "str" }]],
-  revoke_device: [["deviceId", "str"]],
+  add_device: [["deviceId", "id"], ["signingKey", "sigKey"], ["encKey", { opt: "kemKey" }], ["name", { opt: "str" }]],
+  revoke_device: [["deviceId", "id"]],
   rotate_user_key: [["userKey", "kemKey"], ["keyVersion", "u64"]],
   upgrade_pq: [["masterKey", "sigKey"], ["userKey", "kemKey"], ["keyVersion", "u64"]],
   recovery_reset: [["masterKey", "sigKey"], ["userKey", "kemKey"], ["replaces", REPLACES], ["assertion", { opt: ASSERTION }]],
 };
 
 const ORG_EVENTS: Readonly<Record<OrgEventType, Fields>> = {
-  org_init: [["orgId", "str"], ["orgRootKey", "sigKey"], ["creatorUserId", "str"], ["creatorMasterKey", "sigKey"]],
+  org_init: [["orgId", "id"], ["orgRootKey", "sigKey"], ["creatorUserId", "id"], ["creatorMasterKey", "sigKey"]],
   set_policy: [
     ["enabled", "bool"],
     ["modules", { opt: { list: "str" } }],
@@ -147,20 +147,20 @@ const ORG_EVENTS: Readonly<Record<OrgEventType, Fields>> = {
     ["adminRecovery", "bool"],
     ["recoveryKey", { opt: "kemKey" }],
   ],
-  add_admin: [["userId", "str"], ["masterKey", "sigKey"]],
-  remove_admin: [["userId", "str"]],
-  add_member_key: [["userId", "str"], ["userKey", "kemKey"], ["keyVersion", "u64"], ["masterKey", "sigKey"]],
-  remove_member: [["userId", "str"]],
+  add_admin: [["userId", "id"], ["masterKey", "sigKey"]],
+  remove_admin: [["userId", "id"]],
+  add_member_key: [["userId", "id"], ["userKey", "kemKey"], ["keyVersion", "u64"], ["masterKey", "sigKey"]],
+  remove_member: [["userId", "id"]],
   rotate_org_epoch: [["epoch", "u64"], ["publicKey", "kemKey"]],
   create_scope: [["scope", "str"], ["epoch", "u64"], ["publicKey", "kemKey"], ["corporate", "bool"]],
   rotate_scope_epoch: [["scope", "str"], ["epoch", "u64"], ["publicKey", "kemKey"]],
   recovery_reset: [
-    ["orgId", "str"],
+    ["orgId", "id"],
     ["orgRootKey", "sigKey"],
-    ["creatorUserId", "str"],
+    ["creatorUserId", "id"],
     ["creatorMasterKey", "sigKey"],
     ["replaces", REPLACES],
-    ["approvers", { list: "str" }],
+    ["approvers", { list: "id" }],
   ],
   legacy_import: [["table", "str"], ["scope", "str"], ["epoch", "u64"], ["root", "hash"]],
 };
@@ -179,7 +179,7 @@ const SIGNER: Kind = { struct: [["suite", { enum: SUITES }], ["keyId", "hash"]] 
 const LINK: Kind = {
   struct: [
     ["chain", { enum: ["user", "org"] }],
-    ["entity", "str"],
+    ["entity", "id"],
     ["chainGen", "u64"],
     ["seq", "u64"],
     ["prevHash", { opt: "hash" }],

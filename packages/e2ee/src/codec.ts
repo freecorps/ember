@@ -23,6 +23,11 @@ import { SIGNATURE_SIZES, type SignatureSuite } from "./crypto/ed25519.ts";
 import { XWING } from "./crypto/pq.ts";
 
 export const MAX_STR_BYTES = 4096;
+/**
+ * Bound of an identifier (`"id"`): user, device and org ids. Small enough that any supported roster fits a link body
+ * (an org reset names up to `MAX_ORG_ADMINS` approvers within the component's `limits.linkBody`).
+ */
+export const MAX_ID_BYTES = 128;
 export const MAX_BYTES = 64 * 1024;
 export const MAX_LIST = 4096;
 const MAX_DEPTH = 8;
@@ -41,6 +46,8 @@ export type KemKey = { kem: KemName; publicKey: Uint8Array };
 
 export type Kind =
   | "str"
+  /** An identifier (user, device, org): a string of at most `MAX_ID_BYTES`, encoded like `str`. */
+  | "id"
   | "u64"
   | "bool"
   | "bytes"
@@ -97,10 +104,11 @@ function encodeInto(w: Writer, kind: Kind, value: unknown, depth: number): void 
   if (depth > MAX_DEPTH) bad();
   if (typeof kind === "string") {
     switch (kind) {
-      case "str": {
+      case "str":
+      case "id": {
         if (typeof value !== "string" || !isWellFormed(value)) bad();
         const b = utf8(value as string);
-        if (b.length > MAX_STR_BYTES) bad();
+        if (b.length > (kind === "id" ? MAX_ID_BYTES : MAX_STR_BYTES)) bad();
         w.u32(b.length);
         w.raw(b);
         return;
@@ -208,9 +216,10 @@ function decodeFrom(r: Reader, kind: Kind, depth: number): unknown {
   if (depth > MAX_DEPTH) bad();
   if (typeof kind === "string") {
     switch (kind) {
-      case "str": {
+      case "str":
+      case "id": {
         const n = r.u32();
-        if (n > MAX_STR_BYTES) bad();
+        if (n > (kind === "id" ? MAX_ID_BYTES : MAX_STR_BYTES)) bad();
         const b = r.take(n);
         let s: string;
         try {
