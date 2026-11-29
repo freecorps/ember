@@ -37,8 +37,17 @@
  *   signed field, so a confirmation never carries over to another link at the same position). While a `pq-hybrid` →
  *   `classic` change waits, the links after the pin must still meet `pq-hybrid`: the first one that does not is
  *   withheld with everything after it (`withheldFrom`), so no classic key enters the state before the user agrees.
+ *   Only the confirmation of the LAST `set_policy` served (the one the final check compares) lifts that floor: a
+ *   confirmed earlier change, or one that weakens nothing, keeps it for every link after it.
  *   The pin returned with `policyChanged` must be persisted like any other (it keeps the pinned policy and records
  *   the head seen, so another link served later at that position is a `fork`).
+ *
+ * ## One set of org rules, client and server
+ * `checkOrgLink` is the rule book of an ordinary org link over an `OrgRulesView`: the verifier runs it on its replay,
+ * `e2eeComponent` on every `org.append` over its rows, so the server never stores a link this verifier refuses.
+ * `checkResetShape` and `resetQuorum` do the same for an org reset. A user removed by `remove_member` is re-added as
+ * a member (`add_member_key`) before `add_admin` (refused while removed); an admin removed by `remove_admin` only is
+ * re-added directly.
  *
  * ## Generations
  * A new generation is never taken silently, not even on first contact: a chain whose latest generation is above 1
@@ -360,16 +369,21 @@ export const MAX_CHAIN_LINKS = 1 << 20;
 export async function collectSigchainPages(chain: SigchainName, fetchPage: (fromSeq: number) => Promise<SigchainPage | null> | SigchainPage | null): Promise<{ chainGen: number; links: SignedLink[] } | null> {
   const first = await fetchPage(1);
   if (first === null) return null;
+  if (typeof first !== "object" || !Number.isSafeInteger(first.chainGen)) throw sigchainInvalid(chain, "format");
+  // Read once: a fetcher that reuses its page object cannot move the generation under the comparison.
+  const chainGen = first.chainGen;
   const links: SignedLink[] = [];
   let page: SigchainPage = first;
   let from = 1;
   for (;;) {
-    if (typeof page !== "object" || page === null || !Array.isArray(page.links) || page.chainGen !== first.chainGen) throw sigchainInvalid(chain, "format");
-    links.push(...page.links);
+    if (typeof page !== "object" || page === null || !Array.isArray(page.links) || page.chainGen !== chainGen) throw sigchainInvalid(chain, "format");
+    const next = page.next;
+    const got = [...page.links];
+    links.push(...got);
     if (links.length > MAX_CHAIN_LINKS) throw sigchainInvalid(chain, "format");
-    if (page.next === null) return { chainGen: first.chainGen, links };
-    if (page.links.length === 0 || page.next !== from + page.links.length) throw sigchainInvalid(chain, "format");
-    from = page.next;
+    if (next === null) return { chainGen, links };
+    if (got.length === 0 || next !== from + got.length) throw sigchainInvalid(chain, "format");
+    from = next;
     const nextPage = await fetchPage(from);
     if (nextPage === null) throw sigchainInvalid(chain, "empty");
     page = nextPage;
@@ -494,29 +508,32 @@ function assertLinked(chain: SigchainName, parsed: readonly ParsedLink[], i: num
   }
 }
 
-/** Verifies every signature of `link` against `keys` (signer i ↔ key i, same keyId and suite). */
-function verifySigners(link: ParsedLink, keys: readonly SignatureKey[], reason: E2eeSigchainReason = "unauthorized", prefixOnly = false): void {
+/**
+ * Verifies every signature of `link` against `keys` (signer i ↔ key i, same keyId and suite). The client checks every
+ * signature even after one fails; `earlyExit` (the server: which signature failed is no secret there, and a reset
+ * carries up to `MAX_SIGNERS` hybrid signatures) stops at the first bad one.
+ */
+function verifySigners(link: ParsedLink, keys: readonly SignatureKey[], reason: E2eeSigchainReason = "unauthorized", prefixOnly = false, earlyExit = false): void {
   if (prefixOnly ? link.signers.length < keys.length : link.signers.length !== keys.length) throw sigchainInvalid(link.chain, reason, link.seq);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i]!;
     const s = link.signers[i]!;
     if (s.suite !== k.suite || !constantTimeEqual(s.keyId, signingKeyId(k))) throw sigchainInvalid(link.chain, reason, link.seq);
   }
-  // Every signature is checked, even after one fails (no early exit on which one).
   let ok = true;
-  for (let i = 0; i < keys.length; i++) ok = verify(keys[i]!.suite, keys[i]!.publicKey, sigContext(link.chain), link.body, link.sigs[i]!) && ok;
+  for (let i = 0; i < keys.length && (ok || !earlyExit); i++) ok = verify(keys[i]!.suite, keys[i]!.publicKey, sigContext(link.chain), link.body, link.sigs[i]!) && ok;
   if (!ok) throw sigchainInvalid(link.chain, "signature", link.seq);
 }
 
 /**
  * Whether `link` is signed by exactly `keys` (signer i ↔ key i: same suite and keyId, every signature valid; with
- * `prefixOnly`, `keys` are the first signers). The server's check before storing a link (`e2eeComponent` keeps each
- * chain's signing keys): it authenticates the signers against the server's view, never replaces the client's
- * verification. Synchronous (noble), so it runs inside a mutation.
+ * `prefixOnly`, `keys` are the first signers). The server's check before storing a user link (`e2eeComponent` keeps
+ * each chain's signing keys): it authenticates the signers against the server's view, never replaces the client's
+ * verification. Synchronous (noble), so it runs inside a mutation; stops at the first bad signature.
  */
 export function linkSignedBy(link: ParsedLink, keys: readonly SignatureKey[], prefixOnly = false): boolean {
   try {
-    verifySigners(link, keys, "unauthorized", prefixOnly);
+    verifySigners(link, keys, "unauthorized", prefixOnly, true);
     return true;
   } catch {
     return false;
@@ -809,6 +826,241 @@ type MutableOrgState = Omit<OrgChainState, "admins" | "members" | "removed" | "s
 /** Thrown inside the replay when a link misses the pinned suite floor: the link and the rest are withheld. */
 class Withheld {}
 
+// ------------------------------------------------------------------- org rules (client AND server)
+
+/**
+ * What the org's rules read of a chain's state. The client's verifier holds it in memory; the server's append reads it
+ * from its rows (`org_state`, one member row, one scope row: O(1) per link). `checkOrgLink` over this view is the ONE
+ * definition of what an ordinary org link may do, so the server never stores a link the client's verifier refuses.
+ */
+export interface OrgRulesView {
+  readonly orgScope: string;
+  readonly rootKey: SignatureKey;
+  readonly rootKeyId: Uint8Array;
+  readonly admins: ReadonlyMap<string, { readonly masterKey: SignatureKey; readonly keyId: Uint8Array }>;
+  /** The suite of the chain's policy in force. */
+  readonly suite: SignatureSuite;
+  /** The member's current key version (`undefined`: not a member). */
+  member(userId: string): { readonly keyVersion: number } | undefined;
+  /** Removed by a signed `remove_member` (until a new `add_member_key`). */
+  removed(userId: string): boolean;
+  /** The scope's current epoch, and whether `epoch` was published for it (`undefined`: no such scope). */
+  scope(scope: string): { readonly epoch: number; hasEpoch(epoch: number): boolean } | undefined;
+}
+
+export type OrgRuleOptions = {
+  /** Keys and signers must be `pq-hybrid` (default: the chain's own suite; the client adds its pinned floor). */
+  pqOnly?: boolean;
+  /** Called (and must throw) instead of refusing with `suite` a key or signer below `pqOnly`: the client's floor withholds. */
+  onSuite?: () => never;
+  /** Stop at the first bad signature (the server: which one failed is no secret there). */
+  earlyExit?: boolean;
+};
+
+/** Whether the root key or an admin (other than `without`) can sign under `pq-hybrid`. */
+function hasPqSigner(v: Pick<OrgRulesView, "rootKey" | "admins">, without?: string): boolean {
+  if (v.rootKey.suite === "pq-hybrid") return true;
+  for (const [id, a] of v.admins) if (id !== without && a.masterKey.suite === "pq-hybrid") return true;
+  return false;
+}
+
+/** The signing key `keyId` names if it may sign the org's links: the root key or an admin's Master Identity Key. */
+function orgSigner(v: Pick<OrgRulesView, "rootKey" | "rootKeyId" | "admins">, keyId: Uint8Array): SignatureKey | null {
+  if (keyId.length !== HASH_LENGTH) return null;
+  if (constantTimeEqual(v.rootKeyId, keyId)) return v.rootKey;
+  for (const a of v.admins.values()) if (constantTimeEqual(a.keyId, keyId)) return a.masterKey;
+  return null;
+}
+
+/**
+ * The rules of one ordinary org link (`seq > 1`) on `view`: exactly one signer, the root key or an admin's Master
+ * Identity Key, of the suite demanded; its signature; and the event's rules (versions per member that only grow, no
+ * removing a non-member or the last admin, no re-adding a removed user as admin before a new `add_member_key`, epochs
+ * `+ 1`, `MAX_ORG_ADMINS`, a policy whose `adminRecovery` has its key, no duplicate module, a `legacy_import` of a
+ * published epoch, a `pq-hybrid` signer kept). Throws `E2eeSigchainInvalid`; applies nothing (each side applies the
+ * event to its own state). Shared by `verifyOrgSigchain` and `e2eeComponent`'s `org.append`.
+ */
+export function checkOrgLink(view: OrgRulesView, link: ParsedLink, o: OrgRuleOptions = {}): void {
+  const reject = (reason: E2eeSigchainReason) => sigchainInvalid("org", reason, link.seq);
+  if (link.chain !== "org" || link.seq === 1) throw reject("event");
+  const e = link.event as OrgEvent;
+  const pqOnly = o.pqOnly ?? view.suite === "pq-hybrid";
+  const suiteFail = (): never => {
+    if (o.onSuite) o.onSuite();
+    throw reject("suite");
+  };
+  if (link.signers.length !== 1) throw reject("unauthorized");
+  const signer = orgSigner(view, link.signers[0]!.keyId);
+  if (!signer) throw reject("unauthorized");
+  if (pqOnly && signer.suite !== "pq-hybrid") suiteFail();
+  verifySigners(link, [signer], "unauthorized", false, o.earlyExit === true);
+  const kemOk = (k: KemKey) => !pqOnly || k.kem === "x-wing";
+  // Under `pq-hybrid`, some key must still be able to sign the next link (a policy switch or a removal that leaves
+  // only classic signers would freeze the chain).
+  const keepsPqSigner = (suite: SignatureSuite, without?: string) => {
+    if (suite === "pq-hybrid" && !hasPqSigner(view, without)) throw reject("suite");
+  };
+  switch (e.type) {
+    case "set_policy": {
+      if (e.adminRecovery && !e.recoveryKey) throw reject("event");
+      // The policy that turns pq-hybrid on already demands an X-Wing recovery key.
+      if (e.recoveryKey && (e.suite === "pq-hybrid" || pqOnly) && e.recoveryKey.kem !== "x-wing") suiteFail();
+      if (e.modules !== "all" && (e.modules.length === 0 || new Set(e.modules).size !== e.modules.length)) throw reject("event");
+      keepsPqSigner(e.suite);
+      return;
+    }
+    case "add_admin": {
+      if (pqOnly && e.masterKey.suite !== "pq-hybrid") suiteFail();
+      // A user removed by `remove_member` is re-added as a member first (`add_member_key`), then as an admin.
+      if (view.removed(e.userId)) throw reject("event");
+      if (!view.admins.has(e.userId) && view.admins.size >= MAX_ORG_ADMINS) throw reject("event");
+      return;
+    }
+    case "remove_admin": {
+      if (!view.admins.has(e.userId) || view.admins.size <= 1) throw reject("event");
+      keepsPqSigner(view.suite, e.userId);
+      return;
+    }
+    case "add_member_key": {
+      if (!kemOk(e.userKey) || (pqOnly && e.masterKey.suite !== "pq-hybrid")) suiteFail();
+      const cur = view.member(e.userId);
+      if (cur && e.keyVersion <= cur.keyVersion) throw reject("event");
+      return;
+    }
+    case "remove_member": {
+      const admin = view.admins.has(e.userId);
+      if (!view.member(e.userId) && !admin) throw reject("event");
+      // A removed member is no admin either; the last admin cannot be removed.
+      if (admin && view.admins.size <= 1) throw reject("event");
+      keepsPqSigner(view.suite, e.userId);
+      return;
+    }
+    case "rotate_org_epoch": {
+      if (!kemOk(e.publicKey)) suiteFail();
+      if (e.epoch !== (view.scope(view.orgScope)?.epoch ?? 0) + 1) throw reject("event");
+      return;
+    }
+    case "create_scope": {
+      if (!kemOk(e.publicKey)) suiteFail();
+      if (e.epoch !== 1 || e.scope.length === 0 || e.scope === view.orgScope || view.scope(e.scope) !== undefined) throw reject("event");
+      return;
+    }
+    case "rotate_scope_epoch": {
+      if (!kemOk(e.publicKey)) suiteFail();
+      const cur = e.scope === view.orgScope ? undefined : view.scope(e.scope);
+      if (!cur || e.epoch !== cur.epoch + 1) throw reject("event");
+      return;
+    }
+    case "legacy_import": {
+      if (!view.scope(e.scope)?.hasEpoch(e.epoch)) throw reject("event");
+      return;
+    }
+    default:
+      throw reject("event");
+  }
+}
+
+type OrgReset = Extract<OrgEvent, { type: "recovery_reset" }>;
+
+/**
+ * The shape of an org reset's approvals: approvers named once, never the creator, one signer each after the new root
+ * and the creator. Shared by the client and the server.
+ */
+export function checkResetShape(link: ParsedLink, e: OrgReset): void {
+  const reject = (reason: E2eeSigchainReason) => sigchainInvalid("org", reason, link.seq);
+  if (new Set(e.approvers).size !== e.approvers.length || e.approvers.includes(e.creatorUserId)) throw reject("event");
+  if (link.signers.length !== 2 + e.approvers.length) throw reject("signature");
+}
+
+/**
+ * The votes of an org reset against the admins of the generation it replaces: each approver (an admin there, else
+ * `E2eeSigchainInvalid { reason: "quorum" }`) and the creator when they were an admin there with the same Master
+ * Identity Key. `keys`: the approvers' keys (signers 3..n of the link); `met`: a strict majority of those admins.
+ * Shared by the client (`previous`) and the server (`org_state`).
+ */
+export function resetQuorum(admins: ReadonlyMap<string, { readonly masterKey: SignatureKey }>, e: OrgReset, seq = 1): { keys: SignatureKey[]; votes: number; met: boolean } {
+  const keys: SignatureKey[] = [];
+  for (const id of e.approvers) {
+    const a = admins.get(id);
+    if (!a) throw sigchainInvalid("org", "quorum", seq);
+    keys.push(a.masterKey);
+  }
+  const creator = admins.get(e.creatorUserId);
+  const votes = keys.length + (creator && sameKey(creator.masterKey, e.creatorMasterKey) ? 1 : 0);
+  return { keys, votes, met: votes * 2 > admins.size };
+}
+
+/** The client's in-memory state as the rules' view (one view per replay: it reads `s` as it changes). */
+function rulesViewOf(s: MutableOrgState): OrgRulesView {
+  return {
+    orgScope: s.orgScope,
+    rootKey: s.rootKey,
+    rootKeyId: s.rootKeyId,
+    admins: s.admins,
+    get suite() {
+      return s.policy.suite;
+    },
+    member: (id) => s.members.get(id),
+    removed: (id) => s.removed.has(id),
+    scope: (name) => {
+      const sc = s.scopes.get(name);
+      return sc && { epoch: sc.epoch, hasEpoch: (n: number) => sc.epochs.has(n) };
+    },
+  };
+}
+
+/** Applies an ordinary link `checkOrgLink` accepted to the client's state. */
+function applyOrgEvent(s: MutableOrgState, link: ParsedLink): void {
+  const e = link.event as OrgEvent;
+  const epochOf = (scope: string, corporate: boolean, epoch: number, publicKey: KemKey) => {
+    const cur = s.scopes.get(scope);
+    if (cur) {
+      cur.epoch = epoch;
+      cur.publicKey = copyKey(publicKey);
+      cur.epochs.set(epoch, copyKey(publicKey));
+    } else s.scopes.set(scope, { scope, corporate, epoch, publicKey: copyKey(publicKey), epochs: new Map([[epoch, copyKey(publicKey)]]), createdSeq: link.seq });
+  };
+  switch (e.type) {
+    case "set_policy": {
+      const p: OrgPolicy = { enabled: e.enabled, modules: e.modules === "all" ? "all" : [...e.modules], suite: e.suite, verificationMode: e.verificationMode, adminRecovery: e.adminRecovery };
+      if (e.recoveryKey) p.recoveryKey = copyKey(e.recoveryKey);
+      s.policy = p;
+      s.policySeq = link.seq;
+      s.policyHash = link.hash;
+      break;
+    }
+    case "add_admin":
+      s.admins.set(e.userId, { userId: e.userId, masterKey: copyKey(e.masterKey), keyId: signingKeyId(e.masterKey), sinceSeq: link.seq });
+      break;
+    case "remove_admin":
+      s.admins.delete(e.userId);
+      break;
+    case "add_member_key":
+      s.removed.delete(e.userId);
+      s.members.set(e.userId, { userId: e.userId, userKey: copyKey(e.userKey), keyVersion: e.keyVersion, masterKey: copyKey(e.masterKey), masterKeyId: signingKeyId(e.masterKey), sinceSeq: link.seq });
+      break;
+    case "remove_member":
+      s.members.delete(e.userId);
+      s.admins.delete(e.userId);
+      s.removed.add(e.userId);
+      break;
+    case "rotate_org_epoch":
+      epochOf(s.orgScope, true, e.epoch, e.publicKey);
+      break;
+    case "create_scope":
+      epochOf(e.scope, e.corporate, e.epoch, e.publicKey);
+      break;
+    case "rotate_scope_epoch":
+      epochOf(e.scope, false, e.epoch, e.publicKey);
+      break;
+    case "legacy_import":
+      s.legacyImports.push({ table: e.table, scope: e.scope, epoch: e.epoch, root: new Uint8Array(e.root), seq: link.seq });
+      break;
+    default:
+      break;
+  }
+}
+
 /** Verifies an org's sigchain (every link of its latest generation) against the pin. See the module comment. */
 export function verifyOrgSigchain(links: readonly SignedLink[], options: VerifyOrgOptions): VerifiedOrgChain {
   return verifyOrg(links, options, false);
@@ -819,10 +1071,15 @@ function verifyOrg(links: readonly SignedLink[], options: VerifyOrgOptions, asPr
   const { parsed, check } = parseGeneration("org", orgId, links, pin);
   const pinned = pin?.pinnedPolicy;
   const accept = options.acceptPolicyChange;
-  // The pinned suite stays the floor of every link after the pin until the user confirms the change that lowers it.
+  // The pinned suite stays the floor of every link after the pin until the user confirms the change that lowers it:
+  // the LAST `set_policy` served, the one the final policy check compares (a confirmed earlier change, or one that
+  // weakens nothing, never lifts it for the links after it).
   let floor = pinned?.suite === "pq-hybrid";
+  let lastPolicyAt = -1;
+  for (const [i, l] of parsed.entries()) if (l.event.type === "set_policy") lastPolicyAt = i;
   let withheldFrom: number | undefined;
   let state: MutableOrgState | undefined;
+  let view: OrgRulesView | undefined;
   for (const [i, link] of parsed.entries()) {
     assertLinked("org", parsed, i, pin, check);
     const e = link.event as OrgEvent;
@@ -860,6 +1117,7 @@ function verifyOrg(links: readonly SignedLink[], options: VerifyOrgOptions, asPr
         legacyImports: [],
         ...(e.type === "recovery_reset" ? { replaces: e.replaces } : {}),
       };
+      view = rulesViewOf(state);
       continue;
     }
     const s = state!;
@@ -867,108 +1125,25 @@ function verifyOrg(links: readonly SignedLink[], options: VerifyOrgOptions, asPr
     // `pqOnly`: the chain's own policy, or the pinned floor. A link that misses only the floor (the chain itself went
     // classic) is withheld, not refused: the user still sees the `policyChanged` to confirm.
     const floorOnly = floor && afterPin && s.policy.suite !== "pq-hybrid";
-    const pqOnly = s.policy.suite === "pq-hybrid" || floorOnly;
-    const suiteFail = (): never => {
-      if (floorOnly) throw new Withheld();
-      throw reject("suite");
-    };
     try {
-      // One signer, the root key or an admin's Master Identity Key, of the suite the policy demands.
-      if (link.signers.length !== 1) throw reject("unauthorized");
-      const signer = orgSigner(s, link.signers[0]!.keyId);
-      if (!signer) throw reject("unauthorized");
-      if (pqOnly && signer.suite !== "pq-hybrid") suiteFail();
-      verifySigners(link, [signer]);
-      const kemOk = (k: KemKey) => !pqOnly || k.kem === "x-wing";
-      switch (e.type) {
-        case "set_policy": {
-          if (e.adminRecovery && !e.recoveryKey) throw reject("event");
-          // The policy that turns pq-hybrid on already demands an X-Wing recovery key.
-          if (e.recoveryKey && (e.suite === "pq-hybrid" || pqOnly) && e.recoveryKey.kem !== "x-wing") suiteFail();
-          if (e.modules !== "all" && (e.modules.length === 0 || new Set(e.modules).size !== e.modules.length)) throw reject("event");
-          const p: OrgPolicy = { enabled: e.enabled, modules: e.modules === "all" ? "all" : [...e.modules], suite: e.suite, verificationMode: e.verificationMode, adminRecovery: e.adminRecovery };
-          if (e.recoveryKey) p.recoveryKey = copyKey(e.recoveryKey);
-          s.policy = p;
-          s.policySeq = link.seq;
-          s.policyHash = link.hash;
-          // A confirmed change lifts the pinned floor from here on.
-          if (accept !== undefined && acceptanceNames(accept, link)) floor = false;
-          break;
-        }
-        case "add_admin": {
-          if (pqOnly && e.masterKey.suite !== "pq-hybrid") suiteFail();
-          if (s.removed.has(e.userId)) throw reject("event");
-          if (!s.admins.has(e.userId) && s.admins.size >= MAX_ORG_ADMINS) throw reject("event");
-          s.admins.set(e.userId, { userId: e.userId, masterKey: copyKey(e.masterKey), keyId: signingKeyId(e.masterKey), sinceSeq: link.seq });
-          break;
-        }
-        case "remove_admin": {
-          if (!s.admins.has(e.userId) || s.admins.size <= 1) throw reject("event");
-          s.admins.delete(e.userId);
-          break;
-        }
-        case "add_member_key": {
-          if (!kemOk(e.userKey) || (pqOnly && e.masterKey.suite !== "pq-hybrid")) suiteFail();
-          const cur = s.members.get(e.userId);
-          if (cur && e.keyVersion <= cur.keyVersion) throw reject("event");
-          s.removed.delete(e.userId);
-          s.members.set(e.userId, { userId: e.userId, userKey: copyKey(e.userKey), keyVersion: e.keyVersion, masterKey: copyKey(e.masterKey), masterKeyId: signingKeyId(e.masterKey), sinceSeq: link.seq });
-          break;
-        }
-        case "remove_member": {
-          if (!s.members.has(e.userId) && !s.admins.has(e.userId)) throw reject("event");
-          // A removed member is no admin either; the last admin cannot be removed.
-          if (s.admins.has(e.userId) && s.admins.size <= 1) throw reject("event");
-          s.members.delete(e.userId);
-          s.admins.delete(e.userId);
-          s.removed.add(e.userId);
-          break;
-        }
-        case "rotate_org_epoch": {
-          if (!kemOk(e.publicKey)) suiteFail();
-          const cur = s.scopes.get(s.orgScope);
-          if (e.epoch !== (cur?.epoch ?? 0) + 1) throw reject("event");
-          if (cur) {
-            cur.epoch = e.epoch;
-            cur.publicKey = copyKey(e.publicKey);
-            cur.epochs.set(e.epoch, copyKey(e.publicKey));
-          } else {
-            s.scopes.set(s.orgScope, { scope: s.orgScope, corporate: true, epoch: e.epoch, publicKey: copyKey(e.publicKey), epochs: new Map([[e.epoch, copyKey(e.publicKey)]]), createdSeq: link.seq });
-          }
-          break;
-        }
-        case "create_scope": {
-          if (!kemOk(e.publicKey)) suiteFail();
-          if (e.epoch !== 1 || e.scope === s.orgScope || s.scopes.has(e.scope) || e.scope.length === 0) throw reject("event");
-          s.scopes.set(e.scope, { scope: e.scope, corporate: e.corporate, epoch: 1, publicKey: copyKey(e.publicKey), epochs: new Map([[1, copyKey(e.publicKey)]]), createdSeq: link.seq });
-          break;
-        }
-        case "rotate_scope_epoch": {
-          if (!kemOk(e.publicKey)) suiteFail();
-          const cur = s.scopes.get(e.scope);
-          if (!cur || e.scope === s.orgScope || e.epoch !== cur.epoch + 1) throw reject("event");
-          cur.epoch = e.epoch;
-          cur.publicKey = copyKey(e.publicKey);
-          cur.epochs.set(e.epoch, copyKey(e.publicKey));
-          break;
-        }
-        case "legacy_import": {
-          const sc = s.scopes.get(e.scope);
-          if (!sc || !sc.epochs.has(e.epoch)) throw reject("event");
-          s.legacyImports.push({ table: e.table, scope: e.scope, epoch: e.epoch, root: new Uint8Array(e.root), seq: link.seq });
-          break;
-        }
-        default:
-          throw reject("event");
-      }
+      checkOrgLink(view!, link, {
+        pqOnly: s.policy.suite === "pq-hybrid" || floorOnly,
+        ...(floorOnly
+          ? {
+              onSuite: (): never => {
+                throw new Withheld();
+              },
+            }
+          : {}),
+      });
     } catch (x) {
       if (!(x instanceof Withheld)) throw x;
       withheldFrom = link.seq;
       break;
     }
-    // Under `pq-hybrid`, some key must still be able to sign the next link (a policy switch or a removal that leaves
-    // only classic signers would freeze the chain).
-    if ((e.type === "set_policy" || e.type === "remove_admin" || e.type === "remove_member") && s.policy.suite === "pq-hybrid" && !hasPqSigner(s)) throw reject("suite");
+    applyOrgEvent(s, link);
+    // Only the confirmed change that is the final policy lifts the floor (from here on).
+    if (e.type === "set_policy" && i === lastPolicyAt && accept !== undefined && acceptanceNames(accept, link)) floor = false;
     s.seq = link.seq;
     s.head = link.hash;
   }
@@ -1015,27 +1190,14 @@ function acceptanceNames(a: PolicyAcceptance, l: { chainGen: number; seq: number
 
 const clonePolicy = (p: OrgPolicy): OrgPolicy => ({ ...p, modules: p.modules === "all" ? "all" : [...p.modules], ...(p.recoveryKey ? { recoveryKey: copyKey(p.recoveryKey) } : {}) });
 
-/** The signing key `keyId` names if it may sign the org's links: the root key or an admin's Master Identity Key. */
-function orgSigner(s: OrgChainState, keyId: Uint8Array): SignatureKey | null {
-  if (constantTimeEqual(s.rootKeyId, keyId)) return s.rootKey;
-  for (const a of s.admins.values()) if (constantTimeEqual(a.keyId, keyId)) return a.masterKey;
-  return null;
-}
-
-/** Whether the root key or some admin can sign under `pq-hybrid`. */
-const hasPqSigner = (s: OrgChainState): boolean => s.rootKey.suite === "pq-hybrid" || [...s.admins.values()].some((a) => a.masterKey.suite === "pq-hybrid");
-
 /**
  * For a reset: `replaces` must extend the pin, and with `previous` (verified against the pin when it is of that
  * generation) the approvers' keys, each an admin of that generation, a strict majority of them, and `replaces` its
  * verified head. Returns null without `previous`.
  */
-function resetApprovers(link: ParsedLink, e: Extract<OrgEvent, { type: "recovery_reset" }>, options: VerifyOrgOptions, check: GenerationCheck): SignatureKey[] | null {
+function resetApprovers(link: ParsedLink, e: OrgReset, options: VerifyOrgOptions, check: GenerationCheck): SignatureKey[] | null {
   const reject = (reason: E2eeSigchainReason) => sigchainInvalid("org", reason, link.seq);
-  if (new Set(e.approvers).size !== e.approvers.length) throw reject("event");
-  // One signer per approver after the root and the creator.
-  if (link.signers.length !== 2 + e.approvers.length) throw reject("signature");
-  if (e.approvers.includes(e.creatorUserId)) throw reject("event");
+  checkResetShape(link, e);
   const pin = check.reset ? options.pin : undefined;
   if (!options.previous) {
     // Without the replaced generation, the only head the caller can vouch for is the pinned one.
@@ -1046,18 +1208,11 @@ function resetApprovers(link: ParsedLink, e: Extract<OrgEvent, { type: "recovery
   const prev = verifyOrg(options.previous, { orgId: options.orgId, ...(pin && pin.chainGen === prevGen ? { pin } : {}) }, true);
   if (prev.state.chainGen !== prevGen) throw reject("quorum");
   if (!(e.replaces.chainGen === prev.state.chainGen && e.replaces.seq === prev.state.seq && e.replaces.hash.length === HASH_LENGTH && constantTimeEqual(e.replaces.hash, prev.state.head))) throw reject("quorum");
-  const keys: SignatureKey[] = [];
-  for (const id of e.approvers) {
-    const a = prev.state.admins.get(id);
-    if (!a) throw reject("quorum");
-    keys.push(a.masterKey);
-  }
   // The new generation's creator co-signs too: they count when they were an admin of the replaced generation with the
   // same Master Identity Key.
-  const creator = prev.state.admins.get(e.creatorUserId);
-  const votes = keys.length + (creator && sameKey(creator.masterKey, e.creatorMasterKey) ? 1 : 0);
-  if (votes * 2 <= prev.state.admins.size) throw reject("quorum");
-  return keys;
+  const q = resetQuorum(prev.state.admins, e, link.seq);
+  if (!q.met) throw reject("quorum");
+  return q.keys;
 }
 
 /** The modules a policy encrypts: none (E2EE off), every one, or a list. */

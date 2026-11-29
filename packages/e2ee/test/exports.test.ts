@@ -31,8 +31,8 @@ const CRYPTO = [
   "xwingEncapsulate", "xwingKeygen", "xwingPublicKey", "zeroize",
 ];
 const SIGCHAIN = [
-  "MAX_CHAIN_LINKS", "MAX_ORG_ADMINS", "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "collectSigchainPages", "comparePolicies", "fingerprint", "inspectOrg", "linkHash", "linkRef", "linkSignedBy",
-  "nextPosition", "parseSigchainLink", "pinFromJSON", "pinToJSON", "plaintextAllowed", "signLink", "signingKeyId", "verifyOrgSigchain", "verifyUserSigchain",
+  "MAX_CHAIN_LINKS", "MAX_ORG_ADMINS", "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "checkOrgLink", "checkResetShape", "collectSigchainPages", "comparePolicies", "fingerprint", "inspectOrg", "linkHash", "linkRef", "linkSignedBy",
+  "nextPosition", "parseSigchainLink", "pinFromJSON", "pinToJSON", "plaintextAllowed", "resetQuorum", "signLink", "signingKeyId", "verifyOrgSigchain", "verifyUserSigchain",
 ];
 const KEYS = [
   "E2eeKeyring", "SCOPE_SECRET_LENGTH", "clearKeysOnIdentityChange", "deriveScopeKeys", "hpkeSuiteOf", "kemForSuite", "newScopeSecret", "openKeybox",
