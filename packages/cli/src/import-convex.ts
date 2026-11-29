@@ -251,8 +251,11 @@ export function documentShape(m: SchemaManifest, table: string): ObjectShape {
  */
 function importShapes(m: SchemaManifest, table: string) {
   const t = m.tables[table]!;
-  return { shape: t.document, e2ee: t.e2ee, files: storedDocument(t.document, t.e2ee) };
+  return { shape: t.document, e2ee: t.e2ee, files: storedShape(m, table) };
 }
+
+/** The document a shard stores for `table` (`storedDocument`): its plaintext one without `.e2ee()`. */
+const storedShape = (m: SchemaManifest, table: string): ObjectShape => storedDocument(m.tables[table]!.document, m.tables[table]!.e2ee);
 
 function idTableOf(shape: Shape | undefined): string | undefined {
   if (!shape) return undefined;
@@ -290,8 +293,9 @@ export function makePipeline(m: SchemaManifest, config: ImportConfig, tables: st
     parents,
     parentShard,
     route(table, raw) {
-      const shape = documentShape(m, table);
-      const converted = fromConvexJson(shape, raw) as ImportDoc;
+      // Converted with the stored document's shape: an `.e2ee()` table's `_e2ee` has bytes (`wk`, `iv`, `ct`, `kc`) to
+      // decode from base64. Fields in clear are the same there, and covered fields of an "optional" table too.
+      const converted = fromConvexJson(storedShape(m, table), raw) as ImportDoc;
       const doc = config.transform ? config.transform(table, converted) : converted;
       let shard: string | null;
       let why: Routed["why"];
@@ -350,7 +354,8 @@ function plan(snap: ConvexSnapshot, m: SchemaManifest, config: ImportConfig): { 
 async function sampleCheck(snap: ConvexSnapshot, m: SchemaManifest, tables: string[], tableOfId: (id: string) => string | undefined, n = 500): Promise<string[]> {
   const out: string[] = [];
   for (const t of tables) {
-    const shape = documentShape(m, t);
+    // The stored document: `_e2ee` and `_bi_*` are fields of an `.e2ee()` table, and an envelope's bytes decode.
+    const shape = storedShape(m, t);
     const unknown = new Map<string, number>();
     const invalid = new Map<string, number>();
     let i = 0;

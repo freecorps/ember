@@ -7,11 +7,11 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Miniflare } from "miniflare";
 import { decodeJson } from "@freecorps/ember-values";
-import { makeConvexId, seededRandom } from "@freecorps/ember-server";
+import { checkImportDoc, defineImport, defineSchema, defineTable, isE2eeEnvelope, makeConvexId, makeId, seededRandom, v } from "@freecorps/ember-server";
 import { buildWorker } from "../src/build.ts";
 import { codegen } from "../src/codegen/index.ts";
 import { loadProject, type Project } from "../src/config.ts";
-import { fromConvexJson, importConvex, normalizeSha256, verifyConvex, type ImportTarget } from "../src/import-convex.ts";
+import { fromConvexJson, importConvex, makePipeline, normalizeSha256, verifyConvex, type ImportTarget } from "../src/import-convex.ts";
 import { startLocal } from "../src/local.ts";
 import { ZipReader, ZipWriter } from "../src/zip.ts";
 import { TMP } from "./helpers.ts";
@@ -143,6 +143,36 @@ describe("convex values and the zip reader", () => {
     expect(normalizeSha256("A".repeat(64))).toBe("a".repeat(64));
     expect(normalizeSha256(Buffer.alloc(32, 1).toString("base64"))).toBe("01".repeat(32));
     expect(normalizeSha256("nope")).toBeNull();
+  });
+
+  it("routes an .e2ee() table's rows with the stored document's shape: _e2ee bytes decode, fields in clear convert as before", () => {
+    const s = defineSchema({
+      tables: {
+        req: defineTable({ mailboxId: v.string(), n: v.int64(), body: v.string() }).e2ee({ mode: "required", scope: { kind: "mailbox", field: "mailboxId" }, fields: ["body"] }),
+        opt: defineTable({ mailboxId: v.string(), n: v.int64(), count: v.optional(v.int64()) }).e2ee({ mode: "optional", scope: { kind: "mailbox", field: "mailboxId" }, fields: ["count"] }),
+      },
+    });
+    const m = s.manifest;
+    const pipe = makePipeline(m, defineImport({ route: () => "org:acme" }), ["opt", "req"]);
+    const b64 = (n: number, fill: number) => Buffer.alloc(n, fill).toString("base64");
+    const envelope = { __e2ee: 1, alg: "aes-256-gcm", scope: "mailbox:mbx_1", epoch: 0, wk: b64(80, 1), wkm: "scope-aes-gcm", iv: b64(12, 2), ct: b64(32, 3), kc: b64(32, 4) };
+    const tableOfId = (id: string) => (id.startsWith(m.tables.req!.idPrefix + "_") ? "req" : id.startsWith(m.tables.opt!.idPrefix + "_") ? "opt" : undefined);
+    const check = (table: "req" | "opt", raw: object) => {
+      const { doc } = pipe.route(table, { _id: makeId(m.tables[table]!.idPrefix, 1000, seededRandom(1)), _creationTime: 1000, ...raw });
+      return { doc, checked: checkImportDoc(table, m.tables[table]!.document, doc, { tableOfId, documentSize: 1 << 20 }, m.tables[table]!.e2ee) };
+    };
+    const sealed = check("req", { mailboxId: "mbx_1", n: "7", _e2ee: envelope });
+    expect(isE2eeEnvelope(sealed.doc._e2ee)).toBe(true);
+    expect((sealed.doc._e2ee as { wk: Uint8Array }).wk).toEqual(new Uint8Array(80).fill(1));
+    expect(sealed.doc.n).toBe(7n);
+    expect(typeof sealed.checked).not.toBe("string");
+    // "optional": in clear, a covered field converts as before; encrypted, the envelope decodes too.
+    const clear = check("opt", { mailboxId: "mbx_1", n: "1", count: "2" });
+    expect(clear.doc).toMatchObject({ n: 1n, count: 2n });
+    expect(typeof clear.checked).not.toBe("string");
+    const optSealed = check("opt", { mailboxId: "mbx_1", n: "1", _e2ee: envelope });
+    expect(isE2eeEnvelope(optSealed.doc._e2ee)).toBe(true);
+    expect(typeof optSealed.checked).not.toBe("string");
   });
 
   it("reads a ZIP written by another tool (stored and deflated entries)", async () => {
