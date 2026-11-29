@@ -75,7 +75,7 @@ import { isOwnErrorCode } from "./errors.ts";
 import { idFits } from "./codec.ts";
 import { putVaultSlots, removeVaultSlots, vaultSlots, type VaultSlotInput, type VaultSlotOut } from "./vault-server.ts";
 import { checkOrgLink, checkResetShape, checkUserGenesis, checkUserLink, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent, type UserRulesView } from "./sigchain.ts";
-import { directoryLogId, orgLogId } from "./kt/core.ts";
+import { directoryLogId, ktCheckpointGrowth, orgLogId } from "./kt/core.ts";
 import { ktAssertionRefused, ktFunctions, ktOnAppend, ktTables, ktValveRefused, vKtConfig, type KtConfig } from "./kt/log.ts";
 
 // ------------------------------------------------------------------------------------------------ schema
@@ -96,6 +96,11 @@ const userFields = {
   updatedAt: v.number(),
   /** Links of this user across generations (the install's `limits.userLinks` caps it). */
   linkCount: v.optional(v.number()),
+  /**
+   * An upper bound of the generation's Key Transparency checkpoint size (`ktCheckpointGrowth`, from its first link):
+   * with `config.kt` an append that would take it over `KT_CHECKPOINT_MAX_BYTES` is refused (`checkpoint`).
+   */
+  ktBytes: v.optional(v.number()),
 };
 const deviceFields = {
   userId: v.string(),
@@ -119,7 +124,8 @@ const schema = defineSchema({
     /** One row per link of the org's sigchain. */
     org_sigchain: defineTable({ orgId: v.string(), ...linkFields }).index("by_pos", ["orgId", "chainGen", "seq"]),
     /** The server's view of the current generation: head, root key, admins' keys, policy. One row per org. */
-    org_state: defineTable({ orgId: v.string(), chainGen: v.number(), seq: v.number(), head: v.bytes(), rootSuite: v.string(), rootKey: v.bytes(), admins: v.array(vSigner), policy: vPolicy }).index("by_org", ["orgId"]),
+    /** `ktBytes`: the generation's Key Transparency checkpoint bound, as the user summary's (`ktCheckpointGrowth`). */
+    org_state: defineTable({ orgId: v.string(), chainGen: v.number(), seq: v.number(), head: v.bytes(), rootSuite: v.string(), rootKey: v.bytes(), admins: v.array(vSigner), policy: vPolicy, ktBytes: v.optional(v.number()) }).index("by_org", ["orgId"]),
     /** The server's view of each member of a generation: their key version, or removed (what `checkOrgLink` reads). */
     org_members: defineTable({ orgId: v.string(), chainGen: v.number(), userId: v.string(), keyVersion: v.number(), removed: v.boolean() }).index("by_user", ["orgId", "chainGen", "userId"]),
     /**
@@ -386,7 +392,7 @@ const vLinks = v.nullable(v.object({ chainGen: v.number(), links: v.array(vLink)
 
 type ServerSigner = { userId: string; suite: string; publicKey: Bytes };
 type ServerPolicy = { enabled: boolean; suite: string; adminRecovery: boolean; verificationMode: string; modules: PolicyModules };
-type OrgStateRow = { _id: string; orgId: string; chainGen: number; seq: number; head: Bytes; rootSuite: string; rootKey: Bytes; admins: ServerSigner[]; policy: ServerPolicy };
+type OrgStateRow = { _id: string; orgId: string; chainGen: number; seq: number; head: Bytes; rootSuite: string; rootKey: Bytes; admins: ServerSigner[]; policy: ServerPolicy; ktBytes?: number };
 
 const orgStateOf = (db: LooseDb, orgId: string): OrgStateRow | null =>
   db
@@ -629,9 +635,12 @@ function appendUserLink(ctx: AnyCtx, t: DirTables, userId: string, link: SignedL
     rulesRefusal(x);
   }
   db.insert(t.chain, { userId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: p.event.type, body: p.body, sigs: p.sigs, at: ctx.now, by: userId });
-  const ktRefused = ktOnAppend(ctx, ktLog, "user", userId, p);
+  // The generation's checkpoint bound (a generation started before it was counted stays uncounted: see kt/log.ts).
+  const prevBytes = summary?.ktBytes as number | undefined;
+  const ktBytes = p.seq === 1 ? ktCheckpointGrowth(p) : prevBytes !== undefined ? prevBytes + ktCheckpointGrowth(p) : undefined;
+  const ktRefused = ktOnAppend(ctx, ktLog, "user", userId, p, ktBytes);
   if (ktRefused) throw badRequest(ktRefused);
-  const base = { userId, chainGen: p.chainGen, seq: p.seq, head: p.hash, updatedAt: ctx.now, linkCount: linkCount + 1 };
+  const base = { userId, chainGen: p.chainGen, seq: p.seq, head: p.hash, updatedAt: ctx.now, linkCount: linkCount + 1, ...(ktBytes !== undefined ? { ktBytes } : {}) };
   if (e.type === "init" || e.type === "recovery_reset") {
     const doc = { ...base, masterSuite: e.masterKey.suite, masterKeyId: signingKeyId(e.masterKey), masterKey: new Uint8Array(e.masterKey.publicKey), userKem: e.userKey.kem, userKey: new Uint8Array(e.userKey.publicKey), userKeyVersion: 1 };
     if (summary) db.replace(summary._id, doc);
@@ -685,6 +694,7 @@ const vUser = v.nullable(
     userKeyVersion: v.number(),
     updatedAt: v.number(),
     linkCount: v.optional(v.number()),
+    ktBytes: v.optional(v.number()),
   }),
 );
 const vDevice = v.object({
@@ -921,7 +931,14 @@ export const functions = {
         // Any link taken (signed by a key the chain authorizes, or a reset) ends a pending reset.
         if (pending) db.delete(pending._id);
         db.insert("org_sigchain", { orgId: a.orgId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: e.type, body: p.body, sigs: p.sigs, at: c.now, by: a.actor.userId });
-        const ktRefused = ktOnAppend(c, orgLogId(a.orgId), "org", a.orgId, p);
+        // The generation's checkpoint bound (B1 of the third review): a member already in the roster adds nothing.
+        const isMember = (userId: string) => {
+          const r = cur ? memberRowOf(db, cur, userId) : null;
+          return r !== null && r.removed !== true;
+        };
+        const ktBytes = genesis ? ktCheckpointGrowth(p) : cur?.ktBytes !== undefined ? cur.ktBytes + ktCheckpointGrowth(p, { isMember }) : undefined;
+        if (ktBytes !== undefined) next = { ...next, ktBytes };
+        const ktRefused = ktOnAppend(c, orgLogId(a.orgId), "org", a.orgId, p, ktBytes);
         if (ktRefused) throw badRequest(ktRefused);
         if (cur) db.replace(cur._id, next);
         else db.insert("org_state", next);

@@ -151,6 +151,9 @@ describe("e2eeComponent: Key Transparency, round 2", () => {
     await as(w, "ana").mutation(w.api.chain.appendOrg, { link: org.chain[0] }, ORG);
     const orgJob = w.t.scheduled().find((j) => j.shard === "org:acme" && String((j as { fn?: string }).fn).endsWith("publish"))!;
     w.clock.now = w.t.now() + 5000;
+    // The org log's relay first fetches the witness's policy (a batch publishes nothing before: SF3).
+    const policyJob = w.t.scheduled().find((j) => j.shard === "org:acme" && String((j as { fn?: string }).fn).endsWith("submit"))!;
+    await w.t.runScheduled(policyJob.id);
     await w.t.runScheduled(orgJob.id);
     const waiting = (await w.t.query(w.api.kt.status, { logId: "org:acme" }, ORG)) as { treeSize: number; waiting: { creatorUserId: string }[] };
     expect(waiting).toMatchObject({ treeSize: 0, waiting: [{ creatorUserId: "ana" }] });

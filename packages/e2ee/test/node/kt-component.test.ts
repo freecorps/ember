@@ -321,8 +321,12 @@ describe("e2eeComponent: Key Transparency", () => {
     const ana = ktUser("ana", w.t.now());
     await as(w, "ana").mutation(w.api.chain.appendUser, { link: ana.chain[0] }, GLOBAL);
     await w.t.advance(2000);
-    const st = (await w.t.query(w.api.kt.status, { logId: "users" }, GLOBAL)) as { relay: { status: string; code?: string; reason?: string; mismatch?: string } };
-    expect(st.relay).toMatchObject({ status: "refused", code: "KtUnauthenticatedHeadError", reason: "assertion", mismatch: "idpKeys" });
+    const st = (await w.t.query(w.api.kt.status, { logId: "users" }, GLOBAL)) as { treeSize: number; blocked: { entity: string; reason: string }[]; relay: { status: string; code?: string; reason?: string; mismatch?: string } };
+    // The batch applies the stricter of the two policies (SF3): ana's assertion, of a key the witness does not hold,
+    // blocks ana only, and nothing the witness would refuse is published.
+    expect(st.relay).toMatchObject({ status: "config", mismatch: "idpKeys" });
+    expect(st.treeSize).toBe(0);
+    expect(st.blocked).toMatchObject([{ entity: "ana", reason: "assertion" }]);
     // From now on the install refuses what this witness would refuse, instead of storing it.
     const bob = ktUser("bob", w.t.now());
     await expect(as(w, "bob").mutation(w.api.chain.appendUser, { link: bob.chain[0] }, GLOBAL)).rejects.toMatchObject({ code: "E2eeBadRequest", data: { what: "assertion" } });
