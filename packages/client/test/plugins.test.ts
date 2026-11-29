@@ -1,0 +1,230 @@
+// `EmberClientOptions.plugins` (plugins.ts): the generic hook the E2EE plugin uses. A toy "codec" plugin (rot13 of
+// `body`) shows every path: subscription values (snap, rowdiff patch, paginate), one-shot query/mutation/action
+// results, mutation args (wire vs optimistic, async, call order, nothing plaintext stored), restored mutations,
+// session events and `refresh()`.
+import { describe, expect, it } from "vitest";
+import { anyApi, MemoryPendingStorage, watchPaginatedQuery, type ClientPlugin, type ClientPluginHost, type ClientSessionEvent, type FunctionReference, type PendingMutationRecord, type QuerySnapshot } from "../src/index.ts";
+import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
+
+type Msg = { _id: string; channel: string; body: string };
+const api = anyApi as unknown as {
+  messages: {
+    docs: FunctionReference<"query", "public", { channel: string }, Msg[]>;
+    page: FunctionReference<"query", "public", { channel: string; paginationOpts: { numItems: number; cursor: string | null } }, { page: Msg[]; isDone: boolean; continueCursor: string }>;
+    post: FunctionReference<"mutation", "public", { channel: string; body: string }, Msg>;
+    edit: FunctionReference<"mutation", "public", { id: string; body: string }, null>;
+  };
+};
+
+const rot = (s: string) => s.replace(/[a-z]/g, (c) => String.fromCharCode(((c.charCodeAt(0) - 97 + 13) % 26) + 97));
+/** Deep map of `body` fields. */
+const mapBodies = (v: unknown): unknown =>
+  Array.isArray(v) ? v.map(mapBodies) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === "body" && typeof x === "string" ? rot(x) : mapBodies(x)])) : v;
+
+function server() {
+  return messagesServer({
+    queries: {
+      "messages:docs": (db, { channel }) => db.where("messages", "channel", channel),
+      "messages:page": (db, { channel, paginationOpts }) => {
+        const rows = db.where<Msg>("messages", "channel", channel);
+        const from = paginationOpts.cursor === null ? 0 : Number(paginationOpts.cursor);
+        const page = rows.slice(from, from + paginationOpts.numItems);
+        return { page, isDone: from + page.length >= rows.length, continueCursor: String(from + page.length) };
+      },
+    },
+    mutations: {
+      "messages:post": (db, { channel, body }) => {
+        const id = db.insert("messages", { channel, body });
+        return db.all<Msg>("messages").find((m) => m._id === id);
+      },
+      "messages:edit": (db, { id, body }) => db.patch("messages", id, { body }),
+    },
+  });
+}
+
+function codec(o: { async?: boolean; events?: ClientSessionEvent[]; delays?: number[] } = {}) {
+  let host: ClientPluginHost | undefined;
+  let gen = 0;
+  const calls = { result: 0, mutationArgs: 0 };
+  const later = <T>(v: T, ms = 0): T | Promise<T> => (o.async ? new Promise((r) => setTimeout(() => r(v), ms)) : v);
+  const plugin: ClientPlugin = {
+    name: "rot13",
+    attach: (h) => (host = h),
+    mutationArgs: (args) => {
+      calls.mutationArgs++;
+      const ms = o.delays?.shift() ?? 0;
+      return later({ wireArgs: mapBodies(args) as Record<string, unknown> }, ms);
+    },
+    restoredArgs: (wire) => (wire.body === "skip" ? undefined : (mapBodies(wire) as Record<string, unknown>)),
+    result: (value) => {
+      calls.result++;
+      if (gen < 0) throw new Error("locked");
+      return later(mapBodies(value));
+    },
+    session: (e) => o.events?.push(e),
+  };
+  return { plugin, calls, lock: () => ((gen = -1), host!.refresh()), unlock: () => ((gen = 0), host!.refresh()) };
+}
+
+function collect<T>() {
+  const seen: QuerySnapshot<T>[] = [];
+  return { seen, cb: (s: QuerySnapshot<T>) => seen.push(s), last: () => seen[seen.length - 1] };
+}
+
+describe.each([false, true])("plugins (async: %s)", (async) => {
+  it("decodes snapshots, rowdiff patches and one-shot results; the wire and storage hold the encoded args", async () => {
+    const s = server();
+    const storage = new MemoryPendingStorage();
+    const stored: PendingMutationRecord[] = [];
+    const put = storage.put.bind(storage);
+    storage.put = (r) => (stored.push(structuredClone(r)), put(r));
+    const c = codec({ async });
+    const client = makeClient(s, { plugins: [c.plugin], storage });
+    const a = collect<Msg[]>();
+    client.subscribe(api.messages.docs, { channel: "c" }, {}, a.cb);
+    await until(() => a.last()?.status === "success");
+    const posted = await client.mutation(api.messages.post, { channel: "c", body: "hello" });
+    // The server stored the wire form; the app sees plaintext (result and subscription).
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["uryyb"]);
+    expect(posted.body).toBe("hello");
+    expect(stored.map((r) => r.args.body)).toEqual(["uryyb"]);
+    await until(() => a.last()?.value?.length === 1);
+    expect(a.last()!.value![0]!.body).toBe("hello");
+    // A rowdiff patch (many rows, one edited) is decoded whole.
+    for (let i = 0; i < 30; i++) s.mutateDirect(SHARD, "messages:post", { channel: "c", body: rot(`row ${i}`) });
+    await until(() => a.last()?.value?.length === 31);
+    s.mutateDirect(SHARD, "messages:edit", { id: posted._id, body: rot("edited") });
+    await until(() => a.last()?.value?.[0]?.body === "edited");
+    expect(a.last()!.value!.slice(1).every((m, i) => m.body === `row ${i}`)).toBe(true);
+    expect(await client.query(api.messages.docs, { channel: "c" })).toHaveLength(31);
+    expect((await client.query(api.messages.docs, { channel: "c" }))[0]!.body).toBe("edited");
+    client.close();
+  });
+
+  it("runs optimistic updates on the plaintext args, keeps call order, and drops a failed transform", async () => {
+    const s = server();
+    // The first call's transform is the slowest: the second still goes out after it.
+    const c = codec({ async, delays: [30, 0, 0] });
+    const client = makeClient(s, { plugins: [c.plugin] });
+    const a = collect<Msg[]>();
+    client.subscribe(api.messages.docs, { channel: "c" }, {}, a.cb);
+    await until(() => a.last()?.status === "success");
+    const seenArgs: unknown[] = [];
+    const update = (store: Parameters<NonNullable<Parameters<typeof client.mutation>[2]>["optimisticUpdate"] & {}>[0], args: { channel: string; body: string }) => {
+      seenArgs.push(args.body);
+      store.updateQuery(api.messages.docs, { channel: "c" }, (cur) => [...cur, { _id: `tmp-${args.body}`, channel: "c", body: args.body }]);
+    };
+    const one = client.mutation(api.messages.post, { channel: "c", body: "first" }, { optimisticUpdate: update });
+    const two = client.mutation(api.messages.post, { channel: "c", body: "second" }, { optimisticUpdate: update });
+    // Optimistic at once, in plaintext (and the base it reads is the decoded value).
+    expect(a.last()!.optimistic).toBe(true);
+    expect(a.last()!.value!.map((m) => m.body)).toEqual(["first", "second"]);
+    await Promise.all([one, two]);
+    expect(seenArgs.every((b) => b === "first" || b === "second")).toBe(true);
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["svefg", "frpbaq"]);
+    await until(() => !a.last()!.optimistic && a.last()!.value!.length === 2);
+    expect(a.last()!.value!.map((m) => m.body)).toEqual(["first", "second"]);
+
+    const failing = makeClient(s, {
+      plugins: [{ name: "no", mutationArgs: () => (async ? Promise.reject(new Error("refused")) : Promise.reject(new Error("refused"))) }],
+    });
+    await expect(failing.mutation(api.messages.post, { channel: "c", body: "x" })).rejects.toThrow("refused");
+    expect(failing.connectionState().pendingMutations).toBe(0);
+    expect(s.rows(SHARD, "messages")).toHaveLength(2);
+    failing.close();
+    client.close();
+  });
+
+  it("paginate() pages go through result; refresh() re-runs it and a failure is the error", async () => {
+    const s = server();
+    for (let i = 0; i < 5; i++) s.mutateDirect(SHARD, "messages:post", { channel: "c", body: rot(`m${i}`) });
+    const c = codec({ async });
+    const client = makeClient(s, { plugins: [c.plugin] });
+    const h = watchPaginatedQuery<Msg>(client, api.messages.page, { channel: "c" }, { initialNumItems: 2 });
+    const off = h.subscribe(() => {});
+    await until(() => h.getSnapshot().results.length === 2);
+    h.loadMore(2);
+    await until(() => h.getSnapshot().results.length === 4);
+    expect(h.getSnapshot().results.map((m) => m.body)).toEqual(["m0", "m1", "m2", "m3"]);
+    const a = collect<Msg[]>();
+    client.subscribe(api.messages.docs, { channel: "c" }, {}, a.cb);
+    await until(() => a.last()?.status === "success");
+    c.lock();
+    // Synchronously: nothing decoded is shown any more.
+    expect(a.last()!.status).toBe("error");
+    expect(h.getSnapshot().results).toEqual([]);
+    c.unlock();
+    await until(() => a.last()?.status === "success" && h.getSnapshot().results.length === 4);
+    off();
+    client.close();
+  });
+});
+
+describe("plugins: lifecycle", () => {
+  it("tells plugins of sign-out, an expiry for nobody, an account switch and close", async () => {
+    const b64 = (x: object) => btoa(JSON.stringify(x)).replace(/=+$/, "");
+    const jwt = (sub: string) => `${b64({ alg: "none" })}.${b64({ sub, exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
+    const s = messagesServer({ queries: { "messages:docs": (db, { channel }) => db.where("messages", "channel", channel) }, verify: (t) => ({ subject: JSON.parse(atob(t.split(".")[1]!)).sub }) });
+    const events: ClientSessionEvent[] = [];
+    const c = codec({ events });
+    let token: string | null = jwt("alice");
+    const client = makeClient(s, { plugins: [c.plugin], auth: () => token });
+    const a = collect<Msg[]>();
+    client.subscribe(api.messages.docs, { channel: "c" }, {}, a.cb);
+    await until(() => a.last()?.status === "success");
+    // The token expires and the refresh answers for nobody.
+    token = null;
+    s.expireAuth(SHARD);
+    await until(() => events.includes("authExpired"));
+    token = jwt("bob");
+    client.setAuth(() => token);
+    expect(events).toContain("identityChanged");
+    client.setAuth(undefined);
+    expect(events).toContain("signOut");
+    client.close();
+    expect(events[events.length - 1]).toBe("close");
+  });
+
+  it("restored mutations run their optimistic update with restoredArgs (or none)", async () => {
+    const s = server();
+    const storage = new MemoryPendingStorage();
+    const base = { shard: SHARD, fn: "messages:post", createdAt: Date.now(), identity: null };
+    await storage.put({ ...base, mid: "old-1", args: { channel: "c", body: rot("restored") } });
+    await storage.put({ ...base, mid: "old-2", args: { channel: "c", body: "skip" } });
+    const c = codec();
+    const seen: string[] = [];
+    const client = makeClient(s, {
+      plugins: [c.plugin],
+      storage,
+      WebSocket: class {
+        // Never connects: the restored mutations stay pending.
+        readyState = 0;
+        send() {}
+        close() {}
+        onopen = null;
+        onmessage = null;
+        onclose = null;
+        onerror = null;
+      } as never,
+      optimisticUpdates: { "messages:post": (_store, args) => seen.push(String(args.body)) },
+    });
+    await client.ready();
+    await tick();
+    expect(seen).toEqual(["restored"]);
+    client.close();
+  });
+
+  it("several plugins compose: args in order, results in reverse order", async () => {
+    const s = server();
+    const tag = (t: string): ClientPlugin => ({
+      name: t,
+      mutationArgs: (a) => ({ wireArgs: { ...a, body: `${a.body}>${t}` } }),
+      result: (v) => (v && typeof v === "object" && "body" in v ? { ...v, body: `${(v as Msg).body}<${t}` } : v),
+    });
+    const client = makeClient(s, { plugins: [tag("a"), tag("b")] });
+    const r = await client.mutation(api.messages.post, { channel: "c", body: "x" });
+    expect(s.rows(SHARD, "messages")[0]!.body).toBe("x>a>b");
+    expect(r.body).toBe("x>a>b<b<a");
+    client.close();
+  });
+});
