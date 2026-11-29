@@ -294,6 +294,9 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
     g.fields.push(o.field);
     overlaps.set(k, g);
   }
+  // An `.e2ee()` table (scope other than `user`) whose triggers lack the epoch guard (`E2ee.epochTriggers`, marked with
+  // Symbol.for("ember.e2ee.epochGuard")): the server then ACCEPTS a write sealed under a superseded epoch (contracts.md).
+  for (const w of epochGuardWarnings(manifest.schema.tables, loaded.triggers)) warnings.push(w);
   for (const o of overlaps.values()) {
     const f = o.fields.map((x) => `"${x}"`).join(", ");
     warnings.push(
@@ -318,6 +321,20 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
     } else writeIfChanged(out, name, text, written);
   }
   return { manifest, written, warnings, errors, stale, contracts: rendered.contracts, loaded, sources };
+}
+
+/** Warnings for the `.e2ee()` tables without the epoch guard in `ember/triggers.ts` (a `user` scope has no epochs to check). */
+export function epochGuardWarnings(tables: Record<string, unknown>, triggers: unknown): string[] {
+  const guard = Symbol.for("ember.e2ee.epochGuard");
+  const by = isTriggersDefinition(triggers) ? triggers.tables : {};
+  const out: string[] = [];
+  for (const [name, t] of Object.entries(tables)) {
+    const e = (t as { e2ee?: E2eeManifest } | undefined)?.e2ee;
+    if (!e || e.scope === "user") continue;
+    if ((by[name] ?? []).some((f) => (f as unknown as Record<symbol, unknown>)[guard] === true)) continue;
+    out.push(`${name}: .e2ee() table without the epoch guard in ember/triggers.ts: the server ACCEPTS writes sealed under a superseded epoch (a member removed who kept the old key, a stale offline client). Install it with defineTriggers(e2ee.epochTriggers(schema, { ...yourTriggers }))`);
+  }
+  return out;
 }
 
 /**
