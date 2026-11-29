@@ -13,6 +13,11 @@ import * as keys from "../src/keys.ts";
 import * as grants from "../src/grants.ts";
 import * as component from "../src/component.ts";
 import * as auth from "../src/auth.ts";
+import * as custody from "../src/custody/index.ts";
+import * as custodyWorker from "../src/custody/worker.ts";
+import * as pairing from "../src/pairing.ts";
+import * as backup from "../src/backup.ts";
+import * as rn from "../src/rn.ts";
 
 const ENVELOPE = ["E2EE_ALG", "E2EE_IV_LENGTH", "E2EE_KC_LENGTH", "E2EE_LIMITS", "E2EE_TAG_LENGTH", "E2EE_VERSION", "E2EE_WKMS", "E2EE_WK_LENGTH", "e2eeEnvelopeValidator", "isE2eeEnvelope"];
 const SEAL = ["PUBLIC_KEY_LENGTH", "sealToPublicKey"];
@@ -31,8 +36,8 @@ const CRYPTO = [
   "xwingEncapsulate", "xwingKeygen", "xwingPublicKey", "zeroize",
 ];
 const SIGCHAIN = [
-  "MAX_CHAIN_LINKS", "MAX_ID_BYTES", "MAX_ORG_ADMINS", "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "checkOrgLink", "checkResetShape", "collectSigchainPages", "comparePolicies", "fingerprint", "inspectOrg", "linkHash", "linkRef", "linkSignedBy",
-  "nextPosition", "parseSigchainLink", "pinFromJSON", "pinToJSON", "plaintextAllowed", "resetQuorum", "signLink", "signingKeyId", "verifyOrgSigchain", "verifyUserSigchain",
+  "MAX_CHAIN_LINKS", "MAX_ID_BYTES", "MAX_ORG_ADMINS", "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "checkOrgLink", "checkResetShape", "collectSigchainPages", "comparePolicies", "fingerprint", "inspectOrg", "linkBody", "linkHash", "linkRef", "linkSignedBy",
+  "nextPosition", "parseSigchainLink", "pinFromJSON", "pinToJSON", "plaintextAllowed", "resetQuorum", "signLink", "signLinkBody", "signingKeyId", "verifyOrgSigchain", "verifyUserSigchain",
 ];
 const KEYS = [
   "E2eeKeyring", "SCOPE_SECRET_LENGTH", "clearKeysOnIdentityChange", "deriveScopeKeys", "hpkeSuiteOf", "kemForSuite", "newScopeSecret", "openKeybox",
@@ -44,6 +49,18 @@ const GRANTS = [
 ];
 const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2EE_MIN_RESET_DELAY_MS", "E2ee", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "functions", "vDirectoryMode"];
 const AUTH = ["DEFAULT_ADMIN_ROLES", "E2eeKeyring", "betterAuthOrgId", "betterAuthRole", "clearKeysOnIdentityChange", "e2eeAuthTriggers", "hasRole", "rolesOf"];
+// PR 4
+const CUSTODY = [
+  "RECOVERY_KEY_LENGTH", "USER_MASTER_KEY_LENGTH", "VAULT_LIMITS", "VAULT_SLOT_KINDS", "acceptKeyboxes", "addDeviceEvent", "betterAuthPasskeyIds", "changePassphrase",
+  "createRecoveryKit", "deriveMasterIdentityKey", "derivePassphraseKey", "deriveUserKey", "generateRecoveryKey", "identityFor", "indexedDbStore", "inlineScryptRunner",
+  "loadIdentity", "memberKeyEvent", "newDevice", "newSlotId", "newUserMasterKey", "openVaultSlot", "parseRecoveryKey", "parseVaultSlot", "recoveryKeyFingerprint",
+  "recoveryKeyFromCode", "recoveryKeyFromWords", "recoveryKeyToCode", "recoveryKeyToWords", "sealPasskeySlot", "sealPassphraseSlot", "sealRecoveryKeySlot",
+  "setupEncryptedAccount", "umkMatchesChain", "unlockVault", "unlockWithPasskey", "webLocalSlot", "workerScryptRunner", "zeroizeDevice", "zeroizeIdentity", "zeroizeLocalSecrets",
+];
+const CUSTODY_WORKER = ["serveScryptWorker"];
+const PAIRING = ["PAIRING_CHANNEL_PREFIX", "PAIRING_DEFAULTS", "PAIRING_EMOJI", "joinPairing", "pairedLinkInChain", "pairingChannel", "pairingChannelName", "startPairing"];
+const BACKUP = ["BACKUP_CHUNK_SIZE", "BACKUP_LIMITS", "BACKUP_MAGIC", "createBackup", "memoryBackupSink", "parseRows", "resealRow", "restoreBackup", "verifyBackup"];
+const RN = ["cryptoSupport", "forceNobleCrypto", "inlineScryptRunner", "secureStoreLocalSlot"];
 const ROOT_ONLY = ["DEK_LENGTH", "E2EE_ERROR_CODES", "e2eeErrors", "envelopeContext", "isE2eeError", "openEnvelope", "openEnvelopeWithDek", "parseEnvelope", "sealEnvelope", "unwrapDek", "wrapDek"];
 
 /** Module-internal helpers that must never be reachable from an entry point. */
@@ -53,6 +70,9 @@ const INTERNAL = [
   "keyOf", "payloadDigest", "wrapWith", "unwrapWith", "decryptPayload", "encodeFields", "snapshotValue", "boundedFiles",
   "symWrap", "symUnwrap", "sigchainInvalid", "grantInvalid", "encode", "decode", "encodeLabeled", "decodeLabeled", "codecGuard", "CodecError",
   "authFailureAs", "requireActor", "checkPosition", "appendUserLink", "linkKeys", "wrapAad", "signGrant", "verifySigners", "parseGeneration",
+  // PR 4
+  "pairingFailed", "backupInvalid", "commitSeal", "commitOpen", "committingKeys", "commitment", "sealSlot", "openSlot", "sealPrfSlot", "prfKek", "prfInput",
+  "decodePrfParams", "newPrfSalt", "encodeLocalSecrets", "decodeLocalSecrets", "vaultSlots", "putVaultSlots", "removeVaultSlots", "passphraseBytes", "BIP39_ENGLISH",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();
@@ -67,13 +87,18 @@ describe("entry point surfaces", () => {
     ["@freecorps/ember-e2ee/grants", grants, GRANTS],
     ["@freecorps/ember-e2ee/component", component, COMPONENT],
     ["@freecorps/ember-e2ee/auth", auth, AUTH],
+    ["@freecorps/ember-e2ee/custody", custody, CUSTODY],
+    ["@freecorps/ember-e2ee/custody/worker", custodyWorker, CUSTODY_WORKER],
+    ["@freecorps/ember-e2ee/pairing", pairing, PAIRING],
+    ["@freecorps/ember-e2ee/backup", backup, BACKUP],
+    ["@freecorps/ember-e2ee/rn", rn, RN],
     ["@freecorps/ember-e2ee", root, [...ENVELOPE, ...SEAL, ...CRYPTO, ...SIGCHAIN, ...KEYS, ...GRANTS, ...ROOT_ONLY]],
   ] as const)("%s exports exactly its public API", (_name, mod, expected) => {
     expect(sorted(Object.keys(mod))).toEqual(sorted(expected));
   });
 
   it("no internal helper is reachable from any entry point", () => {
-    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth] as Array<Record<string, unknown>>) {
+    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, custody, custodyWorker, pairing, backup, rn] as Array<Record<string, unknown>>) {
       for (const name of INTERNAL) expect(name in mod, name).toBe(false);
     }
   });

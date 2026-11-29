@@ -322,6 +322,18 @@ export type SignLinkInput = {
 
 /** Builds and signs a link. Each signer signs the same body (see the module comment). */
 export function signLink(input: SignLinkInput): SignedLink {
+  const keys = input.signers.map((s) => ({ suite: s.suite, publicKey: signingPublicKey(s.suite, s.secretKey) }));
+  const body = linkBody({ ...input, signers: keys });
+  const sigs = input.signers.map((s) => signLinkBody(input.chain, body, s));
+  return { body, sigs };
+}
+
+/**
+ * The body `signLink` signs, for signers named by their PUBLIC keys: a link co-signed by two parties that do not
+ * share secret keys (device pairing: the unlocked device signs an `add_device` with the Master Identity Key, the new
+ * device co-signs with its own key). Each signer then signs it with `signLinkBody`, in the order of `signers`.
+ */
+export function linkBody(input: Omit<SignLinkInput, "signers"> & { signers: readonly SignatureKey[] }): Bytes {
   const { chain, event } = input;
   // The chain's own id, with a clear error before any encoding (a custom id generator beyond `MAX_ID_BYTES`).
   if (!idFits(input.entity)) throw invalidInput("id", "length");
@@ -329,11 +341,8 @@ export function signLink(input: SignLinkInput): SignedLink {
   const { type, ...fields } = event as { type: string } & Record<string, unknown>;
   const schema = schemas[type];
   if (!schema) throw invalidInput("event", "format");
-  const signerRefs = input.signers.map((s) => {
-    const publicKey = signingPublicKey(s.suite, s.secretKey);
-    return { suite: s.suite, keyId: signingKeyId({ suite: s.suite, publicKey }) };
-  });
-  const body = codecGuard(
+  const signerRefs = input.signers.map((k) => ({ suite: k.suite, keyId: signingKeyId(k) }));
+  return codecGuard(
     () => {
       const payload = encode({ struct: schema }, toWire(type, fields));
       return encodeLabeled(LINK_LABEL, LINK, {
@@ -350,9 +359,10 @@ export function signLink(input: SignLinkInput): SignedLink {
     },
     () => invalidInput("event", "format"),
   );
-  const sigs = input.signers.map((s) => sign(s.suite, s.secretKey, sigContext(chain), body));
-  return { body, sigs };
 }
+
+/** One signer's signature over a link body of `chain` (what `signLink` does for each of its signers). */
+export const signLinkBody = (chain: SigchainName, body: Uint8Array, signer: LinkSigner): Bytes => sign(signer.suite, signer.secretKey, sigContext(chain), body);
 
 /** The `(chainGen, seq, prevHash)` of the link after `head` (or the first link of a chain). */
 export function nextPosition(head: ChainRef | null): { chainGen: number; seq: number; prevHash: Bytes | null } {
