@@ -346,9 +346,14 @@ function checkTarget(to: GrantRecipient, v: VerifiedOrgView): void {
       if (to.external!.firstContact !== false && to.acceptFirstContact !== true) throw grantInvalid("first-contact");
       return;
     }
-    case "scope":
-      if (!s.scopes.get(to.scope)?.epochs.has(to.epoch)) throw grantInvalid("target");
+    case "scope": {
+      const signed = s.scopes.get(to.scope)?.epochs.get(to.epoch);
+      if (!signed) throw grantInvalid("target");
+      // The DEK goes under that epoch's Scope Key, as safe as the keyboxes that delivered it: under a `pq-hybrid`
+      // enforced policy, never to an X25519 epoch (signed before the org went pq; rotate the scope first).
+      if (pqOnly && signed.kem !== "x-wing") throw grantInvalid("suite");
       return;
+    }
     case "org": {
       if (pqOnly && to.publicKey.kem !== "x-wing") throw grantInvalid("suite");
       const t = to.targetOrg;
@@ -576,6 +581,9 @@ export async function openSharedItem<T extends Record<string, unknown> = Record<
       if (!isOwnErrorCode(e, "E2eeInvalidEnvelope") && !isOwnErrorCode(e, "E2eeInvalidInput") && !isOwnErrorCode(e, "E2eeGrantInvalid") && !isOwnErrorCode(e, "E2eeUnsupported")) throw e;
       malformed = e;
     }
+    // A grant of another item is tampering too, whatever its `kc`: refused now, before the commitment comparison
+    // that would otherwise send it into the retries (and end as `E2eeKeyMissing`).
+    if (body && !sameItem(body.item)) throw grantInvalid("item");
     if (envelope && body) {
       last = { scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm };
       if (constantTimeEqual(body.kc, envelope.kc)) {

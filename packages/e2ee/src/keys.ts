@@ -157,6 +157,29 @@ function keyboxAad(c: KeyboxContext): Bytes {
   );
 }
 
+/** A plain copy of a keybox context (each field read once; the recipient copied by its own fields). */
+function snapshotContext(c: KeyboxContext): KeyboxContext {
+  if (typeof c !== "object" || c === null || typeof c.recipient !== "object" || c.recipient === null) throw invalidInput("keybox", "type");
+  const r = c.recipient;
+  const kind = r.kind;
+  // A symmetric recipient never names a KEM (`keyboxAad` refuses it; the copy below would drop it).
+  if ((kind === "org" || kind === "scope") && "kem" in r) throw invalidInput("keybox", "format");
+  const recipient: KeyboxRecipient =
+    r.kind === "user"
+      ? { kind: "user", userId: r.userId, keyVersion: r.keyVersion, kem: r.kem }
+      : r.kind === "org"
+        ? { kind: "org", epoch: r.epoch }
+        : r.kind === "scope"
+          ? { kind: "scope", scope: r.scope, epoch: r.epoch }
+          : r.kind === "recovery"
+            ? { kind: "recovery", kem: r.kem }
+            : fail();
+  function fail(): never {
+    throw invalidInput("keybox", "format");
+  }
+  return { orgId: c.orgId, chainGen: c.chainGen, scope: c.scope, epoch: c.epoch, kem: c.kem, recipient };
+}
+
 const scopeRefOf = (c: Pick<KeyboxContext, "orgId" | "chainGen" | "scope" | "epoch">): ScopeRef => ({ orgId: c.orgId, chainGen: c.chainGen, scope: c.scope, epoch: c.epoch });
 
 /** What wraps a keybox: the recipient's HPKE public key, or (org / scope recipients) its Scope Key. */
@@ -184,11 +207,16 @@ export async function sealKeybox(c: KeyboxContext, secret: Uint8Array, key: Keyb
  * (`expect`, of KEM `c.kem`): a keybox the server forged fails here (`E2eeDecryptFailed`, stage `keybox`). An HPKE
  * wrap is opened with the RECIPIENT's KEM (`c.recipient.kem`, which `key` must be of). Returns the secret.
  */
-export async function openKeybox(c: KeyboxContext, wrapped: Uint8Array, key: KeyboxUnwrapKey, expect: KemKey, options: { provider?: CryptoProvider } = {}): Promise<Bytes> {
+export async function openKeybox(context: KeyboxContext, wrapped: Uint8Array, key: KeyboxUnwrapKey, expected: KemKey, options: { provider?: CryptoProvider } = {}): Promise<Bytes> {
+  // One snapshot of the context and the expected key before the first `await`: the AAD the box is authenticated
+  // with and the ref its secret is checked against are the same `(orgId, chainGen, scope, epoch, kem)`, whatever the
+  // caller does to its objects while the open is pending.
+  const c = snapshotContext(context);
+  const expect: KemKey = { kem: expected.kem, publicKey: expected.publicKey instanceof Uint8Array ? copy(expected.publicKey) : expected.publicKey };
   const aad = keyboxAad(c);
   const failed = () => decryptFailed({ stage: "keybox", scope: c.scope, epoch: c.epoch });
   if (!(wrapped instanceof Uint8Array)) throw invalidInput("keybox", "type");
-  if (expect.kem !== c.kem) throw failed();
+  if (!(expect.publicKey instanceof Uint8Array) || expect.kem !== c.kem) throw failed();
   let secret: Bytes | undefined;
   try {
     const r = c.recipient;
