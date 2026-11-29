@@ -111,8 +111,10 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
           const w = m.wireArgs;
           const r = isThen(w) ? w.then(f) : f(w);
           // (A placeholder of a nested composition kept as it is: it still says whether there is one.)
-          const k = r.confirm;
-          if (!isThen(r)) return { wireArgs: r.wireArgs, optimisticArgs: o ?? r.optimisticArgs, confirm: k && (asked.has(k) ? k : k.bind(r)) };
+          if (!isThen(r)) {
+            const k = r.confirm;
+            return { wireArgs: r.wireArgs, optimisticArgs: o ?? r.optimisticArgs, confirm: k && (asked.has(k) ? k : k.bind(r)) };
+          }
           if (!o) return r;
           // Its answer is known once its wire args are (when `confirm` is called): `confirm` stays synchronous.
           let got: ClientPluginMutation | undefined;
