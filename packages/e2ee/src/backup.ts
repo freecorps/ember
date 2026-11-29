@@ -51,7 +51,7 @@ import { checkScryptLimits, decodeScryptParams, encodeScryptParams, newScryptPar
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
 import { sealEnvelope, type E2eeSealKey } from "./envelope-crypto.ts";
 import type { E2eeEnvelope } from "./envelope.ts";
-import { assertBytes, backupInvalid, decryptFailed, guardAsync, invalidInput, isOwnErrorCode } from "./errors.ts";
+import { assertBytes, backupInvalid, cryptoFailed, decryptFailed, guardAsync, invalidInput, isOwnErrorCode } from "./errors.ts";
 import { base64url, fromBase64url } from "./grants.ts";
 import { activeSigningKey, signingKeyId, type SignatureKey, type UserChainState } from "./sigchain.ts";
 import { derivePassphraseKey, type ScryptRunner } from "./custody/passphrase.ts";
@@ -188,6 +188,9 @@ export interface BackupWriter {
   /**
    * Gives up: wipes the signing key and the backup keys this writer holds, and makes it unusable. What was already
    * handed to `sink` is an unfinished backup (no manifest, no signature: an import refuses it); discard it.
+   * With an operation in flight (`addRows`/`addFile` reading its iterable, `finish`), that operation stops at its
+   * next step: nothing more reaches `sink` (no chunk, no signature), it rejects (`E2eeInvalidInput { what: "backup",
+   * reason: "mismatch" }`), and the keys are wiped as it unwinds (never while it still uses them).
    */
   abort(): void;
 }
@@ -199,7 +202,8 @@ const NAME = /^[^\u0000-\u001f]{1,512}$/;
  * the export: `E2eeBackupInvalid { reason: "plaintext" }`, nothing written). A writer whose operation failed after it
  * changed the output (an iterable that threw mid-entry, a `sink` that failed) is unusable from then on (its keys
  * wiped): start again with a fresh writer and destination. A refusal before anything changed (a bad name) leaves it
- * usable.
+ * usable. A foreign failure (a `sink`, an iterable or a scrypt runner that throws its own error) surfaces as
+ * `E2eeCryptoFailed { stage: "internal" }`, never as is; the package's own errors pass unchanged.
  */
 export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> {
   const mode = o.mode ?? "encrypted";
@@ -215,8 +219,10 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
   const backupId = randomBytes(32);
   const createdAt = o.now;
   let keys: CommitKeys | undefined;
-  let header: Bytes;
+  let header!: Bytes;
+  // A foreign failure here (a scrypt runner, the caller's `sink`) never surfaces as is: `E2eeCryptoFailed { stage: "internal" }`.
   try {
+    await guardAsync(async () => {
   if (mode === "plaintext") {
     const hook = o.onPlaintextExport!;
     await guardAsync(() => hook({ type: "e2ee.backup.plaintext_export", backupId: base64url(backupId), userId: o.userId, createdAt, schemaVersion: o.schemaVersion }), () => backupInvalid("plaintext"));
@@ -239,17 +245,13 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
     const core = encodeHeader({ mode, backupId, kdf, chunkSize, createdAt });
     header = encodeHeader({ mode, backupId, kdf, chunkSize, createdAt, kc: commitment(keys, BACKUP_COMMIT, core) });
   }
+      await o.sink(concat(MAGIC, u32(header.length), header));
+    }, () => cryptoFailed("internal"));
   } catch (e) {
     zeroize(signerSecret, keys?.encKey, keys?.commitKey);
     throw e;
   }
   const headerHash = sha256(header);
-  try {
-    await o.sink(concat(MAGIC, u32(header.length), header));
-  } catch (e) {
-    zeroize(signerSecret, keys?.encKey, keys?.commitKey);
-    throw e;
-  }
 
   // Pending plaintext as parts (one copy per emitted chunk, not per record).
   let parts: Uint8Array[] = [];
@@ -272,15 +274,25 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
     pendingLen = 0;
   };
 
+  /**
+   * Throws once the writer is aborted (or failed): checked before every output and after every suspension point, so
+   * an operation that `abort()` interrupted never hands another byte to `sink` (nor signs, nor encrypts).
+   */
+  const alive = () => {
+    if (failed || done) throw invalidInput("backup", "mismatch");
+  };
   const emit = async (plain: Uint8Array, last: boolean) => {
+    alive();
     touched = true;
     let out: Bytes;
     if (keys) out = await aesGcmEncrypt(keys.encKey, chunkNonce(index, last), plain, chunkAad(headerHash, index, last), o.provider ? { provider: o.provider } : {});
     else out = new Uint8Array(plain);
+    alive(); // an abort() during the encryption: the chunk is dropped, never written
     index++;
     await o.sink(concat(Uint8Array.of(last ? 1 : 0), u32(out.length), out));
   };
   const push = async (b: Uint8Array) => {
+    alive();
     touched = true;
     parts.push(b);
     pendingLen += b.length;
@@ -302,7 +314,8 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
     busy = true;
     touched = false;
     try {
-      return await f();
+      // The caller's iterables and `sink` may throw anything: their failures surface as the package's error.
+      return await guardAsync(f, () => cryptoFailed("internal"));
     } catch (e) {
       // Records of an unfinished entry are already out (or buffered): no retry can make this archive valid.
       if (touched) {
@@ -312,12 +325,15 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
       throw e;
     } finally {
       busy = false;
+      // An abort() that arrived while this ran: the keys are wiped now that nothing uses them any more.
+      if (failed) wipe();
     }
   };
   const entry = async (kind: BackupEntryKind, name: string, contentType: string | undefined, body: (data: (b: Uint8Array) => Promise<void>) => Promise<number | undefined>) => {
     if (typeof name !== "string" || !NAME.test(name)) throw invalidInput("entry", "format");
     if (contentType !== undefined && (typeof contentType !== "string" || contentType.length > 255)) throw invalidInput("entry", "format");
     if (entries.length >= BACKUP_LIMITS.entries) throw invalidInput("entry", "range");
+    alive();
     const at = entries.length;
     await record(REC.entry, utf8(encodeJsonStable({ index: at, kind, name, ...(contentType !== undefined ? { contentType } : {}) })));
     const h = nobleSha256.create();
@@ -331,6 +347,7 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
       }
     });
     await record(REC.end, new Uint8Array(0));
+    alive();
     entries.push({ kind, name, size, sha256: hexOf(h.digest()), ...(rowCount !== undefined ? { rows: rowCount } : {}), ...(contentType !== undefined ? { contentType } : {}) });
     bytes += size;
   };
@@ -351,6 +368,7 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
             await data(b);
           };
           for await (const r of it as AsyncIterable<BackupRow>) {
+            alive();
             if (typeof r !== "object" || r === null || typeof r.id !== "string" || typeof r.fields !== "object" || r.fields === null) throw invalidInput("entry", "format");
             if (r.files !== undefined && (!Array.isArray(r.files) || r.files.some((f) => typeof f !== "string"))) throw invalidInput("entry", "format");
             const line = encodeJsonStable({ id: r.id, fields: r.fields, ...(r.files && r.files.length ? { files: [...new Set(r.files)].sort() } : {}) });
@@ -372,6 +390,7 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
         entry("file", fileId, opts.contentType, async (data) => {
           if (src instanceof Uint8Array) await data(src);
           else for await (const b of src as AsyncIterable<Uint8Array>) {
+            alive();
             if (!(b instanceof Uint8Array)) throw invalidInput("entry", "type");
             await data(b);
           }
@@ -396,8 +415,10 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
         const mbytes = utf8(encodeJsonStable(manifest));
         if (mbytes.length > BACKUP_LIMITS.manifest) throw invalidInput("backup", "length");
         await record(REC.manifest, mbytes);
+        alive(); // never sign with a wiped (or about to be wiped) key
         await record(REC.signature, sign(o.signer.suite, signerSecret, SIG_CONTEXT, mbytes));
         await emit(concat(...parts), true);
+        alive(); // abort() while the last chunk was being written: the backup is not reported finished
         parts = [];
         pendingLen = 0;
         done = true;
@@ -405,9 +426,12 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
         return manifest;
       }),
     abort: () => {
-      if (done) return;
-      done = true;
+      if (done || failed) return;
       failed = true;
+      // Busy: the running operation sees `failed` at its next step, rejects, and wipes in `guardBusy`'s `finally`
+      // (wiping now would let it go on under all-zero keys). Idle: wiped now.
+      if (busy) return;
+      done = true;
       wipe();
     },
   };

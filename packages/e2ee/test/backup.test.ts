@@ -6,7 +6,8 @@
  */
 import { describe, expect, it } from "vitest";
 import { BACKUP_CHUNK_SIZE, createBackup, memoryBackupSink, resealRow, restoreBackup, verifyBackup, type BackupKey, type BackupRow, type BackupTrust, type BackupSink, type CreateBackupInput } from "../src/backup.ts";
-import { concat, generateSigningKeyPair, hex, randomBytes, sha256, sign, type SigningKeyPair } from "../src/crypto/index.ts";
+import { aesGcmDecrypt, concat, generateSigningKeyPair, hex, nobleProvider, randomBytes, sha256, sign, type CryptoProvider, type SigningKeyPair } from "../src/crypto/index.ts";
+import { encodeLabeled } from "../src/codec.ts";
 import { openEnvelope } from "../src/envelope-crypto.ts";
 import { setupEncryptedAccount } from "../src/custody/index.ts";
 import { base64url } from "../src/grants.ts";
@@ -317,6 +318,183 @@ describe(".ember-backup review fixes (PR 4)", () => {
     ab.w.abort();
     expect(await errorOf(ab.w.finish())).toMatchObject({ code: "E2eeInvalidInput", data: { reason: "mismatch" } });
     expect(await errorOf(read(whole(ab.bytes)))).toMatchObject({ code: "E2eeBackupInvalid", data: { reason: "truncated" } });
+  });
+
+  describe("abort() with an operation in flight (never a chunk under wiped keys)", () => {
+    const ZERO = new Uint8Array(32);
+    const allZero = (k: Uint8Array) => k.every((x) => x === 0);
+    /** A provider that records every key it is handed (the writer's own `encKey` array) and can be held. */
+    const spy = () => {
+      const keys: Uint8Array[] = [];
+      let zeroUse = 0;
+      let hold: Promise<void> | undefined;
+      const provider: CryptoProvider = {
+        name: "spy",
+        async aesGcmEncrypt(key, iv, pt, aad) {
+          keys.push(key);
+          if (allZero(key)) zeroUse++;
+          const out = await nobleProvider.aesGcmEncrypt(key, iv, pt, aad);
+          if (hold) await hold;
+          return out;
+        },
+        aesGcmDecrypt: (key, iv, ct, aad) => nobleProvider.aesGcmDecrypt(key, iv, ct, aad),
+      };
+      return { provider, keys, zeroUses: () => zeroUse, holdNext: (p: Promise<void>) => void (hold = p) };
+    };
+    const gate = () => {
+      let release!: () => void;
+      const p = new Promise<void>((r) => (release = r));
+      return { p, release };
+    };
+    const tick = () => new Promise((r) => setTimeout(r, 5));
+    /** Tries every chunk of `file` under the all-zero key: how many open. */
+    const openUnderZero = async (file: Uint8Array) => {
+      const { head, chunks } = split(file);
+      const hh = sha256(head.subarray(12));
+      let n = 0;
+      for (const [i, c] of chunks.entries()) {
+        const last = c[0] === 1;
+        const nonce = new Uint8Array(12);
+        let x = BigInt(i);
+        for (let j = 10; j >= 3; j--) {
+          nonce[j] = Number(x & 255n);
+          x >>= 8n;
+        }
+        nonce[11] = last ? 1 : 0;
+        try {
+          await aesGcmDecrypt(ZERO, nonce, c.subarray(5), encodeLabeled("ember-e2ee:v1:backup-chunk", { struct: [["header", "hash"], ["index", "u64"], ["last", "bool"]] }, { header: hh, index: i, last }));
+          n++;
+        } catch {
+          // does not open: expected
+        }
+      }
+      return n;
+    };
+    const mk = async (s: ReturnType<typeof spy>, sink?: (b: Uint8Array) => void | Promise<void>) => {
+      const out: Uint8Array[] = [];
+      const w = await createBackup({ sink: sink ?? ((b) => void out.push(b)), key: { recoveryKey: RK }, signer: { suite: SIGNER.suite, secretKey: SIGNER.secretKey }, userId: "ana", schemaVersion: "s", now: 1, chunkSize: 1024, provider: s.provider });
+      return { w, out };
+    };
+
+    it("addRows / addFile reading a blocked iterable: no sink call after abort(), the operation rejects, the keys end zeroed", async () => {
+      for (const kind of ["rows", "file"] as const) {
+        const s = spy();
+        const { w, out } = await mk(s);
+        const g = gate();
+        async function* rows() {
+          yield { id: "r0", fields: { secret: "before-" + "x".repeat(70_000) } };
+          await g.p; // the user cancels here: the app calls abort()
+          for (let i = 1; i < 200; i++) yield { id: `r${i}`, fields: { secret: `TOP-SECRET-AFTER-ABORT-${i}` } };
+        }
+        async function* bytes() {
+          yield randomBytes(3000);
+          await g.p;
+          for (let i = 0; i < 20; i++) yield randomBytes(1000);
+        }
+        const op = kind === "rows" ? w.addRows("t", rows()) : w.addFile("f", bytes());
+        await tick();
+        const before = out.length;
+        expect(before).toBeGreaterThan(1); // header + at least one chunk already out (a row batch is flushed at 64 KiB)
+        w.abort();
+        g.release();
+        expect(await errorOf(op)).toMatchObject({ code: "E2eeInvalidInput", data: { what: "backup", reason: "mismatch" } });
+        expect(out.length).toBe(before);
+        expect(s.zeroUses()).toBe(0);
+        expect(s.keys.length).toBeGreaterThan(0);
+        for (const k of s.keys) expect(allZero(k)).toBe(true); // wiped once the operation unwound
+        expect(await openUnderZero(whole(out))).toBe(0);
+        expect(await errorOf(w.finish())).toMatchObject({ code: "E2eeInvalidInput", data: { reason: "mismatch" } });
+      }
+    });
+
+    it("abort() during an encryption: the chunk is dropped, never handed to sink", async () => {
+      const s = spy();
+      const { w, out } = await mk(s);
+      const g = gate();
+      s.holdNext(g.p);
+      const op = w.addRows("t", [{ id: "a", fields: { s: "y".repeat(3000) } }]);
+      await tick();
+      const before = out.length;
+      w.abort();
+      g.release();
+      expect(await errorOf(op)).toMatchObject({ code: "E2eeInvalidInput", data: { reason: "mismatch" } });
+      expect(out.length).toBe(before);
+      for (const k of s.keys) expect(allZero(k)).toBe(true);
+    });
+
+    it("finish() in flight: no signature and no last chunk after abort(), finish rejects, nothing under the zero key", async () => {
+      // (a) held in the last chunk's encryption (after signing): the last chunk never reaches sink.
+      {
+        const s = spy();
+        const { w, out } = await mk(s);
+        await w.addRows("t", ROWS);
+        const g = gate();
+        s.holdNext(g.p);
+        const fin = w.finish();
+        await tick();
+        const before = out.length;
+        w.abort();
+        g.release();
+        expect(await errorOf(fin)).toMatchObject({ code: "E2eeInvalidInput", data: { reason: "mismatch" } });
+        expect(out.length).toBe(before);
+        expect(s.zeroUses()).toBe(0);
+        for (const k of s.keys) expect(allZero(k)).toBe(true);
+        expect(await errorOf(read(whole(out), { externalFiles: true }))).toMatchObject({ code: "E2eeBackupInvalid", data: { reason: "truncated" } });
+      }
+      // (b) held in a sink write while the manifest is buffered (before signing): nothing is signed, nothing more written.
+      {
+        const s = spy();
+        const out: Uint8Array[] = [];
+        let g: ReturnType<typeof gate> | undefined;
+        const { w } = await mk(s, async (b) => {
+          out.push(b);
+          if (g) await g.p;
+        });
+        for (let i = 0; i < 40; i++) await w.addRows(`table_${i}_${"n".repeat(40)}`, [{ id: "a", fields: { s: "z" } }]);
+        g = gate();
+        const fin = w.finish();
+        await tick();
+        const before = out.length;
+        w.abort();
+        g.release();
+        expect(await errorOf(fin)).toMatchObject({ code: "E2eeInvalidInput", data: { reason: "mismatch" } });
+        expect(out.length).toBe(before);
+        expect(s.zeroUses()).toBe(0);
+        for (const k of s.keys) expect(allZero(k)).toBe(true);
+      }
+    });
+
+    it("a complete backup never holds a chunk under the zero key; a sink or iterable that throws its own error surfaces as the package's", async () => {
+      const s = spy();
+      const { w, out } = await mk(s);
+      await w.addRows("messages", ROWS);
+      await w.addFile("file_a", FILE);
+      await w.finish();
+      expect(s.zeroUses()).toBe(0);
+      expect(await openUnderZero(whole(out))).toBe(0);
+      expect((await read(whole(out))).manifest.counts.files).toBe(1);
+      // Foreign failures: the header write, a file iterable, a later sink write.
+      const leak = "disk says: secret-ish";
+      const e1 = await errorOf(createBackup({ sink: () => Promise.reject(new Error(leak)), key: { recoveryKey: RK }, signer: SIGNER, userId: "ana", schemaVersion: "s", now: 1 }));
+      expect(e1).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "internal" } });
+      expect(JSON.stringify(e1)).not.toContain("secret-ish");
+      const w2 = (await mk(spy())).w;
+      async function* broken() {
+        yield randomBytes(10);
+        throw new Error(leak);
+      }
+      const e2 = await errorOf(w2.addFile("f", broken()));
+      expect(e2).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "internal" } });
+      expect(JSON.stringify(e2)).not.toContain("secret-ish");
+      let n = 0;
+      const w3 = (await mk(spy(), () => {
+        if (++n > 1) throw new Error(leak);
+      })).w;
+      expect(await errorOf(w3.addRows("t", [{ id: "a", fields: { s: "q".repeat(5000) } }]))).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "internal" } });
+      // The package's own errors pass unchanged (a row of the wrong shape).
+      const w4 = (await mk(spy())).w;
+      expect(await errorOf(w4.addRows("t", [null as unknown as BackupRow]))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "entry" } });
+    });
   });
 
   it("a row larger than the importer's limit is refused at export; the importer's limit holds for a line split across records", async () => {
