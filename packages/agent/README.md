@@ -147,7 +147,11 @@ its file parts (their refcounts). The client opens them with `openAgentMessage(m
 returns `error` too). `retry` of a turn already sealed is refused (returns false): the server cannot read its prompt, so the
 client opens it and sends it again; a turn still in clear retries as usual and is sealed when it ends. Every run seals
 **every** finished message of the thread still in clear, not only its own turn, but never a turn still running (its
-prompt is what its next step reads), and `assistant.abort` schedules one more run to seal an aborted turn. Label these threads **zero-access, never E2EE** (`AgentMessage.zeroAccess`).
+prompt is what its next step reads) nor the thread's last turn while nothing answered it yet (`saveMessage`, then
+`sendMessage` without a prompt: it is sealed once answered), and `assistant.abort` schedules one more run to seal an
+aborted turn. One call seals at most 1,000 messages (20 batches of 50): a thread with more in clear (one that ran for
+long before `zeroAccessHistory` was turned on) is sealed over the next runs, or by calling `assistant.sealTurn` again
+until it returns 0. Label these threads **zero-access, never E2EE** (`AgentMessage.zeroAccess`).
 
 Limits:
 - the model provider and the Worker see the prompt and the answer in transit;

@@ -101,6 +101,8 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
       createThread: mutationGeneric({ args: {}, handler: (ctx: any) => bank.createThread(ctx, { userId: "ana" }) }),
       send: mutationGeneric({ args: { threadId: v.string(), text: v.string() }, handler: (ctx: any, a: any) => bank.sendMessage(ctx, a) }),
       retry: mutationGeneric({ args: { messageId: v.string() }, handler: (ctx: any, a: any) => bank.retry(ctx, a.messageId) }),
+      save: mutationGeneric({ args: { threadId: v.string(), text: v.string() }, handler: (ctx: any, a: any) => bank.saveMessage(ctx, a) }),
+      answer: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => bank.sendMessage(ctx, { threadId: a.threadId }) }),
       abort: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => bank.abort(ctx, { threadId: a.threadId }) }),
       messages: queryGeneric({ args: { threadId: v.string(), paginationOpts: paginationOptsValidator, streamArgs: vStreamArgs }, handler: (ctx: any, a: any) => bank.listMessages(ctx, a) }),
       generate: bank.action(),
@@ -156,6 +158,19 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     const all = dump(h);
     expect(all).not.toContain("SEGREDO-RETRY-4417");
     expect(all).not.toContain("3391");
+  });
+
+  test("a saved prompt not answered yet is not sealed by another turn's run (save, then generate)", async () => {
+    const { h, threadId } = setup();
+    next = mockModel([{ text: "ok" }]);
+    h.mutate("chat:send", { threadId, text: "turno A 1111" });
+    h.mutate("chat:save", { threadId, text: "salvo B 5555" });
+    await h.tick(); // A's run seals the thread, but not B (the last turn, unanswered)
+    h.mutate("chat:answer", { threadId });
+    await h.tick();
+    expect(JSON.stringify(seen.at(-1))).toContain("salvo B 5555");
+    expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
+    expect(dump(h)).not.toContain("5555");
   });
 
   test("a run never seals the prompt of a turn still pending (its step would answer nothing)", async () => {

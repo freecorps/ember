@@ -429,4 +429,18 @@ describe("uploadEncryptedFile", () => {
     expect(f.calls.at(-1)).toBe("abort");
     expect(f.calls).not.toContain("complete");
   });
+
+  it("a very large file: the server's doubled part size (80 MiB for ~400 GiB) is accepted, not refused", async () => {
+    // What the server's partPlan gives: 10 MiB doubled until the parts fit 10,000.
+    const size = 400 * 1024 ** 3;
+    const total = sealedFileSize(size, 1024 * 1024);
+    let ps = 10 * 1024 * 1024;
+    while (Math.ceil(total / ps) > 10_000) ps *= 2;
+    expect(ps).toBe(80 * 1024 * 1024);
+    const f = fakeStorage({ partSize: ps });
+    const empty = new ReadableStream<Uint8Array>({ pull: (c) => c.close() });
+    // The plan passes; the (empty) source then fails its length, not the part-size check.
+    await rejectsWith(uploadEncryptedFile(f.client, empty, { size, fetch: f.fetchImpl }), "E2eeInvalidInput", { what: "file", reason: "length" });
+    expect(f.calls).toEqual(["create", "abort"]);
+  });
 });

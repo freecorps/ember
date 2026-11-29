@@ -37,7 +37,8 @@
  * `uploadEncryptedFile(client, source)`: up to 32 MiB (sealed) in memory through `client.files.upload`; above it, an
  * R2 multipart upload of the server's part size (10 MiB by default) with the sealed bytes produced chunk by chunk from
  * a `Blob` or a stream: at most `(concurrency + 1) × partSize` in memory, never the whole file (a part size above
- * 32 MiB is refused unless the file needs it to fit R2's 10,000 parts; more parts than that: refused). Each part is sealed
+ * 32 MiB is refused unless the file needs it to fit R2's 10,000 parts, up to twice the minimal size as the server's plan
+ * gives; more parts than that: refused). Each part is sealed
  * once and kept until it is sent, so a retried part resends the same bytes (re-encrypting under the counter nonce from
  * a source that changed would reuse a nonce).
  *
@@ -699,6 +700,13 @@ const DEFAULT_PART_SIZE = 10 * 1024 * 1024;
 const MAX_PARTS = 10_000;
 /** The largest part the client buffers (`(concurrency + 1) × partSize` in memory), unless the file needs larger to fit `MAX_PARTS`. */
 const MAX_PART_SIZE = 32 * 1024 * 1024;
+/**
+ * The largest part size a server may give for `total` sealed bytes: 32 MiB, or twice the smallest size that fits
+ * `MAX_PARTS` (the server's `partPlan` doubles 10 MiB until the parts fit, so its size is below that). Memory stays
+ * `(concurrency + 1) × partSize`: up to 4 × 32 MiB at the default concurrency for files up to ~156 GiB, then about
+ * `8 × total / 10 000` (e.g. 4 × 80 MiB for 400 GiB).
+ */
+const maxPartSize = (total: number) => Math.max(MAX_PART_SIZE, 2 * Math.ceil(total / MAX_PARTS));
 /** A multipart `abort` sent after a failure: its own signal (the caller's may be the reason it failed), bounded. */
 const ABORT_TIMEOUT_MS = 10_000;
 const abortSignal = (): AbortSignal | undefined => (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(ABORT_TIMEOUT_MS) : undefined);
@@ -760,7 +768,7 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
   if (typeof uploadId !== "string") throw invalidInput("upload", "format");
   // A part size the server gives is bounded (memory: `(concurrency + 1) × partSize`), and the parts fit R2's limit.
   const count = Number.isSafeInteger(partSize) && partSize >= 1 ? Math.max(1, Math.ceil(total / partSize)) : 0;
-  if (count < 1 || partSize > Math.max(MAX_PART_SIZE, Math.ceil(total / MAX_PARTS)) || count > MAX_PARTS) {
+  if (count < 1 || partSize > maxPartSize(total) || count > MAX_PARTS) {
     await post({ op: "abort", uploadId }, abortSignal()).catch(() => undefined);
     zeroize(s.file.key);
     await s.stream.cancel().catch(() => undefined);

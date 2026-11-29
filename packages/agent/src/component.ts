@@ -254,12 +254,15 @@ function publicMessage(m: MessageDoc): AgentMessage {
 
 // ------------------------------------------------------------------------------------------------ zero-access seal
 
-/** The messages of `m`'s turn (same thread and `order`). */
-const turnOf = (ctx: ReadCtx, m: MessageDoc): MessageDoc[] =>
+/** The messages of one turn (same thread and `order`). */
+const turnOfOrder = (ctx: ReadCtx, thread: MessageDoc["thread"], order: number): MessageDoc[] =>
   ctx.db
     .query("messages")
-    .withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order))
+    .withIndex("by_thread", (q) => q.eq("thread", thread).eq("order", order))
     .collect();
+const turnOf = (ctx: ReadCtx, m: MessageDoc): MessageDoc[] => turnOfOrder(ctx, m.thread, m.order);
+/** A turn no step answered yet (only saved messages): what a later `sendMessage` without a prompt reads. */
+const unanswered = (turn: MessageDoc[]): boolean => turn.length > 0 && !turn.some((x) => x.role === "assistant" || x.role === "tool");
 
 const FINISHED = new Set<MessageStatus>(["success", "failed", "aborted"]);
 /** Messages `sealTurn` takes per call (the action loops while the query says there are more). */
@@ -744,11 +747,14 @@ export const functions = {
         const name = (ctx as unknown as { component: { name?: string } }).component.name ?? "agent";
         // The whole thread, not only this turn: a turn whose action died (isolate killed, CPU limit, a deploy), whose
         // key lookup threw, or that was aborted outside a run is sealed by the next run of the thread.
-        // Never a turn still running (a step pending or streaming): its prompt is what its next step reads.
+        // Never a turn still running (a step pending or streaming): its prompt is what its next step reads. Nor the
+        // thread's last turn while nothing answered it yet (`saveMessage`, then `sendMessage` without a prompt).
         const running = new Set<number>();
         for (const status of ["pending", "streaming"] as const) {
           for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", status)).collect()) running.add(x.order);
         }
+        const t = ctx.db.get(m.thread);
+        if (t && unanswered(turnOfOrder(ctx, m.thread, t.lastOrder))) running.add(t.lastOrder);
         const todo: MessageDoc[] = [];
         for (const status of FINISHED) {
           for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", status)).collect()) {
@@ -772,7 +778,10 @@ export const functions = {
           const m = id ? ctx.db.get(id) : null;
           const e = it.sealed as { __e2ee?: unknown; wkm?: unknown } | null;
           if (!e || e.__e2ee !== 1 || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768")) throw new EmberError("ValidationError", "agent: sealTurn takes zero-access (hpke-*) envelopes");
-          if (!m || !needsSeal(m) || contentHash(m) !== it.hash || turnOf(ctx, m).some((x) => x.status === "pending" || x.status === "streaming")) continue;
+          if (!m || !needsSeal(m) || contentHash(m) !== it.hash) continue;
+          const turn = turnOf(ctx, m);
+          if (turn.some((x) => x.status === "pending" || x.status === "streaming")) continue;
+          if (unanswered(turn) && ctx.db.get(m.thread)?.lastOrder === m.order) continue;
           ctx.db.patch(m._id, { parts: m.parts.filter((p) => p.type === "file"), text: "", error: undefined, sealed: it.sealed });
           n++;
         }
