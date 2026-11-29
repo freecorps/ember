@@ -419,6 +419,38 @@ describe("plugins: lifecycle", () => {
     client.close();
   });
 
+  it("without a WebSocket, hydrate decodes with result; a lock (refresh(true)) drops those values, also a decode in flight (CodeRabbit)", async () => {
+    const s = server();
+    s.mutateDirect(SHARD, "messages:post", { channel: "c", body: "uryyb" });
+    let host!: ClientPluginHost;
+    let hold: (() => void) | undefined;
+    const plugin: ClientPlugin = {
+      name: "rot13",
+      attach: (h) => (host = h),
+      result: (v) => (hold ? new Promise((r) => (hold = () => r(mapBodies(v)))) : mapBodies(v)),
+    };
+    const client = makeClient(s, { WebSocket: null, plugins: [plugin] });
+    const entry = await client.fetchForHydration(api.messages.docs, { channel: "c" });
+    await client.hydrate(entry);
+    const w = client.watchQuery(api.messages.docs, { channel: "c" });
+    expect(w.getSnapshot().value!.map((m) => m.body)).toEqual(["hello"]);
+    // The wire value is what goes to the browser.
+    expect(client.dehydrate()[0]!.value).toEqual([expect.objectContaining({ body: "uryyb" })]);
+    host.refresh(true);
+    expect(w.getSnapshot().status).toBe("loading");
+    // A decode still running when the lock comes never puts its plaintext back.
+    const placeholder = () => {};
+    hold = placeholder;
+    const decoding = client.hydrate(entry);
+    expect(decoding).toBeDefined();
+    await until(() => hold !== placeholder);
+    host.refresh(true);
+    hold();
+    await decoding;
+    expect(w.getSnapshot().status).toBe("loading");
+    client.close();
+  });
+
   it("confirm has the last word at the mutation's turn: the same args, new ones (asked again), or a throw (dropped)", async () => {
     const s = server();
     const asked: string[] = [];

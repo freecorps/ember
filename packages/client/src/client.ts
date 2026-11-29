@@ -941,11 +941,16 @@ export class EmberClient {
     this.authFetcher = options.auth;
     this.clientIdValue = options.clientId ?? null;
     const ps = options.plugins;
-    if (ps?.[1]) throw new EmberError("bad_args", "one plugin: composePlugins");
+    if (ps?.[1]) throw new EmberError("bad_args", "use composePlugins");
     this.px = ps?.[0] ?? null;
     this.px?.attach?.((this.host = {
       refresh: (lock) => {
-        if (lock) for (const p of this.pending) if (p.opt) p.opt = p.update = undefined;
+        // A lock: the decoded server values (`hydrate` without a WebSocket) go too, and a decode in flight finds its
+        // entry gone (it never puts plaintext back).
+        if (lock) {
+          this.hydrated.clear();
+          for (const p of this.pending) if (p.opt) p.opt = p.update = undefined;
+        }
         for (const s of this.subs.values()) s.dec = undefined;
         this.recompute([...this.subs.values()]);
       },
@@ -2626,7 +2631,7 @@ export class EmberClient {
           // recompute may show this call's update: `drop` rolls it back).
           // (`sealing` never rejects.)
           void before.then(done);
-          this.drop(p, e);
+          this.drop(p, plugErr(e));
           return;
         }
         p.opt = (!isThen(r) && r.optimisticArgs) || a;
@@ -2639,12 +2644,12 @@ export class EmberClient {
           .then(() => wire)
           .then(([w0, o, m]) => {
             // Its turn (the queue held): `confirm` has the last word, in the same synchronous section as the store and
-            // the send: these args, new ones (or a promise of them: asked again), or a throw (dropped).
+            // the send: these args, a promise of new ones (asked again about them), or a throw (dropped).
             const go = (w: Record<string, unknown>): unknown => {
               if (this.pendingByMid.get(record.mid) !== p) return;
               // (Called on `m`: its `this`.)
               const y = m.confirm?.(w) ?? w;
-              if (y !== w) return Promise.resolve(y).then(go);
+              if (y !== w) return (y as Promise<Record<string, unknown>>).then(go);
               record.args = w;
               // Async optimistic args (not after a lock dropped them): the update runs again with them.
               if (p.opt && o && o !== p.opt) (p.opt = o), (this.overlayCache = null), this.recompute();
@@ -2654,7 +2659,7 @@ export class EmberClient {
             };
             return go(w0);
           })
-          .catch((e: unknown) => this.drop(p, e))
+          .catch((e: unknown) => this.drop(p, plugErr(e)))
           .then(done);
       } else put();
       if (p.update) this.recompute();
@@ -3410,7 +3415,7 @@ export class EmberClient {
   }
 
   /** Takes a pending mutation out for good (never sent): out of storage, its optimistic effect rolled back. */
-  private drop(p: Pending, error: unknown): void {
+  private drop(p: Pending, error: EmberError): void {
     if (this.pendingByMid.get(p.record.mid) !== p) return;
     this.pendingByMid.delete(p.record.mid);
     this.rumMutAt.delete(String(p.record.mid));
@@ -3428,8 +3433,7 @@ export class EmberClient {
       .then(() => this.storage.remove(p.record.mid))
       .catch(() => undefined);
     if (p.update) this.recompute();
-    // A plugin's failure (anything thrown) becomes an Error.
-    p.reject(plugErr(error));
+    p.reject(error);
     this.emitState();
     // Nothing left for this shard: its socket may go, as after a settled mutation.
     this.release(p.record.shard);
