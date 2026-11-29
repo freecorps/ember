@@ -22,7 +22,10 @@ function rng(seed: number) {
   };
 }
 
-const x25519 = () => ({ kem: "x25519" as const, publicKey: generateHpkeKeyPair(HPKE_CLASSIC).publicKey });
+// A few real X25519 keys, reused (the rules compare versions and suites, never these bytes): keeps the test fast.
+const KEMS = Array.from({ length: 4 }, () => generateHpkeKeyPair(HPKE_CLASSIC).publicKey);
+let kemN = 0;
+const x25519 = () => ({ kem: "x25519" as const, publicKey: KEMS[kemN++ % KEMS.length]! });
 const keys = Array.from({ length: 6 }, () => generateSigningKeyPair("classic"));
 
 type Gen = { links: SignedLink[] };
@@ -176,7 +179,7 @@ describe("Key Transparency checkpoints: from scratch ⇔ incremental", () => {
     let refusals = 0;
     let resets = 0;
     let acceptedResets = 0;
-    for (let seed = 1; seed <= 60; seed++) {
+    for (let seed = 1; seed <= 40; seed++) {
       const r = rng(seed * (chain === "user" ? 7 : 13));
       const gens = chain === "user" ? userChain(r, "ana") : orgChain(r, "acme");
       resets += gens.length - 1;

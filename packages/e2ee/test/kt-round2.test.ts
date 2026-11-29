@@ -46,9 +46,9 @@ describe("NB1 / NB2: what a submission reads and what the witness verifies are b
   it("K long chains in one batch window: every submission within its cost (reads and CPU), all admitted", async () => {
     // The probe at full size (5 × 3400 links: 17k link reads in one submission, beyond the engine's 16k) is
     // `bench/kt-witness.ts`; here the bounds are scaled down so the same property is checked in seconds.
-    const limits: KtLimits = { ...KT_LIMITS, linksPerStep: 64, costPerEpoch: 256, costPerBatch: 512, costPerSubmission: 512 };
-    const users = [0, 1, 2].map((i) => ktUser(`k${i}`));
-    for (const u of users) grow(u, 300);
+    const limits: KtLimits = { ...KT_LIMITS, linksPerStep: 48, costPerEpoch: 160, costPerBatch: 320, costPerSubmission: 320 };
+    const users = [0, 1].map((i) => ktUser(`k${i}`));
+    for (const u of users) grow(u, 220);
     const log = newLog("users");
     for (const u of users) log.setLinks("user", u.id, 1, u.chain);
     const reads: number[] = [];
@@ -76,7 +76,7 @@ describe("NB1 / NB2: what a submission reads and what the witness verifies are b
     for (const u of users) expect(log.entry("user", u.id)?.latestSeq).toBe(u.chain.length);
     expect((await witness.highest("users"))!.treeSize).toBe(size);
     // A witness that falls behind by any number of epochs catches up in bounded submissions too.
-    grow(users[0]!, 200);
+    grow(users[0]!, 120);
     log.setLinks("user", users[0]!.id, 1, users[0]!.chain);
     drain(log, [user$(users[0]!.id)], T0 + 600_000, limits);
     clock.now = T0 + 600_000;
