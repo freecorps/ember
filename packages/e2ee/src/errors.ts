@@ -77,6 +77,9 @@ export const E2EE_INPUT_LABELS = [
   "scope",
   "session",
   "tab",
+  // PR 6 (offline, search)
+  "search",
+  "offline",
 ] as const;
 export type E2eeInputLabel = (typeof E2EE_INPUT_LABELS)[number];
 export const E2EE_INPUT_REASONS = ["length", "type", "format", "range", "mismatch", "reserved", "suite"] as const;
@@ -89,7 +92,7 @@ export type E2eeAadReason = (typeof E2EE_AAD_REASONS)[number];
 export const E2EE_ENVELOPE_REASONS = ["shape", "limit", "payload", "scope", "epoch", "wkm"] as const;
 export type E2eeEnvelopeReason = (typeof E2EE_ENVELOPE_REASONS)[number];
 /** Where authentication failed. */
-export const E2EE_STAGES = ["payload", "wk", "aead", "kem", "hpke", "keybox", "grant", "vault", "pairing", "backup"] as const;
+export const E2EE_STAGES = ["payload", "wk", "aead", "kem", "hpke", "keybox", "grant", "vault", "pairing", "backup", "search"] as const;
 export type E2eeStage = (typeof E2EE_STAGES)[number];
 export const E2EE_UNSUPPORTED_WHAT = ["version", "alg", "wkm", "suite", "kem", "kdf", "aead", "normalization", "prf"] as const;
 export type E2eeUnsupportedWhat = (typeof E2EE_UNSUPPORTED_WHAT)[number];
@@ -224,9 +227,11 @@ export type E2eeLockedReason = (typeof E2EE_LOCKED_REASONS)[number];
 /**
  * Why the client plugin refused a change of the org it enforces (anti-downgrade, docs/design/e2ee.md §5.3):
  * `downgrade`, the new verified org lets a module be written in clear that the enforced policy encrypts, without the
- * caller confirming the policy change; `org`, another org or chain generation than the unlocked one (lock first).
+ * caller confirming the policy change; `org`, another org or chain generation than the unlocked one (lock first);
+ * `epoch` (PR 6, `/offline`), a mutation sealed under an epoch the scope has rotated past, which this client cannot seal
+ * again (the old or the new epoch's key is not held): dropped, never sent under the superseded epoch.
  */
-export const E2EE_POLICY_REASONS = ["downgrade", "org"] as const;
+export const E2EE_POLICY_REASONS = ["downgrade", "org", "epoch"] as const;
 export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */

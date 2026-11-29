@@ -1,0 +1,249 @@
+/**
+ * The local FTS5 index behind a port (docs/design/e2ee.md §8.2 item 4): by default a dedicated Worker holding an
+ * `@sqlite.org/sqlite-wasm` `:memory:` database (zero plaintext on disk: nothing of it is ever written to OPFS or
+ * IndexedDB), or the same index in this thread (`inlineFts`: Node, React Native, tests).
+ *
+ *   // search.worker.ts (a module Worker)
+ *   import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
+ *   import { serveMemoryFts, sqliteWasmFts } from "@freecorps/ember-e2ee/search/worker";
+ *   serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
+ *
+ *   // the page
+ *   const fts = memoryFtsWorker(new Worker(new URL("./search.worker.ts", import.meta.url), { type: "module" }));
+ *
+ * Ordering: every call is posted at once, in call order, and the Worker runs them one at a time, to the end (an async
+ * step, a checkpoint, finishes before the next message starts). So `apply` and `purge` reach the index in the order
+ * they were called: a batch posted before a `lock()`'s purge is written and then purged; one built after it carries
+ * the new generation (`purge()` returns it, synchronously) or is dropped by the index's own check. The Worker never
+ * sees a key of the E2EE client; it holds plaintext in RAM until the purge.
+ */
+import { e2eeErrors, fail, isE2eeError, invalidInput, type E2eeErrorCode } from "../errors.ts";
+import { MemoryFts, oo1Sql, type FtsApplied, type FtsHit, type FtsIndexSpec, type FtsOp, type FtsSql, type FtsStats, type MemoryFtsOptions, type Oo1Database, type Oo1Module } from "./fts.ts";
+import type { EncryptedIndexStore } from "./opfs-encrypted-vfs.ts";
+
+/** The local index as the indexer and the hybrid search use it. */
+export interface FtsPort {
+  /** The generation batches must carry (`purge()` returns the next one, synchronously). */
+  readonly generation: number;
+  define(spec: FtsIndexSpec): void;
+  apply(name: string, gen: number, ops: readonly FtsOp[]): Promise<FtsApplied>;
+  /** Drops every row and watermark (in order with the calls before it); returns the new generation. */
+  purge(): number;
+  search(name: string, match: string, o?: { filters?: Readonly<Record<string, unknown>>; limit?: number }): Promise<FtsHit[]>;
+  stats(name: string): Promise<FtsStats>;
+  mark(name: string, id: string): Promise<{ version: number; digest: string | null; deleted: boolean } | null>;
+  /**
+   * Opt-in persistence (`persistentEncryptedIndex`, >100k documents): loads the encrypted image (if any) with `key`
+   * and keeps the key to `checkpoint()` with, until the next purge. Rejects when the port was served without it.
+   */
+  openPersistence?(key: Uint8Array): Promise<{ restored: boolean }>;
+  /** Writes the changed pages of the image, encrypted (nothing when persistence is not open). */
+  checkpoint?(): Promise<{ pages: number; written: number } | null>;
+  close?(): void;
+}
+
+/** The index in this thread, over a synchronous SQLite (`oo1Sql`, `expoSqliteSql`, node:sqlite in tests). */
+export function inlineFts(sql: FtsSql, o: MemoryFtsOptions & { persistence?: (key: Uint8Array) => EncryptedIndexStore } = {}): FtsPort & { readonly core: MemoryFts } {
+  const core = new MemoryFts(sql, o);
+  const names = new Set<string>();
+  let store: EncryptedIndexStore | null = null;
+  // Persistence steps are async: run in order with each other, and a purge drops the key first.
+  let chain: Promise<unknown> = Promise.resolve();
+  const serial = <T>(f: () => Promise<T>): Promise<T> => {
+    const r = chain.then(f);
+    chain = r.catch(() => undefined);
+    return r;
+  };
+  return {
+    core,
+    get generation() {
+      return core.generation;
+    },
+    define(spec) {
+      core.define(spec);
+      names.add(spec.name);
+    },
+    apply: async (name, gen, ops) => core.apply(name, gen, ops),
+    purge() {
+      store?.forget();
+      store = null;
+      return core.purge();
+    },
+    search: async (name, match, opts) => core.search(name, match, opts),
+    stats: async (name) => core.stats(name),
+    mark: async (name, id) => core.mark(name, id),
+    ...(o.persistence
+      ? {
+          openPersistence: (key: Uint8Array) =>
+            serial(async () => {
+              const gen = core.generation;
+              const s = o.persistence!(key);
+              const image = await s.load();
+              // A purge while loading: nothing restored, the key dropped.
+              if (gen !== core.generation) {
+                image?.fill(0);
+                s.forget();
+                throw fail("E2eeLocked", { reason: "cancelled" });
+              }
+              store?.forget();
+              store = s;
+              if (!image) return { restored: false };
+              try {
+                core.importImage(image, [...names]);
+              } finally {
+                image.fill(0);
+              }
+              return { restored: true };
+            }),
+          checkpoint: () =>
+            serial(async () => {
+              const s = store;
+              if (!s) return null;
+              const image = core.exportImage();
+              try {
+                return await s.save(image);
+              } finally {
+                image.fill(0);
+              }
+            }),
+        }
+      : {}),
+  };
+}
+
+// ------------------------------------------------------------------------------------------------ over postMessage
+
+/** A Worker, a MessagePort or the Worker's own global (`self`). */
+export interface FtsEndpoint {
+  postMessage(message: unknown): void;
+  addEventListener(type: "message", listener: (e: { data: unknown }) => void): void;
+}
+
+type Request =
+  | { id: number; op: "define"; spec: FtsIndexSpec }
+  | { id: number; op: "apply"; name: string; gen: number; ops: readonly FtsOp[] }
+  | { id: number; op: "purge" }
+  | { id: number; op: "search"; name: string; match: string; o?: { filters?: Readonly<Record<string, unknown>>; limit?: number } }
+  | { id: number; op: "stats"; name: string }
+  | { id: number; op: "mark"; name: string; docId: string }
+  | { id: number; op: "persist"; key: Uint8Array }
+  | { id: number; op: "checkpoint" };
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+type Reply = { id: number; ok: true; value: unknown } | { id: number; ok: false; code?: string; data?: unknown };
+
+/**
+ * The Worker side: runs the index over the SQLite `open` gives (`sqliteWasmFts`), one message at a time, in order.
+ * `persistence` enables `openPersistence` / `checkpoint` (`persistentEncryptedIndex`).
+ */
+export function serveMemoryFts(endpoint: FtsEndpoint, open: () => FtsSql | Promise<FtsSql>, o: { persistence?: (key: Uint8Array) => EncryptedIndexStore } = {}): void {
+  let port: (FtsPort & { core: MemoryFts }) | null = null;
+  let queue: Promise<unknown> = Promise.resolve();
+  const get = async () => (port ??= inlineFts(await open(), o.persistence ? { persistence: o.persistence } : {}));
+  endpoint.addEventListener("message", (e) => {
+    const m = e.data as Request;
+    if (typeof m !== "object" || m === null || typeof m.id !== "number") return;
+    queue = queue.then(async () => {
+      let reply: Reply;
+      try {
+        const p = await get();
+        let value: unknown;
+        switch (m.op) {
+          case "define":
+            value = p.define(m.spec);
+            break;
+          case "apply":
+            value = await p.apply(m.name, m.gen, m.ops);
+            break;
+          case "purge":
+            value = p.purge();
+            break;
+          case "search":
+            value = await p.search(m.name, m.match, m.o);
+            break;
+          case "stats":
+            value = await p.stats(m.name);
+            break;
+          case "mark":
+            value = await p.mark(m.name, m.docId);
+            break;
+          case "persist":
+            if (!p.openPersistence) throw invalidInput("search", "type");
+            try {
+              value = await p.openPersistence(m.key);
+            } finally {
+              m.key.fill(0);
+            }
+            break;
+          case "checkpoint":
+            value = p.checkpoint ? await p.checkpoint() : null;
+            break;
+          default:
+            throw invalidInput("search", "type");
+        }
+        reply = { id: m.id, ok: true, value };
+      } catch (err) {
+        // Only this package's errors cross (fixed messages, closed labels): anything else as a bare failure.
+        reply = isE2eeError(err) ? { id: m.id, ok: false, code: err.code, data: err.data } : { id: m.id, ok: false };
+      }
+      endpoint.postMessage(reply);
+    });
+  });
+}
+
+/** The page side over a Worker served by `serveMemoryFts` (or a MessagePort). */
+export function memoryFtsWorker(endpoint: FtsEndpoint & { terminate?(): void }): FtsPort {
+  let next = 1;
+  let gen = 0;
+  const waiting = new Map<number, { resolve(v: unknown): void; reject(e: unknown): void }>();
+  endpoint.addEventListener("message", (e) => {
+    const r = e.data as Reply;
+    const w = typeof r === "object" && r !== null ? waiting.get(r.id) : undefined;
+    if (!w) return;
+    waiting.delete(r.id);
+    if (r.ok) w.resolve(r.value);
+    else w.reject(rebuild(r.code, r.data));
+  });
+  const call = <T>(m: DistributiveOmit<Request, "id">): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const id = next++;
+      waiting.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      endpoint.postMessage({ ...m, id });
+    });
+  return {
+    get generation() {
+      return gen;
+    },
+    define: (spec) => void call({ op: "define", spec }).catch(() => {}),
+    apply: (name, g, ops) => call<FtsApplied>({ op: "apply", name, gen: g, ops }),
+    purge() {
+      gen++;
+      void call({ op: "purge" }).catch(() => {});
+      return gen;
+    },
+    search: (name, match, o) => call<FtsHit[]>({ op: "search", name, match, ...(o ? { o } : {}) }),
+    stats: (name) => call<FtsStats>({ op: "stats", name }),
+    mark: (name, docId) => call({ op: "mark", name, docId }),
+    // The key is posted as a copy (the Worker zeroizes its own; the caller keeps and zeroizes the original).
+    openPersistence: (key) => call<{ restored: boolean }>({ op: "persist", key: new Uint8Array(key) }),
+    checkpoint: () => call({ op: "checkpoint" }),
+    close: () => endpoint.terminate?.(),
+  };
+}
+
+/** An error the Worker sent back: this package's (its labels checked again by `fail`), else a bare failure. */
+function rebuild(code: unknown, data: unknown): unknown {
+  if (typeof code === "string" && Object.hasOwn(e2eeErrors, code)) {
+    try {
+      return fail(code as E2eeErrorCode, data as never);
+    } catch {
+      // Labels outside the closed lists: refused like any foreign error.
+    }
+  }
+  return invalidInput("search", "format");
+}
+
+/** Opens `:memory:` with `@sqlite.org/sqlite-wasm` (`sqliteWasmFts(sqlite3InitModule)`; FTS5 is in the official build). */
+export async function sqliteWasmFts(init: () => Promise<{ oo1: { DB: new (name: string, mode: string) => Oo1Database } } & Oo1Module>): Promise<FtsSql> {
+  const sqlite3 = await init();
+  return oo1Sql(new sqlite3.oo1.DB(":memory:", "c"), sqlite3);
+}
