@@ -368,11 +368,12 @@ export class E2eeMigrations {
     return w.includes("hpke-x25519-mlkem768") ? "hpke-x25519-mlkem768" : w.includes("hpke-x25519") ? "hpke-x25519" : null;
   }
 
-  private enqueue(ctx: Ctx, name: string, run: number): void {
+  /** The step of batch `seq` of `run`: only the step its predecessor's commit enqueued writes (one chain per job). */
+  private enqueue(ctx: Ctx, name: string, run: number, seq: number): void {
     const fn = this.ref("step");
     const pool = this.options.pool as unknown as { enqueueAction(c: unknown, f: unknown, a: unknown, o?: unknown): unknown } | undefined;
-    if (pool) pool.enqueueAction(ctx, fn, { name, run }, { retry: false });
-    else if (ctx.scheduler) ctx.scheduler.runAfter(0, fn, { name, run });
+    if (pool) pool.enqueueAction(ctx, fn, { name, run, seq }, { retry: false });
+    else if (ctx.scheduler) ctx.scheduler.runAfter(0, fn, { name, run, seq });
     else throw migrationFailed("state");
   }
 
@@ -405,7 +406,7 @@ export class E2eeMigrations {
             ...(a.batchSize !== undefined ? { batchSize: a.batchSize } : {}),
             ...(a.restart ? { restart: true } : {}),
           }) as E2eeMigrationStatus;
-          if (st.side === "server" && st.state === "running" && st.run !== before?.run) self.enqueue(ctx, name, st.run);
+          if (st.side === "server" && st.state === "running" && st.run !== before?.run) self.enqueue(ctx, name, st.run, st.batches);
           return st;
         },
       }),
@@ -430,7 +431,7 @@ export class E2eeMigrations {
         handler: (c0: unknown, a) => {
           const ctx = c0 as Ctx;
           const st = ctx.runMutation(c.migrations.resume, { name: migrationJobName(a.table, a.direction) }) as E2eeMigrationStatus | null;
-          if (st && st.side === "server") self.enqueue(ctx, st.name, st.run);
+          if (st && st.side === "server") self.enqueue(ctx, st.name, st.run, st.batches);
           return st;
         },
       }),
@@ -444,15 +445,15 @@ export class E2eeMigrations {
 
       /** Path A: one batch, sealed in the Worker (see the module comment). */
       step: internalActionGeneric({
-        args: { name: v.string(), run: v.number() },
+        args: { name: v.string(), run: v.number(), seq: v.number() },
         handler: async (c0: unknown, a) => {
           const ctx = c0 as ActionCtxLike;
-          return self.serverStep(ctx, a.name, a.run);
+          return self.serverStep(ctx, a.name, a.run, a.seq);
         },
       }),
       /** Path A: the batch's writes (CAS on `docHash`), the checkpoint, the next step. */
       commit: internalMutationGeneric({
-        args: { name: v.string(), run: v.number(), items: v.array(vItem), cursor: v.string(), isDone: v.boolean(), processed: v.number() },
+        args: { name: v.string(), run: v.number(), seq: v.number(), items: v.array(vItem), cursor: v.string(), isDone: v.boolean(), processed: v.number() },
         handler: (c0: unknown, a) => {
           const ctx = c0 as Ctx;
           return self.commitBatch(ctx, a, "encrypt", true);
@@ -564,9 +565,9 @@ export class E2eeMigrations {
   }
 
   /** Path A's step (see the module comment). Any error fails the job (resumable: `ember e2ee resume`). */
-  private async serverStep(ctx: ActionCtxLike, name: string, run: number): Promise<void> {
+  private async serverStep(ctx: ActionCtxLike, name: string, run: number, seq: number): Promise<void> {
     const st = (await ctx.runQuery(this.component.migrations.status, { name })) as E2eeMigrationStatus | null;
-    if (!st || st.state !== "running" || st.run !== run) return;
+    if (!st || st.state !== "running" || st.run !== run || st.batches !== seq) return;
     try {
       const t = this.table(st.table);
       const wkm = this.publicWkm(st.table);
@@ -603,7 +604,7 @@ export class E2eeMigrations {
         const envelope = await seal(docCtx, fields, files);
         items.push({ id: d.id, hash: d.hash, envelope });
       }
-      await ctx.runMutation(this.ref("commit"), { name, run, items, cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length });
+      await ctx.runMutation(this.ref("commit"), { name, run, seq, items, cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length });
     } catch (e) {
       const code = (e as { code?: unknown }).code;
       await ctx.runMutation(this.component.migrations.checkpoint, { name, run, processed: 0, changed: 0, conflicts: 0, error: typeof code === "string" ? code : "StepFailed" });
@@ -611,9 +612,10 @@ export class E2eeMigrations {
   }
 
   /** A batch's writes, checkpoint and (path A) next step: the cursor stays when a write lost its CAS. */
-  private commitBatch(ctx: Ctx, a: { name: string; run: number; items: readonly unknown[]; cursor: string; isDone: boolean; processed: number }, direction: E2eeMigrationDirection, server: boolean) {
+  private commitBatch(ctx: Ctx, a: { name: string; run: number; seq?: number; items: readonly unknown[]; cursor: string; isDone: boolean; processed: number }, direction: E2eeMigrationDirection, server: boolean) {
     const st = ctx.runQuery(this.component.migrations.status, { name: a.name }) as E2eeMigrationStatus | null;
-    if (!st || st.state !== "running" || st.run !== a.run || st.direction !== direction) return { ok: false, state: st?.state ?? "missing", results: [] as MigrationItemResult[] };
+    // A step of another run, or not the batch the job is at (a duplicate step): nothing is written.
+    if (!st || st.state !== "running" || st.run !== a.run || st.direction !== direction || (a.seq !== undefined && st.batches !== a.seq)) return { ok: false, state: st?.state ?? "missing", results: [] as MigrationItemResult[] };
     const results = (a.items as readonly MigrationItem[]).map((item) => {
       try {
         return ctx.runMutation(this.ref("applyOne"), { table: st.table, direction, item }) as MigrationItemResult;
@@ -634,7 +636,7 @@ export class E2eeMigrations {
       conflicts: results.length - changed - results.filter((r) => r === "gone").length,
       ...(a.isDone && !retry ? { done: true } : {}),
     }) as { ok: boolean; state: string };
-    if (server && cp.ok && cp.state === "running") this.enqueue(ctx, a.name, a.run);
+    if (server && cp.ok && cp.state === "running") this.enqueue(ctx, a.name, a.run, st.batches + 1);
     return { ok: cp.ok, state: cp.state, results };
   }
 

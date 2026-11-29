@@ -89,7 +89,7 @@ describe("encrypt, server side (zero-access, path A)", () => {
     const victim = page.page[0]!;
     await patch(w, victim.id, { body: "edited between read and commit" });
     const fake = { id: victim.id, hash: victim.hash, envelope: (await all(w)).find((n) => n._e2ee)!._e2ee };
-    const r = (await w.as("ana").mutation(w.api.mig("commit"), { name: "notes:encrypt", run: s.run, items: [fake], cursor: page.continueCursor, isDone: false, processed: page.page.length } as never, ORG as never)) as { results: string[] };
+    const r = (await w.as("ana").mutation(w.api.mig("commit"), { name: "notes:encrypt", run: s.run, seq: s.batches, items: [fake], cursor: page.continueCursor, isDone: false, processed: page.page.length } as never, ORG as never)) as { results: string[] };
     expect(r.results).toEqual(["conflict"]);
     // Not overwritten (the edit is there, still in clear), and the cursor stayed: the batch is read again.
     expect(await get(w, victim.id)).toMatchObject({ body: "edited between read and commit" });

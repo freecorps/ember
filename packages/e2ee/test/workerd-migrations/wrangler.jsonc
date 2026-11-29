@@ -1,0 +1,11 @@
+// Test-only Worker for the e2ee data migrations (vitest.migrations.config.ts). Never deployed.
+{
+  "name": "ember-e2ee-migrations-it",
+  "main": "worker.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": { "bindings": [{ "name": "SHARD", "class_name": "Shard" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard"] }],
+  "r2_buckets": [{ "binding": "EMBER_FILES", "bucket_name": "ember-e2ee-migrations-files" }],
+  "vars": { "EMBER_STORAGE_SECRET": "test-storage-secret-test-storage-secret" }
+}

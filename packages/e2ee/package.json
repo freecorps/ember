@@ -147,7 +147,7 @@
     "access": "public"
   },
   "scripts": {
-    "test": "vitest run && vitest run -c vitest.workerd.config.ts && vitest run -c vitest.app.config.ts"
+    "test": "vitest run && vitest run -c vitest.workerd.config.ts && vitest run -c vitest.app.config.ts && vitest run -c vitest.migrations.config.ts"
   },
   "dependencies": {
     "@freecorps/ember-server": "workspace:*",
