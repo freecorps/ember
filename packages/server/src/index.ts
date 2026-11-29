@@ -2,6 +2,27 @@ export * from "./driver.ts";
 export * from "./errors.ts";
 export * from "./types.ts";
 export * from "./schema.ts";
+export {
+  BLIND_INDEX_PREFIX,
+  blindIndexField,
+  E2EE_FIELD,
+  e2eeFunctionProblem,
+  readsEncrypted,
+  storedDocument,
+  type BlindIndexNormalization,
+  type E2eeManifest,
+  type E2eeScope,
+  type E2eeTableConfig,
+} from "./e2ee.ts";
+export {
+  E2EE_LIMITS,
+  E2EE_WKMS,
+  e2eeEnvelopeValidator,
+  isE2eeEnvelope,
+  type E2eeEnvelope,
+  type E2eeWkm,
+  type PlainOrEncrypted,
+} from "./e2ee-envelope.ts";
 export * from "./indexKinds.ts";
 export { searchIndexKind, tokenize, SEARCH_MAX_RESULTS, type SearchIndexConfig, type SearchTokenizer, type SearchIndexTypeInfo, type SearchFilter, type SearchFilterFinal, type SearchFilterBuilder } from "./search.ts";
 export * from "./external.ts";
@@ -33,7 +54,7 @@ export { sqlId, compileSql, tokenize as tokenizeSql, type SqlReader, type SqlTag
 export { checkReadOnlySql, planTree, ALLOWED_PRAGMA_FUNCTIONS, SQL_ROWS_DEFAULT, SQL_ROWS_MAX, SQL_TEXT_MAX, SQL_PARAMS_MAX, type ReadOnlySqlCheck, type SqlPlanNode } from "./sql-readonly.ts";
 export { evalExpr, filterBuilder } from "./filter.ts";
 export { compileSchema, createTableDdl, indexFields, docKey, indexKey, isSparseIndex, dbIndexesOf, CREATION_INDEX, SYSTEM_DDL } from "./ddl.ts";
-export { layoutOf, keyColumn, encodeFields, decodeRow, fieldOf, MAX_USER_COLUMNS, type Layout } from "./layout.ts";
+export { layoutOf, tableLayout, keyColumn, encodeFields, decodeRow, fieldOf, MAX_USER_COLUMNS, type Layout } from "./layout.ts";
 export {
   introspect,
   planMigration,
@@ -46,7 +67,7 @@ export {
   type MigrationStep,
   type BackfillProgress,
 } from "./migrate.ts";
-export { makeId, parseId, ulid, seededRandom } from "./ids.ts";
+export { makeId, makeIdMicros, idMicros, MAX_ID_AGE_MS, MAX_ID_SKEW_MS, parseId, ulid, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 export { convexTableNumber, isConvexId, isForeignId, makeConvexId, foreignTableOf, parseForeignIds, mergeForeignIds, FOREIGN_IDS_META, type ForeignIds } from "./foreignIds.ts";
 export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "./importer.ts";
 export { defineImport, isImportConfig, type ImportConfig, type ImportDoc } from "./importConfig.ts";

@@ -628,11 +628,22 @@ function functionBody(d: ts.Declaration): ts.Node | undefined {
 
 const MAX_DEPTH = 16;
 
+/**
+ * Names the generated files bind besides the app's named types (index.ts: `apiDts`, `typesDts`, the `.e2ee()` helpers
+ * `E2ee`/`E2eeArgs`): an exported app type with one of them gets a module-qualified name instead, so the generated
+ * file has no conflicting declaration.
+ */
+const GENERATED_NAMES: readonly string[] = [
+  "Doc", "FileId", "Id", "E", "E2ee", "E2eeArgs", "ErrorSpec", "ShardSpec", "FunctionReference", "PaginationResult", "OnShard", "OnClaimShard",
+  "Query", "Mutation", "Action", "InternalQuery", "InternalMutation", "InternalAction", "_Types", "_Doc", "_FileId", "_Id", "_PaginationResult",
+];
+
 class TypePrinter {
   private readonly stack = new Set<ts.Type>();
   /** Named types by declaration (fully qualified name; `gen:<name>` for the ones of _generated/types.d.ts). */
   private readonly named = new Map<string, NamedType>();
-  private readonly usedNames = new Set<string>();
+  /** Starts with the names api.d.ts and types.d.ts declare or import themselves: an app type so named is renamed. */
+  private readonly usedNames = new Set<string>(GENERATED_NAMES);
   /** The named types defined so far, in order: what the printing of the next module depends on. */
   trail = "";
   private readonly checker: ts.TypeChecker;
@@ -766,7 +777,14 @@ class TypePrinter {
     const hit = this.named.get(key);
     if (hit) return hit.name;
     let name = sym.getName();
-    if (this.usedNames.has(name)) name = `${rel.replace(/\.[a-z]+$/, "").replace(/[^A-Za-z0-9]+/g, "_")}_${name}`;
+    if (this.usedNames.has(name)) {
+      // Module-qualified, and free too: the app may export a type already named so (`mail_E2ee` beside `E2ee`).
+      const base = rel.replace(/\.[a-z]+$/, "").replace(/[^A-Za-z0-9]+/g, "_");
+      // An identifier cannot start with a digit (`ember/123.ts` → `_123_E2ee`).
+      const qualified = `${/^[0-9]/.test(base) ? "_" : ""}${base}_${name}`;
+      name = qualified;
+      for (let i = 2; this.usedNames.has(name); i++) name = `${qualified}${i}`;
+    }
     const entry: NamedType = { name, text: "unknown" };
     this.define(key, entry);
     this.stack.add(t);

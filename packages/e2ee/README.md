@@ -4,8 +4,9 @@ End-to-end encryption and zero-access sealing for [Ember](https://github.com/fre
 cryptographic core: AES-256-GCM envelopes bound to their document by a canonical AAD, HPKE key wrapping (classic
 X25519 and post-quantum hybrid **X-Wing** = X25519 + ML-KEM-768), hybrid **Ed25519 + ML-DSA-65** signatures, scrypt
 and blind indexes. Pure JS (`@noble/*`) + WebCrypto: the same code runs in Cloudflare Workers, browsers, Node and
-React Native / Expo Go. The schema integration (`.e2ee()`), the `e2eeComponent`, key custody and the client plugin
-come in later releases (design: [`docs/design/e2ee.md`](../../docs/design/e2ee.md)).
+React Native / Expo Go. The server side of the schema integration (`.e2ee()`, below) is in `@freecorps/ember-server`;
+the `e2eeComponent`, key custody and the client plugin come in later releases (design:
+[`docs/design/e2ee.md`](../../docs/design/e2ee.md)).
 
 ```sh
 npm install @freecorps/ember-e2ee
@@ -15,7 +16,7 @@ npm install @freecorps/ember-e2ee
 
 | Import | What | Cost |
 |---|---|---|
-| `@freecorps/ember-e2ee/envelope` | `E2eeEnvelope` type, `e2eeEnvelopeValidator` (`v.*`), `isE2eeEnvelope`, `PlainOrEncrypted<T>`. **No cryptography.** | ~6 KiB gzip (the `v.*` validator) |
+| `@freecorps/ember-e2ee/envelope` | `E2eeEnvelope` type, `e2eeEnvelopeValidator` (`v.*`), `isE2eeEnvelope`, `PlainOrEncrypted<T>`. **No cryptography.** The same objects as `@freecorps/ember-server/e2ee-envelope` (what the engine checks every stored `_e2ee` with). | ~6 KiB gzip (the `v.*` validator) |
 | `@freecorps/ember-e2ee/seal` | `sealToPublicKey`: zero-access sealing to a scope's public key. Never handles a private key. | ~34 KiB gzip |
 | `@freecorps/ember-e2ee/crypto` | The primitives (below). | ~44 KiB gzip (all of it) |
 | `@freecorps/ember-e2ee` | Everything, plus `sealEnvelope` / `openEnvelope` and the errors. | |
@@ -90,6 +91,32 @@ const _e2ee = await sealToPublicKey({ doc, scope, epoch, wkm: "hpke-x25519-mlkem
 Moving `_e2ee` (or just `wk`) to another document, or changing shard, table, docId, scope, epoch, wkm, files, `iv`,
 `ct` or `kc`, fails authentication. `gid` and `fv` are routing hints and are not authenticated. Limits (`E2EE_LIMITS`): `scope`
 256, `gid` 128, `fv` 64, `ct` 2 MiB, 256 `files` of at most 128 each.
+
+## Schema: `.e2ee()` (server side)
+
+A table declares which fields the client encrypts; the server stores the envelope in a dedicated `"_e2ee"` column,
+refuses a document that has `_e2ee` and a covered field in clear, and counts `_e2ee.files` in the R2 refcounts. An
+insert binds the envelope to the real id by generating it first:
+
+```ts
+// ember/schema.ts
+messages: defineTable({ mailboxId: v.id("mailboxes"), subject: v.string(), body: v.string() })
+  .e2ee({ mode: "required", scope: { kind: "mailbox", field: "mailboxId" }, fields: ["subject", "body"] }),
+
+// client: the id first, then the envelope bound to it
+const id = makeIdMicros("messages", Date.now() * 1000, Math.random); // @freecorps/ember-server
+const _e2ee = await sealEnvelope({ doc: { shard, table: "messages", docId: id }, scope: `mailbox:${mailboxId}`, epoch, key, fields: { subject, body } });
+
+// ember/messages.ts
+export const send = mutation({
+  e2ee: { table: "messages", id: "id" },
+  args: { id: v.id("messages"), mailboxId: v.id("mailboxes"), subject: v.string(), body: v.string() },
+  handler: (ctx, { id, ...doc }) => ctx.db.insert("messages", doc, { id }), // doc: { mailboxId, _e2ee }
+});
+```
+
+Open with the table's modes: `expect: { wkm: manifest.tables.messages.e2ee.wkms }` (from the schema, never from the
+envelope). Rules, layout and costs: `docs/design/contracts.md` ("`.e2ee()` e `_e2ee`").
 
 ## Primitives (`/crypto`)
 

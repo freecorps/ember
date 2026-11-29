@@ -35,6 +35,11 @@
       "@freecorps/ember-source": "./src/testing.ts",
       "types": "./dist/testing.d.ts",
       "default": "./dist/testing.js"
+    },
+    "./e2ee-envelope": {
+      "@freecorps/ember-source": "./src/e2ee-envelope.ts",
+      "types": "./dist/e2ee-envelope.d.ts",
+      "default": "./dist/e2ee-envelope.js"
     }
   },
   "files": [

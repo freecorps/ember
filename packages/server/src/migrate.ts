@@ -35,11 +35,13 @@ import {
   type TableStorage,
 } from "./ddl.ts";
 import { STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
+import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
+import { shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
 import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE } from "./replica.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeRow, keyColumn, layoutOf, projectLayout } from "./layout.ts";
+import { decodeRow, keyColumn, tableLayout, type Layout, projectLayout } from "./layout.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import type { IndexSpec, OwnedObject } from "./types.ts";
 
@@ -53,7 +55,21 @@ export type MigrationStep =
   | { op: "createIndex"; table: string; index: string; kind: string; staged: boolean; sql: string[] }
   | { op: "dropIndex"; table: string; index: string; sql: string[] }
   | { op: "keepTable"; table: string; reason: string }
-  | { op: "refuse"; table: string; field?: string; reason: string };
+  | {
+      op: "refuse";
+      table: string;
+      field?: string;
+      reason: string;
+      /**
+       * `.e2ee()` changes refused over encrypted documents (their count in `reason`), named for the deploy guards that
+       * may relax them with an explicit flag (docs/design/e2ee.md §7.1, PR 7): `field` an encrypted field leaves the
+       * encrypted set or the document, or the payload's contract changes (a type no longer accepting the old values,
+       * optional to required, a new required encrypted field), `scope` the scope changes, `wkm` an accepted mode is
+       * dropped, `files` the table's last file field goes (encrypted documents' `_e2ee.files` would no longer be
+       * counted), `blindIndex` a blind index changes its `{ field, normalize }` while documents hold its `_bi_*`.
+       */
+      e2ee?: "field" | "scope" | "wkm" | "files" | "blindIndex";
+    };
 
 export type MigrationPlan = { fromVersion: string | null; toVersion: string; steps: MigrationStep[]; ok: boolean };
 
@@ -298,7 +314,7 @@ function planTable(
   /** A `.replicated()` table in a shard that only holds a copy of it. */
   replicatedCopy = false,
 ): MigrationStep[] {
-  const layout = layoutOf(table, t.document);
+  const layout = tableLayout(table, t);
   const refuse: MigrationStep[] = [];
   const columnSteps: MigrationStep[] = [];
   const notes: MigrationStep[] = [];
@@ -316,9 +332,82 @@ function planTable(
 
   if (prev && prev.idPrefix !== t.idPrefix) typeChange("_id", `id prefix changes ${prev.idPrefix} -> ${t.idPrefix}`);
 
-  // Fields in the new schema.
-  for (const [field, f] of Object.entries(t.document.fields)) {
-    const pf = prev?.document.fields[field];
+  // `.e2ee()` (invariant §2.2.1 at rest): a field that becomes encrypted must not sit in clear in a document that is
+  // already encrypted (an "optional" table allowed it while the field was in clear). Moving such data is a data
+  // migration (`ember e2ee migrate`, PR 7), never a deploy.
+  if (prev?.e2ee && t.e2ee && have.hasData && have.columns.has("_e2ee")) {
+    const was = new Set(prev.e2ee.fields);
+    for (const field of t.e2ee.fields) {
+      if (was.has(field) || !Object.hasOwn(prev.document.fields, field)) continue;
+      const inClear = `(${have.columns.has(field) ? `${q(field)} IS NOT NULL OR ` : ""}json_type("_json", ${lit(`$."${field}"`)}) IS NOT NULL)`;
+      const where = `"_e2ee" IS NOT NULL AND ${inClear}`;
+      if (!rows(driver, `SELECT 1 AS x FROM ${q(table)} WHERE ${where} LIMIT 1`).length) continue;
+      const n = Number(rows(driver, `SELECT count(*) AS n FROM ${q(table)} WHERE ${where}`)[0]!.n);
+      refuse.push({ op: "refuse", table, field, reason: `field ${field} becomes encrypted but ${n} encrypted document(s) hold it in clear beside _e2ee (re-seal them with it first: a data migration)` });
+    }
+
+    // What encrypted documents already hold (their payload, scope, mode and `files`) is out of the server's reach: a
+    // change that would leave them unreadable, unwritable or with leaked refcounts is refused while any exists.
+    const count = (where: string): number =>
+      rows(driver, `SELECT 1 AS x FROM ${q(table)} WHERE ${where} LIMIT 1`).length ? Number(rows(driver, `SELECT count(*) AS n FROM ${q(table)} WHERE ${where}`)[0]!.n) : 0;
+    const SEALED = `"_e2ee" IS NOT NULL`;
+    let sealed: number | undefined;
+    const nSealed = () => (sealed ??= count(SEALED));
+    const data = "re-seal or decrypt them first: a data migration";
+    const now = new Set(t.e2ee.fields);
+    for (const field of prev.e2ee.fields) {
+      if (now.has(field) || !nSealed()) continue;
+      // Removed: the payload still holds it. In clear now: a later patch writes it beside a `ct` with the old value
+      // ("required": it even gets a column while every document holds it sealed).
+      const what = Object.hasOwn(t.document.fields, field) ? `field ${field} leaves .e2ee() (it would be in clear)` : `encrypted field ${field} is removed from the schema`;
+      refuse.push({ op: "refuse", table, field, e2ee: "field", reason: `${what} but ${nSealed()} encrypted document(s) hold it sealed in _e2ee (${data})` });
+    }
+    if (!same(prev.e2ee.scope, t.e2ee.scope) && nSealed()) {
+      refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "scope", reason: `.e2ee({ scope }) changes but ${nSealed()} encrypted document(s) are sealed under the old scope (they could no longer be written; ${data})` });
+    }
+    for (const wkm of prev.e2ee.wkms) {
+      if (t.e2ee.wkms.includes(wkm)) continue;
+      const n = count(`${SEALED} AND json_extract("_e2ee", '$.wkm') = ${lit(wkm)}`);
+      if (n) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "wkm", reason: `.e2ee({ wkms }) drops ${wkm} but ${n} encrypted document(s) are sealed with it (they could no longer be written nor opened; ${data})` });
+    }
+    if (shapeHasFiles(prev.document) && !shapeHasFiles(t.document)) {
+      const n = count(`${SEALED} AND json_array_length("_e2ee", '$.files') > 0`);
+      if (n) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "files", reason: `the table's last file field goes but ${n} encrypted document(s) reference files in _e2ee.files (their refcounts would never be released; ${data})` });
+    }
+    // The payload's contract (docs/design/e2ee.md §7.1): the stored document has no encrypted field ("required") or
+    // only optional ones ("optional"), so the field rules below never see it. An encrypted field still encrypted must
+    // keep accepting every value the old envelopes hold: same shape or widened (`shapeAccepts`), optional or made
+    // optional. A field that becomes a required encrypted one (new, or from clear) is missing from every old payload.
+    // Adding an optional encrypted field, or relaxing one to optional, opens the old envelopes fine and is accepted.
+    for (const field of t.e2ee.fields) {
+      const f = t.document.fields[field]!;
+      const pf = was.has(field) ? prev.document.fields[field] : undefined;
+      let what: string | undefined;
+      if (!pf) {
+        if (!f.optional) what = `field ${field} becomes a required encrypted field but the old payloads do not hold it`;
+      } else if (!same(pf, f)) {
+        if (pf.optional && !f.optional) what = `encrypted field ${field} becomes required but old payloads may not hold it`;
+        else if (!shapeAccepts(pf.shape, f.shape)) what = `encrypted field ${field} changes type (old payloads would open outside the schema)`;
+      }
+      if (what && nSealed()) refuse.push({ op: "refuse", table, field, e2ee: "field", reason: `${what}; ${nSealed()} encrypted document(s) are sealed with the old payload (${data})` });
+    }
+    // A blind index computed by the clients the old way (another field, another normalization) would match wrongly.
+    for (const [name, pb] of Object.entries(prev.e2ee.blindIndexes ?? {})) {
+      const b = t.e2ee.blindIndexes?.[name];
+      if (!b || (b.field === pb.field && b.normalize === pb.normalize)) continue;
+      const column = blindIndexField(name);
+      const n = have.columns.has(column) ? count(`${q(column)} IS NOT NULL`) : 0;
+      if (n) refuse.push({ op: "refuse", table, field: column, e2ee: "blindIndex", reason: `blind index ${name} changes ({ field, normalize }) but ${n} document(s) hold a ${column} computed the old way (recompute or clear them first: a data migration)` });
+    }
+  }
+
+  // Fields in the new schema, as stored: `.e2ee()` tables (e2ee.ts) store `_e2ee`, `_bi_*`, and no encrypted field in
+  // "required" mode, so enabling, tightening or dropping `.e2ee()` is planned like any field change (a new required
+  // `_e2ee` with documents in clear is refused with their count; `_e2ee` removed with encrypted documents too).
+  const doc = storedDocument(t.document, t.e2ee);
+  const prevDoc = prev && storedDocument(prev.document, prev.e2ee);
+  for (const [field, f] of Object.entries(doc.fields)) {
+    const pf = prevDoc && Object.hasOwn(prevDoc.fields, field) ? prevDoc.fields[field] : undefined;
     const col = layout.column(field);
     const actual = have.columns.get(field);
     if (!pf && prev) {
@@ -366,9 +455,9 @@ function planTable(
 
   // Fields that were removed.
   const removed = new Set<string>();
-  for (const field of Object.keys(prev?.document.fields ?? {})) if (!(field in t.document.fields)) removed.add(field);
+  for (const field of Object.keys(prevDoc?.fields ?? {})) if (!Object.hasOwn(doc.fields, field)) removed.add(field);
   for (const [c] of have.columns) {
-    if (c.startsWith("_") || c in t.document.fields) continue;
+    if (c.startsWith("_") || Object.hasOwn(doc.fields, c)) continue;
     removed.add(c);
   }
   for (const field of removed) {
@@ -432,7 +521,12 @@ function planTable(
     const kindOf = index.kind === "db" ? undefined : kinds.get(index.kind);
     const ident = (x: IndexSpec | undefined) => (x && kindOf?.identity ? kindOf.identity(x) : x);
     const specSame = index.name === "by_creation_time" || (prev !== undefined && same(ident(prevSpecs.get(index.name)), ident(index)));
-    if (objectsSame && keyOk && specSame) continue;
+    // `.e2ee()`: an index that starts or stops reading an encrypted field covers other documents (in clear only, or
+    // all): an aggregate is recounted, an external index re-sent (its backfill deletes what encrypted documents left
+    // remotely), though neither its spec nor its objects change.
+    const prevSpec = prevSpecs.get(index.name);
+    const coverageSame = index.kind === "db" || !prevSpec || readsEncrypted(prev?.e2ee, prevSpec) === readsEncrypted(t.e2ee, index);
+    if (objectsSame && keyOk && specSame && coverageSame) continue;
     const drop = dropIndexSql(index.name);
     if (drop.length) dropSteps.push({ op: "dropIndex", table, index: index.name, sql: drop });
     const kind = index.kind === "db" ? undefined : kinds.get(index.kind);
@@ -469,10 +563,11 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
       if (step.op === "createIndex" && step.staged) {
         const until = Number(rows(driver, `SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(step.table)}`)[0]!.m);
         driver.exec(
-          `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, 0, ?)`,
+          `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, ?, ?)`,
           step.table,
           step.index,
           step.kind,
+          BACKFILL_START,
           until,
         );
       }
@@ -521,6 +616,13 @@ export type BackfillProgress = {
 const aggregateFields = (spec: AggregateSpec): string[] => [...spec.fields, ...spec.config.sum, ...spec.config.min, ...spec.config.max];
 
 /**
+ * The cursor a staged backfill starts at: the window is `(cursor, until]`, and a compact row can sit at `_rowid` 0 (an
+ * `insert(table, doc, { id })` with a zero-timestamp id, which an engine with a large `maxIdAgeMs` accepts), so the
+ * window starts below it. Classic rowids start at 1 and µs rowids are never negative.
+ */
+export const BACKFILL_START = -1;
+
+/**
  * Backfills up to `limit` rows of the first staged index, in one transaction: the index's work for the batch and
  * the cursor move commit together, so a step that fails (or a crash) leaves the cursor where it was and the next
  * step redoes the whole batch.
@@ -547,7 +649,9 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
       // One read of the batch's rows (the index's own fields only, not whole documents): its size and last rowid are
       // the step's boundary.
       const fields = isDb ? indexFields(t, index)! : aggregateFields(spec as AggregateSpec);
-      const { layout, select } = projectLayout(layoutOf(table, t.document), fields);
+      // An aggregate reading an encrypted field also reads `_e2ee` (to leave encrypted documents out, below).
+      const clearOnly = !isDb && readsEncrypted(t.e2ee, spec!);
+      const { layout, select } = projectLayout(tableLayout(table, t), clearOnly ? [...fields, "_e2ee"] : fields);
       const batch = rows(
         driver,
         `SELECT "_rowid", ${select} FROM ${q(table)} WHERE "_rowid" > ? AND "_rowid" <= ? ORDER BY "_rowid" LIMIT ?`,
@@ -568,7 +672,10 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
       } else if (processed > 0) {
         // Live writes skip rows in (cursor, until]; the batch's documents are added here once, one write per group.
         const agg = new AggregateMaintainer((sql, ...p) => driver.exec(sql, ...p).rows, table, t.document);
-        agg.addAll(spec as AggregateSpec, batch.map((row) => decodeRow(layout, row)));
+        let docs = batch.map((row) => decodeRow(layout, row));
+        // `.e2ee()`: an aggregate reading an encrypted field counts documents in clear only.
+        if (clearOnly) docs = docs.filter((d) => !isEncryptedDoc(d));
+        agg.addAll(spec as AggregateSpec, docs);
       }
     } else {
       // A kind's own backfill statement reads the window itself: only its boundary here.
@@ -582,7 +689,7 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
       processed = Number(boundary.n);
       end = boundary.m === null ? until : Number(boundary.m);
       if (processed > 0 && spec) {
-        const sql = kinds.get(spec.kind)?.backfill?.(layoutOf(table, t.document), spec);
+        const sql = kinds.get(spec.kind)?.backfill?.(tableLayout(table, t), spec);
         if (sql) driver.exec(sql, cursor, end);
       }
     }
@@ -661,7 +768,7 @@ export function compactTables(driver: SqlDriver, m: SchemaManifest, kinds: Reado
 }
 
 function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: IntrospectedTable, kinds: ReadonlyMap<string, IndexKind>, hasData: boolean): string | undefined {
-  const layout = layoutOf(table, t.document);
+  const layout = tableLayout(table, t);
   const tmp = `${table}__compacting`;
   driver.exec(`DROP TABLE IF EXISTS ${q(tmp)}`);
   // Converted tables are compact format 2: the conversion is the format-2 path as it was (the key column is copied).
@@ -707,7 +814,7 @@ export function toClassic(driver: SqlDriver, table: string, t: TableManifest, ki
     pinClassic(driver, [table]);
     const have = introspect(driver).tables.get(table);
     if (!have || !have.storage.compact) return false;
-    const layout = layoutOf(table, t.document);
+    const layout = tableLayout(table, t);
     const tmp = `${table}__declassing`;
     driver.exec(`DROP TABLE IF EXISTS ${q(tmp)}`);
     driver.exec(createTableSql(tmp, layout, t, false));
@@ -760,7 +867,7 @@ function copyComputingCreationKey(driver: SqlDriver, table: string, tmp: string,
 }
 
 /** Makes `_creationTime` unique at µs resolution, in key order: a document sharing its µs moves to the next free one. */
-function spreadCreationTimes(driver: SqlDriver, table: string, t: TableManifest, layout: ReturnType<typeof layoutOf>): void {
+function spreadCreationTimes(driver: SqlDriver, table: string, t: TableManifest, layout: Layout): void {
   const indexes = dbIndexesOf(t).map((i) => ({ column: keyColumn(i.name), fields: indexFields(t, i.name)!, sparse: i.sparse === true }));
   let prev = -SAFE;
   // Only the creation times in key order; a whole document is read only when it has to move.

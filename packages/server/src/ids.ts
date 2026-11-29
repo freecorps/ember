@@ -25,6 +25,37 @@ export function ulid(time: number, random: () => number): string {
 
 export const makeId = (prefix: string, time: number, random: () => number): string => `${prefix}_${ulid(time, random)}`;
 
+/**
+ * How far ahead of the shard's clock an id passed to `ctx.db.insert(table, doc, { id })` may be (clock skew): its
+ * timestamp becomes the document's `_creationTime`, and in compact storage its `_rowid`, which later inserts of the
+ * table never go below.
+ */
+export const MAX_ID_SKEW_MS = 60_000;
+
+/**
+ * How far behind the shard's clock an id passed to `insert(table, doc, { id })` may be, by default (the engine's and
+ * `runLocalMutation`'s `maxIdAgeMs`). With `{ id }` the caller picks the document's `_creationTime` (the id's
+ * timestamp) inside [now - maxIdAgeMs, now + MAX_ID_SKEW_MS]: a past id is what an offline queue replays (the client
+ * generated it, and the envelope bound it, when the user wrote), so the floor is generous: 30 days covers a device
+ * offline for weeks, while a forged id cannot date a document to 1970 (`_creationTime: 0`) or years back to sort
+ * before everything else in `by_creation_time` and in every index tiebreak.
+ */
+export const MAX_ID_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** A `maxIdAgeMs` option (engine, `runLocalMutation`): a finite number of ms >= 0. */
+export const isMaxIdAge = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0;
+
+/**
+ * The window check of an `insert(table, doc, { id })` id (`micros`: its timestamp in µs, `idMicros`; `now` and the
+ * bounds in ms). Returns why it is refused, or undefined.
+ */
+export function suppliedIdOutOfWindow(micros: number, now: number, maxAgeMs: number = MAX_ID_AGE_MS): string | undefined {
+  const ms = micros / 1000;
+  if (ms > now + MAX_ID_SKEW_MS) return `is from more than ${MAX_ID_SKEW_MS / 1000}s in the future`;
+  if (ms < now - maxAgeMs) return `is older than ${Math.round(maxAgeMs / 1000)}s (maxIdAgeMs)`;
+  return undefined;
+}
+
 /** Splits an id into prefix and ULID; undefined if malformed. */
 export function parseId(id: unknown): { prefix: string; ulid: string } | undefined {
   if (typeof id !== "string") return undefined;

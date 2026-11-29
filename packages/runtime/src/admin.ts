@@ -2,7 +2,7 @@
 // Pages by `_rowid` (every Ember table has it); schema tables are decoded to documents, internal tables (`_jobs`,
 // `_files`, ...) come back as raw rows. Index key BLOB columns are never returned.
 
-import { decodeRow, layoutOf } from "@freecorps/ember-server";
+import { decodeRow, tableLayout } from "@freecorps/ember-server";
 import type { SchemaManifest, SqlDriver, SqlValue } from "./engine-types.ts";
 
 export const BROWSE_MAX_LIMIT = 200;
@@ -56,10 +56,14 @@ export function browse(driver: SqlDriver, manifest: SchemaManifest, table: strin
   // `_rowid` on schema tables; SQLite's implicit rowid on the internal ones.
   const key = t ? "_rowid" : "rowid";
   const filter = table === "_jobs" && opts.jobs ? ` AND state ${opts.jobs === "open" ? "NOT IN ('success', 'canceled')" : "IN ('success', 'failed', 'canceled')"}` : "";
-  const res = driver.exec(`SELECT ${key} AS __cursor, * FROM ${q(table)} WHERE ${key} > ?${filter} ORDER BY ${key} LIMIT ?`, after, n + 1);
+  // The first page has no lower bound: a compact row can sit at `_rowid` 0 (an `insert(t, doc, { id })` id at µs 0).
+  const first = cursor === null || cursor === "";
+  const res = first
+    ? driver.exec(`SELECT ${key} AS __cursor, * FROM ${q(table)} WHERE 1${filter} ORDER BY ${key} LIMIT ?`, n + 1)
+    : driver.exec(`SELECT ${key} AS __cursor, * FROM ${q(table)} WHERE ${key} > ?${filter} ORDER BY ${key} LIMIT ?`, after, n + 1);
   const page = res.rows.slice(0, n);
   const done = res.rows.length <= n;
-  const layout = t ? layoutOf(table, t.document) : null;
+  const layout = t ? tableLayout(table, t) : null;
   const rows = page.map((r) => {
     const { __cursor: _c, ...row } = r;
     if (layout) return decodeRow(layout, row as Record<string, SqlValue>);

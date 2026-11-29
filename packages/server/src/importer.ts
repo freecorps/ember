@@ -12,11 +12,12 @@ import { indexFields, indexKey, ownedObjects, dbIndexesOf } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
 import { isExternalKind, outboxEnqueue } from "./external.ts";
 import { collectFiles, FILES_DDL, FILES_TABLE, fileKey, shapeHasFiles } from "./files.ts";
+import { checkE2eeDoc, e2eePlan, storedDocument, type E2eeManifest, type E2eeWritePlan } from "./e2ee.ts";
 import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { parseId } from "./ids.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeRow, encodeFields, keyColumn, layoutOf, type Layout } from "./layout.ts";
-import { classicTables, toClassic } from "./migrate.ts";
+import { decodeRow, encodeFields, keyColumn, tableLayout, type Layout } from "./layout.ts";
+import { BACKFILL_START, classicTables, toClassic } from "./migrate.ts";
 import type { SchemaManifest } from "./schema.ts";
 import { sha256 } from "./sha256.ts";
 import type { Doc } from "./types.ts";
@@ -99,6 +100,8 @@ export function checkImportDoc(
   shape: ObjectShape,
   raw: unknown,
   o: { tableOfId: (id: string) => string | undefined; documentSize: number },
+  /** The table's `.e2ee()` (`shape` is then its plaintext document): `_e2ee` and `_bi_*` are imported, with the engine's checks. */
+  e2ee?: E2eeManifest,
 ): Doc | string {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "expected a document object";
   const { _id: id, _creationTime: ct, ...rest } = raw as Record<string, unknown>;
@@ -110,15 +113,35 @@ export function checkImportDoc(
       : `_id ${id} is not an Ember id nor a foreign id of an imported table (missing from the table-number map?)`;
   }
   if (typeof ct !== "number" || !Number.isFinite(ct) || ct < 0) return "_creationTime must be a finite number of ms";
-  for (const k of Object.keys(rest)) if (k.startsWith("_")) return `system field ${k} cannot be imported`;
-  const r = validate(shape, rest, { tableOfId: o.tableOfId });
-  if (!r.ok) return `${r.path}: ${r.message}`;
+  let fields = shape.fields;
+  if (e2ee) {
+    // The engine's own checks (e2ee.ts): an imported document mixes no field in clear with `_e2ee` either.
+    const bad = checkE2eeDoc(importPlan(table, shape, e2ee), rest, { tableOfId: o.tableOfId });
+    if (bad) return `${bad.path}: ${bad.message}`;
+    fields = storedDocument(shape, e2ee).fields;
+  } else {
+    for (const k of Object.keys(rest)) if (k.startsWith("_")) return `system field ${k} cannot be imported`;
+    const r = validate(shape, rest, { tableOfId: o.tableOfId });
+    if (!r.ok) return `${r.path}: ${r.message}`;
+  }
   const size = valueSize(rest);
   if (size > o.documentSize) return `document is ${size} bytes (limit ${o.documentSize})`;
   const doc: Record<string, unknown> = { _id: id, _creationTime: ct };
-  for (const f of Object.keys(shape.fields)) if (rest[f] !== undefined) doc[f] = rest[f];
+  for (const f of Object.keys(fields)) if (rest[f] !== undefined) doc[f] = rest[f];
   return doc as Doc;
 }
+
+/** One plan per (manifest, shape, table): a plan captures all three (its messages name the table). */
+const importPlans = new WeakMap<E2eeManifest, WeakMap<ObjectShape, Map<string, E2eeWritePlan>>>();
+const importPlan = (table: string, shape: ObjectShape, e: E2eeManifest): E2eeWritePlan => {
+  let byShape = importPlans.get(e);
+  if (!byShape) importPlans.set(e, (byShape = new WeakMap()));
+  let byTable = byShape.get(shape);
+  if (!byTable) byShape.set(shape, (byTable = new Map()));
+  let p = byTable.get(table);
+  if (!p) byTable.set(table, (p = e2eePlan(table, shape, e, shapeHasFiles(shape))));
+  return p;
+};
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
@@ -179,12 +202,12 @@ export class Importer {
     this.d.ensureMigrated();
     const t = this.appTable(table);
     if (!classicTables(this.d.driver).has(table)) throw new EmberError("ImportNotBegun", `Table ${table} was not prepared for import (call import begin first)`);
-    const layout = layoutOf(table, t.document);
+    const layout = tableLayout(table, t);
     const keys = dbIndexesOf(t).map((i) => ({ column: keyColumn(i.name), fields: indexFields(t, i.name)!, sparse: i.sparse === true }));
     const invalid: ImportInvalid[] = [];
     const good: Doc[] = [];
     docs.forEach((raw, index) => {
-      const r = checkImportDoc(table, layout.document, raw, this.d);
+      const r = checkImportDoc(table, t.document, raw, this.d, t.e2ee);
       if (typeof r === "string") {
         const id = raw && typeof raw === "object" && typeof (raw as { _id?: unknown })._id === "string" ? ((raw as { _id: string })._id) : null;
         invalid.push({ index, id, message: r });
@@ -273,7 +296,7 @@ export class Importer {
         const t = this.d.manifest.tables[table];
         if (!t) continue;
         if (shapeHasFiles(t.document)) files = true;
-        const layout = layoutOf(table, t.document);
+        const layout = tableLayout(table, t);
         const until = Number(this.rows(`SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(table)}`)[0]!.m);
         const aggs = new Set(aggregatesOf(t).map((a) => a.name));
         for (const { index, objects } of ownedObjects(table, t, this.d.kinds, layout, false)) {
@@ -283,8 +306,8 @@ export class Importer {
           for (const o of [...objects].reverse()) this.d.driver.exec(`DROP ${o.type.toUpperCase()} IF EXISTS ${q(o.name)}`);
           for (const o of objects) this.d.driver.exec(o.sql);
           this.d.driver.exec(
-            `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, 0, ?) ON CONFLICT ("tbl", "name") DO UPDATE SET "kind" = excluded."kind", "cursor" = 0, "until" = excluded."until"`,
-            table, index.name, index.kind, until,
+            `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("tbl", "name") DO UPDATE SET "kind" = excluded."kind", "cursor" = excluded."cursor", "until" = excluded."until"`,
+            table, index.name, index.kind, BACKFILL_START, until,
           );
           staged.push({ table, index: index.name });
         }
@@ -309,7 +332,7 @@ export class Importer {
       return { count: h.count, sum: h.sum, next: rs.length === n ? Number(rs[rs.length - 1]!.r) : null };
     }
     const t = this.appTable(table);
-    const layout = layoutOf(table, t.document);
+    const layout = tableLayout(table, t);
     const rs = this.rows(`SELECT * FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT ?`, after, n);
     for (const r of rs) h.add(decodeRow(layout, r));
     return { count: h.count, sum: h.sum, next: rs.length === n ? Number(rs[rs.length - 1]!._rowid) : null };
@@ -342,7 +365,7 @@ export class Importer {
       return { docs, next: rs.length === n ? Number(rs[rs.length - 1]!.r) : null };
     }
     const t = this.appTable(table);
-    const layout = layoutOf(table, t.document);
+    const layout = tableLayout(table, t);
     const rs = this.rows(`SELECT * FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT ?`, after, n);
     return { docs: rs.map((r) => decodeRow(layout, r)), next: rs.length === n ? Number(rs[rs.length - 1]!._rowid) : null };
   }
@@ -405,11 +428,11 @@ export class Importer {
       if (!shapeHasFiles(t.document)) continue;
       const exists = this.rows(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`, table).length > 0;
       if (!exists) continue;
-      const layout = layoutOf(table, t.document);
+      const layout = tableLayout(table, t);
       let after = -Number.MAX_SAFE_INTEGER;
       for (;;) {
         const rs = this.rows(`SELECT * FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT 1000`, after);
-        for (const r of rs) for (const id of collectFiles(t.document, decodeRow(layout, r))) counts.set(id, (counts.get(id) ?? 0) + 1);
+        for (const r of rs) for (const id of collectFiles(layout.document, decodeRow(layout, r))) counts.set(id, (counts.get(id) ?? 0) + 1);
         if (rs.length < 1000) break;
         after = Number(rs[rs.length - 1]!._rowid);
       }

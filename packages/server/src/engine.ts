@@ -10,7 +10,7 @@ import { STORAGE_FORMAT_CONVERTED, STORAGE_FORMAT_SUPPORTED, storageConverted } 
 import { EmberError, errorInfo, type WireError } from "./errors.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
-import { externalChanged, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
+import { externalChanged, externalClearOnly, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
 import {
   authApi,
   checkShard,
@@ -20,15 +20,17 @@ import {
   type AnyFunctionReference,
   type AnyRegisteredFunction,
   type FunctionType,
+  type InsertOptions,
   type PrivateSqlCtx,
   type RegisteredHttpAction,
   type Visibility,
 } from "./functions.ts";
 import { FOREIGN_IDS_META, foreignTableOf, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
-import { idPrefix, makeId, makeIdMicros, seededRandom } from "./ids.ts";
+import { idPrefix, isMaxIdAge, makeId, makeIdMicros, MAX_ID_AGE_MS, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
+import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, readsEncrypted, type E2eeArgsPlan, type E2eeWritePlan } from "./e2ee.ts";
 import { Importer } from "./importer.ts";
 import type { IndexKind, MatchHelpers } from "./indexKinds.ts";
-import { decodeRow, decodeValues, encodeFields, encodeJsonOnly, fieldOf, keyColumn, layoutOf, type Layout } from "./layout.ts";
+import { decodeRow, decodeValues, encodeFields, encodeJsonOnly, fieldOf, keyColumn, layoutOf, tableLayout, type Layout } from "./layout.ts";
 import { sameKeyFields } from "./matchIndex.ts";
 import {
   applyMigration,
@@ -111,6 +113,12 @@ export interface CreateEngineOptions {
    * false evaluates every row in JS (to compare the two).
    */
   filterPushdown?: boolean;
+  /**
+   * `insert(table, doc, { id })`: how old (ms behind `now`) a caller's id may be, its timestamp being the document's
+   * `_creationTime` (default `MAX_ID_AGE_MS`, 30 days: offline queues replay old ids). Ids more than
+   * `MAX_ID_SKEW_MS` ahead are always refused.
+   */
+  maxIdAgeMs?: number;
 }
 
 /** `usage`: what the call used against the limits it ran with (nested calls included). */
@@ -644,10 +652,14 @@ class EngineImpl implements Engine {
       /** The schema's fields (`Layout.fieldOrder`). */
       fieldSet: ReadonlySet<string>;
       hasFiles: boolean;
+      /** What file refcounts walk: the stored document (`_e2ee.files` of an `.e2ee()` table included). */
+      filesShape: ObjectShape;
       aggregates: AggregateSpec[];
       /** External indexes (Vectorize, AI Search): a write changing `fields` goes to the outbox. */
-      external: Array<{ name: string; fields: string[] }>;
+      external: Array<{ name: string; fields: string[]; clearOnly: boolean }>;
       storage: TableStorage;
+      /** `.e2ee()` (e2ee.ts): the write checks, and which aggregates cover documents in clear only. */
+      e2ee?: E2eeWritePlan & { aggregatesClearOnly: boolean[] };
     }
   >();
   private readonly storageOpts: FileStoreOptions;
@@ -667,6 +679,8 @@ class EngineImpl implements Engine {
   private readonly jobs: ScheduledReader | undefined;
   /** Table numbers of imported foreign ids (`_ember_meta.foreign_ids`), read at migrate and after an import call. */
   private foreign: ForeignIds | undefined;
+  /** `CreateEngineOptions.maxIdAgeMs`. */
+  private readonly maxIdAgeMs: number;
   private readonly foreignOf = (id: string): string | undefined => foreignTableOf(this.foreign, id);
   readonly importer: Importer;
 
@@ -677,6 +691,8 @@ class EngineImpl implements Engine {
     this.driver = o.driver;
     this.textTruncates = o.driver.truncatesTextAtNul === true;
     this.filterPushdown = o.filterPushdown !== false;
+    if (o.maxIdAgeMs !== undefined && !isMaxIdAge(o.maxIdAgeMs)) throw new Error("createEngine: maxIdAgeMs is a finite number of ms >= 0");
+    this.maxIdAgeMs = o.maxIdAgeMs ?? MAX_ID_AGE_MS;
     this.functions = flattenFunctions(o.functions ?? {});
     this.now = o.now ?? Date.now;
     this.random = o.random ?? Math.random;
@@ -688,8 +704,10 @@ class EngineImpl implements Engine {
     this.compact = (o.tableStorage ?? "compact") === "compact";
     this.compactFormat = o.compactFormat;
     for (const [name, t] of Object.entries(this.manifest.tables)) {
-      const layout: Layout = layoutOf(name, t.document);
+      const layout: Layout = tableLayout(name, t);
       const keyIndexes = dbIndexesOf(t).map((i) => ({ name: i.name, fields: indexFields(t, i.name)!, sparse: i.sparse === true }));
+      const aggregates = aggregatesOf(t);
+      const hasFiles = shapeHasFiles(t.document);
       this.tables.set(name, {
         name,
         manifest: t,
@@ -700,13 +718,15 @@ class EngineImpl implements Engine {
         dataColumnsSql: layout.dataColumns.map(q).join(", "),
         rowColumnsSql: ["_rowid", ...layout.dataColumns].map(q).join(", "),
         fieldSet: new Set(layout.fieldOrder),
-        hasFiles: shapeHasFiles(t.document),
-        aggregates: aggregatesOf(t),
+        hasFiles,
+        filesShape: layout.document,
+        aggregates,
         external: t.indexes.flatMap((spec) => {
           const kind = this.kinds.get(spec.kind);
-          return isExternalKind(kind) ? [{ name: spec.name, fields: kind.external.fields(spec) }] : [];
+          return isExternalKind(kind) ? [{ name: spec.name, fields: kind.external.fields(spec), clearOnly: externalClearOnly(t, spec) }] : [];
         }),
         storage: CLASSIC_STORAGE,
+        ...(t.e2ee ? { e2ee: { ...e2eePlan(name, t.document, t.e2ee, hasFiles), aggregatesClearOnly: aggregates.map((a) => readsEncrypted(t.e2ee, a)) } } : {}),
       });
       this.prefixes.set(t.idPrefix, name);
     }
@@ -935,6 +955,23 @@ class EngineImpl implements Engine {
     const scope = this.scopeOf(name);
     const r = validate(shape, args ?? {}, this.scoped(scope).validate);
     if (!r.ok) throw new EmberError("ValidationError", `Invalid arguments for ${name}: ${r.path}: ${r.message}`, { path: r.path, issues: [{ path: r.path, message: r.message }] });
+  }
+
+  /** Per `mutation({ e2ee })`: its table's mode, the arguments it seals and their sealed shape (e2ee.ts). */
+  private readonly e2eeArgPlans = new WeakMap<object, E2eeArgsPlan>();
+  /** The args shape a call of an `e2ee: { table }` mutation is checked against (`e2eeArgsShape`). */
+  private e2eeArgs(name: string, fn: AnyRegisteredFunction, args: unknown): ObjectShape {
+    let p = this.e2eeArgPlans.get(fn);
+    if (!p) {
+      const logical = fn.e2ee!.table;
+      const table = this.scopeOf(name).tables.get(logical);
+      const plan = table === undefined ? undefined : this.tables.get(table)?.e2ee;
+      if (!plan) throw new EmberError("InvalidFunction", `${name}: e2ee.table ${logical} is not a table declared with .e2ee()`);
+      const problem = e2eeFunctionProblem(fn.args, plan.manifest, fn.e2ee!.middlewareArgs, fn.e2ee!.id);
+      if (problem) throw new EmberError("InvalidFunction", `${name}: e2ee: ${problem}`);
+      this.e2eeArgPlans.set(fn, (p = e2eeArgsPlan(fn.args, plan)));
+    }
+    return e2eeArgsShape(name, p, args);
   }
 
   private checkReturns(name: string, shape: Shape | undefined, value: unknown) {
@@ -1188,11 +1225,19 @@ class EngineImpl implements Engine {
       changes.set(id, { table, id, before: prev ? prev.before : before, after });
       // Aggregates move in the same transaction too, except for rows a staged backfill has not reached yet.
       const ta = this.tables.get(table);
+      // `.e2ee()`: an index reading an encrypted field sees an encrypted document as no document (it covers documents
+      // in clear only), so encrypting one removes it and decrypting one adds it back.
+      const e2ee = ta?.e2ee;
       if (ta?.aggregates.length) {
-        for (const spec of ta.aggregates) {
+        for (let i = 0; i < ta.aggregates.length; i++) {
+          const spec = ta.aggregates[i]!;
           const w = this.staged.get(`${table}\u0000${spec.name}`);
           if (w && rowid > w.cursor && rowid <= w.until) continue;
-          maintainer(ta).apply(spec, before, after);
+          if (e2ee?.aggregatesClearOnly[i]) {
+            const b = isEncryptedDoc(before) ? null : before;
+            const a = isEncryptedDoc(after) ? null : after;
+            if (b || a) maintainer(ta).apply(spec, b, a);
+          } else maintainer(ta).apply(spec, before, after);
         }
       }
       // External indexes (Vectorize, AI Search): the outbox row is written in this transaction too; rows in a
@@ -1201,15 +1246,22 @@ class EngineImpl implements Engine {
         for (const x of ta.external) {
           const w = this.staged.get(`${table}\u0000${x.name}`);
           if (w && rowid > w.cursor && rowid <= w.until) continue;
-          if (externalChanged(x.fields, prev ? prev.before : before, after)) outboxEnqueue(tx.exec, table, x.name, id);
+          let b = prev ? prev.before : before;
+          let a = after;
+          if (x.clearOnly) {
+            if (isEncryptedDoc(b)) b = null;
+            if (isEncryptedDoc(a)) a = null;
+          }
+          if (externalChanged(x.fields, b, a)) outboxEnqueue(tx.exec, table, x.name, id);
         }
       }
-      // File refcounts move in the same transaction as the document (PLAN §7).
-      const t = this.tables.get(table);
+      // File refcounts move in the same transaction as the document (PLAN §7); an encrypted document's files are its
+      // `_e2ee.files` (filesShape: the stored document), so they are counted the same way (invariant §2.2.5).
+      const t = ta;
       if (t?.hasFiles) {
         const deltas = new Map<string, number>();
-        if (before) for (const f of collectFiles(t.manifest.document, before)) deltas.set(f, (deltas.get(f) ?? 0) - 1);
-        if (after) for (const f of collectFiles(t.manifest.document, after)) deltas.set(f, (deltas.get(f) ?? 0) + 1);
+        if (before) for (const f of collectFiles(t.filesShape, before)) deltas.set(f, (deltas.get(f) ?? 0) - 1);
+        if (after) for (const f of collectFiles(t.filesShape, after)) deltas.set(f, (deltas.get(f) ?? 0) + 1);
         files().adjust(deltas, now);
       }
       // Triggers see this one write (not the mutation's net change), with their own copies of the documents.
@@ -1224,20 +1276,26 @@ class EngineImpl implements Engine {
     };
     /** A write of `table` (undefined: an id of no table, which the write itself refuses) and the triggers it fires. */
     const fire = <T>(table: string | undefined, op: () => T): T => (hooks && table !== undefined && hooks.has(table) ? hooks.write(op) : op());
-    const checkFields = (value: unknown, current?: Doc): Record<string, unknown> => {
+    /** `e2ee`: the table's `.e2ee()` plan, whose system fields (`_e2ee`, `_bi_*`) a write may set. */
+    const checkFields = (value: unknown, current?: Doc, e2ee?: E2eeWritePlan): Record<string, unknown> => {
       if (typeof value !== "object" || value === null || Array.isArray(value)) throw new EmberError("ValidationError", "Expected a document object");
       const out: Record<string, unknown> = {};
       for (const [k, x] of Object.entries(value)) {
         if (k.startsWith("_")) {
           if (current && (k === "_id" || k === "_creationTime") && (x === undefined || x === current[k])) continue;
-          throw new EmberError("ValidationError", `System field ${k} cannot be written`);
+          if (!e2ee || !isE2eeSystemField(e2ee, k)) throw new EmberError("ValidationError", `System field ${k} cannot be written`);
         }
         out[k] = x;
       }
       return out;
     };
     const checkDoc = (t: ReturnType<EngineImpl["table"]>, fields: Record<string, unknown>) => {
-      if (this.manifest.schemaValidation) {
+      if (t.e2ee) {
+        // `.e2ee()` (e2ee.ts): no covered field beside `_e2ee`, the envelope's structure, then the schema. Always run,
+        // whatever `schemaValidation` says (invariant §2.2.1).
+        const bad = checkE2eeDoc(t.e2ee, fields, this.manifest.schemaValidation ? this.docValidation : null);
+        if (bad) throw new EmberError("ValidationError", bad.message, { path: bad.path });
+      } else if (this.manifest.schemaValidation) {
         const r = validate(t.manifest.document, fields, this.docValidation);
         if (!r.ok) throw new EmberError("ValidationError", `Document for ${t.name} is invalid: ${r.path}: ${r.message}`, { path: r.path });
       }
@@ -1408,7 +1466,17 @@ class EngineImpl implements Engine {
         const x = patch[k];
         if (k.startsWith("_")) {
           if ((k === "_id" || k === "_creationTime") && (x === undefined || x === before[k])) continue;
-          throw new EmberError("ValidationError", `System field ${k} cannot be written`);
+          const e2ee = cur.t.e2ee;
+          if (!e2ee || !isE2eeSystemField(e2ee, k)) throw new EmberError("ValidationError", `System field ${k} cannot be written`);
+          // Decrypting is a `replace` (the whole document in clear, written on purpose), never a patch that drops
+          // `_e2ee` and lets fields in clear in (docs/design/e2ee.md §4.2).
+          if (k === E2EE_FIELD && x === undefined && isEncryptedDoc(before)) {
+            throw new EmberError("ValidationError", `e2ee: a patch cannot remove _e2ee from ${cur.t.name} documents (use replace with the whole document in clear)`, { path: E2EE_FIELD });
+          }
+          keys.push(k);
+          if (x === undefined) delete fields[k];
+          else fields[k] = x;
+          continue;
         }
         // Never "__proto__" here (it starts with "_", refused above): `fields[k] = x` sets an own field.
         keys.push(k);
@@ -1423,63 +1491,118 @@ class EngineImpl implements Engine {
       update(cur.t.name, Number(cur.row._rowid), changed);
       record(cur.t.name, id, before, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
     };
+    /**
+     * `insert(table, doc, { id })`: checks an id the caller generated and returns its `_creationTime` in µs (the id's
+     * timestamp: compact storage keys the row by it, `makeIdMicros`). The caller picks `_creationTime` within a window:
+     * refused are another table's (or a malformed) id, one more than `MAX_ID_SKEW_MS` ahead of the shard's clock (it
+     * would push every later creation time of the table forward), one more than `maxIdAgeMs` behind it, and an id or a
+     * row slot already taken. Never overwrites: a taken id is `DocumentExists` (which tells the caller that id, or that
+     * µs slot of the table, is in use: an existence answer only for an id it already holds).
+     */
+    const ownId = (t: ReturnType<EngineImpl["table"]>, id: unknown, options: InsertOptions): number => {
+      if (typeof options !== "object" || options === null || Object.keys(options).some((k) => k !== "id")) throw new EmberError("ValidationError", "insert(): options are { id }");
+      if (typeof id !== "string" || this.tableOfId(id) !== t.name || idPrefix(id) !== t.manifest.idPrefix) {
+        throw new EmberError("ValidationError", `insert(): ${typeof id === "string" ? JSON.stringify(id) : "id"} is not an id of ${t.name} (<${t.manifest.idPrefix}>_<ULID>)`, { table: t.name });
+      }
+      const micros = idMicros(id);
+      if (micros === undefined) throw new EmberError("ValidationError", `insert(): ${id} does not carry a microsecond timestamp (generate it with makeIdMicros)`, { table: t.name });
+      const window = suppliedIdOutOfWindow(micros, now, this.maxIdAgeMs);
+      if (window) throw new EmberError("ValidationError", `insert(): ${id} ${window}`, { table: t.name });
+      idFree(t, id, micros);
+      return micros;
+    };
+    const idFree = (t: ReturnType<EngineImpl["table"]>, id: string, micros: number): void => {
+      const taken = read(id) !== null || (t.storage.compact && tx.exec(`SELECT 1 AS x FROM ${q(t.name)} WHERE "_rowid" = ?`, micros).length > 0);
+      if (taken) throw new EmberError("DocumentExists", `insert(): ${id} already exists in ${t.name}`, { table: t.name, id });
+    };
+    const replaceRaw = (cur: NonNullable<ReturnType<typeof getRaw>>, id: string, value: unknown): void => {
+      const fields = Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.t.e2ee)).filter(([, x]) => x !== undefined));
+      checkDoc(cur.t, fields);
+      const doc = normalize(cur.t, cur.doc._id, cur.doc._creationTime, fields);
+      const changed = changedValues(cur.row, rowValues(cur.t, doc, { doc: cur.doc, stored: storedOf(cur) }));
+      if (!changed.length) return;
+      update(cur.t.name, Number(cur.row._rowid), changed);
+      record(cur.t.name, id, cur.doc, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
+    };
     const write = {
       ...db,
       // `insert(table, (id) => doc)`: the document is built from its id (fields that need it, such as a job
       // scheduled for the document), so it is written once instead of an insert and a patch. What the callback
       // writes (a job, a row pointing back at the id) and the row go in one savepoint (`atomic`): a callback that
-      // throws, or a document it returns that is refused, leaves none of them, even when the caller catches.
-      insert: (logical: string, value: unknown): string => (typeof value === "function" ? atomic : (op: () => string) => op())(() => fire(this.phys(scope, logical), () => {
+      // throws, or a document it returns that is refused, leaves none of them, even when the caller catches. A table
+      // with file fields too: the row is written before its refcounts, and a `FileNotFound` the caller catches must
+      // leave neither (contracts.md: a missing file writes nothing).
+      insert: (logical: string, value: unknown, options?: InsertOptions): string => {
         const table = this.phys(scope, logical);
-        const t = writable(this.table(table));
-        const build = typeof value === "function" ? (value as (id: string) => unknown) : undefined;
-        const fieldsOf = (x: unknown) => {
-          const f = checkFields(x);
-          checkDoc(t, f);
-          return f;
-        };
-        const given = build ? undefined : fieldsOf(value);
-        let rowid: number;
-        let id: string;
-        let doc: Doc;
-        let values: Array<[string, SqlValue]>;
-        if (t.storage.compact) {
-          // `_rowid` = `_creationTime` in µs, unique and increasing per table; the id carries it (ddl.ts).
-          let top = this.topRowid.get(table);
-          if (top === undefined) top = Number(tx.exec(`SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(table)}`)[0]!.m);
-          rowid = Math.max(Math.floor(now * 1000), Math.round(this.lastCreationTime * 1000) + 1, top + 1);
-          this.topRowid.set(table, rowid);
-          const ct = (this.lastCreationTime = rowid / 1000);
-          id = makeIdMicros(t.manifest.idPrefix, rowid, random);
-          doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
-          values = [["_rowid", rowid], ["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
-          insertRow(t, values, false);
-        } else {
-          const ct = (this.lastCreationTime = Math.max(now, this.lastCreationTime + 0.001));
-          id = makeId(t.manifest.idPrefix, ct, random);
-          doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
-          values = [["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
-          rowid = insertRow(t, values, true)!;
-        }
-        if (values.length > CHUNK) update(table, rowid, values.slice(CHUNK));
-        record(table, id, null, doc, rowid, writtenRow(t, { _rowid: rowid }, values));
-        return id;
-      })),
+        const op = () => fire(table, () => {
+          const t = writable(this.table(table));
+          const build = typeof value === "function" ? (value as (id: string) => unknown) : undefined;
+          const fieldsOf = (x: unknown) => {
+            const f = checkFields(x, undefined, t.e2ee);
+            checkDoc(t, f);
+            return f;
+          };
+          // `{ id }`: an id the caller generated (an `.e2ee()` envelope binds it in its AAD before the insert).
+          const given = options?.id === undefined ? (build ? undefined : fieldsOf(value)) : undefined;
+          let rowid: number;
+          let id: string;
+          let doc: Doc;
+          let values: Array<[string, SqlValue]>;
+          if (options?.id !== undefined) {
+            id = options.id;
+            const micros = ownId(t, id, options);
+            const ct = micros / 1000;
+            doc = normalize(t, id, ct, fieldsOf(build ? build(id) : value));
+            // The callback may have written: still free?
+            if (build) idFree(t, id, micros);
+            if (t.storage.compact) {
+              rowid = micros;
+              // Only a cached top moves: with none, the next generated insert reads max("_rowid"), this row included
+              // (seeding the cache with this slot could hide a later row already stored).
+              const top = this.topRowid.get(table);
+              if (top !== undefined && rowid > top) this.topRowid.set(table, rowid);
+              values = [["_rowid", rowid], ["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
+              insertRow(t, values, false);
+            } else {
+              values = [["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
+              rowid = insertRow(t, values, true)!;
+            }
+          } else if (t.storage.compact) {
+            // `_rowid` = `_creationTime` in µs, unique and increasing per table; the id carries it (ddl.ts).
+            let top = this.topRowid.get(table);
+            if (top === undefined) top = Number(tx.exec(`SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(table)}`)[0]!.m);
+            rowid = Math.max(Math.floor(now * 1000), Math.round(this.lastCreationTime * 1000) + 1, top + 1);
+            this.topRowid.set(table, rowid);
+            const ct = (this.lastCreationTime = rowid / 1000);
+            id = makeIdMicros(t.manifest.idPrefix, rowid, random);
+            doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
+            values = [["_rowid", rowid], ["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
+            insertRow(t, values, false);
+          } else {
+            const ct = (this.lastCreationTime = Math.max(now, this.lastCreationTime + 0.001));
+            id = makeId(t.manifest.idPrefix, ct, random);
+            doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
+            values = [["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
+            rowid = insertRow(t, values, true)!;
+          }
+          if (values.length > CHUNK) update(table, rowid, values.slice(CHUNK));
+          record(table, id, null, doc, rowid, writtenRow(t, { _rowid: rowid }, values));
+          return id;
+        });
+        return typeof value === "function" || this.tables.get(table)?.hasFiles ? atomic(op) : op();
+      },
+      // Tables with file fields: the row and its refcounts in one savepoint (see insert).
       patch: (id: string, value: unknown) => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
         const cur = getRaw(id);
         if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-        patchRaw(cur, id, value);
+        if (cur.t.hasFiles) atomic(() => patchRaw(cur, id, value));
+        else patchRaw(cur, id, value);
       }),
       replace: (id: string, value: unknown) => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
         const cur = getRaw(id);
         if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-        const fields = Object.fromEntries(Object.entries(checkFields(value, cur.doc)).filter(([, x]) => x !== undefined));
-        checkDoc(cur.t, fields);
-        const doc = normalize(cur.t, cur.doc._id, cur.doc._creationTime, fields);
-        const changed = changedValues(cur.row, rowValues(cur.t, doc, { doc: cur.doc, stored: storedOf(cur) }));
-        if (!changed.length) return;
-        update(cur.t.name, Number(cur.row._rowid), changed);
-        record(cur.t.name, id, cur.doc, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
+        if (cur.t.hasFiles) atomic(() => replaceRaw(cur, id, value));
+        else replaceRaw(cur, id, value);
       }),
       delete: (id: string) => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
         const cur = getRaw(id);
@@ -1510,7 +1633,8 @@ class EngineImpl implements Engine {
                   rowid = micros;
                   values = [["_rowid", rowid], ["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
                   insertRow(t, values, false);
-                  this.topRowid.set(table, Math.max(this.topRowid.get(table) ?? 0, rowid));
+                  const top = this.topRowid.get(table);
+                  if (top !== undefined && rowid > top) this.topRowid.set(table, rowid);
                 } else {
                   values = [["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
                   rowid = insertRow(t, values, true)!;
@@ -1822,8 +1946,9 @@ class EngineImpl implements Engine {
 
   /** Runs one mutation handler on the shared state (top-level or nested through `ctx.runMutation`). */
   private mutateIn(fnName: string, fn: AnyRegisteredFunction, args: unknown, st: MutationState): unknown {
-    args = withDefaults(fn.args, args ?? {});
-    this.checkArgs(fnName, fn.args, args);
+    const shape = fn.e2ee ? this.e2eeArgs(fnName, fn, args) : fn.args;
+    args = withDefaults(shape, args ?? {});
+    this.checkArgs(fnName, shape, args);
     checkShard(fnName, fn.shard, this.shardName(), args, st.auth);
     // The replication applier (replica.ts) alone may write replica tables; its triggers' ctx may not. It runs in a
     // scope that also sees component tables, so a component's `.replicated()` table is copied like an app's.
@@ -1987,7 +2112,7 @@ class EngineImpl implements Engine {
         throw new EmberError("FunctionNotFound", `Cannot schedule ${target}: function not found`);
       }
       if (f.type !== "mutation" && f.type !== "action") throw new EmberError("InvalidFunction", `Cannot schedule ${target}: only mutations and actions can be scheduled`);
-      this.checkArgs(target, f.args, jobArgs ?? {});
+      this.checkArgs(target, f.e2ee ? this.e2eeArgs(target, f, jobArgs) : f.args, jobArgs ?? {});
       if (!Number.isFinite(runAt)) throw new EmberError("ValidationError", "Scheduled time must be a finite number");
       const id = makeId("job", now, random);
       scheduled.push({ id, fn: target, args: jobArgs ?? {}, runAt, kind: f.type });

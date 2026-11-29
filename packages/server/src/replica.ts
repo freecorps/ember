@@ -16,7 +16,7 @@
 import { toJSONValue, v, type FieldShape, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import { EmberError } from "./errors.ts";
 import { internalMutationGeneric } from "./functions.ts";
-import { decodeRow, keyColumn, layoutOf } from "./layout.ts";
+import { decodeRow, keyColumn, tableLayout } from "./layout.ts";
 import { canonicalJson, manifestHash, type GenericShards, type GenericTables, type SchemaDefinition, type SchemaManifest, type TableManifest } from "./schema.ts";
 import { sha256Hex } from "./sha256.ts";
 import { isCompactSql } from "./storage.ts";
@@ -180,7 +180,7 @@ export function replicatedVersion(m: Pick<SchemaManifest, "tables">): string {
 export function replicatedSnapshot(exec: (sql: string, ...params: Array<string | number | null>) => Array<Record<string, unknown>>, m: Pick<SchemaManifest, "tables">, kind: string): ReplicaSnapshotRow[] {
   const out: ReplicaSnapshotRow[] = [];
   for (const table of replicatedTablesOf(m, kind)) {
-    const layout = layoutOf(table, m.tables[table]!.document);
+    const layout = tableLayout(table, m.tables[table]!);
     const ddl = exec(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, table)[0]?.sql;
     if (typeof ddl !== "string") continue;
     // Creation order from an index, not a sort: compact storage's rowid is the creation time (µs); a classic table

@@ -25,7 +25,7 @@ import { authApi, failApi, flattenFunctions, isRegisteredFunction, type AnyRegis
 import { foreignTableOf, isForeignId, type ForeignIds } from "./foreignIds.ts";
 import { idPrefix } from "./ids.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeRow, encodeFields, fieldOf, keyColumn, layoutOf } from "./layout.ts";
+import { decodeRow, encodeFields, fieldOf, keyColumn, tableLayout } from "./layout.ts";
 import { applyMigration, backfillStep, planMigration, storedVersion } from "./migrate.ts";
 import { QueryImpl, sqlPluginQuery, sqlScan, type QueryEnv, type ScannedRow, type TableRuntime } from "./query.ts";
 import type { SchemaManifest } from "./schema.ts";
@@ -85,7 +85,7 @@ function runtimesOf(m: SchemaManifest) {
     const tables = new Map<string, TableRuntime>();
     const prefixes = new Map<string, string>();
     for (const [name, t] of Object.entries(m.tables)) {
-      const layout = layoutOf(name, t.document);
+      const layout = tableLayout(name, t);
       tables.set(name, { name, manifest: t, layout, decode: (row: SqlRow) => decodeRow(layout, row) });
       prefixes.set(t.idPrefix, name);
     }

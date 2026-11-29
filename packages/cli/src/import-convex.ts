@@ -21,6 +21,7 @@ import {
   isImportConfig,
   parseId,
   storageDigestDoc,
+  storedDocument,
   type ForeignIds,
   type ImportConfig,
   type ImportDoc,
@@ -244,6 +245,33 @@ export function documentShape(m: SchemaManifest, table: string): ObjectShape {
   return m.tables[table]!.document;
 }
 
+/**
+ * What the shard's import checks a document of `table` with: its plaintext shape and `.e2ee()` (`checkImportDoc`), and
+ * the stored document whose files it counts (an encrypted document's are its `_e2ee.files`).
+ */
+function importShapes(m: SchemaManifest, table: string) {
+  const t = m.tables[table]!;
+  return { shape: t.document, e2ee: t.e2ee, files: storedShape(m, table) };
+}
+
+/** The document a shard stores for `table` (`storedDocument`): its plaintext one without `.e2ee()`. */
+const storedShape = (m: SchemaManifest, table: string): ObjectShape => storedDocument(m.tables[table]!.document, m.tables[table]!.e2ee);
+/**
+ * What a Convex snapshot row is converted with before `config.transform`: every field of the plaintext document (covered
+ * ones optional), plus `_e2ee` (its bytes decode) and `_bi_*`. Unlike the stored shape of a "required" table, covered
+ * fields keep their type, so a transform still gets `7n` for a covered `v.int64()`, not `"7"`.
+ */
+const conversionShapes = new WeakMap<SchemaManifest, Map<string, ObjectShape>>();
+const conversionShape = (m: SchemaManifest, table: string): ObjectShape => {
+  const t = m.tables[table]!;
+  if (!t.e2ee) return t.document;
+  let byTable = conversionShapes.get(m);
+  if (!byTable) conversionShapes.set(m, (byTable = new Map()));
+  let shape = byTable.get(table);
+  if (!shape) byTable.set(table, (shape = storedDocument(t.document, { ...t.e2ee, mode: "optional" })));
+  return shape;
+};
+
 function idTableOf(shape: Shape | undefined): string | undefined {
   if (!shape) return undefined;
   if (shape.kind === "id") return shape.table;
@@ -280,8 +308,10 @@ export function makePipeline(m: SchemaManifest, config: ImportConfig, tables: st
     parents,
     parentShard,
     route(table, raw) {
-      const shape = documentShape(m, table);
-      const converted = fromConvexJson(shape, raw) as ImportDoc;
+      // Converted with the plaintext fields and `_e2ee`/`_bi_*` (`conversionShape`): an `.e2ee()` table's `_e2ee` has
+      // bytes (`wk`, `iv`, `ct`, `kc`) to decode from base64, and covered fields in clear keep their types for the
+      // transform. The stored shape still decides files and the final check.
+      const converted = fromConvexJson(conversionShape(m, table), raw) as ImportDoc;
       const doc = config.transform ? config.transform(table, converted) : converted;
       let shard: string | null;
       let why: Routed["why"];
@@ -340,7 +370,8 @@ function plan(snap: ConvexSnapshot, m: SchemaManifest, config: ImportConfig): { 
 async function sampleCheck(snap: ConvexSnapshot, m: SchemaManifest, tables: string[], tableOfId: (id: string) => string | undefined, n = 500): Promise<string[]> {
   const out: string[] = [];
   for (const t of tables) {
-    const shape = documentShape(m, t);
+    // The stored document: `_e2ee` and `_bi_*` are fields of an `.e2ee()` table, and an envelope's bytes decode.
+    const shape = storedShape(m, t);
     const unknown = new Map<string, number>();
     const invalid = new Map<string, number>();
     let i = 0;
@@ -527,7 +558,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     for (const table of pipe.order) {
       const tr = report.tables[table]!;
       const ts = state ? (state.tables[table] ??= { line: 0, done: false, imported: 0, invalid: 0 }) : null;
-      const shape = documentShape(manifest, table);
+      const { shape, e2ee, files: filesShape } = importShapes(manifest, table);
       const sending = upload.has(table) && !o.dryRun;
       // Lines up to the last checkpoint were sent by an earlier run: read again (routes, file references), not sent.
       const resumeAt = ts?.line ?? 0;
@@ -572,14 +603,14 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         }
         tr.shards[r.shard] = (tr.shards[r.shard] ?? 0) + 1;
         shards.add(r.shard);
-        for (const id of collectFiles(shape, r.doc)) {
+        for (const id of collectFiles(filesShape, r.doc)) {
           let s = refs.get(id);
           if (!s) refs.set(id, (s = new Set()));
           s.add(r.shard);
         }
         if (o.dryRun) {
           // The shard's own check (`checkImportDoc`): what it would refuse is reported as invalid here.
-          const c = checkImportDoc(table, shape, r.doc, { tableOfId, documentSize });
+          const c = checkImportDoc(table, shape, r.doc, { tableOfId, documentSize }, e2ee);
           if (typeof c === "string") {
             tr.invalid++;
             recordInvalid(table, r.shard, typeof r.doc._id === "string" ? r.doc._id : null, c);
@@ -795,15 +826,15 @@ export async function verifyConvex(o: { project: Project; zip: string; target: I
     const shards = new Set<string>();
     const refs = new Map<string, Set<string>>();
     for (const table of pipe.order) {
-      const shape = documentShape(manifest, table);
+      const { shape, e2ee, files: filesShape } = importShapes(manifest, table);
       for await (const text of snap.zip.lines(snap.tables.get(table)!)) {
         const r = pipe.route(table, JSON.parse(text) as Record<string, unknown>);
         if (!r.shard) continue;
         // What the shard refused is not expected there (the import reported it as invalid).
-        const doc = checkImportDoc(table, shape, r.doc, { tableOfId, documentSize });
+        const doc = checkImportDoc(table, shape, r.doc, { tableOfId, documentSize }, e2ee);
         if (typeof doc === "string") continue;
         shards.add(r.shard);
-        for (const id of collectFiles(shape, r.doc)) {
+        for (const id of collectFiles(filesShape, r.doc)) {
           let s = refs.get(id);
           if (!s) refs.set(id, (s = new Set()));
           s.add(r.shard);

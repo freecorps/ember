@@ -13,6 +13,7 @@
 import { columnSpecFor, compareValues, shapeAtPath, toSqlValue, ESCAPE, type JSONValue, type ObjectShape } from "@freecorps/ember-values";
 import { defineIndexKind, indexedGuard, lit, q } from "./indexKinds.ts";
 import { dataColumnsOf } from "./layout.ts";
+import { readsEncrypted } from "./e2ee.ts";
 import type { SqlRow, SqlValue } from "./driver.ts";
 import type { Doc, IndexSpec, TableLayout } from "./types.ts";
 import type { FieldPathsOf, GenericExt, GenericIndexes, TableDefinition, TableInfo } from "./schema.ts";
@@ -107,14 +108,40 @@ export const searchIndexKind = defineIndexKind<SearchIndexConfig, (q: Builder) =
     const t = q(layout.table);
     const col = q(searchField);
     const tok = tokenizer === "trigram" ? "trigram" : "unicode61 remove_diacritics 2";
+    const table = {
+      type: "table" as const,
+      name: fts,
+      sql: `CREATE VIRTUAL TABLE ${q(fts)} USING fts5(${col}, content=${lit(layout.table)}, content_rowid='_rowid', tokenize=${lit(tok)})`,
+    };
+    if (readsEncrypted(layout.e2ee, spec)) {
+      // `.e2ee({ mode: "optional" })` over an encrypted field (docs/design/e2ee.md §4.1): only documents in clear are
+      // in the FTS5 index (an encrypted one costs no FTS row), so every statement is guarded by its row's `_e2ee`. A
+      // 'delete' must match an earlier insert exactly (external content): it runs only for an old row in clear.
+      const insSel = `INSERT INTO ${q(fts)} (rowid, ${col}) SELECT new."_rowid", new.${col} WHERE new."_e2ee" IS NULL;`;
+      const delSel = `INSERT INTO ${q(fts)} (${q(fts)}, rowid, ${col}) SELECT 'delete', old."_rowid", old.${col} WHERE old."_e2ee" IS NULL;`;
+      return [
+        table,
+        {
+          type: "trigger",
+          name: `${fts}__ai`,
+          sql: `CREATE TRIGGER ${q(fts + "__ai")} AFTER INSERT ON ${t} WHEN new."_e2ee" IS NULL AND ${indexedGuard(layout.table, spec.name, "new")} BEGIN ${insSel} END`,
+        },
+        {
+          type: "trigger",
+          name: `${fts}__ad`,
+          sql: `CREATE TRIGGER ${q(fts + "__ad")} AFTER DELETE ON ${t} WHEN old."_e2ee" IS NULL AND ${indexedGuard(layout.table, spec.name, "old")} BEGIN ${delSel} END`,
+        },
+        {
+          type: "trigger",
+          name: `${fts}__au`,
+          sql: `CREATE TRIGGER ${q(fts + "__au")} AFTER UPDATE OF ${col}, "_e2ee" ON ${t} WHEN ${indexedGuard(layout.table, spec.name, "old")} BEGIN ${delSel} ${insSel} END`,
+        },
+      ];
+    }
     const ins = `INSERT INTO ${q(fts)} (rowid, ${col}) VALUES (new."_rowid", new.${col});`;
     const del = `INSERT INTO ${q(fts)} (${q(fts)}, rowid, ${col}) VALUES ('delete', old."_rowid", old.${col});`;
     return [
-      {
-        type: "table",
-        name: fts,
-        sql: `CREATE VIRTUAL TABLE ${q(fts)} USING fts5(${col}, content=${lit(layout.table)}, content_rowid='_rowid', tokenize=${lit(tok)})`,
-      },
+      table,
       {
         type: "trigger",
         name: `${fts}__ai`,
@@ -135,7 +162,8 @@ export const searchIndexKind = defineIndexKind<SearchIndexConfig, (q: Builder) =
 
   backfill(layout, spec) {
     const col = q(config(spec).searchField);
-    return `INSERT INTO ${q(ftsName(layout, spec))} (rowid, ${col}) SELECT "_rowid", ${col} FROM ${q(layout.table)} WHERE "_rowid" > ?1 AND "_rowid" <= ?2`;
+    const clear = readsEncrypted(layout.e2ee, spec) ? ` AND "_e2ee" IS NULL` : "";
+    return `INSERT INTO ${q(ftsName(layout, spec))} (rowid, ${col}) SELECT "_rowid", ${col} FROM ${q(layout.table)} WHERE "_rowid" > ?1 AND "_rowid" <= ?2${clear}`;
   },
 
   query(env, build) {

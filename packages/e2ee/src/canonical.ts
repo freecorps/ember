@@ -1,6 +1,7 @@
 /**
- * String and byte-order helpers with no import at all, shared by the crypto core (`crypto/bytes.ts`, `crypto/aad.ts`)
- * and the light `/envelope` entry point (which must not pull `errors.ts`, `@freecorps/ember-server` or `@noble/*`).
+ * String and byte-order helpers with no import at all, for the crypto core (`crypto/bytes.ts`, `crypto/aad.ts`). The
+ * structural guard of `/envelope` (`isE2eeEnvelope`, from `@freecorps/ember-server/e2ee-envelope`) applies the same
+ * canonical `files` rule; test/envelope-core.test.ts checks that the two agree.
  */
 
 /**
@@ -24,24 +25,4 @@ export function compareBytes(a: Uint8Array, b: Uint8Array): number {
   const n = Math.min(a.length, b.length);
   for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
   return a.length - b.length;
-}
-
-let encoder: TextEncoder | undefined;
-
-/**
- * Whether `files` is in the canonical form the AAD requires (docs/design/e2ee.md §3.2): each id a non-empty,
- * well-formed string of at most `maxLength` code units with no `,` nor U+0000, in strictly ascending order of UTF-8
- * bytes (so no duplicates).
- */
-export function isCanonicalFileList(files: readonly unknown[], maxLength: number): boolean {
-  encoder ??= new TextEncoder();
-  let prev: Uint8Array | undefined;
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i];
-    if (typeof f !== "string" || f.length === 0 || f.length > maxLength || f.includes(",") || f.includes("\u0000") || !isWellFormed(f)) return false;
-    const b = encoder.encode(f);
-    if (prev !== undefined && compareBytes(prev, b) >= 0) return false;
-    prev = b;
-  }
-  return true;
 }

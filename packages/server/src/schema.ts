@@ -20,6 +20,8 @@ import {
   type PropertyValidators,
   type Shape, hasDefaults } from "@freecorps/ember-values";
 import { aggregateKind } from "./aggregate.ts";
+import { BLIND_INDEX_PREFIX, checkE2eeIndex, E2EE_FIELD, resolveE2ee, storedDocument, type E2eeManifest, type E2eeTableConfig } from "./e2ee.ts";
+import type { E2eeEnvelope } from "./e2ee-envelope.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { layoutOf } from "./layout.ts";
 import { searchIndexKind } from "./search.ts";
@@ -63,6 +65,7 @@ export class TableDefinition<
   /** @internal */ readonly pending: PendingIndex[] = [];
   /** @internal */ shardRef: { name: string; field: string } | undefined;
   /** @internal */ replicatedRef: { to?: string[] } | undefined;
+  /** @internal */ e2eeConfig: unknown;
 
   constructor(
     readonly validator: V,
@@ -91,7 +94,7 @@ export class TableDefinition<
    * id). `withIndex` on it sees only the documents in it: `eq`/range bounds on present values give what a full index
    * would, but a scan without bounds (or one whose range includes `undefined`) leaves the other documents out.
    */
-  index<N extends string, const F extends [FieldPathsOf<V>, ...FieldPathsOf<V>[]]>(
+  index<N extends string, const F extends [IndexPathsOf<V, Ext>, ...IndexPathsOf<V, Ext>[]]>(
     name: N,
     fields: F,
     options?: IndexOptions,
@@ -143,7 +146,59 @@ export class TableDefinition<
     this.shardRef = { name: shard, field };
     return this;
   }
+
+  /**
+   * End-to-end encryption of some fields (docs/design/e2ee.md §4, contracts.md "E2EE"): an encrypted document keeps
+   * them in `_e2ee` (an `E2eeEnvelope` sealed by the client, `@freecorps/ember-e2ee`) and never in clear beside it. The
+   * server stores and checks the envelope's structure only. `fields` (opt-in) or `exclude` (opt-out: a field added
+   * later is encrypted); `mode: "required"` refuses documents in clear and stores no column for the encrypted fields,
+   * `"optional"` keeps both kinds side by side (indexes over encrypted fields become sparse; search, vector, AI Search
+   * and aggregate indexes reading them cover documents in clear only). `blindIndexes` adds `_bi_<name>` columns for
+   * equality through `.index()`. Inserts that bind the envelope to their id pass it: `ctx.db.insert(t, doc, { id })`.
+   */
+  e2ee<const C extends E2eeTableConfig<TopFieldsOf<V>>>(config: C): TableDefinition<V, Indexes, Ext & { e2ee: E2eeTypeInfo<V, C> }> {
+    if (this.e2eeConfig !== undefined) throw new Error(".e2ee() is set twice on one table");
+    this.e2eeConfig = config;
+    return this as unknown as TableDefinition<V, Indexes, Ext & { e2ee: E2eeTypeInfo<V, C> }>;
+  }
 }
+
+/** Top-level field names of a table's document validator. */
+export type TopFieldsOf<V extends GenericValidator> = keyof Infer<V> & string;
+/** The fields an `.e2ee(config)` encrypts. */
+export type E2eeFieldsOf<V extends GenericValidator, C> = C extends { fields: readonly (infer F)[] }
+  ? F & string
+  : C extends { exclude: readonly (infer X)[] }
+    ? Exclude<TopFieldsOf<V>, X>
+    : never;
+/** Type-level `.e2ee()` of a table (`TableInfo["ext"]["e2ee"]`): its mode, encrypted fields and blind index names. */
+export type E2eeTypeInfo<V extends GenericValidator, C> = {
+  mode: C extends { mode: infer M } ? M : never;
+  fields: E2eeFieldsOf<V, C>;
+  blind: C extends { blindIndexes: infer B } ? keyof B & string : never;
+};
+type E2eeInfoOf<Ext> = Ext extends { e2ee: infer I extends { mode: unknown; fields: string; blind: string } } ? I : never;
+/** The `_bi_<name>` fields of a table (indexable with `.index()`). */
+export type BlindIndexPathsOf<Ext> = [E2eeInfoOf<Ext>] extends [never] ? never : `_bi_${E2eeInfoOf<Ext>["blind"]}`;
+/** What `.index()` takes: the document's paths, plus the `_bi_*` columns of an `.e2ee()` table. */
+export type IndexPathsOf<V extends GenericValidator, Ext> = FieldPathsOf<V> | BlindIndexPathsOf<Ext>;
+
+/**
+ * A stored document of an `.e2ee()` table (docs/design/e2ee.md §4.3), from its plaintext form `D`: "required" has
+ * only the fields in clear and `_e2ee`; "optional" is the union of the document in clear and the encrypted one, so
+ * `if (!doc._e2ee)` narrows to the fields in clear. `_bi_*` are optional on both sides.
+ */
+export type E2eeDocument<D, I extends { mode: unknown; fields: string; blind: string }> = I["mode"] extends "required"
+  ? Expand<Omit<D, I["fields"]> & { _e2ee: E2eeEnvelope } & BlindFields<I["blind"]>>
+  :
+      | Expand<D & { _e2ee?: undefined } & BlindFields<I["blind"]>>
+      | Expand<Omit<D, I["fields"]> & { [K in I["fields"] & keyof D]?: undefined } & { _e2ee: E2eeEnvelope } & BlindFields<I["blind"]>>;
+/** The optional `_bi_<name>` fields of a table with blind indexes `B`. */
+export type BlindFields<B extends string> = [B] extends [never] ? {} : { [K in B as `_bi_${K}`]?: string };
+/** `DocFor` with `.e2ee()` applied (the stored form). */
+export type DocWithE2ee<TableName extends string, V extends GenericValidator, Ext> = [E2eeInfoOf<Ext>] extends [never]
+  ? DocFor<TableName, V>
+  : E2eeDocument<DocFor<TableName, V>, E2eeInfoOf<Ext>>;
 
 /** Options of `.index(name, fields, options)`. */
 export type IndexOptions = {
@@ -225,6 +280,12 @@ export type TableManifest = {
    * kind), read-only there.
    */
   replicated?: { to?: string[] };
+  /**
+   * `.e2ee()` (e2ee.ts, docs/design/e2ee.md §4): encrypted fields, mode, scope, accepted key-wrapping modes (`wkms`,
+   * what the client imposes on open) and blind indexes. `document` stays the plaintext document; what the server stores
+   * is `storedDocument(document, e2ee)`. Absent without `.e2ee()` (so those schemas hash as before).
+   */
+  e2ee?: E2eeManifest;
 };
 export type ShardManifest = { key: Shape; locationHint?: ShardLocationHint };
 export type SchemaManifest = {
@@ -294,14 +355,25 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
       if (prefixes.has(idPrefix)) throw new Error(`Tables ${prefixes.get(idPrefix)} and ${name} share the id prefix ${idPrefix}`);
       prefixes.set(idPrefix, name);
 
-      const layout = layoutOf(name, document);
+      // `.e2ee()` (e2ee.ts): checked first, so the index rules below know the encrypted fields.
+      let e2ee: E2eeManifest | undefined;
+      if (def.e2eeConfig !== undefined) {
+        if (def.replicatedRef) throw new Error(`Table ${name}: a .replicated() table cannot use .e2ee() (an envelope is bound to the shard it was written in)`);
+        e2ee = resolveE2ee(name, def.e2eeConfig, document, def.shardRef?.field);
+      }
+      const stored = storedDocument(document, e2ee);
+      const layout = e2ee ? layoutOf(name, stored, e2ee) : layoutOf(name, document);
       const indexes: IndexSpec[] = [];
       const add = (spec: IndexSpec) => {
         if (!NAME.test(spec.name) || spec.name.includes("__")) throw new Error(`Table ${name}: invalid index name ${spec.name}`);
         if (SYSTEM_INDEXES.has(spec.name)) throw new Error(`Table ${name}: index name ${spec.name} is reserved`);
         if (indexes.some((i) => i.name === spec.name)) throw new Error(`Table ${name}: duplicate index ${spec.name}`);
+        if (e2ee) spec = checkE2eeIndex(name, e2ee, spec);
         for (const f of spec.fields) {
-          if (f !== "_creationTime" && !shapeAtPath(document, f)) throw new Error(`Table ${name}: index ${spec.name} uses unknown field ${f}`);
+          if (f === "_creationTime" || shapeAtPath(document, f)) continue;
+          // `.e2ee()` tables: the `_bi_*` columns are indexable too (never `_e2ee`: checkE2eeIndex).
+          if (e2ee && f.startsWith(BLIND_INDEX_PREFIX) && f !== E2EE_FIELD && shapeAtPath(stored, f)) continue;
+          throw new Error(`Table ${name}: index ${spec.name} uses unknown field ${f}`);
         }
         indexes.push(spec);
       };
@@ -335,7 +407,7 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
         }
         replicated = def.replicatedRef.to ? { to: [...def.replicatedRef.to] } : {};
       }
-      tableManifests[name] = { idPrefix, document, ...(shard ? { shard } : {}), indexes, ...(replicated ? { replicated } : {}) };
+      tableManifests[name] = { idPrefix, document, ...(shard ? { shard } : {}), indexes, ...(replicated ? { replicated } : {}), ...(e2ee ? { e2ee } : {}) };
     }
 
     if (options.privateSql) {
@@ -443,8 +515,8 @@ export type DataModelFromSchema<SD> =
     ? {
         [Name in keyof T & string]: T[Name] extends TableDefinition<infer V, infer I, infer E>
           ? {
-              document: DocFor<Name, V>;
-              fieldPaths: FieldPathsOf<V> | "_id";
+              document: DocWithE2ee<Name, V, E>;
+              fieldPaths: FieldPathsOf<V> | "_id" | BlindIndexPathsOf<E>;
               indexes: Expand<I & SystemIndexes>;
               ext: E;
             }
