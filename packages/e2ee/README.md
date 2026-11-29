@@ -645,8 +645,19 @@ const head = await fetchFileRange(url, ref, 0, 64 * 1024);
 Each official component integration is an opt-in entry point of that component, so an app that does not use E2EE
 loads none of it: `@freecorps/ember-email/e2ee` (zero-access inbound, `#k=` link emails), `@freecorps/ember-agent/e2ee`
 (`zeroAccessHistory`), `@freecorps/ember-presence/e2ee` (encrypted rooms), `@freecorps/ember-push/sender` (sender →
-device sealing, blind wake-up). `@freecorps/ember-audit`, `@freecorps/ember-webhooks` and `@freecorps/ember-sentry`
-never record an envelope, a blind index or a `#k=` key. The dashboard badges sealed documents, refuses to edit their
+device sealing, blind wake-up). What the other components keep, and its limits:
+- `@freecorps/ember-audit` records an envelope only as its summary (`scope`, `epoch`, `wkm`, size, `kc`) and a blind
+  index as `"[redacted]"` (by default on every `.e2ee()` table); rows written before a table was sealed keep what they
+  held, in the shard and in the R2 archive.
+- `@freecorps/ember-webhooks` sends, by default (`e2ee: "metadata"`), `{ encrypted: true, scope, epoch, wkm }` in place
+  of each envelope and drops blind indexes. The opt-in `e2ee: "envelope"` mode also sends the ciphertext (base64url),
+  so the receiver gets the envelope (still encrypted, never a key).
+- `@freecorps/ember-sentry` scrubs every event before it is queued, but only **best effort over the notations it
+  recognises** (envelopes, `_bi_*`, `#k=` link keys, also percent-, entity- or `\u00XX`-encoded up to 3 rounds). Text
+  it does not recognise (a key the app reformats, splits or encodes otherwise) passes: do not rely on it to remove
+  secrets from arbitrary logs, and never log them on purpose.
+
+The dashboard badges sealed documents, refuses to edit their
 encrypted fields, and shows this component's state (read-only) on its own screen. Details:
 [contracts.md "E2EE: arquivos e componentes"](../../docs/design/contracts.md).
 

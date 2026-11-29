@@ -544,8 +544,10 @@ export async function readFileRange(ref: E2eeFileRef, start: number, end: number
 /**
  * `readFileRange` over HTTP: one `Range: bytes=from-(to-1)` GET of `url` (a `ctx.storage.getUrl` URL: R2 presigned or
  * the Worker's `/api/storage/get`, both honour ranges). The body is read as a stream and never past the span: a `206`
- * must hold exactly `to - from` bytes (and a `Content-Range`, when present, must name that span); a `200` that ignored
- * the range is skipped to `from`, read to `to` and cancelled there. Memory: the span, whatever the server sends.
+ * is checked only on the bytes read until the span is complete (a short body, or a piece that carries the span's end
+ * and more, is refused; bytes a later piece would bring are cancelled unread, never inspected), and a `Content-Range`,
+ * when present, must name that span; a `200` that ignored the range is skipped to `from`, read to `to` and cancelled
+ * there. Memory: the span, whatever the server sends.
  */
 export function fetchFileRange(url: string, ref: E2eeFileRef, start: number, end: number, o: { fetch?: typeof fetch; signal?: AbortSignal; provider?: CryptoProvider } = {}): Promise<Bytes> {
   const doFetch = o.fetch ?? globalThis.fetch.bind(globalThis);
@@ -575,7 +577,8 @@ export function fetchFileRange(url: string, ref: E2eeFileRef, start: number, end
 
 /**
  * `want` bytes of `body` after skipping `skip`, read chunk by chunk (never more than that in memory). `exact`: bytes
- * past the span in a piece are an error (a `206` longer than asked); otherwise the rest is cancelled unread. Once the
+ * past the span in the piece that completes it are an error (a `206` longer than asked, as far as it was read; bytes
+ * in a later piece are never read, so not checked); otherwise the rest is cancelled unread. Once the
  * span is complete it returns at once, without waiting for the end of the body: a server that sends the span and then
  * stalls cannot hang the read (with or without a `signal`), and what it would send after is cancelled unread. Short:
  * what came (the caller checks the length).
