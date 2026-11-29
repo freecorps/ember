@@ -102,8 +102,9 @@ void _check;
 
 /**
  * Whether `x` is a structurally valid `E2eeEnvelope` v1: the validator's shape, an integer epoch within
- * `Number.MAX_SAFE_INTEGER` (never -0), a 12-byte IV, a `ct` holding at least the tag, a 32-byte `kc`, the exact `wk` size of
- * its `wkm`, every `E2EE_LIMITS` bound, and `files` in canonical form (non-empty ids without `,` or U+0000, well
+ * `Number.MAX_SAFE_INTEGER` (never -0), a `scope` the AAD can encode (well formed, no U+0000: the separator), a
+ * 12-byte IV, a `ct` holding at least the tag, a 32-byte `kc`, the exact `wk` size of its `wkm`, every `E2EE_LIMITS`
+ * bound, and `files` in canonical form (non-empty ids without `,` or U+0000, well
  * formed, strictly ascending by UTF-8 bytes: what the AAD accepts). Says nothing about authenticity: only opening it
  * does.
  */
@@ -114,6 +115,9 @@ export function isE2eeEnvelope(x: unknown): x is E2eeEnvelope {
     Number.isSafeInteger(e.epoch) &&
     // -0 passes `.int().nonnegative()` and `isSafeInteger`, but the AAD encoder refuses it: such an envelope never opens.
     !Object.is(e.epoch, -0) &&
+    // The AAD refuses U+0000 and lone surrogates in every component (§3.2): such a scope never opens.
+    !e.scope.includes("\u0000") &&
+    isWellFormed(e.scope) &&
     e.iv.length === E2EE_IV_LENGTH &&
     e.ct.length >= E2EE_TAG_LENGTH &&
     e.ct.length <= E2EE_LIMITS.ct &&

@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import * as core from "@freecorps/ember-server/e2ee-envelope";
 import * as server from "@freecorps/ember-server";
 import * as envelope from "@freecorps/ember-e2ee/envelope";
-import { assertCanonicalFiles } from "../src/crypto/aad.ts";
+import { assertCanonicalFiles, encodeAad } from "../src/crypto/aad.ts";
 import { randomBytes, sealEnvelope } from "../src/index.ts";
 
 describe("one envelope contract", () => {
@@ -60,6 +60,26 @@ describe("one envelope contract", () => {
     // Pinned agreement, not only disagreement: sorted unique lists pass both, unsorted or repeated ones fail both.
     for (const files of [["a"], ["a", "b"], ["Z", "a"], ["～", "😀"]]) expect(envelope.isE2eeEnvelope({ ...base, files }), JSON.stringify(files)).toBe(true);
     for (const files of [["b", "a"], ["a", "a"], ["😀", "～"]]) expect(envelope.isE2eeEnvelope({ ...base, files }), JSON.stringify(files)).toBe(false);
+  });
+
+  it("the structural guard accepts a `scope` exactly when the AAD encoder does", async () => {
+    const scopeKey = randomBytes(32);
+    const base = await sealEnvelope({ doc: { shard: "org:a", table: "t", docId: "t_1" }, scope: "org:a", epoch: 0, key: { wkm: "scope-aes-gcm", scopeKey }, fields: { x: 1 } });
+    const scopes = ["box:b1", "org:acme", "", "box:b\u0000x", "\u0000", "box:\ud800", "box:\udc00x", "box:\ud83d\ude00", "box:～", "x".repeat(core.E2EE_LIMITS.scope), "x".repeat(core.E2EE_LIMITS.scope + 1)];
+    const rnd = (n: number) => Math.floor(Math.random() * n);
+    const alphabet = ["a", ":", "Z", "é", ",", "\u0000", "\ud800", "\udc00", "😀", "～"];
+    for (let i = 0; i < 300; i++) scopes.push(Array.from({ length: rnd(5) }, () => alphabet[rnd(alphabet.length)]).join(""));
+    for (const scope of scopes) {
+      let aad = true;
+      try {
+        encodeAad({ shard: "org:a", table: "t", docId: "t_1", scope, epoch: 0, wkm: "scope-aes-gcm" });
+      } catch {
+        aad = false;
+      }
+      expect(envelope.isE2eeEnvelope({ ...base, scope }), JSON.stringify(scope)).toBe(aad && scope.length <= core.E2EE_LIMITS.scope);
+    }
+    expect(envelope.isE2eeEnvelope({ ...base, scope: "box:b1" })).toBe(true);
+    for (const scope of ["box:b\u0000x", "box:\ud800"]) expect(envelope.isE2eeEnvelope({ ...base, scope }), JSON.stringify(scope)).toBe(false);
   });
 
   it("refuses epoch -0 (the AAD encoder does), accepts 0", async () => {
