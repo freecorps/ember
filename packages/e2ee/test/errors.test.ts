@@ -243,7 +243,7 @@ describe("errors never carry secrets", () => {
     const state = verifyUserSigchain(makeUser("ana").chain, { verificationMode: "tofu-alert", userId: "ana" }).state;
     await check("E2eePairingFailed", () => joinPairing({ transport: { channel: () => { throw new Error(PLAINTEXT); } }, userId: "ana", qr, umk, state, append: () => { throw new Error(PASSPHRASE); } }));
     // A plaintext backup without the opt-in.
-    await check("E2eeBackupInvalid", () => createBackup({ sink: () => {}, mode: "plaintext", signer: { suite: "pq-hybrid", secretKey: SIGNER.secretKey }, userId: PLAINTEXT, schemaVersion: PASSPHRASE, now: 1 }));
+    await check("E2eeBackupInvalid", () => createBackup({ sink: () => {}, mode: "plaintext", signer: { suite: SIGNER.suite, secretKey: SIGNER.secretKey }, userId: PLAINTEXT, schemaVersion: PASSPHRASE, now: 1 }));
   });
 
   it("every error code was provoked", () => {

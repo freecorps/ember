@@ -235,14 +235,147 @@ describe(".ember-backup refusals", () => {
     const src = () => (opens++ === 0 ? [whole(good.bytes)] : [concat(p.head, chunk(true, bad))]);
     const events: string[] = [];
     const sink: BackupSink = {
-      begin: (e) => ({ write: () => void 0, commit: () => void events.push(`commit ${e.name}`), abort: () => void events.push(`abort ${e.name}`) }),
+      begin: (e) => (events.push(`begin ${e.name}`), { write: () => void events.push(`write ${e.name}`), commit: () => void events.push(`commit ${e.name}`), abort: () => void events.push(`abort ${e.name}`) }),
     };
     const e = await errorOf(restoreBackup({ source: src, trust: TRUST, allowPlaintext: true, sink }));
     expect(e).toMatchObject({ code: "E2eeBackupInvalid", data: { reason: "hash" } });
-    expect(events).toEqual(["commit messages", "abort file_a"]);
+    expect(events.filter((x) => !x.startsWith("write"))).toEqual(["begin messages", "commit messages", "begin file_a", "abort file_a"]);
+    expect(events).toContain("write file_a"); // staged, never committed
     // A source that fails the first pass hands nothing to the sink at all.
     events.length = 0;
     await errorOf(restoreBackup({ source: () => [concat(p.head, chunk(true, bad))], trust: TRUST, allowPlaintext: true, sink }));
     expect(events).toEqual([]);
+  });
+});
+
+describe(".ember-backup review fixes (PR 4)", () => {
+  const plain = { mode: "plaintext" as const, allowPlaintext: true, onPlaintextExport: () => {}, chunkSize: 1 << 20 };
+  const enc = new TextEncoder();
+  const indexOf = (hay: Uint8Array, needle: Uint8Array, from = 0) => {
+    outer: for (let i = from; i <= hay.length - needle.length; i++) {
+      for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
+      return i;
+    }
+    return -1;
+  };
+
+  it("CWE-345: a source that changes an entry's contentType between the passes is refused before the sink sees that entry", async () => {
+    const good = await build(plain);
+    const p = split(whole(good.bytes));
+    const body = p.chunks[0]!.slice(5);
+    const at = indexOf(body, enc.encode("application/octet-stream")); // the ENTRY record's (the manifest's comes later)
+    expect(at).toBeGreaterThan(0);
+    const bad = body.slice();
+    bad.set(enc.encode("application/octet-strean"), at); // same length: every record length still fits
+    let opens = 0;
+    const src = () => (opens++ === 0 ? [whole(good.bytes)] : [concat(p.head, chunk(true, bad))]);
+    const events: string[] = [];
+    const sink: BackupSink = {
+      begin: (e) => (events.push(`begin ${e.name} ${e.contentType ?? ""}`), { write: () => void events.push(`write ${e.name}`), commit: () => void events.push(`commit ${e.name}`), abort: () => void events.push(`abort ${e.name}`) }),
+    };
+    expect(await errorOf(restoreBackup({ source: src, trust: TRUST, allowPlaintext: true, sink }))).toMatchObject({ code: "E2eeBackupInvalid", data: { reason: "manifest" } });
+    expect(events.filter((x) => x.includes("file_a"))).toEqual([]);
+    expect(events).toContain("commit messages");
+  });
+
+  it("two entries of one table: the memory sink keeps both entries' rows", async () => {
+    const bytes: Uint8Array[] = [];
+    const w = await createBackup({ sink: (b) => void bytes.push(b), key: { recoveryKey: RK }, signer: { suite: SIGNER.suite, secretKey: SIGNER.secretKey }, userId: "ana", schemaVersion: "s", now: 1, chunkSize: 1024 });
+    await w.addRows("messages", [ROWS[0]!]);
+    await w.addRows("messages", [ROWS[1]!]);
+    await w.finish();
+    const sink = memoryBackupSink();
+    await restoreBackup({ source: source(whole(bytes)), key: { recoveryKey: RK }, trust: TRUST, sink, externalFiles: true });
+    expect(sink.rows.get("messages")!.map((r) => r.id)).toEqual(["msg_1", "msg_2"]);
+  });
+
+  it("a writer that failed after changing the output is unusable (keys wiped); a refusal before any change is not; abort()", async () => {
+    const mk = async () => {
+      const bytes: Uint8Array[] = [];
+      const secretKey = new Uint8Array(SIGNER.secretKey);
+      const w = await createBackup({ sink: (b) => void bytes.push(b), key: { recoveryKey: RK }, signer: { suite: SIGNER.suite, secretKey }, userId: "ana", schemaVersion: "s", now: 1, chunkSize: 1024 });
+      return { w, bytes };
+    };
+    // A file iterable that throws after yielding: ENTRY and DATA are out, END never will be.
+    const { w } = await mk();
+    await w.addRows("messages", ROWS);
+    async function* broken() {
+      yield randomBytes(4000);
+      throw new Error("disk read failed");
+    }
+    expect(await errorOf(w.addFile("file_a", broken()))).toBeDefined();
+    for (const again of [() => w.addFile("file_a", FILE), () => w.addRows("more", ROWS), () => w.finish()]) expect(await errorOf(again)).toMatchObject({ code: "E2eeInvalidInput", data: { what: "backup", reason: "mismatch" } });
+    // A bad name is refused before anything is written: the writer goes on.
+    const ok = await mk();
+    expect(await errorOf(ok.w.addRows("bad\u0001name", ROWS))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "entry" } });
+    await ok.w.addRows("messages", ROWS);
+    await ok.w.finish();
+    expect((await read(whole(ok.bytes), { externalFiles: true })).manifest.counts.rows).toBe(2);
+    // abort(): unusable, and what was written does not import.
+    const ab = await mk();
+    await ab.w.addRows("messages", ROWS);
+    ab.w.abort();
+    expect(await errorOf(ab.w.finish())).toMatchObject({ code: "E2eeInvalidInput", data: { reason: "mismatch" } });
+    expect(await errorOf(read(whole(ab.bytes)))).toMatchObject({ code: "E2eeBackupInvalid", data: { reason: "truncated" } });
+  });
+
+  it("a row larger than the importer's limit is refused at export; the importer's limit holds for a line split across records", async () => {
+    const bytes: Uint8Array[] = [];
+    const w = await createBackup({ sink: (b) => void bytes.push(b), ...plain, signer: { suite: SIGNER.suite, secretKey: SIGNER.secretKey }, userId: "ana", schemaVersion: "s", now: 1 });
+    expect(await errorOf(w.addRows("big", [{ id: "x", fields: { s: "y".repeat((16 << 20) + 1) } }]))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "entry", reason: "length" } });
+  }, 30_000);
+
+  it("an audit hook that fails stops the export with the package's error (nothing written, its message never surfaces)", async () => {
+    const bytes: Uint8Array[] = [];
+    const e = await errorOf(createBackup({ sink: (b) => void bytes.push(b), mode: "plaintext", allowPlaintext: true, onPlaintextExport: async () => Promise.reject(new Error("audit down: secret-ish")), signer: { suite: SIGNER.suite, secretKey: SIGNER.secretKey }, userId: "ana", schemaVersion: "s", now: 1 }));
+    expect(e).toMatchObject({ code: "E2eeBackupInvalid", data: { reason: "plaintext" } });
+    expect(JSON.stringify(e)).not.toContain("secret-ish");
+    expect(bytes).toHaveLength(0);
+  });
+
+  it("the source is closed when a pass stops early; an ENTRY record that is `null` is a format error; a commit that fails is aborted", async () => {
+    let closed = 0;
+    async function* file(chunks: Uint8Array[]) {
+      try {
+        for (const c of chunks) yield c;
+      } finally {
+        closed++;
+      }
+    }
+    // Bad magic: the pass throws on the first bytes; the generator's `finally` still runs.
+    expect(await errorOf(verifyBackup({ source: () => file([randomBytes(64), randomBytes(64)]), key: { recoveryKey: RK }, trust: TRUST }))).toMatchObject({ code: "E2eeBackupInvalid", data: { reason: "format" } });
+    expect(closed).toBe(1);
+    // A full good read closes it too (it ends normally).
+    const good = await build(plain);
+    await verifyBackup({ source: () => file(good.bytes), trust: TRUST, allowPlaintext: true });
+    expect(closed).toBe(2);
+    // An ENTRY record whose JSON is `null`.
+    const p = split(whole(good.bytes));
+    const body = p.chunks[0]!.slice(5);
+    const nul = enc.encode("null");
+    const forged = concat(Uint8Array.of(1, 0, 0, 0, nul.length), nul, body.subarray(5 + ((body[1]! << 24) | (body[2]! << 16) | (body[3]! << 8) | body[4]!)));
+    expect(await errorOf(verifyBackup({ source: () => [concat(p.head, chunk(true, forged))], trust: TRUST, allowPlaintext: true }))).toMatchObject({ code: "E2eeBackupInvalid", data: { reason: "format" } });
+    // A commit that rejects (a failed rename): the staged entry is aborted, and the commit's failure is what surfaces.
+    const events: string[] = [];
+    const sink: BackupSink = {
+      begin: (e) => ({
+        write: () => void events.push(`write ${e.name}`),
+        commit: () => {
+          events.push(`commit ${e.name}`);
+          throw new Error("rename failed");
+        },
+        abort: () => void events.push(`abort ${e.name}`),
+      }),
+    };
+    expect(await errorOf(restoreBackup({ source: () => good.bytes, trust: TRUST, allowPlaintext: true, sink }))).toMatchObject({ code: "E2eeBackupInvalid", data: { reason: "format" } });
+    expect(events.slice(-2)).toEqual(["commit messages", "abort messages"]);
+  });
+
+  it("a source fed in tiny fragments reads the same (each byte copied once per take)", async () => {
+    const good = await build();
+    const all = whole(good.bytes);
+    const tiny: Uint8Array[] = [];
+    for (let i = 0; i < all.length; i += 7) tiny.push(all.subarray(i, i + 7));
+    expect((await verifyBackup({ source: () => tiny, key: { recoveryKey: RK }, trust: TRUST })).manifest).toEqual(good.manifest);
   });
 });

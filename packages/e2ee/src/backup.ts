@@ -185,11 +185,22 @@ export interface BackupWriter {
   addFile(fileId: string, data: Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>, o?: { contentType?: string }): Promise<void>;
   /** Writes the manifest and its signature, and the last chunk. */
   finish(): Promise<BackupManifest>;
+  /**
+   * Gives up: wipes the signing key and the backup keys this writer holds, and makes it unusable. What was already
+   * handed to `sink` is an unfinished backup (no manifest, no signature: an import refuses it); discard it.
+   */
+  abort(): void;
 }
 
 const NAME = /^[^\u0000-\u001f]{1,512}$/;
 
-/** Starts a backup. For `plaintext`, `onPlaintextExport` is awaited before anything is written. */
+/**
+ * Starts a backup. For `plaintext`, `onPlaintextExport` is awaited before anything is written (a hook that fails stops
+ * the export: `E2eeBackupInvalid { reason: "plaintext" }`, nothing written). A writer whose operation failed after it
+ * changed the output (an iterable that threw mid-entry, a `sink` that failed) is unusable from then on (its keys
+ * wiped): start again with a fresh writer and destination. A refusal before anything changed (a bad name) leaves it
+ * usable.
+ */
 export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> {
   const mode = o.mode ?? "encrypted";
   if (mode !== "encrypted" && mode !== "plaintext") throw invalidInput("backup", "format");
@@ -197,15 +208,18 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
   if (!Number.isSafeInteger(chunkSize) || chunkSize < BACKUP_LIMITS.minChunkSize || chunkSize > BACKUP_LIMITS.maxChunkSize) throw invalidInput("backup", "range");
   if (typeof o.sink !== "function") throw invalidInput("backup", "type");
   if (typeof o.schemaVersion !== "string" || typeof o.userId !== "string" || o.userId.length === 0) throw invalidInput("backup", "type");
+  if (mode === "plaintext" && (o.allowPlaintext !== true || typeof o.onPlaintextExport !== "function")) throw backupInvalid("plaintext");
+  if (typeof o.signer !== "object" || o.signer === null) throw invalidInput("backup", "type");
   const signerPublic = signingPublicKey(o.signer.suite, o.signer.secretKey);
   const signerSecret = new Uint8Array(o.signer.secretKey);
   const backupId = randomBytes(32);
   const createdAt = o.now;
   let keys: CommitKeys | undefined;
   let header: Bytes;
+  try {
   if (mode === "plaintext") {
-    if (o.allowPlaintext !== true || typeof o.onPlaintextExport !== "function") throw backupInvalid("plaintext");
-    await o.onPlaintextExport({ type: "e2ee.backup.plaintext_export", backupId: base64url(backupId), userId: o.userId, createdAt, schemaVersion: o.schemaVersion });
+    const hook = o.onPlaintextExport!;
+    await guardAsync(() => hook({ type: "e2ee.backup.plaintext_export", backupId: base64url(backupId), userId: o.userId, createdAt, schemaVersion: o.schemaVersion }), () => backupInvalid("plaintext"));
     header = encodeHeader({ mode, backupId, kdf: "", chunkSize, createdAt });
   } else {
     checkKey(o.key);
@@ -225,8 +239,17 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
     const core = encodeHeader({ mode, backupId, kdf, chunkSize, createdAt });
     header = encodeHeader({ mode, backupId, kdf, chunkSize, createdAt, kc: commitment(keys, BACKUP_COMMIT, core) });
   }
+  } catch (e) {
+    zeroize(signerSecret, keys?.encKey, keys?.commitKey);
+    throw e;
+  }
   const headerHash = sha256(header);
-  await o.sink(concat(MAGIC, u32(header.length), header));
+  try {
+    await o.sink(concat(MAGIC, u32(header.length), header));
+  } catch (e) {
+    zeroize(signerSecret, keys?.encKey, keys?.commitKey);
+    throw e;
+  }
 
   // Pending plaintext as parts (one copy per emitted chunk, not per record).
   let parts: Uint8Array[] = [];
@@ -238,8 +261,19 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
   let bytes = 0;
   let done = false;
   let busy = false;
+  /** Set once an operation failed after changing the output: the writer refuses everything from then on. */
+  let failed = false;
+  /** Whether the current operation changed the output (buffered or emitted bytes). */
+  let touched = false;
+  const wipe = () => {
+    zeroize(signerSecret, keys?.encKey, keys?.commitKey);
+    for (const p of parts) zeroize(p);
+    parts = [];
+    pendingLen = 0;
+  };
 
   const emit = async (plain: Uint8Array, last: boolean) => {
+    touched = true;
     let out: Bytes;
     if (keys) out = await aesGcmEncrypt(keys.encKey, chunkNonce(index, last), plain, chunkAad(headerHash, index, last), o.provider ? { provider: o.provider } : {});
     else out = new Uint8Array(plain);
@@ -247,6 +281,7 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
     await o.sink(concat(Uint8Array.of(last ? 1 : 0), u32(out.length), out));
   };
   const push = async (b: Uint8Array) => {
+    touched = true;
     parts.push(b);
     pendingLen += b.length;
     // Emit full chunks only while more than one chunk is buffered: the last chunk is always the one `finish` emits.
@@ -263,10 +298,18 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
   };
   const record = async (type: number, payload: Uint8Array) => push(concat(Uint8Array.of(type), u32(payload.length), payload));
   const guardBusy = async <T>(f: () => Promise<T>): Promise<T> => {
-    if (done || busy) throw invalidInput("backup", "mismatch");
+    if (done || busy || failed) throw invalidInput("backup", "mismatch");
     busy = true;
+    touched = false;
     try {
       return await f();
+    } catch (e) {
+      // Records of an unfinished entry are already out (or buffered): no retry can make this archive valid.
+      if (touched) {
+        failed = true;
+        wipe();
+      }
+      throw e;
     } finally {
       busy = false;
     }
@@ -274,6 +317,7 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
   const entry = async (kind: BackupEntryKind, name: string, contentType: string | undefined, body: (data: (b: Uint8Array) => Promise<void>) => Promise<number | undefined>) => {
     if (typeof name !== "string" || !NAME.test(name)) throw invalidInput("entry", "format");
     if (contentType !== undefined && (typeof contentType !== "string" || contentType.length > 255)) throw invalidInput("entry", "format");
+    if (entries.length >= BACKUP_LIMITS.entries) throw invalidInput("entry", "range");
     const at = entries.length;
     await record(REC.entry, utf8(encodeJsonStable({ index: at, kind, name, ...(contentType !== undefined ? { contentType } : {}) })));
     const h = nobleSha256.create();
@@ -311,6 +355,8 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
             if (r.files !== undefined && (!Array.isArray(r.files) || r.files.some((f) => typeof f !== "string"))) throw invalidInput("entry", "format");
             const line = encodeJsonStable({ id: r.id, fields: r.fields, ...(r.files && r.files.length ? { files: [...new Set(r.files)].sort() } : {}) });
             const b = utf8(line + "\n");
+            // What the importer accepts (a row's bytes, newline excluded): never a backup it would refuse.
+            if (b.length - 1 > BACKUP_LIMITS.rowLine) throw invalidInput("entry", "length");
             batch.push(b);
             batchLen += b.length;
             if (batchLen >= BACKUP_LIMITS.dataRecord) await flush();
@@ -348,6 +394,7 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
           entries,
         };
         const mbytes = utf8(encodeJsonStable(manifest));
+        if (mbytes.length > BACKUP_LIMITS.manifest) throw invalidInput("backup", "length");
         await record(REC.manifest, mbytes);
         await record(REC.signature, sign(o.signer.suite, signerSecret, SIG_CONTEXT, mbytes));
         await emit(concat(...parts), true);
@@ -357,6 +404,12 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
         zeroize(signerSecret, keys?.encKey, keys?.commitKey);
         return manifest;
       }),
+    abort: () => {
+      if (done) return;
+      done = true;
+      failed = true;
+      wipe();
+    },
   };
 }
 
@@ -382,29 +435,51 @@ export type ReadBackupInput = {
 
 export type VerifiedBackup = { manifest: BackupManifest; signer: SignatureKey };
 
-/** Pulls exact byte counts out of an async iterable of chunks. */
+/**
+ * Pulls exact byte counts out of an async iterable of chunks: each `take` fills an exact-size buffer from the source's
+ * fragments (each byte copied once), keeping only the unused tail of the latest fragment.
+ */
 class Reader {
-  private buf: Uint8Array = new Uint8Array(0);
-  private at = 0;
+  private tail: Uint8Array = new Uint8Array(0);
+  private eof = false;
   private readonly it: AsyncIterator<Uint8Array> | Iterator<Uint8Array>;
   constructor(src: AsyncIterable<Uint8Array> | Iterable<Uint8Array>) {
     this.it = Symbol.asyncIterator in src ? (src as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]() : (src as Iterable<Uint8Array>)[Symbol.iterator]();
   }
   /** `n` bytes, or null at a clean end of input before any of them. Throws `truncated` mid-way. */
   async take(n: number): Promise<Bytes | null> {
-    while (this.buf.length - this.at < n) {
+    if (this.tail.length >= n) {
+      const out = this.tail.slice(0, n);
+      this.tail = this.tail.subarray(n);
+      return out;
+    }
+    const out = new Uint8Array(n);
+    let got = 0;
+    for (;;) {
+      const k = Math.min(this.tail.length, n - got);
+      out.set(this.tail.subarray(0, k), got);
+      got += k;
+      this.tail = this.tail.subarray(k);
+      if (got === n) return out;
       const r = await this.it.next();
       if (r.done) {
-        if (this.buf.length - this.at === 0) return null;
+        this.eof = true;
+        if (got === 0) return null;
         throw backupInvalid("truncated");
       }
       if (!(r.value instanceof Uint8Array)) throw backupInvalid("format");
-      this.buf = concat(this.buf.subarray(this.at), r.value);
-      this.at = 0;
+      this.tail = r.value;
     }
-    const out = this.buf.slice(this.at, this.at + n);
-    this.at += n;
-    return out;
+  }
+  /** Closes the source when a pass stops before its end (a file handle released in a generator's `finally`). */
+  async close(): Promise<void> {
+    if (this.eof) return;
+    this.eof = true;
+    try {
+      await this.it.return?.();
+    } catch {
+      // the pass's own outcome wins
+    }
   }
 }
 
@@ -463,10 +538,19 @@ function parseManifest(b: Uint8Array): BackupManifest {
   return x;
 }
 
-/** One full read of the backup (see the module comment). `hooks`: the restore pass. */
+/** One full read of the backup (see the module comment). `hooks`: the restore pass. The source is closed however it ends. */
 async function pass(o: ReadBackupInput, hooks: SinkHooks | null, expectManifest: Bytes | null): Promise<Pass> {
   const src = o.source();
+  if (typeof src !== "object" || src === null || !(Symbol.asyncIterator in src || Symbol.iterator in src)) throw backupInvalid("format");
   const r = new Reader(src);
+  try {
+    return await readPass(o, r, hooks, expectManifest);
+  } finally {
+    await r.close();
+  }
+}
+
+async function readPass(o: ReadBackupInput, r: Reader, hooks: SinkHooks | null, expectManifest: Bytes | null): Promise<Pass> {
   const magic = await r.take(MAGIC.length);
   if (!magic || !constantTimeEqual(magic, MAGIC)) throw backupInvalid("format");
   const hl = await r.take(4);
@@ -536,14 +620,16 @@ async function pass(o: ReadBackupInput, hooks: SinkHooks | null, expectManifest:
     let start = 0;
     for (let i = 0; i < b.length; i++) {
       if (b[i] !== 0x0a) continue;
+      // The row's bytes (newline excluded) against the limit BEFORE they are joined and parsed: exactly at it passes.
+      if (e.line.length + (i - start) > BACKUP_LIMITS.rowLine) throw backupInvalid("format");
       const line = concat(e.line, b.subarray(start, i));
       e.line = new Uint8Array(0);
       onRowsLine(e, line);
       start = i + 1;
     }
     if (start < b.length) {
+      if (e.line.length + (b.length - start) > BACKUP_LIMITS.rowLine) throw backupInvalid("format");
       e.line = concat(e.line, b.subarray(start));
-      if (e.line.length > BACKUP_LIMITS.rowLine) throw backupInvalid("format");
     }
   };
   const records = async (): Promise<void> => {
@@ -566,6 +652,7 @@ async function pass(o: ReadBackupInput, hooks: SinkHooks | null, expectManifest:
           } catch {
             throw backupInvalid("format");
           }
+          if (typeof j !== "object" || j === null || Array.isArray(j)) throw backupInvalid("format");
           if (j.index !== computed.length || (j.kind !== "rows" && j.kind !== "file") || typeof j.name !== "string" || !NAME.test(j.name) || (j.contentType !== undefined && typeof j.contentType !== "string")) throw backupInvalid("format");
           if (computed.length >= BACKUP_LIMITS.entries) throw backupInvalid("format");
           cur = { index: j.index as number, kind: j.kind, name: j.name, ...(j.contentType !== undefined ? { contentType: j.contentType as string } : {}), hash: nobleSha256.create(), size: 0, rows: 0, line: new Uint8Array(0), files: new Set() };
@@ -697,8 +784,10 @@ export interface BackupSink {
 
 /**
  * Verifies the backup (a full pass), then reads it again and restores it through `sink`: each entry's bytes go to its
- * writer and `commit()` runs only once the entry's SHA-256 matched the verified manifest; on any mismatch the entry is
- * `abort()`ed and the restore throws. Returns the verified manifest.
+ * writer as they are read (`write`, BEFORE its hash is known) and `commit()` runs only once the entry's SHA-256 matched
+ * the verified manifest; on any mismatch the entry is `abort()`ed and the restore throws. So a sink must keep what
+ * `write` gets STAGED (a temporary file, a buffer) and make it visible only in `commit()`. An entry whose kind, name or
+ * content type differs from the verified manifest is refused before `begin`. Returns the verified manifest.
  */
 export async function restoreBackup(o: ReadBackupInput & { sink: BackupSink }): Promise<VerifiedBackup> {
   checkRead(o);
@@ -713,7 +802,9 @@ export async function restoreBackup(o: ReadBackupInput & { sink: BackupSink }): 
       {
         begin: async (e) => {
           const m = expected[e.index];
-          if (!m || m.kind !== e.kind || m.name !== e.name) throw backupInvalid("manifest");
+          // Everything the sink is told comes from the VERIFIED manifest's view of this entry (a source that changed
+          // between the passes cannot slip in another content type for the same bytes).
+          if (!m || m.kind !== e.kind || m.name !== e.name || m.contentType !== e.contentType) throw backupInvalid("manifest");
           wi = e.index;
           w = await o.sink.begin({ index: e.index, kind: e.kind, name: e.name, ...(e.contentType !== undefined ? { contentType: e.contentType } : {}) });
         },
@@ -723,9 +814,9 @@ export async function restoreBackup(o: ReadBackupInput & { sink: BackupSink }): 
         end: async (done) => {
           const m = expected[wi]!;
           if (done.sha256 !== m.sha256 || done.size !== m.size) throw backupInvalid("hash");
-          const cur = w!;
+          // `w` stays set until the commit succeeded: a commit that fails (a rename) is still aborted below.
+          await w!.commit();
           w = null;
-          await cur.commit();
         },
       },
       sha256(first.manifestBytes),
@@ -746,8 +837,8 @@ export async function restoreBackup(o: ReadBackupInput & { sink: BackupSink }): 
 }
 
 /**
- * A sink that keeps restored entries in memory (small backups, tests): rows parsed per table, files as bytes. Only
- * committed entries appear.
+ * A sink that keeps restored entries in memory (small backups, tests): rows parsed per table (several entries of one
+ * table add up, in order), files as bytes. Only committed entries appear.
  */
 export function memoryBackupSink(): BackupSink & { rows: Map<string, BackupRow[]>; files: Map<string, { data: Bytes; contentType?: string }> } {
   const rows = new Map<string, BackupRow[]>();
@@ -763,7 +854,7 @@ export function memoryBackupSink(): BackupSink & { rows: Map<string, BackupRow[]
         },
         commit: () => {
           if (e.kind === "file") files.set(e.name, { data: staged, ...(e.contentType !== undefined ? { contentType: e.contentType } : {}) });
-          else rows.set(e.name, parseRows(staged));
+          else rows.set(e.name, [...(rows.get(e.name) ?? []), ...parseRows(staged)]);
         },
         abort: () => {
           zeroize(staged);

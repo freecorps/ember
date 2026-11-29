@@ -126,8 +126,9 @@ export type E2eeGrantReason = (typeof E2EE_GRANT_REASONS)[number];
 export const E2EE_PAIRING_REASONS = ["expired", "used", "attempts", "sas", "identity", "protocol", "aborted", "append"] as const;
 export type E2eePairingReason = (typeof E2EE_PAIRING_REASONS)[number];
 /**
- * Why a `.ember-backup` was refused (`backup.ts`), always before the entry it concerns is handed over. `format`: not a
- * backup of this version, or bytes past its end; `truncated`: it ends before its last chunk; `signature`: no manifest
+ * Why a `.ember-backup` was refused (`backup.ts`), always before the entry it concerns is COMMITTED (its bytes may
+ * already sit, staged, in the sink's writer: a sink keeps them staged until `commit`). `format`: not a backup of this
+ * version, or bytes past its end; `truncated`: it ends before its last chunk; `signature`: no manifest
  * signature, or one that does not verify; `signer`: signed by a key the caller does not trust; `hash`: an entry whose
  * SHA-256 is not the manifest's; `manifest`: entries, counts or order that differ from the manifest (or a manifest
  * that changed between the verification pass and the restore pass); `files`: a row naming a `FileId` that is not in
