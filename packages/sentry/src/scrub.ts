@@ -14,9 +14,11 @@
 // - all of these also percent-encoded (once or more: `%23k%3D…`, `%2523k%253D…`, `%5Fbi_…`, URL-encoded JSON), as
 //   HTML entities (`&#35;`, `&amp;`, `&num;`…) or as `\u00XX` escapes: such a string comes back DECODED (ASCII
 //   escapes only, at most 3 rounds) with the secret filtered, the original only when its decoded form holds nothing.
+//   The escapes may fall anywhere, the marker included (`_bi%5Femail`, `#&#107;=`, `%23%6B%3D`, an envelope encoded
+//   whole): the pre-check also looks at the decoded form of a string, and of the event, that holds `%`, `&` or `\`.
 // The E2EE package's own errors already carry no secret (fixed messages, closed labels); this covers what the APP
-// puts in events. Pure: no Cloudflare or Node APIs; the pre-check is substring tests over the serialized event, and
-// every pattern runs in linear time. The result is the event's JSON shape (what an SDK sends): class instances become
+// puts in events. Pure: no Cloudflare or Node APIs; the pre-check is substring tests over the serialized event (and its
+// decoded form), and every pattern runs in linear time. The result is the event's JSON shape (what an SDK sends): class instances become
 // plain objects, as JSON.stringify makes them.
 
 export const E2EE_REDACTED = "[e2ee]";
@@ -68,6 +70,14 @@ function decodeRound(s: string): string {
     )
     .replace(/\\(?:u00([0-7][0-9a-f])|x([0-7][0-9a-f]))/gi, (m, u: string | undefined, x: string | undefined) => ascii(parseInt((u ?? x)!, 16), m));
 }
+/**
+ * The gate of one string: `mayHoldE2ee` of it, and when it holds an escape character (`%`, `&`, `\`) of its decoded
+ * form too (`normalize`, linear): a marker that only shows once decoded (`_bi%5Femail`, `#&#107;=`, `%23%6B%3D`, a
+ * fully percent-encoded or HTML-entity envelope) used to skip the decoded scrub (PR 8 re-check S2).
+ */
+const ESCAPES = /[%&\\]/;
+const mayHold = (s: string): boolean => mayHoldE2ee(s) || (ESCAPES.test(s) && mayHoldE2ee(normalize(s)));
+
 /** `s` decoded until stable, at most 3 rounds (`%2523` is 2): what `scrubString` also looks at. */
 function normalize(s: string): string {
   let n = s;
@@ -117,7 +127,7 @@ function redactEnvelopes(s: string): string | null {
 
 function scrubString(x: string): string {
   const s = scrubPlain(x);
-  if (!mayHoldE2ee(s)) return s;
+  if (!mayHold(s)) return s;
   // The same text with its ASCII escapes decoded: what only shows there comes back decoded and filtered.
   const n = normalize(s);
   if (n === s) return s;
@@ -167,6 +177,17 @@ export function scrubE2ee<T>(event: T): T {
   } catch {
     return event;
   }
-  if (!json || !mayHoldE2ee(json)) return event;
+  if (!json || !mayHoldEvent(json)) return event;
   return scrubValue(event, 0) as T;
+}
+
+/**
+ * The whole event's gate, as the per-string one (`mayHold`) over its JSON, and over that JSON with its own escaping of
+ * backslashes undone: `JSON.stringify` writes a string's `\u005f` as `\\u005f`, which decodes to `\_`, not `_`.
+ * Linear (two `normalize` passes at most); a false positive only costs a walk.
+ */
+function mayHoldEvent(json: string): boolean {
+  if (mayHoldE2ee(json)) return true;
+  if (!ESCAPES.test(json)) return false;
+  return mayHoldE2ee(normalize(json)) || (json.includes("\\\\") && mayHoldE2ee(normalize(json.replace(/\\\\/g, "\\"))));
 }

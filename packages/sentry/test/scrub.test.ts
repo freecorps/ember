@@ -160,6 +160,45 @@ describe("E2EE scrubbing at ingest", () => {
     });
   }
 
+  // Third fix round (re-check S2, CodeRabbit r4733696668): markers that exist only in encoded form used to skip the
+  // gate (it ran on the string before decoding), so the decoded scrub never ran.
+  const encodedOnly: Record<string, string> = {
+    biPercentBoth: `_bi%5Femail%3D${SECRET}`,
+    biPercentAll: `%5Fbi%5Femail%3D${SECRET}`,
+    biLowbar: `_bi&lowbar;email=${SECRET}`,
+    biDecimalEntity: `_bi&#95;email=${SECRET}`,
+    biHexEntity: `_bi&#x5f;email: ${SECRET}`,
+    biUnicodeColon: `_bi\\u005femail: ${SECRET}`,
+    biHexEscape: `_bi\\x5femail: ${SECRET}`,
+    biPlainColon: `_bi_email: ${SECRET}`,
+    envelopeAllPercent: [...`{"__e2ee":1,"ct":"${SECRET}"}`].map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, "0").toUpperCase()}`).join(""),
+    envelopeHtmlEntities: `{&quot;__e&#50;ee&quot;:1,&quot;ct&quot;:&quot;${SECRET}&quot;}`,
+    linkKeyEntity: `https://a/#&#107;=${SECRET}`,
+    linkKeyAllPercent: `https://a/%23%6B%3D${SECRET}`,
+    linkKeyOneEncoded: `https://a/#%6B=${SECRET}`,
+    linkKeyTriplePercent: `https://a/%252523k%25253D${SECRET}`,
+  };
+  /** What a reader of the stored event can decode (a secret that is itself encoded counts as leaked). */
+  const readable = (s: string) => {
+    let x = s;
+    for (let i = 0; i < 4; i++) x = x.replace(/%([0-9a-f]{2})/gi, (_m, h: string) => String.fromCharCode(parseInt(h, 16))).replace(/&#(\d+);/g, (_m, d: string) => String.fromCharCode(Number(d))).replace(/&quot;/g, '"').replace(/\\(?:u00|x)([0-9a-f]{2})/gi, (_m, h: string) => String.fromCharCode(parseInt(h, 16)));
+    return x;
+  };
+  for (const [name, text] of Object.entries(encodedOnly)) {
+    it(`filters ${name}, a marker that shows only once decoded (S2), in values, names and alone`, () => {
+      for (const event of [{ message: text }, { extra: { [text]: 1 } }, { a: { b: [text] } }]) {
+        expect(readable(JSON.stringify(event)), "the probe holds the secret").toContain(SECRET);
+        const out = readable(JSON.stringify(scrubE2ee(event)));
+        expect(out, JSON.stringify(event)).not.toContain(SECRET);
+      }
+    });
+  }
+
+  it("a clean event with escapes is still returned as the same object (no walk, no copy)", () => {
+    const clean = { message: "caf%C3%A9 &amp; 100%25 \\n C:\\x", extra: { url: "https://a/?q=%7B%7D#top" } };
+    expect(scrubE2ee(clean)).toBe(clean);
+  });
+
   it("a string that only leaks once decoded comes back decoded and filtered; a clean one is left as it is", () => {
     expect(scrubE2ee({ m: `go https%3A%2F%2Fb%2F%2523k%253D${SECRET} now` }).m).toBe("go https://b/#k=[Filtered] now");
     expect(scrubE2ee({ m: "caf%C3%A9 &amp; 100%25 #k" }).m).toBe("caf%C3%A9 &amp; 100%25 #k");
@@ -180,6 +219,12 @@ describe("E2EE scrubbing at ingest", () => {
       "{ __e2ee: '".repeat(MiB / 11),
       "{'".repeat(MiB / 2) + "__e2ee:",
       "%5Fbi_".repeat(MiB / 6),
+      // Re-check S2: the decoded gate on hostile encoded input.
+      "%5Fbi%5F".repeat(MiB / 8),
+      "&#107;&#61;%23".repeat(MiB / 14),
+      "%252523k%25253D".repeat(MiB / 15),
+      "\\\\u005f".repeat(MiB / 8),
+      "&lowbar;".repeat(MiB / 8) + "bi&lowbar;x=",
     ];
     for (const h of hostile) {
       // The best of two runs: about 80 ms each on a laptop, linear in the size; a quadratic one takes minutes. One run

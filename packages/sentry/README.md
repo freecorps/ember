@@ -78,13 +78,17 @@ request). The scrubber is **best effort over the notations it recognises**:
   `_bi_x: …` or `_bi_x => …` inside text, a name of any length;
 - a link key in a URL fragment becomes `k=[Filtered]`, first or not (`#k=`, `#x=1&k=`, `#x=1;k=`, `# k=`), in values
   and in property names;
-- all of these also percent-encoded once or more (`%23k%3D`, `%2523k%253D`, `%5Fbi_`, URL-encoded JSON), as HTML
-  entities (`&#35;`, `&amp;`, `&num;`…) or as `\u00XX` escapes: such a string comes back decoded (ASCII escapes only,
-  at most 3 rounds) with the secret filtered;
+- all of these also written with ASCII escapes, up to 3 rounds deep (`%2523` is 2, `%252523` is 3), wherever the
+  escapes fall, the marker included: percent-encoding (`%23k%3D`, `%23%6B%3D`, `#%6B=`, `_bi%5Femail%3D`, a fully
+  percent-encoded envelope, URL-encoded JSON), HTML entities (`&#35;`, `&#107;`, `&amp;`, `&num;`, `&lowbar;`, `&#95;`,
+  `{&quot;__e&#50;ee&quot;:…}`) and `\u00XX` / `\xXX` escapes (`_bi\u005femail`), mixed or not: such a string comes back
+  decoded (ASCII escapes only) with the secret filtered. A fourth round of encoding, a non-ASCII escape or any other
+  encoding (base64, punycode, a custom one) is not decoded and passes;
 - a subtree deeper than 64 levels becomes `"[Truncated]"` (never passed through unscrubbed).
 
-Every check runs in linear time (substring pre-check, patterns without backtracking): a hostile 1 MiB event cannot
-burn the CPU.
+Every check runs in linear time (a substring pre-check of the event and of its decoded form, patterns without
+backtracking): a hostile 1 MiB event cannot burn the CPU (measured: about 4× the time for 4× the size from 256 KiB to
+1 MiB, at most ~150 ms at 1 MiB on a laptop for the worst encoded inputs).
 
 The scrubbed event is its JSON shape (class instances as plain objects, as an SDK serializes them). `scrubE2ee` is also
 exported (root and `/client`) to use in an SDK's `beforeSend`. It does not recognise every notation an app could invent
