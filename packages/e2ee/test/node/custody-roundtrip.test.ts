@@ -13,12 +13,13 @@ import { emberTest } from "@freecorps/ember-testing";
 import { afterEach, describe, expect, it } from "vitest";
 import { createBackup, memoryBackupSink, resealRow, restoreBackup } from "../../src/backup.ts";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
-import { concat, hmacSha256, randomBytes, sha256 } from "../../src/crypto/index.ts";
+import { concat, generateHpkeKeyPair, generateSigningKeyPair, hmacSha256, randomBytes, sha256 } from "../../src/crypto/index.ts";
+import { hpkeSuiteOf } from "../../src/keys.ts";
 import { addDeviceEvent, newDevice, sealPasskeySlot, sealPassphraseSlot, setupEncryptedAccount, unlockVault, unlockWithPasskey, webLocalSlot, type KeyValueStore, type VaultSlotRow, type WebAuthnCredentials } from "../../src/custody/index.ts";
 import { openEnvelope, sealEnvelope } from "../../src/envelope-crypto.ts";
 import { base64url, fromBase64url } from "../../src/grants.ts";
 import { joinPairing, PAIRING_CHANNEL_PREFIX, pairingChannel, startPairing } from "../../src/pairing.ts";
-import { collectSigchainPages, signLink, verifyUserSigchain, type SignedLink } from "../../src/sigchain.ts";
+import { collectSigchainPages, parseSigchainLink, signLink, verifyUserSigchain, type SignedLink } from "../../src/sigchain.ts";
 import { errorOf, fakeRunner } from "../custody-helpers.ts";
 
 const GLOBAL = { shard: "global:main" };
@@ -160,6 +161,53 @@ describe("vault.* in e2eeComponent", () => {
     const v1 = await w.verified("ana");
     expect(v1.state.seq).toBe(3);
     expect(v1.state.devices.get(a.device.deviceId)!.revoked).toBe(true);
+  });
+
+  it("the directory mirrors the verifier's suite and key-version rules: what one refuses, the other refuses (and never more)", async () => {
+    const kem = (k: "x25519" | "x-wing") => ({ kem: k, publicKey: generateHpkeKeyPair(hpkeSuiteOf(k)).publicKey });
+    for (const suite of ["classic", "pq-hybrid"] as const) {
+      const w = world();
+      const a = await setupEncryptedAccount({ userId: "ana", suite, now: 1 });
+      for (const l of a.links) await w.append("ana", l);
+      const master = { suite, secretKey: a.identity.master.secretKey };
+      const links = async () => (await collectSigchainPages("user", (fromSeq) => w.t.withIdentity({ subject: "ana" }).query(w.api.dir.links, { who: "ana", fromSeq } as never, GLOBAL) as never))!.links;
+      const next = async (event: Record<string, unknown>, extra: { suite: "classic" | "pq-hybrid"; secretKey: Uint8Array }[] = [], signers = [master, ...extra]) => {
+        const s = (await w.verified("ana")).state;
+        return signLink({ chain: "user", entity: "ana", chainGen: s.chainGen, seq: s.seq + 1, prevHash: s.head, time: 2, event: event as never, signers });
+      };
+      const both = async (link: SignedLink, what: string | RegExp) => {
+        const chain = await links();
+        expect(() => verifyUserSigchain([...chain, link], { userId: "ana", verificationMode: "tofu-alert" })).toThrow();
+        const got = await code(w.append("ana", link));
+        if (typeof what === "string") expect(got).toBe(`E2eeBadRequest:{"what":"${what}"}`);
+        else expect(got).toMatch(what);
+      };
+      const own = suite === "pq-hybrid" ? "x-wing" : "x25519";
+      // rotate_user_key: the version moves by exactly one (2 skipped, 1 repeated); under pq-hybrid, an X-Wing key.
+      await both(await next({ type: "rotate_user_key", userKey: kem(own), keyVersion: 3 }), "event");
+      await both(await next({ type: "rotate_user_key", userKey: kem(own), keyVersion: 1 }), "event");
+      if (suite === "pq-hybrid") {
+        await both(await next({ type: "rotate_user_key", userKey: kem("x25519"), keyVersion: 2 }), "suite");
+        // add_device under a hybrid Master Key: a classic device, or a hybrid one with a classic encryption key.
+        const classicDev = newDevice("classic");
+        await both(await next(addDeviceEvent(classicDev), [{ suite: "classic", secretKey: classicDev.signing.secretKey }]), "suite");
+        const pqDev = newDevice("pq-hybrid");
+        await both(await next({ ...addDeviceEvent(pqDev), encKey: kem("x25519") }, [{ suite: "pq-hybrid", secretKey: pqDev.signing.secretKey }]), "suite");
+      } else {
+        // upgrade_pq: to an X-Wing User Key, at the next version.
+        const pqMaster = generateSigningKeyPair("pq-hybrid");
+        const up = (userKey: ReturnType<typeof kem>, keyVersion: number) => next({ type: "upgrade_pq", masterKey: { suite: "pq-hybrid", publicKey: pqMaster.publicKey }, userKey, keyVersion }, [{ suite: "pq-hybrid", secretKey: pqMaster.secretKey }]);
+        await both(await up(kem("x25519"), 2), "suite");
+        await both(await up(kem("x-wing"), 5), "event");
+      }
+      // `init` only opens a generation (the link parser already refuses one after seq 1, on both sides).
+      const fresh = await setupEncryptedAccount({ userId: "ana", suite, now: 1 });
+      const init = await next(parseSigchainLink(fresh.links[0]!, "user").event as unknown as Record<string, unknown>, [], [{ suite, secretKey: fresh.identity.master.secretKey }]);
+      await both(init, /^E2eeSigchainInvalid:.*"format"|^E2eeBadRequest:\{"what":"event"\}/);
+      // What the verifier accepts goes through: the next version with the suite's own key.
+      await w.append("ana", await next({ type: "rotate_user_key", userKey: kem(own), keyVersion: 2 }));
+      expect((await w.verified("ana")).state.userKeyVersion).toBe(2);
+    }
   });
 });
 

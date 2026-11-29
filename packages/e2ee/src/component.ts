@@ -586,8 +586,29 @@ function appendUserLink(ctx: AnyCtx, t: DirTables, userId: string, link: SignedL
   const signedBy: SignatureKey[] | null =
     e.type === "init" || e.type === "recovery_reset" ? [e.masterKey] : !master ? null : e.type === "add_device" ? [master, e.signingKey] : e.type === "upgrade_pq" ? [master, e.masterKey] : [master];
   if (!signedBy || !linkSignedBy(p, signedBy)) throw badRequest("signature");
-  // The verifier's device rules (`verifyUserSigchain`), on the server's rows: a device id is added once per generation
-  // (a revoked one stays taken), and only an active device is revoked. Refused here, the chain never stops verifying.
+  // The verifier's event rules (`verifyUserSigchain`), on the server's rows, with its exact semantics (never stricter):
+  // `init` / `recovery_reset` only open a generation; a hybrid Master Identity Key comes with X-Wing keys (its
+  // devices' too) and only hybrid devices; a key version moves by exactly one; `upgrade_pq` goes classic → hybrid
+  // with an X-Wing User Key. Every link the verifier would refuse for these is refused here, so an append never
+  // leaves the chain unverifiable for them (the signature and position checks above, the device checks below).
+  const opens = e.type === "init" || e.type === "recovery_reset";
+  if (opens !== (p.seq === 1)) throw badRequest("event");
+  if (opens && e.masterKey.suite === "pq-hybrid" && e.userKey.kem !== "x-wing") throw badRequest("suite");
+  if (!opens && summary) {
+    const pq = summary.masterSuite === "pq-hybrid";
+    const version = summary.userKeyVersion as number;
+    if (e.type === "add_device" && pq && (e.signingKey.suite !== "pq-hybrid" || (e.encKey !== undefined && e.encKey.kem !== "x-wing"))) throw badRequest("suite");
+    if (e.type === "rotate_user_key") {
+      if (e.keyVersion !== version + 1) throw badRequest("event");
+      if (pq && e.userKey.kem !== "x-wing") throw badRequest("suite");
+    }
+    if (e.type === "upgrade_pq") {
+      if (pq || e.masterKey.suite !== "pq-hybrid" || e.userKey.kem !== "x-wing") throw badRequest("suite");
+      if (e.keyVersion !== version + 1) throw badRequest("event");
+    }
+  }
+  // The device rules: a device id is added once per generation (a revoked one stays taken), and only an active device
+  // is revoked.
   if (summary && (e.type === "add_device" || e.type === "revoke_device")) {
     const d = db
       .query(t.devices)
