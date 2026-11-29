@@ -1001,8 +1001,10 @@ function rekeyAndMigrationFunctions() {
   return {
     migrations: {
       /**
-       * Starts (or resumes) the job `name` in this shard. Running: nothing changes. Done: nothing unless `restart`
-       * (cursor and counters cleared). Paused, failed or canceled: running again from its cursor. Every start bumps
+       * Starts (or resumes) the job `name` in this shard. Running: nothing changes. Done (or `restart`): a fresh pass
+       * from the start of the table (cursor, counters and `pending` cleared): what was done may not be any more (a later
+       * epoch rotation, a member removed, `forced` asked now), and a clean pass is cheap (it ends `done` again). Paused,
+       * failed or canceled: running again from its cursor. `forced` is recorded on every start. Every start bumps
        * `run`: a step of an older run writes nothing.
        */
       begin: mutation({
@@ -1028,7 +1030,6 @@ function rekeyAndMigrationFunctions() {
           // A job is driven by one side: a client runner never joins (nor advances) a server-side job, nor the reverse.
           // Only a restart moves it to the other side.
           if (r && (r.side ?? "server") !== a.side && !a.restart && r.state !== "done") throw conflict("side");
-          if (r && r.state === "done" && !a.restart) return jobStatus(r) as never;
           if (r && r.state === "running" && !a.restart) {
             // A server-side job keeps its step chain, unless its lease ran out (a step lost to an eviction: no chain
             // left, a new `run` starts one). A client-side job is taken over by the new runner (a new `run`): the
@@ -1036,7 +1037,7 @@ function rekeyAndMigrationFunctions() {
             const stale = a.leaseMs !== undefined && c.now - (r.updatedAt as number) > a.leaseMs;
             if (r.side !== "client" && !stale) return jobStatus(r) as never;
           }
-          const fresh = !r || a.restart === true;
+          const fresh = !r || a.restart === true || r.state === "done";
           const doc = {
             orgId: a.orgId,
             name: a.name,
