@@ -61,7 +61,7 @@ async function world(o: Parameters<typeof makeApp>[0] = {}) {
   const t = emberTest({ schema: w.schema, modules: w.modules, app: w.app, replicas, now: 1_800_000_000_000 });
   await t.seedReplica("auth:organization", [{ id: "acme", name: "Acme" }], ORG);
   await t.seedReplica("auth:member", [{ id: "m1", userId: "ana", organizationId: "acme", role: "owner" }, { id: "m2", userId: "bob", organizationId: "acme", role: "member" }], ORG);
-  const { witness, clock } = newWitness();
+  const { witness, clock } = newWitness({ directoryMode: o.directoryMode ?? "replicated" });
   clock.now = t.now();
   return { ...w, t, witness, clock };
 }
@@ -173,7 +173,7 @@ describe("e2eeComponent: Key Transparency", () => {
 
   it("kt.submit relays every batch to the install's witness (witnessUrl)", async () => {
     const w = await world({ witnessUrl: "https://witness.test/v1" });
-    const handler = witnessHttpHandler(w.witness, { base: "/v1" });
+    const handler = witnessHttpHandler(w.witness, { base: "/v1", allowAnySubmitter: true });
     vi.stubGlobal("fetch", (u: string, init?: RequestInit) => handler(new Request(u, init)));
     const ana = ktUser("ana", w.t.now());
     for (const l of ana.chain) await as(w, "ana").mutation(w.api.chain.appendUser, { link: l }, GLOBAL);

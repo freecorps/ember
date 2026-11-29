@@ -68,7 +68,7 @@ import { isOwnErrorCode } from "./errors.ts";
 import { idFits } from "./codec.ts";
 import { checkOrgLink, checkResetShape, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent } from "./sigchain.ts";
 import { directoryLogId, orgLogId } from "./kt/core.ts";
-import { ktAssertionRefused, ktFunctions, ktOnAppend, ktTables, vKtConfig, type KtConfig } from "./kt/log.ts";
+import { ktAssertionRefused, ktFunctions, ktOnAppend, ktTables, ktValveRefused, vKtConfig, type KtConfig } from "./kt/log.ts";
 
 // ------------------------------------------------------------------------------------------------ schema
 
@@ -575,8 +575,9 @@ function appendUserLink(ctx: AnyCtx, t: DirTables, userId: string, link: SignedL
   const db = dbOf(ctx);
   const e = p.event as UserEvent;
   if (e.type === "recovery_reset" && (configOf(ctx).allowUserRecoveryReset !== true || !reauthenticated)) throw forbidden("recovery-reset");
-  // With `kt.idpKeys`, the IdP assertion of an `init` / `recovery_reset` is checked here too (the witness re-checks it).
-  if (ktAssertionRefused(ctx, p)) throw badRequest("assertion");
+  // With `config.kt`, the IdP assertion of an `init` / `recovery_reset` by the witness's own rule (`kt/log.ts`).
+  const ktLog = directoryLogId(t === SHARDED_DIR ? "sharded" : "replicated", userId);
+  if (ktAssertionRefused(ctx, p, ktLog)) throw badRequest("assertion");
   const limits = limitsOf(ctx);
   if (p.body.length > limits.linkBody) throw badRequest("size");
   checkPosition(p, headOf(db, t.chain, "userId", userId));
@@ -593,7 +594,8 @@ function appendUserLink(ctx: AnyCtx, t: DirTables, userId: string, link: SignedL
     e.type === "init" || e.type === "recovery_reset" ? [e.masterKey] : !master ? null : e.type === "add_device" ? [master, e.signingKey] : e.type === "upgrade_pq" ? [master, e.masterKey] : [master];
   if (!signedBy || !linkSignedBy(p, signedBy)) throw badRequest("signature");
   db.insert(t.chain, { userId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: p.event.type, body: p.body, sigs: p.sigs, at: ctx.now, by: userId });
-  ktOnAppend(ctx, directoryLogId(t === SHARDED_DIR ? "sharded" : "replicated", userId), "user", userId);
+  const ktRefused = ktOnAppend(ctx, ktLog, "user", userId, p);
+  if (ktRefused) throw badRequest(ktRefused);
   const base = { userId, chainGen: p.chainGen, seq: p.seq, head: p.hash, updatedAt: ctx.now, linkCount: linkCount + 1 };
   if (e.type === "init" || e.type === "recovery_reset") {
     const doc = { ...base, masterSuite: e.masterKey.suite, masterKeyId: signingKeyId(e.masterKey), masterKey: new Uint8Array(e.masterKey.publicKey), userKem: e.userKey.kem, userKey: new Uint8Array(e.userKey.publicKey), userKeyVersion: 1 };
@@ -863,7 +865,8 @@ export const functions = {
         } else if (e.type === "recovery_reset") {
           if (!checkOrgReset(cur, p, e)) {
             const valve = configOf(c).orgResetWithoutQuorum;
-            if (!valve || !Number.isSafeInteger(valve.delayMs) || valve.delayMs < E2EE_MIN_RESET_DELAY_MS) throw forbidden("quorum");
+            // With `config.kt`, also refused when the witness does not take such a reset (`kt/log.ts`).
+            if (!valve || !Number.isSafeInteger(valve.delayMs) || valve.delayMs < E2EE_MIN_RESET_DELAY_MS || ktValveRefused(c, orgLogId(a.orgId))) throw forbidden("quorum");
             const same = pending !== null && constantTimeEqual(pending.hash as Bytes, p.hash);
             if (pending && !same) throw conflict("reset");
             if (!pending) {
@@ -881,7 +884,8 @@ export const functions = {
         // Any link taken (signed by a key the chain authorizes, or a reset) ends a pending reset.
         if (pending) db.delete(pending._id);
         db.insert("org_sigchain", { orgId: a.orgId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: e.type, body: p.body, sigs: p.sigs, at: c.now, by: a.actor.userId });
-        ktOnAppend(c, orgLogId(a.orgId), "org", a.orgId);
+        const ktRefused = ktOnAppend(c, orgLogId(a.orgId), "org", a.orgId, p);
+        if (ktRefused) throw badRequest(ktRefused);
         if (cur) db.replace(cur._id, next);
         else db.insert("org_state", next);
         applyOrgLink(c, a.orgId, p);

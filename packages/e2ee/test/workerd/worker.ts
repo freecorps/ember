@@ -103,7 +103,7 @@ export class Witness extends DurableObject {
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env as never);
     const storage = sqlWitnessStorage(ctx.storage.sql, (fn) => ctx.storage.transactionSync(fn));
-    this.handler = witnessHttpHandler(createReferenceWitness({ storage, idpKeys: KT_IDP_KEYS }));
+    this.handler = witnessHttpHandler(createReferenceWitness({ storage, idpKeys: KT_IDP_KEYS }), { allowAnySubmitter: true });
   }
   override fetch(req: Request): Promise<Response> {
     return this.handler(req);

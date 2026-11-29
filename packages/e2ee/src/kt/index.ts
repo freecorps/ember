@@ -6,7 +6,7 @@
  * Pure: browsers, React Native, Workers, Node.
  */
 export { assertWitnessForMode, ktCovers, verifyOrgWithKt, verifyUserWithKt, verifyWithKt, type KtResult, type KtStatus, type KtVerifyOptions } from "./verify.ts";
-export { directoryLogId, logNamespace, orgLogId, type KtHead, type KtProofBundle, type KtSubmission, type KtSubmittedEpoch, type KtSubmittedUpdate } from "./core.ts";
+export { directoryLogId, logNamespace, orgLogId, type KtHead, type KtProofBundle, type KtSubmission, type KtSubmittedEpoch, type KtSubmittedUpdate, type KtWitnessPolicy } from "./core.ts";
 export {
   isLogId,
   isSignedSth,

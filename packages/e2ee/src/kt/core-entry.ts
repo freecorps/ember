@@ -6,7 +6,15 @@
 export {
   consistencyBetween,
   directoryLogId,
+  isKtLogIdShape,
+  KT_BATCH_BUDGET,
   KT_LIMITS,
+  KT_WITNESS_MAX_BODY_BYTES,
+  ktAssertionRefusal,
+  ktByteLimits,
+  ktLinkBytes,
+  ktPolicyMismatch,
+  ktWitnessPolicy,
   logNamespace,
   MemoryKtLog,
   nextStep,
@@ -15,7 +23,12 @@ export {
   publishBatch,
   sthAt,
   submissionFrom,
+  type KtAdmissionPolicy,
+  type KtBatchOptions,
   type KtBatchResult,
+  type KtBlockedStep,
+  type KtBlockReason,
+  type KtBudget,
   type KtChainSource,
   type KtHead,
   type KtLimits,
@@ -26,6 +39,7 @@ export {
   type KtSubmission,
   type KtSubmittedEpoch,
   type KtSubmittedUpdate,
+  type KtWitnessPolicy,
 } from "./core.ts";
 export { emptyFrontier, frontierAppend, frontierRoot, isFrontier, MemoryMerkleTree, merkleAppend, merkleConsistencyProof, merkleInclusionProof, merkleRoot, type MerkleFrontier, type MerkleNodeAccessor } from "./merkle.ts";
 export { MemorySmt, smtProve, smtPut, smtStoredRoot, type SmtNode, type SmtStore } from "./smt.ts";

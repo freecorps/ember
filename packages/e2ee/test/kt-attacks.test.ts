@@ -10,6 +10,7 @@ import { generateSigningKeyPair } from "../src/crypto/index.ts";
 import { ktCovers, verifyOrgWithKt, verifyUserWithKt, assertWitnessForMode } from "../src/kt/verify.ts";
 import { compareGossip, decodeGossip, encodeGossip, httpWitness, witnessHttpHandler } from "../src/kt/witness.ts";
 import { signSth, ktPinFromJSON, ktPinToJSON } from "../src/kt/sth.ts";
+import { KT_LIMITS } from "../src/kt/core.ts";
 import { linkRef, signingKeyId, type SignedLink } from "../src/sigchain.ts";
 import { append, makeOrg, memberKey, orgEvent, pub, signer } from "./chains.ts";
 import { rejectsWith } from "./helpers.ts";
@@ -169,18 +170,26 @@ describe("(c) org_init, a conflicting init, and recovery_reset with the IdP asse
     await rejectsWith(relay(liar.log, witness), "KtUnauthenticatedHeadError", { reason: "rollback" });
     // A competing init at the SAME position as the witnessed one (a fresh log mapping only seq 1).
     const carol = ktUser("carol");
-    const honest = new ScriptedLog("users:carol").setLinks("user", "carol", 1, carol.chain.slice(0, 1)).publish([{ chain: "user", entity: "carol" }], T0);
-    await relay(honest.log, witness);
+    const honest = new ScriptedLog("users").setLinks("user", "carol", 1, carol.chain.slice(0, 1)).publish([{ chain: "user", entity: "carol" }], T0);
+    const { witness: w2 } = newWitness();
+    await relay(honest.log, w2);
     const carol2 = ktUser("carol");
     const fork = honest.fork().setLinks("user", "carol", 1, carol2.chain.slice(0, 1));
     forgeEpoch(fork.log, [{ chain: "user", entity: "carol", next: entryOf(carol2.chain[0]!, "user", T0 + MIN, T0) }], T0 + MIN);
-    await rejectsWith(relay(fork.log, witness), "KtSplitViewDetected", { reason: "fork" });
+    await rejectsWith(relay(fork.log, w2), "KtSplitViewDetected", { reason: "fork" });
+    void witness;
   });
 
-  it("an entity claimed by two logs is a split view", async () => {
+  it("one log per entity: a log id of the other directory mode is refused before anything is pinned", async () => {
     const { ana, witness } = await world();
     const other = new ScriptedLog("users:ana").setLinks("user", "ana", 1, ana.chain).publish([ana$], T0);
-    await rejectsWith(relay(other.log, witness), "KtSplitViewDetected", { reason: "entity-log" });
+    await rejectsWith(relay(other.log, witness), "KtUnauthenticatedHeadError", { reason: "log" });
+    expect(await witness.highest("users:ana")).toBe(null);
+    // And the other way round in a sharded install.
+    const { witness: sharded } = newWitness({ directoryMode: "sharded" });
+    const shared = new ScriptedLog("users").setLinks("user", "ana", 1, ana.chain).publish([ana$], T0);
+    await rejectsWith(relay(shared.log, sharded), "KtUnauthenticatedHeadError", { reason: "log" });
+    expect((await relay(other.log, sharded))!.treeSize).toBe(2);
   });
 
   it("a user recovery_reset: the assertion must bind exactly, be fresh and be used once", async () => {
@@ -200,9 +209,9 @@ describe("(c) org_init, a conflicting init, and recovery_reset with the IdP asse
     const none = userReset(ana, { assertion: null });
     const l3 = users.fork().setLinks("user", "ana", 2, none.chain).publish([ana$], T0 + MIN);
     await rejectsWith(relay(l3.log, witness), "KtUnauthenticatedHeadError", { reason: "assertion" });
-    // Expired at admission (the witness's clock is past exp).
+    // Expired at the EPOCH's time (exp = T0 + 5 min, the epoch at T0 + 10 min).
     const late = userReset(ana);
-    const l4 = users.fork().setLinks("user", "ana", 2, late.chain).publish([ana$], T0 + MIN);
+    const l4 = users.fork().setLinks("user", "ana", 2, late.chain).publish([ana$], T0 + 10 * MIN);
     clock.now = T0 + 10 * MIN;
     await rejectsWith(relay(l4.log, witness), "KtUnauthenticatedHeadError", { reason: "expired" });
     clock.now = T0 + MIN;
@@ -305,15 +314,17 @@ describe("(e) re-appending an old map root, hiding a rollback in an intermediate
     const dan = ktUser("dan");
     append(dan.chain, "user", "dan", { type: "revoke_device", deviceId: "dan-phone" }, [signer(dan.master)]);
     const log = new ScriptedLog("users:dan").setLinks("user", "dan", 1, dan.chain.slice(0, 1)).publish([{ chain: "user", entity: "dan" }], T0);
-    await relay(log.log, witness);
+    void witness;
+    const { witness: sharded } = newWitness({ directoryMode: "sharded" });
+    await relay(log.log, sharded);
     log.setLinks("user", "dan", 1, dan.chain);
     forgeEpoch(log.log, [{ chain: "user", entity: "dan", next: entryOf(dan.chain[2]!, "user", T0 + MIN, T0) }], T0 + MIN);
     forgeEpoch(log.log, [{ chain: "user", entity: "dan", next: entryOf(dan.chain[1]!, "user", T0 + 2 * MIN, T0) }], T0 + 2 * MIN);
-    await rejectsWith(relay(log.log, witness), "KtUnauthenticatedHeadError", { reason: "rollback" });
-    expect((await witness.highest("users:dan"))!.treeSize).toBe(1);
+    await rejectsWith(relay(log.log, sharded), "KtUnauthenticatedHeadError", { reason: "rollback" });
+    expect((await sharded.highest("users:dan"))!.treeSize).toBe(1);
     // A first-contact client served the final STH (C): the witness never admitted it → stale, fail-closed.
     for (const mode of ["strict", "tofu-alert"] as const)
-      await rejectsWith(verifyUserWithKt(dan.chain.slice(0, 2), opts("dan"), { bundle: log.log.bundle("user", "dan")!, logId: "users:dan", witness, verificationMode: mode }), "KtWitnessRequired", { reason: "stale" });
+      await rejectsWith(verifyUserWithKt(dan.chain.slice(0, 2), opts("dan"), { bundle: log.log.bundle("user", "dan")!, logId: "users:dan", witness: sharded, verificationMode: mode }), "KtWitnessRequired", { reason: "stale" });
   });
 });
 
@@ -333,7 +344,7 @@ describe("(f) atomic advance of highestSth", () => {
     expect(sub.sth.treeSize).toBe(at.treeSize);
     await rejectsWith(witness.submit(sub), "KtSplitViewDetected", { reason: "equivocation" });
     // An older STH than the highest: superseded when it is the one recorded at that size, equivocation otherwise.
-    const sub1 = users.log.submission(0, { epochsPerSubmission: 1, updatesPerEpoch: 128, epochsPerBatch: 8 })!;
+    const sub1 = users.log.submission(0, { ...KT_LIMITS, epochsPerSubmission: 1 })!;
     expect(sub1.sth.treeSize).toBe(1);
     await rejectsWith(witness.submit(sub1), "KtSupersededKeyError", { reason: "sth" });
     await rejectsWith(witness.submit({ ...sub1, sth: signSth({ logId: "users", treeSize: 1, logRoot: users.log.state()!.logRoot, mapRoot: users.log.epoch(0)!.mapRoot, timestamp: T0 }, users.log.signingKey()) }), "KtSplitViewDetected", { reason: "equivocation" });
@@ -480,7 +491,7 @@ describe("(k) witness unavailable", () => {
 describe("the witness over HTTP", () => {
   it("serves highest and submit; a refusal keeps its code; a network failure is unavailable", async () => {
     const { users, witness, ana } = await world();
-    const handler = witnessHttpHandler(witness);
+    const handler = witnessHttpHandler(witness, { allowAnySubmitter: true });
     const client = httpWitness("https://witness.test", { fetch: (u, init) => handler(new Request(u, init)) });
     expect((await client.highest("users"))!.treeSize).toBe((await witness.highest("users"))!.treeSize);
     expect(await client.highest("org:nobody")).toBe(null);

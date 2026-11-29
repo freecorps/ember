@@ -11,7 +11,10 @@
  *    stale, a FAILED comparison, fail-closed in every mode (`KtWitnessRequired { stale }`). A witness that does not
  *    answer: `strict` fails closed (`KtWitnessRequired { unavailable }`); `tofu-alert` degrades to
  *    `ktStatus: "unverified-offline"`, only for a chain already pinned whose root did not change (no first contact,
- *    no reset, no `upgrade_pq` since the pin), and never in a conflict;
+ *    no reset, no `upgrade_pq` since the pin), never in a conflict, and never for an org whose policy (pinned or
+ *    verified) is `strict`: the STRICTEST of the caller's mode, the pinned policy and the verified one decides. A
+ *    witness that answers but never admitted the log is not "offline": it is a failed comparison (`stale`), in every
+ *    mode (the log was hidden from it, or never relayed: exactly the split view a witness exists to catch);
  * 3. it is consistent with the log pin (the last STH this client accepted for the log): never smaller
  *    (`KtSupersededKeyError { sth }`), the same statement at the same size, a valid consistency proof otherwise
  *    (`KtSplitViewDetected { consistency }`);
@@ -23,7 +26,15 @@
  *    `pendingLinks`, until the next batch maps them); a generation or entity the map does not hold yet is
  *    `KtSupersededKeyError { pending }`;
  * 6. with `idpKeys`, a user generation's first link carries an IdP assertion bound to it, and its `exp` is at least
- *    the generation's `genTimestamp` (the time the log took it, never this client's clock).
+ *    the generation's `genTimestamp` (the time the log took it, never this client's clock): `ktAssertionRefusal`,
+ *    the rule the component and the witness apply too.
+ *
+ * ## Freshness
+ * There is no heartbeat: a log publishes an STH only when something changed, so a "verified" head is the latest the
+ * witness admitted, which may be old. `KtResult.timestamp` is that STH's time; a caller that needs a bound applies its
+ * own (for example, to re-verify before trusting a head older than a day). For PR 5's provenance: fetch the content
+ * (an envelope) FIRST, then verify the chain and use that `KtResult` (a head verified before the content was read
+ * says nothing about links appended since).
  *
  * ## Without a witness (`tofu-alert` only; `strict` is `KtWitnessRequired { none }`)
  * What it PROTECTS: rollback and equivocation against what this client saw before (the log pin: consistency, never a
@@ -55,10 +66,10 @@ import {
   type VerifyOrgOptions,
   type VerifyUserOptions,
 } from "../sigchain.ts";
-import type { KtProofBundle } from "./core.ts";
+import { ktAssertionRefusal, type KtProofBundle } from "./core.ts";
 import { verifyMerkleConsistency, verifyMerkleInclusion } from "./merkle.ts";
 import { decodeSmtProof, isMapEntry, mapKey, verifySmtEntry, type MapEntry } from "./smt.ts";
-import { copySth, isSignedSth, ktLeafHash, sameKey, sameSth, verifyIdpAssertion, verifySthSignature, type IdpKeys, type KtLogPin, type SignedSth } from "./sth.ts";
+import { copySth, isSignedSth, ktLeafHash, sameKey, sameSth, verifySthSignature, type IdpKeys, type KtLogPin, type SignedSth } from "./sth.ts";
 import type { KeyTransparencyWitness } from "./witness.ts";
 
 /** How far the witness vouched for the head: `verified`; `unverified-offline` (tofu-alert, witness unreachable); `no-witness`. */
@@ -93,6 +104,8 @@ export type KtResult = {
   entry: MapEntry;
   /** Links served beyond the entry: not verified nor trusted until the next batch maps them. */
   pendingLinks: number;
+  /** When the log published the STH the head was verified under (`sth.timestamp`): apply your own age bound. */
+  timestamp: number;
 };
 
 /** Whether `policy` may be `strict` with this witness configuration (`KtWitnessRequired { none }` otherwise). */
@@ -213,8 +226,9 @@ export async function verifyUserWithKt(links: readonly SignedLink[], options: Ve
   if (kt.idpKeys) {
     const first = parseSigchainLink(upTo[0]!, "user").event as UserEvent;
     if (first.type !== "init" && first.type !== "recovery_reset") throw ktUnauthenticated("links");
-    verifyIdpAssertion(first.assertion, { chain: "user", entity, chainGen: c.entry.chainGen, rootKey: first.masterKey }, kt.idpKeys);
-    if (c.entry.genTimestamp > first.assertion!.exp) throw ktUnauthenticated("expired");
+    // The historical rule: the assertion was valid when the log took the generation (`genTimestamp`).
+    const refusal = ktAssertionRefusal(first, { entity, chainGen: c.entry.chainGen }, { idpKeys: kt.idpKeys, requireInitAssertion: true }, c.entry.genTimestamp);
+    if (refusal) throw ktUnauthenticated(refusal);
   }
   confirmWithoutWitness(c, v.firstContact, v.state.rootKeyId, kt);
   return { ...v, ...result(c, kt, pending) };
@@ -229,14 +243,26 @@ export async function verifyOrgWithKt(links: readonly SignedLink[], options: Ver
   const offlineAllowed = () => hadPin(options) && !rootChanged("org", links, options.pin?.chainGen, options.pin?.lastSeq);
   const c = await checkBundle("org", entity, kt, offlineAllowed);
   const { links: upTo, pending } = linksUpToEntry("org", links, c.entry);
-  const v = verifyOrgSigchain(upTo, options);
+  // Under a `strict` caller, a reset is taken only out of band (whatever the org's own policy says).
+  const strictCaller = kt.verificationMode === "strict";
+  const opts: VerifyOrgOptions = strictCaller && options.acceptReset && options.acceptReset.verifiedBy !== "out-of-band" ? withoutAcceptReset(options) : options;
+  const v = verifyOrgSigchain(upTo, opts);
   // A chain withheld behind a policy change stops before the entry: its verified prefix is still bound to the map's
   // head by the hash chain of the links up to it (each `prevHash` the previous link's hash, the last one the entry's).
   if (v.withheldFrom === undefined) assertAtEntry(v.state, c.entry);
   else assertHashChain("org", upTo, c.entry);
-  assertWitnessForMode(v.effectivePolicy.verificationMode, kt.witness);
+  // The strictest of the caller's mode, the pinned policy and the verified one: a `strict` org needs a witness, and
+  // never degrades to `unverified-offline` (the witness is unreachable: fail closed).
+  const strict = strictCaller || options.pin?.pinnedPolicy?.verificationMode === "strict" || v.effectivePolicy.verificationMode === "strict" || v.state.policy.verificationMode === "strict";
+  assertWitnessForMode(strict ? "strict" : "tofu-alert", kt.witness);
+  if (c.offline && strict) throw ktWitness("unavailable");
   confirmWithoutWitness(c, v.firstContact, v.state.rootKeyId, kt);
   return { ...v, ...result(c, kt, pending) };
+}
+
+function withoutAcceptReset(o: VerifyOrgOptions): VerifyOrgOptions {
+  const { acceptReset: _drop, ...rest } = o;
+  return rest;
 }
 
 /** Generic entry point: `chain` picks the verifier. */
@@ -259,6 +285,7 @@ function rootChanged(chain: SigchainName, links: readonly SignedLink[], pinGen: 
     if (!Array.isArray(links) || links.length === 0) return true;
     const parsed = links.map((l) => parseSigchainLink(l, chain));
     if (parsed[0]!.chainGen !== pinGen) return true;
+    // Called only with a pin (`offlineAllowed` checks `hadPin`), so `pinSeq` is defined here.
     return parsed.some((p) => p.seq > (pinSeq ?? 0) && p.event.type === "upgrade_pq");
   } catch {
     return true;
@@ -268,7 +295,7 @@ function rootChanged(chain: SigchainName, links: readonly SignedLink[], pinGen: 
 function result(c: Checked, kt: KtVerifyOptions, pending: number): KtResult {
   // Offline, the pin does not move: the STH was not compared, so it is not one to compare later ones against.
   const ktPin: KtLogPin = c.status === "unverified-offline" && kt.ktPin ? kt.ktPin : { logId: kt.logId, sth: c.sth };
-  return { ktStatus: c.status, sth: c.sth, ktPin, entry: c.entry, pendingLinks: pending };
+  return { ktStatus: c.status, sth: c.sth, ktPin, entry: c.entry, pendingLinks: pending, timestamp: c.sth.timestamp };
 }
 
 /**
