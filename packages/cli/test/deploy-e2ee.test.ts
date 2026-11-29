@@ -28,13 +28,16 @@ const prebuilt = (schemaVersion: string, e2ee = true): NonNullable<DeployOptions
   schema: { version: schemaVersion, tables: e2ee ? { messages: e2eeTable } : { notes: { indexes: [] } } } as never,
 });
 
-type Kind = "downgrade" | "field" | "encrypt";
-/** The Worker's admin API: `org:acme` refuses with `kind` unless the flag that relaxes it was sent. */
-function runtime(kind: Kind | null) {
+type Kind = "downgrade" | "field" | "encrypt" | "remove";
+/**
+ * The Worker's admin API: `org:acme` refuses with `kind` unless the flag that relaxes it was sent. `caps`: what the
+ * capabilities endpoint says (`e2ee`: the deployed schema has `.e2ee()`; `down`: it answers 503).
+ */
+function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean } = {}) {
   const asked: Array<{ shard: string; e2eeAllow?: { migration?: boolean; downgrade?: boolean } }> = [];
   const handle = async (url: URL, init?: RequestInit): Promise<Response> => {
     const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
-    if (url.pathname === "/api/_ember/capabilities") return json({ ok: true, level: 11, features: ["preflight"] });
+    if (url.pathname === "/api/_ember/capabilities") return caps.down ? new Response("unavailable", { status: 503 }) : json({ ok: true, level: 11, features: ["preflight"], ...(caps.e2ee !== undefined ? { e2ee: caps.e2ee } : {}) });
     if (url.pathname !== "/api/_ember/preflight") return new Response("not found", { status: 404 });
     const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string }; e2eeAllow?: { migration?: boolean; downgrade?: boolean } };
     asked.push({ shard: body.shard, ...(body.e2eeAllow ? { e2eeAllow: body.e2eeAllow } : {}) });
@@ -43,8 +46,10 @@ function runtime(kind: Kind | null) {
       kind === "downgrade"
         ? 'E2eeDowngradeError: .e2ee({ mode }) goes "required" -> "optional" but 3 encrypted document(s) exist'
         : kind === "field"
-          ? "field body leaves .e2ee() (it would be in clear) but 3 encrypted document(s) hold it sealed in _e2ee"
-          : "field _e2ee becomes required but 5 document(s) do not have it";
+          ? "encrypted field body is removed from the schema but 3 encrypted document(s) hold it sealed in _e2ee"
+          : kind === "remove"
+            ? "the table has no .e2ee() but 3 encrypted document(s) are stored in it"
+            : "field _e2ee becomes required but 5 document(s) do not have it";
     const refused = kind !== null && body.shard === "org:acme" && !relaxed;
     const steps = kind && body.shard === "org:acme" ? [refused ? { op: "refuse", table: "messages", field: "_e2ee", e2ee: kind, reason } : { op: "noop", table: "messages", field: "_e2ee", e2ee: kind, reason: `allowed: ${reason}` }] : [];
     return json({
@@ -56,13 +61,13 @@ function runtime(kind: Kind | null) {
 }
 
 let n = 0;
-function setup(kind: Kind | null) {
+function setup(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean } = {}, prod: Record<string, unknown> = {}) {
   const cf = fakeAccount();
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "chat", account: "acc", compatibilityDate: "2026-10-01", environments: { prod: {} } }, null, 2));
+  writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "chat", account: "acc", compatibilityDate: "2026-10-01", environments: { prod } }, null, 2));
   const project = loadProject(dir);
-  const rt = runtime(kind);
+  const rt = runtime(kind, caps);
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     if (url.hostname.endsWith(".workers.dev")) return rt.handle(url, init);
@@ -156,5 +161,42 @@ describe("ember deploy: the .e2ee() guard", () => {
     await t.go(S2, {});
     expect(t.lines.some((l) => l.includes("e2ee deploy guard not checked (no EMBER_ADMIN_TOKEN)"))).toBe(true);
     expect(t.rt.asked).toEqual([]);
+  });
+
+  it("a schema that drops .e2ee() is checked when the DEPLOYED one has it: `remove` stops the deploy before upload", async () => {
+    const t = setup("remove", { e2ee: true });
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme");
+    const before = t.cf.calls.length;
+    for (const extra of [{}, { allowE2eeMigration: true, allowE2eeDowngrade: true }] as Partial<DeployOptions>[]) {
+      const err = await t.go(S2, { adminToken: "tok", ...extra }, false).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(E2eeMigrationError);
+      expect((err as Error).message).toContain("ember e2ee migrate --direction decrypt until 0 documents are encrypted");
+      expect((err as Error).message).not.toContain("To deploy it anyway");
+    }
+    expect(t.uploads(before)).toEqual([]);
+    expect(t.rt.asked.map((a) => a.shard).sort()).toContain("org:acme");
+  });
+
+  it("an unavailable capabilities endpoint is a warning (the shards still refuse at boot), not a failed deploy", async () => {
+    const t = setup("downgrade", { down: true });
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme");
+    const from = t.cf.calls.length;
+    const r = await t.go(S2, { adminToken: "tok" });
+    expect(r.e2ee).toMatchObject({ shards: 0, refusals: [] });
+    expect(t.lines.some((l) => l.includes("e2ee deploy guard not checked (GET /api/_ember/capabilities answered HTTP 503)"))).toBe(true);
+    expect(t.lines.some((l) => l.includes("shard(s) accept"))).toBe(false);
+    expect(t.uploads(from).length).toBeGreaterThan(0);
+    // Without `.e2ee()` anywhere, the same outage says nothing.
+    const u = setup(null, { down: true });
+    await u.go(S1, { adminToken: "tok" }, false);
+    await u.go(S2, { adminToken: "tok" }, false);
+    expect(u.lines.some((l) => l.includes("e2ee"))).toBe(false);
+  });
+
+  it("EMBER_E2EE_ALLOW is the deploy's own: an ember.json var by that name is refused", async () => {
+    const t = setup(null, {}, { vars: { EMBER_E2EE_ALLOW: `${S2}:downgrade` } });
+    await expect(t.go(S2, { adminToken: "tok" })).rejects.toThrow(/EMBER_E2EE_ALLOW is set by ember deploy/);
   });
 });

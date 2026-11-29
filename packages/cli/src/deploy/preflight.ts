@@ -108,16 +108,22 @@ function tokenError(res: Response, body: Body | null): Error | null {
 }
 
 /** The deployed runtime's admin level and whether it serves the preflight endpoint (a 404 is level 1, before capabilities). */
-export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch">): Promise<{ supported: boolean; level: number }> {
+export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch">): Promise<{ supported: boolean; level: number; e2ee?: boolean }> {
   checkCredentialUrl(o.url);
   const res = await (o.fetch ?? fetch)(apiUrl(o.url, "/api/_ember/capabilities"), { headers: { authorization: `Bearer ${o.adminToken}` } });
   const body = await getJson(res);
   const bad = tokenError(res, body);
   if (bad) throw bad;
   if (res.status === 404) return { supported: false, level: 1 };
-  if (!res.ok || !body?.ok) throw new Error(`GET /api/_ember/capabilities answered HTTP ${res.status}`);
+  if (!res.ok || !body?.ok) throw new CapabilitiesUnavailable(`GET /api/_ember/capabilities answered HTTP ${res.status}`);
   const features = Array.isArray(body.features) ? body.features : [];
-  return { supported: features.includes(PREFLIGHT_FEATURE), level: Number(body.level) || 2 };
+  const e2ee = (body as { e2ee?: unknown }).e2ee;
+  return { supported: features.includes(PREFLIGHT_FEATURE), level: Number(body.level) || 2, ...(typeof e2ee === "boolean" ? { e2ee } : {}) };
+}
+
+/** The capabilities endpoint did not answer (network, 5xx): the runtime is not there to ask, not a refusal. */
+export class CapabilitiesUnavailable extends Error {
+  override readonly name = "CapabilitiesUnavailable";
 }
 
 async function shardsToCheck(o: PreflightOptions, log: (l: string) => void): Promise<{ shards: string[]; unknown: string[] }> {
@@ -244,15 +250,21 @@ export const ALLOW_E2EE_DOWNGRADE_FLAG = "--allow-e2ee-downgrade";
 export function e2eeHint(kind: string): string {
   switch (kind) {
     case "downgrade":
-      return `${ALLOW_E2EE_DOWNGRADE_FLAG}, or keep mode "required"`;
+      return `${ALLOW_E2EE_DOWNGRADE_FLAG} (the documents' encrypted fields go to clear as they are written), or keep the table as it is`;
     case "wkm":
       return `keep the mode in wkms and re-seal first (ember e2ee migrate --direction reseal-scope | rekey | upgrade-pq), or ${ALLOW_E2EE_DOWNGRADE_FLAG}`;
     case "encrypt":
       return "ember e2ee migrate --direction encrypt until 0 documents are in clear, then deploy";
     case "remove":
       return "ember e2ee migrate --direction decrypt until 0 documents are encrypted, then deploy";
+    case "scope":
+      return "no flag: the runners re-seal under the schema's scope only; ember e2ee migrate --direction decrypt first (with mode \"optional\"), or move the documents to a new table";
+    case "files":
+      return "no flag: the file references in _e2ee.files would never be released; keep the file field until no document references a file (decrypt, or write the documents without it)";
+    case "blindIndex":
+      return `${ALLOW_E2EE_MIGRATION_FLAG}, then recompute the blind indexes (ember e2ee migrate --direction rekey --all, whose re-seal recomputes every _bi_*)`;
     default:
-      return `${ALLOW_E2EE_MIGRATION_FLAG}, then ember e2ee migrate --direction reshape-fields${kind === "scope" ? " | rekey" : ""}`;
+      return `${ALLOW_E2EE_MIGRATION_FLAG}, then ember e2ee migrate --direction reshape-fields`;
   }
 }
 
@@ -272,8 +284,9 @@ export function e2eeRefusals(outcomes: readonly PreflightOutcome[]): E2eeRefusal
 function e2eeLines(refusals: readonly E2eeRefusalLine[], env: string, nothing: string): string[] {
   const shards = new Set(refusals.map((r) => r.shard)).size;
   const kinds = new Set(refusals.map((r) => r.e2ee));
-  const flags = [kinds.has("downgrade") || kinds.has("wkm") ? ALLOW_E2EE_DOWNGRADE_FLAG : "", [...kinds].some((k) => ["field", "scope", "files", "blindIndex"].includes(k)) ? ALLOW_E2EE_MIGRATION_FLAG : ""].filter(Boolean);
-  const blocked = [...kinds].some((k) => k === "encrypt" || k === "remove");
+  const flags = [kinds.has("downgrade") || kinds.has("wkm") ? ALLOW_E2EE_DOWNGRADE_FLAG : "", [...kinds].some((k) => k === "field" || k === "blindIndex") ? ALLOW_E2EE_MIGRATION_FLAG : ""].filter(Boolean);
+  // No flag relaxes these (`E2EE_RELAXED_BY`): the deploy waits for a data migration (or a schema change).
+  const blocked = [...kinds].some((k) => k === "encrypt" || k === "remove" || k === "scope" || k === "files");
   return [
     `e2ee: the schema would be refused by ${shards} shard(s) over their encrypted (or still clear) documents:`,
     ...refusals.map((r) => `  ${r.shard}  ${r.table}${r.field ? `.${r.field}` : ""}: ${r.reason}  [${e2eeHint(r.e2ee)}]`),
@@ -281,7 +294,7 @@ function e2eeLines(refusals: readonly E2eeRefusalLine[], env: string, nothing: s
   ];
 }
 
-/** `ember deploy` over a `.e2ee()` downgrade (required -> optional, a mode dropped from wkms) without --allow-e2ee-downgrade. */
+/** `ember deploy` over a `.e2ee()` downgrade (required -> optional, a field to clear, a mode dropped from wkms) without --allow-e2ee-downgrade. */
 export class E2eeDowngradeError extends Error {
   override readonly name = "E2eeDowngradeError";
   readonly refusals: readonly E2eeRefusalLine[];
@@ -304,6 +317,8 @@ export class E2eeMigrationError extends Error {
 export type E2eeGuardReport = {
   /** Shards asked (and how many answered). */
   shards: number;
+  /** Not asked: the schema has no `.e2ee()` and neither has the deployed one (`onlyIfDeployedE2ee`). */
+  skipped?: boolean;
   refusals: E2eeRefusalLine[];
   /** Shards that could not be checked (the shards themselves still refuse at boot: MigrationRefused). */
   unchecked: Array<{ shard: string; error: string }>;
@@ -317,10 +332,20 @@ export type E2eeGuardReport = {
  * for a downgrade, `E2eeMigrationError` otherwise) with the per-shard counts. Nothing is written anywhere. A shard
  * that cannot be asked does not stop it (it would refuse the schema itself when it wakes, as before).
  */
-export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardReport> {
+export async function e2eeDeployGuard(o: PreflightOptions & { onlyIfDeployedE2ee?: boolean }): Promise<E2eeGuardReport> {
   checkCredentialUrl(o.url);
   const log = o.log ?? ((l: string) => console.log(l));
-  const support = await preflightSupport(o);
+  let support: Awaited<ReturnType<typeof preflightSupport>>;
+  try {
+    support = await preflightSupport(o);
+  } catch (e) {
+    // The runtime did not answer (a network error, a 5xx): a warning, as for a shard that cannot be asked (each shard
+    // still refuses the schema itself when it wakes). A bad URL or a refused token stays an error.
+    if (e instanceof CapabilitiesUnavailable || e instanceof TypeError) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error: (e as Error).message }] };
+    throw e;
+  }
+  // The new schema has no `.e2ee()`: asked only when the deployed one had it (removing it is `remove`, never relaxed).
+  if (o.onlyIfDeployedE2ee && support.e2ee !== true) return { shards: 0, refusals: [], unchecked: [], skipped: true };
   if (!support.supported) return { shards: 0, refusals: [], unchecked: [], tooOld: true };
   const { shards, unknown } = await shardsToCheck({ ...o, log: () => {} }, log);
   const outcomes = await pool(shards, o.concurrency ?? 8, (s) => askShard(o, s));

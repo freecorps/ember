@@ -150,6 +150,11 @@ export interface AdminCapabilities {
   /** Whether the system DO (crons, restore journal) is bound. */
   system: boolean;
   /**
+   * Whether the deployed schema has an `.e2ee()` table: `ember deploy` then asks every shard before a schema that
+   * drops `.e2ee()` (docs/design/e2ee.md §7.1, `remove`). Absent on older runtimes.
+   */
+  e2ee?: boolean;
+  /**
    * Id of the Worker version that answered (`version_metadata` EMBER_VERSION; null without it), level 14: a caller pins
    * its next requests to it (Cloudflare version affinity), so a gradual deployment's other version never serves them.
    */
@@ -312,6 +317,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
       ...(deps.config.auth?.remote ? { authFrom: deps.config.auth.remote.from } : {}),
       files: !!deps.env.EMBER_FILES,
       system: !!deps.env.SYSTEM,
+      e2ee: Object.values(deps.config.schema.manifest.tables).some((t) => !!(t as { e2ee?: unknown }).e2ee),
       version: workerVersion(deps.env),
     };
     return deps.json(body);
