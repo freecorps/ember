@@ -150,8 +150,9 @@ export interface AdminCapabilities {
   /** Whether the system DO (crons, restore journal) is bound. */
   system: boolean;
   /**
-   * Whether the deployed schema has an `.e2ee()` table: `ember deploy` then asks every shard before a schema that
-   * drops `.e2ee()` (docs/design/e2ee.md §7.1, `remove`). Absent on older runtimes.
+   * Whether the deployed schema has an `.e2ee()` table, or an earlier one had (`EMBER_E2EE_SEEN`, kept by every
+   * deploy since): `ember deploy` then asks every shard before a schema without `.e2ee()` (a shard not woken since may
+   * still hold sealed documents: docs/design/e2ee.md §7.1, `remove`). Absent on older runtimes.
    */
   e2ee?: boolean;
   /**
@@ -317,7 +318,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
       ...(deps.config.auth?.remote ? { authFrom: deps.config.auth.remote.from } : {}),
       files: !!deps.env.EMBER_FILES,
       system: !!deps.env.SYSTEM,
-      e2ee: Object.values(deps.config.schema?.manifest?.tables ?? {}).some((t) => !!(t as { e2ee?: unknown }).e2ee),
+      e2ee: (deps.env as unknown as Record<string, unknown>).EMBER_E2EE_SEEN === "1" || Object.values(deps.config.schema?.manifest?.tables ?? {}).some((t) => !!(t as { e2ee?: unknown }).e2ee),
       version: workerVersion(deps.env),
     };
     return deps.json(body);

@@ -36,6 +36,9 @@ describe("GET /api/_ember/capabilities", () => {
     expect(((await (await handleAdminApi(new Request(url), url, deps))!.json()) as { e2ee: unknown }).e2ee).toBe(false);
     const withE2ee = { ...deps, config: { schema: { manifest: { tables: { notes: { e2ee: { mode: "optional" } }, plain: {} } } } } } as unknown as AdminDeps;
     expect(((await (await handleAdminApi(new Request(url), url, withE2ee))!.json()) as { e2ee: unknown }).e2ee).toBe(true);
+    // ... or an earlier one had (the deploy's sticky marker).
+    const seen = { ...deps, env: { ...deps.env, EMBER_E2EE_SEEN: "1" } } as unknown as AdminDeps;
+    expect(((await (await handleAdminApi(new Request(url), url, seen))!.json()) as { e2ee: unknown }).e2ee).toBe(true);
     // Without the binding: null (nothing to pin to; `ember mcp` refuses such a deployment).
     const bare = await handleAdminApi(new Request(url), url, { ...deps, env: {} } as AdminDeps);
     expect(((await bare!.json()) as { version: unknown }).version).toBeNull();

@@ -179,6 +179,27 @@ describe("ember deploy: the .e2ee() guard", () => {
     expect(t.rt.asked.map((a) => a.shard).sort()).toContain("org:acme");
   });
 
+  it("EMBER_E2EE_SEEN: set by every upload once .e2ee() was used, and kept after .e2ee() left the schema", async () => {
+    const seenVar = (t: ReturnType<typeof setup>, from: number) =>
+      t.uploads(from).flatMap((c) => (c.metadata?.bindings ?? []) as Array<{ name: string; text?: string }>).find((b) => b.name === "EMBER_E2EE_SEEN");
+    const t = setup(null, { e2ee: true });
+    let from = t.cf.calls.length;
+    await t.go(S1, { adminToken: "tok" });
+    expect(seenVar(t, from)).toMatchObject({ text: "1" });
+    // A schema without `.e2ee()`, the deployed Worker says it had it: asked, accepted, the marker kept.
+    from = t.cf.calls.length;
+    await t.go(S2, { adminToken: "tok" }, false);
+    expect(t.rt.asked.length).toBeGreaterThan(0);
+    expect(seenVar(t, from)).toMatchObject({ text: "1" });
+    // An app that never used it: no marker.
+    const u = setup(null);
+    from = u.cf.calls.length;
+    await u.go(S1, { adminToken: "tok" }, false);
+    await u.go(S2, { adminToken: "tok" }, false);
+    expect(seenVar(u, from)).toBeUndefined();
+    await expect(setup(null, {}, { vars: { EMBER_E2EE_SEEN: "1" } }).go(S1, {})).rejects.toThrow(/EMBER_E2EE_SEEN is set by ember deploy/);
+  });
+
   it("an unavailable capabilities endpoint is a warning (the shards still refuse at boot), not a failed deploy", async () => {
     const t = setup("downgrade", { down: true });
     await t.go(S1, { adminToken: "tok" });

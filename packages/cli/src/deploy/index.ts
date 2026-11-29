@@ -16,6 +16,9 @@ import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, r
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
 import { parseAuthFrom, resolveAuthFrom, withAuthFrom, type SsoRegistry } from "../sso.ts";
 import { E2EE_ALLOW_VAR, formatE2eeAllow, replicatedDeployNotes, type TableManifest } from "@freecorps/ember-server";
+
+/** Set on every upload once the app has used `.e2ee()` (see the deploy's vars); read by the runtime's capabilities. */
+export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
 import { e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
 import { checkCredentialUrl } from "../secure-url.ts";
 
@@ -286,6 +289,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   const e2eeFlags = { ...(opts.allowE2eeMigration ? { migration: true } : {}), ...(opts.allowE2eeDowngrade ? { downgrade: true } : {}) };
   // EMBER_E2EE_ALLOW is the deploy's own (`--allow-e2ee-*`, bound to this schema): never a var of ember.json.
   if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_ALLOW_VAR)) throw new Error(`ember.json vars: ${E2EE_ALLOW_VAR} is set by ember deploy from --allow-e2ee-migration / --allow-e2ee-downgrade; remove it`);
+  if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_SEEN_VAR)) throw new Error(`ember.json vars: ${E2EE_SEEN_VAR} is set by ember deploy (the app has used .e2ee()); remove it`);
+  const schemaHasE2ee = Object.values(((prepared.schema as { tables?: Record<string, { e2ee?: unknown }> } | undefined)?.tables ?? {})).some((t) => !!t.e2ee);
   const localAuth = build.auth?.kind === "local";
   const authCfg = authSettings(project, env.name);
   const accountId = opts.accountId ?? env.config.account ?? c.account ?? process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -318,7 +323,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       const version = runtimeVersion(project.dir);
       // `--allow-e2ee-*`: bound to this schema version (the shards apply it only while migrating to it).
       const allow = formatE2eeAllow(schemaVersion, e2eeFlags);
-      const vars = { ...(version ? { EMBER_RUNTIME_VERSION: version } : {}), ...(env.config.vars ?? {}), ...(allow ? { [E2EE_ALLOW_VAR]: allow } : {}) };
+      // EMBER_E2EE_SEEN: sticky once a schema had `.e2ee()` (a shard not woken since may still hold sealed documents
+      // after `.e2ee()` left the schema): the runtime's capabilities keep saying `e2ee`, so every deploy asks the shards.
+      const vars = { ...(version ? { EMBER_RUNTIME_VERSION: version } : {}), ...(env.config.vars ?? {}), ...(allow ? { [E2EE_ALLOW_VAR]: allow } : {}), ...(schemaHasE2ee ? { [E2EE_SEEN_VAR]: "1" } : {}) };
       return Object.keys(vars).length ? { vars } : {};
     })(),
     ...(c.resources ? { resources: c.resources } : {}),
@@ -529,6 +536,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       // Without `.e2ee()` here, a runtime that could not say whether the deployed schema has it is not worth a warning.
       for (const u of e2eeReport.unchecked) if (!(deployedOnly && u.shard === "*")) log(u.shard === "*" ? `  warning: e2ee deploy guard not checked (${u.error}); each shard still refuses an .e2ee() change over its documents when it wakes` : `  warning: e2ee deploy guard: ${u.shard} not checked: ${u.error}`);
       throwE2eeRefusals(e2eeReport, env.name);
+      // The deployed Worker had `.e2ee()` (or the marker): this upload keeps the marker.
+      if (e2eeReport.deployedE2ee && !schemaHasE2ee) (metaInput as { vars?: Record<string, string> }).vars = { ...(metaInput.vars ?? {}), [E2EE_SEEN_VAR]: "1" };
       if (!e2eeReport.tooOld && e2eeReport.shards > 0) log(`  e2ee: ${e2eeReport.shards} shard(s) accept the .e2ee() changes${e2eeFlags.migration || e2eeFlags.downgrade ? ` (${[e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean).join(" ")})` : ""}`);
     }
   }

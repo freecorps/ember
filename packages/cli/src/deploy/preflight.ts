@@ -324,6 +324,8 @@ export type E2eeGuardReport = {
   shards: number;
   /** Not asked: the schema has no `.e2ee()` and neither has the deployed one (`onlyIfDeployedE2ee`). */
   skipped?: boolean;
+  /** The deployed Worker has (or had) `.e2ee()` (`capabilities.e2ee`). */
+  deployedE2ee?: boolean;
   refusals: E2eeRefusalLine[];
   /** Shards that could not be checked (the shards themselves still refuse at boot: MigrationRefused). */
   unchecked: Array<{ shard: string; error: string }>;
@@ -356,7 +358,8 @@ export async function e2eeDeployGuard(o: PreflightOptions & { onlyIfDeployedE2ee
   }
   // The new schema has no `.e2ee()`: asked only when the deployed one had it (removing it is `remove`, never relaxed).
   if (o.onlyIfDeployedE2ee && support.e2ee !== true) return { shards: 0, refusals: [], unchecked: [], skipped: true };
-  if (!support.supported) return { shards: 0, refusals: [], unchecked: [], tooOld: true };
+  const deployed = support.e2ee === true ? { deployedE2ee: true } : {};
+  if (!support.supported) return { shards: 0, refusals: [], unchecked: [], tooOld: true, ...deployed };
   const { shards, unknown } = await shardsToCheck({ ...o, log: () => {} }, log);
   const outcomes = await pool(shards, o.concurrency ?? 8, (s) => askShard(o, s));
   const refusals = e2eeRefusals(outcomes);
@@ -364,7 +367,7 @@ export async function e2eeDeployGuard(o: PreflightOptions & { onlyIfDeployedE2ee
     ...unknown.map((shard) => ({ shard, error: "not in the registry catalog" })),
     ...outcomes.flatMap((x) => (x.state === "error" ? [{ shard: x.shard, error: x.error }] : x.state === "unchecked" && x.answer.result.status === "unchecked" ? [{ shard: x.shard, error: x.answer.result.message }] : [])),
   ];
-  return { shards: outcomes.length, refusals, unchecked };
+  return { shards: outcomes.length, refusals, unchecked, ...deployed };
 }
 
 /** Throws the guard's error for `report` (nothing when no `.e2ee()` refusal). */
