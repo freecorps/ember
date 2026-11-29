@@ -37,7 +37,8 @@ describe("E2EE scrubbing at ingest", () => {
     const e = (queue.sent[0] as QueuedEvent).event as Record<string, any>;
     expect(e.extra.doc).toEqual({ _id: "notes_1", owner: "ana", _e2ee: "[e2ee]", _bi_email: "[Filtered]" });
     expect(e.extra.args).toEqual([{ sealed: "[e2ee]" }]);
-    expect(e.message).toBe("[e2ee]");
+    // Only the envelope's JSON goes: the diagnostic text around it stays.
+    expect(e.message).toBe("failed to save [e2ee]");
     expect(e.request.url).toBe("https://app.acme.test/s/g_1#k=[Filtered]");
     expect(e.breadcrumbs.values[0].data.to).toBe("/share#k=[Filtered]");
     expect(e.exception.values[0].value).toBe("save failed");
@@ -46,5 +47,55 @@ describe("E2EE scrubbing at ingest", () => {
   it("an event with nothing to scrub is the same object", () => {
     const ev = { message: "plain", extra: { a: 1 } };
     expect(scrubE2ee(ev)).toBe(ev);
+  });
+
+  // Security review of PR 8 (S5) and the review threads: the forms the first scrubber missed.
+  it("blind indexes inside strings (JSON, logfmt, bare values), any case", () => {
+    const e = scrubE2ee({
+      message: `save failed: ${JSON.stringify({ title: "x", _bi_email: "q83hf0a1b2c3" })}`,
+      logfmt: "lookup _bi_email=q83hf0a1b2c3 failed",
+      yaml: "_BI_Phone: 99887766 seen",
+      extra: { bi: "_bi_email=abc123" },
+      nested: JSON.stringify(JSON.stringify({ _bi_cpf: "zz11zz" })),
+    });
+    const out = JSON.stringify(e);
+    for (const s of ["q83hf0a1b2c3", "abc123", "99887766", "zz11zz"]) expect(out.includes(s), s).toBe(false);
+    expect(e.logfmt).toBe("lookup _bi_email=[Filtered] failed");
+    expect(e.message).toBe('save failed: {"title":"x","_bi_email":"[Filtered]"}');
+  });
+
+  it("link keys percent-encoded, after another fragment parameter, and in property names", () => {
+    const e = scrubE2ee({
+      breadcrumbs: [{ data: { url: "https://app/login?next=https%3A%2F%2Fapp%2Fs%2F1%23k%3DSECRETKEY123" } }],
+      request: { url: "https://app/s/1#x=1&k=SECRETKEY456" },
+      encodedAmp: "https://app/login?next=%2Fs%2F1%23x%3D1%26k%3DSECRETKEY789",
+      extra: { hash: "#k=SECRETKEYabc", byUrl: { "https://app.test/share/g1#k=SECRET_keyXYZ": true } },
+      fine: "https://app/page#section-k=not-a-key-but-ok",
+    });
+    const out = JSON.stringify(e);
+    for (const s of ["SECRETKEY123", "SECRETKEY456", "SECRETKEY789", "SECRETKEYabc", "SECRET_keyXYZ"]) expect(out.includes(s), s).toBe(false);
+    expect(e.request.url).toBe("https://app/s/1#x=1&k=[Filtered]");
+    expect(Object.keys(e.extra.byUrl)).toEqual(["https://app.test/share/g1#k=[Filtered]"]);
+    expect(e.fine).toBe("https://app/page#section-k=not-a-key-but-ok");
+  });
+
+  it("envelopes as strings, under any key case, with a non-numeric marker; a cut-short one fails closed", () => {
+    const e = scrubE2ee({
+      s: '{"__e2ee": 1, "ct": "abc"}',
+      ctx: { doc: { _E2EE: { ct: "deadbeef" } } },
+      sealed: { __e2ee: "1", ct: "x" },
+      around: 'before {"a":{"__e2ee":1,"ct":"CUTHERE"}} after {"plain":true}',
+      cut: 'oops {"__e2ee":1,"ct":"TRUNCATEDCT',
+    });
+    expect(e).toEqual({ s: "[e2ee]", ctx: { doc: { _E2EE: "[e2ee]" } }, sealed: "[e2ee]", around: 'before [e2ee] after {"plain":true}', cut: "[e2ee]" });
+    expect(scrubE2ee('{"__e2ee":1,"ct":"x"}')).toBe("[e2ee]");
+  });
+
+  it("a subtree deeper than the walk is truncated, never passed through", () => {
+    let deep: Record<string, unknown> = { _bi_x: "LEAKDEEP" };
+    for (let i = 0; i < 80; i++) deep = { d: deep };
+    const out = JSON.stringify(scrubE2ee({ deep }));
+    expect(out).not.toContain("LEAKDEEP");
+    expect(out).toContain("[Truncated]");
   });
 });

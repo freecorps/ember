@@ -1,32 +1,96 @@
 // E2EE and error tracking (docs/design/e2ee.md §2.2.2 and §9.2 `sentry`, PR 8): nothing an E2EE app keeps secret may
 // reach an event, whatever an SDK or an app attaches to it (extra, contexts, breadcrumbs, request data, tags):
-// - an `E2eeEnvelope` (an object with `__e2ee: 1`, or its JSON inside a string) and any `_e2ee` value: "[e2ee]";
-// - a blind index (`_bi_*` key): "[Filtered]" (it leaks equality);
-// - a link key in a URL fragment (`#k=…`): "#k=[Filtered]" (invariant §2.2.4: link keys never reach the server).
+// - an `E2eeEnvelope` (an object with a `__e2ee` key, whatever its value) and any `_e2ee` value (keys compared without
+//   case): "[e2ee]"; an envelope's JSON inside a string: that JSON object replaced by "[e2ee]" (the text around it
+//   stays), or the whole string when the object cannot be delimited (cut short: fail closed);
+// - a blind index: a `_bi_*` key's value, and `_bi_x=…` / `"_bi_x":"…"` / `_bi_x: …` inside a string: "[Filtered]"
+//   (it leaks equality);
+// - a link key in a URL fragment, plain or percent-encoded, first or not (`#k=…`, `#x=1&k=…`, `%23k%3D…`,
+//   `%23x%3D1%26k%3D…`), in values AND property names: "k=[Filtered]" (invariant §2.2.4: link keys never reach the
+//   server).
 // The E2EE package's own errors already carry no secret (fixed messages, closed labels); this covers what the APP
-// puts in events. Pure: no Cloudflare or Node APIs; the pre-check is one regex over the serialized event.
+// puts in events. Pure: no Cloudflare or Node APIs; the pre-check is one regex over the serialized event. The result is
+// the event's JSON shape (what an SDK sends): class instances become plain objects, as JSON.stringify makes them.
 
 export const E2EE_REDACTED = "[e2ee]";
 export const FILTERED = "[Filtered]";
+/** A subtree deeper than the scrubber walks (never passed through unscrubbed). */
+export const TRUNCATED = "[Truncated]";
+const MAX_DEPTH = 64;
 
-const MARKERS = /__e2ee|"_e2ee"|"_bi_|#k=/;
-const LINK_KEY = /#k=[A-Za-z0-9_\-.~%]+/g;
-const ENVELOPE_JSON = /"__e2ee"\s*:\s*1/;
+/** Anything that may need scrubbing, in the serialized event (case-insensitive; false positives only cost a walk). */
+const MARKERS = /_e2ee|_bi_|(?:#|%23)[^"]*?k(?:=|%3D)/i;
+/** A URL fragment (from `#` or `%23` to a quote, a space or the next fragment). */
+const FRAGMENT = /(?:#|%23)[^\s"'<>#]*/gi;
+/** A `k` parameter of a fragment: first (right after `#`/`%23`) or after `&`/`%26`; its value up to the next one. */
+const FRAGMENT_KEY = /(^(?:#|%23)|&|%26)k(?:=|%3D)(?:[^&%\s"'<>#]|%(?!26)[0-9A-Fa-f]{2}|%(?![0-9A-Fa-f]{2}))*/gi;
+/** A blind index written into text: JSON (`"_bi_x":"v"`, escaped or not), logfmt (`_bi_x=v`), YAML-ish (`_bi_x: v`). */
+const BLIND_INDEX = /(_bi_\w+\\?"?\s*[:=]\s*(?:\\?")?)[^\s"\\,;&}\]]+/gi;
+const ENVELOPE_JSON = /"__e2ee"\s*:/i;
 
 /** Whether an event (as its JSON) may hold something to scrub. */
 export const mayHoldE2ee = (json: string): boolean => MARKERS.test(json);
 
-function scrubValue(x: unknown, depth: number): unknown {
-  if (typeof x === "string") {
-    if (ENVELOPE_JSON.test(x)) return E2EE_REDACTED;
-    return x.includes("#k=") ? x.replace(LINK_KEY, `#k=${FILTERED}`) : x;
+/** The end (exclusive) of the JSON object that starts at `s[from] === "{"`, or -1 when it does not close. */
+function objectEnd(s: string, from: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = from; i < s.length; i++) {
+    const ch = s[i];
+    if (inString) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') inString = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}" && --depth === 0) return i + 1;
   }
+  return -1;
+}
+
+/** Each outermost JSON object of `s` that holds an envelope marker becomes "[e2ee]"; null: one could not be delimited. */
+function redactEnvelopes(s: string): string | null {
+  let out = "";
+  let at = 0;
+  for (let i = s.indexOf("{"); i !== -1 && i < s.length; i = s.indexOf("{", i)) {
+    const end = objectEnd(s, i);
+    if (end === -1) return ENVELOPE_JSON.test(s.slice(i)) ? null : out + s.slice(at);
+    if (ENVELOPE_JSON.test(s.slice(i, end))) {
+      out += s.slice(at, i) + E2EE_REDACTED;
+      at = end;
+      i = end;
+    } else i++;
+  }
+  return out + s.slice(at);
+}
+
+function scrubString(x: string): string {
+  let s = x;
+  if (ENVELOPE_JSON.test(s)) {
+    const r = redactEnvelopes(s);
+    if (r === null || ENVELOPE_JSON.test(r)) return E2EE_REDACTED;
+    s = r;
+  }
+  if (/_bi_/i.test(s)) s = s.replace(BLIND_INDEX, `$1${FILTERED}`);
+  if (/#|%23/i.test(s)) s = s.replace(FRAGMENT, (frag) => frag.replace(FRAGMENT_KEY, `$1k=${FILTERED}`));
+  return s;
+}
+
+function scrubValue(x: unknown, depth: number): unknown {
+  if (typeof x === "string") return scrubString(x);
   if (typeof x !== "object" || x === null) return x;
-  if (depth > 64) return FILTERED;
-  if (!Array.isArray(x) && (x as { __e2ee?: unknown }).__e2ee === 1) return E2EE_REDACTED;
+  if (depth > MAX_DEPTH) return TRUNCATED;
   if (Array.isArray(x)) return x.map((y) => scrubValue(y, depth + 1));
+  // `toJSON` (a Date, a URL…): what the event's JSON holds.
+  const json = (x as { toJSON?: unknown }).toJSON;
+  if (typeof json === "function") return scrubValue((json as () => unknown).call(x), depth + 1);
+  const keys = Object.keys(x);
+  if (keys.some((k) => k.toLowerCase() === "__e2ee")) return E2EE_REDACTED;
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(x)) out[k] = k === "_e2ee" ? E2EE_REDACTED : k.startsWith("_bi_") ? FILTERED : scrubValue(v, depth + 1);
+  for (const k of keys) {
+    const v = (x as Record<string, unknown>)[k];
+    const lower = k.toLowerCase();
+    out[scrubString(k)] = lower === "_e2ee" ? E2EE_REDACTED : lower.startsWith("_bi_") ? FILTERED : scrubValue(v, depth + 1);
+  }
   return out;
 }
 

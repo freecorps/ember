@@ -70,9 +70,17 @@ init({ dsn: "https://k7f3a9c2e1d04b58@app.example.com/sentry/web", release: "web
 ## E2EE material never reaches an event
 
 Every event is scrubbed before it is queued, whatever the SDK or the app attached (extra, contexts, breadcrumbs,
-request): an `E2eeEnvelope` (or its JSON in a string) and any `_e2ee` become `"[e2ee]"`, blind indexes (`_bi_*`)
-`"[Filtered]"`, and a link key in a URL fragment `#k=[Filtered]`. `scrubE2ee` is also exported (root and `/client`) to
-use in an SDK's `beforeSend`.
+request):
+- an `E2eeEnvelope` object (any `__e2ee` key) and any `_e2ee` value (keys of any case) become `"[e2ee]"`; an envelope's
+  JSON inside a string is replaced by `[e2ee]` and the text around it stays (a cut-short one: the whole string);
+- blind indexes become `"[Filtered]"`: a `_bi_*` key's value, and `_bi_x=…`, `"_bi_x":"…"` or `_bi_x: …` inside text;
+- a link key in a URL fragment becomes `k=[Filtered]`, plain or percent-encoded, first or not (`#k=`, `#x=1&k=`,
+  `%23k%3D`, `%23x%3D1%26k%3D`), in values and in property names;
+- a subtree deeper than 64 levels becomes `"[Truncated]"` (never passed through unscrubbed).
+
+The scrubbed event is its JSON shape (class instances as plain objects, as an SDK serializes them). `scrubE2ee` is also
+exported (root and `/client`) to use in an SDK's `beforeSend`. It recognizes these forms, not every encoding an app
+could invent (base64 of a URL, a key split across fields): do not log secrets.
 
 ## Source maps
 
