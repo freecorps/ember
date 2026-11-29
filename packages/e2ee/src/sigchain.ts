@@ -44,8 +44,11 @@
  *
  * ## One set of org rules, client and server
  * `checkOrgLink` is the rule book of an ordinary org link over an `OrgRulesView`: the verifier runs it on its replay,
- * `e2eeComponent` on every `org.append` over its rows, so the server never stores a link this verifier refuses.
- * `checkResetShape` and `resetQuorum` do the same for an org reset. A user removed by `remove_member` is re-added as
+ * `e2eeComponent` on every `org.append` over its rows, so over equivalent states the server refuses what this verifier
+ * refuses by those rules. `checkResetShape` and `resetQuorum` do the same for an org reset. That is parity of the
+ * shared rules, not of every verdict (an accepted append never replaces this verification): a reset the install's
+ * `orgResetWithoutQuorum` valve stores after its window still needs `acceptReset` here (and is refused against
+ * `previous`), and a link signed after a `pq-hybrid` → `classic` policy is withheld here until `acceptPolicyChange`. A user removed by `remove_member` is re-added as
  * a member (`add_member_key`) before `add_admin` (refused while removed); an admin removed by `remove_admin` only is
  * re-added directly.
  *
@@ -843,7 +846,8 @@ class Withheld {}
 /**
  * What the org's rules read of a chain's state. The client's verifier holds it in memory; the server's append reads it
  * from its rows (`org_state`, one member row, one scope row: O(1) per link). `checkOrgLink` over this view is the ONE
- * definition of what an ordinary org link may do, so the server never stores a link the client's verifier refuses.
+ * definition of what an ordinary org link may do (the server and the client differ only where the client enforces
+ * more: a pinned policy not yet re-confirmed, a reset that needs `acceptReset`; see the module comment).
  */
 export interface OrgRulesView {
   readonly orgScope: string;

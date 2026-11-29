@@ -24,9 +24,15 @@
  * lookup, so O(1) rows per link. An org link must be signed by the root key or an admin's Master Identity Key the chain
  * itself added (of the suite its policy demands), member versions only grow, epochs go `+ 1`, a removed user is a
  * member again (`add_member_key`) before being an admin again, a policy's escrow has its key, no module twice, a
- * `legacy_import` names a published epoch, a `pq-hybrid` signer is kept: the server never stores a link the
- * client's verifier refuses (a property test over random transitions holds them equal, test/node/review2.test.ts). A
- * user link is signed by the current Master Identity Key (`add_device`: and the device; `upgrade_pq`: and the new
+ * `legacy_import` names a published epoch, a `pq-hybrid` signer is kept. For those SHARED transition rules, over
+ * equivalent states, the server refuses what the client's verifier refuses (a property test over random transitions
+ * holds them equal, test/node/review2.test.ts). That parity is about the rules, not about every verdict: an
+ * `org.append` that succeeds never replaces the client's verification, and two cases differ by design. (1) A
+ * `recovery_reset` taken through the `orgResetWithoutQuorum` valve after its veto window is stored, but a client
+ * accepts it only with `acceptReset`, and refuses it outright when it verifies against the replaced generation
+ * (`previous`: no quorum there). (2) The server enforces the latest SIGNED policy, so after a signed `pq-hybrid` →
+ * `classic` it accepts a classic link that a client still enforcing its pinned `pq-hybrid` floor withholds
+ * (`policyChanged`, `withheldFrom`) until `acceptPolicyChange`. A user link is signed by the current Master Identity Key (`add_device`: and the device; `upgrade_pq`: and the new
  * key; `init` / `recovery_reset`: self-signed), and a user has at most `limits.userLinks` links, every generation
  * counted. An org `recovery_reset` (SF3) needs a strict majority of the replaced generation's admins (`org_state`)
  * among its signers, each signature verified (`resetQuorum`, the client's own count); without it, it is refused

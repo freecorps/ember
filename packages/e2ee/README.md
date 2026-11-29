@@ -138,17 +138,26 @@ export const appendOrgLink = mutation({ shard: { org: fromAuth("org") }, args: {
 ```
 
 The server checks format, position (CAS), the Better Auth role, and runs the client verifier's own org rules
-(`checkOrgLink`: signers, member versions, epochs, roster and policy rules) over its own view of the chain, so it never
-stores a link clients refuse (an insider with only a role cannot freeze it). An org `recovery_reset` needs a strict
+(`checkOrgLink`: signers, member versions, epochs, roster and policy rules) over its own view of the chain, so for those
+shared rules it refuses what clients refuse (an insider with only a role cannot freeze it). An accepted append never
+replaces the client's verification: a reset taken through the veto window below still needs `acceptReset`, and after
+a signed `pq-hybrid` → `classic` the server takes classic links a pinned client withholds until `acceptPolicyChange`. An org `recovery_reset` needs a strict
 majority of the replaced generation's admins among its signers; for an org that lost every admin key, the install can
-opt into a veto window (`config: { orgResetWithoutQuorum: { delayMs } }`, at least 1 hour: the reset waits, a chain
-admin vetoes with `E2ee.vetoOrgReset`, any signed link cancels it, the same link appended after the window is taken;
+opt into a veto window (`config: { orgResetWithoutQuorum: { delayMs } }`, at least 1 hour: the reset waits, an admin
+of Better Auth (not pending removal) who is also an admin of the chain vetoes with `E2ee.vetoOrgReset`, any signed link cancels it, the same link appended after the window is taken;
 clients still need `acceptReset`). Limit: the veto passes the Better Auth role gate, which the reset's owner controls,
 so an owner who first demotes every chain admin can let the window pass; enable the valve only where owners are
 trusted with that (a veto signed by a chain admin's key, independent of Better Auth, is a follow-up). A user's own `recovery_reset` is off by default (`config: { allowUserRecoveryReset: true }` plus
 `new E2ee(..., { recentAuth: (ctx) => … })`). User chains are capped (`config: { limits: { userLinks, linkBody } }`,
 defaults 4096 links and 16 KiB per link body). Chains, grants, keyboxes and devices are served in pages
-(`collectSigchainPages`), never truncated.
+(`collectSigchainPages`), never truncated. A keybox row and a keybox page cursor name the chain generation
+(`chainGen`): a row sealed in another generation than the current one (a batch from before an org reset) or a cursor
+issued in one is `E2eeConflict { what: "generation" }` (re-verify the chain, seal again / page again from the start).
+
+User, org and device ids are at most `MAX_ID_BYTES` (128) UTF-8 bytes: the codec bounds them so a reset naming every
+admin fits a link. Better Auth's default ids (32 characters) fit; a custom `advanced.database.generateId` must stay
+within it, or onboarding fails with `E2eeInvalidInput { what: "id" }` (`signLink`) or `E2eeBadRequest { what: "id" }`
+(the `E2ee` helper).
 
 On the client, everything the server serves is verified before use:
 
@@ -196,7 +205,10 @@ const url = buildLinkUrl(`https://app.example/s/${gid}`, fragmentKey); // the ke
   the Scope Key and an HPKE pair whose public key the chain signs; a keybox the server forged fails that check. After
   an org reset, generation 2's keys are unrelated to generation 1's, and the keyring (indexed by `(orgId, chainGen,
   scope, epoch)`) never hands out the old generation's epoch for sealing. In a `pq-hybrid` org no secret is sealed for
-  an X25519 key, nor (without `historic: true`) an X25519 epoch from before the switch: rotate it. Forward
+  an X25519 key, nor (without `historic: true`) an X25519 epoch from before the switch: rotate it. New content waits
+  for that rotation too: `sealKey` returns `undefined` for an X25519 current epoch, and a `scope` grant to an X25519
+  epoch is `E2eeGrantInvalid { reason: "suite" }`. (`sealEnvelope` / `sealToPublicKey` are primitives that take a key,
+  not an org: seal org content only with `sealKey`, or with the key of an epoch the verified state allows.) Forward
   revocation: `remove_member` + a new epoch sealed only for active members. Org Admin Recovery is opt-in in the signed
   policy and visible in `inspectOrg`.
 - **Grants:** 0 extra rows for an item in its own scope (the DEK is in `_e2ee.wk`), 1 row per grant. Signed by the
