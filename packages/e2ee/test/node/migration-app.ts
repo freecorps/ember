@@ -1,0 +1,139 @@
+/**
+ * The app of the migration tests over the real engine (`emberTest`): an org `acme` (owner ana, admin of the chain;
+ * member bob) with its org scope, a `notes` table (`optional`, files, `scope-aes-gcm` + `hpke-x25519`), the
+ * `E2eeMigrations` functions in module `mig` with a workpool for the server-side steps, and the client runner's
+ * transport over the harness.
+ */
+import { actionGeneric, anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, e2eeClientManifest, makeFunctionReference, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
+import { emberTest } from "@freecorps/ember-testing";
+import { Workpool, workpool } from "@freecorps/ember-workpool";
+import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
+import { deriveScopeKeys, E2eeKeyring, newScopeSecret, scopePublicKey, sealForMembers } from "../../src/keys.ts";
+import { E2eeMigrations, type E2eeMigrationTransport } from "../../src/migrations.ts";
+import { collectSigchainPages, signLink, verifyOrgSigchain, type OrgEvent, type SigchainPage } from "../../src/sigchain.ts";
+import { append, makeOrg, makeUser, memberKey, signer } from "../chains.ts";
+
+export const ORG = { shard: "org:acme" };
+const GLOBAL = { shard: "global:main" };
+
+const replicas = [
+  { name: "auth:organization", source: "auth", idType: "string" as const, fields: [{ name: "name", type: "string" as const, optional: false }], indexes: [] },
+  {
+    name: "auth:member",
+    source: "auth",
+    idType: "string" as const,
+    fields: [
+      { name: "userId", type: "string" as const, optional: false },
+      { name: "organizationId", type: "string" as const, optional: false },
+      { name: "role", type: "string" as const, optional: false },
+    ],
+    indexes: [{ name: "by_userId", fields: ["userId"] }],
+  },
+];
+
+export async function migrationWorld(o: { wkms?: string[]; batchSize?: number } = {}) {
+  const app = defineApp().use(e2eeComponent).use(workpool, { name: "pool" });
+  const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi; pool: never };
+  const e2ee = new E2ee(components.e2ee);
+  const schema = defineSchema({
+    shards: { org: defineShard({ key: v.string() }) },
+    tables: {
+      notes: defineTable({ title: v.string(), body: v.string(), attachments: v.optional(v.array(v.file())), tag: v.optional(v.string()) }).e2ee({
+        mode: "optional",
+        scope: "org",
+        fields: ["title", "body", "attachments"],
+        wkms: (o.wkms ?? ["scope-aes-gcm", "hpke-x25519"]) as never,
+      }),
+    },
+  });
+  const manifest = e2eeClientManifest(schema.manifest.tables as never, []);
+  const m = new E2eeMigrations(components.e2ee, { e2ee, manifest, module: "mig", pool: new Workpool(components.pool as never, { maxParallelism: 1 }) as never });
+  const fns = m.functions();
+  // emberTest calls only public actions from outside (the CLI's admin calls reach internal ones): public aliases.
+  const handler = (f: unknown) => (f as { handler: (ctx: unknown, a: unknown) => unknown }).handler;
+  const modules = {
+    mig: fns,
+    pubfiles: {
+      readFile: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.readFile)(ctx, a) as never }),
+      writeFile: actionGeneric({ args: { bytes: v.bytes(), sealed: v.boolean() }, handler: (ctx: any, a: any) => handler(fns.writeFile)(ctx, a) as never }),
+    },
+    chain: {
+      appendOrg: mutationGeneric({ args: { link: v.any() }, handler: (ctx: any, x: any) => e2ee.appendOrgLink(ctx, x.link) }),
+      appendUser: mutationGeneric({ args: { link: v.any() }, handler: (ctx: any, x: any) => e2ee.appendUserLink(ctx, x.link) }),
+      publish: mutationGeneric({ args: { boxes: v.any() }, handler: (ctx: any, x: any) => e2ee.publishKeyboxes(ctx, x.boxes) }),
+    },
+    notes: {
+      insert: mutationGeneric({ args: { doc: v.any(), id: v.optional(v.string()) }, handler: (ctx: any, x: any) => (x.id ? ctx.db.insert("notes", x.doc, { id: x.id }) : ctx.db.insert("notes", x.doc)) }),
+      patch: mutationGeneric({ args: { id: v.string(), doc: v.any() }, handler: (ctx: any, x: any) => ctx.db.patch(x.id, x.doc) }),
+      get: queryGeneric({ args: { id: v.string() }, handler: (ctx: any, x: any) => ctx.db.get(x.id) }),
+      all: queryGeneric({ args: {}, handler: (ctx: any) => ctx.db.query("notes").collect() }),
+      share: mutationGeneric({ args: { docId: v.string(), grant: v.any() }, handler: (ctx: any, x: any) => e2ee.share(ctx, { table: "notes", docId: x.docId, grant: x.grant }) }),
+      item: queryGeneric({ args: { docId: v.string() }, handler: (ctx: any, x: any) => e2ee.itemWithGrants(ctx, { shard: "org:acme", table: "notes", docId: x.docId }) }),
+      link: mutationGeneric({ args: { gid: v.string() }, handler: (ctx: any, x: any) => e2ee.openLink(ctx, { gid: x.gid }) }),
+      grantRows: queryGeneric({ args: { docId: v.string() }, handler: (ctx: any, x: any) => ctx.runQuery(components.e2ee.grants.version, { orgId: "acme", item: { shard: "org:acme", table: "notes", docId: x.docId } }) }),
+    },
+  };
+  const t = emberTest({ schema, modules, app, replicas, now: Date.now() });
+  await t.seedReplica("auth:organization", [{ id: "acme", name: "Acme" }], ORG);
+  await t.seedReplica("auth:member", [{ id: "m1", userId: "ana", organizationId: "acme", role: "owner" }, { id: "m2", userId: "bob", organizationId: "acme", role: "member" }, { id: "m3", userId: "cy", organizationId: "acme", role: "member" }], ORG);
+  const ana = makeUser("ana");
+  const bob = makeUser("bob");
+  const cy = makeUser("cy");
+  const org = makeOrg("acme", ana);
+  const as = (user: string) => t.withIdentity({ subject: user });
+  for (const u of [ana, bob, cy]) for (const l of u.chain) await as(u.id).mutation(anyApi.chain.appendUser as never, { link: l } as never, GLOBAL as never);
+  await t.syncReplicas();
+  for (const u of [ana, bob, cy]) append(org.chain, "org", "acme", memberKey(u), [signer(ana.master)]);
+  const secrets = new Map<number, Uint8Array>();
+  const ref = (epoch: number) => ({ orgId: "acme", chainGen: 1, scope: "org:acme", epoch });
+  {
+    const s = newScopeSecret();
+    secrets.set(1, s);
+    append(org.chain, "org", "acme", { type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(s, "x25519", ref(1)) }, [signer(ana.master)]);
+  }
+  for (const l of org.chain) await as("ana").mutation(anyApi.chain.appendOrg as never, { link: l } as never, ORG as never);
+  const verify = () => verifyOrgSigchain(org.chain, { orgId: "acme" });
+  const verified = verify();
+  await as("ana").mutation(anyApi.chain.publish as never, { boxes: await sealForMembers(verified, { scope: "org:acme", epoch: 1, secret: secrets.get(1)! }) } as never, ORG as never);
+  const kems = new Map<number, "x25519" | "x-wing">();
+  const keyring = () => {
+    const k = new E2eeKeyring();
+    for (const [epoch, s] of secrets) k.addScope(ref(epoch), s, kems.get(epoch) ?? "x25519");
+    return k;
+  };
+  const hpkeSecret = (epoch = 1) => deriveScopeKeys(secrets.get(epoch)!, "x25519", ref(epoch)).secretKey;
+  /** The runner's transport: the app's `mig:*` functions, as `who` (ana, the chain admin, by default). */
+  const transport = (who = "ana", log?: string[]): E2eeMigrationTransport => ({
+    query: (fn, args) => (log?.push(`q ${fn}`), as(who).query(makeFunctionReference(fn) as never, args as never, ORG as never)),
+    mutation: (fn, args) => (log?.push(`m ${fn}`), as(who).mutation(makeFunctionReference(fn) as never, args as never, ORG as never)),
+    action: (fn, args) => (log?.push(`a ${fn}`), as(who).action(makeFunctionReference(fn.replace(/^mig:/, "pubfiles:")) as never, args as never, ORG as never)),
+  });
+  /** The org's chain as the server serves it (with the runner's own `legacy_import`s), verified. */
+  const serverOrg = async () => {
+    const got = await collectSigchainPages("org", async (fromSeq) => (await as("ana").query(makeFunctionReference("mig:orgLinks") as never, { fromSeq } as never, ORG as never)) as SigchainPage | null);
+    return verifyOrgSigchain(got!.links, { orgId: "acme" });
+  };
+  /** An admin-signed org event at the SERVER's head (the runners append their own `legacy_import`s too). */
+  const appendOrg = async (event: OrgEvent) => {
+    const head = (await serverOrg()).state;
+    const link = signLink({ chain: "org", entity: "acme", chainGen: head.chainGen, seq: head.seq + 1, prevHash: head.head, time: Date.now(), event, signers: [signer(ana.master)] });
+    await as("ana").mutation(anyApi.chain.appendOrg as never, { link } as never, ORG as never);
+    return link;
+  };
+  /** A new epoch of the org scope (`kem`: x25519 or x-wing), its secret kept for the keyring. */
+  const rotate = async (kem: "x25519" | "x-wing" = "x25519") => {
+    const epoch = secrets.size + 1;
+    const s = newScopeSecret();
+    secrets.set(epoch, s);
+    kems.set(epoch, kem);
+    await appendOrg({ type: "rotate_org_epoch", epoch, publicKey: scopePublicKey(s, kem, ref(epoch)) });
+    return epoch;
+  };
+  const api = {
+    mig: (name: string) => makeFunctionReference(`mig:${name}`) as never,
+    notes: anyApi.notes as Record<string, never>,
+  };
+  return { t, as, ana, bob, cy, org, e2ee, components, manifest, secrets, ref, rotate, appendOrg, verify, serverOrg, keyring, hpkeSecret, transport, api, schema };
+}
+
+export type MigrationWorld = Awaited<ReturnType<typeof migrationWorld>>;
