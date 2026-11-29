@@ -273,7 +273,11 @@ every subdomain that can use that `rpId` can evaluate it (and, reading the vault
 an `rpId` no less trusted origin shares. With `E2eeOptions.recentAuth` set, every vault write needs it.
 
 A leaked passphrase (or Master Key) calls for a new generation with a new Master Key (`recovery_reset`): the component
-refuses a user's `recovery_reset` unless the install sets `allowUserRecoveryReset`, **off by default until PR 9**.
+refuses a user's `recovery_reset` unless the install sets `allowUserRecoveryReset`, **off by default**. Turn it on
+with Key Transparency (see "Key Transparency" below: `kt.idpKeys`, a witness with the same keys, clients on
+`verifyUserWithKt`, and `recentAuth`). With `kt.idpKeys`, onboarding's `init` needs the IdP's assertion too: pass
+`setupEncryptedAccount({ …, assertion: ({ userId, chainGen, rootKey }) => … })`, an app action that runs
+`issueIdpAssertion` with the environment's IdP key after a strong sign-in.
 
 The scrypt Worker script is two lines: `import { serveScryptWorker } from "@freecorps/ember-e2ee/custody/worker";
 serveScryptWorker(self);`. Wrong passphrase, tampered slot, a slot moved to another user or slot id, downgraded scrypt
@@ -312,7 +316,9 @@ silence with the same QR after an error: have the user start over on the new dev
 fails the commitment or the key confirmation. The QR expires (2 min; the scanning device tolerates 30 s of clock
 skew), works once, and stops after 3 messages from the peer that do not authenticate. A brand-new device trusts the
 chain the server serves on first use: against a server that also saw the QR and forges the whole chain, comparing
-the SAS is the only authentication.
+the SAS is the only authentication. With Key Transparency on, make `verifiedUser` a `verifyUserWithKt` against the
+witness: the laptop's append of the co-signed `add_device` passes the same rules and the KT hook, and the next batch
+maps it (`ktCovers` says when a witnessed head covers it).
 
 Once the new device's co-signature leaves, the link may be committed whatever happens to the channel, so no side
 reports a failure it has not reconciled (no phantom device): the unlocked device's `cancel()` or deadline during a

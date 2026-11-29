@@ -31,9 +31,11 @@
  * `replace`, `vault.remove`). The server is trusted to really delete: a malicious one can keep an old row, so an old
  * passphrase that LEAKED still opens the Master Key it wrapped. Treat a leaked passphrase as a leaked Master Key: a new
  * generation with a new Master Key (`recovery_reset`) is what revokes it. NOTE: the component refuses a user's
- * `recovery_reset` unless the install sets `allowUserRecoveryReset` (off by default until PR 9 ships the reset flow,
- * docs/design/e2ee.md §11.2): until then a leaked passphrase has no in-product remedy; an install that needs one turns
- * the flag on (with `recentAuth`) knowingly.
+ * `recovery_reset` unless the install sets `allowUserRecoveryReset` (off by default). The safe way to turn it on is
+ * Key Transparency (PR 9, contracts.md "E2EE: Key Transparency"): `config.kt.idpKeys`, a witness with the same
+ * `idpKeys`, clients verifying with `verifyUserWithKt`, and `recentAuth`; the reset then carries the IdP's assertion.
+ * Without KT a leaked passphrase has no in-product remedy, unless the install turns the flag on (with `recentAuth`)
+ * knowingly.
  */
 import { codecGuard, decodeLabeled, encodeLabeled, type Kind } from "../codec.ts";
 import { commitLabels, commitOpen, commitSeal, committingKeys } from "../commit.ts";

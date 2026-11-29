@@ -20,7 +20,10 @@
  * Limit: rotating the User Key (`rotate_user_key`) under the SAME Master Key does not protect against a leaked Master
  * Key (every version derives from it). A Master Key that leaked (or a passphrase that did, see `vault.ts`) calls for a
  * new generation with a new Master Key (`recovery_reset`). The component refuses a user's `recovery_reset` unless the
- * install sets `allowUserRecoveryReset`, OFF by default until PR 9: until then that remedy is not available by default.
+ * install sets `allowUserRecoveryReset`, OFF by default. Turn it on with Key Transparency (PR 9, contracts.md "E2EE:
+ * Key Transparency"): `config.kt.idpKeys` (every reset then carries the IdP's assertion over the new Master Identity
+ * Key, checked on append and by the witness), a witness with the same `idpKeys`, clients verifying with
+ * `verifyUserWithKt`, and the app's `recentAuth` (still required). Without KT, the flag is a knowing choice.
  */
 import { codecGuard, encodeLabeled, KEM_NAMES, SUITES, type KemName, type Kind } from "../codec.ts";
 import { constantTimeEqual, zeroize, type Bytes } from "../crypto/bytes.ts";

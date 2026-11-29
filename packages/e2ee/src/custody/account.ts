@@ -7,7 +7,7 @@ import type { SignatureSuite } from "../crypto/ed25519.ts";
 import type { CryptoProvider } from "../crypto/provider.ts";
 import type { ScryptLimitOverrides } from "../crypto/scrypt.ts";
 import { kemForSuite } from "../keys.ts";
-import { linkRef, signLink, type SignedLink } from "../sigchain.ts";
+import { linkRef, signLink, type IdpAssertion, type SignatureKey, type SignedLink } from "../sigchain.ts";
 import { addDeviceEvent, deriveMasterIdentityKey, deriveUserKey, newDevice, newUserMasterKey, zeroizeDevice, type DeviceSecrets, type UnlockedIdentity } from "./identity.ts";
 import type { ScryptRunner } from "./passphrase.ts";
 import { createRecoveryKit, generateRecoveryKey, type RecoveryKeyFormat, type RecoveryKit } from "./recovery-key.ts";
@@ -28,6 +28,14 @@ export type AccountSetupInput = {
   /** Which Recovery Key form the kit shows first. */
   primary?: RecoveryKeyFormat;
   provider?: CryptoProvider;
+  /**
+   * With Key Transparency and an IdP (`config.kt.idpKeys`, PR 9): the IdP's assertion over this `init`, which the
+   * component's `append` and the witness require. Called once, after the Master Identity Key is derived and before
+   * `init` is signed, with what the assertion binds: typically an app action that, right after a strong sign-in, runs
+   * `issueIdpAssertion({ issuer, chain: "user", entity: userId, chainGen, rootKey, exp, key })` with the environment's
+   * IdP key (never on the client). Without it the `init` carries no assertion (no KT, or KT without an IdP).
+   */
+  assertion?: (binding: { userId: string; chainGen: 1; rootKey: SignatureKey }) => IdpAssertion | Promise<IdpAssertion>;
 };
 
 export type AccountSetup = {
@@ -63,7 +71,9 @@ export async function setupEncryptedAccount(o: AccountSetupInput): Promise<Accou
     identity = { userId: o.userId, chainGen: 1, master, userKey };
     device = newDevice(suite, o.device ?? {});
     const ms = { suite, secretKey: master.secretKey };
-    const init = signLink({ chain: "user", entity: o.userId, chainGen: 1, seq: 1, prevHash: null, time: o.now, event: { type: "init", masterKey: { suite, publicKey: master.publicKey }, userKey: { kem: userKey.kem, publicKey: userKey.publicKey } }, signers: [ms] });
+    const masterKey = { suite, publicKey: master.publicKey };
+    const assertion = o.assertion ? await o.assertion({ userId: o.userId, chainGen: 1, rootKey: { suite, publicKey: new Uint8Array(master.publicKey) } }) : undefined;
+    const init = signLink({ chain: "user", entity: o.userId, chainGen: 1, seq: 1, prevHash: null, time: o.now, event: { type: "init", masterKey, userKey: { kem: userKey.kem, publicKey: userKey.publicKey }, ...(assertion ? { assertion } : {}) }, signers: [ms] });
     const head = linkRef(init, "user");
     const add = signLink({ chain: "user", entity: o.userId, chainGen: 1, seq: 2, prevHash: head.hash, time: o.now, event: addDeviceEvent(device), signers: [ms, { suite, secretKey: device.signing.secretKey }] });
     const recoveryKit = createRecoveryKit({ userId: o.userId, recoveryKey, createdAt: o.now, ...(o.primary ? { primary: o.primary } : {}) });

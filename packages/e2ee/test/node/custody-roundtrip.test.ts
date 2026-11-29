@@ -21,12 +21,17 @@ import { base64url, fromBase64url } from "../../src/grants.ts";
 import { joinPairing, PAIRING_CHANNEL_PREFIX, pairingChannel, startPairing } from "../../src/pairing.ts";
 import { collectSigchainPages, parseSigchainLink, signLink, verifyUserSigchain, type SignedLink } from "../../src/sigchain.ts";
 import { errorOf, fakeRunner } from "../custody-helpers.ts";
+import type { KtProofBundle, KtSubmission } from "../../src/kt/core.ts";
+import { issueIdpAssertion } from "../../src/kt/sth.ts";
+import { verifyUserWithKt } from "../../src/kt/verify.ts";
+import { signer } from "../chains.ts";
+import { idp, idpKeys, ISSUER, newWitness } from "../kt-world.ts";
 
 const GLOBAL = { shard: "global:main" };
 const PASSPHRASE = "correct horse battery staple 42";
 
-function makeApp(directoryMode: "replicated" | "sharded", recentAuth: () => boolean = () => true) {
-  const app = defineApp().use(e2eeComponent, { config: { directoryMode } });
+function makeApp(directoryMode: "replicated" | "sharded", recentAuth: () => boolean = () => true, kt?: Record<string, unknown>) {
+  const app = defineApp().use(e2eeComponent, { config: { directoryMode, ...(kt ? { kt } : {}) } });
   const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi };
   const e2ee = new E2ee(components.e2ee, { directoryMode, recentAuth });
   const schema = defineSchema({
@@ -47,12 +52,16 @@ function makeApp(directoryMode: "replicated" | "sharded", recentAuth: () => bool
       remove: m({ ...sh, args: { ...uid, slots: v.array(v.string()) }, handler: (ctx: any, x: any) => e2ee.removeVaultSlots(ctx, x.slots) }),
       raw: q({ ...sh, args: { ...uid, who: v.string() }, handler: (ctx: any, x: any) => ctx.runQuery(components.e2ee.vault.slots, { userId: x.who }) }),
     },
+    kt: {
+      userProof: q({ args: { userId: v.string() }, handler: (ctx: any, x: any) => e2ee.ktUserProof(ctx, x.userId) }),
+      submission: q({ args: { logId: v.string(), fromSize: v.number() }, handler: (ctx: any, x: any) => e2ee.ktSubmission(ctx, x.logId, x.fromSize) }),
+    },
   };
   return { app, schema, modules, api: anyApi as unknown as ApiFromModules<typeof modules> };
 }
 
-function world(directoryMode: "replicated" | "sharded" = "replicated", recentAuth?: () => boolean) {
-  const w = makeApp(directoryMode, recentAuth);
+function world(directoryMode: "replicated" | "sharded" = "replicated", recentAuth?: () => boolean, kt?: Record<string, unknown>) {
+  const w = makeApp(directoryMode, recentAuth, kt);
   const t = emberTest({ schema: w.schema, modules: w.modules, app: w.app, now: Date.now() });
   const where = (userId: string) => (directoryMode === "sharded" ? { shard: `e2ee_dir:${userId}` } : GLOBAL);
   const args = (userId: string, a: Record<string, unknown> = {}) => (directoryMode === "sharded" ? { userId, ...a } : a);
@@ -233,6 +242,33 @@ afterEach(() => {
   for (const x of open.splice(0)) x.close();
 });
 
+/**
+ * Pairs a new phone with the unlocked laptop over the ephemeral channel (the client's fake server relays it): both
+ * sides confirm the same SAS, and the laptop appends the co-signed `add_device` through the app's `appendUserLink`.
+ */
+async function pairPhone(w: ReturnType<typeof world>, umk: Uint8Array, state: Awaited<ReturnType<ReturnType<typeof world>["verified"]>>["state"]) {
+  const def = pairingChannel();
+  const relay = new FakeEmberServer({
+    ephemeral: {
+      authorize: (identity, name) => name.startsWith(PAIRING_CHANNEL_PREFIX) && def.authorize(identity as Identity | null, { name, param: name.slice(PAIRING_CHANNEL_PREFIX.length), shard: "global:main" }),
+      payload: (data) => (checkChannelValue(def, "payload", data) ? "invalid_payload" : undefined),
+    },
+  });
+  const client = () => {
+    const c = new EmberClient({ url: "https://ember.test", WebSocket: relay.WebSocket, fetch: relay.fetch, connectivity: null, heartbeat: false, defaultShard: "global:main", backoff: { initialMs: 5, maxMs: 10 }, auth: () => "user:ana" });
+    open.push(c);
+    return c;
+  };
+  const phone = startPairing({ transport: client(), userId: "ana", suite: "classic", device: { name: "Phone" }, verifiedUser: async () => (await w.verified("ana")).state });
+  const laptop = joinPairing({ transport: client(), userId: "ana", qr: phone.qr, umk, state, append: (link) => w.append("ana", link), askIntervalMs: 20 });
+  expect(await phone.sas).toEqual(await laptop.sas);
+  phone.confirm(true);
+  laptop.confirm(true);
+  const paired = await phone.result;
+  await laptop.result;
+  return paired;
+}
+
 describe("PR 4 round trip: setup → recovery key → passphrase → passkey PRF → pairing → backup → restore", () => {
   it("one user, two devices, over the real component and the ephemeral channel", async () => {
     const w = world("replicated");
@@ -261,25 +297,7 @@ describe("PR 4 round trip: setup → recovery key → passphrase → passkey PRF
     expect((await unlockWithPasskey({ userId: "ana", rows: await w.slots("ana"), credentials: auth, expect: v.state })).umk).toEqual(a.umk);
 
     // 5. Pairing a phone over the ephemeral channel; the laptop appends the co-signed add_device to the directory.
-    const def = pairingChannel();
-    const relay = new FakeEmberServer({
-      ephemeral: {
-        authorize: (identity, name) => name.startsWith(PAIRING_CHANNEL_PREFIX) && def.authorize(identity as Identity | null, { name, param: name.slice(PAIRING_CHANNEL_PREFIX.length), shard: "global:main" }),
-        payload: (data) => (checkChannelValue(def, "payload", data) ? "invalid_payload" : undefined),
-      },
-    });
-    const client = () => {
-      const c = new EmberClient({ url: "https://ember.test", WebSocket: relay.WebSocket, fetch: relay.fetch, connectivity: null, heartbeat: false, defaultShard: "global:main", backoff: { initialMs: 5, maxMs: 10 }, auth: () => "user:ana" });
-      open.push(c);
-      return c;
-    };
-    const phone = startPairing({ transport: client(), userId: "ana", suite: "classic", device: { name: "Phone" }, verifiedUser: async () => (await w.verified("ana")).state });
-    const laptop = joinPairing({ transport: client(), userId: "ana", qr: phone.qr, umk: a.umk, state: v.state, append: (link) => w.append("ana", link), askIntervalMs: 20 });
-    expect(await phone.sas).toEqual(await laptop.sas);
-    phone.confirm(true);
-    laptop.confirm(true);
-    const paired = await phone.result;
-    await laptop.result;
+    const paired = await pairPhone(w, a.umk, v.state);
     expect(paired.status).toBe("complete");
     expect(paired.umk).toEqual(a.umk);
     v = await w.verified("ana");
@@ -311,5 +329,44 @@ describe("PR 4 round trip: setup → recovery key → passphrase → passkey PRF
     expect(back.files).toEqual(["file_1"]);
     // A backup signed by a revoked or unknown key would be refused: here the phone's key is trusted only via the chain.
     expect(await errorOf(restoreBackup({ source: () => out, key: { recoveryKey: a.recoveryKey }, trust: { keys: [] }, sink: memoryBackupSink() }))).toMatchObject({ code: "E2eeBackupInvalid", data: { reason: "signer" } });
+  });
+});
+
+describe("PR 4 × PR 9: onboarding and pairing with Key Transparency on", () => {
+  it("the IdP-asserted init and a full pairing's co-signed add_device pass the KT hook, are mapped, and the witness admits them", async () => {
+    const w = world("replicated", undefined, { batchDelayMs: 1000, idpKeys });
+    const { witness, clock } = newWitness({ directoryMode: "replicated" });
+    // Onboarding: the IdP asserts the derived Master Identity Key (an app action does it with the env's key).
+    const a = await setupEncryptedAccount({
+      userId: "ana",
+      now: w.t.now(),
+      runner: fakeRunner(),
+      device: { name: "Laptop" },
+      assertion: ({ userId, chainGen, rootKey }) => issueIdpAssertion({ issuer: ISSUER, chain: "user", entity: userId, chainGen, rootKey, exp: w.t.now() + 5 * 60_000, key: signer(idp) }),
+    });
+    expect(parseSigchainLink(a.links[0]!, "user").event).toMatchObject({ type: "init", assertion: { issuer: ISSUER } });
+    for (const l of a.links) await w.append("ana", l);
+    // Without the assertion, KT with an IdP refuses the init on append (what the witness would refuse).
+    const bare = await setupEncryptedAccount({ userId: "bob", now: w.t.now(), runner: fakeRunner() });
+    expect(await code(w.append("bob", bare.links[0]!))).toBe('E2eeBadRequest:{"what":"assertion"}');
+
+    // Pairing: the laptop's append of the co-signed add_device runs the same rules and marks ana pending.
+    const v = await w.verified("ana");
+    const paired = await pairPhone(w, a.umk, v.state);
+    expect(paired.status).toBe("complete");
+    await w.t.finishScheduled();
+    clock.now = w.t.now();
+    for (;;) {
+      const sub = (await w.t.query(w.api.kt.submission, { logId: "users", fromSize: (await witness.highest("users"))?.treeSize ?? 0 }, GLOBAL)) as KtSubmission | null;
+      if (!sub) break;
+      await witness.submit(sub);
+    }
+    const bundle = (await w.t.query(w.api.kt.userProof, { userId: "ana" }, GLOBAL)) as KtProofBundle;
+    const links = (await collectSigchainPages("user", (fromSeq) => w.t.withIdentity({ subject: "ana" }).query(w.api.dir.links, { who: "ana", fromSeq } as never, GLOBAL) as never))!.links;
+    const r = await verifyUserWithKt(links, { userId: "ana", verificationMode: "strict" }, { bundle, logId: "users", witness, verificationMode: "strict", idpKeys });
+    expect(r.ktStatus).toBe("verified");
+    // The head the witness confirmed is the paired add_device (seq 3), and the phone is in the verified chain.
+    expect(r.entry.latestSeq).toBe(3);
+    expect([...r.state.devices.values()].map((d) => d.name).sort()).toEqual(["Laptop", "Phone"]);
   });
 });
