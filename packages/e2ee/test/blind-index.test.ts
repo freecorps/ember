@@ -198,3 +198,24 @@ describe("blind indexes: review of #200 (S6, N1, N2, N8, CodeRabbit)", () => {
     void s;
   });
 });
+
+describe("blind indexes: fix round 2 (re-check N-e)", () => {
+  it("blindIndexQuery keeps only documents of the table and scope queried, not another's with the same value", async () => {
+    const { s, e2ee, c } = setup();
+    await c.mutation(api.messages.send, { mailboxId: "mbx_1", folder: "inbox", subject: "alpha", body: "mine" });
+    await c.mutation(api.messages.send, { mailboxId: "mbx_2", folder: "inbox", subject: "alpha", body: "another mailbox" });
+    await until(() => s.rows(SHARD, "messages").length === 2);
+    const q = { table: "messages", name: "subject", value: "alpha", scope: "mailbox:mbx_1" };
+    const decoded = (await e2ee.decode(s.rows(SHARD, "messages"), list)) as Msg[];
+    // A note in clear whose `subject`-named field carries the value: another table.
+    const notes = { kind: "query", fn: "notes:list", shard: SHARD } as const;
+    const [note] = (await e2ee.decode([{ _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZA", text: "x", subject: "alpha" }], notes)) as unknown[];
+    // Each one is a match of the value alone.
+    for (const d of [...decoded, note]) expect(blindIndexMatches(e2ee, d, q)).toBe(true);
+    const hits = await blindIndexQuery<Msg>(e2ee, q, async () => [...decoded, note]);
+    expect(hits.map((m) => m.body)).toEqual(["mine"]);
+    // A plain object (not handed out by the plugin): no meta, not kept.
+    expect(await blindIndexQuery(e2ee, q, async () => [{ _id: decoded[0]!._id, subject: "alpha", mailboxId: "mbx_1" }])).toEqual([]);
+    c.close();
+  });
+});

@@ -21,8 +21,11 @@
  *   cannot be told to clear it), is kept: no index of its own to check. While locked (no epoch to check against),
  *   documents in clear are kept as they are.
  * - decode does NOT tie a result to the value queried: a server answering a query for "alpha" with other documents
- *   (each consistent with itself) passes it. `blindIndexQuery` (or `blindIndexMatches` on each result) does: it keeps
- *   only the documents whose field, normalized, IS the value queried. Use it on every equality query.
+ *   (each consistent with itself) passes it. `blindIndexQuery` does: it keeps only the documents of the table and
+ *   scope queried (`e2eeMeta(doc)`: its table, its envelope's scope; in clear, a `{ kind, field }` table's scope field)
+ *   whose field, normalized, IS the value queried. Use it on every equality query. `blindIndexMatches` alone checks
+ *   the value only: a caller using it checks `e2eeMeta(doc).table` and `.scope` itself (another table's document, or
+ *   another mailbox's, with the same value would pass).
  * Leaks equality and frequency to the server, by design (opt-in, §1.1).
  */
 import type { E2eeClientManifest, E2eeClientTable } from "@freecorps/ember-server";
@@ -202,7 +205,8 @@ export function blindIndexValues(e2ee: E2eeClient, q: { table: string; name: str
 /**
  * Whether a document the plugin handed out (decrypted, or in clear) IS a match of `value` on the blind index `name`:
  * its field, normalized as the index normalizes, equals `value` normalized (constant time). What ties a result of an
- * equality query to the value asked (the decode check alone does not).
+ * equality query to the value asked (the decode check alone does not). The value only: not the document's table nor
+ * scope (`blindIndexQuery` checks both; a caller of this one checks `e2eeMeta(doc)` itself).
  */
 export function blindIndexMatches(e2ee: E2eeClient, doc: unknown, q: { table: string; name: string; value: string }): boolean {
   const { ix } = indexOf(e2ee, q.table, q.name);
@@ -224,16 +228,33 @@ export function blindIndexMatches(e2ee: E2eeClient, doc: unknown, q: { table: st
 
 /**
  * An equality query over a blind index, checked: `run` gets the values to query with (`blindIndexValues`) and returns
- * the documents (as the plugin hands them out); only those that ARE a match of `value` (`blindIndexMatches`) come
- * back, so a server cannot answer with other documents. Empty (and `run` not called) while locked.
+ * the documents (as the plugin hands them out); only those of `table` and the scope queried that ARE a match of
+ * `value` (`blindIndexMatches`) come back, so a server cannot answer with other documents (another table's, another
+ * scope's with the same value). Empty (and `run` not called) while locked.
  */
 export async function blindIndexQuery<D = Record<string, unknown>>(e2ee: E2eeClient, q: { table: string; name: string; value: string; scope?: string }, run: (values: string[]) => Promise<readonly unknown[]>): Promise<D[]> {
   const values = blindIndexValues(e2ee, q);
   if (!values.length) return [];
+  const { t } = indexOf(e2ee, q.table, q.name);
+  const scope = scopeOf(e2ee, t, q.scope);
   const gen = e2ee.generation;
   const docs = await run(values);
   if (gen !== e2ee.generation || e2ee.locked || !Array.isArray(docs)) return [];
-  return docs.filter((d) => blindIndexMatches(e2ee, d, q)) as D[];
+  return docs.filter((d) => inQuery(e2ee, d, q.table, t, scope) && blindIndexMatches(e2ee, d, q)) as D[];
+}
+
+/**
+ * Whether `d`, as the plugin handed it out, is a document of `table` in `scope`: its meta's table, and its envelope's
+ * scope (in clear: a `{ kind, field }` table's scope field; an `"org"` / `"user"` table's documents in clear name none).
+ */
+function inQuery(e2ee: E2eeClient, d: unknown, table: string, t: E2eeClientTable, scope: string | undefined): boolean {
+  const m = e2ee.meta(d);
+  if (!m || m.table !== table) return false;
+  if (m.scope !== undefined) return m.scope === scope;
+  if (typeof t.scope !== "object") return true;
+  const k = (d as Record<string, unknown>)[t.scope.field];
+  const key = typeof k === "string" || typeof k === "bigint" ? String(k) : typeof k === "number" && Number.isFinite(k) && !Object.is(k, -0) ? String(k) : undefined;
+  return key !== undefined && `${t.scope.kind}:${key}` === scope;
 }
 
 // (`blindIndex` of `/crypto` is the `(table, field)` primitive; the plugin's `_bi_*` are per declared index: `blindIndexValues`.)

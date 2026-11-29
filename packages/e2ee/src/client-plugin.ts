@@ -883,6 +883,11 @@ export class E2eeClient {
     return this.verify!({ table, doc: x, fields: x, encrypted: false, ...(scope !== undefined ? { scope } : {}), currentEpoch: (sc) => this.scopeEpoch(sc), scopeKey: this.scopeKeyOf() });
   }
 
+  /** `e2eeMeta(doc)` (for the entries that do not import this module: `/blind-index`). */
+  meta(doc: unknown): E2eeMeta | undefined {
+    return e2eeMeta(doc);
+  }
+
   /** The unlocked org's scope (`org:<orgId>` as its chain names it), or undefined while locked. */
   orgScope(): string | undefined {
     return this.session?.org.state.orgScope;
