@@ -429,7 +429,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
 function localE2eeArgs(fn: AnyRegisteredFunction, m: SchemaManifest, args: unknown): ObjectShape {
   const t = m.tables[fn.e2ee!.table];
   if (!t?.e2ee) throw new EmberError("InvalidFunction", `(local): e2ee.table ${fn.e2ee!.table} is not a table declared with .e2ee()`);
-  const problem = e2eeFunctionProblem(fn.args, t.e2ee, fn.e2ee!.middlewareArgs);
+  const problem = e2eeFunctionProblem(fn.args, t.e2ee, fn.e2ee!.middlewareArgs, fn.e2ee!.id);
   if (problem) throw new EmberError("InvalidFunction", `(local): e2ee: ${problem}`);
   return e2eeArgsShape("(local)", e2eeArgsPlan(fn.args, e2eePlan(fn.e2ee!.table, t.document, t.e2ee, shapeHasFiles(t.document))), args);
 }

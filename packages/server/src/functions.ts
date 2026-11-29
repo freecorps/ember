@@ -382,8 +382,12 @@ export interface RegisteredFunction<Type extends FunctionType, Vis extends Visib
   /**
    * Mutations: `e2ee: { table }` (docs/design/e2ee.md §4.3): the arguments named like the table's encrypted fields
    * come either in clear or sealed in `_e2ee` (plus `_bi_*`), never both; a "required" table refuses them in clear.
-   * `id`: the argument holding the id the envelope is bound to (the client pre-generates it for an insert). Metadata
-   * for codegen and the client plugin; the engine checks the arguments against it.
+   * `id`: the argument holding the id the envelope is bound to (the client pre-generates it for an insert); never an
+   * encrypted field (refused on the first call and by codegen). Metadata for codegen and the client plugin; the engine
+   * checks the arguments against it. Only top-level argument names are matched: the plaintext of an encrypted field
+   * nested in another argument, or in a `v.any()`, reaches the handler as is (the client plugin seals top-level
+   * arguments only). Storage stays protected either way: every write goes through `checkE2eeDoc`, which refuses an
+   * encrypted field in clear beside `_e2ee` (and in clear at all in a "required" table).
    */
   readonly e2ee?: E2eeFunctionSpec;
   /**

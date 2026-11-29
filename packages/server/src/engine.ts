@@ -967,7 +967,7 @@ class EngineImpl implements Engine {
       const table = this.scopeOf(name).tables.get(logical);
       const plan = table === undefined ? undefined : this.tables.get(table)?.e2ee;
       if (!plan) throw new EmberError("InvalidFunction", `${name}: e2ee.table ${logical} is not a table declared with .e2ee()`);
-      const problem = e2eeFunctionProblem(fn.args, plan.manifest, fn.e2ee!.middlewareArgs);
+      const problem = e2eeFunctionProblem(fn.args, plan.manifest, fn.e2ee!.middlewareArgs, fn.e2ee!.id);
       if (problem) throw new EmberError("InvalidFunction", `${name}: e2ee: ${problem}`);
       this.e2eeArgPlans.set(fn, (p = e2eeArgsPlan(fn.args, plan)));
     }

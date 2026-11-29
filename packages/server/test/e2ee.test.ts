@@ -904,6 +904,18 @@ describe("mutation({ e2ee }) definitions checked against the table", () => {
     expect(() => mutationGeneric({ e2ee: { table: "sealed", id: "id" }, args: { id: v.string() }, handler: () => null } as never)).toThrow(/e2ee.id must name a required argument holding an id of sealed/);
     expect(() => mutationGeneric({ e2ee: { table: "sealed", id: "id" }, args: { id: v.id("sealed") }, handler: () => null } as never)).not.toThrow();
   });
+
+  test("an e2ee.id argument that is also an encrypted field is InvalidFunction (engine and runLocalMutation): a sealed call would drop it", () => {
+    const s = defineSchema({ tables: { m: defineTable({ mailboxId: v.string(), parent: v.id("m"), body: v.string() }).e2ee({ mode: "required", scope, fields: ["parent", "body"] }) } });
+    const bad = mutationGeneric({ e2ee: { table: "m", id: "parent" }, args: { parent: v.id("m"), body: v.string(), mailboxId: v.string() }, handler: () => null } as never);
+    const ok = mutationGeneric({ e2ee: { table: "m" }, args: { parent: v.id("m"), body: v.string(), mailboxId: v.string() }, handler: () => null } as never);
+    const e = fresh({ schema: s, functions: { f: { bad, ok } } });
+    const re = /e2ee\.id \(parent\) is an encrypted field of the table/;
+    expect(err(() => e.engine.runMutation("f:bad", { mailboxId: "mbx_1", _e2ee: env() }))).toMatchObject({ code: "InvalidFunction", message: expect.stringMatching(re) });
+    expect(e.engine.runMutation("f:ok", { mailboxId: "mbx_1", _e2ee: env() }).value).toBeNull();
+    const reader = overlayReader({ scan: () => [], get: () => null } as never, s);
+    expect(err(() => runLocalMutation(bad as never, { mailboxId: "mbx_1", _e2ee: env() }, { schema: s, reader, now: T0 }))).toMatchObject({ code: "InvalidFunction", message: expect.stringMatching(re) });
+  });
 });
 
 describe("planner: .e2ee() changes over encrypted documents are refused with their count (S1)", () => {

@@ -354,8 +354,8 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
       const table = install + fn.e2ee.table;
       const e2ee = (composed.schema.manifest.tables[table] as { e2ee?: E2eeManifest } | undefined)?.e2ee;
       if (!e2ee) throw new Error(`${name}: e2ee.table ${fn.e2ee.table} is not a table declared with .e2ee()`);
-      // The engine's own definition check (no argument to seal, a middleware argument named like an encrypted field).
-      const problem = e2eeFunctionProblem(fn.args ?? { kind: "object", fields: {} }, e2ee, fn.e2ee.middlewareArgs);
+      // The engine's own definition check (no argument to seal, a middleware or `e2ee.id` argument named like an encrypted field).
+      const problem = e2eeFunctionProblem(fn.args ?? { kind: "object", fields: {} }, e2ee, fn.e2ee.middlewareArgs, fn.e2ee.id);
       if (problem) throw new Error(`${name}: e2ee: ${problem}`);
       const own = fn.args?.fields ?? {};
       entry.e2ee = { table, fields: e2ee.fields.filter((f) => Object.hasOwn(own, f)), ...(fn.e2ee.id !== undefined ? { id: fn.e2ee.id } : {}) };

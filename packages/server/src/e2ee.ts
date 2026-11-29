@@ -363,10 +363,15 @@ export const storedFieldAt = (document: ObjectShape, e: E2eeManifest | undefined
 /**
  * The definition check of a `mutation({ e2ee: { table } })` against its table's `.e2ee()` (`fields`), which the
  * builder cannot see: run by the engine before the first call and by codegen. Refused: no argument named like an
- * encrypted field (nothing to seal: a plain mutation), and a middleware argument named like one (a sealed call does
- * not carry it, so the middleware would read `undefined`). Returns the reason, or undefined.
+ * encrypted field (nothing to seal: a plain mutation), a middleware argument named like one (a sealed call does
+ * not carry it, so the middleware would read `undefined`), and an `e2ee.id` argument named like one (the id the
+ * envelope binds is never encrypted: a sealed call would drop it). Returns the reason, or undefined.
+ *
+ * Only top-level argument names are compared: an encrypted field's plaintext nested in another argument (or in a
+ * `v.any()`) reaches the handler as is. Storage stays protected: `checkE2eeDoc` refuses any write that puts it in clear.
  */
-export function e2eeFunctionProblem(args: ObjectShape, e: Pick<E2eeManifest, "fields">, middlewareArgs: readonly string[] = []): string | undefined {
+export function e2eeFunctionProblem(args: ObjectShape, e: Pick<E2eeManifest, "fields">, middlewareArgs: readonly string[] = [], id?: string): string | undefined {
+  if (id !== undefined && e.fields.includes(id)) return `e2ee.id (${id}) is an encrypted field of the table: the id the envelope binds is never encrypted (a sealed call would drop it)`;
   const fromMiddleware = middlewareArgs.find((a) => e.fields.includes(a));
   if (fromMiddleware !== undefined) return `a middleware argument (${fromMiddleware}) is named like an encrypted field: sealed calls do not carry it`;
   if (!e.fields.some((f) => Object.hasOwn(args.fields, f))) return `no argument is named like an encrypted field (${e.fields.join(", ")}): nothing to seal`;
