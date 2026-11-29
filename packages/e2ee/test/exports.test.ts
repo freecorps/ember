@@ -89,7 +89,7 @@ const RN = ["cryptoSupport", "forceNobleCrypto", "inlineScryptRunner", "secureSt
 const CLIENT = ["DEFAULT_MAX_KT_AGE_MS", "E2eeClient", "checkLegacyImport", "e2eeClient", "e2eeMeta", "legacyImportDigest", "legacyImportKey", "legacyImportProof", "legacyImportTree", "monitorOwnLink", "waitForKtCoverage"];
 const MULTITAB = ["e2eeMultiTab"];
 // PR 6
-const BLIND_INDEX = ["blindIndex", "blindIndexEquals", "blindIndexHooks", "blindIndexValues", "normalizeBlindIndexValue"];
+const BLIND_INDEX = ["blindIndexEquals", "blindIndexHooks", "blindIndexMatches", "blindIndexQuery", "blindIndexValues", "normalizeBlindIndexValue"];
 const OFFLINE = ["assertNoPlaintext", "e2eeOfflineStorage", "e2eeRestoredMutations", "sqlcipherOpen"];
 const SEARCH = [
   "HybridSearch", "MemoryFts", "SEARCH_INDEX_PAGE_SIZE", "SearchIndexer", "compileQuery", "deriveSearchIndexKey", "escapeHtml", "expoSqliteSql", "highlight", "hybridSearch",

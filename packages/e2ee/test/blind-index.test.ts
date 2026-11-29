@@ -4,7 +4,7 @@
 // Node and workerd.
 import type { E2eeClientManifest } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
-import { blindIndexValues } from "../src/blind-index.ts";
+import { blindIndexMatches, blindIndexQuery, blindIndexValues } from "../src/blind-index.ts";
 import { e2eeClient } from "../src/client-plugin.ts";
 import { blindIndex } from "../src/crypto/blind-index.ts";
 import { newScopeSecret, scopePublicKey } from "../src/keys.ts";
@@ -68,11 +68,10 @@ describe("blind indexes, computed on seal and checked on decode", () => {
   });
 
   it("checks a document in clear of an optional table against the scope's epochs", async () => {
-    const { w, s, e2ee, c } = setup();
-    const key = e2ee.keyring.scopeKey(w.ref("org:acme"))!;
-    const good = blindIndex(key, "notes", "text", "hello");
+    const { s, e2ee, c } = setup();
+    const good = blindIndexValues(e2ee, { table: "notes", name: "text", value: "hello" })[0]!;
     s.mutateDirect(SHARD, "evil:insert", { table: "notes", doc: { _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZA", text: "hello", _bi_text: good } });
-    s.mutateDirect(SHARD, "evil:insert", { table: "notes", doc: { _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZB", text: "hello", _bi_text: blindIndex(key, "notes", "text", "other") } });
+    s.mutateDirect(SHARD, "evil:insert", { table: "notes", doc: { _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZB", text: "hello", _bi_text: blindIndexValues(e2ee, { table: "notes", name: "text", value: "other" })[0]! } });
     s.mutateDirect(SHARD, "evil:insert", { table: "notes", doc: { _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZC", text: "no index" } });
     const out = (await e2ee.decode(s.rows(SHARD, "notes"), { kind: "query", fn: "notes:list", shard: SHARD })) as { _id: string }[];
     expect(out.map((d) => d._id).sort()).toEqual(["note_01HZZZZZZZZZZZZZZZZZZZZZZA", "note_01HZZZZZZZZZZZZZZZZZZZZZZC"]);
@@ -102,5 +101,100 @@ describe("blind indexes, computed on seal and checked on decode", () => {
     e2ee.lock();
     expect(blindIndexValues(e2ee, { table: "messages", name: "subject", value: "x", scope: "mailbox:mbx_1" })).toEqual([]);
     c.close();
+  });
+});
+
+describe("blind indexes: review of #200 (S6, N1, N2, N8, CodeRabbit)", () => {
+  it("S6: blindIndexQuery keeps only true matches of the value asked (P2: a genuine other document, one stripped of its index)", async () => {
+    const { s, e2ee, c, send } = setup();
+    for (const x of ["alpha", "beta", "gamma"]) await send(x);
+    await until(() => s.rows(SHARD, "messages").length === 3);
+    const q = { table: "messages", name: "subject", value: "ALPHA", scope: "mailbox:mbx_1" };
+    const want = blindIndexValues(e2ee, q);
+    const rows = s.rows(SHARD, "messages");
+    // The server answers the query for "alpha" with alpha, beta (its own valid index) and gamma (index removed).
+    const answer = rows.map((r) => (r.subject === undefined && !want.includes(r._bi_subject as string) && rows.indexOf(r) === 2 ? { ...r, _bi_subject: undefined } : r));
+    // Decode alone keeps all three (each consistent with itself): what it does not guarantee.
+    expect(((await e2ee.decode(answer, list)) as Msg[]).map((m) => m.subject).sort()).toEqual(["alpha", "beta", "gamma"]);
+    const hits = await blindIndexQuery<Msg>(e2ee, q, async (values) => {
+      expect(values).toEqual(want);
+      return (await e2ee.decode(answer, list)) as Msg[];
+    });
+    expect(hits.map((m) => m.subject)).toEqual(["alpha"]);
+    expect(blindIndexMatches(e2ee, hits[0], q)).toBe(true);
+    expect(blindIndexMatches(e2ee, { subject: "beta" }, q)).toBe(false);
+    c.close();
+  });
+
+  it("N8: the key is per declared index (name and normalization), not per (table, field)", async () => {
+    const m: E2eeClientManifest = { ...manifest, tables: { ...manifest.tables, messages: { ...manifest.tables.messages!, blindIndexes: { subject: { field: "subject", normalize: "lowercase" }, subjectExact: { field: "subject", normalize: "exact" }, subjectLower2: { field: "subject", normalize: "lowercase" } } } } };
+    const w = world();
+    const e2ee = e2eeClient({ manifest: m });
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    const v = (name: string) => blindIndexValues(e2ee, { table: "messages", name, value: "abc", scope: "mailbox:mbx_1" })[0];
+    expect(new Set([v("subject"), v("subjectExact"), v("subjectLower2")]).size).toBe(3);
+    // Not the (table, field) primitive's value either.
+    expect(v("subject")).not.toBe(blindIndex(e2ee.keyring.scopeKey(w.ref("mailbox:mbx_1"))!, "messages", "subject", "abc", "lowercase"));
+  });
+
+  it("N1: while locked, a document in clear with a valid `_bi_*` is kept (no epoch to check against); unlocked, still checked", async () => {
+    const { s, e2ee, c } = setup();
+    const good = blindIndexValues(e2ee, { table: "notes", name: "text", value: "hello" })[0]!;
+    const doc = { _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZA", text: "hello", _bi_text: good };
+    const bad = { _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZB", text: "hello", _bi_text: blindIndexValues(e2ee, { table: "notes", name: "text", value: "x" })[0]! };
+    const notes = { kind: "query", fn: "notes:list", shard: SHARD } as const;
+    expect(((await e2ee.decode([doc, bad], notes)) as { _id: string }[]).map((d) => d._id)).toEqual([doc._id]);
+    e2ee.lock();
+    expect(((await e2ee.decode([{ ...doc }], notes)) as { _id: string }[]).map((d) => d._id)).toEqual([doc._id]);
+    c.close();
+    void s;
+  });
+
+  it("N2: each index key is derived once per session (not per document) and derived again after a lock", async () => {
+    const { w, s, e2ee, c, send } = setup();
+    for (let i = 0; i < 5; i++) await send(`subject ${i}`);
+    await until(() => s.rows(SHARD, "messages").length === 5);
+    let calls = 0;
+    const real = e2ee.keyring.scopeKey.bind(e2ee.keyring);
+    e2ee.keyring.scopeKey = (ref) => (calls++, real(ref));
+    for (let i = 0; i < 3; i++) await e2ee.decode(s.rows(SHARD, "messages").map((r) => ({ ...r })), list);
+    // The 5 documents were sealed by this client (cached keys): no derivation at all; at most one per (scope, epoch).
+    expect(calls).toBeLessThanOrEqual(1);
+    e2ee.lock();
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    calls = 0;
+    await e2ee.decode(s.rows(SHARD, "messages").map((r) => ({ ...r })), list);
+    expect(calls).toBe(1);
+    c.close();
+  });
+
+  it("every held epoch is looked at (CodeRabbit): epoch 1 still found and verified when the current one is 70", async () => {
+    const { w, e2ee, c } = setup();
+    const before = blindIndexValues(e2ee, { table: "notes", name: "text", value: "hello" });
+    for (let e = 2; e <= 70; e++) {
+      const sec = newScopeSecret();
+      w.event({ type: "rotate_org_epoch", epoch: e, publicKey: scopePublicKey(sec, "x25519", w.ref("org:acme", e)) });
+      if (e === 70) e2ee.keyring.addScope(w.ref("org:acme", e), sec, "x25519");
+    }
+    await e2ee.verifyOrg(async () => w.verify());
+    const values = blindIndexValues(e2ee, { table: "notes", name: "text", value: "hello" });
+    expect(values).toHaveLength(2);
+    expect(values[1]).toBe(before[0]);
+    const doc = { _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZA", text: "hello", _bi_text: before[0] };
+    expect(((await e2ee.decode([doc], { kind: "query", fn: "notes:list", shard: SHARD })) as unknown[]).length).toBe(1);
+    c.close();
+  });
+
+  it("a document whose indexed field a patch removed (the old `_bi_*` stayed) is kept, and is no match (CodeRabbit)", async () => {
+    const { s, e2ee, c } = setup();
+    const stale = blindIndexValues(e2ee, { table: "notes", name: "text", value: "hello" })[0]!;
+    const doc = { _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZA", _bi_text: stale };
+    const out = (await e2ee.decode([doc], { kind: "query", fn: "notes:list", shard: SHARD })) as unknown[];
+    expect(out).toHaveLength(1);
+    expect(blindIndexMatches(e2ee, out[0], { table: "notes", name: "text", value: "hello" })).toBe(false);
+    c.close();
+    void s;
   });
 });

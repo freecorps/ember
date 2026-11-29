@@ -412,7 +412,7 @@ export class E2eeClient {
       if (req.size) this.queries.set(fn, { req, listed: new Set(names) });
     }
     // Blind indexes of the manifest: computed on seal, checked on decode, before the app's own hooks.
-    const bi = blindIndexHooks(options.manifest);
+    const bi = blindIndexHooks(options.manifest, this);
     const appVerify = options.verifyDecoded;
     const appExtras = options.sealExtras;
     this.verify = bi && appVerify ? (d) => bi.verifyDecoded(d) !== false && appVerify(d) !== false : (bi?.verifyDecoded ?? appVerify);
