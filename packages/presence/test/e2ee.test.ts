@@ -188,3 +188,139 @@ describe("encrypted presence against the shard", () => {
     expect(() => encryptedChannels(relay().src, { key: () => null } as never)).toThrow("user");
   });
 });
+
+// Second review round: the epoch rules hold across rotations seen mid-flight.
+describe("encrypted presence across a rotation", () => {
+  const sealWith = async (epoch: number, key: Uint8Array, user: string, what: "msg" | "state", value: unknown) => {
+    const r = relay();
+    const ch = encryptedChannels(r.src, { user, key: () => ({ epoch, key }) }).channel("room:1", what === "state" ? { state: value } : {});
+    if (what === "msg") ch.publish(value);
+    await until(() => (what === "msg" ? r.sentMsg : r.sentState).length === 1);
+    return (what === "msg" ? r.sentMsg : r.sentState)[0];
+  };
+
+  it("a message admitted under the old epoch is dropped if the rotation lands while it opens (grace 0)", async () => {
+    let current = 2;
+    let release!: () => void;
+    const slow = new Promise<void>((r) => (release = r));
+    const ring = async (_r: string, e?: number) => {
+      if (e === undefined) return current === 3 ? { epoch: 3, key: k3 } : { epoch: 2, key: k2 };
+      if (e === 2) return await slow.then(() => ({ epoch: 2, key: k2 }));
+      return e === 3 && current === 3 ? { epoch: 3, key: k3 } : null;
+    };
+    const old = await sealWith(2, k2, "bia", "msg", { n: "old" });
+    const fresh = await sealWith(3, k3, "ana", "msg", { n: "new" });
+    const rv = relay();
+    const got: unknown[] = [];
+    encryptedChannels(rv.src, { user: "vic", key: ring, epochGraceMs: 0 }).channel("room:1").subscribe((m) => got.push(m.data));
+    rv.deliver({ data: old, from: "m-b", user: "bia" }); // admitted (epoch 2 is current), its key lookup hangs
+    await sleep(10);
+    current = 3;
+    rv.deliver({ data: fresh, from: "m-a", user: "ana" }); // the rotation is seen
+    await until(() => got.length === 1);
+    release();
+    await sleep(30);
+    expect(got).toEqual([{ n: "new" }]);
+  });
+
+  it("a reseal whose key lookup fails is tried again on the next event", async () => {
+    let current = 2;
+    /** Fails the n-th lookup of the current key from now (1: the next one). */
+    let failIn = 0;
+    const ring = (_r: string, e?: number) => {
+      if (e === undefined && failIn > 0 && --failIn === 0) throw new Error("keyring busy");
+      const ep = e ?? current;
+      return ep === 3 && current === 3 ? { epoch: 3, key: k3 } : ep === 2 ? { epoch: 2, key: k2 } : null;
+    };
+    const ra = relay();
+    const ch = encryptedChannels(ra.src, { user: "ana", key: ring }).channel("room:1", { state: { name: "Ana" } });
+    ch.subscribe(() => undefined);
+    await until(() => ra.sentState.length === 1);
+    expect(ra.sentState[0].c.startsWith("2.")).toBe(true);
+    current = 3;
+    const m1 = await sealWith(3, k3, "bia", "msg", { a: 1 });
+    const m2 = await sealWith(3, k3, "bia", "msg", { a: 2 });
+    // The open of m1 looks the current key up first (1), then the reseal it triggers does (2): that one fails.
+    failIn = 2;
+    ra.deliver({ data: m1, from: "m-b", user: "bia" });
+    await sleep(30);
+    expect(ra.sentState.some((x: { c: string }) => x.c.startsWith("3."))).toBe(false);
+    ra.deliver({ data: m2, from: "m-b", user: "bia" }); // the next event tries the reseal again
+    await until(() => ra.sentState.some((x: { c: string }) => x.c.startsWith("3.")));
+  });
+
+  it("a state that did not open under the old epoch opens once this client has the new one", async () => {
+    let current = 2;
+    const ring = (_r: string, e?: number) => {
+      const ep = e ?? current;
+      return ep === 3 && current === 3 ? { epoch: 3, key: k3 } : ep === 2 ? { epoch: 2, key: k2 } : null;
+    };
+    const bia = await sealWith(3, k3, "bia", "state", { name: "Bia" });
+    const rv = relay();
+    const ch = encryptedChannels(rv.src, { user: "vic", key: ring }).channel<unknown, { name: string }>("room:1");
+    rv.setMembers([{ id: "m-b", user: "bia", self: false, state: bia }]);
+    await sleep(20);
+    expect(ch.members()[0]?.state).toBeUndefined();
+    current = 3;
+    ch.publish({ hello: 1 }); // this client's own seal sees epoch 3
+    await until(() => ch.members()[0]?.state);
+    expect(ch.members()[0]?.state).toEqual({ name: "Bia" });
+  });
+
+  it("a previous-epoch state stops showing when the grace ends, and listeners hear it", async () => {
+    let current = 2;
+    const ring = (_r: string, e?: number) => {
+      const ep = e ?? current;
+      return ep === 3 && current === 3 ? { epoch: 3, key: k3 } : ep === 2 ? { epoch: 2, key: k2 } : null;
+    };
+    const bia = await sealWith(2, k2, "bia", "state", { name: "Bia" });
+    const rv = relay();
+    const ch = encryptedChannels(rv.src, { user: "vic", key: ring, epochGraceMs: 60 }).channel<unknown, { name: string }>("room:1");
+    let changes = 0;
+    ch.onChange(() => changes++);
+    rv.setMembers([{ id: "m-b", user: "bia", self: false, state: bia }]);
+    await until(() => ch.members()[0]?.state);
+    current = 3;
+    ch.publish({ x: 1 }); // the rotation is seen
+    await sleep(20);
+    expect(ch.members()[0]?.state).toEqual({ name: "Bia" }); // inside the grace
+    const before = changes;
+    await sleep(80);
+    expect(changes).toBeGreaterThan(before);
+    expect(ch.members()[0]?.state).toBeUndefined();
+  });
+
+  it("an outgoing message that sees the rotation reseals this client's own state", async () => {
+    let current = 2;
+    const ring = (_r: string, e?: number) => {
+      const ep = e ?? current;
+      return ep === 3 && current === 3 ? { epoch: 3, key: k3 } : ep === 2 ? { epoch: 2, key: k2 } : null;
+    };
+    const ra = relay();
+    const ch = encryptedChannels(ra.src, { user: "ana", key: ring }).channel("room:1", { state: { name: "Ana" } });
+    await until(() => ra.sentState.length === 1);
+    current = 3;
+    ch.publish({ cursor: 1 });
+    await until(() => ra.sentState.some((x: { c: string }) => x.c.startsWith("3.")));
+  });
+
+  it("a key lookup that keeps failing after a rotation does not spin (bounded calls)", async () => {
+    let current = 2;
+    let calls = 0;
+    const ring = (_r: string, e?: number) => {
+      if (e === undefined) {
+        calls++;
+        if (current === 3) throw new Error("keyring down");
+        return { epoch: 2, key: k2 };
+      }
+      return e === 3 ? { epoch: 3, key: k3 } : e === 2 ? { epoch: 2, key: k2 } : null;
+    };
+    const ra = relay();
+    const ch = encryptedChannels(ra.src, { user: "ana", key: ring }).channel("room:1", { state: { name: "Ana" } });
+    await until(() => ra.sentState.length === 1);
+    current = 3;
+    ch.publish({ x: 1 });
+    await sleep(100);
+    expect(calls).toBeLessThan(10);
+  });
+});

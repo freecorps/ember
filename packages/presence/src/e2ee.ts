@@ -155,11 +155,20 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
       const raw = client.channel<Sealed, Sealed>(name, { ...(opts.shard !== undefined ? { shard: opts.shard } : {}) });
       let queue: Promise<unknown> = Promise.resolve();
       const changeListeners = new Set<() => void>();
-      // Opened member states by (sender, ciphertext); pruned to what the members hold now (N4).
-      const states = new Map<string, { value: S; epoch: number } | null>();
+      // Opened member states by (sender, ciphertext): the value, "pending" while it opens, "failed" when it did not
+      // (retried once the room's epoch moves: it may be a newer epoch this client did not have yet). Pruned to what the
+      // members hold now (N4).
+      const states = new Map<string, { value: S; epoch: number } | "pending" | "failed">();
       const stateKey = (user: string | null, c: string) => `${who(user)}\0${c}`;
+      const grace = o.epochGraceMs ?? DEFAULT_EPOCH_GRACE_MS;
       let lastState: { value: S } | undefined;
+      /** The epoch this client's published state is sealed under (-1: none published yet). */
       let sealedEpoch = -1;
+      /** State seals queued and not done yet (a reseal waits for them: never two at once). */
+      let sealing = 0;
+      let seenEpoch = -1;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      let left = false;
       let snapRaw: readonly ChannelMember<Sealed>[] | null = null;
       let snapVersion = -1;
       let version = 0;
@@ -173,26 +182,75 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
           }
         }
       };
-      const setState = (state: S) => {
-        lastState = { value: state };
+      /** Seals and publishes `state`; `sealedEpoch` moves only once it was published (a failure stays retryable). */
+      const pushState = (state: S) => {
+        sealing++;
         queue = queue
           .then(async () => {
             const sealed = await seal(o, epochs, name, "state", state);
-            sealedEpoch = sealed.epoch;
             raw.setState({ c: sealed.c });
+            sealedEpoch = sealed.epoch;
+            return true;
           })
-          .catch(() => undefined);
+          .catch(() => false)
+          .then((ok) => {
+            sealing--;
+            // Only after a success: a failed seal is retried by the next event, never in a loop of its own.
+            if (ok) after();
+          });
       };
-      if (opts.state !== undefined) setState(opts.state);
+      const setState = (state: S) => {
+        lastState = { value: state };
+        pushState(state);
+      };
       /** After a rotation this client's own state is sealed again under the new epoch (the old one stops opening). */
       const resealIfMoved = () => {
         const e = epochs.get(name);
-        if (lastState && e && sealedEpoch >= 0 && e.epoch > sealedEpoch) {
-          sealedEpoch = e.epoch;
-          setState(lastState.value);
+        if (left || !lastState || !e || sealing > 0 || e.epoch <= sealedEpoch) return;
+        pushState(lastState.value);
+      };
+      /**
+       * The room's epoch moved (seen by an open or a seal): states that did not open are tried again, the member list
+       * is rebuilt, and once the previous epoch's grace ends it is rebuilt again (its states stop showing).
+       */
+      const epochCheck = () => {
+        const e = epochs.get(name);
+        if (left || !e || e.epoch === seenEpoch) return;
+        const first = seenEpoch < 0;
+        seenEpoch = e.epoch;
+        // The first epoch this channel sees is not a move: what failed failed under it.
+        if (first) return;
+        let retry = false;
+        for (const [k, x] of states) {
+          if (x === "failed") {
+            states.delete(k);
+            retry = true;
+          }
+        }
+        if (retry) learn();
+        version++;
+        fire();
+        if (graceTimer !== undefined) clearTimeout(graceTimer);
+        graceTimer = undefined;
+        if (grace > 0 && Number.isFinite(e.movedAt)) {
+          graceTimer = setTimeout(
+            () => {
+              graceTimer = undefined;
+              if (left) return;
+              version++;
+              fire();
+            },
+            Math.max(0, e.movedAt + grace - Date.now()) + 1,
+          );
         }
       };
-      const learn = () => {
+      /** After any open or seal: what it taught about the epoch, and this client's own state under it. */
+      const after = () => {
+        epochCheck();
+        resealIfMoved();
+      };
+      if (opts.state !== undefined) setState(opts.state);
+      function learn(): void {
         const live = new Set<string>();
         for (const m of raw.members()) {
           const c = m.state?.c;
@@ -200,19 +258,22 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
           const k = stateKey(m.user, c);
           live.add(k);
           if (states.has(k)) continue;
-          states.set(k, null);
+          states.set(k, "pending");
           void open(o, epochs, name, "state", m.state, m.user).then((r) => {
             // Pruned meanwhile (the member left or changed state): not cached again.
-            if (!states.has(k)) return;
+            if (states.get(k) !== "pending") return;
             if (r) states.set(k, { value: r.value as S, epoch: r.epoch });
-            else o.onDropped?.(name, "state");
-            resealIfMoved();
+            else {
+              states.set(k, "failed");
+              o.onDropped?.(name, "state");
+            }
             version++;
+            after();
             fire();
           });
         }
         for (const k of states.keys()) if (!live.has(k)) states.delete(k);
-      };
+      }
       const offChange = raw.onChange(() => {
         learn();
         fire();
@@ -228,25 +289,28 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
           if (members === snapRaw && snapVersion === version) return snap;
           snapRaw = members;
           snapVersion = version;
-          const grace = o.epochGraceMs ?? DEFAULT_EPOCH_GRACE_MS;
           snap = members.map((m) => {
             const s = typeof m.state?.c === "string" ? states.get(stateKey(m.user, m.state.c)) : undefined;
             // A state opened earlier under an epoch that no longer opens is not shown.
-            return { id: m.id, user: m.user, self: m.self, state: s && acceptable(epochs, name, s.epoch, grace) ? s.value : undefined };
+            return { id: m.id, user: m.user, self: m.self, state: typeof s === "object" && acceptable(epochs, name, s.epoch, grace) ? s.value : undefined };
           });
           return snap;
         },
         publish: (data: T) => {
           if (raw.status() !== "joined") return false;
-          queue = queue.then(async () => raw.publish({ c: (await seal(o, epochs, name, "msg", data)).c })).catch(() => undefined);
+          queue = queue
+            .then(async () => raw.publish({ c: (await seal(o, epochs, name, "msg", data)).c }))
+            .catch(() => undefined)
+            .finally(after);
           return true;
         },
         setState,
         subscribe: (listener: (m: ChannelMessage<T>) => void) =>
           raw.subscribe((m) => {
             void open(o, epochs, name, "msg", m.data, m.user).then((r) => {
-              if (!r) return o.onDropped?.(name, "msg");
-              resealIfMoved();
+              after();
+              // Checked again once opened: the epoch may have moved (and the grace ended) while it was opening.
+              if (!r || left || !acceptable(epochs, name, r.epoch, grace)) return o.onDropped?.(name, "msg");
               listener({ data: r.value as T, from: m.from, user: m.user });
             });
           }),
@@ -256,6 +320,8 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
           return () => changeListeners.delete(w);
         },
         leave: () => {
+          left = true;
+          if (graceTimer !== undefined) clearTimeout(graceTimer);
           offChange();
           changeListeners.clear();
           raw.leave();
