@@ -362,6 +362,32 @@ try {
        if ("cacheKey" in cl || "locked" in cl) throw new Error("internal helpers are exported");`,
     ]);
   });
+  await step("e2ee PR 8 on node: /files round trip and range, email/agent/presence /e2ee, push /sender, audit + webhooks + sentry redaction", () => {
+    run(NODE, [
+      "--input-type=module",
+      "-e",
+      `const f = await import("@freecorps/ember-e2ee/files");
+       const plain = new Uint8Array(3000).map((_, i) => i & 255);
+       const s = await f.sealFileBytes(plain, { chunkSize: 1024 });
+       const ref = f.fileRef(s.file, { storageId: "_storage_1", sha256: s.sha256 });
+       const back = await f.openFileBytes(s.sealed, ref);
+       const mid = await f.readFileRange(ref, 1000, 1100, async (a, b) => s.sealed.slice(a, b));
+       if (back.length !== 3000 || back[2999] !== plain[2999] || mid[0] !== plain[1000] || mid.length !== 100) throw new Error("files round trip");
+       const em = await import("@freecorps/ember-email/e2ee");
+       const ag = await import("@freecorps/ember-agent/e2ee");
+       const pr = await import("@freecorps/ember-presence/e2ee");
+       const ps = await import("@freecorps/ember-push/sender");
+       if (typeof em.zeroAccessInbound !== "function" || typeof ag.zeroAccessHistory !== "function" || typeof pr.encryptedChannels !== "function" || ps.wakeUpScope(ps.wakeUpMessage({ scope: "s:1" }).data) !== "s:1") throw new Error("missing PR 8 exports");
+       const au = await import("@freecorps/ember-audit");
+       const env = { __e2ee: 1, alg: "aes-256-gcm", scope: "org:a", epoch: 1, wk: new Uint8Array(80), wkm: "scope-aes-gcm", iv: new Uint8Array(12), ct: new Uint8Array(16), kc: new Uint8Array(32) };
+       if (au.auditDiff(null, { _e2ee: env }).diff._e2ee.to.__e2ee !== 1) throw new Error("audit summary");
+       const wh = await import("@freecorps/ember-webhooks");
+       if (wh.e2eeWebhookPayload({ d: env }).d.encrypted !== true) throw new Error("webhooks contract");
+       const se = await import("@freecorps/ember-sentry");
+       if (se.scrubE2ee({ extra: { _e2ee: env } }).extra._e2ee !== "[e2ee]") throw new Error("sentry scrub");
+       if ("FileCipher" in f || "checkRef" in f) throw new Error("internal helpers are exported");`,
+    ]);
+  });
   await step("auth/session-lookup on node: the origin's side of L14 imports alone and checks Ember's signature", () => {
     run(NODE, [
       "--input-type=module",
