@@ -624,13 +624,129 @@ export type VerifiedUserChain = {
   replaces?: ChainRef;
 };
 
+/**
+ * What the user chain's rules read of a chain's state (the client's verifier holds it in memory; a Key Transparency
+ * checkpoint holds the compact form, `SigchainCheckpoint`): the current Master Identity Key, the User Key's version and,
+ * per device id of the generation, its suite and whether it is revoked.
+ */
+export interface UserRulesView {
+  readonly masterKey: SignatureKey;
+  readonly userKeyVersion: number;
+  device(deviceId: string): { readonly suite: SignatureSuite; readonly revoked: boolean } | undefined;
+}
+
+/**
+ * The rules of one ordinary user link (`seq > 1`) on `view`: its signers (the current Master Identity Key, plus the
+ * device's own key for `add_device` and the new key for `upgrade_pq`) and their signatures, and the event's rules (a
+ * device id once per generation, only an active device revoked, versions `+ 1`, the hybrid suite kept, `upgrade_pq`
+ * classic → hybrid with an X-Wing User Key). Throws `E2eeSigchainInvalid`; applies nothing. Shared by
+ * `verifyUserSigchain` and the Key Transparency checkpoints (`extendSigchain`), like `checkOrgLink` for orgs.
+ */
+export function checkUserLink(view: UserRulesView, link: ParsedLink, o: { earlyExit?: boolean } = {}): void {
+  const reject = (reason: E2eeSigchainReason) => sigchainInvalid("user", reason, link.seq);
+  if (link.chain !== "user" || link.seq === 1) throw reject("event");
+  const e = link.event as UserEvent;
+  const m = view.masterKey;
+  const signed = (keys: SignatureKey[]) => verifySigners(link, keys, "unauthorized", false, o.earlyExit === true);
+  switch (e.type) {
+    case "add_device": {
+      // Signed by the Master Identity Key AND by the device's own key (proof of possession).
+      signed([m, e.signingKey]);
+      if (view.device(e.deviceId)) throw reject("event");
+      if (m.suite === "pq-hybrid" && (e.signingKey.suite !== "pq-hybrid" || (e.encKey && e.encKey.kem !== "x-wing"))) throw reject("suite");
+      return;
+    }
+    case "revoke_device": {
+      signed([m]);
+      const d = view.device(e.deviceId);
+      if (!d || d.revoked) throw reject("event");
+      return;
+    }
+    case "rotate_user_key": {
+      signed([m]);
+      if (e.keyVersion !== view.userKeyVersion + 1) throw reject("event");
+      if (m.suite === "pq-hybrid" && e.userKey.kem !== "x-wing") throw reject("suite");
+      return;
+    }
+    case "upgrade_pq": {
+      // The old key vouches for the new one, and the new one proves possession.
+      signed([m, e.masterKey]);
+      if (m.suite !== "classic" || e.masterKey.suite !== "pq-hybrid" || e.userKey.kem !== "x-wing") throw reject("suite");
+      if (e.keyVersion !== view.userKeyVersion + 1) throw reject("event");
+      return;
+    }
+    default:
+      throw reject("event");
+  }
+}
+
+type MutableUserState = Omit<UserChainState, "devices"> & { devices: Map<string, UserDevice> };
+
+function userRulesViewOf(s: MutableUserState): UserRulesView {
+  return {
+    get masterKey() {
+      return s.masterKey;
+    },
+    get userKeyVersion() {
+      return s.userKeyVersion;
+    },
+    device: (id) => {
+      const d = s.devices.get(id);
+      return d && { suite: d.signingKey.suite, revoked: d.revoked };
+    },
+  };
+}
+
+/** Applies an ordinary link `checkUserLink` accepted to the client's state. */
+function applyUserEvent(s: MutableUserState, link: ParsedLink): void {
+  const e = link.event as UserEvent;
+  switch (e.type) {
+    case "add_device":
+      s.devices.set(e.deviceId, {
+        deviceId: e.deviceId,
+        signingKey: copyKey(e.signingKey),
+        keyId: signingKeyId(e.signingKey),
+        ...(e.encKey ? { encKey: copyKey(e.encKey) } : {}),
+        ...(e.name !== undefined ? { name: e.name } : {}),
+        revoked: false,
+        addedSeq: link.seq,
+      });
+      break;
+    case "revoke_device": {
+      const d = s.devices.get(e.deviceId)!;
+      d.revoked = true;
+      d.revokedSeq = link.seq;
+      break;
+    }
+    case "rotate_user_key":
+      s.userKey = copyKey(e.userKey);
+      s.userKeyVersion = e.keyVersion;
+      break;
+    case "upgrade_pq":
+      s.masterKey = copyKey(e.masterKey);
+      s.masterKeyId = signingKeyId(e.masterKey);
+      s.userKey = copyKey(e.userKey);
+      s.userKeyVersion = e.keyVersion;
+      // The classic devices stop signing for this identity: revoked by the upgrade itself.
+      for (const d of s.devices.values()) {
+        if (!d.revoked && d.signingKey.suite !== "pq-hybrid") {
+          d.revoked = true;
+          d.revokedSeq = link.seq;
+        }
+      }
+      break;
+    default:
+      break;
+  }
+}
+
 /** Verifies a user's sigchain (every link of its latest generation) against the pin. See the module comment. */
 export function verifyUserSigchain(links: readonly SignedLink[], options: VerifyUserOptions): VerifiedUserChain {
   const { userId, pin } = options;
   const mode = options.verificationMode;
   if (mode !== "tofu-alert" && mode !== "strict") throw invalidInput("mode", "type");
   const { parsed, check } = parseGeneration("user", userId, links, pin);
-  let state: Omit<UserChainState, "devices"> & { devices: Map<string, UserDevice> } | undefined;
+  let state: MutableUserState | undefined;
   for (const [i, link] of parsed.entries()) {
     assertLinked("user", parsed, i, pin, check);
     const e = link.event as UserEvent;
@@ -659,61 +775,8 @@ export function verifyUserSigchain(links: readonly SignedLink[], options: Verify
       };
     } else {
       const s = state!;
-      const reject = (reason: E2eeSigchainReason) => sigchainInvalid("user", reason, link.seq);
-      switch (e.type) {
-        case "add_device": {
-          // Signed by the Master Identity Key AND by the device's own key (proof of possession).
-          verifySigners(link, [s.masterKey, e.signingKey]);
-          if (s.devices.has(e.deviceId)) throw reject("event");
-          if (s.masterKey.suite === "pq-hybrid" && (e.signingKey.suite !== "pq-hybrid" || (e.encKey && e.encKey.kem !== "x-wing"))) throw reject("suite");
-          s.devices.set(e.deviceId, {
-            deviceId: e.deviceId,
-            signingKey: copyKey(e.signingKey),
-            keyId: signingKeyId(e.signingKey),
-            ...(e.encKey ? { encKey: copyKey(e.encKey) } : {}),
-            ...(e.name !== undefined ? { name: e.name } : {}),
-            revoked: false,
-            addedSeq: link.seq,
-          });
-          break;
-        }
-        case "revoke_device": {
-          verifySigners(link, [s.masterKey]);
-          const d = s.devices.get(e.deviceId);
-          if (!d || d.revoked) throw reject("event");
-          d.revoked = true;
-          d.revokedSeq = link.seq;
-          break;
-        }
-        case "rotate_user_key": {
-          verifySigners(link, [s.masterKey]);
-          if (e.keyVersion !== s.userKeyVersion + 1) throw reject("event");
-          if (s.masterKey.suite === "pq-hybrid" && e.userKey.kem !== "x-wing") throw reject("suite");
-          s.userKey = copyKey(e.userKey);
-          s.userKeyVersion = e.keyVersion;
-          break;
-        }
-        case "upgrade_pq": {
-          // The old key vouches for the new one, and the new one proves possession.
-          verifySigners(link, [s.masterKey, e.masterKey]);
-          if (s.masterKey.suite !== "classic" || e.masterKey.suite !== "pq-hybrid" || e.userKey.kem !== "x-wing") throw reject("suite");
-          if (e.keyVersion !== s.userKeyVersion + 1) throw reject("event");
-          s.masterKey = copyKey(e.masterKey);
-          s.masterKeyId = signingKeyId(e.masterKey);
-          s.userKey = copyKey(e.userKey);
-          s.userKeyVersion = e.keyVersion;
-          // The classic devices stop signing for this identity: revoked by the upgrade itself.
-          for (const d of s.devices.values()) {
-            if (!d.revoked && d.signingKey.suite !== "pq-hybrid") {
-              d.revoked = true;
-              d.revokedSeq = link.seq;
-            }
-          }
-          break;
-        }
-        default:
-          throw reject("event");
-      }
+      checkUserLink(userRulesViewOf(s), link);
+      applyUserEvent(s, link);
       s.seq = link.seq;
       s.head = link.hash;
     }
@@ -1086,7 +1149,7 @@ export function verifyOrgSigchain(links: readonly SignedLink[], options: VerifyO
   return verifyOrg(links, options, false);
 }
 
-function verifyOrg(links: readonly SignedLink[], options: VerifyOrgOptions, asPrevious: boolean): VerifiedOrgChain {
+function verifyOrg(links: readonly SignedLink[], options: VerifyOrgOptions, asPrevious: boolean, prevState?: ReplacedGeneration): VerifiedOrgChain {
   const { orgId, pin } = options;
   const { parsed, check } = parseGeneration("org", orgId, links, pin);
   const pinned = pin?.pinnedPolicy;
@@ -1109,7 +1172,7 @@ function verifyOrg(links: readonly SignedLink[], options: VerifyOrgOptions, asPr
       // The payload names the org: it must be the org the link is for and the org the caller expects.
       if (e.orgId !== orgId || link.entity !== orgId) throw reject("entity");
       if (e.type === "recovery_reset") {
-        const approvers = resetApprovers(link, e, options, check);
+        const approvers = resetApprovers(link, e, options, check, prevState);
         // Without the previous generation the approvers' keys are unknown: only the new root and the creator are
         // verified here, and the reset is taken only with `acceptReset` (out of band in `strict`).
         if (approvers) verifySigners(link, [e.orgRootKey, e.creatorMasterKey, ...approvers], "signature");
@@ -1210,33 +1273,41 @@ function acceptanceNames(a: PolicyAcceptance, l: { chainGen: number; seq: number
 
 const clonePolicy = (p: OrgPolicy): OrgPolicy => ({ ...p, modules: p.modules === "all" ? "all" : [...p.modules], ...(p.recoveryKey ? { recoveryKey: copyKey(p.recoveryKey) } : {}) });
 
+/** The replaced generation as a reset's approvals are counted against: its head and its admins. */
+type ReplacedGeneration = { chainGen: number; seq: number; head: Uint8Array; admins: ReadonlyMap<string, { readonly masterKey: SignatureKey }> };
+
 /**
  * For a reset: `replaces` must extend the pin, and with `previous` (verified against the pin when it is of that
  * generation) the approvers' keys, each an admin of that generation, a strict majority of them, and `replaces` its
  * verified head. Returns null without `previous`.
  */
-function resetApprovers(link: ParsedLink, e: OrgReset, options: VerifyOrgOptions, check: GenerationCheck): SignatureKey[] | null {
+function resetApprovers(link: ParsedLink, e: OrgReset, options: VerifyOrgOptions, check: GenerationCheck, prevState?: ReplacedGeneration): SignatureKey[] | null {
   const reject = (reason: E2eeSigchainReason) => sigchainInvalid("org", reason, link.seq);
   checkResetShape(link, e);
   const pin = check.reset ? options.pin : undefined;
-  if (!options.previous) {
+  if (!options.previous && !prevState) {
     // Without the replaced generation, the only head the caller can vouch for is the pinned one.
     if (pin && !replacesFollowsPin(e.replaces, pin, true)) throw reject("not-extending");
     return null;
   }
   const prevGen = link.chainGen - 1;
-  const prev = verifyOrg(options.previous, { orgId: options.orgId, ...(pin && pin.chainGen === prevGen ? { pin } : {}) }, true);
-  if (prev.state.chainGen !== prevGen) throw reject("quorum");
-  if (!(e.replaces.chainGen === prev.state.chainGen && e.replaces.seq === prev.state.seq && e.replaces.hash.length === HASH_LENGTH && constantTimeEqual(e.replaces.hash, prev.state.head))) {
+  let prev: ReplacedGeneration & { withheld: boolean };
+  if (prevState) prev = { ...prevState, withheld: false };
+  else {
+    const v = verifyOrg(options.previous!, { orgId: options.orgId, ...(pin && pin.chainGen === prevGen ? { pin } : {}) }, true);
+    prev = { chainGen: v.state.chainGen, seq: v.state.seq, head: v.state.head, admins: v.state.admins, withheld: v.withheldFrom !== undefined };
+  }
+  if (prev.chainGen !== prevGen) throw reject("quorum");
+  if (!(e.replaces.chainGen === prev.chainGen && e.replaces.seq === prev.seq && e.replaces.hash.length === HASH_LENGTH && constantTimeEqual(e.replaces.hash, prev.head))) {
     // The replaced generation stops at a withheld link (a weakening policy change its pin has not confirmed): its
     // real head is unknown here, and the cause is that decision, not the approvals. `previous` takes no
     // `acceptPolicyChange`: verify that generation as the current chain with its pin and the confirmation, keep the
     // returned pin and retry the reset with it.
-    throw reject(prev.withheldFrom !== undefined ? "policy" : "quorum");
+    throw reject(prev.withheld ? "policy" : "quorum");
   }
   // The new generation's creator co-signs too: they count when they were an admin of the replaced generation with the
   // same Master Identity Key.
-  const q = resetQuorum(prev.state.admins, e, link.seq);
+  const q = resetQuorum(prev.admins, e, link.seq);
   if (!q.met) throw reject("quorum");
   return q.keys;
 }
@@ -1322,6 +1393,246 @@ export function inspectOrg(verified: VerifiedOrgChain): {
     admins: [...s.admins.keys()].sort(),
     members: [...s.members.keys()].sort(),
     scopes: [...s.scopes.values()].map((x) => ({ scope: x.scope, epoch: x.epoch, corporate: x.corporate })),
+  };
+}
+
+// ------------------------------------------------------------------------- checkpoints (Key Transparency)
+
+/**
+ * The compact state of a verified chain at its head: exactly what the rules read to verify the links AFTER it, so a
+ * Key Transparency witness (and the log, before publishing) verifies each link once, from the state at the last
+ * admitted head, instead of the whole generation at every update (PR 9, docs/design/e2ee.md §10.5). Plain,
+ * deterministic data (sorted arrays, no `Map`): the keys that can still sign (the Master Identity Key; the root key
+ * and the admins) and, for everything else, only what a rule checks (a device's suite and whether it is revoked; a
+ * member's key version; a scope's epoch, its epochs being `1..epoch`).
+ */
+export type UserCheckpoint = {
+  chain: "user";
+  entity: string;
+  chainGen: number;
+  seq: number;
+  head: Bytes;
+  masterKey: SignatureKey;
+  /** `keyId` of the generation's root (its first link's Master Identity Key). */
+  rootKeyId: Bytes;
+  userKeyVersion: number;
+  /** `[deviceId, suite, revoked]`, by id. */
+  devices: [string, SignatureSuite, boolean][];
+};
+export type OrgCheckpoint = {
+  chain: "org";
+  entity: string;
+  chainGen: number;
+  seq: number;
+  head: Bytes;
+  rootKey: SignatureKey;
+  creatorUserId: string;
+  /** The suite of the policy in force. */
+  suite: SignatureSuite;
+  /** `[userId, masterKey]`, by id. */
+  admins: [string, SignatureKey][];
+  /** `[userId, keyVersion]`, by id. */
+  members: [string, number][];
+  removed: string[];
+  /** `[scope, epoch]`, by name (the org's own scope included). */
+  scopes: [string, number][];
+};
+export type SigchainCheckpoint = UserCheckpoint | OrgCheckpoint;
+
+const byId = <T extends [string, ...unknown[]]>(xs: T[]): T[] => xs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+/** The checkpoint of a verified chain at the head it verified to. */
+export function sigchainCheckpoint(v: VerifiedUserChain | VerifiedOrgChain): SigchainCheckpoint {
+  const st = v.state;
+  if ("userId" in st) {
+    return {
+      chain: "user",
+      entity: st.userId,
+      chainGen: st.chainGen,
+      seq: st.seq,
+      head: new Uint8Array(st.head) as Bytes,
+      masterKey: copyKey(st.masterKey),
+      rootKeyId: new Uint8Array(st.rootKeyId) as Bytes,
+      userKeyVersion: st.userKeyVersion,
+      devices: byId([...st.devices.values()].map((d): [string, SignatureSuite, boolean] => [d.deviceId, d.signingKey.suite, d.revoked])),
+    };
+  }
+  return {
+    chain: "org",
+    entity: st.orgId,
+    chainGen: st.chainGen,
+    seq: st.seq,
+    head: new Uint8Array(st.head) as Bytes,
+    rootKey: copyKey(st.rootKey),
+    creatorUserId: st.creatorUserId,
+    suite: st.policy.suite,
+    admins: byId([...st.admins.values()].map((a): [string, SignatureKey] => [a.userId, copyKey(a.masterKey)])),
+    members: byId([...st.members.values()].map((m): [string, number] => [m.userId, m.keyVersion])),
+    removed: [...st.removed].sort(),
+    scopes: byId([...st.scopes.values()].map((x): [string, number] => [x.scope, x.epoch])),
+  };
+}
+
+export type ExtendSigchainOptions = {
+  /**
+   * A new generation (`recovery_reset`, or a first entry above generation 1) is taken: the caller authorized it its
+   * own way (the witness: the IdP assertion of a user, the replaced generation's quorum of an org).
+   */
+  acceptReset?: boolean;
+  /** An org reset is taken without the quorum of the checkpoint's admins (the install's `orgResetWithoutQuorum`). */
+  withoutQuorum?: boolean;
+  /**
+   * A user reset may skip generations the checkpoint never held (theirs were never admitted: Key Transparency's
+   * recovery of a blocked reset). Its `replaces` is then not checked against the checkpoint.
+   */
+  allowSkip?: boolean;
+  /** Stop at the first bad signature (no secret on a server or witness). */
+  earlyExit?: boolean;
+};
+
+/**
+ * Extends `cp` with the links right after it, by the verifiers' own rules (`checkUserLink` / `checkOrgLink` for an
+ * ordinary link; `verifyUserSigchain` / `verifyOrgSigchain` for a generation's first links, with `cp` as the pin and,
+ * for an org reset, its admins as the replaced generation's): the next links of its generation, or the first links of
+ * the next one (a reset), or, from `null`, a chain's first links. Returns the checkpoint at the last link; throws
+ * `E2eeSigchainInvalid` (or `E2eeSigchainReset` for a new generation without `acceptReset`). The same verdict as
+ * verifying the whole generation (property test: test/kt-checkpoint.test.ts), at the cost of the new links only.
+ */
+export function extendSigchain(cp: SigchainCheckpoint | null, chain: SigchainName, entity: string, links: readonly SignedLink[], o: ExtendSigchainOptions = {}): SigchainCheckpoint {
+  if (!Array.isArray(links) || links.length === 0) throw sigchainInvalid(chain, "empty");
+  if (cp !== null && (cp.chain !== chain || cp.entity !== entity)) throw invalidInput("pin", "mismatch");
+  const first = parseSigchainLink(links[0]!, chain);
+  if (first.seq === 1) return openGeneration(cp, chain, entity, links, first, o);
+  if (!cp) throw sigchainInvalid(chain, "rollback", first.seq);
+  const parsed = links.map((l, i) => (i === 0 ? first : parseSigchainLink(l, chain)));
+  // Numbering and hash chain from the checkpoint's head (its pin's rules: a link not extending it is refused).
+  for (const [i, p] of parsed.entries()) {
+    if (p.entity !== entity) throw sigchainInvalid(chain, "entity", p.seq);
+    const prevHash = i === 0 ? cp.head : parsed[i - 1]!.hash;
+    if (p.chainGen !== cp.chainGen || p.seq !== cp.seq + 1 + i || p.prevHash === null || !constantTimeEqual(p.prevHash, prevHash)) {
+      if (i === 0 && p.chainGen === cp.chainGen && p.seq <= cp.seq) throw sigchainInvalid(chain, p.seq < cp.seq ? "rollback" : "fork", p.seq);
+      throw sigchainInvalid(chain, "not-extending", Number.isSafeInteger(p.seq) ? p.seq : undefined);
+    }
+  }
+  return cp.chain === "user" ? extendUser(cp, parsed, o) : extendOrg(cp, parsed, o);
+}
+
+const pinOfCheckpoint = (cp: SigchainCheckpoint): SigchainPin => ({ chain: cp.chain, entity: cp.entity, chainGen: cp.chainGen, lastSeq: cp.seq, lastHash: cp.head, rootKeyId: cp.chain === "user" ? cp.rootKeyId : signingKeyId(cp.rootKey) });
+
+/** A generation's first links (genesis, a reset, or a first entry above generation 1): the verifier itself. */
+function openGeneration(cp: SigchainCheckpoint | null, chain: SigchainName, entity: string, links: readonly SignedLink[], first: ParsedLink, o: ExtendSigchainOptions): SigchainCheckpoint {
+  const gen = first.chainGen;
+  const e = first.event;
+  // The new generation's root: the Master Identity Key of a user's first link, the root key of an org's.
+  const root = (e as { masterKey?: SignatureKey; orgRootKey?: SignatureKey })[chain === "user" ? "masterKey" : "orgRootKey"];
+  const rootKeyId = root ? signingKeyId(root) : new Uint8Array(HASH_LENGTH);
+  const acceptReset = o.acceptReset ? { acceptReset: { chainGen: gen, rootKeyId, verifiedBy: "out-of-band" as const } } : {};
+  if (chain === "user") {
+    const skip = cp !== null && o.allowSkip === true && gen > cp.chainGen + 1;
+    const pin = cp && !skip ? { pin: pinOfCheckpoint(cp) } : {};
+    return sigchainCheckpoint(verifyUserSigchain(links, { userId: entity, verificationMode: "strict", ...pin, ...acceptReset }));
+  }
+  const org = cp as OrgCheckpoint | null;
+  const replaced: ReplacedGeneration | undefined =
+    org && gen === org.chainGen + 1 && !o.withoutQuorum ? { chainGen: org.chainGen, seq: org.seq, head: org.head, admins: new Map(org.admins.map(([id, k]) => [id, { masterKey: k }])) } : undefined;
+  return sigchainCheckpoint(verifyOrg(links, { orgId: entity, ...(org ? { pin: pinOfCheckpoint(org) } : {}), ...acceptReset }, false, replaced));
+}
+
+function extendUser(cp: UserCheckpoint, parsed: readonly ParsedLink[], o: ExtendSigchainOptions): UserCheckpoint {
+  let masterKey = cp.masterKey;
+  let userKeyVersion = cp.userKeyVersion;
+  const devices = new Map(cp.devices.map(([id, suite, revoked]) => [id, { suite, revoked }]));
+  const view: UserRulesView = {
+    get masterKey() {
+      return masterKey;
+    },
+    get userKeyVersion() {
+      return userKeyVersion;
+    },
+    device: (id) => devices.get(id),
+  };
+  for (const link of parsed) {
+    checkUserLink(view, link, o.earlyExit ? { earlyExit: true } : {});
+    const e = link.event as UserEvent;
+    if (e.type === "add_device") devices.set(e.deviceId, { suite: e.signingKey.suite, revoked: false });
+    else if (e.type === "revoke_device") devices.get(e.deviceId)!.revoked = true;
+    else if (e.type === "rotate_user_key") userKeyVersion = e.keyVersion;
+    else if (e.type === "upgrade_pq") {
+      masterKey = copyKey(e.masterKey);
+      userKeyVersion = e.keyVersion;
+      for (const d of devices.values()) if (!d.revoked && d.suite !== "pq-hybrid") d.revoked = true;
+    }
+  }
+  const last = parsed[parsed.length - 1]!;
+  return { ...cp, seq: last.seq, head: new Uint8Array(last.hash) as Bytes, masterKey, userKeyVersion, devices: byId([...devices].map(([id, d]): [string, SignatureSuite, boolean] => [id, d.suite, d.revoked])) };
+}
+
+function extendOrg(cp: OrgCheckpoint, parsed: readonly ParsedLink[], o: ExtendSigchainOptions): OrgCheckpoint {
+  let suite = cp.suite;
+  const admins = new Map(cp.admins.map(([id, k]) => [id, { masterKey: k, keyId: signingKeyId(k) }]));
+  const members = new Map(cp.members.map(([id, v]) => [id, { keyVersion: v }]));
+  const removed = new Set(cp.removed);
+  const scopes = new Map(cp.scopes);
+  const orgScope = `org:${cp.entity}`;
+  const view: OrgRulesView = {
+    orgScope,
+    rootKey: cp.rootKey,
+    rootKeyId: signingKeyId(cp.rootKey),
+    admins,
+    get suite() {
+      return suite;
+    },
+    member: (id) => members.get(id),
+    removed: (id) => removed.has(id),
+    scope: (name) => {
+      const epoch = scopes.get(name);
+      // Epochs are published one by one from 1 (`create_scope` 1, every rotation `+ 1`).
+      return epoch === undefined ? undefined : { epoch, hasEpoch: (n: number) => Number.isSafeInteger(n) && n >= 1 && n <= epoch };
+    },
+  };
+  for (const link of parsed) {
+    checkOrgLink(view, link, o.earlyExit ? { earlyExit: true } : {});
+    const e = link.event as OrgEvent;
+    switch (e.type) {
+      case "set_policy":
+        suite = e.suite;
+        break;
+      case "add_admin":
+        admins.set(e.userId, { masterKey: copyKey(e.masterKey), keyId: signingKeyId(e.masterKey) });
+        break;
+      case "remove_admin":
+        admins.delete(e.userId);
+        break;
+      case "add_member_key":
+        removed.delete(e.userId);
+        members.set(e.userId, { keyVersion: e.keyVersion });
+        break;
+      case "remove_member":
+        members.delete(e.userId);
+        admins.delete(e.userId);
+        removed.add(e.userId);
+        break;
+      case "rotate_org_epoch":
+        scopes.set(orgScope, e.epoch);
+        break;
+      case "create_scope":
+      case "rotate_scope_epoch":
+        scopes.set(e.scope, e.epoch);
+        break;
+      default:
+        break;
+    }
+  }
+  const last = parsed[parsed.length - 1]!;
+  return {
+    ...cp,
+    seq: last.seq,
+    head: new Uint8Array(last.hash) as Bytes,
+    suite,
+    admins: byId([...admins].map(([id, a]): [string, SignatureKey] => [id, a.masterKey])),
+    members: byId([...members].map(([id, m]): [string, number] => [id, m.keyVersion])),
+    removed: [...removed].sort(),
+    scopes: byId([...scopes]),
   };
 }
 
