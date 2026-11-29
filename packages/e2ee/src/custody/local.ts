@@ -26,7 +26,7 @@ import { codecGuard, decodeLabeled, encodeLabeled, KEM_NAMES, SUITES, type Kind 
 import { concat, utf8, zeroize, type Bytes } from "../crypto/bytes.ts";
 import { signingPublicKey, type SignatureSuite } from "../crypto/ed25519.ts";
 import { randomBytes } from "../crypto/provider.ts";
-import { cryptoFailed, cryptoUnavailable, decryptFailed, guardAsync, invalidInput } from "../errors.ts";
+import { cryptoFailed, cryptoUnavailable, decryptFailed, invalidInput } from "../errors.ts";
 import { hpkeSuiteOf, type KemName } from "../keys.ts";
 import type { UserChainState } from "../sigchain.ts";
 import { umkMatchesChain, type DeviceSecrets } from "./identity.ts";
@@ -123,8 +123,18 @@ export function checkLoaded(s: LocalSecrets, userId: string, o: LocalLoadOptions
   return s;
 }
 
-/** Internal: a store call whose failure is never surfaced as is. */
-export const storeCall = <T>(fn: () => Promise<T>): Promise<T> => guardAsync(fn, () => cryptoFailed("internal"));
+/**
+ * Internal: a store call. EVERY rejection of the store's operation (its own error, or one of ours thrown by a store
+ * built on them, like `indexedDbStore`) becomes `E2eeCryptoFailed { stage: "internal" }`. Only the store operation
+ * runs inside: the caller's input is checked (and its key computed) before.
+ */
+export async function storeCall<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch {
+    throw cryptoFailed("internal");
+  }
+}
 
 /** An async key-value store that keeps structured-clonable values (IndexedDB: `indexedDbStore`). */
 export interface KeyValueStore {
@@ -158,13 +168,15 @@ export function webLocalSlot(o: { store?: KeyValueStore; subtle?: SubtleCrypto; 
         const key = await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
         const iv = randomBytes(12);
         const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv, additionalData: aadFor(secrets.userId) }, key, plain));
-        await storeCall(() => store.set(prefix + secrets.userId, { v: 1, key, iv, ct } satisfies StoredItem));
+        const id = prefix + secrets.userId;
+        await storeCall(() => store.set(id, { v: 1, key, iv, ct } satisfies StoredItem));
       } finally {
         zeroize(plain);
       }
     },
     async load(userId, lo) {
-      const item = (await storeCall(() => store.get(prefix + userId))) as Partial<StoredItem> | undefined | null;
+      const id = prefix + userId;
+      const item = (await storeCall(() => store.get(id))) as Partial<StoredItem> | undefined | null;
       if (item === undefined || item === null) return null;
       const subtle = subtleOf(o.subtle);
       const k = item.key;
@@ -182,7 +194,8 @@ export function webLocalSlot(o: { store?: KeyValueStore; subtle?: SubtleCrypto; 
       }
     },
     async remove(userId) {
-      await storeCall(() => store.delete(prefix + userId));
+      const id = prefix + userId;
+      await storeCall(() => store.delete(id));
     },
   };
 }
@@ -195,13 +208,13 @@ export function indexedDbStore(o: { name?: string; storeName?: string; indexedDB
   const open = (): Promise<IDBDatabase> =>
     (db ??= new Promise<IDBDatabase>((resolve, reject) => {
       const idb = o.indexedDB ?? globalThis.indexedDB;
-      if (!idb) return reject(invalidInput("vault", "type"));
+      if (!idb) return reject(cryptoFailed("internal"));
       const req = idb.open(name, 1);
       req.onupgradeneeded = () => {
         if (!req.result.objectStoreNames.contains(storeName)) req.result.createObjectStore(storeName);
       };
       req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(invalidInput("vault", "type"));
+      req.onerror = () => reject(cryptoFailed("internal"));
     }));
   const run = async <T>(mode: IDBTransactionMode, f: (s: IDBObjectStore) => IDBRequest): Promise<T> => {
     const d = await open();
@@ -209,8 +222,8 @@ export function indexedDbStore(o: { name?: string; storeName?: string; indexedDB
       const tx = d.transaction(storeName, mode);
       const r = f(tx.objectStore(storeName));
       tx.oncomplete = () => resolve(r.result as T);
-      tx.onerror = () => reject(invalidInput("vault", "type"));
-      tx.onabort = () => reject(invalidInput("vault", "type"));
+      tx.onerror = () => reject(cryptoFailed("internal"));
+      tx.onabort = () => reject(cryptoFailed("internal"));
     });
   };
   return {

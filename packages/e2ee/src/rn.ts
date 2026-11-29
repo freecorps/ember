@@ -54,13 +54,16 @@ export function secureStoreLocalSlot(secureStore: SecureStoreLike, o: { options?
     async save(secrets: LocalSecrets) {
       const bytes = encodeLocalSecrets(secrets);
       try {
-        await storeCall(() => secureStore.setItemAsync(keyFor(prefix, secrets.userId), bytesToBase64(bytes), options));
+        const key = keyFor(prefix, secrets.userId);
+        const value = bytesToBase64(bytes);
+        await storeCall(() => secureStore.setItemAsync(key, value, options));
       } finally {
         zeroize(bytes);
       }
     },
     async load(userId: string, lo) {
-      const v = await storeCall(() => secureStore.getItemAsync(keyFor(prefix, userId), options));
+      const key = keyFor(prefix, userId);
+      const v = await storeCall(() => secureStore.getItemAsync(key, options));
       if (v === null || v === undefined) return null;
       let bytes: Uint8Array;
       try {
@@ -76,7 +79,8 @@ export function secureStoreLocalSlot(secureStore: SecureStoreLike, o: { options?
       }
     },
     async remove(userId: string) {
-      await storeCall(() => secureStore.deleteItemAsync(keyFor(prefix, userId), options));
+      const key = keyFor(prefix, userId);
+      await storeCall(() => secureStore.deleteItemAsync(key, options));
     },
   };
 }

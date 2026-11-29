@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { encodeLabeled } from "../src/codec.ts";
+import { decryptFailed, invalidInput } from "../src/errors.ts";
 import { generateHpkeKeyPair, HPKE_CLASSIC, hex, randomBytes, sha256 } from "../src/crypto/index.ts";
 import { BIP39_ENGLISH } from "../src/custody/bip39-english.ts";
 import {
@@ -139,6 +140,7 @@ describe("Recovery Key", () => {
       if (/^[A-Z]{4}-[A-Z]{4}/.test(c)) break;
       lettersOnly.set(randomBytes(32));
     }
+    expect(recoveryKeyToCode(lettersOnly)).toMatch(/^[A-Z]{4}-[A-Z]{4}/); // the search found one (never a vacuous pass)
     expect(parseRecoveryKey(recoveryKeyToCode(lettersOnly).replace(/-/g, " "))).toEqual(lettersOnly);
   });
 });
@@ -350,6 +352,14 @@ describe("local slots", () => {
       expect(e).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "internal" } });
       expect(JSON.stringify(e)).not.toContain("secret-ish");
     }
+    // A store that rejects with one of the package's own errors (as `indexedDbStore` could): still `internal`.
+    const own: KeyValueStore = {
+      get: async () => Promise.reject(invalidInput("vault", "type")),
+      set: async () => Promise.reject(invalidInput("vault", "type")),
+      delete: async () => Promise.reject(decryptFailed({ stage: "vault" })),
+    };
+    const ob = webLocalSlot({ store: own });
+    for (const p of [() => ob.load("ana"), () => ob.save({ userId: "ana", umk: a.umk }), () => ob.remove("ana")]) expect(await errorOf(p)).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "internal" } });
   });
 
   it("React Native: SecureStore keys in its alphabet; round trip; another user's value is refused", async () => {
@@ -411,6 +421,8 @@ describe("local slots", () => {
     const e = await errorOf(secureStoreLocalSlot(failing).load("ana"));
     expect(e).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "internal" } });
     expect(JSON.stringify(e)).not.toContain("canceled");
+    // The caller's input is checked outside the store boundary: a bad user id stays an input error.
+    expect(await errorOf(secureStoreLocalSlot(failing).load(""))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "id" } });
   });
 });
 
