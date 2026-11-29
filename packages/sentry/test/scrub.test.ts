@@ -182,9 +182,14 @@ describe("E2EE scrubbing at ingest", () => {
       "%5Fbi_".repeat(MiB / 6),
     ];
     for (const h of hostile) {
-      const t = performance.now();
-      scrubE2ee({ message: h, extra: { [h.slice(0, 1000)]: h } });
-      expect(performance.now() - t, h.slice(0, 12)).toBeLessThan(5000);
+      // The best of two runs: about 80 ms each on a laptop, linear in the size; a quadratic one takes minutes. One run
+      // alone can be stretched by a loaded machine (every workspace's suite at once), two rarely both are.
+      const times = [0, 1].map(() => {
+        const t = performance.now();
+        scrubE2ee({ message: h, extra: { [h.slice(0, 1000)]: h } });
+        return performance.now() - t;
+      });
+      expect(Math.min(...times), h.slice(0, 12)).toBeLessThan(5000);
     }
   });
 });
