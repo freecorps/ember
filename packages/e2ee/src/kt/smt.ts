@@ -19,7 +19,10 @@
  * A proof for `key` is the siblings along its path, top-down (`siblings[j]`: the other child of the path's node at
  * depth `j`), and what the path ends on at depth `siblings.length`: nothing (`leaf: null`, the empty subtree) or a
  * leaf `(key', valueHash)`. It proves inclusion when `key' = key`, and non-inclusion when the path ends empty or on
- * another key sharing the same `siblings.length` first bits. Soundness needs only that leaf and node hashes are
+ * another key sharing the same `siblings.length` first bits. Only the CANONICAL proof is accepted: a path ends where
+ * the tree's shape puts its terminal, so the sibling just above a terminal (`siblings[d - 1]`) is never empty (an
+ * empty one would mean a "padded" path: an extra empty level whose update would compute a non-canonical root, one no
+ * honest store builds). Soundness needs only that leaf and node hashes are
  * domain-separated and that no hash output is all-zero: two proofs for one key under one root that disagree on its
  * value would collide at the depth where they part. On the wire a proof is compact: a bitmap of the non-empty
  * siblings and only those (`encodeSmtProof`, canonical: one encoding per proof).
@@ -73,6 +76,12 @@ const PROOF: Kind = {
 export type MapEntry = { chainGen: number; latestSeq: number; latestSigchainHash: Bytes; entryTimestamp: number; genTimestamp: number };
 
 const isHash = (h: unknown): h is Uint8Array => h instanceof Uint8Array && h.length === SMT_HASH_LENGTH;
+/** A dense array of at most `max` hashes (`every` skips the holes of a sparse array: this does not). */
+function isHashList(xs: unknown, max: number): xs is Uint8Array[] {
+  if (!Array.isArray(xs) || xs.length > max) return false;
+  for (let i = 0; i < xs.length; i++) if (!Object.prototype.hasOwnProperty.call(xs, i) || !isHash(xs[i])) return false;
+  return true;
+}
 
 /** The map key of an entity: `SHA-256(encode(label, chain ‖ entity))`. */
 export function mapKey(chain: SigchainName, entity: string): Bytes {
@@ -136,8 +145,11 @@ function fold(key: Uint8Array, siblings: readonly Uint8Array[], terminal: Uint8A
 
 /** The proof's terminal and what it says about `key`, if well-formed (no root check). */
 function terminalOf(key: Uint8Array, proof: SmtProof): { hash: Uint8Array; lookup: SmtLookup } | null {
-  if (typeof proof !== "object" || proof === null || !Array.isArray(proof.siblings) || proof.siblings.length > SMT_DEPTH || !proof.siblings.every(isHash)) return null;
+  if (typeof proof !== "object" || proof === null || !isHashList(proof.siblings, SMT_DEPTH)) return null;
   const d = proof.siblings.length;
+  // Canonical: the terminal's sibling is never empty (else the subtree above holds one leaf or none, and the path
+  // would end higher).
+  if (d > 0 && constantTimeEqual(proof.siblings[d - 1]!, SMT_EMPTY)) return null;
   const leaf = proof.leaf;
   if (leaf === null) return { hash: SMT_EMPTY, lookup: { present: false } };
   if (typeof leaf !== "object" || !isHash(leaf.key) || !isHash(leaf.valueHash)) return null;
@@ -178,6 +190,7 @@ export function smtRootAfter(root: Uint8Array, key: Uint8Array, proof: SmtProof,
   const other = proof.leaf;
   if (other === null || constantTimeEqual(other.key, key)) return fold(key, proof.siblings, leaf);
   // Split under the other leaf: both leaves where their keys part, one-child nodes from there up to depth `d`.
+  // s >= d: terminalOf refused a proof whose other leaf differs from `key` before depth d.
   const s = firstDiff(key, other.key);
   const otherHash = smtLeafHash(other.key, other.valueHash);
   let h = keyBit(key, s) === 1 ? smtNodeHash(otherHash, leaf) : smtNodeHash(leaf, otherHash);
@@ -187,7 +200,7 @@ export function smtRootAfter(root: Uint8Array, key: Uint8Array, proof: SmtProof,
 
 /** A proof's compact, canonical bytes (bitmap of the non-empty siblings, then those siblings). */
 export function encodeSmtProof(proof: SmtProof): Bytes {
-  if (typeof proof !== "object" || proof === null || !Array.isArray(proof.siblings) || proof.siblings.length > SMT_DEPTH || !proof.siblings.every(isHash)) throw invalidInput("proof", "format");
+  if (typeof proof !== "object" || proof === null || !isHashList(proof.siblings, SMT_DEPTH)) throw invalidInput("proof", "format");
   const d = proof.siblings.length;
   const bitmap = new Uint8Array(Math.ceil(d / 8));
   const nonEmpty: Uint8Array[] = [];
@@ -284,7 +297,7 @@ export function smtPut(store: SmtStore, key: Uint8Array, valueHash: Uint8Array):
     const s = firstDiff(key, other.key);
     depth = s + 1;
     const otherHash = smtLeafHash(other.key, other.valueHash);
-    store.put(keyBits(other.key).slice(0, depth), { kind: "leaf", hash: otherHash, key: other.key, valueHash: other.valueHash });
+    store.put(keyBits(other.key).slice(0, depth), { kind: "leaf", hash: otherHash, key: new Uint8Array(other.key), valueHash: new Uint8Array(other.valueHash) });
     below = (j) => (j === s ? otherHash : SMT_EMPTY);
   }
   store.put(bits.slice(0, depth), { kind: "leaf", hash: leaf, key: new Uint8Array(key), valueHash: new Uint8Array(valueHash) });
@@ -293,7 +306,8 @@ export function smtPut(store: SmtStore, key: Uint8Array, valueHash: Uint8Array):
     h = bits[j] === "1" ? smtNodeHash(sib, h) : smtNodeHash(h, sib);
     store.put(bits.slice(0, j), { kind: "node", hash: h });
   }
-  return { proof, root: h };
+  // Detached from what the store holds (the caller may keep or change them).
+  return { proof, root: new Uint8Array(h) as Bytes };
 }
 
 /** An in-memory stored tree (tests, the reference log of the unit tests, benchmarks). */

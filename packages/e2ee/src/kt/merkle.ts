@@ -41,8 +41,18 @@ function splitPoint(n: number): number {
   return k;
 }
 
+/**
+ * Whether `n` is a power of two, for any safe integer (no 32-bit bitwise operator: `2 ** 32 + 1` is not one, though
+ * `(n & (n - 1)) === 0` says so).
+ */
+function isPowerOfTwo(n: number): boolean {
+  if (!Number.isSafeInteger(n) || n < 1) return false;
+  let p = 1;
+  while (p < n) p *= 2;
+  return p === n;
+}
 /** Whether `[start, start + size)` is one perfect, aligned subtree. */
-const perfect = (start: number, size: number): boolean => size > 0 && (size & (size - 1)) === 0 && start % size === 0;
+const perfect = (start: number, size: number): boolean => isPowerOfTwo(size) && start % size === 0;
 const log2 = (size: number): number => Math.round(Math.log2(size));
 
 /** `MTH(D[start : end])` from the node accessor (RFC 6962 §2.1). */
@@ -92,14 +102,19 @@ export function merkleConsistencyProof(from: number, to: number, node: MerkleNod
 }
 
 const isHash = (h: unknown): h is Uint8Array => h instanceof Uint8Array && h.length === MERKLE_HASH_LENGTH;
+/** A dense array of hashes (`every` skips the holes of a sparse array: this does not). */
+function isHashList(xs: unknown): xs is Uint8Array[] {
+  if (!Array.isArray(xs)) return false;
+  for (let i = 0; i < xs.length; i++) if (!Object.prototype.hasOwnProperty.call(xs, i) || !isHash(xs[i])) return false;
+  return true;
+}
 
 /**
  * RFC 9162 §2.1.3.2: whether `proof` proves the leaf hash `leaf` at `index` in the tree of `size` leaves with root
  * `root`. Never throws (a malformed input is `false`).
  */
 export function verifyMerkleInclusion(leaf: Uint8Array, index: number, size: number, proof: readonly Uint8Array[], root: Uint8Array): boolean {
-  if (!isHash(leaf) || !isHash(root) || !isSize(index) || !isSize(size) || index >= size || !Array.isArray(proof)) return false;
-  if (!proof.every(isHash)) return false;
+  if (!isHash(leaf) || !isHash(root) || !isSize(index) || !isSize(size) || index >= size || !isHashList(proof)) return false;
   let fn = index;
   let sn = size - 1;
   let r: Uint8Array = leaf;
@@ -127,14 +142,14 @@ export function verifyMerkleInclusion(leaf: Uint8Array, index: number, size: num
  * roots and an empty proof. Never throws.
  */
 export function verifyMerkleConsistency(from: number, to: number, fromRoot: Uint8Array, toRoot: Uint8Array, proof: readonly Uint8Array[]): boolean {
-  if (!isSize(from) || !isSize(to) || from > to || !isHash(toRoot) || !Array.isArray(proof) || !proof.every(isHash)) return false;
+  if (!isSize(from) || !isSize(to) || from > to || !isHash(toRoot) || !isHashList(proof)) return false;
   if (from === 0) return proof.length === 0;
   if (!isHash(fromRoot)) return false;
   if (from === to) return proof.length === 0 && constantTimeEqual(fromRoot, toRoot);
+  // `from < to`: a proof is never empty, whether or not `from` is a power of two (RFC 9162 §2.1.4.2).
   if (proof.length === 0) return false;
   // If `from` is an exact power of two, `fromRoot` is the first node of the path.
-  const nodes: Uint8Array[] = (from & (from - 1)) === 0 ? [fromRoot, ...proof] : [...proof];
-  if (nodes.length === 0) return false;
+  const nodes: Uint8Array[] = isPowerOfTwo(from) ? [fromRoot, ...proof] : [...proof];
   let fn = from - 1;
   let sn = to - 1;
   while (fn % 2 === 1) {
@@ -217,7 +232,7 @@ export function frontierRoot(f: MerkleFrontier): Bytes {
 export function isFrontier(f: unknown): f is MerkleFrontier {
   if (typeof f !== "object" || f === null) return false;
   const x = f as { size?: unknown; nodes?: unknown };
-  if (!isSize(x.size) || !Array.isArray(x.nodes) || !x.nodes.every(isHash)) return false;
+  if (!isSize(x.size) || !isHashList(x.nodes)) return false;
   let bits = 0;
   for (let s = x.size; s > 0; s = Math.floor(s / 2)) bits += s % 2;
   return bits === x.nodes.length;
