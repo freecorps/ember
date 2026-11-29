@@ -302,6 +302,8 @@ export {
   type GrantKey,
   type GrantRecipient,
   type GrantTarget,
+  grantProof,
+  grantSignedBy,
   grantTargetKey,
   LINK_KEY_LENGTH,
   linkFragment,
@@ -317,5 +319,6 @@ export {
   parseLinkFragment,
   type SharedItemSnapshot,
   type SignedGrant,
+  unwrapScopeGrant,
   verifyGrant,
 } from "./grants.ts";
