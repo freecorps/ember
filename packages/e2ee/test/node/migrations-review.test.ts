@@ -426,7 +426,7 @@ describe("the review threads", () => {
 
     const s = (await w.as("ana").mutation(w.api.mig("start"), { table: "notes", direction: "encrypt", side: "client", restart: true } as never, ORG as never)) as E2eeMigrationStatus;
     const p = (await w.as("ana").query(w.api.mig("batch"), { table: "notes", cursor: null, batchSize: 1 } as never, ORG as never)) as { page: Array<{ id: string; hash: Uint8Array }>; continueCursor: string };
-    const r = (await w.as("ana").mutation(w.api.mig("apply"), { name: "notes:encrypt", run: s.run, direction: "encrypt", items: [{ id: p.page[0]!.id, hash: p.page[0]!.hash, envelope: { not: "an envelope" } }], cursor: p.continueCursor, isDone: false, processed: 1 } as never, ORG as never)) as { results: string[] };
+    const r = (await w.as("ana").mutation(w.api.mig("apply"), { name: "notes:encrypt", run: s.run, direction: "encrypt", items: [{ id: p.page[0]!.id, hash: p.page[0]!.hash, envelope: { not: "an envelope" } }], cursor: p.continueCursor, isDone: false, processed: 1, head: (({ chainGen, seq, head }) => ({ chainGen, seq, hash: head }))((await w.serverOrg()).state) } as never, ORG as never)) as { results: string[] };
     expect(r.results).toEqual(["refused"]);
   });
 

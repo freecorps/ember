@@ -173,7 +173,8 @@ describe("X2: the runner never acts on a stale org view", () => {
     const { applied, transport } = recording(w);
     // Fresh at the start (and above a minHead the operator gave), the prefix on the refresh after the batch is read.
     await expect(runner(w, "rekey", { transport, org: fresh, refreshOrg: async () => stale, minHead: { chainGen: 1, seq: 1 } })).rejects.toMatchObject({ data: { reason: "head" } });
-    expect(applied).toEqual([]);
+    // Only the failure is recorded (no item): the job names the reason.
+    expect(applied).toEqual([expect.objectContaining({ items: [], error: "E2eeMigrationFailed: head" })]);
     expect((await get(w, d.id))!._e2ee!.kc).toEqual(d.env.kc);
   });
 
@@ -224,7 +225,7 @@ describe("N3a: the operator's revocations win over the server's grant list", () 
     await runner(w, "rekey", { transport: transport() }).catch(() => undefined);
     expect(replies[0]!.map((x) => x.gid).sort()).toEqual([toBob.gid, toCy.gid].sort());
     for (const revoke of [[toCy.gid], ["user:cy"]]) {
-      await runner(w, "rekey", { transport: transport(), grants: { grantor: grantor(w), revoke } }).catch(() => undefined);
+      await runner(w, "rekey", { transport: transport(), all: true, grants: { grantor: grantor(w), revoke } }).catch(() => undefined);
       expect(replies.at(-1)!.map((x) => x.gid)).toEqual([toBob.gid]);
     }
   });

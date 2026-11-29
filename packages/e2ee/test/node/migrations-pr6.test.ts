@@ -128,9 +128,10 @@ describe("PR 7 × PR 6: blind indexes and the epoch guard", () => {
     expect(st).toMatchObject({ state: "failed", changed: 0 });
     expect(st.conflicts).toBeGreaterThan(0);
     expect(after).toEqual(before);
-    // Without the guard the same run lands under epoch 2 (what the guard is for).
+    // Without the guard, the write's own head check (PR 7, CodeRabbit round 3) still refuses it: the shard's head moved
+    // past the one the runner judged the batch at.
     const control = await staleRun(false);
-    expect(control.st).toMatchObject({ state: "done", changed: 2 });
-    expect(control.after.every((e) => e?.epoch === 2)).toBe(true);
+    expect(control.st).toMatchObject({ state: "failed", changed: 0 });
+    expect(control.after).toEqual(control.before);
   });
 });
