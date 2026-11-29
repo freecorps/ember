@@ -256,6 +256,21 @@ function importShapes(m: SchemaManifest, table: string) {
 
 /** The document a shard stores for `table` (`storedDocument`): its plaintext one without `.e2ee()`. */
 const storedShape = (m: SchemaManifest, table: string): ObjectShape => storedDocument(m.tables[table]!.document, m.tables[table]!.e2ee);
+/**
+ * What a Convex snapshot row is converted with before `config.transform`: every field of the plaintext document (covered
+ * ones optional), plus `_e2ee` (its bytes decode) and `_bi_*`. Unlike the stored shape of a "required" table, covered
+ * fields keep their type, so a transform still gets `7n` for a covered `v.int64()`, not `"7"`.
+ */
+const conversionShapes = new WeakMap<SchemaManifest, Map<string, ObjectShape>>();
+const conversionShape = (m: SchemaManifest, table: string): ObjectShape => {
+  const t = m.tables[table]!;
+  if (!t.e2ee) return t.document;
+  let byTable = conversionShapes.get(m);
+  if (!byTable) conversionShapes.set(m, (byTable = new Map()));
+  let shape = byTable.get(table);
+  if (!shape) byTable.set(table, (shape = storedDocument(t.document, { ...t.e2ee, mode: "optional" })));
+  return shape;
+};
 
 function idTableOf(shape: Shape | undefined): string | undefined {
   if (!shape) return undefined;
@@ -293,9 +308,10 @@ export function makePipeline(m: SchemaManifest, config: ImportConfig, tables: st
     parents,
     parentShard,
     route(table, raw) {
-      // Converted with the stored document's shape: an `.e2ee()` table's `_e2ee` has bytes (`wk`, `iv`, `ct`, `kc`) to
-      // decode from base64. Fields in clear are the same there, and covered fields of an "optional" table too.
-      const converted = fromConvexJson(storedShape(m, table), raw) as ImportDoc;
+      // Converted with the plaintext fields and `_e2ee`/`_bi_*` (`conversionShape`): an `.e2ee()` table's `_e2ee` has
+      // bytes (`wk`, `iv`, `ct`, `kc`) to decode from base64, and covered fields in clear keep their types for the
+      // transform. The stored shape still decides files and the final check.
+      const converted = fromConvexJson(conversionShape(m, table), raw) as ImportDoc;
       const doc = config.transform ? config.transform(table, converted) : converted;
       let shard: string | null;
       let why: Routed["why"];

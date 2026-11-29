@@ -175,6 +175,20 @@ describe("convex values and the zip reader", () => {
     expect(typeof optSealed.checked).not.toBe("string");
   });
 
+  it("an .e2ee() \"required\" table's covered field in clear is converted before the transform (v.int64 → bigint)", () => {
+    const s = defineSchema({
+      tables: {
+        req: defineTable({ mailboxId: v.string(), amount: v.int64() }).e2ee({ mode: "required", scope: { kind: "mailbox", field: "mailboxId" }, fields: ["amount"] }),
+      },
+    });
+    const m = s.manifest;
+    const seen: unknown[] = [];
+    const pipe = makePipeline(m, defineImport({ route: () => "org:acme", transform: (_t, doc) => (seen.push(doc.amount), doc) }), ["req"]);
+    pipe.route("req", { _id: makeId(m.tables.req!.idPrefix, 1000, seededRandom(1)), _creationTime: 1000, mailboxId: "mbx_1", amount: "7" });
+    // The transform sees the converted value (the import then seals it or refuses the plaintext row, as before).
+    expect(seen).toEqual([7n]);
+  });
+
   it("reads a ZIP written by another tool (stored and deflated entries)", async () => {
     const p = join(root, "py.zip");
     const { execFileSync } = await import("node:child_process");

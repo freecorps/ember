@@ -109,6 +109,9 @@ describe("codegen: .e2ee() tables", () => {
     writeFileSync(join(project.dir, "messages.ts"), "export {};\n");
     writeFileSync(join(project.dir, "crons.ts"), 'import { cronJobs } from "@freecorps/ember-server";\nexport default cronJobs();\n');
     writeFileSync(join(project.dir, "mail.ts"), MAIL);
+    // A module whose name starts with a digit, exporting a type named like a generated helper: the qualified name must
+    // still be an identifier (`_123_E2ee`).
+    writeFileSync(join(project.dir, "123.ts"), 'import { query } from "./_generated/server";\nexport type E2ee = { n: number };\nexport const digits = query({ handler: (): E2ee => ({ n: 1 }) });\n');
     writeFileSync(join(project.dir, "client.ts"), CLIENT);
     result = await codegen(project);
   }, 120_000);
@@ -131,6 +134,7 @@ describe("codegen: .e2ee() tables", () => {
     const types = gen("types.d.ts");
     expect(types).toMatch(/export type mail_E2ee = \{\s*other: string;?\s*\}/);
     expect(types).toMatch(/export type mail_E2ee2 = \{\s*flag: boolean;?\s*\}/);
+    expect(types).toMatch(/export type _123_E2ee = \{\s*n: number;?\s*\}/);
     // No name declared twice.
     const declared = [...types.matchAll(/^export type (\w+)/gm)].map((m) => m[1]);
     expect(new Set(declared).size).toBe(declared.length);
