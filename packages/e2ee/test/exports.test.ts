@@ -53,7 +53,7 @@ const GRANTS = [
   "LINK_KEY_LENGTH", "base64url", "buildLinkUrl", "createGrant", "createLinkGrant", "fromBase64url", "grantProof", "grantSignedBy", "grantTargetKey", "linkFragment", "newGrantId",
   "openGrant", "openLink", "openSharedItem", "parseGrant", "parseLinkFragment", "unwrapScopeGrant", "verifyGrant",
 ];
-const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2EE_MIN_RESET_DELAY_MS", "E2ee", "MIGRATION_MAX_PASSES", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "functions", "vDirectoryMode"];
+const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2EE_MIN_RESET_DELAY_MS", "E2ee", "MIGRATION_MAX_PASSES", "MIGRATION_MAX_PENDING", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "functions", "vDirectoryMode"];
 const AUTH = ["DEFAULT_ADMIN_ROLES", "E2eeKeyring", "betterAuthOrgId", "betterAuthRole", "clearKeysOnIdentityChange", "e2eeAuthTriggers", "hasRole", "rolesOf"];
 const KT = [
   "KT_GOSSIP_CHANNEL", "KT_SPLIT_VIEW_REASONS", "KT_SUPERSEDED_REASONS", "KT_UNAUTHENTICATED_REASONS", "KT_WITNESS_REASONS", "MAX_LOG_ID_BYTES", "SMT_DEPTH", "SMT_EMPTY",
