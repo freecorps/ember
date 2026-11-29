@@ -497,7 +497,10 @@ e2ee.lock(); // keys zeroized, decrypted cache purged, every shown value becomes
 - **Several tabs (`e2eeMultiTab`)**: a locked tab of the same identity gets the keys from an unlocked one, sealed to
   its ephemeral key, in RAM; a lock (or sign-out) in any tab wins over keys in flight, whatever order the messages
   arrive in (every message carries the ids of the locks its sender saw, up to 1024; a tab that learns of one it missed locks; a
-  tab opened after an older lock still unlocks). By default only the scope
+  tab opened after an older lock still unlocks). That guarantee has limits: a lock reaches a tab that missed it only
+  through a tab that saw it AND still keeps its id. Once such a tab has learned 1024 newer lock ids it drops that one,
+  and its messages stop naming it. A tab unlocked from before the lock, the lock message itself still in flight to it,
+  is then no longer told of it by them. By default only the scope
   secrets of the org travel (`share: "scopes"`; `"all"` adds the User Keys and signing keys; `false` never answers).
   **XSS in any tab of the origin escalates to silent key exfiltration**: script there can ask an unlocked tab for the
   keys exactly as a locked tab does, without the user doing anything. An app that does not need the shared unlock
