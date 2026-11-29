@@ -283,11 +283,16 @@ function suspendOn<Q extends QueryReference>(client: EmberClient, map: Map<strin
     const epoch = client.authEpoch;
     void (client.fetchForHydration as (r: Q, a: unknown, o: unknown) => ReturnType<EmberClient["fetchForHydration"]>)(ref, args, opts).then(
       (h) => {
-        // Read for whoever was signed in when it started: never shown to the identity that replaced them.
-        if (client.authEpoch === epoch) client.hydrate(h);
-        clearTimeout(abandon);
-        // Read from the client's snapshot from now on: the entry has nothing more to keep.
-        if (settle()) mine.release();
+        const done = () => {
+          clearTimeout(abandon);
+          // Read from the client's snapshot from now on: the entry has nothing more to keep.
+          if (settle()) mine.release();
+        };
+        // Read for whoever was signed in when it started: never shown to the identity that replaced them. A plugin's
+        // asynchronous `result` decodes it first (`hydrate` returns that promise).
+        const decoding = client.authEpoch === epoch ? client.hydrate(h) : undefined;
+        if (decoding) void decoding.then(done);
+        else done();
       },
       (error: unknown) => {
         clearTimeout(abandon);

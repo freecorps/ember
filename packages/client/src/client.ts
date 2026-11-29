@@ -619,7 +619,9 @@ const baseOf = (s: Sub | undefined): { value: unknown } | null => (s ? (s.confir
 const isThen = (x: unknown): x is PromiseLike<unknown> => typeof (x as { then?: unknown } | null)?.then === "function";
 /** A plugin's failure as the client reports it (a plugin's own error objects are kept as they are). */
 const plugErr = (e: unknown): EmberError => (e instanceof Error ? e : new EmberError("plugin_error", String(e))) as EmberError;
-const LOADING: QuerySnapshot = Object.freeze({ status: "loading", value: undefined, error: undefined, optimistic: false });
+/** A frozen snapshot (not optimistic). */
+const snapOf = (status: QuerySnapshot["status"], value?: unknown, error?: unknown): QuerySnapshot => Object.freeze({ status, value, error, optimistic: false }) as QuerySnapshot;
+const LOADING: QuerySnapshot = snapOf("loading");
 
 const OPEN = 1;
 
@@ -939,7 +941,7 @@ export class EmberClient {
     this.authFetcher = options.auth;
     this.clientIdValue = options.clientId ?? null;
     const ps = options.plugins;
-    if (ps && ps.length > 1) throw new EmberError("bad_args", "plugins: one plugin (compose several with composePlugins)");
+    if (ps?.[1]) throw new EmberError("bad_args", "one plugin: composePlugins");
     this.px = ps?.[0] ?? null;
     this.px?.attach?.((this.host = {
       refresh: (lock) => {
@@ -1654,7 +1656,7 @@ export class EmberClient {
         route,
         (shard) => this.watchQuery(ref, args, { ...opts, shard }),
         LOADING as QuerySnapshot<Q["_returnType"]>,
-        (error) => Object.freeze({ status: "error", value: undefined, error, optimistic: false }) as QuerySnapshot<Q["_returnType"]>,
+        (error) => snapOf("error", undefined, error) as QuerySnapshot<Q["_returnType"]>,
       );
       return { subscribe: store.subscribe, getSnapshot: store.getSnapshot };
     }
@@ -1665,7 +1667,7 @@ export class EmberClient {
       this.checkArgs(fn, a);
       a = this.qArgs(a, fn, shard);
     } catch (e) {
-      const snap = Object.freeze({ status: "error", value: undefined, error: plugErr(e), optimistic: false }) as QuerySnapshot<Q["_returnType"]>;
+      const snap = snapOf("error", undefined, plugErr(e)) as QuerySnapshot<Q["_returnType"]>;
       return { subscribe: () => () => {}, getSnapshot: () => snap };
     }
     const argsJson = stableStringify(a);
@@ -2190,9 +2192,13 @@ export class EmberClient {
 
   /**
    * Values fetched on the server (`fetchForHydration`): the first subscription of each starts from it (shown at once,
-   * `resume` instead of a download). Dropped on sign-in/out; ignored for a query this client already has.
+   * `resume` instead of a download). Dropped on sign-in/out; ignored for a query this client already has. With a
+   * plugin's `result`, on a server (no WebSocket: nothing subscribes there) the value is decoded here: the promise
+   * returned settles once the snapshot shows its outcome (undefined without one).
    */
-  hydrate(...entries: HydratedQuery[]): void {
+  hydrate(...entries: HydratedQuery[]): Promise<unknown> | undefined {
+    const px = this.px;
+    const waits: Promise<void>[] = [];
     for (const h of entries) {
       if (!h || typeof h.fn !== "string" || typeof h.shard !== "string") continue;
       const key = this.subKey(h.shard, h.fn, stableStringify(toArgs(h.args)));
@@ -2223,9 +2229,18 @@ export class EmberClient {
       }
       // The same entry again (a `hydrate()` in render): its snapshot stays the same object.
       if (this.hydrated.get(key)?.query === h) continue;
-      // With plugins the server's value is a wire value: shown once a subscription takes it (and `result` ran).
-      this.hydrated.set(key, { query: h, owner, snapshot: this.px?.result ? LOADING : Object.freeze({ status: "success", value: h.value, error: undefined, optimistic: false }) });
+      // With plugins the server's value is a wire value: shown once a subscription takes it (and `result` ran), or
+      // on a server, once `result` ran here (`dehydrate()` still hands over the wire value).
+      const e = { query: h, owner, snapshot: px?.result ? LOADING : snapOf("success", h.value) };
+      this.hydrated.set(key, e);
+      if (px?.result && !this.WS)
+        waits.push(
+          (this.out("query", h.fn, h.shard, h.value) as Promise<unknown>)
+            .then((v) => snapOf("success", v), (err: unknown) => snapOf("error", undefined, err))
+            .then((snap) => void (this.hydrated.get(key) === e && (e.snapshot = snap))),
+        );
     }
+    return waits[0] && Promise.all(waits);
   }
 
   /**
@@ -2609,29 +2624,38 @@ export class EmberClient {
         } catch (e) {
           // Refused before it is stored (by identity: the hook may have queued others meanwhile, and their optimistic
           // recompute may show this call's update: `drop` rolls it back).
-          void before.then(done, done);
-          this.drop(p, plugErr(e));
+          // (`sealing` never rejects.)
+          void before.then(done);
+          this.drop(p, e);
           return;
         }
         p.opt = (!isThen(r) && r.optimisticArgs) || a;
-        const wire = Promise.resolve(r).then((m) => Promise.all([m.wireArgs, m.optimisticArgs]));
+        // A recompute the hook caused (re-entrancy) may have run this update with the app's args: not with these.
+        this.overlayCache = null;
+        const wire = Promise.resolve(r).then((m) => Promise.all([m.wireArgs, m.optimisticArgs, m]));
         // Handled now (its rejection is the call's, below, once the mutations before it are done).
         wire.catch(() => {});
         void before
           .then(() => wire)
-          .then(
-            ([w, o]) => {
+          .then(([w0, o, m]) => {
+            // Its turn (the queue held): `confirm` has the last word, in the same synchronous section as the store and
+            // the send: these args, new ones (or a promise of them: asked again), or a throw (dropped).
+            const go = (w: Record<string, unknown>): unknown => {
               if (this.pendingByMid.get(record.mid) !== p) return;
+              // (Called on `m`: its `this`.)
+              const y = m.confirm?.(w) ?? w;
+              if (y !== w) return Promise.resolve(y).then(go);
               record.args = w;
               // Async optimistic args (not after a lock dropped them): the update runs again with them.
               if (p.opt && o && o !== p.opt) (p.opt = o), (this.overlayCache = null), this.recompute();
               p.sealing = false;
               put();
               send();
-            },
-            (e: unknown) => this.drop(p, plugErr(e)),
-          )
-          .then(done, done);
+            };
+            return go(w0);
+          })
+          .catch((e: unknown) => this.drop(p, e))
+          .then(done);
       } else put();
       if (p.update) this.recompute();
       send();
@@ -3386,7 +3410,7 @@ export class EmberClient {
   }
 
   /** Takes a pending mutation out for good (never sent): out of storage, its optimistic effect rolled back. */
-  private drop(p: Pending, error: EmberError): void {
+  private drop(p: Pending, error: unknown): void {
     if (this.pendingByMid.get(p.record.mid) !== p) return;
     this.pendingByMid.delete(p.record.mid);
     this.rumMutAt.delete(String(p.record.mid));
@@ -3404,7 +3428,8 @@ export class EmberClient {
       .then(() => this.storage.remove(p.record.mid))
       .catch(() => undefined);
     if (p.update) this.recompute();
-    p.reject(error);
+    // A plugin's failure (anything thrown) becomes an Error.
+    p.reject(plugErr(error));
     this.emitState();
     // Nothing left for this shard: its socket may go, as after a settled mutation.
     this.release(p.record.shard);

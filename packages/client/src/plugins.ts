@@ -10,7 +10,11 @@
 //   them) is what is sent and stored (`storage`, offline queue); `optimisticArgs` (default: the args the app passed)
 //   is what the optimistic update sees, in memory only. The optimistic update applies at once; the mutation is stored
 //   and sent when the wire args are ready, in call order (one mutation waits for the one called before it). A
-//   rejection rejects the call (nothing was stored nor sent).
+//   rejection rejects the call (nothing was stored nor sent). `confirm` (optional) is called with the wire args when
+//   the mutation's turn comes, in the same synchronous section as the store and the send: it returns them as they
+//   are (sent, synchronously), new ones or a promise of new ones (the mutation keeps its place; `confirm` is asked
+//   again about those),
+//   or throws (the call rejects, nothing stored nor sent). The E2EE plugin re-seals there when a scope rotated.
 // - `restoredArgs` (sync): a mutation restored from storage after a restart has only its wire args; this returns the
 //   args its optimistic update runs with, or `undefined` to run none.
 // - `result`: every value the server hands over: a subscription's snapshot after each `snap`, `patch`, `rowdiff`,
@@ -40,6 +44,8 @@ export interface ClientPluginCall {
 export interface ClientPluginMutation {
   wireArgs: Record<string, unknown> | Promise<Record<string, unknown>>;
   optimisticArgs?: Record<string, unknown>;
+  /** The last word on the wire args, right before they are stored and sent (see the module comment). */
+  confirm?(wireArgs: Record<string, unknown>): Record<string, unknown> | Promise<Record<string, unknown>>;
 }
 
 export type ClientSessionEvent = "signOut" | "authExpired" | "identityChanged" | "close";
@@ -75,7 +81,8 @@ const pipe = (v: unknown, fs: Step[]): unknown => fs.reduce<unknown>((x, f) => (
  * Several plugins as one (`new EmberClient({ plugins: [composePlugins(a, b)] })`): args go through them in order
  * (`a` first: the plugin nearest the app), results and restored args in reverse order; `attach` and `session` reach
  * every one. The first `optimisticArgs` given stays synchronous whatever the later plugins do with the wire args (a
- * plugin whose input is still a promise chains on it), so the optimistic update still runs at once.
+ * plugin whose input is still a promise chains on it), so the optimistic update still runs at once. `confirm` is the
+ * one of the last plugin that transformed the args (the nearest the wire: put the E2EE plugin last).
  */
 export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
   if (ps.length === 1) return ps[0]!;
@@ -94,8 +101,11 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
           const o = m.optimisticArgs;
           const w = m.wireArgs;
           const r = isThen(w) ? w.then(f) : f(w);
-          if (!isThen(r)) return { wireArgs: r.wireArgs, optimisticArgs: o ?? r.optimisticArgs };
-          return o ? { wireArgs: r.then((x) => x.wireArgs), optimisticArgs: o } : r;
+          if (!isThen(r)) return { wireArgs: r.wireArgs, optimisticArgs: o ?? r.optimisticArgs, confirm: r.confirm?.bind(r) };
+          if (!o) return r;
+          // Its answer is known once its wire args are (when `confirm` is called): `confirm` stays synchronous.
+          let got: ClientPluginMutation | undefined;
+          return { wireArgs: r.then((x) => ((got = x), x.wireArgs)), optimisticArgs: o, confirm: (x: Record<string, unknown>) => (got?.confirm ? got.confirm(x) : x) };
         }),
       ) as ClientPluginMutation | Promise<ClientPluginMutation>,
     restoredArgs: (a, c) => rev.reduce<Record<string, unknown> | undefined>((x, p) => (x && p.restoredArgs ? p.restoredArgs(x, c) : x), a),

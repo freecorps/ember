@@ -419,6 +419,60 @@ describe("plugins: lifecycle", () => {
     client.close();
   });
 
+  it("confirm has the last word at the mutation's turn: the same args, new ones (asked again), or a throw (dropped)", async () => {
+    const s = server();
+    const asked: string[] = [];
+    const plugin: ClientPlugin = {
+      name: "confirming",
+      mutationArgs: (args) => ({
+        wireArgs: args,
+        confirm: (w) => {
+          asked.push(String(w.body));
+          if (w.body === "refuse") throw new Error("stale");
+          return w.body === "old" ? Promise.resolve({ ...w, body: "new" }) : w;
+        },
+      }),
+    };
+    const client = makeClient(s, { plugins: [plugin], storage: new MemoryPendingStorage() });
+    const a = client.mutation(api.messages.post, { channel: "c", body: "old" });
+    const b = client.mutation(api.messages.post, { channel: "c", body: "refuse" });
+    const c = client.mutation(api.messages.post, { channel: "c", body: "kept" });
+    await a;
+    await expect(b).rejects.toBeDefined();
+    await c;
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["new", "kept"]);
+    expect(asked).toEqual(["old", "new", "refuse", "kept"]);
+    client.close();
+  });
+
+  it("a hook that re-enters and returns new optimistic args: the update runs again with them (CodeRabbit)", async () => {
+    const s = server();
+    let client!: ReturnType<typeof makeClient>;
+    let inner: Promise<unknown> | undefined;
+    const update = (store: Parameters<NonNullable<Parameters<typeof client.mutation>[2]>["optimisticUpdate"] & {}>[0], args: { channel: string; body: string; id?: string }) =>
+      store.updateQuery(api.messages.docs, { channel: "c" }, (cur) => [...cur, { _id: `tmp-${args.id ?? "none"}`, channel: "c", body: args.body }]);
+    const plugin: ClientPlugin = {
+      name: "reenter",
+      mutationArgs: (args) => {
+        if (args.body !== "outer") return { wireArgs: args };
+        // The inner call's recompute runs the outer update with the app's args (no id yet).
+        inner = client.mutation(api.messages.post, { channel: "c", body: "inner" }, { optimisticUpdate: update });
+        const withId = { ...args, id: "gen1" };
+        return { wireArgs: withId, optimisticArgs: withId };
+      },
+    };
+    client = makeClient(s, { plugins: [plugin] });
+    const a = collect<Msg[]>();
+    client.subscribe(api.messages.docs, { channel: "c" }, {}, a.cb);
+    await until(() => a.last()?.status === "success");
+    s.open(SHARD).forEach((x) => x.holdIncoming());
+    void client.mutation(api.messages.post, { channel: "c", body: "outer" }, { optimisticUpdate: update }).catch(() => {});
+    await tick(10);
+    expect(a.last()!.value!.map((m) => m._id)).toEqual(["tmp-gen1", "tmp-none"]);
+    inner?.catch(() => {});
+    client.close();
+  });
+
   it("a hook that re-enters and then throws rolls back its call's optimistic effect (CodeRabbit)", async () => {
     const s = server();
     let client!: ReturnType<typeof makeClient>;
