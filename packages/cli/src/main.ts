@@ -69,6 +69,7 @@ Commands:
                                           serves the Ember Dashboard on http://127.0.0.1:8788 for this runtime: no
                                           login (this machine only), a local registry, no account
   deploy --preflight [--env prod | --url URL] [--shard kind:key ...] [--admin-token T] [--allow-schema-rollback]
+                     [--allow-e2ee-migration] [--allow-e2ee-downgrade]
                                           Upload nothing: ask each live shard (the registry catalog, or --shard)
                                           what its migration planner would do with this schema (steps, staged
                                           backfills, storage conversions), against its data, writing nothing.
@@ -77,6 +78,7 @@ Commands:
   deploy [--env prod] [--gradual N] [--dry-run] [--message text]
          [--wait [--shard kind:key ...] [--wait-timeout s] [--url URL]] [--admin-token T]
          [--dashboard | --no-dashboard] [--allow-schema-rollback] [--allow-missing-env]
+         [--allow-e2ee-migration] [--allow-e2ee-downgrade]
                                           Deploy ember-<project>-<env> through the Cloudflare API. --wait polls
                                           global:main (+ --shard) until migrated; fails on a refused migration.
                                           Stops before uploading when the app schema is one this env already left
@@ -84,6 +86,14 @@ Commands:
                                           --dry-run reports it and exits 1.
                                           Stops when a var declared in defineApp({ env }) is neither a secret on
                                           the Worker nor a var in ember.json, unless --allow-missing-env
+                                          With .e2ee() tables, every shard first plans the schema against its
+                                          documents and the deploy stops on an .e2ee() refusal, with the count per
+                                          shard: "required" -> "optional" over encrypted documents or a mode dropped
+                                          from wkms (E2eeDowngradeError) unless --allow-e2ee-downgrade; a change of
+                                          the encrypted fields, scope, file fields or a blind index over sealed
+                                          documents unless --allow-e2ee-migration (then ember e2ee migrate). Never
+                                          allowed: "required" over documents in clear, .e2ee() removed over
+                                          encrypted ones (migrate --direction encrypt / decrypt first)
                                           The first deploy in a terminal asks whether to add the Ember Dashboard
                                           and saves the answer ("dashboard" in ember.json); CI never asks.
                                           ember.json "limits": { "cpuMs" } and "placement": "smart" go up with a
@@ -362,11 +372,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           preflight: { type: "boolean" },
           "allow-schema-rollback": { type: "boolean" },
           "allow-missing-env": { type: "boolean" },
+          "allow-e2ee-migration": { type: "boolean" },
+          "allow-e2ee-downgrade": { type: "boolean" },
           preview: { type: "string" },
           destroy: { type: "boolean" },
         },
       });
       const allowSchemaRollback = !!values["allow-schema-rollback"];
+      const e2eeAllow = { ...(values["allow-e2ee-migration"] ? { migration: true } : {}), ...(values["allow-e2ee-downgrade"] ? { downgrade: true } : {}) };
       if (values.destroy && values.preview === undefined) throw new Error("--destroy needs --preview <branch> (`ember destroy --env name --yes` deletes a declared environment)");
       if (values.preview !== undefined) {
         if (values.env) throw new Error("--preview <branch> names the environment itself (preview-<slug>): drop --env");
@@ -374,7 +387,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const project = loadProject();
         const name = previewOf(project, values.preview);
         if (values.destroy) {
-          const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "allow-schema-rollback", "allow-missing-env", "url", "admin-token", "shard"] as const).filter((k) => values[k] !== undefined);
+          const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "allow-schema-rollback", "allow-missing-env", "allow-e2ee-migration", "allow-e2ee-downgrade", "url", "admin-token", "shard"] as const).filter((k) => values[k] !== undefined);
           if (clash.length) throw new Error(`--destroy deletes the preview: it does not take ${clash.map((k) => `--${k}`).join(", ")}`);
           // --destroy is the explicit ask: a preview's data is disposable by definition (no --yes, CI runs it on branch delete).
           const r = await destroy(project, { env: name, yes: true, ...(values.registry ? { registryName: values.registry } : {}) });
@@ -405,6 +418,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           localRuntime: runtimeVersion(project.dir),
           ...(values.shard?.length ? { shards: values.shard } : {}),
           ...(allowSchemaRollback ? { allowSchemaRollback } : {}),
+          ...(e2eeAllow.migration || e2eeAllow.downgrade ? { e2eeAllow } : {}),
           ...(env
             ? {
                 env: env.name,
@@ -449,6 +463,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           ...(values.registry ? { registryName: values.registry } : {}),
           ...(allowSchemaRollback ? { allowSchemaRollback } : {}),
           ...(values["allow-missing-env"] ? { allowMissingEnv: true } : {}),
+          ...(e2eeAllow.migration ? { allowE2eeMigration: true } : {}),
+          ...(e2eeAllow.downgrade ? { allowE2eeDowngrade: true } : {}),
+          ...(values.url ? { e2eeGuardUrl: values.url } : {}),
           ...(values.wait
             ? {
                 wait: {

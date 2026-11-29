@@ -1,0 +1,160 @@
+// `ember deploy` with `.e2ee()` tables (docs/design/e2ee.md §7.1, PR 7): before uploading, every shard of the
+// registry catalog plans the schema against its documents (`POST /api/_ember/preflight`, with the flags), and an
+// `.e2ee()` refusal stops the deploy with the count per shard: `E2eeDowngradeError` for "required" -> "optional"
+// over encrypted documents unless --allow-e2ee-downgrade, `E2eeMigrationError` for the other guards unless
+// --allow-e2ee-migration. With a flag the deploy goes ahead and sends `EMBER_E2EE_ALLOW` bound to its schema version.
+// The shards' answers here are fakes; test/workerd of @freecorps/ember-e2ee asks a real Shard DO.
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import { loadProject } from "../src/config.ts";
+import { deploy, E2eeDowngradeError, E2eeMigrationError, type DeployOptions } from "../src/deploy/index.ts";
+import { D1Registry } from "../src/registry.ts";
+import { fakeAccount } from "./fake-account.ts";
+import { TMP } from "./helpers.ts";
+
+const root = join(TMP, `deploy-e2ee-${process.pid}`);
+mkdirSync(root, { recursive: true });
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+const S1 = "1".repeat(64);
+const S2 = "2".repeat(64);
+const CODE = "export default {}";
+const e2eeTable = { indexes: [], idPrefix: "messages", document: { kind: "object", fields: {} }, e2ee: { mode: "optional", scope: "org", fields: ["body"], wkms: ["scope-aes-gcm"] } };
+const prebuilt = (schemaVersion: string, e2ee = true): NonNullable<DeployOptions["prebuilt"]> => ({
+  build: { code: CODE, entry: "e", outFile: "index.js", bytes: CODE.length, sha256: "f".repeat(64), auth: null },
+  hasCrons: false,
+  schemaVersion,
+  schema: { version: schemaVersion, tables: e2ee ? { messages: e2eeTable } : { notes: { indexes: [] } } } as never,
+});
+
+type Kind = "downgrade" | "field" | "encrypt";
+/** The Worker's admin API: `org:acme` refuses with `kind` unless the flag that relaxes it was sent. */
+function runtime(kind: Kind | null) {
+  const asked: Array<{ shard: string; e2eeAllow?: { migration?: boolean; downgrade?: boolean } }> = [];
+  const handle = async (url: URL, init?: RequestInit): Promise<Response> => {
+    const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
+    if (url.pathname === "/api/_ember/capabilities") return json({ ok: true, level: 11, features: ["preflight"] });
+    if (url.pathname !== "/api/_ember/preflight") return new Response("not found", { status: 404 });
+    const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string }; e2eeAllow?: { migration?: boolean; downgrade?: boolean } };
+    asked.push({ shard: body.shard, ...(body.e2eeAllow ? { e2eeAllow: body.e2eeAllow } : {}) });
+    const relaxed = kind === "downgrade" ? body.e2eeAllow?.downgrade : kind === "field" ? body.e2eeAllow?.migration : false;
+    const reason =
+      kind === "downgrade"
+        ? 'E2eeDowngradeError: .e2ee({ mode }) goes "required" -> "optional" but 3 encrypted document(s) exist'
+        : kind === "field"
+          ? "field body leaves .e2ee() (it would be in clear) but 3 encrypted document(s) hold it sealed in _e2ee"
+          : "field _e2ee becomes required but 5 document(s) do not have it";
+    const refused = kind !== null && body.shard === "org:acme" && !relaxed;
+    const steps = kind && body.shard === "org:acme" ? [refused ? { op: "refuse", table: "messages", field: "_e2ee", e2ee: kind, reason } : { op: "noop", table: "messages", field: "_e2ee", e2ee: kind, reason: `allowed: ${reason}` }] : [];
+    return json({
+      ok: true,
+      value: { shard: body.shard, schemaVersion: S1, refused: null, runtime: null, deployedVersion: S1, result: { status: refused ? "refused" : "ok", fromVersion: S1, toVersion: body.schema.version, changed: true, steps, staged: [], conversions: [] } },
+    });
+  };
+  return { asked, handle };
+}
+
+let n = 0;
+function setup(kind: Kind | null) {
+  const cf = fakeAccount();
+  const dir = join(root, `p${n++}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "chat", account: "acc", compatibilityDate: "2026-10-01", environments: { prod: {} } }, null, 2));
+  const project = loadProject(dir);
+  const rt = runtime(kind);
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.hostname.endsWith(".workers.dev")) return rt.handle(url, init);
+    return cf.fetchImpl(input, init);
+  }) as typeof fetch;
+  const lines: string[] = [];
+  const registry = () => D1Registry.open(cf.client, "r");
+  const go = async (schema: string, extra: Partial<DeployOptions> = {}, e2ee = true) => {
+    lines.length = 0;
+    return deploy(project, { env: "prod", token: "t", fetch: fetchImpl, prebuilt: prebuilt(schema, e2ee), registry: await registry(), log: (l) => lines.push(l), sleep: async () => {}, ...extra });
+  };
+  const uploads = (from: number) => cf.calls.slice(from).filter((c) => c.method !== "GET" && c.path.startsWith("/workers/scripts/"));
+  const catalog = async (...shards: string[]) => {
+    const reg = await registry();
+    for (const s of shards) await reg.exec("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES (?, ?, ?, ?, ?, ?)", "chat", "prod", s, s.split(":")[0], s.split(":")[1], 1);
+  };
+  const allowVar = (from: number) =>
+    uploads(from)
+      .flatMap((c) => (c.metadata?.bindings ?? []) as Array<{ type: string; name: string; text?: string }>)
+      .find((b) => b.name === "EMBER_E2EE_ALLOW");
+  return { cf, lines, go, uploads, rt, catalog, allowVar };
+}
+
+describe("ember deploy: the .e2ee() guard", () => {
+  it("refuses a downgrade without --allow-e2ee-downgrade (per-shard count, nothing uploaded); the flag deploys with EMBER_E2EE_ALLOW", async () => {
+    const t = setup("downgrade");
+    await t.go(S1, { adminToken: "tok" }); // first deploy: no Worker, no shard to ask
+    expect(t.rt.asked).toEqual([]);
+    await t.catalog("org:acme", "org:beta");
+
+    const before = t.cf.calls.length;
+    const err = await t.go(S2, { adminToken: "tok" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(E2eeDowngradeError);
+    const e = err as E2eeDowngradeError;
+    expect(e.refusals).toEqual([{ shard: "org:acme", table: "messages", field: "_e2ee", e2ee: "downgrade", reason: expect.stringContaining("3 encrypted document(s)") }]);
+    expect(e.message).toContain("e2ee: the schema would be refused by 1 shard(s)");
+    expect(e.message).toContain("org:acme  messages._e2ee: E2eeDowngradeError");
+    expect(e.message).toContain("nothing was uploaded. To deploy it anyway: ember deploy --env prod --allow-e2ee-downgrade");
+    expect(t.uploads(before)).toEqual([]);
+    // Every catalog shard was asked (global:main too), without flags.
+    expect(t.rt.asked.map((a) => a.shard).sort()).toEqual(["global:main", "org:acme", "org:beta"]);
+    expect(t.rt.asked.every((a) => a.e2eeAllow === undefined)).toBe(true);
+
+    // --allow-e2ee-migration is not the flag for a downgrade.
+    expect(await t.go(S2, { adminToken: "tok", allowE2eeMigration: true }).catch((x: unknown) => x)).toBeInstanceOf(E2eeDowngradeError);
+
+    t.rt.asked.length = 0;
+    const from = t.cf.calls.length;
+    const r = await t.go(S2, { adminToken: "tok", allowE2eeDowngrade: true });
+    expect(r.e2ee).toMatchObject({ shards: 3, refusals: [], unchecked: [] });
+    expect(t.rt.asked.every((a) => a.e2eeAllow?.downgrade === true)).toBe(true);
+    expect(t.allowVar(from)).toEqual({ type: "plain_text", name: "EMBER_E2EE_ALLOW", text: `${S2}:downgrade` });
+    expect(t.lines).toContain("  e2ee: 3 shard(s) accept the .e2ee() changes (--allow-e2ee-downgrade)");
+  });
+
+  it("another .e2ee() refusal is E2eeMigrationError, relaxed by --allow-e2ee-migration", async () => {
+    const t = setup("field");
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme");
+    const err = await t.go(S2, { adminToken: "tok" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(E2eeMigrationError);
+    expect((err as Error).message).toContain("--allow-e2ee-migration, then ember e2ee migrate --direction reshape-fields");
+    expect((err as Error).message).toContain("To deploy it anyway: ember deploy --env prod --allow-e2ee-migration");
+    const from = t.cf.calls.length;
+    await t.go(S2, { adminToken: "tok", allowE2eeMigration: true });
+    expect(t.allowVar(from)?.text).toBe(`${S2}:migration`);
+  });
+
+  it("documents still in clear for a required table: refused, no flag can deploy it (migrate --direction encrypt first)", async () => {
+    const t = setup("encrypt");
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme");
+    for (const extra of [{}, { allowE2eeMigration: true }, { allowE2eeDowngrade: true }] as Partial<DeployOptions>[]) {
+      const err = await t.go(S2, { adminToken: "tok", ...extra }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(E2eeMigrationError);
+      expect((err as Error).message).toContain("ember e2ee migrate --direction encrypt until 0 documents are in clear");
+      expect((err as Error).message).not.toContain("To deploy it anyway");
+    }
+  });
+
+  it("apps without .e2ee() never ask the shards; no admin token only warns (the shards still refuse at boot)", async () => {
+    const t = setup("downgrade");
+    await t.go(S1, { adminToken: "tok" }, false);
+    await t.catalog("org:acme");
+    const from = t.cf.calls.length;
+    await t.go(S2, { adminToken: "tok" }, false);
+    expect(t.rt.asked).toEqual([]);
+    // No flag: no allowance sent (a later deploy never inherits one: each upload sends its vars).
+    expect(t.uploads(from).length).toBeGreaterThan(0);
+    expect(t.allowVar(from)).toBeUndefined();
+    await t.go(S2, {});
+    expect(t.lines.some((l) => l.includes("e2ee deploy guard not checked (no EMBER_ADMIN_TOKEN)"))).toBe(true);
+    expect(t.rt.asked).toEqual([]);
+  });
+});
