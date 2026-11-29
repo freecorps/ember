@@ -1,11 +1,13 @@
 # @freecorps/ember-e2ee
 
-End-to-end encryption and zero-access sealing for [Ember](https://github.com/freecorps/ember). This release is the
-cryptographic core: AES-256-GCM envelopes bound to their document by a canonical AAD, HPKE key wrapping (classic
-X25519 and post-quantum hybrid **X-Wing** = X25519 + ML-KEM-768), hybrid **Ed25519 + ML-DSA-65** signatures, scrypt
-and blind indexes. Pure JS (`@noble/*`) + WebCrypto: the same code runs in Cloudflare Workers, browsers, Node and
-React Native / Expo Go. The server side of the schema integration (`.e2ee()`, below) is in `@freecorps/ember-server`;
-the `e2eeComponent`, key custody and the client plugin come in later releases (design:
+End-to-end encryption and zero-access sealing for [Ember](https://github.com/freecorps/ember): AES-256-GCM envelopes
+bound to their document by a canonical AAD, HPKE key wrapping (classic X25519 and post-quantum hybrid **X-Wing** =
+X25519 + ML-KEM-768), hybrid **Ed25519 + ML-DSA-65** signatures, scrypt and blind indexes; signed **sigchains** for
+users and orgs with pinning and anti-downgrade, the key tree `User → Org → Scope → DEK` with keyboxes, O(1) **grants**
+(users, teams, other orgs, `#k=` links with an optional password), Org Admin Recovery, and the server component that
+stores all of it without ever seeing a key in clear. Pure JS (`@noble/*`) + WebCrypto: the same code runs in
+Cloudflare Workers, browsers, Node and React Native / Expo Go. The server side of the schema integration (`.e2ee()`)
+is in `@freecorps/ember-server`; key custody (PR 4) and the client plugin (PR 5) come next (design:
 [`docs/design/e2ee.md`](../../docs/design/e2ee.md)).
 
 ```sh
@@ -19,7 +21,12 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/envelope` | `E2eeEnvelope` type, `e2eeEnvelopeValidator` (`v.*`), `isE2eeEnvelope`, `PlainOrEncrypted<T>`. **No cryptography.** The same objects as `@freecorps/ember-server/e2ee-envelope` (what the engine checks every stored `_e2ee` with). | ~6 KiB gzip (the `v.*` validator) |
 | `@freecorps/ember-e2ee/seal` | `sealToPublicKey`: zero-access sealing to a scope's public key. Never handles a private key. | ~34 KiB gzip |
 | `@freecorps/ember-e2ee/crypto` | The primitives (below). | ~44 KiB gzip (all of it) |
-| `@freecorps/ember-e2ee` | Everything, plus `sealEnvelope` / `openEnvelope` and the errors. | |
+| `@freecorps/ember-e2ee/sigchain` | User and org sigchains: `signLink`, `verifyUserSigchain`, `verifyOrgSigchain`, pins, `plaintextAllowed`, `inspectOrg`. | ~40 KiB gzip |
+| `@freecorps/ember-e2ee/keys` | Scope secrets, keyboxes (`sealForMembers`, `openKeybox`), Org Admin Recovery, `E2eeKeyring` (zeroization). | ~36 KiB gzip |
+| `@freecorps/ember-e2ee/grants` | Grants (`createGrant`, `openSharedItem`) and `#k=` links (`createLinkGrant`, `openLink`, `buildLinkUrl`). | ~50 KiB gzip |
+| `@freecorps/ember-e2ee/component` | Server: `e2eeComponent` and the app-side `E2ee` helper. | |
+| `@freecorps/ember-e2ee/auth` | Server: Better Auth roles from the org shard's replicas, `e2eeAuthTriggers`. | |
+| `@freecorps/ember-e2ee` | Everything client-side, plus `sealEnvelope` / `openEnvelope` and the errors. | |
 
 ## Seal and open an envelope
 
@@ -118,6 +125,52 @@ export const send = mutation({
 Open with the table's modes: `expect: { wkm: manifest.tables.messages.e2ee.wkms }` (from the schema, never from the
 envelope). Rules, layout and costs: `docs/design/contracts.md` ("`.e2ee()` e `_e2ee`").
 
+## Sigchains, keys and grants (PR 3)
+
+```ts
+// ember/ember.config.ts — the component (tables in each org shard, the user directory replicated from global:main)
+export default defineApp().use(e2eeComponent, { config: { directoryMode: "replicated" } });
+// ember/triggers.ts — Better Auth member removed → pending revocation, no more keyboxes for them
+export default defineTriggers({ ...e2eeAuthTriggers(components.e2ee) });
+// ember/e2ee.ts — app functions over the helper (it reads the org, the caller and the role from Better Auth's replicas)
+const e2ee = new E2ee(components.e2ee);
+export const appendOrgLink = mutation({ shard: { org: fromAuth("org") }, args: { link: v.any() }, handler: (ctx, a) => e2ee.appendOrgLink(ctx, a.link) });
+```
+
+On the client, everything the server serves is verified before use:
+
+```ts
+import { verifyOrgSigchain, plaintextAllowed } from "@freecorps/ember-e2ee/sigchain";
+import { openKeybox, E2eeKeyring, clearKeysOnIdentityChange } from "@freecorps/ember-e2ee/keys";
+import { createGrant, openSharedItem, createLinkGrant, buildLinkUrl } from "@freecorps/ember-e2ee/grants";
+
+const org = verifyOrgSigchain(links, { orgId, pin }); // rollback, fork, forged admins/members, downgrades: refused
+savePin(org.pin);
+if (org.status === "policyChanged") askTheUser(org.policyChange); // a signed weakening waits for confirmation
+const secret = await openKeybox(ctx, box.wrapped, myUserKey, org.state.scopes.get(scope)!.epochs.get(epoch)!); // checked against the signed key
+keyring.addScope(scope, epoch, secret, "x25519");
+clearKeysOnIdentityChange(client, keyring); // sign-out / account switch zeroizes every key
+
+const { grant } = await createGrant({ org: orgId, item, kc: envelope.kc, dek, to: { kind: "user", userId, keyVersion, userKey }, grantor: { userId: me, signer }, now: Date.now() });
+const { grant: link, fragmentKey } = await createLinkGrant({ org: orgId, item, kc: envelope.kc, dek, password: "optional", grantor, now: Date.now() });
+const url = buildLinkUrl(`https://app.example/s/${gid}`, fragmentKey); // the key only in the #fragment
+```
+
+- **Sigchains:** canonical binary links (no JSON), a hash chain per generation, signatures `classic` (Ed25519) or
+  `pq-hybrid` (Ed25519 + ML-DSA-65, both required) under per-chain contexts. Devices must be signed by the Master
+  Identity Key (and their own key); org events by an admin valid in the chain; `org_init` by the org root key and the
+  creator. The pin `(chainGen, lastSeq, lastHash, rootKeyId, pinnedPolicy)` refuses rollback, forks and heads that do
+  not extend it; a new generation (`recovery_reset`) needs explicit acceptance (`strict`: out of band).
+- **Keys:** one 32-byte secret per `(scope, epoch)` yields the Scope Key and an HPKE pair whose public key the chain
+  signs; a keybox the server forged fails that check. Forward revocation: `remove_member` + a new epoch sealed only
+  for active members. Org Admin Recovery is opt-in in the signed policy and visible in `inspectOrg`.
+- **Grants:** 0 extra rows for an item in its own scope (the DEK is in `_e2ee.wk`), 1 row per grant. Signed by the
+  grantor and bound to `(item, target, kc, gid)`; `share` is a compare-and-set on the item's current `kc`. Opening
+  through a grant gives `source: "dek"`: it proves how the DEK was obtained, not who wrote the payload. A wrong link
+  password and a tampered payload fail identically.
+
+Contract (tables, functions, costs): `docs/design/contracts.md` ("E2EE").
+
 ## Primitives (`/crypto`)
 
 - `aesGcmSeal` / `aesGcmOpen` (random IV), `aesGcmEncrypt` / `aesGcmDecrypt` (explicit IV, for counters);
@@ -140,10 +193,12 @@ React Native install a polyfill (`react-native-get-random-values` or Expo's); AE
 ## Errors
 
 All errors are `defineErrors` application errors (`E2eeInvalidInput`, `E2eeInvalidAad`, `E2eeInvalidEnvelope`,
-`E2eeDecryptFailed`, `E2eeUnsupported`, `E2eeKeyMissing`, `E2eeSignatureInvalid`, `E2eeCryptoUnavailable`,
-`E2eeCryptoFailed`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
+`E2eeDecryptFailed`, `E2eeUnsupported`, `E2eeKeyMissing`, `E2eeSignatureInvalid`, `E2eeSigchainInvalid`,
+`E2eeSigchainReset`, `E2eeGrantInvalid`, `E2eeCryptoUnavailable`, `E2eeCryptoFailed`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
 tokens, and lower-level errors (WebCrypto, noble, a key resolver's) are replaced, never attached as `cause`. The
-error builders are internal (only `e2eeErrors`, `E2EE_ERROR_CODES` and `isE2eeError` are exported).
+error builders are internal (only `e2eeErrors`, `E2EE_ERROR_CODES` and `isE2eeError` are exported). The server
+component has its own (`e2eeComponentErrors`: `E2eeConflict`, `E2eeForbidden`, `E2eeBadRequest`,
+`E2eeGrantUnavailable`), also with fixed messages.
 
 ## License
 
