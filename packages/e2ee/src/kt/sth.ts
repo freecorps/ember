@@ -11,7 +11,8 @@
  * - IdP assertion (`IdpAssertion` of `sigchain.ts`, carried in a user chain's `init` / `recovery_reset`): the identity
  *   provider (the app's Better Auth, after a fresh re-authentication) signs `encode("ember-e2ee:v1:kt:idp-assertion",
  *   issuer ‖ chain ‖ entity ‖ chainGen ‖ latestSeq = 1 ‖ rootKey ‖ jti ‖ exp)` with its own key; `token` is that
- *   signature. Admission (the witness, now): `now ≤ exp` and `jti` never seen. History (any reader, later):
+ *   signature. Admission (the component's append, its batch and the witness, `ktAssertionRefusal` in `core.ts`):
+ *   `ts ≤ exp` with `ts` the epoch's timestamp, and `jti` never seen (witness). History (any reader, later):
  *   `genTimestamp ≤ exp`, the time the log took the generation's first entry, never the reader's clock.
  *
  * Client-side and pure (no Node or Cloudflare API).
@@ -187,7 +188,7 @@ export function issueIdpAssertion(o: IdpAssertionBinding & { issuer: string; jti
 
 /**
  * Checks an assertion's signature (by the key of its `issuer` in `keys`) and its binding to exactly
- * `(chain, entity, chainGen, latestSeq = 1, rootKey)`. Time is the caller's rule (admission: `now ≤ exp`; history:
+ * `(chain, entity, chainGen, latestSeq = 1, rootKey)`. Time is the caller's rule (admission: the epoch's `ts ≤ exp`; history:
  * `genTimestamp ≤ exp`). Throws `KtUnauthenticatedHeadError { reason: "assertion" }`.
  */
 export function verifyIdpAssertion(a: IdpAssertion | undefined, binding: IdpAssertionBinding, keys: IdpKeys): void {
