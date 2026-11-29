@@ -417,7 +417,8 @@ agree. `kt.submit` fetches the witness's `GET <base>/policy` and compares; a mis
   generation's first link must carry an assertion valid until `now + batchDelayMs + 60 s` (issue them with `exp`
   minutes ahead) whose `jti` no other generation start of the log used (`replay`; `issueIdpAssertion` generates it);
   an org's first link must name its creator's own key (`creator`); a generation is at most `kt.linksPerGeneration`
-  (8192) links (`links`). Refused: `E2eeBadRequest { what }`.
+  (8192) links (`links`) and its checkpoint at most 1.5 MiB (`checkpoint`: with many members, scopes or long names
+  this comes well before 8192 links; plan for it). Refused: `E2eeBadRequest { what }`.
 - The witness verifies only the links each update ADDS, from its checkpoint of the entity (the verifier's compact
   state at the head it admitted): a submission costs at most `costPerSubmission` (~1 s of the witness's CPU) and
   reads at most that many links, however long the chains. The batch runs the witness's own check before mapping a
@@ -426,8 +427,10 @@ agree. `kt.submit` fetches the witness's `GET <base>/policy` and compares; a mis
   fresh assertion; for an entity never admitted, any later generation). An org's first link of a generation waits
   until the witness confirms it admitted the creator's key (`GET <base>/entity`). A backlog drains in several
   batches, first come first served (generation starts first), each within the engine's limits. The relay retries a
-  witness that was down, with backoff, without waiting for another append; a missing secret is a configuration
-  error (`kt.status`: `config` / `secret`), not retried.
+  witness that was down, with backoff, without waiting for another append (also one that answers but not its
+  `GET /policy`); a missing secret is a configuration error (`kt.status`: `config` / `secret`), not retried. The
+  witness's policy carries its submission bounds (`limits.epochs`, `updatesPerEpoch`, `linksPerUpdate`): the batch
+  and the relay stay under them (`kt.status` shows a `mismatch` when they are below the install's).
 - Turning KT on in an install that already has users: set `kt.legacyUntil` (and the same on the witness and the
   clients): until then a never-mapped entity's first entry needs no assertion (links appended before KT carry none).
 - `KtResult.timestamp` is the STH's time: there is no heartbeat, so a "verified" head may be old; bound its age where
