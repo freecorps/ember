@@ -944,15 +944,22 @@ const vMigrationStatus = v.object({
 });
 
 /**
- * Whether a scope grant's new target (`grants.rekey`) is the row's scope at a LATER epoch the chain announced
- * (`scopes`): the row's `scope:<scope>:<epoch>` with the same `<scope>` and a smaller epoch.
+ * Whether a scope grant's new target (`grants.rekey`) may replace the row's `scope:<scope>:<epoch>`: the same
+ * `<scope>`, at an epoch of the CURRENT generation (`scopes`) that is either later than the row's or the scope's
+ * current one. The second case is a reset: the epochs restart (a row of the previous generation at epoch 7, the scope
+ * now at epoch 1), and the row's key does not name its generation. Moving to the current epoch never widens access
+ * (its key goes to whom the current chain says, after every removal and rotation); a backward move to any other
+ * epoch, or to another scope, is refused.
  */
-function laterScopeEpoch(db: LooseDb, orgId: string, chainGen: number, rowTarget: string, t: { scope: string; epoch: number }): boolean {
+function scopeEpochMove(db: LooseDb, orgId: string, chainGen: number, rowTarget: string, t: { scope: string; epoch: number }): boolean {
   const prefix = `scope:${t.scope}:`;
   if (!rowTarget.startsWith(prefix)) return false;
   const rest = rowTarget.slice(prefix.length);
-  if (!/^(0|[1-9][0-9]{0,15})$/.test(rest) || Number(rest) >= t.epoch) return false;
-  return db.query("scopes").withIndex("by_scope", (q) => q.eq("orgId", orgId).eq("chainGen", chainGen).eq("scope", t.scope).eq("epoch", t.epoch)).first() !== null;
+  if (!/^(0|[1-9][0-9]{0,15})$/.test(rest)) return false;
+  const top = db.query("scopes").withIndex("by_scope", (q) => q.eq("orgId", orgId).eq("chainGen", chainGen).eq("scope", t.scope)).order("desc").first();
+  if (!top) return false;
+  if (t.epoch === (top.epoch as number)) return true;
+  return Number(rest) < t.epoch && db.query("scopes").withIndex("by_scope", (q) => q.eq("orgId", orgId).eq("chainGen", chainGen).eq("scope", t.scope).eq("epoch", t.epoch)).first() !== null;
 }
 
 /** Passes over a table before a migration that keeps finding work fails (`checkpoint`): bounds a hot document. */
@@ -1768,9 +1775,10 @@ export const functions = {
           // Only a grant the item still has and serves: a revoked, expired or link row is never brought back.
           if (!row || replaced.has(g.gid) || isLinkTarget(row.target) || servable(row, c.now) !== null) throw badRequest("grant");
           if (g.org !== a.orgId || g.item.shard !== a.item.shard || g.item.table !== a.item.table || g.item.docId !== a.item.docId) throw badRequest("item");
-          // The same target, or the same scope at a later epoch of the chain (a scope grant follows its scope's rotation).
+          // The same target, or the same scope at a later or the current epoch of the chain (a scope grant follows its
+          // scope's rotation, and its reset).
           const target = grantTargetKey(g.target);
-          if (target !== row.target && !(g.target.kind === "scope" && laterScopeEpoch(db, a.orgId, st.chainGen, row.target as string, g.target))) throw badRequest("target");
+          if (target !== row.target && !(g.target.kind === "scope" && scopeEpochMove(db, a.orgId, st.chainGen, row.target as string, g.target))) throw badRequest("target");
           if (g.grantor.userId !== a.actor.userId) throw forbidden("grantor");
           if (g.kc.length !== a.newKc.length || !constantTimeEqual(g.kc, a.newKc)) throw badRequest("kc");
           replaced.add(g.gid);
