@@ -10,7 +10,7 @@ import { anyApi, type FunctionReference } from "@freecorps/ember-client";
 import { afterEach, describe, expect, it } from "vitest";
 import { e2eeClient, e2eeMeta } from "../../src/client-plugin.ts";
 import * as react from "../../src/react.ts";
-import { E2eeProvider, useE2ee, useE2eePolicy, useE2eeShare } from "../../src/react.ts";
+import { E2eeProvider, syncE2eeQueryCache, useE2ee, useE2eePolicy, useE2eeShare } from "../../src/react.ts";
 import { deriveScopeKeys } from "../../src/keys.ts";
 import { api, client, manifest, server, SHARD, world, type Msg } from "../client-world.ts";
 import { signer } from "../chains.ts";
@@ -24,7 +24,7 @@ function setup() {
   const s = server();
   const shares: unknown[] = [];
   // The app's share mutation (on the server it calls `E2ee.share(ctx, ...)`).
-  s.mutations["messages:share"] = (_db, args) => (shares.push(args), "ok");
+  s.mutations["messages:share"] = (_db, args, ctx) => (shares.push({ ...args, shard: ctx.shard }), "ok");
   const e2ee = e2eeClient({ manifest });
   w.fill(e2ee.keyring);
   e2ee.unlock({ userId: "ana", org: w.verify() });
@@ -91,7 +91,44 @@ describe("@freecorps/ember-e2ee/react", () => {
     const orgKey = deriveScopeKeys(w.secrets.get("org:acme")!, "x25519", w.ref("org:acme")).scopeKey;
     await act(async () => void (await share(doc, { to: { kind: "scope", scope: "org:acme", epoch: 1, scopeKey: orgKey }, signer: signer(w.ana.master) })));
     expect(shares).toHaveLength(1);
-    expect(shares[0]).toMatchObject({ table: "messages", docId: id });
+    expect(shares[0]).toMatchObject({ table: "messages", docId: id, shard: SHARD });
+    // A document of another shard: the grant is stored there (CodeRabbit), not in the default shard.
+    const other = "org:beta";
+    const id2 = await c.mutation(api.messages.send, { mailboxId: "mbx_1", folder: "inbox", subject: "elsewhere", body: "b" }, { shard: other });
+    const doc2 = (await c.query(api.messages.list, { mailboxId: "mbx_1" }, { shard: other }))[0] as Msg;
+    await act(async () => void (await share(doc2, { to: { kind: "scope", scope: "org:acme", epoch: 1, scopeKey: orgKey }, signer: signer(w.ana.master) })));
+    expect(shares[1]).toMatchObject({ docId: id2, shard: other });
+    c.close();
+  });
+
+  it("hooks outside an E2eeProvider fail with an E2EE error (N6)", () => {
+    function Bare() {
+      useE2ee();
+      return null;
+    }
+    const err = (() => {
+      const orig = console.error;
+      console.error = () => {};
+      try {
+        render(<Bare />);
+      } catch (e) {
+        return e;
+      } finally {
+        console.error = orig;
+      }
+      return undefined;
+    })();
+    expect(err).toMatchObject({ code: "E2eeInvalidInput", data: { what: "context", reason: "type" } });
+  });
+
+  it("a queryClient registered after a lock (no provider mounted then) is purged at once (CodeRabbit)", async () => {
+    const { e2ee, c } = setup();
+    const removed: unknown[] = [];
+    const qc = { removeQueries: (f: unknown) => void removed.push(f) };
+    e2ee.lock();
+    const off = syncE2eeQueryCache(e2ee, qc);
+    expect(removed).toHaveLength(1);
+    off();
     c.close();
   });
 

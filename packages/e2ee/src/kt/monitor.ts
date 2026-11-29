@@ -11,6 +11,7 @@
  * deadline (a stale witness, a batch not published yet) and its error kept for the result. Pure timers, no I/O.
  */
 import type { ChainRef } from "../sigchain.ts";
+import { invalidInput } from "../errors.ts";
 import { ktCovers, type KtResult } from "./verify.ts";
 
 export type KtCoverageOptions = {
@@ -31,26 +32,61 @@ export type KtCoverage<R extends Pick<KtResult, "ktStatus" | "entry"> = KtResult
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** Re-runs `verify` until its result covers `link` (`ktCovers`: witnessed, same generation, at or before the head). */
+/**
+ * Re-runs `verify` until its result covers `link` (`ktCovers`: witnessed, same generation, at or before the head).
+ * Each verification races the deadline and the signal: one that never settles still ends in `timeout` (or `aborted`)
+ * on time, and its late answer is ignored. `timeoutMs` must be a finite number > 0.
+ */
 export async function waitForKtCoverage<R extends Pick<KtResult, "ktStatus" | "entry">>(link: Pick<ChainRef, "chainGen" | "seq">, verify: () => Promise<R>, o: KtCoverageOptions): Promise<KtCoverage<R>> {
+  if (typeof o?.timeoutMs !== "number" || !Number.isFinite(o.timeoutMs) || o.timeoutMs <= 0) throw invalidInput("length", "range");
   const now = o.now ?? Date.now;
   const sleep = o.sleep ?? defaultSleep;
   const deadline = now() + o.timeoutMs;
   let last: R | undefined;
   let error: unknown;
+  const end = (reason: "timeout" | "aborted"): KtCoverage<R> => ({ covered: false, reason, ...(last ? { last } : {}), ...(error !== undefined ? { error } : {}) });
   for (;;) {
-    if (o.signal?.aborted) return { covered: false, reason: "aborted", ...(last ? { last } : {}), ...(error !== undefined ? { error } : {}) };
-    try {
-      last = await verify();
+    if (o.signal?.aborted) return end("aborted");
+    const left = deadline - now();
+    if (left <= 0) return end("timeout");
+    const r = await within(verify, left, o.signal);
+    if (r.kind === "aborted") return end("aborted");
+    if (r.kind === "timeout") return end("timeout");
+    if (r.kind === "ok") {
+      last = r.value;
       error = undefined;
       if (ktCovers(last, link)) return { covered: true, result: last };
-    } catch (e) {
-      error = e;
-    }
-    const left = deadline - now();
-    if (left <= 0) return { covered: false, reason: "timeout", ...(last ? { last } : {}), ...(error !== undefined ? { error } : {}) };
-    await sleep(Math.min(o.intervalMs ?? 2000, left));
+    } else error = r.error;
+    const rest = deadline - now();
+    if (rest <= 0) return end("timeout");
+    if (o.signal?.aborted) return end("aborted");
+    await sleep(Math.min(o.intervalMs ?? 2000, rest));
   }
+}
+
+/** One `verify()` against the time left and the signal (whichever comes first; listeners and timer removed after). */
+function within<R>(verify: () => Promise<R>, ms: number, signal: AbortSignal | undefined): Promise<{ kind: "ok"; value: R } | { kind: "error"; error: unknown } | { kind: "timeout" } | { kind: "aborted" }> {
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => done({ kind: "aborted" });
+    const done = (x: Parameters<typeof resolve>[0]) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(x);
+    };
+    timer = setTimeout(() => done({ kind: "timeout" }), Math.min(ms, 2 ** 31 - 1));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    let p: Promise<R>;
+    try {
+      p = verify();
+    } catch (e) {
+      return done({ kind: "error", error: e });
+    }
+    Promise.resolve(p).then(
+      (value) => done({ kind: "ok", value }),
+      (error: unknown) => done({ kind: "error", error }),
+    );
+  });
 }
 
 /** A link this client appended to its own chain, watched until a witnessed head covers it. */
@@ -71,6 +107,8 @@ export function monitorOwnLink(
 ): OwnLinkMonitor {
   const ac = new AbortController();
   const done = waitForKtCoverage(link, verify, { ...o, signal: ac.signal }).then((r) => {
+    // Stopped meanwhile: no alert, whatever came in.
+    if (ac.signal.aborted) return "stopped" as const;
     if (r.covered) return "covered" as const;
     if (r.reason === "aborted") return "stopped" as const;
     const code = (r.error as { code?: unknown } | undefined)?.code;

@@ -69,7 +69,8 @@ describe.skipIf(!hasBrowser)("e2ee client plugin and multiTab in Chromium", () =
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  const waitFor = (p: Page, f: string, timeout = 10_000) => p.waitForFunction(new Function(`const t = globalThis.t; return ${f};`) as () => boolean, undefined, { timeout });
+  // `f` is one of the literal conditions below, evaluated in the page as an expression (no `new Function` here).
+  const waitFor = (p: Page, f: string, timeout = 10_000) => p.waitForFunction(`((t) => ${f})(globalThis.t)`, undefined, { timeout });
 
   it("unlock shared in RAM, GCM on tampering, in-flight lock dropped, lock and sign-out in every tab", async () => {
     // Envelopes sealed in Node by a writer of the same org.

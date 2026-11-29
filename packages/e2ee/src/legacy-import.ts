@@ -86,7 +86,8 @@ export function legacyImportProof(t: LegacyImportTree, pair: LegacyImportPair): 
 const isLeaf = (l: unknown, size: number): l is LegacyImportLeaf => {
   if (typeof l !== "object" || l === null) return false;
   const x = l as LegacyImportLeaf;
-  return Number.isSafeInteger(x.index) && x.index >= 0 && x.index < size && x.key instanceof Uint8Array && x.key.length === DIGEST_LENGTH && Array.isArray(x.path);
+  // Every element of the path a 32-byte hash, before anything reaches the Merkle verifier.
+  return Number.isSafeInteger(x.index) && x.index >= 0 && x.index < size && x.key instanceof Uint8Array && x.key.length === DIGEST_LENGTH && Array.isArray(x.path) && x.path.length <= 64 && x.path.every((h) => h instanceof Uint8Array && h.length === DIGEST_LENGTH);
 };
 const placed = (root: Uint8Array, size: number, l: LegacyImportLeaf): boolean => verifyMerkleInclusion(merkleLeafHash(l.key), l.index, size, l.path, root);
 

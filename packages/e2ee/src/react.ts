@@ -21,6 +21,7 @@ import { createContext, createElement, useCallback, useContext, useEffect, useSy
 import type { MutationReference } from "@freecorps/ember-client";
 import type { E2eeClient, E2eeClientState, E2eeMeta } from "./client-plugin.ts";
 import { e2eeMeta } from "./client-plugin.ts";
+import { invalidInput } from "./errors.ts";
 import type { GrantRecipient, SignedGrant } from "./grants.ts";
 import type { LinkSigner } from "./sigchain.ts";
 
@@ -38,9 +39,14 @@ export function purgeE2eeQueries(queryClient: E2eeQueryCache): void {
   queryClient.removeQueries({ predicate: (q) => EMBER_KEYS.has(q.queryKey[0] as string) });
 }
 
-/** Purges Ember queries from `queryClient` on every lock of `e2ee`. Returns the unsubscribe function. */
+/**
+ * Purges Ember queries from `queryClient` on every lock of `e2ee`, and at once when `e2ee` is already locked (a lock
+ * that came while nothing listened left decoded values there). Returns the unsubscribe function.
+ */
 export function syncE2eeQueryCache(e2ee: E2eeClient, queryClient: E2eeQueryCache): () => void {
-  return e2ee.onLock(() => purgeE2eeQueries(queryClient));
+  const off = e2ee.onLock(() => purgeE2eeQueries(queryClient));
+  if (e2ee.locked) purgeE2eeQueries(queryClient);
+  return off;
 }
 
 export interface E2eeProviderProps {
@@ -60,7 +66,8 @@ export function E2eeProvider({ e2ee, queryClient, locked, children }: E2eeProvid
 
 function useClient(): E2eeClient {
   const c = useContext(E2eeContext);
-  if (!c) throw new Error("E2EE hooks need an <E2eeProvider e2ee={...}> above them");
+  // No <E2eeProvider e2ee={...}> above the hook.
+  if (!c) throw invalidInput("context", "type");
   return c;
 }
 
@@ -87,7 +94,8 @@ export const useE2eeMeta = (doc: unknown): E2eeMeta | undefined => e2eeMeta(doc)
 
 /**
  * Sharing a document with a grant: `share(doc, { to, signer })` wraps its DEK for `to` locally (`e2ee.share`) and
- * stores the grant with the app's mutation (`ref`, whose handler calls `E2ee.share(ctx, { table, docId, grant })`).
+ * stores the grant with the app's mutation (`ref`, whose handler calls `E2ee.share(ctx, { table, docId, grant })`), run
+ * in the document's shard (where the grant is checked and kept).
  */
 export function useE2eeShare<M extends MutationReference>(ref: M): (doc: unknown, o: { to: GrantRecipient; signer: LinkSigner; expiresAt?: number; maxAccesses?: number }) => Promise<M["_returnType"]> {
   const e2ee = useClient();
@@ -96,7 +104,7 @@ export function useE2eeShare<M extends MutationReference>(ref: M): (doc: unknown
     async (doc, o) => {
       const g = await e2ee.share(doc, o);
       const grant: SignedGrant = g.grant;
-      return (client.mutation as (r: M, a: unknown) => Promise<M["_returnType"]>)(ref, { table: g.table, docId: g.docId, grant });
+      return (client.mutation as (r: M, a: unknown, o: { shard: string }) => Promise<M["_returnType"]>)(ref, { table: g.table, docId: g.docId, grant }, { shard: g.shard });
     },
     [e2ee, client, ref],
   );

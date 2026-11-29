@@ -7,6 +7,7 @@
  *   - `waitForKtCoverage` (the PR 7 runner waits for its `legacy_import`) and `monitorOwnLink` (self-monitoring).
  */
 import { describe, expect, it } from "vitest";
+import { rejectsWith } from "./helpers.ts";
 import type { QuerySnapshot } from "@freecorps/ember-client";
 import { checkLegacyImport, e2eeClient, e2eeMeta, legacyImportDigest, legacyImportKey, legacyImportProof, legacyImportTree, monitorOwnLink, waitForKtCoverage, type LegacyImportProof } from "../src/client-plugin.ts";
 import { randomBytes } from "../src/crypto/index.ts";
@@ -157,5 +158,27 @@ describe("waitForKtCoverage / monitorOwnLink", () => {
     stopped.stop();
     expect(await stopped.done).toBe("stopped");
     expect(alerts).toHaveLength(1);
+  });
+
+  it("N2: a verification that never settles still alerts on time; stop() during one is stopped at once; timeoutMs is checked", async () => {
+    const alerts: unknown[] = [];
+    const hang = () => new Promise<never>(() => {});
+    const t0 = Date.now();
+    const m = monitorOwnLink({ chainGen: 1, seq: 4 }, hang, { timeoutMs: 30, intervalMs: 1, onAlert: (a) => alerts.push(a) });
+    expect(await m.done).toBe("timeout");
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(alerts).toEqual([{ chainGen: 1, seq: 4 }]);
+    // A covering answer that comes after the deadline is ignored.
+    const late = await waitForKtCoverage({ chainGen: 1, seq: 2 }, () => new Promise<{ ktStatus: "verified"; entry: ReturnType<typeof entry> }>((r) => setTimeout(() => r({ ktStatus: "verified", entry: entry(3) }), 80)), { timeoutMs: 20, intervalMs: 1 });
+    expect(late).toMatchObject({ covered: false, reason: "timeout" });
+    // stop() while verify() is pending: stopped now, no alert, the late answer ignored.
+    let answer!: (v: { ktStatus: "verified"; entry: ReturnType<typeof entry> }) => void;
+    const s = monitorOwnLink({ chainGen: 1, seq: 2 }, () => new Promise((r) => (answer = r)), { timeoutMs: 10_000, intervalMs: 1, onAlert: (a) => alerts.push(a) });
+    await new Promise((r) => setTimeout(r, 5));
+    s.stop();
+    expect(await s.done).toBe("stopped");
+    answer({ ktStatus: "verified", entry: entry(3) });
+    expect(alerts).toHaveLength(1);
+    for (const bad of [0, -1, Number.NaN, Infinity]) await rejectsWith(waitForKtCoverage({ chainGen: 1, seq: 1 }, hang, { timeoutMs: bad }), "E2eeInvalidInput");
   });
 });
