@@ -29,7 +29,7 @@ import { append, makeOrg, makeUser, memberKey, orgEvent, pub, signer } from "./c
 
 const SCRYPT = { N: 2 ** 16, r: 8, p: 1 }; // the floor (64 MiB)
 const doc = { shard: "org:acme", table: "messages", docId: "msg_01" };
-const ref = (epoch: number, scope = "org:acme", orgId = "acme") => ({ orgId, scope, epoch });
+const ref = (epoch: number, scope = "org:acme", orgId = "acme", chainGen = 1) => ({ orgId, chainGen, scope, epoch });
 
 function code(e: unknown) {
   return (e as { code?: string }).code;
@@ -71,7 +71,7 @@ describe("keyboxes", () => {
     expect(boxes.map((b) => b.recipientKey).sort()).toEqual(["user:ana", "user:bob"]);
     const mine = boxes.find((b) => b.recipientKey === "user:bob")!;
     const expect1 = v.state.scopes.get("org:acme")!.epochs.get(1)!;
-    const ctx = { orgId: "acme", scope: "org:acme", epoch: 1, kem, recipient: mine.recipient };
+    const ctx = { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1, kem, recipient: mine.recipient };
     const got = await openKeybox(ctx, mine.wrapped, { kem: bob.userKey.kem, secretKey: bob.userKey.secretKey }, expect1);
     expect(got).toEqual(secret);
     // The server seals its own secret to bob's (public) User Key: the HPKE opens, the public key check does not.
@@ -83,7 +83,7 @@ describe("keyboxes", () => {
     for (const bad of [() => openKeybox({ ...ctx, epoch: 2 }, mine.wrapped, { kem: bob.userKey.kem, secretKey: bob.userKey.secretKey }, expect1), () => openKeybox(ctx, flip(mine.wrapped), { kem: bob.userKey.kem, secretKey: bob.userKey.secretKey }, expect1)]) {
       expect((await rejects(bad())) as object).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "keybox" } });
     }
-    // An unwrap key of another KEM than the one the chain signed: not this keybox's key.
+    // An unwrap key of another KEM than the recipient's: not this keybox's key.
     expect((await rejects(openKeybox(ctx, mine.wrapped, { kem: "x-wing", secretKey: bob.userKey.secretKey }, expect1))) as object).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "keybox" } });
     // A symmetric keybox (another scope's key) tampered: stage keybox too, not the AEAD's.
     const scopeKey = deriveScopeKeys(secret, kem, ref(1)).scopeKey;
@@ -136,7 +136,7 @@ describe("keyboxes", () => {
     v = verifyOrgSigchain(org.chain, { orgId: "acme", pin: v.pin });
     const reissued = await reissueAccess(v, { userId: "bob", recovery: { kem: "x25519", secretKey: recovery.secretKey }, boxes: [{ scope: "org:acme", epoch: 1, wrapped: rbox.wrapped }] });
     expect(reissued).toHaveLength(1);
-    const back = await openKeybox({ orgId: "acme", scope: "org:acme", epoch: 1, kem, recipient: reissued[0]!.recipient }, reissued[0]!.wrapped, { kem: "x25519", secretKey: bobNew.secretKey }, v.state.scopes.get("org:acme")!.epochs.get(1)!);
+    const back = await openKeybox({ orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1, kem, recipient: reissued[0]!.recipient }, reissued[0]!.wrapped, { kem: "x25519", secretKey: bobNew.secretKey }, v.state.scopes.get("org:acme")!.epochs.get(1)!);
     expect(back).toEqual(secret);
     // Another key than the signed recovery key: refused.
     await expect(reissueAccess(v, { userId: "bob", recovery: { kem: "x25519", secretKey: generateHpkeKeyPair(HPKE_CLASSIC).secretKey }, boxes: [] })).rejects.toMatchObject({ code: "E2eeInvalidInput" });
@@ -148,9 +148,9 @@ describe("keyboxes", () => {
     k.addScope(ref(1), secret, "x25519");
     k.addUserKey(1, "x25519", randomBytes(32));
     k.addSigner("master", "classic", randomBytes(32));
-    const held = (k as unknown as { scopes: Map<string, Map<number, { secret: Uint8Array; scopeKey: Uint8Array }>> }).scopes.get("org:acme")!.get(1)!;
+    const held = (k as unknown as { scopes: Map<string, Map<number, { secret: Uint8Array; scopeKey: Uint8Array }>> }).scopes.get(JSON.stringify(["acme", 1, "org:acme"]))!.get(1)!;
     expect(k.size).toBe(3);
-    expect(k.scopeKey("org:acme", 1)).toEqual(deriveScopeKeys(secret, "x25519", ref(1)).scopeKey);
+    expect(k.scopeKey(ref(1))).toEqual(deriveScopeKeys(secret, "x25519", ref(1)).scopeKey);
     let listener: (() => void) | undefined;
     const client = { onIdentityChange: (cb: () => void) => ((listener = cb), () => {}) };
     let cleared = 0;
@@ -161,7 +161,7 @@ describe("keyboxes", () => {
     expect(cleared).toBe(1);
     expect(held.secret.every((b) => b === 0)).toBe(true);
     expect(held.scopeKey.every((b) => b === 0)).toBe(true);
-    expect(k.sealKey("org:acme")).toBeUndefined();
+    expect(k.sealKey({ state: verifyOrgSigchain(world().org.chain, { orgId: "acme" }).state }, "org:acme")).toBeUndefined();
   });
 });
 
@@ -189,7 +189,7 @@ describe("grants", () => {
     expect(targetKey).toBe("user:bob");
     const key = bobOpenKey(bob);
     const fetch = async () => ({ doc, envelope: envelope as unknown, grant });
-    const opened = await openSharedItem({ fetch, grantor: anaV, key, now: 2000, verifiedOrg });
+    const opened = await openSharedItem({ item: doc, fetch, grantor: anaV, key, now: 2000, verifiedOrg });
     expect(opened).toMatchObject({ source: "dek", fields: { body: "secret plan" }, gid, grantor: "ana" });
     expect("wkm" in opened).toBe(false);
 
@@ -208,7 +208,7 @@ describe("grants", () => {
     expect(reason(await rejects(openGrant({ grant: short.grant, item: doc, grantor: anaV, key, now: 2000, verifiedOrg })))).toBe("expired");
     // A DEK that is not the item's (an honest-looking grant of another DEK): the envelope's kc refuses it.
     const otherDek = await createGrant({ org: "acme", item: doc, kc: envelope.kc, dek: evilDek, to: bobKey(bob), grantor: { userId: "ana", signer: signer(ana.master) }, now: 1000, verifiedOrg });
-    expect(code(await rejects(openSharedItem({ fetch: async () => ({ doc, envelope, grant: otherDek.grant }), grantor: anaV, key, now: 2000, verifiedOrg })))).toBe("E2eeDecryptFailed");
+    expect(code(await rejects(openSharedItem({ item: doc, fetch: async () => ({ doc, envelope, grant: otherDek.grant }), grantor: anaV, key, now: 2000, verifiedOrg })))).toBe("E2eeDecryptFailed");
   });
 
   it("grants from a revoked device or to a revoked target are refused", async () => {
@@ -250,11 +250,11 @@ describe("grants", () => {
     const other = deriveScopeKeys(globexSecret, "x-wing", ref(1, "org:globex", "globex"));
     orgEvent(globex, carl, { type: "rotate_org_epoch", epoch: 1, publicKey: { kem: "x-wing", publicKey: other.publicKey } });
     const targetOrg = verifyOrgSigchain(globex.chain, { orgId: "globex" });
-    const o = await createGrant({ org: "acme", item: doc, kc: envelope.kc, dek, to: { kind: "org", orgId: "globex", epoch: 1, publicKey: { kem: "x-wing", publicKey: other.publicKey }, targetOrg }, grantor: { userId: "ana", signer: signer(ana.master) }, now: 1, verifiedOrg });
+    const o = await createGrant({ org: "acme", item: doc, kc: envelope.kc, dek, to: { kind: "org", orgId: "globex", epoch: 1, publicKey: { kem: "x-wing", publicKey: other.publicKey }, targetOrg, acceptFirstContact: true }, grantor: { userId: "ana", signer: signer(ana.master) }, now: 1, verifiedOrg });
     expect(parseGrant(o.grant).wrap.length).toBe(1120 + 48);
     expect((await openGrant({ grant: o.grant, item: doc, grantor: anaV, key: { kind: "org", orgId: "globex", epoch: 1, kem: "x-wing", secretKey: other.secretKey }, now: 2, verifiedOrg })).dek).toEqual(dek);
     // A key the server supplies for globex is not globex's signed one.
-    await expect(createGrant({ org: "acme", item: doc, kc: envelope.kc, dek, to: { kind: "org", orgId: "globex", epoch: 1, publicKey: { kem: "x-wing", publicKey: deriveScopeKeys(newScopeSecret(), "x-wing", ref(1)).publicKey }, targetOrg }, grantor: { userId: "ana", signer: signer(ana.master) }, now: 1, verifiedOrg })).rejects.toMatchObject({ data: { reason: "target" } });
+    await expect(createGrant({ org: "acme", item: doc, kc: envelope.kc, dek, to: { kind: "org", orgId: "globex", epoch: 1, publicKey: { kem: "x-wing", publicKey: deriveScopeKeys(newScopeSecret(), "x-wing", ref(1)).publicKey }, targetOrg, acceptFirstContact: true }, grantor: { userId: "ana", signer: signer(ana.master) }, now: 1, verifiedOrg })).rejects.toMatchObject({ data: { reason: "target" } });
   });
 
   it("pq-hybrid: X-Wing keyboxes and grants, hybrid signatures", async () => {
@@ -279,24 +279,24 @@ describe("grants", () => {
     const nextDek = await unwrapDek(envelopeContext(doc, next), next, { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey });
     const fresh = await createGrant({ gid: old.gid, org: "acme", item: doc, kc: next.kc, dek: nextDek, to: bobKey(bob), grantor: { userId: "ana", signer: signer(ana.master) }, now: 1, verifiedOrg });
     let calls = 0;
-    const r = await openSharedItem({ fetch: async () => (++calls === 1 ? { doc, envelope: next, grant: old.grant } : { doc, envelope: next, grant: fresh.grant }), grantor: anaV, key, now: 2, backoffMs: () => 1, verifiedOrg });
+    const r = await openSharedItem({ item: doc, fetch: async () => (++calls === 1 ? { doc, envelope: next, grant: old.grant } : { doc, envelope: next, grant: fresh.grant }), grantor: anaV, key, now: 2, backoffMs: () => 1, verifiedOrg });
     expect(calls).toBe(2);
     expect(r.fields.body).toBe("v2");
     // Never converges: E2eeKeyMissing after 3 attempts.
     calls = 0;
-    const e = await rejects(openSharedItem({ fetch: async () => (calls++, { doc, envelope: next, grant: old.grant }), grantor: anaV, key, now: 2, backoffMs: () => 1, verifiedOrg }));
+    const e = await rejects(openSharedItem({ item: doc, fetch: async () => (calls++, { doc, envelope: next, grant: old.grant }), grantor: anaV, key, now: 2, backoffMs: () => 1, verifiedOrg }));
     expect(calls).toBe(3);
     expect(code(e)).toBe("E2eeKeyMissing");
     // A malformed grant or envelope in the first snapshot is fetched again too (not thrown at once)...
     calls = 0;
-    const healed = await openSharedItem({ fetch: async () => (++calls === 1 ? { doc, envelope: next, grant: { body: new Uint8Array(3), sig: new Uint8Array(64) } } : calls === 2 ? { doc, envelope: { v: 9 }, grant: fresh.grant } : { doc, envelope: next, grant: fresh.grant }), grantor: anaV, key, now: 2, backoffMs: () => 1, verifiedOrg });
+    const healed = await openSharedItem({ item: doc, fetch: async () => (++calls === 1 ? { doc, envelope: next, grant: { body: new Uint8Array(3), sig: new Uint8Array(64) } } : calls === 2 ? { doc, envelope: { v: 9 }, grant: fresh.grant } : { doc, envelope: next, grant: fresh.grant }), grantor: anaV, key, now: 2, backoffMs: () => 1, verifiedOrg });
     expect(calls).toBe(3);
     expect(healed.fields.body).toBe("v2");
     // ...and one that stays malformed ends in its own format error.
-    expect(reason(await rejects(openSharedItem({ fetch: async () => ({ doc, envelope: next, grant: { body: new Uint8Array(3), sig: new Uint8Array(64) } }), grantor: anaV, key, now: 2, backoffMs: () => 1, verifiedOrg })))).toBe("format");
+    expect(reason(await rejects(openSharedItem({ item: doc, fetch: async () => ({ doc, envelope: next, grant: { body: new Uint8Array(3), sig: new Uint8Array(64) } }), grantor: anaV, key, now: 2, backoffMs: () => 1, verifiedOrg })))).toBe("format");
     // The retry count is 1..3.
     for (const attempts of [0, 4, 1.5, Number.POSITIVE_INFINITY]) {
-      expect((await rejects(openSharedItem({ fetch: async () => ({ doc, envelope: next, grant: fresh.grant }), grantor: anaV, key, now: 2, attempts, verifiedOrg }))) as object).toMatchObject({ code: "E2eeInvalidInput", data: { what: "attempts" } });
+      expect((await rejects(openSharedItem({ item: doc, fetch: async () => ({ doc, envelope: next, grant: fresh.grant }), grantor: anaV, key, now: 2, attempts, verifiedOrg }))) as object).toMatchObject({ code: "E2eeInvalidInput", data: { what: "attempts" } });
     }
   });
 });
@@ -316,11 +316,11 @@ describe("PR 3 security review: grants", () => {
     const eveTarget = { kind: "user" as const, userId: "eve", keyVersion: 1, userKey: { kem: eve.userKey.kem, publicKey: eve.userKey.publicKey } };
     await expect(createGrant({ ...base, to: eveTarget })).rejects.toMatchObject({ data: { reason: "target" } });
     // ...unless she is explicitly an external target whose key is the one of her own verified chain.
-    const eveChain = verifyUserSigchain(eve.chain, { verificationMode: "tofu-alert", userId: "eve" }).state;
-    expect((await createGrant({ ...base, to: { ...eveTarget, external: eveChain } })).targetKey).toBe("user:eve");
-    await expect(createGrant({ ...base, to: { ...eveTarget, userKey: { kem: "x25519", publicKey: serverKey.publicKey }, external: eveChain } })).rejects.toMatchObject({ data: { reason: "target" } });
-    const bobChain = verifyUserSigchain(bob.chain, { verificationMode: "tofu-alert", userId: "bob" }).state;
-    await expect(createGrant({ ...base, to: { ...eveTarget, external: bobChain } })).rejects.toMatchObject({ data: { reason: "target" } });
+    const eveChain = verifyUserSigchain(eve.chain, { verificationMode: "tofu-alert", userId: "eve" });
+    expect((await createGrant({ ...base, to: { ...eveTarget, external: eveChain, acceptFirstContact: true } })).targetKey).toBe("user:eve");
+    await expect(createGrant({ ...base, to: { ...eveTarget, userKey: { kem: "x25519", publicKey: serverKey.publicKey }, external: eveChain, acceptFirstContact: true } })).rejects.toMatchObject({ data: { reason: "target" } });
+    const bobChain = verifyUserSigchain(bob.chain, { verificationMode: "tofu-alert", userId: "bob" });
+    await expect(createGrant({ ...base, to: { ...eveTarget, external: bobChain, acceptFirstContact: true } })).rejects.toMatchObject({ data: { reason: "target" } });
   });
 
   it("B3: a grantor the org does not vouch for is refused (a user chain the server forged on first contact, a non-member)", async () => {
@@ -333,13 +333,13 @@ describe("PR 3 security review: grants", () => {
     const evil = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey }, fields: { subject: "hi", body: "send the wire to account 666" } });
     const evilDek = await unwrapDek(envelopeContext(doc, evil), evil, { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey });
     const forged = await createGrant({ org: "acme", item: doc, kc: evil.kc, dek: evilDek, to: bobKey(bob), grantor: { userId: "ana", signer: signer(fakeAna.master) }, now: 1, verifiedOrg });
-    expect(reason(await rejects(openSharedItem({ fetch: async () => ({ doc, envelope: evil, grant: forged.grant }), grantor: fakeChain, key, now: 2, verifiedOrg })))).toBe("signer");
+    expect(reason(await rejects(openSharedItem({ item: doc, fetch: async () => ({ doc, envelope: evil, grant: forged.grant }), grantor: fakeChain, key, now: 2, verifiedOrg })))).toBe("signer");
     // eve, no member of acme, with her real chain.
     const eve = makeUser("eve");
-    const eveChain = verifyUserSigchain(eve.chain, { verificationMode: "tofu-alert", userId: "eve" }).state;
+    const eveChain = verifyUserSigchain(eve.chain, { verificationMode: "tofu-alert", userId: "eve" });
     const fakeView = { ...verifiedOrg, state: { ...verifiedOrg.state, members: new Map([...verifiedOrg.state.members, ["eve", { ...verifiedOrg.state.members.get("bob")!, userId: "eve" }]]) } };
     const byEve = await createGrant({ org: "acme", item: doc, kc: envelope.kc, dek, to: bobKey(bob), grantor: { userId: "eve", signer: signer(eve.master) }, now: 1, verifiedOrg: fakeView });
-    expect(reason(await rejects(openGrant({ grant: byEve.grant, item: doc, grantor: eveChain, key, now: 2, verifiedOrg })))).toBe("signer");
+    expect(reason(await rejects(openGrant({ grant: byEve.grant, item: doc, grantor: eveChain.state, key, now: 2, verifiedOrg })))).toBe("signer");
     // ana's real chain still opens her real grant.
     const real = await createGrant({ org: "acme", item: doc, kc: envelope.kc, dek, to: bobKey(bob), grantor: { userId: "ana", signer: signer(ana.device) }, now: 1, verifiedOrg });
     const anaChain = verifyUserSigchain(ana.chain, { verificationMode: "tofu-alert", userId: "ana" }).state;

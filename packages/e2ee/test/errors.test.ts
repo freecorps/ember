@@ -47,8 +47,10 @@ const X25519 = generateHpkeKeyPair(HPKE_CLASSIC);
 const XWING = generateHpkeKeyPair(HPKE_PQ_HYBRID);
 const SIGNER = generateSigningKeyPair("pq-hybrid");
 const RECOVERY_KEY = randomBytes(32);
+/** A wrong `#k=` fragment key exactly as `openLink` takes it (32 bytes): the input itself must not surface. */
+const WRONG_FRAGMENT_KEY = randomBytes(32);
 
-const secretBytes = [DEK, SCOPE_KEY, WRONG_SCOPE_KEY, X25519.secretKey, XWING.secretKey, SIGNER.secretKey, RECOVERY_KEY];
+const secretBytes = [DEK, SCOPE_KEY, WRONG_SCOPE_KEY, X25519.secretKey, XWING.secretKey, SIGNER.secretKey, RECOVERY_KEY, WRONG_FRAGMENT_KEY];
 const secretStrings = [PLAINTEXT, PASSPHRASE, LINK_TOKEN, "merger closes", "battery staple", "Zx81kQpL0vYw4mN7sR2tU9bC3dE6fG1h"];
 const enc = new TextEncoder();
 /** Every form a secret could take in a log line. Byte secrets: hex and base64 of their first 12 bytes too. */
@@ -229,7 +231,7 @@ describe("errors never carry secrets", () => {
     const org = { state: { orgId: "acme", members: new Map([["ana", {}]]), admins: new Map(), removed: new Set() }, effectivePolicy: { suite: "pq-hybrid" } } as never;
     const l = await createLinkGrant({ org: "acme", item: doc, kc: envelope.kc, dek, grantor: { userId: "ana", signer: signer(SIGNER) }, now: 1, verifiedOrg: org });
     expect((await openLink({ grant: l.grant, doc, envelope, fragmentKey: l.fragmentKey, now: 2 })).fields.body).toBe(PLAINTEXT);
-    await check("E2eeDecryptFailed", () => openLink({ grant: l.grant, doc, envelope, fragmentKey: enc.encode(LINK_TOKEN).subarray(0, 32), password: PASSPHRASE, now: 2 }));
+    await check("E2eeDecryptFailed", () => openLink({ grant: l.grant, doc, envelope, fragmentKey: WRONG_FRAGMENT_KEY, password: PASSPHRASE, now: 2 }));
   });
 
   it("every error code was provoked", () => {

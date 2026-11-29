@@ -122,7 +122,7 @@ async function bootstrap(w: World) {
   append(w.org.chain, "org", "acme", memberKey(w.ana), [signer(w.ana.master)]);
   append(w.org.chain, "org", "acme", memberKey(w.bob), [signer(w.ana.master)]);
   const secret = newScopeSecret();
-  append(w.org.chain, "org", "acme", { type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(secret, "x25519", { orgId: "acme", scope: "org:acme", epoch: 1 }) }, [signer(w.ana.master)]);
+  append(w.org.chain, "org", "acme", { type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(secret, "x25519", { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 }) }, [signer(w.ana.master)]);
   for (const l of w.org.chain) await as(w, "ana").mutation(w.api.chain.appendOrg, { link: l }, ORG);
   const verified = verifyOrgSigchain(w.org.chain, { orgId: "acme" });
   const boxes = await sealForMembers(verified, { scope: "org:acme", epoch: 1, secret });
@@ -176,7 +176,7 @@ describe("e2eeComponent: keyboxes, grants and links", () => {
     const served = (await as(w, "bob").query(w.api.chain.orgLinks, {}, ORG)) as { links: SignedLink[] };
     const bobOrg = verifyOrgSigchain(served.links, { orgId: "acme" });
     const [box] = ((await as(w, "bob").query(w.api.keys.mine, {}, ORG)) as { boxes: { scope: string; epoch: number; recipient: string; wrapped: Uint8Array }[] }).boxes;
-    const got = await openKeybox({ orgId: "acme", scope: box!.scope, epoch: box!.epoch, kem: "x25519", recipient: { kind: "user", userId: "bob", keyVersion: 1 } }, box!.wrapped, { kem: "x25519", secretKey: w.bob.userKey.secretKey }, bobOrg.state.scopes.get("org:acme")!.epochs.get(1)!);
+    const got = await openKeybox({ orgId: "acme", chainGen: 1, scope: box!.scope, epoch: box!.epoch, kem: "x25519", recipient: { kind: "user", userId: "bob", keyVersion: 1, kem: "x25519" } }, box!.wrapped, { kem: "x25519", secretKey: w.bob.userKey.secretKey }, bobOrg.state.scopes.get("org:acme")!.epochs.get(1)!);
     expect(got).toEqual(secret);
     // bob cannot read ana's keyboxes, nor the recovery ones.
     expect(await code(as(w, "bob").query(w.api.keys.mine, { recipients: ["user:ana"] }, ORG))).toBe('E2eeForbidden:{"reason":"recipient"}');
@@ -185,7 +185,7 @@ describe("e2eeComponent: keyboxes, grants and links", () => {
     expect(await code(as(w, "ana").mutation(w.api.keys.publish, { boxes: [{ scope: "org:acme", epoch: 9, recipient: "user:bob", wrapped: new Uint8Array(80) }] }, ORG))).toBe('E2eeBadRequest:{"what":"epoch"}');
 
     // Cost: an encrypted insert writes exactly what the same plaintext insert writes (the DEK is in `_e2ee.wk`).
-    const keys = deriveScopeKeys(secret, "x25519", { orgId: "acme", scope: "org:acme", epoch: 1 });
+    const keys = deriveScopeKeys(secret, "x25519", { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 });
     const id = makeIdMicros("messages", Date.now() * 1000, Math.random);
     const doc = { shard: "org:acme", table: "messages", docId: id };
     const envelope = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey }, fields: { subject: "q3", body: "the merger" } });
@@ -218,7 +218,7 @@ describe("e2eeComponent: keyboxes, grants and links", () => {
       const r = (await as(w, "bob").query(w.api.share.item, { docId: id, target: "user:bob" }, ORG)) as { envelope: unknown; grants: { body: Uint8Array; sig: Uint8Array }[] };
       return { doc, envelope: r.envelope, grant: r.grants[0]! as SignedGrant };
     };
-    const opened = await openSharedItem({ fetch, grantor: anaChain, key: { kind: "user", userId: "bob", keyVersion: 1, kem: "x25519", secretKey: w.bob.userKey.secretKey }, now: Date.now(), verifiedOrg: bobOrg });
+    const opened = await openSharedItem({ item: doc, fetch, grantor: anaChain, key: { kind: "user", userId: "bob", keyVersion: 1, kem: "x25519", secretKey: w.bob.userKey.secretKey }, now: Date.now(), verifiedOrg: bobOrg });
     expect(opened.fields).toEqual({ subject: "q3", body: "the merger" });
     expect(((await as(w, "bob").query(w.api.share.forMe, {}, ORG)) as unknown[]).length).toBe(1);
 
@@ -237,7 +237,7 @@ describe("e2eeComponent: keyboxes, grants and links", () => {
   it("share is a CAS on the item's kc: a grant for a stale envelope is refused", async () => {
     const w = await world();
     const { secret, verified } = await bootstrap(w);
-    const keys = deriveScopeKeys(secret, "x25519", { orgId: "acme", scope: "org:acme", epoch: 1 });
+    const keys = deriveScopeKeys(secret, "x25519", { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 });
     const id = makeIdMicros("messages", Date.now() * 1000, Math.random);
     const doc = { shard: "org:acme", table: "messages", docId: id };
     const v1 = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey }, fields: { subject: "a", body: "v1" } });
@@ -258,7 +258,7 @@ describe("e2eeComponent: keyboxes, grants and links", () => {
   it("links: anonymous fetch with maxAccesses and expiry; the key never reaches the server", async () => {
     const w = await world();
     const { secret, verified } = await bootstrap(w);
-    const keys = deriveScopeKeys(secret, "x25519", { orgId: "acme", scope: "org:acme", epoch: 1 });
+    const keys = deriveScopeKeys(secret, "x25519", { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 });
     const id = makeIdMicros("messages", Date.now() * 1000, Math.random);
     const doc = { shard: "org:acme", table: "messages", docId: id };
     const envelope = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey }, fields: { subject: "s", body: "for the auditor" } });
@@ -292,17 +292,21 @@ describe("e2eeComponent: Better Auth revocation hooks", () => {
     // The admin signs the revocation and rotates.
     append(w.org.chain, "org", "acme", { type: "remove_member", userId: "bob" }, [signer(w.ana.master)]);
     const next = newScopeSecret();
-    append(w.org.chain, "org", "acme", { type: "rotate_org_epoch", epoch: 2, publicKey: scopePublicKey(next, "x25519", { orgId: "acme", scope: "org:acme", epoch: 2 }) }, [signer(w.ana.master)]);
+    append(w.org.chain, "org", "acme", { type: "rotate_org_epoch", epoch: 2, publicKey: scopePublicKey(next, "x25519", { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 2 }) }, [signer(w.ana.master)]);
     for (const l of w.org.chain.slice(-2)) await as(w, "ana").mutation(w.api.chain.appendOrg, { link: l }, ORG);
     expect(await as(w, "ana").query(w.api.chain.pending, {}, ORG)).toEqual([]);
     const v = verifyOrgSigchain(((await as(w, "ana").query(w.api.chain.orgLinks, {}, ORG)) as { links: SignedLink[] }).links, { orgId: "acme" });
     const boxes = await sealForMembers(v, { scope: "org:acme", epoch: 2, secret: next });
     expect(boxes.map((b) => b.recipientKey)).toEqual(["user:ana"]);
     await as(w, "ana").mutation(w.api.keys.publish, { boxes }, ORG);
-    // An admin demoted in Better Auth is listed for a remove_admin.
+    // An admin of the chain demoted in Better Auth is listed for a remove_admin, which resolves it.
+    const carl = makeUser("carl");
     await w.t.seedReplica("auth:member", [{ id: "m3", userId: "carl", organizationId: "acme", role: "admin" }], ORG);
+    await as(w, "ana").mutation(w.api.chain.appendOrg, { link: append(w.org.chain, "org", "acme", { type: "add_admin", userId: "carl", masterKey: pub(carl.master) }, [signer(w.ana.master)]) }, ORG);
     await w.t.seedReplica("auth:member", [{ id: "m3", userId: "carl", organizationId: "acme", role: "member" }], ORG);
     expect(await as(w, "ana").query(w.api.chain.pending, {}, ORG)).toEqual([expect.objectContaining({ userId: "carl", reason: "demoted" })]);
+    await as(w, "ana").mutation(w.api.chain.appendOrg, { link: append(w.org.chain, "org", "acme", { type: "remove_admin", userId: "carl" }, [signer(w.ana.master)]) }, ORG);
+    expect(await as(w, "ana").query(w.api.chain.pending, {}, ORG)).toEqual([]);
   });
 });
 
@@ -361,8 +365,10 @@ describe("e2eeComponent: PR 3 security review", () => {
     expect(await code(as(on, "ana").mutation(on.api.chain.appendUser, { link: reset(on.ana) }, GLOBAL))).toBe('E2eeForbidden:{"reason":"reauth"}');
     recentAuth = true;
     // A reset must replace the current head exactly; then it lands.
-    const stale = append([], "user", "ana", { type: "recovery_reset", masterKey: pub(generateSigningKeyPair("classic")), userKey: { kem: "x25519", publicKey: generateHpkeKeyPair(HPKE_CLASSIC).publicKey }, replaces: linkRef(on.ana.chain[0]!, "user") }, [signer(generateSigningKeyPair("classic"))], { chainGen: 2, seq: 1, prevHash: null });
-    expect(await code(as(on, "ana").mutation(on.api.chain.appendUser, { link: stale }, GLOBAL))).toMatch(/^E2eeConflict|^E2eeBadRequest/);
+    // The stale reset is valid in every other way (self-signed by the key it declares): only its head is wrong.
+    const staleKey = generateSigningKeyPair("classic");
+    const stale = append([], "user", "ana", { type: "recovery_reset", masterKey: pub(staleKey), userKey: { kem: "x25519", publicKey: generateHpkeKeyPair(HPKE_CLASSIC).publicKey }, replaces: linkRef(on.ana.chain[0]!, "user") }, [signer(staleKey)], { chainGen: 2, seq: 1, prevHash: null });
+    expect(await code(as(on, "ana").mutation(on.api.chain.appendUser, { link: stale }, GLOBAL))).toBe('E2eeConflict:{"what":"head"}');
     expect(await as(on, "ana").mutation(on.api.chain.appendUser, { link: reset(on.ana) }, GLOBAL)).toMatchObject({ chainGen: 2, seq: 1 });
     recentAuth = false;
   });
@@ -387,7 +393,7 @@ describe("e2eeComponent: PR 3 security review", () => {
   it("N3 / CodeRabbit: a grant for another shard is refused; a scope restarted by a reset resolves to its new epochs; the inter-org read path", async () => {
     const w = await world();
     const { secret, verified } = await bootstrap(w);
-    const keys = deriveScopeKeys(secret, "x25519", { orgId: "acme", scope: "org:acme", epoch: 1 });
+    const keys = deriveScopeKeys(secret, "x25519", { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 });
     const id = makeIdMicros("messages", Date.now() * 1000, Math.random);
     const doc = { shard: "org:acme", table: "messages", docId: id };
     const envelope = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey }, fields: { subject: "s", body: "b" } });
@@ -398,15 +404,15 @@ describe("e2eeComponent: PR 3 security review", () => {
     expect(await code(as(w, "ana").mutation(w.api.share.create, { docId: id, grant: elsewhere.grant }, ORG))).toBe('E2eeBadRequest:{"what":"item"}');
     // An external user (no member of acme) reads only what was shared with them.
     const carl = makeUser("carl");
-    const carlChain = verifyUserSigchain(carl.chain, { verificationMode: "tofu-alert", userId: "carl" }).state;
-    const toCarl = { kind: "user" as const, userId: "carl", keyVersion: 1, userKey: { kem: "x25519" as const, publicKey: carl.userKey.publicKey }, external: carlChain };
+    const carlChain = verifyUserSigchain(carl.chain, { verificationMode: "tofu-alert", userId: "carl" });
+    const toCarl = { kind: "user" as const, userId: "carl", keyVersion: 1, userKey: { kem: "x25519" as const, publicKey: carl.userKey.publicKey }, external: carlChain, acceptFirstContact: true };
     const gc = await createGrant({ org: "acme", item: doc, kc: envelope.kc, dek, to: toCarl, grantor: { userId: "ana", signer: signer(w.ana.master) }, now: Date.now(), verifiedOrg: verified });
     await as(w, "ana").mutation(w.api.share.create, { docId: id, grant: gc.grant }, ORG);
     expect(await code(as(w, "carl").query(w.api.share.item, { docId: id }, ORG))).toBe('E2eeForbidden:{"reason":"member"}');
     const mine = (await as(w, "carl").query(w.api.share.withMe, { docId: id }, ORG)) as { envelope: unknown; grants: SignedGrant[] };
     expect(mine.grants.map((g) => (g as unknown as { gid: string }).gid)).toEqual([gc.gid]);
     const anaChain = verifyUserSigchain(w.ana.chain, { verificationMode: "tofu-alert", userId: "ana" }).state;
-    const opened = await openSharedItem({ fetch: async () => ({ doc, envelope: mine.envelope, grant: mine.grants[0]! }), grantor: anaChain, key: { kind: "user", userId: "carl", keyVersion: 1, kem: "x25519", secretKey: carl.userKey.secretKey }, now: Date.now(), verifiedOrg: verified });
+    const opened = await openSharedItem({ item: doc, fetch: async () => ({ doc, envelope: mine.envelope, grant: mine.grants[0]! }), grantor: anaChain, key: { kind: "user", userId: "carl", keyVersion: 1, kem: "x25519", secretKey: carl.userKey.secretKey }, now: Date.now(), verifiedOrg: verified });
     expect(opened.fields.body).toBe("b");
     // An org reset restarts org:acme at epoch 1: the server's lookup answers the new generation's key, not epoch 2 of the old one.
     const e2 = append(w.org.chain, "org", "acme", { type: "rotate_org_epoch", epoch: 2, publicKey: { kem: "x25519", publicKey: generateHpkeKeyPair(HPKE_CLASSIC).publicKey } }, [signer(w.ana.master)]);
@@ -427,6 +433,13 @@ describe("e2eeComponent: PR 3 security review", () => {
     const w = await world("replicated", { adminRoles: ["owner", "maintainer"] });
     await bootstrap(w);
     await w.t.seedReplica("auth:member", [{ id: "m4", userId: "dora", organizationId: "acme", role: "maintainer" }], ORG);
+    await w.t.seedReplica("auth:member", [{ id: "m4", userId: "dora", organizationId: "acme", role: "member" }], ORG);
+    // dora was never an admin of the chain: no `remove_admin` could resolve it, so nothing is queued.
+    expect(await as(w, "ana").query(w.api.chain.pending, {}, ORG)).toEqual([]);
+    // As a chain admin, her demotion (by the install's roles: `maintainer` → `member`) is queued.
+    const dora = makeUser("dora");
+    await w.t.seedReplica("auth:member", [{ id: "m4", userId: "dora", organizationId: "acme", role: "maintainer" }], ORG);
+    await as(w, "ana").mutation(w.api.chain.appendOrg, { link: append(w.org.chain, "org", "acme", { type: "add_admin", userId: "dora", masterKey: pub(dora.master) }, [signer(w.ana.master)]) }, ORG);
     await w.t.seedReplica("auth:member", [{ id: "m4", userId: "dora", organizationId: "acme", role: "member" }], ORG);
     expect(await as(w, "ana").query(w.api.chain.pending, {}, ORG)).toEqual([expect.objectContaining({ userId: "dora", reason: "demoted" })]);
     // bob's member row moves to another organization (an update, not a delete): removed from acme.

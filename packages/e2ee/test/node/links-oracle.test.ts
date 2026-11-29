@@ -42,7 +42,7 @@ async function setup() {
   const org = makeOrg("acme", ana);
   orgEvent(org, ana, memberKey(ana));
   const secret = newScopeSecret();
-  const ref = { orgId: "acme", scope: "org:acme", epoch: 1 };
+  const ref = { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 };
   orgEvent(org, ana, { type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(secret, "x25519", ref) });
   const keys = deriveScopeKeys(secret, "x25519", ref);
   const envelope = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey }, fields: { subject: "hi", body: "secret plan" } });
