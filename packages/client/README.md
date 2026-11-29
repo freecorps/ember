@@ -45,7 +45,7 @@ The optimistic update itself (`store.getAllQueries` / `store.setQuery`) is in
 
 - `EmberClient` options: `url`, `auth`, `defaultShard`, `storage` (a `PendingStorage` or an offline
   `StorageAdapter`), `optimisticUpdates`, `connectivity`, `snapshotCache`, `onError`, `WebSocket` / `fetch` (to
-  inject), `backoff`, `heartbeat`, `idleTimeoutMs`, `multiTab`, `files`, `zframe`.
+  inject), `backoff`, `heartbeat`, `idleTimeoutMs`, `multiTab`, `files`, `zframe`, `plugins`.
 - Methods: `query` (one shot), `subscribe` / `watchQuery` (live), `mutation`, `action`, `setAuth` / `clearAuth`,
   `connectionState` / `onConnectionStateChange`, `discardPending`, `fetchForHydration` / `hydrate` / `dehydrate` (SSR; `WebSocket: null` on the server),
   `files.upload` / `files.url`, `close`.
@@ -85,6 +85,19 @@ first value of a subscription, per shard kind and the colo the shard runs in, an
 project's `/api/_ember/rum` every 60 s, on `pagehide` and on `close()`. Nothing personal is sent (no user, client id,
 args, shard key or URL). A session that is not drawn loads and measures nothing. The Ember Dashboard shows it under
 "Real latency" (country × shard colo, p50/p95). Contract: `docs/design/contracts.md`, RUM.
+
+## Plugins: `plugins`
+
+`plugins: ClientPlugin[]` (types in `@freecorps/ember-client`) sit between the app and the wire: `queryArgs`
+(sync), `mutationArgs` (wire args, possibly a promise, plus the args the optimistic update sees, in memory only),
+`restoredArgs`, `result` (every value the server hands over, after `patch`/`rowdiff`/`vdiff` are applied to the wire
+value; sync or a promise) and `session` (`signOut`, `authExpired`, `identityChanged`, `close`); `attach(host)` gives
+`host.refresh(lock?)`. Mutations keep their call order; the pending queue, the snapshot cache and the offline
+storage keep the wire values (what a plugin keeps in memory is its own: the E2EE plugin's decryption cache, and
+TanStack Query's cache with `@freecorps/ember-react-query`, hold decoded values until a lock). The client takes one
+plugin; compose several with `composePlugins(a, b)` (args in order, results in reverse order; out of the bundle of an
+app that does not call it). Without plugins nothing of this runs. The end-to-end encryption plugin
+(`@freecorps/ember-e2ee/client`) is one.
 
 ## Several tabs: `multiTab`
 

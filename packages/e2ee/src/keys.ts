@@ -401,6 +401,34 @@ export async function reissueAccess(
 
 type ScopeEntry = ScopeKeys & { secret: Bytes };
 
+/** @internal What `E2eeKeyring.exportSecrets` copies out (multiTab, in RAM only). */
+export type KeyringExport = {
+  scopes: { orgId: string; chainGen: number; scope: string; epoch: number; kem: KemName; secret: Bytes }[];
+  userKeys: { keyVersion: number; kem: KemName; secretKey: Bytes }[];
+  signers: { name: string; suite: SignatureSuite; secretKey: Bytes }[];
+};
+
+
+const isName = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 512;
+const isCount = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+/** A chain generation: 1, 2, ... (what `scopeInfo` requires). */
+const isGen = (x: unknown): x is number => isCount(x) && x >= 1;
+const isSecret = (x: unknown, n?: number): boolean => x instanceof Uint8Array && x.length > 0 && x.length <= 8192 && (n === undefined || x.length === n);
+const SUITES: readonly unknown[] = ["classic", "pq-hybrid"];
+
+/** The shape `exportSecrets` produces (another tab's message: checked before anything is imported). */
+function isKeyringExport(x: unknown): x is KeyringExport {
+  if (typeof x !== "object" || x === null) return false;
+  const e = x as Partial<Record<keyof KeyringExport, unknown>>;
+  if (!Array.isArray(e.scopes) || !Array.isArray(e.userKeys) || !Array.isArray(e.signers)) return false;
+  const kem = (k: unknown) => (KEM_NAMES as readonly unknown[]).includes(k);
+  return (
+    e.scopes.every((s: Partial<KeyringExport["scopes"][number]> | null) => !!s && isName(s.orgId) && isGen(s.chainGen) && isName(s.scope) && isCount(s.epoch) && kem(s.kem) && isSecret(s.secret, SCOPE_SECRET_LENGTH)) &&
+    e.userKeys.every((u: Partial<KeyringExport["userKeys"][number]> | null) => !!u && isCount(u.keyVersion) && kem(u.kem) && isSecret(u.secretKey)) &&
+    e.signers.every((g: Partial<KeyringExport["signers"][number]> | null) => !!g && isName(g.name) && SUITES.includes(g.suite) && isSecret(g.secretKey))
+  );
+}
+
 /** The keyring's index of a scope: `(orgId, chainGen, scope)`, canonically encoded (no two refs share a key). */
 const scopeIndex = (r: Pick<ScopeRef, "orgId" | "chainGen" | "scope">): string => JSON.stringify([r.orgId, r.chainGen, r.scope]);
 
@@ -426,7 +454,10 @@ export class E2eeKeyring {
    * the KEM the chain SIGNED for that epoch (`state.scopes.get(scope).epochs.get(epoch).kem`).
    */
   addScope(ref: ScopeRef, secret: Uint8Array, kem: KemName): void {
-    const k = deriveScopeKeys(secret, kem, ref);
+    this.putScope(ref, deriveScopeKeys(secret, kem, ref), secret);
+  }
+
+  private putScope(ref: ScopeRef, k: ScopeKeys, secret: Uint8Array): void {
     const at = scopeIndex(ref);
     let m = this.scopes.get(at);
     if (!m) this.scopes.set(at, (m = new Map()));
@@ -531,6 +562,56 @@ export class E2eeKeyring {
         // A listener's error never stops the zeroization (nor leaks through it).
       }
     }
+  }
+
+  /**
+   * @internal Copies of secrets held, for `@freecorps/ember-e2ee/multitab` only: another tab of the same origin and
+   * identity takes them over a `BroadcastChannel`, sealed to its ephemeral key, in RAM. Never persist this. The
+   * caller zeroizes the copies when done (`E2eeKeyring.zeroizeExport`). `only`: the scope secrets of that org and
+   * generation, nothing else (no User Key, no signing key) unless `all`.
+   */
+  static exportSecrets(k: E2eeKeyring, only?: { orgId: string; chainGen: number; all?: boolean }): KeyringExport {
+    const scopes: KeyringExport["scopes"] = [];
+    for (const [at, m] of k.scopes) {
+      const [orgId, chainGen, scope] = JSON.parse(at) as [string, number, string];
+      if (only && (orgId !== only.orgId || chainGen !== only.chainGen)) continue;
+      for (const [epoch, e] of m) scopes.push({ orgId, chainGen, scope, epoch, kem: e.kem, secret: copy(e.secret) });
+    }
+    const all = !only || only.all === true;
+    return {
+      scopes,
+      userKeys: all ? [...k.userKeys].map(([keyVersion, u]) => ({ keyVersion, kem: u.kem, secretKey: copy(u.secretKey) })) : [],
+      signers: all ? [...k.signers].map(([name, x]) => ({ name, suite: x.suite, secretKey: copy(x.secretKey) })) : [],
+    };
+  }
+
+  /** @internal Zeroizes every secret of an export. */
+  static zeroizeExport(x: KeyringExport): void {
+    // Also on an export that failed `importSecrets`' checks (another tab's message): whatever bytes it holds.
+    const z = (b: unknown) => b instanceof Uint8Array && zeroize(b);
+    for (const s of x.scopes ?? []) z(s?.secret);
+    for (const u of x.userKeys ?? []) z(u?.secretKey);
+    for (const s of x.signers ?? []) z(s?.secretKey);
+  }
+
+  /**
+   * @internal The other half of `exportSecrets` (each secret copied in; the export is left to the caller to zeroize).
+   * The whole export is checked first (`E2eeInvalidInput { what: "tab" }`, nothing imported): field types, KEM and
+   * suite names, secret sizes, and, with `only`, that every scope is of that org and generation.
+   */
+  static importSecrets(k: E2eeKeyring, x: KeyringExport, only?: { orgId: string; chainGen: number }): void {
+    if (!isKeyringExport(x) || (only && x.scopes.some((s) => s.orgId !== only.orgId || s.chainGen !== only.chainGen))) throw invalidInput("tab", "format");
+    // Every scope's keys derived (each ref checked) BEFORE anything is installed: a bad one imports nothing.
+    const derived: ScopeKeys[] = [];
+    try {
+      for (const s of x.scopes) derived.push(deriveScopeKeys(s.secret, s.kem, s));
+    } catch {
+      for (const d of derived) zeroize(d.scopeKey, d.secretKey);
+      throw invalidInput("tab", "format");
+    }
+    x.scopes.forEach((s, i) => k.putScope({ orgId: s.orgId, chainGen: s.chainGen, scope: s.scope, epoch: s.epoch }, derived[i]!, s.secret));
+    for (const u of x.userKeys) k.addUserKey(u.keyVersion, u.kem, u.secretKey);
+    for (const s of x.signers) k.addSigner(s.name, s.suite, s.secretKey);
   }
 
   /**

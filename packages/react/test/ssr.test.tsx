@@ -87,6 +87,25 @@ describe("server rendering", () => {
     client.close();
   });
 
+  for (const mode of ["sync", "async"] as const) {
+    it(`useSuspenseQuery without a socket and a plugin's ${mode} \`result\` renders the decoded value; dehydrate() keeps the wire one (CodeRabbit)`, async () => {
+      const server = fakeServer();
+      const up = (v: unknown) => (v as string[]).map((x) => x.toUpperCase());
+      const client = serverClient(server, { plugins: [{ name: "upper", result: (v) => (mode === "sync" ? up(v) : Promise.resolve().then(() => up(v))) }] });
+      const { prelude } = await prerender(
+        <EmberProvider client={client}>
+          <Suspense fallback={<p>fallback</p>}>
+            <Suspended />
+          </Suspense>
+        </EmberProvider>,
+      );
+      expect(await html(prelude)).toContain("suspended:<!-- -->HI");
+      expect(server.httpRequests.filter((r) => r.path === "/api/query")).toHaveLength(1);
+      expect(client.dehydrate()[0]).toMatchObject({ value: ["hi"] });
+      client.close();
+    });
+  }
+
   it("a failed read goes to the error boundary, not into a loop of fetches", async () => {
     const server = fakeServer();
     const failing = (async () => new Response(JSON.stringify({ ok: false, error: { code: "boom", message: "down" } }), { status: 500 })) as typeof fetch;

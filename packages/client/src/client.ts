@@ -32,6 +32,7 @@ import type { CachedSnapshot, SnapshotCache } from "./snapshot-cache.ts";
 // Type-only: the multi-tab hub and the upload helpers are subpaths (`@freecorps/ember-client/multitab`, `/files`), or a
 // lazy `import()` for the old options, never in the static graph of an app that does not use them.
 import type { MultiTab, MultiTabHost, MultiTabOptions, MultiTabPlugin, TabRole } from "./multitab.ts";
+import type { ClientPlugin, ClientPluginCall, ClientPluginHost, ClientPluginMutation } from "./plugins.ts";
 
 // ------------------------------------------------------------------------------------------------ public types
 
@@ -168,6 +169,14 @@ export interface EmberClientOptions {
    * personal is sent. A session not drawn loads and measures nothing.
    */
   rum?: RumOptions;
+  /**
+   * Plugins between the app and the wire (`ClientPlugin`, plugins.ts): they transform the args of queries and
+   * mutations, every result (snapshots, patches, pages, one-shot answers) and what optimistic updates see, and hear
+   * of sign-out. The E2EE plugin (`@freecorps/ember-e2ee/client`) is one. ONE plugin: several are composed with
+   * `composePlugins(a, b)` (args through them in order, results in reverse order), which stays out of the bundle of
+   * an app that does not call it; more than one here throws. Without plugins nothing of this runs.
+   */
+  plugins?: readonly ClientPlugin[];
   /** Injected for tests. */
   random?: () => number;
 }
@@ -343,6 +352,11 @@ interface Sub {
    */
   awaitingReply?: boolean;
   error: EmberError | null;
+  /**
+   * With plugins: what `result` made of the base value `src` (`v`; the previous one while a promise is pending, null
+   * after `refresh()`), or its error.
+   */
+  dec?: { src: unknown; v: { value: unknown } | null; err?: EmberError | undefined } | undefined;
   snapshot: QuerySnapshot;
   /** `identityGen` when its last listener left: whose value it holds while it has none. */
   leftGen?: number;
@@ -360,6 +374,10 @@ interface Pending {
   held?: boolean;
   /** `conn.authSeq` when the `mut` was last sent. */
   sentAuthSeq: number;
+  /** Plugins: the args its optimistic update runs with (in memory only), and whether `mutationArgs` is still running. */
+  opt?: Record<string, unknown> | undefined;
+  /** While its plugin seals it: releases its place in the order (after the mutations before it), so a dropped one never blocks the rest. */
+  sealing?: false | (() => void);
   resolve(value: unknown): void;
   reject(e: EmberError): void;
 }
@@ -599,7 +617,12 @@ type ReauthOutcome = "sent" | "failed" | "gone";
 /** What optimistic updates build on: the confirmed value, else the offline adapter's local one. */
 const baseOf = (s: Sub | undefined): { value: unknown } | null => (s ? (s.confirmed ?? s.local) : null);
 
-const LOADING: QuerySnapshot = Object.freeze({ status: "loading", value: undefined, error: undefined, optimistic: false });
+const isThen = (x: unknown): x is PromiseLike<unknown> => typeof (x as { then?: unknown } | null)?.then === "function";
+/** A plugin's failure as the client reports it (a plugin's own error objects are kept as they are). */
+const plugErr = (e: unknown): EmberError => (e instanceof Error ? e : new EmberError("plugin_error", String(e))) as EmberError;
+/** A frozen snapshot (not optimistic). */
+const snapOf = (status: QuerySnapshot["status"], value?: unknown, error?: unknown): QuerySnapshot => Object.freeze({ status, value, error, optimistic: false }) as QuerySnapshot;
+const LOADING: QuerySnapshot = snapOf("loading");
 
 const OPEN = 1;
 
@@ -844,6 +867,12 @@ export class EmberClient {
   private rumEarly: Array<{ m: RumMetric; shard: string; colo: string | undefined; ms: number }> | null = [];
   /** RUM: when each pending mutation's `mut` last went out. */
   private readonly rumMutAt = new Map<string, number>();
+  /** `options.plugins[0]` (null without plugins), and the chain that keeps `mutationArgs` in call order. */
+  private readonly px: ClientPlugin | null;
+  /** Wire args (after `queryArgs`) → the app's args: `getAllQueries` hands out the latter (only with a plugin). */
+  private appArgs: WeakMap<object, Record<string, unknown>> | undefined;
+  private host?: ClientPluginHost;
+  private sealing: Promise<unknown> = Promise.resolve();
 
   /** File uploads (PLAN §7): `client.files.upload(data, opts)`. */
   get files(): FilesApi {
@@ -912,6 +941,21 @@ export class EmberClient {
     }
     this.authFetcher = options.auth;
     this.clientIdValue = options.clientId ?? null;
+    const ps = options.plugins;
+    if (ps?.[1]) throw new EmberError("bad_args", "use composePlugins");
+    this.px = ps?.[0] ?? null;
+    this.px?.attach?.((this.host = {
+      refresh: (lock) => {
+        // A lock: the decoded server values (`hydrate` without a WebSocket) go too, and a decode in flight finds its
+        // entry gone (it never puts plaintext back).
+        if (lock) {
+          this.hydrated.clear();
+          for (const p of this.pending) if (p.opt) p.opt = p.update = undefined;
+        }
+        for (const s of this.subs.values()) s.dec = undefined;
+        this.recompute([...this.subs.values()]);
+      },
+    }));
 
     const connectivity = options.connectivity === undefined ? browserConnectivity() : options.connectivity;
     this.online = connectivity?.isOnline?.() ?? true;
@@ -966,9 +1010,14 @@ export class EmberClient {
     const fresh: Pending[] = [];
     for (const record of restored) {
       if (this.pendingByMid.has(record.mid)) continue;
+      // Plugins: the stored args are the wire's; the update runs with what `restoredArgs` makes of them (or not at all).
+      const px = this.px;
+      const opt = px?.restoredArgs ? px.restoredArgs(record.args, { kind: "mutation", fn: record.fn, shard: record.shard }) : record.args;
       const p: Pending = {
         record,
-        update: this.options.optimisticUpdates?.[record.fn],
+        // Without plugins `opt` is `record.args` (what the update runs with anyway).
+        opt,
+        update: opt && this.options.optimisticUpdates?.[record.fn],
         authRetried: false,
         sentAuthSeq: -1,
         resolve: (value) => this.options.onRestoredMutationResult?.(record, { ok: true, value }),
@@ -1023,6 +1072,7 @@ export class EmberClient {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.px?.session?.("close", this.host);
     // RUM: what was measured goes out now.
     this.rum?.stop();
     this.rum = null;
@@ -1130,6 +1180,7 @@ export class EmberClient {
     // Hydrated values belong to the request that rendered them: not to whoever signs in now.
     this.hydrated.clear();
     if (!fetcher) {
+      this.px?.session?.("signOut");
       // Sign-out: nothing of anyone stays cached on the device.
       try {
         this.snapshots?.clear();
@@ -1149,6 +1200,7 @@ export class EmberClient {
     // Local values read for the previous identity leave the screen; read again once the new one is known.
     if (replaced) this.rereadLocal();
     void this.reauthAll(true);
+    if (announce && fetcher) this.px?.session?.("identityChanged");
     if (announce) this.emitIdentityChange();
   }
 
@@ -1338,7 +1390,11 @@ export class EmberClient {
     // outside the client hold the previous one's. Its first answer is not a change (setAuth told already, if it was).
     const switched = this.answeredAs !== undefined && this.answeredAs !== owner;
     this.answeredAs = owner;
-    if (switched && !this.settingAuth) this.emitIdentityChange(); // setAuth emits once, at its end
+    // setAuth emits once, at its end (and told plugins of a sign-out itself)
+    if (switched && !this.settingAuth) {
+      this.px?.session?.(id ? "identityChanged" : "authExpired");
+      this.emitIdentityChange();
+    }
     if (this.serializedOwner === undefined) this.serializedOwner = owner;
     else if (this.serializedOwner !== owner) this.serializedOwner = null;
     for (const [key, h] of this.hydrated) {
@@ -1518,6 +1574,49 @@ export class EmberClient {
    * False where the client cannot open a socket (`WebSocket: null`, or none available: a server rendering the app). Hooks then
    * read a query once over HTTP (`fetchForHydration` + `hydrate`) instead of subscribing to it.
    */
+  /** Plugins' `queryArgs` (the args as they are without plugins); the app's args are kept for `getAllQueries`. */
+  private qArgs(a: Record<string, unknown>, fn: string, shard: string): Record<string, unknown> {
+    if (!this.px?.queryArgs) return a;
+    const w = this.px.queryArgs(a, { kind: "query", fn, shard });
+    if (w !== a) (this.appArgs ??= new WeakMap()).set(w, a);
+    return w;
+  }
+
+  /** Plugins' `result` of a one-shot answer (a promise when it is async or fails), or `value` without plugins. */
+  private out(kind: ClientPluginCall["kind"], fn: string, shard: string, value: unknown): unknown {
+    const px = this.px;
+    // A throw becomes the rejection.
+    return px?.result ? Promise.resolve().then(() => px.result!(value, { kind, fn, shard })) : value;
+  }
+
+  /**
+   * The base value of `s` as the app sees it: `baseOf(s)` without plugins; with them, what `result` made of it (run
+   * once per base value; while a promise is pending, the previous one, or null), its error in `s.dec.err`.
+   */
+  private view(s: Sub): { value: unknown } | null {
+    const b = baseOf(s);
+    const px = this.px;
+    if (!px?.result || !b) return b;
+    const d = s.dec;
+    if (d && d.src === b.value) return d.v;
+    const dd: NonNullable<Sub["dec"]> = (s.dec = { src: b.value, v: d?.err ? null : (d?.v ?? null) });
+    // A promise's outcome lands only while it is still this base value's (and then it is shown).
+    const set = (v: { value: unknown } | null, err?: unknown, later?: boolean) => {
+      if (s.dec !== dd) return;
+      dd.v = v;
+      dd.err = err === undefined ? err : plugErr(err);
+      if (later) this.recompute([s]);
+    };
+    try {
+      const r = px.result(b.value, { kind: "query", fn: s.fn, shard: s.shard });
+      if (isThen(r)) r.then((value) => set({ value }, undefined, true), (e: unknown) => set(null, e, true));
+      else set({ value: r });
+    } catch (e) {
+      set(null, e);
+    }
+    return dd.v;
+  }
+
   get realtime(): boolean {
     return !!this.WS;
   }
@@ -1563,20 +1662,21 @@ export class EmberClient {
         route,
         (shard) => this.watchQuery(ref, args, { ...opts, shard }),
         LOADING as QuerySnapshot<Q["_returnType"]>,
-        (error) => Object.freeze({ status: "error", value: undefined, error, optimistic: false }) as QuerySnapshot<Q["_returnType"]>,
+        (error) => snapOf("error", undefined, error) as QuerySnapshot<Q["_returnType"]>,
       );
       return { subscribe: store.subscribe, getSnapshot: store.getSnapshot };
     }
-    const a = toArgs(args);
+    let a = toArgs(args);
     const shard = this.shardOf(opts, ref, a);
     const fn = getFunctionName(ref);
-    const argsJson = stableStringify(a);
     try {
       this.checkArgs(fn, a);
+      a = this.qArgs(a, fn, shard);
     } catch (e) {
-      const snap = Object.freeze({ status: "error", value: undefined, error: e as EmberError, optimistic: false }) as QuerySnapshot<Q["_returnType"]>;
+      const snap = snapOf("error", undefined, plugErr(e)) as QuerySnapshot<Q["_returnType"]>;
       return { subscribe: () => () => {}, getSnapshot: () => snap };
     }
+    const argsJson = stableStringify(a);
     const key = this.subKey(shard, fn, argsJson);
     return {
       subscribe: (listener) => this.addListener(key, shard, fn, a, argsJson, listener),
@@ -1621,11 +1721,14 @@ export class EmberClient {
     const a = toArgs(args);
     const fn = getFunctionName(ref);
     const shard = this.shardOf(opts, ref, a);
-    const withOpts = (paginationOpts: Record<string, unknown>) => ({ ...a, paginationOpts });
+    // Plugins' `queryArgs` too (after the client checks the args the app passed).
+    const withOpts = (paginationOpts: Record<string, unknown>) => this.qArgs({ ...a, paginationOpts }, fn, shard);
     try {
-      this.checkArgs(fn, withOpts({ numItems: opts.initialNumItems, cursor: null }));
+      const first = { numItems: opts.initialNumItems, cursor: null };
+      this.checkArgs(fn, { ...a, paginationOpts: first });
+      withOpts(first);
     } catch (e) {
-      return e as EmberError;
+      return plugErr(e);
     }
     return {
       key: (paginationOpts) => this.subKey(shard, fn, stableStringify(withOpts(paginationOpts))),
@@ -2057,11 +2160,11 @@ export class EmberClient {
       } catch {
         return found(undefined);
       }
-      if (e && typeof (e as Promise<unknown>).then === "function") (e as Promise<CachedSnapshot | undefined>).then(found, () => found(undefined));
+      if (isThen(e)) (e as Promise<CachedSnapshot | undefined>).then(found, () => found(undefined));
       else found(e as CachedSnapshot | undefined);
     };
     const id = this.cacheIdentity();
-    if (id && typeof (id as Promise<unknown>).then === "function") (id as Promise<string | null>).then(read, () => read(null));
+    if (isThen(id)) (id as Promise<string | null>).then(read, () => read(null));
     else read(id as string | null);
   }
 
@@ -2073,10 +2176,13 @@ export class EmberClient {
   async fetchForHydration<Q extends QueryReference>(ref: Q, ...rest: ArgsAndOptions<Q, ShardOptions>): Promise<HydratedQuery<Q["_returnType"]>> {
     const [args, opts] = rest as unknown as [Q["_args"] | undefined, ShardOptions | undefined];
     const fn = getFunctionName(ref);
-    const a = toArgs(args);
+    let a = toArgs(args);
     this.checkArgs(fn, a);
     const routed = this.shardOrWait(opts, ref, a);
     const shard = typeof routed === "string" ? routed : await routed;
+    // As a subscription sends and keys them (plugins' `queryArgs`). The value stays the wire's: `hydrate` hands it
+    // to the subscription, whose `result` decodes it (a decoded value never becomes a confirmed one).
+    a = this.qArgs(a, fn, shard);
     const { status, body, owner, authGen } = await this.postQuery(fn, a, shard);
     const b = body as { ok?: boolean; value?: unknown; version?: unknown; epoch?: unknown; ik?: unknown; error?: WireErrorLike };
     if (!b || b.ok !== true) throw errorFromWire(b?.error ? { message: `HTTP ${status}`, ...b.error } : { message: `HTTP ${status}` }, `http_${status}`);
@@ -2092,9 +2198,13 @@ export class EmberClient {
 
   /**
    * Values fetched on the server (`fetchForHydration`): the first subscription of each starts from it (shown at once,
-   * `resume` instead of a download). Dropped on sign-in/out; ignored for a query this client already has.
+   * `resume` instead of a download). Dropped on sign-in/out; ignored for a query this client already has. With a
+   * plugin's `result`, on a server (no WebSocket: nothing subscribes there) the value is decoded here: the promise
+   * returned settles once the snapshot shows its outcome (undefined without one).
    */
-  hydrate(...entries: HydratedQuery[]): void {
+  hydrate(...entries: HydratedQuery[]): Promise<unknown> | undefined {
+    const px = this.px;
+    const waits: Promise<void>[] = [];
     for (const h of entries) {
       if (!h || typeof h.fn !== "string" || typeof h.shard !== "string") continue;
       const key = this.subKey(h.shard, h.fn, stableStringify(toArgs(h.args)));
@@ -2125,8 +2235,18 @@ export class EmberClient {
       }
       // The same entry again (a `hydrate()` in render): its snapshot stays the same object.
       if (this.hydrated.get(key)?.query === h) continue;
-      this.hydrated.set(key, { query: h, owner, snapshot: Object.freeze({ status: "success", value: h.value, error: undefined, optimistic: false }) });
+      // With plugins the server's value is a wire value: shown once a subscription takes it (and `result` ran), or
+      // on a server, once `result` ran here (`dehydrate()` still hands over the wire value).
+      const e = { query: h, owner, snapshot: px?.result ? LOADING : snapOf("success", h.value) };
+      this.hydrated.set(key, e);
+      if (px?.result && !this.WS)
+        waits.push(
+          (this.out("query", h.fn, h.shard, h.value) as Promise<unknown>)
+            .then((v) => snapOf("success", v), (err: unknown) => snapOf("error", undefined, err))
+            .then((snap) => void (this.hydrated.get(key) === e && (e.snapshot = snap))),
+        );
     }
+    return waits[0] && Promise.all(waits);
   }
 
   /**
@@ -2212,7 +2332,7 @@ export class EmberClient {
           /* best effort */
         }
       };
-      if (id && typeof (id as Promise<unknown>).then === "function") void (id as Promise<string | null>).then(del, () => undefined);
+      if (isThen(id)) void (id as Promise<string | null>).then(del, () => undefined);
       else del(id as string | null);
     }
     this.recompute([sub]);
@@ -2275,10 +2395,11 @@ export class EmberClient {
   async query<Q extends QueryReference>(ref: Q, ...rest: ArgsAndOptions<Q, QueryOptions>): Promise<Q["_returnType"]> {
     const [args, opts] = rest as unknown as [Q["_args"] | undefined, QueryOptions | undefined];
     const fn = getFunctionName(ref);
-    const a = toArgs(args);
+    let a = toArgs(args);
     this.checkArgs(fn, a);
     const routed = this.shardOrWait(opts, ref, a);
     const shard = typeof routed === "string" ? routed : await routed;
+    a = this.qArgs(a, fn, shard);
     const conn = this.conns.get(shard);
     // The socket answers as the identity it last authenticated: only while that is the client's current one.
     const gen = this.authGen;
@@ -2288,7 +2409,7 @@ export class EmberClient {
       const qid = `q${++this.qidCounter}`;
       const frame = stringify({ t: "q", qid, fn, args: a });
       this.clearTimer(conn, "idleTimer");
-      return await new Promise<Q["_returnType"]>((resolve, reject) => {
+      const v = await new Promise<Q["_returnType"]>((resolve, reject) => {
         conn.queries.set(qid, {
           resolve,
           reject,
@@ -2310,8 +2431,9 @@ export class EmberClient {
           this.release(shard);
         }
       });
+      return (await this.out("query", fn, shard, v)) as Q["_returnType"];
     }
-    return (await this.http("query", fn, a, shard)) as Q["_returnType"];
+    return (await this.out("query", fn, shard, await this.http("query", fn, a, shard))) as Q["_returnType"];
   }
 
   private async http(kind: "query" | "mutation" | "action", fn: string, args: Record<string, unknown>, shard: string): Promise<unknown> {
@@ -2484,12 +2606,64 @@ export class EmberClient {
       const p: Pending = { record, update: opts?.optimisticUpdate ?? this.options.optimisticUpdates?.[record.fn], authRetried: false, sentAuthSeq: -1, resolve, reject };
       this.pending.push(p);
       this.pendingByMid.set(record.mid, p);
-      void Promise.resolve()
-        .then(() => this.storage.put(record))
-        .catch((e) => this.report(new EmberError("storage_error", `could not persist mutation: ${(e as Error).message}`), { shard }));
+      const put = () =>
+        void Promise.resolve()
+          .then(() => this.storage.put(record))
+          .catch((e) => this.report(new EmberError("storage_error", `could not persist mutation: ${(e as Error).message}`), { shard }));
+      const send = () => {
+        const conn = this.ensure(shard);
+        if (conn.ready) this.sendMut(conn, p);
+      };
+      const px = this.px;
+      if (px?.mutationArgs) {
+        // Stored and sent once its wire args are ready, after those of every mutation called before it. The optimistic
+        // update runs now, with the plugin's `optimisticArgs` (or the app's args), in memory only.
+        let r: ClientPluginMutation | PromiseLike<ClientPluginMutation>;
+        // Before the hook: a flush it causes (re-entrancy) never sends the app's args, and its place in the order is
+        // taken (a mutation the hook itself queues goes after it). Released once it is sent or dropped.
+        const before = this.sealing;
+        let done!: () => void;
+        this.sealing = new Promise<void>((r) => (done = r));
+        p.sealing = () => void before.then(done);
+        try {
+          r = px.mutationArgs(a, { kind: "mutation", fn: record.fn, shard });
+        } catch (e) {
+          // Refused before it is stored (by identity: the hook may have queued others meanwhile, and their optimistic
+          // recompute may show this call's update: `drop` rolls it back).
+          // (`drop` releases its place in the order.)
+          this.drop(p, plugErr(e));
+          return;
+        }
+        p.opt = (!isThen(r) && r.optimisticArgs) || a;
+        // A recompute the hook caused (re-entrancy) may have run this update with the app's args: not with these.
+        this.overlayCache = null;
+        const wire = Promise.resolve(r).then((m) => Promise.all([m.wireArgs, m.optimisticArgs, m]));
+        // Handled now (its rejection is the call's, below, once the mutations before it are done).
+        wire.catch(() => {});
+        void before
+          .then(() => wire)
+          .then(([w0, o, m]) => {
+            // Its turn (the queue held): `confirm` has the last word, in the same synchronous section as the store and
+            // the send: undefined (these args go), a promise of new ones (asked again about them), or a throw (dropped).
+            const go = (w: Record<string, unknown>): unknown => {
+              if (this.pendingByMid.get(record.mid) !== p) return;
+              // (Called on `m`: its `this`.)
+              const y = m.confirm?.(w);
+              if (y) return y.then(go);
+              record.args = w;
+              // Async optimistic args (not after a lock dropped them): the update runs again with them.
+              if (p.opt && o && o !== p.opt) (p.opt = o), (this.overlayCache = null), this.recompute();
+              p.sealing = false;
+              put();
+              send();
+            };
+            return go(w0);
+          })
+          .catch((e: unknown) => this.drop(p, plugErr(e)))
+          .then(done);
+      } else put();
       if (p.update) this.recompute();
-      const conn = this.ensure(shard);
-      if (conn.ready) this.sendMut(conn, p);
+      send();
       this.emitState();
     });
   }
@@ -2503,7 +2677,9 @@ export class EmberClient {
     const a = toArgs(args);
     this.checkArgs(getFunctionName(ref), a);
     const routed = this.shardOrWait(opts, ref, a);
-    return (await this.http("action", getFunctionName(ref), a, typeof routed === "string" ? routed : await routed)) as A["_returnType"];
+    const shard = typeof routed === "string" ? routed : await routed;
+    const fn = getFunctionName(ref);
+    return (await this.out("action", fn, shard, await this.http("action", fn, a, shard))) as A["_returnType"];
   }
 
   // ---------------------------------------------------------------------------------------------- optimistic view
@@ -2571,11 +2747,11 @@ export class EmberClient {
         continue;
       }
       const optimistic = overlay.has(s.key);
-      const base = baseOf(s);
+      const base = this.view(s);
       const value = optimistic ? overlay.get(s.key) : base?.value;
       const hasValue = optimistic ? value !== undefined : base !== null;
-      const status: QueryStatus = s.error && !optimistic ? "error" : hasValue ? "success" : "loading";
-      const error = s.error ?? undefined;
+      const error = s.error ?? s.dec?.err ?? undefined;
+      const status: QueryStatus = error && !optimistic ? "error" : hasValue ? "success" : "loading";
       const source = !s.confirmed && s.local && status === "success" ? s.local.source : undefined;
       // Tracked before the shortcut below: an optimistic `undefined` shows LOADING (not marked optimistic), so the
       // snapshot may not change when the update goes, yet the subscription shows nothing optimistic any more.
@@ -2601,11 +2777,17 @@ export class EmberClient {
       this.optimisticRuns++;
       const defaultShard = p.record.shard;
       // A `fromAuth` query lives on the shard of the current token's claim, whatever shard the mutation was sent to.
-      const keyOf = (ref: AnyFunctionReference, args: unknown, o?: ShardOptions) =>
-        this.subKey(this.currentClaimShard(ref, o) ?? routeShard(ref, toArgs(args), o?.shard, defaultShard) ?? defaultShard, getFunctionName(ref), stableStringify(toArgs(args)));
+      const keyOf = (ref: AnyFunctionReference, args: unknown, o?: ShardOptions) => {
+        const a = toArgs(args);
+        const fn = getFunctionName(ref);
+        const shard = this.currentClaimShard(ref, o) ?? routeShard(ref, a, o?.shard, defaultShard) ?? defaultShard;
+        // The key the subscription has: its args after plugins' `queryArgs`.
+        return this.subKey(shard, fn, stableStringify(this.qArgs(a, fn, shard)));
+      };
       const current = (k: string): unknown => {
         keys.add(k);
-        return overlay.has(k) ? overlay.get(k) : baseOf(this.subs.get(k))?.value;
+        const s = this.subs.get(k);
+        return overlay.has(k) ? overlay.get(k) : s && this.view(s)?.value;
       };
       const store: OptimisticLocalStore = {
         getQuery: (ref: AnyFunctionReference, ...rest: unknown[]) => current(keyOf(ref, rest[0], rest[1] as ShardOptions | undefined)),
@@ -2629,13 +2811,14 @@ export class EmberClient {
           for (const s of this.subsByFn.get(fn) ?? []) {
             if (shard !== undefined && s.shard !== shard) continue;
             keys.add(s.key);
-            out.push({ args: s.args, value: overlay.has(s.key) ? overlay.get(s.key) : baseOf(s)?.value });
+            // The app's args (what `setQuery`/`updateQuery` take back), not the wire's.
+            out.push({ args: this.appArgs?.get(s.args) ?? s.args, value: overlay.has(s.key) ? overlay.get(s.key) : this.view(s)?.value });
           }
           return out;
         },
       };
       try {
-        p.update!(store, p.record.args, p.record);
+        p.update!(store, p.opt ?? p.record.args, p.record);
       } catch (e) {
         this.report(new EmberError("optimistic_update_failed", (e as Error).message), { shard: defaultShard });
       }
@@ -3208,6 +3391,8 @@ export class EmberClient {
   }
 
   private sendMut(conn: Conn, p: Pending): void {
+    // Plugins: its wire args are not ready yet (sent when they are).
+    if (p.sealing) return;
     // Only ever as the identity that issued it: signed out (or not known yet) it waits; another identity drops it.
     // What counts is the identity this socket runs as (its last hello/auth), never the stored one nor a token that
     // has not reached the socket yet.
@@ -3242,6 +3427,7 @@ export class EmberClient {
       q.bytes -= q.frames[at]!.length + 1;
       q.frames[at] = "";
     }
+    if (p.sealing) p.sealing();
     const i = this.pending.indexOf(p);
     if (i >= 0) this.pending.splice(i, 1);
     void Promise.resolve()
@@ -3782,7 +3968,12 @@ export class EmberClient {
       });
     // Usually already dropped by the patch listing this mid; a rejected (or patch-less) mutation drops it here.
     if (p.update) this.recompute();
-    if (m.ok) p.resolve(m.value);
+    if (m.ok) {
+      // Plugins: what `result` makes of it (a promise).
+      const v = this.out("mutation", p.record.fn, conn.shard, m.value);
+      if (isThen(v)) v.then(p.resolve, (e: unknown) => p.reject(plugErr(e)));
+      else p.resolve(v);
+    }
     else p.reject(errorFromWire(m.error, "Error", "rejected"));
     this.emitState();
     this.release(conn.shard);

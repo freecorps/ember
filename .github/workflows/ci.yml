@@ -27,7 +27,7 @@ permissions:
   contents: read
 
 env:
-  # The real-Chromium tests (packages/offline/test/browser, apps/dashboard/test/browser) skip without a browser
+  # The real-Chromium tests (packages/offline/test/browser, packages/e2ee/test/browser, apps/dashboard/test/browser) skip without a browser
   # locally; here a missing browser fails. Set for every job: a browser test added to a package outside the `browser`
   # row fails there instead of skipping unnoticed.
   EMBER_REQUIRE_BROWSER: "1"
@@ -61,16 +61,20 @@ jobs:
           - { name: cli 2/2, run: "bun run --cwd packages/cli test --shard=2/2" }
           - { name: auth, run: "bun run --cwd packages/auth test:auth" }
           - { name: auth plugins, run: "bun run --cwd packages/auth test:plugins && bun run --cwd packages/auth test:node" }
-          # The two suites with test/browser. Only this row installs Chromium.
+          # The suites with test/browser. Only these rows install Chromium.
           - name: browser
             browser: true
             run: "bun run --filter '@freecorps/ember-offline' --filter '@freecorps/ember-dashboard' test"
+          # The e2ee package: its Node, workerd and app suites, and test/browser (the client plugin, multiTab).
+          - name: e2ee
+            browser: true
+            run: "bun run --cwd packages/e2ee test"
           # Every workspace not named above.
           - name: rest
             run: >-
               bun run --filter '*'
               --filter '!@freecorps/ember-runtime' --filter '!@freecorps/ember-cli' --filter '!@freecorps/ember-auth'
-              --filter '!@freecorps/ember-offline' --filter '!@freecorps/ember-dashboard'
+              --filter '!@freecorps/ember-offline' --filter '!@freecorps/ember-dashboard' --filter '!@freecorps/ember-e2ee'
               test
     steps:
       - uses: actions/checkout@v7
