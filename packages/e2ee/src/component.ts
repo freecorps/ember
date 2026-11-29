@@ -1779,7 +1779,7 @@ function sameEnvelope(a: unknown, b: unknown): boolean {
 }
 
 /** Marks the function `E2ee.epochGuard` returns (`ember codegen` looks for it on every `.e2ee()` table). */
-export const EPOCH_GUARD: unique symbol = Symbol.for("ember.e2ee.epochGuard") as never;
+const EPOCH_GUARD: unique symbol = Symbol.for("ember.e2ee.epochGuard") as never;
 
 /** A trigger the epoch guard is (the shape `defineTriggers` takes). */
 export type E2eeEpochTrigger = ((ctx: HelperCtx, change: { operation: string; oldDoc: Record<string, unknown> | null; newDoc: Record<string, unknown> | null }) => void) & { readonly [EPOCH_GUARD]?: true };
