@@ -15,7 +15,9 @@ import { issueIdpAssertion } from "../../src/kt/sth.ts";
 import { verifyOrgWithKt, verifyUserWithKt } from "../../src/kt/verify.ts";
 import { httpWitness } from "../../src/kt/witness.ts";
 import { type SignedLink } from "../../src/sigchain.ts";
-import { append, kemPub, memberKey, pub, signer, type TestUser } from "../chains.ts";
+import { append, kemPub, makeOrg, memberKey, pub, signer, type TestUser } from "../chains.ts";
+import { forgeStep, newLog } from "../kt-world.ts";
+import { utf8 } from "../../src/crypto/bytes.ts";
 import { KT_IDP, KT_IDP_KEYS, KT_ISSUER } from "./kt-fixtures.ts";
 
 const BASE = "http://localhost:8787";
@@ -220,4 +222,30 @@ describe("Key Transparency with real Durable Objects and a witness in its own DO
     const down = httpWitness("https://witness.test", { fetch: async () => Promise.reject(new TypeError("network")) });
     expect(await refusal(verifyOrgWithKt(ol, { orgId: w.orgId }, { bundle: ob, logId: w.logId, witness: down, verificationMode: "strict" }))).toBe("KtWitnessRequired:unavailable");
   });
+
+  it("B1: the witness's Durable Object stores an org checkpoint near the cap in its SQLite, and refuses one over it", async () => {
+    // 70 scopes of 4090 control characters: ~24.5 KB of the witness's JSON each (the old estimate counted 4 KB, and
+    // let the record outgrow a Durable Object's 2 MB row). The batch maps the prefix that fits and blocks the rest.
+    const now = Date.now();
+    const w = witnessOf("big-witness");
+    const ana = user("ana-big");
+    const users = newLog("users");
+    users.setLinks("user", ana.id, 1, ana.chain);
+    users.publish([{ chain: "user", entity: ana.id }], now, { admission: { idpKeys: KT_IDP_KEYS } });
+    await w.submit(users.submission(0)!);
+    const org = makeOrg("big", ana);
+    const kemKey = { kem: "x25519" as const, publicKey: generateHpkeKeyPair(HPKE_CLASSIC).publicKey };
+    for (let i = 0; i < 70; i++) append(org.chain, "org", "big", { type: "create_scope", scope: `${i}${"\u0001".repeat(4090)}`, epoch: 1, publicKey: kemKey, corporate: false }, [signer(ana.master)]);
+    const orgs = newLog("org:big");
+    orgs.setLinks("org", "big", 1, org.chain);
+    const r = orgs.publish([{ chain: "org", entity: "big" }], now);
+    expect(r.blocked).toMatchObject([{ reason: "size" }]);
+    const at = r.blocked[0]!.seq;
+    for (let from = 0; from < orgs.state()!.treeSize; ) from = (await w.submit(orgs.submission(from)!)).treeSize;
+    expect(utf8(encodeJson(orgs.checkpoint("org", "big")!)).length).toBeGreaterThan(1_500_000);
+    expect((await w.entity!("org", "big"))?.seq).toBe(at - 1);
+    forgeStep(orgs, "org", "big", orgs.links("org", "big", 1, at, at)[0]!, now + 1);
+    expect(await refusal(w.submit(orgs.submission(orgs.state()!.treeSize - 1)!))).toBe("KtUnauthenticatedHeadError:limit");
+  });
 });
+

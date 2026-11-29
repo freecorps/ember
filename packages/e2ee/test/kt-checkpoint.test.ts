@@ -3,8 +3,12 @@
  * checkpoint, by the verifiers' own rules. Property: over random user and org chains (valid and invalid links, resets
  * with and without quorum), verifying from scratch (the whole generation, the previous one's head as the pin and, for
  * an org, its links as `previous`) and extending a checkpoint chunk by chunk give the SAME verdict at the same chunk
- * and, when both accept, the same checkpoint.
+ * and, when both accept, the same checkpoint. Then the same over the hybrid suite (N4 of the third review: `upgrade_pq`,
+ * hybrid devices, a `pq-hybrid` policy and `keepsPqSigner`), with the checkpoint going through the witness's
+ * `encodeJson` between chunks, and the KT-only options (`allowSkip`, `withoutQuorum`, `replacesAhead`) against the
+ * verifier given the same authority.
  */
+import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { describe, expect, it } from "vitest";
 import { generateHpkeKeyPair, generateSigningKeyPair, HPKE_CLASSIC, type SigningKeyPair } from "../src/crypto/index.ts";
 import { extendSigchain, linkRef, parseSigchainLink, sigchainCheckpoint, signingKeyId, verifyOrgSigchain, verifyUserSigchain, type OrgEvent, type SigchainCheckpoint, type SignatureKey, type SignedLink } from "../src/sigchain.ts";
@@ -251,3 +255,127 @@ function rootOf(chain: "user" | "org", link: SignedLink): Uint8Array {
   const k = chain === "user" ? e.masterKey : e.orgRootKey;
   return k ? signingKeyId(k) : new Uint8Array(32);
 }
+
+// ------------------------------------------------------------------ N4: hybrid suite, KT options, JSON round-trip
+
+const X = { kem: "x25519" as const, publicKey: KEMS[0]! };
+// The rules check an X-Wing key's kem and size only: one fixed 1216-byte key keeps the test fast.
+const XW = { kem: "x-wing" as const, publicKey: new Uint8Array(1216).fill(7) };
+const C = Array.from({ length: 4 }, () => generateSigningKeyPair("classic"));
+const H = Array.from({ length: 3 }, () => generateSigningKeyPair("pq-hybrid"));
+/** The checkpoint as the witness gets it back from its storage. */
+const viaJson = (cp: SigchainCheckpoint) => decodeJson(encodeJson(cp)) as SigchainCheckpoint;
+
+function pqUserGen(r: () => number): SignedLink[] {
+  const ch: SignedLink[] = [];
+  let m = r() < 0.5 ? C[0]! : H[0]!;
+  let ver = 1;
+  const devs: string[] = [];
+  append(ch, "user", "ana", { type: "init", masterKey: pub(m), userKey: m.suite === "classic" ? X : XW }, [signer(m)]);
+  const n = 3 + Math.floor(r() * 7);
+  for (let i = 0; i < n; i++) {
+    const p = r();
+    if (p < 0.35) {
+      const d = r() < 0.5 ? C[1 + Math.floor(r() * 3)]! : H[1 + Math.floor(r() * 2)]!;
+      devs.push(`d${i}`);
+      append(ch, "user", "ana", { type: "add_device", deviceId: `d${i}`, signingKey: pub(d), ...(r() < 0.3 ? { encKey: r() < 0.5 ? X : XW } : {}) }, [signer(m), signer(d)]);
+    } else if (p < 0.5) append(ch, "user", "ana", { type: "revoke_device", deviceId: devs[Math.floor(r() * Math.max(1, devs.length))] ?? "x" }, [signer(m)]);
+    else if (p < 0.65) append(ch, "user", "ana", { type: "rotate_user_key", userKey: r() < 0.7 ? (m.suite === "classic" ? X : XW) : X, keyVersion: ++ver }, [signer(m)]);
+    else if (p < 0.85) {
+      const nm = r() < 0.8 ? H[Math.floor(r() * 3)]! : C[1]!;
+      append(ch, "user", "ana", { type: "upgrade_pq", masterKey: pub(nm), userKey: r() < 0.85 ? XW : X, keyVersion: ++ver }, [signer(m), signer(nm)]);
+      m = nm;
+    } else append(ch, "user", "ana", { type: "revoke_device", deviceId: devs[0] ?? "y" }, [signer(r() < 0.5 ? m : C[3]!)]);
+  }
+  return ch;
+}
+
+function pqOrgGen(r: () => number): SignedLink[] {
+  const ch: SignedLink[] = [];
+  const root = r() < 0.5 ? C[0]! : H[0]!;
+  const admins = [{ id: "u0", k: r() < 0.5 ? C[1]! : H[1]! }];
+  append(ch, "org", "acme", { type: "org_init", orgId: "acme", orgRootKey: pub(root), creatorUserId: "u0", creatorMasterKey: pub(admins[0]!.k) }, [signer(root), signer(admins[0]!.k)]);
+  let ep = 0;
+  const n = 3 + Math.floor(r() * 8);
+  for (let i = 0; i < n; i++) {
+    const p = r();
+    const by = r() < 0.5 ? root : admins[Math.floor(r() * admins.length)]!.k;
+    let ev: OrgEvent;
+    if (p < 0.2) ev = { type: "set_policy", enabled: true, modules: "all", suite: r() < 0.6 ? "pq-hybrid" : "classic", verificationMode: "strict", adminRecovery: r() < 0.2, ...(r() < 0.2 ? { recoveryKey: r() < 0.5 ? X : XW } : {}) } as OrgEvent;
+    else if (p < 0.4) {
+      const k = r() < 0.5 ? C[2]! : H[2]!;
+      const id = `u${1 + Math.floor(r() * 3)}`;
+      admins.push({ id, k });
+      ev = { type: "add_admin", userId: id, masterKey: pub(k) };
+    } else if (p < 0.5) ev = { type: "remove_admin", userId: admins[Math.floor(r() * admins.length)]!.id };
+    else if (p < 0.7) ev = { type: "add_member_key", userId: `m${Math.floor(r() * 3)}`, userKey: r() < 0.5 ? X : XW, keyVersion: 1 + Math.floor(r() * 3), masterKey: pub(r() < 0.5 ? C[3]! : H[2]!) };
+    else if (p < 0.8) ev = { type: "remove_member", userId: r() < 0.7 ? `m${Math.floor(r() * 3)}` : admins[Math.floor(r() * admins.length)]!.id };
+    else ev = { type: "rotate_org_epoch", epoch: ++ep, publicKey: r() < 0.5 ? X : XW };
+    append(ch, "org", "acme", ev, [signer(by)]);
+  }
+  return ch;
+}
+
+describe("N4: the hybrid suite and the KT options, from scratch ⇔ incremental", () => {
+  it.each([["user"], ["org"]] as const)("pq-hybrid %s chains, the checkpoint through encodeJson between chunks", (chain) => {
+    let ok = 0;
+    let refused = 0;
+    for (let seed = 1; seed <= 16; seed++) {
+      const r = rng(seed * 31 + (chain === "org" ? 7 : 0));
+      const g = chain === "user" ? pqUserGen(r) : pqOrgGen(r);
+      let cp: SigchainCheckpoint | null = null;
+      for (let from = 0; from < g.length; ) {
+        const to = Math.min(g.length, from + 1 + Math.floor(r() * 3));
+        const all = g.slice(0, to);
+        const scratch = verdict(() => sigchainCheckpoint(chain === "user" ? verifyUserSigchain(all, { userId: "ana", verificationMode: "strict" }) : verifyOrgSigchain(all, { orgId: "acme" })));
+        const prev: SigchainCheckpoint | null = cp;
+        const inc = verdict(() => extendSigchain(prev ? viaJson(prev) : null, chain, chain === "user" ? "ana" : "acme", g.slice(from, to), { earlyExit: true }));
+        expect(inc, `seed ${seed} links ${from + 1}..${to}`).toEqual(scratch);
+        if (inc === "refused") {
+          refused++;
+          break;
+        }
+        ok++;
+        cp = inc;
+        from = to;
+      }
+    }
+    // Both outcomes, over the hybrid rules (a classic signer under a `pq-hybrid` policy, a classic upgrade).
+    expect(ok).toBeGreaterThan(8);
+    expect(refused).toBeGreaterThan(2);
+  });
+
+  it("allowSkip, withoutQuorum and replacesAhead give the verifier's own checkpoint for the same authority", () => {
+    const [a, b, root, root2] = [C[0]!, C[1]!, C[2]!, C[3]!];
+    // A user reset skipping a generation never admitted (allowSkip): what the verifier says of it on first contact.
+    const u1: SignedLink[] = [];
+    append(u1, "user", "ana", { type: "init", masterKey: pub(a), userKey: X }, [signer(a)]);
+    const u3: SignedLink[] = [];
+    append(u3, "user", "ana", { type: "recovery_reset", masterKey: pub(b), userKey: X, replaces: { chainGen: 2, seq: 4, hash: new Uint8Array(32).fill(1) } }, [signer(b)], { chainGen: 3, seq: 1, prevHash: null });
+    const accept = (k: SigningKeyPair, gen: number) => ({ acceptReset: { chainGen: gen, rootKeyId: signingKeyId(pub(k)), verifiedBy: "out-of-band" as const } });
+    const ucp = viaJson(extendSigchain(null, "user", "ana", u1));
+    expect(extendSigchain(ucp, "user", "ana", u3, { acceptReset: true, allowSkip: true })).toEqual(sigchainCheckpoint(verifyUserSigchain(u3, { userId: "ana", verificationMode: "strict", ...accept(b, 3) })));
+    expect(() => extendSigchain(ucp, "user", "ana", u3, { acceptReset: true })).toThrow();
+    // An org: generation 1 admitted up to seq 2 of 3 (a hold), its reset naming the REAL head (seq 3).
+    const g1: SignedLink[] = [];
+    append(g1, "org", "acme", { type: "org_init", orgId: "acme", orgRootKey: pub(root), creatorUserId: "u0", creatorMasterKey: pub(a) }, [signer(root), signer(a)]);
+    append(g1, "org", "acme", { type: "add_admin", userId: "u1", masterKey: pub(b) }, [signer(root)]);
+    append(g1, "org", "acme", { type: "rotate_org_epoch", epoch: 1, publicKey: X }, [signer(root)]);
+    const reset = (approvers: string[], signers: SigningKeyPair[], gen = 2, replaces = linkRef(g1[2]!, "org")) => {
+      const l: SignedLink[] = [];
+      append(l, "org", "acme", { type: "recovery_reset", orgId: "acme", orgRootKey: pub(root2), creatorUserId: "u0", creatorMasterKey: pub(a), replaces, approvers }, [signer(root2), signer(a), ...signers.map(signer)], { chainGen: gen, seq: 1, prevHash: null });
+      return l;
+    };
+    const ocp = viaJson(extendSigchain(null, "org", "acme", g1.slice(0, 2)));
+    const quorum = reset(["u1"], [b]);
+    const client = sigchainCheckpoint(verifyOrgSigchain(quorum, { orgId: "acme", previous: g1, ...accept(root2, 2) }));
+    expect(extendSigchain(ocp, "org", "acme", quorum, { acceptReset: true, replacesAhead: true })).toEqual(client);
+    expect(() => extendSigchain(ocp, "org", "acme", quorum, { acceptReset: true })).toThrow();
+    // Without the quorum (the valve): the verifier's first contact with the new generation; skipping one too.
+    const lone = reset([], []);
+    expect(extendSigchain(ocp, "org", "acme", lone, { acceptReset: true, withoutQuorum: true, replacesAhead: true })).toEqual(sigchainCheckpoint(verifyOrgSigchain(lone, { orgId: "acme", ...accept(root2, 2) })));
+    const skip = reset([], [], 3, { chainGen: 2, seq: 7, hash: new Uint8Array(32).fill(2) });
+    expect(extendSigchain(ocp, "org", "acme", skip, { acceptReset: true, withoutQuorum: true, allowSkip: true })).toEqual(sigchainCheckpoint(verifyOrgSigchain(skip, { orgId: "acme", ...accept(root2, 3) })));
+    expect(() => extendSigchain(ocp, "org", "acme", skip, { acceptReset: true, allowSkip: true })).toThrow();
+  });
+});
