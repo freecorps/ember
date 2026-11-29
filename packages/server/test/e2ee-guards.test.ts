@@ -162,6 +162,15 @@ describe("`.e2ee()` data a previous manifest does not name (two-step bypass of `
     expect(plan(b.driver, again({ ...base, mode: "optional", wkms: ["scope-aes-gcm", "hpke-x25519"] })).ok).toBe(true);
   });
 
+  test("added again with a custom scope on another field: the whole scope is checked, not only its kind", () => {
+    const two = { ...doc, otherMailboxId: v.string() };
+    const b = twoStep({ mailboxId: "mbx_1", otherMailboxId: "mbx_2", _e2ee: env() }, defineSchema({ tables: { m: defineTable(two as never).e2ee({ ...base, mode: "optional" } as never), other: defineTable({ a: v.string() }) } }));
+    const again = (field: string) => defineSchema({ tables: { m: defineTable(two as never).e2ee({ ...base, mode: "optional", scope: { kind: "mailbox", field } } as never), other: defineTable({ a: v.string() }) } });
+    // The envelope says `mailbox:mbx_1`; the document's `otherMailboxId` is `mbx_2`: it would never open.
+    expect(refusals(plan(b.driver, again("otherMailboxId")).steps)).toContainEqual(expect.objectContaining({ e2ee: "scope" }));
+    expect(plan(b.driver, again("mailboxId")).ok).toBe(true);
+  });
+
   test("a table that never held a sealed document is unaffected", () => {
     const b = twoStep({ mailboxId: "mbx_1", subject: "in clear" });
     expect(plan(b.driver, plain).ok).toBe(true);

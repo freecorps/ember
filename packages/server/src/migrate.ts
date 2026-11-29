@@ -500,7 +500,15 @@ function planTable(
       if (n) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "wkm", reason: `${n} encrypted document(s) of an earlier schema are sealed with a mode .e2ee({ wkms }) does not list (they could no longer be opened)` });
       const s = t.e2ee.scope;
       const kind = s === "org" ? "org" : s === "user" ? "user" : s.kind;
-      const m = count(`"_e2ee" IS NOT NULL AND substr(json_extract("_e2ee", '$.scope'), 1, ${kind.length + 1}) <> ${lit(`${kind}:`)}`);
+      // "org" / "user": the kind (the org or user is the runtime's); `{ kind, field }`: the whole scope, `kind:` and
+      // the document's own field value, as the client derives it.
+      const value = s === "org" || s === "user" ? null : have.columns.has(s.field) ? q(s.field) : `json_extract("_json", ${lit(`$."${s.field}"`)})`;
+      const scopeOf = `json_extract("_e2ee", '$.scope')`;
+      const m = count(
+        value === null
+          ? `"_e2ee" IS NOT NULL AND substr(${scopeOf}, 1, ${kind.length + 1}) <> ${lit(`${kind}:`)}`
+          : `"_e2ee" IS NOT NULL AND (${value} IS NULL OR ${scopeOf} IS NOT ${lit(`${kind}:`)} || CAST(${value} AS TEXT))`,
+      );
       if (m) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "scope", reason: `${m} encrypted document(s) of an earlier schema are sealed under another kind of scope than .e2ee({ scope }) (decrypt them first, or move them to a new table)` });
     }
   }
