@@ -98,7 +98,7 @@ describe("blind wake-up", () => {
     expect(wakeUpScope(a.body)).toBe("mailbox:support"); // APNs: the data under `body` (expo-notifications `content.data`)
     const f = w.fcm.requests.find((q) => q.path.endsWith("messages:send"))!.body.message;
     expect(f.notification).toBeUndefined();
-    expect(wakeUpScope({ ember: JSON.parse(f.data.ember) })).toBe("mailbox:support");
+    expect(wakeUpScope(JSON.parse(f.data.body))).toBe("mailbox:support"); // FCM: `data.body` = JSON of the data
     expect(wakeUpScope({ ember: { wake: 1 } })).toBeNull();
     expect(wakeUpScope(null)).toBeNull();
   });
