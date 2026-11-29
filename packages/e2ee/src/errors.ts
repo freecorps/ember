@@ -247,9 +247,10 @@ export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
  * the batch was written); `state`: no scheduler or pool to run the server side; `retries`: the same writes refused
  * again after verifying the chain again (not a lost CAS: the engine refuses them); `head`: the verified org view is
  * stale (short of the operator's `minHead`, older than one verified before, or a pin-only view for a direction that
- * acts on revocations without a `minHead`).
+ * acts on revocations without a `minHead`); `revoke`: a forced job started with a revocation list (`grants.revoke`)
+ * resumed without it (pass the same list again, or restart).
  */
-export const E2EE_MIGRATION_REASONS = ["direction", "table", "module", "batch", "scope", "key", "files", "grants", "legacy", "kt", "state", "retries", "pin", "policy", "binding", "recipient", "head"] as const;
+export const E2EE_MIGRATION_REASONS = ["direction", "table", "module", "batch", "scope", "key", "files", "grants", "legacy", "kt", "state", "retries", "pin", "policy", "binding", "recipient", "head", "revoke"] as const;
 export type E2eeMigrationReason = (typeof E2EE_MIGRATION_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */

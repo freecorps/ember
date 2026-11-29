@@ -155,9 +155,11 @@ export const LEGACY_PROOFS_PAGE = 256;
 /**
  * One proof per import (in order), asking again for those the server answered `LEGACY_PROOF_LATER`, until each is
  * answered; null when an answer is malformed or a round answers none of what it was asked (no progress). Every call
- * (the first ones and the retries) asks about at most `LEGACY_PROOFS_PAGE` imports, in order.
+ * (the first ones and the retries) asks about at most `LEGACY_PROOFS_PAGE` imports, in order. `stop`: called on each
+ * proof as its page arrives; true ends the collection there (null, nothing more asked): a caller for whom one answer
+ * is conclusive (a proof that is not of absence) never waits on, nor fails with, the pages after it.
  */
-export async function collectLegacyProofs<I>(imports: readonly I[], ask: (subset: readonly I[]) => Promise<readonly unknown[] | null>): Promise<unknown[] | null> {
+export async function collectLegacyProofs<I>(imports: readonly I[], ask: (subset: readonly I[]) => Promise<readonly unknown[] | null>, stop?: (imp: I, proof: unknown) => boolean): Promise<unknown[] | null> {
   const out: unknown[] = new Array<unknown>(imports.length).fill(null);
   let todo = imports.map((_, i) => i);
   while (todo.length) {
@@ -166,7 +168,12 @@ export async function collectLegacyProofs<I>(imports: readonly I[], ask: (subset
       const page = todo.slice(at, at + LEGACY_PROOFS_PAGE);
       const got = await ask(page.map((i) => imports[i]!));
       if (!Array.isArray(got) || got.length !== page.length) return null;
-      page.forEach((i, j) => (got[j] === LEGACY_PROOF_LATER ? next.push(i) : (out[i] = got[j])));
+      for (let j = 0; j < page.length; j++) {
+        const i = page[j]!;
+        if (got[j] === LEGACY_PROOF_LATER) next.push(i);
+        else if (stop?.(imports[i]!, got[j])) return null;
+        else out[i] = got[j];
+      }
     }
     if (next.length === todo.length) return null;
     todo = next;

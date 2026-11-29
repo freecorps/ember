@@ -465,7 +465,12 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
         // The job's own reason when the run recorded one (e.g. the grant and document that stopped it).
         const job = await call<E2eeJob | null>(fn("status"), { table: o.table, direction: o.direction }).catch(() => null);
         const why = job?.state === "failed" && job.lastError ? ` (${job.lastError})` : "";
-        outs.push({ shard, job: null, error: `${(e as Error).message}${why}` });
+        // A forced job bound to a --revoke list, resumed without it (nothing ran): how to go on.
+        const hint =
+          (e as { data?: { reason?: unknown } }).data?.reason === "revoke"
+            ? " (this --all-documents job was started with --revoke: pass the same --revoke list again to resume it, another list to scan again from the start, or --restart to drop it)"
+            : "";
+        outs.push({ shard, job: null, error: `${(e as Error).message}${why}${hint}` });
       }
     }
   } finally {

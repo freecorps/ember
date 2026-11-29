@@ -166,6 +166,14 @@ export function docHash(doc: Readonly<Record<string, unknown>>): Bytes {
   return sha256(utf8(encodeJsonStable(doc)));
 }
 
+/**
+ * The digest a forced job binds its revocation list with (`grants.revoke`): SHA-256 over the distinct selectors,
+ * sorted (the order and repeats of the list do not count). base64url, 43 characters.
+ */
+export function revokeDigest(revoke: readonly string[]): string {
+  return base64url(sha256(utf8(JSON.stringify([...new Set(revoke)].sort()))));
+}
+
 /** The scope a document is sealed under, from the schema and the document (never from an envelope). */
 export function scopeOfDoc(t: Pick<E2eeClientTable, "scope">, doc: Readonly<Record<string, unknown>>, orgId: string, userScope?: (doc: Readonly<Record<string, unknown>>) => string): string {
   const s = t.scope;
@@ -267,6 +275,9 @@ const MAGIC = utf8("EMBERF1\u0000");
  * the blob is the app's upload, not sealed by `.e2ee()`). The re-seal runners keep such a file as it is (same id,
  * never opened, never re-sealed, never taken as plaintext); a blob WITH the header is always authenticated, never
  * read as the app's on a failure. PR 8 (`EMBERF2`, the file key in the payload's file ref) is told apart here too.
+ * An app upload that itself starts with the header (an exported `EMBERF1` blob attached as is) is authenticated as
+ * this document's and stops the run (`{ files }`, nothing written): fail closed. Telling it apart needs provenance the
+ * server cannot forge (the file key in the payload, PR 8), not server metadata.
  */
 export const isSealedFileBlob = (blob: Uint8Array): boolean => blob.length >= MAGIC.length && MAGIC.every((b, i) => blob[i] === b);
 
@@ -476,7 +487,7 @@ export class E2eeMigrations {
        * a runner still holding the previous one is refused from then on). A job of the other side is not joined.
        */
       start: internalMutationGeneric({
-        args: { table: v.string(), direction: vDirection, side: v.optional(v.union(v.literal("server"), v.literal("client"))), batchSize: v.optional(v.number()), restart: v.optional(v.boolean()), forced: v.optional(v.boolean()) },
+        args: { table: v.string(), direction: vDirection, side: v.optional(v.union(v.literal("server"), v.literal("client"))), batchSize: v.optional(v.number()), restart: v.optional(v.boolean()), forced: v.optional(v.boolean()), revoke: v.optional(v.string()) },
         handler: (c0: unknown, a) => {
           const ctx = c0 as Ctx;
           const t = self.table(a.table);
@@ -484,7 +495,7 @@ export class E2eeMigrations {
           if (side === "server" && (a.direction !== "encrypt" || !self.publicWkm(a.table))) throw migrationFailed("direction");
           if (a.direction === "decrypt" && t.mode === "required") throw migrationFailed("direction");
           if (a.batchSize !== undefined && (!Number.isSafeInteger(a.batchSize) || a.batchSize < 1 || a.batchSize > MAX_MIGRATION_BATCH)) throw migrationFailed("batch");
-          if (a.forced && (a.direction !== "rekey" || side !== "client")) throw migrationFailed("direction");
+          if ((a.forced || a.revoke !== undefined) && (a.direction !== "rekey" || side !== "client")) throw migrationFailed("direction");
           const name = migrationJobName(a.table, a.direction);
           const before = statusOf(ctx, name);
           const st = ctx.runMutation(c.migrations.begin, {
@@ -497,6 +508,7 @@ export class E2eeMigrations {
             ...(a.restart ? { restart: true } : {}),
             ...(side === "server" ? { leaseMs: E2EE_MIGRATION_LEASE_MS } : {}),
             ...(a.forced ? { forced: true } : {}),
+            ...(a.revoke !== undefined ? { revoke: a.revoke } : {}),
           }) as E2eeMigrationStatus;
           if (st.side === "server" && st.state === "running" && st.run !== before?.run) self.enqueue(ctx, name, st.run, st.batches);
           return st;
@@ -745,11 +757,13 @@ export class E2eeMigrations {
       const cp = ctx.runMutation(this.component.migrations.checkpoint, { name: a.name, run: a.run, processed: 0, changed: 0, conflicts: 0, error: a.error.slice(0, 500) }) as { ok: boolean; state: string };
       return { ok: cp.ok, state: cp.state, results: [] as MigrationItemResult[] };
     }
-    // A client batch was judged at the org head it names: compared with the shard's head in this transaction. Another
-    // head (a link appended since the runner verified: a policy, a removal, a rotation) writes nothing; every document
-    // is read again (a conflict) under the view the runner verifies next.
-    const h = side === "client" && a.items.length ? (ctx.runQuery(this.component.org.head, { orgId: this.options.e2ee.orgId(ctx) }) as { chainGen: number; seq: number; hash: Uint8Array } | null) : null;
-    const stale = side === "client" && a.items.length > 0 && (!a.head || !h || h.chainGen !== a.head.chainGen || h.seq !== a.head.seq || !same(a.head.hash, h.hash));
+    // A client batch was judged at the org head it names: compared with the shard's head in this transaction, on
+    // EVERY batch (an empty one too: the documents it judged current may not be under the moved head). Another head (a
+    // link appended since the runner verified: a policy, a removal, a rotation) writes nothing; every document is read
+    // again (a conflict) under the view the runner verifies next, and the pass is dirty (the next one starts over from
+    // the start of the table: what earlier batches judged current is judged again).
+    const h = side === "client" ? (ctx.runQuery(this.component.org.head, { orgId: this.options.e2ee.orgId(ctx) }) as { chainGen: number; seq: number; hash: Uint8Array } | null) : null;
+    const stale = side === "client" && (!a.head || !h || h.chainGen !== a.head.chainGen || h.seq !== a.head.seq || !same(a.head.hash, h.hash));
     const results = (a.items as readonly MigrationItem[]).map((item): MigrationItemResult => {
       if (stale) return "conflict";
       try {
@@ -776,7 +790,7 @@ export class E2eeMigrations {
       processed: a.processed,
       changed,
       conflicts: retried,
-      dirty: changed + retried > 0,
+      dirty: changed + retried > 0 || stale,
       ...(a.isDone ? { end: true } : {}),
       ...pending,
     }) as { ok: boolean; state: string };
@@ -900,6 +914,7 @@ export type ClientMigrationOptions = {
    * Verifies the chain again, under the same rules (`org`): after each batch is read (the org view provenance is judged
    * with must cover the documents read), and before re-signing at a moved head. Also what the runner polls while a
    * Key Transparency view has `pendingLinks` (up to `legacy.timeoutMs`, default 60 s; then `E2eeMigrationFailed { kt }`).
+   * Every call, the first one after a batch read included, is bounded by that deadline.
    * A view older than one verified before (a smaller generation or seq) is `E2eeMigrationFailed { head }`.
    */
   refreshOrg: () => Promise<TrustedOrgChain>;
@@ -944,12 +959,15 @@ export type ClientMigrationOptions = {
      * to revoke and serves again gets the new DEK if it still proves itself). Only with `direction: "rekey"` and
      * `all` (else `E2eeMigrationFailed { direction }` before anything is written): every document gets a new DEK, so
      * a revoked grant the server withholds now and serves later unwraps nothing current either; a document serving a
-     * revoked grant is re-sealed on every pass.
+     * revoked grant is re-sealed on every pass. Bound to the job (`revokeDigest`): the same list resumes from the
+     * checkpoint, another one scans again from the start, and a run that omits the list of a job started with one is
+     * refused (`E2eeMigrationFailed { revoke }`; `restart` drops it).
      */
     revoke?: readonly string[];
     /**
      * Drop (counted in `droppedGrants`) instead of stopping the run: a still-authorized grant whose recipient the
-     * runner cannot reach, or a device-signed grant whose grantor's chain it cannot verify. The recipients lose their
+     * runner cannot reach, a device-signed grant whose grantor's chain it cannot verify, or a proofless scope grant
+     * whose epoch's scope key the keyring lacks. The recipients lose their
      * access to the item (re-share). Off by default: the run stops, the job fails with the grant's `gid` and document
      * in `lastError`.
      */
@@ -1010,6 +1028,13 @@ async function mapLimit<T, R>(items: readonly T[], n: number, fn: (t: T) => Prom
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/** `appendLegacy` lost its head check to another admin's link: the batch in hand is discarded and built again. */
+class HeadMoved {
+  constructor(readonly conflict: unknown) {}
+}
+/** Rebuilds of one batch (`HeadMoved`) before the job fails with the conflict. */
+const MAX_BATCH_REBUILDS = 2;
+
 /** A chain the runner may act on (`ClientMigrationOptions.org`), or `E2eeMigrationFailed { pin }`. */
 function trusted(org: TrustedOrgChain, orgId?: string): TrustedOrgChain {
   if (typeof org !== "object" || org === null || typeof org.state !== "object") throw migrationFailed("pin");
@@ -1066,22 +1091,24 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
    */
   const settle = async (first?: TrustedOrgChain): Promise<TrustedOrgChain> => {
     const deadline = Date.now() + ktWaitMs;
-    let v = trusted(first ?? (await o.refreshOrg()), orgId);
-    // A view already complete is taken at once; otherwise every sleep AND every refresh is bounded by the time left (a
-    // refresh that never settles, or settles past the deadline, fails the wait).
-    while (ktPending(v)) {
+    /** `refreshOrg` after `pause` ms, bounded by the time left (one that never settles, or settles late, fails). */
+    const bounded = async (pause: number): Promise<TrustedOrgChain> => {
       const left = deadline - Date.now();
       if (left <= 0) throw migrationFailed("kt");
       let timer: ReturnType<typeof setTimeout> | undefined;
       const expired = new Promise<null>((r) => (timer = setTimeout(() => r(null), left)));
       try {
-        const next = await Promise.race([sleep(Math.min(ktIntervalMs, left)).then(() => o.refreshOrg()), expired]);
+        const next = await Promise.race([(pause > 0 ? sleep(Math.min(pause, left)) : Promise.resolve()).then(() => o.refreshOrg()), expired]);
         if (next === null || Date.now() > deadline) throw migrationFailed("kt");
-        v = trusted(next, orgId);
+        return trusted(next, orgId);
       } finally {
         clearTimeout(timer);
       }
-    }
+    };
+    // A view already complete (`first`) is taken at once; every refresh, the first one included, AND every sleep is
+    // bounded by the time left.
+    let v = first ? trusted(first, orgId) : await bounded(0);
+    while (ktPending(v)) v = await bounded(ktIntervalMs);
     const at = { chainGen: v.state.chainGen, seq: v.state.seq };
     // In EVERY mode, witness included: a server that stops mapping new links into its log and stops serving them
     // leaves `pendingLinks === 0` on the old head, so only the operator's head proves the view is current (R1).
@@ -1115,7 +1142,25 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   // The operator's revocations act on every document: only a re-seal of each one (`rekey` with `all`) gives every
   // document a new DEK, so a revoked grant (served now, or withheld and served again later) unwraps nothing current.
   if (o.grants?.revoke?.length && (o.direction !== "rekey" || !o.all)) throw migrationFailed("direction");
-  let st = (await o.transport.mutation(fn("start"), { table: o.table, direction: o.direction, side: "client", ...(o.batchSize !== undefined ? { batchSize: o.batchSize } : {}), ...(o.restart ? { restart: true } : {}), ...(o.all ? { forced: true } : {}) })) as E2eeMigrationStatus;
+  // The revocation list is bound to the forced job (`revokeDigest`): the same list resumes from the checkpoint,
+  // another one (or none) scans again from the start (documents before the cursor were judged under the other list).
+  const revokeTag = o.grants?.revoke?.length ? revokeDigest(o.grants.revoke) : undefined;
+  // A forced job started with a list and resumed without it is refused before anything runs (`{ revoke }`): the
+  // documents left would renew the grants it revoked.
+  let st = (await o.transport
+    .mutation(fn("start"), {
+      table: o.table,
+      direction: o.direction,
+      side: "client",
+      ...(o.batchSize !== undefined ? { batchSize: o.batchSize } : {}),
+      ...(o.restart ? { restart: true } : {}),
+      ...(o.all ? { forced: true } : {}),
+      ...(revokeTag !== undefined ? { revoke: revokeTag } : {}),
+    })
+    .catch((e: unknown) => {
+      if ((e as { code?: unknown }).code === "E2eeConflict" && (e as { data?: { what?: unknown } }).data?.what === "revoke") throw migrationFailed("revoke");
+      throw e;
+    })) as E2eeMigrationStatus;
   // The run this invocation drives: a status of another run means another runner took the job over (or it restarted).
   const run = st.run;
   // Forced for the job's life: a resumed `rekey --all` job stays forced even when this invocation omits `all`.
@@ -1166,10 +1211,16 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     if (!imports.length) return false;
     const digest = legacyImportDigest(env);
     // `collectLegacyProofs` asks in pages the component serves (`LEGACY_PROOFS_PAGE`), in order, again for what it
-    // deferred: "member" only when every root has a valid absence proof.
-    const proofs = await collectLegacyProofs(imports, async (sub) => (await o.transport.query(fn("legacyProofs"), { docId, digest, seqs: sub.map((i) => i.seq) })) as unknown[] | null);
+    // deferred, and stops at the first proof that is not of absence (legacy: the pages after it are never asked, so
+    // one that fails does not fail the run). "Member" only when every root has a valid absence proof.
+    const pair = { docId, digest };
+    const proofs = await collectLegacyProofs(
+      imports,
+      async (sub) => (await o.transport.query(fn("legacyProofs"), { docId, digest, seqs: sub.map((i) => i.seq) })) as unknown[] | null,
+      (imp, proof) => checkLegacyImport(imp.root, pair, proof) !== "absent",
+    );
     if (!proofs) return true;
-    if (!imports.every((imp, i) => checkLegacyImport(imp.root, { docId, digest }, proofs[i]) === "absent")) return true;
+    if (!imports.every((imp, i) => checkLegacyImport(imp.root, pair, proofs[i]) === "absent")) return true;
     return false;
   };
 
@@ -1389,18 +1440,31 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // A body without a proof (made before PR 7), its signer verified either way (the chain's key, or a device the
     // grantor's verified user chain holds and never revoked): only a scope target the runner unwraps proves the old DEK.
     if (g.target.kind !== "scope") return false;
+    // A generation whose key of `(scope, epoch)` the keyring lacks (for the current one: an epoch its chain holds).
+    let lacking = false;
     for (const gen of gens()) {
       const k = scopeKeyAt(g.target.scope, g.target.epoch, gen);
-      if (!k) continue;
+      if (!k) {
+        if (gen !== org.state.chainGen || org.state.scopes.get(g.target.scope)?.epochs.has(g.target.epoch)) lacking = true;
+        continue;
+      }
       let dek: Bytes | undefined;
       try {
         dek = await unwrapScopeGrant(row, k, o.provider);
+        // Unwrapped: a DEK other than the item's proves nothing (dropped).
         return constantTimeEqual(dek, oldDek);
       } catch {
         // Another generation's key: try the next.
       } finally {
         zeroize(k, dek);
       }
+    }
+    // No key unwrapped it, and one the grant may be under is not in the keyring: the grant may be valid (a verified
+    // signer), so it is never dropped silently. The run stops before anything is written, unless the operator opted in.
+    if (lacking) {
+      if (o.grants?.dropUnreachable) return false;
+      stopped ??= `E2eeMigrationFailed: grants: grant ${g.gid} of document ${docCtx.docId} (its scope key scope:${g.target.scope}:${g.target.epoch} is not in the keyring: add that epoch's keybox, or drop it with --drop-unreachable-grants)`;
+      throw migrationFailed("grants");
     }
     return false;
   };
@@ -1525,7 +1589,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     for (const g of groups.values()) {
       const tree = legacyImportTree(g.pairs);
       let link: SignedLink | undefined;
-      for (let attempt = 0; ; attempt++) {
+      for (;;) {
         link = signLink({
           chain: "org",
           entity: orgId,
@@ -1537,12 +1601,15 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
           signers: [o.legacy.signer],
         });
         try {
+          // The head moves only through this runner's own imports (each one extends exactly the head the batch was
+          // judged at, or the previous import of this batch).
           head = (await o.transport.mutation(fn("appendLegacy"), { link, keys: concat(...tree.keys) })) as typeof head;
           break;
         } catch (e) {
-          // Another admin appended in between (the head moved): verify again and sign at the new head.
-          if (attempt >= 2 || (e as { data?: { what?: unknown } }).data?.what !== "head") throw e;
-          await refresh();
+          // Another admin appended in between (the head moved: a removal, a rotation, a policy): the batch was judged
+          // under a view that no longer holds, so it is discarded and built again from a fresh read (`HeadMoved`).
+          if ((e as { data?: { what?: unknown } }).data?.what === "head") throw new HeadMoved(e);
+          throw e;
         }
       }
       if ("verifyKt" in o.legacy) {
@@ -1553,6 +1620,8 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     }
   };
 
+  /** Times the current batch was discarded and built again after another admin moved the head (`HeadMoved`). */
+  let rebuilds = 0;
   const statusNow = async () => ((await o.transport.query(fn("status"), { table: o.table, direction: o.direction })) as E2eeMigrationStatus | null) ?? st;
   while (st.state === "running" && st.run === run) {
     if (o.signal?.aborted) {
@@ -1561,10 +1630,12 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       return statusNow();
     }
     const pass = st.pass ?? 1;
-    // Every DEK change takes the item's grants along (a decrypt drops them); a plaintext document has none.
-    const page = (await o.transport.query(fn("batch"), { table: o.table, cursor: st.cursor, batchSize: st.batchSize, grants: o.direction !== "encrypt" })) as MigrationBatch;
+    let page: MigrationBatch;
     let todo: NonNullable<Work>[];
     try {
+      // Every DEK change takes the item's grants along (a decrypt drops them); a plaintext document has none. Read
+      // inside the `try`: a failed read is recorded in the job too.
+      page = (await o.transport.query(fn("batch"), { table: o.table, cursor: st.cursor, batchSize: st.batchSize, grants: o.direction !== "encrypt" })) as MigrationBatch;
       if (page.shard !== o.shard || page.orgId !== orgId) throw migrationFailed("binding");
       // The org view provenance and recipients are judged with, verified AFTER the batch was read (§3.2 rule 2): every
       // `legacy_import` that preceded a document read is in it.
@@ -1572,7 +1643,14 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       todo = (await mapLimit(page.page, o.concurrency ?? 4, (d) => work(pass, d))).filter((w): w is NonNullable<Work> => w !== null);
       const legacy = todo.flatMap((w) => (w.legacy ? [w.legacy] : []));
       if (legacy.length) await publishLegacy(legacy);
-    } catch (e) {
+    } catch (e0) {
+      // Another admin's link between the judgment and our `legacy_import`: nothing of the batch is written; it is read
+      // and judged again under a fresh view (a few times; then the job fails as below, with the conflict).
+      if (e0 instanceof HeadMoved && rebuilds < MAX_BATCH_REBUILDS) {
+        rebuilds++;
+        continue;
+      }
+      const e = e0 instanceof HeadMoved ? e0.conflict : e0;
       // Nothing of the batch is written (blobs or imports already written are inert without it): the job fails with
       // the reason (a grant that stopped it is named), cursor kept, resumable once fixed. Only this run's job, and
       // only while it runs (`apply` leaves a paused job or a replacement run alone).
@@ -1590,6 +1668,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       state: string;
       results: MigrationItemResult[];
     };
+    rebuilds = 0;
     const retried = r.results.filter((x) => x === "conflict" || x === "refused").length;
     const written = r.results.filter((x) => x === "ok").length;
     const droppedGrants = todo.reduce((n, w, i) => n + (r.results[i] === "ok" ? w.dropped : 0), 0);

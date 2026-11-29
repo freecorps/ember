@@ -239,25 +239,40 @@ describe("CodeRabbit r4733422652: a device-signed scope grant made before PR 7 (
     expect((await item(w, d.id)).grants.map((g) => [g.gid, parseGrant(g).target])).toEqual([[real.gid, { kind: "scope", scope: "org:acme", epoch: 2 }]]);
   });
 
-  it("a device-signed scope grant without a proof over another DEK, or by a revoked device, is dropped", async () => {
-    const w = await migrationWorld();
+  /** A device-signed scope grant without a proof (as before PR 7), bob's phone, to epoch 1, over `dek`. */
+  const v0Grant = async (w: MigrationWorld, d: Awaited<ReturnType<typeof memberDoc>>, dek: Uint8Array) => {
     const k1 = w.keyring().scopeKey(w.ref(1))!;
-    const v0 = async (d: Awaited<ReturnType<typeof memberDoc>>, dek: Uint8Array) => {
-      const g = await createGrant({ org: "acme", item: d.doc, kc: d.env.kc, dek, to: { kind: "scope", scope: "org:acme", epoch: 1, scopeKey: k1 }, grantor: { userId: "bob", signer: signer(w.bob.device) }, now: Date.now(), verifiedOrg: w.verify() });
-      const body = g.grant.body.slice(0, -36);
-      await share(w, d.id, { body, sig: sign(w.bob.device.suite, w.bob.device.secretKey, "ember-e2ee:v1:grant", body) }, "bob");
-    };
+    const g = await createGrant({ org: "acme", item: d.doc, kc: d.env.kc, dek, to: { kind: "scope", scope: "org:acme", epoch: 1, scopeKey: k1 }, grantor: { userId: "bob", signer: signer(w.bob.device) }, now: Date.now(), verifiedOrg: w.verify() });
+    const body = g.grant.body.slice(0, -36);
+    await share(w, d.id, { body, sig: sign(w.bob.device.suite, w.bob.device.secretKey, "ember-e2ee:v1:grant", body) }, "bob");
+    return g.gid;
+  };
+
+  it("a device-signed scope grant without a proof over another DEK is dropped, its signer active (the DEK comparison drops it)", async () => {
+    const w = await migrationWorld();
     const forged = await memberDoc(w);
-    await v0(forged, crypto.getRandomValues(new Uint8Array(32)));
+    await v0Grant(w, forged, crypto.getRandomValues(new Uint8Array(32)));
+    // Control in the same run: the same signer over the item's DEK is kept, so only the comparison tells them apart.
+    const real = await memberDoc(w);
+    const realGid = await v0Grant(w, real, real.dek);
+    await w.rotate();
+    // bob's verified chain holds the phone, never revoked: `verifyGrant` passes both.
+    const activeChain = verifyUserSigchain(w.bob.chain, { verificationMode: "tofu-alert", userId: "bob" }).state;
+    expect(await runner(w, "rekey", { grants: { grantor: grantor(w), grantorChain: async () => activeChain } })).toMatchObject({ state: "done", changed: 2 });
+    expect((await item(w, forged.id)).grants).toEqual([]);
+    expect((await item(w, real.id)).grants.map((g) => g.gid)).toEqual([realGid]);
+  });
+
+  it("a device-signed scope grant without a proof by a revoked device is dropped, its DEK right", async () => {
+    const w = await migrationWorld();
     const byRevoked = await memberDoc(w);
-    await v0(byRevoked, byRevoked.dek);
+    await v0Grant(w, byRevoked, byRevoked.dek);
     await w.rotate();
     const revoked = [...w.bob.chain];
     append(revoked, "user", "bob", { type: "revoke_device", deviceId: "bob-phone" }, [signer(w.bob.master)]);
-    // The verified chain revokes the device (the case above keeps the same grant under the chain that does not).
+    // The verified chain revokes the device (the first case above keeps the same grant under the chain that does not).
     const revokedChain = verifyUserSigchain(revoked, { verificationMode: "tofu-alert", userId: "bob" }).state;
-    expect(await runner(w, "rekey", { grants: { grantor: grantor(w), grantorChain: async () => revokedChain } })).toMatchObject({ state: "done", changed: 2 });
-    expect((await item(w, forged.id)).grants).toEqual([]);
+    expect(await runner(w, "rekey", { grants: { grantor: grantor(w), grantorChain: async () => revokedChain } })).toMatchObject({ state: "done", changed: 1 });
     expect((await item(w, byRevoked.id)).grants).toEqual([]);
   });
 });

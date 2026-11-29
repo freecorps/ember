@@ -103,7 +103,7 @@ describe("PR 7 × PR 6: blind indexes and the epoch guard", () => {
   /**
    * A runner on a stale view of a world with (or without) the guard: two member documents under epoch 2, the chain at 3.
    * `head`: what the batches name. `"stale"` is the runner's own (epoch 2's head: the write's head check refuses it
-   * whatever the guard). `"current"` rewrites it, in the transport, to the shard's current head, so the head check
+   * whatever the guard). `"current"` rewrites it (every batch's), in the transport, to the shard's current head, so the head check
    * passes and only the epoch guard stands between the epoch-2 envelopes and the table.
    */
   async function staleRun(epochGuard: boolean, head: "stale" | "current") {
@@ -128,7 +128,8 @@ describe("PR 7 × PR 6: blind indexes and the epoch guard", () => {
       mutation: async (fn, args) => {
         const a = args as { items?: unknown[]; head?: unknown };
         const batch = fn === "mig:apply" && (a.items?.length ?? 0) > 0;
-        const r = await base.mutation(fn, batch && head === "current" ? { ...a, head: { chainGen: now.chainGen, seq: now.seq, hash: now.head } } : args);
+        // Every batch names a head (an empty one too: the shard compares it on each).
+        const r = await base.mutation(fn, fn === "mig:apply" && a.head && head === "current" ? { ...a, head: { chainGen: now.chainGen, seq: now.seq, hash: now.head } } : args);
         if (batch) results.push(...(r as { results: string[] }).results);
         return r;
       },

@@ -200,6 +200,11 @@ const schema = defineSchema({
       pending: v.optional(v.array(v.string())),
       /** The job re-seals every document (`rekey --all-documents`): kept across runs and resumes. */
       forced: v.optional(v.boolean()),
+      /**
+       * A forced job's revocation list (`grants.revoke`), as the runner's digest (`revokeDigest`): bound to the job, so
+       * a start with another list (or none) scans again from the start.
+       */
+      revoke: v.optional(v.string()),
       /** `pending` overflowed: the next run scans again from the start, forced pass 1 included. */
       rescan: v.optional(v.boolean()),
     })
@@ -1063,6 +1068,7 @@ function rekeyAndMigrationFunctions() {
           restart: v.optional(v.boolean()),
           leaseMs: v.optional(v.number()),
           forced: v.optional(v.boolean()),
+          revoke: v.optional(v.string()),
         },
         returns: vMigrationStatus,
         handler: (ctx, a) => {
@@ -1071,13 +1077,21 @@ function rekeyAndMigrationFunctions() {
           const r = jobOf(db, a.name);
           if (a.batchSize !== undefined && (!Number.isSafeInteger(a.batchSize) || a.batchSize < 1 || a.batchSize > 1000)) throw badRequest("batchSize");
           if (a.side !== "server" && a.side !== "client") throw badRequest("side");
+          if (a.revoke !== undefined && (a.forced !== true || !/^[A-Za-z0-9_-]{43}$/.test(a.revoke))) throw badRequest("revoke");
           if (r && (r.kind !== a.direction || r.table !== a.table)) throw conflict("job");
           // A job is driven by one side: a client runner never joins (nor advances) a server-side job, nor the reverse.
           // Only a restart moves it to the other side.
           if (r && (r.side ?? "server") !== a.side && !a.restart && r.state !== "done") throw conflict("side");
           // A forced request on a job not forced yet starts over: its cursor skipped documents already at the
           // current epoch, which a forced pass must re-seal too.
-          const restart = a.restart === true || (a.forced === true && !!r && r.forced !== true);
+          // A forced job is bound to its revocation list: documents before its cursor were judged under that list, so
+          // another list (one more gid, one less, a first one) scans again from the start, still forced; the same list
+          // resumes with its progress. A start that omits the job's list is refused (`E2eeConflict { revoke }`): the
+          // documents left would renew the grants it revoked. Only `restart` (a fresh scan) drops it.
+          const bound = !!r && r.forced === true && r.state !== "done" && typeof r.revoke === "string";
+          if (bound && a.revoke === undefined && a.restart !== true) throw conflict("revoke");
+          const revokeChanged = !!r && r.forced === true && r.state !== "done" && (r.revoke as string | undefined) !== a.revoke;
+          const restart = a.restart === true || (a.forced === true && !!r && r.forced !== true) || revokeChanged;
           if (r && r.state === "running" && !restart) {
             // A server-side job keeps its step chain, unless its lease ran out (a step lost to an eviction: no chain
             // left, a new `run` starts one). A client-side job is taken over by the new runner (a new `run`): the
@@ -1086,6 +1100,7 @@ function rekeyAndMigrationFunctions() {
             if (r.side !== "client" && !stale) return jobStatus(r) as never;
           }
           const fresh = !r || restart || r.state === "done";
+          const forced = a.forced === true || (!!r && r.forced === true && r.state !== "done" && a.restart !== true);
           const doc = {
             orgId: a.orgId,
             name: a.name,
@@ -1103,8 +1118,10 @@ function rekeyAndMigrationFunctions() {
             pass: fresh ? 1 : ((r!.pass as number | undefined) ?? 1),
             dirty: fresh ? false : ((r!.dirty as boolean | undefined) ?? false),
             ...(fresh || !Array.isArray(r!.pending) ? {} : { pending: r!.pending }),
-            // Forced once, forced for the job's life (a resume that forgets the flag never skips what it must re-seal).
-            ...(a.forced === true || (!fresh && r!.forced === true) ? { forced: true } : {}),
+            // Forced once, forced for the job's life (a resume that forgets the flag never skips what it must re-seal),
+            // until a `restart` or `done`.
+            ...(forced ? { forced: true } : {}),
+            ...(forced && a.revoke !== undefined ? { revoke: a.revoke } : {}),
             ...(fresh ? {} : passReset(r!)),
             createdAt: (r?.createdAt as number | undefined) ?? c.now,
             updatedAt: c.now,
