@@ -1,8 +1,8 @@
 /**
  * The workerd test app: the e2ee component with a real Better Auth Durable Object (organization plugin, replicated
  * into each org shard), the `auth:member` triggers, an `.e2ee()` table, and the app functions a real app writes over
- * the `E2ee` helper. Plus `evil:*`, a compromised server: functions that write straight into the component's tables
- * (no role check, no format check, no position check), as someone with the database would.
+ * the `E2ee` helper. The compromised server of the tests edits the Shard DO's SQLite directly (attacks.test.ts), past
+ * every check these functions make.
  */
 import { authReplicaSpec, defineAuth } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
