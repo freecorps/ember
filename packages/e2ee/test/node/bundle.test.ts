@@ -36,14 +36,18 @@ async function bundle(entry: string) {
  * PR 5 (whole entries): /client 57.0 KiB (the plugin with sealing, opening, grants and the KT verifier's `ktCovers`),
  *   /multitab 37.1 KiB (HPKE and the keyring). The plugin's hook in `@freecorps/ember-client` itself is measured
  *   by packages/client/bench/bundle-size.ts (< 1 KiB gzip without a plugin).
+ * PR 5 review round: the same minified bytes gzip ~1% larger on CI (Linux zlib) than on macOS, so ceilings are read
+ *   against CI's numbers. `errors.ts` grew (the PR 5 reasons, `E2eeLocked { result }`) and every entry that pulls it
+ *   grew with it: on CI /sigchain 45 096 B (past 44 KiB) -> 46 KiB; /seal 36 523 B and root 38 058 B (3.5% left) ->
+ *   38 and 39.5 KiB. The others keep more than 4% on CI.
  */
 const KiB = 1024;
 const CEILINGS = {
   envelope: 6.3 * KiB,
-  seal: 37 * KiB,
-  root: 38.5 * KiB,
+  seal: 38 * KiB,
+  root: 39.5 * KiB,
   crypto: 49 * KiB,
-  sigchain: 44 * KiB,
+  sigchain: 46 * KiB,
   grants: 55.5 * KiB,
   keys: 40 * KiB,
   kt: 50 * KiB,
