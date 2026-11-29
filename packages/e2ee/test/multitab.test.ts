@@ -10,7 +10,8 @@ import type { QuerySnapshot } from "@freecorps/ember-client";
 import { e2eeClient, type E2eeClient } from "../src/client-plugin.ts";
 import { e2eeMultiTab, type E2eeMultiTab } from "../src/multitab.ts";
 import { api, client, manifest, server, tick, until, world, type Msg } from "./client-world.ts";
-import { constantTimeEqual } from "../src/crypto/bytes.ts";
+import { constantTimeEqual, hex, utf8 } from "../src/crypto/bytes.ts";
+import { sha256 } from "../src/crypto/hkdf.ts";
 
 // workerd has a BroadcastChannel that delivers nothing between instances (a Worker has no tabs): Node and Chromium only.
 const hasBC = typeof (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel === "function" && inject("runtime") !== "workerd";
@@ -231,11 +232,17 @@ describe("e2eeMultiTab under out-of-order delivery (SF2)", () => {
       const [q] = queue.splice(i, 1);
       for (const l of q!.to.ls) l({ data: q!.data });
     };
-    /** Delivers everything left, in any order, until the queue stays empty. */
-    const drain = async () => {
-      for (let i = 0; i < 100 && queue.length; i++) {
+    /**
+     * Delivers everything left until `done()` holds with the queue empty for a few turns in a row (the HPKE seal and
+     * open are asynchronous: an answer may still be on its way after one empty turn). Fails at the deadline.
+     */
+    const drain = async (done: () => boolean = () => true, ms = 3000) => {
+      const end = Date.now() + ms;
+      for (let quiet = 0; quiet < 4; ) {
+        if (Date.now() > end) throw new Error(`drain: the expected state was not reached in ${ms} ms (queue: ${JSON.stringify(queue.map((q) => [chans.indexOf(q.from), chans.indexOf(q.to), q.t]))})`);
         while (queue.length) deliver(() => true);
         await tick(5);
+        quiet = !queue.length && done() ? quiet + 1 : 0;
       }
     };
     return { Chan, queue, deliver, drain, chans };
@@ -280,7 +287,7 @@ describe("e2eeMultiTab under out-of-order delivery (SF2)", () => {
     expect(A.e2ee.keyring.size).toBe(0);
     const got = B.mt.requestUnlock();
     await tick(5);
-    await h.drain();
+    await h.drain(() => [A, B, C].every((t) => t.e2ee.locked));
     expect(await got).toBe(false);
     expect([A, B, C].map((t) => t.e2ee.locked)).toEqual([true, true, true]);
     expect(B.e2ee.keyring.size).toBe(0);
@@ -304,7 +311,7 @@ describe("e2eeMultiTab under out-of-order delivery (SF2)", () => {
     h.deliver((q) => q.t === "want" && q.to === A.ch);
     // A had not seen C's lock: B's want carries it, so A locks instead of answering.
     expect(A.e2ee.locked).toBe(true);
-    await h.drain();
+    await h.drain(() => [A, B, C].every((t) => t.e2ee.locked));
     expect(await got).toBe(false);
     expect([A, B, C].map((t) => t.e2ee.locked)).toEqual([true, true, true]);
     expect(B.e2ee.keyring.size).toBe(0);
@@ -329,7 +336,7 @@ describe("e2eeMultiTab under out-of-order delivery (SF2)", () => {
     await got;
     // Whatever N did with those keys, every tab ends locked once the messages arrive (B's reply to N's hello names
     // C's lock; A, once it gets C's lock, passes its id on).
-    await h.drain();
+    await h.drain(() => [A, B, C, N].every((t) => t.e2ee.locked));
     expect([A, B, C, N].map((t) => t.e2ee.locked)).toEqual([true, true, true, true]);
     expect(N.e2ee.keyring.size).toBe(0);
     close();
@@ -356,8 +363,110 @@ describe("e2eeMultiTab under out-of-order delivery (SF2)", () => {
     h.deliver((q) => q.t === "unlocked" && q.from === B.ch && q.to === A.ch);
     await tick(5);
     expect(h.queue.some((q) => q.t === "want" && q.from === A.ch)).toBe(true);
-    await h.drain();
+    await h.drain(() => !A.e2ee.locked);
     expect(A.e2ee.locked).toBe(false);
+    close();
+  });
+
+  it("SF-A: a lock the asker saw stays in its `want` whatever number of older lock ids it learned (P-SF2a)", async () => {
+    const { h, mk, unlock, close } = tabs();
+    const C = mk(true);
+    const X = mk(false);
+    h.queue.length = 0;
+    // History: 64 locks (each lock() is an id), seen by C.
+    for (let i = 0; i < 64; i++) X.e2ee.lock();
+    await h.drain();
+    unlock(C);
+    h.queue.length = 0;
+    // A opens signed in and locks (L) before the replies to its hello; B opens locked.
+    const A = mk(true);
+    const B = mk(false);
+    A.e2ee.lock();
+    // B gets L first, then C's reply to its hello (the 64 older ids, new to B).
+    h.deliver((q) => q.to === B.ch && q.from === A.ch && q.t === "lock");
+    h.deliver((q) => q.to === C.ch && q.from === B.ch && q.t === "hello");
+    h.deliver((q) => q.to === B.ch && q.from === C.ch);
+    expect(B.e2ee.locked).toBe(true);
+    // B asks; C has not got L yet: B's want names it, so C locks instead of answering.
+    const got = B.mt.requestUnlock();
+    await tick(5);
+    h.deliver((q) => q.to === C.ch && q.from === B.ch && q.t === "want");
+    expect(C.e2ee.locked).toBe(true);
+    await h.drain(() => [A, B, C, X].every((t) => t.e2ee.locked));
+    expect(await got).toBe(false);
+    expect(h.queue.some((q) => q.t === "keys")).toBe(false);
+    expect(B.e2ee.keyring.size).toBe(0);
+    close();
+  });
+
+  it("a tab opened after an older lock (locked, then unlocked again) still auto-unlocks (CodeRabbit)", async () => {
+    const { h, mk, unlock, close } = tabs();
+    const A = mk(true);
+    A.e2ee.lock();
+    unlock(A);
+    await h.drain();
+    // B opens with autoUnlock: A's reply to its hello names the old lock (and drops B's first request); A is unlocked,
+    // so that reply is an `unlocked` and B asks again, the old lock in its want.
+    const B = mk(false, true);
+    await h.drain(() => !B.e2ee.locked);
+    expect(B.e2ee.keyring.size).toBe(A.e2ee.keyring.size);
+    close();
+  });
+
+  it("…but a lock newer than the answering tab's unlock still stops its answer", async () => {
+    const { h, mk, unlock, close } = tabs();
+    const A = mk(true);
+    const C = mk(true);
+    A.e2ee.lock();
+    unlock(A);
+    await h.drain();
+    unlock(C);
+    h.queue.length = 0;
+    // C locks (L2); A has not got it. B opens: C (locked) replies `locks` with L2, A replies `unlocked`.
+    C.e2ee.lock();
+    const B = mk(false, true);
+    h.deliver((q) => q.to === A.ch && q.from === B.ch && q.t === "hello");
+    h.deliver((q) => q.to === B.ch && q.from === A.ch && q.t === "unlocked");
+    h.deliver((q) => q.to === C.ch && q.from === B.ch && q.t === "hello");
+    h.deliver((q) => q.to === B.ch && q.from === C.ch && q.t === "locks");
+    // B's next want names L2, which A has not got: A locks on it instead of answering.
+    const got = B.mt.requestUnlock();
+    await tick(5);
+    expect(A.e2ee.locked).toBe(false);
+    h.deliver((q) => q.to === A.ch && q.from === B.ch && q.t === "want");
+    expect(A.e2ee.locked).toBe(true);
+    await h.drain(() => [A, B, C].every((t) => t.e2ee.locked));
+    expect(await got).toBe(false);
+    expect(h.queue.some((q) => q.t === "keys")).toBe(false);
+    expect(B.e2ee.keyring.size).toBe(0);
+    close();
+  });
+
+  it("a malformed want (an all-zero X25519 key) is dropped, never an unhandled rejection (P-SF2b)", async () => {
+    const { h, mk, close } = tabs();
+    const A = mk(true);
+    const seen: unknown[] = [];
+    const proc = (globalThis as { process?: { on(e: string, l: (x: unknown) => void): void; off(e: string, l: (x: unknown) => void): void } }).process;
+    const onRej = (e: unknown) => seen.push(e);
+    const onEv = (e: { reason?: unknown; preventDefault?: () => void }) => {
+      e.preventDefault?.();
+      seen.push(e.reason);
+    };
+    const g = globalThis as { addEventListener?: (t: string, l: typeof onEv) => void; removeEventListener?: (t: string, l: typeof onEv) => void };
+    if (proc?.on) proc.on("unhandledRejection", onRej);
+    else g.addEventListener?.("unhandledrejection", onEv);
+    try {
+      const st = A.e2ee.getState();
+      const who = hex(sha256(utf8(JSON.stringify(["ember-e2ee:v1:tab-who", st.userId, st.orgId, st.chainGen]))));
+      for (const l of A.ch.ls) l({ data: { t: "want", from: "evil", locks: [], who, req: "r1", pub: new Uint8Array(32) } });
+      await tick(50);
+    } finally {
+      if (proc?.off) proc.off("unhandledRejection", onRej);
+      else g.removeEventListener?.("unhandledrejection", onEv);
+    }
+    expect(seen).toEqual([]);
+    expect(A.e2ee.locked).toBe(false);
+    expect(h.queue.some((q) => q.t === "keys")).toBe(false);
     close();
   });
 });

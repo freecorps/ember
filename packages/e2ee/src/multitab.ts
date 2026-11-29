@@ -18,18 +18,28 @@
  *   again) and drops its own request in flight. A remote lock is not sent back.
  *
  * Locks win over deliveries in flight, without trusting the channel's ordering. Every lock has a random id; every
- * tab keeps the ids of the locks it saw (its own and the others', the last `LOCK_IDS_SENT` of them go in EVERY
- * message, and a new tab learns them by `hello`). A tab that learns of a lock it had not seen, from any message (the
+ * tab keeps the ids of the locks it saw (its own and the others', up to `LOCK_IDS_KEPT`), ALL of them go in EVERY
+ * message, and a new tab learns them by `hello`. A tab that learns of a lock it had not seen, from any message (the
  * lock itself, a `want`, a `keys`, an `unlocked` or a reply to `hello`), treats it as that lock: it drops its request
  * in flight and, unlocked, locks itself and passes the id on (to tabs opened after the lock, which never got it). So:
  * a tab that has not seen a lock the asker saw locks on its `want` instead of answering; an answer from a tab that saw
  * a lock the asker had not is dropped; an `unlocked` that misses a lock the receiver saw (sent before it) starts no
  * request; and an answer is imported only if no lock reached the asking tab since it asked (its lock count and
  * `unlockGeneration` are checked in the same synchronous section as the import). So after a `lock()` in any tab, no
- * tab stays unlocked by keys that were in flight, whatever order the messages arrive in. Limits: a tab remembers the
- * last `LOCK_IDS_KEPT` ids (one older than that, seen again, counts as new: one spurious lock, never a missed one),
- * and a lock is learned only through a tab that saw it (a tab that missed it locks when the lock message, or any
- * message carrying its id, reaches it).
+ * tab stays unlocked by keys that were in flight, whatever order the messages arrive in.
+ *
+ * A new tab learns the past locks from the replies to its `hello`; that drops the request it started with, so an
+ * unlocked tab answers a `hello` with `unlocked` (its lock ids, all older than its unlock: an unlocked tab that learns
+ * of a lock locks) and the new tab asks again, with those ids in its `want`. A tab that has not seen one of them still
+ * locks on that `want` instead of answering. Only a lock newer than the answering tab's unlock stops an answer.
+ *
+ * Limits: a tab remembers the last `LOCK_IDS_KEPT` ids (an older one, seen again, counts as new: one spurious lock,
+ * never a missed one). The guarantee above holds while a tab has learned fewer than `LOCK_IDS_KEPT` lock ids since
+ * the lock in question: past that, the lock's id is gone from its messages, and a tab that has not seen that lock
+ * (unlocked from before it, the lock message still in flight to it) is no longer told of it by them. Every
+ * `lock()`, also in a tab already locked, is a new id (reusing one is not safe without ordering: a tab that unlocked
+ * after it, its `unlocked` still in flight, would ignore it). A lock is learned only through a tab that saw it (a
+ * tab that missed it locks when the lock message, or any message carrying its id, reaches it).
  *
  * What it does not protect against: code running in the origin (an XSS, a malicious dependency). Such code can read
  * the keys in RAM of the tab it runs in, and also, from ANY tab of the origin and without user interaction, ask an
@@ -89,17 +99,17 @@ type Msg = { from: string; locks: string[] } & (
   | { t: "keys"; to: string; who: string; req: string; enc: Uint8Array; ct: Uint8Array }
 );
 
-/** Lock ids a tab remembers, and how many of the latest go in each message. */
+/** Lock ids a tab remembers: every one of them goes in each message (32 hex characters each, ~33 KiB at most). */
 const LOCK_IDS_KEPT = 1024;
-const LOCK_IDS_SENT = 64;
 
 const INFO = utf8("ember-e2ee:v1:tab-keys");
 const isStr = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 256;
 const isBytes = (x: unknown, max: number): x is Uint8Array => x instanceof Uint8Array && x.length > 0 && x.length <= max;
-const isLockIds = (x: unknown): x is string[] => Array.isArray(x) && x.length <= LOCK_IDS_SENT && x.every((i) => typeof i === "string" && i.length === 32);
+const isLockIds = (x: unknown): x is string[] => Array.isArray(x) && x.length <= LOCK_IDS_KEPT && x.every((i) => typeof i === "string" && i.length === 32);
 
 /** Who a tab is, for the others: user, org and chain generation, hashed (not secret, just compact). */
-const whoOf = (u: E2eeUnlock): string => hex(sha256(utf8(JSON.stringify(["ember-e2ee:v1:tab-who", u.userId, u.org.state.orgId, u.org.state.chainGen]))));
+const whoOf = (u: E2eeUnlock): string => whoHash(u.userId, u.org.state.orgId, u.org.state.chainGen);
+const whoHash = (userId: string, orgId: string, chainGen: number): string => hex(sha256(utf8(JSON.stringify(["ember-e2ee:v1:tab-who", userId, orgId, chainGen]))));
 const aadOf = (who: string, req: string, from: string, to: string): Bytes => utf8(JSON.stringify([who, req, from, to]));
 /** `u` is the identity `e2ee` is unlocked with (user, org and chain generation). */
 const unlockedAs = (e2ee: E2eeClient, u: E2eeUnlock): boolean => {
@@ -136,7 +146,7 @@ export function e2eeMultiTab(e2ee: E2eeClient, o: E2eeMultiTabOptions): E2eeMult
   let locks = 0;
   let pending: { req: string; who: string; secretKey: Bytes; done: (ok: boolean) => void; timer: ReturnType<typeof setTimeout>; locks: number; gen: number } | null = null;
 
-  const recent = (): string[] => [...known].slice(-LOCK_IDS_SENT);
+  const recent = (): string[] => [...known];
   const remember = (lid: string) => {
     known.add(lid);
     if (known.size > LOCK_IDS_KEPT) known.delete(known.values().next().value!);
@@ -208,17 +218,24 @@ export function e2eeMultiTab(e2ee: E2eeClient, o: E2eeMultiTabOptions): E2eeMult
     const had = recent();
     learn(m.locks);
     switch (m.t) {
-      case "hello":
-        if (known.size) post({ t: "locks", from: id });
+      case "hello": {
+        // Unlocked: `unlocked` carries the lock ids too, and the new tab asks again once it knows them.
+        const st = e2ee.getState();
+        if (!st.locked && st.userId !== null && st.orgId !== null && st.chainGen !== null) post({ t: "unlocked", from: id, who: whoHash(st.userId, st.orgId, st.chainGen) });
+        else if (known.size) post({ t: "locks", from: id });
         return;
-      case "unlocked":
+      }
+      case "unlocked": {
         // Sent before a lock this tab saw (its ids miss one): stale, asks nothing.
-        if (o.autoUnlock !== false && e2ee.locked && isStr(m.who) && had.every((i) => m.locks.includes(i))) void requestUnlock();
+        const theirs = new Set(m.locks);
+        if (o.autoUnlock !== false && e2ee.locked && isStr(m.who) && had.every((i) => theirs.has(i))) void requestUnlock().catch(() => {});
         return;
+      }
+      // A malformed message (a bad key, a sealing or an import that throws) is dropped, never an unhandled rejection.
       case "want":
-        return void answer(m);
+        return void answer(m).catch(() => {});
       case "keys":
-        return void receive(m);
+        return void receive(m).catch(() => {});
     }
   };
 
@@ -288,7 +305,7 @@ export function e2eeMultiTab(e2ee: E2eeClient, o: E2eeMultiTabOptions): E2eeMult
   });
   const offUnlock = e2ee.onUnlock((u) => post({ t: "unlocked", from: id, who: whoOf(u) }));
   post({ t: "hello", from: id });
-  if (o.autoUnlock !== false && e2ee.locked) void requestUnlock();
+  if (o.autoUnlock !== false && e2ee.locked) void requestUnlock().catch(() => {});
 
   return {
     requestUnlock,
