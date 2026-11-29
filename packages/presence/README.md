@@ -105,6 +105,10 @@ The shard relays ciphertext; it still sees who is in which room, when, and how b
 or replay a message of the same sender within the room and epoch (ephemeral data), or show it as another connection
 of that same user. A member without the key sees the others with `state: undefined` and none of their messages.
 
+The sender binding holds against the shard **alone**. The room key is shared by every member (AES-GCM, no signature):
+a member who holds it can seal a message naming another member as the sender, and a shard colluding with that member
+can deliver it as the other member's. If a member's word must be bound to them, sign the payload yourself.
+
 ## What you get
 
 - **Members** are the room's sockets (one per socket: tabs of the same identity sharing a socket with `multiTab` are

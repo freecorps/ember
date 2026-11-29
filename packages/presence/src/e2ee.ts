@@ -20,8 +20,11 @@
 // What the shard still sees: who is in which room and when (the channel name, the members' identities from their
 // tokens), the size and timing of each message (a cursor move is a small message; pad your state if its length
 // matters). It can drop, delay or replay a message of the same sender within the same room and epoch (ephemeral data:
-// a replayed cursor is a stale position), and attribute it to another connection of that same user; it cannot read,
-// forge or re-attribute one to another user. WebCrypto only (browsers, Workers, React Native with a polyfill).
+// a replayed cursor is a stale position), and attribute it to another connection of that same user; on its own it
+// cannot read, forge or re-attribute one to another user. That holds against the shard ALONE: the room key is shared
+// (AES-GCM, no signature), so a member who holds it can seal a message with another member as the sender in the AAD,
+// and a shard colluding with that member can deliver it as that other member's. Sign payloads yourself if a member's
+// word must be bound to them. WebCrypto only (browsers, Workers, React Native with a polyfill).
 
 import { v } from "@freecorps/ember-values";
 import type { ChannelDefinition, ChannelRequest, Identity } from "@freecorps/ember-server";
