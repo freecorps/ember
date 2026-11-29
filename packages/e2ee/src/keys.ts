@@ -4,7 +4,8 @@
  *
  * ## Scope secrets
  * Every `(scope, epoch)` key, the org's own (`org:<orgId>`, epochs by `rotate_org_epoch`) included, is ONE 32-byte
- * secret from which HKDF-SHA256 derives, under distinct labels:
+ * secret from which HKDF-SHA256 derives, with an `info` that is the canonical encoding of `(orgId, scope, epoch)`
+ * under distinct labels (a secret reused for another org, scope or epoch derives unrelated keys):
  * - the symmetric Scope Key (`"ember-e2ee:v1:scope:sym"`): what `scope-aes-gcm` envelopes and symmetric keyboxes /
  *   grants are wrapped under;
  * - the HPKE key pair (`"ember-e2ee:v1:scope:hpke:<kem>"`, RFC 9180 DeriveKeyPair, X25519 or X-Wing by the org's
@@ -28,15 +29,17 @@ import { HPKE_CLASSIC, HPKE_PQ_HYBRID, hpkeOpen, hpkeSeal, type HpkeSuite } from
 import { randomBytes, type CryptoProvider } from "./crypto/provider.ts";
 import type { SignatureSuite } from "./crypto/ed25519.ts";
 import type { E2eeKeyResolver, E2eeOpenKey, E2eeSealKey } from "./envelope-crypto.ts";
-import { assertBytes, decryptFailed, guardAsync, invalidInput } from "./errors.ts";
+import { GCM_TAG_LENGTH } from "./crypto/aes.ts";
+import { assertBytes, authFailureAs, decryptFailed, invalidInput } from "./errors.ts";
 import { symUnwrap, symWrap } from "./sym-wrap.ts";
-import type { OrgChainState, VerifiedOrgChain } from "./sigchain.ts";
+import type { OrgChainState, OrgScope, VerifiedOrgChain } from "./sigchain.ts";
 
 export type { KemKey, KemName };
 
 export const SCOPE_SECRET_LENGTH = 32;
-const SYM_INFO = utf8("ember-e2ee:v1:scope:sym");
+const SYM_INFO_LABEL = "ember-e2ee:v1:scope:sym";
 const HPKE_INFO_PREFIX = "ember-e2ee:v1:scope:hpke:";
+const SCOPE_REF: Kind = { struct: [["orgId", "str"], ["scope", "str"], ["epoch", "u64"]] };
 const KEYBOX_INFO = utf8("ember-e2ee:v1:keybox");
 const KEYBOX_SYM_INFO = utf8("ember-e2ee:v1:keybox:sym");
 const KEYBOX_AAD_LABEL = "ember-e2ee:v1:keybox";
@@ -52,12 +55,23 @@ export const newScopeSecret = (): Bytes => randomBytes(SCOPE_SECRET_LENGTH);
 /** What a scope secret yields. Zeroize with `zeroizeScopeKeys` when done. */
 export type ScopeKeys = { kem: KemName; scopeKey: Bytes; publicKey: Bytes; secretKey: Bytes };
 
-/** Derives the Scope Key and the HPKE key pair of a scope secret (see the module comment). */
-export function deriveScopeKeys(secret: Uint8Array, kem: KemName): ScopeKeys {
+/** Which `(scope, epoch)` of which org a secret is for: part of every key derived from it. */
+export type ScopeRef = { orgId: string; scope: string; epoch: number };
+
+const scopeInfo = (label: string, ref: ScopeRef): Bytes =>
+  codecGuard(
+    () => encodeLabeled(label, SCOPE_REF, { orgId: ref.orgId, scope: ref.scope, epoch: ref.epoch }),
+    () => invalidInput("keybox", "format"),
+  );
+
+/** Derives the Scope Key and the HPKE key pair of a scope secret for `(orgId, scope, epoch)` (see the module comment). */
+export function deriveScopeKeys(secret: Uint8Array, kem: KemName, ref: ScopeRef): ScopeKeys {
   assertBytes(secret, SCOPE_SECRET_LENGTH, "secretKey");
   if (!(KEM_NAMES as readonly string[]).includes(kem)) throw invalidInput("keybox", "format");
-  const scopeKey = hkdf(secret, undefined, SYM_INFO, 32);
-  const seed = hkdf(secret, undefined, utf8(HPKE_INFO_PREFIX + kem), 32);
+  const symInfo = scopeInfo(SYM_INFO_LABEL, ref);
+  const hpkeInfo = scopeInfo(HPKE_INFO_PREFIX + kem, ref);
+  const scopeKey = hkdf(secret, undefined, symInfo, 32);
+  const seed = hkdf(secret, undefined, hpkeInfo, 32);
   try {
     const kp = hpkeSuiteOf(kem).kem.deriveKeyPair(seed);
     return { kem, scopeKey, publicKey: kp.publicKey, secretKey: kp.secretKey };
@@ -70,9 +84,9 @@ export const zeroizeScopeKeys = (k: ScopeKeys | undefined): void => {
   if (k) zeroize(k.scopeKey, k.secretKey);
 };
 
-/** The public key a scope secret publishes (what `create_scope` / `rotate_*_epoch` sign). */
-export function scopePublicKey(secret: Uint8Array, kem: KemName): KemKey {
-  const k = deriveScopeKeys(secret, kem);
+/** The public key a scope secret publishes for `(orgId, scope, epoch)` (what `create_scope` / `rotate_*_epoch` sign). */
+export function scopePublicKey(secret: Uint8Array, kem: KemName, ref: ScopeRef): KemKey {
+  const k = deriveScopeKeys(secret, kem, ref);
   try {
     return { kem, publicKey: new Uint8Array(k.publicKey) };
   } finally {
@@ -150,16 +164,19 @@ export async function openKeybox(c: KeyboxContext, wrapped: Uint8Array, key: Key
   try {
     if (isHpkeRecipient(c.recipient)) {
       if (!("secretKey" in key)) throw invalidInput("key", "mismatch");
+      // The unwrap key is of the KEM the chain signed for this epoch, or it is not this keybox's key.
+      if (key.kem !== c.kem) throw failed();
       const suite = hpkeSuiteOf(key.kem);
       const nEnc = suite.kem.nEnc;
-      if (wrapped.length !== nEnc + SCOPE_SECRET_LENGTH + 16) throw failed();
-      secret = await guardAsync(() => hpkeOpen(suite, key.secretKey, wrapped.subarray(0, nEnc), wrapped.subarray(nEnc), { info: KEYBOX_INFO, aad, ...(options.provider ? { provider: options.provider } : {}) }), failed);
+      if (wrapped.length !== nEnc + SCOPE_SECRET_LENGTH + GCM_TAG_LENGTH) throw failed();
+      // An authentication failure inside HPKE is this keybox's failure (stage `keybox`); a caller's bad key stays an input error.
+      secret = await authFailureAs(() => hpkeOpen(suite, key.secretKey, wrapped.subarray(0, nEnc), wrapped.subarray(nEnc), { info: KEYBOX_INFO, aad, ...(options.provider ? { provider: options.provider } : {}) }), failed);
     } else {
       if (!("scopeKey" in key)) throw invalidInput("key", "mismatch");
       secret = await symUnwrap(key.scopeKey, KEYBOX_SYM_INFO, wrapped, aad, SCOPE_SECRET_LENGTH, failed, options.provider);
     }
     if (secret.length !== SCOPE_SECRET_LENGTH) throw failed();
-    const derived = scopePublicKey(secret, c.kem);
+    const derived = scopePublicKey(secret, c.kem, c);
     if (derived.publicKey.length !== expect.publicKey.length || !constantTimeEqual(derived.publicKey, expect.publicKey)) throw failed();
     return copy(secret);
   } finally {
@@ -172,53 +189,83 @@ export async function openKeybox(c: KeyboxContext, wrapped: Uint8Array, key: Key
 /** A keybox ready to publish (`e2eeComponent` `keyboxes.publish`). */
 export type KeyboxRow = { scope: string; epoch: number; recipient: KeyboxRecipient; recipientKey: string; wrapped: Bytes };
 
+/** The verified org a distribution reads: its state and the policy the client enforces. */
+type VerifiedOrgView = Pick<VerifiedOrgChain, "state" | "effectivePolicy">;
+
+/** The signed public key of `(scope, epoch)`, after checking that `secret` derives it (constant time). */
+function signedScopeKey(v: VerifiedOrgView, scope: string, epoch: number, secret: Uint8Array): { sc: OrgScope; expect: KemKey } {
+  const sc = v.state.scopes.get(scope);
+  const expect = sc?.epochs.get(epoch);
+  if (!sc || !expect) throw invalidInput("keybox", "mismatch");
+  const pub = scopePublicKey(secret, expect.kem, { orgId: v.state.orgId, scope, epoch });
+  if (!constantTimeEqual(pub.publicKey, expect.publicKey)) throw invalidInput("keybox", "mismatch");
+  return { sc, expect };
+}
+
 /**
  * Seals `(scope, epoch)`'s secret for every ACTIVE member of the verified org (forward revocation: after a
  * `remove_member` and `rotate_*_epoch`, the new epoch reaches only who is still in), or only for `userIds` (a team
  * scope; each must be an active member). With admin recovery on in the policy the client enforces and a corporate
  * scope, the Org Recovery Key gets a keybox too. The secret must derive the public key the chain signed.
+ *
+ * Under a `pq-hybrid` enforced policy every recipient key must be X-Wing: a member whose signed User Key is still
+ * X25519 (added before the org went `pq-hybrid`) is refused (`E2eeInvalidInput { what: "keybox", reason: "suite" }`)
+ * until they publish an X-Wing key (`add_member_key` with a new `keyVersion`), never sealed for classically.
+ *
+ * `keyboxes.publish` takes at most `E2EE_COMPONENT_LIMITS.keyboxesPerPublish` (500) rows per call: a larger org
+ * splits the returned rows (the recovery row included) into batches of at most 500 and publishes (and retries) each
+ * batch; each row replaces only its own `(recipient, scope, epoch)`, so batches are independent and idempotent.
  */
-export async function sealForMembers(
-  verified: Pick<VerifiedOrgChain, "state" | "effectivePolicy">,
-  o: { scope: string; epoch: number; secret: Uint8Array; userIds?: readonly string[]; provider?: CryptoProvider },
-): Promise<KeyboxRow[]> {
+export async function sealForMembers(verified: VerifiedOrgView, o: { scope: string; epoch: number; secret: Uint8Array; userIds?: readonly string[]; provider?: CryptoProvider }): Promise<KeyboxRow[]> {
   const s = verified.state;
-  const sc = s.scopes.get(o.scope);
-  const expect = sc?.epochs.get(o.epoch);
-  if (!sc || !expect) throw invalidInput("keybox", "mismatch");
-  const pub = scopePublicKey(o.secret, expect.kem);
-  if (!constantTimeEqual(pub.publicKey, expect.publicKey)) throw invalidInput("keybox", "mismatch");
-  const ids = o.userIds ?? [...s.members.keys()];
-  const out: KeyboxRow[] = [];
-  for (const userId of ids) {
-    const m = s.members.get(userId);
-    if (!m || s.removed.has(userId)) throw invalidInput("keybox", "mismatch");
-    const recipient: KeyboxRecipient = { kind: "user", userId, keyVersion: m.keyVersion };
-    const wrapped = await sealKeybox({ orgId: s.orgId, scope: o.scope, epoch: o.epoch, kem: expect.kem, recipient }, o.secret, { publicKey: m.userKey }, o);
-    out.push({ scope: o.scope, epoch: o.epoch, recipient, recipientKey: recipientKey(recipient), wrapped });
+  // One snapshot of the secret for the check and every row (the caller's buffer may change across the awaits).
+  const secret = copy(o.secret);
+  try {
+    assertBytes(secret, SCOPE_SECRET_LENGTH, "secretKey");
+    const { sc, expect } = signedScopeKey(verified, o.scope, o.epoch, secret);
+    const pqOnly = verified.effectivePolicy.suite === "pq-hybrid";
+    const ids = o.userIds ?? [...s.members.keys()].filter((id) => !s.removed.has(id));
+    const members = ids.map((userId) => {
+      const m = s.members.get(userId);
+      if (!m || s.removed.has(userId)) throw invalidInput("keybox", "mismatch");
+      if (pqOnly && m.userKey.kem !== "x-wing") throw invalidInput("keybox", "suite");
+      return m;
+    });
+    const out: KeyboxRow[] = [];
+    for (const m of members) {
+      const recipient: KeyboxRecipient = { kind: "user", userId: m.userId, keyVersion: m.keyVersion };
+      const wrapped = await sealKeybox({ orgId: s.orgId, scope: o.scope, epoch: o.epoch, kem: expect.kem, recipient }, secret, { publicKey: m.userKey }, o);
+      out.push({ scope: o.scope, epoch: o.epoch, recipient, recipientKey: recipientKey(recipient), wrapped });
+    }
+    const p = verified.effectivePolicy;
+    if (p.adminRecovery && p.recoveryKey && sc.corporate) out.push(await sealRecoveryKeybox(verified, { scope: o.scope, epoch: o.epoch, secret, ...(o.provider ? { provider: o.provider } : {}) }));
+    return out;
+  } finally {
+    zeroize(secret);
   }
-  const p = verified.effectivePolicy;
-  if (p.adminRecovery && p.recoveryKey && sc.corporate) out.push(await sealRecoveryKeybox(verified, { scope: o.scope, epoch: o.epoch, secret: o.secret, ...(o.provider ? { provider: o.provider } : {}) }));
-  return out;
 }
 
 /**
  * Org Admin Recovery (docs/design/e2ee.md §6.1.5, opt-in): the extra keybox of a corporate scope for the Org
- * Recovery Key. Refused unless the policy the client enforces has `adminRecovery: true` with a recovery key and the
- * scope is corporate.
+ * Recovery Key. Refused unless the policy the client enforces has `adminRecovery: true` with a recovery key, the
+ * scope is corporate and the secret derives the public key the chain signed for `(scope, epoch)` (a wrong epoch's
+ * secret would otherwise replace a good recovery row with one `reissueAccess` cannot use).
  */
-export async function sealRecoveryKeybox(
-  verified: Pick<VerifiedOrgChain, "state" | "effectivePolicy">,
-  o: { scope: string; epoch: number; secret: Uint8Array; provider?: CryptoProvider },
-): Promise<KeyboxRow> {
+export async function sealRecoveryKeybox(verified: VerifiedOrgView, o: { scope: string; epoch: number; secret: Uint8Array; provider?: CryptoProvider }): Promise<KeyboxRow> {
   const s = verified.state;
   const p = verified.effectivePolicy;
-  const sc = s.scopes.get(o.scope);
-  const expect = sc?.epochs.get(o.epoch);
-  if (!p.adminRecovery || !p.recoveryKey || !sc || !sc.corporate || !expect) throw invalidInput("keybox", "mismatch");
-  const recipient: KeyboxRecipient = { kind: "recovery" };
-  const wrapped = await sealKeybox({ orgId: s.orgId, scope: o.scope, epoch: o.epoch, kem: expect.kem, recipient }, o.secret, { publicKey: p.recoveryKey }, o);
-  return { scope: o.scope, epoch: o.epoch, recipient, recipientKey: recipientKey(recipient), wrapped };
+  const secret = copy(o.secret);
+  try {
+    assertBytes(secret, SCOPE_SECRET_LENGTH, "secretKey");
+    const { sc, expect } = signedScopeKey(verified, o.scope, o.epoch, secret);
+    if (!p.adminRecovery || !p.recoveryKey || !sc.corporate) throw invalidInput("keybox", "mismatch");
+    if (p.suite === "pq-hybrid" && p.recoveryKey.kem !== "x-wing") throw invalidInput("keybox", "suite");
+    const recipient: KeyboxRecipient = { kind: "recovery" };
+    const wrapped = await sealKeybox({ orgId: s.orgId, scope: o.scope, epoch: o.epoch, kem: expect.kem, recipient }, secret, { publicKey: p.recoveryKey }, o);
+    return { scope: o.scope, epoch: o.epoch, recipient, recipientKey: recipientKey(recipient), wrapped };
+  } finally {
+    zeroize(secret);
+  }
 }
 
 /**
@@ -229,7 +276,7 @@ export async function sealRecoveryKeybox(
  * signed recovery key.
  */
 export async function reissueAccess(
-  verified: Pick<VerifiedOrgChain, "state" | "effectivePolicy">,
+  verified: VerifiedOrgView,
   o: { userId: string; recovery: { kem: KemName; secretKey: Uint8Array }; boxes: readonly { scope: string; epoch: number; wrapped: Uint8Array }[]; provider?: CryptoProvider },
 ): Promise<KeyboxRow[]> {
   const s: OrgChainState = verified.state;
@@ -239,6 +286,7 @@ export async function reissueAccess(
   if (!constantTimeEqual(own, p.recoveryKey.publicKey)) throw invalidInput("key", "mismatch");
   const m = s.members.get(o.userId);
   if (!m || s.removed.has(o.userId)) throw invalidInput("keybox", "mismatch");
+  if (p.suite === "pq-hybrid" && m.userKey.kem !== "x-wing") throw invalidInput("keybox", "suite");
   const out: KeyboxRow[] = [];
   for (const b of o.boxes) {
     const sc = s.scopes.get(b.scope);
@@ -258,7 +306,7 @@ export async function reissueAccess(
 
 // ----------------------------------------------------------------------------------------------- keyring
 
-type ScopeEntry = ScopeKeys & { secret: Bytes };
+type ScopeEntry = ScopeKeys & { secret: Bytes; orgId: string };
 
 /**
  * The client's keys in memory: scope secrets per `(scope, epoch)` (with their derived keys), User Keys per version
@@ -272,14 +320,15 @@ export class E2eeKeyring {
   private readonly signers = new Map<string, { suite: SignatureSuite; secretKey: Bytes }>();
   private readonly listeners = new Set<() => void>();
 
-  /** Adds `(scope, epoch)`'s secret (copied). */
-  addScope(scope: string, epoch: number, secret: Uint8Array, kem: KemName): void {
-    const k = deriveScopeKeys(secret, kem);
+  /** Adds the secret of `(orgId, scope, epoch)` (copied; its keys are derived for that org, scope and epoch). */
+  addScope(ref: ScopeRef, secret: Uint8Array, kem: KemName): void {
+    const { scope, epoch } = ref;
+    const k = deriveScopeKeys(secret, kem, ref);
     let m = this.scopes.get(scope);
     if (!m) this.scopes.set(scope, (m = new Map()));
     const prev = m.get(epoch);
     if (prev) zeroize(prev.secret, prev.scopeKey, prev.secretKey);
-    m.set(epoch, { ...k, secret: copy(secret) });
+    m.set(epoch, { ...k, secret: copy(secret), orgId: ref.orgId });
   }
 
   hasScope(scope: string, epoch: number): boolean {
@@ -306,8 +355,9 @@ export class E2eeKeyring {
 
   /** The key `sealEnvelope` takes for the latest (or the given) epoch of `scope`. */
   sealKey(scope: string, epoch = this.latestEpoch(scope)): { epoch: number; key: E2eeSealKey } | undefined {
-    const e = epoch === undefined ? undefined : this.scopes.get(scope)?.get(epoch);
-    return e && epoch !== undefined ? { epoch, key: { wkm: "scope-aes-gcm", scopeKey: copy(e.scopeKey) } } : undefined;
+    if (epoch === undefined) return undefined;
+    const e = this.scopes.get(scope)?.get(epoch);
+    return e ? { epoch, key: { wkm: "scope-aes-gcm", scopeKey: copy(e.scopeKey) } } : undefined;
   }
 
   /** A resolver for `openEnvelope`: the Scope Key, or (zero-access envelopes) the scope's HPKE secret key. */
@@ -369,7 +419,11 @@ export class E2eeKeyring {
     }
   }
 
-  /** Called after every `clear()` (PR 5's `multiTab` tells the other tabs from here). */
+  /**
+   * Called after every `clear()` (PR 5's `multiTab` tells the other tabs from here). Listeners outlive `clear()` and
+   * so outlive the identity: they must be identity-agnostic (a broadcast "keys gone", never a closure over the
+   * previous user's data). Unsubscribe with the returned function.
+   */
   onClear(cb: () => void): () => void {
     this.listeners.add(cb);
     return () => this.listeners.delete(cb);
