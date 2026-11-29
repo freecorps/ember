@@ -709,7 +709,7 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
   - *Desvios:* o `multiTab` do e2ee é `packages/e2ee/src/multitab.ts` (o §8.3 citava `packages/client/src/multitab.ts`, que é o hub de sockets e fica sem cripto). Mutation restaurada do storage depois de um restart não roda update otimista (só há ciphertext; a PR 6 pode decifrar no boot). O cache de TanStack é purgado a cada lock (`E2eeProvider queryClient`), não cifrado.
   - *Gancho da PR 6:* `verifyDecoded` (conferir `_bi_*` contra os campos decifrados) e `sealExtras` (calcular `_bi_*` ao selar), sem implementação.
   - *Erros novos:* `E2eeLocked { reason: "locked" | "cancelled" }`, `E2eePolicyRefused { reason: "downgrade" | "org" }`; rótulos `manifest`, `scope`, `session`, `tab` em `E2eeInvalidInput`.
-  - *Medido (§12.2 item 1, E2EE desligado; tabela no corpo da PR):* bundle do `EmberClient` sem plugin +0,9 KiB gzip; hot path e ponta a ponta dentro do ruído.
+  - *Medido (§12.2 item 1, E2EE desligado; tabela no corpo da PR):* bundle do `EmberClient` sem plugin +991 B gzip (on-load, split; 27.388 → 28.379 B); hot path e ponta a ponta dentro de ±3% (o engine não mudou).
 
 #### PR 6 — Offline, Pesquisa Completa (Cifrada + Mista) e Blind Indexes
 - **Objetivo:** Garantir busca completa em tabelas 100% plaintext, 100% cifradas e **mistas**, com zero plaintext no disco da Web por padrão.
