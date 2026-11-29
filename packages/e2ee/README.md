@@ -430,7 +430,8 @@ agree. `kt.submit` fetches the witness's `GET <base>/policy` and compares; a mis
   witness that was down, with backoff, without waiting for another append (also one that answers but not its
   `GET /policy`); a missing secret is a configuration error (`kt.status`: `config` / `secret`), not retried. The
   witness's policy carries its submission bounds (`limits.epochs`, `updatesPerEpoch`, `linksPerUpdate`): the batch
-  and the relay stay under them (`kt.status` shows a `mismatch` when they are below the install's).
+  and the relay stay under them (`kt.status` shows a `mismatch` when they are below the install's, with `status: "ok"`:
+  informative, the batch adapts; `config` is kept for a difference that gates it).
 - Turning KT on in an install that already has users: set `kt.legacyUntil` (and the same on the witness and the
   clients): until then a never-mapped entity's first entry needs no assertion (links appended before KT carry none).
 - `KtResult.timestamp` is the STH's time: there is no heartbeat, so a "verified" head may be old; bound its age where
