@@ -52,13 +52,21 @@ export const send = mutation({
 ## E2EE tables
 
 `_e2ee` is never stored: a row keeps its summary `{ __e2ee: 1, scope, epoch, wkm, bytes, kc }` (`kc`: the first 8 bytes
-of the key commitment, so a re-seal shows as a change), and blind indexes (`_bi_*`) are `"[redacted]"`. For a mixed
-(`optional`) table, `e2eeAuditRedactor({ fields })` also redacts the encrypted fields of its plaintext documents, and
-summarizes an envelope nested in any value:
+of the key commitment, so a re-seal shows as a change), and blind indexes (`_bi_*`) are `"[redacted]"`. An `.e2ee()`
+table is redacted **by default**: `auditTriggers` reads its encrypted fields from the schema's manifest (the engine
+hands it the table's entry) and applies `e2eeAuditRedactor` itself, so the encrypted fields of a plaintext document of a
+mixed (`optional`) table are `"[redacted]"` and an envelope nested in any value is summarized. `e2eeAuditRedactor` stays
+for a table that is not `.e2ee()` but holds envelopes or secrets of its own:
 
 ```ts
-auditTriggers(components.audit, { tables: { messages: e2eeAuditRedactor({ fields: ["subject", "body"] }) } });
+auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRedactor({ redact: ["payload"] }) } });
 ```
+
+> **History from before sealing stays.** Rows written before a table was declared `.e2ee()`, before its documents were
+> sealed (PR 7's migration seals documents that were in clear) or before this version keep the plaintext values they
+> recorded, in the shard **and in the R2 archives** (gzip NDJSON, kept as long as your bucket keeps them). Redaction
+> applies to new rows only. Purge or rewrite them yourself if that matters (delete the archive objects, and the rows
+> by `table`); a purge on migration is a follow-up of PR 7 (`ember e2ee migrate`).
 
 ## Reading
 

@@ -5,8 +5,10 @@
 // Always on (`auditDiff`): a top-level `_e2ee` is recorded as its summary `{ __e2ee: 1, scope, epoch, wkm, bytes, kc }`
 // (`bytes`: the ciphertext's length; `kc`: the first 8 bytes of the key commitment in hex, so a re-seal shows as a
 // change), anything else under `_e2ee` as "[redacted]", and every `_bi_*` (blind index) as "[redacted]".
-// Opt-in per table (`e2eeAuditRedactor`): the table's encrypted fields are redacted even in clear, and an envelope
-// anywhere in a value (a component's `sealed` field, an envelope inside an object) is replaced by its summary.
+// For every `.e2ee()` table, by default (`auditTriggers` binds to the table's manifest), and opt-in for any other table
+// (`e2eeAuditRedactor`): the table's encrypted fields are redacted even in clear, and an envelope anywhere in a value
+// (a component's `sealed` field, an envelope inside an object) is replaced by its summary. Rows written before (before
+// a table was `.e2ee()`, before PR 7's migration sealed its documents) keep what they recorded, archives included.
 // Pure module: no Cloudflare or Node APIs; only the envelope contract (`@freecorps/ember-server/e2ee-envelope`).
 
 import { isE2eeEnvelope, type E2eeEnvelope } from "@freecorps/ember-server/e2ee-envelope";

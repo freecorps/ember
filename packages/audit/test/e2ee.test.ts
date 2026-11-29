@@ -71,11 +71,14 @@ describe("auditTriggers on an .e2ee() table", () => {
     expect(text).not.toContain("$bytes");
   });
 
-  test("with e2eeAuditRedactor, the encrypted fields of a plaintext document of a mixed table are redacted", async () => {
-    const plainLog = setup();
-    await plainLog.ember.mutation(unsafeRef<"mutation">("notes:clear"), {});
-    // Without the redactor the plaintext document is audited as it is (E2EE is off for it).
-    expect((await plainLog.rows())[0]!.diff).toMatchObject({ title: { to: "salary review" } });
+  test("an .e2ee() table is redacted by default: the encrypted fields of a plaintext document of a mixed table never land", async () => {
+    // Review of PR 8 (S6): `notes: true` (no redactor listed) used to keep "salary review" in the audit history.
+    const byDefault = setup();
+    await byDefault.ember.mutation(unsafeRef<"mutation">("notes:clear"), {});
+    expect((await byDefault.rows())[0]!.diff).toEqual({ owner: { to: "bo" }, title: { to: REDACTED }, body: { to: REDACTED } });
+    expect(encodeJson(await byDefault.rows())).not.toContain("salary");
+    // A table without .e2ee() is audited as it is.
+    expect(auditDiff(null, { label: "salary review" })).toMatchObject({ diff: { label: { to: "salary review" } } });
     const { ember, rows } = setup(redacting);
     await ember.mutation(unsafeRef<"mutation">("notes:clear"), {});
     expect((await rows())[0]!.diff).toEqual({ owner: { to: "bo" }, title: { to: REDACTED }, body: { to: REDACTED } });
