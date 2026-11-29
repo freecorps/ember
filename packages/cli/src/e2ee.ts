@@ -180,11 +180,13 @@ export function e2eeModule(manifest: EmberManifest, module?: string): string {
 }
 
 /** Tagged-JSON admin call (bytes and int64 survive, unlike `ember run`'s plain JSON). */
-export async function adminCall<T>(o: Pick<E2eeCliOptions, "url" | "adminToken" | "fetch" | "as">, fn: string, args: Record<string, unknown>, shard: string): Promise<T> {
+export async function adminCall<T>(o: Pick<E2eeCliOptions, "url" | "adminToken" | "fetch" | "as">, fn: string, args: Record<string, unknown>, shard: string, signal?: AbortSignal): Promise<T> {
   const res = await (o.fetch ?? fetch)(apiUrl(checkCredentialUrl(o.url), "/api/_ember/run"), {
     method: "POST",
     headers: { authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
     body: encodeJson({ fn, args, shard, ...(o.as ? { as: { subject: o.as } } : {}) }),
+    // Also bounds the body read (`res.text()` below): an aborted fetch fails its stream.
+    ...(signal ? { signal } : {}),
   });
   const text = await res.text();
   let body: { ok?: boolean; value?: unknown; error?: { code: string; message: string; data?: unknown } };
@@ -310,7 +312,12 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
   if (o.allDocuments && o.direction !== "rekey") throw new Error("--all-documents is for --direction rekey");
   const minHead = o.minHead !== undefined ? parseMinHead(o.minHead) : undefined;
   if (o.dropUnreachableGrants !== undefined && o.dropUnreachableGrants !== o.table) throw new Error(`--drop-unreachable-grants takes the table name as its confirmation (--drop-unreachable-grants ${o.table}): those grants' recipients lose access to the items (re-share)`);
-  if (o.revoke?.some((r) => typeof r !== "string" || !r.length)) throw new Error("--revoke takes a grant id or a target (user:<id>, scope:<scope>:<epoch>)");
+  // Each operand (repeated, or comma-separated): every selector non-empty, so `--revoke=,` never reads as "none".
+  const revoke = o.revoke?.flatMap((r) => (typeof r === "string" ? r.split(",") : [""]).map((x) => x.trim()));
+  if (revoke?.some((r) => !r.length) || (o.revoke && !revoke?.length)) throw new Error("--revoke takes a grant id or a target (user:<id>, scope:<scope>:<epoch>), comma-separated, none empty");
+  // A revocation acts on every document: only a forced rekey re-seals each one (a new DEK everywhere).
+  if (revoke?.length && (o.direction !== "rekey" || !o.allDocuments)) throw new Error("--revoke needs --direction rekey --all-documents: every document is re-sealed with a new DEK, so the revoked grants unwrap nothing current (without it, a document already at the current epoch would keep them)");
+  if (o.keyFile !== undefined && (typeof o.keyFile !== "string" || !o.keyFile.trim())) throw new Error("--key-file needs a path (omit the flag to run encrypt on the server)");
   const side = e2eeSide(t, o.direction, o.keyFile);
   if (o.direction === "encrypt" && side === "client" && !t.wkms.includes("scope-aes-gcm"))
     throw new Error(t.wkms.some((w) => w.startsWith("hpke-")) ? `${o.table} accepts no scope-aes-gcm: encrypt it on the server (without --key-file)` : `${o.table} accepts neither scope-aes-gcm nor an hpke-* mode: add one to .e2ee({ wkms }) first`);
@@ -426,7 +433,7 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
           ...(minHead ? { minHead } : {}),
           grants: {
             grantor: { userId: keys.userId, signer },
-            ...(o.revoke?.length ? { revoke: o.revoke } : {}),
+            ...(revoke?.length ? { revoke } : {}),
             ...(o.dropUnreachableGrants !== undefined ? { dropUnreachable: true } : {}),
             // A device-signed grant is checked against its grantor's user chain, verified with Key Transparency
             // against the witness (`verifyGrant` then binds it to the Master Identity Key the verified org chain
@@ -496,24 +503,40 @@ function readPinFile(path: string): unknown {
   }
 }
 
+/**
+ * Polls the running shards until none runs, within `--wait-timeout`: the deadline bounds the sleeps AND each status
+ * request in flight (its fetch and body read are aborted, and a fetch that ignores the signal is raced). On the
+ * deadline it stops polling and throws; the server jobs keep running (`ember e2ee status`).
+ */
 async function waitFor(o: E2eeMigrateOptions, mod: string, outs: E2eeShardOutcome[]): Promise<E2eeShardOutcome[]> {
   const deadline = Date.now() + (o.waitTimeoutMs ?? 30 * 60_000);
   let cur = outs;
+  const timeout = (n: number) => new Error(`${n} shard(s) still running after the wait timeout (see \`ember e2ee status --table ${o.table} --direction ${o.direction}\`)`);
   for (;;) {
     const running = cur.filter((x) => !x.error && x.job?.state === "running");
     if (!running.length) return cur;
-    if (Date.now() > deadline) throw new Error(`${running.length} shard(s) still running after the wait timeout (see \`ember e2ee status --table ${o.table} --direction ${o.direction}\`)`);
-    await new Promise((r) => setTimeout(r, o.pollMs ?? 2000));
-    const fresh = new Map(
-      (await pool(running, o.concurrency ?? 8, async (x) => {
+    if (Date.now() >= deadline) throw timeout(running.length);
+    await new Promise((r) => setTimeout(r, Math.min(o.pollMs ?? 2000, Math.max(0, deadline - Date.now()))));
+    const left = deadline - Date.now();
+    if (left <= 0) throw timeout(running.length);
+    const ctl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<"expired">((r) => (timer = setTimeout(() => (ctl.abort(), r("expired")), left)));
+    try {
+      const polled = pool(running, o.concurrency ?? 8, async (x) => {
         try {
-          return { shard: x.shard, job: await adminCall<E2eeJob | null>(o, `${mod}:status`, { table: o.table, direction: o.direction }, x.shard) };
+          return { shard: x.shard, job: await adminCall<E2eeJob | null>(o, `${mod}:status`, { table: o.table, direction: o.direction }, x.shard, ctl.signal) };
         } catch (e) {
           return { shard: x.shard, job: x.job, error: (e as Error).message };
         }
-      })).map((x) => [x.shard, x as E2eeShardOutcome]),
-    );
-    cur = cur.map((x) => fresh.get(x.shard) ?? x);
+      });
+      const got = await Promise.race([polled, expired]);
+      if (got === "expired" || ctl.signal.aborted) throw timeout(running.length);
+      const fresh = new Map(got.map((x) => [x.shard, x as E2eeShardOutcome]));
+      cur = cur.map((x) => fresh.get(x.shard) ?? x);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 

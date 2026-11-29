@@ -109,12 +109,15 @@ export interface DeployOptions {
   allowMissingEnv?: boolean;
   /**
    * `--allow-e2ee-migration` (docs/design/e2ee.md §7.1): `.e2ee()` changes over sealed documents that the old
-   * envelopes survive (the payload's fields, the scope, the last file field, a blind index) are taken; then
-   * `ember e2ee migrate --direction reshape-fields | rekey` re-seals them. Sent to the shards as `EMBER_E2EE_ALLOW`,
-   * bound to this schema version.
+   * envelopes survive (the payload's encrypted fields, a blind index) are taken; then
+   * `ember e2ee migrate --direction reshape-fields | rekey` re-seals them. Never a scope change nor the last file
+   * field (no flag relaxes those). Sent to the shards as `EMBER_E2EE_ALLOW`, bound to this schema version.
    */
   allowE2eeMigration?: boolean;
-  /** `--allow-e2ee-downgrade`: "required" -> "optional" with encrypted documents, or a mode dropped from `wkms`. */
+  /**
+   * `--allow-e2ee-downgrade`: "required" -> "optional" with encrypted documents, a mode dropped from `wkms`, or an
+   * encrypted field moved out of `.e2ee()` into clear.
+   */
   allowE2eeDowngrade?: boolean;
   /**
    * Where the `.e2ee()` guard asks the shards (`POST /api/_ember/preflight`) before the upload. Default: `wait.url`,

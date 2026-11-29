@@ -90,11 +90,14 @@ Commands:
                                           With .e2ee() tables, every shard first plans the schema against its
                                           documents and the deploy stops on an .e2ee() refusal, with the count per
                                           shard: "required" -> "optional" over encrypted documents or a mode dropped
-                                          from wkms (E2eeDowngradeError) unless --allow-e2ee-downgrade; a change of
-                                          the encrypted fields, scope, file fields or a blind index over sealed
-                                          documents unless --allow-e2ee-migration (then ember e2ee migrate). Never
-                                          allowed: "required" over documents in clear, .e2ee() removed over
-                                          encrypted ones (migrate --direction encrypt / decrypt first)
+                                          from wkms, or an encrypted field moved out of .e2ee() into clear
+                                          (E2eeDowngradeError) unless --allow-e2ee-downgrade; a change of the
+                                          encrypted fields (dropped, retyped, made required) or a blind index over
+                                          sealed documents unless --allow-e2ee-migration (then ember e2ee migrate).
+                                          Never allowed: "required" over documents in clear, .e2ee() removed over
+                                          encrypted ones (migrate --direction encrypt / decrypt first), a scope
+                                          change (decrypt first, or another table) and the last v.file() dropped
+                                          while _e2ee.files lists files (drop the references first)
                                           The first deploy in a terminal asks whether to add the Ember Dashboard
                                           and saves the answer ("dashboard" in ember.json); CI never asks.
                                           ember.json "limits": { "cpuMs" } and "placement": "smart" go up with a
@@ -197,7 +200,8 @@ Commands:
                                           server is published in a signed legacy_import and witnessed (--witness)
                                           before it is written; --no-kt only without a KT log (never for a strict
                                           org). --revoke: grants you revoked (gid, user:<id>, scope:<s>:<epoch>):
-                                          always dropped (else the server's revocation list is trusted). A grant
+                                          always dropped (else the server's revocation list is trusted); only with
+                                          rekey --all-documents (every document gets a new DEK). A grant
                                           whose recipient cannot be reached, or a device grant whose grantor's chain
                                           cannot be verified with --witness, stops the run (its gid in the job's
                                           error) unless --drop-unreachable-grants <table> (they lose access).
@@ -912,7 +916,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values.restart ? { restart: true } : {}),
         ...(values.wait ? { wait: true } : {}),
         ...(values["wait-timeout"] ? { waitTimeoutMs: Number(values["wait-timeout"]) * 1000 } : {}),
-        ...(values["key-file"] ? { keyFile: values["key-file"] } : {}),
+        // Present but empty is refused by e2eeMigrate (never read as "no key file": that would pick the server side).
+        ...(values["key-file"] !== undefined ? { keyFile: values["key-file"] } : {}),
         ...(values.witness ? { witness: values.witness } : {}),
         ...(values["no-kt"] ? { noKt: true } : {}),
         ...(values["pin-file"] ? { pinFile: values["pin-file"] } : {}),
@@ -920,7 +925,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values["policy-module"] ? { policyModule: values["policy-module"] } : {}),
         ...(values["all-documents"] ? { allDocuments: true } : {}),
         ...(values["min-head"] ? { minHead: values["min-head"] } : {}),
-        ...(values.revoke?.length ? { revoke: values.revoke.flatMap((r) => r.split(",")).map((r) => r.trim()).filter(Boolean) } : {}),
+        // The operands as given: e2eeMigrate splits them and refuses one with an empty selector (`--revoke=,`).
+        ...(values.revoke !== undefined ? { revoke: values.revoke } : {}),
         ...(values["drop-unreachable-grants"] !== undefined ? { dropUnreachableGrants: values["drop-unreachable-grants"] } : {}),
         ...(values["user-field"] ? { userField: values["user-field"] } : {}),
         ...(values["concurrency-docs"] ? { clientConcurrency: Math.max(1, num("concurrency-docs") || 4) } : {}),

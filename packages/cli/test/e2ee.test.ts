@@ -275,8 +275,16 @@ describe("ember e2ee", () => {
     for (const minHead of ["1", "0:3", "1:x", "1:2:3"]) await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead, yes: true, e2ee: fake })).rejects.toThrow(/--min-head must be/);
     seen.length = 0;
     const warned: string[] = [];
-    await e2eeMigrate({ ...o, log: (l: string) => warned.push(l), table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, revoke: ["g1", "user:cy"], dropUnreachableGrants: "notes" });
-    expect(seen[0]).toMatchObject({ minHead: { chainGen: 1, seq: 42 }, grants: { revoke: ["g1", "user:cy"], dropUnreachable: true } });
+    await e2eeMigrate({ ...o, log: (l: string) => warned.push(l), table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, allDocuments: true, revoke: ["g1", "user:cy"], dropUnreachableGrants: "notes" });
+    expect(seen[0]).toMatchObject({ minHead: { chainGen: 1, seq: 42 }, all: true, grants: { revoke: ["g1", "user:cy"], dropUnreachable: true } });
+    // Comma-separated operands are split; one that names no selector (`--revoke=,`) never reads as "no revocation".
+    seen.length = 0;
+    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, allDocuments: true, revoke: ["g1, user:cy", "g2"] });
+    expect(seen[0]).toMatchObject({ grants: { revoke: ["g1", "user:cy", "g2"] } });
+    for (const revoke of [[","], [""], [" "], ["g1,"], ["g1", ","]]) await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, allDocuments: true, revoke })).rejects.toThrow(/--revoke takes a grant id or a target/);
+    // A revocation acts on every document: without --all-documents a current-epoch document would keep the grant.
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, revoke: ["g1"] })).rejects.toThrow(/--revoke needs --direction rekey --all-documents/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "upgrade-pq", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, revoke: ["g1"] })).rejects.toThrow(/--revoke needs --direction rekey --all-documents/);
     // Without --witness no device grant can be checked: dropping them all is said out loud.
     expect(warned.some((l) => /^warning: --drop-unreachable-grants without --witness drops EVERY grant a device signed/.test(l))).toBe(true);
     // Dropping grants takes the table name as its typed confirmation.
@@ -292,6 +300,34 @@ describe("ember e2ee", () => {
     await e2eeMigrate({ ...o, table: "diary", direction: "rekey", keyFile, noKt: true, minHead: "1:1", yes: true, e2ee: fake, userField: "owner" });
     expect((seen[0]!.userScope as (d: object) => string)({ owner: "u_1" })).toBe("user:u_1");
     expect(seen[0]!.blindIndexes).toEqual({ t: { field: "text", normalize: "exact" } });
+  });
+
+  it("an empty --key-file is refused, never read as \"no key file\" (which would start the server-side encrypt)", async () => {
+    const r = runner();
+    const o = { url: "http://127.0.0.1:8787", adminToken: "tok", project: project(), fetch: r.fetch, log: () => {}, shard: "org:a" };
+    for (const keyFile of ["", "  "]) await expect(e2eeMigrate({ ...o, table: "notes", direction: "encrypt", keyFile })).rejects.toThrow(/--key-file needs a path/);
+    expect(r.calls.filter((c) => c.fn === "e2eeMigrate:start")).toEqual([]);
+  });
+
+  it("--wait-timeout bounds a status request in flight: a stalled shard stops the wait, the server job keeps running", async () => {
+    const r = runner();
+    let aborted = 0;
+    const stalled = (async (input: string, init?: RequestInit) => {
+      const body = decodeJson(String(init?.body)) as { fn: string };
+      if (!body.fn.endsWith(":status")) return r.fetch(input, init);
+      // Never answers; the signal is its only way out.
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => (aborted++, reject(new Error("aborted")))));
+    }) as unknown as typeof fetch;
+    const o = { url: "http://127.0.0.1:8787", adminToken: "tok", project: project(), fetch: stalled, log: () => {}, shard: "org:a" };
+    const at = Date.now();
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "encrypt", wait: true, waitTimeoutMs: 150, pollMs: 1 })).rejects.toThrow(/1 shard\(s\) still running after the wait timeout/);
+    expect(Date.now() - at).toBeLessThan(2000);
+    expect(aborted).toBe(1);
+    // Nothing paused or canceled the job.
+    expect(r.jobs.get("org:a/notes:encrypt")!.state).toBe("running");
+    // A fetch that ignores the signal is raced: the wait still ends on the deadline.
+    const deaf = (async (input: string, init?: RequestInit) => ((decodeJson(String(init?.body)) as { fn: string }).fn.endsWith(":status") ? new Promise<Response>(() => {}) : r.fetch(input, init))) as unknown as typeof fetch;
+    await expect(e2eeMigrate({ ...o, fetch: deaf, table: "notes", direction: "encrypt", wait: true, waitTimeoutMs: 150, pollMs: 1 })).rejects.toThrow(/still running after the wait timeout/);
   });
 
   it("--json of pause / resume / cancel prints what the command returns", async () => {
