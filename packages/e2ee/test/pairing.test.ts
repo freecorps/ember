@@ -451,11 +451,13 @@ describe("pairing attacks (the relay is the attacker)", () => {
 
     // The co-signature never reaches E (nothing appended), and E outlives N's reconciliation: N cannot tell a lost
     // co-signature from a slow append, so it ends `unknown` with the keys handed over; the chain later says "absent".
+    // Each deadline leaves the handshake ample time under load (an N that expires BEFORE co-signing aborts instead,
+    // which is right, but not this case).
     const u2 = await user();
     const hub2 = new Hub();
     hub2.route = (_f, _t, f) => (f.k === "cosig" ? null : f);
-    const n2 = track(startPairing({ transport: hub2.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser: u2.state, sessionTtlMs: 300, reconcileMs: 200, reconcileIntervalMs: 20 }));
-    const e2 = track(joinPairing({ transport: hub2.endpoint("ana", "E"), userId: "ana", qr: n2.qr, umk: u2.a.umk, state: u2.state(), append: u2.append, askIntervalMs: 10, sessionTtlMs: 5_000 }));
+    const n2 = track(startPairing({ transport: hub2.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser: u2.state, sessionTtlMs: 1_200, reconcileMs: 200, reconcileIntervalMs: 20 }));
+    const e2 = track(joinPairing({ transport: hub2.endpoint("ana", "E"), userId: "ana", qr: n2.qr, umk: u2.a.umk, state: u2.state(), append: u2.append, askIntervalMs: 10, sessionTtlMs: 10_000 }));
     await Promise.all([n2.sas, e2.sas]);
     n2.confirm(true);
     e2.confirm(true);
@@ -466,12 +468,13 @@ describe("pairing attacks (the relay is the attacker)", () => {
     expect(u2.chain).toHaveLength(2);
 
     // Same, but E's deadline comes first and E tells N (`abort`): an unauthenticated `abort` and a miss prove nothing
-    // (an ambiguous append may still commit), so N still ends `unknown` with the keys, never a failure.
+    // (an ambiguous append may still commit), so N still ends `unknown` with the keys, never a failure. N's own
+    // deadline is far after E's, so only E's can end the session (`expired` for E whatever the load).
     const u3 = await user();
     const hub3 = new Hub();
     hub3.route = (_f, _t, f) => (f.k === "cosig" ? null : f);
-    const n3 = track(startPairing({ transport: hub3.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser: u3.state, sessionTtlMs: 300, reconcileMs: 600, reconcileIntervalMs: 50 }));
-    const e3 = track(joinPairing({ transport: hub3.endpoint("ana", "E"), userId: "ana", qr: n3.qr, umk: u3.a.umk, state: u3.state(), append: u3.append, askIntervalMs: 10, sessionTtlMs: 400 }));
+    const n3 = track(startPairing({ transport: hub3.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser: u3.state, sessionTtlMs: 10_000, reconcileMs: 400, reconcileIntervalMs: 50 }));
+    const e3 = track(joinPairing({ transport: hub3.endpoint("ana", "E"), userId: "ana", qr: n3.qr, umk: u3.a.umk, state: u3.state(), append: u3.append, askIntervalMs: 10, sessionTtlMs: 1_200 }));
     await Promise.all([n3.sas, e3.sas]);
     n3.confirm(true);
     e3.confirm(true);
