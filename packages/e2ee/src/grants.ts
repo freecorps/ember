@@ -539,6 +539,20 @@ function grantorBoundToOrg(v: VerifiedOrgView, grantor: UserChainState, userId: 
   return ok;
 }
 
+/**
+ * Whether `grant` is signed by a key the grantor's VERIFIED user chain holds active (a device not revoked, or the
+ * Master Identity Key), that chain bound to the Master Identity Key the org signed for them, and they are still in
+ * the org. Only the signer's authority: the target, the item and the expiry are the caller's (the rekey runner judges
+ * an old target under the generation it was made in, after a reset too, with the DEK proof or the historical key).
+ */
+export function grantSignedByChain(grant: SignedGrant, grantor: UserChainState, verifiedOrg: VerifiedOrgView): boolean {
+  const g = parseGrant(grant);
+  const s = verifiedOrg.state;
+  if (g.grantor.userId !== grantor.userId || s.removed.has(g.grantor.userId) || !grantorBoundToOrg(verifiedOrg, grantor, g.grantor.userId)) return false;
+  const key = activeSigningKey(grantor, g.grantor.keyId);
+  return !!key && key.suite === g.grantor.suite && verify(key.suite, key.publicKey, GRANT_SIG_CONTEXT, grant.body, grant.sig);
+}
+
 /** Checks a grant's signature against the grantor's sigchain and both ends against the org (see the module comment). Returns its body. */
 export function verifyGrant(grant: SignedGrant, o: Pick<OpenGrantInput, "item" | "grantor" | "now" | "verifiedOrg">): GrantBody {
   const v = o.verifiedOrg;

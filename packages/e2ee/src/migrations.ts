@@ -87,7 +87,7 @@ import { envelopeContext, openEnvelope, sealEnvelope, unwrapDek, type E2eeDocCon
 import { isOwnErrorCode, migrationFailed } from "./errors.ts";
 import { sealToPublicKey, type E2eePublicWkm } from "./seal.ts";
 import { checkLegacyImport, collectLegacyProofs, legacyImportDigest, legacyImportTree, type LegacyImportPair } from "./legacy-import.ts";
-import { base64url, createGrant, grantProof, grantSignedBy, grantTargetKey, parseGrant, unwrapScopeGrant, verifyGrant, type GrantBody, type GrantRecipient, type SignedGrant } from "./grants.ts";
+import { base64url, createGrant, grantProof, grantSignedBy, grantSignedByChain, grantTargetKey, parseGrant, unwrapScopeGrant, type GrantBody, type GrantRecipient, type SignedGrant } from "./grants.ts";
 import type { E2eeKeyring } from "./keys.ts";
 import { linkRef, plaintextAllowed, signLink, type LinkSigner, type SignedLink, type UserChainState, type VerifiedOrgChain } from "./sigchain.ts";
 import { waitForKtCoverage } from "./kt/monitor.ts";
@@ -984,7 +984,7 @@ export type ClientMigrationOptions = {
      */
     dropUnreachable?: boolean;
     /**
-     * The VERIFIED user chain of a grantor (`verifyUserSigchain`; `verifyGrant` then checks it is bound to the Master
+     * The VERIFIED user chain of a grantor (`verifyUserSigchain`; `grantSignedByChain` then checks it is bound to the Master
      * Identity Key the org signed), for a grant one of their devices signed: the org chain holds only Master Identity
      * Keys. A device grant that the chain shows revoked is dropped; without the hook (or a null chain) the run stops
      * (`E2eeMigrationFailed { grants }`) rather than drop a grant that may be valid.
@@ -1453,11 +1453,10 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
         if (o.grants?.dropUnreachable) return false;
         throw migrationFailed("grants");
       }
-      try {
-        verifyGrant(row, { item: docCtx, grantor: chain, now: now(), verifiedOrg: org });
-      } catch {
-        return false;
-      }
+      // The device's authority only (active in the verified chain, a valid signature, the chain bound to the org):
+      // the target is judged below under the generation the grant was made in (its DEK proof, or the historical
+      // scope key), never against the current generation's scopes (after a reset, a generation-1 epoch is not one).
+      if (!grantSignedByChain(row, chain, org)) return false;
     }
     if (g.org !== orgId || g.item.shard !== docCtx.shard || g.item.table !== docCtx.table || g.item.docId !== docCtx.docId) return false;
     if (g.kc.length !== oldEnv.kc.length || !constantTimeEqual(g.kc, oldEnv.kc)) return false;

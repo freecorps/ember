@@ -8,13 +8,16 @@ import { makeFunctionReference, makeIdMicros } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { envelopeContext, sealEnvelope, unwrapDek } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
-import { createGrant } from "../../src/grants.ts";
+import { createGrant, parseGrant } from "../../src/grants.ts";
 import { legacyImportTree } from "../../src/legacy-import.ts";
 import { MIGRATION_MAX_HEAD_GAP, MIGRATION_MAX_PASSES } from "../../src/component.ts";
 import { runClientMigration, sealFileBlob, type ClientMigrationOptions, type E2eeMigrationStatus, type TrustedOrgChain } from "../../src/migrations.ts";
 import type { KtResult } from "../../src/kt/verify.ts";
-import { signLink } from "../../src/sigchain.ts";
-import { signer } from "../chains.ts";
+import { collectSigchainPages, linkRef, signingKeyId, signLink, verifyOrgSigchain, verifyUserSigchain, type SigchainPage, type SignedLink } from "../../src/sigchain.ts";
+import { newScopeSecret, scopePublicKey } from "../../src/keys.ts";
+import { generateSigningKeyPair } from "../../src/crypto/index.ts";
+import { sign } from "../../src/crypto/ed25519.ts";
+import { append, memberKey, pub, signer } from "../chains.ts";
 import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
 
 type Note = { _id: string; _e2ee?: E2eeEnvelope };
@@ -343,5 +346,72 @@ describe("S1: an app upload that starts with `EMBERF1`", () => {
     expect(st.state).toBe("failed");
     expect(st.lastError).toBe(`E2eeMigrationFailed: files: file ${fileId} of document ${id} (a sealed file this document's key does not open: another document's blob, or damaged)`);
     expect(st.lastError).not.toContain(secret);
+  });
+});
+
+describe("CodeRabbit r4733761735: a device-signed scope grant of generation 1 survives a reset", () => {
+  const ORG_LINKS = makeFunctionReference("mig:orgLinks") as never;
+  const servedLinks = async (w: MigrationWorld) => (await collectSigchainPages("org", async (fromSeq) => (await w.as("ana").query(ORG_LINKS, { fromSeq } as never, ORG as never)) as SigchainPage | null))!.links;
+  // The document of generation 1 is published again in generation 2 (a `legacy_import`): a witness of generation 2.
+  const kt2 = async () => ({ ktStatus: "verified", entry: { chainGen: 2, latestSeq: 1 << 20 }, timestamp: Date.now() }) as unknown as KtResult;
+  const bobChain = (w: MigrationWorld) => verifyUserSigchain(w.bob.chain, { verificationMode: "tofu-alert", userId: "bob" }).state;
+
+  /** A document of generation 1 (epoch 3) with bob's phone's grants to `scope:org:acme:3`; then a reset to generation 2. */
+  async function resetWorld(o: { proof: boolean; revokedDevice?: boolean }) {
+    const w = await migrationWorld();
+    await w.rotate();
+    await w.rotate();
+    const g1 = await w.serverOrg();
+    const k3 = w.keyring().scopeKey(w.ref(3))!;
+    const d = await memberDoc(w, 3);
+    const dek = await unwrapDek(envelopeContext(d.doc, d.env), d.env, d.key as never);
+    const made = await createGrant({ org: "acme", item: d.doc, kc: d.env.kc, dek, to: { kind: "scope", scope: "org:acme", epoch: 3, scopeKey: k3 }, grantor: { userId: "bob", signer: signer(w.bob.device) }, now: Date.now(), verifiedOrg: g1 });
+    let grant = made.grant;
+    if (!o.proof) {
+      // As a release before PR 7 wrote it: no DEK proof (only the historical scope key proves the old DEK).
+      const body = grant.body.slice(0, -36);
+      grant = { body, sig: sign(w.bob.device.suite, w.bob.device.secretKey, "ember-e2ee:v1:grant", body) };
+      expect(parseGrant(grant).proof).toBeUndefined();
+    }
+    await w.as("bob").mutation(w.api.notes.share!, { docId: d.id, grant } as never, ORG as never);
+    // The reset: generation 2 (ana its creator, bob a member again) restarts org:acme at epoch 1.
+    const last = (await servedLinks(w)).at(-1) as SignedLink;
+    const root2 = generateSigningKeyPair("classic");
+    const gen2: SignedLink[] = [];
+    append(gen2, "org", "acme", { type: "recovery_reset", orgId: "acme", orgRootKey: pub(root2), creatorUserId: "ana", creatorMasterKey: pub(w.ana.master), replaces: linkRef(last, "org"), approvers: [] }, [signer(root2), signer(w.ana.master)], { chainGen: 2, seq: 1, prevHash: null });
+    append(gen2, "org", "acme", memberKey(w.bob), [signer(w.ana.master)]);
+    const s2 = newScopeSecret();
+    const ref2 = { orgId: "acme", chainGen: 2, scope: "org:acme", epoch: 1 };
+    append(gen2, "org", "acme", { type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(s2, "x25519", ref2) }, [signer(w.ana.master)]);
+    for (const l of gen2) await w.as("ana").mutation(makeFunctionReference("chain:appendOrg") as never, { link: l } as never, ORG as never);
+    // The reset accepted out of band and the view witnessed (a key-transparency view covering every link).
+    const view = async () => ({ ...verifyOrgSigchain(await servedLinks(w), { orgId: "acme", acceptReset: { chainGen: 2, rootKeyId: signingKeyId(pub(root2)), verifiedBy: "out-of-band" } }), ktStatus: "verified", pendingLinks: 0 }) as TrustedOrgChain;
+    const org = await view();
+    expect(org.state.chainGen).toBe(2);
+    const keyring = w.keyring();
+    keyring.addScope(ref2, s2, "x25519");
+    let chain = bobChain(w);
+    if (o.revokedDevice) {
+      const dev = [...chain.devices.values()][0]!;
+      chain = { ...chain, devices: new Map([...chain.devices].map(([k, x]) => [k, x === dev ? { ...x, revoked: true } : x])) };
+    }
+    const run = () => runClientMigration({ transport: w.transport(), module: "mig", manifest: w.manifest, table: "notes", direction: "rekey", shard: "org:acme", keyring, org, refreshOrg: view, minHead: headOf(org), legacy: { signer: signer(w.ana.master), verifyKt: kt2, timeoutMs: 2000, intervalMs: 5 }, grants: { grantor: { userId: "ana", signer: signer(w.ana.master) }, grantorChain: async () => chain } } as ClientMigrationOptions);
+    return { w, d, gid: made.gid, run };
+  }
+
+  for (const proof of [true, false]) {
+    it(`${proof ? "with its DEK proof" : "proofless, with the historical key"}: kept, moved to the scope's current epoch of generation 2`, async () => {
+      const { w, d, gid, run } = await resetWorld({ proof });
+      expect(await run()).toMatchObject({ state: "done", changed: 1 });
+      const x = await item(w, d.id);
+      expect(x.envelope.kc).not.toEqual(d.env.kc);
+      expect(x.grants.map((g) => [(g as unknown as { gid: string }).gid, parseGrant(g as never).target])).toEqual([[gid, { kind: "scope", scope: "org:acme", epoch: 1 }]]);
+    });
+  }
+
+  it("a device the verified chain shows revoked: dropped", async () => {
+    const { w, d, run } = await resetWorld({ proof: true, revokedDevice: true });
+    expect(await run()).toMatchObject({ state: "done", changed: 1 });
+    expect((await item(w, d.id)).grants).toEqual([]);
   });
 });
