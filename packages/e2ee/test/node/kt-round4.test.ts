@@ -22,9 +22,11 @@ describe("the witness's submission bounds are published and honoured (CodeRabbit
     expect(await tight.witness.policy!()).toMatchObject({ epochsPerSubmission: 1, updatesPerEpoch: 1, linksPerUpdate: 1 });
     const handler = witnessHttpHandler(tight.witness, { base: "/v1", secret: SECRET });
     const submitted: { epochs: number; updates: number[] }[] = [];
+    // Every `/submit` answer, asserted after the clock runs (the HTTP client turns a throw here into "unavailable").
+    const answers: { status: number; body: string }[] = [];
     vi.stubGlobal("fetch", async (u: string, init?: RequestInit) => {
       const res = await handler(new Request(u, init));
-      if (u.endsWith("/submit") && res.status !== 200) throw new Error(`the witness refused a submission: ${await res.clone().text()}`);
+      if (u.endsWith("/submit")) answers.push({ status: res.status, body: await res.clone().text() });
       return res;
     });
     // Three users at once (one batch would put them in one epoch), ana with two links (one step would carry both).
@@ -34,6 +36,8 @@ describe("the witness's submission bounds are published and honoured (CodeRabbit
       tight.clock.now = w.t.now() + 60_000;
       await w.t.advance(30_000);
     }
+    expect(answers.length).toBeGreaterThan(0);
+    expect(answers.filter((x) => x.status !== 200)).toEqual([]);
     const st = await status(w, "users");
     expect(st).toMatchObject({ pending: 0, gate: null });
     // ana's two links in two epochs, bob and cara one each: four epochs of one update of one link.
@@ -45,8 +49,10 @@ describe("the witness's submission bounds are published and honoured (CodeRabbit
       expect(sub.epochs[0]!.updates[0]!.links).toHaveLength(1);
     }
     expect(submitted).toEqual(Array.from({ length: 4 }, () => ({ epochs: 1, updates: [1] })));
-    // The operator sees that the witness is configured below the install (it composes smaller than configured).
-    expect(st.relay).toMatchObject({ status: "config", mismatch: "epochsPerSubmission", witnessSize: 4 });
+    // The operator sees that the witness is configured below the install (it composes smaller than configured): only
+    // informative, since the batch adapts (`ok`, no retry chain of a `config`).
+    expect(st.relay).toMatchObject({ status: "ok", mismatch: "epochsPerSubmission", witnessSize: 4 });
+    expect(st.relay?.retryAt).toBeUndefined();
   }, 60_000);
 
   it("a witness bound below what one step needs (0) is refused at configuration", () => {
@@ -100,6 +106,12 @@ describe("kt.relayed keeps a policy under the witness URL the relay used (CodeRa
     await w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, outcome: { status: "ok", witnessSize: 0, policy }, witnessUrl: "https://old-witness.test/v1" }, GLOBAL);
     await w.t.mutation(w.api.kt.publish, { logId: "users" }, GLOBAL);
     expect(await status(w, "users")).toMatchObject({ treeSize: 0, gate: "policy" });
+    // Nor does it touch the configured witness's relay state: its status and scheduled retry stay.
+    const before = (await status(w, "users")).relay;
+    expect(before).toMatchObject({ status: "unavailable" });
+    expect(typeof before?.retryAt).toBe("number");
+    await w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 7, outcome: { status: "ok", witnessSize: 9 }, witnessUrl: "https://old-witness.test/v1" }, GLOBAL);
+    expect((await status(w, "users")).relay).toEqual(before);
     // From the configured witness: kept, and the gated batch resumes.
     await w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, outcome: { status: "ok", witnessSize: 0, policy }, witnessUrl: URL_ }, GLOBAL);
     await w.t.advance(1500);

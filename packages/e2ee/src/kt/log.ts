@@ -774,6 +774,9 @@ const PENDING_PER_BATCH = 512;
  * size, a log restored from an older backup; `equivocation`: another STH at the same size): an error for the
  * operator, never retried nor reported as caught up.
  */
+/** The policy differences the batch and relay adapt to (`ktHardenedLimits`: the smaller bound wins), never a gate. */
+const HARDENING: ReadonlySet<string> = new Set(["costPerSubmission", "maxBodyBytes", "epochsPerSubmission", "updatesPerEpoch", "linksPerUpdate"]);
+
 type RelayOutcome = {
   status: "ok" | "backlog" | "unavailable" | "refused" | "config" | "diverged";
   code?: string;
@@ -1059,6 +1062,9 @@ export const ktFunctions = {
       const o = a.outcome as RelayOutcome;
       const r = relayRow(db, a.logId);
       const url = configOf(c)?.witnessUrl;
+      // A late completion of a former witness (the configuration changed meanwhile) says nothing of the configured one:
+      // its status, size, retry and policy stay as they are, and nothing is scheduled.
+      if (a.witnessUrl !== undefined && a.witnessUrl !== url) return null;
       // The policy kept for the configured witness (one the relay read from another, earlier witness never replaces it).
       const cached = r?.policy && r.policyUrl === url ? { policy: r.policy, policyUrl: r.policyUrl } : null;
       const fresh = o.policy && a.witnessUrl !== undefined && (a.witnessUrl === url || !cached) ? { policy: o.policy, policyUrl: a.witnessUrl } : null;
@@ -1123,15 +1129,18 @@ export const ktFunctions = {
       else if (w) {
         let size = 0;
         let seen: { policy?: KtWitnessPolicy; mismatch?: string; policyFailed?: boolean } = {};
+        let adapts = false;
         try {
           if (w.policy) {
             // A witness whose `/policy` fails (or is malformed) is compared by its refusals; `kt.relayed` retries the
             // read with backoff while it keeps no policy for it (the batch waits for one).
             const policy = await w.policy().catch(() => undefined);
             const mismatch = policy ? ktPolicyMismatch(ktInstallPolicy(root), policy) : null;
+            // Bounds the batch and relay harden by (`ktHardenedLimits`) only inform: `ok`, never a `config` retried.
+            adapts = policy !== undefined && mismatch !== null && HARDENING.has(mismatch) && ktHardenedLimits(ktLimitsOf(cfg), policy) !== null;
             seen = { ...(policy ? { policy } : { policyFailed: true }), ...(mismatch ? { mismatch } : {}) };
           }
-          const mismatch = seen.mismatch;
+          const mismatch = adapts ? undefined : seen.mismatch;
           const theirs = await w.highest(a.logId);
           size = theirs?.treeSize ?? 0;
           // A witness ahead of this log, or holding another head at its size, is a divergence (a restored database, a
