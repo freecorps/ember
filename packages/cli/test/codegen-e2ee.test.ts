@@ -69,6 +69,9 @@ assert<Equal<Exclude<Note, { _e2ee: E2eeEnvelope }>["subject"], string>>();
 export const _id: Id<"sealed"> | null = null;
 
 // App types named like the generated helpers (api.d.ts declares E2ee and imports E2eeArgs): renamed there, no clash.
+// One also named like the module-qualified fallback (mail_E2ee), printed first: the renamed E2ee picks a free name.
+export type mail_E2ee = { other: string };
+export const helperQualified = query({ handler: (): mail_E2ee => ({ other: "x" }) });
 export type E2ee = { flag: boolean };
 export type E2eeArgs = { count: number };
 export const helperNamed = query({ handler: (): E2ee => ({ flag: true }) });
@@ -122,9 +125,15 @@ describe("codegen: .e2ee() tables", () => {
     expect(api).toContain('import type { Doc, FileId, Id, E2eeArgs } from "./dataModel";');
     expect(api).toMatch(/send: Mutation<E2eeArgs<\{[\s\S]*\}, "required", "subject" \| "body", "_bi_subject">, Id<"sealed">, never> & E2ee<"sealed", \{/);
     // The app's own E2ee / E2eeArgs keep their shape under a module-qualified name.
-    expect(api).toMatch(/helperNamed: Query<\{\}, mail_E2ee, never>/);
+    expect(api).toMatch(/helperQualified: Query<\{\}, mail_E2ee, never>/);
+    expect(api).toMatch(/helperNamed: Query<\{\}, mail_E2ee2, never>/);
     expect(api).toMatch(/helperNamed2: Query<\{\}, mail_E2eeArgs, never>/);
-    expect(gen("types.d.ts")).toContain("export type mail_E2ee = {");
+    const types = gen("types.d.ts");
+    expect(types).toMatch(/export type mail_E2ee = \{\s*other: string;?\s*\}/);
+    expect(types).toMatch(/export type mail_E2ee2 = \{\s*flag: boolean;?\s*\}/);
+    // No name declared twice.
+    const declared = [...types.matchAll(/^export type (\w+)/gm)].map((m) => m[1]);
+    expect(new Set(declared).size).toBe(declared.length);
   });
 
   it("manifest.json: the tables' e2ee (wkms included) and the functions' light e2ee metadata", () => {

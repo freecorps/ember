@@ -777,7 +777,12 @@ class TypePrinter {
     const hit = this.named.get(key);
     if (hit) return hit.name;
     let name = sym.getName();
-    if (this.usedNames.has(name)) name = `${rel.replace(/\.[a-z]+$/, "").replace(/[^A-Za-z0-9]+/g, "_")}_${name}`;
+    if (this.usedNames.has(name)) {
+      // Module-qualified, and free too: the app may export a type already named so (`mail_E2ee` beside `E2ee`).
+      const qualified = `${rel.replace(/\.[a-z]+$/, "").replace(/[^A-Za-z0-9]+/g, "_")}_${name}`;
+      name = qualified;
+      for (let i = 2; this.usedNames.has(name); i++) name = `${qualified}${i}`;
+    }
     const entry: NamedType = { name, text: "unknown" };
     this.define(key, entry);
     this.stack.add(t);
