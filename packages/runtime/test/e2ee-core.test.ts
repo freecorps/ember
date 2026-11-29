@@ -40,7 +40,9 @@ describe(".e2ee() on DO SQLite", () => {
       const search = (text: string) => (q((ctx) => ctx.db.query("notes").withSearchIndex("search_body", (s: any) => s.search("body", text)).collect()) as any[]).map((d) => d._id);
 
       const plain = tx((ctx) => ctx.db.insert("notes", { mailboxId: "mbx_1", folder: "in", body: "hello world" })) as string;
-      const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+      // A slot surely free: 1 ms before the plain document (a clock read could land in its µs, then DocumentExists).
+      const plainAt = (q((ctx) => ctx.db.get(plain)) as { _creationTime: number })._creationTime;
+      const id = makeIdMicros("notes", Math.round(plainAt * 1000) - 1000, Math.random);
       expect(tx((ctx) => ctx.db.insert("notes", { mailboxId: "mbx_1", folder: "in", _e2ee: env() }, { id }))).toBe(id);
       const back = q((ctx) => ctx.db.get(id)) as { _e2ee: E2eeEnvelope; _creationTime: number };
       expect(back._e2ee).toEqual(env());

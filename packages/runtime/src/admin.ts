@@ -56,7 +56,11 @@ export function browse(driver: SqlDriver, manifest: SchemaManifest, table: strin
   // `_rowid` on schema tables; SQLite's implicit rowid on the internal ones.
   const key = t ? "_rowid" : "rowid";
   const filter = table === "_jobs" && opts.jobs ? ` AND state ${opts.jobs === "open" ? "NOT IN ('success', 'canceled')" : "IN ('success', 'failed', 'canceled')"}` : "";
-  const res = driver.exec(`SELECT ${key} AS __cursor, * FROM ${q(table)} WHERE ${key} > ?${filter} ORDER BY ${key} LIMIT ?`, after, n + 1);
+  // The first page has no lower bound: a compact row can sit at `_rowid` 0 (an `insert(t, doc, { id })` id at µs 0).
+  const first = cursor === null || cursor === "";
+  const res = first
+    ? driver.exec(`SELECT ${key} AS __cursor, * FROM ${q(table)} WHERE 1${filter} ORDER BY ${key} LIMIT ?`, n + 1)
+    : driver.exec(`SELECT ${key} AS __cursor, * FROM ${q(table)} WHERE ${key} > ?${filter} ORDER BY ${key} LIMIT ?`, after, n + 1);
   const page = res.rows.slice(0, n);
   const done = res.rows.length <= n;
   const layout = t ? tableLayout(table, t) : null;
