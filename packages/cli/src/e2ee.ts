@@ -114,7 +114,8 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
 export type E2eeModules = {
   runClientMigration(o: Record<string, unknown>): Promise<E2eeJob>;
   E2eeKeyring: new () => { addScope(ref: { orgId: string; chainGen: number; scope: string; epoch: number }, secret: Uint8Array, kem: string): void; clear?(): void };
-  collectSigchainPages(chain: "org", fetchPage: (fromSeq: number) => Promise<unknown>): Promise<{ links: unknown[] } | null>;
+  collectSigchainPages(chain: "org" | "user", fetchPage: (fromSeq: number) => Promise<unknown>): Promise<{ links: unknown[] } | null>;
+  verifyUserSigchain?(links: unknown[], o: Record<string, unknown>): { state: unknown };
   verifyOrgSigchain(links: unknown[], o: Record<string, unknown>): unknown;
   pinFromJSON(x: unknown): unknown;
   verifyOrgWithKt?(links: unknown[], o: Record<string, unknown>, kt: Record<string, unknown>): Promise<unknown>;
@@ -285,6 +286,8 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
   const mod = e2eeModule(manifest, o.module);
   const t = e2eeTable(manifest, o.table);
   if (o.direction === "decrypt" && t.mode === "required") throw new Error(`--direction decrypt: ${o.table} is .e2ee({ mode: "required" }): deploy it as "optional" first (--allow-e2ee-downgrade)`);
+  // Before the server / client split: an invalid flag never starts a job.
+  if (o.allDocuments && o.direction !== "rekey") throw new Error("--all-documents is for --direction rekey");
   const side = e2eeSide(t, o.direction, o.keyFile);
   if (o.direction === "encrypt" && side === "client" && !t.wkms.includes("scope-aes-gcm"))
     throw new Error(t.wkms.some((w) => w.startsWith("hpke-")) ? `${o.table} accepts no scope-aes-gcm: encrypt it on the server (without --key-file)` : `${o.table} accepts neither scope-aes-gcm nor an hpke-* mode: add one to .e2ee({ wkms }) first`);
@@ -311,7 +314,6 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
   if (!o.witness && !o.noKt) throw new Error("the client side publishes signed legacy_import events and waits for the Key Transparency witness to cover them: pass --witness <url>, or --no-kt for an install without a KT log (refused when the org has one)");
   if (o.witness && o.noKt) throw new Error("pass --witness <url> or --no-kt, not both");
   const schemaTable = (manifest.schema.tables as Record<string, { e2ee?: { scope?: unknown; blindIndexes?: Record<string, { field: string; normalize?: string }> } }>)[o.table]!;
-  if (o.allDocuments && o.direction !== "rekey") throw new Error("--all-documents is for --direction rekey");
   if (schemaTable.e2ee?.scope === "user" && !o.userField) throw new Error(`${o.table} is .e2ee({ scope: "user" }): pass --user-field <field>, the document field holding its user (each document is sealed under user:<doc[field]>)`);
   const keys = readKeyFile(o.keyFile);
   const as = o.as ?? keys.userId;
@@ -347,7 +349,16 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
         // fails the run: never `unverified-offline` on an older head the server chose); the runner refuses a result
         // that is neither pinned nor witness-verified.
         const verified = witness
-          ? async () => e2ee.verifyOrgWithKt!(await links(), opts, { bundle: await call(fn("ktProof"), {}), logId: `org:${keys.orgId}`, witness, verificationMode: "strict" })
+          ? async () => {
+              const all = await links();
+              const v = (await e2ee.verifyOrgWithKt!(all, opts, { bundle: await call(fn("ktProof"), {}), logId: `org:${keys.orgId}`, witness, verificationMode: "strict" })) as { state: { legacyImports?: unknown[] } };
+              // The witnessed state stops at the witnessed head; the `legacy_import`s served beyond it (verified
+              // against the pin, or the first contact the witness vouched for) only ever make content "legacy".
+              const served = e2ee.verifyOrgSigchain(all, opts) as { state?: { legacyImports?: Array<{ seq: number }> } };
+              const seen = new Set((v.state.legacyImports as Array<{ seq: number }> | undefined)?.map((i) => i.seq));
+              const extra = (served.state?.legacyImports ?? []).filter((i) => !seen.has(i.seq));
+              return extra.length ? { ...v, state: { ...v.state, legacyImports: [...(v.state.legacyImports ?? []), ...extra] } } : v;
+            }
           : async () => e2ee.verifyOrgSigchain(await links(), opts);
         let told = false;
         const verify = async () => {
@@ -379,7 +390,19 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
           ...(blindIndexes ? { blindIndexes } : {}),
           ...(o.policyModule ? { policyModule: o.policyModule } : {}),
           ...(o.allDocuments ? { all: true } : {}),
-          grants: { grantor: { userId: keys.userId, signer } },
+          grants: {
+            grantor: { userId: keys.userId, signer },
+            // A device-signed grant is checked against its grantor's user chain (the directory's copy; `verifyGrant`
+            // binds it to the Master Identity Key the verified org chain signed, so a forged one signs nothing).
+            ...(e2ee.verifyUserSigchain
+              ? {
+                  grantorChain: async (userId: string) => {
+                    const got = await e2ee.collectSigchainPages("user", (fromSeq) => call(fn("userLinks"), { userId, fromSeq }));
+                    return got ? e2ee.verifyUserSigchain!(got.links, { userId, verificationMode: "tofu-alert" }).state : null;
+                  },
+                }
+              : {}),
+          },
           legacy: witness ? { signer, verifyKt: verify } : { signer, kt: false },
           onBatch: (s: E2eeJob & { written: number; retried: number; droppedGrants?: number }) =>
             !o.json && log(`  ${shard}: batch ${s.batches}: ${s.written} written, ${s.retried} read again (${s.processed} read in all)${s.droppedGrants ? `, ${s.droppedGrants} grant(s) dropped (revoked, expired, a #k= link, or proving nothing: re-share)` : ""}`),

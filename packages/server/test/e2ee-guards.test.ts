@@ -171,6 +171,18 @@ describe("`.e2ee()` data a previous manifest does not name (two-step bypass of `
     expect(plan(b.driver, again("mailboxId")).ok).toBe(true);
   });
 
+  test("added again: a numeric scope field compares as the client writes it; file references without a file field are refused", () => {
+    const num = { mailboxId: v.number(), subject: v.optional(v.string()), attachments: v.optional(v.array(v.file())) };
+    const withNum = defineSchema({ tables: { m: defineTable(num as never).e2ee({ mode: "optional", scope, fields: ["subject", "attachments"] } as never), other: defineTable({ a: v.string() }) } });
+    const b = twoStep({ mailboxId: 1, _e2ee: env({ scope: "mailbox:1" }) }, withNum);
+    expect(plan(b.driver, withNum).ok).toBe(true);
+    const c = boot(withNum);
+    c.ins({ mailboxId: 1, _e2ee: env({ scope: "mailbox:1", files: [c.file() as never] }) });
+    createEngine({ schema: dropped, driver: c.driver, now: () => T0 }).migrate();
+    const noFiles = defineSchema({ tables: { m: defineTable({ mailboxId: v.number(), subject: v.optional(v.string()) } as never).e2ee({ mode: "optional", scope, fields: ["subject"] } as never), other: defineTable({ a: v.string() }) } });
+    for (const allow of [undefined, { migration: true, downgrade: true }]) expect(refusals(plan(c.driver, noFiles, allow).steps)).toContainEqual(expect.objectContaining({ e2ee: "files" }));
+  });
+
   test("a table that never held a sealed document is unaffected", () => {
     const b = twoStep({ mailboxId: "mbx_1", subject: "in clear" });
     expect(plan(b.driver, plain).ok).toBe(true);

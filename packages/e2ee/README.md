@@ -526,7 +526,7 @@ import { Workpool } from "@freecorps/ember-workpool";
 import { e2eeManifest } from "./_generated/e2ee";
 const e2ee = new E2ee(components.e2ee);
 export const m = new E2eeMigrations(components.e2ee, { e2ee, manifest: e2eeManifest, module: "e2eeMigrate", pool: new Workpool(components.e2eeMigrations, { maxParallelism: 1 }) });
-export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy, legacyProofs, orgLinks, ktProof, keyboxes, scopeKey, readFile, writeFile } = m.functions();
+export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy, legacyProofs, orgLinks, userLinks, ktProof, keyboxes, scopeKey, readFile, writeFile } = m.functions();
 ```
 
 ```sh

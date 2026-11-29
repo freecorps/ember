@@ -197,6 +197,10 @@ const schema = defineSchema({
        * passes until written, even when already under the current epoch. At most `MIGRATION_MAX_PENDING`.
        */
       pending: v.optional(v.array(v.string())),
+      /** The job re-seals every document (`rekey --all-documents`): kept across runs and resumes. */
+      forced: v.optional(v.boolean()),
+      /** `pending` overflowed: the next run scans again from the start, forced pass 1 included. */
+      rescan: v.optional(v.boolean()),
     })
       .index("by_state", ["orgId", "state"])
       .index("by_name", ["name"]),
@@ -919,6 +923,7 @@ const vMigrationStatus = v.object({
   batches: v.number(),
   pass: v.number(),
   pending: v.optional(v.array(v.string())),
+  forced: v.optional(v.boolean()),
   lastError: v.optional(v.string()),
   createdAt: v.number(),
   updatedAt: v.number(),
@@ -947,8 +952,11 @@ export const MIGRATION_MAX_PENDING = 1000;
  * counters and `pending` kept): the cause fixed, a clean pass can then finish it. Any other failure resumes from its
  * cursor.
  */
-const passReset = (r: Row): Record<string, unknown> =>
-  r.state === "failed" && ((r.pass as number | undefined) ?? 1) >= MIGRATION_MAX_PASSES && r.dirty === true ? { cursor: null, pass: 1, dirty: false } : {};
+const passReset = (r: Row): Record<string, unknown> => {
+  // `pending` overflowed: what it could not hold is only found by a forced first pass again (pending cleared).
+  if (r.state === "failed" && r.rescan === true) return { cursor: null, pass: 1, dirty: false, pending: [], rescan: false };
+  return r.state === "failed" && ((r.pass as number | undefined) ?? 1) >= MIGRATION_MAX_PASSES && r.dirty === true ? { cursor: null, pass: 1, dirty: false } : {};
+};
 
 const jobOf = (db: LooseDb, name: string): Row | null => db.query("migration_jobs").withIndex("by_name", (q) => q.eq("name", name)).first();
 function jobStatus(r: Row): Record<string, unknown> {
@@ -968,6 +976,7 @@ function jobStatus(r: Row): Record<string, unknown> {
     pass: r.pass ?? 1,
     createdAt: r.createdAt,
     ...(Array.isArray(r.pending) && r.pending.length ? { pending: r.pending } : {}),
+    ...(r.forced === true ? { forced: true } : {}),
     updatedAt: r.updatedAt,
   };
   if (r.lastError !== undefined) out.lastError = r.lastError;
@@ -1006,6 +1015,7 @@ function rekeyAndMigrationFunctions() {
           batchSize: v.optional(v.number()),
           restart: v.optional(v.boolean()),
           leaseMs: v.optional(v.number()),
+          forced: v.optional(v.boolean()),
         },
         returns: vMigrationStatus,
         handler: (ctx, a) => {
@@ -1044,6 +1054,8 @@ function rekeyAndMigrationFunctions() {
             pass: fresh ? 1 : ((r!.pass as number | undefined) ?? 1),
             dirty: fresh ? false : ((r!.dirty as boolean | undefined) ?? false),
             ...(fresh || !Array.isArray(r!.pending) ? {} : { pending: r!.pending }),
+            // Forced once, forced for the job's life (a resume that forgets the flag never skips what it must re-seal).
+            ...(a.forced === true || (!fresh && r!.forced === true) ? { forced: true } : {}),
             ...(fresh ? {} : passReset(r!)),
             createdAt: (r?.createdAt as number | undefined) ?? c.now,
             updatedAt: c.now,
@@ -1141,10 +1153,11 @@ function rekeyAndMigrationFunctions() {
             for (const x of a.pendingRemove ?? []) set.delete(x);
             for (const x of a.pendingAdd ?? []) set.add(x);
             if (set.size > MIGRATION_MAX_PENDING) {
+              // Never truncated: the job fails and its next run scans again from the start (`rescan`).
               state = "failed";
-              error = `E2eeMigrationFailed: more than ${MIGRATION_MAX_PENDING} documents left for a later pass`;
-            }
-            pendingPatch = { pending: [...set].sort().slice(0, MIGRATION_MAX_PENDING) };
+              error = `E2eeMigrationFailed: more than ${MIGRATION_MAX_PENDING} documents left for a later pass; resume scans the table again`;
+              pendingPatch = { rescan: true };
+            } else pendingPatch = { pending: [...set].sort() };
           }
           if (state === "running" && a.end) {
             if (!dirty) state = "done";

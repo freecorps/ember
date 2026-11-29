@@ -7,7 +7,7 @@ import { blindIndex } from "../../src/crypto/blind-index.ts";
 import { envelopeContext, openEnvelope, sealEnvelope, unwrapDek, type E2eeDocContext } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
 import { createGrant, grantProof, openSharedItem, parseGrant, type SignedGrant } from "../../src/grants.ts";
-import { checkLegacyImport, legacyImportDigest } from "../../src/legacy-import.ts";
+import { checkLegacyImport, legacyImportDigest, legacyImportProof, legacyImportTree } from "../../src/legacy-import.ts";
 import { E2EE_MIGRATION_LEASE_MS, mapFiles, openFileBlob, runClientMigration, sealFileBlob, type ClientMigrationOptions, type E2eeMigrationStatus } from "../../src/migrations.ts";
 import { sealToPublicKey } from "../../src/seal.ts";
 import { scopePublicKey } from "../../src/keys.ts";
@@ -435,17 +435,25 @@ describe("review round 3", () => {
     const g = await createGrant({ org: "acme", item: d.doc, kc: d.env.kc, dek: d.dek, to: member(w.cy), grantor: { userId: "bob", signer: signer(w.bob.device) }, now: Date.now(), verifiedOrg: w.verify() });
     await share(w, d.id, g.grant, "bob");
     await w.rotate();
-    // Without the grantor's chain the org chain cannot tell whether that device may sign: dropped.
-    expect(await runner(w, "rekey")).toMatchObject({ state: "done" });
-    expect((await item(w, d.id)).grants).toEqual([]);
+    // Without the grantor's chain the org chain cannot tell whether that device may sign: the run stops before the
+    // item is written (a grant that may be valid is never dropped silently).
+    await expect(runner(w, "rekey")).rejects.toMatchObject({ code: "E2eeMigrationFailed", data: { reason: "grants" } });
+    expect((await get(w, d.id))!._e2ee!.kc).toEqual(d.env.kc);
+    // With it: renewed.
+    const bobChain = verifyUserSigchain(w.bob.chain, { verificationMode: "tofu-alert", userId: "bob" }).state;
+    expect(await runner(w, "rekey", { grants: { grantor: grantor(w), grantorChain: async () => bobChain } })).toMatchObject({ state: "done" });
+    expect((await item(w, d.id)).grants.map((x) => x.gid)).toEqual([g.gid]);
 
+    // The device revoked in bob's chain: the grant is dropped, never renewed on its proof.
     const e = await memberDoc(w, { title: "again", body: "x" });
     const h = await createGrant({ org: "acme", item: e.doc, kc: e.env.kc, dek: e.dek, to: member(w.cy), grantor: { userId: "bob", signer: signer(w.bob.device) }, now: Date.now(), verifiedOrg: await w.serverOrg() });
     await share(w, e.id, h.grant, "bob");
     await w.rotate();
-    const bobChain = verifyUserSigchain(w.bob.chain, { verificationMode: "tofu-alert", userId: "bob" }).state;
-    expect(await runner(w, "rekey", { restart: true, grants: { grantor: grantor(w), grantorChain: async () => bobChain } })).toMatchObject({ state: "done" });
-    expect((await item(w, e.id)).grants.map((x) => x.gid)).toEqual([h.gid]);
+    const revoked = [...w.bob.chain];
+    append(revoked, "user", "bob", { type: "revoke_device", deviceId: "bob-phone" }, [signer(w.bob.master)]);
+    const revokedChain = verifyUserSigchain(revoked, { verificationMode: "tofu-alert", userId: "bob" }).state;
+    expect(await runner(w, "rekey", { restart: true, grants: { grantor: grantor(w), grantorChain: async () => revokedChain } })).toMatchObject({ state: "done" });
+    expect((await item(w, e.id)).grants).toEqual([]);
   });
 
   it("rekey --all retries on a later pass what it could not write (pending), even under the current epoch", async () => {
@@ -466,10 +474,31 @@ describe("review round 3", () => {
       },
     };
     const st = await runner(w, "rekey", { all: true, transport: racing });
-    expect(st).toMatchObject({ state: "done" });
+    expect(st).toMatchObject({ state: "done", forced: true });
     expect(st.pending).toBeUndefined();
     expect((await get(w, d.id))!._e2ee!.kc).not.toEqual(d.env.kc);
     expect((await item(w, d.id)).grants).toHaveLength(1);
+  });
+
+  it("a forced rekey stays forced when resumed without `all`; a pending overflow makes the next run scan again", async () => {
+    const w = await migrationWorld();
+    for (let i = 0; i < 4; i++) await memberDoc(w, { title: `t${i}`, body: "b" });
+    const stop = new AbortController();
+    const first = await runner(w, "rekey", { all: true, batchSize: 2, signal: stop.signal, onBatch: () => stop.abort() });
+    expect(first).toMatchObject({ state: "paused", forced: true, changed: 2 });
+    await w.as("ana").mutation(w.api.mig("resume"), { table: "notes", direction: "rekey" } as never, ORG as never);
+    // The next invocation forgets `all`: the job is still forced, so the two current-epoch documents left are re-sealed.
+    expect(await runner(w, "rekey", { batchSize: 2 })).toMatchObject({ state: "done", changed: 4, forced: true });
+
+    // Overflow: never truncated; the job fails and its next run scans from the start (pending cleared).
+    const s = (await w.as("ana").mutation(w.api.mig("start"), { table: "notes", direction: "rekey", side: "client", restart: true, forced: true } as never, ORG as never)) as E2eeMigrationStatus;
+    const ids = Array.from({ length: 1001 }, (_, i) => `notes_${i}`);
+    const cp = (await w.as("ana").mutation(anyApi.dbg.checkpoint as never, { a: { name: "notes:rekey", run: s.run, cursor: "c", processed: 0, changed: 0, conflicts: 1001, dirty: true, pendingAdd: ids } } as never, ORG as never)) as { state: string };
+    expect(cp.state).toBe("failed");
+    expect((await status(w, "rekey")).lastError).toMatch(/resume scans the table again/);
+    const resumed = (await w.as("ana").mutation(w.api.mig("resume"), { table: "notes", direction: "rekey" } as never, ORG as never)) as E2eeMigrationStatus;
+    expect(resumed).toMatchObject({ state: "running", cursor: null, pass: 1, forced: true });
+    expect(resumed.pending).toBeUndefined();
   });
 
   it("a job that failed at the pass limit resumes with a fresh scan", async () => {
@@ -485,21 +514,36 @@ describe("review round 3", () => {
     expect(await runner(w, "rekey")).toMatchObject({ state: "done", changed: 1 });
   });
 
-  it("legacy proofs are asked in pages of 256 (never refused for too many imports)", async () => {
-    const w = await migrationWorld();
-    await memberDoc(w);
-    await w.rotate();
-    const many = async () => {
-      const org = await w.serverOrg();
-      const fake = Array.from({ length: 300 }, (_, i) => ({ table: "notes", scope: "org:acme", epoch: 1, root: new Uint8Array(32).fill(i % 256), seq: 10_000 + i }));
-      return { ...org, state: { ...org.state, legacyImports: [...org.state.legacyImports, ...fake] } } as typeof org;
-    };
-    const base = w.transport();
-    const sizes: number[] = [];
-    const paging = { ...base, query: async (fn: string, a: Record<string, unknown>) => (fn === "mig:legacyProofs" ? (sizes.push((a.seqs as number[]).length), (a.seqs as number[]).map(() => null)) : base.query(fn, a)) };
-    expect(await runner(w, "rekey", { transport: paging, org: await many(), refreshOrg: many })).toMatchObject({ state: "done" });
-    expect(sizes.length).toBeGreaterThan(0);
-    expect(Math.max(...sizes)).toBeLessThanOrEqual(256);
+  it("legacy proofs are asked in pages of 256, and every page counts (an inclusion on the second makes it legacy)", async () => {
+    for (const includedAt of [null, 299]) {
+      const w = await migrationWorld();
+      const d = await memberDoc(w);
+      await w.rotate();
+      const pair = { docId: d.id, digest: legacyImportDigest(d.env) };
+      // 300 imports of the scope, each a real tree; one of them (on the second page) holds the document's pair.
+      const trees = Array.from({ length: 300 }, (_, i) => legacyImportTree(i === includedAt ? [pair] : [{ docId: `notes_other${i}`, digest: new Uint8Array(32).fill(i % 256) }]));
+      const many = async () => {
+        const org = await w.serverOrg();
+        const fake = trees.map((t, i) => ({ table: "notes", scope: "org:acme", epoch: 1, root: t.root, seq: 10_000 + i }));
+        return { ...org, state: { ...org.state, legacyImports: [...org.state.legacyImports, ...fake] } } as typeof org;
+      };
+      const base = w.transport();
+      const sizes: number[] = [];
+      const paging = {
+        ...base,
+        query: async (fn: string, a: Record<string, unknown>) => {
+          if (fn !== "mig:legacyProofs") return base.query(fn, a);
+          const seqs = a.seqs as number[];
+          sizes.push(seqs.length);
+          return seqs.map((seq) => legacyImportProof(trees[seq - 10_000]!, { docId: a.docId as string, digest: a.digest as Uint8Array }));
+        },
+      };
+      expect(await runner(w, "rekey", { transport: paging, org: await many(), refreshOrg: many })).toMatchObject({ state: "done" });
+      expect(sizes).toEqual([256, 44]);
+      // Member when every root proves absence; legacy (an import published for the new pair) when one includes it.
+      const published = (await w.serverOrg()).state.legacyImports.filter((i) => i.table === "notes").length;
+      expect(published).toBe(includedAt === null ? 0 : 1);
+    }
   });
 
   it("a custom reshape that reorders the files in place still opens each at its old slot", async () => {

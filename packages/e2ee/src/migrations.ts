@@ -9,7 +9,7 @@
  *   export const m = new E2eeMigrations(components.e2ee, { e2ee, manifest: e2eeManifest, module: "e2eeMigrate",
  *     pool: new Workpool(components.e2eeMigrations, { maxParallelism: 1 }) });
  *   export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy,
- *     legacyProofs, orgLinks, ktProof, keyboxes, scopeKey, readFile, writeFile } = m.functions();
+ *     legacyProofs, orgLinks, userLinks, ktProof, keyboxes, scopeKey, readFile, writeFile } = m.functions();
  *
  * Two paths, because the server never holds a private key:
  * - **Path A, `encrypt`, zero-access on the server** (`side: "server"`): only the scope's PUBLIC key is needed, so
@@ -112,6 +112,8 @@ export type E2eeMigrationStatus = {
   pass: number;
   /** Documents a forced re-seal (`rekey` with `all`) still has to write (read again on the next passes). */
   pending?: string[];
+  /** The job re-seals every document (`rekey` with `all`), whatever a later invocation passes. */
+  forced?: boolean;
   lastError?: string;
   createdAt: number;
   updatedAt: number;
@@ -455,7 +457,7 @@ export class E2eeMigrations {
        * a runner still holding the previous one is refused from then on). A job of the other side is not joined.
        */
       start: internalMutationGeneric({
-        args: { table: v.string(), direction: vDirection, side: v.optional(v.union(v.literal("server"), v.literal("client"))), batchSize: v.optional(v.number()), restart: v.optional(v.boolean()) },
+        args: { table: v.string(), direction: vDirection, side: v.optional(v.union(v.literal("server"), v.literal("client"))), batchSize: v.optional(v.number()), restart: v.optional(v.boolean()), forced: v.optional(v.boolean()) },
         handler: (c0: unknown, a) => {
           const ctx = c0 as Ctx;
           const t = self.table(a.table);
@@ -463,6 +465,7 @@ export class E2eeMigrations {
           if (side === "server" && (a.direction !== "encrypt" || !self.publicWkm(a.table))) throw migrationFailed("direction");
           if (a.direction === "decrypt" && t.mode === "required") throw migrationFailed("direction");
           if (a.batchSize !== undefined && (!Number.isSafeInteger(a.batchSize) || a.batchSize < 1 || a.batchSize > MAX_MIGRATION_BATCH)) throw migrationFailed("batch");
+          if (a.forced && (a.direction !== "rekey" || side !== "client")) throw migrationFailed("direction");
           const name = migrationJobName(a.table, a.direction);
           const before = statusOf(ctx, name);
           const st = ctx.runMutation(c.migrations.begin, {
@@ -474,6 +477,7 @@ export class E2eeMigrations {
             ...(a.batchSize !== undefined ? { batchSize: a.batchSize } : {}),
             ...(a.restart ? { restart: true } : {}),
             ...(side === "server" ? { leaseMs: E2EE_MIGRATION_LEASE_MS } : {}),
+            ...(a.forced ? { forced: true } : {}),
           }) as E2eeMigrationStatus;
           if (st.side === "server" && st.state === "running" && st.run !== before?.run) self.enqueue(ctx, name, st.run, st.batches);
           return st;
@@ -603,6 +607,14 @@ export class E2eeMigrations {
           const ctx = c0 as Ctx;
           return ctx.runQuery(c.org.links, { orgId: self.options.e2ee.orgId(ctx), ...a });
         },
+      }),
+      /**
+       * One page of a user's chain from the directory (`E2ee.userLinks`; a `replicated` directory is local to every
+       * shard): what the client runner verifies a device-signed grant's grantor with (the org chain binds its root).
+       */
+      userLinks: internalQueryGeneric({
+        args: { userId: v.string(), fromSeq: v.optional(v.number()) },
+        handler: (c0: unknown, a) => self.options.e2ee.userLinks(c0 as never, a.userId, a.fromSeq !== undefined ? { fromSeq: a.fromSeq } : {}),
       }),
       /** The org log's Key Transparency bundle (`verifyOrgWithKt`: what the runner's `verifyKt` checks against a witness); null without a log. */
       ktProof: internalQueryGeneric({
@@ -803,7 +815,11 @@ export type E2eeMigrationTransport = {
   action(fn: string, args: Record<string, unknown>): Promise<unknown>;
 };
 
-/** An org chain the runner may act on: verified against a pin (`firstContact: false`) or by Key Transparency. */
+/**
+ * An org chain the runner may act on: verified against a pin (`firstContact: false`) or by Key Transparency. With
+ * Key Transparency, the state stops at the witnessed head: give it (`state.legacyImports`) also the `legacy_import`s
+ * of links served beyond that head (verified against the pin): more imports only ever make content "legacy".
+ */
 export type TrustedOrgChain = VerifiedOrgChain & Partial<Pick<KtResult, "ktStatus">>;
 
 export type ClientMigrationOptions = {
@@ -857,9 +873,10 @@ export type ClientMigrationOptions = {
     grantor: { userId: string; signer: LinkSigner };
     recipient?: (target: GrantBody["target"]) => GrantRecipient | null;
     /**
-     * The VERIFIED user chain of a grantor (`verifyUserSigchain`), for a grant one of their devices signed: the org
-     * chain holds only Master Identity Keys, so without it such a grant proves nothing and is dropped (a revoked
-     * device's grant must never be renewed).
+     * The VERIFIED user chain of a grantor (`verifyUserSigchain`; `verifyGrant` then checks it is bound to the Master
+     * Identity Key the org signed), for a grant one of their devices signed: the org chain holds only Master Identity
+     * Keys. A device grant that the chain shows revoked is dropped; without the hook (or a null chain) the run stops
+     * (`E2eeMigrationFailed { grants }`) rather than drop a grant that may be valid.
      */
     grantorChain?: (userId: string) => Promise<UserChainState | null>;
   };
@@ -953,9 +970,12 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     if (o.direction === "decrypt" && !plaintextAllowed(org, policyModule)) throw migrationFailed("policy");
   };
   const fv = fieldsVersion(t.fields);
-  let st = (await o.transport.mutation(fn("start"), { table: o.table, direction: o.direction, side: "client", ...(o.batchSize !== undefined ? { batchSize: o.batchSize } : {}), ...(o.restart ? { restart: true } : {}) })) as E2eeMigrationStatus;
+  if (o.all && o.direction !== "rekey") throw migrationFailed("direction");
+  let st = (await o.transport.mutation(fn("start"), { table: o.table, direction: o.direction, side: "client", ...(o.batchSize !== undefined ? { batchSize: o.batchSize } : {}), ...(o.restart ? { restart: true } : {}), ...(o.all ? { forced: true } : {}) })) as E2eeMigrationStatus;
   // The run this invocation drives: a status of another run means another runner took the job over (or it restarted).
   const run = st.run;
+  // Forced for the job's life: a resumed `rekey --all` job stays forced even when this invocation omits `all`.
+  const all = !!o.all || st.forced === true;
 
   const resolver = (gen = org.state.chainGen): E2eeKeyResolver => o.keyring.resolver({ orgId, chainGen: gen });
   /**
@@ -1034,7 +1054,14 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // Bound to the shard the transport reaches and the verified org (S6), never to what the batch says.
     const docCtx = { shard: o.shard, table: o.table, docId: d.id };
     const scope = scopeOfDoc(t, d.doc, orgId, o.userScope);
-    const open = (doc: E2eeDocContext, envelope: unknown) => anyGen((gen) => openEnvelope({ doc, envelope, key: resolver(gen), expect: { scope, wkm: [...t.wkms] }, ...(o.provider ? { provider: o.provider } : {}) }));
+    /** An envelope (or chunk) only an older generation's key opened: its provenance is that generation's. */
+    let olderGen = false;
+    const open = (doc: E2eeDocContext, envelope: unknown) =>
+      anyGen(async (gen) => {
+        const r = await openEnvelope({ doc, envelope, key: resolver(gen), expect: { scope, wkm: [...t.wkms] }, ...(o.provider ? { provider: o.provider } : {}) });
+        if (gen !== org.state.chainGen) olderGen = true;
+        return r;
+      });
     /** A file chunk under `hpke-*` (anyone with the public key seals one): the document's content is the server's. */
     let serverChunk = false;
     const openChunk = async (doc: E2eeDocContext, envelope: E2eeEnvelope) => {
@@ -1070,9 +1097,11 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // A forced pass re-seals everything (pass 1) and what it could not write yet (`pending`). Otherwise a document is
     // left alone only when it is bound to the CURRENT key (its `wk` unwraps with the current generation's key), not
     // when its epoch number merely matches (a reset restarts the epochs).
-    const forced = !!o.all && (pass === 1 || (st.pending ?? []).includes(d.id));
+    const forced = all && (pass === 1 || (st.pending ?? []).includes(d.id));
     if (o.direction === "rekey" && !forced && env.epoch === currentEpoch && (await boundToCurrent(docCtx, env))) return null;
-    if (o.direction === "upgrade-pq" && !(curWkm === "hpke-x25519" || (curWkm === "scope-aes-gcm" && epochKem(env.scope, env.epoch) === "x25519"))) return null;
+    // The KEM of the key that sealed it: the current generation's only when that key is the one it is bound to (after
+    // a reset an older generation's X25519 epoch can share its number with the current X-Wing one).
+    if (o.direction === "upgrade-pq" && !(curWkm === "hpke-x25519" || (curWkm === "scope-aes-gcm" && (epochKem(env.scope, env.epoch) === "x25519" || !(await boundToCurrent(docCtx, env)))))) return null;
     if (o.direction === "reshape-fields" && env.fv === fv) return null;
     // Opened as the schema says (scope from the document, the table's accepted modes), never as the envelope says.
     const opened = await open(docCtx, env);
@@ -1117,7 +1146,9 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       dropped = g.dropped;
     }
     // Provenance (§3.2): content the server held is inherited, never promoted.
-    const legacy = target === "scope-aes-gcm" && (isPublicWkm(curWkm) || serverChunk || custom || (await isLegacy(scope, d.id, env)));
+    // An envelope of an older generation: the current chain holds none of that generation's `legacy_import`s, so its
+    // provenance cannot be shown "member": inherited as legacy (never promoted).
+    const legacy = target === "scope-aes-gcm" && (isPublicWkm(curWkm) || serverChunk || custom || olderGen || (await isLegacy(scope, d.id, env)));
     return legacy ? { item, legacy: { scope, epoch: envelope.epoch, pair: { docId: d.id, digest: legacyImportDigest(envelope) } }, dropped } : { item, dropped };
   };
 
@@ -1177,7 +1208,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       // Signed by a device: only the grantor's verified user chain says whether that device may sign (and was not
       // revoked); without it the grant is dropped, never renewed on its proof alone.
       const chain = o.grants?.grantorChain ? await o.grants.grantorChain(who) : null;
-      if (!chain) return false;
+      if (!chain) throw migrationFailed("grants");
       try {
         verifyGrant(row, { item: docCtx, grantor: chain, now: now(), verifiedOrg: org });
       } catch {
@@ -1338,7 +1369,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const todo = done.filter((w): w is NonNullable<Work> => w !== null);
     const legacy = todo.flatMap((w) => (w.legacy ? [w.legacy] : []));
     if (legacy.length) await publishLegacy(legacy);
-    const r = (await o.transport.mutation(fn("apply"), { name: st.name, run, direction: o.direction, items: todo.map((w) => w.item), cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length, ...(o.all && o.direction === "rekey" ? { forced: true } : {}) })) as {
+    const r = (await o.transport.mutation(fn("apply"), { name: st.name, run, direction: o.direction, items: todo.map((w) => w.item), cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length, ...(all && o.direction === "rekey" ? { forced: true } : {}) })) as {
       ok: boolean;
       state: string;
       results: MigrationItemResult[];

@@ -205,14 +205,13 @@ describe("ember e2ee", () => {
     const withKt: E2eeModules = {
       ...fake,
       httpWitness: (url) => ({ url }),
-      verifyOrgWithKt: async (_links, opts, kt) => (ktCalls.push({ opts, kt }), { state: { orgId: "acme" }, ktStatus: "verified" }),
-      verifyOrgSigchain: () => {
-        throw new Error("the served chain alone is never trusted with a witness");
-      },
+      verifyOrgWithKt: async (_links, opts, kt) => (ktCalls.push({ opts, kt }), { state: { orgId: "acme", legacyImports: [{ seq: 3 }] }, ktStatus: "verified" }),
+      // The served chain is consulted only for the imports beyond the witnessed head (more only ever means "legacy").
+      verifyOrgSigchain: () => ({ state: { orgId: "acme", legacyImports: [{ seq: 3 }, { seq: 9 }] }, firstContact: true }),
     };
     seen.length = 0;
     await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", yes: true, e2ee: withKt });
-    expect(seen[0]!.org).toMatchObject({ ktStatus: "verified" });
+    expect(seen[0]!.org).toMatchObject({ ktStatus: "verified", state: { legacyImports: [{ seq: 3 }, { seq: 9 }] } });
     expect(await (seen[0]!.refreshOrg as () => Promise<unknown>)()).toMatchObject({ ktStatus: "verified" });
     expect((seen[0]!.legacy as { verifyKt?: unknown }).verifyKt).toBe(seen[0]!.refreshOrg);
     // Strict: an unreachable witness fails the run (never `unverified-offline` on a head the server picked).
@@ -230,6 +229,24 @@ describe("ember e2ee", () => {
     expect(verOpts[0]).toMatchObject({ acceptPolicyChange: { chainGen: 1, seq: 7 } });
     expect(logged.some((l) => l.includes(`--accept-policy-change 1:7:${hash}`))).toBe(true);
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "decrypt", keyFile, noKt: true, yes: true, e2ee: fake, allDocuments: true })).rejects.toThrow(/--all-documents is for --direction rekey/);
+    // Checked before the server / client split: a server-side encrypt is never started with it.
+    const starts = r.calls.filter((c) => c.fn === "e2eeMigrate:start").length;
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "encrypt", allDocuments: true })).rejects.toThrow(/--all-documents is for --direction rekey/);
+    expect(r.calls.filter((c) => c.fn === "e2eeMigrate:start").length).toBe(starts);
+
+    // A device-signed grant's grantor: their chain from the directory (`userLinks`), verified.
+    seen.length = 0;
+    const userCalls: unknown[] = [];
+    const withUsers: E2eeModules = {
+      ...fake,
+      collectSigchainPages: async (chain, fetchPage) => (chain === "user" ? (await fetchPage(1).catch(() => null), { links: ["l1"] }) : { links: [] }),
+      verifyUserSigchain: (links, opts) => (userCalls.push({ links, opts }), { state: { userId: opts.userId } }),
+    };
+    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: withUsers });
+    const chainOf = (seen[0]!.grants as { grantorChain?: (u: string) => Promise<unknown> }).grantorChain!;
+    expect(await chainOf("bob")).toEqual({ userId: "bob" });
+    expect(userCalls[0]).toMatchObject({ links: ["l1"], opts: { userId: "bob", verificationMode: "tofu-alert" } });
+    expect(r.calls.find((c) => c.fn === "e2eeMigrate:userLinks")).toMatchObject({ args: { userId: "bob", fromSeq: 1 }, as: "ana" });
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: fake, acceptPolicyChange: "nope" })).rejects.toThrow(/--accept-policy-change must be/);
 
     // A "user" table with --user-field: the scope from the document; its blind indexes are recomputed.

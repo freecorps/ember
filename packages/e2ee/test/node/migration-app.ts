@@ -68,6 +68,7 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number } 
     /** The component's job functions as they are (no `E2eeMigrations` around them): a job with no step chain. */
     dbg: {
       begin: mutationGeneric({ args: { a: v.any() }, handler: (ctx: any, x: any) => ctx.runMutation(components.e2ee.migrations.begin, x.a) }),
+      checkpoint: mutationGeneric({ args: { a: v.any() }, handler: (ctx: any, x: any) => ctx.runMutation(components.e2ee.migrations.checkpoint, x.a) }),
     },
     chain: {
       appendOrg: mutationGeneric({ args: { link: v.any() }, handler: (ctx: any, x: any) => e2ee.appendOrgLink(ctx, x.link) }),

@@ -502,14 +502,21 @@ function planTable(
       const kind = s === "org" ? "org" : s === "user" ? "user" : s.kind;
       // "org" / "user": the kind (the org or user is the runtime's); `{ kind, field }`: the whole scope, `kind:` and
       // the document's own field value, as the client derives it.
-      const value = s === "org" || s === "user" ? null : have.columns.has(s.field) ? q(s.field) : `json_extract("_json", ${lit(`$."${s.field}"`)})`;
+      const raw = s === "org" || s === "user" ? null : have.columns.has(s.field) ? q(s.field) : `json_extract("_json", ${lit(`$."${s.field}"`)})`;
+      // The key as the client writes it (`String(value)`): an integral number without the `.0` a REAL column renders.
+      const value = raw === null ? null : `(CASE WHEN typeof(${raw}) = 'real' AND ${raw} = CAST(${raw} AS INTEGER) THEN CAST(CAST(${raw} AS INTEGER) AS TEXT) ELSE CAST(${raw} AS TEXT) END)`;
       const scopeOf = `json_extract("_e2ee", '$.scope')`;
       const m = count(
         value === null
           ? `"_e2ee" IS NOT NULL AND substr(${scopeOf}, 1, ${kind.length + 1}) <> ${lit(`${kind}:`)}`
-          : `"_e2ee" IS NOT NULL AND (${value} IS NULL OR ${scopeOf} IS NOT ${lit(`${kind}:`)} || CAST(${value} AS TEXT))`,
+          : `"_e2ee" IS NOT NULL AND (${raw} IS NULL OR ${scopeOf} IS NOT ${lit(`${kind}:`)} || ${value})`,
       );
-      if (m) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "scope", reason: `${m} encrypted document(s) of an earlier schema are sealed under another kind of scope than .e2ee({ scope }) (decrypt them first, or move them to a new table)` });
+      if (m) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "scope", reason: `${m} encrypted document(s) of an earlier schema are sealed under another scope than .e2ee({ scope }) gives them (decrypt them first, or move them to a new table)` });
+      // Their file references are counted only while the table has a file field (never relaxed, as `files`).
+      if (!shapeHasFiles(t.document)) {
+        const f = count(`"_e2ee" IS NOT NULL AND json_array_length("_e2ee", '$.files') > 0`);
+        if (f) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "files", reason: `the table has no file field but ${f} encrypted document(s) of an earlier schema reference files in _e2ee.files (their refcounts would never be released: remove those references or decrypt them first)` });
+      }
     }
   }
 
