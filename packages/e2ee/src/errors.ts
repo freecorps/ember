@@ -96,10 +96,11 @@ export const E2EE_VERIFICATION_MODES = ["tofu-alert", "strict"] as const;
  * not the grantor's Master Identity Key nor an active device, or the grantor is not a member or admin of the org
  * with that Master Identity Key; `revoked`: the grantor's device, the grantor or the target was revoked in a
  * sigchain; `target`: not a grant for this key or recipient (a target that is no member, a key that is not the one
- * signed for it); `item`: a grant of another document or org; `expired`: past `expiresAt`; `suite`: a classic
- * signature or key in a `pq-hybrid` org.
+ * signed for it); `item`: a grant of another document or org (or a snapshot of another item than the one asked for);
+ * `expired`: past `expiresAt`; `suite`: a classic signature or key in a `pq-hybrid` org; `first-contact`: a target
+ * outside the org (another org's user or org) whose chain was verified on first contact, without the caller's opt-in.
  */
-export const E2EE_GRANT_REASONS = ["format", "signature", "signer", "revoked", "target", "item", "expired", "suite"] as const;
+export const E2EE_GRANT_REASONS = ["format", "signature", "signer", "revoked", "target", "item", "expired", "suite", "first-contact"] as const;
 export type E2eeGrantReason = (typeof E2EE_GRANT_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */

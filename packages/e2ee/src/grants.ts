@@ -26,11 +26,22 @@
  * - the target: a user target is an active member whose User Key (kem, bytes, `keyVersion`) is exactly the one the
  *   org signed in `add_member_key` (constant time), or, with an explicit opt-in (`external`), another org's user
  *   whose key is the one of their own verified user sigchain; an `org` target's key is the other org's signed Org
- *   Key (`targetOrg`); a `scope` target is a scope and epoch of the chain. A server-supplied key never gets a DEK;
+ *   Key (`targetOrg`); a `scope` target is a scope and epoch of the chain. A server-supplied key never gets a DEK.
+ *   An outside target (`external`, `targetOrg`) is the caller's WHOLE verification result: one verified on first
+ *   contact (trust on first use: nothing pinned yet) also needs `acceptFirstContact: true`, i.e. the caller showed the
+ *   fingerprint (`rootKeyId`) and the user accepted it;
  * - the grantor: a member or admin of the org, not removed, whose user sigchain (`grantor`) has the Master Identity
  *   Key the org signed for them (`add_member_key` / `add_admin`; the current one or the generation's root). A user
  *   sigchain the server forged on first contact signs nothing the org vouches for;
  * - the suite: in a `pq-hybrid` org (enforced policy) a classic signature or an X25519 wrap is refused.
+ *
+ * ## After the grantor's `upgrade_pq`
+ * A grant is signed by its grantor's Master Identity Key or an active device of the SAME suite as that key
+ * (`activeSigningKey`). `upgrade_pq` replaces the Master Identity Key and revokes the classic devices, so every grant
+ * the user signed before it stops verifying (`E2eeGrantInvalid { reason: "signer" | "revoked" }`). The way to keep
+ * them: for each, unwrap the item's DEK from its `wk` (nothing is re-encrypted), `createGrant` again to the same
+ * target with the new signer (a new `gid`; in a `pq-hybrid` org also an X-Wing wrap), `E2ee.share` it, then
+ * `E2ee.revokeGrant` the old `gid`.
  *
  * ## What the server enforces, and what only a rekey does
  * `revokedAt`, `maxAccesses` and `expiresAt` are policy: the server stops serving a revoked, exhausted or expired
@@ -61,7 +72,7 @@ import { DEK_LENGTH, openEnvelopeWithDek, parseEnvelope, type E2eeDocContext, ty
 import { assertBytes, authFailureAs, decryptFailed, fail, grantInvalid, invalidInput, isOwnErrorCode } from "./errors.ts";
 import { hpkeSuiteOf } from "./keys.ts";
 import { symUnwrap, symWrap } from "./sym-wrap.ts";
-import { activeSigningKey, signingKeyId, type LinkSigner, type UserChainState, type VerifiedOrgChain } from "./sigchain.ts";
+import { activeSigningKey, signingKeyId, type LinkSigner, type UserChainState, type VerifiedOrgChain, type VerifiedUserChain } from "./sigchain.ts";
 
 export type GrantItem = { shard: string; table: string; docId: string };
 
@@ -237,10 +248,13 @@ export type GrantRecipient =
       keyVersion: number;
       userKey: KemKey;
       /**
-       * Inter-org opt-in: the target is NOT a member of `verifiedOrg`; this is their own VERIFIED user sigchain, whose
-       * current User Key must be `userKey` (with `keyVersion = userKeyVersion`). Without it a non-member is refused.
+       * Inter-org opt-in: the target is NOT a member of `verifiedOrg`; this is the result of verifying their own user
+       * sigchain (`verifyUserSigchain`), whose current User Key must be `userKey` (with `keyVersion = userKeyVersion`).
+       * Without it a non-member is refused.
        */
-      external?: UserChainState;
+      external?: Pick<VerifiedUserChain, "state" | "firstContact">;
+      /** `external` was verified on first contact and the user accepted its fingerprint (see the module comment). */
+      acceptFirstContact?: boolean;
     }
   | { kind: "scope"; scope: string; epoch: number; scopeKey: Uint8Array }
   | {
@@ -248,8 +262,10 @@ export type GrantRecipient =
       orgId: string;
       epoch: number;
       publicKey: KemKey;
-      /** The target org's VERIFIED chain: `publicKey` must be its signed Org Key for `epoch`. */
-      targetOrg: VerifiedOrgView;
+      /** The result of verifying the target org's chain (`verifyOrgSigchain`): `publicKey` must be its signed Org Key for `epoch`. */
+      targetOrg: Pick<VerifiedOrgChain, "state" | "effectivePolicy" | "firstContact">;
+      /** `targetOrg` was verified on first contact and the user accepted its fingerprint (see the module comment). */
+      acceptFirstContact?: boolean;
     };
 
 export type CreateGrantInput = {
@@ -325,8 +341,9 @@ function checkTarget(to: GrantRecipient, v: VerifiedOrgView): void {
         return;
       }
       // Not a member: only with the explicit inter-org opt-in, against the target's own verified chain.
-      const ext = to.external;
-      if (!ext || ext.userId !== to.userId || ext.userKeyVersion !== to.keyVersion || !sameKem(ext.userKey, to.userKey)) throw grantInvalid("target");
+      const ext = to.external?.state;
+      if (!ext || typeof ext !== "object" || ext.userId !== to.userId || ext.userKeyVersion !== to.keyVersion || !sameKem(ext.userKey, to.userKey)) throw grantInvalid("target");
+      if (to.external!.firstContact !== false && to.acceptFirstContact !== true) throw grantInvalid("first-contact");
       return;
     }
     case "scope":
@@ -337,6 +354,9 @@ function checkTarget(to: GrantRecipient, v: VerifiedOrgView): void {
       const t = to.targetOrg;
       const signed = t?.state?.orgId === to.orgId ? t.state.scopes.get(t.state.orgScope)?.epochs.get(to.epoch) : undefined;
       if (!signed || !sameKem(signed, to.publicKey)) throw grantInvalid("target");
+      // The target org's own enforced suite applies to the key it is reached by.
+      if (t.effectivePolicy?.suite === "pq-hybrid" && to.publicKey.kem !== "x-wing") throw grantInvalid("suite");
+      if (t.firstContact !== false && to.acceptFirstContact !== true) throw grantInvalid("first-contact");
       return;
     }
   }
@@ -506,7 +526,12 @@ export async function openGrant(o: OpenGrantInput): Promise<OpenedGrant> {
 /** What `openSharedItem` fetches: the document's envelope and the grant, together (one query, one snapshot). */
 export type SharedItemSnapshot = { doc: E2eeDocContext; envelope: unknown; grant: SignedGrant };
 
-export type OpenSharedItemInput = Omit<OpenGrantInput, "grant" | "item"> & {
+export type OpenSharedItemInput = Omit<OpenGrantInput, "grant"> & {
+  /**
+   * The item the caller ASKED for (required; from its own context, never from the server's answer): the snapshot's
+   * document and the grant must be this item (`E2eeGrantInvalid { reason: "item" }` otherwise, never retried).
+   */
+  item: GrantItem;
   /** Fetches envelope + grant in one query of the shard (`E2ee.itemWithGrants` on the server). */
   fetch: () => Promise<SharedItemSnapshot>;
   /** Attempts while the pair does not match (an integer from 1 to 3; default 3). */
@@ -523,9 +548,14 @@ const MAX_ATTEMPTS = 3;
  * snapshot is malformed (a half-written pair while a `rekey` is in flight), that alone proves no tampering: the pair
  * is fetched again, together, up to `attempts` times with backoff; still diverging, the item is unavailable to this
  * user (`E2eeKeyMissing`; a pair still malformed after the last attempt throws its own format error). A signature,
- * signer or org check that fails is never retried. The result is `source: "dek"`.
+ * signer or org check that fails is never retried, nor a snapshot of another item than `item` (a server that answers
+ * with another document under a legitimate grant of it). The result is `source: "dek"` and names the item opened.
  */
-export async function openSharedItem<T extends Record<string, unknown> = Record<string, unknown>>(o: OpenSharedItemInput): Promise<E2eeOpenedWithDek<T> & { gid: string; grantor: string }> {
+export async function openSharedItem<T extends Record<string, unknown> = Record<string, unknown>>(o: OpenSharedItemInput): Promise<E2eeOpenedWithDek<T> & { gid: string; grantor: string; item: GrantItem }> {
+  const want = o.item;
+  if (typeof want !== "object" || want === null || typeof want.shard !== "string" || typeof want.table !== "string" || typeof want.docId !== "string") throw invalidInput("grant", "type");
+  const item: GrantItem = { shard: want.shard, table: want.table, docId: want.docId };
+  const sameItem = (d: { shard: unknown; table: unknown; docId: unknown } | undefined) => typeof d === "object" && d !== null && d.shard === item.shard && d.table === item.table && d.docId === item.docId;
   const attempts = o.attempts ?? MAX_ATTEMPTS;
   if (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > MAX_ATTEMPTS) throw invalidInput("attempts", "range");
   const backoff = o.backoffMs ?? ((n: number) => 50 * 2 ** (n - 1));
@@ -533,6 +563,8 @@ export async function openSharedItem<T extends Record<string, unknown> = Record<
   let malformed: unknown;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const snap = await o.fetch();
+    // The server answers for the item asked for, or the answer is tampering (not a race to retry).
+    if (typeof snap !== "object" || snap === null || !sameItem(snap.doc)) throw grantInvalid("item");
     let envelope: ReturnType<typeof parseEnvelope> | undefined;
     let body: GrantBody | undefined;
     try {
@@ -547,10 +579,10 @@ export async function openSharedItem<T extends Record<string, unknown> = Record<
     if (envelope && body) {
       last = { scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm };
       if (constantTimeEqual(body.kc, envelope.kc)) {
-        const opened = await openGrant({ ...o, grant: snap.grant, item: { shard: snap.doc.shard, table: snap.doc.table, docId: snap.doc.docId } });
+        const opened = await openGrant({ ...o, grant: snap.grant, item });
         try {
-          const r = await openEnvelopeWithDek<T>(snap.doc, envelope, opened.dek, o.provider ? { provider: o.provider } : {});
-          return { ...r, gid: opened.gid, grantor: opened.body.grantor.userId };
+          const r = await openEnvelopeWithDek<T>(item, envelope, opened.dek, o.provider ? { provider: o.provider } : {});
+          return { ...r, gid: opened.gid, grantor: opened.body.grantor.userId, item: { ...item } };
         } finally {
           zeroize(opened.dek);
         }
