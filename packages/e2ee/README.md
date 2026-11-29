@@ -582,7 +582,8 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   the org first; refused as stale again, it is resent, up to 3 times per logical mutation). At most once across a
   crash: the parked copy is marked in flight before each send and kept until the server answers, the resend's record
   links it, and a restart that finds both drops the copy (one marked without its resend may have run:
-  `E2eePolicyRefused { replay }`). Another user's records are left alone at load. Pass the client's own `storage`.
+  `E2eePolicyRefused { replay }`: an UNKNOWN outcome, the resend may have run; reconcile before calling again, never
+  resend blindly). Another user's records are left alone at load. Pass the client's own `storage`.
   One that cannot be sealed again (a removed member) is dropped and handed to `onRefused`
   (`E2eePolicyRefused { epoch }`): the write did not happen. A mutation called in this session and refused that way
   rejects its own call: call it again.

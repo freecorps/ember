@@ -35,6 +35,8 @@
  *    `onRefused`. Another user's record (a shared device) is never resealed nor dropped by layer 1. A mutation called in this session and refused that way
  *    rejects its own call with `E2eeStaleEpoch`: the app (which has the plaintext) calls again.
  * What a dropped mutation means for the app: the write did not happen; `onRefused` is the place to tell the user.
+ * EXCEPT `E2eePolicyRefused { replay }`: the outcome is UNKNOWN (its replacement may have run before a crash). Never
+ * resend it blindly: reconcile first (read the document `record.args.id`, or the mutation's effect).
  *
  * ## React Native
  * `sqlcipherOpen(openDatabaseSync, key)` opens every expo-sqlite database with SQLCipher (`PRAGMA key`, checked with

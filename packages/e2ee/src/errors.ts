@@ -232,7 +232,8 @@ export type E2eeLockedReason = (typeof E2EE_LOCKED_REASONS)[number];
  * again (the old or the new epoch's key is not held): dropped, never sent under the superseded epoch; `identity`
  * (PR 6, `e2eeRestoredMutations`), a restored mutation queued by another user than the one unlocked now: dropped,
  * never sent as someone else; `replay` (PR 6, `e2eeRestoredMutations`), a parked copy a restart found marked in flight
- * without the replacement that marked it: that replacement may have run, so the copy is dropped (at most once).
+ * without the replacement that marked it: that replacement may have run, so the copy is dropped (at most once). Its
+ * outcome is UNKNOWN, not refused: the app reconciles (reads the document) before calling it again.
  */
 export const E2EE_POLICY_REASONS = ["downgrade", "org", "epoch", "identity", "replay"] as const;
 export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
