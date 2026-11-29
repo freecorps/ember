@@ -80,18 +80,24 @@ export type E2eeRefusal = "field" | "scope" | "wkm" | "files" | "blindIndex" | "
 
 /**
  * The deploy flags that relax `.e2ee()` refusals (docs/design/e2ee.md §7.1, PR 7): `migration` is
- * `--allow-e2ee-migration` (the payload's contract, scope, files or a blind index change while documents are sealed:
- * the old envelopes keep opening, then `ember e2ee migrate --direction reshape-fields | rekey` re-seals them),
- * `downgrade` is `--allow-e2ee-downgrade` ("required" -> "optional" with encrypted documents, or a mode dropped from
- * `wkms` while documents are sealed with it, which then no longer open: the operator accepts that explicitly).
+ * `--allow-e2ee-migration` (the payload's contract or a blind index change while documents are sealed: the old
+ * envelopes keep opening, then `ember e2ee migrate --direction reshape-fields` re-seals them), `downgrade` is
+ * `--allow-e2ee-downgrade` ("required" -> "optional" with encrypted documents, a field leaving `.e2ee()` (it would be
+ * in clear), or a mode dropped from `wkms` while documents are sealed with it, which then no longer open: the
+ * operator accepts that explicitly).
  */
 export type E2eeAllow = { migration?: boolean; downgrade?: boolean };
 
-/** Which flag relaxes each refusal. `encrypt` (documents in clear) and `remove` (sealed data would be lost) never are. */
+/**
+ * Which flag relaxes each refusal. Never: `encrypt` (documents in clear), `remove` (sealed data would be lost),
+ * `scope` (the runners derive the scope from the schema, so an envelope sealed under the old scope could not be
+ * re-sealed: decrypt first, or move the documents to a new table) and `files` (the engine would stop counting the
+ * `_e2ee.files` references, and their blobs would never be collected: clear the references first).
+ */
 export const E2EE_RELAXED_BY: Readonly<Record<E2eeRefusal, keyof E2eeAllow | null>> = Object.freeze({
   field: "migration",
-  scope: "migration",
-  files: "migration",
+  scope: null,
+  files: null,
   blindIndex: "migration",
   wkm: "downgrade",
   downgrade: "downgrade",
@@ -117,7 +123,11 @@ export function parseE2eeAllow(text: unknown): (E2eeAllow & { version: string })
 /** The `EMBER_E2EE_ALLOW` value for `version` and the flags (undefined: no flag). */
 export function formatE2eeAllow(version: string, allow: E2eeAllow): string | undefined {
   const flags = [allow.migration ? "migration" : "", allow.downgrade ? "downgrade" : ""].filter(Boolean);
-  return flags.length ? `${version}:${flags.join(",")}` : undefined;
+  if (!flags.length) return undefined;
+  const text = `${version}:${flags.join(",")}`;
+  // Caught at deploy time, never at the shard: a value `parseE2eeAllow` would read as "no flag".
+  if (!parseE2eeAllow(text)) throw new Error(`EMBER_E2EE_ALLOW: schema version ${JSON.stringify(version)} is not a manifest hash`);
+  return text;
 }
 
 export type MigrationPlan = { fromVersion: string | null; toVersion: string; steps: MigrationStep[]; ok: boolean };
@@ -385,6 +395,10 @@ function planTable(
     else rebuild ??= reason;
   };
 
+  // The generic rules' refusals over `_e2ee` are `.e2ee()` ones, named at the source (the deploy guard reads them):
+  // `_e2ee` becoming required over documents in clear (`encrypt`), or removed over encrypted ones (`remove`).
+  const e2eeTag = (field: string): { e2ee?: E2eeRefusal } => (field !== "_e2ee" ? {} : t.e2ee ? { e2ee: "encrypt" } : prev?.e2ee ? { e2ee: "remove" } : {});
+
   if (prev && prev.idPrefix !== t.idPrefix) typeChange("_id", `id prefix changes ${prev.idPrefix} -> ${t.idPrefix}`);
 
   // `.e2ee()` (invariant §2.2.1 at rest): a field that becomes encrypted must not sit in clear in a document that is
@@ -414,11 +428,13 @@ function planTable(
       if (now.has(field) || !nSealed()) continue;
       // Removed: the payload still holds it. In clear now: a later patch writes it beside a `ct` with the old value
       // ("required": it even gets a column while every document holds it sealed).
-      const what = Object.hasOwn(t.document.fields, field) ? `field ${field} leaves .e2ee() (it would be in clear)` : `encrypted field ${field} is removed from the schema`;
-      refuse.push({ op: "refuse", table, field, e2ee: "field", reason: `${what} but ${nSealed()} encrypted document(s) hold it sealed in _e2ee (${data})` });
+      // A field that stays in the document but leaves `.e2ee()` goes to clear: a downgrade (`--allow-e2ee-downgrade`).
+      const toClear = Object.hasOwn(t.document.fields, field);
+      const what = toClear ? `E2eeDowngradeError: field ${field} leaves .e2ee() (it would be in clear)` : `encrypted field ${field} is removed from the schema`;
+      refuse.push({ op: "refuse", table, field, e2ee: toClear ? "downgrade" : "field", reason: `${what} but ${nSealed()} encrypted document(s) hold it sealed in _e2ee (${data})` });
     }
     if (!same(prev.e2ee.scope, t.e2ee.scope) && nSealed()) {
-      refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "scope", reason: `.e2ee({ scope }) changes but ${nSealed()} encrypted document(s) are sealed under the old scope (they could no longer be written; ${data})` });
+      refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "scope", reason: `.e2ee({ scope }) changes but ${nSealed()} encrypted document(s) are sealed under the old scope (they could no longer be written nor re-sealed: decrypt them first, or move them to a new table)` });
     }
     for (const wkm of prev.e2ee.wkms) {
       if (t.e2ee.wkms.includes(wkm)) continue;
@@ -427,7 +443,7 @@ function planTable(
     }
     if (shapeHasFiles(prev.document) && !shapeHasFiles(t.document)) {
       const n = count(`${SEALED} AND json_array_length("_e2ee", '$.files') > 0`);
-      if (n) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "files", reason: `the table's last file field goes but ${n} encrypted document(s) reference files in _e2ee.files (their refcounts would never be released; ${data})` });
+      if (n) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "files", reason: `the table's last file field goes but ${n} encrypted document(s) reference files in _e2ee.files (their refcounts would never be released: remove those references or decrypt them first)` });
     }
     // The payload's contract (docs/design/e2ee.md §7.1): the stored document has no encrypted field ("required") or
     // only optional ones ("optional"), so the field rules below never see it. An encrypted field still encrypted must
@@ -461,11 +477,39 @@ function planTable(
     }
   }
 
+  // `.e2ee()` data the previous manifest does not name (the table was dropped with its data kept, then added again;
+  // or no manifest at all): the stored envelopes are still there, so the checks above run against them, not against
+  // a previous config. Without `.e2ee()` now, sealed documents (or their blind indexes) would be served as if the
+  // table never had it: `remove`, never relaxed. With it, a mode or scope kind they are sealed with must still be the
+  // table's (`wkm`, `scope`).
+  const prevStored = prev ? storedDocument(prev.document, prev.e2ee) : undefined;
+  if (have.hasData && !prevStored?.fields._e2ee) {
+    const count = (where: string): number =>
+      rows(driver, `SELECT 1 AS x FROM ${q(table)} WHERE ${where} LIMIT 1`).length ? Number(rows(driver, `SELECT count(*) AS n FROM ${q(table)} WHERE ${where}`)[0]!.n) : 0;
+    const sealed = have.columns.has("_e2ee") ? count(`"_e2ee" IS NOT NULL`) : 0;
+    if (!t.e2ee) {
+      if (sealed) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "remove", reason: `the table has no .e2ee() but ${sealed} encrypted document(s) are stored in it (an earlier schema sealed them: decrypt them first, ember e2ee migrate --direction decrypt)` });
+      for (const c of have.columns.keys()) {
+        if (!c.startsWith("_bi_") || Object.hasOwn(storedDocument(t.document, t.e2ee).fields, c)) continue;
+        const n = count(`${q(c)} IS NOT NULL`);
+        if (n) refuse.push({ op: "refuse", table, field: c, e2ee: "remove", reason: `the table has no .e2ee() but ${n} document(s) hold the blind index ${c} of an earlier schema (clear it first)` });
+      }
+    } else if (sealed) {
+      const modes = t.e2ee.wkms.map(lit).join(", ");
+      const n = count(`"_e2ee" IS NOT NULL AND json_extract("_e2ee", '$.wkm') NOT IN (${modes})`);
+      if (n) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "wkm", reason: `${n} encrypted document(s) of an earlier schema are sealed with a mode .e2ee({ wkms }) does not list (they could no longer be opened)` });
+      const s = t.e2ee.scope;
+      const kind = s === "org" ? "org" : s === "user" ? "user" : s.kind;
+      const m = count(`"_e2ee" IS NOT NULL AND substr(json_extract("_e2ee", '$.scope'), 1, ${kind.length + 1}) <> ${lit(`${kind}:`)}`);
+      if (m) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "scope", reason: `${m} encrypted document(s) of an earlier schema are sealed under another kind of scope than .e2ee({ scope }) (decrypt them first, or move them to a new table)` });
+    }
+  }
+
   // Fields in the new schema, as stored: `.e2ee()` tables (e2ee.ts) store `_e2ee`, `_bi_*`, and no encrypted field in
   // "required" mode, so enabling, tightening or dropping `.e2ee()` is planned like any field change (a new required
   // `_e2ee` with documents in clear is refused with their count; `_e2ee` removed with encrypted documents too).
   const doc = storedDocument(t.document, t.e2ee);
-  const prevDoc = prev && storedDocument(prev.document, prev.e2ee);
+  const prevDoc = prevStored;
   for (const [field, f] of Object.entries(doc.fields)) {
     const pf = prevDoc && Object.hasOwn(prevDoc.fields, field) ? prevDoc.fields[field] : undefined;
     const col = layout.column(field);
@@ -476,7 +520,7 @@ function planTable(
           rebuild ??= `new required field ${field} (replica: refilled by a resync)`;
           continue;
         }
-        refuse.push({ op: "refuse", table, field, reason: `new required field ${field}; existing documents do not have it (${TWO_STEP})` });
+        refuse.push({ op: "refuse", table, field, ...e2eeTag(field), reason: `new required field ${field}; existing documents do not have it (${TWO_STEP})` });
         continue;
       }
     } else if (pf && !same(pf, f)) {
@@ -495,7 +539,7 @@ function planTable(
           continue;
         }
         if (missing) {
-          refuse.push({ op: "refuse", table, field, reason: `field ${field} becomes required but ${missing} document(s) do not have it (${TWO_STEP})` });
+          refuse.push({ op: "refuse", table, field, ...e2eeTag(field), reason: `field ${field} becomes required but ${missing} document(s) do not have it (${TWO_STEP})` });
           continue;
         }
         notes.push({ op: "noop", table, field, reason: `${field} becomes required (every document has it)` });
@@ -531,7 +575,7 @@ function planTable(
           rebuild ??= `field ${field} removed (replica: refilled by a resync)`;
           continue;
         }
-        refuse.push({ op: "refuse", table, field, reason: `field ${field} was removed but documents still have it` });
+        refuse.push({ op: "refuse", table, field, ...e2eeTag(field), reason: `field ${field} was removed but documents still have it` });
         continue;
       }
     }
@@ -539,9 +583,6 @@ function planTable(
     else notes.push({ op: "noop", table, field, reason: `field ${field} removed` });
   }
 
-  // `.e2ee()` refusals of the generic field rules (`_e2ee` becoming required over documents in clear, or removed
-  // over encrypted ones) are named too, for the deploy guard; neither is relaxed by any flag.
-  for (const r of refuse) if (r.op === "refuse" && r.field === "_e2ee" && !r.e2ee && (t.e2ee || prev?.e2ee)) r.e2ee = t.e2ee ? "encrypt" : "remove";
   if (e2eeAllow && refuse.length) {
     const kept: MigrationStep[] = [];
     for (const r of refuse) {

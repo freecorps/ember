@@ -68,7 +68,9 @@ describe("the flag matrix (E2EE_RELAXED_BY)", () => {
   type Case = [name: string, kind: string, before: SchemaDefinition<any, any>, after: SchemaDefinition<any, any>, row: object | ((file: () => string) => object)];
   const sealed = { mailboxId: "mbx_1", _e2ee: env() };
   const cases: Case[] = [
-    ["a field leaving the encrypted set", "field", tbl(doc, base), tbl(doc, { ...base, fields: ["subject", "attachments"] }), sealed],
+    // Leaving `.e2ee()` but staying in the document: it would be in clear, a downgrade (not a payload change).
+    ["a field leaving the encrypted set", "downgrade", tbl(doc, base), tbl(doc, { ...base, fields: ["subject", "attachments"] }), sealed],
+    ["an encrypted field removed from the schema", "field", tbl(doc, base), tbl({ mailboxId: doc.mailboxId, subject: doc.subject, attachments: doc.attachments }, { ...base, fields: ["subject", "attachments"] }), sealed],
     ["an encrypted field changing type", "field", tbl(doc, base), tbl({ ...doc, subject: v.number() }, base), sealed],
     ["the scope changing", "scope", tbl(doc, base), tbl(doc, { ...base, scope: "org" }), sealed],
     ["the last file field going", "files", tbl(doc, base), tbl({ mailboxId: doc.mailboxId, subject: doc.subject, body: doc.body }, { ...base, fields: ["subject", "body"] }), (file: () => string) => ({ mailboxId: "mbx_1", _e2ee: env({ files: [file() as never] }) })],
@@ -88,18 +90,81 @@ describe("the flag matrix (E2EE_RELAXED_BY)", () => {
   test.each(cases)("%s (%s)", (_name, kind, before, after, row) => {
     const b = boot(before);
     b.ins(typeof row === "function" ? row(b.file) : row);
+    // Without a flag: this refusal (beside the case's others), so each flag is judged on every refusal of the plan.
+    const bare = refusals(plan(b.driver, after).steps);
+    expect(bare.map((r) => r.e2ee)).toContain(kind);
     for (const [flag, allow] of flags) {
       const p = plan(b.driver, after, allow);
-      const by = E2EE_RELAXED_BY[kind as keyof typeof E2EE_RELAXED_BY];
-      const relaxed = !!by && !!allow?.[by];
-      expect([flag, p.ok]).toEqual([flag, relaxed]);
-      if (relaxed) expect(p.steps).toContainEqual(expect.objectContaining({ op: "noop", e2ee: kind }));
-      else expect(refusals(p.steps)).toContainEqual(expect.objectContaining({ e2ee: kind }));
+      const flagOf = (r: { e2ee?: string }) => (r.e2ee ? E2EE_RELAXED_BY[r.e2ee as keyof typeof E2EE_RELAXED_BY] : null);
+      const isRelaxed = (r: { e2ee?: string }) => !!flagOf(r) && !!allow?.[flagOf(r)!];
+      const kept = bare.filter((r) => !isRelaxed(r));
+      expect([flag, p.ok]).toEqual([flag, kept.length === 0]);
+      // Exactly the refusals no flag relaxes survive, unchanged; when none does, each relaxed one is kept once as a
+      // noop naming it (a refused plan lists its refusals only).
+      expect(refusals(p.steps)).toEqual(kept);
+      const noops = p.steps.filter((x) => x.op === "noop" && x.e2ee) as Array<{ e2ee: string; reason: string }>;
+      expect(noops.map((x) => x.e2ee).sort()).toEqual(kept.length ? [] : bare.filter(isRelaxed).map((r) => r.e2ee!).sort());
+      for (const x of noops) expect(x.reason).toMatch(new RegExp(`^allowed by --allow-e2ee-${flagOf(x)}: `));
+      // No DDL step twice (a relaxed `_e2ee` refusal and the generic field rules never both emit one).
+      const ddl = p.steps.filter((x) => "sql" in x).map((x) => JSON.stringify(x));
+      expect(new Set(ddl).size).toBe(ddl.length);
     }
   });
 
-  test("the relaxing flag of each refusal; encrypt and remove are never relaxed", () => {
-    expect(E2EE_RELAXED_BY).toEqual({ field: "migration", scope: "migration", files: "migration", blindIndex: "migration", wkm: "downgrade", downgrade: "downgrade", encrypt: null, remove: null });
+  test("the relaxing flag of each refusal; encrypt, remove, scope and files are never relaxed", () => {
+    expect(E2EE_RELAXED_BY).toEqual({ field: "migration", scope: null, files: null, blindIndex: "migration", wkm: "downgrade", downgrade: "downgrade", encrypt: null, remove: null });
+  });
+
+  test("the planner names `.e2ee()` refusals at their source: a plain field refusal next to them is never tagged", () => {
+    const before = tbl(doc, { ...base, mode: "optional" });
+    const after = tbl({ ...doc, extra: v.string() }, base);
+    const b = boot(before);
+    b.ins({ mailboxId: "mbx_1", subject: "in clear" });
+    const r = refusals(plan(b.driver, after, { migration: true, downgrade: true }).steps);
+    expect(r).toContainEqual(expect.objectContaining({ field: "_e2ee", e2ee: "encrypt" }));
+    expect(r).toContainEqual(expect.objectContaining({ field: "extra" }));
+    expect(r.find((x) => x.field === "extra")!.e2ee).toBeUndefined();
+  });
+});
+
+describe("`.e2ee()` data a previous manifest does not name (two-step bypass of `remove`)", () => {
+  const withE2ee = defineSchema({ tables: { m: defineTable(doc as never).e2ee({ ...base, mode: "optional" } as never), other: defineTable({ a: v.string() }) } });
+  const dropped = defineSchema({ tables: { other: defineTable({ a: v.string() }) } });
+  const plain = defineSchema({ tables: { m: defineTable(doc as never), other: defineTable({ a: v.string() }) } });
+  const twoStep = (row: object, first = withE2ee) => {
+    const b = boot(first);
+    b.ins(row);
+    createEngine({ schema: dropped, driver: b.driver, now: () => T0 }).migrate();
+    return b;
+  };
+
+  test("dropped with keepTable, then added again without .e2ee(): refused (`remove`, never relaxed)", () => {
+    // The direct removal is refused...
+    const direct = boot(withE2ee);
+    direct.ins({ mailboxId: "mbx_1", _e2ee: env() });
+    expect(plan(direct.driver, plain).ok).toBe(false);
+    // ...and so is the same removal in two deploys: the sealed rows are still in the table.
+    const b = twoStep({ mailboxId: "mbx_1", _e2ee: env() });
+    for (const allow of [undefined, { migration: true, downgrade: true }]) {
+      const p = plan(b.driver, plain, allow);
+      expect(p.ok).toBe(false);
+      expect(refusals(p.steps)).toContainEqual(expect.objectContaining({ table: "m", field: "_e2ee", e2ee: "remove", reason: expect.stringMatching(/no \.e2ee\(\) but 1 encrypted document/) }));
+    }
+    expect(() => createEngine({ schema: plain, driver: b.driver, now: () => T0 }).migrate()).toThrow(/encrypted document/);
+  });
+
+  test("added again with .e2ee(): a mode or a scope kind its documents are not sealed with is refused", () => {
+    const both = defineSchema({ tables: { m: defineTable(doc as never).e2ee({ ...base, mode: "optional", wkms: ["scope-aes-gcm", "hpke-x25519"] } as never), other: defineTable({ a: v.string() }) } });
+    const b = twoStep({ mailboxId: "mbx_1", _e2ee: env({ wkm: "hpke-x25519", wk: new Uint8Array(80).fill(9) }) }, both);
+    const again = (cfg: object) => defineSchema({ tables: { m: defineTable(doc as never).e2ee(cfg as never), other: defineTable({ a: v.string() }) } });
+    expect(refusals(plan(b.driver, again({ ...base, mode: "optional" })).steps)).toContainEqual(expect.objectContaining({ e2ee: "wkm" }));
+    expect(refusals(plan(b.driver, again({ ...base, mode: "optional", scope: "org", wkms: ["scope-aes-gcm", "hpke-x25519"] })).steps)).toContainEqual(expect.objectContaining({ e2ee: "scope" }));
+    expect(plan(b.driver, again({ ...base, mode: "optional", wkms: ["scope-aes-gcm", "hpke-x25519"] })).ok).toBe(true);
+  });
+
+  test("a table that never held a sealed document is unaffected", () => {
+    const b = twoStep({ mailboxId: "mbx_1", subject: "in clear" });
+    expect(plan(b.driver, plain).ok).toBe(true);
   });
 
   test("an app without .e2ee() plans the same with or without an allowance (no refusal changes, nothing relaxed)", () => {
@@ -120,6 +185,8 @@ describe("EMBER_E2EE_ALLOW: bound to the schema version it was given for", () =>
     expect(parseE2eeAllow(formatE2eeAllow(v1, { downgrade: true }))).toEqual({ version: v1, downgrade: true });
     expect(parseE2eeAllow(formatE2eeAllow(v1, { migration: true, downgrade: true }))).toEqual({ version: v1, migration: true, downgrade: true });
     for (const bad of [undefined, 3, "", "zz:downgrade", `${v1}:`, `${v1}:everything`, `${v1}:downgrade,x`, `${v1}`]) expect(parseE2eeAllow(bad)).toBeUndefined();
+    // A version the shard would read as "no flag" is caught where the deploy writes it.
+    for (const bad of ["sha256-abc", "AB".repeat(32), "abc"]) expect(() => formatE2eeAllow(bad, { downgrade: true })).toThrow(/not a manifest hash/);
   });
 
   test("the engine relaxes only while migrating to that version", () => {
