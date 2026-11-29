@@ -323,14 +323,15 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       const version = runtimeVersion(project.dir);
       // `--allow-e2ee-*`: bound to this schema version (the shards apply it only while migrating to it).
       const allow = formatE2eeAllow(schemaVersion, e2eeFlags);
-      // EMBER_E2EE_SEEN: sticky once a schema had `.e2ee()` (a shard not woken since may still hold sealed documents
-      // after `.e2ee()` left the schema): the runtime's capabilities keep saying `e2ee`, so every deploy asks the shards.
-      const vars = { ...(version ? { EMBER_RUNTIME_VERSION: version } : {}), ...(env.config.vars ?? {}), ...(allow ? { [E2EE_ALLOW_VAR]: allow } : {}), ...(schemaHasE2ee ? { [E2EE_SEEN_VAR]: "1" } : {}) };
+      const vars = { ...(version ? { EMBER_RUNTIME_VERSION: version } : {}), ...(env.config.vars ?? {}), ...(allow ? { [E2EE_ALLOW_VAR]: allow } : {}) };
       return Object.keys(vars).length ? { vars } : {};
     })(),
     ...(c.resources ? { resources: c.resources } : {}),
-    ...(adminToken || opts.dashboardAdminToken
-      ? { secrets: { ...(adminToken ? { EMBER_ADMIN_TOKEN: adminToken } : {}), ...(opts.dashboardAdminToken ? { EMBER_ADMIN_TOKEN_DASHBOARD: opts.dashboardAdminToken } : {}) } }
+    // EMBER_E2EE_SEEN: sticky once a schema had `.e2ee()` (a shard not woken since may still hold sealed documents
+    // after `.e2ee()` left the schema). A SECRET, not a var: uploads keep secrets (`keep_bindings`) whatever this one
+    // sends, and the deploy reads their names without the admin API; the runtime's capabilities then say `e2ee`.
+    ...(adminToken || opts.dashboardAdminToken || schemaHasE2ee
+      ? { secrets: { ...(adminToken ? { EMBER_ADMIN_TOKEN: adminToken } : {}), ...(opts.dashboardAdminToken ? { EMBER_ADMIN_TOKEN_DASHBOARD: opts.dashboardAdminToken } : {}), ...(schemaHasE2ee ? { [E2EE_SEEN_VAR]: "1" } : {}) } }
       : {}),
     ...(localAuth ? { auth: true } : {}),
     ...(metrics ? { metrics } : {}),
@@ -513,8 +514,10 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   const e2eeSchema = Object.values(schemaTables).some((t) => t.e2ee) || !!e2eeFlags.migration || !!e2eeFlags.downgrade;
   // A schema without `.e2ee()` is checked too when the DEPLOYED one has it (dropping `.e2ee()` over sealed documents
   // is `remove`): the runtime says so in its capabilities. An app that never used `.e2ee()` sees no warning.
-  const deployedOnly = !e2eeSchema && !!adminToken;
-  if (current.exists && (e2eeSchema || deployedOnly) && prepared.schema) {
+  // The Worker already carries the marker: the app used `.e2ee()`, so the guard runs (and warns) as for an `.e2ee()` schema.
+  const seenBefore = (current.secrets ?? []).includes(E2EE_SEEN_VAR);
+  const deployedOnly = !e2eeSchema && !seenBefore && !!adminToken;
+  if (current.exists && (e2eeSchema || seenBefore || deployedOnly) && prepared.schema) {
     const notChecked = (why: string) =>
       !deployedOnly && log(`  warning: e2ee deploy guard not checked (${why}); a shard still refuses an .e2ee() change over its documents when it wakes (MigrationRefused), and \`ember deploy --preflight\` asks them`);
     const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
@@ -536,8 +539,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       // Without `.e2ee()` here, a runtime that could not say whether the deployed schema has it is not worth a warning.
       for (const u of e2eeReport.unchecked) if (!(deployedOnly && u.shard === "*")) log(u.shard === "*" ? `  warning: e2ee deploy guard not checked (${u.error}); each shard still refuses an .e2ee() change over its documents when it wakes` : `  warning: e2ee deploy guard: ${u.shard} not checked: ${u.error}`);
       throwE2eeRefusals(e2eeReport, env.name);
-      // The deployed Worker had `.e2ee()` (or the marker): this upload keeps the marker.
-      if (e2eeReport.deployedE2ee && !schemaHasE2ee) (metaInput as { vars?: Record<string, string> }).vars = { ...(metaInput.vars ?? {}), [E2EE_SEEN_VAR]: "1" };
+      // The deployed Worker had `.e2ee()` without the marker (deployed before it existed): set it now.
+      if (e2eeReport.deployedE2ee && !schemaHasE2ee && !seenBefore) (metaInput as { secrets?: Record<string, string> }).secrets = { ...(metaInput.secrets ?? {}), [E2EE_SEEN_VAR]: "1" };
       if (!e2eeReport.tooOld && e2eeReport.shards > 0) log(`  e2ee: ${e2eeReport.shards} shard(s) accept the .e2ee() changes${e2eeFlags.migration || e2eeFlags.downgrade ? ` (${[e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean).join(" ")})` : ""}`);
     }
   }

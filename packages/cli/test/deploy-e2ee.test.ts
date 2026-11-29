@@ -58,7 +58,7 @@ function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disa
       value: { shard: body.shard, schemaVersion: S1, refused: null, runtime: null, deployedVersion: S1, result: { status: refused ? "refused" : "ok", fromVersion: S1, toVersion: body.schema.version, changed: true, steps, staged: [], conversions: [] } },
     });
   };
-  return { asked, handle };
+  return { asked, handle, caps };
 }
 
 let n = 0;
@@ -89,7 +89,8 @@ function setup(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disabl
     uploads(from)
       .flatMap((c) => (c.metadata?.bindings ?? []) as Array<{ type: string; name: string; text?: string }>)
       .find((b) => b.name === "EMBER_E2EE_ALLOW");
-  return { cf, lines, go, uploads, rt, catalog, allowVar };
+  const seen = () => cf.secretsOf("ember-chat-prod").has("EMBER_E2EE_SEEN");
+  return { cf, lines, go, uploads, rt, catalog, allowVar, seen };
 }
 
 describe("ember deploy: the .e2ee() guard", () => {
@@ -179,24 +180,24 @@ describe("ember deploy: the .e2ee() guard", () => {
     expect(t.rt.asked.map((a) => a.shard).sort()).toContain("org:acme");
   });
 
-  it("EMBER_E2EE_SEEN: set by every upload once .e2ee() was used, and kept after .e2ee() left the schema", async () => {
-    const seenVar = (t: ReturnType<typeof setup>, from: number) =>
-      t.uploads(from).flatMap((c) => (c.metadata?.bindings ?? []) as Array<{ name: string; text?: string }>).find((b) => b.name === "EMBER_E2EE_SEEN");
+  it("EMBER_E2EE_SEEN: a secret set once .e2ee() was used, kept (and guarding) after .e2ee() left the schema", async () => {
     const t = setup(null, { e2ee: true });
-    let from = t.cf.calls.length;
     await t.go(S1, { adminToken: "tok" });
-    expect(seenVar(t, from)).toMatchObject({ text: "1" });
-    // A schema without `.e2ee()`, the deployed Worker says it had it: asked, accepted, the marker kept.
-    from = t.cf.calls.length;
-    await t.go(S2, { adminToken: "tok" }, false);
-    expect(t.rt.asked.length).toBeGreaterThan(0);
-    expect(seenVar(t, from)).toMatchObject({ text: "1" });
-    // An app that never used it: no marker.
+    expect(t.seen()).toBe(true);
+    // A schema without `.e2ee()`, with the capabilities endpoint down or no admin token: the marker stays (a secret
+    // the upload keeps), and the guard still runs (it warns, as for an `.e2ee()` schema).
+    for (const extra of [{ adminToken: "tok" }, {}] as Partial<DeployOptions>[]) {
+      t.rt.caps.down = true;
+      await t.go(S2, extra, false);
+      expect(t.seen()).toBe(true);
+      expect(t.lines.some((l) => l.includes("e2ee deploy guard not checked"))).toBe(true);
+    }
+    // An app that never used it: no marker, no warning.
     const u = setup(null);
-    from = u.cf.calls.length;
     await u.go(S1, { adminToken: "tok" }, false);
     await u.go(S2, { adminToken: "tok" }, false);
-    expect(seenVar(u, from)).toBeUndefined();
+    expect(u.seen()).toBe(false);
+    expect(u.lines.some((l) => l.includes("e2ee"))).toBe(false);
     await expect(setup(null, {}, { vars: { EMBER_E2EE_SEEN: "1" } }).go(S1, {})).rejects.toThrow(/EMBER_E2EE_SEEN is set by ember deploy/);
   });
 

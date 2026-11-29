@@ -150,8 +150,8 @@ export interface AdminCapabilities {
   /** Whether the system DO (crons, restore journal) is bound. */
   system: boolean;
   /**
-   * Whether the deployed schema has an `.e2ee()` table, or an earlier one had (`EMBER_E2EE_SEEN`, kept by every
-   * deploy since): `ember deploy` then asks every shard before a schema without `.e2ee()` (a shard not woken since may
+   * Whether the deployed schema has an `.e2ee()` table, or an earlier one had (the `EMBER_E2EE_SEEN` secret, kept by
+   * every upload since): `ember deploy` then asks every shard before a schema without `.e2ee()` (a shard not woken since may
    * still hold sealed documents: docs/design/e2ee.md §7.1, `remove`). Absent on older runtimes.
    */
   e2ee?: boolean;
