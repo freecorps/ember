@@ -140,7 +140,8 @@ export type KtSupersededReason = (typeof KT_SUPERSEDED_REASONS)[number];
  * `map-root`: an STH whose `mapRoot` is not the last leaf of its log; `log-root`: leaves that do not build the signed
  * `logRoot`; `transition`: a map root that the updates do not produce (or an epoch without updates); `timestamp`: a
  * time that goes back or lies in the future; `proof`: a map or log proof that does not verify; `format`: a malformed
- * submission; `namespace`: an entity outside its log; `limit`: a submission over the witness's bounds.
+ * submission; `namespace`: an entity outside its log; `limit`: a submission over the witness's bounds; `log`: a log id
+ * the witness does not take (not of the install's `directoryMode`, or not in its `logKeys` allowlist).
  */
 export const KT_UNAUTHENTICATED_REASONS = [
   "signature",
@@ -165,6 +166,7 @@ export const KT_UNAUTHENTICATED_REASONS = [
   "format",
   "namespace",
   "limit",
+  "log",
 ] as const;
 export type KtUnauthenticatedReason = (typeof KT_UNAUTHENTICATED_REASONS)[number];
 /**

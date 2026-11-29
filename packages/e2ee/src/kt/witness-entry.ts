@@ -5,13 +5,16 @@
  */
 export {
   createReferenceWitness,
+  entityVersion,
   httpWitness,
+  KT_WITNESS_AUTH_HEADER,
   memoryWitnessStorage,
   sqlWitnessStorage,
   witnessHttpHandler,
   type KeyTransparencyWitness,
   type ReferenceWitnessOptions,
   type WitnessCommit,
+  type WitnessHttpOptions,
   type WitnessEntityRecord,
   type WitnessLogRecord,
   type WitnessRoot,

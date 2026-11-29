@@ -235,7 +235,8 @@ export function ktPinFromJSON(x: unknown): KtLogPin {
   const k = s.logKey as { suite?: unknown; publicKey?: unknown } | undefined;
   if (typeof k !== "object" || k === null) throw bad();
   const sth = { logId: s.logId, treeSize: s.treeSize, logRoot: unhex(s.logRoot), mapRoot: unhex(s.mapRoot), timestamp: s.timestamp, logKey: { suite: k.suite, publicKey: unhex(k.publicKey) }, sig: unhex(s.sig) };
-  if (!isSignedSth(sth) || o.logId !== sth.logId) throw bad();
+  // A pin is the anchor the next verification compares against: a stored one that does not verify is not loaded.
+  if (!isSignedSth(sth) || o.logId !== sth.logId || !verifySthSignature(sth)) throw bad();
   return { logId: sth.logId, sth };
 }
 
