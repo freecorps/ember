@@ -185,7 +185,8 @@ describe("(c) org_init, a conflicting init, and recovery_reset with the IdP asse
 
   it("a user recovery_reset: the assertion must bind exactly, be fresh and be used once", async () => {
     const { users, witness, ana, clock } = await world();
-    const stillHighest = async () => expect((await witness.highest("users"))!.treeSize).toBe((await witness.highest("users"))!.treeSize);
+    const at = (await witness.highest("users"))!.treeSize;
+    const stillHighest = async () => expect((await witness.highest("users"))!.treeSize).toBe(at);
     // Bound to another key (the attacker's root) than the reset's.
     const wrongKey = userReset(ana, { assertion: assertionFor("ana", 2, generateSigningKeyPair("classic")) });
     const l1 = users.fork().setLinks("user", "ana", 2, wrongKey.chain).publish([ana$], T0 + MIN);
@@ -207,15 +208,9 @@ describe("(c) org_init, a conflicting init, and recovery_reset with the IdP asse
     clock.now = T0 + MIN;
     await stillHighest();
     // A valid one is taken, once: its jti cannot serve again (a second reset reusing it).
-    const good = userReset(ana, { assertion: assertionFor("ana", 2, generateSigningKeyPair("classic"), { jti: "once" }) });
-    void good;
     const m2 = generateSigningKeyPair("classic");
-    const first = { ...ana, chain: ana.chain };
-    const g = (() => {
-      const chain: SignedLink[] = [];
-      append(chain, "user", "ana", { type: "recovery_reset", masterKey: pub(m2), userKey: { kem: "x25519", publicKey: ana.userKey.publicKey }, replaces: linkRef(first.chain[1]!, "user"), assertion: assertionFor("ana", 2, m2, { jti: "once", at: T0 + MIN }) }, [signer(m2)], { chainGen: 2, seq: 1, prevHash: null });
-      return chain;
-    })();
+    const g: SignedLink[] = [];
+    append(g, "user", "ana", { type: "recovery_reset", masterKey: pub(m2), userKey: { kem: "x25519", publicKey: ana.userKey.publicKey }, replaces: linkRef(ana.chain[1]!, "user"), assertion: assertionFor("ana", 2, m2, { jti: "once", at: T0 + MIN }) }, [signer(m2)], { chainGen: 2, seq: 1, prevHash: null });
     users.setLinks("user", "ana", 2, g).publish([ana$], T0 + MIN);
     await relay(users.log, witness);
     const m3 = generateSigningKeyPair("classic");
@@ -261,8 +256,7 @@ describe("(c) org_init, a conflicting init, and recovery_reset with the IdP asse
     const l1 = orgs.fork().setLinks("org", "acme", 2, alone.chain).publish([acme$], T0 + MIN);
     await rejectsWith(relay(l1.log, witness), "KtUnauthenticatedHeadError", { reason: "quorum" });
     // The witness that opted into the install's valve takes it (clients still need acceptReset).
-    const { witness: valve, storage } = newWitness({ orgResetWithoutQuorum: true });
-    void storage;
+    const { witness: valve } = newWitness({ orgResetWithoutQuorum: true });
     const users2 = new ScriptedLog("users").setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, bob.chain).publish([ana$, { chain: "user", entity: "bob" }], T0);
     await relay(users2.log, valve);
     await relay(l1.log, valve);
@@ -338,8 +332,11 @@ describe("(f) atomic advance of highestSth", () => {
     const sub = prefix.log.submission(0)!;
     expect(sub.sth.treeSize).toBe(at.treeSize);
     await rejectsWith(witness.submit(sub), "KtSplitViewDetected", { reason: "equivocation" });
-    // An older STH than the highest: superseded.
-    await rejectsWith(witness.submit({ ...users.log.submission(0)!, sth: signSth({ logId: "users", treeSize: 1, logRoot: users.log.state()!.logRoot, mapRoot: users.log.epoch(0)!.mapRoot, timestamp: T0 }, users.log.signingKey()) }), "KtSplitViewDetected");
+    // An older STH than the highest: superseded when it is the one recorded at that size, equivocation otherwise.
+    const sub1 = users.log.submission(0, { epochsPerSubmission: 1, updatesPerEpoch: 128, epochsPerBatch: 8 })!;
+    expect(sub1.sth.treeSize).toBe(1);
+    await rejectsWith(witness.submit(sub1), "KtSupersededKeyError", { reason: "sth" });
+    await rejectsWith(witness.submit({ ...sub1, sth: signSth({ logId: "users", treeSize: 1, logRoot: users.log.state()!.logRoot, mapRoot: users.log.epoch(0)!.mapRoot, timestamp: T0 }, users.log.signingKey()) }), "KtSplitViewDetected", { reason: "equivocation" });
     // Two relays racing with the same submission: both see the same highest, no double advance.
     users.setLinks("user", "ana", 1, ext).publish([ana$], T0 + MIN);
     const s = users.log.submission(at.treeSize)!;
@@ -366,23 +363,16 @@ describe("(g) split view, and local equivocation without a witness", () => {
     append(ext, "user", "ana", { type: "revoke_device", deviceId: "ana-phone" }, [signer(ana.master)]);
     // Alice's view: the honest next batch, witnessed. Bob's view: a fork with another batch at the same size.
     users.setLinks("user", "ana", 1, ext).publish([ana$], T0 + MIN);
-    const fork = users.fork();
-    const alt = [...ana.chain];
-    append(alt, "user", "ana", { type: "add_device", deviceId: "ana-evil", signingKey: pub(generateSigningKeyPair("classic")) }, [signer(ana.master), signer(generateSigningKeyPair("classic"))]);
-    void alt;
     await relay(users.log, witness);
     // The fork re-publishes with another timestamp: same size, another STH.
     const bobView = new ScriptedLog("users");
     bobView.setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, users.log.links("user", "bob", 1, 2)).publish([ana$, { chain: "user", entity: "bob" }], T0).setLinks("user", "ana", 1, ext).publish([ana$], T0 + MIN + 1);
-    void fork;
     await rejectsWith(verifyUserWithKt(ext, opts("ana"), { bundle: bobView.log.bundle("user", "ana")!, logId: "users", witness, verificationMode: "tofu-alert" }), "KtSplitViewDetected", { reason: "equivocation" });
     // Gossip between the two clients catches it too.
     const mine = users.log.state()!.sth!;
     const theirs = decodeGossip(encodeGossip(bobView.log.state()!.sth!))!;
     expect(() => compareGossip(mine, theirs)).toThrow();
     expect(compareGossip(mine, decodeGossip(encodeGossip(mine))!)).toBe("same");
-    const older = users.log.bundle("user", "ana")!;
-    void older;
   });
 
   it("tofu-alert without a witness: the log pin and the sigchain pin refuse rollback and equivocation", async () => {
@@ -505,5 +495,12 @@ describe("the witness over HTTP", () => {
     await rejectsWith(broken.highest("users"), "KtWitnessRequired", { reason: "unavailable" });
     const r = await verifyUserWithKt(ext, opts("ana"), { bundle: users.log.bundle("user", "ana")!, logId: "users", witness: client, verificationMode: "strict" });
     expect(r.ktStatus).toBe("verified");
+ 
+    // Only authorized relays may submit (log-id squatting): the token travels in a header.
+    const guarded = witnessHttpHandler(witness, { authorize: (req) => req.headers.get("x-relay") === "s3cret" });
+    const anon = httpWitness("https://witness.test", { fetch: (u, init) => guarded(new Request(u, init)) });
+    const relayer = httpWitness("https://witness.test", { fetch: (u, init) => guarded(new Request(u, init)), headers: { "x-relay": "s3cret" } });
+    await rejectsWith(anon.submit(users.log.submission(0)!), "KtWitnessRequired", { reason: "unavailable" });
+    expect((await relayer.submit(users.log.submission(0)!)).treeSize).toBe(users.log.state()!.treeSize);
   });
 });

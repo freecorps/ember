@@ -5,7 +5,8 @@
 // nothing at all (no row, no job) without `config.kt`.
 import { anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v, type ApiFromModules } from "@freecorps/ember-server";
 import { emberTest } from "@freecorps/ember-testing";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { witnessHttpHandler } from "../../src/kt/witness.ts";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
 import type { KtProofBundle, KtSubmission } from "../../src/kt/core.ts";
 import { verifyOrgWithKt, verifyUserWithKt } from "../../src/kt/verify.ts";
@@ -17,9 +18,9 @@ import { idpKeys, ktUser, newWitness, userReset } from "../kt-world.ts";
 const ORG = { shard: "org:acme" };
 const GLOBAL = { shard: "global:main" };
 
-function makeApp(o: { kt?: boolean; directoryMode?: "replicated" | "sharded" } = {}) {
+function makeApp(o: { kt?: boolean; directoryMode?: "replicated" | "sharded"; witnessUrl?: string } = {}) {
   const directoryMode = o.directoryMode ?? "replicated";
-  const app = defineApp().use(e2eeComponent, { config: { directoryMode, allowUserRecoveryReset: true, ...(o.kt === false ? {} : { kt: { batchDelayMs: 1000, idpKeys } }) } });
+  const app = defineApp().use(e2eeComponent, { config: { directoryMode, allowUserRecoveryReset: true, ...(o.kt === false ? {} : { kt: { batchDelayMs: 1000, idpKeys, ...(o.witnessUrl ? { witnessUrl: o.witnessUrl } : {}) } }) } });
   const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi };
   const e2ee = new E2ee(components.e2ee, { directoryMode, recentAuth: () => true });
   const schema = defineSchema({ shards: { org: defineShard({ key: v.string() }), e2ee_dir: defineShard({ key: v.string() }) }, tables: { plain: defineTable({ x: v.string() }) } });
@@ -77,6 +78,10 @@ async function relay(w: W, logId: string, shard: { shard: string }) {
     await w.witness.submit(sub);
   }
 }
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe("e2eeComponent: Key Transparency", () => {
   it("appends schedule one debounced batch per log; the batch maps every pending head; a witness admits it; clients verify", async () => {
@@ -164,6 +169,17 @@ describe("e2eeComponent: Key Transparency", () => {
     expect(stats.rowsWritten).toBeLessThan(6000);
     await w.t.finishScheduled();
     expect(await relay(w, "users", GLOBAL)).toBe(2);
+  });
+
+  it("kt.submit relays every batch to the install's witness (witnessUrl)", async () => {
+    const w = await world({ witnessUrl: "https://witness.test/v1" });
+    const handler = witnessHttpHandler(w.witness, { base: "/v1" });
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => handler(new Request(u, init)));
+    const ana = ktUser("ana", w.t.now());
+    for (const l of ana.chain) await as(w, "ana").mutation(w.api.chain.appendUser, { link: l }, GLOBAL);
+    w.clock.now = w.t.now() + 5000;
+    await w.t.finishScheduled();
+    expect((await w.witness.highest("users"))?.treeSize).toBe(2);
   });
 
   it("without config.kt: no row, no job", async () => {

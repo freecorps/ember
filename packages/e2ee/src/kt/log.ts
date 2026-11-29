@@ -24,6 +24,7 @@
  */
 import { componentBuilders, defineTable, v } from "@freecorps/ember-server";
 import type { Bytes } from "../crypto/bytes.ts";
+import { cryptoFailed } from "../errors.ts";
 import { generateSigningKeyPair, type SignatureSuite } from "../crypto/ed25519.ts";
 import type { ParsedLink, SigchainName, SignedLink, UserEvent } from "../sigchain.ts";
 import { consistencyBetween, KT_LIMITS, proofBundle, publishBatch, submissionFrom, type KtChainSource, type KtHead, type KtLogState, type KtLogStore, type KtStoredUpdate } from "./core.ts";
@@ -62,6 +63,8 @@ export const vKtConfig = v.optional(
 );
 
 const DEFAULT_BATCH_DELAY_MS = 2000;
+/** A scheduled batch that has not run after this long failed: the next append schedules another (liveness). */
+const STALE_SCHEDULE_MS = 60_000;
 
 // ------------------------------------------------------------------------------------------------ tables
 
@@ -80,6 +83,8 @@ export const ktTables = {
     sthKey: v.optional(v.bytes()),
     sthSig: v.optional(v.bytes()),
     scheduled: v.boolean(),
+    /** When the pending batch was scheduled: one older than `STALE_SCHEDULE_MS` (a batch that failed) is rescheduled. */
+    scheduledAt: v.optional(v.number()),
   }).index("by_log", ["logId"]),
   /** The log's signing key (the server's: an STH signature makes equivocation provable, it is no trust anchor). */
   kt_log_keys: defineTable({ logId: v.string(), suite: v.string(), secretKey: v.bytes() }).index("by_log", ["logId"]),
@@ -143,7 +148,7 @@ const logRow = (db: LooseReader, logId: string) =>
 /** The log engine's store and chain source over the component's rows (`db` read-only for queries). */
 function rowsOf(db: LooseReader, logId: string, writable: LooseDb | null, ctx: KtCtx): KtLogStore & KtChainSource {
   const w = () => {
-    if (!writable) throw new Error("kt: read-only");
+    if (!writable) throw cryptoFailed("internal");
     return writable;
   };
   const smt: SmtStore = {
@@ -199,7 +204,7 @@ function rowsOf(db: LooseReader, logId: string, writable: LooseDb | null, ctx: K
         .query("kt_log_nodes")
         .withIndex("by_pos", (q) => q.eq("logId", logId).eq("level", level).eq("index", index))
         .first();
-      if (!r) throw new Error("kt: missing log node");
+      if (!r) throw cryptoFailed("internal");
       return r.hash as Bytes;
     },
     putLogNode(level, index, hash) {
@@ -303,10 +308,11 @@ export function ktOnAppend(ctx: KtCtx, logId: string, chain: SigchainName, entit
     .first();
   if (!p) db.insert("kt_pending", { logId, chain, entity });
   const r = logRow(db, logId);
-  if (r?.scheduled === true) return;
-  if (r) db.patch(r._id, { scheduled: true });
-  else db.insert("kt_log", { logId, treeSize: 0, timestamp: 0, scheduled: true });
-  ctx.scheduler?.runAfter(cfg.batchDelayMs ?? DEFAULT_BATCH_DELAY_MS, PUBLISH, { logId });
+  const delay = cfg.batchDelayMs ?? DEFAULT_BATCH_DELAY_MS;
+  if (r?.scheduled === true && ctx.now - ((r.scheduledAt as number | undefined) ?? 0) < delay + STALE_SCHEDULE_MS) return;
+  if (r) db.patch(r._id, { scheduled: true, scheduledAt: ctx.now });
+  else db.insert("kt_log", { logId, treeSize: 0, timestamp: 0, scheduled: true, scheduledAt: ctx.now });
+  ctx.scheduler?.runAfter(delay, PUBLISH, { logId });
 }
 
 // ------------------------------------------------------------------------------------------------ functions
@@ -347,7 +353,7 @@ export const ktFunctions = {
           .withIndex("by_entity", (q) => q.eq("logId", a.logId))
           .first() !== null;
       const row = logRow(db, a.logId);
-      if (row) db.patch(row._id, { scheduled: more });
+      if (row) db.patch(row._id, { scheduled: more, scheduledAt: c.now });
       if (more) c.scheduler?.runAfter(0, PUBLISH, { logId: a.logId });
       if (res.epochs > 0 && configOf(c)?.witnessUrl) c.scheduler?.runAfter(0, SUBMIT, { logId: a.logId });
       return { epochs: res.epochs, pending: res.pending.length, treeSize: res.state?.treeSize ?? 0 };

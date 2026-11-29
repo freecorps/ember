@@ -16,6 +16,7 @@
  */
 import { concat, constantTimeEqual, type Bytes } from "../crypto/bytes.ts";
 import { sha256 } from "../crypto/hkdf.ts";
+import { invalidInput } from "../errors.ts";
 
 export const MERKLE_HASH_LENGTH = 32;
 /** The largest tree size the encoding of a proof position supports (a safe integer). */
@@ -55,7 +56,7 @@ function mth(node: MerkleNodeAccessor, start: number, end: number): Bytes {
 
 /** The root of a tree of `size` leaves. */
 export function merkleRoot(size: number, node: MerkleNodeAccessor): Bytes {
-  if (!isSize(size)) throw new RangeError("size");
+  if (!isSize(size)) throw invalidInput("proof", "range");
   return mth(node, 0, size);
 }
 
@@ -70,7 +71,7 @@ function path(node: MerkleNodeAccessor, m: number, start: number, end: number): 
 
 /** The inclusion proof of leaf `index` in the tree of `size` leaves (RFC 6962 `PATH`). */
 export function merkleInclusionProof(index: number, size: number, node: MerkleNodeAccessor): Bytes[] {
-  if (!isSize(size) || !isSize(index) || index >= size) throw new RangeError("index");
+  if (!isSize(size) || !isSize(index) || index >= size) throw invalidInput("proof", "range");
   return path(node, index, 0, size);
 }
 
@@ -85,7 +86,7 @@ function subproof(node: MerkleNodeAccessor, m: number, start: number, end: numbe
 
 /** The consistency proof from the tree of `from` leaves to the tree of `to` leaves (RFC 6962 `PROOF(m, D[n])`). */
 export function merkleConsistencyProof(from: number, to: number, node: MerkleNodeAccessor): Bytes[] {
-  if (!isSize(from) || !isSize(to) || from > to) throw new RangeError("size");
+  if (!isSize(from) || !isSize(to) || from > to) throw invalidInput("proof", "range");
   if (from === 0 || from === to) return [];
   return subproof(node, from, 0, to, true);
 }
@@ -167,7 +168,7 @@ export function verifyMerkleConsistency(from: number, to: number, fromRoot: Uint
  * log stores so `node(level, index)` is one read. `node` reads the subtrees already stored (the left siblings).
  */
 export function merkleAppend(size: number, leaf: Uint8Array, node: MerkleNodeAccessor): { level: number; index: number; hash: Bytes }[] {
-  if (!isSize(size) || size === MAX_SIZE || !isHash(leaf)) throw new RangeError("size");
+  if (!isSize(size) || size === MAX_SIZE || !isHash(leaf)) throw invalidInput("proof", "range");
   const out = [{ level: 0, index: size, hash: new Uint8Array(leaf) as Bytes }];
   let h: Bytes = new Uint8Array(leaf) as Bytes;
   let index = size;
@@ -191,7 +192,7 @@ export const emptyFrontier = (): MerkleFrontier => ({ size: 0, nodes: [] });
 
 /** The frontier after appending leaf hash `leaf`. */
 export function frontierAppend(f: MerkleFrontier, leaf: Uint8Array): MerkleFrontier {
-  if (!isHash(leaf) || f.size >= MAX_SIZE) throw new RangeError("leaf");
+  if (!isHash(leaf) || f.size >= MAX_SIZE) throw invalidInput("proof", "range");
   const nodes = [...f.nodes];
   let h: Uint8Array = leaf;
   let size = f.size;
@@ -235,7 +236,7 @@ export class MemoryMerkleTree {
   }
   readonly node: MerkleNodeAccessor = (level, index) => {
     const h = this.levels[level]?.[index];
-    if (!h) throw new RangeError("node");
+    if (!h) throw invalidInput("proof", "range");
     return h;
   };
   append(leafHash: Uint8Array): void {

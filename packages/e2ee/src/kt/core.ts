@@ -34,8 +34,11 @@ import { ktLeafHash, signSth, type KtLogLeaf, type SignedSth } from "./sth.ts";
 /** A chain position the log reads from the shard's chain tables. */
 export type KtHead = { chainGen: number; seq: number; hash: Bytes };
 
+/** Bounds of one batch and of one submission. */
+export type KtLimits = { readonly updatesPerEpoch: number; readonly epochsPerBatch: number; readonly epochsPerSubmission: number };
+
 /** Bounds of one batch and of one submission (DO: 1 s of CPU, ~8k rows written per request). */
-export const KT_LIMITS = Object.freeze({
+export const KT_LIMITS: KtLimits = Object.freeze({
   /** Entities moved per epoch (each writes `depth + 3` rows: ~20 for 100k entities). */
   updatesPerEpoch: 128,
   /** Epochs per batch (an entity with several pending steps needs one epoch per step). */
@@ -121,7 +124,7 @@ export type KtBatchResult = {
  * Publishes the pending entities: as many epochs as their steps need (at most `epochsPerBatch`, each of at most
  * `updatesPerEpoch` entities), then one STH. `now` is the epoch's timestamp (never before the previous one).
  */
-export function publishBatch(store: KtLogStore, src: KtChainSource, logId: string, pending: readonly { chain: SigchainName; entity: string }[], now: number, limits = KT_LIMITS): KtBatchResult {
+export function publishBatch(store: KtLogStore, src: KtChainSource, logId: string, pending: readonly { chain: SigchainName; entity: string }[], now: number, limits: KtLimits = KT_LIMITS): KtBatchResult {
   let state = store.state();
   const ts = Math.max(now, state?.timestamp ?? 0);
   let queue = dedupe(pending.filter((p) => logNamespace(logId, p.chain, p.entity)));
@@ -246,7 +249,7 @@ export type KtSubmittedEpoch = KtLogLeaf & { updates: KtSubmittedUpdate[] };
 export type KtSubmission = { logId: string; fromSize: number; sth: SignedSth; consistency: Bytes[]; epochs: KtSubmittedEpoch[] };
 
 /** The submission from `fromSize` (the witness's highest size), at most `epochsPerSubmission` epochs. */
-export function submissionFrom(store: KtLogStore, src: KtChainSource, logId: string, fromSize: number, limits = KT_LIMITS): KtSubmission | null {
+export function submissionFrom(store: KtLogStore, src: KtChainSource, logId: string, fromSize: number, limits: KtLimits = KT_LIMITS): KtSubmission | null {
   const state = store.state();
   if (!state || !Number.isSafeInteger(fromSize) || fromSize < 0) throw invalidInput("submission", "range");
   if (fromSize >= state.treeSize) return null;
@@ -296,10 +299,10 @@ export class MemoryKtLog implements KtLogStore, KtChainSource {
   }
 
   /** Runs a batch over the given entities at `now`. */
-  publish(entities: { chain: SigchainName; entity: string }[], now: number, limits = KT_LIMITS): KtBatchResult {
+  publish(entities: { chain: SigchainName; entity: string }[], now: number, limits: KtLimits = KT_LIMITS): KtBatchResult {
     return publishBatch(this, this, this.logId, entities, now, limits);
   }
-  submission(fromSize: number, limits = KT_LIMITS): KtSubmission | null {
+  submission(fromSize: number, limits: KtLimits = KT_LIMITS): KtSubmission | null {
     return submissionFrom(this, this, this.logId, fromSize, limits);
   }
   bundle(chain: SigchainName, entity: string, fromSize?: number): KtProofBundle | null {
@@ -332,7 +335,7 @@ export class MemoryKtLog implements KtLogStore, KtChainSource {
   }
   readonly logNode: MerkleNodeAccessor = (level, index) => {
     const h = this.nodes.get(`${level}/${index}`);
-    if (!h) throw new RangeError("node");
+    if (!h) throw invalidInput("proof", "range");
     return h;
   };
   putLogNode(level: number, index: number, hash: Bytes): void {

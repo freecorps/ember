@@ -441,8 +441,13 @@ const KT_CODES = ["KtSplitViewDetected", "KtSupersededKeyError", "KtUnauthentica
  * Serves a witness over HTTP (in its own Worker / account): `GET <base>/sth?logId=…` → `{ sth }`, `POST <base>/submit`
  * (an `encodeJson` submission) → `{ ok: true, sth }` or `{ ok: false, code, reason }` (a `Kt*` code; 409 for a split
  * view, 400 otherwise). Bodies are Ember's tagged JSON (`encodeJson`: bytes survive).
+ *
+ * A submission authenticates itself, so who sends it does not matter for SAFETY. It matters for availability: the
+ * first STH the witness admits for a log id pins that log's key, so in production either pin the keys in advance
+ * (`createReferenceWitness({ logKeys })`, the public keys `kt.sth` shows) or let only your relays submit
+ * (`authorize`, e.g. a shared secret header checked in constant time): otherwise anyone can claim a log id first.
  */
-export function witnessHttpHandler(witness: KeyTransparencyWitness, o: { base?: string; maxBodyBytes?: number } = {}): (req: Request) => Promise<Response> {
+export function witnessHttpHandler(witness: KeyTransparencyWitness, o: { base?: string; maxBodyBytes?: number; authorize?: (req: Request) => boolean | Promise<boolean> } = {}): (req: Request) => Promise<Response> {
   const base = o.base ?? "";
   const maxBody = o.maxBodyBytes ?? 32 * 1024 * 1024;
   const reply = (status: number, body: unknown) => new Response(encodeJson(body), { status, headers: { "content-type": "application/json" } });
@@ -454,6 +459,7 @@ export function witnessHttpHandler(witness: KeyTransparencyWitness, o: { base?: 
         return reply(200, { sth: await witness.highest(logId) });
       }
       if (req.method === "POST" && url.pathname === `${base}/submit`) {
+        if (o.authorize && !(await o.authorize(req))) return reply(403, { ok: false });
         const text = await req.text();
         if (text.length > maxBody) return reply(413, { ok: false, code: "KtUnauthenticatedHeadError", reason: "limit" });
         const sth = await witness.submit(decodeJson(text) as KtSubmission);
@@ -472,7 +478,7 @@ export function witnessHttpHandler(witness: KeyTransparencyWitness, o: { base?: 
  * `KtWitnessRequired { unavailable }` (what `verifyWithKt` degrades on in `tofu-alert`, and fails closed on in
  * `strict`); a witness's refusal is re-raised with its own code and reason (closed lists, checked by `fail`).
  */
-export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?: RequestInit) => Promise<Response>; timeoutMs?: number } = {}): KeyTransparencyWitness {
+export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?: RequestInit) => Promise<Response>; timeoutMs?: number; headers?: Readonly<Record<string, string>> } = {}): KeyTransparencyWitness {
   const f = o.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
   const timeout = o.timeoutMs ?? 5000;
   async function call(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
@@ -481,7 +487,7 @@ export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?:
     const ctl = typeof AbortController === "function" ? new AbortController() : undefined;
     const timer = setTimeout(() => ctl?.abort(), timeout);
     try {
-      res = await f(`${baseUrl}${path}`, { ...init, ...(ctl ? { signal: ctl.signal } : {}) });
+      res = await f(`${baseUrl}${path}`, { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), ...o.headers }, ...(ctl ? { signal: ctl.signal } : {}) });
       text = await res.text();
     } catch {
       throw ktWitness("unavailable");

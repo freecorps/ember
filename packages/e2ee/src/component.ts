@@ -1565,7 +1565,11 @@ export class E2ee {
     return ctx.runQuery(this.component.kt.proof, { logId, chain: "user", entity: userId, ...(o.fromSize !== undefined ? { fromSize: o.fromSize } : {}) });
   }
 
-  /** A submission for a witness from `fromSize` (its `highestSth.treeSize`): self-authenticating, relay it as is. */
+  /**
+   * A submission for a witness from `fromSize` (its `highestSth.treeSize`): self-authenticating, relay it as is. FOR
+   * THE RELAY ONLY (an internal function or action, the install's `kt.submit`): an org log's submission carries the
+   * org's chain (members, keys), which only members and the witness should read. Never expose it to clients.
+   */
   ktSubmission(ctx: Pick<HelperCtx, "runQuery">, logId: string, fromSize: number): unknown {
     return ctx.runQuery(this.component.kt.submission, { logId, fromSize });
   }

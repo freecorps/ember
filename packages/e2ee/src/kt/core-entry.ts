@@ -18,6 +18,7 @@ export {
   type KtBatchResult,
   type KtChainSource,
   type KtHead,
+  type KtLimits,
   type KtLogState,
   type KtLogStore,
   type KtProofBundle,
