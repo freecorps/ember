@@ -62,6 +62,18 @@ export type E2eeOfflineOptions = {
 
 const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !(x instanceof Uint8Array);
 
+/** The encrypted fields of the manifest's "required" tables, by id prefix (once per manifest). */
+const required = new WeakMap<object, Map<string, readonly string[]>>();
+function requiredByPrefix(e2ee: E2eeClient): Map<string, readonly string[]> {
+  let m = required.get(e2ee.manifest);
+  if (!m) {
+    m = new Map();
+    for (const t of Object.values(e2ee.manifest.tables)) if (t.mode === "required") m.set(t.prefix, t.fields);
+    required.set(e2ee.manifest, m);
+  }
+  return m;
+}
+
 /**
  * Throws `E2eeInvalidInput { offline }` when `value` holds plaintext the storage must never see: a document the
  * plugin decrypted (`e2eeMeta(doc).encrypted`), or an object whose `_id` names a `"required"` table of the manifest
@@ -78,10 +90,8 @@ export function assertNoPlaintext(e2ee: E2eeClient, value: unknown, depth = 0): 
   const id = value._id;
   if (typeof id === "string") {
     const at = id.lastIndexOf("_");
-    const prefix = at > 0 ? id.slice(0, at) : "";
-    for (const t of Object.values(e2ee.manifest.tables)) {
-      if (t.prefix === prefix && t.mode === "required" && t.fields.some((f) => value[f] !== undefined)) throw invalidInput("offline", "mismatch");
-    }
+    const t = at > 0 ? requiredByPrefix(e2ee).get(id.slice(0, at)) : undefined;
+    if (t && t.some((f) => value[f] !== undefined)) throw invalidInput("offline", "mismatch");
   }
   for (const [k, v] of Object.entries(value)) if (k !== "_e2ee") assertNoPlaintext(e2ee, v, depth + 1);
 }

@@ -112,7 +112,7 @@ const INTERNAL = [
   // PR 5
   "locked", "policyRefused", "cacheKey", "framed", "freeze", "zeroBytes", "filesIn", "newDocId", "weakens", "INTERNAL", "whoOf", "encodeExport", "decodeExport",
   // PR 6
-  "OMIT", "indexUnder", "indexesOf", "revalidate", "assertSealedRecord", "waitForUnlock", "rebuild", "filterKey", "collect", "spans", "partsOf", "fold",
+  "OMIT", "requiredByPrefix", "indexUnder", "indexesOf", "revalidate", "assertSealedRecord", "waitForUnlock", "rebuild", "filterKey", "collect", "spans", "partsOf", "fold",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();
