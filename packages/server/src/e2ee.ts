@@ -71,16 +71,28 @@ const flatten = (s: Shape): Shape[] => (s.kind === "union" ? s.members.flatMap(f
 const isStringField = (f: FieldShape): boolean =>
   flatten(f.shape).every((m) => m.kind === "string" || m.kind === "id" || m.kind === "file" || m.kind === "null" || (m.kind === "literal" && typeof m.value === "string")) &&
   flatten(f.shape).some((m) => m.kind !== "null");
+/** The kind of scope key a member of a scope field's shape gives (`_e2ee.scope` is `<kind>:<String(value)>`). */
+const scopeKeyKind = (m: Shape): "string" | "number" | "int64" | undefined => {
+  if (m.kind === "string" || m.kind === "id") return "string";
+  if (m.kind === "number" || m.kind === "int64") return m.kind;
+  if (m.kind === "literal") return typeof m.value === "string" ? "string" : typeof m.value === "number" ? "number" : typeof m.value === "object" ? "int64" : undefined;
+  return undefined;
+};
 /**
- * A field that can name a key scope (`{ kind, field }`): every value a string, a number or an int64 (`_e2ee.scope` is
- * `<kind>:<String(value)>`), never null nor a boolean.
+ * A field that can name a key scope (`{ kind, field }`): every value a string, every value a number, or every value an
+ * int64, never null nor a boolean. One kind only: `String()` makes `"1"`, `1` and `1n` the same key, so a union of
+ * kinds would let two documents with different values share a scope.
  */
-const isScopeKeyField = (f: FieldShape): boolean =>
-  flatten(f.shape).every(
-    (m) => m.kind === "string" || m.kind === "id" || m.kind === "number" || m.kind === "int64" || (m.kind === "literal" && (typeof m.value === "string" || typeof m.value === "number" || typeof m.value === "object")),
-  );
-/** The scope key of a document's `{ kind, field }` field, or undefined when it holds no string, number nor bigint. */
-const scopeKeyOf = (x: unknown): string | undefined => (typeof x === "string" || typeof x === "number" || typeof x === "bigint" ? String(x) : undefined);
+const isScopeKeyField = (f: FieldShape): boolean => {
+  const kinds = new Set(flatten(f.shape).map(scopeKeyKind));
+  return kinds.size === 1 && !kinds.has(undefined);
+};
+/**
+ * The scope key of a document's `{ kind, field }` field, or undefined when it holds no string, finite number nor bigint.
+ * NaN and ±Infinity are not keys, and -0 is refused (`String(-0)` is `"0"`: it would share the scope of 0).
+ */
+const scopeKeyOf = (x: unknown): string | undefined =>
+  typeof x === "string" || typeof x === "bigint" ? String(x) : typeof x === "number" && Number.isFinite(x) && !Object.is(x, -0) ? String(x) : undefined;
 
 function names(table: string, what: string, xs: unknown, document: ObjectShape): string[] {
   if (!Array.isArray(xs) || xs.some((x) => typeof x !== "string")) throw new Error(`Table ${table}: .e2ee({ ${what} }) is a list of field names`);
@@ -132,7 +144,7 @@ export function resolveE2ee(table: string, config: unknown, document: ObjectShap
     const f = Object.hasOwn(document.fields, field) ? document.fields[field] : undefined;
     if (!f || f.optional) throw new Error(`Table ${table}: .e2ee({ scope: { field } }) must be a required top-level field, not ${field}`);
     if (encrypted.has(field)) throw new Error(`Table ${table}: scope field ${field} cannot be encrypted (it names the document's key)`);
-    if (!isScopeKeyField(f)) throw new Error(`Table ${table}: scope field ${field} must hold a string, a number or an int64 (never null nor a boolean)`);
+    if (!isScopeKeyField(f)) throw new Error(`Table ${table}: scope field ${field} must hold strings, numbers or int64s, one kind only (never null nor a boolean, nor a union of kinds: "1" and 1 would share a scope)`);
     scope = { kind, field };
   } else throw new Error(`Table ${table}: .e2ee({ scope }) is "org", "user" or { kind, field }`);
 
@@ -326,7 +338,7 @@ export function checkE2eeDoc(plan: E2eeWritePlan, fields: Record<string, unknown
   if (typeof scope === "object") {
     // Checked whatever `schemaValidation` says: an encrypted document always names its scope key in clear.
     const key = scopeKeyOf(own[scope.field]);
-    if (key === undefined) return { message: `e2ee: scope field ${scope.field} of ${plan.table} must hold a string, a number or a bigint`, path: scope.field };
+    if (key === undefined) return { message: `e2ee: scope field ${scope.field} of ${plan.table} must hold a string, a finite number (not -0) or a bigint`, path: scope.field };
     if (e.scope !== `${kind}:${key}`) return { message: `e2ee: _e2ee.scope must be ${kind}:<${scope.field}> (${kind}:${key})`, path: `${E2EE_FIELD}.scope` };
   }
   if (!e.scope.startsWith(`${kind}:`) || e.scope.length === kind.length + 1) {

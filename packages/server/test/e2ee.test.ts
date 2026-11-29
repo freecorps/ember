@@ -844,17 +844,33 @@ describe("insert(table, doc, { id }): the caller picks _creationTime within a wi
 describe(".e2ee() definitions", () => {
   test("a custom scope field holds a string, a number or an int64; a missing key is refused even without schemaValidation", () => {
     const mk = (shape: any) => () => defineSchema({ tables: { m: defineTable({ owner: shape, body: v.string() }).e2ee({ mode: "optional", scope: { kind: "box", field: "owner" }, fields: ["body"] }) } });
-    expect(mk(v.boolean())).toThrow(/scope field owner must hold a string, a number or an int64/);
+    expect(mk(v.boolean())).toThrow(/scope field owner must hold strings, numbers or int64s, one kind only/);
     expect(mk(v.union(v.string(), v.null()))).toThrow(/scope field owner must hold/);
+    // A union of kinds: "1", 1 and 1n are one key (`String()`), so two documents with different values would share it.
+    for (const mixed of [v.union(v.string(), v.number()), v.union(v.number(), v.int64()), v.union(v.literal("1"), v.literal(1)), v.union(v.id("m"), v.number())]) {
+      expect(mk(mixed)).toThrow(/one kind only .*"1" and 1 would share a scope/);
+    }
     expect(mk(v.string())).not.toThrow();
     expect(mk(v.number())).not.toThrow();
     expect(mk(v.int64())).not.toThrow();
+    expect(mk(v.union(v.literal("a"), v.literal("b"), v.string()))).not.toThrow();
+    expect(mk(v.union(v.literal(1), v.literal(2)))).not.toThrow();
+    // Number keys: NaN, ±Infinity and -0 (which `String()` makes "0") are not keys, even with schema validation on.
+    const n = mk(v.number())();
+    const en = createEngine({ schema: n, driver: createNodeSqliteDriver(), now: () => T0 });
+    en.migrate();
+    const insN = (doc: object) => () => en.runMutation(mutationGeneric({ handler: (ctx: MutationCtx) => (ctx.db.insert as any)("m", doc) }) as any, {});
+    for (const [owner, key] of [[Number.NaN, "NaN"], [Number.POSITIVE_INFINITY, "Infinity"], [Number.NEGATIVE_INFINITY, "-Infinity"], [-0, "0"]] as const) {
+      expect(insN({ owner, _e2ee: env(`box:${key}`) }), String(owner)).toThrow(/scope field owner of m must hold a string, a finite number \(not -0\) or a bigint/);
+    }
+    expect(insN({ owner: 0, _e2ee: env("box:0") })).not.toThrow();
+    expect(insN({ owner: 1.5, _e2ee: env("box:1.5") })).not.toThrow();
     const s = mk(v.string())();
     const driver = createNodeSqliteDriver();
     const engine = createEngine({ schema: { ...s, manifest: { ...s.manifest, schemaValidation: false } } as never, driver, now: () => T0 });
     engine.migrate();
     const ins = (doc: object) => () => engine.runMutation(mutationGeneric({ handler: (ctx: MutationCtx) => (ctx.db.insert as any)("m", doc) }) as any, {});
-    expect(ins({ _e2ee: env("box:anything") })).toThrow(/scope field owner of m must hold a string, a number or a bigint/);
+    expect(ins({ _e2ee: env("box:anything") })).toThrow(/scope field owner of m must hold a string, a finite number \(not -0\) or a bigint/);
     expect(ins({ owner: null, _e2ee: env("box:null") })).toThrow(/scope field owner/);
     expect(ins({ owner: "b1", _e2ee: env("box:b2") })).toThrow(/_e2ee.scope must be box:<owner> \(box:b1\)/);
     expect(ins({ owner: "b1", _e2ee: env("box:b1") })).not.toThrow();
