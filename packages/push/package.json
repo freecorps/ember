@@ -34,6 +34,11 @@
       "@freecorps/ember-source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./sender": {
+      "@freecorps/ember-source": "./src/sender.ts",
+      "types": "./dist/sender.d.ts",
+      "default": "./dist/sender.js"
     }
   },
   "files": [

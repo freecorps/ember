@@ -1,0 +1,55 @@
+/**
+ * `@freecorps/ember-push/sender`: E2EE pushes (docs/design/e2ee.md §9.2 `push`, PR 8), run on the SENDER's client.
+ *
+ * 1. **Sender → device** (`sealForDevices`): the sender's app seals the notification for each of the recipient's
+ *    device keys (HPKE P-256, the same envelope `@freecorps/ember-expo-push`'s Notification Service Extension and
+ *    Android task open), and sends only the envelopes (`sealedFor`, keyed by the device key id) through the app's
+ *    mutation. The server never sees the content: `sendToDevices` puts each device's envelope in its payload and the
+ *    install's fallback text in clear; a device without an envelope (no key, an Expo token, a key the sender did not
+ *    have) gets the fallback only.
+ * 2. **Blind wake-up** (`wakeUpMessage`): no content at all, only `{ ember: { wake: 1, scope } }` as a background push;
+ *    the app wakes, fetches the new data from its shard and decrypts it with its own keys. Nothing to seal, nothing
+ *    readable by APNs, FCM or the server; iOS limits background pushes (2–3 per hour), so it suits a "sync now".
+ *
+ * What it does not give: the device keys are P-256 keys the devices registered in the push registry, served by the
+ * server; they are not in the user's sigchain. Against APNs / FCM and a server that only reads, the content is
+ * end-to-end; a server that actively swaps a device key for its own can read what is sealed to that key. Bind the push
+ * key to the user's sigchain (an app-level signed record) where that matters. Pure WebCrypto: browsers, React Native
+ * with a WebCrypto polyfill, Workers.
+ */
+import { pushKeyId, sealPushContent, type EncryptedPushContent, type PushEnvelope } from "./envelope.ts";
+import type { PushMessage } from "./types.ts";
+
+export { pushKeyId, type EncryptedPushContent, type PushEnvelope } from "./envelope.ts";
+
+/**
+ * Seals `content` for every device public key (base64url P-256, as devices registered them): envelopes keyed by key id,
+ * what `PushMessage.sealedFor` takes. Duplicate keys are sealed once. Throws over `PUSH_PLAINTEXT_MAX_BYTES`.
+ */
+export async function sealForDevices(publicKeys: Iterable<string>, content: EncryptedPushContent, o: { now?: number } = {}): Promise<Record<string, PushEnvelope>> {
+  const out: Record<string, PushEnvelope> = {};
+  for (const key of new Set(publicKeys)) {
+    const env = await sealPushContent(key, content, o);
+    out[env.k] = env;
+  }
+  return out;
+}
+
+/** A push with no content: the app wakes and syncs `scope` itself (blind wake-up). */
+export function wakeUpMessage(o: { scope: string; collapseId?: string; ttl?: number }): PushMessage {
+  return {
+    contentAvailable: true,
+    priority: "normal",
+    data: { ember: { wake: 1, scope: o.scope } },
+    ...(o.collapseId ? { collapseId: o.collapseId } : {}),
+    ...(o.ttl !== undefined ? { ttl: o.ttl } : {}),
+  };
+}
+
+/** The scope a blind wake-up asks the app to sync, from the notification's data (null for any other push). */
+export function wakeUpScope(data: unknown): string | null {
+  const e = (data as { ember?: unknown } | null | undefined)?.ember;
+  if (typeof e !== "object" || e === null) return null;
+  const x = e as { wake?: unknown; scope?: unknown };
+  return x.wake === 1 && typeof x.scope === "string" && x.scope.length > 0 && x.scope.length <= 256 ? x.scope : null;
+}
