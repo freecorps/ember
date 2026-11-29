@@ -168,3 +168,26 @@ describe("E2ee.epochTriggers: what counts as the same envelope, and composing", 
     expect(w.e2ee.epochTriggers(["messages"]).messages).toHaveLength(1);
   });
 });
+
+describe("E2ee.epochTriggers: a user-scoped table", () => {
+  it("re-check R1: epochTriggers(schema) leaves a user-scoped .e2ee() table writable in a shard with no org", async () => {
+    const app = defineApp().use(e2eeComponent, { config: {} });
+    const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi };
+    const e2ee = new E2ee(components.e2ee);
+    const schema = defineSchema({
+      shards: { user: defineShard({ key: v.string() }) },
+      tables: { diary: defineTable({ text: v.string() }).e2ee({ mode: "required", scope: "user", fields: ["text"] }) },
+    });
+    // The schema form skips it; an explicit list naming it passes too (a `user:` scope has no epochs to check).
+    for (const tables of [schema, ["diary"] as const]) {
+      const modules = {
+        d: { insert: mutationGeneric({ args: { id: v.string(), _e2ee: v.any() }, handler: (ctx: any, x: any) => ctx.db.insert("diary", { _e2ee: x._e2ee }, { id: x.id }) }) },
+      };
+      const t = emberTest({ schema, modules, app, replicas, triggers: defineTriggers(e2ee.epochTriggers(tables as never) as never), now: Date.now() });
+      const id = makeIdMicros("diary", t.now() * 1000, Math.random);
+      const env = await sealEnvelope({ doc: { shard: "user:ana", table: "diary", docId: id }, scope: "user:ana", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: randomBytes(32) }, fields: { text: "dear diary" } });
+      const api = anyApi as unknown as ApiFromModules<typeof modules>;
+      await expect(t.withIdentity({ subject: "ana" }).mutation(api.d.insert, { id, _e2ee: env }, { shard: "user:ana" })).resolves.toBeDefined();
+    }
+  });
+});

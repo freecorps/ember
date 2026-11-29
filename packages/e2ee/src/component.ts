@@ -1502,6 +1502,8 @@ export class E2ee {
       // The SAME envelope, byte for byte (a metadata patch): sealed when its epoch was current, or refused then.
       if (old && sameEnvelope(old, env)) return;
       if (typeof env.scope !== "string" || typeof env.epoch !== "number") return;
+      // A user's own scope: no epochs in any org chain (and a `user:<id>` shard has no org to ask).
+      if (env.scope.startsWith("user:")) return;
       const cur = ctx.runQuery(this.component.org.scopePublicKey, { orgId: this.orgId(ctx), scope: env.scope }) as { epoch: number } | null;
       if (cur && env.epoch < cur.epoch) throw staleEpoch(env.scope, env.epoch, cur.epoch);
     }) as E2eeEpochTrigger;
@@ -1792,6 +1794,7 @@ function e2eeTablesOf(schema: E2eeSchemaLike): string[] {
   const tables = schema?.manifest?.tables;
   if (typeof tables !== "object" || tables === null) throw invalidInput("manifest", "type");
   return Object.entries(tables)
-    .filter(([, t]) => t && typeof t === "object" && t.e2ee !== undefined && t.e2ee !== null)
+    // (Not a `user`-scoped one: nothing to guard, see `epochGuard`.)
+    .filter(([, t]) => t && typeof t === "object" && t.e2ee !== undefined && t.e2ee !== null && (t.e2ee as { scope?: unknown }).scope !== "user")
     .map(([n]) => n);
 }
