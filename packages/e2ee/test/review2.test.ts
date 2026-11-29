@@ -63,15 +63,27 @@ describe("SF1: the recipient's KEM opens the keybox, whatever the epoch's KEM", 
     expect(signed1.kem).toBe("x25519");
     // New keyboxes of the classic epoch are refused in a pq org (rotate it)...
     await rejectsWith(sealForMembers(v, { scope: "org:acme", epoch: 1, secret: secret1 }), "E2eeInvalidInput", { what: "keybox", reason: "suite" });
-    // ...unless sealed as history: then bob opens it with his X-Wing key, checked against the X25519 signed key.
-    const boxes = await sealForMembers(v, { scope: "org:acme", epoch: 1, secret: secret1, historic: true });
+    // ...also as "history" while it is still the CURRENT epoch (that is where new content goes), and the keyring gives
+    // no key to seal new content with until an X-Wing epoch is signed (second security re-check, finding A).
+    await rejectsWith(sealForMembers(v, { scope: "org:acme", epoch: 1, secret: secret1, historic: true }), "E2eeInvalidInput", { what: "keybox", reason: "suite" });
+    const k = new E2eeKeyring();
+    k.addScope(ref(1), secret1, "x25519");
+    expect(k.sealKey(v, "org:acme")).toBeUndefined();
+    const secret2 = newScopeSecret();
+    orgEvent(org, hy, { type: "rotate_org_epoch", epoch: 2, publicKey: scopePublicKey(secret2, "x-wing", ref(2)) });
+    const vr = verifyOrgSigchain(org.chain, { orgId: "acme" });
+    k.addScope(ref(2), secret2, "x-wing");
+    expect(k.sealKey(vr, "org:acme")?.epoch).toBe(2);
+    // Once rotated, epoch 1 is history: sealed with historic, bob opens it with his X-Wing key, checked against the
+    // X25519 signed key.
+    const boxes = await sealForMembers(vr, { scope: "org:acme", epoch: 1, secret: secret1, historic: true });
     const bobs = boxes.find((b) => b.recipientKey === "user:bob")!;
     expect(bobs.recipient).toEqual({ kind: "user", userId: "bob", keyVersion: 2, kem: "x-wing" });
     expect(await openKeybox({ ...ref(1), kem: "x25519", recipient: bobs.recipient }, bobs.wrapped, { kem: "x-wing", secretKey: bobPq.secretKey }, signed1)).toEqual(secret1);
     // The recovery row (X-Wing recovery key, X25519 epoch) re-issues to bob's X-Wing key.
     const rbox = boxes.find((b) => b.recipient.kind === "recovery")!;
     expect(rbox.recipient).toEqual({ kind: "recovery", kem: "x-wing" });
-    const reissued = await reissueAccess(v, { userId: "bob", recovery: { kem: "x-wing", secretKey: recovery.secretKey }, boxes: [{ scope: "org:acme", epoch: 1, wrapped: rbox.wrapped }] });
+    const reissued = await reissueAccess(vr, { userId: "bob", recovery: { kem: "x-wing", secretKey: recovery.secretKey }, boxes: [{ scope: "org:acme", epoch: 1, wrapped: rbox.wrapped }] });
     expect(await openKeybox({ ...ref(1), kem: "x25519", recipient: reissued[0]!.recipient }, reissued[0]!.wrapped, { kem: "x-wing", secretKey: bobPq.secretKey }, signed1)).toEqual(secret1);
   });
 

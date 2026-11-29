@@ -6,7 +6,7 @@
 import { anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, mutationGeneric, queryGeneric, v, type ApiFromModules } from "@freecorps/ember-server";
 import { emberTest } from "@freecorps/ember-testing";
 import { describe, expect, it } from "vitest";
-import { E2ee, e2eeComponent, E2EE_COMPONENT_LIMITS, type E2eeComponentApi, type E2eeConfig } from "../../src/component.ts";
+import { E2ee, e2eeComponent, E2EE_COMPONENT_LIMITS, E2EE_MIN_RESET_DELAY_MS, type E2eeComponentApi, type E2eeConfig } from "../../src/component.ts";
 import { generateHpkeKeyPair, generateSigningKeyPair, HPKE_CLASSIC, HPKE_PQ_HYBRID, randomBytes, type SigningKeyPair } from "../../src/crypto/index.ts";
 import { createLinkGrant } from "../../src/grants.ts";
 import { scopePublicKey, newScopeSecret } from "../../src/keys.ts";
@@ -273,7 +273,12 @@ describe("SF3: an org reset needs a strict majority of the replaced generation's
   });
 
   it("the way out when every key is lost (orgResetWithoutQuorum): held for the veto window, vetoed by a chain admin or any signed link, then taken", async () => {
-    const delayMs = 60_000;
+    const delayMs = E2EE_MIN_RESET_DELAY_MS;
+    // A window under the minimum (1 hour), 0 included, leaves the valve off: refused like without it.
+    for (const short of [0, E2EE_MIN_RESET_DELAY_MS - 1]) {
+      const z = await threeAdmins({ orgResetWithoutQuorum: { delayMs: short } });
+      expect(await code(z.appendOrg("olga", z.resetBy(makeUser("olga"), []).link))).toBe('E2eeForbidden:{"reason":"quorum"}');
+    }
     // Off by default (above); on, a reset without quorum waits instead.
     const w = await threeAdmins({ orgResetWithoutQuorum: { delayMs } });
     const olga = makeUser("olga");

@@ -42,7 +42,7 @@ const GRANTS = [
   "LINK_KEY_LENGTH", "base64url", "buildLinkUrl", "createGrant", "createLinkGrant", "fromBase64url", "grantTargetKey", "linkFragment", "newGrantId",
   "openGrant", "openLink", "openSharedItem", "parseGrant", "parseLinkFragment", "verifyGrant",
 ];
-const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2ee", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "functions", "vDirectoryMode"];
+const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2EE_MIN_RESET_DELAY_MS", "E2ee", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "functions", "vDirectoryMode"];
 const AUTH = ["DEFAULT_ADMIN_ROLES", "E2eeKeyring", "betterAuthOrgId", "betterAuthRole", "clearKeysOnIdentityChange", "e2eeAuthTriggers", "hasRole", "rolesOf"];
 const ROOT_ONLY = ["DEK_LENGTH", "E2EE_ERROR_CODES", "e2eeErrors", "envelopeContext", "isE2eeError", "openEnvelope", "openEnvelopeWithDek", "parseEnvelope", "sealEnvelope", "unwrapDek", "wrapDek"];
 

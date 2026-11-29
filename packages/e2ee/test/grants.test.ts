@@ -161,7 +161,7 @@ describe("keyboxes", () => {
     expect(cleared).toBe(1);
     expect(held.secret.every((b) => b === 0)).toBe(true);
     expect(held.scopeKey.every((b) => b === 0)).toBe(true);
-    expect(k.sealKey({ state: verifyOrgSigchain(world().org.chain, { orgId: "acme" }).state }, "org:acme")).toBeUndefined();
+    expect(k.sealKey(verifyOrgSigchain(world().org.chain, { orgId: "acme" }), "org:acme")).toBeUndefined();
   });
 });
 

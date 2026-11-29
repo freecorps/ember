@@ -177,6 +177,13 @@ const configValidator = v.optional(
      * admin vetoes it (`org.vetoReset`) and any signed link of the chain cancels it; after it, the owner appends the
      * same link again and it is taken. Off by default: such a reset is refused (`E2eeForbidden { reason: "quorum" }`).
      * Clients still need `acceptReset` for it (out of band in `strict`).
+     *
+     * `delayMs` is at least `E2EE_MIN_RESET_DELAY_MS` (1 hour): a shorter window, `0` included, makes the reset
+     * refused as if the valve were off. LIMIT: today the veto and the cancelling link go through the Better Auth role
+     * gate, which the reset's author (an owner) controls: an owner who demotes every chain admin in Better Auth first
+     * can let the window pass unvetoed. Only the client's `acceptReset` stands in the way then. Turn the valve on only
+     * where owners are trusted with that; a veto signed by a chain admin's Master Identity Key, independent of Better
+     * Auth, is tracked as a follow-up.
      */
     orgResetWithoutQuorum: v.optional(v.object({ delayMs: v.number() })),
     /** Caps (DoS, above all with `directoryMode: "replicated"`, where every link is copied to every shard). */
@@ -198,6 +205,9 @@ export const DIRECTORY_SHARD_KIND = "e2ee_dir";
 export const directoryShard = (userId: string): string => `${DIRECTORY_SHARD_KIND}:${userId}`;
 
 /** Bounds (DoS), each refused or paged, never truncated: links per page, keyboxes per publish and per page, sizes, grants. */
+/** The shortest veto window `orgResetWithoutQuorum.delayMs` may set (1 hour); a shorter one leaves the valve off. */
+export const E2EE_MIN_RESET_DELAY_MS = 60 * 60 * 1000;
+
 export const E2EE_COMPONENT_LIMITS = Object.freeze({
   linksPerPage: 256,
   keyboxesPerPublish: 500,
@@ -836,7 +846,7 @@ export const functions = {
         } else if (e.type === "recovery_reset") {
           if (!checkOrgReset(cur, p, e)) {
             const valve = configOf(c).orgResetWithoutQuorum;
-            if (!valve || !Number.isSafeInteger(valve.delayMs) || valve.delayMs < 0) throw forbidden("quorum");
+            if (!valve || !Number.isSafeInteger(valve.delayMs) || valve.delayMs < E2EE_MIN_RESET_DELAY_MS) throw forbidden("quorum");
             const same = pending !== null && constantTimeEqual(pending.hash as Bytes, p.hash);
             if (pending && !same) throw conflict("reset");
             if (!pending) {

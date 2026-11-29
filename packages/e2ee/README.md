@@ -141,9 +141,11 @@ The server checks format, position (CAS), the Better Auth role, and runs the cli
 (`checkOrgLink`: signers, member versions, epochs, roster and policy rules) over its own view of the chain, so it never
 stores a link clients refuse (an insider with only a role cannot freeze it). An org `recovery_reset` needs a strict
 majority of the replaced generation's admins among its signers; for an org that lost every admin key, the install can
-opt into a veto window (`config: { orgResetWithoutQuorum: { delayMs } }`: the reset waits, any chain admin vetoes with
-`E2ee.vetoOrgReset`, any signed link cancels it, the same link appended after the window is taken; clients still need
-`acceptReset`). A user's own `recovery_reset` is off by default (`config: { allowUserRecoveryReset: true }` plus
+opt into a veto window (`config: { orgResetWithoutQuorum: { delayMs } }`, at least 1 hour: the reset waits, a chain
+admin vetoes with `E2ee.vetoOrgReset`, any signed link cancels it, the same link appended after the window is taken;
+clients still need `acceptReset`). Limit: the veto passes the Better Auth role gate, which the reset's owner controls,
+so an owner who first demotes every chain admin can let the window pass; enable the valve only where owners are
+trusted with that (a veto signed by a chain admin's key, independent of Better Auth, is a follow-up). A user's own `recovery_reset` is off by default (`config: { allowUserRecoveryReset: true }` plus
 `new E2ee(..., { recentAuth: (ctx) => … })`). User chains are capped (`config: { limits: { userLinks, linkBody } }`,
 defaults 4096 links and 16 KiB per link body). Chains, grants, keyboxes and devices are served in pages
 (`collectSigchainPages`), never truncated.

@@ -238,10 +238,12 @@ function signedScopeKey(v: VerifiedOrgView, scope: string, epoch: number, secret
 /**
  * An X25519 epoch in an org whose enforced policy is `pq-hybrid` (signed before the org went pq): refused for new
  * keyboxes unless the caller says it is sealing HISTORY (`historic: true`, members who must read what that epoch
- * protects); new content goes to a rotated X-Wing epoch (`rotate_*_epoch`).
+ * protects) AND the epoch is not the scope's current one. The current epoch is where new content is written
+ * (`E2eeKeyring.sealKey`), so it must be rotated to an X-Wing epoch (`rotate_*_epoch`) before anyone gets it.
  */
-function assertEpochSuite(v: VerifiedOrgView, expect: KemKey, historic: boolean | undefined): void {
-  if (v.effectivePolicy.suite === "pq-hybrid" && expect.kem !== "x-wing" && historic !== true) throw invalidInput("keybox", "suite");
+function assertEpochSuite(v: VerifiedOrgView, sc: OrgScope, epoch: number, expect: KemKey, historic: boolean | undefined): void {
+  if (v.effectivePolicy.suite !== "pq-hybrid" || expect.kem === "x-wing") return;
+  if (historic !== true || epoch >= sc.epoch) throw invalidInput("keybox", "suite");
 }
 
 /**
@@ -269,7 +271,7 @@ export async function sealForMembers(verified: VerifiedOrgView, o: { scope: stri
   try {
     assertBytes(secret, SCOPE_SECRET_LENGTH, "secretKey");
     const { sc, expect } = signedScopeKey(verified, scope, epoch, secret);
-    assertEpochSuite(verified, expect, historic);
+    assertEpochSuite(verified, sc, epoch, expect, historic);
     const pqOnly = verified.effectivePolicy.suite === "pq-hybrid";
     const ids = o.userIds ? [...o.userIds] : [...s.members.keys()].filter((id) => !s.removed.has(id));
     const members = ids.map((userId) => {
@@ -310,7 +312,7 @@ export async function sealRecoveryKeybox(verified: VerifiedOrgView, o: { scope: 
     const { sc, expect } = signedScopeKey(verified, scope, epoch, secret);
     if (!p.adminRecovery || !p.recoveryKey || !sc.corporate) throw invalidInput("keybox", "mismatch");
     if (p.suite === "pq-hybrid" && p.recoveryKey.kem !== "x-wing") throw invalidInput("keybox", "suite");
-    assertEpochSuite(verified, expect, historic);
+    assertEpochSuite(verified, sc, epoch, expect, historic);
     const recipient: KeyboxRecipient = { kind: "recovery", kem: p.recoveryKey.kem };
     const wrapped = await sealKeybox({ ...refIn(s, scope, epoch), kem: expect.kem, recipient }, secret, { publicKey: p.recoveryKey }, provider ? { provider } : {});
     return { scope, epoch, recipient, recipientKey: recipientKey(recipient), wrapped };
@@ -421,13 +423,16 @@ export class E2eeKeyring {
    * The key `sealEnvelope` takes for `scope`'s CURRENT epoch in the VERIFIED org (its generation and the epoch its
    * state says is current: never "the highest epoch held", which after a reset or a rotation not yet seen would be a
    * superseded key). `undefined` when the keyring does not hold that epoch's secret, or holds one whose derived public
-   * key is not the one the chain signed for it.
+   * key is not the one the chain signed for it. Also `undefined` when the policy the client enforces is `pq-hybrid`
+   * and the current epoch is still X25519 (signed before the org went pq): new content waits for an X-Wing epoch
+   * (`rotate_*_epoch`) rather than being sealed under a classic key.
    */
-  sealKey(verified: Pick<VerifiedOrgView, "state">, scope: string): { epoch: number; key: E2eeSealKey } | undefined {
+  sealKey(verified: Pick<VerifiedOrgView, "state" | "effectivePolicy">, scope: string): { epoch: number; key: E2eeSealKey } | undefined {
     const s = verified.state;
     const sc = s.scopes.get(scope);
     if (!sc) return undefined;
     const signed = sc.epochs.get(sc.epoch);
+    if (signed && verified.effectivePolicy.suite === "pq-hybrid" && signed.kem !== "x-wing") return undefined;
     const e = this.entry(refIn(s, scope, sc.epoch));
     if (!e || !signed || e.kem !== signed.kem || e.publicKey.length !== signed.publicKey.length || !constantTimeEqual(e.publicKey, signed.publicKey)) return undefined;
     return { epoch: sc.epoch, key: { wkm: "scope-aes-gcm", scopeKey: copy(e.scopeKey) } };
