@@ -46,6 +46,13 @@ async function bundle(entry: string) {
  * PR 7 review rounds: /migrations 63.2 KiB on macOS after rounds 3-4, 63.9 KiB (65 468 B; CI 65 893 B, past 64 KiB)
  *   after the re-check fixes (the org-view freshness gate, the operator's grant options, `collectLegacyProofs`,
  *   `userKtProof`) -> 68 KiB (3% left on CI).
+ * PR 6 (whole entries, macOS): /blind-index 12 994 B, /offline 10 378 B (the E2EE boundary, the epoch revalidation;
+ *   no crypto of its own: it reseals through the client), /search 26 938 B (the server's query compiler, the FTS5
+ *   core, the indexer, the hybrid merge, the encrypted persistence), /search/worker 20 173 B. /client grew with the
+ *   blind-index hooks and `reseal` to 61 823 B (63 KiB ceiling kept: 4% left).
+ * PR 6 review round (ceilings kept): /blind-index 13 515 B (per-index keys cached, `blindIndexQuery`), /offline
+ *   11 123 B (durable parking of a refused restored mutation), /search 29 357 B (FTS5's tokenizers in JS, the heap
+ *   wipe, provenance; 4% left), /search/worker 21 303 B, /client 62 141 B.
  */
 const KiB = 1024;
 const CEILINGS = {
@@ -65,11 +72,22 @@ const CEILINGS = {
   client: 63 * KiB,
   multitab: 41 * KiB,
   migrations: 68 * KiB,
+  blindIndex: 14.5 * KiB,
+  offline: 11.5 * KiB,
+  search: 30 * KiB,
+  searchWorker: 22.5 * KiB,
 } as const;
 
 const report = (name: string, b: { bytes: number; gzip: number }) => console.log(`${name}: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip (${b.gzip} B)`);
 
 describe("bundle size", () => {
+  it("/search and /search/worker pull no SQLite build and no Node API (the app's Worker brings sqlite-wasm)", async () => {
+    for (const e of ["search", "search/worker", "offline"]) {
+      const b = await bundle(`export * from "@freecorps/ember-e2ee/${e}";`);
+      expect(b.inputs.filter((i) => i.includes("sqlite-wasm") || i.startsWith("node:")), e).toEqual([]);
+    }
+  });
+
   it("/envelope pulls no cryptography", async () => {
     const b = await bundle(`export { e2eeEnvelopeValidator, isE2eeEnvelope } from "@freecorps/ember-e2ee/envelope";`);
     report("@freecorps/ember-e2ee/envelope", b);
@@ -94,6 +112,10 @@ describe("bundle size", () => {
     ["@freecorps/ember-e2ee/client (everything)", `export * from "@freecorps/ember-e2ee/client";`, CEILINGS.client],
     ["@freecorps/ember-e2ee/multitab", `export * from "@freecorps/ember-e2ee/multitab";`, CEILINGS.multitab],
     ["@freecorps/ember-e2ee/migrations (everything)", `export * from "@freecorps/ember-e2ee/migrations";`, CEILINGS.migrations],
+    ["@freecorps/ember-e2ee/blind-index", `export * from "@freecorps/ember-e2ee/blind-index";`, CEILINGS.blindIndex],
+    ["@freecorps/ember-e2ee/offline", `export * from "@freecorps/ember-e2ee/offline";`, CEILINGS.offline],
+    ["@freecorps/ember-e2ee/search (everything)", `export * from "@freecorps/ember-e2ee/search";`, CEILINGS.search],
+    ["@freecorps/ember-e2ee/search/worker", `export * from "@freecorps/ember-e2ee/search/worker";`, CEILINGS.searchWorker],
   ] as const)("%s stays under its ceiling", async (name, src, ceiling) => {
     const b = await bundle(src);
     report(name, b);

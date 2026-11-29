@@ -8,6 +8,7 @@ export {
   E2EE_FIELD,
   e2eeClientManifest,
   e2eeFunctionProblem,
+  e2eeQueryOverlaps,
   readsEncrypted,
   returnTables,
   storedDocument,
@@ -28,7 +29,7 @@ export {
   type PlainOrEncrypted,
 } from "./e2ee-envelope.ts";
 export * from "./indexKinds.ts";
-export { searchIndexKind, tokenize, SEARCH_MAX_RESULTS, type SearchIndexConfig, type SearchTokenizer, type SearchIndexTypeInfo, type SearchFilter, type SearchFilterFinal, type SearchFilterBuilder } from "./search.ts";
+export { searchIndexKind, tokenize, searchTerms, searchMatch, SEARCH_MAX_RESULTS, type SearchIndexConfig, type SearchTokenizer, type SearchIndexTypeInfo, type SearchFilter, type SearchFilterFinal, type SearchFilterBuilder } from "./search.ts";
 export * from "./external.ts";
 export * from "./vector.ts";
 export * from "./aiSearch.ts";

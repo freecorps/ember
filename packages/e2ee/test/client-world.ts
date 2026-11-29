@@ -165,9 +165,10 @@ export function gatedProvider() {
   return p;
 }
 
+/** Waits for `cond` (awaited: an async predicate is polled until it resolves truthy, never taken as a truthy promise). */
 export const until = async (cond: () => unknown, timeout = 3000) => {
   const end = Date.now() + timeout;
-  while (!cond()) {
+  while (!(await cond())) {
     if (Date.now() > end) throw new Error("condition not met");
     await new Promise((r) => setTimeout(r, 2));
   }

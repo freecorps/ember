@@ -11,6 +11,7 @@ import {
   defineSchema,
   defineTable,
   e2eeClientManifest,
+  e2eeQueryOverlaps,
   FileStore,
   internalMutationGeneric,
   makeIdMicros,
@@ -1119,5 +1120,19 @@ describe("the client manifest's queries (PR 5 re-check)", () => {
     } as unknown as Parameters<typeof e2eeClientManifest>[0];
     const m = e2eeClientManifest(tables, [], { both: ["req", "opt", "plain"], onlyOpt: ["opt"], onlyReq: ["req"] });
     expect(m.queries).toEqual({ both: ["opt", "req"], onlyReq: ["req"] });
+    // PR 6: the query where a forged "req" document cannot be told from an "opt" one in clear (codegen warns).
+    expect(e2eeQueryOverlaps(m)).toEqual([{ query: "both", field: "body", optional: "opt", required: "req" }]);
+  });
+
+  test("PR 6: a table's blind indexes reach the client manifest (only when declared)", () => {
+    const doc = v.object({ email: v.string(), body: v.string() }).shape;
+    const tables = {
+      a: { idPrefix: "a", document: doc, e2ee: { mode: "required", scope: "org", fields: ["email", "body"], wkms: ["scope-aes-gcm"], blindIndexes: { email: { field: "email", normalize: "email" } } } },
+      b: { idPrefix: "b", document: doc, e2ee: { mode: "required", scope: "org", fields: ["email"], wkms: ["scope-aes-gcm"] } },
+    } as unknown as Parameters<typeof e2eeClientManifest>[0];
+    const m = e2eeClientManifest(tables, []);
+    expect(m.tables.a!.blindIndexes).toEqual({ email: { field: "email", normalize: "email" } });
+    expect(m.tables.b).not.toHaveProperty("blindIndexes");
+    expect(e2eeQueryOverlaps(m)).toEqual([]);
   });
 });

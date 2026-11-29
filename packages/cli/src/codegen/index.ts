@@ -15,7 +15,7 @@ import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
-import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TypedRouteSpec } from "@freecorps/ember-server";
+import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authModeOf, loadProjectCode, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
@@ -283,7 +283,26 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
     }
   }
   // e2ee.js once the return types are known (a query's tables come from them).
-  generated.set("e2ee.js", e2eeJs(manifest, new Map([...infos].map(([n, i]) => [n, i.returns])), named));
+  const e2eeReturns = new Map([...infos].map(([n, i]) => [n, i.returns]));
+  generated.set("e2ee.js", e2eeJs(manifest, e2eeReturns, named));
+  // A query that lists an "optional" and a "required" table sharing an encrypted field name: the client cannot tell
+  // a forged document of the required table from the optional table's plaintext under its `_id` (contracts.md).
+  const overlaps = new Map<string, { query: string; required: string; optional: string; fields: string[] }>();
+  for (const o of e2eeQueryOverlaps(e2eeClientManifestOf(manifest, e2eeReturns, named))) {
+    const k = `${o.query}\u0000${o.required}\u0000${o.optional}`;
+    const g = overlaps.get(k) ?? { query: o.query, required: o.required, optional: o.optional, fields: [] };
+    g.fields.push(o.field);
+    overlaps.set(k, g);
+  }
+  // An `.e2ee()` table (scope other than `user`) whose triggers lack the epoch guard (`E2ee.epochTriggers`, marked with
+  // Symbol.for("ember.e2ee.epochGuard")): the server then ACCEPTS a write sealed under a superseded epoch (contracts.md).
+  for (const w of epochGuardWarnings(manifest.schema.tables, loaded.triggers)) warnings.push(w);
+  for (const o of overlaps.values()) {
+    const f = o.fields.map((x) => `"${x}"`).join(", ");
+    warnings.push(
+      `${o.query}: returns "${o.required}" (.e2ee required) and "${o.optional}" (.e2ee optional), which both encrypt ${f}: in this query a document in clear under a "${o.optional}" _id may carry ${f}, so the client cannot refuse a forged "${o.required}" document there (it shows with e2eeMeta mode "plaintext"). Rename the fields in one table or return the tables from separate queries`,
+    );
+  }
   const rendered = apiDts(manifest, infos, known, out, named);
   generated.set("api.d.ts", rendered.text);
   generated.set("api.d.ts.map", rendered.map);
@@ -302,6 +321,20 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
     } else writeIfChanged(out, name, text, written);
   }
   return { manifest, written, warnings, errors, stale, contracts: rendered.contracts, loaded, sources };
+}
+
+/** Warnings for the `.e2ee()` tables without the epoch guard in `ember/triggers.ts` (a `user` scope has no epochs to check). */
+export function epochGuardWarnings(tables: Record<string, unknown>, triggers: unknown): string[] {
+  const guard = Symbol.for("ember.e2ee.epochGuard");
+  const by = isTriggersDefinition(triggers) ? triggers.tables : {};
+  const out: string[] = [];
+  for (const [name, t] of Object.entries(tables)) {
+    const e = (t as { e2ee?: E2eeManifest } | undefined)?.e2ee;
+    if (!e || e.scope === "user") continue;
+    if ((by[name] ?? []).some((f) => (f as unknown as Record<symbol, unknown>)[guard] === true)) continue;
+    out.push(`${name}: .e2ee() table without the epoch guard in ember/triggers.ts: the server ACCEPTS writes sealed under a superseded epoch (a member removed who kept the old key, a stale offline client). Install it with defineTriggers(e2ee.epochTriggers(schema, { ...yourTriggers }))`);
+  }
+  return out;
 }
 
 /**
@@ -1160,6 +1193,13 @@ export declare const argShapes: Readonly<Record<string, object>>;
  * Data only, safe for clients; empty without `.e2ee()`.
  */
 export function e2eeJs(manifest: EmberManifest, returns: ReadonlyMap<string, string> = new Map(), named: readonly NamedType[] = []): string {
+  return `${HEADER}// The E2EE client plugin's view of the schema (@freecorps/ember-e2ee/client: \`e2eeClient({ manifest: e2eeManifest })\`).
+export const e2eeManifest = ${JSON.stringify(e2eeClientManifestOf(manifest, returns, named), null, 2)};
+`;
+}
+
+/** The `E2eeClientManifest` that `e2ee.js` prints. */
+export function e2eeClientManifestOf(manifest: EmberManifest, returns: ReadonlyMap<string, string> = new Map(), named: readonly NamedType[] = []): E2eeClientManifest {
   const tables = Object.fromEntries(Object.entries(manifest.schema.tables as Record<string, { idPrefix: string; document: ObjectShape; e2ee?: E2eeManifest }>).filter(([name]) => !name.includes("$")));
   const fns = manifest.functions.filter((f) => f.type === "mutation" && f.component === undefined && !f.name.startsWith("@"));
   const defs = new Map(named.map((n) => [n.name, n.text]));
@@ -1169,9 +1209,7 @@ export function e2eeJs(manifest: EmberManifest, returns: ReadonlyMap<string, str
       return [f.name, returnTables(f.returns, printed === undefined ? undefined : withNamed(printed, defs))];
     }),
   );
-  return `${HEADER}// The E2EE client plugin's view of the schema (@freecorps/ember-e2ee/client: \`e2eeClient({ manifest: e2eeManifest })\`).
-export const e2eeManifest = ${JSON.stringify(e2eeClientManifest(tables, fns, queries), null, 2)};
-`;
+  return e2eeClientManifest(tables, fns, queries);
 }
 /** `printed` followed by the definitions of the named types it reaches (transitively, each once): what `returnTables` scans. */
 function withNamed(printed: string, defs: ReadonlyMap<string, string>): string {

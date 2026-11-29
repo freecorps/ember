@@ -102,3 +102,34 @@ function indexBytes(x: string | Uint8Array): Uint8Array {
 export function blindIndexEquals(a: string | Uint8Array, b: string | Uint8Array): boolean {
   return constantTimeEqual(indexBytes(a), indexBytes(b));
 }
+
+/**
+ * The HMAC key of ONE declared blind index (PR 6, `.e2ee({ blindIndexes })`): bound to its table, its index name, its
+ * field and its normalization, so two indexes of one field (another name or normalization) never share a key or
+ * values, and an index renamed or renormalized starts fresh.
+ *
+ *   info = "blind-index/2:" || table || ":" || name || ":" || field || ":" || normalize
+ *
+ * (no component may hold `:` or U+0000; the prefix is not `"blind-index:"`, so no `blindIndexKey` info equals one).
+ * Zeroize it when done.
+ */
+export function namedBlindIndexKey(scopeKey: Uint8Array, ix: { table: string; name: string; field: string; normalize: BlindIndexNormalization }): Bytes {
+  assertBytes(scopeKey, SCOPE_KEY_LENGTH, "scopeKey");
+  if (ix.normalize !== "exact" && ix.normalize !== "lowercase" && ix.normalize !== "email") throw unsupported("normalization");
+  const info = utf8(`blind-index/2:${name("table", ix.table)}:${name("field", ix.name)}:${name("field", ix.field)}:${ix.normalize}`);
+  return hkdf(scopeKey, undefined, info, 32);
+}
+
+/** The blind index (base64url, 22 characters) of `value` under a key of `namedBlindIndexKey` (left intact). */
+export function blindIndexWithKey(key: Uint8Array, value: string, normalize: BlindIndexNormalization): string {
+  assertBytes(key, 32, "key");
+  let data: Bytes | undefined;
+  let mac: Bytes | undefined;
+  try {
+    data = utf8(normalizeBlindIndexValue(value, normalize));
+    mac = hmacSha256(key, data);
+    return bytesToBase64(mac.slice(0, BLIND_INDEX_LENGTH), true);
+  } finally {
+    zeroize(data, mac);
+  }
+}
