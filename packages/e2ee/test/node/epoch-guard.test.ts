@@ -1,0 +1,110 @@
+// PR 6, requirement deferred by PR 5 (CodeRabbit on #199): the SERVER refuses a write sealed under an epoch older than
+// its scope's current one (`E2ee.epochTriggers`, in the write's own transaction, over `e2eeComponent`'s state), with
+// a typed error the client can act on (`E2eeStaleEpoch { scope, epoch, current }`). Real engine (`emberTest`).
+import { anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, defineTriggers, makeIdMicros, mutationGeneric, queryGeneric, v, type ApiFromModules } from "@freecorps/ember-server";
+import { emberTest } from "@freecorps/ember-testing";
+import { describe, expect, it } from "vitest";
+import { e2eeAuthTriggers } from "../../src/auth.ts";
+import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
+import { randomBytes } from "../../src/crypto/index.ts";
+import { sealEnvelope } from "../../src/envelope-crypto.ts";
+import { newScopeSecret, scopePublicKey } from "../../src/keys.ts";
+import { makeOrg, makeUser, memberKey, signer, append } from "../chains.ts";
+
+const ORG = { shard: "org:acme" };
+const GLOBAL = { shard: "global:main" };
+const replicas = [
+  { name: "auth:organization", source: "auth", idType: "string" as const, fields: [{ name: "name", type: "string" as const, optional: false }], indexes: [] },
+  {
+    name: "auth:member",
+    source: "auth",
+    idType: "string" as const,
+    fields: [
+      { name: "userId", type: "string" as const, optional: false },
+      { name: "organizationId", type: "string" as const, optional: false },
+      { name: "role", type: "string" as const, optional: false },
+    ],
+    indexes: [{ name: "by_userId", fields: ["userId"] }],
+  },
+];
+
+async function setup() {
+  const app = defineApp().use(e2eeComponent, { config: {} });
+  const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi };
+  const e2ee = new E2ee(components.e2ee);
+  const schema = defineSchema({
+    shards: { org: defineShard({ key: v.string() }) },
+    tables: { messages: defineTable({ folder: v.string(), subject: v.string(), body: v.string() }).e2ee({ mode: "required", scope: "org", fields: ["subject", "body"] }) },
+  });
+  const modules = {
+    chain: {
+      appendOrg: mutationGeneric({ args: { link: v.any() }, handler: (ctx: any, x: any) => e2ee.appendOrgLink(ctx, x.link) }),
+      appendUser: mutationGeneric({ args: { link: v.any() }, handler: (ctx: any, x: any) => e2ee.appendUserLink(ctx, x.link) }),
+    },
+    msgs: {
+      insert: mutationGeneric({ args: { id: v.string(), folder: v.string(), _e2ee: v.any() }, handler: (ctx: any, x: any) => ctx.db.insert("messages", { folder: x.folder, _e2ee: x._e2ee }, { id: x.id }) }),
+      move: mutationGeneric({ args: { id: v.string(), folder: v.string() }, handler: (ctx: any, x: any) => ctx.db.patch(x.id, { folder: x.folder }) }),
+      reseal: mutationGeneric({ args: { id: v.string(), _e2ee: v.any() }, handler: (ctx: any, x: any) => ctx.db.patch(x.id, { _e2ee: x._e2ee }) }),
+      count: queryGeneric({ args: {}, handler: (ctx: any) => ctx.db.query("messages").collect().length }),
+    },
+  };
+  const triggers = defineTriggers({ ...e2eeAuthTriggers(components.e2ee), ...e2ee.epochTriggers(["messages"]) } as never);
+  const api = anyApi as unknown as ApiFromModules<typeof modules>;
+  const t = emberTest({ schema, modules, app, replicas, triggers, now: Date.now() });
+  await t.seedReplica("auth:organization", [{ id: "acme", name: "Acme" }], ORG);
+  await t.seedReplica("auth:member", [{ id: "m1", userId: "ana", organizationId: "acme", role: "owner" }, { id: "m2", userId: "bob", organizationId: "acme", role: "member" }], ORG);
+  const ana = makeUser("ana");
+  const bob = makeUser("bob");
+  const org = makeOrg("acme", ana);
+  const as = (u: string) => t.withIdentity({ subject: u });
+  for (const u of [ana, bob]) for (const l of u.chain) await as(u.id).mutation(api.chain.appendUser, { link: l }, GLOBAL);
+  await t.syncReplicas();
+  append(org.chain, "org", "acme", memberKey(ana), [signer(ana.master)]);
+  append(org.chain, "org", "acme", memberKey(bob), [signer(ana.master)]);
+  const rotate = async (epoch: number) => {
+    const s = newScopeSecret();
+    const l = append(org.chain, "org", "acme", { type: "rotate_org_epoch", epoch, publicKey: scopePublicKey(s, "x25519", { orgId: "acme", chainGen: 1, scope: "org:acme", epoch }) }, [signer(ana.master)]);
+    return l;
+  };
+  await rotate(1);
+  for (const l of org.chain) await as("ana").mutation(api.chain.appendOrg, { link: l }, ORG);
+  const envelope = (docId: string, epoch: number) => sealEnvelope({ doc: { shard: "org:acme", table: "messages", docId }, scope: "org:acme", epoch, key: { wkm: "scope-aes-gcm", scopeKey: randomBytes(32) }, fields: { subject: "s", body: "b" } });
+  const newId = () => makeIdMicros("messages", t.now() * 1000 + Math.floor(Math.random() * 1000), Math.random);
+  return { t, api, as, org, ana, rotate, envelope, newId };
+}
+
+const code = async (p: Promise<unknown>) => {
+  try {
+    await p;
+  } catch (e) {
+    return { code: (e as { code?: string }).code, data: (e as { data?: unknown }).data };
+  }
+  return null;
+};
+
+describe("E2ee.epochTriggers: the server refuses a superseded epoch", () => {
+  it("insert and new envelopes under an old epoch are refused (typed, nothing written); clear metadata patches pass", async () => {
+    const w = await setup();
+    const ana = w.as("ana");
+    const before = w.newId();
+    expect(await ana.mutation(w.api.msgs.insert, { id: before, folder: "inbox", _e2ee: await w.envelope(before, 1) }, ORG)).toBe(before);
+
+    // The scope rotates (a member removed).
+    append(w.org.chain, "org", "acme", { type: "remove_member", userId: "bob" }, [signer(w.ana.master)]);
+    await w.rotate(2);
+    for (const l of w.org.chain.slice(-2)) await ana.mutation(w.api.chain.appendOrg, { link: l }, ORG);
+
+    // A write sealed before the rotation (queued offline, restored after a restart) or by the removed member.
+    const late = w.newId();
+    expect(await code(ana.mutation(w.api.msgs.insert, { id: late, folder: "inbox", _e2ee: await w.envelope(late, 1) }, ORG))).toEqual({ code: "E2eeStaleEpoch", data: { scope: "org:acme", epoch: 1, current: 2 } });
+    expect(await ana.query(w.api.msgs.count, {}, ORG)).toBe(1);
+    // A new envelope for an existing document under the old epoch: refused too.
+    expect(await code(ana.mutation(w.api.msgs.reseal, { id: before, _e2ee: await w.envelope(before, 1) }, ORG))).toMatchObject({ code: "E2eeStaleEpoch" });
+    // Moving the old document (clear metadata, the same envelope) still works: it was sealed when epoch 1 was current.
+    await ana.mutation(w.api.msgs.move, { id: before, folder: "archive" }, ORG);
+    // Under the current epoch: accepted.
+    expect(await ana.mutation(w.api.msgs.insert, { id: late, folder: "inbox", _e2ee: await w.envelope(late, 2) }, ORG)).toBe(late);
+    await ana.mutation(w.api.msgs.reseal, { id: before, _e2ee: await w.envelope(before, 2) }, ORG);
+    expect(await ana.query(w.api.msgs.count, {}, ORG)).toBe(2);
+  });
+});

@@ -95,6 +95,16 @@ function assertSealedRecord(e2ee: E2eeClient, r: PendingMutationRecord): void {
   assertNoPlaintext(e2ee, r.args);
 }
 
+const nextUnlock = (e2ee: E2eeClient): Promise<void> =>
+  new Promise((resolve) => {
+    const off = e2ee.subscribe(() => {
+      if (!e2ee.locked) {
+        off();
+        resolve();
+      }
+    });
+  });
+
 const waitForUnlock = (e2ee: E2eeClient, ms: number): Promise<void> =>
   new Promise((resolve) => {
     if (!e2ee.locked || ms <= 0) return resolve();
@@ -191,8 +201,9 @@ export interface MutatingClient {
 
 /**
  * `EmberClientOptions.onRestoredMutationResult` for E2EE (layer 3 of the module comment): a restored mutation the
- * server refused with `E2eeStaleEpoch` is sealed again under the current epoch and sent as a new mutation (its
- * result to `onResult`); not sealable again, it is dropped (`onRefused`). Every other result goes to `onResult`.
+ * server refused with `E2eeStaleEpoch` is sealed again under the current epoch (once unlocked, when it was refused
+ * while locked) and sent as a new mutation (its result to `onResult`); not sealable again, it is dropped
+ * (`onRefused`). Every other result goes to `onResult`.
  */
 export function e2eeRestoredMutations(o: {
   e2ee: E2eeClient;
@@ -206,6 +217,8 @@ export function e2eeRestoredMutations(o: {
     void (async () => {
       let args: Record<string, unknown>;
       try {
+        // Refused while locked (the boot's usual case): sealed again once the user unlocks.
+        if (o.e2ee.locked) await nextUnlock(o.e2ee);
         args = await o.e2ee.reseal({ fn: record.fn, shard: record.shard }, record.args);
       } catch (e) {
         o.onRefused?.(record, isOwnErrorCode(e, "E2eeKeyMissing") ? policyRefused("epoch") : e);
