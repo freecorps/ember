@@ -26,7 +26,7 @@ const FRAGMENT = /(?:#|%23)[^\s"'<>#]*/gi;
 const FRAGMENT_KEY = /(^(?:#|%23)|&|%26)k(?:=|%3D)(?:[^&%\s"'<>#]|%(?!26)[0-9A-Fa-f]{2}|%(?![0-9A-Fa-f]{2}))*/gi;
 /** A blind index written into text: JSON (`"_bi_x":"v"`, escaped or not), logfmt (`_bi_x=v`), YAML-ish (`_bi_x: v`). */
 const BLIND_INDEX = /(_bi_\w{1,64}(?:\\{0,8}")? {0,8}[:=] {0,8}(?:\\{0,8}")?)[^\s"\\,;&}\]]+/gi;
-/** An envelope's marker as a JSON key, plain or escaped any number of times (`\"__e2ee\":`, `\\\"__e2ee\\\":`). */
+/** An envelope's marker as a JSON key, plain or escaped (up to 8 backslashes) (`\"__e2ee\":`, `\\\"__e2ee\\\":`). */
 const ENVELOPE_JSON = /"__e2ee\\{0,8}"\s{0,8}:/i;
 
 /**
