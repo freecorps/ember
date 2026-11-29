@@ -7,17 +7,20 @@
  * ## Protocol (v1)
  * Both devices are signed in as the same user; the channel `e2ee-pair:<userId>:<pairingId>` lets in only that user's
  * sockets (`pairingChannel()` in `defineApp({ channels })`).
- * 1. N (new device) draws an ephemeral KEM key pair (X25519, or X-Wing with `pq-hybrid`), a nonce, a 32-byte QR secret
- *    and its own device keys, and shows the QR: `ember-pair:1:<pairingId>:<expiresAt>:<suite>:<qrSecret>:<commit>:<user>`
- *    with `commit = SHA-256(hello)`, where `hello` is the canonical encoding of `(userId, pairingId, suite, expiresAt,
- *    kemPublicKey, nonceN, device keys)`. The QR (an authentic, out-of-band channel) binds N's keys; it never travels
- *    through the server.
+ * 1. N (new device) draws an ephemeral KEM key pair (X25519, or X-Wing with `pq-hybrid`), a 32-byte random `r_N`, a
+ *    32-byte QR secret and its own device keys, and shows the QR:
+ *    `ember-pair:1:<pairingId>:<expiresAt>:<suite>:<qrSecret>:<commit>:<user>` with `commit = SHA-256(hello)`, where
+ *    `hello` is the canonical encoding of `(userId, pairingId, suite, expiresAt, kemPublicKey, rCommit, device keys)`
+ *    and `rCommit = SHA-256(label ‖ r_N)`. The QR (an authentic, out-of-band channel) binds N's keys and `rCommit`; it
+ *    never travels through the server.
  * 2. E (unlocked device) scans it, joins the channel and asks; N answers with `hello`; E checks it against `commit`
  *    (constant time) and encapsulates to N's KEM key (RFC 9180 HPKE base mode, info = `SHA-256(label ‖ hello)`), and
- *    sends `kem = (enc, nonceE)`.
- * 3. Both derive, from the HPKE exporter secret and the QR secret, over the WHOLE transcript `T = SHA-256(qr ‖ hello ‖
- *    kem)`: `prk = HKDF-Extract(salt = qrSecret, exported)`, then two directional AES-256-GCM keys, a confirmation key
- *    and the SAS (6 digits and 6 emoji), each `HKDF-Expand(prk, label ‖ T)`. Both screens show the SAS.
+ *    sends `kem = (pairingId, enc)`: nothing else, no free bytes.
+ * 3. N binds the FIRST `kem` that opens (one per session) and only then reveals `r_N` (`reveal`); E checks it against
+ *    `rCommit` (constant time). Both derive, from the HPKE exporter secret and the QR secret, over the WHOLE transcript
+ *    `T = SHA-256(qr ‖ hello ‖ kem ‖ r_N)`: `prk = HKDF-Extract(salt = qrSecret, exported)`, then two directional
+ *    AES-256-GCM keys, a confirmation key and the SAS (6 digits and 6 emoji), each `HKDF-Expand(prk, label ‖ T)`. Both
+ *    screens show the SAS.
  * 4. The users compare. N's user confirms: N sends `ok = HMAC(confirmKey, "…:ok" ‖ T)`. E sends nothing secret until its
  *    OWN user confirmed AND a valid `ok` arrived. Then E signs `add_device` for N's keys at the head of the user's
  *    verified sigchain with the Master Identity Key and sends, encrypted to N, the Master Key and that link body.
@@ -29,9 +32,16 @@
  * ## What an attacker gets
  * - The server (relay) without the QR: it cannot pass E's `commit` check with another `hello`, and a `kem` of its own
  *   makes N derive keys without the QR secret, so its `ok` / `xfer` never authenticate.
- * - Someone who also saw the QR (a photo over the shoulder) and MITMs: E encapsulated to N's real key, so the attacker
- *   cannot learn E's secret; whatever `kem` it gives N yields another SAS on N's screen than on E's. The users see two
- *   different codes and nothing is sent (`sas`).
+ * - Someone who also saw the QR (a photo over the shoulder) and MITMs (it holds E's `kem` and gives N one of its own):
+ *   E encapsulated to N's real key, so the attacker cannot learn E's secret, and it must fix its `kem` before it knows
+ *   `r_N` (commit-then-reveal), while E's SAS only exists once `r_N` is out. It cannot grind: each session is ONE try at
+ *   making the two 6-digit codes agree (10⁻⁶ ≈ 2⁻²⁰; 2⁻³⁶ for the emoji). Before v1 shipped, `kem` carried a free
+ *   nonce and the SAS covered no reveal, so such an attacker could vary the nonce until N's digits matched E's (about
+ *   10⁶ HKDF calls, under a second): that is why the reveal exists. Users who see two different codes stop (`sas`).
+ * - A brand-new device has no pin: it checks the Master Key against the chain the SERVER serves (trust on first use).
+ *   Against a server that also saw the QR and forges a whole chain for the user, the SAS comparison is the only
+ *   authentication of the other device; a mismatch the user confirms anyway is not caught (the fingerprint of the
+ *   chain, `rootKeyId`, can be compared later, as for any first contact).
  * - Replay: a QR expires (`ttlMs`, default 2 minutes), its session runs once (a second asker is told `used`), and
  *   after `maxAttempts` messages that do not authenticate, it stops (`attempts`). A recorded `kem` does not fit a new
  *   QR (new nonce, KEM key and QR secret).
@@ -50,7 +60,7 @@ import { randomBytes } from "./crypto/provider.ts";
 import { invalidInput, pairingFailed, type E2eePairingReason } from "./errors.ts";
 import { base64url, fromBase64url } from "./grants.ts";
 import { hpkeSuiteOf, kemForSuite } from "./keys.ts";
-import { linkBody, linkSignedBy, parseSigchainLink, signLinkBody, type ChainRef, type SignedLink, type UserChainState } from "./sigchain.ts";
+import { linkBody, linkRef, linkSignedBy, parseSigchainLink, signLinkBody, type ChainRef, type SignedLink, type UserChainState } from "./sigchain.ts";
 import { identityFor, newDevice, zeroizeDevice, zeroizeIdentity, type DeviceSecrets, type UnlockedIdentity } from "./custody/identity.ts";
 
 // ------------------------------------------------------------------------------------------------ constants
@@ -64,13 +74,18 @@ export const PAIRING_DEFAULTS = Object.freeze({
   maxAttempts: 3,
   /** How often the scanning device asks for `hello` until it comes. */
   askIntervalMs: 1_000,
+  /**
+   * How far the scanning device's clock may run ahead of the new device's: it refuses a QR only when its own clock is
+   * past `expiresAt + clockSkewMs` (the new device enforces its own expiry with its own clock, exactly).
+   */
+  clockSkewMs: 30_000,
 });
 export const PAIRING_CHANNEL_PREFIX = "e2ee-pair:";
 const QR_PREFIX = "ember-pair:1:";
 const PID = /^[A-Za-z0-9_-]{22}$/;
 const FRAGMENT_CHARS = 3000;
 const MAX_FRAGMENTS = 4;
-const KINDS = ["ask", "hello", "kem", "ok", "xfer", "cosig", "done", "abort"] as const;
+const KINDS = ["ask", "hello", "kem", "reveal", "ok", "xfer", "cosig", "done", "abort"] as const;
 type MsgKind = (typeof KINDS)[number];
 
 const HELLO: Kind = {
@@ -80,13 +95,14 @@ const HELLO: Kind = {
     ["suite", { enum: SUITES }],
     ["expiresAt", "u64"],
     ["kemPublicKey", "bytes"],
-    ["nonce", "hash"],
+    ["rCommit", "hash"],
     ["device", { struct: [["deviceId", "id"], ["name", { opt: "str" }], ["signingKey", "sigKey"], ["encKey", "kemKey"]] }],
   ],
 };
-const KEM: Kind = { struct: [["pid", "str"], ["enc", "bytes"], ["nonce", "hash"]] };
+const KEM: Kind = { struct: [["pid", "str"], ["enc", "bytes"]] };
+const REVEAL: Kind = { struct: [["pid", "str"], ["r", "hash"]] };
 const QR: Kind = { struct: [["userId", "id"], ["pid", "str"], ["suite", { enum: SUITES }], ["expiresAt", "u64"], ["commit", "hash"]] };
-const TRANSCRIPT: Kind = { struct: [["qr", QR], ["hello", "bytes"], ["kem", "bytes"]] };
+const TRANSCRIPT: Kind = { struct: [["qr", QR], ["hello", "bytes"], ["kem", "bytes"], ["r", "hash"]] };
 const XFER: Kind = { struct: [["umk", "hash"], ["body", "bytes"], ["masterSig", "bytes"]] };
 const COSIG: Kind = { struct: [["sig", "bytes"]] };
 const DONE: Kind = { struct: [["chainGen", "u64"], ["seq", "u64"], ["hash", "hash"]] };
@@ -162,6 +178,7 @@ class Wire {
   private readonly out: Frame[] = [];
   private readonly parts = new Map<string, { n: number; got: Map<number, string> }>();
   private readonly offs: (() => void)[] = [];
+  private readonly idleWaiters: (() => void)[] = [];
 
   constructor(t: PairingTransport, name: string, shard: string | undefined, private readonly pid: string, onMessage: (k: MsgKind, bytes: Bytes, from: string, user: string | null, to: string | undefined) => void) {
     this.ch = t.channel(name, shard !== undefined ? { shard } : {});
@@ -211,6 +228,12 @@ class Wire {
     return this.out.length === 0;
   }
 
+  /** Calls `cb` once everything queued so far was published (right away when nothing is queued). */
+  whenIdle(cb: () => void): void {
+    if (this.idle()) return cb();
+    this.idleWaiters.push(cb);
+  }
+
   flush(): void {
     while (this.out.length > 0) {
       let ok = false;
@@ -222,9 +245,11 @@ class Wire {
       if (!ok) return;
       this.out.shift();
     }
+    for (const cb of this.idleWaiters.splice(0)) cb();
   }
 
   close(): void {
+    this.idleWaiters.length = 0;
     for (const off of this.offs.splice(0)) {
       try {
         off();
@@ -245,6 +270,9 @@ class Wire {
 type Session = { e2n: Bytes; n2e: Bytes; confirm: Bytes; sas: PairingSas; t: Bytes };
 
 const helloInfo = (hello: Uint8Array): Bytes => sha256(concat(utf8(L("hello-info")), Uint8Array.of(0), hello));
+/** N's commitment to `r_N`, in the hello (so in the QR). */
+const rCommitOf = (r: Uint8Array): Bytes => sha256(concat(utf8(L("r-commit")), Uint8Array.of(0), r));
+const transcriptOf = (q: QrData, hello: Uint8Array, kem: Uint8Array, r: Uint8Array): Bytes => sha256(enc("transcript", TRANSCRIPT, { qr: qrFields(q), hello, kem, r }));
 
 function schedule(exported: Uint8Array, qrSecret: Uint8Array, t: Uint8Array): Session {
   const prk = hkdfExtract(qrSecret, exported);
@@ -382,7 +410,12 @@ abstract class Side<R> implements PairingSession<R> {
 
   protected deadline(at: number): void {
     if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.fail("expired", true), Math.max(0, at - this.now()));
+    this.timer = setTimeout(() => this.onExpire(), Math.max(0, at - this.now()));
+  }
+
+  /** The current deadline passed. */
+  protected onExpire(): void {
+    this.fail("expired", true);
   }
 
   protected showSas(s: Session): void {
@@ -396,15 +429,19 @@ abstract class Side<R> implements PairingSession<R> {
     if (++this.attempts >= this.maxAttempts) this.fail("attempts", true);
   }
 
+  protected ended(): boolean {
+    return this.st === "failed" || this.st === "done";
+  }
+
   protected finish(r: R): void {
-    if (this.st === "failed" || this.st === "done") return;
+    if (this.ended()) return;
     this.st = "done";
     this.cleanup();
     this.resolveResult(r);
   }
 
   protected fail(reason: E2eePairingReason, tell: boolean): void {
-    if (this.st === "failed" || this.st === "done") return;
+    if (this.ended()) return;
     if (tell) {
       try {
         this.wire.send("abort", enc("abort", ABORT, { reason }));
@@ -451,11 +488,14 @@ export type StartPairingInput = Common & {
   device?: { deviceId?: string; name?: string };
   /**
    * The user's VERIFIED sigchain state, fetched fresh when the Master Key arrives: it must derive that chain's keys,
-   * and the `add_device` must sit right after its head.
+   * and the `add_device` must sit right after its head. Also called once at the session's deadline when the other
+   * device never confirmed (`done`) a co-signed link: the pairing still succeeds if that exact link is in the chain.
    */
   verifiedUser: () => Promise<UserChainState> | UserChainState;
   ttlMs?: number;
 };
+
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && constantTimeEqual(a, b);
 
 class NewDevice extends Side<PairedDevice> {
   readonly qr: string;
@@ -463,12 +503,17 @@ class NewDevice extends Side<PairedDevice> {
   private readonly q: QrData;
   private readonly hello: Bytes;
   private readonly kem: { publicKey: Bytes; secretKey: Bytes };
+  /** `r_N`: committed in the hello, revealed once a `kem` is bound. */
+  private readonly r: Bytes;
   private device: DeviceSecrets | null;
   private bound: string | null = null;
+  /** The Master Key while the chain is checked (owned by the session: a cancel or the deadline wipes it). */
+  private pendingUmk: Bytes | null = null;
   private umk: Bytes | null = null;
   private body: Bytes | null = null;
   private masterSig: Bytes | null = null;
   private cosig: Bytes | null = null;
+  private cosigSent = false;
 
   constructor(private readonly o: StartPairingInput) {
     super(o);
@@ -477,6 +522,7 @@ class NewDevice extends Side<PairedDevice> {
     const pid = base64url(randomBytes(16));
     this.expiresAt = this.now() + (o.ttlMs ?? PAIRING_DEFAULTS.ttlMs);
     this.kem = generateHpkeKeyPair(hpkeSuiteOf(kemForSuite(o.suite)));
+    this.r = randomBytes(32);
     this.device = newDevice(o.suite, o.device ?? {});
     const d = this.device;
     this.hello = enc("hello", HELLO, {
@@ -485,17 +531,17 @@ class NewDevice extends Side<PairedDevice> {
       suite: o.suite,
       expiresAt: this.expiresAt,
       kemPublicKey: this.kem.publicKey,
-      nonce: randomBytes(32),
+      rCommit: rCommitOf(this.r),
       device: { deviceId: d.deviceId, name: d.name, signingKey: { suite: d.signing.suite, publicKey: d.signing.publicKey }, encKey: { kem: d.enc.kem, publicKey: d.enc.publicKey } },
     });
     this.q = { userId: o.userId, pid, suite: o.suite, expiresAt: this.expiresAt, qrSecret: randomBytes(32), commit: sha256(this.hello) };
     this.qr = encodeQr(this.q);
-    this.wire = new Wire(o.transport, pairingChannelName(o.userId, pid), o.shard, pid, (k, b, from, user, to) => this.on(k, b, from, user, to));
+    this.wire = new Wire(o.transport, pairingChannelName(o.userId, pid), o.shard, pid, (k, b, from, user) => this.on(k, b, from, user));
     this.deadline(this.expiresAt);
   }
 
-  private on(k: MsgKind, b: Bytes, from: string, user: string | null, to: string | undefined): void {
-    if (this.st === "failed" || this.st === "done") return;
+  private on(k: MsgKind, b: Bytes, from: string, user: string | null): void {
+    if (this.ended()) return;
     if (user !== this.o.userId) return; // only the user's own sockets are let in; anything else is noise
     if (k === "abort") {
       if (from === this.bound) this.fail(this.abortReason(b), false);
@@ -507,7 +553,9 @@ class NewDevice extends Side<PairedDevice> {
       return void this.wire.send("hello", this.hello);
     }
     if (k === "kem") return this.onKem(b, from);
-    if (from !== this.bound) return this.strike();
+    // Anything else from a socket that is not the peer could never authenticate: ignored, not counted (another
+    // socket of the same user must not be able to end the session).
+    if (from !== this.bound) return;
     if (k === "xfer") return void this.onXfer(b);
     if (k === "done") return this.onDone(b);
     this.strike();
@@ -523,23 +571,32 @@ class NewDevice extends Side<PairedDevice> {
   }
 
   private onKem(b: Bytes, from: string): void {
-    if (this.bound !== null) return void (from === this.bound ? this.strike() : this.wire.send("abort", enc("abort", ABORT, { reason: "used" }), from));
+    if (this.bound !== null) {
+      // A repeat from the peer is ignored (not an attack on the session); any other sender is told the QR is used.
+      if (from !== this.bound) this.wire.send("abort", enc("abort", ABORT, { reason: "used" }), from);
+      return;
+    }
     if (this.now() > this.expiresAt) return this.fail("expired", true);
     let exported: Bytes;
     try {
-      const m = dec<{ pid: string; enc: Bytes; nonce: Bytes }>("kem", KEM, b);
+      const m = dec<{ pid: string; enc: Bytes }>("kem", KEM, b);
       if (m.pid !== this.q.pid) throw pairingFailed("protocol");
       const ctx = setupBaseR(hpkeSuiteOf(kemForSuite(this.q.suite)), m.enc, this.kem.secretKey, { info: helloInfo(this.hello) });
-      exported = ctx.export(utf8(L("secret")), 32);
-      ctx.destroy();
+      try {
+        exported = ctx.export(utf8(L("secret")), 32);
+      } finally {
+        ctx.destroy();
+      }
     } catch {
       return this.strike();
     }
+    // The FIRST kem that opens is the session's, for good: only now does r_N go out, so whoever sent it chose it
+    // without knowing r_N, and no later kem can move the SAS (commit-then-reveal: one try per session).
     this.bound = from;
-    const t = sha256(enc("transcript", TRANSCRIPT, { qr: qrFields(this.q), hello: this.hello, kem: b }));
-    const s = schedule(exported, this.q.qrSecret, t);
+    const s = schedule(exported, this.q.qrSecret, transcriptOf(this.q, this.hello, b, this.r));
     zeroize(exported, this.kem.secretKey, this.q.qrSecret);
     this.deadline(this.now() + (this.o.sessionTtlMs ?? PAIRING_DEFAULTS.sessionTtlMs));
+    this.wire.send("reveal", enc("reveal", REVEAL, { pid: this.q.pid, r: this.r }));
     this.showSas(s);
   }
 
@@ -549,7 +606,7 @@ class NewDevice extends Side<PairedDevice> {
   }
 
   private async onXfer(b: Bytes): Promise<void> {
-    if (this.st !== "confirmed" || !this.session || this.umk) return this.strike();
+    if (this.st !== "confirmed" || !this.session || this.umk || this.pendingUmk) return this.strike();
     let x: { umk: Bytes; body: Bytes; masterSig: Bytes };
     try {
       const plain = await aesGcmDecrypt(this.session.e2n, iv(1), b, aadOf(this.session, "xfer"));
@@ -558,31 +615,30 @@ class NewDevice extends Side<PairedDevice> {
     } catch {
       return this.strike();
     }
-    if (this.st !== "confirmed") return zeroize(x.umk);
+    if (this.st !== "confirmed" || this.pendingUmk) return zeroize(x.umk);
     this.st = "transferring";
+    // Session-owned from here: a cancel or the deadline while the chain is fetched wipes it (zeroizeOwn).
+    this.pendingUmk = x.umk;
     let id: UnlockedIdentity | null = null;
     try {
       const state = await this.o.verifiedUser();
+      if (this.st !== "transferring") return; // ended meanwhile: the key was wiped with the session
       id = identityFor(x.umk, state);
-      if (!id) {
-        zeroize(x.umk);
-        return this.fail("identity", true);
-      }
+      if (!id) return this.fail("identity", true);
       const d = this.device!;
       const sig = signLinkBody("user", x.body, { suite: d.signing.suite, secretKey: d.signing.secretKey });
       const link: SignedLink = { body: x.body, sigs: [x.masterSig, sig] };
-      if (!this.isOwnAddDevice(link, state)) {
-        zeroize(x.umk);
-        return this.fail("protocol", true);
-      }
+      if (!this.isOwnAddDevice(link, state)) return this.fail("protocol", true);
       this.umk = x.umk;
+      this.pendingUmk = null;
       this.body = x.body;
       this.masterSig = x.masterSig;
       this.cosig = sig;
       const ct = await aesGcmEncrypt(this.session.n2e, iv(1), enc("cosig", COSIG, { sig }), aadOf(this.session, "cosig"));
+      if (this.st !== "transferring") return;
       this.wire.send("cosig", ct);
+      this.cosigSent = true;
     } catch {
-      zeroize(x.umk);
       this.fail("protocol", true);
     } finally {
       zeroizeIdentity(id);
@@ -596,9 +652,8 @@ class NewDevice extends Side<PairedDevice> {
       const e = p.event;
       const d = this.device!;
       if (p.entity !== this.o.userId || e.type !== "add_device" || p.chainGen !== s.chainGen || p.seq !== s.seq + 1 || !p.prevHash || !constantTimeEqual(p.prevHash, s.head)) return false;
-      const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && constantTimeEqual(a, b);
-      if (e.deviceId !== d.deviceId || e.signingKey.suite !== d.signing.suite || !same(e.signingKey.publicKey, d.signing.publicKey)) return false;
-      if (!e.encKey || e.encKey.kem !== d.enc.kem || !same(e.encKey.publicKey, d.enc.publicKey)) return false;
+      if (e.deviceId !== d.deviceId || e.signingKey.suite !== d.signing.suite || !sameBytes(e.signingKey.publicKey, d.signing.publicKey)) return false;
+      if (!e.encKey || e.encKey.kem !== d.enc.kem || !sameBytes(e.encKey.publicKey, d.enc.publicKey)) return false;
       return linkSignedBy(p, [s.masterKey, { suite: d.signing.suite, publicKey: d.signing.publicKey }]);
     } catch {
       return false;
@@ -607,7 +662,7 @@ class NewDevice extends Side<PairedDevice> {
 
   private onDone(b: Bytes): void {
     void (async () => {
-      if (this.st !== "transferring" || !this.session || !this.umk || !this.body) return this.strike();
+      if (this.st !== "transferring" || !this.session || !this.umk || !this.body || !this.cosigSent) return this.strike();
       let head: ChainRef;
       try {
         const plain = await aesGcmDecrypt(this.session.e2n, iv(2), b, aadOf(this.session, "done"));
@@ -615,20 +670,50 @@ class NewDevice extends Side<PairedDevice> {
       } catch {
         return this.strike();
       }
-      const link: SignedLink = { body: this.body, sigs: [this.masterSig!, this.cosig!] };
-      const umk = this.umk;
-      const device = this.device!;
-      this.umk = null;
-      this.device = null;
-      this.finish({ umk, device, link, head });
+      this.complete(head);
+    })();
+  }
+
+  private complete(head: ChainRef): void {
+    if (this.st !== "transferring" || !this.umk || !this.body) return;
+    const link: SignedLink = { body: this.body, sigs: [this.masterSig!, this.cosig!] };
+    const umk = this.umk;
+    const device = this.device!;
+    this.umk = null;
+    this.device = null;
+    this.finish({ umk, device, link, head });
+  }
+
+  /**
+   * The deadline after the co-signature went out but before `done`: the other device may have appended the link and
+   * lost the channel. The pairing succeeded iff the verified chain holds exactly that link (this device, these keys, at
+   * that position: only this device's key could co-sign it), never by appending a second time.
+   */
+  protected override onExpire(): void {
+    if (this.st !== "transferring" || !this.cosigSent || !this.umk || !this.body) return this.fail("expired", true);
+    void (async () => {
+      let ref: ChainRef | null = null;
+      try {
+        const link: SignedLink = { body: this.body!, sigs: [this.masterSig!, this.cosig!] };
+        const p = parseSigchainLink(link, "user");
+        const s = await this.o.verifiedUser();
+        const d = this.device;
+        const dev = d ? s.devices.get(d.deviceId) : undefined;
+        if (d && dev && !dev.revoked && s.chainGen === p.chainGen && dev.addedSeq === p.seq && dev.signingKey.suite === d.signing.suite && sameBytes(dev.signingKey.publicKey, d.signing.publicKey) && dev.encKey?.kem === d.enc.kem && sameBytes(dev.encKey.publicKey, d.enc.publicKey)) ref = linkRef(link, "user");
+      } catch {
+        ref = null;
+      }
+      if (ref) this.complete(ref);
+      else this.fail("expired", true);
     })();
   }
 
   protected zeroizeOwn(): void {
-    zeroize(this.kem.secretKey, this.q.qrSecret, this.umk ?? undefined);
+    zeroize(this.kem.secretKey, this.q.qrSecret, this.r, this.umk ?? undefined, this.pendingUmk ?? undefined);
     zeroizeDevice(this.device);
     this.device = null;
     this.umk = null;
+    this.pendingUmk = null;
   }
 }
 
@@ -653,12 +738,14 @@ export type JoinPairingInput = Common & {
   /** Appends the co-signed link (the app's mutation, `E2ee.appendUserLink`); returns the new head. */
   append: (link: SignedLink) => Promise<ChainRef> | ChainRef;
   askIntervalMs?: number;
+  /** Tolerance for this device's clock running ahead of the new device's (`PAIRING_DEFAULTS.clockSkewMs`). */
+  clockSkewMs?: number;
 };
 
 /** What the unlocked device ends with: the link it appended for the new device. */
 export type PairingAdded = { link: SignedLink; head: ChainRef; deviceId: string; deviceName?: string };
 
-type HelloData = { userId: string; pid: string; suite: SignatureSuite; expiresAt: number; kemPublicKey: Bytes; nonce: Bytes; device: { deviceId: string; name?: string; signingKey: { suite: SignatureSuite; publicKey: Bytes }; encKey: { kem: "x25519" | "x-wing"; publicKey: Bytes } } };
+type HelloData = { userId: string; pid: string; suite: SignatureSuite; expiresAt: number; kemPublicKey: Bytes; rCommit: Bytes; device: { deviceId: string; name?: string; signingKey: { suite: SignatureSuite; publicKey: Bytes }; encKey: { kem: "x25519" | "x-wing"; publicKey: Bytes } } };
 
 class UnlockedDevice extends Side<PairingAdded> {
   private readonly q: QrData;
@@ -666,22 +753,32 @@ class UnlockedDevice extends Side<PairingAdded> {
   /** This side's own copy of the Master Key (the caller may wipe theirs), zeroized at the end. */
   private readonly umk: Bytes;
   private hello: HelloData | null = null;
+  private helloBytes: Bytes | null = null;
+  /** The kem sent (fixed) and its exporter secret, until N's reveal. */
+  private kemMsg: Bytes | null = null;
+  private exported: Bytes | null = null;
   private okSeen = false;
   private body: Bytes | null = null;
   private masterSig: Bytes | null = null;
+  private cosigBusy = false;
+  /** Appended, waiting for `done` to leave the queue. */
+  private lingering: PairingAdded | null = null;
   private asker: ReturnType<typeof setInterval> | null = null;
+  private bound: string | null = null;
 
   constructor(private readonly o: JoinPairingInput) {
     super(o);
     this.q = parseQr(o.qr);
     if (this.q.userId !== o.userId) throw pairingFailed("identity");
-    if (this.now() > this.q.expiresAt) throw pairingFailed("expired");
+    const skew = o.clockSkewMs ?? PAIRING_DEFAULTS.clockSkewMs;
+    if (!Number.isSafeInteger(skew) || skew < 0) throw invalidInput("pairing", "range");
+    if (this.now() > this.q.expiresAt + skew) throw pairingFailed("expired");
     if (this.q.suite !== o.state.masterKey.suite) throw pairingFailed("identity");
     this.id = identityFor(o.umk, o.state);
     if (!this.id) throw invalidInput("key", "mismatch");
     this.umk = new Uint8Array(o.umk);
     this.wire = new Wire(o.transport, pairingChannelName(o.userId, this.q.pid), o.shard, this.q.pid, (k, b, from, user, to) => this.on(k, b, from, user, to));
-    this.deadline(this.q.expiresAt);
+    this.deadline(this.q.expiresAt + skew);
     const ask = () => {
       if (this.st === "waiting" && !this.hello && this.wire.idle()) this.wire.send("ask", new Uint8Array(0));
     };
@@ -689,10 +786,8 @@ class UnlockedDevice extends Side<PairingAdded> {
     this.asker = setInterval(ask, o.askIntervalMs ?? PAIRING_DEFAULTS.askIntervalMs);
   }
 
-  private bound: string | null = null;
-
   private on(k: MsgKind, b: Bytes, from: string, user: string | null, to: string | undefined): void {
-    if (this.st === "failed" || this.st === "done") return;
+    if (this.ended()) return;
     if (user !== this.o.userId) return;
     const me = this.wire.self();
     if (k === "abort") {
@@ -705,12 +800,14 @@ class UnlockedDevice extends Side<PairingAdded> {
         } catch {
           // stays "aborted"
         }
+        if (this.lingering) return this.finish(this.lingering); // appended already: the link is in the chain
         this.fail(reason, false);
       }
       return;
     }
     if (k === "hello") return this.onHello(b, from);
     if (from !== this.bound) return;
+    if (k === "reveal") return this.onReveal(b);
     if (k === "ok") return this.onOk(b);
     if (k === "cosig") return void this.onCosig(b);
     this.strike();
@@ -727,20 +824,48 @@ class UnlockedDevice extends Side<PairingAdded> {
       return this.strike();
     }
     if (h.userId !== this.q.userId || h.pid !== this.q.pid || h.suite !== this.q.suite || h.expiresAt !== this.q.expiresAt) return this.strike();
-    if (h.device.signingKey.suite !== this.q.suite || h.device.encKey.kem !== kemForSuite(this.q.suite)) return this.fail("protocol", true);
+    if (h.device.signingKey.suite !== this.q.suite || h.device.encKey.kem !== kemForSuite(this.q.suite)) return this.strike();
+    // The hello matches the QR, so a KEM key that does not set up is the new device's fault: the session cannot go on.
+    let kemEnc: Bytes;
+    let exported: Bytes;
+    try {
+      const { enc: e, context } = setupBaseS(hpkeSuiteOf(kemForSuite(this.q.suite)), h.kemPublicKey, { info: helloInfo(b) });
+      try {
+        exported = context.export(utf8(L("secret")), 32);
+      } finally {
+        context.destroy();
+      }
+      kemEnc = e;
+    } catch {
+      return this.fail("protocol", true);
+    }
     this.hello = h;
+    this.helloBytes = new Uint8Array(b);
     this.bound = from;
     if (this.asker) clearInterval(this.asker);
     this.asker = null;
     this.deadline(this.now() + (this.o.sessionTtlMs ?? PAIRING_DEFAULTS.sessionTtlMs));
-    const { enc: kemEnc, context } = setupBaseS(hpkeSuiteOf(kemForSuite(this.q.suite)), h.kemPublicKey, { info: helloInfo(b) });
-    const exported = context.export(utf8(L("secret")), 32);
-    context.destroy();
-    const kemMsg = enc("kem", KEM, { pid: this.q.pid, enc: kemEnc, nonce: randomBytes(32) });
-    const t = sha256(enc("transcript", TRANSCRIPT, { qr: qrFields(this.q), hello: b, kem: kemMsg }));
-    const s = schedule(exported, this.q.qrSecret, t);
-    zeroize(exported, this.q.qrSecret);
-    this.wire.send("kem", kemMsg);
+    // `kem` has no free field: what is sent is fixed by the HPKE encapsulation alone. The SAS waits for N's reveal.
+    this.kemMsg = enc("kem", KEM, { pid: this.q.pid, enc: kemEnc });
+    this.exported = exported;
+    this.wire.send("kem", this.kemMsg);
+  }
+
+  private onReveal(b: Bytes): void {
+    if (this.session) return; // a repeat: the SAS is fixed
+    if (!this.hello || !this.helloBytes || !this.kemMsg || !this.exported) return this.strike();
+    let r: Bytes;
+    try {
+      const m = dec<{ pid: string; r: Bytes }>("reveal", REVEAL, b);
+      if (m.pid !== this.q.pid) return this.strike();
+      r = m.r;
+    } catch {
+      return this.strike();
+    }
+    if (!constantTimeEqual(rCommitOf(r), this.hello.rCommit)) return this.strike();
+    const s = schedule(this.exported, this.q.qrSecret, transcriptOf(this.q, this.helloBytes, this.kemMsg, r));
+    zeroize(this.exported, this.q.qrSecret);
+    this.exported = null;
     this.showSas(s);
   }
 
@@ -788,6 +913,7 @@ class UnlockedDevice extends Side<PairingAdded> {
     const plain = enc("xfer", XFER, { umk: this.umk, body, masterSig });
     try {
       const ct = await aesGcmEncrypt(session.e2n, iv(1), plain, aadOf(session, "xfer"));
+      if (this.st !== "transferring") return; // cancelled while encrypting: nothing goes out
       this.wire.send("xfer", ct);
     } finally {
       zeroize(plain);
@@ -795,37 +921,62 @@ class UnlockedDevice extends Side<PairingAdded> {
   }
 
   private async onCosig(b: Bytes): Promise<void> {
+    // One co-signature, once: a repeat delivered while the first is decrypted or appended (or after) is ignored.
+    if (this.cosigBusy || this.lingering) return;
     if (this.st !== "transferring" || !this.session || !this.body || !this.masterSig || !this.hello) return this.strike();
+    this.cosigBusy = true;
     let sig: Bytes;
     try {
       const plain = await aesGcmDecrypt(this.session.n2e, iv(1), b, aadOf(this.session, "cosig"));
       sig = dec<{ sig: Bytes }>("cosig", COSIG, plain).sig;
     } catch {
+      this.cosigBusy = false;
       return this.strike();
     }
+    if (this.st !== "transferring" || !this.session) return; // ended while decrypting: never appended
     const link: SignedLink = { body: this.body, sigs: [this.masterSig, sig] };
     try {
-      if (!linkSignedBy(parseSigchainLink(link, "user"), [this.o.state.masterKey, this.hello.device.signingKey])) return this.strike();
+      if (!linkSignedBy(parseSigchainLink(link, "user"), [this.o.state.masterKey, this.hello.device.signingKey])) {
+        this.cosigBusy = false;
+        return this.strike();
+      }
     } catch {
+      this.cosigBusy = false;
       return this.strike();
     }
     let head: ChainRef;
+    let ct: Bytes;
     try {
       head = await this.o.append(link);
-      const ref = { chainGen: head.chainGen, seq: head.seq, hash: new Uint8Array(head.hash) };
-      const ct = await aesGcmEncrypt(this.session.e2n, iv(2), enc("done", DONE, ref), aadOf(this.session, "done"));
-      this.wire.send("done", ct);
-      head = ref;
+      head = { chainGen: head.chainGen, seq: head.seq, hash: new Uint8Array(head.hash) };
+      ct = await aesGcmEncrypt(this.session.e2n, iv(2), enc("done", DONE, head), aadOf(this.session, "done"));
     } catch {
       return this.fail("append", true);
     }
-    this.finish({ link, head, deviceId: this.hello.device.deviceId, ...(this.hello.device.name !== undefined ? { deviceName: this.hello.device.name } : {}) });
+    const r: PairingAdded = { link, head, deviceId: this.hello.device.deviceId, ...(this.hello.device.name !== undefined ? { deviceName: this.hello.device.name } : {}) };
+    if (this.ended()) return;
+    // Appended: the result is this, whatever happens to `done`. It waits for `done` to actually leave (a frame still
+    // queued when the channel closes is lost) until the deadline; a new device that misses it finds its link in the chain.
+    this.lingering = r;
+    this.wire.send("done", ct);
+    this.wire.whenIdle(() => this.finish(r));
+  }
+
+  protected override onExpire(): void {
+    if (this.lingering) return this.finish(this.lingering);
+    this.fail("expired", true);
+  }
+
+  override cancel(): void {
+    if (this.lingering) return this.finish(this.lingering);
+    super.cancel();
   }
 
   protected zeroizeOwn(): void {
     if (this.asker) clearInterval(this.asker);
     this.asker = null;
-    zeroize(this.q.qrSecret, this.umk);
+    zeroize(this.q.qrSecret, this.umk, this.exported ?? undefined);
+    this.exported = null;
     zeroizeIdentity(this.id);
     this.id = null;
   }
@@ -834,7 +985,7 @@ class UnlockedDevice extends Side<PairingAdded> {
 /**
  * The unlocked device's side: from the scanned `qr`, joins the session, shows the SAS; `confirm(true)` when the user
  * says both screens match. Nothing secret leaves before both users confirmed. `result`: the appended `add_device`.
- * A QR of another user or suite, or already expired, throws `E2eePairingFailed` right away.
+ * A QR of another user or suite, or already expired (beyond `clockSkewMs`), throws `E2eePairingFailed` right away.
  */
 export function joinPairing(o: JoinPairingInput): PairingSession<PairingAdded> {
   return new UnlockedDevice(o);
