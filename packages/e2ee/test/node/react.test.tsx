@@ -132,6 +132,16 @@ describe("@freecorps/ember-e2ee/react", () => {
     c.close();
   });
 
+  it("N4: an unlock with another identity purges TanStack too (no lock in between)", async () => {
+    const { e2ee, c, w } = setup();
+    const removed: unknown[] = [];
+    const off = syncE2eeQueryCache(e2ee, { removeQueries: (f: unknown) => void removed.push(f) });
+    e2ee.unlock({ userId: "bob", org: w.verify() });
+    expect(removed).toHaveLength(1);
+    off();
+    c.close();
+  });
+
   it("with @freecorps/ember-react-query: decoded values in TanStack's cache are removed on lock", async () => {
     const { e2ee, c } = setup();
     await c.mutation(api.messages.send, { mailboxId: "mbx_1", folder: "inbox", subject: "cached", body: "b" });

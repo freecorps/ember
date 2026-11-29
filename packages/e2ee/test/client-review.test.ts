@@ -3,11 +3,11 @@
  * one regression each. Node and workerd.
  */
 import { describe, expect, it } from "vitest";
-import type { E2eeClientManifest } from "@freecorps/ember-server";
+import { makeConvexId, type E2eeClientManifest } from "@freecorps/ember-server";
 import type { QuerySnapshot } from "@freecorps/ember-client";
 import { checkLegacyImport, e2eeClient, e2eeMeta, legacyImportKey, legacyImportProof, legacyImportTree, type E2eeVerifiedOrg, type LegacyImportPair } from "../src/client-plugin.ts";
 import { randomBytes } from "../src/crypto/index.ts";
-import { E2eeKeyring, type KeyringExport } from "../src/keys.ts";
+import { E2eeKeyring, newScopeSecret, scopePublicKey, type KeyringExport } from "../src/keys.ts";
 import { api, client, gatedProvider, manifest, server, SHARD, tick, until, world, type Msg } from "./client-world.ts";
 import { rejectsWith } from "./helpers.ts";
 
@@ -361,5 +361,122 @@ describe("PR 5 review: legacy_import proofs (P6, Mira)", () => {
       p[side]!.path = [...p[side]!.path.slice(0, -1), bad];
       expect(checkLegacyImport(t.root, other, p)).toBeNull();
     }
+  });
+});
+
+/** Fix round 2 (the security re-check's SF1, N1–N4, and CodeRabbit), one regression each. */
+describe("PR 5 re-check: forged plaintext under another table's _id (SF1)", () => {
+  for (const [label, doc] of [
+    ["an optional table's prefix (note_), the required table's field", { _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZZ", subject: "FORGED" }],
+    ["another required table's prefix (inb_), a field that table does not encrypt", { _id: "inb_01HZZZZZZZZZZZZZZZZZZZZZZZ", subject: "FORGED" }],
+  ] as const) {
+    it(`a listed query refuses ${label}`, async () => {
+      const { s, c } = setup();
+      const a = collect<Msg[]>();
+      c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+      await send(c, "real");
+      await until(() => a.last()?.value?.length === 1);
+      s.mutateDirect(SHARD, "evil:insert", { table: "messages", doc: { mailboxId: "mbx_1", folder: "inbox", ...doc } });
+      await until(() => a.last()?.status === "error");
+      expect(code(a.last())).toBe("E2eeInvalidEnvelope");
+      expect(JSON.stringify(a.seen.map((x) => x.value ?? null))).not.toContain("FORGED");
+      c.close();
+    });
+  }
+
+  it("an optional table's document in clear with its OWN encrypted fields still passes in a listed query", () => {
+    const { e2ee } = setup();
+    const out = e2ee.decode([{ _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZZ", mailboxId: "mbx_1", text: "a plain note" }], { kind: "query", fn: "messages:list", shard: SHARD }) as Array<{ text: string }>;
+    expect(out[0]!.text).toBe("a plain note");
+    expect(e2eeMeta(out[0])).toMatchObject({ encrypted: false, mode: "plaintext", table: "notes" });
+  });
+});
+
+describe("PR 5 re-check: file ids (N1, N2)", () => {
+  const m: E2eeClientManifest = {
+    tables: { docs: { prefix: "doc", mode: "required", scope: "org", fields: ["att", "either"], wkms: ["scope-aes-gcm"], files: { att: { kind: "array", item: { kind: "file" } }, either: { kind: "union", members: [{ kind: "file" }, { kind: "string" }] } } } },
+    functions: { "docs:add": { table: "docs", fields: ["att", "either"], id: "id" } },
+  };
+  const call = { kind: "mutation", fn: "docs:add", shard: SHARD } as const;
+
+  it("N1: text at a plain v.file() position is refused, never listed in _e2ee.files in clear", async () => {
+    const { s, c } = setup();
+    await rejectsWith(c.mutation(api.messages.send, { mailboxId: "mbx_1", folder: "inbox", subject: "x", body: "y", attachments: ["my password is hunter2"] }), "E2eeInvalidInput", { what: "id", reason: "format" });
+    await tick(20);
+    expect(JSON.stringify(s.rows(SHARD, "messages"))).not.toContain("hunter2");
+    const { e2ee } = setup({ manifest: m });
+    expect(() => e2ee.seal({ att: ["_storage_not-a-ulid"] }, call)).toThrow(expect.objectContaining({ code: "E2eeInvalidInput" }));
+    c.close();
+  });
+
+  it("N2: a Convex id an import kept counts as a storage id, at a plain position and inside a union (the server's isStorageId)", async () => {
+    const { e2ee } = setup({ manifest: m });
+    const convex = makeConvexId(7, () => 0.5);
+    const ember = "_storage_01HZY3Q8W5V6X7Y8Z9A0B1C2D3";
+    const wire = (await e2ee.seal({ att: [ember], either: convex }, call).wireArgs) as { _e2ee: { files?: string[] } };
+    expect(wire._e2ee.files).toEqual([ember, convex].sort());
+    // Text in the union is still never listed.
+    const text = (await e2ee.seal({ att: [convex], either: "a short secret" }, call).wireArgs) as { _e2ee: { files?: string[] } };
+    expect(text._e2ee.files).toEqual([convex]);
+  });
+});
+
+describe("PR 5 re-check: org changes (N3, N4, CodeRabbit)", () => {
+  it("N3: a seal in flight across a verifyOrg that rotates the scope is sealed again under the new epoch", async () => {
+    const gp = gatedProvider();
+    const { w, s, c, e2ee } = setup({ provider: gp });
+    gp.hold({ seals: true });
+    const p = send(c, "after a member was removed");
+    await until(() => gp.waiting > 0);
+    const sec = newScopeSecret();
+    w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 2, publicKey: scopePublicKey(sec, "x25519", w.ref("mailbox:mbx_1", 2)) });
+    e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
+    await e2ee.verifyOrg(async () => w.verify());
+    gp.release();
+    await p;
+    await until(() => s.rows(SHARD, "messages").length === 1);
+    expect((s.rows(SHARD, "messages")[0]!._e2ee as { epoch: number }).epoch).toBe(2);
+    c.close();
+  });
+
+  it("N3: without the new epoch's key, that seal fails (E2eeKeyMissing) and sends nothing", async () => {
+    const gp = gatedProvider();
+    const { w, s, c, e2ee } = setup({ provider: gp });
+    gp.hold({ seals: true });
+    const p = send(c, "after a member was removed");
+    await until(() => gp.waiting > 0);
+    w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 2, publicKey: scopePublicKey(newScopeSecret(), "x25519", w.ref("mailbox:mbx_1", 2)) });
+    await e2ee.verifyOrg(async () => w.verify());
+    gp.release();
+    await rejectsWith(p, "E2eeKeyMissing");
+    await tick(20);
+    expect(s.rows(SHARD, "messages")).toEqual([]);
+    c.close();
+  });
+
+  it("N4: unlock() with another identity tells the onLock listeners (what `syncE2eeQueryCache` purges TanStack on)", () => {
+    const { w, e2ee } = setup();
+    const reasons: string[] = [];
+    e2ee.onLock((r) => reasons.push(r));
+    // The same identity again: nothing purged.
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    expect(reasons).toEqual([]);
+    e2ee.unlock({ userId: "bob", org: w.verify() });
+    expect(reasons).toEqual(["identityChanged"]);
+    expect(e2ee.locked).toBe(false);
+  });
+
+  it("an obsolete verification is ignored before the downgrade check: it resolves with the newer org (CodeRabbit)", async () => {
+    const { w, e2ee } = setup();
+    let releaseOld!: (v: E2eeVerifiedOrg) => void;
+    const older = e2ee.verifyOrg(() => new Promise((r) => (releaseOld = r)));
+    const newer = ktOf(w, Date.now());
+    expect(await e2ee.verifyOrg(async () => newer)).toBe(newer);
+    const v = w.verify();
+    // The older one saw E2EE off (weaker than what is enforced now): it is obsolete, not a downgrade.
+    releaseOld({ ...v, effectivePolicy: { ...v.effectivePolicy, enabled: false } });
+    expect(await older).toBe(newer);
+    // A current downgrade still needs confirmation.
+    expect(() => e2ee.setOrg({ ...v, effectivePolicy: { ...v.effectivePolicy, enabled: false } })).toThrow(expect.objectContaining({ code: "E2eePolicyRefused" }));
   });
 });

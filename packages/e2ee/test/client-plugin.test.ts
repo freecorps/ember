@@ -19,7 +19,7 @@ import { sealToPublicKey } from "../src/seal.ts";
 import { deriveScopeKeys } from "../src/keys.ts";
 import { createGrant } from "../src/grants.ts";
 import { isE2eeEnvelope } from "../src/envelope.ts";
-import { api, client, gatedProvider, manifest, server, SHARD, tick, until, world, type Msg, type Note } from "./client-world.ts";
+import { api, client, FILE_A, FILE_B, gatedProvider, manifest, server, SHARD, tick, until, world, type Msg, type Note } from "./client-world.ts";
 import { rejectsWith } from "./helpers.ts";
 import { signer } from "./chains.ts";
 import { verifyUserSigchain } from "../src/sigchain.ts";
@@ -53,19 +53,19 @@ describe("e2ee client plugin: reading and writing", () => {
     const a = collect<Msg[]>();
     c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
     await until(() => a.last()?.status === "success");
-    const id = await send(c, "Quarterly numbers", { attachments: ["file_b", "file_a"] });
+    const id = await send(c, "Quarterly numbers", { attachments: [FILE_B, FILE_A] });
     const row = s.rows(SHARD, "messages")[0]!;
     expect(row._id).toBe(id);
     expect(id).toMatch(/^msg_[0-9A-HJKMNP-TV-Z]{26}$/);
     expect(Object.keys(row).sort()).toEqual(["_e2ee", "_id", "folder", "mailboxId"]);
     expect(isE2eeEnvelope(row._e2ee)).toBe(true);
     // FileIds stay in clear for the refcount, canonical, and bound in the AAD.
-    expect((row._e2ee as { files: string[] }).files).toEqual(["file_a", "file_b"]);
+    expect((row._e2ee as { files: string[] }).files).toEqual([FILE_A, FILE_B]);
     expect(JSON.stringify(stored)).not.toContain("Quarterly");
     expect(stored[0]!.args._e2ee).toBeDefined();
     await until(() => a.last()?.value?.length === 1);
     const shown = a.last()!.value![0]!;
-    expect(shown).toMatchObject({ _id: id, mailboxId: "mbx_1", folder: "inbox", subject: "Quarterly numbers", body: "body of Quarterly numbers", attachments: ["file_b", "file_a"] });
+    expect(shown).toMatchObject({ _id: id, mailboxId: "mbx_1", folder: "inbox", subject: "Quarterly numbers", body: "body of Quarterly numbers", attachments: [FILE_B, FILE_A] });
     expect("_e2ee" in shown).toBe(false);
     expect(e2eeMeta(shown)).toMatchObject({ encrypted: true, mode: "e2ee", table: "messages", scope: "mailbox:mbx_1", epoch: 1, wkm: "scope-aes-gcm", verified: false });
     // One-shot queries too.
@@ -183,7 +183,7 @@ describe("e2ee client plugin: adversarial server", () => {
     const { s, c, e2ee } = setup();
     const a = collect<Msg[]>();
     c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
-    const id = await send(c, "secret subject", { attachments: ["file_a"] });
+    const id = await send(c, "secret subject", { attachments: [FILE_A] });
     await until(() => a.last()?.value?.[0]?.subject === "secret subject");
     const env = s.rows(SHARD, "messages")[0]!._e2ee as Record<string, Uint8Array | string[]>;
     const ct = new Uint8Array(env.ct as Uint8Array);

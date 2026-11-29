@@ -12,6 +12,9 @@ import { verifyOrgSigchain, type OrgEvent } from "../src/sigchain.ts";
 import { makeOrg, makeUser, memberKey, orgEvent, pub, type TestUser } from "./chains.ts";
 
 export const SHARD = "org:acme";
+/** Storage ids (`_storage_<ULID>`): only these go in `_e2ee.files` (FILE_A sorts before FILE_B). */
+export const FILE_A = "_storage_01HZY3Q8W5V6X7Y8Z9A0B1C2DA";
+export const FILE_B = "_storage_01HZY3Q8W5V6X7Y8Z9A0B1C2DB";
 
 export const manifest: E2eeClientManifest = {
   tables: {

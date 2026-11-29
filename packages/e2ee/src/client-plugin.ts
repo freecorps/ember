@@ -19,10 +19,13 @@
  *
  * Documents in clear: in a `"required"` table one with an encrypted field in clear is the server's forgery and is
  * refused. That check finds the table by the `_id`'s prefix, so for a query the manifest lists in `queries` (codegen:
- * its return type names the table, `Doc<"t">` or a `returns:` validator with `_id: v.id("t")`) any object without a
- * recognized `_id` that carries one of those tables' encrypted field names is refused too. A query codegen could not
- * tie to its tables is not covered that way: a forged object with another (or no) `_id` comes out as it is, with
- * `e2eeMeta(doc) === undefined`. In an `"optional"` table a document in clear is legitimate (`mode: "plaintext"`).
+ * its return type names the table, `Doc<"t">` or a `returns:` validator with `_id: v.id("t")`) every object of the
+ * result that carries in clear one of those tables' encrypted field names is refused too, whatever its `_id` (none,
+ * unknown, or of another table: an `_id` changed or removed). The one exemption: an object whose `_id` names an
+ * `"optional"` table may carry ITS OWN encrypted fields in clear (that table's legitimate plaintext). A query codegen
+ * could not tie to its tables is not covered that way: a forged object with another (or no) `_id` comes out as it is,
+ * with `e2eeMeta(doc) === undefined` (or `mode: "plaintext"` under an optional table's `_id`). In an `"optional"`
+ * table a document in clear is legitimate (`mode: "plaintext"`).
  * So the UI shows the lock badge from `e2eeMeta(doc)?.encrypted === true` only, and treats `undefined` and
  * `"plaintext"` as NOT encrypted (never "encrypted unless said otherwise").
  *
@@ -74,12 +77,12 @@
  * `sealExtras` (computes them when sealing).
  */
 import { decodeJson, encodeJsonStable, type Shape } from "@freecorps/ember-values";
-import type { E2eeClientManifest, E2eeClientTable } from "@freecorps/ember-server";
+import { isStorageId, type E2eeClientManifest, type E2eeClientTable } from "@freecorps/ember-server";
 import type { ClientPlugin, ClientPluginCall, ClientPluginHost, ClientPluginMutation, ClientSessionEvent } from "@freecorps/ember-client";
 import { concat, copy, hex, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
 import { sha256 } from "./crypto/hkdf.ts";
 import { randomBytes, type CryptoProvider } from "./crypto/provider.ts";
-import { openEnvelope, parseEnvelope, sealEnvelope, unwrapDek, type E2eeDocContext, type E2eeOpenKey } from "./envelope-crypto.ts";
+import { openEnvelope, parseEnvelope, sealEnvelope, unwrapDek, type E2eeDocContext, type E2eeOpenKey, type E2eeSealKey } from "./envelope-crypto.ts";
 import { isE2eeEnvelope, type E2eeEnvelope, type E2eeWkm } from "./envelope.ts";
 import { fail, invalidEnvelope, invalidInput, isOwnErrorCode, locked, policyRefused } from "./errors.ts";
 import { createGrant, openSharedItem, type CreatedGrant, type GrantRecipient, type OpenSharedItemInput } from "./grants.ts";
@@ -223,19 +226,20 @@ function zeroBytes(x: unknown): void {
   else if (typeof x === "object" && x !== null) for (const v of Object.values(x)) zeroBytes(v);
 }
 
-/** An Ember storage id (`_storage_<ULID>`, the server's `isStorageId` for ids Ember mints). */
-const STORAGE_ID = /^_storage_[0-9A-HJKMNP-TV-Z]{26}$/;
-
 /**
  * FileIds in `value` at the positions `shape` gives (`v.file()`), for `_e2ee.files` (which stays in clear): the
- * server's `collectFiles` rules. Inside a union a string counts only when it IS a storage id (a `v.union(v.file(),
- * v.string())` holding text never puts that text in clear), and an id matched by several members counts once.
+ * server's `collectFiles` rules, with its `isStorageId` (an Ember `_storage_<ULID>` or a Convex id an import kept).
+ * Only a storage id ever goes in clear: at a plain `v.file()` position anything else is refused (`E2eeInvalidInput
+ * { id, format }`: `v.file()` only checks for a string, so text there would leak); inside a union a value that is
+ * not a storage id belongs to another member and is skipped (a `v.union(v.file(), v.string())` holding text never
+ * puts that text in clear). An id matched by several members counts once.
  */
 function filesIn(shape: Shape, value: unknown, out: string[], inUnion = false): void {
   if (value === undefined || value === null) return;
   switch (shape.kind) {
     case "file":
-      if (typeof value === "string" && (!inUnion || STORAGE_ID.test(value))) out.push(value);
+      if (isStorageId(value)) out.push(value);
+      else if (!inUnion) throw invalidInput("id", "format");
       return;
     case "object":
       if (isObj(value)) for (const [k, f] of Object.entries(shape.fields)) filesIn(f.shape, value[k], out, inUnion);
@@ -431,7 +435,8 @@ export class E2eeClient {
   /**
    * Unlocks with the keys now in `keyring` for `userId` in the verified `org`. Every value shown is decoded again.
    * Another identity (user, org or generation) than an unlocked one purges first (`unlockGeneration` + 1, cache
-   * gone; the keyring is the caller's). A Key Transparency result passed here is NOT a point of completeness for
+   * gone, `onLock` listeners told with `"identityChanged"`, so `syncE2eeQueryCache` purges TanStack; the keyring is
+   * the caller's). A Key Transparency result passed here is NOT a point of completeness for
    * provenance (when it was fetched is unknown here): only `verifyOrg` makes one.
    */
   unlock(u: E2eeUnlock): void {
@@ -440,7 +445,12 @@ export class E2eeClient {
     const was = this.session;
     if (was && was.userId === u.userId && was.orgId === org.state.orgId && was.chainGen === org.state.chainGen) was.org = org;
     else {
-      if (was) this.purge();
+      if (was) {
+        this.purge();
+        // What holds the old identity's plaintext outside this client (the TanStack cache) is purged too.
+        this.session = null;
+        this.notifyLock("identityChanged");
+      }
       this.session = { userId: u.userId, org, orgId: org.state.orgId, chainGen: org.state.chainGen };
     }
     this.orgSeq = ++this.seq;
@@ -472,8 +482,9 @@ export class E2eeClient {
     const s = this.session;
     if (!s) throw locked("locked");
     if (org?.state?.orgId !== s.orgId || org.state.chainGen !== s.chainGen) throw policyRefused("org");
-    if (!o.confirmed && weakens(s.org.effectivePolicy, org.effectivePolicy)) throw policyRefused("downgrade");
+    // Obsolete (a later verification, or `setOrg`, is in): nothing to compare it against, it changes nothing.
     if (seq < this.orgSeq) return false;
+    if (!o.confirmed && weakens(s.org.effectivePolicy, org.effectivePolicy)) throw policyRefused("downgrade");
     this.orgSeq = seq;
     // In place: what is in flight for this session goes on (see `Session`).
     s.org = org;
@@ -542,6 +553,10 @@ export class E2eeClient {
     this.emit();
     this.refresh(true);
     if (!was && reason !== "lock") return;
+    this.notifyLock(reason);
+  }
+
+  private notifyLock(reason: E2eeLockReason): void {
     for (const cb of [...this.lockListeners]) {
       try {
         cb(reason);
@@ -641,9 +656,13 @@ export class E2eeClient {
       if (t.t.mode === "required" && t.t.fields.some((f) => x[f] !== undefined)) throw invalidEnvelope("shape");
       if (!INTERNAL.has(x)) INTERNAL.set(x, { meta: Object.freeze({ encrypted: false, mode: "plaintext", table: t.name, verified: false }) });
     }
-    // A query that returns documents of a "required" table: an object it cannot place (no `_id` of an `.e2ee()` table)
-    // carrying one of their encrypted field names in clear is a forgery too (an `_id` changed or removed).
-    if (!t && w.req && Object.keys(x).some((k) => w.req!.has(k) && x[k] !== undefined)) throw invalidEnvelope("shape");
+    // A query that returns documents of a "required" table: ANY object of its result carrying one of their encrypted
+    // field names in clear is a forgery too (an `_id` changed, removed or borrowed from another `.e2ee()` table). The
+    // one exemption: an "optional" table's document may carry its own encrypted fields in clear.
+    if (w.req) {
+      const own = t?.t.mode === "optional" ? t.t.fields : undefined;
+      if (Object.keys(x).some((k) => w.req!.has(k) && x[k] !== undefined && !own?.includes(k))) throw invalidEnvelope("shape");
+    }
     let out: Record<string, unknown> | null = null;
     for (const k of Object.keys(x)) {
       if (k === "_e2ee") continue;
@@ -845,8 +864,9 @@ export class E2eeClient {
     }
     const files: string[] = [];
     for (const [k, shape] of Object.entries(t.files ?? {})) filesIn(shape, fields[k], files);
-    const sk = this.keyring.sealKey(s.org, scope);
-    if (!sk) throw fail("E2eeKeyMissing", { scope, epoch: s.org.state.scopes.get(scope)?.epoch ?? 0, wkm: "scope-aes-gcm" });
+    const missing = () => fail("E2eeKeyMissing", { scope, epoch: s.org.state.scopes.get(scope)?.epoch ?? 0, wkm: "scope-aes-gcm" });
+    const first = this.keyring.sealKey(s.org, scope);
+    if (!first) throw missing();
     const extras = this.o.sealExtras?.({ table: f.table, fields, keyring: this.keyring, org: s.org });
     const ctx: E2eeDocContext = { shard: call.shard, table: f.table, docId };
     const gen = this.gen;
@@ -854,14 +874,31 @@ export class E2eeClient {
     // Canonical copy of what an open returns (the cache entry of the writer's own envelope).
     const opened = freeze(decodeJson(encodeJsonStable(fields)) as Record<string, unknown>);
     const id = docId;
-    const wireArgs = sealEnvelope({ doc: ctx, scope, epoch: sk.epoch, key: sk.key, fields, files, ...(this.o.provider ? { provider: this.o.provider } : {}) })
-      .then((env) => {
-        // ---- synchronous section: a lock while sealing drops the call (nothing is sent nor cached).
+    const sealOnce = async (sk: { epoch: number; key: E2eeSealKey }): Promise<Record<string, unknown> | null> => {
+      try {
+        const env = await sealEnvelope({ doc: ctx, scope, epoch: sk.epoch, key: sk.key, fields, files, ...(this.o.provider ? { provider: this.o.provider } : {}) });
+        // ---- synchronous section: a lock while sealing drops the call (nothing is sent nor cached); a verification
+        // that rotated the scope meanwhile (a member removed) sends nothing under the old epoch: sealed again.
         if (gen !== this.gen || this.session !== s) throw locked("cancelled");
+        if (s.org.state.scopes.get(scope)?.epoch !== sk.epoch) return null;
         this.put(cacheKey(ctx, env), { fields: opened, wkm: env.wkm, scope, epoch: sk.epoch, table: f.table, docId: id, digest: legacyImportDigest(env), seen, gen });
         return { ...wire, ...extras, _e2ee: env };
-      })
-      .finally(() => zeroize((sk.key as { scopeKey: Uint8Array }).scopeKey));
+      } finally {
+        zeroize((sk.key as { scopeKey: Uint8Array }).scopeKey);
+      }
+    };
+    const wireArgs = (async () => {
+      let sk: { epoch: number; key: E2eeSealKey } | undefined = first;
+      // Bounded: a scope rotating on every attempt fails instead of sealing forever.
+      for (let i = 0; i < 3; i++) {
+        const out = await sealOnce(sk);
+        if (out) return out;
+        sk = this.keyring.sealKey(s.org, scope);
+        if (!sk) throw missing();
+      }
+      zeroize((sk.key as { scopeKey: Uint8Array }).scopeKey);
+      throw missing();
+    })();
     return { wireArgs, optimisticArgs: plain };
   }
 
