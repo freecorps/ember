@@ -165,7 +165,11 @@ const schema = defineSchema({
       .index("by_item", ["orgId", "itemShard", "itemTable", "itemId", "grantsVersion"])
       .index("by_target", ["orgId", "target", "gid"]),
     /** Members Better Auth removed (or demoted) whose `remove_member` / epoch rotation an admin still has to sign. */
-    pending_revocations: defineTable({ orgId: v.string(), userId: v.string(), reason: v.string(), at: v.number(), resolvedSeq: v.optional(v.number()) }).index("by_user", ["orgId", "userId"]),
+    pending_revocations: defineTable({ orgId: v.string(), userId: v.string(), reason: v.string(), at: v.number(), resolvedSeq: v.optional(v.number()) })
+      .index("by_user", ["orgId", "userId"])
+      // The dashboard's count and list of the ones still pending (`resolvedSeq` absent): resolved rows are never
+      // deleted, so a filter over the table would scan all of them (PR 8 re-check S1). Additive (createIndex).
+      .index("by_resolved", ["resolvedSeq"]),
     /** Skeleton for PR 7 (`ember e2ee migrate`). */
     migration_jobs: defineTable({ orgId: v.string(), kind: v.string(), table: v.string(), state: v.string(), createdAt: v.number(), updatedAt: v.number() }).index("by_state", ["orgId", "state"]),
     /** Key Transparency (PR 9, `kt/log.ts`): the log of this shard's chains (the org's, or the directory's). */

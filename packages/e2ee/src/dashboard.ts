@@ -17,17 +17,13 @@
 import type { DashboardQuery, DashboardSpecInput, DashboardWrite } from "@freecorps/ember-server";
 
 type Row = Record<string, unknown>;
-interface Filter {
-  field(name: string): unknown;
-  eq(a: unknown, b: unknown): unknown;
-}
 interface Range {
   eq(field: string, value: unknown): Range;
 }
 interface Q {
   take(n: number): Row[];
-  filter(p: (q: Filter) => unknown): Q;
-  withIndex(index: string, r: (q: Range) => Range): Q;
+  order(o: "asc" | "desc"): Q;
+  withIndex(index: string, r?: (q: Range) => Range): Q;
 }
 interface Db {
   query(table: string): Q;
@@ -66,9 +62,23 @@ class Budget {
   }
 }
 const counted = (n: number, short: boolean): number | string => (n > DASHBOARD_COUNT_CAP ? `${DASHBOARD_COUNT_CAP}+` : short ? `${n}+` : n);
-/** A pending revocation: `resolvedSeq` is set (to the `remove_member` link's seq) once it is signed, never before. */
-const unresolved = (f: Filter) => f.eq(f.field("resolvedSeq"), undefined);
+/**
+ * The pending revocations, through the index `by_resolved` (`resolvedSeq` is set to the `remove_member` link's seq once
+ * it is signed, never before; resolved rows are never deleted). Not a `.filter()`: the engine counts the rows a filter
+ * drops toward the read limit, and 17,000 resolved rows made `overview` throw `TooManyDocumentsRead` (re-check S1).
+ */
+const pending = (ctx: Ctx) => q(ctx, "pending_revocations").withIndex("by_resolved", (r) => r.eq("resolvedSeq", undefined));
 const isUnresolved = (r: Row) => r.resolvedSeq === undefined || r.resolvedSeq === null;
+/** `by_resolved` still backfilling (the deploy that added it, on a shard with revocations): shown as such, not a number. */
+const BACKFILLING = "indexing…";
+const whileBackfilling = <T>(read: () => T, otherwise: T): T => {
+  try {
+    return read();
+  } catch (e) {
+    if ((e as { code?: unknown } | null)?.code === "IndexNotReady") return otherwise;
+    throw e;
+  }
+};
 
 /** Counters of the shard. */
 export function overview(ctx: Ctx) {
@@ -78,8 +88,8 @@ export function overview(ctx: Ctx) {
     scopes: b.count(q(ctx, "scopes")),
     members: b.count(q(ctx, "org_members")),
     grants: b.count(q(ctx, "e2ee_grants")),
-    // A filtered read (pushed down to SQL), capped like the other counters: not a page of the table filtered after.
-    pendingRevocations: b.count(q(ctx, "pending_revocations").filter(unresolved)),
+    // An index range, capped like the other counters: never a scan of the resolved ones.
+    pendingRevocations: whileBackfilling<number | string>(() => b.count(pending(ctx)), BACKFILLING),
     users: b.count(q(ctx, "users")),
     devices: b.count(q(ctx, "user_devices")),
     ktLogs: b.count(q(ctx, "kt_log")),
@@ -124,8 +134,11 @@ export function scopes(ctx: Ctx) {
  */
 export function directory(ctx: Ctx) {
   const b = new Budget();
-  const of = (table: "users" | "dir_users") =>
-    b.take(q(ctx, table), DASHBOARD_ROWS).rows.map((u) => {
+  // Both user lists first (2 × DASHBOARD_ROWS, far below the budget), then their devices: busy users of `users` never
+  // leave `dir_users` empty as if it had none (re-check N3); only their device counts read as a lower bound.
+  const lists = (["users", "dir_users"] as const).map((table) => ({ table, users: b.take(q(ctx, table), DASHBOARD_ROWS) }));
+  return lists.flatMap(({ table, users }) => {
+    const list = users.rows.map((u) => {
       const mine = b.take(
         q(ctx, table === "users" ? "user_devices" : "dir_user_devices").withIndex("by_user", (r) => r.eq("userId", u.userId)),
         DASHBOARD_COUNT_CAP + 1,
@@ -140,12 +153,24 @@ export function directory(ctx: Ctx) {
         revoked: counted(mine.rows.filter((d) => d.revoked === true).length, mine.short || mine.rows.length > DASHBOARD_COUNT_CAP),
       };
     });
-  return of("users").concat(of("dir_users"));
+    // A list the budget cut short (not reachable with today's constants, kept if they change) ends with a marker
+    // row, never a list that looks complete or empty.
+    return users.short ? [...list, truncatedRow(table, list.length)] : list;
+  });
 }
 
-/** Pending revocations (a member removed in Better Auth whose `remove_member` is not signed yet). */
+/** The row a list cut short by the read budget ends with: `userId` reads `"dir_users: 12+ (read budget)"`. */
+const truncatedRow = (table: string, shown: number) => ({ _id: `${table}:truncated`, userId: `${table}: ${shown}+ (read budget)`, chainGen: null, seq: null, suite: null, devices: null, revoked: null, truncated: true });
+
+/**
+ * Revocations (a member removed in Better Auth; `resolved` once its `remove_member` is signed): the pending ones first
+ * (`by_resolved`), then the most recently resolved, `DASHBOARD_ROWS` in all.
+ */
 export function revocations(ctx: Ctx) {
-  return rows(ctx, "pending_revocations").map((r) => ({ _id: r._id, orgId: r.orgId, userId: r.userId, reason: r.reason, at: r.at, resolved: !isUnresolved(r) }));
+  const open = whileBackfilling(() => pending(ctx).take(DASHBOARD_ROWS), null);
+  const list = open ?? rows(ctx, "pending_revocations");
+  const rest = open && open.length < DASHBOARD_ROWS ? q(ctx, "pending_revocations").withIndex("by_resolved").order("desc").take(DASHBOARD_ROWS - open.length).filter((r) => !isUnresolved(r)) : [];
+  return list.concat(rest).map((r) => ({ _id: r._id, orgId: r.orgId, userId: r.userId, reason: r.reason, at: r.at, resolved: !isUnresolved(r) }));
 }
 
 /** Key Transparency logs of this shard: size, last STH time, batch state. Never the log's signing key. */
