@@ -768,10 +768,13 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
   }
   const urls = new Map<number, string>();
   for (const p of Array.isArray(created.partUrls) ? (created.partUrls as Array<{ partNumber?: unknown; url?: unknown }>) : []) if (Number.isInteger(p?.partNumber) && typeof p?.url === "string") urls.set(p.partNumber as number, p.url);
+  // The upload's own cancellation: the caller's abort, a failed part or a refusal cancels every part request in flight
+  // (a stalled sibling must not hold the cleanup back); the multipart `abort` has a signal of its own.
+  const parts = new AbortController();
   const urlFor = async (n: number): Promise<string> => {
     if (!urls.has(n)) {
       const asked = Array.from({ length: Math.min(100, count - n + 1) }, (_, i) => n + i).filter((x) => !urls.has(x));
-      const r = (await post({ op: "parts", uploadId, partNumbers: asked })) as { parts?: Array<{ partNumber: number; url: string }> };
+      const r = (await post({ op: "parts", uploadId, partNumbers: asked }, parts.signal)) as { parts?: Array<{ partNumber: number; url: string }> };
       for (const p of r.parts ?? []) urls.set(p.partNumber, p.url);
     }
     const u = urls.get(n);
@@ -786,9 +789,9 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
     for (let attempt = 1; ; attempt++) {
       let res: Response | undefined;
       try {
-        res = await doFetch(await urlFor(n), { method: "PUT", body: body as BodyInit, ...(o.signal ? { signal: o.signal } : {}) });
+        res = await doFetch(await urlFor(n), { method: "PUT", body: body as BodyInit, signal: parts.signal });
       } catch (e) {
-        if (o.signal?.aborted) throw e;
+        if (parts.signal.aborted) throw e;
       }
       if (res?.ok) {
         const etag = res.headers.get("etag") ?? ((await res.json().catch(() => ({}))) as { etag?: string }).etag;
@@ -809,9 +812,31 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
   // Every part scheduled, awaited before `complete`: one that failed after it left `inFlight` still fails the upload.
   const scheduled: Array<Promise<void>> = [];
   // A failed part or the caller's abort stops the read loop at once, even while the source stalls in `read()`.
-  let stop!: (e: unknown) => void;
-  const stopped = new Promise<never>((_, reject) => (stop = reject));
-  stopped.catch(() => undefined);
+  // Each wait registers its own listener and drops it once settled: nothing accumulates on a shared promise (a race
+  // against one would keep every read's chunk reachable until the upload ends).
+  let stopReason: { e: unknown } | undefined;
+  const stopListeners = new Set<(e: unknown) => void>();
+  const stop = (e: unknown) => {
+    if (stopReason) return;
+    stopReason = { e };
+    if (!parts.signal.aborted) parts.abort(e);
+    for (const l of [...stopListeners]) l(e);
+    stopListeners.clear();
+  };
+  const orStop = <T>(p: Promise<T>): Promise<T> => {
+    if (stopReason) {
+      p.catch(() => undefined);
+      return Promise.reject(stopReason.e);
+    }
+    return new Promise<T>((resolve, reject) => {
+      const l = (e: unknown) => reject(e);
+      stopListeners.add(l);
+      p.then(
+        (x) => (stopListeners.delete(l), resolve(x)),
+        (e) => (stopListeners.delete(l), reject(e)),
+      );
+    });
+  };
   const onAbort = () => stop(o.signal?.reason ?? invalidInput("upload", "mismatch"));
   if (o.signal?.aborted) onAbort();
   else o.signal?.addEventListener("abort", onAbort, { once: true });
@@ -822,7 +847,7 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
     let at = 0;
     let n = 1;
     for (;;) {
-      const r = await Promise.race([reader.read(), stopped]);
+      const r = await orStop(reader.read());
       if (r.done) break;
       let p = 0;
       while (p < r.value.length) {
@@ -832,7 +857,7 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
         at += take;
         p += take;
         if (at < part.length) continue;
-        while (inFlight.size >= concurrency) await Promise.race([...inFlight, stopped]);
+        while (inFlight.size >= concurrency) await orStop(Promise.race(inFlight));
         const job = put(n, part).catch((e) => {
           failed = true;
           stop(e);
@@ -849,7 +874,7 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
         if (failed) throw invalidInput("upload", "mismatch");
       }
     }
-    await Promise.race([Promise.all(scheduled), stopped]);
+    await orStop(Promise.all(scheduled));
     if (failed) throw invalidInput("upload", "mismatch");
     if (n - 1 !== count || etags.length !== count) throw invalidInput("upload", "length");
     const sha = await s.sha256;
@@ -859,6 +884,8 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
   } catch (e) {
     failed = true;
     await reader.cancel().catch(() => undefined);
+    // Cancel the parts still in flight first: waiting for a stalled one would hold the abort back.
+    if (!parts.signal.aborted) parts.abort(e);
     await Promise.allSettled(scheduled);
     await post({ op: "abort", uploadId }, abortSignal()).catch(() => undefined);
     zeroize(s.file.key);

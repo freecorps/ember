@@ -284,7 +284,7 @@ describe("thumbnails (made on the client)", () => {
 });
 
 /** The storage protocol of the runtime, in memory (a ticket, `/api/storage/multipart` create/parts/complete/abort). */
-function fakeStorage(o: { partSize: number; failPart?: number; rejectPart?: number; onPart?: (n: number) => void } = { partSize: 4096 }) {
+function fakeStorage(o: { partSize: number; failPart?: number; rejectPart?: number; stallPart?: number; onPart?: (n: number) => void } = { partSize: 4096 }) {
   const objects = new Map<string, Uint8Array>();
   const uploads = new Map<string, Map<number, Uint8Array>>();
   const calls: string[] = [];
@@ -316,6 +316,8 @@ function fakeStorage(o: { partSize: number; failPart?: number; rejectPart?: numb
       o.onPart?.(n);
       if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted");
       if (o.rejectPart === n) return new Response("bad", { status: 400 });
+      // A request that never answers unless its signal cancels it (as fetch does).
+      if (o.stallPart === n) await new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason ?? new Error("aborted"))));
       open++;
       peak = Math.max(peak, open);
       await new Promise((r) => setTimeout(r, 1));
@@ -416,6 +418,14 @@ describe("uploadEncryptedFile", () => {
     const f = fakeStorage({ partSize: 2048, onPart: (n) => n === 2 && ac.abort(new Error("user cancelled")) });
     const plain = bytes(40 * CHUNK + 3, 16);
     await expect(uploadEncryptedFile(f.client, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, concurrency: 1, fetch: f.fetchImpl, signal: ac.signal })).rejects.toThrow("user cancelled");
+    expect(f.calls.at(-1)).toBe("abort");
+    expect(f.calls).not.toContain("complete");
+  });
+
+  it("a failed part cancels a stalled sibling request: the upload rejects and aborts without waiting for it", async () => {
+    const f = fakeStorage({ partSize: 2048, stallPart: 1, rejectPart: 2 });
+    const plain = bytes(40 * CHUNK + 3, 18);
+    await rejectsWith(uploadEncryptedFile(f.client, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, concurrency: 2, fetch: f.fetchImpl }), "E2eeInvalidInput", { what: "upload" });
     expect(f.calls.at(-1)).toBe("abort");
     expect(f.calls).not.toContain("complete");
   });
