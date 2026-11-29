@@ -281,7 +281,7 @@ defineApp().use(email, { config: { zeroAccess: { key: createFunctionHandle(inter
   by subject is off for sealed mail. `hooks.onScreen` (if set) still sees the message at ingress, before sealing, and
   its verdict's `category`, `score` and `signals` are kept **in clear** on the message (`spam`): never quote content
   in them.
-- The `onInbound` event of a sealed message carries `sealed: true` (and an empty subject and snippet): declare
+- The `onInbound` event of a sealed message carries `sealed: true`, subject `"(encrypted)"` and an empty snippet: declare
   `sealed: v.optional(v.boolean())` in your hook's args, or the hook is refused for sealed mail (logged, the message is
   still filed).
 - A mailbox that wants sealing but has no sealer (or no bucket, or a failure) **refuses** the message: never stored in clear.
