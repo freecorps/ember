@@ -102,6 +102,13 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
       send: mutationGeneric({ args: { threadId: v.string(), text: v.string() }, handler: (ctx: any, a: any) => bank.sendMessage(ctx, a) }),
       retry: mutationGeneric({ args: { messageId: v.string() }, handler: (ctx: any, a: any) => bank.retry(ctx, a.messageId) }),
       save: mutationGeneric({ args: { threadId: v.string(), text: v.string() }, handler: (ctx: any, a: any) => bank.saveMessage(ctx, a) }),
+      saveAs: mutationGeneric({ args: { threadId: v.string(), text: v.string(), role: v.string() }, handler: (ctx: any, a: any) => bank.saveMessage(ctx, a) }),
+      bulk: mutationGeneric({
+        args: { threadId: v.string(), n: v.number() },
+        handler: (ctx: any, a: any) => {
+          for (let i = 0; i < a.n; i++) bank.saveMessage(ctx, { threadId: a.threadId, text: `antiga ${i}` });
+        },
+      }),
       answer: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => bank.sendMessage(ctx, { threadId: a.threadId }) }),
       abort: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => bank.abort(ctx, { threadId: a.threadId }) }),
       messages: queryGeneric({ args: { threadId: v.string(), paginationOpts: paginationOptsValidator, streamArgs: vStreamArgs }, handler: (ctx: any, a: any) => bank.listMessages(ctx, a) }),
@@ -172,6 +179,58 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
     expect(dump(h)).not.toContain("5555");
   });
+
+  test("a saved assistant-role message not answered yet is not sealed either (CodeRabbit r4733528977)", async () => {
+    const { h, threadId } = setup();
+    next = mockModel([{ text: "ok" }]);
+    h.mutate("chat:send", { threadId, text: "turno A 1111" });
+    // A saved turn is step 0 whatever its role: only a generation step (step 1 or more) answers it.
+    h.mutate("chat:saveAs", { threadId, text: "contexto salvo 4411", role: "assistant" });
+    await h.tick(); // A's run seals the thread, not the saved assistant turn (the last one, unanswered)
+    h.mutate("chat:answer", { threadId });
+    await h.tick();
+    expect(JSON.stringify(seen.at(-1))).toContain("contexto salvo 4411");
+    expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
+    expect(dump(h)).not.toContain("4411");
+  });
+
+  test("an error in clear beside a seal is clear content: never labelled zero-access", async () => {
+    const { h, threadId } = setup();
+    next = mockModel([{ text: "ok" }]);
+    h.mutate("chat:send", { threadId, text: "q" });
+    await h.tick();
+    const answer = list(h, threadId).find((m) => m.role === "assistant");
+    expect(answer).toMatchObject({ zeroAccess: true });
+    // A row edited beside its seal (no path of the component writes this; a direct write, an old build).
+    h.sql(`UPDATE "agent$messages" SET "error" = 'erro em claro 9912' WHERE "_id" = '${answer._id}'`);
+    const edited = list(h, threadId).find((m) => m._id === answer._id);
+    expect(edited.error).toBe("erro em claro 9912");
+    expect(edited.zeroAccess).toBeUndefined();
+    expect(edited.sealed).toBeUndefined();
+  });
+
+  test("a thread with more finished messages than one transaction can read keeps being sealed (B-new)", async () => {
+    const { h, threadId } = setup();
+    // 17,000 messages in clear (saved before zeroAccessHistory was on): above the 16,384 documents one query reads.
+    for (let i = 0; i < 34; i++) h.mutate("chat:bulk", { threadId, n: 500 });
+    next = mockModel([{ text: "RESPOSTA-NOVA-77" }]);
+    h.mutate("chat:send", { threadId, text: "PERGUNTA-NOVA-55" });
+    // Used to throw TooManyReads in turnToSeal: from then on nothing in the thread was ever sealed.
+    await h.tick();
+    const all = dump(h);
+    // The turn that just ended is sealed first, behind the long history in clear.
+    expect(all).not.toContain("RESPOSTA-NOVA-77");
+    expect(all).not.toContain("PERGUNTA-NOVA-55");
+    // One run seals at most 1,000 (20 batches of 50); the rest over the next runs, none of them re-reading sealed rows.
+    const clear = () => Number((h.sql(`SELECT count(*) AS n FROM "agent$messages" WHERE "sealedAt" IS NULL`)[0] as { n: number }).n);
+    expect(clear()).toBe(17_000 + 2 - 1000);
+    const left = clear();
+    const msg = list(h, threadId)[0]._id as string;
+    const snap = h.query("@agent/lib:turnToSeal", { messageId: msg }) as { messages: unknown[]; more: boolean };
+    expect(snap).toMatchObject({ more: true });
+    expect(snap.messages).toHaveLength(50);
+    expect(left).toBeGreaterThan(0);
+  }, 300_000);
 
   test("a run never seals the prompt of a turn still pending (its step would answer nothing)", async () => {
     const { h, threadId } = setup();

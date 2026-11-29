@@ -104,9 +104,17 @@ const schema = defineSchema({
        * empty and `parts` keeps only its file parts (their refcounts). `v.any()`: in `_json`, no column, no index.
        */
       sealed: v.optional(v.any()),
+      /**
+       * When `sealTurn` wrote `sealed` (absent on every other row, and cleared with `sealed` by `retry`): the rows of a
+       * thread still to look at for a seal are the ones without it (`by_thread_seal`), so a thread's sealed history is
+       * never read again.
+       */
+      sealedAt: v.optional(v.number()),
     })
       .index("by_thread", ["thread", "order", "stepOrder"])
       .index("by_thread_status", ["thread", "status"])
+      // `zeroAccessHistory`: the rows of a thread not sealed yet (`sealedAt` absent), by turn (`turnToSeal` reads it newest first).
+      .index("by_thread_seal", ["thread", "sealedAt", "order"])
       // Only for an install with `{ search: true }` (`omitIndexes` below): FTS5 rows on every message write otherwise.
       .searchIndex("search_text", { searchField: "text", filterFields: ["thread", "userId"] }),
     /**
@@ -261,15 +269,26 @@ const turnOfOrder = (ctx: ReadCtx, thread: MessageDoc["thread"], order: number):
     .withIndex("by_thread", (q) => q.eq("thread", thread).eq("order", order))
     .collect();
 const turnOf = (ctx: ReadCtx, m: MessageDoc): MessageDoc[] => turnOfOrder(ctx, m.thread, m.order);
-/** A turn no step answered yet (only saved messages): what a later `sendMessage` without a prompt reads. */
-const unanswered = (turn: MessageDoc[]): boolean => turn.length > 0 && !turn.some((x) => x.role === "assistant" || x.role === "tool");
+/**
+ * A turn no generation step answered yet (only saved messages): what a later `sendMessage` without a prompt reads. A
+ * saved message is always step 0 of its own turn (`send` with a prompt opens a new `order`), whatever its role; a
+ * generation step (the response, its tool messages, its next steps) is always step 1 or more. So a saved message
+ * with `role: "assistant"` does not count as an answer.
+ */
+const unanswered = (turn: MessageDoc[]): boolean => turn.length > 0 && !turn.some((x) => x.stepOrder > 0);
 
 const FINISHED = new Set<MessageStatus>(["success", "failed", "aborted"]);
 /** Messages `sealTurn` takes per call (the action loops while the query says there are more). */
 const SEAL_BATCH = 50;
+/**
+ * Rows of `by_thread_seal` (not sealed yet) `turnToSeal` reads per call: a fixed bound, however long the thread or its
+ * sealed history, far below the read limit. Newest turn first: the turn that just ended is sealed in this call even
+ * behind a long history in clear, and what it skips (a turn still running, the unanswered last turn) is a few turns.
+ */
+const SEAL_SCAN = 1000;
 
 /** Content of the row still in clear (what a seal moves into `sealed`): text, non-file parts or the error. */
-const clearContent = (m: MessageDoc) => m.text !== "" || m.parts.some((p) => p.type !== "file") || (m.sealed === undefined && m.error !== undefined);
+const clearContent = (m: MessageDoc) => m.text !== "" || m.parts.some((p) => p.type !== "file") || m.error !== undefined;
 /** A finished message whose content is not sealed yet: never sealed, or with new content after its seal. */
 const needsSeal = (m: MessageDoc) => FINISHED.has(m.status) && (m.sealed === undefined || clearContent(m));
 /**
@@ -690,7 +709,7 @@ export const functions = {
         if (m.sealed !== undefined || turnOf(ctx, m).some((x) => x.sealed !== undefined)) return false;
         clearDeltas(ctx, m);
         // `sealed: undefined`: never set here (refused above), kept so no stale seal can survive a reset.
-        ctx.db.patch(m._id, { status: "pending", parts: [], text: "", error: undefined, sealed: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
+        ctx.db.patch(m._id, { status: "pending", parts: [], text: "", error: undefined, sealed: undefined, sealedAt: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
         return true;
       },
     }),
@@ -755,11 +774,12 @@ export const functions = {
         }
         const t = ctx.db.get(m.thread);
         if (t && unanswered(turnOfOrder(ctx, m.thread, t.lastOrder))) running.add(t.lastOrder);
+        // Only the rows not sealed yet, a bounded slice of them, newest turn first: a thread's sealed history is never
+        // read again, and one that ran for long before `zeroAccessHistory` is sealed over the next calls.
         const todo: MessageDoc[] = [];
-        for (const status of FINISHED) {
-          for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", status)).collect()) {
-            if (needsSeal(x) && !running.has(x.order)) todo.push(x);
-          }
+        const unsealed = ctx.db.query("messages").withIndex("by_thread_seal", (q) => q.eq("thread", m.thread).eq("sealedAt", undefined));
+        for (const x of unsealed.order("desc").take(SEAL_SCAN)) {
+          if (needsSeal(x) && !running.has(x.order)) todo.push(x);
         }
         const messages = todo.slice(0, SEAL_BATCH).map((x) => ({ _id: x._id, role: x.role, parts: x.parts, text: x.text, ...(x.error !== undefined ? { error: x.error } : {}), hash: contentHash(x) }));
         return { threadId: m.thread, ...(m.userId !== undefined ? { userId: m.userId } : {}), table: `${name.split("/").join("$")}$messages`, messages, more: todo.length > SEAL_BATCH };
@@ -782,7 +802,7 @@ export const functions = {
           const turn = turnOf(ctx, m);
           if (turn.some((x) => x.status === "pending" || x.status === "streaming")) continue;
           if (unanswered(turn) && ctx.db.get(m.thread)?.lastOrder === m.order) continue;
-          ctx.db.patch(m._id, { parts: m.parts.filter((p) => p.type === "file"), text: "", error: undefined, sealed: it.sealed });
+          ctx.db.patch(m._id, { parts: m.parts.filter((p) => p.type === "file"), text: "", error: undefined, sealed: it.sealed, sealedAt: ctx.now });
           n++;
         }
         return n;

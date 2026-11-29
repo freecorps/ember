@@ -149,9 +149,11 @@ client opens it and sends it again; a turn still in clear retries as usual and i
 **every** finished message of the thread still in clear, not only its own turn, but never a turn still running (its
 prompt is what its next step reads) nor the thread's last turn while nothing answered it yet (`saveMessage`, then
 `sendMessage` without a prompt: it is sealed once answered), and `assistant.abort` schedules one more run to seal an
-aborted turn. One call seals at most 1,000 messages (20 batches of 50): a thread with more in clear (one that ran for
-long before `zeroAccessHistory` was turned on) is sealed over the next runs, or by calling `assistant.sealTurn` again
-until it returns 0. Label these threads **zero-access, never E2EE** (`AgentMessage.zeroAccess`).
+aborted turn. A saved message is a turn of its own that only a generation step answers, whatever its `role` (a
+saved `assistant` message too). One call seals at most 1,000 messages (20 batches of 50), newest turn first, and reads
+only rows not sealed yet (index `by_thread_seal` over `sealedAt`, at most 1,000 per batch): a thread's sealed history is
+never read again, and a thread with more in clear (one that ran for long before `zeroAccessHistory` was turned on) is
+sealed over the next runs, or by calling `assistant.sealTurn` again until it returns 0. Label these threads **zero-access, never E2EE** (`AgentMessage.zeroAccess`).
 
 Limits:
 - the model provider and the Worker see the prompt and the answer in transit;
