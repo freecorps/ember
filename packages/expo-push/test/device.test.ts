@@ -6,6 +6,7 @@ import {
   defineEmberPushTask,
   ensurePushKey,
   extractEncryptedPush,
+  isFreshPush,
   loadPushKeys,
   presentEncryptedPush,
   registerEmberPushTask,
@@ -103,6 +104,24 @@ describe("Android decrypt task", () => {
     expect(r).toMatchObject({ shown: "fallback", reason: expect.stringMatching(/did not open/) });
     expect(scheduleNotificationAsync).toHaveBeenCalledWith({ identifier: "m-42", trigger: { channelId: "mail" }, content: { title: "New mail", body: "Open Mail", data: {} } });
     expect(await presentEncryptedPush({ data: { body: "{}" } }, { notifications: { scheduleNotificationAsync } })).toEqual({ shown: "nothing", reason: "not an Ember sealed push" });
+  });
+
+  // Review of PR 8 (S7): no sender authentication (HPKE base mode); `iat` lets a device refuse an old push replayed.
+  test("maxAgeSec: content sealed too long ago shows the fallback (replay); isFreshPush bounds iat both ways", async () => {
+    const secureStore = fakeSecureStore();
+    const key = await ensurePushKey({ secureStore, constants, platform: "android", random });
+    const env = await sealPushContent(key.publicKey, { title: "Velho", body: "replay" }, { now: Date.now() - 3600_000 });
+    const data = { ember: JSON.stringify(env), fallbackTitle: "New mail", fallbackBody: "Open Mail" };
+    const scheduleNotificationAsync = vi.fn(async () => "id-3");
+    expect(await presentEncryptedPush({ data }, { secureStore, constants, platform: "android", notifications: { scheduleNotificationAsync }, maxAgeSec: 600 })).toMatchObject({ shown: "fallback", reason: "stale push" });
+    expect(await presentEncryptedPush({ data }, { secureStore, constants, platform: "android", notifications: { scheduleNotificationAsync } })).toMatchObject({ shown: "content" });
+    const now = 1_800_000_000_000;
+    const s = now / 1000;
+    expect(isFreshPush({ iat: s - 10 }, { now })).toBe(true);
+    expect(isFreshPush({ iat: s - 301 }, { now })).toBe(false);
+    expect(isFreshPush({ iat: s + 61 }, { now })).toBe(false);
+    expect(isFreshPush({ iat: s - 3000 }, { now, maxAgeSec: 3600 })).toBe(true);
+    expect(isFreshPush({ iat: Number.NaN }, { now })).toBe(false);
   });
 
   test("defineEmberPushTask wires the task (no-op on iOS); registerEmberPushTask registers it", async () => {

@@ -3,7 +3,7 @@
 // a device without an envelope gets only the fallback text. A blind wake-up carries no content at all.
 import { afterEach, describe, expect, test } from "vitest";
 import { clearApnsTokenCache, clearFcmTokenCache, generateRecipient, openPushEnvelope, sendToDevices, toBase64url, type PushTransports } from "../src/index.ts";
-import { pushKeyId, sealForDevices, wakeUpMessage, wakeUpScope } from "../src/sender.ts";
+import { isWakeUpScope, pushKeyId, sealForDevices, wakeUpMessage, wakeUpScope } from "../src/sender.ts";
 import { fakeApns, fakeFcm, hexToken } from "./fakes.ts";
 import { apnsKey, serviceAccount } from "./keys.ts";
 
@@ -101,5 +101,18 @@ describe("blind wake-up", () => {
     expect(wakeUpScope(JSON.parse(f.data.body))).toBe("mailbox:support"); // FCM: `data.body` = JSON of the data
     expect(wakeUpScope({ ember: { wake: 1 } })).toBeNull();
     expect(wakeUpScope(null)).toBeNull();
+  });
+
+  // Review of PR 8 (N1): the scope goes in clear even under `required`; it is a bounded name, never content.
+  test("a wake-up scope is at most 256 characters of a plain charset; anything else is not a wake-up", async () => {
+    expect(isWakeUpScope("mailbox:support/inbox-1.a@b_c")).toBe(true);
+    for (const bad of ["", "x".repeat(257), "Proposta revisada para Ana", "a\nb", "olá", 7, null]) expect(isWakeUpScope(bad), String(bad)).toBe(false);
+    expect(() => wakeUpMessage({ scope: "Saldo: R$ 9.300" })).toThrow("scope");
+    expect(wakeUpScope({ ember: { wake: 1, scope: "Saldo R$ 9.300" } })).toBeNull();
+    // Hand-built "wake-up" with content in its scope: under `required` it is not one, so its data is dropped.
+    const w = await world();
+    const sneaky = { contentAvailable: true, data: { ember: { wake: 1, scope: "x".repeat(300) } } };
+    await sendToDevices([{ token: hexToken("ok", 5), provider: "apns" }], sneaky, { ...w.transports, encryption: "required" });
+    expect(JSON.stringify(w.apns.requests[0]!.body)).not.toContain("xxxx");
   });
 });

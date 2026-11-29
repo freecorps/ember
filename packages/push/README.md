@@ -181,6 +181,21 @@ holds the title, subtitle, body and data. It is ported from Freecorps Brigade's 
 - Only pushes with something to show are sealed. Background and VoIP pushes go as they are under `auto` and lose
   their `data` under `required`.
 
+> **Limits: confidentiality, not authenticity.**
+> - **Forgery.** The envelope is HPKE **base** mode: it does not authenticate the sender, and the server holds every
+>   device's public key. Whoever can call `sendToDevices` (the server, or anyone who compromises it, its APNs/FCM
+>   credentials or the device registry) can seal any title, body and data for any device, and the device shows it as
+>   genuine. Never act on the content of a push (approve, pay, sign in) without checking with the server over the
+>   app's authenticated channel; for content only a member may author, sign it on the sender's client and verify the
+>   signature on the device (a sigchain key of `@freecorps/ember-e2ee`).
+> - **Key swap.** The server picks which public key a push is sealed to: a compromised server can register its own key
+>   for a device (or serve it to a sender, `/sender`) and read what is sealed to it from then on. The device registry
+>   is the server's own claim, like the directory of `@freecorps/ember-e2ee` before its verifier checks it.
+> - **Replay.** `iat` (seconds) is inside the ciphertext: a device should refuse content much older than the push's
+>   TTL (`isFreshPush(opened, { maxAgeSec })` or `presentEncryptedPush(..., { maxAgeSec })` of
+>   `@freecorps/ember-expo-push`; the iOS Notification Service Extension does not check it).
+> - **Wake-ups** (`wakeUpMessage`): the scope goes in clear, 1 to 256 characters of `[A-Za-z0-9_:.@/-]`.
+
 Device side: [`@freecorps/ember-expo-push`](../expo-push/README.md).
 
 ### Sender → device and blind wake-up: `@freecorps/ember-push/sender`

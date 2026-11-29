@@ -17,6 +17,7 @@ import { DEFAULT_PUSH_FALLBACK, sharedPushLimiter, type PushLimiter } from "./de
 import { parsePushEnvelope, pushKeyId, sealPushContent, type PushEnvelope } from "./envelope.ts";
 import { sendExpoMessages, type ExpoPushOptions } from "./expo.ts";
 import { sendFcm, type FcmOptions } from "./fcm.ts";
+import { isWakeUpScope } from "./sender.ts";
 import { inferPushProvider, isPushProviderName, type PushProviderName } from "./devices.ts";
 import type { AddressedPushMessage, ApnsEnvironment, PushEncryption, PushFallback, PushMessage, PushPayload, PushTicket } from "./types.ts";
 
@@ -80,7 +81,8 @@ const isWakeUp = (m: PushMessage): boolean => {
   if (hasVisibleContent(m) || !m.data) return false;
   const keys = Object.keys(m.data);
   const e = m.data.ember as { wake?: unknown; scope?: unknown } | undefined;
-  return keys.length === 1 && keys[0] === "ember" && typeof e === "object" && e !== null && Object.keys(e).length === 2 && e.wake === 1 && typeof e.scope === "string";
+  // The scope goes in clear: bounded and of a plain charset, so a wake-up never carries content under `required`.
+  return keys.length === 1 && keys[0] === "ember" && typeof e === "object" && e !== null && Object.keys(e).length === 2 && e.wake === 1 && isWakeUpScope(e.scope);
 };
 
 /** The fallback-only version of a message: no title/subtitle/body/data beyond the fallback text. */

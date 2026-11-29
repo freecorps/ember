@@ -36,7 +36,14 @@ export async function sealForDevices(publicKeys: Iterable<string>, content: Encr
 }
 
 /** A push with no content: the app wakes and syncs `scope` itself (blind wake-up). */
+/**
+ * A wake-up scope: 1 to 256 characters of `[A-Za-z0-9_:.@/-]` (an app's sync scope name, never content: it goes in
+ * clear to APNs/FCM).
+ */
+export const isWakeUpScope = (s: unknown): s is string => typeof s === "string" && s.length >= 1 && s.length <= 256 && /^[A-Za-z0-9_:.@/-]+$/.test(s);
+
 export function wakeUpMessage(o: { scope: string; collapseId?: string; ttl?: number }): PushMessage {
+  if (!isWakeUpScope(o.scope)) throw new Error("wakeUpMessage: scope must be 1 to 256 characters of [A-Za-z0-9_:.@/-]");
   return {
     contentAvailable: true,
     priority: "normal",
@@ -51,5 +58,5 @@ export function wakeUpScope(data: unknown): string | null {
   const e = (data as { ember?: unknown } | null | undefined)?.ember;
   if (typeof e !== "object" || e === null) return null;
   const x = e as { wake?: unknown; scope?: unknown };
-  return x.wake === 1 && typeof x.scope === "string" && x.scope.length > 0 && x.scope.length <= 256 ? x.scope : null;
+  return x.wake === 1 && isWakeUpScope(x.scope) ? x.scope : null;
 }
