@@ -59,6 +59,11 @@ function ceiling(overrides: ScryptLimitOverrides | undefined): { maxMemory: numb
   return { maxMemory, maxP };
 }
 
+/** Checks caller-supplied limit overrides (`E2eeInvalidInput { what: "scryptParams", reason: "range" }` beyond the hard limits). */
+export function checkScryptLimits(overrides: ScryptLimitOverrides): void {
+  ceiling(overrides);
+}
+
 /** Throws `E2eeInvalidInput` (`scryptParams` / `salt`) unless `params` is within the floor and the ceiling. */
 export function validateScryptParams(params: ScryptParams, limits?: ScryptLimitOverrides): void {
   const L = SCRYPT_LIMITS;

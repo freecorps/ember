@@ -21,6 +21,23 @@
  * version), never who wrote the payload: anyone holding the DEK can write one that opens (`source: "dek"`). A grantee
  * must not show an item opened through a grant as "written by a member".
  *
+ * ## The org binds both ends (`verifiedOrg`, required)
+ * Every grant lives in an org's shard, so creating and verifying one takes that org's VERIFIED chain:
+ * - the target: a user target is an active member whose User Key (kem, bytes, `keyVersion`) is exactly the one the
+ *   org signed in `add_member_key` (constant time), or, with an explicit opt-in (`external`), another org's user
+ *   whose key is the one of their own verified user sigchain; an `org` target's key is the other org's signed Org
+ *   Key (`targetOrg`); a `scope` target is a scope and epoch of the chain. A server-supplied key never gets a DEK;
+ * - the grantor: a member or admin of the org, not removed, whose user sigchain (`grantor`) has the Master Identity
+ *   Key the org signed for them (`add_member_key` / `add_admin`; the current one or the generation's root). A user
+ *   sigchain the server forged on first contact signs nothing the org vouches for;
+ * - the suite: in a `pq-hybrid` org (enforced policy) a classic signature or an X25519 wrap is refused.
+ *
+ * ## What the server enforces, and what only a rekey does
+ * `revokedAt`, `maxAccesses` and `expiresAt` are policy: the server stops serving a revoked, exhausted or expired
+ * grant, and `expiresAt` is also checked against the CLIENT's clock (`now`), which its user controls. Whoever already
+ * fetched a grant (or the DEK) keeps it: the only revocation that holds against them is a `rekey` of the item (a new
+ * DEK, PR 7).
+ *
  * ## Links (`#k=`)
  * The link key (32 random bytes) is ONLY in the URL fragment (invariant §2.2.4): `buildLinkUrl` refuses a base that
  * already has a fragment and puts nothing secret in the path or query (the server learns the `gid` there, never the
@@ -33,18 +50,18 @@
  * them is an oracle for the others.
  */
 import { codecGuard, decodeLabeled, encodeLabeled, HASH_LENGTH, KEM_NAMES, SUITES, type KemKey, type KemName, type Kind } from "./codec.ts";
-import { aesGcmDecrypt, aesGcmEncrypt, GCM_IV_LENGTH } from "./crypto/aes.ts";
+import { aesGcmDecrypt, aesGcmEncrypt, GCM_IV_LENGTH, GCM_TAG_LENGTH } from "./crypto/aes.ts";
 import { concat, constantTimeEqual, copy, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
 import { sign, SIGNATURE_SIZES, signingPublicKey, verify, type SignatureSuite } from "./crypto/ed25519.ts";
 import { hkdfExpand, hkdfExtract, hmacSha256 } from "./crypto/hkdf.ts";
 import { hpkeOpen, hpkeSeal } from "./crypto/hpke.ts";
 import { randomBytes, type CryptoProvider } from "./crypto/provider.ts";
-import { decodeScryptParams, deriveScryptKey, encodeScryptParams, newScryptParams, type ScryptLimitOverrides } from "./crypto/scrypt.ts";
+import { checkScryptLimits, decodeScryptParams, deriveScryptKey, encodeScryptParams, newScryptParams, SCRYPT_HARD_LIMITS, type ScryptLimitOverrides } from "./crypto/scrypt.ts";
 import { DEK_LENGTH, openEnvelopeWithDek, parseEnvelope, type E2eeDocContext, type E2eeOpenedWithDek } from "./envelope-crypto.ts";
-import { assertBytes, decryptFailed, fail, grantInvalid, guardAsync, invalidInput } from "./errors.ts";
+import { assertBytes, authFailureAs, decryptFailed, fail, grantInvalid, invalidInput, isOwnErrorCode } from "./errors.ts";
 import { hpkeSuiteOf } from "./keys.ts";
 import { symUnwrap, symWrap } from "./sym-wrap.ts";
-import { activeSigningKey, signingKeyId, type LinkSigner, type OrgChainState, type UserChainState } from "./sigchain.ts";
+import { activeSigningKey, signingKeyId, type LinkSigner, type UserChainState, type VerifiedOrgChain } from "./sigchain.ts";
 
 export type GrantItem = { shard: string; table: string; docId: string };
 
@@ -185,8 +202,10 @@ export function parseGrant(grant: SignedGrant): GrantBody {
   if (g.maxAccesses !== undefined) out.maxAccesses = g.maxAccesses;
   if (!GID.test(out.gid) || (out.target.kind === "link" && out.target.linkId !== out.gid)) throw bad();
   if (out.target.kind === "link" && out.target.scrypt !== undefined) {
+    // The canonical format within the HARD limits (any link `createLinkGrant` may make): whether this client will pay
+    // for those parameters is its own `scryptLimits`, applied by `openLink` before deriving.
     try {
-      decodeScryptParams(out.target.scrypt);
+      decodeScryptParams(out.target.scrypt, SCRYPT_HARD_LIMITS);
     } catch {
       throw bad();
     }
@@ -207,11 +226,31 @@ export const newGrantId = (): string => base64url(randomBytes(16));
 
 // ------------------------------------------------------------------------------------------- creating
 
+/** The verified org a grant lives in: its state and the policy the client enforces (`verifyOrgSigchain`). */
+export type VerifiedOrgView = Pick<VerifiedOrgChain, "state" | "effectivePolicy">;
+
 /** Who the grant is for, with the key that wraps the DEK. Take keys from VERIFIED sigchains only. */
 export type GrantRecipient =
-  | { kind: "user"; userId: string; keyVersion: number; userKey: KemKey }
+  | {
+      kind: "user";
+      userId: string;
+      keyVersion: number;
+      userKey: KemKey;
+      /**
+       * Inter-org opt-in: the target is NOT a member of `verifiedOrg`; this is their own VERIFIED user sigchain, whose
+       * current User Key must be `userKey` (with `keyVersion = userKeyVersion`). Without it a non-member is refused.
+       */
+      external?: UserChainState;
+    }
   | { kind: "scope"; scope: string; epoch: number; scopeKey: Uint8Array }
-  | { kind: "org"; orgId: string; epoch: number; publicKey: KemKey };
+  | {
+      kind: "org";
+      orgId: string;
+      epoch: number;
+      publicKey: KemKey;
+      /** The target org's VERIFIED chain: `publicKey` must be its signed Org Key for `epoch`. */
+      targetOrg: VerifiedOrgView;
+    };
 
 export type CreateGrantInput = {
   gid?: string;
@@ -228,10 +267,10 @@ export type CreateGrantInput = {
   expiresAt?: number;
   maxAccesses?: number;
   /**
-   * The grantor's verified org: a target removed from it (`remove_member`) is refused (`E2eeGrantInvalid
-   * revoked`), as is a user target whose key is not its current one there.
+   * The VERIFIED org the grant lives in (`org`), required: the target's key is checked against it (see the module
+   * comment), the grantor must be a member or admin, and its enforced suite applies.
    */
-  orgState?: OrgChainState;
+  verifiedOrg: VerifiedOrgView;
   provider?: CryptoProvider;
 };
 
@@ -258,15 +297,57 @@ function checkCommon(o: { gid?: string; kc: Uint8Array; dek: Uint8Array; expires
   return gid;
 }
 
+const sameKem = (a: KemKey, b: KemKey): boolean => a.kem === b.kem && a.publicKey.length === b.publicKey.length && constantTimeEqual(a.publicKey, b.publicKey);
+
+/** The org a grant is created in: verified, the one named, and the grantor one of its members or admins. */
+function checkGrantorSide(o: { org: string; grantor: { userId: string; signer: LinkSigner }; verifiedOrg: VerifiedOrgView }): void {
+  const v = o.verifiedOrg;
+  if (typeof v !== "object" || v === null || typeof v.state !== "object" || v.state === null) throw invalidInput("grant", "type");
+  const s = v.state;
+  if (s.orgId !== o.org) throw invalidInput("grant", "mismatch");
+  const id = o.grantor.userId;
+  if (s.removed.has(id)) throw grantInvalid("revoked");
+  if (!s.members.has(id) && !s.admins.has(id)) throw grantInvalid("signer");
+  if (v.effectivePolicy.suite === "pq-hybrid" && o.grantor.signer.suite !== "pq-hybrid") throw grantInvalid("suite");
+}
+
+/** The target's key, checked against what a verified chain signed for it (see the module comment). */
+function checkTarget(to: GrantRecipient, v: VerifiedOrgView): void {
+  const s = v.state;
+  const pqOnly = v.effectivePolicy.suite === "pq-hybrid";
+  switch (to.kind) {
+    case "user": {
+      if (s.removed.has(to.userId)) throw grantInvalid("revoked");
+      if (pqOnly && to.userKey.kem !== "x-wing") throw grantInvalid("suite");
+      const m = s.members.get(to.userId);
+      if (m) {
+        if (m.keyVersion !== to.keyVersion || !sameKem(m.userKey, to.userKey)) throw grantInvalid("target");
+        return;
+      }
+      // Not a member: only with the explicit inter-org opt-in, against the target's own verified chain.
+      const ext = to.external;
+      if (!ext || ext.userId !== to.userId || ext.userKeyVersion !== to.keyVersion || !sameKem(ext.userKey, to.userKey)) throw grantInvalid("target");
+      return;
+    }
+    case "scope":
+      if (!s.scopes.get(to.scope)?.epochs.has(to.epoch)) throw grantInvalid("target");
+      return;
+    case "org": {
+      if (pqOnly && to.publicKey.kem !== "x-wing") throw grantInvalid("suite");
+      const t = to.targetOrg;
+      const signed = t?.state?.orgId === to.orgId ? t.state.scopes.get(t.state.orgScope)?.epochs.get(to.epoch) : undefined;
+      if (!signed || !sameKem(signed, to.publicKey)) throw grantInvalid("target");
+      return;
+    }
+  }
+}
+
 /** Wraps the item's DEK for a user, a scope or another org and signs the grant. */
 export async function createGrant(o: CreateGrantInput): Promise<CreatedGrant> {
   const gid = checkCommon(o);
   const to = o.to;
-  if (o.orgState && to.kind === "user") {
-    const m = o.orgState.members.get(to.userId);
-    if (o.orgState.removed.has(to.userId)) throw grantInvalid("revoked");
-    if (m && m.keyVersion !== to.keyVersion) throw grantInvalid("target");
-  }
+  checkGrantorSide(o);
+  checkTarget(to, o.verifiedOrg);
   const target: GrantTarget =
     to.kind === "user"
       ? { kind: "user", userId: to.userId, keyVersion: to.keyVersion, kem: to.userKey.kem }
@@ -287,7 +368,7 @@ export async function createGrant(o: CreateGrantInput): Promise<CreatedGrant> {
   return { gid, grant, targetKey: grantTargetKey(target) };
 }
 
-export type CreateLinkInput = Omit<CreateGrantInput, "to" | "orgState"> & {
+export type CreateLinkInput = Omit<CreateGrantInput, "to"> & {
   /** Optional password (scrypt, the floor of §3.1: parameters never below 64 MiB). */
   password?: string;
   scrypt?: { N?: number; r?: number; p?: number };
@@ -297,6 +378,7 @@ export type CreateLinkInput = Omit<CreateGrantInput, "to" | "orgState"> & {
 /** A link grant: the DEK wrapped under a fresh fragment key (and the password, if any). */
 export async function createLinkGrant(o: CreateLinkInput): Promise<CreatedGrant & { fragmentKey: Bytes }> {
   const gid = checkCommon(o);
+  checkGrantorSide(o);
   const fragmentKey = randomBytes(LINK_KEY_LENGTH);
   let scrypt: string | undefined;
   let salt: Bytes | undefined;
@@ -350,17 +432,32 @@ export type OpenGrantInput = {
   /** The caller's clock (ms), against `expiresAt`. */
   now: number;
   /**
-   * The verified org the grant lives in: a grantor or user target removed there (`remove_member`) is refused
-   * (`revoked`), as is a scope target whose epoch the chain does not know.
+   * The VERIFIED org the grant lives in, required: the grantor must be a member or admin of it (not removed) whose
+   * Master Identity Key is the one the org signed for them; a user target removed there is refused, a scope target
+   * must be one of its scopes, and its enforced suite applies (see the module comment).
    */
-  orgState?: OrgChainState;
+  verifiedOrg: VerifiedOrgView;
   provider?: CryptoProvider;
 };
 
 export type OpenedGrant = { gid: string; kc: Bytes; dek: Bytes; body: GrantBody };
 
-/** Checks a grant's signature against the grantor's sigchain (see the module comment). Returns its body. */
-export function verifyGrant(grant: SignedGrant, o: Pick<OpenGrantInput, "item" | "grantor" | "now" | "orgState">): GrantBody {
+/** Whether one of the grantor chain's key ids (current Master Identity Key, the generation's root) is one the org signed for them. */
+function grantorBoundToOrg(v: VerifiedOrgView, grantor: UserChainState, userId: string): boolean {
+  const signed: Uint8Array[] = [];
+  const m = v.state.members.get(userId);
+  const a = v.state.admins.get(userId);
+  if (m) signed.push(m.masterKeyId);
+  if (a) signed.push(a.keyId);
+  let ok = false;
+  for (const id of signed) for (const mine of [grantor.masterKeyId, grantor.rootKeyId]) ok = (id.length === mine.length && constantTimeEqual(id, mine)) || ok;
+  return ok;
+}
+
+/** Checks a grant's signature against the grantor's sigchain and both ends against the org (see the module comment). Returns its body. */
+export function verifyGrant(grant: SignedGrant, o: Pick<OpenGrantInput, "item" | "grantor" | "now" | "verifiedOrg">): GrantBody {
+  const v = o.verifiedOrg;
+  if (typeof v !== "object" || v === null || typeof v.state !== "object" || v.state === null) throw invalidInput("grant", "type");
   const g = parseGrant(grant);
   if (g.grantor.userId !== o.grantor.userId) throw grantInvalid("signer");
   const key = activeSigningKey(o.grantor, g.grantor.keyId);
@@ -370,12 +467,15 @@ export function verifyGrant(grant: SignedGrant, o: Pick<OpenGrantInput, "item" |
   }
   if (key.suite !== g.grantor.suite || !verify(key.suite, key.publicKey, GRANT_SIG_CONTEXT, grant.body, grant.sig)) throw grantInvalid("signature");
   if (g.item.shard !== o.item.shard || g.item.table !== o.item.table || g.item.docId !== o.item.docId) throw grantInvalid("item");
-  if (o.orgState) {
-    if (g.org !== o.orgState.orgId) throw grantInvalid("item");
-    if (o.orgState.removed.has(g.grantor.userId)) throw grantInvalid("revoked");
-    if (g.target.kind === "user" && o.orgState.removed.has(g.target.userId)) throw grantInvalid("revoked");
-    if (g.target.kind === "scope" && !o.orgState.scopes.get(g.target.scope)?.epochs.has(g.target.epoch)) throw grantInvalid("target");
-  }
+  const s = v.state;
+  if (g.org !== s.orgId) throw grantInvalid("item");
+  // The grantor: in the org, not removed, with the Master Identity Key the org signed for them.
+  if (s.removed.has(g.grantor.userId)) throw grantInvalid("revoked");
+  if (!s.members.has(g.grantor.userId) && !s.admins.has(g.grantor.userId)) throw grantInvalid("signer");
+  if (!grantorBoundToOrg(v, o.grantor, g.grantor.userId)) throw grantInvalid("signer");
+  if (v.effectivePolicy.suite === "pq-hybrid" && (g.grantor.suite !== "pq-hybrid" || ((g.target.kind === "user" || g.target.kind === "org") && g.target.kem !== "x-wing"))) throw grantInvalid("suite");
+  if (g.target.kind === "user" && s.removed.has(g.target.userId)) throw grantInvalid("revoked");
+  if (g.target.kind === "scope" && !s.scopes.get(g.target.scope)?.epochs.has(g.target.epoch)) throw grantInvalid("target");
   if (g.expiresAt !== undefined && o.now >= g.expiresAt) throw grantInvalid("expired");
   return g;
 }
@@ -397,8 +497,8 @@ export async function openGrant(o: OpenGrantInput): Promise<OpenedGrant> {
   else {
     const suite = hpkeSuiteOf(k.kem);
     const nEnc = suite.kem.nEnc;
-    if (g.wrap.length !== nEnc + DEK_LENGTH + 16) throw failed();
-    dek = await guardAsync(() => hpkeOpen(suite, k.secretKey, g.wrap.subarray(0, nEnc), g.wrap.subarray(nEnc), { info: HPKE_INFO, aad, ...(o.provider ? { provider: o.provider } : {}) }), failed);
+    if (g.wrap.length !== nEnc + DEK_LENGTH + GCM_TAG_LENGTH) throw failed();
+    dek = await authFailureAs(() => hpkeOpen(suite, k.secretKey, g.wrap.subarray(0, nEnc), g.wrap.subarray(nEnc), { info: HPKE_INFO, aad, ...(o.provider ? { provider: o.provider } : {}) }), failed);
   }
   return { gid: g.gid, kc: g.kc, dek, body: g };
 }
@@ -409,38 +509,57 @@ export type SharedItemSnapshot = { doc: E2eeDocContext; envelope: unknown; grant
 export type OpenSharedItemInput = Omit<OpenGrantInput, "grant" | "item"> & {
   /** Fetches envelope + grant in one query of the shard (`E2ee.itemWithGrants` on the server). */
   fetch: () => Promise<SharedItemSnapshot>;
-  /** Attempts while the grant's `kc` is not the envelope's (default 3). */
+  /** Attempts while the pair does not match (an integer from 1 to 3; default 3). */
   attempts?: number;
   /** Backoff before attempt n (default 50 ms · 2^(n-1)). */
   backoffMs?: (attempt: number) => number;
 };
 
+/** The most attempts `openSharedItem` makes (the documented retry cap, docs/design/e2ee.md §5.2). */
+const MAX_ATTEMPTS = 3;
+
 /**
- * Opens an item through a grant (docs/design/e2ee.md §5.2). When the grant's `kc` is not the envelope's, that alone
- * proves no tampering (a `rekey` may be in flight): the pair is fetched again, together, up to `attempts` times with
- * backoff; still diverging, the item is unavailable to this user (`E2eeKeyMissing`). The result is `source: "dek"`.
+ * Opens an item through a grant (docs/design/e2ee.md §5.2). When the grant's `kc` is not the envelope's, or the
+ * snapshot is malformed (a half-written pair while a `rekey` is in flight), that alone proves no tampering: the pair
+ * is fetched again, together, up to `attempts` times with backoff; still diverging, the item is unavailable to this
+ * user (`E2eeKeyMissing`; a pair still malformed after the last attempt throws its own format error). A signature,
+ * signer or org check that fails is never retried. The result is `source: "dek"`.
  */
 export async function openSharedItem<T extends Record<string, unknown> = Record<string, unknown>>(o: OpenSharedItemInput): Promise<E2eeOpenedWithDek<T> & { gid: string; grantor: string }> {
-  const attempts = o.attempts ?? 3;
+  const attempts = o.attempts ?? MAX_ATTEMPTS;
+  if (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > MAX_ATTEMPTS) throw invalidInput("attempts", "range");
   const backoff = o.backoffMs ?? ((n: number) => 50 * 2 ** (n - 1));
   let last: { scope: string; epoch: number; wkm: "scope-aes-gcm" | "hpke-x25519" | "hpke-x25519-mlkem768" } | undefined;
+  let malformed: unknown;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const snap = await o.fetch();
-    const envelope = parseEnvelope(snap.envelope);
-    last = { scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm };
-    const body = parseGrant(snap.grant);
-    if (constantTimeEqual(body.kc, envelope.kc)) {
-      const opened = await openGrant({ ...o, grant: snap.grant, item: { shard: snap.doc.shard, table: snap.doc.table, docId: snap.doc.docId } });
-      try {
-        const r = await openEnvelopeWithDek<T>(snap.doc, envelope, opened.dek, o.provider ? { provider: o.provider } : {});
-        return { ...r, gid: opened.gid, grantor: opened.body.grantor.userId };
-      } finally {
-        zeroize(opened.dek);
+    let envelope: ReturnType<typeof parseEnvelope> | undefined;
+    let body: GrantBody | undefined;
+    try {
+      envelope = parseEnvelope(snap.envelope);
+      body = parseGrant(snap.grant);
+      malformed = undefined;
+    } catch (e) {
+      // Only this package's format errors are a snapshot to fetch again; anything else is not ours to swallow.
+      if (!isOwnErrorCode(e, "E2eeInvalidEnvelope") && !isOwnErrorCode(e, "E2eeInvalidInput") && !isOwnErrorCode(e, "E2eeGrantInvalid") && !isOwnErrorCode(e, "E2eeUnsupported")) throw e;
+      malformed = e;
+    }
+    if (envelope && body) {
+      last = { scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm };
+      if (constantTimeEqual(body.kc, envelope.kc)) {
+        const opened = await openGrant({ ...o, grant: snap.grant, item: { shard: snap.doc.shard, table: snap.doc.table, docId: snap.doc.docId } });
+        try {
+          const r = await openEnvelopeWithDek<T>(snap.doc, envelope, opened.dek, o.provider ? { provider: o.provider } : {});
+          return { ...r, gid: opened.gid, grantor: opened.body.grantor.userId };
+        } finally {
+          zeroize(opened.dek);
+        }
       }
     }
     if (attempt < attempts) await new Promise((r) => setTimeout(r, backoff(attempt)));
   }
-  throw fail("E2eeKeyMissing", last!);
+  if (malformed !== undefined || last === undefined) throw malformed;
+  throw fail("E2eeKeyMissing", last);
 }
 
 export type OpenLinkInput = {
@@ -450,38 +569,53 @@ export type OpenLinkInput = {
   /** From the URL fragment (`parseLinkFragment(location.hash)`). */
   fragmentKey: Uint8Array;
   password?: string;
-  /** Optional: the grantor's verified user chain, to also authenticate who made the link. */
+  /**
+   * Optional: the grantor's verified user chain AND the verified org the link lives in, to also authenticate who
+   * made the link (the same grantor checks as `verifyGrant`). Both or neither.
+   */
   grantor?: UserChainState;
+  verifiedOrg?: VerifiedOrgView;
   now: number;
   scryptLimits?: ScryptLimitOverrides;
   provider?: CryptoProvider;
 };
 
 /**
- * Opens a link (`#k=`). Wrong password, wrong key, tampered wrap, tampered envelope, an envelope of another version:
- * all the same `E2eeDecryptFailed { stage: "payload" }` after the same steps (see the module comment). A caller bug
- * (a fragment key of the wrong size) is `E2eeInvalidInput`.
+ * Opens a link (`#k=`). Wrong password, wrong key, tampered wrap, tampered envelope, an envelope of another version,
+ * a grant or envelope the server malformed: all the same `E2eeDecryptFailed { stage: "payload" }` after the same steps
+ * (see the module comment). The CALLER's own mistakes are told apart, before any of that work, as `E2eeInvalidInput`:
+ * a fragment key of the wrong size, a non-string password, `scryptLimits` beyond the hard limits, `grantor` without
+ * `verifiedOrg`.
+ *
+ * Anyone holding the URL (fragment included) can run an offline password search against a password-protected link:
+ * the grant is public to them and each guess costs one scrypt at the link's parameters. The password only adds that
+ * cost; pick a long one, or share the link and the password through different channels.
  */
 export async function openLink<T extends Record<string, unknown> = Record<string, unknown>>(o: OpenLinkInput): Promise<E2eeOpenedWithDek<T> & { gid: string }> {
+  // Caller errors first (distinguishable: they are the caller's own, no server data involved).
   assertBytes(o.fragmentKey, LINK_KEY_LENGTH, "link");
+  if (o.password !== undefined && typeof o.password !== "string") throw invalidInput("passphrase", "type");
+  if (o.scryptLimits !== undefined) checkScryptLimits(o.scryptLimits);
+  if ((o.grantor === undefined) !== (o.verifiedOrg === undefined)) throw invalidInput("grant", "mismatch");
   const failure = () => fail("E2eeDecryptFailed", { stage: "payload" });
   let dek: Bytes | undefined;
   let wrapOk = false;
   let g: GrantBody | undefined;
   try {
-    g = o.grantor ? verifyGrant(o.grant, { item: o.doc, grantor: o.grantor, now: o.now }) : parseGrant(o.grant);
+    g = o.grantor && o.verifiedOrg ? verifyGrant(o.grant, { item: o.doc, grantor: o.grantor, now: o.now, verifiedOrg: o.verifiedOrg }) : parseGrant(o.grant);
     if (g.target.kind !== "link" || g.item.shard !== o.doc.shard || g.item.table !== o.doc.table || g.item.docId !== o.doc.docId) throw failure();
     if (g.expiresAt !== undefined && o.now >= g.expiresAt) throw failure();
     let passwordKey: Bytes | undefined;
     if (g.target.scrypt !== undefined) {
-      // A password-protected link opened without one still derives (with an empty password): same work.
+      // A password-protected link opened without one still derives (with an empty password): same work. Parameters
+      // above this client's limits (server data) fail like any other link failure.
       const params = decodeScryptParams(g.target.scrypt, o.scryptLimits);
       passwordKey = await deriveScryptKey(o.password ?? "", params, o.scryptLimits ? { limits: o.scryptLimits } : {});
     }
     const aad = wrapAad(LINK_LABEL, g);
     const { encKey, commitKey } = linkKeys(o.fragmentKey, passwordKey);
     try {
-      if (g.wrap.length === GCM_IV_LENGTH + COMMIT_LENGTH + DEK_LENGTH + 16) {
+      if (g.wrap.length === GCM_IV_LENGTH + COMMIT_LENGTH + DEK_LENGTH + GCM_TAG_LENGTH) {
         const commit = hmacSha256(commitKey, concat(LINK_COMMIT_LABEL, Uint8Array.of(0), aad));
         // Commitment first, in constant time: no plaintext under a key the wrap does not commit to.
         if (constantTimeEqual(commit, g.wrap.subarray(GCM_IV_LENGTH, GCM_IV_LENGTH + COMMIT_LENGTH))) {
@@ -503,10 +637,10 @@ export async function openLink<T extends Record<string, unknown> = Record<string
   // The payload step always runs: with the real DEK, or a random one when the wrap failed (it then fails the `kc`).
   const useDek = wrapOk && dek ? dek : randomBytes(DEK_LENGTH);
   try {
-    const opened = await openEnvelopeWithDek<T>(o.doc, o.envelope, useDek, o.provider ? { provider: o.provider } : {});
-    if (!wrapOk || !g) throw failure();
+    // `openEnvelopeWithDek` checks the envelope's `kc` against the DEK; the grant must name that same `kc`.
     const env = parseEnvelope(o.envelope);
-    if (!constantTimeEqual(env.kc, g.kc)) throw failure();
+    const opened = await openEnvelopeWithDek<T>(o.doc, env, useDek, o.provider ? { provider: o.provider } : {});
+    if (!wrapOk || !g || !constantTimeEqual(env.kc, g.kc)) throw failure();
     return { ...opened, gid: g.gid };
   } catch {
     throw failure();
@@ -549,9 +683,10 @@ export function fromBase64url(s: string): Bytes {
       out[j++] = (acc >> bits) & 0xff;
     }
   }
-  // Canonical: the leftover bits must be zero (one string per byte sequence).
-  if ((acc & ((1 << bits) - 1)) !== 0) throw invalidInput("url", "format");
-  return out.subarray(0, j) as Bytes;
+  // Canonical: the leftover bits must be zero (one string per byte sequence). For such a string `j` is exactly the
+  // allocated length (`floor(6·len / 8)`), so the whole buffer is returned.
+  if ((acc & ((1 << bits) - 1)) !== 0 || j !== out.length) throw invalidInput("url", "format");
+  return out;
 }
 
 /** The fragment that carries a link key: `#k=<base64url>`. */
