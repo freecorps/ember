@@ -3,5 +3,6 @@ declare namespace Cloudflare {
     SHARD: DurableObjectNamespace<import("@freecorps/ember-runtime").Shard>;
     AUTH: DurableObjectNamespace;
     WITNESS: DurableObjectNamespace;
+    EMBER_FILES: R2Bucket;
   }
 }
