@@ -47,6 +47,8 @@ type Ctx = Parameters<E2ee["appendOrgLink"]>[0];
 const m = (handler: (ctx: Ctx, a: Record<string, unknown>) => unknown, args: Record<string, ReturnType<typeof v.any>> = {}) => mutationGeneric({ args, handler: handler as never });
 const q = (handler: (ctx: Ctx, a: Record<string, unknown>) => unknown, args: Record<string, ReturnType<typeof v.any>> = {}) => queryGeneric({ args, handler: handler as never });
 const any = v.any();
+/** An optional argument, typed as the helpers' validator map takes it (the runtime check stays optional). */
+const optionalNumber = v.optional(v.number()) as unknown as ReturnType<typeof v.any>;
 
 export const functions = {
   chain: {
@@ -73,8 +75,8 @@ export const functions = {
     orgLinks: q((ctx) => ktE2ee.orgLinks(ctx)),
     appendUser: m((ctx, a) => ktE2ee.appendUserLink(ctx, a.link as never), { link: any }),
     userLinks: q((ctx, a) => ktE2ee.userLinks(ctx, a.userId as string), { userId: any }),
-    orgProof: q((ctx, a) => ktE2ee.ktOrgProof(ctx, a.fromSize !== undefined ? { fromSize: a.fromSize as number } : {}), { fromSize: any }),
-    userProof: q((ctx, a) => ktE2ee.ktUserProof(ctx, a.userId as string, a.fromSize !== undefined ? { fromSize: a.fromSize as number } : {}), { userId: any, fromSize: any }),
+    orgProof: q((ctx, a) => ktE2ee.ktOrgProof(ctx, a.fromSize !== undefined ? { fromSize: a.fromSize as number } : {}), { fromSize: optionalNumber }),
+    userProof: q((ctx, a) => ktE2ee.ktUserProof(ctx, a.userId as string, a.fromSize !== undefined ? { fromSize: a.fromSize as number } : {}), { userId: any, fromSize: optionalNumber }),
     submission: q((ctx, a) => ktE2ee.ktSubmission(ctx, a.logId as string, a.fromSize as number), { logId: any, fromSize: any }),
     sth: q((ctx, a) => ctx.runQuery(ktComponent.kt.sth, { logId: a.logId }), { logId: any }),
   },
