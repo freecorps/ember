@@ -411,6 +411,8 @@ export type KeyringExport = {
 
 const isName = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 512;
 const isCount = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+/** A chain generation: 1, 2, ... (what `scopeInfo` requires). */
+const isGen = (x: unknown): x is number => isCount(x) && x >= 1;
 const isSecret = (x: unknown, n?: number): boolean => x instanceof Uint8Array && x.length > 0 && x.length <= 8192 && (n === undefined || x.length === n);
 const SUITES: readonly unknown[] = ["classic", "pq-hybrid"];
 
@@ -421,7 +423,7 @@ function isKeyringExport(x: unknown): x is KeyringExport {
   if (!Array.isArray(e.scopes) || !Array.isArray(e.userKeys) || !Array.isArray(e.signers)) return false;
   const kem = (k: unknown) => (KEM_NAMES as readonly unknown[]).includes(k);
   return (
-    e.scopes.every((s: Partial<KeyringExport["scopes"][number]> | null) => !!s && isName(s.orgId) && isCount(s.chainGen) && isName(s.scope) && isCount(s.epoch) && kem(s.kem) && isSecret(s.secret, SCOPE_SECRET_LENGTH)) &&
+    e.scopes.every((s: Partial<KeyringExport["scopes"][number]> | null) => !!s && isName(s.orgId) && isGen(s.chainGen) && isName(s.scope) && isCount(s.epoch) && kem(s.kem) && isSecret(s.secret, SCOPE_SECRET_LENGTH)) &&
     e.userKeys.every((u: Partial<KeyringExport["userKeys"][number]> | null) => !!u && isCount(u.keyVersion) && kem(u.kem) && isSecret(u.secretKey)) &&
     e.signers.every((g: Partial<KeyringExport["signers"][number]> | null) => !!g && isName(g.name) && SUITES.includes(g.suite) && isSecret(g.secretKey))
   );
@@ -452,7 +454,10 @@ export class E2eeKeyring {
    * the KEM the chain SIGNED for that epoch (`state.scopes.get(scope).epochs.get(epoch).kem`).
    */
   addScope(ref: ScopeRef, secret: Uint8Array, kem: KemName): void {
-    const k = deriveScopeKeys(secret, kem, ref);
+    this.putScope(ref, deriveScopeKeys(secret, kem, ref), secret);
+  }
+
+  private putScope(ref: ScopeRef, k: ScopeKeys, secret: Uint8Array): void {
     const at = scopeIndex(ref);
     let m = this.scopes.get(at);
     if (!m) this.scopes.set(at, (m = new Map()));
@@ -596,7 +601,15 @@ export class E2eeKeyring {
    */
   static importSecrets(k: E2eeKeyring, x: KeyringExport, only?: { orgId: string; chainGen: number }): void {
     if (!isKeyringExport(x) || (only && x.scopes.some((s) => s.orgId !== only.orgId || s.chainGen !== only.chainGen))) throw invalidInput("tab", "format");
-    for (const s of x.scopes) k.addScope({ orgId: s.orgId, chainGen: s.chainGen, scope: s.scope, epoch: s.epoch }, s.secret, s.kem);
+    // Every scope's keys derived (each ref checked) BEFORE anything is installed: a bad one imports nothing.
+    const derived: ScopeKeys[] = [];
+    try {
+      for (const s of x.scopes) derived.push(deriveScopeKeys(s.secret, s.kem, s));
+    } catch {
+      for (const d of derived) zeroize(d.scopeKey, d.secretKey);
+      throw invalidInput("tab", "format");
+    }
+    x.scopes.forEach((s, i) => k.putScope({ orgId: s.orgId, chainGen: s.chainGen, scope: s.scope, epoch: s.epoch }, derived[i]!, s.secret));
     for (const u of x.userKeys) k.addUserKey(u.keyVersion, u.kem, u.secretKey);
     for (const s of x.signers) k.addSigner(s.name, s.suite, s.secretKey);
   }

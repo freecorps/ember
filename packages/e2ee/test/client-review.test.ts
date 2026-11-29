@@ -307,6 +307,17 @@ describe("PR 5 review: importSecrets checks another tab's export (S5, Mira)", ()
     expect(k.size).toBe(1);
   });
 
+  it("a valid scope followed by a bad one (generation 0, a ref the derivation refuses) imports nothing, replaces nothing (CodeRabbit)", () => {
+    const ref = { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 };
+    for (const second of [{ ...good().scopes[0]!, scope: "org:b", chainGen: 0 }, { ...good().scopes[0]!, scope: "\ud800" }]) {
+      const k = new E2eeKeyring();
+      k.addScope(ref, new Uint8Array(32).fill(9), "x25519");
+      expect(() => E2eeKeyring.importSecrets(k, { ...good(), scopes: [good().scopes[0]!, second] })).toThrow(expect.objectContaining({ code: "E2eeInvalidInput", data: expect.objectContaining({ what: "tab" }) }));
+      expect(k.size).toBe(1);
+      expect(k.scopeSecret(ref)).toEqual(new Uint8Array(32).fill(9));
+    }
+  });
+
   it("exportSecrets with `only` carries the scopes of that org and generation, no User Key nor signer", () => {
     const k = new E2eeKeyring();
     E2eeKeyring.importSecrets(k, { ...good(), scopes: [...good().scopes, { ...good().scopes[0]!, orgId: "other" }] });

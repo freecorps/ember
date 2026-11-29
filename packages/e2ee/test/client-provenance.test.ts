@@ -14,7 +14,7 @@ import { randomBytes } from "../src/crypto/index.ts";
 import { linkRef } from "../src/sigchain.ts";
 import { verifyOrgWithKt } from "../src/kt/verify.ts";
 import { ktUser, newWitness, relay, ScriptedLog, T0 } from "./kt-world.ts";
-import { api, client, manifest, server, SHARD, until, world, type Msg } from "./client-world.ts";
+import { api, client, manifest, server, SHARD, tick, until, world, type Msg } from "./client-world.ts";
 
 function collect<T>() {
   const seen: QuerySnapshot<T>[] = [];
@@ -180,5 +180,25 @@ describe("waitForKtCoverage / monitorOwnLink", () => {
     answer({ ktStatus: "verified", entry: entry(3) });
     expect(alerts).toHaveLength(1);
     for (const bad of [0, -1, Number.NaN, Infinity]) await rejectsWith(waitForKtCoverage({ chainGen: 1, seq: 1 }, hang, { timeoutMs: bad }), "E2eeInvalidInput");
+  });
+
+  it("a covering result that comes after the deadline is a timeout (CodeRabbit)", async () => {
+    let t = 0;
+    // verify() runs (synchronously) past the deadline, then hands a covering result.
+    const verify = () => ((t = 50), Promise.resolve({ ktStatus: "verified" as const, entry: entry(9) }));
+    const r = await waitForKtCoverage({ chainGen: 1, seq: 1 }, verify, { timeoutMs: 10, intervalMs: 1, now: () => t });
+    expect(r).toMatchObject({ covered: false, reason: "timeout" });
+    // In time: covered.
+    t = 0;
+    expect((await waitForKtCoverage({ chainGen: 1, seq: 1 }, async () => ({ ktStatus: "verified" as const, entry: entry(9) }), { timeoutMs: 10, now: () => t })).covered).toBe(true);
+  });
+
+  it("stop() during the wait between two verifications ends at once (the wait is abortable) (CodeRabbit)", async () => {
+    const m = monitorOwnLink({ chainGen: 1, seq: 9 }, async () => ({ ktStatus: "verified" as const, entry: entry(3) }), { timeoutMs: 600_000, intervalMs: 60_000, onAlert: () => {} });
+    await tick(10);
+    const at = Date.now();
+    m.stop();
+    expect(await m.done).toBe("stopped");
+    expect(Date.now() - at).toBeLessThan(1000);
   });
 });

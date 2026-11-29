@@ -30,8 +30,6 @@ export type KtCoverage<R extends Pick<KtResult, "ktStatus" | "entry"> = KtResult
   | { covered: true; result: R }
   | { covered: false; reason: "timeout" | "aborted"; last?: R; error?: unknown };
 
-const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
 /**
  * Re-runs `verify` until its result covers `link` (`ktCovers`: witnessed, same generation, at or before the head).
  * Each verification races the deadline and the signal: one that never settles still ends in `timeout` (or `aborted`)
@@ -40,7 +38,6 @@ const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 export async function waitForKtCoverage<R extends Pick<KtResult, "ktStatus" | "entry">>(link: Pick<ChainRef, "chainGen" | "seq">, verify: () => Promise<R>, o: KtCoverageOptions): Promise<KtCoverage<R>> {
   if (typeof o?.timeoutMs !== "number" || !Number.isFinite(o.timeoutMs) || o.timeoutMs <= 0) throw invalidInput("length", "range");
   const now = o.now ?? Date.now;
-  const sleep = o.sleep ?? defaultSleep;
   const deadline = now() + o.timeoutMs;
   let last: R | undefined;
   let error: unknown;
@@ -55,13 +52,30 @@ export async function waitForKtCoverage<R extends Pick<KtResult, "ktStatus" | "e
     if (r.kind === "ok") {
       last = r.value;
       error = undefined;
-      if (ktCovers(last, link)) return { covered: true, result: last };
+      // Covered, but only in time: a verify() that ran past the deadline before settling is a timeout.
+      if (ktCovers(last, link)) return deadline - now() < 0 ? end("timeout") : { covered: true, result: last };
     } else error = r.error;
     const rest = deadline - now();
     if (rest <= 0) return end("timeout");
     if (o.signal?.aborted) return end("aborted");
-    await sleep(Math.min(o.intervalMs ?? 2000, rest));
+    await pause(Math.min(o.intervalMs ?? 2000, rest), o.signal, o.sleep);
   }
+}
+
+/** The wait between two verifications, cut short by the signal (its timer and listener removed when it settles). */
+function pause(ms: number, signal: AbortSignal | undefined, sleep: ((ms: number) => Promise<void>) | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    if (signal?.aborted) return done();
+    signal?.addEventListener("abort", done, { once: true });
+    if (sleep) sleep(ms).then(done, done);
+    else timer = setTimeout(done, Math.min(ms, 2 ** 31 - 1));
+  });
 }
 
 /** One `verify()` against the time left and the signal (whichever comes first; listeners and timer removed after). */
