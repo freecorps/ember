@@ -1504,7 +1504,9 @@ export class E2ee {
       const old = change.oldDoc?._e2ee;
       // The SAME envelope, byte for byte (a metadata patch): sealed when its epoch was current, or refused then.
       if (old && sameEnvelope(old, env)) return;
-      if (typeof env.scope !== "string" || typeof env.epoch !== "number") return;
+      // Not an envelope the guard can check (no scope, no numeric epoch): refused, never let through unchecked (an
+      // `.e2ee()` table's validator refuses it first; a table guarded by name may not have one).
+      if (typeof env.scope !== "string" || typeof env.epoch !== "number") throw badRequest("envelope");
       // A user's own scope: no epochs in any org chain (and a `user:<id>` shard has no org to ask).
       if (env.scope.startsWith("user:")) return;
       const cur = ctx.runQuery(this.component.org.scopePublicKey, { orgId: this.orgId(ctx), scope: env.scope }) as { epoch: number } | null;

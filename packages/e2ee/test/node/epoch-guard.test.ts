@@ -211,6 +211,15 @@ describe("E2ee.epochTriggers: fix round 2 (CodeRabbit)", () => {
     expect(await ana.mutation(w.api.msgs.insert, { id: ok, folder: "inbox", _e2ee: await w.envelope(ok, 2) }, ORG)).toBe(ok);
   });
 
+  it("Mira: an `_e2ee` with no string scope or no numeric epoch is refused, not let through unchecked", () => {
+    const g = new E2ee((componentsOf(defineApp().use(e2eeComponent, { config: {} })) as unknown as { e2ee: E2eeComponentApi }).e2ee).epochGuard() as unknown as (ctx: unknown, change: unknown) => void;
+    for (const env of [{ scope: "org:acme" }, { scope: "org:acme", epoch: "1" }, { epoch: 1 }]) {
+      expect(() => g({}, { operation: "insert", newDoc: { _e2ee: env }, oldDoc: null })).toThrow(expect.objectContaining({ code: "E2eeBadRequest", data: { what: "envelope" } }));
+    }
+    // A document without `_e2ee` (in clear) is not the guard's.
+    expect(() => g({}, { operation: "insert", newDoc: { folder: "x" }, oldDoc: null })).not.toThrow();
+  });
+
   it("component.ts:1531: table names that are Object.prototype keys compose like any other (own keys only)", () => {
     const app = defineApp().use(e2eeComponent, { config: {} });
     const g = new E2ee((componentsOf(app) as unknown as { e2ee: E2eeComponentApi }).e2ee);
