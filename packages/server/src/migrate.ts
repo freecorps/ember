@@ -51,7 +51,8 @@ export type MigrationStep =
   | { op: "rebuildTable"; table: string; reason: string; sql: string[]; compact?: CompactFormat }
   | { op: "addColumn"; table: string; field: string; sql: string[] }
   | { op: "dropColumn"; table: string; field: string; sql: string[] }
-  | { op: "noop"; table: string; field?: string; reason: string }
+  /** `e2ee`: a `.e2ee()` refusal the deploy's flag relaxed (`PlanOptions.e2eeAllow`), kept visible in the plan. */
+  | { op: "noop"; table: string; field?: string; reason: string; e2ee?: E2eeRefusal }
   | { op: "createIndex"; table: string; index: string; kind: string; staged: boolean; sql: string[] }
   | { op: "dropIndex"; table: string; index: string; sql: string[] }
   | { op: "keepTable"; table: string; reason: string }
@@ -67,9 +68,57 @@ export type MigrationStep =
        * optional to required, a new required encrypted field), `scope` the scope changes, `wkm` an accepted mode is
        * dropped, `files` the table's last file field goes (encrypted documents' `_e2ee.files` would no longer be
        * counted), `blindIndex` a blind index changes its `{ field, normalize }` while documents hold its `_bi_*`.
+       * PR 7: `downgrade` "required" -> "optional" with encrypted documents (`E2eeDowngradeError`), `encrypt` the
+       * table becomes "required" (or gets `.e2ee()` "required") while documents are in clear, `remove` `.e2ee()` goes
+       * while documents are encrypted. `E2EE_RELAXED_BY` says which flag relaxes which; `encrypt` and `remove` none.
        */
-      e2ee?: "field" | "scope" | "wkm" | "files" | "blindIndex";
+      e2ee?: E2eeRefusal;
     };
+
+/** The `.e2ee()` refusals of the planner (docs/design/e2ee.md §7.1). */
+export type E2eeRefusal = "field" | "scope" | "wkm" | "files" | "blindIndex" | "downgrade" | "encrypt" | "remove";
+
+/**
+ * The deploy flags that relax `.e2ee()` refusals (docs/design/e2ee.md §7.1, PR 7): `migration` is
+ * `--allow-e2ee-migration` (the payload's contract, scope, files or a blind index change while documents are sealed:
+ * the old envelopes keep opening, then `ember e2ee migrate --direction reshape-fields | rekey` re-seals them),
+ * `downgrade` is `--allow-e2ee-downgrade` ("required" -> "optional" with encrypted documents, or a mode dropped from
+ * `wkms` while documents are sealed with it, which then no longer open: the operator accepts that explicitly).
+ */
+export type E2eeAllow = { migration?: boolean; downgrade?: boolean };
+
+/** Which flag relaxes each refusal. `encrypt` (documents in clear) and `remove` (sealed data would be lost) never are. */
+export const E2EE_RELAXED_BY: Readonly<Record<E2eeRefusal, keyof E2eeAllow | null>> = Object.freeze({
+  field: "migration",
+  scope: "migration",
+  files: "migration",
+  blindIndex: "migration",
+  wkm: "downgrade",
+  downgrade: "downgrade",
+  encrypt: null,
+  remove: null,
+});
+
+/** The Worker var the deploy sets with the flags: `<schema version>:<flag>[,<flag>]` (`migration`, `downgrade`). */
+export const E2EE_ALLOW_VAR = "EMBER_E2EE_ALLOW";
+
+/**
+ * Parses `EMBER_E2EE_ALLOW`. The allowance names the schema version it was given for: a later deploy of another
+ * schema never inherits it (the engine applies it only when the version matches). Anything malformed: none.
+ */
+export function parseE2eeAllow(text: unknown): (E2eeAllow & { version: string }) | undefined {
+  if (typeof text !== "string") return undefined;
+  const m = /^([0-9a-f]{8,128}):((?:migration|downgrade)(?:,(?:migration|downgrade))?)$/.exec(text.trim());
+  if (!m) return undefined;
+  const flags = m[2]!.split(",");
+  return { version: m[1]!, ...(flags.includes("migration") ? { migration: true } : {}), ...(flags.includes("downgrade") ? { downgrade: true } : {}) };
+}
+
+/** The `EMBER_E2EE_ALLOW` value for `version` and the flags (undefined: no flag). */
+export function formatE2eeAllow(version: string, allow: E2eeAllow): string | undefined {
+  const flags = [allow.migration ? "migration" : "", allow.downgrade ? "downgrade" : ""].filter(Boolean);
+  return flags.length ? `${version}:${flags.join(",")}` : undefined;
+}
 
 export type MigrationPlan = { fromVersion: string | null; toVersion: string; steps: MigrationStep[]; ok: boolean };
 
@@ -223,6 +272,11 @@ export type PlanOptions = {
    * is the source's own data in `global:main` (and where unknown: refused, never emptied) and a copy elsewhere.
    */
   shard?: string | null;
+  /**
+   * `.e2ee()` refusals to relax (the deploy's `--allow-e2ee-*` flags, `E2EE_RELAXED_BY`). Absent: none, the plan is
+   * the same as without `.e2ee()` guards relaxed. A relaxed refusal stays in the plan as a `noop` with its `e2ee`.
+   */
+  e2eeAllow?: E2eeAllow;
 };
 
 /** `_ember_meta` key: JSON array of the tables pinned to classic storage (an import put foreign ids in them). */
@@ -280,7 +334,7 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
       steps.push({ op: "refuse", table, reason: `${table} becomes .replicated() but this shard (${opts.shard}, not ${REPLICATED_SOURCE}) has documents of its own; move them to ${REPLICATED_SOURCE} or delete them (a data migration), then deploy again` });
       continue;
     }
-    steps.push(...planTable(driver, table, t, have, prev, kinds, compact, format, target));
+    steps.push(...planTable(driver, table, t, have, prev, kinds, compact, format, target, opts.e2eeAllow));
   }
   for (const [table] of cur.tables) {
     if (!(table in next.tables)) steps.push({ op: "keepTable", table, reason: "table removed from the schema; its data is kept" });
@@ -313,6 +367,7 @@ function planTable(
   format: CompactFormat,
   /** A `.replicated()` table in a shard that only holds a copy of it. */
   replicatedCopy = false,
+  e2eeAllow?: E2eeAllow,
 ): MigrationStep[] {
   const layout = tableLayout(table, t);
   const refuse: MigrationStep[] = [];
@@ -399,6 +454,11 @@ function planTable(
       const n = have.columns.has(column) ? count(`${q(column)} IS NOT NULL`) : 0;
       if (n) refuse.push({ op: "refuse", table, field: column, e2ee: "blindIndex", reason: `blind index ${name} changes ({ field, normalize }) but ${n} document(s) hold a ${column} computed the old way (recompute or clear them first: a data migration)` });
     }
+    // PR 7 (§7.1): "required" -> "optional" over encrypted documents loses no data, but it lets plaintext writes in
+    // next to them: a downgrade the operator has to ask for.
+    if (prev.e2ee.mode === "required" && t.e2ee.mode === "optional" && nSealed()) {
+      refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "downgrade", reason: `E2eeDowngradeError: .e2ee({ mode }) goes "required" -> "optional" but ${nSealed()} encrypted document(s) exist (plaintext writes would be accepted next to them; deploy with --allow-e2ee-downgrade to allow it)` });
+    }
   }
 
   // Fields in the new schema, as stored: `.e2ee()` tables (e2ee.ts) store `_e2ee`, `_bi_*`, and no encrypted field in
@@ -479,6 +539,20 @@ function planTable(
     else notes.push({ op: "noop", table, field, reason: `field ${field} removed` });
   }
 
+  // `.e2ee()` refusals of the generic field rules (`_e2ee` becoming required over documents in clear, or removed
+  // over encrypted ones) are named too, for the deploy guard; neither is relaxed by any flag.
+  for (const r of refuse) if (r.op === "refuse" && r.field === "_e2ee" && !r.e2ee && (t.e2ee || prev?.e2ee)) r.e2ee = t.e2ee ? "encrypt" : "remove";
+  if (e2eeAllow && refuse.length) {
+    const kept: MigrationStep[] = [];
+    for (const r of refuse) {
+      const flag = r.op === "refuse" && r.e2ee ? E2EE_RELAXED_BY[r.e2ee] : null;
+      if (r.op === "refuse" && r.e2ee && flag && e2eeAllow[flag]) {
+        notes.push({ op: "noop", table, ...(r.field !== undefined ? { field: r.field } : {}), e2ee: r.e2ee, reason: `allowed by --allow-e2ee-${flag}: ${r.reason}` });
+      } else kept.push(r);
+    }
+    refuse.length = 0;
+    refuse.push(...kept);
+  }
   if (refuse.length) return refuse;
   if (rebuild) {
     const dropOwned = [...have.objects.values()]

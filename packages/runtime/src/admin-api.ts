@@ -169,7 +169,7 @@ export interface AdminShardRpc {
   importHash(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportHashPage>>;
   importMeta(shard: string): Promise<ImportOutcome<ImportMeta>>;
   importExport(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportExportPage>>;
-  preflight(shard: string, schema: unknown): Promise<ShardPreflight>;
+  preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }): Promise<ShardPreflight>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
   fileStuckCollect(shard: string, ids: string[], o: { graceMs: number }): Promise<FileResult<StuckCollectResult>>;
@@ -639,7 +639,12 @@ async function handlePreflight(request: Request, deps: AdminDeps): Promise<Respo
   if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(body.shard)}`);
   const bad = manifestProblem(body.schema);
   if (bad) return deps.error(400, "bad_manifest", bad);
-  const value = await deps.stub(shard).preflight(shard, body.schema);
+  // `e2eeAllow`: the deploy's `--allow-e2ee-*` flags (docs/design/e2ee.md §7.1), planned as the deploy would set them.
+  const ea = body.e2eeAllow as Record<string, unknown> | undefined;
+  if (ea !== undefined && (typeof ea !== "object" || ea === null || Array.isArray(ea) || Object.keys(ea).some((k) => (k !== "migration" && k !== "downgrade") || typeof ea[k] !== "boolean")))
+    return deps.error(400, "bad_request", "e2eeAllow must be { migration?: boolean, downgrade?: boolean }");
+  const e2eeAllow = ea ? { ...(ea.migration === true ? { migration: true } : {}), ...(ea.downgrade === true ? { downgrade: true } : {}) } : undefined;
+  const value = await deps.stub(shard).preflight(shard, body.schema, ...(e2eeAllow ? [e2eeAllow] : []));
   const runtime = (deps.env as unknown as Record<string, unknown>).EMBER_RUNTIME_VERSION;
   return deps.json({ ok: true, value: { ...value, runtime: typeof runtime === "string" ? runtime : null, deployedVersion: deps.config.schema.manifest.version } });
 }
