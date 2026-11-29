@@ -1490,9 +1490,12 @@ export class E2ee {
    * `ct`, `wk`, `iv`, `kc`, `files`...): only an update that leaves the envelope exactly as it is (a patch of clear
    * metadata, `folder`, `readAt`, of a document sealed before the rotation) passes unchecked. A holder of the old
    * epoch's key who rewrites the payload under the same DEK and IV, and wraps it again, writes another envelope: checked,
-   * refused. A scope the chain does not publish (`user:<id>`: no epochs in the org chain) is NOT checked: such a
-   * table has no guard against a superseded key (its only holder is the user). A shard with no org (`orgId(ctx)`
-   * finds none) refuses (`E2eeForbidden { org }`).
+   * refused. A `user:<id>` scope (no epochs in the org chain) is NOT checked: such a table has no guard against a
+   * superseded key (its only holder is the user). Any other scope the org's chain does not publish (another org's
+   * `org:<id>`, a scope never created, an org with no chain yet) is refused (`E2eeBadRequest { what: "scope" }`): every
+   * scope a member can seal under has its epoch 1 in the chain before its first write (`org_init`, `create_scope`),
+   * so only an envelope that names no scope of this org lands there. A shard with no org (`orgId(ctx)` finds none)
+   * refuses (`E2eeForbidden { org }`).
    */
   epochGuard(): E2eeEpochTrigger {
     const check = ((ctx, change) => {
@@ -1505,7 +1508,8 @@ export class E2ee {
       // A user's own scope: no epochs in any org chain (and a `user:<id>` shard has no org to ask).
       if (env.scope.startsWith("user:")) return;
       const cur = ctx.runQuery(this.component.org.scopePublicKey, { orgId: this.orgId(ctx), scope: env.scope }) as { epoch: number } | null;
-      if (cur && env.epoch < cur.epoch) throw staleEpoch(env.scope, env.epoch, cur.epoch);
+      if (!cur) throw badRequest("scope");
+      if (env.epoch < cur.epoch) throw staleEpoch(env.scope, env.epoch, cur.epoch);
     }) as E2eeEpochTrigger;
     Object.defineProperty(check, EPOCH_GUARD, { value: true });
     return check;
@@ -1528,7 +1532,8 @@ export class E2ee {
   ): { [K in T | keyof X]: readonly E2eeEpochTrigger[] } {
     const names = Array.isArray(tables) ? [...(tables as readonly T[])] : e2eeTablesOf(tables as E2eeSchemaLike);
     const guard = this.epochGuard();
-    const out: Record<string, E2eeEpochTrigger[]> = {};
+    // Own keys only (a table named `constructor` or `toString` is not Object.prototype's).
+    const out = Object.create(null) as Record<string, E2eeEpochTrigger[]>;
     for (const [t, x] of Object.entries(existing ?? {})) {
       if (x === undefined) continue;
       out[t] = (Array.isArray(x) ? [...x] : [x]) as E2eeEpochTrigger[];

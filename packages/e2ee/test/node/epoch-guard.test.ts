@@ -191,3 +191,34 @@ describe("E2ee.epochTriggers: a user-scoped table", () => {
     }
   });
 });
+
+describe("E2ee.epochTriggers: fix round 2 (CodeRabbit)", () => {
+  it("component.ts:1499: an org-table envelope naming a scope this org's chain does not publish is refused, at any epoch; a first write is not", async () => {
+    const w = await setup();
+    const ana = w.as("ana");
+    append(w.org.chain, "org", "acme", { type: "remove_member", userId: "bob" }, [signer(w.ana.master)]);
+    await w.rotate(2);
+    for (const l of w.org.chain.slice(-2)) await ana.mutation(w.api.chain.appendOrg, { link: l }, ORG);
+    // The server's format check takes any `org:<key>`: another org's scope, or one never created, at the old epoch.
+    for (const scope of ["org:other", "org:acme2"]) {
+      const id = w.newId();
+      const env = await sealEnvelope({ doc: { shard: "org:acme", table: "messages", docId: id }, scope, epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: randomBytes(32) }, fields: { subject: "s", body: "b" } });
+      expect(await code(ana.mutation(w.api.msgs.insert, { id, folder: "inbox", _e2ee: env }, ORG))).toEqual({ code: "E2eeBadRequest", data: { what: "scope" } });
+    }
+    expect(await ana.query(w.api.msgs.count, {}, ORG)).toBe(0);
+    // This org's scope at its current epoch: the legitimate write.
+    const ok = w.newId();
+    expect(await ana.mutation(w.api.msgs.insert, { id: ok, folder: "inbox", _e2ee: await w.envelope(ok, 2) }, ORG)).toBe(ok);
+  });
+
+  it("component.ts:1531: table names that are Object.prototype keys compose like any other (own keys only)", () => {
+    const app = defineApp().use(e2eeComponent, { config: {} });
+    const g = new E2ee((componentsOf(app) as unknown as { e2ee: E2eeComponentApi }).e2ee);
+    const mine = () => {};
+    const t = g.epochTriggers(["constructor", "toString", "__proto__"], { toString: mine });
+    expect(t.constructor).toHaveLength(1);
+    expect(t.toString).toHaveLength(2);
+    expect(t.toString[1]).toBe(mine);
+    expect(Object.keys(t).sort()).toEqual(["__proto__", "constructor", "toString"]);
+  });
+});
