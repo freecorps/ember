@@ -401,16 +401,21 @@ function parseGeneration(chain: SigchainName, entity: string, links: readonly Si
       if (!atPin || atPin.seq !== pin.lastSeq || !constantTimeEqual(atPin.hash, pin.lastHash)) throw sigchainInvalid(chain, "fork", pin.lastSeq);
     } else check = { reset: true, firstContact: false };
   }
-  for (let i = 0; i < parsed.length; i++) {
-    const p = parsed[i]!;
-    const prev = parsed[i - 1];
-    const ok = p.chainGen === chainGen && p.seq === i + 1 && (prev ? p.prevHash !== null && constantTimeEqual(p.prevHash, prev.hash) : p.prevHash === null);
-    if (!ok) {
-      const afterPin = pin !== undefined && !check.reset && p.seq > pin.lastSeq;
-      throw sigchainInvalid(chain, afterPin ? "not-extending" : "linkage", Number.isSafeInteger(p.seq) ? p.seq : undefined);
-    }
-  }
   return { parsed, check };
+}
+
+/**
+ * Numbering and hash-chain of link `i` (checked link by link, in chain order, so the first problem found is the one
+ * reported): same generation, `seq = i + 1`, `prevHash` = the previous link's hash (none for the first).
+ */
+function assertLinked(chain: SigchainName, parsed: readonly ParsedLink[], i: number, pin: SigchainPin | undefined, check: GenerationCheck): void {
+  const p = parsed[i]!;
+  const prev = parsed[i - 1];
+  const ok = p.chainGen === parsed[0]!.chainGen && p.seq === i + 1 && (prev ? p.prevHash !== null && constantTimeEqual(p.prevHash, prev.hash) : p.prevHash === null);
+  if (!ok) {
+    const afterPin = pin !== undefined && !check.reset && p.seq > pin.lastSeq;
+    throw sigchainInvalid(chain, afterPin ? "not-extending" : "linkage", Number.isSafeInteger(p.seq) ? p.seq : undefined);
+  }
 }
 
 /** Verifies every signature of `link` against `keys` (signer i ↔ key i, same keyId and suite). */
@@ -496,7 +501,8 @@ export function verifyUserSigchain(links: readonly SignedLink[], options: Verify
   const { userId, pin } = options;
   const { parsed, check } = parseGeneration("user", userId, links, pin);
   let state: Omit<UserChainState, "devices"> & { devices: Map<string, UserDevice> } | undefined;
-  for (const link of parsed) {
+  for (const [i, link] of parsed.entries()) {
+    assertLinked("user", parsed, i, pin, check);
     const e = link.event as UserEvent;
     if (link.seq === 1) {
       if (e.type !== "init" && e.type !== "recovery_reset") throw sigchainInvalid("user", "event", 1);
@@ -671,7 +677,8 @@ export function verifyOrgSigchain(links: readonly SignedLink[], options: VerifyO
   const { orgId, pin } = options;
   const { parsed, check } = parseGeneration("org", orgId, links, pin);
   let state: MutableOrgState | undefined;
-  for (const link of parsed) {
+  for (const [i, link] of parsed.entries()) {
+    assertLinked("org", parsed, i, pin, check);
     const e = link.event as OrgEvent;
     const reject = (reason: E2eeSigchainReason) => sigchainInvalid("org", reason, link.seq);
     if (link.seq === 1) {
