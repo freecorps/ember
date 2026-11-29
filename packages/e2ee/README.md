@@ -590,7 +590,8 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   rejects its own call: call it again.
 - **Blind indexes** (`.e2ee({ blindIndexes })`): computed by the plugin on every seal under the epoch it seals with
   (a key per declared index and normalization, derived once per session and zeroized on lock), and checked on every
-  decode: a document whose present `_bi_*` does not match its own present field is dropped. That only proves a
+  unlocked decode: a document whose present `_bi_*` does not match its own present field is dropped (while locked, a
+  clear document of an `optional` table is kept unchecked: do not treat its index as verified). That only proves a
   document's index agrees with its own content, not that it answers your query: query with
   `blindIndexQuery(e2ee, { table, name, value, scope }, (values) => client.query(api.contacts.byEmail, { values }))`,
   which keeps only the documents of that table and scope whose field IS the value asked (`blindIndexMatches` checks
