@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   decryptFileStream,
   E2EE_FILE_CONTENT_TYPE,
+  fetchFileRange,
   FILE_HEADER_LENGTH,
   fileRange,
   fileRef,
@@ -147,6 +148,30 @@ describe("streaming", () => {
     await rejectsWith(() => sealFileStream(pieces(plain, 100), { chunkSize: CHUNK }), "E2eeInvalidInput", { what: "file", reason: "length" });
   });
 
+  it("cancelling the sealed stream while the source stalls cancels the source first (never hangs)", async () => {
+    let cancelled = false;
+    let given = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (given) return new Promise<void>(() => undefined);
+        given = true;
+        c.enqueue(bytes(10));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const s = sealFileStream(stalled, { size: 5 * CHUNK, chunkSize: CHUNK });
+    const r = s.stream.getReader();
+    await r.read(); // the header
+    const pending = r.read();
+    await new Promise((res) => setTimeout(res, 10)); // the pull is now parked in the source's read()
+    await r.cancel("stop");
+    expect(cancelled).toBe(true);
+    expect((await pending).done).toBe(true);
+    await rejectsWith(s.sha256, "E2eeInvalidInput", { what: "file" });
+  });
+
   it("decrypting errors on a truncated, extended or swapped stream, and on the SHA-256 at the end", async () => {
     const a = await sealed(4 * CHUNK, 3);
     const b = await sealed(4 * CHUNK, 4);
@@ -184,6 +209,56 @@ describe("range reads", () => {
   });
 });
 
+// Security review of PR 8 (S2): `fetchFileRange` never buffers more than the span, whatever the server sends.
+describe("fetchFileRange over a hostile server", () => {
+  /** A body of `total` bytes (the sealed object first, then filler) that counts what was pulled and if it was cancelled. */
+  const counted = (head: Uint8Array, total: number) => {
+    const st = { pulled: 0, cancelled: false };
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (st.pulled >= total) return c.close();
+        const n = Math.min(64 * 1024, total - st.pulled);
+        const chunk = new Uint8Array(n);
+        if (st.pulled < head.length) chunk.set(head.subarray(st.pulled, Math.min(head.length, st.pulled + n)));
+        st.pulled += n;
+        c.enqueue(chunk);
+      },
+      cancel() {
+        st.cancelled = true;
+      },
+    });
+    return { st, body };
+  };
+  const BIG = 256 * 1024 * 1024;
+
+  it("a 206 longer than the span is refused after reading at most one piece past it", async () => {
+    const a = await sealed(5 * CHUNK, 21);
+    const { st, body } = counted(a.sealed, BIG);
+    const f = (async () => new Response(body, { status: 206 })) as unknown as typeof fetch;
+    await rejectsWith(fetchFileRange("https://x/", a.ref, 0, 10, { fetch: f }), "E2eeInvalidInput", { what: "range" });
+    expect(st.pulled).toBeLessThanOrEqual(2 * 64 * 1024);
+    expect(st.cancelled).toBe(true);
+  });
+
+  it("a 200 that ignores Range is skipped to the span, read to its end and cancelled there", async () => {
+    const a = await sealed(40 * CHUNK, 22);
+    const { st, body } = counted(a.sealed, BIG);
+    const f = (async () => new Response(body, { status: 200 })) as unknown as typeof fetch;
+    expect(await fetchFileRange("https://x/", a.ref, 3 * CHUNK + 1, 3 * CHUNK + 50, { fetch: f })).toEqual(a.plain.slice(3 * CHUNK + 1, 3 * CHUNK + 50));
+    expect(st.pulled).toBeLessThanOrEqual(4 * 64 * 1024);
+    expect(st.cancelled).toBe(true);
+  });
+
+  it("a 206 whose Content-Range names another span is refused; one that names the span is read", async () => {
+    const a = await sealed(5 * CHUNK, 23);
+    const r = fileRange(a.ref, CHUNK, CHUNK + 5);
+    const with206 = (cr: string) => (async () => new Response(a.sealed.slice(r.from, r.to), { status: 206, headers: { "content-range": cr } })) as unknown as typeof fetch;
+    await rejectsWith(fetchFileRange("https://x/", a.ref, CHUNK, CHUNK + 5, { fetch: with206(`bytes ${r.from + 1}-${r.to}/${a.sealed.length}`) }), "E2eeInvalidInput", { what: "range" });
+    await rejectsWith(fetchFileRange("https://x/", a.ref, CHUNK, CHUNK + 5, { fetch: with206("bytes */99") }), "E2eeInvalidInput", { what: "range" });
+    expect(await fetchFileRange("https://x/", a.ref, CHUNK, CHUNK + 5, { fetch: with206(`bytes ${r.from}-${r.to - 1}/${a.sealed.length}`) })).toEqual(a.plain.slice(CHUNK, CHUNK + 5));
+  });
+});
+
 describe("thumbnails (made on the client)", () => {
   /** A canvas that "encodes" to `bytesPer(w, h)` bytes. */
   const platform = (bytesPer: (w: number, h: number, q: number) => number) => ({
@@ -209,7 +284,7 @@ describe("thumbnails (made on the client)", () => {
 });
 
 /** The storage protocol of the runtime, in memory (a ticket, `/api/storage/multipart` create/parts/complete/abort). */
-function fakeStorage(o: { partSize: number; failPart?: number } = { partSize: 4096 }) {
+function fakeStorage(o: { partSize: number; failPart?: number; rejectPart?: number; onPart?: (n: number) => void } = { partSize: 4096 }) {
   const objects = new Map<string, Uint8Array>();
   const uploads = new Map<string, Map<number, Uint8Array>>();
   const calls: string[] = [];
@@ -217,6 +292,8 @@ function fakeStorage(o: { partSize: number; failPart?: number } = { partSize: 40
   let peak = 0;
   let open = 0;
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    // As fetch does: an aborted signal rejects before anything is sent.
+    if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted");
     const url = new URL(String(input));
     if (url.pathname === "/api/storage/multipart") {
       const b = JSON.parse(String(init!.body)) as { op: string; uploadId?: string; partNumbers?: number[]; parts?: Array<{ partNumber: number; etag: string }>; storageId: string };
@@ -236,6 +313,9 @@ function fakeStorage(o: { partSize: number; failPart?: number } = { partSize: 40
     }
     if (url.pathname === "/part") {
       const n = Number(url.searchParams.get("n"));
+      o.onPart?.(n);
+      if (init?.signal?.aborted) throw init.signal.reason ?? new Error("aborted");
+      if (o.rejectPart === n) return new Response("bad", { status: 400 });
       open++;
       peak = Math.max(peak, open);
       await new Promise((r) => setTimeout(r, 1));
@@ -262,7 +342,8 @@ function fakeStorage(o: { partSize: number; failPart?: number } = { partSize: 40
       },
     },
   };
-  return { client, fetchImpl, objects, calls, peak: () => peak };
+  const setPartSize = (n: number) => void (o.partSize = n);
+  return { client, fetchImpl, objects, calls, peak: () => peak, setPartSize };
 }
 
 describe("uploadEncryptedFile", () => {
@@ -288,5 +369,54 @@ describe("uploadEncryptedFile", () => {
     const stored = f.objects.get("_storage_m")!;
     expect(stored.length).toBe(sealedFileSize(plain.length, CHUNK));
     expect(await openFileBytes(stored, ref)).toEqual(plain);
+  });
+
+  // Review of PR 8 (N5 and the CodeRabbit threads on the multipart upload).
+  it("a part size the server inflates (above 32 MiB when not needed, or over 10,000 parts) is refused and aborted", async () => {
+    const plain = bytes(40 * CHUNK + 3, 13);
+    for (const partSize of [64 * 1024 * 1024, 1]) {
+      const f = fakeStorage({ partSize });
+      await rejectsWith(uploadEncryptedFile(f.client, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, fetch: f.fetchImpl }), "E2eeInvalidInput", { what: "upload" });
+      expect(f.calls).toEqual(["create", "abort"]);
+    }
+  });
+
+  it("a concurrency that is not a finite number uses the default (parts in flight stay bounded)", async () => {
+    const f = fakeStorage({ partSize: 2048 });
+    const plain = bytes(40 * CHUNK + 3, 14);
+    const ref = await uploadEncryptedFile(f.client, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, concurrency: Number.NaN, partAttempts: Number.POSITIVE_INFINITY, fetch: f.fetchImpl });
+    expect(f.peak()).toBeLessThanOrEqual(3);
+    expect(await openFileBytes(f.objects.get("_storage_m")!, ref)).toEqual(plain);
+  });
+
+  it("a part that fails while the source stalls: the read is cancelled, the upload aborted, never completed", async () => {
+    const f = fakeStorage({ partSize: 2048, rejectPart: 1 });
+    const plain = bytes(40 * CHUNK + 3, 15);
+    let cancelled = false;
+    let given = false;
+    // Gives the first 5000 bytes, then never answers again (a stalled network source).
+    const stalled = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (given) return new Promise<void>(() => undefined);
+        given = true;
+        c.enqueue(plain.slice(0, 5000));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    await rejectsWith(uploadEncryptedFile(f.client, stalled, { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, fetch: f.fetchImpl }), "E2eeInvalidInput", { what: "upload" });
+    expect(cancelled).toBe(true);
+    expect(f.calls).toContain("abort");
+    expect(f.calls).not.toContain("complete");
+  });
+
+  it("the caller's abort: the original error is kept and the multipart abort still goes out (its own signal)", async () => {
+    const ac = new AbortController();
+    const f = fakeStorage({ partSize: 2048, onPart: (n) => n === 2 && ac.abort(new Error("user cancelled")) });
+    const plain = bytes(40 * CHUNK + 3, 16);
+    await expect(uploadEncryptedFile(f.client, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, concurrency: 1, fetch: f.fetchImpl, signal: ac.signal })).rejects.toThrow("user cancelled");
+    expect(f.calls.at(-1)).toBe("abort");
+    expect(f.calls).not.toContain("complete");
   });
 });

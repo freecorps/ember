@@ -42,13 +42,16 @@ async function join(owner: Account, orgId: string, user: Account, role = "member
 }
 
 async function settle() {
-  for (let i = 0; i < 200; i++) {
+  // A deadline, not a number of rounds: a loaded CI runner drains the journal slower.
+  let last: unknown;
+  for (const end = Date.now() + 30_000; Date.now() < end; ) {
     await runDurableObjectAlarm(authStub() as never);
     const s = await authStub().replicaStatus();
+    last = s;
     if (s.journal === 0 && s.targets.every((t) => t.pending === 0 && t.snapshot === 0 && t.dead === 0)) return;
     await new Promise((r) => setTimeout(r, 10));
   }
-  throw new Error("replication did not settle");
+  throw new Error(`replication did not settle: ${JSON.stringify(last)}`);
 }
 
 /** An app function over HTTP (tagged JSON: bytes survive), as `who`. */

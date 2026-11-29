@@ -5,13 +5,13 @@
  * `_e2ee.files`), reads it back whole and by range, shares it with one grant row (nothing re-uploaded), and deletes it:
  * the refcount falls and the shard's GC removes the object.
  */
-import { env, runDurableObjectAlarm, SELF } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { ClientFiles } from "@freecorps/ember-client/files";
 import { makeIdMicros } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { envelopeContext, openEnvelope, sealEnvelope, unwrapDek } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
-import { E2EE_FILE_CONTENT_TYPE, fetchFileRange, openFileBytes, uploadEncryptedFile, type E2eeFileRef, type EncryptedFilesClient } from "../../src/files.ts";
+import { E2EE_FILE_CONTENT_TYPE, fetchFileRange, openFileBytes, sealedFileSize, uploadEncryptedFile, type E2eeFileRef, type EncryptedFilesClient } from "../../src/files.ts";
 import { createGrant, openSharedItem, type SignedGrant } from "../../src/grants.ts";
 import { deriveScopeKeys } from "../../src/keys.ts";
 import { verifyUserSigchain, type SignedLink } from "../../src/sigchain.ts";
@@ -121,9 +121,10 @@ describe("encrypted files in R2", () => {
       fetch: selfFetch,
       onProgress: (p) => progress.push(p.loaded),
     });
-    // Two parts: 10 MiB, then the rest.
-    expect(progress.length).toBe(2);
-    expect(Math.min(...progress)).toBe(10 * MiB);
+    // What `onProgress` promises: non-decreasing, ending at the sealed size (not how often it is called).
+    expect(progress.length).toBeGreaterThan(0);
+    expect(progress.at(-1)).toBe(sealedFileSize(plain.length, MiB));
+    expect(progress.every((p, i) => i === 0 || p >= progress[i - 1]!)).toBe(true);
     const { id, keys } = await saveDoc(w, ref, "big");
     const back = await readBack(w, w.anaA, id, keys.scopeKey);
     const s = 12 * MiB - 5;
@@ -168,7 +169,9 @@ describe("encrypted files in R2", () => {
     expect((await sql(w.shard, `SELECT refcount FROM _files WHERE id = ?`, ref.id))[0]).toMatchObject({ refcount: 0 });
     // The grace (24 h) passes: the row's zero time moved back, as the clock would move it forward.
     await sql(w.shard, `UPDATE _files SET zero_since = 1 WHERE id = ?`, ref.id);
-    for (let i = 0; i < 20 && (await env.EMBER_FILES.head(key)) !== null; i++) {
+    // The shard's GC pass itself, awaited (what its alarm runs); the alarm only as a fallback, under a deadline.
+    await runInDurableObject(shardStub(w.shard) as never, async (shard: unknown) => void (await (shard as { filesGc(): Promise<number> }).filesGc()));
+    for (const end = Date.now() + 10_000; (await env.EMBER_FILES.head(key)) !== null && Date.now() < end; ) {
       await runDurableObjectAlarm(shardStub(w.shard));
       await new Promise((r) => setTimeout(r, 20));
     }

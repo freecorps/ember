@@ -36,7 +36,8 @@
  * ## Upload
  * `uploadEncryptedFile(client, source)`: up to 32 MiB (sealed) in memory through `client.files.upload`; above it, an
  * R2 multipart upload of the server's part size (10 MiB by default) with the sealed bytes produced chunk by chunk from
- * a `Blob` or a stream: at most `(concurrency + 1) × partSize` in memory, never the whole file. Each part is sealed
+ * a `Blob` or a stream: at most `(concurrency + 1) × partSize` in memory, never the whole file (a part size above
+ * 32 MiB is refused unless the file needs it to fit R2's 10,000 parts; more parts than that: refused). Each part is sealed
  * once and kept until it is sent, so a retried part resends the same bytes (re-encrypting under the counter nonce from
  * a source that changed would reuse a nonce).
  *
@@ -228,7 +229,7 @@ function sizeOf(source: Source, size: number | undefined): number {
   return size;
 }
 
-async function* plainChunks(source: Source, size: number, chunk: number): AsyncGenerator<Uint8Array> {
+async function* plainChunks(source: Source, size: number, chunk: number, upstream?: Upstream): AsyncGenerator<Uint8Array> {
   const n = chunkCount(size, chunk);
   const want = (i: number) => (i < n - 1 ? chunk : size - (n - 1) * chunk);
   if (source instanceof Uint8Array) {
@@ -241,7 +242,7 @@ async function* plainChunks(source: Source, size: number, chunk: number): AsyncG
   }
   // A stream: re-cut what it gives into exact chunks; it must give exactly `size` bytes.
   const iterable: AsyncIterable<Uint8Array> =
-    typeof (source as ReadableStream<Uint8Array>).getReader === "function" ? streamIterable(source as ReadableStream<Uint8Array>) : (source as AsyncIterable<Uint8Array>);
+    typeof (source as ReadableStream<Uint8Array>).getReader === "function" ? streamIterable(source as ReadableStream<Uint8Array>, upstream) : (source as AsyncIterable<Uint8Array>);
   let buf = new Uint8Array(want(0));
   let at = 0;
   let i = 0;
@@ -267,8 +268,15 @@ async function* plainChunks(source: Source, size: number, chunk: number): AsyncG
   yield buf;
 }
 
-async function* streamIterable(stream: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
+/**
+ * Set while a stream source is read: cancels its reader. A consumer that cancels must call it BEFORE it waits for the
+ * generators to return: a generator parked in `reader.read()` of a stalled source only returns once that read settles.
+ */
+type Upstream = { cancel?: (reason?: unknown) => Promise<void> };
+
+async function* streamIterable(stream: ReadableStream<Uint8Array>, upstream?: Upstream): AsyncGenerator<Uint8Array> {
   const reader = stream.getReader();
+  if (upstream) upstream.cancel = (reason) => reader.cancel(reason).catch(() => undefined);
   try {
     for (;;) {
       const r = await reader.read();
@@ -304,11 +312,11 @@ function newCipher(source: Source, o: SealFileOptions): { info: E2eeSealedFile; 
  * The sealed object as pieces (the header, then each chunk), each chunk sealed once, in order. `onPiece` sees every
  * piece (the running SHA-256).
  */
-async function* sealedPieces(source: Source, info: E2eeSealedFile, cipher: FileCipher): AsyncGenerator<Bytes> {
+async function* sealedPieces(source: Source, info: E2eeSealedFile, cipher: FileCipher, upstream?: Upstream): AsyncGenerator<Bytes> {
   try {
     yield cipher.header;
     let i = 0;
-    for await (const plain of plainChunks(source, info.size, info.chunk)) yield await cipher.seal(i++, plain);
+    for await (const plain of plainChunks(source, info.size, info.chunk, upstream)) yield await cipher.seal(i++, plain);
   } finally {
     cipher.close();
   }
@@ -341,7 +349,8 @@ export function sealFileStream(source: Source, o: SealFileOptions = {}): { strea
   let failed!: (e: unknown) => void;
   const digest = new Promise<string>((res, rej) => ((done = res), (failed = rej)));
   digest.catch(() => undefined);
-  const pieces = sealedPieces(source, info, cipher);
+  const upstream: Upstream = {};
+  const pieces = sealedPieces(source, info, cipher, upstream);
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
@@ -358,9 +367,11 @@ export function sealFileStream(source: Source, o: SealFileOptions = {}): { strea
         controller.error(e);
       }
     },
-    async cancel() {
-      await pieces.return(undefined);
+    async cancel(reason) {
       failed(invalidInput("file", "length"));
+      // The source first: a pull parked in its `read()` would hold `pieces.return` until the source gives more.
+      await upstream.cancel?.(reason);
+      await pieces.return(undefined);
     },
   });
   return { stream, sha256: digest, file: info };
@@ -531,8 +542,9 @@ export async function readFileRange(ref: E2eeFileRef, start: number, end: number
 
 /**
  * `readFileRange` over HTTP: one `Range: bytes=from-(to-1)` GET of `url` (a `ctx.storage.getUrl` URL: R2 presigned or
- * the Worker's `/api/storage/get`, both honour ranges). A server that ignores the range (200 with the whole object) is
- * sliced.
+ * the Worker's `/api/storage/get`, both honour ranges). The body is read as a stream and never past the span: a `206`
+ * must hold exactly `to - from` bytes (and a `Content-Range`, when present, must name that span); a `200` that ignored
+ * the range is skipped to `from`, read to `to` and cancelled there. Memory: the span, whatever the server sends.
  */
 export function fetchFileRange(url: string, ref: E2eeFileRef, start: number, end: number, o: { fetch?: typeof fetch; signal?: AbortSignal; provider?: CryptoProvider } = {}): Promise<Bytes> {
   const doFetch = o.fetch ?? globalThis.fetch.bind(globalThis);
@@ -542,12 +554,58 @@ export function fetchFileRange(url: string, ref: E2eeFileRef, start: number, end
     end,
     async (from, to) => {
       const res = await doFetch(url, { headers: { range: `bytes=${from}-${to - 1}` }, ...(o.signal ? { signal: o.signal } : {}) });
-      if (res.status !== 206 && res.status !== 200) throw invalidInput("range", "mismatch");
-      const body = new Uint8Array(await res.arrayBuffer());
-      return res.status === 206 ? body : body.subarray(from, to);
+      if (res.status !== 206 && res.status !== 200) {
+        await res.body?.cancel().catch(() => undefined);
+        throw invalidInput("range", "mismatch");
+      }
+      if (res.status === 206) {
+        const cr = res.headers.get("content-range");
+        const m = cr === null ? null : /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(cr.trim());
+        if (cr !== null && (!m || Number(m[1]) !== from || Number(m[2]) !== to - 1)) {
+          await res.body?.cancel().catch(() => undefined);
+          throw invalidInput("range", "mismatch");
+        }
+      }
+      return readSpan(res.body, res.status === 206 ? 0 : from, to - from, res.status === 206);
     },
     o.provider ? { provider: o.provider } : {},
   );
+}
+
+/**
+ * `want` bytes of `body` after skipping `skip`, read chunk by chunk (never more than that in memory). `exact`: bytes
+ * past the span are an error (a `206` longer than asked); otherwise the rest is cancelled unread. Short: what came (the
+ * caller checks the length).
+ */
+async function readSpan(body: ReadableStream<Uint8Array> | null, skip: number, want: number, exact: boolean): Promise<Uint8Array> {
+  const out = new Uint8Array(want);
+  if (!body) return out.subarray(0, 0);
+  const reader = body.getReader();
+  let at = 0;
+  let skipped = 0;
+  try {
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) return out.subarray(0, at);
+      let piece = r.value;
+      if (!(piece instanceof Uint8Array)) throw invalidInput("range", "mismatch");
+      if (skipped < skip) {
+        const drop = Math.min(skip - skipped, piece.length);
+        skipped += drop;
+        piece = piece.subarray(drop);
+      }
+      if (at + piece.length > want) {
+        if (exact) throw invalidInput("range", "mismatch");
+        out.set(piece.subarray(0, want - at), at);
+        return out;
+      }
+      out.set(piece, at);
+      at += piece.length;
+      if (at === want && !exact) return out;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
 }
 
 // ------------------------------------------------------------------------------------------------ thumbnails
@@ -626,16 +684,25 @@ export type UploadEncryptedFileOptions = SealFileOptions & {
   thumb?: E2eeThumbnail;
   /** Sealed bytes above which the upload is multipart (default 32 MiB). */
   multipartThreshold?: number;
-  /** Parts in flight (default 3). */
+  /** Parts in flight (default 3, 1 to 8; a value that is not a finite number: the default). */
   concurrency?: number;
-  /** Attempts per part on a 5xx, a 429 or a network error (default 3). */
+  /** Attempts per part on a 5xx, a 429 or a network error (default 3, 1 to 10). */
   partAttempts?: number;
   fetch?: typeof fetch;
   signal?: AbortSignal;
+  /** Sealed bytes sent so far, non-decreasing, ending at `total` (when, and how often, it is called is not part of the contract). */
   onProgress?: (p: { loaded: number; total: number }) => void;
 };
 
 const DEFAULT_PART_SIZE = 10 * 1024 * 1024;
+/** R2's (and S3's) part limit of a multipart upload. */
+const MAX_PARTS = 10_000;
+/** The largest part the client buffers (`(concurrency + 1) × partSize` in memory), unless the file needs larger to fit `MAX_PARTS`. */
+const MAX_PART_SIZE = 32 * 1024 * 1024;
+/** A multipart `abort` sent after a failure: its own signal (the caller's may be the reason it failed), bounded. */
+const ABORT_TIMEOUT_MS = 10_000;
+const abortSignal = (): AbortSignal | undefined => (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(ABORT_TIMEOUT_MS) : undefined);
+const finiteOr = (x: number | undefined, d: number) => (typeof x === "number" && Number.isFinite(x) ? x : d);
 
 /**
  * Seals and uploads a file, returning the reference to put in the document's encrypted fields (its `id` then lands in
@@ -681,8 +748,8 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
   };
   if (!ticket || typeof ticket.storageId !== "string" || typeof ticket.token !== "string" || typeof ticket.shard !== "string" || !ticket.multipart) throw invalidInput("upload", "format");
   const auth = { shard: ticket.shard, storageId: ticket.storageId, token: ticket.token };
-  const post = async (body: Record<string, unknown>): Promise<Record<string, unknown>> => {
-    const res = await doFetch(client.files.url("/api/storage/multipart"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...auth, ...body }), ...(o.signal ? { signal: o.signal } : {}) });
+  const post = async (body: Record<string, unknown>, signal: AbortSignal | undefined = o.signal): Promise<Record<string, unknown>> => {
+    const res = await doFetch(client.files.url("/api/storage/multipart"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...auth, ...body }), ...(signal ? { signal } : {}) });
     if (!res.ok) throw invalidInput("upload", "mismatch");
     return (await res.json()) as Record<string, unknown>;
   };
@@ -690,8 +757,15 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
   const created = await post({ op: "create", partNumbers: Array.from({ length: Math.min(100, guess) }, (_, i) => i + 1) });
   const uploadId = created.uploadId;
   const partSize = typeof created.partSize === "number" ? created.partSize : (ticket.multipart.partSize ?? DEFAULT_PART_SIZE);
-  if (typeof uploadId !== "string" || !Number.isSafeInteger(partSize) || partSize < 1) throw invalidInput("upload", "format");
-  const count = Math.max(1, Math.ceil(total / partSize));
+  if (typeof uploadId !== "string") throw invalidInput("upload", "format");
+  // A part size the server gives is bounded (memory: `(concurrency + 1) × partSize`), and the parts fit R2's limit.
+  const count = Number.isSafeInteger(partSize) && partSize >= 1 ? Math.max(1, Math.ceil(total / partSize)) : 0;
+  if (count < 1 || partSize > Math.max(MAX_PART_SIZE, Math.ceil(total / MAX_PARTS)) || count > MAX_PARTS) {
+    await post({ op: "abort", uploadId }, abortSignal()).catch(() => undefined);
+    zeroize(s.file.key);
+    await s.stream.cancel().catch(() => undefined);
+    throw invalidInput("upload", "range");
+  }
   const urls = new Map<number, string>();
   for (const p of Array.isArray(created.partUrls) ? (created.partUrls as Array<{ partNumber?: unknown; url?: unknown }>) : []) if (Number.isInteger(p?.partNumber) && typeof p?.url === "string") urls.set(p.partNumber as number, p.url);
   const urlFor = async (n: number): Promise<string> => {
@@ -704,7 +778,7 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
     if (!u) throw invalidInput("upload", "format");
     return client.files.url(u);
   };
-  const attempts = Math.max(1, Math.floor(o.partAttempts ?? 3));
+  const attempts = Math.max(1, Math.min(10, Math.floor(finiteOr(o.partAttempts, 3))));
   const etags: Array<{ partNumber: number; etag: string }> = [];
   let loaded = 0;
   let failed = false;
@@ -730,8 +804,17 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
       await new Promise((r) => setTimeout(r, Math.min(8000, 250 * 2 ** attempt)));
     }
   };
-  const concurrency = Math.max(1, Math.min(8, Math.floor(o.concurrency ?? 3)));
+  const concurrency = Math.max(1, Math.min(8, Math.floor(finiteOr(o.concurrency, 3))));
   const inFlight = new Set<Promise<void>>();
+  // Every part scheduled, awaited before `complete`: one that failed after it left `inFlight` still fails the upload.
+  const scheduled: Array<Promise<void>> = [];
+  // A failed part or the caller's abort stops the read loop at once, even while the source stalls in `read()`.
+  let stop!: (e: unknown) => void;
+  const stopped = new Promise<never>((_, reject) => (stop = reject));
+  stopped.catch(() => undefined);
+  const onAbort = () => stop(o.signal?.reason ?? invalidInput("upload", "mismatch"));
+  if (o.signal?.aborted) onAbort();
+  else o.signal?.addEventListener("abort", onAbort, { once: true });
   const reader = s.stream.getReader();
   try {
     // Parts are cut from the sealed stream in order; each is sealed once and kept until sent (a retry resends it).
@@ -739,7 +822,7 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
     let at = 0;
     let n = 1;
     for (;;) {
-      const r = await reader.read();
+      const r = await Promise.race([reader.read(), stopped]);
       if (r.done) break;
       let p = 0;
       while (p < r.value.length) {
@@ -749,14 +832,16 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
         at += take;
         p += take;
         if (at < part.length) continue;
-        while (inFlight.size >= concurrency) await Promise.race(inFlight);
+        while (inFlight.size >= concurrency) await Promise.race([...inFlight, stopped]);
         const job = put(n, part).catch((e) => {
           failed = true;
+          stop(e);
           throw e;
         });
         const tracked = job.finally(() => inFlight.delete(tracked));
         tracked.catch(() => undefined);
         inFlight.add(tracked);
+        scheduled.push(tracked);
         n++;
         const left = total - (n - 1) * partSize;
         part = new Uint8Array(Math.max(0, Math.min(partSize, left)));
@@ -764,8 +849,9 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
         if (failed) throw invalidInput("upload", "mismatch");
       }
     }
-    await Promise.all(inFlight);
-    if (n - 1 !== count) throw invalidInput("upload", "length");
+    await Promise.race([Promise.all(scheduled), stopped]);
+    if (failed) throw invalidInput("upload", "mismatch");
+    if (n - 1 !== count || etags.length !== count) throw invalidInput("upload", "length");
     const sha = await s.sha256;
     const done = (await post({ op: "complete", uploadId, parts: etags.sort((a, b) => a.partNumber - b.partNumber) })) as { file?: { sha256?: string | null } };
     if (done.file?.sha256 && done.file.sha256 !== sha) throw invalidInput("upload", "mismatch");
@@ -773,9 +859,11 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
   } catch (e) {
     failed = true;
     await reader.cancel().catch(() => undefined);
-    await Promise.allSettled(inFlight);
-    await post({ op: "abort", uploadId }).catch(() => undefined);
+    await Promise.allSettled(scheduled);
+    await post({ op: "abort", uploadId }, abortSignal()).catch(() => undefined);
     zeroize(s.file.key);
     throw e;
+  } finally {
+    o.signal?.removeEventListener("abort", onAbort);
   }
 }
