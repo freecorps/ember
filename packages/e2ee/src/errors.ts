@@ -44,6 +44,13 @@ export const E2EE_INPUT_LABELS = [
   "key",
   "hex",
   "expect",
+  "link",
+  "grant",
+  "keybox",
+  "event",
+  "url",
+  "pin",
+  "signer",
 ] as const;
 export type E2eeInputLabel = (typeof E2EE_INPUT_LABELS)[number];
 export const E2EE_INPUT_REASONS = ["length", "type", "format", "range", "mismatch", "reserved"] as const;
@@ -56,7 +63,7 @@ export type E2eeAadReason = (typeof E2EE_AAD_REASONS)[number];
 export const E2EE_ENVELOPE_REASONS = ["shape", "limit", "payload", "scope", "epoch", "wkm"] as const;
 export type E2eeEnvelopeReason = (typeof E2EE_ENVELOPE_REASONS)[number];
 /** Where authentication failed. */
-export const E2EE_STAGES = ["payload", "wk", "aead", "kem", "hpke"] as const;
+export const E2EE_STAGES = ["payload", "wk", "aead", "kem", "hpke", "keybox", "grant"] as const;
 export type E2eeStage = (typeof E2EE_STAGES)[number];
 export const E2EE_UNSUPPORTED_WHAT = ["version", "alg", "wkm", "suite", "kem", "kdf", "aead", "normalization"] as const;
 export type E2eeUnsupportedWhat = (typeof E2EE_UNSUPPORTED_WHAT)[number];
@@ -66,6 +73,30 @@ export type E2eeCryptoStage = (typeof E2EE_CRYPTO_STAGES)[number];
 export const E2EE_UNAVAILABLE_WHAT = ["random", "subtle"] as const;
 export type E2eeUnavailableWhat = (typeof E2EE_UNAVAILABLE_WHAT)[number];
 export const E2EE_SIGNATURE_SUITES = ["classic", "pq-hybrid"] as const;
+/** Which sigchain (docs/design/e2ee.md §5.3). */
+export const E2EE_SIGCHAINS = ["user", "org"] as const;
+export type E2eeSigchainName = (typeof E2EE_SIGCHAINS)[number];
+/**
+ * Why a sigchain was refused by the client's verifier (`sigchain.ts`). `rollback`: a head older than the pin;
+ * `fork`: another link at the pinned `(chainGen, seq)`; `not-extending`: a link after the pin whose `prevHash` is not
+ * the pinned hash; `linkage`: a broken hash-chain or numbering elsewhere; `signature`: a missing or invalid signature;
+ * `unauthorized`: signed by a key the chain does not authorize (not an admin, a revoked device...); `entity`: a link
+ * of another user / org; `root`: an `org_init` whose root key is not the expected one; `creator`: an `org_init`
+ * whose creator key is not the creator's Master Identity Key; `event`: an event its state does not allow;
+ * `suite`: a key or signature weaker than the signed policy's suite; `quorum`: a reset without its approvals;
+ * `empty`: no link where the pin says there were.
+ */
+export const E2EE_SIGCHAIN_REASONS = ["format", "linkage", "rollback", "fork", "not-extending", "signature", "unauthorized", "entity", "root", "creator", "event", "suite", "quorum", "empty"] as const;
+export type E2eeSigchainReason = (typeof E2EE_SIGCHAIN_REASONS)[number];
+export const E2EE_VERIFICATION_MODES = ["tofu-alert", "strict"] as const;
+/**
+ * Why a grant was refused (`grants.ts`). `signature`: not signed, or not by the key it names; `signer`: the key is
+ * not the grantor's Master Identity Key nor an active device; `revoked`: the grantor's device, the grantor or the
+ * target was revoked in a sigchain; `target`: not a grant for this key or recipient; `item`: a grant of another
+ * document; `expired`: past `expiresAt`.
+ */
+export const E2EE_GRANT_REASONS = ["format", "signature", "signer", "revoked", "target", "item", "expired"] as const;
+export type E2eeGrantReason = (typeof E2EE_GRANT_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */
 const MAX_META_LENGTH = 512;
@@ -121,6 +152,27 @@ export const e2eeErrors = defineErrors({
   E2eeSignatureInvalid: {
     data: v.object({ suite: label }),
     message: "e2ee: signature verification failed",
+  },
+  /**
+   * A sigchain the client cannot trust (docs/design/e2ee.md §5.3): see `E2EE_SIGCHAIN_REASONS`. `seq` is the link
+   * where it was found, when there is one.
+   */
+  E2eeSigchainInvalid: {
+    data: v.object({ chain: label, reason: label, seq: v.optional(v.number()) }),
+    message: "e2ee: sigchain verification failed",
+  },
+  /**
+   * The chain moved to a new generation (`recovery_reset`, `chainGen + 1`): never accepted silently. `mode` says what
+   * accepting it takes: `strict`, an out-of-band verification; `tofu-alert`, the user's explicit confirmation.
+   */
+  E2eeSigchainReset: {
+    data: v.object({ chain: label, chainGen: v.number(), mode: label }),
+    message: "e2ee: sigchain root was reset; confirmation required",
+  },
+  /** A grant the client refuses (`E2EE_GRANT_REASONS`). */
+  E2eeGrantInvalid: {
+    data: v.object({ reason: label }),
+    message: "e2ee: invalid grant",
   },
   /** The platform has no CSPRNG (`crypto.getRandomValues`): refuse rather than fall back to anything weaker. */
   E2eeCryptoUnavailable: {
@@ -187,6 +239,9 @@ const RULES: { readonly [K in E2eeErrorCode]: Readonly<Record<string, FieldRule>
   E2eeUnsupported: { what: E2EE_UNSUPPORTED_WHAT },
   E2eeKeyMissing: { scope: "meta-string", epoch: "meta-number", wkm: E2EE_WKMS },
   E2eeSignatureInvalid: { suite: E2EE_SIGNATURE_SUITES },
+  E2eeSigchainInvalid: { chain: E2EE_SIGCHAINS, reason: E2EE_SIGCHAIN_REASONS, seq: "meta-number" },
+  E2eeSigchainReset: { chain: E2EE_SIGCHAINS, chainGen: "meta-number", mode: E2EE_VERIFICATION_MODES },
+  E2eeGrantInvalid: { reason: E2EE_GRANT_REASONS },
   E2eeCryptoUnavailable: { what: E2EE_UNAVAILABLE_WHAT },
   E2eeCryptoFailed: { stage: E2EE_CRYPTO_STAGES },
 };
@@ -199,6 +254,9 @@ const REQUIRED: { readonly [K in E2eeErrorCode]: readonly string[] } = {
   E2eeUnsupported: ["what"],
   E2eeKeyMissing: ["scope", "epoch", "wkm"],
   E2eeSignatureInvalid: ["suite"],
+  E2eeSigchainInvalid: ["chain", "reason"],
+  E2eeSigchainReset: ["chain", "chainGen", "mode"],
+  E2eeGrantInvalid: ["reason"],
   E2eeCryptoUnavailable: ["what"],
   E2eeCryptoFailed: ["stage"],
 };
@@ -275,6 +333,9 @@ export const invalidEnvelope = (reason: E2eeEnvelopeReason): AppError => fail("E
 export const unsupported = (what: E2eeUnsupportedWhat): AppError => fail("E2eeUnsupported", { what });
 export const cryptoFailed = (stage: E2eeCryptoStage): AppError => fail("E2eeCryptoFailed", { stage });
 export const cryptoUnavailable = (what: E2eeUnavailableWhat): AppError => fail("E2eeCryptoUnavailable", { what });
+export const sigchainInvalid = (chain: E2eeSigchainName, reason: E2eeSigchainReason, seq?: number): AppError =>
+  fail("E2eeSigchainInvalid", seq === undefined ? { chain, reason } : { chain, reason, seq });
+export const grantInvalid = (reason: E2eeGrantReason): AppError => fail("E2eeGrantInvalid", { reason });
 
 export type DecryptFailedInfo = { stage: E2eeStage; scope?: string; epoch?: number; table?: string; wkm?: E2eeWkm };
 export const decryptFailed = (info: DecryptFailedInfo): AppError => {
