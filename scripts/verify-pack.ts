@@ -362,6 +362,35 @@ try {
        if ("cacheKey" in cl || "locked" in cl) throw new Error("internal helpers are exported");`,
     ]);
   });
+  await step("e2ee PR 6 on node: /search (FTS5 over node:sqlite, snippet, encrypted persistence), /search/worker, /offline, /blind-index", () => {
+    run(NODE, [
+      "--input-type=module",
+      "-e",
+      `const { DatabaseSync } = await import("node:sqlite");
+       const se = await import("@freecorps/ember-e2ee/search");
+       const sw = await import("@freecorps/ember-e2ee/search/worker");
+       const of = await import("@freecorps/ember-e2ee/offline");
+       const bi = await import("@freecorps/ember-e2ee/blind-index");
+       if (typeof sw.serveMemoryFts !== "function" || typeof of.e2eeOfflineStorage !== "function" || typeof bi.blindIndexValues !== "function") throw new Error("missing PR 6 exports");
+       const db = new DatabaseSync(":memory:");
+       const sql = { run: (q, p) => void db.prepare(q).run(...(p ?? [])), all: (q, p) => db.prepare(q).all(...(p ?? [])) };
+       const fts = new se.MemoryFts(sql);
+       fts.define({ name: "docs" });
+       const r = fts.apply("docs", fts.generation, [{ op: "put", id: "d1", version: 1, digest: "a", text: "a fatura de outubro", doc: { _id: "d1" }, encrypted: true }]);
+       const q = se.compileQuery("fatura");
+       if (r.applied !== 1 || fts.search("docs", q.match).length !== 1) throw new Error("local FTS5");
+       if (se.snippet("a fatura de outubro", q).parts.find((p) => p.match)?.text !== "fatura") throw new Error("snippet");
+       fts.purge();
+       if (fts.search("docs", q.match).length !== 0) throw new Error("purge");
+       const blobs = se.memoryBlobStore();
+       const key = new Uint8Array(32).fill(7);
+       const image = new Uint8Array(5000).fill(9);
+       await se.persistentEncryptedIndex({ blobs, key, name: "x", pageSize: 1024 }).save(image);
+       const back = await se.persistentEncryptedIndex({ blobs, key, name: "x", pageSize: 1024 }).load();
+       if (!back || back.length !== 5000 || back[4999] !== 9) throw new Error("encrypted persistence");
+       if ("fail" in se || "requiredByPrefix" in of || "indexUnder" in bi) throw new Error("internal helpers are exported");`,
+    ]);
+  });
   await step("auth/session-lookup on node: the origin's side of L14 imports alone and checks Ember's signature", () => {
     run(NODE, [
       "--input-type=module",

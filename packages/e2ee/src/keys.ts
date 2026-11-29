@@ -476,6 +476,11 @@ export class E2eeKeyring {
     return e ? copy(e.secret) : undefined;
   }
 
+  /** The epochs of `(orgId, chainGen, scope)` whose secret is held, newest first. */
+  scopeEpochs(at: Pick<ScopeRef, "orgId" | "chainGen" | "scope">): number[] {
+    return [...(this.scopes.get(scopeIndex(at))?.keys() ?? [])].sort((a, b) => b - a);
+  }
+
   /** A copy of the symmetric Scope Key of `ref`. */
   scopeKey(ref: ScopeRef): Bytes | undefined {
     const e = this.entry(ref);

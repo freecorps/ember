@@ -130,6 +130,26 @@
       "@freecorps/ember-source": "./src/react.ts",
       "types": "./dist/react.d.ts",
       "default": "./dist/react.js"
+    },
+    "./blind-index": {
+      "@freecorps/ember-source": "./src/blind-index.ts",
+      "types": "./dist/blind-index.d.ts",
+      "default": "./dist/blind-index.js"
+    },
+    "./offline": {
+      "@freecorps/ember-source": "./src/offline.ts",
+      "types": "./dist/offline.d.ts",
+      "default": "./dist/offline.js"
+    },
+    "./search": {
+      "@freecorps/ember-source": "./src/search/index.ts",
+      "types": "./dist/search/index.d.ts",
+      "default": "./dist/search/index.js"
+    },
+    "./search/worker": {
+      "@freecorps/ember-source": "./src/search/worker.ts",
+      "types": "./dist/search/worker.d.ts",
+      "default": "./dist/search/worker.js"
     }
   },
   "files": [
@@ -173,10 +193,12 @@
     "@cloudflare/workers-types": "^5.20261104.1",
     "@freecorps/ember-auth": "workspace:*",
     "@freecorps/ember-client": "workspace:*",
+    "@freecorps/ember-offline": "workspace:*",
     "@freecorps/ember-react": "workspace:*",
     "@freecorps/ember-react-query": "workspace:*",
     "@freecorps/ember-runtime": "workspace:*",
     "@freecorps/ember-testing": "workspace:*",
+    "@sqlite.org/sqlite-wasm": "3.54.1-build1",
     "@tanstack/react-query": "5",
     "@testing-library/react": "^16.3.3",
     "@types/react": "19",

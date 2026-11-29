@@ -69,6 +69,22 @@ export function tokenize(text: unknown): string[] {
 }
 const normalize = (s: string) => s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
 
+/**
+ * The terms of a search query, as `withSearchIndex` compiles it: the tokens (unique, at most 16) with `unicode61`, the
+ * trimmed text (3 characters or more) with `trigram`. Exported so a client-side FTS5 index (`@freecorps/ember-e2ee`'s
+ * local search) runs the same query as the server.
+ */
+export function searchTerms(text: string, tokenizer: SearchTokenizer = "unicode61"): string[] {
+  if (tokenizer === "trigram") return text.trim().length >= 3 ? [text.trim()] : [];
+  return [...new Set(tokenize(text))].slice(0, MAX_TERMS);
+}
+
+/** The FTS5 MATCH expression of `searchTerms`: every term quoted (no FTS5 syntax from users), OR, last term a prefix. */
+export function searchMatch(terms: readonly string[], tokenizer: SearchTokenizer = "unicode61"): string {
+  if (tokenizer === "trigram") return `"${terms[0]!.replace(/"/g, '""')}"`;
+  return terms.map((t, i) => `"${t}"${i === terms.length - 1 ? "*" : ""}`).join(" OR ");
+}
+
 type SearchData = {
   searchField: string;
   tokenizer: SearchTokenizer;
@@ -185,18 +201,10 @@ export const searchIndexKind = defineIndexKind<SearchIndexConfig, (q: Builder) =
     };
     build(b);
     if (text === undefined) throw new Error(`withSearchIndex(${env.spec.name}): call q.search(...)`);
-    const terms =
-      tokenizer === "trigram"
-        ? text.trim().length >= 3
-          ? [text.trim()]
-          : []
-        : [...new Set(tokenize(text))].slice(0, MAX_TERMS);
+    const terms = searchTerms(text, tokenizer);
     const data: SearchData = { searchField, tokenizer, terms, filters, resultIds: [] };
     if (!terms.length) return { docs: [], data };
-    const match =
-      tokenizer === "trigram"
-        ? `"${terms[0]!.replace(/"/g, '""')}"`
-        : terms.map((t, i) => `"${t}"${i === terms.length - 1 ? "*" : ""}`).join(" OR ");
+    const match = searchMatch(terms, tokenizer);
     const params: SqlValue[] = [match];
     const where: string[] = [];
     // A filter with no SQL form is checked only in JS below: the SQL rows are then no count of the results.

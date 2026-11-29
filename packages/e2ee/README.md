@@ -8,8 +8,9 @@ users and orgs with pinning and anti-downgrade, the key tree `User → Org → S
 stores all of it without ever seeing a key in clear. Pure JS (`@noble/*`) + WebCrypto: the same code runs in
 Cloudflare Workers, browsers, Node and React Native / Expo Go. The server side of the schema integration (`.e2ee()`)
 is in `@freecorps/ember-server`. Key custody, device pairing and backups (PR 4) are in `/custody`, `/pairing`,
-`/backup` and `/rn`; the `EmberClient` plugin, multi-tab unlock and React (PR 5) in `/client`, `/multitab` and `/react`
-(design: [`docs/design/e2ee.md`](../../docs/design/e2ee.md)).
+`/backup` and `/rn`; the `EmberClient` plugin, multi-tab unlock and React (PR 5) in `/client`, `/multitab` and `/react`;
+offline storage, complete search over mixed tables and blind indexes (PR 6) in `/offline`, `/search`, `/search/worker`
+and `/blind-index` (design: [`docs/design/e2ee.md`](../../docs/design/e2ee.md)).
 
 ```sh
 npm install @freecorps/ember-e2ee
@@ -30,7 +31,11 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/pairing` | Device pairing by QR + SAS over an ephemeral channel (`startPairing`, `joinPairing`, `pairingChannel()`). | ~49 KiB gzip |
 | `@freecorps/ember-e2ee/backup` | `.ember-backup`: streaming encrypted export with a signed manifest, verified restore. | ~53 KiB gzip |
 | `@freecorps/ember-e2ee/rn` | React Native / Expo: `secureStoreLocalSlot` (SecureStore), `forceNobleCrypto`, `cryptoSupport`. | ~43 KiB gzip |
-| `@freecorps/ember-e2ee/client` | The `EmberClient` plugin (`e2eeClient`): the app reads and writes plaintext, the wire and storage hold envelopes; `e2eeMeta`, `share`, provenance, `lock()`; the `legacy_import` set's proofs, `waitForKtCoverage`, `monitorOwnLink`. | ~57 KiB gzip |
+| `@freecorps/ember-e2ee/client` | The `EmberClient` plugin (`e2eeClient`): the app reads and writes plaintext, the wire and storage hold envelopes; `e2eeMeta`, `share`, provenance, `lock()`, blind indexes computed and checked, `reseal`; the `legacy_import` set's proofs, `waitForKtCoverage`, `monitorOwnLink`. | ~60 KiB gzip |
+| `@freecorps/ember-e2ee/offline` | `e2eeOfflineStorage` (zero plaintext at rest over `@freecorps/ember-offline`, the search feed, epoch revalidation of restored mutations), `e2eeRestoredMutations` (durable, same-identity resend after `E2eeStaleEpoch`), `sqlcipherOpen` (React Native). | ~11 KiB gzip |
+| `@freecorps/ember-e2ee/search` | The local FTS5 index (`memoryFtsWorker`, `inlineFts`), the Search Indexer (`searchIndexer`, `queryPages`, `searchStatus`), the hybrid search (`hybridSearch`: dedup, RRF, `snippet` / `highlight`), the opt-in encrypted persistence. | ~26 KiB gzip |
+| `@freecorps/ember-e2ee/search/worker` | `serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule))`: the Worker half (sqlite-wasm `:memory:`; `@sqlite.org/sqlite-wasm` is the app's). | ~20 KiB gzip |
+| `@freecorps/ember-e2ee/blind-index` | `blindIndexQuery` (an equality query whose results are checked against the value asked), `blindIndexMatches`, `blindIndexValues` (one value per epoch held), `blindIndexHooks`. | ~13 KiB gzip |
 | `@freecorps/ember-e2ee/multitab` | `e2eeMultiTab`: one unlock for every tab of an origin, in RAM (`BroadcastChannel`), and `lock()` in all of them. | ~37 KiB gzip |
 | `@freecorps/ember-e2ee/react` | `E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, `useE2eeMeta`; TanStack cache purge for `@freecorps/ember-react-query`. | |
 | `@freecorps/ember-e2ee/kt` | Key Transparency for clients: `verifyUserWithKt` / `verifyOrgWithKt` (map proof under a witnessed STH), `httpWitness`, gossip, the formats. | ~45 KiB gzip |
@@ -509,6 +514,94 @@ e2ee.lock(); // keys zeroized, decrypted cache purged, every shown value becomes
   `@freecorps/ember-react-query`, each lock removes Ember queries from TanStack's cache (it holds decrypted values:
   do not persist them).
 
+## Offline, search and blind indexes (PR 6)
+
+```ts
+import { e2eeOfflineStorage, e2eeRestoredMutations } from "@freecorps/ember-e2ee/offline";
+import { hybridSearch, memoryFtsWorker, queryPages, searchIndexer } from "@freecorps/ember-e2ee/search";
+import { indexedDbStorage } from "@freecorps/ember-offline/indexeddb";
+
+const fts = memoryFtsWorker(new Worker(new URL("./search.worker.ts", import.meta.url), { type: "module" }));
+const indexer = searchIndexer({ e2ee, fts, table: "messages", searchField: "body", filterFields: ["mailboxId"] });
+const storage = e2eeOfflineStorage(indexedDbStorage({ schema, queries }), { e2ee, search: [{ indexer, fn: "messages:list" }], onRefused });
+const client = new EmberClient({ url, storage, plugins: [e2ee.plugin], onRestoredMutationResult: e2eeRestoredMutations({ e2ee, client: () => client, storage, verifyOrg, onRefused }) });
+
+await indexer.backfill(queryPages(client, api.messages.page, { mailboxId }));   // the whole history, newest first
+indexer.subscribe((s) => render(s));                                             // { state, indexedCount, totalCount, oldestIndexedAt, partial }
+const search = hybridSearch({ indexer, server: (q) => client.query(api.messages.search, { text: q.text, ...q.filters, limit: q.limit }) });
+const { hits } = await search.search("fatura outubro", { filters: { mailboxId } }); // hits[i].snippet / .highlight: { text, match }[]
+```
+
+```ts
+// search.worker.ts (module Worker): the local index on sqlite-wasm :memory: (FTS5)
+import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
+import { serveMemoryFts, sqliteWasmFts } from "@freecorps/ember-e2ee/search/worker";
+serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
+```
+
+- **Zero plaintext at rest on the Web, by default.** The offline store (IndexedDB, OPFS) receives only wire values and
+  sealed mutation args; `e2eeOfflineStorage` refuses anything else (a document the plugin decrypted, an encrypted
+  field in clear of a "required" table: `E2eeInvalidInput { offline }`), and on the way back drops a queued mutation
+  or a local value with plaintext (written before the wrapper). It cannot recognise plaintext the app copied under
+  another field name or into an object without `_id`. The local index lives in the Worker's RAM; every `lock()`
+  (sign-out, `authExpired`, another tab's lock) drops every table with `secure_delete` and, in the Worker (or
+  `inlineFts(sql, { reopen })`), zero-fills the whole sqlite-wasm heap and starts a fresh module, so no freed block
+  keeps a decrypted byte. In this thread with a fixed connection, or on React Native's native SQLite, only the
+  database's pages are guaranteed clean, not the engine's freed heap. For >100k documents,
+  `persistentEncryptedIndex({ blobs: opfsBlobStore(dir), key: deriveSearchIndexKey(secret, { userId, orgId, chainGen }) })`
+  in the Worker checkpoints the index to OPFS as AES-256-GCM pages, each write to a new blob, one writer at a time
+  under `navigator.locks` (`fts.openPersistence(key)` after unlock, `fts.checkpoint()` now and then; a reload restores
+  it; a checkpoint built with another tokenizer than the index's is refused: backfill). Without `navigator.locks` saves
+  are last-writer-wins and never remove a blob another writer may name. A cleanup that fails after the manifest is
+  published resolves `{ cleanup: "failed" }` (the next save retries). Not detected: the whole disk rolled back to an
+  older checkpoint. The index then comes back older, and documents deleted since come back in local search until a
+  delete reaches it (a complete feed removes only ids of a snapshot it applied in this session; `destroy()` and
+  backfill where that matters).
+- **Complete search over mixed tables.** The server's `.searchIndex()` covers the documents in clear (its FTS5 skips
+  `_e2ee` rows), the local index every encrypted document (the backfill) and the documents in clear the client holds;
+  the merge dedups by `_id`, fuses with RRF, re-checks every server hit against the query (a server cannot inject
+  results) and computes `snippet` / `highlight` with one function for both sides. Same tokenizer and terms as the
+  server (`searchTerms` / `searchMatch` of `@freecorps/ember-server`); the JS re-check tokenizes as FTS5 does
+  (checked against sqlite-wasm; characters newer than SQLite's Unicode tables may differ). Every hit carries
+  `encrypted` and `meta` (`mode`, `wkm`, `provenance`, `verified`): show zero-access and legacy-import documents as
+  such. The server failing leaves the local hits (`serverError`); a lock while waiting returns none.
+- **Atomic with `lock()`, ordered by shard version.** A batch's `unlockGeneration` check and its FTS5 write are one
+  synchronous section; a purge reached from inside a batch rolls it back. Per document, a watermark `(shardVersion,
+  digest, deleted)`: a stale write is skipped, the same version re-indexes only with another digest, and a delete
+  keeps a tombstone (a late backfill page never brings it back).
+- **Mutations sealed before an epoch rotation.** The server refuses them with the epoch guard:
+  `export default defineTriggers(e2ee.epochTriggers(schema, { messages: onMessage, ...e2eeAuthTriggers(c.e2ee) }))`
+  (every `.e2ee()` table, the guard first, your triggers kept) → `E2eeStaleEpoch { scope, epoch, current }`. Any
+  write whose `_e2ee` is not byte-identical to the stored one is checked; one naming a scope the org's chain does not
+  publish (not `user:<id>`) is refused (`E2eeBadRequest { what: "scope" }`). **Without the guard, writes sealed under a
+  superseded epoch are accepted**: never spread `epochTriggers` next to other triggers (one key replaces the other);
+  `ember codegen` warns about an `.e2ee()` table without it. A mutation restored after a restart is revalidated when
+  the client is unlocked by then (sealed again under the current epoch with the same `mid`), or, refused by the
+  server, parked durably and sealed again once the SAME user unlocks (`e2eeRestoredMutations({ storage, verifyOrg })`:
+  another user's unlock drops it, `E2eePolicyRefused { identity }`; a server epoch newer than the client's verifies
+  the org first; refused as stale again, it is resent, up to 3 times per logical mutation). At most once across a
+  crash: the parked copy is marked in flight before each send and kept until the server answers, the resend's record
+  links it, and a restart that finds both drops the copy (one marked without its resend may have run:
+  `E2eePolicyRefused { replay }`: an UNKNOWN outcome, the resend may have run; reconcile before calling again, never
+  resend blindly). Another user's records are left alone at load. Pass the client's own `storage`.
+  One that cannot be sealed again (a removed member) is dropped and handed to `onRefused`
+  (`E2eePolicyRefused { epoch }`). After a server refusal it did not happen; dropped at LOAD it is an unknown outcome
+  (it may have been sent and run, same `mid`, before a crash): reconcile before calling again. A mutation called in this session and refused that way
+  rejects its own call: call it again.
+- **Blind indexes** (`.e2ee({ blindIndexes })`): computed by the plugin on every seal under the epoch it seals with
+  (a key per declared index and normalization, derived once per session and zeroized on lock), and checked on every
+  unlocked decode: a document whose present `_bi_*` does not match its own present field is dropped (while locked, a
+  clear document of an `optional` table is kept unchecked: do not treat its index as verified). That only proves a
+  document's index agrees with its own content, not that it answers your query: query with
+  `blindIndexQuery(e2ee, { table, name, value, scope }, (values) => client.query(api.contacts.byEmail, { values }))`,
+  which keeps only the documents of that table and scope whose field IS the value asked (`blindIndexMatches` checks
+  the value of one document only: check `e2eeMeta(doc).table` and `.scope` yourself). A patch that
+  removes the field leaves its old `_bi_*` on the server (replace the document to clear it); such a document is kept
+  and matches nothing. Leaks equality and frequency to the server, by design.
+- **React Native**: `expoSqliteStorage({ openDatabaseSync: sqlcipherOpen(openDatabaseSync, key) })` (SQLCipher; a build
+  without it is refused) and the local index on one of those databases (`inlineFts(expoSqliteSql(db))`); keep the key
+  in the SecureStore.
+
 ## Primitives (`/crypto`)
 
 - `aesGcmSeal` / `aesGcmOpen` (random IV), `aesGcmEncrypt` / `aesGcmDecrypt` (explicit IV, for counters);
@@ -538,7 +631,7 @@ and `E2eePolicyRefused`, and for Key Transparency
 tokens, and lower-level errors (WebCrypto, noble, a key resolver's) are replaced, never attached as `cause`. The
 error builders are internal (only `e2eeErrors`, `E2EE_ERROR_CODES` and `isE2eeError` are exported). The server
 component has its own (`e2eeComponentErrors`: `E2eeConflict`, `E2eeForbidden`, `E2eeBadRequest`,
-`E2eeGrantUnavailable`), also with fixed messages.
+`E2eeGrantUnavailable`, `E2eeStaleEpoch`), also with fixed messages.
 
 ## License
 
