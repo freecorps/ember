@@ -742,3 +742,109 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
 - **Fechado na PR 9 (contrato em contracts.md "E2EE: Key Transparency", decisões em §10.5):** `/kt` (cliente: `verifyUserWithKt`/`verifyOrgWithKt`, formatos, `httpWitness`, gossip), `/kt/witness` (witness de referência, armazenamento em memória e em SQLite de DO, HTTP), `/kt/core` (o motor do log sobre qualquer store síncrono), tabelas `kt_*` e funções `kt.*` no `e2eeComponent` (opt-in `config.kt`), erros `KtSplitViewDetected`/`KtSupersededKeyError`/`KtUnauthenticatedHeadError`/`KtWitnessRequired`. Critérios (a)–(k) em `test/kt-attacks.test.ts` (Node e workerd) e `test/workerd/kt.test.ts` (DOs reais, witness num DO com SQLite próprio). Fora do escopo, registrado: quórum de witnesses, cossinatura do `highestSth` pelo witness (hoje o `GET /sth` vale pelo TLS direto com o witness) e canal `ephemeral` de gossip pronto (a verificação incremental e a saída de uma entidade em `kt_blocked` vieram na segunda revisão, abaixo).
 - **Fechado na revisão de segurança da PR 9 (liveness; §10.5 itens 4, 6, 8, 9, 11 e 12):** B1 ocupação de entidade por log não listado (`directoryMode` no witness, `logKeys` como allowlist do log compartilhado, relay autenticado por segredo de `ctx.env` com `secret` exigido no `witnessHttpHandler`); B2 asserção que travava o log (regra única `ktAssertionRefusal` com o mesmo padrão nos dois lados, `ts ≤ exp` da época na admissão, `append` com margem de `batchDelayMs + 60 s`, passo expirado vira `kt_blocked`, `assertionGraceMs` removido); B3 lote que estourava `TooManyDocumentsRead` com ~500 pendentes e falhava sempre (orçamento por lote medido, cache write-back do mapa, lotes seguintes até zerar, reagendamento com orçamento menor; 1.100 pendentes drenam em 5 lotes no engine real); S1 org `strict` degradando; S2 limites de elos e bytes por geração no `append` (o lote bloqueia o que já existia acima deles); S3 CAS do witness sobre as entidades lidas; S4/S5/S6 (frescor e contrato com a PR 5 abaixo, `KtResult.timestamp`, `GET /policy` comparado pelo relay e refletido no `append`, README com o par de configurações); N1 provas canônicas do mapa (sem níveis vazios acolchoados, arrays densos); N2 aritmética segura até 2^53 no log; N3 `kt.status`; N4 asserção sem audiência, rotação por `issuer`, poda de `jti`s; N5 corpo limitado antes e durante a leitura; N6/N7 documentados. Testes: `test/kt-liveness.test.ts` (as sondas da revisão), `test/node/kt-component.test.ts`.
 - **Fechado na segunda revisão de segurança da PR 9 (liveness; §10.5 itens 2, 5, 6 e 13):** NB1 `kt.submission` relia a geração inteira de cada update e estourava `TooManyDocumentsRead` (a época não se divide: log travado) e NB2 CPU do witness sem limite por época (O(geração) por update, acima do timeout do relay): verificação incremental com checkpoint do verificador da PR 3 no witness e no lote (`SigchainCheckpoint`, `checkUserLink`, `extendSigchain`, `ktCheckStep`), passos de no máximo `linksPerStep` elos, custo por assinatura (`ktLinkCost`) limitado por época, lote e submissão (contado antes de ler), `kt.witnessTimeoutMs`; NB3 um criador nunca admitido travava o log da org (`requireKnownCreator`): o `append` confere a chave do criador (réplica `users`), o lote da org espera a confirmação do witness (`GET /entity`, `kt.confirmCreator`), uma entidade bloqueada sai por uma geração nova (reset de usuário saltando gerações nunca admitidas; primeira entrada em qualquer geração), e `kt.legacyUntil` é a regra de transição para ligar KT numa instalação existente. Should-fix: fila FIFO com prioridade para inícios de geração (`by_order`); orçamento reduzido que converge (`KT_BATCH_FLOOR`, `failures` zerado só quando um lote publica, `shrink` levado aos seguintes, `take(512 >> shrink)`); `KtVerifyOptions.requireInitAssertion` (e `legacyUntil`) no cliente; teto de 8192 elos por geração só para limitar o checkpoint, sem limite de bytes por geração. Nits: segredo ausente vira `config`/`secret` sem retry; `httpWitness` com resposta limitada, política validada (`isKtWitnessPolicy`) e `redirect: "manual"`; a política do witness só endurece (poder de disponibilidade sobre o `append`, documentado); `jti` gerado em `issueIdpAssertion` e recusado em dobro no `append` e no lote; política buscada na criação do log, antes do primeiro lote, e amarrada à URL do witness (a de um witness trocado não vale); resíduo de datar para trás no modo `sharded` documentado; regras de evento de usuário no `append` com `checkUserLink` (o `revoke_device` de dispositivo desconhecido ou já revogado); a chave do `issuer` antigo do IdP fica enquanto houver gerações assinadas por ele. Testes: `test/kt-checkpoint.test.ts` (do zero ⇔ incremental), `test/kt-round2.test.ts` e `test/node/kt-round2.test.ts` (as sondas `subreads`, `cpu` e `creator` reduzidas), `bench/kt-witness.ts` (as sondas em tamanho real). Follow-up: quórum de witnesses, cossinatura do `highestSth`, gossip pronto, e o relógio congelado do `emberTest` que gera `_id` repetido depois de muitas mutations no mesmo instante (fora desta PR; os testes avançam o relógio).
+
+#### PR 10 — App Exemplo E2E (`examples/e2ee`), Benchmarks Locais, CI e Docs Finais
+- **Objetivo:** Provar todo o sistema ponta a ponta num app real (org cifrada com emails + arquivos + busca mista + toggle on/off + compartilhamento + pareamento), medir o custo real do E2EE contra a baseline local da v0.10 (§12) e finalizar documentação e empacotamento.
+- **Arquivos principais:**
+  - `examples/e2ee/` (schema com `.e2ee()`, functions, React web app, testes `workerd` + Chromium)
+  - `packages/e2ee/bench/crypto.ts` e `docs/spikes/local-bench/e2ee.ts` (comparativo local Plaintext vs `e2ee classic` vs `e2ee pq-hybrid`)
+  - `docs/spikes/local-bench/E2EE_RESULTS.md`, `docs/PLAN.md`, `docs/design/contracts.md`, `docs/RELEASING.md`, `.github/workflows/ci.yml` (se a suíte passar de ~2 min, linha própria na matriz), `AGENTS.md`
+- **Critérios de pronto:** `bun run check`, `bun run build`, `bun run verify:pack`, e relatório completo em `docs/spikes/local-bench/E2EE_RESULTS.md` comparando todos os cenários da §12 contra a baseline v0.10 sem criptografia (confirmando regressão ~0% quando desligado e 0 linhas extras no DO no caminho comum).
+
+---
+
+## 12. Benchmark Local: Baseline v0.10 (Sem E2EE) e Suíte de Medição
+
+Todas as medições de performance do E2EE são **100% locais** (sem necessidade de testes remotos na Cloudflare). Como a v0.10 trouxe ganhos expressivos de motor, cliente e offline, a baseline abaixo foi medida diretamente sobre o `main` pós-v0.10 (`dedf8997`) na mesma máquina antes de qualquer código de E2EE entrar.
+
+### 12.1 Baseline v0.10 sem criptografia (`dedf8997`, 2026-11-28)
+
+**Ambiente:** Apple M3 (8 núcleos, load 1,5–1,9), Node v24.22.1, Bun 1.4.2, Miniflare/workerd com DO SQLite em disco, 0 erros em toda a rodada.
+
+#### Ponta a ponta (`docs/spikes/local-bench/bench.ts`, `BACKENDS=ember`, 8 s por cenário)
+
+| Cenário | Vazão / Latência (v0.10 sem E2EE) | CPU servidor | Extra |
+|---|---|---|---|
+| `noop` 1×1 | 556/s · p50 1,81 ms · p99 2,11 ms | 431 µs/op | piso do timer do workerd |
+| `noop` 6×100 (600 em voo) | **281.165/s** · p50 1,94 ms · p99 5,12 ms | **4 µs/op** | 2.249.800 ops |
+| `hot` (`incr`) 1×1 | 431/s · p50 2,42 ms · p99 3,24 ms | 905 µs/op | 0 perdidas |
+| `hot` (`incr`) 6×10 | **37.086/s** · p50 1,47 ms · p99 4,61 ms | **28 µs/op** | 296.720 ops |
+| `hot` (`incr`) 6×100 | **46.936/s** · p50 11,60 ms · p99 20,96 ms | **22 µs/op** | 375.900 ops |
+| `hot` (`incr`) 60×1 | **20.479/s** · p50 2,69 ms · p99 6,61 ms | **51 µs/op** | 163.876 ops |
+| `spread` (`put`) 1×1 | 405/s · p50 2,48 ms · p99 3,50 ms | 1.038 µs/op | — |
+| `spread` (`put`) 8×50 | **58.794/s** · p50 5,83 ms · p99 24,24 ms | **17 µs/op** | 470.750 ops |
+| `spread` (`put`) 32×50 | **55.949/s** · p50 26,79 ms · p99 118,27 ms | **17 µs/op** | 448.900 ops |
+| `query HTTP` 1×1 | **13.129/s** · p50 0,07 ms · p99 0,10 ms | 66 µs/op | 0 erros |
+| `query HTTP` 8×50 | **18.991/s** · p50 20,29 ms · p99 31,24 ms | 54 µs/op | 0 erros |
+| `ws recent(10)` c1 / c4 | **p50 0,08 ms** (p99 0,13) / **0,22 ms** (p99 0,71) | — | — |
+| `ws page(20)` c1 / c4 | **p50 0,10 ms** (p99 0,16) / **0,29 ms** (p99 0,32) | — | — |
+| `ws counter` c1 / c4 | **p50 0,06 ms** (p99 0,14) / **0,13 ms** (p99 0,20) | — | — |
+| `http recent(10)` c1 / c4 | p50 0,26 ms / 0,37 ms | — | — |
+| `http page(20)` c1 / c4 | p50 0,28 ms / 0,46 ms | — | — |
+| `first result` warm / new shard | **p50 0,83 ms** (p99 1,42) / **p50 3,59 ms** (p99 3,84) | — | — |
+| `fan-out 100` | entrega **p50 8,76 ms · p99 12,35 ms** | — | 255 B/update, 1 frame |
+| `fan-out 1000` | entrega **p50 26,82 ms · p99 50,39 ms** | — | 255 B/update, 1 frame |
+
+#### Motor (`scripts/bench-hot-path.ts`, Node v24 / V8)
+
+| Caminho | Baseline v0.10 (ns/op) |
+|---|---|
+| `validate object doc` | 217 |
+| `validate string min/max (40 chars)` / `regex` | 12 / 41 |
+| `encodeKey [ascii, number, id]` / `decodeKey` | 137 / 302 |
+| `encodeParts paginate (50 docs)` / `rowDiffJson 50 docs` | 14.968 / 5.574 |
+| `bytesToBase64 1 KiB` / `valueSize doc` | 1.175 / 622 |
+| `engine query db.get` / `withIndex take(10)` | 5.126 / 22.030 |
+| `engine query db.sql` / `compileSql` | 3.353 / 2.721 |
+| `engine query filter take(10)` / `collect (1000 rows)` | 512.781 / 831.713 |
+| `engine patch (one column)` / `increment` | 12.006 / 14.104 |
+| `group commit 1 patch` / `10 patches` | 14.176 / 122.206 |
+| `engine empty mutation` / `empty query` | 1.780 / 536 |
+| `matchIndex.set` (1000 keys) / `matchIndex.match` | 36 / 89.631 |
+
+#### Bundle do Cliente (`packages/client/bench/bundle-size.ts`) e Offline (`packages/offline/bench/cold.ts`)
+
+| Medida | Baseline v0.10 |
+|---|---|
+| `new EmberClient(...)` (code splitting) | **84,1 KiB** on-load (gzip **26,7 KiB**) + `import()` 35,2 KiB |
+| `new EmberClient(...)` (one file) | 119,7 KiB (gzip 37,9 KiB) |
+| `EmberClient + multiTab` (split) | 111,5 KiB on-load (gzip 35,3 KiB) + `import()` 7,8 KiB |
+| `EmberClient + files()` (split) | 89,3 KiB on-load (gzip 29,2 KiB) + `import()` 30,1 KiB |
+| Offline boot (20 shards × 5 queries × 50 rows, sqlite) | **1 DB aberto**, **0,4 ms** até `hello`, **1,0 ms** até 1º resultado local |
+| Offline pending burst (40 put + 40 remove, sqlite / idb / tinybase) | 2 tx: **0,6 ms** / **0,8 ms** / **0,6 ms** |
+| Offline mesmo valor de novo (200 linhas: cliente / clone) | **4,2 µs** / 103,2 µs |
+| Offline bridge (500 linhas, 1 mudou) | **404 B** Worker→Página |
+
+### 12.2 O que a suíte de benchmark do E2EE deve medir
+
+Para sabermos exatamente o custo da criptografia (sem achismo) e garantir regressão zero quando desligada:
+
+1. **Gate de regressão zero (rodar após PR 2 e PR 5, com E2EE desligado):**
+   - Re-rodar `node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings scripts/bench-hot-path.ts`, `bun packages/client/bench/bundle-size.ts`, `bun --conditions=@freecorps/ember-source packages/offline/bench/cold.ts` e `BACKENDS=ember bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/bench.ts`.
+   - **Meta:** hot path do motor e vazão ponta a ponta dentro do ruído (±3%); bundle do `EmberClient` sem o plugin E2EE aumenta **< 1 KiB gzip** (apenas o gancho genérico `plugins`).
+2. **Micro-benchmark criptográfico (`packages/e2ee/bench/crypto.ts`, Node/V8 + Bun):**
+   - `AES-256-GCM` seal/open (envelope completo com AAD + DEK wrap): payloads de **256 B**, **4 KiB**, **64 KiB** e chunk de **1 MiB** (throughput MB/s).
+   - KEM / Key Wrapping: `HPKE-X25519` vs **`HPKE-X25519-MLKEM768` (PQ-hybrid)** — latência de `seal`/`open` e bytes de overhead.
+   - Assinaturas: `Ed25519` vs **`Ed25519 + ML-DSA-65`** — latência de `sign`/`verify` e verificação de sigchain (10 e 100 elos).
+   - KDF `scrypt` (unlock) e `blindIndex` HMAC-SHA256.
+   - Key Transparency: verificação de prova de inclusão e consistência Merkle (árvore de 1k, 10k e 100k folhas).
+3. **Benchmark local ponta a ponta (`docs/spikes/local-bench/e2ee.ts`, Miniflare/workerd + DO SQLite + `EmberClient`):**
+   Comparar na mesma rodada **3 modos** lado a lado: `plaintext` (baseline) × `e2ee (classic)` × `e2ee (pq-hybrid)`:
+   - **Escritas (`put` 1×1 e `spread` 8×50):** vazão (ops/s), p50/p95/p99, CPU cliente vs CPU servidor, bytes no wire e **`rowsWritten` no DO** (provando **0 linhas extras** com DEK embutida vs plaintext).
+   - **Leituras (`ws recent(10)`, `ws page(20)`, `first result`):** custo de decifragem na 1ª carga e no `patch`/`rowdiff` com cache indexado pelo digest SHA-256 do envelope autenticado completo.
+   - **Fan-out (100 e 1.000 inscritos):** p50/p99 de entrega + decifragem no cliente + bytes/update.
+   - **Compartilhamento O(1):** tempo e `rowsWritten` para criar 1 grant em documento/arquivo de 50 MiB (vs zero re-upload).
+   - **Arquivos R2 chunked:** upload/download streaming AEAD de **10 MiB** e **50 MiB** (throughput MB/s e pico de memória) + range seek de 1 chunk.
+   - **Busca completa (10.000 docs — 100% plaintext vs 100% cifrado vs 50/50 misto):** tempo de indexação inicial em `:memory:` FTS5 Worker (docs/s e RAM usada), latência p50/p99 da query híbrida (merge local + servidor + dedup + RRF + snippet).
+   - **Migração em lotes (`encrypt` server-side zero-access vs `decrypt`/`upgrade-pq` client-side):** docs/s, CPU por lote e `rowsWritten` para 1.000 docs.
+
+---
+
+## 13. Checklist Global para o Manager Agent (Aplicado a Toda PR)
+
+1. **Zero `any` novo** em `packages/*/src` (`bun scripts/check-any.ts`).
+2. **Exportações duplas** em `package.json`: `dist/` + condição `"@freecorps/ember-source": "./src/*.ts"`.
+3. **Sem APIs Node/CF** em `packages/values`, `packages/server` ou módulos client-side de `packages/e2ee`.
+4. **Sem regressão de custo/bundle/performance** para apps que não usam E2EE (comparado contra a baseline v0.10 da §12; mesmo hash de schema quando `.e2ee()` não é usado).
+5. **Revisão de segurança dedicada** em toda PR que tocar criptografia, sigchains, AAD, auth, storage local ou erros (verificando: reuso de nonce impossível, AAD completa, comparação em tempo constante onde aplicável, zero segredo em logs/erros/Sentry).
+6. **Rodar uma suíte pesada ou benchmark por vez** no laptop de dev (convenção de `AGENTS.md`).
