@@ -66,6 +66,24 @@ export function legacyImportTree(pairs: readonly LegacyImportPair[]): LegacyImpo
   return { root: tree.root(), keys: distinct, tree };
 }
 
+/**
+ * A batch's tree from its leaf keys as the server stores them (PR 7, `legacy.proofs`): sorted and distinct, at least
+ * one (`E2eeInvalidInput` otherwise: the server rebuilds the root it checks against the signed event).
+ */
+export function legacyImportTreeFromKeys(keys: readonly Uint8Array[]): LegacyImportTree {
+  if (!Array.isArray(keys) || keys.length === 0) throw invalidInput("proof", "length");
+  const tree = new MemoryMerkleTree();
+  const out: Bytes[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    if (!(k instanceof Uint8Array) || k.length !== DIGEST_LENGTH) throw invalidInput("proof", "length");
+    if (i > 0 && cmp(keys[i - 1]!, k) >= 0) throw invalidInput("proof", "format");
+    out.push(new Uint8Array(k) as Bytes);
+    tree.append(merkleLeafHash(k));
+  }
+  return { root: tree.root(), keys: out, tree };
+}
+
 /** The proof the server serves for `pair` against a batch it holds (`legacyImportTree`). */
 export function legacyImportProof(t: LegacyImportTree, pair: LegacyImportPair): LegacyImportProof {
   const key = legacyImportKey(pair);

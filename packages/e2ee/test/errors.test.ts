@@ -286,6 +286,14 @@ describe("errors never carry secrets", () => {
     await check("E2eePolicyRefused", () => e2ee.setOrg({ ...other, state: { ...other.state, orgId: PLAINTEXT } }));
   });
 
+  it("E2eeMigrationFailed (PR 7, the migration runners) carries a reason only", async () => {
+    const { openFileBlob, runClientMigration } = await import("../src/migrations.ts");
+    // A malformed sealed blob that holds a secret: refused without quoting it.
+    const blob = new TextEncoder().encode(`EMBERF1\u0000${PLAINTEXT}${PASSPHRASE}`);
+    await check("E2eeMigrationFailed", () => openFileBlob(blob, { doc: { shard: "org:acme", table: "messages", docId: "m_1" }, ordinal: 0 }, async () => ({})));
+    await check("E2eeMigrationFailed", () => runClientMigration({ direction: LINK_TOKEN } as never));
+  });
+
   it("every error code was provoked", () => {
     expect([...provoked].sort()).toEqual([...E2EE_ERROR_CODES].sort());
   });

@@ -68,7 +68,8 @@
  */
 import { componentBuilders, defineComponent, defineErrors, defineSchema, defineTable, v, type FunctionReference } from "@freecorps/ember-server";
 import { betterAuthOrgId, betterAuthRole, DEFAULT_ADMIN_ROLES, hasRole, rolesOf } from "./auth.ts";
-import { constantTimeEqual, type Bytes } from "./crypto/bytes.ts";
+import { compareBytes, constantTimeEqual, type Bytes } from "./crypto/bytes.ts";
+import { legacyImportProof, legacyImportTreeFromKeys } from "./legacy-import.ts";
 import type { SignatureSuite } from "./crypto/ed25519.ts";
 import { parseGrant, grantTargetKey, type SignedGrant } from "./grants.ts";
 import { isOwnErrorCode } from "./errors.ts";
@@ -164,8 +165,39 @@ const schema = defineSchema({
       .index("by_target", ["orgId", "target", "gid"]),
     /** Members Better Auth removed (or demoted) whose `remove_member` / epoch rotation an admin still has to sign. */
     pending_revocations: defineTable({ orgId: v.string(), userId: v.string(), reason: v.string(), at: v.number(), resolvedSeq: v.optional(v.number()) }).index("by_user", ["orgId", "userId"]),
-    /** Skeleton for PR 7 (`ember e2ee migrate`). */
-    migration_jobs: defineTable({ orgId: v.string(), kind: v.string(), table: v.string(), state: v.string(), createdAt: v.number(), updatedAt: v.number() }).index("by_state", ["orgId", "state"]),
+    /**
+     * One data migration of one table in this shard (PR 7, `migrations.ts`, `ember e2ee migrate`): `kind` is the
+     * direction, `state` running / paused / canceled / done / failed, `run` the step token (a step of an older run
+     * writes nothing), `cursor` where the next batch starts (`_creationTime` pagination).
+     */
+    migration_jobs: defineTable({
+      orgId: v.string(),
+      kind: v.string(),
+      table: v.string(),
+      state: v.string(),
+      createdAt: v.number(),
+      updatedAt: v.number(),
+      name: v.optional(v.string()),
+      side: v.optional(v.string()),
+      run: v.optional(v.number()),
+      cursor: v.optional(v.union(v.string(), v.null())),
+      batchSize: v.optional(v.number()),
+      processed: v.optional(v.number()),
+      changed: v.optional(v.number()),
+      conflicts: v.optional(v.number()),
+      batches: v.optional(v.number()),
+      lastError: v.optional(v.string()),
+      finishedAt: v.optional(v.number()),
+    })
+      .index("by_state", ["orgId", "state"])
+      .index("by_name", ["name"]),
+    /**
+     * The leaf keys of each `legacy_import` link (PR 7, §3.2): what the server builds the inclusion / non-inclusion
+     * proofs from (`legacy.proofs`, the client's `legacyProofs`). One row per import (at most `legacyKeys` keys).
+     */
+    legacy_imports: defineTable({ orgId: v.string(), chainGen: v.number(), seq: v.number(), table: v.string(), scope: v.string(), epoch: v.number(), root: v.bytes(), keys: v.bytes(), at: v.number() })
+      .index("by_seq", ["orgId", "chainGen", "seq"])
+      .index("by_scope", ["orgId", "chainGen", "table", "scope"]),
     /** Key Transparency (PR 9, `kt/log.ts`): the log of this shard's chains (the org's, or the directory's). */
     ...ktTables,
 
@@ -250,6 +282,10 @@ export const E2EE_COMPONENT_LIMITS = Object.freeze({
   userLinks: 4096,
   /** Default of `limits.linkBody`: bytes of a link's body (signatures are bounded by `MAX_SIGNERS` and their suite). */
   linkBody: 16384,
+  /** Leaf keys of one `legacy_import` (PR 7): one migration batch. */
+  legacyKeys: 4096,
+  /** Grants re-encapsulated in one `grants.rekey` (an item holds at most `grantsPerItem`). */
+  rekeyGrants: 1000,
 });
 
 // ------------------------------------------------------------------------------------------------ errors
@@ -856,6 +892,265 @@ const vKeyboxRow = v.object({ chainGen: v.number(), scope: v.string(), epoch: v.
 /** A page cursor names the generation it was issued in: a cursor of another generation is refused, never resumed. */
 const vKeyboxCursor = v.object({ chainGen: v.number(), recipient: v.string(), scope: v.string(), epoch: v.number() });
 
+// ------------------------------------------------------------------------------------ data migrations (PR 7)
+
+const MIGRATION_STATES = ["running", "paused", "canceled", "done", "failed"] as const;
+const vMigrationStatus = v.object({
+  name: v.string(),
+  direction: v.string(),
+  table: v.string(),
+  side: v.string(),
+  state: v.string(),
+  run: v.number(),
+  cursor: v.union(v.string(), v.null()),
+  batchSize: v.number(),
+  processed: v.number(),
+  changed: v.number(),
+  conflicts: v.number(),
+  batches: v.number(),
+  lastError: v.optional(v.string()),
+  createdAt: v.number(),
+  updatedAt: v.number(),
+  finishedAt: v.optional(v.number()),
+});
+
+const jobOf = (db: LooseDb, name: string): Row | null => db.query("migration_jobs").withIndex("by_name", (q) => q.eq("name", name)).first();
+function jobStatus(r: Row): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    name: r.name,
+    direction: r.kind,
+    table: r.table,
+    side: r.side ?? "server",
+    state: r.state,
+    run: r.run ?? 0,
+    cursor: r.cursor ?? null,
+    batchSize: r.batchSize ?? 50,
+    processed: r.processed ?? 0,
+    changed: r.changed ?? 0,
+    conflicts: r.conflicts ?? 0,
+    batches: r.batches ?? 0,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  };
+  if (r.lastError !== undefined) out.lastError = r.lastError;
+  if (r.finishedAt !== undefined) out.finishedAt = r.finishedAt;
+  return out;
+}
+
+/** A sorted, distinct list of 32-byte leaf keys packed in one `bytes` value. */
+function unpackKeys(packed: Uint8Array): Bytes[] {
+  if (packed.length === 0 || packed.length % 32 !== 0 || packed.length / 32 > E2EE_COMPONENT_LIMITS.legacyKeys) throw badRequest("keys");
+  const keys: Bytes[] = [];
+  for (let i = 0; i < packed.length; i += 32) keys.push(packed.slice(i, i + 32) as Bytes);
+  for (let i = 1; i < keys.length; i++) if (compareBytes(keys[i - 1]!, keys[i]!) >= 0) throw badRequest("keys");
+  return keys;
+}
+
+/**
+ * The job state of `ember e2ee migrate` (PR 7, `migrations.ts`: the app's `E2eeMigrations` helper calls these; the
+ * CLI reaches them through the app's internal functions) and the `legacy_import` key sets the proofs come from.
+ */
+function rekeyAndMigrationFunctions() {
+  return {
+    migrations: {
+      /**
+       * Starts (or resumes) the job `name` in this shard. Running: nothing changes. Done: nothing unless `restart`
+       * (cursor and counters cleared). Paused, failed or canceled: running again from its cursor. Every start bumps
+       * `run`: a step of an older run writes nothing.
+       */
+      begin: mutation({
+        args: { orgId: v.string(), name: v.string(), direction: v.string(), table: v.string(), side: v.string(), batchSize: v.optional(v.number()), restart: v.optional(v.boolean()) },
+        returns: vMigrationStatus,
+        handler: (ctx, a) => {
+          const c = ctx as unknown as AnyCtx;
+          const db = dbOf(c);
+          const r = jobOf(db, a.name);
+          if (a.batchSize !== undefined && (!Number.isSafeInteger(a.batchSize) || a.batchSize < 1 || a.batchSize > 1000)) throw badRequest("batchSize");
+          if (r && (r.kind !== a.direction || r.table !== a.table)) throw conflict("job");
+          if (r && r.state === "running" && !a.restart) return jobStatus(r) as never;
+          if (r && r.state === "done" && !a.restart) return jobStatus(r) as never;
+          const fresh = !r || a.restart === true;
+          const doc = {
+            orgId: a.orgId,
+            name: a.name,
+            kind: a.direction,
+            table: a.table,
+            side: a.side,
+            state: "running",
+            run: ((r?.run as number | undefined) ?? 0) + 1,
+            cursor: fresh ? null : ((r!.cursor as string | null | undefined) ?? null),
+            batchSize: a.batchSize ?? (r?.batchSize as number | undefined) ?? 50,
+            processed: fresh ? 0 : ((r!.processed as number | undefined) ?? 0),
+            changed: fresh ? 0 : ((r!.changed as number | undefined) ?? 0),
+            conflicts: fresh ? 0 : ((r!.conflicts as number | undefined) ?? 0),
+            batches: fresh ? 0 : ((r!.batches as number | undefined) ?? 0),
+            createdAt: (r?.createdAt as number | undefined) ?? c.now,
+            updatedAt: c.now,
+          };
+          if (r) db.replace(r._id, doc);
+          else db.insert("migration_jobs", doc);
+          return jobStatus({ ...doc, _id: "" }) as never;
+        },
+      }),
+      status: query({
+        args: { name: v.string() },
+        returns: v.nullable(vMigrationStatus),
+        handler: (ctx, a) => {
+          const r = jobOf(dbOf(ctx as unknown as AnyCtx), a.name);
+          return (r ? jobStatus(r) : null) as never;
+        },
+      }),
+      list: query({
+        args: {},
+        returns: v.array(vMigrationStatus),
+        handler: (ctx) => {
+          const db = dbOf(ctx as unknown as AnyCtx);
+          return db.query("migration_jobs").withIndex("by_name").take(256).filter((r) => typeof r.name === "string").map(jobStatus) as never;
+        },
+      }),
+      /** Running → paused (the step in flight writes nothing: its `run` is stale). False when it was not running. */
+      pause: mutation({
+        args: { name: v.string() },
+        returns: v.boolean(),
+        handler: (ctx, a) => transition(ctx as unknown as AnyCtx, a.name, ["running"], "paused"),
+      }),
+      /** Paused, failed or canceled → running (a new `run`); returns the status, null when there is no such job. */
+      resume: mutation({
+        args: { name: v.string() },
+        returns: v.nullable(vMigrationStatus),
+        handler: (ctx, a) => {
+          const c = ctx as unknown as AnyCtx;
+          if (!transition(c, a.name, ["paused", "failed", "canceled"], "running")) return null;
+          return jobStatus(jobOf(dbOf(c), a.name)!) as never;
+        },
+      }),
+      /** Running or paused → canceled. */
+      cancel: mutation({
+        args: { name: v.string() },
+        returns: v.boolean(),
+        handler: (ctx, a) => transition(ctx as unknown as AnyCtx, a.name, ["running", "paused"], "canceled"),
+      }),
+      /**
+       * A batch's progress, CAS on `run` while running: `{ ok: false }` (nothing written) for a step of another run or a
+       * job no longer running. `cursor` undefined keeps the cursor (a batch with conflicts is read again). `done`: the
+       * table is migrated; `error`: failed (resumable).
+       */
+      checkpoint: mutation({
+        args: {
+          name: v.string(),
+          run: v.number(),
+          cursor: v.optional(v.union(v.string(), v.null())),
+          processed: v.number(),
+          changed: v.number(),
+          conflicts: v.number(),
+          done: v.optional(v.boolean()),
+          error: v.optional(v.string()),
+        },
+        returns: v.object({ ok: v.boolean(), state: v.string() }),
+        handler: (ctx, a) => {
+          const c = ctx as unknown as AnyCtx;
+          const db = dbOf(c);
+          const r = jobOf(db, a.name);
+          if (!r) return { ok: false, state: "missing" };
+          if (r.state !== "running" || r.run !== a.run) return { ok: false, state: r.state as string };
+          const state = a.error !== undefined ? "failed" : a.done ? "done" : "running";
+          db.patch(r._id, {
+            ...(a.cursor !== undefined ? { cursor: a.cursor } : {}),
+            processed: ((r.processed as number | undefined) ?? 0) + a.processed,
+            changed: ((r.changed as number | undefined) ?? 0) + a.changed,
+            conflicts: ((r.conflicts as number | undefined) ?? 0) + a.conflicts,
+            batches: ((r.batches as number | undefined) ?? 0) + 1,
+            state,
+            updatedAt: c.now,
+            ...(a.error !== undefined ? { lastError: a.error.slice(0, 500) } : {}),
+            ...(state === "done" ? { finishedAt: c.now } : {}),
+          });
+          return { ok: true, state };
+        },
+      }),
+    },
+    legacy: {
+      /**
+       * Stores the leaf keys of a `legacy_import` link already in the org's chain (the runner appends the signed link
+       * first): the link at `(chainGen, seq)` must be a `legacy_import` with this `table`, `scope`, `epoch` and a
+       * `root` that the keys rebuild. Idempotent for the same keys. Admins only.
+       */
+      record: mutation({
+        args: { orgId: v.string(), actor: vActor, chainGen: v.number(), seq: v.number(), keys: v.bytes() },
+        returns: v.null(),
+        handler: (ctx, a) => {
+          const c = ctx as unknown as AnyCtx;
+          requireActor(c, a.actor, a.orgId, "admin");
+          const db = dbOf(c);
+          const link = db
+            .query("org_sigchain")
+            .withIndex("by_pos", (q) => q.eq("orgId", a.orgId).eq("chainGen", a.chainGen).eq("seq", a.seq))
+            .first();
+          if (!link || link.type !== "legacy_import") throw badRequest("link");
+          const event = parseSigchainLink({ body: link.body as Bytes, sigs: link.sigs as Bytes[] }, "org").event as OrgEvent;
+          if (event.type !== "legacy_import") throw badRequest("link");
+          const root = legacyImportTreeFromKeys(unpackKeys(a.keys)).root;
+          if (!constantTimeEqual(root, event.root)) throw badRequest("root");
+          const cur = db
+            .query("legacy_imports")
+            .withIndex("by_seq", (q) => q.eq("orgId", a.orgId).eq("chainGen", a.chainGen).eq("seq", a.seq))
+            .first();
+          if (cur) return null;
+          db.insert("legacy_imports", { orgId: a.orgId, chainGen: a.chainGen, seq: a.seq, table: event.table, scope: event.scope, epoch: event.epoch, root: new Uint8Array(event.root), keys: new Uint8Array(a.keys), at: c.now });
+          return null;
+        },
+      }),
+      /** The `legacy_import`s recorded for `(table, scope)` in the current generation (seq, epoch, root). */
+      imports: query({
+        args: { orgId: v.string(), table: v.string(), scope: v.string() },
+        returns: v.array(v.object({ seq: v.number(), epoch: v.number(), root: v.bytes() })),
+        handler: (ctx, a) => {
+          const db = dbOf(ctx as unknown as AnyCtx);
+          const gen = currentGen(db, a.orgId);
+          if (gen === null) return [];
+          return db
+            .query("legacy_imports")
+            .withIndex("by_scope", (q) => q.eq("orgId", a.orgId).eq("chainGen", gen).eq("table", a.table).eq("scope", a.scope))
+            .take(E2EE_COMPONENT_LIMITS.linksPerPage)
+            .map((r) => ({ seq: r.seq as number, epoch: r.epoch as number, root: r.root as Bytes }));
+        },
+      }),
+      /**
+       * The proofs about one pair `(docId, digest)` against the `legacy_import`s at `seqs` of the current generation
+       * (`legacyImportProof`: inclusion, or the adjacent leaves around it), in order; null for an import this server
+       * holds no keys for (the client then stays at `"legacy-import"`, fail-closed). What the client's `legacyProofs` asks.
+       */
+      proofs: query({
+        args: { orgId: v.string(), docId: v.string(), digest: v.bytes(), seqs: v.array(v.number()) },
+        returns: v.array(v.union(v.any(), v.null())),
+        handler: (ctx, a) => {
+          const db = dbOf(ctx as unknown as AnyCtx);
+          const gen = currentGen(db, a.orgId);
+          if (a.seqs.length > E2EE_COMPONENT_LIMITS.linksPerPage) throw badRequest("seqs");
+          if (a.digest.length !== 32) throw badRequest("digest");
+          return a.seqs.map((seq) => {
+            if (gen === null) return null;
+            const r = db
+              .query("legacy_imports")
+              .withIndex("by_seq", (q) => q.eq("orgId", a.orgId).eq("chainGen", gen).eq("seq", seq))
+              .first();
+            if (!r) return null;
+            return legacyImportProof(legacyImportTreeFromKeys(unpackKeys(r.keys as Bytes)), { docId: a.docId, digest: a.digest }) as never;
+          });
+        },
+      }),
+    },
+  };
+}
+
+function transition(c: AnyCtx, name: string, from: readonly string[], to: (typeof MIGRATION_STATES)[number]): boolean {
+  const db = dbOf(c);
+  const r = jobOf(db, name);
+  if (!r || !from.includes(r.state as string)) return false;
+  db.patch(r._id, { state: to, run: ((r.run as number | undefined) ?? 0) + 1, updatedAt: c.now });
+  return true;
+}
+
 // ------------------------------------------------------------------------------------------- functions
 
 export const functions = {
@@ -1075,7 +1370,8 @@ export const functions = {
       },
     }),
     /**
-     * Keyboxes for `recipients` in the current generation, one page at a time (`after`: the `next` of the previous
+     * Keyboxes for `recipients` in the current generation (or, with `chainGen`, an older one: the history a migration
+     * runner opens after an org reset, PR 7), one page at a time (`after`: the `next` of the previous
      * page; null at the end). Each box and the cursor carry that generation: a cursor issued in another generation
      * (an org reset between two pages) is `E2eeConflict { what: "generation" }`, so a continuation never reads the new
      * generation from the old position and reports a partial result as complete; start again without `after`. `user:<id>`: only that user; `recovery`: only admins; `org:` / `scope:` boxes
@@ -1083,7 +1379,7 @@ export const functions = {
      * revocation), before any admin signs `remove_member`.
      */
     forRecipients: query({
-      args: { orgId: v.string(), actor: vActor, recipients: v.array(v.string()), scope: v.optional(v.string()), after: v.optional(vKeyboxCursor) },
+      args: { orgId: v.string(), actor: vActor, recipients: v.array(v.string()), scope: v.optional(v.string()), after: v.optional(vKeyboxCursor), chainGen: v.optional(v.number()) },
       returns: v.object({ boxes: v.array(vKeyboxRow), next: v.nullable(vKeyboxCursor) }),
       handler: (ctx, a) => {
         const c = ctx as unknown as AnyCtx;
@@ -1096,7 +1392,11 @@ export const functions = {
           if (recipient === "recovery" && !admin) throw forbidden("role");
         }
         const db = dbOf(c);
-        const gen = currentGen(db, a.orgId);
+        const current = currentGen(db, a.orgId);
+        // An older generation's boxes on request (PR 7, issue #195): what a migration runner opens history with after
+        // an org reset. Same recipient rules; a generation after the current one does not exist.
+        if (a.chainGen !== undefined && (!Number.isSafeInteger(a.chainGen) || a.chainGen < 1 || current === null || a.chainGen > current)) throw badRequest("generation");
+        const gen = a.chainGen ?? current;
         if (gen === null) {
           if (a.after) throw conflict("generation");
           return { boxes: [], next: null };
@@ -1254,6 +1554,74 @@ export const functions = {
       },
     }),
     /**
+     * The grants half of a `rekey` (PR 7, docs/design/e2ee.md §5.2), in the SAME mutation as the item's new envelope
+     * (the app's helper writes the envelope next). CAS on what the runner read: the item's `kc` (`readKc` against the
+     * `currentKc` the helper reads from the document in this transaction) AND its `grantsVersion`
+     * (`E2eeConflict { what: "kc" | "grants" }`: re-read, re-decrypt, re-encapsulate). Then, at `grantsVersion + 1`:
+     * - every row in `replace` (same `gid`, same target, the new `kc`, signed by the actor) takes the new DEK;
+     * - every `#k=` link row is revoked (its key never reaches the server nor the runner: the owner issues a new link);
+     * - every other row (a target that lost access, a revoked or expired grant, an older tombstone) is deleted,
+     *   except one kept as a tombstone at the new version when nothing else carries it, so the item's version (the
+     *   max over its rows) never goes back to a value already read.
+     * Only an admin (Better Auth and the chain) rekeys. Returns the new `grantsVersion`.
+     */
+    rekey: mutation({
+      args: {
+        orgId: v.string(),
+        actor: vActor,
+        item: vItem,
+        readKc: v.bytes(),
+        currentKc: v.bytes(),
+        readGrantsVersion: v.number(),
+        newKc: v.bytes(),
+        replace: v.array(v.object({ body: v.bytes(), sig: v.bytes() })),
+      },
+      returns: v.number(),
+      handler: (ctx, a) => {
+        const c = ctx as unknown as AnyCtx;
+        requireActor(c, a.actor, a.orgId, "admin");
+        const db = dbOf(c);
+        const st = orgStateOf(db, a.orgId);
+        if (!st || !st.admins.some((x) => x.userId === a.actor.userId)) throw forbidden("chain-admin");
+        if (a.readKc.length !== a.currentKc.length || !constantTimeEqual(a.readKc, a.currentKc)) throw conflict("kc");
+        const version = grantsVersionOf(db, a.orgId, a.item);
+        if (version !== a.readGrantsVersion) throw conflict("grants");
+        if (a.replace.length > E2EE_COMPONENT_LIMITS.rekeyGrants) throw badRequest("grants");
+        const next = version + 1;
+        const rows = itemRows(db, a.orgId, a.item);
+        const byGid = new Map(rows.map((r) => [r.gid as string, r]));
+        const replaced = new Set<string>();
+        for (const x of a.replace) {
+          if (x.body.length > E2EE_COMPONENT_LIMITS.grantBody) throw badRequest("grant");
+          const g = parseGrant(x as SignedGrant);
+          const row = byGid.get(g.gid);
+          // Only a grant the item still has and serves: a revoked, expired or link row is never brought back.
+          if (!row || replaced.has(g.gid) || isLinkTarget(row.target) || servable(row, c.now) !== null) throw badRequest("grant");
+          if (g.org !== a.orgId || g.item.shard !== a.item.shard || g.item.table !== a.item.table || g.item.docId !== a.item.docId) throw badRequest("item");
+          if (grantTargetKey(g.target) !== row.target) throw badRequest("target");
+          if (g.grantor.userId !== a.actor.userId) throw forbidden("grantor");
+          if (g.kc.length !== a.newKc.length || !constantTimeEqual(g.kc, a.newKc)) throw badRequest("kc");
+          replaced.add(g.gid);
+          db.patch(row._id, { kc: new Uint8Array(a.newKc), body: new Uint8Array(x.body), sig: new Uint8Array(x.sig), grantor: a.actor.userId, grantsVersion: next });
+        }
+        let carried = replaced.size > 0;
+        for (const r of rows) {
+          if (replaced.has(r.gid as string)) continue;
+          if (isLinkTarget(r.target)) {
+            db.patch(r._id, { revokedAt: (r.revokedAt as number | undefined) ?? c.now, grantsVersion: next });
+            carried = true;
+            continue;
+          }
+          if (!carried) {
+            // The tombstone: revoked, at the new version (the item's version is the max over its rows).
+            db.patch(r._id, { revokedAt: (r.revokedAt as number | undefined) ?? c.now, grantsVersion: next });
+            carried = true;
+          } else db.delete(r._id);
+        }
+        return carried ? next : version;
+      },
+    }),
+    /**
      * A link's grant, for whoever holds the URL (anonymous). Refused when revoked, expired or out of accesses; with
      * `maxAccesses`, each call counts one access (one row write). The key is in the URL fragment: never here.
      * `maxAccesses` and `expiresAt` are server policy (and the client's clock): they bound who fetches the grant
@@ -1284,6 +1652,8 @@ export const functions = {
       },
     }),
   },
+
+  ...rekeyAndMigrationFunctions(),
 
   revocations: {
     /**
@@ -1381,7 +1751,9 @@ type DirectoryApi = { append: Ref<"mutation">; links: Ref<"query">; user: Ref<"q
 export interface E2eeComponentApi {
   org: { head: Ref<"query">; links: Ref<"query">; append: Ref<"mutation">; vetoReset: Ref<"mutation">; state: Ref<"query">; scopePublicKey: Ref<"query"> };
   keyboxes: { publish: Ref<"mutation">; forRecipients: Ref<"query"> };
-  grants: { create: Ref<"mutation">; forItem: Ref<"query">; forUserOnItem: Ref<"query">; forTarget: Ref<"query">; version: Ref<"query">; revoke: Ref<"mutation">; openLink: Ref<"mutation"> };
+  grants: { create: Ref<"mutation">; forItem: Ref<"query">; forUserOnItem: Ref<"query">; forTarget: Ref<"query">; version: Ref<"query">; revoke: Ref<"mutation">; rekey: Ref<"mutation">; openLink: Ref<"mutation"> };
+  migrations: { begin: Ref<"mutation">; status: Ref<"query">; list: Ref<"query">; pause: Ref<"mutation">; resume: Ref<"mutation">; cancel: Ref<"mutation">; checkpoint: Ref<"mutation"> };
+  legacy: { record: Ref<"mutation">; imports: Ref<"query">; proofs: Ref<"query"> };
   revocations: { memberChanged: Ref<"mutation">; pending: Ref<"query"> };
   kt: { publish: Ref<"mutation">; sth: Ref<"query">; proof: Ref<"query">; consistency: Ref<"query">; submission: Ref<"query">; status: Ref<"query">; relayed: Ref<"mutation">; submit: Ref<"action">; confirmCreator: Ref<"action">; creatorConfirmed: Ref<"mutation"> };
   directory: DirectoryApi;
@@ -1525,10 +1897,18 @@ export class E2ee {
    * One page of the caller's keyboxes (`user:<me>` by default; add `org:<epoch>` / `scope:<scope>:<epoch>`
    * recipients). Pass the returned `next` as `after` until it is null. Each box and the cursor name the chain
    * generation; a cursor from before an org reset is `E2eeConflict { what: "generation" }`: start again without it.
+   * `chainGen`: an older generation's boxes (reading history after an org reset, a migration runner: PR 7).
    */
-  myKeyboxes(ctx: HelperCtx, o: { recipients?: string[]; scope?: string; after?: E2eeKeyboxCursor } = {}): { boxes: E2eeKeyboxInput[]; next: E2eeKeyboxCursor | null } {
+  myKeyboxes(ctx: HelperCtx, o: { recipients?: string[]; scope?: string; after?: E2eeKeyboxCursor; chainGen?: number } = {}): { boxes: E2eeKeyboxInput[]; next: E2eeKeyboxCursor | null } {
     const { orgId, actor } = this.actor(ctx);
-    return ctx.runQuery(this.component.keyboxes.forRecipients, { orgId, actor, recipients: o.recipients ?? [`user:${actor.userId}`], ...(o.scope !== undefined ? { scope: o.scope } : {}), ...(o.after !== undefined ? { after: o.after } : {}) }) as { boxes: E2eeKeyboxInput[]; next: E2eeKeyboxCursor | null };
+    return ctx.runQuery(this.component.keyboxes.forRecipients, {
+      orgId,
+      actor,
+      recipients: o.recipients ?? [`user:${actor.userId}`],
+      ...(o.scope !== undefined ? { scope: o.scope } : {}),
+      ...(o.after !== undefined ? { after: o.after } : {}),
+      ...(o.chainGen !== undefined ? { chainGen: o.chainGen } : {}),
+    }) as { boxes: E2eeKeyboxInput[]; next: E2eeKeyboxCursor | null };
   }
 
   // ---- grants

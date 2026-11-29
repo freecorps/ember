@@ -228,6 +228,17 @@ export type E2eeLockedReason = (typeof E2EE_LOCKED_REASONS)[number];
  */
 export const E2EE_POLICY_REASONS = ["downgrade", "org"] as const;
 export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
+/**
+ * Why a data migration (`migrations.ts`, PR 7) stopped. `direction`: not possible for this table (`decrypt` of a
+ * "required" table, a server-side `encrypt` without an `hpke-*` mode); `table` / `module` / `batch`: an unknown
+ * table, a bad module name or batch size; `scope`: the document's scope cannot be derived; `key`: no key for the
+ * scope's current epoch (or not of the suite the direction needs: rotate first); `files`: a sealed file blob that is
+ * malformed or missing; `grants`: a rekey of shared items without a grantor; `legacy`: content from the server to
+ * publish without a `legacy_import` signer; `kt`: the witness did not cover the `legacy_import` in time (nothing of
+ * the batch was written); `state`: no scheduler or pool to run the server side.
+ */
+export const E2EE_MIGRATION_REASONS = ["direction", "table", "module", "batch", "scope", "key", "files", "grants", "legacy", "kt", "state"] as const;
+export type E2eeMigrationReason = (typeof E2EE_MIGRATION_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */
 const MAX_META_LENGTH = 512;
@@ -335,6 +346,11 @@ export const e2eeErrors = defineErrors({
     data: v.object({ reason: label }),
     message: "e2ee: org policy change refused",
   },
+  /** A data migration stopped (`E2EE_MIGRATION_REASONS`): nothing of the batch in progress was written. */
+  E2eeMigrationFailed: {
+    data: v.object({ reason: label }),
+    message: "e2ee: migration failed",
+  },
   /** Key Transparency: two views of one log (`KT_SPLIT_VIEW_REASONS`). Fail-closed in every mode: alert the user. */
   KtSplitViewDetected: {
     data: v.object({ reason: label }),
@@ -419,6 +435,7 @@ const RULES: { readonly [K in E2eeErrorCode]: Readonly<Record<string, FieldRule>
   E2eeCryptoFailed: { stage: E2EE_CRYPTO_STAGES },
   E2eeLocked: { reason: E2EE_LOCKED_REASONS },
   E2eePolicyRefused: { reason: E2EE_POLICY_REASONS },
+  E2eeMigrationFailed: { reason: E2EE_MIGRATION_REASONS },
   KtSplitViewDetected: { reason: KT_SPLIT_VIEW_REASONS },
   KtSupersededKeyError: { reason: KT_SUPERSEDED_REASONS },
   KtUnauthenticatedHeadError: { reason: KT_UNAUTHENTICATED_REASONS },
@@ -442,6 +459,7 @@ const REQUIRED: { readonly [K in E2eeErrorCode]: readonly string[] } = {
   E2eeCryptoFailed: ["stage"],
   E2eeLocked: ["reason"],
   E2eePolicyRefused: ["reason"],
+  E2eeMigrationFailed: ["reason"],
   KtSplitViewDetected: ["reason"],
   KtSupersededKeyError: ["reason"],
   KtUnauthenticatedHeadError: ["reason"],
@@ -531,6 +549,7 @@ export const pairingFailed = (reason: E2eePairingReason): AppError => fail("E2ee
 export const backupInvalid = (reason: E2eeBackupReason): AppError => fail("E2eeBackupInvalid", { reason });
 export const locked = (reason: E2eeLockedReason): AppError => fail("E2eeLocked", { reason });
 export const policyRefused = (reason: E2eePolicyReason): AppError => fail("E2eePolicyRefused", { reason });
+export const migrationFailed = (reason: E2eeMigrationReason): AppError => fail("E2eeMigrationFailed", { reason });
 
 export type DecryptFailedInfo = { stage: E2eeStage; scope?: string; epoch?: number; table?: string; wkm?: E2eeWkm };
 export const decryptFailed = (info: DecryptFailedInfo): AppError => {

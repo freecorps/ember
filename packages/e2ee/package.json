@@ -130,6 +130,11 @@
       "@freecorps/ember-source": "./src/react.ts",
       "types": "./dist/react.d.ts",
       "default": "./dist/react.js"
+    },
+    "./migrations": {
+      "@freecorps/ember-source": "./src/migrations.ts",
+      "types": "./dist/migrations.d.ts",
+      "default": "./dist/migrations.js"
     }
   },
   "files": [
