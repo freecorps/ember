@@ -97,6 +97,12 @@ describe("e2eeOfflineStorage: zero plaintext at rest, search feed", () => {
     expect(() => storage.applyPatch({ shard: SHARD, fn: "messages:list", args: {}, argsJson: "{}", value: [decoded], version: 99 })).toThrow(expect.objectContaining({ code: "E2eeInvalidInput", data: { what: "offline", reason: "mismatch" } }));
     expect(() => storage.applyPatch({ shard: SHARD, fn: "x:y", args: {}, argsJson: "{}", value: { nested: [{ _id: "msg_01HZZZZZZZZZZZZZZZZZZZZZZZ", body: "forged" }] }, version: 99 })).toThrow(expect.objectContaining({ code: "E2eeInvalidInput" }));
     expect(() => storage.persistPending.put({ mid: "m1", shard: SHARD, fn: "messages:send", args: { mailboxId: "mbx_1", body: "in clear" }, createdAt: 0 })).toThrow(expect.objectContaining({ code: "E2eeInvalidInput" }));
+    // PR 8: an encrypted file's reference (its File DEK) copied out of a decrypted document, under any field name or
+    // in an object without `_id`, in a value or in a pending mutation's args.
+    const ref = { v: 1, id: "_storage_01HZZZZZZZZZZZZZZZZZZZZZZZ", key: new Uint8Array(32).fill(7), fid: new Uint8Array(16), chunk: 1 << 20, size: 10, sha256: "0".repeat(64), name: "contrato.pdf" };
+    expect(() => storage.applyPatch({ shard: SHARD, fn: "x:y", args: {}, argsJson: "{}", value: { cache: [{ attachment: ref }] }, version: 101 })).toThrow(expect.objectContaining({ code: "E2eeInvalidInput", data: { what: "offline", reason: "mismatch" } }));
+    expect(() => storage.applyPatch({ shard: SHARD, fn: "x:y", args: {}, argsJson: "{}", value: { ...ref, key: { $bytes: "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc" } }, version: 102 })).toThrow(expect.objectContaining({ code: "E2eeInvalidInput" }));
+    expect(() => storage.persistPending.put({ mid: "m2", shard: SHARD, fn: "notes:add", args: { text: "x", file: ref }, createdAt: 0 })).toThrow(expect.objectContaining({ code: "E2eeInvalidInput" }));
     // A document in clear of an "optional" table is the server's plaintext, and is stored as it is.
     expect(() => storage.applyPatch({ shard: SHARD, fn: "notes:list", args: {}, argsJson: "{}", value: [{ _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZZ", text: "public" }], version: 100 })).not.toThrow();
     off();

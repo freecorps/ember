@@ -544,7 +544,8 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   sealed mutation args; `e2eeOfflineStorage` refuses anything else (a document the plugin decrypted, an encrypted
   field in clear of a "required" table: `E2eeInvalidInput { offline }`), and on the way back drops a queued mutation
   or a local value with plaintext (written before the wrapper). It cannot recognise plaintext the app copied under
-  another field name or into an object without `_id`. The local index lives in the Worker's RAM; every `lock()`
+  another field name or into an object without `_id`, except an encrypted file's reference (`E2eeFileRef`, with its
+  File DEK), refused anywhere. The local index lives in the Worker's RAM; every `lock()`
   (sign-out, `authExpired`, another tab's lock) drops every table with `secure_delete` and, in the Worker (or
   `inlineFts(sql, { reopen })`), zero-fills the whole sqlite-wasm heap and starts a fresh module, so no freed block
   keeps a decrypted byte. In this thread with a fixed connection, or on React Native's native SQLite, only the
