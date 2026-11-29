@@ -707,7 +707,9 @@ export class FakeEmberServer {
         if (!writes) return ro();
         // A given `_id` is kept (as `ctx.db.insert(table, doc, { id })`), unless it is taken.
         const given = typeof row._id === "string" && !table(t).has(row._id) ? row._id : undefined;
-        const id = given ?? `${t}_${++shard.nextId}`;
+        let id = given;
+        // A generated one skips ids taken by an explicit `_id` (`messages_1` inserted by hand, then one without).
+        while (id === undefined || (id !== given && table(t).has(id))) id = `${t}_${++shard.nextId}`;
         table(t).set(id, { ...row, _id: id });
         touch(writes, t, table(t).get(id));
         return id;

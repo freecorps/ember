@@ -18,11 +18,12 @@
 //   and an action's result. May be async: until it resolves the subscription keeps showing what it showed (or
 //   loading); a rejection is the subscription's error. Optimistic updates read and write the values it returns.
 // - `session`: `signOut` (`setAuth(undefined)`), `authExpired` (a refresh came back for nobody), `identityChanged` (an
-//   account switch) and `close`.
+//   account switch) and `close` (with the host of the client that closed: drop it).
 // - `attach` gives the plugin the host: `refresh()` forgets every value `result` returned and runs it again;
 //   `refresh(true)` (a lock) also drops the optimistic args `mutationArgs` returned for pending mutations.
 //
-// Without `plugins` none of this runs: no call, no allocation, the same behavior.
+// Without `plugins` none of this runs: no call, no allocation, the same behavior. The client takes ONE plugin;
+// `composePlugins(a, b, ...)` makes one of several (here, so an app with one plugin or none does not ship it).
 
 /** What a hook is told about the call it transforms. */
 export interface ClientPluginCall {
@@ -60,5 +61,44 @@ export interface ClientPlugin {
   restoredArgs?(wireArgs: Record<string, unknown>, call: ClientPluginCall): Record<string, unknown> | undefined;
   /** The value the app sees for `value` (or a promise of it). */
   result?(value: unknown, call: ClientPluginCall): unknown;
-  session?(event: ClientSessionEvent): void;
+  /** `host` is the client the event is about (the one `attach` gave): after `close` it is never used again. */
+  session?(event: ClientSessionEvent, host?: ClientPluginHost): void;
+}
+
+const isThen = (x: unknown): x is PromiseLike<unknown> => typeof (x as { then?: unknown } | null)?.then === "function";
+/** A step of `pipe` (method syntax: its parameter is checked bivariantly, so typed steps fit). */
+type Step = { f(x: unknown): unknown }["f"];
+/** `fs` applied in turn, each to the previous one's value or to what its promise resolves to. */
+const pipe = (v: unknown, fs: Step[]): unknown => fs.reduce<unknown>((x, f) => (isThen(x) ? x.then(f) : f(x)), v);
+
+/**
+ * Several plugins as one (`new EmberClient({ plugins: [composePlugins(a, b)] })`): args go through them in order
+ * (`a` first: the plugin nearest the app), results and restored args in reverse order; `attach` and `session` reach
+ * every one. The first `optimisticArgs` given stays synchronous whatever the later plugins do with the wire args (a
+ * plugin whose input is still a promise chains on it), so the optimistic update still runs at once.
+ */
+export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
+  if (ps.length === 1) return ps[0]!;
+  const rev = [...ps].reverse();
+  return {
+    name: ps.map((p) => p.name).join("+"),
+    attach: (h) => ps.forEach((p) => p.attach?.(h)),
+    queryArgs: (a, c) => ps.reduce((x, p) => (p.queryArgs ? p.queryArgs(x, c) : x), a),
+    mutationArgs: (a, c) =>
+      pipe(
+        { wireArgs: a },
+        ps.map((p) => (m: ClientPluginMutation) => {
+          const f = p.mutationArgs;
+          if (!f) return m;
+          const o = m.optimisticArgs;
+          const w = m.wireArgs;
+          const r = isThen(w) ? w.then((x) => f(x, c)) : f(w, c);
+          if (!isThen(r)) return { wireArgs: r.wireArgs, optimisticArgs: o ?? r.optimisticArgs };
+          return o ? { wireArgs: r.then((x) => x.wireArgs), optimisticArgs: o } : r;
+        }),
+      ) as ClientPluginMutation | Promise<ClientPluginMutation>,
+    restoredArgs: (a, c) => rev.reduce<Record<string, unknown> | undefined>((x, p) => (x && p.restoredArgs ? p.restoredArgs(x, c) : x), a),
+    result: (v, c) => pipe(v, rev.map((p) => (x: unknown) => (p.result ? p.result(x, c) : x))),
+    session: (e, h) => ps.forEach((p) => p.session?.(e, h)),
+  };
 }

@@ -8,7 +8,7 @@ export * from "./connectivity.ts";
 export * from "./files.ts";
 export type { Channel, ChannelMember, ChannelMessage, ChannelOptions, ChannelStatus } from "./channels.ts";
 export { multiTabSupported, type MultiTabOptions, type TabRole, type LockManagerLike, type BroadcastChannelLike, type BroadcastChannelConstructor } from "./multitab.ts";
-export type { ClientPlugin, ClientPluginCall, ClientPluginHost, ClientPluginMutation, ClientSessionEvent } from "./plugins.ts";
+export { composePlugins, type ClientPlugin, type ClientPluginCall, type ClientPluginHost, type ClientPluginMutation, type ClientSessionEvent } from "./plugins.ts";
 export type { ClientMessage, ServerMessage, Id, ErrorCode } from "./protocol.ts";
 export { PROTOCOL_VERSION } from "./protocol.ts";
 export type { RumOptions, RumMetric } from "./rum.ts";

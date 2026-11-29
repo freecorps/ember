@@ -3,7 +3,7 @@
 // results, mutation args (wire vs optimistic, async, call order, nothing plaintext stored), restored mutations,
 // session events and `refresh()`.
 import { describe, expect, it } from "vitest";
-import { anyApi, MemoryPendingStorage, watchPaginatedQuery, type ClientPlugin, type ClientPluginHost, type ClientSessionEvent, type FunctionReference, type PendingMutationRecord, type QuerySnapshot } from "../src/index.ts";
+import { anyApi, composePlugins, MemoryPendingStorage, watchPaginatedQuery, type ClientPlugin, type ClientPluginHost, type ClientSessionEvent, type FunctionReference, type PendingMutationRecord, type QuerySnapshot } from "../src/index.ts";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
 type Msg = { _id: string; channel: string; body: string };
@@ -93,8 +93,13 @@ describe.each([false, true])("plugins (async: %s)", (async) => {
     // A rowdiff patch (many rows, one edited) is decoded whole.
     for (let i = 0; i < 30; i++) s.mutateDirect(SHARD, "messages:post", { channel: "c", body: rot(`row ${i}`) });
     await until(() => a.last()?.value?.length === 31);
+    const sock = s.open(SHARD)[0]!;
+    const before = sock.received.length;
     s.mutateDirect(SHARD, "messages:edit", { id: posted._id, body: rot("edited") });
     await until(() => a.last()?.value?.[0]?.body === "edited");
+    // It came as a per-row diff (not a full value) and was decoded whole.
+    const patches = sock.received.slice(before).filter((m) => m !== "pong" && m.t === "patch") as Array<{ changes: Array<{ diff?: unknown; value?: unknown }> }>;
+    expect(patches.flatMap((p) => p.changes).some((ch) => ch.diff !== undefined && ch.value === undefined)).toBe(true);
     expect(a.last()!.value!.slice(1).every((m, i) => m.body === `row ${i}`)).toBe(true);
     expect(await client.query(api.messages.docs, { channel: "c" })).toHaveLength(31);
     expect((await client.query(api.messages.docs, { channel: "c" }))[0]!.body).toBe("edited");
@@ -126,7 +131,16 @@ describe.each([false, true])("plugins (async: %s)", (async) => {
     expect(a.last()!.value!.map((m) => m.body)).toEqual(["first", "second"]);
 
     const failing = makeClient(s, {
-      plugins: [{ name: "no", mutationArgs: () => (async ? Promise.reject(new Error("refused")) : Promise.reject(new Error("refused"))) }],
+      plugins: [
+        {
+          name: "no",
+          mutationArgs: () => {
+            // Sync: a throw; async: a rejected promise.
+            if (!async) throw new Error("refused");
+            return Promise.reject(new Error("refused"));
+          },
+        },
+      ],
     });
     await expect(failing.mutation(api.messages.post, { channel: "c", body: "x" })).rejects.toThrow("refused");
     expect(failing.connectionState().pendingMutations).toBe(0);
@@ -214,17 +228,95 @@ describe("plugins: lifecycle", () => {
     client.close();
   });
 
-  it("several plugins compose: args in order, results in reverse order", async () => {
+  it("several plugins compose (composePlugins): args in order, results in reverse order; two in `plugins` throw", async () => {
     const s = server();
     const tag = (t: string): ClientPlugin => ({
       name: t,
       mutationArgs: (a) => ({ wireArgs: { ...a, body: `${a.body}>${t}` } }),
       result: (v) => (v && typeof v === "object" && "body" in v ? { ...v, body: `${(v as Msg).body}<${t}` } : v),
     });
-    const client = makeClient(s, { plugins: [tag("a"), tag("b")] });
+    const client = makeClient(s, { plugins: [composePlugins(tag("a"), tag("b"))] });
     const r = await client.mutation(api.messages.post, { channel: "c", body: "x" });
     expect(s.rows(SHARD, "messages")[0]!.body).toBe("x>a>b");
     expect(r.body).toBe("x>a>b<b<a");
+    client.close();
+    // Never one of them silently dropped.
+    expect(() => makeClient(s, { plugins: [tag("a"), tag("b")] })).toThrow(/composePlugins/);
+  });
+
+  it("composePlugins keeps the first plugin's optimisticArgs synchronous when its wire args are a promise (CodeRabbit)", async () => {
+    const s = server();
+    // The E2EE plugin's shape: an id generated now (optimistic args), the wire args sealed later.
+    const first: ClientPlugin = { name: "seal", mutationArgs: (a) => ({ wireArgs: new Promise((r) => setTimeout(() => r({ ...a, body: rot(a.body as string) }), 20)), optimisticArgs: { ...a, body: `${a.body}!` } }) };
+    // Its answer a promise (the case that hid the first one's optimistic args).
+    const second: ClientPlugin = { name: "tag", mutationArgs: (a) => Promise.resolve({ wireArgs: { ...a, body: `${a.body}#` } }) };
+    const client = makeClient(s, { plugins: [composePlugins(first, second)] });
+    const a = collect<Msg[]>();
+    client.subscribe(api.messages.docs, { channel: "c" }, {}, a.cb);
+    await until(() => a.last()?.status === "success");
+    const seen: string[] = [];
+    const done = client.mutation(api.messages.post, { channel: "c", body: "hi" }, { optimisticUpdate: (store, args) => void seen.push((args as { body: string }).body) });
+    // At once, with the first plugin's optimistic args.
+    expect(seen).toEqual(["hi!"]);
+    await done;
+    expect(s.rows(SHARD, "messages")[0]).toMatchObject({ body: "uv#" });
+    client.close();
+  });
+
+  it("a later mutation's rejected wire args are handled at once, and async optimistic args re-run the update (CodeRabbit)", async () => {
+    const s = server();
+    let n = 0;
+    const plugin: ClientPlugin = {
+      name: "slow",
+      mutationArgs: (a) =>
+        ++n === 1
+          ? { wireArgs: new Promise((r) => setTimeout(() => r(a), 40)) }
+          : n === 2
+            ? { wireArgs: Promise.reject(new Error("refused")) }
+            : Promise.resolve({ wireArgs: a, optimisticArgs: { ...a, body: "late" } }),
+    };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const client = makeClient(s, { plugins: [plugin] });
+      const a = collect<Msg[]>();
+      client.subscribe(api.messages.docs, { channel: "c" }, {}, a.cb);
+      await until(() => a.last()?.status === "success");
+      const one = client.mutation(api.messages.post, { channel: "c", body: "one" });
+      const two = client.mutation(api.messages.post, { channel: "c", body: "two" });
+      await tick(10);
+      expect(unhandled).toEqual([]);
+      await one;
+      await expect(two).rejects.toThrow("refused");
+      // The update first runs with the app's args, then again with the plugin's (async) optimistic args.
+      // Kept pending (the server does not see it yet): the overlay is what shows.
+      s.open(SHARD)[0]!.holdIncoming();
+      const update = (store: Parameters<NonNullable<Parameters<typeof client.mutation>[2]>["optimisticUpdate"] & {}>[0], args: { body: string }) =>
+        store.updateQuery(api.messages.docs, { channel: "c" }, (cur) => [...cur, { _id: "tmp", channel: "c", body: args.body }]);
+      client.mutation(api.messages.post, { channel: "c", body: "early" }, { optimisticUpdate: update }).catch(() => {});
+      expect(a.last()!.value!.at(-1)!.body).toBe("early");
+      await until(() => a.last()!.value!.some((m) => m.body === "late"));
+      client.close();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("optimistic updates find a query by its args after queryArgs; fetchForHydration sends and keys them the same (CodeRabbit)", async () => {
+    const s = server();
+    const upper: ClientPlugin = { name: "upper", queryArgs: (a) => ("channel" in a ? { ...a, channel: String(a.channel).toUpperCase() } : a) };
+    s.mutateDirect(SHARD, "messages:post", { channel: "C", body: "stored" });
+    const client = makeClient(s, { plugins: [upper] });
+    const a = collect<Msg[]>();
+    client.subscribe(api.messages.docs, { channel: "c" }, {}, a.cb);
+    await until(() => a.last()?.value?.length === 1);
+    s.open(SHARD)[0]!.holdIncoming();
+    client.mutation(api.messages.post, { channel: "C", body: "new" }, { optimisticUpdate: (store) => store.updateQuery(api.messages.docs, { channel: "c" }, (cur) => [...cur, { _id: "tmp", channel: "C", body: "optimistic" }]) }).catch(() => {});
+    expect(a.last()!.value!.map((m) => m.body)).toContain("optimistic");
+    const h = await client.fetchForHydration(api.messages.docs, { channel: "c" });
+    expect(h.args).toEqual({ channel: "C" });
+    expect((h.value as Msg[])[0]!.body).toBe("stored");
     client.close();
   });
 });

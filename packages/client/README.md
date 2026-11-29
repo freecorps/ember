@@ -92,8 +92,12 @@ args, shard key or URL). A session that is not drawn loads and measures nothing.
 (sync), `mutationArgs` (wire args, possibly a promise, plus the args the optimistic update sees, in memory only),
 `restoredArgs`, `result` (every value the server hands over, after `patch`/`rowdiff`/`vdiff` are applied to the wire
 value; sync or a promise) and `session` (`signOut`, `authExpired`, `identityChanged`, `close`); `attach(host)` gives
-`host.refresh(lock?)`. Mutations keep their call order; the pending queue and every cache keep the wire values.
-Without plugins nothing of this runs. The end-to-end encryption plugin (`@freecorps/ember-e2ee/client`) is one.
+`host.refresh(lock?)`. Mutations keep their call order; the pending queue, the snapshot cache and the offline
+storage keep the wire values (what a plugin keeps in memory is its own: the E2EE plugin's decryption cache, and
+TanStack Query's cache with `@freecorps/ember-react-query`, hold decoded values until a lock). The client takes one
+plugin; compose several with `composePlugins(a, b)` (args in order, results in reverse order; out of the bundle of an
+app that does not call it). Without plugins nothing of this runs. The end-to-end encryption plugin
+(`@freecorps/ember-e2ee/client`) is one.
 
 ## Several tabs: `multiTab`
 
