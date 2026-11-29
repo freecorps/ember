@@ -622,7 +622,8 @@ export type InboundScreenInput = {
  * The answer of `hooks.onScreen`: `spam` files the message as spam (a new conversation in Spam, no auto-reply; the
  * message's `spam` says `{ reason: "filter", category, score, signals }`), `reject` refuses it before anything is
  * stored. `null` (or anything else): filed as usual. `category` (e.g. "phishing") and `signals` (why) are the app's
- * words, kept for its clients.
+ * words, kept for its clients, IN CLEAR on the message even when it is sealed (`zeroAccess`): never quote the
+ * message's content in them.
  */
 export type InboundScreenVerdict = { action: "spam" | "reject"; category: string; score?: number; signals?: string[] } | null;
 
@@ -1002,14 +1003,19 @@ function ingest(ctx: Ctx, a: IngestArgs) {
   return { ...event, autoReplyId };
 }
 
+/** `E2EE_FILE_CONTENT_TYPE` of `@freecorps/ember-e2ee/files` (not imported: e2ee is an optional peer). */
+const SEALED_FILE_TYPE = "application/vnd.ember.e2ee-file";
+
 /**
  * Sanity checks of a sealed message (the server cannot authenticate it; the client's open does): an `hpke-*` envelope
- * shape, no content in clear, its `files` exactly the message's file ids.
+ * shape, no content in clear (subject, text, HTML, an attachment's name or real content type), its `files` exactly the
+ * message's file ids.
  */
 function checkSealed(a: IngestArgs): void {
   const e = a.sealed as { __e2ee?: unknown; wkm?: unknown; files?: unknown };
   if (typeof e !== "object" || e === null || e.__e2ee !== 1 || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768")) fail("ValidationError", "sealed: not a zero-access envelope");
   if (a.subject || a.text || a.html || !a.id) fail("ValidationError", "sealed: content in clear beside the envelope");
+  if (a.attachments.some((x) => x.filename !== "" || x.contentType !== SEALED_FILE_TYPE)) fail("ValidationError", "sealed: an attachment's name or type in clear beside the envelope");
   const ids = [...(a.raw ? [a.raw] : []), ...a.attachments.map((x) => x.file)].map(String).sort();
   const bound = Array.isArray(e.files) ? [...(e.files as string[])].sort() : [];
   if (ids.length !== bound.length || ids.some((x, i) => x !== bound[i])) fail("ValidationError", "sealed: its files are not the message's");

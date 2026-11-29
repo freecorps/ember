@@ -31,6 +31,7 @@ import type { FileId } from "@freecorps/ember-server";
 import type { E2eeEnvelope, E2eeKeyResolver, E2eeOpenKey } from "@freecorps/ember-e2ee";
 import { openEnvelope } from "@freecorps/ember-e2ee";
 import { E2EE_FILE_CONTENT_TYPE, fileRef, openFileBytes, sealFileBytes, type E2eeFileRef } from "@freecorps/ember-e2ee/files";
+import { parseGrant, type GrantBody, type SignedGrant } from "@freecorps/ember-e2ee/grants";
 import { sealToPublicKey, type E2eePublicWkm } from "@freecorps/ember-e2ee/seal";
 import { escapeHtml } from "./template.ts";
 
@@ -127,18 +128,49 @@ export async function openInboundMessage(
 /** Opens one sealed attachment (or the raw `.eml`) from its bytes (`openFileBytes`). */
 export const openInboundFile = (sealed: Uint8Array, ref: E2eeFileRef): Promise<Uint8Array> => openFileBytes(sealed, ref);
 
+/** Crockford base32 (no I, L, O, U): what `generateLinkPassword` draws from. */
+const PASSWORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/**
+ * A link password to share out of band (by phone, in person, another channel): 16 characters of Crockford base32
+ * (80 bits) in groups of 4, `XXXX-XXXX-XXXX-XXXX`. Use it, not one a person makes up: the server that sends the email
+ * holds the `#k=` key AND the grant's scrypt parameters, so it can guess the password offline; scrypt (64 MiB) slows each
+ * guess, it does not make a short or common password safe. At least 60 bits; this gives 80.
+ */
+export function generateLinkPassword(): string {
+  const b = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  let out = "";
+  for (let i = 0; i < 16; i++) out += (i && i % 4 === 0 ? "-" : "") + PASSWORD_ALPHABET[b[i]! & 31];
+  return out;
+}
+
 /**
  * The text and HTML of an email that carries an encrypted item as a link (`#k=…`) instead of its content: what
- * `Email.send` / `lib:send` gets as `text` / `html`. The server sending it sees the link: pass `passwordProtected: true`
- * for a link grant made with a password (shared out of band), or `allowWithoutPassword: true` to accept that the
- * server can open the item.
+ * `Email.send` / `lib:send` gets as `text` / `html`. The server sending it sees the link, so the link must have a
+ * password: pass the link's `grant` (the `SignedGrant` of `createLinkGrant`, or its parsed body) and it is checked to
+ * hold one (`target.scrypt`); `passwordProtected: true` without the grant is refused (a claim nobody checks). Make the
+ * password with `generateLinkPassword()` (80 bits) and share it out of band: the server can guess a weak one offline.
+ * `allowWithoutPassword: true` accepts that the server can open the item.
  */
-export function secureLinkEmail(o: { url: string; passwordProtected: boolean; allowWithoutPassword?: boolean; sender?: string; note?: string; expiresAt?: number }): { text: string; html: string } {
+export function secureLinkEmail(o: {
+  url: string;
+  grant?: SignedGrant | Pick<GrantBody, "target">;
+  passwordProtected?: boolean;
+  allowWithoutPassword?: boolean;
+  sender?: string;
+  note?: string;
+  expiresAt?: number;
+}): { text: string; html: string } {
   if (!/^https:\/\/[^\s#]+#k=[A-Za-z0-9_-]+$/.test(o.url)) throw new Error("email e2ee: url must be an https link with its key in the fragment (#k=…)");
-  if (!o.passwordProtected && o.allowWithoutPassword !== true) throw new Error("email e2ee: a link without a password is readable by the server that sends it; set a link password or allowWithoutPassword: true");
+  const target = o.grant === undefined ? undefined : "body" in o.grant && o.grant.body instanceof Uint8Array ? parseGrant(o.grant as SignedGrant).target : (o.grant as Pick<GrantBody, "target">).target;
+  if (target !== undefined && target.kind !== "link") throw new Error("email e2ee: grant is not a link grant");
+  const hasPassword = target?.kind === "link" && typeof target.scrypt === "string";
+  if (o.passwordProtected === true && target === undefined) throw new Error("email e2ee: passwordProtected needs the link's grant (grant) to check that it has a password");
+  if (o.passwordProtected === true && !hasPassword) throw new Error("email e2ee: the link grant has no password (target.scrypt)");
+  if (!hasPassword && o.allowWithoutPassword !== true) throw new Error("email e2ee: a link without a password is readable by the server that sends it; set a link password or allowWithoutPassword: true");
   const who = o.sender ? `${o.sender} sent you an encrypted message.` : "You have an encrypted message.";
   const until = o.expiresAt ? ` The link expires on ${new Date(o.expiresAt).toUTCString()}.` : "";
-  const pw = o.passwordProtected ? " You need the password the sender gave you separately." : "";
+  const pw = hasPassword ? " You need the password the sender gave you separately." : "";
   const note = o.note ? `\n\n${o.note}` : "";
   const text = `${who}${note}\n\nOpen it here:\n${o.url}\n${pw}${until}`.trim();
   const html = `<p>${escapeHtml(who)}</p>${o.note ? `<p>${escapeHtml(o.note)}</p>` : ""}<p><a href="${escapeHtml(o.url)}">Open the encrypted message</a></p><p>${escapeHtml(`${pw}${until}`.trim())}</p>`;

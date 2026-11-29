@@ -278,14 +278,23 @@ defineApp().use(email, { config: { zeroAccess: { key: createFunctionHandle(inter
   The row keeps empty `subject` / `text` / `snippet` / `searchText` (nothing reaches the full-text index), placeholders
   for the files (id, sealed size, the sealed content type; no name) and the thread shows `(encrypted)`.
 - In clear, as routing metadata: addresses, Message-ID / References, authentication results, sizes, times. Threading
-  by subject is off for sealed mail. `hooks.onScreen` (if set) still sees the message at ingress, before sealing.
+  by subject is off for sealed mail. `hooks.onScreen` (if set) still sees the message at ingress, before sealing, and
+  its verdict's `category`, `score` and `signals` are kept **in clear** on the message (`spam`): never quote content
+  in them.
+- The `onInbound` event of a sealed message carries `sealed: true` (and an empty subject and snippet): declare
+  `sealed: v.optional(v.boolean())` in your hook's args, or the hook is refused for sealed mail (logged, the message is
+  still filed).
 - A mailbox that wants sealing but has no sealer (or no bucket, or a failure) **refuses** the message: never stored in clear.
 - `openInboundMessage(message, { key, scope })` opens it on a client with the private key (`provenance: "zero-access"`:
   anyone with the public key, the server included, could have sealed it; it is never a member's content);
   `openInboundFile(bytes, ref)` opens an attachment.
-- `secureLinkEmail({ url, passwordProtected })`: an email whose body is a `#k=` link to the item instead of its content.
-  The email goes through the server, which sees the link: without a link password (shared out of band) the server could
-  open the item, so it is refused unless `allowWithoutPassword: true`.
+- `secureLinkEmail({ url, grant })`: an email whose body is a `#k=` link to the item instead of its content. The email
+  goes through the server, which sees the link: without a link password the server could open the item, so it is
+  refused unless `allowWithoutPassword: true`. The password is checked on the link's `grant` (`target.scrypt`), never
+  taken on the caller's word (`passwordProtected: true` without the grant is refused). **Use
+  `generateLinkPassword()`** (80 bits, `XXXX-XXXX-XXXX-XXXX`) and share it out of band: the server holds the link key and
+  the grant's scrypt parameters, so it can guess a short or human-made password offline (scrypt slows each guess;
+  60 bits is the floor).
 
 ## Example
 

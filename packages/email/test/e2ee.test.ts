@@ -7,7 +7,7 @@ import { createFunctionHandle } from "@freecorps/ember-server";
 import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
 import { afterEach, describe, expect, test } from "vitest";
 import { email, SEALED_SUBJECT, setEmailZeroAccess } from "../src/index.ts";
-import { openInboundFile, openInboundMessage, secureLinkEmail, zeroAccessInbound } from "../src/e2ee.ts";
+import { generateLinkPassword, openInboundFile, openInboundMessage, secureLinkEmail, zeroAccessInbound } from "../src/e2ee.ts";
 import { inboxHarness, probe } from "./harness.ts";
 
 type H = ReturnType<typeof inboxHarness>;
@@ -94,6 +94,9 @@ describe("zero-access inbound", () => {
     for (const b of blobs.values()) expect(new TextDecoder().decode(b).includes(SECRET)).toBe(false);
     expect(h.query("@email/lib:search", { query: "Contrato" })).toEqual([]);
     const seen = h.query("app:seen", { kind: "inbound" }) as any[];
+    // The hook ran (once), told the message is sealed, and got nothing of its content.
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ sealed: true, subject: "(encrypted)", snippet: "" });
     expect(JSON.stringify(seen)).not.toContain(SECRET);
 
     // A client with the scope's private key opens it: zero-access provenance, files bound in the AAD.
@@ -130,18 +133,35 @@ describe("zero-access inbound", () => {
     const sealed = { __e2ee: 1, wkm: "hpke-x25519", files: [] };
     expect(() => h.ingest({ sealed, id: "email$messages_x" })).toThrow(/content in clear/);
     expect(() => h.ingest({ sealed: { ...sealed, wkm: "scope-aes-gcm" }, subject: "", text: "", id: "x" })).toThrow(/zero-access/);
+    // Review of PR 8 (N3): an attachment placeholder with a name or its real type in clear is content too.
+    const att = (filename: string, contentType: string) => ({ sealed: { ...sealed, files: ["_storage_a"] }, subject: "", text: "", id: "email$messages_y", attachments: [{ filename, contentType, file: "_storage_a", size: 10 }] });
+    expect(() => h.ingest(att("contrato-sigiloso.pdf", "application/vnd.ember.e2ee-file"))).toThrow(/name or type in clear/);
+    expect(() => h.ingest(att("", "application/pdf"))).toThrow(/name or type in clear/);
   });
 });
 
 describe("secureLinkEmail", () => {
   test("puts the #k= link in the body and refuses a link without a password unless told", () => {
     const url = "https://app.acme.test/s/g_1#k=abcDEF_-123";
-    const r = secureLinkEmail({ url, passwordProtected: true, sender: "Ana" });
+    const withPassword = { target: { kind: "link" as const, linkId: "g_1", scrypt: "scrypt$1$N=65536$r=8$p=1$c2FsdA" } };
+    const r = secureLinkEmail({ url, grant: withPassword, sender: "Ana" });
     expect(r.text).toContain(url);
     expect(r.html).toContain('href="https://app.acme.test/s/g_1#k=abcDEF_-123"');
     expect(r.text).toContain("password");
     expect(() => secureLinkEmail({ url, passwordProtected: false })).toThrow(/readable by the server/);
     expect(secureLinkEmail({ url, passwordProtected: false, allowWithoutPassword: true }).text).toContain(url);
-    expect(() => secureLinkEmail({ url: "https://app.acme.test/s?k=abc", passwordProtected: true })).toThrow(/fragment/);
+    expect(() => secureLinkEmail({ url: "https://app.acme.test/s?k=abc", grant: withPassword })).toThrow(/fragment/);
+  });
+
+  // Security review of PR 8 (S8): the password is checked on the grant, never taken on the caller's word.
+  test("passwordProtected is checked against the link grant; generateLinkPassword gives 80 bits", () => {
+    const url = "https://app.acme.test/s/g_1#k=abcDEF_-123";
+    expect(() => secureLinkEmail({ url, passwordProtected: true })).toThrow(/needs the link's grant/);
+    expect(() => secureLinkEmail({ url, passwordProtected: true, grant: { target: { kind: "link", linkId: "g_1" } } })).toThrow(/no password/);
+    expect(() => secureLinkEmail({ url, grant: { target: { kind: "link", linkId: "g_1" } } })).toThrow(/readable by the server/);
+    expect(() => secureLinkEmail({ url, grant: { target: { kind: "scope", scope: "org:acme", epoch: 1 } } })).toThrow(/not a link grant/);
+    const pw = generateLinkPassword();
+    expect(pw).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$/);
+    expect(new Set(Array.from({ length: 50 }, generateLinkPassword)).size).toBe(50);
   });
 });

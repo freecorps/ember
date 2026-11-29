@@ -27,7 +27,9 @@ import { Email, email, setEmailTransport, TransportError, type OutboundMessage }
 export const mail = new Email(anyComponents.email);
 export const schema = defineSchema({ tables: { users: defineTable({ email: v.string() }), seen: defineTable({ kind: v.string(), data: v.any() }) } });
 
-export const inboundArgs = { threadId: v.string(), messageId: v.string(), mailbox: v.string(), number: v.number(), newThread: v.boolean(), status: v.string(), from: v.any(), subject: v.string(), snippet: v.string(), autoSubmitted: v.boolean() };
+// `sealed`: what the event carries for a zero-access message; a hook whose args do not declare it is refused for
+// sealed mail ("Unexpected field"), and the component only logs that.
+export const inboundArgs = { threadId: v.string(), messageId: v.string(), mailbox: v.string(), number: v.number(), newThread: v.boolean(), status: v.string(), from: v.any(), subject: v.string(), snippet: v.string(), autoSubmitted: v.boolean(), sealed: v.optional(v.boolean()) };
 export const fns = {
   app: {
     signup: mutationGeneric({
