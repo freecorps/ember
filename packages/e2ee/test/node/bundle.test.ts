@@ -30,6 +30,7 @@ async function bundle(entry: string) {
  * plus ~10%. A regression past one fails here; raise a ceiling only on purpose, with the new measurement.
  *   /envelope 5.7 KiB, /seal 33.7 KiB, root (seal + open) 34.9 KiB, /crypto 44.4 KiB.
  * PR 3 (whole entries): /sigchain 39.7 KiB, /grants 50.4 KiB (scrypt and HPKE included), /keys 35.9 KiB.
+ * PR 9: /kt (the client verifier: sigchains, Merkle, SMT, STHs, the witness client) 45.3 KiB.
  */
 const KiB = 1024;
 const CEILINGS = {
@@ -40,6 +41,7 @@ const CEILINGS = {
   sigchain: 44 * KiB,
   grants: 55.5 * KiB,
   keys: 40 * KiB,
+  kt: 50 * KiB,
 } as const;
 
 const report = (name: string, b: { bytes: number; gzip: number }) => console.log(`${name}: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip (${b.gzip} B)`);
@@ -60,6 +62,7 @@ describe("bundle size", () => {
     ["@freecorps/ember-e2ee/sigchain (everything)", `export * from "@freecorps/ember-e2ee/sigchain";`, CEILINGS.sigchain],
     ["@freecorps/ember-e2ee/grants (everything)", `export * from "@freecorps/ember-e2ee/grants";`, CEILINGS.grants],
     ["@freecorps/ember-e2ee/keys (everything)", `export * from "@freecorps/ember-e2ee/keys";`, CEILINGS.keys],
+    ["@freecorps/ember-e2ee/kt (everything)", `export * from "@freecorps/ember-e2ee/kt";`, CEILINGS.kt],
   ] as const)("%s stays under its ceiling", async (name, src, ceiling) => {
     const b = await bundle(src);
     report(name, b);

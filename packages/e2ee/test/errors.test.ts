@@ -36,6 +36,10 @@ import {
 import { createLinkGrant, openLink, parseGrant } from "../src/grants.ts";
 import { linkRef, verifyUserSigchain } from "../src/sigchain.ts";
 import { append, makeUser, pub, signer } from "./chains.ts";
+import { signSth, verifyIdpAssertion } from "../src/kt/sth.ts";
+import { assertWitnessForMode, verifyUserWithKt } from "../src/kt/verify.ts";
+import { compareGossip } from "../src/kt/witness.ts";
+import { newLog } from "./kt-world.ts";
 
 const PLAINTEXT = "TOP-SECRET plaintext: the merger closes on Friday";
 const PASSPHRASE = "correct horse battery staple 42";
@@ -232,6 +236,18 @@ describe("errors never carry secrets", () => {
     const l = await createLinkGrant({ org: "acme", item: doc, kc: envelope.kc, dek, grantor: { userId: "ana", signer: signer(SIGNER) }, now: 1, verifiedOrg: org });
     expect((await openLink({ grant: l.grant, doc, envelope, fragmentKey: l.fragmentKey, now: 2 })).fields.body).toBe(PLAINTEXT);
     await check("E2eeDecryptFailed", () => openLink({ grant: l.grant, doc, envelope, fragmentKey: WRONG_FRAGMENT_KEY, password: PASSPHRASE, now: 2 }));
+    // Key Transparency: ids, issuers and jtis holding secrets never surface.
+    await check("KtUnauthenticatedHeadError", () =>
+      verifyIdpAssertion({ issuer: PASSPHRASE, jti: LINK_TOKEN, exp: 1, token: DEK }, { chain: "user", entity: PLAINTEXT, chainGen: 1, rootKey: pub(SIGNER) }, { [PASSPHRASE]: pub(SIGNER) }),
+    );
+    await check("KtWitnessRequired", () => assertWitnessForMode("strict", undefined));
+    const sthA = signSth({ logId: PLAINTEXT, treeSize: 1, logRoot: DEK, mapRoot: DEK, timestamp: 1 }, signer(SIGNER));
+    const sthB = signSth({ logId: PLAINTEXT, treeSize: 1, logRoot: DEK, mapRoot: SCOPE_KEY, timestamp: 1 }, signer(SIGNER));
+    await check("KtSplitViewDetected", () => compareGossip(sthA, sthB));
+    const ktLog = newLog("users");
+    ktLog.setLinks("user", PLAINTEXT, 1, u.chain);
+    ktLog.publish([{ chain: "user", entity: PLAINTEXT }], 1);
+    await check("KtSupersededKeyError", () => verifyUserWithKt(u.chain, { userId: "ana", verificationMode: "tofu-alert" }, { bundle: ktLog.bundle("user", "ana")!, logId: "users", verificationMode: "tofu-alert" }));
   });
 
   it("every error code was provoked", () => {

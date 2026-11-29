@@ -75,6 +75,21 @@
       "@freecorps/ember-source": "./src/auth.ts",
       "types": "./dist/auth.d.ts",
       "default": "./dist/auth.js"
+    },
+    "./kt": {
+      "@freecorps/ember-source": "./src/kt/index.ts",
+      "types": "./dist/kt/index.d.ts",
+      "default": "./dist/kt/index.js"
+    },
+    "./kt/witness": {
+      "@freecorps/ember-source": "./src/kt/witness-entry.ts",
+      "types": "./dist/kt/witness-entry.d.ts",
+      "default": "./dist/kt/witness-entry.js"
+    },
+    "./kt/core": {
+      "@freecorps/ember-source": "./src/kt/core-entry.ts",
+      "types": "./dist/kt/core-entry.d.ts",
+      "default": "./dist/kt/core-entry.js"
     }
   },
   "files": [

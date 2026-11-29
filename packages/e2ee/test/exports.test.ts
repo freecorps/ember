@@ -13,6 +13,9 @@ import * as keys from "../src/keys.ts";
 import * as grants from "../src/grants.ts";
 import * as component from "../src/component.ts";
 import * as auth from "../src/auth.ts";
+import * as kt from "../src/kt/index.ts";
+import * as ktWitness from "../src/kt/witness-entry.ts";
+import * as ktCore from "../src/kt/core-entry.ts";
 
 const ENVELOPE = ["E2EE_ALG", "E2EE_IV_LENGTH", "E2EE_KC_LENGTH", "E2EE_LIMITS", "E2EE_TAG_LENGTH", "E2EE_VERSION", "E2EE_WKMS", "E2EE_WK_LENGTH", "e2eeEnvelopeValidator", "isE2eeEnvelope"];
 const SEAL = ["PUBLIC_KEY_LENGTH", "sealToPublicKey"];
@@ -44,6 +47,19 @@ const GRANTS = [
 ];
 const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2EE_MIN_RESET_DELAY_MS", "E2ee", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "functions", "vDirectoryMode"];
 const AUTH = ["DEFAULT_ADMIN_ROLES", "E2eeKeyring", "betterAuthOrgId", "betterAuthRole", "clearKeysOnIdentityChange", "e2eeAuthTriggers", "hasRole", "rolesOf"];
+const KT = [
+  "KT_GOSSIP_CHANNEL", "KT_SPLIT_VIEW_REASONS", "KT_SUPERSEDED_REASONS", "KT_UNAUTHENTICATED_REASONS", "KT_WITNESS_REASONS", "MAX_LOG_ID_BYTES", "SMT_DEPTH", "SMT_EMPTY",
+  "assertWitnessForMode", "compareGossip", "decodeGossip", "decodeSmtProof", "directoryLogId", "encodeGossip", "encodeMapEntry", "encodeSmtProof", "httpWitness", "isLogId",
+  "isMapEntry", "isSignedSth", "issueIdpAssertion", "ktCovers", "ktLeafData", "ktLeafHash", "ktPinFromJSON", "ktPinToJSON", "logNamespace", "mapEntryHash", "mapKey",
+  "merkleEmptyRoot", "merkleLeafHash", "merkleNodeHash", "orgLogId", "sameSth", "smtRootAfter", "verifyIdpAssertion", "verifyMerkleConsistency", "verifyMerkleInclusion",
+  "verifyOrgWithKt", "verifySmtEntry", "verifySmtProof", "verifySthSignature", "verifyUserWithKt", "verifyWithKt",
+];
+const KT_WITNESS = ["createReferenceWitness", "httpWitness", "memoryWitnessStorage", "sqlWitnessStorage", "witnessHttpHandler"];
+const KT_CORE = [
+  "KT_LIMITS", "MemoryKtLog", "MemoryMerkleTree", "MemorySmt", "consistencyBetween", "directoryLogId", "emptyFrontier", "frontierAppend", "frontierRoot", "isFrontier",
+  "logNamespace", "merkleAppend", "merkleConsistencyProof", "merkleInclusionProof", "merkleRoot", "nextStep", "orgLogId", "proofBundle", "publishBatch", "signSth", "smtProve",
+  "smtPut", "smtStoredRoot", "sthAt", "submissionFrom",
+];
 const ROOT_ONLY = ["DEK_LENGTH", "E2EE_ERROR_CODES", "e2eeErrors", "envelopeContext", "isE2eeError", "openEnvelope", "openEnvelopeWithDek", "parseEnvelope", "sealEnvelope", "unwrapDek", "wrapDek"];
 
 /** Module-internal helpers that must never be reachable from an entry point. */
@@ -53,6 +69,7 @@ const INTERNAL = [
   "keyOf", "payloadDigest", "wrapWith", "unwrapWith", "decryptPayload", "encodeFields", "snapshotValue", "boundedFiles",
   "symWrap", "symUnwrap", "sigchainInvalid", "grantInvalid", "encode", "decode", "encodeLabeled", "decodeLabeled", "codecGuard", "CodecError",
   "authFailureAs", "requireActor", "checkPosition", "appendUserLink", "linkKeys", "wrapAad", "signGrant", "verifySigners", "parseGeneration",
+  "ktSplitView", "ktSuperseded", "ktUnauthenticated", "ktWitness", "ktOnAppend", "ktAssertionRefused", "checkBundle", "checkUpdate", "rowsOf",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();
@@ -67,13 +84,16 @@ describe("entry point surfaces", () => {
     ["@freecorps/ember-e2ee/grants", grants, GRANTS],
     ["@freecorps/ember-e2ee/component", component, COMPONENT],
     ["@freecorps/ember-e2ee/auth", auth, AUTH],
+    ["@freecorps/ember-e2ee/kt", kt, KT],
+    ["@freecorps/ember-e2ee/kt/witness", ktWitness, KT_WITNESS],
+    ["@freecorps/ember-e2ee/kt/core", ktCore, KT_CORE],
     ["@freecorps/ember-e2ee", root, [...ENVELOPE, ...SEAL, ...CRYPTO, ...SIGCHAIN, ...KEYS, ...GRANTS, ...ROOT_ONLY]],
   ] as const)("%s exports exactly its public API", (_name, mod, expected) => {
     expect(sorted(Object.keys(mod))).toEqual(sorted(expected));
   });
 
   it("no internal helper is reachable from any entry point", () => {
-    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth] as Array<Record<string, unknown>>) {
+    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore] as Array<Record<string, unknown>>) {
       for (const name of INTERNAL) expect(name in mod, name).toBe(false);
     }
   });

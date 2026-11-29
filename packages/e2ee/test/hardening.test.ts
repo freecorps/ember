@@ -604,7 +604,7 @@ describe("errors: internal helpers and closed labels", () => {
       }
     }
     expect(typeof root.isE2eeError).toBe("function");
-    expect(root.E2EE_ERROR_CODES.length).toBe(12);
+    expect(root.E2EE_ERROR_CODES.length).toBe(16);
   });
 
   it("a label outside its closed list never reaches data", () => {

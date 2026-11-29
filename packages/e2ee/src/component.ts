@@ -7,7 +7,8 @@
  * Topology (§5.4):
  * - the org's shard (`org:<orgId>`, where Better Auth's organization rows are replicated): `org_sigchain`,
  *   `org_state` (the server's cache of the chain's signers and policy), `scopes`, `scope_keyboxes`, `e2ee_grants`,
- *   `pending_revocations`, and the skeletons `migration_jobs` (PR 7) and `kt_org_log` (PR 9);
+ *   `pending_revocations`, the skeleton `migration_jobs` (PR 7), and the org's Key Transparency log (`kt_*`, PR 9:
+ *   `kt/log.ts`, opt-in with `config.kt`);
  * - the user directory, by `directoryMode` (install config, read by the `E2ee` helper):
  *   - `"replicated"` (default): `users`, `user_sigchain`, `user_devices` are `.replicated()`: written in
  *     `global:main` (`directory.*`), copied to every shard and read there locally (0 RTT: `email` inbound, inter-org);
@@ -66,6 +67,8 @@ import { parseGrant, grantTargetKey, type SignedGrant } from "./grants.ts";
 import { isOwnErrorCode } from "./errors.ts";
 import { idFits } from "./codec.ts";
 import { checkOrgLink, checkResetShape, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent } from "./sigchain.ts";
+import { directoryLogId, orgLogId } from "./kt/core.ts";
+import { ktAssertionRefused, ktFunctions, ktOnAppend, ktTables, vKtConfig, type KtConfig } from "./kt/log.ts";
 
 // ------------------------------------------------------------------------------------------------ schema
 
@@ -149,8 +152,8 @@ const schema = defineSchema({
     pending_revocations: defineTable({ orgId: v.string(), userId: v.string(), reason: v.string(), at: v.number(), resolvedSeq: v.optional(v.number()) }).index("by_user", ["orgId", "userId"]),
     /** Skeleton for PR 7 (`ember e2ee migrate`). */
     migration_jobs: defineTable({ orgId: v.string(), kind: v.string(), table: v.string(), state: v.string(), createdAt: v.number(), updatedAt: v.number() }).index("by_state", ["orgId", "state"]),
-    /** Skeleton for PR 9 (Key Transparency: the org's map leaves). */
-    kt_org_log: defineTable({ orgId: v.string(), chainGen: v.number(), seq: v.number(), hash: v.bytes(), at: v.number() }).index("by_pos", ["orgId", "chainGen", "seq"]),
+    /** Key Transparency (PR 9, `kt/log.ts`): the log of this shard's chains (the org's, or the directory's). */
+    ...ktTables,
 
     // ---- the user directory, `directoryMode: "replicated"` (written in global:main, read everywhere)
     users: defineTable(userFields).index("by_user", ["userId"]).replicated(),
@@ -195,6 +198,8 @@ const configValidator = v.optional(
     orgResetWithoutQuorum: v.optional(v.object({ delayMs: v.number() })),
     /** Caps (DoS, above all with `directoryMode: "replicated"`, where every link is copied to every shard). */
     limits: v.optional(v.object({ userLinks: v.optional(v.number()), linkBody: v.optional(v.number()) })),
+    /** Key Transparency (PR 9, `kt/log.ts`): absent, off (no row written). */
+    kt: vKtConfig,
   }),
 );
 export type E2eeConfig =
@@ -204,6 +209,7 @@ export type E2eeConfig =
       allowUserRecoveryReset?: boolean;
       orgResetWithoutQuorum?: { delayMs: number };
       limits?: { userLinks?: number; linkBody?: number };
+      kt?: KtConfig;
     }
   | undefined;
 
@@ -569,6 +575,8 @@ function appendUserLink(ctx: AnyCtx, t: DirTables, userId: string, link: SignedL
   const db = dbOf(ctx);
   const e = p.event as UserEvent;
   if (e.type === "recovery_reset" && (configOf(ctx).allowUserRecoveryReset !== true || !reauthenticated)) throw forbidden("recovery-reset");
+  // With `kt.idpKeys`, the IdP assertion of an `init` / `recovery_reset` is checked here too (the witness re-checks it).
+  if (ktAssertionRefused(ctx, p)) throw badRequest("assertion");
   const limits = limitsOf(ctx);
   if (p.body.length > limits.linkBody) throw badRequest("size");
   checkPosition(p, headOf(db, t.chain, "userId", userId));
@@ -585,6 +593,7 @@ function appendUserLink(ctx: AnyCtx, t: DirTables, userId: string, link: SignedL
     e.type === "init" || e.type === "recovery_reset" ? [e.masterKey] : !master ? null : e.type === "add_device" ? [master, e.signingKey] : e.type === "upgrade_pq" ? [master, e.masterKey] : [master];
   if (!signedBy || !linkSignedBy(p, signedBy)) throw badRequest("signature");
   db.insert(t.chain, { userId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: p.event.type, body: p.body, sigs: p.sigs, at: ctx.now, by: userId });
+  ktOnAppend(ctx, directoryLogId(t === SHARDED_DIR ? "sharded" : "replicated", userId), "user", userId);
   const base = { userId, chainGen: p.chainGen, seq: p.seq, head: p.hash, updatedAt: ctx.now, linkCount: linkCount + 1 };
   if (e.type === "init" || e.type === "recovery_reset") {
     const doc = { ...base, masterSuite: e.masterKey.suite, masterKeyId: signingKeyId(e.masterKey), masterKey: new Uint8Array(e.masterKey.publicKey), userKem: e.userKey.kem, userKey: new Uint8Array(e.userKey.publicKey), userKeyVersion: 1 };
@@ -872,6 +881,7 @@ export const functions = {
         // Any link taken (signed by a key the chain authorizes, or a reset) ends a pending reset.
         if (pending) db.delete(pending._id);
         db.insert("org_sigchain", { orgId: a.orgId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: e.type, body: p.body, sigs: p.sigs, at: c.now, by: a.actor.userId });
+        ktOnAppend(c, orgLogId(a.orgId), "org", a.orgId);
         if (cur) db.replace(cur._id, next);
         else db.insert("org_state", next);
         applyOrgLink(c, a.orgId, p);
@@ -1265,6 +1275,9 @@ export const functions = {
     }),
   },
 
+  /** Key Transparency (`kt/log.ts`): batches, proofs, submissions to the witness. */
+  kt: ktFunctions,
+
   /** `directoryMode: "replicated"`: call from `global:main` (writes elsewhere fail with `ReadOnlyTable`). */
   directory: directoryModule(REPLICATED_DIR),
   /** `directoryMode: "sharded"`: call from the app's function in `e2ee_dir:<userId>`. */
@@ -1280,7 +1293,7 @@ export const e2eeComponent = defineComponent({
 
 // ------------------------------------------------------------------------------------------------ helper
 
-type Ref<T extends "query" | "mutation"> = FunctionReference<T, "public">;
+type Ref<T extends "query" | "mutation" | "action"> = FunctionReference<T, "public">;
 type DirectoryApi = { append: Ref<"mutation">; links: Ref<"query">; user: Ref<"query">; devices: Ref<"query"> };
 
 /** What `components.<name>` of the e2ee component looks like (structural: any install name works). */
@@ -1289,6 +1302,7 @@ export interface E2eeComponentApi {
   keyboxes: { publish: Ref<"mutation">; forRecipients: Ref<"query"> };
   grants: { create: Ref<"mutation">; forItem: Ref<"query">; forUserOnItem: Ref<"query">; forTarget: Ref<"query">; version: Ref<"query">; revoke: Ref<"mutation">; openLink: Ref<"mutation"> };
   revocations: { memberChanged: Ref<"mutation">; pending: Ref<"query"> };
+  kt: { publish: Ref<"mutation">; sth: Ref<"query">; proof: Ref<"query">; consistency: Ref<"query">; submission: Ref<"query">; submit: Ref<"action"> };
   directory: DirectoryApi;
   shardedDirectory: DirectoryApi;
 }
@@ -1529,6 +1543,31 @@ export class E2ee {
     const reset = parseSigchainLink(link, "user").event.type === "recovery_reset";
     if (reset && this.options.recentAuth?.(ctx) !== true) throw forbidden("reauth");
     return ctx.runMutation(this.dir().append, { userId: me.subject, link, ...(reset ? { reauthenticated: true } : {}) }) as E2eeHead;
+  }
+
+  // ---- Key Transparency (PR 9; the install's `config.kt`)
+
+  /**
+   * What a member verifies this org's head with (`verifyOrgWithKt`): the org log's proof bundle (null before the
+   * first batch). `fromSize`: the client's pinned tree size (for the consistency proof). Call it in the org's shard.
+   */
+  ktOrgProof(ctx: HelperCtx, o: { fromSize?: number } = {}): unknown {
+    const { orgId } = this.actor(ctx);
+    return ctx.runQuery(this.component.kt.proof, { logId: orgLogId(orgId), chain: "org", entity: orgId, ...(o.fromSize !== undefined ? { fromSize: o.fromSize } : {}) });
+  }
+
+  /**
+   * What anyone verifies a user's head with (`verifyUserWithKt`). The directory's log lives where the directory is
+   * written: `global:main` (`replicated`: call it from a function there) or `e2ee_dir:<userId>` (`sharded`).
+   */
+  ktUserProof(ctx: Pick<HelperCtx, "runQuery">, userId: string, o: { fromSize?: number } = {}): unknown {
+    const logId = directoryLogId(this.options.directoryMode ?? "replicated", userId);
+    return ctx.runQuery(this.component.kt.proof, { logId, chain: "user", entity: userId, ...(o.fromSize !== undefined ? { fromSize: o.fromSize } : {}) });
+  }
+
+  /** A submission for a witness from `fromSize` (its `highestSth.treeSize`): self-authenticating, relay it as is. */
+  ktSubmission(ctx: Pick<HelperCtx, "runQuery">, logId: string, fromSize: number): unknown {
+    return ctx.runQuery(this.component.kt.submission, { logId, fromSize });
   }
 
   /** One page of a user's chain (latest generation) from the directory: in any shard when `replicated` (local copy). */
