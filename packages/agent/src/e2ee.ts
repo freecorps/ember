@@ -39,8 +39,8 @@ export function zeroAccessHistory(o: { key: (ctx: ActionCtx, thread: { threadId:
 export async function openAgentMessage(
   message: { _id: string; sealed?: unknown },
   o: { key: E2eeOpenKey | E2eeKeyResolver; scope: string; shard: string; table?: string },
-): Promise<{ role: MessageRole; parts: MessagePart[]; text: string; provenance: "zero-access" }> {
+): Promise<{ role: MessageRole; parts: MessagePart[]; text: string; error?: string; provenance: "zero-access" }> {
   const opened = await openEnvelope({ doc: { shard: o.shard, table: o.table ?? "agent$messages", docId: message._id }, envelope: message.sealed, key: o.key, expect: { scope: o.scope, wkm: ["hpke-x25519", "hpke-x25519-mlkem768"] } });
-  const f = opened.fields as { role: MessageRole; parts: MessagePart[]; text: string };
-  return { role: f.role, parts: f.parts, text: f.text, provenance: "zero-access" };
+  const f = opened.fields as { role: MessageRole; parts: MessagePart[]; text: string; error?: unknown };
+  return { role: f.role, parts: f.parts, text: f.text, ...(typeof f.error === "string" ? { error: f.error } : {}), provenance: "zero-access" };
 }

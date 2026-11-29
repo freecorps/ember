@@ -22,6 +22,7 @@ import {
   defineTable,
   EmberError,
   paginationOptsValidator,
+  sha256Hex,
   v,
   type ComponentCtx,
   type DataModelFromSchema,
@@ -242,12 +243,31 @@ function publicMessage(m: MessageDoc): AgentMessage {
   if (m.finishReason !== undefined) out.finishReason = m.finishReason;
   if (m.error !== undefined) out.error = m.error;
   if (m.metadata !== undefined) out.metadata = m.metadata;
-  if (m.sealed !== undefined) {
+  // Sealed AND nothing of it left in clear: a message that got new content after its seal (a retry before 0.11) is
+  // not labelled zero-access, the sealer replaces its stale seal.
+  if (m.sealed !== undefined && !clearContent(m)) {
     out.sealed = m.sealed;
     out.zeroAccess = true;
   }
   return out;
 }
+
+// ------------------------------------------------------------------------------------------------ zero-access seal
+
+const FINISHED = new Set<MessageStatus>(["success", "failed", "aborted"]);
+/** Messages `sealTurn` takes per call (the action loops while the query says there are more). */
+const SEAL_BATCH = 50;
+
+/** Content of the row still in clear (what a seal moves into `sealed`): text, non-file parts or the error. */
+const clearContent = (m: MessageDoc) => m.text !== "" || m.parts.some((p) => p.type !== "file") || (m.sealed === undefined && m.error !== undefined);
+/** A finished message whose content is not sealed yet: never sealed, or with new content after its seal. */
+const needsSeal = (m: MessageDoc) => FINISHED.has(m.status) && (m.sealed === undefined || clearContent(m));
+/**
+ * What `sealTurn` compares before it writes a seal (the CAS of `turnToSeal` → `sealTurn`): the whole content, so a
+ * retry or an edit in between (even one with the same text and part count) leaves the row for the next call.
+ */
+const contentHash = (m: MessageDoc) =>
+  sha256Hex(JSON.stringify([m.status, m.role, m.parts, m.text, m.error ?? null, m.sealed === undefined], (_k, x: unknown) => (typeof x === "bigint" ? `${x}n` : x)));
 
 function publicThread(t: ThreadDoc): AgentThread {
   const out: AgentThread = { _id: t._id, _creationTime: t._creationTime, status: t.status, usage: t.usage, updatedAt: t.updatedAt };
@@ -616,27 +636,35 @@ export const functions = {
 
     /** Aborts the pending/streaming messages of a thread, or one message. Returns how many. */
     abort: mutation({
-      args: { threadId: v.optional(v.string()), messageId: v.optional(v.string()), reason: v.optional(v.string()) },
+      /**
+       * `seal` (the `Agent` sends it with `zeroAccessHistory`): the generation action is scheduled once more, so the
+       * aborted turn is sealed even when no run is left to do it (aborted before it started, or its isolate died).
+       */
+      args: { threadId: v.optional(v.string()), messageId: v.optional(v.string()), reason: v.optional(v.string()), seal: v.optional(v.boolean()) },
       returns: v.number(),
       handler: (ctx, a) => {
         const reason = a.reason ?? "aborted";
+        const stopped: MessageDoc[] = [];
         if (a.messageId !== undefined) {
           const m = message(ctx, a.messageId);
           if (!m || (m.status !== "pending" && m.status !== "streaming")) return 0;
           stop(ctx, m, reason);
-          return 1;
-        }
-        if (a.threadId === undefined) throw new EmberError("ValidationError", "agent: abort needs threadId or messageId");
-        const t = thread(ctx, a.threadId);
-        if (!t) return 0;
-        let n = 0;
-        for (const status of ["pending", "streaming"] as const) {
-          for (const m of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t._id).eq("status", status)).collect()) {
-            stop(ctx, m, reason);
-            n++;
+          stopped.push(m);
+        } else {
+          if (a.threadId === undefined) throw new EmberError("ValidationError", "agent: abort needs threadId or messageId");
+          const t = thread(ctx, a.threadId);
+          if (!t) return 0;
+          for (const status of ["pending", "streaming"] as const) {
+            for (const m of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t._id).eq("status", status)).collect()) {
+              stop(ctx, m, reason);
+              stopped.push(m);
+            }
           }
         }
-        return n;
+        // One run seals the whole thread (`turnToSeal`): its `start` finds the message aborted and only seals.
+        const withAction = a.seal ? stopped.find((m) => m.action !== undefined) : undefined;
+        if (withAction?.action) schedule(ctx, withAction._id, withAction.action);
+        return stopped.length;
       },
     }),
 
@@ -648,7 +676,8 @@ export const functions = {
         const m = message(ctx, messageId);
         if (!m || m.role !== "assistant" || !m.action || (m.status !== "failed" && m.status !== "aborted")) return false;
         clearDeltas(ctx, m);
-        ctx.db.patch(m._id, { status: "pending", parts: [], text: "", error: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
+        // `sealed: undefined`: the seal held the content this retry discards; the new answer is sealed when it ends.
+        ctx.db.patch(m._id, { status: "pending", parts: [], text: "", error: undefined, sealed: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
         return true;
       },
     }),
@@ -703,22 +732,24 @@ export const functions = {
         const m = id ? ctx.db.get(id) : null;
         if (!m) return null;
         const name = (ctx as unknown as { component: { name?: string } }).component.name ?? "agent";
-        const done = new Set(["success", "failed", "aborted"]);
-        const messages = ctx.db
-          .query("messages")
-          .withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order))
-          .collect()
-          .filter((x) => x.sealed === undefined && done.has(x.status))
-          .map((x) => ({ _id: x._id, role: x.role, parts: x.parts, text: x.text }));
-        return { threadId: m.thread, ...(m.userId !== undefined ? { userId: m.userId } : {}), table: `${name.split("/").join("$")}$messages`, messages };
+        // The whole thread, not only this turn: a turn whose action died (isolate killed, CPU limit, a deploy), whose
+        // key lookup threw, or that was aborted outside a run is sealed by the next run of the thread.
+        const todo: MessageDoc[] = [];
+        for (const status of FINISHED) {
+          for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", status)).collect()) {
+            if (needsSeal(x)) todo.push(x);
+          }
+        }
+        const messages = todo.slice(0, SEAL_BATCH).map((x) => ({ _id: x._id, role: x.role, parts: x.parts, text: x.text, ...(x.error !== undefined ? { error: x.error } : {}), hash: contentHash(x) }));
+        return { threadId: m.thread, ...(m.userId !== undefined ? { userId: m.userId } : {}), table: `${name.split("/").join("$")}$messages`, messages, more: todo.length > SEAL_BATCH };
       },
     }),
     /**
-     * `zeroAccessHistory`: replaces each message's content by its seal, if it is still the content that was sealed
-     * (a retry or an edit in between: skipped). Returns how many were sealed.
+     * `zeroAccessHistory`: replaces each message's content (text, non-file parts, error) by its seal, if it is still
+     * the content that was sealed (`hash` of `turnToSeal`; a retry or an edit in between: skipped). Returns how many.
      */
     sealTurn: mutation({
-      args: { items: v.array(v.object({ id: v.string(), text: v.string(), parts: v.number(), sealed: v.any() })) },
+      args: { items: v.array(v.object({ id: v.string(), hash: v.string(), sealed: v.any() })) },
       handler: (ctx, a) => {
         let n = 0;
         for (const it of a.items) {
@@ -726,8 +757,8 @@ export const functions = {
           const m = id ? ctx.db.get(id) : null;
           const e = it.sealed as { __e2ee?: unknown; wkm?: unknown } | null;
           if (!e || e.__e2ee !== 1 || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768")) throw new EmberError("ValidationError", "agent: sealTurn takes zero-access (hpke-*) envelopes");
-          if (!m || m.sealed !== undefined || m.text !== it.text || m.parts.length !== it.parts || (m.status !== "success" && m.status !== "failed" && m.status !== "aborted")) continue;
-          ctx.db.patch(m._id, { parts: m.parts.filter((p) => p.type === "file"), text: "", sealed: it.sealed });
+          if (!m || !needsSeal(m) || contentHash(m) !== it.hash) continue;
+          ctx.db.patch(m._id, { parts: m.parts.filter((p) => p.type === "file"), text: "", error: undefined, sealed: it.sealed });
           n++;
         }
         return n;

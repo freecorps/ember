@@ -3,6 +3,7 @@
 // with the private key opens them ("zero-access" provenance); later turns get no context from sealed messages.
 import { defineApp, defineSchema, mutationGeneric, paginationOptsValidator, queryGeneric, v } from "@freecorps/ember-server";
 import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
+import { sealToPublicKey } from "@freecorps/ember-e2ee/seal";
 import { describe, expect, test } from "vitest";
 import { Agent, agent, mockModel, vStreamArgs, type AgentModel, type ModelMessage } from "../src/index.ts";
 import { openAgentMessage, zeroAccessHistory } from "../src/e2ee.ts";
@@ -74,5 +75,137 @@ describe("zeroAccessHistory", () => {
     const ctx = JSON.stringify(seen.at(-1));
     expect(ctx).toContain("segunda");
     expect(ctx).not.toContain("sigilosa");
+  });
+});
+
+// Security review of PR 8 (B1, S1, N2): a retry, an abort outside a run, a run whose seal failed and a change between
+// `turnToSeal` and `sealTurn` never leave a finished message in clear, nor a stale seal labelled zero-access.
+describe("zeroAccessHistory: nothing finished stays in clear", () => {
+  let next: AgentModel = mockModel([{ text: "ok" }]);
+  let keyFails = false;
+  const swapped: AgentModel = { provider: "mock", modelId: "mock", stream: (r) => next.stream(r) };
+  const bank = new Agent(anyComponents.agent, {
+    name: "bank",
+    model: swapped,
+    action: "chat:generate",
+    retry: false,
+    zeroAccessHistory: zeroAccessHistory({
+      key: () => {
+        if (keyFails) throw new Error("key service down");
+        return { scope: "user:ana", epoch: 1, wkm: "hpke-x25519", publicKey: keys.publicKey };
+      },
+    }),
+  });
+  const fns = {
+    chat: {
+      createThread: mutationGeneric({ args: {}, handler: (ctx: any) => bank.createThread(ctx, { userId: "ana" }) }),
+      send: mutationGeneric({ args: { threadId: v.string(), text: v.string() }, handler: (ctx: any, a: any) => bank.sendMessage(ctx, a) }),
+      retry: mutationGeneric({ args: { messageId: v.string() }, handler: (ctx: any, a: any) => bank.retry(ctx, a.messageId) }),
+      abort: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => bank.abort(ctx, { threadId: a.threadId }) }),
+      messages: queryGeneric({ args: { threadId: v.string(), paginationOpts: paginationOptsValidator, streamArgs: vStreamArgs }, handler: (ctx: any, a: any) => bank.listMessages(ctx, a) }),
+      generate: bank.action(),
+    },
+  };
+  const key = { wkm: "hpke-x25519" as const, secretKey: keys.secretKey };
+  const open = (m: any) => openAgentMessage(m, { key, scope: "user:ana", shard: "global:main" });
+  const dump = (h: ReturnType<typeof harness>) =>
+    JSON.stringify(h.sql(`SELECT name FROM sqlite_master WHERE type = 'table'`).map((r: any) => h.sql(`SELECT * FROM "${r.name}"`)), (_k, x) => (x instanceof Uint8Array ? new TextDecoder().decode(x) : typeof x === "bigint" ? String(x) : x));
+  const list = (h: ReturnType<typeof harness>, threadId: string) => (h.query("chat:messages", { threadId, paginationOpts: page }) as { page: any[] }).page;
+  const setup = (o: { beforeMutation?: (name: string, args: unknown) => Promise<void> | undefined } = {}) => {
+    keyFails = false;
+    const h = harness({ schema: defineSchema({ tables: {} }), functions: fns, app: defineApp().use(agent), ...o });
+    return { h, threadId: h.mutate("chat:createThread", {}) as string };
+  };
+
+  test("retry of a sealed failed message: the new answer is sealed (not the old seal), the error too", async () => {
+    const { h, threadId } = setup();
+    next = mockModel([{ text: "parcial", error: "upstream boom 7731", errorStatus: 400 }]);
+    h.mutate("chat:send", { threadId, text: "pergunta" });
+    await h.tick();
+    const failed = list(h, threadId).find((m) => m.role === "assistant");
+    expect(failed).toMatchObject({ status: "failed", zeroAccess: true, text: "" });
+    expect(failed.error).toBeUndefined();
+    expect(await open(failed)).toMatchObject({ text: "parcial", error: "upstream boom 7731" });
+    expect(dump(h)).not.toContain("boom 7731");
+
+    next = mockModel([{ text: "SEGREDO-RETRY-4417" }]);
+    expect(h.mutate("chat:retry", { messageId: failed._id })).toBe(true);
+    // While pending the stale seal is gone: nothing labels the message zero-access with the old content.
+    expect(list(h, threadId).find((m) => m._id === failed._id).zeroAccess).toBeUndefined();
+    await h.tick();
+    const retried = list(h, threadId).find((m) => m._id === failed._id);
+    expect(retried).toMatchObject({ status: "success", zeroAccess: true, text: "" });
+    const opened = await open(retried);
+    expect(opened.text).toBe("SEGREDO-RETRY-4417");
+    expect(opened.error).toBeUndefined();
+    expect(dump(h)).not.toContain("SEGREDO-RETRY-4417");
+  });
+
+  test("an abort before the run started still seals the turn", async () => {
+    const { h, threadId } = setup();
+    h.mutate("chat:send", { threadId, text: "abortada 5512" });
+    expect(h.mutate("chat:abort", { threadId })).toBe(1);
+    await h.tick();
+    const msgs = list(h, threadId);
+    expect(msgs.map((m) => [m.role, m.status, m.zeroAccess])).toEqual([["assistant", "aborted", true], ["user", "success", true]]);
+    expect(dump(h)).not.toContain("5512");
+  });
+
+  test("a turn whose seal failed is sealed by the next run of the thread (any turn, not only its own)", async () => {
+    const { h, threadId } = setup();
+    next = mockModel([{ text: "primeira resposta 8812" }]);
+    keyFails = true;
+    h.mutate("chat:send", { threadId, text: "primeira pergunta 8811" });
+    // The generation succeeded: the seal's own error is the action's.
+    await expect(h.tick()).rejects.toThrow("key service down");
+    expect(dump(h)).toContain("8812");
+    keyFails = false;
+    next = mockModel([{ text: "ok" }]);
+    h.mutate("chat:send", { threadId, text: "segunda" });
+    await h.tick();
+    const msgs = list(h, threadId);
+    expect(msgs).toHaveLength(4);
+    expect(msgs.every((m) => m.zeroAccess === true && m.text === "")).toBe(true);
+    const all = dump(h);
+    expect(all).not.toContain("8811");
+    expect(all).not.toContain("8812");
+  });
+
+  test("a seal that fails after a failed generation never replaces the generation's error", async () => {
+    let boom = true;
+    const { h, threadId } = setup({ beforeMutation: (name) => (boom && name === "@agent/lib:finishStep" ? Promise.reject(new Error("finishStep rpc lost")) : undefined) });
+    next = mockModel([{ text: "x" }]);
+    keyFails = true;
+    h.mutate("chat:send", { threadId, text: "q" });
+    const errors: unknown[] = [];
+    const log = console.error;
+    console.error = (...a: unknown[]) => void errors.push(a.join(" "));
+    try {
+      await expect(h.tick()).rejects.toThrow("finishStep rpc lost");
+    } finally {
+      console.error = log;
+      boom = false;
+    }
+    expect(errors.join("\n")).toContain("key service down");
+  });
+
+  test("sealTurn skips a message whose content changed after turnToSeal (same text and part count)", async () => {
+    const { h, threadId } = setup();
+    next = mockModel([{ reasoning: "raciocinio A", error: "e", errorStatus: 400 }]);
+    keyFails = true;
+    h.mutate("chat:send", { threadId, text: "q" });
+    await expect(h.tick()).rejects.toThrow("key service down");
+    const failed = list(h, threadId).find((m) => m.role === "assistant");
+    expect(failed).toMatchObject({ status: "failed", text: "", parts: [{ type: "reasoning", text: "raciocinio A" }] });
+    const snap = h.query("@agent/lib:turnToSeal", { messageId: failed._id }) as { messages: Array<{ _id: string; hash: string }> };
+    const old = snap.messages.find((m) => m._id === failed._id)!;
+    // A retry finishes with other content of the same shape (text "", one reasoning part) before the seal lands.
+    next = mockModel([{ reasoning: "raciocinio B", error: "e", errorStatus: 400 }]);
+    h.mutate("chat:retry", { messageId: failed._id });
+    await expect(h.tick()).rejects.toThrow("key service down");
+    expect(list(h, threadId).find((m) => m._id === failed._id).parts).toEqual([{ type: "reasoning", text: "raciocinio B" }]);
+    const staleSeal = await sealToPublicKey({ doc: { shard: "global:main", table: "agent$messages", docId: failed._id }, scope: "user:ana", epoch: 1, wkm: "hpke-x25519", publicKey: keys.publicKey, fields: { role: "assistant", parts: [{ type: "reasoning", text: "raciocinio A" }], text: "" }, files: [] });
+    expect(h.mutate("@agent/lib:sealTurn", { items: [{ id: old._id, hash: old.hash, sealed: staleSeal }] })).toBe(0);
+    expect(list(h, threadId).find((m) => m._id === failed._id)).toMatchObject({ parts: [{ type: "reasoning", text: "raciocinio B" }] });
   });
 });

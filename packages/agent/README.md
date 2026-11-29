@@ -142,12 +142,25 @@ const assistant = new Agent(components.agent, { ..., zeroAccessHistory: zeroAcce
 ```
 
 When a turn finishes (success, failure or abort), each of its messages is sealed to the thread's scope **public** key
-(`hpke-*`) into `sealed`; `text` becomes empty and `parts` keeps only its file parts (their refcounts). The client opens
-them with `openAgentMessage(message, { key, scope, shard })`. Label these threads **zero-access, never E2EE**
-(`AgentMessage.zeroAccess`):
+(`hpke-*`) into `sealed`: text, parts and `error`; `text` becomes empty, `error` leaves the row and `parts` keeps only
+its file parts (their refcounts). The client opens them with `openAgentMessage(message, { key, scope, shard })` (it
+returns `error` too). `retry` drops the old seal and the new answer is sealed when it ends. Every run seals **every**
+finished message of the thread still in clear, not only its own turn, and `assistant.abort` schedules one more run to
+seal an aborted turn. Label these threads **zero-access, never E2EE** (`AgentMessage.zeroAccess`).
+
+Limits:
 - the model provider and the Worker see the prompt and the answer in transit;
 - while the turn runs, the prompt, the deltas and the answer are in clear in the shard; point-in-time recovery (30 days)
   and FTS segments not yet merged may keep them for a while;
+- a turn whose run never got to seal (the isolate died or hit the CPU limit, a deploy landed mid-stream, the `key`
+  lookup threw or returned null, an abort through `components.agent.lib.abort` directly instead of `assistant.abort`)
+  stays in clear **until the next run of that thread**. A message left `streaming` by a dead isolate is not finished:
+  abort it (`assistant.abort`) to seal it. For threads that may get no next turn, call `assistant.sealTurn(ctx,
+  messageId)` from your own action (a cron);
+- a seal that fails after the generation failed is logged and never replaces the generation's error; after a
+  successful generation its error is the action's;
+- thread `title`, `summary` and `metadata`, message `metadata`, `usage`, `model` and statuses stay in clear: do not put
+  secrets there (or seal them yourself);
 - sealed messages give the model no context in later turns: the client opens them and resends what the model should see;
 - file parts (uploads) stay as they were (encrypt them with `@freecorps/ember-e2ee/files` before attaching).
 

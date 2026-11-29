@@ -29,15 +29,15 @@ export interface AgentComponentApi {
     getMessage: Ref<"query", { messageId: string }, AgentMessage | null>;
     listMessages: Ref<"query", ListMessagesArgs, ListMessagesResult>;
     searchMessages: Ref<"query", { text: string; threadId?: string; userId?: string; limit?: number }, AgentMessage[]>;
-    abort: Ref<"mutation", { threadId?: string; messageId?: string; reason?: string }, number>;
+    abort: Ref<"mutation", { threadId?: string; messageId?: string; reason?: string; seal?: boolean }, number>;
     retry: Ref<"mutation", { messageId: string }, boolean>;
     start: Ref<"mutation", { messageId: string; recentMessages: number; search?: { limit: number } }, Started | null>;
     appendDelta: Ref<"mutation", { messageId: string; runId: string; seq: number; text: string }, boolean>;
     finishStep: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; usage?: Usage; finishReason?: string; model?: string; provider?: string }, { ok: boolean; toolMessageId?: string }>;
     toolResults: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; next: boolean; model?: string }, { ok: boolean; nextMessageId?: string }>;
     fail: Ref<"mutation", { messageId: string; runId: string; error: string; usage?: Usage; model?: string; provider?: string }, boolean>;
-    turnToSeal: Ref<"query", { messageId: string }, { threadId: string; userId?: string; table: string; messages: Array<{ _id: string; role: MessageRole; parts: MessagePart[]; text: string }> } | null>;
-    sealTurn: Ref<"mutation", { items: Array<{ id: string; text: string; parts: number; sealed: unknown }> }, number>;
+    turnToSeal: Ref<"query", { messageId: string }, { threadId: string; userId?: string; table: string; messages: Array<{ _id: string; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string }>; more: boolean } | null>;
+    sealTurn: Ref<"mutation", { items: Array<{ id: string; hash: string; sealed: unknown }> }, number>;
   };
 }
 
@@ -101,8 +101,10 @@ export interface AgentOptions {
   /**
    * Zero-access history (docs/design/e2ee.md §9.2 `agent`; `zeroAccessHistory()` of `@freecorps/ember-agent/e2ee`):
    * when a turn finishes (success, failure or abort), each of its messages is sealed to the thread's scope PUBLIC key
-   * and its text and parts are removed from the row. Honest limits: the model provider and the Worker see the prompt
-   * and the answer in transit; while the turn runs, prompt, deltas and answer sit in clear in the shard; the shard's
+   * and its text, parts and error are removed from the row (each run seals every finished message of the thread still
+   * in clear). Honest limits: the model provider and the Worker see the prompt and the answer in transit; while the
+   * turn runs, prompt, deltas and answer sit in clear in the shard, and a run that died before sealing leaves its turn
+   * in clear until the next run of the thread; thread title/summary/metadata stay in clear; the shard's
    * point-in-time recovery (30 days) and FTS segments not yet merged may still hold them; later turns get no context
    * from sealed messages (the client opens them and resends what the model should see). Label such threads
    * "zero-access", never "e2ee" (`AgentMessage.zeroAccess`).
@@ -146,6 +148,9 @@ export type SendMessageArgs = {
  * first). Each write is a mutation, an index write and an invalidation of the stream subscriptions: few and larger.
  */
 export const DEFAULT_MAX_CHARS = 4000;
+
+/** `sealTurn`: at most this many batches of `turnToSeal` per call (a long thread in clear is sealed over runs). */
+const SEAL_ROUNDS = 20;
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : typeof e === "string" ? e : JSON.stringify(e));
 
@@ -290,7 +295,7 @@ export class Agent {
   abort(ctx: SyncCtx, target: { threadId: string } | { messageId: string }, reason?: string): number;
   abort(ctx: AsyncCtx, target: { threadId: string } | { messageId: string }, reason?: string): Promise<number>;
   abort(ctx: AnyCtx, target: { threadId: string } | { messageId: string }, reason?: string) {
-    return mutate<number>(ctx, "abort", this.component.lib.abort, { ...target, ...(reason !== undefined ? { reason } : {}) });
+    return mutate<number>(ctx, "abort", this.component.lib.abort, { ...target, ...(reason !== undefined ? { reason } : {}), ...(this.options.zeroAccessHistory ? { seal: true } : {}) });
   }
 
   /** Runs a failed or aborted step again. */
@@ -315,32 +320,52 @@ export class Agent {
 
   /** Generates the response for a pending assistant message (what `action()` runs); with `zeroAccessHistory`, then seals the turn. */
   async run(ctx: ActionCtx, messageId: string): Promise<void> {
+    let failed = false;
     try {
       await this.generate(ctx, messageId);
+    } catch (e) {
+      failed = true;
+      throw e;
     } finally {
-      if (this.options.zeroAccessHistory) await this.sealTurn(ctx, messageId);
+      // After a failed generation the seal is best effort: its own error (the key lookup, the mutation) is logged and
+      // never replaces the generation's. The next run of the thread seals what this one left (`turnToSeal`).
+      if (this.options.zeroAccessHistory) {
+        if (failed) await this.sealTurn(ctx, messageId).catch((e: unknown) => console.error(`agent: sealing after a failed generation: ${errorText(e)}`));
+        else await this.sealTurn(ctx, messageId);
+      }
     }
   }
 
   /**
-   * `zeroAccessHistory`: seals the finished messages of `messageId`'s turn (the prompt and every step) to the thread's
-   * public key; a message being streamed, or changed meanwhile, is left for the next call. Returns how many were sealed.
+   * `zeroAccessHistory`: seals every finished message of `messageId`'s thread not sealed yet (this turn's prompt and
+   * steps, and what an earlier run left in clear: an action that died, a key lookup that threw, an abort) to the
+   * thread's public key: text, parts and `error`. A message being streamed, or changed meanwhile, is left for the
+   * next call. Returns how many were sealed. Call it from your own action (a cron) to seal a thread with no next turn.
    */
   async sealTurn(ctx: ActionCtx, messageId: string): Promise<number> {
     const za = this.options.zeroAccessHistory;
     if (!za) return 0;
-    const turn = await ctx.runQuery(this.component.lib.turnToSeal, { messageId });
-    if (!turn || !turn.messages.length) return 0;
-    const key = await za.key(ctx, { threadId: turn.threadId, ...(turn.userId !== undefined ? { userId: turn.userId } : {}) });
-    if (!key) return 0;
-    const items = await Promise.all(
-      turn.messages.map(async (m) => {
-        const files = m.parts.flatMap((p) => (p.type === "file" ? [String(p.file)] : []));
-        const sealed = await za.seal({ doc: { shard: ctx.shard, table: turn.table, docId: m._id }, key, fields: { role: m.role, parts: m.parts, text: m.text }, files });
-        return { id: m._id, text: m.text, parts: m.parts.length, sealed };
-      }),
-    );
-    return ctx.runMutation(this.component.lib.sealTurn, { items });
+    let n = 0;
+    for (let round = 0; round < SEAL_ROUNDS; round++) {
+      const turn = await ctx.runQuery(this.component.lib.turnToSeal, { messageId });
+      if (!turn || !turn.messages.length) return n;
+      const key = await za.key(ctx, { threadId: turn.threadId, ...(turn.userId !== undefined ? { userId: turn.userId } : {}) });
+      if (!key) return n;
+      const items = await Promise.all(
+        turn.messages.map(async (m) => {
+          const files = m.parts.flatMap((p) => (p.type === "file" ? [String(p.file)] : []));
+          const fields: Record<string, unknown> = { role: m.role, parts: m.parts, text: m.text };
+          if (m.error !== undefined) fields.error = m.error;
+          const sealed = await za.seal({ doc: { shard: ctx.shard, table: turn.table, docId: m._id }, key, fields, files });
+          return { id: m._id, hash: m.hash, sealed };
+        }),
+      );
+      const sealed = await ctx.runMutation(this.component.lib.sealTurn, { items });
+      n += sealed;
+      // Stop when nothing is left or nothing could be written (every one changed meanwhile: the next run takes them).
+      if (!turn.more || !sealed) return n;
+    }
+    return n;
   }
 
   private async generate(ctx: ActionCtx, messageId: string): Promise<void> {
