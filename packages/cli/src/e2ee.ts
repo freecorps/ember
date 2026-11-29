@@ -10,13 +10,18 @@
 //   project, it is the app's dependency, not the CLI's), shard after shard, acting `--as` the chain admin whose
 //   Master Identity Key the file holds (it signs the `legacy_import`s and the rekeyed grants).
 //
-// The key file (JSON, keep it offline; it is every key the run needs, nothing is sent to the server):
+// The key file (JSON, mode 0600, keep it offline; it is every key the run needs, nothing is sent to the server):
 //   { "version": 1, "orgId": "acme", "chainGen": 1, "userId": "ana",
 //     "scopes": [{ "scope": "org:acme", "epoch": 1, "kem": "x25519", "secret": "<base64url, 32 bytes>" }, ...],
 //     "signer": { "suite": "classic" | "pq-hybrid", "secretKey": "<base64url>" },
-//     "pin": <pinToJSON(...) of the org chain, optional> }
+//     "pin": <pinToJSON(...) of the org chain> }
+// The org chain the run acts on is verified against that pin (or --pin-file), or with Key Transparency against
+// --witness; a chain the server serves with neither is refused (it would pick the members the grants go to).
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { e2eeClientManifest } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
@@ -75,9 +80,17 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
   pollMs?: number;
   /** Client-side runs: the key file (see the module comment). */
   keyFile?: string;
-  /** Client-side runs: a witness to wait on for each `legacy_import` (`httpWitness`), or `noKt` (no witness). */
+  /**
+   * Client-side runs: the Key Transparency witness (`httpWitness`): the org chain is verified with it
+   * (`verifyOrgWithKt`) and each `legacy_import` waits for it; or `noKt` (an install without a KT log: refused by the
+   * runner when the org has one).
+   */
   witness?: string;
   noKt?: boolean;
+  /** Client-side runs: the org chain's pin (`pinToJSON`, a JSON file) when the key file carries none. */
+  pinFile?: string;
+  /** Client-side runs of a `scope: "user"` table: the document field holding its user (`user:<doc[field]>`). */
+  userField?: string;
   /** Client-side throttling: documents transformed at once, pause between batches (ms). */
   clientConcurrency?: number;
   delayMs?: number;
@@ -91,7 +104,7 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
 /** The parts of `@freecorps/ember-e2ee` the client side uses (structural: loaded at run time from the project). */
 export type E2eeModules = {
   runClientMigration(o: Record<string, unknown>): Promise<E2eeJob>;
-  E2eeKeyring: new () => { addScope(ref: { orgId: string; chainGen: number; scope: string; epoch: number }, secret: Uint8Array, kem: string): void };
+  E2eeKeyring: new () => { addScope(ref: { orgId: string; chainGen: number; scope: string; epoch: number }, secret: Uint8Array, kem: string): void; clear?(): void };
   collectSigchainPages(chain: "org", fetchPage: (fromSeq: number) => Promise<unknown>): Promise<{ links: unknown[] } | null>;
   verifyOrgSigchain(links: unknown[], o: Record<string, unknown>): unknown;
   pinFromJSON(x: unknown): unknown;
@@ -99,14 +112,26 @@ export type E2eeModules = {
   httpWitness?(url: string): unknown;
 };
 
-async function loadE2ee(): Promise<E2eeModules> {
-  // Variable specifiers: resolved at run time from the app's dependencies (the CLI does not depend on the e2ee package).
+/**
+ * `@freecorps/ember-e2ee` as the APP installs it (the CLI does not depend on it): its entry points resolved from the
+ * project's own `node_modules` (an `npx` / global CLI resolves bare imports from itself), through the package's
+ * `exports`; else (a monorepo where the CLI and the app share them) the CLI's own resolution.
+ */
+async function loadE2ee(projectDir: string): Promise<E2eeModules> {
   const entries = ["@freecorps/ember-e2ee/migrations", "@freecorps/ember-e2ee/keys", "@freecorps/ember-e2ee/sigchain", "@freecorps/ember-e2ee/kt"];
-  try {
-    const [m, k, s, kt] = (await Promise.all(entries.map((e) => import(e)))) as Array<Record<string, unknown>>;
+  const load = async (specs: string[]) => {
+    const [m, k, s, kt] = (await Promise.all(specs.map((e) => import(e)))) as Array<Record<string, unknown>>;
     return { ...m, ...k, ...s, ...kt } as unknown as E2eeModules;
+  };
+  try {
+    const req = createRequire(join(projectDir, "package.json"));
+    return await load(entries.map((e) => pathToFileURL(req.resolve(e)).href));
   } catch {
-    throw new Error("ember e2ee migrate (client side) needs @freecorps/ember-e2ee installed in the project (npm i @freecorps/ember-e2ee)");
+    try {
+      return await load(entries);
+    } catch {
+      throw new Error("ember e2ee migrate (client side) needs @freecorps/ember-e2ee installed in the project (npm i @freecorps/ember-e2ee)");
+    }
   }
 }
 
@@ -186,8 +211,24 @@ type KeyFile = { version: 1; orgId: string; chainGen: number; userId: string; sc
 
 const fromB64url = (s: string): Uint8Array => new Uint8Array(Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64"));
 
+/**
+ * Refuses a key file other users can read (POSIX: any group or other permission bit): it holds every scope secret
+ * and the admin's signing key. Windows has no such mode bits: not checked there.
+ */
+export function checkKeyFileMode(path: string, platform: NodeJS.Platform = process.platform): void {
+  if (platform === "win32") return;
+  let mode: number;
+  try {
+    mode = statSync(path).mode;
+  } catch {
+    throw new Error(`--key-file ${path}: not a readable file`);
+  }
+  if (mode & 0o077) throw new Error(`--key-file ${path} is readable by other users (mode ${(mode & 0o777).toString(8).padStart(4, "0")}): it holds every scope secret and the admin's signing key; chmod 600 ${path}`);
+}
+
 /** Reads and checks the key file (shape only: the keys prove themselves against the verified chain). */
 export function readKeyFile(path: string): KeyFile {
+  checkKeyFileMode(path);
   let k: KeyFile;
   try {
     k = JSON.parse(readFileSync(path, "utf8")) as KeyFile;
@@ -232,7 +273,8 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
   const t = e2eeTable(manifest, o.table);
   if (o.direction === "decrypt" && t.mode === "required") throw new Error(`--direction decrypt: ${o.table} is .e2ee({ mode: "required" }): deploy it as "optional" first (--allow-e2ee-downgrade)`);
   const side = e2eeSide(t, o.direction, o.keyFile);
-  if (o.direction === "encrypt" && side === "client" && !t.wkms.includes("scope-aes-gcm")) throw new Error(`${o.table} accepts no scope-aes-gcm: encrypt it on the server (without --key-file)`);
+  if (o.direction === "encrypt" && side === "client" && !t.wkms.includes("scope-aes-gcm"))
+    throw new Error(t.wkms.some((w) => w.startsWith("hpke-")) ? `${o.table} accepts no scope-aes-gcm: encrypt it on the server (without --key-file)` : `${o.table} accepts neither scope-aes-gcm nor an hpke-* mode: add one to .e2ee({ wkms }) first`);
   const shards = await shardsOf(o);
   const fn = (name: string) => `${mod}:${name}`;
   const args = { table: o.table, direction: o.direction, ...(o.batchSize !== undefined ? { batchSize: o.batchSize } : {}), ...(o.restart ? { restart: true } : {}) };
@@ -253,51 +295,88 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
 
   // The client side: keys from the key file, the run here.
   if (!o.keyFile) throw new Error(`--direction ${o.direction} of ${o.table} runs here with the keys: pass --key-file <file> (see \`ember e2ee --help\`)`);
-  if (!o.witness && !o.noKt) throw new Error("the client side publishes signed legacy_import events and waits for the Key Transparency witness to cover them: pass --witness <url>, or --no-kt for an install without a witness");
+  if (!o.witness && !o.noKt) throw new Error("the client side publishes signed legacy_import events and waits for the Key Transparency witness to cover them: pass --witness <url>, or --no-kt for an install without a KT log (refused when the org has one)");
+  if (o.witness && o.noKt) throw new Error("pass --witness <url> or --no-kt, not both");
+  const schemaTable = (manifest.schema.tables as Record<string, { e2ee?: { scope?: unknown; blindIndexes?: Record<string, { field: string; normalize?: string }> } }>)[o.table]!;
+  if (schemaTable.e2ee?.scope === "user" && !o.userField) throw new Error(`${o.table} is .e2ee({ scope: "user" }): pass --user-field <field>, the document field holding its user (each document is sealed under user:<doc[field]>)`);
   const keys = readKeyFile(o.keyFile);
   const as = o.as ?? keys.userId;
   if (as !== keys.userId) throw new Error(`--as ${as}: the key file's signer is ${keys.userId}'s`);
+  const pinJson = keys.pin ?? (o.pinFile ? readPinFile(o.pinFile) : undefined);
+  // Fail closed: with neither a pin nor a witness, the chain would be whatever the server serves (TOFU).
+  if (pinJson === undefined && !o.witness) throw new Error("the org chain needs a trust anchor: a pin (\"pin\" in the key file, or --pin-file <file>) or a Key Transparency witness (--witness <url>)");
   await confirmed(o);
-  const e2ee = o.e2ee ?? (await loadE2ee());
+  const e2ee = o.e2ee ?? (await loadE2ee(o.project.dir));
+  if (o.witness && (!e2ee.httpWitness || !e2ee.verifyOrgWithKt)) throw new Error("--witness: the installed @freecorps/ember-e2ee does not export httpWitness / verifyOrgWithKt (upgrade it)");
   const keyring = new e2ee.E2eeKeyring();
-  for (const s of keys.scopes) keyring.addScope({ orgId: keys.orgId, chainGen: keys.chainGen, scope: s.scope, epoch: s.epoch }, fromB64url(s.secret), s.kem);
+  const secrets: Uint8Array[] = [];
   const signer = { suite: keys.signer.suite, secretKey: fromB64url(keys.signer.secretKey) };
-  const pin = keys.pin !== undefined ? e2ee.pinFromJSON(keys.pin) : undefined;
   const outs: E2eeShardOutcome[] = [];
-  for (const shard of shards) {
-    const call = <T>(name: string, a: Record<string, unknown>) => adminCall<T>({ ...o, as }, name, a, shard);
-    const transport = { query: call, mutation: call, action: call };
-    try {
-      const links = async () => (await e2ee.collectSigchainPages("org", (fromSeq) => call(fn("orgLinks"), { fromSeq })))?.links ?? [];
-      const verify = async () => e2ee.verifyOrgSigchain(await links(), { orgId: keys.orgId, ...(pin ? { pin } : {}) });
-      const witness = o.witness && e2ee.httpWitness ? e2ee.httpWitness(o.witness) : undefined;
-      const verifyKt = witness && e2ee.verifyOrgWithKt ? async () => e2ee.verifyOrgWithKt!(await links(), { orgId: keys.orgId, ...(pin ? { pin } : {}) }, { bundle: await call(fn("ktProof"), {}), logId: `org:${keys.orgId}`, witness, verificationMode: "tofu-alert" }) : undefined;
-      if (!o.json) log(`${o.direction} ${o.table} here (keys of ${o.keyFile}) on ${shard}`);
-      const job = await e2ee.runClientMigration({
-        transport,
-        module: mod,
-        manifest: e2eeClientManifest(manifest.schema.tables as never, []),
-        table: o.table,
-        direction: o.direction,
-        keyring,
-        org: await verify(),
-        refreshOrg: verify,
-        ...(o.batchSize !== undefined ? { batchSize: o.batchSize } : {}),
-        ...(o.restart ? { restart: true } : {}),
-        ...(o.clientConcurrency !== undefined ? { concurrency: o.clientConcurrency } : {}),
-        ...(o.delayMs !== undefined ? { delayMs: o.delayMs } : {}),
-        grants: { grantor: { userId: keys.userId, signer } },
-        legacy: verifyKt ? { signer, verifyKt } : { signer, kt: false },
-        onBatch: (s: E2eeJob & { written: number; retried: number }) => !o.json && log(`  ${shard}: batch ${s.batches}: ${s.written} written, ${s.retried} read again (${s.processed} read in all)`),
-      });
-      outs.push({ shard, job });
-    } catch (e) {
-      outs.push({ shard, job: null, error: (e as Error).message });
+  try {
+    for (const s of keys.scopes) {
+      const secret = fromB64url(s.secret);
+      secrets.push(secret);
+      keyring.addScope({ orgId: keys.orgId, chainGen: keys.chainGen, scope: s.scope, epoch: s.epoch }, secret, s.kem);
     }
+    const pin = pinJson !== undefined ? e2ee.pinFromJSON(pinJson) : undefined;
+    const witness = o.witness ? e2ee.httpWitness!(o.witness) : undefined;
+    const userScope = o.userField ? (doc: Readonly<Record<string, unknown>>) => `user:${String(doc[o.userField!] ?? "")}` : undefined;
+    const blindIndexes = schemaTable.e2ee?.blindIndexes;
+    for (const shard of shards) {
+      const call = <T>(name: string, a: Record<string, unknown>) => adminCall<T>({ ...o, as }, name, a, shard);
+      const transport = { query: call, mutation: call, action: call };
+      try {
+        const links = async () => (await e2ee.collectSigchainPages("org", (fromSeq) => call(fn("orgLinks"), { fromSeq })))?.links ?? [];
+        const opts = { orgId: keys.orgId, ...(pin ? { pin } : {}) };
+        // With a witness, every decision is taken on the witness-verified head (its `ktStatus`), never on the served
+        // chain alone; the runner refuses a result that is neither pinned nor witness-verified.
+        const verify = witness
+          ? async () => e2ee.verifyOrgWithKt!(await links(), opts, { bundle: await call(fn("ktProof"), {}), logId: `org:${keys.orgId}`, witness, verificationMode: "tofu-alert" })
+          : async () => e2ee.verifyOrgSigchain(await links(), opts);
+        if (!o.json) log(`${o.direction} ${o.table} here (keys of ${o.keyFile}) on ${shard}`);
+        const job = await e2ee.runClientMigration({
+          transport,
+          module: mod,
+          manifest: e2eeClientManifest(manifest.schema.tables as never, []),
+          table: o.table,
+          direction: o.direction,
+          shard,
+          keyring,
+          org: await verify(),
+          refreshOrg: verify,
+          ...(o.batchSize !== undefined ? { batchSize: o.batchSize } : {}),
+          ...(o.restart ? { restart: true } : {}),
+          ...(o.clientConcurrency !== undefined ? { concurrency: o.clientConcurrency } : {}),
+          ...(o.delayMs !== undefined ? { delayMs: o.delayMs } : {}),
+          ...(userScope ? { userScope } : {}),
+          ...(blindIndexes ? { blindIndexes } : {}),
+          grants: { grantor: { userId: keys.userId, signer } },
+          legacy: witness ? { signer, verifyKt: verify } : { signer, kt: false },
+          onBatch: (s: E2eeJob & { written: number; retried: number; droppedGrants?: number }) =>
+            !o.json && log(`  ${shard}: batch ${s.batches}: ${s.written} written, ${s.retried} read again (${s.processed} read in all)${s.droppedGrants ? `, ${s.droppedGrants} grant(s) dropped (revoked, expired, a #k= link, or proving nothing: re-share)` : ""}`),
+        });
+        outs.push({ shard, job });
+      } catch (e) {
+        outs.push({ shard, job: null, error: (e as Error).message });
+      }
+    }
+  } finally {
+    // The secrets leave memory whatever happened (the keyring's copies, the decoded ones, the signing key).
+    keyring.clear?.();
+    for (const x of secrets) x.fill(0);
+    signer.secretKey.fill(0);
   }
-  signer.secretKey.fill(0);
   print(o, outs);
   return outs;
+}
+
+/** A pin file (`pinToJSON` of the org chain, as JSON). */
+function readPinFile(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    throw new Error(`--pin-file ${path}: not a readable JSON file`);
+  }
 }
 
 async function waitFor(o: E2eeMigrateOptions, mod: string, outs: E2eeShardOutcome[]): Promise<E2eeShardOutcome[]> {
@@ -354,7 +433,7 @@ export async function e2eeControl(o: E2eeCliOptions & { table: string; direction
       return { shard, ok: false, job: null, error: (e as Error).message };
     }
   });
-  if (o.json) log(JSON.stringify(outs, null, 2));
+  if (o.json) log(JSON.stringify(outs.map(({ shard, ok, error }) => ({ shard, ok, ...(error ? { error } : {}) })), null, 2));
   else
     for (const x of outs) {
       const what = x.error ? `FAILED: ${x.error}` : x.ok ? (action === "resume" ? (x.job?.side === "client" ? "resumed: run `ember e2ee migrate` again with --key-file to continue from the checkpoint" : "resumed") : `${action === "pause" ? "paused" : "canceled"}`) : `not ${action === "resume" ? "paused, failed or canceled" : "running"}`;

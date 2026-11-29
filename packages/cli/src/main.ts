@@ -172,19 +172,26 @@ Commands:
                                           Stop it after the current batch (run again to resume)
   e2ee migrate --table T --direction encrypt|decrypt|rekey|upgrade-pq|reshape-fields|reseal-scope
                [--shard kind:key | --all [--kind org]] [--batch-size N] [--restart] [--wait [--wait-timeout s]]
-               [--key-file F [--witness URL | --no-kt] [--as userId] [--concurrency-docs N] [--delay-ms N] [--yes]]
+               [--key-file F [--witness URL | --no-kt] [--pin-file P] [--user-field f] [--as userId]
+                [--concurrency-docs N] [--delay-ms N] [--yes]]
                [--module m] [--env name | --url URL] [--admin-token T]
                                           Data migration of an .e2ee() table (@freecorps/ember-e2ee/migrations; the
                                           app exports E2eeMigrations.functions() from an ember/ module). encrypt of
                                           a table accepting hpke-* runs on the SERVER (zero-access, workpool steps,
-                                          CAS per document, R2 files re-encrypted): started per shard, --wait polls.
-                                          Every other direction (and encrypt with --key-file, into scope-aes-gcm)
-                                          runs HERE with the keys of --key-file (scope secrets + the chain admin's
-                                          signing key): decrypt, rekey (new epoch and DEK; grants re-encapsulated,
-                                          revoked ones dropped, #k= links revoked), upgrade-pq, reshape-fields,
-                                          reseal-scope (hpke-* -> scope-aes-gcm). Content from the server is
-                                          published in a signed legacy_import and witnessed (--witness) before it is
-                                          written. Asks for the table name (or --yes)
+                                          CAS per document, R2 files re-encrypted): started per shard, --wait polls
+                                          (--wait-timeout in seconds). Every other direction (and encrypt with
+                                          --key-file, into scope-aes-gcm) runs HERE with the keys of --key-file (mode
+                                          0600: scope secrets + the chain admin's signing key): decrypt (only where the
+                                          org's signed policy leaves the table in clear), rekey (new epoch and DEK;
+                                          grants that prove the old DEK re-encapsulated, the rest dropped, #k= links
+                                          revoked), upgrade-pq, reshape-fields, reseal-scope (hpke-* ->
+                                          scope-aes-gcm). The org chain is verified against the key file's pin (or
+                                          --pin-file) or with the witness: never taken from the server alone. Content
+                                          from the server is published in a signed legacy_import and witnessed
+                                          (--witness) before it is written; --no-kt only without a KT log.
+                                          --user-field: the field naming each document's user (scope "user").
+                                          Done = a full pass over the table found nothing to do, as the shard
+                                          reports it. Asks for the table name (or --yes)
   e2ee status [--table T --direction D] [--shard kind:key | --all [--kind org]] [--json]
                                           Jobs per shard (read, written, CAS retries, batches); with a table, exits
                                           1 unless done on every shard
@@ -830,6 +837,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           "key-file": { type: "string" },
           witness: { type: "string" },
           "no-kt": { type: "boolean" },
+          "pin-file": { type: "string" },
+          "user-field": { type: "string" },
           as: { type: "string" },
           "concurrency-docs": { type: "string" },
           "delay-ms": { type: "string" },
@@ -883,6 +892,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values["key-file"] ? { keyFile: values["key-file"] } : {}),
         ...(values.witness ? { witness: values.witness } : {}),
         ...(values["no-kt"] ? { noKt: true } : {}),
+        ...(values["pin-file"] ? { pinFile: values["pin-file"] } : {}),
+        ...(values["user-field"] ? { userField: values["user-field"] } : {}),
         ...(values["concurrency-docs"] ? { clientConcurrency: Math.max(1, num("concurrency-docs") || 4) } : {}),
         ...(values["delay-ms"] ? { delayMs: Math.max(0, num("delay-ms") || 0) } : {}),
         ...(values.yes ? { yes: true } : {}),

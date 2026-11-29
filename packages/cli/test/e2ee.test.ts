@@ -3,12 +3,12 @@
 // file), the admin calls (tagged JSON: bytes survive), --wait, status exit codes, the typed confirmation and the key
 // file checks. The shard is a fake admin runner here; packages/e2ee/test/workerd-migrations drives the same runner
 // through a real Worker's admin API.
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { afterAll, describe, expect, it } from "vitest";
 import { loadProject } from "../src/config.ts";
-import { e2eeControl, e2eeExitCode, e2eeMigrate, e2eeModule, e2eeSide, e2eeStatus, readKeyFile, type E2eeJob, type E2eeModules } from "../src/e2ee.ts";
+import { checkKeyFileMode, e2eeControl, e2eeExitCode, e2eeMigrate, e2eeModule, e2eeSide, e2eeStatus, readKeyFile, type E2eeJob, type E2eeModules } from "../src/e2ee.ts";
 import { TMP } from "./helpers.ts";
 
 const root = join(TMP, `e2ee-cli-${process.pid}`);
@@ -21,6 +21,7 @@ const manifest = {
     tables: {
       notes: { idPrefix: "notes", document: { kind: "object", fields: { title: { optional: false, shape: { kind: "string" } } } }, indexes: [], e2ee: { mode: "optional", scope: "org", fields: ["title"], wkms: ["scope-aes-gcm", "hpke-x25519"] } },
       vault: { idPrefix: "vault", document: { kind: "object", fields: { secret: { optional: false, shape: { kind: "string" } } } }, indexes: [], e2ee: { mode: "required", scope: "org", fields: ["secret"], wkms: ["scope-aes-gcm"] } },
+      diary: { idPrefix: "diary", document: { kind: "object", fields: { owner: { optional: false, shape: { kind: "string" } }, text: { optional: true, shape: { kind: "string" } } } }, indexes: [], e2ee: { mode: "optional", scope: "user", fields: ["text"], wkms: ["scope-aes-gcm"], blindIndexes: { t: { field: "text", normalize: "exact" } } } },
     },
   },
   functions: FNS.map((n) => ({ name: `e2eeMigrate:${n}`, type: "mutation", visibility: "internal" })),
@@ -62,6 +63,8 @@ function runner() {
           if (j.processed >= 100) j.state = "done";
         }
         return ok(j ?? null);
+      case "ktProof":
+        return ok({ sth: "bundle" });
       case "list":
         return ok([...jobs].filter(([k]) => k.startsWith(`${body.shard}/`)).map(([, v]) => v));
       case "pause":
@@ -129,20 +132,39 @@ describe("ember e2ee", () => {
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: "x" })).rejects.toThrow(/--witness <url>, or --no-kt/);
     const keyFile = join(root, `keys-${n}.json`);
     const b64 = (len: number, fill: number) => Buffer.from(new Uint8Array(len).fill(fill)).toString("base64url");
-    writeFileSync(keyFile, JSON.stringify({ version: 1, orgId: "acme", chainGen: 1, userId: "ana", scopes: [{ scope: "org:acme", epoch: 1, kem: "x25519", secret: b64(32, 7) }], signer: { suite: "classic", secretKey: b64(32, 9) } }));
+    const keys = { version: 1, orgId: "acme", chainGen: 1, userId: "ana", scopes: [{ scope: "org:acme", epoch: 1, kem: "x25519", secret: b64(32, 7) }], signer: { suite: "classic", secretKey: b64(32, 9) } };
+    // Readable by others: refused (it holds every scope secret and the signing key).
+    writeFileSync(keyFile, JSON.stringify({ ...keys, pin: { the: "pin" } }), { mode: 0o644 });
+    chmodSync(keyFile, 0o644);
+    expect(() => readKeyFile(keyFile)).toThrow(/readable by other users \(mode 0644\).*chmod 600/);
+    expect(() => checkKeyFileMode(keyFile, "win32")).not.toThrow();
+    chmodSync(keyFile, 0o600);
     expect(readKeyFile(keyFile)).toMatchObject({ orgId: "acme", userId: "ana" });
-    writeFileSync(`${keyFile}.bad`, JSON.stringify({ version: 1, orgId: "acme", chainGen: 1, userId: "ana", scopes: [{ scope: "org:acme", epoch: 1, kem: "rot13", secret: "x" }], signer: { suite: "classic", secretKey: "x" } }));
+    writeFileSync(`${keyFile}.bad`, JSON.stringify({ version: 1, orgId: "acme", chainGen: 1, userId: "ana", scopes: [{ scope: "org:acme", epoch: 1, kem: "rot13", secret: "x" }], signer: { suite: "classic", secretKey: "x" } }), { mode: 0o600 });
     expect(() => readKeyFile(`${keyFile}.bad`)).toThrow(/scopes must be/);
+    // No pin and no witness: the chain would be the server's word (TOFU): refused before anything runs.
+    const unpinned = join(root, `keys-${n}-nopin.json`);
+    writeFileSync(unpinned, JSON.stringify(keys), { mode: 0o600 });
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, noKt: true, yes: true })).rejects.toThrow(/needs a trust anchor: a pin/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, noKt: true, witness: "https://w.example" })).rejects.toThrow(/not both/);
+    // A "user" table: the document field naming its user is required (never the operator's own identity).
+    await expect(e2eeMigrate({ ...o, table: "diary", direction: "rekey", keyFile, noKt: true, yes: true })).rejects.toThrow(/--user-field <field>/);
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, as: "bob" })).rejects.toThrow(/the key file's signer is ana's/);
     // Not confirmed: nothing runs.
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, confirm: async () => "nope" })).rejects.toThrow(/not confirmed/);
 
     const seen: Array<Record<string, unknown>> = [];
     const added: unknown[] = [];
+    const held: Uint8Array[] = [];
+    let cleared = 0;
     const fake: E2eeModules = {
       E2eeKeyring: class {
         addScope(ref: unknown, secret: Uint8Array, kem: string) {
           added.push({ ref, secret: [...secret.slice(0, 2)], kem });
+          held.push(secret);
+        }
+        clear() {
+          cleared++;
         }
       },
       collectSigchainPages: async (_chain, fetchPage) => {
@@ -164,7 +186,52 @@ describe("ember e2ee", () => {
     expect(seen[0]).toMatchObject({ module: "e2eeMigrate", table: "notes", direction: "rekey", concurrency: 2, delayMs: 10, grants: { grantor: { userId: "ana" } }, legacy: { kt: false } });
     expect(r.calls.find((c) => c.fn === "e2eeMigrate:orgLinks")).toMatchObject({ shard: "org:a", as: "ana", args: { fromSeq: 1 } });
     expect(r.calls.find((c) => c.fn === "e2eeMigrate:status")).toMatchObject({ as: "ana" });
-    // The signing key is zeroed once the run is over.
+    // The shard the transport reaches is what the AAD binds; the pin is the key file's.
+    expect(seen[0]).toMatchObject({ shard: "org:a" });
+    // The signing key, the decoded scope secrets and the keyring are cleared once the run is over.
     expect([...((seen[0]!.legacy as { signer: { secretKey: Uint8Array } }).signer.secretKey)].every((b) => b === 0)).toBe(true);
+    expect(held.every((x) => x.every((b) => b === 0))).toBe(true);
+    expect(cleared).toBe(1);
+
+    // ... also when the run throws.
+    const throwing = { ...fake, runClientMigration: async () => Promise.reject(new Error("boom")) };
+    const outs2 = await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: throwing });
+    expect(outs2).toEqual([{ shard: "org:a", job: null, error: "boom" }]);
+    expect(cleared).toBe(2);
+
+    // --witness: the module must provide the witness; then the org and every refresh are KT-verified results.
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", yes: true, e2ee: fake })).rejects.toThrow(/does not export httpWitness/);
+    const ktCalls: unknown[] = [];
+    const withKt: E2eeModules = {
+      ...fake,
+      httpWitness: (url) => ({ url }),
+      verifyOrgWithKt: async (_links, opts, kt) => (ktCalls.push({ opts, kt }), { state: { orgId: "acme" }, ktStatus: "verified" }),
+      verifyOrgSigchain: () => {
+        throw new Error("the served chain alone is never trusted with a witness");
+      },
+    };
+    seen.length = 0;
+    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", yes: true, e2ee: withKt });
+    expect(seen[0]!.org).toMatchObject({ ktStatus: "verified" });
+    expect(await (seen[0]!.refreshOrg as () => Promise<unknown>)()).toMatchObject({ ktStatus: "verified" });
+    expect((seen[0]!.legacy as { verifyKt?: unknown }).verifyKt).toBe(seen[0]!.refreshOrg);
+    expect(ktCalls[0]).toMatchObject({ opts: { orgId: "acme" }, kt: { logId: "org:acme", witness: { url: "https://w.example" } } });
+
+    // A "user" table with --user-field: the scope from the document; its blind indexes are recomputed.
+    seen.length = 0;
+    await e2eeMigrate({ ...o, table: "diary", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: fake, userField: "owner" });
+    expect((seen[0]!.userScope as (d: object) => string)({ owner: "u_1" })).toBe("user:u_1");
+    expect(seen[0]!.blindIndexes).toEqual({ t: { field: "text", normalize: "exact" } });
+  });
+
+  it("--json of pause / resume / cancel prints what the command returns", async () => {
+    const p = project();
+    const r = runner();
+    const lines: string[] = [];
+    const o = { url: "http://127.0.0.1:8787", adminToken: "tok", project: p, fetch: r.fetch, log: (l: string) => lines.push(l), shard: "org:a", json: true };
+    await e2eeMigrate({ ...o, table: "notes", direction: "encrypt" });
+    lines.length = 0;
+    const outs = await e2eeControl({ ...o, table: "notes", direction: "encrypt" }, "pause");
+    expect(JSON.parse(lines[0]!)).toEqual(outs);
   });
 });
