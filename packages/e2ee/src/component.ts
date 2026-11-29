@@ -188,6 +188,10 @@ const schema = defineSchema({
       batches: v.optional(v.number()),
       lastError: v.optional(v.string()),
       finishedAt: v.optional(v.number()),
+      /** The pass over the table (1 the first; a pass that wrote or lost a CAS is followed by another, from the start). */
+      pass: v.optional(v.number()),
+      /** This pass wrote, or a write of it lost its CAS / was refused: the table is read again before `done`. */
+      dirty: v.optional(v.boolean()),
     })
       .index("by_state", ["orgId", "state"])
       .index("by_name", ["name"]),
@@ -908,11 +912,27 @@ const vMigrationStatus = v.object({
   changed: v.number(),
   conflicts: v.number(),
   batches: v.number(),
+  pass: v.number(),
   lastError: v.optional(v.string()),
   createdAt: v.number(),
   updatedAt: v.number(),
   finishedAt: v.optional(v.number()),
 });
+
+/**
+ * Whether a scope grant's new target (`grants.rekey`) is the row's scope at a LATER epoch the chain announced
+ * (`scopes`): the row's `scope:<scope>:<epoch>` with the same `<scope>` and a smaller epoch.
+ */
+function laterScopeEpoch(db: LooseDb, orgId: string, chainGen: number, rowTarget: string, t: { scope: string; epoch: number }): boolean {
+  const prefix = `scope:${t.scope}:`;
+  if (!rowTarget.startsWith(prefix)) return false;
+  const rest = rowTarget.slice(prefix.length);
+  if (!/^(0|[1-9][0-9]{0,15})$/.test(rest) || Number(rest) >= t.epoch) return false;
+  return db.query("scopes").withIndex("by_scope", (q) => q.eq("orgId", orgId).eq("chainGen", chainGen).eq("scope", t.scope).eq("epoch", t.epoch)).first() !== null;
+}
+
+/** Passes over a table before a migration that keeps finding work fails (`checkpoint`): bounds a hot document. */
+export const MIGRATION_MAX_PASSES = 5;
 
 const jobOf = (db: LooseDb, name: string): Row | null => db.query("migration_jobs").withIndex("by_name", (q) => q.eq("name", name)).first();
 function jobStatus(r: Row): Record<string, unknown> {
@@ -929,6 +949,7 @@ function jobStatus(r: Row): Record<string, unknown> {
     changed: r.changed ?? 0,
     conflicts: r.conflicts ?? 0,
     batches: r.batches ?? 0,
+    pass: r.pass ?? 1,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -959,16 +980,35 @@ function rekeyAndMigrationFunctions() {
        * `run`: a step of an older run writes nothing.
        */
       begin: mutation({
-        args: { orgId: v.string(), name: v.string(), direction: v.string(), table: v.string(), side: v.string(), batchSize: v.optional(v.number()), restart: v.optional(v.boolean()) },
+        args: {
+          orgId: v.string(),
+          name: v.string(),
+          direction: v.string(),
+          table: v.string(),
+          side: v.string(),
+          batchSize: v.optional(v.number()),
+          restart: v.optional(v.boolean()),
+          leaseMs: v.optional(v.number()),
+        },
         returns: vMigrationStatus,
         handler: (ctx, a) => {
           const c = ctx as unknown as AnyCtx;
           const db = dbOf(c);
           const r = jobOf(db, a.name);
           if (a.batchSize !== undefined && (!Number.isSafeInteger(a.batchSize) || a.batchSize < 1 || a.batchSize > 1000)) throw badRequest("batchSize");
+          if (a.side !== "server" && a.side !== "client") throw badRequest("side");
           if (r && (r.kind !== a.direction || r.table !== a.table)) throw conflict("job");
-          if (r && r.state === "running" && !a.restart) return jobStatus(r) as never;
+          // A job is driven by one side: a client runner never joins (nor advances) a server-side job, nor the reverse.
+          // Only a restart moves it to the other side.
+          if (r && (r.side ?? "server") !== a.side && !a.restart && r.state !== "done") throw conflict("side");
           if (r && r.state === "done" && !a.restart) return jobStatus(r) as never;
+          if (r && r.state === "running" && !a.restart) {
+            // A server-side job keeps its step chain, unless its lease ran out (a step lost to an eviction: no chain
+            // left, a new `run` starts one). A client-side job is taken over by the new runner (a new `run`): the
+            // previous runner's writes are refused from then on.
+            const stale = a.leaseMs !== undefined && c.now - (r.updatedAt as number) > a.leaseMs;
+            if (r.side !== "client" && !stale) return jobStatus(r) as never;
+          }
           const fresh = !r || a.restart === true;
           const doc = {
             orgId: a.orgId,
@@ -984,6 +1024,8 @@ function rekeyAndMigrationFunctions() {
             changed: fresh ? 0 : ((r!.changed as number | undefined) ?? 0),
             conflicts: fresh ? 0 : ((r!.conflicts as number | undefined) ?? 0),
             batches: fresh ? 0 : ((r!.batches as number | undefined) ?? 0),
+            pass: fresh ? 1 : ((r!.pass as number | undefined) ?? 1),
+            dirty: fresh ? false : ((r!.dirty as boolean | undefined) ?? false),
             createdAt: (r?.createdAt as number | undefined) ?? c.now,
             updatedAt: c.now,
           };
@@ -1016,11 +1058,14 @@ function rekeyAndMigrationFunctions() {
       }),
       /** Paused, failed or canceled → running (a new `run`); returns the status, null when there is no such job. */
       resume: mutation({
-        args: { name: v.string() },
+        args: { name: v.string(), leaseMs: v.optional(v.number()) },
         returns: v.nullable(vMigrationStatus),
         handler: (ctx, a) => {
           const c = ctx as unknown as AnyCtx;
-          if (!transition(c, a.name, ["paused", "failed", "canceled"], "running")) return null;
+          const r = jobOf(dbOf(c), a.name);
+          // A running job whose lease ran out (no checkpoint for `leaseMs`: its step chain was lost) is resumable too.
+          const stale = !!r && r.state === "running" && a.leaseMs !== undefined && c.now - (r.updatedAt as number) > a.leaseMs;
+          if (!transition(c, a.name, stale ? ["running"] : ["paused", "failed", "canceled"], "running")) return null;
           return jobStatus(jobOf(dbOf(c), a.name)!) as never;
         },
       }),
@@ -1032,8 +1077,11 @@ function rekeyAndMigrationFunctions() {
       }),
       /**
        * A batch's progress, CAS on `run` while running: `{ ok: false }` (nothing written) for a step of another run or a
-       * job no longer running. `cursor` undefined keeps the cursor (a batch with conflicts is read again). `done`: the
-       * table is migrated; `error`: failed (resumable).
+       * job no longer running. `cursor`: where the next batch starts. `dirty`: the batch wrote, or one of its writes lost
+       * its CAS or was refused. `end`: the batch reached the end of the table; the job is `done` only when the whole
+       * pass was clean (a full read found nothing to do), else the next pass starts from the beginning (a document
+       * written behind the cursor, or one that kept changing, is read again), up to `MIGRATION_MAX_PASSES`, then
+       * `failed`. `error`: failed (resumable).
        */
       checkpoint: mutation({
         args: {
@@ -1043,7 +1091,8 @@ function rekeyAndMigrationFunctions() {
           processed: v.number(),
           changed: v.number(),
           conflicts: v.number(),
-          done: v.optional(v.boolean()),
+          dirty: v.optional(v.boolean()),
+          end: v.optional(v.boolean()),
           error: v.optional(v.string()),
         },
         returns: v.object({ ok: v.boolean(), state: v.string() }),
@@ -1053,16 +1102,27 @@ function rekeyAndMigrationFunctions() {
           const r = jobOf(db, a.name);
           if (!r) return { ok: false, state: "missing" };
           if (r.state !== "running" || r.run !== a.run) return { ok: false, state: r.state as string };
-          const state = a.error !== undefined ? "failed" : a.done ? "done" : "running";
+          const pass = (r.pass as number | undefined) ?? 1;
+          const dirty = ((r.dirty as boolean | undefined) ?? false) || a.dirty === true;
+          let state: "running" | "done" | "failed" = a.error !== undefined ? "failed" : "running";
+          let error = a.error;
+          let next: Record<string, unknown> = { ...(a.cursor !== undefined ? { cursor: a.cursor } : {}), dirty };
+          if (state === "running" && a.end) {
+            if (!dirty) state = "done";
+            else if (pass >= MIGRATION_MAX_PASSES) {
+              state = "failed";
+              error = `E2eeMigrationFailed: documents still changed (or were refused) after ${pass} passes over the table; resume to try again`;
+            } else next = { cursor: null, pass: pass + 1, dirty: false };
+          }
           db.patch(r._id, {
-            ...(a.cursor !== undefined ? { cursor: a.cursor } : {}),
+            ...next,
             processed: ((r.processed as number | undefined) ?? 0) + a.processed,
             changed: ((r.changed as number | undefined) ?? 0) + a.changed,
             conflicts: ((r.conflicts as number | undefined) ?? 0) + a.conflicts,
             batches: ((r.batches as number | undefined) ?? 0) + 1,
             state,
             updatedAt: c.now,
-            ...(a.error !== undefined ? { lastError: a.error.slice(0, 500) } : {}),
+            ...(error !== undefined ? { lastError: error.slice(0, 500) } : {}),
             ...(state === "done" ? { finishedAt: c.now } : {}),
           });
           return { ok: true, state };
@@ -1598,11 +1658,13 @@ export const functions = {
           // Only a grant the item still has and serves: a revoked, expired or link row is never brought back.
           if (!row || replaced.has(g.gid) || isLinkTarget(row.target) || servable(row, c.now) !== null) throw badRequest("grant");
           if (g.org !== a.orgId || g.item.shard !== a.item.shard || g.item.table !== a.item.table || g.item.docId !== a.item.docId) throw badRequest("item");
-          if (grantTargetKey(g.target) !== row.target) throw badRequest("target");
+          // The same target, or the same scope at a later epoch of the chain (a scope grant follows its scope's rotation).
+          const target = grantTargetKey(g.target);
+          if (target !== row.target && !(g.target.kind === "scope" && laterScopeEpoch(db, a.orgId, st.chainGen, row.target as string, g.target))) throw badRequest("target");
           if (g.grantor.userId !== a.actor.userId) throw forbidden("grantor");
           if (g.kc.length !== a.newKc.length || !constantTimeEqual(g.kc, a.newKc)) throw badRequest("kc");
           replaced.add(g.gid);
-          db.patch(row._id, { kc: new Uint8Array(a.newKc), body: new Uint8Array(x.body), sig: new Uint8Array(x.sig), grantor: a.actor.userId, grantsVersion: next });
+          db.patch(row._id, { kc: new Uint8Array(a.newKc), body: new Uint8Array(x.body), sig: new Uint8Array(x.sig), grantor: a.actor.userId, target, grantsVersion: next });
         }
         let carried = replaced.size > 0;
         for (const r of rows) {

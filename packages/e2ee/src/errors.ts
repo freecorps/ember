@@ -238,7 +238,7 @@ export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
  * the batch was written); `state`: no scheduler or pool to run the server side; `retries`: the same writes refused
  * again after verifying the chain again (not a lost CAS: the engine refuses them).
  */
-export const E2EE_MIGRATION_REASONS = ["direction", "table", "module", "batch", "scope", "key", "files", "grants", "legacy", "kt", "state", "retries"] as const;
+export const E2EE_MIGRATION_REASONS = ["direction", "table", "module", "batch", "scope", "key", "files", "grants", "legacy", "kt", "state", "retries", "pin", "policy", "binding", "recipient"] as const;
 export type E2eeMigrationReason = (typeof E2EE_MIGRATION_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */

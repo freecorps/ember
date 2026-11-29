@@ -10,7 +10,7 @@ import { Workpool, workpool } from "@freecorps/ember-workpool";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
 import { deriveScopeKeys, E2eeKeyring, newScopeSecret, scopePublicKey, sealForMembers } from "../../src/keys.ts";
 import { E2eeMigrations, type E2eeMigrationTransport } from "../../src/migrations.ts";
-import { collectSigchainPages, signLink, verifyOrgSigchain, type OrgEvent, type SigchainPage } from "../../src/sigchain.ts";
+import { collectSigchainPages, signLink, verifyOrgSigchain, type OrgEvent, type SigchainPage, type SigchainPin } from "../../src/sigchain.ts";
 import { append, makeOrg, makeUser, memberKey, signer } from "../chains.ts";
 
 export const ORG = { shard: "org:acme" };
@@ -45,11 +45,12 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number } 
   const schema = defineSchema({
     shards: { org: defineShard({ key: v.string() }) },
     tables: {
-      notes: defineTable({ title: v.string(), body: v.string(), attachments: v.optional(v.array(v.file())), tag: v.optional(v.string()) }).e2ee({
+      notes: defineTable({ title: v.string(), body: v.string(), attachments: v.optional(v.array(v.file())), cover: v.optional(v.file()), tag: v.optional(v.string()) }).e2ee({
         mode: "optional",
         scope: "org",
-        fields: ["title", "body", "attachments"],
+        fields: ["title", "body", "attachments", "cover"],
         wkms: (o.wkms ?? ["scope-aes-gcm", "hpke-x25519"]) as never,
+        blindIndexes: { title: { field: "title", normalize: "lowercase" } },
       }),
     },
   });
@@ -64,6 +65,10 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number } 
       readFile: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.readFile)(ctx, a) as never }),
       writeFile: actionGeneric({ args: { bytes: v.bytes(), sealed: v.boolean() }, handler: (ctx: any, a: any) => handler(fns.writeFile)(ctx, a) as never }),
     },
+    /** The component's job functions as they are (no `E2eeMigrations` around them): a job with no step chain. */
+    dbg: {
+      begin: mutationGeneric({ args: { a: v.any() }, handler: (ctx: any, x: any) => ctx.runMutation(components.e2ee.migrations.begin, x.a) }),
+    },
     chain: {
       appendOrg: mutationGeneric({ args: { link: v.any() }, handler: (ctx: any, x: any) => e2ee.appendOrgLink(ctx, x.link) }),
       appendUser: mutationGeneric({ args: { link: v.any() }, handler: (ctx: any, x: any) => e2ee.appendUserLink(ctx, x.link) }),
@@ -77,6 +82,7 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number } 
       share: mutationGeneric({ args: { docId: v.string(), grant: v.any() }, handler: (ctx: any, x: any) => e2ee.share(ctx, { table: "notes", docId: x.docId, grant: x.grant }) }),
       item: queryGeneric({ args: { docId: v.string() }, handler: (ctx: any, x: any) => e2ee.itemWithGrants(ctx, { shard: "org:acme", table: "notes", docId: x.docId }) }),
       link: mutationGeneric({ args: { gid: v.string() }, handler: (ctx: any, x: any) => e2ee.openLink(ctx, { gid: x.gid }) }),
+      grantList: queryGeneric({ args: { docId: v.string() }, handler: (ctx: any, x: any) => ctx.runQuery(components.e2ee.grants.forItem, { orgId: "acme", item: { shard: "org:acme", table: "notes", docId: x.docId } }) }),
       grantRows: queryGeneric({ args: { docId: v.string() }, handler: (ctx: any, x: any) => ctx.runQuery(components.e2ee.grants.version, { orgId: "acme", item: { shard: "org:acme", table: "notes", docId: x.docId } }) }),
     },
   };
@@ -116,10 +122,19 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number } 
     mutation: (fn, args) => (log?.push(`m ${fn}`), as(who).mutation(makeFunctionReference(fn) as never, args as never, ORG as never)),
     action: (fn, args) => (log?.push(`a ${fn}`), as(who).action(makeFunctionReference(fn.replace(/^mig:/, "pubfiles:")) as never, args as never, ORG as never)),
   });
-  /** The org's chain as the server serves it (with the runner's own `legacy_import`s), verified. */
-  const serverOrg = async () => {
+  /** The operator's pin: the chain as it was set up (what a key file carries; the runner refuses an unpinned chain). */
+  const pin = verified.pin;
+  /**
+   * The org's chain as the server serves it (with the runner's own `legacy_import`s), verified against the pin. A
+   * signed weakening policy change is confirmed (the operator's decision, out of the runner's scope).
+   */
+  const serverOrg = async (o: { pin?: SigchainPin | null } = {}) => {
     const got = await collectSigchainPages("org", async (fromSeq) => (await as("ana").query(makeFunctionReference("mig:orgLinks") as never, { fromSeq } as never, ORG as never)) as SigchainPage | null);
-    return verifyOrgSigchain(got!.links, { orgId: "acme" });
+    const opts = { orgId: "acme", ...(o.pin === null ? {} : { pin: o.pin ?? pin }) };
+    const v = verifyOrgSigchain(got!.links, opts);
+    if (v.status !== "policyChanged" || !v.policyChange) return v;
+    const c = v.policyChange as unknown as { chainGen: number; seq: number; hash: Uint8Array };
+    return verifyOrgSigchain(got!.links, { ...opts, acceptPolicyChange: { chainGen: c.chainGen, seq: c.seq, hash: c.hash } });
   };
   /** An admin-signed org event at the SERVER's head (the runners append their own `legacy_import`s too). */
   const appendOrg = async (event: OrgEvent) => {
@@ -141,7 +156,7 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number } 
     mig: (name: string) => makeFunctionReference(`mig:${name}`) as never,
     notes: anyApi.notes as Record<string, never>,
   };
-  return { t, as, ana, bob, cy, org, e2ee, components, manifest, secrets, ref, rotate, appendOrg, verify, serverOrg, keyring, hpkeSecret, transport, api, schema };
+  return { t, as, ana, bob, cy, org, e2ee, components, manifest, secrets, ref, rotate, appendOrg, verify, serverOrg, pin, keyring, hpkeSecret, transport, api, schema };
 }
 
 export type MigrationWorld = Awaited<ReturnType<typeof migrationWorld>>;

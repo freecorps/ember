@@ -16,7 +16,7 @@ import { openEnvelope, sealEnvelope } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
 import { deriveScopeKeys, E2eeKeyring, newScopeSecret, scopePublicKey, sealForMembers } from "../../src/keys.ts";
 import { openFileBlob, runClientMigration, type E2eeMigrationStatus, type E2eeMigrationTransport } from "../../src/migrations.ts";
-import { collectSigchainPages, verifyOrgSigchain, type SigchainPage } from "../../src/sigchain.ts";
+import { collectSigchainPages, signLink, verifyOrgSigchain, type SigchainPage, type SigchainPin } from "../../src/sigchain.ts";
 import { append, makeOrg, makeUser, memberKey, signer } from "../chains.ts";
 import { e2eeDeployGuard, throwE2eeRefusals, E2eeDowngradeError } from "../../../cli/src/deploy/preflight.ts";
 import { manifest, schema } from "./worker.ts";
@@ -61,16 +61,31 @@ const org = makeOrg("acme", ana);
 const secret = newScopeSecret();
 const ref = { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 };
 let ready: Promise<void> | undefined;
+/** The operator's pin (the chain as set up): the runner refuses an org verified on first contact. */
+let pin: SigchainPin | undefined;
 function setup() {
   return (ready ??= (async () => {
     append(org.chain, "org", "acme", memberKey(ana), [signer(ana.master)]);
     append(org.chain, "org", "acme", memberKey(bob), [signer(ana.master)]);
     append(org.chain, "org", "acme", { type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(secret, "x25519", ref) }, [signer(ana.master)]);
     for (const link of org.chain) await run("chain:appendOrg", { link });
+    pin = verifyOrgSigchain(org.chain, { orgId: "acme" }).pin;
     await run("chain:publish", { boxes: await sealForMembers(verifyOrgSigchain(org.chain, { orgId: "acme" }), { scope: "org:acme", epoch: 1, secret }) });
   })());
 }
-const serverOrg = async () => verifyOrgSigchain((await collectSigchainPages("org", (fromSeq) => run("mig:orgLinks", { fromSeq }) as Promise<SigchainPage | null>))!.links, { orgId: "acme" });
+/** The chain as the server serves it, verified against the pin (a signed weakening policy change confirmed). */
+const serverOrg = async () => {
+  const links = (await collectSigchainPages("org", (fromSeq) => run("mig:orgLinks", { fromSeq }) as Promise<SigchainPage | null>))!.links;
+  const v = verifyOrgSigchain(links, { orgId: "acme", pin: pin! });
+  const c = v.policyChange;
+  return v.status === "policyChanged" && c ? verifyOrgSigchain(links, { orgId: "acme", pin: pin!, acceptPolicyChange: { chainGen: c.chainGen, seq: c.seq, hash: c.hash } }) : v;
+};
+/** A signed `set_policy` leaving `notes` in clear (what a `decrypt` needs), at the server's head. */
+const clearNotes = async () => {
+  const head = (await serverOrg()).state;
+  const event = { type: "set_policy", enabled: true, modules: ["mail"], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false } as never;
+  await run("chain:appendOrg", { link: signLink({ chain: "org", entity: "acme", chainGen: head.chainGen, seq: head.seq + 1, prevHash: head.head, time: Date.now(), event, signers: [signer(ana.master)] }) });
+};
 const keyring = () => {
   const k = new E2eeKeyring();
   k.addScope(ref, secret, "x25519");
@@ -163,7 +178,7 @@ describe("encrypt on the server: 500 documents + R2 files", () => {
         expect(id).not.toBe(fileOf.get(n.n));
         expect(n._e2ee!.files).toEqual([id]);
         const blob = (await run("mig:readFile", { id })) as Uint8Array;
-        const opened = await openFileBlob(blob, { doc, ordinal: 0 }, async (d, envelope) => (await openEnvelope({ doc: d, envelope, key: hpke, expect: { scope: "org:acme", wkm: "hpke-x25519" } })).fields);
+        const opened = await openFileBlob(blob, { doc, field: "attachments", ordinal: 0 }, async (d, envelope) => (await openEnvelope({ doc: d, envelope, key: hpke, expect: { scope: "org:acme", wkm: "hpke-x25519" } })).fields);
         expect(opened).toEqual(originals.get(n.n));
       }
     }
@@ -173,7 +188,8 @@ describe("encrypt on the server: 500 documents + R2 files", () => {
     expect(refs.every((r) => Number(r.refcount) === 0)).toBe(true);
 
     // The client runner (what `ember e2ee migrate --direction decrypt --key-file` drives): back in clear, files too.
-    const st = await runClientMigration({ transport, module: "mig", manifest, table: "notes", direction: "decrypt", keyring: keyring(), org: await serverOrg(), batchSize: 100, concurrency: 8 });
+    await clearNotes();
+    const st = await runClientMigration({ transport, module: "mig", manifest, table: "notes", direction: "decrypt", shard: SHARD, keyring: keyring(), org: await serverOrg(), refreshOrg: serverOrg, batchSize: 100, concurrency: 8 });
     expect(st).toMatchObject({ state: "done", changed: 500 });
     const plain = (await run("notes:all", {})) as Note[];
     expect(plain.every((n) => n._e2ee === undefined && n.title === `title ${n.n}`)).toBe(true);

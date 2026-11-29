@@ -290,7 +290,7 @@ describe("errors never carry secrets", () => {
     const { openFileBlob, runClientMigration } = await import("../src/migrations.ts");
     // A malformed sealed blob that holds a secret: refused without quoting it.
     const blob = new TextEncoder().encode(`EMBERF1\u0000${PLAINTEXT}${PASSPHRASE}`);
-    await check("E2eeMigrationFailed", () => openFileBlob(blob, { doc: { shard: "org:acme", table: "messages", docId: "m_1" }, ordinal: 0 }, async () => ({})));
+    await check("E2eeMigrationFailed", () => openFileBlob(blob, { doc: { shard: "org:acme", table: "messages", docId: "m_1" }, field: "attachments", ordinal: 0 }, async () => ({})));
     await check("E2eeMigrationFailed", () => runClientMigration({ direction: LINK_TOKEN } as never));
   });
 

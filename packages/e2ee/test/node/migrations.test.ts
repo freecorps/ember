@@ -13,6 +13,7 @@ import type { KtResult } from "../../src/kt/verify.ts";
 import { signer } from "../chains.ts";
 import { verifyUserSigchain } from "../../src/sigchain.ts";
 import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
+import { MIGRATION_MAX_PASSES } from "../../src/component.ts";
 
 const enc = new TextEncoder();
 type Note = { _id: string; _creationTime: number; title?: string; body?: string; attachments?: string[]; tag?: string; _e2ee?: E2eeEnvelope };
@@ -32,7 +33,7 @@ async function openHpke(w: MigrationWorld, n: Note) {
 }
 async function openFile(w: MigrationWorld, docId: string, fileId: string, ordinal: number, key: Parameters<typeof openEnvelope>[0]["key"], wkm: "hpke-x25519" | "scope-aes-gcm") {
   const blob = await readFile(w, fileId);
-  return openFileBlob(blob!, { doc: { shard: "org:acme", table: "notes", docId }, ordinal }, async (doc, envelope) => (await openEnvelope({ doc, envelope, key, expect: { scope: "org:acme", wkm } })).fields);
+  return openFileBlob(blob!, { doc: { shard: "org:acme", table: "notes", docId }, field: "attachments", ordinal }, async (doc, envelope) => (await openEnvelope({ doc, envelope, key, expect: { scope: "org:acme", wkm } })).fields);
 }
 
 /** A witness that has admitted everything (`ktCovers` true for any link of generation 1), or nothing. */
@@ -48,10 +49,14 @@ async function runner(w: MigrationWorld, direction: ClientMigrationOptions["dire
     keyring: w.keyring(),
     org: await w.serverOrg(),
     refreshOrg: () => w.serverOrg(),
+    shard: "org:acme",
     legacy: { signer: signer(w.ana.master), verifyKt: kt(1 << 20), timeoutMs: 2000, intervalMs: 5 },
     ...extra,
   });
 }
+
+/** A signed policy that keeps E2EE on but leaves the `notes` module in clear (what `decrypt` requires). */
+const clearNotes = { type: "set_policy", enabled: true, modules: ["mail"], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false } as never;
 
 /** Runs the shard's scheduled jobs one at a time until `until()` holds (bounded). */
 async function stepUntil(w: MigrationWorld, until: () => Promise<boolean>) {
@@ -91,9 +96,10 @@ describe("encrypt, server side (zero-access, path A)", () => {
     const fake = { id: victim.id, hash: victim.hash, envelope: (await all(w)).find((n) => n._e2ee)!._e2ee };
     const r = (await w.as("ana").mutation(w.api.mig("commit"), { name: "notes:encrypt", run: s.run, seq: s.batches, items: [fake], cursor: page.continueCursor, isDone: false, processed: page.page.length } as never, ORG as never)) as { results: string[] };
     expect(r.results).toEqual(["conflict"]);
-    // Not overwritten (the edit is there, still in clear), and the cursor stayed: the batch is read again.
+    // Not overwritten (the edit is there, still in clear); the cursor moves on, and the pass is dirty: the table is
+    // read again from the start before the job is done.
     expect(await get(w, victim.id)).toMatchObject({ body: "edited between read and commit" });
-    expect((await status(w, "encrypt")).cursor).toBe(s.cursor);
+    expect((await status(w, "encrypt")).cursor).toBe(page.continueCursor);
 
     // Pause: the step in flight (if any) writes nothing, no next step.
     expect(await w.as("ana").mutation(w.api.mig("pause"), { table: "notes", direction: "encrypt" } as never, ORG as never)).toBe(true);
@@ -113,6 +119,8 @@ describe("encrypt, server side (zero-access, path A)", () => {
     const done = await status(w, "encrypt");
     expect(done).toMatchObject({ state: "done", changed: 120 });
     expect(done.conflicts).toBeGreaterThanOrEqual(1);
+    // A second pass found the documents the first one could not write; a last one found nothing to do.
+    expect(done.pass).toBeGreaterThanOrEqual(2);
 
     // Every document sealed zero-access (hpke-x25519), none in clear, the latest content of each.
     const notes = await all(w);
@@ -156,9 +164,9 @@ describe("client runners (path B)", () => {
     const log: string[] = [];
     const st = await runner(w, "encrypt", { batchSize: 5, transport: w.transport("ana", log) });
     expect(st).toMatchObject({ state: "done", changed: 12 });
-    // Per batch: the signed import first, then the writes.
+    // Per batch: the signed import first, then the writes; then a pass that finds nothing to do (no import).
     const calls = log.filter((l) => l.endsWith("appendLegacy") || l.endsWith("apply"));
-    expect(calls).toEqual(["m mig:appendLegacy", "m mig:apply", "m mig:appendLegacy", "m mig:apply", "m mig:appendLegacy", "m mig:apply"]);
+    expect(calls).toEqual(["m mig:appendLegacy", "m mig:apply", "m mig:appendLegacy", "m mig:apply", "m mig:appendLegacy", "m mig:apply", "m mig:apply", "m mig:apply", "m mig:apply"]);
     const org = await w.serverOrg();
     const imports = org.state.legacyImports.filter((i) => i.table === "notes");
     expect(imports.length).toBeGreaterThanOrEqual(3);
@@ -199,7 +207,10 @@ describe("client runners (path B)", () => {
     const att = (await openEnvelope({ doc: { shard: "org:acme", table: "notes", docId: resealed[0]!._id }, envelope: resealed[0]!._e2ee, key: k })).fields.attachments as string[];
     expect(await openFile(w, resealed[0]!._id, att[0]!, 0, k, "scope-aes-gcm")).toEqual(bytes);
 
-    // decrypt: back in clear, the file too (a new plaintext object).
+    // decrypt: refused while the signed policy encrypts the module; after a set_policy that leaves `notes` in clear,
+    // back in clear, the file too (a new plaintext object).
+    await expect(runner(w, "decrypt")).rejects.toMatchObject({ code: "E2eeMigrationFailed", data: { reason: "policy" } });
+    await w.appendOrg(clearNotes);
     expect(await runner(w, "decrypt")).toMatchObject({ state: "done", changed: 2 });
     const plain = await all(w);
     expect(plain.map((n) => [n.title, n.body, n._e2ee])).toEqual([["a", "b", undefined], ["c", "d", undefined]]);
@@ -210,6 +221,7 @@ describe("client runners (path B)", () => {
     const w = await migrationWorld();
     for (let i = 0; i < 10; i++) await insert(w, { title: `t${i}`, body: `b${i}` });
     await runner(w, "encrypt", { batchSize: 10 });
+    await w.appendOrg(clearNotes);
     const stop = new AbortController();
     let edited = false;
     const st = await runner(w, "decrypt", {
@@ -372,13 +384,20 @@ describe("client runners (path B)", () => {
     }
   });
 
-  it("a write the engine keeps refusing (not a lost CAS) stops the runner after a few rounds instead of looping", async () => {
+  it("a write the engine keeps refusing (not a lost CAS) fails the job after MIGRATION_MAX_PASSES instead of looping", async () => {
     const w = await migrationWorld();
     await insert(w, { title: "a", body: "b" });
     await runner(w, "encrypt");
+    await w.rotate();
     const base = w.transport();
-    const refusing = { ...base, mutation: async (fn: string, args: Record<string, unknown>) => (fn === "mig:apply" ? { ok: true, state: "running", results: (args.items as unknown[]).map(() => "refused") } : base.mutation(fn, args)) };
-    await expect(runner(w, "rekey", { all: true, transport: refusing })).rejects.toMatchObject({ code: "E2eeMigrationFailed", data: { reason: "retries" } });
+    // Every write of the rekey is refused by the shard (a malformed blind index: the engine never accepts it).
+    const refusing = { ...base, mutation: async (fn: string, args: Record<string, unknown>) => base.mutation(fn, fn === "mig:apply" ? { ...args, items: (args.items as Record<string, unknown>[]).map((i) => ({ ...i, bi: { _bi_x: "not an index" } })) } : args) };
+    const st = await runner(w, "rekey", { transport: refusing });
+    expect(st).toMatchObject({ state: "failed", pass: MIGRATION_MAX_PASSES, changed: 0 });
+    expect(st.lastError).toMatch(/after 5 passes/);
+    // A shard that answers `ok` but never moves the job (no checkpoint) stops the runner too.
+    const stuck = { ...base, mutation: async (fn: string, args: Record<string, unknown>) => (fn === "mig:apply" ? { ok: true, state: "running", results: [] } : base.mutation(fn, args)) };
+    await expect(runner(w, "rekey", { transport: stuck, restart: true })).rejects.toMatchObject({ code: "E2eeMigrationFailed", data: { reason: "state" } });
   });
 
   it("an older generation's keyboxes are served on request (issue #195); a future generation is refused", async () => {
