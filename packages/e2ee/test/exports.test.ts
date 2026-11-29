@@ -23,6 +23,7 @@ import * as backup from "../src/backup.ts";
 import * as rn from "../src/rn.ts";
 import * as clientPlugin from "../src/client-plugin.ts";
 import * as multitab from "../src/multitab.ts";
+import * as migrations from "../src/migrations.ts";
 
 const ENVELOPE = ["E2EE_ALG", "E2EE_IV_LENGTH", "E2EE_KC_LENGTH", "E2EE_LIMITS", "E2EE_TAG_LENGTH", "E2EE_VERSION", "E2EE_WKMS", "E2EE_WK_LENGTH", "e2eeEnvelopeValidator", "isE2eeEnvelope"];
 const SEAL = ["PUBLIC_KEY_LENGTH", "sealToPublicKey"];
@@ -84,6 +85,10 @@ const RN = ["cryptoSupport", "forceNobleCrypto", "inlineScryptRunner", "secureSt
 // PR 5 (`/react` is pinned in test/node/react.test.tsx: it imports React)
 const CLIENT = ["DEFAULT_MAX_KT_AGE_MS", "E2eeClient", "checkLegacyImport", "e2eeClient", "e2eeMeta", "legacyImportDigest", "legacyImportKey", "legacyImportProof", "legacyImportTree", "monitorOwnLink", "waitForKtCoverage"];
 const MULTITAB = ["e2eeMultiTab"];
+const MIGRATIONS = [
+  "DEFAULT_MIGRATION_BATCH", "E2EE_MIGRATION_DIRECTIONS", "E2eeMigrations", "FILE_CHUNK_BYTES", "MAX_MIGRATION_BATCH", "SEALED_FILE_CONTENT_TYPE",
+  "docHash", "fieldsVersion", "mapFiles", "migrationJobName", "openFileBlob", "runClientMigration", "scopeOfDoc", "sealFileBlob",
+];
 const ROOT_ONLY = ["DEK_LENGTH", "E2EE_ERROR_CODES", "e2eeErrors", "envelopeContext", "isE2eeError", "openEnvelope", "openEnvelopeWithDek", "parseEnvelope", "sealEnvelope", "unwrapDek", "wrapDek"];
 
 /** Module-internal helpers that must never be reachable from an entry point. */
@@ -123,13 +128,14 @@ describe("entry point surfaces", () => {
     ["@freecorps/ember-e2ee/rn", rn, RN],
     ["@freecorps/ember-e2ee/client", clientPlugin, CLIENT],
     ["@freecorps/ember-e2ee/multitab", multitab, MULTITAB],
+    ["@freecorps/ember-e2ee/migrations", migrations, MIGRATIONS],
     ["@freecorps/ember-e2ee", root, [...ENVELOPE, ...SEAL, ...CRYPTO, ...SIGCHAIN, ...KEYS, ...GRANTS, ...ROOT_ONLY]],
   ] as const)("%s exports exactly its public API", (_name, mod, expected) => {
     expect(sorted(Object.keys(mod))).toEqual(sorted(expected));
   });
 
   it("no internal helper is reachable from any entry point", () => {
-    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore, custody, custodyWorker, pairing, backup, rn, clientPlugin, multitab] as Array<Record<string, unknown>>) {
+    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore, custody, custodyWorker, pairing, backup, rn, clientPlugin, multitab, migrations] as Array<Record<string, unknown>>) {
       for (const name of INTERNAL) expect(name in mod, name).toBe(false);
     }
   });
