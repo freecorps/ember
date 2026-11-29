@@ -8,7 +8,7 @@ import type { QuerySnapshot } from "@freecorps/ember-client";
 import { checkLegacyImport, e2eeClient, e2eeMeta, legacyImportKey, legacyImportProof, legacyImportTree, type E2eeVerifiedOrg, type LegacyImportPair } from "../src/client-plugin.ts";
 import { randomBytes } from "../src/crypto/index.ts";
 import { E2eeKeyring, newScopeSecret, scopePublicKey, type KeyringExport } from "../src/keys.ts";
-import { api, client, gatedProvider, manifest, server, SHARD, tick, until, world, type Msg } from "./client-world.ts";
+import { api, client, FILE_A, FILE_B, gatedProvider, manifest, server, SHARD, tick, until, world, type Msg } from "./client-world.ts";
 import { rejectsWith } from "./helpers.ts";
 
 function collect<T>() {
@@ -489,5 +489,140 @@ describe("PR 5 re-check: org changes (N3, N4, CodeRabbit)", () => {
     expect(await older).toBe(newer);
     // A current downgrade still needs confirmation.
     expect(() => e2ee.setOrg({ ...v, effectivePolicy: { ...v.effectivePolicy, enabled: false } })).toThrow(expect.objectContaining({ code: "E2eePolicyRefused" }));
+  });
+});
+
+describe("PR 5 re-check 2: a sealed document's clear fields (B1, SF-B)", () => {
+  const list = { kind: "query", fn: "messages:list", shard: SHARD } as const;
+  /** Another client of the same world (its keys). */
+  const other = (w: ReturnType<typeof world>, o: { cacheMaxEntries?: number } = {}) => {
+    const e = e2eeClient({ manifest, ...o });
+    w.fill(e.keyring);
+    e.unlock({ userId: "ana", org: w.verify() });
+    return e;
+  };
+
+  it("B1: a forged document in a genuine sealed document's clear field is refused (P-SF1a)", async () => {
+    const { w, s, c } = setup();
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    const id = await send(c, "real");
+    await until(() => a.last()?.value?.length === 1 && a.last()!.value![0]!.subject === "real");
+    s.mutateDirect(SHARD, "evil:set", { table: "messages", id, fields: { quoted: { _id: "msg_01HZZZZZZZZZZZZZZZZZZZZZZZ", subject: "FORGED", body: "FORGED" } } });
+    await until(() => a.last()?.status === "error");
+    expect(code(a.last())).toBe("E2eeInvalidEnvelope");
+    expect(JSON.stringify(a.seen.map((x) => x.value ?? null))).not.toContain("FORGED");
+    // Deeper, without an `_id`, in an array of a sealed document's clear field: the same.
+    const row = s.rows(SHARD, "messages")[0]!;
+    const { quoted: _q, ...genuine } = row;
+    expect(() => other(w).decode([{ ...genuine, also: [{ x: { subject: "FORGED2" } }] }], list)).toThrow(expect.objectContaining({ code: "E2eeInvalidEnvelope" }));
+    c.close();
+  });
+
+  it("B1: a sealed document nested in another's clear field is opened (and authenticated)", async () => {
+    const { w, s, c } = setup();
+    const a = collect<Array<Msg & { quoted?: Msg; also?: Msg[] }>>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    const first = await send(c, "first");
+    await send(c, "second");
+    const second = s.rows(SHARD, "messages")[1]!;
+    s.mutateDirect(SHARD, "evil:set", { table: "messages", id: first, fields: { quoted: second, also: [second] } });
+    await until(() => a.last()?.value?.[0]?.quoted !== undefined);
+    const top = a.last()!.value![0]!;
+    expect(top.subject).toBe("first");
+    expect(top.quoted).toMatchObject({ subject: "second", body: "body of second" });
+    expect(top.also![0]).toMatchObject({ subject: "second" });
+    expect(e2eeMeta(top.quoted)).toMatchObject({ encrypted: true, table: "messages" });
+    expect((top.quoted as Record<string, unknown>)._e2ee).toBeUndefined();
+    // The same wire value decoded again: the same nested object (memoized).
+    const e = other(w);
+    const rows = s.rows(SHARD, "messages");
+    const once = (await e.decode(rows, list)) as (typeof top)[];
+    expect(once[0]!.quoted).toMatchObject({ subject: "second" });
+    expect((e.decode(rows, list) as (typeof top)[])[0]!.quoted).toBe(once[0]!.quoted);
+    // A nested envelope tampered with fails authentication (same keys): the whole result is the error.
+    const env = second._e2ee as { ct: Uint8Array };
+    const ct = env.ct.slice();
+    ct[0]! ^= 1;
+    await expect(other(w).decode([{ ...rows[0]!, quoted: { ...second, _e2ee: { ...env, ct } } }], list)).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
+    c.close();
+  });
+
+  it("S4 with nesting: cacheMaxEntries 0, an outer and a nested miss both open in one decode", async () => {
+    const { w, s, c } = setup();
+    const first = await send(c, "first");
+    await send(c, "second");
+    const second = s.rows(SHARD, "messages")[1]!;
+    s.mutateDirect(SHARD, "evil:set", { table: "messages", id: first, fields: { quoted: second } });
+    await until(() => s.rows(SHARD, "messages")[0]!.quoted !== undefined);
+    const out = (await other(w, { cacheMaxEntries: 0 }).decode(s.rows(SHARD, "messages"), list)) as Array<Msg & { quoted: Msg }>;
+    expect(out.map((x) => x.subject)).toEqual(["first", "second"]);
+    expect(out[0]!.quoted.subject).toBe("second");
+    c.close();
+  });
+
+  it("SF-B: an optional table's exemption holds only in a query that lists that table (P-SF1b)", () => {
+    const notesBody: E2eeClientManifest = { ...manifest, tables: { ...manifest.tables, notes: { ...manifest.tables.notes!, fields: ["text", "body"] } } };
+    const forged = [{ _id: "note_01HZZZZZZZZZZZZZZZZZZZZZZZ", mailboxId: "mbx_1", folder: "inbox", body: "FORGED" }];
+    // `messages:list` lists only messages: a note in clear carrying `body` is a relabelled forgery.
+    expect(() => setup({ manifest: notesBody }).e2ee.decode(forged, list)).toThrow(expect.objectContaining({ code: "E2eeInvalidEnvelope" }));
+    // A query that lists notes too: the note's own field in clear is its legitimate plaintext.
+    const both: E2eeClientManifest = { ...notesBody, queries: { "messages:list": ["messages", "notes"] } };
+    const out = setup({ manifest: both }).e2ee.decode(forged, list) as Array<{ body: string }>;
+    expect(out[0]!.body).toBe("FORGED");
+    expect(e2eeMeta(out[0])).toMatchObject({ encrypted: false, mode: "plaintext", table: "notes" });
+  });
+});
+
+describe("PR 5 re-check 2: sealing (CodeRabbit, nit)", () => {
+  it("one snapshot of the fields for every attempt, `_e2ee.files` and the writer's cache (args changed meanwhile, scope rotated)", async () => {
+    const gp = gatedProvider();
+    const { w, s, c, e2ee } = setup({ provider: gp });
+    gp.hold({ seals: true });
+    const attachments = [FILE_A];
+    const p = send(c, "with a file", { attachments });
+    await until(() => gp.waiting > 0);
+    // The app changes its args while the first attempt is sealing, then the scope rotates: the retry seals again.
+    attachments.push(FILE_B);
+    const sec = newScopeSecret();
+    w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 2, publicKey: scopePublicKey(sec, "x25519", w.ref("mailbox:mbx_1", 2)) });
+    e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
+    await e2ee.verifyOrg(async () => w.verify());
+    gp.release();
+    await p;
+    await until(() => s.rows(SHARD, "messages").length === 1);
+    const row = s.rows(SHARD, "messages")[0]!;
+    expect((row._e2ee as { epoch: number; files?: string[] }).epoch).toBe(2);
+    expect((row._e2ee as { files?: string[] }).files).toEqual([FILE_A]);
+    // What another client opens is what `files` lists, and what the writer's cache holds.
+    const other = e2eeClient({ manifest });
+    w.fill(other.keyring);
+    other.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
+    other.unlock({ userId: "ana", org: w.verify() });
+    const call = { kind: "query", fn: "messages:list", shard: SHARD } as const;
+    expect(((await other.decode([row], call)) as Msg[])[0]!.attachments).toEqual([FILE_A]);
+    expect((e2ee.decode([row], call) as Msg[])[0]!.attachments).toEqual([FILE_A]);
+    c.close();
+  });
+
+  it("a sealExtras that throws leaves no seal key behind unzeroized", () => {
+    const w = world();
+    const e2ee = e2eeClient({
+      manifest,
+      sealExtras: () => {
+        throw new Error("blind index failed");
+      },
+    });
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    const keys: Array<{ key: { scopeKey: Uint8Array } } | undefined> = [];
+    const orig = e2ee.keyring.sealKey.bind(e2ee.keyring);
+    e2ee.keyring.sealKey = ((...a: Parameters<typeof orig>) => {
+      const k = orig(...a);
+      keys.push(k as never);
+      return k;
+    }) as typeof orig;
+    expect(() => e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "s", body: "b" }, { kind: "mutation", fn: "messages:send", shard: SHARD })).toThrow("blind index failed");
+    expect(keys.every((k) => !k || k.key.scopeKey.every((b) => b === 0))).toBe(true);
   });
 });

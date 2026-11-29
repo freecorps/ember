@@ -11,7 +11,8 @@
  * Every value the server hands over (snapshots, `patch`/`rowdiff`/`vdiff` applied to the wire value, pages of
  * `paginate()`, one-shot answers) is walked; a document with `_e2ee` whose `_id` names an `.e2ee()` table of the
  * manifest is opened and handed out as `{ ...doc without _e2ee, ...fields }` (safe: the open refuses `_*`,
- * `constructor` and `prototype` keys). What the open EXPECTS comes from the manifest and the session, never from the
+ * `constructor` and `prototype` keys). Its clear fields are walked like the rest of the value (a sealed document
+ * nested in one is opened; the checks below apply to them). What the open EXPECTS comes from the manifest and the session, never from the
  * envelope: the scope from the table's `.e2ee({ scope })` (`org:<the unlocked org>`, `user:<the unlocked user>`,
  * `<kind>:<doc[field]>`), the wrapping modes from `wkms` (default `["scope-aes-gcm"]`). An envelope the server moved,
  * re-scoped or re-wrapped is refused, never shown. A sealed document that also carries an encrypted field in clear
@@ -20,9 +21,11 @@
  * Documents in clear: in a `"required"` table one with an encrypted field in clear is the server's forgery and is
  * refused. That check finds the table by the `_id`'s prefix, so for a query the manifest lists in `queries` (codegen:
  * its return type names the table, `Doc<"t">` or a `returns:` validator with `_id: v.id("t")`) every object of the
- * result that carries in clear one of those tables' encrypted field names is refused too, whatever its `_id` (none,
- * unknown, or of another table: an `_id` changed or removed). The one exemption: an object whose `_id` names an
- * `"optional"` table may carry ITS OWN encrypted fields in clear (that table's legitimate plaintext). A query codegen
+ * result (at any depth, inside a sealed document's clear fields too) that carries in clear one of those tables'
+ * encrypted field names is refused too, whatever its `_id` (none, unknown, or of another table: an `_id` changed or
+ * removed). The one exemption: an object whose `_id` names an `"optional"` table THE QUERY LISTS may carry ITS OWN
+ * encrypted fields in clear (that table's legitimate plaintext; the client cannot tell it from a forged one, so in
+ * such a query a document in clear under that table's `_id` comes out with `mode: "plaintext"`). A query codegen
  * could not tie to its tables is not covered that way: a forged object with another (or no) `_id` comes out as it is,
  * with `e2eeMeta(doc) === undefined` (or `mode: "plaintext"` under an optional table's `_id`). In an `"optional"`
  * table a document in clear is legitimate (`mode: "plaintext"`).
@@ -289,8 +292,10 @@ function newDocId(prefix: string, now: number): string {
  */
 type Session = { readonly userId: string; org: E2eeVerifiedOrg; readonly orgId: string; readonly chainGen: number };
 type Kt = { org: E2eeVerifiedOrg; seq: number };
+/** Per query of `manifest.queries`: the encrypted field names of its "required" tables, and every table it lists. */
+type QueryTables = { req: ReadonlySet<string>; listed: ReadonlySet<string> };
 /** One `decode`: its call, generation, the misses it started and the entries it used (hits and opened misses). */
-type Walk = { call: ClientPluginCall; gen: number; misses: Map<string, Promise<Entry>> | null; got: Map<string, Entry>; req: ReadonlySet<string> | null };
+type Walk = { call: ClientPluginCall; gen: number; misses: Map<string, Promise<Entry>> | null; got: Map<string, Entry>; q: QueryTables | null };
 
 /** `maxKtAgeMs`' default: a Key Transparency head older than a day no longer makes `"member"`. */
 export const DEFAULT_MAX_KT_AGE_MS = 24 * 3_600_000;
@@ -318,8 +323,8 @@ export class E2eeClient {
   private ktTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly maxCache: number;
   private readonly maxKtAge: number;
-  /** Per query (`manifest.queries`): the encrypted field names of the "required" tables it returns. */
-  private readonly reqFields = new Map<string, ReadonlySet<string>>();
+  /** Per query (`manifest.queries`): see `QueryTables`. */
+  private readonly queries = new Map<string, QueryTables>();
   private readonly cache = new Map<string, Entry>();
   private readonly inflight = new Map<string, Promise<Entry>>();
   /** Output documents by wire document: the same object while nothing it shows changed (React re-renders less). */
@@ -348,7 +353,7 @@ export class E2eeClient {
       if (!Array.isArray(names)) throw invalidInput("manifest", "format");
       const req = new Set<string>();
       for (const n of names) if (tables[n]?.mode === "required") for (const f of tables[n]!.fields) req.add(f);
-      if (req.size) this.reqFields.set(fn, req);
+      if (req.size) this.queries.set(fn, { req, listed: new Set(names) });
     }
     this.state = this.buildState();
     // Whoever clears the keyring (the app, `clearKeysOnIdentityChange`, another tab) locks this client too.
@@ -602,7 +607,7 @@ export class E2eeClient {
    * result, a lock is `E2eeLocked { reason: "result" }` (the write happened; its value cannot be shown).
    */
   decode(value: unknown, call: ClientPluginCall): unknown {
-    const w: Walk = { call, gen: this.gen, misses: new Map(), got: new Map(), req: this.reqFields.get(call.fn) ?? null };
+    const w: Walk = { call, gen: this.gen, misses: new Map(), got: new Map(), q: this.queries.get(call.fn) ?? null };
     const misses = w.misses!;
     let first: unknown;
     try {
@@ -649,31 +654,51 @@ export class E2eeClient {
     }
     if (!isObj(x)) return x;
     const t = this.table(x);
-    if (x._e2ee !== undefined && x._e2ee !== null) {
-      if (t) return this.doc(x, t.name, t.t, w);
-    } else if (t) {
+    const sealed = x._e2ee !== undefined && x._e2ee !== null;
+    // Its own checks first (and, sealed, its lookup: a hit or a miss to open).
+    const hit = sealed && t ? this.doc(x, t.name, t.t, w) : undefined;
+    if (!sealed && t) {
       // A "required" table never holds an encrypted field in clear: such a document is the server's forgery.
       if (t.t.mode === "required" && t.t.fields.some((f) => x[f] !== undefined)) throw invalidEnvelope("shape");
       if (!INTERNAL.has(x)) INTERNAL.set(x, { meta: Object.freeze({ encrypted: false, mode: "plaintext", table: t.name, verified: false }) });
     }
-    // A query that returns documents of a "required" table: ANY object of its result carrying one of their encrypted
-    // field names in clear is a forgery too (an `_id` changed, removed or borrowed from another `.e2ee()` table). The
-    // one exemption: an "optional" table's document may carry its own encrypted fields in clear.
-    if (w.req) {
-      const own = t?.t.mode === "optional" ? t.t.fields : undefined;
-      if (Object.keys(x).some((k) => w.req!.has(k) && x[k] !== undefined && !own?.includes(k))) throw invalidEnvelope("shape");
+    // A query that returns documents of a "required" table: ANY object of its result (a sealed document's clear
+    // fields too) carrying one of their encrypted field names in clear is a forgery too (an `_id` changed, removed or
+    // borrowed from another `.e2ee()` table). The one exemption: a document in clear of an "optional" table that this
+    // query lists may carry its own encrypted fields in clear.
+    const q = w.q;
+    if (q) {
+      const own = !sealed && t?.t.mode === "optional" && q.listed.has(t.name) ? t.t.fields : undefined;
+      if (Object.keys(x).some((k) => k !== "_e2ee" && q.req.has(k) && x[k] !== undefined && !own?.includes(k))) throw invalidEnvelope("shape");
     }
-    let out: Record<string, unknown> | null = null;
+    // Every clear field, walked the same way (a sealed document nested in one is opened, a forged one refused).
+    const clear: unknown[] = [];
+    let changed = false;
     for (const k of Object.keys(x)) {
       if (k === "_e2ee") continue;
       const v = this.walk(x[k], w);
-      if (v !== x[k]) (out ??= { ...x })[k] = v;
+      if (v !== x[k]) changed = true;
+      clear.push(k, v);
     }
-    return out ?? x;
+    if (hit) {
+      // A miss anywhere in this pass: its value is never handed out (the second pass builds it).
+      if (!hit.e || w.misses?.size) return x;
+      return this.output(x, hit.e, hit.key, hit.ctx, hit.env, clear);
+    }
+    if (!changed) return x;
+    const out = ownObject(clear);
+    if (sealed) out._e2ee = x._e2ee;
+    // A document in clear keeps its badge in the copy.
+    const meta = INTERNAL.get(x);
+    if (meta) INTERNAL.set(out, meta);
+    return out;
   }
 
-  /** One encrypted document: from the cache (after the same expectations), else a miss to open. */
-  private doc(x: Record<string, unknown>, table: string, t: E2eeClientTable, w: Walk): unknown {
+  /**
+   * One encrypted document's checks and lookup: from the cache or this decode (after the same expectations), else a
+   * miss to open (`e` undefined).
+   */
+  private doc(x: Record<string, unknown>, table: string, t: E2eeClientTable, w: Walk): { e?: Entry; key: string; ctx: E2eeDocContext; env: E2eeEnvelope } {
     const s = this.session;
     const gen = w.gen;
     if (!s || gen !== this.gen) throw locked(gen !== this.gen ? "cancelled" : "locked");
@@ -701,7 +726,7 @@ export class E2eeClient {
         }
         w.misses.set(key, p);
       }
-      return x;
+      return { key, ctx, env };
     }
     // Kept for this decode's second pass (a miss opened meanwhile may evict it from the LRU).
     if (w.misses) w.got.set(key, e);
@@ -710,7 +735,7 @@ export class E2eeClient {
       this.cache.delete(key);
       this.cache.set(key, e);
     }
-    return this.output(x, e, key, ctx, env);
+    return { e, key, ctx, env };
   }
 
   /** Opens a missed envelope; the generation check and the cache write are one synchronous section. */
@@ -751,14 +776,15 @@ export class E2eeClient {
     }
   }
 
-  /** `{ ...doc without _e2ee, ...fields }` with its meta (the same object while nothing it shows changed). */
-  private output(x: Record<string, unknown>, e: Entry, key: string, ctx: E2eeDocContext, env: E2eeEnvelope): Record<string, unknown> {
-    const clear: unknown[] = [];
-    for (const k of Object.keys(x)) if (k !== "_e2ee") clear.push(k, x[k]);
+  /**
+   * `{ ...doc without _e2ee, ...fields }` with its meta (the same object while nothing it shows changed). `clear`:
+   * the document's clear fields as walked (key, value, key, value…).
+   */
+  private output(x: Record<string, unknown>, e: Entry, key: string, ctx: E2eeDocContext, env: E2eeEnvelope, clear: unknown[]): Record<string, unknown> {
     const m = this.memo.get(x);
     // A memoized "member" is reused only while its KT head is still fresh.
     if (m && m.key === key && m.rev === this.rev && m.clear.length === clear.length && m.clear.every((v, i) => v === clear[i]) && (!INTERNAL.get(m.out)?.meta.verified || this.ktFresh())) return m.out;
-    const { _e2ee: _drop, ...rest } = x;
+    const rest = ownObject(clear);
     if (e.missing) {
       // `onKeyMissing: "omit"`: the document without its encrypted fields, not verified.
       INTERNAL.set(rest, { meta: Object.freeze({ encrypted: true, mode: env.wkm === "scope-aes-gcm" ? "e2ee" : "zero-access", table: e.table, scope: env.scope, epoch: env.epoch, wkm: env.wkm, verified: false }) });
@@ -862,21 +888,23 @@ export class E2eeClient {
         if (v !== undefined) fields[k] = v;
       } else wire[k] = v;
     }
+    // ONE snapshot, the canonical copy of what an open returns: its files go in `_e2ee.files`, every attempt seals it
+    // and it is the cache entry of the writer's own envelope (the app changing its args meanwhile changes none).
+    const opened = freeze(decodeJson(encodeJsonStable(fields)) as Record<string, unknown>);
     const files: string[] = [];
-    for (const [k, shape] of Object.entries(t.files ?? {})) filesIn(shape, fields[k], files);
-    const missing = () => fail("E2eeKeyMissing", { scope, epoch: s.org.state.scopes.get(scope)?.epoch ?? 0, wkm: "scope-aes-gcm" });
-    const first = this.keyring.sealKey(s.org, scope);
-    if (!first) throw missing();
-    const extras = this.o.sealExtras?.({ table: f.table, fields, keyring: this.keyring, org: s.org });
+    for (const [k, shape] of Object.entries(t.files ?? {})) filesIn(shape, opened[k], files);
+    const extras = this.o.sealExtras?.({ table: f.table, fields: opened, keyring: this.keyring, org: s.org });
     const ctx: E2eeDocContext = { shard: call.shard, table: f.table, docId };
     const gen = this.gen;
+    const missing = () => fail("E2eeKeyMissing", { scope, epoch: s.org.state.scopes.get(scope)?.epoch ?? 0, wkm: "scope-aes-gcm" });
+    // Last: nothing that can throw runs between taking the seal key and the attempt that zeroizes it.
+    const first = this.keyring.sealKey(s.org, scope);
+    if (!first) throw missing();
     const seen = ++this.seq;
-    // Canonical copy of what an open returns (the cache entry of the writer's own envelope).
-    const opened = freeze(decodeJson(encodeJsonStable(fields)) as Record<string, unknown>);
     const id = docId;
     const sealOnce = async (sk: { epoch: number; key: E2eeSealKey }): Promise<Record<string, unknown> | null> => {
       try {
-        const env = await sealEnvelope({ doc: ctx, scope, epoch: sk.epoch, key: sk.key, fields, files, ...(this.o.provider ? { provider: this.o.provider } : {}) });
+        const env = await sealEnvelope({ doc: ctx, scope, epoch: sk.epoch, key: sk.key, fields: opened, files, ...(this.o.provider ? { provider: this.o.provider } : {}) });
         // ---- synchronous section: a lock while sealing drops the call (nothing is sent nor cached); a verification
         // that rotated the scope meanwhile (a member removed) sends nothing under the old epoch: sealed again.
         if (gen !== this.gen || this.session !== s) throw locked("cancelled");
@@ -961,6 +989,13 @@ export class E2eeClient {
     INTERNAL.set(out, { meta: Object.freeze({ encrypted: true, mode: "e2ee", table: input.item.table, scope: opened.scope, epoch: opened.epoch, provenance: "grant", verified: false }) });
     return out;
   }
+}
+
+/** An object of own data properties from `[key, value, key, value…]` (a `__proto__` key stays a key). */
+function ownObject(kv: readonly unknown[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (let i = 0; i < kv.length; i += 2) Object.defineProperty(out, kv[i] as string, { value: kv[i + 1], writable: true, enumerable: true, configurable: true });
+  return out;
 }
 
 /** Whether `next` lets some module be written in clear that `cur` encrypts (a weakening of coverage). */
