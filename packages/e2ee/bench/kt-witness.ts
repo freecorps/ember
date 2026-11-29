@@ -72,4 +72,4 @@ async function run(suite: SignatureSuite, k: number, l: number) {
 }
 
 await run("classic", K, L);
-await run("pq-hybrid", Math.max(1, Math.floor(K / 3)), Math.min(L, 2000));
+await run("pq-hybrid", 1, Math.min(L, 2000));

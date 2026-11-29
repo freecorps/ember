@@ -42,5 +42,5 @@ export {
   type SmtProof,
 } from "./smt.ts";
 export { merkleEmptyRoot, merkleLeafHash, merkleNodeHash, verifyMerkleConsistency, verifyMerkleInclusion } from "./merkle.ts";
-export { compareGossip, decodeGossip, encodeGossip, httpWitness, KT_GOSSIP_CHANNEL, type KeyTransparencyWitness } from "./witness.ts";
+export { compareGossip, decodeGossip, encodeGossip, httpWitness, KT_GOSSIP_CHANNEL, type KeyTransparencyWitness, type KtWitnessEntity } from "./witness.ts";
 export { KT_SPLIT_VIEW_REASONS, KT_SUPERSEDED_REASONS, KT_UNAUTHENTICATED_REASONS, KT_WITNESS_REASONS } from "../errors.ts";

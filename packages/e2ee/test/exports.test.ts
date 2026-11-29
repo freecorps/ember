@@ -54,12 +54,13 @@ const KT = [
   "merkleEmptyRoot", "merkleLeafHash", "merkleNodeHash", "orgLogId", "sameSth", "smtRootAfter", "verifyIdpAssertion", "verifyMerkleConsistency", "verifyMerkleInclusion",
   "verifyOrgWithKt", "verifySmtEntry", "verifySmtProof", "verifySthSignature", "verifyUserWithKt", "verifyWithKt",
 ];
-const KT_WITNESS = ["KT_WITNESS_AUTH_HEADER", "createReferenceWitness", "entityVersion", "httpWitness", "memoryWitnessStorage", "sqlWitnessStorage", "witnessHttpHandler"];
+const KT_WITNESS = ["KT_WITNESS_AUTH_HEADER", "KT_WITNESS_TIMEOUT_MS", "createReferenceWitness", "entityVersion", "httpWitness", "isKtWitnessPolicy", "ktWitnessTimeoutMs", "memoryWitnessStorage", "sqlWitnessStorage", "witnessHttpHandler"];
 const KT_CORE = [
   "KT_LIMITS", "MemoryKtLog", "MemoryMerkleTree", "MemorySmt", "consistencyBetween", "directoryLogId", "emptyFrontier", "frontierAppend", "frontierRoot", "isFrontier",
   "logNamespace", "merkleAppend", "merkleConsistencyProof", "merkleInclusionProof", "merkleRoot", "nextStep", "orgLogId", "proofBundle", "publishBatch", "signSth", "smtProve",
   "smtPut", "smtStoredRoot", "sthAt", "submissionFrom",
   "KT_BATCH_BUDGET", "KT_WITNESS_MAX_BODY_BYTES", "isKtLogIdShape", "ktAssertionRefusal", "ktByteLimits", "ktLinkBytes", "ktPolicyMismatch", "ktWitnessPolicy",
+  "KT_BATCH_FLOOR", "KT_CHECKPOINT_MAX_BYTES", "ktCheckStep", "ktCheckedAssertion", "ktCheckpointBytes", "ktLinkCost", "stepLinks",
 ];
 const ROOT_ONLY = ["DEK_LENGTH", "E2EE_ERROR_CODES", "e2eeErrors", "envelopeContext", "isE2eeError", "openEnvelope", "openEnvelopeWithDek", "parseEnvelope", "sealEnvelope", "unwrapDek", "wrapDek"];
 
@@ -70,7 +71,7 @@ const INTERNAL = [
   "keyOf", "payloadDigest", "wrapWith", "unwrapWith", "decryptPayload", "encodeFields", "snapshotValue", "boundedFiles",
   "symWrap", "symUnwrap", "sigchainInvalid", "grantInvalid", "encode", "decode", "encodeLabeled", "decodeLabeled", "codecGuard", "CodecError",
   "authFailureAs", "requireActor", "checkPosition", "appendUserLink", "linkKeys", "wrapAad", "signGrant", "verifySigners", "parseGeneration",
-  "ktSplitView", "ktSuperseded", "ktUnauthenticated", "ktWitness", "ktOnAppend", "ktAssertionRefused", "checkBundle", "checkUpdate", "rowsOf",
+  "ktSplitView", "ktSuperseded", "ktUnauthenticated", "ktWitness", "ktOnAppend", "ktAssertionRefused", "checkBundle", "checkUpdate", "rowsOf", "ktLinksRefusal", "issueIdpAssertionWithJti",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();
