@@ -385,4 +385,67 @@ describe("plugins: lifecycle", () => {
     client.close();
   });
 
+  it("a mutation the hook queues re-entrantly goes out after the outer one (its place is taken before the hook, CodeRabbit)", async () => {
+    const s = server();
+    let client!: ReturnType<typeof makeClient>;
+    let inner: Promise<unknown> | undefined;
+    const plugin: ClientPlugin = {
+      name: "reenter",
+      mutationArgs: (args) => {
+        if (args.body === "outer") inner = client.mutation(api.messages.post, { channel: "c", body: "inner" });
+        return { wireArgs: args };
+      },
+    };
+    client = makeClient(s, { plugins: [plugin] });
+    await client.mutation(api.messages.post, { channel: "c", body: "outer" });
+    await inner;
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["outer", "inner"]);
+    // A refused outer call releases its place: the inner one still goes out.
+    const refusing: ClientPlugin = {
+      name: "reenter-refused",
+      mutationArgs: (args) => {
+        if (args.body === "outer2") {
+          inner = client.mutation(api.messages.post, { channel: "c", body: "inner2" });
+          throw new Error("refused");
+        }
+        return { wireArgs: args };
+      },
+    };
+    client.close();
+    client = makeClient(s, { plugins: [refusing] });
+    await expect(client.mutation(api.messages.post, { channel: "c", body: "outer2" })).rejects.toBeDefined();
+    await inner;
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["outer", "inner", "inner2"]);
+    client.close();
+  });
+
+  it("a hook that re-enters and then throws rolls back its call's optimistic effect (CodeRabbit)", async () => {
+    const s = server();
+    let client!: ReturnType<typeof makeClient>;
+    let inner: Promise<unknown> | undefined;
+    const update = (store: Parameters<NonNullable<Parameters<typeof client.mutation>[2]>["optimisticUpdate"] & {}>[0], args: { channel: string; body: string }) =>
+      store.updateQuery(api.messages.docs, { channel: "c" }, (cur) => [...cur, { _id: `tmp-${args.body}`, channel: "c", body: args.body }]);
+    const plugin: ClientPlugin = {
+      name: "reenter",
+      mutationArgs: (args) => {
+        if (args.body === "outer") {
+          // The inner call's optimistic recompute runs the outer call's update too.
+          inner = client.mutation(api.messages.post, { channel: "c", body: "inner" }, { optimisticUpdate: update });
+          throw new Error("refused");
+        }
+        return { wireArgs: args };
+      },
+    };
+    client = makeClient(s, { plugins: [plugin] });
+    const a = collect<Msg[]>();
+    client.subscribe(api.messages.docs, { channel: "c" }, {}, a.cb);
+    await until(() => a.last()?.status === "success");
+    // Nothing reaches the server: the inner call stays pending (as offline), nothing else recomputes.
+    s.open(SHARD).forEach((x) => x.holdIncoming());
+    await expect(client.mutation(api.messages.post, { channel: "c", body: "outer" }, { optimisticUpdate: update })).rejects.toBeDefined();
+    expect(a.last()!.value!.map((m) => m.body)).toEqual(["inner"]);
+    inner?.catch(() => {});
+    client.close();
+  });
+
 });

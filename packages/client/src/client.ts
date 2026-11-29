@@ -2598,22 +2598,26 @@ export class EmberClient {
         // Stored and sent once its wire args are ready, after those of every mutation called before it. The optimistic
         // update runs now, with the plugin's `optimisticArgs` (or the app's args), in memory only.
         let r: ClientPluginMutation | PromiseLike<ClientPluginMutation>;
-        // Before the hook: a flush it causes (re-entrancy) never sends the app's args.
+        // Before the hook: a flush it causes (re-entrancy) never sends the app's args, and its place in the order is
+        // taken (a mutation the hook itself queues goes after it). Released once it is sent or dropped.
         p.sealing = true;
+        const before = this.sealing;
+        let done!: () => void;
+        this.sealing = new Promise<void>((r) => (done = r));
         try {
           r = px.mutationArgs(a, { kind: "mutation", fn: record.fn, shard });
         } catch (e) {
-          // Refused before anything is queued (by identity: the hook may have queued others meanwhile).
-          const i = this.pending.indexOf(p);
-          if (i >= 0) this.pending.splice(i, 1);
-          this.pendingByMid.delete(record.mid);
-          return reject(plugErr(e));
+          // Refused before it is stored (by identity: the hook may have queued others meanwhile, and their optimistic
+          // recompute may show this call's update: `drop` rolls it back).
+          void before.then(done, done);
+          this.drop(p, plugErr(e));
+          return;
         }
         p.opt = (!isThen(r) && r.optimisticArgs) || a;
         const wire = Promise.resolve(r).then((m) => Promise.all([m.wireArgs, m.optimisticArgs]));
         // Handled now (its rejection is the call's, below, once the mutations before it are done).
         wire.catch(() => {});
-        this.sealing = this.sealing
+        void before
           .then(() => wire)
           .then(
             ([w, o]) => {
@@ -2626,7 +2630,8 @@ export class EmberClient {
               send();
             },
             (e: unknown) => this.drop(p, plugErr(e)),
-          );
+          )
+          .then(done, done);
       } else put();
       if (p.update) this.recompute();
       send();
