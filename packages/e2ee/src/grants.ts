@@ -61,10 +61,9 @@
  * them is an oracle for the others.
  */
 import { codecGuard, decodeLabeled, encodeLabeled, HASH_LENGTH, KEM_NAMES, SUITES, type KemKey, type KemName, type Kind } from "./codec.ts";
-import { aesGcmDecrypt, aesGcmEncrypt, GCM_IV_LENGTH, GCM_TAG_LENGTH } from "./crypto/aes.ts";
+import { GCM_TAG_LENGTH } from "./crypto/aes.ts";
 import { concat, constantTimeEqual, copy, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
 import { sign, SIGNATURE_SIZES, signingPublicKey, verify, type SignatureSuite } from "./crypto/ed25519.ts";
-import { hkdfExpand, hkdfExtract, hmacSha256 } from "./crypto/hkdf.ts";
 import { hpkeOpen, hpkeSeal } from "./crypto/hpke.ts";
 import { randomBytes, type CryptoProvider } from "./crypto/provider.ts";
 import { checkScryptLimits, decodeScryptParams, deriveScryptKey, encodeScryptParams, newScryptParams, SCRYPT_HARD_LIMITS, type ScryptLimitOverrides } from "./crypto/scrypt.ts";
@@ -72,6 +71,7 @@ import { DEK_LENGTH, openEnvelopeWithDek, parseEnvelope, type E2eeDocContext, ty
 import { assertBytes, authFailureAs, decryptFailed, fail, grantInvalid, invalidInput, isOwnErrorCode } from "./errors.ts";
 import { hpkeSuiteOf } from "./keys.ts";
 import { symUnwrap, symWrap } from "./sym-wrap.ts";
+import { commitLabels, commitOpen, commitSeal, committingKeys } from "./commit.ts";
 import { activeSigningKey, signingKeyId, type LinkSigner, type UserChainState, type VerifiedOrgChain, type VerifiedUserChain } from "./sigchain.ts";
 
 export type GrantItem = { shard: string; table: string; docId: string };
@@ -105,11 +105,9 @@ const WRAP_LABEL = "ember-e2ee:v1:grant-wrap";
 const LINK_LABEL = "ember-e2ee:v1:link";
 const HPKE_INFO = utf8("ember-e2ee:v1:grant:hpke");
 const SCOPE_INFO = utf8("ember-e2ee:v1:grant:scope");
-const LINK_ENC_INFO = utf8("ember-e2ee:v1:link:enc-key");
-const LINK_COMMIT_INFO = utf8("ember-e2ee:v1:link:commit-key");
-const LINK_COMMIT_LABEL = utf8("ember-e2ee:v1:link:commit");
+/** `ember-e2ee:v1:link:enc-key`, `…:commit-key` and the commitment's `…:commit` (the shared `commit.ts` construction). */
+const LINK_COMMIT = commitLabels("ember-e2ee:v1:link");
 export const LINK_KEY_LENGTH = 32;
-const COMMIT_LENGTH = 32;
 /** `gid` (also the link id): 1..128 characters of `[A-Za-z0-9_-]`. */
 const GID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -416,28 +414,18 @@ export async function createLinkGrant(o: CreateLinkInput): Promise<CreatedGrant 
   const target: GrantTarget = { kind: "link", linkId: gid, ...(scrypt !== undefined ? { scrypt } : {}) };
   const base = { gid, org: o.org, item: { shard: o.item.shard, table: o.item.table, docId: o.item.docId }, kc: copy(o.kc), target };
   const aad = wrapAad(LINK_LABEL, base);
-  const { encKey, commitKey } = linkKeys(fragmentKey, salt);
+  const keys = linkKeys(fragmentKey, salt);
   try {
-    const iv = randomBytes(GCM_IV_LENGTH);
-    const ct = await aesGcmEncrypt(encKey, iv, o.dek, aad, o.provider ? { provider: o.provider } : {});
-    const commit = hmacSha256(commitKey, concat(LINK_COMMIT_LABEL, Uint8Array.of(0), aad));
-    const wrap = concat(iv, commit, ct);
+    const wrap = await commitSeal(keys, LINK_COMMIT, o.dek, aad, o.provider);
     const grant = signGrant({ ...base, wrap, createdAt: o.now, ...(o.expiresAt !== undefined ? { expiresAt: o.expiresAt } : {}), ...(o.maxAccesses !== undefined ? { maxAccesses: o.maxAccesses } : {}) }, o.grantor);
     return { gid, grant, targetKey: grantTargetKey(target), fragmentKey };
   } finally {
-    zeroize(encKey, commitKey, salt);
+    zeroize(keys.encKey, keys.commitKey, salt);
   }
 }
 
 /** `encKey` and `commitKey` of a link: HKDF-Extract(salt = scrypt(password) or empty, ikm = fragment key). */
-function linkKeys(fragmentKey: Uint8Array, passwordKey: Uint8Array | undefined): { encKey: Bytes; commitKey: Bytes } {
-  const prk = hkdfExtract(passwordKey, fragmentKey);
-  try {
-    return { encKey: hkdfExpand(prk, LINK_ENC_INFO, 32), commitKey: hkdfExpand(prk, LINK_COMMIT_INFO, 32) };
-  } finally {
-    zeroize(prk);
-  }
-}
+const linkKeys = (fragmentKey: Uint8Array, passwordKey: Uint8Array | undefined) => committingKeys(fragmentKey, passwordKey, LINK_COMMIT);
 
 // ------------------------------------------------------------------------------------------- opening
 
@@ -658,22 +646,13 @@ export async function openLink<T extends Record<string, unknown> = Record<string
       passwordKey = await deriveScryptKey(o.password ?? "", params, o.scryptLimits ? { limits: o.scryptLimits } : {});
     }
     const aad = wrapAad(LINK_LABEL, g);
-    const { encKey, commitKey } = linkKeys(o.fragmentKey, passwordKey);
+    const keys = linkKeys(o.fragmentKey, passwordKey);
     try {
-      if (g.wrap.length === GCM_IV_LENGTH + COMMIT_LENGTH + DEK_LENGTH + GCM_TAG_LENGTH) {
-        const commit = hmacSha256(commitKey, concat(LINK_COMMIT_LABEL, Uint8Array.of(0), aad));
-        // Commitment first, in constant time: no plaintext under a key the wrap does not commit to.
-        if (constantTimeEqual(commit, g.wrap.subarray(GCM_IV_LENGTH, GCM_IV_LENGTH + COMMIT_LENGTH))) {
-          try {
-            dek = await aesGcmDecrypt(encKey, g.wrap.subarray(0, GCM_IV_LENGTH), g.wrap.subarray(GCM_IV_LENGTH + COMMIT_LENGTH), aad, o.provider ? { provider: o.provider } : {});
-            wrapOk = dek.length === DEK_LENGTH;
-          } catch {
-            wrapOk = false;
-          }
-        }
-      }
+      // Commitment first, in constant time (`commitOpen`): no plaintext under a key the wrap does not commit to.
+      dek = (await commitOpen(keys, LINK_COMMIT, g.wrap, aad, DEK_LENGTH, o.provider)) ?? undefined;
+      wrapOk = dek !== undefined;
     } finally {
-      zeroize(encKey, commitKey, passwordKey);
+      zeroize(keys.encKey, keys.commitKey, passwordKey);
     }
   } catch {
     // Any failure up to here (format, signature, wrong password) is the payload failure below, after the same work.

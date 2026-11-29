@@ -2,7 +2,8 @@
  * The workerd test app: the e2ee component with a real Better Auth Durable Object (organization plugin, replicated
  * into each org shard), the `auth:member` triggers, an `.e2ee()` table, and the app functions a real app writes over
  * the `E2ee` helper. The compromised server of the tests edits the Shard DO's SQLite directly (attacks.test.ts), past
- * every check these functions make.
+ * every check these functions make. PR 4: the pairing channel (`pairingChannel()`, feature `ephemeral`) and the vault
+ * functions over `user_vaults` (pairing.test.ts).
  */
 import { authReplicaSpec, defineAuth } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
@@ -14,6 +15,7 @@ import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.
 import { DurableObject } from "cloudflare:workers";
 import { createReferenceWitness, sqlWitnessStorage, witnessHttpHandler } from "../../src/kt/witness.ts";
 import { KT_IDP_KEYS } from "./kt-fixtures.ts";
+import { pairingChannel } from "../../src/pairing.ts";
 
 export { Shard } from "@freecorps/ember-runtime";
 
@@ -80,6 +82,10 @@ export const functions = {
     submission: q((ctx, a) => ktE2ee.ktSubmission(ctx, a.logId as string, a.fromSize as number), { logId: any, fromSize: any }),
     sth: q((ctx, a) => ctx.runQuery(ktComponent.kt.sth, { logId: a.logId }), { logId: any }),
   },
+  vault: {
+    slots: q((ctx) => e2ee.vaultSlots(ctx)),
+    put: m((ctx, a) => e2ee.putVaultSlots(ctx, a.slots as never), { slots: any }),
+  },
   share: {
     create: m((ctx, a) => e2ee.share(ctx, { table: "messages", docId: a.docId as string, grant: a.grant as never }), { docId: any, grant: any }),
     item: q((ctx, a) => e2ee.itemWithGrants(ctx, { shard: a.shard as string, table: "messages", docId: a.docId as string, target: a.target as string }), { shard: any, docId: any, target: any }),
@@ -89,7 +95,7 @@ export const functions = {
 };
 
 export const triggers = defineTriggers(e2eeAuthTriggers(component) as never);
-export const app = defineApp()
+export const app = defineApp({ channels: { "e2ee-pair:*": pairingChannel() } })
   .use(e2eeComponent)
   .use(e2eeComponent, { name: "e2eeKt", config: { allowUserRecoveryReset: true, kt: { batchDelayMs: 20, idpKeys: KT_IDP_KEYS } } });
 

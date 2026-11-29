@@ -7,7 +7,8 @@ users and orgs with pinning and anti-downgrade, the key tree `User → Org → S
 (users, teams, other orgs, `#k=` links with an optional password), Org Admin Recovery, and the server component that
 stores all of it without ever seeing a key in clear. Pure JS (`@noble/*`) + WebCrypto: the same code runs in
 Cloudflare Workers, browsers, Node and React Native / Expo Go. The server side of the schema integration (`.e2ee()`)
-is in `@freecorps/ember-server`; key custody (PR 4) and the client plugin (PR 5) come next (design:
+is in `@freecorps/ember-server`. Key custody, device pairing and backups (PR 4) are in `/custody`, `/pairing`,
+`/backup` and `/rn`; the client plugin (PR 5) comes next (design:
 [`docs/design/e2ee.md`](../../docs/design/e2ee.md)).
 
 ```sh
@@ -24,10 +25,15 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/sigchain` | User and org sigchains: `signLink`, `verifyUserSigchain`, `verifyOrgSigchain`, pins, `plaintextAllowed`, `inspectOrg`. | ~40 KiB gzip |
 | `@freecorps/ember-e2ee/keys` | Scope secrets, keyboxes (`sealForMembers`, `openKeybox`), Org Admin Recovery, `E2eeKeyring` (zeroization). | ~36 KiB gzip |
 | `@freecorps/ember-e2ee/grants` | Grants (`createGrant`, `openSharedItem`) and `#k=` links (`createLinkGrant`, `openLink`, `buildLinkUrl`). | ~50 KiB gzip |
+| `@freecorps/ember-e2ee/custody` | The User Master Key and the identity derived from it, vault slots (passphrase, Recovery Key, passkey PRF), the Recovery Key and its kit, scrypt runners (Web Worker), onboarding, local slots, the user's side of Org Admin Recovery. | ~60 KiB gzip |
+| `@freecorps/ember-e2ee/custody/worker` | `serveScryptWorker(self)`: the Web Worker side of `workerScryptRunner`. | ~14 KiB gzip |
+| `@freecorps/ember-e2ee/pairing` | Device pairing by QR + SAS over an ephemeral channel (`startPairing`, `joinPairing`, `pairingChannel()`). | ~49 KiB gzip |
+| `@freecorps/ember-e2ee/backup` | `.ember-backup`: streaming encrypted export with a signed manifest, verified restore. | ~53 KiB gzip |
+| `@freecorps/ember-e2ee/rn` | React Native / Expo: `secureStoreLocalSlot` (SecureStore), `forceNobleCrypto`, `cryptoSupport`. | ~43 KiB gzip |
 | `@freecorps/ember-e2ee/kt` | Key Transparency for clients: `verifyUserWithKt` / `verifyOrgWithKt` (map proof under a witnessed STH), `httpWitness`, gossip, the formats. | ~45 KiB gzip |
 | `@freecorps/ember-e2ee/kt/witness` | The reference witness (`createReferenceWitness`, `sqlWitnessStorage` for a Durable Object, `witnessHttpHandler`). | |
 | `@freecorps/ember-e2ee/kt/core` | The log engine over any synchronous store (`MemoryKtLog`, Merkle and SMT blocks). | |
-| `@freecorps/ember-e2ee/component` | Server: `e2eeComponent` and the app-side `E2ee` helper. | |
+| `@freecorps/ember-e2ee/component` | Server: `e2eeComponent` (including `vault.*` and, with `config.kt`, `kt.*`) and the app-side `E2ee` helper. | |
 | `@freecorps/ember-e2ee/auth` | Server: Better Auth roles from the org shard's replicas, `e2eeAuthTriggers`. | |
 | `@freecorps/ember-e2ee` | Everything client-side, plus `sealEnvelope` / `openEnvelope` and the errors. | |
 
@@ -228,6 +234,112 @@ const url = buildLinkUrl(`https://app.example/s/${gid}`, fragmentKey); // the ke
   someone already fetched.
 
 Contract (tables, functions, costs): `docs/design/contracts.md` ("E2EE").
+
+## Key custody, pairing and backups (PR 4)
+
+Every unlock method gives back the same **User Master Key** (256 bits), from which the user's Master Identity Key and
+User Keys are derived; whatever unlocked it, it is checked against the user's **verified** sigchain before use.
+
+```ts
+import { setupEncryptedAccount, unlockVault, unlockWithPasskey, sealPasskeySlot, betterAuthPasskeyIds, workerScryptRunner, webLocalSlot } from "@freecorps/ember-e2ee/custody";
+
+// Onboarding: Master Key, a mandatory Recovery Key (+ its kit), vault slots, `init` + this device's `add_device`.
+const runner = workerScryptRunner(() => new Worker(new URL("./scrypt.worker.ts", import.meta.url), { type: "module" }));
+const a = await setupEncryptedAccount({ userId, now: Date.now(), passphrase, runner, device: { name: "Laptop" } });
+for (const link of a.links) await client.mutation(api.e2ee.appendUserLink, { link }); // E2ee.appendUserLink
+await client.mutation(api.e2ee.putVaultSlots, { slots: a.slots });                     // E2ee.putVaultSlots
+print(a.recoveryKit); // { words (24, BIP-39), code (base32 + checksum), qr, fingerprint }: the app makes the PDF
+
+// Later, on any device: passphrase, Recovery Key or passkey — always against the verified chain.
+const rows = await client.query(api.e2ee.vaultSlots, {});
+const { umk } = await unlockVault({ userId, rows, unlock: { passphrase }, expect: verified.state, runner });
+// A passkey registered through Better Auth's `passkey` plugin (PRF extension):
+const ids = betterAuthPasskeyIds((await authClient.passkey.listUserPasskeys()).data ?? []);
+// `rows`: credentials that already have a passkey slot are left out (one slot per credential).
+await client.mutation(api.e2ee.putVaultSlots, { slots: [await sealPasskeySlot({ userId, umk, credentials: navigator.credentials, credentialIds: ids, now: Date.now(), rows })] });
+// Fetch the slots again: the passkey slot was just stored.
+const fresh = await client.query(api.e2ee.vaultSlots, {});
+await unlockWithPasskey({ userId, rows: fresh, credentials: navigator.credentials, expect: verified.state });
+// Unlock again without typing anything on this device: ciphertext in IndexedDB (non-extractable CryptoKey).
+await webLocalSlot().save({ userId, umk, device: a.device });
+const local = await webLocalSlot().load(userId, { expect: verified.state }); // checked against the chain
+```
+
+The Web local slot keeps the item AES-GCM under a non-extractable `CryptoKey`: that stops casual inspection of the
+storage and exporting the key from JavaScript, **not** a copy of the browser profile (the key's material is stored
+with the IndexedDB data) nor script in the origin (XSS). For protection at rest, unlock from the vault each session or
+wrap the local item under a passkey PRF or a passphrase. A passkey's PRF belongs to its `rpId`, not to an origin:
+every subdomain that can use that `rpId` can evaluate it (and, reading the vault rows, unwrap the Master Key), so use
+an `rpId` no less trusted origin shares. With `E2eeOptions.recentAuth` set, every vault write needs it.
+
+A leaked passphrase (or Master Key) calls for a new generation with a new Master Key (`recovery_reset`): the component
+refuses a user's `recovery_reset` unless the install sets `allowUserRecoveryReset`, **off by default until PR 9**.
+
+The scrypt Worker script is two lines: `import { serveScryptWorker } from "@freecorps/ember-e2ee/custody/worker";
+serveScryptWorker(self);`. Wrong passphrase, tampered slot, a slot moved to another user or slot id, downgraded scrypt
+parameters (refused before deriving) and a Master Key that is not the chain's all fail with the same
+`E2eeDecryptFailed { stage: "vault" }` after the same work.
+
+**Pairing a new device** (QR + SAS over the shard's `ephemeral` channel; nothing written to SQLite):
+
+```ts
+// ember/ember.config.ts
+export default defineApp({ channels: { "e2ee-pair:*": pairingChannel() } }).use(e2eeComponent);
+
+// the new device
+const n = startPairing({ transport: client, userId, suite, device: { name: "Phone" }, verifiedUser: () => fetchAndVerifyMyChain() });
+showQr(n.qr);
+showSas(await n.sas); n.confirm(userSaysTheyMatch);
+const r = await n.result; // keep r.umk + r.device in a local slot
+if (r.status === "unknown") {
+  // The co-signed link may or may not be in the chain (no `done`, the chain re-read for `reconcileMs` without an
+  // answer): keep the keys and decide later against a fresh verified chain. Never pair again in its place.
+  const inChain = pairedLinkInChain(r, (await fetchAndVerifyMyChain()));
+}
+
+// the unlocked device
+const e = joinPairing({ transport: client, userId, qr: scanned, umk, state: verified.state, append: (link) => client.mutation(api.e2ee.appendUserLink, { link }) });
+showSas(await e.sas); e.confirm(userSaysTheyMatch);
+await e.result;
+```
+
+The QR commits to the new device's keys and to a random `r_N`, and carries a secret the server never sees; the whole
+transcript (`qr ‖ hello ‖ kem ‖ r_N`) goes into the session keys and the SAS (6 digits / 6 emoji). The new device
+reveals `r_N` only after it fixed the other side's KEM message (commit-then-reveal), so someone who also saw the QR
+and sits in the middle has ONE try per read of the QR on the unlocked device at matching the codes (10⁻⁶), never a
+search. Each `joinPairing` with the same QR is a new try (until `expiresAt` + skew), so do NOT retry `joinPairing` in
+silence with the same QR after an error: have the user start over on the new device. A server swapping keys
+fails the commitment or the key confirmation. The QR expires (2 min; the scanning device tolerates 30 s of clock
+skew), works once, and stops after 3 messages from the peer that do not authenticate. A brand-new device trusts the
+chain the server serves on first use: against a server that also saw the QR and forges the whole chain, comparing
+the SAS is the only authentication.
+
+Once the new device's co-signature leaves, the link may be committed whatever happens to the channel, so no side
+reports a failure it has not reconciled (no phantom device): the unlocked device's `cancel()` or deadline during a
+pending `append` waits for its outcome (and never tells the new device the link was refused before it is); the new
+device reconciles at its deadline or on the peer's abort by re-reading the verified chain (each read bounded by
+`reconcileMs`, default 15 s) and, once its co-signature left, never fails: a miss proves nothing (the app's `append`
+may time out and still commit, a replica may lag, the peer's `abort` is not authenticated), so `result` is
+`{ status: "complete" }` or `{ status: "unknown" }` (keys handed over, decide with `pairedLinkInChain` on a later
+verified state; its `null` means absent only against an honest server whose read follows the commit). On the unlocked
+device, an `append` that rejects means "not confirmed": the app's `append` must time out on its own, should reject only
+on a definitive refusal when it can, and the UI checks the device list after such a failure.
+
+**Backups** (`@freecorps/ember-e2ee/backup`): `createBackup({ sink, key: { recoveryKey } | { passphrase }, signer,
+userId, schemaVersion, now })`, then `addRows(table, rows)` / `addFile(fileId, bytes)` / `finish()`. AES-256-GCM in
+1 MiB chunks (nonce from the chunk index, AAD binding the header, the index and "last chunk"), a signed manifest
+(SHA-256 of every entry, counts, schema version, timestamp). `restoreBackup({ source, key, trust: { user: verified.state
+}, sink })` verifies the whole file first, then commits each entry only once its hash matched (a sink keeps what
+`write` gets staged until `commit()`); `resealRow` re-seals a
+row for its destination scope and epoch. A plaintext export needs `allowPlaintext: true` and an `onPlaintextExport`
+hook (write it to `audit.log`), awaited before the first byte.
+
+React Native / Expo (`@freecorps/ember-e2ee/rn`): `secureStoreLocalSlot(SecureStore, { options: { requireAuthentication:
+true } })` for the local slot, stored `WHEN_UNLOCKED_THIS_DEVICE_ONLY` by default (never in an iOS backup; override
+`keychainAccessible` in `options`); AES-GCM falls back to `@noble/ciphers` by itself; a CSPRNG polyfill is still
+required.
+Contract and wire formats: [`docs/design/contracts.md`](../../docs/design/contracts.md) "E2EE: custódia, pareamento e
+backup".
 
 ## Key Transparency (PR 9)
 

@@ -102,6 +102,14 @@ export const isEnv = (x: unknown): x is E2eeEnvelope => isE2eeEnvelope(x);
 export type Msg = PlainOrEncrypted<{ subject: string; body: string; folder: string }, "subject" | "body">;
 export const msg: Msg = { folder: "inbox", _e2ee: undefined as unknown as E2eeEnvelope };
 export const sealed = (pk: Uint8Array): Promise<E2eeEnvelope> => sealToPublicKey({ doc: { shard: "s", table: "t", docId: "t_1" }, scope: "org:a", epoch: 0, wkm: "hpke-x25519", publicKey: pk, fields: { a: 1 } });
+import { parseRecoveryKey, type VaultSlotRow } from "@freecorps/ember-e2ee/custody";
+import { createBackup, type BackupManifest } from "@freecorps/ember-e2ee/backup";
+import { pairingChannel } from "@freecorps/ember-e2ee/pairing";
+export const rk = (s: string): Uint8Array => parseRecoveryKey(s);
+export const slots: VaultSlotRow[] = [];
+export const backup = createBackup;
+export type M = BackupManifest;
+export const pc = pairingChannel;
 export const opened = (e: E2eeEnvelope, sk: Uint8Array): Promise<Record<string, unknown>> => openEnvelope({ doc: { shard: "s", table: "t", docId: "t_1" }, envelope: e, key: { wkm: "hpke-x25519", secretKey: sk }, expect: { wkm: "hpke-x25519" } }).then((o) => o.fields);
 `;
 
@@ -307,6 +315,31 @@ try {
        if ("fail" in e2ee || "guard" in e2ee || "assertCanonicalFiles" in e2ee || "assertCanonicalFiles" in c) throw new Error("internal helpers are exported");
        const s = c.generateSigningKeyPair("pq-hybrid"); const m = new TextEncoder().encode("m");
        if (!c.verify("pq-hybrid", s.publicKey, "ctx", m, c.sign("pq-hybrid", s.secretKey, "ctx", m))) throw new Error("hybrid signature");`,
+    ]);
+  });
+  await step("e2ee PR 4 on node: /custody (recovery key, account, vault), /custody/worker, /pairing, /backup round trip, /rn", () => {
+    run(NODE, [
+      "--input-type=module",
+      "-e",
+      `const cu = await import("@freecorps/ember-e2ee/custody");
+       const w = await import("@freecorps/ember-e2ee/custody/worker");
+       const pa = await import("@freecorps/ember-e2ee/pairing");
+       const bk = await import("@freecorps/ember-e2ee/backup");
+       const rn = await import("@freecorps/ember-e2ee/rn");
+       const c = await import("@freecorps/ember-e2ee/crypto");
+       if (typeof w.serveScryptWorker !== "function" || typeof pa.startPairing !== "function" || typeof pa.pairingChannel().authorize !== "function" || typeof rn.secureStoreLocalSlot !== "function") throw new Error("missing PR 4 exports");
+       const k = cu.generateRecoveryKey();
+       if (c.hex(cu.parseRecoveryKey(cu.recoveryKeyToWords(k).join(" "))) !== c.hex(k) || c.hex(cu.parseRecoveryKey(cu.createRecoveryKit({ userId: "u", recoveryKey: k, createdAt: 1 }).qr)) !== c.hex(k)) throw new Error("recovery key round trip");
+       const a = await cu.setupEncryptedAccount({ userId: "u", now: 1 });
+       const umk = await cu.openVaultSlot({ userId: "u", row: a.slots[0], unlock: { recoveryKey: a.recoveryKey } });
+       if (c.hex(umk) !== c.hex(a.umk)) throw new Error("vault round trip");
+       const out = []; const s = c.generateSigningKeyPair("classic");
+       const bw = await bk.createBackup({ sink: (b) => void out.push(b), key: { recoveryKey: k }, signer: s, userId: "u", schemaVersion: "1", now: 1 });
+       await bw.addRows("t", [{ id: "t_1", fields: { a: 1 } }]); await bw.finish();
+       const sink = bk.memoryBackupSink();
+       await bk.restoreBackup({ source: () => out, key: { recoveryKey: k }, trust: { keys: [{ suite: "classic", publicKey: s.publicKey }] }, sink });
+       if (sink.rows.get("t")?.[0]?.fields.a !== 1) throw new Error("backup round trip");
+       if ("sealSlot" in cu || "commitSeal" in bk || "fail" in pa) throw new Error("internal helpers are exported");`,
     ]);
   });
   await step("auth/session-lookup on node: the origin's side of L14 imports alone and checks Ember's signature", () => {

@@ -90,6 +90,31 @@
       "@freecorps/ember-source": "./src/kt/core-entry.ts",
       "types": "./dist/kt/core-entry.d.ts",
       "default": "./dist/kt/core-entry.js"
+    },
+    "./custody": {
+      "@freecorps/ember-source": "./src/custody/index.ts",
+      "types": "./dist/custody/index.d.ts",
+      "default": "./dist/custody/index.js"
+    },
+    "./custody/worker": {
+      "@freecorps/ember-source": "./src/custody/worker.ts",
+      "types": "./dist/custody/worker.d.ts",
+      "default": "./dist/custody/worker.js"
+    },
+    "./pairing": {
+      "@freecorps/ember-source": "./src/pairing.ts",
+      "types": "./dist/pairing.d.ts",
+      "default": "./dist/pairing.js"
+    },
+    "./backup": {
+      "@freecorps/ember-source": "./src/backup.ts",
+      "types": "./dist/backup.d.ts",
+      "default": "./dist/backup.js"
+    },
+    "./rn": {
+      "@freecorps/ember-source": "./src/rn.ts",
+      "types": "./dist/rn.d.ts",
+      "default": "./dist/rn.js"
     }
   },
   "files": [
@@ -116,6 +141,7 @@
     "@cloudflare/vitest-plugin": "^1.5.1",
     "@cloudflare/workers-types": "^5.20261104.1",
     "@freecorps/ember-auth": "workspace:*",
+    "@freecorps/ember-client": "workspace:*",
     "@freecorps/ember-runtime": "workspace:*",
     "@freecorps/ember-testing": "workspace:*",
     "better-auth": "~1.7.28",

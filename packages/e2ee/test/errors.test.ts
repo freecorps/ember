@@ -34,6 +34,8 @@ import {
   type E2eeEnvelope,
 } from "../src/index.ts";
 import { createLinkGrant, openLink, parseGrant } from "../src/grants.ts";
+import { createBackup } from "../src/backup.ts";
+import { joinPairing } from "../src/pairing.ts";
 import { linkRef, verifyUserSigchain } from "../src/sigchain.ts";
 import { append, makeUser, pub, signer } from "./chains.ts";
 import { signSth, verifyIdpAssertion } from "../src/kt/sth.ts";
@@ -252,6 +254,16 @@ describe("errors never carry secrets", () => {
     const bundle = ktLog.bundle("user", "ana");
     expect(bundle?.entry).toBe(null);
     await check("KtSupersededKeyError", () => verifyUserWithKt(u.chain, { userId: "ana", verificationMode: "tofu-alert" }, { bundle: bundle!, logId: "users", verificationMode: "tofu-alert" }));
+  });
+
+  it("E2eePairingFailed / E2eeBackupInvalid (PR 4) carry a reason only", async () => {
+    // A QR naming another user: refused before anything is sent; the QR (its secret) never surfaces.
+    const qr = `ember-pair:1:${"A".repeat(22)}:9999999999999:c:${bytesToBase64(RECOVERY_KEY, true)}:${bytesToBase64(DEK, true)}:${encodeURIComponent(PASSPHRASE)}`;
+    const umk = randomBytes(32);
+    const state = verifyUserSigchain(makeUser("ana").chain, { verificationMode: "tofu-alert", userId: "ana" }).state;
+    await check("E2eePairingFailed", () => joinPairing({ transport: { channel: () => { throw new Error(PLAINTEXT); } }, userId: "ana", qr, umk, state, append: () => { throw new Error(PASSPHRASE); } }));
+    // A plaintext backup without the opt-in.
+    await check("E2eeBackupInvalid", () => createBackup({ sink: () => {}, mode: "plaintext", signer: { suite: SIGNER.suite, secretKey: SIGNER.secretKey }, userId: PLAINTEXT, schemaVersion: PASSPHRASE, now: 1 }));
   });
 
   it("every error code was provoked", () => {
