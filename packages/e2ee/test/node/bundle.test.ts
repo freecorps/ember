@@ -44,6 +44,9 @@ async function bundle(entry: string) {
  *   no crypto of its own: it reseals through the client), /search 26 938 B (the server's query compiler, the FTS5
  *   core, the indexer, the hybrid merge, the encrypted persistence), /search/worker 20 173 B. /client grew with the
  *   blind-index hooks and `reseal` to 61 823 B (63 KiB ceiling kept: 4% left).
+ * PR 6 review round (ceilings kept): /blind-index 13 515 B (per-index keys cached, `blindIndexQuery`), /offline
+ *   11 123 B (durable parking of a refused restored mutation), /search 29 357 B (FTS5's tokenizers in JS, the heap
+ *   wipe, provenance; 4% left), /search/worker 21 303 B, /client 62 141 B.
  */
 const KiB = 1024;
 const CEILINGS = {
