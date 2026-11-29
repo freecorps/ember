@@ -137,10 +137,16 @@ const e2ee = new E2ee(components.e2ee, { directoryMode: "replicated" }); // the 
 export const appendOrgLink = mutation({ shard: { org: fromAuth("org") }, args: { link: v.any() }, handler: (ctx, a) => e2ee.appendOrgLink(ctx, a.link) });
 ```
 
-The server checks format, position (CAS), the Better Auth role and the signers against its own view of the chain
-(an insider with only a role cannot freeze it). A user's own `recovery_reset` is off by default
-(`config: { allowUserRecoveryReset: true }` plus `new E2ee(..., { recentAuth: (ctx) => … })`). Chains, grants and
-keyboxes are served in pages (`collectSigchainPages`), never truncated.
+The server checks format, position (CAS), the Better Auth role, and runs the client verifier's own org rules
+(`checkOrgLink`: signers, member versions, epochs, roster and policy rules) over its own view of the chain, so it never
+stores a link clients refuse (an insider with only a role cannot freeze it). An org `recovery_reset` needs a strict
+majority of the replaced generation's admins among its signers; for an org that lost every admin key, the install can
+opt into a veto window (`config: { orgResetWithoutQuorum: { delayMs } }`: the reset waits, any chain admin vetoes with
+`E2ee.vetoOrgReset`, any signed link cancels it, the same link appended after the window is taken; clients still need
+`acceptReset`). A user's own `recovery_reset` is off by default (`config: { allowUserRecoveryReset: true }` plus
+`new E2ee(..., { recentAuth: (ctx) => … })`). User chains are capped (`config: { limits: { userLinks, linkBody } }`,
+defaults 4096 links and 16 KiB per link body). Chains, grants, keyboxes and devices are served in pages
+(`collectSigchainPages`), never truncated.
 
 On the client, everything the server serves is verified before use:
 
@@ -150,19 +156,30 @@ import { openKeybox, E2eeKeyring, clearKeysOnIdentityChange } from "@freecorps/e
 import { createGrant, openSharedItem, createLinkGrant, buildLinkUrl } from "@freecorps/ember-e2ee/grants";
 
 const links = (await collectSigchainPages("org", (fromSeq) => fetchOrgLinks({ fromSeq })))!.links;
-const org = verifyOrgSigchain(links, { orgId, pin }); // rollback, fork, forged admins/members, downgrades: refused
+let org = verifyOrgSigchain(links, { orgId, pin }); // rollback, fork, forged admins/members, downgrades: refused
 savePin(org.pin); // also when policyChanged: it records the head seen (another link there later is a fork)
-if (org.status === "policyChanged") {
-  // a signed weakening waits for confirmation; confirm THAT link (its hash), never "whatever is at seq n"
-  if (await askTheUser(org.policyChange)) verifyOrgSigchain(links, { orgId, pin: org.pin, acceptPolicyChange: org.policyChange });
+if (org.status === "policyChanged" && (await askTheUser(org.policyChange))) {
+  // a signed weakening waits for confirmation; confirm THAT link (its hash), never "whatever is at seq n".
+  // Keep the accepted result (its state, effective policy and pin); on "no", keep the restricted view above.
+  org = verifyOrgSigchain(links, { orgId, pin: org.pin, acceptPolicyChange: org.policyChange });
+  savePin(org.pin);
 }
-const secret = await openKeybox(ctx, box.wrapped, myUserKey, org.state.scopes.get(scope)!.epochs.get(epoch)!); // checked against the signed key
-keyring.addScope({ orgId, scope, epoch }, secret, "x25519");
+// A keybox names the chain's generation; an HPKE recipient opens with its own KEM (recipient.kem), the secret is
+// checked against the key the chain signed for (scope, epoch), of the epoch's KEM.
+const signed = org.state.scopes.get(scope)!.epochs.get(epoch)!;
+const ref = { orgId, chainGen: org.state.chainGen, scope, epoch };
+const recipient = { kind: "user", userId: me, keyVersion, kem: myUserKey.kem } as const;
+const secret = await openKeybox({ ...ref, kem: signed.kem, recipient }, box.wrapped, myUserKey, signed);
+keyring.addScope(ref, secret, signed.kem); // the SIGNED epoch's KEM (X-Wing epochs open hpke-x25519-mlkem768)
+const sealWith = keyring.sealKey(org, scope); // the verified state's CURRENT epoch of this generation, or undefined
+const resolver = keyring.resolver({ orgId, chainGen: org.state.chainGen }); // for openEnvelope
 clearKeysOnIdentityChange(client, keyring); // sign-out / account switch zeroizes every key
 
 // Grants take the VERIFIED org: the target's key must be the one it signed, the grantor one of its members.
 const toBob = { kind: "user", userId: "bob", keyVersion: m.keyVersion, userKey: m.userKey }; // m = org.state.members.get("bob")
 const { grant } = await createGrant({ org: orgId, item, kc: envelope.kc, dek, to: toBob, grantor: { userId: me, signer }, now: Date.now(), verifiedOrg: org });
+// Opening names the item asked for (from the app's own context): another item the server answers with is refused.
+const opened = await openSharedItem({ item, fetch, grantor: grantorChain.state, key, now: Date.now(), verifiedOrg: org });
 const { gid, fragmentKey } = await createLinkGrant({ org: orgId, item, kc: envelope.kc, dek, password: "optional", grantor, now: Date.now(), verifiedOrg: org });
 const url = buildLinkUrl(`https://app.example/s/${gid}`, fragmentKey); // the key only in the #fragment
 ```
@@ -173,15 +190,22 @@ const url = buildLinkUrl(`https://app.example/s/${gid}`, fragmentKey); // the ke
   creator. The pin `(chainGen, lastSeq, lastHash, rootKeyId, pinnedPolicy)` refuses rollback, forks and heads that do
   not extend it; a new generation (`recovery_reset`, only `pin.chainGen + 1`, and on first contact too) needs explicit
   acceptance (`strict`: out of band). `verifyUserSigchain` takes the verification mode explicitly.
-- **Keys:** one 32-byte secret per `(scope, epoch)` yields, with `(orgId, scope, epoch)` in the HKDF info, the Scope
-  Key and an HPKE pair whose public key the chain signs; a keybox the server forged fails that check. In a
-  `pq-hybrid` org no secret is sealed for an X25519 key. Forward revocation: `remove_member` + a new epoch sealed only
-  for active members. Org Admin Recovery is opt-in in the signed policy and visible in `inspectOrg`.
+- **Keys:** one 32-byte secret per `(scope, epoch)` yields, with `(orgId, chainGen, scope, epoch)` in the HKDF info,
+  the Scope Key and an HPKE pair whose public key the chain signs; a keybox the server forged fails that check. After
+  an org reset, generation 2's keys are unrelated to generation 1's, and the keyring (indexed by `(orgId, chainGen,
+  scope, epoch)`) never hands out the old generation's epoch for sealing. In a `pq-hybrid` org no secret is sealed for
+  an X25519 key, nor (without `historic: true`) an X25519 epoch from before the switch: rotate it. Forward
+  revocation: `remove_member` + a new epoch sealed only for active members. Org Admin Recovery is opt-in in the signed
+  policy and visible in `inspectOrg`.
 - **Grants:** 0 extra rows for an item in its own scope (the DEK is in `_e2ee.wk`), 1 row per grant. Signed by the
   grantor and bound to `(item, target, kc, gid)`; `share` is a compare-and-set on the item's current `kc`. Opening
   through a grant gives `source: "dek"`: it proves how the DEK was obtained, not who wrote the payload. Both ends are
   bound to the verified org (`verifiedOrg`, required): a non-member target needs the explicit `external` opt-in with
-  their verified chain, and a grantor whose Master Identity Key the org did not sign is refused. A wrong link password
+  their verification result (`verifyUserSigchain`), another org its `verifyOrgSigchain` result (`targetOrg`), both
+  with `acceptFirstContact: true` when verified on first contact; a grantor whose Master Identity Key the org did not
+  sign is refused. After the grantor's `upgrade_pq` their earlier grants no longer verify (the classic key no longer
+  signs for them): re-create each with `createGrant` (the DEK from the item's `wk`, the new signer) and revoke the
+  old `gid`. A wrong link password
   and a tampered payload fail identically; anyone with the full URL can still search a weak password offline.
   Revocation, `expiresAt` and `maxAccesses` are server policy (and the client's clock); only a `rekey` revokes a DEK
   someone already fetched.
