@@ -273,24 +273,48 @@ const turnOf = (ctx: ReadCtx, m: MessageDoc): MessageDoc[] => turnOfOrder(ctx, m
  * A turn no generation step answered yet (only saved messages): what a later `sendMessage` without a prompt reads. A
  * saved message is always step 0 of its own turn (`send` with a prompt opens a new `order`), whatever its role; a
  * generation step (the response, its tool messages, its next steps) is always step 1 or more. So a saved message
- * with `role: "assistant"` does not count as an answer.
+ * with `role: "assistant"` does not count as an answer. Two indexed reads (the turn's first row, its first generation
+ * step), however long the turn.
  */
-const unanswered = (turn: MessageDoc[]): boolean => turn.length > 0 && !turn.some((x) => x.stepOrder > 0);
+const unansweredOrder = (ctx: ReadCtx, thread: MessageDoc["thread"], order: number): boolean =>
+  ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", thread).eq("order", order)).first() !== null &&
+  ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", thread).eq("order", order).gt("stepOrder", 0)).first() === null;
+/**
+ * The turns of a thread the sealer leaves alone (`turnToSeal` and `sealTurn` read it once per thread): the turns still
+ * running (a step pending or streaming: its prompt is what its next step reads) and the thread's last turn while
+ * nothing answered it yet (`saveMessage`, then `sendMessage` without a prompt). Its reads are the thread's running rows
+ * and two index probes, never a turn's rows: a turn of thousands of steps costs the same as one of two.
+ */
+function unsealableOrders(ctx: ReadCtx, thread: MessageDoc["thread"]): Set<number> {
+  const out = new Set<number>();
+  for (const status of ["pending", "streaming"] as const) {
+    for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", thread).eq("status", status)).collect()) out.add(x.order);
+  }
+  const t = ctx.db.get(thread);
+  if (t && unansweredOrder(ctx, thread, t.lastOrder)) out.add(t.lastOrder);
+  return out;
+}
 
 const FINISHED = new Set<MessageStatus>(["success", "failed", "aborted"]);
 /** Messages `sealTurn` takes per call (the action loops while the query says there are more). */
 const SEAL_BATCH = 50;
 /**
- * Rows of `by_thread_seal` (not sealed yet) `turnToSeal` reads per call: a fixed bound, however long the thread or its
- * sealed history, far below the read limit. Newest turn first: the turn that just ended is sealed in this call even
- * behind a long history in clear, and what it skips (a turn still running, the unanswered last turn) is a few turns.
+ * The rows `turnToSeal` reads from `by_thread_seal` per call: SEAL_BATCH + 1 (one more tells "there is more"). Fixed,
+ * however long the thread, its sealed history or its turns. The turns it must skip (`unsealableOrders`) cost no row
+ * of it: it reads only the ranges of `order` between them, so 500 newer turns still pending never fill the slice
+ * and hide an older finished turn (CodeRabbit r4733696647).
  */
-const SEAL_SCAN = 1000;
+const SEAL_SCAN = SEAL_BATCH + 1;
 
 /** Content of the row still in clear (what a seal moves into `sealed`): text, non-file parts or the error. */
 const clearContent = (m: MessageDoc) => m.text !== "" || m.parts.some((p) => p.type !== "file") || m.error !== undefined;
-/** A finished message whose content is not sealed yet: never sealed, or with new content after its seal. */
-const needsSeal = (m: MessageDoc) => FINISHED.has(m.status) && (m.sealed === undefined || clearContent(m));
+/**
+ * A finished message not sealed yet. There is no "new content after its seal" case any more: only `sealTurn` writes
+ * `sealed`, always with `sealedAt` and the content removed, and `retry` (refused on a sealed turn) clears both, so a
+ * row with `sealed` never gets clear content back through the component. A row edited beside its seal by hand is
+ * not reported zero-access (`publicMessage` checks `clearContent`); resealing it is not this function's job.
+ */
+const needsSeal = (m: MessageDoc) => FINISHED.has(m.status) && m.sealed === undefined;
 /**
  * What `sealTurn` compares before it writes a seal (the CAS of `turnToSeal` → `sealTurn`): the whole content, so a
  * retry or an edit in between (even one with the same text and part count) leaves the row for the next call.
@@ -766,20 +790,25 @@ export const functions = {
         const name = (ctx as unknown as { component: { name?: string } }).component.name ?? "agent";
         // The whole thread, not only this turn: a turn whose action died (isolate killed, CPU limit, a deploy), whose
         // key lookup threw, or that was aborted outside a run is sealed by the next run of the thread.
-        // Never a turn still running (a step pending or streaming): its prompt is what its next step reads. Nor the
-        // thread's last turn while nothing answered it yet (`saveMessage`, then `sendMessage` without a prompt).
-        const running = new Set<number>();
-        for (const status of ["pending", "streaming"] as const) {
-          for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", status)).collect()) running.add(x.order);
-        }
-        const t = ctx.db.get(m.thread);
-        if (t && unanswered(turnOfOrder(ctx, m.thread, t.lastOrder))) running.add(t.lastOrder);
+        // Never a turn still running, nor the thread's last turn while unanswered (`unsealableOrders`).
+        const running = unsealableOrders(ctx, m.thread);
         // Only the rows not sealed yet, a bounded slice of them, newest turn first: a thread's sealed history is never
-        // read again, and one that ran for long before `zeroAccessHistory` is sealed over the next calls.
+        // read again, and one that ran for long before `zeroAccessHistory` is sealed over the next calls. The skipped
+        // turns are jumped over, not read: one range of `order` per gap between them (an empty range reads nothing).
         const todo: MessageDoc[] = [];
-        const unsealed = ctx.db.query("messages").withIndex("by_thread_seal", (q) => q.eq("thread", m.thread).eq("sealedAt", undefined));
-        for (const x of unsealed.order("desc").take(SEAL_SCAN)) {
-          if (needsSeal(x) && !running.has(x.order)) todo.push(x);
+        const cuts = [...running].sort((x, y) => y - x);
+        for (let i = 0; i <= cuts.length && todo.length < SEAL_SCAN; i++) {
+          const hi = i > 0 ? cuts[i - 1] : undefined;
+          const lo = cuts[i];
+          if (hi !== undefined && lo !== undefined && hi - lo <= 1) continue;
+          const gap = ctx.db.query("messages").withIndex("by_thread_seal", (q) => {
+            const b = q.eq("thread", m.thread).eq("sealedAt", undefined);
+            const low = lo === undefined ? b : b.gt("order", lo);
+            return hi === undefined ? low : low.lt("order", hi);
+          });
+          for (const x of gap.order("desc").take(SEAL_SCAN - todo.length)) {
+            if (needsSeal(x) && !running.has(x.order)) todo.push(x);
+          }
         }
         const messages = todo.slice(0, SEAL_BATCH).map((x) => ({ _id: x._id, role: x.role, parts: x.parts, text: x.text, ...(x.error !== undefined ? { error: x.error } : {}), hash: contentHash(x) }));
         return { threadId: m.thread, ...(m.userId !== undefined ? { userId: m.userId } : {}), table: `${name.split("/").join("$")}$messages`, messages, more: todo.length > SEAL_BATCH };
@@ -792,16 +821,24 @@ export const functions = {
     sealTurn: mutation({
       args: { items: v.array(v.object({ id: v.string(), hash: v.string(), sealed: v.any() })) },
       handler: (ctx, a) => {
+        if (a.items.length > SEAL_BATCH) throw new EmberError("ValidationError", `agent: sealTurn takes at most ${SEAL_BATCH} items`);
         let n = 0;
+        // Read once per thread, not once per item: re-reading each item's turn cost items × the turn's rows, and a
+        // turn of ~330 rows (50 × 330 > 16,384) failed every call with TooManyDocumentsRead, so nothing in the thread
+        // was sealed again. Now a call reads at most SEAL_BATCH rows, their threads and the threads' running rows.
+        const skip = new Map<string, Set<number>>();
+        const skipOf = (thread: MessageDoc["thread"]) => {
+          let s = skip.get(thread);
+          if (!s) skip.set(thread, (s = unsealableOrders(ctx, thread)));
+          return s;
+        };
         for (const it of a.items) {
           const id = ctx.db.normalizeId("messages", it.id);
           const m = id ? ctx.db.get(id) : null;
           const e = it.sealed as { __e2ee?: unknown; wkm?: unknown } | null;
           if (!e || e.__e2ee !== 1 || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768")) throw new EmberError("ValidationError", "agent: sealTurn takes zero-access (hpke-*) envelopes");
           if (!m || !needsSeal(m) || contentHash(m) !== it.hash) continue;
-          const turn = turnOf(ctx, m);
-          if (turn.some((x) => x.status === "pending" || x.status === "streaming")) continue;
-          if (unanswered(turn) && ctx.db.get(m.thread)?.lastOrder === m.order) continue;
+          if (skipOf(m.thread).has(m.order)) continue;
           ctx.db.patch(m._id, { parts: m.parts.filter((p) => p.type === "file"), text: "", error: undefined, sealed: it.sealed, sealedAt: ctx.now });
           n++;
         }

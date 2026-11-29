@@ -1,11 +1,11 @@
 // zeroAccessHistory (PR 8, docs/design/e2ee.md §9.2 `agent`): when a turn finishes, its messages are sealed to the
 // thread's public key and their text and parts leave the rows; the model still got the prompt (in transit); a client
 // with the private key opens them ("zero-access" provenance); later turns get no context from sealed messages.
-import { defineApp, defineSchema, mutationGeneric, paginationOptsValidator, queryGeneric, v } from "@freecorps/ember-server";
+import { actionGeneric, defineApp, defineSchema, mutationGeneric, paginationOptsValidator, queryGeneric, v } from "@freecorps/ember-server";
 import { generateHpkeKeyPair, HPKE_CLASSIC } from "@freecorps/ember-e2ee/crypto";
 import { sealToPublicKey } from "@freecorps/ember-e2ee/seal";
 import { describe, expect, test } from "vitest";
-import { Agent, agent, mockModel, vStreamArgs, type AgentModel, type ModelMessage } from "../src/index.ts";
+import { Agent, agent, mockModel, tool, vStreamArgs, type AgentModel, type ModelMessage } from "../src/index.ts";
 import { openAgentMessage, zeroAccessHistory } from "../src/e2ee.ts";
 import { anyComponents } from "@freecorps/ember-server";
 import { harness } from "./harness.ts";
@@ -96,8 +96,30 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
       },
     }),
   });
+  // Re-check round 3 (B1): an agent whose turns run hundreds of tool steps (two rows per step).
+  const longBank = new Agent(anyComponents.agent, {
+    name: "bank",
+    model: swapped,
+    action: "chat:generateLong",
+    retry: false,
+    maxSteps: 210,
+    tools: { ping: tool({ description: "ping", args: {}, handler: async () => "pong" }) },
+    zeroAccessHistory: zeroAccessHistory({
+      key: () => {
+        if (keyFails) throw new Error("key service down");
+        return { scope: "user:ana", epoch: 1, wkm: "hpke-x25519", publicKey: keys.publicKey };
+      },
+    }),
+  });
+  /** A model that calls `ping` for `steps` steps, then answers `text`. */
+  const toolLoop = (steps: number, text: string): AgentModel => {
+    let i = 0;
+    return mockModel([() => (++i <= steps ? { toolCalls: [{ toolName: "ping", args: {} }] } : { text })]);
+  };
   const fns = {
     chat: {
+      sendLong: mutationGeneric({ args: { threadId: v.string(), text: v.string() }, handler: (ctx: any, a: any) => longBank.sendMessage(ctx, a) }),
+      generateLong: longBank.action(),
       createThread: mutationGeneric({ args: {}, handler: (ctx: any) => bank.createThread(ctx, { userId: "ana" }) }),
       send: mutationGeneric({ args: { threadId: v.string(), text: v.string() }, handler: (ctx: any, a: any) => bank.sendMessage(ctx, a) }),
       retry: mutationGeneric({ args: { messageId: v.string() }, handler: (ctx: any, a: any) => bank.retry(ctx, a.messageId) }),
@@ -113,6 +135,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
       abort: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => bank.abort(ctx, { threadId: a.threadId }) }),
       messages: queryGeneric({ args: { threadId: v.string(), paginationOpts: paginationOptsValidator, streamArgs: vStreamArgs }, handler: (ctx: any, a: any) => bank.listMessages(ctx, a) }),
       generate: bank.action(),
+      sealOnly: actionGeneric({ args: { messageId: v.string() }, handler: (ctx: any, a: any) => bank.sealTurn(ctx, a.messageId) }),
     },
   };
   const key = { wkm: "hpke-x25519" as const, secretKey: keys.secretKey };
@@ -231,6 +254,120 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     expect(snap.messages).toHaveLength(50);
     expect(left).toBeGreaterThan(0);
   }, 300_000);
+
+  test("a turn of 400+ rows is sealed, and so is every turn after it (re-check B1, CodeRabbit r4733696649)", async () => {
+    const { h, threadId } = setup();
+    // 205 tool steps: 1 prompt + 205 × (assistant + tool) + the answer = 412 rows in one turn. `sealTurn` used to
+    // re-read the whole turn per item (50 × 412 > 16,384): TooManyDocumentsRead on every run, the thread never sealed.
+    next = toolLoop(205, "RESPOSTA-LONGA-6610");
+    h.mutate("chat:sendLong", { threadId, text: "PERGUNTA-LONGA-6609" });
+    await h.tick(1000);
+    const rows = () => Number((h.sql(`SELECT count(*) AS n FROM "agent$messages"`)[0] as { n: number }).n);
+    const clear = () => Number((h.sql(`SELECT count(*) AS n FROM "agent$messages" WHERE "sealedAt" IS NULL`)[0] as { n: number }).n);
+    expect(rows()).toBeGreaterThan(400);
+    for (let i = 0; i < 3; i++) {
+      next = mockModel([{ text: `depois ${i} 77${i}1` }]);
+      h.mutate("chat:send", { threadId, text: `outra ${i} 77${i}0` });
+      await h.tick(); // never throws
+    }
+    // One run seals 1,000 at most (20 batches of 50): the 412 + 6 rows are sealed by now.
+    expect(clear()).toBe(0);
+    const all = dump(h);
+    for (const secret of ["RESPOSTA-LONGA-6610", "PERGUNTA-LONGA-6609", "7701", "7721", "pong"]) expect(all).not.toContain(secret);
+    expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
+  }, 120_000);
+
+  test("sealTurn reads a fixed number of rows per call, however long the turn (re-check B1)", async () => {
+    const { h, threadId } = setup();
+    keyFails = true; // leave the long turn in clear
+    next = toolLoop(205, "fim");
+    h.mutate("chat:sendLong", { threadId, text: "q" });
+    await expect(h.tick(1000)).rejects.toThrow("key service down");
+    keyFails = false;
+    const msg = list(h, threadId)[0]._id as string;
+    const snap = h.query("@agent/lib:turnToSeal", { messageId: msg }) as { messages: Array<{ _id: string; hash: string; role: string; parts: unknown[]; text: string }>; more: boolean };
+    expect(snap.messages).toHaveLength(50);
+    expect(snap.more).toBe(true);
+    const items = await Promise.all(
+      snap.messages.map(async (m) => ({
+        id: m._id,
+        hash: m.hash,
+        sealed: await sealToPublicKey({ doc: { shard: "global:main", table: "agent$messages", docId: m._id }, scope: "user:ana", epoch: 1, wkm: "hpke-x25519", publicKey: keys.publicKey, fields: { role: m.role, parts: m.parts, text: m.text }, files: [] }),
+      })),
+    );
+    const r = h.engine.runMutation("@agent/lib:sealTurn", { items });
+    expect(r.value).toBe(50);
+    // 50 gets, the thread, two probes of its last turn and its running rows (none): not 50 × 412.
+    expect(r.usage!.rowsRead).toBeLessThan(1000);
+  }, 120_000);
+
+  test("500 newer turns still pending never hide an older finished turn (CodeRabbit r4733696647)", async () => {
+    const { h, threadId } = setup();
+    keyFails = true;
+    next = mockModel([{ text: "ANTIGA-8840" }]);
+    h.mutate("chat:send", { threadId, text: "velha 8839" });
+    await expect(h.tick()).rejects.toThrow("key service down");
+    keyFails = false;
+    // 500 turns sent, none run yet: 1,000 rows (prompt + pending answer) newer than the old turn, all to skip.
+    for (let i = 0; i < 500; i++) h.mutate("chat:send", { threadId, text: `nova ${i}` });
+    const msg = list(h, threadId)[0]._id as string;
+    const snap = h.query("@agent/lib:turnToSeal", { messageId: msg }) as { messages: Array<{ _id: string }>; more: boolean };
+    // Used to return no message (the 1,000-row slice was all skipped turns): `sealTurn` then returned 0.
+    expect(snap.messages).toHaveLength(2);
+    const n = (await h.runAction("chat:sealOnly", { messageId: msg })) as number;
+    expect(n).toBe(2);
+    expect(dump(h)).not.toContain("8840");
+  }, 120_000);
+
+  test("while by_thread_seal backfills, a successful run seals nothing and does not fail; a later run seals (re-check N1)", async () => {
+    const { h, threadId } = setup();
+    // The deploy that adds the index stages it on a shard with messages (migrate.ts): mark it staged as that would.
+    h.sql(`INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES ('agent$messages', 'by_thread_seal', 'db', 0, 0)`);
+    h.engine.migrate();
+    next = mockModel([{ text: "NA-JANELA-5521" }]);
+    h.mutate("chat:send", { threadId, text: "pergunta 5520" });
+    const errors: unknown[] = [];
+    const log = console.error;
+    console.error = (...a: unknown[]) => void errors.push(a.join(" "));
+    try {
+      await h.tick(); // used to throw IndexNotReady: the successful generation failed
+    } finally {
+      console.error = log;
+    }
+    expect(errors).toEqual([]);
+    expect(list(h, threadId).find((m) => m.role === "assistant")).toMatchObject({ status: "success", text: "NA-JANELA-5521" });
+    // The backfill finishes: the next run seals the window's turn too.
+    h.sql(`DELETE FROM "_ember_indexes"`);
+    h.engine.migrate();
+    next = mockModel([{ text: "ok" }]);
+    h.mutate("chat:send", { threadId, text: "depois" });
+    await h.tick();
+    expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
+    expect(dump(h)).not.toContain("5521");
+  });
+
+  test("after a successful generation, a sealing error of the component is logged, not the action's (re-check B1)", async () => {
+    let boom = false;
+    const { h, threadId } = setup({ beforeMutation: (name) => (boom && name === "@agent/lib:sealTurn" ? Promise.reject(Object.assign(new Error("Too many documents read"), { code: "TooManyDocumentsRead" })) : undefined) });
+    boom = true;
+    next = mockModel([{ text: "ok 3301" }]);
+    h.mutate("chat:send", { threadId, text: "q" });
+    const errors: unknown[] = [];
+    const log = console.error;
+    console.error = (...a: unknown[]) => void errors.push(a.join(" "));
+    try {
+      await h.tick(); // the generation succeeded: the action does not fail for the component's error
+    } finally {
+      console.error = log;
+      boom = false;
+    }
+    expect(errors.join("\n")).toContain("Too many documents read");
+    expect(list(h, threadId).find((m) => m.role === "assistant")).toMatchObject({ status: "success", text: "ok 3301" });
+    next = mockModel([{ text: "ok" }]);
+    h.mutate("chat:send", { threadId, text: "depois" });
+    await h.tick();
+    expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
+  });
 
   test("a run never seals the prompt of a turn still pending (its step would answer nothing)", async () => {
     const { h, threadId } = setup();

@@ -150,10 +150,13 @@ client opens it and sends it again; a turn still in clear retries as usual and i
 prompt is what its next step reads) nor the thread's last turn while nothing answered it yet (`saveMessage`, then
 `sendMessage` without a prompt: it is sealed once answered), and `assistant.abort` schedules one more run to seal an
 aborted turn. A saved message is a turn of its own that only a generation step answers, whatever its `role` (a
-saved `assistant` message too). One call seals at most 1,000 messages (20 batches of 50), newest turn first, and reads
-only rows not sealed yet (index `by_thread_seal` over `sealedAt`, at most 1,000 per batch): a thread's sealed history is
-never read again, and a thread with more in clear (one that ran for long before `zeroAccessHistory` was turned on) is
-sealed over the next runs, or by calling `assistant.sealTurn` again until it returns 0. Label these threads **zero-access, never E2EE** (`AgentMessage.zeroAccess`).
+saved `assistant` message too). One call seals at most 1,000 messages (20 batches of 50), newest turn first. Each
+batch reads a fixed number of rows, whatever the length of the thread or of its turns (a turn of hundreds of tool steps
+costs the same as one of two): 51 rows not sealed yet (index `by_thread_seal` over `sealedAt`), the turns it must skip
+(still running, the unanswered last one) jumped over by `order` range without reading them, and the thread's running
+rows. A thread's sealed history is never read again, and a thread with more in clear (one that ran for long before
+`zeroAccessHistory` was turned on) is sealed over the next runs, or by calling `assistant.sealTurn` again until it
+returns 0 (it returns 0 only when nothing sealable is left, or the `key` hook returned null, or every row changed meanwhile). Label these threads **zero-access, never E2EE** (`AgentMessage.zeroAccess`).
 
 Limits:
 - the model provider and the Worker see the prompt and the answer in transit;
@@ -165,7 +168,13 @@ Limits:
   abort it (`assistant.abort`) to seal it. For threads that may get no next turn, call `assistant.sealTurn(ctx,
   messageId)` from your own action (a cron);
 - a seal that fails after the generation failed is logged and never replaces the generation's error; after a
-  successful generation its error is the action's;
+  successful generation only an error of your `zeroAccessHistory` hooks (`key`, `seal`) is the action's, and one of
+  the component's own query or mutation (a read limit, a lost RPC) is logged: a failure that would repeat on every run
+  never fails a successful generation. Either way the next run of the thread seals what this one left;
+- the deploy that adds `by_thread_seal` (this release: `addColumn sealedAt` + `createIndex`) backfills it on shards that already
+  have messages; until the backfill finishes, runs seal nothing (no error) and the turns of that window stay in clear,
+  then the first run after it seals them. Turning `zeroAccessHistory` on in that same deploy starts sealing only once
+  the index is ready;
 - thread `title`, `summary` and `metadata`, message `metadata`, `usage`, `model` and statuses stay in clear: do not put
   secrets there (or seal them yourself);
 - sealed messages give the model no context in later turns: the client opens them and resends what the model should see;

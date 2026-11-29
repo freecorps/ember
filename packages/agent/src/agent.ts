@@ -152,6 +152,24 @@ export const DEFAULT_MAX_CHARS = 4000;
 /** `sealTurn`: at most this many batches of `turnToSeal` per call (a long thread in clear is sealed over runs). */
 const SEAL_ROUNDS = 20;
 
+/**
+ * Errors thrown by the app's own `zeroAccessHistory` hooks (`key`, `seal`) during `sealTurn`: after a successful
+ * generation they are the action's error (the app sees its key service fail; the next run seals what this one left).
+ * Any other sealing error (the component's query or mutation: a read limit, a lost RPC) is only logged there, so a
+ * failure that would repeat on every run never fails an otherwise successful generation.
+ */
+const hookErrors = new WeakSet<object>();
+const fromHook = async <T>(p: () => Promise<T> | T): Promise<T> => {
+  try {
+    return await p();
+  } catch (e) {
+    if (typeof e === "object" && e !== null) hookErrors.add(e);
+    throw e;
+  }
+};
+/** `IndexNotReady`: `by_thread_seal` still backfilling (the deploy that added it); this call seals nothing. */
+const indexNotReady = (e: unknown) => typeof e === "object" && e !== null && (e as { code?: unknown }).code === "IndexNotReady";
+
 const errorText = (e: unknown) => (e instanceof Error ? e.message : typeof e === "string" ? e : JSON.stringify(e));
 
 type PreparedTool = { name: string; spec: ModelToolSpec; validator: GenericValidator; def: AgentTool<unknown, unknown> };
@@ -328,10 +346,13 @@ export class Agent {
       throw e;
     } finally {
       // After a failed generation the seal is best effort: its own error (the key lookup, the mutation) is logged and
-      // never replaces the generation's. The next run of the thread seals what this one left (`turnToSeal`).
+      // never replaces the generation's. After a successful one only the app's hooks' errors (`hookErrors`) fail the
+      // action; the component's are logged. Either way the next run of the thread seals what this one left.
       if (this.options.zeroAccessHistory) {
-        if (failed) await this.sealTurn(ctx, messageId).catch((e: unknown) => console.error(`agent: sealing after a failed generation: ${errorText(e)}`));
-        else await this.sealTurn(ctx, messageId);
+        await this.sealTurn(ctx, messageId).catch((e: unknown) => {
+          if (!failed && typeof e === "object" && e !== null && hookErrors.has(e)) throw e;
+          console.error(`agent: sealing after a ${failed ? "failed" : "successful"} generation: ${errorText(e)}`);
+        });
       }
     }
   }
@@ -347,23 +368,28 @@ export class Agent {
     if (!za) return 0;
     let n = 0;
     for (let round = 0; round < SEAL_ROUNDS; round++) {
-      const turn = await ctx.runQuery(this.component.lib.turnToSeal, { messageId });
-      if (!turn || !turn.messages.length) return n;
-      const key = await za.key(ctx, { threadId: turn.threadId, ...(turn.userId !== undefined ? { userId: turn.userId } : {}) });
+      // The deploy that added `by_thread_seal` backfills it on shards with messages: until it is ready, nothing is
+      // sealed (the turns of that window stay in clear) and a later run, once it is, seals them.
+      const t = await ctx.runQuery(this.component.lib.turnToSeal, { messageId }).catch((e: unknown) => {
+        if (indexNotReady(e)) return null;
+        throw e;
+      });
+      if (!t || !t.messages.length) return n;
+      const key = await fromHook(() => za.key(ctx, { threadId: t.threadId, ...(t.userId !== undefined ? { userId: t.userId } : {}) }));
       if (!key) return n;
       const items = await Promise.all(
-        turn.messages.map(async (m) => {
+        t.messages.map(async (m) => {
           const files = m.parts.flatMap((p) => (p.type === "file" ? [String(p.file)] : []));
           const fields: Record<string, unknown> = { role: m.role, parts: m.parts, text: m.text };
           if (m.error !== undefined) fields.error = m.error;
-          const sealed = await za.seal({ doc: { shard: ctx.shard, table: turn.table, docId: m._id }, key, fields, files });
+          const sealed = await fromHook(() => za.seal({ doc: { shard: ctx.shard, table: t.table, docId: m._id }, key, fields, files }));
           return { id: m._id, hash: m.hash, sealed };
         }),
       );
       const sealed = await ctx.runMutation(this.component.lib.sealTurn, { items });
       n += sealed;
       // Stop when nothing is left or nothing could be written (every one changed meanwhile: the next run takes them).
-      if (!turn.more || !sealed) return n;
+      if (!t.more || !sealed) return n;
     }
     return n;
   }
