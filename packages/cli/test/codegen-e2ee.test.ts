@@ -141,7 +141,11 @@ describe("codegen: .e2ee() tables", () => {
   afterAll(() => cleanup(project));
 
   it("types the stored and decrypted documents and the args of e2ee mutations, with no type error", () => {
-    expect(result.warnings).toEqual([]);
+    // The one warning (PR 6): `mixed` returns "sealed" (required) and "notes" (optional), which both encrypt the same
+    // field names, where the client cannot tell a forged sealed document from a note in clear (contracts.md).
+    expect(result.warnings).toEqual([
+      'mail:mixed: returns "sealed" (.e2ee required) and "notes" (.e2ee optional), which both encrypt "subject", "body", "attachments": in this query a document in clear under a "notes" _id may carry "subject", "body", "attachments", so the client cannot refuse a forged "sealed" document there (it shows with e2eeMeta mode "plaintext"). Rename the fields in one table or return the tables from separate queries',
+    ]);
     const dm = gen("dataModel.d.ts");
     expect(dm).toContain("export type E2eeEnvelope = {");
     expect(dm).toContain("export type PlainDoc<TableName extends TableNames>");
@@ -186,7 +190,10 @@ describe("codegen: .e2ee() tables", () => {
       fields: ["subject", "body", "attachments"],
       wkms: ["scope-aes-gcm"],
       files: { attachments: { kind: "array", item: { kind: "file" } } },
+      // PR 6: the client computes and checks `_bi_*`.
+      blindIndexes: { subject: { field: "subject", normalize: "lowercase" } },
     });
+    expect(e2eeManifest.tables.notes).not.toHaveProperty("blindIndexes");
     expect(e2eeManifest.tables.notes).toMatchObject({ mode: "optional", scope: "org", files: { attachments: { kind: "array", item: { kind: "file" } } } });
     expect(e2eeManifest.functions).toEqual({ "mail:send": { table: "sealed", fields: ["subject", "body"], id: "id" }, "mail:note": { table: "notes", fields: ["subject", "body"] } });
     // The queries returning documents of a "required" table (inferred `Doc<"sealed">[]`, a `returns:` with `_id:

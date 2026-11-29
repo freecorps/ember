@@ -287,9 +287,17 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   generated.set("e2ee.js", e2eeJs(manifest, e2eeReturns, named));
   // A query that lists an "optional" and a "required" table sharing an encrypted field name: the client cannot tell
   // a forged document of the required table from the optional table's plaintext under its `_id` (contracts.md).
+  const overlaps = new Map<string, { query: string; required: string; optional: string; fields: string[] }>();
   for (const o of e2eeQueryOverlaps(e2eeClientManifestOf(manifest, e2eeReturns, named))) {
+    const k = `${o.query}\u0000${o.required}\u0000${o.optional}`;
+    const g = overlaps.get(k) ?? { query: o.query, required: o.required, optional: o.optional, fields: [] };
+    g.fields.push(o.field);
+    overlaps.set(k, g);
+  }
+  for (const o of overlaps.values()) {
+    const f = o.fields.map((x) => `"${x}"`).join(", ");
     warnings.push(
-      `${o.query}: returns "${o.required}" (.e2ee required) and "${o.optional}" (.e2ee optional), which both encrypt "${o.field}": a document in clear under a "${o.optional}" _id may carry "${o.field}" in this query, so the client cannot refuse a forged "${o.required}" document there (it shows as mode "plaintext"). Rename the field in one table or return them from separate queries`,
+      `${o.query}: returns "${o.required}" (.e2ee required) and "${o.optional}" (.e2ee optional), which both encrypt ${f}: in this query a document in clear under a "${o.optional}" _id may carry ${f}, so the client cannot refuse a forged "${o.required}" document there (it shows with e2eeMeta mode "plaintext"). Rename the fields in one table or return the tables from separate queries`,
     );
   }
   const rendered = apiDts(manifest, infos, known, out, named);
