@@ -71,6 +71,8 @@ export interface PreflightOptions {
   concurrency?: number;
   fetch?: typeof fetch;
   log?: (line: string) => void;
+  /** Each call to the runtime (capabilities, one shard's preflight) gives up after this long (ms, default 15 s). */
+  timeoutMs?: number;
 }
 
 /** Admin feature the endpoint is listed under in `GET /api/_ember/capabilities`. */
@@ -113,9 +115,20 @@ function tokenError(res: Response, body: Body | null): Error | null {
 }
 
 /** The deployed runtime's admin level and whether it serves the preflight endpoint (a 404 is level 1, before capabilities). */
-export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch">): Promise<{ supported: boolean; level: number; e2ee?: boolean }> {
+/** Default of `PreflightOptions.timeoutMs`. */
+export const PREFLIGHT_TIMEOUT_MS = 15_000;
+const deadline = (o: Pick<PreflightOptions, "timeoutMs">): AbortSignal => AbortSignal.timeout(o.timeoutMs ?? PREFLIGHT_TIMEOUT_MS);
+
+export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs">): Promise<{ supported: boolean; level: number; e2ee?: boolean }> {
   checkCredentialUrl(o.url);
-  const res = await (o.fetch ?? fetch)(apiUrl(o.url, "/api/_ember/capabilities"), { headers: { authorization: `Bearer ${o.adminToken}` } });
+  let res: Response;
+  try {
+    res = await (o.fetch ?? fetch)(apiUrl(o.url, "/api/_ember/capabilities"), { headers: { authorization: `Bearer ${o.adminToken}` }, signal: deadline(o) });
+  } catch (e) {
+    // No answer in time: the runtime is not there to ask (as a network error), never a hang.
+    if ((e as { name?: unknown }).name === "TimeoutError" || (e as { name?: unknown }).name === "AbortError") throw new CapabilitiesUnavailable(`GET /api/_ember/capabilities did not answer within ${o.timeoutMs ?? PREFLIGHT_TIMEOUT_MS} ms`);
+    throw e;
+  }
   const body = await getJson(res);
   const bad = tokenError(res, body);
   if (bad) throw bad;
@@ -153,6 +166,7 @@ async function askShard(o: PreflightOptions, shard: string): Promise<PreflightOu
       method: "POST",
       headers: { authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
       body: JSON.stringify({ shard, schema: o.schema, ...(o.e2eeAllow && (o.e2eeAllow.migration || o.e2eeAllow.downgrade) ? { e2eeAllow: o.e2eeAllow } : {}) }),
+      signal: deadline(o),
     });
     const body = await getJson(res);
     const bad = tokenError(res, body);
@@ -322,8 +336,6 @@ export class E2eeMigrationError extends Error {
 export type E2eeGuardReport = {
   /** Shards asked (and how many answered). */
   shards: number;
-  /** Not asked: the schema has no `.e2ee()` and neither has the deployed one (`onlyIfDeployedE2ee`). */
-  skipped?: boolean;
   /** The deployed Worker has (or had) `.e2ee()` (`capabilities.e2ee`). */
   deployedE2ee?: boolean;
   refusals: E2eeRefusalLine[];
@@ -339,7 +351,7 @@ export type E2eeGuardReport = {
  * for a downgrade, `E2eeMigrationError` otherwise) with the per-shard counts. Nothing is written anywhere. A shard
  * that cannot be asked does not stop it (it would refuse the schema itself when it wakes, as before).
  */
-export async function e2eeDeployGuard(o: PreflightOptions & { onlyIfDeployedE2ee?: boolean }): Promise<E2eeGuardReport> {
+export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardReport> {
   checkCredentialUrl(o.url);
   const log = o.log ?? ((l: string) => console.log(l));
   let support: Awaited<ReturnType<typeof preflightSupport>>;
@@ -351,13 +363,8 @@ export async function e2eeDeployGuard(o: PreflightOptions & { onlyIfDeployedE2ee
     if (e instanceof CapabilitiesUnavailable || e instanceof TypeError) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error: (e as Error).message }] };
     // The deployed Worker has no admin token yet: this deploy installs it, so nothing can be asked now (a warning).
     if (e instanceof AdminDisabled) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error: "the deployed Worker has no EMBER_ADMIN_TOKEN yet" }] };
-    // A schema without `.e2ee()`: whether the deployed one has it is unknown with a token the Worker refuses (this
-    // deploy may be replacing it); nothing is guarded then, as for an app that never used `.e2ee()`.
-    if (o.onlyIfDeployedE2ee) return { shards: 0, refusals: [], unchecked: [], skipped: true };
     throw e;
   }
-  // The new schema has no `.e2ee()`: asked only when the deployed one had it (removing it is `remove`, never relaxed).
-  if (o.onlyIfDeployedE2ee && support.e2ee !== true) return { shards: 0, refusals: [], unchecked: [], skipped: true };
   const deployed = support.e2ee === true ? { deployedE2ee: true } : {};
   if (!support.supported) return { shards: 0, refusals: [], unchecked: [], tooOld: true, ...deployed };
   const { shards, unknown } = await shardsToCheck({ ...o, log: () => {} }, log);

@@ -512,14 +512,13 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   // catalog plans this schema (with the flags) against its documents. Apps without `.e2ee()` (and no flag) skip it.
   let e2eeReport: E2eeGuardReport | undefined;
   const e2eeSchema = Object.values(schemaTables).some((t) => t.e2ee) || !!e2eeFlags.migration || !!e2eeFlags.downgrade;
-  // A schema without `.e2ee()` is checked too when the DEPLOYED one has it (dropping `.e2ee()` over sealed documents
-  // is `remove`): the runtime says so in its capabilities. An app that never used `.e2ee()` sees no warning.
-  // The Worker already carries the marker: the app used `.e2ee()`, so the guard runs (and warns) as for an `.e2ee()` schema.
+  // A schema without `.e2ee()` is checked too when the Worker carries the marker (the app used `.e2ee()`: dropping it
+  // over sealed documents is `remove`), and the guard runs (and warns) as for an `.e2ee()` schema. An app with neither
+  // makes no call at all (no capabilities, no workers.dev lookup). A Worker that had `.e2ee()` before the marker
+  // existed gets it on its next deploy with `.e2ee()`; until then each shard still refuses `remove` when it wakes.
   const seenBefore = (current.secrets ?? []).includes(E2EE_SEEN_VAR);
-  const deployedOnly = !e2eeSchema && !seenBefore && !!adminToken;
-  if (current.exists && (e2eeSchema || seenBefore || deployedOnly) && prepared.schema) {
-    const notChecked = (why: string) =>
-      !deployedOnly && log(`  warning: e2ee deploy guard not checked (${why}); a shard still refuses an .e2ee() change over its documents when it wakes (MigrationRefused), and \`ember deploy --preflight\` asks them`);
+  if (current.exists && (e2eeSchema || seenBefore) && prepared.schema) {
+    const notChecked = (why: string) => log(`  warning: e2ee deploy guard not checked (${why}); a shard still refuses an .e2ee() change over its documents when it wakes (MigrationRefused), and \`ember deploy --preflight\` asks them`);
     const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
     if (!adminToken) notChecked("no EMBER_ADMIN_TOKEN");
     else if (!base) notChecked("no deployment URL: pass --url");
@@ -530,17 +529,13 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         adminToken,
         schema: prepared.schema as unknown as { version: string },
         e2eeAllow: e2eeFlags,
-        ...(deployedOnly ? { onlyIfDeployedE2ee: true } : {}),
         ...(reg ? { catalog: async () => (await reg.exec("SELECT shard FROM shards WHERE project = ? AND env = ? ORDER BY shard", c.project, env.name)).map((r) => String(r.shard)) } : {}),
         ...(opts.fetch ? { fetch: opts.fetch } : {}),
         log,
       });
       if (e2eeReport.tooOld) notChecked("the deployed runtime has no preflight endpoint");
-      // Without `.e2ee()` here, a runtime that could not say whether the deployed schema has it is not worth a warning.
-      for (const u of e2eeReport.unchecked) if (!(deployedOnly && u.shard === "*")) log(u.shard === "*" ? `  warning: e2ee deploy guard not checked (${u.error}); each shard still refuses an .e2ee() change over its documents when it wakes` : `  warning: e2ee deploy guard: ${u.shard} not checked: ${u.error}`);
+      for (const u of e2eeReport.unchecked) log(u.shard === "*" ? `  warning: e2ee deploy guard not checked (${u.error}); each shard still refuses an .e2ee() change over its documents when it wakes` : `  warning: e2ee deploy guard: ${u.shard} not checked: ${u.error}`);
       throwE2eeRefusals(e2eeReport, env.name);
-      // The deployed Worker had `.e2ee()` without the marker (deployed before it existed): set it now.
-      if (e2eeReport.deployedE2ee && !schemaHasE2ee && !seenBefore) (metaInput as { secrets?: Record<string, string> }).secrets = { ...(metaInput.secrets ?? {}), [E2EE_SEEN_VAR]: "1" };
       if (!e2eeReport.tooOld && e2eeReport.shards > 0) log(`  e2ee: ${e2eeReport.shards} shard(s) accept the .e2ee() changes${e2eeFlags.migration || e2eeFlags.downgrade ? ` (${[e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean).join(" ")})` : ""}`);
     }
   }

@@ -8,7 +8,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { loadProject } from "../src/config.ts";
-import { deploy, E2eeDowngradeError, E2eeMigrationError, type DeployOptions } from "../src/deploy/index.ts";
+import { deploy, e2eeDeployGuard, E2eeDowngradeError, E2eeMigrationError, type DeployOptions } from "../src/deploy/index.ts";
 import { D1Registry } from "../src/registry.ts";
 import { fakeAccount } from "./fake-account.ts";
 import { TMP } from "./helpers.ts";
@@ -35,8 +35,10 @@ type Kind = "downgrade" | "field" | "encrypt" | "remove";
  */
 function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disabled?: boolean } = {}) {
   const asked: Array<{ shard: string; e2eeAllow?: { migration?: boolean; downgrade?: boolean } }> = [];
+  const seen = { capabilities: 0 };
   const handle = async (url: URL, init?: RequestInit): Promise<Response> => {
     const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
+    if (url.pathname === "/api/_ember/capabilities") seen.capabilities++;
     if (caps.disabled) return new Response(JSON.stringify({ ok: false, error: { code: "admin_disabled", message: "no token" } }), { status: 403 });
     if (url.pathname === "/api/_ember/capabilities") return caps.down ? new Response("unavailable", { status: 503 }) : json({ ok: true, level: 11, features: ["preflight"], ...(caps.e2ee !== undefined ? { e2ee: caps.e2ee } : {}) });
     if (url.pathname !== "/api/_ember/preflight") return new Response("not found", { status: 404 });
@@ -58,7 +60,7 @@ function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disa
       value: { shard: body.shard, schemaVersion: S1, refused: null, runtime: null, deployedVersion: S1, result: { status: refused ? "refused" : "ok", fromVersion: S1, toVersion: body.schema.version, changed: true, steps, staged: [], conversions: [] } },
     });
   };
-  return { asked, handle, caps };
+  return { asked, handle, caps, seen };
 }
 
 let n = 0;
@@ -157,6 +159,12 @@ describe("ember deploy: the .e2ee() guard", () => {
     const from = t.cf.calls.length;
     await t.go(S2, { adminToken: "tok" }, false);
     expect(t.rt.asked).toEqual([]);
+    // ... nor the runtime's capabilities, nor the account's workers.dev subdomain: no call at all for the guard.
+    expect(t.rt.seen.capabilities).toBe(0);
+    const calls = t.cf.calls.slice(from);
+    const firstUpload = calls.findIndex((c) => c.method === "PUT" && c.path.startsWith("/workers/scripts/"));
+    expect(firstUpload).toBeGreaterThanOrEqual(0);
+    expect(calls.slice(0, firstUpload).some((c) => c.path.startsWith("/workers/subdomain"))).toBe(false);
     // No flag: no allowance sent (a later deploy never inherits one: each upload sends its vars).
     expect(t.uploads(from).length).toBeGreaterThan(0);
     expect(t.allowVar(from)).toBeUndefined();
@@ -216,6 +224,13 @@ describe("ember deploy: the .e2ee() guard", () => {
     await u.go(S1, { adminToken: "tok" }, false);
     await u.go(S2, { adminToken: "tok" }, false);
     expect(u.lines.some((l) => l.includes("e2ee"))).toBe(false);
+  });
+
+  it("a runtime that never answers the capabilities call is a warning after the timeout, never a hang", async () => {
+    const hang = (async (_u: unknown, init?: RequestInit) =>
+      new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)))) as typeof fetch;
+    const r = await e2eeDeployGuard({ url: "https://app.example.workers.dev", adminToken: "tok", schema: { version: S2 }, fetch: hang, timeoutMs: 30, log: () => {} });
+    expect(r).toMatchObject({ shards: 0, refusals: [], unchecked: [{ shard: "*", error: expect.stringContaining("did not answer within 30 ms") }] });
   });
 
   it("a Worker without EMBER_ADMIN_TOKEN yet: the deploy that installs it is never blocked by the guard", async () => {
