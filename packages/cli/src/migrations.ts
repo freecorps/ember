@@ -60,7 +60,7 @@ export interface RunMigrationOptions extends MigrationsOptions {
 
 export type ShardOutcome = { shard: string; status: MigrationStatus | null; dryRun?: DryRunReport; error?: string };
 
-function manifestOf(project: Project): EmberManifest {
+export function manifestOf(project: Project): EmberManifest {
   const p = join(project.generatedDir, "manifest.json");
   if (!existsSync(p)) throw new Error("No ember/_generated/manifest.json (run `ember codegen`)");
   return JSON.parse(readFileSync(p, "utf8")) as EmberManifest;

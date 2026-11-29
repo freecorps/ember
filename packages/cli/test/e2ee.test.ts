@@ -1,0 +1,170 @@
+// `ember e2ee migrate|status|pause|resume|cancel` (packages/cli/src/e2ee.ts, PR 7 of @freecorps/ember-e2ee): the
+// module lookup in the manifest, the side (server-side `encrypt` of an hpke table; everything else here with the key
+// file), the admin calls (tagged JSON: bytes survive), --wait, status exit codes, the typed confirmation and the key
+// file checks. The shard is a fake admin runner here; packages/e2ee/test/workerd-migrations drives the same runner
+// through a real Worker's admin API.
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { decodeJson, encodeJson } from "@freecorps/ember-values";
+import { afterAll, describe, expect, it } from "vitest";
+import { loadProject } from "../src/config.ts";
+import { e2eeControl, e2eeExitCode, e2eeMigrate, e2eeModule, e2eeSide, e2eeStatus, readKeyFile, type E2eeJob, type E2eeModules } from "../src/e2ee.ts";
+import { TMP } from "./helpers.ts";
+
+const root = join(TMP, `e2ee-cli-${process.pid}`);
+mkdirSync(root, { recursive: true });
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+const FNS = ["start", "status", "list", "pause", "resume", "cancel", "step", "commit", "batch", "apply", "applyOne", "appendLegacy", "legacyProofs", "orgLinks", "ktProof", "keyboxes", "scopeKey", "readFile", "writeFile"];
+const manifest = {
+  schema: {
+    tables: {
+      notes: { idPrefix: "notes", document: { kind: "object", fields: { title: { optional: false, shape: { kind: "string" } } } }, indexes: [], e2ee: { mode: "optional", scope: "org", fields: ["title"], wkms: ["scope-aes-gcm", "hpke-x25519"] } },
+      vault: { idPrefix: "vault", document: { kind: "object", fields: { secret: { optional: false, shape: { kind: "string" } } } }, indexes: [], e2ee: { mode: "required", scope: "org", fields: ["secret"], wkms: ["scope-aes-gcm"] } },
+    },
+  },
+  functions: FNS.map((n) => ({ name: `e2eeMigrate:${n}`, type: "mutation", visibility: "internal" })),
+};
+
+let n = 0;
+function project() {
+  const dir = join(root, `p${n++}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "app", compatibilityDate: "2026-10-01", environments: { prod: {} } }));
+  const p = loadProject(dir);
+  mkdirSync(p.generatedDir, { recursive: true });
+  writeFileSync(join(p.generatedDir, "manifest.json"), JSON.stringify(manifest));
+  return p;
+}
+
+/** A fake admin function runner: one job per (shard, name), the server side progressing on each status read. */
+function runner() {
+  const calls: Array<{ fn: string; args: Record<string, unknown>; shard: string; as?: string }> = [];
+  const jobs = new Map<string, E2eeJob>();
+  const fetchImpl = (async (_input: string, init?: RequestInit) => {
+    const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string; as?: { subject: string } };
+    calls.push({ fn: body.fn, args: body.args, shard: body.shard, ...(body.as ? { as: body.as.subject } : {}) });
+    const key = `${body.shard}/${body.args.table}:${body.args.direction}`;
+    const ok = (value: unknown) => new Response(encodeJson({ ok: true, value }), { status: 200 });
+    const name = body.fn.split(":")[1];
+    const j = jobs.get(key);
+    switch (name) {
+      case "start": {
+        const job: E2eeJob = { name: `${body.args.table}:${body.args.direction}`, direction: body.args.direction as never, table: String(body.args.table), side: (body.args.side ?? "client") as never, state: "running", run: 1, cursor: null, batchSize: Number(body.args.batchSize ?? 50), processed: 0, changed: 0, conflicts: 0, batches: 0 };
+        jobs.set(key, job);
+        return ok(job);
+      }
+      case "status":
+        if (j && j.state === "running") {
+          j.processed += 50;
+          j.changed += 50;
+          j.batches++;
+          if (j.processed >= 100) j.state = "done";
+        }
+        return ok(j ?? null);
+      case "list":
+        return ok([...jobs].filter(([k]) => k.startsWith(`${body.shard}/`)).map(([, v]) => v));
+      case "pause":
+        if (j?.state !== "running") return ok(false);
+        j.state = "paused";
+        return ok(true);
+      case "resume":
+        if (j?.state !== "paused") return ok(null);
+        j.state = "running";
+        j.run++;
+        return ok(j);
+      case "cancel":
+        if (!j) return ok(false);
+        j.state = "canceled";
+        return ok(true);
+      default:
+        return new Response(encodeJson({ ok: false, error: { code: "FunctionNotFound", message: body.fn } }), { status: 404 });
+    }
+  }) as unknown as typeof fetch;
+  return { calls, jobs, fetch: fetchImpl };
+}
+
+describe("ember e2ee", () => {
+  it("finds the E2eeMigrations module; the server side is encrypt into hpke-* without a key file", () => {
+    expect(e2eeModule(manifest as never)).toBe("e2eeMigrate");
+    expect(() => e2eeModule({ ...manifest, functions: [] } as never)).toThrow(/No E2eeMigrations module/);
+    expect(() => e2eeModule(manifest as never, "other")).toThrow(/does not export E2eeMigrations.functions/);
+    expect(e2eeSide({ wkms: ["scope-aes-gcm", "hpke-x25519"] }, "encrypt")).toBe("server");
+    expect(e2eeSide({ wkms: ["scope-aes-gcm", "hpke-x25519"] }, "encrypt", "keys.json")).toBe("client");
+    expect(e2eeSide({ wkms: ["scope-aes-gcm"] }, "encrypt")).toBe("client");
+    expect(e2eeSide({ wkms: ["hpke-x25519"] }, "decrypt")).toBe("client");
+  });
+
+  it("migrate --direction encrypt (server side) starts on every shard, --wait polls until done; status / pause / resume / cancel", async () => {
+    const p = project();
+    const r = runner();
+    const lines: string[] = [];
+    const o = { url: "http://127.0.0.1:8787", adminToken: "tok", project: p, fetch: r.fetch, log: (l: string) => lines.push(l), all: true, catalog: async () => ["org:a", "org:b"] };
+    const outs = await e2eeMigrate({ ...o, table: "notes", direction: "encrypt", batchSize: 50, wait: true, pollMs: 1 });
+    expect(outs.map((x) => [x.shard, x.job?.state, x.job?.side])).toEqual([["org:a", "done", "server"], ["org:b", "done", "server"]]);
+    expect(e2eeExitCode(outs, "wait")).toBe(0);
+    expect(r.calls.filter((c) => c.fn === "e2eeMigrate:start").map((c) => [c.shard, c.args])).toEqual([
+      ["org:a", { table: "notes", direction: "encrypt", batchSize: 50, side: "server" }],
+      ["org:b", { table: "notes", direction: "encrypt", batchSize: 50, side: "server" }],
+    ]);
+    expect(lines[0]).toBe("encrypt notes on the server (zero-access: the scope's public key), 2 shard(s)");
+    const st = await e2eeStatus({ ...o, table: "notes", direction: "encrypt" });
+    expect(e2eeExitCode(st, "status")).toBe(0);
+
+    await e2eeMigrate({ ...o, all: false, shard: "org:c", table: "notes", direction: "encrypt" });
+    expect(await e2eeControl({ ...o, all: false, shard: "org:c", table: "notes", direction: "encrypt" }, "pause")).toEqual([{ shard: "org:c", ok: true }]);
+    expect(r.jobs.get("org:c/notes:encrypt")!.state).toBe("paused");
+    expect(e2eeExitCode(await e2eeStatus({ ...o, all: false, shard: "org:c", table: "notes", direction: "encrypt" }), "status")).toBe(1);
+    expect(await e2eeControl({ ...o, all: false, shard: "org:c", table: "notes", direction: "encrypt" }, "resume")).toEqual([{ shard: "org:c", ok: true }]);
+    expect(r.jobs.get("org:c/notes:encrypt")!).toMatchObject({ state: "running", run: 2 });
+    expect(await e2eeControl({ ...o, all: false, shard: "org:c", table: "notes", direction: "encrypt" }, "cancel")).toEqual([{ shard: "org:c", ok: true }]);
+  });
+
+  it("the client side needs a key file, a witness (or --no-kt) and the typed confirmation; it runs the e2ee runner here, as the key's admin", async () => {
+    const p = project();
+    const r = runner();
+    const o = { url: "http://127.0.0.1:8787", adminToken: "tok", project: p, fetch: r.fetch, log: () => {}, shard: "org:a" };
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "decrypt" })).rejects.toThrow(/pass --key-file/);
+    await expect(e2eeMigrate({ ...o, table: "vault", direction: "decrypt", keyFile: "x" })).rejects.toThrow(/mode: "required"/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: "x" })).rejects.toThrow(/--witness <url>, or --no-kt/);
+    const keyFile = join(root, `keys-${n}.json`);
+    const b64 = (len: number, fill: number) => Buffer.from(new Uint8Array(len).fill(fill)).toString("base64url");
+    writeFileSync(keyFile, JSON.stringify({ version: 1, orgId: "acme", chainGen: 1, userId: "ana", scopes: [{ scope: "org:acme", epoch: 1, kem: "x25519", secret: b64(32, 7) }], signer: { suite: "classic", secretKey: b64(32, 9) } }));
+    expect(readKeyFile(keyFile)).toMatchObject({ orgId: "acme", userId: "ana" });
+    writeFileSync(`${keyFile}.bad`, JSON.stringify({ version: 1, orgId: "acme", chainGen: 1, userId: "ana", scopes: [{ scope: "org:acme", epoch: 1, kem: "rot13", secret: "x" }], signer: { suite: "classic", secretKey: "x" } }));
+    expect(() => readKeyFile(`${keyFile}.bad`)).toThrow(/scopes must be/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, as: "bob" })).rejects.toThrow(/the key file's signer is ana's/);
+    // Not confirmed: nothing runs.
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, confirm: async () => "nope" })).rejects.toThrow(/not confirmed/);
+
+    const seen: Array<Record<string, unknown>> = [];
+    const added: unknown[] = [];
+    const fake: E2eeModules = {
+      E2eeKeyring: class {
+        addScope(ref: unknown, secret: Uint8Array, kem: string) {
+          added.push({ ref, secret: [...secret.slice(0, 2)], kem });
+        }
+      },
+      collectSigchainPages: async (_chain, fetchPage) => {
+        await fetchPage(1).catch(() => null);
+        return { links: [] };
+      },
+      verifyOrgSigchain: () => ({ state: { orgId: "acme" } }),
+      pinFromJSON: (x) => x,
+      runClientMigration: async (opts) => {
+        seen.push(opts);
+        // The transport goes to the app's module, acting as the key's admin, on this shard.
+        await (opts.transport as { query(fn: string, a: unknown): Promise<unknown> }).query("e2eeMigrate:status", { table: "notes", direction: "rekey" }).catch(() => null);
+        return { name: "notes:rekey", direction: "rekey", table: "notes", side: "client", state: "done", run: 1, cursor: "c", batchSize: 50, processed: 3, changed: 3, conflicts: 0, batches: 1 };
+      },
+    };
+    const outs = await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: fake, clientConcurrency: 2, delayMs: 10 });
+    expect(outs).toEqual([{ shard: "org:a", job: expect.objectContaining({ state: "done", changed: 3 }) }]);
+    expect(added).toEqual([{ ref: { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 }, secret: [7, 7], kem: "x25519" }]);
+    expect(seen[0]).toMatchObject({ module: "e2eeMigrate", table: "notes", direction: "rekey", concurrency: 2, delayMs: 10, grants: { grantor: { userId: "ana" } }, legacy: { kt: false } });
+    expect(r.calls.find((c) => c.fn === "e2eeMigrate:orgLinks")).toMatchObject({ shard: "org:a", as: "ana", args: { fromSeq: 1 } });
+    expect(r.calls.find((c) => c.fn === "e2eeMigrate:status")).toMatchObject({ as: "ana" });
+    // The signing key is zeroed once the run is over.
+    expect([...((seen[0]!.legacy as { signer: { secretKey: Uint8Array } }).signer.secretKey)].every((b) => b === 0)).toBe(true);
+  });
+});

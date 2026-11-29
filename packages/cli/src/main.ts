@@ -24,6 +24,7 @@ import { resolveBaseUrl, run } from "./run.ts";
 import { restoreCommand } from "./restore.ts";
 import { expoChannel, expoList, expoPause, expoPublish, expoRollback, expoRollout, type ExpoOptions, type ExpoPlatform } from "./expo.ts";
 import { cancelMigration, exitCode, migrationStatus, runMigration } from "./migrations.ts";
+import { e2eeControl, e2eeExitCode, e2eeMigrate, e2eeStatus, type E2eeDirection } from "./e2ee.ts";
 import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
 import { importConvex, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
 import { importConvexDeltas } from "./import-convex-delta.ts";
@@ -169,6 +170,27 @@ Commands:
                                           unless done on every shard (gate for making a field required)
   migrations cancel <name> [--shard kind:key | --all [--kind org]]
                                           Stop it after the current batch (run again to resume)
+  e2ee migrate --table T --direction encrypt|decrypt|rekey|upgrade-pq|reshape-fields|reseal-scope
+               [--shard kind:key | --all [--kind org]] [--batch-size N] [--restart] [--wait [--wait-timeout s]]
+               [--key-file F [--witness URL | --no-kt] [--as userId] [--concurrency-docs N] [--delay-ms N] [--yes]]
+               [--module m] [--env name | --url URL] [--admin-token T]
+                                          Data migration of an .e2ee() table (@freecorps/ember-e2ee/migrations; the
+                                          app exports E2eeMigrations.functions() from an ember/ module). encrypt of
+                                          a table accepting hpke-* runs on the SERVER (zero-access, workpool steps,
+                                          CAS per document, R2 files re-encrypted): started per shard, --wait polls.
+                                          Every other direction (and encrypt with --key-file, into scope-aes-gcm)
+                                          runs HERE with the keys of --key-file (scope secrets + the chain admin's
+                                          signing key): decrypt, rekey (new epoch and DEK; grants re-encapsulated,
+                                          revoked ones dropped, #k= links revoked), upgrade-pq, reshape-fields,
+                                          reseal-scope (hpke-* -> scope-aes-gcm). Content from the server is
+                                          published in a signed legacy_import and witnessed (--witness) before it is
+                                          written. Asks for the table name (or --yes)
+  e2ee status [--table T --direction D] [--shard kind:key | --all [--kind org]] [--json]
+                                          Jobs per shard (read, written, CAS retries, batches); with a table, exits
+                                          1 unless done on every shard
+  e2ee pause|resume|cancel --table T --direction D [--shard kind:key | --all [--kind org]]
+                                          Between batches. resume continues a server-side job from its checkpoint;
+                                          a client-side one continues when migrate runs again
   sentry sourcemaps upload --project <id> --release <r> [--dist d] [--url-prefix ~/] [--component sentry]
                            [--env name | --url URL] [--token T] [--dry-run] <dir>
                                           Source maps of a build (*.map under <dir>) to @freecorps/ember-sentry for
@@ -786,6 +808,86 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (values.json) console.log(JSON.stringify(r, (_k, x) => (typeof x === "bigint" ? x.toString() : x), 2));
       else printImportReport(r);
       return 0;
+    }
+    case "e2ee": {
+      const { values, positionals } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: {
+          env: { type: "string" },
+          url: { type: "string" },
+          "admin-token": { type: "string" },
+          shard: { type: "string" },
+          all: { type: "boolean" },
+          kind: { type: "string" },
+          module: { type: "string" },
+          table: { type: "string" },
+          direction: { type: "string" },
+          "batch-size": { type: "string" },
+          restart: { type: "boolean" },
+          wait: { type: "boolean" },
+          "wait-timeout": { type: "string" },
+          "key-file": { type: "string" },
+          witness: { type: "string" },
+          "no-kt": { type: "boolean" },
+          as: { type: "string" },
+          "concurrency-docs": { type: "string" },
+          "delay-ms": { type: "string" },
+          yes: { type: "boolean" },
+          concurrency: { type: "string" },
+          json: { type: "boolean" },
+          registry: { type: "string" },
+        },
+      });
+      const [sub] = positionals;
+      if (sub !== "migrate" && sub !== "status" && sub !== "pause" && sub !== "resume" && sub !== "cancel") throw new Error("usage: ember e2ee migrate|status|pause|resume|cancel (see ember --help)");
+      if (sub !== "status" && (!values.table || !values.direction)) throw new Error(`usage: ember e2ee ${sub} --table <table> --direction <direction>`);
+      const project = loadProject();
+      const env = values.env ? resolveEnv(project, values.env) : null;
+      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      if (!adminToken) throw new Error("e2ee needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token; for `ember dev`, start it with EMBER_ADMIN_TOKEN set)");
+      const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env: env.name } : {}) });
+      let reg: Promise<D1Registry> | null = null;
+      const registry = () => (reg ??= D1Registry.open(accountClient(project, undefined, env?.name), registryName(values.registry), { create: false }));
+      const num = (k: "batch-size" | "concurrency-docs" | "delay-ms" | "concurrency") => (values[k] !== undefined ? Number(values[k]) : undefined);
+      const o = {
+        url,
+        adminToken,
+        project,
+        ...(values.shard ? { shard: values.shard } : {}),
+        ...(values.all ? { all: true } : {}),
+        ...(values.kind ? { kind: values.kind } : {}),
+        ...(values.module ? { module: values.module } : {}),
+        ...(values.json ? { json: true } : {}),
+        ...(values.as ? { as: values.as } : {}),
+        ...(values.concurrency ? { concurrency: Math.max(1, num("concurrency") || 8) } : {}),
+        catalog: async () => {
+          if (!env) throw new Error("--all needs --env (the registry catalog lists deployed shards)");
+          return (await (await registry()).exec("SELECT shard FROM shards WHERE project = ? AND env = ? ORDER BY shard", project.config.project, env.name)).map((r) => String(r.shard));
+        },
+      };
+      const direction = values.direction as E2eeDirection;
+      if (sub === "status") {
+        const outs = await e2eeStatus({ ...o, ...(values.table ? { table: values.table } : {}), ...(values.direction ? { direction } : {}) });
+        return values.table ? e2eeExitCode(outs, "status") : outs.some((x) => x.error) ? 1 : 0;
+      }
+      if (sub !== "migrate") return (await e2eeControl({ ...o, table: values.table!, direction }, sub)).some((x) => x.error) ? 1 : 0;
+      const outs = await e2eeMigrate({
+        ...o,
+        table: values.table!,
+        direction,
+        ...(values["batch-size"] ? { batchSize: num("batch-size")! } : {}),
+        ...(values.restart ? { restart: true } : {}),
+        ...(values.wait ? { wait: true } : {}),
+        ...(values["wait-timeout"] ? { waitTimeoutMs: Number(values["wait-timeout"]) * 1000 } : {}),
+        ...(values["key-file"] ? { keyFile: values["key-file"] } : {}),
+        ...(values.witness ? { witness: values.witness } : {}),
+        ...(values["no-kt"] ? { noKt: true } : {}),
+        ...(values["concurrency-docs"] ? { clientConcurrency: Math.max(1, num("concurrency-docs") || 4) } : {}),
+        ...(values["delay-ms"] ? { delayMs: Math.max(0, num("delay-ms") || 0) } : {}),
+        ...(values.yes ? { yes: true } : {}),
+      });
+      return e2eeExitCode(outs, values.wait ? "wait" : "migrate");
     }
     case "migrations": {
       const { values, positionals } = parseArgs({

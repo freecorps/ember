@@ -284,22 +284,20 @@ function e2eeLines(refusals: readonly E2eeRefusalLine[], env: string, nothing: s
 /** `ember deploy` over a `.e2ee()` downgrade (required -> optional, a mode dropped from wkms) without --allow-e2ee-downgrade. */
 export class E2eeDowngradeError extends Error {
   override readonly name = "E2eeDowngradeError";
-  constructor(
-    readonly refusals: readonly E2eeRefusalLine[],
-    env: string,
-  ) {
+  readonly refusals: readonly E2eeRefusalLine[];
+  constructor(refusals: readonly E2eeRefusalLine[], env: string) {
     super(e2eeLines(refusals, env, "nothing was uploaded").join("\n"));
+    this.refusals = refusals;
   }
 }
 
 /** `ember deploy` over another `.e2ee()` refusal (the payload, scope, files, blind indexes; documents in clear / encrypted). */
 export class E2eeMigrationError extends Error {
   override readonly name = "E2eeMigrationError";
-  constructor(
-    readonly refusals: readonly E2eeRefusalLine[],
-    env: string,
-  ) {
+  readonly refusals: readonly E2eeRefusalLine[];
+  constructor(refusals: readonly E2eeRefusalLine[], env: string) {
     super(e2eeLines(refusals, env, "nothing was uploaded").join("\n"));
+    this.refusals = refusals;
   }
 }
 

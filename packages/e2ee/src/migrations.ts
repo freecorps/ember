@@ -9,7 +9,7 @@
  *   export const m = new E2eeMigrations(components.e2ee, { e2ee, manifest: e2eeManifest, module: "e2eeMigrate",
  *     pool: new Workpool(components.e2eeMigrations, { maxParallelism: 1 }) });
  *   export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy,
- *     legacyProofs, orgLinks, keyboxes, scopeKey, readFile, writeFile } = m.functions();
+ *     legacyProofs, orgLinks, ktProof, keyboxes, scopeKey, readFile, writeFile } = m.functions();
  *
  * Two paths, because the server never holds a private key:
  * - **Path A, `encrypt`, zero-access on the server** (`side: "server"`): only the scope's PUBLIC key is needed, so
@@ -528,6 +528,11 @@ export class E2eeMigrations {
           const ctx = c0 as Ctx;
           return ctx.runQuery(c.org.links, { orgId: self.options.e2ee.orgId(ctx), ...a });
         },
+      }),
+      /** The org log's Key Transparency bundle (`verifyOrgWithKt`: what the runner's `verifyKt` checks against a witness). */
+      ktProof: internalQueryGeneric({
+        args: { fromSize: v.optional(v.number()) },
+        handler: (c0: unknown, a) => self.options.e2ee.ktOrgProof(c0 as never, a.fromSize !== undefined ? { fromSize: a.fromSize } : {}),
       }),
       /** The signed-in operator's keyboxes, of the current or an older generation (history after a reset, #195). */
       keyboxes: internalQueryGeneric({

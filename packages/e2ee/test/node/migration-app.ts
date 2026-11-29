@@ -14,6 +14,13 @@ import { collectSigchainPages, signLink, verifyOrgSigchain, type OrgEvent, type 
 import { append, makeOrg, makeUser, memberKey, signer } from "../chains.ts";
 
 export const ORG = { shard: "org:acme" };
+
+/** `emberTest`'s calls, by reference built from a name (`makeFunctionReference`): untyped args and results. */
+export type LooseHarness = {
+  query(ref: unknown, args?: unknown, o?: unknown): Promise<unknown>;
+  mutation(ref: unknown, args?: unknown, o?: unknown): Promise<unknown>;
+  action(ref: unknown, args?: unknown, o?: unknown): Promise<unknown>;
+};
 const GLOBAL = { shard: "global:main" };
 
 const replicas = [
@@ -80,7 +87,8 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number } 
   const bob = makeUser("bob");
   const cy = makeUser("cy");
   const org = makeOrg("acme", ana);
-  const as = (user: string) => t.withIdentity({ subject: user });
+  /** The harness as `user`, loosely typed (the app's functions are reached by name here). */
+  const as = (user: string) => t.withIdentity({ subject: user }) as unknown as LooseHarness;
   for (const u of [ana, bob, cy]) for (const l of u.chain) await as(u.id).mutation(anyApi.chain.appendUser as never, { link: l } as never, GLOBAL as never);
   await t.syncReplicas();
   for (const u of [ana, bob, cy]) append(org.chain, "org", "acme", memberKey(u), [signer(ana.master)]);
