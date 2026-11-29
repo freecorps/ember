@@ -565,11 +565,19 @@ describe("plugins: lifecycle", () => {
     await client.mutation(api.messages.post, { channel: "c", body: "x" });
     expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["x!"]);
     client.close();
+    // Through an asynchronous wrapper too (a placeholder behind a placeholder).
+    const deep = makeClient(s, { plugins: [composePlugins(a, composePlugins(a, b), c)] });
+    await deep.mutation(api.messages.post, { channel: "c", body: "z" });
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["x!", "z!"]);
+    deep.close();
     // A real confirm behind the nested placeholder is still never lost.
     const d: ClientPlugin = { name: "d", mutationArgs: (args) => Promise.resolve({ wireArgs: args, confirm: () => undefined }) };
     const refused = makeClient(s, { plugins: [composePlugins(composePlugins(a, d), c)] });
     await expect(refused.mutation(api.messages.post, { channel: "c", body: "y" })).rejects.toBeDefined();
     refused.close();
+    const refusedDeep = makeClient(s, { plugins: [composePlugins(a, composePlugins(a, d), c)] });
+    await expect(refusedDeep.mutation(api.messages.post, { channel: "c", body: "w" })).rejects.toBeDefined();
+    refusedDeep.close();
   });
 
   it("discardPending releases a sealing mutation's place: the next ones are not blocked by a hook that never settles (CodeRabbit)", async () => {

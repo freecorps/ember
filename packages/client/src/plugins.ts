@@ -88,6 +88,8 @@ const pipe = (v: unknown, fs: Step[]): unknown => fs.reduce<unknown>((x, f) => (
  */
 /** A `confirm` standing for one known later (composed, nested too): whether there is one. */
 const asked = new WeakMap<object, () => boolean>();
+/** Whether `k` is (or, a placeholder, stands for) a real `confirm`. */
+const real = (k: unknown): boolean => k !== undefined && (asked.get(k as object)?.() ?? true);
 
 export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
   if (ps.length === 1) return ps[0]!;
@@ -104,7 +106,7 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
           // Called on `p` (its `this`), like every other hook.
           const f = (x: Record<string, unknown>) => {
             // (Its wire args known: an earlier plugin's answer is too.)
-            if (m.confirm && (asked.get(m.confirm)?.() ?? true)) throw new Error(`composePlugins: ${p.name} transforms args after a plugin that confirms them`);
+            if (real(m.confirm)) throw new Error(`composePlugins: ${p.name} transforms args after a plugin that confirms them`);
             return p.mutationArgs!(x, c);
           };
           const o = m.optimisticArgs;
@@ -119,7 +121,7 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
           // Its answer is known once its wire args are (when `confirm` is called): `confirm` stays synchronous.
           let got: ClientPluginMutation | undefined;
           const confirm = (x: Record<string, unknown>) => got?.confirm?.(x);
-          asked.set(confirm, () => got?.confirm !== undefined);
+          asked.set(confirm, () => real(got?.confirm));
           return { wireArgs: r.then((x) => ((got = x), x.wireArgs)), optimisticArgs: o, confirm };
         }),
       ) as ClientPluginMutation | Promise<ClientPluginMutation>,
