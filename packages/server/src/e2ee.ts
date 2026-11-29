@@ -71,6 +71,16 @@ const flatten = (s: Shape): Shape[] => (s.kind === "union" ? s.members.flatMap(f
 const isStringField = (f: FieldShape): boolean =>
   flatten(f.shape).every((m) => m.kind === "string" || m.kind === "id" || m.kind === "file" || m.kind === "null" || (m.kind === "literal" && typeof m.value === "string")) &&
   flatten(f.shape).some((m) => m.kind !== "null");
+/**
+ * A field that can name a key scope (`{ kind, field }`): every value a string, a number or an int64 (`_e2ee.scope` is
+ * `<kind>:<String(value)>`), never null nor a boolean.
+ */
+const isScopeKeyField = (f: FieldShape): boolean =>
+  flatten(f.shape).every(
+    (m) => m.kind === "string" || m.kind === "id" || m.kind === "number" || m.kind === "int64" || (m.kind === "literal" && (typeof m.value === "string" || typeof m.value === "number" || typeof m.value === "object")),
+  );
+/** The scope key of a document's `{ kind, field }` field, or undefined when it holds no string, number nor bigint. */
+const scopeKeyOf = (x: unknown): string | undefined => (typeof x === "string" || typeof x === "number" || typeof x === "bigint" ? String(x) : undefined);
 
 function names(table: string, what: string, xs: unknown, document: ObjectShape): string[] {
   if (!Array.isArray(xs) || xs.some((x) => typeof x !== "string")) throw new Error(`Table ${table}: .e2ee({ ${what} }) is a list of field names`);
@@ -122,6 +132,7 @@ export function resolveE2ee(table: string, config: unknown, document: ObjectShap
     const f = Object.hasOwn(document.fields, field) ? document.fields[field] : undefined;
     if (!f || f.optional) throw new Error(`Table ${table}: .e2ee({ scope: { field } }) must be a required top-level field, not ${field}`);
     if (encrypted.has(field)) throw new Error(`Table ${table}: scope field ${field} cannot be encrypted (it names the document's key)`);
+    if (!isScopeKeyField(f)) throw new Error(`Table ${table}: scope field ${field} must hold a string, a number or an int64 (never null nor a boolean)`);
     scope = { kind, field };
   } else throw new Error(`Table ${table}: .e2ee({ scope }) is "org", "user" or { kind, field }`);
 
@@ -138,9 +149,14 @@ export function resolveE2ee(table: string, config: unknown, document: ObjectShap
   if (c.blindIndexes !== undefined) {
     if (!isPlainObject(c.blindIndexes)) throw new Error(`Table ${table}: .e2ee({ blindIndexes }) is { name: { field, normalize? } }`);
     blindIndexes = {};
+    // SQLite column names are case-insensitive: `Email` and `email` would be the same `_bi_` column.
+    const columns = new Map<string, string>();
     for (const name of Object.keys(c.blindIndexes).sort()) {
       const b = (c.blindIndexes as Record<string, unknown>)[name];
       if (!NAME.test(name)) throw new Error(`Table ${table}: invalid blind index name ${name} (column ${blindIndexField(name)})`);
+      const other = columns.get(name.toLowerCase());
+      if (other !== undefined) throw new Error(`Table ${table}: blind indexes ${other} and ${name} differ only by case (SQLite column names do not)`);
+      columns.set(name.toLowerCase(), name);
       if (!isPlainObject(b)) throw new Error(`Table ${table}: blind index ${name} is { field, normalize? }`);
       const { field, normalize = "exact", ...rest } = b as Record<string, unknown>;
       if (Object.keys(rest).length) throw new Error(`Table ${table}: blind index ${name} has no option ${JSON.stringify(Object.keys(rest)[0])}`);
@@ -308,10 +324,10 @@ export function checkE2eeDoc(plan: E2eeWritePlan, fields: Record<string, unknown
   const scope = plan.manifest.scope;
   const kind = typeof scope === "string" ? scope : scope.kind;
   if (typeof scope === "object") {
-    const key = own[scope.field];
-    if ((typeof key === "string" || typeof key === "number" || typeof key === "bigint") && e.scope !== `${kind}:${String(key)}`) {
-      return { message: `e2ee: _e2ee.scope must be ${kind}:<${scope.field}> (${kind}:${String(key)})`, path: `${E2EE_FIELD}.scope` };
-    }
+    // Checked whatever `schemaValidation` says: an encrypted document always names its scope key in clear.
+    const key = scopeKeyOf(own[scope.field]);
+    if (key === undefined) return { message: `e2ee: scope field ${scope.field} of ${plan.table} must hold a string, a number or a bigint`, path: scope.field };
+    if (e.scope !== `${kind}:${key}`) return { message: `e2ee: _e2ee.scope must be ${kind}:<${scope.field}> (${kind}:${key})`, path: `${E2EE_FIELD}.scope` };
   }
   if (!e.scope.startsWith(`${kind}:`) || e.scope.length === kind.length + 1) {
     return { message: `e2ee: _e2ee.scope of ${plan.table} must be ${kind}:<key>`, path: `${E2EE_FIELD}.scope` };
@@ -331,6 +347,19 @@ export const storedFieldAt = (document: ObjectShape, e: E2eeManifest | undefined
   shapeAtPath(e ? storedDocument(document, e) : document, path);
 
 // ------------------------------------------------------------------------------------------------ function args
+
+/**
+ * The definition check of a `mutation({ e2ee: { table } })` against its table's `.e2ee()` (`fields`), which the
+ * builder cannot see: run by the engine before the first call and by codegen. Refused: no argument named like an
+ * encrypted field (nothing to seal: a plain mutation), and a middleware argument named like one (a sealed call does
+ * not carry it, so the middleware would read `undefined`). Returns the reason, or undefined.
+ */
+export function e2eeFunctionProblem(args: ObjectShape, e: Pick<E2eeManifest, "fields">, middlewareArgs: readonly string[] = []): string | undefined {
+  const fromMiddleware = middlewareArgs.find((a) => e.fields.includes(a));
+  if (fromMiddleware !== undefined) return `a middleware argument (${fromMiddleware}) is named like an encrypted field: sealed calls do not carry it`;
+  if (!e.fields.some((f) => Object.hasOwn(args.fields, f))) return `no argument is named like an encrypted field (${e.fields.join(", ")}): nothing to seal`;
+  return undefined;
+}
 
 /** `mutation({ e2ee: { table } })`: the table's mode, the arguments it seals and the shape of the sealed arguments. */
 export type E2eeArgsPlan = { table: string; mode: "optional" | "required"; sealedFields: readonly string[]; plain: ObjectShape; sealed: ObjectShape };

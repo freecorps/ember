@@ -492,8 +492,12 @@ type AuthorizedDef<
   authorize: (ctx: Ctx & FailCtx<readonly [...XE, ...E]>, args: Expand<ArgsType<A> & XA>) => void;
   handler: (ctx: Omit<Ctx, "auth"> & FailCtx<readonly [...XE, ...E]>, args: Expand<ArgsType<A> & XA>) => R;
 };
-/** `mutation({ e2ee })` (see `RegisteredFunction.e2ee`). */
-export type E2eeFunctionSpec = { readonly table: string; readonly id?: string };
+/**
+ * `mutation({ e2ee })` (see `RegisteredFunction.e2ee`). `middlewareArgs`: the arguments its middlewares declare (set by
+ * the builder), which may not be named like an encrypted field (a sealed call does not carry them: the engine and
+ * codegen refuse the function).
+ */
+export type E2eeFunctionSpec = { readonly table: string; readonly id?: string; readonly middlewareArgs?: readonly string[] };
 type E2eeInfoOfTable<TI> = TI extends { ext: { e2ee: infer I extends { mode: unknown; fields: string; blind: string } } } ? I : never;
 /** The tables of a data model declared with `.e2ee()`. */
 export type E2eeTableNamesIn<DM extends GenericDataModel> = { [T in keyof DM & string]: [E2eeInfoOfTable<DM[T]>] extends [never] ? never : T }[keyof DM & string];
@@ -511,7 +515,7 @@ export type E2eeArgs<A, TI> = [E2eeInfoOfTable<TI>] extends [never]
         | Expand<Omit<A, E2eeInfoOfTable<TI>["fields"]> & { [K in E2eeInfoOfTable<TI>["fields"] & keyof A]?: undefined } & { _e2ee: E2eeEnvelope } & BlindFields<E2eeInfoOfTable<TI>["blind"]>>;
 /** A mutation definition with `e2ee: { table }`: its handler gets `E2eeArgs`. */
 type E2eeDef<Ctx, A extends ArgsValidator, R, E extends readonly AnyErrorFactory[], XA, XE extends readonly AnyErrorFactory[], C, T extends string, TI> = Omit<Def<Ctx, A, R, E, XA, XE, C>, "handler"> & {
-  e2ee: { table: T; id?: keyof ArgsType<A> & string };
+  e2ee: { table: T; id?: keyof (ArgsType<A> & XA) & string };
   handler: (ctx: Ctx & FailCtx<readonly [...XE, ...E]>, args: E2eeArgs<Expand<ArgsType<A> & XA>, TI>) => R;
 };
 
@@ -677,18 +681,18 @@ function argsShape(a: ArgsValidator | undefined): ObjectShape {
 type AnyDef = { args?: ArgsValidator; returns?: GenericValidator; errors?: readonly AnyErrorFactory[]; shard?: ShardDef<any>; handler: (ctx: any, args: any) => unknown; authorize?: AnyDefHandler; limits?: unknown; retainMs?: unknown; cache?: unknown; e2ee?: unknown } & SensitiveDef & DispatchDef;
 
 /** `e2ee:` of a mutation definition, checked (the table itself is checked by the engine against the schema). */
-function e2eeSpecOf(x: unknown, args: ObjectShape, where: string): E2eeFunctionSpec {
+function e2eeSpecOf(x: unknown, args: ObjectShape, where: string, middlewareArgs: ReadonlySet<string>): E2eeFunctionSpec {
   const { table, id, ...rest } = (typeof x === "object" && x !== null ? x : {}) as Record<string, unknown>;
   if (typeof x !== "object" || x === null || Object.keys(rest).length || typeof table !== "string" || !table) {
     throw new Error(`${where}: e2ee must be { table, id? } (table: a table declared with .e2ee())`);
   }
   if (id !== undefined) {
     const f = typeof id === "string" && Object.hasOwn(args.fields, id) ? args.fields[id] : undefined;
-    if (!f || f.optional || !(f.shape.kind === "id" ? f.shape.table === table : f.shape.kind === "string")) {
+    if (!f || f.optional || f.shape.kind !== "id" || f.shape.table !== table) {
       throw new Error(`${where}: e2ee.id must name a required argument holding an id of ${table} (v.id(${JSON.stringify(table)}))`);
     }
   }
-  return Object.freeze({ table, ...(id !== undefined ? { id: id as string } : {}) });
+  return Object.freeze({ table, ...(id !== undefined ? { id: id as string } : {}), ...(middlewareArgs.size ? { middlewareArgs: Object.freeze([...middlewareArgs]) } : {}) });
 }
 type AnyDefHandler = AnyDef["handler"];
 
@@ -829,7 +833,7 @@ function builder(type: FunctionType, visibility: Visibility, chain: readonly Any
     }
     if (d.e2ee !== undefined) {
       if (type !== "mutation") throw new Error(`${type}(): \`e2ee\` applies to mutations only`);
-      fn.e2ee = e2eeSpecOf(d.e2ee, fn.args as ObjectShape, `${type}()`);
+      fn.e2ee = e2eeSpecOf(d.e2ee, fn.args as ObjectShape, `${type}()`, byMiddleware);
     }
     if (d.limits !== undefined) {
       if (type === "action") throw new Error("action(): `limits` applies to queries and mutations (an action's ctx.runQuery/runMutation run under theirs)");
