@@ -67,23 +67,29 @@ import { init, captureException } from "@freecorps/ember-sentry/client";
 init({ dsn: "https://k7f3a9c2e1d04b58@app.example.com/sentry/web", release: "web@1.2.3" }); // also hooks error / unhandledrejection
 ```
 
-## E2EE material never reaches an event
+## E2EE material in events: best-effort scrubbing
 
 Every event is scrubbed before it is queued, whatever the SDK or the app attached (extra, contexts, breadcrumbs,
-request):
-- an `E2eeEnvelope` object (any `__e2ee` key) and any `_e2ee` value (keys of any case) become `"[e2ee]"`; an envelope's
-  JSON inside a string is replaced by `[e2ee]` and the text around it stays (a cut-short one: the whole string);
-- blind indexes become `"[Filtered]"`: a `_bi_*` key's value, and `_bi_x=…`, `"_bi_x":"…"` or `_bi_x: …` inside text;
-- a link key in a URL fragment becomes `k=[Filtered]`, plain or percent-encoded, first or not (`#k=`, `#x=1&k=`,
-  `%23k%3D`, `%23x%3D1%26k%3D`), in values and in property names;
-- an envelope serialized more than once (escaped marker `\"__e2ee\":`) is redacted with the object that holds it;
+request). The scrubber is **best effort over the notations it recognises**:
+- an `E2eeEnvelope` object (any `__e2ee` key) and any `_e2ee` value (keys of any case) become `"[e2ee]"`; an envelope
+  written inside a string (JSON, escaped JSON, `util.inspect` or Python style with bare or single-quoted keys) is
+  replaced by `[e2ee]` and the text around it stays (a cut-short one: the whole string);
+- blind indexes become `"[Filtered]"`: a `_bi_*` key's value, and `_bi_x=…`, `"_bi_x":"…"`, `'_bi_x': '…'`,
+  `_bi_x: …` or `_bi_x => …` inside text, a name of any length;
+- a link key in a URL fragment becomes `k=[Filtered]`, first or not (`#k=`, `#x=1&k=`, `#x=1;k=`, `# k=`), in values
+  and in property names;
+- all of these also percent-encoded once or more (`%23k%3D`, `%2523k%253D`, `%5Fbi_`, URL-encoded JSON), as HTML
+  entities (`&#35;`, `&amp;`, `&num;`…) or as `\u00XX` escapes: such a string comes back decoded (ASCII escapes only,
+  at most 3 rounds) with the secret filtered;
 - a subtree deeper than 64 levels becomes `"[Truncated]"` (never passed through unscrubbed).
 
-Every check runs in linear time (substring pre-check, bounded patterns): a hostile 1 MiB event cannot burn the CPU.
+Every check runs in linear time (substring pre-check, patterns without backtracking): a hostile 1 MiB event cannot
+burn the CPU.
 
 The scrubbed event is its JSON shape (class instances as plain objects, as an SDK serializes them). `scrubE2ee` is also
-exported (root and `/client`) to use in an SDK's `beforeSend`. It recognizes these forms, not every encoding an app
-could invent (base64 of a URL, a key split across fields): do not log secrets.
+exported (root and `/client`) to use in an SDK's `beforeSend`. It does not recognise every notation an app could invent
+(base64 of a URL, a key split across fields, a blind index value written away from its name such as
+`_bi_x = ? -- [value]`): do not log secrets.
 
 ## Source maps
 

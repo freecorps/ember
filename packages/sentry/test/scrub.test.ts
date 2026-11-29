@@ -134,4 +134,57 @@ describe("E2EE scrubbing at ingest", () => {
     const out = JSON.stringify(e);
     for (const x of ["EQHASH1", "EQHASH2", "CIPHERTEXTZ", "CIPHERTEXTW"]) expect(out.includes(x), x).toBe(false);
   });
+
+  // Second fix round (re-check of PR 8, sentry nits): notations the scrubber missed, from the reviewer's fuzz probe.
+  const SECRET = "SECRETKEYabc123";
+  const missed: Record<string, string> = {
+    doublePercent: `https://a/?r=https%253A%252F%252Fb%252F%2523k%253D${SECRET}`,
+    htmlEntityHash: `<a href="https://a/&#35;k=${SECRET}">`,
+    htmlEntityAmp: `https://a/#x=1&amp;k=${SECRET}`,
+    unicodeEscape: `{"u":"https://a/\\u0023k=${SECRET}"}`,
+    semicolon: `https://a/#x=1;k=${SECRET}`,
+    spaceAfterHash: `link # k=${SECRET}`,
+    biSingleQuotes: `{'_bi_email': '${SECRET}'}`,
+    biLongName: `_bi_${"a".repeat(65)}=${SECRET}`,
+    biPercent: `?%5Fbi_email=${SECRET}`,
+    biUrlEncodedJson: `?q=%7B%22_bi_email%22%3A%22${SECRET}%22%7D`,
+    biUnicodeEscape: `{"\\u005fbi_email":"${SECRET}"}`,
+    biArrow: `_bi_email => ${SECRET}`,
+    envelopeInspect: `{ __e2ee: 1, ct: '${SECRET}' }`,
+    envelopePython: `{'__e2ee': 1, 'ct': '${SECRET}'}`,
+  };
+  for (const [name, text] of Object.entries(missed)) {
+    it(`filters ${name} in values and property names`, () => {
+      const out = JSON.stringify(scrubE2ee({ message: text, extra: { [text]: 1 } }));
+      expect(out).not.toContain(SECRET);
+    });
+  }
+
+  it("a string that only leaks once decoded comes back decoded and filtered; a clean one is left as it is", () => {
+    expect(scrubE2ee({ m: `go https%3A%2F%2Fb%2F%2523k%253D${SECRET} now` }).m).toBe("go https://b/#k=[Filtered] now");
+    expect(scrubE2ee({ m: "caf%C3%A9 &amp; 100%25 #k" }).m).toBe("caf%C3%A9 &amp; 100%25 #k");
+    // Non-ASCII escapes stay encoded (no mojibake in the decoded text).
+    expect(scrubE2ee({ m: `caf%C3%A9 %23k%3D${SECRET}` }).m).toBe("caf%C3%A9 %23k=[Filtered]");
+  });
+
+  it("stays linear on hostile input for the decoded notations", () => {
+    const MiB = 1024 * 1024;
+    const hostile = [
+      "%2523k%253D".repeat(MiB / 11),
+      "&#35;k=".repeat(MiB / 7),
+      "&amp;".repeat(MiB / 5) + "#k=",
+      "\\u0023k=".repeat(MiB / 9),
+      `_bi_${"a".repeat(MiB)}`,
+      "a_bi_".repeat(MiB / 5),
+      "_bi_x_bi_x".repeat(MiB / 10),
+      "{ __e2ee: '".repeat(MiB / 11),
+      "{'".repeat(MiB / 2) + "__e2ee:",
+      "%5Fbi_".repeat(MiB / 6),
+    ];
+    for (const h of hostile) {
+      const t = performance.now();
+      scrubE2ee({ message: h, extra: { [h.slice(0, 1000)]: h } });
+      expect(performance.now() - t, h.slice(0, 12)).toBeLessThan(5000);
+    }
+  });
 });

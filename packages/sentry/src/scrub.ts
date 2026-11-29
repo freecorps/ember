@@ -1,16 +1,23 @@
-// E2EE and error tracking (docs/design/e2ee.md §2.2.2 and §9.2 `sentry`, PR 8): nothing an E2EE app keeps secret may
-// reach an event, whatever an SDK or an app attaches to it (extra, contexts, breadcrumbs, request data, tags):
+// E2EE and error tracking (docs/design/e2ee.md §2.2.2 and §9.2 `sentry`, PR 8): a BEST-EFFORT scrubber of what an
+// E2EE app keeps secret, over the notations listed here, whatever an SDK or an app attaches to an event (extra,
+// contexts, breadcrumbs, request data, tags). Text it does not recognise (a key the app reformats, splits or encodes
+// otherwise, a blind index value written away from its name like `_bi_x = ? -- [v]`) passes: never put secrets in
+// events on purpose. It recognises:
 // - an `E2eeEnvelope` (an object with a `__e2ee` key, whatever its value) and any `_e2ee` value (keys compared without
-//   case): "[e2ee]"; an envelope's JSON inside a string: that JSON object replaced by "[e2ee]" (the text around it
-//   stays), or the whole string when the object cannot be delimited (cut short: fail closed);
-// - a blind index: a `_bi_*` key's value, and `_bi_x=…` / `"_bi_x":"…"` / `_bi_x: …` inside a string: "[Filtered]"
-//   (it leaks equality);
-// - a link key in a URL fragment, plain or percent-encoded, first or not (`#k=…`, `#x=1&k=…`, `%23k%3D…`,
-//   `%23x%3D1%26k%3D…`), in values AND property names: "k=[Filtered]" (invariant §2.2.4: link keys never reach the
-//   server).
+//   case): "[e2ee]"; an envelope written inside a string (JSON, escaped JSON, or `util.inspect`/Python-style with
+//   unquoted or single-quoted keys): that object replaced by "[e2ee]" (the text around it stays), or the whole string
+//   when the object cannot be delimited (cut short: fail closed);
+// - a blind index: a `_bi_*` key's value, and `_bi_x=…` / `"_bi_x":"…"` / `'_bi_x': '…'` / `_bi_x: …` / `_bi_x => …`
+//   inside a string, a name of any length: "[Filtered]" (it leaks equality);
+// - a link key in a URL fragment, first or not (`#k=…`, `#x=1&k=…`, `#x=1;k=…`, `# k=…`), in values AND property
+//   names: "k=[Filtered]" (invariant §2.2.4: link keys never reach the server);
+// - all of these also percent-encoded (once or more: `%23k%3D…`, `%2523k%253D…`, `%5Fbi_…`, URL-encoded JSON), as
+//   HTML entities (`&#35;`, `&amp;`, `&num;`…) or as `\u00XX` escapes: such a string comes back DECODED (ASCII
+//   escapes only, at most 3 rounds) with the secret filtered, the original only when its decoded form holds nothing.
 // The E2EE package's own errors already carry no secret (fixed messages, closed labels); this covers what the APP
-// puts in events. Pure: no Cloudflare or Node APIs; the pre-check is one regex over the serialized event. The result is
-// the event's JSON shape (what an SDK sends): class instances become plain objects, as JSON.stringify makes them.
+// puts in events. Pure: no Cloudflare or Node APIs; the pre-check is substring tests over the serialized event, and
+// every pattern runs in linear time. The result is the event's JSON shape (what an SDK sends): class instances become
+// plain objects, as JSON.stringify makes them.
 
 export const E2EE_REDACTED = "[e2ee]";
 export const FILTERED = "[Filtered]";
@@ -20,16 +27,23 @@ const MAX_DEPTH = 64;
 
 // Every pattern here runs in linear time on attacker-sized input (an event is up to 1 MiB): no unbounded repetition
 // that can backtrack over another one.
-/** A URL fragment (from `#` or `%23` to a quote, a space or the next fragment). */
-const FRAGMENT = /(?:#|%23)[^\s"'<>#]*/gi;
-/** A `k` parameter of a fragment: first (right after `#`/`%23`) or after `&`/`%26`; its value up to the next one. */
-const FRAGMENT_KEY = /(^(?:#|%23)|&|%26)k(?:=|%3D)(?:[^&%\s"'<>#]|%(?!26)[0-9A-Fa-f]{2}|%(?![0-9A-Fa-f]{2}))*/gi;
-/** A blind index written into text: JSON (`"_bi_x":"v"`, escaped or not), logfmt (`_bi_x=v`), YAML-ish (`_bi_x: v`). */
+/** A URL fragment (from `#` or `%23`, a few spaces or tabs allowed after it, to a quote, a space or the next fragment). */
+const FRAGMENT = /(?:#|%23)[ \t]{0,8}[^\s"'<>#]*/gi;
+/** A `k` parameter of a fragment: first (right after `#`/`%23`) or after `&`/`%26`/`;`; its value up to the next one. */
+const FRAGMENT_KEY = /(^(?:#|%23)[ \t]{0,8}|&|%26|;)k(?:=|%3D)(?:[^&%;\s"'<>#]|%(?!26)[0-9A-Fa-f]{2}|%(?![0-9A-Fa-f]{2}))*/gi;
+/**
+ * A blind index written into text: JSON (`"_bi_x":"v"`, escaped or not), single-quoted (`'_bi_x': 'v'`), logfmt
+ * (`_bi_x=v`), YAML-ish (`_bi_x: v`), Ruby/PHP-ish (`_bi_x => v`).
+ */
 // `(?=(x*))\N`: an atomic group in JS (taken whole, never backtracked into), so any amount of whitespace or of escaping
-// is accepted and each `_bi_` costs one forward scan.
-const BLIND_INDEX = /(_bi_(?=(\w{1,64}))\2(?=(\\*))\3"?(?=(\s*))\4[:=](?=(\s*))\5(?=(\\*))\6"?)[^\s"\\,;&}\]]+/gi;
-/** An envelope's marker as a JSON key, plain or escaped (`\"__e2ee\":`, `\\\"__e2ee\\\":`), with whitespace before the colon. */
-const ENVELOPE_JSON = /"__e2ee(?=(\\*))\1"(?=(\s*))\2:/i;
+// is accepted. The name is any run of word characters, and a match starts only where no word character precedes
+// `_bi_` (`(?<!\w)`): one start per run, so each run is scanned once (`_bi_` repeated a million times stays linear).
+const BLIND_INDEX = /((?<!\w)_bi_(?=(\w+))\2(?=(\\*))\3["']?(?=(\s*))\4(?:=>|[:=])(?=(\s*))\5(?=(\\*))\6["']?)[^\s"'\\,;&}\]]+/gi;
+/**
+ * An envelope's marker as a key: JSON, plain or escaped (`\"__e2ee\":`, `\\\"__e2ee\\\":`), single-quoted or bare
+ * (`util.inspect`, Python), with whitespace before the colon.
+ */
+const ENVELOPE_JSON = /(?<![\w$])__e2ee(?=(\\*))\1["']?(?=(\s*))\2:/i;
 
 /**
  * Whether an event (as its JSON) may hold something to scrub: substring checks only (linear; case-insensitive; a false
@@ -37,19 +51,48 @@ const ENVELOPE_JSON = /"__e2ee(?=(\\*))\1"(?=(\s*))\2:/i;
  */
 export function mayHoldE2ee(json: string): boolean {
   const j = json.toLowerCase();
-  return j.includes("_e2ee") || j.includes("_bi_") || ((j.includes("#") || j.includes("%23")) && (j.includes("k=") || j.includes("k%3d")));
+  if (j.includes("e2ee") || j.includes("bi_")) return true;
+  // A fragment's `k=` in any of the notations `normalize` decodes (`%23`/`%2523`, `&#35;`, `&num;`, `\u0023`…).
+  const hash = ["#", "%23", "%2523", "&#35;", "&num;", "u0023", "x23"].some((m) => j.includes(m));
+  return hash && ["k=", "k%3d", "k%253d", "k&#61;", "k&#x3d;", "k&equals;", "u003d", "x3d"].some((m) => j.includes(m));
 }
 
-/** The end (exclusive) of the JSON object that starts at `s[from] === "{"`, or -1 when it does not close. */
+const HTML_ENTITIES: Record<string, string> = { amp: "&", num: "#", lowbar: "_", quot: '"', apos: "'", colon: ":", equals: "=", semi: ";", lt: "<", gt: ">", lbrace: "{", rbrace: "}" };
+/** One round of decoding of ASCII escapes only: `%XX`, HTML entities (named, `&#N;`, `&#xN;`), `\u00XX` and `\xXX`. */
+function decodeRound(s: string): string {
+  const ascii = (code: number, m: string) => (code > 0 && code < 0x80 ? String.fromCharCode(code) : m);
+  return s
+    .replace(/%([0-7][0-9a-f])/gi, (m, h: string) => ascii(parseInt(h, 16), m))
+    .replace(/&(?:#(\d{1,3})|#x([0-9a-f]{1,2})|([a-z]{2,6}));/gi, (m, d: string | undefined, h: string | undefined, name: string | undefined) =>
+      d !== undefined ? ascii(Number(d), m) : h !== undefined ? ascii(parseInt(h, 16), m) : (HTML_ENTITIES[name!.toLowerCase()] ?? m),
+    )
+    .replace(/\\(?:u00([0-7][0-9a-f])|x([0-7][0-9a-f]))/gi, (m, u: string | undefined, x: string | undefined) => ascii(parseInt((u ?? x)!, 16), m));
+}
+/** `s` decoded until stable, at most 3 rounds (`%2523` is 2): what `scrubString` also looks at. */
+function normalize(s: string): string {
+  let n = s;
+  for (let i = 0; i < 3; i++) {
+    const next = decodeRound(n);
+    if (next === n) break;
+    n = next;
+  }
+  return n;
+}
+
+/**
+ * The end (exclusive) of the object that starts at `s[from] === "{"`, or -1 when it does not close. Strings in double
+ * or single quotes (JSON, `util.inspect`, Python): an apostrophe in prose can only make the object look longer or
+ * unclosed, so more is redacted (fail closed).
+ */
 function objectEnd(s: string, from: number): number {
   let depth = 0;
-  let inString = false;
+  let quote = "";
   for (let i = from; i < s.length; i++) {
     const ch = s[i];
-    if (inString) {
+    if (quote) {
       if (ch === "\\") i++;
-      else if (ch === '"') inString = false;
-    } else if (ch === '"') inString = true;
+      else if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") quote = ch;
     else if (ch === "{") depth++;
     else if (ch === "}" && --depth === 0) return i + 1;
   }
@@ -73,6 +116,16 @@ function redactEnvelopes(s: string): string | null {
 }
 
 function scrubString(x: string): string {
+  const s = scrubPlain(x);
+  if (!mayHoldE2ee(s)) return s;
+  // The same text with its ASCII escapes decoded: what only shows there comes back decoded and filtered.
+  const n = normalize(s);
+  if (n === s) return s;
+  const r = scrubPlain(n);
+  return r === n ? s : r;
+}
+
+function scrubPlain(x: string): string {
   let s = x;
   if (ENVELOPE_JSON.test(s)) {
     const r = redactEnvelopes(s);
