@@ -8,8 +8,8 @@ users and orgs with pinning and anti-downgrade, the key tree `User → Org → S
 stores all of it without ever seeing a key in clear. Pure JS (`@noble/*`) + WebCrypto: the same code runs in
 Cloudflare Workers, browsers, Node and React Native / Expo Go. The server side of the schema integration (`.e2ee()`)
 is in `@freecorps/ember-server`. Key custody, device pairing and backups (PR 4) are in `/custody`, `/pairing`,
-`/backup` and `/rn`; the client plugin (PR 5) comes next (design:
-[`docs/design/e2ee.md`](../../docs/design/e2ee.md)).
+`/backup` and `/rn`; the `EmberClient` plugin, multi-tab unlock and React (PR 5) in `/client`, `/multitab` and `/react`
+(design: [`docs/design/e2ee.md`](../../docs/design/e2ee.md)).
 
 ```sh
 npm install @freecorps/ember-e2ee
@@ -30,6 +30,9 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/pairing` | Device pairing by QR + SAS over an ephemeral channel (`startPairing`, `joinPairing`, `pairingChannel()`). | ~49 KiB gzip |
 | `@freecorps/ember-e2ee/backup` | `.ember-backup`: streaming encrypted export with a signed manifest, verified restore. | ~53 KiB gzip |
 | `@freecorps/ember-e2ee/rn` | React Native / Expo: `secureStoreLocalSlot` (SecureStore), `forceNobleCrypto`, `cryptoSupport`. | ~43 KiB gzip |
+| `@freecorps/ember-e2ee/client` | The `EmberClient` plugin (`e2eeClient`): the app reads and writes plaintext, the wire and storage hold envelopes; `e2eeMeta`, `share`, provenance, `lock()`; the `legacy_import` set's proofs, `waitForKtCoverage`, `monitorOwnLink`. | ~57 KiB gzip |
+| `@freecorps/ember-e2ee/multitab` | `e2eeMultiTab`: one unlock for every tab of an origin, in RAM (`BroadcastChannel`), and `lock()` in all of them. | ~37 KiB gzip |
+| `@freecorps/ember-e2ee/react` | `E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, `useE2eeMeta`; TanStack cache purge for `@freecorps/ember-react-query`. | |
 | `@freecorps/ember-e2ee/kt` | Key Transparency for clients: `verifyUserWithKt` / `verifyOrgWithKt` (map proof under a witnessed STH), `httpWitness`, gossip, the formats. | ~45 KiB gzip |
 | `@freecorps/ember-e2ee/kt/witness` | The reference witness (`createReferenceWitness`, `sqlWitnessStorage` for a Durable Object, `witnessHttpHandler`). | |
 | `@freecorps/ember-e2ee/kt/core` | The log engine over any synchronous store (`MemoryKtLog`, Merkle and SMT blocks). | |
@@ -437,6 +440,51 @@ agree. `kt.submit` fetches the witness's `GET <base>/policy` and compares; a mis
 - `KtResult.timestamp` is the STH's time: there is no heartbeat, so a "verified" head may be old; bound its age where
   freshness matters.
 
+## The client: plaintext in the app, envelopes on the wire (PR 5)
+
+```ts
+import { EmberClient } from "@freecorps/ember-client";
+import { e2eeClient, e2eeMeta } from "@freecorps/ember-e2ee/client";
+import { e2eeMultiTab } from "@freecorps/ember-e2ee/multitab";
+import { e2eeManifest } from "../ember/_generated/e2ee"; // codegen: the .e2ee() tables and mutation({ e2ee })
+
+const e2ee = e2eeClient({ manifest: e2eeManifest });
+const client = new EmberClient({ url, auth, plugins: [e2ee.plugin] });
+
+// After sign-in: the keys (custody → acceptKeyboxes into e2ee.keyring) and the org verified by this client.
+e2ee.unlock({ userId, org: verifiedOrg });
+e2eeMultiTab(e2ee, { identity: () => (session ? { userId, org: verifiedOrg } : null) }); // other tabs: no re-unlock
+
+// Then the usual API, in plaintext:
+await client.mutation(api.mail.send, { mailboxId, folder: "inbox", subject, body }); // sealed into _e2ee (id generated)
+client.subscribe(api.mail.inbox, { mailboxId }, {}, (s) => render(s.value));       // decrypted documents
+e2eeMeta(doc); // { encrypted, mode: "e2ee" | "zero-access" | "plaintext", scope, epoch, provenance, verified }
+
+e2ee.lock(); // keys zeroized, decrypted cache purged, every shown value becomes E2eeLocked, in every tab
+```
+
+- **What the open expects comes from the schema and the session, never from the envelope**: the scope of the table's
+  `.e2ee({ scope })` (`org` → the unlocked org, `user` → the unlocked user, `{ kind, field }` → `<kind>:<doc[field]>`)
+  and `wkms` (default `["scope-aes-gcm"]`). A re-scoped, re-wrapped or moved envelope is refused.
+- **The decryption cache** is keyed by SHA-256 of the whole envelope and every AAD component (`shard`, `table`,
+  `docId`, `scope`, `epoch`, `wkm`, `files`, `wk`, `iv`, `ct`, `kc`, `gid`, `fv`): a changed `ct` or `_e2ee.files` is a
+  miss and goes through GCM. A patch re-opens only the rows that changed.
+- **`lock()`** (also sign-out, `authExpired`, an account switch, any `keyring.clear()`, another tab's lock) advances
+  `unlockGeneration`: a decryption or a seal in flight across it is dropped (`E2eeLocked { reason: "cancelled" }`),
+  never returned nor cached.
+- **Writes**: an "optional" table goes in clear only when the policy the client enforces allows that module
+  (`plaintextAllowed`); `setOrg(v)` refuses a weakening unless `{ confirmed: true }`. Optimistic updates see the
+  plaintext args (and the generated id), in memory only.
+- **Provenance**: `"member"` only after `e2ee.verifyOrg(() => verifyOrgWithKt(...))` STARTED after the document was
+  seen, with a witness-confirmed head, every `legacy_import` of its `(table, scope)` covered and the server's absence
+  proof for it (`legacyProofs`); `"zero-access"` for `hpke-*`, `"grant"` for `openShared`, else `"legacy-import"`.
+  `maxKtAgeMs` bounds the age of `KtResult.timestamp`. `waitForKtCoverage` (a migration runner waits for its
+  `legacy_import`) and `monitorOwnLink` (alert when an own link does not reach the confirmed head) are the freshness
+  helpers.
+- **React**: `<E2eeProvider e2ee={e2ee} queryClient={queryClient} locked={<Unlock />}>`; with
+  `@freecorps/ember-react-query`, each lock removes Ember queries from TanStack's cache (it holds decrypted values:
+  do not persist them).
+
 ## Primitives (`/crypto`)
 
 - `aesGcmSeal` / `aesGcmOpen` (random IV), `aesGcmEncrypt` / `aesGcmDecrypt` (explicit IV, for counters);
@@ -460,7 +508,8 @@ React Native install a polyfill (`react-native-get-random-values` or Expo's); AE
 
 All errors are `defineErrors` application errors (`E2eeInvalidInput`, `E2eeInvalidAad`, `E2eeInvalidEnvelope`,
 `E2eeDecryptFailed`, `E2eeUnsupported`, `E2eeKeyMissing`, `E2eeSignatureInvalid`, `E2eeSigchainInvalid`,
-`E2eeSigchainReset`, `E2eeGrantInvalid`, `E2eeCryptoUnavailable`, `E2eeCryptoFailed`, and for Key Transparency
+`E2eeSigchainReset`, `E2eeGrantInvalid`, `E2eeCryptoUnavailable`, `E2eeCryptoFailed`, the client plugin's `E2eeLocked`
+and `E2eePolicyRefused`, and for Key Transparency
 `KtSplitViewDetected`, `KtSupersededKeyError`, `KtUnauthenticatedHeadError`, `KtWitnessRequired`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
 tokens, and lower-level errors (WebCrypto, noble, a key resolver's) are replaced, never attached as `cause`. The
 error builders are internal (only `e2eeErrors`, `E2EE_ERROR_CODES` and `isE2eeError` are exported). The server

@@ -618,8 +618,10 @@ const baseOf = (s: Sub | undefined): { value: unknown } | null => (s ? (s.confir
 const isThen = (x: unknown): x is PromiseLike<unknown> => typeof (x as { then?: unknown } | null)?.then === "function";
 /** A plugin's failure as the client reports it (a plugin's own error objects are kept as they are). */
 const plugErr = (e: unknown): EmberError => (e instanceof Error ? e : new EmberError("plugin_error", String(e))) as EmberError;
+/** A step of `pipe` (method syntax: its parameter is checked bivariantly, so typed steps fit). */
+type Step = { f(x: unknown): unknown }["f"];
 /** `fs` applied in turn, each to the previous one's value or to what its promise resolves to. */
-const pipe = (v: unknown, fs: Array<(x: any) => unknown>): unknown => fs.reduce<unknown>((x, f) => (isThen(x) ? x.then(f) : f(x)), v);
+const pipe = (v: unknown, fs: Step[]): unknown => fs.reduce<unknown>((x, f) => (isThen(x) ? x.then(f) : f(x)), v);
 
 /** Several plugins as one: args through them in order, results (and restored args) in reverse order. */
 function onePlugin(ps: readonly ClientPlugin[]): ClientPlugin {
