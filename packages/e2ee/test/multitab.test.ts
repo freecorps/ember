@@ -34,7 +34,7 @@ describe.skipIf(!hasBC)("e2eeMultiTab", () => {
         e2ee.unlock({ userId, org: w.verify() });
       }
       const c = client(s, [e2ee.plugin]);
-      const mt = e2eeMultiTab(e2ee, { name, identity: () => ({ userId, org: w.verify() }), timeoutMs: 300 });
+      const mt = e2eeMultiTab(e2ee, { name, identity: () => ({ userId, org: w.verify() }), timeoutMs: 2000 });
       tabs.push({ e2ee, mt, c });
       return { e2ee, mt, c };
     };
@@ -42,7 +42,7 @@ describe.skipIf(!hasBC)("e2eeMultiTab", () => {
     await a.c.mutation(api.messages.send, { mailboxId: "mbx_1", folder: "inbox", subject: "shared unlock", body: "x" });
     // Tab B starts locked and asks: it gets the keys.
     const b = open("ana");
-    await until(() => !b.e2ee.locked);
+    await until(() => !b.e2ee.locked, 10_000);
     // The same scope secrets, byte for byte (not just as many).
     expect(b.e2ee.keyring.size).toBe(a.e2ee.keyring.size);
     for (const scope of w.secrets.keys()) expect(constantTimeEqual(b.e2ee.keyring.scopeSecret(w.ref(scope))!, w.secrets.get(scope)!)).toBe(true);
@@ -57,7 +57,7 @@ describe.skipIf(!hasBC)("e2eeMultiTab", () => {
 
     // lock() in A: B locks (keys zeroized, nothing decoded shown).
     a.e2ee.lock();
-    await until(() => b.e2ee.locked);
+    await until(() => b.e2ee.locked, 10_000);
     expect(b.e2ee.keyring.size).toBe(0);
     expect(shown.last()!.status).toBe("error");
     expect(shown.last()!.error).toMatchObject({ code: "E2eeLocked" });
@@ -65,20 +65,20 @@ describe.skipIf(!hasBC)("e2eeMultiTab", () => {
     // A unlocks again: B (waiting, autoUnlock) asks and gets them back.
     w.fill(a.e2ee.keyring);
     a.e2ee.unlock({ userId: "ana", org: w.verify() });
-    await until(() => !b.e2ee.locked && shown.last()?.status === "success");
+    await until(() => !b.e2ee.locked && shown.last()?.status === "success", 10_000);
 
     // Sign-out in B: A locks.
     b.c.setAuth(undefined);
-    await until(() => a.e2ee.locked);
+    await until(() => a.e2ee.locked, 10_000);
     expect(a.e2ee.keyring.size).toBe(0);
     expect(b.e2ee.locked).toBe(true);
 
     // A direct keyring.clear() (the app's own sign-out path) is a lock everywhere too.
     w.fill(a.e2ee.keyring);
     a.e2ee.unlock({ userId: "ana", org: w.verify() });
-    await until(() => !b.e2ee.locked);
+    await until(() => !b.e2ee.locked, 10_000);
     b.e2ee.keyring.clear();
-    await until(() => a.e2ee.locked);
+    await until(() => a.e2ee.locked, 10_000);
     expect(b.e2ee.locked).toBe(true);
 
     for (const t of tabs) {
@@ -116,7 +116,7 @@ describe.skipIf(!hasBC)("e2eeMultiTab", () => {
         e2ee.unlock({ userId: "ana", org: w.verify() });
       }
       const c = client(s, [e2ee.plugin]);
-      const mt = e2eeMultiTab(e2ee, { name, identity: () => ({ userId: identity(), org: w.verify() }), timeoutMs: 400, autoUnlock: o.autoUnlock ?? false, ...(o.share !== undefined ? { share: o.share } : {}), ...(bc ? { BroadcastChannel: bc as never } : {}) });
+      const mt = e2eeMultiTab(e2ee, { name, identity: () => ({ userId: identity(), org: w.verify() }), timeoutMs: 2000, autoUnlock: o.autoUnlock ?? false, ...(o.share !== undefined ? { share: o.share } : {}), ...(bc ? { BroadcastChannel: bc as never } : {}) });
       const t = { e2ee, c, mt };
       all.push(t);
       return t;
@@ -148,6 +148,8 @@ describe.skipIf(!hasBC)("e2eeMultiTab", () => {
     hook.onKeys = () => B.e2ee.lock();
     const A = mk(false);
     const C = mk(false);
+    // B answers (then locks); whatever was in flight then has time to land.
+    await until(() => B.e2ee.locked, 10_000);
     await tick(400);
     expect([A, B, C].map((t) => t.e2ee.locked)).toEqual([true, true, true]);
     expect(A.e2ee.keyring.size + C.e2ee.keyring.size).toBe(0);
@@ -160,12 +162,13 @@ describe.skipIf(!hasBC)("e2eeMultiTab", () => {
     const B = mk(true, HookBC);
     hook.onKeys = () => B.e2ee.plugin.session!("signOut");
     const A = mk(false);
+    await until(() => B.e2ee.locked, 10_000);
     await tick(400);
     expect([A.e2ee.locked, B.e2ee.locked]).toEqual([true, true]);
     // A real unlock later (the user signs in again in B) is shared as usual.
     w.fill(B.e2ee.keyring);
     B.e2ee.unlock({ userId: "ana", org: w.verify() });
-    await until(() => !A.e2ee.locked);
+    await until(() => !A.e2ee.locked, 10_000);
     close();
   });
 

@@ -196,13 +196,17 @@ export function e2eeMultiTab(e2ee: E2eeClient, o: E2eeMultiTabOptions): E2eeMult
 
   const requestUnlock = async (): Promise<boolean> => {
     if (closed || !e2ee.locked) return !e2ee.locked;
+    // One request at a time: a call while one is in flight waits for it (checked before and after `identity()`).
+    const join = () =>
+      new Promise<boolean>((r) => {
+        const prev = pending!.done;
+        pending!.done = (ok) => (prev(ok), r(ok));
+      });
+    if (pending) return join();
     const seen = locks;
     const me = await identity();
     if (!me || closed || !e2ee.locked || seen !== locks) return false;
-    if (pending) return new Promise((r) => {
-      const prev = pending!.done;
-      pending!.done = (ok) => (prev(ok), r(ok));
-    });
+    if (pending) return join();
     const kp = generateHpkeKeyPair(HPKE_CLASSIC);
     const req = hex(randomBytes(16));
     return new Promise<boolean>((done) => {
