@@ -7,7 +7,8 @@
  * Topology (§5.4):
  * - the org's shard (`org:<orgId>`, where Better Auth's organization rows are replicated): `org_sigchain`,
  *   `org_state` (the server's cache of the chain's signers and policy), `scopes`, `scope_keyboxes`, `e2ee_grants`,
- *   `pending_revocations`, and the skeletons `migration_jobs` (PR 7) and `kt_org_log` (PR 9);
+ *   `pending_revocations`, the skeleton `migration_jobs` (PR 7), and the org's Key Transparency log (`kt_*`, PR 9:
+ *   `kt/log.ts`, opt-in with `config.kt`);
  * - the user directory, by `directoryMode` (install config, read by the `E2ee` helper):
  *   - `"replicated"` (default): `users`, `user_sigchain`, `user_devices` are `.replicated()`: written in
  *     `global:main` (`directory.*`), copied to every shard and read there locally (0 RTT: `email` inbound, inter-org);
@@ -32,9 +33,16 @@
  * accepts it only with `acceptReset`, and refuses it outright when it verifies against the replaced generation
  * (`previous`: no quorum there). (2) The server enforces the latest SIGNED policy, so after a signed `pq-hybrid` →
  * `classic` it accepts a classic link that a client still enforcing its pinned `pq-hybrid` floor withholds
- * (`policyChanged`, `withheldFrom`) until `acceptPolicyChange`. A user link is signed by the current Master Identity Key (`add_device`: and the device; `upgrade_pq`: and the new
- * key; `init` / `recovery_reset`: self-signed), and a user has at most `limits.userLinks` links, every generation
- * counted. An org `recovery_reset` (SF3) needs a strict majority of the replaced generation's admins (`org_state`)
+ * (`policyChanged`, `withheldFrom`) until `acceptPolicyChange`.
+ *
+ * A user link likewise passes the client verifier's OWN user rules (`checkUserGenesis` for a generation's first link,
+ * `checkUserLink` for every later one, both in `sigchain.ts`: the ONE source of the user rules, with or without
+ * `config.kt`; the Key Transparency checkpoints run the same two) over the directory's rows: the summary (current
+ * Master Identity Key, User Key version) and one `user_devices` row per lookup. Its signers (the current Master
+ * Identity Key; `add_device`: and the device; `upgrade_pq`: and the new key; `init` / `recovery_reset`: self-signed),
+ * a generation opened only at seq 1, a device id once per generation, only an active device revoked, versions `+ 1`,
+ * the hybrid suite kept. The server never refuses a link the verifier accepts for these (test/node/review2.test.ts,
+ * test/node/custody-roundtrip.test.ts), and a user has at most `limits.userLinks` links, every generation counted. An org `recovery_reset` (SF3) needs a strict majority of the replaced generation's admins (`org_state`)
  * among its signers, each signature verified (`resetQuorum`, the client's own count); without it, it is refused
  * unless the install opted into `orgResetWithoutQuorum` (the veto window, see the config).
  *
@@ -66,7 +74,9 @@ import { parseGrant, grantTargetKey, type SignedGrant } from "./grants.ts";
 import { isOwnErrorCode } from "./errors.ts";
 import { idFits } from "./codec.ts";
 import { putVaultSlots, removeVaultSlots, vaultSlots, type VaultSlotInput, type VaultSlotOut } from "./vault-server.ts";
-import { checkOrgLink, checkResetShape, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent } from "./sigchain.ts";
+import { checkOrgLink, checkResetShape, checkUserGenesis, checkUserLink, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent, type UserRulesView } from "./sigchain.ts";
+import { directoryLogId, ktCheckpointGrowth, orgLogId } from "./kt/core.ts";
+import { ktAssertionRefused, ktFunctions, ktOnAppend, ktTables, ktValveRefused, vKtConfig, type KtConfig } from "./kt/log.ts";
 
 // ------------------------------------------------------------------------------------------------ schema
 
@@ -86,6 +96,11 @@ const userFields = {
   updatedAt: v.number(),
   /** Links of this user across generations (the install's `limits.userLinks` caps it). */
   linkCount: v.optional(v.number()),
+  /**
+   * An upper bound of the generation's Key Transparency checkpoint size (`ktCheckpointGrowth`, from its first link):
+   * with `config.kt` an append that would take it over `KT_CHECKPOINT_MAX_BYTES` is refused (`checkpoint`).
+   */
+  ktBytes: v.optional(v.number()),
 };
 const deviceFields = {
   userId: v.string(),
@@ -109,7 +124,8 @@ const schema = defineSchema({
     /** One row per link of the org's sigchain. */
     org_sigchain: defineTable({ orgId: v.string(), ...linkFields }).index("by_pos", ["orgId", "chainGen", "seq"]),
     /** The server's view of the current generation: head, root key, admins' keys, policy. One row per org. */
-    org_state: defineTable({ orgId: v.string(), chainGen: v.number(), seq: v.number(), head: v.bytes(), rootSuite: v.string(), rootKey: v.bytes(), admins: v.array(vSigner), policy: vPolicy }).index("by_org", ["orgId"]),
+    /** `ktBytes`: the generation's Key Transparency checkpoint bound, as the user summary's (`ktCheckpointGrowth`). */
+    org_state: defineTable({ orgId: v.string(), chainGen: v.number(), seq: v.number(), head: v.bytes(), rootSuite: v.string(), rootKey: v.bytes(), admins: v.array(vSigner), policy: vPolicy, ktBytes: v.optional(v.number()) }).index("by_org", ["orgId"]),
     /** The server's view of each member of a generation: their key version, or removed (what `checkOrgLink` reads). */
     org_members: defineTable({ orgId: v.string(), chainGen: v.number(), userId: v.string(), keyVersion: v.number(), removed: v.boolean() }).index("by_user", ["orgId", "chainGen", "userId"]),
     /**
@@ -150,8 +166,8 @@ const schema = defineSchema({
     pending_revocations: defineTable({ orgId: v.string(), userId: v.string(), reason: v.string(), at: v.number(), resolvedSeq: v.optional(v.number()) }).index("by_user", ["orgId", "userId"]),
     /** Skeleton for PR 7 (`ember e2ee migrate`). */
     migration_jobs: defineTable({ orgId: v.string(), kind: v.string(), table: v.string(), state: v.string(), createdAt: v.number(), updatedAt: v.number() }).index("by_state", ["orgId", "state"]),
-    /** Skeleton for PR 9 (Key Transparency: the org's map leaves). */
-    kt_org_log: defineTable({ orgId: v.string(), chainGen: v.number(), seq: v.number(), hash: v.bytes(), at: v.number() }).index("by_pos", ["orgId", "chainGen", "seq"]),
+    /** Key Transparency (PR 9, `kt/log.ts`): the log of this shard's chains (the org's, or the directory's). */
+    ...ktTables,
 
     // ---- the user directory, `directoryMode: "replicated"` (written in global:main, read everywhere)
     users: defineTable(userFields).index("by_user", ["userId"]).replicated(),
@@ -197,6 +213,8 @@ const configValidator = v.optional(
     orgResetWithoutQuorum: v.optional(v.object({ delayMs: v.number() })),
     /** Caps (DoS, above all with `directoryMode: "replicated"`, where every link is copied to every shard). */
     limits: v.optional(v.object({ userLinks: v.optional(v.number()), linkBody: v.optional(v.number()) })),
+    /** Key Transparency (PR 9, `kt/log.ts`): absent, off (no row written). */
+    kt: vKtConfig,
   }),
 );
 export type E2eeConfig =
@@ -206,6 +224,7 @@ export type E2eeConfig =
       allowUserRecoveryReset?: boolean;
       orgResetWithoutQuorum?: { delayMs: number };
       limits?: { userLinks?: number; linkBody?: number };
+      kt?: KtConfig;
     }
   | undefined;
 
@@ -373,7 +392,7 @@ const vLinks = v.nullable(v.object({ chainGen: v.number(), links: v.array(vLink)
 
 type ServerSigner = { userId: string; suite: string; publicKey: Bytes };
 type ServerPolicy = { enabled: boolean; suite: string; adminRecovery: boolean; verificationMode: string; modules: PolicyModules };
-type OrgStateRow = { _id: string; orgId: string; chainGen: number; seq: number; head: Bytes; rootSuite: string; rootKey: Bytes; admins: ServerSigner[]; policy: ServerPolicy };
+type OrgStateRow = { _id: string; orgId: string; chainGen: number; seq: number; head: Bytes; rootSuite: string; rootKey: Bytes; admins: ServerSigner[]; policy: ServerPolicy; ktBytes?: number };
 
 const orgStateOf = (db: LooseDb, orgId: string): OrgStateRow | null =>
   db
@@ -427,7 +446,7 @@ function serverRulesView(db: LooseDb, cur: OrgStateRow): OrgRulesView {
 function rulesRefusal(x: unknown): never {
   if (!isOwnErrorCode(x, "E2eeSigchainInvalid")) throw x;
   const reason = (x as { data?: { reason?: string } }).data?.reason ?? "event";
-  throw badRequest(reason === "unauthorized" ? "signature" : reason);
+  throw badRequest(reason === "unauthorized" ? "signature" : reason === "linkage" ? "event" : reason);
 }
 
 /**
@@ -558,6 +577,24 @@ const REPLICATED_DIR: DirTables = { users: "users", chain: "user_sigchain", devi
 const SHARDED_DIR: DirTables = { users: "dir_users", chain: "dir_user_sigchain", devices: "dir_user_devices" };
 
 /**
+ * The server's directory rows as `checkUserLink`'s view: the summary row (current Master Identity Key, User Key
+ * version) and, per lookup, one indexed `user_devices` row (its suite, revoked or not). O(1) rows per link.
+ */
+function serverUserRulesView(db: LooseDb, t: DirTables, userId: string, summary: Row): UserRulesView {
+  return {
+    masterKey: sigKey(summary.masterSuite as string, summary.masterKey as Bytes),
+    userKeyVersion: summary.userKeyVersion as number,
+    device: (deviceId) => {
+      const d = db
+        .query(t.devices)
+        .withIndex("by_user", (q) => q.eq("userId", userId).eq("deviceId", deviceId))
+        .first();
+      return d ? { suite: d.suite as SignatureSuite, revoked: d.revoked === true } : undefined;
+    },
+  };
+}
+
+/**
  * Appends a user link (only the user themself), after checking its signers against the directory's summary row
  * (the current Master Identity Key), then updates the (untrusted) summary rows. A `recovery_reset` needs the install's
  * `allowUserRecoveryReset` AND the app's recent re-authentication (`reauthenticated`, set by `E2ee.appendUserLink`
@@ -571,6 +608,9 @@ function appendUserLink(ctx: AnyCtx, t: DirTables, userId: string, link: SignedL
   const db = dbOf(ctx);
   const e = p.event as UserEvent;
   if (e.type === "recovery_reset" && (configOf(ctx).allowUserRecoveryReset !== true || !reauthenticated)) throw forbidden("recovery-reset");
+  // With `config.kt`, the IdP assertion of an `init` / `recovery_reset` by the witness's own rule (`kt/log.ts`).
+  const ktLog = directoryLogId(t === SHARDED_DIR ? "sharded" : "replicated", userId);
+  if (ktAssertionRefused(ctx, p, ktLog)) throw badRequest("assertion");
   const limits = limitsOf(ctx);
   if (p.body.length > limits.linkBody) throw badRequest("size");
   checkPosition(p, headOf(db, t.chain, "userId", userId));
@@ -581,43 +621,26 @@ function appendUserLink(ctx: AnyCtx, t: DirTables, userId: string, link: SignedL
   // Every generation counts: a reset does not start the count again.
   const linkCount = (summary?.linkCount as number | undefined) ?? (summary ? (summary.seq as number) : 0);
   if (linkCount >= limits.userLinks) throw badRequest("links");
-  // The signers, against the server's view (see the module comment).
-  const master = summary ? sigKey(summary.masterSuite as string, summary.masterKey as Bytes) : null;
-  const signedBy: SignatureKey[] | null =
-    e.type === "init" || e.type === "recovery_reset" ? [e.masterKey] : !master ? null : e.type === "add_device" ? [master, e.signingKey] : e.type === "upgrade_pq" ? [master, e.masterKey] : [master];
-  if (!signedBy || !linkSignedBy(p, signedBy)) throw badRequest("signature");
-  // The verifier's event rules (`verifyUserSigchain`), on the server's rows, with its exact semantics (never stricter):
-  // `init` / `recovery_reset` only open a generation; a hybrid Master Identity Key comes with X-Wing keys (its
-  // devices' too) and only hybrid devices; a key version moves by exactly one; `upgrade_pq` goes classic → hybrid
-  // with an X-Wing User Key. Every link the verifier would refuse for these is refused here, so an append never
-  // leaves the chain unverifiable for them (the signature and position checks above, the device checks below).
-  const opens = e.type === "init" || e.type === "recovery_reset";
-  if (opens !== (p.seq === 1)) throw badRequest("event");
-  if (opens && e.masterKey.suite === "pq-hybrid" && e.userKey.kem !== "x-wing") throw badRequest("suite");
-  if (!opens && summary) {
-    const pq = summary.masterSuite === "pq-hybrid";
-    const version = summary.userKeyVersion as number;
-    if (e.type === "add_device" && pq && (e.signingKey.suite !== "pq-hybrid" || (e.encKey !== undefined && e.encKey.kem !== "x-wing"))) throw badRequest("suite");
-    if (e.type === "rotate_user_key") {
-      if (e.keyVersion !== version + 1) throw badRequest("event");
-      if (pq && e.userKey.kem !== "x-wing") throw badRequest("suite");
-    }
-    if (e.type === "upgrade_pq") {
-      if (pq || e.masterKey.suite !== "pq-hybrid" || e.userKey.kem !== "x-wing") throw badRequest("suite");
-      if (e.keyVersion !== version + 1) throw badRequest("event");
-    }
-  }
-  // The device rules: a device id is added once per generation (a revoked one stays taken), and only an active device
-  // is revoked.
-  if (summary && (e.type === "add_device" || e.type === "revoke_device")) {
-    const d = db
-      .query(t.devices)
-      .withIndex("by_user", (q) => q.eq("userId", userId).eq("deviceId", e.deviceId))
-      .first();
-    if (e.type === "add_device" ? d !== null : !d || d.revoked === true) throw badRequest("event");
+  // The client verifier's OWN user rules (`checkUserGenesis` / `checkUserLink` of `sigchain.ts`, the one source: change a
+  // rule there, never here) over the server's rows: the summary (current Master Identity Key, User Key version) and
+  // one `user_devices` row per lookup, both as before this link. Signers and signatures (`add_device`: the device's
+  // key too; `upgrade_pq`: the new key), a generation opened only by `init` / `recovery_reset` at seq 1, the hybrid
+  // suite kept, versions `+ 1`, a device id added once per generation (a revoked one stays taken), only an active
+  // device revoked. The server refuses exactly what the verifier refuses for these, never more (test/node/review2).
+  try {
+    if (p.seq === 1) checkUserGenesis(p);
+    else if (!summary) throw badRequest("signature");
+    else checkUserLink(serverUserRulesView(db, t, userId, summary), p, { earlyExit: true });
+  } catch (x) {
+    rulesRefusal(x);
   }
   db.insert(t.chain, { userId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: p.event.type, body: p.body, sigs: p.sigs, at: ctx.now, by: userId });
-  const base = { userId, chainGen: p.chainGen, seq: p.seq, head: p.hash, updatedAt: ctx.now, linkCount: linkCount + 1 };
+  // The generation's checkpoint bound (a generation started before it was counted stays uncounted: see kt/log.ts).
+  const prevBytes = summary?.ktBytes as number | undefined;
+  const ktBytes = p.seq === 1 ? ktCheckpointGrowth(p) : prevBytes !== undefined ? prevBytes + ktCheckpointGrowth(p) : undefined;
+  const ktRefused = ktOnAppend(ctx, ktLog, "user", userId, p, ktBytes);
+  if (ktRefused) throw badRequest(ktRefused);
+  const base = { userId, chainGen: p.chainGen, seq: p.seq, head: p.hash, updatedAt: ctx.now, linkCount: linkCount + 1, ...(ktBytes !== undefined ? { ktBytes } : {}) };
   if (e.type === "init" || e.type === "recovery_reset") {
     const doc = { ...base, masterSuite: e.masterKey.suite, masterKeyId: signingKeyId(e.masterKey), masterKey: new Uint8Array(e.masterKey.publicKey), userKem: e.userKey.kem, userKey: new Uint8Array(e.userKey.publicKey), userKeyVersion: 1 };
     if (summary) db.replace(summary._id, doc);
@@ -671,6 +694,7 @@ const vUser = v.nullable(
     userKeyVersion: v.number(),
     updatedAt: v.number(),
     linkCount: v.optional(v.number()),
+    ktBytes: v.optional(v.number()),
   }),
 );
 const vDevice = v.object({
@@ -888,7 +912,8 @@ export const functions = {
         } else if (e.type === "recovery_reset") {
           if (!checkOrgReset(cur, p, e)) {
             const valve = configOf(c).orgResetWithoutQuorum;
-            if (!valve || !Number.isSafeInteger(valve.delayMs) || valve.delayMs < E2EE_MIN_RESET_DELAY_MS) throw forbidden("quorum");
+            // With `config.kt`, also refused when the witness does not take such a reset (`kt/log.ts`).
+            if (!valve || !Number.isSafeInteger(valve.delayMs) || valve.delayMs < E2EE_MIN_RESET_DELAY_MS || ktValveRefused(c, orgLogId(a.orgId))) throw forbidden("quorum");
             const same = pending !== null && constantTimeEqual(pending.hash as Bytes, p.hash);
             if (pending && !same) throw conflict("reset");
             if (!pending) {
@@ -906,6 +931,19 @@ export const functions = {
         // Any link taken (signed by a key the chain authorizes, or a reset) ends a pending reset.
         if (pending) db.delete(pending._id);
         db.insert("org_sigchain", { orgId: a.orgId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: e.type, body: p.body, sigs: p.sigs, at: c.now, by: a.actor.userId });
+        // The generation's checkpoint bound (B1 of the third review), against the roster the link applies to: a member
+        // already in it adds nothing, a removed one coming back less its `removed` entry, an admin's key replaced by
+        // one of the same suite nothing (the same size).
+        const isMember = (userId: string) => {
+          const r = cur ? memberRowOf(db, cur, userId) : null;
+          return r !== null && r.removed !== true;
+        };
+        const isRemoved = (userId: string) => (cur ? memberRowOf(db, cur, userId)?.removed === true : false);
+        const adminSuite = (userId: string) => cur?.admins.find((x) => x.userId === userId)?.suite;
+        const ktBytes = genesis ? ktCheckpointGrowth(p) : cur?.ktBytes !== undefined ? cur.ktBytes + ktCheckpointGrowth(p, { isMember, isRemoved, adminSuite }) : undefined;
+        if (ktBytes !== undefined) next = { ...next, ktBytes };
+        const ktRefused = ktOnAppend(c, orgLogId(a.orgId), "org", a.orgId, p, ktBytes);
+        if (ktRefused) throw badRequest(ktRefused);
         if (cur) db.replace(cur._id, next);
         else db.insert("org_state", next);
         applyOrgLink(c, a.orgId, p);
@@ -1299,6 +1337,9 @@ export const functions = {
     }),
   },
 
+  /** Key Transparency (`kt/log.ts`): batches, proofs, submissions to the witness. */
+  kt: ktFunctions,
+
   /** `directoryMode: "replicated"`: call from `global:main` (writes elsewhere fail with `ReadOnlyTable`). */
   directory: directoryModule(REPLICATED_DIR),
   /** `directoryMode: "sharded"`: call from the app's function in `e2ee_dir:<userId>`. */
@@ -1333,7 +1374,7 @@ export const e2eeComponent = defineComponent({
 
 // ------------------------------------------------------------------------------------------------ helper
 
-type Ref<T extends "query" | "mutation"> = FunctionReference<T, "public">;
+type Ref<T extends "query" | "mutation" | "action"> = FunctionReference<T, "public">;
 type DirectoryApi = { append: Ref<"mutation">; links: Ref<"query">; user: Ref<"query">; devices: Ref<"query"> };
 
 /** What `components.<name>` of the e2ee component looks like (structural: any install name works). */
@@ -1342,6 +1383,7 @@ export interface E2eeComponentApi {
   keyboxes: { publish: Ref<"mutation">; forRecipients: Ref<"query"> };
   grants: { create: Ref<"mutation">; forItem: Ref<"query">; forUserOnItem: Ref<"query">; forTarget: Ref<"query">; version: Ref<"query">; revoke: Ref<"mutation">; openLink: Ref<"mutation"> };
   revocations: { memberChanged: Ref<"mutation">; pending: Ref<"query"> };
+  kt: { publish: Ref<"mutation">; sth: Ref<"query">; proof: Ref<"query">; consistency: Ref<"query">; submission: Ref<"query">; status: Ref<"query">; relayed: Ref<"mutation">; submit: Ref<"action">; confirmCreator: Ref<"action">; creatorConfirmed: Ref<"mutation"> };
   directory: DirectoryApi;
   shardedDirectory: DirectoryApi;
   vault: { slots: Ref<"query">; put: Ref<"mutation">; remove: Ref<"mutation"> };
@@ -1583,6 +1625,35 @@ export class E2ee {
     const reset = parseSigchainLink(link, "user").event.type === "recovery_reset";
     if (reset && this.options.recentAuth?.(ctx) !== true) throw forbidden("reauth");
     return ctx.runMutation(this.dir().append, { userId: me.subject, link, ...(reset ? { reauthenticated: true } : {}) }) as E2eeHead;
+  }
+
+  // ---- Key Transparency (PR 9; the install's `config.kt`)
+
+  /**
+   * What a member verifies this org's head with (`verifyOrgWithKt`): the org log's proof bundle (null before the
+   * first batch). `fromSize`: the client's pinned tree size (for the consistency proof). Call it in the org's shard.
+   */
+  ktOrgProof(ctx: HelperCtx, o: { fromSize?: number } = {}): unknown {
+    const { orgId } = this.actor(ctx);
+    return ctx.runQuery(this.component.kt.proof, { logId: orgLogId(orgId), chain: "org", entity: orgId, ...(o.fromSize !== undefined ? { fromSize: o.fromSize } : {}) });
+  }
+
+  /**
+   * What anyone verifies a user's head with (`verifyUserWithKt`). The directory's log lives where the directory is
+   * written: `global:main` (`replicated`: call it from a function there) or `e2ee_dir:<userId>` (`sharded`).
+   */
+  ktUserProof(ctx: Pick<HelperCtx, "runQuery">, userId: string, o: { fromSize?: number } = {}): unknown {
+    const logId = directoryLogId(this.options.directoryMode ?? "replicated", userId);
+    return ctx.runQuery(this.component.kt.proof, { logId, chain: "user", entity: userId, ...(o.fromSize !== undefined ? { fromSize: o.fromSize } : {}) });
+  }
+
+  /**
+   * A submission for a witness from `fromSize` (its `highestSth.treeSize`): self-authenticating, relay it as is. FOR
+   * THE RELAY ONLY (an internal function or action, the install's `kt.submit`): an org log's submission carries the
+   * org's chain (members, keys), which only members and the witness should read. Never expose it to clients.
+   */
+  ktSubmission(ctx: Pick<HelperCtx, "runQuery">, logId: string, fromSize: number): unknown {
+    return ctx.runQuery(this.component.kt.submission, { logId, fromSize });
   }
 
   // ---- vault (PR 4)

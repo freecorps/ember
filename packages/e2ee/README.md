@@ -30,7 +30,10 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/pairing` | Device pairing by QR + SAS over an ephemeral channel (`startPairing`, `joinPairing`, `pairingChannel()`). | ~49 KiB gzip |
 | `@freecorps/ember-e2ee/backup` | `.ember-backup`: streaming encrypted export with a signed manifest, verified restore. | ~53 KiB gzip |
 | `@freecorps/ember-e2ee/rn` | React Native / Expo: `secureStoreLocalSlot` (SecureStore), `forceNobleCrypto`, `cryptoSupport`. | ~43 KiB gzip |
-| `@freecorps/ember-e2ee/component` | Server: `e2eeComponent` (including `vault.*`) and the app-side `E2ee` helper. | |
+| `@freecorps/ember-e2ee/kt` | Key Transparency for clients: `verifyUserWithKt` / `verifyOrgWithKt` (map proof under a witnessed STH), `httpWitness`, gossip, the formats. | ~45 KiB gzip |
+| `@freecorps/ember-e2ee/kt/witness` | The reference witness (`createReferenceWitness`, `sqlWitnessStorage` for a Durable Object, `witnessHttpHandler`). | |
+| `@freecorps/ember-e2ee/kt/core` | The log engine over any synchronous store (`MemoryKtLog`, Merkle and SMT blocks). | |
+| `@freecorps/ember-e2ee/component` | Server: `e2eeComponent` (including `vault.*` and, with `config.kt`, `kt.*`) and the app-side `E2ee` helper. | |
 | `@freecorps/ember-e2ee/auth` | Server: Better Auth roles from the org shard's replicas, `e2eeAuthTriggers`. | |
 | `@freecorps/ember-e2ee` | Everything client-side, plus `sealEnvelope` / `openEnvelope` and the errors. | |
 
@@ -270,7 +273,11 @@ every subdomain that can use that `rpId` can evaluate it (and, reading the vault
 an `rpId` no less trusted origin shares. With `E2eeOptions.recentAuth` set, every vault write needs it.
 
 A leaked passphrase (or Master Key) calls for a new generation with a new Master Key (`recovery_reset`): the component
-refuses a user's `recovery_reset` unless the install sets `allowUserRecoveryReset`, **off by default until PR 9**.
+refuses a user's `recovery_reset` unless the install sets `allowUserRecoveryReset`, **off by default**. Turn it on
+with Key Transparency (see "Key Transparency" below: `kt.idpKeys`, a witness with the same keys, clients on
+`verifyUserWithKt`, and `recentAuth`). With `kt.idpKeys`, onboarding's `init` needs the IdP's assertion too: pass
+`setupEncryptedAccount({ …, assertion: ({ userId, chainGen, rootKey }) => … })`, an app action that runs
+`issueIdpAssertion` with the environment's IdP key after a strong sign-in.
 
 The scrypt Worker script is two lines: `import { serveScryptWorker } from "@freecorps/ember-e2ee/custody/worker";
 serveScryptWorker(self);`. Wrong passphrase, tampered slot, a slot moved to another user or slot id, downgraded scrypt
@@ -309,7 +316,9 @@ silence with the same QR after an error: have the user start over on the new dev
 fails the commitment or the key confirmation. The QR expires (2 min; the scanning device tolerates 30 s of clock
 skew), works once, and stops after 3 messages from the peer that do not authenticate. A brand-new device trusts the
 chain the server serves on first use: against a server that also saw the QR and forges the whole chain, comparing
-the SAS is the only authentication.
+the SAS is the only authentication. With Key Transparency on, make `verifiedUser` a `verifyUserWithKt` against the
+witness: the laptop's append of the co-signed `add_device` passes the same rules and the KT hook, and the next batch
+maps it (`ktCovers` says when a witnessed head covers it).
 
 Once the new device's co-signature leaves, the link may be committed whatever happens to the channel, so no side
 reports a failure it has not reconciled (no phantom device): the unlocked device's `cancel()` or deadline during a
@@ -338,6 +347,96 @@ required.
 Contract and wire formats: [`docs/design/contracts.md`](../../docs/design/contracts.md) "E2EE: custódia, pareamento e
 backup".
 
+## Key Transparency (PR 9)
+
+Pinning and QR/SAS catch a server that changes a chain under a client that already knows it. A server that shows
+Alice one chain and Bob another (a split view) is caught by Key Transparency (docs/design/e2ee.md §10): each shard
+that holds chains keeps a Verifiable Map (a sparse Merkle tree: one entry per user / org, the head of its chain)
+and an append-only RFC 6962 log of the map's roots, and signs tree heads (STHs). An independent witness (another
+Worker or account, its own storage) admits an STH only after checking every map transition against the signed
+links, and keeps the highest one. A client trusts a head only when it is proven in the map under an STH the witness
+confirmed.
+
+```ts
+// Install (opt-in: without `kt` nothing runs and no row is written)
+defineApp().use(e2eeComponent, { config: { directoryMode: "replicated", kt: { batchDelayMs: 2000, witnessUrl: "https://witness.example.com/v1", idpKeys } } });
+// + the relay's secret: `wrangler secret put EMBER_KT_WITNESS_SECRET` (the env var name: `kt.witnessSecretEnv`)
+
+// App functions serve the proofs (in the org's shard; the directory's log where the directory is written)
+export const orgProof = query({ shard: { org: fromAuth("org") }, args: { fromSize: v.optional(v.number()) }, handler: (ctx, a) => e2ee.ktOrgProof(ctx, a) });
+
+// Client
+import { httpWitness, orgLogId, verifyOrgWithKt } from "@freecorps/ember-e2ee/kt";
+const witness = httpWitness("https://witness.example.com/v1");
+const r = await verifyOrgWithKt(links, { orgId, pin }, { bundle, logId: orgLogId(orgId), ktPin, witness, verificationMode: "strict" });
+save(r.pin, r.ktPin); // r.ktStatus: "verified" | "unverified-offline" | "no-witness"
+
+// The witness, in its own Worker (a Durable Object with its own SQLite)
+import { createReferenceWitness, sqlWitnessStorage, witnessHttpHandler } from "@freecorps/ember-e2ee/kt/witness";
+const w = createReferenceWitness({ storage: sqlWitnessStorage(ctx.storage.sql, (f) => ctx.storage.transactionSync(f)), directoryMode: "replicated", idpKeys, logKeys });
+return witnessHttpHandler(w, { base: "/v1", secret: env.EMBER_KT_WITNESS_SECRET })(request);
+```
+
+- An STH older than the witness's highest is refused, first contact included (`KtSupersededKeyError`); one the
+  witness has not admitted yet is a failed comparison (`KtWitnessRequired { stale }`), fail-closed; two views of
+  one log are `KtSplitViewDetected`; a head not authenticated by signed links is refused by the witness
+  (`KtUnauthenticatedHeadError`) and never stored there.
+- `strict` needs a witness (`KtWitnessRequired { none }`). With the witness down, `strict` fails closed and
+  `tofu-alert` returns `ktStatus: "unverified-offline"` only for a chain already pinned whose root did not change.
+  Without any witness (`tofu-alert` only) a client is protected against rollback and equivocation relative to what
+  it saw, NOT against a split view on first contact: first contact then needs the user-confirmed `acceptRootKeyId`.
+- A new link is trusted after the next batch maps it (`pendingLinks` until then); `ktCovers(result, link)` says
+  whether a witnessed head covers a given link (the provenance check before trusting a recent chain event).
+- User `recovery_reset`: with `kt.idpKeys`, every reset must carry an assertion from the app's IdP
+  (`issueIdpAssertion` after a fresh re-authentication), checked on append and by the witness (`jti` used once,
+  `exp`). That, a witness with the same `idpKeys` and clients verifying with `verifyUserWithKt`, is when
+  `allowUserRecoveryReset` can be turned on (the app's `recentAuth` stays required).
+- Only your relay submits: `witnessHttpHandler` requires `secret` (or `authorize`), and `kt.submit` sends the secret
+  from `ctx.env`. A submission authenticates itself, but the first one for a log id pins its key. Pin the shared
+  `users` log's key in advance with `logKeys` (then it is an allowlist); org and per-user logs pin on first use.
+- Clients reach the witness DIRECTLY over TLS (`httpWitness(itsOwnUrl)`), never through a proxy of the app: its
+  `GET /sth` answer is not signed by the witness.
+
+### The install and its witness: one configuration, both sides
+
+The witness refuses for good any epoch it disagrees with (every later submission starts there), so the two sides must
+agree. `kt.submit` fetches the witness's `GET <base>/policy` and compares; a mismatch shows in `kt.status`
+(`relay.mismatch`), and from then on the install refuses on append what that witness would refuse.
+
+| Install (`e2eeComponent` config) | Witness (`createReferenceWitness` / `witnessHttpHandler`) |
+|---|---|
+| `directoryMode` (`replicated` / `sharded`) | `directoryMode` (default `replicated`): the other mode's log ids are refused |
+| `kt.idpKeys` | `idpKeys`: the same keys by issuer (rotate under a NEW issuer on both sides together, and keep the old issuer's key while generations it signed remain: clients check them with it) |
+| `kt.requireInitAssertion` (default true with `idpKeys`) | `requireInitAssertion` (same default) |
+| `orgResetWithoutQuorum: { delayMs }` (the valve) | `orgResetWithoutQuorum: true` |
+| `ctx.env[kt.witnessSecretEnv ?? "EMBER_KT_WITNESS_SECRET"]` | `secret` (the same value, at least 16 characters) |
+| `kt.witnessMaxBodyBytes` (default 32 MiB) | `maxBodyBytes` (same) |
+| `kt.legacyUntil` (turning KT on with existing users) | `legacyUntil` (same; and the clients' `KtVerifyOptions.legacyUntil`) |
+
+- On append, with `config.kt`: a user link must pass the verifier's event rules (`event`, `suite`); a user
+  generation's first link must carry an assertion valid until `now + batchDelayMs + 60 s` (issue them with `exp`
+  minutes ahead) whose `jti` no other generation start of the log used (`replay`; `issueIdpAssertion` generates it);
+  an org's first link must name its creator's own key (`creator`); a generation is at most `kt.linksPerGeneration`
+  (8192) links (`links`) and its checkpoint at most 1.5 MiB (`checkpoint`: with many members, scopes or long names
+  this comes well before 8192 links; plan for it). Refused: `E2eeBadRequest { what }`.
+- The witness verifies only the links each update ADDS, from its checkpoint of the entity (the verifier's compact
+  state at the head it admitted): a submission costs at most `costPerSubmission` (~1 s of the witness's CPU) and
+  reads at most that many links, however long the chains. The batch runs the witness's own check before mapping a
+  step: what it would refuse is never published, only that entity is blocked (`kt.status` lists it; its valid prefix
+  is mapped), and the rest of the log goes on. A newer generation takes a blocked entity out (a user's reset with a
+  fresh assertion; for an entity never admitted, any later generation). An org's first link of a generation waits
+  until the witness confirms it admitted the creator's key (`GET <base>/entity`). A backlog drains in several
+  batches, first come first served (generation starts first), each within the engine's limits. The relay retries a
+  witness that was down, with backoff, without waiting for another append (also one that answers but not its
+  `GET /policy`); a missing secret is a configuration error (`kt.status`: `config` / `secret`), not retried. The
+  witness's policy carries its submission bounds (`limits.epochs`, `updatesPerEpoch`, `linksPerUpdate`): the batch
+  and the relay stay under them (`kt.status` shows a `mismatch` when they are below the install's, with `status: "ok"`:
+  informative, the batch adapts; `config` is kept for a difference that gates it).
+- Turning KT on in an install that already has users: set `kt.legacyUntil` (and the same on the witness and the
+  clients): until then a never-mapped entity's first entry needs no assertion (links appended before KT carry none).
+- `KtResult.timestamp` is the STH's time: there is no heartbeat, so a "verified" head may be old; bound its age where
+  freshness matters.
+
 ## Primitives (`/crypto`)
 
 - `aesGcmSeal` / `aesGcmOpen` (random IV), `aesGcmEncrypt` / `aesGcmDecrypt` (explicit IV, for counters);
@@ -361,7 +460,8 @@ React Native install a polyfill (`react-native-get-random-values` or Expo's); AE
 
 All errors are `defineErrors` application errors (`E2eeInvalidInput`, `E2eeInvalidAad`, `E2eeInvalidEnvelope`,
 `E2eeDecryptFailed`, `E2eeUnsupported`, `E2eeKeyMissing`, `E2eeSignatureInvalid`, `E2eeSigchainInvalid`,
-`E2eeSigchainReset`, `E2eeGrantInvalid`, `E2eeCryptoUnavailable`, `E2eeCryptoFailed`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
+`E2eeSigchainReset`, `E2eeGrantInvalid`, `E2eeCryptoUnavailable`, `E2eeCryptoFailed`, and for Key Transparency
+`KtSplitViewDetected`, `KtSupersededKeyError`, `KtUnauthenticatedHeadError`, `KtWitnessRequired`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
 tokens, and lower-level errors (WebCrypto, noble, a key resolver's) are replaced, never attached as `cause`. The
 error builders are internal (only `e2eeErrors`, `E2EE_ERROR_CODES` and `isE2eeError` are exported). The server
 component has its own (`e2eeComponentErrors`: `E2eeConflict`, `E2eeForbidden`, `E2eeBadRequest`,

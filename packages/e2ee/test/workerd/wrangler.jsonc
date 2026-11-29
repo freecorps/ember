@@ -7,10 +7,11 @@
   "durable_objects": {
     "bindings": [
       { "name": "SHARD", "class_name": "Shard" },
-      { "name": "AUTH", "class_name": "Auth" }
+      { "name": "AUTH", "class_name": "Auth" },
+      { "name": "WITNESS", "class_name": "Witness" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "Auth"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "Auth", "Witness"] }],
   // What `ember dev` sets for the Auth DO: the secret and the public URL that pins the JWT issuer.
   "vars": { "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789", "EMBER_AUTH_URL": "http://localhost:8787" }
 }

@@ -1,0 +1,57 @@
+/**
+ * `@freecorps/ember-e2ee/kt/core`: the Key Transparency log engine (docs/design/e2ee.md §10) over any synchronous
+ * store: what `e2eeComponent` runs over its rows, here for custom logs, tests and benchmarks (`MemoryKtLog`), plus
+ * the Merkle and SMT building blocks.
+ */
+export {
+  consistencyBetween,
+  directoryLogId,
+  isKtLogIdShape,
+  KT_BATCH_BUDGET,
+  KT_BATCH_FLOOR,
+  KT_CHECKPOINT_MAX_BYTES,
+  KT_LIMITS,
+  KT_WITNESS_MAX_BODY_BYTES,
+  ktAssertionRefusal,
+  ktByteLimits,
+  ktCheckedAssertion,
+  ktCheckpointBytes,
+  ktCheckStep,
+  ktLinkBytes,
+  ktLinkCost,
+  ktPolicyMismatch,
+  ktWitnessPolicy,
+  logNamespace,
+  MemoryKtLog,
+  nextStep,
+  orgLogId,
+  proofBundle,
+  publishBatch,
+  stepLinks,
+  sthAt,
+  submissionFrom,
+  type KtAdmissionPolicy,
+  type KtBatchOptions,
+  type KtBatchResult,
+  type KtBlockedStep,
+  type KtBlockReason,
+  type KtBudget,
+  type KtChainSource,
+  type KtHead,
+  type KtHeld,
+  type KtLimits,
+  type KtLogState,
+  type KtLogStore,
+  type KtProofBundle,
+  type KtStepPolicy,
+  type KtStepVerdict,
+  type KtStoredUpdate,
+  type KtSubmission,
+  type KtSubmittedEpoch,
+  type KtSubmittedUpdate,
+  type KtWaitingStep,
+  type KtWitnessPolicy,
+} from "./core.ts";
+export { emptyFrontier, frontierAppend, frontierRoot, isFrontier, MemoryMerkleTree, merkleAppend, merkleConsistencyProof, merkleInclusionProof, merkleRoot, type MerkleFrontier, type MerkleNodeAccessor } from "./merkle.ts";
+export { MemorySmt, smtProve, smtPut, smtStoredRoot, type SmtNode, type SmtStore } from "./smt.ts";
+export { signSth } from "./sth.ts";

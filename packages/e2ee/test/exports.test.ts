@@ -13,6 +13,9 @@ import * as keys from "../src/keys.ts";
 import * as grants from "../src/grants.ts";
 import * as component from "../src/component.ts";
 import * as auth from "../src/auth.ts";
+import * as kt from "../src/kt/index.ts";
+import * as ktWitness from "../src/kt/witness-entry.ts";
+import * as ktCore from "../src/kt/core-entry.ts";
 import * as custody from "../src/custody/index.ts";
 import * as custodyWorker from "../src/custody/worker.ts";
 import * as pairing from "../src/pairing.ts";
@@ -36,7 +39,7 @@ const CRYPTO = [
   "xwingEncapsulate", "xwingKeygen", "xwingPublicKey", "zeroize",
 ];
 const SIGCHAIN = [
-  "MAX_CHAIN_LINKS", "MAX_ID_BYTES", "MAX_ORG_ADMINS", "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "checkOrgLink", "checkResetShape", "collectSigchainPages", "comparePolicies", "fingerprint", "inspectOrg", "linkBody", "linkHash", "linkRef", "linkSignedBy",
+  "MAX_CHAIN_LINKS", "MAX_ID_BYTES", "MAX_ORG_ADMINS", "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "checkOrgLink", "checkResetShape", "checkUserGenesis", "checkUserLink", "extendSigchain", "extendSigchainPrefix", "sigchainCheckpoint", "collectSigchainPages", "comparePolicies", "fingerprint", "inspectOrg", "linkBody", "linkHash", "linkRef", "linkSignedBy",
   "nextPosition", "parseSigchainLink", "pinFromJSON", "pinToJSON", "plaintextAllowed", "resetQuorum", "signLink", "signLinkBody", "signingKeyId", "verifyOrgSigchain", "verifyUserSigchain",
 ];
 const KEYS = [
@@ -49,6 +52,21 @@ const GRANTS = [
 ];
 const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2EE_MIN_RESET_DELAY_MS", "E2ee", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "functions", "vDirectoryMode"];
 const AUTH = ["DEFAULT_ADMIN_ROLES", "E2eeKeyring", "betterAuthOrgId", "betterAuthRole", "clearKeysOnIdentityChange", "e2eeAuthTriggers", "hasRole", "rolesOf"];
+const KT = [
+  "KT_GOSSIP_CHANNEL", "KT_SPLIT_VIEW_REASONS", "KT_SUPERSEDED_REASONS", "KT_UNAUTHENTICATED_REASONS", "KT_WITNESS_REASONS", "MAX_LOG_ID_BYTES", "SMT_DEPTH", "SMT_EMPTY",
+  "assertWitnessForMode", "compareGossip", "decodeGossip", "decodeSmtProof", "directoryLogId", "encodeGossip", "encodeMapEntry", "encodeSmtProof", "httpWitness", "isLogId",
+  "isMapEntry", "isSignedSth", "issueIdpAssertion", "ktCovers", "ktLeafData", "ktLeafHash", "ktPinFromJSON", "ktPinToJSON", "logNamespace", "mapEntryHash", "mapKey",
+  "merkleEmptyRoot", "merkleLeafHash", "merkleNodeHash", "orgLogId", "sameSth", "smtRootAfter", "verifyIdpAssertion", "verifyMerkleConsistency", "verifyMerkleInclusion",
+  "verifyOrgWithKt", "verifySmtEntry", "verifySmtProof", "verifySthSignature", "verifyUserWithKt", "verifyWithKt",
+];
+const KT_WITNESS = ["KT_WITNESS_AUTH_HEADER", "KT_WITNESS_TIMEOUT_MS", "createReferenceWitness", "entityVersion", "httpWitness", "isKtWitnessPolicy", "ktWitnessTimeoutMs", "memoryWitnessStorage", "sqlWitnessStorage", "witnessHttpHandler"];
+const KT_CORE = [
+  "KT_LIMITS", "MemoryKtLog", "MemoryMerkleTree", "MemorySmt", "consistencyBetween", "directoryLogId", "emptyFrontier", "frontierAppend", "frontierRoot", "isFrontier",
+  "logNamespace", "merkleAppend", "merkleConsistencyProof", "merkleInclusionProof", "merkleRoot", "nextStep", "orgLogId", "proofBundle", "publishBatch", "signSth", "smtProve",
+  "smtPut", "smtStoredRoot", "sthAt", "submissionFrom",
+  "KT_BATCH_BUDGET", "KT_WITNESS_MAX_BODY_BYTES", "isKtLogIdShape", "ktAssertionRefusal", "ktByteLimits", "ktLinkBytes", "ktPolicyMismatch", "ktWitnessPolicy",
+  "KT_BATCH_FLOOR", "KT_CHECKPOINT_MAX_BYTES", "ktCheckStep", "ktCheckedAssertion", "ktCheckpointBytes", "ktLinkCost", "stepLinks",
+];
 // PR 4
 const CUSTODY = [
   "RECOVERY_KEY_LENGTH", "USER_MASTER_KEY_LENGTH", "VAULT_LIMITS", "VAULT_SLOT_KINDS", "acceptKeyboxes", "addDeviceEvent", "betterAuthPasskeyIds", "changePassphrase",
@@ -70,6 +88,7 @@ const INTERNAL = [
   "keyOf", "payloadDigest", "wrapWith", "unwrapWith", "decryptPayload", "encodeFields", "snapshotValue", "boundedFiles",
   "symWrap", "symUnwrap", "sigchainInvalid", "grantInvalid", "encode", "decode", "encodeLabeled", "decodeLabeled", "codecGuard", "CodecError",
   "authFailureAs", "requireActor", "checkPosition", "appendUserLink", "linkKeys", "wrapAad", "signGrant", "verifySigners", "parseGeneration",
+  "ktSplitView", "ktSuperseded", "ktUnauthenticated", "ktWitness", "ktOnAppend", "ktAssertionRefused", "checkBundle", "checkUpdate", "rowsOf", "ktLinksRefusal", "issueIdpAssertionWithJti",
   // PR 4
   "pairingFailed", "backupInvalid", "commitSeal", "commitOpen", "committingKeys", "commitment", "sealSlot", "openSlot", "sealPrfSlot", "prfKek", "prfInput",
   "decodePrfParams", "newPrfSalt", "encodeLocalSecrets", "decodeLocalSecrets", "vaultSlots", "putVaultSlots", "removeVaultSlots", "passphraseBytes", "BIP39_ENGLISH",
@@ -87,6 +106,9 @@ describe("entry point surfaces", () => {
     ["@freecorps/ember-e2ee/grants", grants, GRANTS],
     ["@freecorps/ember-e2ee/component", component, COMPONENT],
     ["@freecorps/ember-e2ee/auth", auth, AUTH],
+    ["@freecorps/ember-e2ee/kt", kt, KT],
+    ["@freecorps/ember-e2ee/kt/witness", ktWitness, KT_WITNESS],
+    ["@freecorps/ember-e2ee/kt/core", ktCore, KT_CORE],
     ["@freecorps/ember-e2ee/custody", custody, CUSTODY],
     ["@freecorps/ember-e2ee/custody/worker", custodyWorker, CUSTODY_WORKER],
     ["@freecorps/ember-e2ee/pairing", pairing, PAIRING],
@@ -98,7 +120,7 @@ describe("entry point surfaces", () => {
   });
 
   it("no internal helper is reachable from any entry point", () => {
-    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, custody, custodyWorker, pairing, backup, rn] as Array<Record<string, unknown>>) {
+    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore, custody, custodyWorker, pairing, backup, rn] as Array<Record<string, unknown>>) {
       for (const name of INTERNAL) expect(name in mod, name).toBe(false);
     }
   });

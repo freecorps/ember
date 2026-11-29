@@ -1,0 +1,1270 @@
+/**
+ * Key Transparency in `e2eeComponent` (docs/design/e2ee.md §10, contracts.md "E2EE" › "Key Transparency"): the log
+ * engine of `kt/core.ts` over the component's rows, in every shard that holds chains: the org's shard (`org:<orgId>`)
+ * and the directory (`users` in `global:main`, or `users:<userId>` in `e2ee_dir:<userId>`). Opt-in: nothing here
+ * runs, and no row is written, unless the install sets `config.kt`.
+ *
+ * ## Cadence (no pressure on `global:main`)
+ * An append (`org.append`, `directory.append`) marks its entity pending (one row, once) and, if no batch is
+ * scheduled for the log, schedules one (`kt.publish`, `batchDelayMs` later: a debounce on the shard's own
+ * scheduler, its alarm). A batch reads the pending entities in ARRIVAL order (`by_order`), a generation's first link
+ * (an `init` / `recovery_reset`, whose assertion expires) before the rest, publishes their steps (`KT_LIMITS`: up to
+ * 128 entities per epoch, 8 epochs, the links' verification cost, within `KT_BATCH_BUDGET`) and signs ONE STH; work
+ * left over goes to a follow-up batch scheduled right away (~190 steps per batch measured, so the 60 s margin of an
+ * assertion covers a backlog of thousands of generation starts ahead of it). A recent link is never left out: it is
+ * pending until a batch maps it (or blocked, below). A client that must know the head is current (a `legacy_import`,
+ * PR 5) waits for it.
+ *
+ * ## Liveness: what the witness would refuse is refused here first (core.ts, "Liveness")
+ * - On append, with or without `config.kt`, `appendUserLink` (component.ts) already ran the verifier's own user
+ *   rules (`checkUserGenesis` / `checkUserLink` over the server's rows: a device added once, only an active device
+ *   revoked, versions `+ 1`, the hybrid suite kept). With `config.kt`, here: a user generation's first link by the
+ *   witness's assertion rule (`ktAssertionRefusal`) at the LATEST time it can be published (`now + batchDelayMs +
+ *   KT_ASSERTION_MARGIN_MS`), with its `jti` reserved in the log (`kt_jtis`); an org's first link of a generation
+ *   naming a creator key the directory does not hold (replicated directory: the `users` replica; with a witness, an org
+ *   never mapped waits for the witness instead, the replica may only lag an `upgrade_pq`); the reset of an org blocked
+ *   midway that the batch would block (`heldResetRefused`: its quorum counted against the checkpoint's admins); a
+ *   generation over `linksPerGeneration`, or whose checkpoint could outgrow `KT_CHECKPOINT_MAX_BYTES` (`checkpoint`:
+ *   the running bound `ktBytes` the component keeps in `org_state` and the user summary, `ktCheckpointGrowth`; a
+ *   generation started before the bound existed is not counted, and if it outgrows the cap the batch blocks it, its way
+ *   out a reset); and, once `kt.submit` saw THIS witness's policy, what it would refuse (an issuer key it lacks, an
+ *   `init` without an assertion it requires, a reset without quorum, bounds it is smaller in).
+ * - In a batch: every step passes the witness's own check (`ktCheckStep`, from the same checkpoint, `kt_state`) before
+ *   it is mapped; one it refuses is not mapped (its valid prefix is): the entity goes to `kt_blocked` (`kt.status`)
+ *   and the rest of the log moves on. A later generation supersedes a blocked step (core.ts, "Every blocked entity
+ *   has a way out"); a hold only moves up. An org's first link of a generation waits (`kt_waiting`, not published)
+ *   until the witness confirms it admitted the creator's key (`kt.confirmCreator`, `GET <witness>/entity` naming the
+ *   keys the steps wait for, cached in `kt_creators`): ONE retry chain per creator (`kt_confirm`), with backoff; the
+ *   witness keeps every key it ever admitted, so a confirmation never expires. A waiting org's way out: an org reset
+ *   naming a key the witness holds (never admitted: its first entry), or, admitted, the valve (core.ts).
+ * - With a witness, a batch applies the STRICTER of the install's policy and the witness's (`ktStricterPolicy`: a step
+ *   only the witness refuses blocks that entity only) and the install's bounds hardened by the witness's
+ *   (`ktHardenedLimits`); it publishes nothing before that policy is seen, nor with a witness of the other
+ *   `directoryMode` or bounds under one epoch's (`gate` in `kt.status`; `kt.relayed` resumes it). A witness must serve
+ *   `GET /policy`.
+ * - The batch's own cost: `KT_BATCH_BUDGET` (documents read, writes, metered on these rows) stops it before the
+ *   engine's limits; the SMT nodes it touches are read once and written once (a write-back cache). A batch that still
+ *   fails is retried by the scheduler and rescheduled by the next append after `STALE_SCHEDULE_MS` with half the budget
+ *   each time (`shrink`, never below `KT_BATCH_FLOOR`, carried into the follow-up batches until one publishes).
+ *
+ * ## Cost per batch (PLAN §19; DO limits: 1 s CPU, 16k documents read, 8k rows written)
+ * Per entity moved: the SMT path (`depth + 1` nodes, `depth` ≈ log2(entities): ~17 at 100k, shared nodes of the
+ * batch written once) + 1 entry + 1 checkpoint + 1 update record + the pending row, and the step's links read and
+ * verified once (≤ `costPerBatch` per batch); per epoch: 1 leaf + ~1 log node; per batch: the log's row and one
+ * signature (measured in `test/node/kt-component.test.ts`).
+ *
+ * ## Serving
+ * `kt.proof` (what a client verifies a head with: `verifyWithKt`), `kt.sth`, `kt.consistency` (gossip), and
+ * `kt.submission` (what a witness admits; anyone may relay it). `kt.submit` is the action that relays it to the
+ * install's witness (`config.kt.witnessUrl`, authenticated with the secret in `ctx.env[witnessSecretEnv]`), scheduled
+ * when the log is created (to see the witness's policy before the first batch) and after every batch, and retried
+ * with backoff while the witness is behind; one run submits for at most `KT_SUBMIT_BUDGET_MS` (the rest relayed right
+ * after). `kt.status` is what the operator watches (the last relay, a policy mismatch, `diverged` when the witness
+ * holds a head this log does not, the batch's `gate`, pending, blocked and waiting entities).
+ */
+import { componentBuilders, defineTable, v } from "@freecorps/ember-server";
+import { constantTimeEqual, hex, type Bytes } from "../crypto/bytes.ts";
+import { cryptoFailed, isOwnErrorCode } from "../errors.ts";
+import { generateSigningKeyPair, type SignatureSuite } from "../crypto/ed25519.ts";
+import { parseSigchainLink, signingKeyId, type OrgEvent, type ParsedLink, type SigchainCheckpoint, type SigchainName, type SignatureKey, type SignedLink, type UserEvent } from "../sigchain.ts";
+import {
+  consistencyBetween,
+  KT_BATCH_BUDGET,
+  KT_BATCH_FLOOR,
+  KT_CHECKPOINT_MAX_BYTES,
+  KT_LIMITS,
+  KT_WITNESS_MAX_BODY_BYTES,
+  ktAssertionRefusal,
+  ktCheckedAssertion,
+  ktCheckStep,
+  ktHardenedLimits,
+  ktHigherHold,
+  ktLinkBytes,
+  ktByteLimits,
+  ktPolicyMismatch,
+  ktStricterPolicy,
+  ktWitnessPolicy,
+  proofBundle,
+  publishBatch,
+  submissionFrom,
+  type KtAdmissionPolicy,
+  type KtChainSource,
+  type KtHead,
+  type KtHeld,
+  type KtLimits,
+  type KtLogState,
+  type KtLogStore,
+  type KtStepPolicy,
+  type KtStoredUpdate,
+  type KtWitnessPolicy,
+} from "./core.ts";
+import { type KtLogLeaf, type SignedSth } from "./sth.ts";
+import type { MapEntry, SmtNode, SmtStore } from "./smt.ts";
+import { httpWitness, KT_LEGACY_GRACE_MS, ktWitnessTimeoutMs, type KeyTransparencyWitness } from "./witness.ts";
+
+// ------------------------------------------------------------------------------------------------ config
+
+/** `config.kt` of the install (absent: Key Transparency off, no row written). */
+export type KtConfig = {
+  /** Debounce of a batch after an append (default 2000 ms). */
+  batchDelayMs?: number;
+  /** The log keys' suite (default `classic`; `pq-hybrid` for hybrid STH signatures). */
+  suite?: SignatureSuite;
+  /** The witness `kt.submit` relays batches to (`witnessHttpHandler`'s base URL; `https:`). */
+  witnessUrl?: string;
+  /**
+   * The env var (`ctx.env`, a Worker secret) holding the secret `kt.submit` sends to the witness
+   * (`authorization: Bearer <secret>`, checked by `witnessHttpHandler({ secret })`). Default `EMBER_KT_WITNESS_SECRET`.
+   */
+  witnessSecretEnv?: string;
+  /** The witness's `maxBodyBytes` (default 32 MiB): the byte bounds of epochs and submissions derive from it. */
+  witnessMaxBodyBytes?: number;
+  /**
+   * The relay's timeout per witness call (default `ktWitnessTimeoutMs(costPerSubmission)`, ~17 s: what verifying the
+   * largest submission takes on a slow host, with margin).
+   */
+  witnessTimeoutMs?: number;
+  /**
+   * Links per generation the component takes (default and ceiling 8192): a longer generation is refused on append
+   * (`E2eeBadRequest { what: "links" }`; a `recovery_reset` starts the next). It bounds an org's checkpoint (members,
+   * admins, scopes) under `KT_CHECKPOINT_MAX_BYTES`; the witness's work per update no longer depends on it (only the
+   * new links are verified). A user is bounded by `limits.userLinks` anyway.
+   */
+  linksPerGeneration?: number;
+  /**
+   * The identity providers whose assertions a user's `init` / `recovery_reset` must carry, by issuer (the public key
+   * of the app's assertion signer, `issueIdpAssertion`). Set the same keys on the witness (`idpKeys`): `kt.submit`
+   * compares. Without them a user `recovery_reset` is refused once `config.kt` is on (the witness requires one). Keep
+   * a retired issuer's key while generations it signed remain (clients check their assertion against it).
+   */
+  idpKeys?: Record<string, { suite: SignatureSuite; publicKey: Uint8Array }>;
+  /** A user's `init` must carry an assertion too (default: true when `idpKeys` is set, as on the witness). */
+  requireInitAssertion?: boolean;
+  /**
+   * Turning KT on in an install that already has users (ms): until then, a never-mapped entity's first entry is
+   * admitted without its assertion (links appended before KT carry none). Same value on the witness (`legacyUntil`)
+   * and the clients (`KtVerifyOptions.legacyUntil`). New appends always need theirs. See docs/design/e2ee.md §10.5.
+   */
+  legacyUntil?: number;
+};
+const vSuite = v.union(v.literal("classic"), v.literal("pq-hybrid"));
+export const vKtConfig = v.optional(
+  v.object({
+    batchDelayMs: v.optional(v.number()),
+    suite: v.optional(vSuite),
+    witnessUrl: v.optional(v.string()),
+    witnessSecretEnv: v.optional(v.string()),
+    witnessMaxBodyBytes: v.optional(v.number()),
+    witnessTimeoutMs: v.optional(v.number()),
+    linksPerGeneration: v.optional(v.number()),
+    idpKeys: v.optional(v.record(v.object({ suite: vSuite, publicKey: v.bytes() }))),
+    requireInitAssertion: v.optional(v.boolean()),
+    legacyUntil: v.optional(v.number()),
+  }),
+);
+
+const DEFAULT_BATCH_DELAY_MS = 2000;
+/** A scheduled batch that has not run this long after it was DUE (`scheduledAt + batchDelayMs`) failed: rescheduled. */
+const STALE_SCHEDULE_MS = 60_000;
+/** On append, an assertion must still be valid this long after the batch is due (see the module comment). */
+export const KT_ASSERTION_MARGIN_MS = 60_000;
+/** The default env var of the relay's secret. */
+export const KT_WITNESS_SECRET_ENV = "EMBER_KT_WITNESS_SECRET";
+/** Backoff of the relay while the witness is behind (unreachable or refusing): 1 s doubling, at most 1 hour. */
+const RELAY_BACKOFF_MS = (attempt: number) => Math.min(1000 * 2 ** Math.min(attempt, 12), 60 * 60_000);
+/** A creator confirmation chain this long past its due run failed (an action that threw): a new one replaces it. */
+const CONFIRM_STALE_MS = 10 * 60_000;
+/**
+ * How long one `kt.submit` keeps submitting (N6): well under the wall time of the alarm that runs it; the rest is a
+ * `backlog`, relayed again right away.
+ */
+export const KT_SUBMIT_BUDGET_MS = 30_000;
+
+// ------------------------------------------------------------------------------------------------ tables
+
+const vEntry = v.object({ chainGen: v.number(), latestSeq: v.number(), latestSigchainHash: v.bytes(), entryTimestamp: v.number(), genTimestamp: v.number() });
+
+/** The component's Key Transparency tables (merged into its schema; one set per shard, a `logId` column). */
+export const ktTables = {
+  /** One row per log: size, roots, latest STH, whether a batch is scheduled. */
+  kt_log: defineTable({
+    logId: v.string(),
+    treeSize: v.number(),
+    logRoot: v.optional(v.bytes()),
+    mapRoot: v.optional(v.bytes()),
+    timestamp: v.number(),
+    sthSuite: v.optional(v.string()),
+    sthKey: v.optional(v.bytes()),
+    sthSig: v.optional(v.bytes()),
+    scheduled: v.boolean(),
+    /** When the pending batch was scheduled: one stale past its due time (a batch that failed) is rescheduled. */
+    scheduledAt: v.optional(v.number()),
+    /** Batches rescheduled after failing in a row (each halves the next one's budget); 0 once a batch publishes. */
+    failures: v.optional(v.number()),
+    /**
+     * Why the last batch published nothing although entities are pending (`kt.status`): `policy` (the witness's not
+     * seen yet), `directoryMode` (a witness of the other mode), `limits` (its bounds below one epoch's).
+     */
+    gate: v.optional(v.string()),
+  }).index("by_log", ["logId"]),
+  /** The log's signing key (the server's: an STH signature makes equivocation provable, it is no trust anchor). */
+  kt_log_keys: defineTable({ logId: v.string(), suite: v.string(), secretKey: v.bytes() }).index("by_log", ["logId"]),
+  /** RFC 6962 perfect subtrees (level 0: the leaves). */
+  kt_log_nodes: defineTable({ logId: v.string(), level: v.number(), index: v.number(), hash: v.bytes() }).index("by_pos", ["logId", "level", "index"]),
+  /** One row per epoch (log leaf): its map root and timestamp. */
+  kt_epochs: defineTable({ logId: v.string(), index: v.number(), mapRoot: v.bytes(), timestamp: v.number() }).index("by_index", ["logId", "index"]),
+  /** The SMT's non-empty nodes, by path. */
+  kt_smt: defineTable({ logId: v.string(), path: v.string(), kind: v.string(), hash: v.bytes(), key: v.optional(v.bytes()), valueHash: v.optional(v.bytes()) }).index("by_path", ["logId", "path"]),
+  /** Each entity's current entry. */
+  kt_entries: defineTable({ logId: v.string(), chain: v.string(), entity: v.string(), ...vEntry.fields }).index("by_entity", ["logId", "chain", "entity"]),
+  /** Each entity's verifier checkpoint at its mapped head (`SigchainCheckpoint`: what the witness holds too). */
+  kt_state: defineTable({ logId: v.string(), chain: v.string(), entity: v.string(), checkpoint: v.any() }).index("by_entity", ["logId", "chain", "entity"]),
+  /** Each epoch's updates with their update proofs (what a witness checks). */
+  kt_updates: defineTable({ logId: v.string(), index: v.number(), ord: v.number(), chain: v.string(), entity: v.string(), old: v.optional(vEntry), next: vEntry, proof: v.bytes() }).index("by_epoch", ["logId", "index", "ord"]),
+  /**
+   * Entities whose head the map does not hold yet, read in arrival order (`by_order`: then `_creationTime`), `prio` 0
+   * (a generation's first link: its assertion expires) before 1.
+   */
+  kt_pending: defineTable({ logId: v.string(), chain: v.string(), entity: v.string(), prio: v.number() })
+    .index("by_entity", ["logId", "chain", "entity"])
+    .index("by_order", ["logId", "prio"]),
+  /** Entities whose next step the witness would refuse (not mapped; a later generation supersedes it). */
+  kt_blocked: defineTable({ logId: v.string(), chain: v.string(), entity: v.string(), chainGen: v.number(), seq: v.number(), reason: v.string(), at: v.number() }).index("by_entity", ["logId", "chain", "entity"]),
+  /** Org steps waiting for the witness to confirm their creator's key (`kt.confirmCreator`). */
+  kt_waiting: defineTable({ logId: v.string(), chain: v.string(), entity: v.string(), creatorUserId: v.string(), creatorKeyId: v.bytes(), at: v.number() })
+    .index("by_entity", ["logId", "chain", "entity"])
+    .index("by_creator", ["logId", "creatorUserId"]),
+  /**
+   * Creator keys the witness confirmed (`GET /entity`): an org's first link naming one is published. `witnessUrl`:
+   * the witness that confirmed it; only the current `config.kt.witnessUrl`'s confirmations count.
+   */
+  kt_creators: defineTable({ logId: v.string(), userId: v.string(), keyId: v.bytes(), at: v.number(), witnessUrl: v.optional(v.string()) }).index("by_user", ["logId", "userId"]),
+  /**
+   * The one `kt.confirmCreator` retry chain per creator (N1 of the third review): its `token` (a run with another one
+   * stops) and when its next run is due (one overdue by `CONFIRM_STALE_MS` failed: a new chain replaces it).
+   */
+  kt_confirm: defineTable({ logId: v.string(), userId: v.string(), token: v.string(), due: v.number() }).index("by_user", ["logId", "userId"]),
+  /** The IdP assertions' `jti`s of this log's generation starts (the witness's set is global: never two the same). */
+  kt_jtis: defineTable({ logId: v.string(), issuer: v.string(), jti: v.string(), entity: v.string(), chainGen: v.number() }).index("by_jti", ["logId", "issuer", "jti"]),
+  /** The relay's last outcome per log (`kt.status`), the witness's policy it saw (and from which URL), the pending retry. */
+  kt_relay: defineTable({
+    logId: v.string(),
+    at: v.number(),
+    status: v.string(),
+    code: v.optional(v.string()),
+    reason: v.optional(v.string()),
+    witnessSize: v.optional(v.number()),
+    attempt: v.number(),
+    retryAt: v.optional(v.number()),
+    policy: v.optional(v.any()),
+    /** The witness URL the policy came from: after a witness change, the old one's policy no longer applies. */
+    policyUrl: v.optional(v.string()),
+    /** When the relay read that policy (its own clock): an older read never replaces a newer one (overlapping relays). */
+    policyReadAt: v.optional(v.number()),
+    mismatch: v.optional(v.string()),
+  }).index("by_log", ["logId"]),
+};
+
+// ------------------------------------------------------------------------------------------- the rows
+
+type Row = Record<string, unknown> & { _id: string };
+interface Range {
+  eq(field: string, value: unknown): Range;
+  gte(field: string, value: unknown): Range;
+  lte(field: string, value: unknown): Range;
+}
+interface LooseQuery {
+  withIndex(name: string, f?: (q: Range) => Range): LooseQuery;
+  order(o: "asc" | "desc"): LooseQuery;
+  first(): Row | null;
+  collect(): Row[];
+  take(n: number): Row[];
+}
+interface LooseReader {
+  query(table: string): LooseQuery;
+}
+interface LooseDb extends LooseReader {
+  insert(table: string, doc: Record<string, unknown>): string;
+  patch(id: string, doc: Record<string, unknown>): void;
+  replace(id: string, doc: Record<string, unknown>): void;
+  delete(id: string): void;
+}
+type RootConfig = { directoryMode?: "replicated" | "sharded"; orgResetWithoutQuorum?: { delayMs: number }; kt?: KtConfig };
+type KtCtx = { db: unknown; now: number; component?: { config?: unknown }; scheduler?: { runAfter(ms: number, fn: string, args: unknown): unknown } };
+
+const rootOf = (ctx: KtCtx): RootConfig => (ctx.component?.config as RootConfig | undefined) ?? {};
+const configOf = (ctx: KtCtx): KtConfig | undefined => rootOf(ctx).kt;
+const toEntry = (r: Record<string, unknown>): MapEntry => ({ chainGen: r.chainGen as number, latestSeq: r.latestSeq as number, latestSigchainHash: r.latestSigchainHash as Bytes, entryTimestamp: r.entryTimestamp as number, genTimestamp: r.genTimestamp as number });
+const entryRow = (e: MapEntry) => ({ chainGen: e.chainGen, latestSeq: e.latestSeq, latestSigchainHash: e.latestSigchainHash, entryTimestamp: e.entryTimestamp, genTimestamp: e.genTimestamp });
+
+/** The install's bounds (the byte bounds from the witness's body limit). */
+export function ktLimitsOf(cfg: KtConfig | undefined): KtLimits {
+  if (cfg?.witnessMaxBodyBytes === undefined && cfg?.linksPerGeneration === undefined) return KT_LIMITS;
+  const links = cfg.linksPerGeneration;
+  return {
+    ...KT_LIMITS,
+    ...(cfg.witnessMaxBodyBytes !== undefined ? ktByteLimits(cfg.witnessMaxBodyBytes) : {}),
+    ...(links !== undefined && Number.isSafeInteger(links) && links >= 1 ? { linksPerGeneration: Math.min(links, KT_LIMITS.linksPerGeneration) } : {}),
+  };
+}
+/** The install's admission policy (`ktAssertionRefusal`): the witness's, and the clients'. */
+const admissionOf = (cfg: KtConfig): KtAdmissionPolicy => ({
+  ...(cfg.idpKeys ? { idpKeys: cfg.idpKeys } : {}),
+  ...(cfg.requireInitAssertion !== undefined ? { requireInitAssertion: cfg.requireInitAssertion } : {}),
+  ...(cfg.legacyUntil !== undefined ? { legacyUntil: cfg.legacyUntil } : {}),
+});
+/** The `orgResetWithoutQuorum` valve is on (a `delayMs` of at least `E2EE_MIN_RESET_DELAY_MS`, 1 hour, as `component.ts` requires). */
+const valveOn = (root: RootConfig): boolean => root.orgResetWithoutQuorum !== undefined && Number.isSafeInteger(root.orgResetWithoutQuorum.delayMs) && root.orgResetWithoutQuorum.delayMs >= 60 * 60 * 1000;
+/** The policy the install's witness must have (`ktPolicyMismatch` against its `GET /policy`). */
+export function ktInstallPolicy(root: RootConfig): KtWitnessPolicy {
+  return ktWitnessPolicy({
+    directoryMode: root.directoryMode ?? "replicated",
+    ...(root.kt?.idpKeys ? { idpKeys: root.kt.idpKeys } : {}),
+    ...(root.kt?.requireInitAssertion !== undefined ? { requireInitAssertion: root.kt.requireInitAssertion } : {}),
+    orgResetWithoutQuorum: valveOn(root),
+    ...(root.kt?.legacyUntil !== undefined ? { legacyUntil: root.kt.legacyUntil } : {}),
+    costPerSubmission: ktLimitsOf(root.kt).costPerSubmission,
+    maxBodyBytes: root.kt?.witnessMaxBodyBytes ?? KT_WITNESS_MAX_BODY_BYTES,
+    epochsPerSubmission: ktLimitsOf(root.kt).epochsPerSubmission,
+    updatesPerEpoch: ktLimitsOf(root.kt).updatesPerEpoch,
+    linksPerUpdate: ktLimitsOf(root.kt).linksPerStep,
+  });
+}
+
+/**
+ * What a batch applies (SF3 of the third review) and why it may publish nothing (`gate`). Without a witness: the
+ * install's policy and bounds. With one: nothing before its policy is seen (`policy`), nor with a witness of the other
+ * `directoryMode` or bounds under one epoch's (`directoryMode`, `limits`); else the STRICTER of the two policies
+ * (`ktStricterPolicy`: a step only the witness refuses blocks that entity only) and the install's bounds hardened by
+ * the witness's (`ktHardenedLimits`, N5). A difference stays a `mismatch` in `kt.status` for the operator.
+ */
+function batchPolicy(ctx: KtCtx, logId: string): { policy: KtStepPolicy; limits: KtLimits; gate: "policy" | "directoryMode" | "limits" | null } {
+  const root = rootOf(ctx);
+  const cfg = root.kt;
+  const policy: KtStepPolicy = { admission: cfg ? admissionOf(cfg) : {}, ...(valveOn(root) ? { orgResetWithoutQuorum: true } : {}) };
+  const limits = ktLimitsOf(cfg);
+  if (!cfg?.witnessUrl) return { policy, limits, gate: null };
+  const seen = seenPolicy(ctx, logId);
+  if (!seen) return { policy, limits, gate: "policy" };
+  const strict = ktStricterPolicy(policy, seen, root.directoryMode ?? "replicated");
+  if (!strict) return { policy, limits, gate: "directoryMode" };
+  const hard = ktHardenedLimits(limits, seen);
+  if (!hard) return { policy, limits, gate: "limits" };
+  return { policy: strict, limits: hard, gate: null };
+}
+
+/** The chain table of a log (`org:` → `org_sigchain`; `users` → `user_sigchain`; `users:` → `dir_user_sigchain`). */
+function chainTable(logId: string): { table: string; key: string } {
+  if (logId.startsWith("org:")) return { table: "org_sigchain", key: "orgId" };
+  if (logId.startsWith("users:")) return { table: "dir_user_sigchain", key: "userId" };
+  return { table: "user_sigchain", key: "userId" };
+}
+
+const logRow = (db: LooseReader, logId: string) =>
+  db
+    .query("kt_log")
+    .withIndex("by_log", (q) => q.eq("logId", logId))
+    .first();
+const relayRow = (db: LooseReader, logId: string) =>
+  db
+    .query("kt_relay")
+    .withIndex("by_log", (q) => q.eq("logId", logId))
+    .first();
+
+/** Counts what goes through a db (documents read, writes): `KtLogStore.meter`. */
+function metered<D extends LooseReader>(db: D, m: { reads: number; writes: number }): D {
+  const wrapQuery = (q: LooseQuery): LooseQuery => ({
+    withIndex: (n, f) => wrapQuery(q.withIndex(n, f)),
+    order: (o) => wrapQuery(q.order(o)),
+    first: () => {
+      m.reads += 1;
+      return q.first();
+    },
+    collect: () => {
+      const r = q.collect();
+      m.reads += Math.max(1, r.length);
+      return r;
+    },
+    take: (n) => {
+      const r = q.take(n);
+      m.reads += Math.max(1, r.length);
+      return r;
+    },
+  });
+  const w = db as unknown as Partial<LooseDb>;
+  const out: LooseDb = {
+    query: (t) => wrapQuery(db.query(t)),
+    insert: (t, d) => (m.writes++, w.insert!(t, d)),
+    patch: (id, d) => (m.writes++, w.patch!(id, d)),
+    replace: (id, d) => (m.writes++, w.replace!(id, d)),
+    delete: (id) => (m.writes++, w.delete!(id)),
+  };
+  return out as unknown as D;
+}
+
+/**
+ * The log engine's store and chain source over the component's rows (`writable` null for queries). The SMT is
+ * cached by path for the whole call: a node is read at most once and, when changed, written once (`flush`).
+ */
+function rowsOf(db0: LooseReader, logId: string, writable: boolean, ctx: KtCtx): KtLogStore & KtChainSource {
+  const m = { reads: 0, writes: 0 };
+  const db = metered(db0, m);
+  const w = () => {
+    if (!writable) throw cryptoFailed("internal");
+    return db as unknown as LooseDb;
+  };
+  // Path → the row's id (null: no row; undefined: never read) and the node; dirty ones are written by `flush`.
+  const cache = new Map<string, { id: string | null | undefined; node: SmtNode | null; dirty: boolean }>();
+  const readPath = (path: string) =>
+    db
+      .query("kt_smt")
+      .withIndex("by_path", (q) => q.eq("logId", logId).eq("path", path))
+      .first();
+  const smt: SmtStore & { flush(): void } = {
+    get(path) {
+      const c = cache.get(path);
+      if (c) return c.node;
+      const r = readPath(path);
+      const node: SmtNode | null = !r ? null : r.kind === "leaf" ? { kind: "leaf", hash: r.hash as Bytes, key: r.key as Bytes, valueHash: r.valueHash as Bytes } : { kind: "node", hash: r.hash as Bytes };
+      cache.set(path, { id: r ? r._id : null, node, dirty: false });
+      return node;
+    },
+    put(path, node: SmtNode) {
+      w();
+      const c = cache.get(path);
+      if (c) {
+        if (!c.dirty) m.writes++;
+        c.node = node;
+        c.dirty = true;
+        return;
+      }
+      // A path never read (below the old terminal): its row is looked up once, when flushed.
+      m.writes++;
+      m.reads++;
+      cache.set(path, { id: undefined, node, dirty: true });
+    },
+    flush() {
+      for (const [path, c] of cache) {
+        if (!c.dirty || !c.node) continue;
+        const n = c.node;
+        const doc = n.kind === "leaf" ? { logId, path, kind: "leaf", hash: n.hash, key: n.key, valueHash: n.valueHash } : { logId, path, kind: "node", hash: n.hash };
+        const id = c.id === undefined ? (db0.query("kt_smt").withIndex("by_path", (q) => q.eq("logId", logId).eq("path", path)).first()?._id ?? null) : c.id;
+        const raw = db0 as unknown as LooseDb;
+        if (id) raw.replace(id, doc);
+        else c.id = raw.insert("kt_smt", doc);
+        c.dirty = false;
+      }
+    },
+  };
+  const { table, key } = chainTable(logId);
+  const chainRow = (entity: string, chainGen?: number, seq?: number) =>
+    db
+      .query(table)
+      .withIndex("by_pos", (q) => {
+        let r = q.eq(key, entity);
+        if (chainGen !== undefined) r = r.eq("chainGen", chainGen);
+        if (seq !== undefined) r = r.eq("seq", seq);
+        return r;
+      })
+      .order("desc")
+      .first();
+  const head = (r: Row | null): KtHead | null => (r ? { chainGen: r.chainGen as number, seq: r.seq as number, hash: r.hash as Bytes } : null);
+  const byEntity = (t: string, chain: SigchainName, entity: string) =>
+    db
+      .query(t)
+      .withIndex("by_entity", (q) => q.eq("logId", logId).eq("chain", chain).eq("entity", entity))
+      .first();
+  const entryIds = new Map<string, string | null>();
+  const entryKey = (chain: string, entity: string) => `${chain}\u0000${entity}`;
+  return {
+    smt,
+    meter: () => ({ ...m }),
+    flush: () => smt.flush(),
+    state(): KtLogState | null {
+      const r = logRow(db, logId);
+      if (!r || (r.treeSize as number) === 0) return null;
+      const sth: SignedSth | null = r.sthSig
+        ? { logId, treeSize: r.treeSize as number, logRoot: r.logRoot as Bytes, mapRoot: r.mapRoot as Bytes, timestamp: r.timestamp as number, logKey: { suite: r.sthSuite as SignatureSuite, publicKey: r.sthKey as Bytes }, sig: r.sthSig as Bytes }
+        : null;
+      return { logId, treeSize: r.treeSize as number, logRoot: r.logRoot as Bytes, mapRoot: r.mapRoot as Bytes, timestamp: r.timestamp as number, sth };
+    },
+    setState(s) {
+      const r = logRow(db, logId);
+      const doc = { logId, treeSize: s.treeSize, logRoot: s.logRoot, mapRoot: s.mapRoot, timestamp: s.timestamp, ...(s.sth ? { sthSuite: s.sth.logKey.suite, sthKey: s.sth.logKey.publicKey, sthSig: s.sth.sig } : {}) };
+      if (r) w().patch(r._id, doc);
+      else w().insert("kt_log", { ...doc, scheduled: false });
+    },
+    logNode: (level, index) => {
+      const r = db
+        .query("kt_log_nodes")
+        .withIndex("by_pos", (q) => q.eq("logId", logId).eq("level", level).eq("index", index))
+        .first();
+      if (!r) throw cryptoFailed("internal");
+      return r.hash as Bytes;
+    },
+    putLogNode(level, index, hash) {
+      w().insert("kt_log_nodes", { logId, level, index, hash });
+    },
+    epoch(index): KtLogLeaf | null {
+      const r = db
+        .query("kt_epochs")
+        .withIndex("by_index", (q) => q.eq("logId", logId).eq("index", index))
+        .first();
+      return r ? { index, mapRoot: r.mapRoot as Bytes, timestamp: r.timestamp as number } : null;
+    },
+    putEpoch(leaf) {
+      w().insert("kt_epochs", { logId, index: leaf.index, mapRoot: leaf.mapRoot, timestamp: leaf.timestamp });
+    },
+    entry(chain, entity) {
+      const r = db
+        .query("kt_entries")
+        .withIndex("by_entity", (q) => q.eq("logId", logId).eq("chain", chain).eq("entity", entity))
+        .first();
+      entryIds.set(entryKey(chain, entity), r ? r._id : null);
+      return r ? toEntry(r) : null;
+    },
+    putEntry(chain, entity, e) {
+      const k = entryKey(chain, entity);
+      const known = entryIds.get(k);
+      const id =
+        known !== undefined
+          ? known
+          : (db
+              .query("kt_entries")
+              .withIndex("by_entity", (q) => q.eq("logId", logId).eq("chain", chain).eq("entity", entity))
+              .first()?._id ?? null);
+      if (id) w().patch(id, entryRow(e));
+      else entryIds.set(k, w().insert("kt_entries", { logId, chain, entity, ...entryRow(e) }));
+    },
+    updates(index): KtStoredUpdate[] {
+      return db
+        .query("kt_updates")
+        .withIndex("by_epoch", (q) => q.eq("logId", logId).eq("index", index))
+        .collect()
+        .map((r) => ({ chain: r.chain as SigchainName, entity: r.entity as string, old: r.old ? toEntry(r.old as Record<string, unknown>) : null, next: toEntry(r.next as Record<string, unknown>), proof: r.proof as Bytes }));
+    },
+    putUpdate(index, ord, u) {
+      w().insert("kt_updates", { logId, index, ord, chain: u.chain, entity: u.entity, ...(u.old ? { old: entryRow(u.old) } : {}), next: entryRow(u.next), proof: u.proof });
+    },
+    signingKey() {
+      const r = db
+        .query("kt_log_keys")
+        .withIndex("by_log", (q) => q.eq("logId", logId))
+        .first();
+      if (r) return { suite: r.suite as SignatureSuite, secretKey: r.secretKey as Bytes };
+      const suite = configOf(ctx)?.suite ?? "classic";
+      const k = generateSigningKeyPair(suite);
+      w().insert("kt_log_keys", { logId, suite, secretKey: k.secretKey });
+      return { suite, secretKey: k.secretKey };
+    },
+    checkpoint(chain, entity) {
+      const r = byEntity("kt_state", chain, entity);
+      return r ? (r.checkpoint as SigchainCheckpoint) : null;
+    },
+    putCheckpoint(chain, entity, cp) {
+      const r = byEntity("kt_state", chain, entity);
+      if (r) w().patch(r._id, { checkpoint: cp });
+      else w().insert("kt_state", { logId, chain, entity, checkpoint: cp });
+    },
+    held(chain, entity): KtHeld | null {
+      const r = byEntity("kt_blocked", chain, entity);
+      return r ? { chainGen: r.chainGen as number, seq: r.seq as number } : null;
+    },
+    // KtChainSource
+    head: (_chain, entity) => head(chainRow(entity)),
+    genHead: (_chain, entity, chainGen) => head(chainRow(entity, chainGen)),
+    linkHead: (_chain, entity, chainGen, seq) => head(chainRow(entity, chainGen, seq)),
+    links: (_chain, entity, chainGen, fromSeq, toSeq): SignedLink[] =>
+      toSeq < fromSeq
+        ? []
+        : db
+            .query(table)
+            .withIndex("by_pos", (q) => q.eq(key, entity).eq("chainGen", chainGen).gte("seq", fromSeq).lte("seq", toSeq))
+            .order("asc")
+            .take(toSeq - fromSeq + 1)
+            .map((r) => ({ body: r.body as Bytes, sigs: r.sigs as Bytes[] })),
+  };
+}
+
+// ------------------------------------------------------------------------------------------ the append hooks
+
+/**
+ * The witness's policy as `kt.submit` last saw it for this log, from the witness configured NOW (null: not seen yet,
+ * or seen from another witness: a replaced witness's policy never applies to the new one).
+ */
+function seenPolicy(ctx: KtCtx, logId: string): KtWitnessPolicy | null {
+  if (!configOf(ctx)?.witnessUrl) return null;
+  const r = relayRow(ctx.db as LooseReader, logId);
+  const p = r?.policy;
+  if (typeof p !== "object" || p === null) return null;
+  return r?.policyUrl === configOf(ctx)?.witnessUrl ? (p as KtWitnessPolicy) : null;
+}
+
+/**
+ * The admission policy and time the `append` checks a user generation's first link with: the install's (never the
+ * legacy window), stricter where the witness's seen policy is, at the latest time the link can be published.
+ */
+function appendAdmission(ctx: KtCtx, cfg: KtConfig, seen: KtWitnessPolicy | null): { policy: KtAdmissionPolicy; at: number } {
+  const { legacyUntil: _legacy, ...policy } = admissionOf(cfg);
+  if (seen?.requireInitAssertion === true) policy.requireInitAssertion = true;
+  return { policy, at: ctx.now + (cfg.batchDelayMs ?? DEFAULT_BATCH_DELAY_MS) + KT_ASSERTION_MARGIN_MS };
+}
+
+/**
+ * The server's check of a user generation's first link (`init` / `recovery_reset`) with `config.kt`: the witness's
+ * own rule (`ktAssertionRefusal`) at the latest time the link can be published (`now + batchDelayMs +
+ * KT_ASSERTION_MARGIN_MS`; never the legacy window: a new link always carries its assertion), and, once `kt.submit`
+ * saw the witness's policy, its stricter parts (an `init` assertion it requires; an issuer key it must hold too). True
+ * when refused. A no-op without `config.kt`.
+ */
+export function ktAssertionRefused(ctx: KtCtx, link: ParsedLink, logId?: string): boolean {
+  const cfg = configOf(ctx);
+  if (!cfg || link.chain !== "user" || link.seq !== 1) return false;
+  const e = link.event as UserEvent;
+  if (e.type !== "recovery_reset" && e.type !== "init") return false;
+  const seen = logId ? seenPolicy(ctx, logId) : null;
+  const { policy, at } = appendAdmission(ctx, cfg, seen);
+  if (ktAssertionRefusal(e, { entity: link.entity, chainGen: link.chainGen }, policy, at) !== null) return true;
+  // The witness must hold the issuer's key too (same keyId), or it would refuse the epoch.
+  const a = e.assertion;
+  if (seen && a && cfg.idpKeys?.[a.issuer]) return seen.idpKeyIds?.[a.issuer] !== hex(signingKeyId(cfg.idpKeys[a.issuer]!));
+  return false;
+}
+
+/**
+ * With `config.kt`, an org `recovery_reset` WITHOUT its quorum (the `orgResetWithoutQuorum` valve) is refused when
+ * the witness `kt.submit` reached does not take one (`orgResetWithoutQuorum: false` in its policy): it would refuse
+ * that epoch forever. Unknown (not relayed yet): allowed, the README's pairing applies.
+ */
+export function ktValveRefused(ctx: KtCtx, logId: string): boolean {
+  if (!configOf(ctx)) return false;
+  const seen = seenPolicy(ctx, logId);
+  return seen !== null && seen.orgResetWithoutQuorum !== true;
+}
+
+const PUBLISH = "kt:publish";
+const SUBMIT = "kt:submit";
+const RELAYED = "kt:relayed";
+const CONFIRM = "kt:confirmCreator";
+
+/**
+ * An org's first link of a generation with `config.kt` and the replicated directory (the `users` replica is in every
+ * shard): its `creatorMasterKey` must be the creator's current Master Identity Key or their generation's root, as the
+ * directory holds them. True when refused. (Sharded directory, or a replica that has no copy yet: nothing to compare
+ * here; the batch waits for the witness to confirm the key instead.)
+ */
+function creatorRefused(ctx: KtCtx, logId: string, e: Extract<OrgEvent, { type: "org_init" | "recovery_reset" }>): boolean {
+  if (rootOf(ctx).directoryMode === "sharded") return false;
+  const db = ctx.db as LooseReader;
+  const sum = db
+    .query("users")
+    .withIndex("by_user", (q) => q.eq("userId", e.creatorUserId))
+    .first();
+  // No copy yet (the replica lags a brand-new user): nothing to compare; the batch waits for the witness anyway.
+  if (!sum) return false;
+  const kid = signingKeyId(e.creatorMasterKey);
+  if (constantTimeEqual(sum.masterKeyId as Bytes, kid)) return false;
+  const first = db
+    .query("user_sigchain")
+    .withIndex("by_pos", (q) => q.eq("userId", e.creatorUserId).eq("chainGen", sum.chainGen as number).eq("seq", 1))
+    .first();
+  let rootMatches = false;
+  try {
+    const root = first ? (parseSigchainLink({ body: first.body as Bytes, sigs: first.sigs as Bytes[] }, "user").event as { masterKey?: SignatureKey }).masterKey : undefined;
+    rootMatches = root !== undefined && constantTimeEqual(signingKeyId(root), kid);
+  } catch {
+    rootMatches = false;
+  }
+  if (rootMatches) return false;
+  // Neither: the replica may only lag the creator's own chain (an `upgrade_pq` or a reset just appended). With a
+  // witness, an org the log never mapped waits for the witness to confirm the key (`kt_waiting`, nothing published
+  // before; a wrong key's way out is an org reset naming the right one, its first entry). An ADMITTED org's reset is
+  // still refused: waiting would hold the org's log until the key is admitted (retry once the replica has it).
+  if (configOf(ctx)?.witnessUrl) {
+    const mapped = db
+      .query("kt_entries")
+      .withIndex("by_entity", (q) => q.eq("logId", logId).eq("chain", "org").eq("entity", e.orgId))
+      .first();
+    if (!mapped) return false;
+  }
+  return true;
+}
+
+/**
+ * Called by every chain append of the component (same transaction, after the insert and after the append's own rule
+ * checks, `checkUserLink` / `checkOrgLink`: a refusal aborts it): an org creator's key (`creator`), a `jti` another generation
+ * start of the log took (`replay`), the generation's length (`links`); then records the `jti`, marks the entity pending
+ * and schedules a batch if none is (and, for a new log with a witness, a relay that fetches the witness's policy
+ * before the first batch). Returns the refusal, or null. A no-op unless the install sets `config.kt`. 2–3 rows the
+ * first time an entity is pending in a batch window.
+ */
+export function ktOnAppend(ctx: KtCtx, logId: string, chain: SigchainName, entity: string, link?: ParsedLink, checkpointBytes?: number): string | null {
+  const cfg = configOf(ctx);
+  if (!cfg) return null;
+  const db = ctx.db as LooseDb;
+  let prio = 1;
+  if (link) {
+    const limits = ktHardenedLimits(ktLimitsOf(cfg), seenPolicy(ctx, logId)) ?? ktLimitsOf(cfg);
+    if (link.seq > limits.linksPerGeneration) return "links";
+    // The generation's checkpoint bound (`ktCheckpointGrowth`, counted by the caller in `org_state` / the user
+    // summary): a link that could take it over the cap is refused here, so a batch never meets a checkpoint it cannot
+    // store (B1 of the third review: the engine's 2 MiB per document, the witness's 2 MB SQLite row). A reset starts
+    // the count again.
+    if (checkpointBytes !== undefined && checkpointBytes > KT_CHECKPOINT_MAX_BYTES) return "checkpoint";
+    // One link alone must fit an epoch (`epochBytes`, from the witness's body cap): a bigger one would be an epoch the
+    // witness refuses (413) at the same size forever. Only a non-default `limits.linkBody` reaches this.
+    if (ktLinkBytes(link) > limits.epochBytes) return "size";
+    if (link.seq === 1) {
+      prio = 0;
+      const e = link.event as UserEvent | OrgEvent;
+      if (chain === "org" && (e.type === "org_init" || e.type === "recovery_reset") && creatorRefused(ctx, logId, e as Extract<OrgEvent, { type: "org_init" | "recovery_reset" }>)) return "creator";
+      // The reset of an org blocked midway in the generation it replaces (SF4): the batch counts its quorum against the
+      // admins of the checkpoint it holds (the admitted head), the server above against the real head's. Refused here
+      // when the batch's own check would block it (`reset`), so the admins can name approvers both count, or use the
+      // valve, before the generation is taken.
+      if (chain === "org" && e.type === "recovery_reset" && link.chainGen > 1 && heldResetRefused(ctx, logId, entity, link)) return "reset";
+      // Only an assertion the append's own admission check verified reserves its `jti` (`ktCheckedAssertion`, as the
+      // batch does): an unchecked optional one on an `init` never takes a `jti` another generation will need.
+      const a = chain === "user" ? ktCheckedAssertion(e as UserEvent, appendAdmission(ctx, cfg, seenPolicy(ctx, logId)).policy, ctx.now) : null;
+      if (a) {
+        const taken = db
+          .query("kt_jtis")
+          .withIndex("by_jti", (q) => q.eq("logId", logId).eq("issuer", a.issuer).eq("jti", a.jti))
+          .first();
+        if (taken && !(taken.entity === entity && taken.chainGen === link.chainGen)) return "replay";
+        if (!taken) db.insert("kt_jtis", { logId, issuer: a.issuer, jti: a.jti, entity, chainGen: link.chainGen });
+      }
+    }
+  }
+  const p = db
+    .query("kt_pending")
+    .withIndex("by_entity", (q) => q.eq("logId", logId).eq("chain", chain).eq("entity", entity))
+    .first();
+  if (!p) db.insert("kt_pending", { logId, chain, entity, prio });
+  else if ((p.prio as number) > prio) db.patch(p._id, { prio });
+  // A new link of an entity waiting for its creator: back to pending (the batch decides again).
+  const waiting = db
+    .query("kt_waiting")
+    .withIndex("by_entity", (q) => q.eq("logId", logId).eq("chain", chain).eq("entity", entity))
+    .first();
+  if (waiting) db.delete(waiting._id);
+  const r = logRow(db, logId);
+  const delay = cfg.batchDelayMs ?? DEFAULT_BATCH_DELAY_MS;
+  // Due at `scheduledAt + delay`; still not run `STALE_SCHEDULE_MS` after that: it failed, schedule it again, smaller.
+  if (r?.scheduled === true && ctx.now - ((r.scheduledAt as number | undefined) ?? 0) < delay + STALE_SCHEDULE_MS) return null;
+  const failures = r?.scheduled === true ? ((r.failures as number | undefined) ?? 0) + 1 : ((r?.failures as number | undefined) ?? 0);
+  if (r) db.patch(r._id, { scheduled: true, scheduledAt: ctx.now, failures });
+  else {
+    db.insert("kt_log", { logId, treeSize: 0, timestamp: 0, scheduled: true, scheduledAt: ctx.now, failures: 0 });
+    // The witness's policy before the first batch (the append gates above read it).
+    if (cfg.witnessUrl) ctx.scheduler?.runAfter(0, SUBMIT, { logId });
+  }
+  ctx.scheduler?.runAfter(delay, PUBLISH, { logId, ...(failures > 0 ? { shrink: failures } : {}) });
+  return null;
+}
+
+// ------------------------------------------------------------------------------------------------ functions
+
+const { query, mutation, action } = componentBuilders();
+const anyValue = v.any();
+
+/** Pending rows a batch reads (it maps what its budget allows; the rest stays pending, in order). */
+const PENDING_PER_BATCH = 512;
+
+/**
+ * What `kt.submit` reports to `kt.relayed`. `diverged`: the witness holds a head this log does not (`ahead`: a larger
+ * size, a log restored from an older backup; `equivocation`: another STH at the same size): an error for the
+ * operator, never retried nor reported as caught up.
+ */
+/** The policy differences the batch and relay adapt to (`ktHardenedLimits`: the smaller bound wins), never a gate. */
+const HARDENING: ReadonlySet<string> = new Set(["costPerSubmission", "maxBodyBytes", "epochsPerSubmission", "updatesPerEpoch", "linksPerUpdate"]);
+
+type RelayOutcome = {
+  status: "ok" | "backlog" | "unavailable" | "refused" | "config" | "diverged";
+  code?: string;
+  reason?: string;
+  witnessSize?: number;
+  policy?: KtWitnessPolicy;
+  mismatch?: string;
+  /** The witness answered, but not its policy (`GET /policy` failed or was malformed). */
+  policyFailed?: boolean;
+  /** When `policy` was read (the action's clock). */
+  policyReadAt?: number;
+};
+
+/** Two STHs state the same head (size, roots, time, log key; the signature aside: a hybrid one is randomized). */
+const sameStatement = (x: SignedSth, y: SignedSth): boolean =>
+  x.treeSize === y.treeSize &&
+  x.timestamp === y.timestamp &&
+  constantTimeEqual(x.logRoot, y.logRoot) &&
+  constantTimeEqual(x.mapRoot, y.mapRoot) &&
+  x.logKey.suite === y.logKey.suite &&
+  constantTimeEqual(x.logKey.publicKey, y.logKey.publicKey);
+
+/** Whether the batch would block this org reset now (its log holds the replaced generation blocked midway). */
+function heldResetRefused(ctx: KtCtx, logId: string, entity: string, link: ParsedLink): boolean {
+  const db = ctx.db as LooseReader;
+  const byEntity = (t: string) =>
+    db
+      .query(t)
+      .withIndex("by_entity", (q) => q.eq("logId", logId).eq("chain", "org").eq("entity", entity))
+      .first();
+  const held = byEntity("kt_blocked");
+  if (!held || (held.chainGen as number) !== link.chainGen - 1) return false;
+  const entry = byEntity("kt_entries");
+  const st = byEntity("kt_state");
+  if (!entry || !st || (entry.chainGen as number) !== link.chainGen - 1) return false;
+  const v = ktCheckStep(st.checkpoint as SigchainCheckpoint, "org", entity, toEntry(entry), { chainGen: link.chainGen, latestSeq: 1, latestSigchainHash: link.hash }, [{ body: link.body, sigs: link.sigs }], batchPolicy(ctx, logId).policy, ctx.now);
+  return !v.ok;
+}
+
+/** The waiting org steps' creator keys of `userId` (what `kt.confirmCreator` asks the witness about), distinct. */
+function waitingKeys(db: LooseReader, logId: string, userId: string): { rows: Row[]; keyIds: Bytes[] } {
+  const rows = db
+    .query("kt_waiting")
+    .withIndex("by_creator", (q) => q.eq("logId", logId).eq("creatorUserId", userId))
+    .collect();
+  const keyIds: Bytes[] = [];
+  for (const r of rows) if (!keyIds.some((k) => constantTimeEqual(k, r.creatorKeyId as Bytes))) keyIds.push(r.creatorKeyId as Bytes);
+  return { rows, keyIds };
+}
+
+/**
+ * Starts the creator's confirmation chain unless one is alive (`kt_confirm`: one per creator, N1 of the third
+ * review). A chain whose due run is `CONFIRM_STALE_MS` late failed and is replaced (a new token: the old one stops).
+ */
+function startConfirm(ctx: KtCtx, logId: string, userId: string): void {
+  const db = ctx.db as LooseDb;
+  const row = db
+    .query("kt_confirm")
+    .withIndex("by_user", (q) => q.eq("logId", logId).eq("userId", userId))
+    .first();
+  if (row && ctx.now <= (row.due as number) + CONFIRM_STALE_MS) return;
+  const token = `${ctx.now}`;
+  if (row) db.replace(row._id, { logId, userId, token, due: ctx.now });
+  else db.insert("kt_confirm", { logId, userId, token, due: ctx.now });
+  ctx.scheduler?.runAfter(0, CONFIRM, { logId, userId, token, keyIds: waitingKeys(db, logId, userId).keyIds.slice(0, 16) });
+}
+
+/** The relay's witness client (`config.kt.witnessUrl`, the env's secret, the timeout), or why there is none. */
+function relayWitness(cfg: KtConfig, env: Record<string, unknown> | undefined): KeyTransparencyWitness | "url" | "secret" | null {
+  const url = cfg.witnessUrl;
+  if (!url) return null;
+  const secret = env?.[cfg.witnessSecretEnv ?? KT_WITNESS_SECRET_ENV];
+  // The reference witness refuses an anonymous submitter: without the secret, nothing to retry until it is set.
+  if (typeof secret !== "string" || secret.length === 0) return "secret";
+  const timeoutMs = cfg.witnessTimeoutMs !== undefined && Number.isSafeInteger(cfg.witnessTimeoutMs) && cfg.witnessTimeoutMs > 0 ? cfg.witnessTimeoutMs : ktWitnessTimeoutMs(KT_LIMITS.costPerSubmission);
+  try {
+    return httpWitness(url, { headers: { authorization: `Bearer ${secret}` }, timeoutMs });
+  } catch {
+    return "url";
+  }
+}
+
+/** The `kt.*` functions of `e2eeComponent`. */
+export const ktFunctions = {
+  /**
+   * Runs one batch for `logId` in this shard (scheduled by the append hook; also callable to publish now). Returns the
+   * epochs published, the entities it left pending, those it blocked or set waiting, and whether more are pending
+   * (then another batch is already scheduled). `shrink`: the budget is halved that many times (a rescheduled failed
+   * batch), never below `KT_BATCH_FLOOR`, and kept for the follow-up batches until one publishes.
+   */
+  publish: mutation({
+    args: { logId: v.string(), shrink: v.optional(v.number()) },
+    returns: v.object({ epochs: v.number(), pending: v.number(), blocked: v.number(), waiting: v.number(), more: v.boolean(), treeSize: v.number() }),
+    handler: (ctx, a) => {
+      const c = ctx as unknown as KtCtx;
+      const db = c.db as LooseDb;
+      const cfg = rootOf(c).kt;
+      const bp = batchPolicy(c, a.logId);
+      if (bp.gate) {
+        // Nothing the witness's policy has not been seen to take is published (SF3): the pending rows stay, the relay
+        // fetches the policy (unless it is already retrying) and `kt.relayed` schedules a batch once it sees one.
+        const row = logRow(db, a.logId);
+        if (row) db.patch(row._id, { scheduled: false, scheduledAt: c.now, gate: bp.gate });
+        // Only a policy not seen yet asks the relay now; a seen one that gates (another `directoryMode`, lower limits)
+        // is re-read by the relay's own backoff, never by a batch (that would loop: publish ⇄ submit ⇄ relayed).
+        const relay = relayRow(db, a.logId);
+        if (bp.gate === "policy" && !(typeof relay?.retryAt === "number" && relay.retryAt > c.now)) c.scheduler?.runAfter(0, SUBMIT, { logId: a.logId });
+        const n = db.query("kt_pending").withIndex("by_order", (q) => q.eq("logId", a.logId)).take(PENDING_PER_BATCH).length;
+        return { epochs: 0, pending: n, blocked: 0, waiting: 0, more: false, treeSize: (row?.treeSize as number | undefined) ?? 0 };
+      }
+      const store = rowsOf(db, a.logId, true, c);
+      const shrink = Math.min(Math.max(0, Math.floor(a.shrink ?? 0)), 10);
+      // In arrival order, a generation's first link first (`prio` 0); a smaller batch reads fewer.
+      const pendingRows = db
+        .query("kt_pending")
+        .withIndex("by_order", (q) => q.eq("logId", a.logId))
+        .take(Math.max(8, PENDING_PER_BATCH >> shrink));
+      const scaled = (n: number, floor: number) => Math.max(floor, Math.floor(n / 2 ** shrink) - pendingRows.length);
+      const budget = { reads: scaled(KT_BATCH_BUDGET.reads, KT_BATCH_FLOOR.reads), writes: scaled(KT_BATCH_BUDGET.writes, KT_BATCH_FLOOR.writes) };
+      const confirmed = (userId: string, keyId: Bytes) =>
+        db
+          .query("kt_creators")
+          .withIndex("by_user", (q) => q.eq("logId", a.logId).eq("userId", userId))
+          .collect()
+          .some((r) => r.witnessUrl === cfg?.witnessUrl && constantTimeEqual(r.keyId as Bytes, keyId));
+      const res = publishBatch(
+        store,
+        store,
+        a.logId,
+        pendingRows.map((r) => ({ chain: r.chain as SigchainName, entity: r.entity as string })),
+        c.now,
+        {
+          limits: bp.limits,
+          budget,
+          admission: bp.policy.admission,
+          ...(bp.policy.orgResetWithoutQuorum ? { orgResetWithoutQuorum: true } : {}),
+          // With a witness, an org's first link of a generation waits for it to know the creator's key.
+          ...(cfg?.witnessUrl ? { creatorKnown: confirmed } : {}),
+          jtiTaken: (issuer, jti, _chain, entity, chainGen) => {
+            const t = db
+              .query("kt_jtis")
+              .withIndex("by_jti", (q) => q.eq("logId", a.logId).eq("issuer", issuer).eq("jti", jti))
+              .first();
+            return t !== null && !(t.entity === entity && t.chainGen === chainGen);
+          },
+          onJti: (x, _chain, entity, chainGen) => {
+            const t = db
+              .query("kt_jtis")
+              .withIndex("by_jti", (q) => q.eq("logId", a.logId).eq("issuer", x.issuer).eq("jti", x.jti))
+              .first();
+            if (!t) db.insert("kt_jtis", { logId: a.logId, issuer: x.issuer, jti: x.jti, entity, chainGen });
+          },
+        },
+      );
+      const key = (chain: unknown, entity: unknown) => `${chain as string}\u0000${entity as string}`;
+      const still = new Set(res.pending.map((p) => key(p.chain, p.entity)));
+      // Rows this batch read and finished (mapped up to the head, nothing to map, blocked or waiting) are done; the
+      // others, and every row it did not read, stay pending.
+      for (const r of pendingRows) if (!still.has(key(r.chain, r.entity))) db.delete(r._id);
+      const byEntity = (t: string, chain: string, entity: string) =>
+        db
+          .query(t)
+          .withIndex("by_entity", (q) => q.eq("logId", a.logId).eq("chain", chain).eq("entity", entity))
+          .first();
+      // A hold a newer generation superseded goes first; then the new holds, never below the one kept (a hold that
+      // moved down would let `nextStep` cycle between generations).
+      for (const x of res.cleared) {
+        const prev = byEntity("kt_blocked", x.chain, x.entity);
+        if (prev) db.delete(prev._id);
+      }
+      for (const b of res.blocked) {
+        const prev = byEntity("kt_blocked", b.chain, b.entity);
+        const kept = prev ? { chainGen: prev.chainGen as number, seq: prev.seq as number } : null;
+        if (kept && ktHigherHold(kept, b) === kept) continue;
+        const doc = { logId: a.logId, chain: b.chain, entity: b.entity, chainGen: b.chainGen, seq: b.seq, reason: b.reason, at: c.now };
+        if (prev) db.replace(prev._id, doc);
+        else db.insert("kt_blocked", doc);
+      }
+      for (const wt of res.waiting) {
+        const prev = byEntity("kt_waiting", wt.chain, wt.entity);
+        if (prev && !(prev.creatorUserId === wt.creatorUserId && constantTimeEqual(prev.creatorKeyId as Bytes, wt.creatorKeyId))) db.delete(prev._id);
+        if (!prev || prev.creatorUserId !== wt.creatorUserId || !constantTimeEqual(prev.creatorKeyId as Bytes, wt.creatorKeyId)) db.insert("kt_waiting", { logId: a.logId, chain: wt.chain, entity: wt.entity, creatorUserId: wt.creatorUserId, creatorKeyId: wt.creatorKeyId, at: c.now });
+      }
+      // One confirmation chain per creator, however many appends and batches meet it (N1).
+      for (const userId of new Set(res.waiting.map((w) => w.creatorUserId))) startConfirm(c, a.logId, userId);
+      const more =
+        db
+          .query("kt_pending")
+          .withIndex("by_order", (q) => q.eq("logId", a.logId))
+          .first() !== null;
+      const row = logRow(db, a.logId);
+      // A batch that publishes clears the failures; one that does not keeps them (and its smaller budget) while more is pending.
+      const failures = res.epochs > 0 || !more ? 0 : Math.max(shrink, (row?.failures as number | undefined) ?? 0);
+      if (row) db.patch(row._id, { scheduled: more, scheduledAt: c.now, failures, gate: undefined });
+      if (more) c.scheduler?.runAfter(0, PUBLISH, { logId: a.logId, ...(failures > 0 ? { shrink: failures } : {}) });
+      if (res.epochs > 0 && cfg?.witnessUrl) c.scheduler?.runAfter(0, SUBMIT, { logId: a.logId });
+      return { epochs: res.epochs, pending: res.pending.length, blocked: res.blocked.length, waiting: res.waiting.length, more, treeSize: res.state?.treeSize ?? 0 };
+    },
+  }),
+  /** The log's latest STH (null before the first batch). */
+  sth: query({
+    args: { logId: v.string() },
+    returns: anyValue,
+    handler: (ctx, a) => rowsOf((ctx as unknown as KtCtx).db as LooseReader, a.logId, false, ctx as unknown as KtCtx).state()?.sth ?? null,
+  }),
+  /**
+   * What a client verifies an entity's head with (`verifyWithKt`): the latest STH, its last leaf and inclusion proof,
+   * the entity's map proof and entry, and the consistency proof from `fromSize` (the client's pinned size).
+   */
+  proof: query({
+    args: { logId: v.string(), chain: v.union(v.literal("user"), v.literal("org")), entity: v.string(), fromSize: v.optional(v.number()) },
+    returns: anyValue,
+    handler: (ctx, a) => proofBundle(rowsOf((ctx as unknown as KtCtx).db as LooseReader, a.logId, false, ctx as unknown as KtCtx), a.chain, a.entity, a.fromSize),
+  }),
+  /** A consistency proof between two sizes (gossip between clients holding different STHs). */
+  consistency: query({
+    args: { logId: v.string(), from: v.number(), to: v.number() },
+    returns: v.array(v.bytes()),
+    handler: (ctx, a) => consistencyBetween(rowsOf((ctx as unknown as KtCtx).db as LooseReader, a.logId, false, ctx as unknown as KtCtx), a.from, a.to),
+  }),
+  /**
+   * What a witness admits from `fromSize` (its `highestSth.treeSize`), bounded (`KtLimits.costPerSubmission`: the
+   * links it carries, counted before reading them): relay it as is.
+   */
+  submission: query({
+    args: { logId: v.string(), fromSize: v.number() },
+    returns: anyValue,
+    handler: (ctx, a) => {
+      const c = ctx as unknown as KtCtx;
+      const store = rowsOf(c.db as LooseReader, a.logId, false, c);
+      const limits = ktLimitsOf(configOf(c));
+      return submissionFrom(store, store, a.logId, a.fromSize, ktHardenedLimits(limits, seenPolicy(c, a.logId)) ?? limits);
+    },
+  }),
+  /**
+   * What the operator watches per log: the last relay (status, the witness's refusal code and reason, the witness's
+   * size, a policy mismatch with the install, `diverged` when the witness holds a head this log does not), why
+   * batches publish nothing (`gate`), pending entities (counted up to 1000), blocked ones and the ones waiting for
+   * their creator (first 100 each). With `kt.legacyUntil` and epochs the witness has not admitted yet, `legacy` says
+   * until when the witness still applies the legacy rule (`deadline`): an epoch that reaches it later is refused.
+   */
+  status: query({
+    args: { logId: v.string() },
+    returns: anyValue,
+    handler: (ctx, a) => {
+      const db = (ctx as unknown as KtCtx).db as LooseReader;
+      const r = relayRow(db, a.logId);
+      const relay = r ? { at: r.at, status: r.status, code: r.code, reason: r.reason, witnessSize: r.witnessSize, attempt: r.attempt, retryAt: r.retryAt, mismatch: r.mismatch } : null;
+      const pending = db.query("kt_pending").withIndex("by_order", (q) => q.eq("logId", a.logId)).take(1000).length;
+      const blocked = db
+        .query("kt_blocked")
+        .withIndex("by_entity", (q) => q.eq("logId", a.logId))
+        .take(100)
+        .map((b) => ({ chain: b.chain, entity: b.entity, chainGen: b.chainGen, seq: b.seq, reason: b.reason, at: b.at }));
+      const waiting = db
+        .query("kt_waiting")
+        .withIndex("by_entity", (q) => q.eq("logId", a.logId))
+        .take(100)
+        .map((b) => ({ chain: b.chain, entity: b.entity, creatorUserId: b.creatorUserId, at: b.at }));
+      const lr = logRow(db, a.logId);
+      const treeSize = (lr?.treeSize as number | undefined) ?? 0;
+      const until = configOf(ctx as unknown as KtCtx)?.legacyUntil;
+      const behind = treeSize > ((r?.witnessSize as number | undefined) ?? 0);
+      const legacy = until !== undefined && behind ? { until, deadline: until + KT_LEGACY_GRACE_MS } : null;
+      // `gate`: why the last batch published nothing (`policy`, `directoryMode`, `limits`: see `batchPolicy`).
+      return { treeSize, gate: (lr?.gate as string | undefined) ?? null, relay, pending, blocked, waiting, legacy };
+    },
+  }),
+  /**
+   * Records a relay's outcome (`kt.submit` calls it) and keeps the relay going: a backlog continues right away; a
+   * witness that is unreachable or refusing is retried with backoff (`RELAY_BACKOFF_MS`, one retry chain per log),
+   * whether or not anything is appended meanwhile, and so are a witness seen with a policy that gates this install
+   * (`config` with a policy) and a divergence (`diverged`): both wait for the operator, re-read slowly, never in a loop
+   * (a batch asks the relay only for a policy not seen yet), and a witness that answered but not its policy while none
+   * is kept for it (`policyFailed`: the gated batch resumes once one comes). No secret or a bad URL (`config` without
+   * a policy) is not retried: it waits for the operator (the next batch relays again). `witnessUrl`: the witness the
+   * relay used (a policy is kept under it, and counts only while it is the configured one, as `creatorConfirmed`).
+   */
+  relayed: mutation({
+    args: { logId: v.string(), attempt: v.number(), outcome: v.any(), witnessUrl: v.optional(v.string()) },
+    returns: v.null(),
+    handler: (ctx, a) => {
+      const c = ctx as unknown as KtCtx;
+      const db = c.db as LooseDb;
+      const o = a.outcome as RelayOutcome;
+      const r = relayRow(db, a.logId);
+      const url = configOf(c)?.witnessUrl;
+      // A late completion of a former witness (the configuration changed meanwhile) says nothing of the configured one:
+      // its status, size, retry and policy stay as they are, and nothing is scheduled.
+      if (a.witnessUrl !== undefined && a.witnessUrl !== url) return null;
+      // The policy kept for the configured witness (one the relay read from another, earlier witness never replaces it).
+      const cached = r?.policy && r.policyUrl === url ? { policy: r.policy, policyUrl: r.policyUrl, ...(typeof r.policyReadAt === "number" ? { policyReadAt: r.policyReadAt } : {}) } : null;
+      // Overlapping relays of one log: a policy read before the one kept never replaces it (the batch's bounds come
+      // from the kept one), whichever completion lands last.
+      const older = cached !== null && typeof cached.policyReadAt === "number" && (o.policyReadAt === undefined || o.policyReadAt < cached.policyReadAt);
+      const fresh = o.policy && a.witnessUrl !== undefined && (a.witnessUrl === url || !cached) && !older ? { policy: o.policy, policyUrl: a.witnessUrl, ...(o.policyReadAt !== undefined ? { policyReadAt: o.policyReadAt } : {}) } : null;
+      const keep = fresh ?? cached ?? {};
+      const noPolicy = o.policyFailed === true && !(fresh && fresh.policyUrl === url) && !cached;
+      let retryAt = r?.retryAt as number | undefined;
+      let attempt = 0;
+      if (o.status === "backlog") c.scheduler?.runAfter(0, SUBMIT, { logId: a.logId });
+      // Backoff also for a witness seen with a policy that gates this install (`config` with a policy), for a
+      // divergence, and for a policy still missing: they wait for an operator or the witness, re-read slowly, never
+      // in a loop.
+      else if (o.status === "unavailable" || o.status === "refused" || o.status === "diverged" || (o.status === "config" && o.policy !== undefined) || noPolicy) {
+        attempt = a.attempt + 1;
+        if (retryAt === undefined || retryAt <= c.now) {
+          const delay = RELAY_BACKOFF_MS(a.attempt);
+          retryAt = c.now + delay;
+          c.scheduler?.runAfter(delay, SUBMIT, { logId: a.logId, attempt });
+        }
+      } else retryAt = undefined;
+      // The witness's policy, kept once seen, with the URL it came from (the append gates read it for that witness only).
+      const doc = {
+        logId: a.logId,
+        at: c.now,
+        status: o.status,
+        attempt,
+        ...(o.code ? { code: o.code } : {}),
+        ...(o.reason ? { reason: o.reason } : noPolicy && o.status === "ok" ? { reason: "policy" } : {}),
+        ...(o.witnessSize !== undefined ? { witnessSize: o.witnessSize } : {}),
+        ...(retryAt !== undefined ? { retryAt } : {}),
+        ...keep,
+        // The mismatch goes with the policy it was computed from: a stale read keeps the kept policy's.
+        ...(fresh || !o.policy ? (o.mismatch ? { mismatch: o.mismatch } : {}) : typeof r?.mismatch === "string" ? { mismatch: r.mismatch } : {}),
+      };
+      if (r) db.replace(r._id, doc);
+      else db.insert("kt_relay", doc);
+      // A log whose batches waited for this witness's policy: a batch now (it decides again with the policy).
+      const lr = logRow(db, a.logId);
+      if (fresh && lr && lr.gate !== undefined && lr.scheduled !== true && batchPolicy(c, a.logId).gate === null && db.query("kt_pending").withIndex("by_order", (q) => q.eq("logId", a.logId)).first()) {
+        db.patch(lr._id, { scheduled: true, scheduledAt: c.now });
+        c.scheduler?.runAfter(0, PUBLISH, { logId: a.logId });
+      }
+      return null;
+    },
+  }),
+  /**
+   * Relays the log's pending epochs to the install's witness (`config.kt.witnessUrl`, with the secret in
+   * `ctx.env[witnessSecretEnv]`): compares the witness's policy with the install's, reads its `highestSth`, then
+   * submits from there until caught up or no progress. Scheduled when the log is created and after every batch, and
+   * retried by `kt.relayed`. Returns the witness's tree size, or null when the witness is unreachable or refused
+   * (`kt.status` says why: the code and reason, never a secret).
+   */
+  submit: action({
+    args: { logId: v.string(), attempt: v.optional(v.number()) },
+    returns: v.nullable(v.number()),
+    handler: async (ctx, a) => {
+      const c = ctx as unknown as { component?: { config?: unknown }; env?: Record<string, unknown>; runQuery(fn: string, args: unknown): Promise<unknown>; runMutation(fn: string, args: unknown): Promise<unknown> };
+      const root = (c.component?.config as RootConfig | undefined) ?? {};
+      const cfg = root.kt;
+      if (!cfg?.witnessUrl) return null;
+      let outcome: RelayOutcome = { status: "unavailable" };
+      const w = relayWitness(cfg, c.env);
+      if (w === "url" || w === "secret") outcome = { status: "config", reason: w };
+      else if (w) {
+        let size = 0;
+        let seen: { policy?: KtWitnessPolicy; mismatch?: string; policyFailed?: boolean; policyReadAt?: number } = {};
+        let adapts = false;
+        try {
+          if (w.policy) {
+            // A witness whose `/policy` fails (or is malformed) is compared by its refusals; `kt.relayed` retries the
+            // read with backoff while it keeps no policy for it (the batch waits for one).
+            const policyReadAt = Date.now();
+            const policy = await w.policy().catch(() => undefined);
+            const mismatch = policy ? ktPolicyMismatch(ktInstallPolicy(root), policy) : null;
+            // Bounds the batch and relay harden by (`ktHardenedLimits`) only inform: `ok`, never a `config` retried.
+            adapts = policy !== undefined && mismatch !== null && HARDENING.has(mismatch) && ktHardenedLimits(ktLimitsOf(cfg), policy) !== null;
+            seen = { ...(policy ? { policy, policyReadAt } : { policyFailed: true }), ...(mismatch ? { mismatch } : {}) };
+          }
+          const mismatch = adapts ? undefined : seen.mismatch;
+          const theirs = await w.highest(a.logId);
+          size = theirs?.treeSize ?? 0;
+          // A witness ahead of this log, or holding another head at its size, is a divergence (a restored database, a
+          // fork): an error in `kt.status`, never "caught up".
+          const mine = (await c.runQuery("kt:sth", { logId: a.logId })) as SignedSth | null;
+          const diverged = theirs ? (!mine || theirs.treeSize > mine.treeSize ? "ahead" : theirs.treeSize === mine.treeSize && !sameStatement(theirs, mine) ? "equivocation" : null) : null;
+          outcome = diverged ? { status: "diverged", reason: diverged, witnessSize: size, ...seen } : { status: "backlog", witnessSize: size, ...seen };
+          const started = Date.now();
+          for (let i = 0; i < 64 && !diverged; i++) {
+            // Bounded by time too (N6): the rest is a backlog, relayed again right away by `kt.relayed`.
+            if (i > 0 && Date.now() - started > KT_SUBMIT_BUDGET_MS) break;
+            const sub = (await c.runQuery("kt:submission", { logId: a.logId, fromSize: size })) as Parameters<KeyTransparencyWitness["submit"]>[0] | null;
+            if (!sub) {
+              outcome = { status: mismatch ? "config" : "ok", witnessSize: size, ...seen };
+              break;
+            }
+            const next = (await w.submit(sub)).treeSize;
+            // No progress (the witness already had it, or answered an older head): stop, the retry decides.
+            if (next <= size) {
+              outcome = { status: "refused", code: "KtWitnessRequired", reason: "stale", witnessSize: next, ...seen };
+              break;
+            }
+            size = next;
+            outcome = { status: "backlog", witnessSize: size, ...seen };
+          }
+        } catch (x) {
+          const code = (["KtSplitViewDetected", "KtSupersededKeyError", "KtUnauthenticatedHeadError", "KtWitnessRequired"] as const).find((k) => isOwnErrorCode(x, k));
+          const reason = code ? (x as { data?: { reason?: string } }).data?.reason : undefined;
+          outcome = code && !(code === "KtWitnessRequired" && reason === "unavailable") ? { status: "refused", code, ...(reason ? { reason } : {}), witnessSize: size, ...seen } : { status: "unavailable", witnessSize: size, ...seen };
+        }
+      }
+      await c.runMutation(RELAYED, { logId: a.logId, attempt: a.attempt ?? 0, outcome, witnessUrl: cfg.witnessUrl });
+      return outcome.status === "ok" || outcome.status === "backlog" || outcome.status === "config" ? (outcome.witnessSize ?? null) : null;
+    },
+  }),
+  /**
+   * Asks the witness what it admitted for an org creator (`GET <witness>/entity`) and records the keys it confirms
+   * (`kt.creatorConfirmed`): the org steps waiting for one of them go back to pending. Unreachable, or not admitted
+   * yet: retried with backoff (`RELAY_BACKOFF_MS`) while some step waits for that creator.
+   */
+  confirmCreator: action({
+    args: { logId: v.string(), userId: v.string(), token: v.optional(v.string()), keyIds: v.optional(v.array(v.bytes())), attempt: v.optional(v.number()) },
+    returns: v.boolean(),
+    handler: async (ctx, a) => {
+      const c = ctx as unknown as { component?: { config?: unknown }; env?: Record<string, unknown>; runMutation(fn: string, args: unknown): Promise<unknown> };
+      const cfg = ((c.component?.config as RootConfig | undefined) ?? {}).kt;
+      const w = cfg ? relayWitness(cfg, c.env) : null;
+      let keyIds: Bytes[] = [];
+      if (w && typeof w === "object" && w.entity) {
+        try {
+          // The keys the waiting steps name: the witness answers whether it EVER admitted each (not only the current).
+          const e = await w.entity("user", a.userId, a.keyIds ?? []);
+          if (e) keyIds = e.creatorKeyIds;
+        } catch {
+          keyIds = [];
+        }
+      }
+      return (await c.runMutation("kt:creatorConfirmed", { logId: a.logId, userId: a.userId, keyIds, attempt: a.attempt ?? 0, ...(a.token !== undefined ? { token: a.token } : {}), ...(cfg?.witnessUrl ? { witnessUrl: cfg.witnessUrl } : {}) })) as boolean;
+    },
+  }),
+  /** Records the creator keys the witness confirmed and resumes the steps waiting for them (else retries later). */
+  creatorConfirmed: mutation({
+    args: { logId: v.string(), userId: v.string(), keyIds: v.array(v.bytes()), attempt: v.number(), token: v.optional(v.string()), witnessUrl: v.optional(v.string()) },
+    returns: v.boolean(),
+    handler: (ctx, a) => {
+      const c = ctx as unknown as KtCtx;
+      const db = c.db as LooseDb;
+      // Only the creator's live chain goes on (one per creator: a stale or replaced one stops here).
+      const ticket = db
+        .query("kt_confirm")
+        .withIndex("by_user", (q) => q.eq("logId", a.logId).eq("userId", a.userId))
+        .first();
+      if (!ticket || ticket.token !== a.token) return false;
+      // A late answer from a witness the install no longer uses confirms nothing (its keys are not the new one's).
+      const current = configOf(c)?.witnessUrl;
+      const keyIds = a.witnessUrl === current ? a.keyIds : [];
+      const known = db
+        .query("kt_creators")
+        .withIndex("by_user", (q) => q.eq("logId", a.logId).eq("userId", a.userId))
+        .collect()
+        .filter((r) => r.witnessUrl === current);
+      for (const k of keyIds) if (!known.some((r) => constantTimeEqual(r.keyId as Bytes, k))) db.insert("kt_creators", { logId: a.logId, userId: a.userId, keyId: k, at: c.now, ...(current ? { witnessUrl: current } : {}) });
+      const all = [...known.map((r) => r.keyId as Bytes), ...keyIds];
+      const waiting = db
+        .query("kt_waiting")
+        .withIndex("by_creator", (q) => q.eq("logId", a.logId).eq("creatorUserId", a.userId))
+        .collect();
+      let resumed = false;
+      let still = false;
+      for (const w of waiting) {
+        if (all.some((k) => constantTimeEqual(k, w.creatorKeyId as Bytes))) {
+          db.delete(w._id);
+          if (
+            !db
+              .query("kt_pending")
+              .withIndex("by_entity", (q) => q.eq("logId", a.logId).eq("chain", w.chain).eq("entity", w.entity))
+              .first()
+          )
+            db.insert("kt_pending", { logId: a.logId, chain: w.chain, entity: w.entity, prio: 0 });
+          resumed = true;
+        } else still = true;
+      }
+      if (resumed) {
+        const row = logRow(db, a.logId);
+        if (row && row.scheduled !== true) {
+          db.patch(row._id, { scheduled: true, scheduledAt: c.now });
+          c.scheduler?.runAfter(0, PUBLISH, { logId: a.logId });
+        }
+      }
+      if (still) {
+        const delay = RELAY_BACKOFF_MS(a.attempt);
+        db.patch(ticket._id, { due: c.now + delay });
+        c.scheduler?.runAfter(delay, CONFIRM, { logId: a.logId, userId: a.userId, token: a.token, keyIds: waitingKeys(db, a.logId, a.userId).keyIds.slice(0, 16), attempt: a.attempt + 1 });
+      } else db.delete(ticket._id);
+      return resumed;
+    },
+  }),
+};

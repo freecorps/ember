@@ -30,6 +30,7 @@ async function bundle(entry: string) {
  * plus ~10%. A regression past one fails here; raise a ceiling only on purpose, with the new measurement.
  *   /envelope 5.7 KiB, /seal 33.7 KiB, root (seal + open) 34.9 KiB, /crypto 44.4 KiB.
  * PR 3 (whole entries): /sigchain 39.7 KiB, /grants 50.4 KiB (scrypt and HPKE included), /keys 35.9 KiB.
+ * PR 9: /kt (the client verifier: sigchains, Merkle, SMT, STHs, the witness client) 45.3 KiB.
  * PR 4 (whole entries): /custody 60.4 KiB (the BIP-39 list is ~6 KiB of it), /custody/worker 13.5 KiB (scrypt
  *   only), /pairing 49.1 KiB, /backup 52.7 KiB, /rn 43.4 KiB (the local slot re-derives device public keys).
  */
@@ -42,6 +43,7 @@ const CEILINGS = {
   sigchain: 44 * KiB,
   grants: 55.5 * KiB,
   keys: 40 * KiB,
+  kt: 50 * KiB,
   custody: 66.5 * KiB,
   custodyWorker: 15 * KiB,
   pairing: 54 * KiB,
@@ -67,6 +69,7 @@ describe("bundle size", () => {
     ["@freecorps/ember-e2ee/sigchain (everything)", `export * from "@freecorps/ember-e2ee/sigchain";`, CEILINGS.sigchain],
     ["@freecorps/ember-e2ee/grants (everything)", `export * from "@freecorps/ember-e2ee/grants";`, CEILINGS.grants],
     ["@freecorps/ember-e2ee/keys (everything)", `export * from "@freecorps/ember-e2ee/keys";`, CEILINGS.keys],
+    ["@freecorps/ember-e2ee/kt (everything)", `export * from "@freecorps/ember-e2ee/kt";`, CEILINGS.kt],
     ["@freecorps/ember-e2ee/custody (everything)", `export * from "@freecorps/ember-e2ee/custody";`, CEILINGS.custody],
     ["@freecorps/ember-e2ee/custody/worker", `export * from "@freecorps/ember-e2ee/custody/worker";`, CEILINGS.custodyWorker],
     ["@freecorps/ember-e2ee/pairing (everything)", `export * from "@freecorps/ember-e2ee/pairing";`, CEILINGS.pairing],

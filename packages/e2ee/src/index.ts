@@ -251,6 +251,18 @@ export {
   type VerifyUserOptions,
   verifyOrgSigchain,
   verifyUserSigchain,
+  checkUserGenesis,
+  checkUserLink,
+  extendSigchain,
+  extendSigchainPrefix,
+  sigchainCheckpoint,
+  type ExtendSigchainOptions,
+  type SigchainExtension,
+  type SigchainMark,
+  type OrgCheckpoint,
+  type SigchainCheckpoint,
+  type UserCheckpoint,
+  type UserRulesView,
 } from "./sigchain.ts";
 export {
   clearKeysOnIdentityChange,

@@ -54,6 +54,13 @@ export const E2EE_INPUT_LABELS = [
   "mode",
   "attempts",
   "id",
+  // Key Transparency (PR 9, `kt/*`).
+  "sth",
+  "proof",
+  "assertion",
+  "submission",
+  "witness",
+  "bundle",
   // PR 4 (custody, pairing, backup)
   "vault",
   "slot",
@@ -137,6 +144,71 @@ export type E2eePairingReason = (typeof E2EE_PAIRING_REASONS)[number];
  */
 export const E2EE_BACKUP_REASONS = ["format", "truncated", "signature", "signer", "hash", "manifest", "files", "plaintext"] as const;
 export type E2eeBackupReason = (typeof E2EE_BACKUP_REASONS)[number];
+
+/**
+ * Key Transparency (docs/design/e2ee.md §10, `kt/*`). Why a split view (two views of one log) was detected:
+ * `equivocation`: two different STHs for the same `treeSize`; `consistency`: an STH whose log is not an extension of
+ * the one accepted before (consistency proof); `fork`: two different heads at the same `(chainGen, latestSeq)` of an
+ * entity (a second `init` in the same generation included); `log-key`: an STH signed by another key than the log's
+ * pinned one; `entity-log`: an entity claimed by two logs.
+ */
+export const KT_SPLIT_VIEW_REASONS = ["equivocation", "consistency", "fork", "log-key", "entity-log"] as const;
+export type KtSplitViewReason = (typeof KT_SPLIT_VIEW_REASONS)[number];
+/**
+ * Why a key or head is not the current one: `sth`: an STH older than the witness's `highestSth` (or than the client's
+ * pinned one); `head`: a chain head behind the map's entry; `generation`: a generation other than the map's;
+ * `pending`: a head (or an entity) the map does not hold yet (the next batch will; retry after it).
+ */
+export const KT_SUPERSEDED_REASONS = ["sth", "head", "generation", "pending"] as const;
+export type KtSupersededReason = (typeof KT_SUPERSEDED_REASONS)[number];
+/**
+ * Why a head or an STH is not authenticated. `signature`: the STH's or the IdP's signature; `links`: the signed links
+ * do not lead to the head (any sigchain rule); `seq`: a `latestSeq` other than the verified link's seq; `hash`: a
+ * `latestSigchainHash` other than the verified link's; `assertion`: an IdP assertion missing, of an unknown issuer, or
+ * not bound to `(entity, chainGen, latestSeq = 1, root key)`; `expired`: past `exp`; `replay`: a `jti` already used;
+ * `entity` / `root` / `creator` / `quorum`: an `org_init` / `recovery_reset` naming another org, root key or creator,
+ * or without its quorum; `rollback`: a `(chainGen, latestSeq)` that goes down; `generation`: a generation that skips;
+ * `reset`: a new generation whose first map entry is not its `recovery_reset` (seq 1) replacing the previous head;
+ * `map-root`: an STH whose `mapRoot` is not the last leaf of its log; `log-root`: leaves that do not build the signed
+ * `logRoot`; `transition`: a map root that the updates do not produce (or an epoch without updates); `timestamp`: a
+ * time that goes back or lies in the future; `proof`: a map or log proof that does not verify; `format`: a malformed
+ * submission; `namespace`: an entity outside its log; `limit`: a submission over the witness's bounds; `log`: a log id
+ * the witness does not take (not of the install's `directoryMode`, or not in its `logKeys` allowlist).
+ */
+export const KT_UNAUTHENTICATED_REASONS = [
+  "signature",
+  "links",
+  "seq",
+  "hash",
+  "assertion",
+  "expired",
+  "replay",
+  "entity",
+  "root",
+  "creator",
+  "quorum",
+  "rollback",
+  "generation",
+  "reset",
+  "map-root",
+  "log-root",
+  "transition",
+  "timestamp",
+  "proof",
+  "format",
+  "namespace",
+  "limit",
+  "log",
+] as const;
+export type KtUnauthenticatedReason = (typeof KT_UNAUTHENTICATED_REASONS)[number];
+/**
+ * Why the witness comparison could not vouch for a head: `none`: no witness configured where one is required
+ * (`strict`); `stale`: the witness's `highestSth` is behind the STH being checked (a failed comparison: fail-closed);
+ * `unavailable`: the witness did not answer (network, timeout); `confirm`: without a witness (`tofu-alert`), a new root
+ * key the user has not confirmed explicitly.
+ */
+export const KT_WITNESS_REASONS = ["none", "stale", "unavailable", "confirm"] as const;
+export type KtWitnessReason = (typeof KT_WITNESS_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */
 const MAX_META_LENGTH = 512;
@@ -234,6 +306,26 @@ export const e2eeErrors = defineErrors({
     data: v.object({ stage: label }),
     message: "e2ee: cryptographic operation failed",
   },
+  /** Key Transparency: two views of one log (`KT_SPLIT_VIEW_REASONS`). Fail-closed in every mode: alert the user. */
+  KtSplitViewDetected: {
+    data: v.object({ reason: label }),
+    message: "e2ee: key transparency split view detected",
+  },
+  /** Key Transparency: a superseded key, head or STH (`KT_SUPERSEDED_REASONS`): never trusted. */
+  KtSupersededKeyError: {
+    data: v.object({ reason: label }),
+    message: "e2ee: superseded key or head",
+  },
+  /** Key Transparency: a head or STH that is not authenticated (`KT_UNAUTHENTICATED_REASONS`). */
+  KtUnauthenticatedHeadError: {
+    data: v.object({ reason: label }),
+    message: "e2ee: unauthenticated key transparency head",
+  },
+  /** Key Transparency: the witness comparison could not vouch for the head (`KT_WITNESS_REASONS`). */
+  KtWitnessRequired: {
+    data: v.object({ reason: label }),
+    message: "e2ee: key transparency witness required",
+  },
 });
 
 /** Codes of every error of this package. */
@@ -296,6 +388,10 @@ const RULES: { readonly [K in E2eeErrorCode]: Readonly<Record<string, FieldRule>
   E2eeBackupInvalid: { reason: E2EE_BACKUP_REASONS },
   E2eeCryptoUnavailable: { what: E2EE_UNAVAILABLE_WHAT },
   E2eeCryptoFailed: { stage: E2EE_CRYPTO_STAGES },
+  KtSplitViewDetected: { reason: KT_SPLIT_VIEW_REASONS },
+  KtSupersededKeyError: { reason: KT_SUPERSEDED_REASONS },
+  KtUnauthenticatedHeadError: { reason: KT_UNAUTHENTICATED_REASONS },
+  KtWitnessRequired: { reason: KT_WITNESS_REASONS },
 };
 /** The fields `data` must have (the non-optional fields of each error's validator). */
 const REQUIRED: { readonly [K in E2eeErrorCode]: readonly string[] } = {
@@ -313,6 +409,10 @@ const REQUIRED: { readonly [K in E2eeErrorCode]: readonly string[] } = {
   E2eeBackupInvalid: ["reason"],
   E2eeCryptoUnavailable: ["what"],
   E2eeCryptoFailed: ["stage"],
+  KtSplitViewDetected: ["reason"],
+  KtSupersededKeyError: ["reason"],
+  KtUnauthenticatedHeadError: ["reason"],
+  KtWitnessRequired: ["reason"],
 };
 const isSize = (n: unknown): boolean => n === undefined || (typeof n === "number" && Number.isSafeInteger(n) && n >= 0);
 
@@ -390,6 +490,10 @@ export const cryptoUnavailable = (what: E2eeUnavailableWhat): AppError => fail("
 export const sigchainInvalid = (chain: E2eeSigchainName, reason: E2eeSigchainReason, seq?: number): AppError =>
   fail("E2eeSigchainInvalid", seq === undefined ? { chain, reason } : { chain, reason, seq });
 export const grantInvalid = (reason: E2eeGrantReason): AppError => fail("E2eeGrantInvalid", { reason });
+export const ktSplitView = (reason: KtSplitViewReason): AppError => fail("KtSplitViewDetected", { reason });
+export const ktSuperseded = (reason: KtSupersededReason): AppError => fail("KtSupersededKeyError", { reason });
+export const ktUnauthenticated = (reason: KtUnauthenticatedReason): AppError => fail("KtUnauthenticatedHeadError", { reason });
+export const ktWitness = (reason: KtWitnessReason): AppError => fail("KtWitnessRequired", { reason });
 export const pairingFailed = (reason: E2eePairingReason): AppError => fail("E2eePairingFailed", { reason });
 export const backupInvalid = (reason: E2eeBackupReason): AppError => fail("E2eeBackupInvalid", { reason });
 

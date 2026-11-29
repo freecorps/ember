@@ -38,6 +38,10 @@ import { createBackup } from "../src/backup.ts";
 import { joinPairing } from "../src/pairing.ts";
 import { linkRef, verifyUserSigchain } from "../src/sigchain.ts";
 import { append, makeUser, pub, signer } from "./chains.ts";
+import { signSth, verifyIdpAssertion } from "../src/kt/sth.ts";
+import { assertWitnessForMode, verifyUserWithKt } from "../src/kt/verify.ts";
+import { compareGossip } from "../src/kt/witness.ts";
+import { newLog } from "./kt-world.ts";
 
 const PLAINTEXT = "TOP-SECRET plaintext: the merger closes on Friday";
 const PASSPHRASE = "correct horse battery staple 42";
@@ -234,6 +238,22 @@ describe("errors never carry secrets", () => {
     const l = await createLinkGrant({ org: "acme", item: doc, kc: envelope.kc, dek, grantor: { userId: "ana", signer: signer(SIGNER) }, now: 1, verifiedOrg: org });
     expect((await openLink({ grant: l.grant, doc, envelope, fragmentKey: l.fragmentKey, now: 2 })).fields.body).toBe(PLAINTEXT);
     await check("E2eeDecryptFailed", () => openLink({ grant: l.grant, doc, envelope, fragmentKey: WRONG_FRAGMENT_KEY, password: PASSPHRASE, now: 2 }));
+    // Key Transparency: ids, issuers and jtis holding secrets never surface.
+    await check("KtUnauthenticatedHeadError", () =>
+      verifyIdpAssertion({ issuer: PASSPHRASE, jti: LINK_TOKEN, exp: 1, token: DEK }, { chain: "user", entity: PLAINTEXT, chainGen: 1, rootKey: pub(SIGNER) }, { [PASSPHRASE]: pub(SIGNER) }),
+    );
+    await check("KtWitnessRequired", () => assertWitnessForMode("strict", undefined));
+    const sthA = signSth({ logId: PLAINTEXT, treeSize: 1, logRoot: DEK, mapRoot: DEK, timestamp: 1 }, signer(SIGNER));
+    const sthB = signSth({ logId: PLAINTEXT, treeSize: 1, logRoot: DEK, mapRoot: SCOPE_KEY, timestamp: 1 }, signer(SIGNER));
+    await check("KtSplitViewDetected", () => compareGossip(sthA, sthB));
+    // A log whose only entity has a secret id; "ana" is not in it: the bundle is the log's (never null once it has an
+    // STH) with ana's NON-inclusion proof, so the refusal is `pending`, and nothing of the other entity surfaces.
+    const ktLog = newLog("users");
+    ktLog.setLinks("user", PLAINTEXT, 1, u.chain);
+    ktLog.publish([{ chain: "user", entity: PLAINTEXT }], 1, { admission: {} });
+    const bundle = ktLog.bundle("user", "ana");
+    expect(bundle?.entry).toBe(null);
+    await check("KtSupersededKeyError", () => verifyUserWithKt(u.chain, { userId: "ana", verificationMode: "tofu-alert" }, { bundle: bundle!, logId: "users", verificationMode: "tofu-alert" }));
   });
 
   it("E2eePairingFailed / E2eeBackupInvalid (PR 4) carry a reason only", async () => {

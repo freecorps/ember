@@ -12,6 +12,9 @@ import { anyComponents, defineApp, defineSchema, defineShard, defineTable, defin
 import { organization } from "better-auth/plugins";
 import { e2eeAuthTriggers } from "../../src/auth.ts";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
+import { DurableObject } from "cloudflare:workers";
+import { createReferenceWitness, sqlWitnessStorage, witnessHttpHandler } from "../../src/kt/witness.ts";
+import { KT_IDP_KEYS } from "./kt-fixtures.ts";
 import { pairingChannel } from "../../src/pairing.ts";
 
 export { Shard } from "@freecorps/ember-runtime";
@@ -31,6 +34,9 @@ export const Auth = outbox.wrap(auth.Auth);
 
 const component = anyComponents.e2ee as E2eeComponentApi;
 const e2ee = new E2ee(component);
+/** A second install with Key Transparency on (test/workerd/kt.test.ts): the attack suite's install stays as it was. */
+const ktComponent = anyComponents.e2eeKt as E2eeComponentApi;
+const ktE2ee = new E2ee(ktComponent, { recentAuth: () => true });
 
 export const schema = defineSchema({
   shards: { org: defineShard({ key: v.string() }) },
@@ -43,6 +49,8 @@ type Ctx = Parameters<E2ee["appendOrgLink"]>[0];
 const m = (handler: (ctx: Ctx, a: Record<string, unknown>) => unknown, args: Record<string, ReturnType<typeof v.any>> = {}) => mutationGeneric({ args, handler: handler as never });
 const q = (handler: (ctx: Ctx, a: Record<string, unknown>) => unknown, args: Record<string, ReturnType<typeof v.any>> = {}) => queryGeneric({ args, handler: handler as never });
 const any = v.any();
+/** An optional argument, typed as the helpers' validator map takes it (the runtime check stays optional). */
+const optionalNumber = v.optional(v.number()) as unknown as ReturnType<typeof v.any>;
 
 export const functions = {
   chain: {
@@ -64,6 +72,16 @@ export const functions = {
     insert: m((ctx, a) => (ctx.db as { insert(t: string, d: unknown, o: unknown): unknown }).insert("messages", { _e2ee: a._e2ee }, { id: a.id }), { id: any, _e2ee: any }),
     replace: m((ctx, a) => (ctx.db as { replace(id: unknown, d: unknown): unknown }).replace(a.id, { _e2ee: a._e2ee }), { id: any, _e2ee: any }),
   },
+  kt: {
+    appendOrg: m((ctx, a) => ktE2ee.appendOrgLink(ctx, a.link as never), { link: any }),
+    orgLinks: q((ctx) => ktE2ee.orgLinks(ctx)),
+    appendUser: m((ctx, a) => ktE2ee.appendUserLink(ctx, a.link as never), { link: any }),
+    userLinks: q((ctx, a) => ktE2ee.userLinks(ctx, a.userId as string), { userId: any }),
+    orgProof: q((ctx, a) => ktE2ee.ktOrgProof(ctx, a.fromSize !== undefined ? { fromSize: a.fromSize as number } : {}), { fromSize: optionalNumber }),
+    userProof: q((ctx, a) => ktE2ee.ktUserProof(ctx, a.userId as string, a.fromSize !== undefined ? { fromSize: a.fromSize as number } : {}), { userId: any, fromSize: optionalNumber }),
+    submission: q((ctx, a) => ktE2ee.ktSubmission(ctx, a.logId as string, a.fromSize as number), { logId: any, fromSize: any }),
+    sth: q((ctx, a) => ctx.runQuery(ktComponent.kt.sth, { logId: a.logId }), { logId: any }),
+  },
   vault: {
     slots: q((ctx) => e2ee.vaultSlots(ctx)),
     put: m((ctx, a) => e2ee.putVaultSlots(ctx, a.slots as never), { slots: any }),
@@ -77,6 +95,25 @@ export const functions = {
 };
 
 export const triggers = defineTriggers(e2eeAuthTriggers(component) as never);
-export const app = defineApp({ channels: { "e2ee-pair:*": pairingChannel() } }).use(e2eeComponent);
+export const app = defineApp({ channels: { "e2ee-pair:*": pairingChannel() } })
+  .use(e2eeComponent)
+  .use(e2eeComponent, { name: "e2eeKt", config: { allowUserRecoveryReset: true, kt: { batchDelayMs: 20, idpKeys: KT_IDP_KEYS } } });
+
+/**
+ * The independent witness, in its own Durable Object with its own SQLite (`sqlWitnessStorage`): nothing it stores is
+ * reachable from the app's shards. In production it runs in another Worker / account; here a DO of the test Worker
+ * stands in (separate storage, reached only over its `fetch`).
+ */
+export class Witness extends DurableObject {
+  private readonly handler: (req: Request) => Promise<Response>;
+  constructor(ctx: DurableObjectState, env: unknown) {
+    super(ctx, env as never);
+    const storage = sqlWitnessStorage(ctx.storage.sql, (fn) => ctx.storage.transactionSync(fn));
+    this.handler = witnessHttpHandler(createReferenceWitness({ storage, idpKeys: KT_IDP_KEYS }), { allowAnySubmitter: true });
+  }
+  override fetch(req: Request): Promise<Response> {
+    return this.handler(req);
+  }
+}
 
 export default createEmberWorker({ schema, functions, app, auth, replicas: outbox.replicas, triggers });
