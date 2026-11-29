@@ -64,7 +64,7 @@ import { constantTimeEqual, hex, type Bytes } from "../crypto/bytes.ts";
 import type { SignatureSuite } from "../crypto/ed25519.ts";
 import { idFits } from "../codec.ts";
 import { invalidInput, isOwnErrorCode, ktSplitView, ktUnauthenticated, type KtUnauthenticatedReason } from "../errors.ts";
-import { extendSigchain, MAX_SIGNERS, parseSigchainLink, signingKeyId, type IdpAssertion, type OrgEvent, type ParsedLink, type SigchainCheckpoint, type SigchainName, type SignedLink, type UserEvent } from "../sigchain.ts";
+import { extendSigchainPrefix, MAX_SIGNERS, parseSigchainLink, signingKeyId, type IdpAssertion, type OrgEvent, type ParsedLink, type SigchainCheckpoint, type SigchainName, type SignedLink, type UserEvent } from "../sigchain.ts";
 import { merkleAppend, merkleConsistencyProof, merkleEmptyRoot, merkleInclusionProof, merkleRoot, type MerkleNodeAccessor } from "./merkle.ts";
 import { encodeSmtProof, mapEntryHash, mapKey, MemorySmt, smtProve, smtPut, smtStoredRoot, type MapEntry, type SmtStore } from "./smt.ts";
 import { ktLeafHash, signSth, verifyIdpAssertion, type IdpKeys, type KtLogLeaf, type SignedSth } from "./sth.ts";
@@ -361,10 +361,31 @@ export type KtWitnessPolicy = {
   costPerSubmission?: number;
   /** The witness's body limit (`witnessHttpHandler({ maxBodyBytes })`; absent: not served over HTTP, or older). */
   maxBodyBytes?: number;
+  /**
+   * The witness's submission bounds (`limits.epochs`, `updatesPerEpoch`, `linksPerUpdate`; absent: an older witness).
+   * The install composes under them (`ktHardenedLimits`): epochs per submission, updates per epoch, links per step.
+   */
+  epochsPerSubmission?: number;
+  updatesPerEpoch?: number;
+  linksPerUpdate?: number;
 };
 
+/** The witness's bounds the install must stay at or under (`ktPolicyMismatch`: a witness's below the install's). */
+const KT_POLICY_BOUNDS = ["epochsPerSubmission", "updatesPerEpoch", "linksPerUpdate"] as const;
+
 /** A policy from its parts (the defaults of both sides: `requireInitAssertion` is true when there are IdP keys). */
-export function ktWitnessPolicy(o: { directoryMode?: "replicated" | "sharded"; idpKeys?: IdpKeys; requireInitAssertion?: boolean; orgResetWithoutQuorum?: boolean; legacyUntil?: number; costPerSubmission?: number; maxBodyBytes?: number }): KtWitnessPolicy {
+export function ktWitnessPolicy(o: {
+  directoryMode?: "replicated" | "sharded";
+  idpKeys?: IdpKeys;
+  requireInitAssertion?: boolean;
+  orgResetWithoutQuorum?: boolean;
+  legacyUntil?: number;
+  costPerSubmission?: number;
+  maxBodyBytes?: number;
+  epochsPerSubmission?: number;
+  updatesPerEpoch?: number;
+  linksPerUpdate?: number;
+}): KtWitnessPolicy {
   const idpKeyIds: Record<string, string> = {};
   for (const [issuer, k] of Object.entries(o.idpKeys ?? {})) idpKeyIds[issuer] = hex(signingKeyId(k));
   return {
@@ -375,17 +396,22 @@ export function ktWitnessPolicy(o: { directoryMode?: "replicated" | "sharded"; i
     legacyUntil: o.legacyUntil !== undefined && Number.isSafeInteger(o.legacyUntil) ? o.legacyUntil : null,
     ...(o.costPerSubmission !== undefined ? { costPerSubmission: o.costPerSubmission } : {}),
     ...(o.maxBodyBytes !== undefined ? { maxBodyBytes: o.maxBodyBytes } : {}),
+    ...(o.epochsPerSubmission !== undefined ? { epochsPerSubmission: o.epochsPerSubmission } : {}),
+    ...(o.updatesPerEpoch !== undefined ? { updatesPerEpoch: o.updatesPerEpoch } : {}),
+    ...(o.linksPerUpdate !== undefined ? { linksPerUpdate: o.linksPerUpdate } : {}),
   };
 }
 
 /**
- * The first field where two policies differ (`format`: not a policy), or null when they match. A bound
- * (`costPerSubmission`, `maxBodyBytes`) is compared only when both sides state it.
+ * The first field where two policies differ (`format`: not a policy), or null when they match. A bound is compared
+ * only when both sides state it: `costPerSubmission` and `maxBodyBytes` exactly; the submission bounds
+ * (`epochsPerSubmission`, `updatesPerEpoch`, `linksPerUpdate`) when the witness's (`theirs`) is BELOW the install's
+ * (`mine`): the install then composes under it (`ktHardenedLimits`), smaller than it was configured for.
  */
 export function ktPolicyMismatch(
   mine: KtWitnessPolicy,
   theirs: unknown,
-): "directoryMode" | "requireInitAssertion" | "orgResetWithoutQuorum" | "idpKeys" | "legacyUntil" | "costPerSubmission" | "maxBodyBytes" | "format" | null {
+): "directoryMode" | "requireInitAssertion" | "orgResetWithoutQuorum" | "idpKeys" | "legacyUntil" | "costPerSubmission" | "maxBodyBytes" | (typeof KT_POLICY_BOUNDS)[number] | "format" | null {
   if (typeof theirs !== "object" || theirs === null) return "format";
   const t = theirs as Partial<KtWitnessPolicy>;
   if (t.directoryMode !== mine.directoryMode) return "directoryMode";
@@ -399,6 +425,11 @@ export function ktPolicyMismatch(
   if (ka.length !== kb.length || ka.some((k, i) => k !== kb[i] || a[k] !== (b as Record<string, unknown>)[k])) return "idpKeys";
   if ((t.legacyUntil ?? null) !== mine.legacyUntil) return "legacyUntil";
   for (const f of ["costPerSubmission", "maxBodyBytes"] as const) if (t[f] !== undefined && mine[f] !== undefined && t[f] !== mine[f]) return f;
+  for (const f of KT_POLICY_BOUNDS) {
+    const b = t[f];
+    const a = mine[f];
+    if (b !== undefined && a !== undefined && !(typeof b === "number" && b >= a)) return f;
+  }
   return null;
 }
 
@@ -427,13 +458,28 @@ export function ktStricterPolicy(local: KtStepPolicy, seen: unknown, directoryMo
 }
 
 /**
- * The install's bounds hardened by the witness's (N5): its `costPerSubmission` (an epoch's cost never above it) and
- * the byte bounds of its `maxBodyBytes`, when smaller. Null when the witness's are below what one epoch or one link
- * needs (`costPerSubmission` under a link's worst cost, a body under 1 MiB): the batch waits for the operator.
+ * The install's bounds hardened by the witness's (N5): its `costPerSubmission` (an epoch's cost never above it), the
+ * byte bounds of its `maxBodyBytes`, and its submission bounds (epochs per submission, updates per epoch, links per
+ * step: what the batch composes and the relay sends stay at or under the witness's `limits`), when smaller. Null when
+ * the witness's are below what one epoch or one link needs (`costPerSubmission` under a link's worst cost, a body under
+ * 1 MiB, a submission bound under 1): the batch waits for the operator (`gate: "limits"`).
  */
-export function ktHardenedLimits(mine: KtLimits, seen: { costPerSubmission?: number; maxBodyBytes?: number } | null): KtLimits | null {
+export function ktHardenedLimits(
+  mine: KtLimits,
+  seen: { costPerSubmission?: number; maxBodyBytes?: number; epochsPerSubmission?: number; updatesPerEpoch?: number; linksPerUpdate?: number } | null,
+): KtLimits | null {
   if (!seen) return mine;
   let out = mine;
+  const bounds = [
+    ["epochsPerSubmission", seen.epochsPerSubmission],
+    ["updatesPerEpoch", seen.updatesPerEpoch],
+    ["linksPerStep", seen.linksPerUpdate],
+  ] as const;
+  for (const [f, w] of bounds) {
+    if (w === undefined) continue;
+    if (!Number.isSafeInteger(w) || w < 1) return null;
+    if (w < out[f]) out = { ...out, [f]: w };
+  }
   const c = seen.costPerSubmission;
   if (c !== undefined) {
     if (!Number.isSafeInteger(c) || c < KT_MAX_LINK_COST) return null;
@@ -567,11 +613,12 @@ export type KtStepPolicy = { admission: KtAdmissionPolicy; orgResetWithoutQuorum
 
 /**
  * A step's verdict (`ktCheckStep`): the checkpoint after it, the assertion whose `jti` it consumes, the org creator
- * whose key the witness must know; or the refusal (a `Kt*` error) and, for a link the verifier refused, its seq.
+ * whose key the witness must know; or the refusal (a `Kt*` error) and, for a link the verifier refused, its seq, with
+ * the verdict of the links before it (`prefix`: the batch maps it as is, never verifying it again). `cost`: the
+ * verification cost (`ktLinkCost`) of every link the check verified, a retry's included (what the batch charges).
  */
-export type KtStepVerdict =
-  | { ok: true; checkpoint: SigchainCheckpoint; assertion: IdpAssertion | null; creator: { userId: string; keyId: Bytes } | null }
-  | { ok: false; error: Error; failedSeq?: number };
+export type KtStepOk = { ok: true; checkpoint: SigchainCheckpoint; assertion: IdpAssertion | null; creator: { userId: string; keyId: Bytes } | null };
+export type KtStepVerdict = (KtStepOk | { ok: false; error: Error; failedSeq?: number; prefix?: KtStepOk }) & { cost: number };
 
 /** A sigchain refusal as the witness's error (a fork against the map's head is a split view). */
 export function ktLinksRefusal(x: unknown): Error {
@@ -605,10 +652,15 @@ export function ktCheckStep(
   links: readonly SignedLink[],
   policy: KtStepPolicy,
   ts: number,
-  /** `prefix: false`: a step over the checkpoint cap is refused without searching the prefix that fits (the witness, which never maps a prefix, skips that cost). */
+  /**
+   * `prefix: false`: a refused step keeps no prefix (the witness, which never maps one, skips the size bound). Else a
+   * step over the checkpoint cap is cut before the first link where the append's bound (`ktCheckpointGrowth`, an
+   * over-estimate) passes the cap, in the same pass.
+   */
   o: { readonly prefix?: boolean } = {},
 ): KtStepVerdict {
-  const no = (error: Error, failedSeq?: number): KtStepVerdict => ({ ok: false, error, ...(failedSeq !== undefined ? { failedSeq } : {}) });
+  let cost = 0;
+  const no = (error: Error, failedSeq?: number, prefix?: KtStepOk | null): KtStepVerdict => ({ ok: false, error, ...(failedSeq !== undefined ? { failedSeq } : {}), ...(prefix ? { prefix } : {}), cost });
   // The links must be the step's new ones: `extendSigchain` takes them only right after the checkpoint (or from seq 1
   // of a new generation), and the head they verify to must be the entry's (an inflated `latestSeq` is `seq`).
   if (!Array.isArray(links) || links.length < 1) return no(ktUnauthenticated("links"));
@@ -638,52 +690,79 @@ export function ktCheckStep(
       creator = { userId: e.creatorUserId, keyId: signingKeyId(e.creatorMasterKey) };
     }
   }
+  const okOf = (checkpoint: SigchainCheckpoint): KtStepOk => ({ ok: true, checkpoint, assertion, creator });
   // An org reset may skip generations never admitted only through the install's valve (no quorum to count: the
   // skipped generation's admins are unknown here); its `replaces` may name a link after the admitted head of the
   // checkpoint's generation (links never admitted, a generation blocked midway), the quorum still counted against the
   // checkpoint's admins. Both are the KT rules of `extendSigchain` (`replacesAhead`, `allowSkip`), never the client's.
   const skip = !same && old !== null && next.chainGen > old.chainGen + 1;
   if (chain === "org" && skip && policy.orgResetWithoutQuorum !== true) return no(ktUnauthenticated("generation"));
-  const run = (ls: readonly SignedLink[], withoutQuorum: boolean) =>
-    extendSigchain(cp, chain, entity, ls, { acceptReset: !same, allowSkip: chain === "user" || withoutQuorum, replacesAhead: true, earlyExit: true, ...(withoutQuorum ? { withoutQuorum: true } : {}) });
-  let checkpoint: SigchainCheckpoint;
-  let withoutQuorum = chain === "org" && skip;
-  try {
-    try {
-      checkpoint = run(links, withoutQuorum);
-    } catch (x) {
-      const quorum = chain === "org" && !same && old !== null && isOwnErrorCode(x, "E2eeSigchainInvalid") && (x as { data?: { reason?: string } }).data?.reason === "quorum";
-      if (!(quorum && policy.orgResetWithoutQuorum === true)) throw x;
-      withoutQuorum = true;
-      checkpoint = run(links, true);
+  // The size bound, as the append counts it (`ktCheckpointGrowth`; a new generation starts from nothing): from the
+  // checkpoint's real size with each of its numbers at its widest (16 digits: a later link may only bump one), the
+  // first link where it passes the cap is marked, the checkpoint before it kept (an over-estimate: the cut is early).
+  const members = same && cp?.chain === "org" ? cp.members : null;
+  const isMember = (userId: string): boolean => {
+    let lo = 0;
+    let hi = (members?.length ?? 0) - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const id = members![mid]![0];
+      if (id === userId) return true;
+      if (id < userId) lo = mid + 1;
+      else hi = mid - 1;
     }
-  } catch (x) {
-    const seq = isOwnErrorCode(x, "E2eeSigchainInvalid") ? (x as { data?: { seq?: number } }).data?.seq : undefined;
-    return no(ktLinksRefusal(x), typeof seq === "number" ? seq : undefined);
+    return false;
+  };
+  const numbers = (c: SigchainCheckpoint) => 2 + (c.chain === "user" ? 1 : c.members.length + c.scopes.length);
+  let bound = same && cp ? ktCheckpointBytes(cp) + 15 * numbers(cp) : 0;
+  const mark = (l: ParsedLink): boolean => {
+    bound += ktCheckpointGrowth(l, { isMember });
+    return bound > KT_CHECKPOINT_MAX_BYTES;
+  };
+  // What a pass verified: up to the refused link (`earlyExit`), or all.
+  const charge = (r: { ok: boolean; failedSeq?: number }) => {
+    const upTo = r.ok || r.failedSeq === undefined ? links.length : Math.min(links.length, Math.max(1, r.failedSeq - first.seq + 1));
+    for (let i = 0; i < upTo; i++) cost += ktLinkCost(links[i]!);
+  };
+  const run = (withoutQuorum: boolean) => {
+    const r = extendSigchainPrefix(cp, chain, entity, links, {
+      acceptReset: !same,
+      allowSkip: chain === "user" || withoutQuorum,
+      replacesAhead: true,
+      earlyExit: true,
+      ...(withoutQuorum ? { withoutQuorum: true } : {}),
+      ...(o.prefix === false ? {} : { mark }),
+    });
+    charge(r);
+    return r;
+  };
+  let r = run(chain === "org" && skip);
+  if (!r.ok && chain === "org" && !same && old !== null && policy.orgResetWithoutQuorum === true && !skip) {
+    const reason = isOwnErrorCode(r.error, "E2eeSigchainInvalid") ? (r.error as { data?: { reason?: string } }).data?.reason : undefined;
+    if (reason === "quorum") {
+      // The reset link alone failed (a generation's first link is verified by itself): only it is verified twice.
+      bound = 0;
+      r = run(true);
+    }
   }
+  const fitting = (c: SigchainCheckpoint | null): c is SigchainCheckpoint => c !== null && ktCheckpointBytes(c) <= KT_CHECKPOINT_MAX_BYTES;
+  if (!r.ok) {
+    if (o.prefix === false) return no(ktLinksRefusal(r.error), r.failedSeq);
+    // The links before the refused one stay mapped, cut at the size mark when the prefix passes the cap.
+    if (r.prefix !== null && !fitting(r.prefix)) return no(ktUnauthenticated("limit"), r.marked?.seq ?? first.seq, fitting(r.marked?.checkpoint ?? null) ? okOf(r.marked!.checkpoint!) : null);
+    return no(ktLinksRefusal(r.error), r.failedSeq, r.prefix ? okOf(r.prefix) : null);
+  }
+  const checkpoint = r.checkpoint;
   if (checkpoint.chainGen !== next.chainGen) return no(ktUnauthenticated("generation"));
   if (checkpoint.seq !== next.latestSeq) return no(ktUnauthenticated("seq"));
   if (!constantTimeEqual(checkpoint.head, next.latestSigchainHash)) return no(ktUnauthenticated("hash"));
   if (ktCheckpointBytes(checkpoint) > KT_CHECKPOINT_MAX_BYTES) {
     if (o.prefix === false) return no(ktUnauthenticated("limit"));
-    // The longest prefix that fits (a binary search, each probe from the same checkpoint): the batch maps it and
-    // blocks from the first link that does not fit (N3), so a generation outgrowing the cap keeps what it can.
-    let lo = 0;
-    let hi = links.length - 1;
-    while (lo < hi) {
-      const mid = Math.ceil((lo + hi) / 2);
-      let fits = false;
-      try {
-        fits = ktCheckpointBytes(run(links.slice(0, mid), withoutQuorum)) <= KT_CHECKPOINT_MAX_BYTES;
-      } catch {
-        fits = false;
-      }
-      if (fits) lo = mid;
-      else hi = mid - 1;
-    }
-    return no(ktUnauthenticated("limit"), first.seq + lo);
+    // Blocked from the first link that does not fit (N3): a generation outgrowing the cap keeps what it can.
+    const m = r.marked;
+    return no(ktUnauthenticated("limit"), m?.seq ?? first.seq, fitting(m?.checkpoint ?? null) ? okOf(m!.checkpoint!) : null);
   }
-  return { ok: true, checkpoint, assertion, creator };
+  return { ...okOf(checkpoint), cost };
 }
 
 /**
@@ -818,26 +897,24 @@ export function publishBatch(store: KtLogStore, src: KtChainSource, logId: strin
         return { chainGen: last.chainGen, latestSeq: last.seq, latestSigchainHash: last.hash };
       };
       let head = entryOf(links);
-      let v = ktCheckStep(cp, p.chain, p.entity, old, head, links, policy, ts);
+      const verdict = ktCheckStep(cp, p.chain, p.entity, old, head, links, policy, ts);
+      // Everything the check verified is charged (a refused step's links, a retry), never verified a second time.
+      batchCost += verdict.cost;
       let block: KtBlockedStep | null = null;
-      if (!v.ok) {
-        const at = v.failedSeq;
-        block = { chain: p.chain, entity: p.entity, chainGen: head.chainGen, seq: at ?? range.from, reason: blockReason(v.error) };
-        // The valid prefix of the step is still mapped (a new generation's too, from its seq 1); the link that fails
-        // and the rest are blocked.
-        if (at !== undefined && at > range.from) {
-          links = links.slice(0, at - range.from);
-          head = entryOf(links);
-          v = ktCheckStep(cp, p.chain, p.entity, old, head, links, policy, ts);
-        }
-        if (!v.ok) {
+      let v: KtStepOk;
+      if (!verdict.ok) {
+        block = { chain: p.chain, entity: p.entity, chainGen: head.chainGen, seq: verdict.failedSeq ?? range.from, reason: blockReason(verdict.error) };
+        // The valid prefix of the step is still mapped (a new generation's too, from its seq 1), as the check left it;
+        // the link that fails and the rest are blocked.
+        if (!verdict.prefix) {
           blocked.push(block);
           if (newerStored(p, block.chainGen)) carry.push(p);
-          batchCost += cost;
           continue;
         }
-      }
-      batchCost += links.reduce((t, l) => t + ktLinkCost(l), 0);
+        v = verdict.prefix;
+        links = links.slice(0, v.checkpoint.seq - range.from + 1);
+        head = entryOf(links);
+      } else v = verdict;
       if (v.creator && o.creatorKnown && !o.creatorKnown(v.creator.userId, v.creator.keyId)) {
         // A newer generation is stored and the valve lets an org reset skip this one: blocked (`creator`), so the newer
         // one supersedes it (N1: an org reset is the way out of a creator the witness never admits). Else it waits.

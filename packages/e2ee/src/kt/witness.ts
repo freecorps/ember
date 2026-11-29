@@ -314,8 +314,12 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
     ...(o.legacyUntil !== undefined ? { legacyUntil: o.legacyUntil } : {}),
   });
   const limits = { ...WITNESS_LIMITS, ...o.limits };
-  if (!Number.isSafeInteger(limits.costPerSubmission) || limits.costPerSubmission < 1) throw invalidInput("witness", "range");
+  for (const f of ["epochs", "updatesPerEpoch", "linksPerUpdate", "costPerSubmission"] as const) if (!Number.isSafeInteger(limits[f]) || limits[f] < 1) throw invalidInput("witness", "range");
+  // Every bound it enforces is published (`GET /policy`): the install composes under them (`ktHardenedLimits`).
   policy.costPerSubmission = limits.costPerSubmission;
+  policy.epochsPerSubmission = limits.epochs;
+  policy.updatesPerEpoch = limits.updatesPerEpoch;
+  policy.linksPerUpdate = limits.linksPerUpdate;
   // The legacy rule only while the witness's own clock is within `KT_LEGACY_GRACE_MS` of `legacyUntil` (SF2).
   const stepPolicy = (witnessNow: number): KtStepPolicy => ({
     admission: { idpKeys, requireInitAssertion: policy.requireInitAssertion, ...(policy.legacyUntil !== null && witnessNow <= policy.legacyUntil + KT_LEGACY_GRACE_MS ? { legacyUntil: policy.legacyUntil } : {}) },
@@ -800,7 +804,7 @@ export function isKtWitnessPolicy(x: unknown): x is KtWitnessPolicy {
   const ids = p.idpKeyIds;
   if (typeof ids !== "object" || ids === null || Array.isArray(ids)) return false;
   if (p.legacyUntil !== null && !Number.isSafeInteger(p.legacyUntil)) return false;
-  for (const f of ["costPerSubmission", "maxBodyBytes"] as const) if (p[f] !== undefined && !(Number.isSafeInteger(p[f]) && (p[f] as number) > 0)) return false;
+  for (const f of ["costPerSubmission", "maxBodyBytes", "epochsPerSubmission", "updatesPerEpoch", "linksPerUpdate"] as const) if (p[f] !== undefined && !(Number.isSafeInteger(p[f]) && (p[f] as number) > 0)) return false;
   return Object.entries(ids).every(([k, v]) => k.length > 0 && typeof v === "string" && /^[0-9a-f]{64}$/.test(v));
 }
 

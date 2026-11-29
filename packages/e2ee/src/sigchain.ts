@@ -63,7 +63,7 @@ import { codecGuard, decode, decodeLabeled, encode, encodeLabeled, HASH_LENGTH, 
 import { concat, constantTimeEqual, fromHex, hex, utf8, type Bytes } from "./crypto/bytes.ts";
 import { sign, signingPublicKey, verify, type SignatureSuite } from "./crypto/ed25519.ts";
 import { sha256 } from "./crypto/hkdf.ts";
-import { fail, invalidInput, sigchainInvalid, type E2eeSigchainName, type E2eeSigchainReason } from "./errors.ts";
+import { fail, invalidInput, isOwnErrorCode, sigchainInvalid, type E2eeSigchainName, type E2eeSigchainReason } from "./errors.ts";
 
 export type { KemKey, KemName, SignatureKey };
 export type SigchainName = E2eeSigchainName;
@@ -1532,22 +1532,100 @@ export type ExtendSigchainOptions = {
  * verifying the whole generation (property test: test/kt-checkpoint.test.ts), at the cost of the new links only.
  */
 export function extendSigchain(cp: SigchainCheckpoint | null, chain: SigchainName, entity: string, links: readonly SignedLink[], o: ExtendSigchainOptions = {}): SigchainCheckpoint {
-  if (!Array.isArray(links) || links.length === 0) throw sigchainInvalid(chain, "empty");
-  if (cp !== null && (cp.chain !== chain || cp.entity !== entity)) throw invalidInput("pin", "mismatch");
-  const first = parseSigchainLink(links[0]!, chain);
-  if (first.seq === 1) return openGeneration(cp, chain, entity, links, first, o);
-  if (!cp) throw sigchainInvalid(chain, "rollback", first.seq);
-  const parsed = links.map((l, i) => (i === 0 ? first : parseSigchainLink(l, chain)));
-  // Numbering and hash chain from the checkpoint's head (its pin's rules: a link not extending it is refused).
-  for (const [i, p] of parsed.entries()) {
-    if (p.entity !== entity) throw sigchainInvalid(chain, "entity", p.seq);
-    const prevHash = i === 0 ? cp.head : parsed[i - 1]!.hash;
-    if (p.chainGen !== cp.chainGen || p.seq !== cp.seq + 1 + i || p.prevHash === null || !constantTimeEqual(p.prevHash, prevHash)) {
-      if (i === 0 && p.chainGen === cp.chainGen && p.seq <= cp.seq) throw sigchainInvalid(chain, p.seq < cp.seq ? "rollback" : "fork", p.seq);
-      throw sigchainInvalid(chain, "not-extending", Number.isSafeInteger(p.seq) ? p.seq : undefined);
+  const r = extendSigchainPrefix(cp, chain, entity, links, o);
+  if (!r.ok) throw r.error;
+  return r.checkpoint;
+}
+
+/** A link `mark` named first, and the checkpoint just before it (null: it is the first of the links). */
+export type SigchainMark = { seq: number; checkpoint: SigchainCheckpoint | null };
+
+/**
+ * `extendSigchainPrefix`'s verdict: the checkpoint after every link, or the refusal with the checkpoint after the last
+ * link before the refused one (`prefix`, null when the first is refused) and that link's seq when known. Both carry
+ * the first link `mark` named (null: none).
+ */
+export type SigchainExtension =
+  | { ok: true; checkpoint: SigchainCheckpoint; marked: SigchainMark | null }
+  | { ok: false; error: unknown; failedSeq?: number; prefix: SigchainCheckpoint | null; marked: SigchainMark | null };
+
+/**
+ * `extendSigchain` in ONE pass that keeps what it verified: on a refused link, the checkpoint of the links before it
+ * (Key Transparency maps that prefix without verifying it again); and, with `mark` (called on every link in order,
+ * before it is applied, until it returns true), the checkpoint just before the first link it names (the batch's cut
+ * at its checkpoint-size bound). A generation's first link is verified by itself (the verifier, `openGeneration`),
+ * the rest as its extension: the same verdict as all at once (test/kt-checkpoint.test.ts, any chunking).
+ */
+export function extendSigchainPrefix(
+  cp: SigchainCheckpoint | null,
+  chain: SigchainName,
+  entity: string,
+  links: readonly SignedLink[],
+  o: ExtendSigchainOptions & { mark?: (link: ParsedLink) => boolean } = {},
+): SigchainExtension {
+  const track: Track = { prefix: null, marked: null, ...(o.mark ? { mark: o.mark } : {}) };
+  try {
+    if (!Array.isArray(links) || links.length === 0) throw sigchainInvalid(chain, "empty");
+    if (cp !== null && (cp.chain !== chain || cp.entity !== entity)) throw invalidInput("pin", "mismatch");
+    const first = parseSigchainLink(links[0]!, chain);
+    let base: SigchainCheckpoint;
+    let rest: readonly SignedLink[];
+    let firstOfRest: ParsedLink | null;
+    if (first.seq === 1) {
+      if (track.mark?.(first) === true) {
+        track.marked = { seq: first.seq, checkpoint: null };
+        delete track.mark;
+      }
+      base = openGeneration(cp, chain, entity, links.slice(0, 1), first, o);
+      track.prefix = base;
+      rest = links.slice(1);
+      firstOfRest = null;
+    } else {
+      if (!cp) throw sigchainInvalid(chain, "rollback", first.seq);
+      base = cp;
+      rest = links;
+      firstOfRest = first;
     }
+    if (rest.length === 0) return { ok: true, checkpoint: base, marked: track.marked };
+    const parsed = rest.map((l, i) => (i === 0 && firstOfRest ? firstOfRest : parseSigchainLink(l, chain)));
+    // Numbering and hash chain from the checkpoint's head (its pin's rules: a link not extending it is refused). The
+    // links before the first that does not extend are still verified (their prefix is kept), then it is refused.
+    let refusal: unknown = null;
+    let good = parsed.length;
+    for (const [i, p] of parsed.entries()) {
+      const prevHash = i === 0 ? base.head : parsed[i - 1]!.hash;
+      if (p.entity !== entity) refusal = sigchainInvalid(chain, "entity", p.seq);
+      else if (p.chainGen !== base.chainGen || p.seq !== base.seq + 1 + i || p.prevHash === null || !constantTimeEqual(p.prevHash, prevHash)) {
+        refusal =
+          i === 0 && firstOfRest && p.chainGen === base.chainGen && p.seq <= base.seq
+            ? sigchainInvalid(chain, p.seq < base.seq ? "rollback" : "fork", p.seq)
+            : sigchainInvalid(chain, "not-extending", Number.isSafeInteger(p.seq) ? p.seq : undefined);
+      }
+      if (refusal !== null) {
+        good = i;
+        break;
+      }
+    }
+    const checkpoint = good === 0 ? null : base.chain === "user" ? extendUser(base, parsed.slice(0, good), o, track) : extendOrg(base, parsed.slice(0, good), o, track);
+    if (refusal !== null) {
+      if (checkpoint) track.prefix = checkpoint;
+      throw refusal;
+    }
+    return { ok: true, checkpoint: checkpoint!, marked: track.marked };
+  } catch (error) {
+    const seq = isOwnErrorCode(error, "E2eeSigchainInvalid") ? (error as { data?: { seq?: unknown } }).data?.seq : undefined;
+    return { ok: false, error, ...(typeof seq === "number" ? { failedSeq: seq } : {}), prefix: track.prefix, marked: track.marked };
   }
-  return cp.chain === "user" ? extendUser(cp, parsed, o) : extendOrg(cp, parsed, o);
+}
+
+/** What one extension pass keeps: the checkpoint of the links verified so far, and the mark. */
+type Track = { prefix: SigchainCheckpoint | null; marked: SigchainMark | null; mark?: (link: ParsedLink) => boolean };
+
+/** Calls `mark` on `link` (until it returns true), recording the checkpoint before it (`before`: built only then). */
+function markLink(track: Track, link: ParsedLink, before: () => SigchainCheckpoint | null): void {
+  if (!track.mark || !track.mark(link)) return;
+  track.marked = { seq: link.seq, checkpoint: before() };
+  delete track.mark;
 }
 
 const pinOfCheckpoint = (cp: SigchainCheckpoint): SigchainPin => ({ chain: cp.chain, entity: cp.entity, chainGen: cp.chainGen, lastSeq: cp.seq, lastHash: cp.head, rootKeyId: cp.chain === "user" ? cp.rootKeyId : signingKeyId(cp.rootKey) });
@@ -1572,7 +1650,7 @@ function openGeneration(cp: SigchainCheckpoint | null, chain: SigchainName, enti
   return sigchainCheckpoint(verifyOrg(links, { orgId: entity, ...(org && !skip ? { pin: pinOfCheckpoint(org) } : {}), ...acceptReset }, false, replaced, o.replacesAhead === true));
 }
 
-function extendUser(cp: UserCheckpoint, parsed: readonly ParsedLink[], o: ExtendSigchainOptions): UserCheckpoint {
+function extendUser(cp: UserCheckpoint, parsed: readonly ParsedLink[], o: ExtendSigchainOptions, track: Track): UserCheckpoint {
   let masterKey = cp.masterKey;
   let userKeyVersion = cp.userKeyVersion;
   const devices = new Map(cp.devices.map(([id, suite, revoked]) => [id, { suite, revoked }]));
@@ -1585,8 +1663,20 @@ function extendUser(cp: UserCheckpoint, parsed: readonly ParsedLink[], o: Extend
     },
     device: (id) => devices.get(id),
   };
-  for (const link of parsed) {
-    checkUserLink(view, link, o.earlyExit ? { earlyExit: true } : {});
+  // The checkpoint after `parsed[i - 1]` (the base's own head for i = 0: then the prefix kept so far).
+  const at = (i: number): UserCheckpoint | null => {
+    if (i === 0) return null;
+    const last = parsed[i - 1]!;
+    return { ...cp, seq: last.seq, head: new Uint8Array(last.hash) as Bytes, masterKey: copyKey(masterKey), userKeyVersion, devices: byId([...devices].map(([id, d]): [string, SignatureSuite, boolean] => [id, d.suite, d.revoked])) };
+  };
+  for (const [i, link] of parsed.entries()) {
+    markLink(track, link, () => at(i) ?? track.prefix);
+    try {
+      checkUserLink(view, link, o.earlyExit ? { earlyExit: true } : {});
+    } catch (x) {
+      track.prefix = at(i) ?? track.prefix;
+      throw x;
+    }
     const e = link.event as UserEvent;
     if (e.type === "add_device") devices.set(e.deviceId, { suite: e.signingKey.suite, revoked: false });
     else if (e.type === "revoke_device") devices.get(e.deviceId)!.revoked = true;
@@ -1597,11 +1687,10 @@ function extendUser(cp: UserCheckpoint, parsed: readonly ParsedLink[], o: Extend
       for (const d of devices.values()) if (!d.revoked && d.suite !== "pq-hybrid") d.revoked = true;
     }
   }
-  const last = parsed[parsed.length - 1]!;
-  return { ...cp, seq: last.seq, head: new Uint8Array(last.hash) as Bytes, masterKey, userKeyVersion, devices: byId([...devices].map(([id, d]): [string, SignatureSuite, boolean] => [id, d.suite, d.revoked])) };
+  return at(parsed.length)!;
 }
 
-function extendOrg(cp: OrgCheckpoint, parsed: readonly ParsedLink[], o: ExtendSigchainOptions): OrgCheckpoint {
+function extendOrg(cp: OrgCheckpoint, parsed: readonly ParsedLink[], o: ExtendSigchainOptions, track: Track): OrgCheckpoint {
   let suite = cp.suite;
   const admins = new Map(cp.admins.map(([id, k]) => [id, { masterKey: k, keyId: signingKeyId(k) }]));
   const members = new Map(cp.members.map(([id, v]) => [id, { keyVersion: v }]));
@@ -1624,8 +1713,29 @@ function extendOrg(cp: OrgCheckpoint, parsed: readonly ParsedLink[], o: ExtendSi
       return epoch === undefined ? undefined : { epoch, hasEpoch: (n: number) => Number.isSafeInteger(n) && n >= 1 && n <= epoch };
     },
   };
-  for (const link of parsed) {
-    checkOrgLink(view, link, o.earlyExit ? { earlyExit: true } : {});
+  // The checkpoint after `parsed[i - 1]` (the base's own head for i = 0: then the prefix kept so far).
+  const at = (i: number): OrgCheckpoint | null => {
+    if (i === 0) return null;
+    const last = parsed[i - 1]!;
+    return {
+      ...cp,
+      seq: last.seq,
+      head: new Uint8Array(last.hash) as Bytes,
+      suite,
+      admins: byId([...admins].map(([id, a]): [string, SignatureKey] => [id, a.masterKey])),
+      members: byId([...members].map(([id, m]): [string, number] => [id, m.keyVersion])),
+      removed: [...removed].sort(),
+      scopes: byId([...scopes]),
+    };
+  };
+  for (const [i, link] of parsed.entries()) {
+    markLink(track, link, () => at(i) ?? track.prefix);
+    try {
+      checkOrgLink(view, link, o.earlyExit ? { earlyExit: true } : {});
+    } catch (x) {
+      track.prefix = at(i) ?? track.prefix;
+      throw x;
+    }
     const e = link.event as OrgEvent;
     switch (e.type) {
       case "set_policy":
@@ -1657,17 +1767,7 @@ function extendOrg(cp: OrgCheckpoint, parsed: readonly ParsedLink[], o: ExtendSi
         break;
     }
   }
-  const last = parsed[parsed.length - 1]!;
-  return {
-    ...cp,
-    seq: last.seq,
-    head: new Uint8Array(last.hash) as Bytes,
-    suite,
-    admins: byId([...admins].map(([id, a]): [string, SignatureKey] => [id, a.masterKey])),
-    members: byId([...members].map(([id, m]): [string, number] => [id, m.keyVersion])),
-    removed: [...removed].sort(),
-    scopes: byId([...scopes]),
-  };
+  return at(parsed.length)!;
 }
 
 /** Hex of a key id, for fingerprints shown to users (the QR/SAS comparison of PR 4 uses the same bytes). */

@@ -39,7 +39,7 @@ const CRYPTO = [
   "xwingEncapsulate", "xwingKeygen", "xwingPublicKey", "zeroize",
 ];
 const SIGCHAIN = [
-  "MAX_CHAIN_LINKS", "MAX_ID_BYTES", "MAX_ORG_ADMINS", "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "checkOrgLink", "checkResetShape", "checkUserGenesis", "checkUserLink", "extendSigchain", "sigchainCheckpoint", "collectSigchainPages", "comparePolicies", "fingerprint", "inspectOrg", "linkBody", "linkHash", "linkRef", "linkSignedBy",
+  "MAX_CHAIN_LINKS", "MAX_ID_BYTES", "MAX_ORG_ADMINS", "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "checkOrgLink", "checkResetShape", "checkUserGenesis", "checkUserLink", "extendSigchain", "extendSigchainPrefix", "sigchainCheckpoint", "collectSigchainPages", "comparePolicies", "fingerprint", "inspectOrg", "linkBody", "linkHash", "linkRef", "linkSignedBy",
   "nextPosition", "parseSigchainLink", "pinFromJSON", "pinToJSON", "plaintextAllowed", "resetQuorum", "signLink", "signLinkBody", "signingKeyId", "verifyOrgSigchain", "verifyUserSigchain",
 ];
 const KEYS = [

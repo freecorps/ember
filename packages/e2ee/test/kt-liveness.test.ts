@@ -81,7 +81,7 @@ describe("B1: a log id nobody listed never takes another log's entity", () => {
     expect((await via({ authorization: `Bearer ${secret}` }).submit(sub)).treeSize).toBe(2);
     // Reading stays open (clients compare against it), and the policy is public.
     expect((await via().highest("users"))!.treeSize).toBe(2);
-    expect(await via().policy!()).toEqual(ktWitnessPolicy({ idpKeys, costPerSubmission: KT_LIMITS.costPerSubmission, maxBodyBytes: KT_WITNESS_MAX_BODY_BYTES }));
+    expect(await via().policy!()).toEqual(ktWitnessPolicy({ idpKeys, costPerSubmission: KT_LIMITS.costPerSubmission, maxBodyBytes: KT_WITNESS_MAX_BODY_BYTES, epochsPerSubmission: 64, updatesPerEpoch: 1024, linksPerUpdate: KT_LIMITS.linksPerStep }));
     // Credentials never go over plain http to a non-loopback host.
     expect(() => httpWitness("http://witness.test", { headers: { authorization: "Bearer x" } })).toThrow();
     // Anonymous too: the client trusts the witness's answer through the channel alone.
