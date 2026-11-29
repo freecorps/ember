@@ -629,9 +629,9 @@ ember e2ee pause  --table messages --direction encrypt --all --env prod   # betw
 ember e2ee resume --table messages --direction encrypt --all --env prod   # from the checkpoint
 # Everything else runs on YOUR machine, with your keys (never sent anywhere):
 ember e2ee migrate --table messages --direction reseal-scope --key-file ana.keys.json --witness https://witness.example --shard org:acme --env prod
-ember e2ee migrate --table messages --direction rekey --key-file ana.keys.json --witness https://witness.example --all --env prod --yes
 #   (--all: every shard; --all-documents: also the documents already under the current epoch)
-# Without a witness (an install with no KT log), rekey / upgrade-pq / decrypt need the org head you know:
+# rekey / upgrade-pq / decrypt also need the org head you know (with or without a witness):
+ember e2ee migrate --table messages --direction rekey --key-file ana.keys.json --witness https://witness.example --min-head 1:42 --all --env prod --yes
 ember e2ee migrate --table messages --direction rekey --key-file ana.keys.json --no-kt --min-head 1:42 --shard org:acme --env prod
 ember e2ee status --table messages --direction rekey --all --env prod     # exits 1 unless done everywhere
 ```
@@ -649,16 +649,21 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   withholds. Running `migrate` again on a `done` job starts a fresh pass (after a later rotation, a removed member,
   or with `--all-documents` now): a clean pass is cheap and ends `done` again.
 - **A current org view.** With `--witness` the run acts only once the witness covers every link the server served
-  (it waits, then fails): links past the witnessed head may hold the removal and rotation it must honor. A pin alone
-  says the chain is the org's, not that it is current (a server can serve exactly the pinned prefix), so `rekey`,
-  `upgrade-pq` and `decrypt` without a witness need `--min-head <chainGen>:<seq>`, the org head you know it reached
-  (from the admin device that signed the removal). A view below it, or older than one seen earlier in the run, stops
-  it. This also covers `decrypt`'s policy check (a rollback to a policy that allowed the table in clear).
+  (it waits, then fails): links past the witnessed head may hold the removal and rotation it must honor. Neither a
+  pin nor a witness says the view is current: a server can serve exactly the pinned prefix, and stop mapping links
+  into its Key Transparency log at that same point (the witness then covers everything it was served). So `rekey`,
+  `upgrade-pq` and `decrypt` always need `--min-head <chainGen>:<seq>`, the org head you know it reached (from the
+  admin device that signed the removal). A view below it, older than one seen earlier in the run, or behind a key your
+  key file holds (a later epoch of one of its scopes, or the next generation) stops it. This also covers `decrypt`'s
+  policy check (a rollback to a policy that allowed the table in clear). The user chains have the same gap: a server
+  can withhold a `revoke_device` from the user log and from the chain it serves, so drop a revoked device's grants
+  with `--revoke user:<id>` (or their gids), never trusting the check to find it.
 - **The client side** (`runClientMigration`, what the CLI runs with `--key-file`): `decrypt` ("optional" tables),
   `rekey` (a new epoch and a NEW DEK per document), `upgrade-pq` (X25519 epochs → the X-Wing one), `reshape-fields`
   (the payload follows the schema's encrypted fields), `reseal-scope` (`hpke-*` → `scope-aes-gcm`), `encrypt` into
   `scope-aes-gcm`. Each write compares the `kc` it read. `decrypt` runs only where the org's signed policy leaves the
-  table's module in clear (`set_policy` first). Blind indexes are recomputed for the new envelope (from the schema).
+  table's module in clear (`set_policy` first). Blind indexes are recomputed for the new envelope (the schema's, each
+  under its own index key, as the client plugin checks them: `blindIndexQuery` finds migrated documents).
   Shared items keep working: every re-seal re-encapsulates the new DEK for the grants that prove they were made with
   the item's old DEK (every grant made by this version carries that proof; an older one only for a scope target)
   and whose target is still authorized (same `gid`; a scope grant moves to the scope's current epoch), deletes the
@@ -669,9 +674,11 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   `--drop-unreachable-grants <table>` drops such grants instead (their recipients lose access). A grant one of a
   user's devices signed is kept only when that user's chain verifies with Key Transparency (`--witness`, the app's
   `userKtProof`; a `sharded` directory is read in `e2ee_dir:<userId>`): otherwise the run stops on it (or drops it,
-  opted in). The list of grants is the server's: `--revoke <gid|user:<id>|scope:<scope>:<epoch>>` always drops the
+  opted in: without `--witness` that is every device grant, and the CLI warns). The list of grants is the server's: `--revoke <gid|user:<id>|scope:<scope>:<epoch>>` always drops the
   grants you revoked (matched against the signed grant); without it, revoking one grant retroactively trusts the
   server to stop serving it. `decrypt` drops the item's grants.
+- **The epoch guard** (`E2ee.epochTriggers`, PR 6) accepts the runners' writes: both paths seal under the scope's
+  current epoch. A runner acting on a stale view would seal under a superseded one, and the guard refuses it.
 - **Provenance:** content the server held (plaintext, `hpke-*`, or already from a `legacy_import`) is published in a
   signed `legacy_import` BEFORE it is written, and the run waits for the Key Transparency witness to cover it
   (`--witness`; `--no-kt` only for an org without a KT log: refused when it has one, or when its signed policy is
