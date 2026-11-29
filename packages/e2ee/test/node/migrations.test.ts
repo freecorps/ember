@@ -6,7 +6,7 @@ import { anyApi, makeIdMicros } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { openEnvelope, sealEnvelope } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
-import { createGrant, createLinkGrant, openSharedItem } from "../../src/grants.ts";
+import { createGrant, createLinkGrant, openSharedItem, parseGrant } from "../../src/grants.ts";
 import { checkLegacyImport, legacyImportDigest } from "../../src/legacy-import.ts";
 import { fieldsVersion, openFileBlob, runClientMigration, type ClientMigrationOptions, type E2eeMigrationStatus } from "../../src/migrations.ts";
 import type { KtResult } from "../../src/kt/verify.ts";
@@ -342,15 +342,27 @@ describe("client runners (path B)", () => {
     const f = await putFile(w, enc.encode("x"));
     for (let i = 0; i < 3; i++) await insert(w, { title: `t${i}`, body: `b${i}`, ...(i === 0 ? { attachments: [f] } : {}) });
     await runner(w, "encrypt");
+    // One of them is shared with bob: every re-seal gives a new DEK, so the grant must follow it.
+    const shared = (await all(w))[1]!;
+    const sdoc = { shard: "org:acme", table: "notes", docId: shared._id };
+    const ec = await import("../../src/envelope-crypto.ts");
+    const org1 = await w.serverOrg();
+    const dek = await ec.unwrapDek(ec.envelopeContext(sdoc, shared._e2ee!), shared._e2ee!, (await w.keyring().resolver({ orgId: "acme", chainGen: 1 })({ scope: "org:acme", epoch: 1, wkm: "scope-aes-gcm" }))!);
+    const grantor = { userId: "ana", signer: signer(w.ana.master) };
+    const g = await createGrant({ org: "acme", item: sdoc, kc: shared._e2ee!.kc, dek, to: { kind: "user", userId: "bob", keyVersion: 1, userKey: { kem: w.bob.userKey.kem, publicKey: w.bob.userKey.publicKey } }, grantor, now: Date.now(), verifiedOrg: org1 });
+    await w.as("ana").mutation(w.api.notes.share!, { docId: shared._id, grant: g.grant } as never, ORG as never);
     // A new X-Wing epoch.
     await w.rotate("x-wing");
     const keyring = w.keyring();
-    expect(await runner(w, "upgrade-pq", { keyring })).toMatchObject({ state: "done", changed: 3 });
+    expect(await runner(w, "upgrade-pq", { keyring, grants: { grantor } })).toMatchObject({ state: "done", changed: 3 });
     expect((await all(w)).every((n) => n._e2ee?.epoch === 2)).toBe(true);
+    const item = (await w.as("ana").query(w.api.notes.item!, { docId: shared._id } as never, ORG as never)) as { envelope: E2eeEnvelope; grants: { gid: string; body: Uint8Array; sig: Uint8Array }[] };
+    expect(item.grants.map((x) => x.gid)).toEqual([g.gid]);
+    expect(parseGrant(item.grants[0]!).kc).toEqual(item.envelope.kc);
 
     // reshape-fields: the schema stops encrypting `attachments` (a new manifest): the payload loses it, `files` too.
     const manifest = { ...w.manifest, tables: { notes: { ...w.manifest.tables.notes!, fields: ["title", "body"], files: {} } } };
-    expect(await runner(w, "reshape-fields", { keyring, manifest })).toMatchObject({ state: "done", changed: 3 });
+    expect(await runner(w, "reshape-fields", { keyring, manifest, grants: { grantor } })).toMatchObject({ state: "done", changed: 3 });
     const notes = await all(w);
     for (const n of notes) {
       expect(n._e2ee!.fv).toBe(fieldsVersion(["title", "body"]));
@@ -358,6 +370,15 @@ describe("client runners (path B)", () => {
       const o = await openEnvelope({ doc: { shard: "org:acme", table: "notes", docId: n._id }, envelope: n._e2ee, key: keyring.resolver({ orgId: "acme", chainGen: 1 }) });
       expect(Object.keys(o.fields).sort()).toEqual(["body", "title"]);
     }
+  });
+
+  it("a write the engine keeps refusing (not a lost CAS) stops the runner after a few rounds instead of looping", async () => {
+    const w = await migrationWorld();
+    await insert(w, { title: "a", body: "b" });
+    await runner(w, "encrypt");
+    const base = w.transport();
+    const refusing = { ...base, mutation: async (fn: string, args: Record<string, unknown>) => (fn === "mig:apply" ? { ok: true, state: "running", results: (args.items as unknown[]).map(() => "refused") } : base.mutation(fn, args)) };
+    await expect(runner(w, "rekey", { all: true, transport: refusing })).rejects.toMatchObject({ code: "E2eeMigrationFailed", data: { reason: "retries" } });
   });
 
   it("an older generation's keyboxes are served on request (issue #195); a future generation is refused", async () => {

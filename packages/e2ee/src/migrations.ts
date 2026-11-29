@@ -632,6 +632,9 @@ export class E2eeMigrations {
     });
     const changed = results.filter((r) => r === "ok").length;
     const retry = results.some((r) => r === "conflict" || r === "refused");
+    // A write the engine refuses again and again (not a CAS lost to a writer) would loop: the job fails instead
+    // (resumable once the cause is fixed, e.g. after a deploy).
+    const stuck = changed === 0 && results.includes("refused");
     const cp = ctx.runMutation(this.component.migrations.checkpoint, {
       name: a.name,
       run: a.run,
@@ -640,6 +643,7 @@ export class E2eeMigrations {
       changed,
       conflicts: results.length - changed - results.filter((r) => r === "gone").length,
       ...(a.isDone && !retry ? { done: true } : {}),
+      ...(stuck && server ? { error: "E2eeMigrationFailed: a write was refused (read the shard's logs)" } : {}),
     }) as { ok: boolean; state: string };
     if (server && cp.ok && cp.state === "running") this.enqueue(ctx, a.name, a.run, st.batches + 1);
     return { ok: cp.ok, state: cp.state, results };
@@ -673,8 +677,8 @@ export class E2eeMigrations {
       return "ok";
     }
     if (!item.envelope || !isE2eeEnvelope(item.envelope)) return "refused";
-    if (direction === "rekey" && item.grants) {
-      // The grants' half first (CAS on the `kc` and `grantsVersion` read): a conflict throws before the envelope is written.
+    if (item.grants) {
+      // Every re-seal changes the DEK (rekey, upgrade-pq, reshape-fields, reseal-scope): the grants' half first (CAS on the `kc` and `grantsVersion` read): a conflict throws before the envelope is written.
       const { orgId, actor } = this.options.e2ee.actor(ctx as never);
       ctx.runMutation(this.component.grants.rekey, {
         orgId,
@@ -727,7 +731,10 @@ export type ClientMigrationOptions = {
   all?: boolean;
   /** `reshape-fields`: the new payload from the old one (default: only the fields the schema still encrypts). */
   reshape?: (fields: Record<string, unknown>, doc: Readonly<Record<string, unknown>>) => Record<string, unknown>;
-  /** `rekey`: who signs the re-encapsulated grants (an admin of the chain), and recipients outside the org. */
+  /**
+   * Who signs the re-encapsulated grants (an admin of the chain), and recipients outside the org: every re-seal
+   * (`rekey`, `upgrade-pq`, `reshape-fields`, `reseal-scope`) gives the item a new DEK, so a shared item needs it.
+   */
   grants?: { grantor: { userId: string; signer: LinkSigner }; recipient?: (target: ReturnType<typeof parseGrant>["target"]) => GrantRecipient | null };
   /**
    * Content from the server (plaintext, `hpke-*`, or already covered by a `legacy_import`) is published in a signed
@@ -861,7 +868,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const r = await rewriteFiles(t, fields, async (id, ordinal) => reupload(id, async (b) => sealFileBlob(await openFileBlob(b, { doc: docCtx, ordinal }, open), { doc: docCtx, ordinal }, seal)));
     const envelope = await seal(docCtx, r.fields, r.files);
     const item: MigrationItem = { id: d.id, readKc: env.kc, envelope };
-    if (o.direction === "rekey" && d.grants) item.grants = { readGrantsVersion: d.grants.grantsVersion, replace: await reencapsulate(docCtx, envelope, cur, d.grants.rows) };
+    if (d.grants) item.grants = { readGrantsVersion: d.grants.grantsVersion, replace: await reencapsulate(docCtx, envelope, d.grants.rows) };
     // Provenance (§3.2): content the server held is inherited, never promoted.
     const legacy = target === "scope-aes-gcm" && (isPublicWkm(curWkm) || (await isLegacy(scope, d.id, env)));
     return legacy ? { item, legacy: { scope, epoch: envelope.epoch, pair: { docId: d.id, digest: legacyImportDigest(envelope) } } } : { item };
@@ -875,11 +882,13 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   };
 
   /** The rekey's grants: each still-authorized target gets the new DEK under the same `gid`; the rest are dropped. */
-  const reencapsulate = async (docCtx: E2eeDocContext, envelope: E2eeEnvelope, cur: { epoch: number; key: E2eeSealKey }, rows: readonly E2eeGrantRow[]): Promise<SignedGrant[]> => {
+  const reencapsulate = async (docCtx: E2eeDocContext, envelope: E2eeEnvelope, rows: readonly E2eeGrantRow[]): Promise<SignedGrant[]> => {
     if (!rows.length) return [];
     if (!o.grants) throw migrationFailed("grants");
-    if (cur.key.wkm !== "scope-aes-gcm") throw migrationFailed("grants");
-    const dek = await unwrapDek(envelopeContext(docCtx, envelope), envelope, { wkm: "scope-aes-gcm", scopeKey: cur.key.scopeKey });
+    // The new DEK, unwrapped from the new envelope with the key the runner sealed it for.
+    const key = await resolver()({ scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm });
+    if (!key) throw migrationFailed("key");
+    const dek = await unwrapDek(envelopeContext(docCtx, envelope), envelope, key);
     try {
       const out: SignedGrant[] = [];
       for (const row of rows) {
@@ -966,12 +975,14 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     }
   };
 
+  let stuck = 0;
   while (st.state === "running") {
     if (o.signal?.aborted) {
       await o.transport.mutation(fn("pause"), { table: o.table, direction: o.direction });
       return ((await o.transport.query(fn("status"), { table: o.table, direction: o.direction })) as E2eeMigrationStatus | null) ?? st;
     }
-    const page = (await o.transport.query(fn("batch"), { table: o.table, cursor: st.cursor, batchSize: st.batchSize, grants: o.direction === "rekey" })) as MigrationBatch;
+    // Every re-seal gives the item a new DEK, so its grants follow it (decrypt leaves no envelope to grant).
+    const page = (await o.transport.query(fn("batch"), { table: o.table, cursor: st.cursor, batchSize: st.batchSize, grants: o.direction !== "decrypt" && o.direction !== "encrypt" })) as MigrationBatch;
     const done = await mapLimit(page.page, o.concurrency ?? 4, (d) => work(page.shard, page.orgId, d));
     const todo = done.filter((w): w is NonNullable<Work> => w !== null);
     const legacy = todo.flatMap((w) => (w.legacy ? [w.legacy] : []));
@@ -982,13 +993,17 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       results: MigrationItemResult[];
     };
     const retried = r.results.filter((x) => x === "conflict" || x === "refused").length;
+    const written = r.results.filter((x) => x === "ok").length;
+    // Refused again after verifying the chain again (the epoch moved, PR 6): a few rounds, then stop.
+    stuck = written === 0 && r.results.includes("refused") ? stuck + 1 : 0;
+    if (stuck >= 3) throw migrationFailed("retries");
     // A write refused for its epoch (or a CAS lost): the chain may have moved; the same batch is read again.
     if (r.results.includes("refused") && o.refreshOrg) {
       org = await o.refreshOrg();
       head = { chainGen: org.state.chainGen, seq: org.state.seq, hash: org.state.head };
     }
     st = ((await o.transport.query(fn("status"), { table: o.table, direction: o.direction })) as E2eeMigrationStatus | null) ?? st;
-    o.onBatch?.({ ...st, written: r.results.filter((x) => x === "ok").length, retried });
+    o.onBatch?.({ ...st, written, retried });
     if (!r.ok) break;
     if (o.delayMs && st.state === "running") await sleep(o.delayMs);
   }
