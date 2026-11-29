@@ -303,7 +303,9 @@ describe("CodeRabbit r4733422655: a client batch that stops before its write is 
       }
       return { ktStatus: "verified", entry: { chainGen: 1, latestSeq: 1 }, timestamp: Date.now() } as unknown as KtResult;
     };
-    await expect(runner(w, "encrypt", { legacy: { signer: signer(w.ana.master), verifyKt, timeoutMs: 50, intervalMs: 5 } })).rejects.toMatchObject({ data: { reason: "kt" } });
+    // The deadline also bounds each `refreshOrg` (round 4): long enough that only the coverage wait runs out, under load.
+    await expect(runner(w, "encrypt", { legacy: { signer: signer(w.ana.master), verifyKt, timeoutMs: 1500, intervalMs: 5 } })).rejects.toMatchObject({ data: { reason: "kt" } });
+    expect(taken).toBe(true);
     const st = await status(w, "encrypt");
     expect(st.state).toBe("running");
     expect(st.lastError).toBeUndefined();
