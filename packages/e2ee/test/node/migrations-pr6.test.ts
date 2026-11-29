@@ -100,8 +100,13 @@ describe("PR 7 × PR 6: blind indexes and the epoch guard", () => {
     expect((await all(w)).every((n) => n._e2ee?.wkm === "scope-aes-gcm" && n._e2ee.epoch === 2)).toBe(true);
   });
 
-  /** A runner on a stale view of a world with (or without) the guard: two member documents under epoch 2, the chain at 3. */
-  async function staleRun(epochGuard: boolean) {
+  /**
+   * A runner on a stale view of a world with (or without) the guard: two member documents under epoch 2, the chain at 3.
+   * `head`: what the batches name. `"stale"` is the runner's own (epoch 2's head: the write's head check refuses it
+   * whatever the guard). `"current"` rewrites it, in the transport, to the shard's current head, so the head check
+   * passes and only the epoch guard stands between the epoch-2 envelopes and the table.
+   */
+  async function staleRun(epochGuard: boolean, head: "stale" | "current") {
     const w = await migrationWorld({ epochGuard });
     await w.rotate();
     // Two documents a member wrote under epoch 2 (no legacy_import to publish when they are re-sealed).
@@ -112,26 +117,59 @@ describe("PR 7 × PR 6: blind indexes and the epoch guard", () => {
       const env = await sealEnvelope({ doc: { shard: "org:acme", table: "notes", docId: id }, scope: "org:acme", epoch: k.epoch, key: k.key, fields: { title: `m${i}`, body: "b" } });
       await w.as("ana").mutation(w.api.notes.insert!, { doc: { _e2ee: env }, id } as never, ORG as never);
     }
-    // The chain moves to epoch 3 after the runner read it; its key file stops at epoch 2, its view never refreshes and
-    // the head it was told is that stale one (every other check passes): it re-seals under epoch 2.
+    // The chain moves to epoch 3 after the runner read it; its key file stops at epoch 2, its view never refreshes:
+    // it re-seals under epoch 2.
     await w.rotate();
+    const now = (await w.serverOrg()).state;
+    const base = w.transport();
+    const results: string[] = [];
+    const transport: typeof base = {
+      ...base,
+      mutation: async (fn, args) => {
+        const a = args as { items?: unknown[]; head?: unknown };
+        const batch = fn === "mig:apply" && (a.items?.length ?? 0) > 0;
+        const r = await base.mutation(fn, batch && head === "current" ? { ...a, head: { chainGen: now.chainGen, seq: now.seq, hash: now.head } } : args);
+        if (batch) results.push(...(r as { results: string[] }).results);
+        return r;
+      },
+    };
     const old = new E2eeKeyring();
     for (const e of [1, 2]) old.addScope(w.ref(e), w.secrets.get(e)!, "x25519");
     const before = (await all(w)).map((n) => n._e2ee);
-    const st = await runner(w, "rekey", { keyring: old, org: cur, refreshOrg: async () => cur, minHead: { chainGen: cur.state.chainGen, seq: cur.state.seq }, all: true });
-    return { st, before, after: (await all(w)).map((n) => n._e2ee) };
+    const st = await runner(w, "rekey", { transport, keyring: old, org: cur, refreshOrg: async () => cur, minHead: { chainGen: cur.state.chainGen, seq: cur.state.seq }, all: true });
+    return { w, st, results, before, after: (await all(w)).map((n) => n._e2ee) };
   }
 
-  it("the guard is the shard's backstop: a runner on a stale view (sealing under a superseded epoch) writes nothing", async () => {
-    const { st, before, after } = await staleRun(true);
-    // Every pass's writes refused (counted as conflicts), the job failed after its passes (resumable), nothing written.
+  it("the guard is the shard's backstop: a runner sealing under a superseded epoch writes nothing, even past the head check", async () => {
+    // The batches name the shard's current head (the head check passes): only `E2ee.epochTriggers` refuses them.
+    const { w, st, results, before, after } = await staleRun(true, "current");
     expect(st).toMatchObject({ state: "failed", changed: 0 });
     expect(st.conflicts).toBeGreaterThan(0);
+    // Every write reached `applyOne` and was refused there ("refused"), none turned away by the head check ("conflict").
+    expect(results.length).toBeGreaterThan(0);
+    expect(results.every((r) => r === "refused")).toBe(true);
     expect(after).toEqual(before);
-    // Without the guard, the write's own head check (PR 7, CodeRabbit round 3) still refuses it: the shard's head moved
-    // past the one the runner judged the batch at.
-    const control = await staleRun(false);
-    expect(control.st).toMatchObject({ state: "failed", changed: 0 });
-    expect(control.after).toEqual(control.before);
+    // The refusal is the guard's: an epoch-2 envelope written now is `E2eeStaleEpoch { epoch: 2, current: 3 }`.
+    expect(w.keyring().sealKey(await w.serverOrg(), "org:acme")!.epoch).toBe(3);
+    const id = makeIdMicros("notes", Date.now() * 1000 + 7, Math.random);
+    const env = await sealEnvelope({ doc: { shard: "org:acme", table: "notes", docId: id }, scope: "org:acme", epoch: 2, key: { wkm: "scope-aes-gcm", scopeKey: w.keyring().scopeKey(w.ref(2))! }, fields: { title: "late", body: "b" } });
+    await expect(w.as("ana").mutation(w.api.notes.insert!, { doc: { _e2ee: env }, id } as never, ORG as never)).rejects.toMatchObject({ code: "E2eeStaleEpoch", data: { scope: "org:acme", epoch: 2, current: 3 } });
+
+    // Control, same setup without the guard: the head check passes and the epoch-2 re-seal lands.
+    const control = await staleRun(false, "current");
+    expect(control.st).toMatchObject({ state: "done", changed: 2 });
+    expect(control.results.every((r) => r === "ok")).toBe(true);
+    expect(control.after).not.toEqual(control.before);
+    expect(control.after.every((e) => e?.epoch === 2)).toBe(true);
+  });
+
+  it("the write's own head check refuses a batch judged at a head the shard moved past, with or without the guard", async () => {
+    for (const guard of [true, false]) {
+      const { st, results, before, after } = await staleRun(guard, "stale");
+      expect(st).toMatchObject({ state: "failed", changed: 0 });
+      expect(results.length).toBeGreaterThan(0);
+      expect(results.every((r) => r === "conflict")).toBe(true);
+      expect(after).toEqual(before);
+    }
   });
 });
