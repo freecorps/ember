@@ -231,9 +231,10 @@ export type E2eeLockedReason = (typeof E2EE_LOCKED_REASONS)[number];
  * `epoch` (PR 6, `/offline`), a mutation sealed under an epoch the scope has rotated past, which this client cannot seal
  * again (the old or the new epoch's key is not held): dropped, never sent under the superseded epoch; `identity`
  * (PR 6, `e2eeRestoredMutations`), a restored mutation queued by another user than the one unlocked now: dropped,
- * never sent as someone else.
+ * never sent as someone else; `replay` (PR 6, `e2eeRestoredMutations`), a parked copy a restart found marked in flight
+ * without the replacement that marked it: that replacement may have run, so the copy is dropped (at most once).
  */
-export const E2EE_POLICY_REASONS = ["downgrade", "org", "epoch", "identity"] as const;
+export const E2EE_POLICY_REASONS = ["downgrade", "org", "epoch", "identity", "replay"] as const;
 export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */

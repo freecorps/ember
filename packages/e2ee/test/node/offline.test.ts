@@ -7,7 +7,7 @@
 //   the SAME mid (a member), dropped (a removed member: `E2eePolicyRefused { epoch }`, nothing sent), or, restored
 //   while locked, refused by the server (`E2eeStaleEpoch`) and sealed again once unlocked.
 import { defineSchema, defineTable, v } from "@freecorps/ember-server";
-import { encodeJson, type PendingMutationRecord } from "@freecorps/ember-client";
+import { encodeJson, type PendingMutationRecord, type PendingStorage, type StorageAdapter } from "@freecorps/ember-client";
 import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { MemoryBackend, memoryStorage } from "@freecorps/ember-offline";
 import { describe, expect, it } from "vitest";
@@ -357,7 +357,8 @@ describe("e2eeRestoredMutations: identity, a lagging verification, a storage tha
         // What the client does with a new mutation: stores it (through the wrapper), then sends it.
         await storage.persistPending.put({ mid: "new-1", shard: SHARD, fn: "messages:send", args, createdAt: Date.now() });
         sent.push({ as: e2ee.getState().userId, epoch: (args._e2ee as { epoch: number }).epoch });
-        await storage.persistPending.remove("new-1");
+        // Settled, then removed (the client settles the caller and removes the record in a later turn).
+        void Promise.resolve().then(() => storage.persistPending.remove("new-1"));
         return null;
       },
     };
@@ -366,7 +367,7 @@ describe("e2eeRestoredMutations: identity, a lagging verification, a storage tha
       e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
       e2ee.unlock({ userId, org: w.verify() });
     };
-    return { w, e2ee, record, storage, backend, sent, refused, fake, unlockAs, sec };
+    return { w, e2ee, record, storage, inner, backend, sent, refused, fake, unlockAs, sec };
   }
   /** What the client does on the refusal: hands it over, then removes the refused record. */
   function refuse(h: ReturnType<typeof e2eeRestoredMutations>, x: Awaited<ReturnType<typeof refusedSetup>>, data?: unknown) {
@@ -459,7 +460,16 @@ describe("e2eeRestoredMutations: identity, a lagging verification, a storage tha
       } as never,
       { e2ee: x.e2ee },
     );
-    const h = e2eeRestoredMutations({ e2ee: x.e2ee, client: () => x.fake, storage: failing, onRefused: (_r, e) => x.refused.push(e) });
+    // The client stores its new mutation through the storage it was given (`failing` here).
+    const viaFailing = {
+      mutation: async (_r: never, a: never) => {
+        await failing.persistPending.put({ mid: "new-1", shard: SHARD, fn: "messages:send", args: a as Record<string, unknown>, createdAt: Date.now() });
+        x.sent.push({ as: x.e2ee.getState().userId, epoch: ((a as Record<string, unknown>)._e2ee as { epoch: number }).epoch });
+        void Promise.resolve().then(() => failing.persistPending.remove("new-1"));
+        return null;
+      },
+    };
+    const h = e2eeRestoredMutations({ e2ee: x.e2ee, client: () => viaFailing, storage: failing, onRefused: (_r, e) => x.refused.push(e) });
     h(x.record, { ok: false, error: { code: "E2eeStaleEpoch" } });
     void Promise.resolve().then(() => failing.persistPending.remove(x.record.mid));
     await new Promise((r) => setTimeout(r, 20));
@@ -490,5 +500,244 @@ describe("e2eeOfflineStorage: the boundary on the way back (CodeRabbit / Mira)",
     const fakeInner = { ...inner, runQueryLocally: () => ({ value: [{ _id: "msg_01HZZZZZZZZZZZZZZZZZZZZZZA", body: "in clear" }], source: "local" as const }) };
     const st2 = e2eeOfflineStorage(fakeInner as never, { e2ee });
     expect(st2.runQueryLocally({ fn: "messages:list", args: {}, shard: SHARD } as never)).toBeUndefined();
+  });
+});
+
+describe("fix round 2 (security re-check N-a, N-b, N-f; CodeRabbit)", () => {
+  /** A sealed `messages:send` of Ana (epoch 1) on disk, the scope rotated to epoch 2 since; Ana locked. */
+  async function staleOnDisk() {
+    const w = world();
+    const e2ee = e2eeClient({ manifest });
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    const args = await e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "s", body: "ana's secret" }, { kind: "mutation", fn: "messages:send", shard: SHARD }).wireArgs;
+    const record: PendingMutationRecord = { mid: "m1", shard: SHARD, fn: "messages:send", args, createdAt: Date.now(), identity: { subject: "ana" } };
+    e2ee.lock("signOut");
+    const sec = newScopeSecret();
+    w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 2, publicKey: scopePublicKey(sec, "x25519", w.ref("mailbox:mbx_1", 2)) });
+    const backend = new MemoryBackend(schema);
+    const inner = memoryStorage({ schema, backend, queries: {} });
+    await inner.load();
+    await inner.persistPending.put(record);
+    const unlockAs = (userId: string, withEpoch2 = true) => {
+      w.fill(e2ee.keyring);
+      if (withEpoch2) e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
+      e2ee.unlock({ userId, org: w.verify() });
+    };
+    return { w, e2ee, record, backend, inner, unlockAs, sec };
+  }
+  /** A client stand-in: stores the new mutation through `storage`, then answers with `answer(n)` (n: its call count). */
+  function fakeClient(storage: StorageAdapter, answer: (n: number) => unknown, opts: { store?: boolean } = {}) {
+    const calls: number[] = [];
+    let mids = 0;
+    return {
+      calls,
+      mutation: async (_r: never, a: never) => {
+        const args = a as Record<string, unknown>;
+        const n = calls.push((args._e2ee as { epoch: number }).epoch);
+        if (opts.store === false) throw Object.assign(new Error("client closed"), { code: "closed" });
+        const mid = `new-${++mids}`;
+        await storage.persistPending.put({ mid, shard: SHARD, fn: "messages:send", args, createdAt: Date.now() });
+        const out = answer(n);
+        void Promise.resolve().then(() => storage.persistPending.remove(mid));
+        if (out instanceof Error) throw out;
+        return out;
+      },
+    };
+  }
+  const staleErr = () => Object.assign(new Error("stale"), { code: "E2eeStaleEpoch" });
+
+  it("CodeRabbit (client-plugin.ts:1096): a replacement refused as stale in this session is sealed and sent again, not given up", async () => {
+    const x = await staleOnDisk();
+    const storage = e2eeOfflineStorage(x.inner, { e2ee: x.e2ee });
+    const refused: unknown[] = [];
+    const results: unknown[] = [];
+    // The first resend waited behind other mutations and the scope moved meanwhile: refused once, then accepted.
+    const c = fakeClient(storage, (n) => (n === 1 ? staleErr() : "ok"));
+    const h = e2eeRestoredMutations({ e2ee: x.e2ee, client: () => c, storage, onRefused: (_r, e) => refused.push(e), onResult: (_r, r) => results.push(r) });
+    h(x.record, { ok: false, error: staleErr() });
+    void Promise.resolve().then(() => storage.persistPending.remove(x.record.mid));
+    x.unlockAs("ana");
+    await until(() => results.length === 1);
+    expect(results[0]).toEqual({ ok: true, value: "ok" });
+    expect(c.calls).toEqual([2, 2]);
+    expect(refused).toEqual([]);
+    await until(() => x.backend.pending.size === 0);
+  });
+
+  it("N-b: the cap counts refusals of the logical mutation, carried across the resend (the link's n) and in this session", async () => {
+    const x = await staleOnDisk();
+    const storage = e2eeOfflineStorage(x.inner, { e2ee: x.e2ee });
+    const refused: unknown[] = [];
+    // A replacement restored after a restart, already refused 3 times: given up at once (not parked under its own mid).
+    const h = e2eeRestoredMutations({ e2ee: x.e2ee, client: () => fakeClient(storage, () => "ok"), storage, onRefused: (_r, e) => refused.push(e) });
+    h({ ...x.record, mid: "sess-9", e2eeRetry: { of: "m1.e2ee1", n: 3 } } as PendingMutationRecord, { ok: false, error: staleErr() });
+    expect(refused).toHaveLength(1);
+    // Refused once before: parked under the logical base with the next count.
+    h({ ...x.record, mid: "sess-7", e2eeRetry: { of: "m1.e2ee1", n: 1 } } as PendingMutationRecord, { ok: false, error: staleErr() });
+    await until(() => x.backend.pending.has("m1.e2ee2"));
+    expect((x.backend.pending.get("m1.e2ee2") as { e2eeRetry?: unknown }).e2eeRetry).toBeUndefined();
+    // In this session: always stale.
+    const y = await staleOnDisk();
+    const st2 = e2eeOfflineStorage(y.inner, { e2ee: y.e2ee });
+    const always = fakeClient(st2, () => staleErr());
+    const refused2: unknown[] = [];
+    const h2 = e2eeRestoredMutations({ e2ee: y.e2ee, client: () => always, storage: st2, onRefused: (_r, e) => refused2.push(e) });
+    h2(y.record, { ok: false, error: staleErr() });
+    void Promise.resolve().then(() => st2.persistPending.remove(y.record.mid));
+    y.unlockAs("ana");
+    await until(() => refused2.length === 1);
+    // The restored refusal, then MAX_RETRIES (3) resends refused in this session: given up, not forever.
+    expect(always.calls).toHaveLength(3);
+    await until(() => y.backend.pending.size === 0);
+  });
+
+  it("CodeRabbit (offline.ts:366): a resend the client rejects before storing it keeps the parked copy for the next start", async () => {
+    const x = await staleOnDisk();
+    const storage = e2eeOfflineStorage(x.inner, { e2ee: x.e2ee });
+    const results: unknown[] = [];
+    const c = fakeClient(storage, () => "ok", { store: false });
+    const h = e2eeRestoredMutations({ e2ee: x.e2ee, client: () => c, storage, onResult: (_r, r) => results.push(r) });
+    h(x.record, { ok: false, error: staleErr() });
+    void Promise.resolve().then(() => storage.persistPending.remove(x.record.mid));
+    await until(() => [...x.backend.pending.keys()].join() === "m1.e2ee1");
+    x.unlockAs("ana");
+    await until(() => results.length === 1);
+    expect(results[0]).toMatchObject({ ok: false, error: { code: "closed" } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect([...x.backend.pending.keys()]).toEqual(["m1.e2ee1"]);
+  });
+
+  it("N-a (CodeRabbit offline.ts:364): a restart that finds the replacement and its parked copy drops the parked copy (and an older replacement)", async () => {
+    const x = await staleOnDisk();
+    await x.inner.persistPending.remove("m1");
+    const P = { ...x.record, mid: "m1.e2ee1" };
+    await x.inner.persistPending.put(P);
+    await x.inner.persistPending.put({ ...x.record, mid: "s1-1", e2eeRetry: { of: "m1.e2ee1", n: 1 } } as PendingMutationRecord);
+    await x.inner.persistPending.put({ ...x.record, mid: "s1-2", e2eeRetry: { of: "m1.e2ee1", n: 2 } } as PendingMutationRecord);
+    await x.inner.persistPending.put({ ...x.record, mid: "other" });
+    x.unlockAs("ana");
+    const storage = e2eeOfflineStorage(memoryStorage({ schema, backend: x.backend, queries: {} }), { e2ee: x.e2ee });
+    const out = await storage.persistPending.load();
+    expect(out.map((r) => r.mid)).toEqual(["s1-2", "other"]);
+    await until(() => [...x.backend.pending.keys()].sort().join() === "other,s1-2");
+    // A parked copy marked in flight whose replacement never reached the disk: dropped and reported (it may have run).
+    await x.inner.persistPending.put({ ...x.record, mid: "m2.e2ee1", e2eeSending: true } as PendingMutationRecord);
+    const refused: unknown[] = [];
+    const st2 = e2eeOfflineStorage(memoryStorage({ schema, backend: x.backend, queries: {} }), { e2ee: x.e2ee, onRefused: (_r, e) => refused.push(e) });
+    expect((await st2.persistPending.load()).map((r) => r.mid)).toEqual(["s1-2", "other"]);
+    expect(refused).toMatchObject([{ code: "E2eePolicyRefused", data: { reason: "replay" } }]);
+    await until(() => !x.backend.pending.has("m2.e2ee1"));
+  });
+
+  it("N-a (probe P14): the app dies while the resealed mutation runs on the server; the restart runs it once, never the parked copy too", async () => {
+    const w = world();
+    const first = e2eeClient({ manifest });
+    w.fill(first.keyring);
+    first.unlock({ userId: "ana", org: w.verify() });
+    const backend = new MemoryBackend(schema);
+    const args = await first.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "s", body: "x" }, { kind: "mutation", fn: "messages:send", shard: SHARD }).wireArgs;
+    {
+      const st = memoryStorage({ schema, backend, queries: {} });
+      await st.load();
+      await st.persistPending.put({ mid: "mid-1", shard: SHARD, fn: "messages:send", args, createdAt: Date.now() });
+      await st.flush?.();
+    }
+    const sec = newScopeSecret();
+    w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 2, publicKey: scopePublicKey(sec, "x25519", w.ref("mailbox:mbx_1", 2)) });
+    const applied: string[] = [];
+    let crash = true;
+    // What is on disk when the app dies (the process gone: nothing after this point is written).
+    let disk: Map<string, PendingMutationRecord> | undefined;
+    // eslint-disable-next-line prefer-const
+    let c: ReturnType<typeof client>;
+    const s = new FakeEmberServer({
+      queries: {},
+      mutations: {
+        // Not idempotent by document (a counter): a second execution is visible.
+        "messages:send": (db, { id, ...doc }) => {
+          if ((doc._e2ee as { epoch: number }).epoch < 2) throw new FakeFunctionError("E2eeStaleEpoch", "stale");
+          applied.push(String(id));
+          if (crash) {
+            crash = false;
+            // The app dies while this runs: the answer never reaches it.
+            disk = new Map(backend.pending);
+            c.close();
+          }
+          return db.insert("messages", { _id: `${String(id)}#${applied.length}`, ...doc });
+        },
+      },
+    });
+    const e2ee = e2eeClient({ manifest });
+    const storage = e2eeOfflineStorage(memoryStorage({ schema, backend, queries: {} }), { e2ee });
+    c = client(s, [e2ee.plugin], { storage, onRestoredMutationResult: e2eeRestoredMutations({ e2ee, client: () => c as never, storage }) });
+    await until(() => [...backend.pending.keys()].join() === "mid-1.e2ee1");
+    w.fill(e2ee.keyring);
+    e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    await until(() => applied.length === 1);
+    await new Promise((r) => setTimeout(r, 30));
+    backend.pending.clear();
+    for (const [k, r] of disk!) backend.pending.set(k, r);
+    // The parked copy was marked in flight before the send (the client's store of the replacement may not have landed).
+    expect(disk!.get("mid-1.e2ee1")).toMatchObject({ e2eeSending: true });
+    for (const [k, r] of disk!) if (k !== "mid-1.e2ee1") expect(r).toMatchObject({ e2eeRetry: { of: "mid-1.e2ee1", n: 1 } });
+    // Restart, unlocked as Ana.
+    const e2 = e2eeClient({ manifest });
+    w.fill(e2.keyring);
+    e2.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
+    e2.unlock({ userId: "ana", org: w.verify() });
+    const refused: unknown[] = [];
+    const st2 = e2eeOfflineStorage(memoryStorage({ schema, backend, queries: {} }), { e2ee: e2, onRefused: (_r, e) => refused.push(e) });
+    // eslint-disable-next-line prefer-const
+    let c2: ReturnType<typeof client>;
+    c2 = client(s, [e2.plugin], { storage: st2, onRestoredMutationResult: e2eeRestoredMutations({ e2ee: e2, client: () => c2 as never, storage: st2 }) });
+    await until(() => backend.pending.size === 0);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(applied).toHaveLength(1);
+    // The replacement was not on disk yet: the marked copy is reported (it may have run), never sent again.
+    if (disk!.size === 1) expect(refused).toMatchObject([{ code: "E2eePolicyRefused", data: { reason: "replay" } }]);
+    else expect(refused).toEqual([]);
+    c2.close();
+  });
+
+  it("N-f (CodeRabbit offline.ts:150): another user's stale record is left alone at load (not resealed, not dropped)", async () => {
+    const x = await staleOnDisk();
+    // Bob unlocks on the shared device (no epoch-2 key of Ana's mailbox): Ana's record stays for Ana.
+    x.unlockAs("bob", false);
+    const refused: unknown[] = [];
+    const storage = e2eeOfflineStorage(x.inner, { e2ee: x.e2ee, onRefused: (_r, e) => refused.push(e) });
+    const out = await storage.persistPending.load();
+    expect(out).toHaveLength(1);
+    expect(out[0]!.args).toBe(x.record.args);
+    expect(refused).toEqual([]);
+    expect([...x.backend.pending.keys()]).toEqual(["m1"]);
+  });
+
+  it("CodeRabbit (offline.ts:214, :329): a cleanup that throws synchronously neither stops the load nor hides a refusal", async () => {
+    const x = await staleOnDisk();
+    const pp = x.inner.persistPending;
+    await pp.put({ mid: "plain", shard: SHARD, fn: "messages:send", args: { id: "msg_01HZZZZZZZZZZZZZZZZZZZZZZA", mailboxId: "mbx_1", folder: "inbox", subject: "s", body: "in clear" }, createdAt: 0 });
+    const throwing: PendingStorage = {
+      getClientId: () => pp.getClientId(),
+      setClientId: (id) => pp.setClientId(id),
+      load: async () => [...(await pp.load())].sort((a, b) => a.createdAt - b.createdAt),
+      put: (r) => pp.put(r),
+      remove: () => {
+        throw new Error("disk gone");
+      },
+    };
+    const refused: unknown[] = [];
+    const storage = e2eeOfflineStorage({ ...x.inner, persistPending: throwing } as never, { e2ee: x.e2ee, onRefused: (_r, e) => refused.push(e) });
+    const out = await storage.persistPending.load();
+    expect(out.map((r) => r.mid)).toEqual(["m1"]);
+    expect(refused).toHaveLength(1);
+    // The handler over a plain PendingStorage whose remove throws: Bob unlocks, Ana's record is refused all the same.
+    const refused2: unknown[] = [];
+    const h = e2eeRestoredMutations({ e2ee: x.e2ee, client: () => ({ mutation: async () => null }), storage: throwing, onRefused: (_r, e) => refused2.push(e) });
+    h(x.record, { ok: false, error: staleErr() });
+    x.unlockAs("bob");
+    await until(() => refused2.length === 1);
+    expect(refused2[0]).toMatchObject({ code: "E2eePolicyRefused", data: { reason: "identity" } });
   });
 });
