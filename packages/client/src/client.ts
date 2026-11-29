@@ -628,7 +628,7 @@ function onePlugin(ps: readonly ClientPlugin[]): ClientPlugin {
   if (ps.length === 1) return ps[0]!;
   const rev = [...ps].reverse();
   return {
-    name: ps.map((p) => p.name).join("+"),
+    name: "plugins",
     attach: (h) => ps.forEach((p) => p.attach?.(h)),
     queryArgs: (a, c) => ps.reduce((x, p) => (p.queryArgs ? p.queryArgs(x, c) : x), a),
     mutationArgs: (a, c) =>
@@ -1031,11 +1031,7 @@ export class EmberClient {
         update: opt && this.options.optimisticUpdates?.[record.fn],
         authRetried: false,
         sentAuthSeq: -1,
-        resolve: (value) => {
-          const done = (v: unknown) => this.options.onRestoredMutationResult?.(record, { ok: true, value: v });
-          if (!isThen(value)) return done(value);
-          value.then(done, (e: unknown) => p.reject(plugErr(e)));
-        },
+        resolve: (value) => this.options.onRestoredMutationResult?.(record, { ok: true, value }),
         reject: (error) => this.options.onRestoredMutationResult?.(record, { ok: false, error }),
       };
       fresh.push(p);
@@ -1597,12 +1593,8 @@ export class EmberClient {
   /** Plugins' `result` of a one-shot answer (a promise when it is async or fails), or `value` without plugins. */
   private out(kind: ClientPluginCall["kind"], fn: string, shard: string, value: unknown): unknown {
     const px = this.px;
-    if (!px?.result) return value;
-    try {
-      return px.result(value, { kind, fn, shard });
-    } catch (e) {
-      return Promise.reject(plugErr(e));
-    }
+    // A throw becomes the rejection.
+    return px?.result ? Promise.resolve().then(() => px.result!(value, { kind, fn, shard })) : value;
   }
 
   /**
@@ -1616,25 +1608,21 @@ export class EmberClient {
     const d = s.dec;
     if (d && d.src === b.value) return d.v;
     const dd: NonNullable<Sub["dec"]> = (s.dec = { src: b.value, v: d?.err ? null : (d?.v ?? null) });
-    const set = (v: { value: unknown } | null, err?: EmberError) => {
+    const set = (v: { value: unknown } | null, err?: unknown) => {
       dd.v = v;
-      dd.err = err;
+      dd.err = err === undefined ? err : plugErr(err);
     };
-    let r: unknown;
     try {
-      r = px.result(b.value, { kind: "query", fn: s.fn, shard: s.shard });
+      const r = px.result(b.value, { kind: "query", fn: s.fn, shard: s.shard });
+      if (!isThen(r)) set({ value: r });
+      else
+        r.then(
+          (value) => s.dec === dd && (set({ value }), this.recompute([s])),
+          (e: unknown) => s.dec === dd && (set(null, e), this.recompute([s])),
+        );
     } catch (e) {
-      set(null, plugErr(e));
-      return null;
+      set(null, e);
     }
-    if (!isThen(r)) {
-      set({ value: r });
-      return dd.v;
-    }
-    r.then(
-      (value) => s.dec === dd && (set({ value }), this.recompute([s])),
-      (e: unknown) => s.dec === dd && (set(null, plugErr(e)), this.recompute([s])),
-    );
     return dd.v;
   }
 
@@ -1742,14 +1730,12 @@ export class EmberClient {
     const a = toArgs(args);
     const fn = getFunctionName(ref);
     const shard = this.shardOf(opts, ref, a);
-    let withOpts = (paginationOpts: Record<string, unknown>): Record<string, unknown> => ({ ...a, paginationOpts });
+    // Plugins' `queryArgs` too (after the client checks the args the app passed).
+    const withOpts = (paginationOpts: Record<string, unknown>) => this.qArgs({ ...a, paginationOpts }, fn, shard);
     try {
-      this.checkArgs(fn, withOpts({ numItems: opts.initialNumItems, cursor: null }));
-      if (this.px?.queryArgs) {
-        const plain = withOpts;
-        withOpts = (o) => this.qArgs(plain(o), fn, shard);
-        withOpts({ numItems: opts.initialNumItems, cursor: null });
-      }
+      const first = { numItems: opts.initialNumItems, cursor: null };
+      this.checkArgs(fn, { ...a, paginationOpts: first });
+      withOpts(first);
     } catch (e) {
       return plugErr(e);
     }
@@ -2629,6 +2615,7 @@ export class EmberClient {
         try {
           r = px.mutationArgs(a, { kind: "mutation", fn: record.fn, shard });
         } catch (e) {
+          // Refused before anything is queued.
           this.pending.pop();
           this.pendingByMid.delete(record.mid);
           return reject(plugErr(e));
@@ -3949,7 +3936,12 @@ export class EmberClient {
       });
     // Usually already dropped by the patch listing this mid; a rejected (or patch-less) mutation drops it here.
     if (p.update) this.recompute();
-    if (m.ok) p.resolve(this.out("mutation", p.record.fn, conn.shard, m.value));
+    if (m.ok) {
+      // Plugins: what `result` makes of it (a promise).
+      const v = this.out("mutation", p.record.fn, conn.shard, m.value);
+      if (isThen(v)) v.then(p.resolve, (e: unknown) => p.reject(plugErr(e)));
+      else p.resolve(v);
+    }
     else p.reject(errorFromWire(m.error, "Error", "rejected"));
     this.emitState();
     this.release(conn.shard);
