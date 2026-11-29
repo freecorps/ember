@@ -34,7 +34,7 @@ export const manifest: E2eeClientManifest = {
     "messages:edit": { table: "messages", fields: ["subject", "body", "attachments"], id: "id" },
     "notes:add": { table: "notes", fields: ["text"], id: "id" },
   },
-  // As codegen emits it: the queries whose return type names a "required" table.
+  // As codegen emits it: the queries whose return type names a "required" table (with every .e2ee() table it names).
   queries: { "messages:list": ["messages"], "messages:page": ["messages"] },
 };
 

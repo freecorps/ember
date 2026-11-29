@@ -474,10 +474,12 @@ e2ee.lock(); // keys zeroized, decrypted cache purged, every shown value becomes
   never returned nor cached.
 - **Documents in clear**: in a "required" table one with an encrypted field in clear is refused, and so is a sealed
   document that also carries one in clear. In an "optional" table a document in clear is legitimate
-  (`e2eeMeta(doc).mode === "plaintext"`). The table comes from the `_id`'s prefix; for a query codegen ties to its
-  tables (`e2eeManifest.queries`: a `returns:` with `_id: v.id("t")` or an inferred `Doc<"t">`, named aliases
-  included) ANY object carrying their encrypted fields in clear is refused too, whatever its `_id` (only an "optional"
-  table's document may carry its own), but a query of free-form results is not covered that way. **Show the lock badge only from `e2eeMeta(doc)?.encrypted === true`; treat `undefined` and `"plaintext"`
+  (`e2eeMeta(doc).mode === "plaintext"`). A sealed document's clear fields are walked too (a sealed document nested
+  in one is opened). The table comes from the `_id`'s prefix; for a query codegen ties to its tables
+  (`e2eeManifest.queries`: a `returns:` with `_id: v.id("t")` or an inferred `Doc<"t">`, named aliases included) ANY
+  object of the result, at any depth, carrying their "required" tables' encrypted fields in clear is refused too,
+  whatever its `_id` (only a document of an "optional" table THAT QUERY lists may carry its own, and it comes out as
+  `"plaintext"`), but a query of free-form results is not covered that way. **Show the lock badge only from `e2eeMeta(doc)?.encrypted === true`; treat `undefined` and `"plaintext"`
   as not encrypted.**
 - **Writes**: an "optional" table goes in clear only when the policy the client enforces allows that module
   (`plaintextAllowed`); `setOrg(v)` refuses a weakening unless `{ confirmed: true }`. Optimistic updates see the
@@ -494,7 +496,8 @@ e2ee.lock(); // keys zeroized, decrypted cache purged, every shown value becomes
   helpers.
 - **Several tabs (`e2eeMultiTab`)**: a locked tab of the same identity gets the keys from an unlocked one, sealed to
   its ephemeral key, in RAM; a lock (or sign-out) in any tab wins over keys in flight, whatever order the messages
-  arrive in (every message carries the ids of the last locks its sender saw; a tab that learns of one it missed locks). By default only the scope
+  arrive in (every message carries the ids of the locks its sender saw, up to 1024; a tab that learns of one it missed locks; a
+  tab opened after an older lock still unlocks). By default only the scope
   secrets of the org travel (`share: "scopes"`; `"all"` adds the User Keys and signing keys; `false` never answers).
   **XSS in any tab of the origin escalates to silent key exfiltration**: script there can ask an unlocked tab for the
   keys exactly as a locked tab does, without the user doing anything. An app that does not need the shared unlock
