@@ -82,7 +82,7 @@ const PAIRING = ["PAIRING_CHANNEL_PREFIX", "PAIRING_DEFAULTS", "PAIRING_EMOJI", 
 const BACKUP = ["BACKUP_CHUNK_SIZE", "BACKUP_LIMITS", "BACKUP_MAGIC", "createBackup", "memoryBackupSink", "parseRows", "resealRow", "restoreBackup", "verifyBackup"];
 const RN = ["cryptoSupport", "forceNobleCrypto", "inlineScryptRunner", "secureStoreLocalSlot"];
 // PR 5 (`/react` is pinned in test/node/react.test.tsx: it imports React)
-const CLIENT = ["E2eeClient", "checkLegacyImport", "e2eeClient", "e2eeMeta", "legacyImportDigest", "legacyImportKey", "legacyImportProof", "legacyImportTree", "monitorOwnLink", "waitForKtCoverage"];
+const CLIENT = ["DEFAULT_MAX_KT_AGE_MS", "E2eeClient", "checkLegacyImport", "e2eeClient", "e2eeMeta", "legacyImportDigest", "legacyImportKey", "legacyImportProof", "legacyImportTree", "monitorOwnLink", "waitForKtCoverage"];
 const MULTITAB = ["e2eeMultiTab"];
 const ROOT_ONLY = ["DEK_LENGTH", "E2EE_ERROR_CODES", "e2eeErrors", "envelopeContext", "isE2eeError", "openEnvelope", "openEnvelopeWithDek", "parseEnvelope", "sealEnvelope", "unwrapDek", "wrapDek"];
 

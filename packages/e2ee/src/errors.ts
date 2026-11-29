@@ -216,9 +216,10 @@ export const KT_WITNESS_REASONS = ["none", "stale", "unavailable", "confirm"] as
 export type KtWitnessReason = (typeof KT_WITNESS_REASONS)[number];
 /**
  * Why the client plugin (PR 5) refused: `locked`, no keys (the client is locked, signed out, or never unlocked);
- * `cancelled`, a `lock()` (or sign-out) came while the operation was in flight, and its result was discarded.
+ * `cancelled`, a `lock()` (or sign-out) came while the operation was in flight, and its result was discarded;
+ * `result`, the RESULT of a mutation or action that ran (the write happened) could not be decoded after a lock.
  */
-export const E2EE_LOCKED_REASONS = ["locked", "cancelled"] as const;
+export const E2EE_LOCKED_REASONS = ["locked", "cancelled", "result"] as const;
 export type E2eeLockedReason = (typeof E2EE_LOCKED_REASONS)[number];
 /**
  * Why the client plugin refused a change of the org it enforces (anti-downgrade, docs/design/e2ee.md §5.3):

@@ -330,10 +330,13 @@ describe("e2ee client plugin: lock()", () => {
   it("a seal in flight across lock() rejects the mutation: nothing sent, nothing cached", async () => {
     const gp = gatedProvider();
     const { s, c, e2ee } = setup({ provider: gp });
-    // Seal uses aesGcmEncrypt; hold the client's turn instead: lock in the same tick as the call.
+    // The seal (aesGcmEncrypt) held: lock() lands while it is in flight.
+    gp.hold({ seals: true });
     const p = send(c, "never sent");
+    await until(() => gp.waiting > 0);
     e2ee.lock();
-    await rejectsWith(p, "E2eeLocked");
+    gp.release();
+    await rejectsWith(p, "E2eeLocked", { reason: "cancelled" });
     await tick(20);
     expect(s.rows(SHARD, "messages")).toEqual([]);
     expect(c.connectionState().pendingMutations).toBe(0);
@@ -408,7 +411,11 @@ describe("e2ee client plugin: provenance", () => {
     expect(e2eeMeta(a.last()!.value![0])?.provenance).toBe("legacy-import");
     await e2ee.verifyOrg(async () => ktOf(w, { timestamp: now }));
     await until(() => e2eeMeta(a.last()!.value![0])?.provenance === "member");
+    // Past the bound: the next decode (a refresh) no longer counts it.
     now += 10 * 60_000;
+    await e2ee.verifyOrg(async () => ({ ...w.verify() }));
+    await until(() => e2eeMeta(a.last()!.value![0])?.provenance === "legacy-import");
+    expect(e2eeMeta(a.last()!.value![0])?.verified).toBe(false);
     c.close();
   });
 
@@ -442,11 +449,25 @@ describe("e2ee client plugin: provenance", () => {
       await tick(5);
       expect(e2eeMeta(a.last()!.value![0])?.provenance).toBe("legacy-import");
     }
-    // A document the batch DID seal: inclusion, so legacy-import whatever.
+    // A document the batch DID seal: inclusion, so legacy-import whatever (through the client's own path).
     mode = "absent";
     const row = s.rows(SHARD, "messages")[0]!;
-    const included = legacyImportTree([...legacyPairs, { docId: row._id as string, digest: legacyImportDigest(row._e2ee as never) }]);
-    expect(legacyImportProof(included, { docId: row._id as string, digest: legacyImportDigest(row._e2ee as never) }).kind).toBe("inclusion");
+    const pair = { docId: row._id as string, digest: legacyImportDigest(row._e2ee as never) };
+    const included = legacyImportTree([...legacyPairs, pair]);
+    expect(legacyImportProof(included, pair).kind).toBe("inclusion");
+    w.event({ type: "legacy_import", table: "messages", scope: "mailbox:mbx_1", epoch: 1, root: included.root });
+    const proofsFor = (q: { docId: string; digest: Uint8Array }) => [legacyImportProof(batch, q), legacyImportProof(included, q)];
+    const e3 = e2eeClient({ manifest, legacyProofs: async (q) => proofsFor(q) });
+    w.fill(e3.keyring);
+    e3.unlock({ userId: "ana", org: w.verify() });
+    const c3 = client(s, [e3.plugin]);
+    const b = collect<Msg[]>();
+    c3.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, b.cb);
+    await until(() => b.last()?.value?.length === 1);
+    await e3.verifyOrg(async () => ktOf(w));
+    await tick(20);
+    expect(e2eeMeta(b.last()!.value![0])).toMatchObject({ provenance: "legacy-import", verified: false });
+    c3.close();
     c.close();
   });
 

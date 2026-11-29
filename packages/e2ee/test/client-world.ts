@@ -31,6 +31,8 @@ export const manifest: E2eeClientManifest = {
     "messages:edit": { table: "messages", fields: ["subject", "body", "attachments"], id: "id" },
     "notes:add": { table: "notes", fields: ["text"], id: "id" },
   },
+  // As codegen emits it: the queries whose return type names a "required" table.
+  queries: { "messages:list": ["messages"], "messages:page": ["messages"] },
 };
 
 export type Msg = { _id: string; mailboxId: string; folder: string; subject: string; body: string; attachments?: string[] };
@@ -114,14 +116,26 @@ export function client(s: FakeEmberServer, plugins: ClientPlugin[] = [], extra: 
   });
 }
 
-/** A provider that counts decryptions and can hold them (to land a `lock()` in the middle of one). */
+/**
+ * A provider that counts decryptions and can hold them (to land a `lock()` in the middle of one); `hold({ seals: true
+ * })` holds encryptions (seals) too. A held operation goes on by itself after 5 s, so a test that fails before its
+ * `release()` reports its own assertion instead of hanging until the global timeout.
+ */
 export function gatedProvider() {
   const base: CryptoProvider = getCryptoProvider();
   let held: Array<() => void> | null = null;
+  let seals = false;
+  const wait = () =>
+    new Promise<void>((r) => {
+      held!.push(r);
+      setTimeout(r, 5000);
+    });
   const p = {
     decrypts: 0,
-    hold() {
+    encrypts: 0,
+    hold(o: { seals?: boolean } = {}) {
       held = [];
+      seals = o.seals === true;
     },
     release() {
       const h = held ?? [];
@@ -133,10 +147,14 @@ export function gatedProvider() {
     },
     provider: {
       name: "gated",
-      aesGcmEncrypt: (k, iv, pt, aad) => base.aesGcmEncrypt(k, iv, pt, aad),
+      aesGcmEncrypt: async (k, iv, pt, aad) => {
+        p.encrypts++;
+        if (held && seals) await wait();
+        return base.aesGcmEncrypt(k, iv, pt, aad);
+      },
       aesGcmDecrypt: async (k, iv, ct, aad) => {
         p.decrypts++;
-        if (held) await new Promise<void>((r) => held!.push(r));
+        if (held) await wait();
         return base.aesGcmDecrypt(k, iv, ct, aad);
       },
     } satisfies CryptoProvider,
