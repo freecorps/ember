@@ -233,11 +233,12 @@ describe("(c) org_init, a conflicting init, and recovery_reset with the IdP asse
     users.setLinks("user", "ana", 2, r.chain).publish([ana$], T0 + MIN);
     await relay(users.log, witness);
     const bundle = users.log.bundle("user", "ana", v1.ktPin.sth.treeSize)!;
-    const kt = { bundle, logId: "users", ktPin: v1.ktPin, witness, idpKeys: { "https://auth.example.test": pub(generateSigningKeyPair("classic")) } };
+    const base = { bundle, logId: "users", ktPin: v1.ktPin, witness };
+    const kt = { ...base, idpKeys: { "https://auth.example.test": pub(generateSigningKeyPair("classic")) } };
     // strict: out of band only; tofu-alert: the user's confirmation. Never silent.
-    await rejectsWith(verifyUserWithKt(r.chain, { userId: "ana", pin: v1.pin, verificationMode: "strict" }, { ...kt, idpKeys: undefined, verificationMode: "strict" }), "E2eeSigchainReset", { mode: "strict" });
-    await rejectsWith(verifyUserWithKt(r.chain, { userId: "ana", pin: v1.pin, verificationMode: "tofu-alert", acceptReset: { chainGen: 2, rootKeyId: signingKeyId(pub(r.master)), verifiedBy: "user-confirmation" } }, { ...kt, idpKeys: undefined, verificationMode: "strict" }), "E2eeSigchainReset");
-    const ok = await verifyUserWithKt(r.chain, { userId: "ana", pin: v1.pin, verificationMode: "tofu-alert", acceptReset: { chainGen: 2, rootKeyId: signingKeyId(pub(r.master)), verifiedBy: "user-confirmation" } }, { ...kt, idpKeys: undefined, verificationMode: "tofu-alert" });
+    await rejectsWith(verifyUserWithKt(r.chain, { userId: "ana", pin: v1.pin, verificationMode: "strict" }, { ...base, verificationMode: "strict" }), "E2eeSigchainReset", { mode: "strict" });
+    await rejectsWith(verifyUserWithKt(r.chain, { userId: "ana", pin: v1.pin, verificationMode: "tofu-alert", acceptReset: { chainGen: 2, rootKeyId: signingKeyId(pub(r.master)), verifiedBy: "user-confirmation" } }, { ...base, verificationMode: "strict" }), "E2eeSigchainReset");
+    const ok = await verifyUserWithKt(r.chain, { userId: "ana", pin: v1.pin, verificationMode: "tofu-alert", acceptReset: { chainGen: 2, rootKeyId: signingKeyId(pub(r.master)), verifiedBy: "user-confirmation" } }, { ...base, verificationMode: "tofu-alert" });
     expect(ok.reset).toBe(true);
     expect(ok.entry.chainGen).toBe(2);
     // The client's historical check of the assertion (genTimestamp ≤ exp), with the IdP's real key.
@@ -466,7 +467,7 @@ describe("(k) witness unavailable", () => {
     // The log pin does not move on an unverified STH.
     expect(off.ktPin.sth.treeSize).toBe(v1.ktPin.sth.treeSize);
     // First contact while the witness is down: never taken.
-    await rejectsWith(verifyUserWithKt(ext, opts("ana"), { ...kt, ktPin: undefined, bundle: users.log.bundle("user", "ana")!, verificationMode: "tofu-alert" }), "KtWitnessRequired", { reason: "unavailable" });
+    await rejectsWith(verifyUserWithKt(ext, opts("ana"), { logId: "users", witness: down, bundle: users.log.bundle("user", "ana")!, verificationMode: "tofu-alert" }), "KtWitnessRequired", { reason: "unavailable" });
     // A new root (a reset) while the witness is down: never taken, even confirmed.
     const r = userReset({ ...ana, chain: ext }, { at: T0 + 2 * MIN });
     users.setLinks("user", "ana", 2, r.chain).publish([ana$], T0 + 2 * MIN);

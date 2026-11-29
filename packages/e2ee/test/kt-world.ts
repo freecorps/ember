@@ -5,6 +5,7 @@
  * publishes any map entries it likes with correct proofs (what a server holding its own database can do).
  */
 import { generateSigningKeyPair, type SigningKeyPair } from "../src/crypto/index.ts";
+import type { Bytes } from "../src/crypto/bytes.ts";
 import { ktLeafHash, signSth } from "../src/kt/sth.ts";
 import { MemoryKtLog, type KtStoredUpdate } from "../src/kt/core.ts";
 import { merkleAppend, merkleRoot } from "../src/kt/merkle.ts";
@@ -49,7 +50,10 @@ export function userReset(u: TestUser, o: { assertion?: IdpAssertion | null; at?
   return { link, master, chain };
 }
 
-export const parse = (chain: SigchainName, l: SignedLink) => linkRef(l, chain);
+export const parse = (chain: SigchainName, l: SignedLink) => {
+  const r = linkRef(l, chain);
+  return { chainGen: r.chainGen, seq: r.seq, hash: new Uint8Array(r.hash) as Bytes };
+};
 export const newLog = (logId: string, key = logId.startsWith("org:") ? ORG_LOG_KEY : LOG_KEY) => new MemoryKtLog(logId, signer(key), parse);
 
 /**
@@ -105,7 +109,7 @@ export function forgeEpoch(log: MemoryKtLog, updates: { chain: SigchainName; ent
 
 export const entryOf = (l: SignedLink, chain: SigchainName, ts: number, genTs = ts): MapEntry => {
   const r = linkRef(l, chain);
-  return { chainGen: r.chainGen, latestSeq: r.seq, latestSigchainHash: r.hash, entryTimestamp: ts, genTimestamp: genTs };
+  return { chainGen: r.chainGen, latestSeq: r.seq, latestSigchainHash: new Uint8Array(r.hash) as Bytes, entryTimestamp: ts, genTimestamp: genTs };
 };
 
 /** An independent witness over its own (memory) storage, with a controllable clock. */
