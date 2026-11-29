@@ -32,6 +32,7 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/rn` | React Native / Expo: `secureStoreLocalSlot` (SecureStore), `forceNobleCrypto`, `cryptoSupport`. | ~43 KiB gzip |
 | `@freecorps/ember-e2ee/client` | The `EmberClient` plugin (`e2eeClient`): the app reads and writes plaintext, the wire and storage hold envelopes; `e2eeMeta`, `share`, provenance, `lock()`; the `legacy_import` set's proofs, `waitForKtCoverage`, `monitorOwnLink`. | ~57 KiB gzip |
 | `@freecorps/ember-e2ee/multitab` | `e2eeMultiTab`: one unlock for every tab of an origin, in RAM (`BroadcastChannel`), and `lock()` in all of them. | ~37 KiB gzip |
+| `@freecorps/ember-e2ee/migrations` | Data migrations (`ember e2ee migrate`): `E2eeMigrations` (the app's functions: zero-access server-side `encrypt`, the client runner's batches, `legacy_import` proofs), `runClientMigration` (`decrypt`, `rekey`, `upgrade-pq`, `reshape-fields`, `reseal-scope`), sealed R2 files. | ~60 KiB gzip |
 | `@freecorps/ember-e2ee/react` | `E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, `useE2eeMeta`; TanStack cache purge for `@freecorps/ember-react-query`. | |
 | `@freecorps/ember-e2ee/kt` | Key Transparency for clients: `verifyUserWithKt` / `verifyOrgWithKt` (map proof under a witnessed STH), `httpWitness`, gossip, the formats. | ~45 KiB gzip |
 | `@freecorps/ember-e2ee/kt/witness` | The reference witness (`createReferenceWitness`, `sqlWitnessStorage` for a Durable Object, `witnessHttpHandler`). | |
@@ -508,6 +509,70 @@ e2ee.lock(); // keys zeroized, decrypted cache purged, every shown value becomes
 - **React**: `<E2eeProvider e2ee={e2ee} queryClient={queryClient} locked={<Unlock />}>`; with
   `@freecorps/ember-react-query`, each lock removes Ember queries from TanStack's cache (it holds decrypted values:
   do not persist them).
+
+## Data migrations: `ember e2ee migrate` and the deploy guards (PR 7)
+
+Turning encryption on for a table with data, rotating a scope retroactively, moving to post-quantum keys or changing
+the encrypted fields are data migrations, run in batches and resumable. The server never holds a private key, so
+there are two paths.
+
+```ts
+// ember/ember.config.ts
+export default defineApp().use(e2eeComponent).use(workpool, { name: "e2eeMigrations" });
+
+// ember/e2eeMigrate.ts (`module` is this file's name: the CLI calls its functions by it)
+import { E2eeMigrations } from "@freecorps/ember-e2ee/migrations";
+import { Workpool } from "@freecorps/ember-workpool";
+import { e2eeManifest } from "./_generated/e2ee";
+const e2ee = new E2ee(components.e2ee);
+export const m = new E2eeMigrations(components.e2ee, { e2ee, manifest: e2eeManifest, module: "e2eeMigrate", pool: new Workpool(components.e2eeMigrations, { maxParallelism: 1 }) });
+export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy, legacyProofs, orgLinks, ktProof, keyboxes, scopeKey, readFile, writeFile } = m.functions();
+```
+
+```sh
+# Zero-access, on the server (the table's wkms list an hpke-* mode): only the scope's PUBLIC key is used.
+ember e2ee migrate --table messages --direction encrypt --all --env prod --wait
+ember e2ee pause  --table messages --direction encrypt --all --env prod   # between batches
+ember e2ee resume --table messages --direction encrypt --all --env prod   # from the checkpoint
+# Everything else runs on YOUR machine, with your keys (never sent anywhere):
+ember e2ee migrate --table messages --direction reseal-scope --key-file ana.keys.json --witness https://witness.example --shard org:acme --env prod
+ember e2ee migrate --table messages --direction rekey --key-file ana.keys.json --witness https://witness.example --all --env prod --yes
+ember e2ee status --table messages --direction rekey --all --env prod     # exits 1 unless done everywhere
+```
+
+- **`encrypt` on the server** seals each document in clear to the scope's public key (`hpke-*`), and its `v.file()`
+  blobs too (read from R2, sealed in 1 MiB chunks bound to the document, stored as new objects; the plaintext blobs
+  lose their refcount and the GC takes them). Each batch is written with a compare-and-set on the document's digest:
+  an edit made while the batch was being sealed is never overwritten (the batch is read again). `hpke-*` content
+  never counts as written by a member: a `scope-aes-gcm` table then needs `--direction reseal-scope`, or encrypt it
+  client-side from the start (`--key-file`).
+- **The client side** (`runClientMigration`, what the CLI runs with `--key-file`): `decrypt` ("optional" tables),
+  `rekey` (a new epoch and a NEW DEK per document), `upgrade-pq` (X25519 epochs → the X-Wing one), `reshape-fields`
+  (the payload follows the schema's encrypted fields), `reseal-scope` (`hpke-*` → `scope-aes-gcm`), `encrypt` into
+  `scope-aes-gcm`. Each write compares the `kc` it read. Shared items keep working: every re-seal re-encapsulates the
+  new DEK for the grants whose target is still authorized (same `gid`), deletes the others (a tombstone keeps
+  `grantsVersion` monotonic) and revokes the `#k=` links (their key never reached the runner: issue a new link), in
+  the same mutation as the new envelope.
+- **Provenance:** content the server held (plaintext, `hpke-*`, or already from a `legacy_import`) is published in a
+  signed `legacy_import` BEFORE it is written, and the run waits for the Key Transparency witness to cover it
+  (`--witness`; `--no-kt` only without a witness, where readers never show `"member"` anyway). Readers then classify
+  it `"legacy-import"`, never `"member"`: wire `legacyProofs` of `e2eeClient` to the `legacyProofs` function.
+- **The key file** holds the scope secrets of every epoch to read and the current ones to seal, and the chain admin's
+  signing key (it signs the imports and the grants): `{ version: 1, orgId, chainGen, userId, scopes: [{ scope,
+  epoch, kem, secret }], signer: { suite, secretKey }, pin? }`, base64url. Keep it offline; the run zeroes the signer.
+
+**`ember deploy` guards.** With `.e2ee()` tables, every shard plans the new schema against its documents before
+anything is uploaded, and the deploy stops on an `.e2ee()` refusal with the count per shard:
+
+| Change, with documents | Without a flag | Relaxed by |
+|---|---|---|
+| `mode: "required"` → `"optional"` | `E2eeDowngradeError` | `--allow-e2ee-downgrade` |
+| a mode dropped from `wkms` | refused | `--allow-e2ee-downgrade` (those documents stop opening: keep the mode, re-seal, then drop it) |
+| encrypted fields, scope, the last file field, a blind index | refused | `--allow-e2ee-migration`, then `migrate --direction reshape-fields` / `rekey` |
+| `"required"` over documents in clear | refused | never: `migrate --direction encrypt` first |
+| `.e2ee()` removed over encrypted documents | refused | never: `migrate --direction decrypt` first |
+
+The flag reaches the shards as `EMBER_E2EE_ALLOW`, bound to that schema version: the next deploy never inherits it.
 
 ## Primitives (`/crypto`)
 
