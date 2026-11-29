@@ -64,7 +64,7 @@ import { constantTimeEqual, hex, type Bytes } from "../crypto/bytes.ts";
 import type { SignatureSuite } from "../crypto/ed25519.ts";
 import { idFits } from "../codec.ts";
 import { invalidInput, isOwnErrorCode, ktSplitView, ktUnauthenticated, type KtUnauthenticatedReason } from "../errors.ts";
-import { extendSigchainPrefix, MAX_SIGNERS, parseSigchainLink, signingKeyId, type IdpAssertion, type OrgEvent, type ParsedLink, type SigchainCheckpoint, type SigchainName, type SignedLink, type UserEvent } from "../sigchain.ts";
+import { extendSigchainPrefix, MAX_SIGNERS, parseSigchainLink, signingKeyId, type IdpAssertion, type OrgEvent, type ParsedLink, type SigchainCheckpoint, type SigchainMark, type SigchainName, type SignedLink, type UserEvent } from "../sigchain.ts";
 import { merkleAppend, merkleConsistencyProof, merkleEmptyRoot, merkleInclusionProof, merkleRoot, type MerkleNodeAccessor } from "./merkle.ts";
 import { encodeSmtProof, mapEntryHash, mapKey, MemorySmt, smtProve, smtPut, smtStoredRoot, type MapEntry, type SmtStore } from "./smt.ts";
 import { ktLeafHash, signSth, verifyIdpAssertion, type IdpKeys, type KtLogLeaf, type SignedSth } from "./sth.ts";
@@ -236,7 +236,49 @@ const fragment = (x: unknown): number => {
   const z = valueSizes(x);
   return Math.max(z.utf8, z.json) + 1;
 };
+/** The least an array item's removal takes off `ktCheckpointBytes` (the max of two counts falls by at least the smaller). */
+const leastSize = (x: unknown): number => {
+  const z = valueSizes(x);
+  return Math.min(z.utf8, z.json);
+};
 const WIDEST = Number.MAX_SAFE_INTEGER;
+
+/** The roster `ktCheckpointGrowth` discounts against (absent lookups: nothing discounted). */
+export type KtGrowthView = {
+  isMember?: (userId: string) => boolean;
+  /** The suite of `userId`'s admin key, or undefined when not an admin. */
+  adminSuite?: (userId: string) => string | undefined;
+  /** Whether `userId` is in the checkpoint's `removed`. */
+  isRemoved?: (userId: string) => boolean;
+};
+
+/** `ktCheckpointGrowth`'s lookups in an org checkpoint (sorted by id: a miss only over-estimates). */
+function growthView(c: SigchainCheckpoint | null): KtGrowthView {
+  if (!c || c.chain !== "org") return {};
+  const find = <T>(xs: readonly T[], id: string, key: (x: T) => string): T | undefined => {
+    let lo = 0;
+    let hi = xs.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const k = key(xs[mid]!);
+      if (k === id) return xs[mid];
+      if (k < id) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return undefined;
+  };
+  return {
+    isMember: (id) => find(c.members, id, (m) => m[0]) !== undefined,
+    adminSuite: (id) => find(c.admins, id, (a) => a[0])?.[1].suite,
+    isRemoved: (id) => find(c.removed, id, (r) => r) !== undefined,
+  };
+}
+
+/**
+ * What one link may widen in a checkpoint beyond `ktCheckpointGrowth` (which counts the new numbers at their widest,
+ * not the ones it bumps): its seq, at most one other number (a key version, an epoch: 16 digits), the org's suite.
+ */
+const LINK_WIDENING = 48;
 const HEAD = new Uint8Array(32);
 
 /**
@@ -244,11 +286,13 @@ const HEAD = new Uint8Array(32);
  * running count per generation (`org_state.ktBytes`, the user summary's) and refuse the link that would take the
  * checkpoint over `KT_CHECKPOINT_MAX_BYTES`: the batch then never meets a checkpoint it cannot store (B1 of the third
  * review). A generation's first link counts the whole starting checkpoint (numbers at their widest, the org's own scope
- * and the hybrid suite included); later links what they ADD: an admin, a member not yet in the roster (`isMember`), a
- * removed member, a scope, a device, a new Master Identity Key. Nothing is subtracted (a removal keeps its bytes until
- * the next generation), so the count only over-estimates.
+ * and the hybrid suite included); later links what they ADD: an admin (nothing when it replaces the key of an admin
+ * with one of the same suite, `adminSuite`: the same size), a member not yet in the roster (`isMember`; a removed one
+ * coming back, `isRemoved`, less the least its `removed` entry takes away), a removed member, a scope, a device, a new
+ * Master Identity Key. Nothing else is subtracted (a removal keeps its bytes until the next generation), so the count
+ * only over-estimates. The lookups describe the roster the link applies to (the append's current state).
  */
-export function ktCheckpointGrowth(link: ParsedLink, o: { isMember?: (userId: string) => boolean } = {}): number {
+export function ktCheckpointGrowth(link: ParsedLink, o: KtGrowthView = {}): number {
   const e = link.event;
   if (link.chain === "user") {
     const u = e as UserEvent;
@@ -283,9 +327,10 @@ export function ktCheckpointGrowth(link: ParsedLink, o: { isMember?: (userId: st
         scopes: [[`org:${link.entity}`, WIDEST]],
       });
     case "add_admin":
-      return fragment([g.userId, g.masterKey]);
+      return o.adminSuite?.(g.userId) === g.masterKey.suite ? 0 : fragment([g.userId, g.masterKey]);
     case "add_member_key":
-      return o.isMember?.(g.userId) === true ? 0 : fragment([g.userId, WIDEST]);
+      if (o.isMember?.(g.userId) === true) return 0;
+      return fragment([g.userId, WIDEST]) - (o.isRemoved?.(g.userId) === true ? leastSize(g.userId) : 0);
     case "remove_member":
       return fragment(g.userId);
     case "create_scope":
@@ -331,6 +376,22 @@ export function ktAssertionRefusal(event: UserEvent, binding: { entity: string; 
     return "assertion";
   }
   return !a || at > a.exp ? "expired" : null;
+}
+
+/**
+ * The verification cost (as `ktLinkCost` counts a signature) of the assertion `ktAssertionRefusal` verifies for this
+ * event: 0 when it verifies none, 1 for a classic issuer key (or an unknown issuer: refused unverified), 10 for a hybrid
+ * one. The batch charges it whether the assertion is admitted or refused (a refused one costs its check too).
+ */
+export function ktAssertionCost(event: UserEvent, policy: KtAdmissionPolicy, at: number, firstEntry = false): number {
+  if (event.type !== "init" && event.type !== "recovery_reset") return 0;
+  if (legacyAdmits(policy, at, firstEntry)) return 0;
+  const keys = policy.idpKeys ?? {};
+  const hasIdp = Object.keys(keys).length > 0;
+  if (!hasIdp || (event.type === "init" && !(policy.requireInitAssertion ?? hasIdp))) return 0;
+  const issuer = (event.assertion as { issuer?: unknown } | undefined)?.issuer;
+  const key = typeof issuer === "string" && Object.prototype.hasOwnProperty.call(keys, issuer) ? keys[issuer] : undefined;
+  return key?.suite === "pq-hybrid" ? 10 : 1;
 }
 
 /**
@@ -654,8 +715,8 @@ export function ktCheckStep(
   ts: number,
   /**
    * `prefix: false`: a refused step keeps no prefix (the witness, which never maps one, skips the size bound). Else a
-   * step over the checkpoint cap is cut before the first link where the append's bound (`ktCheckpointGrowth`, an
-   * over-estimate) passes the cap, in the same pass.
+   * step over the checkpoint cap is cut, in the same pass, before the first link whose checkpoint's REAL size passes
+   * the cap (an over-estimate, `ktCheckpointGrowth`, only picks the links to measure).
    */
   o: { readonly prefix?: boolean } = {},
 ): KtStepVerdict {
@@ -679,6 +740,8 @@ export function ktCheckStep(
     if (chain === "user") {
       const e = first.event as UserEvent;
       if (genesis ? e.type !== "init" : e.type !== "recovery_reset") return no(ktUnauthenticated(old ? "reset" : "links"));
+      // The assertion's signature is verified before any link: charged whether it is refused or not.
+      cost += ktAssertionCost(e, policy.admission, ts, old === null);
       const refusal = ktAssertionRefusal(e, { entity, chainGen: next.chainGen }, policy.admission, ts, old === null);
       if (refusal) return no(ktUnauthenticated(refusal));
       assertion = ktCheckedAssertion(e, policy.admission, ts, old === null);
@@ -697,31 +760,37 @@ export function ktCheckStep(
   // checkpoint's admins. Both are the KT rules of `extendSigchain` (`replacesAhead`, `allowSkip`), never the client's.
   const skip = !same && old !== null && next.chainGen > old.chainGen + 1;
   if (chain === "org" && skip && policy.orgResetWithoutQuorum !== true) return no(ktUnauthenticated("generation"));
-  // The size bound, as the append counts it (`ktCheckpointGrowth`; a new generation starts from nothing): from the
-  // checkpoint's real size with each of its numbers at its widest (16 digits: a later link may only bump one), the
-  // first link where it passes the cap is marked, the checkpoint before it kept (an over-estimate: the cut is early).
-  const members = same && cp?.chain === "org" ? cp.members : null;
-  const isMember = (userId: string): boolean => {
-    let lo = 0;
-    let hi = (members?.length ?? 0) - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      const id = members![mid]![0];
-      if (id === userId) return true;
-      if (id < userId) lo = mid + 1;
-      else hi = mid - 1;
+  // The size cut. A cheap bound first: from the real size of the last checkpoint measured (`measured`: the step's
+  // starting one; a new generation starts from nothing), each link adds `ktCheckpointGrowth` against it plus what it
+  // may widen. Where the bound passes the cap (`suspect`), the checkpoint AFTER that link is measured (at the next link,
+  // or at the end): over the cap, the step is cut before it (`cut`, the checkpoint before it kept); else the bound
+  // restarts from that real size. Only a real overflow places a hold (a replacement the bound counted never does).
+  let measured: SigchainCheckpoint | null = same ? cp : null;
+  let bound = measured ? ktCheckpointBytes(measured) : 0;
+  let suspect: SigchainMark | null = null;
+  let cut: SigchainMark | null = null;
+  const mark = (l: ParsedLink, before: () => SigchainCheckpoint | null): boolean => {
+    if (suspect) {
+      const c = before()!;
+      const size = ktCheckpointBytes(c);
+      if (size > KT_CHECKPOINT_MAX_BYTES) {
+        cut = suspect;
+        return true;
+      }
+      measured = c;
+      bound = size;
+      suspect = null;
     }
+    bound += ktCheckpointGrowth(l, growthView(measured)) + LINK_WIDENING;
+    if (bound > KT_CHECKPOINT_MAX_BYTES) suspect = { seq: l.seq, checkpoint: l.seq === 1 ? null : measured && measured.seq === l.seq - 1 ? measured : before() };
     return false;
   };
-  const numbers = (c: SigchainCheckpoint) => 2 + (c.chain === "user" ? 1 : c.members.length + c.scopes.length);
-  let bound = same && cp ? ktCheckpointBytes(cp) + 15 * numbers(cp) : 0;
-  const mark = (l: ParsedLink): boolean => {
-    bound += ktCheckpointGrowth(l, { isMember });
-    return bound > KT_CHECKPOINT_MAX_BYTES;
-  };
-  // What a pass verified: up to the refused link (`earlyExit`), or all.
-  const charge = (r: { ok: boolean; failedSeq?: number }) => {
-    const upTo = r.ok || r.failedSeq === undefined ? links.length : Math.min(links.length, Math.max(1, r.failedSeq - first.seq + 1));
+  // The cut of a checkpoint `c` the pass ended on over the cap: the one found, else the link still suspected (its own
+  // checkpoint is `c`; the bound being an over-estimate, the overflow is never before the first suspect).
+  const cutOf = (): SigchainMark | null => cut ?? suspect;
+  // What a pass verified: up to the refused link (`earlyExit`; its position in `links`, never its declared seq), or all.
+  const charge = (r: { ok: true } | { ok: false; failedIndex: number }) => {
+    const upTo = r.ok ? links.length : Math.min(links.length, r.failedIndex + 1);
     for (let i = 0; i < upTo; i++) cost += ktLinkCost(links[i]!);
   };
   const run = (withoutQuorum: boolean) => {
@@ -741,15 +810,19 @@ export function ktCheckStep(
     const reason = isOwnErrorCode(r.error, "E2eeSigchainInvalid") ? (r.error as { data?: { reason?: string } }).data?.reason : undefined;
     if (reason === "quorum") {
       // The reset link alone failed (a generation's first link is verified by itself): only it is verified twice.
-      bound = 0;
+      [measured, bound, suspect, cut] = [null, 0, null, null];
       r = run(true);
     }
   }
   const fitting = (c: SigchainCheckpoint | null): c is SigchainCheckpoint => c !== null && ktCheckpointBytes(c) <= KT_CHECKPOINT_MAX_BYTES;
+  const limited = (): KtStepVerdict => {
+    const m = cutOf();
+    return no(ktUnauthenticated("limit"), m?.seq ?? first.seq, fitting(m?.checkpoint ?? null) ? okOf(m!.checkpoint!) : null);
+  };
   if (!r.ok) {
     if (o.prefix === false) return no(ktLinksRefusal(r.error), r.failedSeq);
-    // The links before the refused one stay mapped, cut at the size mark when the prefix passes the cap.
-    if (r.prefix !== null && !fitting(r.prefix)) return no(ktUnauthenticated("limit"), r.marked?.seq ?? first.seq, fitting(r.marked?.checkpoint ?? null) ? okOf(r.marked!.checkpoint!) : null);
+    // The links before the refused one stay mapped, cut where the real size passes the cap when the prefix does.
+    if (r.prefix !== null && !fitting(r.prefix)) return limited();
     return no(ktLinksRefusal(r.error), r.failedSeq, r.prefix ? okOf(r.prefix) : null);
   }
   const checkpoint = r.checkpoint;
@@ -759,8 +832,7 @@ export function ktCheckStep(
   if (ktCheckpointBytes(checkpoint) > KT_CHECKPOINT_MAX_BYTES) {
     if (o.prefix === false) return no(ktUnauthenticated("limit"));
     // Blocked from the first link that does not fit (N3): a generation outgrowing the cap keeps what it can.
-    const m = r.marked;
-    return no(ktUnauthenticated("limit"), m?.seq ?? first.seq, fitting(m?.checkpoint ?? null) ? okOf(m!.checkpoint!) : null);
+    return limited();
   }
   return { ...okOf(checkpoint), cost };
 }

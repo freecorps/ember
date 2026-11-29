@@ -931,12 +931,16 @@ export const functions = {
         // Any link taken (signed by a key the chain authorizes, or a reset) ends a pending reset.
         if (pending) db.delete(pending._id);
         db.insert("org_sigchain", { orgId: a.orgId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: e.type, body: p.body, sigs: p.sigs, at: c.now, by: a.actor.userId });
-        // The generation's checkpoint bound (B1 of the third review): a member already in the roster adds nothing.
+        // The generation's checkpoint bound (B1 of the third review), against the roster the link applies to: a member
+        // already in it adds nothing, a removed one coming back less its `removed` entry, an admin's key replaced by
+        // one of the same suite nothing (the same size).
         const isMember = (userId: string) => {
           const r = cur ? memberRowOf(db, cur, userId) : null;
           return r !== null && r.removed !== true;
         };
-        const ktBytes = genesis ? ktCheckpointGrowth(p) : cur?.ktBytes !== undefined ? cur.ktBytes + ktCheckpointGrowth(p, { isMember }) : undefined;
+        const isRemoved = (userId: string) => (cur ? memberRowOf(db, cur, userId)?.removed === true : false);
+        const adminSuite = (userId: string) => cur?.admins.find((x) => x.userId === userId)?.suite;
+        const ktBytes = genesis ? ktCheckpointGrowth(p) : cur?.ktBytes !== undefined ? cur.ktBytes + ktCheckpointGrowth(p, { isMember, isRemoved, adminSuite }) : undefined;
         if (ktBytes !== undefined) next = { ...next, ktBytes };
         const ktRefused = ktOnAppend(c, orgLogId(a.orgId), "org", a.orgId, p, ktBytes);
         if (ktRefused) throw badRequest(ktRefused);

@@ -1542,18 +1542,19 @@ export type SigchainMark = { seq: number; checkpoint: SigchainCheckpoint | null 
 
 /**
  * `extendSigchainPrefix`'s verdict: the checkpoint after every link, or the refusal with the checkpoint after the last
- * link before the refused one (`prefix`, null when the first is refused) and that link's seq when known. Both carry
- * the first link `mark` named (null: none).
+ * link before the refused one (`prefix`, null when the first is refused), that link's position in `links`
+ * (`failedIndex`: what was verified is `links[0..failedIndex]`, whatever seq the link declares) and its seq when known
+ * (an unparseable link: the seq it should have). Both carry the first link `mark` named (null: none).
  */
 export type SigchainExtension =
   | { ok: true; checkpoint: SigchainCheckpoint; marked: SigchainMark | null }
-  | { ok: false; error: unknown; failedSeq?: number; prefix: SigchainCheckpoint | null; marked: SigchainMark | null };
+  | { ok: false; error: unknown; failedIndex: number; failedSeq?: number; prefix: SigchainCheckpoint | null; marked: SigchainMark | null };
 
 /**
  * `extendSigchain` in ONE pass that keeps what it verified: on a refused link, the checkpoint of the links before it
  * (Key Transparency maps that prefix without verifying it again); and, with `mark` (called on every link in order,
- * before it is applied, until it returns true), the checkpoint just before the first link it names (the batch's cut
- * at its checkpoint-size bound). A generation's first link is verified by itself (the verifier, `openGeneration`),
+ * before it is applied, with the checkpoint before it built on demand, until it returns true), the checkpoint just
+ * before the first link it names (the batch measures there the real size of the checkpoint it cuts at). A generation's first link is verified by itself (the verifier, `openGeneration`),
  * the rest as its extension: the same verdict as all at once (test/kt-checkpoint.test.ts, any chunking).
  */
 export function extendSigchainPrefix(
@@ -1561,9 +1562,13 @@ export function extendSigchainPrefix(
   chain: SigchainName,
   entity: string,
   links: readonly SignedLink[],
-  o: ExtendSigchainOptions & { mark?: (link: ParsedLink) => boolean } = {},
+  o: ExtendSigchainOptions & { mark?: (link: ParsedLink, before: () => SigchainCheckpoint | null) => boolean } = {},
 ): SigchainExtension {
-  const track: Track = { prefix: null, marked: null, ...(o.mark ? { mark: o.mark } : {}) };
+  const track: Track = { prefix: null, marked: null, failedAt: 0, ...(o.mark ? { mark: o.mark } : {}) };
+  // The position in `links` of the link being checked (the refused one when it throws), and the seq an unparseable
+  // link should have had (its own is unknown).
+  let pos = 0;
+  let expectedSeq: number | undefined;
   try {
     if (!Array.isArray(links) || links.length === 0) throw sigchainInvalid(chain, "empty");
     if (cp !== null && (cp.chain !== chain || cp.entity !== entity)) throw invalidInput("pin", "mismatch");
@@ -1572,12 +1577,13 @@ export function extendSigchainPrefix(
     let rest: readonly SignedLink[];
     let firstOfRest: ParsedLink | null;
     if (first.seq === 1) {
-      if (track.mark?.(first) === true) {
+      if (track.mark?.(first, () => null) === true) {
         track.marked = { seq: first.seq, checkpoint: null };
         delete track.mark;
       }
       base = openGeneration(cp, chain, entity, links.slice(0, 1), first, o);
       track.prefix = base;
+      pos = 1;
       rest = links.slice(1);
       firstOfRest = null;
     } else {
@@ -1587,12 +1593,24 @@ export function extendSigchainPrefix(
       firstOfRest = first;
     }
     if (rest.length === 0) return { ok: true, checkpoint: base, marked: track.marked };
-    const parsed = rest.map((l, i) => (i === 0 && firstOfRest ? firstOfRest : parseSigchainLink(l, chain)));
-    // Numbering and hash chain from the checkpoint's head (its pin's rules: a link not extending it is refused). The
-    // links before the first that does not extend are still verified (their prefix is kept), then it is refused.
+    // Parsing, numbering and hash chain from the checkpoint's head, link by link (its pin's rules: a link not extending
+    // it is refused). The links before the first that does not parse or extend are still verified (their prefix is
+    // kept), then it is refused.
+    const offset = pos;
+    const parsed: ParsedLink[] = [];
     let refusal: unknown = null;
-    let good = parsed.length;
-    for (const [i, p] of parsed.entries()) {
+    let good = rest.length;
+    for (const [i, l] of rest.entries()) {
+      let p: ParsedLink;
+      try {
+        p = i === 0 && firstOfRest ? firstOfRest : parseSigchainLink(l, chain);
+      } catch (x) {
+        refusal = x;
+        expectedSeq = base.seq + 1 + i;
+        good = i;
+        break;
+      }
+      parsed.push(p);
       const prevHash = i === 0 ? base.head : parsed[i - 1]!.hash;
       if (p.entity !== entity) refusal = sigchainInvalid(chain, "entity", p.seq);
       else if (p.chainGen !== base.chainGen || p.seq !== base.seq + 1 + i || p.prevHash === null || !constantTimeEqual(p.prevHash, prevHash)) {
@@ -1606,24 +1624,38 @@ export function extendSigchainPrefix(
         break;
       }
     }
-    const checkpoint = good === 0 ? null : base.chain === "user" ? extendUser(base, parsed.slice(0, good), o, track) : extendOrg(base, parsed.slice(0, good), o, track);
+    let checkpoint: SigchainCheckpoint | null = null;
+    try {
+      checkpoint = good === 0 ? null : base.chain === "user" ? extendUser(base, parsed.slice(0, good), o, track) : extendOrg(base, parsed.slice(0, good), o, track);
+    } catch (x) {
+      pos = offset + track.failedAt;
+      throw x;
+    }
     if (refusal !== null) {
       if (checkpoint) track.prefix = checkpoint;
+      pos = offset + good;
       throw refusal;
     }
     return { ok: true, checkpoint: checkpoint!, marked: track.marked };
   } catch (error) {
-    const seq = isOwnErrorCode(error, "E2eeSigchainInvalid") ? (error as { data?: { seq?: unknown } }).data?.seq : undefined;
-    return { ok: false, error, ...(typeof seq === "number" ? { failedSeq: seq } : {}), prefix: track.prefix, marked: track.marked };
+    const own = isOwnErrorCode(error, "E2eeSigchainInvalid") ? (error as { data?: { seq?: unknown } }).data?.seq : undefined;
+    const seq = expectedSeq ?? own;
+    return { ok: false, error, failedIndex: pos, ...(typeof seq === "number" ? { failedSeq: seq } : {}), prefix: track.prefix, marked: track.marked };
   }
 }
 
-/** What one extension pass keeps: the checkpoint of the links verified so far, and the mark. */
-type Track = { prefix: SigchainCheckpoint | null; marked: SigchainMark | null; mark?: (link: ParsedLink) => boolean };
+/** What one extension pass keeps: the checkpoint of the links verified so far, the mark, the refused link's index. */
+type Track = { prefix: SigchainCheckpoint | null; marked: SigchainMark | null; failedAt: number; mark?: (link: ParsedLink, before: () => SigchainCheckpoint | null) => boolean };
 
-/** Calls `mark` on `link` (until it returns true), recording the checkpoint before it (`before`: built only then). */
-function markLink(track: Track, link: ParsedLink, before: () => SigchainCheckpoint | null): void {
-  if (!track.mark || !track.mark(link)) return;
+/**
+ * Calls `mark` on `link` (until it returns true) with the checkpoint before it (`before`: built only when asked, once),
+ * recording that checkpoint when it does.
+ */
+function markLink(track: Track, link: ParsedLink, build: () => SigchainCheckpoint | null): void {
+  if (!track.mark) return;
+  let built: { cp: SigchainCheckpoint | null } | null = null;
+  const before = () => (built ??= { cp: build() }).cp;
+  if (!track.mark(link, before)) return;
   track.marked = { seq: link.seq, checkpoint: before() };
   delete track.mark;
 }
@@ -1675,6 +1707,7 @@ function extendUser(cp: UserCheckpoint, parsed: readonly ParsedLink[], o: Extend
       checkUserLink(view, link, o.earlyExit ? { earlyExit: true } : {});
     } catch (x) {
       track.prefix = at(i) ?? track.prefix;
+      track.failedAt = i;
       throw x;
     }
     const e = link.event as UserEvent;
@@ -1734,6 +1767,7 @@ function extendOrg(cp: OrgCheckpoint, parsed: readonly ParsedLink[], o: ExtendSi
       checkOrgLink(view, link, o.earlyExit ? { earlyExit: true } : {});
     } catch (x) {
       track.prefix = at(i) ?? track.prefix;
+      track.failedAt = i;
       throw x;
     }
     const e = link.event as OrgEvent;

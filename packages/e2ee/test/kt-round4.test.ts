@@ -46,7 +46,8 @@ describe("a step is verified once (CodeRabbit)", () => {
   it("ktCheckStep: the prefix verdict comes with the refusal, and the cost is each link once", () => {
     const ana = anaRefusedAtEnd();
     const v = ktCheckStep(null, "user", "ana", null, head("user", ana.chain), ana.chain, policy, T0);
-    expect(v).toMatchObject({ ok: false, failedSeq: ana.chain.length, cost: costOf(ana.chain) });
+    // Each link once, and her init's IdP assertion (a classic issuer key: 1).
+    expect(v).toMatchObject({ ok: false, failedSeq: ana.chain.length, cost: costOf(ana.chain) + 1 });
     if (v.ok) return;
     expect(v.prefix?.checkpoint).toEqual(extendSigchain(null, "user", "ana", ana.chain.slice(0, -1)));
     expect(v.prefix?.assertion).not.toBeNull();
