@@ -2,7 +2,8 @@
  * The workerd test app: the e2ee component with a real Better Auth Durable Object (organization plugin, replicated
  * into each org shard), the `auth:member` triggers, an `.e2ee()` table, and the app functions a real app writes over
  * the `E2ee` helper. The compromised server of the tests edits the Shard DO's SQLite directly (attacks.test.ts), past
- * every check these functions make.
+ * every check these functions make. PR 4: the pairing channel (`pairingChannel()`, feature `ephemeral`) and the vault
+ * functions over `user_vaults` (pairing.test.ts).
  */
 import { authReplicaSpec, defineAuth } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
@@ -11,6 +12,7 @@ import { anyComponents, defineApp, defineSchema, defineShard, defineTable, defin
 import { organization } from "better-auth/plugins";
 import { e2eeAuthTriggers } from "../../src/auth.ts";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
+import { pairingChannel } from "../../src/pairing.ts";
 
 export { Shard } from "@freecorps/ember-runtime";
 
@@ -62,6 +64,10 @@ export const functions = {
     insert: m((ctx, a) => (ctx.db as { insert(t: string, d: unknown, o: unknown): unknown }).insert("messages", { _e2ee: a._e2ee }, { id: a.id }), { id: any, _e2ee: any }),
     replace: m((ctx, a) => (ctx.db as { replace(id: unknown, d: unknown): unknown }).replace(a.id, { _e2ee: a._e2ee }), { id: any, _e2ee: any }),
   },
+  vault: {
+    slots: q((ctx) => e2ee.vaultSlots(ctx)),
+    put: m((ctx, a) => e2ee.putVaultSlots(ctx, a.slots as never), { slots: any }),
+  },
   share: {
     create: m((ctx, a) => e2ee.share(ctx, { table: "messages", docId: a.docId as string, grant: a.grant as never }), { docId: any, grant: any }),
     item: q((ctx, a) => e2ee.itemWithGrants(ctx, { shard: a.shard as string, table: "messages", docId: a.docId as string, target: a.target as string }), { shard: any, docId: any, target: any }),
@@ -71,6 +77,6 @@ export const functions = {
 };
 
 export const triggers = defineTriggers(e2eeAuthTriggers(component) as never);
-export const app = defineApp().use(e2eeComponent);
+export const app = defineApp({ channels: { "e2ee-pair:*": pairingChannel() } }).use(e2eeComponent);
 
 export default createEmberWorker({ schema, functions, app, auth, replicas: outbox.replicas, triggers });
