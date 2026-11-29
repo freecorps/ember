@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { makeConvexId, type E2eeClientManifest } from "@freecorps/ember-server";
-import type { QuerySnapshot } from "@freecorps/ember-client";
+import { composePlugins, type ClientPlugin, type QuerySnapshot } from "@freecorps/ember-client";
 import { checkLegacyImport, e2eeClient, e2eeMeta, legacyImportKey, legacyImportProof, legacyImportTree, type E2eeVerifiedOrg, type LegacyImportPair } from "../src/client-plugin.ts";
 import { randomBytes } from "../src/crypto/index.ts";
 import { E2eeKeyring, newScopeSecret, scopePublicKey, type KeyringExport } from "../src/keys.ts";
@@ -624,5 +624,103 @@ describe("PR 5 re-check 2: sealing (CodeRabbit, nit)", () => {
     }) as typeof orig;
     expect(() => e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "s", body: "b" }, { kind: "mutation", fn: "messages:send", shard: SHARD })).toThrow("blind index failed");
     expect(keys.every((k) => !k || k.key.scopeKey.every((b) => b === 0))).toBe(true);
+  });
+});
+
+describe("PR 5 re-check 3 (CodeRabbit on 337efcee)", () => {
+  const list = { kind: "query", fn: "messages:list", shard: SHARD } as const;
+
+  it("an `_e2ee` that is no envelope, on an object of no known table, is walked as clear data", () => {
+    const { e2ee } = setup();
+    for (const doc of [{ _id: "zz_01HZZZZZZZZZZZZZZZZZZZZZZZ", _e2ee: { body: "FORGED" } }, { _e2ee: { x: [{ subject: "FORGED" }] } }])
+      expect(() => e2ee.decode([doc], list)).toThrow(expect.objectContaining({ code: "E2eeInvalidEnvelope" }));
+  });
+
+  it("a valid envelope of a table the manifest does not know is handed out as it is", async () => {
+    const { s, c, e2ee } = setup();
+    await send(c, "real");
+    const env = s.rows(SHARD, "messages")[0]!._e2ee;
+    const doc = { _id: "zz_01HZZZZZZZZZZZZZZZZZZZZZZZ", _e2ee: env };
+    expect((e2ee.decode([doc], list) as unknown[])[0]).toBe(doc);
+    c.close();
+  });
+
+  it("confirm: a scope rotated after the seal (the mutation still queued) seals it again under the new epoch", async () => {
+    const { w, e2ee } = setup();
+    const call = { kind: "mutation", fn: "messages:send", shard: SHARD } as const;
+    const m = e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "queued", body: "b" }, call);
+    const w1 = await m.wireArgs;
+    expect((w1._e2ee as { epoch: number }).epoch).toBe(1);
+    // Unchanged epoch: the same args, synchronously.
+    expect(m.confirm!(w1)).toBe(w1);
+    const sec = newScopeSecret();
+    w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 2, publicKey: scopePublicKey(sec, "x25519", w.ref("mailbox:mbx_1", 2)) });
+    e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
+    await e2ee.verifyOrg(async () => w.verify());
+    const again = m.confirm!(w1);
+    expect(again).not.toBe(w1);
+    const w2 = await again;
+    expect((w2._e2ee as { epoch: number }).epoch).toBe(2);
+    expect(w2.id).toBe(w1.id);
+    expect(m.confirm!(w2)).toBe(w2);
+    // Without the new epoch's key: no send (E2eeKeyMissing).
+    const w3 = await e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "x", body: "y" }, call).wireArgs;
+    const m4 = e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "x", body: "y" }, call);
+    const w4 = await m4.wireArgs;
+    void w3;
+    w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 3, publicKey: scopePublicKey(newScopeSecret(), "x25519", w.ref("mailbox:mbx_1", 3)) });
+    await e2ee.verifyOrg(async () => w.verify());
+    await rejectsWith(Promise.resolve().then(() => m4.confirm!(w4)), "E2eeKeyMissing");
+  });
+
+  it("confirm through the client: a mutation sealed while an earlier one holds the queue goes out under the epoch current at its turn", async () => {
+    const w = world();
+    const s = server();
+    const e2ee = e2eeClient({ manifest });
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    // A plugin before the E2EE one holds the first mutation's args: the second is sealed at once and waits its turn.
+    let releaseFirst!: () => void;
+    const slow: ClientPlugin = {
+      name: "slow",
+      mutationArgs: (a) => (a.subject === "first" ? { wireArgs: new Promise<Record<string, unknown>>((r) => (releaseFirst = () => r(a))) } : { wireArgs: a }),
+    };
+    const c = client(s, [composePlugins(slow, e2ee.plugin)]);
+    const one = send(c, "first");
+    const two = send(c, "second");
+    await tick(20);
+    expect(s.rows(SHARD, "messages")).toEqual([]);
+    // A member is removed meanwhile: the scope rotates.
+    const sec = newScopeSecret();
+    w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 2, publicKey: scopePublicKey(sec, "x25519", w.ref("mailbox:mbx_1", 2)) });
+    e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
+    e2ee.setOrg(w.verify());
+    releaseFirst();
+    await Promise.all([one, two]);
+    await until(() => s.rows(SHARD, "messages").length === 2);
+    expect(s.rows(SHARD, "messages").map((r) => [(r._e2ee as { epoch: number }).epoch])).toEqual([[2], [2]]);
+    c.close();
+  });
+
+  it("sealExtras gets a copy of its own: bytes it changes later change neither the seal nor the writer's cache", async () => {
+    const m: E2eeClientManifest = {
+      tables: { blobs: { prefix: "blob", mode: "required", scope: "org", fields: ["data"], wkms: ["scope-aes-gcm"] } },
+      functions: { "blobs:add": { table: "blobs", fields: ["data"], id: "id" } },
+      queries: { "blobs:list": ["blobs"] },
+    };
+    const w = world();
+    let kept: Record<string, unknown> | undefined;
+    const e2ee = e2eeClient({ manifest: m, sealExtras: ({ fields }) => void (kept = fields as Record<string, unknown>) });
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    const wire = await e2ee.seal({ data: new Uint8Array([1, 2, 3]) }, { kind: "mutation", fn: "blobs:add", shard: SHARD }).wireArgs;
+    (kept!.data as Uint8Array)[0] = 99;
+    const doc = { _id: wire.id, _e2ee: wire._e2ee };
+    const call = { kind: "query", fn: "blobs:list", shard: SHARD } as const;
+    expect([...((e2ee.decode([doc], call) as Array<{ data: Uint8Array }>)[0]!.data)]).toEqual([1, 2, 3]);
+    const other = e2eeClient({ manifest: m });
+    w.fill(other.keyring);
+    other.unlock({ userId: "ana", org: w.verify() });
+    expect([...((await other.decode([doc], call)) as Array<{ data: Uint8Array }>)[0]!.data]).toEqual([1, 2, 3]);
   });
 });

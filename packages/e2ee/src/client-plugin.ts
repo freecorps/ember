@@ -666,16 +666,19 @@ export class E2eeClient {
     // fields too) carrying one of their encrypted field names in clear is a forgery too (an `_id` changed, removed or
     // borrowed from another `.e2ee()` table). The one exemption: a document in clear of an "optional" table that this
     // query lists may carry its own encrypted fields in clear.
+    // `_e2ee` is skipped only as an envelope: opened above (a table of the manifest) or valid (another table's, shown
+    // as it is). Anything else under that key is clear data like the rest.
+    const env = hit !== undefined || (sealed && isE2eeEnvelope(x._e2ee));
     const q = w.q;
     if (q) {
       const own = !sealed && t?.t.mode === "optional" && q.listed.has(t.name) ? t.t.fields : undefined;
-      if (Object.keys(x).some((k) => k !== "_e2ee" && q.req.has(k) && x[k] !== undefined && !own?.includes(k))) throw invalidEnvelope("shape");
+      if (Object.keys(x).some((k) => q.req.has(k) && x[k] !== undefined && !own?.includes(k))) throw invalidEnvelope("shape");
     }
     // Every clear field, walked the same way (a sealed document nested in one is opened, a forged one refused).
     const clear: unknown[] = [];
     let changed = false;
     for (const k of Object.keys(x)) {
-      if (k === "_e2ee") continue;
+      if (env && k === "_e2ee") continue;
       const v = this.walk(x[k], w);
       if (v !== x[k]) changed = true;
       clear.push(k, v);
@@ -687,7 +690,7 @@ export class E2eeClient {
     }
     if (!changed) return x;
     const out = ownObject(clear);
-    if (sealed) out._e2ee = x._e2ee;
+    if (env) out._e2ee = x._e2ee;
     // A document in clear keeps its badge in the copy.
     const meta = INTERNAL.get(x);
     if (meta) INTERNAL.set(out, meta);
@@ -890,10 +893,12 @@ export class E2eeClient {
     }
     // ONE snapshot, the canonical copy of what an open returns: its files go in `_e2ee.files`, every attempt seals it
     // and it is the cache entry of the writer's own envelope (the app changing its args meanwhile changes none).
-    const opened = freeze(decodeJson(encodeJsonStable(fields)) as Record<string, unknown>);
+    const canonical = encodeJsonStable(fields);
+    const opened = freeze(decodeJson(canonical) as Record<string, unknown>);
     const files: string[] = [];
     for (const [k, shape] of Object.entries(t.files ?? {})) filesIn(shape, opened[k], files);
-    const extras = this.o.sealExtras?.({ table: f.table, fields: opened, keyring: this.keyring, org: s.org });
+    // A copy of its own (its bytes are not frozen): the snapshot stays private to the seal and the cache.
+    const extras = this.o.sealExtras?.({ table: f.table, fields: decodeJson(canonical) as Record<string, unknown>, keyring: this.keyring, org: s.org });
     const ctx: E2eeDocContext = { shard: call.shard, table: f.table, docId };
     const gen = this.gen;
     const missing = () => fail("E2eeKeyMissing", { scope, epoch: s.org.state.scopes.get(scope)?.epoch ?? 0, wkm: "scope-aes-gcm" });
@@ -915,19 +920,27 @@ export class E2eeClient {
         zeroize((sk.key as { scopeKey: Uint8Array }).scopeKey);
       }
     };
-    const wireArgs = (async () => {
-      let sk: { epoch: number; key: E2eeSealKey } | undefined = first;
-      // Bounded: a scope rotating on every attempt fails instead of sealing forever.
-      for (let i = 0; i < 3; i++) {
-        const out = await sealOnce(sk);
+    let sk: { epoch: number; key: E2eeSealKey } | undefined = first;
+    // Bounded (every attempt, `confirm`'s included): a scope rotating on every attempt fails instead of sealing forever.
+    let budget = 5;
+    const sealNow = async (): Promise<Record<string, unknown>> => {
+      for (;;) {
+        const k = sk ?? this.keyring.sealKey(s.org, scope);
+        sk = undefined;
+        if (!k) throw missing();
+        if (budget-- <= 0) {
+          zeroize((k.key as { scopeKey: Uint8Array }).scopeKey);
+          throw missing();
+        }
+        const out = await sealOnce(k);
         if (out) return out;
-        sk = this.keyring.sealKey(s.org, scope);
-        if (!sk) throw missing();
       }
-      zeroize((sk.key as { scopeKey: Uint8Array }).scopeKey);
-      throw missing();
-    })();
-    return { wireArgs, optimisticArgs: plain };
+    };
+    // When its turn comes in the client's queue (after the mutations called before it): a scope rotated since it was
+    // sealed (a member removed while it waited) seals it again, from the same snapshot; never sent under the old epoch.
+    const confirm = (w: Record<string, unknown>): Record<string, unknown> | Promise<Record<string, unknown>> =>
+      s.org.state.scopes.get(scope)?.epoch === (w._e2ee as E2eeEnvelope).epoch ? w : sealNow();
+    return { wireArgs: sealNow(), optimisticArgs: plain, confirm };
   }
 
   // ------------------------------------------------------------------------------------------ sharing
