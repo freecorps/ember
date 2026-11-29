@@ -95,7 +95,11 @@ export type KtVerifyOptions = {
   requireInitAssertion?: boolean;
   /**
    * The install's `kt.legacyUntil`: a generation the log took at `genTimestamp ≤ legacyUntil` is checked without its
-   * assertion (links appended before Key Transparency carry none; the witness admitted only first entries then).
+   * assertion (links appended before Key Transparency carry none). LOOSER than the witness (N2 of the third review),
+   * which takes the legacy rule only for an entity's FIRST map entry and only while its own clock is within
+   * `KT_LEGACY_GRACE_MS` of `legacyUntil`: the client sees only the latest entry, so it cannot tell a first entry from a
+   * later generation, and `genTimestamp` is the server's. With a witness (always in `strict`) the witness's check
+   * already held for the head it confirms; without one (`tofu-alert`), only this one does.
    */
   legacyUntil?: number;
   /**

@@ -7,7 +7,7 @@ import { encodeJson } from "@freecorps/ember-values";
 import { generateSigningKeyPair } from "../src/crypto/index.ts";
 import { sha256 } from "../src/crypto/hkdf.ts";
 import { concat, hex } from "../src/crypto/bytes.ts";
-import { KT_LIMITS, ktAssertionRefusal, ktPolicyMismatch, ktWitnessPolicy, MemoryKtLog } from "../src/kt/core.ts";
+import { KT_LIMITS, KT_WITNESS_MAX_BODY_BYTES, ktAssertionRefusal, ktPolicyMismatch, ktWitnessPolicy, MemoryKtLog } from "../src/kt/core.ts";
 import { merkleAppend, merkleConsistencyProof, merkleInclusionProof, merkleLeafHash, merkleNodeHash, merkleRoot, verifyMerkleConsistency, verifyMerkleInclusion, type MerkleNodeAccessor } from "../src/kt/merkle.ts";
 import { decodeSmtProof, encodeSmtProof, mapKey, MemorySmt, SMT_EMPTY, smtRootAfter, verifySmtProof } from "../src/kt/smt.ts";
 import { ktPinFromJSON, ktPinToJSON } from "../src/kt/sth.ts";
@@ -81,7 +81,7 @@ describe("B1: a log id nobody listed never takes another log's entity", () => {
     expect((await via({ authorization: `Bearer ${secret}` }).submit(sub)).treeSize).toBe(2);
     // Reading stays open (clients compare against it), and the policy is public.
     expect((await via().highest("users"))!.treeSize).toBe(2);
-    expect(await via().policy!()).toEqual(ktWitnessPolicy({ idpKeys }));
+    expect(await via().policy!()).toEqual(ktWitnessPolicy({ idpKeys, costPerSubmission: KT_LIMITS.costPerSubmission, maxBodyBytes: KT_WITNESS_MAX_BODY_BYTES }));
     // Credentials never go over plain http to a non-loopback host.
     expect(() => httpWitness("http://witness.test", { headers: { authorization: "Bearer x" } })).toThrow();
     // Anonymous too: the client trusts the witness's answer through the channel alone.
@@ -255,7 +255,7 @@ describe("S1: a strict org never degrades to unverified-offline", () => {
 describe("S3: the witness's commit compares every entity it read", () => {
   it("a commit whose read entity moved meanwhile is lost (and retried by submit)", async () => {
     const storage = memoryWitnessStorage();
-    const base = { logId: "users", expectedSize: 0, log: { logId: "users", sth: null as never, frontier: { size: 0, nodes: [] } }, entities: [], jtis: [], roots: [] };
+    const base = { logId: "users", expectedSize: 0, log: { logId: "users", sth: null as never, frontier: { size: 0, nodes: [] } }, entities: [], jtis: [], userKeys: [], roots: [] };
     const rec = { logId: "users", chain: "user" as const, entity: "ana", chainGen: 1, seq: 1, hash: new Uint8Array(32), checkpoint: null as never };
     expect(await storage.commit({ ...base, log: { ...base.log, sth: { treeSize: 0 } as never }, entitiesRead: [{ chain: "user", entity: "ana", version: null }], entities: [rec] })).toBe(true);
     // A second admission that read "absent" before the first committed: refused.
