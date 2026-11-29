@@ -14,6 +14,7 @@
 // Every attempt is fenced by `attempt` (and the pool's work id): a late report of an older attempt, or one that a
 // replay overtook, changes nothing.
 
+import { e2eeWebhookPayload, mayHoldE2ee } from "./e2ee.ts";
 import { componentBuilders, defineComponent, defineErrors, defineSchema, defineTable, EmberError, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type GenericId } from "@freecorps/ember-server";
 import { workpool } from "@freecorps/ember-workpool";
 import {
@@ -536,13 +537,15 @@ export const functions = {
      * the message id (`webhook-id`) and the delivery ids (none: no endpoint matched, nothing written).
      */
     send: mutation({
-      args: { event: v.string(), payload: v.any(), endpointIds: v.optional(v.array(v.string())) },
+      args: { event: v.string(), payload: v.any(), endpointIds: v.optional(v.array(v.string())), e2ee: v.optional(v.union(v.literal("metadata"), v.literal("envelope"))) },
       returns: v.object({ messageId: v.nullable(v.string()), deliveries: v.array(v.string()) }),
       errors: [webhookErrors.PayloadTooLarge],
       handler: (ctx, a) => {
         if (!a.event || a.event.length > 200) invalid("event must be a non-empty name (max 200)");
         const s = settings(ctx);
-        const body = JSON.stringify(a.payload ?? null);
+        let body = JSON.stringify(a.payload ?? null);
+        // E2EE (src/e2ee.ts): envelopes become metadata (or the ciphertext, `e2ee: "envelope"`), blind indexes go.
+        if (mayHoldE2ee(body)) body = JSON.stringify(e2eeWebhookPayload(a.payload ?? null, a.e2ee ?? "metadata"));
         const size = utf8Length(body);
         if (size > s.maxPayloadBytes) raise(webhookErrors.PayloadTooLarge({ size, max: s.maxPayloadBytes }));
         const only = a.endpointIds ? new Set(a.endpointIds) : null;
