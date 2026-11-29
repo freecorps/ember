@@ -24,6 +24,8 @@ import {
 } from "../src/files.ts";
 import { hex, sha256 } from "../src/crypto/index.ts";
 import { rejectsWith } from "./helpers.ts";
+import { EmberClient } from "@freecorps/ember-client";
+import { FakeEmberServer } from "@freecorps/ember-client/testing";
 
 const CHUNK = 1024;
 const bytes = (n: number, seed = 1) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed * 7) & 0xff);
@@ -450,6 +452,95 @@ describe("uploadEncryptedFile", () => {
     await rejectsWith(uploadEncryptedFile(f.client, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, concurrency: 2, fetch: f.fetchImpl }), "E2eeInvalidInput", { what: "upload" });
     expect(f.calls.at(-1)).toBe("abort");
     expect(f.calls).not.toContain("complete");
+  });
+
+  // Third fix round (CodeRabbit r4733696654, r4733696655, r4733696666).
+  const HUNG = Symbol("hung");
+  const settle = <T>(p: Promise<T>) => Promise.race([p.then((x) => ({ ok: x }), (e: unknown) => ({ err: e })), new Promise<typeof HUNG>((r) => setTimeout(() => r(HUNG), 2000))]);
+
+  it("multipart through a real EmberClient: its mutation is a method that reads `this` (r4733696655)", async () => {
+    const f = fakeStorage({ partSize: 2048 });
+    const server = new FakeEmberServer({ mutations: { "storage:generateUploadUrl": (_db, args) => (f.client.tickets.push(args), { storageId: "_storage_m", token: "t", shard: "global:main", multipart: { partSize: 2048 } }) } });
+    const real = new EmberClient({ url: "http://ember.test", WebSocket: server.WebSocket, fetch: server.fetch, connectivity: null, heartbeat: false, defaultShard: "global:main" });
+    try {
+      const plain = bytes(10 * CHUNK + 5, 21);
+      // The closure fake never read `this`; the real client's `mutation` does (`this.closed`): unbound it threw.
+      const ref = await uploadEncryptedFile(real as unknown as EncryptedFilesClient, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, fetch: f.fetchImpl });
+      expect(f.client.tickets[0]).toMatchObject({ multipart: true, contentType: E2EE_FILE_CONTENT_TYPE });
+      expect(f.calls.at(-1)).toBe("complete");
+      expect(await openFileBytes(f.objects.get("_storage_m")!, ref)).toEqual(plain);
+    } finally {
+      real.close();
+    }
+  });
+
+  it("a small stream that stalls: the caller's abort rejects with its reason at once and cancels the source (r4733696654)", async () => {
+    const f = fakeStorage();
+    let cancelled = false;
+    let given = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (given) return new Promise<void>(() => undefined);
+        given = true;
+        c.enqueue(bytes(1000));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error("user cancelled small")), 20);
+    const got = await settle(uploadEncryptedFile(f.client, stalled, { size: 4096, chunkSize: CHUNK, signal: ac.signal }));
+    // Used to wait for the source for good: the signal only reached `files.upload`, after the whole file was read.
+    expect(got).not.toBe(HUNG);
+    expect((got as { err: Error }).err.message).toBe("user cancelled small");
+    expect(cancelled).toBe(true);
+    expect(f.client.tickets).toEqual([]);
+    // An async iterable that stalls in `next()` (its `return()` queues behind it): rejects all the same.
+    const ac2 = new AbortController();
+    const iter = (async function* () {
+      yield bytes(1000);
+      await new Promise(() => undefined);
+    })();
+    setTimeout(() => ac2.abort(new Error("user cancelled iterable")), 20);
+    const got2 = await settle(uploadEncryptedFile(f.client, iter, { size: 4096, chunkSize: CHUNK, signal: ac2.signal }));
+    expect(got2).not.toBe(HUNG);
+    expect((got2 as { err: Error }).err.message).toBe("user cancelled iterable");
+    // Already aborted: rejects with the reason before reading anything; the exact-length check still holds on EOF.
+    const ac3 = new AbortController();
+    ac3.abort(new Error("before"));
+    await expect(uploadEncryptedFile(f.client, pieces(bytes(4096), 999), { size: 4096, chunkSize: CHUNK, signal: ac3.signal })).rejects.toThrow("before");
+    await rejectsWith(uploadEncryptedFile(f.client, pieces(bytes(4000), 999), { size: 4096, chunkSize: CHUNK }), "E2eeInvalidInput", { what: "file", reason: "length" });
+  });
+
+  it("a failed part while an async iterable stalls in next(): the abort goes out and the upload rejects (r4733696666)", async () => {
+    const f = fakeStorage({ partSize: 2048, rejectPart: 1 });
+    const plain = bytes(40 * CHUNK + 3, 22);
+    // Enough for the first part, then `next()` never settles: `return()` (the stream's cancel) queues behind it.
+    const iter = (async function* () {
+      yield plain.slice(0, 5000);
+      await new Promise(() => undefined);
+    })();
+    const got = await settle(uploadEncryptedFile(f.client, iter, { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, fetch: f.fetchImpl }));
+    // Used to await the source's teardown first: never rejected, and the server never got `abort`.
+    expect(got).not.toBe(HUNG);
+    expect((got as { err: { code?: string } }).err.code).toBe("E2eeInvalidInput");
+    expect(f.calls).toContain("abort");
+    expect(f.calls).not.toContain("complete");
+    // A ReadableStream whose cancel callback never settles: the same.
+    const f2 = fakeStorage({ partSize: 2048, rejectPart: 1 });
+    let given = false;
+    const stuck = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (given) return new Promise<void>(() => undefined);
+        given = true;
+        c.enqueue(plain.slice(0, 5000));
+      },
+      cancel: () => new Promise<void>(() => undefined),
+    });
+    const got2 = await settle(uploadEncryptedFile(f2.client, stuck, { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, fetch: f2.fetchImpl }));
+    expect(got2).not.toBe(HUNG);
+    expect(f2.calls).toContain("abort");
   });
 
   it("a very large file: the server's doubled part size (80 MiB for ~400 GiB) is accepted, not refused", async () => {

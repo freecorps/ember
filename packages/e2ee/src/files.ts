@@ -693,6 +693,12 @@ export type UploadEncryptedFileOptions = SealFileOptions & {
   /** Attempts per part on a 5xx, a 429 or a network error (default 3, 1 to 10). */
   partAttempts?: number;
   fetch?: typeof fetch;
+  /**
+   * Cancels the upload: it rejects with the signal's reason at once, even while the source stalls (a small file being
+   * read into memory, or a multipart upload), and a multipart upload is aborted on the server. The source's teardown
+   * (a stream's cancel, an iterator's `return()`) is started but not awaited: a source that must close something at a
+   * known time should watch this signal itself.
+   */
   signal?: AbortSignal;
   /** Sealed bytes sent so far, non-decreasing, ending at `total` (when, and how often, it is called is not part of the contract). */
   onProgress?: (p: { loaded: number; total: number }) => void;
@@ -727,7 +733,7 @@ export async function uploadEncryptedFile(client: EncryptedFilesClient, source: 
   const sealedSize = sealedFileSize(size, o.chunkSize ?? FILE_CHUNK_SIZE);
   const common = { ...(o.mutation !== undefined ? { mutation: o.mutation } : {}), ...(o.args ? { args: o.args } : {}), ...(o.shard ? { shard: o.shard } : {}), ...(o.fetch ? { fetch: o.fetch } : {}), ...(o.signal ? { signal: o.signal } : {}), ...(o.onProgress ? { onProgress: o.onProgress } : {}) };
   if (sealedSize <= (o.multipartThreshold ?? FILE_LIMITS.multipartThreshold)) {
-    const bytes = source instanceof Uint8Array || (typeof Blob !== "undefined" && source instanceof Blob) ? source : await collect(source, size);
+    const bytes = source instanceof Uint8Array || (typeof Blob !== "undefined" && source instanceof Blob) ? source : await collect(source, size, o.signal);
     const s = await sealFileBytes(bytes, sealOpts);
     const up = await client.files.upload(s.sealed, { ...common, contentType: E2EE_FILE_CONTENT_TYPE, sha256: s.sha256, multipartThreshold: Number.MAX_SAFE_INTEGER });
     if (typeof up?.storageId !== "string" || (up.sha256 && up.sha256 !== s.sha256)) throw invalidInput("upload", "mismatch");
@@ -736,21 +742,65 @@ export async function uploadEncryptedFile(client: EncryptedFilesClient, source: 
   return multipart(client, source, sealOpts, o, meta);
 }
 
-async function collect(source: Source, size: number): Promise<Uint8Array> {
+/**
+ * A small stream source read into memory (exactly `size` bytes), stopped by `signal`: the caller's abort rejects with
+ * its reason at once, even while the source stalls in a read (CodeRabbit r4733696654). The source's teardown is then
+ * started, not awaited (see `fireTeardown`).
+ */
+async function collect(source: Source, size: number, signal: AbortSignal | undefined): Promise<Uint8Array> {
   const out = new Uint8Array(size);
   let at = 0;
-  for await (const chunk of plainChunks(source, size, FILE_CHUNK_SIZE)) {
-    out.set(chunk, at);
-    at += chunk.length;
+  const upstream: Upstream = {};
+  const chunks = plainChunks(source, size, FILE_CHUNK_SIZE, upstream);
+  try {
+    for (;;) {
+      const r = await untilAborted(chunks.next(), signal);
+      if (r.done) return out;
+      out.set(r.value, at);
+      at += r.value.length;
+    }
+  } catch (e) {
+    fireTeardown(upstream.cancel?.(e), chunks.return(undefined));
+    throw e;
   }
-  return out;
+}
+
+/** The caller's abort reason (a signal aborted without one: the upload's own error). */
+const abortReason = (signal: AbortSignal) => signal.reason ?? invalidInput("upload", "mismatch");
+
+/** `p`, or a rejection with the signal's reason as soon as it aborts (the listener is dropped once either settles). */
+function untilAborted<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return p;
+  if (signal.aborted) {
+    p.catch(() => undefined);
+    return Promise.reject(abortReason(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const l = () => reject(abortReason(signal));
+    signal.addEventListener("abort", l, { once: true });
+    p.then(
+      (x) => (signal.removeEventListener("abort", l), resolve(x)),
+      (e) => (signal.removeEventListener("abort", l), reject(e)),
+    );
+  });
+}
+
+/**
+ * Starts a source's teardown and never waits for it: an async iterator's `return()` queues behind a `next()` that
+ * stalls, and a `ReadableStream`'s cancel callback may never settle, so awaiting either could keep an upload from
+ * rejecting and its multipart `abort` from going out (CodeRabbit r4733696666). A source that must tear down at a known
+ * time (close a file handle, a socket) should watch the upload's `signal` itself.
+ */
+function fireTeardown(...steps: Array<Promise<unknown> | undefined>): void {
+  for (const p of steps) p?.catch(() => undefined);
 }
 
 async function multipart(client: EncryptedFilesClient, source: Source, sealOpts: SealFileOptions, o: UploadEncryptedFileOptions, meta: { name?: string; type?: string; thumb?: E2eeThumbnail }): Promise<E2eeFileRef> {
   const doFetch = o.fetch ?? globalThis.fetch.bind(globalThis);
   const s = sealFileStream(source, sealOpts);
   const total = s.file.sealedSize;
-  const call = client.mutation as unknown as (fn: unknown, args: Record<string, unknown>, opts?: { shard: string }) => Promise<unknown>;
+  // Bound: `EmberClient.mutation` is a class method that reads `this` (CodeRabbit r4733696655; a closure fake hid it).
+  const call = client.mutation.bind(client) as unknown as (fn: unknown, args: Record<string, unknown>, opts?: { shard: string }) => Promise<unknown>;
   const ticket = (await call(o.mutation ?? "storage:generateUploadUrl", { ...(o.args ?? {}), contentType: E2EE_FILE_CONTENT_TYPE, size: total, multipart: true }, ...(o.shard ? [{ shard: o.shard }] : []))) as {
     storageId?: unknown;
     token?: unknown;
@@ -774,7 +824,7 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
   if (count < 1 || partSize > maxPartSize(total) || count > MAX_PARTS) {
     await post({ op: "abort", uploadId }, abortSignal()).catch(() => undefined);
     zeroize(s.file.key);
-    await s.stream.cancel().catch(() => undefined);
+    fireTeardown(s.stream.cancel());
     throw invalidInput("upload", "range");
   }
   const urls = new Map<number, string>();
@@ -894,7 +944,9 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
     return fileRef(s.file, { storageId: ticket.storageId, sha256: sha }, meta);
   } catch (e) {
     failed = true;
-    await reader.cancel().catch(() => undefined);
+    // The source's teardown is started, not awaited (`fireTeardown`): a source stalled in `next()` would otherwise
+    // hold the multipart `abort` and this rejection back for good.
+    fireTeardown(reader.cancel());
     // Cancel the parts still in flight first: waiting for a stalled one would hold the abort back.
     if (!parts.signal.aborted) parts.abort(e);
     await Promise.allSettled(scheduled);
