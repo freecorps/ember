@@ -257,7 +257,7 @@ describe("client runners (path B)", () => {
     expect(notes.filter((n) => n.body === "edited")).toHaveLength(1);
   });
 
-  it("rekey: a new epoch and a new DEK; authorized grants re-encapsulated (same gid), revoked ones deleted with a tombstone, #k= links revoked", async () => {
+  it("rekey: a new epoch and a new DEK; authorized grants re-encapsulated (same gid), revoked ones deleted with a tombstone, #k= links removed", async () => {
     const w = await migrationWorld();
     const org1 = w.verify();
     const k1 = w.keyring().sealKey(org1, "org:acme")!;
@@ -298,8 +298,9 @@ describe("client runners (path B)", () => {
     } as never);
     expect(opened.fields).toEqual({ title: "secret", body: "plan" });
     await expect(w.as("ana").mutation(anyApi.notes.share as never, { docId: id, grant: toBob.grant } as never, ORG as never)).rejects.toMatchObject({ code: "E2eeConflict" });
-    // The #k= link: revoked (its key never reached the runner: the owner issues a new one).
-    await expect(w.as("ana").mutation(w.api.notes.link!, { gid: link.gid } as never, ORG as never)).rejects.toMatchObject({ code: "E2eeGrantUnavailable", data: { reason: "revoked" } });
+    // The #k= link: gone (its key never reached the runner: the owner issues a new one), and its row no longer
+    // counts against the item's grants.
+    await expect(w.as("ana").mutation(w.api.notes.link!, { gid: link.gid } as never, ORG as never)).rejects.toMatchObject({ code: "E2eeGrantUnavailable", data: { reason: "missing" } });
     // The old epoch's key opens nothing of the new envelope (new epoch, new DEK).
     await expect(openEnvelope({ doc, envelope: after._e2ee, key: k1.key as never })).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
 

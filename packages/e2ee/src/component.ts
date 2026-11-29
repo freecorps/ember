@@ -192,6 +192,11 @@ const schema = defineSchema({
       pass: v.optional(v.number()),
       /** This pass wrote, or a write of it lost its CAS / was refused: the table is read again before `done`. */
       dirty: v.optional(v.boolean()),
+      /**
+       * Documents a forced re-seal (`rekey --all`) did not write yet (a lost CAS, a refusal): read again on the next
+       * passes until written, even when already under the current epoch. At most `MIGRATION_MAX_PENDING`.
+       */
+      pending: v.optional(v.array(v.string())),
     })
       .index("by_state", ["orgId", "state"])
       .index("by_name", ["name"]),
@@ -913,6 +918,7 @@ const vMigrationStatus = v.object({
   conflicts: v.number(),
   batches: v.number(),
   pass: v.number(),
+  pending: v.optional(v.array(v.string())),
   lastError: v.optional(v.string()),
   createdAt: v.number(),
   updatedAt: v.number(),
@@ -933,6 +939,16 @@ function laterScopeEpoch(db: LooseDb, orgId: string, chainGen: number, rowTarget
 
 /** Passes over a table before a migration that keeps finding work fails (`checkpoint`): bounds a hot document. */
 export const MIGRATION_MAX_PASSES = 5;
+/** Documents a forced re-seal may leave for a later pass (`pending`); more fails the job. */
+export const MIGRATION_MAX_PENDING = 1000;
+
+/**
+ * A job that failed at the pass limit starts its next run with a fresh scan (cursor, pass and dirty flag reset;
+ * counters and `pending` kept): the cause fixed, a clean pass can then finish it. Any other failure resumes from its
+ * cursor.
+ */
+const passReset = (r: Row): Record<string, unknown> =>
+  r.state === "failed" && ((r.pass as number | undefined) ?? 1) >= MIGRATION_MAX_PASSES && r.dirty === true ? { cursor: null, pass: 1, dirty: false } : {};
 
 const jobOf = (db: LooseDb, name: string): Row | null => db.query("migration_jobs").withIndex("by_name", (q) => q.eq("name", name)).first();
 function jobStatus(r: Row): Record<string, unknown> {
@@ -951,6 +967,7 @@ function jobStatus(r: Row): Record<string, unknown> {
     batches: r.batches ?? 0,
     pass: r.pass ?? 1,
     createdAt: r.createdAt,
+    ...(Array.isArray(r.pending) && r.pending.length ? { pending: r.pending } : {}),
     updatedAt: r.updatedAt,
   };
   if (r.lastError !== undefined) out.lastError = r.lastError;
@@ -1026,6 +1043,8 @@ function rekeyAndMigrationFunctions() {
             batches: fresh ? 0 : ((r!.batches as number | undefined) ?? 0),
             pass: fresh ? 1 : ((r!.pass as number | undefined) ?? 1),
             dirty: fresh ? false : ((r!.dirty as boolean | undefined) ?? false),
+            ...(fresh || !Array.isArray(r!.pending) ? {} : { pending: r!.pending }),
+            ...(fresh ? {} : passReset(r!)),
             createdAt: (r?.createdAt as number | undefined) ?? c.now,
             updatedAt: c.now,
           };
@@ -1051,10 +1070,15 @@ function rekeyAndMigrationFunctions() {
         },
       }),
       /** Running → paused (the step in flight writes nothing: its `run` is stale). False when it was not running. */
+      /** `run`: only that run is paused (a runner pausing on its way out never pauses the run that took over). */
       pause: mutation({
-        args: { name: v.string() },
+        args: { name: v.string(), run: v.optional(v.number()) },
         returns: v.boolean(),
-        handler: (ctx, a) => transition(ctx as unknown as AnyCtx, a.name, ["running"], "paused"),
+        handler: (ctx, a) => {
+          const c = ctx as unknown as AnyCtx;
+          if (a.run !== undefined && jobOf(dbOf(c), a.name)?.run !== a.run) return false;
+          return transition(c, a.name, ["running"], "paused");
+        },
       }),
       /** Paused, failed or canceled → running (a new `run`); returns the status, null when there is no such job. */
       resume: mutation({
@@ -1065,7 +1089,9 @@ function rekeyAndMigrationFunctions() {
           const r = jobOf(dbOf(c), a.name);
           // A running job whose lease ran out (no checkpoint for `leaseMs`: its step chain was lost) is resumable too.
           const stale = !!r && r.state === "running" && a.leaseMs !== undefined && c.now - (r.updatedAt as number) > a.leaseMs;
+          const reset = r ? passReset(r) : {};
           if (!transition(c, a.name, stale ? ["running"] : ["paused", "failed", "canceled"], "running")) return null;
+          if (Object.keys(reset).length) dbOf(c).patch(r!._id, reset);
           return jobStatus(jobOf(dbOf(c), a.name)!) as never;
         },
       }),
@@ -1094,6 +1120,8 @@ function rekeyAndMigrationFunctions() {
           dirty: v.optional(v.boolean()),
           end: v.optional(v.boolean()),
           error: v.optional(v.string()),
+          pendingAdd: v.optional(v.array(v.string())),
+          pendingRemove: v.optional(v.array(v.string())),
         },
         returns: v.object({ ok: v.boolean(), state: v.string() }),
         handler: (ctx, a) => {
@@ -1107,6 +1135,17 @@ function rekeyAndMigrationFunctions() {
           let state: "running" | "done" | "failed" = a.error !== undefined ? "failed" : "running";
           let error = a.error;
           let next: Record<string, unknown> = { ...(a.cursor !== undefined ? { cursor: a.cursor } : {}), dirty };
+          let pendingPatch: Record<string, unknown> = {};
+          if (a.pendingAdd?.length || a.pendingRemove?.length) {
+            const set = new Set(Array.isArray(r.pending) ? (r.pending as string[]) : []);
+            for (const x of a.pendingRemove ?? []) set.delete(x);
+            for (const x of a.pendingAdd ?? []) set.add(x);
+            if (set.size > MIGRATION_MAX_PENDING) {
+              state = "failed";
+              error = `E2eeMigrationFailed: more than ${MIGRATION_MAX_PENDING} documents left for a later pass`;
+            }
+            pendingPatch = { pending: [...set].sort().slice(0, MIGRATION_MAX_PENDING) };
+          }
           if (state === "running" && a.end) {
             if (!dirty) state = "done";
             else if (pass >= MIGRATION_MAX_PASSES) {
@@ -1116,6 +1155,7 @@ function rekeyAndMigrationFunctions() {
           }
           db.patch(r._id, {
             ...next,
+            ...pendingPatch,
             processed: ((r.processed as number | undefined) ?? 0) + a.processed,
             changed: ((r.changed as number | undefined) ?? 0) + a.changed,
             conflicts: ((r.conflicts as number | undefined) ?? 0) + a.conflicts,
@@ -1666,14 +1706,11 @@ export const functions = {
           replaced.add(g.gid);
           db.patch(row._id, { kc: new Uint8Array(a.newKc), body: new Uint8Array(x.body), sig: new Uint8Array(x.sig), grantor: a.actor.userId, target, grantsVersion: next });
         }
+        // A `#k=` link is gone like any row that is not kept (its key never reached the runner: the owner issues a new
+        // one), so it frees its slot of `grantsPerItem`; a deleted link is unavailable to `openLink` (`missing`).
         let carried = replaced.size > 0;
         for (const r of rows) {
           if (replaced.has(r.gid as string)) continue;
-          if (isLinkTarget(r.target)) {
-            db.patch(r._id, { revokedAt: (r.revokedAt as number | undefined) ?? c.now, grantsVersion: next });
-            carried = true;
-            continue;
-          }
           if (!carried) {
             // The tombstone: revoked, at the new version (the item's version is the max over its rows).
             db.patch(r._id, { revokedAt: (r.revokedAt as number | undefined) ?? c.now, grantsVersion: next });

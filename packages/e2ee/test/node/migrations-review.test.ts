@@ -427,3 +427,125 @@ describe("the review threads", () => {
     expect(await mapFiles(shape, { text: "x" }, async () => "never")).toEqual({ text: "x" });
   });
 });
+
+describe("review round 3", () => {
+  it("a device-signed grant is renewed only against the grantor's verified user chain (a revoked device's never)", async () => {
+    const w = await migrationWorld();
+    const d = await memberDoc(w);
+    const g = await createGrant({ org: "acme", item: d.doc, kc: d.env.kc, dek: d.dek, to: member(w.cy), grantor: { userId: "bob", signer: signer(w.bob.device) }, now: Date.now(), verifiedOrg: w.verify() });
+    await share(w, d.id, g.grant, "bob");
+    await w.rotate();
+    // Without the grantor's chain the org chain cannot tell whether that device may sign: dropped.
+    expect(await runner(w, "rekey")).toMatchObject({ state: "done" });
+    expect((await item(w, d.id)).grants).toEqual([]);
+
+    const e = await memberDoc(w, { title: "again", body: "x" });
+    const h = await createGrant({ org: "acme", item: e.doc, kc: e.env.kc, dek: e.dek, to: member(w.cy), grantor: { userId: "bob", signer: signer(w.bob.device) }, now: Date.now(), verifiedOrg: await w.serverOrg() });
+    await share(w, e.id, h.grant, "bob");
+    await w.rotate();
+    const bobChain = verifyUserSigchain(w.bob.chain, { verificationMode: "tofu-alert", userId: "bob" }).state;
+    expect(await runner(w, "rekey", { restart: true, grants: { grantor: grantor(w), grantorChain: async () => bobChain } })).toMatchObject({ state: "done" });
+    expect((await item(w, e.id)).grants.map((x) => x.gid)).toEqual([h.gid]);
+  });
+
+  it("rekey --all retries on a later pass what it could not write (pending), even under the current epoch", async () => {
+    const w = await migrationWorld();
+    const d = await memberDoc(w);
+    const base = w.transport();
+    let raced = false;
+    const racing = {
+      ...base,
+      mutation: async (fn: string, a: Record<string, unknown>) => {
+        if (fn === "mig:apply" && !raced) {
+          raced = true;
+          // A share lands between the runner's read and its write: the grants' CAS refuses the forced re-seal.
+          const g = await createGrant({ org: "acme", item: d.doc, kc: d.env.kc, dek: d.dek, to: member(w.bob), grantor: grantor(w), now: Date.now(), verifiedOrg: await w.serverOrg() });
+          await share(w, d.id, g.grant);
+        }
+        return base.mutation(fn, a);
+      },
+    };
+    const st = await runner(w, "rekey", { all: true, transport: racing });
+    expect(st).toMatchObject({ state: "done" });
+    expect(st.pending).toBeUndefined();
+    expect((await get(w, d.id))!._e2ee!.kc).not.toEqual(d.env.kc);
+    expect((await item(w, d.id)).grants).toHaveLength(1);
+  });
+
+  it("a job that failed at the pass limit resumes with a fresh scan", async () => {
+    const w = await migrationWorld();
+    await insert(w, { title: "a", body: "b" });
+    await runner(w, "encrypt");
+    await w.rotate();
+    const base = w.transport();
+    const refusing = { ...base, mutation: async (fn: string, args: Record<string, unknown>) => base.mutation(fn, fn === "mig:apply" ? { ...args, items: (args.items as Record<string, unknown>[]).map((i) => ({ ...i, bi: { _bi_x: "not an index" } })) } : args) };
+    expect(await runner(w, "rekey", { transport: refusing })).toMatchObject({ state: "failed", pass: 5 });
+    // The cause fixed: the resumed run scans from the start and finishes.
+    await w.as("ana").mutation(w.api.mig("resume"), { table: "notes", direction: "rekey" } as never, ORG as never);
+    expect(await runner(w, "rekey")).toMatchObject({ state: "done", changed: 1 });
+  });
+
+  it("legacy proofs are asked in pages of 256 (never refused for too many imports)", async () => {
+    const w = await migrationWorld();
+    await memberDoc(w);
+    await w.rotate();
+    const many = async () => {
+      const org = await w.serverOrg();
+      const fake = Array.from({ length: 300 }, (_, i) => ({ table: "notes", scope: "org:acme", epoch: 1, root: new Uint8Array(32).fill(i % 256), seq: 10_000 + i }));
+      return { ...org, state: { ...org.state, legacyImports: [...org.state.legacyImports, ...fake] } } as typeof org;
+    };
+    const base = w.transport();
+    const sizes: number[] = [];
+    const paging = { ...base, query: async (fn: string, a: Record<string, unknown>) => (fn === "mig:legacyProofs" ? (sizes.push((a.seqs as number[]).length), (a.seqs as number[]).map(() => null)) : base.query(fn, a)) };
+    expect(await runner(w, "rekey", { transport: paging, org: await many(), refreshOrg: many })).toMatchObject({ state: "done" });
+    expect(sizes.length).toBeGreaterThan(0);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(256);
+  });
+
+  it("a custom reshape that reorders the files in place still opens each at its old slot", async () => {
+    const w = await migrationWorld();
+    const a = (await w.transport().action("mig:writeFile", { bytes: enc.encode("first"), sealed: false })) as string;
+    const b = (await w.transport().action("mig:writeFile", { bytes: enc.encode("second"), sealed: false })) as string;
+    await insert(w, { title: "t", body: "b", attachments: [a, b] });
+    await runner(w, "encrypt");
+    const manifest = { ...w.manifest, tables: { notes: { ...w.manifest.tables.notes!, fields: ["title", "body", "attachments"], files: { attachments: w.manifest.tables.notes!.files!.attachments! } } } };
+    expect(await runner(w, "reshape-fields", { manifest, reshape: (f) => ((f.attachments as string[]).reverse(), f) })).toMatchObject({ state: "done", changed: 1 });
+    const n = (await all(w))[0]!;
+    const key = w.keyring().resolver({ orgId: "acme", chainGen: 1 });
+    const o = await openEnvelope({ doc: { shard: "org:acme", table: "notes", docId: n._id }, envelope: n._e2ee, key });
+    const ids = o.fields.attachments as string[];
+    const texts: string[] = [];
+    for (const [ordinal, id] of ids.entries()) {
+      const blob = (await w.transport().action("mig:readFile", { id })) as Uint8Array;
+      texts.push(dec.decode(await openFileBlob(blob, { doc: { shard: "org:acme", table: "notes", docId: n._id }, field: "attachments", ordinal }, async (dd, e) => (await openEnvelope({ doc: dd, envelope: e, key })).fields)));
+    }
+    expect(texts).toEqual(["second", "first"]);
+  });
+
+  it("a runner pausing on its way out pauses only its own run; a failed document stops the batch's other workers first", async () => {
+    const w = await migrationWorld();
+    const st = (await w.as("ana").mutation(w.api.mig("start"), { table: "notes", direction: "rekey", side: "client" } as never, ORG as never)) as E2eeMigrationStatus;
+    expect(await w.as("ana").mutation(w.api.mig("pause"), { table: "notes", direction: "rekey", run: st.run - 1 } as never, ORG as never)).toBe(false);
+    expect(await status(w, "rekey")).toMatchObject({ state: "running" });
+    expect(await w.as("ana").mutation(w.api.mig("pause"), { table: "notes", direction: "rekey", run: st.run } as never, ORG as never)).toBe(true);
+
+    const files: string[] = [];
+    for (let i = 0; i < 3; i++) files.push((await w.transport().action("mig:writeFile", { bytes: enc.encode(`f${i}`), sealed: false })) as string);
+    for (const [i, f] of files.entries()) await insert(w, { title: `t${i}`, body: "b", attachments: [f] });
+    const base = w.transport();
+    let failedAt = 0;
+    const late: string[] = [];
+    const slow = {
+      ...base,
+      action: async (fn: string, a: Record<string, unknown>) => {
+        if (fn === "mig:readFile" && a.id === files[0]) throw new Error("R2 down");
+        if (fn === "mig:readFile") await new Promise((r) => setTimeout(r, 30));
+        if (fn === "mig:writeFile" && failedAt) late.push(fn);
+        return base.action(fn, a);
+      },
+    };
+    await expect(runner(w, "encrypt", { transport: slow, concurrency: 3 }).catch((e) => ((failedAt = Date.now()), Promise.reject(e)))).rejects.toThrow("R2 down");
+    await new Promise((r) => setTimeout(r, 100));
+    expect(late).toEqual([]);
+  });
+});

@@ -77,9 +77,9 @@ import { envelopeContext, openEnvelope, sealEnvelope, unwrapDek, type E2eeDocCon
 import { migrationFailed } from "./errors.ts";
 import { sealToPublicKey, type E2eePublicWkm } from "./seal.ts";
 import { checkLegacyImport, legacyImportDigest, legacyImportTree, type LegacyImportPair } from "./legacy-import.ts";
-import { base64url, createGrant, grantProof, grantSignedBy, parseGrant, unwrapScopeGrant, type GrantBody, type GrantRecipient, type SignedGrant } from "./grants.ts";
+import { base64url, createGrant, grantProof, grantSignedBy, parseGrant, unwrapScopeGrant, verifyGrant, type GrantBody, type GrantRecipient, type SignedGrant } from "./grants.ts";
 import type { E2eeKeyring } from "./keys.ts";
-import { linkRef, plaintextAllowed, signLink, type LinkSigner, type SignedLink, type VerifiedOrgChain } from "./sigchain.ts";
+import { linkRef, plaintextAllowed, signLink, type LinkSigner, type SignedLink, type UserChainState, type VerifiedOrgChain } from "./sigchain.ts";
 import { waitForKtCoverage } from "./kt/monitor.ts";
 import type { KtResult } from "./kt/verify.ts";
 import type { CryptoProvider } from "./crypto/provider.ts";
@@ -110,6 +110,8 @@ export type E2eeMigrationStatus = {
   batches: number;
   /** The pass over the table (see the module comment: `done` is a pass that found nothing to do). */
   pass: number;
+  /** Documents a forced re-seal (`rekey` with `all`) still has to write (read again on the next passes). */
+  pending?: string[];
   lastError?: string;
   createdAt: number;
   updatedAt: number;
@@ -485,11 +487,12 @@ export class E2eeMigrations {
         },
       }),
       list: internalQueryGeneric({ args: {}, handler: (ctx: unknown) => (ctx as Ctx).runQuery(c.migrations.list, {}) }),
+      /** `run`: pause only that run (what a runner stopping on its own sends); without it, whatever runs now. */
       pause: internalMutationGeneric({
-        args: { table: v.string(), direction: vDirection },
+        args: { table: v.string(), direction: vDirection, run: v.optional(v.number()) },
         handler: (c0: unknown, a) => {
           const ctx = c0 as Ctx;
-          return ctx.runMutation(c.migrations.pause, { name: migrationJobName(a.table, a.direction) });
+          return ctx.runMutation(c.migrations.pause, { name: migrationJobName(a.table, a.direction), ...(a.run !== undefined ? { run: a.run } : {}) });
         },
       }),
       /**
@@ -556,7 +559,7 @@ export class E2eeMigrations {
       }),
       /** Path B: the runner's batch (CAS per document), the checkpoint. */
       apply: internalMutationGeneric({
-        args: { name: v.string(), run: v.number(), direction: vDirection, items: v.array(vItem), cursor: v.string(), isDone: v.boolean(), processed: v.number() },
+        args: { name: v.string(), run: v.number(), direction: vDirection, items: v.array(vItem), cursor: v.string(), isDone: v.boolean(), processed: v.number(), forced: v.optional(v.boolean()) },
         handler: (c0: unknown, a) => {
           const ctx = c0 as Ctx;
           return self.commitBatch(ctx, a, a.direction, "client");
@@ -691,7 +694,7 @@ export class E2eeMigrations {
   }
 
   /** A batch's writes, checkpoint and (path A) next step: the cursor moves on, a batch with work makes the pass dirty. */
-  private commitBatch(ctx: Ctx, a: { name: string; run: number; seq?: number; items: readonly unknown[]; cursor: string; isDone: boolean; processed: number }, direction: E2eeMigrationDirection, side: E2eeMigrationSide) {
+  private commitBatch(ctx: Ctx, a: { name: string; run: number; seq?: number; items: readonly unknown[]; cursor: string; isDone: boolean; processed: number; forced?: boolean }, direction: E2eeMigrationDirection, side: E2eeMigrationSide) {
     const st = ctx.runQuery(this.component.migrations.status, { name: a.name }) as E2eeMigrationStatus | null;
     // A step of another run, the other side's job, or not the batch the job is at (a duplicate step): nothing is written.
     if (!st || st.state !== "running" || st.run !== a.run || st.direction !== direction || st.side !== side || (a.seq !== undefined && st.batches !== a.seq)) return { ok: false, state: st?.state ?? "missing", results: [] as MigrationItemResult[] };
@@ -707,6 +710,12 @@ export class E2eeMigrations {
     });
     const changed = results.filter((r) => r === "ok").length;
     const retried = results.filter((r) => r === "conflict" || r === "refused").length;
+    // A forced re-seal remembers what it could not write yet (a later pass would otherwise see the current epoch and
+    // skip it), and forgets what it wrote or what is gone.
+    const ids = (a.items as readonly MigrationItem[]).map((i) => i.id);
+    const pending = a.forced
+      ? { pendingAdd: ids.filter((_, i) => results[i] === "conflict" || results[i] === "refused"), pendingRemove: ids.filter((_, i) => results[i] === "ok" || results[i] === "gone") }
+      : {};
     const cp = ctx.runMutation(this.component.migrations.checkpoint, {
       name: a.name,
       run: a.run,
@@ -716,6 +725,7 @@ export class E2eeMigrations {
       conflicts: retried,
       dirty: changed + retried > 0,
       ...(a.isDone ? { end: true } : {}),
+      ...pending,
     }) as { ok: boolean; state: string };
     if (side === "server" && cp.ok && cp.state === "running") this.enqueue(ctx, a.name, a.run, st.batches + 1);
     return { ok: cp.ok, state: cp.state, results };
@@ -843,7 +853,16 @@ export type ClientMigrationOptions = {
    * or org: their verified key, see `GrantRecipient`): every re-seal gives the item a new DEK, so a shared item needs
    * them. A still-authorized target `recipient` does not resolve stops the run (`E2eeMigrationFailed { recipient }`).
    */
-  grants?: { grantor: { userId: string; signer: LinkSigner }; recipient?: (target: GrantBody["target"]) => GrantRecipient | null };
+  grants?: {
+    grantor: { userId: string; signer: LinkSigner };
+    recipient?: (target: GrantBody["target"]) => GrantRecipient | null;
+    /**
+     * The VERIFIED user chain of a grantor (`verifyUserSigchain`), for a grant one of their devices signed: the org
+     * chain holds only Master Identity Keys, so without it such a grant proves nothing and is dropped (a revoked
+     * device's grant must never be renewed).
+     */
+    grantorChain?: (userId: string) => Promise<UserChainState | null>;
+  };
   /**
    * Content from the server (plaintext, `hpke-*`, or already covered by a `legacy_import`) is published in a signed
    * `legacy_import` before it is written: `signer` (an admin's Master Identity Key, the signed-in operator) and
@@ -865,21 +884,30 @@ export type ClientMigrationOptions = {
 
 type Work = { item: MigrationItem; legacy?: { scope: string; epoch: number; pair: LegacyImportPair }; dropped: number } | null;
 
+/** `fn` over `items`, `n` at a time. The first failure stops handing out work; it is thrown once the others settled. */
 async function mapLimit<T, R>(items: readonly T[], n: number, fn: (t: T) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
   let next = 0;
-  await Promise.all(
+  let failure: { e: unknown } | null = null;
+  await Promise.allSettled(
     Array.from({ length: Math.max(1, Math.min(n, items.length)) }, async () => {
-      while (next < items.length) {
+      while (!failure && next < items.length) {
         const i = next++;
-        out[i] = await fn(items[i]!);
+        try {
+          out[i] = await fn(items[i]!);
+        } catch (e) {
+          failure ??= { e };
+        }
       }
     }),
   );
+  if (failure) throw (failure as { e: unknown }).e;
   return out;
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** `legacy_import`s asked about in one `legacyProofs` call (the component's page). */
+const LEGACY_PROOFS_PAGE = 256;
 
 /** A chain the runner may act on (`ClientMigrationOptions.org`), or `E2eeMigrationFailed { pin }`. */
 function trusted(org: TrustedOrgChain, orgId?: string): TrustedOrgChain {
@@ -929,7 +957,29 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   // The run this invocation drives: a status of another run means another runner took the job over (or it restarted).
   const run = st.run;
 
-  const resolver = (): E2eeKeyResolver => o.keyring.resolver({ orgId, chainGen: org.state.chainGen });
+  const resolver = (gen = org.state.chainGen): E2eeKeyResolver => o.keyring.resolver({ orgId, chainGen: gen });
+  /**
+   * The generations whose keys may open an envelope: the current one first, then the older ones (an envelope names
+   * `(scope, epoch)` only, and a reset restarts the epochs). Each try authenticates (the `wk` and `kc` bind the key),
+   * so a wrong generation fails and the next is tried; new seals use only the current generation.
+   */
+  const gens = () => Array.from({ length: org.state.chainGen }, (_, i) => org.state.chainGen - i);
+  const keyError = (e: unknown) => {
+    const code = (e as { code?: unknown }).code;
+    return code === "E2eeKeyMissing" || code === "E2eeDecryptFailed";
+  };
+  async function anyGen<R>(fn: (gen: number) => Promise<R>): Promise<R> {
+    let last: unknown;
+    for (const gen of gens()) {
+      try {
+        return await fn(gen);
+      } catch (e) {
+        if (!keyError(e)) throw e;
+        last = e;
+      }
+    }
+    throw last;
+  }
   const currentKey = (scope: string): { epoch: number; key: E2eeSealKey; kem: string } => {
     const k = o.keyring.sealKey(org, scope);
     if (!k) throw migrationFailed("key");
@@ -940,7 +990,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const s = org.state.scopes.get(scope);
     return s ? { epoch: s.epoch, kem: s.publicKey.kem, publicKey: s.publicKey.publicKey } : null;
   };
-  const scopeKeyAt = (scope: string, epoch: number) => o.keyring.scopeKey({ orgId, chainGen: org.state.chainGen, scope, epoch });
+  const scopeKeyAt = (scope: string, epoch: number, gen = org.state.chainGen) => o.keyring.scopeKey({ orgId, chainGen: gen, scope, epoch });
 
   /**
    * Whether a `scope-aes-gcm` document's content came from the server: included in a `legacy_import`. Fail closed: a
@@ -951,9 +1001,15 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const imports = org.state.legacyImports.filter((i) => i.table === o.table && i.scope === scope);
     if (!imports.length) return false;
     const digest = legacyImportDigest(env);
-    const proofs = (await o.transport.query(fn("legacyProofs"), { docId, digest, seqs: imports.map((i) => i.seq) })) as unknown[] | null;
-    if (!Array.isArray(proofs) || proofs.length !== imports.length) return true;
-    return !imports.every((imp, i) => checkLegacyImport(imp.root, { docId, digest }, proofs[i]) === "absent");
+    // In pages of `LEGACY_PROOFS_PAGE` (what the component serves at once), in order: "member" only when every root
+    // has a valid absence proof.
+    for (let at = 0; at < imports.length; at += LEGACY_PROOFS_PAGE) {
+      const page = imports.slice(at, at + LEGACY_PROOFS_PAGE);
+      const proofs = (await o.transport.query(fn("legacyProofs"), { docId, digest, seqs: page.map((i) => i.seq) })) as unknown[] | null;
+      if (!Array.isArray(proofs) || proofs.length !== page.length) return true;
+      if (!page.every((imp, i) => checkLegacyImport(imp.root, { docId, digest }, proofs[i]) === "absent")) return true;
+    }
+    return false;
   };
 
   /** The blind indexes of a payload sealed under `(scope, epoch)`; undefined (every `_bi_*` cleared) without them. */
@@ -978,7 +1034,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // Bound to the shard the transport reaches and the verified org (S6), never to what the batch says.
     const docCtx = { shard: o.shard, table: o.table, docId: d.id };
     const scope = scopeOfDoc(t, d.doc, orgId, o.userScope);
-    const open = (doc: E2eeDocContext, envelope: unknown) => openEnvelope({ doc, envelope, key: resolver(), expect: { scope, wkm: [...t.wkms] }, ...(o.provider ? { provider: o.provider } : {}) });
+    const open = (doc: E2eeDocContext, envelope: unknown) => anyGen((gen) => openEnvelope({ doc, envelope, key: resolver(gen), expect: { scope, wkm: [...t.wkms] }, ...(o.provider ? { provider: o.provider } : {}) }));
     /** A file chunk under `hpke-*` (anyone with the public key seals one): the document's content is the server's. */
     let serverChunk = false;
     const openChunk = async (doc: E2eeDocContext, envelope: E2eeEnvelope) => {
@@ -1011,7 +1067,11 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const pk = publicKeyOf(scope);
     const currentEpoch = isPublicWkm(curWkm) ? pk?.epoch : cur.epoch;
     if (o.direction === "reseal-scope" && !isPublicWkm(curWkm)) return null;
-    if (o.direction === "rekey" && !(o.all && pass === 1) && env.epoch === currentEpoch) return null;
+    // A forced pass re-seals everything (pass 1) and what it could not write yet (`pending`). Otherwise a document is
+    // left alone only when it is bound to the CURRENT key (its `wk` unwraps with the current generation's key), not
+    // when its epoch number merely matches (a reset restarts the epochs).
+    const forced = !!o.all && (pass === 1 || (st.pending ?? []).includes(d.id));
+    if (o.direction === "rekey" && !forced && env.epoch === currentEpoch && (await boundToCurrent(docCtx, env))) return null;
     if (o.direction === "upgrade-pq" && !(curWkm === "hpke-x25519" || (curWkm === "scope-aes-gcm" && epochKem(env.scope, env.epoch) === "x25519"))) return null;
     if (o.direction === "reshape-fields" && env.fv === fv) return null;
     // Opened as the schema says (scope from the document, the table's accepted modes), never as the envelope says.
@@ -1019,8 +1079,10 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // The new envelope: a NEW DEK every time (sealEnvelope / sealToPublicKey), under the scope's current epoch.
     let fields = opened.fields;
     const custom = o.direction === "reshape-fields" && !!o.reshape;
+    // The slot each file was sealed at, taken from the OLD payload before any reshape (which gets its own copy).
+    const slots = await fileSlots(t, opened.fields);
     if (o.direction === "reshape-fields") {
-      fields = o.reshape ? o.reshape({ ...fields }, d.doc) : Object.fromEntries(Object.entries(fields).filter(([k]) => t.fields.includes(k)));
+      fields = o.reshape ? o.reshape(structuredClone(fields), structuredClone(d.doc)) : Object.fromEntries(Object.entries(fields).filter(([k]) => t.fields.includes(k)));
     }
     let seal: (doc: E2eeDocContext, f: Record<string, unknown>, files?: string[]) => Promise<E2eeEnvelope>;
     let target: E2eeWkm = "scope-aes-gcm";
@@ -1040,7 +1102,6 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     }
     // Each file is opened at the slot it was sealed at (the OLD payload's layout) and sealed at its new one; a file
     // id the old payload does not hold (a custom reshape made it up) is refused.
-    const slots = await fileSlots(t, opened.fields);
     const r = await rewriteFiles(t, fields, async (id, slot) => {
       const was = slots.get(id);
       if (!was) throw migrationFailed("files");
@@ -1068,10 +1129,32 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   };
 
   /** The DEK a `wk` wraps, with the key the runner holds for its `(scope, epoch, wkm)`. Zeroize it when done. */
+  /** The DEK a `wk` wraps with generation `gen`'s key of its `(scope, epoch, wkm)`; undefined without that key. */
+  const dekAt = async (gen: number, docCtx: E2eeDocContext, envelope: E2eeEnvelope): Promise<Bytes | undefined> => {
+    const key = await resolver(gen)({ scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm });
+    return key ? unwrapDek(envelopeContext(docCtx, envelope), envelope, key, o.provider ? { provider: o.provider } : {}) : undefined;
+  };
+  /** The DEK of an envelope (old: the first generation whose key opens it; new: the current one). Zeroize it. */
   const dekOf = async (docCtx: E2eeDocContext, envelope: E2eeEnvelope): Promise<Bytes> => {
-    const key = await resolver()({ scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm });
-    if (!key) throw migrationFailed("key");
-    return unwrapDek(envelopeContext(docCtx, envelope), envelope, key, o.provider ? { provider: o.provider } : {});
+    for (const gen of gens()) {
+      try {
+        const dek = await dekAt(gen, docCtx, envelope);
+        if (dek) return dek;
+      } catch (e) {
+        if (!keyError(e)) throw e;
+      }
+    }
+    throw migrationFailed("key");
+  };
+  /** Whether the envelope's `wk` unwraps with the current generation's key of its `(scope, epoch)`. */
+  const boundToCurrent = async (docCtx: E2eeDocContext, envelope: E2eeEnvelope): Promise<boolean> => {
+    try {
+      const dek = await dekAt(org.state.chainGen, docCtx, envelope);
+      zeroize(dek);
+      return !!dek;
+    } catch {
+      return false;
+    }
   };
 
   /**
@@ -1090,22 +1173,36 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const signed = [m && { id: m.masterKeyId, key: m.masterKey }, a && { id: a.keyId, key: a.masterKey }].filter((x): x is { id: Bytes; key: { suite: GrantBody["grantor"]["suite"]; publicKey: Uint8Array } } => !!x);
     const byChain = signed.find((x) => x.id.length === g.grantor.keyId.length && constantTimeEqual(x.id, g.grantor.keyId));
     if (byChain && !grantSignedBy(row, byChain.key)) return false;
+    if (!byChain) {
+      // Signed by a device: only the grantor's verified user chain says whether that device may sign (and was not
+      // revoked); without it the grant is dropped, never renewed on its proof alone.
+      const chain = o.grants?.grantorChain ? await o.grants.grantorChain(who) : null;
+      if (!chain) return false;
+      try {
+        verifyGrant(row, { item: docCtx, grantor: chain, now: now(), verifiedOrg: org });
+      } catch {
+        return false;
+      }
+    }
     if (g.org !== orgId || g.item.shard !== docCtx.shard || g.item.table !== docCtx.table || g.item.docId !== docCtx.docId) return false;
     if (g.kc.length !== oldEnv.kc.length || !constantTimeEqual(g.kc, oldEnv.kc)) return false;
     const proof = grantProof(row, oldDek);
     if (proof !== null) return proof;
     if (!byChain || g.target.kind !== "scope") return false;
-    const k = scopeKeyAt(g.target.scope, g.target.epoch);
-    if (!k) return false;
-    let dek: Bytes | undefined;
-    try {
-      dek = await unwrapScopeGrant(row, k, o.provider);
-      return constantTimeEqual(dek, oldDek);
-    } catch {
-      return false;
-    } finally {
-      zeroize(k, dek);
+    for (const gen of gens()) {
+      const k = scopeKeyAt(g.target.scope, g.target.epoch, gen);
+      if (!k) continue;
+      let dek: Bytes | undefined;
+      try {
+        dek = await unwrapScopeGrant(row, k, o.provider);
+        return constantTimeEqual(dek, oldDek);
+      } catch {
+        // Another generation's key: try the next.
+      } finally {
+        zeroize(k, dek);
+      }
     }
+    return false;
   };
 
   /**
@@ -1226,7 +1323,8 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   const statusNow = async () => ((await o.transport.query(fn("status"), { table: o.table, direction: o.direction })) as E2eeMigrationStatus | null) ?? st;
   while (st.state === "running" && st.run === run) {
     if (o.signal?.aborted) {
-      await o.transport.mutation(fn("pause"), { table: o.table, direction: o.direction });
+      // Only this invocation's run: a runner that took the job over meanwhile keeps running.
+      await o.transport.mutation(fn("pause"), { table: o.table, direction: o.direction, run });
       return statusNow();
     }
     const pass = st.pass ?? 1;
@@ -1240,7 +1338,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const todo = done.filter((w): w is NonNullable<Work> => w !== null);
     const legacy = todo.flatMap((w) => (w.legacy ? [w.legacy] : []));
     if (legacy.length) await publishLegacy(legacy);
-    const r = (await o.transport.mutation(fn("apply"), { name: st.name, run, direction: o.direction, items: todo.map((w) => w.item), cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length })) as {
+    const r = (await o.transport.mutation(fn("apply"), { name: st.name, run, direction: o.direction, items: todo.map((w) => w.item), cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length, ...(o.all && o.direction === "rekey" ? { forced: true } : {}) })) as {
       ok: boolean;
       state: string;
       results: MigrationItemResult[];

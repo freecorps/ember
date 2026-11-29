@@ -23,7 +23,10 @@
  * the item's NEW DEK for every grant it keeps, so a planted grant would be laundered into a real one. Every grant made
  * here carries `proof = HMAC-SHA256(HKDF(DEK, "ember-e2ee:v1:grant-proof"), body without proof)`, which only a holder
  * of the DEK computes and which binds every other field (`grantProof`); the rekey runner checks it against the item's
- * OLD DEK and keeps only the grants that pass. A body without `proof` (made before PR 7) still parses and opens.
+ * OLD DEK and keeps only the grants that pass. A body without `proof` (made before PR 7) still parses and opens. The
+ * reverse does not hold: a client (or server component) of a release before PR 7 refuses a body with `proof`
+ * (`E2eeGrantInvalid { format }`), so upgrade every client and the app's `e2eeComponent` before sharing with this one
+ * (the package is pre-1.0: one coordinated release, no mixed fleet).
  *
  * What a grant authenticates: HOW the caller obtained the DEK (who granted it, to whom, for which item and envelope
  * version), never who wrote the payload: anyone holding the DEK can write one that opens (`source: "dek"`). A grantee
