@@ -136,7 +136,15 @@ export function persistentEncryptedIndex(o: {
   let known: string | null = null;
   const lock = o.lock === undefined ? platformLock() : o.lock;
   const exclusive = lock !== null;
-  const locked_ = <T>(f: () => Promise<T>): Promise<T> => (lock ? lock(name, f) : f());
+  // Without a shared lock, this instance's own calls still run one at a time (a save never interleaves with its own
+  // other save, load or destroy: they share `owned`, `loaded` and `state`).
+  let queue: Promise<unknown> = Promise.resolve();
+  const locked_ = <T>(f: () => Promise<T>): Promise<T> => {
+    if (lock) return lock(name, f);
+    const r = queue.then(f);
+    queue = r.catch(() => undefined);
+    return r;
+  };
   /** Without a lock: the blobs this store wrote (it alone may reuse them) and those of manifests it loaded. */
   const owned = new Set<string>();
   const loaded = new Set<string>();
@@ -235,7 +243,8 @@ export function persistentEncryptedIndex(o: {
             const b = await seal(pageKey, page, pageAad(i, ver, id));
             live();
             // A new blob: never one the committed manifest names (an interrupted save leaves it whole).
-            owned.add(blob(i, ver, id));
+            // (With a lock the cleanup lists the directory: nothing to track.)
+            if (!exclusive) owned.add(blob(i, ver, id));
             await o.blobs.put(blob(i, ver, id), b);
             entry.h = hex(sha256(b));
             written++;

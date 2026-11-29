@@ -333,6 +333,15 @@ export class SearchIndexer {
     const epoch = this.epoch;
     const run = (async (): Promise<SearchStatus> => {
       this.set({ state: "indexing", partial: true });
+      // The index's generation for the WHOLE run: a purge of the shared index between two pages (another indexer of
+      // the same database) took the pages before it, even though the next page applies under the new generation.
+      const fg = this.fts.generation;
+      const gone = (): boolean => {
+        if (epoch !== this.epoch) return true;
+        if (fg === this.fts.generation) return false;
+        this.lost();
+        return true;
+      };
       let cursor = o.cursor ?? null;
       for (;;) {
         if (epoch !== this.epoch || o.signal?.aborted || this.e2ee.locked) return this.st;
@@ -342,7 +351,7 @@ export class SearchIndexer {
         const r = await this.ingest(page);
         // A page the index did not take (a lock, or the index purged under it: `lost`): never `ready` over it. The
         // status stays partial; a new backfill starts from the beginning (what was purged is indexed again).
-        if (r.dropped) {
+        if (r.dropped || gone()) {
           if (epoch === this.epoch) this.set({ state: "idle", partial: true });
           return this.st;
         }
@@ -351,9 +360,9 @@ export class SearchIndexer {
         // The main thread breathes between pages.
         await new Promise((r) => setTimeout(r, o.yieldMs ?? 0));
       }
-      if (epoch !== this.epoch) return this.st;
+      if (gone()) return this.st;
       await this.refresh(epoch);
-      if (epoch === this.epoch) this.set({ state: "ready", partial: false });
+      if (!gone()) this.set({ state: "ready", partial: false });
       return this.st;
     })();
     this.running = { run, epoch };

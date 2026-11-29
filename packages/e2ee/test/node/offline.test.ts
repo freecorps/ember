@@ -714,6 +714,40 @@ describe("fix round 2 (security re-check N-a, N-b, N-f; CodeRabbit)", () => {
     expect([...x.backend.pending.keys()]).toEqual(["m1"]);
   });
 
+  it("CodeRabbit (offline.ts:143): the owner is read for each record (another user unlocked during the first one's store)", async () => {
+    const x = await staleOnDisk();
+    const second = { ...x.record, mid: "m2" };
+    await x.inner.persistPending.put(second);
+    x.unlockAs("ana");
+    const pp = x.inner.persistPending;
+    let switched = false;
+    const storage = e2eeOfflineStorage(
+      {
+        ...x.inner,
+        persistPending: {
+          ...pp,
+          load: () => pp.load(),
+          remove: (m: string) => pp.remove(m),
+          put: async (r: PendingMutationRecord) => {
+            await pp.put(r);
+            // Ana's first record resealed and stored: the device locks, Bob unlocks.
+            if (!switched) {
+              switched = true;
+              x.e2ee.lock();
+              x.unlockAs("bob");
+            }
+          },
+        },
+      } as never,
+      { e2ee: x.e2ee },
+    );
+    const out = await storage.persistPending.load();
+    expect(out.map((r) => r.mid)).toEqual(["m1", "m2"]);
+    // The second (Ana's) left exactly as it was: not resealed under Bob's session.
+    expect(out[1]!.args).toBe(second.args);
+    expect((out[0]!.args._e2ee as { epoch: number }).epoch).toBe(2);
+  });
+
   it("CodeRabbit (offline.ts:214, :329): a cleanup that throws synchronously neither stops the load nor hides a refusal", async () => {
     const x = await staleOnDisk();
     const pp = x.inner.persistPending;

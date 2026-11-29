@@ -142,6 +142,16 @@ export function inlineFts(sql: FtsSql, o: MemoryFtsOptions & { persistence?: (ke
                 s.forget();
                 throw e;
               }
+              // A reopen a purge started (not `gate`: it holds this job): the connection it brings, then the checks.
+              if (core.detached && o.reopen && gen === core.generation) {
+                try {
+                  await reattach();
+                } catch (e) {
+                  image?.fill(0);
+                  s.forget();
+                  throw e;
+                }
+              }
               // A purge while loading: nothing restored, the key dropped.
               if (gen !== core.generation || core.detached) {
                 image?.fill(0);
@@ -267,16 +277,37 @@ export function serveMemoryFts(endpoint: FtsEndpoint, open: () => FtsSql | Promi
 /** The page side over a Worker served by `serveMemoryFts` (or a MessagePort). */
 export function memoryFtsWorker(endpoint: FtsEndpoint & { terminate?(): void }): FtsPort {
   let next = 1;
+  /**
+   * The page's generation (what `purge()` returns and batches carry) and the Worker's one it stands for: known (a
+   * number), or pending until the reply of the page's last purge says it. A purge the Worker ran on its own (a refused
+   * image, a failed COMMIT) is a page generation of its own too, seen in a reply while no page purge is in flight.
+   */
   let gen = 0;
+  let wg: number | Promise<number> = 0;
+  /** The Worker's generation as its last reply said it. */
+  let last = 0;
+  let purges = 0;
+  let settle: ((g: number) => void) | null = null;
+  const purgeIds = new Set<number>();
   const waiting = new Map<number, { resolve(v: unknown): void; reject(e: unknown): void }>();
   endpoint.addEventListener("message", (e) => {
     const r = e.data as Reply;
     const w = typeof r === "object" && r !== null ? waiting.get(r.id) : undefined;
     if (!w) return;
     waiting.delete(r.id);
-    // The Worker purged on its own (a refused image, a failed COMMIT): its generation is the one batches must carry.
-    // Never back (an older reply does not undo a purge posted since: that one's reply brings a newer one).
-    if (typeof r.g === "number" && r.g > gen) gen = r.g;
+    if (typeof r.g === "number") last = r.g;
+    if (purgeIds.delete(r.id)) {
+      // The reply of a page purge: the Worker's generation after it (its own purges before it included).
+      if (--purges === 0 && settle) {
+        settle(last);
+        settle = null;
+        wg = last;
+      }
+    } else if (typeof r.g === "number" && purges === 0 && typeof wg === "number" && r.g !== wg) {
+      // The Worker purged on its own: what was applied is gone (a new page generation), batches go under its one.
+      gen++;
+      wg = r.g;
+    }
     if (r.ok) w.resolve(r.value);
     else w.reject(rebuild(r.code, r.data));
   });
@@ -292,9 +323,20 @@ export function memoryFtsWorker(endpoint: FtsEndpoint & { terminate?(): void }):
       return gen;
     },
     define: (spec) => void call({ op: "define", spec }).catch(() => {}),
-    apply: (name, g, ops) => call<FtsApplied>({ op: "apply", name, gen: g, ops }),
+    apply: (name, g, ops) => {
+      const dropped = (): FtsApplied => ({ applied: 0, skipped: ops.length, dropped: true });
+      // Built under an older page generation (a lock since): dropped, as the index would.
+      if (g !== gen) return Promise.resolve(dropped());
+      // Posted now with the Worker's generation, or, a page purge in flight, once its reply says it (then checked again).
+      if (typeof wg === "number") return call<FtsApplied>({ op: "apply", name, gen: wg, ops });
+      return wg.then((w) => (g !== gen ? dropped() : call<FtsApplied>({ op: "apply", name, gen: w, ops })));
+    },
     purge() {
       gen++;
+      purges++;
+      if (!settle) wg = new Promise<number>((r) => (settle = r));
+      const id = next;
+      purgeIds.add(id);
       void call({ op: "purge" }).catch(() => {});
       return gen;
     },

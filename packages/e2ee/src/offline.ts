@@ -140,11 +140,11 @@ async function revalidate(e2ee: E2eeClient, inner: PendingStorage, records: Pend
   await waitForUnlock(e2ee, o.waitForUnlockMs ?? 0);
   if (e2ee.locked) return records;
   const out: PendingMutationRecord[] = [];
-  const userId = e2ee.getState().userId;
   for (const r of records) {
     // Another user's record (a shared device): left as it is, on disk and in the list (the client sends it only as
-    // its owner, and its owner's keys are not these): never resealed, never dropped here.
-    const theirs = !!r.identity && r.identity.subject !== userId;
+    // its owner, and its owner's keys are not these): never resealed, never dropped here. Read for EACH record: the
+    // session may change during the awaits of the one before (a lock and another user's unlock).
+    const theirs = !!r.identity && r.identity.subject !== e2ee.getState().userId;
     const st = sealed(r) && !theirs ? e2ee.sealedEpoch(r.fn, r.args) : undefined;
     if (!st || st.current === undefined || st.epoch >= st.current) {
       out.push(r);

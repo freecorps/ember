@@ -203,7 +203,8 @@ describe("opfs-encrypted-vfs.ts: cleanup, writers without a lock", () => {
     const key = new Uint8Array(32).fill(2);
     let failList = true;
     const store = { ...blobs, list: async () => (failList ? Promise.reject(new Error("io")) : blobs.list()) };
-    const a = persistentEncryptedIndex({ blobs: store, key, name: "ix", pageSize: 4096 });
+    // An exclusive lock of its own: the listing cleanup whatever the runtime (`navigator.locks` is Node >= 24.5).
+    const a = persistentEncryptedIndex({ blobs: store, key, name: "ix", pageSize: 4096, lock: (_n, f) => f() });
     await a.save(image(1));
     expect(await a.save(image(2))).toEqual({ pages: 3, written: 3, cleanup: "failed" });
     // Published: a fresh process loads the new image.
@@ -258,5 +259,115 @@ describe("opfs-encrypted-vfs.ts: cleanup, writers without a lock", () => {
     const again = (await persistentEncryptedIndex({ blobs, key, name: "ix", pageSize: 4096, lock: null }).load())!;
     expect(again[8192]).toBe(5);
     expect(again[4096]).toBe(7);
+  });
+});
+
+describe("fix round 2, CodeRabbit's second pass", () => {
+  const image = (fill: number, pages = 3) => new Uint8Array(4096 * pages).fill(fill);
+
+  it("indexer.ts:345: a purge of the shared index between two backfill pages: not `ready` (page one is gone)", async () => {
+    const s = setup();
+    const fts = inlineFts((await wasmMemory()).sql);
+    const ix = searchIndexer({ e2ee: s.e2ee, fts, table: "docs", searchField: "body" });
+    const other = searchIndexer({ e2ee: s.e2ee, fts, table: "docs", searchField: "title", name: "docs_title" });
+    const pages = [await s.row(1, { title: "t", body: "one" }, { sealed: false }), await s.row(2, { title: "t", body: "two" }, { sealed: false })];
+    let release!: () => void;
+    const waiting = new Promise<void>((r) => (release = r));
+    const st = ix.backfill(async (cursor) => {
+      if (cursor !== null) await waiting;
+      return { docs: [pages[cursor === null ? 0 : 1]], version: 1, shard: SHARD, fn: FN, cursor: cursor === null ? "1" : null };
+    });
+    await until(async () => (await ix.search("one")).length === 1);
+    // Another indexer of the same database purges it (drops every table) while page two is fetched.
+    other.purge();
+    release();
+    const r = await st;
+    expect(r.state).not.toBe("ready");
+    expect(r.partial).toBe(true);
+  });
+
+  it("memory-fts-worker.ts:134: a restore right after a purge waits for the reopen it started (not cancelled)", async () => {
+    const blobs = memoryBlobStore();
+    const key = new Uint8Array(32).fill(3);
+    const persistence = (k: Uint8Array) => persistentEncryptedIndex({ blobs, key: k, name: "re" });
+    const a = inlineFts((await wasmMemory()).sql, { persistence });
+    a.define({ name: "mail" });
+    await a.openPersistence!(key);
+    await a.apply("mail", a.generation, [put("m", "checkpointed")]);
+    await a.checkpoint!();
+    const wiped = async (): Promise<FtsSql> => ({ ...(await wasmMemory()).sql, wipe: () => {} });
+    const b = inlineFts(await wiped(), {
+      persistence,
+      // A slow reopen: it attaches after the restore's load resolved.
+      reopen: async () => {
+        await tick(30);
+        return wiped();
+      },
+    });
+    b.define({ name: "mail" });
+    b.purge();
+    expect(await b.openPersistence!(key)).toEqual({ restored: true });
+    expect((await b.search("mail", '"checkpointed"')).map((h) => h.id)).toEqual(["m"]);
+  });
+
+  it("memory-fts-worker.ts:279: a page purge posted before the reply of a Worker-side purge: the batch after it applies", async () => {
+    const blobs = memoryBlobStore();
+    const key = new Uint8Array(32).fill(1);
+    const persistence = (k: Uint8Array) => persistentEncryptedIndex({ blobs, key: k, name: "ov" });
+    const a = inlineFts((await wasmMemory()).sql, { persistence });
+    a.define({ name: "mail" });
+    a.define({ name: "archive" });
+    await a.openPersistence!(key);
+    await a.apply("archive", a.generation, [put("x", "old")]);
+    await a.checkpoint!();
+    const ch = new MessageChannel();
+    serveMemoryFts(ch.port1 as unknown as FtsEndpoint, async () => (await wasmMemory()).sql, { persistence });
+    const fts = memoryFtsWorker(ch.port2 as unknown as FtsEndpoint);
+    fts.define({ name: "mail" });
+    // Refused by the Worker (its own purge), and, before that reply, a page purge and a batch under its generation.
+    const restore = fts.openPersistence!(key);
+    restore.catch(() => {});
+    const g = fts.purge();
+    expect(await fts.apply("mail", g, [put("m", "after both")])).toMatchObject({ applied: 1, dropped: false });
+    await expect(restore).rejects.toMatchObject({ code: "E2eeInvalidInput" });
+    expect((await fts.search("mail", '"after"')).map((h) => h.id)).toEqual(["m"]);
+    // A batch built before the purge is still dropped.
+    expect(await fts.apply("mail", g - 1, [put("z", "stale")])).toMatchObject({ dropped: true });
+    ch.port1.close();
+    ch.port2.close();
+  });
+
+  it("opfs-encrypted-vfs.ts:139: without a lock, two saves of one store run one after the other (a page never removed under the other)", async () => {
+    const blobs = memoryBlobStore();
+    const key = new Uint8Array(32).fill(5);
+    let resume: (() => void) | null = null;
+    let armed = false;
+    let paused!: () => void;
+    const atManifest = new Promise<void>((r) => (paused = r));
+    const slow = {
+      ...blobs,
+      put: async (n: string, b: Uint8Array) => {
+        if (n === "ix.m" && armed && !resume) {
+          const go = new Promise<void>((r) => (resume = r));
+          paused();
+          await go;
+        }
+        return blobs.put(n, b);
+      },
+    };
+    const st = persistentEncryptedIndex({ blobs: slow, key, name: "ix", pageSize: 4096, lock: null });
+    await st.save(image(1));
+    armed = true;
+    const a = image(1);
+    a[0] = 2;
+    const sa = st.save(a);
+    const b = image(1);
+    b[4096] = 3;
+    const sb = st.save(b);
+    await atManifest;
+    resume!();
+    await Promise.all([sa, sb]);
+    const back = (await persistentEncryptedIndex({ blobs, key, name: "ix", pageSize: 4096, lock: null }).load())!;
+    expect(back[4096]).toBe(3);
   });
 });
