@@ -787,8 +787,9 @@ function keyboxPage(db: LooseDb, orgId: string, chainGen: number, recipient: str
   return [...same, ...later];
 }
 
-const vKeyboxRow = v.object({ scope: v.string(), epoch: v.number(), recipient: v.string(), wrapped: v.bytes() });
-const vKeyboxCursor = v.object({ recipient: v.string(), scope: v.string(), epoch: v.number() });
+const vKeyboxRow = v.object({ chainGen: v.number(), scope: v.string(), epoch: v.number(), recipient: v.string(), wrapped: v.bytes() });
+/** A page cursor names the generation it was issued in: a cursor of another generation is refused, never resumed. */
+const vKeyboxCursor = v.object({ chainGen: v.number(), recipient: v.string(), scope: v.string(), epoch: v.number() });
 
 // ------------------------------------------------------------------------------------------- functions
 
@@ -956,10 +957,14 @@ export const functions = {
     /**
      * Publishes keyboxes (admins of the CHAIN, not only of Better Auth: an admin the chain does not know cannot write
      * or replace a keybox). Each `(scope, epoch)` must have been announced in the current generation (a `scopes`
-     * row); a keybox for the same `(recipient, scope, epoch)` is replaced. The wrapped bytes are opaque here.
+     * row); a keybox for the same `(recipient, scope, epoch)` is replaced. Each row names the generation it was
+     * sealed in (`chainGen`): one of another generation than the current one (a batch sealed before an org reset) is
+     * `E2eeConflict { what: "generation" }`, before any lookup, and replaces nothing (re-verify the chain, seal again).
+     * The server cannot authenticate the wrap (its AAD names the generation); this only compares the declared one.
+     * The wrapped bytes are opaque here.
      */
     publish: mutation({
-      args: { orgId: v.string(), actor: vActor, boxes: v.array(v.object({ scope: v.string(), epoch: v.number(), recipient: v.string(), wrapped: v.bytes() })) },
+      args: { orgId: v.string(), actor: vActor, boxes: v.array(v.object({ chainGen: v.number(), scope: v.string(), epoch: v.number(), recipient: v.string(), wrapped: v.bytes() })) },
       returns: v.number(),
       handler: (ctx, a) => {
         const c = ctx as unknown as AnyCtx;
@@ -969,6 +974,8 @@ export const functions = {
         const st = orgStateOf(db, a.orgId);
         if (!st || !st.admins.some((x) => x.userId === a.actor.userId)) throw forbidden("chain-admin");
         const chainGen = st.chainGen;
+        // Every row's generation first: a stale batch writes nothing, not a prefix.
+        if (a.boxes.some((b) => b.chainGen !== chainGen)) throw conflict("generation");
         for (const b of a.boxes) {
           if (b.wrapped.length === 0 || b.wrapped.length > E2EE_COMPONENT_LIMITS.wrapped) throw badRequest("wrapped");
           if (!/^(user:.+|org:\d+|scope:.+:\d+|recovery)$/.test(b.recipient)) throw badRequest("recipient");
@@ -990,7 +997,9 @@ export const functions = {
     }),
     /**
      * Keyboxes for `recipients` in the current generation, one page at a time (`after`: the `next` of the previous
-     * page; null at the end). `user:<id>`: only that user; `recovery`: only admins; `org:` / `scope:` boxes
+     * page; null at the end). Each box and the cursor carry that generation: a cursor issued in another generation
+     * (an org reset between two pages) is `E2eeConflict { what: "generation" }`, so a continuation never reads the new
+     * generation from the old position and reports a partial result as complete; start again without `after`. `user:<id>`: only that user; `recovery`: only admins; `org:` / `scope:` boxes
      * (wrapped under another Scope Key): any member. A member Better Auth removed is no longer served (pending
      * revocation), before any admin signs `remove_member`.
      */
@@ -1009,11 +1018,15 @@ export const functions = {
         }
         const db = dbOf(c);
         const gen = currentGen(db, a.orgId);
-        if (gen === null) return { boxes: [], next: null };
+        if (gen === null) {
+          if (a.after) throw conflict("generation");
+          return { boxes: [], next: null };
+        }
+        if (a.after && a.after.chainGen !== gen) throw conflict("generation");
         const start = a.after ? a.recipients.indexOf(a.after.recipient) : 0;
         if (start < 0) throw badRequest("after");
         const limit = E2EE_COMPONENT_LIMITS.keyboxesPerPage;
-        const out: { scope: string; epoch: number; recipient: string; wrapped: Bytes }[] = [];
+        const out: { chainGen: number; scope: string; epoch: number; recipient: string; wrapped: Bytes }[] = [];
         for (let i = start; i < a.recipients.length; i++) {
           const recipient = a.recipients[i]!;
           // One extra row tells whether the page ends here.
@@ -1023,9 +1036,9 @@ export const functions = {
               // `r` is the overflow row, read only to know the page is full. The cursor is the last row SENT, and
               // the next page reads strictly after it (`gt`), so it starts exactly at `r` (nothing skipped or repeated).
               const last = out[out.length - 1]!;
-              return { boxes: out, next: { recipient: last.recipient, scope: last.scope, epoch: last.epoch } };
+              return { boxes: out, next: { chainGen: gen, recipient: last.recipient, scope: last.scope, epoch: last.epoch } };
             }
-            out.push({ scope: r.scope as string, epoch: r.epoch as number, recipient, wrapped: r.wrapped as Bytes });
+            out.push({ chainGen: gen, scope: r.scope as string, epoch: r.epoch as number, recipient, wrapped: r.wrapped as Bytes });
           }
         }
         return { boxes: out, next: null };
@@ -1300,8 +1313,9 @@ type HelperWriteCtx = HelperCtx & { runMutation(fn: unknown, args?: unknown): un
 type AppDb = { get(id: string): Record<string, unknown> | null; normalizeId(table: string, id: string): string | null };
 
 /** A link, keybox or grant as a client sends it (bytes). */
-export type E2eeKeyboxInput = { scope: string; epoch: number; recipient: string; wrapped: Uint8Array };
-export type E2eeKeyboxCursor = { recipient: string; scope: string; epoch: number };
+export type E2eeKeyboxInput = { chainGen: number; scope: string; epoch: number; recipient: string; wrapped: Uint8Array };
+/** A `myKeyboxes` cursor: the generation it was issued in and the last box sent. */
+export type E2eeKeyboxCursor = { chainGen: number; recipient: string; scope: string; epoch: number };
 export type E2eeGrantRow = { gid: string; target: string; grantor: string; body: Bytes; sig: Bytes; grantsVersion: number; createdAt: number; expiresAt?: number; maxAccesses?: number; accesses: number };
 export type E2eeHead = { chainGen: number; seq: number; hash: Bytes };
 /** One page of a chain (`next`: the seq to ask for next, null at the head). */
@@ -1392,17 +1406,20 @@ export class E2ee {
 
   /**
    * Publishes keyboxes (admins of Better Auth AND of the chain): `sealForMembers` / `reissueAccess` rows, or
-   * `{ scope, epoch, recipient, wrapped }`. At most 500 per call: split larger sets (see `sealForMembers`).
+   * `{ chainGen, scope, epoch, recipient, wrapped }`. Every row names the generation it was sealed in; one of another
+   * generation than the chain's current one is `E2eeConflict { what: "generation" }` and nothing is written. At most
+   * 500 per call: split larger sets (see `sealForMembers`).
    */
-  publishKeyboxes(ctx: HelperWriteCtx, boxes: readonly (E2eeKeyboxInput | { scope: string; epoch: number; recipientKey: string; wrapped: Uint8Array })[]): number {
+  publishKeyboxes(ctx: HelperWriteCtx, boxes: readonly (E2eeKeyboxInput | { chainGen: number; scope: string; epoch: number; recipientKey: string; wrapped: Uint8Array })[]): number {
     const { orgId, actor } = this.actor(ctx);
-    const rows = boxes.map((b) => ({ scope: b.scope, epoch: b.epoch, recipient: "recipientKey" in b ? b.recipientKey : b.recipient, wrapped: b.wrapped }));
+    const rows = boxes.map((b) => ({ chainGen: b.chainGen, scope: b.scope, epoch: b.epoch, recipient: "recipientKey" in b ? b.recipientKey : b.recipient, wrapped: b.wrapped }));
     return ctx.runMutation(this.component.keyboxes.publish, { orgId, actor, boxes: rows }) as number;
   }
 
   /**
    * One page of the caller's keyboxes (`user:<me>` by default; add `org:<epoch>` / `scope:<scope>:<epoch>`
-   * recipients). Pass the returned `next` as `after` until it is null.
+   * recipients). Pass the returned `next` as `after` until it is null. Each box and the cursor name the chain
+   * generation; a cursor from before an org reset is `E2eeConflict { what: "generation" }`: start again without it.
    */
   myKeyboxes(ctx: HelperCtx, o: { recipients?: string[]; scope?: string; after?: E2eeKeyboxCursor } = {}): { boxes: E2eeKeyboxInput[]; next: E2eeKeyboxCursor | null } {
     const { orgId, actor } = this.actor(ctx);

@@ -216,8 +216,12 @@ export async function openKeybox(c: KeyboxContext, wrapped: Uint8Array, key: Key
 
 // ------------------------------------------------------------------------------------------ distribution
 
-/** A keybox ready to publish (`e2eeComponent` `keyboxes.publish`). */
-export type KeyboxRow = { scope: string; epoch: number; recipient: KeyboxRecipient; recipientKey: string; wrapped: Bytes };
+/**
+ * A keybox ready to publish (`e2eeComponent` `keyboxes.publish`). `chainGen` is the generation it was sealed in (its
+ * AAD names it): the server refuses a row of another generation than the chain's current one, so a batch sealed
+ * before an org reset never replaces a box of the new generation.
+ */
+export type KeyboxRow = { chainGen: number; scope: string; epoch: number; recipient: KeyboxRecipient; recipientKey: string; wrapped: Bytes };
 
 /** The verified org a distribution reads: its state and the policy the client enforces. */
 export type VerifiedOrgView = Pick<VerifiedOrgChain, "state" | "effectivePolicy">;
@@ -285,7 +289,7 @@ export async function sealForMembers(verified: VerifiedOrgView, o: { scope: stri
     for (const m of members) {
       const recipient: KeyboxRecipient = { kind: "user", userId: m.userId, keyVersion: m.keyVersion, kem: m.userKey.kem };
       const wrapped = await sealKeybox({ ...refIn(s, scope, epoch), kem: expect.kem, recipient }, secret, { publicKey: m.userKey }, opts);
-      out.push({ scope, epoch, recipient, recipientKey: recipientKey(recipient), wrapped });
+      out.push({ chainGen: s.chainGen, scope, epoch, recipient, recipientKey: recipientKey(recipient), wrapped });
     }
     const p = verified.effectivePolicy;
     if (p.adminRecovery && p.recoveryKey && sc.corporate) out.push(await sealRecoveryKeybox(verified, { scope, epoch, secret, ...(historic ? { historic } : {}), ...opts }));
@@ -315,7 +319,7 @@ export async function sealRecoveryKeybox(verified: VerifiedOrgView, o: { scope: 
     assertEpochSuite(verified, sc, epoch, expect, historic);
     const recipient: KeyboxRecipient = { kind: "recovery", kem: p.recoveryKey.kem };
     const wrapped = await sealKeybox({ ...refIn(s, scope, epoch), kem: expect.kem, recipient }, secret, { publicKey: p.recoveryKey }, provider ? { provider } : {});
-    return { scope, epoch, recipient, recipientKey: recipientKey(recipient), wrapped };
+    return { chainGen: s.chainGen, scope, epoch, recipient, recipientKey: recipientKey(recipient), wrapped };
   } finally {
     zeroize(secret);
   }
@@ -354,7 +358,7 @@ export async function reissueAccess(
       try {
         const recipient: KeyboxRecipient = { kind: "user", userId: m.userId, keyVersion: m.keyVersion, kem: m.userKey.kem };
         const wrapped = await sealKeybox({ ...ref, kem: expect.kem, recipient }, secret, { publicKey: m.userKey }, opts);
-        out.push({ scope: b.scope, epoch: b.epoch, recipient, recipientKey: recipientKey(recipient), wrapped });
+        out.push({ chainGen: s.chainGen, scope: b.scope, epoch: b.epoch, recipient, recipientKey: recipientKey(recipient), wrapped });
       } finally {
         zeroize(secret);
       }

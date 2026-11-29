@@ -182,7 +182,7 @@ describe("e2eeComponent: keyboxes, grants and links", () => {
     expect(await code(as(w, "bob").query(w.api.keys.mine, { recipients: ["user:ana"] }, ORG))).toBe('E2eeForbidden:{"reason":"recipient"}');
     expect(await code(as(w, "bob").query(w.api.keys.mine, { recipients: ["recovery"] }, ORG))).toBe('E2eeForbidden:{"reason":"role"}');
     // A keybox for an epoch the chain never announced: refused.
-    expect(await code(as(w, "ana").mutation(w.api.keys.publish, { boxes: [{ scope: "org:acme", epoch: 9, recipient: "user:bob", wrapped: new Uint8Array(80) }] }, ORG))).toBe('E2eeBadRequest:{"what":"epoch"}');
+    expect(await code(as(w, "ana").mutation(w.api.keys.publish, { boxes: [{ chainGen: 1, scope: "org:acme", epoch: 9, recipient: "user:bob", wrapped: new Uint8Array(80) }] }, ORG))).toBe('E2eeBadRequest:{"what":"epoch"}');
 
     // Cost: an encrypted insert writes exactly what the same plaintext insert writes (the DEK is in `_e2ee.wk`).
     const keys = deriveScopeKeys(secret, "x25519", { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 });

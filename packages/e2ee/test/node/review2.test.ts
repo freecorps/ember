@@ -359,7 +359,7 @@ describe("pages: no row lost or repeated at a boundary", () => {
     for (let epoch = 1; epoch <= max; epoch++) await w.appendOrg("ana", append(w.org.chain, "org", "acme", { type: "rotate_org_epoch", epoch, publicKey }, [signer(w.ana.master)]));
     const counts: Record<string, number> = { "org:1": limit, "org:2": limit + 1, "org:3": max };
     for (const [recipient, n] of Object.entries(counts)) {
-      const boxes = Array.from({ length: n }, (_, i) => ({ scope: "org:acme", epoch: i + 1, recipient, wrapped: Uint8Array.of(i % 256, (i >> 8) % 256) }));
+      const boxes = Array.from({ length: n }, (_, i) => ({ chainGen: 1, scope: "org:acme", epoch: i + 1, recipient, wrapped: Uint8Array.of(i % 256, (i >> 8) % 256) }));
       for (let i = 0; i < boxes.length; i += E2EE_COMPONENT_LIMITS.keyboxesPerPublish) await w.as("ana").mutation(w.api.keys.publish, { boxes: boxes.slice(i, i + E2EE_COMPONENT_LIMITS.keyboxesPerPublish) }, ORG);
     }
     const all = async (recipients: string[]) => {
