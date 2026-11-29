@@ -494,7 +494,14 @@ function planTable(
         const n = count(`${q(c)} IS NOT NULL`);
         if (n) refuse.push({ op: "refuse", table, field: c, e2ee: "remove", reason: `the table has no .e2ee() but ${n} document(s) hold the blind index ${c} of an earlier schema (clear it first)` });
       }
-    } else if (sealed) {
+    }
+    // "required" over documents of an earlier schema without an envelope (in clear): the generic required-field rule
+    // never sees them when no previous manifest names the table. `encrypt`, never relaxed; every document sealed: fine.
+    if (t.e2ee?.mode === "required" && !prev) {
+      const clear = have.columns.has("_e2ee") ? count(`"_e2ee" IS NULL`) : count("1");
+      if (clear) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "encrypt", reason: `.e2ee({ mode: "required" }) but ${clear} document(s) of an earlier schema have no _e2ee (in clear: add the table as "optional", then ember e2ee migrate --direction encrypt)` });
+    }
+    if (t.e2ee && sealed) {
       const modes = t.e2ee.wkms.map(lit).join(", ");
       const n = count(`"_e2ee" IS NOT NULL AND json_extract("_e2ee", '$.wkm') NOT IN (${modes})`);
       if (n) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "wkm", reason: `${n} encrypted document(s) of an earlier schema are sealed with a mode .e2ee({ wkms }) does not list (they could no longer be opened)` });

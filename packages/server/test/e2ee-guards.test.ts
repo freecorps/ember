@@ -197,6 +197,25 @@ describe("`.e2ee()` data a previous manifest does not name (two-step bypass of `
     }
   });
 
+  test("added again as \"required\": a document of the earlier schema without an envelope is refused (`encrypt`, never relaxed)", () => {
+    // The CodeRabbit case: optional table, optional encrypted field, a document with no encrypted field at all.
+    const opt = { mailboxId: v.string(), subject: v.optional(v.string()) };
+    const optional = defineSchema({ tables: { m: defineTable(opt as never).e2ee({ mode: "optional", scope, fields: ["subject"] } as never), other: defineTable({ a: v.string() }) } });
+    const required = defineSchema({ tables: { m: defineTable(opt as never).e2ee({ mode: "required", scope, fields: ["subject"] } as never), other: defineTable({ a: v.string() }) } });
+    const b = twoStep({ mailboxId: "mbx_1" }, optional);
+    for (const allow of [undefined, { migration: true, downgrade: true }]) {
+      const p = plan(b.driver, required, allow);
+      expect(p.ok).toBe(false);
+      expect(refusals(p.steps)).toContainEqual(expect.objectContaining({ table: "m", field: "_e2ee", e2ee: "encrypt", reason: expect.stringMatching(/1 document\(s\) of an earlier schema have no _e2ee/) }));
+    }
+    expect(() => createEngine({ schema: required, driver: b.driver, now: () => T0 }).migrate()).toThrow(/have no _e2ee/);
+    // Every document sealed: restored as "required" fine.
+    const sealedOnly = twoStep({ mailboxId: "mbx_1", _e2ee: env() }, optional);
+    expect(plan(sealedOnly.driver, required).ok).toBe(true);
+    // As "optional": documents in clear are what "optional" allows.
+    expect(plan(b.driver, optional).ok).toBe(true);
+  });
+
   test("a table that never held a sealed document is unaffected", () => {
     const b = twoStep({ mailboxId: "mbx_1", subject: "in clear" });
     expect(plan(b.driver, plain).ok).toBe(true);
