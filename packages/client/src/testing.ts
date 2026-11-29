@@ -29,6 +29,7 @@ export interface FakeDb {
   all<T = Record<string, unknown>>(table: string): T[];
   /** Rows with `row[field] === value`; only writes touching such rows invalidate the read (an index range). */
   where<T = Record<string, unknown>>(table: string, field: string, value: unknown): T[];
+  /** Inserts `row` (with its `_id` when it has one not taken yet) and returns its id. */
   insert(table: string, row: Record<string, unknown>): string;
   patch(table: string, id: string, fields: Record<string, unknown>): void;
   delete(table: string, id: string): void;
@@ -704,8 +705,10 @@ export class FakeEmberServer {
       },
       insert: (t, row) => {
         if (!writes) return ro();
-        const id = `${t}_${++shard.nextId}`;
-        table(t).set(id, { _id: id, ...row });
+        // A given `_id` is kept (as `ctx.db.insert(table, doc, { id })`), unless it is taken.
+        const given = typeof row._id === "string" && !table(t).has(row._id) ? row._id : undefined;
+        const id = given ?? `${t}_${++shard.nextId}`;
+        table(t).set(id, { ...row, _id: id });
         touch(writes, t, table(t).get(id));
         return id;
       },

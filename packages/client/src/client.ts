@@ -632,7 +632,9 @@ function onePlugin(ps: readonly ClientPlugin[]): ClientPlugin {
     mutationArgs: (a, c) =>
       pipe(
         { wireArgs: a },
-        ps.map((p) => (m: ClientPluginMutation) => (p.mutationArgs ? pipe(p.mutationArgs(m.wireArgs, c), [(r: ClientPluginMutation) => ({ wireArgs: r.wireArgs, optimisticArgs: m.optimisticArgs ?? r.optimisticArgs })]) : m)),
+        ps.map((p) => (m: ClientPluginMutation) =>
+          p.mutationArgs ? pipe(m.wireArgs, [(w: Record<string, unknown>) => p.mutationArgs!(w, c), (r: ClientPluginMutation) => ({ wireArgs: r.wireArgs, optimisticArgs: m.optimisticArgs ?? r.optimisticArgs })]) : m,
+        ),
       ) as ClientPluginMutation | Promise<ClientPluginMutation>,
     restoredArgs: (a, c) => rev.reduce<Record<string, unknown> | undefined>((x, p) => (x && p.restoredArgs ? p.restoredArgs(x, c) : x), a),
     result: (v, c) => pipe(v, rev.map((p) => (x: unknown) => (p.result ? p.result(x, c) : x))),
@@ -958,8 +960,8 @@ export class EmberClient {
     this.clientIdValue = options.clientId ?? null;
     this.px = options.plugins?.length ? onePlugin(options.plugins) : null;
     this.px?.attach?.({
-      refresh: () => {
-        for (const p of this.pending) if (p.opt) p.opt = p.update = undefined;
+      refresh: (lock) => {
+        if (lock) for (const p of this.pending) if (p.opt) p.opt = p.update = undefined;
         for (const s of this.subs.values()) s.dec = undefined;
         this.recompute([...this.subs.values()]);
       },
@@ -2620,16 +2622,25 @@ export class EmberClient {
       const px = this.px;
       if (px?.mutationArgs) {
         // Stored and sent once its wire args are ready, after those of every mutation called before it. The optimistic
-        // update runs now, with the args the app passed (then the plugin's `optimisticArgs`), in memory only.
+        // update runs now, with the plugin's `optimisticArgs` (or the app's args), in memory only.
+        let r: ClientPluginMutation | PromiseLike<ClientPluginMutation>;
+        try {
+          r = px.mutationArgs(a, { kind: "mutation", fn: record.fn, shard });
+        } catch (e) {
+          this.pending.pop();
+          this.pendingByMid.delete(record.mid);
+          return reject(plugErr(e));
+        }
         p.sealing = true;
-        p.opt = a;
+        p.opt = (!isThen(r) && r.optimisticArgs) || a;
+        const wire = Promise.resolve(r).then((m) => Promise.all([m.wireArgs, m.optimisticArgs]));
         this.sealing = this.sealing
-          .then(() => px.mutationArgs!(a, { kind: "mutation", fn: record.fn, shard }))
+          .then(() => wire)
           .then(
-            (r) => {
+            ([w, o]) => {
               if (this.pendingByMid.get(record.mid) !== p) return;
-              record.args = r.wireArgs;
-              if (p.opt) p.opt = r.optimisticArgs ?? a;
+              record.args = w;
+              if (p.opt && o) p.opt = o;
               p.sealing = false;
               put();
               send();

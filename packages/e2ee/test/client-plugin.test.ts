@@ -1,0 +1,468 @@
+/**
+ * The E2EE client plugin (PR 5, docs/design/e2ee.md §8.3 and §11.2 PR 5) on a real `EmberClient` against a fake
+ * server: the app reads and writes plaintext, the wire and storage hold envelopes. Node and workerd.
+ *   - toggle on/off (policy) without reloading code, mixed tables;
+ *   - optimistic updates in plaintext, nothing plaintext stored nor sent;
+ *   - `paginate()` and `rowdiff` decoded, unchanged rows from the cache;
+ *   - adversarial: a changed `ct` or `_e2ee.files` with the same `(docId, iv)` never comes from the cache and fails GCM;
+ *   - `lock()`: (i) nothing decrypted before is served after it, a new unlock is needed; (ii) a decryption in flight
+ *     across a `lock()` is dropped and not cached; the same for a seal;
+ *   - `expect` from the schema: a `wkm` or scope swapped by the server is refused;
+ *   - provenance: `member` only with a KT result started after the envelope was seen and absence proofs; zero-access
+ *     and grants never `member`.
+ */
+import { describe, expect, it } from "vitest";
+import { MemoryPendingStorage, watchPaginatedQuery, type PendingMutationRecord, type QuerySnapshot } from "@freecorps/ember-client";
+import { e2eeClient, e2eeMeta, legacyImportDigest, legacyImportProof, legacyImportTree, type E2eeClient, type E2eeVerifiedOrg } from "../src/client-plugin.ts";
+import { sealEnvelope, unwrapDek } from "../src/envelope-crypto.ts";
+import { sealToPublicKey } from "../src/seal.ts";
+import { deriveScopeKeys } from "../src/keys.ts";
+import { createGrant } from "../src/grants.ts";
+import { isE2eeEnvelope } from "../src/envelope.ts";
+import { api, client, gatedProvider, manifest, server, SHARD, tick, until, world, type Msg, type Note } from "./client-world.ts";
+import { rejectsWith } from "./helpers.ts";
+import { signer } from "./chains.ts";
+import { verifyUserSigchain } from "../src/sigchain.ts";
+
+function collect<T>() {
+  const seen: QuerySnapshot<T>[] = [];
+  return { seen, cb: (s: QuerySnapshot<T>) => seen.push(s), last: () => seen[seen.length - 1] };
+}
+
+/** An unlocked E2EE client for `ana` in `acme`, on a client of `s`. */
+function setup(o: { w?: ReturnType<typeof world>; provider?: ReturnType<typeof gatedProvider>; storage?: MemoryPendingStorage; org?: (w: ReturnType<typeof world>) => E2eeVerifiedOrg; legacyProofs?: Parameters<typeof e2eeClient>[0]["legacyProofs"]; maxKtAgeMs?: number; now?: () => number } = {}) {
+  const w = o.w ?? world();
+  const s = server();
+  const e2ee = e2eeClient({ manifest, ...(o.provider ? { provider: o.provider.provider } : {}), ...(o.legacyProofs ? { legacyProofs: o.legacyProofs } : {}), ...(o.maxKtAgeMs !== undefined ? { maxKtAgeMs: o.maxKtAgeMs } : {}), ...(o.now ? { now: o.now } : {}) });
+  w.fill(e2ee.keyring);
+  e2ee.unlock({ userId: "ana", org: o.org ? o.org(w) : w.verify() });
+  const c = client(s, [e2ee.plugin], o.storage ? { storage: o.storage } : {});
+  return { w, s, e2ee, c };
+}
+
+const send = (c: ReturnType<typeof client>, subject: string, extra: Record<string, unknown> = {}) =>
+  c.mutation(api.messages.send, { mailboxId: "mbx_1", folder: "inbox", subject, body: `body of ${subject}`, ...extra });
+
+describe("e2ee client plugin: reading and writing", () => {
+  it("seals mutations and opens results: the server, the wire and storage only see envelopes", async () => {
+    const storage = new MemoryPendingStorage();
+    const stored: PendingMutationRecord[] = [];
+    const put = storage.put.bind(storage);
+    storage.put = (r) => (stored.push(structuredClone(r)), put(r));
+    const { s, c, e2ee } = setup({ storage });
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    await until(() => a.last()?.status === "success");
+    const id = await send(c, "Quarterly numbers", { attachments: ["file_b", "file_a"] });
+    const row = s.rows(SHARD, "messages")[0]!;
+    expect(row._id).toBe(id);
+    expect(id).toMatch(/^msg_[0-9A-HJKMNP-TV-Z]{26}$/);
+    expect(Object.keys(row).sort()).toEqual(["_e2ee", "_id", "folder", "mailboxId"]);
+    expect(isE2eeEnvelope(row._e2ee)).toBe(true);
+    // FileIds stay in clear for the refcount, canonical, and bound in the AAD.
+    expect((row._e2ee as { files: string[] }).files).toEqual(["file_a", "file_b"]);
+    expect(JSON.stringify(stored)).not.toContain("Quarterly");
+    expect(stored[0]!.args._e2ee).toBeDefined();
+    await until(() => a.last()?.value?.length === 1);
+    const shown = a.last()!.value![0]!;
+    expect(shown).toMatchObject({ _id: id, mailboxId: "mbx_1", folder: "inbox", subject: "Quarterly numbers", body: "body of Quarterly numbers", attachments: ["file_b", "file_a"] });
+    expect("_e2ee" in shown).toBe(false);
+    expect(e2eeMeta(shown)).toMatchObject({ encrypted: true, mode: "e2ee", table: "messages", scope: "mailbox:mbx_1", epoch: 1, wkm: "scope-aes-gcm", verified: false });
+    // One-shot queries too.
+    const once = await c.query(api.messages.list, { mailboxId: "mbx_1" });
+    expect(once[0]!.subject).toBe("Quarterly numbers");
+    expect(e2ee.locked).toBe(false);
+    c.close();
+  });
+
+  it("toggles E2EE on and off by the verified policy (no code reload), mixed documents read alike", async () => {
+    const w = world();
+    const s = server();
+    const e2ee = e2eeClient({ manifest });
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    const c = client(s, [e2ee.plugin]);
+    const a = collect<Note[]>();
+    c.subscribe(api.notes.list, {}, {}, a.cb);
+    await c.mutation(api.notes.add, { text: "sealed note" });
+    // The org turns E2EE off (signed). Applying a weakening needs the user's confirmation.
+    w.event({ type: "set_policy", enabled: false, modules: "all", suite: "classic", verificationMode: "tofu-alert", adminRecovery: false });
+    const off = w.verify();
+    await rejectsWith(() => e2ee.setOrg(off), "E2eePolicyRefused", { reason: "downgrade" });
+    expect(e2ee.getState().policy?.enabled).toBe(true);
+    await c.mutation(api.notes.add, { text: "still sealed" });
+    e2ee.setOrg(off, { confirmed: true });
+    await c.mutation(api.notes.add, { text: "in clear" });
+    const rows = s.rows(SHARD, "notes");
+    expect(rows.map((r) => (r._e2ee ? "sealed" : r.text))).toEqual(["sealed", "sealed", "in clear"]);
+    await until(() => a.last()?.value?.length === 3);
+    expect(a.last()!.value!.map((n) => n.text)).toEqual(["sealed note", "still sealed", "in clear"]);
+    expect(a.last()!.value!.map((n) => e2eeMeta(n)?.mode)).toEqual(["e2ee", "e2ee", "plaintext"]);
+    // And on again: the stronger policy applies at once.
+    w.event({ type: "set_policy", enabled: true, modules: "all", suite: "classic", verificationMode: "tofu-alert", adminRecovery: false });
+    e2ee.setOrg(w.verify());
+    await c.mutation(api.notes.add, { text: "sealed again" });
+    expect(s.rows(SHARD, "notes")[3]!._e2ee).toBeDefined();
+    // A required table is sealed whatever the policy says.
+    e2ee.setOrg(off, { confirmed: true });
+    await send(c, "required");
+    expect(s.rows(SHARD, "messages")[0]!._e2ee).toBeDefined();
+    c.close();
+  });
+
+  it("runs optimistic updates in plaintext; the echo of its own write decodes at once (no flicker)", async () => {
+    const { s, c } = setup();
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    await until(() => a.last()?.status === "success");
+    const seenArgs: Record<string, unknown>[] = [];
+    const p = c.mutation(
+      api.messages.send,
+      { mailboxId: "mbx_1", folder: "inbox", subject: "optimistic", body: "hi" },
+      {
+        optimisticUpdate: (store, args) => {
+          seenArgs.push(args);
+          store.updateQuery(api.messages.list, { mailboxId: "mbx_1" }, (cur) => [...cur, { ...(args as Msg), _id: (args as { id: string }).id }]);
+        },
+      },
+    );
+    // At once, in plaintext, with the id the envelope will bind.
+    expect(a.last()!.optimistic).toBe(true);
+    expect(a.last()!.value![0]!.subject).toBe("optimistic");
+    const id = await p;
+    expect(seenArgs.every((x) => x.subject === "optimistic" && x.id === id && x._e2ee === undefined)).toBe(true);
+    await until(() => a.last()?.optimistic === false);
+    // Every snapshot from the optimistic one on shows the row: the confirmed value decoded synchronously.
+    const from = a.seen.findIndex((x) => x.optimistic);
+    expect(a.seen.slice(from).every((x) => x.value?.[0]?.subject === "optimistic")).toBe(true);
+    expect(s.rows(SHARD, "messages")[0]!.subject).toBeUndefined();
+    c.close();
+  });
+
+  it("paginate() and rowdiff: pages decoded, a patch re-opens only the changed row", async () => {
+    const gp = gatedProvider();
+    const { w, s, c } = setup({ provider: gp });
+    const writer = setup({ w });
+    for (let i = 0; i < 30; i++) await send(writer.c, `m${String(i).padStart(2, "0")}`);
+    // The writer's rows, on the reader's server.
+    for (const r of writer.s.rows(SHARD, "messages")) s.mutateDirect(SHARD, "evil:insert", { table: "messages", doc: r });
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    await until(() => a.last()?.value?.length === 30);
+    const opened = gp.decrypts;
+    const h = watchPaginatedQuery<Msg>(c, api.messages.page, { mailboxId: "mbx_1" }, { initialNumItems: 10 });
+    const off = h.subscribe(() => {});
+    await until(() => h.getSnapshot().results.length === 10);
+    h.loadMore(10);
+    await until(() => h.getSnapshot().results.length === 20);
+    expect(h.getSnapshot().results.map((m) => m.subject)).toEqual(Array.from({ length: 20 }, (_, i) => `m${String(i).padStart(2, "0")}`));
+    // Pages hold the same envelopes: all from the cache.
+    expect(gp.decrypts).toBe(opened);
+    // A metadata-only patch (folder): no decryption at all; the edited row object is new, the others kept.
+    const before = a.last()!.value!;
+    const target = before[7]!;
+    s.mutateDirect(SHARD, "messages:move", { id: target._id, folder: "archive" });
+    await until(() => a.last()!.value![7]!.folder === "archive");
+    expect(gp.decrypts).toBe(opened);
+    expect(a.last()!.value![6]).toBe(before[6]);
+    // Re-sealed content: exactly one open (2 AES-GCM decryptions: the wrap and the payload).
+    await writer.c.mutation(api.messages.edit, { id: target._id, mailboxId: "mbx_1", folder: "archive", subject: "edited", body: "new body" });
+    const edited = writer.s.rows(SHARD, "messages").find((r) => r._id === target._id)!;
+    s.mutateDirect(SHARD, "evil:set", { table: "messages", id: target._id, fields: { _e2ee: edited._e2ee } });
+    await until(() => a.last()!.value![7]!.subject === "edited");
+    expect(gp.decrypts).toBe(opened + 2);
+    await until(() => h.getSnapshot().results[7]?.subject === "edited");
+    off();
+    c.close();
+    writer.c.close();
+  });
+});
+
+describe("e2ee client plugin: adversarial server", () => {
+  it("a changed ct or _e2ee.files with the same (docId, iv) never comes from the cache and fails GCM", async () => {
+    const { s, c, e2ee } = setup();
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    const id = await send(c, "secret subject", { attachments: ["file_a"] });
+    await until(() => a.last()?.value?.[0]?.subject === "secret subject");
+    const env = s.rows(SHARD, "messages")[0]!._e2ee as Record<string, Uint8Array | string[]>;
+    const ct = new Uint8Array(env.ct as Uint8Array);
+    ct[5]! ^= 1;
+    s.mutateDirect(SHARD, "evil:set", { table: "messages", id, fields: { _e2ee: { ...env, ct } } });
+    await until(() => a.last()?.status === "error");
+    expect(a.last()!.error).toMatchObject({ code: "E2eeDecryptFailed" });
+    expect(a.last()!.value).toBeUndefined();
+    // Back to the original: a hit again.
+    s.mutateDirect(SHARD, "evil:set", { table: "messages", id, fields: { _e2ee: env } });
+    await until(() => a.last()?.status === "success");
+    // Another file list (canonical, same iv): the AAD differs, GCM fails.
+    s.mutateDirect(SHARD, "evil:set", { table: "messages", id, fields: { _e2ee: { ...env, files: ["file_z"] } } });
+    await until(() => a.last()?.status === "error");
+    expect(a.last()!.error).toMatchObject({ code: "E2eeDecryptFailed" });
+    // Files dropped altogether.
+    const { files: _f, ...noFiles } = env;
+    s.mutateDirect(SHARD, "evil:set", { table: "messages", id, fields: { _e2ee: noFiles } });
+    await until(() => a.last()?.status === "error" && a.seen.filter((x) => x.status === "error").length >= 3);
+    expect(a.last()!.error).toMatchObject({ code: "E2eeDecryptFailed" });
+    // The envelope moved to another document: refused too (docId in the AAD).
+    const call = { kind: "query" as const, fn: "messages:list", shard: SHARD };
+    const moved = [{ _id: "msg_01JD0000000000000000000009", mailboxId: "mbx_1", folder: "inbox", _e2ee: env }];
+    await rejectsWith(Promise.resolve().then(() => e2ee.decode(moved, call)), "E2eeDecryptFailed");
+    c.close();
+  });
+
+  it("expect comes from the schema and the session: a swapped wkm or scope is refused", async () => {
+    const { w, s, c, e2ee } = setup();
+    const call = { kind: "query" as const, fn: "messages:list", shard: SHARD };
+    const docId = "msg_01JD0000000000000000000001";
+    const orgPub = deriveScopeKeys(w.secrets.get("org:acme")!, "x25519", w.ref("org:acme")).publicKey;
+    const mbxPub = deriveScopeKeys(w.secrets.get("mailbox:mbx_1")!, "x25519", w.ref("mailbox:mbx_1")).publicKey;
+    // A zero-access envelope (anyone with the PUBLIC key, the server too) in a table that accepts scope-aes-gcm only.
+    const zeroAccess = await sealToPublicKey({ doc: { shard: SHARD, table: "messages", docId }, scope: "mailbox:mbx_1", epoch: 1, wkm: "hpke-x25519", publicKey: mbxPub, fields: { subject: "forged", body: "by the server" } });
+    await rejectsWith(Promise.resolve().then(() => e2ee.decode([{ _id: docId, mailboxId: "mbx_1", folder: "inbox", _e2ee: zeroAccess }], call)), "E2eeInvalidEnvelope", { reason: "wkm" });
+    // Sealed for another scope the user also holds: refused for this document's scope (mailboxId says mbx_1).
+    const k2 = deriveScopeKeys(w.secrets.get("mailbox:mbx_2")!, "x25519", w.ref("mailbox:mbx_2")).scopeKey;
+    const other = await sealEnvelope({ doc: { shard: SHARD, table: "messages", docId }, scope: "mailbox:mbx_2", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: k2 }, fields: { subject: "x", body: "y" } });
+    await rejectsWith(Promise.resolve().then(() => e2ee.decode([{ _id: docId, mailboxId: "mbx_1", folder: "inbox", _e2ee: other }], call)), "E2eeInvalidEnvelope", { reason: "scope" });
+    // The server moves a real document to another mailbox (the clear scope field): refused, not re-scoped.
+    const id = await send(c, "mine");
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_2" }, {}, a.cb);
+    s.mutateDirect(SHARD, "evil:set", { table: "messages", id, fields: { mailboxId: "mbx_2" } });
+    await until(() => a.last()?.status === "error");
+    expect(a.last()!.error).toMatchObject({ code: "E2eeInvalidEnvelope", data: { reason: "scope" } });
+    // An org-scope table that opts into zero-access opens it, and says so.
+    const inb = await sealToPublicKey({ doc: { shard: SHARD, table: "inbound", docId: "inb_01JD0000000000000000000001" }, scope: "org:acme", epoch: 1, wkm: "hpke-x25519", publicKey: orgPub, fields: { body: "from the internet" } });
+    const out = (await e2ee.decode([{ _id: "inb_01JD0000000000000000000001", _e2ee: inb }], { ...call, fn: "inbound:list" })) as { body: string }[];
+    expect(out[0]!.body).toBe("from the internet");
+    expect(e2eeMeta(out[0])).toMatchObject({ mode: "zero-access", provenance: "zero-access", verified: false });
+    c.close();
+  });
+});
+
+describe("e2ee client plugin: lock()", () => {
+  it("(i) nothing decrypted before lock() is served after it; a new unlock (with keys) is needed", async () => {
+    const { w, s, c, e2ee } = setup();
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    await send(c, "before lock");
+    await until(() => a.last()?.value?.[0]?.subject === "before lock");
+    const wire = await (async () => {
+      const raw = client(s);
+      const v = await raw.query(api.messages.list, { mailboxId: "mbx_1" });
+      raw.close();
+      return v;
+    })();
+    const call = { kind: "query" as const, fn: "messages:list", shard: SHARD };
+    expect((e2ee.decode(wire, call) as Msg[])[0]!.subject).toBe("before lock");
+    const gen = e2ee.generation;
+    e2ee.lock();
+    expect(e2ee.generation).toBe(gen + 1);
+    expect(e2ee.keyring.size).toBe(0);
+    // Synchronously: the subscription shows no plaintext any more.
+    expect(a.last()!.status).toBe("error");
+    expect(a.last()!.error).toMatchObject({ code: "E2eeLocked", data: { reason: "locked" } });
+    expect(a.last()!.value).toBeUndefined();
+    // The same wire value: refused, not served from a cache.
+    await rejectsWith(Promise.resolve().then(() => e2ee.decode(wire, call)), "E2eeLocked");
+    await rejectsWith(() => send(c, "while locked"), "E2eeLocked");
+    // Unlocking without the keys back: no key.
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    await until(() => a.last()?.status === "error" && (a.last()!.error as { code?: string }).code === "E2eeKeyMissing");
+    // With the keys: decoded again.
+    e2ee.lock();
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    await until(() => a.last()?.value?.[0]?.subject === "before lock");
+    c.close();
+  });
+
+  it("(ii) a decryption in flight across lock() is dropped atomically: not returned, not cached", async () => {
+    const gp = gatedProvider();
+    const { w, s, e2ee } = setup({ provider: gp });
+    const writer = setup({ w });
+    await send(writer.c, "in flight");
+    const wire = writer.s.rows(SHARD, "messages");
+    const call = { kind: "query" as const, fn: "messages:list", shard: SHARD };
+    gp.hold();
+    const p = e2ee.decode(wire, call) as Promise<Msg[]>;
+    await until(() => gp.waiting > 0);
+    e2ee.lock();
+    gp.release();
+    await rejectsWith(p, "E2eeLocked", { reason: "cancelled" });
+    // Nothing was cached: after a new unlock the same envelope is opened again.
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    const before = gp.decrypts;
+    const again = await (e2ee.decode(wire, call) as Promise<Msg[]>);
+    expect(again[0]!.subject).toBe("in flight");
+    expect(gp.decrypts).toBeGreaterThan(before);
+    void s;
+    writer.c.close();
+  });
+
+  it("a seal in flight across lock() rejects the mutation: nothing sent, nothing cached", async () => {
+    const gp = gatedProvider();
+    const { s, c, e2ee } = setup({ provider: gp });
+    // Seal uses aesGcmEncrypt; hold the client's turn instead: lock in the same tick as the call.
+    const p = send(c, "never sent");
+    e2ee.lock();
+    await rejectsWith(p, "E2eeLocked");
+    await tick(20);
+    expect(s.rows(SHARD, "messages")).toEqual([]);
+    expect(c.connectionState().pendingMutations).toBe(0);
+    c.close();
+  });
+
+  it("sign-out and an expiry for nobody lock (keys and cache gone)", async () => {
+    const b64 = (x: object) => btoa(JSON.stringify(x)).replace(/=+$/, "");
+    const jwt = (sub: string) => `${b64({ alg: "none" })}.${b64({ sub, exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
+    const w = world();
+    const e2ee = e2eeClient({ manifest });
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    const s = server();
+    const c = client(s, [e2ee.plugin], { auth: () => jwt("ana") });
+    await c.ready();
+    c.setAuth(undefined);
+    expect(e2ee.locked).toBe(true);
+    expect(e2ee.keyring.size).toBe(0);
+    const reasons: string[] = [];
+    e2ee.onLock((r) => reasons.push(r));
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    e2ee.plugin.session!("authExpired");
+    expect(e2ee.locked).toBe(true);
+    expect(reasons).toEqual(["authExpired"]);
+    c.close();
+  });
+});
+
+describe("e2ee client plugin: provenance", () => {
+  const ktOf = (w: ReturnType<typeof world>, o: { status?: "verified" | "no-witness"; timestamp?: number } = {}): E2eeVerifiedOrg => {
+    const v = w.verify();
+    return { ...v, ktStatus: o.status ?? "verified", entry: { chainGen: 1, latestSeq: v.state.seq, latestSigchainHash: v.state.head, entryTimestamp: 1, genTimestamp: 1 }, timestamp: o.timestamp ?? Date.now() };
+  };
+
+  it("member only with a witnessed KT result STARTED after the envelope was seen", async () => {
+    const { w, c, e2ee } = setup({ org: (w) => ktOf(w) });
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    await send(c, "provenance");
+    await until(() => a.last()?.value?.length === 1);
+    // The unlock's KT result is older than the envelope: not proof of anything about it.
+    expect(e2eeMeta(a.last()!.value![0])).toMatchObject({ provenance: "legacy-import", verified: false });
+    // A verification that started BEFORE a new envelope arrived does not cover it either.
+    let release!: (v: E2eeVerifiedOrg) => void;
+    const pending = e2ee.verifyOrg(() => new Promise((r) => (release = r)));
+    await send(c, "arrived during the verification");
+    await until(() => a.last()?.value?.length === 2);
+    release(ktOf(w));
+    await pending;
+    await until(() => e2eeMeta(a.last()!.value![0])?.provenance === "member");
+    expect(e2eeMeta(a.last()!.value![1])?.provenance).toBe("legacy-import");
+    // A fresh one covers both.
+    await e2ee.verifyOrg(async () => ktOf(w));
+    await until(() => a.last()!.value!.every((m) => e2eeMeta(m)?.verified));
+    // Without the witness's confirmation: never member.
+    await e2ee.verifyOrg(async () => ktOf(w, { status: "no-witness" }));
+    await until(() => a.last()!.value!.every((m) => e2eeMeta(m)?.provenance === "legacy-import"));
+    c.close();
+  });
+
+  it("an age bound on KtResult.timestamp", async () => {
+    let now = Date.now();
+    const { w, c, e2ee } = setup({ maxKtAgeMs: 60_000, now: () => now });
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    await send(c, "x");
+    await until(() => a.last()?.value?.length === 1);
+    await e2ee.verifyOrg(async () => ktOf(w, { timestamp: now - 120_000 }));
+    await tick(5);
+    expect(e2eeMeta(a.last()!.value![0])?.provenance).toBe("legacy-import");
+    await e2ee.verifyOrg(async () => ktOf(w, { timestamp: now }));
+    await until(() => e2eeMeta(a.last()!.value![0])?.provenance === "member");
+    now += 10 * 60_000;
+    c.close();
+  });
+
+  it("with legacy_import roots of the (table, scope): member only with valid absence proofs", async () => {
+    // A batch the runner sealed (other documents), signed into the chain.
+    const legacyPairs = [1, 2, 3].map((i) => ({ docId: `msg_LEGACY${i}`, digest: new Uint8Array(32).fill(i) }));
+    const batch = legacyImportTree(legacyPairs);
+    let mode: "absent" | "forged" | "none" = "absent";
+    const asked: string[] = [];
+    const { w, s, c, e2ee } = setup({
+      legacyProofs: async (q) => {
+        asked.push(q.docId);
+        if (mode === "none") return null;
+        if (mode === "forged") return [{ kind: "absence", size: 3 }];
+        return [legacyImportProof(batch, { docId: q.docId, digest: q.digest })];
+      },
+    });
+    w.event({ type: "legacy_import", table: "messages", scope: "mailbox:mbx_1", epoch: 1, root: batch.root });
+    e2ee.setOrg(w.verify());
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    await send(c, "after the migration");
+    await until(() => a.last()?.value?.length === 1);
+    await e2ee.verifyOrg(async () => ktOf(w));
+    await until(() => e2eeMeta(a.last()!.value![0])?.provenance === "member");
+    expect(asked.length).toBe(1);
+    // A forged proof (no neighbours) or none at all: fail-closed.
+    for (const m of ["forged", "none"] as const) {
+      mode = m;
+      await e2ee.verifyOrg(async () => ktOf(w));
+      await tick(5);
+      expect(e2eeMeta(a.last()!.value![0])?.provenance).toBe("legacy-import");
+    }
+    // A document the batch DID seal: inclusion, so legacy-import whatever.
+    mode = "absent";
+    const row = s.rows(SHARD, "messages")[0]!;
+    const included = legacyImportTree([...legacyPairs, { docId: row._id as string, digest: legacyImportDigest(row._e2ee as never) }]);
+    expect(legacyImportProof(included, { docId: row._id as string, digest: legacyImportDigest(row._e2ee as never) }).kind).toBe("inclusion");
+    c.close();
+  });
+
+  it("a grant opens with provenance `grant`, never member", async () => {
+    const { w, s, c, e2ee } = setup({ org: (w) => ktOf(w) });
+    const id = await send(c, "shared");
+    const row = s.rows(SHARD, "messages")[0]!;
+    const docCtx = { shard: SHARD, table: "messages", docId: id };
+    const scopeKey = deriveScopeKeys(w.secrets.get("mailbox:mbx_1")!, "x25519", w.ref("mailbox:mbx_1")).scopeKey;
+    const dek = await unwrapDek({ ...docCtx, scope: "mailbox:mbx_1", epoch: 1, wkm: "scope-aes-gcm" }, row._e2ee as never, { wkm: "scope-aes-gcm", scopeKey });
+    const org = w.verify();
+    const g = await createGrant({ org: "acme", item: docCtx, kc: (row._e2ee as { kc: Uint8Array }).kc, dek, to: { kind: "scope", scope: "org:acme", epoch: 1, scopeKey: deriveScopeKeys(w.secrets.get("org:acme")!, "x25519", w.ref("org:acme")).scopeKey }, grantor: { userId: "ana", signer: signer(w.ana.master) }, now: Date.now(), verifiedOrg: org });
+    const out = await e2ee.openShared<Msg>(row, {
+      item: docCtx,
+      grantor: verifyUserSigchain(w.ana.chain, { userId: "ana", verificationMode: "tofu-alert" }).state,
+      key: { kind: "scope", scope: "org:acme", epoch: 1, scopeKey: deriveScopeKeys(w.secrets.get("org:acme")!, "x25519", w.ref("org:acme")).scopeKey },
+      verifiedOrg: org,
+      now: Date.now(),
+      fetch: async () => ({ doc: docCtx, envelope: row._e2ee, grant: g.grant }),
+    });
+    expect(out.subject).toBe("shared");
+    expect(e2eeMeta(out)).toMatchObject({ provenance: "grant", verified: false });
+    c.close();
+  });
+});
+
+describe("e2ee client plugin: share", () => {
+  it("share() wraps the DEK of a shown document for a target, without re-encrypting it", async () => {
+    const { w, s, c, e2ee } = setup();
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    const id = await send(c, "to share");
+    await until(() => a.last()?.value?.length === 1);
+    const orgKey = deriveScopeKeys(w.secrets.get("org:acme")!, "x25519", w.ref("org:acme")).scopeKey;
+    const g = await e2ee.share(a.last()!.value![0], { to: { kind: "scope", scope: "org:acme", epoch: 1, scopeKey: orgKey }, signer: signer(w.ana.master) });
+    expect(g).toMatchObject({ table: "messages", docId: id });
+    expect(g.grant.body).toBeInstanceOf(Uint8Array);
+    expect(s.rows(SHARD, "messages")).toHaveLength(1);
+    await rejectsWith(() => e2ee.share({ subject: "not ours" }, { to: { kind: "scope", scope: "org:acme", epoch: 1, scopeKey: orgKey }, signer: signer(w.ana.master) }), "E2eeInvalidInput");
+    c.close();
+  });
+});
+
+/** Keeps the type import used (the client of `setup` is an `E2eeClient` consumer). */
+export type _Client = E2eeClient;

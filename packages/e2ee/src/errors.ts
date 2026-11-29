@@ -72,6 +72,11 @@ export const E2EE_INPUT_LABELS = [
   "worker",
   "qr",
   "device",
+  // PR 5 (client plugin, multiTab)
+  "manifest",
+  "scope",
+  "session",
+  "tab",
 ] as const;
 export type E2eeInputLabel = (typeof E2EE_INPUT_LABELS)[number];
 export const E2EE_INPUT_REASONS = ["length", "type", "format", "range", "mismatch", "reserved", "suite"] as const;
@@ -209,6 +214,19 @@ export type KtUnauthenticatedReason = (typeof KT_UNAUTHENTICATED_REASONS)[number
  */
 export const KT_WITNESS_REASONS = ["none", "stale", "unavailable", "confirm"] as const;
 export type KtWitnessReason = (typeof KT_WITNESS_REASONS)[number];
+/**
+ * Why the client plugin (PR 5) refused: `locked`, no keys (the client is locked, signed out, or never unlocked);
+ * `cancelled`, a `lock()` (or sign-out) came while the operation was in flight, and its result was discarded.
+ */
+export const E2EE_LOCKED_REASONS = ["locked", "cancelled"] as const;
+export type E2eeLockedReason = (typeof E2EE_LOCKED_REASONS)[number];
+/**
+ * Why the client plugin refused a change of the org it enforces (anti-downgrade, docs/design/e2ee.md §5.3):
+ * `downgrade`, the new verified org lets a module be written in clear that the enforced policy encrypts, without the
+ * caller confirming the policy change; `org`, another org or chain generation than the unlocked one (lock first).
+ */
+export const E2EE_POLICY_REASONS = ["downgrade", "org"] as const;
+export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */
 const MAX_META_LENGTH = 512;
@@ -306,6 +324,16 @@ export const e2eeErrors = defineErrors({
     data: v.object({ stage: label }),
     message: "e2ee: cryptographic operation failed",
   },
+  /** The client plugin has no keys (locked), or a `lock()` cancelled the operation (`E2EE_LOCKED_REASONS`). */
+  E2eeLocked: {
+    data: v.object({ reason: label }),
+    message: "e2ee: locked",
+  },
+  /** The client plugin refused to weaken (or switch) the org policy it enforces (`E2EE_POLICY_REASONS`). */
+  E2eePolicyRefused: {
+    data: v.object({ reason: label }),
+    message: "e2ee: org policy change refused",
+  },
   /** Key Transparency: two views of one log (`KT_SPLIT_VIEW_REASONS`). Fail-closed in every mode: alert the user. */
   KtSplitViewDetected: {
     data: v.object({ reason: label }),
@@ -388,6 +416,8 @@ const RULES: { readonly [K in E2eeErrorCode]: Readonly<Record<string, FieldRule>
   E2eeBackupInvalid: { reason: E2EE_BACKUP_REASONS },
   E2eeCryptoUnavailable: { what: E2EE_UNAVAILABLE_WHAT },
   E2eeCryptoFailed: { stage: E2EE_CRYPTO_STAGES },
+  E2eeLocked: { reason: E2EE_LOCKED_REASONS },
+  E2eePolicyRefused: { reason: E2EE_POLICY_REASONS },
   KtSplitViewDetected: { reason: KT_SPLIT_VIEW_REASONS },
   KtSupersededKeyError: { reason: KT_SUPERSEDED_REASONS },
   KtUnauthenticatedHeadError: { reason: KT_UNAUTHENTICATED_REASONS },
@@ -409,6 +439,8 @@ const REQUIRED: { readonly [K in E2eeErrorCode]: readonly string[] } = {
   E2eeBackupInvalid: ["reason"],
   E2eeCryptoUnavailable: ["what"],
   E2eeCryptoFailed: ["stage"],
+  E2eeLocked: ["reason"],
+  E2eePolicyRefused: ["reason"],
   KtSplitViewDetected: ["reason"],
   KtSupersededKeyError: ["reason"],
   KtUnauthenticatedHeadError: ["reason"],
@@ -496,6 +528,8 @@ export const ktUnauthenticated = (reason: KtUnauthenticatedReason): AppError => 
 export const ktWitness = (reason: KtWitnessReason): AppError => fail("KtWitnessRequired", { reason });
 export const pairingFailed = (reason: E2eePairingReason): AppError => fail("E2eePairingFailed", { reason });
 export const backupInvalid = (reason: E2eeBackupReason): AppError => fail("E2eeBackupInvalid", { reason });
+export const locked = (reason: E2eeLockedReason): AppError => fail("E2eeLocked", { reason });
+export const policyRefused = (reason: E2eePolicyReason): AppError => fail("E2eePolicyRefused", { reason });
 
 export type DecryptFailedInfo = { stage: E2eeStage; scope?: string; epoch?: number; table?: string; wkm?: E2eeWkm };
 export const decryptFailed = (info: DecryptFailedInfo): AppError => {

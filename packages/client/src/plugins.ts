@@ -5,11 +5,12 @@
 // Where the hooks run:
 // - `queryArgs` (sync): the args of a subscription (`watchQuery`, pages of `watchPaginatedQuery`) and of `query()`,
 //   before they are keyed and sent. Errors become the query's error.
-// - `mutationArgs`: the args of a new `mutation()`, after the client validates them (`validate` checks the args the
-//   app passed). `wireArgs` is what is sent and stored (`storage`, offline queue); `optimisticArgs` (default: the
-//   args the app passed) is what the optimistic update sees, in memory only. May be async: the optimistic update
-//   applies at once, the mutation is stored and sent when it resolves, in call order (one mutation waits for the one
-//   called before it). A rejection rejects the call (nothing was stored nor sent).
+// - `mutationArgs`: called at once with the args of a new `mutation()`, after the client validates them (`validate`
+//   checks the args the app passed); a throw rejects the call before anything is queued. `wireArgs` (or a promise of
+//   them) is what is sent and stored (`storage`, offline queue); `optimisticArgs` (default: the args the app passed)
+//   is what the optimistic update sees, in memory only. The optimistic update applies at once; the mutation is stored
+//   and sent when the wire args are ready, in call order (one mutation waits for the one called before it). A
+//   rejection rejects the call (nothing was stored nor sent).
 // - `restoredArgs` (sync): a mutation restored from storage after a restart has only its wire args; this returns the
 //   args its optimistic update runs with, or `undefined` to run none.
 // - `result`: every value the server hands over: a subscription's snapshot after each `snap`, `patch`, `rowdiff`,
@@ -18,8 +19,8 @@
 //   loading); a rejection is the subscription's error. Optimistic updates read and write the values it returns.
 // - `session`: `signOut` (`setAuth(undefined)`), `authExpired` (a refresh came back for nobody), `identityChanged` (an
 //   account switch) and `close`.
-// - `attach` gives the plugin the host: `refresh()` forgets every value `result` returned and runs it again (a lock),
-//   and drops the optimistic args `mutationArgs` returned for pending mutations (their updates stop running).
+// - `attach` gives the plugin the host: `refresh()` forgets every value `result` returned and runs it again;
+//   `refresh(true)` (a lock) also drops the optimistic args `mutationArgs` returned for pending mutations.
 //
 // Without `plugins` none of this runs: no call, no allocation, the same behavior.
 
@@ -31,9 +32,12 @@ export interface ClientPluginCall {
   readonly shard: string;
 }
 
-/** `mutationArgs`' answer: the args sent and stored, and those the optimistic update runs with. */
+/**
+ * `mutationArgs`' answer: the args sent and stored (or a promise of them: `optimisticArgs` given synchronously then
+ * applies at once), and those the optimistic update runs with.
+ */
 export interface ClientPluginMutation {
-  wireArgs: Record<string, unknown>;
+  wireArgs: Record<string, unknown> | Promise<Record<string, unknown>>;
   optimisticArgs?: Record<string, unknown>;
 }
 
@@ -41,8 +45,11 @@ export type ClientSessionEvent = "signOut" | "authExpired" | "identityChanged" |
 
 /** What a plugin can ask of the client it is attached to. */
 export interface ClientPluginHost {
-  /** Runs `result` again for every value shown (now), and drops pending mutations' plugin optimistic args. */
-  refresh(): void;
+  /**
+   * Runs `result` again for every value shown (now). `lock`: also drops the optimistic args `mutationArgs` returned
+   * for pending mutations (their optimistic updates stop running; the mutations are still sent).
+   */
+  refresh(lock?: boolean): void;
 }
 
 export interface ClientPlugin {

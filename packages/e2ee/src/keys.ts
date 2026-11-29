@@ -401,6 +401,14 @@ export async function reissueAccess(
 
 type ScopeEntry = ScopeKeys & { secret: Bytes };
 
+/** @internal What `E2eeKeyring.exportSecrets` copies out (multiTab, in RAM only). */
+export type KeyringExport = {
+  scopes: { orgId: string; chainGen: number; scope: string; epoch: number; kem: KemName; secret: Bytes }[];
+  userKeys: { keyVersion: number; kem: KemName; secretKey: Bytes }[];
+  signers: { name: string; suite: SignatureSuite; secretKey: Bytes }[];
+};
+
+
 /** The keyring's index of a scope: `(orgId, chainGen, scope)`, canonically encoded (no two refs share a key). */
 const scopeIndex = (r: Pick<ScopeRef, "orgId" | "chainGen" | "scope">): string => JSON.stringify([r.orgId, r.chainGen, r.scope]);
 
@@ -531,6 +539,38 @@ export class E2eeKeyring {
         // A listener's error never stops the zeroization (nor leaks through it).
       }
     }
+  }
+
+  /**
+   * @internal Copies of every secret held, for `@freecorps/ember-e2ee/multitab` only: another tab of the same origin
+   * and identity takes them over a `BroadcastChannel`, sealed to its ephemeral key, in RAM. Never persist this. The
+   * caller zeroizes the copies when done (`E2eeKeyring.zeroizeExport`).
+   */
+  static exportSecrets(k: E2eeKeyring): KeyringExport {
+    const scopes: KeyringExport["scopes"] = [];
+    for (const [at, m] of k.scopes) {
+      const [orgId, chainGen, scope] = JSON.parse(at) as [string, number, string];
+      for (const [epoch, e] of m) scopes.push({ orgId, chainGen, scope, epoch, kem: e.kem, secret: copy(e.secret) });
+    }
+    return {
+      scopes,
+      userKeys: [...k.userKeys].map(([keyVersion, u]) => ({ keyVersion, kem: u.kem, secretKey: copy(u.secretKey) })),
+      signers: [...k.signers].map(([name, x]) => ({ name, suite: x.suite, secretKey: copy(x.secretKey) })),
+    };
+  }
+
+  /** @internal Zeroizes every secret of an export. */
+  static zeroizeExport(x: KeyringExport): void {
+    for (const s of x.scopes) zeroize(s.secret);
+    for (const u of x.userKeys) zeroize(u.secretKey);
+    for (const s of x.signers) zeroize(s.secretKey);
+  }
+
+  /** @internal The other half of `exportSecrets` (each secret copied in; the export is left to the caller to zeroize). */
+  static importSecrets(k: E2eeKeyring, x: KeyringExport): void {
+    for (const s of x.scopes) k.addScope({ orgId: s.orgId, chainGen: s.chainGen, scope: s.scope, epoch: s.epoch }, s.secret, s.kem);
+    for (const u of x.userKeys) k.addUserKey(u.keyVersion, u.kem, u.secretKey);
+    for (const s of x.signers) k.addSigner(s.name, s.suite, s.secretKey);
   }
 
   /**

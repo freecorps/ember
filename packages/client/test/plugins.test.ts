@@ -63,7 +63,7 @@ function codec(o: { async?: boolean; events?: ClientSessionEvent[]; delays?: num
     },
     session: (e) => o.events?.push(e),
   };
-  return { plugin, calls, lock: () => ((gen = -1), host!.refresh()), unlock: () => ((gen = 0), host!.refresh()) };
+  return { plugin, calls, lock: () => ((gen = -1), host!.refresh(true)), unlock: () => ((gen = 0), host!.refresh()) };
 }
 
 function collect<T>() {

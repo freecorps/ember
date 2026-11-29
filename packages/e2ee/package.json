@@ -115,6 +115,21 @@
       "@freecorps/ember-source": "./src/rn.ts",
       "types": "./dist/rn.d.ts",
       "default": "./dist/rn.js"
+    },
+    "./client": {
+      "@freecorps/ember-source": "./src/client-plugin.ts",
+      "types": "./dist/client-plugin.d.ts",
+      "default": "./dist/client-plugin.js"
+    },
+    "./multitab": {
+      "@freecorps/ember-source": "./src/multitab.ts",
+      "types": "./dist/multitab.d.ts",
+      "default": "./dist/multitab.js"
+    },
+    "./react": {
+      "@freecorps/ember-source": "./src/react.ts",
+      "types": "./dist/react.d.ts",
+      "default": "./dist/react.js"
     }
   },
   "files": [
@@ -137,14 +152,38 @@
     "@noble/hashes": "2.4.0",
     "@noble/post-quantum": "0.7.1"
   },
+  "peerDependencies": {
+    "@freecorps/ember-client": "workspace:^",
+    "@freecorps/ember-react": "workspace:^",
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "@freecorps/ember-client": {
+      "optional": true
+    },
+    "@freecorps/ember-react": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.5.1",
     "@cloudflare/workers-types": "^5.20261104.1",
     "@freecorps/ember-auth": "workspace:*",
     "@freecorps/ember-client": "workspace:*",
+    "@freecorps/ember-react": "workspace:*",
     "@freecorps/ember-runtime": "workspace:*",
     "@freecorps/ember-testing": "workspace:*",
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "19",
     "better-auth": "~1.7.28",
+    "esbuild": "0.28.2",
+    "happy-dom": "^21.0.4",
+    "playwright-core": "1.64.1",
+    "react": "19",
+    "react-dom": "19",
     "wrangler": "^4.157.0"
   }
 }

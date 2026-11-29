@@ -42,6 +42,8 @@ import { signSth, verifyIdpAssertion } from "../src/kt/sth.ts";
 import { assertWitnessForMode, verifyUserWithKt } from "../src/kt/verify.ts";
 import { compareGossip } from "../src/kt/witness.ts";
 import { newLog } from "./kt-world.ts";
+import { e2eeClient } from "../src/client-plugin.ts";
+import { manifest, world } from "./client-world.ts";
 
 const PLAINTEXT = "TOP-SECRET plaintext: the merger closes on Friday";
 const PASSPHRASE = "correct horse battery staple 42";
@@ -264,6 +266,24 @@ describe("errors never carry secrets", () => {
     await check("E2eePairingFailed", () => joinPairing({ transport: { channel: () => { throw new Error(PLAINTEXT); } }, userId: "ana", qr, umk, state, append: () => { throw new Error(PASSPHRASE); } }));
     // A plaintext backup without the opt-in.
     await check("E2eeBackupInvalid", () => createBackup({ sink: () => {}, mode: "plaintext", signer: { suite: SIGNER.suite, secretKey: SIGNER.secretKey }, userId: PLAINTEXT, schemaVersion: PASSPHRASE, now: 1 }));
+  });
+
+  it("E2eeLocked / E2eePolicyRefused (PR 5, the client plugin) carry a reason only", async () => {
+    const w = world();
+    const e2ee = e2eeClient({ manifest });
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    const call = { kind: "mutation" as const, fn: "messages:send", shard: "org:acme" };
+    // A seal cancelled by a lock: its plaintext never surfaces.
+    const sealing = e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: PLAINTEXT, body: PASSPHRASE }, call).wireArgs;
+    e2ee.lock();
+    await check("E2eeLocked", () => sealing);
+    await check("E2eeLocked", () => e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: PLAINTEXT, body: LINK_TOKEN }, call));
+    // Another org (named after a secret) than the unlocked one.
+    w.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    const other = w.verify();
+    await check("E2eePolicyRefused", () => e2ee.setOrg({ ...other, state: { ...other.state, orgId: PLAINTEXT } }));
   });
 
   it("every error code was provoked", () => {
