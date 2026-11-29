@@ -87,9 +87,11 @@ export type E2eeSigchainName = (typeof E2EE_SIGCHAINS)[number];
  * of another user / org; `root`: an `org_init` whose root key is not the expected one; `creator`: an `org_init`
  * whose creator key is not the creator's Master Identity Key; `event`: an event its state does not allow;
  * `suite`: a key or signature weaker than the signed policy's suite; `quorum`: a reset without its approvals;
- * `empty`: no link where the pin says there were.
+ * `empty`: no link where the pin says there were; `policy`: a reset whose replaced generation (`previous`) withholds
+ * links behind a weakening policy change not yet confirmed, so its real head is unknown (verify that generation as
+ * the current one with `acceptPolicyChange`, keep the returned pin, and retry the reset with it).
  */
-export const E2EE_SIGCHAIN_REASONS = ["format", "linkage", "rollback", "fork", "not-extending", "signature", "unauthorized", "entity", "root", "creator", "event", "suite", "quorum", "empty"] as const;
+export const E2EE_SIGCHAIN_REASONS = ["format", "linkage", "rollback", "fork", "not-extending", "signature", "unauthorized", "entity", "root", "creator", "event", "suite", "quorum", "empty", "policy"] as const;
 export type E2eeSigchainReason = (typeof E2EE_SIGCHAIN_REASONS)[number];
 export const E2EE_VERIFICATION_MODES = ["tofu-alert", "strict"] as const;
 /**

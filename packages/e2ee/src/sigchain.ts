@@ -377,9 +377,11 @@ export const MAX_CHAIN_LINKS = 1 << 20;
 export async function collectSigchainPages(chain: SigchainName, fetchPage: (fromSeq: number) => Promise<SigchainPage | null> | SigchainPage | null): Promise<{ chainGen: number; links: SignedLink[] } | null> {
   const first = await fetchPage(1);
   if (first === null) return null;
-  if (typeof first !== "object" || !Number.isSafeInteger(first.chainGen)) throw sigchainInvalid(chain, "format");
-  // Read once: a fetcher that reuses its page object cannot move the generation under the comparison.
+  if (typeof first !== "object") throw sigchainInvalid(chain, "format");
+  // Read once, then checked: a fetcher that reuses its page object cannot move the generation under the comparison,
+  // and a generation is a positive integer (the link parser refuses `chainGen` 0, so must this).
   const chainGen = first.chainGen;
+  if (!Number.isSafeInteger(chainGen) || chainGen < 1) throw sigchainInvalid(chain, "format");
   const links: SignedLink[] = [];
   let page: SigchainPage = first;
   let from = 1;
@@ -634,6 +636,8 @@ export function verifyUserSigchain(links: readonly SignedLink[], options: Verify
       verifySigners(link, [e.masterKey], "signature");
       // A hybrid Master Identity Key comes with an X-Wing User Key (the suite never mixes within one identity).
       if (e.masterKey.suite === "pq-hybrid" && e.userKey.kem !== "x-wing") throw sigchainInvalid("user", "suite", 1);
+      // `replaces` names the generation right before, with or without a pin (as for an org reset).
+      if (e.type === "recovery_reset" && (e.replaces.chainGen !== link.chainGen - 1 || !Number.isSafeInteger(e.replaces.seq) || e.replaces.seq < 1)) throw sigchainInvalid("user", "linkage", 1);
       if (e.type === "recovery_reset" && pin !== undefined && check.reset && !replacesFollowsPin(e.replaces, pin, false)) throw sigchainInvalid("user", "not-extending", 1);
       const masterKeyId = signingKeyId(e.masterKey);
       state = {
@@ -976,6 +980,10 @@ type OrgReset = Extract<OrgEvent, { type: "recovery_reset" }>;
  */
 export function checkResetShape(link: ParsedLink, e: OrgReset): void {
   const reject = (reason: E2eeSigchainReason) => sigchainInvalid("org", reason, link.seq);
+  // `replaces` names the head of the generation right before this one, whatever history the caller holds (first
+  // contact included: the reset alert must not show an inconsistent reference).
+  const r = e.replaces;
+  if (r.chainGen !== link.chainGen - 1 || !Number.isSafeInteger(r.seq) || r.seq < 1) throw reject("linkage");
   if (new Set(e.approvers).size !== e.approvers.length || e.approvers.includes(e.creatorUserId)) throw reject("event");
   if (link.signers.length !== 2 + e.approvers.length) throw reject("signature");
 }
@@ -1215,7 +1223,13 @@ function resetApprovers(link: ParsedLink, e: OrgReset, options: VerifyOrgOptions
   const prevGen = link.chainGen - 1;
   const prev = verifyOrg(options.previous, { orgId: options.orgId, ...(pin && pin.chainGen === prevGen ? { pin } : {}) }, true);
   if (prev.state.chainGen !== prevGen) throw reject("quorum");
-  if (!(e.replaces.chainGen === prev.state.chainGen && e.replaces.seq === prev.state.seq && e.replaces.hash.length === HASH_LENGTH && constantTimeEqual(e.replaces.hash, prev.state.head))) throw reject("quorum");
+  if (!(e.replaces.chainGen === prev.state.chainGen && e.replaces.seq === prev.state.seq && e.replaces.hash.length === HASH_LENGTH && constantTimeEqual(e.replaces.hash, prev.state.head))) {
+    // The replaced generation stops at a withheld link (a weakening policy change its pin has not confirmed): its
+    // real head is unknown here, and the cause is that decision, not the approvals. `previous` takes no
+    // `acceptPolicyChange`: verify that generation as the current chain with its pin and the confirmation, keep the
+    // returned pin and retry the reset with it.
+    throw reject(prev.withheldFrom !== undefined ? "policy" : "quorum");
+  }
   // The new generation's creator co-signs too: they count when they were an admin of the replaced generation with the
   // same Master Identity Key.
   const q = resetQuorum(prev.state.admins, e, link.seq);
