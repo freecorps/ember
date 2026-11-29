@@ -5,6 +5,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { createEngine, defineSchema, defineTable, makeIdMicros, mutationGeneric, queryGeneric, v, type E2eeEnvelope } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
+import { browse } from "../src/admin.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { shardStub } from "./helpers.ts";
 
@@ -64,6 +65,22 @@ describe(".e2ee() on DO SQLite", () => {
       // The sparse index over the encrypted field holds the document in clear only.
       tx((ctx) => ctx.db.insert("notes", { mailboxId: "mbx_1", folder: "in", _e2ee: env() }));
       expect((q((ctx) => ctx.db.query("notes").withIndex("by_body").collect()) as any[]).map((d) => d._id)).toEqual([plain]);
+    });
+  });
+
+  it("the admin browse's first page includes a compact row at _rowid 0", async () => {
+    await runInDurableObject(shardStub(`e2ee-browse-${crypto.randomUUID()}`), async (_inst, state) => {
+      // An engine that accepts any past id (maxIdAgeMs): `_creationTime` 0 is µs 0, `_rowid` 0.
+      const driver = new DoSqlDriver(state.storage);
+      const engine = createEngine({ schema, driver, functions: {}, maxIdAgeMs: Number.MAX_SAFE_INTEGER });
+      engine.migrate();
+      const zero = makeIdMicros("notes", 0, Math.random);
+      engine.runMutation(M((ctx) => ctx.db.insert("notes", { mailboxId: "mbx_1", folder: "in", body: "first" }, { id: zero })), {});
+      const later = engine.runMutation(M((ctx) => ctx.db.insert("notes", { mailboxId: "mbx_1", folder: "in", body: "second" })), {}).value;
+      const first = browse(driver, schema.manifest, "notes", null, 1) as { ok: true; rows: Array<{ _id: string }>; cursor: string | null };
+      expect(first.rows.map((r) => r._id)).toEqual([zero]);
+      const next = browse(driver, schema.manifest, "notes", String(first.cursor), 1) as { ok: true; rows: Array<{ _id: string }> };
+      expect(next.rows.map((r) => r._id)).toEqual([later]);
     });
   });
 });
