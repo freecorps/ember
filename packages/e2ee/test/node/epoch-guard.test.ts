@@ -162,7 +162,8 @@ describe("E2ee.epochTriggers: what counts as the same envelope, and composing", 
     const t = w.e2ee.epochTriggers(w.schema, { messages: [() => {}], other: () => {} });
     expect(Object.keys(t).sort()).toEqual(["messages", "other"]);
     expect(t.messages).toHaveLength(2);
-    expect((t.messages[0] as unknown as Record<symbol, unknown>)[Symbol.for("ember.e2ee.epochGuard")]).toBe(true);
+    const [g] = t.messages!;
+    expect((g as unknown as Record<symbol, unknown>)[Symbol.for("ember.e2ee.epochGuard")]).toBe(true);
     expect(t.other).toHaveLength(1);
     expect(w.e2ee.epochTriggers(["messages"]).messages).toHaveLength(1);
   });

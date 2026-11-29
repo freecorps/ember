@@ -42,7 +42,7 @@
  * SecureStore (`@freecorps/ember-react-native`), never in AsyncStorage.
  */
 import { unsafeRef, type LocalQueryRequest, type LocalQueryResult, type PendingMutationRecord, type PendingStorage, type QueryUpdate, type StorageAdapter, type SyncSpec } from "@freecorps/ember-client";
-import { e2eeMeta, type E2eeClient } from "./client-plugin.ts";
+import { e2eeMeta, type E2eeClient, type E2eeVerifiedOrg } from "./client-plugin.ts";
 import { hex } from "./crypto/bytes.ts";
 import { isE2eeEnvelope } from "./envelope.ts";
 import { assertBytes, invalidInput, isOwnErrorCode, policyRefused } from "./errors.ts";
@@ -145,11 +145,9 @@ async function revalidate(e2ee: E2eeClient, inner: PendingStorage, records: Pend
       out.push(r);
       continue;
     }
+    let next: PendingMutationRecord;
     try {
-      const args = await e2ee.reseal({ fn: r.fn, shard: r.shard }, r.args);
-      const next = { ...r, args };
-      await inner.put(next);
-      out.push(next);
+      next = { ...r, args: await e2ee.reseal({ fn: r.fn, shard: r.shard }, r.args) };
     } catch (e) {
       // Locked meanwhile: kept as it is (the server's guard refuses it if it is still stale).
       if (isOwnErrorCode(e, "E2eeLocked")) {
@@ -161,10 +159,37 @@ async function revalidate(e2ee: E2eeClient, inner: PendingStorage, records: Pend
       } finally {
         o.onRefused?.(r, isOwnErrorCode(e, "E2eeKeyMissing") ? policyRefused("epoch") : e);
       }
+      continue;
+    }
+    try {
+      // Stored back under the same mid BEFORE it is handed out: what the client sends is what a restart restores.
+      await inner.put(next);
+      out.push(next);
+    } catch {
+      // Not stored: the record on disk is still the old one, so the old one goes (the server's guard refuses it if it
+      // is still stale, and `e2eeRestoredMutations` seals it again). Never lost, never sent unstored.
+      out.push(r);
     }
   }
   return out;
 }
+
+/**
+ * What `e2eeRestoredMutations` shares with the storage wrapper it is given: removals of refused records held until
+ * their durable copy is stored, and the client's store of a replacement (by its envelope) awaited.
+ */
+type Coordination = { holds: Map<string, Promise<boolean>>; stored: WeakMap<object, () => void> };
+const COORDINATION = new WeakMap<PendingStorage, Coordination>();
+
+/** `value` without plaintext (`assertNoPlaintext`), as a boolean. */
+const clean = (e2ee: E2eeClient, value: unknown): boolean => {
+  try {
+    assertNoPlaintext(e2ee, value);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 /** The offline `StorageAdapter` `inner` with the E2EE boundary, search feed and epoch revalidation (module comment). */
 export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOfflineOptions): StorageAdapter {
@@ -172,16 +197,49 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
   if (!e2ee || !inner) throw invalidInput("offline", "type");
   const feeds = (o.search ?? []).map((s) => ({ ...s, fns: new Set(typeof s.fn === "string" ? [s.fn] : s.fn) }));
   const pending = inner.persistPending;
+  const co: Coordination = { holds: new Map(), stored: new WeakMap() };
   const persistPending: PendingStorage = {
     getClientId: () => pending.getClientId(),
     setClientId: (id) => pending.setClientId(id),
-    load: async () => revalidate(e2ee, pending, [...(await pending.load())], o),
-    put: (r) => {
-      assertSealedRecord(e2ee, r);
-      return pending.put(r);
+    load: async () => {
+      // The boundary holds on the way back too: a record with plaintext (written before this wrapper, or by a build
+      // without it) is removed from the disk and never handed out.
+      const kept: PendingMutationRecord[] = [];
+      for (const r of await pending.load()) {
+        let ok = true;
+        try {
+          assertSealedRecord(e2ee, r);
+        } catch (e) {
+          ok = false;
+          await Promise.resolve(pending.remove(r.mid)).catch(() => undefined);
+          o.onRefused?.(r, e);
+        }
+        if (ok) kept.push(r);
+      }
+      return revalidate(e2ee, pending, kept, o);
     },
-    remove: (mid) => pending.remove(mid),
+    put: (r) => {
+      // Refused synchronously, before the inner storage sees anything.
+      assertSealedRecord(e2ee, r);
+      const env = r.args?._e2ee;
+      const done = typeof env === "object" && env !== null ? co.stored.get(env) : undefined;
+      const p = pending.put(r);
+      if (!done) return p;
+      return Promise.resolve(p).then(done);
+    },
+    remove: async (mid) => {
+      // A refused restored record: removed only once its durable copy is stored (`e2eeRestoredMutations`).
+      const h = co.holds.get(String(mid));
+      if (h) {
+        co.holds.delete(String(mid));
+        if (!(await h)) return;
+      }
+      return pending.remove(mid);
+    },
   };
+  COORDINATION.set(persistPending, co);
+  // Local results: what the inner store holds must be ciphertext too (plaintext there: no local value, never shown).
+  const local = (r: LocalQueryResult | undefined): LocalQueryResult | undefined => (r && clean(e2ee, r.value) ? r : undefined);
   const adapter: StorageAdapter = {
     load: () => inner.load(),
     persistPending,
@@ -194,10 +252,13 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
       }
       return r;
     },
-    runQueryLocally: (req: LocalQueryRequest) => inner.runQueryLocally(req),
+    runQueryLocally: (req: LocalQueryRequest) => {
+      const r = inner.runQueryLocally(req);
+      return r && typeof (r as Promise<unknown>).then === "function" ? (r as Promise<LocalQueryResult | undefined>).then(local) : local(r as LocalQueryResult | undefined);
+    },
   };
   if (inner.sync) Object.defineProperty(adapter, "sync", { get: (): readonly SyncSpec[] | undefined => inner.sync, enumerable: true });
-  if (inner.watchQueryLocally) adapter.watchQueryLocally = (req: LocalQueryRequest, cb: (r: LocalQueryResult | undefined) => void, onError?: (e: Error) => void) => inner.watchQueryLocally!(req, cb, onError);
+  if (inner.watchQueryLocally) adapter.watchQueryLocally = (req: LocalQueryRequest, cb: (r: LocalQueryResult | undefined) => void, onError?: (e: Error) => void) => inner.watchQueryLocally!(req, (r) => cb(local(r)), onError);
   if (inner.setIdentity) adapter.setIdentity = (id) => inner.setIdentity!(id);
   if (inner.flush) adapter.flush = () => inner.flush!();
   if (inner.close) adapter.close = () => inner.close!();
@@ -209,40 +270,112 @@ export interface MutatingClient {
   mutation(ref: never, args: never, opts?: never): Promise<unknown>;
 }
 
+/** How many times a restored mutation is parked again after `E2eeStaleEpoch` before it is given up (`onRefused`). */
+const MAX_RETRIES = 3;
+const RETRY = /\.e2ee(\d+)$/;
+
 /**
  * `EmberClientOptions.onRestoredMutationResult` for E2EE (layer 3 of the module comment): a restored mutation the
- * server refused with `E2eeStaleEpoch` is sealed again under the current epoch (once unlocked, when it was refused
- * while locked) and sent as a new mutation (its result to `onResult`); not sealable again, it is dropped
- * (`onRefused`). Every other result goes to `onResult`.
+ * server refused with `E2eeStaleEpoch` is
+ * 1. PARKED at once: stored again as a new pending record (`<mid>.e2ee<n>`, its sealed args as they were) before
+ *    anything is awaited, and the client's removal of the refused record held until that copy is stored (with the
+ *    `storage` the client uses, `e2eeOfflineStorage`). A restart before the next step restores the copy (and the
+ *    refusal comes back here): never lost while it waits for an unlock that lives only in memory;
+ * 2. once unlocked: refused (`onRefused`, `E2eePolicyRefused { identity }`, nothing sent) when the unlocked user is not
+ *    the one that queued it (`record.identity.subject`; checked again right before it is sent); the org verified
+ *    again (`verifyOrg`) when the server's `current` epoch is newer than the one the client holds (still older after
+ *    that, or no `verifyOrg`: `onRefused` with the server's error, not sealed again under the same stale epoch);
+ * 3. sealed again (`reseal`) and sent as a NEW mutation (a refused one never ran); its result to `onResult`. The
+ *    parked copy is removed once the client has stored that new one (a crash in between restores both: the parked
+ *    one is refused again, and sealing it again writes the same document id with the same fields).
+ * Not sealable again (`E2eeKeyMissing`: a removed member) → `onRefused(record, E2eePolicyRefused { epoch })`; refused
+ * again with `E2eeStaleEpoch` (or parked `MAX_RETRIES` times across restarts) → `onRefused` with that error. Every
+ * other result goes to `onResult`. A record without `identity` (a storage that does not keep it) is not compared.
  */
 export function e2eeRestoredMutations(o: {
   e2ee: E2eeClient;
   client: () => MutatingClient;
+  /** The storage the client was given (`e2eeOfflineStorage(...)`), or its `persistPending`: where a refused record is parked. */
+  storage: Pick<StorageAdapter, "persistPending"> | PendingStorage;
+  /** The app's verification of the org (`E2eeClient.verifyOrg`'s callback), run when the server's epoch is newer. */
+  verifyOrg?: () => Promise<E2eeVerifiedOrg>;
   onRefused?: (record: PendingMutationRecord, error: unknown) => void;
   onResult?: (record: PendingMutationRecord, result: { ok: true; value: unknown } | { ok: false; error: unknown }) => void;
 }): (record: PendingMutationRecord, result: { ok: true; value: unknown } | { ok: false; error: unknown }) => void {
+  const pending: PendingStorage | undefined = (o.storage as Pick<StorageAdapter, "persistPending">)?.persistPending ?? (o.storage as PendingStorage | undefined);
+  if (!o.e2ee || typeof o.client !== "function" || typeof pending?.put !== "function") throw invalidInput("offline", "type");
+  const co = COORDINATION.get(pending);
+  const e2ee = o.e2ee;
   return (record, result) => {
-    const err = result.ok ? undefined : (result.error as { code?: unknown } | undefined);
+    const err = result.ok ? undefined : (result.error as { code?: unknown; data?: unknown } | undefined);
     if (!err || err.code !== "E2eeStaleEpoch") return void o.onResult?.(record, result);
+    // ---- synchronous (the client removes the refused record right after this returns): park it, hold the removal.
+    const m = RETRY.exec(String(record.mid));
+    const tries = m ? Number(m[1]) : 0;
+    if (tries >= MAX_RETRIES) return void o.onRefused?.(record, err);
+    const base = m ? String(record.mid).slice(0, m.index) : String(record.mid);
+    const parked: PendingMutationRecord = { ...record, mid: `${base}.e2ee${tries + 1}` };
+    const put = Promise.resolve()
+      .then(() => pending.put(parked))
+      .then(
+        () => parked.mid,
+        // Not stored: with the wrapper the refused record stays on disk instead (its removal is not let through).
+        () => (co ? record.mid : null),
+      );
+    co?.holds.set(String(record.mid), put.then((kept) => kept !== record.mid));
     void (async () => {
-      let args: Record<string, unknown>;
-      try {
+      const kept = await put;
+      const drop = async () => {
+        if (kept !== null) await Promise.resolve(pending.remove(kept)).catch(() => undefined);
+      };
+      const refuse = async (e: unknown) => {
+        await drop();
+        o.onRefused?.(record, e);
+      };
+      const mine = () => !record.identity || record.identity.subject === e2ee.getState().userId;
+      const current = typeof (err.data as { current?: unknown } | undefined)?.current === "number" ? ((err.data as { current: number }).current) : undefined;
+      for (;;) {
         // Refused while locked (the boot's usual case): sealed again once the user unlocks.
-        if (o.e2ee.locked) await nextUnlock(o.e2ee);
-        args = await o.e2ee.reseal({ fn: record.fn, shard: record.shard }, record.args);
-      } catch (e) {
-        o.onRefused?.(record, isOwnErrorCode(e, "E2eeKeyMissing") ? policyRefused("epoch") : e);
+        if (e2ee.locked) await nextUnlock(e2ee);
+        if (!mine()) return refuse(policyRefused("identity"));
+        let args: Record<string, unknown>;
+        try {
+          const st = e2ee.sealedEpoch(record.fn, record.args);
+          if (current !== undefined && st && (st.current ?? 0) < current) {
+            // The server knows a newer epoch: verify the org again, else this seals under the same stale epoch.
+            if (o.verifyOrg) await e2ee.verifyOrg(o.verifyOrg);
+            if ((e2ee.scopeEpoch(st.scope) ?? 0) < current) return refuse(err);
+          }
+          args = await e2ee.reseal({ fn: record.fn, shard: record.shard }, record.args);
+        } catch (e) {
+          // Locked meanwhile: wait for the next unlock.
+          if (isOwnErrorCode(e, "E2eeLocked")) continue;
+          return refuse(isOwnErrorCode(e, "E2eeKeyMissing") ? policyRefused("epoch") : e);
+        }
+        // ---- synchronous: whoever is unlocked now is who it is sent as.
+        if (e2ee.locked) continue;
+        if (!mine()) return refuse(policyRefused("identity"));
+        const env = args._e2ee as object;
+        let stored!: () => void;
+        const replaced = new Promise<void>((r) => (stored = r));
+        co?.stored.set(env, stored);
+        const sent = o.client().mutation(unsafeRef<"mutation">(record.fn) as never, args as never, { shard: record.shard } as never);
+        // The parked copy goes once the new record is stored (or, the store failing or unknown, once it settled).
+        void Promise.race([replaced, sent.then(noop, noop)]).then(drop);
+        try {
+          const value = await sent;
+          o.onResult?.(record, { ok: true, value });
+        } catch (e) {
+          if ((e as { code?: unknown } | null)?.code === "E2eeStaleEpoch") o.onRefused?.(record, e);
+          else o.onResult?.(record, { ok: false, error: e });
+        }
         return;
-      }
-      try {
-        const value = await o.client().mutation(unsafeRef<"mutation">(record.fn) as never, args as never, { shard: record.shard } as never);
-        o.onResult?.(record, { ok: true, value });
-      } catch (e) {
-        o.onResult?.(record, { ok: false, error: e });
       }
     })();
   };
 }
+
+const noop = (): void => undefined;
 
 // ------------------------------------------------------------------------------------------------ React Native
 
