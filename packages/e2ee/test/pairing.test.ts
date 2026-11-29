@@ -586,8 +586,10 @@ describe("no phantom device: the endings once the link may be in the chain", () 
   });
 
   it("E: its deadline during a pending append sends no abort; the append commits and E still reports the device", async () => {
-    const { u, held, n, e, abortsFrom } = await pair({ eTtl: 250 });
-    await settle(400); // E's deadline passed while the append is pending
+    // E's session leaves the handshake ample time under load (an E that expires BEFORE its append fails, which is
+    // right, but not this case); `pair` returns once the append started, so the deadline passes while it is pending.
+    const { u, held, n, e, abortsFrom } = await pair({ eTtl: 1_200 });
+    await settle(1_400); // E's deadline passed while the append is pending
     expect(abortsFrom("E")).toBe(0);
     expect(e.state()).toBe("transferring");
     held.release("commit");
@@ -599,11 +601,11 @@ describe("no phantom device: the endings once the link may be in the chain", () 
   it("N: `done` lost and a read that started before the commit: a miss is unknown, N reads again and completes", async () => {
     let reads = 0;
     const { u, held, n, e } = await pair({
-      nTtl: 200,
+      nTtl: 1_200, // ample for the handshake under load: the deadline must come after the co-signature
       drop: ["done"],
       verifiedUser: (uu) => () => (reads++, uu.state()),
     });
-    await settle(350); // N's deadline: it reads the chain while the append is still pending (no link yet)
+    await settle(1_400); // N's deadline: it reads the chain while the append is still pending (no link yet)
     const missed = reads;
     expect(missed).toBeGreaterThanOrEqual(2); // the xfer's read, then at least one reconciliation read that missed
     expect(n.state()).toBe("transferring"); // a miss is not an absence
@@ -649,7 +651,7 @@ describe("no phantom device: the endings once the link may be in the chain", () 
   it("N: a verifiedUser that never answers: result settles `unknown` within the window, keys handed over; cancel() after the co-signature too", async () => {
     let calls = 0;
     const { u, held, n, e } = await pair({
-      nTtl: 150,
+      nTtl: 1_200, // ample for the handshake under load: the deadline must come after the co-signature
       reconcileMs: 150,
       drop: ["done"],
       verifiedUser: (uu) => () => (calls++ === 0 ? uu.state() : new Promise<never>(() => undefined)),
