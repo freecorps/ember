@@ -117,4 +117,17 @@ describe("kt.relayed keeps a policy under the witness URL the relay used (CodeRa
     await w.t.advance(1500);
     expect(await status(w, "users")).toMatchObject({ treeSize: 1, gate: null, pending: 0 });
   });
+  it("overlapping relays: a policy read earlier never replaces one read later, whichever completion lands last (CodeRabbit)", async () => {
+    const w = await world({ witnessUrl: URL_, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
+    const policy = await w.witness.policy!();
+    const strict = { ...policy, updatesPerEpoch: 1 };
+    // The later read (stricter) completes first, then the earlier one (looser) lands.
+    await w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, outcome: { status: "ok", witnessSize: 0, policy: strict, policyReadAt: 2_000 }, witnessUrl: URL_ }, GLOBAL);
+    await w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, outcome: { status: "ok", witnessSize: 0, policy, policyReadAt: 1_000 }, witnessUrl: URL_ }, GLOBAL);
+    // The stricter bound is what the next batch composes by: two users, one update per epoch.
+    for (const id of ["ana", "bob"]) await as(w, id).mutation(w.api.chain.appendUser, { link: ktUser(id, w.t.now()).chain[0] }, GLOBAL);
+    await w.t.advance(1500);
+    expect((await status(w, "users")).treeSize).toBe(2);
+  });
 });

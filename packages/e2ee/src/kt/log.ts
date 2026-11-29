@@ -259,6 +259,8 @@ export const ktTables = {
     policy: v.optional(v.any()),
     /** The witness URL the policy came from: after a witness change, the old one's policy no longer applies. */
     policyUrl: v.optional(v.string()),
+    /** When the relay read that policy (its own clock): an older read never replaces a newer one (overlapping relays). */
+    policyReadAt: v.optional(v.number()),
     mismatch: v.optional(v.string()),
   }).index("by_log", ["logId"]),
 };
@@ -786,6 +788,8 @@ type RelayOutcome = {
   mismatch?: string;
   /** The witness answered, but not its policy (`GET /policy` failed or was malformed). */
   policyFailed?: boolean;
+  /** When `policy` was read (the action's clock). */
+  policyReadAt?: number;
 };
 
 /** Two STHs state the same head (size, roots, time, log key; the signature aside: a hybrid one is randomized). */
@@ -1066,8 +1070,11 @@ export const ktFunctions = {
       // its status, size, retry and policy stay as they are, and nothing is scheduled.
       if (a.witnessUrl !== undefined && a.witnessUrl !== url) return null;
       // The policy kept for the configured witness (one the relay read from another, earlier witness never replaces it).
-      const cached = r?.policy && r.policyUrl === url ? { policy: r.policy, policyUrl: r.policyUrl } : null;
-      const fresh = o.policy && a.witnessUrl !== undefined && (a.witnessUrl === url || !cached) ? { policy: o.policy, policyUrl: a.witnessUrl } : null;
+      const cached = r?.policy && r.policyUrl === url ? { policy: r.policy, policyUrl: r.policyUrl, ...(typeof r.policyReadAt === "number" ? { policyReadAt: r.policyReadAt } : {}) } : null;
+      // Overlapping relays of one log: a policy read before the one kept never replaces it (the batch's bounds come
+      // from the kept one), whichever completion lands last.
+      const older = cached !== null && typeof cached.policyReadAt === "number" && (o.policyReadAt === undefined || o.policyReadAt < cached.policyReadAt);
+      const fresh = o.policy && a.witnessUrl !== undefined && (a.witnessUrl === url || !cached) && !older ? { policy: o.policy, policyUrl: a.witnessUrl, ...(o.policyReadAt !== undefined ? { policyReadAt: o.policyReadAt } : {}) } : null;
       const keep = fresh ?? cached ?? {};
       const noPolicy = o.policyFailed === true && !(fresh && fresh.policyUrl === url) && !cached;
       let retryAt = r?.retryAt as number | undefined;
@@ -1095,7 +1102,8 @@ export const ktFunctions = {
         ...(o.witnessSize !== undefined ? { witnessSize: o.witnessSize } : {}),
         ...(retryAt !== undefined ? { retryAt } : {}),
         ...keep,
-        ...(o.mismatch ? { mismatch: o.mismatch } : {}),
+        // The mismatch goes with the policy it was computed from: a stale read keeps the kept policy's.
+        ...(fresh || !o.policy ? (o.mismatch ? { mismatch: o.mismatch } : {}) : typeof r?.mismatch === "string" ? { mismatch: r.mismatch } : {}),
       };
       if (r) db.replace(r._id, doc);
       else db.insert("kt_relay", doc);
@@ -1128,17 +1136,18 @@ export const ktFunctions = {
       if (w === "url" || w === "secret") outcome = { status: "config", reason: w };
       else if (w) {
         let size = 0;
-        let seen: { policy?: KtWitnessPolicy; mismatch?: string; policyFailed?: boolean } = {};
+        let seen: { policy?: KtWitnessPolicy; mismatch?: string; policyFailed?: boolean; policyReadAt?: number } = {};
         let adapts = false;
         try {
           if (w.policy) {
             // A witness whose `/policy` fails (or is malformed) is compared by its refusals; `kt.relayed` retries the
             // read with backoff while it keeps no policy for it (the batch waits for one).
+            const policyReadAt = Date.now();
             const policy = await w.policy().catch(() => undefined);
             const mismatch = policy ? ktPolicyMismatch(ktInstallPolicy(root), policy) : null;
             // Bounds the batch and relay harden by (`ktHardenedLimits`) only inform: `ok`, never a `config` retried.
             adapts = policy !== undefined && mismatch !== null && HARDENING.has(mismatch) && ktHardenedLimits(ktLimitsOf(cfg), policy) !== null;
-            seen = { ...(policy ? { policy } : { policyFailed: true }), ...(mismatch ? { mismatch } : {}) };
+            seen = { ...(policy ? { policy, policyReadAt } : { policyFailed: true }), ...(mismatch ? { mismatch } : {}) };
           }
           const mismatch = adapts ? undefined : seen.mismatch;
           const theirs = await w.highest(a.logId);

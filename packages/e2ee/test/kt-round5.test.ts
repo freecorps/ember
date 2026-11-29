@@ -75,6 +75,21 @@ describe("extendSigchainPrefix: the refused link's position (re-check 4, CodeRab
   });
 });
 
+describe("extendSigchainPrefix: a link refused before an unparseable one reports its own seq (CodeRabbit)", () => {
+  it("seq 2 valid, seq 3 with the wrong key version, seq 4 junk: failedIndex 1 and failedSeq 3", () => {
+    const bea = ktUser("bea");
+    const base = bea.chain.length;
+    const cp = extendSigchain(null, "user", "bea", bea.chain);
+    const valid = append(bea.chain, "user", "bea", { type: "rotate_user_key", userKey: kem, keyVersion: cp.chain === "user" ? cp.userKeyVersion + 1 : 2 }, [signer(bea.master)]);
+    const wrong = append(bea.chain, "user", "bea", { type: "rotate_user_key", userKey: kem, keyVersion: 99 }, [signer(bea.master)]);
+    const junk: SignedLink = { body: new Uint8Array([1, 2, 3]), sigs: [new Uint8Array(64)] };
+    const r = extendSigchainPrefix(cp, "user", "bea", [valid, wrong, junk], { earlyExit: true });
+    // Before the fix the parse pass's seq (that of the junk link, base + 3) went with the refusal of seq base + 2.
+    expect(r).toMatchObject({ ok: false, failedIndex: 1, failedSeq: base + 2 });
+    expect(!r.ok && r.prefix).toEqual(extendSigchain(cp, "user", "bea", [valid]));
+  });
+});
+
 describe("the checkpoint-size cut is the real size's (CodeRabbit)", () => {
   // acme near the cap: ~60 scopes of ~24.5 KB (4090 control characters each), and an admin bob.
   const ana = makeUser("ana");
@@ -85,8 +100,10 @@ describe("the checkpoint-size cut is the real size's (CodeRabbit)", () => {
   const scope = (chain: SignedLink[], i: number, n = 4090) => ev(chain, { type: "create_scope", scope: `${i}${"\u0001".repeat(n)}`, epoch: 1, publicKey: kem, corporate: false });
   ev(org.chain, { type: "add_admin", userId: "bob", masterKey: pub(classic) });
   let i = 0;
-  while (ktCheckpointBytes(extendSigchain(null, "org", "acme", org.chain)) < KT_CHECKPOINT_MAX_BYTES - 40_000) scope(org.chain, i++);
-  const cp = extendSigchain(null, "org", "acme", org.chain);
+  // Extended one link at a time (each fixture link verified once).
+  let grown = extendSigchain(null, "org", "acme", org.chain);
+  while (ktCheckpointBytes(grown) < KT_CHECKPOINT_MAX_BYTES - 40_000) grown = extendSigchain(grown, "org", "acme", [scope(org.chain, i++)]);
+  const cp = grown;
   const old = { chainGen: 1, latestSeq: cp.seq };
   /** bob's key swapped between hybrid and classic `n` times (the bound counts every hybrid key in full: ~2 KB each). */
   const swaps = (n: number) => {

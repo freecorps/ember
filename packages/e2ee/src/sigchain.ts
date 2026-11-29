@@ -1628,7 +1628,9 @@ export function extendSigchainPrefix(
     try {
       checkpoint = good === 0 ? null : base.chain === "user" ? extendUser(base, parsed.slice(0, good), o, track) : extendOrg(base, parsed.slice(0, good), o, track);
     } catch (x) {
+      // An earlier link than the unparseable one was refused: its own seq, not the one the parse pass expected.
       pos = offset + track.failedAt;
+      expectedSeq = undefined;
       throw x;
     }
     if (refusal !== null) {
