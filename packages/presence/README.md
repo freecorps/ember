@@ -90,14 +90,20 @@ room.close();
 ```ts
 // ember.config.ts: the shard checks only the ciphertext's shape
 defineApp({ channels: { "room:*": encryptedChannel({ authorize: (identity) => identity !== null }) } });
-// client: the room key is the room's Scope Key (from the E2EE keyring), by epoch
-const room = new Presence(encryptedChannels(client, { key: (room, epoch) => keyring.roomKey(room, epoch) }), "room:42", { state: { name: "Ana" } });
+// client: the room key is the room's Scope Key (from the E2EE keyring), by epoch; `user`: this client's own user id
+// (from its session, never from the shard)
+const room = new Presence(encryptedChannels(client, { user: session.userId, key: (room, epoch) => keyring.roomKey(room, epoch) }), "room:42", { state: { name: "Ana" } });
 ```
 
 Every payload (typing, cursors) and member state is AES-256-GCM under a key derived from the room key and the room
-name, with a fresh IV and the room, kind and epoch in the AAD. The shard relays ciphertext; it still sees who is in
-which room, when, and how big each message is, and it can drop or replay a message within the room (ephemeral data).
-A member without the key sees the others with `state: undefined` and none of their messages.
+name, with a fresh IV and the room, kind, epoch and **sender** (`user`) in the AAD: a receiver opens it only as the
+member the shard says sent it, so the shard cannot show Ana's state or cursor as Bia's. Only the room's current epoch
+opens, plus the previous one for `epochGraceMs` (default 30 s) after this client sees the epoch move: a member removed
+at a rotation, who keeps the old key, cannot speak in the room; a client re-seals its own state under the new epoch.
+
+The shard relays ciphertext; it still sees who is in which room, when, and how big each message is, and it can drop
+or replay a message of the same sender within the room and epoch (ephemeral data), or show it as another connection
+of that same user. A member without the key sees the others with `state: undefined` and none of their messages.
 
 ## What you get
 

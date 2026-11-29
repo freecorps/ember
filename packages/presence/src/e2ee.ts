@@ -4,18 +4,24 @@
 //   // ember/ember.config.ts: the shard checks only the envelope's shape (it never sees a cursor or a name)
 //   defineApp({ channels: { "room:*": encryptedChannel({ authorize: (identity) => identity !== null }) } });
 //   // client: the room key is the room's Scope Key from the E2EE keyring (`@freecorps/ember-e2ee`), by epoch
-//   const source = encryptedChannels(client, { key: (room, epoch) => keyring.roomKey(room, epoch) });
+//   const source = encryptedChannels(client, { user: session.userId, key: (room, epoch) => keyring.roomKey(room, epoch) });
 //   const presence = new Presence(source, "room:42", { state: { name: "Ana" } });
 //
 // Each payload and each member state is AES-256-GCM under `HKDF-SHA256(roomKey, salt = "ember-presence:v1", info =
 // channel name)` with a fresh random 96-bit IV, AAD = `"ember-presence:v1" ‖ 0x00 ‖ kind ‖ 0x00 ‖ channel name ‖ 0x00 ‖
-// epoch` (kind: `msg` or `state`): a ciphertext moved to another room, kind or epoch does not open. On the wire:
-// `{ c: "<epoch>.<base64url(iv ‖ ct)>" }`. A message that does not open (another key, tampered) is dropped.
+// epoch ‖ 0x00 ‖ sender` (kind: `msg` or `state`; sender: `u:<user id>`, or `-` for an anonymous member): a ciphertext
+// moved to another room, kind, epoch or SENDER does not open. The sender is the user id this client knows from its own
+// session (`user`), never what the shard reports; a receiver checks it against the member the shard says sent it
+// (`m.user`), so the shard cannot show Ana's state or cursor as Bia's. Only the room's current epoch opens (plus the
+// previous one for `epochGraceMs` after this client sees the epoch move): a member removed at a rotation, who keeps
+// the old key, cannot speak in the room. On the wire: `{ c: "<epoch>.<base64url(iv ‖ ct)>" }`. A message that does not
+// open (another key, epoch or sender, tampered) is dropped.
 //
 // What the shard still sees: who is in which room and when (the channel name, the members' identities from their
 // tokens), the size and timing of each message (a cursor move is a small message; pad your state if its length
-// matters). It can drop, delay or replay a message within the same room and epoch (ephemeral data: a replayed cursor is
-// a stale position); it cannot read or forge one. WebCrypto only (browsers, Workers, React Native with a polyfill).
+// matters). It can drop, delay or replay a message of the same sender within the same room and epoch (ephemeral data:
+// a replayed cursor is a stale position), and attribute it to another connection of that same user; it cannot read,
+// forge or re-attribute one to another user. WebCrypto only (browsers, Workers, React Native with a polyfill).
 
 import { v } from "@freecorps/ember-values";
 import type { ChannelDefinition, ChannelRequest, Identity } from "@freecorps/ember-server";
@@ -32,9 +38,12 @@ export const ENCRYPTED_STATE_MAX = 500;
 type Sealed = { c: string };
 const sealedV = (max: number) => v.object({ c: v.string().max(max) });
 
-/** The channel definition of an encrypted room: payload and state are `{ c }` ciphertexts. */
+/**
+ * The channel definition of an encrypted room: payload and state are `{ c }` ciphertexts. The state is optional: a
+ * member joins without one (the client sends its sealed state once it is sealed, a `join` again).
+ */
 export function encryptedChannel(o: { authorize: (identity: Identity | null, channel: ChannelRequest) => boolean }): ChannelDefinition {
-  return { authorize: o.authorize, payload: sealedV(ENCRYPTED_PAYLOAD_MAX), state: sealedV(ENCRYPTED_STATE_MAX) } as ChannelDefinition;
+  return { authorize: o.authorize, payload: sealedV(ENCRYPTED_PAYLOAD_MAX), state: v.optional(sealedV(ENCRYPTED_STATE_MAX)) } as ChannelDefinition;
 }
 
 /** The room key for `epoch` (the current one when `epoch` is undefined), or null when this client has none. */
@@ -42,6 +51,13 @@ export type RoomKeys = (room: string, epoch?: number) => { epoch: number; key: U
 
 export interface EncryptedChannelsOptions {
   key: RoomKeys;
+  /**
+   * This client's user id as its own session knows it (the `sub` of its token; null when anonymous), bound into every
+   * ciphertext it seals. Never take it from the shard (`members()`/`self()`): the shard would then pick the identity.
+   */
+  user: string | null;
+  /** How long the previous epoch still opens after this client sees the room's epoch move (default 30 s; 0: never). */
+  epochGraceMs?: number;
   /** A message or state that did not open (another key, tampered, malformed). Default: ignored. */
   onDropped?: (room: string, kind: "msg" | "state") => void;
 }
@@ -58,7 +74,23 @@ const fromB64url = (s: string): Uint8Array<ArrayBuffer> => {
   return out;
 };
 
-const aad = (kind: "msg" | "state", room: string, epoch: number) => enc.encode(`${LABEL}\0${kind}\0${room}\0${epoch}`);
+const who = (user: string | null) => (user === null ? "-" : `u:${user}`);
+const aad = (kind: "msg" | "state", room: string, epoch: number, sender: string | null) => enc.encode(`${LABEL}\0${kind}\0${room}\0${epoch}\0${who(sender)}`);
+
+const DEFAULT_EPOCH_GRACE_MS = 30_000;
+/** Per room: the current epoch this client last saw and when it moved (`-Infinity`: seen at start, no grace). */
+type Epochs = Map<string, { epoch: number; movedAt: number }>;
+function noteCurrent(epochs: Epochs, room: string, epoch: number): void {
+  const e = epochs.get(room);
+  if (!e) epochs.set(room, { epoch, movedAt: Number.NEGATIVE_INFINITY });
+  else if (epoch > e.epoch) epochs.set(room, { epoch, movedAt: Date.now() });
+}
+/** Only the current epoch, or the previous one inside the grace window. */
+function acceptable(epochs: Epochs, room: string, epoch: number, graceMs: number): boolean {
+  const e = epochs.get(room);
+  if (!e) return false;
+  return epoch === e.epoch || (epoch === e.epoch - 1 && Date.now() - e.movedAt < graceMs);
+}
 
 /** The AES key of a room (cached per key bytes and room). */
 const keys = new WeakMap<Uint8Array, Map<string, Promise<CryptoKey>>>();
@@ -77,30 +109,34 @@ function roomKey(raw: Uint8Array, room: string): Promise<CryptoKey> {
   return k;
 }
 
-async function seal(o: EncryptedChannelsOptions, room: string, kind: "msg" | "state", value: unknown): Promise<Sealed> {
+async function seal(o: EncryptedChannelsOptions, epochs: Epochs, room: string, kind: "msg" | "state", value: unknown): Promise<Sealed & { epoch: number }> {
   const k = await o.key(room);
   if (!k) throw new Error("presence e2ee: no room key");
+  noteCurrent(epochs, room, k.epoch);
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad(kind, room, k.epoch) }, await roomKey(k.key, room), enc.encode(JSON.stringify(value))));
+  const ct = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad(kind, room, k.epoch, o.user) }, await roomKey(k.key, room), enc.encode(JSON.stringify(value))));
   const out = new Uint8Array(12 + ct.length);
   out.set(iv);
   out.set(ct, 12);
-  return { c: `${k.epoch}.${b64url(out)}` };
+  return { c: `${k.epoch}.${b64url(out)}`, epoch: k.epoch };
 }
 
-/** The value of a sealed payload, or undefined when it does not open. */
-async function open(o: EncryptedChannelsOptions, room: string, kind: "msg" | "state", x: unknown): Promise<{ value: unknown } | undefined> {
+/** The value of a payload sealed by `sender` (who the shard says sent it), or undefined when it does not open. */
+async function open(o: EncryptedChannelsOptions, epochs: Epochs, room: string, kind: "msg" | "state", x: unknown, sender: string | null): Promise<{ value: unknown; epoch: number } | undefined> {
   try {
     const c = (x as Partial<Sealed> | null)?.c;
     const m = typeof c === "string" ? /^(\d{1,15})\.([A-Za-z0-9_-]+)$/.exec(c) : null;
-    if (!m) return undefined;
+    if (!m || (sender !== null && typeof sender !== "string")) return undefined;
     const epoch = Number(m[1]);
+    const cur = await o.key(room);
+    if (cur) noteCurrent(epochs, room, cur.epoch);
+    if (!acceptable(epochs, room, epoch, o.epochGraceMs ?? DEFAULT_EPOCH_GRACE_MS)) return undefined;
     const k = await o.key(room, epoch);
     if (!k || k.epoch !== epoch) return undefined;
     const bytes = fromB64url(m[2]!);
     if (bytes.length < 28) return undefined;
-    const plain = await globalThis.crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.subarray(0, 12), additionalData: aad(kind, room, epoch) }, await roomKey(k.key, room), bytes.subarray(12));
-    return { value: JSON.parse(dec.decode(plain)) };
+    const plain = await globalThis.crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.subarray(0, 12), additionalData: aad(kind, room, epoch, sender) }, await roomKey(k.key, room), bytes.subarray(12));
+    return { value: JSON.parse(dec.decode(plain)), epoch };
   } catch {
     return undefined;
   }
@@ -112,12 +148,18 @@ async function open(o: EncryptedChannelsOptions, room: string, kind: "msg" | "st
  * been opened yet (or does not open) are listed with `state: undefined`.
  */
 export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOptions): ChannelSource {
+  if (o.user !== null && (typeof o.user !== "string" || o.user === "")) throw new Error("presence e2ee: `user` is this client's user id (or null when anonymous)");
+  const epochs: Epochs = new Map();
   return {
     channel<T = unknown, S = unknown>(name: string, opts: ChannelOptions<S> = {}): Channel<T, S> {
       const raw = client.channel<Sealed, Sealed>(name, { ...(opts.shard !== undefined ? { shard: opts.shard } : {}) });
       let queue: Promise<unknown> = Promise.resolve();
       const changeListeners = new Set<() => void>();
-      const states = new Map<string, { value: S } | null>();
+      // Opened member states by (sender, ciphertext); pruned to what the members hold now (N4).
+      const states = new Map<string, { value: S; epoch: number } | null>();
+      const stateKey = (user: string | null, c: string) => `${who(user)}\0${c}`;
+      let lastState: { value: S } | undefined;
+      let sealedEpoch = -1;
       let snapRaw: readonly ChannelMember<Sealed>[] | null = null;
       let snapVersion = -1;
       let version = 0;
@@ -132,21 +174,44 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
         }
       };
       const setState = (state: S) => {
-        queue = queue.then(async () => raw.setState(await seal(o, name, "state", state))).catch(() => undefined);
+        lastState = { value: state };
+        queue = queue
+          .then(async () => {
+            const sealed = await seal(o, epochs, name, "state", state);
+            sealedEpoch = sealed.epoch;
+            raw.setState({ c: sealed.c });
+          })
+          .catch(() => undefined);
       };
       if (opts.state !== undefined) setState(opts.state);
+      /** After a rotation this client's own state is sealed again under the new epoch (the old one stops opening). */
+      const resealIfMoved = () => {
+        const e = epochs.get(name);
+        if (lastState && e && sealedEpoch >= 0 && e.epoch > sealedEpoch) {
+          sealedEpoch = e.epoch;
+          setState(lastState.value);
+        }
+      };
       const learn = () => {
+        const live = new Set<string>();
         for (const m of raw.members()) {
           const c = m.state?.c;
-          if (typeof c !== "string" || states.has(c)) continue;
-          states.set(c, null);
-          void open(o, name, "state", m.state).then((r) => {
-            if (r) states.set(c, { value: r.value as S });
+          if (typeof c !== "string") continue;
+          const k = stateKey(m.user, c);
+          live.add(k);
+          if (states.has(k)) continue;
+          states.set(k, null);
+          void open(o, epochs, name, "state", m.state, m.user).then((r) => {
+            // Pruned meanwhile (the member left or changed state): not cached again.
+            if (!states.has(k)) return;
+            if (r) states.set(k, { value: r.value as S, epoch: r.epoch });
             else o.onDropped?.(name, "state");
+            resealIfMoved();
             version++;
             fire();
           });
         }
+        for (const k of states.keys()) if (!live.has(k)) states.delete(k);
       };
       const offChange = raw.onChange(() => {
         learn();
@@ -163,22 +228,25 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
           if (members === snapRaw && snapVersion === version) return snap;
           snapRaw = members;
           snapVersion = version;
+          const grace = o.epochGraceMs ?? DEFAULT_EPOCH_GRACE_MS;
           snap = members.map((m) => {
-            const s = typeof m.state?.c === "string" ? states.get(m.state.c) : undefined;
-            return { id: m.id, user: m.user, self: m.self, state: s ? s.value : undefined };
+            const s = typeof m.state?.c === "string" ? states.get(stateKey(m.user, m.state.c)) : undefined;
+            // A state opened earlier under an epoch that no longer opens is not shown.
+            return { id: m.id, user: m.user, self: m.self, state: s && acceptable(epochs, name, s.epoch, grace) ? s.value : undefined };
           });
           return snap;
         },
         publish: (data: T) => {
           if (raw.status() !== "joined") return false;
-          queue = queue.then(async () => raw.publish(await seal(o, name, "msg", data))).catch(() => undefined);
+          queue = queue.then(async () => raw.publish({ c: (await seal(o, epochs, name, "msg", data)).c })).catch(() => undefined);
           return true;
         },
         setState,
         subscribe: (listener: (m: ChannelMessage<T>) => void) =>
           raw.subscribe((m) => {
-            void open(o, name, "msg", m.data).then((r) => {
+            void open(o, epochs, name, "msg", m.data, m.user).then((r) => {
               if (!r) return o.onDropped?.(name, "msg");
+              resealIfMoved();
               listener({ data: r.value as T, from: m.from, user: m.user });
             });
           }),
