@@ -40,6 +40,7 @@ async function bundle(entry: string) {
  *   against CI's numbers. `errors.ts` grew (the PR 5 reasons, `E2eeLocked { result }`) and every entry that pulls it
  *   grew with it: on CI /sigchain 45 096 B (past 44 KiB) -> 46 KiB; /seal 36 523 B and root 38 058 B (3.5% left) ->
  *   38 and 39.5 KiB. The others keep more than 4% on CI.
+ * PR 8: /files 20.3 KiB (sealing, opening, ranges, upload; AES-GCM, HKDF and SHA-256 only, no HPKE or scrypt).
  */
 const KiB = 1024;
 const CEILINGS = {
@@ -58,6 +59,7 @@ const CEILINGS = {
   rn: 48 * KiB,
   client: 63 * KiB,
   multitab: 41 * KiB,
+  files: 22.5 * KiB,
 } as const;
 
 const report = (name: string, b: { bytes: number; gzip: number }) => console.log(`${name}: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip (${b.gzip} B)`);
@@ -86,6 +88,7 @@ describe("bundle size", () => {
     ["@freecorps/ember-e2ee/rn (everything)", `export * from "@freecorps/ember-e2ee/rn";`, CEILINGS.rn],
     ["@freecorps/ember-e2ee/client (everything)", `export * from "@freecorps/ember-e2ee/client";`, CEILINGS.client],
     ["@freecorps/ember-e2ee/multitab", `export * from "@freecorps/ember-e2ee/multitab";`, CEILINGS.multitab],
+    ["@freecorps/ember-e2ee/files (everything)", `export * from "@freecorps/ember-e2ee/files";`, CEILINGS.files],
   ] as const)("%s stays under its ceiling", async (name, src, ceiling) => {
     const b = await bundle(src);
     report(name, b);
