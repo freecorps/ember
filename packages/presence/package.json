@@ -38,6 +38,11 @@
       "@freecorps/ember-source": "./src/react.ts",
       "types": "./dist/react.d.ts",
       "default": "./dist/react.js"
+    },
+    "./e2ee": {
+      "@freecorps/ember-source": "./src/e2ee.ts",
+      "types": "./dist/e2ee.d.ts",
+      "default": "./dist/e2ee.js"
     }
   },
   "files": [
