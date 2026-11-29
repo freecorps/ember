@@ -49,6 +49,17 @@ export const send = mutation({
 - Cost: **one audit row per audited write** (plus its index entries: `by_at`, `by_table_doc`, `by_actor`), in the
   shard of the mutation. To keep other triggers on an audited table: `users: [auditTriggers(...).users, mine]`.
 
+## E2EE tables
+
+`_e2ee` is never stored: a row keeps its summary `{ __e2ee: 1, scope, epoch, wkm, bytes, kc }` (`kc`: the first 8 bytes
+of the key commitment, so a re-seal shows as a change), and blind indexes (`_bi_*`) are `"[redacted]"`. For a mixed
+(`optional`) table, `e2eeAuditRedactor({ fields })` also redacts the encrypted fields of its plaintext documents, and
+summarizes an envelope nested in any value:
+
+```ts
+auditTriggers(components.audit, { tables: { messages: e2eeAuditRedactor({ fields: ["subject", "body"] }) } });
+```
+
 ## Reading
 
 - `auditLog.list(ctx, { table?, docId?, actor?, op?, from?, to?, paginationOpts })`: newest first, through one index

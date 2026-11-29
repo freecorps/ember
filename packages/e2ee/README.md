@@ -31,6 +31,7 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/backup` | `.ember-backup`: streaming encrypted export with a signed manifest, verified restore. | ~53 KiB gzip |
 | `@freecorps/ember-e2ee/rn` | React Native / Expo: `secureStoreLocalSlot` (SecureStore), `forceNobleCrypto`, `cryptoSupport`. | ~43 KiB gzip |
 | `@freecorps/ember-e2ee/client` | The `EmberClient` plugin (`e2eeClient`): the app reads and writes plaintext, the wire and storage hold envelopes; `e2eeMeta`, `share`, provenance, `lock()`; the `legacy_import` set's proofs, `waitForKtCoverage`, `monitorOwnLink`. | ~57 KiB gzip |
+| `@freecorps/ember-e2ee/files` | Encrypted files in R2 (PR 8): 1 MiB AEAD chunks, the File DEK inside the document (`E2eeFileRef`, `e2eeFileRefValidator`), streaming seal/open, range reads, multipart upload, client thumbnails. | ~20 KiB gzip |
 | `@freecorps/ember-e2ee/multitab` | `e2eeMultiTab`: one unlock for every tab of an origin, in RAM (`BroadcastChannel`), and `lock()` in all of them. | ~37 KiB gzip |
 | `@freecorps/ember-e2ee/react` | `E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, `useE2eeMeta`; TanStack cache purge for `@freecorps/ember-react-query`. | |
 | `@freecorps/ember-e2ee/kt` | Key Transparency for clients: `verifyUserWithKt` / `verifyOrgWithKt` (map proof under a witnessed STH), `httpWitness`, gossip, the formats. | ~45 KiB gzip |
@@ -508,6 +509,52 @@ e2ee.lock(); // keys zeroized, decrypted cache purged, every shown value becomes
 - **React**: `<E2eeProvider e2ee={e2ee} queryClient={queryClient} locked={<Unlock />}>`; with
   `@freecorps/ember-react-query`, each lock removes Ember queries from TanStack's cache (it holds decrypted values:
   do not persist them).
+
+## Encrypted files (PR 8, `/files`)
+
+A file is sealed on the client with a fresh **File DEK** and uploaded as opaque bytes (`application/vnd.ember.e2ee-file`).
+The key, the name, the MIME type and a thumbnail live in the **document**, inside its encrypted fields, as an
+`E2eeFileRef`; its `id` is a `v.file()`, so the client plugin binds it in `_e2ee.files` and the server keeps counting it
+(refcount, GC) without ever seeing the key.
+
+```ts
+// schema: the reference is an encrypted field like any other
+attachments: defineTable({ owner: v.string(), title: v.string(), file: e2eeFileRefValidator })
+  .e2ee({ mode: "required", scope: "org", fields: ["title", "file"] }),
+
+// client: seal + upload (one request up to 32 MiB sealed, multipart above, never the whole file in memory)
+const thumb = await makeThumbnail(file).catch(() => undefined);           // on the client, never the server
+const ref = await uploadEncryptedFile(client, file, { mutation: api.files.generateUploadUrl, name: file.name, type: file.type, ...(thumb ? { thumb } : {}) });
+await client.mutation(api.attachments.add, { owner, title, file: ref });   // the plugin seals { title, file }
+
+// read: whole (checks every chunk and the object's SHA-256) or just a range (only the chunks it covers)
+const bytes = await openFileBytes(new Uint8Array(await (await fetch(url)).arrayBuffer()), ref);
+const head = await fetchFileRange(url, ref, 0, 64 * 1024);
+```
+
+- **Format `EMBERF2`:** a 68-byte header (`fid`, chunk size, size, key commitment) then chunks of 1 MiB + 16 bytes.
+  Chunk `i` is AES-256-GCM under a per-file key derived from the File DEK and `fid`, nonce `(i, last)`, AAD = file id,
+  index, chunk count, the last flag and the header's hash: reordering, truncation, a dropped last chunk, a chunk of
+  another file or a flipped bit all fail as `E2eeDecryptFailed { stage: "file" }`.
+- **Sharing is O(1):** share the document (`share`, one grant row) and the grantee gets the reference, so the file.
+  Nothing is re-uploaded or re-encrypted.
+- **Who can forge:** a holder of the File DEK (a member, a grantee) can make chunks that authenticate. A full read also
+  checks `sha256` (in the document, which only a Scope Key holder can change); a range read cannot (it never sees the
+  whole object).
+- **GC:** deleting the document (or re-sealing it without the file) releases the refcount; the shard's GC removes the
+  object after its grace.
+- PR 7's server-side runner seals bare `v.file()` fields in its own format (`EMBERF1`, a scope-key envelope per chunk);
+  `sealedFileFormat` tells them apart. Moving the runner to `EMBERF2` is a follow-up.
+
+### Components (PR 8)
+
+Each official component integration is an opt-in entry point of that component, so an app that does not use E2EE
+loads none of it: `@freecorps/ember-email/e2ee` (zero-access inbound, `#k=` link emails), `@freecorps/ember-agent/e2ee`
+(`zeroAccessHistory`), `@freecorps/ember-presence/e2ee` (encrypted rooms), `@freecorps/ember-push/sender` (sender →
+device sealing, blind wake-up). `@freecorps/ember-audit`, `@freecorps/ember-webhooks` and `@freecorps/ember-sentry`
+never record an envelope, a blind index or a `#k=` key. The dashboard badges sealed documents, refuses to edit their
+encrypted fields, and shows this component's state (read-only) on its own screen. Details:
+[contracts.md "E2EE: arquivos e componentes"](../../docs/design/contracts.md).
 
 ## Primitives (`/crypto`)
 

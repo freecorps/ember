@@ -67,6 +67,13 @@ import { init, captureException } from "@freecorps/ember-sentry/client";
 init({ dsn: "https://k7f3a9c2e1d04b58@app.example.com/sentry/web", release: "web@1.2.3" }); // also hooks error / unhandledrejection
 ```
 
+## E2EE material never reaches an event
+
+Every event is scrubbed before it is queued, whatever the SDK or the app attached (extra, contexts, breadcrumbs,
+request): an `E2eeEnvelope` (or its JSON in a string) and any `_e2ee` become `"[e2ee]"`, blind indexes (`_bi_*`)
+`"[Filtered]"`, and a link key in a URL fragment `#k=[Filtered]`. `scrubE2ee` is also exported (root and `/client`) to
+use in an SDK's `beforeSend`.
+
 ## Source maps
 
 Upload the maps of each release from CI:

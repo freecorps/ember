@@ -183,6 +183,24 @@ holds the title, subtitle, body and data. It is ported from Freecorps Brigade's 
 
 Device side: [`@freecorps/ember-expo-push`](../expo-push/README.md).
 
+### Sender → device and blind wake-up: `@freecorps/ember-push/sender`
+
+The section above seals on the **server**. For content the server must never see, the **sender's client** seals for
+the recipient's device keys and sends only envelopes:
+
+```ts
+// sender's client (WebCrypto): public keys of the recipient's devices, never their tokens
+const sealedFor = await sealForDevices(recipientKeys, { title: "Ana", body: "Proposta revisada" });
+await client.mutation(api.chat.notify, { to: userId, sealedFor });
+// server: forwards them; title/body/data are never sent alongside, devices without an envelope get the fallback
+push.send(ctx, [userId], { sealedFor, urgency: "high" });
+// or no content at all: the app wakes and syncs `scope` itself
+push.send(ctx, [userId], wakeUpMessage({ scope: "mailbox:support" }));   // device: wakeUpScope(notification.data)
+```
+
+Device push keys are P-256 keys the devices registered, served by the server, not in the user's sigchain: this protects
+against APNs/FCM and a server that only reads; a server that actively swaps a key can read what is sealed to it.
+
 ## Tests
 
 `bun run test` in this folder:

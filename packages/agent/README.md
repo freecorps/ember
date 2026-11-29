@@ -134,6 +134,23 @@ Failed messages are skipped, and a tool exchange is never cut in half.
 `searchIndex` (needs `{ search: true }`). Vector search is not offered: the component's tables would need an embedding model and dimensions
 fixed at install. Use your own `vectorIndex` in a tool if you need it.
 
+## Zero-access history: `@freecorps/ember-agent/e2ee`
+
+```ts
+import { zeroAccessHistory } from "@freecorps/ember-agent/e2ee";
+const assistant = new Agent(components.agent, { ..., zeroAccessHistory: zeroAccessHistory({ key: (ctx, { threadId }) => ctx.runQuery(internal.keys.threadKey, { threadId }) }) });
+```
+
+When a turn finishes (success, failure or abort), each of its messages is sealed to the thread's scope **public** key
+(`hpke-*`) into `sealed`; `text` becomes empty and `parts` keeps only its file parts (their refcounts). The client opens
+them with `openAgentMessage(message, { key, scope, shard })`. Label these threads **zero-access, never E2EE**
+(`AgentMessage.zeroAccess`):
+- the model provider and the Worker see the prompt and the answer in transit;
+- while the turn runs, the prompt, the deltas and the answer are in clear in the shard; point-in-time recovery (30 days)
+  and FTS segments not yet merged may keep them for a while;
+- sealed messages give the model no context in later turns: the client opens them and resends what the model should see;
+- file parts (uploads) stay as they were (encrypt them with `@freecorps/ember-e2ee/files` before attaching).
+
 ## Models
 
 - `workersAi(model, { binding?, gateway?, stream?, maxTokens?, temperature? })`. By default it reads
