@@ -347,6 +347,15 @@
         "@freecorps/ember-values": "workspace:*",
         "postal-mime": "^4.1.4",
       },
+      "devDependencies": {
+        "@freecorps/ember-e2ee": "workspace:*",
+      },
+      "peerDependencies": {
+        "@freecorps/ember-e2ee": "workspace:^",
+      },
+      "optionalPeers": [
+        "@freecorps/ember-e2ee",
+      ],
     },
     "packages/eslint-plugin": {
       "name": "@freecorps/eslint-plugin-ember",

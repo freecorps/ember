@@ -43,6 +43,11 @@
       "@freecorps/ember-source": "./src/schema.ts",
       "types": "./dist/schema.d.ts",
       "default": "./dist/schema.js"
+    },
+    "./e2ee": {
+      "@freecorps/ember-source": "./src/e2ee.ts",
+      "types": "./dist/e2ee.d.ts",
+      "default": "./dist/e2ee.js"
     }
   },
   "files": [
@@ -63,5 +68,16 @@
     "@freecorps/ember-server": "workspace:*",
     "@freecorps/ember-values": "workspace:*",
     "postal-mime": "^4.1.4"
+  },
+  "peerDependencies": {
+    "@freecorps/ember-e2ee": "workspace:^"
+  },
+  "peerDependenciesMeta": {
+    "@freecorps/ember-e2ee": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@freecorps/ember-e2ee": "workspace:*"
   }
 }
