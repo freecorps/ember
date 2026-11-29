@@ -6,7 +6,7 @@
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { loadProject } from "../src/config.ts";
 import { checkKeyFileMode, e2eeControl, e2eeExitCode, e2eeMigrate, e2eeModule, e2eeSide, e2eeStatus, readKeyFile, type E2eeJob, type E2eeModules } from "../src/e2ee.ts";
 import { TMP } from "./helpers.ts";
@@ -310,24 +310,56 @@ describe("ember e2ee", () => {
   });
 
   it("--wait-timeout bounds a status request in flight: a stalled shard stops the wait, the server job keeps running", async () => {
-    const r = runner();
-    let aborted = 0;
-    const stalled = (async (input: string, init?: RequestInit) => {
-      const body = decodeJson(String(init?.body)) as { fn: string };
-      if (!body.fn.endsWith(":status")) return r.fetch(input, init);
-      // Never answers; the signal is its only way out.
-      return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => (aborted++, reject(new Error("aborted")))));
-    }) as unknown as typeof fetch;
-    const o = { url: "http://127.0.0.1:8787", adminToken: "tok", project: project(), fetch: stalled, log: () => {}, shard: "org:a" };
-    const at = Date.now();
-    await expect(e2eeMigrate({ ...o, table: "notes", direction: "encrypt", wait: true, waitTimeoutMs: 150, pollMs: 1 })).rejects.toThrow(/1 shard\(s\) still running after the wait timeout/);
-    expect(Date.now() - at).toBeLessThan(2000);
-    expect(aborted).toBe(1);
-    // Nothing paused or canceled the job.
-    expect(r.jobs.get("org:a/notes:encrypt")!.state).toBe("running");
-    // A fetch that ignores the signal is raced: the wait still ends on the deadline.
-    const deaf = (async (input: string, init?: RequestInit) => ((decodeJson(String(init?.body)) as { fn: string }).fn.endsWith(":status") ? new Promise<Response>(() => {}) : r.fetch(input, init))) as unknown as typeof fetch;
-    await expect(e2eeMigrate({ ...o, fetch: deaf, table: "notes", direction: "encrypt", wait: true, waitTimeoutMs: 150, pollMs: 1 })).rejects.toThrow(/still running after the wait timeout/);
+    // Controlled timers (setTimeout and Date only: I/O and setImmediate stay real), so the machine's load never decides
+    // whether the status request starts before the deadline: the request is let start, then the clock reaches it.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const r = runner();
+      const WAIT = 10_000;
+      let aborted = 0;
+      let inFlight = 0;
+      const stalled = (async (input: string, init?: RequestInit) => {
+        const body = decodeJson(String(init?.body)) as { fn: string };
+        if (!body.fn.endsWith(":status")) return r.fetch(input, init);
+        inFlight++;
+        // Never answers; the signal is its only way out.
+        return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => (aborted++, reject(new Error("aborted")))));
+      }) as unknown as typeof fetch;
+      // The deadline is the only way out of a request that never settles: let the first status request start (the
+      // poll sleep is 1 ms of fake time), check it is in flight and not aborted, then move the clock to the deadline.
+      const reach = async (run: Promise<unknown>) => {
+        const before = aborted;
+        const settled = run.then(
+          () => null,
+          (e: unknown) => e as Error,
+        );
+        for (let i = 0; i < 1000 && !inFlight; i++) {
+          await new Promise((res) => setImmediate(res));
+          await vi.advanceTimersByTimeAsync(1);
+        }
+        expect(inFlight).toBe(1);
+        expect(aborted).toBe(before);
+        await vi.advanceTimersByTimeAsync(WAIT);
+        return settled;
+      };
+      const o = { url: "http://127.0.0.1:8787", adminToken: "tok", project: project(), fetch: stalled, log: () => {}, shard: "org:a" };
+      const e1 = await reach(e2eeMigrate({ ...o, table: "notes", direction: "encrypt", wait: true, waitTimeoutMs: WAIT, pollMs: 1 }));
+      expect(e1?.message).toMatch(/1 shard\(s\) still running after the wait timeout/);
+      expect(aborted).toBe(1);
+      // Nothing paused or canceled the job.
+      expect(r.jobs.get("org:a/notes:encrypt")!.state).toBe("running");
+      // A fetch that ignores the signal is raced: the wait still ends on the deadline.
+      inFlight = 0;
+      const deaf = (async (input: string, init?: RequestInit) => {
+        if (!(decodeJson(String(init?.body)) as { fn: string }).fn.endsWith(":status")) return r.fetch(input, init);
+        inFlight++;
+        return new Promise<Response>(() => {});
+      }) as unknown as typeof fetch;
+      const e2 = await reach(e2eeMigrate({ ...o, fetch: deaf, table: "notes", direction: "encrypt", wait: true, waitTimeoutMs: WAIT, pollMs: 1 }));
+      expect(e2?.message).toMatch(/still running after the wait timeout/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("--json of pause / resume / cancel prints what the command returns", async () => {
