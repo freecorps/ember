@@ -938,8 +938,8 @@ export class E2eeClient {
     };
     // When its turn comes in the client's queue (after the mutations called before it): a scope rotated since it was
     // sealed (a member removed while it waited) seals it again, from the same snapshot; never sent under the old epoch.
-    const confirm = (w: Record<string, unknown>): Record<string, unknown> | Promise<Record<string, unknown>> =>
-      s.org.state.scopes.get(scope)?.epoch === (w._e2ee as E2eeEnvelope).epoch ? w : sealNow();
+    const confirm = (w: Record<string, unknown>): Promise<Record<string, unknown>> | undefined =>
+      s.org.state.scopes.get(scope)?.epoch === (w._e2ee as E2eeEnvelope).epoch ? undefined : sealNow();
     return { wireArgs: sealNow(), optimisticArgs: plain, confirm };
   }
 

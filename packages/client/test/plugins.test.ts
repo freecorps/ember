@@ -461,7 +461,7 @@ describe("plugins: lifecycle", () => {
         confirm: (w) => {
           asked.push(String(w.body));
           if (w.body === "refuse") throw new Error("stale");
-          return w.body === "old" ? Promise.resolve({ ...w, body: "new" }) : w;
+          return w.body === "old" ? Promise.resolve({ ...w, body: "new" }) : undefined;
         },
       }),
     };

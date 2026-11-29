@@ -2644,12 +2644,12 @@ export class EmberClient {
           .then(() => wire)
           .then(([w0, o, m]) => {
             // Its turn (the queue held): `confirm` has the last word, in the same synchronous section as the store and
-            // the send: these args, a promise of new ones (asked again about them), or a throw (dropped).
+            // the send: undefined (these args go), a promise of new ones (asked again about them), or a throw (dropped).
             const go = (w: Record<string, unknown>): unknown => {
               if (this.pendingByMid.get(record.mid) !== p) return;
               // (Called on `m`: its `this`.)
-              const y = m.confirm?.(w) ?? w;
-              if (y !== w) return (y as Promise<Record<string, unknown>>).then(go);
+              const y = m.confirm?.(w);
+              if (y) return y.then(go);
               record.args = w;
               // Async optimistic args (not after a lock dropped them): the update runs again with them.
               if (p.opt && o && o !== p.opt) (p.opt = o), (this.overlayCache = null), this.recompute();

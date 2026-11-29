@@ -651,18 +651,18 @@ describe("PR 5 re-check 3 (CodeRabbit on 337efcee)", () => {
     const m = e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "queued", body: "b" }, call);
     const w1 = await m.wireArgs;
     expect((w1._e2ee as { epoch: number }).epoch).toBe(1);
-    // Unchanged epoch: the same args, synchronously.
-    expect(m.confirm!(w1)).toBe(w1);
+    // Unchanged epoch: sent as they are (undefined), synchronously.
+    expect(m.confirm!(w1)).toBeUndefined();
     const sec = newScopeSecret();
     w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 2, publicKey: scopePublicKey(sec, "x25519", w.ref("mailbox:mbx_1", 2)) });
     e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec, "x25519");
     await e2ee.verifyOrg(async () => w.verify());
     const again = m.confirm!(w1);
-    expect(again).not.toBe(w1);
-    const w2 = await again;
+    expect(again).toBeInstanceOf(Promise);
+    const w2 = await again!;
     expect((w2._e2ee as { epoch: number }).epoch).toBe(2);
     expect(w2.id).toBe(w1.id);
-    expect(m.confirm!(w2)).toBe(w2);
+    expect(m.confirm!(w2)).toBeUndefined();
     // Without the new epoch's key: no send (E2eeKeyMissing).
     const w3 = await e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "x", body: "y" }, call).wireArgs;
     const m4 = e2ee.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "x", body: "y" }, call);
@@ -670,7 +670,7 @@ describe("PR 5 re-check 3 (CodeRabbit on 337efcee)", () => {
     void w3;
     w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 3, publicKey: scopePublicKey(newScopeSecret(), "x25519", w.ref("mailbox:mbx_1", 3)) });
     await e2ee.verifyOrg(async () => w.verify());
-    await rejectsWith(Promise.resolve().then(() => m4.confirm!(w4)), "E2eeKeyMissing");
+    await rejectsWith(Promise.resolve().then(() => m4.confirm!(w4)!), "E2eeKeyMissing");
   });
 
   it("confirm through the client: a mutation sealed while an earlier one holds the queue goes out under the epoch current at its turn", async () => {
