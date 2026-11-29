@@ -17,18 +17,26 @@
  *     declare `e2ee_dir`): the APP's wrapper declares `shard: { e2ee_dir: "userId" }` (see `E2ee.appendUserLink`);
  *   - `user_vaults` (skeleton, PR 4) lives in the directory's shard in both modes.
  *
- * ## What the server checks on every append (S5 of the PR 3 review)
- * Format and position (CAS), the Better Auth role, AND the signers against the server's own view of the chain (one
- * `org_state` / directory summary row, O(1) rows per link): an org link must be signed by the root key or an admin's
- * Master Identity Key the chain itself added (of the suite its policy demands), a user link by the current Master
- * Identity Key (`add_device`: and the device; `upgrade_pq`: and the new key; `init` / `recovery_reset`: self-signed).
+ * ## What the server checks on every append (S5 and SF2 of the PR 3 reviews)
+ * Format and position (CAS), the Better Auth role, a body of at most `limits.linkBody` bytes, AND the client
+ * verifier's OWN org rules (`checkOrgLink` of `sigchain.ts`, the one source of truth) over the server's view of the
+ * chain: `org_state` (root, admins, policy), one `org_members` row (key version, removed) and one `scopes` row per
+ * lookup, so O(1) rows per link. An org link must be signed by the root key or an admin's Master Identity Key the chain
+ * itself added (of the suite its policy demands), member versions only grow, epochs go `+ 1`, a removed user is a
+ * member again (`add_member_key`) before being an admin again, a policy's escrow has its key, no module twice, a
+ * `legacy_import` names a published epoch, a `pq-hybrid` signer is kept: the server never stores a link the
+ * client's verifier refuses (a property test over random transitions holds them equal, test/node/review2.test.ts). A
+ * user link is signed by the current Master Identity Key (`add_device`: and the device; `upgrade_pq`: and the new
+ * key; `init` / `recovery_reset`: self-signed), and a user has at most `limits.userLinks` links, every generation
+ * counted. An org `recovery_reset` (SF3) needs a strict majority of the replaced generation's admins (`org_state`)
+ * among its signers, each signature verified (`resetQuorum`, the client's own count); without it, it is refused
+ * unless the install opted into `orgResetWithoutQuorum` (the veto window, see the config).
+ *
  * The checks are Ed25519 / ML-DSA-65 verifications in pure JS (noble), synchronous, so they run inside the mutation
- * (PLAN D6): about 0.4 ms per classic signature and 2.4 ms per hybrid one on a laptop (Node 24), a few times that in
- * workerd; an org reset signed by every one of `MAX_ORG_ADMINS` admins is the worst case (66 hybrid signatures). So
- * an insider with only a Better Auth role cannot append a link that freezes the chain for every client. The server
- * also mirrors the admin-roster rules (no removing the last admin, `MAX_ORG_ADMINS`, a `pq-hybrid` signer kept); the
- * other event rules (epochs, key versions) are the client verifier's only: a chain admin who signs a link that breaks
- * them freezes the chain for everyone, as any admin who holds a signing key can.
+ * (PLAN D6), stopping at the first bad signature (which one failed is no secret on the server): about 0.4 ms per
+ * classic signature and 2.4 ms per hybrid one on a laptop (Node 24). Measured in workerd (test/workerd/attacks.test.ts,
+ * one round trip from the test): an ordinary hybrid append ~8–17 ms (the roster of up to 64 hybrid admins is read and
+ * rewritten in `org_state`), the worst case, a reset co-signed by every admin (65 hybrid signatures), ~200 ms.
  *
  * `actor` (who calls, with their Better Auth role) is an argument because components do not read the app's tables:
  * it MUST come from the `E2ee` helper (which reads `auth:member` in the same transaction). Clients never call
@@ -49,7 +57,8 @@ import { betterAuthOrgId, betterAuthRole, DEFAULT_ADMIN_ROLES, hasRole, rolesOf 
 import { constantTimeEqual, type Bytes } from "./crypto/bytes.ts";
 import type { SignatureSuite } from "./crypto/ed25519.ts";
 import { parseGrant, grantTargetKey, type SignedGrant } from "./grants.ts";
-import { linkSignedBy, MAX_ORG_ADMINS, parseSigchainLink, signingKeyId, type OrgEvent, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent } from "./sigchain.ts";
+import { isOwnErrorCode } from "./errors.ts";
+import { checkOrgLink, checkResetShape, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent } from "./sigchain.ts";
 
 // ------------------------------------------------------------------------------------------------ schema
 
@@ -67,6 +76,8 @@ const userFields = {
   userKey: v.bytes(),
   userKeyVersion: v.number(),
   updatedAt: v.number(),
+  /** Links of this user across generations (the install's `limits.userLinks` caps it). */
+  linkCount: v.optional(v.number()),
 };
 const deviceFields = {
   userId: v.string(),
@@ -91,6 +102,13 @@ const schema = defineSchema({
     org_sigchain: defineTable({ orgId: v.string(), ...linkFields }).index("by_pos", ["orgId", "chainGen", "seq"]),
     /** The server's view of the current generation: head, root key, admins' keys, policy. One row per org. */
     org_state: defineTable({ orgId: v.string(), chainGen: v.number(), seq: v.number(), head: v.bytes(), rootSuite: v.string(), rootKey: v.bytes(), admins: v.array(vSigner), policy: vPolicy }).index("by_org", ["orgId"]),
+    /** The server's view of each member of a generation: their key version, or removed (what `checkOrgLink` reads). */
+    org_members: defineTable({ orgId: v.string(), chainGen: v.number(), userId: v.string(), keyVersion: v.number(), removed: v.boolean() }).index("by_user", ["orgId", "chainGen", "userId"]),
+    /**
+     * An org reset without the quorum of the generation it replaces, waiting out the install's veto window
+     * (`orgResetWithoutQuorum`); at most one per org. Any signed link of the chain, or a chain admin's veto, drops it.
+     */
+    pending_resets: defineTable({ orgId: v.string(), hash: v.bytes(), body: v.bytes(), sigs: v.array(v.bytes()), by: v.string(), at: v.number(), notBefore: v.number() }).index("by_org", ["orgId"]),
     /** The server's (untrusted) view of each scope's epochs and public keys, per generation (zero-access sealing). */
     scopes: defineTable({ orgId: v.string(), chainGen: v.number(), scope: v.string(), epoch: v.number(), kem: v.string(), publicKey: v.bytes(), corporate: v.boolean(), seq: v.number() }).index("by_scope", ["orgId", "chainGen", "scope", "epoch"]),
     /** A scope secret wrapped for one recipient (`user:<id>`, `org:<epoch>`, `scope:<scope>:<epoch>`, `recovery`), per generation. */
@@ -153,16 +171,48 @@ const configValidator = v.optional(
      * recent re-authentication check (`E2eeOptions.recentAuth`) to pass in the same call.
      */
     allowUserRecoveryReset: v.optional(v.boolean()),
+    /**
+     * The way out when every admin key of an org is lost (no quorum can sign a reset): a `recovery_reset` from an owner
+     * WITHOUT the strict majority of the replaced generation's admins is held for `delayMs`, during which any chain
+     * admin vetoes it (`org.vetoReset`) and any signed link of the chain cancels it; after it, the owner appends the
+     * same link again and it is taken. Off by default: such a reset is refused (`E2eeForbidden { reason: "quorum" }`).
+     * Clients still need `acceptReset` for it (out of band in `strict`).
+     */
+    orgResetWithoutQuorum: v.optional(v.object({ delayMs: v.number() })),
+    /** Caps (DoS, above all with `directoryMode: "replicated"`, where every link is copied to every shard). */
+    limits: v.optional(v.object({ userLinks: v.optional(v.number()), linkBody: v.optional(v.number()) })),
   }),
 );
-export type E2eeConfig = { directoryMode?: "replicated" | "sharded"; adminRoles?: string[]; allowUserRecoveryReset?: boolean } | undefined;
+export type E2eeConfig =
+  | {
+      directoryMode?: "replicated" | "sharded";
+      adminRoles?: string[];
+      allowUserRecoveryReset?: boolean;
+      orgResetWithoutQuorum?: { delayMs: number };
+      limits?: { userLinks?: number; linkBody?: number };
+    }
+  | undefined;
 
 /** The shard kind of `directoryMode: "sharded"`: `e2ee_dir:<userId>`. */
 export const DIRECTORY_SHARD_KIND = "e2ee_dir";
 export const directoryShard = (userId: string): string => `${DIRECTORY_SHARD_KIND}:${userId}`;
 
 /** Bounds (DoS), each refused or paged, never truncated: links per page, keyboxes per publish and per page, sizes, grants. */
-export const E2EE_COMPONENT_LIMITS = Object.freeze({ linksPerPage: 256, keyboxesPerPublish: 500, keyboxesPerPage: 512, recipientsPerQuery: 64, wrapped: 2048, grantsPerItem: 1000, grantsPerPage: 256, grantBody: 8192 });
+export const E2EE_COMPONENT_LIMITS = Object.freeze({
+  linksPerPage: 256,
+  keyboxesPerPublish: 500,
+  keyboxesPerPage: 512,
+  recipientsPerQuery: 64,
+  wrapped: 2048,
+  grantsPerItem: 1000,
+  grantsPerPage: 256,
+  grantBody: 8192,
+  devicesPerPage: 256,
+  /** Default of `limits.userLinks`: links per user, every generation counted. */
+  userLinks: 4096,
+  /** Default of `limits.linkBody`: bytes of a link's body (signatures are bounded by `MAX_SIGNERS` and their suite). */
+  linkBody: 16384,
+});
 
 // ------------------------------------------------------------------------------------------------ errors
 
@@ -214,6 +264,10 @@ type AnyCtx = { db: unknown; auth: { getUserIdentity(): { subject: string } | nu
 const dbOf = (ctx: AnyCtx): LooseDb => ctx.db as LooseDb;
 const configOf = (ctx: AnyCtx): NonNullable<E2eeConfig> => (ctx.component?.config as E2eeConfig) ?? {};
 const adminRolesOf = (ctx: AnyCtx): readonly string[] => configOf(ctx).adminRoles ?? DEFAULT_ADMIN_ROLES;
+const limitsOf = (ctx: AnyCtx): { userLinks: number; linkBody: number } => {
+  const l = configOf(ctx).limits ?? {};
+  return { userLinks: l.userLinks ?? E2EE_COMPONENT_LIMITS.userLinks, linkBody: l.linkBody ?? E2EE_COMPONENT_LIMITS.linkBody };
+};
 
 // ---------------------------------------------------------------------------------------------- actors
 
@@ -310,49 +364,64 @@ const orgStateOf = (db: LooseDb, orgId: string): OrgStateRow | null =>
 const sigKey = (suite: string, publicKey: Uint8Array): SignatureKey => ({ suite: suite as SignatureSuite, publicKey });
 const keyIdOf = (k: SignatureKey) => signingKeyId(k);
 
+/** The admins of `org_state` as the rules' view holds them. */
+function adminsOf(cur: OrgStateRow): Map<string, { masterKey: SignatureKey; keyId: Bytes }> {
+  return new Map(cur.admins.map((a) => [a.userId, { masterKey: sigKey(a.suite, a.publicKey), keyId: keyIdOf(sigKey(a.suite, a.publicKey)) }]));
+}
+
+const memberRowOf = (db: LooseDb, cur: { orgId: string; chainGen: number }, userId: string): Row | null =>
+  db
+    .query("org_members")
+    .withIndex("by_user", (q) => q.eq("orgId", cur.orgId).eq("chainGen", cur.chainGen).eq("userId", userId))
+    .first();
+
 /**
- * The server's check of an org link's signers against its own view of the chain (`org_state`), and the new view.
- * Mirrors the client's signer rules and the admin-roster rules; see the module comment.
+ * The server's state as `checkOrgLink`'s view: `org_state` (root, admins, policy), and per lookup one indexed row
+ * (`org_members` for a member, `scopes` for a scope's epochs). The same rules as the client's verifier run on it.
  */
-function nextOrgState(cur: OrgStateRow | null, p: ParsedLink, orgId: string): Omit<OrgStateRow, "_id"> {
-  const e = p.event as OrgEvent;
-  const bad = (what: string) => badRequest(what);
-  if (e.type === "org_init" || e.type === "recovery_reset") {
-    const keys: SignatureKey[] = [e.orgRootKey, e.creatorMasterKey];
-    if (e.type === "recovery_reset") {
-      if (!cur) throw bad("signature");
-      // Approvers, when named, are admins of the replaced generation and sign with their keys there. (The quorum is
-      // the client's to count with the previous generation: a reset after every admin key was lost has no quorum,
-      // and is taken by clients only through `acceptReset`.)
-      if (new Set(e.approvers).size !== e.approvers.length) throw bad("approvers");
-      for (const id of e.approvers) {
-        const a = cur.admins.find((x) => x.userId === id);
-        if (!a) throw bad("approvers");
-        keys.push(sigKey(a.suite, a.publicKey));
-      }
-    }
-    if (!linkSignedBy(p, keys)) throw bad("signature");
-    return {
-      orgId,
-      chainGen: p.chainGen,
-      seq: 1,
-      head: p.hash,
-      rootSuite: e.orgRootKey.suite,
-      rootKey: new Uint8Array(e.orgRootKey.publicKey),
-      admins: [{ userId: e.creatorUserId, suite: e.creatorMasterKey.suite, publicKey: new Uint8Array(e.creatorMasterKey.publicKey) }],
-      policy: { enabled: true, suite: e.orgRootKey.suite, adminRecovery: false, verificationMode: "tofu-alert", modules: "all" },
-    };
-  }
-  if (!cur) throw bad("signature");
-  // One signer: the root key or an admin's Master Identity Key, of the suite the policy demands.
-  if (p.signers.length !== 1) throw bad("signature");
-  const want = p.signers[0]!.keyId;
+function serverRulesView(db: LooseDb, cur: OrgStateRow): OrgRulesView {
   const root = sigKey(cur.rootSuite, cur.rootKey);
-  const candidates = [root, ...cur.admins.map((a) => sigKey(a.suite, a.publicKey))];
-  const signer = candidates.find((k) => constantTimeEqual(keyIdOf(k), want));
-  if (!signer) throw bad("signature");
-  if (cur.policy.suite === "pq-hybrid" && signer.suite !== "pq-hybrid") throw bad("suite");
-  if (!linkSignedBy(p, [signer])) throw bad("signature");
+  const scopeRows = (scope: string) => (q: Range) => q.eq("orgId", cur.orgId).eq("chainGen", cur.chainGen).eq("scope", scope);
+  return {
+    orgScope: `org:${cur.orgId}`,
+    rootKey: root,
+    rootKeyId: keyIdOf(root),
+    admins: adminsOf(cur),
+    suite: cur.policy.suite as SignatureSuite,
+    member: (userId) => {
+      const r = memberRowOf(db, cur, userId);
+      return r && r.removed !== true ? { keyVersion: r.keyVersion as number } : undefined;
+    },
+    removed: (userId) => memberRowOf(db, cur, userId)?.removed === true,
+    scope: (scope) => {
+      const top = db.query("scopes").withIndex("by_scope", scopeRows(scope)).order("desc").first();
+      if (!top) return undefined;
+      return {
+        epoch: top.epoch as number,
+        hasEpoch: (n: number) => n === top.epoch || db.query("scopes").withIndex("by_scope", (q) => scopeRows(scope)(q).eq("epoch", n)).first() !== null,
+      };
+    },
+  };
+}
+
+/** A refusal of the shared rules as the component's error: `E2eeBadRequest { what: <reason> }` (`signature` for a signer). */
+function rulesRefusal(x: unknown): never {
+  if (!isOwnErrorCode(x, "E2eeSigchainInvalid")) throw x;
+  const reason = (x as { data?: { reason?: string } }).data?.reason ?? "event";
+  throw badRequest(reason === "unauthorized" ? "signature" : reason);
+}
+
+/**
+ * The server's check of an ordinary org link (seq > 1) and the new `org_state`: `checkOrgLink`, the client verifier's
+ * own rules, over the server's rows (see the module comment). Throws `E2eeBadRequest`.
+ */
+function nextOrgState(db: LooseDb, cur: OrgStateRow, p: ParsedLink): Omit<OrgStateRow, "_id"> {
+  try {
+    checkOrgLink(serverRulesView(db, cur), p, { earlyExit: true });
+  } catch (x) {
+    rulesRefusal(x);
+  }
+  const e = p.event as OrgEvent;
   let admins = cur.admins;
   let policy = cur.policy;
   switch (e.type) {
@@ -360,23 +429,48 @@ function nextOrgState(cur: OrgStateRow | null, p: ParsedLink, orgId: string): Om
       policy = { enabled: e.enabled, suite: e.suite, adminRecovery: e.adminRecovery, verificationMode: e.verificationMode, modules: e.modules === "all" ? "all" : [...e.modules] };
       break;
     case "add_admin":
-      if (cur.policy.suite === "pq-hybrid" && e.masterKey.suite !== "pq-hybrid") throw bad("suite");
-      if (!admins.some((a) => a.userId === e.userId) && admins.length >= MAX_ORG_ADMINS) throw bad("admins");
       admins = [...admins.filter((a) => a.userId !== e.userId), { userId: e.userId, suite: e.masterKey.suite, publicKey: new Uint8Array(e.masterKey.publicKey) }];
       break;
     case "remove_admin":
-    case "remove_member": {
-      const isAdmin = admins.some((a) => a.userId === e.userId);
-      if (e.type === "remove_admin" && !isAdmin) throw bad("admins");
-      if (isAdmin && admins.length <= 1) throw bad("admins");
+    case "remove_member":
       admins = admins.filter((a) => a.userId !== e.userId);
       break;
-    }
     default:
       break;
   }
-  if (policy.suite === "pq-hybrid" && cur.rootSuite !== "pq-hybrid" && !admins.some((a) => a.suite === "pq-hybrid")) throw bad("suite");
-  return { orgId, chainGen: cur.chainGen, seq: p.seq, head: p.hash, rootSuite: cur.rootSuite, rootKey: cur.rootKey, admins, policy };
+  return { orgId: cur.orgId, chainGen: cur.chainGen, seq: p.seq, head: p.hash, rootSuite: cur.rootSuite, rootKey: cur.rootKey, admins, policy };
+}
+
+/** The `org_state` a generation starts with (`org_init` / `recovery_reset`). */
+const genesisState = (orgId: string, p: ParsedLink, e: Extract<OrgEvent, { type: "org_init" | "recovery_reset" }>): Omit<OrgStateRow, "_id"> => ({
+  orgId,
+  chainGen: p.chainGen,
+  seq: 1,
+  head: p.hash,
+  rootSuite: e.orgRootKey.suite,
+  rootKey: new Uint8Array(e.orgRootKey.publicKey),
+  admins: [{ userId: e.creatorUserId, suite: e.creatorMasterKey.suite, publicKey: new Uint8Array(e.creatorMasterKey.publicKey) }],
+  policy: { enabled: true, suite: e.orgRootKey.suite, adminRecovery: false, verificationMode: "tofu-alert", modules: "all" },
+});
+
+/**
+ * An org reset against the generation it replaces (S3 of the second review): the shape of its approvals, each approver
+ * an admin of `org_state`, every signature (the new root, the creator, each approver), and a STRICT MAJORITY of those
+ * admins (`resetQuorum`, the client's own count). Returns whether the quorum is met; a reset without it is refused
+ * unless the install opted into `orgResetWithoutQuorum` (the caller then holds it for the veto window).
+ */
+function checkOrgReset(cur: OrgStateRow | null, p: ParsedLink, e: Extract<OrgEvent, { type: "recovery_reset" }>): boolean {
+  if (!cur) throw badRequest("signature");
+  let q: ReturnType<typeof resetQuorum>;
+  try {
+    checkResetShape(p, e);
+    q = resetQuorum(adminsOf(cur), e, p.seq);
+  } catch (x) {
+    if (!isOwnErrorCode(x, "E2eeSigchainInvalid")) throw x;
+    throw badRequest("approvers");
+  }
+  if (!linkSignedBy(p, [e.orgRootKey, e.creatorMasterKey, ...q.keys])) throw badRequest("signature");
+  return q.met;
 }
 
 /** The server's summary of the org policy: the latest `set_policy` of the current generation (untrusted). */
@@ -402,7 +496,15 @@ function applyOrgLink(ctx: AnyCtx, orgId: string, p: ParsedLink): void {
       .first();
     if (r && r.resolvedSeq === undefined && reasons.includes(r.reason as string)) db.patch(r._id, { resolvedSeq: p.seq });
   };
+  const setMember = (userId: string, patch: { keyVersion?: number; removed: boolean }) => {
+    const cur = memberRowOf(db, { orgId, chainGen }, userId);
+    if (cur) db.patch(cur._id, patch);
+    else db.insert("org_members", { orgId, chainGen, userId, keyVersion: patch.keyVersion ?? 0, removed: patch.removed });
+  };
   switch (e.type) {
+    case "add_member_key":
+      setMember(e.userId, { keyVersion: e.keyVersion, removed: false });
+      break;
     case "rotate_org_epoch":
       upsertScope(`org:${orgId}`, e.epoch, e.publicKey.kem, e.publicKey.publicKey, true);
       break;
@@ -421,6 +523,7 @@ function applyOrgLink(ctx: AnyCtx, orgId: string, p: ParsedLink): void {
     // `remove_member` resolves a pending removal (or demotion); `remove_admin` only a demotion. A resolved `removed`
     // row keeps blocking (`pendingRevocation` reads the reason, not the resolution).
     case "remove_member":
+      setMember(e.userId, { removed: true });
       resolvePending(["removed", "demoted"]);
       break;
     case "remove_admin":
@@ -449,18 +552,23 @@ function appendUserLink(ctx: AnyCtx, t: DirTables, userId: string, link: SignedL
   const db = dbOf(ctx);
   const e = p.event as UserEvent;
   if (e.type === "recovery_reset" && (configOf(ctx).allowUserRecoveryReset !== true || !reauthenticated)) throw forbidden("recovery-reset");
+  const limits = limitsOf(ctx);
+  if (p.body.length > limits.linkBody) throw badRequest("size");
   checkPosition(p, headOf(db, t.chain, "userId", userId));
   const summary = db
     .query(t.users)
     .withIndex("by_user", (q) => q.eq("userId", userId))
     .first();
+  // Every generation counts: a reset does not start the count again.
+  const linkCount = (summary?.linkCount as number | undefined) ?? (summary ? (summary.seq as number) : 0);
+  if (linkCount >= limits.userLinks) throw badRequest("links");
   // The signers, against the server's view (see the module comment).
   const master = summary ? sigKey(summary.masterSuite as string, summary.masterKey as Bytes) : null;
   const signedBy: SignatureKey[] | null =
     e.type === "init" || e.type === "recovery_reset" ? [e.masterKey] : !master ? null : e.type === "add_device" ? [master, e.signingKey] : e.type === "upgrade_pq" ? [master, e.masterKey] : [master];
   if (!signedBy || !linkSignedBy(p, signedBy)) throw badRequest("signature");
   db.insert(t.chain, { userId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: p.event.type, body: p.body, sigs: p.sigs, at: ctx.now, by: userId });
-  const base = { userId, chainGen: p.chainGen, seq: p.seq, head: p.hash, updatedAt: ctx.now };
+  const base = { userId, chainGen: p.chainGen, seq: p.seq, head: p.hash, updatedAt: ctx.now, linkCount: linkCount + 1 };
   if (e.type === "init" || e.type === "recovery_reset") {
     const doc = { ...base, masterSuite: e.masterKey.suite, masterKeyId: signingKeyId(e.masterKey), masterKey: new Uint8Array(e.masterKey.publicKey), userKem: e.userKey.kem, userKey: new Uint8Array(e.userKey.publicKey), userKeyVersion: 1 };
     if (summary) db.replace(summary._id, doc);
@@ -513,6 +621,7 @@ const vUser = v.nullable(
     userKey: v.bytes(),
     userKeyVersion: v.number(),
     updatedAt: v.number(),
+    linkCount: v.optional(v.number()),
   }),
 );
 const vDevice = v.object({
@@ -569,22 +678,33 @@ function directoryModule(t: DirTables) {
             .first(),
         ) as never,
     }),
-    /** The user's devices as the server derived them from the chain (for routing, e.g. push; verify the chain). */
+    /**
+     * The user's devices as the server derived them from the chain (for routing, e.g. push; verify the chain), one page
+     * at a time in `deviceId` order (`after`: the previous page's `next`, null at the end). Active devices only unless
+     * `includeRevoked`; skipped rows never end a page early, so no active device hides behind revoked ones.
+     */
     devices: query({
-      args: { userId: v.string() },
-      returns: v.array(vDevice),
-      handler: (ctx, a) =>
-        dbOf(ctx as unknown as AnyCtx)
+      args: { userId: v.string(), after: v.optional(v.string()), includeRevoked: v.optional(v.boolean()) },
+      returns: v.object({ devices: v.array(vDevice), next: v.nullable(v.string()) }),
+      handler: (ctx, a) => {
+        const limit = E2EE_COMPONENT_LIMITS.devicesPerPage;
+        const rows = dbOf(ctx as unknown as AnyCtx)
           .query(t.devices)
-          .withIndex("by_user", (q) => q.eq("userId", a.userId))
-          .take(E2EE_COMPONENT_LIMITS.keyboxesPerPage)
+          .withIndex("by_user", (q) => (a.after === undefined ? q.eq("userId", a.userId) : q.eq("userId", a.userId).gt("deviceId", a.after)))
+          .take(limit + 1);
+        const page = rows.slice(0, limit);
+        const next = rows.length > limit ? (page[page.length - 1]!.deviceId as string) : null;
+        const devices = page
+          .filter((d) => a.includeRevoked === true || d.revoked !== true)
           .map((d) => {
             const { userId, chainGen, seq, ...rest } = stripSystem(d)!;
             void userId;
             void chainGen;
             void seq;
             return rest;
-          }) as never,
+          });
+        return { devices: devices as never, next };
+      },
     }),
   };
 }
@@ -682,29 +802,84 @@ export const functions = {
     /**
      * Appends a link to the org's chain. Defense in depth: the actor must have an admin role in Better Auth
      * (`org_init` and `recovery_reset`: `owner`), the link must be well-formed, of this org, at the next position
-     * (CAS: `E2eeConflict { what: "head" }` when another append got there first), and signed by keys the chain itself
-     * authorizes (`E2eeBadRequest { what: "signature" | "suite" | "admins" }`; see the module comment).
+     * (CAS: `E2eeConflict { what: "head" }` when another append got there first), at most `limits.linkBody` bytes,
+     * and pass the client verifier's own rules (`checkOrgLink`) over the server's state: signers the chain itself
+     * authorizes, versions, epochs, roster and policy rules (`E2eeBadRequest { what: <reason> }`; see the module
+     * comment). A `recovery_reset` needs a strict majority of the replaced generation's admins among its signers
+     * (`E2eeForbidden { reason: "quorum" }`), or the install's `orgResetWithoutQuorum`: then the first append holds
+     * it (`pendingUntil`, nothing stored in the chain) and the same link appended again after the window is taken.
      */
     append: mutation({
       args: { orgId: v.string(), link: vLink, actor: vActor },
-      returns: v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() }),
+      returns: v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes(), pendingUntil: v.optional(v.number()) }),
       handler: (ctx, a) => {
         const c = ctx as unknown as AnyCtx;
         const p = parseSigchainLink(a.link, "org");
         const genesis = p.seq === 1;
         requireActor(c, a.actor, a.orgId, genesis ? "owner" : "admin");
         if (p.entity !== a.orgId) throw badRequest("entity");
+        if (p.body.length > limitsOf(c).linkBody) throw badRequest("size");
         const e = p.event as OrgEvent;
         if ((e.type === "org_init" || e.type === "recovery_reset") && (e.orgId !== a.orgId || e.creatorUserId !== a.actor.userId)) throw badRequest("creator");
         const db = dbOf(c);
         checkPosition(p, headOf(db, "org_sigchain", "orgId", a.orgId));
         const cur = orgStateOf(db, a.orgId);
-        const next = nextOrgState(cur, p, a.orgId);
+        const ref = { chainGen: p.chainGen, seq: p.seq, hash: p.hash };
+        const pending = db
+          .query("pending_resets")
+          .withIndex("by_org", (q) => q.eq("orgId", a.orgId))
+          .first();
+        let next: Omit<OrgStateRow, "_id">;
+        if (e.type === "org_init") {
+          if (!linkSignedBy(p, [e.orgRootKey, e.creatorMasterKey])) throw badRequest("signature");
+          next = genesisState(a.orgId, p, e);
+        } else if (e.type === "recovery_reset") {
+          if (!checkOrgReset(cur, p, e)) {
+            const valve = configOf(c).orgResetWithoutQuorum;
+            if (!valve || !Number.isSafeInteger(valve.delayMs) || valve.delayMs < 0) throw forbidden("quorum");
+            const same = pending !== null && constantTimeEqual(pending.hash as Bytes, p.hash);
+            if (pending && !same) throw conflict("reset");
+            if (!pending) {
+              const notBefore = c.now + valve.delayMs;
+              db.insert("pending_resets", { orgId: a.orgId, hash: p.hash, body: p.body, sigs: p.sigs, by: a.actor.userId, at: c.now, notBefore });
+              return { ...ref, pendingUntil: notBefore };
+            }
+            if (c.now < (pending.notBefore as number)) return { ...ref, pendingUntil: pending.notBefore as number };
+          }
+          next = genesisState(a.orgId, p, e);
+        } else {
+          if (!cur) throw badRequest("signature");
+          next = nextOrgState(db, cur, p);
+        }
+        // Any link taken (signed by a key the chain authorizes, or a reset) ends a pending reset.
+        if (pending) db.delete(pending._id);
         db.insert("org_sigchain", { orgId: a.orgId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: e.type, body: p.body, sigs: p.sigs, at: c.now, by: a.actor.userId });
         if (cur) db.replace(cur._id, next);
         else db.insert("org_state", next);
         applyOrgLink(c, a.orgId, p);
-        return { chainGen: p.chainGen, seq: p.seq, hash: p.hash };
+        return ref;
+      },
+    }),
+    /**
+     * Vetoes the org's pending reset (`orgResetWithoutQuorum`): an admin in Better Auth who is also an admin of the
+     * chain's current generation. Returns whether there was one.
+     */
+    vetoReset: mutation({
+      args: { orgId: v.string(), actor: vActor },
+      returns: v.boolean(),
+      handler: (ctx, a) => {
+        const c = ctx as unknown as AnyCtx;
+        requireActor(c, a.actor, a.orgId, "admin");
+        const db = dbOf(c);
+        const st = orgStateOf(db, a.orgId);
+        if (!st || !st.admins.some((x) => x.userId === a.actor.userId)) throw forbidden("chain-admin");
+        const pending = db
+          .query("pending_resets")
+          .withIndex("by_org", (q) => q.eq("orgId", a.orgId))
+          .first();
+        if (!pending) return false;
+        db.delete(pending._id);
+        return true;
       },
     }),
     /**
@@ -719,6 +894,8 @@ export const functions = {
         policy: v.nullable(vPolicy),
         scopes: v.array(v.object({ scope: v.string(), epoch: v.number(), kem: v.string(), publicKey: v.bytes(), corporate: v.boolean() })),
         pendingRevocations: v.number(),
+        /** A reset held for the veto window (`orgResetWithoutQuorum`), or null. */
+        pendingReset: v.nullable(v.object({ hash: v.bytes(), by: v.string(), at: v.number(), notBefore: v.number() })),
       }),
       handler: (ctx, a) => {
         const db = dbOf(ctx as unknown as AnyCtx);
@@ -731,11 +908,16 @@ export const functions = {
           .withIndex("by_user", (q) => q.eq("orgId", a.orgId))
           .collect()
           .filter((r) => r.resolvedSeq === undefined).length;
+        const reset = db
+          .query("pending_resets")
+          .withIndex("by_org", (q) => q.eq("orgId", a.orgId))
+          .first();
         return {
           head: h ? { chainGen: h.chainGen as number, seq: h.seq as number, hash: h.hash as Bytes } : null,
           policy: serverPolicy(db, a.orgId) as never,
           scopes: [...latest.values()].map((r) => ({ scope: r.scope as string, epoch: r.epoch as number, kem: r.kem as string, publicKey: r.publicKey as Bytes, corporate: r.corporate as boolean })),
           pendingRevocations: pending,
+          pendingReset: reset ? { hash: reset.hash as Bytes, by: reset.by as string, at: reset.at as number, notBefore: reset.notBefore as number } : null,
         };
       },
     }),
@@ -809,7 +991,8 @@ export const functions = {
         const c = ctx as unknown as AnyCtx;
         requireActor(c, a.actor, a.orgId, "member");
         const admin = rolesOf(a.actor.role).some((r) => adminRolesOf(c).includes(r));
-        if (a.recipients.length > E2EE_COMPONENT_LIMITS.recipientsPerQuery) throw badRequest("recipients");
+        // Each recipient once: the cursor names a recipient, so a repeated one would send the pages in a loop.
+        if (a.recipients.length > E2EE_COMPONENT_LIMITS.recipientsPerQuery || new Set(a.recipients).size !== a.recipients.length) throw badRequest("recipients");
         for (const recipient of a.recipients) {
           if (recipient.startsWith("user:") && recipient !== `user:${a.actor.userId}`) throw forbidden("recipient");
           if (recipient === "recovery" && !admin) throw forbidden("role");
@@ -827,6 +1010,8 @@ export const functions = {
           const rows = keyboxPage(db, a.orgId, gen, recipient, a.scope, i === start ? a.after : undefined, limit + 1 - out.length);
           for (const r of rows) {
             if (out.length === limit) {
+              // `r` is the overflow row, read only to know the page is full. The cursor is the last row SENT, and
+              // the next page reads strictly after it (`gt`), so it starts exactly at `r` (nothing skipped or repeated).
               const last = out[out.length - 1]!;
               return { boxes: out, next: { recipient: last.recipient, scope: last.scope, epoch: last.epoch } };
             }
@@ -973,13 +1158,15 @@ export const functions = {
      * from now on, not who already has it.
      */
     openLink: mutation({
-      args: { orgId: v.string(), gid: v.string() },
+      args: { orgId: v.string(), gid: v.string(), shard: v.string() },
       returns: v.object({ body: v.bytes(), sig: v.bytes(), item: vItem, accesses: v.number(), maxAccesses: v.optional(v.number()), expiresAt: v.optional(v.number()) }),
       handler: (ctx, a) => {
         const c = ctx as unknown as AnyCtx;
         const db = dbOf(c);
         const r = db.query("e2ee_grants").withIndex("by_gid", (q) => q.eq("gid", a.gid)).first();
         if (!r || r.orgId !== a.orgId || r.target !== `link:${a.gid}`) throw unavailable("missing");
+        // Before counting: a link to an item of another shard is not served here (and spends no access).
+        if (r.itemShard !== a.shard) throw unavailable("shard");
         const why = servable(r, c.now);
         if (why) throw unavailable(why);
         const accesses = (r.accesses as number) + (r.maxAccesses !== undefined ? 1 : 0);
@@ -1025,6 +1212,9 @@ export const functions = {
           return null;
         }
         if (cur && cur.reason === "removed" && change === "demoted") return null;
+        // A demotion is work only for an admin of the chain (a signed `remove_admin` resolves it); anyone else holds
+        // no chain authority to revoke.
+        if (change === "demoted" && !orgStateOf(db, a.orgId)?.admins.some((x) => x.userId === a.userId)) return null;
         const doc = { orgId: a.orgId, userId: a.userId, reason: change, at: c.now };
         if (cur) db.replace(cur._id, doc);
         else db.insert("pending_revocations", doc);
@@ -1065,7 +1255,7 @@ type DirectoryApi = { append: Ref<"mutation">; links: Ref<"query">; user: Ref<"q
 
 /** What `components.<name>` of the e2ee component looks like (structural: any install name works). */
 export interface E2eeComponentApi {
-  org: { head: Ref<"query">; links: Ref<"query">; append: Ref<"mutation">; state: Ref<"query">; scopePublicKey: Ref<"query"> };
+  org: { head: Ref<"query">; links: Ref<"query">; append: Ref<"mutation">; vetoReset: Ref<"mutation">; state: Ref<"query">; scopePublicKey: Ref<"query"> };
   keyboxes: { publish: Ref<"mutation">; forRecipients: Ref<"query"> };
   grants: { create: Ref<"mutation">; forItem: Ref<"query">; forUserOnItem: Ref<"query">; forTarget: Ref<"query">; version: Ref<"query">; revoke: Ref<"mutation">; openLink: Ref<"mutation"> };
   revocations: { memberChanged: Ref<"mutation">; pending: Ref<"query"> };
@@ -1155,10 +1345,19 @@ export class E2ee {
 
   // ---- org sigchain
 
-  /** Appends a link to this org's chain (admins; `org_init` / `recovery_reset`: owners). */
-  appendOrgLink(ctx: HelperWriteCtx, link: SignedLink): E2eeHead {
+  /**
+   * Appends a link to this org's chain (admins; `org_init` / `recovery_reset`: owners). `pendingUntil`: a reset without
+   * quorum held for the install's veto window (`orgResetWithoutQuorum`); append the same link again after it.
+   */
+  appendOrgLink(ctx: HelperWriteCtx, link: SignedLink): E2eeHead & { pendingUntil?: number } {
     const { orgId, actor } = this.actor(ctx);
-    return ctx.runMutation(this.component.org.append, { orgId, link, actor }) as E2eeHead;
+    return ctx.runMutation(this.component.org.append, { orgId, link, actor }) as E2eeHead & { pendingUntil?: number };
+  }
+
+  /** Vetoes this org's pending reset (an admin of Better Auth and of the chain). Returns whether there was one. */
+  vetoOrgReset(ctx: HelperWriteCtx): boolean {
+    const { orgId, actor } = this.actor(ctx);
+    return ctx.runMutation(this.component.org.vetoReset, { orgId, actor }) as boolean;
   }
 
   /** One page of the org chain (members only): the latest (or given) generation, from `fromSeq` (default 1). */
@@ -1263,12 +1462,13 @@ export class E2ee {
   /**
    * A link's grant and the item's envelope, for anyone holding the link (no sign-in). Counts one access when the
    * link has `maxAccesses`. The link key never reaches the server (it is in the URL fragment). A grant whose item is
-   * in another shard is not served here (`E2eeGrantUnavailable { reason: "shard" }`).
+   * in another shard is not served here (`E2eeGrantUnavailable { reason: "shard" }`), checked before the access counts.
    */
   openLink(ctx: Omit<HelperWriteCtx, "auth">, o: { gid: string }): { grant: SignedGrant; item: { shard: string; table: string; docId: string }; envelope: unknown } {
     const orgId = this.orgId(ctx);
-    const r = ctx.runMutation(this.component.grants.openLink, { orgId, gid: o.gid }) as { body: Bytes; sig: Bytes; item: { shard: string; table: string; docId: string } };
-    if (r.item.shard !== this.shardOf(orgId)) throw unavailable("shard");
+    const shard = this.shardOf(orgId);
+    const r = ctx.runMutation(this.component.grants.openLink, { orgId, gid: o.gid, shard }) as { body: Bytes; sig: Bytes; item: { shard: string; table: string; docId: string } };
+    if (r.item.shard !== shard) throw unavailable("shard");
     const doc = this.doc(ctx, r.item.table, r.item.docId);
     if (!doc || doc._e2ee === undefined) throw unavailable("missing");
     return { grant: { body: r.body, sig: r.sig }, item: r.item, envelope: doc._e2ee };
