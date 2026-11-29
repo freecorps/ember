@@ -40,6 +40,9 @@ describe("one envelope contract", () => {
       ["a", "Z"],
       ["é", "e"],
       ["e", "é"],
+      // The count limit: the AAD encoder takes any number of ids, the guard at most E2EE_LIMITS.files.
+      Array.from({ length: core.E2EE_LIMITS.files }, (_, i) => `f${String(i).padStart(4, "0")}`),
+      Array.from({ length: core.E2EE_LIMITS.files + 1 }, (_, i) => `f${String(i).padStart(4, "0")}`),
     ];
     const rnd = (n: number) => Math.floor(Math.random() * n);
     const alphabet = ["a", "b", "Z", "_", "é", ",", "\u0000", "\ud800", "😀", "～"];
@@ -51,8 +54,19 @@ describe("one envelope contract", () => {
       } catch {
         aad = false;
       }
-      const lengthOk = files.every((f) => f.length <= core.E2EE_LIMITS.fileId);
-      expect(envelope.isE2eeEnvelope({ ...base, files }), JSON.stringify(files)).toBe(aad && lengthOk);
+      const limitsOk = files.length <= core.E2EE_LIMITS.files && files.every((f) => f.length <= core.E2EE_LIMITS.fileId);
+      expect(envelope.isE2eeEnvelope({ ...base, files }), JSON.stringify(files)).toBe(aad && limitsOk);
     }
+    // Pinned agreement, not only disagreement: sorted unique lists pass both, unsorted or repeated ones fail both.
+    for (const files of [["a"], ["a", "b"], ["Z", "a"], ["～", "😀"]]) expect(envelope.isE2eeEnvelope({ ...base, files }), JSON.stringify(files)).toBe(true);
+    for (const files of [["b", "a"], ["a", "a"], ["😀", "～"]]) expect(envelope.isE2eeEnvelope({ ...base, files }), JSON.stringify(files)).toBe(false);
+  });
+
+  it("refuses epoch -0 (the AAD encoder does), accepts 0", async () => {
+    const scopeKey = randomBytes(32);
+    const base = await sealEnvelope({ doc: { shard: "org:a", table: "t", docId: "t_1" }, scope: "org:a", epoch: 0, key: { wkm: "scope-aes-gcm", scopeKey }, fields: { x: 1 } });
+    expect(envelope.isE2eeEnvelope({ ...base, epoch: 0 })).toBe(true);
+    expect(envelope.isE2eeEnvelope({ ...base, epoch: -0 })).toBe(false);
+    expect(envelope.isE2eeEnvelope({ ...base, epoch: -1 })).toBe(false);
   });
 });

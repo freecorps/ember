@@ -102,7 +102,7 @@ void _check;
 
 /**
  * Whether `x` is a structurally valid `E2eeEnvelope` v1: the validator's shape, an integer epoch within
- * `Number.MAX_SAFE_INTEGER`, a 12-byte IV, a `ct` holding at least the tag, a 32-byte `kc`, the exact `wk` size of
+ * `Number.MAX_SAFE_INTEGER` (never -0), a 12-byte IV, a `ct` holding at least the tag, a 32-byte `kc`, the exact `wk` size of
  * its `wkm`, every `E2EE_LIMITS` bound, and `files` in canonical form (non-empty ids without `,` or U+0000, well
  * formed, strictly ascending by UTF-8 bytes: what the AAD accepts). Says nothing about authenticity: only opening it
  * does.
@@ -112,6 +112,8 @@ export function isE2eeEnvelope(x: unknown): x is E2eeEnvelope {
   const e = x as E2eeEnvelope;
   return (
     Number.isSafeInteger(e.epoch) &&
+    // -0 passes `.int().nonnegative()` and `isSafeInteger`, but the AAD encoder refuses it: such an envelope never opens.
+    !Object.is(e.epoch, -0) &&
     e.iv.length === E2EE_IV_LENGTH &&
     e.ct.length >= E2EE_TAG_LENGTH &&
     e.ct.length <= E2EE_LIMITS.ct &&
