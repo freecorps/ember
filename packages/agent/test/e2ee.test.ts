@@ -83,7 +83,7 @@ describe("zeroAccessHistory", () => {
 describe("zeroAccessHistory: nothing finished stays in clear", () => {
   let next: AgentModel = mockModel([{ text: "ok" }]);
   let keyFails = false;
-  const swapped: AgentModel = { provider: "mock", modelId: "mock", stream: (r) => next.stream(r) };
+  const swapped: AgentModel = { provider: "mock", modelId: "mock", stream: (r) => (seen.push(r.messages), next.stream(r)) };
   const bank = new Agent(anyComponents.agent, {
     name: "bank",
     model: swapped,
@@ -117,7 +117,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     return { h, threadId: h.mutate("chat:createThread", {}) as string };
   };
 
-  test("retry of a sealed failed message: the new answer is sealed (not the old seal), the error too", async () => {
+  test("a failed turn: its error is sealed too; retry of a sealed turn is refused (its prompt is not readable here)", async () => {
     const { h, threadId } = setup();
     next = mockModel([{ text: "parcial", error: "upstream boom 7731", errorStatus: 400 }]);
     h.mutate("chat:send", { threadId, text: "pergunta" });
@@ -127,18 +127,47 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     expect(failed.error).toBeUndefined();
     expect(await open(failed)).toMatchObject({ text: "parcial", error: "upstream boom 7731" });
     expect(dump(h)).not.toContain("boom 7731");
+    // B1: a retry used to reset the content beside the old seal and leave the new answer in clear, labelled
+    // zero-access. Now it is refused: the client opens the prompt and sends it again.
+    next = mockModel([{ text: "SEGREDO-RETRY-4417" }]);
+    expect(h.mutate("chat:retry", { messageId: failed._id })).toBe(false);
+    await h.tick();
+    expect(list(h, threadId).find((m) => m._id === failed._id)).toMatchObject({ status: "failed", zeroAccess: true, text: "" });
+    expect(dump(h)).not.toContain("SEGREDO-RETRY-4417");
+  });
 
+  test("a retry of a turn left in clear is sealed when it ends, and no stale seal is reported", async () => {
+    const { h, threadId } = setup();
+    next = mockModel([{ text: "parcial", error: "e", errorStatus: 400 }]);
+    keyFails = true;
+    h.mutate("chat:send", { threadId, text: "pergunta 3391" });
+    await expect(h.tick()).rejects.toThrow("key service down");
+    const failed = list(h, threadId).find((m) => m.role === "assistant");
+    expect(failed.zeroAccess).toBeUndefined();
+    keyFails = false;
     next = mockModel([{ text: "SEGREDO-RETRY-4417" }]);
     expect(h.mutate("chat:retry", { messageId: failed._id })).toBe(true);
-    // While pending the stale seal is gone: nothing labels the message zero-access with the old content.
-    expect(list(h, threadId).find((m) => m._id === failed._id).zeroAccess).toBeUndefined();
     await h.tick();
+    // The retry got the prompt (it was still in clear) and its answer is sealed with the rest of the turn.
+    expect(JSON.stringify(seen.at(-1))).toContain("pergunta 3391");
     const retried = list(h, threadId).find((m) => m._id === failed._id);
     expect(retried).toMatchObject({ status: "success", zeroAccess: true, text: "" });
-    const opened = await open(retried);
-    expect(opened.text).toBe("SEGREDO-RETRY-4417");
-    expect(opened.error).toBeUndefined();
-    expect(dump(h)).not.toContain("SEGREDO-RETRY-4417");
+    expect((await open(retried)).text).toBe("SEGREDO-RETRY-4417");
+    const all = dump(h);
+    expect(all).not.toContain("SEGREDO-RETRY-4417");
+    expect(all).not.toContain("3391");
+  });
+
+  test("a run never seals the prompt of a turn still pending (its step would answer nothing)", async () => {
+    const { h, threadId } = setup();
+    next = mockModel([{ text: "ok" }]);
+    h.mutate("chat:send", { threadId, text: "turno A 1111" });
+    h.mutate("chat:send", { threadId, text: "turno B 2222" });
+    await h.tick();
+    // B ran after A's run sealed the thread: it still saw its own prompt.
+    expect(JSON.stringify(seen.at(-1))).toContain("turno B 2222");
+    expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
+    expect(dump(h)).not.toContain("2222");
   });
 
   test("an abort before the run started still seals the turn", async () => {
@@ -172,11 +201,15 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
   });
 
   test("a seal that fails after a failed generation never replaces the generation's error", async () => {
-    let boom = true;
+    let boom = false;
     const { h, threadId } = setup({ beforeMutation: (name) => (boom && name === "@agent/lib:finishStep" ? Promise.reject(new Error("finishStep rpc lost")) : undefined) });
     next = mockModel([{ text: "x" }]);
     keyFails = true;
-    h.mutate("chat:send", { threadId, text: "q" });
+    // A first turn left in clear (its seal failed): the next run has something to seal.
+    h.mutate("chat:send", { threadId, text: "q1" });
+    await expect(h.tick()).rejects.toThrow("key service down");
+    boom = true;
+    h.mutate("chat:send", { threadId, text: "q2" });
     const errors: unknown[] = [];
     const log = console.error;
     console.error = (...a: unknown[]) => void errors.push(a.join(" "));

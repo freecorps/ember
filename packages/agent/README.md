@@ -144,9 +144,10 @@ const assistant = new Agent(components.agent, { ..., zeroAccessHistory: zeroAcce
 When a turn finishes (success, failure or abort), each of its messages is sealed to the thread's scope **public** key
 (`hpke-*`) into `sealed`: text, parts and `error`; `text` becomes empty, `error` leaves the row and `parts` keeps only
 its file parts (their refcounts). The client opens them with `openAgentMessage(message, { key, scope, shard })` (it
-returns `error` too). `retry` drops the old seal and the new answer is sealed when it ends. Every run seals **every**
-finished message of the thread still in clear, not only its own turn, and `assistant.abort` schedules one more run to
-seal an aborted turn. Label these threads **zero-access, never E2EE** (`AgentMessage.zeroAccess`).
+returns `error` too). `retry` of a turn already sealed is refused (returns false): the server cannot read its prompt, so the
+client opens it and sends it again; a turn still in clear retries as usual and is sealed when it ends. Every run seals
+**every** finished message of the thread still in clear, not only its own turn, but never a turn still running (its
+prompt is what its next step reads), and `assistant.abort` schedules one more run to seal an aborted turn. Label these threads **zero-access, never E2EE** (`AgentMessage.zeroAccess`).
 
 Limits:
 - the model provider and the Worker see the prompt and the answer in transit;

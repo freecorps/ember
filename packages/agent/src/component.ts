@@ -254,6 +254,13 @@ function publicMessage(m: MessageDoc): AgentMessage {
 
 // ------------------------------------------------------------------------------------------------ zero-access seal
 
+/** The messages of `m`'s turn (same thread and `order`). */
+const turnOf = (ctx: ReadCtx, m: MessageDoc): MessageDoc[] =>
+  ctx.db
+    .query("messages")
+    .withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order))
+    .collect();
+
 const FINISHED = new Set<MessageStatus>(["success", "failed", "aborted"]);
 /** Messages `sealTurn` takes per call (the action loops while the query says there are more). */
 const SEAL_BATCH = 50;
@@ -675,8 +682,11 @@ export const functions = {
       handler: (ctx, { messageId }) => {
         const m = message(ctx, messageId);
         if (!m || m.role !== "assistant" || !m.action || (m.status !== "failed" && m.status !== "aborted")) return false;
+        // A turn already sealed (`zeroAccessHistory`): its prompt is not readable here, so a retry would answer nothing.
+        // The client opens it and sends it again (`sendMessage`) instead.
+        if (m.sealed !== undefined || turnOf(ctx, m).some((x) => x.sealed !== undefined)) return false;
         clearDeltas(ctx, m);
-        // `sealed: undefined`: the seal held the content this retry discards; the new answer is sealed when it ends.
+        // `sealed: undefined`: never set here (refused above), kept so no stale seal can survive a reset.
         ctx.db.patch(m._id, { status: "pending", parts: [], text: "", error: undefined, sealed: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
         return true;
       },
@@ -734,10 +744,15 @@ export const functions = {
         const name = (ctx as unknown as { component: { name?: string } }).component.name ?? "agent";
         // The whole thread, not only this turn: a turn whose action died (isolate killed, CPU limit, a deploy), whose
         // key lookup threw, or that was aborted outside a run is sealed by the next run of the thread.
+        // Never a turn still running (a step pending or streaming): its prompt is what its next step reads.
+        const running = new Set<number>();
+        for (const status of ["pending", "streaming"] as const) {
+          for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", status)).collect()) running.add(x.order);
+        }
         const todo: MessageDoc[] = [];
         for (const status of FINISHED) {
           for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", status)).collect()) {
-            if (needsSeal(x)) todo.push(x);
+            if (needsSeal(x) && !running.has(x.order)) todo.push(x);
           }
         }
         const messages = todo.slice(0, SEAL_BATCH).map((x) => ({ _id: x._id, role: x.role, parts: x.parts, text: x.text, ...(x.error !== undefined ? { error: x.error } : {}), hash: contentHash(x) }));
@@ -757,7 +772,7 @@ export const functions = {
           const m = id ? ctx.db.get(id) : null;
           const e = it.sealed as { __e2ee?: unknown; wkm?: unknown } | null;
           if (!e || e.__e2ee !== 1 || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768")) throw new EmberError("ValidationError", "agent: sealTurn takes zero-access (hpke-*) envelopes");
-          if (!m || !needsSeal(m) || contentHash(m) !== it.hash) continue;
+          if (!m || !needsSeal(m) || contentHash(m) !== it.hash || turnOf(ctx, m).some((x) => x.status === "pending" || x.status === "streaming")) continue;
           ctx.db.patch(m._id, { parts: m.parts.filter((p) => p.type === "file"), text: "", error: undefined, sealed: it.sealed });
           n++;
         }
