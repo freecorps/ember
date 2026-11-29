@@ -607,7 +607,8 @@ function userRulesRefusal(db: LooseReader, logId: string, link: ParsedLink): str
 /**
  * An org's first link of a generation with `config.kt` and the replicated directory (the `users` replica is in every
  * shard): its `creatorMasterKey` must be the creator's current Master Identity Key or their generation's root, as the
- * directory holds them. True when refused. (Sharded directory: no copy here; the batch waits for the witness instead.)
+ * directory holds them. True when refused. (Sharded directory, or a replica that has no copy yet: nothing to compare
+ * here; the batch waits for the witness to confirm the key instead.)
  */
 function creatorRefused(ctx: KtCtx, e: Extract<OrgEvent, { type: "org_init" | "recovery_reset" }>): boolean {
   if (rootOf(ctx).directoryMode === "sharded") return false;
@@ -616,7 +617,8 @@ function creatorRefused(ctx: KtCtx, e: Extract<OrgEvent, { type: "org_init" | "r
     .query("users")
     .withIndex("by_user", (q) => q.eq("userId", e.creatorUserId))
     .first();
-  if (!sum) return true;
+  // No copy yet (the replica lags a brand-new user): nothing to compare; the batch waits for the witness anyway.
+  if (!sum) return false;
   const kid = signingKeyId(e.creatorMasterKey);
   if (constantTimeEqual(sum.masterKeyId as Bytes, kid)) return false;
   const first = db
