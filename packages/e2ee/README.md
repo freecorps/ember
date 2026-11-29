@@ -241,7 +241,8 @@ confirmed.
 
 ```ts
 // Install (opt-in: without `kt` nothing runs and no row is written)
-defineApp().use(e2eeComponent, { config: { kt: { batchDelayMs: 2000, witnessUrl: "https://witness.example.com/v1" } } });
+defineApp().use(e2eeComponent, { config: { directoryMode: "replicated", kt: { batchDelayMs: 2000, witnessUrl: "https://witness.example.com/v1", idpKeys } } });
+// + the relay's secret: `wrangler secret put EMBER_KT_WITNESS_SECRET` (the env var name: `kt.witnessSecretEnv`)
 
 // App functions serve the proofs (in the org's shard; the directory's log where the directory is written)
 export const orgProof = query({ shard: { org: fromAuth("org") }, args: { fromSize: v.optional(v.number()) }, handler: (ctx, a) => e2ee.ktOrgProof(ctx, a) });
@@ -254,8 +255,8 @@ save(r.pin, r.ktPin); // r.ktStatus: "verified" | "unverified-offline" | "no-wit
 
 // The witness, in its own Worker (a Durable Object with its own SQLite)
 import { createReferenceWitness, sqlWitnessStorage, witnessHttpHandler } from "@freecorps/ember-e2ee/kt/witness";
-const w = createReferenceWitness({ storage: sqlWitnessStorage(ctx.storage.sql, (f) => ctx.storage.transactionSync(f)), idpKeys, logKeys });
-return witnessHttpHandler(w, { base: "/v1", authorize })(request);
+const w = createReferenceWitness({ storage: sqlWitnessStorage(ctx.storage.sql, (f) => ctx.storage.transactionSync(f)), directoryMode: "replicated", idpKeys, logKeys });
+return witnessHttpHandler(w, { base: "/v1", secret: env.EMBER_KT_WITNESS_SECRET })(request);
 ```
 
 - An STH older than the witness's highest is refused, first contact included (`KtSupersededKeyError`); one the
@@ -272,8 +273,36 @@ return witnessHttpHandler(w, { base: "/v1", authorize })(request);
   (`issueIdpAssertion` after a fresh re-authentication), checked on append and by the witness (`jti` used once,
   `exp`). That, a witness with the same `idpKeys` and clients verifying with `verifyUserWithKt`, is when
   `allowUserRecoveryReset` can be turned on (the app's `recentAuth` stays required).
-- In production pin the log keys in the witness (`logKeys`) or let only your relays submit (`authorize`): a
-  submission authenticates itself, but the first one for a log id pins its key.
+- Only your relay submits: `witnessHttpHandler` requires `secret` (or `authorize`), and `kt.submit` sends the secret
+  from `ctx.env`. A submission authenticates itself, but the first one for a log id pins its key. Pin the shared
+  `users` log's key in advance with `logKeys` (then it is an allowlist); org and per-user logs pin on first use.
+- Clients reach the witness DIRECTLY over TLS (`httpWitness(itsOwnUrl)`), never through a proxy of the app: its
+  `GET /sth` answer is not signed by the witness.
+
+### The install and its witness: one configuration, both sides
+
+The witness refuses for good any epoch it disagrees with (every later submission starts there), so the two sides must
+agree. `kt.submit` fetches the witness's `GET <base>/policy` and compares; a mismatch shows in `kt.status`
+(`relay.mismatch`), and from then on the install refuses on append what that witness would refuse.
+
+| Install (`e2eeComponent` config) | Witness (`createReferenceWitness` / `witnessHttpHandler`) |
+|---|---|
+| `directoryMode` (`replicated` / `sharded`) | `directoryMode` (default `replicated`): the other mode's log ids are refused |
+| `kt.idpKeys` | `idpKeys`: the same keys by issuer (rotate on both sides together) |
+| `kt.requireInitAssertion` (default true with `idpKeys`) | `requireInitAssertion` (same default) |
+| `orgResetWithoutQuorum: { delayMs }` (the valve) | `orgResetWithoutQuorum: true` |
+| `ctx.env[kt.witnessSecretEnv ?? "EMBER_KT_WITNESS_SECRET"]` | `secret` (the same value, at least 16 characters) |
+| `kt.witnessMaxBodyBytes` (default 32 MiB) | `maxBodyBytes` (same) |
+
+- On append, with `config.kt`: a user generation's first link must carry an assertion valid until
+  `now + batchDelayMs + 60 s` (issue them with `exp` minutes ahead); a generation is at most `kt.linksPerGeneration`
+  (4096) links and `updateBytes` (3/8 of the witness's body limit). Refused: `E2eeBadRequest { what: "assertion" |
+  "links" | "size" }`.
+- A step the witness would still refuse is never published: the entity is blocked (`kt.status` lists it) and the
+  rest of the log goes on. A backlog drains in several batches, each within the engine's limits. The relay retries a
+  witness that was down, with backoff, without waiting for another append.
+- `KtResult.timestamp` is the STH's time: there is no heartbeat, so a "verified" head may be old; bound its age where
+  freshness matters.
 
 ## Primitives (`/crypto`)
 
