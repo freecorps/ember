@@ -340,15 +340,16 @@ describe("fix round 2, CodeRabbit's second pass", () => {
   it("opfs-encrypted-vfs.ts:139: without a lock, two saves of one store run one after the other (a page never removed under the other)", async () => {
     const blobs = memoryBlobStore();
     const key = new Uint8Array(32).fill(5);
-    let resume: (() => void) | null = null;
+    // (In an object: TypeScript does not carry the callback's assignment into the outer flow.)
+    const gate: { resume?: () => void } = {};
     let armed = false;
     let paused!: () => void;
     const atManifest = new Promise<void>((r) => (paused = r));
     const slow = {
       ...blobs,
       put: async (n: string, b: Uint8Array) => {
-        if (n === "ix.m" && armed && !resume) {
-          const go = new Promise<void>((r) => (resume = r));
+        if (n === "ix.m" && armed && !gate.resume) {
+          const go = new Promise<void>((r) => (gate.resume = r));
           paused();
           await go;
         }
@@ -365,7 +366,7 @@ describe("fix round 2, CodeRabbit's second pass", () => {
     b[4096] = 3;
     const sb = st.save(b);
     await atManifest;
-    resume!();
+    gate.resume!();
     await Promise.all([sa, sb]);
     const back = (await persistentEncryptedIndex({ blobs, key, name: "ix", pageSize: 4096, lock: null }).load())!;
     expect(back[4096]).toBe(3);

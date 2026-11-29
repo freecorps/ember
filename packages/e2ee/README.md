@@ -585,7 +585,8 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   `E2eePolicyRefused { replay }`: an UNKNOWN outcome, the resend may have run; reconcile before calling again, never
   resend blindly). Another user's records are left alone at load. Pass the client's own `storage`.
   One that cannot be sealed again (a removed member) is dropped and handed to `onRefused`
-  (`E2eePolicyRefused { epoch }`): the write did not happen. A mutation called in this session and refused that way
+  (`E2eePolicyRefused { epoch }`). After a server refusal it did not happen; dropped at LOAD it is an unknown outcome
+  (it may have been sent and run, same `mid`, before a crash): reconcile before calling again. A mutation called in this session and refused that way
   rejects its own call: call it again.
 - **Blind indexes** (`.e2ee({ blindIndexes })`): computed by the plugin on every seal under the epoch it seals with
   (a key per declared index and normalization, derived once per session and zeroized on lock), and checked on every
