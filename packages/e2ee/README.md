@@ -288,19 +288,30 @@ agree. `kt.submit` fetches the witness's `GET <base>/policy` and compares; a mis
 | Install (`e2eeComponent` config) | Witness (`createReferenceWitness` / `witnessHttpHandler`) |
 |---|---|
 | `directoryMode` (`replicated` / `sharded`) | `directoryMode` (default `replicated`): the other mode's log ids are refused |
-| `kt.idpKeys` | `idpKeys`: the same keys by issuer (rotate on both sides together) |
+| `kt.idpKeys` | `idpKeys`: the same keys by issuer (rotate under a NEW issuer on both sides together, and keep the old issuer's key while generations it signed remain: clients check them with it) |
 | `kt.requireInitAssertion` (default true with `idpKeys`) | `requireInitAssertion` (same default) |
 | `orgResetWithoutQuorum: { delayMs }` (the valve) | `orgResetWithoutQuorum: true` |
 | `ctx.env[kt.witnessSecretEnv ?? "EMBER_KT_WITNESS_SECRET"]` | `secret` (the same value, at least 16 characters) |
 | `kt.witnessMaxBodyBytes` (default 32 MiB) | `maxBodyBytes` (same) |
+| `kt.legacyUntil` (turning KT on with existing users) | `legacyUntil` (same; and the clients' `KtVerifyOptions.legacyUntil`) |
 
-- On append, with `config.kt`: a user generation's first link must carry an assertion valid until
-  `now + batchDelayMs + 60 s` (issue them with `exp` minutes ahead); a generation is at most `kt.linksPerGeneration`
-  (4096) links and `updateBytes` (3/8 of the witness's body limit). Refused: `E2eeBadRequest { what: "assertion" |
-  "links" | "size" }`.
-- A step the witness would still refuse is never published: the entity is blocked (`kt.status` lists it) and the
-  rest of the log goes on. A backlog drains in several batches, each within the engine's limits. The relay retries a
-  witness that was down, with backoff, without waiting for another append.
+- On append, with `config.kt`: a user link must pass the verifier's event rules (`event`, `suite`); a user
+  generation's first link must carry an assertion valid until `now + batchDelayMs + 60 s` (issue them with `exp`
+  minutes ahead) whose `jti` no other generation start of the log used (`replay`; `issueIdpAssertion` generates it);
+  an org's first link must name its creator's own key (`creator`); a generation is at most `kt.linksPerGeneration`
+  (8192) links (`links`). Refused: `E2eeBadRequest { what }`.
+- The witness verifies only the links each update ADDS, from its checkpoint of the entity (the verifier's compact
+  state at the head it admitted): a submission costs at most `costPerSubmission` (~1 s of the witness's CPU) and
+  reads at most that many links, however long the chains. The batch runs the witness's own check before mapping a
+  step: what it would refuse is never published, only that entity is blocked (`kt.status` lists it; its valid prefix
+  is mapped), and the rest of the log goes on. A newer generation takes a blocked entity out (a user's reset with a
+  fresh assertion; for an entity never admitted, any later generation). An org's first link of a generation waits
+  until the witness confirms it admitted the creator's key (`GET <base>/entity`). A backlog drains in several
+  batches, first come first served (generation starts first), each within the engine's limits. The relay retries a
+  witness that was down, with backoff, without waiting for another append; a missing secret is a configuration
+  error (`kt.status`: `config` / `secret`), not retried.
+- Turning KT on in an install that already has users: set `kt.legacyUntil` (and the same on the witness and the
+  clients): until then a never-mapped entity's first entry needs no assertion (links appended before KT carry none).
 - `KtResult.timestamp` is the STH's time: there is no heartbeat, so a "verified" head may be old; bound its age where
   freshness matters.
 

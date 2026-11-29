@@ -21,24 +21,28 @@
  *    witness APPENDS every new leaf itself to its compact range (`frontier`) and requires the signed `logRoot`
  *    (`log-root`): stronger than an inclusion proof of the last leaf, it pins every leaf and its order. The STH's
  *    `mapRoot` and `timestamp` must be those of leaf `treeSize - 1` (`map-root`, `timestamp`).
- * 3. Every map transition, leaf by leaf (`mapRoot[i-1] → mapRoot[i]`): each update's proof against the previous root,
- *    the new root computed from it (`transition` when the epoch's root differs, or an epoch has no update), and each
- *    entity's step authenticated by its signed links with the client's own verifier (`sigchain.ts`), the old entry as
- *    the pin:
- *    - a new entity starts at `(chainGen 1, latestSeq 1)`: `init` (user; its IdP assertion by the install's rule,
- *      `ktAssertionRefusal`), or `org_init` (`entityId === payload.orgId`, signed by `payload.orgRootKey` and by the
- *      creator, whose Master Identity Key must be one the witness accepted for the creator's own chain in its current
- *      generation: `requireKnownCreator`);
- *    - same generation: the links extend the old head (`fork` → `KtSplitViewDetected`), `latestSeq` is exactly the
+ * 3. The cost of the submission, from its signatures' sizes before verifying anything (`ktLinkCost`, at most
+ *    `limits.costPerSubmission`: `limit`). Then every map transition, leaf by leaf (`mapRoot[i-1] → mapRoot[i]`): each
+ *    update's proof against the previous root, the new root computed from it (`transition` when the epoch's root
+ *    differs, or an epoch has no update), and each entity's step authenticated by the links it ADDS, verified from the
+ *    witness's own checkpoint of the entity (the verifier's compact state at the head it admitted, `SigchainCheckpoint`):
+ *    `ktCheckStep`, the very check the log's batch ran before publishing (so an honest log never sends what it refuses):
+ *    - a first entry is the seq 1 of any generation (an entity never admitted): `init` at generation 1 (its IdP
+ *      assertion by the install's rule, `ktAssertionRefusal`), a user's `recovery_reset` above it (its assertion, no
+ *      replaced generation to follow), an `org_init` / org `recovery_reset` (`entityId === payload.orgId`, signed by the
+ *      root key and by the creator, whose Master Identity Key must be one the witness accepted for the creator's own
+ *      chain: `requireKnownCreator`; a first entry counts no quorum, there is no admitted generation to count against);
+ *    - same generation: the links extend the admitted head (`fork` → `KtSplitViewDetected`), `latestSeq` is exactly the
  *      verified link's seq (`seq`: an inflated one is refused, and nothing is stored) and its hash (`hash`);
- *    - a new generation (`chainGen + 1`, `latestSeq = 1`): a `recovery_reset` replacing exactly the old head. A user's
- *      carries an IdP assertion bound to `(entity, chainGen, 1, new Master Identity Key)`: signature, binding, a `jti`
- *      never seen, and `ts ≤ exp` with `ts` the EPOCH's timestamp (`assertion`, `expired`, `replay`). An org's must
- *      carry the strict majority of the replaced generation's admins (the PR 3 rule, with that generation's links:
- *      `quorum`), unless the witness opts into `orgResetWithoutQuorum` (the install's valve: then only the new root
- *      and the creator are checked);
- *    - never down: `(chainGen, latestSeq)` only grows (`rollback`), a generation is never skipped (`generation`),
- *      timestamps never go back nor ahead of the witness's clock by more than `maxSkewMs` (`timestamp`).
+ *    - a new generation (`latestSeq = 1`): a `recovery_reset`. A user's carries an IdP assertion bound to
+ *      `(entity, chainGen, 1, new Master Identity Key)`: signature, binding, a `jti` never seen, and `ts ≤ exp` with
+ *      `ts` the EPOCH's timestamp (`assertion`, `expired`, `replay`); its `replaces` follows the admitted head by the
+ *      client's own rule, or skips generations never admitted (the way out of a blocked reset). An org's goes to the next
+ *      generation and carries the strict majority of the admitted generation's admins (the PR 3 rule over the
+ *      checkpoint's admins, `replaces` its head: `quorum`), unless the witness opts into `orgResetWithoutQuorum` (the
+ *      install's valve: then only the new root and the creator are checked);
+ *    - never down: `(chainGen, latestSeq)` only grows (`rollback`), timestamps never go back nor ahead of the witness's
+ *      clock by more than `maxSkewMs` (`timestamp`), and a checkpoint stays under `KT_CHECKPOINT_MAX_BYTES` (`limit`).
  * 4. Only then, in ONE atomic commit (a compare-and-set on the size it read AND on every entity record it read),
  *    `highestSth`, the frontier, the entities' records, the `jti`s and the root of every new size. A rejected
  *    submission writes nothing: a later honest one from the same `highestSth` is admitted (no poisoning, no DoS of
@@ -56,8 +60,12 @@
  * `createReferenceWitness({ storage })` over `memoryWitnessStorage()` (tests) or `sqlWitnessStorage(...)` (a
  * Durable Object's SQLite, in another Worker or account), served by `witnessHttpHandler`; clients reach it with
  * `httpWitness(url)`. Its configuration must match the install's (`GET <base>/policy`, which `kt.submit` compares:
- * `directoryMode`, `idpKeys`, `requireInitAssertion`, `orgResetWithoutQuorum`). Cost: it re-verifies each changed
- * entity's generation (O(links) signatures per update); an incremental verifier from a stored state is a follow-up.
+ * `directoryMode`, `idpKeys`, `requireInitAssertion`, `orgResetWithoutQuorum`, `legacyUntil`). Cost: each link is
+ * verified once, from the stored checkpoint (O(new links) signatures per update, whatever the generation's length):
+ * ~0.25 ms of CPU per `ktLinkCost` unit (`bench/kt-witness.ts`), so ~1 s per submission at `costPerSubmission`. What a
+ * witness gives the install by taking a policy (S6 of the review): the install refuses on append what its witness would
+ * refuse, so a witness can make the install STRICTER (an `init` assertion it requires, an issuer key it lacks), never
+ * looser: a power over availability (it can stop appends it would refuse), never over what is accepted.
  * Storage grows by one root per epoch (`kt_w_roots`, kept: they answer relays that started at an older size and
  * prove equivocation of old STHs) and one `jti` per assertion (`kt_w_jtis`, pruned `jtiRetentionMs` after `exp`:
  * a pruned `jti` cannot be replayed, the entity's record already holds that generation).
@@ -239,7 +247,8 @@ export type ReferenceWitnessOptions = {
   legacyUntil?: number;
   /**
    * An `org_init` / org `recovery_reset` is taken only when the creator's Master Identity Key is one the witness
-   * accepted for the creator's own chain (default true: witness the directory log too, and before the org's).
+   * accepted for the creator's own chain (default true). The install's batch publishes such a link only once this witness
+   * confirmed the key (`GET /entity`, `kt.confirmCreator`), so an honest log never stalls on it.
    */
   requireKnownCreator?: boolean;
   /** Admit an org reset without the replaced generation's quorum (the install's `orgResetWithoutQuorum`). Default false. */
