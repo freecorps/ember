@@ -36,6 +36,7 @@ import {
 } from "./ddl.ts";
 import { STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
 import { isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
+import { shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
 import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE } from "./replica.ts";
@@ -54,7 +55,19 @@ export type MigrationStep =
   | { op: "createIndex"; table: string; index: string; kind: string; staged: boolean; sql: string[] }
   | { op: "dropIndex"; table: string; index: string; sql: string[] }
   | { op: "keepTable"; table: string; reason: string }
-  | { op: "refuse"; table: string; field?: string; reason: string };
+  | {
+      op: "refuse";
+      table: string;
+      field?: string;
+      reason: string;
+      /**
+       * `.e2ee()` changes refused over encrypted documents (their count in `reason`), named for the deploy guards that
+       * may relax them with an explicit flag (docs/design/e2ee.md §7.1, PR 7): `field` an encrypted field leaves the
+       * encrypted set or the document, `scope` the scope changes, `wkm` an accepted mode is dropped, `files` the
+       * table's last file field goes (encrypted documents' `_e2ee.files` would no longer be counted).
+       */
+      e2ee?: "field" | "scope" | "wkm" | "files";
+    };
 
 export type MigrationPlan = { fromVersion: string | null; toVersion: string; steps: MigrationStep[]; ok: boolean };
 
@@ -330,6 +343,35 @@ function planTable(
       const n = Number(rows(driver, `SELECT count(*) AS n FROM ${q(table)} WHERE ${where}`)[0]!.n);
       refuse.push({ op: "refuse", table, field, reason: `field ${field} becomes encrypted but ${n} encrypted document(s) hold it in clear beside _e2ee (re-seal them with it first: a data migration)` });
     }
+
+    // What encrypted documents already hold (their payload, scope, mode and `files`) is out of the server's reach: a
+    // change that would leave them unreadable, unwritable or with leaked refcounts is refused while any exists.
+    const count = (where: string): number =>
+      rows(driver, `SELECT 1 AS x FROM ${q(table)} WHERE ${where} LIMIT 1`).length ? Number(rows(driver, `SELECT count(*) AS n FROM ${q(table)} WHERE ${where}`)[0]!.n) : 0;
+    const SEALED = `"_e2ee" IS NOT NULL`;
+    let sealed: number | undefined;
+    const nSealed = () => (sealed ??= count(SEALED));
+    const data = "re-seal or decrypt them first: a data migration";
+    const now = new Set(t.e2ee.fields);
+    for (const field of prev.e2ee.fields) {
+      if (now.has(field) || !nSealed()) continue;
+      // Removed: the payload still holds it. In clear now: a later patch writes it beside a `ct` with the old value
+      // ("required": it even gets a column while every document holds it sealed).
+      const what = Object.hasOwn(t.document.fields, field) ? `field ${field} leaves .e2ee() (it would be in clear)` : `encrypted field ${field} is removed from the schema`;
+      refuse.push({ op: "refuse", table, field, e2ee: "field", reason: `${what} but ${nSealed()} encrypted document(s) hold it sealed in _e2ee (${data})` });
+    }
+    if (!same(prev.e2ee.scope, t.e2ee.scope) && nSealed()) {
+      refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "scope", reason: `.e2ee({ scope }) changes but ${nSealed()} encrypted document(s) are sealed under the old scope (they could no longer be written; ${data})` });
+    }
+    for (const wkm of prev.e2ee.wkms) {
+      if (t.e2ee.wkms.includes(wkm)) continue;
+      const n = count(`${SEALED} AND json_extract("_e2ee", '$.wkm') = ${lit(wkm)}`);
+      if (n) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "wkm", reason: `.e2ee({ wkms }) drops ${wkm} but ${n} encrypted document(s) are sealed with it (they could no longer be written nor opened; ${data})` });
+    }
+    if (shapeHasFiles(prev.document) && !shapeHasFiles(t.document)) {
+      const n = count(`${SEALED} AND json_array_length("_e2ee", '$.files') > 0`);
+      if (n) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "files", reason: `the table's last file field goes but ${n} encrypted document(s) reference files in _e2ee.files (their refcounts would never be released; ${data})` });
+    }
   }
 
   // Fields in the new schema, as stored: `.e2ee()` tables (e2ee.ts) store `_e2ee`, `_bi_*`, and no encrypted field in
@@ -452,7 +494,12 @@ function planTable(
     const kindOf = index.kind === "db" ? undefined : kinds.get(index.kind);
     const ident = (x: IndexSpec | undefined) => (x && kindOf?.identity ? kindOf.identity(x) : x);
     const specSame = index.name === "by_creation_time" || (prev !== undefined && same(ident(prevSpecs.get(index.name)), ident(index)));
-    if (objectsSame && keyOk && specSame) continue;
+    // `.e2ee()`: an index that starts or stops reading an encrypted field covers other documents (in clear only, or
+    // all): an aggregate is recounted, an external index re-sent (its backfill deletes what encrypted documents left
+    // remotely), though neither its spec nor its objects change.
+    const prevSpec = prevSpecs.get(index.name);
+    const coverageSame = index.kind === "db" || !prevSpec || readsEncrypted(prev?.e2ee, prevSpec) === readsEncrypted(t.e2ee, index);
+    if (objectsSame && keyOk && specSame && coverageSame) continue;
     const drop = dropIndexSql(index.name);
     if (drop.length) dropSteps.push({ op: "dropIndex", table, index: index.name, sql: drop });
     const kind = index.kind === "db" ? undefined : kinds.get(index.kind);
