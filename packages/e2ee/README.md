@@ -453,7 +453,7 @@ const client = new EmberClient({ url, auth, plugins: [e2ee.plugin] });
 
 // After sign-in: the keys (custody → acceptKeyboxes into e2ee.keyring) and the org verified by this client.
 e2ee.unlock({ userId, org: verifiedOrg });
-e2eeMultiTab(e2ee, { identity: () => (session ? { userId, org: verifiedOrg } : null) }); // other tabs: no re-unlock
+e2eeMultiTab(e2ee, { identity: () => (session ? { userId, org: verifiedOrg } : null) }); // other tabs: no re-unlock (scope keys only)
 
 // Then the usual API, in plaintext:
 await client.mutation(api.mail.send, { mailboxId, folder: "inbox", subject, body }); // sealed into _e2ee (id generated)
@@ -472,15 +472,30 @@ e2ee.lock(); // keys zeroized, decrypted cache purged, every shown value becomes
 - **`lock()`** (also sign-out, `authExpired`, an account switch, any `keyring.clear()`, another tab's lock) advances
   `unlockGeneration`: a decryption or a seal in flight across it is dropped (`E2eeLocked { reason: "cancelled" }`),
   never returned nor cached.
+- **Documents in clear**: in a "required" table one with an encrypted field in clear is refused, and so is a sealed
+  document that also carries one in clear. In an "optional" table a document in clear is legitimate
+  (`e2eeMeta(doc).mode === "plaintext"`). The table comes from the `_id`'s prefix; for a query codegen ties to its
+  tables (`e2eeManifest.queries`: a `returns:` with `_id: v.id("t")` or an inferred `Doc<"t">`) an object with
+  another or no `_id` carrying their encrypted fields is refused too, but a query of free-form results is not covered
+  that way. **Show the lock badge only from `e2eeMeta(doc)?.encrypted === true`; treat `undefined` and `"plaintext"`
+  as not encrypted.**
 - **Writes**: an "optional" table goes in clear only when the policy the client enforces allows that module
   (`plaintextAllowed`); `setOrg(v)` refuses a weakening unless `{ confirmed: true }`. Optimistic updates see the
-  plaintext args (and the generated id), in memory only.
+  plaintext args (and the generated id), in memory only. A write whose RESULT is decoded after a lock rejects with
+  `E2eeLocked { reason: "result" }`: the write happened.
 - **Provenance**: `"member"` only after `e2ee.verifyOrg(() => verifyOrgWithKt(...))` STARTED after the document was
   seen, with a witness-confirmed head, every `legacy_import` of its `(table, scope)` covered and the server's absence
   proof for it (`legacyProofs`); `"zero-access"` for `hpke-*`, `"grant"` for `openShared`, else `"legacy-import"`.
-  `maxKtAgeMs` bounds the age of `KtResult.timestamp`. `waitForKtCoverage` (a migration runner waits for its
+  `maxKtAgeMs` bounds the age of `KtResult.timestamp`: 24 h by default (`DEFAULT_MAX_KT_AGE_MS`); a shorter one
+  for apps that re-verify often, never `Infinity` unless a head verified once may vouch forever. `waitForKtCoverage` (a migration runner waits for its
   `legacy_import`) and `monitorOwnLink` (alert when an own link does not reach the confirmed head) are the freshness
   helpers.
+- **Several tabs (`e2eeMultiTab`)**: a locked tab of the same identity gets the keys from an unlocked one, sealed to
+  its ephemeral key, in RAM; a lock (or sign-out) in any tab wins over keys in flight. By default only the scope
+  secrets of the org travel (`share: "scopes"`; `"all"` adds the User Keys and signing keys; `false` never answers).
+  **XSS in any tab of the origin escalates to silent key exfiltration**: script there can ask an unlocked tab for the
+  keys exactly as a locked tab does, without the user doing anything. An app that does not need the shared unlock
+  should pass `share: false` (or not use `/multitab`).
 - **React**: `<E2eeProvider e2ee={e2ee} queryClient={queryClient} locked={<Unlock />}>`; with
   `@freecorps/ember-react-query`, each lock removes Ember queries from TanStack's cache (it holds decrypted values:
   do not persist them).

@@ -705,11 +705,35 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
   - *Sem witness (`tofu-alert`):* nunca `"member"` (o §3.2 admite a cabeça fixada entregue na mesma resposta do envelope com idade máxima; isso exige o servidor devolver a cabeça com o envelope e fica como follow-up). Fail-closed: `"legacy-import"`.
   - *Provas de `legacy_import`:* `legacy-import.ts` fixa o conjunto (árvore RFC 6962 de chaves `SHA-256(utf8(docId) ‖ 0x00 ‖ digest)` ordenadas e distintas, ausência por folhas adjacentes ou por uma ponta). Servir as provas é do servidor da PR 7 (o runner guarda as chaves do lote); o cliente as pede por `legacyProofs`. Helpers para a PR 7: `legacyImportTree`, `legacyImportProof`, `waitForKtCoverage`.
   - *Tabela `required`:* um documento com campo cifrado em claro é recusado (forjado). Numa `optional`, o documento em claro sai com `e2eeMeta(doc).mode = "plaintext"`.
-  - *multiTab:* o keyring inteiro (escopos, User Keys, signers) vai selado por HPKE X25519 à chave efêmera da aba que pede, da mesma identidade `(userId, orgId, chainGen)`; cada aba verifica a própria org. `E2eeKeyring.exportSecrets/importSecrets/zeroizeExport` (estáticos `@internal`) servem só a isso. O workerd não entrega `BroadcastChannel` entre instâncias: o teste de multiTab roda em Node e Chromium.
+  - *multiTab:* os segredos de escopo da org e geração (por padrão; `share: "all"` acrescenta User Keys e signers, `share: false` nunca responde) vão selados por HPKE X25519 à chave efêmera da aba que pede, da mesma identidade `(userId, orgId, chainGen)` conferida também contra a sessão destrancada; cada aba verifica a própria org e confere o formato do que importa. `E2eeKeyring.exportSecrets/importSecrets/zeroizeExport` (estáticos `@internal`) servem só a isso. O workerd não entrega `BroadcastChannel` entre instâncias: o teste de multiTab roda em Node e Chromium.
   - *Desvios:* o `multiTab` do e2ee é `packages/e2ee/src/multitab.ts` (o §8.3 citava `packages/client/src/multitab.ts`, que é o hub de sockets e fica sem cripto). Mutation restaurada do storage depois de um restart não roda update otimista (só há ciphertext; a PR 6 pode decifrar no boot). O cache de TanStack é purgado a cada lock (`E2eeProvider queryClient`), não cifrado.
   - *Gancho da PR 6:* `verifyDecoded` (conferir `_bi_*` contra os campos decifrados) e `sealExtras` (calcular `_bi_*` ao selar), sem implementação.
-  - *Erros novos:* `E2eeLocked { reason: "locked" | "cancelled" }`, `E2eePolicyRefused { reason: "downgrade" | "org" }`; rótulos `manifest`, `scope`, `session`, `tab` em `E2eeInvalidInput`.
-  - *Medido (§12.2 item 1, E2EE desligado; tabela no corpo da PR):* bundle do `EmberClient` sem plugin +991 B gzip (on-load, split; 27.388 → 28.379 B); hot path e ponta a ponta dentro de ±3% (o engine não mudou).
+  - *Erros novos:* `E2eeLocked { reason: "locked" | "cancelled" | "result" }`, `E2eePolicyRefused { reason: "downgrade" | "org" }`; rótulos `manifest`, `scope`, `session`, `tab` em `E2eeInvalidInput`.
+  - *Medido (§12.2 item 1, E2EE desligado; tabela no corpo da PR):* bundle do `EmberClient` sem plugin +991 B gzip (on-load, split; 27.388 → 28.379 B); depois da rodada de revisão, +855 B (27.392 → 28.247 B: a composição de vários plugins saiu para `composePlugins`, fora do bundle de quem não a chama). O hot path ficou dentro de ±3% (o engine não mudou), e quase todo o ponta a ponta também. **Desvio registrado:** "first result new shard" deu −5% (p50 3,62 ms no branch nas duas rodadas, contra 3,62 e 4,00 ms do `main`). A variação está nas rodadas do próprio `main`, não no branch (o caminho não passa pelo gancho sem plugin); fica fora do ±3% da meta e não foi tratada como regressão.
+  - *Fechado na revisão de segurança (sondas P2–P9) e nas revisões dos bots:*
+    - **B1:** um `lock`/`signOut` durante a entrega de chaves entre abas era desfeito. Agora todo `lock`, remoto ou local, cancela o pedido em voo, mesmo com a aba já trancada. O import confere, numa seção síncrona, a contagem de locks e o `unlockGeneration` do pedido. Um relógio de locks (Lamport, `hello` para abas novas) impede que uma aba atrasada responda e que um `unlocked` velho inicie pedido.
+    - **S1:** `setOrg`/`verifyOrg` cancelavam decifragens e seals em voo. Agora a sessão é um objeto por identidade, com a org trocada dentro dela. As verificações são ordenadas pelo início: uma mais velha que termina depois não substitui a mais nova.
+    - **S2:** o codegen emite `queries` (as tabelas `required` do tipo de retorno de cada query). Nessas queries, um objeto sem `_id` reconhecível que carrega campo cifrado é recusado. O limite e a regra da UI estão em contracts.md (`e2eeMeta(doc) === undefined` = não cifrado).
+    - **S3:** `_e2ee` nos args só pula a selagem com envelope válido e nenhum campo cifrado em claro.
+    - **S4:** as entradas da primeira passada do `decode` valem para a segunda.
+    - **S5:** por padrão só escopos entre abas; `importSecrets` valida o formato; o risco de XSS está documentado.
+    - **Nits:** N1 (o documento em claro de tabela `optional` está documentado); N2 (`waitForKtCoverage` valida `timeoutMs` e corre cada `verify()` contra o prazo e o `signal`); N3 (`session("close", host)` tira o host); N4 (`E2eeLocked { result }`); N5 (`fetchForHydration` usa `queryArgs`, com o valor do fio); N6 (`fail()` no React); N7 (`maxKtAgeMs` com padrão de 24 h).
+    - **CodeRabbit e Mira:**
+      - num campo união arquivo|texto, só ids de storage vão para `_e2ee.files`;
+      - um documento selado com campo cifrado em claro é recusado;
+      - os opens já começados ganham consumidor;
+      - `cacheMaxEntries` é validado;
+      - a frescura de KT é conferida também na saída memoizada;
+      - uma tabela sem `scope-aes-gcm` não é selada pelo plugin;
+      - o `share` roda no shard do documento;
+      - um `queryClient` registrado com o cliente já trancado é purgado;
+      - o caminho das provas `legacy_import` é validado;
+      - os `optimisticArgs` síncronos são preservados na composição;
+      - a rejeição de cada `wireArgs` é tratada na hora;
+      - os `optimisticArgs` assíncronos recalculam o update;
+      - os updates otimistas chaveiam por `queryArgs`;
+      - o id de fallback do `FakeEmberServer` pula ids ocupados.
+    - **Testes:** `test/client-review.test.ts` e `test/multitab.test.ts` (B1, S5).
 
 #### PR 6 — Offline, Pesquisa Completa (Cifrada + Mista) e Blind Indexes
 - **Objetivo:** Garantir busca completa em tabelas 100% plaintext, 100% cifradas e **mistas**, com zero plaintext no disco da Web por padrão.
