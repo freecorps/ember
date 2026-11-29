@@ -308,10 +308,17 @@ export async function openVaultSlot(o: OpenVaultSlotInput): Promise<Bytes> {
       if (!prf) parsed = null;
     }
     umk = await openSlot({ userId, slot: typeof slot === "string" ? slot : "", parsed, kek, ...opts });
-    // The Master Key must be the one the verified chain names (a stale or foreign slot fails like any other).
-    if (umk && o.expect && !umkMatchesChain(umk, o.expect)) {
-      zeroize(umk);
-      umk = null;
+    // The Master Key must be the one the verified chain names (a stale or foreign slot fails like any other). The
+    // check runs whether or not the slot opened (on a random key otherwise): "right passphrase, stale slot" takes as
+    // long as "wrong passphrase".
+    if (o.expect) {
+      const candidate = umk ?? randomBytes(USER_MASTER_KEY_LENGTH);
+      const matches = umkMatchesChain(candidate, o.expect);
+      if (!umk) zeroize(candidate);
+      else if (!matches) {
+        zeroize(umk);
+        umk = null;
+      }
     }
   } catch {
     zeroize(umk ?? undefined);

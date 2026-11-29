@@ -663,6 +663,8 @@ type HelloData = { userId: string; pid: string; suite: SignatureSuite; expiresAt
 class UnlockedDevice extends Side<PairingAdded> {
   private readonly q: QrData;
   private id: UnlockedIdentity | null;
+  /** This side's own copy of the Master Key (the caller may wipe theirs), zeroized at the end. */
+  private readonly umk: Bytes;
   private hello: HelloData | null = null;
   private okSeen = false;
   private body: Bytes | null = null;
@@ -677,6 +679,7 @@ class UnlockedDevice extends Side<PairingAdded> {
     if (this.q.suite !== o.state.masterKey.suite) throw pairingFailed("identity");
     this.id = identityFor(o.umk, o.state);
     if (!this.id) throw invalidInput("key", "mismatch");
+    this.umk = new Uint8Array(o.umk);
     this.wire = new Wire(o.transport, pairingChannelName(o.userId, this.q.pid), o.shard, this.q.pid, (k, b, from, user, to) => this.on(k, b, from, user, to));
     this.deadline(this.q.expiresAt);
     const ask = () => {
@@ -755,8 +758,18 @@ class UnlockedDevice extends Side<PairingAdded> {
   /** Only when BOTH users confirmed (this one locally, the other by its `ok`): the Master Key goes out. */
   private async maybeSend(): Promise<void> {
     if (!this.localOk || !this.okSeen || this.body || this.st !== "confirmed" || !this.session || !this.hello || !this.id) return;
+    try {
+      await this.send();
+    } catch {
+      this.fail("protocol", true);
+    }
+  }
+
+  private async send(): Promise<void> {
     const s = this.o.state;
-    const h = this.hello;
+    const session = this.session!;
+    const id = this.id!;
+    const h = this.hello!;
     const dev = h.device;
     const body = linkBody({
       chain: "user",
@@ -768,16 +781,14 @@ class UnlockedDevice extends Side<PairingAdded> {
       event: { type: "add_device", deviceId: dev.deviceId, signingKey: dev.signingKey, encKey: dev.encKey, ...(dev.name !== undefined ? { name: dev.name } : {}) },
       signers: [s.masterKey, dev.signingKey],
     });
-    const masterSig = signLinkBody("user", body, { suite: this.id.master.suite, secretKey: this.id.master.secretKey });
+    const masterSig = signLinkBody("user", body, { suite: id.master.suite, secretKey: id.master.secretKey });
     this.body = body;
     this.masterSig = masterSig;
     this.st = "transferring";
-    const plain = enc("xfer", XFER, { umk: this.o.umk, body, masterSig });
+    const plain = enc("xfer", XFER, { umk: this.umk, body, masterSig });
     try {
-      const ct = await aesGcmEncrypt(this.session.e2n, iv(1), plain, aadOf(this.session, "xfer"));
+      const ct = await aesGcmEncrypt(session.e2n, iv(1), plain, aadOf(session, "xfer"));
       this.wire.send("xfer", ct);
-    } catch {
-      this.fail("protocol", true);
     } finally {
       zeroize(plain);
     }
@@ -814,7 +825,7 @@ class UnlockedDevice extends Side<PairingAdded> {
   protected zeroizeOwn(): void {
     if (this.asker) clearInterval(this.asker);
     this.asker = null;
-    zeroize(this.q.qrSecret);
+    zeroize(this.q.qrSecret, this.umk);
     zeroizeIdentity(this.id);
     this.id = null;
   }

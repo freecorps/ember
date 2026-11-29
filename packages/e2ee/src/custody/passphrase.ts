@@ -102,9 +102,10 @@ export function workerScryptRunner(create: () => ScryptWorkerLike): ScryptRunner
       if (!p) return;
       if (typeof m.progress === "number") {
         try {
-          void p.onProgress?.(m.progress);
+          // A progress callback's error (sync or async) never reaches the Worker's answer, nor goes unhandled.
+          Promise.resolve(p.onProgress?.(m.progress)).catch(() => undefined);
         } catch {
-          // A progress callback's error never reaches the Worker's answer.
+          // ignored, as above
         }
         return;
       }
@@ -122,12 +123,15 @@ export function workerScryptRunner(create: () => ScryptWorkerLike): ScryptRunner
       const w = get();
       pending.set(id, { resolve, reject: () => reject(cryptoFailed("kdf")), onProgress: job.onProgress });
       // A transferable copy: the job's own bytes are zeroized by `derivePassphraseKey`, the copy is detached here.
-      const pw = new Uint8Array(job.passphrase).buffer;
+      const pwCopy = new Uint8Array(job.passphrase);
+      const pw = pwCopy.buffer;
       const salt = new Uint8Array(job.params.salt).buffer;
       const req: Request = { t: MSG, id, pw, salt, N: job.params.N, r: job.params.r, p: job.params.p, dkLen: job.params.dkLen, ...(job.limits?.maxMemory !== undefined ? { maxMemory: job.limits.maxMemory } : {}), ...(job.limits?.maxP !== undefined ? { maxP: job.limits.maxP } : {}) };
       try {
         w.postMessage(req, [pw]);
       } catch {
+        // Not transferred: the copy is still ours to wipe.
+        zeroize(pwCopy);
         pending.delete(id);
         reject(cryptoFailed("kdf"));
       }
