@@ -709,7 +709,11 @@ class NewDevice extends Side<PairingOutcome> {
       const ct = await aesGcmEncrypt(this.session.n2e, iv(1), enc("cosig", COSIG, { sig }), aadOf(this.session, "cosig"));
       if (this.st !== "transferring") return;
       this.wire.send("cosig", ct, this.bound!);
-      this.cosigSent = true;
+      // Sent only once every fragment left the queue (the transport accepted it): a co-signature still queued when
+      // the session ends never reached E, so nothing can be committed and the session may fail (pair again).
+      this.wire.whenIdle(() => {
+        if (this.st === "transferring") this.cosigSent = true;
+      });
     } catch {
       this.fail("protocol", true);
     } finally {

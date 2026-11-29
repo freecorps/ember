@@ -328,18 +328,24 @@ describe(".ember-backup review fixes (PR 4)", () => {
       const keys: Uint8Array[] = [];
       let zeroUse = 0;
       let hold: Promise<void> | undefined;
+      /** Resolves once an encryption is actually waiting on the gate (the phase the test targets was reached). */
+      let markHeld!: () => void;
+      const held = new Promise<void>((r) => (markHeld = r));
       const provider: CryptoProvider = {
         name: "spy",
         async aesGcmEncrypt(key, iv, pt, aad) {
           keys.push(key);
           if (allZero(key)) zeroUse++;
           const out = await nobleProvider.aesGcmEncrypt(key, iv, pt, aad);
-          if (hold) await hold;
+          if (hold) {
+            markHeld();
+            await hold;
+          }
           return out;
         },
         aesGcmDecrypt: (key, iv, ct, aad) => nobleProvider.aesGcmDecrypt(key, iv, ct, aad),
       };
-      return { provider, keys, zeroUses: () => zeroUse, holdNext: (p: Promise<void>) => void (hold = p) };
+      return { provider, keys, held, zeroUses: () => zeroUse, holdNext: (p: Promise<void>) => void (hold = p) };
     };
     const gate = () => {
       let release!: () => void;
@@ -413,13 +419,14 @@ describe(".ember-backup review fixes (PR 4)", () => {
       const g = gate();
       s.holdNext(g.p);
       const op = w.addRows("t", [{ id: "a", fields: { s: "y".repeat(3000) } }]);
-      await tick();
+      await s.held; // the held encryption has started
       const before = out.length;
+      expect(s.keys.length).toBeGreaterThan(0);
       w.abort();
+      for (const k of s.keys) expect(allZero(k)).toBe(true); // wiped right away, the encryption still pending
       g.release();
       expect(await errorOf(op)).toMatchObject({ code: "E2eeInvalidInput", data: { reason: "mismatch" } });
       expect(out.length).toBe(before);
-      for (const k of s.keys) expect(allZero(k)).toBe(true);
     });
 
     it("finish() in flight: no signature and no last chunk after abort(), finish rejects, nothing under the zero key", async () => {
@@ -431,7 +438,7 @@ describe(".ember-backup review fixes (PR 4)", () => {
         const g = gate();
         s.holdNext(g.p);
         const fin = w.finish();
-        await tick();
+        await s.held; // finish's only encryption is the last chunk (manifest and signature buffered with it)
         const before = out.length;
         w.abort();
         g.release();
@@ -446,14 +453,21 @@ describe(".ember-backup review fixes (PR 4)", () => {
         const s = spy();
         const out: Uint8Array[] = [];
         let g: ReturnType<typeof gate> | undefined;
+        let sinkHeld!: () => void;
+        const inSink = new Promise<void>((r) => (sinkHeld = r));
         const { w } = await mk(s, async (b) => {
           out.push(b);
-          if (g) await g.p;
+          if (g) {
+            sinkHeld();
+            await g.p;
+          }
         });
         for (let i = 0; i < 40; i++) await w.addRows(`table_${i}_${"n".repeat(40)}`, [{ id: "a", fields: { s: "z" } }]);
         g = gate();
+        const signedBefore = s.keys.length;
         const fin = w.finish();
-        await tick();
+        await inSink; // a non-final chunk (the manifest is longer than a chunk) is being written: nothing signed yet
+        expect(s.keys.length).toBe(signedBefore + 1);
         const before = out.length;
         w.abort();
         g.release();
@@ -462,6 +476,35 @@ describe(".ember-backup review fixes (PR 4)", () => {
         expect(s.zeroUses()).toBe(0);
         for (const k of s.keys) expect(allZero(k)).toBe(true);
       }
+    });
+
+    it("abort() during a sink write that then rejects with its own error: the cancellation wins, no further input is read", async () => {
+      const s = spy();
+      let reads = 0;
+      let sinkHeld!: () => void;
+      const inSink = new Promise<void>((r) => (sinkHeld = r));
+      const g = gate();
+      let calls = 0;
+      const { w } = await mk(s, async () => {
+        if (++calls < 3) return; // the header, then the entry's first chunk go through
+        sinkHeld();
+        await g.p;
+        throw new Error("disk full");
+      });
+      async function* bytes() {
+        for (let i = 0; i < 20; i++) {
+          reads++;
+          yield randomBytes(1500);
+        }
+      }
+      const op = w.addFile("f", bytes());
+      await inSink;
+      const readsAtAbort = reads;
+      w.abort();
+      g.release();
+      expect(await errorOf(op)).toMatchObject({ code: "E2eeInvalidInput", data: { what: "backup", reason: "mismatch" } });
+      expect(reads).toBe(readsAtAbort);
+      for (const k of s.keys) expect(allZero(k)).toBe(true);
     });
 
     it("a complete backup never holds a chunk under the zero key; a sink or iterable that throws its own error surfaces as the package's", async () => {

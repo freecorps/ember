@@ -267,6 +267,8 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
   let busy = false;
   /** Set once an operation failed after changing the output: the writer refuses everything from then on. */
   let failed = false;
+  /** Set by `abort()`: an operation it interrupted rejects with the documented cancellation, whatever else failed. */
+  let aborted = false;
   /** Whether the current operation changed the output (buffered or emitted bytes). */
   let touched = false;
   const wipe = () => {
@@ -324,6 +326,8 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
         failed = true;
         wipe();
       }
+      // An accepted abort() wins over a callback (an iterable, `sink`) that rejected after it.
+      if (aborted) throw invalidInput("backup", "mismatch");
       throw e;
     } finally {
       busy = false;
@@ -369,6 +373,7 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
             batchLen = 0;
             await data(b);
           };
+          alive();
           for await (const r of it as AsyncIterable<BackupRow>) {
             alive();
             if (typeof r !== "object" || r === null || typeof r.id !== "string" || typeof r.fields !== "object" || r.fields === null) throw invalidInput("entry", "format");
@@ -380,6 +385,7 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
             batch.push(b);
             batchLen += b.length;
             if (batchLen >= BACKUP_LIMITS.dataRecord) await flush();
+            alive(); // abort() during a batch flush: request no further row
             n++;
           }
           await flush();
@@ -390,11 +396,13 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
     addFile: (fileId, src, opts = {}) =>
       guardBusy(() =>
         entry("file", fileId, opts.contentType, async (data) => {
+          alive();
           if (src instanceof Uint8Array) await data(src);
           else for await (const b of src as AsyncIterable<Uint8Array>) {
             alive();
             if (!(b instanceof Uint8Array)) throw invalidInput("entry", "type");
             await data(b);
+            alive(); // abort() during the sink write: request no further input
           }
           files++;
           return undefined;
@@ -430,6 +438,7 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
     abort: () => {
       if (done || failed) return;
       failed = true;
+      aborted = true;
       // Wiped now, even with an operation in flight (an iterable or a `sink` that never settles must not keep the
       // keys alive): that operation checks `failed` after every suspension point and before every output, so what
       // it may still compute under the wiped keys (a chunk being encrypted) is dropped, never handed to `sink`, and
