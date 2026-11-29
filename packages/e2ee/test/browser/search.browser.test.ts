@@ -96,8 +96,10 @@ describe.skipIf(!hasBrowser)("hybrid search and zero plaintext at rest in Chromi
       if (i % 3 === 0) want.add(r._id);
     }
     // Twins (in the window): the same text, one encrypted, one in clear.
+    // The sealed twin's title is its own marker (the body must be the clear twin's, for the snippets to match), so the
+    // disk inspection covers it too.
     for (const [i, sealed] of [[N + 1, true], [N + 2, false]] as const) {
-      const r = await s.row(i, { title: "twin", body: `${FILLER} fatura gemea ${FILLER}` }, { sealed, folder: "inbox" });
+      const r = await s.row(i, { title: sealed ? "twin-gemeo-secreto" : "twin", body: `${FILLER} fatura gemea ${FILLER}` }, { sealed, folder: "inbox" });
       const { _creationTime: _ct, ...doc } = r;
       rows.push(doc);
       if (sealed) sealedIds.add(r._id);
@@ -106,7 +108,10 @@ describe.skipIf(!hasBrowser)("hybrid search and zero plaintext at rest in Chromi
     const windowIds = new Set(rows.slice(-WINDOW).map((r) => r._id as string));
     const start = encodeJson({ manifest, links: s.w.org.chain, creator: pub(s.w.ana.master), rows, window: WINDOW });
     const secrets = encodeJson([...s.w.secrets]);
-    const plaintextOfSealed = [...Array(N + 1).keys()].filter((i) => i > 0 && i % 2 === 0).flatMap((i) => [`segredo${i}z`, `titulo-secreto-${i}`]);
+    const plaintextOfSealed = [...[...Array(N + 1).keys()].filter((i) => i > 0 && i % 2 === 0).flatMap((i) => [`segredo${i}z`, `titulo-secreto-${i}`]), "twin-gemeo-secreto"];
+    // A document in CLEAR (odd: `sealed = i % 2 === 0`), whose marker must be on disk: the inspection reads real data.
+    const CLEAR = N - 1;
+    expect(CLEAR % 2).toBe(1);
 
     const ctx = await browser.newContext();
     const open = async () => {
@@ -147,7 +152,7 @@ describe.skipIf(!hasBrowser)("hybrid search and zero plaintext at rest in Chromi
       expect(h.encrypted).toBe(sealedIds.has(h.id));
     }
     expect(r.hits.some((h) => h.sources.length === 1 && h.sources[0] === "server")).toBe(true);
-    const twins = r.hits.filter((h) => h.title === "twin");
+    const twins = r.hits.filter((h) => h.title?.startsWith("twin"));
     expect(twins).toHaveLength(2);
     expect(twins[0]!.snippet).toEqual(twins[1]!.snippet);
     expect(twins[0]!.highlight).toEqual(twins[1]!.highlight);
@@ -158,10 +163,10 @@ describe.skipIf(!hasBrowser)("hybrid search and zero plaintext at rest in Chromi
 
     // Zero plaintext of an encrypted document anywhere the origin stores data (IndexedDB: the offline store's values,
     // rows and queue). Documents in clear are there: the inspection reads real data.
-    const disk = await page.evaluate((n) => (globalThis as any).t.disk(n), [...plaintextOfSealed, "aberto61z", `aberto${N - 1}z`]);
+    const disk = await page.evaluate((n) => (globalThis as any).t.disk(n), [...plaintextOfSealed, `aberto${CLEAR}z`]);
     expect(disk.idbBytes).toBeGreaterThan(10_000);
     for (const secret of plaintextOfSealed) expect(disk.hits[secret], secret).toBe(0);
-    expect(disk.hits[`aberto${N - 1}z`]).toBeGreaterThan(0);
+    expect(disk.hits[`aberto${CLEAR}z`]).toBeGreaterThan(0);
 
     // The opt-in encrypted persistence: ciphertext pages on OPFS, still not one plaintext byte.
     const key = [...Array(32).keys()].map((i) => (i * 37 + 11) & 255);
