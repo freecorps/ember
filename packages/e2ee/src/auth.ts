@@ -19,7 +19,10 @@
  *    members only (`sealForMembers`): forward revocation. New data uses the new epoch; what the user saved before
  *    stays theirs (retroactive revocation of single items is a `rekey`, PR 7). The `remove_member` link resolves the
  *    pending row.
- * A member who lost the admin role (`demoted`) is listed too, for a `remove_admin`.
+ * A member who lost the admin role (`demoted`) is listed too, for a `remove_admin`; the component decides what a
+ * demotion is with the install's own `adminRoles` (the trigger sends the roles before and after). A member row
+ * moved to another organization (`organization.leave` and re-join elsewhere as an update) is a removal from the
+ * old org and an addition to the new one.
  *
  * ## Sign-out
  * Key zeroization on the client is `E2eeKeyring.clear()` (`@freecorps/ember-e2ee/keys`), wired to the client's
@@ -40,22 +43,35 @@ type Replica = Record<string, unknown>;
 interface ReplicaQuery {
   withIndex(name: string, f?: (q: { eq(field: string, value: unknown): unknown }) => unknown): ReplicaQuery;
   first(): Replica | null;
+  take(n: number): Replica[];
 }
 type ReadCtx = { db: unknown };
 const replicaDb = (ctx: ReadCtx) => ctx.db as { query(table: string): ReplicaQuery };
 
-/** The Better Auth organization this shard belongs to (its `auth:organization` replica row), or null. */
+/**
+ * The Better Auth organization this shard belongs to (its `auth:organization` replica row), or null. An org shard
+ * holds exactly one: none, or more than one (a leftover row, a misconfigured replication), is null, so the helper
+ * refuses (`E2eeForbidden { reason: "org" }`) rather than pick one.
+ */
 export function betterAuthOrgId(ctx: ReadCtx): string | null {
-  const org = replicaDb(ctx).query("auth:organization").first();
-  return typeof org?.id === "string" ? org.id : null;
+  const rows = replicaDb(ctx).query("auth:organization").take(2);
+  if (rows.length !== 1) return null;
+  const id = rows[0]!.id;
+  return typeof id === "string" ? id : null;
 }
 
-/** `userId`'s role in this shard's organization (`auth:member`), or null when not a member. */
+/**
+ * `userId`'s role in this shard's organization (`auth:member`), or null when not a member of THAT organization (a
+ * row of the user in another organization, e.g. one moved by an update, grants nothing here).
+ */
 export function betterAuthRole(ctx: ReadCtx, userId: string): string | null {
-  const m = replicaDb(ctx)
+  const orgId = betterAuthOrgId(ctx);
+  if (orgId === null) return null;
+  const rows = replicaDb(ctx)
     .query("auth:member")
     .withIndex("by_userId", (q) => q.eq("userId", userId))
-    .first();
+    .take(16);
+  const m = rows.find((r) => r.organizationId === orgId);
   return typeof m?.role === "string" ? m.role : null;
 }
 
@@ -71,21 +87,36 @@ type TriggerCtx = { runMutation(fn: unknown, args?: unknown): unknown };
  *
  *   export default defineTriggers({ ...e2eeAuthTriggers(components.e2ee) });
  *
- * A member removed in Better Auth becomes a pending revocation (see the module comment); an admin who lost the
- * role, a pending `remove_admin`; a member added back clears their pending removal.
+ * A member removed in Better Auth becomes a pending revocation (see the module comment); a role change goes to the
+ * component, which decides with the INSTALL's `adminRoles` whether it was a demotion (a pending `remove_admin`), so
+ * the trigger, the component and the helper never disagree on who is an admin; a member added back clears their
+ * pending removal.
  */
-export function e2eeAuthTriggers(component: Pick<E2eeComponentApi, "revocations">, options: { adminRoles?: readonly string[] } = {}): { "auth:member": (ctx: TriggerCtx, change: Change) => void } {
-  const admins = options.adminRoles ?? DEFAULT_ADMIN_ROLES;
+export function e2eeAuthTriggers(component: Pick<E2eeComponentApi, "revocations">): { "auth:member": (ctx: TriggerCtx, change: Change) => void } {
+  const send = (ctx: TriggerCtx, args: Record<string, unknown>) => ctx.runMutation(component.revocations.memberChanged, args);
+  const ids = (d: MemberDoc): { orgId: string; userId: string } | null => (typeof d?.userId === "string" && typeof d.organizationId === "string" ? { orgId: d.organizationId, userId: d.userId } : null);
   return {
     "auth:member": (ctx, change) => {
-      const before = change.oldDoc as MemberDoc;
-      const after = change.newDoc as MemberDoc;
-      const doc = after ?? before;
-      if (typeof doc?.userId !== "string" || typeof doc.organizationId !== "string") return;
-      const base = { orgId: doc.organizationId, userId: doc.userId };
-      if (change.operation === "delete") ctx.runMutation(component.revocations.memberChanged, { ...base, change: "removed" });
-      else if (change.operation === "insert") ctx.runMutation(component.revocations.memberChanged, { ...base, change: "added" });
-      else if (hasRole(before?.role as string, admins) && !hasRole(after?.role as string, admins)) ctx.runMutation(component.revocations.memberChanged, { ...base, change: "demoted" });
+      const before = ids(change.oldDoc as MemberDoc);
+      const after = ids(change.newDoc as MemberDoc);
+      if (change.operation === "delete") {
+        if (before) send(ctx, { ...before, change: "removed" });
+        return;
+      }
+      if (change.operation === "insert") {
+        if (after) send(ctx, { ...after, change: "added" });
+        return;
+      }
+      // An update: moved to another org (or to none) is a removal from the old one.
+      if (before && (!after || after.orgId !== before.orgId || after.userId !== before.userId)) {
+        send(ctx, { ...before, change: "removed" });
+        if (after) send(ctx, { ...after, change: "added" });
+        return;
+      }
+      if (!after) return;
+      const fromRole = (change.oldDoc as MemberDoc)?.role;
+      const toRole = (change.newDoc as MemberDoc)?.role;
+      if (fromRole !== toRole) send(ctx, { ...after, change: "role", ...(typeof fromRole === "string" ? { fromRole } : {}), ...(typeof toRole === "string" ? { toRole } : {}) });
     },
   };
 }

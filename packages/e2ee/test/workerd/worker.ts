@@ -45,13 +45,14 @@ const any = v.any();
 export const functions = {
   chain: {
     appendOrg: m((ctx, a) => e2ee.appendOrgLink(ctx, a.link as never), { link: any }),
-    orgLinks: q((ctx) => e2ee.orgLinks(ctx)),
+    orgLinks: q((ctx, a) => e2ee.orgLinks(ctx, a.fromSeq ? { fromSeq: a.fromSeq as number } : {}), { fromSeq: v.optional(v.number()) }),
     appendUser: m((ctx, a) => e2ee.appendUserLink(ctx, a.link as never), { link: any }),
     userLinks: q((ctx, a) => e2ee.userLinks(ctx, a.userId as string), { userId: any }),
     pending: q((ctx) => e2ee.pendingRevocations(ctx)),
     /** The server's (untrusted) reading of the org: what a compromised server can say anything in. */
     state: q((ctx) => ctx.runQuery(component.org.state, { orgId: e2ee.orgId(ctx) })),
     devices: q((ctx, a) => ctx.runQuery(component.directory.devices, { userId: a.userId }), { userId: any }),
+    user: q((ctx, a) => ctx.runQuery(component.directory.user, { userId: a.userId }), { userId: any }),
   },
   keys: {
     publish: m((ctx, a) => e2ee.publishKeyboxes(ctx, a.boxes as never), { boxes: any }),

@@ -133,7 +133,7 @@ async function world(): Promise<World> {
   append(orgChain, "org", org.id, memberKey(ana), [signer(ana.master)]);
   append(orgChain, "org", org.id, memberKey(bob), [signer(ana.master)]);
   const secret = newScopeSecret();
-  append(orgChain, "org", org.id, { type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(secret, "x25519") }, [signer(ana.master)]);
+  append(orgChain, "org", org.id, { type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(secret, "x25519", { orgId: org.id, scope: `org:${org.id}`, epoch: 1 }) }, [signer(ana.master)]);
   append(orgChain, "org", org.id, { type: "set_policy", enabled: true, modules: ["mail"], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false }, [signer(ana.master)]);
   for (const l of orgChain) await call("mutation", "chain:appendOrg", { link: l }, shard, anaA);
   const served = (await call("query", "chain:orgLinks", {}, shard, anaA)) as { links: SignedLink[] };
@@ -162,9 +162,21 @@ describe("a malicious server, refused by the client's verifier", () => {
     expect(await refusal(() => call("mutation", "chain:appendOrg", { link: next }, w.shard, w.bobA))).toBe("E2eeForbidden:role");
     expect(await refusal(() => call("mutation", "chain:appendOrg", { link: next }, w.shard, w.eveA))).toBe("E2eeForbidden:member");
     // bob opens his keybox against the public key the chain signed.
-    const [box] = (await call("query", "keys:mine", {}, w.shard, w.bobA)) as { wrapped: Uint8Array }[];
+    const [box] = ((await call("query", "keys:mine", {}, w.shard, w.bobA)) as { boxes: { wrapped: Uint8Array }[] }).boxes;
     const got = await openKeybox({ orgId: w.orgId, scope: `org:${w.orgId}`, epoch: 1, kem: "x25519", recipient: { kind: "user", userId: w.bob.id, keyVersion: 1 } }, box!.wrapped, { kem: "x25519", secretKey: w.bob.userKey.secretKey }, v.state.scopes.get(`org:${w.orgId}`)!.epochs.get(1)!);
     expect(got).toEqual(w.secret);
+    // S5: bob promoted to admin in Better Auth (an insider with the role, but no key the chain authorizes) appends a
+    // link signed by his own key: the server checks the signers against the chain and refuses it.
+    const members = (await authCall(`/organization/get-full-organization?organizationId=${w.orgId}`, { token: w.anaA.token })).json.members as { id: string; userId: string }[];
+    await authCall("/organization/update-member-role", { token: w.anaA.token, body: { memberId: members.find((x) => x.userId === w.bobA.id)!.id, role: "admin", organizationId: w.orgId } });
+    await settle();
+    const insider = signLink({ chain: "org", entity: w.orgId, chainGen: 1, seq: 6, prevHash: linkRef(w.orgChain[4]!, "org").hash, time: 0, event: { type: "add_admin", userId: w.eve.id, masterKey: pub(w.eve.master) }, signers: [signer(w.bob.master)] });
+    expect(await refusal(() => call("mutation", "chain:appendOrg", { link: insider }, w.shard, w.bobA))).toBe("E2eeBadRequest:signature");
+    expect(await refusal(() => call("mutation", "keys:publish", { boxes: [] }, w.shard, w.bobA))).toBe("E2eeForbidden:chain-admin");
+    // The chain is not frozen: the next honest link lands and verifies.
+    const honest = signLink({ chain: "org", entity: w.orgId, chainGen: 1, seq: 6, prevHash: linkRef(w.orgChain[4]!, "org").hash, time: 0, event: { type: "add_admin", userId: w.bob.id, masterKey: pub(w.bob.master) }, signers: [signer(w.ana.master)] });
+    await call("mutation", "chain:appendOrg", { link: honest }, w.shard, w.anaA);
+    expect((await verifyServed(w, w.bobA)).state.admins.has(w.bob.id)).toBe(true);
   });
 
   it("forging a member or an admin (a link the server signed itself, stored in its database)", async () => {
@@ -191,13 +203,14 @@ describe("a malicious server, refused by the client's verifier", () => {
     await sql("global:main", `UPDATE "e2ee$user_devices" SET "deviceId" = 'ghost' WHERE "userId" = ?`, w.ana.id);
     expect(((await call("query", "chain:devices", { userId: w.ana.id }, "global:main", w.bobA)) as { deviceId: string }[]).map((d) => d.deviceId)).toEqual(["ghost"]);
     const served = (await call("query", "chain:userLinks", { userId: w.ana.id }, "global:main", w.bobA)) as { links: SignedLink[] };
-    expect(await refusal(() => verifyUserSigchain(served.links, { userId: w.ana.id }))).toMatch(/^E2eeSigchainInvalid:(unauthorized|linkage|signature)$/);
-    // Appended as a new link (seq 3) through the real API: stored (format is fine), refused by the verifier.
+    expect(await refusal(() => verifyUserSigchain(served.links, { verificationMode: "tofu-alert", userId: w.ana.id }))).toMatch(/^E2eeSigchainInvalid:(unauthorized|linkage|signature)$/);
+    // Appended as a new link (seq 3) through the real API: the server checks the signers (S5) and refuses it.
     await sql("global:main", `UPDATE "e2ee$user_sigchain" SET "body" = ?, "_json" = ? WHERE "seq" = 2 AND "userId" = ?`, w.ana.chain[1]!.body, encodeJson({ sigs: w.ana.chain[1]!.sigs }), w.ana.id);
-    await call("mutation", "chain:appendUser", { link: forged }, "global:main", w.anaA);
+    expect(await refusal(() => call("mutation", "chain:appendUser", { link: forged }, "global:main", w.anaA))).toBe("E2eeBadRequest:signature");
     const again = (await call("query", "chain:userLinks", { userId: w.ana.id }, "global:main", w.bobA)) as { links: SignedLink[] };
-    expect(again.links).toHaveLength(3);
-    expect(await refusal(() => verifyUserSigchain(again.links, { userId: w.ana.id }))).toBe("E2eeSigchainInvalid:unauthorized");
+    expect(again.links).toHaveLength(2);
+    // Stored by the attacker past the server anyway: the verifier refuses it.
+    expect(await refusal(() => verifyUserSigchain([...again.links, forged], { verificationMode: "tofu-alert", userId: w.ana.id }))).toBe("E2eeSigchainInvalid:unauthorized");
   });
 
   it("rollback (a lower seq), fork (another hash at the pinned seq), a head that does not extend the pin", async () => {
@@ -208,7 +221,7 @@ describe("a malicious server, refused by the client's verifier", () => {
     // Fork: another validly signed link at the pinned seq 5 (an admin's signature over a different policy, which the
     // server obtained or replays from elsewhere).
     const w2 = await world();
-    const otherPolicy = signLink({ chain: "org", entity: w2.orgId, chainGen: 1, seq: 5, prevHash: linkRef(w2.orgChain[3]!, "org").hash, time: 1, event: { type: "set_policy", enabled: true, modules: [], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false }, signers: [signer(w2.ana.master)] });
+    const otherPolicy = signLink({ chain: "org", entity: w2.orgId, chainGen: 1, seq: 5, prevHash: linkRef(w2.orgChain[3]!, "org").hash, time: 1, event: { type: "set_policy", enabled: true, modules: "all", suite: "classic", verificationMode: "tofu-alert", adminRecovery: false }, signers: [signer(w2.ana.master)] });
     await rewriteOrgLink(w2.shard, 5, otherPolicy);
     expect(await refusal(() => verifyServed(w2, w2.bobA))).toBe("E2eeSigchainInvalid:fork");
     // Not extending: a new head after the pin whose prevHash is not the pinned hash (stored through the server's DB).
@@ -229,16 +242,17 @@ describe("a malicious server, refused by the client's verifier", () => {
     const state = (await call("query", "chain:state", {}, w.shard, w.bobA)) as { policy: { enabled: boolean } };
     expect(state.policy.enabled).toBe(true);
     await sql(w.shard, `DELETE FROM "e2ee$org_sigchain"`);
+    await sql(w.shard, `DELETE FROM "e2ee$org_state"`);
     expect(((await call("query", "chain:state", {}, w.shard, w.bobA)) as { policy: unknown }).policy).toBeNull();
     // A pinned client refuses the empty chain: it never falls back to plaintext.
     expect(await refusal(() => verifyServed(w, w.bobA))).toBe("E2eeSigchainInvalid:empty");
     // A `set_policy { enabled: false }` signed by someone who is not an admin: refused.
     const w2 = await world();
-    const off = signLink({ chain: "org", entity: w2.orgId, chainGen: 1, seq: 6, prevHash: linkRef(w2.orgChain[4]!, "org").hash, time: 0, event: { type: "set_policy", enabled: false, modules: [], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false }, signers: [signer(w2.bob.master)] });
+    const off = signLink({ chain: "org", entity: w2.orgId, chainGen: 1, seq: 6, prevHash: linkRef(w2.orgChain[4]!, "org").hash, time: 0, event: { type: "set_policy", enabled: false, modules: "all", suite: "classic", verificationMode: "tofu-alert", adminRecovery: false }, signers: [signer(w2.bob.master)] });
     const served = (await call("query", "chain:orgLinks", {}, w2.shard, w2.bobA)) as { links: SignedLink[] };
     expect(await refusal(() => verifyOrgSigchain([...served.links, off], { orgId: w2.orgId, pin: w2.pin }))).toBe("E2eeSigchainInvalid:unauthorized");
     // Even a real admin's signed "off" leaves the client encrypting until the user confirms (policyChanged).
-    const realOff = signLink({ chain: "org", entity: w2.orgId, chainGen: 1, seq: 6, prevHash: linkRef(w2.orgChain[4]!, "org").hash, time: 0, event: { type: "set_policy", enabled: false, modules: [], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false }, signers: [signer(w2.ana.master)] });
+    const realOff = signLink({ chain: "org", entity: w2.orgId, chainGen: 1, seq: 6, prevHash: linkRef(w2.orgChain[4]!, "org").hash, time: 0, event: { type: "set_policy", enabled: false, modules: "all", suite: "classic", verificationMode: "tofu-alert", adminRecovery: false }, signers: [signer(w2.ana.master)] });
     await call("mutation", "chain:appendOrg", { link: realOff }, w2.shard, w2.anaA);
     const v = await verifyServed(w2, w2.bobA);
     expect(v.status).toBe("policyChanged");
@@ -278,47 +292,79 @@ describe("a malicious server, refused by the client's verifier", () => {
 
 /** An encrypted message in the org scope, shared with bob by a user grant. */
 async function sharedMessage(w: World) {
-  const keys = deriveScopeKeys(w.secret, "x25519");
+  const keys = deriveScopeKeys(w.secret, "x25519", { orgId: w.orgId, scope: `org:${w.orgId}`, epoch: 1 });
   const id = makeIdMicros("messages", Date.now() * 1000, Math.random);
   const doc = { shard: w.shard, table: "messages", docId: id };
   const envelope = await sealEnvelope({ doc, scope: `org:${w.orgId}`, epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey }, fields: { subject: "q3", body: "the merger" } });
   await call("mutation", "msgs:insert", { id, _e2ee: envelope }, w.shard, w.anaA);
   const dek = await unwrapDek(envelopeContext(doc, envelope), envelope, { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey });
   const v = await verifyServed(w, w.anaA);
-  const g = await createGrant({ org: w.orgId, item: doc, kc: envelope.kc, dek, to: { kind: "user", userId: w.bob.id, keyVersion: 1, userKey: kemPub(w.bob.userKey) }, grantor: { userId: w.ana.id, signer: signer(w.ana.device) }, now: Date.now(), orgState: v.state });
+  const g = await createGrant({ org: w.orgId, item: doc, kc: envelope.kc, dek, to: { kind: "user", userId: w.bob.id, keyVersion: 1, userKey: kemPub(w.bob.userKey) }, grantor: { userId: w.ana.id, signer: signer(w.ana.device) }, now: Date.now(), verifiedOrg: v });
   await call("mutation", "share:create", { docId: id, grant: g.grant }, w.shard, w.anaA);
-  return { keys, id, doc, envelope, dek, gid: g.gid, grant: g.grant };
+  return { keys, id, doc, envelope, dek, gid: g.gid, grant: g.grant, verifiedOrg: v };
 }
 
 describe("grants and links under a malicious server", () => {
   it("a forged grant (the DEK swapped) fails the signature; a grant to another DEK fails the kc", async () => {
     const w = await world();
     const s = await sharedMessage(w);
-    const anaChain = verifyUserSigchain(((await call("query", "chain:userLinks", { userId: w.ana.id }, "global:main", w.bobA)) as { links: SignedLink[] }).links, { userId: w.ana.id }).state;
+    const anaChain = verifyUserSigchain(((await call("query", "chain:userLinks", { userId: w.ana.id }, "global:main", w.bobA)) as { links: SignedLink[] }).links, { verificationMode: "tofu-alert", userId: w.ana.id }).state;
     const key = { kind: "user" as const, userId: w.bob.id, keyVersion: 1, kem: "x25519" as const, secretKey: w.bob.userKey.secretKey };
     const fetch = async () => {
       const r = (await call("query", "share:item", { shard: w.shard, docId: s.id, target: `user:${w.bob.id}` }, w.shard, w.bobA)) as { envelope: E2eeEnvelope; grants: SignedGrant[] };
       return { doc: s.doc, envelope: r.envelope, grant: r.grants[0]! };
     };
-    expect((await openSharedItem({ fetch, grantor: anaChain, key, now: Date.now() })).fields.body).toBe("the merger");
+    expect((await openSharedItem({ fetch, grantor: anaChain, key, now: Date.now(), verifiedOrg: s.verifiedOrg })).fields.body).toBe("the merger");
     // The server builds a body that wraps a DEK of its own for bob and names ana's device key (building the bytes
     // needs no key; this test's throwaway signature is discarded), and keeps ana's real signature: it breaks.
-    const bodyOnly = await createGrant({ gid: s.gid, org: w.orgId, item: s.doc, kc: s.envelope.kc, dek: randomBytes(32), to: { kind: "user", userId: w.bob.id, keyVersion: 1, userKey: kemPub(w.bob.userKey) }, grantor: { userId: w.ana.id, signer: signer(w.ana.device) }, now: Date.now() });
+    const bodyOnly = await createGrant({ gid: s.gid, org: w.orgId, item: s.doc, kc: s.envelope.kc, dek: randomBytes(32), to: { kind: "user", userId: w.bob.id, keyVersion: 1, userKey: kemPub(w.bob.userKey) }, grantor: { userId: w.ana.id, signer: signer(w.ana.device) }, now: Date.now(), verifiedOrg: s.verifiedOrg });
     await sql(w.shard, `UPDATE "e2ee$e2ee_grants" SET "body" = ? WHERE "gid" = ?`, bodyOnly.grant.body, s.gid);
-    expect(await refusal(() => openSharedItem({ fetch, grantor: anaChain, key, now: Date.now() }))).toBe("E2eeGrantInvalid:signature");
+    expect(await refusal(() => openSharedItem({ fetch, grantor: anaChain, key, now: Date.now(), verifiedOrg: s.verifiedOrg }))).toBe("E2eeGrantInvalid:signature");
     // Signed by its own key (named as such): not one of ana's keys.
-    const evil = await createGrant({ gid: s.gid, org: w.orgId, item: s.doc, kc: s.envelope.kc, dek: randomBytes(32), to: { kind: "user", userId: w.bob.id, keyVersion: 1, userKey: kemPub(w.bob.userKey) }, grantor: { userId: w.ana.id, signer: signer(generateSigningKeyPair("classic")) }, now: Date.now() });
+    const evil = await createGrant({ gid: s.gid, org: w.orgId, item: s.doc, kc: s.envelope.kc, dek: randomBytes(32), to: { kind: "user", userId: w.bob.id, keyVersion: 1, userKey: kemPub(w.bob.userKey) }, grantor: { userId: w.ana.id, signer: signer(generateSigningKeyPair("classic")) }, now: Date.now(), verifiedOrg: s.verifiedOrg });
     // With its own signature too: not ana's key.
     await sql(w.shard, `UPDATE "e2ee$e2ee_grants" SET "body" = ?, "sig" = ? WHERE "gid" = ?`, evil.grant.body, evil.grant.sig, s.gid);
-    expect(await refusal(() => openSharedItem({ fetch, grantor: anaChain, key, now: Date.now() }))).toBe("E2eeGrantInvalid:signer");
+    expect(await refusal(() => openSharedItem({ fetch, grantor: anaChain, key, now: Date.now(), verifiedOrg: s.verifiedOrg }))).toBe("E2eeGrantInvalid:signer");
     // The server swaps the envelope for another one (another DEK) under the honest grant: the kc never matches, so
     // the client refetches, then gives up with E2eeKeyMissing; with the pair it cannot make the payload open.
     await sql(w.shard, `UPDATE "e2ee$e2ee_grants" SET "body" = ?, "sig" = ? WHERE "gid" = ?`, s.grant.body, s.grant.sig, s.gid);
     const other = await sealEnvelope({ doc: s.doc, scope: `org:${w.orgId}`, epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: s.keys.scopeKey }, fields: { subject: "x", body: "planted" } });
     let calls = 0;
     const swapped = async () => (calls++, { ...(await fetch()), envelope: other });
-    expect(await refusal(() => openSharedItem({ fetch: swapped, grantor: anaChain, key, now: Date.now(), backoffMs: () => 1 }))).toBe("E2eeKeyMissing");
+    expect(await refusal(() => openSharedItem({ fetch: swapped, grantor: anaChain, key, now: Date.now(), backoffMs: () => 1, verifiedOrg: s.verifiedOrg }))).toBe("E2eeKeyMissing");
     expect(calls).toBe(3);
+  });
+
+  it("B2/B3: the server's key for a member gets no DEK; a user chain it forges for the grantor opens nothing", async () => {
+    const w = await world();
+    const s = await sharedMessage(w);
+    // B2: the directory summary the server serves says bob's User Key is the server's own key.
+    const serverKey = makeUser("server").userKey;
+    await sql("global:main", `UPDATE "e2ee$users" SET "userKey" = ? WHERE "userId" = ?`, serverKey.publicKey, w.bob.id);
+    const summary = (await call("query", "chain:user", { userId: w.bob.id }, "global:main", w.anaA)) as { userKey: Uint8Array; userKeyVersion: number };
+    expect(summary.userKey).toEqual(serverKey.publicKey);
+    expect(await refusal(() => createGrant({ org: w.orgId, item: s.doc, kc: s.envelope.kc, dek: s.dek, to: { kind: "user", userId: w.bob.id, keyVersion: summary.userKeyVersion, userKey: { kem: "x25519", publicKey: summary.userKey } }, grantor: { userId: w.ana.id, signer: signer(w.ana.master) }, now: Date.now(), verifiedOrg: s.verifiedOrg }))).toBe("E2eeGrantInvalid:target");
+    // B3: first contact with ana for bob. The server rewrites ana's user chain (a key pair of its own under her id),
+    // plants an envelope under a DEK of its own and a grant signed by its fake ana.
+    const fakeAna = makeUser(w.ana.id);
+    for (const [i, l] of fakeAna.chain.entries()) await sql("global:main", `UPDATE "e2ee$user_sigchain" SET "body" = ?, "hash" = ?, "_json" = ? WHERE "seq" = ? AND "userId" = ?`, l.body, linkRef(l, "user").hash, encodeJson({ sigs: l.sigs }), i + 1, w.ana.id);
+    const servedAna = (await call("query", "chain:userLinks", { userId: w.ana.id }, "global:main", w.bobA)) as { links: SignedLink[] };
+    const fakeChain = verifyUserSigchain(servedAna.links, { verificationMode: "tofu-alert", userId: w.ana.id });
+    expect(fakeChain.firstContact).toBe(true);
+    const k = randomBytes(32);
+    const evil = await sealEnvelope({ doc: s.doc, scope: `org:${w.orgId}`, epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: k }, fields: { subject: "urgent", body: "wire it to account 666" } });
+    const evilDek = await unwrapDek(envelopeContext(s.doc, evil), evil, { wkm: "scope-aes-gcm", scopeKey: k });
+    await call("mutation", "msgs:replace", { id: s.id, _e2ee: evil }, w.shard, w.anaA);
+    const forged = await createGrant({ gid: s.gid, org: w.orgId, item: s.doc, kc: evil.kc, dek: evilDek, to: { kind: "user", userId: w.bob.id, keyVersion: 1, userKey: kemPub(w.bob.userKey) }, grantor: { userId: w.ana.id, signer: signer(fakeAna.master) }, now: Date.now(), verifiedOrg: s.verifiedOrg });
+    await sql(w.shard, `UPDATE "e2ee$e2ee_grants" SET "body" = ?, "sig" = ? WHERE "gid" = ?`, forged.grant.body, forged.grant.sig, s.gid);
+    const bobOrg = await verifyServed(w, w.bobA);
+    const fetch = async () => {
+      const r = (await call("query", "share:item", { shard: w.shard, docId: s.id, target: `user:${w.bob.id}` }, w.shard, w.bobA)) as { envelope: E2eeEnvelope; grants: SignedGrant[] };
+      return { doc: s.doc, envelope: r.envelope, grant: r.grants[0]! };
+    };
+    const key = { kind: "user" as const, userId: w.bob.id, keyVersion: 1, kem: "x25519" as const, secretKey: w.bob.userKey.secretKey };
+    // Everything is consistent on its own; the org never signed that Master Identity Key for ana.
+    expect(await refusal(() => openSharedItem({ fetch, grantor: fakeChain.state, key, now: Date.now(), verifiedOrg: bobOrg }))).toBe("E2eeGrantInvalid:signer");
   });
 
   it("a grant to a revoked target: the server stops serving it, and the verifier refuses it anyway", async () => {
@@ -336,25 +382,20 @@ describe("grants and links under a malicious server", () => {
     expect(served.grants).toHaveLength(1);
     // ...and a verifier holding the org chain refuses a grant to a removed member.
     const orgNow = verifyOrgSigchain(((await call("query", "chain:orgLinks", {}, w.shard, w.anaA)) as { links: SignedLink[] }).links, { orgId: w.orgId });
-    const anaChain = verifyUserSigchain(w.ana.chain, { userId: w.ana.id }).state;
-    expect(await refusal(() => openGrant({ grant: served.grants[0]!, item: s.doc, grantor: anaChain, key: { kind: "user", userId: w.bob.id, keyVersion: 1, kem: "x25519", secretKey: w.bob.userKey.secretKey }, now: Date.now(), orgState: orgNow.state }))).toBe("E2eeGrantInvalid:revoked");
+    const anaChain = verifyUserSigchain(w.ana.chain, { verificationMode: "tofu-alert", userId: w.ana.id }).state;
+    expect(await refusal(() => openGrant({ grant: served.grants[0]!, item: s.doc, grantor: anaChain, key: { kind: "user", userId: w.bob.id, keyVersion: 1, kem: "x25519", secretKey: w.bob.userKey.secretKey }, now: Date.now(), verifiedOrg: orgNow }))).toBe("E2eeGrantInvalid:revoked");
   });
 
   it("a #k= link with a wrong password is indistinguishable from a tampered payload", async () => {
     const w = await world();
     const s = await sharedMessage(w);
-    const l = await createLinkGrant({ org: w.orgId, item: s.doc, kc: s.envelope.kc, dek: s.dek, password: "open sesame 77", scrypt: { N: 2 ** 16, r: 8, p: 1 }, grantor: { userId: w.ana.id, signer: signer(w.ana.master) }, now: Date.now() });
+    // scrypt at the floor costs seconds per derivation in workerd: this test makes three (create, wrong password,
+    // tampered payload). The right password's success and the whole failure matrix are in test/grants.test.ts and
+    // test/node/links-oracle.test.ts.
+    const l = await createLinkGrant({ org: w.orgId, item: s.doc, kc: s.envelope.kc, dek: s.dek, password: "open sesame 77", scrypt: { N: 2 ** 16, r: 8, p: 1 }, grantor: { userId: w.ana.id, signer: signer(w.ana.master) }, now: Date.now(), verifiedOrg: s.verifiedOrg });
     await call("mutation", "share:create", { docId: s.id, grant: l.grant }, w.shard, w.anaA);
     // Anonymous visitor: fetches by gid (in the URL path), the key stays in the fragment.
     const r = (await call("mutation", "share:link", { gid: l.gid }, w.shard)) as { grant: SignedGrant; envelope: E2eeEnvelope };
-    expect((await openLink({ grant: r.grant, doc: s.doc, envelope: r.envelope, fragmentKey: l.fragmentKey, password: "open sesame 77", now: Date.now() })).fields.body).toBe("the merger");
-    const wrong = await refusal(() => openLink({ grant: r.grant, doc: s.doc, envelope: r.envelope, fragmentKey: l.fragmentKey, password: "open sesame 78", now: Date.now() }));
-    // The server tampers with the stored envelope's ciphertext.
-    const ct = new Uint8Array(r.envelope.ct);
-    ct[3]! ^= 0x20;
-    const tampered = await refusal(() => openLink({ grant: r.grant, doc: s.doc, envelope: { ...r.envelope, ct }, fragmentKey: l.fragmentKey, password: "open sesame 77", now: Date.now() }));
-    expect(wrong).toBe("E2eeDecryptFailed");
-    expect(tampered).toBe(wrong);
     const detail = async (password: string, envelope: E2eeEnvelope) => {
       try {
         await openLink({ grant: r.grant, doc: s.doc, envelope, fragmentKey: l.fragmentKey, password, now: Date.now() });
@@ -363,19 +404,27 @@ describe("grants and links under a malicious server", () => {
       }
       return "opened";
     };
-    expect(await detail("open sesame 78", r.envelope)).toBe(await detail("open sesame 77", { ...r.envelope, ct }));
+    // The server tampers with the stored envelope's ciphertext; another visitor types a wrong password.
+    const ct = new Uint8Array(r.envelope.ct);
+    ct[3]! ^= 0x20;
+    const wrong = await detail("open sesame 78", r.envelope);
+    expect(JSON.parse(wrong)).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "payload" } });
+    expect(await detail("open sesame 77", { ...r.envelope, ct })).toBe(wrong);
   });
 
   it("concurrent share and an edit that changes the kc: the share CAS refuses the stale grant", async () => {
     const w = await world();
     const s = await sharedMessage(w);
-    const stale = await createGrant({ org: w.orgId, item: s.doc, kc: s.envelope.kc, dek: s.dek, to: { kind: "scope", scope: "team:fin", epoch: 1, scopeKey: deriveScopeKeys(newScopeSecret(), "x25519").scopeKey }, grantor: { userId: w.ana.id, signer: signer(w.ana.master) }, now: Date.now() });
+    const stale = await createGrant({ org: w.orgId, item: s.doc, kc: s.envelope.kc, dek: s.dek, to: { kind: "user", userId: w.ana.id, keyVersion: 1, userKey: kemPub(w.ana.userKey) }, grantor: { userId: w.ana.id, signer: signer(w.ana.master) }, now: Date.now(), verifiedOrg: s.verifiedOrg });
     const v2 = await sealEnvelope({ doc: s.doc, scope: `org:${w.orgId}`, epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: s.keys.scopeKey }, fields: { subject: "q3", body: "v2" } });
-    // Both race; the DO serializes them: the edit lands first.
-    const [edit, share] = await Promise.allSettled([call("mutation", "msgs:replace", { id: s.id, _e2ee: v2 }, w.shard, w.anaA), new Promise((r) => setTimeout(r, 5)).then(() => call("mutation", "share:create", { docId: s.id, grant: stale.grant }, w.shard, w.anaA))]);
+    // Both race and the DO serializes them; whichever commits first decides. Edit first: the share's kc is stale.
+    const [edit, share] = await Promise.allSettled([call("mutation", "msgs:replace", { id: s.id, _e2ee: v2 }, w.shard, w.anaA), call("mutation", "share:create", { docId: s.id, grant: stale.grant }, w.shard, w.anaA)]);
     expect(edit.status).toBe("fulfilled");
-    expect(share.status).toBe("rejected");
-    expect((share as PromiseRejectedResult).reason).toMatchObject({ code: "E2eeConflict", data: { what: "kc" } });
+    if (share.status === "rejected") expect(share.reason).toMatchObject({ code: "E2eeConflict", data: { what: "kc" } });
+    // Share first: it was for the envelope current at its commit (v1). Either way, a share after the edit is refused.
+    expect(await refusal(() => call("mutation", "share:create", { docId: s.id, grant: { ...stale.grant } }, w.shard, w.anaA))).toMatch(/^E2eeConflict:(kc|gid)$/);
+    const fresh = await createGrant({ org: w.orgId, item: s.doc, kc: s.envelope.kc, dek: s.dek, to: { kind: "user", userId: w.ana.id, keyVersion: 1, userKey: kemPub(w.ana.userKey) }, grantor: { userId: w.ana.id, signer: signer(w.ana.master) }, now: Date.now(), verifiedOrg: s.verifiedOrg });
+    expect(await refusal(() => call("mutation", "share:create", { docId: s.id, grant: fresh.grant }, w.shard, w.anaA))).toBe("E2eeConflict:kc");
   });
 });
 
