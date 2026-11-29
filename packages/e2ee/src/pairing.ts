@@ -59,14 +59,20 @@
  *   prepared or sent, a later cancel or deadline). While `append` is pending, `cancel()`, the deadline, a peer's
  *   `abort` or the attempt limit wait for its outcome and never send `abort` as if the link were refused: the session
  *   resolves (committed) or fails with the requested reason (refused). The Master Key copy is wiped when the link is
- *   handed to `append`. The app's `append` should time out on its own.
+ *   handed to `append`. The app's `append` must time out on its own: nothing here bounds it (an `append` that never
+ *   settles keeps E's session, not the Master Key, open).
  * - N: after the co-signature, `done` completes it. At the deadline, or on the peer's `abort`, N reconciles: it
  *   re-reads the verified chain (`verifiedUser`, every read bounded by the `reconcileMs` window) until it finds the
- *   exact link (`complete`). A miss in a read that may have started before the commit is UNKNOWN, not absent: only a
- *   read that started after the peer's `abort` (sent once its `append` settled) proves absence, and only that fails
- *   the session. When the window ends without an answer, or on `cancel()` / any other failure, `result` resolves
- *   `{ status: "unknown" }` with the Master Key, the device keys and the link handed to the caller (session secrets
- *   wiped): keep them until `pairedLinkInChain(result, verifiedState)` says whether the device is in the chain.
+ *   exact link (`complete`). A miss is never taken as proof of absence, not even after the peer's `abort`: E's
+ *   `append` may have failed ambiguously (the app's timeout, a dropped connection) and still commit, a replica may lag,
+ *   and the `abort` itself is not authenticated. So once its co-signature left, N never fails: when the window ends
+ *   without finding the link, or on `cancel()` / any other failure, `result` resolves `{ status: "unknown" }` with the
+ *   Master Key, the device keys and the link handed to the caller (session secrets wiped): keep them until
+ *   `pairedLinkInChain(result, verifiedState)` on a later verified state says whether the device is in the chain
+ *   (a `null` there means absent only against an honest server whose read follows the commit).
+ * - E: an `append` that rejects ends E with `append` (or the requested ending): "not confirmed", not "refused", when
+ *   the app's `append` rejects on a timeout or a dropped connection. Make it reject only on a definitive refusal when
+ *   possible, and have the UI check the device list after an `append` failure.
  */
 import { v } from "@freecorps/ember-values";
 import type { ChannelDefinition } from "@freecorps/ember-server";
@@ -571,8 +577,6 @@ class NewDevice extends Side<PairingOutcome> {
   private reconciling = false;
   /** The peer's `abort` after the co-signature (its `append` settled): the reason, or null. */
   private peerEnded: E2eePairingReason | null = null;
-  /** Set only by a chain read that started after `peerEnded`: absence is proven, a failure may be reported. */
-  private absent = false;
   private wake: (() => void) | null = null;
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -772,9 +776,9 @@ class NewDevice extends Side<PairingOutcome> {
     this.finish({ status: "unknown", umk, device, link });
   }
 
-  /** Once the link may be committed, no failure is reported without proof of absence: `unknown` instead. */
+  /** Once the link may be committed, no failure is reported: `unknown` instead (absence is never proven here). */
   protected override fail(reason: E2eePairingReason, tell: boolean): void {
-    if (this.mayBeCommitted() && !this.absent) {
+    if (this.mayBeCommitted()) {
       if (tell) {
         try {
           this.wire.send("abort", enc("abort", ABORT, { reason }), this.bound ?? undefined);
@@ -802,8 +806,9 @@ class NewDevice extends Side<PairingOutcome> {
   }
 
   /**
-   * Re-reads the verified chain until it holds this pairing's link (`complete`), a read that started after the peer's
-   * `abort` proves it absent (failure), or `reconcileMs` passes (`unknown`). Every read is bounded by the window.
+   * Re-reads the verified chain until it holds this pairing's link (`complete`) or `reconcileMs` passes (`unknown`).
+   * A miss is never absence (see the module comment). Every read is bounded by the window; the peer's `abort` only
+   * triggers a read right away.
    */
   private async reconcile(): Promise<void> {
     if (this.reconciling || !this.mayBeCommitted()) return;
@@ -830,10 +835,6 @@ class NewDevice extends Side<PairingOutcome> {
       const found = await Promise.race([read(), end]);
       if (!this.mayBeCommitted()) return; // `done` arrived, or the session ended meanwhile
       if (found) return this.complete(found);
-      if (found === false && afterPeer) {
-        this.absent = true;
-        return this.fail(this.peerEnded!, false);
-      }
       if (over) break;
       if (!afterPeer && this.peerEnded !== null) continue; // the peer ended during that read: read again now
       await Promise.race([

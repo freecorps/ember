@@ -465,18 +465,21 @@ describe("pairing attacks (the relay is the attacker)", () => {
     expect(pairedLinkInChain(r2, u2.state())).toBeNull();
     expect(u2.chain).toHaveLength(2);
 
-    // Same, but E's deadline comes first: its `abort` (sent once nothing can be appended) and a chain read started
-    // after it prove the link absent: only then does N fail.
+    // Same, but E's deadline comes first and E tells N (`abort`): an unauthenticated `abort` and a miss prove nothing
+    // (an ambiguous append may still commit), so N still ends `unknown` with the keys, never a failure.
     const u3 = await user();
     const hub3 = new Hub();
     hub3.route = (_f, _t, f) => (f.k === "cosig" ? null : f);
-    const n3 = track(startPairing({ transport: hub3.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser: u3.state, sessionTtlMs: 300, reconcileMs: 5_000, reconcileIntervalMs: 2_000 }));
-    const e3 = track(joinPairing({ transport: hub3.endpoint("ana", "E"), userId: "ana", qr: n3.qr, umk: u3.a.umk, state: u3.state(), append: u3.append, askIntervalMs: 10, sessionTtlMs: 600 }));
+    const n3 = track(startPairing({ transport: hub3.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser: u3.state, sessionTtlMs: 300, reconcileMs: 600, reconcileIntervalMs: 50 }));
+    const e3 = track(joinPairing({ transport: hub3.endpoint("ana", "E"), userId: "ana", qr: n3.qr, umk: u3.a.umk, state: u3.state(), append: u3.append, askIntervalMs: 10, sessionTtlMs: 400 }));
     await Promise.all([n3.sas, e3.sas]);
     n3.confirm(true);
     e3.confirm(true);
     expect(await errorOf(e3.result)).toMatchObject({ code: "E2eePairingFailed", data: { reason: "expired" } });
-    expect(await errorOf(n3.result)).toMatchObject({ code: "E2eePairingFailed", data: { reason: "aborted" } });
+    const r3 = await n3.result;
+    expect(r3.status).toBe("unknown");
+    expect(r3.umk).toEqual(u3.a.umk);
+    expect(pairedLinkInChain(r3, u3.state())).toBeNull();
     expect(u3.chain).toHaveLength(2);
   });
 
@@ -562,16 +565,19 @@ describe("no phantom device: the endings once the link may be in the chain", () 
       expect(got).toMatchObject({ status: "complete", head: linkRef(added.link, "user") });
       expect(u.chain).toHaveLength(3);
     }
-    // Refused: E fails with the cancel (and only now tells N), N proves the absence by a read after that abort and fails.
+    // Refused: E fails with the cancel (and only now tells N); N never takes a miss as absence: `unknown`, keys
+    // handed over, and the chain says the device is not there.
     {
-      const { u, held, n, e, abortsFrom } = await pair();
+      const { u, held, n, e, abortsFrom } = await pair({ reconcileMs: 300 });
       e.cancel();
       await settle();
       expect(abortsFrom("E")).toBe(0);
       held.release("reject");
       expect(await errorOf(e.result)).toMatchObject({ code: "E2eePairingFailed", data: { reason: "aborted" } });
       expect(abortsFrom("E")).toBe(1);
-      expect(await errorOf(n.result)).toMatchObject({ code: "E2eePairingFailed", data: { reason: "aborted" } });
+      const got = await n.result;
+      expect(got.status).toBe("unknown");
+      expect(pairedLinkInChain(got, u.state())).toBeNull();
       expect(u.chain).toHaveLength(2);
     }
   });
@@ -613,6 +619,28 @@ describe("no phantom device: the endings once the link may be in the chain", () 
     const got = await n.result; // the link IS in the chain: the keys are kept
     expect(got.status).toBe("complete");
     expect(u.state().devices.has(got.device.deviceId)).toBe(true);
+  });
+
+  it("N: an append that times out in the app but commits later (abort, then a read before the commit): never a failure", async () => {
+    // The re-check's phantom-device case: E's app times its `append` out (E tells N `append`), the mutation commits
+    // after N's first read following that abort. N keeps reading within `reconcileMs` and finds the link.
+    const u = await user();
+    const hub = new Hub();
+    hub.route = (_f, _t, f) => (f.k === "done" ? null : f);
+    const append = (link: SignedLink) => {
+      setTimeout(() => void u.append(link), 150); // the mutation already left: it commits later
+      return new Promise<never>((_r, reject) => setTimeout(() => reject(new Error("timeout")), 50));
+    };
+    const n = track(startPairing({ transport: hub.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser: u.state, sessionTtlMs: 10_000, reconcileMs: 2_000, reconcileIntervalMs: 20 }));
+    const e = track(joinPairing({ transport: hub.endpoint("ana", "E"), userId: "ana", qr: n.qr, umk: u.a.umk, state: u.state(), append, askIntervalMs: 10 }));
+    await Promise.all([n.sas, e.sas]);
+    n.confirm(true);
+    e.confirm(true);
+    expect(await errorOf(e.result)).toMatchObject({ code: "E2eePairingFailed", data: { reason: "append" } });
+    const got = await n.result;
+    expect(got.status).toBe("complete");
+    expect(u.state().devices.has(got.device.deviceId)).toBe(true);
+    expect(u.chain).toHaveLength(3);
   });
 
   it("N: a verifiedUser that never answers: result settles `unknown` within the window, keys handed over; cancel() after the co-signature too", async () => {

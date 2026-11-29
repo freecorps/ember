@@ -186,11 +186,13 @@ export interface BackupWriter {
   /** Writes the manifest and its signature, and the last chunk. */
   finish(): Promise<BackupManifest>;
   /**
-   * Gives up: wipes the signing key and the backup keys this writer holds, and makes it unusable. What was already
-   * handed to `sink` is an unfinished backup (no manifest, no signature: an import refuses it); discard it.
-   * With an operation in flight (`addRows`/`addFile` reading its iterable, `finish`), that operation stops at its
-   * next step: nothing more reaches `sink` (no chunk, no signature), it rejects (`E2eeInvalidInput { what: "backup",
-   * reason: "mismatch" }`), and the keys are wiped as it unwinds (never while it still uses them).
+   * Gives up: wipes the signing key and the backup keys this writer holds, right away, and makes it unusable. What
+   * was already handed to `sink` is an unfinished backup (no manifest, no signature: an import refuses it); discard
+   * it. With an operation in flight (`addRows`/`addFile` reading its iterable, `finish`), that operation stops at its
+   * next step: nothing more reaches `sink` (no chunk, no signature), and it rejects (`E2eeInvalidInput { what:
+   * "backup", reason: "mismatch" }`). One exception: an `abort()` while `finish` is already handing the last chunk to
+   * `sink` makes `finish` reject, but that `sink` call has received a complete, signed backup an import accepts;
+   * discard what `sink` received whenever `finish` did not resolve.
    */
   abort(): void;
 }
@@ -428,11 +430,12 @@ export async function createBackup(o: CreateBackupInput): Promise<BackupWriter> 
     abort: () => {
       if (done || failed) return;
       failed = true;
-      // Busy: the running operation sees `failed` at its next step, rejects, and wipes in `guardBusy`'s `finally`
-      // (wiping now would let it go on under all-zero keys). Idle: wiped now.
-      if (busy) return;
-      done = true;
+      // Wiped now, even with an operation in flight (an iterable or a `sink` that never settles must not keep the
+      // keys alive): that operation checks `failed` after every suspension point and before every output, so what
+      // it may still compute under the wiped keys (a chunk being encrypted) is dropped, never handed to `sink`, and
+      // `sign` (synchronous, right after such a check) never runs with the wiped seed. Its `finally` wipes again.
       wipe();
+      if (!busy) done = true;
     },
   };
 }

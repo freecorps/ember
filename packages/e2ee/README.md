@@ -315,8 +315,12 @@ Once the new device's co-signature leaves, the link may be committed whatever ha
 reports a failure it has not reconciled (no phantom device): the unlocked device's `cancel()` or deadline during a
 pending `append` waits for its outcome (and never tells the new device the link was refused before it is); the new
 device reconciles at its deadline or on the peer's abort by re-reading the verified chain (each read bounded by
-`reconcileMs`, default 15 s) and fails only when a read made after the peer's abort shows the link absent; otherwise
-`result` is `{ status: "complete" }` or `{ status: "unknown" }` (keys handed over, decide with `pairedLinkInChain`).
+`reconcileMs`, default 15 s) and, once its co-signature left, never fails: a miss proves nothing (the app's `append`
+may time out and still commit, a replica may lag, the peer's `abort` is not authenticated), so `result` is
+`{ status: "complete" }` or `{ status: "unknown" }` (keys handed over, decide with `pairedLinkInChain` on a later
+verified state; its `null` means absent only against an honest server whose read follows the commit). On the unlocked
+device, an `append` that rejects means "not confirmed": the app's `append` must time out on its own, should reject only
+on a definitive refusal when it can, and the UI checks the device list after such a failure.
 
 **Backups** (`@freecorps/ember-e2ee/backup`): `createBackup({ sink, key: { recoveryKey } | { passphrase }, signer,
 userId, schemaVersion, now })`, then `addRows(table, rows)` / `addFile(fileId, bytes)` / `finish()`. AES-256-GCM in
