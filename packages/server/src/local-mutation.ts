@@ -17,8 +17,8 @@ import { indexKey, readSetFields, readSetSparse } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
 import { authApi, failApi, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
 import type { ForeignIds } from "./foreignIds.ts";
-import { idMicros, makeId, seededRandom } from "./ids.ts";
-import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eePlan, isE2eeSystemField, isEncryptedDoc, type E2eeWritePlan } from "./e2ee.ts";
+import { idMicros, makeId, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
+import { checkE2eeDoc, e2eeArgsPlan, e2eeArgsShape, E2EE_FIELD, e2eeFunctionProblem, e2eePlan, isE2eeSystemField, isEncryptedDoc, type E2eeWritePlan } from "./e2ee.ts";
 import { shapeHasFiles } from "./files.ts";
 import { decodeRow, tableLayout } from "./layout.ts";
 import { localIds, OFFLINE_UNSUPPORTED, type LocalReader, type LocalRowChange, type LocalSchema } from "./local.ts";
@@ -132,6 +132,8 @@ export type LocalMutationOptions = {
   rowsRead?: number;
   /** The shard's table-number map of imported foreign ids (see `LocalQueryOptions.foreignIds`). */
   foreignIds?: ForeignIds;
+  /** `insert(table, doc, { id })`: the oldest id accepted, in ms behind `now` (the engine's `maxIdAgeMs`; default `MAX_ID_AGE_MS`). */
+  maxIdAgeMs?: number;
 };
 
 /** A locally runnable mutation: a public `mutation(...)` definition. */
@@ -208,7 +210,8 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     kinds: o.schema.indexKinds,
     getById,
   };
-  const checkFields = (value: unknown, current?: Doc, name?: string): Record<string, unknown> => {
+  /** `patching`: a patch (where `_e2ee: undefined` would remove the envelope: refused, decrypting is a replace). */
+  const checkFields = (value: unknown, current?: Doc, name?: string, patching = false): Record<string, unknown> => {
     if (typeof value !== "object" || value === null || Array.isArray(value)) throw new EmberError("ValidationError", "Expected a document object");
     const out: Record<string, unknown> = {};
     const plan = name === undefined ? undefined : (table(name), plans.get(name));
@@ -224,7 +227,6 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
     }
     return out;
   };
-  let patching = false;
   const checkDoc = (name: string, fields: Record<string, unknown>) => {
     const plan = (table(name), plans.get(name));
     if (plan) {
@@ -265,14 +267,34 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
         return f;
       };
       if (options?.id !== undefined) {
-        // `{ id }`: the caller's id, checked as the engine does (its table, a µs timestamp, not taken here).
+        // `{ id }`: the caller's id, checked as the engine does (its table, a µs timestamp inside the engine's window,
+        // not taken here), so an optimistic result never holds an id the server refuses.
         const id = options.id;
         const micros = typeof id === "string" && tableOfId(id) === name ? idMicros(id) : undefined;
         if (micros === undefined) throw new EmberError("ValidationError", `insert(): ${JSON.stringify(id)} is not an id of ${name}`);
-        if (layer.get(name, id)) throw new EmberError("DocumentExists", `insert(): ${id} already exists in ${name}`);
-        const build = typeof value === "function" ? (value as (id: string) => unknown) : undefined;
-        layer.put(name, normalize(name, id, micros / 1000, fieldsOf(build ? build(id) : value)));
-        return id;
+        const window = suppliedIdOutOfWindow(micros, now, o.maxIdAgeMs);
+        if (window) throw new EmberError("ValidationError", `insert(): ${id} ${window}`);
+        const free = () => {
+          if (layer.get(name, id)) throw new EmberError("DocumentExists", `insert(): ${id} already exists in ${name}`);
+        };
+        free();
+        if (typeof value !== "function") {
+          layer.put(name, normalize(name, id, micros / 1000, fieldsOf(value)));
+          return id;
+        }
+        // The callback in the same savepoint as the generated-id one; it may have written the id itself: re-checked.
+        const queued = [...jobs];
+        try {
+          return layer.savepoint(() => {
+            const doc = normalize(name, id, micros / 1000, fieldsOf((value as (id: string) => unknown)(id)));
+            free();
+            layer.put(name, doc);
+            return id;
+          });
+        } catch (e) {
+          jobs.splice(0, jobs.length, ...queued);
+          throw e;
+        }
       }
       if (typeof value !== "function") {
         const fields = fieldsOf(value);
@@ -300,14 +322,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
       const cur = current(id);
       const { _id, _creationTime, ...old } = cur.doc;
       const fields: Record<string, unknown> = { ...old };
-      patching = true;
-      let given: Record<string, unknown>;
-      try {
-        given = checkFields(value, cur.doc, cur.table);
-      } finally {
-        patching = false;
-      }
-      for (const [k, x] of Object.entries(given)) {
+      for (const [k, x] of Object.entries(checkFields(value, cur.doc, cur.table, true))) {
         if (x === undefined) delete fields[k];
         else fields[k] = x;
       }
@@ -405,5 +420,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
 function localE2eeArgs(fn: AnyRegisteredFunction, m: SchemaManifest, args: unknown): ObjectShape {
   const t = m.tables[fn.e2ee!.table];
   if (!t?.e2ee) throw new EmberError("InvalidFunction", `(local): e2ee.table ${fn.e2ee!.table} is not a table declared with .e2ee()`);
+  const problem = e2eeFunctionProblem(fn.args, t.e2ee, fn.e2ee!.middlewareArgs);
+  if (problem) throw new EmberError("InvalidFunction", `(local): e2ee: ${problem}`);
   return e2eeArgsShape("(local)", e2eeArgsPlan(fn.args, e2eePlan(fn.e2ee!.table, t.document, t.e2ee, shapeHasFiles(t.document))), args);
 }

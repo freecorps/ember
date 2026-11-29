@@ -81,7 +81,10 @@ export function columnSpecFor(field: FieldShape): ColumnSpec | undefined {
 /** Marker: the value cannot be represented in its column and must go to the JSON column instead. */
 export const ESCAPE: unique symbol = Symbol("ember.escape");
 
-/** Field value -> column value. `undefined`/`null` -> NULL. Returns ESCAPE for NaN, ±Infinity and -0. */
+/**
+ * Field value -> column value. `undefined`/`null` -> NULL. Returns ESCAPE for NaN, ±Infinity and -0. Class `json` never
+ * escapes; like `stringifyValue`, it throws on a value no document can hold (the caller validated it first).
+ */
 export function toSqlValue(cls: ColumnClass, x: unknown): SqlValue | typeof ESCAPE {
   if (x === undefined || x === null) return null;
   switch (cls) {
@@ -96,6 +99,8 @@ export function toSqlValue(cls: ColumnClass, x: unknown): SqlValue | typeof ESCA
     case "bytes":
       return x as Uint8Array;
     case "json":
+      // Never ESCAPE (its column takes any value), and `stringifyValue` only throws on what no document holds (a
+      // function, a symbol, a cycle): the engine checks `_e2ee` (an `E2eeEnvelope`) before it is encoded.
       return stringifyValue(x);
   }
 }

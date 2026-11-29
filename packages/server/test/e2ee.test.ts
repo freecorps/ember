@@ -14,8 +14,11 @@ import {
   internalMutationGeneric,
   makeIdMicros,
   mutationGeneric,
+  externalClearOnly,
   outboxFetch,
+  overlayReader,
   queryGeneric,
+  runLocalMutation,
   seededRandom,
   v,
   type E2eeEnvelope,
@@ -25,7 +28,7 @@ import {
   type SchemaDefinition,
 } from "../src/index.ts";
 import { planMigration } from "../src/migrate.ts";
-import { MAX_ID_SKEW_MS } from "../src/ids.ts";
+import { MAX_ID_AGE_MS, MAX_ID_SKEW_MS, suppliedIdOutOfWindow } from "../src/ids.ts";
 
 const T0 = 1_700_000_000_000;
 
@@ -494,6 +497,35 @@ describe("R2 refcounts of encrypted documents (invariant §2.2.5)", () => {
     expect(e.refs(a)).toBe(0);
   });
 
+  test("a FileNotFound the handler catches leaves no row and no refcount, while its other writes commit", () => {
+    const e = setup();
+    const a = e.file("a");
+    const missing = "_storage_01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    const id = e.tx((db) => db.insert("mixed", { mailboxId: "mbx_1", folder: "in", subject: "s", body: "b" }));
+    e.tx((db) => {
+      db.insert("plain", { x: 1 });
+      for (const write of [
+        () => db.insert("sealed", { mailboxId: "mbx_1", folder: "in", _e2ee: env("mailbox:mbx_1", { files: sorted(a, missing) as never }) }),
+        () => db.insert("mixed", { mailboxId: "mbx_1", folder: "in", subject: "s", body: "b", attachments: [a, missing] }),
+        () => db.patch(id, { attachments: [a, missing] }),
+        () => db.replace(id, { mailboxId: "mbx_1", folder: "in", _e2ee: env("mailbox:mbx_1", { files: sorted(a, missing) as never }) }),
+      ]) {
+        try {
+          write();
+          throw new Error("expected FileNotFound");
+        } catch (x) {
+          expect((x as EmberError).code).toBe("FileNotFound");
+        }
+      }
+    });
+    expect(e.sql(`SELECT count(*) AS n FROM "sealed"`)[0]!.n).toBe(0);
+    expect(e.sql(`SELECT count(*) AS n FROM "mixed"`)[0]!.n).toBe(1);
+    expect(e.run((db) => db.get(id))).toMatchObject({ subject: "s", body: "b" });
+    expect(e.run((db) => db.get(id)).attachments).toBeUndefined();
+    expect(e.refs(a)).toBe(0);
+    expect(e.sql(`SELECT count(*) AS n FROM "plain"`)[0]!.n).toBe(1);
+  });
+
   test("optional mode: files in clear, then sealed in _e2ee.files, then in clear again", () => {
     const e = setup();
     const [a, b] = [e.file("a"), e.file("b")];
@@ -545,6 +577,40 @@ describe("external indexes (outbox)", () => {
     const claim = Number(e.sql(`UPDATE "_ember_ext_outbox" SET "sent" = 7 RETURNING "sent"`)[0]!.sent);
     const { items } = outboxFetch(e.driver, s.manifest, s.indexKinds, "notes", "semantic", [plain], claim);
     expect(items).toEqual([{ id: plain, seq: expect.any(Number), doc: null, current: true }]);
+  });
+
+  const deliver = (e: ReturnType<typeof fresh>, idx: string) => {
+    const ids = outbox(e, idx);
+    const claim = Number(e.sql(`UPDATE "_ember_ext_outbox" SET "sent" = 9 WHERE "idx" = ? RETURNING "sent"`, idx)[0]?.sent ?? 9);
+    return new Map(outboxFetch(e.driver, s.manifest, s.indexKinds, "notes", idx, ids as string[], claim).items.map((x) => [x.id, x.doc]));
+  };
+
+  test("replace from clear to encrypted enqueues the removal; one predicate (externalClearOnly) for enqueue and fetch", () => {
+    const e = fresh({ schema: s });
+    const id = e.tx((db) => db.insert("notes", { team: "a", title: "t", body: "plain text" }));
+    e.sql(`DELETE FROM "_ember_ext_outbox"`);
+    e.tx((db) => db.replace(id, { team: "a", title: "t", _e2ee: env("org:acme") }));
+    // The index over the encrypted field: a deletion. The one over fields in clear: the document, without `_e2ee`.
+    expect(deliver(e, "semantic")).toEqual(new Map([[id, null]]));
+    expect(outbox(e, "titles")).toEqual([]);
+    e.tx((db) => db.patch(id, { title: "t2" }));
+    expect(deliver(e, "titles")).toEqual(new Map([[id, expect.objectContaining({ text: "t2" })]]));
+    expect(JSON.stringify([...deliver(e, "titles").values()])).not.toContain("_e2ee");
+    expect(externalClearOnly(s.manifest.tables.notes!, s.manifest.tables.notes!.indexes.find((i) => i.name === "semantic")!)).toBe(true);
+    expect(externalClearOnly(s.manifest.tables.notes!, s.manifest.tables.notes!.indexes.find((i) => i.name === "titles")!)).toBe(false);
+  });
+
+  test("import over a document in clear with an encrypted one: finish() re-sends it, as a deletion (no plaintext left remotely)", () => {
+    const e = fresh({ schema: s, tableStorage: "classic" });
+    const id = e.tx((db) => db.insert("notes", { team: "a", title: "t", body: "plain text" }));
+    const ct = e.run((db) => db.get(id))._creationTime;
+    e.sql(`DELETE FROM "_ember_ext_outbox"`);
+    e.engine.importer.begin({ tables: ["notes"] } as never);
+    expect(e.engine.importer.documents("notes", [{ _id: id, _creationTime: ct, team: "a", title: "t", _e2ee: env("org:acme") }]).written).toBe(1);
+    e.engine.importer.finish();
+    while (!e.engine.backfillStep().done);
+    expect(deliver(e, "semantic")).toEqual(new Map([[id, null]]));
+    expect(deliver(e, "titles")).toEqual(new Map([[id, expect.objectContaining({ text: "t" })]]));
   });
 });
 
@@ -624,15 +690,19 @@ describe("migrations", () => {
   });
 
   test("required over documents in clear is refused with their count; over encrypted documents only, it goes through", () => {
-    const { driver, engine } = boot(optional);
+    // `body` optional and a document in clear without it: the only refusal left is the missing `_e2ee`.
+    const loose = { mailboxId: v.string(), body: v.optional(v.string()) };
+    const opt = defineSchema({ tables: { m: defineTable(loose).e2ee({ mode: "optional", scope, fields: ["body"] }) } });
+    const req = defineSchema({ tables: { m: defineTable(loose).e2ee({ mode: "required", scope, fields: ["body"] }) } });
+    const { driver, engine } = boot(opt);
     const ins = (doc: object) => engine.runMutation(mutationGeneric({ handler: (ctx: any) => ctx.db.insert("m", doc) }) as never, {}).value as string;
-    const a = ins({ mailboxId: "mbx_1", body: "hello" });
+    const a = ins({ mailboxId: "mbx_1" });
     ins({ mailboxId: "mbx_1", _e2ee: env() });
-    const plan = steps(driver, required);
+    const plan = steps(driver, req);
     expect(plan.ok).toBe(false);
-    expect(plan.steps.find((x) => x.op === "refuse")!.reason).toMatch(/_e2ee becomes required but 1 document\(s\) do not have it|field body was removed but documents still have it/);
+    expect(plan.steps.filter((x) => x.op === "refuse")).toEqual([expect.objectContaining({ field: "_e2ee", reason: expect.stringMatching(/_e2ee becomes required but 1 document\(s\) do not have it/) })]);
     engine.runMutation(mutationGeneric({ handler: (ctx: any) => ctx.db.replace(a, { mailboxId: "mbx_1", _e2ee: env() }) }) as never, {});
-    expect(steps(driver, required).ok).toBe(true);
+    expect(steps(driver, req).ok).toBe(true);
   });
 
   test("optional: a field that becomes encrypted while encrypted documents hold it in clear is refused (invariant at rest)", () => {
@@ -649,6 +719,24 @@ describe("migrations", () => {
     expect(plan.steps).toContainEqual(expect.objectContaining({ op: "refuse", field: "tag", reason: expect.stringMatching(/tag becomes encrypted but 1 encrypted document\(s\) hold it in clear/) }));
     engine.runMutation(mutationGeneric({ handler: (ctx: any) => ctx.db.patch(sealed, { tag: undefined }) }) as never, {});
     expect(steps(driver, after).ok).toBe(true);
+  });
+
+  test("an aggregate that starts reading an encrypted field is recounted (documents in clear only)", () => {
+    const doc = { mailboxId: v.string(), body: v.optional(v.string()), amount: v.optional(v.number()) };
+    const before = defineSchema({ tables: { m: defineTable(doc).e2ee({ mode: "optional", scope, fields: ["body"] }).aggregate("total", { by: ["mailboxId"], sum: ["amount"] }) } });
+    const after = defineSchema({ tables: { m: defineTable(doc).e2ee({ mode: "optional", scope, fields: ["body", "amount"] }).aggregate("total", { by: ["mailboxId"], sum: ["amount"] }) } });
+    const { driver, engine } = boot(before);
+    const ins = (d: object) => engine.runMutation(mutationGeneric({ handler: (ctx: any) => ctx.db.insert("m", d) }) as never, {});
+    ins({ mailboxId: "mbx_1", amount: 5, body: "x" });
+    ins({ mailboxId: "mbx_1", _e2ee: env() });
+    const plan = steps(driver, after);
+    expect(plan.ok).toBe(true);
+    expect(plan.steps).toContainEqual(expect.objectContaining({ op: "createIndex", index: "total", staged: true }));
+    const e2 = createEngine({ schema: after, driver, now: () => T0 + 1 });
+    e2.migrate();
+    while (!e2.backfillStep().done);
+    const agg = e2.runQuery(queryGeneric({ handler: (ctx: any) => ctx.db.aggregate("m", "total").get(["mbx_1"]) }) as never, {}).value;
+    expect(agg).toMatchObject({ count: 1, sum: { amount: 5 } });
   });
 
   test("adding .e2ee({ mode: required }) to a table with documents in clear, or removing .e2ee() with encrypted ones, is refused", () => {
@@ -678,5 +766,206 @@ describe("importer", () => {
     expect(r.written).toBe(1);
     expect(r.invalid.map((x) => x.message)).toEqual([expect.stringMatching(/plaintext fields not allowed/), expect.stringMatching(/requires encrypted writes/)]);
     expect(e.run((db) => db.get(id))).toMatchObject({ _e2ee: env() });
+  });
+});
+
+// ------------------------------------------------------------------------------------------------ review round (PR #193)
+
+describe("insert(table, doc, { id }): the caller picks _creationTime within a window", () => {
+  const fixed = (o: { tableStorage?: "classic" | "compact"; maxIdAgeMs?: number } = {}) => {
+    const driver = createNodeSqliteDriver();
+    const engine = createEngine({ schema, driver, now: () => T0, random: seededRandom(3), ...o });
+    engine.migrate();
+    return (id: string) => engine.runMutation(mutationGeneric({ handler: (ctx: MutationCtx) => ctx.db.insert("plain" as never, { x: 1 } as never, { id } as never) as any }) as any, {}).value;
+  };
+  const at = (micros: number, seed = 1) => makeIdMicros("plain", micros, seededRandom(seed));
+
+  test("ms vs µs at the borders: MAX_ID_SKEW_MS ahead and MAX_ID_AGE_MS behind are in, one µs past either is out", () => {
+    expect(MAX_ID_AGE_MS).toBe(30 * 24 * 60 * 60 * 1000);
+    expect(suppliedIdOutOfWindow((T0 + MAX_ID_SKEW_MS) * 1000, T0)).toBeUndefined();
+    expect(suppliedIdOutOfWindow((T0 + MAX_ID_SKEW_MS) * 1000 + 1, T0)).toMatch(/in the future/);
+    expect(suppliedIdOutOfWindow((T0 - MAX_ID_AGE_MS) * 1000, T0)).toBeUndefined();
+    expect(suppliedIdOutOfWindow((T0 - MAX_ID_AGE_MS) * 1000 - 1, T0)).toMatch(/older than/);
+    for (const tableStorage of ["compact", "classic"] as const) {
+      const insert = fixed({ tableStorage });
+      expect(insert(at((T0 + MAX_ID_SKEW_MS) * 1000, 1))).toMatch(/^plain_/);
+      expect(err(() => insert(at((T0 + MAX_ID_SKEW_MS) * 1000 + 1, 2)))).toMatchObject({ code: "ValidationError", message: expect.stringMatching(/in the future/) });
+      expect(insert(at((T0 - MAX_ID_AGE_MS) * 1000, 3))).toMatch(/^plain_/);
+      expect(err(() => insert(at((T0 - MAX_ID_AGE_MS) * 1000 - 1, 4)))).toMatchObject({ code: "ValidationError", message: expect.stringMatching(/older than/) });
+      // An id from 1970 (`_creationTime: 0`) never gets in.
+      expect(err(() => insert(at(0, 5))).message).toMatch(/older than/);
+    }
+  });
+
+  test("maxIdAgeMs is configurable", () => {
+    const insert = fixed({ maxIdAgeMs: 1000 });
+    expect(insert(at((T0 - 1000) * 1000, 1))).toMatch(/^plain_/);
+    expect(err(() => insert(at((T0 - 1000) * 1000 - 1, 2))).message).toMatch(/older than 1s/);
+    expect(() => createEngine({ schema, driver: createNodeSqliteDriver(), maxIdAgeMs: -1 })).toThrow(/maxIdAgeMs/);
+  });
+
+  test("compact: after a restart (no cached top) a past id does not hide a later row from the next generated insert", () => {
+    const driver = createNodeSqliteDriver();
+    const boot = (now: number) => {
+      const engine = createEngine({ schema, driver, now: () => now, random: seededRandom(now) });
+      engine.migrate();
+      return (doc: object, id?: string) => engine.runMutation(mutationGeneric({ handler: (ctx: MutationCtx) => (ctx.db.insert as any)("plain", doc, id ? { id } : undefined) }) as any, {}).value as string;
+    };
+    // A row 5 ms ahead of the clock (inside MAX_ID_SKEW_MS).
+    const ahead = boot(T0)({ x: 1 }, at((T0 + 5) * 1000, 1));
+    // A new engine (cache empty): a past id, then an engine id at exactly the µs of the row ahead.
+    const insert = boot(T0 + 5);
+    insert({ x: 2 }, at((T0 - 1) * 1000, 2));
+    const made = insert({ x: 3 });
+    expect(made).not.toBe(ahead);
+    expect(driver.exec(`SELECT count(*) AS n FROM "plain"`).rows[0]!.n).toBe(3);
+  });
+});
+
+describe(".e2ee() definitions", () => {
+  test("a custom scope field holds a string, a number or an int64; a missing key is refused even without schemaValidation", () => {
+    const mk = (shape: any) => () => defineSchema({ tables: { m: defineTable({ owner: shape, body: v.string() }).e2ee({ mode: "optional", scope: { kind: "box", field: "owner" }, fields: ["body"] }) } });
+    expect(mk(v.boolean())).toThrow(/scope field owner must hold a string, a number or an int64/);
+    expect(mk(v.union(v.string(), v.null()))).toThrow(/scope field owner must hold/);
+    expect(mk(v.string())).not.toThrow();
+    expect(mk(v.number())).not.toThrow();
+    expect(mk(v.int64())).not.toThrow();
+    const s = mk(v.string())();
+    const driver = createNodeSqliteDriver();
+    const engine = createEngine({ schema: { ...s, manifest: { ...s.manifest, schemaValidation: false } } as never, driver, now: () => T0 });
+    engine.migrate();
+    const ins = (doc: object) => () => engine.runMutation(mutationGeneric({ handler: (ctx: MutationCtx) => (ctx.db.insert as any)("m", doc) }) as any, {});
+    expect(ins({ _e2ee: env("box:anything") })).toThrow(/scope field owner of m must hold a string, a number or a bigint/);
+    expect(ins({ owner: null, _e2ee: env("box:null") })).toThrow(/scope field owner/);
+    expect(ins({ owner: "b1", _e2ee: env("box:b2") })).toThrow(/_e2ee.scope must be box:<owner> \(box:b1\)/);
+    expect(ins({ owner: "b1", _e2ee: env("box:b1") })).not.toThrow();
+  });
+
+  test("blind index names that differ only by case are refused (one SQLite column)", () => {
+    const mk = (blindIndexes: object) => () => defineSchema({ tables: { m: defineTable(message).e2ee({ mode: "required", scope: "org", fields: ["subject", "body"], blindIndexes } as never) } });
+    expect(mk({ Subject: { field: "subject" }, subject: { field: "body" } })).toThrow(/blind indexes Subject and subject differ only by case/);
+    expect(mk({ subject: { field: "subject" }, body: { field: "body" } })).not.toThrow();
+  });
+
+  test("a _bi_ field gets its own TEXT column (layout), indexable", () => {
+    const ddl = compileSchema(schema.manifest, schema.indexKinds, false).find((x) => x.startsWith(`CREATE TABLE "sealed"`))!;
+    expect(ddl).toMatch(/"_bi_subject" TEXT[,)]/);
+    expect(ddl).not.toMatch(/"_bi_subject" TEXT NOT NULL/);
+  });
+});
+
+describe("mutation({ e2ee }) definitions checked against the table", () => {
+  test("nothing to seal, or a middleware argument named like an encrypted field, is InvalidFunction before any call runs", () => {
+    const noSeal = mutationGeneric({ e2ee: { table: "sealed" }, args: { mailboxId: v.string() }, handler: () => null } as never);
+    const withMw = (mutationGeneric as any).use({ args: { subject: v.string() }, handler: (_ctx: unknown, a: { subject: string }) => void a.subject.trim() });
+    const viaMw = withMw({ e2ee: { table: "sealed" }, args: { body: v.string(), mailboxId: v.string(), folder: v.string() }, handler: () => null });
+    expect(viaMw.e2ee).toEqual({ table: "sealed", middlewareArgs: ["subject"] });
+    const e = fresh({ functions: { m: { noSeal, viaMw } } });
+    expect(err(() => e.engine.runMutation("m:noSeal", { mailboxId: "mbx_1", _e2ee: env() }))).toMatchObject({ code: "InvalidFunction", message: expect.stringMatching(/no argument is named like an encrypted field/) });
+    expect(err(() => e.engine.runMutation("m:viaMw", { mailboxId: "mbx_1", folder: "in", _e2ee: env() }))).toMatchObject({ code: "InvalidFunction", message: expect.stringMatching(/middleware argument \(subject\)/) });
+  });
+
+  test("e2ee.id names a v.id(table) argument, never a plain string", () => {
+    expect(() => mutationGeneric({ e2ee: { table: "sealed", id: "id" }, args: { id: v.string() }, handler: () => null } as never)).toThrow(/e2ee.id must name a required argument holding an id of sealed/);
+    expect(() => mutationGeneric({ e2ee: { table: "sealed", id: "id" }, args: { id: v.id("sealed") }, handler: () => null } as never)).not.toThrow();
+  });
+});
+
+describe("planner: .e2ee() changes over encrypted documents are refused with their count (S1)", () => {
+  const files = { mailboxId: v.string(), subject: v.string(), body: v.optional(v.string()), attachments: v.optional(v.array(v.file())) };
+  const tbl = (doc: object, cfg: object) => defineSchema({ tables: { m: defineTable(doc as never).e2ee(cfg as never) } });
+  const base = { mode: "required", scope, fields: ["subject", "body", "attachments"] } as const;
+  function boot(s: SchemaDefinition<any, any>) {
+    const driver = createNodeSqliteDriver();
+    const engine = createEngine({ schema: s, driver, now: () => T0, storage: { shard: () => "org:acme" } });
+    engine.migrate();
+    const ins = (doc: object) => engine.runMutation(mutationGeneric({ handler: (ctx: MutationCtx) => (ctx.db.insert as any)("m", doc) }) as any, {}).value as string;
+    return { driver, ins, store: FileStore.ofDriver(driver, { shard: () => "org:acme" }) };
+  }
+  const plan = (driver: ReturnType<typeof createNodeSqliteDriver>, s: SchemaDefinition<any, any>) => planMigration(driver, s.manifest, s.indexKinds, { compact: true });
+  const refusals = (p: ReturnType<typeof plan>) => p.steps.filter((x) => x.op === "refuse") as Array<{ e2ee?: string; field?: string; reason: string }>;
+  const cases: Array<[string, SchemaDefinition<any, any>, SchemaDefinition<any, any>, RegExp, string]> = [
+    ["(a) an encrypted field removed from the schema", tbl(files, base), tbl({ mailboxId: files.mailboxId, subject: files.subject, attachments: files.attachments }, { ...base, fields: ["subject", "attachments"] }), /encrypted field body is removed from the schema but 1 encrypted document/, "field"],
+    ["(b) a field leaving the encrypted set", tbl(files, base), tbl(files, { ...base, fields: ["subject", "attachments"] }), /field body leaves \.e2ee\(\) \(it would be in clear\) but 1 encrypted document/, "field"],
+    ["(d) the scope changing", tbl(files, base), tbl(files, { ...base, scope: "org" }), /\.e2ee\(\{ scope \}\) changes but 1 encrypted document/, "scope"],
+    [
+      "(d) a mode dropped from wkms",
+      tbl(files, { ...base, wkms: ["scope-aes-gcm", "hpke-x25519"] }),
+      tbl(files, base),
+      /drops hpke-x25519 but 1 encrypted document\(s\) are sealed with it/,
+      "wkm",
+    ],
+  ];
+  test.each(cases)("%s", (_name, before, after, re, kind) => {
+    const empty = boot(before);
+    expect(plan(empty.driver, after).ok).toBe(true);
+    const b = boot(before);
+    // Documents of another mode / scope than the one dropped do not count.
+    const wkm = kind === "wkm" ? "hpke-x25519" : "scope-aes-gcm";
+    b.ins({ mailboxId: "mbx_1", _e2ee: env("mailbox:mbx_1", { wkm }) });
+    const p = plan(b.driver, after);
+    expect(p.ok).toBe(false);
+    expect(refusals(p)).toContainEqual(expect.objectContaining({ e2ee: kind, reason: expect.stringMatching(re) }));
+  });
+
+  test("(c) the last file field going while an encrypted document references files", () => {
+    const before = tbl(files, base);
+    const after = tbl({ mailboxId: files.mailboxId, subject: files.subject, body: files.body }, { ...base, fields: ["subject", "body"] });
+    const b = boot(before);
+    const f = b.store.register({ sha256: "a".repeat(64), size: 1, contentType: null, etag: null }, T0).id;
+    b.ins({ mailboxId: "mbx_1", _e2ee: env() });
+    // No document with `_e2ee.files`: only the removed field's own refusal (it may be in the payload).
+    expect(refusals(plan(b.driver, after)).map((r) => r.e2ee)).toEqual(["field"]);
+    b.ins({ mailboxId: "mbx_1", _e2ee: env("mailbox:mbx_1", { files: [f] as never }) });
+    expect(refusals(plan(b.driver, after))).toContainEqual(expect.objectContaining({ e2ee: "files", reason: expect.stringMatching(/last file field goes but 1 encrypted document\(s\) reference files/) }));
+  });
+});
+
+describe("runLocalMutation (offline) matches the engine", () => {
+  const EMPTY = { scan: () => [], get: () => null };
+  const local = (handler: (ctx: any) => unknown, o: { now?: number; maxIdAgeMs?: number } = {}) => {
+    const reader = overlayReader(EMPTY as never, schema);
+    return { reader, run: () => runLocalMutation(mutationGeneric({ handler: handler as never }) as never, {}, { schema, reader, now: T0, ...o }) };
+  };
+  const at = (micros: number, seed = 1) => makeIdMicros("plain", micros, seededRandom(seed));
+
+  test("insert({ id }) takes the engine's window: MAX_ID_SKEW_MS ahead, maxIdAgeMs behind", () => {
+    expect(local((ctx) => ctx.db.insert("plain", { x: 1 }, { id: at((T0 + MAX_ID_SKEW_MS) * 1000) })).run().value).toMatch(/^plain_/);
+    expect(() => local((ctx) => ctx.db.insert("plain", { x: 1 }, { id: at((T0 + MAX_ID_SKEW_MS) * 1000 + 1) })).run()).toThrow(/in the future/);
+    expect(local((ctx) => ctx.db.insert("plain", { x: 1 }, { id: at((T0 - MAX_ID_AGE_MS) * 1000) })).run().value).toMatch(/^plain_/);
+    expect(() => local((ctx) => ctx.db.insert("plain", { x: 1 }, { id: at((T0 - MAX_ID_AGE_MS) * 1000 - 1) })).run()).toThrow(/older than/);
+    expect(() => local((ctx) => ctx.db.insert("plain", { x: 1 }, { id: at((T0 - 2000) * 1000) }), { maxIdAgeMs: 1000 }).run()).toThrow(/older than 1s/);
+  });
+
+  test("insert({ id }, callback): a refused parent undoes the callback's writes even when caught; the id is re-checked after it", () => {
+    const id = at(T0 * 1000);
+    const out = local((ctx) => {
+      const kept = ctx.db.insert("plain", { x: 0 });
+      try {
+        ctx.db.insert("plain", () => (ctx.db.insert("plain", { x: 99 }), ctx.scheduler.runAfter(0, "m:noop", {}), { x: "bad" }), { id });
+      } catch {
+        // swallowed
+      }
+      // The callback takes the id itself: DocumentExists, and its own insert is undone with it.
+      try {
+        ctx.db.insert("plain", (i: string) => (ctx.db.insert("plain", { x: 7 }, { id: i }), { x: 1 }), { id });
+      } catch (e) {
+        expect((e as EmberError).code).toBe("DocumentExists");
+      }
+      return kept;
+    }).run();
+    expect(out.changes.map((c) => c.after?.x)).toEqual([0]);
+    expect(out.jobs).toEqual([]);
+  });
+
+  test("patch refuses dropping _e2ee; insert and replace never take the patch rule", () => {
+    const { run } = local((ctx) => {
+      const id = ctx.db.insert("mixed", { mailboxId: "mbx_1", folder: "in", _e2ee: env() });
+      expect(() => ctx.db.patch(id, { _e2ee: undefined, subject: "s", body: "b" })).toThrow(/a patch cannot remove _e2ee/);
+      // A replace with the whole document in clear decrypts it (`_e2ee: undefined` is just absent there).
+      ctx.db.replace(id, { mailboxId: "mbx_1", folder: "in", subject: "s", body: "b", _e2ee: undefined });
+      return ctx.db.get(id);
+    });
+    expect(run().value).toMatchObject({ subject: "s", body: "b" });
   });
 });

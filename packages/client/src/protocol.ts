@@ -84,6 +84,8 @@ export type ErrorCode =
   | "TooManyDocumentsRead"
   | "TooManyWrites"
   | "DocumentTooLarge"
+  /** `insert(table, doc, { id })` with an id (or µs slot) already taken: an insert never overwrites */
+  | "DocumentExists"
   | "SchemaError"
   | "MigrationRefused"
   | "StorageFormatTooNew"

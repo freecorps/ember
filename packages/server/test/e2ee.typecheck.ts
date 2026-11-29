@@ -34,8 +34,16 @@ assert<Equal<Exclude<Mixed, { _e2ee: E2eeEnvelope }>["subject"], string>>();
 assert<Equal<DM["plain"]["document"], { _id: GenericId<"plain">; _creationTime: number; x: number }>>();
 assert<Equal<"_bi_subject" extends DM["sealed"]["fieldPaths"] ? true : false, true>>();
 
-// @ts-expect-error a "required" table has no index over an encrypted field at the type level either: no `_bi_` without blindIndexes
-defineTable(fields).e2ee({ mode: "required", scope: "org", fields: ["body"] }).index("by_bi", ["_bi_body"]);
+// The rule pinned on both sides: with `blindIndexes: { body }`, `_bi_body` is an indexable field...
+defineTable(fields).e2ee({ mode: "required", scope: "org", fields: ["body"], blindIndexes: { body: { field: "body" } } }).index("by_bi", ["_bi_body"]);
+// ...the same `.index()` without it is the only error of the statement (no `_bi_` without blindIndexes)...
+const noBlind = defineTable(fields).e2ee({ mode: "required", scope: "org", fields: ["body"] });
+// @ts-expect-error `_bi_body` is not a field of a table without that blind index
+noBlind.index("by_bi", ["_bi_body"]);
+// ...and indexing a field in clear of the same table is fine.
+noBlind.index("by_folder", ["folder"]);
+// An index over the encrypted field itself is refused by `defineSchema` (runtime, e2ee.test.ts "required: no index of
+// any kind over an encrypted field"), not by the types: `.index()` takes the declared document's paths (plus the `_bi_*` ones).
 // @ts-expect-error fields name the table's top-level fields
 defineTable(fields).e2ee({ mode: "required", scope: "org", fields: ["nope"] });
 // @ts-expect-error the scope field is a field of the table

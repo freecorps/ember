@@ -231,6 +231,7 @@ export const REFUSAL_CODES: ReadonlySet<string> = new Set([
   "IndexNotReady",
   "MigrationRefused",
   "ReadOnlyTable",
+  "DocumentExists",
   "bad_shard",
 ]);
 
