@@ -11,7 +11,7 @@
  *   - provenance: `member` only with a KT result started after the envelope was seen and absence proofs; zero-access
  *     and grants never `member`.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MemoryPendingStorage, watchPaginatedQuery, type PendingMutationRecord, type QuerySnapshot } from "@freecorps/ember-client";
 import { e2eeClient, e2eeMeta, legacyImportDigest, legacyImportProof, legacyImportTree, type E2eeClient, type E2eeVerifiedOrg } from "../src/client-plugin.ts";
 import { sealEnvelope, unwrapDek } from "../src/envelope-crypto.ts";
@@ -416,6 +416,44 @@ describe("e2ee client plugin: provenance", () => {
     await e2ee.verifyOrg(async () => ({ ...w.verify() }));
     await until(() => e2eeMeta(a.last()!.value![0])?.provenance === "legacy-import");
     expect(e2eeMeta(a.last()!.value![0])?.verified).toBe(false);
+    c.close();
+  });
+
+  it("a maxKtAgeMs past setTimeout's cap: the timer is armed again for the rest, never leaving `member` past the bound (CodeRabbit)", async () => {
+    let now = Date.now();
+    const DAY = 86_400_000;
+    const { w, c, e2ee } = setup({ maxKtAgeMs: 30 * DAY, now: () => now });
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    await send(c, "x");
+    await until(() => a.last()?.value?.length === 1);
+    // Only the long KT timer is captured (the client's own timers run as usual).
+    const armed: Array<() => void> = [];
+    const real = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((f: () => void, ms?: number, ...r: unknown[]) => {
+      if ((ms ?? 0) > DAY) {
+        armed.push(f);
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+      }
+      return real(f, ms, ...(r as []));
+    }) as typeof setTimeout);
+    try {
+      await e2ee.verifyOrg(async () => ktOf(w, { timestamp: now }));
+      await until(() => e2eeMeta(a.last()!.value![0])?.provenance === "member");
+      expect(armed).toHaveLength(1);
+      // The capped delay (~24.9 days) ends before the 30-day bound: armed again, still member.
+      now += 2 ** 31 - 1;
+      armed.shift()!();
+      expect(armed).toHaveLength(1);
+      await tick(5);
+      expect(e2eeMeta(a.last()!.value![0])?.provenance).toBe("member");
+      // Past the bound: decoded again, no longer member.
+      now += 6 * DAY;
+      armed.shift()!();
+      await until(() => e2eeMeta(a.last()!.value![0])?.provenance === "legacy-import");
+    } finally {
+      spy.mockRestore();
+    }
     c.close();
   });
 

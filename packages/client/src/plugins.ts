@@ -83,11 +83,14 @@ const pipe = (v: unknown, fs: Step[]): unknown => fs.reduce<unknown>((x, f) => (
  * (`a` first: the plugin nearest the app), results and restored args in reverse order; `attach` and `session` reach
  * every one. The first `optimisticArgs` given stays synchronous whatever the later plugins do with the wire args (a
  * plugin whose input is still a promise chains on it), so the optimistic update still runs at once. `confirm` is the
- * one of the last plugin that transformed the args (the nearest the wire: put the E2EE plugin last).
+ * one of the last plugin that transformed the args (the nearest the wire: put the E2EE plugin last). A plugin that
+ * transforms args after one that answered with a `confirm` fails the call: that check would be lost (never skipped).
  */
 export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
   if (ps.length === 1) return ps[0]!;
   const rev = [...ps].reverse();
+  // A `confirm` standing for one known later: whether there is one.
+  const asked = new WeakMap<object, () => boolean>();
   return {
     name: ps.map((p) => p.name).join("+"),
     attach: (h) => ps.forEach((p) => p.attach?.(h)),
@@ -98,7 +101,11 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
         ps.map((p) => (m: ClientPluginMutation) => {
           if (!p.mutationArgs) return m;
           // Called on `p` (its `this`), like every other hook.
-          const f = (x: Record<string, unknown>) => p.mutationArgs!(x, c);
+          const f = (x: Record<string, unknown>) => {
+            // (Its wire args known: an earlier plugin's answer is too.)
+            if (m.confirm && (asked.get(m.confirm)?.() ?? true)) throw new Error(`composePlugins: ${p.name} transforms args after a plugin that confirms them`);
+            return p.mutationArgs!(x, c);
+          };
           const o = m.optimisticArgs;
           const w = m.wireArgs;
           const r = isThen(w) ? w.then(f) : f(w);
@@ -106,7 +113,9 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
           if (!o) return r;
           // Its answer is known once its wire args are (when `confirm` is called): `confirm` stays synchronous.
           let got: ClientPluginMutation | undefined;
-          return { wireArgs: r.then((x) => ((got = x), x.wireArgs)), optimisticArgs: o, confirm: (x: Record<string, unknown>) => got?.confirm?.(x) };
+          const confirm = (x: Record<string, unknown>) => got?.confirm?.(x);
+          asked.set(confirm, () => got?.confirm !== undefined);
+          return { wireArgs: r.then((x) => ((got = x), x.wireArgs)), optimisticArgs: o, confirm };
         }),
       ) as ClientPluginMutation | Promise<ClientPluginMutation>,
     restoredArgs: (a, c) => rev.reduce<Record<string, unknown> | undefined>((x, p) => (x && p.restoredArgs ? p.restoredArgs(x, c) : x), a),

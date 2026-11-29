@@ -534,4 +534,43 @@ describe("plugins: lifecycle", () => {
     client.close();
   });
 
+  it("composePlugins refuses a plugin transforming args after one that confirms them (its check would be lost, CodeRabbit)", async () => {
+    const s = server();
+    const confirming = (async: boolean): ClientPlugin => ({
+      name: "confirming",
+      mutationArgs: (args) => {
+        const m = { wireArgs: args, optimisticArgs: args, confirm: () => undefined };
+        return async ? Promise.resolve(m) : m;
+      },
+    });
+    const later: ClientPlugin = { name: "later", mutationArgs: (args) => ({ wireArgs: { ...args, body: `${String(args.body)}!` } }) };
+    for (const async of [false, true]) {
+      const client = makeClient(s, { plugins: [composePlugins(confirming(async), later)] });
+      await expect(client.mutation(api.messages.post, { channel: "c", body: "x" })).rejects.toBeDefined();
+      client.close();
+    }
+    // The other order (the confirming plugin nearest the wire) works.
+    const ok = makeClient(s, { plugins: [composePlugins(later, confirming(true))] });
+    await ok.mutation(api.messages.post, { channel: "c", body: "y" });
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["y!"]);
+    ok.close();
+  });
+
+  it("discardPending releases a sealing mutation's place: the next ones are not blocked by a hook that never settles (CodeRabbit)", async () => {
+    const s = server();
+    const plugin: ClientPlugin = {
+      name: "stuck",
+      mutationArgs: (args) => ({ wireArgs: args.body === "stuck" ? new Promise<Record<string, unknown>>(() => {}) : args }),
+    };
+    const client = makeClient(s, { plugins: [plugin] });
+    const a = client.mutation(api.messages.post, { channel: "c", body: "stuck" });
+    a.catch(() => {});
+    await tick(5);
+    expect(await client.discardPending()).toBe(1);
+    await expect(a).rejects.toBeDefined();
+    await client.mutation(api.messages.post, { channel: "c", body: "next" });
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["next"]);
+    client.close();
+  });
+
 });

@@ -376,7 +376,8 @@ interface Pending {
   sentAuthSeq: number;
   /** Plugins: the args its optimistic update runs with (in memory only), and whether `mutationArgs` is still running. */
   opt?: Record<string, unknown> | undefined;
-  sealing?: boolean;
+  /** While its plugin seals it: releases its place in the order (after the mutations before it), so a dropped one never blocks the rest. */
+  sealing?: false | (() => void);
   resolve(value: unknown): void;
   reject(e: EmberError): void;
 }
@@ -2620,17 +2621,16 @@ export class EmberClient {
         let r: ClientPluginMutation | PromiseLike<ClientPluginMutation>;
         // Before the hook: a flush it causes (re-entrancy) never sends the app's args, and its place in the order is
         // taken (a mutation the hook itself queues goes after it). Released once it is sent or dropped.
-        p.sealing = true;
         const before = this.sealing;
         let done!: () => void;
         this.sealing = new Promise<void>((r) => (done = r));
+        p.sealing = () => void before.then(done);
         try {
           r = px.mutationArgs(a, { kind: "mutation", fn: record.fn, shard });
         } catch (e) {
           // Refused before it is stored (by identity: the hook may have queued others meanwhile, and their optimistic
           // recompute may show this call's update: `drop` rolls it back).
-          // (`sealing` never rejects.)
-          void before.then(done);
+          // (`drop` releases its place in the order.)
           this.drop(p, plugErr(e));
           return;
         }
@@ -3427,6 +3427,7 @@ export class EmberClient {
       q.bytes -= q.frames[at]!.length + 1;
       q.frames[at] = "";
     }
+    if (p.sealing) p.sealing();
     const i = this.pending.indexOf(p);
     if (i >= 0) this.pending.splice(i, 1);
     void Promise.resolve()

@@ -531,6 +531,8 @@ export class E2eeClient {
     const t = setTimeout(
       () => {
         if (this.kt !== kt) return;
+        // Ended early (a delay capped at 2^31-1 ms): armed again for the rest.
+        if ((this.o.now ?? Date.now)() <= ts + this.maxKtAge) return this.setKt(kt);
         this.ktTimer = undefined;
         this.rev++;
         this.refresh(false);
