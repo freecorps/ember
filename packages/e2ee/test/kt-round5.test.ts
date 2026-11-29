@@ -24,7 +24,7 @@ describe("an assertion refused before the extension is charged (re-check 4)", ()
     const all = Array.from({ length: 400 }, (_, i) => ({ chain: "user" as const, entity: `u${i}` }));
     for (const p of all) log.setLinks("user", p.entity, 1, [ktInitLink(p.entity, T0)]);
     const late = T0 + 365 * 86_400_000;
-    let pending = all;
+    let pending: { chain: "user" | "org"; entity: string }[] = all;
     let batches = 0;
     let refused = 0;
     while (pending.length > 0 && batches < 100) {
