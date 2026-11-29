@@ -556,6 +556,22 @@ describe("plugins: lifecycle", () => {
     ok.close();
   });
 
+  it("nested compositions keep a placeholder confirm's meaning: no confirm behind it, the later plugin runs (CodeRabbit)", async () => {
+    const s = server();
+    const a: ClientPlugin = { name: "a", mutationArgs: (args) => ({ wireArgs: Promise.resolve(args), optimisticArgs: args }) };
+    const b: ClientPlugin = { name: "b", mutationArgs: (args) => ({ wireArgs: args }) };
+    const c: ClientPlugin = { name: "c", mutationArgs: (args) => ({ wireArgs: { ...args, body: `${String(args.body)}!` } }) };
+    const client = makeClient(s, { plugins: [composePlugins(composePlugins(a, b), c)] });
+    await client.mutation(api.messages.post, { channel: "c", body: "x" });
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["x!"]);
+    client.close();
+    // A real confirm behind the nested placeholder is still never lost.
+    const d: ClientPlugin = { name: "d", mutationArgs: (args) => Promise.resolve({ wireArgs: args, confirm: () => undefined }) };
+    const refused = makeClient(s, { plugins: [composePlugins(composePlugins(a, d), c)] });
+    await expect(refused.mutation(api.messages.post, { channel: "c", body: "y" })).rejects.toBeDefined();
+    refused.close();
+  });
+
   it("discardPending releases a sealing mutation's place: the next ones are not blocked by a hook that never settles (CodeRabbit)", async () => {
     const s = server();
     const plugin: ClientPlugin = {
