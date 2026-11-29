@@ -228,7 +228,9 @@ describe("SF2: the server runs the client verifier's org rules on every append",
     expect(agreed).toBe(3 * 45);
     expect(taken).toBeGreaterThan(10);
     expect(agreed - taken).toBeGreaterThan(10);
-  });
+    // ~4 s alone (each step re-verifies the whole chain, hybrid links included); minutes of headroom under a full
+    // `bun run check`, where every workspace runs at once.
+  }, 180_000);
 });
 
 /** ana (creator), carl and dora as chain admins: a quorum is 2 of 3. */
