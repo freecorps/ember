@@ -134,9 +134,14 @@ describe("zero-access inbound", () => {
     expect(() => h.ingest({ sealed, id: "email$messages_x" })).toThrow(/content in clear/);
     expect(() => h.ingest({ sealed: { ...sealed, wkm: "scope-aes-gcm" }, subject: "", text: "", id: "x" })).toThrow(/zero-access/);
     // Review of PR 8 (N3): an attachment placeholder with a name or its real type in clear is content too.
-    const att = (filename: string, contentType: string) => ({ sealed: { ...sealed, files: ["_storage_a"] }, subject: "", text: "", id: "email$messages_y", attachments: [{ filename, contentType, file: "_storage_a", size: 10 }] });
-    expect(() => h.ingest(att("contrato-sigiloso.pdf", "application/vnd.ember.e2ee-file"))).toThrow(/name or type in clear/);
-    expect(() => h.ingest(att("", "application/pdf"))).toThrow(/name or type in clear/);
+    const att = (filename: string, contentType: string, extra: Record<string, unknown> = {}) => ({ sealed: { ...sealed, files: ["_storage_a"] }, subject: "", text: "", id: "email$messages_y", attachments: [{ filename, contentType, file: "_storage_a", size: 10, ...extra }] });
+    const SEALED_TYPE = "application/vnd.ember.e2ee-file";
+    expect(() => h.ingest(att("contrato-sigiloso.pdf", SEALED_TYPE))).toThrow(/name, type, Content-ID or inline flag in clear/);
+    expect(() => h.ingest(att("", "application/pdf"))).toThrow(/name, type, Content-ID or inline flag in clear/);
+    // Second fix round: a Content-ID (what the HTML embeds as cid:) or the inline flag is content in clear too.
+    expect(() => h.ingest(att("", SEALED_TYPE, { contentId: "logo-do-banco@acme" }))).toThrow(/Content-ID or inline flag in clear/);
+    expect(() => h.ingest(att("", SEALED_TYPE, { inline: true }))).toThrow(/Content-ID or inline flag in clear/);
+    expect(() => h.ingest(att("", SEALED_TYPE, { inline: false }))).toThrow(/Content-ID or inline flag in clear/);
   });
 });
 

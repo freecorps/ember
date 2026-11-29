@@ -1008,14 +1008,16 @@ const SEALED_FILE_TYPE = "application/vnd.ember.e2ee-file";
 
 /**
  * Sanity checks of a sealed message (the server cannot authenticate it; the client's open does): an `hpke-*` envelope
- * shape, no content in clear (subject, text, HTML, an attachment's name or real content type), its `files` exactly the
- * message's file ids.
+ * shape, no content in clear (subject, text, HTML, an attachment's name, real content type, Content-ID or inline flag:
+ * a `cid:` tells what the HTML embeds), its `files` exactly the message's file ids.
  */
 function checkSealed(a: IngestArgs): void {
   const e = a.sealed as { __e2ee?: unknown; wkm?: unknown; files?: unknown };
   if (typeof e !== "object" || e === null || e.__e2ee !== 1 || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768")) fail("ValidationError", "sealed: not a zero-access envelope");
   if (a.subject || a.text || a.html || !a.id) fail("ValidationError", "sealed: content in clear beside the envelope");
-  if (a.attachments.some((x) => x.filename !== "" || x.contentType !== SEALED_FILE_TYPE)) fail("ValidationError", "sealed: an attachment's name or type in clear beside the envelope");
+  if (a.attachments.some((x) => x.filename !== "" || x.contentType !== SEALED_FILE_TYPE || x.contentId !== undefined || x.inline !== undefined)) {
+    fail("ValidationError", "sealed: an attachment's name, type, Content-ID or inline flag in clear beside the envelope");
+  }
   const ids = [...(a.raw ? [a.raw] : []), ...a.attachments.map((x) => x.file)].map(String).sort();
   const bound = Array.isArray(e.files) ? [...(e.files as string[])].sort() : [];
   if (ids.length !== bound.length || ids.some((x, i) => x !== bound[i])) fail("ValidationError", "sealed: its files are not the message's");

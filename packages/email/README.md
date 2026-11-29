@@ -294,7 +294,7 @@ defineApp().use(email, { config: { zeroAccess: { key: createFunctionHandle(inter
   taken on the caller's word (`passwordProtected: true` without the grant is refused). **Use
   `generateLinkPassword()`** (80 bits, `XXXX-XXXX-XXXX-XXXX`) and share it out of band: the server holds the link key and
   the grant's scrypt parameters, so it can guess a short or human-made password offline (scrypt slows each guess;
-  60 bits is the floor).
+  at least 60 bits is recommended; nothing enforces it, since `createLinkGrant` cannot measure a password a person chose).
 
 ## Example
 
