@@ -88,11 +88,12 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
       pipe(
         { wireArgs: a },
         ps.map((p) => (m: ClientPluginMutation) => {
-          const f = p.mutationArgs;
-          if (!f) return m;
+          if (!p.mutationArgs) return m;
+          // Called on `p` (its `this`), like every other hook.
+          const f = (x: Record<string, unknown>) => p.mutationArgs!(x, c);
           const o = m.optimisticArgs;
           const w = m.wireArgs;
-          const r = isThen(w) ? w.then((x) => f(x, c)) : f(w, c);
+          const r = isThen(w) ? w.then(f) : f(w);
           if (!isThen(r)) return { wireArgs: r.wireArgs, optimisticArgs: o ?? r.optimisticArgs };
           return o ? { wireArgs: r.then((x) => x.wireArgs), optimisticArgs: o } : r;
         }),

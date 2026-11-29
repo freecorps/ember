@@ -319,4 +319,70 @@ describe("plugins: lifecycle", () => {
     expect((h.value as Msg[])[0]!.body).toBe("stored");
     client.close();
   });
+
+  it("getAllQueries hands out the app's args, so setQuery with them reaches the subscription (a non-idempotent queryArgs) (CodeRabbit)", async () => {
+    const s = server();
+    const bang: ClientPlugin = { name: "bang", queryArgs: (a) => ("channel" in a ? { ...a, channel: `${String(a.channel)}!` } : a) };
+    s.mutateDirect(SHARD, "messages:post", { channel: "c!", body: "stored" });
+    const client = makeClient(s, { plugins: [bang] });
+    const a = collect<Msg[]>();
+    client.subscribe(api.messages.docs, { channel: "c" }, {}, a.cb);
+    await until(() => a.last()?.value?.length === 1);
+    s.open(SHARD)[0]!.holdIncoming();
+    const listed: unknown[] = [];
+    client
+      .mutation(api.messages.post, { channel: "c!", body: "new" }, {
+        optimisticUpdate: (store) => {
+          for (const q of store.getAllQueries(api.messages.docs)) {
+            listed.push(q.args);
+            store.setQuery(api.messages.docs, q.args, [...(q.value ?? []), { _id: "tmp", channel: "c!", body: "optimistic" }]);
+          }
+        },
+      })
+      .catch(() => {});
+    expect(listed).toEqual([{ channel: "c" }]);
+    expect(a.last()!.value!.map((m) => m.body)).toContain("optimistic");
+    client.close();
+  });
+
+  it("composePlugins calls mutationArgs on its plugin (`this`), like the other hooks (CodeRabbit)", async () => {
+    const s = server();
+    class Tagger implements ClientPlugin {
+      readonly name = "tagger";
+      private readonly tag = "t:";
+      mutationArgs(args: Record<string, unknown>) {
+        return { wireArgs: { ...args, body: this.tag + String(args.body) } };
+      }
+    }
+    const client = makeClient(s, { plugins: [composePlugins(new Tagger(), { name: "other" })] });
+    await client.mutation(api.messages.post, { channel: "c", body: "x" });
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["t:x"]);
+    client.close();
+  });
+
+  it("N5: a mutationArgs that re-enters (another mutation, then a throw) never sends the app's args, and drops only its own call", async () => {
+    const s = server();
+    const storage = new MemoryPendingStorage();
+    let client!: ReturnType<typeof makeClient>;
+    let inner: Promise<unknown> | undefined;
+    const plugin: ClientPlugin = {
+      name: "reenter",
+      mutationArgs: (args) => {
+        if (args.body === "outer secret") {
+          // Re-entrancy: another mutation queued from inside the hook, then the outer call refused.
+          inner = client.mutation(api.messages.post, { channel: "c", body: "inner" });
+          throw new Error("refused");
+        }
+        return { wireArgs: mapBodies(args) as Record<string, unknown> };
+      },
+    };
+    client = makeClient(s, { plugins: [plugin], storage });
+    await expect(client.mutation(api.messages.post, { channel: "c", body: "outer secret" })).rejects.toBeDefined();
+    await inner;
+    await until(() => s.rows(SHARD, "messages").length === 1);
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual([rot("inner")]);
+    expect(JSON.stringify(s.rows(SHARD, "messages"))).not.toContain("outer secret");
+    client.close();
+  });
+
 });

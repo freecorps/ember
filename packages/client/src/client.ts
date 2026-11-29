@@ -866,6 +866,8 @@ export class EmberClient {
   private readonly rumMutAt = new Map<string, number>();
   /** `options.plugins[0]` (null without plugins), and the chain that keeps `mutationArgs` in call order. */
   private readonly px: ClientPlugin | null;
+  /** Wire args (after `queryArgs`) → the app's args: `getAllQueries` hands out the latter (only with a plugin). */
+  private appArgs: WeakMap<object, Record<string, unknown>> | undefined;
   private host?: ClientPluginHost;
   private sealing: Promise<unknown> = Promise.resolve();
 
@@ -1564,9 +1566,12 @@ export class EmberClient {
    * False where the client cannot open a socket (`WebSocket: null`, or none available: a server rendering the app). Hooks then
    * read a query once over HTTP (`fetchForHydration` + `hydrate`) instead of subscribing to it.
    */
-  /** Plugins' `queryArgs` (the args as they are without plugins). */
+  /** Plugins' `queryArgs` (the args as they are without plugins); the app's args are kept for `getAllQueries`. */
   private qArgs(a: Record<string, unknown>, fn: string, shard: string): Record<string, unknown> {
-    return this.px?.queryArgs ? this.px.queryArgs(a, { kind: "query", fn, shard }) : a;
+    if (!this.px?.queryArgs) return a;
+    const w = this.px.queryArgs(a, { kind: "query", fn, shard });
+    if (w !== a) (this.appArgs ??= new WeakMap()).set(w, a);
+    return w;
   }
 
   /** Plugins' `result` of a one-shot answer (a promise when it is async or fails), or `value` without plugins. */
@@ -2593,15 +2598,17 @@ export class EmberClient {
         // Stored and sent once its wire args are ready, after those of every mutation called before it. The optimistic
         // update runs now, with the plugin's `optimisticArgs` (or the app's args), in memory only.
         let r: ClientPluginMutation | PromiseLike<ClientPluginMutation>;
+        // Before the hook: a flush it causes (re-entrancy) never sends the app's args.
+        p.sealing = true;
         try {
           r = px.mutationArgs(a, { kind: "mutation", fn: record.fn, shard });
         } catch (e) {
-          // Refused before anything is queued.
-          this.pending.pop();
+          // Refused before anything is queued (by identity: the hook may have queued others meanwhile).
+          const i = this.pending.indexOf(p);
+          if (i >= 0) this.pending.splice(i, 1);
           this.pendingByMid.delete(record.mid);
           return reject(plugErr(e));
         }
-        p.sealing = true;
         p.opt = (!isThen(r) && r.optimisticArgs) || a;
         const wire = Promise.resolve(r).then((m) => Promise.all([m.wireArgs, m.optimisticArgs]));
         // Handled now (its rejection is the call's, below, once the mutations before it are done).
@@ -2770,7 +2777,8 @@ export class EmberClient {
           for (const s of this.subsByFn.get(fn) ?? []) {
             if (shard !== undefined && s.shard !== shard) continue;
             keys.add(s.key);
-            out.push({ args: s.args, value: overlay.has(s.key) ? overlay.get(s.key) : this.view(s)?.value });
+            // The app's args (what `setQuery`/`updateQuery` take back), not the wire's.
+            out.push({ args: this.appArgs?.get(s.args) ?? s.args, value: overlay.has(s.key) ? overlay.get(s.key) : this.view(s)?.value });
           }
           return out;
         },
