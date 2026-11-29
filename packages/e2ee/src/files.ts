@@ -575,8 +575,10 @@ export function fetchFileRange(url: string, ref: E2eeFileRef, start: number, end
 
 /**
  * `want` bytes of `body` after skipping `skip`, read chunk by chunk (never more than that in memory). `exact`: bytes
- * past the span are an error (a `206` longer than asked); otherwise the rest is cancelled unread. Short: what came (the
- * caller checks the length).
+ * past the span in a piece are an error (a `206` longer than asked); otherwise the rest is cancelled unread. Once the
+ * span is complete it returns at once, without waiting for the end of the body: a server that sends the span and then
+ * stalls cannot hang the read (with or without a `signal`), and what it would send after is cancelled unread. Short:
+ * what came (the caller checks the length).
  */
 async function readSpan(body: ReadableStream<Uint8Array> | null, skip: number, want: number, exact: boolean): Promise<Uint8Array> {
   const out = new Uint8Array(want);
@@ -602,10 +604,11 @@ async function readSpan(body: ReadableStream<Uint8Array> | null, skip: number, w
       }
       out.set(piece, at);
       at += piece.length;
-      if (at === want && !exact) return out;
+      if (at === want) return out;
     }
   } finally {
-    await reader.cancel().catch(() => undefined);
+    // Not awaited: the cancel of a stalled body may itself never settle.
+    void reader.cancel().catch(() => undefined);
   }
 }
 

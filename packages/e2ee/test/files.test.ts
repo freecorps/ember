@@ -249,6 +249,28 @@ describe("fetchFileRange over a hostile server", () => {
     expect(st.cancelled).toBe(true);
   });
 
+  it("a 206 with exactly the span that then stalls resolves (no signal), and the stalled body is cancelled", async () => {
+    const a = await sealed(5 * CHUNK, 24);
+    const r = fileRange(a.ref, 10, 20);
+    let cancelled = false;
+    const f = (async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(a.sealed.slice(r.from, r.to)); // the whole span, then nothing: never closed
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }),
+        { status: 206 },
+      )) as unknown as typeof fetch;
+    const stalled = Symbol("stalled");
+    const got = await Promise.race([fetchFileRange("https://x/", a.ref, 10, 20, { fetch: f }), new Promise((res) => setTimeout(() => res(stalled), 2000))]);
+    expect(got).toEqual(a.plain.slice(10, 20));
+    expect(cancelled).toBe(true);
+  });
+
   it("a 206 whose Content-Range names another span is refused; one that names the span is read", async () => {
     const a = await sealed(5 * CHUNK, 23);
     const r = fileRange(a.ref, CHUNK, CHUNK + 5);
