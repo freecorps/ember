@@ -14,6 +14,7 @@
 import { isPlainObject, shapeAtPath, validate, type FieldShape, type ObjectShape, type Shape, type ValidateOptions } from "@freecorps/ember-values";
 import { E2EE_WKMS, e2eeEnvelopeValidator, isE2eeEnvelope, type E2eeEnvelope, type E2eeWkm } from "./e2ee-envelope.ts";
 import { EmberError } from "./errors.ts";
+import { shapeHasFiles } from "./files.ts";
 
 /** The system field (and column) holding a document's envelope. */
 export const E2EE_FIELD = "_e2ee";
@@ -408,4 +409,45 @@ export function e2eeArgsShape(name: string, p: E2eeArgsPlan, args: unknown): Obj
   }
   if (!isE2eeEnvelope(env)) throw new EmberError("ValidationError", `e2ee: _e2ee of ${name} is not a valid E2eeEnvelope v1`, { path: E2EE_FIELD });
   return p.sealed;
+}
+
+/**
+ * What the E2EE client plugin (`@freecorps/ember-e2ee/client`, docs/design/e2ee.md §4.3, §8.3) needs of a schema,
+ * without the schema: per `.e2ee()` table its id prefix (a document's `_id` names its table), mode, key scope,
+ * encrypted fields, accepted key-wrapping modes (`expect.wkm` on open comes from here, never from an envelope) and,
+ * per encrypted field holding files (`v.file()`), its shape (the client lists those ids in `_e2ee.files`); per
+ * `mutation({ e2ee })` its table, the arguments it seals and the argument holding the document id. Codegen emits it as
+ * `_generated/e2ee.js` (`e2eeManifest`). Data only: no crypto, no server code.
+ */
+export type E2eeClientManifest = {
+  readonly tables: Readonly<Record<string, E2eeClientTable>>;
+  readonly functions: Readonly<Record<string, { readonly table: string; readonly fields: readonly string[]; readonly id?: string }>>;
+};
+export type E2eeClientTable = {
+  readonly prefix: string;
+  readonly mode: "optional" | "required";
+  readonly scope: E2eeScope;
+  readonly fields: readonly string[];
+  readonly wkms: readonly E2eeWkm[];
+  readonly files?: Readonly<Record<string, Shape>>;
+};
+
+/** The client manifest of a schema's tables and an app's functions (see `E2eeClientManifest`). */
+export function e2eeClientManifest(
+  tables: Readonly<Record<string, { idPrefix: string; document: ObjectShape; e2ee?: E2eeManifest }>>,
+  functions: readonly { name: string; e2ee?: { table: string; fields: string[]; id?: string } }[],
+): E2eeClientManifest {
+  const t: Record<string, E2eeClientTable> = {};
+  for (const [name, m] of Object.entries(tables)) {
+    const e = m.e2ee;
+    if (!e) continue;
+    const files: Record<string, Shape> = {};
+    for (const f of e.fields) {
+      const s = m.document.fields[f]?.shape;
+      if (s && shapeHasFiles(s)) files[f] = s;
+    }
+    t[name] = { prefix: m.idPrefix, mode: e.mode, scope: e.scope, fields: e.fields, wkms: e.wkms, ...(Object.keys(files).length ? { files } : {}) };
+  }
+  const f: E2eeClientManifest["functions"] = Object.fromEntries(functions.filter((x) => x.e2ee).map((x) => [x.name, { table: x.e2ee!.table, fields: x.e2ee!.fields, ...(x.e2ee!.id !== undefined ? { id: x.e2ee!.id } : {}) }]));
+  return { tables: t, functions: f };
 }

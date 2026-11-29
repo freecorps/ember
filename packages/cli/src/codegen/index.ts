@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
-import { composeApp, e2eeEnvelopeValidator, e2eeFunctionProblem, isAppDefinition, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TypedRouteSpec } from "@freecorps/ember-server";
+import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, isAppDefinition, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authModeOf, loadProjectCode, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
@@ -215,6 +215,8 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   generated.set("shards.js", shardsJs(shardKinds));
   generated.set("shards.d.ts", shardsDts(shardKinds));
   generated.set("errors.d.ts", errorsDts(errorCodes));
+  generated.set("e2ee.js", e2eeJs(manifest));
+  generated.set("e2ee.d.ts", E2EE_DTS);
   generated.set("offline.js", offlineJs(manifest.functions, files));
   generated.set("offline.d.ts", offlineDts(manifest.functions));
 
@@ -1145,6 +1147,22 @@ const VALIDATORS_DTS = `${HEADER}// No imports: safe for clients.
 
 /** Argument shapes of the public functions, by name (for \`new EmberClient({ validate: argShapes })\`). */
 export declare const argShapes: Readonly<Record<string, object>>;
+`;
+
+/**
+ * `e2ee.js`: what the E2EE client plugin needs of the schema (`E2eeClientManifest`: the `.e2ee()` tables and the
+ * `mutation({ e2ee })` functions of the app, not of its components). Data only, safe for clients; empty without `.e2ee()`.
+ */
+export function e2eeJs(manifest: EmberManifest): string {
+  const tables = Object.fromEntries(Object.entries(manifest.schema.tables as Record<string, { idPrefix: string; document: ObjectShape; e2ee?: E2eeManifest }>).filter(([name]) => !name.includes("$")));
+  const fns = manifest.functions.filter((f) => f.type === "mutation" && f.component === undefined && !f.name.startsWith("@"));
+  return `${HEADER}// The E2EE client plugin's view of the schema (@freecorps/ember-e2ee/client: \`e2eeClient({ manifest: e2eeManifest })\`).
+export const e2eeManifest = ${JSON.stringify(e2eeClientManifest(tables, fns), null, 2)};
+`;
+}
+const E2EE_DTS = `${HEADER}import type { E2eeClientManifest } from "@freecorps/ember-server";
+
+export declare const e2eeManifest: E2eeClientManifest;
 `;
 
 export function shardsJs(kinds: Record<string, { key: Shape }>): string {

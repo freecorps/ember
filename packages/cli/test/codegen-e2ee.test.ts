@@ -152,6 +152,23 @@ describe("codegen: .e2ee() tables", () => {
     expect(gen("validators.js")).toContain('"mail:inbox"');
   });
 
+  it("e2ee.js: the client plugin's manifest (prefixes, scope, wkms, file fields, sealed mutations)", async () => {
+    const { e2eeManifest } = (await import(join(project.generatedDir, "e2ee.js"))) as { e2eeManifest: { tables: Record<string, Record<string, unknown>>; functions: Record<string, unknown> } };
+    expect(Object.keys(e2eeManifest.tables).sort()).toEqual(["notes", "sealed"]);
+    const m = JSON.parse(gen("manifest.json")) as { schema: { tables: Record<string, { idPrefix: string }> } };
+    expect(e2eeManifest.tables.sealed).toEqual({
+      prefix: m.schema.tables.sealed!.idPrefix,
+      mode: "required",
+      scope: { kind: "mailbox", field: "mailboxId" },
+      fields: ["subject", "body", "attachments"],
+      wkms: ["scope-aes-gcm"],
+      files: { attachments: { kind: "array", item: { kind: "file" } } },
+    });
+    expect(e2eeManifest.tables.notes).toMatchObject({ mode: "optional", scope: "org", files: { attachments: { kind: "array", item: { kind: "file" } } } });
+    expect(e2eeManifest.functions).toEqual({ "mail:send": { table: "sealed", fields: ["subject", "body"], id: "id" }, "mail:note": { table: "notes", fields: ["subject", "body"] } });
+    expect(gen("e2ee.d.ts")).toContain("export declare const e2eeManifest: E2eeClientManifest;");
+  });
+
   it("an e2ee mutation over a table without .e2ee() fails codegen", async () => {
     writeFileSync(join(project.dir, "bad.ts"), `import { mutation } from "./_generated/server";\n// @ts-expect-error not an .e2ee() table\nexport const bad = mutation({ e2ee: { table: "mailboxes" }, handler: () => null });\n`);
     await expect(codegen(project)).rejects.toThrow(/bad:bad: e2ee.table mailboxes is not a table declared with \.e2ee\(\)/);
