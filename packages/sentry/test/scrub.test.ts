@@ -98,4 +98,29 @@ describe("E2EE scrubbing at ingest", () => {
     expect(out).not.toContain("LEAKDEEP");
     expect(out).toContain("[Truncated]");
   });
+
+  // Second review round: escaped markers in serialized strings, and linear time on hostile 1 MiB events (ReDoS).
+  it("an envelope serialized twice (escaped marker) is redacted, not passed through", () => {
+    const e = scrubE2ee({ message: JSON.stringify({ payload: JSON.stringify({ __e2ee: 1, ct: "CIPHERTEXTX" }) }), deeper: JSON.stringify(JSON.stringify(JSON.stringify({ __e2ee: 1, ct: "CIPHERTEXTY" }))) });
+    const out = JSON.stringify(e);
+    expect(out).not.toContain("CIPHERTEXTX");
+    expect(out).not.toContain("CIPHERTEXTY");
+  });
+
+  it("stays linear on hostile input: fragments without a key, blind-index runs, nested objects, backslash runs", () => {
+    const MiB = 1024 * 1024;
+    const hostile = [
+      "#".repeat(MiB),
+      "%23a".repeat(MiB / 4),
+      "_bi_".repeat(MiB / 4),
+      "{".repeat(MiB / 2) + "}".repeat(MiB / 2) + '"__e2ee":',
+      "\\".repeat(MiB / 2) + "__e2ee",
+      `#k${"=".repeat(MiB)}`,
+    ];
+    for (const h of hostile) {
+      const t = performance.now();
+      scrubE2ee({ message: h, extra: { [h.slice(0, 1000)]: h } });
+      expect(performance.now() - t, h.slice(0, 12)).toBeLessThan(1500);
+    }
+  });
 });

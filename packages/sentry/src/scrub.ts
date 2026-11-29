@@ -18,18 +18,25 @@ export const FILTERED = "[Filtered]";
 export const TRUNCATED = "[Truncated]";
 const MAX_DEPTH = 64;
 
-/** Anything that may need scrubbing, in the serialized event (case-insensitive; false positives only cost a walk). */
-const MARKERS = /_e2ee|_bi_|(?:#|%23)[^"]*?k(?:=|%3D)/i;
+// Every pattern here runs in linear time on attacker-sized input (an event is up to 1 MiB): no unbounded repetition
+// that can backtrack over another one.
 /** A URL fragment (from `#` or `%23` to a quote, a space or the next fragment). */
 const FRAGMENT = /(?:#|%23)[^\s"'<>#]*/gi;
 /** A `k` parameter of a fragment: first (right after `#`/`%23`) or after `&`/`%26`; its value up to the next one. */
 const FRAGMENT_KEY = /(^(?:#|%23)|&|%26)k(?:=|%3D)(?:[^&%\s"'<>#]|%(?!26)[0-9A-Fa-f]{2}|%(?![0-9A-Fa-f]{2}))*/gi;
 /** A blind index written into text: JSON (`"_bi_x":"v"`, escaped or not), logfmt (`_bi_x=v`), YAML-ish (`_bi_x: v`). */
-const BLIND_INDEX = /(_bi_\w+\\?"?\s*[:=]\s*(?:\\?")?)[^\s"\\,;&}\]]+/gi;
-const ENVELOPE_JSON = /"__e2ee"\s*:/i;
+const BLIND_INDEX = /(_bi_\w{1,64}(?:\\{0,8}")? {0,8}[:=] {0,8}(?:\\{0,8}")?)[^\s"\\,;&}\]]+/gi;
+/** An envelope's marker as a JSON key, plain or escaped any number of times (`\"__e2ee\":`, `\\\"__e2ee\\\":`). */
+const ENVELOPE_JSON = /"__e2ee\\{0,8}"\s{0,8}:/i;
 
-/** Whether an event (as its JSON) may hold something to scrub. */
-export const mayHoldE2ee = (json: string): boolean => MARKERS.test(json);
+/**
+ * Whether an event (as its JSON) may hold something to scrub: substring checks only (linear; case-insensitive; a false
+ * positive only costs a walk).
+ */
+export function mayHoldE2ee(json: string): boolean {
+  const j = json.toLowerCase();
+  return j.includes("_e2ee") || j.includes("_bi_") || ((j.includes("#") || j.includes("%23")) && (j.includes("k=") || j.includes("k%3d")));
+}
 
 /** The end (exclusive) of the JSON object that starts at `s[from] === "{"`, or -1 when it does not close. */
 function objectEnd(s: string, from: number): number {
@@ -54,11 +61,11 @@ function redactEnvelopes(s: string): string | null {
   for (let i = s.indexOf("{"); i !== -1 && i < s.length; i = s.indexOf("{", i)) {
     const end = objectEnd(s, i);
     if (end === -1) return ENVELOPE_JSON.test(s.slice(i)) ? null : out + s.slice(at);
-    if (ENVELOPE_JSON.test(s.slice(i, end))) {
-      out += s.slice(at, i) + E2EE_REDACTED;
-      at = end;
-      i = end;
-    } else i++;
+    // Either way past this object: an inner one holds a marker only if the outer one does (linear overall).
+    if (ENVELOPE_JSON.test(s.slice(i, end))) out += s.slice(at, i) + E2EE_REDACTED;
+    else out += s.slice(at, end);
+    at = end;
+    i = end;
   }
   return out + s.slice(at);
 }

@@ -76,7 +76,10 @@ request):
 - blind indexes become `"[Filtered]"`: a `_bi_*` key's value, and `_bi_x=…`, `"_bi_x":"…"` or `_bi_x: …` inside text;
 - a link key in a URL fragment becomes `k=[Filtered]`, plain or percent-encoded, first or not (`#k=`, `#x=1&k=`,
   `%23k%3D`, `%23x%3D1%26k%3D`), in values and in property names;
+- an envelope serialized more than once (escaped marker `\"__e2ee\":`) is redacted with the object that holds it;
 - a subtree deeper than 64 levels becomes `"[Truncated]"` (never passed through unscrubbed).
+
+Every check runs in linear time (substring pre-check, bounded patterns): a hostile 1 MiB event cannot burn the CPU.
 
 The scrubbed event is its JSON shape (class instances as plain objects, as an SDK serializes them). `scrubE2ee` is also
 exported (root and `/client`) to use in an SDK's `beforeSend`. It recognizes these forms, not every encoding an app
