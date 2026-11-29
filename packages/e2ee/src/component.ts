@@ -264,11 +264,18 @@ export const e2eeComponentErrors = defineErrors({
   E2eeBadRequest: { data: v.object({ what: v.string() }), status: 400, message: "e2ee: bad request" },
   /** The grant is not served: missing, revoked, expired, or out of accesses. */
   E2eeGrantUnavailable: { data: v.object({ reason: v.string() }), status: 410, message: "e2ee: grant unavailable" },
+  /**
+   * A write sealed under an epoch older than the scope's current one (`E2ee.epochTriggers`): a mutation queued offline
+   * (or restored after a restart) while the scope rotated, or a removed member writing with a key they kept. Nothing
+   * is written. The client seals the same fields again under `current` (`E2eeClient.reseal`) or drops the call.
+   */
+  E2eeStaleEpoch: { data: v.object({ scope: v.string(), epoch: v.number(), current: v.number() }), status: 409, message: "e2ee: sealed under a superseded epoch" },
 });
 const conflict = (what: string) => e2eeComponentErrors.E2eeConflict({ what });
 const forbidden = (reason: string) => e2eeComponentErrors.E2eeForbidden({ reason });
 const badRequest = (what: string) => e2eeComponentErrors.E2eeBadRequest({ what });
 const unavailable = (reason: string) => e2eeComponentErrors.E2eeGrantUnavailable({ reason });
+const staleEpoch = (scope: string, epoch: number, current: number) => e2eeComponentErrors.E2eeStaleEpoch({ scope, epoch, current });
 
 // ------------------------------------------------------------------------------------------- loose db
 
@@ -1472,6 +1479,31 @@ export class E2ee {
     return rolesOf(this.actor(ctx).actor.role).some((r) => this.admins.includes(r));
   }
 
+  // ---- epochs (PR 6)
+
+  /**
+   * Triggers (`defineTriggers({ ...e2ee.epochTriggers(["messages"]) })`) refusing, in the write's own transaction, an
+   * envelope sealed under an epoch older than its scope's current one in the org's chain (`E2eeStaleEpoch { scope,
+   * epoch, current }`, 409): a mutation sealed offline (or restored after a restart) before a rotation, or a member
+   * removed since who kept the old key. Checked on insert and on every update that writes a NEW envelope (another
+   * `iv` or `kc`); an update that only changes clear metadata (`folder`, `readAt`) of a document sealed before the
+   * rotation keeps passing. A scope the chain does not publish (`user:<id>`) is not checked; a shard with no org
+   * (`orgId(ctx)` finds none) refuses (`E2eeForbidden { org }`): the guard never passes a write it cannot check.
+   */
+  epochTriggers<const T extends string>(tables: readonly T[]): { [K in T]: (ctx: HelperCtx, change: { operation: string; oldDoc: Record<string, unknown> | null; newDoc: Record<string, unknown> | null }) => void } {
+    const check = (ctx: HelperCtx, change: { operation: string; oldDoc: Record<string, unknown> | null; newDoc: Record<string, unknown> | null }) => {
+      const env = change.newDoc?._e2ee as { scope?: unknown; epoch?: unknown; iv?: unknown; kc?: unknown } | undefined | null;
+      if (!env) return;
+      const old = change.oldDoc?._e2ee as { iv?: unknown; kc?: unknown; epoch?: unknown } | undefined | null;
+      // The same envelope (a metadata patch): sealed when its epoch was current, or refused then.
+      if (old && old.epoch === env.epoch && sameBytes(old.iv, env.iv) && sameBytes(old.kc, env.kc)) return;
+      if (typeof env.scope !== "string" || typeof env.epoch !== "number") return;
+      const cur = ctx.runQuery(this.component.org.scopePublicKey, { orgId: this.orgId(ctx), scope: env.scope }) as { epoch: number } | null;
+      if (cur && env.epoch < cur.epoch) throw staleEpoch(env.scope, env.epoch, cur.epoch);
+    };
+    return Object.fromEntries(tables.map((t) => [t, check])) as { [K in T]: typeof check };
+  }
+
   // ---- org sigchain
 
   /**
@@ -1703,3 +1735,5 @@ export class E2ee {
     return id ? db.get(id) : null;
   }
 }
+
+const sameBytes = (a: unknown, b: unknown): boolean => a instanceof Uint8Array && b instanceof Uint8Array && constantTimeEqual(a, b);
