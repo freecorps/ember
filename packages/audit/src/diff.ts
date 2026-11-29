@@ -7,6 +7,8 @@
 // longer exists (a delete, or a field removed). Values are Ember values (`v.any()`: bigint and bytes included).
 
 import { encodeJson, encodeJsonStable } from "@freecorps/ember-values";
+import { isE2eeEnvelope } from "@freecorps/ember-server/e2ee-envelope";
+import { e2eeAuditSummary, summarizeEnvelopes } from "./e2ee.ts";
 
 export const REDACTED = "[redacted]";
 export const TRUNCATED = "[truncated]";
@@ -27,6 +29,8 @@ export interface DiffOptions {
   redact?: readonly string[];
   /** Byte cap of the diff (default 4096, at most 64 KiB). */
   maxBytes?: number;
+  /** Envelopes nested anywhere in a value are recorded as their summaries (`e2eeAuditRedactor`; `_e2ee` always is). */
+  envelopes?: boolean;
 }
 
 export interface DiffResult {
@@ -59,14 +63,20 @@ export function auditDiff(oldDoc: Record<string, unknown> | null, newDoc: Record
     const b = newDoc?.[k];
     if (a === undefined && b === undefined) continue;
     if (a !== undefined && b !== undefined && same(a, b)) continue;
-    const red = o.redact?.includes(k);
+    const red = o.redact?.includes(k) || k.startsWith("_bi_");
     const c: FieldChange = {};
-    if (a !== undefined) c.from = red ? REDACTED : a;
-    if (b !== undefined) c.to = red ? REDACTED : b;
+    if (a !== undefined) c.from = red ? REDACTED : stored(k, a, o);
+    if (b !== undefined) c.to = red ? REDACTED : stored(k, b, o);
     diff[k] = c;
   }
   if (oldDoc && newDoc && !Object.keys(diff).length) return null;
   return capDiff(diff, o.maxBytes);
+}
+
+/** What a row keeps of a field's value: `_e2ee` as its summary (never the ciphertext), nested envelopes when asked. */
+function stored(k: string, x: unknown, o: DiffOptions): unknown {
+  if (k === "_e2ee") return isE2eeEnvelope(x) ? e2eeAuditSummary(x) : REDACTED;
+  return o.envelopes ? summarizeEnvelopes(x) : x;
 }
 
 /** Fits a diff in `maxBytes`: whole changes while they fit, then `"[truncated]"` values, then the rest left out. */

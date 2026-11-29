@@ -37,6 +37,7 @@ export {
   type AuditOp,
 } from "./component.ts";
 export { auditDiff, capDiff, DEFAULT_MAX_DIFF_BYTES, MAX_DIFF_BYTES, REDACTED, TRUNCATED, type Diff, type DiffOptions, type DiffResult, type FieldChange } from "./diff.ts";
+export { e2eeAuditRedactor, e2eeAuditSummary, isE2eeSystemField, summarizeEnvelopes, type E2eeAuditOptions, type E2eeAuditSummary } from "./e2ee.ts";
 export { archiveKey, gunzipNdjson, gzipNdjson, ndjsonStream, type R2BucketLike } from "./archive.ts";
 
 type RecordArgs = { table: string; docId: string; op: "insert" | "update" | "delete"; diff: unknown; truncated?: boolean; omitted?: number };
@@ -103,7 +104,7 @@ export function auditTriggers<const T extends string>(component: AuditComponentA
   for (const table of Object.keys(o.tables) as T[]) {
     const spec = o.tables[table];
     const opts: DiffOptions & { ops?: ReadonlyArray<string> } = spec === true ? {} : spec;
-    const diffOpts: DiffOptions = { ...(opts.fields ? { fields: opts.fields } : {}), ...(opts.ignore ? { ignore: opts.ignore } : {}), ...(opts.redact ? { redact: opts.redact } : {}), ...(o.maxDiffBytes !== undefined ? { maxBytes: o.maxDiffBytes } : {}) };
+    const diffOpts: DiffOptions = { ...(opts.fields ? { fields: opts.fields } : {}), ...(opts.ignore ? { ignore: opts.ignore } : {}), ...(opts.redact ? { redact: opts.redact } : {}), ...(opts.envelopes ? { envelopes: true } : {}), ...(o.maxDiffBytes !== undefined ? { maxBytes: o.maxDiffBytes } : {}) };
     out[table] = (ctx, change) => {
       if (opts.ops && !opts.ops.includes(change.operation)) return;
       const d = auditDiff(change.oldDoc as Record<string, unknown> | null, change.newDoc as Record<string, unknown> | null, diffOpts);
