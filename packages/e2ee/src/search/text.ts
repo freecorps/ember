@@ -121,18 +121,26 @@ function spans(text: string, q: CompiledQuery): Span[] {
       i += ch.length;
     }
     at.push(text.length);
+    // Knuth-Morris-Pratt over the folded code points: O(text + needle) whatever both are (a long pasted query against
+    // long candidates, every one a hybrid search re-checks), the leftmost non-overlapping matches, mapped back to the
+    // text's UTF-16 offsets (`at`).
+    const fail = new Array<number>(needle.length).fill(0);
+    for (let q2 = 1, k = 0; q2 < needle.length; q2++) {
+      while (k > 0 && needle[q2] !== needle[k]) k = fail[k - 1]!;
+      if (needle[q2] === needle[k]) k++;
+      fail[q2] = k;
+    }
     let from = 0;
-    for (let k = 0; k + needle.length <= hay.length; ) {
-      let ok = true;
-      for (let j = 0; j < needle.length && ok; j++) ok = hay[k + j] === needle[j];
-      if (!ok) {
-        k++;
-        continue;
-      }
+    for (let p = 0, j = 0; p < hay.length; p++) {
+      while (j > 0 && hay[p] !== needle[j]) j = fail[j - 1]!;
+      if (hay[p] === needle[j]) j++;
+      if (j < needle.length) continue;
+      const k = p + 1 - needle.length;
       if (at[k]! > from) out.push({ start: from, end: at[k]!, match: false });
-      out.push({ start: at[k]!, end: at[k + needle.length]!, match: true });
-      from = at[k + needle.length]!;
-      k += needle.length;
+      out.push({ start: at[k]!, end: at[p + 1]!, match: true });
+      from = at[p + 1]!;
+      // Non-overlapping: the next match starts after this one.
+      j = 0;
     }
     if (from < text.length) out.push({ start: from, end: text.length, match: false });
     return out;

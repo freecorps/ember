@@ -445,7 +445,7 @@ describe("the persistent index (N5, N7, Mira, CodeRabbit)", () => {
     // B loaded the checkpoint A replaced: it reuses nothing of it (A may have deleted those blobs).
     const pb = image(1);
     pb[4096] = 7;
-    expect(await b.save(pb)).toEqual({ pages: 3, written: 3 });
+    expect(await b.save(pb)).toEqual({ pages: 3, written: 3, cleanup: "done" });
     const back = (await open().load())!;
     expect(back[0]).toBe(1);
     expect(back[4096]).toBe(7);

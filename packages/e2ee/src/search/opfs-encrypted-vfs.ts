@@ -10,16 +10,27 @@
  * Each page's AAD binds `(name, i, ver, id)`, and the manifest (itself authenticated) binds every page's version, id
  * and the SHA-256 of its blob: a page moved, replayed from another version or swapped with another file fails. A
  * checkpoint rewrites only the pages whose plaintext changed (their digests are kept in RAM, never on disk), each to a
- * NEW blob (never one a committed manifest names), then the manifest, then deletes every blob of the index no manifest
- * of its own names: a crash, or a failure, in between leaves the previous checkpoint whole. Writers are exclusive:
- * `load` and `save` run under a lock per index (`navigator.locks` when there is one, or `lock`), and a save that finds
- * another writer's manifest (another tab checkpointed since) rewrites every page instead of reusing its own.
+ * NEW blob (never one a committed manifest names), then the manifest, then removes the blobs it superseded: a crash,
+ * or a failure, in between leaves the previous checkpoint whole. A cleanup that fails after the manifest is published
+ * does not fail the save (the checkpoint IS published): `save` resolves `{ cleanup: "failed" }` and the next save
+ * removes them. Writers:
+ * - with a lock per index (`navigator.locks`, every browser with OPFS; or `lock`), `load` and `save` are exclusive: a
+ *   save that finds another writer's manifest (another tab checkpointed since) rewrites every page instead of reusing
+ *   its own, and the cleanup removes every blob of the index the manifest does not name (a failed save's, a crashed
+ *   writer's, another tab's superseded ones);
+ * - without one (`lock: null`, or no `navigator.locks`), saves are last-writer-wins and the cleanup never removes a
+ *   blob another writer's manifest may name: a writer reuses only pages it wrote itself, and removes only blobs it
+ *   wrote or loaded, superseded, and not named by the manifest it reads back right before (another tab's, published or
+ *   being written, and a crashed writer's stay until a save under a lock or `destroy()`). A load that meets a blob
+ *   removed under it fails (`E2eeDecryptFailed`): `destroy()` and backfill, never a wrong index.
  *
  * Not detected: a manifest replayed as a whole with its own pages (the disk rolled back to an older checkpoint). The
  * index comes back older: edits revert until the incremental updates or a backfill write the newer versions, and
- * DOCUMENTS DELETED SINCE COME BACK in local search until a delete reaches the index (an incremental `removed`, a
- * `complete` feed that no longer lists them); a backfill never removes them. Where that matters, `destroy()` the
- * persisted index and backfill again instead of restoring.
+ * DOCUMENTS DELETED SINCE COME BACK in local search until a delete reaches the index: an incremental `removed`, or a
+ * `complete` feed that no longer lists them AFTER one that did in the same session (a complete feed removes the ids of
+ * the last snapshot it applied, its baseline; after a restart it has none, so its first snapshot removes nothing). A
+ * backfill never removes them. Where that matters, `destroy()` the persisted index and backfill again instead of
+ * restoring.
  *
  * Deviation from §8.2 ("VFS cifrado por página"): this is a checkpointed image, not a live SQLite VFS. SQLite still
  * runs on `:memory:` (the default path, unchanged); the persistence is a periodic, page-granular, encrypted snapshot
@@ -48,8 +59,11 @@ export interface BlobStore {
 export interface EncryptedIndexStore {
   /** The image of the last checkpoint (decrypted, in RAM: the caller imports then zeroizes it), or null. */
   load(): Promise<Uint8Array | null>;
-  /** Seals and writes the pages of `image` that changed since the last load / save. */
-  save(image: Uint8Array): Promise<{ pages: number; written: number }>;
+  /**
+   * Seals and writes the pages of `image` that changed since the last load / save, then publishes the manifest.
+   * Resolved: published. `cleanup: "failed"`: the superseded blobs could not all be removed (retried by the next save).
+   */
+  save(image: Uint8Array): Promise<{ pages: number; written: number; cleanup: "done" | "failed" }>;
   /** Zeroizes the key (a lock): every later call fails. */
   forget(): void;
   /** Removes every blob of this index. */
@@ -86,9 +100,9 @@ type Manifest = { v: 1; size: number; pageSize: number; pages: { ver: number; id
 
 /** A lock per index name (exclusive writers): `navigator.locks` when the platform has one, else none. */
 type Lock = <T>(name: string, f: () => Promise<T>) => Promise<T>;
-const platformLock: Lock = (n, f) => {
+const platformLock = (): Lock | null => {
   const locks = (globalThis as { navigator?: { locks?: { request(n: string, f: () => Promise<unknown>): Promise<unknown> } } }).navigator?.locks;
-  return locks ? (locks.request(`ember-e2ee-search:${n}`, f) as Promise<Awaited<ReturnType<typeof f>>>) : f();
+  return locks ? (n, f) => locks.request(`ember-e2ee-search:${n}`, f) as Promise<Awaited<ReturnType<typeof f>>> : null;
 };
 const ID = /^[0-9a-f]{16}$/;
 
@@ -96,7 +110,15 @@ const ID = /^[0-9a-f]{16}$/;
  * The encrypted persistence of the index `name` in `blobs` under `key` (32 bytes, copied; zeroize yours). Pass it to
  * `serveMemoryFts(self, open, { persistence: (key) => persistentEncryptedIndex({ blobs, key, name }) })`.
  */
-export function persistentEncryptedIndex(o: { blobs: BlobStore; key: Uint8Array; name: string; pageSize?: number; provider?: CryptoProvider; lock?: Lock }): EncryptedIndexStore {
+export function persistentEncryptedIndex(o: {
+  blobs: BlobStore;
+  key: Uint8Array;
+  name: string;
+  pageSize?: number;
+  provider?: CryptoProvider;
+  /** The exclusive lock per index (default `navigator.locks`); null: none (the cleanup of the module comment). */
+  lock?: Lock | null;
+}): EncryptedIndexStore {
   assertBytes(o.key, 32, "key");
   if (typeof o.name !== "string" || !NAME.test(o.name)) throw invalidInput("search", "format");
   const pageSize = o.pageSize ?? SEARCH_INDEX_PAGE_SIZE;
@@ -112,7 +134,12 @@ export function persistentEncryptedIndex(o: { blobs: BlobStore; key: Uint8Array;
   let state: { ver: number; id: string; plain: Bytes; h: string }[] = [];
   /** The hash of the manifest blob `state` belongs to (null: none yet): another writer's means `state` is not reusable. */
   let known: string | null = null;
-  const lock = o.lock ?? platformLock;
+  const lock = o.lock === undefined ? platformLock() : o.lock;
+  const exclusive = lock !== null;
+  const locked_ = <T>(f: () => Promise<T>): Promise<T> => (lock ? lock(name, f) : f());
+  /** Without a lock: the blobs this store wrote (it alone may reuse them) and those of manifests it loaded. */
+  const owned = new Set<string>();
+  const loaded = new Set<string>();
   const drop = (xs: typeof state) => {
     for (const p of xs) if (!state.includes(p)) zeroize(p.plain);
   };
@@ -132,9 +159,18 @@ export function persistentEncryptedIndex(o: { blobs: BlobStore; key: Uint8Array;
     return aesGcmDecrypt(key, b.subarray(0, GCM_IV_LENGTH), b.subarray(GCM_IV_LENGTH), aad, opts);
   };
 
+  /** The blobs the manifest on disk names (another writer's, published since). Unreadable: refused (nothing removed). */
+  const namedOnDisk = async (): Promise<Set<string>> => {
+    const m = await o.blobs.get(`${name}.m`);
+    if (!m) return new Set();
+    const manifest = JSON.parse(fromUtf8(await open(manifestKey, m, manifestAad))) as Manifest;
+    if (!Array.isArray(manifest.pages)) throw decryptFailed({ stage: "search" });
+    return new Set(manifest.pages.map((p, i) => blob(i, p.ver, p.id)));
+  };
+
   return {
     load: () =>
-      lock(name, async () => {
+      locked_(async () => {
         live();
         const m = await o.blobs.get(`${name}.m`);
         if (!m) return null;
@@ -162,13 +198,15 @@ export function persistentEncryptedIndex(o: { blobs: BlobStore; key: Uint8Array;
           throw e;
         }
         for (const p of state) zeroize(p.plain);
-        state = next;
+        // Without a lock, pages another writer wrote are never reused (only it knows when it removes them).
+        state = exclusive ? next : (drop(next), []);
+        if (!exclusive) next.forEach((p, i) => loaded.add(blob(i, p.ver, p.id)));
         known = hex(sha256(m));
         return image;
       }),
 
     save: (image) =>
-      lock(name, async () => {
+      locked_(async () => {
         live();
         // Another writer (another tab) published since `state` was read: none of its pages is reused.
         const cur = await o.blobs.get(`${name}.m`);
@@ -197,6 +235,7 @@ export function persistentEncryptedIndex(o: { blobs: BlobStore; key: Uint8Array;
             const b = await seal(pageKey, page, pageAad(i, ver, id));
             live();
             // A new blob: never one the committed manifest names (an interrupted save leaves it whole).
+            owned.add(blob(i, ver, id));
             await o.blobs.put(blob(i, ver, id), b);
             entry.h = hex(sha256(b));
             written++;
@@ -216,10 +255,27 @@ export function persistentEncryptedIndex(o: { blobs: BlobStore; key: Uint8Array;
           drop(next);
           throw e;
         }
-        // Every blob of this index the manifest does not name: the superseded pages, a failed save's, another tab's.
+        // Published. What follows is cleanup: its failure is reported, never the save's (the next save retries it).
         const keep = new Set(next.map((p, i) => blob(i, p.ver, p.id)));
-        for (const f of await o.blobs.list()) if (f.startsWith(`${name}.p`) && !keep.has(f)) await o.blobs.delete(f);
-        return { pages: n, written };
+        let cleanup: "done" | "failed" = "done";
+        try {
+          if (exclusive) {
+            // Every blob of this index the manifest does not name: the superseded pages, a failed save's, another tab's.
+            for (const f of await o.blobs.list()) if (f.startsWith(`${name}.p`) && !keep.has(f)) await o.blobs.delete(f);
+          } else {
+            // Only blobs no other writer may name: written or loaded here, superseded, and not in the manifest on disk.
+            const named = await namedOnDisk();
+            for (const f of [...owned, ...loaded]) {
+              if (keep.has(f) || named.has(f)) continue;
+              await o.blobs.delete(f);
+              owned.delete(f);
+              loaded.delete(f);
+            }
+          }
+        } catch {
+          cleanup = "failed";
+        }
+        return { pages: n, written, cleanup };
       }),
 
     forget() {
@@ -231,11 +287,13 @@ export function persistentEncryptedIndex(o: { blobs: BlobStore; key: Uint8Array;
     },
 
     destroy: () =>
-      lock(name, async () => {
+      locked_(async () => {
         for (const f of await o.blobs.list()) if (f === `${name}.m` || f.startsWith(`${name}.p`)) await o.blobs.delete(f);
         for (const p of state) zeroize(p.plain);
         state = [];
         known = null;
+        owned.clear();
+        loaded.clear();
       }),
   };
 }

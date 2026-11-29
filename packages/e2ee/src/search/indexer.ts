@@ -91,6 +91,11 @@ export class SearchIndexer {
    */
   private readonly shown = new Map<string, { version: number; ids: Set<string> }>();
   /**
+   * The complete snapshot of each subscription in progress: the next one waits for it (its diff against `shown` and
+   * the baseline it publishes are one step, never interleaved with another snapshot of the same subscription).
+   */
+  private readonly completing = new Map<string, Promise<unknown>>();
+  /**
    * The last update of each subscription (the WIRE value: envelopes and the server's documents in clear; a decrypted
    * one is refused), indexed again on the next unlock of the SAME identity: an update received while locked, or the
    * window a lock purged. Cleared on every lock but a plain `lock()` (sign-out, `authExpired`, an identity change,
@@ -175,6 +180,17 @@ export class SearchIndexer {
   }
 
   /**
+   * The index was purged under this indexer (a COMMIT that failed, a refused image, a Worker's own purge, another
+   * indexer of the same database): what it held is gone, so is what this indexer knew of it (the deletion baselines,
+   * the backfill: `idle`, `partial`; backfill again from the start).
+   */
+  private lost(): void {
+    this.epoch++;
+    this.shown.clear();
+    this.set(IDLE);
+  }
+
+  /**
    * Decrypts a batch and hands it to the index (see the module comment): `dropped` when a lock (or a purge) came
    * while it was decrypted, or while locked. A document the plugin refuses (forged) fails the batch, as on read.
    */
@@ -198,7 +214,7 @@ export class SearchIndexer {
       throw e;
     }
     // ---- synchronous section: the generation checks and the hand-over to the index, no await in between.
-    if (eg !== this.e2ee.generation || this.e2ee.locked || fg !== this.fts.generation || epoch !== this.epoch) return none;
+    if (eg !== this.e2ee.generation || this.e2ee.locked || fg !== this.fts.generation || epoch !== this.epoch) return this.stale(eg, fg, epoch, none);
     const ops: FtsOp[] = [];
     for (const d of Array.isArray(decoded) ? decoded : []) if (isObj(d) && typeof d._id === "string") ops.push(this.put(d, b.version));
     for (const id of b.removed ?? []) if (typeof id === "string") ops.push({ op: "delete", id, version: b.version });
@@ -206,9 +222,15 @@ export class SearchIndexer {
     // ---- end of the section.
     const r = await applied;
     // A lock while the index applied it (a Worker port answers later): purged after it, so it is not in the index.
-    if (eg !== this.e2ee.generation || this.e2ee.locked || fg !== this.fts.generation || epoch !== this.epoch) return none;
+    if (eg !== this.e2ee.generation || this.e2ee.locked || fg !== this.fts.generation || epoch !== this.epoch) return this.stale(eg, fg, epoch, none);
     if (!r.dropped) void this.refresh(epoch);
     return others ? { ...r, skipped: r.skipped + others } : r;
+  }
+
+  /** A batch the checks dropped: when only the index's generation moved (no lock, no purge of ours), it was lost. */
+  private stale(eg: number, fg: number, epoch: number, none: FtsApplied): FtsApplied {
+    if (epoch === this.epoch && eg === this.e2ee.generation && !this.e2ee.locked && fg !== this.fts.generation) this.lost();
+    return none;
   }
 
   private ofTable(d: unknown): boolean {
@@ -266,22 +288,32 @@ export class SearchIndexer {
     }
     const docs: unknown[] = [];
     collect(u.value, (d) => this.ofTable(d), docs);
-    let removed: string[] | undefined;
-    let now: Set<string> | undefined;
     const epoch = this.epoch;
-    if (o.complete) {
-      now = new Set(docs.map((d) => (d as { _id: string })._id));
-      const before = this.shown.get(key);
-      // An older snapshot than the baseline deletes nothing and does not replace it (the newer one stands).
-      if (before && u.version >= before.version) removed = [...before.ids].filter((id) => !now!.has(id));
-    }
-    return this.ingest({ docs, version: u.version, shard: u.shard, fn: u.fn, ...(removed?.length ? { removed } : {}) }).then((r) => {
-      // The baseline moves only once the index APPLIED this snapshot (dropped or failed: the next one diffs against
-      // the last applied one again, so its deletions are retried), and never back to an older version.
-      const cur = this.shown.get(key);
-      if (now && !r.dropped && epoch === this.epoch && (!cur || cur.version <= u.version)) this.shown.set(key, { version: u.version, ids: now });
-      return r;
+    if (!o.complete) return this.ingest({ docs, version: u.version, shard: u.shard, fn: u.fn });
+    // A complete snapshot runs after the previous one of its subscription (diff, apply, baseline): one that overlapped
+    // it would diff against a baseline that one has not published yet, and miss its deletions.
+    const run = (this.completing.get(key) ?? Promise.resolve()).then(() => this.complete(key, u, docs, epoch));
+    const tail = run.then(noop, noop);
+    this.completing.set(key, tail);
+    void tail.then(() => {
+      if (this.completing.get(key) === tail) this.completing.delete(key);
     });
+    return run;
+  }
+
+  private async complete(key: string, u: { shard: string; fn: string; version: number }, docs: unknown[], epoch: number): Promise<FtsApplied> {
+    // A lock (or a purge) while it waited: dropped, as a batch decrypted across one.
+    if (epoch !== this.epoch) return { applied: 0, skipped: docs.length, dropped: true };
+    const now = new Set(docs.map((d) => (d as { _id: string })._id));
+    const before = this.shown.get(key);
+    // Older than the snapshot already applied: ignored (it deletes nothing, writes nothing, and the newer baseline stands).
+    if (before && u.version < before.version) return { applied: 0, skipped: docs.length, dropped: false };
+    const removed = before ? [...before.ids].filter((id) => !now.has(id)) : [];
+    const r = await this.ingest({ docs, version: u.version, shard: u.shard, fn: u.fn, ...(removed.length ? { removed } : {}) });
+    // The baseline moves only once the index APPLIED this snapshot (dropped or failed: the next one diffs against the
+    // last applied one again, so its deletions are retried).
+    if (!r.dropped && epoch === this.epoch) this.shown.set(key, { version: u.version, ids: now });
+    return r;
   }
 
   /**
@@ -307,7 +339,13 @@ export class SearchIndexer {
         const page = await fetchPage(cursor);
         if (epoch !== this.epoch) return this.st;
         if (typeof page.total === "number") this.set({ totalCount: page.total });
-        await this.ingest(page);
+        const r = await this.ingest(page);
+        // A page the index did not take (a lock, or the index purged under it: `lost`): never `ready` over it. The
+        // status stays partial; a new backfill starts from the beginning (what was purged is indexed again).
+        if (r.dropped) {
+          if (epoch === this.epoch) this.set({ state: "idle", partial: true });
+          return this.st;
+        }
         cursor = page.cursor;
         if (cursor === null) break;
         // The main thread breathes between pages.
@@ -353,6 +391,7 @@ export class SearchIndexer {
 }
 
 const CLOSED = "\u0000closed";
+const noop = (): void => undefined;
 const ownerOf = (userId: string | null, orgId: string | null, chainGen: number | null): string => `${userId ?? ""}\u0000${orgId ?? ""}\u0000${chainGen ?? ""}`;
 
 /** Refuses (`E2eeInvalidInput { search }`) a value holding a document this client decrypted (`e2eeMeta(d).encrypted`). */

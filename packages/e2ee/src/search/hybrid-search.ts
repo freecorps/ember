@@ -106,7 +106,10 @@ export class HybridSearch {
     const [local, server] = await Promise.all([
       ix.search(text, { filters, limit }),
       this.o.server
-        ? this.o.server({ text, filters, limit }).then(
+        ? // In a continuation: a callback that throws synchronously fails the server side only, as a rejection does.
+          Promise.resolve({ text, filters, limit })
+            .then((x) => this.o.server!(x))
+            .then(
             (x) => (Array.isArray(x) ? x : []),
             (e: unknown) => ((serverError = { e }), [] as unknown[]),
           )

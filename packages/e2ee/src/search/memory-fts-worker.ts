@@ -38,7 +38,7 @@ export interface FtsPort {
    */
   openPersistence?(key: Uint8Array): Promise<{ restored: boolean }>;
   /** Writes the changed pages of the image, encrypted (nothing when persistence is not open). */
-  checkpoint?(): Promise<{ pages: number; written: number } | null>;
+  checkpoint?(): Promise<{ pages: number; written: number; cleanup?: "done" | "failed" } | null>;
   close?(): void;
 }
 
@@ -51,7 +51,7 @@ export interface FtsPort {
  */
 export function inlineFts(sql: FtsSql, o: MemoryFtsOptions & { persistence?: (key: Uint8Array) => EncryptedIndexStore; reopen?: () => FtsSql | Promise<FtsSql> } = {}): FtsPort & { readonly core: MemoryFts } {
   // A wipe (also one a purge reached inside a batch runs, after its rollback) attaches a new connection.
-  const core = new MemoryFts(sql, { ...(o.onWrite ? { onWrite: o.onWrite } : {}), ...(o.reopen ? { onWipe: () => reattach() } : {}) });
+  const core = new MemoryFts(sql, { ...(o.onWrite ? { onWrite: o.onWrite } : {}), ...(o.reopen ? { onWipe: () => void reattach().catch(() => undefined) } : {}) });
   const names = new Set<string>();
   let store: EncryptedIndexStore | null = null;
   // Persistence steps are async: run in order with each other, and a purge drops the key first.
@@ -71,22 +71,37 @@ export function inlineFts(sql: FtsSql, o: MemoryFtsOptions & { persistence?: (ke
       if (gate === mine) gate = null;
     });
   };
+  // Still detached once the gate opened (a reopen that failed): opened again now, its failure the call's. A call
+  // never runs against a wiped connection, and a failed reopen is retried by the next call.
+  const ready = (): Promise<void> | undefined => (core.detached && o.reopen ? reattach() : undefined);
   const run = <T>(f: () => T): Promise<T> => {
-    if (gate) return gate.then(f);
+    if (gate) return gate.then(ready).then(f);
+    const r = ready();
+    if (r) return r.then(f);
     try {
       return Promise.resolve(f());
     } catch (e) {
       return Promise.reject(e);
     }
   };
-  const reattach = () => {
-    if (!core.detached || !o.reopen) return;
+  // One reopen at a time (shared by every call waiting for it).
+  let opening: Promise<void> | null = null;
+  const reattach = (): Promise<void> => {
+    if (!core.detached || !o.reopen) return Promise.resolve();
+    if (opening) return opening;
     const open = o.reopen;
-    hold(
-      Promise.resolve()
-        .then(open)
-        .then((next) => core.attach(next)),
-    );
+    const p = Promise.resolve()
+      .then(open)
+      .then((next) => {
+        if (core.detached) core.attach(next);
+      });
+    opening = p;
+    const done = () => {
+      if (opening === p) opening = null;
+    };
+    p.then(done, done);
+    hold(p);
+    return p;
   };
   return {
     core,
@@ -119,7 +134,14 @@ export function inlineFts(sql: FtsSql, o: MemoryFtsOptions & { persistence?: (ke
             const job = serial(async () => {
               if (gen !== core.generation) throw fail("E2eeLocked", { reason: "cancelled" });
               const s = o.persistence!(key);
-              const image = await s.load();
+              let image: Uint8Array | null;
+              try {
+                image = await s.load();
+              } catch (e) {
+                // Not kept (nothing to purge it later): the keys it derived go now.
+                s.forget();
+                throw e;
+              }
               // A purge while loading: nothing restored, the key dropped.
               if (gen !== core.generation || core.detached) {
                 image?.fill(0);
@@ -178,7 +200,8 @@ type Request =
   | { id: number; op: "persist"; key: Uint8Array }
   | { id: number; op: "checkpoint" };
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
-type Reply = { id: number; ok: true; value: unknown } | { id: number; ok: false; code?: string; data?: unknown };
+/** `g`: the index's generation once the request ran (a purge the Worker ran itself, a refused image, a failed COMMIT). */
+type Reply = ({ id: number; ok: true; value: unknown } | { id: number; ok: false; code?: string; data?: unknown }) & { g?: number };
 
 /**
  * The Worker side: runs the index over the SQLite `open` gives (`sqliteWasmFts`), one message at a time, in order.
@@ -235,6 +258,7 @@ export function serveMemoryFts(endpoint: FtsEndpoint, open: () => FtsSql | Promi
         // Only this package's errors cross (fixed messages, closed labels): anything else as a bare failure.
         reply = isE2eeError(err) ? { id: m.id, ok: false, code: err.code, data: err.data } : { id: m.id, ok: false };
       }
+      if (port) reply.g = port.generation;
       endpoint.postMessage(reply);
     });
   });
@@ -250,6 +274,9 @@ export function memoryFtsWorker(endpoint: FtsEndpoint & { terminate?(): void }):
     const w = typeof r === "object" && r !== null ? waiting.get(r.id) : undefined;
     if (!w) return;
     waiting.delete(r.id);
+    // The Worker purged on its own (a refused image, a failed COMMIT): its generation is the one batches must carry.
+    // Never back (an older reply does not undo a purge posted since: that one's reply brings a newer one).
+    if (typeof r.g === "number" && r.g > gen) gen = r.g;
     if (r.ok) w.resolve(r.value);
     else w.reject(rebuild(r.code, r.data));
   });

@@ -140,7 +140,8 @@ export class MemoryFts {
 
   /** Declares an index (idempotent; its tables are made on first use and again after a purge). */
   define(spec: FtsIndexSpec): void {
-    if (typeof spec?.name !== "string" || !NAME.test(spec.name)) throw invalidInput("search", "format");
+    // `sqlite_*` is SQLite's own (reserved: its tables are never created, nor dropped by a purge).
+    if (typeof spec?.name !== "string" || !NAME.test(spec.name) || /^sqlite_/i.test(spec.name)) throw invalidInput("search", "format");
     const tokenizer = spec.tokenizer ?? "unicode61";
     if (tokenizer !== "unicode61" && tokenizer !== "trigram") throw invalidInput("search", "format");
     const prev = this.specs.get(spec.name);
@@ -159,8 +160,7 @@ export class MemoryFts {
 
   private tables(name: string): void {
     if (this.made.has(name)) return;
-    const s = this.spec(name);
-    const tok = s.tokenizer === "trigram" ? "trigram" : "unicode61 remove_diacritics 2";
+    const tok = ftsTokenizer(this.spec(name).tokenizer);
     const t = tablesOf(name);
     const sql = this.db();
     sql.run(`CREATE VIRTUAL TABLE IF NOT EXISTS ${t.fts} USING fts5(text, tokenize='${tok}')`);
@@ -327,9 +327,12 @@ export class MemoryFts {
     }
   }
 
-  /** The database's own tables (not `sqlite_*`), FTS5 virtual tables first (dropping one drops its shadow tables). */
+  /**
+   * The database's own tables (not SQLite's: the literal prefix `sqlite_`, GLOB, where `_` is no wildcard as in LIKE,
+   * so `sqliteMail_docs` is ours), FTS5 virtual tables first (dropping one drops its shadow tables).
+   */
   private ownTables(sql: FtsSql, keep: (name: string) => boolean): string[] {
-    const rows = sql.all(`SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`);
+    const rows = sql.all(`SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'`);
     const names = rows.map((r) => ({ name: r.name as string, virtual: typeof r.sql === "string" && /^CREATE VIRTUAL TABLE/i.test(r.sql) })).filter((r) => keep(r.name));
     return [...names.filter((r) => r.virtual), ...names.filter((r) => !r.virtual)].map((r) => r.name);
   }
@@ -343,9 +346,11 @@ export class MemoryFts {
 
   /**
    * Replaces the database with an image (decrypted by `opfs-encrypted-vfs.ts`) under the current generation. Every
-   * table in it must belong to one of `names` (the indexes defined now): an image holding another index's tables is
-   * refused (`E2eeInvalidInput { search, mismatch }`) and dropped, so no table a later `define` would reuse, nor one
-   * the next purge would miss, is ever installed.
+   * table in it must belong to one of `names` (the indexes defined now), and each index's FTS5 table must use the
+   * tokenizer it is defined with now: an image holding another index's tables, or one built with another tokenizer
+   * (`mail` checkpointed as `unicode61`, defined now as `trigram`), is refused (`E2eeInvalidInput { search, mismatch }`)
+   * and dropped (rebuild it: a backfill), so no table a later `define` would reuse, nor one the next purge would miss,
+   * nor one that would answer with another tokenizer than the server's, is ever installed.
    */
   importImage(image: Uint8Array, names: readonly string[]): void {
     const sql = this.db();
@@ -356,7 +361,16 @@ export class MemoryFts {
     sql.run("PRAGMA secure_delete = ON");
     this.made.clear();
     const own = (t: string) => names.some((n) => OWN_SUFFIXES.some((x) => t === n + x));
-    if (this.ownTables(sql, (t) => !own(t)).length) {
+    const tokenizerOf = (n: string): string | null | undefined => {
+      const r = sql.all(`SELECT sql FROM sqlite_master WHERE name = ?`, [`${n}_fts`])[0];
+      if (!r) return undefined;
+      return typeof r.sql === "string" ? (/tokenize\s*=\s*'([^']*)'/i.exec(r.sql)?.[1] ?? null) : null;
+    };
+    const wrongTokenizer = names.some((n) => {
+      const t = tokenizerOf(n);
+      return t !== undefined && t !== ftsTokenizer(this.spec(n).tokenizer);
+    });
+    if (wrongTokenizer || this.ownTables(sql, (t) => !own(t)).length) {
       this.gen++;
       this.dropAll();
       throw invalidInput("search", "mismatch");
@@ -364,6 +378,9 @@ export class MemoryFts {
     for (const n of names) if (sql.all(`SELECT 1 FROM sqlite_master WHERE name = ?`, [`${n}_docs`]).length) this.made.add(n);
   }
 }
+
+/** The FTS5 `tokenize` argument of a tokenizer (the same in `CREATE VIRTUAL TABLE` and in an image's check). */
+const ftsTokenizer = (t: SearchTokenizer): string => (t === "trigram" ? "trigram" : "unicode61 remove_diacritics 2");
 
 /** The provenance stored with a document: `meta` checked against the closed lists, or the default of its `encrypted`. */
 function provenanceOf(meta: unknown, encrypted: boolean): FtsProvenance {
