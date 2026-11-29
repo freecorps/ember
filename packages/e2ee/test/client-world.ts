@@ -9,7 +9,7 @@ import { FakeEmberServer } from "@freecorps/ember-client/testing";
 import { getCryptoProvider, type CryptoProvider } from "../src/crypto/index.ts";
 import { E2eeKeyring, newScopeSecret, scopePublicKey, type ScopeRef } from "../src/keys.ts";
 import { verifyOrgSigchain, type OrgEvent } from "../src/sigchain.ts";
-import { makeOrg, makeUser, memberKey, orgEvent, pub } from "./chains.ts";
+import { makeOrg, makeUser, memberKey, orgEvent, pub, type TestUser } from "./chains.ts";
 
 export const SHARD = "org:acme";
 
@@ -51,8 +51,8 @@ export const api = anyApi as unknown as {
 };
 
 /** The org, its keys and a fresh verification. `extra` events are appended (admin-signed) before verifying. */
-export function world() {
-  const ana = makeUser("ana");
+export function world(o: { user?: TestUser } = {}) {
+  const ana = o.user ?? makeUser("ana");
   const org = makeOrg("acme", ana);
   orgEvent(org, ana, memberKey(ana));
   const secrets = new Map<string, Uint8Array>();

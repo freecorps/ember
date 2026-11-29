@@ -46,7 +46,7 @@
  *   was obtained, nothing about who wrote the payload;
  * - `"member"`: a `scope-aes-gcm` envelope, ONLY when (1) the org's head was verified with Key Transparency AND
  *   confirmed by the witness (`ktStatus: "verified"`) in a verification STARTED after the envelope was first seen
- *   (`verifyOrg`: the point of completeness), (2) within `maxKtAgeMs` of the STH's time when set, (3) every
+ *   (`verifyOrg`: the point of completeness; a result handed to `unlock` never is one), (2) within `maxKtAgeMs` of the STH's time when set, (3) every
  *   `legacy_import` of the document's `(table, scope)` is covered by that head (`ktCovers`), and (4) the server
  *   proved the pair `(docId, SHA-256(iv ‖ ct ‖ kc))` ABSENT from each of their roots (`legacyProofs`; none needed
  *   when there is no import);
@@ -357,13 +357,17 @@ export class E2eeClient {
 
   /**
    * Unlocks with the keys now in `keyring` for `userId` in the verified `org`. Every value shown is decoded again.
-   * With `org` verified with Key Transparency, its head counts as a verification started NOW (see `verifyOrg`).
+   * Another identity (user, org or generation) than an unlocked one purges first (`unlockGeneration` + 1, cache
+   * gone; the keyring is the caller's). A Key Transparency result passed here is NOT a point of completeness for
+   * provenance (when it was fetched is unknown here): only `verifyOrg` makes one.
    */
   unlock(u: E2eeUnlock): void {
     const org = u?.org;
     if (typeof u?.userId !== "string" || !u.userId || typeof org?.state?.orgId !== "string") throw invalidInput("session", "type");
+    const was = this.session;
+    if (was && (was.userId !== u.userId || was.orgId !== org.state.orgId || was.chainGen !== org.state.chainGen)) this.purge();
     this.session = { userId: u.userId, org, orgId: org.state.orgId, chainGen: org.state.chainGen };
-    this.kt = org.ktStatus !== undefined ? { org, seq: ++this.seq } : null;
+    this.kt = null;
     this.rev++;
     this.emit();
     this.refresh(false);
@@ -414,14 +418,10 @@ export class E2eeClient {
    * the plaintext args of pending mutations' optimistic updates dropped. Idempotent.
    */
   lock(reason: E2eeLockReason = "lock"): void {
-    this.gen++;
     const was = this.session !== null;
+    this.purge();
     this.session = null;
     this.kt = null;
-    for (const e of this.cache.values()) zeroBytes(e.fields);
-    this.cache.clear();
-    this.inflight.clear();
-    this.memo = new WeakMap();
     this.clearing = true;
     try {
       this.keyring.clear();
@@ -438,6 +438,15 @@ export class E2eeClient {
         // ignore
       }
     }
+  }
+
+  /** `unlockGeneration` + 1, the cache purged (its plaintext bytes zeroized), in-flight decryptions dropped. */
+  private purge(): void {
+    this.gen++;
+    for (const e of this.cache.values()) zeroBytes(e.fields);
+    this.cache.clear();
+    this.inflight.clear();
+    this.memo = new WeakMap();
   }
 
   // ------------------------------------------------------------------------------------------ reading
@@ -494,7 +503,11 @@ export class E2eeClient {
       if (t) return this.doc(x, t.name, t.t, call, gen, misses, got);
     } else {
       const t = this.table(x);
-      if (t && !INTERNAL.has(x)) INTERNAL.set(x, { meta: Object.freeze({ encrypted: false, mode: "plaintext", table: t.name, verified: false }) });
+      if (t) {
+        // A "required" table never holds an encrypted field in clear: such a document is the server's forgery.
+        if (t.t.mode === "required" && t.t.fields.some((f) => x[f] !== undefined)) throw invalidEnvelope("shape");
+        if (!INTERNAL.has(x)) INTERNAL.set(x, { meta: Object.freeze({ encrypted: false, mode: "plaintext", table: t.name, verified: false }) });
+      }
     }
     let out: Record<string, unknown> | null = null;
     for (const k of Object.keys(x)) {

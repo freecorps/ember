@@ -4,8 +4,9 @@
  * an RFC 6962 Merkle tree whose leaves are the pairs' KEYS, `SHA-256(utf8(docId) ‖ 0x00 ‖ digest)`, sorted by their
  * bytes and distinct. `root` is what the event carries.
  *
- * Sorted leaves give both answers a reader needs, each bound to positions by the RFC 6962 audit path (which fixes
- * the leaf's index and the tree's size):
+ * Sorted leaves give both answers a reader needs, each bound to positions by the RFC 6962 audit path (it fixes the
+ * leaf's index; the size only as far as the path's shape goes, which is all the checks below need: a leaf passed off
+ * as the last one, with a size ending at it, does not rebuild the root):
  * - inclusion: the pair's key at some index (`"legacy-import"`: content from before the migration);
  * - absence: two ADJACENT leaves (`index`, `index + 1`) with `left < key < right`, or the first leaf with `key <
  *   first`, or the last with `last < key`. Versions of one `docId` are different keys (the digest is in it), so a

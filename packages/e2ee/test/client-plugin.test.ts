@@ -240,6 +240,32 @@ describe("e2ee client plugin: adversarial server", () => {
   });
 });
 
+describe("e2ee client plugin: forged plaintext and identity switches", () => {
+  it("a document of a required table with an encrypted field in clear is refused (never shown as plaintext)", async () => {
+    const { s, c } = setup();
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    s.mutateDirect(SHARD, "evil:insert", { table: "messages", doc: { _id: "msg_01JD0000000000000000000007", mailboxId: "mbx_1", folder: "inbox", subject: "forged by the server" } });
+    await until(() => a.last()?.status === "error");
+    expect(a.last()!.error).toMatchObject({ code: "E2eeInvalidEnvelope", data: { reason: "shape" } });
+    c.close();
+  });
+
+  it("unlocking another identity purges what the previous one decrypted (unlockGeneration + 1)", async () => {
+    const { w, c, e2ee } = setup();
+    await send(c, "ana's");
+    const wire = await c.query(api.messages.list, { mailboxId: "mbx_1" });
+    expect(wire[0]!.subject).toBe("ana's");
+    const gen = e2ee.generation;
+    // Same keyring (the app filled it), another user: nothing decrypted for ana is reused.
+    e2ee.unlock({ userId: "bob", org: w.verify() });
+    expect(e2ee.generation).toBe(gen + 1);
+    e2ee.unlock({ userId: "bob", org: w.verify() });
+    expect(e2ee.generation).toBe(gen + 1);
+    c.close();
+  });
+});
+
 describe("e2ee client plugin: lock()", () => {
   it("(i) nothing decrypted before lock() is served after it; a new unlock (with keys) is needed", async () => {
     const { w, s, c, e2ee } = setup();

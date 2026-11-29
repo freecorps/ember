@@ -1,17 +1,18 @@
 /**
  * `e2eeMultiTab` (PR 5): one unlock for the tabs of an origin, in RAM over a `BroadcastChannel` (Node's, between the
- * "tabs" of this test; Chromium's in test/browser). Skipped where the runtime has no BroadcastChannel.
+ * "tabs" of this test; Chromium's in test/browser). Skipped in workerd.
  *   - a locked tab of the same identity gets the keys sealed to its ephemeral key and unlocks with its OWN org;
  *   - another identity gets nothing;
  *   - `lock()`, sign-out and a direct `keyring.clear()` lock (keys zeroized, cache purged) every tab.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, inject, it } from "vitest";
 import type { QuerySnapshot } from "@freecorps/ember-client";
 import { e2eeClient, type E2eeClient } from "../src/client-plugin.ts";
 import { e2eeMultiTab, type E2eeMultiTab } from "../src/multitab.ts";
 import { api, client, manifest, server, until, world, type Msg } from "./client-world.ts";
 
-const hasBC = typeof (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel === "function";
+// workerd has a BroadcastChannel that delivers nothing between instances (a Worker has no tabs): Node and Chromium only.
+const hasBC = typeof (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel === "function" && inject("runtime") !== "workerd";
 
 function collect<T>() {
   const seen: QuerySnapshot<T>[] = [];

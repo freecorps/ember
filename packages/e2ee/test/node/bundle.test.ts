@@ -33,6 +33,9 @@ async function bundle(entry: string) {
  * PR 9: /kt (the client verifier: sigchains, Merkle, SMT, STHs, the witness client) 45.3 KiB.
  * PR 4 (whole entries): /custody 60.4 KiB (the BIP-39 list is ~6 KiB of it), /custody/worker 13.5 KiB (scrypt
  *   only), /pairing 49.1 KiB, /backup 52.7 KiB, /rn 43.4 KiB (the local slot re-derives device public keys).
+ * PR 5 (whole entries): /client 57.0 KiB (the plugin with sealing, opening, grants and the KT verifier's `ktCovers`),
+ *   /multitab 37.1 KiB (HPKE and the keyring). The plugin's hook in `@freecorps/ember-client` itself is measured
+ *   by packages/client/bench/bundle-size.ts (< 1 KiB gzip without a plugin).
  */
 const KiB = 1024;
 const CEILINGS = {
@@ -49,6 +52,8 @@ const CEILINGS = {
   pairing: 54 * KiB,
   backup: 58 * KiB,
   rn: 48 * KiB,
+  client: 63 * KiB,
+  multitab: 41 * KiB,
 } as const;
 
 const report = (name: string, b: { bytes: number; gzip: number }) => console.log(`${name}: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip (${b.gzip} B)`);
@@ -75,6 +80,8 @@ describe("bundle size", () => {
     ["@freecorps/ember-e2ee/pairing (everything)", `export * from "@freecorps/ember-e2ee/pairing";`, CEILINGS.pairing],
     ["@freecorps/ember-e2ee/backup (everything)", `export * from "@freecorps/ember-e2ee/backup";`, CEILINGS.backup],
     ["@freecorps/ember-e2ee/rn (everything)", `export * from "@freecorps/ember-e2ee/rn";`, CEILINGS.rn],
+    ["@freecorps/ember-e2ee/client (everything)", `export * from "@freecorps/ember-e2ee/client";`, CEILINGS.client],
+    ["@freecorps/ember-e2ee/multitab", `export * from "@freecorps/ember-e2ee/multitab";`, CEILINGS.multitab],
   ] as const)("%s stays under its ceiling", async (name, src, ceiling) => {
     const b = await bundle(src);
     report(name, b);
