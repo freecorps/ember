@@ -100,7 +100,7 @@ import {
 } from "./core.ts";
 import { type KtLogLeaf, type SignedSth } from "./sth.ts";
 import type { MapEntry, SmtNode, SmtStore } from "./smt.ts";
-import { httpWitness, ktWitnessTimeoutMs, type KeyTransparencyWitness } from "./witness.ts";
+import { httpWitness, KT_LEGACY_GRACE_MS, ktWitnessTimeoutMs, type KeyTransparencyWitness } from "./witness.ts";
 
 // ------------------------------------------------------------------------------------------------ config
 
@@ -863,8 +863,10 @@ export const ktFunctions = {
         // fetches the policy (unless it is already retrying) and `kt.relayed` schedules a batch once it sees one.
         const row = logRow(db, a.logId);
         if (row) db.patch(row._id, { scheduled: false, scheduledAt: c.now, gate: bp.gate });
+        // Only a policy not seen yet asks the relay now; a seen one that gates (another `directoryMode`, lower limits)
+        // is re-read by the relay's own backoff, never by a batch (that would loop: publish ⇄ submit ⇄ relayed).
         const relay = relayRow(db, a.logId);
-        if (!(typeof relay?.retryAt === "number" && relay.retryAt > c.now)) c.scheduler?.runAfter(0, SUBMIT, { logId: a.logId });
+        if (bp.gate === "policy" && !(typeof relay?.retryAt === "number" && relay.retryAt > c.now)) c.scheduler?.runAfter(0, SUBMIT, { logId: a.logId });
         const n = db.query("kt_pending").withIndex("by_order", (q) => q.eq("logId", a.logId)).take(PENDING_PER_BATCH).length;
         return { epochs: 0, pending: n, blocked: 0, waiting: 0, more: false, treeSize: (row?.treeSize as number | undefined) ?? 0 };
       }
@@ -996,7 +998,8 @@ export const ktFunctions = {
    * What the operator watches per log: the last relay (status, the witness's refusal code and reason, the witness's
    * size, a policy mismatch with the install, `diverged` when the witness holds a head this log does not), why
    * batches publish nothing (`gate`), pending entities (counted up to 1000), blocked ones and the ones waiting for
-   * their creator (first 100 each).
+   * their creator (first 100 each). With `kt.legacyUntil` and epochs the witness has not admitted yet, `legacy` says
+   * until when the witness still applies the legacy rule (`deadline`): an epoch that reaches it later is refused.
    */
   status: query({
     args: { logId: v.string() },
@@ -1017,15 +1020,21 @@ export const ktFunctions = {
         .take(100)
         .map((b) => ({ chain: b.chain, entity: b.entity, creatorUserId: b.creatorUserId, at: b.at }));
       const lr = logRow(db, a.logId);
+      const treeSize = (lr?.treeSize as number | undefined) ?? 0;
+      const until = configOf(ctx as unknown as KtCtx)?.legacyUntil;
+      const behind = treeSize > ((r?.witnessSize as number | undefined) ?? 0);
+      const legacy = until !== undefined && behind ? { until, deadline: until + KT_LEGACY_GRACE_MS } : null;
       // `gate`: why the last batch published nothing (`policy`, `directoryMode`, `limits`: see `batchPolicy`).
-      return { treeSize: (lr?.treeSize as number | undefined) ?? 0, gate: (lr?.gate as string | undefined) ?? null, relay, pending, blocked, waiting };
+      return { treeSize, gate: (lr?.gate as string | undefined) ?? null, relay, pending, blocked, waiting, legacy };
     },
   }),
   /**
    * Records a relay's outcome (`kt.submit` calls it) and keeps the relay going: a backlog continues right away; a
    * witness that is unreachable or refusing is retried with backoff (`RELAY_BACKOFF_MS`, one retry chain per log),
-   * whether or not anything is appended meanwhile. A configuration problem (`config`: no secret, a bad URL, a policy
-   * mismatch) is not retried: it waits for the operator (the next batch relays again).
+   * whether or not anything is appended meanwhile, and so are a witness seen with a policy that gates this install
+   * (`config` with a policy) and a divergence (`diverged`): both wait for the operator, re-read slowly, never in a loop
+   * (a batch asks the relay only for a policy not seen yet). No secret or a bad URL (`config` without a policy) is not
+   * retried: it waits for the operator (the next batch relays again).
    */
   relayed: mutation({
     args: { logId: v.string(), attempt: v.number(), outcome: v.any() },
@@ -1038,7 +1047,9 @@ export const ktFunctions = {
       let retryAt = r?.retryAt as number | undefined;
       let attempt = 0;
       if (o.status === "backlog") c.scheduler?.runAfter(0, SUBMIT, { logId: a.logId });
-      else if (o.status === "unavailable" || o.status === "refused") {
+      // Backoff also for a witness seen with a policy that gates this install (`config` with a policy) and for a
+      // divergence: both wait for an operator, and are re-read slowly, never in a loop.
+      else if (o.status === "unavailable" || o.status === "refused" || o.status === "diverged" || (o.status === "config" && o.policy !== undefined)) {
         attempt = a.attempt + 1;
         if (retryAt === undefined || retryAt <= c.now) {
           const delay = RELAY_BACKOFF_MS(a.attempt);
@@ -1065,7 +1076,7 @@ export const ktFunctions = {
       else db.insert("kt_relay", doc);
       // A log whose batches waited for this witness's policy: a batch now (it decides again with the policy).
       const lr = logRow(db, a.logId);
-      if (o.policy && lr && lr.gate !== undefined && lr.scheduled !== true && db.query("kt_pending").withIndex("by_order", (q) => q.eq("logId", a.logId)).first()) {
+      if (o.policy && lr && lr.gate !== undefined && lr.scheduled !== true && batchPolicy(c, a.logId).gate === null && db.query("kt_pending").withIndex("by_order", (q) => q.eq("logId", a.logId)).first()) {
         db.patch(lr._id, { scheduled: true, scheduledAt: c.now });
         c.scheduler?.runAfter(0, PUBLISH, { logId: a.logId });
       }

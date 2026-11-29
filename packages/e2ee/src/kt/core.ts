@@ -605,6 +605,8 @@ export function ktCheckStep(
   links: readonly SignedLink[],
   policy: KtStepPolicy,
   ts: number,
+  /** `prefix: false`: a step over the checkpoint cap is refused without searching the prefix that fits (the witness, which never maps a prefix, skips that cost). */
+  o: { readonly prefix?: boolean } = {},
 ): KtStepVerdict {
   const no = (error: Error, failedSeq?: number): KtStepVerdict => ({ ok: false, error, ...(failedSeq !== undefined ? { failedSeq } : {}) });
   // The links must be the step's new ones: `extendSigchain` takes them only right after the checkpoint (or from seq 1
@@ -663,6 +665,7 @@ export function ktCheckStep(
   if (checkpoint.seq !== next.latestSeq) return no(ktUnauthenticated("seq"));
   if (!constantTimeEqual(checkpoint.head, next.latestSigchainHash)) return no(ktUnauthenticated("hash"));
   if (ktCheckpointBytes(checkpoint) > KT_CHECKPOINT_MAX_BYTES) {
+    if (o.prefix === false) return no(ktUnauthenticated("limit"));
     // The longest prefix that fits (a binary search, each probe from the same checkpoint): the batch maps it and
     // blocks from the first link that does not fit (N3), so a generation outgrowing the cap keeps what it can.
     let lo = 0;

@@ -510,7 +510,7 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
     // Authentication by the signed links: the step's NEW links, from the checkpoint of the admitted head, by the
     // verifier's own rules and the install's (`ktCheckStep`, the same check the log's batch ran before publishing).
     if (known && !isCheckpoint(known.checkpoint, chain, entity)) throw fmt();
-    const v = ktCheckStep(known?.checkpoint ?? null, chain, entity, old, next, u.links, t.policy, ts);
+    const v = ktCheckStep(known?.checkpoint ?? null, chain, entity, old, next, u.links, t.policy, ts, { prefix: false });
     if (!v.ok) throw v.error;
     const a = v.assertion;
     if (a) {

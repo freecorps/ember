@@ -57,7 +57,7 @@ async function relayTo(w: W, witness: { highest(id: string): Promise<{ treeSize:
     await witness.submit(sub);
   }
 }
-const status = (w: W, logId: string, shard: { shard: string }) => w.t.query(w.api.kt.status, { logId }, shard) as Promise<{ treeSize: number; pending: number; gate: string | null; blocked: unknown[]; waiting: unknown[]; relay: { status: string; reason?: string } | null }>;
+const status = (w: W, logId: string, shard: { shard: string }) => w.t.query(w.api.kt.status, { logId }, shard) as Promise<{ treeSize: number; pending: number; gate: string | null; blocked: unknown[]; waiting: unknown[]; relay: { status: string; reason?: string; retryAt?: number } | null; legacy: { until: number; deadline: number } | null }>;
 
 describe("B1: the append keeps an org's checkpoint storable", () => {
   it.each([
@@ -111,6 +111,37 @@ describe("SF3: with a witness, nothing is published before its policy is seen", 
     const st = await status(w, "users", GLOBAL);
     expect(st).toMatchObject({ treeSize: 1, gate: null, pending: 0, relay: { status: "ok" } });
     expect((await w.witness.highest("users"))?.treeSize).toBe(1);
+  });
+});
+
+describe("re-check 3: a seen policy that gates never loops publish ⇄ submit ⇄ relayed", () => {
+  it.each([["directoryMode"], ["limits"]] as const)("gate %s on an empty log: the relay backs off, the clock moves, few fetches", async (kind) => {
+    const until = 1_800_000_000_000 + 60_000;
+    const w = await world({ witnessUrl: "https://witness.test/v1", env: { EMBER_KT_WITNESS_SECRET: SECRET }, ktExtra: { legacyUntil: until } });
+    const other = kind === "directoryMode" ? newWitness({ directoryMode: "sharded" }) : newWitness({ limits: { costPerSubmission: 10 } as never });
+    const handler = witnessHttpHandler(other.witness, { base: "/v1", secret: SECRET });
+    let fetches = 0;
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => (fetches++, handler(new Request(u, init))));
+    await as(w, "ana").mutation(w.api.chain.appendUser, { link: ktUser("ana", w.t.now()).chain[0] }, GLOBAL);
+    // Before the fix `advance` never returned (jobs at runAfter(0) forever, the clock frozen); now the relay backs off
+    // (1 s, 2 s, 4 s, …): a handful of submits in 10 s, not hundreds.
+    await w.t.advance(10_000);
+    const st = await status(w, "users", GLOBAL);
+    expect(st).toMatchObject({ treeSize: 0, gate: kind, pending: 1 });
+    expect(st.relay).toMatchObject({ status: "config" });
+    expect(typeof st.relay?.retryAt).toBe("number");
+    expect(fetches).toBeLessThan(30);
+    // Nothing published yet, so nothing for the witness to be behind on: no legacy deadline to show.
+    expect(st.legacy).toBeNull();
+  });
+  it("kt.status shows the legacy deadline while the witness is behind on epochs (re-check 3, N-a)", async () => {
+    const until = 1_800_000_000_000 + 60_000;
+    const w = await world({ ktExtra: { legacyUntil: until } });
+    await as(w, "ana").mutation(w.api.chain.appendUser, { link: ktUser("ana", w.t.now()).chain[0] }, GLOBAL);
+    await w.t.advance(1500);
+    const st = await status(w, "users", GLOBAL);
+    expect(st.treeSize).toBe(1);
+    expect(st.legacy).toEqual({ until, deadline: until + 24 * 60 * 60 * 1000 });
   });
 });
 
