@@ -1172,7 +1172,7 @@ export function verifyOrgSigchain(links: readonly SignedLink[], options: VerifyO
   return verifyOrg(links, options, false);
 }
 
-function verifyOrg(links: readonly SignedLink[], options: VerifyOrgOptions, asPrevious: boolean, prevState?: ReplacedGeneration): VerifiedOrgChain {
+function verifyOrg(links: readonly SignedLink[], options: VerifyOrgOptions, asPrevious: boolean, prevState?: ReplacedGeneration, replacesAhead = false): VerifiedOrgChain {
   const { orgId, pin } = options;
   const { parsed, check } = parseGeneration("org", orgId, links, pin);
   const pinned = pin?.pinnedPolicy;
@@ -1195,7 +1195,7 @@ function verifyOrg(links: readonly SignedLink[], options: VerifyOrgOptions, asPr
       // The payload names the org: it must be the org the link is for and the org the caller expects.
       if (e.orgId !== orgId || link.entity !== orgId) throw reject("entity");
       if (e.type === "recovery_reset") {
-        const approvers = resetApprovers(link, e, options, check, prevState);
+        const approvers = resetApprovers(link, e, options, check, prevState, replacesAhead);
         // Without the previous generation the approvers' keys are unknown: only the new root and the creator are
         // verified here, and the reset is taken only with `acceptReset` (out of band in `strict`).
         if (approvers) verifySigners(link, [e.orgRootKey, e.creatorMasterKey, ...approvers], "signature");
@@ -1304,13 +1304,13 @@ type ReplacedGeneration = { chainGen: number; seq: number; head: Uint8Array; adm
  * generation) the approvers' keys, each an admin of that generation, a strict majority of them, and `replaces` its
  * verified head. Returns null without `previous`.
  */
-function resetApprovers(link: ParsedLink, e: OrgReset, options: VerifyOrgOptions, check: GenerationCheck, prevState?: ReplacedGeneration): SignatureKey[] | null {
+function resetApprovers(link: ParsedLink, e: OrgReset, options: VerifyOrgOptions, check: GenerationCheck, prevState?: ReplacedGeneration, replacesAhead = false): SignatureKey[] | null {
   const reject = (reason: E2eeSigchainReason) => sigchainInvalid("org", reason, link.seq);
   checkResetShape(link, e);
   const pin = check.reset ? options.pin : undefined;
   if (!options.previous && !prevState) {
     // Without the replaced generation, the only head the caller can vouch for is the pinned one.
-    if (pin && !replacesFollowsPin(e.replaces, pin, true)) throw reject("not-extending");
+    if (pin && !replacesFollowsPin(e.replaces, pin, !replacesAhead)) throw reject("not-extending");
     return null;
   }
   const prevGen = link.chainGen - 1;
@@ -1321,7 +1321,10 @@ function resetApprovers(link: ParsedLink, e: OrgReset, options: VerifyOrgOptions
     prev = { chainGen: v.state.chainGen, seq: v.state.seq, head: v.state.head, admins: v.state.admins, withheld: v.withheldFrom !== undefined };
   }
   if (prev.chainGen !== prevGen) throw reject("quorum");
-  if (!(e.replaces.chainGen === prev.chainGen && e.replaces.seq === prev.seq && e.replaces.hash.length === HASH_LENGTH && constantTimeEqual(e.replaces.hash, prev.head))) {
+  // Key Transparency's checkpoint (`extendSigchain` with `replacesAhead`, never a client's `previous`): a link of the
+  // checkpoint's generation after its head (never admitted) is taken, the quorum still counted against its admins.
+  const ahead = replacesAhead && prevState !== undefined && e.replaces.chainGen === prev.chainGen && e.replaces.seq > prev.seq;
+  if (!ahead && !(e.replaces.chainGen === prev.chainGen && e.replaces.seq === prev.seq && e.replaces.hash.length === HASH_LENGTH && constantTimeEqual(e.replaces.hash, prev.head))) {
     // The replaced generation stops at a withheld link (a weakening policy change its pin has not confirmed): its
     // real head is unknown here, and the cause is that decision, not the approvals. `previous` takes no
     // `acceptPolicyChange`: verify that generation as the current chain with its pin and the confirmation, keep the
@@ -1506,9 +1509,16 @@ export type ExtendSigchainOptions = {
   withoutQuorum?: boolean;
   /**
    * A user reset may skip generations the checkpoint never held (theirs were never admitted: Key Transparency's
-   * recovery of a blocked reset). Its `replaces` is then not checked against the checkpoint.
+   * recovery of a blocked reset). Its `replaces` is then not checked against the checkpoint. An org reset skips only
+   * with `withoutQuorum` too (the install's valve: no admins to count the skipped generation's quorum against).
    */
   allowSkip?: boolean;
+  /**
+   * An org reset's `replaces` may name a link of the checkpoint's generation AFTER its head (links never admitted: Key
+   * Transparency's way out of a generation blocked midway); the quorum is still counted against the checkpoint's
+   * admins. A client verifier never sets it (it checks `replaces` against the replaced generation it verified).
+   */
+  replacesAhead?: boolean;
   /** Stop at the first bad signature (no secret on a server or witness). */
   earlyExit?: boolean;
 };
@@ -1556,9 +1566,10 @@ function openGeneration(cp: SigchainCheckpoint | null, chain: SigchainName, enti
     return sigchainCheckpoint(verifyUserSigchain(links, { userId: entity, verificationMode: "strict", ...pin, ...acceptReset }));
   }
   const org = cp as OrgCheckpoint | null;
+  const skip = org !== null && o.allowSkip === true && o.withoutQuorum === true && gen > org.chainGen + 1;
   const replaced: ReplacedGeneration | undefined =
     org && gen === org.chainGen + 1 && !o.withoutQuorum ? { chainGen: org.chainGen, seq: org.seq, head: org.head, admins: new Map(org.admins.map(([id, k]) => [id, { masterKey: k }])) } : undefined;
-  return sigchainCheckpoint(verifyOrg(links, { orgId: entity, ...(org ? { pin: pinOfCheckpoint(org) } : {}), ...acceptReset }, false, replaced));
+  return sigchainCheckpoint(verifyOrg(links, { orgId: entity, ...(org && !skip ? { pin: pinOfCheckpoint(org) } : {}), ...acceptReset }, false, replaced, o.replacesAhead === true));
 }
 
 function extendUser(cp: UserCheckpoint, parsed: readonly ParsedLink[], o: ExtendSigchainOptions): UserCheckpoint {
