@@ -53,6 +53,10 @@ async function bundle(entry: string) {
  * PR 6 review round (ceilings kept): /blind-index 13 515 B (per-index keys cached, `blindIndexQuery`), /offline
  *   11 123 B (durable parking of a refused restored mutation), /search 29 357 B (FTS5's tokenizers in JS, the heap
  *   wipe, provenance; 4% left), /search/worker 21 303 B, /client 62 141 B.
+ * Merge of PR 6 into PR 7 (macOS): PR 7's `E2eeMigrationFailed` in errors.ts reaches every PR 6 entry (~200-300 B):
+ *   /search 30 339 B (1.2% left under 30 KiB) -> 31 KiB, /offline 11 629 B (1.2% left) -> 12 KiB; /blind-index
+ *   13 735 B, /search/worker 21 845 B, /client 62 509 B (3.1% left) keep theirs. /migrations 65 654 B (the per-index
+ *   blind-index key, the R1 head checks) keeps 68 KiB (5.6% left).
  */
 const KiB = 1024;
 const CEILINGS = {
@@ -73,8 +77,8 @@ const CEILINGS = {
   multitab: 41 * KiB,
   migrations: 68 * KiB,
   blindIndex: 14.5 * KiB,
-  offline: 11.5 * KiB,
-  search: 30 * KiB,
+  offline: 12 * KiB,
+  search: 31 * KiB,
   searchWorker: 22.5 * KiB,
 } as const;
 
