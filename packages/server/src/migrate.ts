@@ -563,10 +563,11 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
       if (step.op === "createIndex" && step.staged) {
         const until = Number(rows(driver, `SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(step.table)}`)[0]!.m);
         driver.exec(
-          `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, 0, ?)`,
+          `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, ?, ?)`,
           step.table,
           step.index,
           step.kind,
+          BACKFILL_START,
           until,
         );
       }
@@ -613,6 +614,13 @@ export type BackfillProgress = {
 
 /** The document paths an aggregate reads: its group fields and the fields it sums and takes min/max of. */
 const aggregateFields = (spec: AggregateSpec): string[] => [...spec.fields, ...spec.config.sum, ...spec.config.min, ...spec.config.max];
+
+/**
+ * The cursor a staged backfill starts at: the window is `(cursor, until]`, and a compact row can sit at `_rowid` 0 (an
+ * `insert(table, doc, { id })` with a zero-timestamp id, which an engine with a large `maxIdAgeMs` accepts), so the
+ * window starts below it. Classic rowids start at 1 and µs rowids are never negative.
+ */
+export const BACKFILL_START = -1;
 
 /**
  * Backfills up to `limit` rows of the first staged index, in one transaction: the index's work for the batch and

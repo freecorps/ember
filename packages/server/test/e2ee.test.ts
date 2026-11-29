@@ -797,6 +797,25 @@ describe("insert(table, doc, { id }): the caller picks _creationTime within a wi
     }
   });
 
+  test("compact: a staged index's backfill covers a row at _rowid 0 (a zero-timestamp id, accepted with a large maxIdAgeMs)", () => {
+    const tbl = { x: v.number() };
+    const v1 = defineSchema({ tables: { plain: defineTable(tbl) } });
+    const v2 = defineSchema({ tables: { plain: defineTable(tbl).index("by_x", ["x"]) } });
+    const driver = createNodeSqliteDriver();
+    const e1 = createEngine({ schema: v1, driver, now: () => T0, maxIdAgeMs: T0 + 1, tableStorage: "compact" });
+    e1.migrate();
+    const ins = (doc: object, id?: string) => e1.runMutation(mutationGeneric({ handler: (ctx: MutationCtx) => (ctx.db.insert as any)("plain", doc, id ? { id } : undefined) }) as any, {}).value as string;
+    const zero = ins({ x: 0 }, at(0));
+    ins({ x: 1 });
+    expect(driver.exec(`SELECT "_rowid" AS r FROM "plain" ORDER BY "_rowid"`).rows[0]).toEqual({ r: 0 });
+    const e2 = createEngine({ schema: v2, driver, now: () => T0 });
+    e2.migrate();
+    expect(driver.exec(`SELECT "cursor" FROM "_ember_indexes"`).rows).toEqual([{ cursor: -1 }]);
+    while (!e2.backfillStep().done);
+    const byX = e2.runQuery(queryGeneric({ handler: (ctx: any) => ctx.db.query("plain").withIndex("by_x", (q: any) => q.eq("x", 0)).collect() }) as never, {}).value as Array<{ _id: string }>;
+    expect(byX.map((d) => d._id)).toEqual([zero]);
+  });
+
   test("maxIdAgeMs is configurable", () => {
     const insert = fixed({ maxIdAgeMs: 1000 });
     expect(insert(at((T0 - 1000) * 1000, 1))).toMatch(/^plain_/);

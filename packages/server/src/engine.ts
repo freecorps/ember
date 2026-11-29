@@ -1610,7 +1610,7 @@ class EngineImpl implements Engine {
         tx.exec(`DELETE FROM ${q(cur.t.name)} WHERE "_rowid" = ?`, Number(cur.row._rowid));
         record(cur.t.name, id, cur.doc, null, Number(cur.row._rowid));
       }),
-            // The replication applier only (replica.ts): a `.replicated()` row arriving with the source's `_id`/`_creationTime`.
+      // The replication applier only (replica.ts): a `.replicated()` row arriving with the source's `_id`/`_creationTime`.
       ...(replica
         ? {
             [REPLICA_INSERT]: (table: string, id: string, ct: number, value: unknown): void =>

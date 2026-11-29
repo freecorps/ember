@@ -17,7 +17,7 @@ import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } f
 import { parseId } from "./ids.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, keyColumn, tableLayout, type Layout } from "./layout.ts";
-import { classicTables, toClassic } from "./migrate.ts";
+import { BACKFILL_START, classicTables, toClassic } from "./migrate.ts";
 import type { SchemaManifest } from "./schema.ts";
 import { sha256 } from "./sha256.ts";
 import type { Doc } from "./types.ts";
@@ -306,8 +306,8 @@ export class Importer {
           for (const o of [...objects].reverse()) this.d.driver.exec(`DROP ${o.type.toUpperCase()} IF EXISTS ${q(o.name)}`);
           for (const o of objects) this.d.driver.exec(o.sql);
           this.d.driver.exec(
-            `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, 0, ?) ON CONFLICT ("tbl", "name") DO UPDATE SET "kind" = excluded."kind", "cursor" = 0, "until" = excluded."until"`,
-            table, index.name, index.kind, until,
+            `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("tbl", "name") DO UPDATE SET "kind" = excluded."kind", "cursor" = excluded."cursor", "until" = excluded."until"`,
+            table, index.name, index.kind, BACKFILL_START, until,
           );
           staged.push({ table, index: index.name });
         }
