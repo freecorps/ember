@@ -87,6 +87,11 @@ export type KtConfig = {
   /** The witness's `maxBodyBytes` (default 32 MiB): the byte bounds of updates, epochs and submissions derive from it. */
   witnessMaxBodyBytes?: number;
   /**
+   * Links per generation (default and ceiling 4096, the witness's `linksPerUpdate`): a longer generation is refused
+   * on append (`E2eeBadRequest { what: "links" }`). Lower it to bound the witness's work per update.
+   */
+  linksPerGeneration?: number;
+  /**
    * The identity providers whose assertions a user's `init` / `recovery_reset` must carry, by issuer (the public key
    * of the app's assertion signer, `issueIdpAssertion`). Set the same keys on the witness (`idpKeys`): `kt.submit`
    * compares. Without them a user `recovery_reset` is refused once `config.kt` is on (the witness requires one).
@@ -103,6 +108,7 @@ export const vKtConfig = v.optional(
     witnessUrl: v.optional(v.string()),
     witnessSecretEnv: v.optional(v.string()),
     witnessMaxBodyBytes: v.optional(v.number()),
+    linksPerGeneration: v.optional(v.number()),
     idpKeys: v.optional(v.record(v.object({ suite: vSuite, publicKey: v.bytes() }))),
     requireInitAssertion: v.optional(v.boolean()),
   }),
@@ -206,7 +212,15 @@ const toEntry = (r: Record<string, unknown>): MapEntry => ({ chainGen: r.chainGe
 const entryRow = (e: MapEntry) => ({ chainGen: e.chainGen, latestSeq: e.latestSeq, latestSigchainHash: e.latestSigchainHash, entryTimestamp: e.entryTimestamp, genTimestamp: e.genTimestamp });
 
 /** The install's bounds (the byte bounds from the witness's body limit). */
-export const ktLimitsOf = (cfg: KtConfig | undefined): KtLimits => (cfg?.witnessMaxBodyBytes !== undefined ? { ...KT_LIMITS, ...ktByteLimits(cfg.witnessMaxBodyBytes) } : KT_LIMITS);
+export function ktLimitsOf(cfg: KtConfig | undefined): KtLimits {
+  if (cfg?.witnessMaxBodyBytes === undefined && cfg?.linksPerGeneration === undefined) return KT_LIMITS;
+  const links = cfg.linksPerGeneration;
+  return {
+    ...KT_LIMITS,
+    ...(cfg.witnessMaxBodyBytes !== undefined ? ktByteLimits(cfg.witnessMaxBodyBytes) : {}),
+    ...(links !== undefined && Number.isSafeInteger(links) && links >= 1 ? { linksPerGeneration: Math.min(links, KT_LIMITS.linksPerGeneration) } : {}),
+  };
+}
 /** The install's admission policy (`ktAssertionRefusal`). */
 const admissionOf = (cfg: KtConfig): KtAdmissionPolicy => ({ ...(cfg.idpKeys ? { idpKeys: cfg.idpKeys } : {}), ...(cfg.requireInitAssertion !== undefined ? { requireInitAssertion: cfg.requireInitAssertion } : {}) });
 /**
@@ -737,15 +751,15 @@ export const ktFunctions = {
       }
       if (w) {
         let size = 0;
+        let seen: { policy?: KtWitnessPolicy; mismatch?: string } = {};
         try {
-          let policy: KtWitnessPolicy | undefined;
-          let mismatch: string | null = null;
           if (w.policy) {
             // Best effort: a witness without `/policy` is compared by its refusals only.
-            policy = await w.policy().catch(() => undefined);
-            if (policy) mismatch = ktPolicyMismatch(ktInstallPolicy(root), policy);
+            const policy = await w.policy().catch(() => undefined);
+            const mismatch = policy ? ktPolicyMismatch(ktInstallPolicy(root), policy) : null;
+            seen = { ...(policy ? { policy } : {}), ...(mismatch ? { mismatch } : {}) };
           }
-          const seen = { ...(policy ? { policy } : {}), ...(mismatch ? { mismatch } : {}) };
+          const mismatch = seen.mismatch;
           size = (await w.highest(a.logId))?.treeSize ?? 0;
           outcome = { status: "backlog", witnessSize: size, ...seen };
           for (let i = 0; i < 64; i++) {
@@ -766,7 +780,7 @@ export const ktFunctions = {
         } catch (x) {
           const code = (["KtSplitViewDetected", "KtSupersededKeyError", "KtUnauthenticatedHeadError", "KtWitnessRequired"] as const).find((k) => isOwnErrorCode(x, k));
           const reason = code ? (x as { data?: { reason?: string } }).data?.reason : undefined;
-          outcome = code && !(code === "KtWitnessRequired" && reason === "unavailable") ? { status: "refused", code, ...(reason ? { reason } : {}), witnessSize: size } : { status: "unavailable", witnessSize: size };
+          outcome = code && !(code === "KtWitnessRequired" && reason === "unavailable") ? { status: "refused", code, ...(reason ? { reason } : {}), witnessSize: size, ...seen } : { status: "unavailable", witnessSize: size, ...seen };
         }
       }
       await c.runMutation(RELAYED, { logId: a.logId, attempt: a.attempt ?? 0, outcome });

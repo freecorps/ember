@@ -194,25 +194,29 @@ describe("Key Transparency with real Durable Objects and a witness in its own DO
     expect(await refusal(verifyOrg(w.orgChain))).toBe("KtSupersededKeyError:sth");
 
 
-    // (b/e) A forged update proof in the database: the witness refuses the submission and does not move.
+    // (b/e) A forged update proof in the database: the witness refuses the submission and does not move. A witness
+    // of its own (its own DO), so what it holds depends on this case only.
     const fresh = await world();
+    const freshWitness = witnessOf("fresh-witness");
     await waitForSize("global:main", "users", 2, fresh.bobA);
-    await relay("global:main", "users", fresh.bobA);
+    await relay("global:main", "users", fresh.bobA, freshWitness);
     await waitForSize(fresh.shard, fresh.logId, 2, fresh.bobA);
     await sql(fresh.shard, `UPDATE "e2eeKt$kt_updates" SET "proof" = ? WHERE "index" = 1`, new Uint8Array([1, 2, 3]));
-    expect(await refusal(relay(fresh.shard, fresh.logId, fresh.bobA))).toBe("KtUnauthenticatedHeadError:proof");
-    expect(await witness.highest(fresh.logId)).toBe(null);
+    expect(await refusal(relay(fresh.shard, fresh.logId, fresh.bobA, freshWitness))).toBe("KtUnauthenticatedHeadError:proof");
+    expect(await freshWitness.highest(fresh.logId)).toBe(null);
+    void witness;
   });
 
   it("a stale witness is a failed comparison; an unreachable one fails closed in strict", async () => {
     const w = await world();
+    const other = witnessOf("other-witness");
     await waitForSize("global:main", "users", 2, w.bobA);
-    await relay("global:main", "users", w.bobA);
+    await relay("global:main", "users", w.bobA, other);
     await waitForSize(w.shard, w.logId, 2, w.bobA);
-    // Not relayed to this (fresh) witness: it never admitted the org's log.
+    // This witness has the directory, but the org's log was never relayed to it.
     const ob = (await call("query", "kt:orgProof", {}, w.shard, w.bobA)) as KtProofBundle;
     const ol = ((await call("query", "kt:orgLinks", {}, w.shard, w.bobA)) as { links: SignedLink[] }).links;
-    expect(await refusal(verifyOrgWithKt(ol, { orgId: w.orgId }, { bundle: ob, logId: w.logId, witness: witnessOf("other-witness"), verificationMode: "tofu-alert" }))).toBe("KtWitnessRequired:stale");
+    expect(await refusal(verifyOrgWithKt(ol, { orgId: w.orgId }, { bundle: ob, logId: w.logId, witness: other, verificationMode: "tofu-alert" }))).toBe("KtWitnessRequired:stale");
     const down = httpWitness("https://witness.test", { fetch: async () => Promise.reject(new TypeError("network")) });
     expect(await refusal(verifyOrgWithKt(ol, { orgId: w.orgId }, { bundle: ob, logId: w.logId, witness: down, verificationMode: "strict" }))).toBe("KtWitnessRequired:unavailable");
   });

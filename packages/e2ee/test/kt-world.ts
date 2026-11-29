@@ -41,8 +41,8 @@ export function ktUser(id: string, at = T0): TestUser {
 }
 
 /** A user `recovery_reset` (new Master Identity Key, generation + 1), with the assertion `a` (default: a valid one). */
-export function userReset(u: TestUser, o: { assertion?: IdpAssertion | null; at?: number } = {}): { link: SignedLink; master: SigningKeyPair; chain: SignedLink[] } {
-  const master = generateSigningKeyPair("classic");
+export function userReset(u: TestUser, o: { assertion?: IdpAssertion | null; at?: number; master?: SigningKeyPair } = {}): { link: SignedLink; master: SigningKeyPair; chain: SignedLink[] } {
+  const master = o.master ?? generateSigningKeyPair("classic");
   const prev = linkRef(u.chain[u.chain.length - 1]!, "user");
   const chain: SignedLink[] = [];
   const a = o.assertion === undefined ? assertionFor(u.id, prev.chainGen + 1, master, { at: o.at ?? T0 }) : o.assertion;

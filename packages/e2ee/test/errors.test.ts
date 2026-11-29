@@ -244,10 +244,14 @@ describe("errors never carry secrets", () => {
     const sthA = signSth({ logId: PLAINTEXT, treeSize: 1, logRoot: DEK, mapRoot: DEK, timestamp: 1 }, signer(SIGNER));
     const sthB = signSth({ logId: PLAINTEXT, treeSize: 1, logRoot: DEK, mapRoot: SCOPE_KEY, timestamp: 1 }, signer(SIGNER));
     await check("KtSplitViewDetected", () => compareGossip(sthA, sthB));
+    // A log whose only entity has a secret id; "ana" is not in it: the bundle is the log's (never null once it has an
+    // STH) with ana's NON-inclusion proof, so the refusal is `pending`, and nothing of the other entity surfaces.
     const ktLog = newLog("users");
     ktLog.setLinks("user", PLAINTEXT, 1, u.chain);
     ktLog.publish([{ chain: "user", entity: PLAINTEXT }], 1);
-    await check("KtSupersededKeyError", () => verifyUserWithKt(u.chain, { userId: "ana", verificationMode: "tofu-alert" }, { bundle: ktLog.bundle("user", "ana")!, logId: "users", verificationMode: "tofu-alert" }));
+    const bundle = ktLog.bundle("user", "ana");
+    expect(bundle?.entry).toBe(null);
+    await check("KtSupersededKeyError", () => verifyUserWithKt(u.chain, { userId: "ana", verificationMode: "tofu-alert" }, { bundle: bundle!, logId: "users", verificationMode: "tofu-alert" }));
   });
 
   it("every error code was provoked", () => {

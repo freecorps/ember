@@ -1306,7 +1306,7 @@ export interface E2eeComponentApi {
   keyboxes: { publish: Ref<"mutation">; forRecipients: Ref<"query"> };
   grants: { create: Ref<"mutation">; forItem: Ref<"query">; forUserOnItem: Ref<"query">; forTarget: Ref<"query">; version: Ref<"query">; revoke: Ref<"mutation">; openLink: Ref<"mutation"> };
   revocations: { memberChanged: Ref<"mutation">; pending: Ref<"query"> };
-  kt: { publish: Ref<"mutation">; sth: Ref<"query">; proof: Ref<"query">; consistency: Ref<"query">; submission: Ref<"query">; submit: Ref<"action"> };
+  kt: { publish: Ref<"mutation">; sth: Ref<"query">; proof: Ref<"query">; consistency: Ref<"query">; submission: Ref<"query">; status: Ref<"query">; relayed: Ref<"mutation">; submit: Ref<"action"> };
   directory: DirectoryApi;
   shardedDirectory: DirectoryApi;
 }

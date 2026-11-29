@@ -200,9 +200,9 @@ describe("(c) org_init, a conflicting init, and recovery_reset with the IdP asse
     const wrongKey = userReset(ana, { assertion: assertionFor("ana", 2, generateSigningKeyPair("classic")) });
     const l1 = users.fork().setLinks("user", "ana", 2, wrongKey.chain).publish([ana$], T0 + MIN);
     await rejectsWith(relay(l1.log, witness), "KtUnauthenticatedHeadError", { reason: "assertion" });
-    // Bound to another generation.
+    // Bound to another generation (same key as the reset's: only the generation differs).
     const m = generateSigningKeyPair("classic");
-    const wrongGen = userReset(ana, { assertion: assertionFor("ana", 3, m) });
+    const wrongGen = userReset(ana, { master: m, assertion: assertionFor("ana", 3, m) });
     const l2 = users.fork().setLinks("user", "ana", 2, wrongGen.chain).publish([ana$], T0 + MIN);
     await rejectsWith(relay(l2.log, witness), "KtUnauthenticatedHeadError", { reason: "assertion" });
     // No assertion at all.

@@ -17,10 +17,12 @@ import {
   SMT_EMPTY,
   smtLeafHash,
   smtNodeHash,
+  smtPut,
   smtRootAfter,
   verifySmtEntry,
   verifySmtProof,
   type MapEntry,
+  type SmtNode,
 } from "../src/kt/smt.ts";
 
 /** Deterministic pseudo-random keys and values. */
@@ -144,7 +146,8 @@ describe("Verifiable Map (SMT)", () => {
       // Trailing bytes are refused.
       expect(() => decodeSmtProof(concat(enc, Uint8Array.of(0)))).toThrow();
     }
-    // An empty sibling listed explicitly (a second encoding of the same proof) is refused.
+    // An empty sibling is never on the wire (the bitmap says it); a round trip keeps it (the explicit-empty wire form
+    // is refused: test/kt-liveness.test.ts).
     const p = { siblings: [SMT_EMPTY, h("a")], leaf: null };
     const enc = encodeSmtProof(p);
     expect(decodeSmtProof(enc).siblings.length).toBe(2);
@@ -165,8 +168,12 @@ describe("Verifiable Map (SMT)", () => {
     const t = new MemorySmt();
     for (let i = 0; i < 2000; i++) t.set(h(`r${i}`), h(`rv${i}`));
     const before = t.size;
-    const { proof } = t.set(h("r-new"), h("x"));
-    // At most the path (depth + the split) is written; for 2000 random keys that is about log2(2000) ≈ 11.
+    // Count the writes themselves (rewriting an existing path does not change `size`).
+    let puts = 0;
+    const counting = { get: (p: string) => t.get(p), put: (p: string, n: SmtNode) => (puts++, t.put(p, n)) };
+    const { proof } = smtPut(counting, h("r-new"), h("x"));
+    // The path (depth + 1) plus the split's leaf: about log2(2000) ≈ 11 writes, new rows at most 2.
+    expect(puts).toBeLessThanOrEqual(proof.siblings.length + 3);
     expect(t.size - before).toBeLessThanOrEqual(2);
     expect(proof.siblings.length).toBeLessThan(30);
   });

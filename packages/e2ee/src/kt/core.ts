@@ -499,7 +499,7 @@ export class MemoryKtLog implements KtLogStore, KtChainSource {
   ) {}
 
   /** Sets an entity's links of one generation (what the shard's chain table holds). */
-  setLinks(chain: SigchainName, entity: string, chainGen: number, links: SignedLink[]): void {
+  setLinks(chain: SigchainName, entity: string, chainGen: number, links: SignedLink[]): this {
     const k = `${chain}\u0000${entity}`;
     const gens = this.chains.get(k) ?? new Map<number, SignedLink[]>();
     gens.set(chainGen, [...links]);
@@ -509,6 +509,7 @@ export class MemoryKtLog implements KtLogStore, KtChainSource {
       `${k}\u0000${chainGen}`,
       links.map((l) => ({ ...this.parse(chain, l), bytes: (bytes += ktLinkBytes(l)) })),
     );
+    return this;
   }
 
   /** Runs a batch over the given entities at `now`. */
