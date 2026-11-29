@@ -18,7 +18,7 @@ function time<T>(n: number, fn: (i: number) => T): number {
   return ((performance.now() - t0) * 1000) / n;
 }
 
-const rows: string[] = ["| leaves | build log (ms) | build map (ms) | map nodes | inclusion µs (hashes) | consistency µs (hashes) | map proof µs (bytes, depth) | non-inclusion µs (bytes) |", "|---:|---:|---:|---:|---:|---:|---:|---:|"];
+const rows: string[] = ["| leaves | build log (ms) | build map (ms) | map nodes | inclusion µs (proof hashes) | consistency µs (proof hashes) | map proof µs (bytes, depth) | non-inclusion µs (bytes) |", "|---:|---:|---:|---:|---:|---:|---:|---:|"];
 for (const n of sizes) {
   const keys = Array.from({ length: n }, (_, i) => sha256(utf8(`k${i}`)));
   let t0 = performance.now();
@@ -41,12 +41,15 @@ for (const n of sizes) {
 
   const mroot = map.root;
   const proofs = Array.from({ length: 64 }, (_, i) => encodeSmtProof(map.prove(keys[(i * 7919) % n]!)));
-  const absent = Array.from({ length: 64 }, (_, i) => encodeSmtProof(map.prove(sha256(utf8(`absent${i}`)))));
-  const mapUs = time(ITER, (i) => verifySmtProof(mroot, keys[((i % 64) * 7919) % n]!, decodeSmtProof(proofs[i % 64]!)));
-  const absUs = time(ITER, (i) => verifySmtProof(mroot, sha256(utf8(`absent${i % 64}`)), decodeSmtProof(absent[i % 64]!)));
+  // Keys precomputed for both columns: each measures decoding and verifying only.
+  const presentKeys = Array.from({ length: 64 }, (_, i) => keys[(i * 7919) % n]!);
+  const absentKeys = Array.from({ length: 64 }, (_, i) => sha256(utf8(`absent${i}`)));
+  const absent = absentKeys.map((k) => encodeSmtProof(map.prove(k)));
+  const mapUs = time(ITER, (i) => verifySmtProof(mroot, presentKeys[i % 64]!, decodeSmtProof(proofs[i % 64]!)));
+  const absUs = time(ITER, (i) => verifySmtProof(mroot, absentKeys[i % 64]!, decodeSmtProof(absent[i % 64]!)));
   const avg = (xs: Uint8Array[]) => Math.round(xs.reduce((a, x) => a + x.length, 0) / xs.length);
   const depth = Math.round(proofs.reduce((a, p) => a + decodeSmtProof(p).siblings.length, 0) / proofs.length);
-  rows.push(`| ${n} | ${buildLog.toFixed(0)} | ${buildMap.toFixed(0)} | ${map.size} | ${inclUs.toFixed(1)} (${incl.length + 1}) | ${consUs.toFixed(1)} (${cons.length * 2}) | ${mapUs.toFixed(1)} (${avg(proofs)} B, ${depth}) | ${absUs.toFixed(1)} (${avg(absent)} B) |`);
+  rows.push(`| ${n} | ${buildLog.toFixed(0)} | ${buildMap.toFixed(0)} | ${map.size} | ${inclUs.toFixed(1)} (${incl.length}) | ${consUs.toFixed(1)} (${cons.length}) | ${mapUs.toFixed(1)} (${avg(proofs)} B, ${depth}) | ${absUs.toFixed(1)} (${avg(absent)} B) |`);
 }
 console.log(`Key Transparency micro-benchmark (${typeof Bun !== "undefined" ? `Bun ${Bun.version}` : `Node ${process.version}`}, ${ITER} checks each)\n`);
 console.log(rows.join("\n"));
