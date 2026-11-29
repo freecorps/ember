@@ -89,6 +89,16 @@ export type KtVerifyOptions = {
   /** Check user generations' IdP assertions (historical rule: `genTimestamp ≤ exp`). */
   idpKeys?: IdpKeys;
   /**
+   * Whether a user's `init` must carry an assertion (default: the install's policy default, true with `idpKeys`): the
+   * install's `kt.requireInitAssertion`, the same rule as the witness's (`ktAssertionRefusal`).
+   */
+  requireInitAssertion?: boolean;
+  /**
+   * The install's `kt.legacyUntil`: a generation the log took at `genTimestamp ≤ legacyUntil` is checked without its
+   * assertion (links appended before Key Transparency carry none; the witness admitted only first entries then).
+   */
+  legacyUntil?: number;
+  /**
    * Without a witness, first contact needs the root key the user confirmed out of band (its fingerprint, the
    * generation's `rootKeyId`), else `KtWitnessRequired { confirm }`.
    */
@@ -220,14 +230,19 @@ export async function verifyUserWithKt(links: readonly SignedLink[], options: Ve
   const offlineAllowed = () => hadPin(options) && !rootChanged("user", links, options.pin?.chainGen, options.pin?.lastSeq);
   const c = await checkBundle("user", entity, kt, offlineAllowed);
   const { links: upTo, pending } = linksUpToEntry("user", links, c.entry);
-  // The stricter of the two modes decides what accepting a new generation takes.
-  const v = verifyUserSigchain(upTo, kt.verificationMode === "strict" ? { ...options, verificationMode: "strict" } : options);
+  // The stricter of the two modes decides what accepting a new generation takes. A witness-confirmed map that skipped
+  // generations after the pin (a reset whose predecessor was blocked, never admitted) is a reset seen as on first
+  // contact: no pin to extend, `acceptReset` naming the new generation still required.
+  const skipped = c.status === "verified" && options.pin !== undefined && c.entry.chainGen > options.pin.chainGen + 1;
+  const base = skipped ? withoutPin(options) : options;
+  const v = verifyUserSigchain(upTo, kt.verificationMode === "strict" ? { ...base, verificationMode: "strict" } : base);
   assertAtEntry(v.state, c.entry);
   if (kt.idpKeys) {
     const first = parseSigchainLink(upTo[0]!, "user").event as UserEvent;
     if (first.type !== "init" && first.type !== "recovery_reset") throw ktUnauthenticated("links");
     // The historical rule: the assertion was valid when the log took the generation (`genTimestamp`).
-    const refusal = ktAssertionRefusal(first, { entity, chainGen: c.entry.chainGen }, { idpKeys: kt.idpKeys, requireInitAssertion: true }, c.entry.genTimestamp);
+    const policy = { idpKeys: kt.idpKeys, ...(kt.requireInitAssertion !== undefined ? { requireInitAssertion: kt.requireInitAssertion } : {}), ...(kt.legacyUntil !== undefined ? { legacyUntil: kt.legacyUntil } : {}) };
+    const refusal = ktAssertionRefusal(first, { entity, chainGen: c.entry.chainGen }, policy, c.entry.genTimestamp, true);
     if (refusal) throw ktUnauthenticated(refusal);
   }
   confirmWithoutWitness(c, v.firstContact, v.state.rootKeyId, kt);
@@ -258,6 +273,11 @@ export async function verifyOrgWithKt(links: readonly SignedLink[], options: Ver
   if (c.offline && strict) throw ktWitness("unavailable");
   confirmWithoutWitness(c, v.firstContact, v.state.rootKeyId, kt);
   return { ...v, ...result(c, kt, pending) };
+}
+
+function withoutPin(o: VerifyUserOptions): VerifyUserOptions {
+  const { pin: _drop, ...rest } = o;
+  return rest;
 }
 
 function withoutAcceptReset(o: VerifyOrgOptions): VerifyOrgOptions {

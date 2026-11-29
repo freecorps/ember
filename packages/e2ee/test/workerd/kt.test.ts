@@ -112,7 +112,7 @@ function user(id: string): TestUser {
   const master = generateSigningKeyPair("classic");
   const device = generateSigningKeyPair("classic");
   const u: TestUser = { id, suite: "classic", master, userKey: { kem: "x25519", ...generateHpkeKeyPair(HPKE_CLASSIC) }, device, chain: [] };
-  const assertion = issueIdpAssertion({ issuer: KT_ISSUER, chain: "user", entity: id, chainGen: 1, rootKey: pub(master), jti: crypto.randomUUID(), exp: Date.now() + 10 * 60_000, key: signer(KT_IDP) });
+  const assertion = issueIdpAssertion({ issuer: KT_ISSUER, chain: "user", entity: id, chainGen: 1, rootKey: pub(master), exp: Date.now() + 10 * 60_000, key: signer(KT_IDP) });
   append(u.chain, "user", id, { type: "init", masterKey: pub(master), userKey: kemPub(u.userKey), assertion }, [signer(master)]);
   append(u.chain, "user", id, { type: "add_device", deviceId: `${id}-phone`, signingKey: pub(device) }, [signer(master), signer(device)]);
   return u;

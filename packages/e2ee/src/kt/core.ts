@@ -11,43 +11,56 @@
  *
  * ## Steps: one map transition per entity per epoch, never a skipped one
  * The map moves an entity's entry one step at a time, so a witness can check each transition against signed links:
- * the first entry of an entity (and of every new generation) is its seq 1 (`init` / `org_init` / `recovery_reset`),
- * then the head of that generation, then seq 1 of the next generation, and so on (`nextStep`). An entity with more
- * than one step pending stays pending, and the batch publishes another epoch (up to `maxEpochs`; the rest go to the
- * next batch, which the caller schedules). Every update of an epoch carries the epoch's timestamp as
- * `entryTimestamp`; `genTimestamp` is the timestamp of the generation's first entry.
+ * the first entry of an entity is the seq 1 of its latest generation (`init` / `org_init`, or a `recovery_reset`: a
+ * client verifies only the latest generation), the first entry of every later generation is its seq 1 too,
+ * then a later link of that generation (at most `linksPerStep` links further, within the epoch's cost and bytes), and
+ * so on (`nextStep`). An entity still behind its chain's head stays pending, and the batch publishes another epoch (up
+ * to `epochsPerBatch`; the rest go to the next batch, which the caller schedules). Every update of an epoch carries
+ * the epoch's timestamp as `entryTimestamp`; `genTimestamp` is the timestamp of the generation's first entry.
+ *
+ * ## Incremental verification (the witness's and the batch's)
+ * An update carries only the links its step ADDS (`stepLinks`: from the old entry, or seq 1 of a new generation),
+ * and the witness keeps, per entity, the verifier's compact state at the head it admitted (`SigchainCheckpoint`,
+ * `sigchain.ts`): it verifies each link once (`ktVerifyStep`: `extendSigchain` with the KT rules of a generation's
+ * first link), never the whole generation again. So what a submission reads and what the witness spends are bounded by
+ * the links it carries (`costPerSubmission`, weighted by signature: `ktLinkCost`), whatever the length of the chains.
  *
  * ## What is stored
- * Per update: the SMT path (`depth + 1` node rows, `kt/smt.ts`), the entry, and the update record with its update
- * proof (the witness's transition check needs the proof against the root BEFORE it, which later updates overwrite).
- * Per epoch: the leaf and the RFC 6962 perfect subtrees it completes (two rows per leaf amortized). Per batch: the
- * log's state with the latest STH.
+ * Per update: the SMT path (`depth + 1` node rows, `kt/smt.ts`), the entry, the update record with its update proof
+ * (the witness's transition check needs the proof against the root BEFORE it, which later updates overwrite), and the
+ * entity's checkpoint. Per epoch: the leaf and the RFC 6962 perfect subtrees it completes (two rows per leaf
+ * amortized). Per batch: the log's state with the latest STH.
  *
  * ## Liveness: nothing a witness would refuse forever is ever published
  * An epoch the witness refuses is refused for good (every later submission starts at it), so the whole log would stop.
- * Everything the witness checks that an honest server can get wrong is checked here first, by the SAME code:
- * - the IdP assertion of a user generation's first link (`ktAssertionRefusal`, the one rule the component's append,
- *   this batch and the witness run): a step whose assertion is missing, invalid or expired at the epoch's timestamp
- *   is not mapped, it is `blocked` (that entity only; the caller records it for the operator);
- * - the size of what a witness must receive for one update (`KtLimits.linksPerGeneration`, `updateBytes`): a step
- *   over them is `blocked` too (the component refuses such a link on append, so only old chains can get there), and
- *   epochs and submissions are packed under `epochBytes` / `submissionBytes`;
- * - the cost of the batch itself (`KtBudget`: documents read, writes): it stops before the engine's limits and leaves
- *   the rest pending for the next batch, so a large backlog takes several batches and never fails one forever.
+ * The batch runs the witness's OWN step check (`ktVerifyStep`, same code, same checkpoint) on every step before mapping
+ * it: a step it refuses is not mapped but `blocked` (that entity only: its valid prefix is mapped, the caller records
+ * the rest for the operator), and the rest of the log moves on. That covers the links' signatures and event rules, the
+ * IdP assertion of a user generation's first link (`ktAssertionRefusal`, at the epoch's timestamp) and its `jti`
+ * (`jtiTaken`), and the checkpoint's size. What the batch cannot see, the witness's record of an org's creator, it
+ * waits for (`creatorKnown`: the step stays out of the map until the caller confirmed it with the witness). The batch's
+ * own cost is bounded too (`KtBudget`: documents read, writes; `KtLimits`: links verified), so a large backlog takes
+ * several batches and never fails one forever.
+ *
+ * ## A blocked entity is never stuck
+ * A newer generation supersedes the blocked steps (`nextStep` with `held`): a user's `recovery_reset` with a fresh
+ * assertion (from an admitted head, `replaces` follows it by the client's own rule, or skips the generations never
+ * admitted), and, for an entity never admitted at all, the seq 1 of any later generation (an org's `recovery_reset`
+ * then counts no quorum: there is no admitted generation to count it against, as on a client's first contact).
  */
 import { constantTimeEqual, hex, type Bytes } from "../crypto/bytes.ts";
 import type { SignatureSuite } from "../crypto/ed25519.ts";
 import { idFits } from "../codec.ts";
-import { invalidInput } from "../errors.ts";
-import { parseSigchainLink, signingKeyId, type SigchainName, type SignedLink, type UserEvent } from "../sigchain.ts";
+import { invalidInput, isOwnErrorCode, ktSplitView, ktUnauthenticated, type KtUnauthenticatedReason } from "../errors.ts";
+import { extendSigchain, parseSigchainLink, signingKeyId, type IdpAssertion, type OrgEvent, type ParsedLink, type SigchainCheckpoint, type SigchainName, type SignedLink, type UserEvent } from "../sigchain.ts";
 import { merkleAppend, merkleConsistencyProof, merkleEmptyRoot, merkleInclusionProof, merkleRoot, type MerkleNodeAccessor } from "./merkle.ts";
 import { encodeSmtProof, mapEntryHash, mapKey, MemorySmt, smtProve, smtPut, smtStoredRoot, type MapEntry, type SmtStore } from "./smt.ts";
 import { ktLeafHash, signSth, verifyIdpAssertion, type IdpKeys, type KtLogLeaf, type SignedSth } from "./sth.ts";
 
-/** A chain position the log reads from the shard's chain tables; `bytes`: the generation's links up to it (wire size). */
-export type KtHead = { chainGen: number; seq: number; hash: Bytes; bytes?: number };
+/** A chain position the log reads from the shard's chain tables. */
+export type KtHead = { chainGen: number; seq: number; hash: Bytes };
 
-/** The bounds of one batch, one update, one epoch and one submission. */
+/** The bounds of one batch, one step, one epoch and one submission. */
 export type KtLimits = {
   /** Entities moved per epoch. */
   readonly updatesPerEpoch: number;
@@ -55,10 +68,16 @@ export type KtLimits = {
   readonly epochsPerBatch: number;
   /** Epochs per submission to the witness (a witness that fell behind catches up in several). */
   readonly epochsPerSubmission: number;
-  /** Links of one generation the log maps (the witness verifies them all for every update of the entity). */
+  /** New links one step (one update) carries at most. */
+  readonly linksPerStep: number;
+  /** Verification cost (`ktLinkCost`) of the links one epoch carries: an epoch always fits in one submission. */
+  readonly costPerEpoch: number;
+  /** Verification cost of the links one batch verifies (the batch runs the witness's check before mapping). */
+  readonly costPerBatch: number;
+  /** Verification cost of the links one submission carries: what bounds the witness's CPU and the reads of `kt.submission`. */
+  readonly costPerSubmission: number;
+  /** Links of one generation the component takes on append with `config.kt` (bounds a checkpoint). */
   readonly linksPerGeneration: number;
-  /** Bytes of links one update carries to the witness (its generation, plus the replaced one for a reset). */
-  readonly updateBytes: number;
   /** Bytes of links one epoch carries (so an epoch always fits in one submission). */
   readonly epochBytes: number;
   /** Bytes of links one submission carries. */
@@ -72,19 +91,27 @@ export const KT_WITNESS_MAX_BODY_BYTES = 32 * 1024 * 1024;
  * The byte bounds that fit a witness body of `maxBodyBytes`: links travel in Ember's tagged JSON (base64, 4/3), so 3/8
  * of the body is half of it once encoded, the other half for everything else (proofs, entries, JSON).
  */
-export function ktByteLimits(maxBodyBytes: number = KT_WITNESS_MAX_BODY_BYTES): Pick<KtLimits, "updateBytes" | "epochBytes" | "submissionBytes"> {
+export function ktByteLimits(maxBodyBytes: number = KT_WITNESS_MAX_BODY_BYTES): Pick<KtLimits, "epochBytes" | "submissionBytes"> {
   if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1024 * 1024) throw invalidInput("witness", "range");
   const b = Math.floor((maxBodyBytes * 3) / 8);
-  return { updateBytes: b, epochBytes: b, submissionBytes: b };
+  return { epochBytes: b, submissionBytes: b };
 }
 
-/** Bounds of one batch and of one submission (DO: 1 s of CPU, ~8k rows written per request). */
+/**
+ * Bounds of one batch and of one submission. Calibrated on the witness's own check (`bench/kt-witness.ts`, Bun, M3):
+ * one cost unit is one classic signature (~0.25 ms with its parsing), a hybrid one is 10 (~2.3 ms), so
+ * `costPerSubmission` is ~1–1.5 s of the witness's CPU and `costPerBatch` ~0.3 s of the shard's (a DO request has far
+ * more), and a submission reads at most `costPerSubmission` link rows (16 384 is the engine's limit).
+ */
 export const KT_LIMITS: KtLimits = Object.freeze({
   updatesPerEpoch: 128,
   epochsPerBatch: 8,
   epochsPerSubmission: 16,
-  /** The witness's `linksPerUpdate` (and the component's `userLinks` default). */
-  linksPerGeneration: 4096,
+  linksPerStep: 256,
+  costPerEpoch: 1024,
+  costPerBatch: 1024,
+  costPerSubmission: 4096,
+  linksPerGeneration: 8192,
   ...ktByteLimits(),
 });
 
@@ -99,14 +126,45 @@ export const KT_BATCH_BUDGET: KtBudget = Object.freeze({ reads: 6000, writes: 20
 /** The wire size of a link (body and signatures, before encoding). */
 export const ktLinkBytes = (l: { body: Uint8Array; sigs: readonly Uint8Array[] }): number => l.body.length + l.sigs.reduce((n, s) => n + s.length, 0);
 
+/**
+ * The verification cost of a link, in units of one classic signature: 1 per Ed25519 signature (64 bytes), 10 per
+ * hybrid one (Ed25519 + ML-DSA-65, ~10× the CPU). Read from the signatures' sizes, so it is known before verifying.
+ */
+export const ktLinkCost = (l: { sigs: readonly Uint8Array[] }): number => Math.max(1, l.sigs.reduce((n, s) => n + (s.length > 64 ? 10 : 1), 0));
+
+/**
+ * The approximate stored size of a checkpoint (bytes): the bound the batch and the witness both hold it to
+ * (`KT_CHECKPOINT_MAX_BYTES`, under the 2 MiB of a document or a Durable Object value).
+ */
+export function ktCheckpointBytes(cp: SigchainCheckpoint): number {
+  const n = 160 + cp.entity.length;
+  if (cp.chain === "user") return n + cp.masterKey.publicKey.length + cp.devices.reduce((t, d) => t + d[0].length + 16, 0);
+  return (
+    n +
+    cp.rootKey.publicKey.length +
+    cp.creatorUserId.length +
+    cp.admins.reduce((t, a) => t + a[0].length + a[1].publicKey.length + 16, 0) +
+    cp.members.reduce((t, m) => t + m[0].length + 16, 0) +
+    cp.removed.reduce((t, r) => t + r.length + 8, 0) +
+    cp.scopes.reduce((t, x) => t + x[0].length + 16, 0)
+  );
+}
+export const KT_CHECKPOINT_MAX_BYTES = 1536 * 1024;
+
 // ------------------------------------------------------------------------------------- the admission policy
 
 /**
- * The admission policy the component (on append and in every batch) and the witness (on admission) apply alike: the
- * IdP keys, and whether a user's `init` needs an assertion too (default: yes when there are IdP keys). A user
- * `recovery_reset` always needs one: without `idpKeys` it is refused.
+ * The admission policy the component (on append and in every batch), the witness (on admission) and the client (the
+ * historical check) apply alike: the IdP keys, whether a user's `init` needs an assertion too (default: yes when there
+ * are IdP keys), and `legacyUntil` (turning Key Transparency on in an install that already has users: until then, the
+ * FIRST entry of an entity the log never mapped is admitted without its assertion, since links appended before KT
+ * carry none; see docs/design/e2ee.md §10.5). A user `recovery_reset` always needs one: without `idpKeys` it is
+ * refused.
  */
-export type KtAdmissionPolicy = { idpKeys?: IdpKeys; requireInitAssertion?: boolean };
+export type KtAdmissionPolicy = { idpKeys?: IdpKeys; requireInitAssertion?: boolean; legacyUntil?: number };
+
+/** Whether the legacy window admits this step without its assertion (a never-mapped entity's first entry, `at ≤ legacyUntil`). */
+const legacyAdmits = (policy: KtAdmissionPolicy, at: number, firstEntry: boolean): boolean => firstEntry && policy.legacyUntil !== undefined && Number.isSafeInteger(policy.legacyUntil) && at <= policy.legacyUntil;
 
 /**
  * THE rule for the IdP assertion of a user generation's first link (`init` / `recovery_reset`), shared by the
@@ -115,8 +173,9 @@ export type KtAdmissionPolicy = { idpKeys?: IdpKeys; requireInitAssertion?: bool
  * missing, of an unknown issuer, or not bound to `(entity, chainGen, latestSeq = 1, Master Identity Key)`; `expired`:
  * `exp < at`). Any other event: `null`.
  */
-export function ktAssertionRefusal(event: UserEvent, binding: { entity: string; chainGen: number }, policy: KtAdmissionPolicy, at: number): "assertion" | "expired" | null {
+export function ktAssertionRefusal(event: UserEvent, binding: { entity: string; chainGen: number }, policy: KtAdmissionPolicy, at: number, firstEntry = false): "assertion" | "expired" | null {
   if (event.type !== "init" && event.type !== "recovery_reset") return null;
+  if (legacyAdmits(policy, at, firstEntry)) return null;
   const keys = policy.idpKeys ?? {};
   const hasIdp = Object.keys(keys).length > 0;
   if (event.type === "init" && !(policy.requireInitAssertion ?? hasIdp)) return null;
@@ -131,6 +190,18 @@ export function ktAssertionRefusal(event: UserEvent, binding: { entity: string; 
 }
 
 /**
+ * The assertion `ktAssertionRefusal` CHECKED for this event (and admitted), or null: only a checked assertion has its
+ * `jti` consumed (an `init` whose assertion the policy does not require is not checked, so a copied one never blocks).
+ */
+export function ktCheckedAssertion(event: UserEvent, policy: KtAdmissionPolicy, at: number, firstEntry = false): IdpAssertion | null {
+  if (event.type !== "init" && event.type !== "recovery_reset") return null;
+  if (legacyAdmits(policy, at, firstEntry)) return null;
+  const hasIdp = Object.keys(policy.idpKeys ?? {}).length > 0;
+  if (!hasIdp || (event.type === "init" && !(policy.requireInitAssertion ?? hasIdp))) return null;
+  return event.assertion ?? null;
+}
+
+/**
  * What a witness publishes about its configuration (`GET <base>/policy`) and the install derives from its own
  * (`kt.submit` compares them, `ktPolicyMismatch`): a mismatch means the witness will refuse what the install takes.
  */
@@ -140,17 +211,25 @@ export type KtWitnessPolicy = {
   orgResetWithoutQuorum: boolean;
   /** Issuer → hex `keyId` of its key. */
   idpKeyIds: Record<string, string>;
+  /** `KtAdmissionPolicy.legacyUntil`, or null. */
+  legacyUntil: number | null;
 };
 
 /** A policy from its parts (the defaults of both sides: `requireInitAssertion` is true when there are IdP keys). */
-export function ktWitnessPolicy(o: { directoryMode?: "replicated" | "sharded"; idpKeys?: IdpKeys; requireInitAssertion?: boolean; orgResetWithoutQuorum?: boolean }): KtWitnessPolicy {
+export function ktWitnessPolicy(o: { directoryMode?: "replicated" | "sharded"; idpKeys?: IdpKeys; requireInitAssertion?: boolean; orgResetWithoutQuorum?: boolean; legacyUntil?: number }): KtWitnessPolicy {
   const idpKeyIds: Record<string, string> = {};
   for (const [issuer, k] of Object.entries(o.idpKeys ?? {})) idpKeyIds[issuer] = hex(signingKeyId(k));
-  return { directoryMode: o.directoryMode ?? "replicated", requireInitAssertion: o.requireInitAssertion ?? Object.keys(idpKeyIds).length > 0, orgResetWithoutQuorum: o.orgResetWithoutQuorum === true, idpKeyIds };
+  return {
+    directoryMode: o.directoryMode ?? "replicated",
+    requireInitAssertion: o.requireInitAssertion ?? Object.keys(idpKeyIds).length > 0,
+    orgResetWithoutQuorum: o.orgResetWithoutQuorum === true,
+    idpKeyIds,
+    legacyUntil: o.legacyUntil !== undefined && Number.isSafeInteger(o.legacyUntil) ? o.legacyUntil : null,
+  };
 }
 
 /** The first field where two policies differ (`format`: not a policy), or null when they match. */
-export function ktPolicyMismatch(mine: KtWitnessPolicy, theirs: unknown): "directoryMode" | "requireInitAssertion" | "orgResetWithoutQuorum" | "idpKeys" | "format" | null {
+export function ktPolicyMismatch(mine: KtWitnessPolicy, theirs: unknown): "directoryMode" | "requireInitAssertion" | "orgResetWithoutQuorum" | "idpKeys" | "legacyUntil" | "format" | null {
   if (typeof theirs !== "object" || theirs === null) return "format";
   const t = theirs as Partial<KtWitnessPolicy>;
   if (t.directoryMode !== mine.directoryMode) return "directoryMode";
@@ -162,6 +241,7 @@ export function ktPolicyMismatch(mine: KtWitnessPolicy, theirs: unknown): "direc
   const ka = Object.keys(a).sort();
   const kb = Object.keys(b).sort();
   if (ka.length !== kb.length || ka.some((k, i) => k !== kb[i] || a[k] !== (b as Record<string, unknown>)[k])) return "idpKeys";
+  if ((t.legacyUntil ?? null) !== mine.legacyUntil) return "legacyUntil";
   return null;
 }
 
@@ -191,10 +271,10 @@ export interface KtChainSource {
   head(chain: SigchainName, entity: string): KtHead | null;
   /** The head of one generation, or null. */
   genHead(chain: SigchainName, entity: string, chainGen: number): KtHead | null;
-  /** One link's position and hash (`bytes`: that generation's links up to it), or null. */
+  /** One link's position and hash, or null. */
   linkHead(chain: SigchainName, entity: string, chainGen: number, seq: number): KtHead | null;
-  /** Links `1..toSeq` of a generation, in order (for submissions; the witness verifies them). */
-  links(chain: SigchainName, entity: string, chainGen: number, toSeq: number): SignedLink[];
+  /** Links `fromSeq..toSeq` of a generation, in order (a step's links: the batch and the witness verify them). */
+  links(chain: SigchainName, entity: string, chainGen: number, fromSeq: number, toSeq: number): SignedLink[];
 }
 
 /** The log's state row. */
@@ -202,6 +282,9 @@ export type KtLogState = { logId: string; treeSize: number; logRoot: Bytes; mapR
 
 /** One map transition as stored (and submitted): the entity, its previous and new entries, the update proof. */
 export type KtStoredUpdate = { chain: SigchainName; entity: string; old: MapEntry | null; next: MapEntry; proof: Bytes };
+
+/** A step the batch did not map (see `KtBlockReason`), as the store keeps it until a newer generation supersedes it. */
+export type KtHeld = { chainGen: number; seq: number };
 
 /** Where a log keeps everything (rows in `e2eeComponent`, memory in tests). Synchronous. */
 export interface KtLogStore {
@@ -214,6 +297,11 @@ export interface KtLogStore {
   putEpoch(leaf: KtLogLeaf): void;
   entry(chain: SigchainName, entity: string): MapEntry | null;
   putEntry(chain: SigchainName, entity: string, e: MapEntry): void;
+  /** The verifier's checkpoint at the entity's mapped head (the same the witness keeps), or null. */
+  checkpoint(chain: SigchainName, entity: string): SigchainCheckpoint | null;
+  putCheckpoint(chain: SigchainName, entity: string, cp: SigchainCheckpoint): void;
+  /** The entity's blocked step, if any (`KtBatchResult.blocked`, recorded by the caller). */
+  held?(chain: SigchainName, entity: string): KtHeld | null;
   updates(index: number): KtStoredUpdate[];
   putUpdate(index: number, ord: number, u: KtStoredUpdate): void;
   /** The log's signing key (created on first use by the caller). */
@@ -224,31 +312,157 @@ export interface KtLogStore {
   flush?(): void;
 }
 
-/** The next map entry of an entity, one step at a time (see the module comment), or null when caught up. */
-export function nextStep(old: MapEntry | null, src: KtChainSource, chain: SigchainName, entity: string): KtHead | null {
-  const cur = src.head(chain, entity);
-  if (!cur) return null;
-  if (!old) return src.linkHead(chain, entity, 1, 1);
-  if (old.chainGen === cur.chainGen) return cur.seq > old.latestSeq ? cur : null;
-  if (old.chainGen > cur.chainGen) return null;
-  const gh = src.genHead(chain, entity, old.chainGen);
-  if (gh && gh.seq > old.latestSeq) return gh;
-  return src.linkHead(chain, entity, old.chainGen + 1, 1);
+/** The links an update carries: the step's NEW links (after the old entry, or from seq 1 of a new generation). */
+export function stepLinks(old: { chainGen: number; latestSeq: number } | null, next: { chainGen: number; latestSeq: number }): { chainGen: number; from: number; to: number } {
+  return { chainGen: next.chainGen, from: old !== null && old.chainGen === next.chainGen ? old.latestSeq + 1 : 1, to: next.latestSeq };
 }
 
-const sameHead = (e: MapEntry, h: KtHead) => e.chainGen === h.chainGen && e.latestSeq === h.seq && constantTimeEqual(e.latestSigchainHash, h.hash);
+/**
+ * The next map entry of an entity, one step at a time (see the module comment), or null when caught up (or held with
+ * nothing newer): a step goes at most `maxLinks` past the old entry; a `held` (blocked) step is never retried, a
+ * later generation supersedes it (its seq 1), and before it only the valid prefix is mapped.
+ */
+export function nextStep(old: MapEntry | null, src: KtChainSource, chain: SigchainName, entity: string, o: { maxLinks?: number; held?: KtHeld | null } = {}): KtHead | null {
+  const cur = src.head(chain, entity);
+  if (!cur) return null;
+  const max = o.maxLinks ?? Number.MAX_SAFE_INTEGER;
+  const within = (gen: number, target: KtHead): KtHead | null => {
+    const from = old && old.chainGen === gen ? old.latestSeq : 0;
+    return target.seq - from > max ? src.linkHead(chain, entity, gen, from + max) : target;
+  };
+  let step: KtHead | null;
+  // A first entry is the seq 1 of the LATEST generation: clients verify only that one (a first contact above
+  // generation 1 is a reset for them, `acceptReset`), so a chain's earlier history is never replayed into the map.
+  if (!old) step = src.linkHead(chain, entity, cur.chainGen, 1);
+  else if (old.chainGen === cur.chainGen) step = cur.seq > old.latestSeq ? within(cur.chainGen, cur) : null;
+  else if (old.chainGen > cur.chainGen) step = null;
+  else {
+    const gh = src.genHead(chain, entity, old.chainGen);
+    step = gh && gh.seq > old.latestSeq ? within(old.chainGen, gh) : src.linkHead(chain, entity, old.chainGen + 1, 1);
+  }
+  const h = o.held;
+  if (!step || !h) return step;
+  if (step.chainGen < h.chainGen || (step.chainGen === h.chainGen && step.seq < h.seq)) return step;
+  // The valid prefix before the held link first, then nothing of that generation: the next one supersedes it.
+  if (old && old.chainGen === h.chainGen && old.latestSeq < h.seq - 1) return src.linkHead(chain, entity, h.chainGen, h.seq - 1);
+  return cur.chainGen > h.chainGen ? src.linkHead(chain, entity, h.chainGen + 1, 1) : null;
+}
 
-/** Why a step is not mapped (the entity waits; the caller records it): its assertion, or its size. */
-export type KtBlockReason = "assertion" | "expired" | "size";
+/** What the batch and the witness check a step's links against: the install's admission policy and the org valve. */
+export type KtStepPolicy = { admission: KtAdmissionPolicy; orgResetWithoutQuorum?: boolean };
+
+/**
+ * A step's verdict (`ktCheckStep`): the checkpoint after it, the assertion whose `jti` it consumes, the org creator
+ * whose key the witness must know; or the refusal (a `Kt*` error) and, for a link the verifier refused, its seq.
+ */
+export type KtStepVerdict =
+  | { ok: true; checkpoint: SigchainCheckpoint; assertion: IdpAssertion | null; creator: { userId: string; keyId: Bytes } | null }
+  | { ok: false; error: Error; failedSeq?: number };
+
+/** A sigchain refusal as the witness's error (a fork against the map's head is a split view). */
+export function ktLinksRefusal(x: unknown): Error {
+  if (isOwnErrorCode(x, "E2eeSigchainInvalid")) {
+    const reason = (x as { data?: { reason?: string } }).data?.reason;
+    if (reason === "fork") return ktSplitView("fork");
+    if (reason === "rollback") return ktUnauthenticated("rollback");
+    const direct: Readonly<Record<string, KtUnauthenticatedReason>> = { entity: "entity", root: "root", creator: "creator", quorum: "quorum" };
+    return ktUnauthenticated(reason !== undefined && reason in direct ? direct[reason]! : "links");
+  }
+  if (isOwnErrorCode(x, "KtUnauthenticatedHeadError") || isOwnErrorCode(x, "KtSplitViewDetected")) return x as Error;
+  return ktUnauthenticated("links");
+}
+
+/**
+ * THE check of one step's links, run by the witness on admission AND by the batch before mapping (so the batch never
+ * publishes what the witness refuses): the links are exactly the step's new ones (`stepLinks`); a generation's first
+ * link is the right event (`init` / `org_init` at generation 1, `recovery_reset` after), a user's carries its IdP
+ * assertion by the install's rule at the epoch's `ts` (`ktAssertionRefusal`), an org's names the entity; then
+ * `extendSigchain` from the checkpoint (a new generation is accepted here: the assertion or the quorum authorizes it;
+ * a user reset may skip generations never admitted; an org reset counts the checkpoint's admins, or none for a first
+ * entry, or, without the quorum, passes only with the valve); the result is exactly the entry (generation, seq, hash)
+ * and the checkpoint stays under `KT_CHECKPOINT_MAX_BYTES`.
+ */
+export function ktCheckStep(
+  cp: SigchainCheckpoint | null,
+  chain: SigchainName,
+  entity: string,
+  old: { chainGen: number; latestSeq: number } | null,
+  next: { chainGen: number; latestSeq: number; latestSigchainHash: Uint8Array },
+  links: readonly SignedLink[],
+  policy: KtStepPolicy,
+  ts: number,
+): KtStepVerdict {
+  const no = (error: Error, failedSeq?: number): KtStepVerdict => ({ ok: false, error, ...(failedSeq !== undefined ? { failedSeq } : {}) });
+  // The links must be the step's new ones: `extendSigchain` takes them only right after the checkpoint (or from seq 1
+  // of a new generation), and the head they verify to must be the entry's (an inflated `latestSeq` is `seq`).
+  if (!Array.isArray(links) || links.length < 1) return no(ktUnauthenticated("links"));
+  if (old !== null && cp === null) return no(ktUnauthenticated("links"));
+  const same = old !== null && old.chainGen === next.chainGen;
+  let first: ParsedLink;
+  try {
+    first = parseSigchainLink(links[0]!, chain);
+  } catch (x) {
+    return no(ktLinksRefusal(x));
+  }
+  let assertion: IdpAssertion | null = null;
+  let creator: { userId: string; keyId: Bytes } | null = null;
+  if (!same) {
+    const genesis = next.chainGen === 1;
+    if (chain === "user") {
+      const e = first.event as UserEvent;
+      if (genesis ? e.type !== "init" : e.type !== "recovery_reset") return no(ktUnauthenticated(old ? "reset" : "links"));
+      const refusal = ktAssertionRefusal(e, { entity, chainGen: next.chainGen }, policy.admission, ts, old === null);
+      if (refusal) return no(ktUnauthenticated(refusal));
+      assertion = ktCheckedAssertion(e, policy.admission, ts, old === null);
+    } else {
+      const ev = first.event as OrgEvent;
+      if (genesis ? ev.type !== "org_init" : ev.type !== "recovery_reset") return no(ktUnauthenticated(old ? "reset" : "links"));
+      const e = ev as Extract<OrgEvent, { type: "org_init" | "recovery_reset" }>;
+      if (e.orgId !== entity || first.entity !== entity) return no(ktUnauthenticated("entity"));
+      creator = { userId: e.creatorUserId, keyId: signingKeyId(e.creatorMasterKey) };
+    }
+  }
+  const run = (withoutQuorum: boolean) => extendSigchain(cp, chain, entity, links, { acceptReset: !same, allowSkip: chain === "user", earlyExit: true, ...(withoutQuorum ? { withoutQuorum: true } : {}) });
+  let checkpoint: SigchainCheckpoint;
+  try {
+    try {
+      checkpoint = run(false);
+    } catch (x) {
+      const quorum = chain === "org" && !same && old !== null && isOwnErrorCode(x, "E2eeSigchainInvalid") && (x as { data?: { reason?: string } }).data?.reason === "quorum";
+      if (!(quorum && policy.orgResetWithoutQuorum === true)) throw x;
+      checkpoint = run(true);
+    }
+  } catch (x) {
+    const seq = isOwnErrorCode(x, "E2eeSigchainInvalid") ? (x as { data?: { seq?: number } }).data?.seq : undefined;
+    return no(ktLinksRefusal(x), typeof seq === "number" ? seq : undefined);
+  }
+  if (checkpoint.chainGen !== next.chainGen) return no(ktUnauthenticated("generation"));
+  if (checkpoint.seq !== next.latestSeq) return no(ktUnauthenticated("seq"));
+  if (!constantTimeEqual(checkpoint.head, next.latestSigchainHash)) return no(ktUnauthenticated("hash"));
+  if (ktCheckpointBytes(checkpoint) > KT_CHECKPOINT_MAX_BYTES) return no(ktUnauthenticated("limit"));
+  return { ok: true, checkpoint, assertion, creator };
+}
+
+/**
+ * Why a step is not mapped (the entity's later generations still can be; the caller records it): its links (a
+ * signature, an event rule), its assertion, a `jti` already used, or the checkpoint's size.
+ */
+export type KtBlockReason = "links" | "assertion" | "expired" | "replay" | "size";
 export type KtBlockedStep = { chain: SigchainName; entity: string; chainGen: number; seq: number; reason: KtBlockReason };
+/** A step that waits for the witness to know its org creator's key (`creatorKnown`). */
+export type KtWaitingStep = { chain: SigchainName; entity: string; chainGen: number; seq: number; creatorUserId: string; creatorKeyId: Bytes };
 
 export type KtBatchResult = {
   /** Epochs published by this batch (0: nothing pending, or nothing that fits). */
   epochs: number;
   /** Entities still behind their chain's head (the caller schedules another batch). */
   pending: { chain: SigchainName; entity: string }[];
-  /** Entities whose next step the witness would refuse: not mapped, no longer pending (see the module comment). */
+  /** Entities whose next step the witness would refuse: their valid prefix mapped, no longer pending. */
   blocked: KtBlockedStep[];
+  /** Entities whose step waits for its creator (no longer pending: the caller resumes them). */
+  waiting: KtWaitingStep[];
+  /** Entities whose held step a newer generation superseded (the caller drops the record). */
+  cleared: { chain: SigchainName; entity: string }[];
   /** Whether the batch stopped on its budget (more may be pending than `pending` shows: the caller's unread rows). */
   budgetStop: boolean;
   state: KtLogState | null;
@@ -258,33 +472,45 @@ export type KtBatchOptions = {
   limits?: KtLimits;
   /** What the batch may spend (with a metered store). Default `KT_BATCH_BUDGET`. */
   budget?: KtBudget;
-  /** The install's admission policy: a user generation's first step is checked with `ktAssertionRefusal`. */
+  /** The install's admission policy (`ktAssertionRefusal`): the witness's. Default: none (no IdP keys). */
   admission?: KtAdmissionPolicy;
-  /** Reads a link (for the admission check); without it no step is checked. */
-  link?: (chain: SigchainName, entity: string, chainGen: number, seq: number) => SignedLink | null;
+  /** The install's `orgResetWithoutQuorum` (the witness's too). */
+  orgResetWithoutQuorum?: boolean;
+  /** Whether the witness admitted `keyId` for the creator's user chain; absent: not gated (no witness to refuse). */
+  creatorKnown?: (userId: string, keyId: Bytes) => boolean;
+  /** Whether `(issuer, jti)` is taken by ANOTHER generation start than this one; the batch reserves the ones it maps (`onJti`). */
+  jtiTaken?: (issuer: string, jti: string, chain: SigchainName, entity: string, chainGen: number) => boolean;
+  onJti?: (a: IdpAssertion, chain: SigchainName, entity: string, chainGen: number) => void;
 };
 
-/** The bytes one update carries to the witness: its generation up to the step, plus the replaced one for a reset. */
-function stepBytes(src: KtChainSource, chain: SigchainName, entity: string, old: MapEntry | null, step: KtHead): number {
-  const newGen = old !== null && old.chainGen !== step.chainGen;
-  const prev = newGen ? (src.genHead(chain, entity, old.chainGen)?.bytes ?? 0) : 0;
-  return (step.bytes ?? 0) + prev;
-}
+/** The lowest budget that still lets a batch map one step and close its epoch (a rescheduled batch never goes below). */
+export const KT_BATCH_FLOOR: KtBudget = Object.freeze({ reads: 256 + 2 * 64 + 128, writes: 128 + 2 * 32 + 64 });
+
+const blockReason = (e: Error): KtBlockReason => {
+  const r = (e as { data?: { reason?: string } }).data?.reason;
+  return r === "assertion" || r === "expired" ? r : r === "limit" ? "size" : "links";
+};
 
 /**
  * Publishes the pending entities: as many epochs as their steps need (at most `epochsPerBatch`, each of at most
- * `updatesPerEpoch` entities and `epochBytes`), then one STH, within the budget. `now` is the epoch's timestamp (never
- * before the previous one).
+ * `updatesPerEpoch` entities, `costPerEpoch` and `epochBytes`), then one STH, within the budget (`costPerBatch` of
+ * links verified, documents read and writes). Every step passes `ktCheckStep` first (see the module comment). `now`
+ * is the epoch's timestamp (never before the previous one).
  */
 export function publishBatch(store: KtLogStore, src: KtChainSource, logId: string, pending: readonly { chain: SigchainName; entity: string }[], now: number, o: KtBatchOptions = {}): KtBatchResult {
   const limits = o.limits ?? KT_LIMITS;
   const budget = o.budget ?? KT_BATCH_BUDGET;
+  const policy: KtStepPolicy = { admission: o.admission ?? {}, ...(o.orgResetWithoutQuorum ? { orgResetWithoutQuorum: true } : {}) };
   let state = store.state();
   const ts = Math.max(now, state?.timestamp ?? 0);
   let queue = dedupe(pending.filter((p) => logNamespace(logId, p.chain, p.entity)));
   const blocked: KtBlockedStep[] = [];
+  const waiting: KtWaitingStep[] = [];
+  const cleared: { chain: SigchainName; entity: string }[] = [];
+  const jtis = new Set<string>();
   let epochs = 0;
   let budgetStop = false;
+  let batchCost = 0;
   // The most one update cost so far (documents read, writes), to stop before the budget; the reserve closes an epoch.
   let worst = { reads: 64, writes: 32 };
   const reserve = { reads: 256, writes: 128 };
@@ -297,52 +523,97 @@ export function publishBatch(store: KtLogStore, src: KtChainSource, logId: strin
     const index = state?.treeSize ?? 0;
     const updates: KtStoredUpdate[] = [];
     const still: typeof queue = [];
-    let bytes = 0;
+    let epochCost = 0;
+    let epochBytes = 0;
     for (const p of queue) {
       if (updates.length >= limits.updatesPerEpoch || budgetStop) {
         still.push(p);
         continue;
       }
-      if (!fits()) {
+      if (!fits() || batchCost >= limits.costPerBatch) {
         budgetStop = true;
         still.push(p);
         continue;
       }
       const before = store.meter?.();
       const old = store.entry(p.chain, p.entity);
-      const step = nextStep(old, src, p.chain, p.entity);
-      if (!step) continue;
-      const size = stepBytes(src, p.chain, p.entity, old, step);
-      const block = (reason: KtBlockReason) => blocked.push({ chain: p.chain, entity: p.entity, chainGen: step.chainGen, seq: step.seq, reason });
-      if (step.seq > limits.linksPerGeneration || size > limits.updateBytes) {
-        block("size");
-        continue;
+      const held = store.held?.(p.chain, p.entity) ?? null;
+      const target = nextStep(old, src, p.chain, p.entity, { maxLinks: limits.linksPerStep, held });
+      if (!target) continue;
+      const range = stepLinks(old, { chainGen: target.chainGen, latestSeq: target.seq });
+      const all = src.links(p.chain, p.entity, target.chainGen, range.from, target.seq);
+      // A step is any prefix of its links: as many as the epoch's and the batch's cost and bytes leave (one at least).
+      let n = 0;
+      let cost = 0;
+      let bytes = 0;
+      for (const l of all) {
+        const c = ktLinkCost(l);
+        const b = ktLinkBytes(l);
+        if (n > 0 && (epochCost + cost + c > limits.costPerEpoch || batchCost + cost + c > limits.costPerBatch || epochBytes + bytes + b > limits.epochBytes)) break;
+        n++;
+        cost += c;
+        bytes += b;
       }
-      if (step.seq === 1 && p.chain === "user" && o.admission && o.link) {
-        const l = o.link(p.chain, p.entity, step.chainGen, 1);
-        let refusal: KtBlockReason | null = "assertion";
-        try {
-          if (l) refusal = ktAssertionRefusal(parseSigchainLink(l, "user").event as UserEvent, { entity: p.entity, chainGen: step.chainGen }, o.admission, ts);
-        } catch {
-          refusal = "assertion";
-        }
-        if (refusal) {
-          block(refusal);
-          continue;
-        }
-      }
-      // A full epoch (by bytes) leaves the entity for the next one; an update alone always fits (`updateBytes`).
-      if (updates.length > 0 && bytes + size > limits.epochBytes) {
+      if (n === 0 || (updates.length > 0 && (epochCost + cost > limits.costPerEpoch || epochBytes + bytes > limits.epochBytes))) {
         still.push(p);
         continue;
       }
-      bytes += size;
-      const next: MapEntry = { chainGen: step.chainGen, latestSeq: step.seq, latestSigchainHash: new Uint8Array(step.hash) as Bytes, entryTimestamp: ts, genTimestamp: old && old.chainGen === step.chainGen ? old.genTimestamp : ts };
+      if (batchCost > 0 && batchCost + cost > limits.costPerBatch) {
+        budgetStop = true;
+        still.push(p);
+        continue;
+      }
+      let links = all.slice(0, n);
+      const cp = store.checkpoint(p.chain, p.entity);
+      const entryOf = (ls: readonly SignedLink[]) => {
+        const last = parseSigchainLink(ls[ls.length - 1]!, p.chain);
+        return { chainGen: last.chainGen, latestSeq: last.seq, latestSigchainHash: last.hash };
+      };
+      let head = entryOf(links);
+      let v = ktCheckStep(cp, p.chain, p.entity, old, head, links, policy, ts);
+      let block: KtBlockedStep | null = null;
+      if (!v.ok) {
+        const at = v.failedSeq;
+        block = { chain: p.chain, entity: p.entity, chainGen: head.chainGen, seq: at ?? range.from, reason: blockReason(v.error) };
+        // The valid prefix of a same-generation step is still mapped; the link that fails and the rest are blocked.
+        if (at !== undefined && at > range.from && range.from > 1) {
+          links = links.slice(0, at - range.from);
+          head = entryOf(links);
+          v = ktCheckStep(cp, p.chain, p.entity, old, head, links, policy, ts);
+        }
+        if (!v.ok) {
+          blocked.push(block);
+          batchCost += cost;
+          continue;
+        }
+      }
+      batchCost += links.reduce((t, l) => t + ktLinkCost(l), 0);
+      if (v.creator && o.creatorKnown && !o.creatorKnown(v.creator.userId, v.creator.keyId)) {
+        waiting.push({ chain: p.chain, entity: p.entity, chainGen: head.chainGen, seq: head.latestSeq, creatorUserId: v.creator.userId, creatorKeyId: v.creator.keyId });
+        continue;
+      }
+      if (v.assertion) {
+        const k = `${v.assertion.issuer}\u0000${v.assertion.jti}`;
+        if (jtis.has(k) || o.jtiTaken?.(v.assertion.issuer, v.assertion.jti, p.chain, p.entity, head.chainGen) === true) {
+          blocked.push({ chain: p.chain, entity: p.entity, chainGen: head.chainGen, seq: 1, reason: "replay" });
+          continue;
+        }
+        jtis.add(k);
+        o.onJti?.(v.assertion, p.chain, p.entity, head.chainGen);
+      }
+      epochCost += links.reduce((t, l) => t + ktLinkCost(l), 0);
+      epochBytes += links.reduce((t, l) => t + ktLinkBytes(l), 0);
+      const next: MapEntry = { chainGen: head.chainGen, latestSeq: head.latestSeq, latestSigchainHash: new Uint8Array(head.latestSigchainHash) as Bytes, entryTimestamp: ts, genTimestamp: old && old.chainGen === head.chainGen ? old.genTimestamp : ts };
       const { proof } = smtPut(store.smt, mapKey(p.chain, p.entity), mapEntryHash(next));
       store.putEntry(p.chain, p.entity, next);
+      store.putCheckpoint(p.chain, p.entity, v.checkpoint);
       updates.push({ chain: p.chain, entity: p.entity, old, next, proof: encodeSmtProof(proof) });
-      const cur = src.head(p.chain, p.entity);
-      if (cur && !sameHead(next, cur)) still.push(p);
+      if (held && head.chainGen > held.chainGen) cleared.push({ chain: p.chain, entity: p.entity });
+      if (block) blocked.push(block);
+      else {
+        const cur = src.head(p.chain, p.entity);
+        if (cur && !sameHead(next, cur)) still.push(p);
+      }
       const after = store.meter?.();
       if (before && after) worst = { reads: Math.max(worst.reads, after.reads - before.reads + 2), writes: Math.max(worst.writes, after.writes - before.writes + 2) };
     }
@@ -362,8 +633,10 @@ export function publishBatch(store: KtLogStore, src: KtChainSource, logId: strin
     state = { ...state, sth: signSth({ logId, treeSize: state.treeSize, logRoot: state.logRoot, mapRoot: state.mapRoot, timestamp: state.timestamp }, store.signingKey()) };
     store.setState(state);
   }
-  return { epochs, pending: queue, blocked, budgetStop, state };
+  return { epochs, pending: queue, blocked, waiting, cleared, budgetStop, state };
 }
+
+const sameHead = (e: MapEntry, h: KtHead) => e.chainGen === h.chainGen && e.latestSeq === h.seq && constantTimeEqual(e.latestSigchainHash, h.hash);
 
 function dedupe<T extends { chain: string; entity: string }>(xs: readonly T[]): T[] {
   const seen = new Set<string>();
@@ -433,10 +706,8 @@ export function consistencyBetween(store: KtLogStore, from: number, to: number):
 
 /** One map transition as the witness checks it, with the signed links that authenticate it. */
 export type KtSubmittedUpdate = KtStoredUpdate & {
-  /** Links `1..next.latestSeq` of generation `next.chainGen`. */
+  /** The step's NEW links (`stepLinks`): after `old.latestSeq` in its generation, or from seq 1 of a new one. */
   links: SignedLink[];
-  /** For a new generation (`recovery_reset`): links `1..old.latestSeq` of the replaced one (an org reset's quorum). */
-  previous?: SignedLink[];
 };
 export type KtSubmittedEpoch = KtLogLeaf & { updates: KtSubmittedUpdate[] };
 
@@ -449,7 +720,9 @@ export type KtSubmission = { logId: string; fromSize: number; sth: SignedSth; co
 
 /**
  * The submission from `fromSize` (the witness's highest size): at most `epochsPerSubmission` epochs and, past the
- * first, `submissionBytes` of links (an epoch alone always fits: `epochBytes`).
+ * first, `costPerSubmission` of links (counted from the stored entries BEFORE reading them: a link costs at least 1)
+ * and `submissionBytes`. An epoch alone always fits (`costPerEpoch`, `epochBytes`), so what one submission reads and
+ * what the witness verifies are bounded whatever the chains' lengths.
  */
 export function submissionFrom(store: KtLogStore, src: KtChainSource, logId: string, fromSize: number, limits: KtLimits = KT_LIMITS): KtSubmission | null {
   const state = store.state();
@@ -457,19 +730,30 @@ export function submissionFrom(store: KtLogStore, src: KtChainSource, logId: str
   if (fromSize >= state.treeSize) return null;
   const last = Math.min(state.treeSize, fromSize + limits.epochsPerSubmission);
   const epochs: KtSubmittedEpoch[] = [];
+  let count = 0;
+  let cost = 0;
   let bytes = 0;
   for (let i = fromSize; i < last; i++) {
     const leaf = store.epoch(i)!;
-    let epochBytes = 0;
-    const updates = store.updates(i).map((u): KtSubmittedUpdate => {
-      const links = src.links(u.chain, u.entity, u.next.chainGen, u.next.latestSeq);
-      const newGen = u.old !== null && u.old.chainGen !== u.next.chainGen;
-      const previous = newGen ? src.links(u.chain, u.entity, u.old!.chainGen, u.old!.latestSeq) : undefined;
-      for (const l of [...links, ...(previous ?? [])]) epochBytes += ktLinkBytes(l);
-      return { ...u, links, ...(previous ? { previous } : {}) };
+    const stored = store.updates(i);
+    const ranges = stored.map((u) => stepLinks(u.old, u.next));
+    const n = ranges.reduce((t, r) => t + Math.max(0, r.to - r.from + 1), 0);
+    if (epochs.length > 0 && count + n > limits.costPerSubmission) break;
+    let c = 0;
+    let b = 0;
+    const updates = stored.map((u, k): KtSubmittedUpdate => {
+      const r = ranges[k]!;
+      const links = src.links(u.chain, u.entity, r.chainGen, r.from, r.to);
+      for (const l of links) {
+        c += ktLinkCost(l);
+        b += ktLinkBytes(l);
+      }
+      return { ...u, links };
     });
-    if (epochs.length > 0 && bytes + epochBytes > limits.submissionBytes) break;
-    bytes += epochBytes;
+    if (epochs.length > 0 && (cost + c > limits.costPerSubmission || bytes + b > limits.submissionBytes)) break;
+    count += n;
+    cost += c;
+    bytes += b;
     epochs.push({ ...leaf, updates });
   }
   const to = fromSize + epochs.length;
@@ -488,6 +772,10 @@ export class MemoryKtLog implements KtLogStore, KtChainSource {
   private readonly nodes = new Map<string, Bytes>();
   private readonly epochs: KtLogLeaf[] = [];
   private readonly entries = new Map<string, MapEntry>();
+  private readonly checkpoints = new Map<string, SigchainCheckpoint>();
+  /** Blocked steps (what `e2eeComponent` keeps in `kt_blocked`), recorded and cleared by `publish`. */
+  readonly heldSteps = new Map<string, KtHeld>();
+  private readonly jtis = new Map<string, string>();
   private readonly updateRows = new Map<number, KtStoredUpdate[]>();
   /** `chain\0entity` → generation → links. */
   readonly chains = new Map<string, Map<number, SignedLink[]>>();
@@ -504,17 +792,26 @@ export class MemoryKtLog implements KtLogStore, KtChainSource {
     const gens = this.chains.get(k) ?? new Map<number, SignedLink[]>();
     gens.set(chainGen, [...links]);
     this.chains.set(k, gens);
-    let bytes = 0;
     this.hashes.set(
       `${k}\u0000${chainGen}`,
-      links.map((l) => ({ ...this.parse(chain, l), bytes: (bytes += ktLinkBytes(l)) })),
+      links.map((l) => this.parse(chain, l)),
     );
     return this;
   }
 
-  /** Runs a batch over the given entities at `now`. */
+  /** Runs a batch over the given entities at `now` (recording blocked steps and `jti`s like the component). */
   publish(entities: { chain: SigchainName; entity: string }[], now: number, o: KtBatchOptions = {}): KtBatchResult {
-    return publishBatch(this, this, this.logId, entities, now, { link: (c, e, g, s) => this.chains.get(`${c}\u0000${e}`)?.get(g)?.[s - 1] ?? null, ...o });
+    const r = publishBatch(this, this, this.logId, entities, now, {
+      jtiTaken: (i, j, c, e, g) => {
+        const owner = this.jtis.get(`${i}\u0000${j}`);
+        return owner !== undefined && owner !== `${c}\u0000${e}\u0000${g}`;
+      },
+      onJti: (a, c, e, g) => this.jtis.set(`${a.issuer}\u0000${a.jti}`, `${c}\u0000${e}\u0000${g}`),
+      ...o,
+    });
+    for (const b of r.blocked) this.heldSteps.set(`${b.chain}\u0000${b.entity}`, { chainGen: b.chainGen, seq: b.seq });
+    for (const c of r.cleared) this.heldSteps.delete(`${c.chain}\u0000${c.entity}`);
+    return r;
   }
   submission(fromSize: number, limits: KtLimits = KT_LIMITS): KtSubmission | null {
     return submissionFrom(this, this, this.logId, fromSize, limits);
@@ -536,8 +833,8 @@ export class MemoryKtLog implements KtLogStore, KtChainSource {
   linkHead(chain: SigchainName, entity: string, chainGen: number, seq: number): KtHead | null {
     return this.hashes.get(`${chain}\u0000${entity}\u0000${chainGen}`)?.[seq - 1] ?? null;
   }
-  links(chain: SigchainName, entity: string, chainGen: number, toSeq: number): SignedLink[] {
-    return (this.chains.get(`${chain}\u0000${entity}`)?.get(chainGen) ?? []).slice(0, toSeq);
+  links(chain: SigchainName, entity: string, chainGen: number, fromSeq: number, toSeq: number): SignedLink[] {
+    return (this.chains.get(`${chain}\u0000${entity}`)?.get(chainGen) ?? []).slice(fromSeq - 1, toSeq);
   }
 
   // KtLogStore
@@ -566,6 +863,15 @@ export class MemoryKtLog implements KtLogStore, KtChainSource {
   }
   putEntry(chain: SigchainName, entity: string, e: MapEntry): void {
     this.entries.set(`${chain}\u0000${entity}`, e);
+  }
+  checkpoint(chain: SigchainName, entity: string): SigchainCheckpoint | null {
+    return this.checkpoints.get(`${chain}\u0000${entity}`) ?? null;
+  }
+  putCheckpoint(chain: SigchainName, entity: string, cp: SigchainCheckpoint): void {
+    this.checkpoints.set(`${chain}\u0000${entity}`, cp);
+  }
+  held(chain: SigchainName, entity: string): KtHeld | null {
+    return this.heldSteps.get(`${chain}\u0000${entity}`) ?? null;
   }
   updates(index: number): KtStoredUpdate[] {
     return this.updateRows.get(index) ?? [];

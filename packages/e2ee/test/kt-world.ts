@@ -7,10 +7,10 @@
 import { generateSigningKeyPair, type SigningKeyPair } from "../src/crypto/index.ts";
 import type { Bytes } from "../src/crypto/bytes.ts";
 import { ktLeafHash, signSth } from "../src/kt/sth.ts";
-import { MemoryKtLog, type KtStoredUpdate } from "../src/kt/core.ts";
+import { MemoryKtLog, type KtBatchOptions, type KtBatchResult, type KtStoredUpdate } from "../src/kt/core.ts";
 import { merkleAppend, merkleRoot } from "../src/kt/merkle.ts";
 import { encodeSmtProof, mapEntryHash, mapKey, smtPut, smtStoredRoot, type MapEntry } from "../src/kt/smt.ts";
-import { issueIdpAssertion } from "../src/kt/sth.ts";
+import { issueIdpAssertionWithJti } from "../src/kt/sth.ts";
 import { createReferenceWitness, memoryWitnessStorage, type KeyTransparencyWitness, type ReferenceWitnessOptions } from "../src/kt/witness.ts";
 import { linkRef, signingKeyId, type IdpAssertion, type SigchainName, type SignedLink } from "../src/sigchain.ts";
 import { append, kemPub, memberKey, pub, signer, type TestUser } from "./chains.ts";
@@ -26,7 +26,7 @@ export const ORG_LOG_KEY = generateSigningKeyPair("classic");
 let jtiN = 0;
 /** An IdP assertion for `(user, chainGen, 1, masterKey)`. */
 export function assertionFor(entity: string, chainGen: number, master: SigningKeyPair, o: { exp?: number; jti?: string; at?: number } = {}): IdpAssertion {
-  return issueIdpAssertion({ issuer: ISSUER, chain: "user", entity, chainGen, rootKey: pub(master), jti: o.jti ?? `jti-${jtiN++}`, exp: o.exp ?? (o.at ?? T0) + 5 * 60_000, key: signer(idp) });
+  return issueIdpAssertionWithJti({ issuer: ISSUER, chain: "user", entity, chainGen, rootKey: pub(master), jti: o.jti ?? `jti-${jtiN++}`, exp: o.exp ?? (o.at ?? T0) + 5 * 60_000, key: signer(idp) });
 }
 
 /** A user whose `init` carries an IdP assertion, with one device. */
@@ -62,7 +62,13 @@ export const parse = (chain: SigchainName, l: SignedLink) => {
   const r = linkRef(l, chain);
   return { chainGen: r.chainGen, seq: r.seq, hash: new Uint8Array(r.hash) as Bytes };
 };
-export const newLog = (logId: string, key = logId.startsWith("org:") ? ORG_LOG_KEY : LOG_KEY) => new MemoryKtLog(logId, signer(key), parse);
+/** A memory log whose batches apply the same admission policy as `newWitness` (the install's `idpKeys`). */
+export class TestKtLog extends MemoryKtLog {
+  override publish(entities: { chain: SigchainName; entity: string }[], now: number, o: KtBatchOptions = {}): KtBatchResult {
+    return super.publish(entities, now, { admission: { idpKeys }, ...o });
+  }
+}
+export const newLog = (logId: string, key = logId.startsWith("org:") ? ORG_LOG_KEY : LOG_KEY) => new TestKtLog(logId, signer(key), parse);
 
 /**
  * A log plus the script of what was done to it, so a lying server can fork it: `fork()` replays the same operations
@@ -83,8 +89,8 @@ export class ScriptedLog {
     const copy = [...links];
     return this.do((l) => l.setLinks(chain, entity, chainGen, copy));
   }
-  publish(entities: { chain: SigchainName; entity: string }[], at: number): this {
-    return this.do((l) => void l.publish(entities, at));
+  publish(entities: { chain: SigchainName; entity: string }[], at: number, o: KtBatchOptions = {}): this {
+    return this.do((l) => void l.publish(entities, at, o));
   }
   fork(): ScriptedLog {
     const f = new ScriptedLog(this.logId);
@@ -113,6 +119,17 @@ export function forgeEpoch(log: MemoryKtLog, updates: { chain: SigchainName; ent
   const logRoot = merkleRoot(treeSize, log.logNode);
   const sth = signSth({ logId: log.logId, treeSize, logRoot, mapRoot: o.sthMapRoot ?? mapRoot, timestamp: ts }, log.signingKey());
   log.setState({ logId: log.logId, treeSize, logRoot, mapRoot: new Uint8Array(mapRoot), timestamp: ts, sth });
+}
+
+/**
+ * A lying server's epoch moving `entity` to `link` (the batch's own check bypassed: what the witness must refuse by
+ * itself). The log's chain source must hold the link (`setLinks`), so the submission carries it.
+ */
+export function forgeStep(log: MemoryKtLog, chain: SigchainName, entity: string, link: SignedLink, ts: number, genTs?: number): void {
+  const old = log.entry(chain, entity);
+  const r = linkRef(link, chain);
+  const genTimestamp = genTs ?? (old && old.chainGen === r.chainGen ? old.genTimestamp : ts);
+  forgeEpoch(log, [{ chain, entity, next: { chainGen: r.chainGen, latestSeq: r.seq, latestSigchainHash: new Uint8Array(r.hash) as Bytes, entryTimestamp: ts, genTimestamp } }], ts);
 }
 
 export const entryOf = (l: SignedLink, chain: SigchainName, ts: number, genTs = ts): MapEntry => {

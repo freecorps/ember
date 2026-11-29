@@ -18,7 +18,8 @@
  * Client-side and pure (no Node or Cloudflare API).
  */
 import { codecGuard, decodeLabeled, encodeLabeled, idFits, signatureLength, SUITES, type Kind, type SignatureKey } from "../codec.ts";
-import { concat, constantTimeEqual, type Bytes } from "../crypto/bytes.ts";
+import { concat, constantTimeEqual, hex, type Bytes } from "../crypto/bytes.ts";
+import { randomBytes } from "../crypto/provider.ts";
 import { sign, signingPublicKey, verify, SIGNATURE_SIZES, type SignatureSuite } from "../crypto/ed25519.ts";
 import { invalidInput, ktUnauthenticated } from "../errors.ts";
 import { signingKeyId, type IdpAssertion, type SigchainName } from "../sigchain.ts";
@@ -178,9 +179,16 @@ function assertionBody(issuer: string, b: IdpAssertionBinding, jti: string, exp:
 
 /**
  * Issues an assertion (the identity provider's side: an app action, right after a fresh re-authentication, with the
- * IdP's secret key from the environment). `jti`: unique per assertion (random); `exp`: a short validity (minutes).
+ * IdP's secret key from the environment). The `jti` is generated here (128 random bits): an issuer never hands two
+ * generations the same one (the witness's set of `jti`s is global, a repeat would be a replay). `exp`: a short validity
+ * (minutes), in ms.
  */
-export function issueIdpAssertion(o: IdpAssertionBinding & { issuer: string; jti: string; exp: number; key: { suite: SignatureSuite; secretKey: Uint8Array } }): IdpAssertion {
+export function issueIdpAssertion(o: IdpAssertionBinding & { issuer: string; exp: number; key: { suite: SignatureSuite; secretKey: Uint8Array } }): IdpAssertion {
+  return issueIdpAssertionWithJti({ ...o, jti: hex(randomBytes(16)) });
+}
+
+/** `issueIdpAssertion` with a given `jti` (internal: tests of a misbehaving issuer). Not exported from an entry point. */
+export function issueIdpAssertionWithJti(o: IdpAssertionBinding & { issuer: string; jti: string; exp: number; key: { suite: SignatureSuite; secretKey: Uint8Array } }): IdpAssertion {
   if (typeof o.issuer !== "string" || o.issuer.length === 0 || typeof o.jti !== "string" || o.jti.length === 0 || !isU64(o.exp) || !idFits(o.entity) || !isU64(o.chainGen) || o.chainGen < 1) throw invalidInput("assertion", "format");
   const body = assertionBody(o.issuer, o, o.jti, o.exp);
   return { issuer: o.issuer, jti: o.jti, exp: o.exp, token: sign(o.key.suite, o.key.secretKey, ASSERTION_CONTEXT, body) };

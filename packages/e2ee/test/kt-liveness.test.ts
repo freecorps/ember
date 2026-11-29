@@ -17,7 +17,7 @@ import { linkRef, parseSigchainLink, signingKeyId, type SignedLink, type UserEve
 import { encodeLabeled, type Kind } from "../src/codec.ts";
 import { append, makeOrg, memberKey, orgEvent, pub, signer } from "./chains.ts";
 import { rejectsWith } from "./helpers.ts";
-import { idpKeys, ISSUER, ktUser, LOG_KEY, newLog, newWitness, parse, relay, ScriptedLog, T0, userReset } from "./kt-world.ts";
+import { forgeStep, idpKeys, ISSUER, ktUser, LOG_KEY, newLog, newWitness, parse, relay, ScriptedLog, T0, userReset } from "./kt-world.ts";
 
 const MIN = 60_000;
 const user$ = (entity: string) => ({ chain: "user" as const, entity });
@@ -138,8 +138,9 @@ describe("B2: the IdP assertion never stalls the log", () => {
     // An epoch dated after exp is refused, and nothing moves.
     const bob = ktUser("bob");
     users.setLinks("user", "bob", 1, bob.chain.slice(0, 1));
-    const late = users.publish([user$("bob")], T0 + 6 * MIN);
-    expect(late.epochs).toBe(1);
+    // The honest batch blocks it (bob only); a lying server's epoch is refused and nothing moves.
+    expect(users.publish([user$("bob")], T0 + 6 * MIN).blocked.map((b) => b.reason)).toEqual(["expired"]);
+    forgeStep(users, "user", "bob", bob.chain[0]!, T0 + 6 * MIN);
     await rejectsWith(relay(users, witness), "KtUnauthenticatedHeadError", { reason: "expired" });
     expect((await witness.highest("users"))!.treeSize).toBe(2);
   });
@@ -167,29 +168,38 @@ describe("B2: the IdP assertion never stalls the log", () => {
 });
 
 describe("B3 / S2: bounded batches, updates, epochs and submissions", () => {
-  it("a generation longer than the witness takes is never mapped (blocked: size); a submission splits on bytes", async () => {
+  it("a long generation is mapped in bounded steps (only the new links travel); a submission splits on cost and bytes", async () => {
     const ana = ktUser("ana");
     const bob = ktUser("bob");
-    for (let i = 0; i < 3; i++) append(ana.chain, "user", "ana", { type: "revoke_device", deviceId: `x${i}` }, [signer(ana.master)]);
+    for (let i = 0; i < 3; i++) append(ana.chain, "user", "ana", { type: "add_device", deviceId: `x${i}`, signingKey: pub(ana.device) }, [signer(ana.master), signer(ana.device)]);
     const users = newLog("users");
     users.setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, bob.chain);
-    const limits = { ...KT_LIMITS, linksPerGeneration: 3 };
+    const limits = { ...KT_LIMITS, linksPerStep: 2 };
     const res = users.publish([user$("ana"), user$("bob")], T0, { limits });
-    // ana's seq 1 is mapped, then her head (seq 5 > 3) is blocked; bob goes all the way.
-    expect(res.blocked).toEqual([{ chain: "user", entity: "ana", chainGen: 1, seq: 5, reason: "size" }]);
-    expect(users.entry("user", "ana")?.latestSeq).toBe(1);
-    expect(users.entry("user", "bob")?.latestSeq).toBe(2);
-    // Two epochs, one submission each when one epoch alone is over the submission's bytes.
-    const tiny = { ...KT_LIMITS, submissionBytes: 1 };
-    const s1 = users.submission(0, tiny)!;
-    expect(s1.epochs.length).toBe(1);
-    const { witness } = newWitness();
-    await witness.submit(s1);
-    expect((await witness.submit(users.submission(1, tiny)!)).treeSize).toBe(2);
+    // ana: seq 1, then 3, then 5 (one step per epoch, at most 2 new links each); bob: 1, then 2.
+    expect(res.epochs).toBe(3);
+    expect(res.blocked).toEqual([]);
+    expect(users.entry("user", "ana")?.latestSeq).toBe(5);
+    expect(users.updates(1).map((u) => [u.entity, u.old?.latestSeq, u.next.latestSeq])).toEqual([
+      ["ana", 1, 3],
+      ["bob", 1, 2],
+    ]);
+    // Every update carries only its new links.
+    const all = users.submission(0)!;
+    expect(all.epochs.map((e) => e.updates.map((u) => u.links.length))).toEqual([[1, 1], [2, 1], [2]]);
+    // Split on cost (counted before reading) and on bytes: one epoch per submission, each admitted.
+    for (const tiny of [{ ...KT_LIMITS, costPerSubmission: 1 }, { ...KT_LIMITS, submissionBytes: 1 }]) {
+      const { witness } = newWitness();
+      for (let size = 0; size < 3; ) {
+        const sub = users.submission(size, tiny)!;
+        expect(sub.epochs.length).toBe(1);
+        size = (await witness.submit(sub)).treeSize;
+      }
+    }
     // The default byte bound, once encoded (base64 4/3 + JSON), stays under the witness's default 32 MiB body.
     const perLink = encodeJson(ana.chain).length / ana.chain.length;
     const rawPerLink = ana.chain.reduce((n, l) => n + l.body.length + l.sigs.reduce((m, x) => m + x.length, 0), 0) / ana.chain.length;
-    expect((KT_LIMITS.updateBytes / rawPerLink) * perLink).toBeLessThan(32 * 1024 * 1024);
+    expect((KT_LIMITS.epochBytes / rawPerLink) * perLink).toBeLessThan(32 * 1024 * 1024);
   });
 });
 
@@ -243,7 +253,7 @@ describe("S3: the witness's commit compares every entity it read", () => {
   it("a commit whose read entity moved meanwhile is lost (and retried by submit)", async () => {
     const storage = memoryWitnessStorage();
     const base = { logId: "users", expectedSize: 0, log: { logId: "users", sth: null as never, frontier: { size: 0, nodes: [] } }, entities: [], jtis: [], roots: [] };
-    const rec = { logId: "users", chain: "user" as const, entity: "ana", chainGen: 1, seq: 1, hash: new Uint8Array(32) };
+    const rec = { logId: "users", chain: "user" as const, entity: "ana", chainGen: 1, seq: 1, hash: new Uint8Array(32), checkpoint: null as never };
     expect(await storage.commit({ ...base, log: { ...base.log, sth: { treeSize: 0 } as never }, entitiesRead: [{ chain: "user", entity: "ana", version: null }], entities: [rec] })).toBe(true);
     // A second admission that read "absent" before the first committed: refused.
     expect(await storage.commit({ ...base, expectedSize: 0, log: { ...base.log, sth: { treeSize: 0 } as never }, entitiesRead: [{ chain: "user", entity: "ana", version: null }] })).toBe(false);

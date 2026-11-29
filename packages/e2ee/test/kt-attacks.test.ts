@@ -14,7 +14,7 @@ import { KT_LIMITS } from "../src/kt/core.ts";
 import { linkRef, signingKeyId, type SignedLink } from "../src/sigchain.ts";
 import { append, makeOrg, memberKey, orgEvent, pub, signer } from "./chains.ts";
 import { rejectsWith } from "./helpers.ts";
-import { assertionFor, entryOf, forgeEpoch, ktUser, newWitness, relay, ScriptedLog, T0, userReset } from "./kt-world.ts";
+import { assertionFor, entryOf, forgeEpoch, forgeStep, ktUser, newWitness, relay, ScriptedLog, T0, userReset } from "./kt-world.ts";
 
 const MIN = 60_000;
 const ana$ = { chain: "user" as const, entity: "ana" };
@@ -131,7 +131,12 @@ describe("(b) an authentic link paired with an inflated latestSeq", () => {
     // A link not signed by ana's Master Identity Key.
     const forged = [...ana.chain];
     append(forged, "user", "ana", { type: "revoke_device", deviceId: "ana-phone" }, [signer(generateSigningKeyPair("classic"))]);
-    const liar3 = users.fork().setLinks("user", "ana", 1, forged).publish([ana$], T0 + MIN);
+    // The honest batch runs the witness's own check: it never maps it (only ana is blocked).
+    const honest3 = users.fork().setLinks("user", "ana", 1, forged);
+    expect(honest3.log.publish([ana$], T0 + MIN).blocked).toEqual([{ chain: "user", entity: "ana", chainGen: 1, seq: 3, reason: "links" }]);
+    // A lying server that maps it anyway: the witness refuses.
+    const liar3 = users.fork().setLinks("user", "ana", 1, forged);
+    forgeStep(liar3.log, "user", "ana", forged[2]!, T0 + MIN);
     await rejectsWith(relay(liar3.log, witness), "KtUnauthenticatedHeadError", { reason: "links" });
     // The honest server's next batch goes through.
     users.setLinks("user", "ana", 1, ext).publish([ana$], T0 + MIN);
@@ -146,12 +151,16 @@ describe("(c) org_init, a conflicting init, and recovery_reset with the IdP asse
     const bad: SignedLink[] = [];
     const root = generateSigningKeyPair("classic");
     append(bad, "org", "acme2", { type: "org_init", orgId: "evil", orgRootKey: pub(root), creatorUserId: "ana", creatorMasterKey: pub(ana.master) }, [signer(root), signer(ana.master)]);
-    const l1 = new ScriptedLog("org:acme2").setLinks("org", "acme2", 1, bad).publish([{ chain: "org", entity: "acme2" }], T0);
+    const l1 = new ScriptedLog("org:acme2").setLinks("org", "acme2", 1, bad);
+    expect(l1.log.publish([{ chain: "org", entity: "acme2" }], T0).blocked.map((b) => b.reason)).toEqual(["links"]);
+    forgeStep(l1.log, "org", "acme2", bad[0]!, T0);
     await rejectsWith(relay(l1.log, witness), "KtUnauthenticatedHeadError", { reason: "entity" });
     // A root key in the payload that did not sign.
     const bad2: SignedLink[] = [];
     append(bad2, "org", "acme3", { type: "org_init", orgId: "acme3", orgRootKey: pub(generateSigningKeyPair("classic")), creatorUserId: "ana", creatorMasterKey: pub(ana.master) }, [signer(root), signer(ana.master)]);
-    const l2 = new ScriptedLog("org:acme3").setLinks("org", "acme3", 1, bad2).publish([{ chain: "org", entity: "acme3" }], T0);
+    const l2 = new ScriptedLog("org:acme3").setLinks("org", "acme3", 1, bad2);
+    expect(l2.log.publish([{ chain: "org", entity: "acme3" }], T0).blocked.map((b) => b.reason)).toEqual(["links"]);
+    forgeStep(l2.log, "org", "acme3", bad2[0]!, T0);
     await rejectsWith(relay(l2.log, witness), "KtUnauthenticatedHeadError");
     // A creator whose Master Identity Key is not the one the witness accepted for the creator's own chain.
     const mallory = generateSigningKeyPair("classic");
@@ -196,26 +205,25 @@ describe("(c) org_init, a conflicting init, and recovery_reset with the IdP asse
     const { users, witness, ana, clock } = await world();
     const at = (await witness.highest("users"))!.treeSize;
     const stillHighest = async () => expect((await witness.highest("users"))!.treeSize).toBe(at);
+    // The honest batch blocks the step (ana only); a lying server mapping it anyway is refused by the witness.
+    const refused = async (gen: SignedLink[], ts: number, reason: "assertion" | "expired" | "replay") => {
+      expect(users.fork().setLinks("user", "ana", 2, gen).log.publish([ana$], ts).blocked.map((x) => x.reason)).toEqual([reason]);
+      const liar = users.fork().setLinks("user", "ana", 2, gen);
+      forgeStep(liar.log, "user", "ana", gen[0]!, ts);
+      await rejectsWith(relay(liar.log, witness), "KtUnauthenticatedHeadError", { reason });
+      await stillHighest();
+    };
     // Bound to another key (the attacker's root) than the reset's.
-    const wrongKey = userReset(ana, { assertion: assertionFor("ana", 2, generateSigningKeyPair("classic")) });
-    const l1 = users.fork().setLinks("user", "ana", 2, wrongKey.chain).publish([ana$], T0 + MIN);
-    await rejectsWith(relay(l1.log, witness), "KtUnauthenticatedHeadError", { reason: "assertion" });
+    await refused(userReset(ana, { assertion: assertionFor("ana", 2, generateSigningKeyPair("classic")) }).chain, T0 + MIN, "assertion");
     // Bound to another generation (same key as the reset's: only the generation differs).
     const m = generateSigningKeyPair("classic");
-    const wrongGen = userReset(ana, { master: m, assertion: assertionFor("ana", 3, m) });
-    const l2 = users.fork().setLinks("user", "ana", 2, wrongGen.chain).publish([ana$], T0 + MIN);
-    await rejectsWith(relay(l2.log, witness), "KtUnauthenticatedHeadError", { reason: "assertion" });
+    await refused(userReset(ana, { master: m, assertion: assertionFor("ana", 3, m) }).chain, T0 + MIN, "assertion");
     // No assertion at all.
-    const none = userReset(ana, { assertion: null });
-    const l3 = users.fork().setLinks("user", "ana", 2, none.chain).publish([ana$], T0 + MIN);
-    await rejectsWith(relay(l3.log, witness), "KtUnauthenticatedHeadError", { reason: "assertion" });
+    await refused(userReset(ana, { assertion: null }).chain, T0 + MIN, "assertion");
     // Expired at the EPOCH's time (exp = T0 + 5 min, the epoch at T0 + 10 min).
-    const late = userReset(ana);
-    const l4 = users.fork().setLinks("user", "ana", 2, late.chain).publish([ana$], T0 + 10 * MIN);
     clock.now = T0 + 10 * MIN;
-    await rejectsWith(relay(l4.log, witness), "KtUnauthenticatedHeadError", { reason: "expired" });
+    await refused(userReset(ana).chain, T0 + 10 * MIN, "expired");
     clock.now = T0 + MIN;
-    await stillHighest();
     // A valid one is taken, once: its jti cannot serve again (a second reset reusing it).
     const m2 = generateSigningKeyPair("classic");
     const g: SignedLink[] = [];
@@ -225,8 +233,10 @@ describe("(c) org_init, a conflicting init, and recovery_reset with the IdP asse
     const m3 = generateSigningKeyPair("classic");
     const g3: SignedLink[] = [];
     append(g3, "user", "ana", { type: "recovery_reset", masterKey: pub(m3), userKey: { kem: "x25519", publicKey: ana.userKey.publicKey }, replaces: linkRef(g[0]!, "user"), assertion: { ...assertionFor("ana", 3, m3, { jti: "once", at: T0 + MIN }) } }, [signer(m3)], { chainGen: 3, seq: 1, prevHash: null });
-    const replay = users.fork().setLinks("user", "ana", 3, g3).publish([ana$], T0 + 2 * MIN);
     clock.now = T0 + 2 * MIN;
+    expect(users.fork().setLinks("user", "ana", 3, g3).log.publish([ana$], T0 + 2 * MIN).blocked.map((x) => x.reason)).toEqual(["replay"]);
+    const replay = users.fork().setLinks("user", "ana", 3, g3);
+    forgeStep(replay.log, "user", "ana", g3[0]!, T0 + 2 * MIN);
     await rejectsWith(relay(replay.log, witness), "KtUnauthenticatedHeadError", { reason: "replay" });
   });
 
@@ -262,8 +272,13 @@ describe("(c) org_init, a conflicting init, and recovery_reset with the IdP asse
     };
     // Admins: ana and bob. Ana alone is no strict majority.
     const alone = reset([]);
-    const l1 = orgs.fork().setLinks("org", "acme", 2, alone.chain).publish([acme$], T0 + MIN);
-    await rejectsWith(relay(l1.log, witness), "KtUnauthenticatedHeadError", { reason: "quorum" });
+    // The honest batch of an install without the valve never maps it; a lying server's epoch is refused.
+    expect(orgs.fork().setLinks("org", "acme", 2, alone.chain).log.publish([acme$], T0 + MIN).blocked.map((x) => x.reason)).toEqual(["links"]);
+    const liar = orgs.fork().setLinks("org", "acme", 2, alone.chain);
+    forgeStep(liar.log, "org", "acme", alone.chain[0]!, T0 + MIN);
+    await rejectsWith(relay(liar.log, witness), "KtUnauthenticatedHeadError", { reason: "quorum" });
+    // An install with the valve maps it (its batch runs the same check with the valve).
+    const l1 = orgs.fork().setLinks("org", "acme", 2, alone.chain).publish([acme$], T0 + MIN, { orgResetWithoutQuorum: true });
     // The witness that opted into the install's valve takes it (clients still need acceptReset).
     const { witness: valve } = newWitness({ orgResetWithoutQuorum: true });
     const users2 = new ScriptedLog("users").setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, bob.chain).publish([ana$, { chain: "user", entity: "bob" }], T0);
@@ -339,7 +354,7 @@ describe("(f) atomic advance of highestSth", () => {
     append(ext, "user", "ana", { type: "revoke_device", deviceId: "ana-phone" }, [signer(ana.master)]);
     const prefix = new ScriptedLog("users");
     // Rebuild the same history except the last epoch's timestamp: same size, another STH.
-    prefix.setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, (users.log.links("user", "bob", 1, 2))).publish([ana$, { chain: "user", entity: "bob" }], T0 + 1);
+    prefix.setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, (users.log.links("user", "bob", 1, 1, 2))).publish([ana$, { chain: "user", entity: "bob" }], T0 + 1);
     const sub = prefix.log.submission(0)!;
     expect(sub.sth.treeSize).toBe(at.treeSize);
     await rejectsWith(witness.submit(sub), "KtSplitViewDetected", { reason: "equivocation" });
@@ -377,7 +392,7 @@ describe("(g) split view, and local equivocation without a witness", () => {
     await relay(users.log, witness);
     // The fork re-publishes with another timestamp: same size, another STH.
     const bobView = new ScriptedLog("users");
-    bobView.setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, users.log.links("user", "bob", 1, 2)).publish([ana$, { chain: "user", entity: "bob" }], T0).setLinks("user", "ana", 1, ext).publish([ana$], T0 + MIN + 1);
+    bobView.setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, users.log.links("user", "bob", 1, 1, 2)).publish([ana$, { chain: "user", entity: "bob" }], T0).setLinks("user", "ana", 1, ext).publish([ana$], T0 + MIN + 1);
     await rejectsWith(verifyUserWithKt(ext, opts("ana"), { bundle: bobView.log.bundle("user", "ana")!, logId: "users", witness, verificationMode: "tofu-alert" }), "KtSplitViewDetected", { reason: "equivocation" });
     // Gossip between the two clients catches it too.
     const mine = users.log.state()!.sth!;
@@ -391,7 +406,7 @@ describe("(g) split view, and local equivocation without a witness", () => {
     const v1 = await verifyUserWithKt(ana.chain, opts("ana"), { bundle: users.log.bundle("user", "ana")!, logId: "users", verificationMode: "tofu-alert", acceptRootKeyId: signingKeyId(pub(ana.master)) });
     expect(v1.ktStatus).toBe("no-witness");
     // Another STH at the pinned size.
-    const other = new ScriptedLog("users").setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, users.log.links("user", "bob", 1, 2)).publish([ana$, { chain: "user", entity: "bob" }], T0 + 5);
+    const other = new ScriptedLog("users").setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, users.log.links("user", "bob", 1, 1, 2)).publish([ana$, { chain: "user", entity: "bob" }], T0 + 5);
     await rejectsWith(verifyUserWithKt(ana.chain, opts("ana", { pin: v1.pin }), { bundle: other.log.bundle("user", "ana", v1.ktPin.sth.treeSize)!, logId: "users", ktPin: v1.ktPin, verificationMode: "tofu-alert" }), "KtSplitViewDetected", { reason: "equivocation" });
     // A head with another hash at the pinned (chainGen, seq): the sigchain pin's fork check.
     const alt = [ana.chain[0]!];
@@ -436,7 +451,7 @@ describe("(j) history rewrite and rollback", () => {
     const { users, witness, ana } = await world();
     const v1 = await verifyUserWithKt(ana.chain, opts("ana"), { bundle: users.log.bundle("user", "ana")!, logId: "users", witness, verificationMode: "strict" });
     // A rewritten history: the same chains published with another first timestamp, then one more epoch.
-    const rewritten = new ScriptedLog("users").setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, users.log.links("user", "bob", 1, 2)).publish([ana$, { chain: "user", entity: "bob" }], T0 - 1);
+    const rewritten = new ScriptedLog("users").setLinks("user", "ana", 1, ana.chain).setLinks("user", "bob", 1, users.log.links("user", "bob", 1, 1, 2)).publish([ana$, { chain: "user", entity: "bob" }], T0 - 1);
     const ext = [...ana.chain];
     append(ext, "user", "ana", { type: "revoke_device", deviceId: "ana-phone" }, [signer(ana.master)]);
     rewritten.setLinks("user", "ana", 1, ext).publish([ana$], T0 + MIN);

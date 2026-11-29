@@ -175,9 +175,9 @@ describe("e2eeComponent: Key Transparency", () => {
     expect(stats.rowsWritten).toBeLessThan(6000);
     expect(stats.documentsRead).toBeLessThan(8000);
     await w.t.finishScheduled();
-    // 150 seq 1s at 128 per epoch (128 + 22, pending rows in index order: u0, u1, u10…), then the heads of the
-    // two-step users: u8 and u9 come after the first 128, so their heads need a third epoch.
-    expect(await relay(w, "users", GLOBAL)).toBe(3);
+    // 150 seq 1s at 128 per epoch, in arrival order (u0…u127, then u128…u149), and the heads of the ten two-step
+    // users (u0…u9) in the second epoch with the last 22.
+    expect(await relay(w, "users", GLOBAL)).toBe(2);
     expect(((await w.t.query(w.api.kt.userProof, { userId: "u3" }, GLOBAL)) as KtProofBundle).entry?.latestSeq).toBe(2);
     const status = (await w.t.query(w.api.kt.status, { logId: "users" }, GLOBAL)) as { pending: number; blocked: unknown[] };
     expect(status).toMatchObject({ pending: 0, blocked: [] });
@@ -206,7 +206,7 @@ describe("e2eeComponent: Key Transparency", () => {
   }, 60_000);
 
   it("kt.submit relays every batch to the install's witness (witnessUrl)", async () => {
-    const w = await world({ witnessUrl: "https://witness.test/v1" });
+    const w = await world({ witnessUrl: "https://witness.test/v1", env: { EMBER_KT_WITNESS_SECRET: "kt-relay-secret-0123456789" } });
     const handler = witnessHttpHandler(w.witness, { base: "/v1", allowAnySubmitter: true });
     vi.stubGlobal("fetch", (u: string, init?: RequestInit) => handler(new Request(u, init)));
     const ana = ktUser("ana", w.t.now());
@@ -304,10 +304,15 @@ describe("e2eeComponent: Key Transparency", () => {
     anon.clock.now = anon.t.now() + 5000;
     await anon.t.advance(2000);
     expect(await anon.witness.highest("users")).toBe(null);
+    // A missing secret is a configuration problem: shown, and not retried every hour as if the witness were down.
+    const anonSt = (await anon.t.query(anon.api.kt.status, { logId: "users" }, GLOBAL)) as { relay: { status: string; reason?: string; retryAt?: number } };
+    expect(anonSt.relay).toMatchObject({ status: "config", reason: "secret" });
+    expect(anonSt.relay.retryAt).toBeUndefined();
+    expect(anon.t.scheduled().filter((j) => String((j as { fn?: string }).fn).endsWith("submit"))).toEqual([]);
   });
 
   it("S6: kt.submit compares the witness's policy; a mismatch shows in kt.status and what the witness would refuse is refused on append", async () => {
-    const w = await world({ witnessUrl: "https://witness.test/v1" });
+    const w = await world({ witnessUrl: "https://witness.test/v1", env: { EMBER_KT_WITNESS_SECRET: "kt-relay-secret-0123456789" } });
     // The witness holds ANOTHER key for the issuer (a rotated IdP key set on one side only).
     const { witness } = newWitness({ idpKeys: { [ISSUER]: pub(generateSigningKeyPair("classic")) } });
     const handler = witnessHttpHandler(witness, { base: "/v1", allowAnySubmitter: true });

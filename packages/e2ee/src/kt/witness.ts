@@ -66,8 +66,8 @@ import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { idFits } from "../codec.ts";
 import { constantTimeEqual, hex, utf8, type Bytes } from "../crypto/bytes.ts";
 import { fail, invalidInput, isOwnErrorCode, ktSplitView, ktSuperseded, ktUnauthenticated, ktWitness, type KtUnauthenticatedReason } from "../errors.ts";
-import { parseSigchainLink, signingKeyId, verifyOrgSigchain, verifyUserSigchain, type OrgEvent, type SigchainName, type SigchainPin, type SignedLink, type UserEvent } from "../sigchain.ts";
-import { isKtLogIdShape, KT_LIMITS, KT_WITNESS_MAX_BODY_BYTES, ktAssertionRefusal, ktWitnessPolicy, logNamespace, type KtSubmission, type KtSubmittedUpdate, type KtWitnessPolicy } from "./core.ts";
+import { signingKeyId, type SigchainCheckpoint, type SigchainName } from "../sigchain.ts";
+import { isKtLogIdShape, KT_LIMITS, KT_WITNESS_MAX_BODY_BYTES, ktCheckStep, ktLinkCost, ktPolicyMismatch, ktWitnessPolicy, logNamespace, type KtSubmission, type KtSubmittedUpdate, type KtWitnessPolicy } from "./core.ts";
 import { emptyFrontier, frontierAppend, frontierRoot, isFrontier, merkleEmptyRoot, verifyMerkleConsistency, type MerkleFrontier } from "./merkle.ts";
 import { decodeSmtProof, isMapEntry, mapEntryHash, mapKey, SMT_EMPTY, smtRootAfter, verifySmtEntry, type MapEntry } from "./smt.ts";
 import { isLogId, isSignedSth, ktLeafHash, sameKey, sameSth, verifySthSignature, type IdpKeys, type SignedSth } from "./sth.ts";
@@ -84,7 +84,24 @@ export interface KeyTransparencyWitness {
   submit(submission: KtSubmission): Promise<SignedSth>;
   /** The witness's configuration, to compare with the install's (`ktPolicyMismatch`). Optional. */
   policy?(): Promise<KtWitnessPolicy>;
+  /**
+   * What the witness admitted for an entity: its log, head, and (a user) the `keyId`s of the Master Identity Keys an
+   * `org_init` / org reset may name as its creator's (`requireKnownCreator`). Null when it admitted nothing. The
+   * install's relay asks it before publishing an org's first link of a generation (docs/design/e2ee.md §10.5). Optional.
+   */
+  entity?(chain: SigchainName, entity: string): Promise<KtWitnessEntity | null>;
 }
+
+/** The public part of a witness's record of an entity (no checkpoint: only what `entity()` answers). */
+export type KtWitnessEntity = { logId: string; chainGen: number; seq: number; hash: Bytes; creatorKeyIds: Bytes[] };
+
+/** The keys an org may name as created by this user: current, the generation's root, and earlier generations'. */
+const creatorKeys = (c: WitnessEntityRecord | null): Bytes[] => (c ? [c.masterKeyId, c.rootKeyId, ...(c.formerKeyIds ?? [])].filter((k): k is Bytes => k instanceof Uint8Array) : []);
+const heldKey = (c: WitnessEntityRecord | null, keyId: Uint8Array): boolean => creatorKeys(c).some((k) => constantTimeEqual(k, keyId));
+
+/** Whether a stored checkpoint is the entity's (storage the witness wrote itself; a sanity check, not a trust one). */
+const isCheckpoint = (cp: unknown, chain: SigchainName, entity: string): cp is SigchainCheckpoint =>
+  typeof cp === "object" && cp !== null && (cp as SigchainCheckpoint).chain === chain && (cp as SigchainCheckpoint).entity === entity && (cp as SigchainCheckpoint).head instanceof Uint8Array;
 
 // ------------------------------------------------------------------------------------------------ storage
 
@@ -94,7 +111,19 @@ export type WitnessLogRecord = { logId: string; sth: SignedSth; frontier: Merkle
  * generation's root, and up to `MAX_FORMER_KEYS` of earlier generations: an `org_init` signed before its creator's
  * reset stays admissible, see `requireKnownCreator`).
  */
-export type WitnessEntityRecord = { logId: string; chain: SigchainName; entity: string; chainGen: number; seq: number; hash: Bytes; masterKeyId?: Bytes; rootKeyId?: Bytes; formerKeyIds?: Bytes[] };
+export type WitnessEntityRecord = {
+  logId: string;
+  chain: SigchainName;
+  entity: string;
+  chainGen: number;
+  seq: number;
+  hash: Bytes;
+  /** The verifier's state at this head: the next links are verified from it (incremental, see the module comment). */
+  checkpoint: SigchainCheckpoint;
+  masterKeyId?: Bytes;
+  rootKeyId?: Bytes;
+  formerKeyIds?: Bytes[];
+};
 const MAX_FORMER_KEYS = 16;
 export type WitnessRoot = { treeSize: number; logRoot: Bytes; mapRoot: Bytes; timestamp: number };
 export type WitnessCommit = {
@@ -204,6 +233,11 @@ export type ReferenceWitnessOptions = {
   /** A user's `init` must carry an IdP assertion (default: true when `idpKeys` is set, as in the component). */
   requireInitAssertion?: boolean;
   /**
+   * The install's `kt.legacyUntil` (turning KT on in an install with users): until then a never-admitted entity's
+   * first entry needs no assertion (`KtAdmissionPolicy.legacyUntil`). Same value on both sides (`GET /policy`).
+   */
+  legacyUntil?: number;
+  /**
    * An `org_init` / org `recovery_reset` is taken only when the creator's Master Identity Key is one the witness
    * accepted for the creator's own chain (default true: witness the directory log too, and before the org's).
    */
@@ -221,28 +255,16 @@ export type ReferenceWitnessOptions = {
   maxSkewMs?: number;
   /** How long after `exp` a `jti` is kept (default 30 days; see the module comment). */
   jtiRetentionMs?: number;
-  /** Bounds of a submission. */
-  limits?: { epochs?: number; updatesPerEpoch?: number; linksPerUpdate?: number };
+  /**
+   * Bounds of a submission: epochs, updates per epoch, new links per update, and the verification cost of all its
+   * links (`ktLinkCost`: what bounds the witness's CPU per submission; the install's `costPerSubmission`).
+   */
+  limits?: { epochs?: number; updatesPerEpoch?: number; linksPerUpdate?: number; costPerSubmission?: number };
 };
 
-const WITNESS_LIMITS = { epochs: 64, updatesPerEpoch: 1024, linksPerUpdate: KT_LIMITS.linksPerGeneration };
+const WITNESS_LIMITS = { epochs: 64, updatesPerEpoch: 1024, linksPerUpdate: KT_LIMITS.linksPerStep, costPerSubmission: KT_LIMITS.costPerSubmission };
 
 const sameEntry = (a: { chainGen: number; latestSeq: number; latestSigchainHash: Uint8Array }, b: { chainGen: number; seq: number; hash: Uint8Array }) => a.chainGen === b.chainGen && a.latestSeq === b.seq && constantTimeEqual(a.latestSigchainHash, b.hash);
-
-/** A sigchain refusal as the witness's error (a fork against the map's head is a split view). */
-function linksRefusal(x: unknown): Error {
-  if (isOwnErrorCode(x, "E2eeSigchainInvalid")) {
-    const reason = (x as { data?: { reason?: string } }).data?.reason;
-    if (reason === "fork") return ktSplitView("fork");
-    if (reason === "rollback") return ktUnauthenticated("rollback");
-    const direct: Readonly<Record<string, KtUnauthenticatedReason>> = { entity: "entity", root: "root", creator: "creator", quorum: "quorum" };
-    return ktUnauthenticated(reason !== undefined && reason in direct ? direct[reason]! : "links");
-  }
-  if (isOwnErrorCode(x, "KtUnauthenticatedHeadError") || isOwnErrorCode(x, "KtSplitViewDetected")) return x as Error;
-  return ktUnauthenticated("links");
-}
-
-const pinOf = (chain: SigchainName, entity: string, old: MapEntry): SigchainPin => ({ chain, entity, chainGen: old.chainGen, lastSeq: old.latestSeq, lastHash: old.latestSigchainHash, rootKeyId: new Uint8Array(32) });
 
 /** The reference witness (see the module comment). */
 export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTransparencyWitness {
@@ -251,8 +273,14 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
   const mode = o.directoryMode ?? "replicated";
   if (mode !== "replicated" && mode !== "sharded") throw invalidInput("witness", "type");
   // The same defaults as the component's (`ktWitnessPolicy`, `ktAssertionRefusal`).
-  const policy = ktWitnessPolicy({ directoryMode: mode, idpKeys, ...(o.requireInitAssertion !== undefined ? { requireInitAssertion: o.requireInitAssertion } : {}), orgResetWithoutQuorum: o.orgResetWithoutQuorum === true });
-  const admission = { idpKeys, requireInitAssertion: policy.requireInitAssertion };
+  const policy = ktWitnessPolicy({
+    directoryMode: mode,
+    idpKeys,
+    ...(o.requireInitAssertion !== undefined ? { requireInitAssertion: o.requireInitAssertion } : {}),
+    orgResetWithoutQuorum: o.orgResetWithoutQuorum === true,
+    ...(o.legacyUntil !== undefined ? { legacyUntil: o.legacyUntil } : {}),
+  });
+  const stepPolicy = { admission: { idpKeys, requireInitAssertion: policy.requireInitAssertion, ...(policy.legacyUntil !== null ? { legacyUntil: policy.legacyUntil } : {}) }, orgResetWithoutQuorum: policy.orgResetWithoutQuorum };
   const requireCreator = o.requireKnownCreator ?? true;
   const skew = o.maxSkewMs ?? 5 * 60 * 1000;
   const jtiRetention = o.jtiRetentionMs ?? 30 * 24 * 60 * 60 * 1000;
@@ -323,6 +351,20 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
     if (typeof last !== "object" || last === null || !(last.mapRoot instanceof Uint8Array) || !constantTimeEqual(last.mapRoot, sth.mapRoot)) throw ktUnauthenticated("map-root");
     if (last.timestamp !== sth.timestamp) throw ktUnauthenticated("timestamp");
 
+    // What verifying it costs, known before verifying anything (the signatures' sizes): bounded per submission.
+    let cost = 0;
+    for (const ep of sub.epochs) {
+      if (typeof ep !== "object" || ep === null || !Array.isArray(ep.updates)) throw fmt();
+      for (const u of ep.updates) {
+        if (typeof u !== "object" || u === null || !Array.isArray(u.links)) throw fmt();
+        for (const l of u.links) {
+          if (typeof l !== "object" || l === null || !Array.isArray(l.sigs) || !l.sigs.every((x) => x instanceof Uint8Array)) throw fmt();
+          cost += ktLinkCost(l);
+        }
+      }
+    }
+    if (cost > limits.costPerSubmission) throw ktUnauthenticated("limit");
+
     let frontier = rec ? rec.frontier : emptyFrontier();
     if (!isFrontier(frontier)) throw fmt();
     let mapRoot: Uint8Array = rec ? rec.sth.mapRoot : SMT_EMPTY;
@@ -369,8 +411,7 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
   async function checkUpdate(logId: string, u: KtSubmittedUpdate, root: Uint8Array, ts: number, t: Attempt, seen: Set<string>): Promise<Bytes> {
     const fmt = () => ktUnauthenticated("format");
     if (typeof u !== "object" || u === null || (u.chain !== "user" && u.chain !== "org") || !idFits(u.entity) || !Array.isArray(u.links) || !(u.proof instanceof Uint8Array)) throw fmt();
-    if (u.links.length === 0 || u.links.length > limits.linksPerUpdate) throw ktUnauthenticated(u.links.length === 0 ? "links" : "limit");
-    if (u.previous !== undefined && (!Array.isArray(u.previous) || u.previous.length > limits.linksPerUpdate)) throw ktUnauthenticated("limit");
+    if (u.links.length > limits.linksPerUpdate) throw ktUnauthenticated("limit");
     const { chain, entity } = u;
     if (!logNamespace(logId, chain, entity)) throw ktUnauthenticated("namespace");
     const id = ek(chain, entity);
@@ -396,10 +437,11 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
     const newRoot = smtRootAfter(root, key, proof, mapEntryHash(next));
     if (!newRoot) throw ktUnauthenticated("proof");
 
-    // Monotonicity and the shape of the step.
+    // Monotonicity and the shape of the step. A first entry is the seq 1 of ANY generation (an entity never admitted:
+    // a later generation supersedes blocked ones); a user's reset may skip generations never admitted (the same
+    // recovery); an org's goes to the next one.
     let kind: "genesis" | "same" | "reset";
     if (old === null) {
-      if (next.chainGen !== 1) throw ktUnauthenticated("generation");
       if (next.latestSeq !== 1) throw ktUnauthenticated("seq");
       kind = "genesis";
     } else if (next.chainGen === old.chainGen) {
@@ -411,91 +453,32 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
       if (next.genTimestamp !== old.genTimestamp) throw ktUnauthenticated("timestamp");
       kind = "same";
     } else if (next.chainGen < old.chainGen) throw ktUnauthenticated("rollback");
-    else if (next.chainGen > old.chainGen + 1) throw ktUnauthenticated("generation");
+    else if (next.chainGen > old.chainGen + 1 && chain !== "user") throw ktUnauthenticated("generation");
     else {
       if (next.latestSeq !== 1) throw ktUnauthenticated("reset");
       kind = "reset";
     }
     if (kind !== "same" && next.genTimestamp !== ts) throw ktUnauthenticated("timestamp");
 
-    // Authentication by the signed links (the client's verifier, the old entry as the pin).
-    let first: ReturnType<typeof parseSigchainLink>;
-    try {
-      first = parseSigchainLink(u.links[0]!, chain);
-    } catch (x) {
-      throw linksRefusal(x);
+    // Authentication by the signed links: the step's NEW links, from the checkpoint of the admitted head, by the
+    // verifier's own rules and the install's (`ktCheckStep`, the same check the log's batch ran before publishing).
+    if (known && !isCheckpoint(known.checkpoint, chain, entity)) throw fmt();
+    const v = ktCheckStep(known?.checkpoint ?? null, chain, entity, old, next, u.links, stepPolicy, ts);
+    if (!v.ok) throw v.error;
+    const a = v.assertion;
+    if (a) {
+      if (t.jtis.some((j) => j.issuer === a.issuer && j.jti === a.jti) || (await o.storage.jtiUsed(a.issuer, a.jti))) throw ktUnauthenticated("replay");
+      t.jtis.push({ issuer: a.issuer, jti: a.jti, exp: a.exp });
     }
-    let state: { chainGen: number; seq: number; head: Bytes; masterKeyId?: Bytes; rootKeyId: Bytes };
-    if (chain === "user") {
-      const e = first.event as UserEvent;
-      if (kind === "reset") {
-        if (e.type !== "recovery_reset" || !sameEntry(old!, e.replaces)) throw ktUnauthenticated("reset");
-      }
-      if (kind !== "same") {
-        if (e.type !== "init" && e.type !== "recovery_reset") throw ktUnauthenticated("links");
-        // The install's one rule, at the EPOCH's time (see the module comment).
-        const refusal = ktAssertionRefusal(e, { entity, chainGen: next.chainGen }, admission, ts);
-        if (refusal) throw ktUnauthenticated(refusal);
-        const a = e.assertion;
-        if (a) {
-          if (t.jtis.some((j) => j.issuer === a.issuer && j.jti === a.jti) || (await o.storage.jtiUsed(a.issuer, a.jti))) throw ktUnauthenticated("replay");
-          t.jtis.push({ issuer: a.issuer, jti: a.jti, exp: a.exp });
-        }
-      }
-      try {
-        const v = verifyUserSigchain(u.links, {
-          userId: entity,
-          verificationMode: "strict",
-          ...(old ? { pin: pinOf(chain, entity, old) } : {}),
-          ...(kind === "reset" && e.type === "recovery_reset" ? { acceptReset: { chainGen: next.chainGen, rootKeyId: signingKeyId(e.masterKey), verifiedBy: "out-of-band" as const } } : {}),
-        });
-        state = { chainGen: v.state.chainGen, seq: v.state.seq, head: v.state.head, masterKeyId: v.state.masterKeyId, rootKeyId: v.state.rootKeyId };
-      } catch (x) {
-        throw linksRefusal(x);
-      }
-    } else {
-      const e = first.event as OrgEvent;
-      if (kind !== "same") {
-        if (e.type !== "org_init" && e.type !== "recovery_reset") throw ktUnauthenticated("links");
-        if (e.orgId !== entity || first.entity !== entity) throw ktUnauthenticated("entity");
-        if (kind === "reset" && (e.type !== "recovery_reset" || !sameEntry(old!, e.replaces))) throw ktUnauthenticated("reset");
-        if (requireCreator) {
-          // A key the creator's chain held (current, its generation's root, or an earlier generation's): an org_init
-          // signed before its creator's own reset or upgrade stays admissible whatever order the logs arrive in.
-          const c = await recordOf(t, "user", e.creatorUserId);
-          const kid = signingKeyId(e.creatorMasterKey);
-          const held = c ? [c.masterKeyId, c.rootKeyId, ...(c.formerKeyIds ?? [])] : [];
-          if (!held.some((k) => k instanceof Uint8Array && constantTimeEqual(k, kid))) throw ktUnauthenticated("creator");
-        }
-      }
-      const verifyOrg = (previous: SignedLink[] | undefined) =>
-        verifyOrgSigchain(u.links, {
-          orgId: entity,
-          ...(old ? { pin: pinOf(chain, entity, old) } : {}),
-          ...(kind === "reset" ? { acceptReset: { chainGen: next.chainGen, rootKeyId: signingKeyId((e as Extract<OrgEvent, { type: "recovery_reset" }>).orgRootKey), verifiedBy: "out-of-band" as const } } : {}),
-          ...(previous ? { previous } : {}),
-        });
-      try {
-        let v;
-        if (kind === "reset") {
-          try {
-            if (!Array.isArray(u.previous)) throw ktUnauthenticated("quorum");
-            v = verifyOrg(u.previous);
-          } catch (x) {
-            const quorum = isOwnErrorCode(x, "KtUnauthenticatedHeadError") || (isOwnErrorCode(x, "E2eeSigchainInvalid") && (x as { data?: { reason?: string } }).data?.reason === "quorum");
-            if (!(quorum && policy.orgResetWithoutQuorum)) throw x;
-            v = verifyOrg(undefined);
-          }
-        } else v = verifyOrg(undefined);
-        state = { chainGen: v.state.chainGen, seq: v.state.seq, head: v.state.head, rootKeyId: v.state.rootKeyId };
-      } catch (x) {
-        throw linksRefusal(x);
-      }
+    if (v.creator && requireCreator) {
+      // A key the creator's chain held (current, its generation's root, or an earlier generation's): an org_init
+      // signed before its creator's own reset or upgrade stays admissible whatever order the logs arrive in.
+      const c = await recordOf(t, "user", v.creator.userId);
+      if (!heldKey(c, v.creator.keyId)) throw ktUnauthenticated("creator");
     }
-    // The head the links verify to is exactly the entry: generation, seq (never inflated) and hash.
-    if (state.chainGen !== next.chainGen) throw ktUnauthenticated("generation");
-    if (state.seq !== next.latestSeq) throw ktUnauthenticated("seq");
-    if (!constantTimeEqual(state.head, next.latestSigchainHash)) throw ktUnauthenticated("hash");
+    const cp = v.checkpoint;
+    const masterKeyId = cp.chain === "user" ? signingKeyId(cp.masterKey) : undefined;
+    const rootKeyId = cp.chain === "user" ? cp.rootKeyId : signingKeyId(cp.rootKey);
     // A user's earlier keys, kept for `requireKnownCreator` (bounded).
     const former = known && kind === "reset" ? [...(known.formerKeyIds ?? []), ...[known.masterKeyId, known.rootKeyId].filter((k): k is Bytes => k instanceof Uint8Array)].slice(-MAX_FORMER_KEYS) : (known?.formerKeyIds ?? []);
     t.overlay.set(id, {
@@ -505,8 +488,9 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
       chainGen: next.chainGen,
       seq: next.latestSeq,
       hash: new Uint8Array(next.latestSigchainHash) as Bytes,
-      ...(state.masterKeyId ? { masterKeyId: state.masterKeyId } : {}),
-      rootKeyId: state.rootKeyId,
+      checkpoint: cp,
+      ...(masterKeyId ? { masterKeyId } : {}),
+      rootKeyId,
       ...(former.length > 0 ? { formerKeyIds: former } : {}),
     });
     return newRoot;
@@ -529,6 +513,11 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
       }
     },
     policy: async () => ({ ...policy, idpKeyIds: { ...policy.idpKeyIds } }),
+    async entity(chain, entity) {
+      if ((chain !== "user" && chain !== "org") || !idFits(entity)) throw fail("E2eeInvalidInput", { what: "id", reason: "format" });
+      const r = await o.storage.entity(chain, entity);
+      return r ? { logId: r.logId, chainGen: r.chainGen, seq: r.seq, hash: r.hash, creatorKeyIds: chain === "user" ? creatorKeys(r) : [] } : null;
+    },
   };
 }
 
@@ -541,8 +530,8 @@ const KT_CODES = ["KtSplitViewDetected", "KtSupersededKeyError", "KtUnauthentica
 /** The header the install's relay authenticates with (`Bearer <secret>`), checked by `witnessHttpHandler({ secret })`. */
 export const KT_WITNESS_AUTH_HEADER = "authorization";
 
-/** Reads a body up to `max` bytes, streaming (never more than `max + 1` bytes in memory); null when over. */
-async function readCapped(req: Request, max: number): Promise<string | null> {
+/** Reads a body (a request's or a response's) up to `max` bytes, streaming (never more than `max + 1` bytes in memory); null when over. */
+async function readCapped(req: { readonly headers: Headers; readonly body: ReadableStream<Uint8Array> | null }, max: number): Promise<string | null> {
   const declared = req.headers.get("content-length");
   if (declared !== null && (!/^[0-9]+$/.test(declared) || Number(declared) > max)) return null;
   if (!req.body) return "";
@@ -585,7 +574,8 @@ export type WitnessHttpOptions = {
 
 /**
  * Serves a witness over HTTP (in its own Worker / account): `GET <base>/sth?logId=…` → `{ sth }`, `GET <base>/policy`
- * → `{ policy }` (`KtWitnessPolicy`, what `kt.submit` compares with the install's), `POST <base>/submit` (an
+ * → `{ policy }` (`KtWitnessPolicy`, what `kt.submit` compares with the install's), `GET <base>/entity?chain=…&entity=…`
+ * → `{ entity }` (`KtWitnessEntity`: what it admitted, public data), `POST <base>/submit` (an
  * `encodeJson` submission) → `{ ok: true, sth }` or `{ ok: false, code, reason }` (a `Kt*` code; 409 for a split
  * view, 400 otherwise; 401 unauthorized, 413 over `maxBodyBytes`, checked on `content-length` and while streaming).
  * Bodies are Ember's tagged JSON (`encodeJson`: bytes survive).
@@ -622,6 +612,12 @@ export function witnessHttpHandler(witness: KeyTransparencyWitness, o: WitnessHt
       if (req.method === "GET" && url.pathname === `${base}/policy`) {
         return reply(200, { policy: witness.policy ? await witness.policy() : null });
       }
+      if (req.method === "GET" && url.pathname === `${base}/entity`) {
+        const chain = url.searchParams.get("chain");
+        const id = url.searchParams.get("entity") ?? "";
+        if (chain !== "user" && chain !== "org") return reply(400, { ok: false });
+        return reply(200, { entity: witness.entity ? await witness.entity(chain, id) : null });
+      }
       if (req.method === "POST" && url.pathname === `${base}/submit`) {
         if (!(await authorized(req))) return reply(401, { ok: false });
         const text = await readCapped(req, maxBody);
@@ -645,7 +641,7 @@ const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
  * `strict`); a witness's refusal is re-raised with its own code and reason (closed lists, checked by `fail`).
  * With `headers` (a relay's credentials), `baseUrl` must be `https:` (plain `http:` only to a loopback host).
  */
-export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?: RequestInit) => Promise<Response>; timeoutMs?: number; headers?: Readonly<Record<string, string>> } = {}): KeyTransparencyWitness {
+export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?: RequestInit) => Promise<Response>; timeoutMs?: number; headers?: Readonly<Record<string, string>>; maxResponseBytes?: number } = {}): KeyTransparencyWitness {
   let u: URL;
   try {
     u = new URL(baseUrl);
@@ -655,21 +651,26 @@ export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?:
   if (u.protocol !== "https:" && u.protocol !== "http:") throw invalidInput("witness", "format");
   if (o.headers && Object.keys(o.headers).length > 0 && u.protocol === "http:" && !LOOPBACK.has(u.hostname)) throw invalidInput("witness", "format");
   const f = o.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
-  const timeout = o.timeoutMs ?? 5000;
+  const timeout = o.timeoutMs ?? KT_WITNESS_TIMEOUT_MS;
+  // Answers are small (an STH, a policy, an entity's head and key ids, an error code): a witness never fills memory.
+  const maxResponse = o.maxResponseBytes ?? 256 * 1024;
   async function call(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
     let res: Response;
-    let text: string;
+    let text: string | null;
     const ctl = typeof AbortController === "function" ? new AbortController() : undefined;
     // The timer covers the headers AND the body (a witness that stalls mid-body is unavailable too).
     const timer = setTimeout(() => ctl?.abort(), timeout);
     try {
-      res = await f(`${baseUrl}${path}`, { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), ...o.headers }, ...(ctl ? { signal: ctl.signal } : {}) });
-      text = await res.text();
+      // `redirect: "manual"`: a request carrying the relay's secret never follows a redirect to another origin (a 3xx
+      // is an unavailable witness).
+      res = await f(`${baseUrl}${path}`, { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), ...o.headers }, redirect: "manual", ...(ctl ? { signal: ctl.signal } : {}) });
+      text = await readCapped(res, maxResponse);
     } catch {
       throw ktWitness("unavailable");
     } finally {
       clearTimeout(timer);
     }
+    if (text === null) throw ktWitness("unavailable");
     let body: unknown;
     try {
       body = decodeJson(text);
@@ -699,10 +700,40 @@ export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?:
     },
     async policy() {
       const b = await call(`/policy`);
-      if (typeof b.policy !== "object" || b.policy === null) throw ktWitness("unavailable");
-      return b.policy as KtWitnessPolicy;
+      // A malformed policy is no policy: never kept, never compared as one.
+      if (!isKtWitnessPolicy(b.policy)) throw ktWitness("unavailable");
+      return b.policy;
+    },
+    async entity(chain, entity) {
+      const b = await call(`/entity?chain=${encodeURIComponent(chain)}&entity=${encodeURIComponent(entity)}`);
+      if (b.entity === null) return null;
+      const e = b.entity as Partial<KtWitnessEntity> | undefined;
+      if (typeof e !== "object" || e === null || typeof e.logId !== "string" || !Number.isSafeInteger(e.chainGen) || !Number.isSafeInteger(e.seq) || !(e.hash instanceof Uint8Array) || !Array.isArray(e.creatorKeyIds) || !e.creatorKeyIds.every((k) => k instanceof Uint8Array && k.length === 32)) throw ktWitness("unavailable");
+      return e as KtWitnessEntity;
     },
   };
+}
+
+/** The relay's default timeout per witness call: a submission's verification (`costPerSubmission`) with a wide margin. */
+export const KT_WITNESS_TIMEOUT_MS = ktWitnessTimeoutMs(KT_LIMITS.costPerSubmission);
+
+/**
+ * The timeout that fits a submission of `costPerSubmission` (`ktLinkCost` units): ~0.3 ms of the witness's CPU per
+ * unit (`bench/kt-witness.ts`, M3), ×10 for slower hosts and the network, plus 5 s.
+ */
+export function ktWitnessTimeoutMs(costPerSubmission: number): number {
+  return 5000 + Math.ceil(costPerSubmission * 3);
+}
+
+/** Whether `x` is a well-formed `KtWitnessPolicy` (a witness's answer to `GET /policy`). */
+export function isKtWitnessPolicy(x: unknown): x is KtWitnessPolicy {
+  if (typeof x !== "object" || x === null) return false;
+  const p = x as Record<string, unknown>;
+  if ((p.directoryMode !== "replicated" && p.directoryMode !== "sharded") || typeof p.requireInitAssertion !== "boolean" || typeof p.orgResetWithoutQuorum !== "boolean") return false;
+  const ids = p.idpKeyIds;
+  if (typeof ids !== "object" || ids === null || Array.isArray(ids)) return false;
+  if (p.legacyUntil !== null && !Number.isSafeInteger(p.legacyUntil)) return false;
+  return Object.entries(ids).every(([k, v]) => k.length > 0 && typeof v === "string" && /^[0-9a-f]{64}$/.test(v));
 }
 
 // ------------------------------------------------------------------------------------------------ gossip
