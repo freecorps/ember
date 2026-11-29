@@ -232,6 +232,7 @@ describe("PR 4 round trip: setup → recovery key → passphrase → passkey PRF
     laptop.confirm(true);
     const paired = await phone.result;
     await laptop.result;
+    expect(paired.status).toBe("complete");
     expect(paired.umk).toEqual(a.umk);
     v = await w.verified("ana");
     expect([...v.state.devices.values()].map((d) => d.name).sort()).toEqual(["Laptop", "Phone"]);

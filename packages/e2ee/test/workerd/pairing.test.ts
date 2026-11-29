@@ -155,6 +155,7 @@ describe("PR 4 in workerd: account setup, vault, pairing over the Shard's epheme
     phone.confirm(true);
     laptop.confirm(true);
     const [paired] = await Promise.all([phone.result, laptop.result]);
+    expect(paired.status).toBe("complete");
     expect(paired.umk).toEqual(a.umk);
     const inspect = await stub(shard).inspect();
     expect(inspect.rows.written).toBe(before.rows.written);

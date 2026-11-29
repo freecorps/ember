@@ -34,10 +34,14 @@
  *   makes N derive keys without the QR secret, so its `ok` / `xfer` never authenticate.
  * - Someone who also saw the QR (a photo over the shoulder) and MITMs (it holds E's `kem` and gives N one of its own):
  *   E encapsulated to N's real key, so the attacker cannot learn E's secret, and it must fix its `kem` before it knows
- *   `r_N` (commit-then-reveal), while E's SAS only exists once `r_N` is out. It cannot grind: each session is ONE try at
- *   making the two 6-digit codes agree (10⁻⁶ ≈ 2⁻²⁰; 2⁻³⁶ for the emoji). Before v1 shipped, `kem` carried a free
- *   nonce and the SAS covered no reveal, so such an attacker could vary the nonce until N's digits matched E's (about
- *   10⁶ HKDF calls, under a second): that is why the reveal exists. Users who see two different codes stop (`sas`).
+ *   `r_N` (commit-then-reveal), while E's SAS only exists once `r_N` is out. It cannot grind N's code. What it gets is
+ *   ONE try per time E reads the QR (each `joinPairing` draws a fresh encapsulation, so a fresh E code) at making the
+ *   two 6-digit codes agree (10⁻⁶ ≈ 2⁻²⁰; 2⁻³⁶ for the emoji): a relay that fixed N on its own `kem` gets a new try
+ *   every time E reads the SAME QR again, until `expiresAt + clockSkewMs`. So an app must NOT call `joinPairing` again
+ *   in silence with the same QR after an error: ask the user to start over on the new device (a new QR). Before v1
+ *   shipped, `kem` carried a free nonce and the SAS covered no reveal, so such an attacker could vary the nonce until
+ *   N's digits matched E's (about 10⁶ HKDF calls, under a second): that is why the reveal exists. Users who see two
+ *   different codes stop (`sas`).
  * - A brand-new device has no pin: it checks the Master Key against the chain the SERVER serves (trust on first use).
  *   Against a server that also saw the QR and forges a whole chain for the user, the SAS comparison is the only
  *   authentication of the other device; a mismatch the user confirms anyway is not caught (the fingerprint of the
@@ -47,6 +51,22 @@
  *   QR (new nonce, KEM key and QR secret).
  * Every failure is `E2eePairingFailed { reason }`, never anything secret. Keys, the QR secret and every derived key are
  * zeroized when the session ends.
+ *
+ * ## Ending once the link may be in the chain (no phantom device)
+ * From the moment N's co-signature leaves, E's `append` may commit the link whatever happens to the channel, so
+ * neither side reports a failure it has not reconciled:
+ * - E: once `append` resolves, the result is the added device, whatever happens to `done` (a `done` that cannot be
+ *   prepared or sent, a later cancel or deadline). While `append` is pending, `cancel()`, the deadline, a peer's
+ *   `abort` or the attempt limit wait for its outcome and never send `abort` as if the link were refused: the session
+ *   resolves (committed) or fails with the requested reason (refused). The Master Key copy is wiped when the link is
+ *   handed to `append`. The app's `append` should time out on its own.
+ * - N: after the co-signature, `done` completes it. At the deadline, or on the peer's `abort`, N reconciles: it
+ *   re-reads the verified chain (`verifiedUser`, every read bounded by the `reconcileMs` window) until it finds the
+ *   exact link (`complete`). A miss in a read that may have started before the commit is UNKNOWN, not absent: only a
+ *   read that started after the peer's `abort` (sent once its `append` settled) proves absence, and only that fails
+ *   the session. When the window ends without an answer, or on `cancel()` / any other failure, `result` resolves
+ *   `{ status: "unknown" }` with the Master Key, the device keys and the link handed to the caller (session secrets
+ *   wiped): keep them until `pairedLinkInChain(result, verifiedState)` says whether the device is in the chain.
  */
 import { v } from "@freecorps/ember-values";
 import type { ChannelDefinition } from "@freecorps/ember-server";
@@ -79,6 +99,10 @@ export const PAIRING_DEFAULTS = Object.freeze({
    * past `expiresAt + clockSkewMs` (the new device enforces its own expiry with its own clock, exactly).
    */
   clockSkewMs: 30_000,
+  /** How long the new device keeps re-reading the chain once the link may have been appended (see the module comment). */
+  reconcileMs: 15_000,
+  /** The pause between two of those reads. */
+  reconcileIntervalMs: 1_000,
 });
 export const PAIRING_CHANNEL_PREFIX = "e2ee-pair:";
 const QR_PREFIX = "ember-pair:1:";
@@ -362,14 +386,43 @@ type Common = {
   maxAttempts?: number;
 };
 
-/** What the new device ends with. */
+/** What the new device ends with when the link is known to be in the chain. */
 export type PairedDevice = {
+  status: "complete";
   umk: Bytes;
   device: DeviceSecrets;
   /** The `add_device` link the other device appended, and the head it returned. */
   link: SignedLink;
   head: ChainRef;
 };
+/**
+ * The co-signature left but whether the link reached the chain could not be told (no `done`, the chain re-read until
+ * `reconcileMs` without finding it, or the session ended): the device may be in the chain. Keep `umk` and `device`
+ * (zeroize them yourself if you drop them) until `pairedLinkInChain(this, verifiedState)` answers: a `ChainRef` is a
+ * paired device; null on a chain read after the other device's session ended means it never was.
+ */
+export type PairingUnknown = { status: "unknown"; umk: Bytes; device: DeviceSecrets; link: SignedLink };
+export type PairingOutcome = PairedDevice | PairingUnknown;
+
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && constantTimeEqual(a, b);
+
+/**
+ * Whether a VERIFIED chain holds exactly this pairing's `add_device` (this device, these keys, at that position: only
+ * this device's key could co-sign it): its ref, or null.
+ */
+export function pairedLinkInChain(r: { link: SignedLink; device: DeviceSecrets }, s: UserChainState): ChainRef | null {
+  try {
+    const p = parseSigchainLink(r.link, "user");
+    const d = r.device;
+    const dev = s.devices.get(d.deviceId);
+    if (!dev || dev.revoked || s.chainGen !== p.chainGen || dev.addedSeq !== p.seq) return null;
+    if (dev.signingKey.suite !== d.signing.suite || !sameBytes(dev.signingKey.publicKey, d.signing.publicKey)) return null;
+    if (dev.encKey?.kem !== d.enc.kem || !sameBytes(dev.encKey.publicKey, d.enc.publicKey)) return null;
+    return linkRef(r.link, "user");
+  } catch {
+    return null;
+  }
+}
 
 /** The base of both sides: deadlines, attempts, the promises, cleanup. */
 abstract class Side<R> implements PairingSession<R> {
@@ -488,16 +541,17 @@ export type StartPairingInput = Common & {
   device?: { deviceId?: string; name?: string };
   /**
    * The user's VERIFIED sigchain state, fetched fresh when the Master Key arrives: it must derive that chain's keys,
-   * and the `add_device` must sit right after its head. Also called once at the session's deadline when the other
-   * device never confirmed (`done`) a co-signed link: the pairing still succeeds if that exact link is in the chain.
+   * and the `add_device` must sit right after its head. Also read again (bounded) to reconcile a co-signed link the
+   * other device never confirmed (`done`): the pairing still completes if that exact link is in the chain.
    */
   verifiedUser: () => Promise<UserChainState> | UserChainState;
   ttlMs?: number;
+  /** The reconciliation window (`PAIRING_DEFAULTS.reconcileMs`) and the pause between its reads. */
+  reconcileMs?: number;
+  reconcileIntervalMs?: number;
 };
 
-const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && constantTimeEqual(a, b);
-
-class NewDevice extends Side<PairedDevice> {
+class NewDevice extends Side<PairingOutcome> {
   readonly qr: string;
   readonly expiresAt: number;
   private readonly q: QrData;
@@ -514,6 +568,13 @@ class NewDevice extends Side<PairedDevice> {
   private masterSig: Bytes | null = null;
   private cosig: Bytes | null = null;
   private cosigSent = false;
+  private reconciling = false;
+  /** The peer's `abort` after the co-signature (its `append` settled): the reason, or null. */
+  private peerEnded: E2eePairingReason | null = null;
+  /** Set only by a chain read that started after `peerEnded`: absence is proven, a failure may be reported. */
+  private absent = false;
+  private wake: (() => void) | null = null;
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
 
   constructor(private readonly o: StartPairingInput) {
     super(o);
@@ -544,8 +605,15 @@ class NewDevice extends Side<PairedDevice> {
     if (this.ended()) return;
     if (user !== this.o.userId) return; // only the user's own sockets are let in; anything else is noise
     if (k === "abort") {
-      if (from === this.bound) this.fail(this.abortReason(b), false);
-      return;
+      if (from !== this.bound) return;
+      const reason = this.abortReason(b);
+      // After the co-signature, the peer's abort is like the deadline: the chain decides (see the module comment).
+      if (this.mayBeCommitted()) {
+        this.peerEnded = reason;
+        this.wake?.();
+        return void this.reconcile();
+      }
+      return this.fail(reason, false);
     }
     if (k === "ask") {
       // Once bound to one scanner, any other asker is told this QR is used (single use).
@@ -564,7 +632,7 @@ class NewDevice extends Side<PairedDevice> {
   private abortReason(b: Bytes): E2eePairingReason {
     try {
       const r = dec<{ reason: E2eePairingReason }>("abort", ABORT, b).reason;
-      return r === "sas" ? "sas" : r === "identity" ? "identity" : "aborted";
+      return r === "sas" ? "sas" : r === "identity" ? "identity" : r === "append" ? "append" : "aborted";
     } catch {
       return "aborted";
     }
@@ -596,13 +664,13 @@ class NewDevice extends Side<PairedDevice> {
     const s = schedule(exported, this.q.qrSecret, transcriptOf(this.q, this.hello, b, this.r));
     zeroize(exported, this.kem.secretKey, this.q.qrSecret);
     this.deadline(this.now() + (this.o.sessionTtlMs ?? PAIRING_DEFAULTS.sessionTtlMs));
-    this.wire.send("reveal", enc("reveal", REVEAL, { pid: this.q.pid, r: this.r }));
+    this.wire.send("reveal", enc("reveal", REVEAL, { pid: this.q.pid, r: this.r }), from);
     this.showSas(s);
   }
 
   protected onConfirmed(): void {
     // The user saw the same code on both screens: tell E (key confirmation), and wait for the Master Key.
-    this.wire.send("ok", okMac(this.session!));
+    this.wire.send("ok", okMac(this.session!), this.bound!);
   }
 
   private async onXfer(b: Bytes): Promise<void> {
@@ -636,7 +704,7 @@ class NewDevice extends Side<PairedDevice> {
       this.cosig = sig;
       const ct = await aesGcmEncrypt(this.session.n2e, iv(1), enc("cosig", COSIG, { sig }), aadOf(this.session, "cosig"));
       if (this.st !== "transferring") return;
-      this.wire.send("cosig", ct);
+      this.wire.send("cosig", ct, this.bound!);
       this.cosigSent = true;
     } catch {
       this.fail("protocol", true);
@@ -676,39 +744,115 @@ class NewDevice extends Side<PairedDevice> {
 
   private complete(head: ChainRef): void {
     if (this.st !== "transferring" || !this.umk || !this.body) return;
-    const link: SignedLink = { body: this.body, sigs: [this.masterSig!, this.cosig!] };
+    const link = this.signedLink();
     const umk = this.umk;
     const device = this.device!;
     this.umk = null;
     this.device = null;
-    this.finish({ umk, device, link, head });
+    this.finish({ status: "complete", umk, device, link, head });
+  }
+
+  private signedLink(): SignedLink {
+    return { body: this.body!, sigs: [this.masterSig!, this.cosig!] };
+  }
+
+  /** The co-signature left: E may have appended the link (whatever happens to the channel now). */
+  private mayBeCommitted(): boolean {
+    return this.st === "transferring" && this.cosigSent && this.umk !== null && this.body !== null && this.device !== null;
+  }
+
+  /** Ends with the keys handed over and the outcome left to the caller (`pairedLinkInChain`). */
+  private settleUnknown(): void {
+    if (!this.mayBeCommitted()) return;
+    const link = this.signedLink();
+    const umk = this.umk!;
+    const device = this.device!;
+    this.umk = null;
+    this.device = null;
+    this.finish({ status: "unknown", umk, device, link });
+  }
+
+  /** Once the link may be committed, no failure is reported without proof of absence: `unknown` instead. */
+  protected override fail(reason: E2eePairingReason, tell: boolean): void {
+    if (this.mayBeCommitted() && !this.absent) {
+      if (tell) {
+        try {
+          this.wire.send("abort", enc("abort", ABORT, { reason }), this.bound ?? undefined);
+        } catch {
+          // best effort
+        }
+      }
+      return this.settleUnknown();
+    }
+    super.fail(reason, tell);
+  }
+
+  /** The deadline after the co-signature went out but before `done`: reconcile against the chain, never append again. */
+  protected override onExpire(): void {
+    if (!this.mayBeCommitted()) return this.fail("expired", true);
+    void this.reconcile();
+  }
+
+  private later(ms: number, f: () => void): void {
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      f();
+    }, Math.max(0, ms));
+    this.timers.add(t);
   }
 
   /**
-   * The deadline after the co-signature went out but before `done`: the other device may have appended the link and
-   * lost the channel. The pairing succeeded iff the verified chain holds exactly that link (this device, these keys, at
-   * that position: only this device's key could co-sign it), never by appending a second time.
+   * Re-reads the verified chain until it holds this pairing's link (`complete`), a read that started after the peer's
+   * `abort` proves it absent (failure), or `reconcileMs` passes (`unknown`). Every read is bounded by the window.
    */
-  protected override onExpire(): void {
-    if (this.st !== "transferring" || !this.cosigSent || !this.umk || !this.body) return this.fail("expired", true);
-    void (async () => {
-      let ref: ChainRef | null = null;
+  private async reconcile(): Promise<void> {
+    if (this.reconciling || !this.mayBeCommitted()) return;
+    this.reconciling = true;
+    const ms = this.o.reconcileMs ?? PAIRING_DEFAULTS.reconcileMs;
+    const every = this.o.reconcileIntervalMs ?? PAIRING_DEFAULTS.reconcileIntervalMs;
+    let over = false;
+    let endWindow!: () => void;
+    const end = new Promise<null>((r) => (endWindow = () => r(null)));
+    this.later(ms, () => {
+      over = true;
+      endWindow();
+    });
+    const probe = { link: this.signedLink(), device: this.device! };
+    const read = async (): Promise<ChainRef | false | null> => {
       try {
-        const link: SignedLink = { body: this.body!, sigs: [this.masterSig!, this.cosig!] };
-        const p = parseSigchainLink(link, "user");
-        const s = await this.o.verifiedUser();
-        const d = this.device;
-        const dev = d ? s.devices.get(d.deviceId) : undefined;
-        if (d && dev && !dev.revoked && s.chainGen === p.chainGen && dev.addedSeq === p.seq && dev.signingKey.suite === d.signing.suite && sameBytes(dev.signingKey.publicKey, d.signing.publicKey) && dev.encKey?.kem === d.enc.kem && sameBytes(dev.encKey.publicKey, d.enc.publicKey)) ref = linkRef(link, "user");
+        return pairedLinkInChain(probe, await this.o.verifiedUser()) ?? false;
       } catch {
-        ref = null;
+        return null; // a failed read tells nothing
       }
-      if (ref) this.complete(ref);
-      else this.fail("expired", true);
-    })();
+    };
+    while (!over && this.mayBeCommitted()) {
+      const afterPeer = this.peerEnded !== null; // fixed BEFORE the read starts
+      const found = await Promise.race([read(), end]);
+      if (!this.mayBeCommitted()) return; // `done` arrived, or the session ended meanwhile
+      if (found) return this.complete(found);
+      if (found === false && afterPeer) {
+        this.absent = true;
+        return this.fail(this.peerEnded!, false);
+      }
+      if (over) break;
+      if (!afterPeer && this.peerEnded !== null) continue; // the peer ended during that read: read again now
+      await Promise.race([
+        end,
+        new Promise<void>((r) => {
+          this.wake = r;
+          this.later(every, r);
+        }),
+      ]);
+      this.wake = null;
+    }
+    this.settleUnknown();
   }
 
   protected zeroizeOwn(): void {
+    for (const t of this.timers) clearTimeout(t);
+    this.timers.clear();
+    this.wake?.();
+    this.wake = null;
     zeroize(this.kem.secretKey, this.q.qrSecret, this.r, this.umk ?? undefined, this.pendingUmk ?? undefined);
     zeroizeDevice(this.device);
     this.device = null;
@@ -719,10 +863,12 @@ class NewDevice extends Side<PairedDevice> {
 
 /**
  * The new device's side: shows `qr` (and `expiresAt`), then the SAS once the other device scanned it; `confirm(true)`
- * when the user says both screens match. `result`: the Master Key, this device's keys (keep both in a local slot)
- * and the `add_device` link the other device appended.
+ * when the user says both screens match. `result`: `{ status: "complete" }` with the Master Key, this device's keys
+ * (keep both in a local slot) and the `add_device` link the other device appended; or `{ status: "unknown" }` when
+ * the link may be in the chain but that could not be confirmed (see the module comment: reconcile with
+ * `pairedLinkInChain`, never pair again in its place).
  */
-export function startPairing(o: StartPairingInput): PairingSession<PairedDevice> & { readonly qr: string; readonly expiresAt: number } {
+export function startPairing(o: StartPairingInput): PairingSession<PairingOutcome> & { readonly qr: string; readonly expiresAt: number } {
   return new NewDevice(o);
 }
 
@@ -761,6 +907,10 @@ class UnlockedDevice extends Side<PairingAdded> {
   private body: Bytes | null = null;
   private masterSig: Bytes | null = null;
   private cosigBusy = false;
+  /** The link is in the app's `append`: no ending until it settles. */
+  private appending = false;
+  /** An ending that arrived while `append` was pending (applied once it is refused). */
+  private endRequested: { reason: E2eePairingReason; tell: boolean } | null = null;
   /** Appended, waiting for `done` to leave the queue. */
   private lingering: PairingAdded | null = null;
   private asker: ReturnType<typeof setInterval> | null = null;
@@ -800,14 +950,14 @@ class UnlockedDevice extends Side<PairingAdded> {
         } catch {
           // stays "aborted"
         }
-        if (this.lingering) return this.finish(this.lingering); // appended already: the link is in the chain
-        this.fail(reason, false);
+        this.fail(reason, false); // appended already, or appending: see `fail`
       }
       return;
     }
     if (k === "hello") return this.onHello(b, from);
     if (from !== this.bound) return;
-    if (k === "reveal") return this.onReveal(b);
+    // N addresses its reveal to the socket whose kem it bound: one addressed elsewhere is not this session's.
+    if (k === "reveal") return to === me && me !== null ? this.onReveal(b) : undefined;
     if (k === "ok") return this.onOk(b);
     if (k === "cosig") return void this.onCosig(b);
     this.strike();
@@ -944,32 +1094,56 @@ class UnlockedDevice extends Side<PairingAdded> {
       this.cosigBusy = false;
       return this.strike();
     }
+    // The Master Key's work is done (the xfer left): wipe it before the app's mutation runs.
+    zeroize(this.umk);
+    zeroizeIdentity(this.id);
+    this.id = null;
+    this.appending = true;
     let head: ChainRef;
-    let ct: Bytes;
     try {
-      head = await this.o.append(link);
-      head = { chainGen: head.chainGen, seq: head.seq, hash: new Uint8Array(head.hash) };
+      const h = await this.o.append(link);
+      head = { chainGen: h.chainGen, seq: h.seq, hash: new Uint8Array(h.hash) };
+    } catch {
+      this.appending = false;
+      const end = this.endRequested;
+      return this.fail(end?.reason ?? "append", end?.tell ?? true);
+    }
+    this.appending = false;
+    // Appended: the result is this, whatever happens to `done` (or to the session) from here on.
+    const r: PairingAdded = { link, head, deviceId: this.hello.device.deviceId, ...(this.hello.device.name !== undefined ? { deviceName: this.hello.device.name } : {}) };
+    this.lingering = r;
+    if (!this.session) return this.finish(r);
+    let ct: Bytes | null = null;
+    try {
       ct = await aesGcmEncrypt(this.session.e2n, iv(2), enc("done", DONE, head), aadOf(this.session, "done"));
     } catch {
-      return this.fail("append", true);
+      ct = null; // the new device reconciles against the chain
     }
-    const r: PairingAdded = { link, head, deviceId: this.hello.device.deviceId, ...(this.hello.device.name !== undefined ? { deviceName: this.hello.device.name } : {}) };
     if (this.ended()) return;
-    // Appended: the result is this, whatever happens to `done`. It waits for `done` to actually leave (a frame still
-    // queued when the channel closes is lost) until the deadline; a new device that misses it finds its link in the chain.
-    this.lingering = r;
-    this.wire.send("done", ct);
+    if (!ct) return this.finish(r);
+    try {
+      this.wire.send("done", ct, this.bound ?? undefined);
+    } catch {
+      return this.finish(r);
+    }
+    // An ending asked for while appending: `done` went out (best effort), and the session ends now. Otherwise it
+    // waits for `done` to actually leave (a frame still queued when the channel closes is lost) until the deadline; a
+    // new device that misses it finds its link in the chain.
+    if (this.endRequested) return this.finish(r);
     this.wire.whenIdle(() => this.finish(r));
   }
 
-  protected override onExpire(): void {
+  /**
+   * Appended already: every ending is the success. Appending: the ending waits for `append`'s outcome, and nothing
+   * tells N the link was refused before it is.
+   */
+  protected override fail(reason: E2eePairingReason, tell: boolean): void {
     if (this.lingering) return this.finish(this.lingering);
-    this.fail("expired", true);
-  }
-
-  override cancel(): void {
-    if (this.lingering) return this.finish(this.lingering);
-    super.cancel();
+    if (this.appending) {
+      this.endRequested ??= { reason, tell };
+      return;
+    }
+    super.fail(reason, tell);
   }
 
   protected zeroizeOwn(): void {

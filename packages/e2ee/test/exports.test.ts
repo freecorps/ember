@@ -58,7 +58,7 @@ const CUSTODY = [
   "setupEncryptedAccount", "umkMatchesChain", "unlockVault", "unlockWithPasskey", "webLocalSlot", "workerScryptRunner", "zeroizeDevice", "zeroizeIdentity", "zeroizeLocalSecrets",
 ];
 const CUSTODY_WORKER = ["serveScryptWorker"];
-const PAIRING = ["PAIRING_CHANNEL_PREFIX", "PAIRING_DEFAULTS", "PAIRING_EMOJI", "joinPairing", "pairingChannel", "pairingChannelName", "startPairing"];
+const PAIRING = ["PAIRING_CHANNEL_PREFIX", "PAIRING_DEFAULTS", "PAIRING_EMOJI", "joinPairing", "pairedLinkInChain", "pairingChannel", "pairingChannelName", "startPairing"];
 const BACKUP = ["BACKUP_CHUNK_SIZE", "BACKUP_LIMITS", "BACKUP_MAGIC", "createBackup", "memoryBackupSink", "parseRows", "resealRow", "restoreBackup", "verifyBackup"];
 const RN = ["cryptoSupport", "forceNobleCrypto", "inlineScryptRunner", "secureStoreLocalSlot"];
 const ROOT_ONLY = ["DEK_LENGTH", "E2EE_ERROR_CODES", "e2eeErrors", "envelopeContext", "isE2eeError", "openEnvelope", "openEnvelopeWithDek", "parseEnvelope", "sealEnvelope", "unwrapDek", "wrapDek"];

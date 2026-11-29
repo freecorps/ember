@@ -287,7 +287,12 @@ export default defineApp({ channels: { "e2ee-pair:*": pairingChannel() } }).use(
 const n = startPairing({ transport: client, userId, suite, device: { name: "Phone" }, verifiedUser: () => fetchAndVerifyMyChain() });
 showQr(n.qr);
 showSas(await n.sas); n.confirm(userSaysTheyMatch);
-const { umk, device, link } = await n.result; // keep umk + device in a local slot
+const r = await n.result; // keep r.umk + r.device in a local slot
+if (r.status === "unknown") {
+  // The co-signed link may or may not be in the chain (no `done`, the chain re-read for `reconcileMs` without an
+  // answer): keep the keys and decide later against a fresh verified chain. Never pair again in its place.
+  const inChain = pairedLinkInChain(r, (await fetchAndVerifyMyChain()));
+}
 
 // the unlocked device
 const e = joinPairing({ transport: client, userId, qr: scanned, umk, state: verified.state, append: (link) => client.mutation(api.e2ee.appendUserLink, { link }) });
@@ -298,11 +303,20 @@ await e.result;
 The QR commits to the new device's keys and to a random `r_N`, and carries a secret the server never sees; the whole
 transcript (`qr ‖ hello ‖ kem ‖ r_N`) goes into the session keys and the SAS (6 digits / 6 emoji). The new device
 reveals `r_N` only after it fixed the other side's KEM message (commit-then-reveal), so someone who also saw the QR
-and sits in the middle has ONE try per session at matching the codes (10⁻⁶), never a search. A server swapping keys
+and sits in the middle has ONE try per read of the QR on the unlocked device at matching the codes (10⁻⁶), never a
+search. Each `joinPairing` with the same QR is a new try (until `expiresAt` + skew), so do NOT retry `joinPairing` in
+silence with the same QR after an error: have the user start over on the new device. A server swapping keys
 fails the commitment or the key confirmation. The QR expires (2 min; the scanning device tolerates 30 s of clock
 skew), works once, and stops after 3 messages from the peer that do not authenticate. A brand-new device trusts the
 chain the server serves on first use: against a server that also saw the QR and forges the whole chain, comparing
 the SAS is the only authentication.
+
+Once the new device's co-signature leaves, the link may be committed whatever happens to the channel, so no side
+reports a failure it has not reconciled (no phantom device): the unlocked device's `cancel()` or deadline during a
+pending `append` waits for its outcome (and never tells the new device the link was refused before it is); the new
+device reconciles at its deadline or on the peer's abort by re-reading the verified chain (each read bounded by
+`reconcileMs`, default 15 s) and fails only when a read made after the peer's abort shows the link absent; otherwise
+`result` is `{ status: "complete" }` or `{ status: "unknown" }` (keys handed over, decide with `pairedLinkInChain`).
 
 **Backups** (`@freecorps/ember-e2ee/backup`): `createBackup({ sink, key: { recoveryKey } | { passphrase }, signer,
 userId, schemaVersion, now })`, then `addRows(table, rows)` / `addFile(fileId, bytes)` / `finish()`. AES-256-GCM in
