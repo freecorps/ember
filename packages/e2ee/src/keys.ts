@@ -22,7 +22,6 @@
  * secret is used for anything.
  */
 import { codecGuard, encodeLabeled, KEM_NAMES, type KemKey, type KemName, type Kind } from "./codec.ts";
-import { aesGcmDecrypt, aesGcmEncrypt, GCM_IV_LENGTH } from "./crypto/aes.ts";
 import { concat, constantTimeEqual, copy, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
 import { hkdf } from "./crypto/hkdf.ts";
 import { HPKE_CLASSIC, HPKE_PQ_HYBRID, hpkeOpen, hpkeSeal, type HpkeSuite } from "./crypto/hpke.ts";
@@ -30,6 +29,7 @@ import { randomBytes, type CryptoProvider } from "./crypto/provider.ts";
 import type { SignatureSuite } from "./crypto/ed25519.ts";
 import type { E2eeKeyResolver, E2eeOpenKey, E2eeSealKey } from "./envelope-crypto.ts";
 import { assertBytes, decryptFailed, guardAsync, invalidInput } from "./errors.ts";
+import { symUnwrap, symWrap } from "./sym-wrap.ts";
 import type { OrgChainState, VerifiedOrgChain } from "./sigchain.ts";
 
 export type { KemKey, KemName };
@@ -40,7 +40,6 @@ const HPKE_INFO_PREFIX = "ember-e2ee:v1:scope:hpke:";
 const KEYBOX_INFO = utf8("ember-e2ee:v1:keybox");
 const KEYBOX_SYM_INFO = utf8("ember-e2ee:v1:keybox:sym");
 const KEYBOX_AAD_LABEL = "ember-e2ee:v1:keybox";
-const SALT_LENGTH = 32;
 
 /** The HPKE suite of a KEM. */
 export const hpkeSuiteOf = (kem: KemName): HpkeSuite => (kem === "x-wing" ? HPKE_PQ_HYBRID : HPKE_CLASSIC);
@@ -165,30 +164,6 @@ export async function openKeybox(c: KeyboxContext, wrapped: Uint8Array, key: Key
     return copy(secret);
   } finally {
     zeroize(secret);
-  }
-}
-
-/** `salt(32) ‖ AES-256-GCM(HKDF(key, salt, info) → key ‖ iv, plaintext, aad)`: a fresh key and IV per wrap. */
-export async function symWrap(wrappingKey: Uint8Array, info: Uint8Array, plaintext: Uint8Array, aad: Uint8Array, provider?: CryptoProvider): Promise<Bytes> {
-  assertBytes(wrappingKey, 32, "scopeKey");
-  const salt = randomBytes(SALT_LENGTH);
-  const okm = hkdf(wrappingKey, salt, info, 32 + GCM_IV_LENGTH);
-  try {
-    const ct = await aesGcmEncrypt(okm.subarray(0, 32), okm.subarray(32), plaintext, aad, provider ? { provider } : {});
-    return concat(salt, ct);
-  } finally {
-    zeroize(okm);
-  }
-}
-
-export async function symUnwrap(wrappingKey: Uint8Array, info: Uint8Array, wrapped: Uint8Array, aad: Uint8Array, length: number, failed: () => Error, provider?: CryptoProvider): Promise<Bytes> {
-  assertBytes(wrappingKey, 32, "scopeKey");
-  if (wrapped.length !== SALT_LENGTH + length + 16) throw failed();
-  const okm = hkdf(wrappingKey, wrapped.subarray(0, SALT_LENGTH), info, 32 + GCM_IV_LENGTH);
-  try {
-    return await guardAsync(() => aesGcmDecrypt(okm.subarray(0, 32), okm.subarray(32), wrapped.subarray(SALT_LENGTH), aad, provider ? { provider } : {}), failed);
-  } finally {
-    zeroize(okm);
   }
 }
 

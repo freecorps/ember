@@ -8,6 +8,11 @@ import * as root from "../src/index.ts";
 import * as envelope from "../src/envelope.ts";
 import * as seal from "../src/seal.ts";
 import * as crypto from "../src/crypto/index.ts";
+import * as sigchain from "../src/sigchain.ts";
+import * as keys from "../src/keys.ts";
+import * as grants from "../src/grants.ts";
+import * as component from "../src/component.ts";
+import * as auth from "../src/auth.ts";
 
 const ENVELOPE = ["E2EE_ALG", "E2EE_IV_LENGTH", "E2EE_KC_LENGTH", "E2EE_LIMITS", "E2EE_TAG_LENGTH", "E2EE_VERSION", "E2EE_WKMS", "E2EE_WK_LENGTH", "e2eeEnvelopeValidator", "isE2eeEnvelope"];
 const SEAL = ["PUBLIC_KEY_LENGTH", "sealToPublicKey"];
@@ -25,6 +30,20 @@ const CRYPTO = [
   "shake256", "sign", "signedMessage", "signingPublicKey", "validateScryptParams", "verify", "webCryptoProvider", "xwingDecapsulate",
   "xwingEncapsulate", "xwingKeygen", "xwingPublicKey", "zeroize",
 ];
+const SIGCHAIN = [
+  "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "comparePolicies", "fingerprint", "inspectOrg", "linkHash", "linkRef",
+  "nextPosition", "parseSigchainLink", "pinFromJSON", "pinToJSON", "plaintextAllowed", "signLink", "signingKeyId", "verifyOrgSigchain", "verifyUserSigchain",
+];
+const KEYS = [
+  "E2eeKeyring", "SCOPE_SECRET_LENGTH", "clearKeysOnIdentityChange", "deriveScopeKeys", "hpkeSuiteOf", "kemForSuite", "newScopeSecret", "openKeybox",
+  "recipientKey", "reissueAccess", "scopePublicKey", "sealForMembers", "sealKeybox", "sealRecoveryKeybox", "zeroizeScopeKeys",
+];
+const GRANTS = [
+  "LINK_KEY_LENGTH", "base64url", "buildLinkUrl", "createGrant", "createLinkGrant", "fromBase64url", "grantTargetKey", "linkFragment", "newGrantId",
+  "openGrant", "openLink", "openSharedItem", "parseGrant", "parseLinkFragment", "verifyGrant",
+];
+const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2ee", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "functions", "vDirectoryMode"];
+const AUTH = ["DEFAULT_ADMIN_ROLES", "E2eeKeyring", "betterAuthOrgId", "betterAuthRole", "clearKeysOnIdentityChange", "e2eeAuthTriggers", "hasRole", "rolesOf"];
 const ROOT_ONLY = ["DEK_LENGTH", "E2EE_ERROR_CODES", "e2eeErrors", "envelopeContext", "isE2eeError", "openEnvelope", "openEnvelopeWithDek", "parseEnvelope", "sealEnvelope", "unwrapDek", "wrapDek"];
 
 /** Module-internal helpers that must never be reachable from an entry point. */
@@ -32,6 +51,8 @@ const INTERNAL = [
   "fail", "guard", "guardAsync", "mint", "invalidInput", "invalidAad", "invalidEnvelope", "unsupported", "cryptoFailed", "cryptoUnavailable",
   "decryptFailed", "assertBytes", "assertAnyBytes", "copy", "i2osp", "utf8", "fromUtf8", "assertCanonicalFiles", "isCanonicalFileList",
   "keyOf", "payloadDigest", "wrapWith", "unwrapWith", "decryptPayload", "encodeFields", "snapshotValue", "boundedFiles",
+  "symWrap", "symUnwrap", "sigchainInvalid", "grantInvalid", "encode", "decode", "encodeLabeled", "decodeLabeled", "codecGuard", "CodecError",
+  "requireActor", "checkPosition", "appendUserLink", "linkKeys", "wrapAad", "signGrant", "verifySigners", "parseGeneration",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();
@@ -41,13 +62,18 @@ describe("entry point surfaces", () => {
     ["@freecorps/ember-e2ee/envelope", envelope, ENVELOPE],
     ["@freecorps/ember-e2ee/seal", seal, SEAL],
     ["@freecorps/ember-e2ee/crypto", crypto, CRYPTO],
-    ["@freecorps/ember-e2ee", root, [...ENVELOPE, ...SEAL, ...CRYPTO, ...ROOT_ONLY]],
+    ["@freecorps/ember-e2ee/sigchain", sigchain, SIGCHAIN],
+    ["@freecorps/ember-e2ee/keys", keys, KEYS],
+    ["@freecorps/ember-e2ee/grants", grants, GRANTS],
+    ["@freecorps/ember-e2ee/component", component, COMPONENT],
+    ["@freecorps/ember-e2ee/auth", auth, AUTH],
+    ["@freecorps/ember-e2ee", root, [...ENVELOPE, ...SEAL, ...CRYPTO, ...SIGCHAIN, ...KEYS, ...GRANTS, ...ROOT_ONLY]],
   ] as const)("%s exports exactly its public API", (_name, mod, expected) => {
     expect(sorted(Object.keys(mod))).toEqual(sorted(expected));
   });
 
   it("no internal helper is reachable from any entry point", () => {
-    for (const mod of [root, envelope, seal, crypto] as Array<Record<string, unknown>>) {
+    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth] as Array<Record<string, unknown>>) {
       for (const name of INTERNAL) expect(name in mod, name).toBe(false);
     }
   });

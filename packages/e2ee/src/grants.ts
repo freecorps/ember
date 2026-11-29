@@ -42,7 +42,8 @@ import { randomBytes, type CryptoProvider } from "./crypto/provider.ts";
 import { decodeScryptParams, deriveScryptKey, encodeScryptParams, newScryptParams, type ScryptLimitOverrides } from "./crypto/scrypt.ts";
 import { DEK_LENGTH, openEnvelopeWithDek, parseEnvelope, type E2eeDocContext, type E2eeOpenedWithDek } from "./envelope-crypto.ts";
 import { assertBytes, decryptFailed, fail, grantInvalid, guardAsync, invalidInput } from "./errors.ts";
-import { hpkeSuiteOf, symUnwrap, symWrap } from "./keys.ts";
+import { hpkeSuiteOf } from "./keys.ts";
+import { symUnwrap, symWrap } from "./sym-wrap.ts";
 import { activeSigningKey, signingKeyId, type LinkSigner, type OrgChainState, type UserChainState } from "./sigchain.ts";
 
 export type GrantItem = { shard: string; table: string; docId: string };

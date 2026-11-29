@@ -604,7 +604,7 @@ describe("errors: internal helpers and closed labels", () => {
       }
     }
     expect(typeof root.isE2eeError).toBe("function");
-    expect(root.E2EE_ERROR_CODES.length).toBe(9);
+    expect(root.E2EE_ERROR_CODES.length).toBe(12);
   });
 
   it("a label outside its closed list never reaches data", () => {
@@ -621,6 +621,10 @@ describe("errors: internal helpers and closed labels", () => {
       fail("E2eeSignatureInvalid", { suite: leak }),
       fail("E2eeInvalidInput", { what: "iv", reason: "length", sizes: { expected: leak as never } }),
       fail("E2eeKeyMissing", { scope: "s".repeat(600), epoch: 1, wkm: "scope-aes-gcm" }),
+      fail("E2eeSigchainInvalid", { chain: "org", reason: leak }),
+      fail("E2eeSigchainInvalid", { chain: leak, reason: "fork" }),
+      fail("E2eeSigchainReset", { chain: "user", chainGen: 2, mode: leak }),
+      fail("E2eeGrantInvalid", { reason: leak }),
     ]) {
       expect((e as { code: string }).code).toBe("E2eeCryptoFailed");
       expect((e as { data: unknown }).data).toEqual({ stage: "internal" });

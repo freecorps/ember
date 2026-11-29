@@ -33,6 +33,9 @@ import {
   type CryptoProvider,
   type E2eeEnvelope,
 } from "../src/index.ts";
+import { createLinkGrant, openLink, parseGrant } from "../src/grants.ts";
+import { linkRef, verifyUserSigchain } from "../src/sigchain.ts";
+import { append, makeUser, pub, signer } from "./chains.ts";
 
 const PLAINTEXT = "TOP-SECRET plaintext: the merger closes on Friday";
 const PASSPHRASE = "correct horse battery staple 42";
@@ -204,6 +207,24 @@ describe("errors never carry secrets", () => {
 
   it("scrypt failures do not echo the passphrase", async () => {
     await check("E2eeInvalidInput", () => deriveScryptKey(PASSPHRASE, { kdf: "scrypt", N: 3, r: 8, p: 1, dkLen: 32, salt: randomBytes(16) }));
+  });
+
+  it("E2eeSigchainInvalid / E2eeSigchainReset / E2eeGrantInvalid (and link failures) carry labels only", async () => {
+    // A user id holding a secret: the error says "entity", never the id.
+    const u = makeUser(PLAINTEXT);
+    await check("E2eeSigchainInvalid", () => verifyUserSigchain(u.chain, { userId: "ana" }));
+    const forged = [...u.chain];
+    append(forged, "user", PLAINTEXT, { type: "revoke_device", deviceId: PASSPHRASE }, [signer(SIGNER)]);
+    await check("E2eeSigchainInvalid", () => verifyUserSigchain(forged, { userId: PLAINTEXT }));
+    const pin = verifyUserSigchain(u.chain, { userId: PLAINTEXT }).pin;
+    const gen2: Parameters<typeof verifyUserSigchain>[0] = [];
+    append(gen2 as never, "user", PLAINTEXT, { type: "recovery_reset", masterKey: pub(SIGNER), userKey: { kem: "x-wing", publicKey: XWING.publicKey }, replaces: linkRef(u.chain[1]!, "user") }, [signer(SIGNER)], { chainGen: 2, seq: 1, prevHash: null });
+    await check("E2eeSigchainReset", () => verifyUserSigchain(gen2, { userId: PLAINTEXT, pin, acceptReset: { chainGen: 2, rootKeyId: randomBytes(32), verifiedBy: "user-confirmation" } }));
+    await check("E2eeGrantInvalid", () => parseGrant({ body: enc.encode(PASSPHRASE + LINK_TOKEN), sig: DEK }));
+    // A link opened with the wrong password: the password and the link key never surface.
+    const envelope = await sealEnvelope({ doc, scope: "s", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: SCOPE_KEY }, fields: { body: PLAINTEXT } });
+    const l = await createLinkGrant({ org: "acme", item: doc, kc: envelope.kc, dek: DEK, password: PASSPHRASE, scrypt: { N: 2 ** 16, r: 8, p: 1 }, grantor: { userId: "ana", signer: signer(SIGNER) }, now: 1 });
+    await check("E2eeDecryptFailed", () => openLink({ grant: l.grant, doc, envelope, fragmentKey: l.fragmentKey, password: `${PASSPHRASE}!`, now: 2 }));
   });
 
   it("every error code was provoked", () => {

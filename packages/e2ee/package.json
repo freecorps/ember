@@ -50,6 +50,31 @@
       "@freecorps/ember-source": "./src/crypto/index.ts",
       "types": "./dist/crypto/index.d.ts",
       "default": "./dist/crypto/index.js"
+    },
+    "./sigchain": {
+      "@freecorps/ember-source": "./src/sigchain.ts",
+      "types": "./dist/sigchain.d.ts",
+      "default": "./dist/sigchain.js"
+    },
+    "./keys": {
+      "@freecorps/ember-source": "./src/keys.ts",
+      "types": "./dist/keys.d.ts",
+      "default": "./dist/keys.js"
+    },
+    "./grants": {
+      "@freecorps/ember-source": "./src/grants.ts",
+      "types": "./dist/grants.d.ts",
+      "default": "./dist/grants.js"
+    },
+    "./component": {
+      "@freecorps/ember-source": "./src/component.ts",
+      "types": "./dist/component.d.ts",
+      "default": "./dist/component.js"
+    },
+    "./auth": {
+      "@freecorps/ember-source": "./src/auth.ts",
+      "types": "./dist/auth.d.ts",
+      "default": "./dist/auth.js"
     }
   },
   "files": [
@@ -75,6 +100,10 @@
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.5.1",
     "@cloudflare/workers-types": "^5.20261104.1",
+    "@freecorps/ember-auth": "workspace:*",
+    "@freecorps/ember-runtime": "workspace:*",
+    "@freecorps/ember-testing": "workspace:*",
+    "better-auth": "~1.7.28",
     "wrangler": "^4.157.0"
   }
 }
