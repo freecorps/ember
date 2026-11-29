@@ -124,6 +124,11 @@ export type E2eeMigrationStatus = {
   pending?: string[];
   /** The job re-seals every document (`rekey` with `all`), whatever a later invocation passes. */
   forced?: boolean;
+  /**
+   * The pass of a forced job that re-seals every document (absent: 1): the org's chain moved during the full re-seal
+   * (a member removed, a rotation), so it started over from the start of the table as this pass.
+   */
+  forcedPass?: number;
   lastError?: string;
   createdAt: number;
   updatedAt: number;
@@ -764,6 +769,8 @@ export class E2eeMigrations {
     // the start of the table: what earlier batches judged current is judged again).
     const h = side === "client" ? (ctx.runQuery(this.component.org.head, { orgId: this.options.e2ee.orgId(ctx) }) as { chainGen: number; seq: number; hash: Uint8Array } | null) : null;
     const stale = side === "client" && (!a.head || !h || h.chainGen !== a.head.chainGen || h.seq !== a.head.seq || !same(a.head.hash, h.hash));
+    // The runner (none: no `legacy_import` is taken as its own by the component's head check).
+    const runner = side === "client" ? ctx.auth.getUserIdentity()?.subject : undefined;
     const results = (a.items as readonly MigrationItem[]).map((item): MigrationItemResult => {
       if (stale) return "conflict";
       try {
@@ -793,6 +800,10 @@ export class E2eeMigrations {
       dirty: changed + retried > 0 || stale,
       ...(a.isDone ? { end: true } : {}),
       ...pending,
+      // The shard's head and the runner (a client job): the component compares it with the head the job's earlier
+      // batches were judged under, across resumes and takeovers too (B1): a move other than this runner's own
+      // `legacy_import`s dirties the pass (a forced job re-seals again from the start).
+      ...(h ? { head: h, ...(runner ? { by: runner } : {}) } : {}),
     }) as { ok: boolean; state: string };
     if (side === "server" && cp.ok && cp.state === "running") this.enqueue(ctx, a.name, a.run, st.batches + 1);
     return { ok: cp.ok, state: cp.state, results };
@@ -1280,6 +1291,21 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       if (r.source !== "wk" || isPublicWkm(r.wkm)) serverChunk = true;
       return r.fields;
     };
+    /**
+     * A sealed file of this document, opened at its slot. One whose chunks do not open as this document's (an app
+     * upload that is another document's `EMBERF1` blob, a damaged one) stops the run, nothing written, as
+     * `E2eeMigrationFailed { files }` naming the file and the document (ids only) in the job's `lastError`.
+     */
+    const openFile = async (id: string, b: Bytes, slot: FileSlot): Promise<Bytes> => {
+      try {
+        return await openFileBlob(b, { doc: docCtx, ...slot }, openChunk);
+      } catch (e) {
+        const x = e as { code?: unknown; data?: { reason?: unknown } };
+        if (x.code !== "E2eeDecryptFailed" && !(x.code === "E2eeMigrationFailed" && x.data?.reason === "files")) throw e;
+        stopped ??= `E2eeMigrationFailed: files: file ${id} of document ${d.id} (a sealed file this document's key does not open: another document's blob, or damaged)`;
+        throw migrationFailed("files");
+      }
+    };
     if (o.direction === "encrypt") {
       if (env !== undefined) return null;
       const k = currentKey(scope);
@@ -1297,7 +1323,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     if (o.direction === "decrypt") {
       const opened = await open(docCtx, env);
       const slots = await fileSlots(t, opened.fields);
-      const r = await rewriteFiles(t, opened.fields, async (id) => reupload(id, (b) => openFileBlob(b, { doc: docCtx, ...slots.get(id)! }, openChunk), false, true));
+      const r = await rewriteFiles(t, opened.fields, async (id) => reupload(id, (b) => openFile(id, b, slots.get(id)!), false, true));
       return { item: { id: d.id, readKc: env.kc, plain: r.fields, ...(d.grants ? { grants: { readGrantsVersion: d.grants.grantsVersion, replace: [] } } : {}) }, dropped: d.grants?.rows.length ?? 0 };
     }
     const cur = currentKey(scope);
@@ -1305,10 +1331,10 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const pk = publicKeyOf(scope);
     const currentEpoch = isPublicWkm(curWkm) ? pk?.epoch : cur.epoch;
     if (o.direction === "reseal-scope" && !isPublicWkm(curWkm)) return null;
-    // A forced pass re-seals everything (pass 1) and what it could not write yet (`pending`). Otherwise a document is
+    // A forced pass re-seals everything (pass 1, or `forcedPass` after the chain moved during it) and what it could not write yet (`pending`). Otherwise a document is
     // left alone only when it is bound to the CURRENT key (its `wk` unwraps with the current generation's key), not
     // when its epoch number merely matches (a reset restarts the epochs).
-    const forced = all && (pass === 1 || (st.pending ?? []).includes(d.id));
+    const forced = all && (pass === (st.forcedPass ?? 1) || (st.pending ?? []).includes(d.id));
     if (o.direction === "rekey" && !forced && !servesRevoked(d) && env.epoch === currentEpoch && (await boundToCurrent(docCtx, env))) return null;
     // The KEM of the key that sealed it: the current generation's only when that key is the one it is bound to (after
     // a reset an older generation's X25519 epoch can share its number with the current X-Wing one).
@@ -1345,7 +1371,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const r = await rewriteFiles(t, fields, async (id, slot) => {
       const was = slots.get(id);
       if (!was) throw migrationFailed("files");
-      return reupload(id, async (b) => sealFileBlob(await openFileBlob(b, { doc: docCtx, ...was }, openChunk), { doc: docCtx, ...slot }, seal), true, true);
+      return reupload(id, async (b) => sealFileBlob(await openFile(id, b, was), { doc: docCtx, ...slot }, seal), true, true);
     });
     const envelope = await seal(docCtx, r.fields, r.files);
     const bi = blindIndexesOf(scope, envelope.epoch, r.fields);

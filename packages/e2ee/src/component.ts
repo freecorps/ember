@@ -207,6 +207,14 @@ const schema = defineSchema({
       revoke: v.optional(v.string()),
       /** `pending` overflowed: the next run scans again from the start, forced pass 1 included. */
       rescan: v.optional(v.boolean()),
+      /**
+       * A client job's org head the last accepted batch was judged under (`checkpoint`): the documents before the
+       * cursor hold under it. A later batch judged under a head that moved by anything but the runner's own
+       * `legacy_import`s dirties the pass (a forced job scans again from the start). Kept across resumes and takeovers.
+       */
+      head: v.optional(v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() })),
+      /** A forced job's pass that re-seals every document (absent: 1): a forced scan restarted on a moved head. */
+      forcedPass: v.optional(v.number()),
     })
       .index("by_state", ["orgId", "state"])
       .index("by_name", ["name"]),
@@ -942,6 +950,7 @@ const vMigrationStatus = v.object({
   pass: v.number(),
   pending: v.optional(v.array(v.string())),
   forced: v.optional(v.boolean()),
+  forcedPass: v.optional(v.number()),
   lastError: v.optional(v.string()),
   createdAt: v.number(),
   updatedAt: v.number(),
@@ -971,6 +980,28 @@ function scopeEpochMove(db: LooseDb, orgId: string, chainGen: number, rowTarget:
 export const MIGRATION_MAX_PASSES = 5;
 /** Documents a forced re-seal may leave for a later pass (`pending`); more fails the job. */
 export const MIGRATION_MAX_PENDING = 1000;
+/** Links `checkpoint` reads between a job's recorded head and a batch's (more: the head moved, the pass is dirty). */
+export const MIGRATION_MAX_HEAD_GAP = 64;
+
+type ChainHead = { chainGen: number; seq: number; hash: Uint8Array };
+/**
+ * Whether the org's chain moved from `from` (the head a job's earlier batches were judged under) to `to` by anything
+ * but `legacy_import`s appended by `by` (the runner's own imports change no member, key or policy). Another
+ * generation, a head that is not a descendant, or a gap over `MIGRATION_MAX_HEAD_GAP` links count as moved.
+ */
+function chainMoved(db: LooseDb, orgId: string, from: ChainHead, to: ChainHead, by: string | undefined): boolean {
+  if (from.chainGen !== to.chainGen || to.seq < from.seq) return true;
+  if (to.seq === from.seq) return !sameBytes(from.hash, to.hash);
+  const gap = to.seq - from.seq;
+  if (gap > MIGRATION_MAX_HEAD_GAP || by === undefined) return true;
+  const rows = db
+    .query("org_sigchain")
+    .withIndex("by_pos", (q) => q.eq("orgId", orgId).eq("chainGen", from.chainGen).gte("seq", from.seq))
+    .take(gap + 1);
+  if (rows.length !== gap + 1 || rows.some((r, i) => r.seq !== from.seq + i)) return true;
+  if (!sameBytes(rows[0]!.hash as Uint8Array, from.hash) || !sameBytes(rows[gap]!.hash as Uint8Array, to.hash)) return true;
+  return rows.slice(1).some((r) => r.type !== "legacy_import" || r.by !== by);
+}
 
 /**
  * A job that failed at the pass limit starts its next run with a fresh scan (cursor, pass and dirty flag reset;
@@ -979,8 +1010,9 @@ export const MIGRATION_MAX_PENDING = 1000;
  */
 const passReset = (r: Row): Record<string, unknown> => {
   // `pending` overflowed: what it could not hold is only found by a forced first pass again (pending cleared).
-  if (r.state === "failed" && r.rescan === true) return { cursor: null, pass: 1, dirty: false, pending: [], rescan: false };
-  return r.state === "failed" && ((r.pass as number | undefined) ?? 1) >= MIGRATION_MAX_PASSES && r.dirty === true ? { cursor: null, pass: 1, dirty: false } : {};
+  // A scan from the start: no document behind the cursor, so no head they were judged under.
+  if (r.state === "failed" && r.rescan === true) return { cursor: null, pass: 1, dirty: false, pending: [], rescan: false, head: undefined, forcedPass: undefined };
+  return r.state === "failed" && ((r.pass as number | undefined) ?? 1) >= MIGRATION_MAX_PASSES && r.dirty === true ? { cursor: null, pass: 1, dirty: false, head: undefined, forcedPass: undefined } : {};
 };
 
 const jobOf = (db: LooseDb, name: string): Row | null => db.query("migration_jobs").withIndex("by_name", (q) => q.eq("name", name)).first();
@@ -1002,6 +1034,7 @@ function jobStatus(r: Row): Record<string, unknown> {
     createdAt: r.createdAt,
     ...(Array.isArray(r.pending) && r.pending.length ? { pending: r.pending } : {}),
     ...(r.forced === true ? { forced: true } : {}),
+    ...(r.forced === true && typeof r.forcedPass === "number" ? { forcedPass: r.forcedPass } : {}),
     updatedAt: r.updatedAt,
   };
   if (r.lastError !== undefined) out.lastError = r.lastError;
@@ -1118,6 +1151,10 @@ function rekeyAndMigrationFunctions() {
             pass: fresh ? 1 : ((r!.pass as number | undefined) ?? 1),
             dirty: fresh ? false : ((r!.dirty as boolean | undefined) ?? false),
             ...(fresh || !Array.isArray(r!.pending) ? {} : { pending: r!.pending }),
+            // A resume or a takeover keeps the head the documents behind the cursor were judged under: its first batch
+            // is compared with it (a rotation while paused dirties the pass).
+            ...(fresh || !r!.head ? {} : { head: r!.head }),
+            ...(fresh || typeof r!.forcedPass !== "number" ? {} : { forcedPass: r!.forcedPass }),
             // Forced once, forced for the job's life (a resume that forgets the flag never skips what it must re-seal),
             // until a `restart` or `done`.
             ...(forced ? { forced: true } : {}),
@@ -1185,7 +1222,11 @@ function rekeyAndMigrationFunctions() {
        * its CAS or was refused. `end`: the batch reached the end of the table; the job is `done` only when the whole
        * pass was clean (a full read found nothing to do), else the next pass starts from the beginning (a document
        * written behind the cursor, or one that kept changing, is read again), up to `MIGRATION_MAX_PASSES`, then
-       * `failed`. `error`: failed (resumable).
+       * `failed`. `error`: failed (resumable). `head` (a client job): the org head in the batch's transaction, `by` the
+       * runner. Against the head recorded by the previous accepted batch (kept across resumes and takeovers), a move by
+       * anything but `by`'s own `legacy_import`s (`chainMoved`) dirties the pass: what earlier batches judged current
+       * is judged again on the next pass; a forced job starts its full re-seal over from the start at once (the next
+       * pass, `forcedPass`). Both count towards `MIGRATION_MAX_PASSES`.
        */
       checkpoint: mutation({
         args: {
@@ -1200,6 +1241,8 @@ function rekeyAndMigrationFunctions() {
           error: v.optional(v.string()),
           pendingAdd: v.optional(v.array(v.string())),
           pendingRemove: v.optional(v.array(v.string())),
+          head: v.optional(v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() })),
+          by: v.optional(v.string()),
         },
         returns: v.object({ ok: v.boolean(), state: v.string() }),
         handler: (ctx, a) => {
@@ -1209,10 +1252,12 @@ function rekeyAndMigrationFunctions() {
           if (!r) return { ok: false, state: "missing" };
           if (r.state !== "running" || r.run !== a.run) return { ok: false, state: r.state as string };
           const pass = (r.pass as number | undefined) ?? 1;
-          const dirty = ((r.dirty as boolean | undefined) ?? false) || a.dirty === true;
+          const recorded = r.head as ChainHead | undefined;
+          const moved = a.error === undefined && !!recorded && !!a.head && chainMoved(db, r.orgId as string, recorded, a.head, a.by);
+          const dirty = ((r.dirty as boolean | undefined) ?? false) || a.dirty === true || moved;
           let state: "running" | "done" | "failed" = a.error !== undefined ? "failed" : "running";
           let error = a.error;
-          let next: Record<string, unknown> = { ...(a.cursor !== undefined ? { cursor: a.cursor } : {}), dirty };
+          let next: Record<string, unknown> = { ...(a.cursor !== undefined ? { cursor: a.cursor } : {}), dirty, ...(a.head && a.error === undefined ? { head: a.head } : {}) };
           let pendingPatch: Record<string, unknown> = {};
           if (a.pendingAdd?.length || a.pendingRemove?.length) {
             const set = new Set(Array.isArray(r.pending) ? (r.pending as string[]) : []);
@@ -1225,12 +1270,24 @@ function rekeyAndMigrationFunctions() {
               pendingPatch = { rescan: true };
             } else pendingPatch = { pending: [...set].sort() };
           }
-          if (state === "running" && a.end) {
+          if (state === "running" && moved && r.forced === true) {
+            // A forced re-seal under a moved head (a member removed, a rotation, a policy): what it re-sealed before
+            // the cursor may still serve who lost access, and later passes skip documents at the current epoch. The
+            // full re-seal starts over at once, as the next pass (bounded like any other).
+            if (pass >= MIGRATION_MAX_PASSES) {
+              state = "failed";
+              error = `E2eeMigrationFailed: the org's chain kept changing during the forced re-seal (${pass} passes over the table); resume to scan again`;
+            } else next = { cursor: null, pass: pass + 1, dirty: false, forcedPass: pass + 1, head: undefined };
+          } else if (state === "running" && a.end) {
             if (!dirty) state = "done";
             else if (pass >= MIGRATION_MAX_PASSES) {
               state = "failed";
-              error = `E2eeMigrationFailed: documents still changed (or were refused) after ${pass} passes over the table; resume to try again`;
-            } else next = { cursor: null, pass: pass + 1, dirty: false };
+              error = moved
+                ? `E2eeMigrationFailed: the org's chain kept changing during the migration (${pass} passes over the table); resume to try again`
+                : `E2eeMigrationFailed: documents still changed (or were refused) after ${pass} passes over the table; resume to try again`;
+            }
+            // A new pass starts with no document behind its cursor: no head yet.
+            else next = { cursor: null, pass: pass + 1, dirty: false, head: undefined };
           }
           db.patch(r._id, {
             ...next,

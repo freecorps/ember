@@ -1,0 +1,347 @@
+// Security re-check 3 of PR 7 (`ember e2ee migrate`): each finding as a regression test over the real engine
+// (`emberTest`, node:sqlite). B1 and S1 failed on the code before the fix.
+//
+// B1: a client job is bound to the org head its earlier pages were judged under (`migration_jobs.head`, compared by
+// the component's `checkpoint`, across resumes and takeovers). A link other than the runner's own `legacy_import`s
+// between two accepted batches dirties the pass (a forced job re-seals again from the start).
+import { makeFunctionReference, makeIdMicros } from "@freecorps/ember-server";
+import { describe, expect, it } from "vitest";
+import { envelopeContext, sealEnvelope, unwrapDek } from "../../src/envelope-crypto.ts";
+import type { E2eeEnvelope } from "../../src/envelope.ts";
+import { createGrant } from "../../src/grants.ts";
+import { legacyImportTree } from "../../src/legacy-import.ts";
+import { MIGRATION_MAX_HEAD_GAP, MIGRATION_MAX_PASSES } from "../../src/component.ts";
+import { runClientMigration, sealFileBlob, type ClientMigrationOptions, type E2eeMigrationStatus, type TrustedOrgChain } from "../../src/migrations.ts";
+import type { KtResult } from "../../src/kt/verify.ts";
+import { signLink } from "../../src/sigchain.ts";
+import { signer } from "../chains.ts";
+import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
+
+type Note = { _id: string; _e2ee?: E2eeEnvelope };
+type Head = { chainGen: number; seq: number; hash: Uint8Array };
+const kt = (): (() => Promise<KtResult>) => async () => ({ ktStatus: "verified", entry: { chainGen: 1, latestSeq: 1 << 20 }, timestamp: Date.now() }) as unknown as KtResult;
+const get = (w: MigrationWorld, id: string) => w.as("ana").query(w.api.notes.get!, { id } as never, ORG as never) as Promise<Note | null>;
+const all = (w: MigrationWorld) => w.as("ana").query(w.api.notes.all!, {} as never, ORG as never) as Promise<Note[]>;
+const item = (w: MigrationWorld, docId: string) => w.as("ana").query(w.api.notes.item!, { docId } as never, ORG as never) as Promise<{ envelope: E2eeEnvelope; grants: Array<{ target: string }> }>;
+const status = (w: MigrationWorld, direction = "rekey") => w.as("ana").query(w.api.mig("status"), { table: "notes", direction } as never, ORG as never) as Promise<E2eeMigrationStatus>;
+const headOf = (o: TrustedOrgChain) => ({ chainGen: o.state.chainGen, seq: o.state.seq });
+const current = async (w: MigrationWorld) => (await w.serverOrg()).state.scopes.get("org:acme")!.epoch;
+const serverHead = async (w: MigrationWorld): Promise<Head> => {
+  const s = (await w.serverOrg()).state;
+  return { chainGen: s.chainGen, seq: s.seq, hash: s.head };
+};
+
+async function memberDoc(w: MigrationWorld, epoch = 1, keyring = w.keyring(), at = Date.now() * 1000) {
+  const key = { wkm: "scope-aes-gcm" as const, scopeKey: keyring.scopeKey(w.ref(epoch))! };
+  const id = makeIdMicros("notes", at + Math.floor(Math.random() * 1000), Math.random);
+  const doc = { shard: "org:acme", table: "notes", docId: id };
+  const env = await sealEnvelope({ doc, scope: "org:acme", epoch, key, fields: { title: "t", body: "b" } });
+  await w.as("ana").mutation(w.api.notes.insert!, { doc: { _e2ee: env }, id } as never, ORG as never);
+  return { id, doc, env, key };
+}
+const plain = (w: MigrationWorld) => w.as("ana").mutation(w.api.notes.insert!, { doc: { title: "plain", body: "b" } } as never, ORG as never);
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
+async function opts(w: MigrationWorld, extra: Partial<ClientMigrationOptions> = {}, keyring = w.keyring()): Promise<ClientMigrationOptions> {
+  const org = await w.serverOrg();
+  return {
+    transport: w.transport(),
+    module: "mig",
+    manifest: w.manifest,
+    table: "notes",
+    direction: "rekey",
+    shard: "org:acme",
+    keyring,
+    org,
+    refreshOrg: () => w.serverOrg(),
+    minHead: headOf(org),
+    legacy: { signer: signer(w.ana.master), verifyKt: kt(), timeoutMs: 2000, intervalMs: 5 },
+    grants: { grantor: { userId: "ana", signer: signer(w.ana.master) } },
+    batchSize: 1,
+    ...extra,
+  } as ClientMigrationOptions;
+}
+
+describe("B1: a client job is bound to the org head its earlier pages were judged under", () => {
+  it("a rotation between pages (after page 1's apply, before page 2's read): the doc page 1 skipped is re-sealed", async () => {
+    const w = await migrationWorld();
+    const a = await memberDoc(w);
+    await tick();
+    // In clear (an optional table): rekey skips it, so page 2 alone is judged clean.
+    await plain(w);
+    const keyring = w.keyring();
+    const base = w.transport();
+    let reads = 0;
+    const transport = {
+      ...base,
+      query: async (fn: string, x: Record<string, unknown>) => {
+        if (fn === "mig:batch" && ++reads === 2) {
+          const e = await w.rotate();
+          keyring.addScope(w.ref(e), w.secrets.get(e)!, "x25519");
+        }
+        return base.query(fn, x);
+      },
+    };
+    const st = await runClientMigration(await opts(w, { transport }, keyring));
+    expect(st.state).toBe("done");
+    expect(st.pass).toBeGreaterThan(1);
+    expect((await get(w, a.id))!._e2ee!.epoch).toBe(await current(w));
+    expect(await current(w)).toBe(2);
+  });
+
+  it("pause after page 1, rotate, resume: the job is not done until page 1 is judged again", async () => {
+    const w = await migrationWorld();
+    await w.rotate();
+    const keyring = w.keyring();
+    const a = await memberDoc(w, 2, keyring);
+    await tick();
+    await plain(w);
+    const stop = new AbortController();
+    const first = await runClientMigration(await opts(w, { signal: stop.signal, onBatch: () => stop.abort() }, keyring));
+    expect(first.state).toBe("paused");
+    const e = await w.rotate();
+    keyring.addScope(w.ref(e), w.secrets.get(e)!, "x25519");
+    const st = await runClientMigration(await opts(w, {}, keyring));
+    expect(st.state).toBe("done");
+    expect((await get(w, a.id))!._e2ee!.epoch).toBe(e);
+  });
+
+  it("a takeover at the cursor (the first runner died after page 1, the chain rotated): page 1 is judged again", async () => {
+    const w = await migrationWorld();
+    await w.rotate();
+    const keyring = w.keyring();
+    const a = await memberDoc(w, 2, keyring);
+    await tick();
+    await plain(w);
+    // The first runner dies right after its first batch: the job stays `running` at the cursor.
+    await expect(runClientMigration(await opts(w, { onBatch: () => { throw new Error("crash"); } }, keyring))).rejects.toThrow("crash");
+    expect((await status(w)).state).toBe("running");
+    const e = await w.rotate();
+    keyring.addScope(w.ref(e), w.secrets.get(e)!, "x25519");
+    const st = await runClientMigration(await opts(w, {}, keyring));
+    expect(st.state).toBe("done");
+    expect((await get(w, a.id))!._e2ee!.epoch).toBe(e);
+  });
+
+  it("forced `rekey --all` paused, a member removed (no rotation), resumed: the removed member is no target after `done`", async () => {
+    const w = await migrationWorld();
+    const ids: string[] = [];
+    const kcs: Record<string, Uint8Array> = {};
+    for (let i = 0; i < 2; i++) {
+      const d = await memberDoc(w, 1, w.keyring(), Date.now() * 1000 + i * 2000);
+      const dek = await unwrapDek(envelopeContext(d.doc, d.env), d.env, d.key as never);
+      const g = await createGrant({ org: "acme", item: d.doc, kc: d.env.kc, dek, to: { kind: "user", userId: "bob", keyVersion: 1, userKey: { kem: w.bob.userKey.kem, publicKey: w.bob.userKey.publicKey } }, grantor: { userId: "ana", signer: signer(w.ana.master) }, now: Date.now(), verifiedOrg: w.verify() });
+      await w.as("ana").mutation(w.api.notes.share!, { docId: d.id, grant: g.grant } as never, ORG as never);
+      ids.push(d.id);
+      kcs[d.id] = d.env.kc;
+      await tick();
+    }
+    const stop = new AbortController();
+    const first = await runClientMigration(await opts(w, { all: true, signal: stop.signal, onBatch: () => stop.abort() }));
+    expect(first).toMatchObject({ state: "paused", changed: 1 });
+    // Doc 0 already re-sealed with bob a target: bob's removal must reach it too.
+    expect((await item(w, ids[0]!)).grants.map((g) => g.target)).toEqual(["user:bob"]);
+    await w.appendOrg({ type: "remove_member", userId: "bob" });
+    const st = await runClientMigration(await opts(w, { all: true }));
+    expect(st.state).toBe("done");
+    expect(st.forcedPass).toBe(2);
+    for (const id of ids) {
+      const x = await item(w, id);
+      expect(x.envelope.kc).not.toEqual(kcs[id]);
+      expect(x.grants.map((g) => g.target)).not.toContain("user:bob");
+    }
+  });
+});
+
+describe("B1: the component's head check (`checkpoint`)", () => {
+  const begin = (w: MigrationWorld, a: Record<string, unknown> = {}) =>
+    w.as("ana").mutation(makeFunctionReference("dbg:begin") as never, { a: { orgId: "acme", name: "notes:rekey", direction: "rekey", table: "notes", side: "client", ...a } } as never, ORG as never) as Promise<E2eeMigrationStatus>;
+  const checkpoint = (w: MigrationWorld, a: Record<string, unknown>) =>
+    w.as("ana").mutation(makeFunctionReference("dbg:checkpoint") as never, { a: { name: "notes:rekey", processed: 1, changed: 0, conflicts: 0, ...a } } as never, ORG as never) as Promise<{ ok: boolean; state: string }>;
+  /** A `legacy_import` by `who`'s signature, appended by ana (the server records `by: ana`). */
+  const importLink = async (w: MigrationWorld) => {
+    const h = await serverHead(w);
+    const tree = legacyImportTree([{ docId: `x${h.seq}`, digest: new Uint8Array(32).fill(h.seq & 0xff) }]);
+    const link = signLink({ chain: "org", entity: "acme", chainGen: h.chainGen, seq: h.seq + 1, prevHash: h.hash, time: Date.now(), event: { type: "legacy_import", table: "notes", scope: "org:acme", epoch: 1, root: tree.root }, signers: [signer(w.ana.master)] });
+    const { concat } = await import("../../src/crypto/bytes.ts");
+    await w.transport().mutation("mig:appendLegacy", { link, keys: concat(...tree.keys) });
+  };
+
+  it("control: only the runner's own imports between batches keep the pass clean (`done` in pass 1)", async () => {
+    const w = await migrationWorld();
+    const s = await begin(w);
+    await checkpoint(w, { run: s.run, cursor: "c1", head: await serverHead(w), by: "ana" });
+    await importLink(w);
+    await importLink(w);
+    await checkpoint(w, { run: s.run, cursor: "c2", head: await serverHead(w), by: "ana" });
+    await importLink(w);
+    expect(await checkpoint(w, { run: s.run, cursor: "c3", head: await serverHead(w), by: "ana", end: true })).toEqual({ ok: true, state: "done" });
+    expect((await status(w)).pass).toBe(1);
+  });
+
+  it("someone else's import, a removal, a policy, a gap too large, no runner: the pass is dirty", async () => {
+    for (const move of ["foreign-import", "remove", "policy", "gap", "no-runner"] as const) {
+      const w = await migrationWorld();
+      const s = await begin(w);
+      await checkpoint(w, { run: s.run, cursor: "c1", head: await serverHead(w), by: "ana" });
+      if (move === "foreign-import" || move === "no-runner") await importLink(w);
+      else if (move === "remove") await w.appendOrg({ type: "remove_member", userId: "cy" });
+      else if (move === "policy") await w.appendOrg({ type: "set_policy", ...(await w.serverOrg()).state.policy, verificationMode: "tofu-alert" } as never);
+      else for (let i = 0; i <= MIGRATION_MAX_HEAD_GAP; i++) await importLink(w);
+      const by = move === "foreign-import" ? "cy" : move === "no-runner" ? undefined : "ana";
+      const cp = await checkpoint(w, { run: s.run, cursor: "c2", head: await serverHead(w), ...(by ? { by } : {}), end: true });
+      expect([move, cp]).toEqual([move, { ok: true, state: "running" }]);
+      expect([move, (await status(w)).pass]).toEqual([move, 2]);
+    }
+  });
+
+  it("a fresh start forgets the head; a resume keeps it", async () => {
+    const w = await migrationWorld();
+    const s = await begin(w);
+    await checkpoint(w, { run: s.run, cursor: "c1", head: await serverHead(w), by: "ana" });
+    await w.appendOrg({ type: "remove_member", userId: "cy" });
+    // A restart: nothing behind the cursor, so no head to compare.
+    const r = await begin(w, { restart: true });
+    expect(await checkpoint(w, { run: r.run, cursor: "c1", head: await serverHead(w), by: "ana", end: true })).toEqual({ ok: true, state: "done" });
+  });
+
+  it("continuous churn ends at `MIGRATION_MAX_PASSES` with a clear reason (plain and forced)", async () => {
+    for (const forced of [false, true]) {
+      const w = await migrationWorld();
+      const s = await begin(w, forced ? { forced: true } : {});
+      let st: { ok: boolean; state: string } = { ok: true, state: "running" };
+      for (let i = 0; i < 4 * MIGRATION_MAX_PASSES && st.state === "running"; i++) {
+        await checkpoint(w, { run: s.run, cursor: `c${i}`, head: await serverHead(w), by: "ana", end: false });
+        await w.rotate();
+        st = await checkpoint(w, { run: s.run, cursor: `d${i}`, head: await serverHead(w), by: "ana", end: !forced });
+      }
+      const after = await status(w);
+      expect(after.state).toBe("failed");
+      expect(after.pass).toBe(MIGRATION_MAX_PASSES);
+      expect(after.lastError).toMatch(/^E2eeMigrationFailed: the org's chain kept changing/);
+      if (forced) expect(after.forcedPass).toBe(MIGRATION_MAX_PASSES);
+      // Resumed: a fresh scan (pass 1, forced pass 1 again), with no head behind it.
+      const again = (await w.as("ana").mutation(w.api.mig("resume"), { table: "notes", direction: "rekey" } as never, ORG as never)) as E2eeMigrationStatus;
+      expect(again).toMatchObject({ state: "running", pass: 1, cursor: null });
+      expect(again.forcedPass).toBeUndefined();
+    }
+  });
+});
+
+describe("Mira r4733722901 (regression): apply's head after publishLegacy", () => {
+  async function legacyWorld(n: number) {
+    const w = await migrationWorld();
+    for (let i = 0; i < n; i++) await w.as("ana").mutation(w.api.notes.insert!, { doc: { title: `t${i}`, body: "b" } } as never, ORG as never);
+    const org0 = await w.serverOrg();
+    await runClientMigration({ transport: w.transport(), module: "mig", manifest: w.manifest, table: "notes", direction: "encrypt", shard: "org:acme", keyring: w.keyring(), org: org0, refreshOrg: () => w.serverOrg(), legacy: { signer: signer(w.ana.master), verifyKt: kt(), timeoutMs: 2000, intervalMs: 5 } } as ClientMigrationOptions);
+    await w.rotate();
+    return w;
+  }
+  const rekey = async (w: MigrationWorld, transport: ClientMigrationOptions["transport"]) => runClientMigration(await opts(w, { transport }));
+
+  it("one legacy_import per batch: never stale", async () => {
+    const w = await legacyWorld(3);
+    const base = w.transport();
+    const applies: unknown[] = [];
+    let imports = 0;
+    const transport = {
+      ...base,
+      mutation: async (fn: string, x: Record<string, unknown>) => {
+        if (fn === "mig:appendLegacy") imports++;
+        const r = await base.mutation(fn, x);
+        if (fn === "mig:apply") applies.push((r as { results: unknown[] }).results);
+        return r;
+      },
+    };
+    const st = await rekey(w, transport);
+    expect(st).toMatchObject({ state: "done", changed: 3, pass: 2 });
+    expect(imports).toBe(3);
+    expect(applies.slice(0, 3)).toEqual([["ok"], ["ok"], ["ok"]]);
+    for (const d of await all(w)) expect(d._e2ee!.epoch).toBe(2);
+  });
+
+  it("several imports in one batch, head threaded from the last append: never stale", async () => {
+    const w = await legacyWorld(2);
+    const base = w.transport();
+    const applies: unknown[] = [];
+    const { concat } = await import("../../src/crypto/bytes.ts");
+    const transport = {
+      ...base,
+      mutation: async (fn: string, x: Record<string, unknown>) => {
+        const r = await base.mutation(fn, x);
+        if (fn === "mig:appendLegacy") {
+          // A second group's import, extending the head the first one returned (as publishLegacy's loop does).
+          const h = r as Head;
+          const tree = legacyImportTree([{ docId: "zz-other", digest: new Uint8Array(32).fill(9) }]);
+          const link = signLink({ chain: "org", entity: "acme", chainGen: h.chainGen, seq: h.seq + 1, prevHash: h.hash, time: Date.now(), event: { type: "legacy_import", table: "notes", scope: "org:acme", epoch: 1, root: tree.root }, signers: [signer(w.ana.master)] });
+          return base.mutation(fn, { link, keys: concat(...tree.keys) });
+        }
+        if (fn === "mig:apply") applies.push((r as { results: unknown[] }).results);
+        return r;
+      },
+    };
+    const st = await rekey(w, transport);
+    expect(applies.slice(0, 2)).toEqual([["ok"], ["ok"]]);
+    expect(st).toMatchObject({ state: "done", changed: 2 });
+  });
+
+  it("a foreign link after the runner's import, before apply: stale, nothing written", async () => {
+    const w = await legacyWorld(1);
+    const base = w.transport();
+    const [before] = await all(w);
+    const applies: unknown[] = [];
+    let raced = false;
+    let kcAtStaleApply: unknown;
+    const transport = {
+      ...base,
+      mutation: async (fn: string, x: Record<string, unknown>) => {
+        if (fn === "mig:apply" && (x.items as unknown[]).length && !raced) {
+          raced = true;
+          await w.appendOrg({ type: "remove_member", userId: "cy" });
+          const r = await base.mutation(fn, x);
+          applies.push((r as { results: unknown[] }).results);
+          kcAtStaleApply = (await all(w))[0]!._e2ee!.kc;
+          return r;
+        }
+        const r = await base.mutation(fn, x);
+        if (fn === "mig:apply") applies.push((r as { results: unknown[] }).results);
+        return r;
+      },
+    };
+    const st = await rekey(w, transport);
+    expect(applies[0]).toEqual(["conflict"]);
+    expect(kcAtStaleApply).toEqual(before!._e2ee!.kc);
+    expect(st).toMatchObject({ state: "done", changed: 1 });
+    expect((await all(w))[0]!._e2ee!.epoch).toBe(2);
+  });
+});
+
+describe("S1: an app upload that starts with `EMBERF1`", () => {
+  it("a real blob sealed for another document: nothing written, `E2eeMigrationFailed { files }`, the job names the document and the file", async () => {
+    const w = await migrationWorld();
+    const k1 = w.keyring().sealKey(w.verify(), "org:acme")!;
+    const other = { shard: "org:acme", table: "notes", docId: makeIdMicros("notes", Date.now() * 1000 - 5000, Math.random) };
+    const secret = "secret pdf";
+    const blob = await sealFileBlob(new TextEncoder().encode(secret), { doc: other, field: "cover", ordinal: 0 }, (doc, fields) => sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: k1.key, fields }));
+    const fileId = (await w.transport().action("mig:writeFile", { bytes: blob, sealed: false })) as string;
+    const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+    const doc = { shard: "org:acme", table: "notes", docId: id };
+    const env = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: k1.key, fields: { title: "t", body: "b", cover: fileId }, files: [fileId] });
+    await w.as("ana").mutation(w.api.notes.insert!, { doc: { _e2ee: env }, id } as never, ORG as never);
+    await w.rotate();
+    const writes: string[] = [];
+    const base = w.transport();
+    const transport = { ...base, action: async (fn: string, x: Record<string, unknown>) => (fn === "mig:writeFile" && writes.push(fn), base.action(fn, x)) };
+    const err = await runClientMigration(await opts(w, { transport, batchSize: 50 })).then(
+      () => null,
+      (e: unknown) => e as { code?: string; data?: { reason?: string } },
+    );
+    expect(err).toMatchObject({ code: "E2eeMigrationFailed", data: { reason: "files" } });
+    expect(writes).toEqual([]);
+    expect((await get(w, id))!._e2ee!.epoch).toBe(1);
+    const st = await status(w);
+    expect(st.state).toBe("failed");
+    expect(st.lastError).toBe(`E2eeMigrationFailed: files: file ${fileId} of document ${id} (a sealed file this document's key does not open: another document's blob, or damaged)`);
+    expect(st.lastError).not.toContain(secret);
+  });
+});
