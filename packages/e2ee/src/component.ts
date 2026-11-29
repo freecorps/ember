@@ -15,7 +15,7 @@
  *     (`shardedDirectory.*`), reached by the client directly or by an action's `ctx.onShard` (no copy of millions of
  *     users in every shard). The component's functions declare no shard (an app in the default mode must not have to
  *     declare `e2ee_dir`): the APP's wrapper declares `shard: { e2ee_dir: "userId" }` (see `E2ee.appendUserLink`);
- *   - `user_vaults` (skeleton, PR 4) lives in the directory's shard in both modes.
+ *   - `user_vaults` (vault slots, PR 4: `vault.*`, `vault-server.ts`) lives in the directory's shard in both modes.
  *
  * ## What the server checks on every append (S5 and SF2 of the PR 3 reviews)
  * Format and position (CAS), the Better Auth role, a body of at most `limits.linkBody` bytes, AND the client
@@ -65,6 +65,7 @@ import type { SignatureSuite } from "./crypto/ed25519.ts";
 import { parseGrant, grantTargetKey, type SignedGrant } from "./grants.ts";
 import { isOwnErrorCode } from "./errors.ts";
 import { idFits } from "./codec.ts";
+import { putVaultSlots, removeVaultSlots, vaultSlots, type VaultSlotInput, type VaultSlotOut } from "./vault-server.ts";
 import { checkOrgLink, checkResetShape, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent } from "./sigchain.ts";
 
 // ------------------------------------------------------------------------------------------------ schema
@@ -160,7 +161,7 @@ const schema = defineSchema({
     dir_users: defineTable(userFields).index("by_user", ["userId"]),
     dir_user_sigchain: defineTable({ userId: v.string(), ...linkFields }).index("by_pos", ["userId", "chainGen", "seq"]),
     dir_user_devices: defineTable(deviceFields).index("by_user", ["userId", "deviceId"]),
-    /** Skeleton for PR 4 (vault slots: passkey PRF, recovery key, passphrase). */
+    /** Vault slots (PR 4, `vault-server.ts`): the Master Key wrapped per unlock method; never replicated. */
     user_vaults: defineTable({ userId: v.string(), slot: v.string(), kind: v.string(), data: v.bytes(), updatedAt: v.number() }).index("by_user", ["userId", "slot"]),
   },
 });
@@ -660,6 +661,8 @@ const stripSystem = (r: Row | null): Record<string, unknown> | null => {
 };
 
 const { query, mutation } = componentBuilders<typeof schema, E2eeConfig>();
+const vVaultSlot = v.object({ slot: v.string(), kind: v.string(), data: v.bytes(), updatedAt: v.number() });
+const VAULT_ERRORS = { forbidden, badRequest, conflict };
 
 /**
  * The directory functions over one set of tables. They declare no shard: `replicated` runs where the app's wrapper
@@ -1269,6 +1272,25 @@ export const functions = {
   directory: directoryModule(REPLICATED_DIR),
   /** `directoryMode: "sharded"`: call from the app's function in `e2ee_dir:<userId>`. */
   shardedDirectory: directoryModule(SHARDED_DIR),
+
+  /** The caller's own vault slots (PR 4), in the directory's shard (see `vault-server.ts`). */
+  vault: {
+    slots: query({
+      args: { userId: v.string() },
+      returns: v.array(vVaultSlot),
+      handler: (ctx, a) => vaultSlots(ctx as unknown as AnyCtx, a.userId, VAULT_ERRORS),
+    }),
+    put: mutation({
+      args: { userId: v.string(), slots: v.array(v.object({ slot: v.string(), kind: v.string(), data: v.bytes() })), replace: v.optional(v.boolean()) },
+      returns: v.number(),
+      handler: (ctx, a) => putVaultSlots(ctx as unknown as AnyCtx, a.userId, a.slots, a.replace === true, VAULT_ERRORS),
+    }),
+    remove: mutation({
+      args: { userId: v.string(), slots: v.array(v.string()) },
+      returns: v.number(),
+      handler: (ctx, a) => removeVaultSlots(ctx as unknown as AnyCtx, a.userId, a.slots, VAULT_ERRORS),
+    }),
+  },
 };
 
 export const e2eeComponent = defineComponent({
@@ -1291,6 +1313,7 @@ export interface E2eeComponentApi {
   revocations: { memberChanged: Ref<"mutation">; pending: Ref<"query"> };
   directory: DirectoryApi;
   shardedDirectory: DirectoryApi;
+  vault: { slots: Ref<"query">; put: Ref<"mutation">; remove: Ref<"mutation"> };
 }
 
 export type E2eeOptions = {
@@ -1529,6 +1552,40 @@ export class E2ee {
     const reset = parseSigchainLink(link, "user").event.type === "recovery_reset";
     if (reset && this.options.recentAuth?.(ctx) !== true) throw forbidden("reauth");
     return ctx.runMutation(this.dir().append, { userId: me.subject, link, ...(reset ? { reauthenticated: true } : {}) }) as E2eeHead;
+  }
+
+  // ---- vault (PR 4)
+
+  /**
+   * The caller's vault slots (`directoryMode` decides where: call from a function in `global:main` when
+   * `replicated`, in `e2ee_dir:<userId>` when `sharded`). Only the signed-in user's own.
+   */
+  vaultSlots(ctx: HelperCtx): VaultSlotOut[] {
+    return ctx.runQuery(this.component.vault.slots, { userId: this.self(ctx) }) as VaultSlotOut[];
+  }
+
+  /**
+   * Stores slots (`sealPassphraseSlot`, `sealRecoveryKeySlot`, `sealPasskeySlot` rows). The first write must hold a
+   * Recovery Key slot. `replace` (rotation in place) also needs `options.recentAuth` to pass when it is set.
+   */
+  putVaultSlots(ctx: HelperWriteCtx, slots: readonly VaultSlotInput[], o: { replace?: boolean } = {}): number {
+    const userId = this.self(ctx);
+    if (o.replace === true && this.options.recentAuth && this.options.recentAuth(ctx) !== true) throw forbidden("reauth");
+    return ctx.runMutation(this.component.vault.put, { userId, slots: slots.map((s) => ({ slot: s.slot, kind: s.kind, data: s.data })), ...(o.replace === true ? { replace: true } : {}) }) as number;
+  }
+
+  /** Removes slots (never the last Recovery Key slot). Needs `options.recentAuth` to pass when it is set. */
+  removeVaultSlots(ctx: HelperWriteCtx, slotIds: readonly string[]): number {
+    const userId = this.self(ctx);
+    if (this.options.recentAuth && this.options.recentAuth(ctx) !== true) throw forbidden("reauth");
+    return ctx.runMutation(this.component.vault.remove, { userId, slots: [...slotIds] }) as number;
+  }
+
+  private self(ctx: HelperCtx): string {
+    const me = ctx.auth.getUserIdentity();
+    if (!me) throw forbidden("identity");
+    if (!idFits(me.subject)) throw badRequest("id");
+    return me.subject;
   }
 
   /** One page of a user's chain (latest generation) from the directory: in any shard when `replicated` (local copy). */
