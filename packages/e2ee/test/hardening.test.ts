@@ -604,7 +604,8 @@ describe("errors: internal helpers and closed labels", () => {
       }
     }
     expect(typeof root.isE2eeError).toBe("function");
-    expect(root.E2EE_ERROR_CODES.length).toBe(12);
+    // 12 through PR 3, + E2eePairingFailed and E2eeBackupInvalid (PR 4).
+    expect(root.E2EE_ERROR_CODES.length).toBe(14);
   });
 
   it("a label outside its closed list never reaches data", () => {

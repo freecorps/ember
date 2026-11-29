@@ -54,6 +54,17 @@ export const E2EE_INPUT_LABELS = [
   "mode",
   "attempts",
   "id",
+  // PR 4 (custody, pairing, backup)
+  "vault",
+  "slot",
+  "recoveryKey",
+  "pairing",
+  "backup",
+  "passkey",
+  "entry",
+  "worker",
+  "qr",
+  "device",
 ] as const;
 export type E2eeInputLabel = (typeof E2EE_INPUT_LABELS)[number];
 export const E2EE_INPUT_REASONS = ["length", "type", "format", "range", "mismatch", "reserved", "suite"] as const;
@@ -66,12 +77,12 @@ export type E2eeAadReason = (typeof E2EE_AAD_REASONS)[number];
 export const E2EE_ENVELOPE_REASONS = ["shape", "limit", "payload", "scope", "epoch", "wkm"] as const;
 export type E2eeEnvelopeReason = (typeof E2EE_ENVELOPE_REASONS)[number];
 /** Where authentication failed. */
-export const E2EE_STAGES = ["payload", "wk", "aead", "kem", "hpke", "keybox", "grant"] as const;
+export const E2EE_STAGES = ["payload", "wk", "aead", "kem", "hpke", "keybox", "grant", "vault", "pairing", "backup"] as const;
 export type E2eeStage = (typeof E2EE_STAGES)[number];
-export const E2EE_UNSUPPORTED_WHAT = ["version", "alg", "wkm", "suite", "kem", "kdf", "aead", "normalization"] as const;
+export const E2EE_UNSUPPORTED_WHAT = ["version", "alg", "wkm", "suite", "kem", "kdf", "aead", "normalization", "prf"] as const;
 export type E2eeUnsupportedWhat = (typeof E2EE_UNSUPPORTED_WHAT)[number];
 /** Which internal operation failed (`E2eeCryptoFailed`). */
-export const E2EE_CRYPTO_STAGES = ["aead", "kem", "hpke", "sign", "kdf", "hkdf", "hmac", "hash", "internal"] as const;
+export const E2EE_CRYPTO_STAGES = ["aead", "kem", "hpke", "sign", "kdf", "hkdf", "hmac", "hash", "internal", "webauthn"] as const;
 export type E2eeCryptoStage = (typeof E2EE_CRYPTO_STAGES)[number];
 export const E2EE_UNAVAILABLE_WHAT = ["random", "subtle"] as const;
 export type E2eeUnavailableWhat = (typeof E2EE_UNAVAILABLE_WHAT)[number];
@@ -105,6 +116,26 @@ export const E2EE_VERIFICATION_MODES = ["tofu-alert", "strict"] as const;
  */
 export const E2EE_GRANT_REASONS = ["format", "signature", "signer", "revoked", "target", "item", "expired", "suite", "first-contact"] as const;
 export type E2eeGrantReason = (typeof E2EE_GRANT_REASONS)[number];
+/**
+ * Why a device pairing stopped (`pairing.ts`). `expired`: past the QR's or the session's deadline; `used`: the QR's
+ * session already ran (single use); `attempts`: too many messages that did not authenticate; `sas`: a user said the
+ * codes differ; `identity`: the other side is another user, or the Master Key it sent is not the one the user's
+ * verified sigchain names; `protocol`: a malformed or out-of-order message; `aborted`: the other side, or `cancel()`,
+ * stopped it; `append`: the `add_device` link could not be stored.
+ */
+export const E2EE_PAIRING_REASONS = ["expired", "used", "attempts", "sas", "identity", "protocol", "aborted", "append"] as const;
+export type E2eePairingReason = (typeof E2EE_PAIRING_REASONS)[number];
+/**
+ * Why a `.ember-backup` was refused (`backup.ts`), always before the entry it concerns is handed over. `format`: not a
+ * backup of this version, or bytes past its end; `truncated`: it ends before its last chunk; `signature`: no manifest
+ * signature, or one that does not verify; `signer`: signed by a key the caller does not trust; `hash`: an entry whose
+ * SHA-256 is not the manifest's; `manifest`: entries, counts or order that differ from the manifest (or a manifest
+ * that changed between the verification pass and the restore pass); `files`: a row naming a `FileId` that is not in
+ * the backup; `plaintext`: a plaintext backup without the caller's explicit opt-in. A chunk that does not
+ * authenticate (tampered, reordered, from another backup) or a wrong key is `E2eeDecryptFailed { stage: "backup" }`.
+ */
+export const E2EE_BACKUP_REASONS = ["format", "truncated", "signature", "signer", "hash", "manifest", "files", "plaintext"] as const;
+export type E2eeBackupReason = (typeof E2EE_BACKUP_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */
 const MAX_META_LENGTH = 512;
@@ -182,6 +213,16 @@ export const e2eeErrors = defineErrors({
     data: v.object({ reason: label }),
     message: "e2ee: invalid grant",
   },
+  /** A device pairing stopped (`E2EE_PAIRING_REASONS`). Nothing secret was sent unless both users confirmed the SAS. */
+  E2eePairingFailed: {
+    data: v.object({ reason: label }),
+    message: "e2ee: device pairing failed",
+  },
+  /** A `.ember-backup` the import refuses (`E2EE_BACKUP_REASONS`). */
+  E2eeBackupInvalid: {
+    data: v.object({ reason: label }),
+    message: "e2ee: invalid backup",
+  },
   /** The platform has no CSPRNG (`crypto.getRandomValues`): refuse rather than fall back to anything weaker. */
   E2eeCryptoUnavailable: {
     data: v.object({ what: label }),
@@ -250,6 +291,8 @@ const RULES: { readonly [K in E2eeErrorCode]: Readonly<Record<string, FieldRule>
   E2eeSigchainInvalid: { chain: E2EE_SIGCHAINS, reason: E2EE_SIGCHAIN_REASONS, seq: "meta-number" },
   E2eeSigchainReset: { chain: E2EE_SIGCHAINS, chainGen: "meta-number", mode: E2EE_VERIFICATION_MODES },
   E2eeGrantInvalid: { reason: E2EE_GRANT_REASONS },
+  E2eePairingFailed: { reason: E2EE_PAIRING_REASONS },
+  E2eeBackupInvalid: { reason: E2EE_BACKUP_REASONS },
   E2eeCryptoUnavailable: { what: E2EE_UNAVAILABLE_WHAT },
   E2eeCryptoFailed: { stage: E2EE_CRYPTO_STAGES },
 };
@@ -265,6 +308,8 @@ const REQUIRED: { readonly [K in E2eeErrorCode]: readonly string[] } = {
   E2eeSigchainInvalid: ["chain", "reason"],
   E2eeSigchainReset: ["chain", "chainGen", "mode"],
   E2eeGrantInvalid: ["reason"],
+  E2eePairingFailed: ["reason"],
+  E2eeBackupInvalid: ["reason"],
   E2eeCryptoUnavailable: ["what"],
   E2eeCryptoFailed: ["stage"],
 };
@@ -344,6 +389,8 @@ export const cryptoUnavailable = (what: E2eeUnavailableWhat): AppError => fail("
 export const sigchainInvalid = (chain: E2eeSigchainName, reason: E2eeSigchainReason, seq?: number): AppError =>
   fail("E2eeSigchainInvalid", seq === undefined ? { chain, reason } : { chain, reason, seq });
 export const grantInvalid = (reason: E2eeGrantReason): AppError => fail("E2eeGrantInvalid", { reason });
+export const pairingFailed = (reason: E2eePairingReason): AppError => fail("E2eePairingFailed", { reason });
+export const backupInvalid = (reason: E2eeBackupReason): AppError => fail("E2eeBackupInvalid", { reason });
 
 export type DecryptFailedInfo = { stage: E2eeStage; scope?: string; epoch?: number; table?: string; wkm?: E2eeWkm };
 export const decryptFailed = (info: DecryptFailedInfo): AppError => {
