@@ -187,7 +187,7 @@ describe("`.e2ee()` data a previous manifest does not name (two-step bypass of `
     const num = { mailboxId: v.number(), otherId: v.number(), subject: v.optional(v.string()) };
     const scoped = (field: string) => defineSchema({ tables: { m: defineTable(num as never).e2ee({ mode: "optional", scope: { kind: "mailbox", field }, fields: ["subject"] } as never), other: defineTable({ a: v.string() }) } });
     // Sealed under `otherId` (as the client derives it: `mailbox:${String(value)}`), added again scoped by `mailboxId`.
-    for (const x of [1e-7, 0.1 + 0.2, 2 ** 60, 1e20, 1e21, -0.5, 123.456]) {
+    for (const x of [1e-7, 0.000001, 0.1 + 0.2, 2 ** 60, 1000000000000000100, 1e20, 1e21, -0.5, 123.456]) {
       const ok = twoStep({ mailboxId: x, otherId: x, _e2ee: env({ scope: `mailbox:${String(x)}` }) }, scoped("otherId"));
       expect(plan(ok.driver, scoped("mailboxId")).ok).toBe(true);
       // Another value's scope is still refused.

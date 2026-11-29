@@ -1033,8 +1033,9 @@ function rekeyAndMigrationFunctions() {
        * Starts (or resumes) the job `name` in this shard. Running: nothing changes. Done (or `restart`): a fresh pass
        * from the start of the table (cursor, counters and `pending` cleared): what was done may not be any more (a later
        * epoch rotation, a member removed, `forced` asked now), and a clean pass is cheap (it ends `done` again). Paused,
-       * failed or canceled: running again from its cursor. `forced` is recorded on every start. Every start bumps
-       * `run`: a step of an older run writes nothing.
+       * failed or canceled: running again from its cursor, unless `forced` comes for a job not forced yet (then a
+       * fresh pass too: its cursor skipped what a forced pass re-seals). `forced` is recorded on every start. Every
+       * start bumps `run`: a step of an older run writes nothing.
        */
       begin: mutation({
         args: {
@@ -1059,14 +1060,17 @@ function rekeyAndMigrationFunctions() {
           // A job is driven by one side: a client runner never joins (nor advances) a server-side job, nor the reverse.
           // Only a restart moves it to the other side.
           if (r && (r.side ?? "server") !== a.side && !a.restart && r.state !== "done") throw conflict("side");
-          if (r && r.state === "running" && !a.restart) {
+          // A forced request on a job not forced yet starts over: its cursor skipped documents already at the
+          // current epoch, which a forced pass must re-seal too.
+          const restart = a.restart === true || (a.forced === true && !!r && r.forced !== true);
+          if (r && r.state === "running" && !restart) {
             // A server-side job keeps its step chain, unless its lease ran out (a step lost to an eviction: no chain
             // left, a new `run` starts one). A client-side job is taken over by the new runner (a new `run`): the
             // previous runner's writes are refused from then on.
             const stale = a.leaseMs !== undefined && c.now - (r.updatedAt as number) > a.leaseMs;
             if (r.side !== "client" && !stale) return jobStatus(r) as never;
           }
-          const fresh = !r || a.restart === true || r.state === "done";
+          const fresh = !r || restart || r.state === "done";
           const doc = {
             orgId: a.orgId,
             name: a.name,

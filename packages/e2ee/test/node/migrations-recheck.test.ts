@@ -103,6 +103,20 @@ describe("X1: a migrate on a done job starts a fresh pass", () => {
     expect(st).toMatchObject({ state: "running", cursor: null, processed: 0, pass: 1, forced: true });
     expect(st.run).toBeGreaterThan(first.run);
   });
+
+  it("a forced request on a paused job not forced yet starts over (its cursor skipped current documents)", async () => {
+    const w = await migrationWorld();
+    const begin = (a: Record<string, unknown>) => w.as("ana").mutation(makeFunctionReference("dbg:begin") as never, { a: { orgId: "acme", name: "notes:rekey", direction: "rekey", table: "notes", side: "client", ...a } } as never, ORG as never) as Promise<E2eeMigrationStatus>;
+    const first = await begin({});
+    await w.as("ana").mutation(makeFunctionReference("dbg:checkpoint") as never, { a: { name: "notes:rekey", run: first.run, cursor: "c", processed: 3, changed: 0, conflicts: 0 } } as never, ORG as never);
+    await w.as("ana").mutation(w.api.mig("pause"), { table: "notes", direction: "rekey" } as never, ORG as never);
+    expect(await begin({ forced: true })).toMatchObject({ state: "running", cursor: null, processed: 0, forced: true });
+    // Already forced: a resume (forced or not) keeps its cursor and stays forced.
+    const cur = await status(w, "rekey");
+    await w.as("ana").mutation(makeFunctionReference("dbg:checkpoint") as never, { a: { name: "notes:rekey", run: cur.run, cursor: "d", processed: 1, changed: 0, conflicts: 0 } } as never, ORG as never);
+    await w.as("ana").mutation(w.api.mig("pause"), { table: "notes", direction: "rekey" } as never, ORG as never);
+    expect(await begin({})).toMatchObject({ cursor: "d", forced: true });
+  });
 });
 
 describe("X2: the runner never acts on a stale org view", () => {
