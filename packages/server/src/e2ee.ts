@@ -416,12 +416,15 @@ export function e2eeArgsShape(name: string, p: E2eeArgsPlan, args: unknown): Obj
  * without the schema: per `.e2ee()` table its id prefix (a document's `_id` names its table), mode, key scope,
  * encrypted fields, accepted key-wrapping modes (`expect.wkm` on open comes from here, never from an envelope) and,
  * per encrypted field holding files (`v.file()`), its shape (the client lists those ids in `_e2ee.files`); per
- * `mutation({ e2ee })` its table, the arguments it seals and the argument holding the document id. Codegen emits it as
- * `_generated/e2ee.js` (`e2eeManifest`). Data only: no crypto, no server code.
+ * `mutation({ e2ee })` its table, the arguments it seals and the argument holding the document id; per public query
+ * whose return type names `.e2ee()` "required" tables (`returnTables`), those tables (the client then refuses an
+ * object it cannot place that carries their encrypted fields in clear). Codegen emits it as `_generated/e2ee.js`
+ * (`e2eeManifest`). Data only: no crypto, no server code.
  */
 export type E2eeClientManifest = {
   readonly tables: Readonly<Record<string, E2eeClientTable>>;
   readonly functions: Readonly<Record<string, { readonly table: string; readonly fields: readonly string[]; readonly id?: string }>>;
+  readonly queries?: Readonly<Record<string, readonly string[]>>;
 };
 export type E2eeClientTable = {
   readonly prefix: string;
@@ -436,6 +439,7 @@ export type E2eeClientTable = {
 export function e2eeClientManifest(
   tables: Readonly<Record<string, { idPrefix: string; document: ObjectShape; e2ee?: E2eeManifest }>>,
   functions: readonly { name: string; e2ee?: { table: string; fields: string[]; id?: string } }[],
+  queries: Readonly<Record<string, readonly string[]>> = {},
 ): E2eeClientManifest {
   const t: Record<string, E2eeClientTable> = {};
   for (const [name, m] of Object.entries(tables)) {
@@ -449,5 +453,39 @@ export function e2eeClientManifest(
     t[name] = { prefix: m.idPrefix, mode: e.mode, scope: e.scope, fields: e.fields, wkms: e.wkms, ...(Object.keys(files).length ? { files } : {}) };
   }
   const f: E2eeClientManifest["functions"] = Object.fromEntries(functions.filter((x) => x.e2ee).map((x) => [x.name, { table: x.e2ee!.table, fields: x.e2ee!.fields, ...(x.e2ee!.id !== undefined ? { id: x.e2ee!.id } : {}) }]));
-  return { tables: t, functions: f };
+  const q: Record<string, string[]> = {};
+  for (const [name, ts] of Object.entries(queries)) {
+    const req = [...new Set(ts)].filter((x) => t[x]?.mode === "required").sort();
+    if (req.length) q[name] = req;
+  }
+  return { tables: t, functions: f, ...(Object.keys(q).length ? { queries: q } : {}) };
+}
+
+/**
+ * The tables whose documents a return type holds (for `E2eeClientManifest.queries`): from a `returns:` shape, every
+ * object with `_id: v.id("t")`; from an inferred type as codegen prints it, every `Doc<"t">` / `Id<"t">` of an `_id`.
+ */
+export function returnTables(returns: Shape | undefined, printed?: string): string[] {
+  const out = new Set<string>();
+  const walk = (s: Shape): void => {
+    switch (s.kind) {
+      case "object": {
+        const id = s.fields._id?.shape;
+        if (id?.kind === "id") out.add(id.table);
+        for (const f of Object.values(s.fields)) walk(f.shape);
+        return;
+      }
+      case "array":
+        return walk(s.item);
+      case "record":
+        return walk(s.value);
+      case "union":
+        return s.members.forEach(walk);
+      default:
+        return;
+    }
+  };
+  if (returns) walk(returns);
+  if (printed) for (const m of printed.matchAll(/\bDoc<"((?:[^"\\]|\\.)+)">|\b_id\??: Id<"((?:[^"\\]|\\.)+)">/g)) out.add(JSON.parse(`"${m[1] ?? m[2]}"`) as string);
+  return [...out].sort();
 }

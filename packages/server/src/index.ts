@@ -9,6 +9,7 @@ export {
   e2eeClientManifest,
   e2eeFunctionProblem,
   readsEncrypted,
+  returnTables,
   storedDocument,
   type BlindIndexNormalization,
   type E2eeClientManifest,

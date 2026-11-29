@@ -52,6 +52,12 @@ export const inbox = query({
   handler: (ctx, { folder }) => ctx.db.query("sealed").withIndex("by_folder", (q) => q.eq("folder", folder)).collect(),
 });
 
+export const one = query({
+  args: { id: v.id("sealed") },
+  returns: v.union(v.object({ _id: v.id("sealed"), _creationTime: v.number(), folder: v.string() }), v.null()),
+  handler: (ctx, { id }) => ctx.db.get(id),
+});
+
 export const subjects = query({
   handler: (ctx) => ctx.db.query("notes").collect().map((n) => (n._e2ee ? null : n.subject)),
 });
@@ -166,6 +172,9 @@ describe("codegen: .e2ee() tables", () => {
     });
     expect(e2eeManifest.tables.notes).toMatchObject({ mode: "optional", scope: "org", files: { attachments: { kind: "array", item: { kind: "file" } } } });
     expect(e2eeManifest.functions).toEqual({ "mail:send": { table: "sealed", fields: ["subject", "body"], id: "id" }, "mail:note": { table: "notes", fields: ["subject", "body"] } });
+    // The queries returning documents of a "required" table (inferred `Doc<"sealed">[]`, a `returns:` with `_id:
+    // v.id("sealed")`); `subjects` reads "optional" notes only, so it is not listed.
+    expect((e2eeManifest as { queries?: unknown }).queries).toEqual({ "mail:inbox": ["sealed"], "mail:one": ["sealed"] });
     expect(gen("e2ee.d.ts")).toContain("export declare const e2eeManifest: E2eeClientManifest;");
   });
 
