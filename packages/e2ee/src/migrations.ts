@@ -9,7 +9,7 @@
  *   export const m = new E2eeMigrations(components.e2ee, { e2ee, manifest: e2eeManifest, module: "e2eeMigrate",
  *     pool: new Workpool(components.e2eeMigrations, { maxParallelism: 1 }) });
  *   export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy,
- *     legacyProofs, orgLinks, userLinks, ktProof, keyboxes, scopeKey, readFile, writeFile } = m.functions();
+ *     legacyProofs, orgLinks, userLinks, userKtProof, ktProof, keyboxes, scopeKey, readFile, writeFile } = m.functions();
  *
  * Two paths, because the server never holds a private key:
  * - **Path A, `encrypt`, zero-access on the server** (`side: "server"`): only the scope's PUBLIC key is needed, so
@@ -26,7 +26,10 @@
  * - **Path B, on a client / the operator** (`side: "client"`, `runClientMigration`): `decrypt`, `rekey`,
  *   `upgrade-pq`, `reshape-fields`, `reseal-scope`, and `encrypt` into `scope-aes-gcm`. The runner holds the keys
  *   (an `E2eeKeyring` + the org chain verified against a PIN or by Key Transparency: a chain the server serves on
- *   first contact is refused, `E2eeMigrationFailed { pin }`), transforms each batch with bounded concurrency and a
+ *   first contact is refused, `E2eeMigrationFailed { pin }`; and a CURRENT one: a Key Transparency view only once the
+ *   witness covers every link served, `pendingLinks === 0`, waited for; a pin-only view at or above the operator's
+ *   `minHead`, required for `rekey` / `upgrade-pq` / `decrypt`; never older than a view seen before: `{ head }`),
+ *   transforms each batch with bounded concurrency and a
  *   pause between batches (throttling), and `apply` writes it with a CAS per document on the `kc` it read (the `kc`
  *   changes with every new DEK), checkpointing in the component (`migration_jobs`) so a dropped connection resumes
  *   from there. A new DEK on every re-seal (`sealEnvelope`); `wrapDek` (rewrap without decrypting) is never used.
@@ -37,7 +40,10 @@
  *     runner unwraps it and compares), and its target is still authorized; then the new DEK goes to the same target
  *     (a scope at its current epoch). A grant that proves nothing is dropped (never laundered into a real one); a
  *     still-authorized target the runner cannot reach (another org's user, without `grants.recipient`) stops the run
- *     rather than lose its access. The `#k=` links are revoked. `decrypt` drops every grant (no envelope is left).
+ *     rather than lose its access (the job fails naming the grant; `grants.dropUnreachable` drops it instead). A
+ *     device-signed grant needs its grantor's verified user chain (`grants.grantorChain`: the CLI's verifies it with
+ *     Key Transparency). The grant list is the server's: `grants.revoke` (the operator's revocations, matched against
+ *     the signed body) is always dropped. The `#k=` links are revoked. `decrypt` drops every grant (no envelope is left).
  *   - content from the server (plaintext, `hpke-*` envelopes or file chunks, a pair a `legacy_import` already covers,
  *     or the output of a custom `reshape`, which may copy any server-held field in) is published in a signed
  *     `legacy_import` BEFORE the batch is written, and the runner waits for the Key Transparency witness to cover it
@@ -54,8 +60,9 @@
  * Completion (both paths): the cursor always moves on; a batch that wrote, lost a CAS or was refused makes its pass
  * "dirty", and a dirty pass is followed by another from the start of the table (a document written behind the
  * cursor, e.g. an offline client's backdated id, or one that kept changing, is read again). `done` is a full pass that
- * found nothing to do; after `MIGRATION_MAX_PASSES` the job fails (resumable). `done` is what the shard reports: the
- * runner trusts the server for having served every document (it cannot see a document the server withholds).
+ * found nothing to do; after `MIGRATION_MAX_PASSES` the job fails (resumable). A `start` on a `done` job starts a fresh
+ * pass (what was done may not be any more). `done` is what the shard reports: the runner trusts the server for having
+ * served every document (it cannot see a document the server withholds).
  *
  * Mutations stay synchronous (D6): every crypto runs in actions or on the client; mutations only compare and write.
  */
@@ -76,8 +83,8 @@ import { E2EE_WKMS, isE2eeEnvelope, type E2eeEnvelope, type E2eeWkm } from "./en
 import { envelopeContext, openEnvelope, sealEnvelope, unwrapDek, type E2eeDocContext, type E2eeKeyResolver, type E2eeSealKey } from "./envelope-crypto.ts";
 import { migrationFailed } from "./errors.ts";
 import { sealToPublicKey, type E2eePublicWkm } from "./seal.ts";
-import { checkLegacyImport, legacyImportDigest, legacyImportTree, type LegacyImportPair } from "./legacy-import.ts";
-import { base64url, createGrant, grantProof, grantSignedBy, parseGrant, unwrapScopeGrant, verifyGrant, type GrantBody, type GrantRecipient, type SignedGrant } from "./grants.ts";
+import { checkLegacyImport, collectLegacyProofs, legacyImportDigest, legacyImportTree, type LegacyImportPair } from "./legacy-import.ts";
+import { base64url, createGrant, grantProof, grantSignedBy, grantTargetKey, parseGrant, unwrapScopeGrant, verifyGrant, type GrantBody, type GrantRecipient, type SignedGrant } from "./grants.ts";
 import type { E2eeKeyring } from "./keys.ts";
 import { linkRef, plaintextAllowed, signLink, type LinkSigner, type SignedLink, type UserChainState, type VerifiedOrgChain } from "./sigchain.ts";
 import { waitForKtCoverage } from "./kt/monitor.ts";
@@ -563,7 +570,7 @@ export class E2eeMigrations {
       }),
       /** Path B: the runner's batch (CAS per document), the checkpoint. */
       apply: internalMutationGeneric({
-        args: { name: v.string(), run: v.number(), direction: vDirection, items: v.array(vItem), cursor: v.string(), isDone: v.boolean(), processed: v.number(), forced: v.optional(v.boolean()) },
+        args: { name: v.string(), run: v.number(), direction: vDirection, items: v.array(vItem), cursor: v.string(), isDone: v.boolean(), processed: v.number(), forced: v.optional(v.boolean()), error: v.optional(v.string()) },
         handler: (c0: unknown, a) => {
           const ctx = c0 as Ctx;
           return self.commitBatch(ctx, a, a.direction, "client");
@@ -609,12 +616,22 @@ export class E2eeMigrations {
         },
       }),
       /**
-       * One page of a user's chain from the directory (`E2ee.userLinks`; a `replicated` directory is local to every
-       * shard): what the client runner verifies a device-signed grant's grantor with (the org chain binds its root).
+       * One page of a user's chain from the directory (`E2ee.userLinks`): what the client runner verifies a
+       * device-signed grant's grantor with (the org chain binds its root). A `replicated` directory is local to every
+       * shard; a `sharded` one is read in `e2ee_dir:<userId>` (the CLI calls it there).
        */
       userLinks: internalQueryGeneric({
         args: { userId: v.string(), fromSeq: v.optional(v.number()) },
         handler: (c0: unknown, a) => self.options.e2ee.userLinks(c0 as never, a.userId, a.fromSeq !== undefined ? { fromSeq: a.fromSeq } : {}),
+      }),
+      /**
+       * The directory log's Key Transparency bundle for a user (`E2ee.ktUserProof`, `verifyUserWithKt`): what the CLI
+       * verifies a device-signed grant's grantor chain with against the witness; null without a log. Called where the
+       * directory's log lives: `global:main` (`replicated`) or `e2ee_dir:<userId>` (`sharded`).
+       */
+      userKtProof: internalQueryGeneric({
+        args: { userId: v.string(), fromSize: v.optional(v.number()) },
+        handler: (c0: unknown, a) => self.options.e2ee.ktUserProof(c0 as never, a.userId, a.fromSize !== undefined ? { fromSize: a.fromSize } : {}),
       }),
       /** The org log's Key Transparency bundle (`verifyOrgWithKt`: what the runner's `verifyKt` checks against a witness); null without a log. */
       ktProof: internalQueryGeneric({
@@ -706,10 +723,16 @@ export class E2eeMigrations {
   }
 
   /** A batch's writes, checkpoint and (path A) next step: the cursor moves on, a batch with work makes the pass dirty. */
-  private commitBatch(ctx: Ctx, a: { name: string; run: number; seq?: number; items: readonly unknown[]; cursor: string; isDone: boolean; processed: number; forced?: boolean }, direction: E2eeMigrationDirection, side: E2eeMigrationSide) {
+  private commitBatch(ctx: Ctx, a: { name: string; run: number; seq?: number; items: readonly unknown[]; cursor: string; isDone: boolean; processed: number; forced?: boolean; error?: string }, direction: E2eeMigrationDirection, side: E2eeMigrationSide) {
     const st = ctx.runQuery(this.component.migrations.status, { name: a.name }) as E2eeMigrationStatus | null;
     // A step of another run, the other side's job, or not the batch the job is at (a duplicate step): nothing is written.
     if (!st || st.state !== "running" || st.run !== a.run || st.direction !== direction || st.side !== side || (a.seq !== undefined && st.batches !== a.seq)) return { ok: false, state: st?.state ?? "missing", results: [] as MigrationItemResult[] };
+    if (a.error !== undefined) {
+      // The runner stopped on this batch (nothing of it written): the job fails with its reason, cursor kept.
+      if (a.items.length) throw migrationFailed("state");
+      const cp = ctx.runMutation(this.component.migrations.checkpoint, { name: a.name, run: a.run, processed: 0, changed: 0, conflicts: 0, error: a.error.slice(0, 500) }) as { ok: boolean; state: string };
+      return { ok: cp.ok, state: cp.state, results: [] as MigrationItemResult[] };
+    }
     const results = (a.items as readonly MigrationItem[]).map((item) => {
       try {
         return ctx.runMutation(this.ref("applyOne"), { table: st.table, direction, item }) as MigrationItemResult;
@@ -816,11 +839,21 @@ export type E2eeMigrationTransport = {
 };
 
 /**
- * An org chain the runner may act on: verified against a pin (`firstContact: false`) or by Key Transparency. With
- * Key Transparency, the state stops at the witnessed head: give it (`state.legacyImports`) also the `legacy_import`s
- * of links served beyond that head (verified against the pin): more imports only ever make content "legacy".
+ * An org chain the runner may act on: verified against a pin (`firstContact: false`) or by Key Transparency
+ * (`ktStatus: "verified"`, with its `pendingLinks`). A Key Transparency view is acted on only once the witness covers
+ * every link served (`pendingLinks === 0`; the runner waits for it): links beyond the witnessed head may hold the
+ * `remove_member` / `rotate_org_epoch` the run must honor.
  */
-export type TrustedOrgChain = VerifiedOrgChain & Partial<Pick<KtResult, "ktStatus">>;
+export type TrustedOrgChain = VerifiedOrgChain & Partial<Pick<KtResult, "ktStatus" | "pendingLinks">>;
+
+/** An org head (`{ chainGen, seq }`) the verified chain must reach (`ClientMigrationOptions.minHead`). */
+export type MigrationMinHead = { chainGen: number; seq: number };
+
+/**
+ * The directions that act on the org's revocations (a removed member, a rotated epoch, the plaintext policy): on a
+ * chain verified by pin only they need the operator's `minHead` (a server can serve exactly the pinned prefix).
+ */
+export const FRESH_HEAD_DIRECTIONS: readonly E2eeMigrationDirection[] = ["rekey", "upgrade-pq", "decrypt"];
 
 export type ClientMigrationOptions = {
   transport: E2eeMigrationTransport;
@@ -845,9 +878,18 @@ export type ClientMigrationOptions = {
   org: TrustedOrgChain;
   /**
    * Verifies the chain again, under the same rules (`org`): after each batch is read (the org view provenance is judged
-   * with must cover the documents read), and before re-signing at a moved head.
+   * with must cover the documents read), and before re-signing at a moved head. Also what the runner polls while a
+   * Key Transparency view has `pendingLinks` (up to `legacy.timeoutMs`, default 60 s; then `E2eeMigrationFailed { kt }`).
+   * A view older than one verified before (a smaller generation or seq) is `E2eeMigrationFailed { head }`.
    */
   refreshOrg: () => Promise<TrustedOrgChain>;
+  /**
+   * The org head the operator knows the chain reached (e.g. the head the admin's own device saw after the
+   * `remove_member` + `rotate_org_epoch` this run must honor). A verified view short of it is stale (a server serving
+   * the pinned prefix, or one that stopped relaying links to the witness): `E2eeMigrationFailed { head }`. Required for
+   * `FRESH_HEAD_DIRECTIONS` on a chain verified by pin only (no Key Transparency); checked whenever given.
+   */
+  minHead?: MigrationMinHead;
   batchSize?: number;
   /** Start over (cursor and counters cleared), also after `done`. */
   restart?: boolean;
@@ -873,6 +915,20 @@ export type ClientMigrationOptions = {
     grantor: { userId: string; signer: LinkSigner };
     recipient?: (target: GrantBody["target"]) => GrantRecipient | null;
     /**
+     * Grants the operator revoked, by `gid` or target key (`grantTargetKey`: `user:<id>`, `scope:<scope>:<epoch>`,
+     * `org:<id>:<epoch>`), matched against the SIGNED body (never the server's row): always dropped, whatever the
+     * server's list says. Without it, grant-level retroactive revocation trusts the server's list (a row it was told
+     * to revoke and serves again gets the new DEK if it still proves itself).
+     */
+    revoke?: readonly string[];
+    /**
+     * Drop (counted in `droppedGrants`) instead of stopping the run: a still-authorized grant whose recipient the
+     * runner cannot reach, or a device-signed grant whose grantor's chain it cannot verify. The recipients lose their
+     * access to the item (re-share). Off by default: the run stops, the job fails with the grant's `gid` and document
+     * in `lastError`.
+     */
+    dropUnreachable?: boolean;
+    /**
      * The VERIFIED user chain of a grantor (`verifyUserSigchain`; `verifyGrant` then checks it is bound to the Master
      * Identity Key the org signed), for a grant one of their devices signed: the org chain holds only Master Identity
      * Keys. A device grant that the chain shows revoked is dropped; without the hook (or a null chain) the run stops
@@ -885,7 +941,8 @@ export type ClientMigrationOptions = {
    * `legacy_import` before it is written: `signer` (an admin's Master Identity Key, the signed-in operator) and
    * `verifyKt` (the caller's `verifyOrgWithKt` of a fresh bundle), whose result must cover the link within
    * `timeoutMs` (default 60 s) before the batch is written. `kt: false` skips the wait, and is refused when the org
-   * HAS a Key Transparency log (`ktProof` serves a bundle): only for an install without one.
+   * HAS a Key Transparency log (`ktProof` serves a bundle) or its verified policy is `verificationMode: "strict"`
+   * (`E2eeMigrationFailed { kt }`): only for an install without one.
    */
   legacy?: { signer: LinkSigner; verifyKt: () => Promise<KtResult>; timeoutMs?: number; intervalMs?: number } | { signer: LinkSigner; kt: false };
   /** The scope of a document of a `scope: "user"` table (`user:<id>`, from the document: an app-defined field). */
@@ -934,6 +991,13 @@ function trusted(org: TrustedOrgChain, orgId?: string): TrustedOrgChain {
   return org;
 }
 
+/** A Key Transparency view with links the witness does not cover yet (an absent count counts as some). */
+const ktPending = (org: TrustedOrgChain): boolean => org.ktStatus === "verified" && org.pendingLinks !== 0;
+/** Whether head `a` is before head `b` (an older generation, or the same one at a smaller seq). */
+const headBefore = (a: { chainGen: number; seq: number }, b: MigrationMinHead): boolean => a.chainGen < b.chainGen || (a.chainGen === b.chainGen && a.seq < b.seq);
+const isHead = (h: unknown): h is MigrationMinHead =>
+  typeof h === "object" && h !== null && Number.isSafeInteger((h as MigrationMinHead).chainGen) && (h as MigrationMinHead).chainGen >= 1 && Number.isSafeInteger((h as MigrationMinHead).seq) && (h as MigrationMinHead).seq >= 1;
+
 /**
  * Path B (see the module comment): runs the job `(table, direction)` of the shard the transport reaches until it is
  * done, paused, canceled or failed, or `signal` stops it (then it is paused), or another runner takes the job over (a
@@ -949,15 +1013,41 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   if (o.delayMs !== undefined && (!Number.isFinite(o.delayMs) || o.delayMs < 0)) throw migrationFailed("batch");
   if (typeof o.shard !== "string" || !/^[^:]+:.+$/.test(o.shard)) throw migrationFailed("binding");
   if (typeof o.refreshOrg !== "function") throw migrationFailed("pin");
-  let org = trusted(o.org);
-  const orgId = org.state.orgId;
+  if (o.minHead !== undefined && !isHead(o.minHead)) throw migrationFailed("head");
+  const orgId = trusted(o.org).state.orgId;
   const policyModule = o.policyModule ?? o.table;
-  // `decrypt` writes the table in clear: only where the org's signed policy says this module may be (as the plugin).
-  if (o.direction === "decrypt" && !plaintextAllowed(org, policyModule)) throw migrationFailed("policy");
+  const ktWaitMs = o.legacy && "verifyKt" in o.legacy ? (o.legacy.timeoutMs ?? 60_000) : 60_000;
+  const ktIntervalMs = o.legacy && "verifyKt" in o.legacy && o.legacy.intervalMs !== undefined ? o.legacy.intervalMs : 1000;
+  /** The newest head verified so far: a later view must not be older (a server rolling back to the pinned prefix). */
+  let seen: MigrationMinHead | undefined;
+  /**
+   * The view the run acts on (at the start and after every refresh): pinned or witness-verified, a Key Transparency
+   * view only once the witness covers every link served (polled up to `ktWaitMs`), never short of the operator's
+   * `minHead` nor older than a view seen before, and (pin only) `minHead` given for a direction acting on revocations.
+   */
+  const settle = async (first?: TrustedOrgChain): Promise<TrustedOrgChain> => {
+    const deadline = Date.now() + ktWaitMs;
+    let v = trusted(first ?? (await o.refreshOrg()), orgId);
+    while (ktPending(v)) {
+      if (Date.now() >= deadline) throw migrationFailed("kt");
+      await sleep(ktIntervalMs);
+      v = trusted(await o.refreshOrg(), orgId);
+    }
+    const at = { chainGen: v.state.chainGen, seq: v.state.seq };
+    if (v.ktStatus !== "verified" && FRESH_HEAD_DIRECTIONS.includes(o.direction) && o.minHead === undefined) throw migrationFailed("head");
+    if ((o.minHead && headBefore(at, o.minHead)) || (seen && headBefore(at, seen))) throw migrationFailed("head");
+    seen = at;
+    // `decrypt` writes the table in clear: only where the org's signed policy says this module may be (as the plugin).
+    if (o.direction === "decrypt" && !plaintextAllowed(v, policyModule)) throw migrationFailed("policy");
+    return v;
+  };
+  let org = await settle(o.org);
   const fn = (name: string) => `${o.module}:${name}`;
   // Without a witness to wait on: only when the org has no Key Transparency log (a reader with one would judge
-  // provenance against a head that does not cover our imports yet).
+  // provenance against a head that does not cover our imports yet), and never for an org whose verified policy is
+  // `strict` (its readers require the witness).
   if (o.legacy && !("verifyKt" in o.legacy)) {
+    if (org.state.policy.verificationMode === "strict" || org.effectivePolicy?.verificationMode === "strict") throw migrationFailed("kt");
     const bundle = await o.transport.query(fn("ktProof"), {});
     if (bundle !== null && bundle !== undefined) throw migrationFailed("kt");
   }
@@ -965,9 +1055,8 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   /** The org chain's head the next `legacy_import` extends (moved by each one this runner appends). */
   let head = { chainGen: org.state.chainGen, seq: org.state.seq, hash: org.state.head as Uint8Array };
   const refresh = async () => {
-    org = trusted(await o.refreshOrg(), orgId);
+    org = await settle();
     head = { chainGen: org.state.chainGen, seq: org.state.seq, hash: org.state.head };
-    if (o.direction === "decrypt" && !plaintextAllowed(org, policyModule)) throw migrationFailed("policy");
   };
   const fv = fieldsVersion(t.fields);
   if (o.all && o.direction !== "rekey") throw migrationFailed("direction");
@@ -1025,8 +1114,9 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // has a valid absence proof.
     for (let at = 0; at < imports.length; at += LEGACY_PROOFS_PAGE) {
       const page = imports.slice(at, at + LEGACY_PROOFS_PAGE);
-      const proofs = (await o.transport.query(fn("legacyProofs"), { docId, digest, seqs: page.map((i) => i.seq) })) as unknown[] | null;
-      if (!Array.isArray(proofs) || proofs.length !== page.length) return true;
+      // The imports the server deferred (its per-call budget) are asked for again.
+      const proofs = await collectLegacyProofs(page, async (sub) => (await o.transport.query(fn("legacyProofs"), { docId, digest, seqs: sub.map((i) => i.seq) })) as unknown[] | null);
+      if (!proofs) return true;
       if (!page.every((imp, i) => checkLegacyImport(imp.root, { docId, digest }, proofs[i]) === "absent")) return true;
     }
     return false;
@@ -1208,7 +1298,10 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       // Signed by a device: only the grantor's verified user chain says whether that device may sign (and was not
       // revoked); without it the grant is dropped, never renewed on its proof alone.
       const chain = o.grants?.grantorChain ? await o.grants.grantorChain(who) : null;
-      if (!chain) throw migrationFailed("grants");
+      if (!chain) {
+        if (o.grants?.dropUnreachable) return false;
+        throw migrationFailed("grants");
+      }
       try {
         verifyGrant(row, { item: docCtx, grantor: chain, now: now(), verifiedOrg: org });
       } catch {
@@ -1241,6 +1334,9 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
    * new DEK under the same `gid`; the rest are dropped (counted). An authorized target the runner cannot reach stops
    * the run before anything of the item is written.
    */
+  const revoked = new Set(o.grants?.revoke ?? []);
+  /** What stopped the run on a grant (its `gid` and document): the job's `lastError`. */
+  let stopped: string | undefined;
   const reencapsulate = async (docCtx: E2eeDocContext, oldEnv: E2eeEnvelope, envelope: E2eeEnvelope, rows: readonly E2eeGrantRow[]): Promise<{ keep: SignedGrant[]; dropped: number }> => {
     if (!rows.length) return { keep: [], dropped: 0 };
     if (!o.grants) throw migrationFailed("grants");
@@ -1258,11 +1354,30 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
           dropped++;
           continue;
         }
-        if ((g.expiresAt !== undefined && now() >= g.expiresAt) || g.target.kind === "link" || !(await grantKnewDek(docCtx, oldEnv, oldDek, row, g))) {
+        // The operator's own revocations, against the signed body (the server's `gid` / `target` columns are its own).
+        if (revoked.has(g.gid) || revoked.has(grantTargetKey(g.target))) {
           dropped++;
           continue;
         }
-        const to = recipientOf(g.target);
+        let to: GrantRecipient | "revoked";
+        try {
+          if ((g.expiresAt !== undefined && now() >= g.expiresAt) || g.target.kind === "link" || !(await grantKnewDek(docCtx, oldEnv, oldDek, row, g))) {
+            dropped++;
+            continue;
+          }
+          to = recipientOf(g.target);
+        } catch (e) {
+          // A grant the run cannot carry over: dropped when the operator opted in, else the job fails naming it.
+          const reason = (e as { data?: { reason?: unknown } }).data?.reason;
+          if ((e as { code?: unknown }).code === "E2eeMigrationFailed" && (reason === "recipient" || reason === "grants")) {
+            if (o.grants.dropUnreachable) {
+              dropped++;
+              continue;
+            }
+            stopped ??= `E2eeMigrationFailed: ${reason}: grant ${g.gid} of document ${docCtx.docId} (${reason === "recipient" ? "its recipient cannot be reached: grants.recipient, or drop it with --drop-unreachable-grants" : "its device signer's chain cannot be verified: a witness with the directory's log, or drop it with --drop-unreachable-grants"})`;
+          }
+          throw e;
+        }
         if (to === "revoked") {
           dropped++;
           continue;
@@ -1365,7 +1480,15 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // The org view provenance and recipients are judged with, verified AFTER the batch was read (§3.2 rule 2): every
     // `legacy_import` that preceded a document read is in it.
     await refresh();
-    const done = await mapLimit(page.page, o.concurrency ?? 4, (d) => work(pass, d));
+    let done: Work[];
+    try {
+      done = await mapLimit(page.page, o.concurrency ?? 4, (d) => work(pass, d));
+    } catch (e) {
+      // Nothing of the batch is written; a grant that stopped it is named in the job's `lastError` (the job fails,
+      // resumable once fixed).
+      if (stopped !== undefined) await o.transport.mutation(fn("apply"), { name: st.name, run, direction: o.direction, items: [], cursor: st.cursor ?? "", isDone: false, processed: 0, error: stopped }).catch(() => undefined);
+      throw e;
+    }
     const todo = done.filter((w): w is NonNullable<Work> => w !== null);
     const legacy = todo.flatMap((w) => (w.legacy ? [w.legacy] : []));
     if (legacy.length) await publishLegacy(legacy);

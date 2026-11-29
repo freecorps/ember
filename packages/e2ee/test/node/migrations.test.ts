@@ -39,6 +39,11 @@ async function openFile(w: MigrationWorld, docId: string, fileId: string, ordina
 /** A witness that has admitted everything (`ktCovers` true for any link of generation 1), or nothing. */
 const kt = (latestSeq: number): (() => Promise<KtResult>) => async () => ({ ktStatus: "verified", entry: { chainGen: 1, latestSeq }, timestamp: Date.now() }) as unknown as KtResult;
 
+const headOf = async (w: MigrationWorld) => {
+  const s = (await w.serverOrg()).state;
+  return { chainGen: s.chainGen, seq: s.seq };
+};
+
 async function runner(w: MigrationWorld, direction: ClientMigrationOptions["direction"], extra: Partial<ClientMigrationOptions> = {}) {
   return runClientMigration({
     transport: w.transport(),
@@ -49,6 +54,8 @@ async function runner(w: MigrationWorld, direction: ClientMigrationOptions["dire
     keyring: w.keyring(),
     org: await w.serverOrg(),
     refreshOrg: () => w.serverOrg(),
+    // The head the operator knows (the honest server's): what a pin-only run acting on revocations needs.
+    minHead: await headOf(w),
     shard: "org:acme",
     legacy: { signer: signer(w.ana.master), verifyKt: kt(1 << 20), timeoutMs: 2000, intervalMs: 5 },
     ...extra,

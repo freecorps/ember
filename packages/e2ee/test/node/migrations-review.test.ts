@@ -30,6 +30,11 @@ const share = (w: MigrationWorld, docId: string, grant: SignedGrant, who = "ana"
 const grantor = (w: MigrationWorld) => ({ userId: "ana", signer: signer(w.ana.master) });
 const member = (u: MigrationWorld["bob"]) => ({ kind: "user" as const, userId: u.id, keyVersion: 1, userKey: { kem: u.userKey.kem, publicKey: u.userKey.publicKey } });
 
+const headOf = async (w: MigrationWorld) => {
+  const s = (await w.serverOrg()).state;
+  return { chainGen: s.chainGen, seq: s.seq };
+};
+
 async function runner(w: MigrationWorld, direction: ClientMigrationOptions["direction"], extra: Partial<ClientMigrationOptions> = {}) {
   return runClientMigration({
     transport: w.transport(),
@@ -41,6 +46,8 @@ async function runner(w: MigrationWorld, direction: ClientMigrationOptions["dire
     keyring: w.keyring(),
     org: await w.serverOrg(),
     refreshOrg: () => w.serverOrg(),
+    // The head the operator knows (the honest server's): what a pin-only run acting on revocations needs.
+    minHead: await headOf(w),
     legacy: { signer: signer(w.ana.master), verifyKt: kt(), timeoutMs: 2000, intervalMs: 5 },
     grants: { grantor: grantor(w) },
     ...extra,
@@ -139,9 +146,9 @@ describe("B2: the client runner acts only on a pinned (or Key Transparency verif
     await expect(runner(w, "rekey", { org: tofu, refreshOrg: async () => tofu })).rejects.toMatchObject({ data: { reason: "pin" } });
     // ... and against the operator's pin it does not.
     expect(() => verifyOrgSigchain(forged.chain, { orgId: "acme", pin: w.pin })).toThrow();
-    // A Key Transparency verified result is accepted without a pin.
-    const ktOrg = { ...(await w.serverOrg({ pin: null })), ktStatus: "verified" as const };
-    expect(await runner(w, "rekey", { org: ktOrg, refreshOrg: async () => ({ ...(await w.serverOrg({ pin: null })), ktStatus: "verified" as const }) })).toMatchObject({ state: "done" });
+    // A Key Transparency verified result (every link served witnessed) is accepted without a pin.
+    const ktOrg = { ...(await w.serverOrg({ pin: null })), ktStatus: "verified" as const, pendingLinks: 0 };
+    expect(await runner(w, "rekey", { org: ktOrg, refreshOrg: async () => ({ ...(await w.serverOrg({ pin: null })), ktStatus: "verified" as const, pendingLinks: 0 }) })).toMatchObject({ state: "done" });
   });
 });
 

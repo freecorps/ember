@@ -68,8 +68,8 @@
  */
 import { componentBuilders, defineComponent, defineErrors, defineSchema, defineTable, v, type FunctionReference } from "@freecorps/ember-server";
 import { betterAuthOrgId, betterAuthRole, DEFAULT_ADMIN_ROLES, hasRole, rolesOf } from "./auth.ts";
-import { compareBytes, constantTimeEqual, type Bytes } from "./crypto/bytes.ts";
-import { legacyImportProof, legacyImportTreeFromKeys } from "./legacy-import.ts";
+import { constantTimeEqual, type Bytes } from "./crypto/bytes.ts";
+import { LEGACY_PROOF_LATER, legacyProofFrom, legacyProofTree, type LegacyProofTree } from "./legacy-import.ts";
 import type { SignatureSuite } from "./crypto/ed25519.ts";
 import { parseGrant, grantTargetKey, type SignedGrant } from "./grants.ts";
 import { isOwnErrorCode } from "./errors.ts";
@@ -297,6 +297,11 @@ export const E2EE_COMPONENT_LIMITS = Object.freeze({
   linkBody: 16384,
   /** Leaf keys of one `legacy_import` (PR 7): one migration batch. */
   legacyKeys: 4096,
+  /**
+   * Leaves of the import trees one `legacy.proofs` call may build (those not kept built from an earlier call; the
+   * first one always): the call's CPU bound. The imports past it are answered `LEGACY_PROOF_LATER` (ask again).
+   */
+  legacyProofLeaves: 16384,
   /** Grants re-encapsulated in one `grants.rekey` (an item holds at most `grantsPerItem`). */
   rekeyGrants: 1000,
 });
@@ -984,13 +989,37 @@ function jobStatus(r: Row): Record<string, unknown> {
   return out;
 }
 
-/** A sorted, distinct list of 32-byte leaf keys packed in one `bytes` value. */
-function unpackKeys(packed: Uint8Array): Bytes[] {
+/** A sorted, distinct list of 32-byte leaf keys packed in one `bytes` value: its tree. */
+function keysTree(packed: Uint8Array): LegacyProofTree {
   if (packed.length === 0 || packed.length % 32 !== 0 || packed.length / 32 > E2EE_COMPONENT_LIMITS.legacyKeys) throw badRequest("keys");
-  const keys: Bytes[] = [];
-  for (let i = 0; i < packed.length; i += 32) keys.push(packed.slice(i, i + 32) as Bytes);
-  for (let i = 1; i < keys.length; i++) if (compareBytes(keys[i - 1]!, keys[i]!) >= 0) throw badRequest("keys");
-  return keys;
+  try {
+    return legacyProofTree(packed);
+  } catch {
+    throw badRequest("keys");
+  }
+}
+
+/**
+ * The import trees `legacy.proofs` keeps built across calls (per isolate), least recently used first, at most
+ * `PROOF_CACHE_LEAVES` leaves in all (about 96 bytes each). Keyed by the import's position, checked against the
+ * row's root on every use (another shard of the isolate, or a test's other world, may hold the same position).
+ */
+const PROOF_CACHE_LEAVES = 65_536;
+const proofTrees = new Map<string, LegacyProofTree>();
+let proofTreeLeaves = 0;
+function keepProofTree(key: string, t: LegacyProofTree): void {
+  const old = proofTrees.get(key);
+  if (old) {
+    proofTrees.delete(key);
+    proofTreeLeaves -= old.size;
+  }
+  proofTrees.set(key, t);
+  proofTreeLeaves += t.size;
+  for (const [k, x] of proofTrees) {
+    if (proofTreeLeaves <= PROOF_CACHE_LEAVES) break;
+    proofTrees.delete(k);
+    proofTreeLeaves -= x.size;
+  }
 }
 
 /**
@@ -1203,7 +1232,7 @@ function rekeyAndMigrationFunctions() {
           if (!link || link.type !== "legacy_import") throw badRequest("link");
           const event = parseSigchainLink({ body: link.body as Bytes, sigs: link.sigs as Bytes[] }, "org").event as OrgEvent;
           if (event.type !== "legacy_import") throw badRequest("link");
-          const root = legacyImportTreeFromKeys(unpackKeys(a.keys)).root;
+          const root = keysTree(a.keys).root;
           if (!constantTimeEqual(root, event.root)) throw badRequest("root");
           const cur = db
             .query("legacy_imports")
@@ -1233,6 +1262,8 @@ function rekeyAndMigrationFunctions() {
        * The proofs about one pair `(docId, digest)` against the `legacy_import`s at `seqs` of the current generation
        * (`legacyImportProof`: inclusion, or the adjacent leaves around it), in order; null for an import this server
        * holds no keys for (the client then stays at `"legacy-import"`, fail-closed). What the client's `legacyProofs` asks.
+       * Trees are kept built across calls; one call builds at most `legacyProofLeaves` leaves (the first tree always),
+       * and answers the imports past that `LEGACY_PROOF_LATER` (`collectLegacyProofs` asks for them again).
        */
       proofs: query({
         args: { orgId: v.string(), docId: v.string(), digest: v.bytes(), seqs: v.array(v.number()) },
@@ -1242,6 +1273,8 @@ function rekeyAndMigrationFunctions() {
           const gen = currentGen(db, a.orgId);
           if (a.seqs.length > E2EE_COMPONENT_LIMITS.linksPerPage) throw badRequest("seqs");
           if (a.digest.length !== 32) throw badRequest("digest");
+          let budget = E2EE_COMPONENT_LIMITS.legacyProofLeaves;
+          let built = false;
           return a.seqs.map((seq) => {
             if (gen === null) return null;
             const r = db
@@ -1249,7 +1282,18 @@ function rekeyAndMigrationFunctions() {
               .withIndex("by_seq", (q) => q.eq("orgId", a.orgId).eq("chainGen", gen).eq("seq", seq))
               .first();
             if (!r) return null;
-            return legacyImportProof(legacyImportTreeFromKeys(unpackKeys(r.keys as Bytes)), { docId: a.docId, digest: a.digest }) as never;
+            const key = `${a.orgId}\u0000${gen}\u0000${seq}`;
+            const root = r.root as Bytes;
+            let t = proofTrees.get(key);
+            if (!t || t.root.length !== root.length || !constantTimeEqual(t.root, root)) {
+              const n = (r.keys as Bytes).length / 32;
+              if (built && n > budget) return LEGACY_PROOF_LATER as never;
+              t = keysTree(r.keys as Bytes);
+              budget -= n;
+              built = true;
+            }
+            keepProofTree(key, t);
+            return legacyProofFrom(t, { docId: a.docId, digest: a.digest }) as never;
           });
         },
       }),

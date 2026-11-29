@@ -19,7 +19,7 @@
 import { concat, constantTimeEqual, utf8, type Bytes } from "./crypto/bytes.ts";
 import { sha256 } from "./crypto/hkdf.ts";
 import { invalidInput } from "./errors.ts";
-import { MemoryMerkleTree, merkleLeafHash, verifyMerkleInclusion } from "./kt/merkle.ts";
+import { MemoryMerkleTree, merkleInclusionProof, merkleLeafHash, merkleNodeHash, merkleRoot, verifyMerkleInclusion, type MerkleNodeAccessor } from "./kt/merkle.ts";
 
 /** One sealed document of a migration batch: its id and its payload digest (`legacyImportDigest`). */
 export type LegacyImportPair = { docId: string; digest: Uint8Array };
@@ -86,19 +86,85 @@ export function legacyImportTreeFromKeys(keys: readonly Uint8Array[]): LegacyImp
 
 /** The proof the server serves for `pair` against a batch it holds (`legacyImportTree`). */
 export function legacyImportProof(t: LegacyImportTree, pair: LegacyImportPair): LegacyImportProof {
+  return proofOver(t.keys.length, (i) => t.keys[i]!, (i) => t.tree.inclusion(i), pair);
+}
+
+function proofOver(size: number, keyAt: (i: number) => Uint8Array, pathOf: (i: number) => Uint8Array[], pair: LegacyImportPair): LegacyImportProof {
   const key = legacyImportKey(pair);
-  const size = t.keys.length;
-  const leaf = (index: number): LegacyImportLeaf => ({ index, key: t.keys[index]!, path: t.tree.inclusion(index) });
+  const leaf = (index: number): LegacyImportLeaf => ({ index, key: new Uint8Array(keyAt(index)), path: pathOf(index).map((h) => new Uint8Array(h)) });
   // First leaf >= key.
   let lo = 0;
   let hi = size;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if (cmp(t.keys[mid]!, key) < 0) lo = mid + 1;
+    if (cmp(keyAt(mid), key) < 0) lo = mid + 1;
     else hi = mid;
   }
-  if (lo < size && cmp(t.keys[lo]!, key) === 0) return { kind: "inclusion", size, leaf: leaf(lo) };
+  if (lo < size && cmp(keyAt(lo), key) === 0) return { kind: "inclusion", size, leaf: leaf(lo) };
   return { kind: "absence", size, ...(lo > 0 ? { left: leaf(lo - 1) } : {}), ...(lo < size ? { right: leaf(lo) } : {}) };
+}
+
+/**
+ * A recorded import's tree as the server answers proofs from (PR 7, `legacy.proofs`): the packed keys as stored and
+ * every level of complete-subtree hashes in one flat array per level (about 3 × 32 bytes per leaf, no object per
+ * node), so the component can keep it built across calls.
+ */
+export type LegacyProofTree = { root: Bytes; size: number; keys: Uint8Array; node: MerkleNodeAccessor };
+
+/** The `LegacyProofTree` of packed leaf keys (sorted, distinct, at least one: `E2eeInvalidInput` otherwise). */
+export function legacyProofTree(packed: Uint8Array): LegacyProofTree {
+  if (!(packed instanceof Uint8Array) || packed.length === 0 || packed.length % DIGEST_LENGTH !== 0) throw invalidInput("proof", "length");
+  const keys = new Uint8Array(packed);
+  const size = keys.length / DIGEST_LENGTH;
+  const at = (b: Uint8Array, i: number) => b.subarray(i * DIGEST_LENGTH, (i + 1) * DIGEST_LENGTH);
+  let level = new Uint8Array(keys.length);
+  for (let i = 0; i < size; i++) {
+    if (i > 0 && cmp(at(keys, i - 1), at(keys, i)) >= 0) throw invalidInput("proof", "format");
+    level.set(merkleLeafHash(at(keys, i)), i * DIGEST_LENGTH);
+  }
+  const levels: Uint8Array[] = [level];
+  while (level.length >= 2 * DIGEST_LENGTH) {
+    const m = Math.floor(level.length / (2 * DIGEST_LENGTH));
+    const up = new Uint8Array(m * DIGEST_LENGTH);
+    for (let i = 0; i < m; i++) up.set(merkleNodeHash(at(level, 2 * i), at(level, 2 * i + 1)), i * DIGEST_LENGTH);
+    levels.push(up);
+    level = up;
+  }
+  const node: MerkleNodeAccessor = (l, i) => {
+    const b = levels[l];
+    if (!b || !Number.isSafeInteger(i) || i < 0 || (i + 1) * DIGEST_LENGTH > b.length) throw invalidInput("proof", "range");
+    return at(b, i);
+  };
+  return { root: new Uint8Array(merkleRoot(size, node)) as Bytes, size, keys, node };
+}
+
+/** The proof for `pair` against a `LegacyProofTree` (the same as `legacyImportProof` against the same keys). */
+export function legacyProofFrom(t: LegacyProofTree, pair: LegacyImportPair): LegacyImportProof {
+  return proofOver(t.size, (i) => t.keys.subarray(i * DIGEST_LENGTH, (i + 1) * DIGEST_LENGTH), (i) => merkleInclusionProof(i, t.size, t.node), pair);
+}
+
+/**
+ * What `legacy.proofs` answers for an import it did not get to in this call (its per-call budget of trees to build,
+ * `E2EE_COMPONENT_LIMITS.legacyProofLeaves`): ask for that import again.
+ */
+export const LEGACY_PROOF_LATER = "later";
+
+/**
+ * One proof per import (in order), asking again for those the server answered `LEGACY_PROOF_LATER`, until each is
+ * answered; null when an answer is malformed or a round answers none of what it was asked (no progress).
+ */
+export async function collectLegacyProofs<I>(imports: readonly I[], ask: (subset: readonly I[]) => Promise<readonly unknown[] | null>): Promise<unknown[] | null> {
+  const out: unknown[] = new Array<unknown>(imports.length).fill(null);
+  let todo = imports.map((_, i) => i);
+  while (todo.length) {
+    const got = await ask(todo.map((i) => imports[i]!));
+    if (!Array.isArray(got) || got.length !== todo.length) return null;
+    const next: number[] = [];
+    todo.forEach((i, j) => (got[j] === LEGACY_PROOF_LATER ? next.push(i) : (out[i] = got[j])));
+    if (next.length === todo.length) return null;
+    todo = next;
+  }
+  return out;
 }
 
 const isLeaf = (l: unknown, size: number): l is LegacyImportLeaf => {

@@ -196,7 +196,7 @@ describe("encrypt on the server: 500 documents + R2 files", () => {
 
     // The client runner (what `ember e2ee migrate --direction decrypt --key-file` drives): back in clear, files too.
     await clearNotes();
-    const st = await runClientMigration({ transport, module: "mig", manifest, table: "notes", direction: "decrypt", shard: SHARD, keyring: keyring(), org: await serverOrg(), refreshOrg: serverOrg, batchSize: 100, concurrency: 8 });
+    const st = await runClientMigration({ transport, module: "mig", manifest, table: "notes", direction: "decrypt", shard: SHARD, keyring: keyring(), org: await serverOrg(), refreshOrg: serverOrg, minHead: { chainGen: (await serverOrg()).state.chainGen, seq: (await serverOrg()).state.seq }, batchSize: 100, concurrency: 8 });
     expect(st).toMatchObject({ state: "done", changed: 500 });
     const plain = (await run("notes:all", {})) as Note[];
     expect(plain.every((n) => n._e2ee === undefined && n.title === `title ${n.n}`)).toBe(true);

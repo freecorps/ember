@@ -236,9 +236,11 @@ export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
  * malformed or missing; `grants`: a rekey of shared items without a grantor; `legacy`: content from the server to
  * publish without a `legacy_import` signer; `kt`: the witness did not cover the `legacy_import` in time (nothing of
  * the batch was written); `state`: no scheduler or pool to run the server side; `retries`: the same writes refused
- * again after verifying the chain again (not a lost CAS: the engine refuses them).
+ * again after verifying the chain again (not a lost CAS: the engine refuses them); `head`: the verified org view is
+ * stale (short of the operator's `minHead`, older than one verified before, or a pin-only view for a direction that
+ * acts on revocations without a `minHead`).
  */
-export const E2EE_MIGRATION_REASONS = ["direction", "table", "module", "batch", "scope", "key", "files", "grants", "legacy", "kt", "state", "retries", "pin", "policy", "binding", "recipient"] as const;
+export const E2EE_MIGRATION_REASONS = ["direction", "table", "module", "batch", "scope", "key", "files", "grants", "legacy", "kt", "state", "retries", "pin", "policy", "binding", "recipient", "head"] as const;
 export type E2eeMigrationReason = (typeof E2EE_MIGRATION_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */
