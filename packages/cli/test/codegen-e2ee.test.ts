@@ -67,6 +67,12 @@ type Note = Doc<"notes">;
 assert<Equal<Extract<Note, { _e2ee: E2eeEnvelope }>["subject"], undefined>>();
 assert<Equal<Exclude<Note, { _e2ee: E2eeEnvelope }>["subject"], string>>();
 export const _id: Id<"sealed"> | null = null;
+
+// App types named like the generated helpers (api.d.ts declares E2ee and imports E2eeArgs): renamed there, no clash.
+export type E2ee = { flag: boolean };
+export type E2eeArgs = { count: number };
+export const helperNamed = query({ handler: (): E2ee => ({ flag: true }) });
+export const helperNamed2 = query({ handler: (): E2eeArgs => ({ count: 1 }) });
 `;
 
 const CLIENT = `import type { api } from "./_generated/api";
@@ -115,6 +121,10 @@ describe("codegen: .e2ee() tables", () => {
     const api = gen("api.d.ts");
     expect(api).toContain('import type { Doc, FileId, Id, E2eeArgs } from "./dataModel";');
     expect(api).toMatch(/send: Mutation<E2eeArgs<\{[\s\S]*\}, "required", "subject" \| "body", "_bi_subject">, Id<"sealed">, never> & E2ee<"sealed", \{/);
+    // The app's own E2ee / E2eeArgs keep their shape under a module-qualified name.
+    expect(api).toMatch(/helperNamed: Query<\{\}, mail_E2ee, never>/);
+    expect(api).toMatch(/helperNamed2: Query<\{\}, mail_E2eeArgs, never>/);
+    expect(gen("types.d.ts")).toContain("export type mail_E2ee = {");
   });
 
   it("manifest.json: the tables' e2ee (wkms included) and the functions' light e2ee metadata", () => {
@@ -132,5 +142,10 @@ describe("codegen: .e2ee() tables", () => {
   it("an e2ee mutation over a table without .e2ee() fails codegen", async () => {
     writeFileSync(join(project.dir, "bad.ts"), `import { mutation } from "./_generated/server";\n// @ts-expect-error not an .e2ee() table\nexport const bad = mutation({ e2ee: { table: "mailboxes" }, handler: () => null });\n`);
     await expect(codegen(project)).rejects.toThrow(/bad:bad: e2ee.table mailboxes is not a table declared with \.e2ee\(\)/);
+  }, 120_000);
+
+  it("an e2ee mutation with no argument to seal fails codegen (the engine refuses it too)", async () => {
+    writeFileSync(join(project.dir, "bad.ts"), `import { v } from "@freecorps/ember-server";\nimport { mutation } from "./_generated/server";\nexport const bad = mutation({ e2ee: { table: "notes" }, args: { mailboxId: v.string() }, handler: () => null });\n`);
+    await expect(codegen(project)).rejects.toThrow(/bad:bad: e2ee: no argument is named like an encrypted field/);
   }, 120_000);
 });

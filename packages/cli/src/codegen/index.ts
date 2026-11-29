@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
-import { composeApp, e2eeEnvelopeValidator, isAppDefinition, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TypedRouteSpec } from "@freecorps/ember-server";
+import { composeApp, e2eeEnvelopeValidator, e2eeFunctionProblem, isAppDefinition, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authModeOf, loadProjectCode, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
@@ -337,7 +337,7 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
   const functions: FunctionManifest[] = [];
   for (const [name, x] of Object.entries(composed.functions)) {
     if (!x || typeof x !== "object" || (x as unknown as Record<symbol, unknown>)[IS_FUNCTION] !== true) continue;
-    const fn = x as unknown as { type: FunctionManifest["type"]; visibility?: FunctionManifest["visibility"]; args?: ObjectShape; returns?: Shape; sensitive?: true; errors?: Array<{ code: string }>; declaresErrors?: true; shard?: { kind: string; fromArg?: string; fromClaim?: string }; cache?: { maxAge: number; swr?: number }; retainMs?: 0; e2ee?: { table: string; id?: string } };
+    const fn = x as unknown as { type: FunctionManifest["type"]; visibility?: FunctionManifest["visibility"]; args?: ObjectShape; returns?: Shape; sensitive?: true; errors?: Array<{ code: string }>; declaresErrors?: true; shard?: { kind: string; fromArg?: string; fromClaim?: string }; cache?: { maxAge: number; swr?: number }; retainMs?: 0; e2ee?: { table: string; id?: string; middlewareArgs?: readonly string[] } };
     const entry: FunctionManifest = { name, type: fn.type, visibility: fn.visibility ?? "public" };
     if (name.startsWith("@")) entry.component = splitFunctionName(name).path.join("/");
     if (fn.sensitive) entry.sensitive = true;
@@ -354,6 +354,9 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
       const table = install + fn.e2ee.table;
       const e2ee = (composed.schema.manifest.tables[table] as { e2ee?: E2eeManifest } | undefined)?.e2ee;
       if (!e2ee) throw new Error(`${name}: e2ee.table ${fn.e2ee.table} is not a table declared with .e2ee()`);
+      // The engine's own definition check (no argument to seal, a middleware argument named like an encrypted field).
+      const problem = e2eeFunctionProblem(fn.args ?? { kind: "object", fields: {} }, e2ee, fn.e2ee.middlewareArgs);
+      if (problem) throw new Error(`${name}: e2ee: ${problem}`);
       const own = fn.args?.fields ?? {};
       entry.e2ee = { table, fields: e2ee.fields.filter((f) => Object.hasOwn(own, f)), ...(fn.e2ee.id !== undefined ? { id: fn.e2ee.id } : {}) };
     }

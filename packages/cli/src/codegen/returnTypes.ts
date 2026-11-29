@@ -628,11 +628,22 @@ function functionBody(d: ts.Declaration): ts.Node | undefined {
 
 const MAX_DEPTH = 16;
 
+/**
+ * Names the generated files bind besides the app's named types (index.ts: `apiDts`, `typesDts`, the `.e2ee()` helpers
+ * `E2ee`/`E2eeArgs`): an exported app type with one of them gets a module-qualified name instead, so the generated
+ * file has no conflicting declaration.
+ */
+const GENERATED_NAMES: readonly string[] = [
+  "Doc", "FileId", "Id", "E", "E2ee", "E2eeArgs", "ErrorSpec", "ShardSpec", "FunctionReference", "PaginationResult", "OnShard", "OnClaimShard",
+  "Query", "Mutation", "Action", "InternalQuery", "InternalMutation", "InternalAction", "_Types", "_Doc", "_FileId", "_Id", "_PaginationResult",
+];
+
 class TypePrinter {
   private readonly stack = new Set<ts.Type>();
   /** Named types by declaration (fully qualified name; `gen:<name>` for the ones of _generated/types.d.ts). */
   private readonly named = new Map<string, NamedType>();
-  private readonly usedNames = new Set<string>();
+  /** Starts with the names api.d.ts and types.d.ts declare or import themselves: an app type so named is renamed. */
+  private readonly usedNames = new Set<string>(GENERATED_NAMES);
   /** The named types defined so far, in order: what the printing of the next module depends on. */
   trail = "";
   private readonly checker: ts.TypeChecker;
