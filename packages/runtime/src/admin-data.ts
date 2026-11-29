@@ -9,7 +9,7 @@
 // on the shard with `internal = true` after checking the admin token.
 
 import { internalMutation, internalQuery, tableLayout, v, EmberError, type SchemaManifest } from "@freecorps/ember-server";
-import { encodeKey } from "@freecorps/ember-values";
+import { encodeJsonStable, encodeKey } from "@freecorps/ember-values";
 
 /** Module name of the admin functions (`_ember:dataList`, ...). Reserved: an app module cannot be called `_ember`. */
 export const ADMIN_MODULE = "_ember";
@@ -30,6 +30,29 @@ const objectOf = (x: unknown, what: string): Record<string, unknown> => {
 function withoutSystem(doc: Record<string, unknown>): Record<string, unknown> {
   const { _id: _i, _creationTime: _c, ...rest } = doc;
   return rest;
+}
+
+/**
+ * `.e2ee()` tables (docs/design/e2ee.md §9.2 `apps/dashboard`): the dashboard never edits what is encrypted. A sealed
+ * document keeps its `_e2ee` and blind indexes exactly as stored and gets no encrypted field in clear (only its clear
+ * metadata can change); nothing written here may carry an `_e2ee` or a `_bi_*` of its own (sealing is a client's job,
+ * with keys the server never has). Plaintext documents of an `optional` table are edited as usual.
+ */
+function e2eeGuard(manifest: () => SchemaManifest, table: string, stored: Record<string, unknown> | null, next: Record<string, unknown>, op: "insert" | "patch" | "replace"): void {
+  const e2ee = manifest().tables[table]?.e2ee;
+  if (!e2ee) return;
+  const refuse = (why: string): never => {
+    throw new EmberError("Forbidden", `e2ee: ${why} (encrypted fields are not editable from the dashboard)`, { table });
+  };
+  const same = (a: unknown, b: unknown) => (a === undefined ? b === undefined : b !== undefined && encodeJsonStable(a) === encodeJsonStable(b));
+  const sealed = stored?._e2ee !== undefined && stored?._e2ee !== null;
+  const special = (k: string) => k === "_e2ee" || k.startsWith("_bi_");
+  if (op === "replace") {
+    for (const k of new Set([...Object.keys(next), ...Object.keys(stored ?? {})])) if (special(k) && !same(stored?.[k], next[k])) refuse(`${k} cannot change`);
+  } else {
+    for (const k of Object.keys(next)) if (special(k)) refuse(`${k} cannot be written`);
+  }
+  if (sealed) for (const f of e2ee.fields) if (next[f] !== undefined) refuse(`${f} is encrypted in this document`);
 }
 
 /** The `_ember` module, bound to the composed schema. */
@@ -124,7 +147,9 @@ export function adminDataFunctions(manifest: () => SchemaManifest) {
       args: { table: v.string(), doc: v.any() },
       handler: (ctx, a) => {
         userTable(manifest, a.table);
-        return (ctx.db as unknown as { insert(t: string, d: unknown): string }).insert(a.table, withoutSystem(objectOf(a.doc, "doc")));
+        const doc = withoutSystem(objectOf(a.doc, "doc"));
+        e2eeGuard(manifest, a.table, null, doc, "insert");
+        return (ctx.db as unknown as { insert(t: string, d: unknown): string }).insert(a.table, doc);
       },
     }),
     dataPatch: internalMutation({
@@ -133,8 +158,11 @@ export function adminDataFunctions(manifest: () => SchemaManifest) {
         userTable(manifest, a.table);
         const db = ctx.db as unknown as { normalizeId(t: string, id: string): string | null; get(id: string): unknown; patch(id: string, f: unknown): void };
         const id = db.normalizeId(a.table, a.id);
-        if (!id || !db.get(id)) throw new EmberError("NotFound", `${a.id} is not a document of ${a.table}`);
-        db.patch(id, withoutSystem(objectOf(a.fields, "fields")));
+        const stored = id ? (db.get(id) as Record<string, unknown> | null) : null;
+        if (!id || !stored) throw new EmberError("NotFound", `${a.id} is not a document of ${a.table}`);
+        const fields = withoutSystem(objectOf(a.fields, "fields"));
+        e2eeGuard(manifest, a.table, stored, fields, "patch");
+        db.patch(id, fields);
         return db.get(id);
       },
     }),
@@ -144,8 +172,11 @@ export function adminDataFunctions(manifest: () => SchemaManifest) {
         userTable(manifest, a.table);
         const db = ctx.db as unknown as { normalizeId(t: string, id: string): string | null; get(id: string): unknown; replace(id: string, d: unknown): void };
         const id = db.normalizeId(a.table, a.id);
-        if (!id || !db.get(id)) throw new EmberError("NotFound", `${a.id} is not a document of ${a.table}`);
-        db.replace(id, withoutSystem(objectOf(a.doc, "doc")));
+        const stored = id ? (db.get(id) as Record<string, unknown> | null) : null;
+        if (!id || !stored) throw new EmberError("NotFound", `${a.id} is not a document of ${a.table}`);
+        const doc = withoutSystem(objectOf(a.doc, "doc"));
+        e2eeGuard(manifest, a.table, stored, doc, "replace");
+        db.replace(id, doc);
         return db.get(id);
       },
     }),
@@ -202,6 +233,8 @@ export function schemaSummary(manifest: SchemaManifest) {
       }),
       shard: t.shard ?? null,
       ...(t.replicated ? { replicated: { to: t.replicated.to ?? null } } : {}),
+      // `.e2ee()`: what the Data Browser badges and refuses to edit (no key, no secret: the schema's own metadata).
+      ...(t.e2ee ? { e2ee: { mode: t.e2ee.mode, scope: t.e2ee.scope, fields: t.e2ee.fields, wkms: t.e2ee.wkms, ...(t.e2ee.blindIndexes ? { blindIndexes: Object.keys(t.e2ee.blindIndexes) } : {}) } } : {}),
       sql: { table: name, columns: sqlColumns(name, t) },
     }));
   const components = Object.keys(manifest.tables).filter((n) => n.includes("$"));
