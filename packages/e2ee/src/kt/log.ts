@@ -16,9 +16,9 @@
  * PR 5) waits for it.
  *
  * ## Liveness: what the witness would refuse is refused here first (core.ts, "Liveness")
- * - On append, with `config.kt`: a user link by the verifier's own event rules (`checkUserLink` over the server's
- *   rows: a device added once, only an active device revoked, versions `+ 1`, the hybrid suite kept); a user
- *   generation's first link by the witness's assertion rule (`ktAssertionRefusal`) at the LATEST time it can be
+ * - On append, with or without `config.kt`, `appendUserLink` (component.ts) already ran the verifier's own user
+ *   rules (`checkUserGenesis` / `checkUserLink` over the server's rows: a device added once, only an active device
+ *   revoked, versions `+ 1`, the hybrid suite kept). With `config.kt`, here: a user generation's first link by the witness's assertion rule (`ktAssertionRefusal`) at the LATEST time it can be
  *   published (`now + batchDelayMs + KT_ASSERTION_MARGIN_MS`), with its `jti` reserved in the log (`kt_jtis`); an
  *   org's first link of a generation naming a creator key that is not the creator's (replicated directory: the
  *   `users` replica); a generation over `linksPerGeneration`; and, once `kt.submit` saw THIS witness's policy, what it
@@ -51,7 +51,7 @@ import { componentBuilders, defineTable, v } from "@freecorps/ember-server";
 import { constantTimeEqual, hex, type Bytes } from "../crypto/bytes.ts";
 import { cryptoFailed, isOwnErrorCode } from "../errors.ts";
 import { generateSigningKeyPair, type SignatureSuite } from "../crypto/ed25519.ts";
-import { checkUserLink, parseSigchainLink, signingKeyId, type OrgEvent, type ParsedLink, type SigchainCheckpoint, type SigchainName, type SignatureKey, type SignedLink, type UserEvent } from "../sigchain.ts";
+import { parseSigchainLink, signingKeyId, type OrgEvent, type ParsedLink, type SigchainCheckpoint, type SigchainName, type SignatureKey, type SignedLink, type UserEvent } from "../sigchain.ts";
 import {
   consistencyBetween,
   KT_BATCH_BUDGET,
@@ -565,45 +565,6 @@ const SUBMIT = "kt:submit";
 const RELAYED = "kt:relayed";
 const CONFIRM = "kt:confirmCreator";
 
-/** The directory tables of a user log (`users` → the replicated ones, `users:<id>` → the sharded ones). */
-const dirTables = (logId: string) => (logId.startsWith("users:") ? { users: "dir_users", devices: "dir_user_devices" } : { users: "users", devices: "user_devices" });
-
-const keyOf = (suite: unknown, publicKey: unknown): SignatureKey => ({ suite: suite as SignatureSuite, publicKey: publicKey as Bytes });
-
-/**
- * The verifier's event rules of a user link (`checkUserLink`, the one source) over the server's rows: the summary
- * (Master Identity Key, User Key version) and the device's row, both as before this link. A generation's first link:
- * the hybrid suite comes with an X-Wing User Key. The reason the verifier gives, or null.
- */
-function userRulesRefusal(db: LooseReader, logId: string, link: ParsedLink): string | null {
-  const e = link.event as UserEvent;
-  if (link.seq === 1) return (e.type === "init" || e.type === "recovery_reset") && e.masterKey.suite === "pq-hybrid" && e.userKey.kem !== "x-wing" ? "suite" : null;
-  const t = dirTables(logId);
-  const sum = db
-    .query(t.users)
-    .withIndex("by_user", (q) => q.eq("userId", link.entity))
-    .first();
-  if (!sum) return null;
-  const view = {
-    masterKey: keyOf(sum.masterSuite, sum.masterKey),
-    userKeyVersion: sum.userKeyVersion as number,
-    device: (id: string) => {
-      const d = db
-        .query(t.devices)
-        .withIndex("by_user", (q) => q.eq("userId", link.entity).eq("deviceId", id))
-        .first();
-      return d ? { suite: d.suite as SignatureSuite, revoked: d.revoked === true } : undefined;
-    },
-  };
-  try {
-    checkUserLink(view, link, { earlyExit: true });
-    return null;
-  } catch (x) {
-    const r = isOwnErrorCode(x, "E2eeSigchainInvalid") ? (x as { data?: { reason?: string } }).data?.reason : undefined;
-    return r === "unauthorized" || r === "signature" ? "signature" : r === "suite" ? "suite" : "event";
-  }
-}
-
 /**
  * An org's first link of a generation with `config.kt` and the replicated directory (the `users` replica is in every
  * shard): its `creatorMasterKey` must be the creator's current Master Identity Key or their generation's root, as the
@@ -635,8 +596,8 @@ function creatorRefused(ctx: KtCtx, e: Extract<OrgEvent, { type: "org_init" | "r
 }
 
 /**
- * Called by every chain append of the component (same transaction, after the insert: a refusal aborts it): the
- * verifier's user rules (`event`, `suite`, `signature`), an org creator's key (`creator`), a `jti` another generation
+ * Called by every chain append of the component (same transaction, after the insert and after the append's own rule
+ * checks, `checkUserLink` / `checkOrgLink`: a refusal aborts it): an org creator's key (`creator`), a `jti` another generation
  * start of the log took (`replay`), the generation's length (`links`); then records the `jti`, marks the entity pending
  * and schedules a batch if none is (and, for a new log with a witness, a relay that fetches the witness's policy
  * before the first batch). Returns the refusal, or null. A no-op unless the install sets `config.kt`. 2–3 rows the
@@ -650,10 +611,6 @@ export function ktOnAppend(ctx: KtCtx, logId: string, chain: SigchainName, entit
   if (link) {
     const limits = ktLimitsOf(cfg);
     if (link.seq > limits.linksPerGeneration) return "links";
-    if (chain === "user") {
-      const r = userRulesRefusal(db, logId, link);
-      if (r) return r;
-    }
     if (link.seq === 1) {
       prio = 0;
       const e = link.event as UserEvent | OrgEvent;

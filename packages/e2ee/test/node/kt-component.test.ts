@@ -14,7 +14,7 @@ import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.
 import type { KtProofBundle, KtSubmission } from "../../src/kt/core.ts";
 import { verifyOrgWithKt, verifyUserWithKt } from "../../src/kt/verify.ts";
 import { signingKeyId } from "../../src/sigchain.ts";
-import { append, makeOrg, memberKey, pub, signer } from "../chains.ts";
+import { append, kemPub, makeOrg, memberKey, pub, signer } from "../chains.ts";
 import { assertionFor, idpKeys, ISSUER, ktInitLink, ktUser, newWitness, userReset } from "../kt-world.ts";
 import { generateSigningKeyPair } from "../../src/crypto/index.ts";
 import { makeUser } from "../chains.ts";
@@ -245,7 +245,8 @@ describe("e2eeComponent: Key Transparency", () => {
     const w = await world({ ktExtra: { linksPerGeneration: 3 } });
     const ana = ktUser("ana", w.t.now());
     append(ana.chain, "user", "ana", { type: "revoke_device", deviceId: "ana-phone" }, [signer(ana.master)]);
-    append(ana.chain, "user", "ana", { type: "revoke_device", deviceId: "x" }, [signer(ana.master)]);
+    // A valid fourth link (the user rules run first, `checkUserLink`: an invalid one is refused as `event`).
+    append(ana.chain, "user", "ana", { type: "rotate_user_key", userKey: kemPub(ana.userKey), keyVersion: 2 }, [signer(ana.master)]);
     for (const l of ana.chain.slice(0, 3)) await as(w, "ana").mutation(w.api.chain.appendUser, { link: l }, GLOBAL);
     await expect(as(w, "ana").mutation(w.api.chain.appendUser, { link: ana.chain[3] }, GLOBAL)).rejects.toMatchObject({ code: "E2eeBadRequest", data: { what: "links" } });
     // Byte bound: a witness body of 1 MiB leaves 384 KiB per update; a link over it is refused the same way.

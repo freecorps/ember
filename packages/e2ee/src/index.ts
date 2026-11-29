@@ -251,6 +251,7 @@ export {
   type VerifyUserOptions,
   verifyOrgSigchain,
   verifyUserSigchain,
+  checkUserGenesis,
   checkUserLink,
   extendSigchain,
   sigchainCheckpoint,

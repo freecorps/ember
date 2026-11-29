@@ -33,9 +33,16 @@
  * accepts it only with `acceptReset`, and refuses it outright when it verifies against the replaced generation
  * (`previous`: no quorum there). (2) The server enforces the latest SIGNED policy, so after a signed `pq-hybrid` →
  * `classic` it accepts a classic link that a client still enforcing its pinned `pq-hybrid` floor withholds
- * (`policyChanged`, `withheldFrom`) until `acceptPolicyChange`. A user link is signed by the current Master Identity Key (`add_device`: and the device; `upgrade_pq`: and the new
- * key; `init` / `recovery_reset`: self-signed), and a user has at most `limits.userLinks` links, every generation
- * counted. An org `recovery_reset` (SF3) needs a strict majority of the replaced generation's admins (`org_state`)
+ * (`policyChanged`, `withheldFrom`) until `acceptPolicyChange`.
+ *
+ * A user link likewise passes the client verifier's OWN user rules (`checkUserGenesis` for a generation's first link,
+ * `checkUserLink` for every later one, both in `sigchain.ts`: the ONE source of the user rules, with or without
+ * `config.kt`; the Key Transparency checkpoints run the same two) over the directory's rows: the summary (current
+ * Master Identity Key, User Key version) and one `user_devices` row per lookup. Its signers (the current Master
+ * Identity Key; `add_device`: and the device; `upgrade_pq`: and the new key; `init` / `recovery_reset`: self-signed),
+ * a generation opened only at seq 1, a device id once per generation, only an active device revoked, versions `+ 1`,
+ * the hybrid suite kept. The server never refuses a link the verifier accepts for these (test/node/review2.test.ts,
+ * test/node/custody-roundtrip.test.ts), and a user has at most `limits.userLinks` links, every generation counted. An org `recovery_reset` (SF3) needs a strict majority of the replaced generation's admins (`org_state`)
  * among its signers, each signature verified (`resetQuorum`, the client's own count); without it, it is refused
  * unless the install opted into `orgResetWithoutQuorum` (the veto window, see the config).
  *
@@ -67,7 +74,7 @@ import { parseGrant, grantTargetKey, type SignedGrant } from "./grants.ts";
 import { isOwnErrorCode } from "./errors.ts";
 import { idFits } from "./codec.ts";
 import { putVaultSlots, removeVaultSlots, vaultSlots, type VaultSlotInput, type VaultSlotOut } from "./vault-server.ts";
-import { checkOrgLink, checkResetShape, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent } from "./sigchain.ts";
+import { checkOrgLink, checkResetShape, checkUserGenesis, checkUserLink, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent, type UserRulesView } from "./sigchain.ts";
 import { directoryLogId, orgLogId } from "./kt/core.ts";
 import { ktAssertionRefused, ktFunctions, ktOnAppend, ktTables, ktValveRefused, vKtConfig, type KtConfig } from "./kt/log.ts";
 
@@ -433,7 +440,7 @@ function serverRulesView(db: LooseDb, cur: OrgStateRow): OrgRulesView {
 function rulesRefusal(x: unknown): never {
   if (!isOwnErrorCode(x, "E2eeSigchainInvalid")) throw x;
   const reason = (x as { data?: { reason?: string } }).data?.reason ?? "event";
-  throw badRequest(reason === "unauthorized" ? "signature" : reason);
+  throw badRequest(reason === "unauthorized" ? "signature" : reason === "linkage" ? "event" : reason);
 }
 
 /**
@@ -564,6 +571,24 @@ const REPLICATED_DIR: DirTables = { users: "users", chain: "user_sigchain", devi
 const SHARDED_DIR: DirTables = { users: "dir_users", chain: "dir_user_sigchain", devices: "dir_user_devices" };
 
 /**
+ * The server's directory rows as `checkUserLink`'s view: the summary row (current Master Identity Key, User Key
+ * version) and, per lookup, one indexed `user_devices` row (its suite, revoked or not). O(1) rows per link.
+ */
+function serverUserRulesView(db: LooseDb, t: DirTables, userId: string, summary: Row): UserRulesView {
+  return {
+    masterKey: sigKey(summary.masterSuite as string, summary.masterKey as Bytes),
+    userKeyVersion: summary.userKeyVersion as number,
+    device: (deviceId) => {
+      const d = db
+        .query(t.devices)
+        .withIndex("by_user", (q) => q.eq("userId", userId).eq("deviceId", deviceId))
+        .first();
+      return d ? { suite: d.suite as SignatureSuite, revoked: d.revoked === true } : undefined;
+    },
+  };
+}
+
+/**
  * Appends a user link (only the user themself), after checking its signers against the directory's summary row
  * (the current Master Identity Key), then updates the (untrusted) summary rows. A `recovery_reset` needs the install's
  * `allowUserRecoveryReset` AND the app's recent re-authentication (`reauthenticated`, set by `E2ee.appendUserLink`
@@ -590,40 +615,18 @@ function appendUserLink(ctx: AnyCtx, t: DirTables, userId: string, link: SignedL
   // Every generation counts: a reset does not start the count again.
   const linkCount = (summary?.linkCount as number | undefined) ?? (summary ? (summary.seq as number) : 0);
   if (linkCount >= limits.userLinks) throw badRequest("links");
-  // The signers, against the server's view (see the module comment).
-  const master = summary ? sigKey(summary.masterSuite as string, summary.masterKey as Bytes) : null;
-  const signedBy: SignatureKey[] | null =
-    e.type === "init" || e.type === "recovery_reset" ? [e.masterKey] : !master ? null : e.type === "add_device" ? [master, e.signingKey] : e.type === "upgrade_pq" ? [master, e.masterKey] : [master];
-  if (!signedBy || !linkSignedBy(p, signedBy)) throw badRequest("signature");
-  // The verifier's event rules (`verifyUserSigchain`), on the server's rows, with its exact semantics (never stricter):
-  // `init` / `recovery_reset` only open a generation; a hybrid Master Identity Key comes with X-Wing keys (its
-  // devices' too) and only hybrid devices; a key version moves by exactly one; `upgrade_pq` goes classic → hybrid
-  // with an X-Wing User Key. Every link the verifier would refuse for these is refused here, so an append never
-  // leaves the chain unverifiable for them (the signature and position checks above, the device checks below).
-  const opens = e.type === "init" || e.type === "recovery_reset";
-  if (opens !== (p.seq === 1)) throw badRequest("event");
-  if (opens && e.masterKey.suite === "pq-hybrid" && e.userKey.kem !== "x-wing") throw badRequest("suite");
-  if (!opens && summary) {
-    const pq = summary.masterSuite === "pq-hybrid";
-    const version = summary.userKeyVersion as number;
-    if (e.type === "add_device" && pq && (e.signingKey.suite !== "pq-hybrid" || (e.encKey !== undefined && e.encKey.kem !== "x-wing"))) throw badRequest("suite");
-    if (e.type === "rotate_user_key") {
-      if (e.keyVersion !== version + 1) throw badRequest("event");
-      if (pq && e.userKey.kem !== "x-wing") throw badRequest("suite");
-    }
-    if (e.type === "upgrade_pq") {
-      if (pq || e.masterKey.suite !== "pq-hybrid" || e.userKey.kem !== "x-wing") throw badRequest("suite");
-      if (e.keyVersion !== version + 1) throw badRequest("event");
-    }
-  }
-  // The device rules: a device id is added once per generation (a revoked one stays taken), and only an active device
-  // is revoked.
-  if (summary && (e.type === "add_device" || e.type === "revoke_device")) {
-    const d = db
-      .query(t.devices)
-      .withIndex("by_user", (q) => q.eq("userId", userId).eq("deviceId", e.deviceId))
-      .first();
-    if (e.type === "add_device" ? d !== null : !d || d.revoked === true) throw badRequest("event");
+  // The client verifier's OWN user rules (`checkUserGenesis` / `checkUserLink` of `sigchain.ts`, the one source: change a
+  // rule there, never here) over the server's rows: the summary (current Master Identity Key, User Key version) and
+  // one `user_devices` row per lookup, both as before this link. Signers and signatures (`add_device`: the device's
+  // key too; `upgrade_pq`: the new key), a generation opened only by `init` / `recovery_reset` at seq 1, the hybrid
+  // suite kept, versions `+ 1`, a device id added once per generation (a revoked one stays taken), only an active
+  // device revoked. The server refuses exactly what the verifier refuses for these, never more (test/node/review2).
+  try {
+    if (p.seq === 1) checkUserGenesis(p);
+    else if (!summary) throw badRequest("signature");
+    else checkUserLink(serverUserRulesView(db, t, userId, summary), p, { earlyExit: true });
+  } catch (x) {
+    rulesRefusal(x);
   }
   db.insert(t.chain, { userId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: p.event.type, body: p.body, sigs: p.sigs, at: ctx.now, by: userId });
   const ktRefused = ktOnAppend(ctx, ktLog, "user", userId, p);

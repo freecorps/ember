@@ -649,8 +649,9 @@ export interface UserRulesView {
  * The rules of one ordinary user link (`seq > 1`) on `view`: its signers (the current Master Identity Key, plus the
  * device's own key for `add_device` and the new key for `upgrade_pq`) and their signatures, and the event's rules (a
  * device id once per generation, only an active device revoked, versions `+ 1`, the hybrid suite kept, `upgrade_pq`
- * classic → hybrid with an X-Wing User Key). Throws `E2eeSigchainInvalid`; applies nothing. Shared by
- * `verifyUserSigchain` and the Key Transparency checkpoints (`extendSigchain`), like `checkOrgLink` for orgs.
+ * classic → hybrid with an X-Wing User Key). Throws `E2eeSigchainInvalid`; applies nothing. THE source of these rules
+ * (with `checkUserGenesis` for a generation's first link), like `checkOrgLink` for orgs: `verifyUserSigchain`, the
+ * server's append (`e2eeComponent`, over its own rows) and the Key Transparency checkpoints (`extendSigchain`) all run it.
  */
 export function checkUserLink(view: UserRulesView, link: ParsedLink, o: { earlyExit?: boolean } = {}): void {
   const reject = (reason: E2eeSigchainReason) => sigchainInvalid("user", reason, link.seq);
@@ -688,6 +689,21 @@ export function checkUserLink(view: UserRulesView, link: ParsedLink, o: { earlyE
     default:
       throw reject("event");
   }
+}
+
+/**
+ * The rules of a user generation's first link (`seq === 1`) that need no pin: an `init` or a `recovery_reset`,
+ * self-signed by its Master Identity Key, a hybrid key with an X-Wing User Key (the suite never mixes within one
+ * identity), a reset's `replaces` naming the generation right before (with or without a pin, as for an org reset).
+ * Throws `E2eeSigchainInvalid`. With `checkUserLink` (every later link), the one source of the user chain's rules:
+ * `verifyUserSigchain` runs both, and so does the server's append (`e2eeComponent`), over its own rows.
+ */
+export function checkUserGenesis(link: ParsedLink): void {
+  const e = link.event as UserEvent;
+  if (link.chain !== "user" || link.seq !== 1 || (e.type !== "init" && e.type !== "recovery_reset")) throw sigchainInvalid("user", "event", link.seq);
+  verifySigners(link, [e.masterKey], "signature");
+  if (e.masterKey.suite === "pq-hybrid" && e.userKey.kem !== "x-wing") throw sigchainInvalid("user", "suite", 1);
+  if (e.type === "recovery_reset" && (e.replaces.chainGen !== link.chainGen - 1 || !Number.isSafeInteger(e.replaces.seq) || e.replaces.seq < 1)) throw sigchainInvalid("user", "linkage", 1);
 }
 
 type MutableUserState = Omit<UserChainState, "devices"> & { devices: Map<string, UserDevice> };
@@ -761,12 +777,9 @@ export function verifyUserSigchain(links: readonly SignedLink[], options: Verify
     assertLinked("user", parsed, i, pin, check);
     const e = link.event as UserEvent;
     if (link.seq === 1) {
+      checkUserGenesis(link);
+      // Narrowing only: `checkUserGenesis` refused every other event.
       if (e.type !== "init" && e.type !== "recovery_reset") throw sigchainInvalid("user", "event", 1);
-      verifySigners(link, [e.masterKey], "signature");
-      // A hybrid Master Identity Key comes with an X-Wing User Key (the suite never mixes within one identity).
-      if (e.masterKey.suite === "pq-hybrid" && e.userKey.kem !== "x-wing") throw sigchainInvalid("user", "suite", 1);
-      // `replaces` names the generation right before, with or without a pin (as for an org reset).
-      if (e.type === "recovery_reset" && (e.replaces.chainGen !== link.chainGen - 1 || !Number.isSafeInteger(e.replaces.seq) || e.replaces.seq < 1)) throw sigchainInvalid("user", "linkage", 1);
       if (e.type === "recovery_reset" && pin !== undefined && check.reset && !replacesFollowsPin(e.replaces, pin, false)) throw sigchainInvalid("user", "not-extending", 1);
       const masterKeyId = signingKeyId(e.masterKey);
       state = {
