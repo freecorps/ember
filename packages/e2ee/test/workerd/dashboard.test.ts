@@ -18,7 +18,8 @@ const admin = async (path: string, body?: unknown) => {
     headers: { authorization: "Bearer admin-secret", ...(body !== undefined ? { "content-type": "application/json" } : {}) },
     ...(body !== undefined ? { body: encodeJson(body) } : {}),
   });
-  return { status: r.status, text: await r.clone().text(), body: decodeJson(await r.text()) as any };
+  const text = await r.text();
+  return { status: r.status, text, body: decodeJson(text) as any };
 };
 
 describe("dashboard over an E2EE app", () => {

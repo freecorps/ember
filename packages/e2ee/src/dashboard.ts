@@ -17,20 +17,37 @@
 import type { DashboardQuery, DashboardSpecInput, DashboardWrite } from "@freecorps/ember-server";
 
 type Row = Record<string, unknown>;
+interface Filter {
+  field(name: string): unknown;
+  eq(a: unknown, b: unknown): unknown;
+}
+interface Range {
+  eq(field: string, value: unknown): Range;
+}
+interface Q {
+  take(n: number): Row[];
+  filter(p: (q: Filter) => unknown): Q;
+  withIndex(index: string, r: (q: Range) => Range): Q;
+}
 interface Db {
-  query(table: string): { take(n: number): Row[] };
+  query(table: string): Q;
 }
 type Ctx = { db: unknown };
 
 /** Rows shown per table (the screen is a glance, not an export). */
 export const DASHBOARD_ROWS = 200;
+/** A counter reads at most this many rows and shows `"10000+"` above it (never a truncated number as if exact). */
+export const DASHBOARD_COUNT_CAP = 10_000;
 
-const rows = (ctx: Ctx, table: string, n = DASHBOARD_ROWS): Row[] => (ctx.db as Db).query(table).take(n);
+const q = (ctx: Ctx, table: string): Q => (ctx.db as Db).query(table);
+const rows = (ctx: Ctx, table: string, n = DASHBOARD_ROWS): Row[] => q(ctx, table).take(n);
 const fp = (b: unknown): string | null => (b instanceof Uint8Array ? Array.from(b.subarray(0, 8), (x) => x.toString(16).padStart(2, "0")).join("") : null);
-const count = (ctx: Ctx, table: string, cap = 10_000): number | string => {
-  const n = rows(ctx, table, cap + 1).length;
-  return n > cap ? `${cap}+` : n;
-};
+/** `n` rows of a capped read as the counter shows it. */
+const capped = (n: number, cap = DASHBOARD_COUNT_CAP): number | string => (n > cap ? `${cap}+` : n);
+const count = (ctx: Ctx, table: string, cap = DASHBOARD_COUNT_CAP): number | string => capped(rows(ctx, table, cap + 1).length, cap);
+/** A pending revocation: `resolvedSeq` is set (to the `remove_member` link's seq) once it is signed, never before. */
+const unresolved = (f: Filter) => f.eq(f.field("resolvedSeq"), undefined);
+const isUnresolved = (r: Row) => r.resolvedSeq === undefined || r.resolvedSeq === null;
 
 /** Counters of the shard. */
 export function overview(ctx: Ctx) {
@@ -40,7 +57,8 @@ export function overview(ctx: Ctx) {
     scopes: count(ctx, "scopes"),
     members: count(ctx, "org_members"),
     grants: count(ctx, "e2ee_grants"),
-    pendingRevocations: rows(ctx, "pending_revocations").filter((r) => r.resolvedSeq === undefined).length,
+    // A filtered read (pushed down to SQL), capped like the other counters: not a page of the table filtered after.
+    pendingRevocations: capped(q(ctx, "pending_revocations").filter(unresolved).take(DASHBOARD_COUNT_CAP + 1).length),
     users: count(ctx, "users"),
     devices: count(ctx, "user_devices"),
     ktLogs: rows(ctx, "kt_log").length,
@@ -77,26 +95,38 @@ export function scopes(ctx: Ctx) {
     .sort((a, b) => String(a.scope).localeCompare(String(b.scope)) || Number(b.epoch) - Number(a.epoch));
 }
 
-/** The directory (this shard's copy: replicated, or a `e2ee_dir:` shard): users and their devices, public keys by fingerprint. */
+/**
+ * The directory (this shard's copy): users and their devices, public keys by fingerprint. Each user's devices are read
+ * from the table of the same mode as the user row (`users` → `user_devices` when replicated in `global:main`,
+ * `dir_users` → `dir_user_devices` in an `e2ee_dir:<userId>` shard when sharded), through the `by_user` index: never a
+ * page of every device matched in memory. In sharded mode pick the user's `e2ee_dir:` shard to see them.
+ */
 export function directory(ctx: Ctx) {
-  const devices = rows(ctx, "user_devices", 2000).concat(rows(ctx, "dir_user_devices", 2000));
-  return rows(ctx, "users")
-    .concat(rows(ctx, "dir_users"))
-    .map((u) => {
-      const mine = devices.filter((d) => d.userId === u.userId);
-      return { _id: u._id, userId: u.userId, chainGen: u.chainGen, seq: u.seq, suite: u.suite ?? null, devices: mine.length, revoked: mine.filter((d) => d.revoked === true).length };
+  const of = (table: "users" | "dir_users") =>
+    rows(ctx, table).map((u) => {
+      const mine = q(ctx, table === "users" ? "user_devices" : "dir_user_devices")
+        .withIndex("by_user", (r) => r.eq("userId", u.userId))
+        .take(DASHBOARD_COUNT_CAP + 1);
+      return { _id: u._id, userId: u.userId, chainGen: u.chainGen, seq: u.seq, suite: u.suite ?? null, devices: capped(mine.length), revoked: capped(mine.filter((d) => d.revoked === true).length) };
     });
+  return of("users").concat(of("dir_users"));
 }
 
 /** Pending revocations (a member removed in Better Auth whose `remove_member` is not signed yet). */
 export function revocations(ctx: Ctx) {
-  return rows(ctx, "pending_revocations").map((r) => ({ _id: r._id, orgId: r.orgId, userId: r.userId, reason: r.reason, at: r.at, resolved: r.resolvedSeq !== undefined }));
+  return rows(ctx, "pending_revocations").map((r) => ({ _id: r._id, orgId: r.orgId, userId: r.userId, reason: r.reason, at: r.at, resolved: !isUnresolved(r) }));
 }
 
 /** Key Transparency logs of this shard: size, last STH time, batch state. Never the log's signing key. */
 export function kt(ctx: Ctx) {
-  const pending = rows(ctx, "kt_pending", 10_001);
-  const blocked = rows(ctx, "kt_blocked", 10_001);
+  // Per log, through each table's index on `logId` and capped per log: one busy log never starves the others, and a
+  // count above the cap reads "10000+".
+  const per = (table: "kt_pending" | "kt_blocked", logId: unknown) =>
+    capped(
+      q(ctx, table)
+        .withIndex(table === "kt_pending" ? "by_order" : "by_entity", (r) => r.eq("logId", logId))
+        .take(DASHBOARD_COUNT_CAP + 1).length,
+    );
   return rows(ctx, "kt_log").map((l) => ({
     _id: l._id,
     logId: l.logId,
@@ -108,8 +138,8 @@ export function kt(ctx: Ctx) {
     scheduled: l.scheduled === true,
     failures: l.failures ?? 0,
     gate: l.gate ?? null,
-    pending: pending.filter((p) => p.logId === l.logId).length,
-    blocked: blocked.filter((p) => p.logId === l.logId).length,
+    pending: per("kt_pending", l.logId),
+    blocked: per("kt_blocked", l.logId),
   }));
 }
 
