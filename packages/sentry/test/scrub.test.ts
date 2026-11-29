@@ -120,7 +120,8 @@ describe("E2EE scrubbing at ingest", () => {
     for (const h of hostile) {
       const t = performance.now();
       scrubE2ee({ message: h, extra: { [h.slice(0, 1000)]: h } });
-      expect(performance.now() - t, h.slice(0, 12)).toBeLessThan(1500);
+      // Generous for a loaded CI runner: the quadratic version took minutes on these inputs.
+      expect(performance.now() - t, h.slice(0, 12)).toBeLessThan(5000);
     }
   });
 });
