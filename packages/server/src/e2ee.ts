@@ -417,8 +417,9 @@ export function e2eeArgsShape(name: string, p: E2eeArgsPlan, args: unknown): Obj
  * encrypted fields, accepted key-wrapping modes (`expect.wkm` on open comes from here, never from an envelope) and,
  * per encrypted field holding files (`v.file()`), its shape (the client lists those ids in `_e2ee.files`); per
  * `mutation({ e2ee })` its table, the arguments it seals and the argument holding the document id; per public query
- * whose return type names `.e2ee()` "required" tables (`returnTables`), those tables (the client then refuses an
- * object it cannot place that carries their encrypted fields in clear). Codegen emits it as `_generated/e2ee.js`
+ * whose return type names a `.e2ee()` "required" table (`returnTables`), every `.e2ee()` table it names (the client
+ * then refuses an object of its result that carries an encrypted field of those "required" tables in clear, unless
+ * the object's `_id` names one of the query's "optional" tables and the field is that table's own). Codegen emits it as `_generated/e2ee.js`
  * (`e2eeManifest`). Data only: no crypto, no server code.
  */
 export type E2eeClientManifest = {
@@ -455,24 +456,29 @@ export function e2eeClientManifest(
   const f: E2eeClientManifest["functions"] = Object.fromEntries(functions.filter((x) => x.e2ee).map((x) => [x.name, { table: x.e2ee!.table, fields: x.e2ee!.fields, ...(x.e2ee!.id !== undefined ? { id: x.e2ee!.id } : {}) }]));
   const q: Record<string, string[]> = {};
   for (const [name, ts] of Object.entries(queries)) {
-    const req = [...new Set(ts)].filter((x) => t[x]?.mode === "required").sort();
-    if (req.length) q[name] = req;
+    // Every `.e2ee()` table of the query (an "optional" one is exempt only where listed), when one is "required".
+    const listed = [...new Set(ts)].filter((x) => t[x] !== undefined).sort();
+    if (listed.some((x) => t[x]!.mode === "required")) q[name] = listed;
   }
   return { tables: t, functions: f, ...(Object.keys(q).length ? { queries: q } : {}) };
 }
 
 /**
  * The tables whose documents a return type holds (for `E2eeClientManifest.queries`): from a `returns:` shape, every
- * object with `_id: v.id("t")`; from an inferred type as codegen prints it, every `Doc<"t">` / `Id<"t">` of an `_id`
- * (codegen appends the definitions of the named types the printed type refers to, so aliases are read through).
+ * object with `_id: v.id("t")` (or a union of ids: every table of it); from an inferred type as codegen prints it,
+ * every `Doc<"t">` and every table of an `_id`'s `Id<"t">`, `Id<"a" | "b">` or `Id<"a"> | Id<"b">` (codegen appends
+ * the definitions of the named types the printed type refers to, so aliases are read through).
  */
 export function returnTables(returns: Shape | undefined, printed?: string): string[] {
   const out = new Set<string>();
+  const ids = (s: Shape | undefined): void => {
+    if (s?.kind === "id") out.add(s.table);
+    else if (s?.kind === "union") s.members.forEach(ids);
+  };
   const walk = (s: Shape): void => {
     switch (s.kind) {
       case "object": {
-        const id = s.fields._id?.shape;
-        if (id?.kind === "id") out.add(id.table);
+        ids(s.fields._id?.shape);
         for (const f of Object.values(s.fields)) walk(f.shape);
         return;
       }
@@ -487,6 +493,12 @@ export function returnTables(returns: Shape | undefined, printed?: string): stri
     }
   };
   if (returns) walk(returns);
-  if (printed) for (const m of printed.matchAll(/\bDoc<"((?:[^"\\]|\\.)+)">|\b_id\??: Id<"((?:[^"\\]|\\.)+)">/g)) out.add(JSON.parse(`"${m[1] ?? m[2]}"`) as string);
+  if (printed) {
+    // A string literal type, a union of them, and `Id<…>` (one or a union of them) after `_id:`.
+    const lit = String.raw`"(?:[^"\\]|\\.)+"`;
+    const lits = String.raw`\s*${lit}(?:\s*\|\s*${lit})*\s*`;
+    const re = new RegExp(String.raw`\bDoc<(${lits})>|\b_id\??:\s*(Id<${lits}>(?:\s*\|\s*Id<${lits}>)*)`, "g");
+    for (const m of printed.matchAll(re)) for (const [q] of (m[1] ?? m[2])!.matchAll(new RegExp(lit, "g"))) out.add(JSON.parse(q) as string);
+  }
   return [...out].sort();
 }

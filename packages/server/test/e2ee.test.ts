@@ -10,6 +10,7 @@ import {
   createEngine,
   defineSchema,
   defineTable,
+  e2eeClientManifest,
   FileStore,
   internalMutationGeneric,
   makeIdMicros,
@@ -18,6 +19,7 @@ import {
   outboxFetch,
   overlayReader,
   queryGeneric,
+  returnTables,
   runLocalMutation,
   seededRandom,
   v,
@@ -1097,5 +1099,25 @@ describe("runLocalMutation (offline) matches the engine", () => {
       return ctx.db.get(id);
     });
     expect(run().value).toMatchObject({ subject: "s", body: "b" });
+  });
+});
+
+describe("the client manifest's queries (PR 5 re-check)", () => {
+  test("returnTables lists every table of an `_id` union (printed and as a shape)", () => {
+    expect(returnTables(undefined, '{ _id: Id<"b"> | Id<"a">; body: string }[]')).toEqual(["a", "b"]);
+    expect(returnTables(undefined, '{ _id: Id<"a" | "b">; body: string }')).toEqual(["a", "b"]);
+    expect(returnTables(undefined, '{ x: Doc<"c" | "d">; y: Id<"not-an-_id"> }')).toEqual(["c", "d"]);
+    expect(returnTables(v.object({ _id: v.union(v.id("a"), v.id("b")) }).shape)).toEqual(["a", "b"]);
+  });
+
+  test("a query lists every .e2ee() table it returns when one is required (an optional one is exempt only where listed)", () => {
+    const doc = v.object({ body: v.string() }).shape;
+    const tables = {
+      req: { idPrefix: "r", document: doc, e2ee: { mode: "required", scope: "org", fields: ["body"], wkms: ["scope-aes-gcm"] } },
+      opt: { idPrefix: "o", document: doc, e2ee: { mode: "optional", scope: "org", fields: ["body"], wkms: ["scope-aes-gcm"] } },
+      plain: { idPrefix: "p", document: doc },
+    } as unknown as Parameters<typeof e2eeClientManifest>[0];
+    const m = e2eeClientManifest(tables, [], { both: ["req", "opt", "plain"], onlyOpt: ["opt"], onlyReq: ["req"] });
+    expect(m.queries).toEqual({ both: ["opt", "req"], onlyReq: ["req"] });
   });
 });
