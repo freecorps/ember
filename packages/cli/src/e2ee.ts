@@ -89,6 +89,15 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
   noKt?: boolean;
   /** Client-side runs: the org chain's pin (`pinToJSON`, a JSON file) when the key file carries none. */
   pinFile?: string;
+  /**
+   * Client-side runs: the operator confirmed this signed policy change (`<chainGen>:<seq>:<hash base64url>`, as the
+   * run prints it): the pinned policy otherwise stays in force (e.g. a `decrypt` after a `set_policy`).
+   */
+  acceptPolicyChange?: string;
+  /** Client-side `decrypt`: the app's policy module of the table (`e2eeClient({ moduleOf })`), default the table name. */
+  policyModule?: string;
+  /** `rekey`: every document, also those already under the current epoch (retroactive revocation, blind indexes). */
+  allDocuments?: boolean;
   /** Client-side runs of a `scope: "user"` table: the document field holding its user (`user:<doc[field]>`). */
   userField?: string;
   /** Client-side throttling: documents transformed at once, pause between batches (ms). */
@@ -207,7 +216,7 @@ export function e2eeSide(t: { wkms: string[] }, direction: E2eeDirection, keyFil
   return "client";
 }
 
-type KeyFile = { version: 1; orgId: string; chainGen: number; userId: string; scopes: Array<{ scope: string; epoch: number; kem: string; secret: string }>; signer: { suite: string; secretKey: string }; pin?: unknown };
+type KeyFile = { version: 1; orgId: string; chainGen: number; userId: string; scopes: Array<{ scope: string; epoch: number; kem: string; secret: string; chainGen?: number }>; signer: { suite: string; secretKey: string }; pin?: unknown };
 
 const fromB64url = (s: string): Uint8Array => new Uint8Array(Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64"));
 
@@ -237,8 +246,12 @@ export function readKeyFile(path: string): KeyFile {
   }
   const str = (x: unknown) => typeof x === "string" && x.length > 0;
   if (k?.version !== 1 || !str(k.orgId) || !str(k.userId) || !Number.isSafeInteger(k.chainGen) || k.chainGen < 1) throw new Error(`--key-file ${path}: expected { version: 1, orgId, chainGen, userId, scopes, signer }`);
-  if (!Array.isArray(k.scopes) || !k.scopes.length || !k.scopes.every((s) => str(s?.scope) && Number.isSafeInteger(s.epoch) && (s.kem === "x25519" || s.kem === "x-wing") && fromB64url(String(s.secret)).length === 32))
-    throw new Error(`--key-file ${path}: scopes must be [{ scope, epoch, kem: "x25519" | "x-wing", secret: <32 bytes base64url> }]`);
+  if (
+    !Array.isArray(k.scopes) ||
+    !k.scopes.length ||
+    !k.scopes.every((s) => str(s?.scope) && Number.isSafeInteger(s.epoch) && (s.kem === "x25519" || s.kem === "x-wing") && fromB64url(String(s.secret)).length === 32 && (s.chainGen === undefined || (Number.isSafeInteger(s.chainGen) && s.chainGen >= 1 && s.chainGen <= k.chainGen)))
+  )
+    throw new Error(`--key-file ${path}: scopes must be [{ scope, epoch, kem: "x25519" | "x-wing", secret: <32 bytes base64url>, chainGen?: <an older generation, for documents sealed before a reset> }]`);
   if (!k.signer || (k.signer.suite !== "classic" && k.signer.suite !== "pq-hybrid") || !str(k.signer.secretKey)) throw new Error(`--key-file ${path}: signer must be { suite: "classic" | "pq-hybrid", secretKey }`);
   return k;
 }
@@ -298,6 +311,7 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
   if (!o.witness && !o.noKt) throw new Error("the client side publishes signed legacy_import events and waits for the Key Transparency witness to cover them: pass --witness <url>, or --no-kt for an install without a KT log (refused when the org has one)");
   if (o.witness && o.noKt) throw new Error("pass --witness <url> or --no-kt, not both");
   const schemaTable = (manifest.schema.tables as Record<string, { e2ee?: { scope?: unknown; blindIndexes?: Record<string, { field: string; normalize?: string }> } }>)[o.table]!;
+  if (o.allDocuments && o.direction !== "rekey") throw new Error("--all-documents is for --direction rekey");
   if (schemaTable.e2ee?.scope === "user" && !o.userField) throw new Error(`${o.table} is .e2ee({ scope: "user" }): pass --user-field <field>, the document field holding its user (each document is sealed under user:<doc[field]>)`);
   const keys = readKeyFile(o.keyFile);
   const as = o.as ?? keys.userId;
@@ -316,23 +330,36 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
     for (const s of keys.scopes) {
       const secret = fromB64url(s.secret);
       secrets.push(secret);
-      keyring.addScope({ orgId: keys.orgId, chainGen: keys.chainGen, scope: s.scope, epoch: s.epoch }, secret, s.kem);
+      keyring.addScope({ orgId: keys.orgId, chainGen: s.chainGen ?? keys.chainGen, scope: s.scope, epoch: s.epoch }, secret, s.kem);
     }
     const pin = pinJson !== undefined ? e2ee.pinFromJSON(pinJson) : undefined;
     const witness = o.witness ? e2ee.httpWitness!(o.witness) : undefined;
     const userScope = o.userField ? (doc: Readonly<Record<string, unknown>>) => `user:${String(doc[o.userField!] ?? "")}` : undefined;
     const blindIndexes = schemaTable.e2ee?.blindIndexes;
+    const accept = o.acceptPolicyChange ? parsePolicyAcceptance(o.acceptPolicyChange) : undefined;
     for (const shard of shards) {
       const call = <T>(name: string, a: Record<string, unknown>) => adminCall<T>({ ...o, as }, name, a, shard);
       const transport = { query: call, mutation: call, action: call };
       try {
         const links = async () => (await e2ee.collectSigchainPages("org", (fromSeq) => call(fn("orgLinks"), { fromSeq })))?.links ?? [];
-        const opts = { orgId: keys.orgId, ...(pin ? { pin } : {}) };
-        // With a witness, every decision is taken on the witness-verified head (its `ktStatus`), never on the served
-        // chain alone; the runner refuses a result that is neither pinned nor witness-verified.
-        const verify = witness
-          ? async () => e2ee.verifyOrgWithKt!(await links(), opts, { bundle: await call(fn("ktProof"), {}), logId: `org:${keys.orgId}`, witness, verificationMode: "tofu-alert" })
+        const opts = { orgId: keys.orgId, ...(pin ? { pin } : {}), ...(accept ? { acceptPolicyChange: accept } : {}) };
+        // With a witness, every decision is taken on the witness-verified head, in `strict` mode (an unreachable witness
+        // fails the run: never `unverified-offline` on an older head the server chose); the runner refuses a result
+        // that is neither pinned nor witness-verified.
+        const verified = witness
+          ? async () => e2ee.verifyOrgWithKt!(await links(), opts, { bundle: await call(fn("ktProof"), {}), logId: `org:${keys.orgId}`, witness, verificationMode: "strict" })
           : async () => e2ee.verifyOrgSigchain(await links(), opts);
+        let told = false;
+        const verify = async () => {
+          const v = (await verified()) as { status?: string; policyChange?: { chainGen: number; seq: number; hash: Uint8Array; weakening?: boolean } };
+          // A signed weakening policy change waits for the operator (the pinned policy stays in force until then).
+          if (v.status === "policyChanged" && v.policyChange && !told && !o.json) {
+            told = true;
+            const c = v.policyChange;
+            log(`  ${shard}: the org signed a policy change (link ${c.chainGen}:${c.seq}) the pin does not accept yet; check it, then pass --accept-policy-change ${c.chainGen}:${c.seq}:${Buffer.from(c.hash).toString("base64url")}`);
+          }
+          return v;
+        };
         if (!o.json) log(`${o.direction} ${o.table} here (keys of ${o.keyFile}) on ${shard}`);
         const job = await e2ee.runClientMigration({
           transport,
@@ -350,6 +377,8 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
           ...(o.delayMs !== undefined ? { delayMs: o.delayMs } : {}),
           ...(userScope ? { userScope } : {}),
           ...(blindIndexes ? { blindIndexes } : {}),
+          ...(o.policyModule ? { policyModule: o.policyModule } : {}),
+          ...(o.allDocuments ? { all: true } : {}),
           grants: { grantor: { userId: keys.userId, signer } },
           legacy: witness ? { signer, verifyKt: verify } : { signer, kt: false },
           onBatch: (s: E2eeJob & { written: number; retried: number; droppedGrants?: number }) =>
@@ -368,6 +397,15 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
   }
   print(o, outs);
   return outs;
+}
+
+/** `--accept-policy-change <chainGen>:<seq>:<hash base64url>`: the one signed policy link the operator confirmed. */
+function parsePolicyAcceptance(text: string): { chainGen: number; seq: number; hash: Uint8Array } {
+  const m = /^(\d{1,15}):(\d{1,15}):([A-Za-z0-9_-]{43})$/.exec(text.trim());
+  if (!m) throw new Error("--accept-policy-change must be <chainGen>:<seq>:<hash> as the run printed it");
+  const hash = fromB64url(m[3]!);
+  if (hash.length !== 32) throw new Error("--accept-policy-change: the hash is 32 bytes (base64url)");
+  return { chainGen: Number(m[1]), seq: Number(m[2]), hash };
 }
 
 /** A pin file (`pinToJSON` of the org chain, as JSON). */

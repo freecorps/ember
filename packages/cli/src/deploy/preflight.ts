@@ -100,9 +100,14 @@ async function getJson(res: Response): Promise<Body | null> {
   }
 }
 
+/** The deployed Worker has no `EMBER_ADMIN_TOKEN` yet (the deploy about to run may be the one installing it). */
+export class AdminDisabled extends Error {
+  override readonly name = "AdminDisabled";
+}
+
 function tokenError(res: Response, body: Body | null): Error | null {
   if (res.status === 403 && body?.error?.code === "admin_disabled")
-    return new Error("The Worker has no EMBER_ADMIN_TOKEN: deploy once with EMBER_ADMIN_TOKEN set (it is uploaded as a secret) or set the secret by hand.");
+    return new AdminDisabled("The Worker has no EMBER_ADMIN_TOKEN: deploy once with EMBER_ADMIN_TOKEN set (it is uploaded as a secret) or set the secret by hand.");
   if (res.status === 401) return new Error("The Worker rejected the admin token (EMBER_ADMIN_TOKEN, or --admin-token, differs from the deployed secret).");
   return null;
 }
@@ -262,7 +267,7 @@ export function e2eeHint(kind: string): string {
     case "files":
       return "no flag: the file references in _e2ee.files would never be released; keep the file field until no document references a file (decrypt, or write the documents without it)";
     case "blindIndex":
-      return `${ALLOW_E2EE_MIGRATION_FLAG}, then recompute the blind indexes (ember e2ee migrate --direction rekey --all, whose re-seal recomputes every _bi_*)`;
+      return `${ALLOW_E2EE_MIGRATION_FLAG}, then recompute the blind indexes (ember e2ee migrate --direction rekey --all-documents, whose re-seal recomputes every _bi_*)`;
     default:
       return `${ALLOW_E2EE_MIGRATION_FLAG}, then ember e2ee migrate --direction reshape-fields`;
   }
@@ -342,6 +347,11 @@ export async function e2eeDeployGuard(o: PreflightOptions & { onlyIfDeployedE2ee
     // The runtime did not answer (a network error, a 5xx): a warning, as for a shard that cannot be asked (each shard
     // still refuses the schema itself when it wakes). A bad URL or a refused token stays an error.
     if (e instanceof CapabilitiesUnavailable || e instanceof TypeError) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error: (e as Error).message }] };
+    // The deployed Worker has no admin token yet: this deploy installs it, so nothing can be asked now (a warning).
+    if (e instanceof AdminDisabled) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error: "the deployed Worker has no EMBER_ADMIN_TOKEN yet" }] };
+    // A schema without `.e2ee()`: whether the deployed one has it is unknown with a token the Worker refuses (this
+    // deploy may be replacing it); nothing is guarded then, as for an app that never used `.e2ee()`.
+    if (o.onlyIfDeployedE2ee) return { shards: 0, refusals: [], unchecked: [], skipped: true };
     throw e;
   }
   // The new schema has no `.e2ee()`: asked only when the deployed one had it (removing it is `remove`, never relaxed).

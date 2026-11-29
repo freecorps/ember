@@ -172,7 +172,8 @@ Commands:
                                           Stop it after the current batch (run again to resume)
   e2ee migrate --table T --direction encrypt|decrypt|rekey|upgrade-pq|reshape-fields|reseal-scope
                [--shard kind:key | --all [--kind org]] [--batch-size N] [--restart] [--wait [--wait-timeout s]]
-               [--key-file F [--witness URL | --no-kt] [--pin-file P] [--user-field f] [--as userId]
+               [--key-file F [--witness URL | --no-kt] [--pin-file P] [--accept-policy-change G:S:H]
+                [--user-field f] [--policy-module m] [--all-documents] [--as userId]
                 [--concurrency-docs N] [--delay-ms N] [--yes]]
                [--module m] [--env name | --url URL] [--admin-token T]
                                           Data migration of an .e2ee() table (@freecorps/ember-e2ee/migrations; the
@@ -190,6 +191,10 @@ Commands:
                                           from the server is published in a signed legacy_import and witnessed
                                           (--witness) before it is written; --no-kt only without a KT log.
                                           --user-field: the field naming each document's user (scope "user").
+                                          --policy-module: the app's policy module of the table (decrypt).
+                                          --accept-policy-change: confirm the signed policy change the run printed.
+                                          --all-documents (rekey): also documents already under the current epoch
+                                          (--all selects shards). --witness verifies in strict mode.
                                           Done = a full pass over the table found nothing to do, as the shard
                                           reports it. Asks for the table name (or --yes)
   e2ee status [--table T --direction D] [--shard kind:key | --all [--kind org]] [--json]
@@ -838,6 +843,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           witness: { type: "string" },
           "no-kt": { type: "boolean" },
           "pin-file": { type: "string" },
+          "accept-policy-change": { type: "string" },
+          "policy-module": { type: "string" },
+          "all-documents": { type: "boolean" },
           "user-field": { type: "string" },
           as: { type: "string" },
           "concurrency-docs": { type: "string" },
@@ -893,6 +901,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values.witness ? { witness: values.witness } : {}),
         ...(values["no-kt"] ? { noKt: true } : {}),
         ...(values["pin-file"] ? { pinFile: values["pin-file"] } : {}),
+        ...(values["accept-policy-change"] ? { acceptPolicyChange: values["accept-policy-change"] } : {}),
+        ...(values["policy-module"] ? { policyModule: values["policy-module"] } : {}),
+        ...(values["all-documents"] ? { allDocuments: true } : {}),
         ...(values["user-field"] ? { userField: values["user-field"] } : {}),
         ...(values["concurrency-docs"] ? { clientConcurrency: Math.max(1, num("concurrency-docs") || 4) } : {}),
         ...(values["delay-ms"] ? { delayMs: Math.max(0, num("delay-ms") || 0) } : {}),

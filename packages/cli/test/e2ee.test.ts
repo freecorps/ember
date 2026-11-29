@@ -215,7 +215,22 @@ describe("ember e2ee", () => {
     expect(seen[0]!.org).toMatchObject({ ktStatus: "verified" });
     expect(await (seen[0]!.refreshOrg as () => Promise<unknown>)()).toMatchObject({ ktStatus: "verified" });
     expect((seen[0]!.legacy as { verifyKt?: unknown }).verifyKt).toBe(seen[0]!.refreshOrg);
-    expect(ktCalls[0]).toMatchObject({ opts: { orgId: "acme" }, kt: { logId: "org:acme", witness: { url: "https://w.example" } } });
+    // Strict: an unreachable witness fails the run (never `unverified-offline` on a head the server picked).
+    expect(ktCalls[0]).toMatchObject({ opts: { orgId: "acme" }, kt: { logId: "org:acme", witness: { url: "https://w.example" }, verificationMode: "strict" } });
+
+    // --all-documents reaches the runner (`all`); --all keeps selecting shards. --policy-module and a confirmed
+    // policy change go through too, the latter into the verifier's options.
+    seen.length = 0;
+    const verOpts: unknown[] = [];
+    const changed: E2eeModules = { ...fake, verifyOrgSigchain: (_l, opts) => (verOpts.push(opts), { state: { orgId: "acme" }, status: "policyChanged", policyChange: { chainGen: 1, seq: 7, hash: new Uint8Array(32).fill(1) } }) };
+    const logged: string[] = [];
+    const hash = Buffer.from(new Uint8Array(32).fill(1)).toString("base64url");
+    await e2eeMigrate({ ...o, log: (l: string) => logged.push(l), table: "notes", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: changed, allDocuments: true, policyModule: "docs", acceptPolicyChange: `1:7:${hash}` });
+    expect(seen[0]).toMatchObject({ all: true, policyModule: "docs" });
+    expect(verOpts[0]).toMatchObject({ acceptPolicyChange: { chainGen: 1, seq: 7 } });
+    expect(logged.some((l) => l.includes(`--accept-policy-change 1:7:${hash}`))).toBe(true);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "decrypt", keyFile, noKt: true, yes: true, e2ee: fake, allDocuments: true })).rejects.toThrow(/--all-documents is for --direction rekey/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: fake, acceptPolicyChange: "nope" })).rejects.toThrow(/--accept-policy-change must be/);
 
     // A "user" table with --user-field: the scope from the document; its blind indexes are recomputed.
     seen.length = 0;

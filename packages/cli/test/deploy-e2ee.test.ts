@@ -33,10 +33,11 @@ type Kind = "downgrade" | "field" | "encrypt" | "remove";
  * The Worker's admin API: `org:acme` refuses with `kind` unless the flag that relaxes it was sent. `caps`: what the
  * capabilities endpoint says (`e2ee`: the deployed schema has `.e2ee()`; `down`: it answers 503).
  */
-function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean } = {}) {
+function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disabled?: boolean } = {}) {
   const asked: Array<{ shard: string; e2eeAllow?: { migration?: boolean; downgrade?: boolean } }> = [];
   const handle = async (url: URL, init?: RequestInit): Promise<Response> => {
     const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
+    if (caps.disabled) return new Response(JSON.stringify({ ok: false, error: { code: "admin_disabled", message: "no token" } }), { status: 403 });
     if (url.pathname === "/api/_ember/capabilities") return caps.down ? new Response("unavailable", { status: 503 }) : json({ ok: true, level: 11, features: ["preflight"], ...(caps.e2ee !== undefined ? { e2ee: caps.e2ee } : {}) });
     if (url.pathname !== "/api/_ember/preflight") return new Response("not found", { status: 404 });
     const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string }; e2eeAllow?: { migration?: boolean; downgrade?: boolean } };
@@ -61,7 +62,7 @@ function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean } = {
 }
 
 let n = 0;
-function setup(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean } = {}, prod: Record<string, unknown> = {}) {
+function setup(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disabled?: boolean } = {}, prod: Record<string, unknown> = {}) {
   const cf = fakeAccount();
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
@@ -193,6 +194,18 @@ describe("ember deploy: the .e2ee() guard", () => {
     await u.go(S1, { adminToken: "tok" }, false);
     await u.go(S2, { adminToken: "tok" }, false);
     expect(u.lines.some((l) => l.includes("e2ee"))).toBe(false);
+  });
+
+  it("a Worker without EMBER_ADMIN_TOKEN yet: the deploy that installs it is never blocked by the guard", async () => {
+    for (const e2ee of [false, true]) {
+      const t = setup("downgrade", { disabled: true });
+      await t.go(S1, {}, e2ee);
+      const from = t.cf.calls.length;
+      await t.go(S2, { adminToken: "new" }, e2ee);
+      expect(t.uploads(from).length).toBeGreaterThan(0);
+      // Only an `.e2ee()` schema warns (nothing could be asked); an app without it says nothing.
+      expect(t.lines.some((l) => l.includes("no EMBER_ADMIN_TOKEN yet"))).toBe(e2ee);
+    }
   });
 
   it("EMBER_E2EE_ALLOW is the deploy's own: an ember.json var by that name is refused", async () => {

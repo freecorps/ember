@@ -537,6 +537,7 @@ ember e2ee resume --table messages --direction encrypt --all --env prod   # from
 # Everything else runs on YOUR machine, with your keys (never sent anywhere):
 ember e2ee migrate --table messages --direction reseal-scope --key-file ana.keys.json --witness https://witness.example --shard org:acme --env prod
 ember e2ee migrate --table messages --direction rekey --key-file ana.keys.json --witness https://witness.example --all --env prod --yes
+#   (--all: every shard; --all-documents: also the documents already under the current epoch)
 ember e2ee status --table messages --direction rekey --all --env prod     # exits 1 unless done everywhere
 ```
 
@@ -573,7 +574,10 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   scopes: [{ scope, epoch, kem, secret }], signer: { suite, secretKey }, pin }`, base64url, mode 0600 (refused when
   others can read it). Keep it offline; the run zeroes every key when it ends. The org chain is checked against that
   pin (or `--pin-file`), or with the witness (`--witness`): never taken from the server alone. A `scope: "user"`
-  table needs `--user-field <field>` (the document field naming its user).
+  table needs `--user-field <field>` (the document field naming its user). `decrypt` checks the table's policy module
+  (`--policy-module` when the app maps it, as `e2eeClient({ moduleOf })`); a signed policy change that relaxes the
+  pinned one applies only after you check it and pass `--accept-policy-change` (the run prints the value). With
+  `--witness` the chain is verified in strict mode (an unreachable witness fails the run).
 
 **`ember deploy` guards.** With `.e2ee()` tables, every shard plans the new schema against its documents before
 anything is uploaded, and the deploy stops on an `.e2ee()` refusal with the count per shard:
@@ -582,7 +586,7 @@ anything is uploaded, and the deploy stops on an `.e2ee()` refusal with the coun
 |---|---|---|
 | `mode: "required"` → `"optional"`, or a field leaving `.e2ee()` for clear | `E2eeDowngradeError` | `--allow-e2ee-downgrade` |
 | a mode dropped from `wkms` | refused | `--allow-e2ee-downgrade` (those documents stop opening: keep the mode, re-seal, then drop it) |
-| an encrypted field removed or retyped, a blind index | refused | `--allow-e2ee-migration`, then `migrate --direction reshape-fields` (a blind index: `rekey --all` recomputes them) |
+| an encrypted field removed or retyped, a blind index | refused | `--allow-e2ee-migration`, then `migrate --direction reshape-fields` (a blind index: `rekey --all-documents` recomputes them) |
 | the scope | refused | never: the runners seal under the schema's scope; `decrypt` first (mode `"optional"`), or a new table |
 | the last file field | refused | never: remove the documents' file references first |
 | `"required"` over documents in clear | refused | never: `migrate --direction encrypt` first |
