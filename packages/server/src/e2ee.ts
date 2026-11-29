@@ -434,6 +434,8 @@ export type E2eeClientTable = {
   readonly fields: readonly string[];
   readonly wkms: readonly E2eeWkm[];
   readonly files?: Readonly<Record<string, Shape>>;
+  /** The table's blind indexes (present only when it declares some): the client computes and checks `_bi_*`. */
+  readonly blindIndexes?: Readonly<Record<string, { readonly field: string; readonly normalize: BlindIndexNormalization }>>;
 };
 
 /** The client manifest of a schema's tables and an app's functions (see `E2eeClientManifest`). */
@@ -451,7 +453,15 @@ export function e2eeClientManifest(
       const s = m.document.fields[f]?.shape;
       if (s && shapeHasFiles(s)) files[f] = s;
     }
-    t[name] = { prefix: m.idPrefix, mode: e.mode, scope: e.scope, fields: e.fields, wkms: e.wkms, ...(Object.keys(files).length ? { files } : {}) };
+    t[name] = {
+      prefix: m.idPrefix,
+      mode: e.mode,
+      scope: e.scope,
+      fields: e.fields,
+      wkms: e.wkms,
+      ...(Object.keys(files).length ? { files } : {}),
+      ...(e.blindIndexes && Object.keys(e.blindIndexes).length ? { blindIndexes: e.blindIndexes } : {}),
+    };
   }
   const f: E2eeClientManifest["functions"] = Object.fromEntries(functions.filter((x) => x.e2ee).map((x) => [x.name, { table: x.e2ee!.table, fields: x.e2ee!.fields, ...(x.e2ee!.id !== undefined ? { id: x.e2ee!.id } : {}) }]));
   const q: Record<string, string[]> = {};
@@ -501,4 +511,26 @@ export function returnTables(returns: Shape | undefined, printed?: string): stri
     for (const m of printed.matchAll(re)) for (const [q] of (m[1] ?? m[2])!.matchAll(new RegExp(lit, "g"))) out.add(JSON.parse(q) as string);
   }
   return [...out].sort();
+}
+
+/**
+ * The queries of a client manifest that list an "optional" and a "required" `.e2ee()` table sharing an encrypted
+ * field name (codegen warns about each). The client's forged-document refusal cannot cover that field there: an
+ * object in clear under the optional table's `_id` may carry it (that table's legitimate plaintext), so a server
+ * can show the required table's field in clear under a borrowed `_id`, as `e2eeMeta(doc).mode === "plaintext"`.
+ */
+export function e2eeQueryOverlaps(m: E2eeClientManifest): { query: string; field: string; optional: string; required: string }[] {
+  const out: { query: string; field: string; optional: string; required: string }[] = [];
+  for (const [query, names] of Object.entries(m.queries ?? {})) {
+    for (const req of names) {
+      const r = m.tables[req];
+      if (r?.mode !== "required") continue;
+      for (const opt of names) {
+        const o = m.tables[opt];
+        if (o?.mode !== "optional") continue;
+        for (const field of r.fields) if (o.fields.includes(field)) out.push({ query, field, optional: opt, required: req });
+      }
+    }
+  }
+  return out;
 }

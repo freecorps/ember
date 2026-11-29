@@ -23,6 +23,10 @@ import * as backup from "../src/backup.ts";
 import * as rn from "../src/rn.ts";
 import * as clientPlugin from "../src/client-plugin.ts";
 import * as multitab from "../src/multitab.ts";
+import * as blindIndex from "../src/blind-index.ts";
+import * as offline from "../src/offline.ts";
+import * as search from "../src/search/index.ts";
+import * as searchWorker from "../src/search/worker.ts";
 import * as files from "../src/files.ts";
 
 const ENVELOPE = ["E2EE_ALG", "E2EE_IV_LENGTH", "E2EE_KC_LENGTH", "E2EE_LIMITS", "E2EE_TAG_LENGTH", "E2EE_VERSION", "E2EE_WKMS", "E2EE_WK_LENGTH", "e2eeEnvelopeValidator", "isE2eeEnvelope"];
@@ -85,6 +89,14 @@ const RN = ["cryptoSupport", "forceNobleCrypto", "inlineScryptRunner", "secureSt
 // PR 5 (`/react` is pinned in test/node/react.test.tsx: it imports React)
 const CLIENT = ["DEFAULT_MAX_KT_AGE_MS", "E2eeClient", "checkLegacyImport", "e2eeClient", "e2eeMeta", "legacyImportDigest", "legacyImportKey", "legacyImportProof", "legacyImportTree", "monitorOwnLink", "waitForKtCoverage"];
 const MULTITAB = ["e2eeMultiTab"];
+// PR 6
+const BLIND_INDEX = ["blindIndexEquals", "blindIndexHooks", "blindIndexMatches", "blindIndexQuery", "blindIndexValues", "normalizeBlindIndexValue"];
+const OFFLINE = ["assertNoPlaintext", "e2eeOfflineStorage", "e2eeRestoredMutations", "sqlcipherOpen"];
+const SEARCH = [
+  "HybridSearch", "MemoryFts", "SEARCH_INDEX_PAGE_SIZE", "SearchIndexer", "compileQuery", "deriveSearchIndexKey", "escapeHtml", "expoSqliteSql", "highlight", "hybridSearch",
+  "inlineFts", "matchesQuery", "memoryBlobStore", "memoryFtsWorker", "oo1Sql", "opfsBlobStore", "persistentEncryptedIndex", "queryPages", "renderParts", "searchIndexer", "snippet",
+];
+const SEARCH_WORKER = ["memoryBlobStore", "oo1Sql", "opfsBlobStore", "persistentEncryptedIndex", "serveMemoryFts", "sqliteWasmFts"];
 // PR 8
 const FILES = [
   "E2EE_FILE_CONTENT_TYPE", "FILE_CHUNK_SIZE", "FILE_HEADER_LENGTH", "FILE_LIMITS", "FILE_MAGIC", "decryptFileStream", "e2eeFileRefValidator", "fetchFileRange",
@@ -107,6 +119,8 @@ const INTERNAL = [
   // PR 8
   "FileCipher", "checkRef", "readerOf", "sealedPieces", "plainChunks", "newCipher", "multipart",
   "locked", "policyRefused", "cacheKey", "framed", "freeze", "zeroBytes", "filesIn", "newDocId", "weakens", "INTERNAL", "whoOf", "encodeExport", "decodeExport",
+  // PR 6
+  "OMIT", "requiredByPrefix", "indexUnder", "indexesOf", "revalidate", "assertSealedRecord", "waitForUnlock", "rebuild", "filterKey", "collect", "spans", "partsOf", "fold",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();
@@ -131,6 +145,10 @@ describe("entry point surfaces", () => {
     ["@freecorps/ember-e2ee/rn", rn, RN],
     ["@freecorps/ember-e2ee/client", clientPlugin, CLIENT],
     ["@freecorps/ember-e2ee/multitab", multitab, MULTITAB],
+    ["@freecorps/ember-e2ee/blind-index", blindIndex, BLIND_INDEX],
+    ["@freecorps/ember-e2ee/offline", offline, OFFLINE],
+    ["@freecorps/ember-e2ee/search", search, SEARCH],
+    ["@freecorps/ember-e2ee/search/worker", searchWorker, SEARCH_WORKER],
     ["@freecorps/ember-e2ee/files", files, FILES],
     ["@freecorps/ember-e2ee", root, [...ENVELOPE, ...SEAL, ...CRYPTO, ...SIGCHAIN, ...KEYS, ...GRANTS, ...ROOT_ONLY]],
   ] as const)("%s exports exactly its public API", (_name, mod, expected) => {
@@ -138,7 +156,7 @@ describe("entry point surfaces", () => {
   });
 
   it("no internal helper is reachable from any entry point", () => {
-    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore, custody, custodyWorker, pairing, backup, rn, clientPlugin, multitab, files] as Array<Record<string, unknown>>) {
+    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore, custody, custodyWorker, pairing, backup, rn, clientPlugin, multitab, blindIndex, offline, search, searchWorker, files] as Array<Record<string, unknown>>) {
       for (const name of INTERNAL) expect(name in mod, name).toBe(false);
     }
   });

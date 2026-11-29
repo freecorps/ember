@@ -77,6 +77,9 @@ export const E2EE_INPUT_LABELS = [
   "scope",
   "session",
   "tab",
+  // PR 6 (offline, search)
+  "search",
+  "offline",
   // PR 8 (encrypted files, component integrations)
   "file",
   "thumbnail",
@@ -94,7 +97,7 @@ export type E2eeAadReason = (typeof E2EE_AAD_REASONS)[number];
 export const E2EE_ENVELOPE_REASONS = ["shape", "limit", "payload", "scope", "epoch", "wkm"] as const;
 export type E2eeEnvelopeReason = (typeof E2EE_ENVELOPE_REASONS)[number];
 /** Where authentication failed. */
-export const E2EE_STAGES = ["payload", "wk", "aead", "kem", "hpke", "keybox", "grant", "vault", "pairing", "backup", "file"] as const;
+export const E2EE_STAGES = ["payload", "wk", "aead", "kem", "hpke", "keybox", "grant", "vault", "pairing", "backup", "search", "file"] as const;
 export type E2eeStage = (typeof E2EE_STAGES)[number];
 export const E2EE_UNSUPPORTED_WHAT = ["version", "alg", "wkm", "suite", "kem", "kdf", "aead", "normalization", "prf", "thumbnail"] as const;
 export type E2eeUnsupportedWhat = (typeof E2EE_UNSUPPORTED_WHAT)[number];
@@ -229,9 +232,15 @@ export type E2eeLockedReason = (typeof E2EE_LOCKED_REASONS)[number];
 /**
  * Why the client plugin refused a change of the org it enforces (anti-downgrade, docs/design/e2ee.md §5.3):
  * `downgrade`, the new verified org lets a module be written in clear that the enforced policy encrypts, without the
- * caller confirming the policy change; `org`, another org or chain generation than the unlocked one (lock first).
+ * caller confirming the policy change; `org`, another org or chain generation than the unlocked one (lock first);
+ * `epoch` (PR 6, `/offline`), a mutation sealed under an epoch the scope has rotated past, which this client cannot seal
+ * again (the old or the new epoch's key is not held): dropped, never sent under the superseded epoch; `identity`
+ * (PR 6, `e2eeRestoredMutations`), a restored mutation queued by another user than the one unlocked now: dropped,
+ * never sent as someone else; `replay` (PR 6, `e2eeRestoredMutations`), a parked copy a restart found marked in flight
+ * without the replacement that marked it: that replacement may have run, so the copy is dropped (at most once). Its
+ * outcome is UNKNOWN, not refused: the app reconciles (reads the document) before calling it again.
  */
-export const E2EE_POLICY_REASONS = ["downgrade", "org"] as const;
+export const E2EE_POLICY_REASONS = ["downgrade", "org", "epoch", "identity", "replay"] as const;
 export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */

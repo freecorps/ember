@@ -136,12 +136,20 @@ describe("codegen: .e2ee() tables", () => {
     // still be an identifier (`_123_E2ee`).
     writeFileSync(join(project.dir, "123.ts"), 'import { query } from "./_generated/server";\nexport type E2ee = { n: number };\nexport const digits = query({ handler: (): E2ee => ({ n: 1 }) });\n');
     writeFileSync(join(project.dir, "client.ts"), CLIENT);
+    // "sealed" has the epoch guard (what `E2ee.epochGuard()` marks), "notes" none: one warning, for "notes".
+    writeFileSync(join(project.dir, "triggers.ts"), 'import { defineTriggers } from "./_generated/server";\nconst guard = Object.assign(() => {}, { [Symbol.for("ember.e2ee.epochGuard")]: true });\nexport default defineTriggers({ sealed: [guard, () => {}] });\n');
     result = await codegen(project);
   }, 120_000);
   afterAll(() => cleanup(project));
 
   it("types the stored and decrypted documents and the args of e2ee mutations, with no type error", () => {
-    expect(result.warnings).toEqual([]);
+    // The warnings (PR 6): `mixed` returns "sealed" (required) and "notes" (optional), which both encrypt the same
+    // field names, where the client cannot tell a forged sealed document from a note in clear (contracts.md); and
+    // "notes" has no epoch guard in ember/triggers.ts.
+    expect(result.warnings).toEqual([
+      'notes: .e2ee() table without the epoch guard in ember/triggers.ts: the server ACCEPTS writes sealed under a superseded epoch (a member removed who kept the old key, a stale offline client). Install it with defineTriggers(e2ee.epochTriggers(schema, { ...yourTriggers }))',
+      'mail:mixed: returns "sealed" (.e2ee required) and "notes" (.e2ee optional), which both encrypt "subject", "body", "attachments": in this query a document in clear under a "notes" _id may carry "subject", "body", "attachments", so the client cannot refuse a forged "sealed" document there (it shows with e2eeMeta mode "plaintext"). Rename the fields in one table or return the tables from separate queries',
+    ]);
     const dm = gen("dataModel.d.ts");
     expect(dm).toContain("export type E2eeEnvelope = {");
     expect(dm).toContain("export type PlainDoc<TableName extends TableNames>");
@@ -186,7 +194,10 @@ describe("codegen: .e2ee() tables", () => {
       fields: ["subject", "body", "attachments"],
       wkms: ["scope-aes-gcm"],
       files: { attachments: { kind: "array", item: { kind: "file" } } },
+      // PR 6: the client computes and checks `_bi_*`.
+      blindIndexes: { subject: { field: "subject", normalize: "lowercase" } },
     });
+    expect(e2eeManifest.tables.notes).not.toHaveProperty("blindIndexes");
     expect(e2eeManifest.tables.notes).toMatchObject({ mode: "optional", scope: "org", files: { attachments: { kind: "array", item: { kind: "file" } } } });
     expect(e2eeManifest.functions).toEqual({ "mail:send": { table: "sealed", fields: ["subject", "body"], id: "id" }, "mail:note": { table: "notes", fields: ["subject", "body"] } });
     // The queries returning documents of a "required" table (inferred `Doc<"sealed">[]`, a `returns:` with `_id:
