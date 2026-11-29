@@ -385,3 +385,70 @@ describe("hybrid search: provenance (S5), the server failing, a lock during the 
     expect(r.refused).toBe(1);
   });
 });
+
+describe("the persistent index (N5, N7, Mira, CodeRabbit)", () => {
+  const image = (fill: number, pages = 3) => new Uint8Array(4096 * pages).fill(fill);
+
+  it("N5: the index key is bound to the user, the org and the chain generation", async () => {
+    const { deriveSearchIndexKey } = await import("../../src/search/opfs-encrypted-vfs.ts");
+    const secret = new Uint8Array(32).fill(1);
+    const a = deriveSearchIndexKey(secret, { userId: "ana", orgId: "acme", chainGen: 1 });
+    const keys = [a, deriveSearchIndexKey(secret, { userId: "bob", orgId: "acme", chainGen: 1 }), deriveSearchIndexKey(secret, { userId: "ana", orgId: "beta", chainGen: 1 }), deriveSearchIndexKey(secret, { userId: "ana", orgId: "acme", chainGen: 2 })];
+    expect(new Set(keys.map((k) => Buffer.from(k).toString("hex"))).size).toBe(4);
+    expect(deriveSearchIndexKey(secret, { userId: "ana", orgId: "acme", chainGen: 1 })).toEqual(a);
+    expect(() => deriveSearchIndexKey(secret, undefined as never)).toThrow(expect.objectContaining({ code: "E2eeInvalidInput" }));
+    // Another user's key does not open Ana's index.
+    const blobs = memoryBlobStore();
+    await persistentEncryptedIndex({ blobs, key: a, name: "ix", pageSize: 4096 }).save(image(5));
+    await expect(persistentEncryptedIndex({ blobs, key: keys[1]!, name: "ix", pageSize: 4096 }).load()).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
+  });
+
+  it("a save that fails (or a lock during it) leaves the committed checkpoint whole and keeps no new page digest (N7, Mira)", async () => {
+    const blobs = memoryBlobStore();
+    const key = new Uint8Array(32).fill(3);
+    const a = persistentEncryptedIndex({ blobs, key, name: "ix", pageSize: 4096 });
+    await a.save(image(1));
+    const committed = new Map(blobs.files);
+    // The manifest write fails: nothing committed changes, the new pages' blobs are other files.
+    const failing = { ...blobs, put: async (n: string, b: Uint8Array) => (n.endsWith(".m") ? Promise.reject(new Error("quota")) : blobs.put(n, b)) };
+    const b = persistentEncryptedIndex({ blobs: failing, key, name: "ix", pageSize: 4096 });
+    await b.load();
+    await expect(b.save(image(2))).rejects.toThrow("quota");
+    for (const [n, bytes] of committed) expect(blobs.files.get(n)).toEqual(bytes);
+    expect([...(await persistentEncryptedIndex({ blobs, key, name: "ix", pageSize: 4096 }).load())!].every((x) => x === 1)).toBe(true);
+    // forget() while the manifest is being written: the save fails, its digests are not kept.
+    let release!: () => void;
+    const slow = { ...blobs, put: async (n: string, x: Uint8Array) => (n.endsWith(".m") ? new Promise<void>((r) => (release = () => r(void blobs.put(n, x)))) : blobs.put(n, x)) };
+    const c = persistentEncryptedIndex({ blobs: slow, key, name: "ix", pageSize: 4096 });
+    await c.load();
+    const p = c.save(image(3));
+    await until(() => !!release);
+    c.forget();
+    release();
+    await expect(p).rejects.toMatchObject({ code: "E2eeLocked" });
+  });
+
+  it("two writers (two tabs): pages are new blobs, a stale writer rewrites everything; the last manifest is always whole (CodeRabbit)", async () => {
+    const blobs = memoryBlobStore();
+    const key = new Uint8Array(32).fill(4);
+    const open = () => persistentEncryptedIndex({ blobs, key, name: "ix", pageSize: 4096 });
+    const seed = open();
+    await seed.save(image(1));
+    const a = open();
+    const b = open();
+    await a.load();
+    await b.load();
+    const pa = image(1);
+    pa[0] = 9;
+    await a.save(pa);
+    // B loaded the checkpoint A replaced: it reuses nothing of it (A may have deleted those blobs).
+    const pb = image(1);
+    pb[4096] = 7;
+    expect(await b.save(pb)).toEqual({ pages: 3, written: 3 });
+    const back = (await open().load())!;
+    expect(back[0]).toBe(1);
+    expect(back[4096]).toBe(7);
+    // Only the blobs the manifest names are left.
+    expect([...blobs.files.keys()].filter((f) => f.startsWith("ix.p"))).toHaveLength(3);
+  });
+});

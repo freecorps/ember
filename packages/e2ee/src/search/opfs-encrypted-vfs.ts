@@ -5,14 +5,21 @@
  * leaves RAM.
  *
  * Layout (names in a `BlobStore`, by default an OPFS directory):
- *   <name>.m          the manifest: { size, pageSize, pages: [{ ver, h }] } sealed under the manifest key
- *   <name>.p<i>.<ver> page i of the database image, version ver: IV (12) ‖ AES-256-GCM(page)
- * Each page's AAD binds `(name, i, ver)`, and the manifest (itself authenticated) binds every page's version and the
- * SHA-256 of its blob: a page moved, replayed from another version or swapped with another file fails. A checkpoint
- * rewrites only the pages whose plaintext changed (their digests are kept in RAM, never on disk), writes them under
- * a new version, then the manifest, then deletes the superseded blobs: a crash in between leaves the previous
- * checkpoint whole. A manifest replayed as a whole with its own pages (the disk rolled back) is not detected: the
- * index comes back older, and the incremental updates and the backfill's watermarks bring it forward again.
+ *   <name>.m               the manifest: { size, pageSize, pages: [{ ver, id, h }] } sealed under the manifest key
+ *   <name>.p<i>.<ver>.<id> page i of the database image, version ver, a random id per write: IV (12) ‖ AES-GCM(page)
+ * Each page's AAD binds `(name, i, ver, id)`, and the manifest (itself authenticated) binds every page's version, id
+ * and the SHA-256 of its blob: a page moved, replayed from another version or swapped with another file fails. A
+ * checkpoint rewrites only the pages whose plaintext changed (their digests are kept in RAM, never on disk), each to a
+ * NEW blob (never one a committed manifest names), then the manifest, then deletes every blob of the index no manifest
+ * of its own names: a crash, or a failure, in between leaves the previous checkpoint whole. Writers are exclusive:
+ * `load` and `save` run under a lock per index (`navigator.locks` when there is one, or `lock`), and a save that finds
+ * another writer's manifest (another tab checkpointed since) rewrites every page instead of reusing its own.
+ *
+ * Not detected: a manifest replayed as a whole with its own pages (the disk rolled back to an older checkpoint). The
+ * index comes back older: edits revert until the incremental updates or a backfill write the newer versions, and
+ * DOCUMENTS DELETED SINCE COME BACK in local search until a delete reaches the index (an incremental `removed`, a
+ * `complete` feed that no longer lists them); a backfill never removes them. Where that matters, `destroy()` the
+ * persisted index and backfill again instead of restoring.
  *
  * Deviation from §8.2 ("VFS cifrado por página"): this is a checkpointed image, not a live SQLite VFS. SQLite still
  * runs on `:memory:` (the default path, unchanged); the persistence is a periodic, page-granular, encrypted snapshot
@@ -53,10 +60,15 @@ const LABEL = "ember-e2ee:v1:search-index";
 const NAME = /^[A-Za-z0-9_-]{1,64}$/;
 export const SEARCH_INDEX_PAGE_SIZE = 64 * 1024;
 
-/** A 32-byte index key from a device / custody secret (HKDF, its own label: never equal to a key derived elsewhere). */
-export function deriveSearchIndexKey(secret: Uint8Array): Bytes {
+/**
+ * A 32-byte index key from a device / custody secret, BOUND to whose index it is: the user, the org and the chain
+ * generation (HKDF, its own label and those three in the info: another user, org or generation on the device derives
+ * another key, so an index written for one never opens for another).
+ */
+export function deriveSearchIndexKey(secret: Uint8Array, bind: { userId: string; orgId: string; chainGen: number }): Bytes {
   if (!(secret instanceof Uint8Array) || secret.length < 32) throw invalidInput("key", "length", { expected: 32, got: secret instanceof Uint8Array ? secret.length : 0 });
-  return hkdf(secret, undefined, utf8(LABEL), 32);
+  if (typeof bind?.userId !== "string" || !bind.userId || typeof bind.orgId !== "string" || !bind.orgId || !Number.isSafeInteger(bind.chainGen) || bind.chainGen < 0) throw invalidInput("key", "type");
+  return hkdf(secret, undefined, framed(utf8(LABEL), utf8(bind.userId), utf8(bind.orgId), utf8(String(bind.chainGen))), 32);
 }
 
 /** Length-prefixed parts (4-byte big-endian length each). */
@@ -70,13 +82,21 @@ function framed(...parts: Uint8Array[]): Bytes {
   return concat(...out);
 }
 
-type Manifest = { v: 1; size: number; pageSize: number; pages: { ver: number; h: string }[] };
+type Manifest = { v: 1; size: number; pageSize: number; pages: { ver: number; id: string; h: string }[] };
+
+/** A lock per index name (exclusive writers): `navigator.locks` when the platform has one, else none. */
+type Lock = <T>(name: string, f: () => Promise<T>) => Promise<T>;
+const platformLock: Lock = (n, f) => {
+  const locks = (globalThis as { navigator?: { locks?: { request(n: string, f: () => Promise<unknown>): Promise<unknown> } } }).navigator?.locks;
+  return locks ? (locks.request(`ember-e2ee-search:${n}`, f) as Promise<Awaited<ReturnType<typeof f>>>) : f();
+};
+const ID = /^[0-9a-f]{16}$/;
 
 /**
  * The encrypted persistence of the index `name` in `blobs` under `key` (32 bytes, copied; zeroize yours). Pass it to
  * `serveMemoryFts(self, open, { persistence: (key) => persistentEncryptedIndex({ blobs, key, name }) })`.
  */
-export function persistentEncryptedIndex(o: { blobs: BlobStore; key: Uint8Array; name: string; pageSize?: number; provider?: CryptoProvider }): EncryptedIndexStore {
+export function persistentEncryptedIndex(o: { blobs: BlobStore; key: Uint8Array; name: string; pageSize?: number; provider?: CryptoProvider; lock?: Lock }): EncryptedIndexStore {
   assertBytes(o.key, 32, "key");
   if (typeof o.name !== "string" || !NAME.test(o.name)) throw invalidInput("search", "format");
   const pageSize = o.pageSize ?? SEARCH_INDEX_PAGE_SIZE;
@@ -88,14 +108,20 @@ export function persistentEncryptedIndex(o: { blobs: BlobStore; key: Uint8Array;
   zeroize(base);
   const opts = o.provider ? { provider: o.provider } : {};
   let gone = false;
-  /** Per page of the last image loaded or saved: its version, the digest of its PLAINTEXT (RAM only) and blob hash. */
-  let state: { ver: number; plain: Bytes; h: string }[] = [];
+  /** Per page of the last image loaded or saved: its version, blob id, the digest of its PLAINTEXT (RAM only), blob hash. */
+  let state: { ver: number; id: string; plain: Bytes; h: string }[] = [];
+  /** The hash of the manifest blob `state` belongs to (null: none yet): another writer's means `state` is not reusable. */
+  let known: string | null = null;
+  const lock = o.lock ?? platformLock;
+  const drop = (xs: typeof state) => {
+    for (const p of xs) if (!state.includes(p)) zeroize(p.plain);
+  };
   const live = () => {
     if (gone) throw locked("cancelled");
   };
-  const pageAad = (i: number, ver: number) => framed(utf8(`${LABEL}:page`), utf8(name), utf8(String(i)), utf8(String(ver)));
+  const pageAad = (i: number, ver: number, id: string) => framed(utf8(`${LABEL}:page`), utf8(name), utf8(String(i)), utf8(String(ver)), utf8(id));
   const manifestAad = framed(utf8(`${LABEL}:manifest`), utf8(name));
-  const blob = (i: number, ver: number) => `${name}.p${i}.${ver}`;
+  const blob = (i: number, ver: number, id: string) => `${name}.p${i}.${ver}.${id}`;
 
   const seal = async (key: Uint8Array, plain: Uint8Array, aad: Uint8Array): Promise<Bytes> => {
     const iv = randomBytes(GCM_IV_LENGTH);
@@ -107,77 +133,110 @@ export function persistentEncryptedIndex(o: { blobs: BlobStore; key: Uint8Array;
   };
 
   return {
-    async load() {
-      live();
-      const m = await o.blobs.get(`${name}.m`);
-      if (!m) return null;
-      const manifest = JSON.parse(fromUtf8(await open(manifestKey, m, manifestAad))) as Manifest;
-      live();
-      if (manifest.v !== 1 || manifest.pageSize !== pageSize || !Array.isArray(manifest.pages) || !Number.isSafeInteger(manifest.size) || manifest.size > manifest.pages.length * pageSize) throw decryptFailed({ stage: "search" });
-      const image = new Uint8Array(manifest.size);
-      const next: typeof state = [];
-      try {
-        for (let i = 0; i < manifest.pages.length; i++) {
-          const p = manifest.pages[i]!;
-          const b = await o.blobs.get(blob(i, p.ver));
-          // The blob the manifest names, byte for byte (its hash is authenticated by the manifest).
-          if (!b || !constantTimeEqual(utf8(hex(sha256(b))), utf8(p.h))) throw decryptFailed({ stage: "search" });
-          const plain = await open(pageKey, b, pageAad(i, p.ver));
-          live();
-          image.set(plain.subarray(0, Math.max(0, Math.min(plain.length, manifest.size - i * pageSize))), i * pageSize);
-          next.push({ ver: p.ver, plain: sha256(plain), h: p.h });
-          zeroize(plain);
-        }
-      } catch (e) {
-        image.fill(0);
-        throw e;
-      }
-      state = next;
-      return image;
-    },
-
-    async save(image) {
-      live();
-      const n = Math.ceil(image.length / pageSize);
-      const next: typeof state = [];
-      const superseded: string[] = [];
-      let written = 0;
-      for (let i = 0; i < n; i++) {
-        const page = image.subarray(i * pageSize, Math.min(image.length, (i + 1) * pageSize));
-        const d = sha256(page);
-        const prev = state[i];
-        if (prev && constantTimeEqual(prev.plain, d)) {
-          next.push(prev);
-          continue;
-        }
-        const ver = (prev?.ver ?? 0) + 1;
-        const b = await seal(pageKey, page, pageAad(i, ver));
+    load: () =>
+      lock(name, async () => {
         live();
-        await o.blobs.put(blob(i, ver), b);
-        next.push({ ver, plain: d, h: hex(sha256(b)) });
-        if (prev) superseded.push(blob(i, prev.ver));
-        written++;
-      }
-      for (let i = n; i < state.length; i++) superseded.push(blob(i, state[i]!.ver));
-      const manifest: Manifest = { v: 1, size: image.length, pageSize, pages: next.map((p) => ({ ver: p.ver, h: p.h })) };
-      live();
-      await o.blobs.put(`${name}.m`, await seal(manifestKey, utf8(JSON.stringify(manifest)), manifestAad));
-      state = next;
-      for (const s of superseded) await o.blobs.delete(s);
-      return { pages: n, written };
-    },
+        const m = await o.blobs.get(`${name}.m`);
+        if (!m) return null;
+        const manifest = JSON.parse(fromUtf8(await open(manifestKey, m, manifestAad))) as Manifest;
+        live();
+        if (manifest.v !== 1 || manifest.pageSize !== pageSize || !Array.isArray(manifest.pages) || !Number.isSafeInteger(manifest.size) || manifest.size > manifest.pages.length * pageSize) throw decryptFailed({ stage: "search" });
+        const image = new Uint8Array(manifest.size);
+        const next: typeof state = [];
+        try {
+          for (let i = 0; i < manifest.pages.length; i++) {
+            const p = manifest.pages[i]!;
+            if (typeof p.id !== "string" || !ID.test(p.id)) throw decryptFailed({ stage: "search" });
+            const b = await o.blobs.get(blob(i, p.ver, p.id));
+            // The blob the manifest names, byte for byte (its hash is authenticated by the manifest).
+            if (!b || !constantTimeEqual(utf8(hex(sha256(b))), utf8(p.h))) throw decryptFailed({ stage: "search" });
+            const plain = await open(pageKey, b, pageAad(i, p.ver, p.id));
+            image.set(plain.subarray(0, Math.max(0, Math.min(plain.length, manifest.size - i * pageSize))), i * pageSize);
+            next.push({ ver: p.ver, id: p.id, plain: sha256(plain), h: p.h });
+            zeroize(plain);
+            live();
+          }
+        } catch (e) {
+          image.fill(0);
+          drop(next);
+          throw e;
+        }
+        for (const p of state) zeroize(p.plain);
+        state = next;
+        known = hex(sha256(m));
+        return image;
+      }),
+
+    save: (image) =>
+      lock(name, async () => {
+        live();
+        // Another writer (another tab) published since `state` was read: none of its pages is reused.
+        const cur = await o.blobs.get(`${name}.m`);
+        if ((cur ? hex(sha256(cur)) : null) !== known) {
+          for (const p of state) zeroize(p.plain);
+          state = [];
+        }
+        live();
+        const n = Math.ceil(image.length / pageSize);
+        const next: typeof state = [];
+        let written = 0;
+        try {
+          for (let i = 0; i < n; i++) {
+            const page = image.subarray(i * pageSize, Math.min(image.length, (i + 1) * pageSize));
+            const d = sha256(page);
+            const prev = state[i];
+            if (prev && constantTimeEqual(prev.plain, d)) {
+              zeroize(d);
+              next.push(prev);
+              continue;
+            }
+            const ver = (prev?.ver ?? 0) + 1;
+            const id = hex(randomBytes(8));
+            const entry = { ver, id, plain: d, h: "" };
+            next.push(entry);
+            const b = await seal(pageKey, page, pageAad(i, ver, id));
+            live();
+            // A new blob: never one the committed manifest names (an interrupted save leaves it whole).
+            await o.blobs.put(blob(i, ver, id), b);
+            entry.h = hex(sha256(b));
+            written++;
+          }
+          const manifest: Manifest = { v: 1, size: image.length, pageSize, pages: next.map((p) => ({ ver: p.ver, id: p.id, h: p.h })) };
+          live();
+          const sealed = await seal(manifestKey, utf8(JSON.stringify(manifest)), manifestAad);
+          live();
+          await o.blobs.put(`${name}.m`, sealed);
+          // Locked meanwhile (`forget`): the new digests are not kept.
+          live();
+          const old = state;
+          state = next;
+          known = hex(sha256(sealed));
+          for (const p of old) if (!next.includes(p)) zeroize(p.plain);
+        } catch (e) {
+          drop(next);
+          throw e;
+        }
+        // Every blob of this index the manifest does not name: the superseded pages, a failed save's, another tab's.
+        const keep = new Set(next.map((p, i) => blob(i, p.ver, p.id)));
+        for (const f of await o.blobs.list()) if (f.startsWith(`${name}.p`) && !keep.has(f)) await o.blobs.delete(f);
+        return { pages: n, written };
+      }),
 
     forget() {
       gone = true;
       zeroize(pageKey, manifestKey);
       for (const p of state) zeroize(p.plain);
       state = [];
+      known = null;
     },
 
-    async destroy() {
-      for (const f of await o.blobs.list()) if (f === `${name}.m` || f.startsWith(`${name}.p`)) await o.blobs.delete(f);
-      state = [];
-    },
+    destroy: () =>
+      lock(name, async () => {
+        for (const f of await o.blobs.list()) if (f === `${name}.m` || f.startsWith(`${name}.p`)) await o.blobs.delete(f);
+        for (const p of state) zeroize(p.plain);
+        state = [];
+        known = null;
+      }),
   };
 }
 
