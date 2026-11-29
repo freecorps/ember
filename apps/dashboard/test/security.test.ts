@@ -168,6 +168,15 @@ describe("roles", () => {
     }
     for (const r of ROUTES.filter((x) => x.method === "GET")) expect(r.role).toBe("read");
   });
+
+  // Review of PR 8 (N7): the runtime's `import/batch` writes raw values past `e2eeGuard` (`_e2ee`, `_bi_*`, encrypted
+  // fields in clear): only the CLI's admin token reaches it, never a dashboard role.
+  it("no route reaches the runtime's import endpoints", () => {
+    for (const r of ROUTES) {
+      expect(r.path).not.toMatch(/import/);
+      expect((r as { feature?: string }).feature ?? "").not.toMatch(/^import/);
+    }
+  });
 });
 
 describe.each(writes.map((r) => [r.path, r] as const))("write %s", (path) => {
