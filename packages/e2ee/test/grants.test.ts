@@ -80,8 +80,8 @@ describe("keyboxes", () => {
     expect(code(e)).toBe("E2eeDecryptFailed");
     expect((e as { data: { stage: string } }).data.stage).toBe("keybox");
     // Moved to another epoch or recipient, or a tampered wrap: the AAD / tag fails, reported at the keybox stage.
-    for (const bad of [openKeybox({ ...ctx, epoch: 2 }, mine.wrapped, { kem: bob.userKey.kem, secretKey: bob.userKey.secretKey }, expect1), openKeybox(ctx, flip(mine.wrapped), { kem: bob.userKey.kem, secretKey: bob.userKey.secretKey }, expect1)]) {
-      expect((await rejects(bad)) as object).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "keybox" } });
+    for (const bad of [() => openKeybox({ ...ctx, epoch: 2 }, mine.wrapped, { kem: bob.userKey.kem, secretKey: bob.userKey.secretKey }, expect1), () => openKeybox(ctx, flip(mine.wrapped), { kem: bob.userKey.kem, secretKey: bob.userKey.secretKey }, expect1)]) {
+      expect((await rejects(bad())) as object).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "keybox" } });
     }
     // An unwrap key of another KEM than the one the chain signed: not this keybox's key.
     expect((await rejects(openKeybox(ctx, mine.wrapped, { kem: "x-wing", secretKey: bob.userKey.secretKey }, expect1))) as object).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "keybox" } });
