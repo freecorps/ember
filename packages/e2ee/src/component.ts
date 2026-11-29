@@ -67,6 +67,7 @@
  * refused, a `rekey` compacts them).
  */
 import { componentBuilders, defineComponent, defineErrors, defineSchema, defineTable, v, type FunctionReference } from "@freecorps/ember-server";
+import * as dash from "./dashboard.ts";
 import { betterAuthOrgId, betterAuthRole, DEFAULT_ADMIN_ROLES, hasRole, rolesOf } from "./auth.ts";
 import { constantTimeEqual, type Bytes } from "./crypto/bytes.ts";
 import type { SignatureSuite } from "./crypto/ed25519.ts";
@@ -715,7 +716,7 @@ const stripSystem = (r: Row | null): Record<string, unknown> | null => {
   return rest;
 };
 
-const { query, mutation } = componentBuilders<typeof schema, E2eeConfig>();
+const { query, mutation, internalQuery } = componentBuilders<typeof schema, E2eeConfig>();
 const vVaultSlot = v.object({ slot: v.string(), kind: v.string(), data: v.bytes(), updatedAt: v.number() });
 const VAULT_ERRORS = { forbidden, badRequest, conflict };
 
@@ -1365,11 +1366,23 @@ export const functions = {
   },
 };
 
+/** The dashboard screen's read-only queries (PR 8, `dashboard.ts`): never a key, the server's own reading only. */
+const dashboardFunctions = {
+  overview: internalQuery({ args: {}, handler: (ctx) => dash.overview(ctx) }),
+  chains: internalQuery({ args: {}, handler: (ctx) => dash.chains(ctx) }),
+  scopes: internalQuery({ args: {}, handler: (ctx) => dash.scopes(ctx) }),
+  directory: internalQuery({ args: {}, handler: (ctx) => dash.directory(ctx) }),
+  revocations: internalQuery({ args: {}, handler: (ctx) => dash.revocations(ctx) }),
+  kt: internalQuery({ args: {}, handler: (ctx) => dash.kt(ctx) }),
+  migrations: internalQuery({ args: {}, handler: (ctx) => dash.migrations(ctx) }),
+};
+
 export const e2eeComponent = defineComponent({
   name: "e2ee",
   schema,
   config: configValidator,
-  functions,
+  functions: { ...functions, dashboard: dashboardFunctions },
+  dashboard: dash.e2eeDashboardSpec(dashboardFunctions),
 });
 
 // ------------------------------------------------------------------------------------------------ helper
