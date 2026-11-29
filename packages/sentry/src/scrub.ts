@@ -25,10 +25,11 @@ const FRAGMENT = /(?:#|%23)[^\s"'<>#]*/gi;
 /** A `k` parameter of a fragment: first (right after `#`/`%23`) or after `&`/`%26`; its value up to the next one. */
 const FRAGMENT_KEY = /(^(?:#|%23)|&|%26)k(?:=|%3D)(?:[^&%\s"'<>#]|%(?!26)[0-9A-Fa-f]{2}|%(?![0-9A-Fa-f]{2}))*/gi;
 /** A blind index written into text: JSON (`"_bi_x":"v"`, escaped or not), logfmt (`_bi_x=v`), YAML-ish (`_bi_x: v`). */
-// `(?=(\w{1,64}))\2`: the name taken whole, never backtracked into (an atomic group in JS).
-const BLIND_INDEX = /(_bi_(?=(\w{1,64}))\2(?:\\{0,8}")? {0,8}[:=] {0,8}(?:\\{0,8}")?)[^\s"\\,;&}\]]+/gi;
-/** An envelope's marker as a JSON key, plain or escaped (up to 8 backslashes) (`\"__e2ee\":`, `\\\"__e2ee\\\":`). */
-const ENVELOPE_JSON = /"__e2ee\\{0,8}"\s{0,8}:/i;
+// `(?=(x*))\N`: an atomic group in JS (taken whole, never backtracked into), so any amount of whitespace or of escaping
+// is accepted and each `_bi_` costs one forward scan.
+const BLIND_INDEX = /(_bi_(?=(\w{1,64}))\2(?=(\\*))\3"?(?=(\s*))\4[:=](?=(\s*))\5(?=(\\*))\6"?)[^\s"\\,;&}\]]+/gi;
+/** An envelope's marker as a JSON key, plain or escaped (`\"__e2ee\":`, `\\\"__e2ee\\\":`), with whitespace before the colon. */
+const ENVELOPE_JSON = /"__e2ee(?=(\\*))\1"(?=(\s*))\2:/i;
 
 /**
  * Whether an event (as its JSON) may hold something to scrub: substring checks only (linear; case-insensitive; a false

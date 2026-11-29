@@ -323,4 +323,17 @@ describe("encrypted presence across a rotation", () => {
     await sleep(100);
     expect(calls).toBeLessThan(10);
   });
+
+  it("leave() sends what publish accepted before it (a cursor removal on close), then leaves", async () => {
+    const r = relay();
+    let rawLeft = false;
+    const sentBeforeLeave: number[] = [];
+    const src = { channel: (n: string) => ({ ...r.src.channel(n), publish: (d: unknown) => (sentBeforeLeave.push(rawLeft ? 0 : 1), r.sentMsg.push(d), !rawLeft), leave: () => void (rawLeft = true) }) } as never;
+    const ch = encryptedChannels(src, { user: "ana", key: () => ({ epoch: 3, key: k3 }) }).channel("room:1");
+    expect(ch.publish({ k: "cursor", at: null })).toBe(true);
+    ch.leave();
+    expect(ch.publish({ late: 1 })).toBe(false);
+    await until(() => rawLeft);
+    expect(sentBeforeLeave).toEqual([1]);
+  });
 });

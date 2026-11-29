@@ -116,6 +116,10 @@ describe("E2EE scrubbing at ingest", () => {
       "{".repeat(MiB / 2) + "}".repeat(MiB / 2) + '"__e2ee":',
       "\\".repeat(MiB / 2) + "__e2ee",
       `#k${"=".repeat(MiB)}`,
+      `_bi_x${" ".repeat(MiB)}`,
+      `_bi_x=${" ".repeat(MiB)}`,
+      `"__e2ee${"\\".repeat(MiB / 2)}`,
+      `"__e2ee"${" ".repeat(MiB)}`,
     ];
     for (const h of hostile) {
       const t = performance.now();
@@ -123,5 +127,11 @@ describe("E2EE scrubbing at ingest", () => {
       // Generous for a loaded CI runner: the quadratic version took minutes on these inputs.
       expect(performance.now() - t, h.slice(0, 12)).toBeLessThan(5000);
     }
+  });
+
+  it("blind indexes and envelopes with any whitespace (tabs, long runs) before or after the separator", () => {
+    const e = scrubE2ee({ a: "_bi_email:\tEQHASH1", b: `_bi_email${" ".repeat(20)}=${" ".repeat(20)}EQHASH2`, c: `{"__e2ee"${" ".repeat(20)}:1,"ct":"CIPHERTEXTZ"}`, d: `{"__e2ee"\t\n:1,"ct":"CIPHERTEXTW"}` });
+    const out = JSON.stringify(e);
+    for (const x of ["EQHASH1", "EQHASH2", "CIPHERTEXTZ", "CIPHERTEXTW"]) expect(out.includes(x), x).toBe(false);
   });
 });

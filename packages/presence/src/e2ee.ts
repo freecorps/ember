@@ -78,6 +78,8 @@ const who = (user: string | null) => (user === null ? "-" : `u:${user}`);
 const aad = (kind: "msg" | "state", room: string, epoch: number, sender: string | null) => enc.encode(`${LABEL}\0${kind}\0${room}\0${epoch}\0${who(sender)}`);
 
 const DEFAULT_EPOCH_GRACE_MS = 30_000;
+/** How long `leave()` waits for queued seals before the raw channel leaves anyway. */
+const LEAVE_FLUSH_MS = 2_000;
 /** Per room: the current epoch this client last saw and when it moved (`-Infinity`: seen at start, no grace). */
 type Epochs = Map<string, { epoch: number; movedAt: number }>;
 function noteCurrent(epochs: Epochs, room: string, epoch: number): void {
@@ -297,7 +299,7 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
           return snap;
         },
         publish: (data: T) => {
-          if (raw.status() !== "joined") return false;
+          if (left || raw.status() !== "joined") return false;
           queue = queue
             .then(async () => raw.publish({ c: (await seal(o, epochs, name, "msg", data)).c }))
             .catch(() => undefined)
@@ -324,7 +326,17 @@ export function encryptedChannels(client: ChannelSource, o: EncryptedChannelsOpt
           if (graceTimer !== undefined) clearTimeout(graceTimer);
           offChange();
           changeListeners.clear();
-          raw.leave();
+          // What `publish` accepted before (a cursor removal on close) goes out first: the raw handle leaves once the
+          // queue settles, or after LEAVE_FLUSH_MS when a seal hangs (a key lookup that never answers).
+          let done = false;
+          const go = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            raw.leave();
+          };
+          const timer = setTimeout(go, LEAVE_FLUSH_MS);
+          void queue.then(go, go);
         },
       };
     },
