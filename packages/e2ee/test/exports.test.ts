@@ -91,7 +91,7 @@ const CLIENT = ["DEFAULT_MAX_KT_AGE_MS", "E2eeClient", "checkLegacyImport", "e2e
 const MULTITAB = ["e2eeMultiTab"];
 const MIGRATIONS = [
   "DEFAULT_MIGRATION_BATCH", "E2EE_MIGRATION_DIRECTIONS", "E2EE_MIGRATION_LEASE_MS", "E2eeMigrations", "FILE_CHUNK_BYTES", "FRESH_HEAD_DIRECTIONS", "MAX_MIGRATION_BATCH", "MAX_MIGRATION_CONCURRENCY", "SEALED_FILE_CONTENT_TYPE",
-  "docHash", "fieldsVersion", "mapFiles", "migrationJobName", "openFileBlob", "runClientMigration", "scopeOfDoc", "sealFileBlob",
+  "docHash", "fieldsVersion", "isSealedFileBlob", "mapFiles", "migrationJobName", "openFileBlob", "runClientMigration", "scopeOfDoc", "sealFileBlob",
 ];
 // PR 6
 const BLIND_INDEX = ["blindIndexEquals", "blindIndexHooks", "blindIndexMatches", "blindIndexQuery", "blindIndexValues", "normalizeBlindIndexValue"];
