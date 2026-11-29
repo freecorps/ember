@@ -282,7 +282,8 @@ export function memoryFtsWorker(endpoint: FtsEndpoint & { terminate?(): void }):
       try {
         return call<{ restored: boolean }>({ op: "persist", key: k }, [k.buffer]);
       } finally {
-        k.fill(0);
+        // Transferred: detached (length 0; `fill` would throw). Copied: zeroed.
+        if (k.byteLength) k.fill(0);
       }
     },
     checkpoint: () => call({ op: "checkpoint" }),

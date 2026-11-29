@@ -10,7 +10,8 @@ import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
 import { describe, expect, it } from "vitest";
 import { MemoryFts, oo1Sql, type FtsOp, type FtsSql } from "../../src/search/fts.ts";
 import { hybridSearch } from "../../src/search/hybrid-search.ts";
-import { inlineFts, sqliteWasmFts, type FtsPort } from "../../src/search/memory-fts-worker.ts";
+import { MessageChannel } from "node:worker_threads";
+import { inlineFts, memoryFtsWorker, serveMemoryFts, sqliteWasmFts, type FtsEndpoint, type FtsPort } from "../../src/search/memory-fts-worker.ts";
 import { searchIndexer } from "../../src/search/indexer.ts";
 import { memoryBlobStore, persistentEncryptedIndex } from "../../src/search/opfs-encrypted-vfs.ts";
 import { tick, until } from "../client-world.ts";
@@ -450,5 +451,39 @@ describe("the persistent index (N5, N7, Mira, CodeRabbit)", () => {
     expect(back[4096]).toBe(7);
     // Only the blobs the manifest names are left.
     expect([...blobs.files.keys()].filter((f) => f.startsWith("ix.p"))).toHaveLength(3);
+  });
+});
+
+describe("N4: the persistence key over the Worker protocol", () => {
+  it("is transferred (the posted copy detached, the Worker zeroizes its own), the caller's key left intact", async () => {
+    const ch = new MessageChannel();
+    const seen: Uint8Array[] = [];
+    const blobs = memoryBlobStore();
+    serveMemoryFts(ch.port1 as unknown as FtsEndpoint, async () => (await wasmMemory()).sql, {
+      persistence: (k) => {
+        seen.push(k);
+        return persistentEncryptedIndex({ blobs, key: k, name: "ix" });
+      },
+    });
+    const page = ch.port2 as unknown as FtsEndpoint & { postMessage(m: unknown, t?: Transferable[]): void };
+    const posted: unknown[] = [];
+    const post = page.postMessage.bind(page);
+    page.postMessage = (m: unknown, t?: Transferable[]) => {
+      posted.push(m);
+      post(m, t);
+    };
+    const fts = memoryFtsWorker(page);
+    fts.define({ name: "ix" });
+    const key = new Uint8Array(32).fill(5);
+    expect(await fts.openPersistence!(key)).toEqual({ restored: false });
+    // The caller's key untouched; the copy that was posted moved out of this side (detached: no bytes left here).
+    expect([...key].every((b) => b === 5)).toBe(true);
+    const sent = (posted.find((m) => (m as { op?: string }).op === "persist") as { key: Uint8Array }).key;
+    expect(sent.byteLength).toBe(0);
+    // The Worker side zeroized the copy it received once the store had derived its keys.
+    expect(seen).toHaveLength(1);
+    expect([...seen[0]!].every((b) => b === 0)).toBe(true);
+    ch.port1.close();
+    ch.port2.close();
   });
 });
