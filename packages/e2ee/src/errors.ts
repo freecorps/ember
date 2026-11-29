@@ -51,9 +51,11 @@ export const E2EE_INPUT_LABELS = [
   "url",
   "pin",
   "signer",
+  "mode",
+  "attempts",
 ] as const;
 export type E2eeInputLabel = (typeof E2EE_INPUT_LABELS)[number];
-export const E2EE_INPUT_REASONS = ["length", "type", "format", "range", "mismatch", "reserved"] as const;
+export const E2EE_INPUT_REASONS = ["length", "type", "format", "range", "mismatch", "reserved", "suite"] as const;
 export type E2eeInputReason = (typeof E2EE_INPUT_REASONS)[number];
 export const E2EE_AAD_COMPONENTS = ["label", "shard", "table", "docId", "scope", "epoch", "wkm", "files", "field", "payload"] as const;
 export type E2eeAadComponent = (typeof E2EE_AAD_COMPONENTS)[number];
@@ -91,11 +93,13 @@ export type E2eeSigchainReason = (typeof E2EE_SIGCHAIN_REASONS)[number];
 export const E2EE_VERIFICATION_MODES = ["tofu-alert", "strict"] as const;
 /**
  * Why a grant was refused (`grants.ts`). `signature`: not signed, or not by the key it names; `signer`: the key is
- * not the grantor's Master Identity Key nor an active device; `revoked`: the grantor's device, the grantor or the
- * target was revoked in a sigchain; `target`: not a grant for this key or recipient; `item`: a grant of another
- * document; `expired`: past `expiresAt`.
+ * not the grantor's Master Identity Key nor an active device, or the grantor is not a member or admin of the org
+ * with that Master Identity Key; `revoked`: the grantor's device, the grantor or the target was revoked in a
+ * sigchain; `target`: not a grant for this key or recipient (a target that is no member, a key that is not the one
+ * signed for it); `item`: a grant of another document or org; `expired`: past `expiresAt`; `suite`: a classic
+ * signature or key in a `pq-hybrid` org.
  */
-export const E2EE_GRANT_REASONS = ["format", "signature", "signer", "revoked", "target", "item", "expired"] as const;
+export const E2EE_GRANT_REASONS = ["format", "signature", "signer", "revoked", "target", "item", "expired", "suite"] as const;
 export type E2eeGrantReason = (typeof E2EE_GRANT_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */
@@ -380,6 +384,23 @@ export function guardRead<T>(fn: () => T, fallback: () => Error): T {
     return fn();
   } catch {
     throw fallback();
+  }
+}
+
+/** Whether `e` is one of this package's own errors with `code` (never true for a lookalike built elsewhere). */
+export const isOwnErrorCode = (e: unknown, code: E2eeErrorCode): boolean => isOwnError(e) && (e as { code?: unknown }).code === code;
+
+/**
+ * Runs `fn`, turning an authentication failure inside it (`E2eeDecryptFailed` of a lower stage, `E2eeCryptoFailed`,
+ * any foreign error) into `failed()`: the caller's stage. Input errors (`E2eeInvalidInput`: a key of the wrong size,
+ * a caller's mistake) pass through unchanged.
+ */
+export async function authFailureAs<T>(fn: () => Promise<T> | T, failed: () => Error): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (isOwnError(e) && (e as { code?: unknown }).code === "E2eeInvalidInput") throw e;
+    throw failed();
   }
 }
 

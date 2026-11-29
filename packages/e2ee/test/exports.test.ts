@@ -31,7 +31,7 @@ const CRYPTO = [
   "xwingEncapsulate", "xwingKeygen", "xwingPublicKey", "zeroize",
 ];
 const SIGCHAIN = [
-  "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "comparePolicies", "fingerprint", "inspectOrg", "linkHash", "linkRef",
+  "MAX_CHAIN_LINKS", "MAX_ORG_ADMINS", "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "collectSigchainPages", "comparePolicies", "fingerprint", "inspectOrg", "linkHash", "linkRef", "linkSignedBy",
   "nextPosition", "parseSigchainLink", "pinFromJSON", "pinToJSON", "plaintextAllowed", "signLink", "signingKeyId", "verifyOrgSigchain", "verifyUserSigchain",
 ];
 const KEYS = [
@@ -52,7 +52,7 @@ const INTERNAL = [
   "decryptFailed", "assertBytes", "assertAnyBytes", "copy", "i2osp", "utf8", "fromUtf8", "assertCanonicalFiles", "isCanonicalFileList",
   "keyOf", "payloadDigest", "wrapWith", "unwrapWith", "decryptPayload", "encodeFields", "snapshotValue", "boundedFiles",
   "symWrap", "symUnwrap", "sigchainInvalid", "grantInvalid", "encode", "decode", "encodeLabeled", "decodeLabeled", "codecGuard", "CodecError",
-  "requireActor", "checkPosition", "appendUserLink", "linkKeys", "wrapAad", "signGrant", "verifySigners", "parseGeneration",
+  "authFailureAs", "requireActor", "checkPosition", "appendUserLink", "linkKeys", "wrapAad", "signGrant", "verifySigners", "parseGeneration",
 ];
 
 const sorted = (xs: readonly string[]) => [...xs].sort();
