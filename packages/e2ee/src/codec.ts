@@ -24,10 +24,16 @@ import { XWING } from "./crypto/pq.ts";
 
 export const MAX_STR_BYTES = 4096;
 /**
- * Bound of an identifier (`"id"`): user, device and org ids. Small enough that any supported roster fits a link body
- * (an org reset names up to `MAX_ORG_ADMINS` approvers within the component's `limits.linkBody`).
+ * Bound of an identifier (`"id"`): user, device and org ids, in UTF-8 bytes. Small enough that any supported roster
+ * fits a link body (an org reset names up to `MAX_ORG_ADMINS` approvers within the component's `limits.linkBody`).
+ * Better Auth's default ids (32 characters) fit; a custom `advanced.database.generateId` must stay within it, or the
+ * user / org cannot get a sigchain (`signLink` refuses the entity with `E2eeInvalidInput { what: "id" }`, the
+ * `E2ee` helper with `E2eeBadRequest { what: "id" }`). The bound is part of the format and does not move.
  */
 export const MAX_ID_BYTES = 128;
+
+/** Whether `id` is an identifier the codec encodes: a well-formed string of at most `MAX_ID_BYTES` UTF-8 bytes. */
+export const idFits = (id: unknown): id is string => typeof id === "string" && isWellFormed(id) && utf8(id).length <= MAX_ID_BYTES;
 export const MAX_BYTES = 64 * 1024;
 export const MAX_LIST = 4096;
 const MAX_DEPTH = 8;

@@ -412,4 +412,74 @@ describe("pages: no row lost or repeated at a boundary", () => {
   });
 });
 
+describe("third round (CodeRabbit): keyboxes name their generation, cursors too; ids within the codec's bound", () => {
+  /** Announces `org:acme` epochs `from..to` in the chain `chain` (signed by `by`), as `user`. */
+  const announce = async (w: Awaited<ReturnType<typeof threeAdmins>>, user: string, chain: SignedLink[], by: SigningKeyPair, from: number, to: number) => {
+    const publicKey = { kem: "x25519" as const, publicKey: generateHpkeKeyPair(HPKE_CLASSIC).publicKey };
+    for (let epoch = from; epoch <= to; epoch++) expect(await code(w.appendOrg(user, append(chain, "org", "acme", { type: "rotate_org_epoch", epoch, publicKey }, [signer(by)])))).toBe("ok");
+  };
+  const boxesFor = (chainGen: number, recipient: string, n: number, tag: number) => Array.from({ length: n }, (_, i) => ({ chainGen, scope: "org:acme", epoch: i + 1, recipient, wrapped: Uint8Array.of(tag, i % 256, (i >> 8) % 256) }));
+
+  it("keys.ts:286 / component.ts:1016: a batch sealed before a reset replaces nothing; a cursor of generation 1 is refused in generation 2; N = limit + 1 after the reset, all served", async () => {
+    const w = await threeAdmins();
+    const limit = E2EE_COMPONENT_LIMITS.keyboxesPerPage;
+    const n = limit + 1;
+    const publish = (user: string, boxes: ReturnType<typeof boxesFor>) => w.as(user).mutation(w.api.keys.publish, { boxes }, ORG);
+    const page = (after?: unknown) => w.as("bob").query(w.api.keys.mine, { recipients: ["org:1"], ...(after ? { after } : {}) }, ORG) as Promise<{ boxes: { chainGen: number; epoch: number; wrapped: Uint8Array }[]; next: { chainGen: number } | null }>;
+    // Generation 1: N boxes, and a first page whose cursor names generation 1.
+    await announce(w, "ana", w.org.chain, w.ana.master, 1, n);
+    const gen1 = boxesFor(1, "org:1", n, 1);
+    await publish("ana", gen1.slice(0, E2EE_COMPONENT_LIMITS.keyboxesPerPublish));
+    await publish("ana", gen1.slice(E2EE_COMPONENT_LIMITS.keyboxesPerPublish));
+    const first = await page();
+    expect(first.boxes).toHaveLength(limit);
+    expect(first.boxes.every((b) => b.chainGen === 1)).toBe(true);
+    expect(first.next).toMatchObject({ chainGen: 1 });
+
+    // The org resets (olga with carl and dora: 2 of 3); generation 2 announces the same epochs.
+    const olga = makeUser("olga");
+    const { link } = w.resetBy(olga, [w.carl, w.dora]);
+    expect(await w.appendOrg("olga", link)).toMatchObject({ chainGen: 2 });
+    const gen2chain: SignedLink[] = [link];
+    await announce(w, "olga", gen2chain, olga.master, 1, n);
+
+    // The old cursor: refused, never resumed against generation 2 (which would end early and look complete).
+    expect(await code(page(first.next))).toBe('E2eeConflict:{"what":"generation"}');
+    // Generation 2's own boxes; then a stale generation-1 batch (sealed before the reset) replaces none of them.
+    const gen2 = boxesFor(2, "org:1", n, 2);
+    await publish("olga", gen2.slice(0, E2EE_COMPONENT_LIMITS.keyboxesPerPublish));
+    await publish("olga", gen2.slice(E2EE_COMPONENT_LIMITS.keyboxesPerPublish));
+    expect(await code(publish("olga", gen1.slice(0, 3)))).toBe('E2eeConflict:{"what":"generation"}');
+    // A batch mixing generations writes nothing either (not a prefix).
+    expect(await code(publish("olga", [{ ...gen2[0]!, wrapped: Uint8Array.of(9, 9, 9) }, gen1[1]!]))).toBe('E2eeConflict:{"what":"generation"}');
+
+    const got: { chainGen: number; epoch: number; wrapped: Uint8Array }[] = [];
+    let after: unknown;
+    for (let pages = 0; pages < 5; pages++) {
+      const p = await page(after);
+      got.push(...p.boxes);
+      if (p.next === null) break;
+      expect(p.next.chainGen).toBe(2);
+      after = p.next;
+    }
+    expect(got).toHaveLength(n);
+    expect(got.map((b) => b.epoch)).toEqual(Array.from({ length: n }, (_, i) => i + 1));
+    // Every one is generation 2's (tag 2), the stale and the mixed batches replaced nothing.
+    expect(got.every((b) => b.chainGen === 2 && b.wrapped[0] === 2)).toBe(true);
+  });
+
+  it("codec.ts:111: a user or org id beyond MAX_ID_BYTES is refused by the helper with E2eeBadRequest id, before any link", async () => {
+    const w = await world();
+    const long = "u".repeat(129);
+    const u = makeUser("ok");
+    expect(await code(w.t.withIdentity({ subject: long }).mutation(w.api.chain.appendUser, { link: u.chain[0]! }, GLOBAL))).toBe('E2eeBadRequest:{"what":"id"}');
+    expect(await code(w.t.withIdentity({ subject: long }).query(w.api.keys.mine, { recipients: [`user:${long}`] }, ORG))).toBe('E2eeBadRequest:{"what":"id"}');
+    // At the bound, the helper lets it through (the link itself is then judged as usual).
+    const at = "u".repeat(128);
+    const master = generateSigningKeyPair("classic");
+    const init = signLink({ chain: "user", entity: at, chainGen: 1, seq: 1, prevHash: null, time: 1, event: { type: "init", masterKey: pub(master), userKey: { kem: "x25519", publicKey: generateHpkeKeyPair(HPKE_CLASSIC).publicKey } }, signers: [signer(master)] });
+    expect(await code(w.t.withIdentity({ subject: at }).mutation(w.api.chain.appendUser, { link: init }, GLOBAL))).toBe("ok");
+  });
+});
+
 export type { TestOrg };

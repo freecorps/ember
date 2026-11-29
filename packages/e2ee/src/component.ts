@@ -58,6 +58,7 @@ import { constantTimeEqual, type Bytes } from "./crypto/bytes.ts";
 import type { SignatureSuite } from "./crypto/ed25519.ts";
 import { parseGrant, grantTargetKey, type SignedGrant } from "./grants.ts";
 import { isOwnErrorCode } from "./errors.ts";
+import { idFits } from "./codec.ts";
 import { checkOrgLink, checkResetShape, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent } from "./sigchain.ts";
 
 // ------------------------------------------------------------------------------------------------ schema
@@ -1357,6 +1358,8 @@ export class E2ee {
     const me = ctx.auth.getUserIdentity();
     if (!me) throw forbidden("identity");
     const orgId = this.orgId(ctx);
+    // A chain names its user / org by id, within `MAX_ID_BYTES` (a custom Better Auth id generator beyond it).
+    if (!idFits(me.subject) || !idFits(orgId)) throw badRequest("id");
     const role = (this.options.role ?? betterAuthRole)(ctx, me.subject);
     if (!role) throw forbidden("member");
     return { orgId, actor: { userId: me.subject, role } };
@@ -1516,6 +1519,7 @@ export class E2ee {
   appendUserLink(ctx: HelperWriteCtx, link: SignedLink): E2eeHead {
     const me = ctx.auth.getUserIdentity();
     if (!me) throw forbidden("identity");
+    if (!idFits(me.subject)) throw badRequest("id");
     const reset = parseSigchainLink(link, "user").event.type === "recovery_reset";
     if (reset && this.options.recentAuth?.(ctx) !== true) throw forbidden("reauth");
     return ctx.runMutation(this.dir().append, { userId: me.subject, link, ...(reset ? { reauthenticated: true } : {}) }) as E2eeHead;

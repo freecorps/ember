@@ -203,6 +203,7 @@ export {
   type LinkSigner,
   type LinkSignerRef,
   MAX_CHAIN_LINKS,
+  MAX_ID_BYTES,
   MAX_ORG_ADMINS,
   MAX_SIGNERS,
   nextPosition,

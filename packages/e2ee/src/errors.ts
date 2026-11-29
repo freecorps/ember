@@ -53,6 +53,7 @@ export const E2EE_INPUT_LABELS = [
   "signer",
   "mode",
   "attempts",
+  "id",
 ] as const;
 export type E2eeInputLabel = (typeof E2EE_INPUT_LABELS)[number];
 export const E2EE_INPUT_REASONS = ["length", "type", "format", "range", "mismatch", "reserved", "suite"] as const;

@@ -56,7 +56,7 @@
  * pinned head exactly or comes with the previous generation (`previous`, verified against the same pin), whose
  * admins then vote (strict majority). `replaces` is mandatory in every `recovery_reset`.
  */
-import { codecGuard, decode, decodeLabeled, encode, encodeLabeled, HASH_LENGTH, KEM_NAMES, signatureLength, SUITES, type Fields, type KemKey, type KemName, type Kind, type SignatureKey } from "./codec.ts";
+import { codecGuard, decode, decodeLabeled, encode, encodeLabeled, HASH_LENGTH, idFits, KEM_NAMES, MAX_ID_BYTES, signatureLength, SUITES, type Fields, type KemKey, type KemName, type Kind, type SignatureKey } from "./codec.ts";
 import { concat, constantTimeEqual, fromHex, hex, utf8, type Bytes } from "./crypto/bytes.ts";
 import { sign, signingPublicKey, verify, type SignatureSuite } from "./crypto/ed25519.ts";
 import { sha256 } from "./crypto/hkdf.ts";
@@ -190,6 +190,12 @@ const LINK: Kind = {
   ],
 };
 
+/**
+ * The longest user / org / device id a chain can name, in UTF-8 bytes (Better Auth's default 32-character ids fit;
+ * a custom id generator must stay within it).
+ */
+export { MAX_ID_BYTES };
+
 /** At most this many admins in an org chain (`add_admin` beyond it is refused): every roster can vote a reset. */
 export const MAX_ORG_ADMINS = 64;
 /** At most this many signers on one link: an org reset signed by its new root, its creator and every admin. */
@@ -314,6 +320,8 @@ export type SignLinkInput = {
 /** Builds and signs a link. Each signer signs the same body (see the module comment). */
 export function signLink(input: SignLinkInput): SignedLink {
   const { chain, event } = input;
+  // The chain's own id, with a clear error before any encoding (a custom id generator beyond `MAX_ID_BYTES`).
+  if (!idFits(input.entity)) throw invalidInput("id", "length");
   const schemas: Readonly<Record<string, Fields>> = chain === "user" ? USER_EVENTS : ORG_EVENTS;
   const { type, ...fields } = event as { type: string } & Record<string, unknown>;
   const schema = schemas[type];
