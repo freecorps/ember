@@ -176,7 +176,8 @@ const configValidator = v.optional(
     /**
      * Whether a user may start a new generation of their own chain (`recovery_reset`). Off by default until the Key
      * Transparency witness checks the identity provider's assertion (PR 9); on, every reset also needs the app's
-     * recent re-authentication check (`E2eeOptions.recentAuth`) to pass in the same call.
+     * recent re-authentication check (`E2eeOptions.recentAuth`) to pass in the same call. While it is off, the remedy
+     * the custody docs give for a leaked passphrase or Master Key (a new generation) is NOT available to users.
      */
     allowUserRecoveryReset: v.optional(v.boolean()),
     /**
@@ -585,6 +586,15 @@ function appendUserLink(ctx: AnyCtx, t: DirTables, userId: string, link: SignedL
   const signedBy: SignatureKey[] | null =
     e.type === "init" || e.type === "recovery_reset" ? [e.masterKey] : !master ? null : e.type === "add_device" ? [master, e.signingKey] : e.type === "upgrade_pq" ? [master, e.masterKey] : [master];
   if (!signedBy || !linkSignedBy(p, signedBy)) throw badRequest("signature");
+  // The verifier's device rules (`verifyUserSigchain`), on the server's rows: a device id is added once per generation
+  // (a revoked one stays taken), and only an active device is revoked. Refused here, the chain never stops verifying.
+  if (summary && (e.type === "add_device" || e.type === "revoke_device")) {
+    const d = db
+      .query(t.devices)
+      .withIndex("by_user", (q) => q.eq("userId", userId).eq("deviceId", e.deviceId))
+      .first();
+    if (e.type === "add_device" ? d !== null : !d || d.revoked === true) throw badRequest("event");
+  }
   db.insert(t.chain, { userId, chainGen: p.chainGen, seq: p.seq, hash: p.hash, type: p.event.type, body: p.body, sigs: p.sigs, at: ctx.now, by: userId });
   const base = { userId, chainGen: p.chainGen, seq: p.seq, head: p.hash, updatedAt: ctx.now, linkCount: linkCount + 1 };
   if (e.type === "init" || e.type === "recovery_reset") {
@@ -1566,11 +1576,13 @@ export class E2ee {
 
   /**
    * Stores slots (`sealPassphraseSlot`, `sealRecoveryKeySlot`, `sealPasskeySlot` rows). The first write must hold a
-   * Recovery Key slot. `replace` (rotation in place) also needs `options.recentAuth` to pass when it is set.
+   * Recovery Key slot. Every write (adding a slot too, not only `replace`) needs `options.recentAuth` to pass when it
+   * is set: a stolen session must not fill the vault with slots of its own (they could never open to the chain's
+   * Master Key, but they would crowd out the real ones up to `VAULT_LIMITS.slotsPerUser`).
    */
   putVaultSlots(ctx: HelperWriteCtx, slots: readonly VaultSlotInput[], o: { replace?: boolean } = {}): number {
     const userId = this.self(ctx);
-    if (o.replace === true && this.options.recentAuth && this.options.recentAuth(ctx) !== true) throw forbidden("reauth");
+    if (this.options.recentAuth && this.options.recentAuth(ctx) !== true) throw forbidden("reauth");
     return ctx.runMutation(this.component.vault.put, { userId, slots: slots.map((s) => ({ slot: s.slot, kind: s.kind, data: s.data })), ...(o.replace === true ? { replace: true } : {}) }) as number;
   }
 

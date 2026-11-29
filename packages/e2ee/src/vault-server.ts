@@ -7,10 +7,11 @@
  * - a vault's first write includes a Recovery Key slot (mandatory at creation), and the last Recovery Key slot is
  *   never removed (rotate it by adding the new one first);
  * - at most `VAULT_LIMITS.slotsPerUser` slots of at most `VAULT_LIMITS.slotBytes`; an existing slot id is replaced
- *   only with `replace: true` and the same kind.
+ *   only with `replace: true` and the same kind; a slot id matches `VAULT_SLOT_ID`.
+ * A batch is checked WHOLE before any row is written: a refusal leaves the vault as it was.
  * Internal: `component.ts` registers these handlers.
  */
-import { parseVaultSlot, VAULT_LIMITS, VAULT_SLOT_KINDS } from "./custody/vault.ts";
+import { parseVaultSlot, VAULT_LIMITS, VAULT_SLOT_ID, VAULT_SLOT_KINDS } from "./custody/vault.ts";
 
 type Row = Record<string, unknown> & { _id: string };
 interface Range {
@@ -52,6 +53,7 @@ export function putVaultSlots(ctx: Ctx, userId: string, slots: readonly VaultSlo
   if (slots.length === 0 || slots.length > VAULT_LIMITS.slotsPerUser) throw err.badRequest("slots");
   const seen = new Set<string>();
   for (const s of slots) {
+    if (typeof s.slot !== "string" || !VAULT_SLOT_ID.test(s.slot)) throw err.badRequest("slot");
     if (!(VAULT_SLOT_KINDS as readonly string[]).includes(s.kind) || !(s.data instanceof Uint8Array) || s.data.length > VAULT_LIMITS.slotBytes) throw err.badRequest("slot");
     if (seen.has(s.slot)) throw err.badRequest("slot");
     seen.add(s.slot);
@@ -69,12 +71,16 @@ export function putVaultSlots(ctx: Ctx, userId: string, slots: readonly VaultSlo
   let added = 0;
   for (const s of slots) if (!existing.has(s.slot)) added++;
   if (existing.size + added > VAULT_LIMITS.slotsPerUser) throw err.badRequest("slots");
+  // Every refusal first, then the writes: never a half-written batch.
+  for (const s of slots) {
+    const row = existing.get(s.slot);
+    if (row && !replace) throw err.conflict("slot");
+    if (row && row.kind !== s.kind) throw err.badRequest("kind");
+  }
   for (const s of slots) {
     const row = existing.get(s.slot);
     const doc = { userId, slot: s.slot, kind: s.kind, data: s.data, updatedAt: ctx.now };
     if (!row) db.insert(TABLE, doc);
-    else if (!replace) throw err.conflict("slot");
-    else if (row.kind !== s.kind) throw err.badRequest("kind");
     else db.replace(row._id, doc);
   }
   return existing.size + added;

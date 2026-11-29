@@ -14,11 +14,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createBackup, memoryBackupSink, resealRow, restoreBackup } from "../../src/backup.ts";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
 import { concat, hmacSha256, randomBytes, sha256 } from "../../src/crypto/index.ts";
-import { sealPasskeySlot, sealPassphraseSlot, setupEncryptedAccount, unlockVault, unlockWithPasskey, webLocalSlot, type KeyValueStore, type VaultSlotRow, type WebAuthnCredentials } from "../../src/custody/index.ts";
+import { addDeviceEvent, newDevice, sealPasskeySlot, sealPassphraseSlot, setupEncryptedAccount, unlockVault, unlockWithPasskey, webLocalSlot, type KeyValueStore, type VaultSlotRow, type WebAuthnCredentials } from "../../src/custody/index.ts";
 import { openEnvelope, sealEnvelope } from "../../src/envelope-crypto.ts";
 import { base64url, fromBase64url } from "../../src/grants.ts";
 import { joinPairing, PAIRING_CHANNEL_PREFIX, pairingChannel, startPairing } from "../../src/pairing.ts";
-import { collectSigchainPages, verifyUserSigchain, type SignedLink } from "../../src/sigchain.ts";
+import { collectSigchainPages, signLink, verifyUserSigchain, type SignedLink } from "../../src/sigchain.ts";
 import { errorOf, fakeRunner } from "../custody-helpers.ts";
 
 const GLOBAL = { shard: "global:main" };
@@ -105,16 +105,61 @@ describe("vault.* in e2eeComponent", () => {
     expect(await code(w.put("ana", [await sealPassphraseSlot({ userId: "ana", umk: a.umk, passphrase: PASSPHRASE, now: 3, runner })]))).toBe('E2eeBadRequest:{"what":"slots"}');
   });
 
-  it("replacing or removing slots needs the app's recentAuth when it is set", async () => {
-    let fresh = false;
+  it("every vault write (adding a slot too, not only replacing or removing) needs the app's recentAuth when it is set", async () => {
+    let fresh = true;
     const w = world("replicated", () => fresh);
     const runner = fakeRunner();
     const a = await setupEncryptedAccount({ userId: "ana", now: 1, passphrase: PASSPHRASE, runner });
     await w.put("ana", a.slots);
+    fresh = false;
     expect(await code(w.remove("ana", [a.slots[1]!.slot]))).toBe('E2eeForbidden:{"reason":"reauth"}');
     expect(await code(w.put("ana", [a.slots[1]!], true))).toBe('E2eeForbidden:{"reason":"reauth"}');
+    // A stolen session cannot add slots of its own either.
+    const extra = await sealPassphraseSlot({ userId: "ana", umk: a.umk, passphrase: PASSPHRASE, now: 2, runner });
+    expect(await code(w.put("ana", [extra]))).toBe('E2eeForbidden:{"reason":"reauth"}');
+    expect(await w.slots("ana")).toHaveLength(2);
     fresh = true;
     expect(await w.remove("ana", [a.slots[1]!.slot])).toBe(1);
+  });
+
+  it("a batch is checked whole before any row is written; the slot id's alphabet is enforced by the server", async () => {
+    const w = world("replicated");
+    const runner = fakeRunner();
+    const a = await setupEncryptedAccount({ userId: "ana", now: 1, passphrase: PASSPHRASE, runner });
+    await w.put("ana", a.slots);
+    const fresh = await sealPassphraseSlot({ userId: "ana", umk: a.umk, passphrase: PASSPHRASE, now: 2, runner });
+    // [new, existing] without `replace`: the conflict on the second leaves no trace of the first.
+    expect(await code(w.put("ana", [fresh, a.slots[1]!]))).toBe('E2eeConflict:{"what":"slot"}');
+    expect((await w.slots("ana")).map((s) => s.slot).sort()).toEqual(a.slots.map((s) => s.slot).sort());
+    // Same with a kind change on the second.
+    expect(await code(w.put("ana", [fresh, { ...a.slots[0]!, kind: "passphrase" }], true))).toMatch(/^E2eeBadRequest/);
+    expect(await w.slots("ana")).toHaveLength(2);
+    for (const slot of ["", "a b", "x".repeat(65), "../etc", "ü"]) expect(await code(w.put("ana", [{ ...fresh, slot }]))).toBe('E2eeBadRequest:{"what":"slot"}');
+  });
+
+  it.each(["replicated", "sharded"] as const)("%s: the directory refuses an add_device for a device id already in the generation (revoked too), and a revoke of an unknown device", async (mode) => {
+    const w = world(mode);
+    const a = await setupEncryptedAccount({ userId: "ana", now: 1 });
+    for (const l of a.links) await w.append("ana", l);
+    const master = { suite: a.identity.master.suite, secretKey: a.identity.master.secretKey };
+    const next = async (event: Record<string, unknown>, extra: { suite: "classic" | "pq-hybrid"; secretKey: Uint8Array }[] = []) => {
+      const s = (await w.verified("ana")).state;
+      return signLink({ chain: "user", entity: "ana", chainGen: s.chainGen, seq: s.seq + 1, prevHash: s.head, time: 2, event: event as never, signers: [master, ...extra] });
+    };
+    // The same device id with fresh keys (signed by the master and by the new key: everything else is valid).
+    const twin = newDevice("classic", { deviceId: a.device.deviceId });
+    const dup = await next(addDeviceEvent(twin), [{ suite: "classic", secretKey: twin.signing.secretKey }]);
+    expect(await code(w.append("ana", dup))).toBe('E2eeBadRequest:{"what":"event"}');
+    // Revoke it, then try to bring the id back.
+    await w.append("ana", await next({ type: "revoke_device", deviceId: a.device.deviceId }));
+    const again = await next(addDeviceEvent(twin), [{ suite: "classic", secretKey: twin.signing.secretKey }]);
+    expect(await code(w.append("ana", again))).toBe('E2eeBadRequest:{"what":"event"}');
+    expect(await code(w.append("ana", await next({ type: "revoke_device", deviceId: a.device.deviceId })))).toBe('E2eeBadRequest:{"what":"event"}');
+    expect(await code(w.append("ana", await next({ type: "revoke_device", deviceId: "dev_unknown" })))).toBe('E2eeBadRequest:{"what":"event"}');
+    // The chain the directory holds still verifies.
+    const v1 = await w.verified("ana");
+    expect(v1.state.seq).toBe(3);
+    expect(v1.state.devices.get(a.device.deviceId)!.revoked).toBe(true);
   });
 });
 
