@@ -15,7 +15,7 @@ const root = join(TMP, `e2ee-cli-${process.pid}`);
 mkdirSync(root, { recursive: true });
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-const FNS = ["start", "status", "list", "pause", "resume", "cancel", "step", "commit", "batch", "apply", "applyOne", "appendLegacy", "legacyProofs", "orgLinks", "ktProof", "keyboxes", "scopeKey", "readFile", "writeFile"];
+const FNS = ["start", "status", "list", "pause", "resume", "cancel", "step", "commit", "batch", "apply", "applyOne", "appendLegacy", "legacyProofs", "orgLinks", "userLinks", "userKtProof", "ktProof", "keyboxes", "scopeKey", "readFile", "writeFile"];
 const manifest = {
   schema: {
     tables: {
@@ -28,13 +28,13 @@ const manifest = {
 };
 
 let n = 0;
-function project() {
+function project(m: object = manifest) {
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "app", compatibilityDate: "2026-10-01", environments: { prod: {} } }));
   const p = loadProject(dir);
   mkdirSync(p.generatedDir, { recursive: true });
-  writeFileSync(join(p.generatedDir, "manifest.json"), JSON.stringify(manifest));
+  writeFileSync(join(p.generatedDir, "manifest.json"), JSON.stringify(m));
   return p;
 }
 
@@ -65,6 +65,8 @@ function runner() {
         return ok(j ?? null);
       case "ktProof":
         return ok({ sth: "bundle" });
+      case "userKtProof":
+        return ok({ sth: `user-bundle@${body.shard}` });
       case "list":
         return ok([...jobs].filter(([k]) => k.startsWith(`${body.shard}/`)).map(([, v]) => v));
       case "pause":
@@ -151,7 +153,7 @@ describe("ember e2ee", () => {
     await expect(e2eeMigrate({ ...o, table: "diary", direction: "rekey", keyFile, noKt: true, yes: true })).rejects.toThrow(/--user-field <field>/);
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, as: "bob" })).rejects.toThrow(/the key file's signer is ana's/);
     // Not confirmed: nothing runs.
-    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, confirm: async () => "nope" })).rejects.toThrow(/not confirmed/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:1", confirm: async () => "nope" })).rejects.toThrow(/not confirmed/);
 
     const seen: Array<Record<string, unknown>> = [];
     const added: unknown[] = [];
@@ -180,7 +182,7 @@ describe("ember e2ee", () => {
         return { name: "notes:rekey", direction: "rekey", table: "notes", side: "client", state: "done", run: 1, cursor: "c", batchSize: 50, processed: 3, changed: 3, conflicts: 0, batches: 1 };
       },
     };
-    const outs = await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: fake, clientConcurrency: 2, delayMs: 10 });
+    const outs = await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:1", yes: true, e2ee: fake, clientConcurrency: 2, delayMs: 10 });
     expect(outs).toEqual([{ shard: "org:a", job: expect.objectContaining({ state: "done", changed: 3 }) }]);
     expect(added).toEqual([{ ref: { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 1 }, secret: [7, 7], kem: "x25519" }]);
     expect(seen[0]).toMatchObject({ module: "e2eeMigrate", table: "notes", direction: "rekey", concurrency: 2, delayMs: 10, grants: { grantor: { userId: "ana" } }, legacy: { kt: false } });
@@ -195,7 +197,7 @@ describe("ember e2ee", () => {
 
     // ... also when the run throws.
     const throwing = { ...fake, runClientMigration: async () => Promise.reject(new Error("boom")) };
-    const outs2 = await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: throwing });
+    const outs2 = await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:1", yes: true, e2ee: throwing });
     expect(outs2).toEqual([{ shard: "org:a", job: null, error: "boom" }]);
     expect(cleared).toBe(2);
 
@@ -224,34 +226,65 @@ describe("ember e2ee", () => {
     const changed: E2eeModules = { ...fake, verifyOrgSigchain: (_l, opts) => (verOpts.push(opts), { state: { orgId: "acme" }, status: "policyChanged", policyChange: { chainGen: 1, seq: 7, hash: new Uint8Array(32).fill(1) } }) };
     const logged: string[] = [];
     const hash = Buffer.from(new Uint8Array(32).fill(1)).toString("base64url");
-    await e2eeMigrate({ ...o, log: (l: string) => logged.push(l), table: "notes", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: changed, allDocuments: true, policyModule: "docs", acceptPolicyChange: `1:7:${hash}` });
+    await e2eeMigrate({ ...o, log: (l: string) => logged.push(l), table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:1", yes: true, e2ee: changed, allDocuments: true, policyModule: "docs", acceptPolicyChange: `1:7:${hash}` });
     expect(seen[0]).toMatchObject({ all: true, policyModule: "docs" });
     expect(verOpts[0]).toMatchObject({ acceptPolicyChange: { chainGen: 1, seq: 7 } });
     expect(logged.some((l) => l.includes(`--accept-policy-change 1:7:${hash}`))).toBe(true);
-    await expect(e2eeMigrate({ ...o, table: "notes", direction: "decrypt", keyFile, noKt: true, yes: true, e2ee: fake, allDocuments: true })).rejects.toThrow(/--all-documents is for --direction rekey/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "decrypt", keyFile, noKt: true, minHead: "1:1", yes: true, e2ee: fake, allDocuments: true })).rejects.toThrow(/--all-documents is for --direction rekey/);
     // Checked before the server / client split: a server-side encrypt is never started with it.
     const starts = r.calls.filter((c) => c.fn === "e2eeMigrate:start").length;
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "encrypt", allDocuments: true })).rejects.toThrow(/--all-documents is for --direction rekey/);
     expect(r.calls.filter((c) => c.fn === "e2eeMigrate:start").length).toBe(starts);
 
-    // A device-signed grant's grantor: their chain from the directory (`userLinks`), verified.
+    // A device-signed grant's grantor: without a witness there is no hook (the runner stops on such a grant, or drops
+    // it when opted in): the server's copy of the user chain alone could stop before a `revoke_device`.
     seen.length = 0;
+    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:1", yes: true, e2ee: fake });
+    expect((seen[0]!.grants as { grantorChain?: unknown }).grantorChain).toBeUndefined();
+    // With the witness: the chain from the directory (`userLinks`), verified with Key Transparency against the
+    // directory's log (`userKtProof`, in global:main for a replicated directory), strict; uncovered links stop it.
     const userCalls: unknown[] = [];
+    let pending = 0;
     const withUsers: E2eeModules = {
-      ...fake,
+      ...withKt,
+      verifyOrgWithKt: async () => ({ state: { orgId: "acme" }, ktStatus: "verified", pendingLinks: 0 }),
       collectSigchainPages: async (chain, fetchPage) => (chain === "user" ? (await fetchPage(1).catch(() => null), { links: ["l1"] }) : { links: [] }),
-      verifyUserSigchain: (links, opts) => (userCalls.push({ links, opts }), { state: { userId: opts.userId } }),
+      verifyUserWithKt: async (links, opts, kt) => (userCalls.push({ links, opts, kt }), { state: { userId: opts.userId }, pendingLinks: pending, ktStatus: "verified" }),
     };
-    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: withUsers });
+    seen.length = 0;
+    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", yes: true, e2ee: withUsers });
     const chainOf = (seen[0]!.grants as { grantorChain?: (u: string) => Promise<unknown> }).grantorChain!;
     expect(await chainOf("bob")).toEqual({ userId: "bob" });
-    expect(userCalls[0]).toMatchObject({ links: ["l1"], opts: { userId: "bob", verificationMode: "tofu-alert" } });
-    expect(r.calls.find((c) => c.fn === "e2eeMigrate:userLinks")).toMatchObject({ args: { userId: "bob", fromSeq: 1 }, as: "ana" });
-    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: fake, acceptPolicyChange: "nope" })).rejects.toThrow(/--accept-policy-change must be/);
+    expect(userCalls[0]).toMatchObject({ links: ["l1"], opts: { userId: "bob", verificationMode: "strict" }, kt: { bundle: { sth: "user-bundle@global:main" }, logId: "users", witness: { url: "https://w.example" }, verificationMode: "strict" } });
+    expect(r.calls.find((c) => c.fn === "e2eeMigrate:userLinks")).toMatchObject({ shard: "org:a", args: { userId: "bob", fromSeq: 1 }, as: "ana" });
+    pending = 1;
+    await expect(chainOf("bob")).rejects.toThrow(/does not cover yet/);
+    // A sharded directory (the app declares e2ee_dir): bob's chain and its log are read in e2ee_dir:bob.
+    const ps = project({ ...manifest, schema: { ...manifest.schema, shards: { e2ee_dir: { key: { kind: "string" } } } } });
+    seen.length = 0;
+    pending = 0;
+    await e2eeMigrate({ ...o, project: ps, table: "notes", direction: "rekey", keyFile: unpinned, witness: "https://w.example", yes: true, e2ee: withUsers });
+    await (seen[0]!.grants as { grantorChain: (u: string) => Promise<unknown> }).grantorChain("bob");
+    expect(r.calls.filter((c) => c.fn === "e2eeMigrate:userLinks").at(-1)).toMatchObject({ shard: "e2ee_dir:bob" });
+    expect(userCalls.at(-1)).toMatchObject({ kt: { bundle: { sth: "user-bundle@e2ee_dir:bob" }, logId: "users:bob" } });
+
+    // Pin only: rekey / upgrade-pq / decrypt need --min-head (a server can serve exactly the pinned prefix).
+    for (const direction of ["rekey", "upgrade-pq", "decrypt"] as const) await expect(e2eeMigrate({ ...o, table: "notes", direction, keyFile, noKt: true, yes: true, e2ee: fake })).rejects.toThrow(/--min-head <chainGen>:<seq>/);
+    for (const minHead of ["1", "0:3", "1:x", "1:2:3"]) await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead, yes: true, e2ee: fake })).rejects.toThrow(/--min-head must be/);
+    seen.length = 0;
+    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, revoke: ["g1", "user:cy"], dropUnreachableGrants: "notes" });
+    expect(seen[0]).toMatchObject({ minHead: { chainGen: 1, seq: 42 }, grants: { revoke: ["g1", "user:cy"], dropUnreachable: true } });
+    // Dropping grants takes the table name as its typed confirmation.
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, dropUnreachableGrants: "yes" })).rejects.toThrow(/takes the table name/);
+    // A run that stops on a grant: the job's reason (its gid and document) is in the error.
+    r.jobs.set("org:a/notes:rekey", { name: "notes:rekey", direction: "rekey", table: "notes", side: "client", state: "failed", run: 2, cursor: null, batchSize: 50, processed: 0, changed: 0, conflicts: 0, batches: 1, lastError: "E2eeMigrationFailed: recipient: grant g9 of document notes_1" });
+    const outs3 = await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: throwing });
+    expect(outs3[0]!.error).toBe("boom (E2eeMigrationFailed: recipient: grant g9 of document notes_1)");
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:1", yes: true, e2ee: fake, acceptPolicyChange: "nope" })).rejects.toThrow(/--accept-policy-change must be/);
 
     // A "user" table with --user-field: the scope from the document; its blind indexes are recomputed.
     seen.length = 0;
-    await e2eeMigrate({ ...o, table: "diary", direction: "rekey", keyFile, noKt: true, yes: true, e2ee: fake, userField: "owner" });
+    await e2eeMigrate({ ...o, table: "diary", direction: "rekey", keyFile, noKt: true, minHead: "1:1", yes: true, e2ee: fake, userField: "owner" });
     expect((seen[0]!.userScope as (d: object) => string)({ owner: "u_1" })).toBe("user:u_1");
     expect(seen[0]!.blindIndexes).toEqual({ t: { field: "text", normalize: "exact" } });
   });

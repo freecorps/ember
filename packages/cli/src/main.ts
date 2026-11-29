@@ -172,9 +172,9 @@ Commands:
                                           Stop it after the current batch (run again to resume)
   e2ee migrate --table T --direction encrypt|decrypt|rekey|upgrade-pq|reshape-fields|reseal-scope
                [--shard kind:key | --all [--kind org]] [--batch-size N] [--restart] [--wait [--wait-timeout s]]
-               [--key-file F [--witness URL | --no-kt] [--pin-file P] [--accept-policy-change G:S:H]
-                [--user-field f] [--policy-module m] [--all-documents] [--as userId]
-                [--concurrency-docs N] [--delay-ms N] [--yes]]
+               [--key-file F [--witness URL | --no-kt --min-head G:S] [--pin-file P] [--accept-policy-change G:S:H]
+                [--user-field f] [--policy-module m] [--all-documents] [--revoke gid|target]...
+                [--drop-unreachable-grants T] [--as userId] [--concurrency-docs N] [--delay-ms N] [--yes]]
                [--module m] [--env name | --url URL] [--admin-token T]
                                           Data migration of an .e2ee() table (@freecorps/ember-e2ee/migrations; the
                                           app exports E2eeMigrations.functions() from an ember/ module). encrypt of
@@ -187,16 +187,25 @@ Commands:
                                           grants that prove the old DEK re-encapsulated, the rest dropped, #k= links
                                           revoked), upgrade-pq, reshape-fields, reseal-scope (hpke-* ->
                                           scope-aes-gcm). The org chain is verified against the key file's pin (or
-                                          --pin-file) or with the witness: never taken from the server alone. Content
-                                          from the server is published in a signed legacy_import and witnessed
-                                          (--witness) before it is written; --no-kt only without a KT log.
+                                          --pin-file) or with the witness: never taken from the server alone. With
+                                          --witness the run waits until the witness covers every link served; a pin
+                                          alone needs --min-head G:S (the org head you know: after the removal and
+                                          rotation to honor) for rekey, upgrade-pq and decrypt. Content from the
+                                          server is published in a signed legacy_import and witnessed (--witness)
+                                          before it is written; --no-kt only without a KT log (never for a strict
+                                          org). --revoke: grants you revoked (gid, user:<id>, scope:<s>:<epoch>):
+                                          always dropped (else the server's revocation list is trusted). A grant
+                                          whose recipient cannot be reached, or a device grant whose grantor's chain
+                                          cannot be verified with --witness, stops the run (its gid in the job's
+                                          error) unless --drop-unreachable-grants <table> (they lose access).
                                           --user-field: the field naming each document's user (scope "user").
                                           --policy-module: the app's policy module of the table (decrypt).
                                           --accept-policy-change: confirm the signed policy change the run printed.
                                           --all-documents (rekey): also documents already under the current epoch
                                           (--all selects shards). --witness verifies in strict mode.
                                           Done = a full pass over the table found nothing to do, as the shard
-                                          reports it. Asks for the table name (or --yes)
+                                          reports it; migrate on a done job runs a fresh pass. Asks for the table
+                                          name (or --yes)
   e2ee status [--table T --direction D] [--shard kind:key | --all [--kind org]] [--json]
                                           Jobs per shard (read, written, CAS retries, batches); with a table, exits
                                           1 unless done on every shard
@@ -846,6 +855,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           "accept-policy-change": { type: "string" },
           "policy-module": { type: "string" },
           "all-documents": { type: "boolean" },
+          "min-head": { type: "string" },
+          revoke: { type: "string", multiple: true },
+          "drop-unreachable-grants": { type: "string" },
           "user-field": { type: "string" },
           as: { type: "string" },
           "concurrency-docs": { type: "string" },
@@ -904,6 +916,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values["accept-policy-change"] ? { acceptPolicyChange: values["accept-policy-change"] } : {}),
         ...(values["policy-module"] ? { policyModule: values["policy-module"] } : {}),
         ...(values["all-documents"] ? { allDocuments: true } : {}),
+        ...(values["min-head"] ? { minHead: values["min-head"] } : {}),
+        ...(values.revoke?.length ? { revoke: values.revoke.flatMap((r) => r.split(",")).map((r) => r.trim()).filter(Boolean) } : {}),
+        ...(values["drop-unreachable-grants"] !== undefined ? { dropUnreachableGrants: values["drop-unreachable-grants"] } : {}),
         ...(values["user-field"] ? { userField: values["user-field"] } : {}),
         ...(values["concurrency-docs"] ? { clientConcurrency: Math.max(1, num("concurrency-docs") || 4) } : {}),
         ...(values["delay-ms"] ? { delayMs: Math.max(0, num("delay-ms") || 0) } : {}),

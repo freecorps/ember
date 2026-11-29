@@ -16,7 +16,12 @@
 //     "signer": { "suite": "classic" | "pq-hybrid", "secretKey": "<base64url>" },
 //     "pin": <pinToJSON(...) of the org chain> }
 // The org chain the run acts on is verified against that pin (or --pin-file), or with Key Transparency against
-// --witness; a chain the server serves with neither is refused (it would pick the members the grants go to).
+// --witness; a chain the server serves with neither is refused (it would pick the members the grants go to). A pin
+// alone does not say the view is current (a server can serve exactly the pinned prefix): rekey, upgrade-pq and
+// decrypt then need --min-head <chainGen>:<seq>, the head the operator knows (e.g. after the remove_member +
+// rotate_org_epoch they must honor); with --witness the run waits until the witness covers every link served.
+// A device-signed grant is kept only when its grantor's user chain verifies with Key Transparency (--witness, and
+// the app's `userKtProof`); otherwise the run stops on it (or drops it: --drop-unreachable-grants <table>).
 
 import { readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -98,6 +103,18 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
   policyModule?: string;
   /** `rekey`: every document, also those already under the current epoch (retroactive revocation, blind indexes). */
   allDocuments?: boolean;
+  /**
+   * Client-side runs: the org head the operator knows the chain reached (`<chainGen>:<seq>`): a verified view short of
+   * it is refused. Required for rekey / upgrade-pq / decrypt without --witness.
+   */
+  minHead?: string;
+  /** Client-side runs: grants the operator revoked (gid, or target `user:<id>` / `scope:<scope>:<epoch>`): always dropped. */
+  revoke?: string[];
+  /**
+   * Client-side runs: drop the grants the run cannot carry over (an unreachable recipient, a device grant whose
+   * grantor chain cannot be verified) instead of stopping. The typed confirmation: the table name.
+   */
+  dropUnreachableGrants?: string;
   /** Client-side runs of a `scope: "user"` table: the document field holding its user (`user:<doc[field]>`). */
   userField?: string;
   /** Client-side throttling: documents transformed at once, pause between batches (ms). */
@@ -113,12 +130,12 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
 /** The parts of `@freecorps/ember-e2ee` the client side uses (structural: loaded at run time from the project). */
 export type E2eeModules = {
   runClientMigration(o: Record<string, unknown>): Promise<E2eeJob>;
-  E2eeKeyring: new () => { addScope(ref: { orgId: string; chainGen: number; scope: string; epoch: number }, secret: Uint8Array, kem: string): void; clear?(): void };
+  E2eeKeyring: new () => { addScope(ref: { orgId: string; chainGen: number; scope: string; epoch: number }, secret: Uint8Array, kem: string): void; clear(): void };
   collectSigchainPages(chain: "org" | "user", fetchPage: (fromSeq: number) => Promise<unknown>): Promise<{ links: unknown[] } | null>;
-  verifyUserSigchain?(links: unknown[], o: Record<string, unknown>): { state: unknown };
   verifyOrgSigchain(links: unknown[], o: Record<string, unknown>): unknown;
   pinFromJSON(x: unknown): unknown;
   verifyOrgWithKt?(links: unknown[], o: Record<string, unknown>, kt: Record<string, unknown>): Promise<unknown>;
+  verifyUserWithKt?(links: unknown[], o: Record<string, unknown>, kt: Record<string, unknown>): Promise<{ state: unknown; pendingLinks: number; ktStatus: string }>;
   httpWitness?(url: string): unknown;
 };
 
@@ -288,6 +305,9 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
   if (o.direction === "decrypt" && t.mode === "required") throw new Error(`--direction decrypt: ${o.table} is .e2ee({ mode: "required" }): deploy it as "optional" first (--allow-e2ee-downgrade)`);
   // Before the server / client split: an invalid flag never starts a job.
   if (o.allDocuments && o.direction !== "rekey") throw new Error("--all-documents is for --direction rekey");
+  const minHead = o.minHead !== undefined ? parseMinHead(o.minHead) : undefined;
+  if (o.dropUnreachableGrants !== undefined && o.dropUnreachableGrants !== o.table) throw new Error(`--drop-unreachable-grants takes the table name as its confirmation (--drop-unreachable-grants ${o.table}): those grants' recipients lose access to the items (re-share)`);
+  if (o.revoke?.some((r) => typeof r !== "string" || !r.length)) throw new Error("--revoke takes a grant id or a target (user:<id>, scope:<scope>:<epoch>)");
   const side = e2eeSide(t, o.direction, o.keyFile);
   if (o.direction === "encrypt" && side === "client" && !t.wkms.includes("scope-aes-gcm"))
     throw new Error(t.wkms.some((w) => w.startsWith("hpke-")) ? `${o.table} accepts no scope-aes-gcm: encrypt it on the server (without --key-file)` : `${o.table} accepts neither scope-aes-gcm nor an hpke-* mode: add one to .e2ee({ wkms }) first`);
@@ -321,9 +341,16 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
   const pinJson = keys.pin ?? (o.pinFile ? readPinFile(o.pinFile) : undefined);
   // Fail closed: with neither a pin nor a witness, the chain would be whatever the server serves (TOFU).
   if (pinJson === undefined && !o.witness) throw new Error("the org chain needs a trust anchor: a pin (\"pin\" in the key file, or --pin-file <file>) or a Key Transparency witness (--witness <url>)");
+  // A pin says the chain is the org's, not that it is current: a server can serve exactly the pinned prefix (before a
+  // remove_member / rotate_org_epoch, or a set_policy that encrypts the table again).
+  if (!o.witness && !minHead && (o.direction === "rekey" || o.direction === "upgrade-pq" || o.direction === "decrypt"))
+    throw new Error(`--direction ${o.direction} without --witness acts on whatever prefix of the org chain the server serves: pass --min-head <chainGen>:<seq> (the org head you know it reached, e.g. after the removal and rotation it must honor), or verify with --witness <url>`);
   await confirmed(o);
   const e2ee = o.e2ee ?? (await loadE2ee(o.project.dir));
   if (o.witness && (!e2ee.httpWitness || !e2ee.verifyOrgWithKt)) throw new Error("--witness: the installed @freecorps/ember-e2ee does not export httpWitness / verifyOrgWithKt (upgrade it)");
+  // The directory: `sharded` when the app declares the `e2ee_dir` shard kind (a user's chain lives in e2ee_dir:<userId>).
+  const sharded = Object.hasOwn((manifest.schema.shards ?? {}) as Record<string, unknown>, "e2ee_dir");
+  const hasFn = (name: string) => manifest.functions.some((f) => !f.component && f.name === fn(name));
   const keyring = new e2ee.E2eeKeyring();
   const secrets: Uint8Array[] = [];
   const signer = { suite: keys.signer.suite, secretKey: fromB64url(keys.signer.secretKey) };
@@ -390,15 +417,28 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
           ...(blindIndexes ? { blindIndexes } : {}),
           ...(o.policyModule ? { policyModule: o.policyModule } : {}),
           ...(o.allDocuments ? { all: true } : {}),
+          ...(minHead ? { minHead } : {}),
           grants: {
             grantor: { userId: keys.userId, signer },
-            // A device-signed grant is checked against its grantor's user chain (the directory's copy; `verifyGrant`
-            // binds it to the Master Identity Key the verified org chain signed, so a forged one signs nothing).
-            ...(e2ee.verifyUserSigchain
+            ...(o.revoke?.length ? { revoke: o.revoke } : {}),
+            ...(o.dropUnreachableGrants !== undefined ? { dropUnreachable: true } : {}),
+            // A device-signed grant is checked against its grantor's user chain, verified with Key Transparency
+            // against the witness (`verifyGrant` then binds it to the Master Identity Key the verified org chain
+            // signed): the server's copy alone could stop before a `revoke_device`. Without a witness (or without the
+            // directory's log) there is no hook: the runner stops on such a grant (or drops it, opted in).
+            ...(witness && e2ee.verifyUserWithKt && hasFn("userKtProof")
               ? {
                   grantorChain: async (userId: string) => {
-                    const got = await e2ee.collectSigchainPages("user", (fromSeq) => call(fn("userLinks"), { userId, fromSeq }));
-                    return got ? e2ee.verifyUserSigchain!(got.links, { userId, verificationMode: "tofu-alert" }).state : null;
+                    const dirShard = sharded ? `e2ee_dir:${userId}` : shard;
+                    const logShard = sharded ? `e2ee_dir:${userId}` : "global:main";
+                    const at = <T>(where: string, name: string, a: Record<string, unknown>) => adminCall<T>({ ...o, as }, name, a, where);
+                    const got = await e2ee.collectSigchainPages("user", (fromSeq) => at(dirShard, fn("userLinks"), { userId, fromSeq }));
+                    const bundle = await at<unknown>(logShard, fn("userKtProof"), { userId });
+                    if (!got || bundle === null || bundle === undefined) return null;
+                    const v = await e2ee.verifyUserWithKt!(got.links, { userId, verificationMode: "strict" }, { bundle, logId: sharded ? `users:${userId}` : "users", witness, verificationMode: "strict" });
+                    // Links the witness does not cover yet may hold a `revoke_device`: never acted on.
+                    if (v.ktStatus !== "verified" || v.pendingLinks !== 0) throw new Error(`${userId}'s user chain has links the Key Transparency witness does not cover yet (a device grant of theirs cannot be checked): run again once the log has mapped them`);
+                    return v.state;
                   },
                 }
               : {}),
@@ -409,17 +449,27 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
         });
         outs.push({ shard, job });
       } catch (e) {
-        outs.push({ shard, job: null, error: (e as Error).message });
+        // The job's own reason when the run recorded one (e.g. the grant and document that stopped it).
+        const job = await call<E2eeJob | null>(fn("status"), { table: o.table, direction: o.direction }).catch(() => null);
+        const why = job?.state === "failed" && job.lastError ? ` (${job.lastError})` : "";
+        outs.push({ shard, job: null, error: `${(e as Error).message}${why}` });
       }
     }
   } finally {
     // The secrets leave memory whatever happened (the keyring's copies, the decoded ones, the signing key).
-    keyring.clear?.();
+    keyring.clear();
     for (const x of secrets) x.fill(0);
     signer.secretKey.fill(0);
   }
   print(o, outs);
   return outs;
+}
+
+/** `--min-head <chainGen>:<seq>`: the org head the operator knows the chain reached. */
+function parseMinHead(text: string): { chainGen: number; seq: number } {
+  const m = /^([1-9]\d{0,14}):([1-9]\d{0,14})$/.exec(text.trim());
+  if (!m) throw new Error("--min-head must be <chainGen>:<seq> (the org chain head you know it reached, e.g. 1:42)");
+  return { chainGen: Number(m[1]), seq: Number(m[2]) };
 }
 
 /** `--accept-policy-change <chainGen>:<seq>:<hash base64url>`: the one signed policy link the operator confirmed. */
