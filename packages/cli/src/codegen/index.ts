@@ -282,7 +282,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
     }
   }
   // e2ee.js once the return types are known (a query's tables come from them).
-  generated.set("e2ee.js", e2eeJs(manifest, new Map([...infos].map(([n, i]) => [n, i.returns]))));
+  generated.set("e2ee.js", e2eeJs(manifest, new Map([...infos].map(([n, i]) => [n, i.returns])), named));
   const rendered = apiDts(manifest, infos, known, out, named);
   generated.set("api.d.ts", rendered.text);
   generated.set("api.d.ts.map", rendered.map);
@@ -1153,18 +1153,37 @@ export declare const argShapes: Readonly<Record<string, object>>;
 /**
  * `e2ee.js`: what the E2EE client plugin needs of the schema (`E2eeClientManifest`: the `.e2ee()` tables, the
  * `mutation({ e2ee })` functions of the app, not of its components, and the public queries whose return type names
- * "required" tables: from `returns:` or the type `returns` (name → printed type) inferred). Data only, safe for
- * clients; empty without `.e2ee()`.
+ * "required" tables: from `returns:` or the type `returns` (name → printed type) inferred, read through the `named`
+ * types it refers to, transitively: a query returning `Inbox` where `export type Inbox = { page: Doc<"t">[] }` lists
+ * `t`). Data only, safe for clients; empty without `.e2ee()`.
  */
-export function e2eeJs(manifest: EmberManifest, returns: ReadonlyMap<string, string> = new Map()): string {
+export function e2eeJs(manifest: EmberManifest, returns: ReadonlyMap<string, string> = new Map(), named: readonly NamedType[] = []): string {
   const tables = Object.fromEntries(Object.entries(manifest.schema.tables as Record<string, { idPrefix: string; document: ObjectShape; e2ee?: E2eeManifest }>).filter(([name]) => !name.includes("$")));
   const fns = manifest.functions.filter((f) => f.type === "mutation" && f.component === undefined && !f.name.startsWith("@"));
+  const defs = new Map(named.map((n) => [n.name, n.text]));
   const queries = Object.fromEntries(
-    manifest.functions.filter((f) => f.type === "query" && f.visibility === "public" && f.component === undefined && !f.name.startsWith("@")).map((f) => [f.name, returnTables(f.returns, f.returns ? undefined : returns.get(f.name))]),
+    manifest.functions.filter((f) => f.type === "query" && f.visibility === "public" && f.component === undefined && !f.name.startsWith("@")).map((f) => {
+      const printed = f.returns ? undefined : returns.get(f.name);
+      return [f.name, returnTables(f.returns, printed === undefined ? undefined : withNamed(printed, defs))];
+    }),
   );
   return `${HEADER}// The E2EE client plugin's view of the schema (@freecorps/ember-e2ee/client: \`e2eeClient({ manifest: e2eeManifest })\`).
 export const e2eeManifest = ${JSON.stringify(e2eeClientManifest(tables, fns, queries), null, 2)};
 `;
+}
+/** `printed` followed by the definitions of the named types it reaches (transitively, each once): what `returnTables` scans. */
+function withNamed(printed: string, defs: ReadonlyMap<string, string>): string {
+  if (!defs.size) return printed;
+  const parts = [printed];
+  const seen = new Set<string>();
+  for (let i = 0; i < parts.length; i++)
+    for (const [w] of parts[i]!.matchAll(/[A-Za-z_$][\w$]*/g)) {
+      const t = defs.get(w);
+      if (t === undefined || seen.has(w)) continue;
+      seen.add(w);
+      parts.push(t);
+    }
+  return parts.join("\n");
 }
 const E2EE_DTS = `${HEADER}import type { E2eeClientManifest } from "@freecorps/ember-server";
 

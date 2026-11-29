@@ -62,6 +62,17 @@ export const subjects = query({
   handler: (ctx) => ctx.db.query("notes").collect().map((n) => (n._e2ee ? null : n.subject)),
 });
 
+// A query whose inferred return type is a named alias (printed by name in api.d.ts): its tables are still found,
+// through the aliases it refers to (CodeRabbit).
+export type InboxPage = { page: Doc<"sealed">[] };
+export type InboxBox = { inbox: InboxPage; count: number };
+export const aliased = query({
+  handler: (ctx): InboxBox => {
+    const page = ctx.db.query("sealed").collect();
+    return { inbox: { page }, count: page.length };
+  },
+});
+
 // The generated (client) types: the stored document, and the decrypted one.
 type Sealed = Doc<"sealed">;
 assert<Equal<Sealed["_e2ee"], E2eeEnvelope>>();
@@ -174,7 +185,9 @@ describe("codegen: .e2ee() tables", () => {
     expect(e2eeManifest.functions).toEqual({ "mail:send": { table: "sealed", fields: ["subject", "body"], id: "id" }, "mail:note": { table: "notes", fields: ["subject", "body"] } });
     // The queries returning documents of a "required" table (inferred `Doc<"sealed">[]`, a `returns:` with `_id:
     // v.id("sealed")`); `subjects` reads "optional" notes only, so it is not listed.
-    expect((e2eeManifest as { queries?: unknown }).queries).toEqual({ "mail:inbox": ["sealed"], "mail:one": ["sealed"] });
+    // `aliased` returns `InboxBox` (named), which holds `InboxPage`, which holds `Doc<"sealed">[]`.
+    expect(gen("api.d.ts")).toMatch(/aliased[^\n]*InboxBox/);
+    expect((e2eeManifest as { queries?: unknown }).queries).toEqual({ "mail:aliased": ["sealed"], "mail:inbox": ["sealed"], "mail:one": ["sealed"] });
     expect(gen("e2ee.d.ts")).toContain("export declare const e2eeManifest: E2eeClientManifest;");
   });
 

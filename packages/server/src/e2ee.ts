@@ -463,7 +463,8 @@ export function e2eeClientManifest(
 
 /**
  * The tables whose documents a return type holds (for `E2eeClientManifest.queries`): from a `returns:` shape, every
- * object with `_id: v.id("t")`; from an inferred type as codegen prints it, every `Doc<"t">` / `Id<"t">` of an `_id`.
+ * object with `_id: v.id("t")`; from an inferred type as codegen prints it, every `Doc<"t">` / `Id<"t">` of an `_id`
+ * (codegen appends the definitions of the named types the printed type refers to, so aliases are read through).
  */
 export function returnTables(returns: Shape | undefined, printed?: string): string[] {
   const out = new Set<string>();
