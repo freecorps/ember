@@ -543,34 +543,50 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
 - **`encrypt` on the server** seals each document in clear to the scope's public key (`hpke-*`), and its `v.file()`
   blobs too (read from R2, sealed in 1 MiB chunks bound to the document, stored as new objects; the plaintext blobs
   lose their refcount and the GC takes them). Each batch is written with a compare-and-set on the document's digest:
-  an edit made while the batch was being sealed is never overwritten (the batch is read again). `hpke-*` content
-  never counts as written by a member: a `scope-aes-gcm` table then needs `--direction reseal-scope`, or encrypt it
-  client-side from the start (`--key-file`).
+  an edit made while the batch was being sealed is never overwritten. The mode follows each scope's key (X25519 or
+  X-Wing). `hpke-*` content never counts as written by a member: a `scope-aes-gcm` table then needs
+  `--direction reseal-scope`, or encrypt it client-side from the start (`--key-file`). A step lost to an eviction is
+  picked up again by `resume` (or `migrate`) once its 15-minute lease ran out.
+- **Done** means a full pass over the table found nothing to do: a batch that wrote or lost a compare-and-set makes
+  the table read again from the start (a document an offline client wrote behind the cursor is caught), up to 5
+  passes, then the job fails (resumable). It is what the shard reports: the runner cannot see a document the server
+  withholds.
 - **The client side** (`runClientMigration`, what the CLI runs with `--key-file`): `decrypt` ("optional" tables),
   `rekey` (a new epoch and a NEW DEK per document), `upgrade-pq` (X25519 epochs → the X-Wing one), `reshape-fields`
   (the payload follows the schema's encrypted fields), `reseal-scope` (`hpke-*` → `scope-aes-gcm`), `encrypt` into
-  `scope-aes-gcm`. Each write compares the `kc` it read. Shared items keep working: every re-seal re-encapsulates the
-  new DEK for the grants whose target is still authorized (same `gid`), deletes the others (a tombstone keeps
-  `grantsVersion` monotonic) and revokes the `#k=` links (their key never reached the runner: issue a new link), in
-  the same mutation as the new envelope.
+  `scope-aes-gcm`. Each write compares the `kc` it read. `decrypt` runs only where the org's signed policy leaves the
+  table's module in clear (`set_policy` first). Blind indexes are recomputed for the new envelope (from the schema).
+  Shared items keep working: every re-seal re-encapsulates the new DEK for the grants that prove they were made with
+  the item's old DEK (every grant made by this version carries that proof; an older one only for a scope target)
+  and whose target is still authorized (same `gid`; a scope grant moves to the scope's current epoch), deletes the
+  others (a tombstone keeps `grantsVersion` monotonic: re-share what was dropped) and revokes the `#k=` links (their
+  key never reached the runner: issue a new link), in the same mutation as the new envelope. A grant to another org's
+  user stops the run unless the library caller passes `grants.recipient` (the CLI cannot reach them: revoke or
+  re-share it first). `decrypt` drops the item's grants.
 - **Provenance:** content the server held (plaintext, `hpke-*`, or already from a `legacy_import`) is published in a
   signed `legacy_import` BEFORE it is written, and the run waits for the Key Transparency witness to cover it
-  (`--witness`; `--no-kt` only without a witness, where readers never show `"member"` anyway). Readers then classify
-  it `"legacy-import"`, never `"member"`: wire `legacyProofs` of `e2eeClient` to the `legacyProofs` function.
-- **The key file** holds the scope secrets of every epoch to read and the current ones to seal, and the chain admin's
-  signing key (it signs the imports and the grants): `{ version: 1, orgId, chainGen, userId, scopes: [{ scope,
-  epoch, kem, secret }], signer: { suite, secretKey }, pin? }`, base64url. Keep it offline; the run zeroes the signer.
+  (`--witness`; `--no-kt` only for an org without a KT log: refused when it has one). The same goes for an `hpke-*`
+  file chunk inside a member document and for whatever a custom `reshape` returns. Readers then classify it
+  `"legacy-import"`, never `"member"`: wire `legacyProofs` of `e2eeClient` to the `legacyProofs` function.
+- **The key file** holds the scope secrets of every epoch to read and the current ones to seal, the chain admin's
+  signing key (it signs the imports and the grants) and the org chain's pin: `{ version: 1, orgId, chainGen, userId,
+  scopes: [{ scope, epoch, kem, secret }], signer: { suite, secretKey }, pin }`, base64url, mode 0600 (refused when
+  others can read it). Keep it offline; the run zeroes every key when it ends. The org chain is checked against that
+  pin (or `--pin-file`), or with the witness (`--witness`): never taken from the server alone. A `scope: "user"`
+  table needs `--user-field <field>` (the document field naming its user).
 
 **`ember deploy` guards.** With `.e2ee()` tables, every shard plans the new schema against its documents before
 anything is uploaded, and the deploy stops on an `.e2ee()` refusal with the count per shard:
 
 | Change, with documents | Without a flag | Relaxed by |
 |---|---|---|
-| `mode: "required"` → `"optional"` | `E2eeDowngradeError` | `--allow-e2ee-downgrade` |
+| `mode: "required"` → `"optional"`, or a field leaving `.e2ee()` for clear | `E2eeDowngradeError` | `--allow-e2ee-downgrade` |
 | a mode dropped from `wkms` | refused | `--allow-e2ee-downgrade` (those documents stop opening: keep the mode, re-seal, then drop it) |
-| encrypted fields, scope, the last file field, a blind index | refused | `--allow-e2ee-migration`, then `migrate --direction reshape-fields` / `rekey` |
+| an encrypted field removed or retyped, a blind index | refused | `--allow-e2ee-migration`, then `migrate --direction reshape-fields` (a blind index: `rekey --all` recomputes them) |
+| the scope | refused | never: the runners seal under the schema's scope; `decrypt` first (mode `"optional"`), or a new table |
+| the last file field | refused | never: remove the documents' file references first |
 | `"required"` over documents in clear | refused | never: `migrate --direction encrypt` first |
-| `.e2ee()` removed over encrypted documents | refused | never: `migrate --direction decrypt` first |
+| `.e2ee()` removed over encrypted documents (also in two deploys, and checked when only the deployed schema has it) | refused | never: `migrate --direction decrypt` first |
 
 The flag reaches the shards as `EMBER_E2EE_ALLOW`, bound to that schema version: the next deploy never inherits it.
 
