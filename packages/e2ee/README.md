@@ -24,6 +24,9 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/sigchain` | User and org sigchains: `signLink`, `verifyUserSigchain`, `verifyOrgSigchain`, pins, `plaintextAllowed`, `inspectOrg`. | ~40 KiB gzip |
 | `@freecorps/ember-e2ee/keys` | Scope secrets, keyboxes (`sealForMembers`, `openKeybox`), Org Admin Recovery, `E2eeKeyring` (zeroization). | ~36 KiB gzip |
 | `@freecorps/ember-e2ee/grants` | Grants (`createGrant`, `openSharedItem`) and `#k=` links (`createLinkGrant`, `openLink`, `buildLinkUrl`). | ~50 KiB gzip |
+| `@freecorps/ember-e2ee/kt` | Key Transparency for clients: `verifyUserWithKt` / `verifyOrgWithKt` (map proof under a witnessed STH), `httpWitness`, gossip, the formats. | ~45 KiB gzip |
+| `@freecorps/ember-e2ee/kt/witness` | The reference witness (`createReferenceWitness`, `sqlWitnessStorage` for a Durable Object, `witnessHttpHandler`). | |
+| `@freecorps/ember-e2ee/kt/core` | The log engine over any synchronous store (`MemoryKtLog`, Merkle and SMT blocks). | |
 | `@freecorps/ember-e2ee/component` | Server: `e2eeComponent` and the app-side `E2ee` helper. | |
 | `@freecorps/ember-e2ee/auth` | Server: Better Auth roles from the org shard's replicas, `e2eeAuthTriggers`. | |
 | `@freecorps/ember-e2ee` | Everything client-side, plus `sealEnvelope` / `openEnvelope` and the errors. | |
@@ -226,6 +229,52 @@ const url = buildLinkUrl(`https://app.example/s/${gid}`, fragmentKey); // the ke
 
 Contract (tables, functions, costs): `docs/design/contracts.md` ("E2EE").
 
+## Key Transparency (PR 9)
+
+Pinning and QR/SAS catch a server that changes a chain under a client that already knows it. A server that shows
+Alice one chain and Bob another (a split view) is caught by Key Transparency (docs/design/e2ee.md §10): each shard
+that holds chains keeps a Verifiable Map (a sparse Merkle tree: one entry per user / org, the head of its chain)
+and an append-only RFC 6962 log of the map's roots, and signs tree heads (STHs). An independent witness (another
+Worker or account, its own storage) admits an STH only after checking every map transition against the signed
+links, and keeps the highest one. A client trusts a head only when it is proven in the map under an STH the witness
+confirmed.
+
+```ts
+// Install (opt-in: without `kt` nothing runs and no row is written)
+defineApp().use(e2eeComponent, { config: { kt: { batchDelayMs: 2000, witnessUrl: "https://witness.example.com/v1" } } });
+
+// App functions serve the proofs (in the org's shard; the directory's log where the directory is written)
+export const orgProof = query({ shard: { org: fromAuth("org") }, args: { fromSize: v.optional(v.number()) }, handler: (ctx, a) => e2ee.ktOrgProof(ctx, a) });
+
+// Client
+import { httpWitness, orgLogId, verifyOrgWithKt } from "@freecorps/ember-e2ee/kt";
+const witness = httpWitness("https://witness.example.com/v1");
+const r = await verifyOrgWithKt(links, { orgId, pin }, { bundle, logId: orgLogId(orgId), ktPin, witness, verificationMode: "strict" });
+save(r.pin, r.ktPin); // r.ktStatus: "verified" | "unverified-offline" | "no-witness"
+
+// The witness, in its own Worker (a Durable Object with its own SQLite)
+import { createReferenceWitness, sqlWitnessStorage, witnessHttpHandler } from "@freecorps/ember-e2ee/kt/witness";
+const w = createReferenceWitness({ storage: sqlWitnessStorage(ctx.storage.sql, (f) => ctx.storage.transactionSync(f)), idpKeys, logKeys });
+return witnessHttpHandler(w, { base: "/v1", authorize })(request);
+```
+
+- An STH older than the witness's highest is refused, first contact included (`KtSupersededKeyError`); one the
+  witness has not admitted yet is a failed comparison (`KtWitnessRequired { stale }`), fail-closed; two views of
+  one log are `KtSplitViewDetected`; a head not authenticated by signed links is refused by the witness
+  (`KtUnauthenticatedHeadError`) and never stored there.
+- `strict` needs a witness (`KtWitnessRequired { none }`). With the witness down, `strict` fails closed and
+  `tofu-alert` returns `ktStatus: "unverified-offline"` only for a chain already pinned whose root did not change.
+  Without any witness (`tofu-alert` only) a client is protected against rollback and equivocation relative to what
+  it saw, NOT against a split view on first contact: first contact then needs the user-confirmed `acceptRootKeyId`.
+- A new link is trusted after the next batch maps it (`pendingLinks` until then); `ktCovers(result, link)` says
+  whether a witnessed head covers a given link (the provenance check before trusting a recent chain event).
+- User `recovery_reset`: with `kt.idpKeys`, every reset must carry an assertion from the app's IdP
+  (`issueIdpAssertion` after a fresh re-authentication), checked on append and by the witness (`jti` used once,
+  `exp`). That, a witness with the same `idpKeys` and clients verifying with `verifyUserWithKt`, is when
+  `allowUserRecoveryReset` can be turned on (the app's `recentAuth` stays required).
+- In production pin the log keys in the witness (`logKeys`) or let only your relays submit (`authorize`): a
+  submission authenticates itself, but the first one for a log id pins its key.
+
 ## Primitives (`/crypto`)
 
 - `aesGcmSeal` / `aesGcmOpen` (random IV), `aesGcmEncrypt` / `aesGcmDecrypt` (explicit IV, for counters);
@@ -249,7 +298,8 @@ React Native install a polyfill (`react-native-get-random-values` or Expo's); AE
 
 All errors are `defineErrors` application errors (`E2eeInvalidInput`, `E2eeInvalidAad`, `E2eeInvalidEnvelope`,
 `E2eeDecryptFailed`, `E2eeUnsupported`, `E2eeKeyMissing`, `E2eeSignatureInvalid`, `E2eeSigchainInvalid`,
-`E2eeSigchainReset`, `E2eeGrantInvalid`, `E2eeCryptoUnavailable`, `E2eeCryptoFailed`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
+`E2eeSigchainReset`, `E2eeGrantInvalid`, `E2eeCryptoUnavailable`, `E2eeCryptoFailed`, and for Key Transparency
+`KtSplitViewDetected`, `KtSupersededKeyError`, `KtUnauthenticatedHeadError`, `KtWitnessRequired`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
 tokens, and lower-level errors (WebCrypto, noble, a key resolver's) are replaced, never attached as `cause`. The
 error builders are internal (only `e2eeErrors`, `E2EE_ERROR_CODES` and `isE2eeError` are exported). The server
 component has its own (`e2eeComponentErrors`: `E2eeConflict`, `E2eeForbidden`, `E2eeBadRequest`,
