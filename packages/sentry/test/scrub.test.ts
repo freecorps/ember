@@ -236,5 +236,7 @@ describe("E2EE scrubbing at ingest", () => {
       });
       expect(Math.min(...times), h.slice(0, 12)).toBeLessThan(5000);
     }
-  });
+    // The per-input bound above is the linearity check; the test as a whole gets room for a machine running every
+    // workspace's suite at once (`bun run check`: ~17× slower here than alone, where it takes ~3 s).
+  }, 60_000);
 });
