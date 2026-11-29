@@ -550,9 +550,13 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   database's pages are guaranteed clean, not the engine's freed heap. For >100k documents,
   `persistentEncryptedIndex({ blobs: opfsBlobStore(dir), key: deriveSearchIndexKey(secret, { userId, orgId, chainGen }) })`
   in the Worker checkpoints the index to OPFS as AES-256-GCM pages, each write to a new blob, one writer at a time
-  (`fts.openPersistence(key)` after unlock, `fts.checkpoint()` now and then; a reload restores it). Not detected: the
-  whole disk rolled back to an older checkpoint. The index then comes back older, and documents deleted since come
-  back in local search until a delete reaches it (`destroy()` and backfill where that matters).
+  under `navigator.locks` (`fts.openPersistence(key)` after unlock, `fts.checkpoint()` now and then; a reload restores
+  it; a checkpoint built with another tokenizer than the index's is refused: backfill). Without `navigator.locks` saves
+  are last-writer-wins and never remove a blob another writer may name. A cleanup that fails after the manifest is
+  published resolves `{ cleanup: "failed" }` (the next save retries). Not detected: the whole disk rolled back to an
+  older checkpoint. The index then comes back older, and documents deleted since come back in local search until a
+  delete reaches it (a complete feed removes only ids of a snapshot it applied in this session; `destroy()` and
+  backfill where that matters).
 - **Complete search over mixed tables.** The server's `.searchIndex()` covers the documents in clear (its FTS5 skips
   `_e2ee` rows), the local index every encrypted document (the backfill) and the documents in clear the client holds;
   the merge dedups by `_id`, fuses with RRF, re-checks every server hit against the query (a server cannot inject
@@ -568,13 +572,18 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
 - **Mutations sealed before an epoch rotation.** The server refuses them with the epoch guard:
   `export default defineTriggers(e2ee.epochTriggers(schema, { messages: onMessage, ...e2eeAuthTriggers(c.e2ee) }))`
   (every `.e2ee()` table, the guard first, your triggers kept) → `E2eeStaleEpoch { scope, epoch, current }`. Any
-  write whose `_e2ee` is not byte-identical to the stored one is checked. **Without the guard, writes sealed under a
+  write whose `_e2ee` is not byte-identical to the stored one is checked; one naming a scope the org's chain does not
+  publish (not `user:<id>`) is refused (`E2eeBadRequest { what: "scope" }`). **Without the guard, writes sealed under a
   superseded epoch are accepted**: never spread `epochTriggers` next to other triggers (one key replaces the other);
   `ember codegen` warns about an `.e2ee()` table without it. A mutation restored after a restart is revalidated when
   the client is unlocked by then (sealed again under the current epoch with the same `mid`), or, refused by the
   server, parked durably and sealed again once the SAME user unlocks (`e2eeRestoredMutations({ storage, verifyOrg })`:
   another user's unlock drops it, `E2eePolicyRefused { identity }`; a server epoch newer than the client's verifies
-  the org first). One that cannot be sealed again (a removed member) is dropped and handed to `onRefused`
+  the org first; refused as stale again, it is resent, up to 3 times per logical mutation). At most once across a
+  crash: the parked copy is marked in flight before each send and kept until the server answers, the resend's record
+  links it, and a restart that finds both drops the copy (one marked without its resend may have run:
+  `E2eePolicyRefused { replay }`). Another user's records are left alone at load. Pass the client's own `storage`.
+  One that cannot be sealed again (a removed member) is dropped and handed to `onRefused`
   (`E2eePolicyRefused { epoch }`): the write did not happen. A mutation called in this session and refused that way
   rejects its own call: call it again.
 - **Blind indexes** (`.e2ee({ blindIndexes })`): computed by the plugin on every seal under the epoch it seals with
@@ -582,7 +591,8 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   decode: a document whose present `_bi_*` does not match its own present field is dropped. That only proves a
   document's index agrees with its own content, not that it answers your query: query with
   `blindIndexQuery(e2ee, { table, name, value, scope }, (values) => client.query(api.contacts.byEmail, { values }))`,
-  which keeps only the documents whose field IS the value asked (`blindIndexMatches` for one document). A patch that
+  which keeps only the documents of that table and scope whose field IS the value asked (`blindIndexMatches` checks
+  the value of one document only: check `e2eeMeta(doc).table` and `.scope` yourself). A patch that
   removes the field leaves its old `_bi_*` on the server (replace the document to clear it); such a document is kept
   and matches nothing. Leaks equality and frequency to the server, by design.
 - **React Native**: `expoSqliteStorage({ openDatabaseSync: sqlcipherOpen(openDatabaseSync, key) })` (SQLCipher; a build
