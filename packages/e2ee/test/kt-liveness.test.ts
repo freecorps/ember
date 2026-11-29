@@ -84,6 +84,9 @@ describe("B1: a log id nobody listed never takes another log's entity", () => {
     expect(await via().policy!()).toEqual(ktWitnessPolicy({ idpKeys }));
     // Credentials never go over plain http to a non-loopback host.
     expect(() => httpWitness("http://witness.test", { headers: { authorization: "Bearer x" } })).toThrow();
+    // Anonymous too: the client trusts the witness's answer through the channel alone.
+    expect(() => httpWitness("http://witness.test")).toThrow();
+    expect(() => httpWitness("http://127.0.0.1:8787")).not.toThrow();
     expect(() => httpWitness("http://127.0.0.1:8787", { headers: { authorization: "Bearer x" } })).not.toThrow();
   });
 

@@ -116,7 +116,8 @@ const isCheckpoint = (cp: unknown, chain: SigchainName, entity: string): cp is S
 export type WitnessLogRecord = { logId: string; sth: SignedSth; frontier: MerkleFrontier };
 /**
  * The witness's record of an entity: its head, and for a user the Master Identity Keys it accepted (current, the
- * generation's root, and up to `MAX_FORMER_KEYS` of earlier generations: an `org_init` signed before its creator's
+ * generation's root, and up to `MAX_FORMER_KEYS` (16) former keys, about 8 generations when each reset changes both the
+ * current key and the root: an `org_init` signed before its creator's
  * reset stays admissible, see `requireKnownCreator`).
  */
 export type WitnessEntityRecord = {
@@ -648,7 +649,8 @@ const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
  * A client of a witness served by `witnessHttpHandler`. Any network failure, timeout or unexpected status is
  * `KtWitnessRequired { unavailable }` (what `verifyWithKt` degrades on in `tofu-alert`, and fails closed on in
  * `strict`); a witness's refusal is re-raised with its own code and reason (closed lists, checked by `fail`).
- * With `headers` (a relay's credentials), `baseUrl` must be `https:` (plain `http:` only to a loopback host).
+ * `baseUrl` must be `https:` (plain `http:` only to a loopback host): the client trusts the witness's `/sth` answer
+ * through the channel alone (no witness signature), and a relay sends its credentials there.
  */
 export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?: RequestInit) => Promise<Response>; timeoutMs?: number; headers?: Readonly<Record<string, string>>; maxResponseBytes?: number } = {}): KeyTransparencyWitness {
   let u: URL;
@@ -658,7 +660,7 @@ export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?:
     throw invalidInput("witness", "format");
   }
   if (u.protocol !== "https:" && u.protocol !== "http:") throw invalidInput("witness", "format");
-  if (o.headers && Object.keys(o.headers).length > 0 && u.protocol === "http:" && !LOOPBACK.has(u.hostname)) throw invalidInput("witness", "format");
+  if (u.protocol === "http:" && !LOOPBACK.has(u.hostname)) throw invalidInput("witness", "format");
   const f = o.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
   const timeout = o.timeoutMs ?? KT_WITNESS_TIMEOUT_MS;
   // Answers are small (an STH, a policy, an entity's head and key ids, an error code): a witness never fills memory.

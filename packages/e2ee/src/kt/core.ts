@@ -507,6 +507,10 @@ export function publishBatch(store: KtLogStore, src: KtChainSource, logId: strin
   const blocked: KtBlockedStep[] = [];
   const waiting: KtWaitingStep[] = [];
   const cleared: { chain: SigchainName; entity: string }[] = [];
+  // Blocked this call while a newer generation is already stored: pending again (the next batch, with the hold
+  // persisted, reaches `nextStep` with it, so the newer generation supersedes it), never retried in this call.
+  const carry: { chain: SigchainName; entity: string }[] = [];
+  const newerStored = (p: { chain: SigchainName; entity: string }, chainGen: number) => (src.head(p.chain, p.entity)?.chainGen ?? 0) > chainGen;
   const jtis = new Set<string>();
   let epochs = 0;
   let budgetStop = false;
@@ -583,6 +587,7 @@ export function publishBatch(store: KtLogStore, src: KtChainSource, logId: strin
         }
         if (!v.ok) {
           blocked.push(block);
+          if (newerStored(p, block.chainGen)) carry.push(p);
           batchCost += cost;
           continue;
         }
@@ -596,6 +601,7 @@ export function publishBatch(store: KtLogStore, src: KtChainSource, logId: strin
         const k = `${v.assertion.issuer}\u0000${v.assertion.jti}`;
         if (jtis.has(k) || o.jtiTaken?.(v.assertion.issuer, v.assertion.jti, p.chain, p.entity, head.chainGen) === true) {
           blocked.push({ chain: p.chain, entity: p.entity, chainGen: head.chainGen, seq: 1, reason: "replay" });
+          if (newerStored(p, head.chainGen)) carry.push(p);
           continue;
         }
         jtis.add(k);
@@ -609,8 +615,10 @@ export function publishBatch(store: KtLogStore, src: KtChainSource, logId: strin
       store.putCheckpoint(p.chain, p.entity, v.checkpoint);
       updates.push({ chain: p.chain, entity: p.entity, old, next, proof: encodeSmtProof(proof) });
       if (held && head.chainGen > held.chainGen) cleared.push({ chain: p.chain, entity: p.entity });
-      if (block) blocked.push(block);
-      else {
+      if (block) {
+        blocked.push(block);
+        if (newerStored(p, block.chainGen)) carry.push(p);
+      } else {
         const cur = src.head(p.chain, p.entity);
         if (cur && !sameHead(next, cur)) still.push(p);
       }
@@ -633,7 +641,7 @@ export function publishBatch(store: KtLogStore, src: KtChainSource, logId: strin
     state = { ...state, sth: signSth({ logId, treeSize: state.treeSize, logRoot: state.logRoot, mapRoot: state.mapRoot, timestamp: state.timestamp }, store.signingKey()) };
     store.setState(state);
   }
-  return { epochs, pending: queue, blocked, waiting, cleared, budgetStop, state };
+  return { epochs, pending: [...queue, ...carry], blocked, waiting, cleared, budgetStop, state };
 }
 
 const sameHead = (e: MapEntry, h: KtHead) => e.chainGen === h.chainGen && e.latestSeq === h.seq && constantTimeEqual(e.latestSigchainHash, h.hash);
@@ -726,7 +734,12 @@ export type KtSubmission = { logId: string; fromSize: number; sth: SignedSth; co
  */
 export function submissionFrom(store: KtLogStore, src: KtChainSource, logId: string, fromSize: number, limits: KtLimits = KT_LIMITS): KtSubmission | null {
   const state = store.state();
-  if (!state || !Number.isSafeInteger(fromSize) || fromSize < 0) throw invalidInput("submission", "range");
+  if (!Number.isSafeInteger(fromSize) || fromSize < 0) throw invalidInput("submission", "range");
+  // A log with no STH yet (the relay fetches the witness's policy before the first batch): nothing to submit from 0.
+  if (!state) {
+    if (fromSize === 0) return null;
+    throw invalidInput("submission", "range");
+  }
   if (fromSize >= state.treeSize) return null;
   const last = Math.min(state.treeSize, fromSize + limits.epochsPerSubmission);
   const epochs: KtSubmittedEpoch[] = [];

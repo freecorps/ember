@@ -58,6 +58,8 @@ import {
   KT_BATCH_FLOOR,
   KT_LIMITS,
   ktAssertionRefusal,
+  ktCheckedAssertion,
+  ktLinkBytes,
   ktByteLimits,
   ktPolicyMismatch,
   ktWitnessPolicy,
@@ -198,8 +200,11 @@ export const ktTables = {
   kt_waiting: defineTable({ logId: v.string(), chain: v.string(), entity: v.string(), creatorUserId: v.string(), creatorKeyId: v.bytes(), at: v.number() })
     .index("by_entity", ["logId", "chain", "entity"])
     .index("by_creator", ["logId", "creatorUserId"]),
-  /** Creator keys the witness confirmed (`GET /entity`): an org's first link naming one is published. */
-  kt_creators: defineTable({ logId: v.string(), userId: v.string(), keyId: v.bytes(), at: v.number() }).index("by_user", ["logId", "userId"]),
+  /**
+   * Creator keys the witness confirmed (`GET /entity`): an org's first link naming one is published. `witnessUrl`:
+   * the witness that confirmed it; only the current `config.kt.witnessUrl`'s confirmations count.
+   */
+  kt_creators: defineTable({ logId: v.string(), userId: v.string(), keyId: v.bytes(), at: v.number(), witnessUrl: v.optional(v.string()) }).index("by_user", ["logId", "userId"]),
   /** The IdP assertions' `jti`s of this log's generation starts (the witness's set is global: never two the same). */
   kt_jtis: defineTable({ logId: v.string(), issuer: v.string(), jti: v.string(), entity: v.string(), chainGen: v.number() }).index("by_jti", ["logId", "issuer", "jti"]),
   /** The relay's last outcome per log (`kt.status`), the witness's policy it saw (and from which URL), the pending retry. */
@@ -527,6 +532,16 @@ function seenPolicy(ctx: KtCtx, logId: string): KtWitnessPolicy | null {
 }
 
 /**
+ * The admission policy and time the `append` checks a user generation's first link with: the install's (never the
+ * legacy window), stricter where the witness's seen policy is, at the latest time the link can be published.
+ */
+function appendAdmission(ctx: KtCtx, cfg: KtConfig, seen: KtWitnessPolicy | null): { policy: KtAdmissionPolicy; at: number } {
+  const { legacyUntil: _legacy, ...policy } = admissionOf(cfg);
+  if (seen?.requireInitAssertion === true) policy.requireInitAssertion = true;
+  return { policy, at: ctx.now + (cfg.batchDelayMs ?? DEFAULT_BATCH_DELAY_MS) + KT_ASSERTION_MARGIN_MS };
+}
+
+/**
  * The server's check of a user generation's first link (`init` / `recovery_reset`) with `config.kt`: the witness's
  * own rule (`ktAssertionRefusal`) at the latest time the link can be published (`now + batchDelayMs +
  * KT_ASSERTION_MARGIN_MS`; never the legacy window: a new link always carries its assertion), and, once `kt.submit`
@@ -539,9 +554,7 @@ export function ktAssertionRefused(ctx: KtCtx, link: ParsedLink, logId?: string)
   const e = link.event as UserEvent;
   if (e.type !== "recovery_reset" && e.type !== "init") return false;
   const seen = logId ? seenPolicy(ctx, logId) : null;
-  const { legacyUntil: _legacy, ...policy } = admissionOf(cfg);
-  if (seen?.requireInitAssertion === true) policy.requireInitAssertion = true;
-  const at = ctx.now + (cfg.batchDelayMs ?? DEFAULT_BATCH_DELAY_MS) + KT_ASSERTION_MARGIN_MS;
+  const { policy, at } = appendAdmission(ctx, cfg, seen);
   if (ktAssertionRefusal(e, { entity: link.entity, chainGen: link.chainGen }, policy, at) !== null) return true;
   // The witness must hold the issuer's key too (same keyId), or it would refuse the epoch.
   const a = e.assertion;
@@ -611,11 +624,16 @@ export function ktOnAppend(ctx: KtCtx, logId: string, chain: SigchainName, entit
   if (link) {
     const limits = ktLimitsOf(cfg);
     if (link.seq > limits.linksPerGeneration) return "links";
+    // One link alone must fit an epoch (`epochBytes`, from the witness's body cap): a bigger one would be an epoch the
+    // witness refuses (413) at the same size forever. Only a non-default `limits.linkBody` reaches this.
+    if (ktLinkBytes(link) > limits.epochBytes) return "size";
     if (link.seq === 1) {
       prio = 0;
       const e = link.event as UserEvent | OrgEvent;
       if (chain === "org" && (e.type === "org_init" || e.type === "recovery_reset") && creatorRefused(ctx, e as Extract<OrgEvent, { type: "org_init" | "recovery_reset" }>)) return "creator";
-      const a = chain === "user" && (e.type === "init" || e.type === "recovery_reset") ? (e as { assertion?: { issuer: string; jti: string } }).assertion : undefined;
+      // Only an assertion the append's own admission check verified reserves its `jti` (`ktCheckedAssertion`, as the
+      // batch does): an unchecked optional one on an `init` never takes a `jti` another generation will need.
+      const a = chain === "user" ? ktCheckedAssertion(e as UserEvent, appendAdmission(ctx, cfg, seenPolicy(ctx, logId)).policy, ctx.now) : null;
       if (a) {
         const taken = db
           .query("kt_jtis")
@@ -709,7 +727,7 @@ export const ktFunctions = {
           .query("kt_creators")
           .withIndex("by_user", (q) => q.eq("logId", a.logId).eq("userId", userId))
           .collect()
-          .some((r) => constantTimeEqual(r.keyId as Bytes, keyId));
+          .some((r) => r.witnessUrl === cfg?.witnessUrl && constantTimeEqual(r.keyId as Bytes, keyId));
       const res = publishBatch(
         store,
         store,
@@ -959,22 +977,26 @@ export const ktFunctions = {
           keyIds = [];
         }
       }
-      return (await c.runMutation("kt:creatorConfirmed", { logId: a.logId, userId: a.userId, keyIds, attempt: a.attempt ?? 0 })) as boolean;
+      return (await c.runMutation("kt:creatorConfirmed", { logId: a.logId, userId: a.userId, keyIds, attempt: a.attempt ?? 0, ...(cfg?.witnessUrl ? { witnessUrl: cfg.witnessUrl } : {}) })) as boolean;
     },
   }),
   /** Records the creator keys the witness confirmed and resumes the steps waiting for them (else retries later). */
   creatorConfirmed: mutation({
-    args: { logId: v.string(), userId: v.string(), keyIds: v.array(v.bytes()), attempt: v.number() },
+    args: { logId: v.string(), userId: v.string(), keyIds: v.array(v.bytes()), attempt: v.number(), witnessUrl: v.optional(v.string()) },
     returns: v.boolean(),
     handler: (ctx, a) => {
       const c = ctx as unknown as KtCtx;
       const db = c.db as LooseDb;
+      // A late answer from a witness the install no longer uses confirms nothing (its keys are not the new one's).
+      const current = configOf(c)?.witnessUrl;
+      const keyIds = a.witnessUrl === current ? a.keyIds : [];
       const known = db
         .query("kt_creators")
         .withIndex("by_user", (q) => q.eq("logId", a.logId).eq("userId", a.userId))
-        .collect();
-      for (const k of a.keyIds) if (!known.some((r) => constantTimeEqual(r.keyId as Bytes, k))) db.insert("kt_creators", { logId: a.logId, userId: a.userId, keyId: k, at: c.now });
-      const all = [...known.map((r) => r.keyId as Bytes), ...a.keyIds];
+        .collect()
+        .filter((r) => r.witnessUrl === current);
+      for (const k of keyIds) if (!known.some((r) => constantTimeEqual(r.keyId as Bytes, k))) db.insert("kt_creators", { logId: a.logId, userId: a.userId, keyId: k, at: c.now, ...(current ? { witnessUrl: current } : {}) });
+      const all = [...known.map((r) => r.keyId as Bytes), ...keyIds];
       const waiting = db
         .query("kt_waiting")
         .withIndex("by_creator", (q) => q.eq("logId", a.logId).eq("creatorUserId", a.userId))

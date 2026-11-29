@@ -6,7 +6,9 @@ import { describe, expect, it } from "vitest";
 import { generateSigningKeyPair, type SigningKeyPair } from "../src/crypto/index.ts";
 import { KT_LIMITS, ktLinkCost, type KtLimits, type KtSubmission } from "../src/kt/core.ts";
 import { verifyUserWithKt } from "../src/kt/verify.ts";
+import { ktOnAppend } from "../src/kt/log.ts";
 import { httpWitness, isKtWitnessPolicy, witnessHttpHandler } from "../src/kt/witness.ts";
+import type { ParsedLink } from "../src/sigchain.ts";
 import { linkRef, signingKeyId, type SignedLink } from "../src/sigchain.ts";
 import { append, kemPub, makeOrg, makeUser, pub, signer, type TestUser } from "./chains.ts";
 import { rejectsWith } from "./helpers.ts";
@@ -213,6 +215,50 @@ describe("a blocked entity is never stuck", () => {
     expect((await witness.entity!("user", "ana")) ?? null).not.toBe(null);
     await relay(users, witness);
     expect((await witness.entity!("user", "ana"))?.chainGen).toBe(2);
+  });
+});
+
+describe("a blocked step superseded by a generation already stored (CodeRabbit)", () => {
+  it("the entity stays pending and the next batch maps the newer generation, with no new append", async () => {
+    const ana = ktUser("ana");
+    grow(ana, 2);
+    const users = newLog("users");
+    users.setLinks("user", "ana", 1, ana.chain);
+    drain(users, [user$("ana")], T0);
+    expect(users.entry("user", "ana")?.latestSeq).toBe(4);
+    // Then, before the next batch, an invalid link and the reset that replaces it: one pending mark for both.
+    append(ana.chain, "user", "ana", { type: "revoke_device", deviceId: "never" }, [signer(ana.master)]);
+    const r = userReset(ana, { at: T0 });
+    users.setLinks("user", "ana", 1, ana.chain).setLinks("user", "ana", 2, r.chain);
+    const second = users.publish([user$("ana")], T0 + 10);
+    expect(second.blocked).toEqual([{ chain: "user", entity: "ana", chainGen: 1, seq: 5, reason: "links" }]);
+    expect(second.pending).toEqual([user$("ana")]);
+    const res = drain(users, second.pending, T0 + 11);
+    expect(users.entry("user", "ana")?.chainGen).toBe(2);
+    expect(res.flatMap((b) => b.blocked)).toEqual([]);
+    const { witness, clock } = newWitness();
+    clock.now = T0 + 20;
+    await relay(users, witness);
+    expect((await witness.entity!("user", "ana"))?.chainGen).toBe(2);
+  });
+
+  it("without a newer generation, a blocked entity leaves the queue", () => {
+    const ana = ktUser("ana");
+    append(ana.chain, "user", "ana", { type: "revoke_device", deviceId: "never" }, [signer(ana.master)]);
+    const users = newLog("users");
+    users.setLinks("user", "ana", 1, ana.chain);
+    const r = users.publish([user$("ana")], T0);
+    expect(r.blocked.map((b) => b.seq)).toEqual([3]);
+    expect(r.pending).toEqual([]);
+  });
+});
+
+describe("a link bigger than one epoch's bytes (CodeRabbit)", () => {
+  it("is refused on append (size), before anything is written: it would be an epoch the witness refuses (413) forever", () => {
+    // Only a raised `limits.linkBody` lets such a link reach the hook (an org link with big lists can, under 64 KiB per field).
+    const ctx = { component: { config: { kt: { witnessMaxBodyBytes: 1024 * 1024 } } }, db: {}, now: T0 };
+    const link = { chain: "org", entity: "acme", chainGen: 1, seq: 2, body: new Uint8Array(400 * 1024), sigs: [] } as unknown as ParsedLink;
+    expect(ktOnAppend(ctx as never, "org:acme", "org", "acme", link)).toBe("size");
   });
 });
 
