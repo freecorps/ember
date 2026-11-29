@@ -342,6 +342,26 @@ try {
        if ("sealSlot" in cu || "commitSeal" in bk || "fail" in pa) throw new Error("internal helpers are exported");`,
     ]);
   });
+  await step("e2ee PR 5 on node: /client (plugin, legacy_import proofs), /multitab", () => {
+    run(NODE, [
+      "--input-type=module",
+      "-e",
+      `const cl = await import("@freecorps/ember-e2ee/client");
+       const mt = await import("@freecorps/ember-e2ee/multitab");
+       const c = await import("@freecorps/ember-e2ee/crypto");
+       if (typeof mt.e2eeMultiTab !== "function") throw new Error("missing /multitab");
+       const pairs = [1, 2, 3].map((i) => ({ docId: "d_" + i, digest: c.randomBytes(32) }));
+       const t = cl.legacyImportTree(pairs);
+       const other = { docId: "d_9", digest: c.randomBytes(32) };
+       if (cl.checkLegacyImport(t.root, pairs[1], cl.legacyImportProof(t, pairs[1])) !== "included" || cl.checkLegacyImport(t.root, other, cl.legacyImportProof(t, other)) !== "absent") throw new Error("legacy_import proofs");
+       const e = cl.e2eeClient({ manifest: { tables: { m: { prefix: "m", mode: "required", scope: "org", fields: ["a"], wkms: ["scope-aes-gcm"] } }, functions: { "m:put": { table: "m", fields: ["a"], id: "id" } } } });
+       if (!e.locked || e.decode([{ _id: "x_1", a: 1 }], { kind: "query", fn: "q", shard: "s" })[0].a !== 1) throw new Error("plaintext pass-through");
+       let refused = false;
+       try { e.seal({ a: 1 }, { kind: "mutation", fn: "m:put", shard: "s" }); } catch (x) { refused = x.code === "E2eeLocked"; }
+       if (!refused) throw new Error("locked seal not refused");
+       if ("cacheKey" in cl || "locked" in cl) throw new Error("internal helpers are exported");`,
+    ]);
+  });
   await step("auth/session-lookup on node: the origin's side of L14 imports alone and checks Ember's signature", () => {
     run(NODE, [
       "--input-type=module",
