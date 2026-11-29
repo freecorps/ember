@@ -165,13 +165,17 @@ describe("hybrid search over a mixed table (Node, real server FTS5 + sqlite-wasm
 
   it("refuses server hits that do not match the query (a server injecting results)", async () => {
     const w = await indexed();
+    const injected = w.all().filter((d) => !d._e2ee).slice(0, 5);
     const liar = hybridSearch({
       indexer: w.indexer,
-      server: async () => w.e2ee.decode(w.all().filter((d) => !d._e2ee).slice(0, 5), { kind: "query", fn: "docs:search", shard: SHARD }) as unknown[],
+      server: async () => w.e2ee.decode(injected, { kind: "query", fn: "docs:search", shard: SHARD }) as unknown[],
     });
     const r = await liar.search("outubro", { limit: 500 });
-    expect(r.refused).toBe(5 - r.hits.filter((h) => h.sources.includes("server")).length);
-    expect(r.refused).toBeGreaterThan(0);
+    // Exactly the injected documents that do not contain the term (known from the data, not from the result).
+    const wrong = injected.filter((d) => !/\boutubro\b/.test(d.body as string));
+    expect(wrong.length).toBeGreaterThan(0);
+    expect(r.refused).toBe(wrong.length);
+    for (const d of wrong) expect(r.hits.some((h) => h.id === d._id)).toBe(false);
     for (const h of r.hits) expect((h.doc as Doc).body).toContain("outubro");
   });
 });
