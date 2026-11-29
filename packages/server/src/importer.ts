@@ -131,10 +131,15 @@ export function checkImportDoc(
   return doc as Doc;
 }
 
-const importPlans = new WeakMap<E2eeManifest, E2eeWritePlan>();
+/** One plan per (manifest, shape, table): a plan captures all three (its messages name the table). */
+const importPlans = new WeakMap<E2eeManifest, WeakMap<ObjectShape, Map<string, E2eeWritePlan>>>();
 const importPlan = (table: string, shape: ObjectShape, e: E2eeManifest): E2eeWritePlan => {
-  let p = importPlans.get(e);
-  if (!p || p.document !== shape) importPlans.set(e, (p = e2eePlan(table, shape, e, shapeHasFiles(shape))));
+  let byShape = importPlans.get(e);
+  if (!byShape) importPlans.set(e, (byShape = new WeakMap()));
+  let byTable = byShape.get(shape);
+  if (!byTable) byShape.set(shape, (byTable = new Map()));
+  let p = byTable.get(table);
+  if (!p) byTable.set(table, (p = e2eePlan(table, shape, e, shapeHasFiles(shape))));
   return p;
 };
 
