@@ -183,6 +183,20 @@ describe("`.e2ee()` data a previous manifest does not name (two-step bypass of `
     for (const allow of [undefined, { migration: true, downgrade: true }]) expect(refusals(plan(c.driver, noFiles, allow).steps)).toContainEqual(expect.objectContaining({ e2ee: "files" }));
   });
 
+  test("added again: a numeric scope compares as JavaScript's String(value), beyond 2^53 and for small or inexact floats", () => {
+    const num = { mailboxId: v.number(), otherId: v.number(), subject: v.optional(v.string()) };
+    const scoped = (field: string) => defineSchema({ tables: { m: defineTable(num as never).e2ee({ mode: "optional", scope: { kind: "mailbox", field }, fields: ["subject"] } as never), other: defineTable({ a: v.string() }) } });
+    // Sealed under `otherId` (as the client derives it: `mailbox:${String(value)}`), added again scoped by `mailboxId`.
+    for (const x of [1e-7, 0.1 + 0.2, 2 ** 60, 1e20, 1e21, -0.5, 123.456]) {
+      const ok = twoStep({ mailboxId: x, otherId: x, _e2ee: env({ scope: `mailbox:${String(x)}` }) }, scoped("otherId"));
+      expect(plan(ok.driver, scoped("mailboxId")).ok).toBe(true);
+      // Another value's scope is still refused.
+      const y = x * 2 + 1;
+      const bad = twoStep({ mailboxId: x, otherId: y, _e2ee: env({ scope: `mailbox:${String(y)}` }) }, scoped("otherId"));
+      expect(refusals(plan(bad.driver, scoped("mailboxId")).steps)).toContainEqual(expect.objectContaining({ e2ee: "scope", reason: expect.stringMatching(/^1 encrypted/) }));
+    }
+  });
+
   test("a table that never held a sealed document is unaffected", () => {
     const b = twoStep({ mailboxId: "mbx_1", subject: "in clear" });
     expect(plan(b.driver, plain).ok).toBe(true);

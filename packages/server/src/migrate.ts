@@ -506,11 +506,19 @@ function planTable(
       // The key as the client writes it (`String(value)`): an integral number without the `.0` a REAL column renders.
       const value = raw === null ? null : `(CASE WHEN typeof(${raw}) = 'real' AND ${raw} = CAST(${raw} AS INTEGER) THEN CAST(CAST(${raw} AS INTEGER) AS TEXT) ELSE CAST(${raw} AS TEXT) END)`;
       const scopeOf = `json_extract("_e2ee", '$.scope')`;
-      const m = count(
+      const differs = value === null ? "" : `"_e2ee" IS NOT NULL AND (${raw} IS NULL OR ${scopeOf} IS NOT ${lit(`${kind}:`)} || ${value})`;
+      // SQLite's text of a REAL is not JavaScript's (`1e-7` is "1.0e-07", `1e21` "1.0e+21", 0.1 + 0.2 "0.3"): a REAL
+      // whose SQL text differs is compared again here with the client's own `String(value)`, exactly.
+      const realMismatches = (): number => {
+        if (value === null) return 0;
+        let n = 0;
+        for (const r of rows(driver, `SELECT ${raw} AS v, ${scopeOf} AS s FROM ${q(table)} WHERE ${differs} AND typeof(${raw}) = 'real'`)) if (r.s !== `${kind}:${String(Number(r.v))}`) n++;
+        return n;
+      };
+      const m =
         value === null
-          ? `"_e2ee" IS NOT NULL AND substr(${scopeOf}, 1, ${kind.length + 1}) <> ${lit(`${kind}:`)}`
-          : `"_e2ee" IS NOT NULL AND (${raw} IS NULL OR ${scopeOf} IS NOT ${lit(`${kind}:`)} || ${value})`,
-      );
+          ? count(`"_e2ee" IS NOT NULL AND substr(${scopeOf}, 1, ${kind.length + 1}) <> ${lit(`${kind}:`)}`)
+          : count(`${differs} AND typeof(${raw}) <> 'real'`) + realMismatches();
       if (m) refuse.push({ op: "refuse", table, field: "_e2ee", e2ee: "scope", reason: `${m} encrypted document(s) of an earlier schema are sealed under another scope than .e2ee({ scope }) gives them (decrypt them first, or move them to a new table)` });
       // Their file references are counted only while the table has a file field (never relaxed, as `files`).
       if (!shapeHasFiles(t.document)) {
