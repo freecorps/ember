@@ -133,9 +133,14 @@ export default defineApp().use(e2eeComponent, { config: { directoryMode: "replic
 // ember/triggers.ts — Better Auth member removed → pending revocation, no more keyboxes for them
 export default defineTriggers({ ...e2eeAuthTriggers(components.e2ee) });
 // ember/e2ee.ts — app functions over the helper (it reads the org, the caller and the role from Better Auth's replicas)
-const e2ee = new E2ee(components.e2ee);
+const e2ee = new E2ee(components.e2ee, { directoryMode: "replicated" }); // the same mode as the install
 export const appendOrgLink = mutation({ shard: { org: fromAuth("org") }, args: { link: v.any() }, handler: (ctx, a) => e2ee.appendOrgLink(ctx, a.link) });
 ```
+
+The server checks format, position (CAS), the Better Auth role and the signers against its own view of the chain
+(an insider with only a role cannot freeze it). A user's own `recovery_reset` is off by default
+(`config: { allowUserRecoveryReset: true }` plus `new E2ee(..., { recentAuth: (ctx) => … })`). Chains, grants and
+keyboxes are served in pages (`collectSigchainPages`), never truncated.
 
 On the client, everything the server serves is verified before use:
 
@@ -144,15 +149,21 @@ import { verifyOrgSigchain, plaintextAllowed } from "@freecorps/ember-e2ee/sigch
 import { openKeybox, E2eeKeyring, clearKeysOnIdentityChange } from "@freecorps/ember-e2ee/keys";
 import { createGrant, openSharedItem, createLinkGrant, buildLinkUrl } from "@freecorps/ember-e2ee/grants";
 
+const links = (await collectSigchainPages("org", (fromSeq) => fetchOrgLinks({ fromSeq })))!.links;
 const org = verifyOrgSigchain(links, { orgId, pin }); // rollback, fork, forged admins/members, downgrades: refused
-savePin(org.pin);
-if (org.status === "policyChanged") askTheUser(org.policyChange); // a signed weakening waits for confirmation
+savePin(org.pin); // also when policyChanged: it records the head seen (another link there later is a fork)
+if (org.status === "policyChanged") {
+  // a signed weakening waits for confirmation; confirm THAT link (its hash), never "whatever is at seq n"
+  if (await askTheUser(org.policyChange)) verifyOrgSigchain(links, { orgId, pin: org.pin, acceptPolicyChange: org.policyChange });
+}
 const secret = await openKeybox(ctx, box.wrapped, myUserKey, org.state.scopes.get(scope)!.epochs.get(epoch)!); // checked against the signed key
-keyring.addScope(scope, epoch, secret, "x25519");
+keyring.addScope({ orgId, scope, epoch }, secret, "x25519");
 clearKeysOnIdentityChange(client, keyring); // sign-out / account switch zeroizes every key
 
-const { grant } = await createGrant({ org: orgId, item, kc: envelope.kc, dek, to: { kind: "user", userId, keyVersion, userKey }, grantor: { userId: me, signer }, now: Date.now() });
-const { grant: link, fragmentKey } = await createLinkGrant({ org: orgId, item, kc: envelope.kc, dek, password: "optional", grantor, now: Date.now() });
+// Grants take the VERIFIED org: the target's key must be the one it signed, the grantor one of its members.
+const toBob = { kind: "user", userId: "bob", keyVersion: m.keyVersion, userKey: m.userKey }; // m = org.state.members.get("bob")
+const { grant } = await createGrant({ org: orgId, item, kc: envelope.kc, dek, to: toBob, grantor: { userId: me, signer }, now: Date.now(), verifiedOrg: org });
+const { gid, fragmentKey } = await createLinkGrant({ org: orgId, item, kc: envelope.kc, dek, password: "optional", grantor, now: Date.now(), verifiedOrg: org });
 const url = buildLinkUrl(`https://app.example/s/${gid}`, fragmentKey); // the key only in the #fragment
 ```
 
@@ -160,14 +171,20 @@ const url = buildLinkUrl(`https://app.example/s/${gid}`, fragmentKey); // the ke
   `pq-hybrid` (Ed25519 + ML-DSA-65, both required) under per-chain contexts. Devices must be signed by the Master
   Identity Key (and their own key); org events by an admin valid in the chain; `org_init` by the org root key and the
   creator. The pin `(chainGen, lastSeq, lastHash, rootKeyId, pinnedPolicy)` refuses rollback, forks and heads that do
-  not extend it; a new generation (`recovery_reset`) needs explicit acceptance (`strict`: out of band).
-- **Keys:** one 32-byte secret per `(scope, epoch)` yields the Scope Key and an HPKE pair whose public key the chain
-  signs; a keybox the server forged fails that check. Forward revocation: `remove_member` + a new epoch sealed only
+  not extend it; a new generation (`recovery_reset`, only `pin.chainGen + 1`, and on first contact too) needs explicit
+  acceptance (`strict`: out of band). `verifyUserSigchain` takes the verification mode explicitly.
+- **Keys:** one 32-byte secret per `(scope, epoch)` yields, with `(orgId, scope, epoch)` in the HKDF info, the Scope
+  Key and an HPKE pair whose public key the chain signs; a keybox the server forged fails that check. In a
+  `pq-hybrid` org no secret is sealed for an X25519 key. Forward revocation: `remove_member` + a new epoch sealed only
   for active members. Org Admin Recovery is opt-in in the signed policy and visible in `inspectOrg`.
 - **Grants:** 0 extra rows for an item in its own scope (the DEK is in `_e2ee.wk`), 1 row per grant. Signed by the
   grantor and bound to `(item, target, kc, gid)`; `share` is a compare-and-set on the item's current `kc`. Opening
-  through a grant gives `source: "dek"`: it proves how the DEK was obtained, not who wrote the payload. A wrong link
-  password and a tampered payload fail identically.
+  through a grant gives `source: "dek"`: it proves how the DEK was obtained, not who wrote the payload. Both ends are
+  bound to the verified org (`verifiedOrg`, required): a non-member target needs the explicit `external` opt-in with
+  their verified chain, and a grantor whose Master Identity Key the org did not sign is refused. A wrong link password
+  and a tampered payload fail identically; anyone with the full URL can still search a weak password offline.
+  Revocation, `expiresAt` and `maxAccesses` are server policy (and the client's clock); only a `rekey` revokes a DEK
+  someone already fetched.
 
 Contract (tables, functions, costs): `docs/design/contracts.md` ("E2EE").
 
