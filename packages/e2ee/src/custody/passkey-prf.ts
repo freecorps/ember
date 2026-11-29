@@ -16,6 +16,19 @@
  * An authenticator without PRF (or a browser that does not forward it) is `E2eeUnsupported { what: "prf" }`; a
  * ceremony the user cancelled, or one that failed, is `E2eeCryptoFailed { stage: "webauthn" }` (the platform's error
  * is never surfaced).
+ *
+ * One slot per credential: `sealPasskeySlot({ rows })` leaves out the credentials that already have a passkey slot in
+ * `rows` (a ceremony can evaluate only one input per credential); with duplicates anyway, `unlockWithPasskey` opens the
+ * FIRST slot of a credential in the server's order, the one whose input it evaluated.
+ *
+ * Limits (like the local slot, `local.ts`):
+ * - script in the app's origin (XSS, an extension) can run this ceremony itself while the user is there, and get the
+ *   PRF output (with the user's biometric, which it can prompt for);
+ * - the PRF belongs to the credential and its `rpId`, not to an origin: every origin allowed to use that `rpId` (any
+ *   subdomain, when `rpId` is the registrable domain, `example.com` for `app.example.com` and `blog.example.com`) can
+ *   evaluate the same PRF on the same input (the inputs are public: user id, slot id, salt). A page on another
+ *   subdomain that also reads the vault rows (same session cookie scope) unwraps the Master Key. Use an `rpId` no
+ *   less trusted origin shares (a dedicated subdomain), or keep untrusted content off the `rpId`'s subdomains.
  */
 import { base64ToBytes } from "@freecorps/ember-values";
 import { zeroize, type Bytes } from "../crypto/bytes.ts";
@@ -56,6 +69,22 @@ export function betterAuthPasskeyIds(passkeys: readonly { credentialID: string }
     if (typeof id !== "string" || id.length === 0) throw invalidInput("passkey", "format");
     return guardRead(() => base64ToBytes(id) as Bytes, () => invalidInput("passkey", "format"));
   });
+}
+
+/** The well-formed passkey slots of `rows` (a malformed row is skipped: it could not open anyway). */
+function passkeySlots(rows: readonly VaultSlotRow[] | undefined): { row: VaultSlotRow; credentialId: Bytes; salt: Bytes }[] {
+  const out: { row: VaultSlotRow; credentialId: Bytes; salt: Bytes }[] = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (row?.kind !== "passkey-prf") continue;
+    try {
+      const p = parseVaultSlot(row.data);
+      const prf = decodePrfParams(p.params);
+      if (prf && p.slot === row.slot) out.push({ row, credentialId: prf.credentialId, salt: prf.salt });
+    } catch {
+      // skipped
+    }
+  }
+  return out;
 }
 
 /** A copy of an `ArrayBuffer` / view the platform returned (never kept by reference). */
@@ -101,11 +130,16 @@ async function evaluate(o: PasskeyOptions, entries: readonly { credentialId: Uin
  * Adds a passkey slot: one ceremony over `credentialIds` (the user's Better Auth passkeys), evaluating the PRF with a
  * fresh salt, then the Master Key sealed under it. Store the row with `vault.put`.
  */
-export async function sealPasskeySlot(o: PasskeyOptions & { userId: string; umk: Uint8Array; credentialIds: readonly Uint8Array[]; now: number; slot?: string; provider?: CryptoProvider }): Promise<VaultSlotRow> {
+export async function sealPasskeySlot(o: PasskeyOptions & { userId: string; umk: Uint8Array; credentialIds: readonly Uint8Array[]; now: number; slot?: string; provider?: CryptoProvider; rows?: readonly VaultSlotRow[] }): Promise<VaultSlotRow> {
+  if (!Array.isArray(o.credentialIds)) throw invalidInput("passkey", "type");
   const slot = o.slot ?? newSlotId();
   const salt = newPrfSalt();
   const input = prfInput(o.userId, slot, salt);
-  const { credentialId, output } = await evaluate(o, o.credentialIds.map((credentialId) => ({ credentialId, input })));
+  // A credential that already has a slot is left out (two slots on one credential cannot both unlock).
+  const taken = new Set(passkeySlots(o.rows).map((s) => base64url(s.credentialId)));
+  const free = o.credentialIds.filter((c) => !taken.has(base64url(c)));
+  if (free.length === 0) throw invalidInput("passkey", "mismatch");
+  const { credentialId, output } = await evaluate(o, free.map((credentialId) => ({ credentialId, input })));
   try {
     return await sealPrfSlot({ userId: o.userId, umk: o.umk, slot, credentialId, salt, prfOutput: output, now: o.now, ...(o.provider ? { provider: o.provider } : {}) });
   } finally {
@@ -119,22 +153,17 @@ export async function sealPasskeySlot(o: PasskeyOptions & { userId: string; umk:
  * server tampered with, moved or that names another Master Key is `E2eeDecryptFailed { stage: "vault" }`.
  */
 export async function unlockWithPasskey(o: PasskeyOptions & { userId: string; rows: readonly VaultSlotRow[]; expect: UserChainState; provider?: CryptoProvider }): Promise<{ umk: Bytes; slot: string }> {
-  const slots: { row: VaultSlotRow; credentialId: Bytes; input: Bytes }[] = [];
-  for (const row of Array.isArray(o.rows) ? o.rows : []) {
-    if (row?.kind !== "passkey-prf") continue;
-    try {
-      const p = parseVaultSlot(row.data);
-      const prf = decodePrfParams(p.params);
-      if (prf && p.slot === row.slot) slots.push({ row, credentialId: prf.credentialId, input: prfInput(o.userId, row.slot, prf.salt) });
-    } catch {
-      // A malformed row is skipped: it could not open anyway.
-    }
+  // One slot per credential, the first in the server's order: the row opened is the one whose input was evaluated.
+  const byCredential = new Map<string, { row: VaultSlotRow; credentialId: Bytes; input: Bytes }>();
+  for (const s of passkeySlots(o.rows)) {
+    const id = base64url(s.credentialId);
+    if (!byCredential.has(id)) byCredential.set(id, { row: s.row, credentialId: s.credentialId, input: prfInput(o.userId, s.row.slot, s.salt) });
   }
+  const slots = [...byCredential.values()];
   if (slots.length === 0) throw fail("E2eeDecryptFailed", { stage: "vault" });
   const { credentialId, output } = await evaluate(o, slots);
   try {
-    const id = base64url(credentialId);
-    const hit = slots.find((s) => base64url(s.credentialId) === id)!;
+    const hit = byCredential.get(base64url(credentialId))!;
     const umk = await openVaultSlot({ userId: o.userId, row: hit.row, unlock: { prfOutput: output }, expect: o.expect, ...(o.provider ? { provider: o.provider } : {}) });
     return { umk, slot: hit.row.slot };
   } finally {

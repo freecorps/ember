@@ -30,14 +30,17 @@
  * Changing a passphrase seals a new slot (same or new slot id) and replaces / removes the old row (`vault.put` with
  * `replace`, `vault.remove`). The server is trusted to really delete: a malicious one can keep an old row, so an old
  * passphrase that LEAKED still opens the Master Key it wrapped. Treat a leaked passphrase as a leaked Master Key: a new
- * generation with a new Master Key (`recovery_reset`) is what revokes it.
+ * generation with a new Master Key (`recovery_reset`) is what revokes it. NOTE: the component refuses a user's
+ * `recovery_reset` unless the install sets `allowUserRecoveryReset` (off by default until PR 9 ships the reset flow,
+ * docs/design/e2ee.md §11.2): until then a leaked passphrase has no in-product remedy; an install that needs one turns
+ * the flag on (with `recentAuth`) knowingly.
  */
 import { codecGuard, decodeLabeled, encodeLabeled, type Kind } from "../codec.ts";
 import { commitLabels, commitOpen, commitSeal, committingKeys } from "../commit.ts";
 import { copy, utf8, zeroize, type Bytes } from "../crypto/bytes.ts";
 import { hkdf, sha256 } from "../crypto/hkdf.ts";
 import { randomBytes, type CryptoProvider } from "../crypto/provider.ts";
-import { checkScryptLimits, decodeScryptParams, encodeScryptParams, newScryptParams, SCRYPT_DEFAULTS, type ScryptLimitOverrides } from "../crypto/scrypt.ts";
+import { checkScryptLimits, decodeScryptParams, encodeScryptParams, newScryptParams, SCRYPT_DEFAULTS, SCRYPT_LIMITS, scryptMemory, type ScryptLimitOverrides, type ScryptParams } from "../crypto/scrypt.ts";
 import { assertBytes, decryptFailed, invalidInput, isOwnErrorCode } from "../errors.ts";
 import { base64url, fromBase64url, newGrantId } from "../grants.ts";
 import type { UserChainState } from "../sigchain.ts";
@@ -47,9 +50,11 @@ import { RECOVERY_KEY_LENGTH } from "./recovery-key.ts";
 
 export const VAULT_SLOT_KINDS = ["passphrase", "recovery-key", "passkey-prf"] as const;
 export type VaultSlotKind = (typeof VAULT_SLOT_KINDS)[number];
-/** Bounds the component enforces too: slots per user, bytes of a slot, a slot id's alphabet. */
+/** Bounds the component enforces too: slots per user, bytes of a slot (and `VAULT_SLOT_ID`, a slot id's alphabet). */
 export const VAULT_LIMITS = Object.freeze({ slotsPerUser: 16, slotBytes: 4096, minPassphrase: 8 });
-const SLOT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** A slot id: 1 to 64 characters of base64url's alphabet (the client and the component both check it). */
+export const VAULT_SLOT_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const SLOT_ID = VAULT_SLOT_ID;
 
 /** A slot as the server stores and serves it (`e2eeComponent` `vault.*`). */
 export type VaultSlotRow = { slot: string; kind: VaultSlotKind; data: Uint8Array; updatedAt?: number };
@@ -258,6 +263,18 @@ export type OpenVaultSlotInput = {
 
 const vaultFailed = () => decryptFailed({ stage: "vault" });
 
+/**
+ * What a refused passphrase slot is derived at instead (so it costs a derivation like any slot): the defaults, or,
+ * under a ceiling below their 128 MiB, the largest `N` that fits it (never below the floor, which every ceiling
+ * admits). Never throws for a ceiling `checkScryptLimits` accepted.
+ */
+function standInParams(limits: ScryptLimitOverrides | undefined): ScryptParams {
+  const max = limits?.maxMemory ?? SCRYPT_LIMITS.maxMemory;
+  let N: number = SCRYPT_DEFAULTS.N;
+  while (N > 2 && scryptMemory({ N, r: SCRYPT_DEFAULTS.r }) > max) N /= 2;
+  return newScryptParams({ N, r: SCRYPT_DEFAULTS.r, p: SCRYPT_DEFAULTS.p }, limits);
+}
+
 /** Opens one slot: the User Master Key (zeroize it when done). See the module comment for what fails, and how. */
 export async function openVaultSlot(o: OpenVaultSlotInput): Promise<Bytes> {
   // The caller's own mistakes first (no server data involved).
@@ -294,8 +311,8 @@ export async function openVaultSlot(o: OpenVaultSlotInput): Promise<Bytes> {
           params = null; // below the floor, above the ceiling, malformed: refused, never derived
         }
       }
-      // Always ONE derivation at valid parameters: the real ones, or the defaults on a fresh salt.
-      const derive = params ?? newScryptParams({ N: SCRYPT_DEFAULTS.N, r: SCRYPT_DEFAULTS.r, p: SCRYPT_DEFAULTS.p }, o.scryptLimits);
+      // Always ONE derivation at valid parameters: the real ones, or a stand-in on a fresh salt.
+      const derive = params ?? standInParams(o.scryptLimits);
       kek = await derivePassphraseKey(u.passphrase as string, derive, { ...(o.runner ? { runner: o.runner } : {}), ...(o.scryptLimits ? { limits: o.scryptLimits } : {}) });
       if (!params) parsed = null;
     } else if (mode === "recoveryKey") {
@@ -333,19 +350,21 @@ export async function openVaultSlot(o: OpenVaultSlotInput): Promise<Bytes> {
 /**
  * Unlocks the vault: tries the slots of the kind `unlock` opens (or only `slot`), in the server's order, and returns
  * the first Master Key that opens AND matches the verified chain. One error for every failure (`E2eeDecryptFailed {
- * stage: "vault" }`). A passphrase is tried against at most one slot per call (each try is a full scrypt): pass `slot`
- * when the user has several.
+ * stage: "vault" }`). Every passphrase slot is tried (each try is a full scrypt, at most `VAULT_LIMITS.slotsPerUser`):
+ * pass `slot` to try only one.
  */
 export async function unlockVault(o: Omit<OpenVaultSlotInput, "row" | "expect"> & { rows: readonly VaultSlotRow[]; expect: UserChainState; slot?: string }): Promise<{ umk: Bytes; slot: string }> {
   const kind: VaultSlotKind = "passphrase" in o.unlock ? "passphrase" : "recoveryKey" in o.unlock ? "recovery-key" : "passkey-prf";
   const candidates = (Array.isArray(o.rows) ? o.rows : []).filter((r) => (o.slot !== undefined ? r.slot === o.slot : r.kind === kind));
-  const tries = kind === "passphrase" ? candidates.slice(0, 1) : candidates;
+  const tries = candidates.slice(0, VAULT_LIMITS.slotsPerUser);
   // No candidate still does the work of one (a passphrase still costs one derivation).
   const list = tries.length ? tries : [{ slot: o.slot ?? "none", kind, data: new Uint8Array(0) }];
   for (const row of list) {
+    // The slot id this key was opened under (the row may change while the crypto runs).
+    const slot = row.slot;
     try {
-      const umk = await openVaultSlot({ ...o, row, expect: o.expect });
-      return { umk, slot: row.slot };
+      const umk = await openVaultSlot({ ...o, row: { slot, kind: row.kind, data: row.data }, expect: o.expect });
+      return { umk, slot };
     } catch (e) {
       if (isOwnErrorCode(e, "E2eeInvalidInput")) throw e;
     }

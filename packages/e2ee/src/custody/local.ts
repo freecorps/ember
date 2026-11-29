@@ -3,11 +3,22 @@
  * where its own device keys live. One item per user: the User Master Key and the device's secrets.
  *
  * On the Web (`webLocalSlot`), invariant §2.2.3 holds: nothing in clear reaches IndexedDB. The item is AES-256-GCM
- * under a NON-EXTRACTABLE `CryptoKey` generated for it (`extractable: false`; IndexedDB stores the key object as is,
- * the browser never exports its bytes), with AAD `"ember-e2ee:v1:local-slot" ‖ 0x00 ‖ userId`. What that protects:
- * the disk, a copied profile, a backup of the browser's storage. What it does NOT: script running in the app's origin
- * (XSS, a malicious extension) can ask the browser to decrypt with the stored key. An app that cannot accept that keeps
- * no local slot and unlocks from the vault each session.
+ * under a NON-EXTRACTABLE `CryptoKey` generated for it (`extractable: false`), with AAD `"ember-e2ee:v1:local-slot" ‖
+ * 0x00 ‖ userId`. What that protects against: casual inspection of the storage (devtools, a dump of the database
+ * shows ciphertext) and exporting the key through JavaScript (`exportKey` refuses). What it does NOT protect against:
+ * - a copy of the browser profile or a backup of its storage: the browser serializes the `CryptoKey`'s material next
+ *   to the IndexedDB data, so a copied profile opened by the same browser decrypts the item (this is NOT protection at
+ *   rest against someone who gets the disk);
+ * - script running in the app's origin (XSS, a malicious extension): it can ask the browser to decrypt with the stored
+ *   key.
+ * An app that needs protection at rest keeps no plain local slot: it unlocks from the vault each session, or wraps
+ * the local item under a key the user must produce (a passkey PRF slot, `sealPasskeySlot`, or a passphrase) instead.
+ *
+ * `load` checks the item's format and user; it checks the Master Key against the user's sigchain only when given
+ * `expect` (the VERIFIED state): without it, that check is the caller's (`umkMatchesChain`) before any use.
+ *
+ * A store failure (IndexedDB, SecureStore, a cancelled biometric prompt) is `E2eeCryptoFailed { stage: "internal" }`,
+ * never the store's own error.
  *
  * React Native / Expo: `secureStoreLocalSlot` in `@freecorps/ember-e2ee/rn` (the platform keychain / keystore).
  */
@@ -15,9 +26,10 @@ import { codecGuard, decodeLabeled, encodeLabeled, KEM_NAMES, SUITES, type Kind 
 import { concat, utf8, zeroize, type Bytes } from "../crypto/bytes.ts";
 import { signingPublicKey, type SignatureSuite } from "../crypto/ed25519.ts";
 import { randomBytes } from "../crypto/provider.ts";
-import { cryptoUnavailable, decryptFailed, invalidInput } from "../errors.ts";
+import { cryptoFailed, cryptoUnavailable, decryptFailed, guardAsync, invalidInput } from "../errors.ts";
 import { hpkeSuiteOf, type KemName } from "../keys.ts";
-import type { DeviceSecrets } from "./identity.ts";
+import type { UserChainState } from "../sigchain.ts";
+import { umkMatchesChain, type DeviceSecrets } from "./identity.ts";
 
 /** What a device keeps: the Master Key, and its own device keys once it has some. */
 export type LocalSecrets = { userId: string; umk: Bytes; device?: DeviceSecrets };
@@ -60,7 +72,7 @@ export function encodeLocalSecrets(s: LocalSecrets): Bytes {
   );
 }
 
-/** Inverse of `encodeLocalSecrets`; public keys are re-derived from the secrets (nothing else is trusted). */
+/** Inverse of `encodeLocalSecrets` (the bytes are copied out: wiping `bytes` leaves the result intact); public keys are re-derived from the secrets (nothing else is trusted). */
 export function decodeLocalSecrets(bytes: Uint8Array): LocalSecrets {
   const x = codecGuard(
     () => decodeLabeled(LOCAL_LABEL, LOCAL, bytes) as { userId: string; umk: Bytes; device?: { deviceId: string; name?: string; suite: SignatureSuite; signing: Bytes; kem: KemName; enc: Bytes } },
@@ -82,13 +94,37 @@ export const zeroizeLocalSecrets = (s: LocalSecrets | null | undefined): void =>
   zeroize(s.umk, s.device?.signing.secretKey, s.device?.enc.secretKey);
 };
 
+/** What `LocalSlot.load` may check. */
+export type LocalLoadOptions = {
+  /**
+   * The user's VERIFIED sigchain state: the Master Key must derive its keys (`umkMatchesChain`), else the item is
+   * refused like a tampered one. Without it, checking is the caller's.
+   */
+  expect?: UserChainState;
+};
+
 /** Where a device keeps its local slots. */
 export interface LocalSlot {
   save(secrets: LocalSecrets): Promise<void>;
-  /** The secrets, or null when this device has none for `userId`. A tampered item throws `E2eeDecryptFailed { stage: "vault" }`. */
-  load(userId: string): Promise<LocalSecrets | null>;
+  /**
+   * The secrets, or null when this device has none for `userId`. A tampered item (or, with `expect`, a Master Key that
+   * is not the chain's) throws `E2eeDecryptFailed { stage: "vault" }`.
+   */
+  load(userId: string, o?: LocalLoadOptions): Promise<LocalSecrets | null>;
   remove(userId: string): Promise<void>;
 }
+
+/** Internal: `load`'s last step, shared with `rn.ts`. */
+export function checkLoaded(s: LocalSecrets, userId: string, o: LocalLoadOptions | undefined): LocalSecrets {
+  if (s.userId !== userId || (o?.expect !== undefined && !umkMatchesChain(s.umk, o.expect))) {
+    zeroizeLocalSecrets(s);
+    throw decryptFailed({ stage: "vault" });
+  }
+  return s;
+}
+
+/** Internal: a store call whose failure is never surfaced as is. */
+export const storeCall = <T>(fn: () => Promise<T>): Promise<T> => guardAsync(fn, () => cryptoFailed("internal"));
 
 /** An async key-value store that keeps structured-clonable values (IndexedDB: `indexedDbStore`). */
 export interface KeyValueStore {
@@ -122,13 +158,13 @@ export function webLocalSlot(o: { store?: KeyValueStore; subtle?: SubtleCrypto; 
         const key = await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
         const iv = randomBytes(12);
         const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv, additionalData: aadFor(secrets.userId) }, key, plain));
-        await store.set(prefix + secrets.userId, { v: 1, key, iv, ct } satisfies StoredItem);
+        await storeCall(() => store.set(prefix + secrets.userId, { v: 1, key, iv, ct } satisfies StoredItem));
       } finally {
         zeroize(plain);
       }
     },
-    async load(userId) {
-      const item = (await store.get(prefix + userId)) as Partial<StoredItem> | undefined | null;
+    async load(userId, lo) {
+      const item = (await storeCall(() => store.get(prefix + userId))) as Partial<StoredItem> | undefined | null;
       if (item === undefined || item === null) return null;
       const subtle = subtleOf(o.subtle);
       const k = item.key;
@@ -140,18 +176,13 @@ export function webLocalSlot(o: { store?: KeyValueStore; subtle?: SubtleCrypto; 
         throw decryptFailed({ stage: "vault" });
       }
       try {
-        const s = decodeLocalSecrets(plain);
-        if (s.userId !== userId) {
-          zeroizeLocalSecrets(s);
-          throw decryptFailed({ stage: "vault" });
-        }
-        return s;
+        return checkLoaded(decodeLocalSecrets(plain), userId, lo);
       } finally {
         zeroize(plain);
       }
     },
     async remove(userId) {
-      await store.delete(prefix + userId);
+      await storeCall(() => store.delete(prefix + userId));
     },
   };
 }

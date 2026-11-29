@@ -38,7 +38,7 @@ import {
 } from "../src/custody/index.ts";
 import { E2eeKeyring, newScopeSecret, reissueAccess, scopePublicKey, sealForMembers } from "../src/keys.ts";
 import { secureStoreLocalSlot } from "../src/rn.ts";
-import { linkRef, signLink, verifyOrgSigchain, verifyUserSigchain, type SignedLink } from "../src/sigchain.ts";
+import { linkRef, signingKeyId, signLink, verifyOrgSigchain, verifyUserSigchain, type SignedLink } from "../src/sigchain.ts";
 import { makeOrg, makeUser, memberKey, orgEvent } from "./chains.ts";
 import { errorOf, expectNoSecret, fakeRunner, sameError } from "./custody-helpers.ts";
 
@@ -89,15 +89,22 @@ describe("Recovery Key", () => {
     typo[3] = "zzzzq";
     const e1 = await errorOf(() => recoveryKeyFromWords(typo));
     expect(e1).toMatchObject({ code: "E2eeInvalidInput", data: { what: "recoveryKey", reason: "format" } });
-    const swapped = [...words];
-    [swapped[0], swapped[1]] = [swapped[1]!, swapped[0]!];
-    if (swapped[0] !== words[0]) {
-      const e2 = await errorOf(() => recoveryKeyFromWords(swapped));
-      expect(e2).toMatchObject({ code: "E2eeInvalidInput", data: { what: "recoveryKey" } });
-      expectNoSecret(e2, [words.join(" "), ...words.slice(0, 4), k]);
-    }
+    // The lowest bit of the last word is the checksum's last bit: flipping it always breaks the checksum.
+    const flipped = [...words];
+    flipped[23] = BIP39_ENGLISH[BIP39_ENGLISH.indexOf(words[23]!) ^ 1]!;
+    const e2 = await errorOf(() => recoveryKeyFromWords(flipped));
+    expect(e2).toMatchObject({ code: "E2eeInvalidInput", data: { what: "recoveryKey", reason: "mismatch" } });
+    // Multi-word fragments (a single word, say "code", would match the error's own property names).
+    expectNoSecret(e2, [words.join(" "), words.slice(0, 2).join(" "), words.slice(20).join(" "), k]);
     expectNoSecret(e1, [words.join(" "), k]);
     expect(await errorOf(() => recoveryKeyFromWords(words.slice(0, 23)))).toMatchObject({ code: "E2eeInvalidInput" });
+    // A sparse array (a hole where a word should be) is a format error, not a TypeError.
+    const holed = [...words] as (string | undefined)[];
+    delete holed[5];
+    expect(await errorOf(() => recoveryKeyFromWords(holed as string[]))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "recoveryKey", reason: "format" } });
+    const sparse = new Array<string>(24);
+    sparse[0] = words[0]!;
+    expect(await errorOf(() => recoveryKeyFromWords(sparse))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "recoveryKey", reason: "format" } });
   });
 
   it("base32 code: groups of 4, Crockford's lenient reading, checksum", async () => {
@@ -121,6 +128,18 @@ describe("Recovery Key", () => {
     expect(kit.fingerprint).toMatch(/^[0-9A-HJKMNP-TV-Z]{8}$/);
     expect(kit.fingerprint).toBe(recoveryKeyFingerprint(k));
     for (const form of [kit.words.join(" "), kit.code, kit.qr]) expect(parseRecoveryKey(form)).toEqual(k);
+    // The code typed with spaces instead of dashes (groups that are all letters included) is still a code.
+    for (let i = 0; i < 30; i++) {
+      const k2 = randomBytes(32);
+      expect(parseRecoveryKey(recoveryKeyToCode(k2).replace(/-/g, " ").toLowerCase())).toEqual(k2);
+    }
+    const lettersOnly = new Uint8Array(32); // a key whose code starts with letter-only groups
+    for (let i = 0; i < 1000; i++) {
+      const c = recoveryKeyToCode(lettersOnly);
+      if (/^[A-Z]{4}-[A-Z]{4}/.test(c)) break;
+      lettersOnly.set(randomBytes(32));
+    }
+    expect(parseRecoveryKey(recoveryKeyToCode(lettersOnly).replace(/-/g, " "))).toEqual(lettersOnly);
   });
 });
 
@@ -224,6 +243,12 @@ describe("vault slots", () => {
       expect(e).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "vault" } });
       expect(a.runner.calls).toEqual([{ N: 2 ** 17, r: 8, p: 1 }]);
     }
+    // Under a ceiling below the defaults' 128 MiB, the stand-in derivation fits the ceiling (still exactly one).
+    a.runner.calls.length = 0;
+    const low = { maxMemory: 64 * 1024 * 1024 };
+    const e64 = await errorOf(openVaultSlot({ userId: "ana", row: editSlot(pw, { params: `scrypt$1$N=16384,r=8,p=1,l=32$${salt}` }), unlock: { passphrase: PASSPHRASE }, expect: a.state, runner: a.runner, scryptLimits: low }));
+    expect(e64).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "vault" } });
+    expect(a.runner.calls).toEqual([{ N: 2 ** 16, r: 8, p: 1 }]);
     // And a new slot can never be made below the floor either.
     expect(await errorOf(sealPassphraseSlot({ userId: "ana", umk: a.umk, passphrase: PASSPHRASE, now: NOW, scrypt: { N: 2 ** 14 }, runner: a.runner }))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "scryptParams" } });
   });
@@ -247,7 +272,20 @@ describe("vault slots", () => {
     const wrongRk = randomBytes(32);
     const e = await errorOf(unlockVault({ userId: "ana", rows: a.slots, unlock: { recoveryKey: wrongRk }, expect: a.state }));
     expect(e).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "vault" } });
-    expectNoSecret(e, [wrongRk, a.recoveryKey, a.umk, ...recoveryKeyToWords(a.recoveryKey).slice(0, 3).map((w) => w + " ")]);
+    expectNoSecret(e, [wrongRk, a.recoveryKey, a.umk, recoveryKeyToWords(a.recoveryKey).slice(0, 3).join(" ")]);
+  });
+
+  it("unlockVault tries every passphrase slot (one derivation each), and returns the id it opened", async () => {
+    const a = await account();
+    const other = await sealPassphraseSlot({ userId: "ana", umk: a.umk, passphrase: "the second passphrase", now: NOW, runner: a.runner });
+    a.runner.calls.length = 0;
+    const u = await unlockVault({ userId: "ana", rows: [...a.slots, other], unlock: { passphrase: "the second passphrase" }, expect: a.state, runner: a.runner });
+    expect(u.slot).toBe(other.slot);
+    expect(u.umk).toEqual(a.umk);
+    expect(a.runner.calls).toHaveLength(2);
+    a.runner.calls.length = 0;
+    expect(await errorOf(unlockVault({ userId: "ana", rows: [...a.slots, other], unlock: { passphrase: "neither of them!" }, expect: a.state, runner: a.runner }))).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "vault" } });
+    expect(a.runner.calls).toHaveLength(2);
   });
 
   it("changing the passphrase re-seals in place; the old one stops opening that row", async () => {
@@ -293,11 +331,33 @@ describe("local slots", () => {
     expect(await slot.load("ana")).toBeNull();
   });
 
+  it("Web: `load(userId, { expect })` refuses a Master Key that is not the chain's; store failures never surface as is", async () => {
+    const a = await account();
+    const other = await account();
+    const store = memoryStore();
+    const slot = webLocalSlot({ store });
+    await slot.save({ userId: "ana", umk: a.umk, device: a.device });
+    expect((await slot.load("ana", { expect: a.state }))!.umk).toEqual(a.umk);
+    expect(await errorOf(slot.load("ana", { expect: other.state }))).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "vault" } });
+    const broken: KeyValueStore = {
+      get: async () => Promise.reject(new Error("disk says: secret-ish detail")),
+      set: async () => Promise.reject(new Error("quota")),
+      delete: async () => Promise.reject(new Error("nope")),
+    };
+    const b = webLocalSlot({ store: broken });
+    for (const p of [() => b.load("ana"), () => b.save({ userId: "ana", umk: a.umk }), () => b.remove("ana")]) {
+      const e = await errorOf(p);
+      expect(e).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "internal" } });
+      expect(JSON.stringify(e)).not.toContain("secret-ish");
+    }
+  });
+
   it("React Native: SecureStore keys in its alphabet; round trip; another user's value is refused", async () => {
     const a = await account();
     const m = new Map<string, string>();
     const opts: unknown[] = [];
     const ss = {
+      WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6,
       getItemAsync: async (k: string, o?: Record<string, unknown>) => (opts.push(o), m.get(k) ?? null),
       setItemAsync: async (k: string, v: string, o?: Record<string, unknown>) => void (opts.push(o), m.set(k, v)),
       deleteItemAsync: async (k: string) => void m.delete(k),
@@ -314,6 +374,43 @@ describe("local slots", () => {
     const bobKey = [...m.keys()].find((k) => k !== key)!;
     m.set(bobKey, m.get(key!)!);
     expect(await errorOf(slot.load("bob"))).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "vault" } });
+  });
+
+  it("React Native: ThisDeviceOnly keychain accessibility by default (never in an iOS backup), overridable; load checks `expect`; SecureStore errors normalized", async () => {
+    const a = await account();
+    const other = await account();
+    const m = new Map<string, string>();
+    const seen: Record<string, unknown>[] = [];
+    const module = (constant: unknown) => ({
+      ...(constant !== undefined ? { WHEN_UNLOCKED_THIS_DEVICE_ONLY: constant } : {}),
+      AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: 7,
+      WHEN_UNLOCKED: 0,
+      getItemAsync: async (k: string, o?: Record<string, unknown>) => (seen.push(o!), m.get(k) ?? null),
+      setItemAsync: async (k: string, v: string, o?: Record<string, unknown>) => void (seen.push(o!), m.set(k, v)),
+      deleteItemAsync: async (k: string, o?: Record<string, unknown>) => void (seen.push(o!), m.delete(k)),
+    });
+    const ss = module(6);
+    const slot = secureStoreLocalSlot(ss, { options: { requireAuthentication: true } });
+    await slot.save({ userId: "ana", umk: a.umk, device: a.device });
+    expect((await slot.load("ana", { expect: a.state }))!.umk).toEqual(a.umk);
+    await slot.remove("bob");
+    expect(seen.length).toBe(3);
+    for (const o of seen) expect(o).toEqual({ requireAuthentication: true, keychainAccessible: 6 });
+    // The caller's choice wins (e.g. background access, as ember-expo-push does).
+    seen.length = 0;
+    await secureStoreLocalSlot(ss, { options: { keychainAccessible: ss.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY } }).save({ userId: "ana", umk: a.umk });
+    expect(seen).toEqual([{ keychainAccessible: 7 }]);
+    // A module without the constant: refused unless the accessibility is given explicitly (never expo's backed-up default).
+    expect(await errorOf(() => secureStoreLocalSlot(module(undefined)))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "vault" } });
+    expect(() => secureStoreLocalSlot(module(undefined), { options: { keychainAccessible: 7 } })).not.toThrow();
+    // `expect`: another chain's Master Key is refused like a tampered item.
+    await slot.save({ userId: "ana", umk: a.umk, device: a.device });
+    expect(await errorOf(slot.load("ana", { expect: other.state }))).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "vault" } });
+    // A cancelled biometric prompt / keychain error: the package's error, never the platform's message.
+    const failing = { ...module(6), getItemAsync: async () => Promise.reject(new Error("User canceled the operation: ana's key")) };
+    const e = await errorOf(secureStoreLocalSlot(failing).load("ana"));
+    expect(e).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "internal" } });
+    expect(JSON.stringify(e)).not.toContain("canceled");
   });
 });
 
@@ -351,8 +448,50 @@ describe("Org Admin Recovery, the user's side", () => {
     expect(ring.scopeSecret(ref)).toEqual(secret);
     // The old User Key is not the signed one any more.
     expect(await errorOf(acceptKeyboxes(v, { userId: "bob", userKey: bobAcc.identity.userKey, boxes: served, keyring: ring }))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "key" } });
-    // A box the server forged fails.
+    // A box the server forged fails, and leaves the keyring as it was (no box of the batch is added).
     const fake = { ...served[0]!, wrapped: randomBytes(served[0]!.wrapped.length) };
     expect(await errorOf(acceptKeyboxes(v, { userId: "bob", userKey: id.userKey, boxes: [fake], keyring: new E2eeKeyring() }))).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "keybox" } });
+    const clean = new E2eeKeyring();
+    expect(await errorOf(acceptKeyboxes(v, { userId: "bob", userKey: id.userKey, boxes: [...served, fake], keyring: clean }))).toMatchObject({ code: "E2eeDecryptFailed", data: { stage: "keybox" } });
+    expect(clean.scopeSecret(ref)).toBeUndefined();
+  });
+
+  it("after a recovery_reset (user key version back to 1), the org's membership version 2 still opens: versions are independent, the key is compared", async () => {
+    const ana = makeUser("ana");
+    const org = makeOrg("acme", ana);
+    const bobAcc = await account("bob");
+    const recovery = generateHpkeKeyPair(HPKE_CLASSIC);
+    orgEvent(org, ana, memberKey(ana));
+    orgEvent(org, ana, memberKeyEvent(verify("bob", bobAcc.links), 1));
+    const secret = newScopeSecret();
+    const ref = { orgId: "acme", chainGen: 1, scope: "team:fin", epoch: 1 };
+    orgEvent(org, ana, { type: "create_scope", scope: "team:fin", epoch: 1, publicKey: scopePublicKey(secret, "x25519", ref), corporate: true });
+    let v = verifyOrgSigchain(org.chain, { orgId: "acme" });
+    orgEvent(org, ana, { type: "set_policy", enabled: true, modules: "all", suite: "classic", verificationMode: "tofu-alert", adminRecovery: true, recoveryKey: { kem: "x25519", publicKey: recovery.publicKey } });
+    const pending = verifyOrgSigchain(org.chain, { orgId: "acme", pin: v.pin });
+    v = verifyOrgSigchain(org.chain, { orgId: "acme", pin: v.pin, acceptPolicyChange: pending.policyChange! });
+    const rbox = (await sealForMembers(v, { scope: "team:fin", epoch: 1, secret })).find((b) => b.recipient.kind === "recovery")!;
+
+    // Bob lost everything: a new generation with a new Master Key; its User Key is version 1 again.
+    const umk2 = newUserMasterKey();
+    const master2 = deriveMasterIdentityKey(umk2, { userId: "bob", chainGen: 2, suite: "classic" });
+    const uk2 = deriveUserKey(umk2, { userId: "bob", chainGen: 2, kem: "x25519", keyVersion: 1 });
+    const reset = signLink({ chain: "user", entity: "bob", chainGen: 2, seq: 1, prevHash: null, time: NOW, event: { type: "recovery_reset", masterKey: { suite: "classic", publicKey: master2.publicKey }, userKey: { kem: "x25519", publicKey: uk2.publicKey }, replaces: linkRef(bobAcc.links[bobAcc.links.length - 1]!, "user") }, signers: [{ suite: "classic", secretKey: master2.secretKey }] });
+    const masterPub = { suite: "classic" as const, publicKey: master2.publicKey };
+    const bobReset = verifyUserSigchain([reset], { userId: "bob", verificationMode: "tofu-alert", acceptReset: { chainGen: 2, rootKeyId: signingKeyId(masterPub), verifiedBy: "user-confirmation" } });
+    expect(bobReset.state.userKeyVersion).toBe(1);
+    // The org's rules want a HIGHER membership version than before (1): the admin signs 2.
+    orgEvent(org, ana, memberKeyEvent(bobReset, 2));
+    v = verifyOrgSigchain(org.chain, { orgId: "acme", pin: v.pin });
+    expect(v.state.members.get("bob")!.keyVersion).toBe(2);
+    const reissued = await reissueAccess(v, { userId: "bob", recovery: { kem: "x25519", secretKey: recovery.secretKey }, boxes: [{ scope: "team:fin", epoch: 1, wrapped: rbox.wrapped }] });
+    const served = reissued.map((r) => ({ chainGen: r.chainGen, scope: r.scope, epoch: r.epoch, recipient: r.recipientKey, wrapped: r.wrapped }));
+    const id = identityFor(umk2, bobReset.state)!;
+    expect(id.userKey.keyVersion).toBe(1);
+    const ring = new E2eeKeyring();
+    expect(await acceptKeyboxes(v, { userId: "bob", userKey: id.userKey, boxes: served, keyring: ring })).toBe(1);
+    expect(ring.scopeSecret(ref)).toEqual(secret);
+    // The old generation's key (same version number 1) is not the signed key: refused.
+    expect(await errorOf(acceptKeyboxes(v, { userId: "bob", userKey: bobAcc.identity.userKey, boxes: served, keyring: new E2eeKeyring() }))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "key", reason: "mismatch" } });
   });
 });

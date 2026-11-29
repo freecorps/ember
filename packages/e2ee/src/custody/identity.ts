@@ -19,7 +19,8 @@
  *
  * Limit: rotating the User Key (`rotate_user_key`) under the SAME Master Key does not protect against a leaked Master
  * Key (every version derives from it). A Master Key that leaked (or a passphrase that did, see `vault.ts`) calls for a
- * new generation with a new Master Key (`recovery_reset`).
+ * new generation with a new Master Key (`recovery_reset`). The component refuses a user's `recovery_reset` unless the
+ * install sets `allowUserRecoveryReset`, OFF by default until PR 9: until then that remedy is not available by default.
  */
 import { codecGuard, encodeLabeled, KEM_NAMES, SUITES, type KemName, type Kind } from "../codec.ts";
 import { constantTimeEqual, zeroize, type Bytes } from "../crypto/bytes.ts";

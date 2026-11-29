@@ -104,4 +104,28 @@ describe("passkey PRF slots", () => {
     expect(await errorOf(unlockWithPasskey({ userId: "ana", rows: [s1], credentials: { get: async (o) => w.auth.get({ publicKey: { ...o.publicKey, allowCredentials: [{ type: "public-key", id: idBytes(other) }], extensions: { prf: { evalByCredential: { [other]: { first: randomBytes(32) } } } } } }) }, expect: w.state }))).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "webauthn" } });
     expect(() => betterAuthPasskeyIds([{ credentialID: "" }])).toThrow();
   });
+
+  it("two slots on one credential: sealing with `rows` skips a credential that has one; unlock opens the slot whose input it evaluated", async () => {
+    const w = await world();
+    w.auth.pick = () => w.phone;
+    const s1 = await sealPasskeySlot({ userId: "ana", umk: w.umk, credentials: w.auth, credentialIds: w.ids, now: 2 });
+    // With the existing rows, the phone (taken) is not offered again; only the laptop is.
+    w.auth.seen = [];
+    w.auth.pick = (allowed) => allowed[0];
+    const s2 = await sealPasskeySlot({ userId: "ana", umk: w.umk, credentials: w.auth, credentialIds: w.ids, now: 3, rows: [...w.slots, s1] });
+    expect(w.auth.seen[0]!.allowCredentials.map((c) => base64url(c.id))).toEqual([w.laptop]);
+    expect(parseVaultSlot(s2.data).params.startsWith(`prf$1$${w.laptop}$`)).toBe(true);
+    // Every credential taken: refused before any ceremony.
+    w.auth.seen = [];
+    expect(await errorOf(sealPasskeySlot({ userId: "ana", umk: w.umk, credentials: w.auth, credentialIds: w.ids, now: 4, rows: [s1, s2] }))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "passkey", reason: "mismatch" } });
+    expect(w.auth.seen).toHaveLength(0);
+    // Duplicates made anyway (no `rows`): whichever order the server serves them in, the unlock works.
+    w.auth.pick = () => w.phone;
+    const twin = await sealPasskeySlot({ userId: "ana", umk: w.umk, credentials: w.auth, credentialIds: [idBytes(w.phone)], now: 5 });
+    for (const rows of [[s1, twin], [twin, s1]]) {
+      const u = await unlockWithPasskey({ userId: "ana", rows, credentials: w.auth, expect: w.state });
+      expect(u.umk).toEqual(w.umk);
+      expect(u.slot).toBe(rows[0]!.slot);
+    }
+  });
 });

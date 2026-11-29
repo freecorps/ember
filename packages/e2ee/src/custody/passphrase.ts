@@ -15,7 +15,7 @@
  */
 import { utf8, zeroize, type Bytes } from "../crypto/bytes.ts";
 import { deriveScryptKey, validateScryptParams, type ScryptLimitOverrides, type ScryptParams, type ScryptProgress } from "../crypto/scrypt.ts";
-import { cryptoFailed, guardAsync, invalidInput } from "../errors.ts";
+import { cryptoFailed, invalidInput } from "../errors.ts";
 
 /** One derivation: the passphrase as NFKC-normalized UTF-8 (the runner may zeroize or detach it). */
 export type ScryptJob = { passphrase: Uint8Array; params: ScryptParams; limits?: ScryptLimitOverrides; onProgress?: ScryptProgress };
@@ -42,13 +42,19 @@ export async function derivePassphraseKey(passphrase: string, params: ScryptPara
   if (typeof runner !== "function") throw invalidInput("worker", "type");
   const pw = passphraseBytes(passphrase);
   const job: ScryptJob = { passphrase: pw, params, ...(o.limits ? { limits: o.limits } : {}), ...(o.onProgress ? { onProgress: o.onProgress } : {}) };
-  let out: Uint8Array | undefined;
+  let out: unknown;
   try {
-    out = await guardAsync(() => runner(job), () => cryptoFailed("kdf"));
+    // Whatever a runner throws (even one of this package's own errors) is the documented KDF failure.
+    try {
+      out = await runner(job);
+    } catch {
+      throw cryptoFailed("kdf");
+    }
     if (!(out instanceof Uint8Array) || out.length !== params.dkLen) throw cryptoFailed("kdf");
     return new Uint8Array(out);
   } finally {
-    zeroize(pw, out);
+    // A runner may have detached the passphrase (a transfer): `zeroize` skips an empty / detached buffer.
+    zeroize(pw, out instanceof Uint8Array ? out : undefined);
   }
 }
 
@@ -113,7 +119,10 @@ export function workerScryptRunner(create: () => ScryptWorkerLike): ScryptRunner
       if (m.key instanceof ArrayBuffer) p.resolve(new Uint8Array(m.key));
       else p.reject();
     });
-    w.addEventListener("error", () => failAll());
+    // Only the CURRENT Worker's error fails the pending jobs: one that was closed and replaced is ignored.
+    w.addEventListener("error", () => {
+      if (worker === w) failAll();
+    });
     worker = w;
     return w;
   };

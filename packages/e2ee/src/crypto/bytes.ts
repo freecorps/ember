@@ -67,7 +67,8 @@ export function isAllZero(b: Uint8Array): boolean {
 
 /** Overwrites key material in place. Best effort: JS engines may have copied it, but our own buffers are cleared. */
 export function zeroize(...buffers: Array<Uint8Array | undefined>): void {
-  for (const b of buffers) b?.fill(0);
+  // A detached buffer (transferred to a Worker) has byteLength 0 and nothing left to wipe; `fill` would throw.
+  for (const b of buffers) if (b && b.byteLength > 0) b.fill(0);
 }
 
 export function hex(b: Uint8Array): string {

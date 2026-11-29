@@ -69,7 +69,9 @@ function wordNumber(token: string): number | undefined {
 
 /** The Recovery Key of 24 BIP-39 words (checksum checked). */
 export function recoveryKeyFromWords(words: string | readonly string[]): Bytes {
-  const list = typeof words === "string" ? words.normalize("NFKD").toLowerCase().trim().split(/\s+/) : words.map((w) => (typeof w === "string" ? w.normalize("NFKD").toLowerCase().trim() : ""));
+  if (typeof words !== "string" && !Array.isArray(words)) throw invalidInput("recoveryKey", "type");
+  // `Array.from` reads holes of a sparse array as `undefined` (`map` would keep them): a missing word is a format error.
+  const list = typeof words === "string" ? words.normalize("NFKD").toLowerCase().trim().split(/\s+/) : Array.from(words, (w: unknown) => (typeof w === "string" ? w.normalize("NFKD").toLowerCase().trim() : ""));
   if (list.length !== 24) throw invalidInput("recoveryKey", "format");
   const bits = new Uint8Array(33);
   for (let i = 0; i < 24; i++) {
@@ -81,7 +83,7 @@ export function recoveryKeyFromWords(words: string | readonly string[]): Bytes {
     for (let b = 0; b < 11; b++) if ((n >> (10 - b)) & 1) bits[(i * 11 + b) >> 3]! |= 1 << (7 - ((i * 11 + b) & 7));
   }
   const key = bits.slice(0, RECOVERY_KEY_LENGTH);
-  const ok = sha256(key)[0] === bits[32];
+  const ok = constantTimeEqual(sha256(key).subarray(0, 1), bits.subarray(32, 33));
   zeroize(bits);
   if (!ok) {
     zeroize(key);
@@ -144,12 +146,16 @@ export function recoveryKeyFromCode(code: string): Bytes {
   return key;
 }
 
-/** Reads a Recovery Key in any of its forms: 24 words, the base32 code, or the QR payload (`ember-rk:1:…`). */
+/**
+ * Reads a Recovery Key in any of its forms: 24 words, the base32 code (with dashes, spaces or nothing between its
+ * groups), or the QR payload (`ember-rk:1:…`). Exactly 24 whitespace-separated tokens are words; anything else is a
+ * code (whose 14 groups of 4 never make 24 tokens).
+ */
 export function parseRecoveryKey(input: string): Bytes {
   if (typeof input !== "string") throw invalidInput("recoveryKey", "type");
-  const t = input.trim();
+  const t = input.normalize("NFKC").trim();
   if (t.startsWith(QR_PREFIX)) return recoveryKeyFromCode(t.slice(QR_PREFIX.length));
-  return /[a-z]{3,}\s+[a-z]{3,}/i.test(t) && t.split(/\s+/).length >= 12 ? recoveryKeyFromWords(t) : recoveryKeyFromCode(t);
+  return t.split(/\s+/).length === 24 ? recoveryKeyFromWords(t) : recoveryKeyFromCode(t);
 }
 
 /** A short fingerprint of a Recovery Key (8 base32 characters of an HKDF of it): tells two kits apart, reveals nothing. */
