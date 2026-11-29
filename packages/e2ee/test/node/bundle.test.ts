@@ -43,6 +43,9 @@ async function bundle(entry: string) {
  * PR 7 (whole entry): /migrations 60.3 KiB on macOS (the runners: sealing, opening, grants, `legacy_import`, the
  *   KT wait, and the server builders of `E2eeMigrations`) -> 64 KiB. `E2eeMigrationFailed` grew errors.ts: every
  *   other entry keeps more than 4%.
+ * PR 7 review rounds: /migrations 63.2 KiB on macOS after rounds 3-4, 63.9 KiB (65 468 B; CI 65 893 B, past 64 KiB)
+ *   after the re-check fixes (the org-view freshness gate, the operator's grant options, `collectLegacyProofs`,
+ *   `userKtProof`) -> 68 KiB (3% left on CI).
  */
 const KiB = 1024;
 const CEILINGS = {
@@ -61,7 +64,7 @@ const CEILINGS = {
   rn: 48 * KiB,
   client: 63 * KiB,
   multitab: 41 * KiB,
-  migrations: 64 * KiB,
+  migrations: 68 * KiB,
 } as const;
 
 const report = (name: string, b: { bytes: number; gzip: number }) => console.log(`${name}: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip (${b.gzip} B)`);
