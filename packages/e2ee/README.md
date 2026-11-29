@@ -674,9 +674,14 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   `--drop-unreachable-grants <table>` drops such grants instead (their recipients lose access). A grant one of a
   user's devices signed is kept only when that user's chain verifies with Key Transparency (`--witness`, the app's
   `userKtProof`; a `sharded` directory is read in `e2ee_dir:<userId>`): otherwise the run stops on it (or drops it,
-  opted in: without `--witness` that is every device grant, and the CLI warns). The list of grants is the server's: `--revoke <gid|user:<id>|scope:<scope>:<epoch>>` always drops the
+  opted in: without `--witness` that is every device grant, and the CLI warns). A device-signed scope grant made
+  before this version (no DEK proof) is checked by unwrapping it with the scope key of its epoch: when the keyring
+  lacks that key (an older epoch than the item's), the run stops naming the grant and the key (load that epoch's
+  keybox, or `--drop-unreachable-grants`), never dropping it silently. The list of grants is the server's: `--revoke <gid|user:<id>|scope:<scope>:<epoch>>` always drops the
   grants you revoked (matched against the signed grant); without it, revoking one grant retroactively trusts the
-  server to stop serving it. `decrypt` drops the item's grants.
+  server to stop serving it. The list is bound to the `--all-documents` job (a digest in the job): the same list
+  resumes from the checkpoint, another one scans again from the start, and a resume that omits it is refused (pass
+  it again, or `--restart`). `decrypt` drops the item's grants.
 - **The epoch guard** (`E2ee.epochTriggers`, PR 6) accepts the runners' writes: both paths seal under the scope's
   current epoch. A runner acting on a stale view would seal under a superseded one, and the guard refuses it.
 - **Provenance:** content the server held (plaintext, `hpke-*`, or already from a `legacy_import`) is published in a
