@@ -40,6 +40,14 @@ export function ktUser(id: string, at = T0): TestUser {
   return u;
 }
 
+const SHARED_USER_KEY = generateHpkeKeyPair(HPKE_CLASSIC);
+/** Just a user's `init` (with its IdP assertion): the cheapest valid first link, for tests with many users. */
+export function ktInitLink(id: string, at = T0): SignedLink {
+  const master = generateSigningKeyPair("classic");
+  const chain: SignedLink[] = [];
+  return append(chain, "user", id, { type: "init", masterKey: pub(master), userKey: { kem: "x25519", publicKey: SHARED_USER_KEY.publicKey }, assertion: assertionFor(id, 1, master, { at }) }, [signer(master)]);
+}
+
 /** A user `recovery_reset` (new Master Identity Key, generation + 1), with the assertion `a` (default: a valid one). */
 export function userReset(u: TestUser, o: { assertion?: IdpAssertion | null; at?: number; master?: SigningKeyPair } = {}): { link: SignedLink; master: SigningKeyPair; chain: SignedLink[] } {
   const master = o.master ?? generateSigningKeyPair("classic");

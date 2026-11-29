@@ -15,7 +15,7 @@ import type { KtProofBundle, KtSubmission } from "../../src/kt/core.ts";
 import { verifyOrgWithKt, verifyUserWithKt } from "../../src/kt/verify.ts";
 import { signingKeyId } from "../../src/sigchain.ts";
 import { append, makeOrg, memberKey, pub, signer } from "../chains.ts";
-import { assertionFor, idpKeys, ISSUER, ktUser, newWitness, userReset } from "../kt-world.ts";
+import { assertionFor, idpKeys, ISSUER, ktInitLink, ktUser, newWitness, userReset } from "../kt-world.ts";
 import { generateSigningKeyPair } from "../../src/crypto/index.ts";
 import { makeUser } from "../chains.ts";
 
@@ -166,8 +166,8 @@ describe("e2eeComponent: Key Transparency", () => {
     const N = 150;
     for (let i = 0; i < N; i++) {
       const u = ktUser(`u${i}`, w.t.now());
-      // Both links: two steps per entity (seq 1, then the head), so epochs and batches continue.
-      for (const l of u.chain) await as(w, u.id).mutation(w.api.chain.appendUser, { link: l }, GLOBAL);
+      // The first 10 append both links: two steps each (seq 1, then the head), so they continue in the next epoch.
+      for (const l of i < 10 ? u.chain : u.chain.slice(0, 1)) await as(w, u.id).mutation(w.api.chain.appendUser, { link: l }, GLOBAL);
     }
     const first = w.t.scheduled().find((j) => j.shard === "global:main")!;
     const { stats } = await w.t.measure(() => w.t.runScheduled(first.id));
@@ -175,19 +175,18 @@ describe("e2eeComponent: Key Transparency", () => {
     expect(stats.rowsWritten).toBeLessThan(6000);
     expect(stats.documentsRead).toBeLessThan(8000);
     await w.t.finishScheduled();
-    // 150 entities × 2 steps at 128 per epoch: 2 epochs for the seq 1s (128 + 22), 2 for the heads.
-    expect(await relay(w, "users", GLOBAL)).toBe(4);
+    // 150 seq 1s at 128 per epoch (128 + 22, pending rows in index order: u0, u1, u10…), then the heads of the
+    // two-step users: u8 and u9 come after the first 128, so their heads need a third epoch.
+    expect(await relay(w, "users", GLOBAL)).toBe(3);
+    expect(((await w.t.query(w.api.kt.userProof, { userId: "u3" }, GLOBAL)) as KtProofBundle).entry?.latestSeq).toBe(2);
     const status = (await w.t.query(w.api.kt.status, { logId: "users" }, GLOBAL)) as { pending: number; blocked: unknown[] };
     expect(status).toMatchObject({ pending: 0, blocked: [] });
   });
 
   it("B3: more than 1024 pending entities drain over several batches, each within the engine's limits, all mapped", async () => {
     const w = await world();
-    const N = 1100;
-    for (let i = 0; i < N; i++) {
-      const u = ktUser(`p${i}`, w.t.now());
-      await as(w, u.id).mutation(w.api.chain.appendUser, { link: u.chain[0] }, GLOBAL);
-    }
+    const N = 1040;
+    for (let i = 0; i < N; i++) await as(w, `p${i}`).mutation(w.api.chain.appendUser, { link: ktInitLink(`p${i}`, w.t.now()) }, GLOBAL);
     let batches = 0;
     for (;;) {
       const job = w.t.scheduled().find((j) => j.shard === "global:main" && String((j as { fn?: string }).fn).endsWith("publish"));
