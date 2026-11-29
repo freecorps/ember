@@ -709,11 +709,11 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
   - *Desvios:* o `multiTab` do e2ee é `packages/e2ee/src/multitab.ts` (o §8.3 citava `packages/client/src/multitab.ts`, que é o hub de sockets e fica sem cripto). Mutation restaurada do storage depois de um restart não roda update otimista (só há ciphertext; a PR 6 pode decifrar no boot). O cache de TanStack é purgado a cada lock (`E2eeProvider queryClient`), não cifrado.
   - *Gancho da PR 6:* `verifyDecoded` (conferir `_bi_*` contra os campos decifrados) e `sealExtras` (calcular `_bi_*` ao selar), sem implementação.
   - *Erros novos:* `E2eeLocked { reason: "locked" | "cancelled" | "result" }`, `E2eePolicyRefused { reason: "downgrade" | "org" }`; rótulos `manifest`, `scope`, `session`, `tab` em `E2eeInvalidInput`.
-  - *Medido (§12.2 item 1, E2EE desligado; tabela no corpo da PR):* bundle do `EmberClient` sem plugin +991 B gzip (on-load, split; 27.388 → 28.379 B); depois da rodada de revisão, +855 B (27.392 → 28.247 B: a composição de vários plugins saiu para `composePlugins`, fora do bundle de quem não a chama). O hot path ficou dentro de ±3% (o engine não mudou), e quase todo o ponta a ponta também. **Desvio registrado:** "first result new shard" deu −5% (p50 3,62 ms no branch nas duas rodadas, contra 3,62 e 4,00 ms do `main`). A variação está nas rodadas do próprio `main`, não no branch (o caminho não passa pelo gancho sem plugin); fica fora do ±3% da meta e não foi tratada como regressão.
+  - *Medido (§12.2 item 1, E2EE desligado; tabela no corpo da PR):* bundle do `EmberClient` sem plugin +991 B gzip (on-load, split; 27.388 → 28.379 B); depois da rodada de revisão, +855 B (27.392 → 28.247 B: a composição de vários plugins saiu para `composePlugins`, fora do bundle de quem não a chama); depois da segunda rodada, +896 B (27.390 → 28.286 B: os args do app em `getAllQueries` e a reentrância de `mutationArgs`). O hot path ficou dentro de ±3% (o engine não mudou), e quase todo o ponta a ponta também. **Desvio registrado:** "first result new shard" deu −5% (p50 3,62 ms no branch nas duas rodadas, contra 3,62 e 4,00 ms do `main`). A variação está nas rodadas do próprio `main`, não no branch (o caminho não passa pelo gancho sem plugin); fica fora do ±3% da meta e não foi tratada como regressão.
   - *Fechado na revisão de segurança (sondas P2–P9) e nas revisões dos bots:*
-    - **B1:** um `lock`/`signOut` durante a entrega de chaves entre abas era desfeito. Agora todo `lock`, remoto ou local, cancela o pedido em voo, mesmo com a aba já trancada. O import confere, numa seção síncrona, a contagem de locks e o `unlockGeneration` do pedido. Um relógio de locks (Lamport, `hello` para abas novas) impede que uma aba atrasada responda e que um `unlocked` velho inicie pedido.
+    - **B1:** um `lock`/`signOut` durante a entrega de chaves entre abas era desfeito. Agora todo `lock`, remoto ou local, cancela o pedido em voo, mesmo com a aba já trancada. O import confere, numa seção síncrona, a contagem de locks e o `unlockGeneration` do pedido. Na segunda rodada (SF2) o relógio de locks (Lamport) saiu: com entrega fora de ordem ele não segurava (a resposta de uma terceira aba ao `hello` subia o relógio de uma aba que não tinha visto o lock; dois locks concorrentes davam o mesmo valor). Agora cada lock tem um id, toda mensagem leva os ids dos últimos locks vistos, e uma aba que fica sabendo de um lock que não viu trata isso como o lock (tranca e repassa). Isso não depende da ordem do `BroadcastChannel` (contracts.md).
     - **S1:** `setOrg`/`verifyOrg` cancelavam decifragens e seals em voo. Agora a sessão é um objeto por identidade, com a org trocada dentro dela. As verificações são ordenadas pelo início: uma mais velha que termina depois não substitui a mais nova.
-    - **S2:** o codegen emite `queries` (as tabelas `required` do tipo de retorno de cada query). Nessas queries, um objeto sem `_id` reconhecível que carrega campo cifrado é recusado. O limite e a regra da UI estão em contracts.md (`e2eeMeta(doc) === undefined` = não cifrado).
+    - **S2:** o codegen emite `queries` (as tabelas `required` do tipo de retorno de cada query). Nessas queries, um objeto que carrega em claro campo cifrado delas é recusado, seja qual for o `_id` (na segunda rodada, SF1: antes só sem `_id` reconhecível; um `_id` de outra tabela `.e2ee()` passava). Só um documento de tabela `optional` pode trazer em claro os campos cifrados dela. O limite e a regra da UI estão em contracts.md (`e2eeMeta(doc) === undefined` = não cifrado).
     - **S3:** `_e2ee` nos args só pula a selagem com envelope válido e nenhum campo cifrado em claro.
     - **S4:** as entradas da primeira passada do `decode` valem para a segunda.
     - **S5:** por padrão só escopos entre abas; `importSecrets` valida o formato; o risco de XSS está documentado.
@@ -734,6 +734,21 @@ PR 1 (Crypto + PQ-Hybrid + Envelopes) ──┬──▶ PR 2 (Core: .e2ee() Sch
       - os updates otimistas chaveiam por `queryArgs`;
       - o id de fallback do `FakeEmberServer` pula ids ocupados.
     - **Testes:** `test/client-review.test.ts` e `test/multitab.test.ts` (B1, S5).
+  - *Fechado na re-checagem de segurança (rodada 2) e no CodeRabbit:*
+    - **SF1:** o `_id` de outra tabela `.e2ee()` não escapa mais da recusa de S2 (acima).
+    - **SF2:** ids de lock no `multiTab` no lugar do relógio Lamport (acima).
+    - **N1/N2:** toda posição `v.file()` usa o `isStorageId` do servidor (ids do Ember e do Convex); texto numa posição simples é `E2eeInvalidInput { id }`, nunca vai em claro para `_e2ee.files`.
+    - **N3:** um seal em voo que atravessa um `verifyOrg` que gira a época do escopo é selado de novo sob a época nova (ou falha com `E2eeKeyMissing`); nunca sai sob a velha.
+    - **N4:** `unlock()` com outra identidade avisa os ouvintes de `onLock` (`"identityChanged"`), e o TanStack é purgado.
+    - **N5:** a mutation fica marcada como selando antes de `mutationArgs`, e o throw tira da fila só ela (por identidade).
+    - **CodeRabbit:**
+      - `getAllQueries` devolve os args do app;
+      - `composePlugins` chama `mutationArgs` no próprio plugin;
+      - uma verificação obsoleta é ignorada antes da checagem de downgrade;
+      - `importSecrets` exige `chainGen ≥ 1` e não instala nada se um escopo falha;
+      - `waitForKtCoverage` confere o prazo antes de aceitar a cobertura, e a espera entre verificações é abortável;
+      - o codegen acha as tabelas de um retorno através de aliases nomeados.
+    - **Testes:** `test/client-review.test.ts`, `test/client-provenance.test.ts`, `test/multitab.test.ts` (canal agendado à mão), `test/node/react.test.tsx`, `packages/client/test/plugins.test.ts`, `packages/cli/test/codegen-e2ee.test.ts`.
 
 #### PR 6 — Offline, Pesquisa Completa (Cifrada + Mista) e Blind Indexes
 - **Objetivo:** Garantir busca completa em tabelas 100% plaintext, 100% cifradas e **mistas**, com zero plaintext no disco da Web por padrão.
