@@ -212,8 +212,14 @@ describe("SF2: the server runs the client verifier's org rules on every append",
         const link = signLink({ chain: "org", entity: "acme", ...pos, time: step, event, signers: [signer(by)] });
         const server = await code(w.appendOrg("ana", link));
         const client = verifies([...chain, link]);
-        expect(server === "ok", `seed ${seed} step ${step} ${event.type}: server ${server}, client ${client}`).toBe(client === "ok");
-        if (server.startsWith("E2eeBadRequest")) expect(client).toMatch(/^E2eeSigchainInvalid:/);
+        const at = `seed ${seed} step ${step} ${event.type}: server ${server}, client ${client}`;
+        // Both verdicts explicitly: the client takes it and so does the server, or the client refuses it by a rule
+        // and the server refuses it by the shared rule too (`E2eeBadRequest`), never for an unrelated reason.
+        if (client === "ok") expect(server, at).toBe("ok");
+        else {
+          expect(client, at).toMatch(/^E2eeSigchainInvalid:/);
+          expect(server, at).toMatch(/^E2eeBadRequest:/);
+        }
         agreed++;
         if (server === "ok") {
           taken++;

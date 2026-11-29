@@ -63,11 +63,15 @@ async function settle() {
   throw new Error("replication did not settle");
 }
 
-/** An app function over HTTP (`/api/query|mutation`, tagged JSON: bytes survive), as a client of `who`. */
-async function call(kind: "query" | "mutation", fn: string, args: Record<string, unknown>, shard: string, who?: Account): Promise<any> {
+/**
+ * An app function over HTTP (`/api/query|mutation`, tagged JSON: bytes survive), as a client of `who` (an account,
+ * whose JWT is issued here, or a JWT issued beforehand: `{ bearer }`, so a timed call measures only the call).
+ */
+async function call(kind: "query" | "mutation", fn: string, args: Record<string, unknown>, shard: string, who?: Account | { bearer: string }): Promise<any> {
+  const bearer = who === undefined ? undefined : "bearer" in who ? who.bearer : await who.jwt();
   const res = await SELF.fetch(`${BASE}/api/${kind}`, {
     method: "POST",
-    headers: { "content-type": "application/json", ...(who ? { authorization: `Bearer ${await who.jwt()}` } : {}) },
+    headers: { "content-type": "application/json", ...(bearer !== undefined ? { authorization: `Bearer ${bearer}` } : {}) },
     body: encodeJson({ fn, args, shard }),
   });
   const body = decodeJson(await res.text()) as { ok: boolean; value?: unknown; error?: { code: string; data?: unknown } };
@@ -274,8 +278,10 @@ describe("a malicious server, refused by the client's verifier", () => {
     const admins = Array.from({ length: 63 }, (_, i) => ({ id: `admin-${i}`, key: generateSigningKeyPair("pq-hybrid") }));
     for (const a of admins) append(chain, "org", orgId, { type: "add_admin", userId: a.id, masterKey: pub(a.key) }, [signer(ana.master)]);
     const timed = async (link: SignedLink) => {
+      // The JWT comes from the Auth DO before the clock starts: the interval is the append round trip alone.
+      const bearer = await anaA.jwt();
       const t0 = Date.now();
-      await call("mutation", "chain:appendOrg", { link }, shard, anaA);
+      await call("mutation", "chain:appendOrg", { link }, shard, { bearer });
       return Date.now() - t0;
     };
     const ordinary: number[] = [];
