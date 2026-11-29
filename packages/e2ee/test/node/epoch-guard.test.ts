@@ -7,7 +7,12 @@ import { describe, expect, it } from "vitest";
 import { e2eeAuthTriggers } from "../../src/auth.ts";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
 import { randomBytes } from "../../src/crypto/index.ts";
-import { sealEnvelope } from "../../src/envelope-crypto.ts";
+import { aesGcmEncrypt } from "../../src/crypto/aes.ts";
+import { encodeAad } from "../../src/crypto/aad.ts";
+import { utf8 } from "../../src/crypto/bytes.ts";
+import { hkdfExpand, hkdfExtract } from "../../src/crypto/hkdf.ts";
+import { openEnvelope, sealEnvelope, unwrapDek, wrapDek } from "../../src/envelope-crypto.ts";
+import { encodeJsonStable } from "@freecorps/ember-values";
 import { newScopeSecret, scopePublicKey } from "../../src/keys.ts";
 import { makeOrg, makeUser, memberKey, signer, append } from "../chains.ts";
 
@@ -28,7 +33,7 @@ const replicas = [
   },
 ];
 
-async function setup() {
+async function setup(o: { appTrigger?: (ctx: unknown, change: { operation: string }) => void } = {}) {
   const app = defineApp().use(e2eeComponent, { config: {} });
   const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi };
   const e2ee = new E2ee(components.e2ee);
@@ -48,7 +53,8 @@ async function setup() {
       count: queryGeneric({ args: {}, handler: (ctx: any) => ctx.db.query("messages").collect().length }),
     },
   };
-  const triggers = defineTriggers({ ...e2eeAuthTriggers(components.e2ee), ...e2ee.epochTriggers(["messages"]) } as never);
+  // The composable form: every `.e2ee()` table of the schema guarded, the app's own triggers kept (after the guard).
+  const triggers = defineTriggers(e2ee.epochTriggers(schema, { ...e2eeAuthTriggers(components.e2ee), ...(o.appTrigger ? { messages: o.appTrigger } : {}) }) as never);
   const api = anyApi as unknown as ApiFromModules<typeof modules>;
   const t = emberTest({ schema, modules, app, replicas, triggers, now: Date.now() });
   await t.seedReplica("auth:organization", [{ id: "acme", name: "Acme" }], ORG);
@@ -70,7 +76,7 @@ async function setup() {
   for (const l of org.chain) await as("ana").mutation(api.chain.appendOrg, { link: l }, ORG);
   const envelope = (docId: string, epoch: number) => sealEnvelope({ doc: { shard: "org:acme", table: "messages", docId }, scope: "org:acme", epoch, key: { wkm: "scope-aes-gcm", scopeKey: randomBytes(32) }, fields: { subject: "s", body: "b" } });
   const newId = () => makeIdMicros("messages", t.now() * 1000 + Math.floor(Math.random() * 1000), Math.random);
-  return { t, api, as, org, ana, rotate, envelope, newId };
+  return { t, api, as, org, ana, rotate, envelope, newId, e2ee, schema };
 }
 
 const code = async (p: Promise<unknown>) => {
@@ -106,5 +112,58 @@ describe("E2ee.epochTriggers: the server refuses a superseded epoch", () => {
     expect(await ana.mutation(w.api.msgs.insert, { id: late, folder: "inbox", _e2ee: await w.envelope(late, 2) }, ORG)).toBe(late);
     await ana.mutation(w.api.msgs.reseal, { id: before, _e2ee: await w.envelope(before, 2) }, ORG);
     expect(await ana.query(w.api.msgs.count, {}, ORG)).toBe(2);
+  });
+});
+
+describe("E2ee.epochTriggers: what counts as the same envelope, and composing", () => {
+  it("B1: a removed member rewriting the payload under the old epoch's DEK and IV (same iv and kc, new ct, wk wrapped again) is refused", async () => {
+    const w = await setup();
+    const ana = w.as("ana");
+    const K1 = randomBytes(32);
+    const id = w.newId();
+    const doc = { shard: "org:acme", table: "messages", docId: id };
+    const e1 = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: new Uint8Array(K1) }, fields: { subject: "hi", body: "original" } });
+    await ana.mutation(w.api.msgs.insert, { id, folder: "inbox", _e2ee: e1 }, ORG);
+    append(w.org.chain, "org", "acme", { type: "remove_member", userId: "bob" }, [signer(w.ana.master)]);
+    await w.rotate(2);
+    for (const l of w.org.chain.slice(-2)) await ana.mutation(w.api.chain.appendOrg, { link: l }, ORG);
+
+    // The forgery: what a holder of K1 can build. It opens (a member would read it) and only `ct` / `wk` changed.
+    const ctx = { ...doc, scope: "org:acme", epoch: 1, wkm: "scope-aes-gcm" as const, files: [] as string[] };
+    const dek = await unwrapDek(ctx, e1, { wkm: "scope-aes-gcm", scopeKey: new Uint8Array(K1) } as never);
+    const encKey = hkdfExpand(hkdfExtract(undefined, dek), utf8("ember-e2ee:v1:payload-key"), 32);
+    const ct = await aesGcmEncrypt(encKey, e1.iv, utf8(encodeJsonStable({ subject: "hi", body: "FORGED" })), encodeAad(ctx));
+    const wk = await wrapDek(ctx, { iv: e1.iv, ct, kc: e1.kc }, dek, { wkm: "scope-aes-gcm", scopeKey: new Uint8Array(K1) } as never);
+    const forged = { ...e1, ct, wk };
+    expect((await openEnvelope({ doc, envelope: forged, key: () => ({ wkm: "scope-aes-gcm", scopeKey: new Uint8Array(K1) }) as never, expect: { scope: "org:acme" } })).fields.body).toBe("FORGED");
+    expect(await code(ana.mutation(w.api.msgs.reseal, { id, _e2ee: forged }, ORG))).toEqual({ code: "E2eeStaleEpoch", data: { scope: "org:acme", epoch: 1, current: 2 } });
+    // Each field alone makes another envelope: `wk` only, `files` only.
+    expect(await code(ana.mutation(w.api.msgs.reseal, { id, _e2ee: { ...e1, wk } }, ORG))).toMatchObject({ code: "E2eeStaleEpoch" });
+    // The stored one, byte for byte (a copy, not the same object): a metadata patch, still accepted.
+    await ana.mutation(w.api.msgs.reseal, { id, _e2ee: { ...e1, iv: new Uint8Array(e1.iv), kc: new Uint8Array(e1.kc), ct: new Uint8Array(e1.ct), wk: new Uint8Array(e1.wk) } }, ORG);
+    await ana.mutation(w.api.msgs.move, { id, folder: "archive" }, ORG);
+  });
+
+  it("S7: merged with the app's triggers (guard first, the app's kept), every .e2ee() table of a schema, the guard marked for codegen", async () => {
+    const seen: string[] = [];
+    const w = await setup({ appTrigger: (_ctx, change) => void seen.push(change.operation) });
+    const ana = w.as("ana");
+    const a = w.newId();
+    await ana.mutation(w.api.msgs.insert, { id: a, folder: "inbox", _e2ee: await w.envelope(a, 1) }, ORG);
+    expect(seen).toEqual(["insert"]);
+    append(w.org.chain, "org", "acme", { type: "remove_member", userId: "bob" }, [signer(w.ana.master)]);
+    await w.rotate(2);
+    for (const l of w.org.chain.slice(-2)) await ana.mutation(w.api.chain.appendOrg, { link: l }, ORG);
+    const b = w.newId();
+    expect(await code(ana.mutation(w.api.msgs.insert, { id: b, folder: "inbox", _e2ee: await w.envelope(b, 1) }, ORG))).toMatchObject({ code: "E2eeStaleEpoch" });
+    // Refused by the guard before the app's trigger ran.
+    expect(seen).toEqual(["insert"]);
+
+    const t = w.e2ee.epochTriggers(w.schema, { messages: [() => {}], other: () => {} });
+    expect(Object.keys(t).sort()).toEqual(["messages", "other"]);
+    expect(t.messages).toHaveLength(2);
+    expect((t.messages[0] as unknown as Record<symbol, unknown>)[Symbol.for("ember.e2ee.epochGuard")]).toBe(true);
+    expect(t.other).toHaveLength(1);
+    expect(w.e2ee.epochTriggers(["messages"]).messages).toHaveLength(1);
   });
 });

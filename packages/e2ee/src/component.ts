@@ -67,11 +67,12 @@
  * refused, a `rekey` compacts them).
  */
 import { componentBuilders, defineComponent, defineErrors, defineSchema, defineTable, v, type FunctionReference } from "@freecorps/ember-server";
+import { encodeJsonStable, type JSONValue } from "@freecorps/ember-values";
 import { betterAuthOrgId, betterAuthRole, DEFAULT_ADMIN_ROLES, hasRole, rolesOf } from "./auth.ts";
 import { constantTimeEqual, type Bytes } from "./crypto/bytes.ts";
 import type { SignatureSuite } from "./crypto/ed25519.ts";
 import { parseGrant, grantTargetKey, type SignedGrant } from "./grants.ts";
-import { isOwnErrorCode } from "./errors.ts";
+import { invalidInput, isOwnErrorCode } from "./errors.ts";
 import { idFits } from "./codec.ts";
 import { putVaultSlots, removeVaultSlots, vaultSlots, type VaultSlotInput, type VaultSlotOut } from "./vault-server.ts";
 import { checkOrgLink, checkResetShape, checkUserGenesis, checkUserLink, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent, type UserRulesView } from "./sigchain.ts";
@@ -1482,26 +1483,56 @@ export class E2ee {
   // ---- epochs (PR 6)
 
   /**
-   * Triggers (`defineTriggers({ ...e2ee.epochTriggers(["messages"]) })`) refusing, in the write's own transaction, an
-   * envelope sealed under an epoch older than its scope's current one in the org's chain (`E2eeStaleEpoch { scope,
-   * epoch, current }`, 409): a mutation sealed offline (or restored after a restart) before a rotation, or a member
-   * removed since who kept the old key. Checked on insert and on every update that writes a NEW envelope (another
-   * `iv` or `kc`); an update that only changes clear metadata (`folder`, `readAt`) of a document sealed before the
-   * rotation keeps passing. A scope the chain does not publish (`user:<id>`) is not checked; a shard with no org
-   * (`orgId(ctx)` finds none) refuses (`E2eeForbidden { org }`): the guard never passes a write it cannot check.
+   * The epoch guard (`epochTriggers` installs it): refuses, in the write's own transaction, an envelope sealed under an
+   * epoch older than its scope's current one in the org's chain (`E2eeStaleEpoch { scope, epoch, current }`, 409): a
+   * mutation sealed offline (or restored after a restart) before a rotation, or a member removed since who kept the
+   * old key. Checked on insert and on every update whose `_e2ee` is not BYTE-IDENTICAL to the stored one (any field:
+   * `ct`, `wk`, `iv`, `kc`, `files`...): only an update that leaves the envelope exactly as it is (a patch of clear
+   * metadata, `folder`, `readAt`, of a document sealed before the rotation) passes unchecked. A holder of the old
+   * epoch's key who rewrites the payload under the same DEK and IV, and wraps it again, writes another envelope: checked,
+   * refused. A scope the chain does not publish (`user:<id>`: no epochs in the org chain) is NOT checked: such a
+   * table has no guard against a superseded key (its only holder is the user). A shard with no org (`orgId(ctx)`
+   * finds none) refuses (`E2eeForbidden { org }`).
    */
-  epochTriggers<const T extends string>(tables: readonly T[]): { [K in T]: (ctx: HelperCtx, change: { operation: string; oldDoc: Record<string, unknown> | null; newDoc: Record<string, unknown> | null }) => void } {
-    const check = (ctx: HelperCtx, change: { operation: string; oldDoc: Record<string, unknown> | null; newDoc: Record<string, unknown> | null }) => {
-      const env = change.newDoc?._e2ee as { scope?: unknown; epoch?: unknown; iv?: unknown; kc?: unknown } | undefined | null;
+  epochGuard(): E2eeEpochTrigger {
+    const check = ((ctx, change) => {
+      const env = change.newDoc?._e2ee as { scope?: unknown; epoch?: unknown } | undefined | null;
       if (!env) return;
-      const old = change.oldDoc?._e2ee as { iv?: unknown; kc?: unknown; epoch?: unknown } | undefined | null;
-      // The same envelope (a metadata patch): sealed when its epoch was current, or refused then.
-      if (old && old.epoch === env.epoch && sameBytes(old.iv, env.iv) && sameBytes(old.kc, env.kc)) return;
+      const old = change.oldDoc?._e2ee;
+      // The SAME envelope, byte for byte (a metadata patch): sealed when its epoch was current, or refused then.
+      if (old && sameEnvelope(old, env)) return;
       if (typeof env.scope !== "string" || typeof env.epoch !== "number") return;
       const cur = ctx.runQuery(this.component.org.scopePublicKey, { orgId: this.orgId(ctx), scope: env.scope }) as { epoch: number } | null;
       if (cur && env.epoch < cur.epoch) throw staleEpoch(env.scope, env.epoch, cur.epoch);
-    };
-    return Object.fromEntries(tables.map((t) => [t, check])) as { [K in T]: typeof check };
+    }) as E2eeEpochTrigger;
+    Object.defineProperty(check, EPOCH_GUARD, { value: true });
+    return check;
+  }
+
+  /**
+   * Triggers for `defineTriggers` with the epoch guard (`epochGuard`) FIRST on each table, merged with the app's own
+   * (`existing`: one trigger or a list per table, run after the guard):
+   *
+   *   export default defineTriggers(e2ee.epochTriggers(schema, { messages: onMessage, ...e2eeAuthTriggers(c.e2ee) }));
+   *
+   * `tables`: the schema (every `.e2ee()` table, the default to use) or a list of table names. Never spread it next to
+   * other triggers (`{ ...a, ...e2ee.epochTriggers(...) }`): a key of one replaces the other's, and a table whose guard
+   * is replaced ACCEPTS stale-epoch writes. `ember codegen` warns about an `.e2ee()` table (not `user`-scoped) without
+   * the guard.
+   */
+  epochTriggers<const T extends string, const X extends Record<string, unknown> = Record<never, never>>(
+    tables: readonly T[] | E2eeSchemaLike,
+    existing?: X,
+  ): { [K in T | keyof X]: readonly E2eeEpochTrigger[] } {
+    const names = Array.isArray(tables) ? [...(tables as readonly T[])] : e2eeTablesOf(tables as E2eeSchemaLike);
+    const guard = this.epochGuard();
+    const out: Record<string, E2eeEpochTrigger[]> = {};
+    for (const [t, x] of Object.entries(existing ?? {})) {
+      if (x === undefined) continue;
+      out[t] = (Array.isArray(x) ? [...x] : [x]) as E2eeEpochTrigger[];
+    }
+    for (const t of names) out[t] = [guard, ...(out[t] ?? []).filter((f) => f !== guard)];
+    return out as { [K in T | keyof X]: readonly E2eeEpochTrigger[] };
   }
 
   // ---- org sigchain
@@ -1737,3 +1768,30 @@ export class E2ee {
 }
 
 const sameBytes = (a: unknown, b: unknown): boolean => a instanceof Uint8Array && b instanceof Uint8Array && constantTimeEqual(a, b);
+
+/** Two envelopes with every field equal, byte for byte (the stable encoding of each: any field, present or not). */
+function sameEnvelope(a: unknown, b: unknown): boolean {
+  try {
+    return encodeJsonStable(a as JSONValue) === encodeJsonStable(b as JSONValue);
+  } catch {
+    return false;
+  }
+}
+
+/** Marks the function `E2ee.epochGuard` returns (`ember codegen` looks for it on every `.e2ee()` table). */
+export const EPOCH_GUARD: unique symbol = Symbol.for("ember.e2ee.epochGuard") as never;
+
+/** A trigger the epoch guard is (the shape `defineTriggers` takes). */
+export type E2eeEpochTrigger = ((ctx: HelperCtx, change: { operation: string; oldDoc: Record<string, unknown> | null; newDoc: Record<string, unknown> | null }) => void) & { readonly [EPOCH_GUARD]?: true };
+
+/** What `epochTriggers` reads of a schema (`defineSchema(...)`): its tables' `.e2ee()` manifests. */
+export type E2eeSchemaLike = { readonly manifest: { readonly tables: Readonly<Record<string, { readonly e2ee?: unknown }>> } };
+
+/** The `.e2ee()` tables of a schema, in schema order. */
+function e2eeTablesOf(schema: E2eeSchemaLike): string[] {
+  const tables = schema?.manifest?.tables;
+  if (typeof tables !== "object" || tables === null) throw invalidInput("manifest", "type");
+  return Object.entries(tables)
+    .filter(([, t]) => t && typeof t === "object" && t.e2ee !== undefined && t.e2ee !== null)
+    .map(([n]) => n);
+}
