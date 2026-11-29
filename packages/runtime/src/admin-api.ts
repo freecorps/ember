@@ -317,7 +317,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
       ...(deps.config.auth?.remote ? { authFrom: deps.config.auth.remote.from } : {}),
       files: !!deps.env.EMBER_FILES,
       system: !!deps.env.SYSTEM,
-      e2ee: Object.values(deps.config.schema.manifest.tables).some((t) => !!(t as { e2ee?: unknown }).e2ee),
+      e2ee: Object.values(deps.config.schema?.manifest?.tables ?? {}).some((t) => !!(t as { e2ee?: unknown }).e2ee),
       version: workerVersion(deps.env),
     };
     return deps.json(body);

@@ -146,6 +146,11 @@ describe("encrypt on the server: 500 documents + R2 files", () => {
     await new Promise((r) => setTimeout(r, 300));
     const paused = await status("encrypt");
     expect(paused.state).toBe("paused");
+    // One edit in clear while paused, whatever the writer managed under load: the resumed job must seal its content.
+    const clear = ((await run("notes:all", {})) as Note[]).find((n) => n._e2ee === undefined)!;
+    await run("notes:patch", { id: clear._id, doc: { body: "edited while paused" } });
+    lastWrite.set(clear._id, "edited while paused");
+    writes++;
     const sealed = Number((await sql<{ c: number }>(`SELECT count(*) AS c FROM "notes" WHERE "_e2ee" IS NOT NULL`))[0]!.c);
     expect(sealed).toBeGreaterThanOrEqual(150);
     expect(sealed).toBeLessThan(500);
