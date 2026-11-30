@@ -15,6 +15,7 @@ import type { E2eeEnvelope } from "../../src/envelope.ts";
 import { fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileRef } from "../../src/files.ts";
 import { createGrant, parseGrant, type SignedGrant } from "../../src/grants.ts";
 import { E2eeKeyring, newScopeSecret, scopePublicKey } from "../../src/keys.ts";
+import { e2eeMigrationsTab } from "../../src/dashboard.ts";
 import type { KtResult } from "../../src/kt/verify.ts";
 import { fieldsVersion, openFileBlob, runClientMigration, sealFileBlob, type ClientMigrationOptions, type E2eeMigrationStatus, type TrustedOrgChain } from "../../src/migrations.ts";
 import { collectSigchainPages, linkRef, signingKeyId, verifyOrgSigchain, type SigchainPage, type SignedLink } from "../../src/sigchain.ts";
@@ -640,6 +641,32 @@ describe("#203 N3: liveness after a reset with an unproved scope grant", () => {
     const left = (await item(w, id)).grants;
     expect(left.map((g) => g.gid)).toEqual([gids[1]]);
     expect(parseGrant(left[0]!).target).toEqual({ kind: "scope", scope: "org:acme", epoch: 3 });
+  });
+});
+
+describe("#207: the app's migrations tab over E2eeMigrations.functions()", () => {
+  it("its columns are fields the list returns, and its row actions call start / pause / resume / cancel with the row's { table, direction }", async () => {
+    const w = await migrationWorld();
+    await insert(w, { title: "t" });
+    const fns = { list: w.api.mig("list"), start: w.api.mig("start"), resume: w.api.mig("resume"), pause: w.api.mig("pause"), cancel: w.api.mig("cancel") };
+    const tab = e2eeMigrationsTab(fns as never);
+    const block = tab.blocks[0] as unknown as { columns: Array<{ path: string }>; rowActions: Array<{ id: string; fn: unknown; fromRow: Record<string, string> }> };
+    await w.as("ana").mutation(w.api.mig("start"), { table: "vault", direction: "encrypt" } as never, ORG as never);
+    const list = async () => (await w.as("ana").query(w.api.mig("list"), {} as never, ORG as never)) as Array<Record<string, unknown>>;
+    const row = (await list()).find((r) => r.name === "vault:encrypt")!;
+    // Every column but the optional `lastError` is a field of the row (`direction` and `updatedAt` included).
+    for (const c of block.columns) if (c.path !== "lastError") expect(Object.hasOwn(row, c.path)).toBe(true);
+    const act = async (id: string) => {
+      const a = block.rowActions.find((x) => x.id === id)!;
+      const args = Object.fromEntries(Object.entries(a.fromRow).map(([k, path]) => [k, row[path]]));
+      expect(args).toEqual({ table: "vault", direction: "encrypt" });
+      await w.as("ana").mutation(a.fn as never, args as never, ORG as never);
+      return (await list()).find((r) => r.name === "vault:encrypt")!.state;
+    };
+    expect(await act("pause")).toBe("paused");
+    expect(await act("resume")).toBe("running");
+    expect(await act("cancel")).toBe("canceled");
+    expect(await act("start")).toBe("running");
   });
 });
 

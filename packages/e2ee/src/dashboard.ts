@@ -400,6 +400,9 @@ export type E2eeMigrationsDashboardFns = { list: DashboardQuery; start?: Dashboa
  * (`ember e2ee migrate`): from the dashboard they can only be paused or cancelled meaningfully.
  */
 export function e2eeMigrationsTab(f: E2eeMigrationsDashboardFns, o: { id?: string; label?: string } = {}): DashboardTabInput {
+  // The app's `start` / `pause` / `resume` / `cancel` (`E2eeMigrations.functions()`) take `{ table, direction }`, and
+  // `list` rows carry both (`E2eeMigrationStatus`); the component's own by-name `pauseMigration` / `cancelMigration`
+  // are `e2eeDashboardSpec`'s (`{ name: "name" }`).
   const fromRow = { table: "table", direction: "direction" };
   const actions: E2eeMigrationAction[] = [
     ...(f.start ? [{ id: "start", label: "Start again", fn: f.start, destructive: true, description: "Starts the job again from its checkpoint (a done job: a fresh pass). A server-side encrypt enqueues its next step." }] : []),
