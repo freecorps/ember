@@ -12,8 +12,9 @@
  *     and grants never `member`.
  */
 import { describe, expect, it, vi } from "vitest";
-import { idMicros } from "@freecorps/ember-server";
+import { idMicros, suppliedIdOutOfWindow } from "@freecorps/ember-server";
 import { MemoryPendingStorage, watchPaginatedQuery, type PendingMutationRecord, type QuerySnapshot } from "@freecorps/ember-client";
+import { FakeEmberServer, FakeFunctionError } from "@freecorps/ember-client/testing";
 import { e2eeClient, e2eeMeta, legacyImportDigest, legacyImportProof, legacyImportTree, type E2eeClient, type E2eeVerifiedOrg } from "../src/client-plugin.ts";
 import { sealEnvelope, unwrapDek } from "../src/envelope-crypto.ts";
 import { sealToPublicKey } from "../src/seal.ts";
@@ -128,6 +129,170 @@ describe("e2ee client plugin: reading and writing", () => {
     const slots = ids.map((id) => idMicros(id)!);
     expect(slots.every((x, i) => i === 0 || x > slots[i - 1]!)).toBe(true);
     c.close();
+  });
+
+  describe("document ids it generates (PR 10 review: S1, S2, N4, N5)", () => {
+    /** A plugin unlocked on an org that leaves notes in clear (`sealed`: one that seals them), with its own clock. */
+    const plugin = (now: () => number, o: { sealed?: boolean } = {}) => {
+      const w = world();
+      const e2ee = e2eeClient({ manifest, now });
+      w.fill(e2ee.keyring);
+      if (!o.sealed) w.event({ type: "set_policy", enabled: false, modules: "all", suite: "classic", verificationMode: "tofu-alert", adminRecovery: false });
+      e2ee.unlock({ userId: "ana", org: w.verify() });
+      if (!o.sealed) e2ee.setOrg(w.verify(), { confirmed: true });
+      const id = () => (e2ee.plugin.mutationArgs!({ text: "x" }, { kind: "mutation", fn: "notes:add", shard: SHARD }) as { wireArgs: { id: string } }).wireArgs.id;
+      return { w, e2ee, id };
+    };
+    /** The engine's rule on a fake server: one row per µs slot of a table (compact storage), else `DocumentExists`. */
+    const slotServer = (o: { refuse?: (id: string) => boolean } = {}) => {
+      const tried: string[] = [];
+      const s = new FakeEmberServer({
+        queries: { "notes:list": (db) => db.all("notes") },
+        mutations: {
+          "notes:add": (db, { id, ...doc }) => {
+            tried.push(id);
+            const taken = db.all<{ _id: string }>("notes").some((r) => idMicros(r._id) === idMicros(id));
+            if (taken || o.refuse?.(id)) throw new FakeFunctionError("DocumentExists", `insert(): ${id} already exists in notes`);
+            return db.insert("notes", { _id: id, ...doc });
+          },
+          // An org member writing with ids it chose (an app that lets the caller pass `id`).
+          "notes:put": (db, { id, ...doc }) => db.insert("notes", { _id: id, ...doc }),
+        },
+      });
+      const wire = () => s.history.flatMap((ws) => ws.sent).flatMap((m) => (m !== "ping" && m.t === "mut" ? [m.args as Record<string, unknown>] : []));
+      return { s, tried, wire };
+    };
+
+    it("a new millisecond starts at a random µs in 1..999 (never 0, where the server's own ids of a millisecond go)", () => {
+      let t = 1_800_000_000_000;
+      const { id } = plugin(() => (t += 1));
+      const us = Array.from({ length: 3000 }, () => idMicros(id())! % 1000);
+      expect(Math.min(...us)).toBeGreaterThanOrEqual(1);
+      expect(Math.max(...us)).toBeLessThanOrEqual(999);
+      // Spread over the whole range (was 0..499): a pair of clients in one millisecond collides ~1 in 1,000.
+      expect(us.filter((u) => u >= 500).length).toBeGreaterThan(1000);
+    });
+
+    it("a burst past µs 999 goes on in the next millisecond at a random µs, not at 0 (N5)", () => {
+      const t0 = 1_800_000_000_000;
+      const { id } = plugin(() => t0);
+      const slots = Array.from({ length: 2500 }, () => idMicros(id())!);
+      expect(slots.every((x, i) => i === 0 || x > slots[i - 1]!)).toBe(true);
+      // Each millisecond the burst enters starts past µs 0.
+      const starts = slots.filter((x, i) => i > 0 && Math.floor(x / 1000) !== Math.floor(slots[i - 1]! / 1000));
+      expect(starts.length).toBeGreaterThan(0);
+      expect(starts.every((x) => x % 1000 !== 0)).toBe(true);
+      expect(suppliedIdOutOfWindow(slots.at(-1)!, t0)).toBeUndefined();
+    });
+
+    it("a clock that ran ahead and was corrected (NTP) starts again from the clock: the engine accepts the next id (S2)", () => {
+      const real = 1_800_000_000_000;
+      let now = real + 2 * 60 * 60_000;
+      const { id } = plugin(() => now);
+      id();
+      now = real;
+      const next = idMicros(id())!;
+      expect(Math.floor(next / 1000)).toBe(real);
+      expect(suppliedIdOutOfWindow(next, real)).toBeUndefined();
+      // A small step back (< 1 s) keeps going after the last slot instead: never a slot of its own reused.
+      const a = idMicros(id())!;
+      now -= 500;
+      expect(idMicros(id())!).toBeGreaterThan(a);
+    });
+
+    it("an injected clock has slots of its own: another client's clock does not move its ids (N4)", () => {
+      const t0 = 1_800_000_000_000;
+      const a = plugin(() => t0);
+      for (let i = 0; i < 5; i++) a.id();
+      const b = plugin(() => t0 - 500);
+      // Not after a's last slot (it would be with one slot per realm): b's own clock.
+      expect(Math.floor(idMicros(b.id())! / 1000)).toBe(t0 - 500);
+    });
+
+    it("DocumentExists on an id it generated: sealed again under a fresh id, and the write succeeds (S1)", async () => {
+      let first: string | undefined;
+      const { s, tried, wire: sent } = slotServer({ refuse: (id) => (first ??= id) === id });
+      const { e2ee } = plugin(Date.now, { sealed: true });
+      const c = client(s, [e2ee.plugin]);
+      const id = await c.mutation(api.notes.add, { text: "collides once" });
+      const wire = sent();
+      expect(tried).toHaveLength(2);
+      expect(tried[0]).toBe(first);
+      expect(id).toBe(tried[1]);
+      expect(id).not.toBe(first);
+      // A fresh seal (the envelope binds the id in its AAD), and the stored row opens under its own id.
+      expect(wire.map((a) => a.id)).toEqual(tried);
+      expect((wire[0]!._e2ee as { iv: string }).iv).not.toBe((wire[1]!._e2ee as { iv: string }).iv);
+      expect(JSON.stringify(wire)).not.toContain("collides once");
+      const shown = await c.query(api.notes.list, {});
+      expect(shown.map((n) => [n._id, n.text])).toEqual([[id, "collides once"]]);
+      c.close();
+    });
+
+    it("the next µs slots taken on purpose by another member: every write of the burst still lands (S1)", async () => {
+      const t0 = Date.now();
+      const { s, tried } = slotServer();
+      const { e2ee } = plugin(() => t0, { sealed: true });
+      const c = client(s, [e2ee.plugin]);
+      const firstId = await c.mutation(api.notes.add, { text: "n0" });
+      // The attacker sees n0's id and fills the slots a burst would take next (µs+1 .. µs+5 of the same millisecond).
+      const us = idMicros(firstId)!;
+      const ahead = (k: number) => {
+        const m = us + k;
+        const ms = Math.floor(m / 1000);
+        let ts = "";
+        for (let i = 0, t = ms; i < 10; i++, t = Math.floor(t / 32)) ts = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[t % 32] + ts;
+        const u = m % 1000;
+        return `note_${ts}${"0123456789ABCDEFGHJKMNPQRSTVWXYZ"[u >> 5]}${"0123456789ABCDEFGHJKMNPQRSTVWXYZ"[u & 31]}${"Z".repeat(14)}`;
+      };
+      for (let k = 1; k <= 5; k++) s.mutateDirect(SHARD, "notes:put", { id: ahead(k), text: "squatter" });
+      const ids = await Promise.all([1, 2, 3].map((i) => c.mutation(api.notes.add, { text: `n${i}` })));
+      expect(new Set(ids).size).toBe(3);
+      expect(tried.length).toBeGreaterThan(4);
+      const texts = (await c.query(api.notes.list, {})).filter((n) => n.text !== "squatter").map((n) => n.text);
+      expect(texts.sort()).toEqual(["n0", "n1", "n2", "n3"]);
+      c.close();
+    });
+
+    it("an id the app gave is never replaced, and a slot refused every time gives up after 3 retries", async () => {
+      const { s, tried } = slotServer({ refuse: () => true });
+      const { e2ee } = plugin(Date.now, { sealed: true });
+      const c = client(s, [e2ee.plugin]);
+      const given = "note_01JZZZZZZZ00ZZZZZZZZZZZZZZ";
+      await expect(c.mutation(api.notes.add, { id: given, text: "mine" })).rejects.toMatchObject({ code: "DocumentExists" });
+      expect(tried).toEqual([given]);
+      tried.length = 0;
+      await expect(c.mutation(api.notes.add, { text: "never fits" })).rejects.toMatchObject({ code: "DocumentExists" });
+      expect(tried).toHaveLength(4);
+      expect(new Set(tried).size).toBe(4);
+      c.close();
+    });
+
+    it("a note in clear (the policy allows it) is retried under a fresh id too; a call queued while offline as well", async () => {
+      let first: string | undefined;
+      const { s, tried } = slotServer({ refuse: (id) => (first ??= id) === id });
+      const { e2ee } = plugin(Date.now);
+      // No connection yet: the call waits in the queue, then goes once one opens.
+      s.refuseConnections = Infinity;
+      const c = client(s, [e2ee.plugin]);
+      const p = c.mutation(api.notes.add, { text: "in clear, offline" });
+      await tick();
+      expect(tried).toEqual([]);
+      s.refuseConnections = 0;
+      const id = await p;
+      expect(tried).toHaveLength(2);
+      expect(id).toBe(tried[1]);
+      expect((await c.query(api.notes.list, {})).map((n) => n.text)).toEqual(["in clear, offline"]);
+      c.close();
+    });
+
+    it("locked before the retry: the call rejects with E2eeLocked (the fields are not kept to seal them again)", async () => {
+      const { e2ee } = plugin(Date.now, { sealed: true });
+      const { s } = slotServer({ refuse: () => (e2ee.lock(), true) });
+      const c = client(s, [e2ee.plugin]);
+      await expect(c.mutation(api.notes.add, { text: "locked meanwhile" })).rejects.toMatchObject({ code: "E2eeLocked" });
+      c.close();
+    });
   });
 
   it("runs optimistic updates in plaintext; the echo of its own write decodes at once (no flicker)", async () => {

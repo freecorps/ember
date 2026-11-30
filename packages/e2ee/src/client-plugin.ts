@@ -323,34 +323,45 @@ function filesIn(shape: Shape, value: unknown, out: string[], inUnion = false): 
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /**
- * The last `(ms, µs)` slot handed out in this JS realm (every plugin instance of the page or process): ids it generates
- * strictly increase. The engine keys a row by its creation microsecond (`_rowid`), so two ids of one table in the same
- * millisecond with the same µs collide (`insert(): … already exists`), whatever their random characters: with a random
- * µs that was ~1 in 1,000 per pair, so a burst of writes from one client failed.
+ * The last `(ms, µs)` slot handed out per clock (`E2eeClientOptions.now`; `Date.now` is shared by every client of the
+ * page or process, an injected clock is its own): the ids of one clock strictly increase. The engine keys a row by
+ * its creation microsecond (`_rowid`), so two ids of one table with the same ms and µs collide (`DocumentExists`),
+ * whatever their random characters.
  */
-let lastSlot = { ms: -1, us: -1 };
+const SLOTS = new WeakMap<object, { ms: number; us: number }>();
+/** Times one call is sealed again under a fresh id after `DocumentExists` on an id this client generated (`retry`). */
+const MAX_ID_RETRIES = 3;
+/** Wire args sealed under an id this client generated → how many times that call was retried (`retry`); app args a `retry` built → the same count + 1. */
+const TRIES = new WeakMap<object, number>();
 
 /**
  * `<prefix>_<ULID>` in the engine's id format (`makeIdMicros`), from a CSPRNG: the 48-bit millisecond, then the
  * microsecond within it (0–999: the engine refuses `insert(t, doc, { id })` with any other value there) in the first
- * two characters, then 14 random characters. A new millisecond starts at a random µs below 500 (headroom for a burst);
- * the same (or an earlier) one takes the next µs, and past 999 the next millisecond (a burst of more than ~500 writes in
- * 1 ms runs a little ahead of the clock, within the engine's allowed skew).
+ * two characters, then 14 random characters. A new millisecond starts at a random µs in 1–999 (µs 0 is where the
+ * server's own ids of a new millisecond go): two clients writing to one table in the same millisecond collide ~1 in
+ * 1,000 per pair, and the plugin retries such a refusal under a fresh id (`retry`). The same millisecond as the last
+ * id (or one up to 1 s earlier: the clock stepped back) takes the next µs, and past 999 the next millisecond at a
+ * random µs (a burst of more than ~1,000 writes in 1 ms runs a little ahead of the clock, within the engine's allowed
+ * skew). A clock more than 1 s behind the last id (an NTP correction of a clock that ran ahead) starts again from the
+ * clock: the ids never stay ahead of it (the engine refuses one more than 60 s in the future).
  */
-function newDocId(prefix: string, now: number): string {
+function newDocId(prefix: string, clock: () => number): string {
   const r = randomBytes(16);
-  let ms = Math.max(0, Math.floor(now));
-  let us: number;
-  if (ms > lastSlot.ms) us = ((r[0]! << 8) | r[1]!) % 500;
-  else {
-    ms = lastSlot.ms;
-    us = lastSlot.us + 1;
+  let last = SLOTS.get(clock);
+  if (!last) SLOTS.set(clock, (last = { ms: -1, us: -1 }));
+  let ms = Math.max(0, Math.floor(clock()));
+  const fresh = 1 + (((r[0]! << 8) | r[1]!) % 999);
+  let us = fresh;
+  if (ms <= last.ms && ms > last.ms - 1000) {
+    ms = last.ms;
+    us = last.us + 1;
     if (us > 999) {
       ms += 1;
-      us = 0;
+      us = fresh;
     }
   }
-  lastSlot = { ms, us };
+  last.ms = ms;
+  last.us = us;
   let t = ms;
   let ts = "";
   for (let i = 0; i < 10; i++) {
@@ -454,6 +465,7 @@ export class E2eeClient {
       attach: (host) => void this.hosts.add(host),
       mutationArgs: (args, call) => self.seal(args, call),
       restoredArgs: (wire, call) => self.restored(wire, call),
+      retry: (m, e) => self.retry(m, e),
       result: (value, call) => self.decode(value, call),
       session: (e: ClientSessionEvent, host?: ClientPluginHost) => {
         // A closed client is not refreshed again (nor kept alive by this client).
@@ -1002,9 +1014,15 @@ export class E2eeClient {
     // The document id the envelope binds: the app's, or a new one (the optimistic update sees it too).
     const plain = { ...args };
     let docId = f.id === undefined ? undefined : args[f.id];
-    if (f.id !== undefined && docId === undefined) plain[f.id] = docId = newDocId(t.prefix, (this.o.now ?? Date.now)());
+    // Generated here (none given): `retry` may seal the call again under a fresh id (`tries`: how many times so far).
+    let tries: number | undefined;
+    if (f.id !== undefined && docId === undefined) {
+      plain[f.id] = docId = newDocId(t.prefix, this.o.now ?? Date.now);
+      tries = TRIES.get(args) ?? 0;
+    }
+    const mine = (w: Record<string, unknown>) => (tries === undefined || TRIES.set(w, tries), w);
     // (`force`: `reseal` never turns a sealed call into one in clear, whatever the policy allows now.)
-    if (!force && t.mode === "optional" && plaintextAllowed(s.org, (this.o.moduleOf ?? ((x: string) => x))(f.table))) return { wireArgs: plain, optimisticArgs: plain };
+    if (!force && t.mode === "optional" && plaintextAllowed(s.org, (this.o.moduleOf ?? ((x: string) => x))(f.table))) return { wireArgs: mine(plain), optimisticArgs: plain };
     if (f.id === undefined) throw invalidInput("id", "type");
     // This plugin seals with the scope key: a zero-access-only table is written by the app (`sealToPublicKey`).
     if (!t.wkms.includes("scope-aes-gcm")) throw invalidInput("mode", "mismatch");
@@ -1052,7 +1070,7 @@ export class E2eeClient {
         if (gen !== this.gen || this.session !== s) throw locked("cancelled");
         if (s.org.state.scopes.get(scope)?.epoch !== sk.epoch) return null;
         this.put(cacheKey(ctx, env), { fields: opened, wkm: env.wkm, scope, epoch: sk.epoch, table: f.table, docId: id, digest: legacyImportDigest(env), seen, gen });
-        return { ...wire, ...extras, _e2ee: env };
+        return mine({ ...wire, ...extras, _e2ee: env });
       } finally {
         zeroize((sk.key as { scopeKey: Uint8Array }).scopeKey);
       }
@@ -1103,13 +1121,28 @@ export class E2eeClient {
    * `E2eeInvalidInput { envelope }` for args that are not a sealed call of an E2EE mutation of the manifest.
    */
   async reseal(call: { fn: string; shard: string }, wireArgs: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const u = await this.unseal(call, wireArgs, true);
+    if (!u) return wireArgs;
+    try {
+      return await this.seal(u.plain, { kind: "mutation", fn: call.fn, shard: call.shard }, true).wireArgs;
+    } finally {
+      zeroBytes(u.fields);
+    }
+  }
+
+  /**
+   * The args a sealed call was made of: its envelope opened with its own epoch's key (what the open expects comes from
+   * the manifest and the session, as on read) and the wire's other args (no `_bi_*`). `current`: undefined when the
+   * envelope is already under the scope's current epoch.
+   */
+  private async unseal(call: { fn: string; shard: string }, wireArgs: Record<string, unknown>, current = false): Promise<{ plain: Record<string, unknown>; fields: Record<string, unknown> } | undefined> {
     const f = this.o.manifest.functions[call.fn];
     const t = f && this.o.manifest.tables[f.table];
     const env = wireArgs?._e2ee;
     if (!f || !t || f.id === undefined || !isE2eeEnvelope(env)) throw invalidInput("envelope", "type");
     const s = this.session;
     if (!s) throw locked("locked");
-    if (this.scopeEpoch(env.scope) === env.epoch) return wireArgs;
+    if (current && this.scopeEpoch(env.scope) === env.epoch) return undefined;
     const docId = wireArgs[f.id];
     if (typeof docId !== "string" || this.table({ _id: docId })?.name !== f.table) throw invalidInput("id", "format");
     const scope = this.expectedScope(t, wireArgs, s);
@@ -1123,12 +1156,27 @@ export class E2eeClient {
     }
     const plain: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(wireArgs)) if (k !== "_e2ee" && !k.startsWith("_bi_")) plain[k] = v;
-    Object.assign(plain, opened.fields);
-    try {
-      return await this.seal(plain, { kind: "mutation", fn: call.fn, shard: call.shard }, true).wireArgs;
-    } finally {
-      zeroBytes(opened.fields);
-    }
+    return { plain: Object.assign(plain, opened.fields), fields: opened.fields };
+  }
+
+  /**
+   * The plugin's `retry`: a call refused with `DocumentExists` for an id this client GENERATED (the app gave none:
+   * another device's id in the same µs slot, or one placed there on purpose) is sealed again from the same fields
+   * under a fresh id, at most `MAX_ID_RETRIES` times; anything else is not retried. Its sealed args are opened again
+   * for it (the plaintext is not kept meanwhile): locked by then, the call rejects with `E2eeLocked`. A mutation
+   * restored from storage after a restart is not (its args were sealed in an earlier session): it fails as before.
+   */
+  private retry(m: { fn: string; shard: string; args: Record<string, unknown> }, e: Error): Promise<Record<string, unknown>> | undefined {
+    const n = TRIES.get(m.args);
+    const id = this.o.manifest.functions[m.fn]?.id;
+    const other = (e as { data?: { id?: unknown } }).data?.id;
+    if (n === undefined || n >= MAX_ID_RETRIES || id === undefined || (e as { code?: unknown }).code !== "DocumentExists" || (typeof other === "string" && other !== m.args[id])) return undefined;
+    return (async () => {
+      const plain = m.args._e2ee === undefined ? { ...m.args } : (await this.unseal(m, m.args))!.plain;
+      delete plain[id];
+      TRIES.set(plain, n + 1);
+      return plain;
+    })();
   }
 
   // ------------------------------------------------------------------------------------------ sharing
