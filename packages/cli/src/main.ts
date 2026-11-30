@@ -98,6 +98,8 @@ Commands:
                                           encrypted ones (migrate --direction encrypt / decrypt first), a scope
                                           change (decrypt first, or another table) and the last v.file() dropped
                                           while _e2ee.files lists files (drop the references first)
+                                          An --allow-e2ee-* flag needs every shard checked (its allowance holds
+                                          for every shard on the version): one not checked stops the deploy
                                           The first deploy in a terminal asks whether to add the Ember Dashboard
                                           and saves the answer ("dashboard" in ember.json); CI never asks.
                                           ember.json "limits": { "cpuMs" } and "placement": "smart" go up with a

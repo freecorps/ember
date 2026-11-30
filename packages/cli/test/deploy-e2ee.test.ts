@@ -8,7 +8,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { loadProject } from "../src/config.ts";
-import { deploy, e2eeDeployGuard, E2eeDowngradeError, E2eeMigrationError, type DeployOptions } from "../src/deploy/index.ts";
+import { deploy, e2eeDeployGuard, E2eeCoverageError, E2eeDowngradeError, E2eeMigrationError, type DeployOptions } from "../src/deploy/index.ts";
 import { D1Registry } from "../src/registry.ts";
 import { fakeAccount } from "./fake-account.ts";
 import { TMP } from "./helpers.ts";
@@ -137,8 +137,62 @@ describe("ember deploy: the .e2ee() guard", () => {
     expect(r.e2ee?.unchecked.map((u) => u.shard)).toEqual(["org:beta"]);
     expect(t.uploads(from).length).toBeGreaterThan(0);
     expect(t.lines.some((l) => l.startsWith("  warning: e2ee deploy guard: org:beta not checked"))).toBe(true);
-    expect(t.lines).toContainEqual(expect.stringMatching(/^ {2}WARNING: e2ee deploy guard checked 2 of 3 shard\(s\); 1 not checked \(above\)\. Deploying anyway: .*MigrationRefused.*ember deploy --preflight --env prod/));
+    expect(t.lines).toContainEqual(expect.stringMatching(/^ {2}WARNING: e2ee deploy guard checked 2 of 3 shard\(s\); 1 not checked \(above\)\. Deploying anyway \(no --allow-e2ee-\* flag, so no allowance is sent\): .*MigrationRefused.*ember deploy --preflight --env prod/));
     expect(t.lines).toContain("  e2ee: 2 shard(s) accept the .e2ee() changes");
+  });
+
+  it("CodeRabbit advisory (a): a relaxing flag needs every shard checked (the allowance applies to every shard on the version)", async () => {
+    const t = setup("downgrade", { failShard: "org:beta" });
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme", "org:beta");
+    for (const flags of [{ allowE2eeDowngrade: true }, { allowE2eeMigration: true }, { allowE2eeDowngrade: true, allowE2eeMigration: true }] as Partial<DeployOptions>[]) {
+      const before = t.cf.calls.length;
+      const err = await t.go(S2, { adminToken: "tok", ...flags }).catch((e: unknown) => e);
+      if (flags.allowE2eeMigration && !flags.allowE2eeDowngrade) {
+        // The downgrade on org:acme is still refused first (the wrong flag), before coverage is judged.
+        expect(err).toBeInstanceOf(E2eeDowngradeError);
+        continue;
+      }
+      expect(err).toBeInstanceOf(E2eeCoverageError);
+      const e = err as E2eeCoverageError;
+      expect(e.unchecked.map((u) => u.shard)).toEqual(["org:beta"]);
+      expect(e.message).toContain("needs the deploy guard to check every shard, and 1 could not be:");
+      expect(e.message).toContain("  org:beta: ");
+      expect(e.message).toContain("nothing was uploaded");
+      expect(t.uploads(before)).toEqual([]);
+      expect(t.allowVar(before)).toBeUndefined();
+    }
+    // A flag that relaxes nothing on the checked shards still needs them all (an unchecked one could hold the change).
+    const u = setup(null, { failShard: "org:beta" });
+    await u.go(S1, { adminToken: "tok" });
+    await u.catalog("org:acme", "org:beta");
+    await expect(u.go(S2, { adminToken: "tok", allowE2eeMigration: true })).rejects.toBeInstanceOf(E2eeCoverageError);
+    // Every shard answers: the flag deploys with its allowance.
+    delete t.rt.caps.failShard;
+    const from = t.cf.calls.length;
+    await t.go(S2, { adminToken: "tok", allowE2eeDowngrade: true });
+    expect(t.allowVar(from)?.text).toBe(`${S2}:downgrade`);
+  });
+
+  it("CodeRabbit advisory (a): a relaxing flag with no shard checkable (no token, runtime down) stops before upload", async () => {
+    const t = setup("downgrade");
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme");
+    const before = t.cf.calls.length;
+    const noToken = await t.go(S2, { allowE2eeDowngrade: true }).catch((e: unknown) => e);
+    expect(noToken).toBeInstanceOf(E2eeCoverageError);
+    expect((noToken as E2eeCoverageError).unchecked).toEqual([{ shard: "*", error: "no EMBER_ADMIN_TOKEN" }]);
+    expect((noToken as Error).message).toContain("--allow-e2ee-downgrade needs the deploy guard to check every shard, and none could be checked:");
+    t.rt.caps.down = true;
+    const down = await t.go(S2, { adminToken: "tok", allowE2eeDowngrade: true }).catch((e: unknown) => e);
+    expect(down).toBeInstanceOf(E2eeCoverageError);
+    expect((down as E2eeCoverageError).unchecked[0]).toMatchObject({ shard: "*", error: expect.stringContaining("HTTP 503") });
+    expect(t.uploads(before)).toEqual([]);
+    // Without the flag the same outage is a warning (no allowance is sent; each shard refuses on its own when it wakes).
+    const from = t.cf.calls.length;
+    await t.go(S2, { adminToken: "tok" });
+    expect(t.uploads(from).length).toBeGreaterThan(0);
+    expect(t.allowVar(from)).toBeUndefined();
   });
 
   it("another .e2ee() refusal is E2eeMigrationError, relaxed by --allow-e2ee-migration", async () => {

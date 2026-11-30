@@ -38,6 +38,9 @@ import type { Project } from "./config.ts";
 import { manifestOf, pool } from "./migrations.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 
+/** The deadline of one `deleteFile` request (the runner's own wait is bounded by `CLEANUP_TIMEOUT_MS`, the same). */
+const CLEANUP_DEADLINE_MS = 15_000;
+
 export const E2EE_DIRECTIONS = ["encrypt", "decrypt", "rekey", "upgrade-pq", "reshape-fields", "reseal-scope"] as const;
 export type E2eeDirection = (typeof E2EE_DIRECTIONS)[number];
 
@@ -381,7 +384,10 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
     const accept = o.acceptPolicyChange ? parsePolicyAcceptance(o.acceptPolicyChange) : undefined;
     for (const shard of shards) {
       const call = <T>(name: string, a: Record<string, unknown>) => adminCall<T>({ ...o, as }, name, a, shard);
-      const transport = { query: call, mutation: call, action: call };
+      // A file cleanup (`deleteFile`, best effort) gets a deadline: the runner stops waiting for it after its own
+      // bound, and a request that never settles must not keep the CLI alive either.
+      const action = <T>(name: string, a: Record<string, unknown>) => adminCall<T>({ ...o, as }, name, a, shard, name === fn("deleteFile") ? AbortSignal.timeout(CLEANUP_DEADLINE_MS) : undefined);
+      const transport = { query: call, mutation: call, action };
       try {
         const links = async () => (await e2ee.collectSigchainPages("org", (fromSeq) => call(fn("orgLinks"), { fromSeq })))?.links ?? [];
         const opts = { orgId: keys.orgId, ...(pin ? { pin } : {}), ...(accept ? { acceptPolicyChange: accept } : {}) };

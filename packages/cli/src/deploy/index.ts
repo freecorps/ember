@@ -19,7 +19,7 @@ import { E2EE_ALLOW_VAR, formatE2eeAllow, replicatedDeployNotes, type TableManif
 
 /** Set on every upload once the app has used `.e2ee()` (see the deploy's vars); read by the runtime's capabilities. */
 export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
-import { e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
+import { E2eeCoverageError, e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
 import { checkCredentialUrl } from "../secure-url.ts";
 
 export * from "./plan.ts";
@@ -34,6 +34,7 @@ export {
   e2eeHint,
   throwE2eeRefusals,
   E2eeDowngradeError,
+  E2eeCoverageError,
   E2eeMigrationError,
   ALLOW_E2EE_MIGRATION_FLAG,
   ALLOW_E2EE_DOWNGRADE_FLAG,
@@ -521,7 +522,14 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   // existed gets it on its next deploy with `.e2ee()`; until then each shard still refuses `remove` when it wakes.
   const seenBefore = (current.secrets ?? []).includes(E2EE_SEEN_VAR);
   if (current.exists && (e2eeSchema || seenBefore) && prepared.schema) {
-    const notChecked = (why: string) => log(`  warning: e2ee deploy guard not checked (${why}); a shard still refuses an .e2ee() change over its documents when it wakes (MigrationRefused), and \`ember deploy --preflight\` asks them`);
+    // A relaxing flag needs every shard checked: its allowance (`EMBER_E2EE_ALLOW`) applies to every shard on this
+    // schema version, so an unchecked one would take the relaxed change (a downgrade, a reshape) unasked. Without a
+    // flag an unchecked shard is only a warning: it refuses a refused change itself when it wakes (MigrationRefused).
+    const relaxing = [e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean);
+    const notChecked = (why: string) => {
+      if (relaxing.length) throw new E2eeCoverageError(relaxing, [{ shard: "*", error: why }], env.name);
+      log(`  warning: e2ee deploy guard not checked (${why}); without --allow-e2ee-* a shard still refuses an .e2ee() change over its documents when it wakes (MigrationRefused), and \`ember deploy --preflight\` asks them`);
+    };
     const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
     if (!adminToken) notChecked("no EMBER_ADMIN_TOKEN");
     else if (!base) notChecked("no deployment URL: pass --url");
@@ -537,17 +545,18 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         log,
       });
       if (e2eeReport.tooOld) notChecked("the deployed runtime has no preflight endpoint");
-      for (const u of e2eeReport.unchecked) log(u.shard === "*" ? `  warning: e2ee deploy guard not checked (${u.error}); each shard still refuses an .e2ee() change over its documents when it wakes` : `  warning: e2ee deploy guard: ${u.shard} not checked: ${u.error}`);
       throwE2eeRefusals(e2eeReport, env.name);
-      // Incomplete coverage does not stop the deploy (an unreachable shard would block every deploy), but it is
-      // said loudly: those shards fail closed, refusing the schema when they wake (MigrationRefused, out of service
-      // until a deploy that fixes it), never running it over their documents.
+      if (relaxing.length && e2eeReport.unchecked.length) throw new E2eeCoverageError(relaxing, e2eeReport.unchecked, env.name);
+      for (const u of e2eeReport.unchecked) log(u.shard === "*" ? `  warning: e2ee deploy guard not checked (${u.error}); each shard still refuses an .e2ee() change over its documents when it wakes` : `  warning: e2ee deploy guard: ${u.shard} not checked: ${u.error}`);
+      // Without a relaxing flag, incomplete coverage does not stop the deploy (an unreachable shard would block every
+      // deploy), but it is said loudly: those shards fail closed, refusing a refused change when they wake
+      // (MigrationRefused, out of service until a deploy that fixes it), never running it over their documents.
       const missed = e2eeReport.unchecked.filter((u) => u.shard !== "*");
       // `shards`: those asked; a shard outside the registry catalog was not asked (still listed as not checked).
       const total = e2eeReport.shards + missed.filter((u) => u.error === "not in the registry catalog").length;
       const accepted = total - missed.length;
       if (missed.length) {
-        log(`  WARNING: e2ee deploy guard checked ${accepted} of ${total} shard(s); ${missed.length} not checked (above). Deploying anyway: a shard among them whose documents refuse the .e2ee() change stops with MigrationRefused when it wakes, until a deploy that fixes it. Ask them with \`ember deploy --preflight --env ${env.name}\` once they answer.`);
+        log(`  WARNING: e2ee deploy guard checked ${accepted} of ${total} shard(s); ${missed.length} not checked (above). Deploying anyway (no --allow-e2ee-* flag, so no allowance is sent): a shard among them whose documents refuse the .e2ee() change stops with MigrationRefused when it wakes, until a deploy that fixes it. Ask them with \`ember deploy --preflight --env ${env.name}\` once they answer.`);
       }
       if (!e2eeReport.tooOld && accepted > 0) log(`  e2ee: ${accepted} shard(s) accept the .e2ee() changes${e2eeFlags.migration || e2eeFlags.downgrade ? ` (${[e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean).join(" ")})` : ""}`);
     }

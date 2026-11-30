@@ -333,6 +333,27 @@ export class E2eeMigrationError extends Error {
   }
 }
 
+/**
+ * `ember deploy --allow-e2ee-*` with shards the guard could not check: the allowance (`EMBER_E2EE_ALLOW`) applies to
+ * every shard on the schema version, so an unchecked one would take the relaxed change over documents nobody looked
+ * at. Thrown before anything is uploaded; `unchecked` names them (`*`: none could be asked).
+ */
+export class E2eeCoverageError extends Error {
+  override readonly name = "E2eeCoverageError";
+  readonly unchecked: readonly { shard: string; error: string }[];
+  constructor(flags: readonly string[], unchecked: readonly { shard: string; error: string }[], env: string) {
+    const list = unchecked.map((u) => `  ${u.shard === "*" ? "every shard" : u.shard}: ${u.error}`);
+    super(
+      [
+        `e2ee: ${flags.join(" ")} needs the deploy guard to check every shard, and ${unchecked.some((u) => u.shard === "*") ? "none could be checked" : `${unchecked.length} could not be`}:`,
+        ...list,
+        `The allowance would apply to every shard on this schema version, the unchecked ones included; nothing was uploaded. Retry once they answer (\`ember deploy --preflight --env ${env}\` asks them), or deploy without the flag.`,
+      ].join("\n"),
+    );
+    this.unchecked = unchecked;
+  }
+}
+
 export type E2eeGuardReport = {
   /** Shards asked (and how many answered). */
   shards: number;
