@@ -1802,13 +1802,9 @@ export class EmberClient {
       }
       if (seed && seed.authGen === this.authGen) {
         // The server's value for these args too (a pinned page): shown now, and the `sub` asks to resume from it.
-        sub.confirmed = { value: seed.value };
-        sub.version = seed.version;
-        sub.epoch = seed.epoch;
-        sub.ik = seed.ik;
-        sub.authGen = seed.authGen;
-        sub.fromHttp = seed.fromHttp;
-        sub.owner = seed.owner;
+        // (`Seed`'s fields but `value`: version, epoch, ik, authGen, fromHttp, owner.)
+        const { value, ...rest } = seed;
+        Object.assign(sub, rest, { confirmed: { value } });
       }
       this.subs.set(key, sub);
       index(this.subsByShard, shard, sub);
@@ -1965,12 +1961,9 @@ export class EmberClient {
       (r) => {
         if (abort?.signal.aborted) return;
         if (this.subs.get(sub.key) === sub && !sub.confirmed && !sub.error && gen === this.authGen && idGen === this.identityGen && r) {
-          sub.confirmed = { value: r.value };
-          sub.version = r.version;
-          sub.epoch = r.epoch;
-          sub.ik = r.ik;
-          sub.authGen = gen;
-          sub.fromHttp = true;
+          // (`HttpFirstValue`'s fields but `value`: version, epoch, ik.)
+          const { value, ...rest } = r;
+          Object.assign(sub, rest, { confirmed: { value }, authGen: gen, fromHttp: true });
           this.rumFirst(undefined, sub);
           sub.owner = tokenOwner(this.token);
           this.dropLocal(sub);
@@ -2253,10 +2246,11 @@ export class EmberClient {
       // The same entry again (a `hydrate()` in render): its snapshot stays the same object.
       if (this.hydrated.get(key)?.query === h) continue;
       // With plugins the server's value is a wire value: shown once a subscription takes it (and `result` ran), or
-      // on a server, once `result` ran here (`dehydrate()` still hands over the wire value).
+      // on a server, once `result` ran here (`dehydrate()` still hands over the wire value). Here, not in plugin-run.ts:
+      // a chunk that does not load never leaves it `loading` (its outcome shown unless the entry was replaced).
       const e = { query: h, owner, snapshot: px?.result ? LOADING : snapOf("success", h.value) };
       this.hydrated.set(key, e);
-      if (px?.result && !this.WS) waits.push(run().then((m) => m.hydrated(this as never, h, key, e)));
+      if (px?.result && !this.WS) waits.push((this.out("query", h.fn, h.shard, h.value) as Promise<unknown>).then((v) => snapOf("success", v), (x: unknown) => snapOf("error", undefined, x)).then((s) => void (this.hydrated.get(key) === e && (e.snapshot = s))));
     }
     return waits[0] && Promise.all(waits);
   }

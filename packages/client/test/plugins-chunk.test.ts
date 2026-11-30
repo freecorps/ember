@@ -1,7 +1,8 @@
 // The plugins' chunk (plugin-run.ts, loaded with `import()`) failing to load (a deploy replaced it, the network
 // dropped): the client bundled as an app's bundler splits it, with that chunk gone. A plugin mutation rejects and
 // nothing goes out, in clear or otherwise; a plugin's async `result` needs no chunk, so a subscription still shows
-// what it decodes, never the wire value, and never stays loading (N1).
+// what it decodes, never the wire value, and never stays loading (N1); nor does a value handed to `hydrate()` where
+// nothing subscribes (r4736082106: it is decoded without the chunk, its error shown, never `loading` forever).
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -66,6 +67,24 @@ describe("plugins: the chunk fails to load", () => {
     expect(await out).toBe("rejected");
     expect(frames.filter((f) => f.includes('"t":"mut"'))).toEqual([]);
     expect(frames.some((f) => f.includes("plaintext"))).toBe(false);
+    client.close();
+  });
+
+  it("hydrate() without a WebSocket still decodes with `result`, and shows its error, never `loading` forever (r4736082106)", async () => {
+    const { index } = await bundleWithoutPluginChunk();
+    const plugin: Index.ClientPlugin = {
+      name: "p",
+      result: async (v) => {
+        if (v === "BAD") throw new Error("cannot decode");
+        return Array.isArray(v) ? ["PLAIN"] : v;
+      },
+    };
+    const api = index.anyApi as unknown as { notes: { list: FunctionReference<"query", "public", { k: string }, string[]> } };
+    const client = new index.EmberClient({ url: "https://x.test", WebSocket: null, connectivity: null, defaultShard: "org:acme", heartbeat: false, httpFirst: false, plugins: [plugin] });
+    const entry = (k: string, value: unknown) => ({ fn: "notes:list", args: { k }, shard: "org:acme", value, version: 1, epoch: "e", ik: "" });
+    await expect(client.hydrate(entry("ok", ["CIPHERTEXT"]), entry("bad", "BAD"))).resolves.toBeDefined();
+    expect(client.watchQuery(api.notes.list, { k: "ok" }).getSnapshot()).toMatchObject({ status: "success", value: ["PLAIN"] });
+    expect(client.watchQuery(api.notes.list, { k: "bad" }).getSnapshot()).toMatchObject({ status: "error", error: { message: "cannot decode" } });
     client.close();
   });
 });

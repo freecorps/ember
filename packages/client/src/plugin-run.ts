@@ -21,12 +21,10 @@ interface Call {
 interface Host {
   readonly px: ClientPlugin;
   readonly pendingByMid: Map<string, unknown>;
-  readonly hydrated: Map<string, unknown>;
   rt: Set<(e: unknown) => void> | undefined;
   readonly identityGen: number;
   overlayCache: unknown;
   recompute(only?: unknown[]): void;
-  out(kind: "query", fn: string, shard: string, value: unknown): Promise<unknown>;
   enqueueMutation(ref: unknown, args: Record<string, unknown>, opts: unknown): Promise<unknown>;
 }
 
@@ -67,12 +65,6 @@ export async function seal(c: Host, p: Call, wire: Promise<[Record<string, unkno
     fail(e);
   }
   rel();
-}
-
-/** A server's value decoded where nothing subscribes (`hydrate` without a WebSocket): its snapshot, once `result` ran. */
-export function hydrated(c: Host, h: { fn: string; shard: string; value: unknown }, key: string, e: { snapshot: unknown }): Promise<void> {
-  const snap = (status: string, value?: unknown, error?: unknown) => Object.freeze({ status, value, error, optimistic: false });
-  return c.out("query", h.fn, h.shard, h.value).then((v) => snap("success", v), (err: unknown) => snap("error", undefined, err)).then((s) => void (c.hydrated.get(key) === e && (e.snapshot = s)));
 }
 
 /**
