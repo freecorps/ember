@@ -1015,6 +1015,31 @@ describe("the review of PR #208, eighth round (the component)", () => {
 });
 
 describe("the review of PR #208, eleventh round (the component)", () => {
+  it("an OLDER policy answer (below the revision kept) never plans a submission: the kept policy's bounds do", async () => {
+    const w = await world({ witnessUrl: "https://witness.test/v1", env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const W = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => w.t.now(), idpKeys });
+    const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
+    let replayOld = false;
+    vi.stubGlobal("fetch", async (u: string, init?: RequestInit) => {
+      const res = await h(new Request(u, init));
+      if (!replayOld || !new URL(u).pathname.endsWith("/policy")) return res;
+      // A replayed, older answer: revision 0 and a bound no epoch fits.
+      const body = decodeJson(await res.text()) as { policy: Record<string, unknown> };
+      body.policy = { ...body.policy, revision: 0, costPerSubmission: 1 };
+      return new Response(encodeJson(body), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    const kept = (await status(w)).relay?.policyRevision;
+    expect(kept).toBeGreaterThan(0);
+    replayOld = true;
+    await users(w, ["bob"]);
+    await w.t.advance(30_000);
+    const st = await status(w);
+    expect(st.relay).toMatchObject({ status: "ok", policyRevision: kept });
+    expect((await W.highest("users"))!.treeSize).toBe(st.treeSize);
+  }, 60_000);
+
   it("removing the last witness: its pending retry runs a batch, the gated links are published without a new append", async () => {
     const witnesses = [{ id: "w1", url: "https://w1.test/v1" }];
     const w = await world({ ktExtra: { witnesses }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });

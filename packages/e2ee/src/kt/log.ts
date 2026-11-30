@@ -1850,11 +1850,18 @@ async function relayTo(c: RelayCtx, root: RootConfig, cfg: KtConfig, wr: KtWitne
         // A witness whose `/policy` fails (or is malformed, or unsigned while its key is pinned) is compared by its
         // refusals; `kt.relayed` retries the read with backoff while it keeps no policy for it (the batch waits).
         const policyReadAt = Date.now();
-        const policy = await w.policy().catch(() => undefined);
+        const read = await w.policy().catch(() => undefined);
+        // The witness's revision floor BEFORE anything is planned: an answer older than the policy kept for this
+        // witness (its id, current URL and pin) is never acted on (nor reported): the kept one is, for this attempt's
+        // comparison, packing and checks, and the read counts as failed (re-read with backoff). A newer or equal one is
+        // taken.
+        const kept = read ? ((await c.runQuery("kt:relayPolicy", { logId, witnessId: wr.id })) as KtWitnessPolicy | null) : null;
+        const older = read !== undefined && kept !== null && Number.isSafeInteger(kept.revision) && Number.isSafeInteger(read.revision) && read.revision < kept.revision;
+        const policy = older ? kept! : read;
         const mismatch = policy ? ktPolicyMismatch(ktInstallPolicy(root), policy) : null;
         // Bounds the batch and relay harden by (`ktHardenedLimits`) only inform: `ok`, never a `config` retried.
         adapts = policy !== undefined && mismatch !== null && HARDENING.has(mismatch) && ktHardenedLimits(ktLimitsOf(cfg), policy) !== null;
-        seen = { ...(policy ? { policy, policyReadAt } : { policyFailed: true }), ...(mismatch ? { mismatch } : {}) };
+        seen = { ...(policy && !older ? { policy, policyReadAt } : { policyFailed: true }), ...(mismatch ? { mismatch } : {}) };
       }
       const mismatch = adapts ? undefined : seen.mismatch;
       const head = w.highestCosigned ? await w.highestCosigned(logId) : await w.highest(logId).then((sth) => (sth ? { sth, cosig: null } : null));
