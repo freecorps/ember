@@ -52,6 +52,6 @@ export {
 } from "./recovery-key.ts";
 export { derivePassphraseKey, inlineScryptRunner, workerScryptRunner, type ScryptJob, type ScryptRunner, type ScryptWorkerLike } from "./passphrase.ts";
 export { betterAuthPasskeyIds, sealPasskeySlot, unlockWithPasskey, type PasskeyOptions, type PrfRequestOptions, type WebAuthnCredentials } from "./passkey-prf.ts";
-export { acceptKeyboxes, memberKeyEvent, type ServedKeybox } from "./org-recovery.ts";
+export { acceptKeyboxes, loadHistoricalKeyboxes, memberKeyEvent, type HistoricalKeyboxesInput, type ServedKeybox } from "./org-recovery.ts";
 export { indexedDbStore, webLocalSlot, zeroizeLocalSecrets, type KeyValueStore, type LocalLoadOptions, type LocalSecrets, type LocalSlot } from "./local.ts";
 export { setupEncryptedAccount, type AccountSetup, type AccountSetupInput } from "./account.ts";

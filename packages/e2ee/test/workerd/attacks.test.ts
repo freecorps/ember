@@ -15,7 +15,7 @@ import { envelopeContext, sealEnvelope, unwrapDek } from "../../src/envelope-cry
 import type { E2eeEnvelope } from "../../src/envelope.ts";
 import { createGrant, createLinkGrant, openGrant, openLink, openSharedItem, type SignedGrant } from "../../src/grants.ts";
 import { deriveScopeKeys, newScopeSecret, openKeybox, scopePublicKey, sealForMembers } from "../../src/keys.ts";
-import { linkRef, plaintextAllowed, signingKeyId, signLink, verifyOrgSigchain, verifyUserSigchain, type SignedLink, type SigchainPin } from "../../src/sigchain.ts";
+import { linkRef, plaintextAllowed, signingKeyId, signLink, signResetVeto, verifyOrgSigchain, verifyUserSigchain, type SignedLink, type SigchainPin } from "../../src/sigchain.ts";
 import { append, kemPub, makeUser, memberKey, pub, signer, type TestUser } from "../chains.ts";
 
 const BASE = "http://localhost:8787";
@@ -487,5 +487,66 @@ describe("Better Auth revocation hooks on the real Auth DO", () => {
     await settle();
     expect(await call("query", "chain:pending", {}, w.shard, w.anaA)).toEqual([expect.objectContaining({ userId: w.bob.id, reason: "removed" })]);
     expect(await refusal(() => call("query", "keys:mine", {}, w.shard, w.bobA))).toBe("E2eeForbidden:member");
+  });
+});
+
+describe("#195: the reset veto window under an owner who controls Better Auth (real Auth DO, the valve install)", () => {
+  it("demoted then removed in Better Auth, a chain admin still vetoes with a signed veto (the vetoed link is refused for good) and cancels the next reset with a link signed by their own key", async () => {
+    const [anaA, carlA] = [await signUp("ana"), await signUp("carl")];
+    const org = (await authCall("/organization/create", { token: anaA.token, body: { name: "Valve", slug: `valve-${Date.now()}-${n++}` } })).json as { id: string };
+    await join(anaA, org.id, carlA, "admin");
+    await settle();
+    const shard = `org:${org.id}`;
+    const ana = makeUser(anaA.id);
+    const carl = makeUser(carlA.id);
+    for (const [u, a] of [[ana, anaA], [carl, carlA]] as const) for (const l of u.chain) await call("mutation", "chain:appendUser", { link: l }, "global:main", a);
+    const root = generateSigningKeyPair("classic");
+    const chain: SignedLink[] = [];
+    append(chain, "org", org.id, { type: "org_init", orgId: org.id, orgRootKey: pub(root), creatorUserId: ana.id, creatorMasterKey: pub(ana.master) }, [signer(root), signer(ana.master)]);
+    append(chain, "org", org.id, memberKey(ana), [signer(ana.master)]);
+    append(chain, "org", org.id, memberKey(carl), [signer(ana.master)]);
+    append(chain, "org", org.id, { type: "add_admin", userId: carl.id, masterKey: pub(carl.master) }, [signer(ana.master)]);
+    for (const l of chain) await call("mutation", "valve:appendOrg", { link: l }, shard, anaA);
+    // Ana (owner) resets alone: 1 of 2 chain admins, no quorum, held for the window.
+    const resetLink = () => {
+      const root2 = generateSigningKeyPair("classic");
+      return signLink({ chain: "org", entity: org.id, chainGen: 2, seq: 1, prevHash: null, time: Date.now(), event: { type: "recovery_reset", orgId: org.id, orgRootKey: pub(root2), creatorUserId: ana.id, creatorMasterKey: pub(ana.master), replaces: linkRef(chain[chain.length - 1]!, "org"), approvers: [] }, signers: [signer(root2), signer(ana.master)] });
+    };
+    const first = resetLink();
+    expect((await call("mutation", "valve:appendOrg", { link: first }, shard, anaA)).pendingUntil).toBeGreaterThan(Date.now());
+    // ...and demotes carl in Better Auth before he can veto.
+    const memberId = async (userId: string) => ((await authCall(`/organization/get-full-organization?organizationId=${org.id}`, { token: anaA.token })).json.members as { id: string; userId: string }[]).find((m) => m.userId === userId)!.id;
+    await authCall("/organization/update-member-role", { token: anaA.token, body: { memberId: await memberId(carlA.id), role: "member", organizationId: org.id } });
+    await settle();
+    expect(await call("query", "valve:pending", {}, shard, anaA)).toEqual([expect.objectContaining({ userId: carl.id, reason: "demoted" })]);
+    expect(await refusal(() => call("mutation", "valve:veto", {}, shard, carlA))).toBe("E2eeForbidden:role");
+    // Carl reads the held reset without an admin role, signs a veto over its hash with his Master Identity Key.
+    const pending = (await call("query", "valve:pendingReset", {}, shard, carlA)) as { chainGen: number; hash: Uint8Array };
+    expect(pending.hash).toEqual(linkRef(first, "org").hash);
+    const veto = (k: ReturnType<typeof generateSigningKeyPair>, o: { orgId?: string; resetHash?: Uint8Array } = {}) => signResetVeto({ orgId: o.orgId ?? org.id, chainGen: pending.chainGen, resetHash: o.resetHash ?? pending.hash, time: Date.now(), signer: signer(k) });
+    // Forged, of another org, of another reset, by a key the chain does not authorize: refused.
+    const forged = veto(carl.master);
+    forged.sig[1]! ^= 1;
+    expect(await refusal(() => call("mutation", "valve:vetoSigned", { veto: forged }, shard, carlA))).toBe("E2eeBadRequest:signature");
+    expect(await refusal(() => call("mutation", "valve:vetoSigned", { veto: veto(carl.master, { orgId: "other-org" }) }, shard, carlA))).toBe("E2eeBadRequest:entity");
+    expect(await refusal(() => call("mutation", "valve:vetoSigned", { veto: veto(carl.master, { resetHash: randomBytes(32) }) }, shard, carlA))).toBe("E2eeBadRequest:linkage");
+    expect(await refusal(() => call("mutation", "valve:vetoSigned", { veto: veto(makeUser("mallory").master) }, shard, anaA))).toBe("E2eeBadRequest:signature");
+    expect(await call("mutation", "valve:vetoSigned", { veto: veto(carl.master) }, shard, carlA)).toBe(true);
+    // The same reset link: refused for good (no fresh window).
+    expect(await refusal(() => call("mutation", "valve:appendOrg", { link: first }, shard, anaA))).toBe("E2eeForbidden:vetoed");
+    // Ana now removes carl from the org in Better Auth, and resets again.
+    await authCall("/organization/remove-member", { token: anaA.token, body: { memberIdOrEmail: await memberId(carlA.id), organizationId: org.id } });
+    await settle();
+    expect(await call("query", "valve:pending", {}, shard, anaA)).toEqual([expect.objectContaining({ userId: carl.id, reason: "removed" })]);
+    expect((await call("mutation", "valve:appendOrg", { link: resetLink() }, shard, anaA)).pendingUntil).toBeGreaterThan(Date.now());
+    // Carl, removed and pending revocation, appends a link signed by his own key: the held reset is cancelled.
+    const relayed = append([...chain], "org", org.id, memberKey(carl, 2), [signer(carl.master)]);
+    expect(await call("mutation", "valve:appendOrg", { link: relayed }, shard, carlA)).toMatchObject({ chainGen: 1, seq: chain.length + 1 });
+    expect(await call("query", "valve:pendingReset", {}, shard, anaA)).toBeNull();
+    // With nothing held, the Better Auth gate is back for him.
+    expect(await refusal(() => call("mutation", "valve:appendOrg", { link: append([...chain, relayed], "org", org.id, memberKey(carl, 3), [signer(carl.master)]) }, shard, carlA))).toMatch(/^E2eeForbidden:/);
+    // The client verifies what the server stored.
+    const served = (await call("query", "valve:orgLinks", {}, shard, anaA)) as { links: SignedLink[] };
+    expect(verifyOrgSigchain(served.links, { orgId: org.id }).state.seq).toBe(chain.length + 1);
   });
 });

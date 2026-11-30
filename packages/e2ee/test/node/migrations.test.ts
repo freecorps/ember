@@ -10,10 +10,13 @@ import { createGrant, createLinkGrant, openSharedItem, parseGrant } from "../../
 import { checkLegacyImport, legacyImportDigest } from "../../src/legacy-import.ts";
 import { fieldsVersion, openFileBlob, runClientMigration, type ClientMigrationOptions, type E2eeMigrationStatus } from "../../src/migrations.ts";
 import type { KtResult } from "../../src/kt/verify.ts";
-import { signer } from "../chains.ts";
-import { verifyUserSigchain } from "../../src/sigchain.ts";
+import { append, makeOrg, makeUser, memberKey, pub, signer } from "../chains.ts";
+import { collectSigchainPages, signingKeyId, signLink, verifyOrgSigchain, verifyUserSigchain, type SigchainPage, type SignedLink } from "../../src/sigchain.ts";
 import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
-import { MIGRATION_MAX_PASSES } from "../../src/component.ts";
+import { E2EE_COMPONENT_LIMITS, MIGRATION_MAX_PASSES } from "../../src/component.ts";
+import { generateSigningKeyPair } from "../../src/crypto/index.ts";
+import { E2eeKeyring, newScopeSecret, scopePublicKey, sealForMembers, sealKeybox } from "../../src/keys.ts";
+import { loadHistoricalKeyboxes } from "../../src/custody/org-recovery.ts";
 
 const enc = new TextEncoder();
 type Note = { _id: string; _creationTime: number; title?: string; body?: string; attachments?: string[]; tag?: string; _e2ee?: E2eeEnvelope };
@@ -415,4 +418,105 @@ describe("client runners (path B)", () => {
     expect(cur.boxes.every((b) => b.chainGen === 1)).toBe(true);
     await expect(w.as("ana").query(w.api.mig("keyboxes"), { chainGen: 2 } as never, ORG as never)).rejects.toMatchObject({ code: "E2eeBadRequest", data: { what: "generation" } });
   });
+
+  it("#195: after a reset to generation 2, generation 1's chain and keyboxes (paged across `after`) are served, anchored and opened for history", async () => {
+    const w = await migrationWorld();
+    // Generation 1 gets past one keybox page: epochs 2..N signed in a row from the server's head, ana's boxes only.
+    const N = E2EE_COMPONENT_LIMITS.keyboxesPerPage + 40;
+    const st1 = (await w.serverOrg()).state;
+    let head = { seq: st1.seq, hash: st1.head as Uint8Array };
+    const gen1 = new Map<number, Uint8Array>([[1, w.secrets.get(1)!]]);
+    for (let epoch = 2; epoch <= N; epoch++) {
+      const s = newScopeSecret();
+      gen1.set(epoch, s);
+      const link = signLink({ chain: "org", entity: "acme", chainGen: 1, seq: head.seq + 1, prevHash: head.hash, time: epoch, event: { type: "rotate_org_epoch", epoch, publicKey: scopePublicKey(s, "x25519", w.ref(epoch)) }, signers: [signer(w.ana.master)] });
+      const h = (await w.as("ana").mutation(anyApi.chain.appendOrg as never, { link } as never, ORG as never)) as { seq: number; hash: Uint8Array };
+      head = { seq: h.seq, hash: h.hash };
+    }
+    const v1 = await w.serverOrg();
+    const anaBoxes: { chainGen: number; scope: string; epoch: number; recipient: string; wrapped: Uint8Array }[] = [];
+    const anaKey = { kind: "user" as const, userId: "ana", keyVersion: 1, kem: "x25519" as const };
+    for (let epoch = 2; epoch <= N; epoch++) {
+      const ctx = { orgId: "acme", chainGen: 1, scope: "org:acme", epoch, kem: "x25519" as const, recipient: anaKey };
+      anaBoxes.push({ chainGen: 1, scope: "org:acme", epoch, recipient: "user:ana", wrapped: await sealKeybox(ctx, gen1.get(epoch)!, { publicKey: { kem: "x25519", publicKey: w.ana.userKey.publicKey } }) });
+    }
+    for (let i = 0; i < anaBoxes.length; i += E2EE_COMPONENT_LIMITS.keyboxesPerPublish) await w.as("ana").mutation(anyApi.chain.publish as never, { boxes: anaBoxes.slice(i, i + E2EE_COMPONENT_LIMITS.keyboxesPerPublish) } as never, ORG as never);
+    // A document sealed in generation 1 under its LAST epoch (one generation 2 never reaches) and one under epoch 1.
+    const k1 = new E2eeKeyring();
+    for (const [epoch, s] of gen1) k1.addScope(w.ref(epoch), s, "x25519");
+    const sealIn = async (epoch: number, docId: string) => sealEnvelope({ doc: { shard: "org:acme", table: "notes", docId }, scope: "org:acme", epoch, key: { wkm: "scope-aes-gcm", scopeKey: k1.scopeKey(w.ref(epoch))! }, fields: { title: `t${epoch}`, body: "old" } });
+    const lastOld = await sealIn(N, "note_old_last");
+    const firstOld = await sealIn(1, "note_old_first");
+    k1.clear();
+
+    // ana (sole chain admin, same key) resets: generation 2 at seq 1, its own org scope epoch 1, a new keybox.
+    const root2 = generateSigningKeyPair("classic");
+    const reset = signLink({ chain: "org", entity: "acme", chainGen: 2, seq: 1, prevHash: null, time: 1, event: { type: "recovery_reset", orgId: "acme", orgRootKey: pub(root2), creatorUserId: "ana", creatorMasterKey: pub(w.ana.master), replaces: { chainGen: 1, seq: v1.state.seq, hash: v1.state.head }, approvers: [] }, signers: [signer(root2), signer(w.ana.master)] });
+    const gen2: SignedLink[] = [reset];
+    append(gen2, "org", "acme", memberKey(w.ana), [signer(w.ana.master)]);
+    const s2 = newScopeSecret();
+    const ref2 = { orgId: "acme", chainGen: 2, scope: "org:acme", epoch: 1 };
+    append(gen2, "org", "acme", { type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(s2, "x25519", ref2) }, [signer(w.ana.master)]);
+    for (const l of gen2) await w.as("ana").mutation(anyApi.chain.appendOrg as never, { link: l } as never, ORG as never);
+    const v2 = verifyOrgSigchain(gen2, { orgId: "acme", pin: v1.pin, acceptReset: { chainGen: 2, rootKeyId: signingKeyId(pub(root2)), verifiedBy: "user-confirmation" }, previous: (await collectSigchainPages("org", async (fromSeq) => (await w.as("ana").query(anyApi.chain.linksOf as never, { chainGen: 1, fromSeq } as never, ORG as never)) as SigchainPage))!.links });
+    expect(v2.chainGen).toBe(2);
+    await w.as("ana").mutation(anyApi.chain.publish as never, { boxes: await sealForMembers(v2, { scope: "org:acme", epoch: 1, secret: s2 }) } as never, ORG as never);
+
+    // The current generation's keyboxes by default; generation 1's on request, across `after` pages.
+    const pageOf = async (chainGen: number | undefined, after?: unknown) => (await w.as("ana").query(anyApi.chain.myBoxes as never, { ...(chainGen ? { chainGen } : {}), ...(after ? { after } : {}) } as never, ORG as never)) as { boxes: { chainGen: number; epoch: number }[]; next: unknown };
+    expect((await pageOf(undefined)).boxes.map((b) => `${b.chainGen}#${b.epoch}`)).toEqual(["2#1"]);
+    const old: { chainGen: number; epoch: number }[] = [];
+    let after: unknown;
+    let pages = 0;
+    do {
+      const p = await pageOf(1, after);
+      pages++;
+      expect(p.boxes.length).toBeLessThanOrEqual(E2EE_COMPONENT_LIMITS.keyboxesPerPage);
+      old.push(...p.boxes);
+      after = p.next;
+    } while (after !== null);
+    expect(pages).toBe(2);
+    expect(old.every((b) => b.chainGen === 1)).toBe(true);
+    expect(new Set(old.map((b) => b.epoch)).size).toBe(N);
+
+    // The client walks back from the verified generation 2: generation 1 anchored on `replaces`, its boxes opened.
+    const keyring = new E2eeKeyring();
+    keyring.addScope(ref2, s2, "x25519");
+    const fetchLinks = async (chainGen: number, fromSeq: number) => (await w.as("ana").query(anyApi.chain.linksOf as never, { chainGen, fromSeq } as never, ORG as never)) as SigchainPage | null;
+    const fetchKeyboxes = async (chainGen: number, a: unknown) => (await pageOf(chainGen, a)) as never;
+    const userKeys = [{ kem: "x25519" as const, secretKey: w.ana.userKey.secretKey }];
+    expect(await loadHistoricalKeyboxes({ current: v2, fetchLinks, fetchKeyboxes, userId: "ana", userKeys, keyring })).toEqual([{ chainGen: 1, added: N }]);
+    expect(keyring.generations("acme")).toEqual([2, 1]);
+    // An older generation's epoch the current one does not have: `fallbackOlder` opens it; without it, no key.
+    const doc = (docId: string) => ({ shard: "org:acme", table: "notes", docId });
+    expect((await openEnvelope({ doc: doc("note_old_last"), envelope: lastOld, key: keyring.resolver({ orgId: "acme", chainGen: 2, fallbackOlder: true }) })).fields.title).toBe(`t${N}`);
+    await expect(openEnvelope({ doc: doc("note_old_last"), envelope: lastOld, key: keyring.resolver({ orgId: "acme", chainGen: 2 }) })).rejects.toMatchObject({ code: "E2eeKeyMissing" });
+    // Epoch 1 exists in both generations: generation 2's key is tried (and fails); generation 1's opens it.
+    await expect(openEnvelope({ doc: doc("note_old_first"), envelope: firstOld, key: keyring.resolver({ orgId: "acme", chainGen: 2, fallbackOlder: true }) })).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
+    expect((await openEnvelope({ doc: doc("note_old_first"), envelope: firstOld, key: keyring.resolver({ orgId: "acme", chainGen: 1 }) })).fields.title).toBe("t1");
+    // Sealing stays on the verified generation.
+    expect(keyring.sealKey(v2, "org:acme")!.epoch).toBe(1);
+
+    // A server that serves another history for generation 1 is refused (the anchor is generation 2's `replaces`).
+    const truncated = async (chainGen: number, fromSeq: number) => {
+      const p = await fetchLinks(chainGen, fromSeq);
+      return p && p.next === null ? { ...p, links: p.links.slice(0, -1) } : p;
+    };
+    await expect(loadHistoricalKeyboxes({ current: v2, fetchLinks: truncated, fetchKeyboxes, userId: "ana", userKeys, keyring: new E2eeKeyring() })).rejects.toMatchObject({ code: "E2eeSigchainInvalid", data: { reason: "linkage" } });
+    const other = makeOrg("acme", makeUser("ana"));
+    await expect(loadHistoricalKeyboxes({ current: v2, fetchLinks: async () => ({ chainGen: 1, links: other.chain, next: null }), fetchKeyboxes, userId: "ana", userKeys, keyring: new E2eeKeyring() })).rejects.toMatchObject({ code: "E2eeSigchainInvalid", data: { reason: "linkage" } });
+    // A forged box (the server's own secret, sealed to ana) is refused against the public key the chain signed.
+    const forged = async (chainGen: number, a: unknown) => {
+      const p = (await pageOf(chainGen, a)) as { boxes: { chainGen: number; scope: string; epoch: number; recipient: string; wrapped: Uint8Array }[]; next: unknown };
+      if (a) return p as never;
+      const ctx = { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 2, kem: "x25519" as const, recipient: anaKey };
+      const fake = await sealKeybox(ctx, newScopeSecret(), { publicKey: { kem: "x25519", publicKey: w.ana.userKey.publicKey } });
+      return { ...p, boxes: p.boxes.map((b) => (b.epoch === 2 ? { ...b, wrapped: fake } : b)) } as never;
+    };
+    const k3 = new E2eeKeyring();
+    await expect(loadHistoricalKeyboxes({ current: v2, fetchLinks, fetchKeyboxes: forged, userId: "ana", userKeys, keyring: k3 })).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
+    expect(k3.size).toBe(0);
+    // A user whose key generation 1 never signed (bob's key handed as ana's) adds nothing.
+    expect(await loadHistoricalKeyboxes({ current: v2, fetchLinks, fetchKeyboxes, userId: "ana", userKeys: [{ kem: "x25519", secretKey: w.bob.userKey.secretKey }], keyring: new E2eeKeyring() })).toEqual([{ chainGen: 1, added: 0 }]);
+  }, 120_000);
 });

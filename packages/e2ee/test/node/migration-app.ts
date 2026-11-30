@@ -78,6 +78,10 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
       appendOrg: mutationGeneric({ args: { link: v.any() }, handler: (ctx: any, x: any) => e2ee.appendOrgLink(ctx, x.link) }),
       appendUser: mutationGeneric({ args: { link: v.any() }, handler: (ctx: any, x: any) => e2ee.appendUserLink(ctx, x.link) }),
       publish: mutationGeneric({ args: { boxes: v.any() }, handler: (ctx: any, x: any) => e2ee.publishKeyboxes(ctx, x.boxes) }),
+      /** A page of the org chain's generation `chainGen` (`orgLinksOf` with `chainGen`, #195). */
+      linksOf: queryGeneric({ args: { chainGen: v.optional(v.number()), fromSeq: v.optional(v.number()) }, handler: (ctx: any, x: any) => e2ee.orgLinksOf(ctx, "acme", { ...(x.chainGen ? { chainGen: x.chainGen } : {}), ...(x.fromSeq ? { fromSeq: x.fromSeq } : {}) }) }),
+      /** The caller's keyboxes of generation `chainGen`, one page (`myKeyboxes`). */
+      myBoxes: queryGeneric({ args: { chainGen: v.optional(v.number()), after: v.optional(v.any()) }, handler: (ctx: any, x: any) => e2ee.myKeyboxes(ctx, { ...(x.chainGen ? { chainGen: x.chainGen } : {}), ...(x.after ? { after: x.after } : {}) }) }),
     },
     notes: {
       insert: mutationGeneric({ args: { doc: v.any(), id: v.optional(v.string()) }, handler: (ctx: any, x: any) => (x.id ? ctx.db.insert("notes", x.doc, { id: x.id }) : ctx.db.insert("notes", x.doc)) }),

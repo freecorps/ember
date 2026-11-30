@@ -48,7 +48,7 @@ const CRYPTO = [
 ];
 const SIGCHAIN = [
   "MAX_CHAIN_LINKS", "MAX_ID_BYTES", "MAX_ORG_ADMINS", "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "checkOrgLink", "checkResetShape", "checkUserGenesis", "checkUserLink", "extendSigchain", "extendSigchainPrefix", "sigchainCheckpoint", "collectSigchainPages", "comparePolicies", "fingerprint", "inspectOrg", "linkBody", "linkHash", "linkRef", "linkSignedBy",
-  "nextPosition", "parseSigchainLink", "pinFromJSON", "pinToJSON", "plaintextAllowed", "resetQuorum", "signLink", "signLinkBody", "signingKeyId", "verifyOrgSigchain", "verifyUserSigchain",
+  "nextPosition", "parseResetVeto", "parseSigchainLink", "pinFromJSON", "pinToJSON", "plaintextAllowed", "resetQuorum", "signLink", "signLinkBody", "signResetVeto", "signingKeyId", "verifyOrgSigchain", "verifyResetVeto", "verifyUserSigchain",
 ];
 const KEYS = [
   "E2eeKeyring", "SCOPE_SECRET_LENGTH", "clearKeysOnIdentityChange", "deriveScopeKeys", "hpkeSuiteOf", "kemForSuite", "newScopeSecret", "openKeybox",
@@ -79,7 +79,7 @@ const KT_CORE = [
 const CUSTODY = [
   "RECOVERY_KEY_LENGTH", "USER_MASTER_KEY_LENGTH", "VAULT_LIMITS", "VAULT_SLOT_KINDS", "acceptKeyboxes", "addDeviceEvent", "betterAuthPasskeyIds", "changePassphrase",
   "createRecoveryKit", "deriveMasterIdentityKey", "derivePassphraseKey", "deriveUserKey", "generateRecoveryKey", "identityFor", "indexedDbStore", "inlineScryptRunner",
-  "loadIdentity", "memberKeyEvent", "newDevice", "newSlotId", "newUserMasterKey", "openVaultSlot", "parseRecoveryKey", "parseVaultSlot", "recoveryKeyFingerprint",
+  "loadHistoricalKeyboxes", "loadIdentity", "memberKeyEvent", "newDevice", "newSlotId", "newUserMasterKey", "openVaultSlot", "parseRecoveryKey", "parseVaultSlot", "recoveryKeyFingerprint",
   "recoveryKeyFromCode", "recoveryKeyFromWords", "recoveryKeyToCode", "recoveryKeyToWords", "sealPasskeySlot", "sealPassphraseSlot", "sealRecoveryKeySlot",
   "setupEncryptedAccount", "umkMatchesChain", "unlockVault", "unlockWithPasskey", "webLocalSlot", "workerScryptRunner", "zeroizeDevice", "zeroizeIdentity", "zeroizeLocalSecrets",
 ];

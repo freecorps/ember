@@ -301,6 +301,30 @@ describe("grants", () => {
   });
 });
 
+describe("openSharedItem fails fast before comparing kc (#195)", () => {
+  it("a grant of another org, or for another key than the caller's, is refused at once and never retried into E2eeKeyMissing", async () => {
+    const { ana, bob, envelope, dek, keys, verifiedOrg } = await sharedItem();
+    const anaV = verifyUserSigchain(ana.chain, { verificationMode: "tofu-alert", userId: "ana" }).state;
+    // The envelope moved on (another kc): before the fix, each of these was retried 3 times and ended E2eeKeyMissing.
+    const next = await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: { wkm: "scope-aes-gcm", scopeKey: keys.scopeKey }, fields: { subject: "hi", body: "v2" } });
+    const toAna = await createGrant({ org: "acme", item: doc, kc: envelope.kc, dek, to: { kind: "user", userId: "ana", keyVersion: 1, userKey: { kem: ana.userKey.kem, publicKey: ana.userKey.publicKey } }, grantor: { userId: "ana", signer: signer(ana.master) }, now: 1, verifiedOrg });
+    let calls = 0;
+    const fetchOf = (grant: SignedGrant) => async () => (calls++, { doc, envelope: next, grant });
+    expect(reason(await rejects(openSharedItem({ item: doc, fetch: fetchOf(toAna.grant), grantor: anaV, key: bobOpenKey(bob), now: 2, backoffMs: () => 1, verifiedOrg })))).toBe("target");
+    expect(calls).toBe(1);
+    // bob's own grant, opened against ANOTHER org's verified chain (a cross-org answer).
+    const toBob = await createGrant({ org: "acme", item: doc, kc: envelope.kc, dek, to: bobKey(bob), grantor: { userId: "ana", signer: signer(ana.master) }, now: 1, verifiedOrg });
+    const globex = verifyOrgSigchain(makeOrg("globex", ana).chain, { orgId: "globex" });
+    calls = 0;
+    expect(reason(await rejects(openSharedItem({ item: doc, fetch: fetchOf(toBob.grant), grantor: anaV, key: bobOpenKey(bob), now: 2, backoffMs: () => 1, verifiedOrg: globex })))).toBe("item");
+    expect(calls).toBe(1);
+    // The same grant with the right org and key still takes the retry path for a mere kc divergence.
+    calls = 0;
+    expect(code(await rejects(openSharedItem({ item: doc, fetch: fetchOf(toBob.grant), grantor: anaV, key: bobOpenKey(bob), now: 2, backoffMs: () => 1, verifiedOrg })))).toBe("E2eeKeyMissing");
+    expect(calls).toBe(3);
+  });
+});
+
 /** The security review of PR 3: each case is the attack the reviewer reproduced, refused now. */
 describe("PR 3 security review: grants", () => {
   it("B2: a grant only wraps for the key the org signed for its target; non-members need the explicit inter-org opt-in", async () => {

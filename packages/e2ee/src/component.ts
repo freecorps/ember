@@ -77,7 +77,7 @@ import { parseGrant, grantTargetKey, type SignedGrant } from "./grants.ts";
 import { invalidInput, isOwnErrorCode } from "./errors.ts";
 import { idFits } from "./codec.ts";
 import { putVaultSlots, removeVaultSlots, vaultSlots, type VaultSlotInput, type VaultSlotOut } from "./vault-server.ts";
-import { checkOrgLink, checkResetShape, checkUserGenesis, checkUserLink, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type UserEvent, type UserRulesView } from "./sigchain.ts";
+import { checkOrgLink, checkResetShape, checkUserGenesis, checkUserLink, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, verifyResetVeto, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type SignedResetVeto, type UserEvent, type UserRulesView } from "./sigchain.ts";
 import { directoryLogId, ktCheckpointGrowth, orgLogId } from "./kt/core.ts";
 import { ktAssertionRefused, ktFunctions, ktOnAppend, ktTables, ktValveRefused, vKtConfig, type KtConfig } from "./kt/log.ts";
 
@@ -136,6 +136,11 @@ const schema = defineSchema({
      * (`orgResetWithoutQuorum`); at most one per org. Any signed link of the chain, or a chain admin's veto, drops it.
      */
     pending_resets: defineTable({ orgId: v.string(), hash: v.bytes(), body: v.bytes(), sigs: v.array(v.bytes()), by: v.string(), at: v.number(), notBefore: v.number() }).index("by_org", ["orgId"]),
+    /**
+     * The hashes of held resets a chain admin vetoed (`org.vetoReset`): such a reset link is refused for good
+     * (`E2eeForbidden { reason: "vetoed" }`), so its author cannot open a fresh veto window with the same link.
+     */
+    vetoed_resets: defineTable({ orgId: v.string(), hash: v.bytes(), at: v.number() }).index("by_hash", ["orgId", "hash"]),
     /** The server's (untrusted) view of each scope's epochs and public keys, per generation (zero-access sealing). */
     scopes: defineTable({ orgId: v.string(), chainGen: v.number(), scope: v.string(), epoch: v.number(), kem: v.string(), publicKey: v.bytes(), corporate: v.boolean(), seq: v.number() }).index("by_scope", ["orgId", "chainGen", "scope", "epoch"]),
     /** A scope secret wrapped for one recipient (`user:<id>`, `org:<epoch>`, `scope:<scope>:<epoch>`, `recovery`), per generation. */
@@ -268,15 +273,15 @@ const configValidator = v.optional(
      * Clients still need `acceptReset` for it (out of band in `strict`).
      *
      * `delayMs` is at least `E2EE_MIN_RESET_DELAY_MS` (1 hour): a shorter window, `0` included, makes the reset
-     * refused as if the valve were off. LIMIT: today the veto and the cancelling link go through the Better Auth role
-     * gate, which the reset's author (an owner) controls: an owner who demotes every chain admin in Better Auth first
-     * can let the window pass unvetoed. Only the client's `acceptReset` stands in the way then. Turn the valve on only
-     * where owners are trusted with that; a veto signed by a chain admin's Master Identity Key, independent of Better
-     * Auth, is tracked as a follow-up.
+     * refused as if the valve were off. The veto and the cancelling link do NOT depend on Better Auth, whose roles the
+     * reset's author (an owner) controls: the veto is a signature of the root key or a chain admin's Master Identity
+     * Key over the held reset's hash (`signResetVeto`, `E2ee.vetoOrgReset(ctx, veto)`), and a link signed by a chain
+     * admin's own key cancels the reset even after Better Auth demoted or removed that admin. A vetoed hash is kept
+     * (`vetoed_resets`): the same link is refused for good.
      */
     orgResetWithoutQuorum: v.optional(v.object({ delayMs: v.number() })),
     /** Caps (DoS, above all with `directoryMode: "replicated"`, where every link is copied to every shard). */
-    limits: v.optional(v.object({ userLinks: v.optional(v.number()), linkBody: v.optional(v.number()) })),
+    limits: v.optional(v.object({ userLinks: v.optional(v.number()), linkBody: v.optional(v.number()), orgLinks: v.optional(v.number()) })),
     /** Key Transparency (PR 9, `kt/log.ts`): absent, off (no row written). */
     kt: vKtConfig,
   }),
@@ -287,7 +292,8 @@ export type E2eeConfig =
       adminRoles?: string[];
       allowUserRecoveryReset?: boolean;
       orgResetWithoutQuorum?: { delayMs: number };
-      limits?: { userLinks?: number; linkBody?: number };
+      /** `orgLinks`: links per generation of an org chain (default `E2EE_COMPONENT_LIMITS.orgLinks`). */
+      limits?: { userLinks?: number; linkBody?: number; orgLinks?: number };
       kt?: KtConfig;
     }
   | undefined;
@@ -314,6 +320,8 @@ export const E2EE_COMPONENT_LIMITS = Object.freeze({
   userLinks: 4096,
   /** Default of `limits.linkBody`: bytes of a link's body (signatures are bounded by `MAX_SIGNERS` and their suite). */
   linkBody: 16384,
+  /** Default of `limits.orgLinks`: links of one generation of an org chain (with or without Key Transparency). */
+  orgLinks: 8192,
   /** Leaf keys of one `legacy_import` (PR 7): one migration batch. */
   legacyKeys: 4096,
   /**
@@ -382,9 +390,9 @@ type AnyCtx = { db: unknown; auth: { getUserIdentity(): { subject: string } | nu
 const dbOf = (ctx: AnyCtx): LooseDb => ctx.db as LooseDb;
 const configOf = (ctx: AnyCtx): NonNullable<E2eeConfig> => (ctx.component?.config as E2eeConfig) ?? {};
 const adminRolesOf = (ctx: AnyCtx): readonly string[] => configOf(ctx).adminRoles ?? DEFAULT_ADMIN_ROLES;
-const limitsOf = (ctx: AnyCtx): { userLinks: number; linkBody: number } => {
+const limitsOf = (ctx: AnyCtx): { userLinks: number; linkBody: number; orgLinks: number } => {
   const l = configOf(ctx).limits ?? {};
-  return { userLinks: l.userLinks ?? E2EE_COMPONENT_LIMITS.userLinks, linkBody: l.linkBody ?? E2EE_COMPONENT_LIMITS.linkBody };
+  return { userLinks: l.userLinks ?? E2EE_COMPONENT_LIMITS.userLinks, linkBody: l.linkBody ?? E2EE_COMPONENT_LIMITS.linkBody, orgLinks: l.orgLinks ?? E2EE_COMPONENT_LIMITS.orgLinks };
 };
 
 // ---------------------------------------------------------------------------------------------- actors
@@ -406,6 +414,26 @@ function requireActor(ctx: AnyCtx, actor: Actor, orgId: string, need: "member" |
   if (need === "owner" && !roles.includes("owner")) throw forbidden("role");
   if (pendingRevocation(ctx, orgId, actor.userId)) throw forbidden("revoked");
 }
+
+/**
+ * Whether the signed-in `actor` relays an ordinary link signed by their OWN Master Identity Key as an admin of the
+ * chain's current generation (`org_state`). Only consulted while a reset is held: such a link cancels it without any
+ * Better Auth role (the reset's author, an owner, controls those). The signature itself is verified by `checkOrgLink`.
+ */
+function chainAdminRelay(ctx: AnyCtx, actor: Actor, cur: OrgStateRow, p: ParsedLink): boolean {
+  const me = ctx.auth.getUserIdentity();
+  if (!me || me.subject !== actor.userId || p.signers.length !== 1) return false;
+  const mine = cur.admins.find((a) => a.userId === actor.userId);
+  if (!mine) return false;
+  const k = sigKey(mine.suite, mine.publicKey);
+  return p.signers[0]!.suite === k.suite && constantTimeEqual(p.signers[0]!.keyId, keyIdOf(k));
+}
+
+const vetoedHash = (db: LooseDb, orgId: string, hash: Uint8Array): boolean =>
+  db
+    .query("vetoed_resets")
+    .withIndex("by_hash", (q) => q.eq("orgId", orgId).eq("hash", hash))
+    .first() !== null;
 
 function pendingRevocation(ctx: AnyCtx, orgId: string, userId: string): boolean {
   const r = dbOf(ctx)
@@ -1469,6 +1497,10 @@ export const functions = {
      * comment). A `recovery_reset` needs a strict majority of the replaced generation's admins among its signers
      * (`E2eeForbidden { reason: "quorum" }`), or the install's `orgResetWithoutQuorum`: then the first append holds
      * it (`pendingUntil`, nothing stored in the chain) and the same link appended again after the window is taken.
+     * A vetoed reset (`vetoed_resets`) is `E2eeForbidden { reason: "vetoed" }` for good. While a reset is held, a
+     * chain admin of the current generation appending an ordinary link signed by their own Master Identity Key
+     * needs no Better Auth role (demoted or removed there, or pending revocation): that link cancels the reset.
+     * At most `limits.orgLinks` links per generation (`E2eeBadRequest { what: "links" }`).
      */
     append: mutation({
       args: { orgId: v.string(), link: vLink, actor: vActor },
@@ -1477,19 +1509,26 @@ export const functions = {
         const c = ctx as unknown as AnyCtx;
         const p = parseSigchainLink(a.link, "org");
         const genesis = p.seq === 1;
-        requireActor(c, a.actor, a.orgId, genesis ? "owner" : "admin");
-        if (p.entity !== a.orgId) throw badRequest("entity");
-        if (p.body.length > limitsOf(c).linkBody) throw badRequest("size");
-        const e = p.event as OrgEvent;
-        if ((e.type === "org_init" || e.type === "recovery_reset") && (e.orgId !== a.orgId || e.creatorUserId !== a.actor.userId)) throw badRequest("creator");
         const db = dbOf(c);
-        checkPosition(p, headOf(db, "org_sigchain", "orgId", a.orgId));
         const cur = orgStateOf(db, a.orgId);
-        const ref = { chainGen: p.chainGen, seq: p.seq, hash: p.hash };
         const pending = db
           .query("pending_resets")
           .withIndex("by_org", (q) => q.eq("orgId", a.orgId))
           .first();
+        // A held reset is cancelled by the chain, not by Better Auth: a chain admin relaying a link signed by their own
+        // key passes without a role (`checkOrgLink` below still verifies the signature and every rule).
+        const relay = !genesis && pending !== null && cur !== null && p.entity === a.orgId && chainAdminRelay(c, a.actor, cur, p);
+        if (!relay) requireActor(c, a.actor, a.orgId, genesis ? "owner" : "admin");
+        if (p.entity !== a.orgId) throw badRequest("entity");
+        const limits = limitsOf(c);
+        if (p.body.length > limits.linkBody) throw badRequest("size");
+        const e = p.event as OrgEvent;
+        if ((e.type === "org_init" || e.type === "recovery_reset") && (e.orgId !== a.orgId || e.creatorUserId !== a.actor.userId)) throw badRequest("creator");
+        if (e.type === "recovery_reset" && vetoedHash(db, a.orgId, p.hash)) throw forbidden("vetoed");
+        checkPosition(p, headOf(db, "org_sigchain", "orgId", a.orgId));
+        // The per-generation cap (DoS; with or without Key Transparency): a reset opens a new generation at seq 1.
+        if (!genesis && cur && cur.seq >= limits.orgLinks) throw badRequest("links");
+        const ref = { chainGen: p.chainGen, seq: p.seq, hash: p.hash };
         let next: Omit<OrgStateRow, "_id">;
         if (e.type === "org_init") {
           if (!linkSignedBy(p, [e.orgRootKey, e.creatorMasterKey])) throw badRequest("signature");
@@ -1536,23 +1575,47 @@ export const functions = {
       },
     }),
     /**
-     * Vetoes the org's pending reset (`orgResetWithoutQuorum`): an admin in Better Auth who is also an admin of the
-     * chain's current generation. Returns whether there was one.
+     * Vetoes the org's pending reset (`orgResetWithoutQuorum`). With `veto` (`signResetVeto`): a signature of the root
+     * key or of an admin's Master Identity Key of the chain's current generation over the held reset's hash, checked
+     * against `org_state` (`verifyResetVeto`); no Better Auth role, no `actor` needed (the reset's author controls
+     * those). Without it (`actor`): an admin in Better Auth who is also an admin of the chain. Either way the vetoed
+     * hash is kept (`vetoed_resets`) and that reset link is refused for good. Returns whether there was one.
+     * A veto that names another org, generation or reset, or that the chain does not authorize, is refused
+     * (`E2eeBadRequest { what: <reason> }`).
      */
     vetoReset: mutation({
-      args: { orgId: v.string(), actor: vActor },
+      args: { orgId: v.string(), actor: v.optional(vActor), veto: v.optional(v.object({ body: v.bytes(), sig: v.bytes() })) },
       returns: v.boolean(),
       handler: (ctx, a) => {
         const c = ctx as unknown as AnyCtx;
-        requireActor(c, a.actor, a.orgId, "admin");
         const db = dbOf(c);
+        if (a.veto) {
+          if (a.veto.body.length > limitsOf(c).linkBody) throw badRequest("size");
+        } else {
+          if (!a.actor) throw forbidden("identity");
+          requireActor(c, a.actor, a.orgId, "admin");
+        }
         const st = orgStateOf(db, a.orgId);
-        if (!st || !st.admins.some((x) => x.userId === a.actor.userId)) throw forbidden("chain-admin");
+        if (!a.veto && (!st || !st.admins.some((x) => x.userId === a.actor!.userId))) throw forbidden("chain-admin");
         const pending = db
           .query("pending_resets")
           .withIndex("by_org", (q) => q.eq("orgId", a.orgId))
           .first();
         if (!pending) return false;
+        if (a.veto) {
+          if (!st) throw badRequest("signature");
+          const root = sigKey(st.rootSuite, st.rootKey);
+          try {
+            verifyResetVeto({ rootKey: root, rootKeyId: keyIdOf(root), admins: adminsOf(st), suite: st.policy.suite as SignatureSuite }, a.veto, { orgId: a.orgId, chainGen: st.chainGen, resetHash: pending.hash as Bytes });
+          } catch (x) {
+            // `E2eeBadRequest { what: <reason> }`: `entity` (another org), `linkage` (another generation or reset),
+            // `signature` (a key the chain does not authorize, or a bad signature), `suite`, `format`.
+            if (!isOwnErrorCode(x, "E2eeSigchainInvalid")) throw x;
+            const reason = (x as { data?: { reason?: string } }).data?.reason ?? "format";
+            throw badRequest(reason === "unauthorized" ? "signature" : reason);
+          }
+        }
+        if (!vetoedHash(db, a.orgId, pending.hash as Bytes)) db.insert("vetoed_resets", { orgId: a.orgId, hash: new Uint8Array(pending.hash as Bytes), at: c.now });
         db.delete(pending._id);
         return true;
       },
@@ -2217,14 +2280,44 @@ export class E2ee {
    * quorum held for the install's veto window (`orgResetWithoutQuorum`); append the same link again after it.
    */
   appendOrgLink(ctx: HelperWriteCtx, link: SignedLink): E2eeHead & { pendingUntil?: number } {
-    const { orgId, actor } = this.actor(ctx);
+    // A caller Better Auth no longer lists still reaches the component: while a reset is held, a chain admin's own
+    // signed link cancels it without any role (the component decides; every other case still needs the role).
+    const { orgId, actor } = this.signedInActor(ctx);
     return ctx.runMutation(this.component.org.append, { orgId, link, actor }) as E2eeHead & { pendingUntil?: number };
   }
 
-  /** Vetoes this org's pending reset (an admin of Better Auth and of the chain). Returns whether there was one. */
-  vetoOrgReset(ctx: HelperWriteCtx): boolean {
+  /**
+   * Vetoes this org's pending reset. With `veto` (`signResetVeto` over `orgPendingReset(ctx).hash`, signed by the root
+   * key or a chain admin's Master Identity Key): no Better Auth role involved, so an admin the reset's author demoted
+   * or removed there still vetoes. Without it: an admin of Better Auth and of the chain. The vetoed reset is refused
+   * for good. Returns whether there was one.
+   */
+  vetoOrgReset(ctx: HelperWriteCtx, veto?: SignedResetVeto): boolean {
+    if (veto !== undefined) return ctx.runMutation(this.component.org.vetoReset, { orgId: this.orgId(ctx), veto: { body: veto.body, sig: veto.sig } }) as boolean;
     const { orgId, actor } = this.actor(ctx);
     return ctx.runMutation(this.component.org.vetoReset, { orgId, actor }) as boolean;
+  }
+
+  /**
+   * The reset held for this org's veto window, or null, with the generation it would replace: what a chain admin
+   * signs a veto over (`signResetVeto({ orgId, chainGen, resetHash: hash, ... })`). Signed-in callers only, no Better
+   * Auth role (a demoted chain admin must be able to read it); the hash is no secret.
+   */
+  orgPendingReset(ctx: HelperCtx): { orgId: string; chainGen: number; hash: Bytes; by: string; at: number; notBefore: number } | null {
+    if (!ctx.auth.getUserIdentity()) throw forbidden("identity");
+    const orgId = this.orgId(ctx);
+    const st = ctx.runQuery(this.component.org.state, { orgId }) as { head: E2eeHead | null; pendingReset: { hash: Bytes; by: string; at: number; notBefore: number } | null };
+    if (!st.head || !st.pendingReset) return null;
+    return { orgId, chainGen: st.head.chainGen, ...st.pendingReset };
+  }
+
+  /** The signed-in caller with their Better Auth role in this org, `""` when they have none (the component decides). */
+  private signedInActor(ctx: HelperCtx): { orgId: string; actor: Actor } {
+    const me = ctx.auth.getUserIdentity();
+    if (!me) throw forbidden("identity");
+    const orgId = this.orgId(ctx);
+    if (!idFits(me.subject) || !idFits(orgId)) throw badRequest("id");
+    return { orgId, actor: { userId: me.subject, role: (this.options.role ?? betterAuthRole)(ctx, me.subject) ?? "" } };
   }
 
   /** One page of the org chain (members only): the latest (or given) generation, from `fromSeq` (default 1). */
@@ -2234,8 +2327,8 @@ export class E2ee {
   }
 
   /** One page of another org's chain (inter-org grants need its keys; verified by the client like any chain). */
-  orgLinksOf(ctx: HelperCtx, orgId: string, o: { fromSeq?: number } = {}): E2eeLinksPage | null {
-    return ctx.runQuery(this.component.org.links, { orgId, ...(o.fromSeq !== undefined ? { fromSeq: o.fromSeq } : {}) }) as E2eeLinksPage | null;
+  orgLinksOf(ctx: HelperCtx, orgId: string, o: { chainGen?: number; fromSeq?: number } = {}): E2eeLinksPage | null {
+    return ctx.runQuery(this.component.org.links, { orgId, ...(o.chainGen !== undefined ? { chainGen: o.chainGen } : {}), ...(o.fromSeq !== undefined ? { fromSeq: o.fromSeq } : {}) }) as E2eeLinksPage | null;
   }
 
   /** Revocations admins still have to sign (admins only). */

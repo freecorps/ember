@@ -150,6 +150,14 @@ export type E2eeClientOptions = {
    * (`DEFAULT_MAX_KT_AGE_MS`); `Infinity` turns the bound off (a head verified once then counts forever: not advised).
    */
   maxKtAgeMs?: number;
+  /**
+   * Opt-in: read history after an org reset. A document the verified generation's keys do not open (no key, or a
+   * failed authentication: epochs restart at 1 in each generation) is tried with each OLDER generation's secrets the
+   * keyring holds (`loadHistoricalKeyboxes`), newest first; what opens that way is marked `provenance: "legacy-import"`
+   * (never `"member"`: an older generation's keys may be exactly what the reset meant to retire) until it is migrated
+   * (`ember e2ee migrate rekey`). Sealing never uses an older generation. Default false.
+   */
+  historicalGenerations?: boolean;
   /** The server's non-inclusion proofs for a document (§3.2): one per import, in order; null when unavailable. */
   legacyProofs?: (q: E2eeLegacyProofsRequest) => Promise<readonly unknown[] | null>;
   /**
@@ -230,6 +238,8 @@ type Entry = {
   legacy?: { ktSeq: number; value: "member" | "legacy-import" | "pending" };
   /** `onKeyMissing: "omit"`: no key for this envelope (never cached). */
   missing?: true;
+  /** Opened with an OLDER generation's secrets (`historicalGenerations`): never `"member"`. */
+  historical?: number;
 };
 
 /** Internal per-output record (`share` needs the envelope; `e2eeMeta` the badge). */
@@ -865,8 +875,8 @@ export class E2eeClient {
     const running = this.inflight.get(key);
     if (running) return running;
     const seen = ++this.seq;
-    const p = openEnvelope({ doc: ctx, envelope: env, key: this.keyring.resolver({ orgId: s.orgId, chainGen: s.chainGen }), expect: { scope, wkm: wkms }, ...(this.o.provider ? { provider: this.o.provider } : {}) }).then(
-      (opened) => {
+    const p = this.openAnyGeneration(ctx, env, scope, wkms, s).then(
+      ({ opened, historical }) => {
         if (this.inflight.get(key) === p) this.inflight.delete(key);
         // ---- synchronous section: no await from the check to the write.
         if (gen !== this.gen || this.session !== s) {
@@ -874,7 +884,7 @@ export class E2eeClient {
           throw locked("cancelled");
         }
         const fields = freeze(opened.fields);
-        const e: Entry = { fields, wkm: opened.wkm, scope: opened.scope, epoch: opened.epoch, table: ctx.table, docId: ctx.docId, digest: legacyImportDigest(env), seen, gen };
+        const e: Entry = { fields, wkm: opened.wkm, scope: opened.scope, epoch: opened.epoch, table: ctx.table, docId: ctx.docId, digest: legacyImportDigest(env), seen, gen, ...(historical !== undefined ? { historical } : {}) };
         this.put(key, e);
         return e;
       },
@@ -886,6 +896,28 @@ export class E2eeClient {
     );
     this.inflight.set(key, p);
     return p;
+  }
+
+  /**
+   * Opens with the verified generation's keys; with `historicalGenerations`, a missing key or a failed authentication
+   * is tried again with each older generation held (newest first). The first error is the one thrown when none opens.
+   */
+  private async openAnyGeneration(ctx: E2eeDocContext, env: E2eeEnvelope, scope: string, wkms: readonly E2eeWkm[], s: Session): Promise<{ opened: Awaited<ReturnType<typeof openEnvelope>>; historical?: number }> {
+    const at = (chainGen: number) => openEnvelope({ doc: ctx, envelope: env, key: this.keyring.resolver({ orgId: s.orgId, chainGen }), expect: { scope, wkm: wkms }, ...(this.o.provider ? { provider: this.o.provider } : {}) });
+    try {
+      return { opened: await at(s.chainGen) };
+    } catch (first) {
+      if (this.o.historicalGenerations !== true || !(isOwnErrorCode(first, "E2eeKeyMissing") || isOwnErrorCode(first, "E2eeDecryptFailed"))) throw first;
+      for (const g of this.keyring.generations(s.orgId)) {
+        if (g >= s.chainGen) continue;
+        try {
+          return { opened: await at(g), historical: g };
+        } catch (x) {
+          if (!isOwnErrorCode(x, "E2eeKeyMissing") && !isOwnErrorCode(x, "E2eeDecryptFailed")) throw x;
+        }
+      }
+      throw first;
+    }
   }
 
   private put(key: string, e: Entry): void {
@@ -955,6 +987,8 @@ export class E2eeClient {
   /** §3.2: `"member"` only with every proof (see the module comment); fail-closed otherwise. */
   private provenance(e: Entry): E2eeProvenance {
     if (e.wkm !== "scope-aes-gcm") return "zero-access";
+    // An older generation's key (read history after a reset): never "member".
+    if (e.historical !== undefined) return "legacy-import";
     const kt = this.kt;
     const s = this.session;
     if (!kt || !s || kt.seq <= e.seen || kt.org.ktStatus !== "verified" || !kt.org.entry) return "legacy-import";
