@@ -1,0 +1,214 @@
+// A plugin's `retry` (plugins.ts) and a plugin mutation's place in the order, as the second security re-check of PR 10
+// probed them (P1–P3) and CodeRabbit asked: `retry` hears only the server's refusal of a call's only send, never a
+// client-side drop; a retry re-queues only as the identity the call was made as, and `discardPending` cancels one in
+// flight; a call that fails after its turn (the encoder refuses its args) still releases the order.
+import { describe, expect, it } from "vitest";
+import { anyApi, type ClientPlugin, type FunctionReference } from "../src/index.ts";
+import { FakeFunctionError } from "../src/testing.ts";
+import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
+
+const api = anyApi as unknown as {
+  messages: {
+    list: FunctionReference<"query", "public", { channel: string }, string[]>;
+    post: FunctionReference<"mutation", "public", { channel: string; body: string }, string>;
+  };
+};
+
+/** `messages:post` refuses the body "taken" (and any body already stored) with `DocumentExists`. */
+function srv() {
+  const ran: Array<{ body: unknown; who: unknown }> = [];
+  const s = messagesServer({
+    mutations: {
+      "messages:post": (db, { channel, body }, ctx) => {
+        ran.push({ body, who: ctx.identity?.subject ?? null });
+        if (body === "taken" || db.where("messages", "body", body).length) throw new FakeFunctionError("DocumentExists", "insert(): taken");
+        return db.insert("messages", { channel, body });
+      },
+    },
+  });
+  return { s, ran };
+}
+
+const settle = (p: Promise<unknown>) => p.then((v) => ({ ok: v }), (e: { code?: string; message?: string }) => ({ err: e.code ?? e.message }));
+const code = (e: unknown) => (e as { code?: unknown }).code;
+
+describe("plugins: retry", () => {
+  it("a refusal retried after setAuth(bob) is not queued again as bob: the call rejects with the server's error (P1)", async () => {
+    const { s, ran } = srv();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let asked = 0;
+    const plugin: ClientPlugin = {
+      name: "p",
+      mutationArgs: (a) => ({ wireArgs: { ...a } }),
+      retry: (m) => (asked++, gate.then(() => ({ channel: m.args.channel as string, body: "fresh" }))),
+    };
+    // Opaque tokens: the client cannot tell alice's identity from bob's, only that it changed.
+    const client = makeClient(s, { plugins: [plugin], auth: () => "user:alice" });
+    const out = settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }));
+    await until(() => asked === 1);
+    client.setAuth(() => "user:bob");
+    await tick(20);
+    release();
+    expect(await out).toEqual({ err: "DocumentExists" });
+    await tick(20);
+    expect(ran).toEqual([{ body: "taken", who: "alice" }]);
+    client.close();
+  });
+
+  it("the same identity all along: the retried call runs (a token refresh is not a switch)", async () => {
+    const { s, ran } = srv();
+    const plugin: ClientPlugin = { name: "p", mutationArgs: (a) => ({ wireArgs: { ...a } }), retry: (m) => Promise.resolve({ channel: m.args.channel, body: "fresh" }) };
+    const client = makeClient(s, { plugins: [plugin], auth: () => "user:alice" });
+    expect(await settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }))).toMatchObject({ ok: expect.any(String) });
+    expect(ran.map((r) => [r.body, r.who])).toEqual([
+      ["taken", "alice"],
+      ["fresh", "alice"],
+    ]);
+    client.close();
+  });
+
+  it("discardPending: a queued call's `discarded` never reaches retry and nothing is sent (P2)", async () => {
+    const { s, ran } = srv();
+    s.refuseConnections = 1_000_000;
+    const asked: unknown[] = [];
+    const plugin: ClientPlugin = {
+      name: "p",
+      mutationArgs: (a) => ({ wireArgs: { ...a } }),
+      retry: (m, e) => (asked.push(code(e)), Promise.resolve({ ...m.args, body: "again" })),
+    };
+    const client = makeClient(s, { plugins: [plugin], backoff: { initialMs: 5, maxMs: 5 } });
+    const out = settle(client.mutation(api.messages.post, { channel: "c", body: "x" }));
+    await tick(20);
+    expect(await client.discardPending()).toBe(1);
+    expect(await out).toEqual({ err: "discarded" });
+    s.refuseConnections = 0;
+    await tick(100);
+    expect(asked).toEqual([]);
+    expect(ran).toEqual([]);
+    client.close();
+  });
+
+  it("discardPending while a retry is in flight: counted, the caller rejects with `discarded`, the retried call never runs", async () => {
+    const { s, ran } = srv();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let asked = 0;
+    const plugin: ClientPlugin = {
+      name: "p",
+      mutationArgs: (a) => ({ wireArgs: { ...a } }),
+      retry: (m) => (asked++, gate.then(() => ({ channel: m.args.channel as string, body: "fresh" }))),
+    };
+    const client = makeClient(s, { plugins: [plugin] });
+    const out = settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }));
+    await until(() => asked === 1);
+    expect(await client.discardPending()).toBe(1);
+    expect(await out).toEqual({ err: "discarded" });
+    release();
+    await tick(30);
+    expect(ran.map((r) => r.body)).toEqual(["taken"]);
+    expect(client.connectionState().pendingMutations).toBe(0);
+    // A later call goes through (nothing holds the order).
+    expect(await settle(client.mutation(api.messages.post, { channel: "c", body: "next" }))).toMatchObject({ ok: expect.any(String) });
+    client.close();
+  });
+
+  it("a retry that throws (or answers undefined, or rejects): the caller gets the server's error, or the retry's (CodeRabbit)", async () => {
+    const { s } = srv();
+    let mode: "throw" | "none" | "reject" = "throw";
+    const plugin: ClientPlugin = {
+      name: "p",
+      mutationArgs: (a) => ({ wireArgs: { ...a } }),
+      retry: () => {
+        if (mode === "throw") throw new Error("retry exploded");
+        return mode === "reject" ? Promise.reject(Object.assign(new Error("locked"), { code: "E2eeLocked" })) : undefined;
+      },
+    };
+    const client = makeClient(s, { plugins: [plugin] });
+    expect(await settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }))).toEqual({ err: "DocumentExists" });
+    mode = "none";
+    expect(await settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }))).toEqual({ err: "DocumentExists" });
+    mode = "reject";
+    expect(await settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }))).toEqual({ err: "E2eeLocked" });
+    client.close();
+  });
+
+  it("only a server's refusal reaches retry: not close(), nor a failure of the plugin's own `result`", async () => {
+    const { s } = srv();
+    const asked: unknown[] = [];
+    let failResult = false;
+    const plugin: ClientPlugin = {
+      name: "p",
+      mutationArgs: (a) => ({ wireArgs: { ...a } }),
+      retry: (_m, e) => (asked.push(code(e) ?? (e as Error).message), undefined),
+      result: (v) => {
+        if (failResult) throw new Error("cannot decode");
+        return v;
+      },
+    };
+    const client = makeClient(s, { plugins: [plugin] });
+    failResult = true;
+    expect(await settle(client.mutation(api.messages.post, { channel: "c", body: "ok" }))).toEqual({ err: "cannot decode" });
+    failResult = false;
+    // The server never sees it (held): close() rejects it.
+    s.open(SHARD)[0]!.holdIncoming();
+    const queued = settle(client.mutation(api.messages.post, { channel: "c", body: "later" }));
+    await tick(10);
+    client.close();
+    expect(await queued).toEqual({ err: "closed" });
+    expect(asked).toEqual([]);
+  });
+
+  it("a call resent after a possible commit is not retried: its own committed attempt may be what the server refuses (N1)", async () => {
+    const { s, ran } = srv();
+    const asked: unknown[] = [];
+    const plugin: ClientPlugin = {
+      name: "p",
+      mutationArgs: (a) => ({ wireArgs: { ...a } }),
+      retry: (m, e) => (asked.push(code(e)), Promise.resolve({ ...m.args, body: "copy" })),
+    };
+    const client = makeClient(s, { plugins: [plugin] });
+    client.subscribe(api.messages.list, { channel: "c" }, {}, () => {});
+    await until(() => s.open(SHARD).length === 1);
+    const ws = s.open(SHARD)[0]!;
+    // The first attempt commits, its answer is lost; the server's dedup row expired before the resend.
+    ws.hold();
+    const out = settle(client.mutation(api.messages.post, { channel: "c", body: "once" }));
+    await until(() => ran.length === 1);
+    s.shard(SHARD).dedup.clear();
+    ws.drop();
+    expect(await out).toEqual({ err: "DocumentExists" });
+    expect(asked).toEqual([]);
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["once"]);
+    client.close();
+  });
+});
+
+describe("plugins: the order of plugin mutations", () => {
+  it("a call whose wire args the encoder refuses (after its turn) still releases the order: the next one is sent (P3)", async () => {
+    const ran: unknown[] = [];
+    const s = messagesServer({ mutations: { "messages:post": (db, a) => (ran.push(a.body), db.insert("messages", a)) } });
+    const plugin: ClientPlugin = {
+      name: "p",
+      mutationArgs: (a) => {
+        const w: Record<string, unknown> = { ...a };
+        if (a.body === "bad") {
+          const cyc: Record<string, unknown> = {};
+          cyc.self = cyc;
+          w.cyc = cyc;
+        }
+        return { wireArgs: Promise.resolve(w) };
+      },
+    };
+    const client = makeClient(s, { plugins: [plugin] });
+    client.subscribe(api.messages.list, { channel: "c" }, {}, () => {});
+    await until(() => s.open(SHARD).length === 1);
+    const a = settle(client.mutation(api.messages.post, { channel: "c", body: "bad" }));
+    expect(await a).toMatchObject({ err: expect.any(String) });
+    const b = settle(client.mutation(api.messages.post, { channel: "c", body: "good" }));
+    expect(await Promise.race([b, tick(1000).then(() => "stuck")])).toMatchObject({ ok: expect.any(String) });
+    expect(ran).toEqual(["good"]);
+    expect(client.connectionState().pendingMutations).toBe(0);
+    client.close();
+  });
+});

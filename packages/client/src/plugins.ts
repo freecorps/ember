@@ -17,8 +17,10 @@
 //   or throws (the call rejects, nothing stored nor sent). The E2EE plugin re-seals there when a scope rotated.
 // - `restoredArgs` (sync): a mutation restored from storage after a restart has only its wire args; this returns the
 //   args its optimistic update runs with, or `undefined` to run none.
-// - `retry`: a call of this session that failed (refused by the server, or dropped): new app args queue it again
-//   (the E2EE plugin answers a `DocumentExists` on an id it generated with the same fields under a fresh id).
+// - `retry`: a call of this session the server refused on its only send (never a client-side drop: `discarded`,
+//   `identity_changed`, `closed`, a plugin's own failure): new app args queue it again, as a new mutation after those
+//   queued meanwhile (the E2EE plugin answers a `DocumentExists` on an id it generated with the same fields under a
+//   fresh id).
 // - `result`: every value the server hands over: a subscription's snapshot after each `snap`, `patch`, `rowdiff`,
 //   `vdiff` (applied to the wire value first, then given here whole), a local/cached value, `query()`, a mutation's
 //   and an action's result. May be async: until it resolves the subscription keeps showing what it showed (or
@@ -69,11 +71,18 @@ export interface ClientPlugin {
   mutationArgs?(args: Record<string, unknown>, call: ClientPluginCall): ClientPluginMutation | Promise<ClientPluginMutation>;
   restoredArgs?(wireArgs: Record<string, unknown>, call: ClientPluginCall): Record<string, unknown> | undefined;
   /**
-   * A call of this session's `mutation()` that failed (`error`: refused by the server, or dropped by the client;
-   * `mutation.args`: its wire args once they were ready, the app's before): undefined (the call rejects with `error`)
-   * or a promise of new app args, with which the same call is queued again (through `mutationArgs`, under a new mid,
-   * after the mutations queued meanwhile; the caller's promise settles with that one's outcome). Never asked about a
-   * mutation restored from storage (no caller waits for it: `onRestoredMutationResult` sees those).
+   * A call of this session's `mutation()` the server refused (`error`, its answer; `mutation.args`: the wire args it
+   * was sent with): undefined or a throw (the call rejects with `error`), or a promise of new app args, with which the
+   * same call is queued again (through `mutationArgs`, under a new mid, after the mutations queued meanwhile; the
+   * caller's promise settles with that one's outcome, or with the promise's rejection). Asked only about a refusal of
+   * the call's only send: a call sent again (a reconnect) may be refused because its own earlier attempt committed (a
+   * dedup row expired). Never asked about a client-side failure (`discarded`, `identity_changed`, `closed`, a plugin's
+   * own error) nor about a mutation restored from storage (no caller waits for it: `onRestoredMutationResult` sees
+   * those). The new call is queued only while the client's identity is the one the call was made as (no `setAuth`, no
+   * switch of who the token is, meanwhile; else the call rejects with `error`), and not once `discardPending` ran
+   * meanwhile (it counts the call and rejects it with `discarded`). What the app sees changes: the optimistic update
+   * runs again with the new args (an id the plugin generated is a new one), and the call lands after the mutations
+   * queued while it was refused.
    */
   retry?(mutation: { readonly fn: string; readonly shard: string; readonly args: Record<string, unknown> }, error: Error): Promise<Record<string, unknown>> | undefined;
   /** The value the app sees for `value` (or a promise of it). */
