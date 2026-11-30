@@ -190,6 +190,11 @@ export type E2eeDecodedDoc = {
   /** Its envelope's scope and epoch (encrypted); a document in clear: the scope it would be sealed under, if known. */
   readonly scope?: string;
   readonly epoch?: number;
+  /**
+   * Encrypted: the generation whose keys opened it (the session's, or an older one with `historicalGenerations`).
+   * `scopeKey` answers under that generation.
+   */
+  readonly chainGen?: number;
   /** The scope's current epoch in the verified org. */
   readonly currentEpoch: (scope: string) => number | undefined;
   readonly scopeKey: E2eeScopeKeyOf;
@@ -947,7 +952,9 @@ export class E2eeClient {
       INTERNAL.set(rest, { meta: Object.freeze({ encrypted: true, mode: env.wkm === "scope-aes-gcm" ? "e2ee" : "zero-access", table: e.table, scope: env.scope, epoch: env.epoch, wkm: env.wkm, verified: false }) });
       return rest;
     }
-    if (this.verify && this.verify({ table: e.table, doc: rest, fields: e.fields, encrypted: true, scope: e.scope, epoch: e.epoch, currentEpoch: (sc) => this.scopeEpoch(sc), scopeKey: this.scopeKeyOf() }) === false) return OMIT;
+    // Checked under the generation that opened it: a historical document's `_bi_*` were derived from that generation's keys.
+    const chainGen = e.historical ?? this.session?.chainGen;
+    if (this.verify && this.verify({ table: e.table, doc: rest, fields: e.fields, encrypted: true, scope: e.scope, epoch: e.epoch, ...(chainGen !== undefined ? { chainGen } : {}), currentEpoch: (sc) => this.scopeEpoch(sc), scopeKey: this.scopeKeyOf(chainGen) }) === false) return OMIT;
     const out = { ...rest, ...e.fields };
     const provenance = this.provenance(e);
     INTERNAL.set(out, {
@@ -981,10 +988,10 @@ export class E2eeClient {
     return this.session?.org.state.scopes.get(scope)?.epoch;
   }
 
-  /** Copies of the unlocked session's Scope Keys (none while locked). */
-  private scopeKeyOf(): E2eeScopeKeyOf {
+  /** Copies of the unlocked session's Scope Keys (none while locked), of generation `chainGen` (default: the session's). */
+  private scopeKeyOf(chainGen?: number): E2eeScopeKeyOf {
     const s = this.session;
-    return (scope, epoch) => (s && s === this.session ? this.keyring.scopeKey({ orgId: s.orgId, chainGen: s.chainGen, scope, epoch }) : undefined);
+    return (scope, epoch) => (s && s === this.session ? this.keyring.scopeKey({ orgId: s.orgId, chainGen: chainGen ?? s.chainGen, scope, epoch }) : undefined);
   }
 
   /** §3.2: `"member"` only with every proof (see the module comment); fail-closed otherwise. */

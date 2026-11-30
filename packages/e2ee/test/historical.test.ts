@@ -5,6 +5,8 @@
  */
 import { describe, expect, it } from "vitest";
 import type { QuerySnapshot } from "@freecorps/ember-client";
+import type { E2eeClientManifest } from "@freecorps/ember-server";
+import { blindIndexValues } from "../src/blind-index.ts";
 import { e2eeClient, e2eeMeta } from "../src/client-plugin.ts";
 import { generateSigningKeyPair } from "../src/crypto/index.ts";
 import { openEnvelope } from "../src/envelope-crypto.ts";
@@ -12,7 +14,11 @@ import type { E2eeEnvelope } from "../src/envelope.ts";
 import { E2eeKeyring, newScopeSecret, scopePublicKey } from "../src/keys.ts";
 import { linkRef, signingKeyId, signLink, verifyOrgSigchain, type SignedLink } from "../src/sigchain.ts";
 import { append, memberKey, pub, signer } from "./chains.ts";
-import { api, client, manifest, server, SHARD, until, world, type Msg } from "./client-world.ts";
+import { api, client, manifest as base, server, SHARD, until, world, type Msg } from "./client-world.ts";
+
+const manifest = base;
+/** The same tables with a blind index on `messages.subject` (computed on seal, checked on decode). */
+const indexed: E2eeClientManifest = { ...base, tables: { ...base.tables, messages: { ...base.tables.messages!, blindIndexes: { subject: { field: "subject", normalize: "lowercase" } } } } };
 
 function collect<T>() {
   const seen: QuerySnapshot<T>[] = [];
@@ -20,12 +26,12 @@ function collect<T>() {
 }
 
 /** Generation 1 (client-world's org), a message sealed in it, then a reset to generation 2 with fresh scope secrets. */
-async function resetWorld() {
+async function resetWorld(m: E2eeClientManifest = manifest) {
   const w = world();
   const s = server();
   const v1 = w.verify();
   {
-    const old = e2eeClient({ manifest });
+    const old = e2eeClient({ manifest: m });
     w.fill(old.keyring);
     old.unlock({ userId: "ana", org: v1 });
     const c = client(s, [old.plugin]);
@@ -100,6 +106,28 @@ describe("historicalGenerations: read history after an org reset", () => {
     await expect(openEnvelope({ doc, envelope: stored._e2ee, key: k.resolver({ orgId: "acme", chainGen: 1 }) })).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
     expect(k.sealKey(v2, "mailbox:mbx_1")).toBeDefined();
     expect(ref2("mailbox:mbx_1").chainGen).toBe(2);
+    c.close();
+  });
+
+  it("on, with a blind index: the historical document's `_bi_*` (generation 1's key) is checked under generation 1, not dropped", async () => {
+    const { s, v2, keyring } = await resetWorld(indexed);
+    const stored = s.rows(SHARD, "messages").find((r) => r._id === "msg_OLD") as { _bi_subject?: unknown };
+    expect(typeof stored._bi_subject).toBe("string");
+    const e2ee = e2eeClient({ manifest: indexed, keyring: keyring(true), historicalGenerations: true });
+    e2ee.unlock({ userId: "ana", org: v2 });
+    // Generation 2's index of the same value differs: checking under the session's generation would drop it.
+    expect(blindIndexValues(e2ee, { table: "messages", name: "subject", value: "before the reset", scope: "mailbox:mbx_1" })).not.toContain(stored._bi_subject);
+    const c = client(s, [e2ee.plugin]);
+    const a = collect<Msg[]>();
+    c.subscribe(api.messages.list, { mailboxId: "mbx_1" }, {}, a.cb);
+    await until(() => a.last()?.value?.length === 1 || a.last()?.error);
+    expect(a.last()!.error).toBeUndefined();
+    const old = a.last()!.value![0]!;
+    expect(old.subject).toBe("before the reset");
+    expect(e2eeMeta(old)).toMatchObject({ provenance: "legacy-import", verified: false });
+    // A forged index on the historical document is still dropped (checked, not skipped).
+    s.mutateDirect(SHARD, "evil:set", { table: "messages", id: "msg_OLD", fields: { _bi_subject: blindIndexValues(e2ee, { table: "messages", name: "subject", value: "other", scope: "mailbox:mbx_1" })[0]! } });
+    await until(() => a.last()?.value?.length === 0);
     c.close();
   });
 
