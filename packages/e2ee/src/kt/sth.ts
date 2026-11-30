@@ -275,6 +275,8 @@ export const decodeSthBody = (b: Uint8Array): unknown => decodeLabeled(STH_LABEL
 
 /** How old a witness's cosignature a client takes by default (`httpWitness({ maxCosigAgeMs })`, `cosigMaxAgeMs`): 10 minutes. */
 export const KT_COSIG_MAX_AGE_MS = 10 * 60_000;
+/** How far ahead of the verifier's clock a cosignature's `timestamp` may be (`verifyWitnessCosig`'s default `maxSkewMs`). */
+export const KT_COSIG_MAX_SKEW_MS = 5 * 60_000;
 
 /** The longest witness id, in UTF-8 bytes (an id is a label the install and its clients agree on, like `"w1"`). */
 export const MAX_WITNESS_ID_BYTES = 64;
@@ -332,7 +334,7 @@ export function verifyWitnessCosig(sth: SignedSth, cosig: unknown, pinned: Signa
   if (!isWitnessCosig(cosig) || !isSignedSth(sth) || !isKeyShape(pinned) || !sameKey(cosig.key, pinned)) return false;
   if (o.witnessId !== undefined && cosig.witnessId !== o.witnessId) return false;
   if (o.now !== undefined) {
-    if (cosig.timestamp > o.now + (o.maxSkewMs ?? 5 * 60_000)) return false;
+    if (cosig.timestamp > o.now + (o.maxSkewMs ?? KT_COSIG_MAX_SKEW_MS)) return false;
     if (o.maxAgeMs !== undefined && o.now - cosig.timestamp > o.maxAgeMs) return false;
   }
   try {

@@ -380,7 +380,7 @@ describe("the review of PR #208: witnesses told apart by id AND url, cosignature
     const w = await world({ ktExtra: { witnesses }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
     // The witness is unreachable: its outcomes are reported by hand.
     vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
-    const report = (url: string, outcome: Record<string, unknown>) => w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", witnessUrl: url, outcome }, GLOBAL);
+    const report = (url: string, outcome: Record<string, unknown>) => w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", policyKeyId: pinOf(k1), witnessUrl: url, outcome }, GLOBAL);
     await report(A, { status: "ok", witnessSize: 0, policyReadAt: 1, policy: ktWitnessPolicy({ idpKeys, revision: 1 }) });
     await users(w, ["ana"]);
     await w.t.advance(5000);
@@ -472,7 +472,7 @@ describe("the review of PR #208, second round (the component)", () => {
     const A = "https://a.test/v1";
     const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: A, key: pub(k1) }], cosigRefreshMs: 0 }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
     vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
-    const report = (outcome: Record<string, unknown>) => w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", witnessUrl: A, outcome }, GLOBAL);
+    const report = (outcome: Record<string, unknown>) => w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", policyKeyId: pinOf(k1), witnessUrl: A, outcome }, GLOBAL);
     await report({ status: "ok", witnessSize: 0, policyReadAt: 1, policy: ktWitnessPolicy({ idpKeys, revision: 1 }) });
     await users(w, ["ana"]);
     await w.t.advance(5000);
@@ -573,7 +573,7 @@ describe("the review of PR #208, second round (the component)", () => {
     const A = "https://w1.test/v1";
     const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: A, key: pub(k1) }] }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
     vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
-    const report = (outcome: Record<string, unknown>) => w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", witnessUrl: A, outcome }, GLOBAL);
+    const report = (outcome: Record<string, unknown>) => w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", policyKeyId: pinOf(k1), witnessUrl: A, outcome }, GLOBAL);
     await report({ status: "ok", witnessSize: 0, policyReadAt: 1, policy: ktWitnessPolicy({ idpKeys, revision: 1 }) });
     await users(w, ["ana"]);
     await w.t.advance(5000);
@@ -853,12 +853,14 @@ describe("the review of PR #208, third round (the component)", () => {
     // Diverged head: never refreshes cosignatures.
     const sth = (await proofOf(w, "ana")).sth;
     const c = signWitnessCosig(sth, { witnessId: "w1", key: signer(k1), timestamp: w.t.now() });
-    const divW = await world({ ktExtra: { witnesses: [{ id: "w1", url: "https://w1.test/v1", key: pub(k1) }] }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    // A refresh every minute, a backoff at attempt 10 of 1,024 s: a refresh would bring the retry forward.
+    const divW = await world({ ktExtra: { witnesses: [{ id: "w1", url: "https://w1.test/v1", key: pub(k1) }], cosigRefreshMs: 60_000 }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
     vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
-    await divW.t.mutation(divW.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", witnessUrl: "https://w1.test/v1", policyKeyId: pinOf(k1), outcome: { status: "diverged", reason: "ahead", witnessSize: 5, cosig: c, cosigSize: 5 } }, GLOBAL);
+    const at = divW.t.now();
+    await divW.t.mutation(divW.api.kt.relayed, { logId: "users", attempt: 10, witnessId: "w1", witnessUrl: "https://w1.test/v1", policyKeyId: pinOf(k1), outcome: { status: "diverged", reason: "ahead", witnessSize: 5, cosig: c, cosigSize: 5 } }, GLOBAL);
     expect((await status(divW)).relay).toMatchObject({ status: "diverged", reason: "ahead" });
-    // Backoff only, no separate cosig refresh job.
-    expect(divW.t.scheduled().filter((j) => j.fn.endsWith("kt:submit")).length).toBe(1);
+    // Backoff only (its full delay), no cosignature refresh.
+    expect(divW.t.scheduled().filter((j) => j.fn.endsWith("kt:submit")).map((j) => j.runAt - at)).toEqual([1_024_000]);
   }, 60_000);
 
   it("config.kt.cosigRefreshMs above KT_COSIG_MAX_AGE_MS is clamped so idle cosigs still refresh within max age", async () => {
@@ -912,5 +914,53 @@ describe("the review of PR #208, fourth round (the component)", () => {
     expect(size).toBeGreaterThan(0);
     expect(Array.isArray(await as(w, "ana").query(w.api.kt.orgConsistency, { from: size, to: size }, ORG))).toBe(true);
     await expect(as(w, "eve").query(w.api.kt.orgConsistency, { from: size, to: size }, ORG)).rejects.toThrow();
+  }, 60_000);
+});
+
+describe("the review of PR #208, fifth round (the component)", () => {
+  const proofOf = (w: W, userId: string) => w.t.query(w.api.kt.userProof, { userId }, GLOBAL) as Promise<KtProofBundle>;
+
+  it("a kt.relayed report naming no pin changes nothing for a pinned witness (a relay from before the pin)", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const A = "https://w1.test/v1";
+    const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: A, key: pub(k1) }], cosigRefreshMs: 0 }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
+    const outcome = { status: "ok", witnessSize: 0, policyReadAt: 1, policy: ktWitnessPolicy({ idpKeys, revision: 1 }) };
+    await w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", witnessUrl: A, outcome }, GLOBAL);
+    expect((await status(w)).relays[0]!.relay?.policyRevision).toBeUndefined();
+    // The batch still waits for the pinned witness's own policy.
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    expect(await status(w)).toMatchObject({ treeSize: 0, gate: "policy" });
+    await w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", witnessUrl: A, policyKeyId: pinOf(k1), outcome }, GLOBAL);
+    expect((await status(w)).relays[0]!.relay).toMatchObject({ policyRevision: 1 });
+  }, 60_000);
+
+  it("a future-dated cosignature (a witness clock ahead) is never served, and never keeps out or displaces a usable one", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const A = "https://w1.test/v1";
+    const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: A, key: pub(k1) }], cosigRefreshMs: 0 }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
+    const report = (outcome: Record<string, unknown>) => w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", policyKeyId: pinOf(k1), witnessUrl: A, outcome }, GLOBAL);
+    await report({ status: "ok", witnessSize: 0, policyReadAt: 1, policy: ktWitnessPolicy({ idpKeys, revision: 1 }) });
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    const sth = (await proofOf(w, "ana")).sth;
+    const cosig = (timestamp: number) => signWitnessCosig(sth, { witnessId: "w1", key: signer(k1), timestamp });
+    const ahead = cosig(w.t.now() + 60 * 60_000);
+    await report({ status: "ok", witnessSize: sth.treeSize, cosig: ahead, cosigSize: sth.treeSize });
+    // Kept (nothing better), never served: a client would refuse it.
+    expect((await proofOf(w, "ana")).cosigs).toBeUndefined();
+    // The witness's clock is fixed: its usable cosignature replaces the future-dated one, though older.
+    const good = cosig(w.t.now());
+    await report({ status: "ok", witnessSize: sth.treeSize, cosig: good, cosigSize: sth.treeSize });
+    expect((await proofOf(w, "ana")).cosigs).toEqual([good]);
+    // A future-dated one later never displaces it.
+    await report({ status: "ok", witnessSize: sth.treeSize, cosig: cosig(w.t.now() + 60 * 60_000), cosigSize: sth.treeSize });
+    expect((await proofOf(w, "ana")).cosigs).toEqual([good]);
+    // Within the clients' skew, a newer one still replaces it.
+    const newer = cosig(w.t.now() + 60_000);
+    await report({ status: "ok", witnessSize: sth.treeSize, cosig: newer, cosigSize: sth.treeSize });
+    expect((await proofOf(w, "ana")).cosigs).toEqual([newer]);
   }, 60_000);
 });

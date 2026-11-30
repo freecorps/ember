@@ -133,7 +133,7 @@ import {
   type KtSubmission,
   type KtWitnessPolicy,
 } from "./core.ts";
-import { isWitnessCosig, isWitnessId, KT_COSIG_MAX_AGE_MS, sameKey, type SignedSth, type WitnessCosig } from "./sth.ts";
+import { isWitnessCosig, isWitnessId, KT_COSIG_MAX_AGE_MS, KT_COSIG_MAX_SKEW_MS, sameKey, type SignedSth, type WitnessCosig } from "./sth.ts";
 import type { MapEntry, SmtNode, SmtStore } from "./smt.ts";
 import { httpWitness, KT_LEGACY_GRACE_MS, ktWitnessTimeoutMs, type KeyTransparencyWitness } from "./witness.ts";
 
@@ -532,6 +532,8 @@ function relayRow(db: LooseReader, logId: string, witnessId: string): Row | null
 }
 /** The signing-key pin of a witness as a relay row records it (hex `keyId`; `""`: none). */
 const pinIdOf = (w: { key?: SignatureKey }): string => (w.key ? hex(signingKeyId(w.key)) : "");
+/** Whether a client would take a cosignature at `now`: younger than `KT_COSIG_MAX_AGE_MS`, not dated past `KT_COSIG_MAX_SKEW_MS`. */
+const cosigUsable = (c: WitnessCosig, now: number): boolean => now - c.timestamp < KT_COSIG_MAX_AGE_MS && c.timestamp <= now + KT_COSIG_MAX_SKEW_MS;
 /** Whether a cosignature is by the witness's pinned key (any, without a pin). */
 const byPin = (c: WitnessCosig, w: KtWitnessRef): boolean => !w.key || sameKey(c.key, w.key);
 
@@ -1409,7 +1411,7 @@ export const ktFunctions = {
       const cosigs: WitnessCosig[] = [];
       for (const w of witnessesOf(configOf(c))) {
         const r = relayRow(c.db as LooseReader, a.logId, w.id);
-        if (r && r.cosigUrl === w.url && r.cosigSize === b.sth.treeSize && isWitnessCosig(r.cosig) && byPin(r.cosig, w) && c.now - r.cosig.timestamp < KT_COSIG_MAX_AGE_MS) cosigs.push(r.cosig);
+        if (r && r.cosigUrl === w.url && r.cosigSize === b.sth.treeSize && isWitnessCosig(r.cosig) && byPin(r.cosig, w) && cosigUsable(r.cosig, c.now)) cosigs.push(r.cosig);
       }
       return cosigs.length > 0 ? { ...b, cosigs } : b;
     },
@@ -1557,9 +1559,10 @@ export const ktFunctions = {
       const w = a.witnessId !== undefined ? ws.find((x) => x.id === a.witnessId) : ws.find((x) => x.url === a.witnessUrl) ?? (a.witnessUrl === undefined ? ws[0] : undefined);
       // A late completion of a former witness (the configuration changed meanwhile) says nothing of the configured one:
       // its status, size, retry and policy stay as they are, and nothing is scheduled.
-      // Likewise a relay that ran under the witness's former signing-key pin (its policy was checked against that key).
+      // Likewise a relay that ran under the witness's former signing-key pin (its policy was checked against that key),
+      // and one that names no pin (a relay from before pinning: unpinned, `""`) while the witness has one.
       const pin = w ? pinIdOf(w) : "";
-      if (!w || (a.witnessUrl !== undefined && a.witnessUrl !== w.url) || (a.policyKeyId !== undefined && a.policyKeyId !== pin)) return null;
+      if (!w || (a.witnessUrl !== undefined && a.witnessUrl !== w.url) || (a.policyKeyId ?? "") !== pin) return null;
       const r = relayRow(db, a.logId, w.id);
       // The policy kept for the configured witness (one the relay read from another, earlier URL, or checked against
       // another pin, never replaces it, and its revision is not compared: that pin has seen none yet).
@@ -1589,7 +1592,11 @@ export const ktFunctions = {
           ? { cosig: o.cosig, cosigSize: o.cosigSize, cosigUrl: a.witnessUrl }
           : null;
       const had = r && isWitnessCosig(r.cosig) && r.cosigUrl === w.url && typeof r.cosigSize === "number" && byPin(r.cosig, w) ? { cosig: r.cosig, cosigSize: r.cosigSize, cosigUrl: r.cosigUrl as string } : null;
-      const cosig = got && (!had || got.cosigSize > had.cosigSize || (got.cosigSize === had.cosigSize && got.cosig.timestamp > had.cosig.timestamp)) ? got : (had ?? {});
+      // Only a cosignature a client would take now (not expired, not dated past the clients' skew: a witness whose
+      // clock ran ahead) holds its place at its size: a future-dated one never keeps out a usable one, nor displaces it.
+      const usable = (x: WitnessCosig) => cosigUsable(x, c.now);
+      const hadOk = had && usable(had.cosig) ? had : null;
+      const cosig = got && (!hadOk || got.cosigSize > hadOk.cosigSize || (got.cosigSize === hadOk.cosigSize && usable(got.cosig) && got.cosig.timestamp > hadOk.cosig.timestamp)) ? got : (had ?? {});
       // A pinned witness that returned a cosignature, caught up (even when a policy mismatch reports `config`): keep
       // idle cosignatures fresh on schedule (one chain per log and witness), never refreshing a diverged head.
       const caughtUp = o.status === "ok" || (o.caughtUp === true && o.status === "config");
