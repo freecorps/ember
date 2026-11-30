@@ -397,7 +397,7 @@ describe("ember e2ee", () => {
     // archives by table name (another shard's archived rows were neither checked nor purged).
     purges.length = 0;
     lines.length = 0;
-    const one = await e2eeMigrate({ ...o, all: undefined, shard: "org:a", table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+    const one = await e2eeMigrate({ ...o, all: false, shard: "org:a", table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
     expect(one.map((x) => [x.shard, x.error])).toEqual([["org:a", undefined]]);
     expect(purges.map((x) => [x.shard, x.args.archives ?? false])).toEqual([
       ["org:a", false],
