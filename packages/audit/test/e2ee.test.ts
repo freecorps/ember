@@ -123,6 +123,24 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
       }),
     },
     purge: {
+      // `purgeTable` without its `settlePending` step: what a caller of `redactTable` / `scrubArchives` alone does (the
+      // archive runs' own purge-generation checks are what keep R2 clean then).
+      raw: actionGeneric({
+        args: { table: v.string(), mode: v.union(v.literal("redact"), v.literal("delete")), archives: v.boolean() },
+        handler: async (ctx: any, a: any) => {
+          const base = { table: a.table, mode: a.mode, fields: ["title"] };
+          for (let cursor: string | null = null, first = true; first || cursor !== null; first = false) {
+            const r: any = await ctx.runMutation(anyComponents.audit.lib.redactTable, { ...base, cursor });
+            cursor = r.done ? null : r.cursor;
+          }
+          if (!a.archives) return null;
+          for (let cursor: string | null = null, first = true; first || cursor !== null; first = false) {
+            const r: any = await ctx.runAction(anyComponents.audit.lib.scrubArchives, { ...base, cursor });
+            cursor = r.done ? null : r.cursor;
+          }
+          return null;
+        },
+      }),
       run: actionGeneric({
         args: { table: v.string(), mode: v.union(v.literal("redact"), v.literal("delete")), archives: v.boolean(), batchSize: v.optional(v.number()) },
         handler: (ctx: any, a: any) => log.purgeTable(ctx, { table: a.table, mode: a.mode, fields: ["title"], archives: a.archives, ...(a.batchSize ? { batchSize: a.batchSize } : {}) }),
@@ -260,7 +278,7 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     for (let i = 0; i < 3; i++) await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: `m${i}`, secret: `SALARY-${i}` });
     await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-OTHER" });
     await ember.advance(2 * DAY);
-    purge = () => ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "redact", archives: true });
+    purge = () => ember.action(unsafeRef<"action">("purge:raw"), { table: "mail", mode: "redact", archives: true });
     const r = (await internal("archive")) as { archived: number; deleted: number; skippedPut: boolean };
     expect(raced).toBe(1);
     // The snapshot written over the purge was replaced by the rows as the purge left them before any row was deleted.
@@ -299,7 +317,7 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     await expect(internal("archive")).rejects.toThrow(/died/);
     // The object (in clear) is there, the batch pending; only the shard is purged (`archives: false`).
     expect(encodeJson(await archived())).toContain("SALARY-R");
-    await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "redact", archives: false });
+    await ember.action(unsafeRef<"action">("purge:raw"), { table: "mail", mode: "redact", archives: false });
     expect(await internal("archive")).toMatchObject({ archived: 1, deleted: 1, skippedPut: false });
     expect(await rows()).toEqual([]);
     expect(bucket.objects.size).toBe(1);
@@ -443,7 +461,7 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
           if (out !== null && opts?.customMetadata?.purgeGen !== "-1" && ++n <= 5) {
             // Each time Action A puts, bump the purge generation so its commit returns `stale`.
             await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: `bump${n}`, secret: `S-${n}` });
-            await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: false });
+            await ember.action(unsafeRef<"action">("purge:raw"), { table: "mail", mode: "delete", archives: false });
           }
           return out;
         },
@@ -472,7 +490,7 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
           const out = await b.put(k, body, opts);
           if (out !== null && opts?.customMetadata?.purgeGen !== "-1" && ++m <= 5) {
             await w2.ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: `b${m}`, secret: `S-${m}` });
-            await w2.ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "redact", archives: false });
+            await w2.ember.action(unsafeRef<"action">("purge:raw"), { table: "mail", mode: "redact", archives: false });
           }
           return out;
         },
@@ -508,7 +526,7 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m2", secret: "DEL-2" });
     await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-1" });
     await ember.advance(2 * DAY);
-    purge = () => ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: false });
+    purge = () => ember.action(unsafeRef<"action">("purge:raw"), { table: "mail", mode: "delete", archives: false });
     expect(await internal("archive")).toMatchObject({ archived: 1, deleted: 1 });
     const obj = [...bucket.objects.values()][0]!;
     expect(obj.customMetadata.count).toBe("1");
@@ -546,6 +564,9 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(bucket.conflicts).toBe(1);
     expect(r).toMatchObject({ rewritten: 1, removed: 0, rows: 1 });
     expect(bucket.objects.size).toBe(1);
+    // The archive that survived keeps its batch row (removed only once a fence holds: CodeRabbit, #207).
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: Array<{ count: number; bytes: number }> };
+    expect(batches.page).toEqual([expect.objectContaining({ count: 1, bytes: [...bucket.objects.values()][0]!.size })]);
     expect(encodeJson(await archived())).toContain("CONCURRENT-KEEP");
     expect(encodeJson(await archived())).not.toContain("DEL-ME");
   });
@@ -583,7 +604,7 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(batches.page).toEqual([]);
   });
 
-  test("#207: the batch row is updated before the R2 change (a failed update leaves the archive to the next run, never a stale row behind it)", async () => {
+  test("#207: a rewrite updates its batch row before the R2 write; a removal removes it between the fence and the delete", async () => {
     const seen: Array<{ op: string; rows: number[] }> = [];
     let ember!: ReturnType<typeof purgeSetup>["ember"];
     const batchCounts = async () => ((await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: Array<{ count: number }> }).page.map((x) => x.count);
@@ -616,13 +637,46 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(await batchCounts()).toEqual([1, 2]);
     watch = true;
     expect(await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true })).toMatchObject({ archives: { rewritten: 1, removed: 1 } });
-    // The rewrite (2 → 1 row) and the removal (its fence and its delete) each found their batch row already updated.
+    // The rewrite (2 → 1 row) found its batch row already updated; the removal removed its row only once its fence
+    // (the archive emptied) held, and before the delete.
     expect(seen).toEqual([
       { op: "put", rows: [1, 1] },
-      { op: "put", rows: [1] },
+      { op: "put", rows: [1, 1] },
       { op: "delete", rows: [1] },
     ]);
     expect(encodeJson(await w.archived())).not.toContain("SALARY");
+  });
+
+  test("#207: a removal stopped after its fence (the delete failed) is finished by the next purge", async () => {
+    let failDelete = true;
+    const { ember, bucket, internal } = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        put: b.put.bind(b),
+        delete: async (k: string) => {
+          if (failDelete) {
+            failDelete = false;
+            throw new Error("R2 delete failed");
+          }
+          return b.delete(k);
+        },
+      }),
+    });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "SALARY-LEFT" });
+    await ember.advance(2 * DAY);
+    await internal("archive");
+    await expect(ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true })).rejects.toThrow(/delete failed/);
+    // Emptied (no plaintext left) and marked; its batch row already removed.
+    const [obj] = [...bucket.objects.values()];
+    expect(obj!.customMetadata.removing).toBe("1");
+    expect(await gunzipNdjson(obj!.body)).toEqual([]);
+    expect(await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true })).toMatchObject({ archives: { removed: 1 } });
+    expect(bucket.objects.size).toBe(0);
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: unknown[] };
+    expect(batches.page).toEqual([]);
   });
 
   test("#207: R2 etags are the MD5 of the bytes (the fake as R2): every archive write still gets its own etag", async () => {

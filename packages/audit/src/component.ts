@@ -379,6 +379,8 @@ const SCRUB_LEASE_WAIT_MS = 50;
 const SCRUB_LEASE_TRIES = 40;
 /** Times a scrub reads an archive again after its conditional `put` lost to another writer. */
 const SCRUB_PUT_TRIES = 5;
+/** The metadata of an archive a removal emptied before deleting it (`scrubOne`): a removal the next scrub finishes. */
+const REMOVING_META = "removing";
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 type ScrubOne = { changed: number; rewritten: boolean; removed: boolean };
@@ -387,10 +389,12 @@ type ScrubOne = { changed: number; rewritten: boolean; removed: boolean };
  * One archive under its lease: read, purge `table`'s rows, write back only over the version read (`etagMatches`). A
  * write that loses (another scrub from another shard, a re-archived batch) reads again.
  *
- * The batch row (in the shard that archived it) is updated BEFORE the R2 change (CodeRabbit, #207): a failed update
- * leaves the object as it was, so the next purge lists it again and repairs both; the other order would leave a
- * stale row (a count, a size, a Read on a removed object) that no later scrub revisits, since the object no longer
- * needs one. A row ahead of its object (the R2 change failed after it) is caught up by the purge run again.
+ * The batch row (in the shard that archived it) never ends behind its object for good (CodeRabbit, #207): a rewrite
+ * updates it BEFORE the R2 write (a failed update leaves the object as it was, so the next purge lists it again and
+ * repairs both; a row ahead of its object is caught up the same way). A removal first empties the archive with the
+ * fence (marked `removing`), then removes the row, then the object: a fence that loses removes nothing (the archive
+ * that won keeps its row), and a removal stopped after the fence is finished by the next purge (the marked empty
+ * archive is listed again).
  */
 async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: string, mode: PurgeMode, fields: ReadonlySet<string>): Promise<ScrubOne> {
   let synced = false;
@@ -413,25 +417,32 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       if (x.changed) changed++;
       if (x.row) after.push(x.row);
     }
-    if (!changed) {
+    // An archive a removal emptied (its marker) and did not finish removing (its batch update or its `delete` failed):
+    // finished now (CodeRabbit, #207). The marker is only on the empty object the removal wrote: any later write (an
+    // archive run's snapshot) has its own metadata, and the fence below only matches the version read here.
+    const leftover = !before.length && meta[REMOVING_META] === "1" && !!bucket.delete;
+    if (!changed && !leftover) {
       // A write of ours lost and the winner left nothing to purge: the row follows the object as it is.
       if (synced) await sync(before.length, raw.byteLength, false);
       return { changed: 0, rewritten: false, removed: false };
     }
     const removed = !after.length && !!bucket.delete;
     if (removed) {
-      await sync(0, 0, true);
       if (obj.etag !== undefined) {
         // R2 `delete` has no conditional precondition: fence against a concurrent rewrite first via conditional `put`
         // matching the etag we read. If another writer changed `key` since our `get`, `put` returns `null` and we retry
-        // without deleting their object.
+        // without deleting their object. The batch row is removed only once the fence holds (CodeRabbit, #207): a
+        // rewrite that wins keeps its archive, and its batch row with it.
         const fenced = await bucket.put(key, await gzipNdjson([]), {
           httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
-          customMetadata: { ...meta, count: "0" },
+          customMetadata: { ...meta, count: "0", [REMOVING_META]: "1" },
           onlyIf: { etagMatches: obj.etag },
         });
         if (fenced === null) continue;
       }
+      // The fence emptied the archive (no plaintext left) and marks it: if this update or the delete fails, the next
+      // purge lists it again and finishes both (`leftover` above).
+      await sync(0, 0, true);
       await bucket.delete!(key);
     } else {
       const body = await gzipNdjson(after);
