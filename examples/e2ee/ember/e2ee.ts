@@ -26,6 +26,23 @@ export const putVaultSlots = mutation({ args: { slots: v.any(), replace: v.optio
 
 /** Appends a signed link to the org's chain (admins of Better Auth whose key the chain authorizes). */
 export const appendOrgLink = mutation({ shard: "org", args: { link }, handler: (ctx, a) => e2ee.appendOrgLink(ctx as never, a.link as never) });
+/**
+ * The org's first links (`org_init`, the creator's member key, epoch 1, the policy) AND the creator's epoch-1 keybox,
+ * in ONE transaction of the org's shard: all of it is stored or none of it (never a chain whose epoch secret nobody
+ * holds). Each link passes the same checks as `appendOrgLink` (the first is an `org_init` by an owner), then the
+ * keyboxes those of `publishKeyboxes`.
+ */
+export const bootstrapOrg = mutation({
+  shard: "org",
+  args: { links: v.array(link), boxes: v.any() },
+  handler: (ctx, a) => {
+    if (a.links.length < 1 || a.links.length > 8) throw new Error("bootstrapOrg: 1 to 8 links");
+    let head: unknown;
+    for (const l of a.links) head = e2ee.appendOrgLink(ctx as never, l as never);
+    const boxes = e2ee.publishKeyboxes(ctx as never, a.boxes as never);
+    return { head, boxes };
+  },
+});
 export const orgLinks = query({ shard: "org", args: { fromSeq }, handler: (ctx, a) => e2ee.orgLinks(ctx as never, a.fromSeq ? { fromSeq: a.fromSeq } : {}) });
 /** Keyboxes: a scope secret sealed to each member's User Key (a chain admin publishes them). */
 export const publishKeyboxes = mutation({ shard: "org", args: { boxes: v.any() }, handler: (ctx, a) => e2ee.publishKeyboxes(ctx as never, a.boxes as never) });

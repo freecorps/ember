@@ -13,7 +13,7 @@
 import type { EmberClient, FunctionReference } from "@freecorps/ember-client";
 import { ClientFiles } from "@freecorps/ember-client/files";
 import { e2eeClient, e2eeMeta, type E2eeClient } from "@freecorps/ember-e2ee/client";
-import { generateSigningKeyPair, type SignatureSuite } from "@freecorps/ember-e2ee/crypto";
+import { constantTimeEqual, generateSigningKeyPair, type SignatureSuite } from "@freecorps/ember-e2ee/crypto";
 import {
   acceptKeyboxes,
   identityFor,
@@ -65,6 +65,7 @@ export class NoEncryptedAccount extends Error {
 }
 
 /** Verified org chains whose weakening policy change the user confirmed (`verifyOrg`'s `confirm` returned true). */
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && constantTimeEqual(a, b);
 const confirmedChange = new WeakSet<VerifiedOrgChain>();
 
 type PlainArgs<F> = F extends { readonly _e2ee?: { readonly args: infer A } } ? A : never;
@@ -164,6 +165,9 @@ export class SecureSession {
    * chain's `init` and this device's `add_device`. Nothing secret leaves the device in clear.
    */
   async onboard(o: { passphrase: string; suite?: SignatureSuite; deviceName?: string }): Promise<{ recoveryKit: RecoveryKit; recoveryKey: Uint8Array }> {
+    // A `lock()` while this runs (checked after every await): nothing is adopted, and every secret made here is
+    // zeroized (the Master Key, the identity, the device's keys, the Recovery Key), as on any failure.
+    const gen = this.locks;
     const a = await setupEncryptedAccount({
       userId: this.userId,
       now: Date.now(),
@@ -173,20 +177,44 @@ export class SecureSession {
       ...(o.suite ? { suite: o.suite } : {}),
       device: { name: o.deviceName ?? "This device" },
     });
-    for (const link of a.links) await this.client.mutation(api.e2ee.appendUserLink, { link });
-    await this.client.mutation(api.e2ee.putVaultSlots, { slots: a.slots });
-    // The pin of our own chain, from what the directory serves (it must be what we just appended).
-    await this.userChain(this.userId);
+    try {
+      this.live(gen);
+      for (const link of a.links) {
+        await this.client.mutation(api.e2ee.appendUserLink, { link });
+        this.live(gen);
+      }
+      await this.client.mutation(api.e2ee.putVaultSlots, { slots: a.slots });
+      this.live(gen);
+      // The pin of our own chain, from what the directory serves (it must be what we just appended).
+      await this.userChain(this.userId);
+      this.live(gen);
+    } catch (e) {
+      a.umk.fill(0);
+      a.recoveryKey.fill(0);
+      zeroizeIdentity(a.identity);
+      zeroizeDevice(a.device);
+      throw e;
+    }
     this.adopt(a.umk, a.identity, a.device);
     return { recoveryKit: a.recoveryKit, recoveryKey: a.recoveryKey };
   }
 
   /** Any later session: a vault slot opened with the passphrase or the Recovery Key, checked against the VERIFIED chain. */
   async unlock(o: { passphrase: string } | { recoveryKey: Uint8Array }): Promise<void> {
+    const gen = this.locks;
     const chain = await this.userChain(this.userId);
+    this.live(gen);
     const rows = (await this.client.query(api.e2ee.vaultSlots, {})) as VaultSlotRow[];
+    this.live(gen);
     const { umk } = await unlockVault({ userId: this.userId, rows, unlock: o, expect: chain.state, runner: this.runner });
-    this.adoptUmk(umk, chain.state);
+    try {
+      // Locked while the vault was opened (scrypt takes a while): the Master Key never lands in this session.
+      this.live(gen);
+      this.adoptUmk(umk, chain.state);
+    } catch (e) {
+      umk.fill(0);
+      throw e;
+    }
   }
 
   /** A Master Key from pairing (or a local slot): adopted only if it derives the chain's current keys. */
@@ -196,7 +224,11 @@ export class SecureSession {
     this.adopt(umk, id, device ?? null);
   }
 
+  /** Installs an identity; the one it replaces (another unlock, a pairing) is zeroized first, never left in memory. */
   private adopt(umk: Uint8Array, id: UnlockedIdentity, device: DeviceSecrets | null): void {
+    if (this.umk && this.umk !== umk) this.umk.fill(0);
+    if (this.identity && this.identity !== id) zeroizeIdentity(this.identity);
+    if (this.device && this.device !== device) zeroizeDevice(this.device);
     this.umk = umk;
     this.identity = id;
     this.device = device;
@@ -260,36 +292,39 @@ export class SecureSession {
 
   /** Signs and appends one org link at the verified head (an admin's Master Identity Key). */
   async appendOrg(orgId: string, event: OrgEvent, extra: LinkSigner[] = []): Promise<void> {
+    const gen = this.locks;
     const head = this.org?.state.orgId === orgId ? this.org.state : (await this.verifyOrg(orgId)).state;
+    this.live(gen);
     const at = nextPosition({ chainGen: head.chainGen, seq: head.seq, hash: head.head });
     const link = signLink({ chain: "org", entity: orgId, chainGen: at.chainGen, seq: at.seq, prevHash: at.prevHash, time: Date.now(), event, signers: [...extra, this.signer] });
     await this.client.mutation(api.e2ee.appendOrgLink, { link }, { shard: `org:${orgId}` as const });
-    this.org = await this.verifyOrg(orgId);
+    this.live(gen);
+    const v = await this.verifyOrg(orgId);
+    // Locked meanwhile: the verified org is not re-installed on a locked session.
+    this.live(gen);
+    this.org = v;
   }
 
   /**
    * Creates the org's chain (the Better Auth organization must exist, with this user as its owner): `org_init`
    * co-signed by a fresh org root key and the creator, the creator's member key, the org scope's epoch 1 and the
-   * signed policy; then the epoch's keybox for the creator. Returns the org's root key id (share it out of band:
-   * members verify the org on first contact with it, `openOrg(orgId, { expectRootKeyId })`). A `lock()` once the links
-   * are uploaded still publishes the creator's keybox (sealing needs only the members' public keys; without it the
-   * epoch's secret would be lost and the org could never rotate), installs nothing on this device and fails with
-   * "locked": the org is created, and `openOrg` after an unlock opens its keybox. The epoch's secret and the root's
-   * secret key are zeroized whatever happens. Any other failure once a link is on the server and before the keybox is
-   * stored (the network dropped, the tab closed) leaves the org half-provisioned: its chain without an epoch-1 keybox,
-   * and a new `createOrg` starts at genesis again, which the server refuses. That rejects with a "half-provisioned"
-   * error (recovery is out of this example's scope: README, "Limites").
+   * signed policy, all built and VERIFIED here, and the epoch's keybox for the creator sealed here against that
+   * verified chain; then ONE call (`e2ee.bootstrapOrg`) stores the four links and the keybox in one transaction of the
+   * org's shard: either all of it is there or none of it (a dropped network, a closed tab: retry `createOrg`). The
+   * chain is then read back and verified against the creator before anything is installed. Returns the org's root key
+   * id (share it out of band: members verify the org on first contact with it, `openOrg(orgId, { expectRootKeyId })`).
+   * A `lock()` while this runs installs nothing on this device and fails with "locked" (once stored, the org exists:
+   * `openOrg` after an unlock opens its keybox). The epoch's secret and the root's secret key are zeroized whatever
+   * happens.
    */
   async createOrg(orgId: string, o: { suite?: SignatureSuite; modules?: PolicyModules } = {}): Promise<Uint8Array> {
     const suite = o.suite ?? "classic";
     const gen = this.locks;
     const me = await this.userChain(this.userId);
+    this.live(gen);
     const id = this.need();
     const root = generateSigningKeyPair(suite);
     const secret = newScopeSecret();
-    // Links the server took, and whether the creator's keybox is stored (between the two: half-provisioned).
-    let sent = 0;
-    let boxed = false;
     try {
       const links: SignedLink[] = [];
       const sign = (event: OrgEvent, signers: LinkSigner[]) => {
@@ -304,23 +339,19 @@ export class SecureSession {
       sign({ type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(secret, kem, { orgId, chainGen: 1, scope, epoch: 1 }) }, [this.signer]);
       sign({ type: "set_policy", enabled: true, modules: o.modules ?? "all", suite, verificationMode: "tofu-alert", adminRecovery: false }, [this.signer]);
       root.secretKey.fill(0);
-      for (const link of links) {
-        await this.client.mutation(api.e2ee.appendOrgLink, { link }, { shard: scope });
-        sent++;
-      }
+      // Verified here first (what the server will be asked to store), and the keybox sealed against THAT chain.
+      const local = verifyOrgSigchain(links, { orgId, creatorMasterKey: { suite: id.master.suite, publicKey: id.master.publicKey } });
+      const boxes: KeyboxRow[] = await sealForMembers(local, { scope, epoch: 1, secret });
+      this.live(gen);
+      await this.client.mutation(api.e2ee.bootstrapOrg, { links, boxes }, { shard: scope });
+      // Stored (atomically). Read back and verified against the creator; the same head as what was built here.
       const v = await this.verifyOrg(orgId, { creatorUserId: this.userId });
-      // The creator's keybox under the chain just verified, whatever happened meanwhile (a lock included).
-      await this.publish(orgId, { scope, epoch: 1, secret, org: v });
-      boxed = true;
-      // This device keeps the epoch's key (copied into the keyring) without reading its own keybox back, unless the
-      // session was locked meanwhile: then nothing is installed here.
+      if (v.state.seq !== local.state.seq || !sameBytes(v.state.head, local.state.head)) throw new Error(`org ${orgId}: the server's chain is not the one created here`);
+      // Locked meanwhile: nothing is installed on this device (the org exists; `openOrg` after an unlock opens it).
       this.live(gen);
       this.org = v;
       this.e2ee.keyring.addScope({ orgId, chainGen: 1, scope, epoch: 1 }, secret, kem);
       return new Uint8Array(v.pin.rootKeyId);
-    } catch (e) {
-      if (sent > 0 && !boxed) throw new Error(`org ${orgId} is half-provisioned: ${sent} of its chain's links are on the server, the creator's keybox is not (${(e as Error)?.message ?? String(e)})`, { cause: e });
-      throw e;
     } finally {
       secret.fill(0);
       root.secretKey.fill(0);
@@ -343,9 +374,13 @@ export class SecureSession {
    * (grants can target them) but holding no scope key, so they read only what is shared with them.
    */
   async addMember(orgId: string, userId: string, o: { keys?: boolean } = {}): Promise<void> {
+    const gen = this.locks;
     const them = await this.userChain(userId);
+    this.live(gen);
     const org = this.org?.state.orgId === orgId ? this.org : await this.verifyOrg(orgId);
+    this.live(gen);
     await this.appendOrg(orgId, memberKeyEvent(them, (org.state.members.get(userId)?.keyVersion ?? 0) + 1));
+    this.live(gen);
     if (o.keys === false) return;
     const scope = `org:${orgId}` as const;
     const verified = this.needOrg();
@@ -353,7 +388,13 @@ export class SecureSession {
     if (epoch === undefined) throw new Error("the verified org has no key of the org scope");
     const secret = this.e2ee.keyring.scopeSecret({ orgId, chainGen: verified.state.chainGen, scope, epoch });
     if (!secret) throw new Error("this device holds no key of the org scope");
-    await this.publish(orgId, { scope, epoch, secret, userIds: [userId] });
+    try {
+      await this.publish(orgId, { scope, epoch, secret, userIds: [userId] });
+      this.live(gen);
+    } finally {
+      // The copy the keyring handed out: never left in memory.
+      secret.fill(0);
+    }
   }
 
   /** The signed policy (`set_policy`): which modules are encrypted. Strengthening needs no confirmation by members. */
@@ -399,8 +440,11 @@ export class SecureSession {
    * the plugin as confirmed only when `confirm` returned true for it (a refusal keeps the pinned, stricter policy).
    */
   async refreshOrg(o: { confirm?: (c: NonNullable<VerifiedOrgChain["policyChange"]>) => boolean | Promise<boolean> } = {}): Promise<VerifiedOrgChain> {
+    const gen = this.locks;
     const orgId = this.needOrg().state.orgId;
     const org = await this.verifyOrg(orgId, o);
+    // Locked meanwhile: the plugin stays locked, no org re-installed.
+    this.live(gen);
     this.org = org;
     this.e2ee.setOrg(org, { confirmed: confirmedChange.has(org) });
     return org;
@@ -509,7 +553,26 @@ export class SecureSession {
 
   // ---------------------------------------------------------------------------------------------- zero-access email
 
-  /** Connects a mailbox: inbound mail is sealed to the org scope's CURRENT public key, as the VERIFIED chain signed it. */
+  /**
+   * Starts proving the org owns `domain` (admins): returns the DNS TXT record to publish, then `verifyDomain`. Only an
+   * address on a domain verified for the org can be connected as a zero-access mailbox.
+   */
+  async claimDomain(domain: string): Promise<{ name: string; value: string }> {
+    const org = this.needOrg();
+    return (await this.client.action(api.mail.claimDomain, { orgId: org.state.orgId, domain })) as { name: string; value: string };
+  }
+
+  /** Checks the TXT record `claimDomain` asked for (the server resolves it): the domain is the org's from then on. */
+  async verifyDomain(domain: string): Promise<void> {
+    const org = this.needOrg();
+    await this.client.action(api.mail.verifyDomain, { orgId: org.state.orgId, domain });
+  }
+
+  /**
+   * Connects a mailbox: inbound mail is sealed to the org scope's CURRENT public key, as the VERIFIED chain signed it.
+   * The server also checks that key against the org's own chain state, that the address's domain is verified for the
+   * org (`claimDomain` / `verifyDomain`), and that the mailbox name is not another org's.
+   */
   async connectMailbox(name: string, address: string): Promise<void> {
     const org = this.needOrg();
     const scope = `org:${org.state.orgId}`;
@@ -547,9 +610,13 @@ export class SecureSession {
   /** The UNLOCKED device: scans the new device's QR, compares the SAS, co-signs its `add_device` and appends it. */
   async joinPairing(qr: string, o: { askIntervalMs?: number } = {}) {
     // Only an unlocked device hands its Master Key over.
+    const gen = this.locks;
+    if (!this.umk) throw new Error("locked");
+    const state = (await this.userChain(this.userId)).state;
+    // Locked while the chain was read: the Master Key (zeroized by the lock) is not handed to a pairing.
+    this.live(gen);
     const umk = this.umk;
     if (!umk) throw new Error("locked");
-    const state = (await this.userChain(this.userId)).state;
     return joinPairing({
       transport: this.client,
       userId: this.userId,

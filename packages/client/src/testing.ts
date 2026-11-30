@@ -44,7 +44,7 @@ export class FakeFunctionError extends Error {
     readonly code: string,
     message: string,
     /** The error's `data` on the wire (an engine error's, such as `DocumentExists { table, id, slot }`). */
-    readonly data?: unknown,
+    readonly data?: object | string | number | boolean | bigint | null,
   ) {
     super(message);
   }
@@ -800,7 +800,7 @@ function touch(writes: Set<string>, t: string, row: Record<string, unknown> | un
 
 const identityKey = (identity: FakeIdentity | null): string => (identity ? `user:${identity.subject}` : "anon");
 
-function errInfo(e: unknown, fallback: string): { code: string; message: string; data?: unknown } {
+function errInfo(e: unknown, fallback: string): { code: string; message: string; data?: object | string | number | boolean | bigint | null } {
   const code = typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : fallback;
   const data = e instanceof FakeFunctionError ? e.data : undefined;
   return { code, message: e instanceof Error ? e.message : String(e), ...(data !== undefined ? { data } : {}) };

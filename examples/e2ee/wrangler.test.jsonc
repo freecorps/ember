@@ -20,5 +20,6 @@
     "consumers": [{ "queue": "ember-e2ee-test-email-events", "max_batch_timeout": 0, "max_retries": 3, "retry_delay": 0 }]
   },
   // What `ember dev` sets for the Auth DO: the secret and the public URL that pins the JWT issuer.
-  "vars": { "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789", "EMBER_AUTH_URL": "http://localhost:8787", "EMBER_PUBLIC_URL": "http://localhost:8787" }
+  // `MAIL_DNS_URL`: the DNS-over-HTTPS resolver `mail.verifyDomain` asks (the fake of test/dns.ts).
+  "vars": { "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789", "EMBER_AUTH_URL": "http://localhost:8787", "EMBER_PUBLIC_URL": "http://localhost:8787", "MAIL_DNS_URL": "https://dns.test/dns-query" }
 }

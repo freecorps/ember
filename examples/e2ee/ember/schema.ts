@@ -32,5 +32,11 @@ export default defineSchema({
       wkm: v.union(v.literal("hpke-x25519"), v.literal("hpke-x25519-mlkem768")),
       publicKey: v.bytes(),
     }).index("by_mailbox", ["mailbox"]),
+    /**
+     * Domains an org claimed for its zero-access mailboxes (`global:main`): `token` goes in a DNS TXT record
+     * (`_ember-mail.<domain>`); `verifiedAt` once the server read it there. A mailbox address must be on a domain
+     * verified for the org that connects it.
+     */
+    orgDomains: defineTable({ domain: v.string(), orgId: v.string(), token: v.string(), verifiedAt: v.optional(v.number()) }).index("by_domain", ["domain", "orgId"]),
   },
 });
