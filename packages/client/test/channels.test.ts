@@ -454,17 +454,68 @@ describe("client.channel()", () => {
     await until(() => openA.status() === "joined" && openB.status() === "joined");
     const shared = s.history.at(-1)!;
     shared.hold();
-    const ca = a.channel<string>("room:denied");
-    const cb = b.channel<string>("room:denied");
-    await until(() => sent(s, "join").some((m) => (m as { ch?: string }).ch === "room:denied"));
-    await tick(10);
-    shared.release();
+    let ca!: ReturnType<typeof a.channel<string>>;
+    let cb!: ReturnType<typeof b.channel<string>>;
+    try {
+      ca = a.channel<string>("room:denied");
+      cb = b.channel<string>("room:denied");
+      await until(() => sent(s, "join").some((m) => (m as { ch?: string }).ch === "room:denied"));
+      await tick(10);
+    } finally {
+      shared.release();
+    }
     await until(() => ca.status() === "refused" && cb.status() === "refused");
     expect(ca.error()?.code).toBe("channel_denied");
     expect(cb.error()?.code).toBe("channel_denied");
     expect(sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:denied")).toHaveLength(1);
     a.close();
     b.close();
+  });
+
+  it("multiTab: a stateless join after an intervening stateful join does not coalesce onto an earlier stateless join", async () => {
+    const s = server({
+      ephemeral: {
+        authorize: () => true,
+        state: (st) => (typeof (st as { color?: unknown } | undefined)?.color === "string" ? undefined : "invalid_state"),
+      },
+    });
+    const browser = new FakeBrowser();
+    const tab = () => {
+      const t = browser.tab();
+      return client(s, "user:ana", { multiTab: { locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, openTimeoutMs: 2_000, clientIdTimeoutMs: 100 } });
+    };
+    const a = tab();
+    await until(() => a.tabRole === "leader");
+    const b = tab();
+    const c = tab();
+    const [sa, sb, sc] = [a, b, c].map((x) => x.channel<string, { color: string }>("room:seed", { state: { color: "ok" } }));
+    await until(() => [sa!, sb!, sc!].every((ch) => ch.status() === "joined"));
+    const shared = s.history.at(-1)!;
+    shared.hold();
+    let ca!: ReturnType<typeof a.channel<string, { color: string }>>;
+    let cb!: ReturnType<typeof b.channel<string, { color: string }>>;
+    let cc!: ReturnType<typeof c.channel<string, { color: string }>>;
+    try {
+      // A joins without state, B joins with valid state, C joins without state: C must NOT coalesce onto A.
+      ca = a.channel<string, { color: string }>("room:stateful");
+      await until(() => sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:stateful").length === 1);
+      cb = b.channel<string, { color: string }>("room:stateful", { state: { color: "red" } });
+      await until(() => sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:stateful").length === 2);
+      cc = c.channel<string, { color: string }>("room:stateful");
+      await until(() => sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:stateful").length === 3);
+      // Simulate the real runtime refusing A's stateless join (required state) while B and C succeed.
+      const refA = (sent(s, "join").find((m) => (m as { ch?: string }).ch === "room:stateful") as { ref?: number }).ref;
+      const at = shared.held!.findIndex((f) => f.includes('"t":"joined"') && f.includes('"ch":"room:stateful"') && f.includes(`"ref":${refA}`));
+      expect(at).toBeGreaterThanOrEqual(0);
+      shared.held![at] = JSON.stringify({ t: "left", ch: "room:stateful", code: "invalid_state", message: "state required", ref: refA });
+    } finally {
+      shared.release();
+    }
+    await until(() => ca.status() === "refused" && cb.status() === "joined" && cc.status() === "joined");
+    expect(ca.error()?.code).toBe("invalid_state");
+    a.close();
+    b.close();
+    c.close();
   });
 });
 

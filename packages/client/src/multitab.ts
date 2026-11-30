@@ -1512,12 +1512,14 @@ class Leader {
         back.push(withRef(JSON.parse(this.joinedOf(ch, c)) as Record<string, unknown>, tabRef));
         return;
       }
-      // Coalesce concurrent initial stateless joins onto the in-flight stateless join: one `join` on the shared socket.
+      // Coalesce consecutive initial stateless joins onto the latest in-flight join only when no stateful join intervened:
+      // an intervening stateful join may succeed after an earlier stateless join is refused with `invalid_state`.
       if (!c.joined && state === undefined && !c.in.has(m)) {
-        const pending = [...g.refs.values()].find((r) => r.c === c && r.msg === undefined && r.stateless);
-        if (pending) {
+        let last: ChanRef | undefined;
+        for (const r of g.refs.values()) if (r.c === c && r.msg === undefined) last = r;
+        if (last?.stateless) {
           c.waiting.add(m);
-          (pending.also ??= []).push({ m, tabRef });
+          (last.also ??= []).push({ m, tabRef });
           return;
         }
       }
