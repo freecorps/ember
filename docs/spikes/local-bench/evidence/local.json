@@ -12,8 +12,8 @@
     },
     "cpu": "Apple M3",
     "durationMs": 8000,
-    "convexBinary": null,
-    "convexKnobs": null,
+    "convexBinary": "precompiled-2026-10-22-1447815",
+    "convexKnobs": "s256",
     "convexClient": "convex@1.49.0"
   },
   "convex#1": {

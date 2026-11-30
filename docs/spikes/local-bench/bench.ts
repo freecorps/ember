@@ -540,11 +540,17 @@ try {
     } else throw new Error(`unknown backend ${n}`);
   }
   const convexBin = existsSync(CONVEX_STATE) ? (JSON.parse(readFileSync(CONVEX_STATE, "utf8")).binary as string) : null;
-  ev.meta = { lastRun: new Date().toISOString(), runtime: `bun ${Bun.version}`, machine: machine(), cpu: cpus()[0]?.model, durationMs: DUR, convexBinary: convexBin, convexKnobs: existsSync(CONVEX_STATE) ? JSON.parse(readFileSync(CONVEX_STATE, "utf8")).knobs : null, convexClient: "convex@1.49.0" };
+  const convexKnobs = existsSync(CONVEX_STATE) ? JSON.parse(readFileSync(CONVEX_STATE, "utf8")).knobs : null;
+  const lastRun = new Date().toISOString();
+  // The file merges blocks of many runs (`<backend>#<ROUND>`): a run without Convex keeps the Convex setup the file
+  // already names (the blocks still in it were produced with it), and every block records its own setup below.
+  const prev = (ev.meta ?? {}) as Record<string, unknown>;
+  ev.meta = { lastRun, runtime: `bun ${Bun.version}`, machine: machine(), cpu: cpus()[0]?.model, durationMs: DUR, convexBinary: want.includes("convex") ? convexBin : (prev.convexBinary ?? null), convexKnobs: want.includes("convex") ? convexKnobs : (prev.convexKnobs ?? null), convexClient: "convex@1.49.0" };
   say("meta:", ev.meta);
   for (const b of backends) {
     const key = b.name + (ROUND ? `#${ROUND}` : "");
     ev[key] ??= {};
+    ev[key].setup = { lastRun, runtime: `bun ${Bun.version}`, ...(b.name === "convex" ? { convexBinary: convexBin, convexKnobs, convexClient: "convex@1.49.0" } : {}) };
     // Reads first, on small tables: Convex's local SQLite index scans slow down as the write scenarios grow `items`.
     if (only.includes("q")) (ev[key].q = await queryThroughput(b)), flush();
     if (only.includes("d")) (ev[key].d = await queries(b)), flush();
