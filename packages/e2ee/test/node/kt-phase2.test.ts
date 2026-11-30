@@ -979,8 +979,8 @@ describe("the review of PR #208, seventh round (the component)", () => {
       // The witness (its key) answers with another log's STH at the very size submitted, cosigned.
       const target = bodyOf(init)!.sth.treeSize;
       const other = newLog("users");
-      while ((other.state()?.sth.treeSize ?? 0) < target) forgeEpoch(other, [], T0);
-      const sth = other.state()!.sth;
+      while ((other.state()?.treeSize ?? 0) < target) forgeEpoch(other, [], T0);
+      const sth = other.state()!.sth!;
       forged++;
       return new Response(encodeJson({ ok: true, sth, cosig: signWitnessCosig(sth, { witnessId: "w1", key: signer(k1), timestamp: w.t.now() }) }), { status: 200, headers: { "content-type": "application/json" } });
     });
