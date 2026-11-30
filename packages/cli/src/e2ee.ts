@@ -547,6 +547,10 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
       x.error = `audit purge: ${(e as Error).message}`;
     }
   }
+  if (outs.some((x) => x.error)) {
+    if (!o.json) log("  audit archives (R2): skipped because one or more shards failed (re-run once every shard succeeds)");
+    return;
+  }
   const first = done.find((x) => !x.error);
   if (!first) return;
   try {

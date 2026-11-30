@@ -344,13 +344,14 @@ describe("ember e2ee", () => {
     expect(lines).toContain("  org:a: audit log: 4 row(s) of notes redacted where they held plaintext");
     expect(lines).toContain("  audit archives (R2): 6 row(s) of notes redacted");
 
-    // A shard whose job vanished (status: null, no error) is left alone, not failed; a shard whose job is not done fails.
+    // A shard whose job vanished (status: null, no error) is left alone, not failed; a shard whose job is not done fails,
+    // and any failed shard prevents scrubbing the shared R2 archive prefix (so plaintext on that shard is not archived after).
     const r2 = runner();
-    const purged: string[] = [];
+    const purged: Array<{ shard: string; archives: boolean }> = [];
     const vanishing = (async (input: string, init?: RequestInit) => {
       const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
       if (body.fn === "e2eeMigrate:purgeAudit") {
-        purged.push(body.shard);
+        purged.push({ shard: body.shard, archives: Boolean(body.args.archives) });
         return new Response(encodeJson({ ok: true, value: { done: true, cursor: null, processed: 0, rows: 0 } }), { status: 200 });
       }
       if (body.fn === "e2eeMigrate:status" && body.shard === "org:b") return new Response(encodeJson({ ok: true, value: null }), { status: 200 });
@@ -365,7 +366,32 @@ describe("ember e2ee", () => {
       ["org:c", "paused", "audit not purged: the job is paused (run again once it is done)"],
     ]);
     expect(lines).toContain("  org:b: no job, audit log left alone");
-    expect([...new Set(purged)]).toEqual(["org:a"]);
+    expect(lines).toContain("  audit archives (R2): skipped because one or more shards failed (re-run once every shard succeeds)");
+    expect(purged).toEqual([{ shard: "org:a", archives: false }]);
+
+    // If a shard's audit purge fails, R2 archive scrubbing is skipped as well (and JSON output stays valid JSON).
+    const r3 = runner();
+    const purged3: Array<{ shard: string; archives: boolean }> = [];
+    const failingPurge = (async (input: string, init?: RequestInit) => {
+      const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
+      if (body.fn === "e2eeMigrate:purgeAudit") {
+        purged3.push({ shard: body.shard, archives: Boolean(body.args.archives) });
+        if (body.shard === "org:b") return new Response(encodeJson({ ok: false, error: { code: "Internal", message: "shard b purge broke" } }), { status: 500 });
+        return new Response(encodeJson({ ok: true, value: { done: true, cursor: null, processed: 1, rows: 0 } }), { status: 200 });
+      }
+      return r3.fetch(input, init);
+    }) as unknown as typeof fetch;
+    lines.length = 0;
+    const outs3 = await e2eeMigrate({ ...o, json: true, fetch: failingPurge, catalog: async () => ["org:a", "org:b"], table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "redact" });
+    expect(outs3.map((x) => [x.shard, x.job?.state, x.error])).toEqual([
+      ["org:a", "done", undefined],
+      ["org:b", "done", "audit purge: shard b purge broke"],
+    ]);
+    expect(purged3).toEqual([
+      { shard: "org:a", archives: false },
+      { shard: "org:b", archives: false },
+    ]);
+    expect(JSON.parse(lines[0]!)).toEqual(outs3);
   });
 
   it("an empty --key-file is refused, never read as \"no key file\" (which would start the server-side encrypt)", async () => {
