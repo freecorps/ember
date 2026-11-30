@@ -922,6 +922,8 @@ export class E2eeMigrations {
     if (!st || st.state !== "running" || st.run !== run || st.batches !== seq || st.side !== "server") return;
     /** The objects this step stored, per document. */
     const made = new Map<string, string[]>();
+    /** What stopped the step on a file (its id and document, ids only): the job's `lastError`, as the client runner's. */
+    let stopped: string | undefined;
     const discard = (docIds: Iterable<string>) =>
       deleteBounded(
         [...docIds].flatMap((id) => made.get(id) ?? []),
@@ -977,7 +979,20 @@ export class E2eeMigrations {
           keys: [],
         };
         try {
-          const { fields, files } = await rewriteFileValues(t, covered, (x, slot, accepts) => migrateFile("encrypt", x, accepts, slot, undefined, io));
+          // A file `migrateFile` refuses (a blob that does not open, a format that does not fit its field, a missing
+          // object) stops the step as `E2eeMigrationFailed { files }` naming the file and the document (CodeRabbit, #207).
+          const { fields, files } = await rewriteFileValues(t, covered, async (x, slot, accepts) => {
+            try {
+              return await migrateFile("encrypt", x, accepts, slot, undefined, io);
+            } catch (e) {
+              const code = (e as { code?: unknown }).code;
+              if (code === "E2eeDecryptFailed" || code === "E2eeInvalidInput" || (code === "E2eeMigrationFailed" && (e as { data?: { reason?: unknown } }).data?.reason === "files")) {
+                stopped ??= `E2eeMigrationFailed: files: file ${typeof x === "string" ? x : x.id} of document ${d.id} (its object is missing, does not open, or its format does not fit the field: an EMBERF2 object behind a bare v.file(), a sealed object in a document in clear)`;
+                throw migrationFailed("files");
+              }
+              throw e;
+            }
+          });
           const envelope = await seal(docCtx, fields, files);
           items.push({ id: d.id, hash: d.hash, envelope });
         } finally {
@@ -990,7 +1005,8 @@ export class E2eeMigrations {
     } catch (e) {
       await discard(made.keys());
       const code = (e as { code?: unknown }).code;
-      await ctx.runMutation(this.component.migrations.checkpoint, { name, run, processed: 0, changed: 0, conflicts: 0, error: typeof code === "string" ? code : "StepFailed" });
+      const error = stopped !== undefined && code === "E2eeMigrationFailed" ? stopped.slice(0, 500) : typeof code === "string" ? code : "StepFailed";
+      await ctx.runMutation(this.component.migrations.checkpoint, { name, run, processed: 0, changed: 0, conflicts: 0, error });
     }
   }
 

@@ -139,10 +139,31 @@ describe("#203: EMBERF2 in the server-side encrypt (zero-access, path A)", () =>
     const before = ids(w);
     await w.as("ana").mutation(w.api.mig("start"), { table: "vault", direction: "encrypt" } as never, ORG as never);
     await w.t.finishScheduled();
-    expect(await status(w, "encrypt")).toMatchObject({ state: "failed", changed: 0, lastError: "E2eeMigrationFailed" });
+    const st = await status(w, "encrypt");
+    expect(st).toMatchObject({ state: "failed", changed: 0 });
+    // The server step names the file and the document, as the client runner does (CodeRabbit, #207).
+    const fileId = (await get(w, bad))!.plain!;
+    expect(st.lastError).toMatch(/^E2eeMigrationFailed: files: /);
+    expect(st.lastError).toContain(`file ${fileId} of document ${bad}`);
     expect((await get(w, bad))!._e2ee).toBeUndefined();
     // The first document's sealed object was stored, then deleted with the failed step: nothing new is left.
     expect(fileRows(w).filter((r) => !before.has(r.id))).toEqual([]);
+  });
+
+  it("an E2eeFileRef whose object does not open (another key) fails as files, naming the file and the document (#207)", async () => {
+    const w = await migrationWorld();
+    const good = await upload(w, enc.encode("the real object"));
+    const other = await sealFileBytes(enc.encode("an object under another File DEK"));
+    // The reference names an object its key does not open: `openFileBytes` refuses it (E2eeDecryptFailed).
+    const wrong = { ...good, id: await putFile(w, other.sealed, true), sha256: other.sha256 };
+    const doc = await insert(w, { title: "wrong", doc: wrong });
+    await w.as("ana").mutation(w.api.mig("start"), { table: "vault", direction: "encrypt" } as never, ORG as never);
+    await w.t.finishScheduled();
+    const st = await status(w, "encrypt");
+    expect(st).toMatchObject({ state: "failed", changed: 0 });
+    expect(st.lastError).toMatch(/^E2eeMigrationFailed: files: /);
+    expect(st.lastError).toContain(`file ${wrong.id} of document ${doc}`);
+    expect((await get(w, doc))!._e2ee).toBeUndefined();
   });
 });
 
