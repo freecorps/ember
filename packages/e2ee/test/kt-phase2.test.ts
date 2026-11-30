@@ -758,6 +758,25 @@ describe("the review of PR #208, fourth round (unit)", () => {
     expect((await verify(quorumWitness(t.members, { threshold: 2, now: () => t.clock.now }), { ktPin: first.ktPin }, first.pin)).ktStatus).toBe("unverified-offline");
   });
 
+  it("verifyWithKt: a pinned witness's answer that fails authentication is never `unverified-offline`", async () => {
+    const { ana, log } = directory();
+    const wk = generateSigningKeyPair("classic");
+    const clock = { now: T0 };
+    const { witness } = keyedWitness("w1", wk, clock);
+    await witness.submit(log.log.submission(0)!);
+    const h = witnessHttpHandler(witness, { allowAnySubmitter: true });
+    const verify = (w: KeyTransparencyWitness, extra: Record<string, unknown> = {}, pin?: Awaited<ReturnType<typeof verifyUserWithKt>>["pin"]) =>
+      verifyUserWithKt(ana.chain, { ...opts("ana"), ...(pin ? { pin } : {}) }, { bundle: log.log.bundle("user", "ana")!, logId: "users", witness: w, verificationMode: "tofu-alert", ...extra });
+    const first = await verify(via(h, { key: wk, id: "w1", now: () => clock.now }));
+    expect(first.ktStatus).toBe("verified");
+    // A proxy strips the cosignature: an authentication failure, not an outage.
+    const stripped = via(h, { key: wk, id: "w1", now: () => clock.now, tamper: (b) => delete b.cosig });
+    await rejectsWith(verify(stripped, { ktPin: first.ktPin }, first.pin), "KtUnauthenticatedHeadError", { reason: "cosig" });
+    // Unreachable: still offline for the pinned chain.
+    const down: KeyTransparencyWitness = { highest: () => Promise.reject(new Error("ECONNRESET")), submit: () => Promise.reject(new Error("ECONNRESET")) };
+    expect((await verify(down, { ktPin: first.ktPin }, first.pin)).ktStatus).toBe("unverified-offline");
+  });
+
   it("bundled cosignatures: one key pinned under two ids counts once toward cosigThreshold", async () => {
     const { ana, log } = directory();
     const t = trio();

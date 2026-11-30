@@ -202,8 +202,14 @@ async function checkBundle(chain: SigchainName, entity: string, o: KtVerifyOptio
       highest = await o.witness.highest(o.logId);
     } catch (x) {
       // Unreachable (any failure of the transport). A conflict the witness reports is never "offline", nor are
-      // witnesses that answered without vouching for any head (`quorumWitness`: `KtWitnessRequired { stale }`).
-      if (isOwnErrorCode(x, "KtSplitViewDetected") || (isOwnErrorCode(x, "KtWitnessRequired") && (x as { data?: { reason?: string } }).data?.reason === "stale")) throw x;
+      // witnesses that answered without vouching for any head (`quorumWitness`: `KtWitnessRequired { stale }`), nor an
+      // answer that fails authentication (a pinned witness's head without its valid cosignature, `{ cosig }`).
+      if (
+        isOwnErrorCode(x, "KtSplitViewDetected") ||
+        isOwnErrorCode(x, "KtUnauthenticatedHeadError") ||
+        (isOwnErrorCode(x, "KtWitnessRequired") && (x as { data?: { reason?: string } }).data?.reason === "stale")
+      )
+        throw x;
       highest = undefined;
     }
     if (highest === undefined) {
