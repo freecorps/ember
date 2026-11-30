@@ -17,9 +17,9 @@
  */
 import { v } from "@freecorps/ember-values";
 import type { ChannelDefinition } from "@freecorps/ember-server";
-import { invalidInput, isOwnErrorCode } from "../errors.ts";
+import { invalidInput, isOwnErrorCode, ktSplitView } from "../errors.ts";
 import { isKtLogIdShape } from "./core.ts";
-import { isSignedSth, type SignedSth, type WitnessCosig } from "./sth.ts";
+import { isSignedSth, sameKey, type SignedSth, type WitnessCosig } from "./sth.ts";
 import { compareGossip, decodeGossipCosigned, encodeGossip, KT_GOSSIP_CHANNEL } from "./witness.ts";
 
 /** The default payload cap of the gossip channel (8 KiB). */
@@ -108,7 +108,8 @@ export function createKtGossip(channels: KtGossipTransport, o: KtGossipOptions):
   async function send(): Promise<void> {
     if (stopped) return;
     const head = headOf(await o.getSth());
-    if (!head || head.sth.logId !== o.logId) return;
+    // `stop()` may have run while `getSth()` was pending: nothing is published after it.
+    if (stopped || !head || head.sth.logId !== o.logId) return;
     let payload = encodeGossip(head.sth, head.cosig);
     if (payload.length > max) payload = encodeGossip(head.sth);
     if (payload.length > max) return;
@@ -149,8 +150,16 @@ export function createKtGossip(channels: KtGossipTransport, o: KtGossipOptions):
     const theirs = decodeGossipCosigned(data);
     if (!theirs || theirs.sth.logId !== o.logId) return;
     const mine = headOf(await o.getSth());
+    // Every await may have outlived `stop()`: no callback runs after it.
+    if (stopped) return;
     if (!mine) {
       o.onNewerSth?.(theirs.sth, theirs.cosig);
+      return;
+    }
+    // Another log key is a split view on its own, before any proof is asked: a server that refuses the proof cannot
+    // hide it.
+    if (mine.sth.logId === theirs.sth.logId && !sameKey(mine.sth.logKey, theirs.sth.logKey)) {
+      o.onSplitView(ktSplitView("log-key"), theirs.sth);
       return;
     }
     let proof: readonly Uint8Array[] | undefined;
@@ -158,9 +167,10 @@ export function createKtGossip(channels: KtGossipTransport, o: KtGossipOptions):
       try {
         proof = await o.getConsistency(Math.min(mine.sth.treeSize, theirs.sth.treeSize), Math.max(mine.sth.treeSize, theirs.sth.treeSize));
       } catch {
-        // No proof served: nothing can be decided (and nothing is trusted) from this message.
+        // No proof served (same key): nothing can be decided (and nothing is trusted) from this message.
         return;
       }
+      if (stopped) return;
     }
     try {
       const r = compareGossip(mine.sth, theirs.sth, proof);

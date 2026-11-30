@@ -9,12 +9,12 @@ import { generateSigningKeyPair, type SigningKeyPair } from "../src/crypto/index
 import { ktSplitView } from "../src/errors.ts";
 import { consistencyBetween, KT_WITNESS_MAX_BODY_BYTES, sthAt } from "../src/kt/core.ts";
 import { createKtGossip, ktGossipChannel, ktGossipChannelName, type KtGossipTransport } from "../src/kt/gossip.ts";
-import { ktPolicyHash, signWitnessCosig, verifyKtPolicy, verifyWitnessCosig, type SignedSth, type WitnessCosig } from "../src/kt/sth.ts";
+import { ktPolicyHash, signKtPolicy, signWitnessCosig, verifyKtPolicy, verifyWitnessCosig, type SignedSth, type WitnessCosig } from "../src/kt/sth.ts";
 import { verifyUserWithKt } from "../src/kt/verify.ts";
 import { createReferenceWitness, httpWitness, memoryWitnessStorage, quorumWitness, witnessHttpHandler, type KeyTransparencyWitness, type KtQuorumMember } from "../src/kt/witness.ts";
 import { pub, signer } from "./chains.ts";
 import { rejectsWith } from "./helpers.ts";
-import { idpKeys, ktUser, ScriptedLog, T0 } from "./kt-world.ts";
+import { idpKeys, ktUser, newLog, ScriptedLog, T0 } from "./kt-world.ts";
 
 const ana$ = { chain: "user" as const, entity: "ana" };
 const opts = (userId: string) => ({ userId, verificationMode: "tofu-alert" as const });
@@ -155,6 +155,8 @@ function trio() {
       highest: (l) => gate(id, () => w.highest(l)),
       highestCosigned: (l) => gate(id, () => w.highestCosigned!(l)),
       submit: (s) => gate(id, () => w.submit(s)),
+      // A pinned member counts toward a quorum's `submit` only with its cosignature of the head.
+      submitCosigned: (s) => gate(id, () => w.submitCosigned!(s)),
     };
     return { id, witness: client, key: pub(keys[i]!) };
   });
@@ -382,5 +384,221 @@ describe("the gossip channel (#195)", () => {
     await g.announce();
     expect(sent).toBe(1);
     g.stop();
+  });
+});
+
+describe("the review of PR #208, second round", () => {
+  it("verifyKtPolicy / verifyWitnessCosig: a malformed key is false, never a TypeError", async () => {
+    const wk = generateSigningKeyPair("classic");
+    const clock = { now: T0 };
+    const { witness } = keyedWitness("w1", wk, clock);
+    const sp = await witness.signedPolicy!();
+    expect(verifyKtPolicy(sp, pub(wk), { witnessId: "w1" })).toBe(true);
+    const bad = { suite: "classic" } as never;
+    expect(verifyKtPolicy(sp, bad)).toBe(false);
+    expect(verifyKtPolicy({ ...sp, witnessKey: bad }, pub(wk))).toBe(false);
+    expect(verifyKtPolicy({ ...sp, witnessKey: { suite: "nope", publicKey: new Uint8Array(32) } as never }, pub(wk))).toBe(false);
+    const own = signKtPolicy(sp.policy, { witnessId: "w1", key: signer(wk) });
+    expect(verifyKtPolicy(own, { suite: "classic", publicKey: "x" } as never)).toBe(false);
+    const { log } = directory();
+    const { sth, cosig } = await witness.submitCosigned!(log.log.submission(0)!);
+    expect(verifyWitnessCosig(sth, cosig, bad)).toBe(false);
+    expect(verifyWitnessCosig(sth, cosig, null as never)).toBe(false);
+  });
+
+  it("a stored cosignature is reused only under the witness's current id: a new witnessId signs a new one", async () => {
+    const wk = generateSigningKeyPair("classic");
+    const clock = { now: T0 };
+    const storage = memoryWitnessStorage();
+    const mk = (witnessId: string) => createReferenceWitness({ storage, now: () => clock.now, idpKeys, witnessId, witnessKey: signer(wk), cosigRefreshMs: 24 * 60 * 60_000 });
+    const { log } = directory();
+    expect((await mk("w1").submitCosigned!(log.log.submission(0)!)).cosig!.witnessId).toBe("w1");
+    const h = await mk("w2").highestCosigned!("users");
+    expect(h!.cosig!.witnessId).toBe("w2");
+    expect(verifyWitnessCosig(h!.sth, h!.cosig, pub(wk), { witnessId: "w2" })).toBe(true);
+  });
+
+  it("quorumWitness refuses two members pinned to one key, whatever their ids", () => {
+    const t = trio();
+    const twin: KtQuorumMember = { ...t.members[1]!, key: t.members[0]!.key! };
+    expect(() => quorumWitness([t.members[0]!, twin], { threshold: 2 })).toThrow();
+    expect(() => quorumWitness([t.members[0]!, { ...t.members[1]!, id: "w1" }], { threshold: 2 })).toThrow();
+    expect(() => quorumWitness([t.members[0]!, { ...t.members[1]!, key: { suite: "classic" } as never }], { threshold: 2 })).toThrow();
+    expect(() => quorumWitness(t.members, { threshold: 3 })).not.toThrow();
+  });
+
+  it("quorumWitness.highest: heads that conflict are a split view even when too few answered", async () => {
+    const { log } = directory();
+    const fork = log.fork();
+    log.setLinks("user", "bob", 1, ktUser("bob").chain).publish([{ chain: "user", entity: "bob" }], T0 + 1000);
+    fork.setLinks("user", "mallory", 1, ktUser("mallory").chain).publish([{ chain: "user", entity: "mallory" }], T0 + 1000);
+    const t = trio();
+    t.clock.now = T0 + 1000;
+    await t.raw[0]!.submit(log.log.submission(0)!);
+    await t.raw[1]!.submit(fork.log.submission(0)!);
+    t.down.add("w3");
+    // 2 answers of 3 needed: they disagree at one size, which is what is reported (not "unavailable").
+    await rejectsWith(quorumWitness(t.members, { threshold: 3, now: () => t.clock.now }).highest("users"), "KtSplitViewDetected", { reason: "equivocation" });
+    // Across sizes too: a proof that does not join the two heads, with too few answers.
+    fork.setLinks("user", "eve", 1, ktUser("eve").chain).publish([{ chain: "user", entity: "eve" }], T0 + 2000);
+    const t2 = trio();
+    t2.clock.now = T0 + 2000;
+    await t2.raw[0]!.submit(log.log.submission(0)!);
+    await t2.raw[2]!.submit(fork.log.submission(0)!);
+    t2.down.add("w2");
+    const getConsistency = async (_l: string, from: number, to: number) => consistencyBetween(fork.log, from, to);
+    await rejectsWith(quorumWitness(t2.members, { threshold: 3, getConsistency, now: () => t2.clock.now }).highest("users"), "KtSplitViewDetected", { reason: "consistency" });
+    // Heads that agree, too few: unavailable.
+    const t3 = trio();
+    t3.clock.now = T0 + 2000;
+    await t3.raw[0]!.submit(log.log.submission(0)!);
+    t3.down.add("w2");
+    t3.down.add("w3");
+    await rejectsWith(quorumWitness(t3.members, { threshold: 2, now: () => t3.clock.now }).highest("users"), "KtWitnessRequired", { reason: "unavailable" });
+  });
+
+  it("quorumWitness.highest joins any pair of sizes, transitively: 2→4 and 2→6 proven, 4→6 unavailable → the size-2 head", async () => {
+    const { log } = directory();
+    const t = trio();
+    await t.raw[0]!.submit(log.log.submission(0)!);
+    log.setLinks("user", "bob", 1, ktUser("bob").chain).publish([{ chain: "user", entity: "bob" }], T0 + 1000);
+    t.clock.now = T0 + 1000;
+    await t.raw[1]!.submit(log.log.submission(0)!);
+    log.setLinks("user", "carol", 1, ktUser("carol").chain).publish([{ chain: "user", entity: "carol" }], T0 + 2000);
+    t.clock.now = T0 + 2000;
+    await t.raw[2]!.submit(log.log.submission(0)!);
+    expect((await Promise.all(t.raw.map((w) => w.highest("users")))).map((s) => s!.treeSize)).toEqual([2, 4, 6]);
+    const asked: string[] = [];
+    const getConsistency = async (_l: string, from: number, to: number) => {
+      asked.push(`${from}->${to}`);
+      if (from === 4 && to === 6) throw new Error("unavailable");
+      return consistencyBetween(log.log, from, to);
+    };
+    expect((await quorumWitness(t.members, { threshold: 3, getConsistency, now: () => t.clock.now }).highest("users"))!.treeSize).toBe(2);
+    expect(asked).toEqual(expect.arrayContaining(["4->6", "2->4", "2->6"]));
+    // 2 of 3: still size 2 (size 4 has its own witness only: 4→6 is not proven), the highest two vouch for.
+    expect((await quorumWitness(t.members, { threshold: 2, getConsistency, now: () => t.clock.now }).highest("users"))!.treeSize).toBe(2);
+    // A proof of one pair that does not verify is a split view at once.
+    const lying = async (l: string, from: number, to: number) => (from === 2 && to === 4 ? consistencyBetween(log.log, 2, 6) : getConsistency(l, from, to));
+    await rejectsWith(quorumWitness(t.members, { threshold: 3, getConsistency: lying, now: () => t.clock.now }).highest("users"), "KtSplitViewDetected", { reason: "consistency" });
+  });
+
+  it("quorumWitness.submit counts a pinned member only through its verified cosignature of that head", async () => {
+    const { log } = directory();
+    const t = trio();
+    const sub = log.log.submission(0)!;
+    // w3 answers without `submitCosigned` (its plain `submit` admits): not counted.
+    const noCosig: KtQuorumMember = { ...t.members[2]!, witness: { highest: t.members[2]!.witness.highest, submit: t.members[2]!.witness.submit } };
+    await rejectsWith(quorumWitness([t.members[0]!, t.members[1]!, noCosig], { threshold: 3, now: () => t.clock.now }).submit(sub), "KtWitnessRequired", { reason: "unavailable" });
+    // A cosignature by another key, or under another id: not counted.
+    const other = generateSigningKeyPair("classic");
+    const forged = (id: string, key: SigningKeyPair): KtQuorumMember => ({
+      id: "w9",
+      key: t.members[2]!.key!,
+      witness: {
+        highest: t.members[2]!.witness.highest,
+        submit: t.members[2]!.witness.submit,
+        submitCosigned: async (s) => {
+          const sth = await t.raw[2]!.submit(s);
+          return { sth, cosig: signWitnessCosig(sth, { witnessId: id, key: signer(key), timestamp: t.clock.now }) };
+        },
+      },
+    });
+    await rejectsWith(quorumWitness([t.members[0]!, t.members[1]!, forged("w9", other)], { threshold: 3, now: () => t.clock.now }).submit(sub), "KtWitnessRequired", { reason: "unavailable" });
+    await rejectsWith(quorumWitness([t.members[0]!, t.members[1]!, forged("w3", t.keys[2]!)], { threshold: 3, now: () => t.clock.now }).submit(sub), "KtWitnessRequired", { reason: "unavailable" });
+    // Genuine cosignatures from all three: admitted.
+    expect((await quorumWitness(t.members, { threshold: 3, now: () => t.clock.now }).submit(sub)).treeSize).toBe(2);
+    // An unpinned member still counts through its plain `submit`.
+    const plain = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => t.clock.now, idpKeys });
+    expect((await quorumWitness([t.members[0]!, { id: "p1", witness: plain }], { threshold: 2, now: () => t.clock.now }).submit(sub)).treeSize).toBe(2);
+  });
+
+  it("gossip: another log key is a split view even when the server refuses the consistency proof", async () => {
+    const { log } = directory();
+    log.setLinks("user", "bob", 1, ktUser("bob").chain).publish([{ chain: "user", entity: "bob" }], T0 + 1000);
+    const other = newLog("users", generateSigningKeyPair("classic"));
+    other.setLinks("user", "ana", 1, ktUser("ana").chain).publish([ana$], T0);
+    const net = hub();
+    const seen: unknown[] = [];
+    const newer: SignedSth[] = [];
+    const refuse = async () => {
+      throw new Error("no proof");
+    };
+    const mine = createKtGossip(net, { logId: "users", minBroadcastIntervalMs: 0, getSth: () => log.log.state()!.sth, getConsistency: refuse, onSplitView: (e) => seen.push((e as { data?: { reason?: string } }).data?.reason), onNewerSth: (s) => newer.push(s) });
+    const theirs = createKtGossip(net, { logId: "users", minBroadcastIntervalMs: 0, getSth: () => other.state()!.sth, getConsistency: refuse, onSplitView: () => undefined });
+    await theirs.announce();
+    await mine.settled();
+    expect(seen).toContain("log-key");
+    expect(newer).toEqual([]);
+    // The same key, a proof refused: inconclusive (no alarm).
+    const seen2: unknown[] = [];
+    const net2 = hub();
+    const a = createKtGossip(net2, { logId: "users", minBroadcastIntervalMs: 0, getSth: () => log.log.state()!.sth, getConsistency: refuse, onSplitView: (e) => seen2.push(e) });
+    const b = createKtGossip(net2, { logId: "users", minBroadcastIntervalMs: 0, getSth: () => sthAt(log.log, "users", 2), getConsistency: refuse, onSplitView: (e) => seen2.push(e) });
+    await b.announce();
+    await a.announce();
+    await Promise.all([a.settled(), b.settled()]);
+    expect(seen2).toEqual([]);
+    for (const g of [mine, theirs, a, b]) g.stop();
+  });
+
+  it("gossip: nothing is published, and no callback runs, once stop() ran during an await", async () => {
+    const { log } = directory();
+    const fork = log.fork();
+    log.setLinks("user", "bob", 1, ktUser("bob").chain).publish([{ chain: "user", entity: "bob" }], T0 + 1000);
+    fork.setLinks("user", "mallory", 1, ktUser("mallory").chain).publish([{ chain: "user", entity: "mallory" }], T0 + 1000);
+    const net = hub();
+    let sent = 0;
+    const counting: KtGossipTransport = {
+      channel(name, o) {
+        const ch = net.channel(name, o);
+        return { ...ch, publish: (d) => (sent++, ch.publish(d)) };
+      },
+    };
+    // The head is read asynchronously: released by hand.
+    const reads: (() => void)[] = [];
+    const calls: string[] = [];
+    const g = createKtGossip(counting, {
+      logId: "users",
+      minBroadcastIntervalMs: 0,
+      getSth: () => new Promise<SignedSth>((ok) => reads.push(() => ok(log.log.state()!.sth!))),
+      getConsistency: async (from, to) => consistencyBetween(log.log, from, to),
+      onSplitView: () => calls.push("split"),
+      onNewerSth: () => calls.push("newer"),
+    });
+    // A peer's conflicting head arrives while the joining announcement is reading the head.
+    const peer = createKtGossip(net, { logId: "users", minBroadcastIntervalMs: 0, getSth: () => fork.log.state()!.sth, getConsistency: async (f, to) => consistencyBetween(fork.log, f, to), onSplitView: () => undefined });
+    await peer.announce();
+    await new Promise((r) => setTimeout(r, 0));
+    g.stop();
+    while (reads.length > 0) reads.shift()!();
+    await g.settled();
+    await new Promise((r) => setTimeout(r, 0));
+    while (reads.length > 0) reads.shift()!();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sent).toBe(0);
+    expect(calls).toEqual([]);
+    peer.stop();
+    // A consistency proof that resolves after stop(): no callback either.
+    const net2 = hub();
+    let release: (() => void) | null = null;
+    const calls2: string[] = [];
+    const h = createKtGossip(net2, {
+      logId: "users",
+      minBroadcastIntervalMs: 0,
+      getSth: () => sthAt(log.log, "users", 2),
+      getConsistency: (from, to) => new Promise((ok) => (release = () => ok(consistencyBetween(log.log, from, to)))),
+      onSplitView: () => calls2.push("split"),
+      onNewerSth: () => calls2.push("newer"),
+    });
+    const ahead = createKtGossip(net2, { logId: "users", minBroadcastIntervalMs: 0, getSth: () => log.log.state()!.sth, getConsistency: async (f, to) => consistencyBetween(log.log, f, to), onSplitView: () => undefined });
+    await ahead.announce();
+    for (let i = 0; i < 5 && release === null; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(release).not.toBeNull();
+    h.stop();
+    release!();
+    await h.settled();
+    expect(calls2).toEqual([]);
+    ahead.stop();
   });
 });

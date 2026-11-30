@@ -102,6 +102,7 @@ import {
   copySth,
   isLogId,
   isSignedSth,
+  isSuite,
   isWitnessCosig,
   KT_COSIG_MAX_AGE_MS,
   isWitnessId,
@@ -226,7 +227,10 @@ export interface WitnessStorage {
   /**
    * The policy's revision, atomically: the stored one when `hash` (`ktPolicyHash`) is the stored hash, else the stored
    * revision + 1 (1 the first time) recorded with `hash` and `now`. Never goes back, across restarts. Optional: a
-   * storage without it keeps the revision in memory, the witness's clock (ms) as its floor on each change.
+   * storage without it keeps the revision in memory, the witness's clock (ms) as its floor on each change. That is a
+   * weaker guarantee: after a restart the revision only stays monotonic while the witness's clock never goes back (an
+   * unchanged policy is re-issued at the restart's time, a higher revision than before). The reference storages
+   * (`memoryWitnessStorage`, `sqlWitnessStorage`: `kt_w_meta`) implement it and are restart-safe.
    */
   policyRevision?(hash: string, now: number): Promise<{ revision: number; issuedAt: number }>;
 }
@@ -417,7 +421,7 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
   function cosigOf(rec: WitnessLogRecord): WitnessCosig | null {
     if (!wkey) return null;
     const at = now();
-    const fresh = (c: WitnessCosig | undefined) => c !== undefined && isWitnessCosig(c) && sameKey(c.key, wpub!) && at - c.timestamp < refresh && at >= c.timestamp && verifyWitnessCosig(rec.sth, c, wpub!);
+    const fresh = (c: WitnessCosig | undefined) => c !== undefined && isWitnessCosig(c) && sameKey(c.key, wpub!) && at - c.timestamp < refresh && at >= c.timestamp && verifyWitnessCosig(rec.sth, c, wpub!, { witnessId });
     const kept = served.get(rec.logId);
     if (fresh(kept)) return copyCosig(kept!);
     if (fresh(rec.cosig)) return copyCosig(rec.cosig!);
@@ -433,7 +437,8 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
     const hash = ktPolicyHash(p, witnessId, wpub);
     if (!meta || meta.hash !== hash) {
       const at = now();
-      // A storage without `policyRevision` keeps it in memory, with the clock as a floor: a restart never goes back.
+      // A storage without `policyRevision` keeps it in memory, with the clock as a floor: a restart does not go back
+      // as long as the witness's clock does not (weaker than the stored revision; see `WitnessStorage.policyRevision`).
       const r = o.storage.policyRevision ? await o.storage.policyRevision(hash, at) : { revision: Math.max((meta?.revision ?? 0) + 1, at), issuedAt: at };
       meta = { hash, revision: r.revision, issuedAt: r.issuedAt };
     }
@@ -998,18 +1003,24 @@ type Answer = { id: string; sth: SignedSth | null };
 
 /**
  * A witness made of several (#195): `highest` asks every one at once and returns the HIGHEST head at least `threshold`
- * of them vouch for (a witness vouches for its own head and, through a verified consistency proof, for every smaller
- * one). Each answer must be signed by its log key and, for a member with a pinned `key`, cosigned by that key (fresh):
- * an answer that is not is not counted. Any member that reports a split view, two members with another STH at one
- * size, another log key, or heads that a consistency proof does not join, is `KtSplitViewDetected` AT ONCE, whatever
- * the threshold. Fewer than `threshold` answers: `KtWitnessRequired { unavailable }` (what `verifyWithKt` fails closed
- * on in `strict`); enough answers but no head `threshold` of them vouch for: `KtWitnessRequired { stale }`, or null
- * when `threshold` of them never admitted the log. `submit` submits to every member and succeeds when `threshold`
- * admit the head.
+ * of them vouch for (a witness vouches for its own head and, through verified consistency proofs, for every smaller
+ * one: any pair of sizes, transitively). Each answer must be signed by its log key and, for a member with a pinned
+ * `key`, cosigned by that key (fresh): an answer that is not is not counted. Any member that reports a split view, two
+ * members with another STH at one size, another log key, or a consistency proof between two of their heads that does
+ * not verify, is `KtSplitViewDetected` AT ONCE, whatever the threshold and however few answered: the heads that did
+ * answer are compared before anything else. Fewer than `threshold` answers (that agree): `KtWitnessRequired
+ * { unavailable }` (what `verifyWithKt` fails closed on in `strict`); enough answers but no head `threshold` of them
+ * vouch for: `KtWitnessRequired { stale }`, or null when `threshold` of them never admitted the log. `submit`
+ * submits to every member and succeeds when `threshold` admit the head; a member with a pinned `key` counts only
+ * through `submitCosigned` and a cosignature of exactly that head by that key under its id. Members are independent:
+ * two with one id, or two pinned to one key (one key holder counting twice toward `threshold`), are refused.
  */
 export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuorumOptions): KeyTransparencyWitness {
-  const ids = new Set(members.map((m) => m.id));
-  if (!Array.isArray(members) || members.length === 0 || ids.size !== members.length || !members.every((m) => isWitnessId(m.id) && typeof m.witness?.highest === "function")) throw invalidInput("witness", "format");
+  if (!Array.isArray(members) || members.length === 0 || !members.every((m) => typeof m === "object" && m !== null && isWitnessId(m.id) && typeof m.witness?.highest === "function")) throw invalidInput("witness", "format");
+  if (new Set(members.map((m) => m.id)).size !== members.length) throw invalidInput("witness", "format");
+  const pinned = members.flatMap((m) => (m.key === undefined ? [] : [m.key]));
+  if (!pinned.every((k) => typeof k === "object" && k !== null && isSuite(k.suite) && k.publicKey instanceof Uint8Array)) throw invalidInput("witness", "format");
+  for (let i = 0; i < pinned.length; i++) for (let j = i + 1; j < pinned.length; j++) if (sameKey(pinned[i]!, pinned[j]!)) throw invalidInput("witness", "format");
   if (!Number.isSafeInteger(o.threshold) || o.threshold < 1 || o.threshold > members.length) throw invalidInput("witness", "range");
   const clock = o.now ?? (() => Date.now());
   const maxAge = o.maxCosigAgeMs ?? KT_COSIG_MAX_AGE_MS;
@@ -1035,14 +1046,24 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
     if (m.key && !verifyWitnessCosig(r.sth, r.cosig, m.key, { witnessId: m.id, now: clock(), maxAgeMs: maxAge })) return null;
     return { id: m.id, sth: copySth(r.sth) };
   }
+  /** Whether member `m` admitted exactly `sth` (a pinned member: with its fresh cosignature of it). */
+  async function admittedBy(m: KtQuorumMember, sub: KtSubmission): Promise<boolean> {
+    if (!m.key) {
+      const sth = await m.witness.submit(sub);
+      return isSignedSth(sth) && sameSth(sth, sub.sth);
+    }
+    if (!m.witness.submitCosigned) return false;
+    const r = await m.witness.submitCosigned(sub);
+    return typeof r === "object" && r !== null && isSignedSth(r.sth) && sameSth(r.sth, sub.sth) && verifyWitnessCosig(sub.sth, r.cosig, m.key, { witnessId: m.id, now: clock(), maxAgeMs: maxAge });
+  }
   return {
     async highest(logId) {
       if (!isLogId(logId)) throw invalidInput("id", "format");
       const settled = await each((m) => answerOf(m, logId));
       const answers = settled.flatMap((r) => (r.ok && r.value ? [r.value] : []));
-      if (answers.length < o.threshold) throw ktWitness("unavailable");
       const heads = answers.filter((a): a is { id: string; sth: SignedSth } => a.sth !== null);
-      // One log key, one statement per size: else two views of the log, whatever the threshold.
+      // First the heads that did answer, against one another (however few): one log key, one statement per size,
+      // consistency proofs that verify. Else two views of the log, whatever the threshold.
       const first = heads[0]?.sth;
       if (first && heads.some((h) => !sameKey(h.sth.logKey, first.logKey))) throw ktSplitView("log-key");
       const bySize = new Map<number, { sth: SignedSth; n: number }>();
@@ -1052,33 +1073,40 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
         bySize.set(h.sth.treeSize, { sth: g?.sth ?? h.sth, n: (g?.n ?? 0) + 1 });
       }
       const sizes = [...bySize.keys()].sort((a, b) => a - b);
-      // Whether each size is joined to the next by a verified consistency proof (a lag), or not known (no proof).
-      const joined: boolean[] = [];
-      for (let i = 0; i + 1 < sizes.length; i++) {
+      // `reach[i]`: the larger sizes joined to size i by verified consistency proofs, any pair, transitively (a proof
+      // i → j and one j → k join i to k). A pair already joined through another size is not asked again.
+      const reach: Set<number>[] = sizes.map(() => new Set<number>());
+      for (let i = sizes.length - 2; i >= 0; i--) {
         const a = bySize.get(sizes[i]!)!.sth;
-        const b = bySize.get(sizes[i + 1]!)!.sth;
-        let proof: readonly Uint8Array[] | undefined;
-        try {
-          proof = o.getConsistency ? await o.getConsistency(logId, a.treeSize, b.treeSize) : undefined;
-        } catch {
-          proof = undefined;
+        for (let j = i + 1; j < sizes.length; j++) {
+          if (reach[i]!.has(j)) continue;
+          const b = bySize.get(sizes[j]!)!.sth;
+          let proof: readonly Uint8Array[] | undefined;
+          try {
+            proof = o.getConsistency ? await o.getConsistency(logId, a.treeSize, b.treeSize) : undefined;
+          } catch {
+            proof = undefined;
+          }
+          if (proof === undefined) continue;
+          if (!Array.isArray(proof) || !verifyMerkleConsistency(a.treeSize, b.treeSize, a.logRoot, b.logRoot, proof)) throw ktSplitView("consistency");
+          reach[i]!.add(j);
+          for (const k of reach[j]!) reach[i]!.add(k);
         }
-        if (proof === undefined) joined.push(false);
-        else if (!Array.isArray(proof) || !verifyMerkleConsistency(a.treeSize, b.treeSize, a.logRoot, b.logRoot, proof)) throw ktSplitView("consistency");
-        else joined.push(true);
       }
+      // The heads agree: only now may too few answers be "unavailable".
+      if (answers.length < o.threshold) throw ktWitness("unavailable");
       // The highest size `threshold` witnesses vouch for: its own, and every larger one joined to it.
       for (let i = sizes.length - 1; i >= 0; i--) {
         let n = bySize.get(sizes[i]!)!.n;
-        for (let j = i; j + 1 < sizes.length && joined[j]; j++) n += bySize.get(sizes[j + 1]!)!.n;
+        for (const j of reach[i]!) n += bySize.get(sizes[j]!)!.n;
         if (n >= o.threshold) return bySize.get(sizes[i]!)!.sth;
       }
       if (answers.length - heads.length >= o.threshold) return null;
       throw ktWitness("stale");
     },
     async submit(sub) {
-      const settled = await each((m) => m.witness.submit(sub));
-      const admitted = settled.filter((r) => r.ok && isSignedSth(r.value) && sameSth(r.value, sub.sth)).length;
+      const settled = await each((m) => admittedBy(m, sub));
+      const admitted = settled.filter((r) => r.ok && r.value === true).length;
       if (admitted >= o.threshold) return sub.sth;
       const refusal = settled.find((r) => !r.ok && KT_CODES.some((c) => isOwnErrorCode(r.error, c)));
       throw refusal && !refusal.ok ? refusal.error : ktWitness("unavailable");

@@ -163,6 +163,8 @@ export function sameSth(a: SignedSth, b: SignedSth): boolean {
   );
 }
 
+/** Whether `k` has the shape of a signature key (a known suite, public-key bytes); `sameKey` assumes it. */
+const isKeyShape = (k: unknown): k is SignatureKey => typeof k === "object" && k !== null && isSuite((k as { suite?: unknown }).suite) && (k as { publicKey?: unknown }).publicKey instanceof Uint8Array;
 export const sameKey = (a: SignatureKey, b: SignatureKey): boolean => a.suite === b.suite && a.publicKey.length === b.publicKey.length && constantTimeEqual(a.publicKey, b.publicKey);
 
 /** A copy of an STH (fresh byte arrays). */
@@ -327,7 +329,7 @@ export function isWitnessCosig(c: unknown): c is WitnessCosig {
  * `maxSkewMs` ahead (default 5 minutes). Never throws.
  */
 export function verifyWitnessCosig(sth: SignedSth, cosig: unknown, pinned: SignatureKey, o: { witnessId?: string; now?: number; maxAgeMs?: number; maxSkewMs?: number } = {}): cosig is WitnessCosig {
-  if (!isWitnessCosig(cosig) || !isSignedSth(sth) || !sameKey(cosig.key, pinned)) return false;
+  if (!isWitnessCosig(cosig) || !isSignedSth(sth) || !isKeyShape(pinned) || !sameKey(cosig.key, pinned)) return false;
   if (o.witnessId !== undefined && cosig.witnessId !== o.witnessId) return false;
   if (o.now !== undefined) {
     if (cosig.timestamp > o.now + (o.maxSkewMs ?? 5 * 60_000)) return false;
@@ -417,7 +419,7 @@ export function signKtPolicy(policy: KtWitnessPolicy, o: { witnessId?: string; k
  * that id. Never throws.
  */
 export function verifyKtPolicy(sp: KtSignedPolicy, pinned: SignatureKey, o: { witnessId?: string } = {}): boolean {
-  if (typeof sp !== "object" || sp === null || !(sp.sig instanceof Uint8Array) || typeof sp.witnessKey !== "object" || sp.witnessKey === null || !sameKey(sp.witnessKey, pinned)) return false;
+  if (typeof sp !== "object" || sp === null || !(sp.sig instanceof Uint8Array) || !isKeyShape(sp.witnessKey) || !isKeyShape(pinned) || !sameKey(sp.witnessKey, pinned)) return false;
   if (o.witnessId !== undefined && sp.witnessId !== o.witnessId) return false;
   if (sp.witnessId !== undefined && !isWitnessId(sp.witnessId)) return false;
   try {
