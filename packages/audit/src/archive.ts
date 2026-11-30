@@ -32,11 +32,18 @@ export interface R2BucketLike {
   delete?(key: string): Promise<void>;
 }
 
-/** Gzip of one tagged-JSON line per value. */
+/**
+ * Gzip of one tagged-JSON line per value. The gzip header's MTIME (bytes 4–7, which no decompressor reads) holds a
+ * random nonce: R2's etag is the MD5 of the bytes, so two writes of the same rows would otherwise share an etag, and
+ * the conditional writes that fence the archive (`onlyIf.etagMatches` on what one writer wrote or read) could not
+ * tell one writer's object from another's (#207).
+ */
 export async function gzipNdjson(values: readonly unknown[]): Promise<Uint8Array> {
   const text = values.map((x) => encodeJson(x)).join("\n") + "\n";
   const stream = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  const out = new Uint8Array(await new Response(stream).arrayBuffer());
+  if (out.length >= 10 && out[0] === 0x1f && out[1] === 0x8b) crypto.getRandomValues(out.subarray(4, 8));
+  return out;
 }
 
 /** The decompressed NDJSON of an object, as a stream (for an app route that serves an archive). */

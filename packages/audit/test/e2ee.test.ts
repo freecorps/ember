@@ -550,6 +550,26 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(encodeJson(await archived())).not.toContain("DEL-ME");
   });
 
+  test("#207: R2 etags are the MD5 of the bytes (the fake as R2): every archive write still gets its own etag", async () => {
+    const b = memoryBucket();
+    const rows = [{ table: "mail", docId: "m", op: "log", actor: "a", at: 1 }];
+    // The fake gives identical bytes the same etag whatever the metadata, and other bytes another one.
+    const bytes = await gzipNdjson(rows);
+    const e1 = (await b.put("k", bytes, { customMetadata: { purgeGen: "1" } }))!.etag;
+    const e2 = (await b.put("k", bytes, { customMetadata: { purgeGen: "2" } }))!.etag;
+    expect(e2).toBe(e1);
+    // So a conditional write over an identical rewrite still lands, as on R2.
+    expect(await b.put("k", bytes, { onlyIf: { etagMatches: e1 } })).not.toBeNull();
+    // `gzipNdjson` writes unique bytes (a nonce in the gzip header's MTIME) for the same rows: their etags differ,
+    // and both read back as the same rows.
+    const again = await gzipNdjson(rows);
+    expect(again).not.toEqual(bytes);
+    const e3 = (await b.put("k", again))!.etag;
+    expect(e3).not.toBe(e1);
+    expect(await b.put("k", bytes, { onlyIf: { etagMatches: e1 } })).toBeNull();
+    expect(await gunzipNdjson(again)).toEqual(await gunzipNdjson(bytes));
+  });
+
   test("#207: scrubArchives updates the origin shard's batch row via archive shard metadata", async () => {
     const { ember, bucket } = purgeSetup();
     const internalOn = (shard: string, name: string, args: unknown = {}) =>

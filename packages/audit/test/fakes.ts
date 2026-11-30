@@ -1,12 +1,13 @@
-// Test double: an R2 bucket in memory (the part the archive uses), counting its puts. Like R2, every write gets a new
-// etag and a put with `onlyIf.etagMatches` that does not match resolves to null and writes nothing (`conditional:
-// false` ignores the condition, as a bucket without conditional writes would).
+// Test double: an R2 bucket in memory (the part the archive uses), counting its puts. Like R2, an object's etag is the
+// MD5 of its bytes (the same bytes written again, with other metadata, keep the same etag), and a put with
+// `onlyIf.etagMatches` that does not match resolves to null and writes nothing (`conditional: false` ignores the
+// condition, as a bucket without conditional writes would).
+import { createHash } from "node:crypto";
 
 type Obj = { key: string; body: Uint8Array; size: number; etag: string; uploaded: Date; customMetadata: Record<string, string>; httpMetadata: Record<string, string> };
 
 export function memoryBucket(o: { conditional?: boolean } = {}) {
   const objects = new Map<string, Obj>();
-  let etags = 0;
   const toBytes = (v: ArrayBuffer | Uint8Array | string) => (typeof v === "string" ? new TextEncoder().encode(v) : v instanceof Uint8Array ? v : new Uint8Array(v));
   return {
     objects,
@@ -32,7 +33,7 @@ export function memoryBucket(o: { conditional?: boolean } = {}) {
       }
       this.puts++;
       const body = toBytes(value).slice();
-      const obj = { key, body, size: body.byteLength, etag: `e${++etags}`, uploaded: new Date(), customMetadata: p?.customMetadata ?? {}, httpMetadata: p?.httpMetadata ?? {} };
+      const obj = { key, body, size: body.byteLength, etag: createHash("md5").update(body).digest("hex"), uploaded: new Date(), customMetadata: p?.customMetadata ?? {}, httpMetadata: p?.httpMetadata ?? {} };
       objects.set(key, obj);
       return obj;
     },
