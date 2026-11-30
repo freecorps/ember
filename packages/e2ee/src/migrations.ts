@@ -1451,7 +1451,9 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     if (!(bytes instanceof Uint8Array)) throw migrationFailed("files");
     if (appKept && !isSealedFileBlob(bytes)) return id;
     const out = (await o.transport.action(fn("writeFile"), { bytes: await f(new Uint8Array(bytes) as Bytes), sealed })) as string;
-    made.set(docId, [...(made.get(docId) ?? []), out]);
+    const list = made.get(docId);
+    if (list) list.push(out);
+    else made.set(docId, [out]);
     return out;
   };
   /**
