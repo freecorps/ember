@@ -170,9 +170,12 @@ admin vetoes it, any signed link cancels it, the same link appended after the wi
 import { signResetVeto } from "@freecorps/ember-e2ee/sigchain";
 // A chain admin (or whoever holds the org root key), demoted or even removed in Better Auth: reads the held reset...
 const p = await client.query(api.e2ee.pendingReset, {});          // E2ee.orgPendingReset(ctx): signed-in only
-// ...and signs a veto over its hash with their Master Identity Key (its own signing context, never a link's).
-const veto = signResetVeto({ orgId: p.orgId, chainGen: p.chainGen, resetHash: p.hash, time: Date.now(), signer });
-await client.mutation(api.e2ee.vetoReset, { veto });               // E2ee.vetoOrgReset(ctx, veto): no role needed
+// null: no reset held (none, or already vetoed or cancelled): nothing to sign.
+if (p) {
+  // ...and signs a veto over its hash with their Master Identity Key (its own signing context, never a link's).
+  const veto = signResetVeto({ orgId: p.orgId, chainGen: p.chainGen, resetHash: p.hash, time: Date.now(), signer });
+  await client.mutation(api.e2ee.vetoReset, { veto });             // E2ee.vetoOrgReset(ctx, veto): no role needed
+}
 ```
 
 A vetoed reset is remembered (`vetoed_resets`) and the same link is refused for good (`E2eeForbidden { reason:
@@ -198,9 +201,12 @@ not use an email address as `userId`: one can pass 128 bytes (an RFC 5321 addres
 chainGen })`, `E2ee.orgLinksOf(ctx, orgId, { chainGen })`). `loadHistoricalKeyboxes` (`/custody`) walks back from the
 verified generation's `replaces`, verifies each older generation and anchors it on that exact head (another history
 is `E2eeSigchainInvalid { linkage }`), and opens its keyboxes into the keyring. They are for READING only:
-`keyring.resolver({ orgId, chainGen, fallbackOlder: true })` or `e2eeClient({ historicalGenerations: true })`, which
-never marks such a document `"member"`: one opened with an older generation's Scope Key (`scope-aes-gcm`) is
-`provenance: "legacy-import"`, and a zero-access one (`hpke-*`) stays `"zero-access"`, like every HPKE document. Its
+`e2eeClient({ historicalGenerations: true })`, or `keyring.resolver({ orgId, chainGen, fallbackOlder: true })` by hand.
+The resolver falls back to an older generation only for a `(scope, epoch)` the current one does not hold, and epochs
+restart at 1 in every generation: a document sealed under epoch 1 of the old generation resolves to the NEW epoch 1
+key and fails to authenticate (no retry). `historicalGenerations` retries each older generation in turn after such a
+failure (or pass that generation's `chainGen` to `keyring.resolver` yourself), and never marks such a document
+`"member"`: one opened with an older generation's Scope Key (`scope-aes-gcm`) is `provenance: "legacy-import"`, and a zero-access one (`hpke-*`) stays `"zero-access"`, like every HPKE document. Its
 blind indexes are checked under the generation that opened it. Sealing always uses the verified generation.
 
 On the client, everything the server serves is verified before use:

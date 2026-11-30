@@ -85,8 +85,9 @@ bun run test     # codegen, tsc, a suíte workerd (test/*.test.ts) e a do Chromi
   também é TOFU no primeiro contato (com KT, `verifyOrgWithKt` fecha essa porta).
 - **`createOrg` é atômico.** Os 4 elos iniciais (`org_init`, a chave de membro do criador, a época 1, a política) são
   montados e VERIFICADOS no cliente, o keybox da época 1 do criador é selado contra essa cadeia verificada, e uma única
-  mutation (`e2ee.bootstrapOrg`) grava tudo numa transação do shard da org: ou tudo fica, ou nada (rede caída, aba
-  fechada: chame `createOrg` de novo). Depois a cadeia é lida de volta, verificada contra o criador e comparada com a
+  mutation (`e2ee.bootstrapOrg`) grava tudo numa transação do shard da org: ou tudo fica, ou nada (rede caída antes
+  de gravar, aba fechada: chame `createOrg` de novo). Se gravou e só a resposta se perdeu, um novo `createOrg` falha
+  com `E2eeConflict` (a cadeia já tem cabeça): desbloqueie e abra a org com `openOrg(orgId, { creatorUserId })`. Depois a cadeia é lida de volta, verificada contra o criador e comparada com a
   montada, e só então a chave entra no keyring (um `lock()` no meio não instala nada; a org existe e abre depois de um
   desbloqueio).
 - **Retry de ids.** O plugin repete sob um id novo uma escrita desta sessão recusada com `DocumentExists` num id que ele
