@@ -1013,7 +1013,8 @@ export type KtQuorumOptions = {
   /**
    * Per-member deadline for `highest` and `submit` (ms; default `KT_WITNESS_TIMEOUT_MS`): a member that does not
    * settle in time is treated as unavailable so a hanging witness never stalls the quorum; every other member still
-   * runs up to its deadline so a conflicting head is never missed. `highest`'s consistency proofs get the same deadline
+   * runs up to its deadline so a conflicting head is never missed (a member that is itself a quorum: its whole budget,
+   * so its own refusal arrives first). `highest`'s consistency proofs get the same deadline
    * as one phase: a proof that does not come in time leaves its pair unjoined (a proof that comes and does not verify
    * is still a split view).
    */
@@ -1021,6 +1022,11 @@ export type KtQuorumOptions = {
 };
 
 type Answer = { id: string; sth: SignedSth | null };
+
+/** The worst-case time of each quorum's `highest` (its members' deadlines, then its proof phase): what a quorum it is a member of waits. */
+const QUORUM_BUDGET = new WeakMap<KeyTransparencyWitness, number>();
+/** How much longer than a nested quorum's budget a quorum waits for it. */
+const QUORUM_NESTED_MARGIN_MS = 250;
 
 /**
  * A witness made of several (#195): `highest` asks every one at once and returns the HIGHEST head at least `threshold`
@@ -1039,17 +1045,26 @@ type Answer = { id: string; sth: SignedSth | null };
  * two with one id, or two pinned to one key (one key holder counting twice toward `threshold`), are refused. An
  * UNPINNED member is trusted to be the independent witness its id names (nothing proves it): pin every member.
  */
-export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuorumOptions): KeyTransparencyWitness {
-  if (!Array.isArray(members) || members.length === 0 || !members.every((m) => typeof m === "object" && m !== null && isWitnessId(m.id) && typeof m.witness?.highest === "function")) throw invalidInput("witness", "format");
+export function quorumWitness(given: ReadonlyArray<KtQuorumMember>, o: KtQuorumOptions): KeyTransparencyWitness {
+  if (!Array.isArray(given) || given.length === 0 || !given.every((m) => typeof m === "object" && m !== null && isWitnessId(m.id) && typeof m.witness?.highest === "function")) throw invalidInput("witness", "format");
+  if (!given.every((m) => m.key === undefined || (typeof m.key === "object" && m.key !== null && isSuite(m.key.suite) && m.key.publicKey instanceof Uint8Array))) throw invalidInput("witness", "format");
+  // A snapshot of the configuration (members, pinned key bytes, threshold, proof source): the caller changing its own
+  // objects afterwards never weakens the quorum. The witnesses stay by reference (their live state).
+  const members: KtQuorumMember[] = given.map((m) => ({ id: m.id, witness: m.witness, ...(m.key ? { key: { suite: m.key.suite, publicKey: new Uint8Array(m.key.publicKey) } } : {}) }));
+  const threshold = o.threshold;
+  const getConsistency = o.getConsistency;
   if (new Set(members.map((m) => m.id)).size !== members.length) throw invalidInput("witness", "format");
   const pinned = members.flatMap((m) => (m.key === undefined ? [] : [m.key]));
-  if (!pinned.every((k) => typeof k === "object" && k !== null && isSuite(k.suite) && k.publicKey instanceof Uint8Array)) throw invalidInput("witness", "format");
   for (let i = 0; i < pinned.length; i++) for (let j = i + 1; j < pinned.length; j++) if (sameKey(pinned[i]!, pinned[j]!)) throw invalidInput("witness", "format");
-  if (!Number.isSafeInteger(o.threshold) || o.threshold < 1 || o.threshold > members.length) throw invalidInput("witness", "range");
+  if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > members.length) throw invalidInput("witness", "range");
   const clock = o.now ?? (() => Date.now());
   const maxAge = o.maxCosigAgeMs ?? KT_COSIG_MAX_AGE_MS;
   const timeoutMs = o.timeoutMs ?? KT_WITNESS_TIMEOUT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw invalidInput("witness", "range");
+  // A member that is itself a quorum gets its whole budget (its members, then its proofs) plus a margin, so its own
+  // refusal (`stale`) arrives before this quorum gives up on it as unavailable.
+  const deadlineOf = (m: KtQuorumMember) => Math.max(timeoutMs, (QUORUM_BUDGET.get(m.witness) ?? 0) + QUORUM_NESTED_MARGIN_MS);
+  const budget = Math.max(...members.map(deadlineOf)) + timeoutMs;
   /** Runs `task` on every member up to `timeoutMs`; the first split view rejects at once, timed-out members are unavailable. */
   function each<T>(task: (m: KtQuorumMember) => Promise<T>): Promise<({ ok: true; id: string; value: T } | { ok: false; id: string; error: unknown })[]> {
     return new Promise((resolve, reject) => {
@@ -1071,7 +1086,7 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
           out.push(entry);
           if (--left === 0) resolve(out);
         };
-        const timer = setTimeout(() => finish({ ok: false, id: m.id, error: ktWitness("unavailable") }), timeoutMs);
+        const timer = setTimeout(() => finish({ ok: false, id: m.id, error: ktWitness("unavailable") }), deadlineOf(m));
         timers.add(timer);
         Promise.resolve()
           .then(() => task(m))
@@ -1110,7 +1125,7 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
     const r = await m.witness.submitCosigned(sub);
     return typeof r === "object" && r !== null && isSignedSth(r.sth) && sameSth(r.sth, sub.sth) && verifyWitnessCosig(sub.sth, r.cosig, m.key, { witnessId: m.id, now: clock(), maxAgeMs: maxAge });
   }
-  return {
+  const q: KeyTransparencyWitness = {
     async highest(logId) {
       if (!isLogId(logId)) throw invalidInput("id", "format");
       const settled = await each((m) => answerOf(m, logId));
@@ -1139,7 +1154,7 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
       for (let i = sizes.length - 2; i >= 0; i--) for (let j = i + 1; j < sizes.length; j++) pairs.push({ i, j });
       let proofs: (readonly Uint8Array[] | undefined)[];
       try {
-        const ask = o.getConsistency;
+        const ask = getConsistency;
         proofs = ask
           ? await Promise.all(
               pairs.map(({ i, j }) =>
@@ -1167,7 +1182,7 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
       // Too few: a member's refusal is reported as such, never as an outage (`verifyWithKt` never takes it offline):
       // first one to authenticate (a pinned witness's head without its valid cosignature), then a member that answered
       // without vouching for a head (`KtWitnessRequired { stale }`, e.g. a nested quorum); else unavailable.
-      if (answers.length < o.threshold) {
+      if (answers.length < threshold) {
         const failed = settled.flatMap((r) => (r.ok ? [] : [r.error]));
         const stale = (x: unknown) => isOwnErrorCode(x, "KtWitnessRequired") && (x as { data?: { reason?: string } }).data?.reason === "stale";
         throw failed.find((x) => isOwnErrorCode(x, "KtUnauthenticatedHeadError")) ?? failed.find(stale) ?? ktWitness("unavailable");
@@ -1176,19 +1191,21 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
       for (let i = sizes.length - 1; i >= 0; i--) {
         let n = bySize.get(sizes[i]!)!.n;
         for (const j of reach[i]!) n += bySize.get(sizes[j]!)!.n;
-        if (n >= o.threshold) return bySize.get(sizes[i]!)!.sth;
+        if (n >= threshold) return bySize.get(sizes[i]!)!.sth;
       }
-      if (answers.length - heads.length >= o.threshold) return null;
+      if (answers.length - heads.length >= threshold) return null;
       throw ktWitness("stale");
     },
     async submit(sub) {
       const settled = await each((m) => admittedBy(m, sub));
       const admitted = settled.filter((r) => r.ok && r.value === true).length;
-      if (admitted >= o.threshold) return sub.sth;
+      if (admitted >= threshold) return sub.sth;
       const refusal = settled.find((r) => !r.ok && KT_CODES.some((c) => isOwnErrorCode(r.error, c)));
       throw refusal && !refusal.ok ? refusal.error : ktWitness("unavailable");
     },
   };
+  QUORUM_BUDGET.set(q, budget);
+  return q;
 }
 
 /** The oldest cosignature the reference witness serves (a fresh one past it): half of `KT_COSIG_MAX_AGE_MS`, 5 minutes. */

@@ -884,3 +884,46 @@ describe("the review of PR #208, sixth round (unit)", () => {
     expect((await w.policy!()).revision).toBe(next.revision);
   });
 });
+
+describe("the review of PR #208, seventh round (unit)", () => {
+  /** w3 at size 2, w1 and w2 at size 4. */
+  async function apart() {
+    const { ana, log } = directory();
+    const t = trio();
+    await t.raw[2]!.submit(log.log.submission(0)!);
+    log.setLinks("user", "bob", 1, ktUser("bob").chain).publish([{ chain: "user", entity: "bob" }], T0 + 1000);
+    t.clock.now = T0 + 1000;
+    for (const w of t.raw.slice(0, 2)) await w.submit(log.log.submission(0)!);
+    return { ana, log, t };
+  }
+
+  it("quorumWitness snapshots its configuration: a threshold, member list or pinned key changed afterwards changes nothing", async () => {
+    const { t } = await apart();
+    const members = t.members.slice(0, 2).map((m) => ({ ...m, key: { suite: m.key!.suite, publicKey: new Uint8Array(m.key!.publicKey) } }));
+    const o = { threshold: 2, now: () => t.clock.now };
+    const q = quorumWitness(members, o);
+    expect((await q.highest("users"))!.treeSize).toBe(4);
+    t.down.add("w2");
+    o.threshold = 1;
+    members.pop();
+    members[0]!.key.publicKey.fill(0);
+    // Still 2 of 2 under the keys pinned at construction: w2 down is too few.
+    await rejectsWith(q.highest("users"), "KtWitnessRequired", { reason: "unavailable" });
+    t.down.clear();
+    expect((await q.highest("users"))!.treeSize).toBe(4);
+  });
+
+  it("a nested quorum's stale arrives before the outer member deadline (equal timeoutMs, a proof that never settles)", async () => {
+    const { t } = await apart();
+    const never = () => new Promise<readonly Uint8Array[]>(() => undefined);
+    const inner = quorumWitness(t.members, { threshold: 3, getConsistency: never, now: () => t.clock.now, timeoutMs: 50 });
+    await rejectsWith(inner.highest("users"), "KtWitnessRequired", { reason: "stale" });
+    const outer = quorumWitness([{ id: "q", witness: inner }], { threshold: 1, now: () => t.clock.now, timeoutMs: 50 });
+    await rejectsWith(outer.highest("users"), "KtWitnessRequired", { reason: "stale" });
+    // An ordinary member that hangs is still given up on at timeoutMs.
+    const hang: KeyTransparencyWitness = { highest: () => new Promise(() => undefined), submit: () => new Promise(() => undefined) };
+    const started = Date.now();
+    await rejectsWith(quorumWitness([{ id: "h", witness: hang }], { threshold: 1, timeoutMs: 50 }).highest("users"), "KtWitnessRequired", { reason: "unavailable" });
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+});
