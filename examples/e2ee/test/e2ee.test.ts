@@ -193,6 +193,33 @@ describe("an encrypted org on workerd", () => {
     await expect(w.a.me.refreshOrg()).rejects.toThrow(/locked/);
   });
 
+  it("a lock() once createOrg uploaded the links still publishes the creator's keybox: the org opens after an unlock (S4)", async () => {
+    const ana = await signUp("ana");
+    const orgId = await organization(ana);
+    const a = dev(ana);
+    await a.me.onboard({ passphrase: PASSPHRASE });
+    // The lock lands right after the chain is uploaded and verified, before the keybox is published.
+    const verify = a.me.verifyOrg.bind(a.me);
+    a.me.verifyOrg = async (...args: Parameters<typeof verify>) => {
+      const v = await verify(...args);
+      a.me.verifyOrg = verify;
+      a.me.lock();
+      return v;
+    };
+    await expect(a.me.createOrg(orgId)).rejects.toThrow(/locked/);
+    // Nothing installed on this device: no key, no org, the plugin locked.
+    expect(a.me.e2ee.keyring.scopeSecret({ orgId, chainGen: 1, scope: `org:${orgId}`, epoch: 1 })).toBeUndefined();
+    expect(a.me.org).toBeNull();
+    expect(a.me.e2ee.locked).toBe(true);
+    // The creator's keybox is on the server: after an unlock the org opens with its epoch key and writes sealed.
+    await a.me.unlock({ passphrase: PASSPHRASE });
+    await a.me.openOrg(orgId, { creatorUserId: ana.id });
+    const title = marker("after-lock");
+    const id = await a.client.mutation(plain(api.docs.add), { title, body: "sealed" }, { shard: a.me.shard });
+    expect(String(id)).toMatch(/^docs_/);
+    expect(await dump(a.me.shard)).not.toContain(title);
+  });
+
   it("refreshOrg tells the plugin a weakening is confirmed only when the user confirmed it in that call", async () => {
     const w = await encryptedOrg();
     await w.a.me.setPolicy(w.orgId, "all");

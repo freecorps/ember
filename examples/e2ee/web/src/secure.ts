@@ -271,7 +271,11 @@ export class SecureSession {
    * Creates the org's chain (the Better Auth organization must exist, with this user as its owner): `org_init`
    * co-signed by a fresh org root key and the creator, the creator's member key, the org scope's epoch 1 and the
    * signed policy; then the epoch's keybox for the creator. Returns the org's root key id (share it out of band:
-   * members verify the org on first contact with it, `openOrg(orgId, { expectRootKeyId })`).
+   * members verify the org on first contact with it, `openOrg(orgId, { expectRootKeyId })`). A `lock()` once the links
+   * are uploaded still publishes the creator's keybox (sealing needs only the members' public keys; without it the
+   * epoch's secret would be lost and the org could never rotate), installs nothing on this device and fails with
+   * "locked": the org is created, and `openOrg` after an unlock opens its keybox. The epoch's secret and the root's
+   * secret key are zeroized whatever happens.
    */
   async createOrg(orgId: string, o: { suite?: SignatureSuite; modules?: PolicyModules } = {}): Promise<Uint8Array> {
     const suite = o.suite ?? "classic";
@@ -279,39 +283,43 @@ export class SecureSession {
     const me = await this.userChain(this.userId);
     const id = this.need();
     const root = generateSigningKeyPair(suite);
-    const links: SignedLink[] = [];
-    const sign = (event: OrgEvent, signers: LinkSigner[]) => {
-      const prev = links.at(-1);
-      const at = nextPosition(prev ? linkRef(prev, "org") : null);
-      links.push(signLink({ chain: "org", entity: orgId, chainGen: at.chainGen, seq: at.seq, prevHash: at.prevHash, time: Date.now(), event, signers }));
-    };
-    sign({ type: "org_init", orgId, orgRootKey: { suite, publicKey: root.publicKey }, creatorUserId: this.userId, creatorMasterKey: { suite: id.master.suite, publicKey: id.master.publicKey } }, [{ suite, secretKey: root.secretKey }, this.signer]);
-    sign(memberKeyEvent(me, 1), [this.signer]);
     const secret = newScopeSecret();
-    const scope = `org:${orgId}` as const;
-    const kem = kemForSuite(suite);
-    sign({ type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(secret, kem, { orgId, chainGen: 1, scope, epoch: 1 }) }, [this.signer]);
-    sign({ type: "set_policy", enabled: true, modules: o.modules ?? "all", suite, verificationMode: "tofu-alert", adminRecovery: false }, [this.signer]);
-    root.secretKey.fill(0);
-    for (const link of links) await this.client.mutation(api.e2ee.appendOrgLink, { link }, { shard: scope });
-    const v = await this.verifyOrg(orgId, { creatorUserId: this.userId });
-    this.live(gen);
-    this.org = v;
     try {
-      await this.publish(orgId, { scope, epoch: 1, secret });
+      const links: SignedLink[] = [];
+      const sign = (event: OrgEvent, signers: LinkSigner[]) => {
+        const prev = links.at(-1);
+        const at = nextPosition(prev ? linkRef(prev, "org") : null);
+        links.push(signLink({ chain: "org", entity: orgId, chainGen: at.chainGen, seq: at.seq, prevHash: at.prevHash, time: Date.now(), event, signers }));
+      };
+      sign({ type: "org_init", orgId, orgRootKey: { suite, publicKey: root.publicKey }, creatorUserId: this.userId, creatorMasterKey: { suite: id.master.suite, publicKey: id.master.publicKey } }, [{ suite, secretKey: root.secretKey }, this.signer]);
+      sign(memberKeyEvent(me, 1), [this.signer]);
+      const scope = `org:${orgId}` as const;
+      const kem = kemForSuite(suite);
+      sign({ type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(secret, kem, { orgId, chainGen: 1, scope, epoch: 1 }) }, [this.signer]);
+      sign({ type: "set_policy", enabled: true, modules: o.modules ?? "all", suite, verificationMode: "tofu-alert", adminRecovery: false }, [this.signer]);
+      root.secretKey.fill(0);
+      for (const link of links) await this.client.mutation(api.e2ee.appendOrgLink, { link }, { shard: scope });
+      const v = await this.verifyOrg(orgId, { creatorUserId: this.userId });
+      // The creator's keybox under the chain just verified, whatever happened meanwhile (a lock included).
+      await this.publish(orgId, { scope, epoch: 1, secret, org: v });
       // This device keeps the epoch's key (copied into the keyring) without reading its own keybox back, unless the
-      // session was locked meanwhile (the org stays created; `openOrg` after an unlock opens its keybox).
+      // session was locked meanwhile: then nothing is installed here.
       this.live(gen);
+      this.org = v;
       this.e2ee.keyring.addScope({ orgId, chainGen: 1, scope, epoch: 1 }, secret, kem);
+      return new Uint8Array(v.pin.rootKeyId);
     } finally {
       secret.fill(0);
+      root.secretKey.fill(0);
     }
-    return new Uint8Array(this.org.pin.rootKeyId);
   }
 
-  /** Seals a scope secret for the members of the VERIFIED org (all, or `userIds`) and publishes the keyboxes. */
-  async publish(orgId: string, o: { scope: string; epoch: number; secret: Uint8Array; userIds?: string[] }): Promise<number> {
-    const org = this.org?.state.orgId === orgId ? this.org : await this.verifyOrg(orgId);
+  /**
+   * Seals a scope secret for the members of the VERIFIED org (all, or `userIds`) and publishes the keyboxes: `org`
+   * when given (a chain the caller just verified), else the open org or a fresh verification.
+   */
+  async publish(orgId: string, o: { scope: string; epoch: number; secret: Uint8Array; userIds?: string[]; org?: VerifiedOrgChain }): Promise<number> {
+    const org = o.org ?? (this.org?.state.orgId === orgId ? this.org : await this.verifyOrg(orgId));
     const boxes: KeyboxRow[] = await sealForMembers(org, { scope: o.scope, epoch: o.epoch, secret: o.secret, ...(o.userIds ? { userIds: o.userIds } : {}) });
     return (await this.client.mutation(api.e2ee.publishKeyboxes, { boxes }, { shard: `org:${orgId}` as const })) as number;
   }
