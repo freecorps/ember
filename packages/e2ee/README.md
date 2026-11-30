@@ -40,7 +40,7 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/multitab` | `e2eeMultiTab`: one unlock for every tab of an origin, in RAM (`BroadcastChannel`), and `lock()` in all of them. | ~37 KiB gzip |
 | `@freecorps/ember-e2ee/migrations` | Data migrations (`ember e2ee migrate`): `E2eeMigrations` (the app's functions: zero-access server-side `encrypt`, the client runner's batches, `legacy_import` proofs), `runClientMigration` (`decrypt`, `rekey`, `upgrade-pq`, `reshape-fields`, `reseal-scope`), sealed R2 files. | ~60 KiB gzip |
 | `@freecorps/ember-e2ee/react` | `E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, `useE2eeMeta`; TanStack cache purge for `@freecorps/ember-react-query`. | |
-| `@freecorps/ember-e2ee/kt` | Key Transparency for clients: `verifyUserWithKt` / `verifyOrgWithKt` (map proof under a witnessed STH), `httpWitness`, gossip, the formats. | ~45 KiB gzip |
+| `@freecorps/ember-e2ee/kt` | Key Transparency for clients: `verifyUserWithKt` / `verifyOrgWithKt` (map proof under a witnessed STH), `httpWitness` (cosigned heads), `quorumWitness`, gossip (`ktGossipChannel`, `createKtGossip`), the formats. | ~50 KiB gzip |
 | `@freecorps/ember-e2ee/kt/witness` | The reference witness (`createReferenceWitness`, `sqlWitnessStorage` for a Durable Object, `witnessHttpHandler`). | |
 | `@freecorps/ember-e2ee/kt/core` | The log engine over any synchronous store (`MemoryKtLog`, Merkle and SMT blocks). | |
 | `@freecorps/ember-e2ee/component` | Server: `e2eeComponent` (including `vault.*` and, with `config.kt`, `kt.*`) and the app-side `E2ee` helper. | |
@@ -442,8 +442,51 @@ return witnessHttpHandler(w, { base: "/v1", secret: env.EMBER_KT_WITNESS_SECRET 
 - Only your relay submits: `witnessHttpHandler` requires `secret` (or `authorize`), and `kt.submit` sends the secret
   from `ctx.env`. A submission authenticates itself, but the first one for a log id pins its key. Pin the shared
   `users` log's key in advance with `logKeys` (then it is an allowlist); org and per-user logs pin on first use.
-- Clients reach the witness DIRECTLY over TLS (`httpWitness(itsOwnUrl)`), never through a proxy of the app: its
-  `GET /sth` answer is not signed by the witness.
+- Clients reach the witness DIRECTLY over TLS (`httpWitness(itsOwnUrl)`), never through a proxy of the app: a
+  witness without its own key does not sign its `GET /sth` answer. Give it one (`witnessKey`, below) and pin it.
+
+### Phase 2: cosigned heads, several witnesses, gossip, recovery (#195, #203)
+
+```ts
+// The witness with its own key: it cosigns the heads it vouches for and signs its policy (whose `revision` only grows)
+const w = createReferenceWitness({ storage, idpKeys, witnessId: "w1", witnessKey: { suite: "classic", secretKey } });
+
+// The install: several witnesses, each relayed to on its own (`witnessUrl` alone is the witness "default")
+kt: { idpKeys, witnesses: [
+  { id: "w1", url: "https://w1.example.com/v1", key: w1PublicKey },
+  { id: "w2", url: "https://w2.example.org/v1", key: w2PublicKey, secretEnv: "EMBER_KT_WITNESS_SECRET_W2" },
+] }
+
+// Clients: k of n witnesses, each answer cosigned by its pinned key
+const witness = quorumWitness(
+  [{ id: "w1", witness: httpWitness(url1, { witnessKey: w1PublicKey, witnessId: "w1" }), key: w1PublicKey }, /* w2, w3 */],
+  { threshold: 2, getConsistency: (logId, from, to) => client.query(api.kt.consistency, { logId, from, to }) },
+);
+// ...or the witnesses' cosignatures the server bundles with the proofs (no witness reached)
+await verifyOrgWithKt(links, { orgId }, { bundle, logId, verificationMode: "strict", cosigners: [{ id: "w1", key: w1PublicKey }, { id: "w2", key: w2PublicKey }], cosigThreshold: 2 });
+
+// Gossip between members: server channel + client
+defineApp({ channels: { "e2ee-kt:*": ktGossipChannel() } });
+const g = createKtGossip(client, { logId, getSth: () => pinnedSth, getConsistency: (from, to) => ..., onSplitView: (e) => alertUser(e) });
+
+// Operator: put blocked entities back in the queue once the configuration is fixed (also the dashboard's "Unblock & retry")
+await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
+```
+
+- A pinned witness's head must carry its cosignature over exactly that STH, at most 10 minutes old
+  (`maxCosigAgeMs`), and its policy must be signed (`KtUnauthenticatedHeadError { cosig }` / `{ policy }`). The relay
+  orders two readings of a witness's policy by `revision`, never by which one landed last.
+- `quorumWitness` trusts the highest head `threshold` witnesses vouch for; ANY witness that equivocates (another STH
+  at a size, another log key, heads no consistency proof joins) is `KtSplitViewDetected` at once. Witnesses an epoch
+  or two apart are reconciled by the log's consistency proof. Fewer than `threshold` answers: fail closed in `strict`.
+- With several witnesses the batch publishes only what EVERY one of them would admit (the strictest intersection of
+  their policies, after seeing all of them), and one slow witness never holds the relay to the others back.
+- `kt.unblock` deletes only holds (`kt_blocked`), queues the entities and schedules a batch: the batch checks every
+  step again under the policy of now, so a step still invalid is blocked again, never published. A witness policy that
+  relaxes (an issuer key added, `legacyUntil` extended, ...) retries up to 100 blocked entities by itself.
+- A backlog of any size (thousands of links, hybrid signatures) is relayed in bounded submissions: each epoch records
+  its cost and bytes, so a submission stops before an epoch that does not fit without reading it. An epoch over a
+  witness's (lowered) bounds is reported as `config` (`costPerSubmission` / `maxBodyBytes`) in `kt.status`.
 
 ### The install and its witness: one configuration, both sides
 
