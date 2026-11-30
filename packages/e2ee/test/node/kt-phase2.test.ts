@@ -17,7 +17,7 @@ import { createReferenceWitness, memoryWitnessStorage, sqlWitnessStorage, witnes
 
 const KT_WITNESS_MAX_BODY = 32 * 1024 * 1024;
 import { append, makeOrg, pub, signer } from "../chains.ts";
-import { idpKeys, ktUser, newLog, T0 } from "../kt-world.ts";
+import { forgeEpoch, idpKeys, ktUser, newLog, T0 } from "../kt-world.ts";
 import { as, GLOBAL, ORG, relay, SECRET, world, type W } from "./kt-app.ts";
 
 afterEach(() => {
@@ -962,5 +962,32 @@ describe("the review of PR #208, fifth round (the component)", () => {
     const newer = cosig(w.t.now() + 60_000);
     await report({ status: "ok", witnessSize: sth.treeSize, cosig: newer, cosigSize: sth.treeSize });
     expect((await proofOf(w, "ana")).cosigs).toEqual([newer]);
+  }, 60_000);
+});
+
+describe("the review of PR #208, seventh round (the component)", () => {
+  const proofOf = (w: W, userId: string) => w.t.query(w.api.kt.userProof, { userId }, GLOBAL) as Promise<KtProofBundle>;
+
+  it("a witness that acknowledges ANOTHER statement at the submitted size is a divergence, its cosignature never kept", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: "https://w1.test/v1", key: pub(k1) }] }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const W = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => w.t.now(), idpKeys, witnessId: "w1", witnessKey: signer(k1) });
+    const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
+    let forged = 0;
+    vi.stubGlobal("fetch", async (u: string, init?: RequestInit) => {
+      if (!new URL(u).pathname.endsWith("/submit")) return h(new Request(u, init));
+      // The witness (its key) answers with another log's STH at the very size submitted, cosigned.
+      const target = bodyOf(init)!.sth.treeSize;
+      const other = newLog("users");
+      while ((other.state()?.sth.treeSize ?? 0) < target) forgeEpoch(other, [], T0);
+      const sth = other.state()!.sth;
+      forged++;
+      return new Response(encodeJson({ ok: true, sth, cosig: signWitnessCosig(sth, { witnessId: "w1", key: signer(k1), timestamp: w.t.now() }) }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    expect(forged).toBeGreaterThan(0);
+    expect((await status(w)).relay).toMatchObject({ status: "diverged", reason: "equivocation" });
+    expect((await proofOf(w, "ana")).cosigs).toBeUndefined();
   }, 60_000);
 });

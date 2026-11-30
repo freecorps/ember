@@ -1897,6 +1897,13 @@ async function relayTo(c: RelayCtx, root: RootConfig, cfg: KtConfig, wr: KtWitne
           outcome = { status: "refused", code: "KtWitnessRequired", reason: "stale", witnessSize: next, ...seen };
           break;
         }
+        // It acknowledged ANOTHER statement than the one submitted (at its size, or beyond it): a divergence, never
+        // progress, and its cosignature (of that other head) is never kept for this log's.
+        if (!sameStatement(r.sth, sub.sth)) {
+          outcome = next >= sub.sth.treeSize ? { status: "diverged", reason: next > sub.sth.treeSize ? "ahead" : "equivocation", witnessSize: next, ...seen } : { status: "refused", code: "KtWitnessRequired", reason: "stale", witnessSize: next, ...seen };
+          cosig = undefined;
+          break;
+        }
         size = next;
         if (r.cosig) {
           cosig = r.cosig;
