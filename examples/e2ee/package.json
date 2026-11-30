@@ -1,0 +1,43 @@
+{
+  "name": "@freecorps/ember-example-e2ee",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "An end-to-end encrypted org on Ember: sigchains, unlock, encrypted documents and R2 files, zero-access email intake, mixed search, the .e2ee() toggle, O(1) sharing and device pairing.",
+  "scripts": {
+    "dev": "ember dev",
+    "web": "vite web",
+    "build:web": "vite build web",
+    "codegen": "ember codegen",
+    "typecheck": "ember codegen && tsc -b tsconfig.json && tsc -p web/tsconfig.json",
+    "test": "ember codegen && tsc -b tsconfig.json && tsc -p web/tsconfig.json && vitest run && vitest run --config vitest.browser.config.ts",
+    "deploy": "ember deploy --wait"
+  },
+  "dependencies": {
+    "@freecorps/ember-auth": "workspace:*",
+    "@freecorps/ember-client": "workspace:*",
+    "@freecorps/ember-e2ee": "workspace:*",
+    "@freecorps/ember-email": "workspace:*",
+    "@freecorps/ember-react": "workspace:*",
+    "@freecorps/ember-server": "workspace:*",
+    "@freecorps/ember-workpool": "workspace:*",
+    "@sqlite.org/sqlite-wasm": "3.54.1-build1",
+    "better-auth": "~1.7.28",
+    "react": "19",
+    "react-dom": "19"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.5.1",
+    "@cloudflare/workers-types": "^5.20261104.1",
+    "@freecorps/ember-cli": "workspace:*",
+    "@freecorps/ember-example-testing": "workspace:*",
+    "@freecorps/ember-runtime": "workspace:*",
+    "@types/react": "19",
+    "@types/react-dom": "19",
+    "@vitejs/plugin-react": "^5.0.0",
+    "playwright-core": "1.64.1",
+    "vite": "^7.0.0",
+    "wrangler": "^4.157.0"
+  }
+}

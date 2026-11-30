@@ -90,6 +90,36 @@
         "wrangler": "^4.157.0",
       },
     },
+    "examples/e2ee": {
+      "name": "@freecorps/ember-example-e2ee",
+      "version": "0.0.0",
+      "dependencies": {
+        "@freecorps/ember-auth": "workspace:*",
+        "@freecorps/ember-client": "workspace:*",
+        "@freecorps/ember-e2ee": "workspace:*",
+        "@freecorps/ember-email": "workspace:*",
+        "@freecorps/ember-react": "workspace:*",
+        "@freecorps/ember-server": "workspace:*",
+        "@freecorps/ember-workpool": "workspace:*",
+        "@sqlite.org/sqlite-wasm": "3.54.1-build1",
+        "better-auth": "~1.7.28",
+        "react": "19",
+        "react-dom": "19",
+      },
+      "devDependencies": {
+        "@cloudflare/vitest-plugin": "^1.5.1",
+        "@cloudflare/workers-types": "^5.20261104.1",
+        "@freecorps/ember-cli": "workspace:*",
+        "@freecorps/ember-example-testing": "workspace:*",
+        "@freecorps/ember-runtime": "workspace:*",
+        "@types/react": "19",
+        "@types/react-dom": "19",
+        "@vitejs/plugin-react": "^5.0.0",
+        "playwright-core": "1.64.1",
+        "vite": "^7.0.0",
+        "wrangler": "^4.157.0",
+      },
+    },
     "examples/email-lite": {
       "name": "@freecorps/ember-example-email-lite",
       "version": "0.0.0",
@@ -1068,6 +1098,8 @@
     "@freecorps/ember-email": ["@freecorps/ember-email@workspace:packages/email"],
 
     "@freecorps/ember-example-chat": ["@freecorps/ember-example-chat@workspace:examples/chat"],
+
+    "@freecorps/ember-example-e2ee": ["@freecorps/ember-example-e2ee@workspace:examples/e2ee"],
 
     "@freecorps/ember-example-email-lite": ["@freecorps/ember-example-email-lite@workspace:examples/email-lite"],
 

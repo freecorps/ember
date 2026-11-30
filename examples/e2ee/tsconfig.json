@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": ".tsbuild",
+    // Nothing references this project: no declarations (the app's exported functions name the e2ee component's types).
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "emitDeclarationOnly": false,
+    "noEmit": true,
+    "rootDir": "../..",
+    "lib": ["ES2023"],
+    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types"]
+  },
+  "include": ["ember", "test/*.ts", "web/src/secure.ts", "web/src/auth.ts", "../_testing"],
+  "references": [{ "path": "../../packages/client" }, { "path": "../../packages/auth" }, { "path": "../../packages/runtime" }, { "path": "../../packages/server" }, { "path": "../../packages/e2ee" }, { "path": "../../packages/email" }]
+}

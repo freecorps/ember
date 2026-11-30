@@ -269,11 +269,11 @@ A key query that throws fails the delivery before anything is stored, and a retu
 sealer, no files bucket, a sealer error) rejects the message ("Mailbox unavailable"), never stored in clear:
 
 ```ts
-// ember/worker.ts (the entry): the sealer is code, so it is registered, not configured
+// ember/ember.config.ts: the sealer is code, so it is registered, not configured (at module scope: the entry
+// `ember dev` / `ember deploy` generates imports this file; a hand-written Worker entry can register it instead)
 import { setEmailZeroAccess } from "@freecorps/ember-email";
 import { zeroAccessInbound } from "@freecorps/ember-email/e2ee";
 setEmailZeroAccess(zeroAccessInbound());
-// ember.config.ts
 defineApp().use(email, { config: { zeroAccess: { key: createFunctionHandle(internal.mail.zeroAccessKey) } } });
 ```
 

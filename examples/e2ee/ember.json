@@ -1,0 +1,6 @@
+{
+  "project": "ember-example-e2ee",
+  "compatibilityDate": "2026-10-01",
+  "resources": { "files": true },
+  "environments": { "dev": {}, "prod": {} }
+}
