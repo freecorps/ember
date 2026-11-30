@@ -288,30 +288,7 @@ describe("Mira r4733722901 (regression): apply's head after publishLegacy", () =
     for (const d of await all(w)) expect(d._e2ee!.epoch).toBe(2);
   });
 
-  it("several imports in one batch, head threaded from the last append: never stale", async () => {
-    const w = await legacyWorld(2);
-    const base = w.transport();
-    const applies: unknown[] = [];
-    const { concat } = await import("../../src/crypto/bytes.ts");
-    const transport = {
-      ...base,
-      mutation: async (fn: string, x: Record<string, unknown>) => {
-        const r = await base.mutation(fn, x);
-        if (fn === "mig:appendLegacy") {
-          // A second group's import, extending the head the first one returned (as publishLegacy's loop does).
-          const h = r as Head;
-          const tree = legacyImportTree([{ docId: "zz-other", digest: new Uint8Array(32).fill(9) }]);
-          const link = signLink({ chain: "org", entity: "acme", chainGen: h.chainGen, seq: h.seq + 1, prevHash: h.hash, time: Date.now(), event: { type: "legacy_import", table: "notes", scope: "org:acme", epoch: 1, root: tree.root }, signers: [signer(w.ana.master)] });
-          return base.mutation(fn, { ...x, link, keys: concat(...tree.keys) });
-        }
-        if (fn === "mig:apply") applies.push((r as { results: unknown[] }).results);
-        return r;
-      },
-    };
-    const st = await rekey(w, transport);
-    expect(applies.slice(0, 2)).toEqual([["ok"], ["ok"]]);
-    expect(st).toMatchObject({ state: "done", changed: 2 });
-  });
+  // Several imports in one batch: `migrations-round6.test.ts` (r4733948993: two scopes on one page, two real appends).
 
   it("a foreign link after the runner's import, before apply: stale, nothing written", async () => {
     const w = await legacyWorld(1);

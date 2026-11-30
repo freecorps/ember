@@ -128,8 +128,10 @@ describe("PR 7 × PR 6: blind indexes and the epoch guard", () => {
       mutation: async (fn, args) => {
         const a = args as { items?: unknown[]; head?: unknown };
         const batch = fn === "mig:apply" && (a.items?.length ?? 0) > 0;
-        // Every batch names a head (an empty one too: the shard compares it on each).
-        const r = await base.mutation(fn, fn === "mig:apply" && a.head && head === "current" ? { ...a, head: { chainGen: now.chainGen, seq: now.seq, hash: now.head } } : args);
+        // Every batch names a head (an empty one too: the shard compares it on each). "current": the runner claims it
+        // judged the batch there too (`judgedHead`), so only the epoch guard stands in its way.
+        const at = { chainGen: now.chainGen, seq: now.seq, hash: now.head };
+        const r = await base.mutation(fn, fn === "mig:apply" && a.head && head === "current" ? { ...a, head: at, ...("judgedHead" in a ? { judgedHead: at } : {}) } : args);
         if (batch) results.push(...(r as { results: string[] }).results);
         return r;
       },

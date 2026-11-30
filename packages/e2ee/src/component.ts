@@ -1004,6 +1004,19 @@ function chainMoved(db: LooseDb, orgId: string, from: ChainHead, to: ChainHead, 
 }
 
 /**
+ * Whether `at` (the head a client batch was judged at, before its own `legacy_import`s) is `head` (the shard's head
+ * after them) or one of its ancestors in the same generation: one indexed read. The links between the two are the
+ * batch's own imports (each extended the runner's head under the chain's prev-hash check, and `apply` checked `head`
+ * against the shard's in the same transaction), so they are not read.
+ */
+function headAncestor(db: LooseDb, orgId: string, at: ChainHead, head: ChainHead): boolean {
+  if (at.chainGen !== head.chainGen || at.seq > head.seq) return false;
+  if (at.seq === head.seq) return sameBytes(at.hash, head.hash);
+  const row = db.query("org_sigchain").withIndex("by_pos", (q) => q.eq("orgId", orgId).eq("chainGen", at.chainGen).eq("seq", at.seq)).first();
+  return !!row && sameBytes(row.hash as Uint8Array, at.hash);
+}
+
+/**
  * A job that failed at the pass limit starts its next run with a fresh scan (cursor, pass and dirty flag reset;
  * counters and `pending` kept): the cause fixed, a clean pass can then finish it. Any other failure resumes from its
  * cursor.
@@ -1225,8 +1238,11 @@ function rekeyAndMigrationFunctions() {
        * pass was clean (a full read found nothing to do), else the next pass starts from the beginning (a document
        * written behind the cursor, or one that kept changing, is read again), up to `MIGRATION_MAX_PASSES`, then
        * `failed`. `error`: failed (resumable). `head` (a client job): the org head in the batch's transaction, `by` the
-       * runner. Against the head recorded by the previous accepted batch (kept across resumes and takeovers), a move by
-       * anything but `by`'s own `legacy_import`s (`chainMoved`) dirties the pass: what earlier batches judged current
+       * runner; `judgedHead`: the head the batch was judged at, before its own `legacy_import`s (default `head`), an
+       * ancestor of `head` (else the chain moved). Against the head recorded by the previous accepted batch (kept across
+       * resumes and takeovers), a move to `judgedHead` by anything but `by`'s own `legacy_import`s (`chainMoved`, at
+       * most `MIGRATION_MAX_HEAD_GAP` links read) dirties the pass, so a batch's own imports, however many, never
+       * count; `head` is what is recorded for the next batch. What earlier batches judged current
        * is judged again on the next pass; a forced job starts its full re-seal over from the start at once (the next
        * pass, `forcedPass`). Both count towards `MIGRATION_MAX_PASSES`.
        */
@@ -1244,6 +1260,7 @@ function rekeyAndMigrationFunctions() {
           pendingAdd: v.optional(v.array(v.string())),
           pendingRemove: v.optional(v.array(v.string())),
           head: v.optional(v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() })),
+          judgedHead: v.optional(v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() })),
           by: v.optional(v.string()),
         },
         returns: v.object({ ok: v.boolean(), state: v.string() }),
@@ -1255,7 +1272,12 @@ function rekeyAndMigrationFunctions() {
           if (r.state !== "running" || r.run !== a.run) return { ok: false, state: r.state as string };
           const pass = (r.pass as number | undefined) ?? 1;
           const recorded = r.head as ChainHead | undefined;
-          const moved = a.error === undefined && !!recorded && !!a.head && chainMoved(db, r.orgId as string, recorded, a.head, a.by);
+          // The batch is judged at `judgedHead`: its own imports (between that and `head`) are not a move.
+          const judged = a.judgedHead ?? a.head;
+          const moved =
+            a.error === undefined &&
+            !!a.head &&
+            ((a.judgedHead !== undefined && !headAncestor(db, r.orgId as string, a.judgedHead, a.head)) || (!!recorded && chainMoved(db, r.orgId as string, recorded, judged!, a.by)));
           const dirty = ((r.dirty as boolean | undefined) ?? false) || a.dirty === true || moved;
           let state: "running" | "done" | "failed" = a.error !== undefined ? "failed" : "running";
           let error = a.error;

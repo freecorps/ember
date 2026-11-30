@@ -1,6 +1,7 @@
 /**
  * The app of the migration tests over the real engine (`emberTest`): an org `acme` (owner ana, admin of the chain;
- * member bob) with its org scope, a `notes` table (`optional`, files, `scope-aes-gcm` + `hpke-x25519`), the
+ * member bob) with its org scope, a `notes` table (`optional`, files, `scope-aes-gcm` + `hpke-x25519`), a `projects`
+ * table sealed per project (`project:<id>` scopes, created with `createScopes`), the
  * `E2eeMigrations` functions in module `mig` with a workpool for the server-side steps, and the client runner's
  * transport over the harness.
  */
@@ -53,6 +54,7 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
         wkms: (o.wkms ?? ["scope-aes-gcm", "hpke-x25519"]) as never,
         blindIndexes: { title: { field: "title", normalize: "lowercase" } },
       }),
+      projects: defineTable({ project: v.string(), title: v.string() }).e2ee({ mode: "optional", scope: { kind: "project", field: "project" }, fields: ["title"], wkms: ["scope-aes-gcm"] as never }),
     },
   });
   const manifest = e2eeClientManifest(schema.manifest.tables as never, []);
@@ -88,6 +90,10 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
       grantList: queryGeneric({ args: { docId: v.string() }, handler: (ctx: any, x: any) => ctx.runQuery(components.e2ee.grants.forItem, { orgId: "acme", item: { shard: "org:acme", table: "notes", docId: x.docId } }) }),
       grantRows: queryGeneric({ args: { docId: v.string() }, handler: (ctx: any, x: any) => ctx.runQuery(components.e2ee.grants.version, { orgId: "acme", item: { shard: "org:acme", table: "notes", docId: x.docId } }) }),
     },
+    projects: {
+      insert: mutationGeneric({ args: { doc: v.any() }, handler: (ctx: any, x: any) => ctx.db.insert("projects", x.doc) }),
+      all: queryGeneric({ args: {}, handler: (ctx: any) => ctx.db.query("projects").collect() }),
+    },
   };
   const triggers = o.epochGuard ? defineTriggers(e2ee.epochTriggers(schema) as never) : undefined;
   const t = emberTest({ schema, modules, app, replicas, ...(triggers ? { triggers } : {}), now: Date.now() });
@@ -114,9 +120,13 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
   const verified = verify();
   await as("ana").mutation(anyApi.chain.publish as never, { boxes: await sealForMembers(verified, { scope: "org:acme", epoch: 1, secret: secrets.get(1)! }) } as never, ORG as never);
   const kems = new Map<number, "x25519" | "x-wing">();
+  /** The secrets of the `project:<id>` scopes `createScopes` made (epoch 1 each), in every `keyring()`. */
+  const scopeSecrets = new Map<string, Uint8Array>();
+  const scopeRef = (scope: string) => ({ orgId: "acme", chainGen: 1, scope, epoch: 1 });
   const keyring = () => {
     const k = new E2eeKeyring();
     for (const [epoch, s] of secrets) k.addScope(ref(epoch), s, kems.get(epoch) ?? "x25519");
+    for (const [scope, s] of scopeSecrets) k.addScope(scopeRef(scope), s, "x25519");
     return k;
   };
   const hpkeSecret = (epoch = 1) => deriveScopeKeys(secrets.get(epoch)!, "x25519", ref(epoch)).secretKey;
@@ -156,11 +166,27 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
     await appendOrg({ type: "rotate_org_epoch", epoch, publicKey: scopePublicKey(s, kem, ref(epoch)) });
     return epoch;
   };
+  /**
+   * `create_scope` links for `scopes` (each at epoch 1, its secret kept for the keyring), signed in a row from the
+   * server's head (one chain read for all of them).
+   */
+  const createScopes = async (scopes: readonly string[]) => {
+    const st = (await serverOrg()).state;
+    let head = { seq: st.seq, hash: st.head as Uint8Array };
+    for (const scope of scopes) {
+      const s = newScopeSecret();
+      scopeSecrets.set(scope, s);
+      const link = signLink({ chain: "org", entity: "acme", chainGen: st.chainGen, seq: head.seq + 1, prevHash: head.hash, time: Date.now(), event: { type: "create_scope", scope, epoch: 1, publicKey: scopePublicKey(s, "x25519", scopeRef(scope)), corporate: false }, signers: [signer(ana.master)] });
+      const h = (await as("ana").mutation(anyApi.chain.appendOrg as never, { link } as never, ORG as never)) as { seq: number; hash: Uint8Array };
+      head = { seq: h.seq, hash: h.hash };
+    }
+  };
   const api = {
     mig: (name: string) => makeFunctionReference(`mig:${name}`) as never,
     notes: anyApi.notes as Record<string, never>,
+    projects: anyApi.projects as Record<string, never>,
   };
-  return { t, as, ana, bob, cy, org, e2ee, components, manifest, secrets, ref, rotate, appendOrg, verify, serverOrg, pin, keyring, hpkeSecret, transport, api, schema };
+  return { t, as, ana, bob, cy, org, e2ee, components, manifest, secrets, ref, rotate, appendOrg, createScopes, verify, serverOrg, pin, keyring, hpkeSecret, transport, api, schema };
 }
 
 export type MigrationWorld = Awaited<ReturnType<typeof migrationWorld>>;

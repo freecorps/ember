@@ -222,10 +222,15 @@ describe("N3a: the operator's revocations win over the server's grant list", () 
       },
     });
     // Without the operator's list: the replayed row would get the new DEK (what grant-level revocation trusts).
-    await runner(w, "rekey", { transport: transport() }).catch(() => undefined);
+    await expect(runner(w, "rekey", { transport: transport() })).rejects.toMatchObject({ code: "probe" });
+    expect(replies).toHaveLength(1);
     expect(replies[0]!.map((x) => x.gid).sort()).toEqual([toBob.gid, toCy.gid].sort());
+    // Each selector on its own job (`restart`: a forced job is bound to its list, so another list is refused at
+    // `start`): each run reaches the probe, and adds exactly one reply.
     for (const revoke of [[toCy.gid], ["user:cy"]]) {
-      await runner(w, "rekey", { transport: transport(), all: true, grants: { grantor: grantor(w), revoke } }).catch(() => undefined);
+      const before = replies.length;
+      await expect(runner(w, "rekey", { transport: transport(), all: true, restart: true, grants: { grantor: grantor(w), revoke } })).rejects.toMatchObject({ code: "probe" });
+      expect(replies.length).toBe(before + 1);
       expect(replies.at(-1)!.map((x) => x.gid)).toEqual([toBob.gid]);
     }
   });
