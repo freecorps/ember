@@ -265,8 +265,13 @@ async function fileSlots(t: E2eeClientTable, fields: Record<string, unknown>): P
 const isFileRefShape = (s: Shape): boolean => {
   if (s.kind !== "object") return false;
   const f = s.fields;
+  // Only the reference's own fields (CodeRabbit, #207): an object that adds others (an `attachment: v.file()` beside
+  // them) is not one reference, since rotating it (`fileRef`) would drop them. It is walked as any object: its `id` is
+  // then a bare `v.file()`, so an `EMBERF2` object there fails closed instead of losing the extra fields.
+  if (!Object.keys(f).every((k) => FILE_REF_FIELDS.has(k))) return false;
   return f.v?.shape.kind === "literal" && f.v.shape.value === 1 && f.id?.shape.kind === "file" && f.key?.shape.kind === "bytes" && f.fid?.shape.kind === "bytes" && !!f.chunk && !!f.size && !!f.sha256;
 };
+const FILE_REF_FIELDS: ReadonlySet<string> = new Set(Object.keys((e2eeFileRefValidator.shape as Extract<Shape, { kind: "object" }>).fields));
 /** What a file position accepts: a bare `v.file()` id, an `E2eeFileRef`, or both (a union of the two). */
 type FileAccepts = { file: boolean; ref: boolean };
 type FileValue = string | E2eeFileRef;
@@ -308,7 +313,10 @@ async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, or
     case "union": {
       const fileMember = shape.members.some((m) => m.kind === "file");
       const refMember = shape.members.find(isFileRefShape);
-      if (typeof value === "string" && (fileMember || refMember) && isFileRef(value, true)) return fn(value, counter.n++, { file: fileMember, ref: !!refMember });
+      // A string that a non-file member takes (a literal sentinel beside a reference, with no bare `v.file()`: CodeRabbit,
+      // #207) stays that member's; any other id-like string is a file (a bare `EMBERF1` id where a reference fits too).
+      const asOther = typeof value === "string" && !fileMember && shape.members.some((m) => m.kind !== "file" && !isFileRefShape(m) && validate(m, value).ok);
+      if (typeof value === "string" && !asOther && (fileMember || refMember) && isFileRef(value, true)) return fn(value, counter.n++, { file: fileMember, ref: !!refMember });
       if (refMember && isRefValue(value) && validate(refMember, value).ok) return fn(value, counter.n++, { file: fileMember, ref: true });
       const member = shape.members.find((m) => m.kind !== "file" && !isFileRefShape(m) && validate(m, value).ok);
       if (member) return mapFileValues(member, value, fn, counter, true);
@@ -403,9 +411,13 @@ async function migrateFile(mode: FileMode, x: FileValue, accepts: FileAccepts, s
     return io.store(await io.sealF1(plain, slot), true);
   }
   // A reference: fits only where the schema holds one (except `decrypt`, which opens it into plaintext for a bare id).
-  // A reshape keeps a valid reference unchanged (the payload is sealed again; the object and its key do not change).
+  // A reshape keeps a valid reference unchanged (the payload is sealed again; the object and its key do not change),
+  // once its object is checked (CodeRabbit, #207): a truncated or foreign object stops the run, as in every direction.
   if (mode === "reshape") {
     if (!accepts.ref) throw migrationFailed("files");
+    const blob = await io.read(x.id);
+    if (sealedFileFormat(blob) !== "EMBERF2") throw migrationFailed("files");
+    zeroize(await openFileBytes(blob, x, io.provider ? { provider: io.provider } : {}));
     return x;
   }
   if (mode !== "decrypt" && !accepts.ref) throw migrationFailed("files");
@@ -415,6 +427,20 @@ async function migrateFile(mode: FileMode, x: FileValue, accepts: FileAccepts, s
   const plain = await openFileBytes(blob, x, io.provider ? { provider: io.provider } : {});
   if (mode === "decrypt") return io.store(plain, false);
   return toRef(plain, { ...(x.name !== undefined ? { name: x.name } : {}), ...(x.type !== undefined ? { type: x.type } : {}), ...(x.thumb !== undefined ? { thumb: x.thumb } : {}) });
+}
+
+/**
+ * Whether a payload holds a file the schema's positions no longer take as it is: a bare id where only a reference fits
+ * (a `v.file()` field that became an `E2eeFileRef`), or a reference where only a bare id fits. A `reshape-fields` of
+ * a document whose field names did not change (same `fv`) still has its files to convert then (CodeRabbit, #207).
+ */
+async function filesOutOfShape(t: E2eeClientTable, fields: Record<string, unknown>): Promise<boolean> {
+  let out = false;
+  await rewriteFileValues(t, fields, async (x, _slot, accepts) => {
+    if (typeof x === "string" ? !accepts.file : !accepts.ref) out = true;
+    return x;
+  });
+  return out;
 }
 
 /** Best effort, bounded by `ms`: what is still in flight then is left to the file store's GC. */
@@ -1666,16 +1692,20 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // The KEM of the key that sealed it: the current generation's only when that key is the one it is bound to (after
     // a reset an older generation's X25519 epoch can share its number with the current X-Wing one).
     if (o.direction === "upgrade-pq" && !(curWkm === "hpke-x25519" || (curWkm === "scope-aes-gcm" && (epochKem(env.scope, env.epoch) === "x25519" || !(await boundToCurrent(docCtx, env)))))) return null;
-    if (o.direction === "reshape-fields" && env.fv === fv) return null;
+    // Already under this field list: done, unless a file in it no longer fits its position (same names, a `v.file()`
+    // that became an `E2eeFileRef`): then only the files are converted (the app's `reshape` already ran on it).
+    const sameFields = o.direction === "reshape-fields" && env.fv === fv;
+    if (sameFields && !t.files) return null;
     // Opened as the schema says (scope from the document, the table's accepted modes), never as the envelope says.
     const opened = await open(docCtx, env);
+    if (sameFields && !(await filesOutOfShape(t, opened.fields))) return null;
     // The new envelope: a NEW DEK every time (sealEnvelope / sealToPublicKey), under the scope's current epoch.
     let fields = opened.fields;
-    const custom = o.direction === "reshape-fields" && !!o.reshape;
+    const custom = o.direction === "reshape-fields" && !!o.reshape && !sameFields;
     // The slot each file was sealed at, taken from the OLD payload before any reshape (which gets its own copy).
     const slots = await fileSlots(t, opened.fields);
     if (o.direction === "reshape-fields") {
-      fields = o.reshape ? o.reshape(structuredClone(fields), structuredClone(d.doc)) : Object.fromEntries(Object.entries(fields).filter(([k]) => t.fields.includes(k)));
+      fields = custom ? o.reshape!(structuredClone(fields), structuredClone(d.doc)) : Object.fromEntries(Object.entries(fields).filter(([k]) => t.fields.includes(k)));
     }
     let seal: (doc: E2eeDocContext, f: Record<string, unknown>, files?: string[]) => Promise<E2eeEnvelope>;
     let target: E2eeWkm = "scope-aes-gcm";

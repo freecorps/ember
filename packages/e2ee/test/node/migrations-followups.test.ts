@@ -16,7 +16,7 @@ import { fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileR
 import { createGrant, parseGrant, type SignedGrant } from "../../src/grants.ts";
 import { E2eeKeyring, newScopeSecret, scopePublicKey } from "../../src/keys.ts";
 import type { KtResult } from "../../src/kt/verify.ts";
-import { openFileBlob, runClientMigration, sealFileBlob, type ClientMigrationOptions, type E2eeMigrationStatus, type TrustedOrgChain } from "../../src/migrations.ts";
+import { fieldsVersion, openFileBlob, runClientMigration, sealFileBlob, type ClientMigrationOptions, type E2eeMigrationStatus, type TrustedOrgChain } from "../../src/migrations.ts";
 import { collectSigchainPages, linkRef, signingKeyId, verifyOrgSigchain, type SigchainPage, type SignedLink } from "../../src/sigchain.ts";
 import { append, memberKey, pub, signer } from "../chains.ts";
 import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
@@ -327,6 +327,80 @@ describe("#203: EMBERF2 in the client runner (path B)", () => {
     expect(st.lastError).toContain(`file ${refIn.id} of document ${id}`);
     // The original document and its file inventory stay intact.
     expect((await get(w, id))!._e2ee!.files).toEqual([refIn.id]);
+  });
+
+  it("reshape-fields: a reference it keeps is checked first: one whose object is truncated stops the run, naming it (#207)", async () => {
+    const w = await migrationWorld();
+    const s = await sealFileBytes(enc.encode("a file whose object lost its tail"));
+    const truncated = fileRef(s.file, { storageId: await putFile(w, s.sealed.slice(0, s.sealed.length - 16), true), sha256: s.sha256 });
+    const id = await sealedVault(w, 1, async () => ({ fields: { title: "t", doc: truncated }, files: [truncated.id] }));
+    const vt = w.manifest.tables.vault!;
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, fields: [...vt.fields, "note"] } } };
+    await expect(runner(w, "reshape-fields", { manifest: manifest as never })).rejects.toMatchObject({ data: { reason: "files" } });
+    const st = await status(w, "reshape-fields");
+    expect(st.state).toBe("failed");
+    expect(st.lastError).toContain(`file ${truncated.id} of document ${id}`);
+    expect((await get(w, id))!._e2ee!.fv).toBeUndefined();
+  });
+
+  it("reshape-fields: a v.file() field that becomes an E2eeFileRef under the same field names is still converted (#207)", async () => {
+    const w = await migrationWorld();
+    const vt = w.manifest.tables.vault!;
+    const fv = fieldsVersion(vt.fields);
+    // Documents already sealed under this field list (`fv`), one with a bare EMBERF1 id, one with no file.
+    const sealedFv = async (make: (seal: (d: { shard: string; table: string; docId: string }, f: Record<string, unknown>) => Promise<E2eeEnvelope>, docId: string) => Promise<{ fields: Record<string, unknown>; files: string[] }>) => {
+      const id = makeIdMicros("vault", Date.now() * 1000 + Math.floor(Math.random() * 1000), Math.random);
+      const doc = { shard: "org:acme", table: "vault", docId: id };
+      const { fields, files } = await make((d, f) => sealEnvelope({ doc: d, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields: f }), id);
+      await insert(w, { _e2ee: await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields, ...(files.length ? { files } : {}), fv }) }, id);
+      return id;
+    };
+    const id = await sealedFv(async (seal, docId) => {
+      const plain = await putFile(w, await sealFileBlob(enc.encode("same names"), { doc: { shard: "org:acme", table: "vault", docId }, field: "plain", ordinal: 0 }, seal), true);
+      return { fields: { title: "t", plain }, files: [plain] };
+    });
+    const untouched = await sealedFv(async () => ({ fields: { title: "no file" }, files: [] }));
+    const kc = (await get(w, untouched))!._e2ee!.kc;
+    // The new schema: only `plain`'s shape changes (an E2eeFileRef); the field names, so `fv`, stay.
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, plain: vt.files!.doc! } } } };
+    expect(await runner(w, "reshape-fields", { manifest: manifest as never })).toMatchObject({ state: "done", changed: 1 });
+    const f = await openScope(w, (await get(w, id))!, 1);
+    const ref = f.plain as unknown as E2eeFileRef;
+    expect(typeof ref).toBe("object");
+    expect(new TextDecoder().decode(await openFileBytes(await readFile(w, ref.id), ref))).toBe("same names");
+    expect((await get(w, id))!._e2ee!.files).toEqual([ref.id]);
+    // A document whose files already fit is left alone (same envelope).
+    expect((await get(w, untouched))!._e2ee!.kc).toEqual(kc);
+  });
+
+  it("a string a non-file member of a reference union takes (a sentinel) stays that member's, never read as a file (#207)", async () => {
+    const w = await migrationWorld();
+    const sentinel = "a".repeat(32);
+    const vt = w.manifest.tables.vault!;
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, either: { kind: "union", members: [vt.files!.doc!, { kind: "literal", value: sentinel }] } } } } };
+    const id = await sealedVault(w, 1, async () => ({ fields: { title: "t", either: sentinel }, files: [] }));
+    await w.rotate();
+    expect(await runner(w, "rekey", { manifest: manifest as never })).toMatchObject({ state: "done", changed: 1 });
+    const d = (await get(w, id))!;
+    expect(d._e2ee!.epoch).toBe(2);
+    expect((await openScope(w, d, 2)).either).toBe(sentinel);
+    expect(d._e2ee!.files ?? []).toEqual([]);
+  });
+
+  it("an object with the reference's fields plus others is not one reference: never rotated into a reference without them (#207)", async () => {
+    const w = await migrationWorld();
+    const vt = w.manifest.tables.vault!;
+    const refShape = vt.files!.doc! as { kind: "object"; fields: Record<string, unknown> };
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, doc: { kind: "object", fields: { ...refShape.fields, attachment: { shape: { kind: "file" }, optional: true } } } } } } };
+    const ref1 = await upload(w, enc.encode("the main file"));
+    const attachment = await putFile(w, enc.encode("the app's own attachment"));
+    const id = await sealedVault(w, 1, async () => ({ fields: { title: "t", doc: { ...ref1, attachment } }, files: [ref1.id, attachment] }));
+    await w.rotate();
+    // Walked as an object: its `id` is a bare v.file() holding an EMBERF2 object, which fails closed (nothing dropped).
+    await expect(runner(w, "rekey", { manifest: manifest as never })).rejects.toMatchObject({ data: { reason: "files" } });
+    const d = (await get(w, id))!;
+    expect(d._e2ee!.epoch).toBe(1);
+    expect((await openScope(w, d, 1)).doc).toMatchObject({ id: ref1.id, attachment });
   });
 });
 
