@@ -27,7 +27,8 @@ permissions:
   contents: read
 
 env:
-  # The real-Chromium tests (packages/offline/test/browser, packages/e2ee/test/browser, apps/dashboard/test/browser) skip without a browser
+  # The real-Chromium tests (packages/offline/test/browser, packages/e2ee/test/browser, apps/dashboard/test/browser,
+  # examples/e2ee/test/browser) skip without a browser
   # locally; here a missing browser fails. Set for every job: a browser test added to a package outside the `browser`
   # row fails there instead of skipping unnoticed.
   EMBER_REQUIRE_BROWSER: "1"
@@ -69,12 +70,17 @@ jobs:
           - name: e2ee
             browser: true
             run: "bun run --cwd packages/e2ee test"
+          # The e2ee example app: its workerd suite and test/browser (Chromium against the app on Miniflare).
+          - name: e2ee example
+            browser: true
+            run: "bun run --cwd examples/e2ee test"
           # Every workspace not named above.
           - name: rest
             run: >-
               bun run --filter '*'
               --filter '!@freecorps/ember-runtime' --filter '!@freecorps/ember-cli' --filter '!@freecorps/ember-auth'
               --filter '!@freecorps/ember-offline' --filter '!@freecorps/ember-dashboard' --filter '!@freecorps/ember-e2ee'
+              --filter '!@freecorps/ember-example-e2ee'
               test
     steps:
       - uses: actions/checkout@v7

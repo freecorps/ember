@@ -4,8 +4,8 @@ All publishable packages (`packages/*`, not `private`) share one version and are
 `@freecorps` scope: values, server, runtime, client, react, react-query, react-native, push, expo-push, auth, cli (and the components:
 rate-limit, workflows, migrations, workpool, email, agent, presence, flags, webhooks, expo-updates, sentry) and dashboard-sdk.
 The analytics and audit components (`@freecorps/ember-analytics`, `@freecorps/ember-audit`) are published the same way.
-So is `@freecorps/ember-e2ee` (entry points `.`, `/envelope`, `/seal`, `/crypto`, `/sigchain`, `/keys`, `/grants`, `/component`, `/auth`, `/kt`, `/kt/witness`, `/kt/core`, `/custody`, `/custody/worker`, `/pairing`, `/backup`, `/rn`, `/client`, `/multitab`, `/react`, `/blind-index`, `/offline`, `/search`, `/search/worker`).
-`apps/*` are private and never published (the CLI ships a prebuilt copy of the dashboard).
+So is `@freecorps/ember-e2ee` (entry points `.`, `/envelope`, `/seal`, `/crypto`, `/sigchain`, `/keys`, `/grants`, `/component`, `/auth`, `/kt`, `/kt/witness`, `/kt/core`, `/custody`, `/custody/worker`, `/pairing`, `/backup`, `/rn`, `/files`, `/client`, `/multitab`, `/react`, `/migrations`, `/blind-index`, `/offline`, `/search`, `/search/worker`; `bench/` and the tests stay out of the tarball: `files` is `dist` only). Its peers `@freecorps/ember-client`, `@freecorps/ember-react` and `react` are optional (only the client entries need them), `@freecorps/ember-email` and `@freecorps/ember-agent` take it as an optional peer (only their `/e2ee` entries import it), and `@freecorps/ember-presence/e2ee` and `@freecorps/ember-push/sender` do not import it at all (they take keys, not the package): an app without E2EE installs none of it.
+`apps/*` and `examples/*` are private and never published (the CLI ships a prebuilt copy of the dashboard).
 
 ## How the packages are built
 
