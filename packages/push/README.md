@@ -190,7 +190,8 @@ holds the title, subtitle, body and data. It is ported from Freecorps Brigade's 
 >   signature on the device (a sigchain key of `@freecorps/ember-e2ee`).
 > - **Key swap.** The server picks which public key a push is sealed to: a compromised server can register its own key
 >   for a device (or serve it to a sender, `/sender`) and read what is sealed to it from then on. The device registry
->   is the server's own claim, like the directory of `@freecorps/ember-e2ee` before its verifier checks it.
+>   is the server's own claim, like the directory of `@freecorps/ember-e2ee` before its verifier checks it. On the
+>   sender's client, bind the keys to the user's sigchain instead (below: `set_push_key` + `pushKeyVerifier`).
 > - **Replay.** `iat` (seconds) is inside the ciphertext: a device should refuse content much older than the push's
 >   TTL (`isFreshPush(opened, { maxAgeSec })` or `presentEncryptedPush(..., { maxAgeSec })` of
 >   `@freecorps/ember-expo-push`; its iOS Notification Service Extension checks it too, `maxAgeSec`/`skewSec` plugin
@@ -214,8 +215,20 @@ push.send(ctx, [userId], { sealedFor, urgency: "high" });
 push.send(ctx, [userId], wakeUpMessage({ scope: "mailbox:support" }));   // device: wakeUpScope(notification.data)
 ```
 
-Device push keys are P-256 keys the devices registered, served by the server, not in the user's sigchain: this protects
-against APNs/FCM and a server that only reads; a server that actively swaps a key can read what is sealed to it.
+The device push keys the registry serves are the server's word: alone, this protects against APNs/FCM and a server
+that only reads; a server that actively swaps a key can read what is sealed to it. With `@freecorps/ember-e2ee`, bind
+each device's key to its user's sigchain and seal only to keys a VERIFIED chain binds (this package does not depend on
+it: `verify` is any predicate):
+
+```ts
+// device, once its push key exists (ensurePushKey): the Master Identity Key signs the binding (a new key replaces it)
+signLink({ ..., event: { type: "set_push_key", deviceId, pushKey /* 65-byte uncompressed P-256 */ }, signers: [master] });
+// sender: the recipient's chain verified (verifyUserSigchain / verifyUserWithKt), then
+const sealedFor = await sealForDevices(servedKeys, content, { verify: pushKeyVerifier([verifiedChain.state]) });
+```
+
+A key no verified chain binds to an ACTIVE device (the server's own, a revoked device's, another user's) gets no
+envelope: that device shows the fallback text.
 
 ## Tests
 
