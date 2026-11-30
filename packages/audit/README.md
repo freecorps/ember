@@ -94,8 +94,9 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > before a removal can never create the key again, even if it stops right after its write. A purge also writes the
 > shard's pending batch again from the purged rows (`lib.settlePending`) before the archives are scrubbed. An archive
 > written before this release names no shard: the scrub looks for its batch in this shard, the cron's and every shard
-> of `shardKinds`, and writes the shard it finds back; one it cannot find is still scrubbed and counted in
-> `unreconciled` (its dashboard row keeps the old count). A batch row is updated before its archive is rewritten (and removed once its tombstone is written; the next scrub of a
+> of `shardKinds`, and writes the shard it finds back; one it cannot find is still scrubbed, marked and counted
+> in `unreconciled` by every later scrub (a tombstone among them kept) until one finds its batch (add its shard kind
+> to `shardKinds`, or run the scrub on that shard). A batch row is updated before its archive is rewritten (and removed once its tombstone is written; the next scrub of a
 > tombstone removes it again), so a failed update leaves the archive for the next run.
 
 ## Reading

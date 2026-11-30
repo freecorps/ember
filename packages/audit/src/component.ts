@@ -421,6 +421,8 @@ const SCRUB_PUT_TRIES = 5;
  * a tombstone older than `TOMBSTONE_MS`, far past any run's publication window (`ARCHIVE_PUBLISH_MS`).
  */
 const REMOVING_META = "removing";
+/** An archive whose batch row a scrub could not find (it names no shard, and none of the cron's holds its batch). */
+const UNRECONCILED_META = "unreconciled";
 const REMOVED_AT_META = "removedAt";
 const TOMBSTONE_MS = DAY;
 /** How long after it starts an archive run may still write its batch's object (it fails after: the next run does). */
@@ -455,21 +457,31 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
     // only its batch id, found among the install's shards (CodeRabbit, #207) and written into what we write back.
     let origin: Promise<string | undefined> | undefined;
     const originOf = () => (origin ??= meta.shard ? Promise.resolve(meta.shard) : meta.batch ? findOrigin(ctx, meta.batch) : Promise.resolve(undefined));
-    const withOrigin = async (m: Record<string, string>) => {
+    // What we write back names the shard found; one not found leaves the archive marked `unreconciled` (CodeRabbit,
+    // #207), so every later scrub tries its batch row again (and reports it) until one finds it.
+    const withOrigin = async (m: Record<string, string>): Promise<Record<string, string>> => {
       const o = await originOf();
-      return o && !m.shard ? { ...m, shard: o } : m;
+      const { [UNRECONCILED_META]: _mark, ...rest } = m;
+      if (o) return rest.shard ? rest : { ...rest, shard: o };
+      return meta.batch ? { ...rest, [UNRECONCILED_META]: "1" } : rest;
     };
-    const sync = async (count: number, bytes: number, removed: boolean) => {
-      if (!meta.batch) return;
+    /** The batch row updated in its shard; false when no shard holds its batch (reported, never taken as this one's). */
+    const sync = async (count: number, bytes: number, removed: boolean): Promise<boolean> => {
+      if (!meta.batch) return true;
       const o = await originOf();
-      // No shard holds its batch (CodeRabbit, #207): reported (`unreconciled`), never taken as this shard's.
       if (!o) {
         unreconciled = true;
-        return;
+        return false;
       }
       await (o === ctx.shard ? ctx : ctx.onShard(o)).runMutation(archiveScrubbedRef, { batch: meta.batch, count, bytes, removed });
       synced = true;
+      return true;
     };
+    /** The archive's metadata rewritten over the version read (its bytes unchanged): the marker cleared, the shard named. */
+    const clearMark = async () => {
+      await bucket.put(key, new Uint8Array(raw), { httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" }, customMetadata: await withOrigin(meta), ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}) });
+    };
+    const marked = meta[UNRECONCILED_META] === "1";
     let changed = 0;
     const after: AuditEntry[] = [];
     for (const r of before) {
@@ -481,14 +493,21 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
     // may have stopped before it), and, once older than `TOMBSTONE_MS`, the object deleted. The marker is only on the
     // empty object a removal wrote: any later write (an archive run's snapshot) has its own metadata.
     if (!before.length && isArchiveTombstone(meta)) {
-      await sync(0, 0, true);
+      // Never deleted before its batch row is: an unreconciled tombstone stays (and is reported) until a scrub finds it.
+      if (!(await sync(0, 0, true))) return { changed: 0, rewritten: false, removed: false, unreconciled: true };
       const at = Number(meta[REMOVED_AT_META]);
       if (bucket.delete && Number.isFinite(at) && ctx.now - at > TOMBSTONE_MS) await bucket.delete(key);
+      else if (marked) await clearMark();
       return { changed: 0, rewritten: false, removed: false };
     }
     if (!changed) {
       // A write of ours lost and the winner left nothing to purge: the row follows the object as it is.
       if (synced) await sync(before.length, raw.byteLength, false);
+      // An archive whose batch row an earlier scrub could not find (`unreconciled`): tried again, reported until found.
+      else if (marked) {
+        if (!(await sync(before.length, raw.byteLength, false))) return { changed: 0, rewritten: false, removed: false, unreconciled: true };
+        await clearMark();
+      }
       return { changed: 0, rewritten: false, removed: false };
     }
     const removed = !after.length && !!bucket.delete;

@@ -823,6 +823,43 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(batches.page[0]).toMatchObject({ count: 2 });
   });
 
+  test("#207: an unreconciled archive is tried again (and reported) by every later scrub until one finds its batch: mixed archives and tombstones", async () => {
+    const { ember, bucket } = purgeSetup();
+    const internalOn = (shard: string, name: string, args: unknown = {}) =>
+      (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, shard);
+    const batches = async () => ((await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } }, { shard: "org:acme" })) as { page: Array<{ count: number; bytes?: number; key: string }> }).page;
+    // Two legacy archives of org:acme (no `shard`): one mixed (rewritten by the purge), one only `mail` (a tombstone).
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "S-MIXED" }, { shard: "org:acme" });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-MIXED" }, { shard: "org:acme" });
+    await ember.advance(2 * DAY);
+    await internalOn("org:acme", "archive");
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m2", secret: "S-ONLY" }, { shard: "org:acme" });
+    await ember.advance(2 * DAY);
+    await internalOn("org:acme", "archive");
+    for (const [k, o] of [...bucket.objects.entries()]) {
+      const { shard: _s, ...legacy } = o.customMetadata;
+      await bucket.put(k, o.body, { customMetadata: legacy });
+    }
+    const scrub = (shard: string) => internalOn(shard, "scrubArchives", { table: "mail", mode: "delete", fields: ["title"] }) as Promise<{ rewritten: number; removed: number; unreconciled: number }>;
+    // From global:main (org:acme is not among the shards it can search): scrubbed, both unreconciled.
+    expect(await scrub("global:main")).toMatchObject({ rewritten: 1, removed: 1, unreconciled: 2 });
+    expect(encodeJson(await Promise.all([...bucket.objects.values()].map((o) => gunzipNdjson(o.body))))).not.toContain("S-");
+    expect((await batches()).map((b) => b.count).sort()).toEqual([1, 2]);
+    // Again, a day later: nothing left to purge, but both are still unreconciled (reported again; the tombstone kept).
+    await ember.advance(2 * DAY);
+    expect(await scrub("global:main")).toMatchObject({ rewritten: 0, removed: 0, unreconciled: 2 });
+    expect(bucket.objects.size).toBe(2);
+    // From org:acme (it holds their batches): reconciled. The mixed one's row follows its object, the tombstone's row
+    // goes and the tombstone (older than a day) with it; nothing is reported any more.
+    expect(await scrub("org:acme")).toMatchObject({ unreconciled: 0 });
+    const left = [...bucket.objects.values()];
+    expect(left).toHaveLength(1);
+    expect(left[0]!.customMetadata).toMatchObject({ shard: "org:acme" });
+    expect(left[0]!.customMetadata.unreconciled).toBeUndefined();
+    expect(await batches()).toEqual([expect.objectContaining({ count: 1, bytes: left[0]!.size })]);
+    expect(await scrub("global:main")).toMatchObject({ unreconciled: 0 });
+  });
+
   test("#207: scrubArchives updates the origin shard's batch row via archive shard metadata", async () => {
     const { ember, bucket } = purgeSetup();
     const internalOn = (shard: string, name: string, args: unknown = {}) =>
