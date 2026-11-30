@@ -275,7 +275,10 @@ export class SecureSession {
    * are uploaded still publishes the creator's keybox (sealing needs only the members' public keys; without it the
    * epoch's secret would be lost and the org could never rotate), installs nothing on this device and fails with
    * "locked": the org is created, and `openOrg` after an unlock opens its keybox. The epoch's secret and the root's
-   * secret key are zeroized whatever happens.
+   * secret key are zeroized whatever happens. Any other failure once a link is on the server and before the keybox is
+   * stored (the network dropped, the tab closed) leaves the org half-provisioned: its chain without an epoch-1 keybox,
+   * and a new `createOrg` starts at genesis again, which the server refuses. That rejects with a "half-provisioned"
+   * error (recovery is out of this example's scope: README, "Limites").
    */
   async createOrg(orgId: string, o: { suite?: SignatureSuite; modules?: PolicyModules } = {}): Promise<Uint8Array> {
     const suite = o.suite ?? "classic";
@@ -284,6 +287,9 @@ export class SecureSession {
     const id = this.need();
     const root = generateSigningKeyPair(suite);
     const secret = newScopeSecret();
+    // Links the server took, and whether the creator's keybox is stored (between the two: half-provisioned).
+    let sent = 0;
+    let boxed = false;
     try {
       const links: SignedLink[] = [];
       const sign = (event: OrgEvent, signers: LinkSigner[]) => {
@@ -298,16 +304,23 @@ export class SecureSession {
       sign({ type: "rotate_org_epoch", epoch: 1, publicKey: scopePublicKey(secret, kem, { orgId, chainGen: 1, scope, epoch: 1 }) }, [this.signer]);
       sign({ type: "set_policy", enabled: true, modules: o.modules ?? "all", suite, verificationMode: "tofu-alert", adminRecovery: false }, [this.signer]);
       root.secretKey.fill(0);
-      for (const link of links) await this.client.mutation(api.e2ee.appendOrgLink, { link }, { shard: scope });
+      for (const link of links) {
+        await this.client.mutation(api.e2ee.appendOrgLink, { link }, { shard: scope });
+        sent++;
+      }
       const v = await this.verifyOrg(orgId, { creatorUserId: this.userId });
       // The creator's keybox under the chain just verified, whatever happened meanwhile (a lock included).
       await this.publish(orgId, { scope, epoch: 1, secret, org: v });
+      boxed = true;
       // This device keeps the epoch's key (copied into the keyring) without reading its own keybox back, unless the
       // session was locked meanwhile: then nothing is installed here.
       this.live(gen);
       this.org = v;
       this.e2ee.keyring.addScope({ orgId, chainGen: 1, scope, epoch: 1 }, secret, kem);
       return new Uint8Array(v.pin.rootKeyId);
+    } catch (e) {
+      if (sent > 0 && !boxed) throw new Error(`org ${orgId} is half-provisioned: ${sent} of its chain's links are on the server, the creator's keybox is not (${(e as Error)?.message ?? String(e)})`, { cause: e });
+      throw e;
     } finally {
       secret.fill(0);
       root.secretKey.fill(0);

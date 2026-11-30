@@ -79,6 +79,12 @@ bun run test     # codegen, tsc, a suíte workerd (test/*.test.ts) e a do Chromi
   chave raiz (o link de convite que a página mostra ao criar a org: `#org=<id>&root=<hex>`) ou o criador; a página usa o
   dono da org no Better Auth como criador quando não há link, e a Master Key dele vem da cadeia de usuário dele, que
   também é TOFU no primeiro contato (com KT, `verifyOrgWithKt` fecha essa porta).
+- **`createOrg` não se recupera de uma interrupção no meio.** Os links da cadeia sobem um a um e o keybox do criador
+  (época 1) só é gravado depois. Uma falha nesse intervalo (rede, aba fechada; um `lock()` não: o keybox sai assim
+  mesmo) deixa a org meio provisionada: a cadeia no servidor sem o keybox da época 1, e um novo `createOrg` recomeça do
+  `org_init`, que o servidor recusa (a cadeia já tem gênese). O `createOrg` rejeita então com um erro
+  `half-provisioned`, que a página mostra. Recuperar (retomar da cabeça verificada e selar uma época nova, ou apagar a
+  org) fica fora do escopo deste exemplo.
 - **Retry de ids.** O plugin repete sob um id novo uma escrita desta sessão recusada com `DocumentExists` num id que ele
   gerou (até 3 vezes, também na fila offline da sessão). Uma mutation restaurada do storage depois de um restart não é
   repetida assim: ela chega ao `onRestoredMutationResult` com o erro.

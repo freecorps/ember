@@ -220,6 +220,23 @@ describe("an encrypted org on workerd", () => {
     expect(await dump(a.me.shard)).not.toContain(title);
   });
 
+  it("createOrg interrupted after the links and before the keybox: a half-provisioned error, and a new createOrg is refused (README, Limites)", async () => {
+    const ana = await signUp("ana");
+    const orgId = await organization(ana);
+    const a = dev(ana);
+    await a.me.onboard({ passphrase: PASSPHRASE });
+    const publish = a.me.publish.bind(a.me);
+    a.me.publish = async () => {
+      a.me.publish = publish;
+      throw new Error("network dropped");
+    };
+    await expect(a.me.createOrg(orgId)).rejects.toThrow(/half-provisioned: 4 of its chain's links are on the server, the creator's keybox is not \(network dropped\)/);
+    // Nothing installed here, and the chain cannot start over (out of the example's scope).
+    expect(a.me.org).toBeNull();
+    await expect(a.me.createOrg(orgId)).rejects.toThrow();
+    await expect(a.me.createOrg(orgId)).rejects.not.toThrow(/half-provisioned/);
+  });
+
   it("refreshOrg tells the plugin a weakening is confirmed only when the user confirmed it in that call", async () => {
     const w = await encryptedOrg();
     await w.a.me.setPolicy(w.orgId, "all");
