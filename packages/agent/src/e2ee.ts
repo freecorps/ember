@@ -21,18 +21,21 @@ import { openEnvelope } from "@freecorps/ember-e2ee";
 import { sealToPublicKey } from "@freecorps/ember-e2ee/seal";
 import type { ActionCtx } from "@freecorps/ember-server";
 import type { ZeroAccessHistory, ZeroAccessKey, ZeroAccessSealError } from "./agent.ts";
-import type { MessagePart, MessageRole } from "./component.ts";
+import type { MessagePart, MessageRole, Unsealable } from "./component.ts";
 
 /** `AgentOptions.zeroAccessHistory`: `key` gives the thread's scope public key (null: that turn stays in clear). */
 export function zeroAccessHistory(o: {
   key: (ctx: ActionCtx, thread: { threadId: string; userId?: string }) => Promise<ZeroAccessKey | null> | ZeroAccessKey | null;
-  /** Each sealing failure (`ZeroAccessHistory.onSealError`): a hook error, a component error, messages too large to seal. */
+  /** Each sealing failure (`ZeroAccessHistory.onSealError`): a hook error, a component error, messages that could not be sealed. */
   onSealError?: (e: ZeroAccessSealError) => void;
+  /** `ZeroAccessHistory.maxRunMs`: a run streaming for longer is taken as dead (default 1 hour). */
+  maxRunMs?: number;
 }): ZeroAccessHistory {
   return {
     key: o.key,
     seal: ({ doc, key, fields, files }) => sealToPublicKey({ doc, scope: key.scope, epoch: key.epoch, wkm: key.wkm, publicKey: key.publicKey, fields, files }),
     ...(o.onSealError ? { onSealError: o.onSealError } : {}),
+    ...(o.maxRunMs !== undefined ? { maxRunMs: o.maxRunMs } : {}),
   };
 }
 
@@ -42,10 +45,10 @@ export function zeroAccessHistory(o: {
  * client expects for the thread (from its own context, never from the envelope). Only `hpke-*` opens.
  */
 export async function openAgentMessage(
-  message: { _id: string; sealed?: unknown; role?: MessageRole; parts?: MessagePart[]; unsealable?: "too-large" },
+  message: { _id: string; sealed?: unknown; role?: MessageRole; parts?: MessagePart[]; unsealable?: Unsealable },
   o: { key: E2eeOpenKey | E2eeKeyResolver; scope: string; shard: string; table?: string },
-): Promise<{ role: MessageRole; parts: MessagePart[]; text: string; error?: string; unsealable?: "too-large"; provenance: "zero-access" }> {
-  // A message too large to seal had its content dropped (`AgentMessage.unsealable`): nothing to open, a placeholder
+): Promise<{ role: MessageRole; parts: MessagePart[]; text: string; error?: string; unsealable?: Unsealable; provenance: "zero-access" }> {
+  // A message that could not be sealed (too large, or file ids an envelope refuses) had its content dropped (`AgentMessage.unsealable`): nothing to open, a placeholder
   // (its file parts, empty text) the UI shows as such.
   if (message.unsealable !== undefined && message.sealed === undefined) {
     return { role: message.role ?? "assistant", parts: (message.parts ?? []).filter((p) => p.type === "file"), text: "", unsealable: message.unsealable, provenance: "zero-access" };

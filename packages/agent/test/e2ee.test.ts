@@ -434,12 +434,17 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     const log = console.error;
     console.error = (...a: unknown[]) => void errors.push(a.join(" "));
     try {
-      await expect(h.tick()).rejects.toThrow("finishStep rpc lost");
+      // A step mutation that throws fails its step through `fail` (S2 of the fifth round: never left streaming), as a
+      // model error does: the generation failed without throwing, and the seal after it stays best effort.
+      await h.tick();
     } finally {
       console.error = log;
       boom = false;
     }
     expect(errors.join("\n")).toContain("key service down");
+    const failed = h.sql(`SELECT "status", "error" FROM "agent$messages" WHERE "role" = 'assistant' AND "status" = 'failed'`) as Array<{ error: string }>;
+    expect(failed.map((r) => r.error)).toEqual(["finishStep rpc lost"]);
+    expect(h.sql(`SELECT count(*) AS n FROM "agent$messages" WHERE "status" IN ('pending', 'streaming')`)).toEqual([{ n: 0 }]);
   });
 
   test("sealTurn skips a message whose content changed after turnToSeal (same text and part count)", async () => {

@@ -5,7 +5,7 @@
 import { createFunctionHandle, internalActionGeneric, isE2eeEnvelope, v, type ActionCtx, type ArgsType, type ArgsValidator, type FileId, type FunctionReference, type PaginationOpts, type RegisteredAction } from "@freecorps/ember-server";
 import { isValidator, toJsonSchema, withDefaults, type GenericValidator, type Visibility } from "@freecorps/ember-values";
 import { aiSdk, isLanguageModel, type LanguageModelLike } from "./ai-sdk.ts";
-import { SEAL_TOO_LARGE, type AgentMessage, type AgentThread, type ContextMessage, type MessagePart, type MessageRole, type StreamDelta, type Usage } from "./component.ts";
+import { SEAL_FILES, SEAL_TOO_LARGE, type AgentMessage, type AgentThread, type ContextMessage, type MessagePart, type MessageRole, type StreamDelta, type Unsealable, type Usage } from "./component.ts";
 import { withRetry, type AgentModel, type ModelMessage, type ModelPart, type ModelToolSpec, type RetryOptions } from "./model.ts";
 import { generateObject, type GenerateObjectOptions, type GenerateObjectResult, type ObjectSchema, type SchemaType } from "./object.ts";
 
@@ -16,8 +16,8 @@ type Page<T> = { page: T[]; isDone: boolean; continueCursor: string };
 type PromptArg = { role?: "user" | "assistant" | "tool" | "system"; parts: MessagePart[]; metadata?: unknown };
 type GenerateArg = { action: string; onUsage?: string; agentName?: string };
 type Started = { runId: string; threadId: string; userId?: string; agentName?: string; context: ContextMessage[] };
-/** What `turnToSeal` returns: a batch of a thread's finished messages in clear (`unsealable`: too large to seal, no content). */
-type SealBatch = { threadId: string; userId?: string; table: string; messages: Array<{ _id: string; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: "too-large" }>; more: boolean };
+/** What `turnToSeal` returns: a batch of a thread's finished messages in clear (`unsealable`: cannot be sealed, no content). */
+type SealBatch = { threadId: string; userId?: string; table: string; messages: Array<{ _id: string; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: Unsealable }>; more: boolean };
 
 /** What `components.<name>` of the agent component looks like (structural: any install name works). */
 export interface AgentComponentApi {
@@ -38,8 +38,9 @@ export interface AgentComponentApi {
     finishStep: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; usage?: Usage; finishReason?: string; model?: string; provider?: string; zeroAccess?: boolean }, { ok: boolean; toolMessageId?: string; failed?: true }>;
     toolResults: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; next: boolean; model?: string; zeroAccess?: boolean }, { ok: boolean; nextMessageId?: string; failed?: true }>;
     fail: Ref<"mutation", { messageId: string; runId: string; error: string; usage?: Usage; model?: string; provider?: string; zeroAccess?: boolean }, boolean>;
-    turnToSeal: Ref<"query", { messageId: string }, SealBatch | null>;
-    sealTurn: Ref<"mutation", { items: Array<{ id: string; hash: string; sealed?: unknown; unsealable?: "too-large" }> }, { sealed: number; dropped: string[] }>;
+    turnToSeal: Ref<"query", { messageId: string; skip?: string[] }, SealBatch | null>;
+    sealTurn: Ref<"mutation", { items: Array<{ id: string; hash: string; sealed?: unknown; unsealable?: Unsealable }> }, { sealed: number; dropped: string[] }>;
+    expireRuns: Ref<"mutation", { messageId: string; maxRunMs: number; zeroAccess?: boolean }, number>;
   };
 }
 
@@ -153,6 +154,13 @@ export const DEFAULT_MAX_CHARS = 4000;
 
 /** `sealTurn`: at most this many batches of `turnToSeal` per call (a long thread in clear is sealed over runs). */
 const SEAL_ROUNDS = 20;
+/**
+ * `sealTurn`: at most this many messages the seal hook could not seal are skipped in one call (`turnToSeal`'s `skip`,
+ * N2, at most 50 there): past that the call stops.
+ */
+const SEAL_SKIP = 50;
+/** Default `ZeroAccessHistory.maxRunMs`: a run streaming for longer is taken as dead (`expireRuns`). */
+export const DEFAULT_MAX_RUN_MS = 60 * 60_000;
 
 /**
  * Errors thrown by the app's own `zeroAccessHistory` hooks (`key`, `seal`) during `sealTurn`: after a successful
@@ -172,12 +180,17 @@ const fromHook = async <T>(p: () => Promise<T> | T): Promise<T> => {
   }
 };
 /**
- * What a `seal` hook must return: a structurally valid `hpke-*` envelope for the thread's key (scope, epoch, mode).
- * Checked in the action, so a broken hook is the hook's error (the action's), not a component error after it.
+ * What a `seal` hook must return: a structurally valid `hpke-*` envelope for the thread's key (scope, epoch, mode)
+ * that binds exactly the message's file ids (`files`: the same set, N3 of the fifth round; an envelope without them
+ * would leave the files' refcounts to parts the envelope does not vouch for). Checked in the action, so a broken
+ * hook is the hook's error (the action's), not a component error after it.
  */
-function checkSealed(e: unknown, key: ZeroAccessKey): void {
-  if (!isE2eeEnvelope(e) || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768") || e.wkm !== key.wkm || e.scope !== key.scope || e.epoch !== key.epoch) {
-    throw new Error(`agent: zeroAccessHistory.seal must return an hpke-* E2eeEnvelope sealed to the thread's key (${key.wkm}, ${key.scope}, epoch ${key.epoch})`);
+function checkSealed(e: unknown, key: ZeroAccessKey, files: readonly string[]): void {
+  const want = new Set(files);
+  const got: readonly string[] | undefined = isE2eeEnvelope(e) ? (e.files ?? []) : undefined;
+  const sameFiles = got !== undefined && got.length === want.size && new Set(got).size === got.length && got.every((f) => want.has(f));
+  if (!isE2eeEnvelope(e) || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768") || e.wkm !== key.wkm || e.scope !== key.scope || e.epoch !== key.epoch || !sameFiles) {
+    throw new Error(`agent: zeroAccessHistory.seal must return an hpke-* E2eeEnvelope sealed to the thread's key (${key.wkm}, ${key.scope}, epoch ${key.epoch}) binding the message's file ids`);
   }
 }
 /** The prefix of every sealing failure this module logs (`zeroAccessHistory`): grep for it, or pass `onSealError`. */
@@ -212,12 +225,19 @@ export interface ZeroAccessHistory {
    * Called once per sealing failure of `sealTurn` (besides the `agent: zero-access seal failed` log line), so a failure
    * that repeats is seen: `"hook"` (`key` or `seal` threw, or `seal` returned no valid `hpke-*` envelope: those messages
    * stay in clear, the rest of the batch is sealed, the action then fails), `"component"` (the component's query or
-   * mutation threw: logged only after a successful generation) and `"too-large"` (messages whose sealed form could not
-   * fit: their content was dropped, `unsealable`). A throw of this callback is logged and ignored.
+   * mutation threw: logged only after a successful generation), `"too-large"` (messages whose sealed form could not
+   * fit) and `"files"` (messages whose file ids an envelope cannot bind: more than 256 distinct, or one it refuses):
+   * the content of those two was dropped (`unsealable`). A throw of this callback is logged and ignored.
    */
   onSealError?(e: ZeroAccessSealError): void;
+  /**
+   * A run still streaming this long after it started is taken as dead (its action was evicted or crashed) and its
+   * steps aborted before the thread is sealed (`expireRuns`), so its turn does not stay in clear. Default
+   * `DEFAULT_MAX_RUN_MS` (1 hour): keep it above the longest run you expect (all its steps and tool calls).
+   */
+  maxRunMs?: number;
 }
-export type ZeroAccessSealError = { reason: "hook" | "component" | "too-large"; error: unknown; threadId?: string; messageIds: string[] };
+export type ZeroAccessSealError = { reason: "hook" | "component" | Unsealable; error: unknown; threadId?: string; messageIds: string[] };
 export type ZeroAccessKey = { scope: string; epoch: number; wkm: "hpke-x25519" | "hpke-x25519-mlkem768"; publicKey: Uint8Array };
 
 export class Agent {
@@ -417,27 +437,52 @@ export class Agent {
         console.error(`agent: zeroAccessHistory.onSealError threw: ${errorText(e)}`);
       }
     };
-    /** Reports a failure that stops this call, then throws it (`run` decides whether it is the action's). */
+    // Messages the seal hook could not seal in this call: reported once, skipped by the next batches (N2), and the
+    // first one's error thrown at the end, once the rest of the thread is written.
+    const skip: string[] = [];
+    let hookFailure: { error: unknown } | null = null;
+    /**
+     * Reports a failure that stops this call, then throws it (`run` decides whether it is the action's). After a
+     * message the seal hook could not seal (`hookFailure`, below), a component failure is logged and the hook's error
+     * thrown instead: it stays the action's error.
+     */
     const stop = (reason: "hook" | "component", error: unknown, messageIds: string[]): never => {
       report(reason, error, messageIds);
+      if (reason === "component" && hookFailure) {
+        console.error(`${SEAL_LOG}: ${errorText(error)}`);
+        throw hookFailure.error;
+      }
       throw error;
+    };
+    // A run of this thread that died mid-stream (its action evicted or crashed) is aborted first: its turn is then
+    // finished, so it is sealed below instead of staying `streaming` (and in clear) until someone aborts it.
+    // Its own failure is reported and logged, and the sealing goes on (the turns that did finish still get sealed).
+    try {
+      await ctx.runMutation(this.component.lib.expireRuns, { messageId, maxRunMs: za.maxRunMs ?? DEFAULT_MAX_RUN_MS, zeroAccess: true });
+    } catch (e) {
+      console.error(`${SEAL_LOG}: expireRuns: ${errorText(e)}`);
+      report("component", e, []);
+    }
+    const end = (): number => {
+      if (hookFailure) throw hookFailure.error;
+      return n;
     };
     for (let round = 0; round < SEAL_ROUNDS; round++) {
       // The deploy that added `by_thread_seal` backfills it on shards with messages: until it is ready, nothing is
       // sealed (the turns of that window stay in clear) and a later run, once it is, seals them.
       let t: SealBatch | null;
       try {
-        t = await ctx.runQuery(this.component.lib.turnToSeal, { messageId });
+        t = await ctx.runQuery(this.component.lib.turnToSeal, { messageId, ...(skip.length ? { skip } : {}) });
       } catch (e) {
-        if (indexNotReady(e)) return n;
+        if (indexNotReady(e)) return end();
         return stop("component", e, []);
       }
-      if (!t || !t.messages.length) return n;
+      if (!t || !t.messages.length) return end();
       const turn = t;
       threadId = turn.threadId;
       const ids = turn.messages.map((m) => m._id);
       const key = await fromHook(() => za.key(ctx, { threadId: turn.threadId, ...(turn.userId !== undefined ? { userId: turn.userId } : {}) })).catch((e: unknown) => stop("hook", e, ids));
-      if (!key) return n;
+      if (!key) return end();
       // Each message on its own (B3): one the hook cannot seal leaves only itself in clear, the others are written.
       // A message `turnToSeal` found too large to seal is sent as `unsealable` (no content: the mutation drops it).
       const settled = await Promise.allSettled(
@@ -448,13 +493,13 @@ export class Agent {
           if (m.error !== undefined) fields.error = m.error;
           const sealed = await fromHook(async () => {
             const e = await za.seal({ doc: { shard: ctx.shard, table: turn.table, docId: m._id }, key, fields, files });
-            checkSealed(e, key);
+            checkSealed(e, key, files);
             return e;
           });
           return { id: m._id, hash: m.hash, sealed };
         }),
       );
-      const items: Array<{ id: string; hash: string; sealed?: unknown; unsealable?: "too-large" }> = [];
+      const items: Array<{ id: string; hash: string; sealed?: unknown; unsealable?: Unsealable }> = [];
       const failed: Array<{ id: string; error: unknown }> = [];
       settled.forEach((r, i) => (r.status === "fulfilled" ? items.push(r.value) : failed.push({ id: ids[i]!, error: r.reason })));
       let done = { sealed: 0, dropped: [] as string[] };
@@ -466,16 +511,27 @@ export class Agent {
         }
       }
       n += done.sealed + done.dropped.length;
-      if (done.dropped.length) {
-        console.error(`${SEAL_LOG}: ${done.dropped.length} message(s) of thread ${turn.threadId} too large to seal, content dropped (${done.dropped.join(", ")})`);
-        report("too-large", new Error(SEAL_TOO_LARGE), done.dropped);
+      // A dropped message's reason is the one `turnToSeal` gave it (`sealTurn` checks it again and writes its own:
+      // the same one); a sealed item the mutation dropped did not fit its document (`"too-large"`).
+      const reasons = new Map(turn.messages.map((m) => [m._id, m.unsealable ?? ("too-large" as const)]));
+      for (const why of ["too-large", "files"] as const) {
+        const of = done.dropped.filter((id) => reasons.get(id) === why);
+        if (!of.length) continue;
+        console.error(`${SEAL_LOG}: ${of.length} message(s) of thread ${turn.threadId} ${why === "files" ? "with file ids an envelope cannot bind" : "too large to seal"}, content dropped (${of.join(", ")})`);
+        report(why, new Error(why === "files" ? SEAL_FILES : SEAL_TOO_LARGE), of);
       }
-      // The hook's own failure, once the rest of the batch is written: the action's error (after a successful generation).
-      if (failed.length) stop("hook", failed[0]!.error, failed.map((f) => f.id));
-      // Stop when nothing is left or nothing could be written (every one changed meanwhile: the next run takes them).
-      if (!turn.more || !(done.sealed + done.dropped.length)) return n;
+      // The hook's own failure: reported now, skipped by the next batches, thrown once the rest is written (the
+      // action's error after a successful generation).
+      if (failed.length) {
+        report("hook", failed[0]!.error, failed.map((f) => f.id));
+        hookFailure ??= { error: failed[0]!.error };
+        skip.push(...failed.map((f) => f.id));
+      }
+      // Stop when nothing is left, when nothing moved (every one changed meanwhile: the next run takes them), or
+      // when the skipped messages would pass `SEAL_SKIP`.
+      if (!turn.more || !(done.sealed + done.dropped.length + failed.length) || skip.length > SEAL_SKIP) return end();
     }
-    return n;
+    return end();
   }
 
   /** "failed": a step failed and was recorded (`lib.fail`, or refused as too large to seal); "done" otherwise. */
@@ -497,6 +553,17 @@ export class Agent {
     const streaming = this.options.streaming === false ? null : { throttleMs: this.options.streaming?.throttleMs ?? 200, maxChars: this.options.streaming?.maxChars ?? DEFAULT_MAX_CHARS };
     const specs = [...this.tools.values()].map((t) => t.spec);
     let current = messageId;
+    /**
+     * A step mutation (`finishStep`, `toolResults`) that threw (a value the engine refuses: tool JSON nested 6,000
+     * deep, say) fails its step through `fail`, as a model error does, instead of leaving the turn `streaming`: the
+     * sealer skips a running turn, so its prompt stayed in clear forever (S2, fifth round). When `fail` cannot record
+     * it (the step is no longer this run's, or `fail` throws too), the original error is rethrown.
+     */
+    const stepThrew = async (id: string, e: unknown, usage?: Usage): Promise<"failed"> => {
+      const recorded = await ctx.runMutation(lib.fail, { messageId: id, runId, error: errorText(e), ...(usage ? { usage } : {}), ...meta, ...za }).catch(() => false);
+      if (!recorded) throw e;
+      return "failed";
+    };
 
     for (let step = 0; step < this.maxSteps; step++) {
       const abort = new AbortController();
@@ -598,7 +665,12 @@ export class Agent {
       if (reasoning) parts.push({ type: "reasoning", text: reasoning });
       if (text) parts.push({ type: "text", text });
       for (const c of calls) parts.push({ type: "tool-call", toolCallId: c.toolCallId, toolName: c.toolName, args: c.args ?? {} });
-      const done = await ctx.runMutation(lib.finishStep, { messageId: current, runId, parts, ...(usage ? { usage } : {}), ...(finishReason !== undefined ? { finishReason } : {}), ...meta, ...za });
+      let done: { ok: boolean; toolMessageId?: string; failed?: true };
+      try {
+        done = await ctx.runMutation(lib.finishStep, { messageId: current, runId, parts, ...(usage ? { usage } : {}), ...(finishReason !== undefined ? { finishReason } : {}), ...meta, ...za });
+      } catch (e) {
+        return stepThrew(current, e, usage);
+      }
       if (!done.ok) return done.failed ? "failed" : "done";
       if (!done.toolMessageId) return "done";
       history.push({ role: "assistant", content: parts.map((p) => p as ModelPart) });
@@ -607,7 +679,12 @@ export class Agent {
       const toolMessageId = done.toolMessageId;
       const results: MessagePart[] = await Promise.all(calls.map((c) => this.callTool(ctx, started, toolMessageId, c)));
       const next = step + 1 < this.maxSteps;
-      const r = await ctx.runMutation(lib.toolResults, { messageId: done.toolMessageId, runId, parts: results, next, model: model.modelId, ...za });
+      let r: { ok: boolean; nextMessageId?: string; failed?: true };
+      try {
+        r = await ctx.runMutation(lib.toolResults, { messageId: toolMessageId, runId, parts: results, next, model: model.modelId, ...za });
+      } catch (e) {
+        return stepThrew(toolMessageId, e);
+      }
       if (!r.ok) return r.failed ? "failed" : "done";
       if (!r.nextMessageId) return "done";
       history.push({ role: "tool", content: results.map((p) => p as ModelPart) });

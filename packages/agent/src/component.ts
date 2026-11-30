@@ -46,6 +46,12 @@ export const partValidator = v.union(
   v.object({ type: v.literal("file"), file: v.file(), mimeType: v.string(), filename: v.optional(v.string()) }),
 );
 
+/**
+ * Why a message could not be sealed (`AgentMessage.unsealable`, `zeroAccessHistory`): `"too-large"`, its sealed form
+ * would pass the document limit (`SEAL_TOO_LARGE`); `"files"`, its file ids cannot be bound in an envelope
+ * (`SEAL_FILES`).
+ */
+export const unsealableValidator = v.union(v.literal("too-large"), v.literal("files"));
 export const roleValidator = v.union(v.literal("user"), v.literal("assistant"), v.literal("tool"), v.literal("system"));
 export const messageStatusValidator = v.union(v.literal("pending"), v.literal("streaming"), v.literal("success"), v.literal("failed"), v.literal("aborted"));
 export const streamArgsValidator = v.optional(v.object({ kind: v.union(v.literal("list"), v.literal("page")) }));
@@ -53,6 +59,7 @@ export const streamArgsValidator = v.optional(v.object({ kind: v.union(v.literal
 export type MessagePart = Infer<typeof partValidator>;
 export type MessageRole = Infer<typeof roleValidator>;
 export type MessageStatus = Infer<typeof messageStatusValidator>;
+export type Unsealable = Infer<typeof unsealableValidator>;
 export type Usage = Infer<typeof usageValidator>;
 
 const schema = defineSchema({
@@ -114,12 +121,14 @@ const schema = defineSchema({
        */
       sealedAt: v.optional(v.number()),
       /**
-       * `zeroAccessHistory`: set by `sealTurn` (with `sealedAt`, never with `sealed`) on a finished message whose sealed
-       * form could never fit (`SEAL_TOO_LARGE`: a row written before the write-time refusal, a custom seal hook's
-       * larger envelope, a lowered document limit). Its content was dropped instead of kept in clear forever: `text`
-       * empty, `parts` only its file parts, no `error`. No column, no index.
+       * `zeroAccessHistory`: set by `sealTurn` (with `sealedAt`, never with `sealed`) on a finished message that could
+       * never be sealed: `"too-large"`, its sealed form could not fit (`SEAL_TOO_LARGE`: a row written before the
+       * write-time refusal, a custom seal hook's larger envelope, a lowered document limit), or `"files"`, its file ids
+       * cannot be bound in an envelope (`SEAL_FILES`: more than 256 distinct, or one an envelope refuses). Its content
+       * was dropped instead of kept in clear forever: `text` empty, `parts` only its file parts, no `error`. No column,
+       * no index. (`"files"` since 0.12: widening a `_json` field, no migration.)
        */
-      unsealable: v.optional(v.literal("too-large")),
+      unsealable: v.optional(unsealableValidator),
     })
       .index("by_thread", ["thread", "order", "stepOrder"])
       .index("by_thread_status", ["thread", "status"])
@@ -196,10 +205,11 @@ export type AgentMessage = {
   /** True for a sealed message: label it "zero-access" (the model and the server saw it in transit), never "e2ee". */
   zeroAccess?: true;
   /**
-   * `zeroAccessHistory`: the message could not be sealed (its sealed form would pass the 2 MiB document limit) and its
-   * content was dropped (`SEAL_TOO_LARGE`): no `sealed`, empty `text`, only file parts. Show a placeholder.
+   * `zeroAccessHistory`: the message could not be sealed and its content was dropped: no `sealed`, empty `text`, only
+   * file parts. `"too-large"`: its sealed form would pass the 2 MiB document limit (`SEAL_TOO_LARGE`); `"files"`: its
+   * file ids cannot be bound in an envelope (`SEAL_FILES`). Show a placeholder.
    */
-  unsealable?: "too-large";
+  unsealable?: Unsealable;
 };
 
 export type AgentThread = {
@@ -353,6 +363,32 @@ const GCM_TAG = 16;
 const DOCUMENT_SIZE = DEFAULT_LIMITS.documentSize;
 /** What a refused (or dropped) message says: its sealed form would not fit in a document. */
 export const SEAL_TOO_LARGE = "agent: message too large to seal (zeroAccessHistory): its sealed form would pass the 2 MiB document limit";
+/**
+ * What a refused (or dropped) message says: its file ids cannot be bound in an envelope (`sealToPublicKey` refuses
+ * them: more than `E2EE_LIMITS.files` distinct ids, or one that is empty, over `E2EE_LIMITS.fileId` characters,
+ * ill-formed, or holds `,` or U+0000, the rule of the envelope's canonical `files`).
+ */
+export const SEAL_FILES = `agent: message cannot be sealed (zeroAccessHistory): an envelope binds at most ${E2EE_LIMITS.files} distinct file ids, each a well-formed string of 1 to ${E2EE_LIMITS.fileId} characters with no ',' nor U+0000`;
+/** An `abort` or `fail` reason is cut to this many characters when the row could not be sealed with it whole (N1). */
+const REASON_MAX = 1000;
+/** A lone surrogate (an ill-formed string: the AAD encoder refuses it). */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+/**
+ * The file ids of `files` an envelope can bind (`boundedFiles` and `canonicalFiles` of `@freecorps/ember-e2ee`): at
+ * most `E2EE_LIMITS.files` distinct, each non-empty, at most `E2EE_LIMITS.fileId` code units, well-formed, with no
+ * `,` nor U+0000. Returns the distinct ids, or null when the envelope would refuse them.
+ */
+function sealableFiles(files: readonly MessagePart[]): string[] | null {
+  const seen = new Set<string>();
+  for (const p of files) {
+    if (p.type !== "file") continue;
+    const id = String(p.file);
+    if (id.length === 0 || id.length > E2EE_LIMITS.fileId || id.includes(",") || id.includes("\u0000") || LONE_SURROGATE.test(id)) return null;
+    seen.add(id);
+    if (seen.size > E2EE_LIMITS.files) return null;
+  }
+  return [...seen];
+}
 
 type SealedContent = Pick<MessageDoc, "role" | "parts" | "text" | "error">;
 /** Bytes of what `Agent.sealTurn` seals for this row (`sealToPublicKey` encodes `encodeJsonStable(fields)`). */
@@ -362,36 +398,103 @@ function sealedPlaintextSize(m: SealedContent): number {
   // `valueSize` of a string is its UTF-8 length + 2.
   return valueSize(encodeJsonStable(fields)) - 2;
 }
+type SealFit = { fits: true; plaintext: number } | { fits: false; plaintext: number; reason: Unsealable };
 /**
- * Whether the row (as it will be written) can be sealed: its plaintext within `sealToPublicKey`'s cap, and the sealed
- * row (the row without its content, the envelope bound, the file ids the envelope repeats) within the document limit.
- * `plaintext`: the bytes a seal encrypts (what `SEAL_BYTES` counts).
+ * Whether the row (as it will be written, or as it is stored: the same answer) can be sealed: its file ids bound by
+ * an envelope (`sealableFiles`), its plaintext within `sealToPublicKey`'s cap, and the sealed row (the row without its
+ * content, the envelope bound, the file ids the envelope repeats) within the document limit. Measured like the
+ * engine's `checkDoc`: the stored fields, without `_id` and `_creationTime`, so a prompt checked before its insert
+ * and the same row read back at seal time get the same answer (S1, fifth round). `plaintext`: the bytes a seal
+ * encrypts (what `SEAL_BYTES` counts).
  */
-function sealFit(row: SealedContent & Record<string, unknown>): { fits: boolean; plaintext: number } {
+function sealFit(row: SealedContent & Record<string, unknown>): SealFit {
   const plaintext = sealedPlaintextSize(row);
   const files = row.parts.filter((p) => p.type === "file");
-  const rest = valueSize({ ...row, parts: files, text: "", error: undefined, sealed: undefined, sealedAt: 0 });
-  const sealedRow = rest + SEAL_OVERHEAD + valueSize(files.map((p) => String(p.file))) + plaintext + GCM_TAG;
-  return { fits: plaintext + GCM_TAG <= E2EE_LIMITS.ct && sealedRow <= DOCUMENT_SIZE, plaintext };
+  const ids = sealableFiles(files);
+  if (ids === null) return { fits: false, plaintext, reason: "files" };
+  const { _id, _creationTime, ...fields } = row;
+  void _id;
+  void _creationTime;
+  const rest = valueSize({ ...fields, parts: files, text: "", error: undefined, sealed: undefined, sealedAt: 0 });
+  const sealedRow = rest + SEAL_OVERHEAD + valueSize(ids) + plaintext + GCM_TAG;
+  return plaintext + GCM_TAG <= E2EE_LIMITS.ct && sealedRow <= DOCUMENT_SIZE ? { fits: true, plaintext } : { fits: false, plaintext, reason: "too-large" };
 }
-/** Write-time refusal (`zeroAccess`): a prompt whose sealed form would not fit is never saved in clear. */
+/** What a message that could not be sealed for `reason` says. */
+const unsealableText = (reason: Unsealable) => (reason === "files" ? SEAL_FILES : SEAL_TOO_LARGE);
+/**
+ * Write-time refusal (`zeroAccess`): a prompt that could not be sealed is never saved in clear (`DocumentTooLarge`
+ * with `SEAL_TOO_LARGE`, or `ValidationError` with `SEAL_FILES`).
+ */
 function refuseUnsealable(row: SealedContent & Record<string, unknown>) {
   const f = sealFit(row);
-  if (!f.fits) throw new EmberError("DocumentTooLarge", `${SEAL_TOO_LARGE} (${f.plaintext} bytes to seal)`);
+  if (f.fits) return;
+  if (f.reason === "files") throw new EmberError("ValidationError", SEAL_FILES);
+  throw new EmberError("DocumentTooLarge", `${SEAL_TOO_LARGE} (${f.plaintext} bytes to seal)`);
 }
 /**
- * Write-time refusal for a step's content (`zeroAccess`): a patch whose row could not be sealed keeps no content
- * (parts but its files, text) and says why in `error` (after the patch's own error, `fail`'s or `abort`'s reason, when
- * that still fits). Returns whether it had to (`finishStep` and `toolResults` then fail the step).
+ * Write-time refusal for a step's content (`zeroAccess`). A reason of the patch (`fail`'s or `abort`'s) that keeps
+ * the row from being sealed is cut to `REASON_MAX` characters first: the streamed text it came with is kept when that
+ * fits (N1, fifth round). Otherwise the patch keeps no content (parts but its files, text) and says why in `error`
+ * (after its own, cut, reason when that still fits). Returns whether it dropped the content (`finishStep` and
+ * `toolResults` then fail the step).
  */
 function dropUnsealable(m: MessageDoc, patch: MessagePatch): boolean {
   const merged = () => ({ ...m, ...patch }) as MessageDoc;
-  if (sealFit(merged()).fits) return false;
+  let fit = sealFit(merged());
+  if (fit.fits) return false;
+  if (patch.error !== undefined && patch.error.length > REASON_MAX) {
+    patch.error = `${patch.error.slice(0, REASON_MAX)}…`;
+    fit = sealFit(merged());
+    if (fit.fits) return false;
+  }
+  const why = unsealableText(fit.reason);
   const own = patch.error;
   patch.parts = merged().parts.filter((p) => p.type === "file");
   patch.text = "";
-  patch.error = own ? `${own}; ${SEAL_TOO_LARGE}` : SEAL_TOO_LARGE;
-  if (own && !sealFit(merged()).fits) patch.error = SEAL_TOO_LARGE;
+  patch.error = own ? `${own}; ${why}` : why;
+  if (own && fit.reason === "too-large" && !sealFit(merged()).fits) patch.error = why;
+  return true;
+}
+
+/**
+ * What a step whose row the engine refused says (`DocumentTooLarge`: the project's `documentSize` is lower than the
+ * 2 MiB `sealFit` assumes, and a component cannot read it): its content was dropped so the step could end.
+ */
+export const MESSAGE_TOO_LARGE = "agent: message too large for the project's document limit: its content was dropped";
+/**
+ * Writes a step's patch (`finishStep`, `toolResults`, `fail`, `stop`), never leaving the row `streaming`: with
+ * `zeroAccess`, content that could not be sealed is dropped first (`dropUnsealable`); and when the engine refuses the
+ * row (`DocumentTooLarge`, with or without `zeroAccess`: a project with a lower `documentSize`), its content is
+ * dropped too (file parts kept, `error` says why, after the patch's own reason cut to `REASON_MAX`) and the row
+ * written again (CodeRabbit r4734006391). `failed`: what a dropped step also gets (its status). Returns whether the
+ * content was dropped. The engine checks a document before it writes anything, so its refusal leaves the
+ * transaction as it was.
+ */
+function writeStep(ctx: Ctx, m: MessageDoc, patch: MessagePatch, zeroAccess: boolean, failed?: MessagePatch): boolean {
+  const dropped = zeroAccess && dropUnsealable(m, patch);
+  if (dropped && failed) Object.assign(patch, failed);
+  const tryPatch = () => {
+    try {
+      ctx.db.patch(m._id, patch);
+      return true;
+    } catch (err) {
+      if ((err as { code?: unknown } | null)?.code !== "DocumentTooLarge") throw err;
+      return false;
+    }
+  };
+  if (tryPatch()) return dropped;
+  // An oversized reason first (N1): the content it came with is kept when the row then fits.
+  const own = dropped ? undefined : patch.error;
+  const cut = own !== undefined && own.length > REASON_MAX ? `${own.slice(0, REASON_MAX)}…` : own;
+  if (cut !== own) {
+    patch.error = cut;
+    if (tryPatch()) return false;
+  }
+  patch.parts = ({ ...m, ...patch } as MessageDoc).parts.filter((p) => p.type === "file");
+  patch.text = "";
+  patch.error = cut ? `${cut}; ${MESSAGE_TOO_LARGE}` : MESSAGE_TOO_LARGE;
+  if (failed) Object.assign(patch, failed);
+  ctx.db.patch(m._id, patch);
   return true;
 }
 
@@ -576,8 +679,17 @@ function stop(ctx: Ctx, m: MessageDoc, reason: string, zeroAccess: boolean) {
     ];
     patch.text = text;
   }
-  if (zeroAccess) dropUnsealable(m, patch);
-  ctx.db.patch(m._id, patch);
+  writeStep(ctx, m, patch, zeroAccess);
+}
+
+/** What a step of a run `expireRuns` found dead says. */
+export const RUN_EXPIRED = "agent: run expired (its action stopped before finishing the step)";
+/** When run `runId` started (`start` writes `<ctx.now in base 36>-<random>`); undefined when it does not say. */
+function runStart(runId: string | undefined): number | undefined {
+  const head = runId?.split("-")[0];
+  if (!head || !/^[0-9a-z]+$/.test(head)) return undefined;
+  const t = parseInt(head, 36);
+  return Number.isSafeInteger(t) ? t : undefined;
 }
 
 /** The streaming message of run `runId`, or null when it was aborted, finished or taken by another run. */
@@ -817,6 +929,32 @@ export const functions = {
       },
     }),
 
+    /**
+     * `zeroAccessHistory` (`Agent.sealTurn` calls it first): aborts the `streaming` messages of `messageId`'s thread
+     * whose run started more than `maxRunMs` ago (`runId` carries its start), with `RUN_EXPIRED`. A run's action that
+     * died (an evicted or crashed isolate, a deploy) never finishes its steps, and a redelivery of its job finds them
+     * `streaming` and does nothing (`start`), so without this its turn stayed `streaming`, skipped by the sealer, its
+     * prompt in clear until someone aborted it. A live run past that age loses its steps (its next write finds them
+     * aborted and stops). Pending messages are left to their jobs. Reads one row per running message of the thread,
+     * like `unsealableOrders`. Returns how many it aborted.
+     */
+    expireRuns: mutation({
+      args: { messageId: v.string(), maxRunMs: v.number(), zeroAccess: v.optional(v.boolean()) },
+      returns: v.number(),
+      handler: (ctx, a) => {
+        const m = message(ctx, a.messageId);
+        if (!m) return 0;
+        let n = 0;
+        for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", "streaming")).collect()) {
+          const started = runStart(x.runId);
+          if (started === undefined || ctx.now - started <= a.maxRunMs) continue;
+          stop(ctx, x, RUN_EXPIRED, a.zeroAccess === true);
+          n++;
+        }
+        return n;
+      },
+    }),
+
     /** Runs a failed or aborted assistant step again (same handle). False when it cannot be retried. */
     retry: mutation({
       args: { messageId: v.string() },
@@ -880,7 +1018,12 @@ export const functions = {
      * or aborted) not sealed yet, and the component's physical messages table (what the seal binds in its AAD).
      */
     turnToSeal: query({
-      args: { messageId: v.string() },
+      /**
+       * `skip`: messages this call of `Agent.sealTurn` already gave the seal hook, which could not seal them (they
+       * stay in clear for the next run): left out, so the call goes on past them (N2, fifth round). At most
+       * SEAL_BATCH ids: the rows read grow by that many at most.
+       */
+      args: { messageId: v.string(), skip: v.optional(v.array(v.string()).max(SEAL_BATCH)) },
       handler: (ctx, a) => {
         const id = ctx.db.normalizeId("messages", a.messageId);
         const m = id ? ctx.db.get(id) : null;
@@ -890,6 +1033,7 @@ export const functions = {
         // key lookup threw, or that was aborted outside a run is sealed by the next run of the thread.
         // Never a turn still running, nor the thread's last turn while unanswered (`unsealableOrders`).
         const running = unsealableOrders(ctx, m.thread);
+        const skip = new Set(a.skip ?? []);
         // The key is the thread's, so its owner is the thread's stored `userId`, never this message's: `send` keeps a
         // per-message `userId` override on the prompt and response rows only, and one such row must not pick the key
         // every row of the thread is sealed to (CodeRabbit r4733881536).
@@ -899,9 +1043,10 @@ export const functions = {
         // turns are jumped over, not read: one range of `order` per gap between them (an empty range reads nothing).
         // Read in pages (SEAL_PAGE), and the batch stops at SEAL_BATCH messages or SEAL_BYTES of plaintext (at least
         // one): the rows it holds, and what the action seals, stay a few MiB whatever the rows' sizes.
-        // A message whose sealed form could not fit (`sealFit`) goes back without its content, marked `unsealable`:
-        // `sealTurn` drops its content, so it is never picked again and never fails the batch (B2, B3).
-        type Out = { _id: string; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: "too-large" };
+        // A message that could not be sealed (`sealFit`: too large, or file ids an envelope refuses) goes back without
+        // its content, marked `unsealable`: `sealTurn` drops its content, so it is never picked again and never fails
+        // the batch (B2, B3; B1 of the fifth round).
+        type Out = { _id: string; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: Unsealable };
         const messages: Out[] = [];
         let bytes = 0;
         let more = false;
@@ -922,14 +1067,14 @@ export const functions = {
               .order("desc")
               .paginate({ numItems: SEAL_PAGE, cursor });
             for (const x of r.page) {
-              if (!needsSeal(x) || running.has(x.order)) continue;
+              if (!needsSeal(x) || running.has(x.order) || skip.has(x._id)) continue;
               if (messages.length >= SEAL_BATCH || bytes >= SEAL_BYTES) {
                 more = true;
                 break;
               }
               const fit = sealFit(x);
               if (!fit.fits) {
-                messages.push({ _id: x._id, role: x.role, parts: [], text: "", hash: contentHash(x), unsealable: "too-large" });
+                messages.push({ _id: x._id, role: x.role, parts: [], text: "", hash: contentHash(x), unsealable: fit.reason });
                 continue;
               }
               bytes += fit.plaintext;
@@ -946,11 +1091,12 @@ export const functions = {
      * `zeroAccessHistory`: replaces each message's content (text, non-file parts, error) by its seal, if it is still
      * the content that was sealed (`hash` of `turnToSeal`; a retry or an edit in between: skipped). An item marked
      * `unsealable` (by `turnToSeal`), or whose sealed row would pass the document limit, has its content dropped
-     * instead (`unsealable: "too-large"`, `sealedAt`), checked here again: one message never fails the batch, and a
-     * message that cannot be sealed is never kept in clear. Returns how many were sealed and the ids dropped.
+     * instead (`unsealable`: the reason `sealFit` gives here again, `"too-large"` for a sealed row over the limit;
+     * `sealedAt`): one message never fails the batch, and a message that cannot be sealed is never kept in clear.
+     * Returns how many were sealed and the ids dropped.
      */
     sealTurn: mutation({
-      args: { items: v.array(v.object({ id: v.string(), hash: v.string(), sealed: v.optional(v.any()), unsealable: v.optional(v.literal("too-large")) })) },
+      args: { items: v.array(v.object({ id: v.string(), hash: v.string(), sealed: v.optional(v.any()), unsealable: v.optional(unsealableValidator) })) },
       handler: (ctx, a): { sealed: number; dropped: string[] } => {
         if (a.items.length > SEAL_BATCH) throw new EmberError("ValidationError", `agent: sealTurn takes at most ${SEAL_BATCH} items`);
         let n = 0;
@@ -974,6 +1120,7 @@ export const functions = {
           if (!m || !needsSeal(m) || contentHash(m) !== it.hash) continue;
           if (skipOf(m.thread).has(m.order)) continue;
           const files = m.parts.filter((p) => p.type === "file");
+          let reason: Unsealable = "too-large";
           if (it.sealed !== undefined) {
             const patch = { parts: files, text: "", error: undefined, sealed: it.sealed, sealedAt: ctx.now };
             const { _id, _creationTime, ...rest } = { ...m, ...patch };
@@ -990,8 +1137,12 @@ export const functions = {
                 if ((err as { code?: unknown } | null)?.code !== "DocumentTooLarge") throw err;
               }
             }
-          } else if (sealFit(m).fits) continue; // marked unsealable, but it fits: never drop what a seal can hold
-          ctx.db.patch(m._id, { parts: files, text: "", error: undefined, sealedAt: ctx.now, unsealable: "too-large" });
+          } else {
+            const fit = sealFit(m);
+            if (fit.fits) continue; // marked unsealable, but it fits: never drop what a seal can hold
+            reason = fit.reason;
+          }
+          ctx.db.patch(m._id, { parts: files, text: "", error: undefined, sealedAt: ctx.now, unsealable: reason });
           dropped.push(m._id);
         }
         return { sealed: n, dropped };
@@ -1019,10 +1170,9 @@ export const functions = {
         if (a.finishReason !== undefined) patch.finishReason = a.finishReason;
         if (a.model !== undefined) patch.model = a.model;
         if (a.provider !== undefined) patch.provider = a.provider;
-        // Refused at write time: the step fails (the run stops: ok false), nothing of it is kept in clear.
-        const refused = a.zeroAccess === true && dropUnsealable(m, patch);
-        if (refused) patch.status = "failed";
-        ctx.db.patch(m._id, patch);
+        // Refused at write time (could not be sealed, or over the project's document limit): the step fails (the run
+        // stops: ok false), nothing of it is kept.
+        const refused = writeStep(ctx, m, patch, a.zeroAccess === true, { status: "failed" });
         recordUsage(ctx, m, a.usage, a.model, a.provider, { updatedAt: ctx.now });
         if (refused) return { ok: false, failed: true };
         if (!a.parts.some((p) => p.type === "tool-call")) return { ok: true };
@@ -1043,12 +1193,9 @@ export const functions = {
         const m = owned(ctx, a.messageId, a.runId);
         if (!m) return { ok: false };
         const patch: MessagePatch = { parts: a.parts, status: "success", runId: undefined, ...(a.next ? {} : { finishReason: "tool-calls" }) };
-        // `zeroAccessHistory`: tool results whose sealed form would not fit fail the step (`SEAL_TOO_LARGE`).
-        if (a.zeroAccess === true && dropUnsealable(m, patch)) {
-          ctx.db.patch(m._id, { ...patch, status: "failed", finishReason: undefined });
-          return { ok: false, failed: true };
-        }
-        ctx.db.patch(m._id, patch);
+        // Tool results that could not be sealed (`zeroAccessHistory`: `SEAL_TOO_LARGE`) or stored (the project's
+        // document limit: `MESSAGE_TOO_LARGE`) fail the step.
+        if (writeStep(ctx, m, patch, a.zeroAccess === true, { status: "failed", finishReason: undefined })) return { ok: false, failed: true };
         if (!a.next) return { ok: true };
         // The step's own action/onUsage (`finishStep` copies them on the tool message); a tool message from before
         // 0.10 has neither: read from the step before it. That step always exists: `finishStep` inserts a tool message
@@ -1084,9 +1231,9 @@ export const functions = {
         if (a.usage) patch.usage = a.usage;
         if (a.model !== undefined) patch.model = a.model;
         if (a.provider !== undefined) patch.provider = a.provider;
-        // `zeroAccessHistory`: streamed text whose sealed form would not fit is dropped (`SEAL_TOO_LARGE` in `error`).
-        if (a.zeroAccess === true) dropUnsealable(m, patch);
-        ctx.db.patch(m._id, patch);
+        // Streamed text that could not be sealed (`zeroAccessHistory`: `SEAL_TOO_LARGE` in `error`) or stored (the
+        // project's document limit) is dropped; an oversized error is cut first.
+        writeStep(ctx, m, patch, a.zeroAccess === true);
         recordUsage(ctx, m, a.usage, a.model, a.provider);
         return true;
       },
@@ -1131,7 +1278,7 @@ const dashboardFunctions = {
         .order("desc")
         .take(100)
         .reverse()
-        .map((m) => ({ at: m._creationTime, title: `${m.role}${m.agentName ? ` (${m.agentName})` : ""}${m.model ? ` · ${m.model}` : ""}`, status: m.status, detail: m.unsealable ? "content dropped: too large to seal" : (m.error ?? clip(m.text || toolSummary(m.parts))) }));
+        .map((m) => ({ at: m._creationTime, title: `${m.role}${m.agentName ? ` (${m.agentName})` : ""}${m.model ? ` · ${m.model}` : ""}`, status: m.status, detail: m.unsealable ? (m.unsealable === "files" ? "content dropped: its file ids cannot be sealed" : "content dropped: too large to seal") : (m.error ?? clip(m.text || toolSummary(m.parts))) }));
       return { ...publicThread(t), messages };
     },
   }),
