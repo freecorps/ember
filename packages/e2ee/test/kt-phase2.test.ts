@@ -67,7 +67,7 @@ describe("the witness's policy: signed, and its revision only grows (#195)", () 
     expect(ktPolicyHash({ ...first, revision: 9, issuedAt: 1 })).toBe(ktPolicyHash(first));
   });
 
-  it("served signed; a client that pinned the key refuses an unsigned, altered, replayed-lower or foreign one", async () => {
+  it("served signed; a client that pinned the key refuses an unsigned, altered (revision included) or foreign one", async () => {
     const wk = generateSigningKeyPair("classic");
     const clock = { now: T0 };
     const h = witnessHttpHandler(keyedWitness("w1", wk, clock).witness, { allowAnySubmitter: true });

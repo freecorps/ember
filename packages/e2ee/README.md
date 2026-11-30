@@ -459,7 +459,10 @@ kt: { idpKeys, witnesses: [
 
 // Clients: k of n witnesses, each answer cosigned by its pinned key
 const witness = quorumWitness(
-  [{ id: "w1", witness: httpWitness(url1, { witnessKey: w1PublicKey, witnessId: "w1" }), key: w1PublicKey }, /* w2, w3 */],
+  [
+    { id: "w1", witness: httpWitness(url1, { witnessKey: w1PublicKey, witnessId: "w1" }), key: w1PublicKey },
+    { id: "w2", witness: httpWitness(url2, { witnessKey: w2PublicKey, witnessId: "w2" }), key: w2PublicKey },
+  ],
   { threshold: 2, getConsistency: (logId, from, to) => client.query(api.kt.consistency, { logId, from, to }) },
 );
 // ...or the witnesses' cosignatures the server bundles with the proofs (no witness reached)
@@ -484,8 +487,10 @@ await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
   (`maxCosigAgeMs`), and its policy must be signed (`KtUnauthenticatedHeadError { cosig }` / `{ policy }`). The relay
   orders two readings of a witness's policy by `revision`, never by which one landed last.
 - `quorumWitness` trusts the highest head `threshold` witnesses vouch for; ANY witness that equivocates (another STH
-  at a size, another log key, heads no consistency proof joins) is `KtSplitViewDetected` at once. Witnesses an epoch
-  or two apart are reconciled by the log's consistency proof (between any two sizes, transitively). The heads that
+  at a size, another log key, heads whose returned consistency proof fails verification) is `KtSplitViewDetected` at
+  once. Heads with no proof (none served, or not within `timeoutMs`) stay unjoined and can give `KtWitnessRequired
+  { stale }`. Witnesses an epoch or two apart are reconciled by the log's consistency proof (between any two sizes,
+  transitively). The heads that
   answered are compared first: a conflict is a split view even when fewer than `threshold` answered; fewer answers
   that agree: fail closed in `strict`. Two members pinned to one key are refused, and `submit` counts a pinned member
   only through its verified cosignature of that head.
