@@ -198,6 +198,24 @@ describe("persistentEncryptedIndex without a lock: orphan page blobs", () => {
     expect(pagesOf(r.blobs)).toHaveLength(3);
   });
 
+  it("does not age pages into the sweep while reading a stale manifest", async () => {
+    const r = rig();
+    let reads = 0;
+    const racing = {
+      ...r.blobs,
+      async get(n: string) {
+        const snapshot = await r.blobs.get(n);
+        if (n === "ix.m" && ++reads === 2) {
+          await r.open().save(image(2));
+          r.tick(GRACE);
+        }
+        return snapshot;
+      },
+    };
+    await r.open({ blobs: racing }).save(image(1));
+    expect(await r.open().load()).toEqual(image(2));
+  });
+
   it("a checkpoint written with the earlier 16-hex ids still loads; such a blob is never swept by age (it has none)", async () => {
     const r = rig();
     // The earlier layout, sealed the way the earlier code did (same keys, AADs and manifest).
@@ -231,7 +249,27 @@ describe("persistentEncryptedIndex without a lock: orphan page blobs", () => {
     expect(back[PAGE]).toBe(41);
     // A save (no load) supersedes the legacy pages: they are removed; the leftover with no time stays.
     r.tick(GRACE * 10);
-    await r.open().save(image(9, 2));
+    const failedPage = `ix.p0.1.${pages[0]!.id}`;
+    const flaky = {
+      ...r.blobs,
+      delete: async (n: string) => {
+        if (n === failedPage) throw new Error("io");
+        await r.blobs.delete(n);
+      },
+    };
+    const writer = r.open({ blobs: flaky });
+    expect(await writer.save(image(9, 2))).toMatchObject({ cleanup: "failed" });
+    expect(r.blobs.files.has(failedPage)).toBe(true);
+    expect(r.blobs.files.has(`ix.p1.1.${pages[1]!.id}`)).toBe(false);
+    const copy = memoryBlobStore();
+    for (const [f, bytes] of r.blobs.files) await copy.put(f, bytes);
+    await r.open({ blobs: copy }).destroy();
+    expect(await copy.list()).toEqual([]);
+    writer.forget();
+    // A new instance has no in-memory record of the failed deletion.
+    r.tick(GRACE);
+    expect(await r.open().save(image(9, 2))).toMatchObject({ cleanup: "done" });
+    expect(r.blobs.files.has(failedPage)).toBe(false);
     const left = pagesOf(r.blobs);
     expect(left.filter((f) => f.startsWith("ix.p7."))).toHaveLength(1);
     expect(left).toHaveLength(3);

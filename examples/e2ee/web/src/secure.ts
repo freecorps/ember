@@ -326,8 +326,9 @@ export class SecureSession {
    * co-signed by a fresh org root key and the creator, the creator's member key, the org scope's epoch 1 and the
    * signed policy, all built and VERIFIED here, and the epoch's keybox for the creator sealed here against that
    * verified chain; then ONE call (`e2ee.bootstrapOrg`) stores the four links and the keybox in one transaction of the
-   * org's shard: either all of it is there or none of it (a dropped network, a closed tab: retry `createOrg`). The
-   * chain is then read back and verified against the creator before anything is installed. Returns the org's root key
+   * org's shard: either all of it is there or none of it. If the bootstrap was not stored, retry `createOrg`. If
+   * it committed but the response was lost, unlock and call `openOrg(orgId, { creatorUserId })` with the creator's
+   * user ID. Retrying `createOrg` in that case fails with `E2eeConflict`. The chain is then read back and verified against the creator before anything is installed. Returns the org's root key
    * id (share it out of band: members verify the org on first contact with it, `openOrg(orgId, { expectRootKeyId })`).
    * A `lock()` while this runs installs nothing on this device and fails with "locked" (once stored, the org exists:
    * `openOrg` after an unlock opens its keybox). The epoch's secret and the root's secret key are zeroized whatever

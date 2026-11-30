@@ -548,6 +548,12 @@ export function e2eeRestoredMutations(o: {
         // ---- synchronous: whoever is unlocked now is who it is sent as.
         if (e2ee.locked) continue;
         if (!mine()) return refuse(policyRefused("identity"));
+        if (slot) {
+          // The durable mark awaited storage after resealing. A re-unlock is fine if the origin still matches.
+          const replacement = e2ee.generatedOrigin(args);
+          const { userId, orgId, chainGen } = e2ee.getState();
+          if (!replacement || replacement.userId !== userId || replacement.orgId !== orgId || replacement.chainGen !== chainGen) return refuse(policyRefused("identity"));
+        }
         // Sealed, or in clear (a fresh id for a call of an "optional" table queued in clear): no envelope to key it by.
         const env = isObj(args._e2ee) ? args._e2ee : undefined;
         const idKey = env ? undefined : docIdKey(e2ee, { fn: record.fn, shard: record.shard, args });

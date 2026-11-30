@@ -908,7 +908,8 @@ export class E2eeClient {
 
   /**
    * Opens with the verified generation's keys; with `historicalGenerations`, a missing key or a failed authentication
-   * is tried again with each older generation held (newest first). The first error is the one thrown when none opens.
+   * is tried again with each older generation held (newest first). If none opens, the first authentication failure
+   * takes precedence over a missing key.
    */
   private async openAnyGeneration(ctx: E2eeDocContext, env: E2eeEnvelope, scope: string, wkms: readonly E2eeWkm[], s: Session): Promise<{ opened: Awaited<ReturnType<typeof openEnvelope>>; historical?: number }> {
     const at = (chainGen: number) => openEnvelope({ doc: ctx, envelope: env, key: this.keyring.resolver({ orgId: s.orgId, chainGen }), expect: { scope, wkm: wkms }, ...(this.o.provider ? { provider: this.o.provider } : {}) });
@@ -916,15 +917,17 @@ export class E2eeClient {
       return { opened: await at(s.chainGen) };
     } catch (first) {
       if (this.o.historicalGenerations !== true || !(isOwnErrorCode(first, "E2eeKeyMissing") || isOwnErrorCode(first, "E2eeDecryptFailed"))) throw first;
+      let authenticationFailure = isOwnErrorCode(first, "E2eeDecryptFailed") ? first : undefined;
       for (const g of this.keyring.generations(s.orgId)) {
         if (g >= s.chainGen) continue;
         try {
           return { opened: await at(g), historical: g };
         } catch (x) {
-          if (!isOwnErrorCode(x, "E2eeKeyMissing") && !isOwnErrorCode(x, "E2eeDecryptFailed")) throw x;
+          if (isOwnErrorCode(x, "E2eeDecryptFailed")) authenticationFailure ??= x;
+          else if (!isOwnErrorCode(x, "E2eeKeyMissing")) throw x;
         }
       }
-      throw first;
+      throw authenticationFailure ?? first;
     }
   }
 

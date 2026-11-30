@@ -860,6 +860,62 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
     r.c.close();
   });
 
+  it.each([false, true])("checks the replacement origin after the in-flight mark (org changed: %s)", async (switchOrg) => {
+    const w = world();
+    const next = switchOrg ? world({ user: w.ana, orgId: "globex" }) : w;
+    const e2ee = e2eeClient({ manifest });
+    const unlock = (org: typeof w) => {
+      org.fill(e2ee.keyring);
+      e2ee.unlock({ userId: "ana", org: org.verify() });
+    };
+    unlock(w);
+    const backend = new MemoryBackend(schema);
+    const record = await queuedVia(e2ee, backend, "messages:send", { mailboxId: "mbx_1", folder: "inbox", subject: "s", body: SECRETS[0]! });
+    const inner = memoryStorage({ schema, backend, queries: {} });
+    await inner.load();
+    const pending = inner.persistPending;
+    const storage = e2eeOfflineStorage({
+      load: () => inner.load(),
+      applyPatch: (update) => inner.applyPatch(update),
+      runQueryLocally: (req) => inner.runQueryLocally(req),
+      persistPending: {
+        ...pending,
+        async put(r) {
+          await pending.put(r);
+          if ((r as { e2eeSending?: boolean }).e2eeSending) {
+            e2ee.lock();
+            unlock(next);
+          }
+        },
+      },
+    }, { e2ee });
+    const refused: unknown[] = [];
+    const results: unknown[] = [];
+    let sent = 0;
+    const handler = e2eeRestoredMutations({
+      e2ee, storage,
+      client: () => ({
+        async mutation(_fn, args) {
+          sent++;
+          await storage.persistPending.put({ ...record, mid: "replacement", args });
+        },
+      }),
+      onRefused: (_r, e) => refused.push(e),
+      onResult: (_r, result) => results.push(result),
+    });
+    handler(backend.pending.get(record.mid)!, { ok: false, error: { code: "DocumentExists", data: { slot: true, id: record.args.id } } });
+    await storage.persistPending.remove(record.mid);
+    await until(() => refused.length + results.length === 1);
+    expect([...backend.pending.keys()]).toEqual(switchOrg ? [] : ["replacement"]);
+    if (switchOrg) {
+      expect(sent).toBe(0);
+      expect(refused).toMatchObject([{ code: "E2eePolicyRefused", data: { reason: "identity" } }]);
+    } else {
+      expect(sent).toBe(1);
+      expect(results).toMatchObject([{ ok: true }]);
+    }
+  });
+
   it("the EXACT id exists (the mutation may have run, its dedup expired): never retried under another id", async () => {
     const w = world();
     const first = e2eeClient({ manifest });

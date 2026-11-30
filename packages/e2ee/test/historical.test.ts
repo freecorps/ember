@@ -109,6 +109,18 @@ describe("historicalGenerations: read history after an org reset", () => {
     c.close();
   });
 
+  it("a missing current key does not hide an older generation's authentication failure", async () => {
+    const { s, v2 } = await resetWorld();
+    const keyring = new E2eeKeyring();
+    const e2ee = e2eeClient({ manifest, keyring, historicalGenerations: true, onKeyMissing: "omit" });
+    e2ee.unlock({ userId: "ana", org: v2 });
+    const docs = s.rows(SHARD, "messages");
+    const call = { kind: "query" as const, fn: "messages:list", shard: SHARD };
+    expect(await e2ee.decode(docs, call)).toMatchObject([{ _id: "msg_OLD" }]);
+    keyring.addScope({ orgId: "acme", chainGen: 1, scope: "mailbox:mbx_1", epoch: 1 }, newScopeSecret(), "x25519");
+    await expect(e2ee.decode(docs, call)).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
+  });
+
   it("on, with a blind index: the historical document's `_bi_*` (generation 1's key) is checked under generation 1, not dropped", async () => {
     const { s, v2, keyring } = await resetWorld(indexed);
     const stored = s.rows(SHARD, "messages").find((r) => r._id === "msg_OLD") as { _bi_subject?: unknown };
