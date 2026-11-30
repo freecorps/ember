@@ -477,6 +477,24 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       synced = true;
       return true;
     };
+    /**
+     * The one rule every path that leaves an archive ends on (#207, the scrubs' races on its batch row): the row brought
+     * to the archive's CURRENT version. Head it, write the row from that version (its `count`, its size; a tombstone:
+     * removed), head it again, and repeat while another writer moved it in between (bounded). Each writer settles after
+     * its own write, so whoever wrote the archive last settles last: the row ends describing the live object, whatever
+     * the interleaving. False when no shard holds the batch (reported).
+     */
+    const settle = async (): Promise<boolean> => {
+      if (!meta.batch) return true;
+      for (let i = 0; i < SCRUB_PUT_TRIES; i++) {
+        const h = await bucket.head(key);
+        if (!h) return true;
+        const m = h.customMetadata ?? {};
+        if (!(isArchiveTombstone(m) ? await sync(0, 0, true) : await sync(Number(m.count ?? 0), h.size, false))) return false;
+        if ((await bucket.head(key))?.etag === h.etag) return true;
+      }
+      throw new EmberError("StorageError", `audit: archive ${key} kept changing while its batch row was updated; run the purge again`);
+    };
     /** The archive's metadata rewritten over the version read (its bytes unchanged): the marker cleared, the shard named. */
     /** Null when the archive changed since the read (the conditional write lost): the caller reads it again. */
     const clearMark = () => withOrigin(meta).then((m) => bucket.put(key, new Uint8Array(raw), { httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" }, customMetadata: m, ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}) }));
@@ -510,13 +528,12 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       return { changed: 0, rewritten: false, removed: false };
     }
     if (!changed) {
-      // A write of ours lost and the winner left nothing to purge: the row follows the object as it is.
-      if (synced) await sync(before.length, raw.byteLength, false);
+      // A write of ours lost and the winner left nothing to purge: the row follows the object as it is now.
+      if (synced) await settle();
       // An archive whose batch row an earlier scrub could not find (`unreconciled`): tried again, reported until found.
       else if (marked) {
-        if (!(await sync(before.length, raw.byteLength, false))) return { changed: 0, rewritten: false, removed: false, unreconciled: true };
-        // Another scrub changed the archive since our read (CodeRabbit, #207): the row just written may describe the
-        // version read, so read it again and reconcile against what is there now (the `synced` re-sync above).
+        if (!(await settle())) return { changed: 0, rewritten: false, removed: false, unreconciled: true };
+        // The mark cleared only over the version read; another scrub changed it meanwhile: read it again.
         if ((await clearMark()) === null) continue;
       }
       return { changed: 0, rewritten: false, removed: false };
@@ -533,7 +550,7 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       });
       if (tomb === null) continue;
       // Emptied (no plaintext left) and marked: if this update fails, the next purge lists the tombstone and does it.
-      await sync(0, 0, true);
+      await settle();
     } else {
       const body = await gzipNdjson(after);
       await sync(after.length, body.byteLength, false);
@@ -544,6 +561,9 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       });
       // R2 resolves a conditional put that lost to `null`: someone wrote this archive since the read. Read it again.
       if (put === null) continue;
+      // The row was written before the archive (a failure between them leaves the archive to the next run); it is
+      // settled now against what the archive is after our write and whatever wrote it since.
+      await settle();
     }
     return { changed, rewritten: !removed, removed, ...(unreconciled ? { unreconciled } : {}) };
   }

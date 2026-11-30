@@ -946,6 +946,48 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(batches.page[0]).toMatchObject({ count: 1, bytes: live.size });
   });
 
+  test("#207: whatever scrubs interleave on an archive, its batch row ends describing the live object (a scrub paused after its retry's read)", async () => {
+    const pauses: Array<() => Promise<unknown>> = [];
+    const { ember, bucket } = purgeSetup({
+      config: { shardKinds: ["org"] },
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        // The scrub on org:acme pauses after each of its reads while a scrub from global:main purges another table.
+        get: async (k: string) => {
+          const o = await b.get(k);
+          const run = pauses.shift();
+          if (o && run) await run();
+          return o;
+        },
+        list: b.list.bind(b),
+        put: b.put.bind(b),
+        delete: b.delete.bind(b),
+      }),
+    });
+    const internalOn = (shard: string, name: string, args: unknown = {}) =>
+      (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, shard);
+    for (const table of ["other", "third", "fourth"]) await ember.mutation(unsafeRef<"mutation">("hist:write"), { table, docId: `${table}1`, secret: `S-${table}` }, { shard: "org:acme" });
+    await ember.advance(2 * DAY);
+    await internalOn("org:acme", "archive");
+    const [key, obj] = [...bucket.objects.entries()][0]!;
+    const { shard: _s, ...legacy } = obj.customMetadata;
+    await bucket.put(key, obj.body, { customMetadata: { ...legacy, unreconciled: "1" } });
+    const other = (table: string) => async () => {
+      const g = pauses.splice(0);
+      await internalOn("global:main", "scrubArchives", { table, mode: "delete", fields: ["title"] });
+      pauses.push(...g);
+    };
+    // Paused after its first read: `third` goes (its write to clear the mark loses); paused after its retry's read:
+    // `fourth` goes, before its batch update.
+    pauses.push(other("third"), other("fourth"));
+    expect(await internalOn("org:acme", "scrubArchives", { table: "nope", mode: "delete", fields: ["title"] })).toMatchObject({ unreconciled: 0 });
+    const live = [...bucket.objects.values()][0]!;
+    expect((await gunzipNdjson(live.body)).length).toBe(1);
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } }, { shard: "org:acme" })) as { page: Array<{ count: number; bytes: number }> };
+    expect(batches.page[0]).toMatchObject({ count: 1, bytes: live.size });
+  });
+
   test("#207: scrubArchives updates the origin shard's batch row via archive shard metadata", async () => {
     const { ember, bucket } = purgeSetup();
     const internalOn = (shard: string, name: string, args: unknown = {}) =>
