@@ -27,7 +27,7 @@ function rig() {
   const e2ee = e2eeClient({ manifest });
   w.fill(e2ee.keyring);
   e2ee.unlock({ userId: "ana", org: w.verify() });
-  return { s, e2ee, ran };
+  return { s, e2ee, ran, w };
 }
 
 const settle = (p: Promise<unknown>) => p.then((v) => ({ ok: v }), (e: { code?: string; message?: string }) => ({ err: e.code ?? e.message }));
@@ -76,6 +76,30 @@ describe("E2EE client: retry under the session's changes", () => {
     const cached = [...(e2ee as unknown as { cache: Map<string, { docId: string }> }).cache.values()].map((e) => e.docId);
     expect(cached).toContain(id);
     expect(cached).not.toContain(refused);
+    c.close();
+  });
+
+  it("a sealed call stays sealed on its retry after the org relaxed its policy and the user confirmed it (B1)", async () => {
+    const { s, e2ee, w } = rig();
+    const sent: Array<Record<string, unknown>> = [];
+    const orig = e2ee.plugin.retry!;
+    (e2ee.plugin as { retry: typeof orig }).retry = (m, e) => {
+      sent.push(m.args);
+      // The server holds its refusal until the org lets notes be in clear and the user confirms the relaxation.
+      w.event({ type: "set_policy", enabled: false, modules: "all", suite: "classic", verificationMode: "tofu-alert", adminRecovery: false });
+      e2ee.setOrg(w.verify(), { confirmed: true });
+      return orig.call(e2ee.plugin, m, e);
+    };
+    const c = client(s, [e2ee.plugin]);
+    await c.mutation(api.notes.add, { text: "TOP SECRET written under the encrypt policy" });
+    expect(sent[0]!._e2ee).toBeDefined();
+    const rows = s.rows("org:acme", "notes");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!._e2ee).toBeDefined();
+    expect(JSON.stringify(rows)).not.toContain("TOP SECRET");
+    // The relaxed policy still holds for a call made under it: that one goes in clear.
+    await c.mutation(api.notes.add, { text: "written after the relaxation" });
+    expect(s.rows("org:acme", "notes").find((r) => r.text === "written after the relaxation")?._e2ee).toBeUndefined();
     c.close();
   });
 });

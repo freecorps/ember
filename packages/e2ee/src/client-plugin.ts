@@ -333,6 +333,8 @@ const SLOTS = new WeakMap<object, { ms: number; us: number }>();
 const MAX_ID_RETRIES = 3;
 /** Wire args sealed under an id this client generated → how many times that call was retried (`retry`); app args a `retry` built → the same count + 1. */
 const TRIES = new WeakMap<object, number>();
+/** App args a `retry` opened from a SEALED call: sealed again whatever the policy allows now (`seal` with `force`). */
+const RESEAL = new WeakSet<object>();
 
 /**
  * `<prefix>_<ULID>` in the engine's id format (`makeIdMicros`), from a CSPRNG: the 48-bit millisecond, then the
@@ -1021,8 +1023,9 @@ export class E2eeClient {
       tries = TRIES.get(args) ?? 0;
     }
     const mine = (w: Record<string, unknown>) => (tries === undefined || TRIES.set(w, tries), w);
-    // (`force`: `reseal` never turns a sealed call into one in clear, whatever the policy allows now.)
-    if (!force && t.mode === "optional" && plaintextAllowed(s.org, (this.o.moduleOf ?? ((x: string) => x))(f.table))) return { wireArgs: mine(plain), optimisticArgs: plain };
+    // (`force`: `reseal`, or a `retry` of a sealed call, never turns a sealed call into one in clear, whatever the
+    // policy allows now.)
+    if (!force && !RESEAL.has(args) && t.mode === "optional" && plaintextAllowed(s.org, (this.o.moduleOf ?? ((x: string) => x))(f.table))) return { wireArgs: mine(plain), optimisticArgs: plain };
     if (f.id === undefined) throw invalidInput("id", "type");
     // This plugin seals with the scope key: a zero-access-only table is written by the app (`sealToPublicKey`).
     if (!t.wkms.includes("scope-aes-gcm")) throw invalidInput("mode", "mismatch");
@@ -1165,7 +1168,8 @@ export class E2eeClient {
    * under a fresh id, at most `MAX_ID_RETRIES` times; anything else is not retried. Its sealed args are opened again
    * for it (the plaintext is not kept meanwhile): locked by then, the call rejects with `E2eeLocked`; the refused
    * envelope's decrypt cache entry is dropped (N3). A mutation restored from storage after a restart is not retried
-   * (its args were sealed in an earlier session): it fails as before. The client asks only about the refusal of a
+   * (its args were sealed in an earlier session): it fails as before. A sealed call stays sealed: its retry is sealed
+   * again whatever the policy allows by then (a relaxation confirmed meanwhile never puts it in clear). The client asks only about the refusal of a
    * call's only send, and queues the new call only as the identity it was made as (plugins.ts `retry`).
    */
   private retry(m: { fn: string; shard: string; args: Record<string, unknown> }, e: Error): Promise<Record<string, unknown>> | undefined {
@@ -1181,6 +1185,7 @@ export class E2eeClient {
       const plain = env === undefined ? { ...m.args } : (await this.unseal(m, m.args))!.plain;
       delete plain[id];
       TRIES.set(plain, n + 1);
+      if (env !== undefined) RESEAL.add(plain);
       return plain;
     })();
   }
