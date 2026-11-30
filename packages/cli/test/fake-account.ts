@@ -91,7 +91,11 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
       }
       if (method === "PUT" && rest === "/schedules") return ok({});
       if (method === "POST" && rest === "/subdomain") return ok({});
-      if (method === "POST" && rest === "/versions") return ok({ id: "v1" });
+      if (method === "POST" && rest === "/versions") {
+        // A version's secret_text bindings set those secrets (the others are kept: keep_bindings).
+        for (const b of call.metadata?.bindings ?? []) if (b.type === "secret_text") secretsOf(name!).set(b.name, b.text);
+        return ok({ id: "v1" });
+      }
       if (method === "POST" && rest === "/deployments") return ok({});
       if (method === "POST" && rest === "/tails") return ok({ id: "tail-1", url: "wss://tail.example/1", expires_at: "x" });
       if (method === "DELETE" && rest === "/tails/tail-1") return ok(null);

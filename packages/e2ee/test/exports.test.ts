@@ -23,6 +23,7 @@ import * as backup from "../src/backup.ts";
 import * as rn from "../src/rn.ts";
 import * as clientPlugin from "../src/client-plugin.ts";
 import * as multitab from "../src/multitab.ts";
+import * as migrations from "../src/migrations.ts";
 import * as blindIndex from "../src/blind-index.ts";
 import * as offline from "../src/offline.ts";
 import * as search from "../src/search/index.ts";
@@ -54,10 +55,10 @@ const KEYS = [
   "recipientKey", "reissueAccess", "scopePublicKey", "sealForMembers", "sealKeybox", "sealRecoveryKeybox", "zeroizeScopeKeys",
 ];
 const GRANTS = [
-  "LINK_KEY_LENGTH", "base64url", "buildLinkUrl", "createGrant", "createLinkGrant", "fromBase64url", "grantTargetKey", "linkFragment", "newGrantId",
-  "openGrant", "openLink", "openSharedItem", "parseGrant", "parseLinkFragment", "verifyGrant",
+  "LINK_KEY_LENGTH", "base64url", "buildLinkUrl", "createGrant", "createLinkGrant", "fromBase64url", "grantProof", "grantSignedBy", "grantSignedByChain", "grantTargetKey", "linkFragment", "newGrantId",
+  "openGrant", "openLink", "openSharedItem", "parseGrant", "parseLinkFragment", "unwrapScopeGrant", "verifyGrant",
 ];
-const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2EE_MIN_RESET_DELAY_MS", "E2ee", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "functions", "vDirectoryMode"];
+const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2EE_MIN_RESET_DELAY_MS", "E2ee", "MIGRATION_MAX_HEAD_GAP", "MIGRATION_MAX_PASSES", "MIGRATION_MAX_PENDING", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "functions", "vDirectoryMode"];
 const AUTH = ["DEFAULT_ADMIN_ROLES", "E2eeKeyring", "betterAuthOrgId", "betterAuthRole", "clearKeysOnIdentityChange", "e2eeAuthTriggers", "hasRole", "rolesOf"];
 const KT = [
   "KT_GOSSIP_CHANNEL", "KT_SPLIT_VIEW_REASONS", "KT_SUPERSEDED_REASONS", "KT_UNAUTHENTICATED_REASONS", "KT_WITNESS_REASONS", "MAX_LOG_ID_BYTES", "SMT_DEPTH", "SMT_EMPTY",
@@ -89,6 +90,10 @@ const RN = ["cryptoSupport", "forceNobleCrypto", "inlineScryptRunner", "secureSt
 // PR 5 (`/react` is pinned in test/node/react.test.tsx: it imports React)
 const CLIENT = ["DEFAULT_MAX_KT_AGE_MS", "E2eeClient", "checkLegacyImport", "e2eeClient", "e2eeMeta", "legacyImportDigest", "legacyImportKey", "legacyImportProof", "legacyImportTree", "monitorOwnLink", "waitForKtCoverage"];
 const MULTITAB = ["e2eeMultiTab"];
+const MIGRATIONS = [
+  "CLEANUP_TIMEOUT_MS", "DEFAULT_MIGRATION_BATCH", "E2EE_MIGRATION_DIRECTIONS", "E2EE_MIGRATION_LEASE_MS", "E2eeMigrations", "FILE_CHUNK_BYTES", "FRESH_HEAD_DIRECTIONS", "MAX_MIGRATION_BATCH", "MAX_MIGRATION_CONCURRENCY", "SEALED_FILE_CONTENT_TYPE",
+  "docHash", "fieldsVersion", "isSealedFileBlob", "mapFiles", "migrationJobName", "openFileBlob", "revokeDigest", "runClientMigration", "scopeOfDoc", "sealFileBlob",
+];
 // PR 6
 const BLIND_INDEX = ["blindIndexEquals", "blindIndexHooks", "blindIndexMatches", "blindIndexQuery", "blindIndexValues", "normalizeBlindIndexValue"];
 const OFFLINE = ["assertNoPlaintext", "e2eeOfflineStorage", "e2eeRestoredMutations", "sqlcipherOpen"];
@@ -145,6 +150,7 @@ describe("entry point surfaces", () => {
     ["@freecorps/ember-e2ee/rn", rn, RN],
     ["@freecorps/ember-e2ee/client", clientPlugin, CLIENT],
     ["@freecorps/ember-e2ee/multitab", multitab, MULTITAB],
+    ["@freecorps/ember-e2ee/migrations", migrations, MIGRATIONS],
     ["@freecorps/ember-e2ee/blind-index", blindIndex, BLIND_INDEX],
     ["@freecorps/ember-e2ee/offline", offline, OFFLINE],
     ["@freecorps/ember-e2ee/search", search, SEARCH],
@@ -156,7 +162,7 @@ describe("entry point surfaces", () => {
   });
 
   it("no internal helper is reachable from any entry point", () => {
-    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore, custody, custodyWorker, pairing, backup, rn, clientPlugin, multitab, blindIndex, offline, search, searchWorker, files] as Array<Record<string, unknown>>) {
+    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore, custody, custodyWorker, pairing, backup, rn, clientPlugin, multitab, migrations, blindIndex, offline, search, searchWorker, files] as Array<Record<string, unknown>>) {
       for (const name of INTERNAL) expect(name in mod, name).toBe(false);
     }
   });

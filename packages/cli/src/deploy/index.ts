@@ -15,12 +15,37 @@ import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
 import { parseAuthFrom, resolveAuthFrom, withAuthFrom, type SsoRegistry } from "../sso.ts";
-import { replicatedDeployNotes, type TableManifest } from "@freecorps/ember-server";
+import { E2EE_ALLOW_VAR, formatE2eeAllow, replicatedDeployNotes, type TableManifest } from "@freecorps/ember-server";
+
+/** Set on every upload once the app has used `.e2ee()` (see the deploy's vars); read by the runtime's capabilities. */
+export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
+import { E2eeCoverageError, e2eeDeployGuard, throwE2eeRefusals, type E2eeGuardReport } from "./preflight.ts";
 import { checkCredentialUrl } from "../secure-url.ts";
 
 export * from "./plan.ts";
 export { waitForShards, MigrationRefusedError, type WaitOptions, type ShardStatus } from "./wait.ts";
-export { preflightDeploy, preflightSupport, formatOutcome, PREFLIGHT_FEATURE, type PreflightOptions, type PreflightOutcome, type PreflightReport, type ShardPreflight } from "./preflight.ts";
+export {
+  preflightDeploy,
+  preflightSupport,
+  formatOutcome,
+  PREFLIGHT_FEATURE,
+  e2eeDeployGuard,
+  e2eeRefusals,
+  e2eeHint,
+  throwE2eeRefusals,
+  E2eeDowngradeError,
+  E2eeCoverageError,
+  E2eeMigrationError,
+  ALLOW_E2EE_MIGRATION_FLAG,
+  ALLOW_E2EE_DOWNGRADE_FLAG,
+  type E2eeAllowFlags,
+  type E2eeGuardReport,
+  type E2eeRefusalLine,
+  type PreflightOptions,
+  type PreflightOutcome,
+  type PreflightReport,
+  type ShardPreflight,
+} from "./preflight.ts";
 export { CfClient, CloudflareApiError, resolveToken } from "./cf.ts";
 export * from "./schema-history.ts";
 export * from "./files.ts";
@@ -83,6 +108,25 @@ export interface DeployOptions {
    * exist) only warns.
    */
   allowMissingEnv?: boolean;
+  /**
+   * `--allow-e2ee-migration` (docs/design/e2ee.md §7.1): `.e2ee()` changes over sealed documents that the old
+   * envelopes survive (the payload's encrypted fields, a blind index) are taken; then
+   * `ember e2ee migrate --direction reshape-fields | rekey` re-seals them. Never a scope change nor the last file
+   * field (no flag relaxes those). Sent to the shards as `EMBER_E2EE_ALLOW`, bound to this schema version.
+   */
+  allowE2eeMigration?: boolean;
+  /**
+   * `--allow-e2ee-downgrade`: "required" -> "optional" with encrypted documents, a mode dropped from `wkms`, or an
+   * encrypted field moved out of `.e2ee()` into clear.
+   */
+  allowE2eeDowngrade?: boolean;
+  /**
+   * Where the `.e2ee()` guard asks the shards (`POST /api/_ember/preflight`) before the upload. Default: `wait.url`,
+   * the auth URL, else the workers.dev URL. It receives the admin token (as `--wait` does). With `--allow-e2ee-*` its
+   * answers count only when it answers as this Worker (one of the script's active versions, from the Cloudflare
+   * API), and each shard is then asked pinned to that version; otherwise the deploy stops (`E2eeCoverageError`).
+   */
+  e2eeGuardUrl?: string;
 }
 
 /** A var of `defineApp({ env })`, as the manifest lists it. */
@@ -123,6 +167,8 @@ export interface DeployResult {
   ai?: { resources: AiResources; created: string[]; deleted: string[] };
   /** The schema rollback check against the registry's deploy history; absent when there is no registry. */
   schemaHistory?: SchemaHistoryCheck;
+  /** The `.e2ee()` guard (present when it ran: an `.e2ee()` schema, or a flag, on an existing Worker). */
+  e2ee?: E2eeGuardReport;
 }
 
 /** `ember deploy`'s exit code: 1 for a dry run that found a schema rollback without --allow-schema-rollback. */
@@ -246,6 +292,11 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   // An explicit --url for --wait is checked before the upload, not after it. A dry run sends nothing.
   if (wait?.url && !opts.dryRun) checkCredentialUrl(wait.url);
   const message = opts.message ?? `ember deploy (schema ${schemaVersion.slice(0, 12)})`;
+  const e2eeFlags = { ...(opts.allowE2eeMigration ? { migration: true } : {}), ...(opts.allowE2eeDowngrade ? { downgrade: true } : {}) };
+  // EMBER_E2EE_ALLOW is the deploy's own (`--allow-e2ee-*`, bound to this schema): never a var of ember.json.
+  if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_ALLOW_VAR)) throw new Error(`ember.json vars: ${E2EE_ALLOW_VAR} is set by ember deploy from --allow-e2ee-migration / --allow-e2ee-downgrade; remove it`);
+  if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_SEEN_VAR)) throw new Error(`ember.json vars: ${E2EE_SEEN_VAR} is set by ember deploy (the app has used .e2ee()); remove it`);
+  const schemaHasE2ee = Object.values(((prepared.schema as { tables?: Record<string, { e2ee?: unknown }> } | undefined)?.tables ?? {})).some((t) => !!t.e2ee);
   const localAuth = build.auth?.kind === "local";
   const authCfg = authSettings(project, env.name);
   const accountId = opts.accountId ?? env.config.account ?? c.account ?? process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -276,12 +327,17 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     // EMBER_RUNTIME_VERSION: the Ember release the Worker runs (apps show it); ember.json vars may override it.
     ...(() => {
       const version = runtimeVersion(project.dir);
-      const vars = { ...(version ? { EMBER_RUNTIME_VERSION: version } : {}), ...(env.config.vars ?? {}) };
+      // `--allow-e2ee-*`: bound to this schema version (the shards apply it only while migrating to it).
+      const allow = formatE2eeAllow(schemaVersion, e2eeFlags);
+      const vars = { ...(version ? { EMBER_RUNTIME_VERSION: version } : {}), ...(env.config.vars ?? {}), ...(allow ? { [E2EE_ALLOW_VAR]: allow } : {}) };
       return Object.keys(vars).length ? { vars } : {};
     })(),
     ...(c.resources ? { resources: c.resources } : {}),
-    ...(adminToken || opts.dashboardAdminToken
-      ? { secrets: { ...(adminToken ? { EMBER_ADMIN_TOKEN: adminToken } : {}), ...(opts.dashboardAdminToken ? { EMBER_ADMIN_TOKEN_DASHBOARD: opts.dashboardAdminToken } : {}) } }
+    // EMBER_E2EE_SEEN: sticky once a schema had `.e2ee()` (a shard not woken since may still hold sealed documents
+    // after `.e2ee()` left the schema). A SECRET, not a var: uploads keep secrets (`keep_bindings`) whatever this one
+    // sends, and the deploy reads their names without the admin API; the runtime's capabilities then say `e2ee`.
+    ...(adminToken || opts.dashboardAdminToken || schemaHasE2ee
+      ? { secrets: { ...(adminToken ? { EMBER_ADMIN_TOKEN: adminToken } : {}), ...(opts.dashboardAdminToken ? { EMBER_ADMIN_TOKEN_DASHBOARD: opts.dashboardAdminToken } : {}), ...(schemaHasE2ee ? { [E2EE_SEEN_VAR]: "1" } : {}) } }
       : {}),
     ...(localAuth ? { auth: true } : {}),
     ...(metrics ? { metrics } : {}),
@@ -458,6 +514,77 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     const sub = await client.request<{ subdomain?: string }>("GET", "/workers/subdomain");
     return sub.success && sub.result?.subdomain ? `https://${worker}.${sub.result.subdomain}.workers.dev` : null;
   };
+  // `.e2ee()` guards (docs/design/e2ee.md §7.1), also before anything is created or uploaded: every shard of the
+  // catalog plans this schema (with the flags) against its documents. Apps without `.e2ee()` (and no flag) skip it.
+  let e2eeReport: E2eeGuardReport | undefined;
+  const e2eeSchema = Object.values(schemaTables).some((t) => t.e2ee) || !!e2eeFlags.migration || !!e2eeFlags.downgrade;
+  // A schema without `.e2ee()` is checked too when the Worker carries the marker (the app used `.e2ee()`: dropping it
+  // over sealed documents is `remove`), and the guard runs (and warns) as for an `.e2ee()` schema. An app with neither
+  // makes no call at all (no capabilities, no workers.dev lookup). A Worker that had `.e2ee()` before the marker
+  // existed gets it on its next deploy with `.e2ee()`; until then each shard still refuses `remove` when it wakes.
+  const seenBefore = (current.secrets ?? []).includes(E2EE_SEEN_VAR);
+  // A relaxing flag needs every shard checked: its allowance (`EMBER_E2EE_ALLOW`) applies to every shard on this
+  // schema version, so an unchecked one would take the relaxed change (a downgrade, a reshape) unasked. Without a
+  // flag an unchecked shard is only a warning: it refuses a refused change itself when it wakes (MigrationRefused).
+  const relaxing = [e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean);
+  // Set only when the guard asked every shard of the registry catalog, through the Worker being deployed, and none
+  // refused: the one way an allowance is uploaded (checked below, before anything is created or uploaded).
+  let e2eeCovered = false;
+  if (current.exists && (e2eeSchema || seenBefore) && prepared.schema) {
+    const notChecked = (why: string) => {
+      if (relaxing.length) throw new E2eeCoverageError(relaxing, [{ shard: "*", error: why }], env.name);
+      log(`  warning: e2ee deploy guard not checked (${why}); without --allow-e2ee-* a shard still refuses an .e2ee() change over its documents when it wakes (MigrationRefused), and \`ember deploy --preflight\` asks them`);
+    };
+    const base = opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain());
+    if (!adminToken) notChecked("no EMBER_ADMIN_TOKEN");
+    else if (!base) notChecked("no deployment URL: pass --url");
+    else {
+      const reg = "exec" in registry ? (registry as unknown as SsoRegistry) : null;
+      e2eeReport = await e2eeDeployGuard({
+        url: base,
+        adminToken,
+        schema: prepared.schema as unknown as { version: string },
+        e2eeAllow: e2eeFlags,
+        ...(reg ? { catalog: async () => (await reg.exec("SELECT shard FROM shards WHERE project = ? AND env = ? ORDER BY shard", c.project, env.name)).map((r) => String(r.shard)) } : {}),
+        // With a flag, the plans must come from this Worker (the URL can be any `--url`): the capabilities call must
+        // answer as one of the script's active versions (Cloudflare API) and each shard is asked on that version.
+        ...(relaxing.length ? { bind: { worker, versions: current.activeVersions.map((v) => v.version_id) } } : {}),
+        ...(opts.fetch ? { fetch: opts.fetch } : {}),
+        log,
+      });
+      if (e2eeReport.tooOld) notChecked("the deployed runtime has no preflight endpoint");
+      throwE2eeRefusals(e2eeReport, env.name);
+      if (relaxing.length && e2eeReport.unchecked.length) throw new E2eeCoverageError(relaxing, e2eeReport.unchecked, env.name);
+      // No catalog (`registry: false`): only global:main was asked, so the other shards are unknown, not checked.
+      if (relaxing.length && !e2eeReport.complete) {
+        throw new E2eeCoverageError(relaxing, [{ shard: "+", error: "no shard catalog for this environment (the registry is off: registry: false), so only global:main was asked" }], env.name, "Deploy with the registry (its shard catalog lists every shard), or without the flag.");
+      }
+      e2eeCovered = relaxing.length > 0 && e2eeReport.complete;
+      for (const u of e2eeReport.unchecked) log(u.shard === "*" ? `  warning: e2ee deploy guard not checked (${u.error}); each shard still refuses an .e2ee() change over its documents when it wakes` : `  warning: e2ee deploy guard: ${u.shard} not checked: ${u.error}`);
+      // Without a relaxing flag, incomplete coverage does not stop the deploy (an unreachable shard would block every
+      // deploy), but it is said loudly: those shards fail closed, refusing a refused change when they wake
+      // (MigrationRefused, out of service until a deploy that fixes it), never running it over their documents.
+      const missed = e2eeReport.unchecked.filter((u) => u.shard !== "*");
+      // `shards`: those asked; a shard outside the registry catalog was not asked (still listed as not checked).
+      const total = e2eeReport.shards + missed.filter((u) => u.error === "not in the registry catalog").length;
+      const accepted = total - missed.length;
+      if (missed.length) {
+        log(`  WARNING: e2ee deploy guard checked ${accepted} of ${total} shard(s); ${missed.length} not checked (above). Deploying anyway (no --allow-e2ee-* flag, so no allowance is sent): a shard among them whose documents refuse the .e2ee() change stops with MigrationRefused when it wakes, until a deploy that fixes it. Ask them with \`ember deploy --preflight --env ${env.name}\` once they answer.`);
+      }
+      if (!e2eeReport.tooOld && accepted > 0) log(`  e2ee: ${accepted} shard(s) accept the .e2ee() changes${e2eeFlags.migration || e2eeFlags.downgrade ? ` (${[e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean).join(" ")})` : ""}`);
+    }
+  }
+  // The allowance is never built for an upload the guard did not fully check (CodeRabbit advisory a, round 7): a
+  // schema-less prebuilt input (nothing to plan), a first deploy (no Worker to ask), or any path above that did not
+  // set `e2eeCovered`.
+  if (relaxing.length && !e2eeCovered) {
+    const why = !current.exists
+      ? { error: `${worker} is not deployed yet, so there is no shard to ask (and no sealed document for the allowance to relax)`, hint: "Deploy without the flag." }
+      : !prepared.schema
+        ? { error: "the prebuilt input has no schema manifest, so the shards cannot plan it", hint: "Pass the prebuilt input's schema (ember codegen's manifest), or deploy without the flag." }
+        : { error: "the deploy guard did not run", hint: "Deploy without the flag." };
+    throw new E2eeCoverageError(relaxing, [{ shard: "*", error: why.error }], env.name, why.hint);
+  }
   let authUrl: string | null = null;
   if (localAuth) {
     authUrl = authCfg.url ?? (workersDev = await subdomain());
@@ -645,9 +772,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       ...(opts.sleep ? { sleep: opts.sleep } : {}),
     };
     const shards = await waitForShards(w);
-    return { plan, versionId, url, dryRun: false, shards, ...(schemaHistory ? { schemaHistory } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}) };
+    return { plan, versionId, url, dryRun: false, shards, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}) };
   }
-  return { plan, versionId, url, dryRun: false, ...(schemaHistory ? { schemaHistory } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}) };
+  return { plan, versionId, url, dryRun: false, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}) };
 }
 
 /** GET the Auth DO's JWKS through the public URL, retrying while a fresh workers.dev route propagates. */

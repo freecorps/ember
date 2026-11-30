@@ -40,6 +40,12 @@ async function bundle(entry: string) {
  *   against CI's numbers. `errors.ts` grew (the PR 5 reasons, `E2eeLocked { result }`) and every entry that pulls it
  *   grew with it: on CI /sigchain 45 096 B (past 44 KiB) -> 46 KiB; /seal 36 523 B and root 38 058 B (3.5% left) ->
  *   38 and 39.5 KiB. The others keep more than 4% on CI.
+ * PR 7 (whole entry): /migrations 60.3 KiB on macOS (the runners: sealing, opening, grants, `legacy_import`, the
+ *   KT wait, and the server builders of `E2eeMigrations`) -> 64 KiB. `E2eeMigrationFailed` grew errors.ts: every
+ *   other entry keeps more than 4%.
+ * PR 7 review rounds: /migrations 63.2 KiB on macOS after rounds 3-4, 63.9 KiB (65 468 B; CI 65 893 B, past 64 KiB)
+ *   after the re-check fixes (the org-view freshness gate, the operator's grant options, `collectLegacyProofs`,
+ *   `userKtProof`) -> 68 KiB (3% left on CI).
  * PR 6 (whole entries, macOS): /blind-index 12 994 B, /offline 10 378 B (the E2EE boundary, the epoch revalidation;
  *   no crypto of its own: it reseals through the client), /search 26 938 B (the server's query compiler, the FTS5
  *   core, the indexer, the hybrid merge, the encrypted persistence), /search/worker 20 173 B. /client grew with the
@@ -47,7 +53,13 @@ async function bundle(entry: string) {
  * PR 6 review round (ceilings kept): /blind-index 13 515 B (per-index keys cached, `blindIndexQuery`), /offline
  *   11 123 B (durable parking of a refused restored mutation), /search 29 357 B (FTS5's tokenizers in JS, the heap
  *   wipe, provenance; 4% left), /search/worker 21 303 B, /client 62 141 B.
+ * Merge of PR 6 into PR 7 (macOS): PR 7's `E2eeMigrationFailed` in errors.ts reaches every PR 6 entry (~200-300 B):
+ *   /search 30 339 B (1.2% left under 30 KiB) -> 31 KiB, /offline 11 629 B (1.2% left) -> 12 KiB; /blind-index
+ *   13 735 B, /search/worker 21 845 B, /client 62 509 B (3.1% left) keep theirs. /migrations 65 654 B (the per-index
+ *   blind-index key, the R1 head checks) keeps 68 KiB (5.6% left).
  * PR 8: /files 20.3 KiB (sealing, opening, ranges, upload; AES-GCM, HKDF and SHA-256 only, no HPKE or scrypt).
+ * Merge of PR 7 into PR 8 (macOS, ceilings kept): /files 21 723 B, /migrations 66 625 B (PR 8's labels in errors.ts;
+ *   4.3% left), /offline 11 722 B, /search 30 359 B; the others unchanged.
  */
 const KiB = 1024;
 const CEILINGS = {
@@ -66,9 +78,10 @@ const CEILINGS = {
   rn: 48 * KiB,
   client: 63 * KiB,
   multitab: 41 * KiB,
+  migrations: 68 * KiB,
   blindIndex: 14.5 * KiB,
-  offline: 11.5 * KiB,
-  search: 30 * KiB,
+  offline: 12 * KiB,
+  search: 31 * KiB,
   searchWorker: 22.5 * KiB,
   files: 22.5 * KiB,
 } as const;
@@ -106,6 +119,7 @@ describe("bundle size", () => {
     ["@freecorps/ember-e2ee/rn (everything)", `export * from "@freecorps/ember-e2ee/rn";`, CEILINGS.rn],
     ["@freecorps/ember-e2ee/client (everything)", `export * from "@freecorps/ember-e2ee/client";`, CEILINGS.client],
     ["@freecorps/ember-e2ee/multitab", `export * from "@freecorps/ember-e2ee/multitab";`, CEILINGS.multitab],
+    ["@freecorps/ember-e2ee/migrations (everything)", `export * from "@freecorps/ember-e2ee/migrations";`, CEILINGS.migrations],
     ["@freecorps/ember-e2ee/blind-index", `export * from "@freecorps/ember-e2ee/blind-index";`, CEILINGS.blindIndex],
     ["@freecorps/ember-e2ee/offline", `export * from "@freecorps/ember-e2ee/offline";`, CEILINGS.offline],
     ["@freecorps/ember-e2ee/search (everything)", `export * from "@freecorps/ember-e2ee/search";`, CEILINGS.search],

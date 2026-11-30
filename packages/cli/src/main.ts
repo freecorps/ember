@@ -24,6 +24,7 @@ import { resolveBaseUrl, run } from "./run.ts";
 import { restoreCommand } from "./restore.ts";
 import { expoChannel, expoList, expoPause, expoPublish, expoRollback, expoRollout, type ExpoOptions, type ExpoPlatform } from "./expo.ts";
 import { cancelMigration, exitCode, migrationStatus, runMigration } from "./migrations.ts";
+import { e2eeControl, e2eeExitCode, e2eeMigrate, e2eeStatus, type E2eeDirection } from "./e2ee.ts";
 import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
 import { importConvex, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
 import { importConvexDeltas } from "./import-convex-delta.ts";
@@ -69,6 +70,7 @@ Commands:
                                           serves the Ember Dashboard on http://127.0.0.1:8788 for this runtime: no
                                           login (this machine only), a local registry, no account
   deploy --preflight [--env prod | --url URL] [--shard kind:key ...] [--admin-token T] [--allow-schema-rollback]
+                     [--allow-e2ee-migration] [--allow-e2ee-downgrade]
                                           Upload nothing: ask each live shard (the registry catalog, or --shard)
                                           what its migration planner would do with this schema (steps, staged
                                           backfills, storage conversions), against its data, writing nothing.
@@ -77,6 +79,7 @@ Commands:
   deploy [--env prod] [--gradual N] [--dry-run] [--message text]
          [--wait [--shard kind:key ...] [--wait-timeout s] [--url URL]] [--admin-token T]
          [--dashboard | --no-dashboard] [--allow-schema-rollback] [--allow-missing-env]
+         [--allow-e2ee-migration] [--allow-e2ee-downgrade]
                                           Deploy ember-<project>-<env> through the Cloudflare API. --wait polls
                                           global:main (+ --shard) until migrated; fails on a refused migration.
                                           Stops before uploading when the app schema is one this env already left
@@ -84,6 +87,22 @@ Commands:
                                           --dry-run reports it and exits 1.
                                           Stops when a var declared in defineApp({ env }) is neither a secret on
                                           the Worker nor a var in ember.json, unless --allow-missing-env
+                                          With .e2ee() tables, every shard first plans the schema against its
+                                          documents and the deploy stops on an .e2ee() refusal, with the count per
+                                          shard: "required" -> "optional" over encrypted documents or a mode dropped
+                                          from wkms, or an encrypted field moved out of .e2ee() into clear
+                                          (E2eeDowngradeError) unless --allow-e2ee-downgrade; a change of the
+                                          encrypted fields (dropped, retyped, made required) or a blind index over
+                                          sealed documents unless --allow-e2ee-migration (then ember e2ee migrate).
+                                          Never allowed: "required" over documents in clear, .e2ee() removed over
+                                          encrypted ones (migrate --direction encrypt / decrypt first), a scope
+                                          change (decrypt first, or another table) and the last v.file() dropped
+                                          while _e2ee.files lists files (drop the references first)
+                                          An --allow-e2ee-* flag needs every shard checked (its allowance holds
+                                          for every shard on the version): one not checked stops the deploy, as
+                                          do no shard catalog (registry off), a prebuilt input without its schema,
+                                          a first deploy, and a --url that does not answer as this Worker (one of
+                                          its active versions; each shard is then asked on that version)
                                           The first deploy in a terminal asks whether to add the Ember Dashboard
                                           and saves the answer ("dashboard" in ember.json); CI never asks.
                                           ember.json "limits": { "cpuMs" } and "placement": "smart" go up with a
@@ -159,6 +178,52 @@ Commands:
                                           unless done on every shard (gate for making a field required)
   migrations cancel <name> [--shard kind:key | --all [--kind org]]
                                           Stop it after the current batch (run again to resume)
+  e2ee migrate --table T --direction encrypt|decrypt|rekey|upgrade-pq|reshape-fields|reseal-scope
+               [--shard kind:key | --all [--kind org]] [--batch-size N] [--restart] [--wait [--wait-timeout s]]
+               [--key-file F [--witness URL | --no-kt] [--min-head G:S] [--pin-file P] [--accept-policy-change G:S:H]
+                [--user-field f] [--policy-module m] [--all-documents] [--revoke gid|target]...
+                [--drop-unreachable-grants T] [--as userId] [--concurrency-docs N] [--delay-ms N] [--yes]]
+               [--module m] [--env name | --url URL] [--admin-token T]
+                                          Data migration of an .e2ee() table (@freecorps/ember-e2ee/migrations; the
+                                          app exports E2eeMigrations.functions() from an ember/ module). encrypt of
+                                          a table accepting hpke-* runs on the SERVER (zero-access, workpool steps,
+                                          CAS per document, R2 files re-encrypted): started per shard, --wait polls
+                                          (--wait-timeout in seconds). Every other direction (and encrypt with
+                                          --key-file, into scope-aes-gcm) runs HERE with the keys of --key-file (mode
+                                          0600: scope secrets + the chain admin's signing key): decrypt (only where the
+                                          org's signed policy leaves the table in clear), rekey (new epoch and DEK;
+                                          grants that prove the old DEK re-encapsulated, the rest dropped, #k= links
+                                          revoked), upgrade-pq, reshape-fields, reseal-scope (hpke-* ->
+                                          scope-aes-gcm). The org chain is verified against the key file's pin (or
+                                          --pin-file) or with the witness: never taken from the server alone.
+                                          Neither proves it current: rekey, upgrade-pq and decrypt need --min-head
+                                          G:S (the org head you know: after the removal and rotation to honor), also
+                                          with --witness (the witness sees only the links the server maps into its
+                                          log; with it the run also waits until the links served are covered). A
+                                          revoked device's grants: --revoke user:<id> (a server can withhold the
+                                          revoke_device from the user log too). Content from the
+                                          server is published in a signed legacy_import and witnessed (--witness)
+                                          before it is written; --no-kt only without a KT log (never for a strict
+                                          org). --revoke: grants you revoked (gid, user:<id>, scope:<s>:<epoch>):
+                                          always dropped (else the server's revocation list is trusted); only with
+                                          rekey --all-documents (every document gets a new DEK). A grant
+                                          whose recipient cannot be reached, or a device grant whose grantor's chain
+                                          cannot be verified with --witness, stops the run (its gid in the job's
+                                          error) unless --drop-unreachable-grants <table> (they lose access).
+                                          --user-field: the field naming each document's user (scope "user").
+                                          --policy-module: the app's policy module of the table (decrypt).
+                                          --accept-policy-change: confirm the signed policy change the run printed.
+                                          --all-documents (rekey): also documents already under the current epoch
+                                          (--all selects shards). --witness verifies in strict mode.
+                                          Done = a full pass over the table found nothing to do, as the shard
+                                          reports it; migrate on a done job runs a fresh pass. Asks for the table
+                                          name (or --yes)
+  e2ee status [--table T --direction D] [--shard kind:key | --all [--kind org]] [--json]
+                                          Jobs per shard (read, written, CAS retries, batches); with a table, exits
+                                          1 unless done on every shard
+  e2ee pause|resume|cancel --table T --direction D [--shard kind:key | --all [--kind org]]
+                                          Between batches. resume continues a server-side job from its checkpoint;
+                                          a client-side one continues when migrate runs again
   sentry sourcemaps upload --project <id> --release <r> [--dist d] [--url-prefix ~/] [--component sentry]
                            [--env name | --url URL] [--token T] [--dry-run] <dir>
                                           Source maps of a build (*.map under <dir>) to @freecorps/ember-sentry for
@@ -362,11 +427,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           preflight: { type: "boolean" },
           "allow-schema-rollback": { type: "boolean" },
           "allow-missing-env": { type: "boolean" },
+          "allow-e2ee-migration": { type: "boolean" },
+          "allow-e2ee-downgrade": { type: "boolean" },
           preview: { type: "string" },
           destroy: { type: "boolean" },
         },
       });
       const allowSchemaRollback = !!values["allow-schema-rollback"];
+      const e2eeAllow = { ...(values["allow-e2ee-migration"] ? { migration: true } : {}), ...(values["allow-e2ee-downgrade"] ? { downgrade: true } : {}) };
       if (values.destroy && values.preview === undefined) throw new Error("--destroy needs --preview <branch> (`ember destroy --env name --yes` deletes a declared environment)");
       if (values.preview !== undefined) {
         if (values.env) throw new Error("--preview <branch> names the environment itself (preview-<slug>): drop --env");
@@ -374,7 +442,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const project = loadProject();
         const name = previewOf(project, values.preview);
         if (values.destroy) {
-          const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "allow-schema-rollback", "allow-missing-env", "url", "admin-token", "shard"] as const).filter((k) => values[k] !== undefined);
+          const clash = (["dry-run", "wait", "gradual", "message", "wait-timeout", "dashboard", "no-dashboard", "allow-schema-rollback", "allow-missing-env", "allow-e2ee-migration", "allow-e2ee-downgrade", "url", "admin-token", "shard"] as const).filter((k) => values[k] !== undefined);
           if (clash.length) throw new Error(`--destroy deletes the preview: it does not take ${clash.map((k) => `--${k}`).join(", ")}`);
           // --destroy is the explicit ask: a preview's data is disposable by definition (no --yes, CI runs it on branch delete).
           const r = await destroy(project, { env: name, yes: true, ...(values.registry ? { registryName: values.registry } : {}) });
@@ -405,6 +473,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           localRuntime: runtimeVersion(project.dir),
           ...(values.shard?.length ? { shards: values.shard } : {}),
           ...(allowSchemaRollback ? { allowSchemaRollback } : {}),
+          ...(e2eeAllow.migration || e2eeAllow.downgrade ? { e2eeAllow } : {}),
           ...(env
             ? {
                 env: env.name,
@@ -449,6 +518,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           ...(values.registry ? { registryName: values.registry } : {}),
           ...(allowSchemaRollback ? { allowSchemaRollback } : {}),
           ...(values["allow-missing-env"] ? { allowMissingEnv: true } : {}),
+          ...(e2eeAllow.migration ? { allowE2eeMigration: true } : {}),
+          ...(e2eeAllow.downgrade ? { allowE2eeDowngrade: true } : {}),
+          ...(values.url ? { e2eeGuardUrl: values.url } : {}),
           ...(values.wait
             ? {
                 wait: {
@@ -769,6 +841,104 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (values.json) console.log(JSON.stringify(r, (_k, x) => (typeof x === "bigint" ? x.toString() : x), 2));
       else printImportReport(r);
       return 0;
+    }
+    case "e2ee": {
+      const { values, positionals } = parseArgs({
+        args: rest,
+        allowPositionals: true,
+        options: {
+          env: { type: "string" },
+          url: { type: "string" },
+          "admin-token": { type: "string" },
+          shard: { type: "string" },
+          all: { type: "boolean" },
+          kind: { type: "string" },
+          module: { type: "string" },
+          table: { type: "string" },
+          direction: { type: "string" },
+          "batch-size": { type: "string" },
+          restart: { type: "boolean" },
+          wait: { type: "boolean" },
+          "wait-timeout": { type: "string" },
+          "key-file": { type: "string" },
+          witness: { type: "string" },
+          "no-kt": { type: "boolean" },
+          "pin-file": { type: "string" },
+          "accept-policy-change": { type: "string" },
+          "policy-module": { type: "string" },
+          "all-documents": { type: "boolean" },
+          "min-head": { type: "string" },
+          revoke: { type: "string", multiple: true },
+          "drop-unreachable-grants": { type: "string" },
+          "user-field": { type: "string" },
+          as: { type: "string" },
+          "concurrency-docs": { type: "string" },
+          "delay-ms": { type: "string" },
+          yes: { type: "boolean" },
+          concurrency: { type: "string" },
+          json: { type: "boolean" },
+          registry: { type: "string" },
+        },
+      });
+      const [sub] = positionals;
+      if (sub !== "migrate" && sub !== "status" && sub !== "pause" && sub !== "resume" && sub !== "cancel") throw new Error("usage: ember e2ee migrate|status|pause|resume|cancel (see ember --help)");
+      if (sub !== "status" && (!values.table || !values.direction)) throw new Error(`usage: ember e2ee ${sub} --table <table> --direction <direction>`);
+      const project = loadProject();
+      const env = values.env ? resolveEnv(project, values.env) : null;
+      const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+      if (!adminToken) throw new Error("e2ee needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token; for `ember dev`, start it with EMBER_ADMIN_TOKEN set)");
+      const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env: env.name } : {}) });
+      let reg: Promise<D1Registry> | null = null;
+      const registry = () => (reg ??= D1Registry.open(accountClient(project, undefined, env?.name), registryName(values.registry), { create: false }));
+      const num = (k: "batch-size" | "concurrency-docs" | "delay-ms" | "concurrency") => (values[k] !== undefined ? Number(values[k]) : undefined);
+      const o = {
+        url,
+        adminToken,
+        project,
+        ...(values.shard ? { shard: values.shard } : {}),
+        ...(values.all ? { all: true } : {}),
+        ...(values.kind ? { kind: values.kind } : {}),
+        ...(values.module ? { module: values.module } : {}),
+        ...(values.json ? { json: true } : {}),
+        ...(values.as ? { as: values.as } : {}),
+        ...(values.concurrency ? { concurrency: Math.max(1, num("concurrency") || 8) } : {}),
+        catalog: async () => {
+          if (!env) throw new Error("--all needs --env (the registry catalog lists deployed shards)");
+          return (await (await registry()).exec("SELECT shard FROM shards WHERE project = ? AND env = ? ORDER BY shard", project.config.project, env.name)).map((r) => String(r.shard));
+        },
+      };
+      const direction = values.direction as E2eeDirection;
+      if (sub === "status") {
+        const outs = await e2eeStatus({ ...o, ...(values.table ? { table: values.table } : {}), ...(values.direction ? { direction } : {}) });
+        return values.table ? e2eeExitCode(outs, "status") : outs.some((x) => x.error) ? 1 : 0;
+      }
+      if (sub !== "migrate") return (await e2eeControl({ ...o, table: values.table!, direction }, sub)).some((x) => x.error) ? 1 : 0;
+      const outs = await e2eeMigrate({
+        ...o,
+        table: values.table!,
+        direction,
+        ...(values["batch-size"] ? { batchSize: num("batch-size")! } : {}),
+        ...(values.restart ? { restart: true } : {}),
+        ...(values.wait ? { wait: true } : {}),
+        ...(values["wait-timeout"] ? { waitTimeoutMs: Number(values["wait-timeout"]) * 1000 } : {}),
+        // Present but empty is refused by e2eeMigrate (never read as "no key file": that would pick the server side).
+        ...(values["key-file"] !== undefined ? { keyFile: values["key-file"] } : {}),
+        ...(values.witness ? { witness: values.witness } : {}),
+        ...(values["no-kt"] ? { noKt: true } : {}),
+        ...(values["pin-file"] ? { pinFile: values["pin-file"] } : {}),
+        ...(values["accept-policy-change"] ? { acceptPolicyChange: values["accept-policy-change"] } : {}),
+        ...(values["policy-module"] ? { policyModule: values["policy-module"] } : {}),
+        ...(values["all-documents"] ? { allDocuments: true } : {}),
+        ...(values["min-head"] ? { minHead: values["min-head"] } : {}),
+        // The operands as given: e2eeMigrate splits them and refuses one with an empty selector (`--revoke=,`).
+        ...(values.revoke !== undefined ? { revoke: values.revoke } : {}),
+        ...(values["drop-unreachable-grants"] !== undefined ? { dropUnreachableGrants: values["drop-unreachable-grants"] } : {}),
+        ...(values["user-field"] ? { userField: values["user-field"] } : {}),
+        ...(values["concurrency-docs"] ? { clientConcurrency: Math.max(1, num("concurrency-docs") || 4) } : {}),
+        ...(values["delay-ms"] ? { delayMs: Math.max(0, num("delay-ms") || 0) } : {}),
+        ...(values.yes ? { yes: true } : {}),
+      });
+      return e2eeExitCode(outs, values.wait ? "wait" : "migrate");
     }
     case "migrations": {
       const { values, positionals } = parseArgs({
