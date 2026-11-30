@@ -408,6 +408,58 @@ describe("#203: EMBERF2 in the client runner (path B)", () => {
     expect(new Set(d._e2ee!.files)).toEqual(new Set([f.id, attachment]));
   });
 
+  it("a union of two extended references: the member whose own fields the stored reference has is the one walked (#207)", async () => {
+    const w = await migrationWorld();
+    const vt = w.manifest.tables.vault!;
+    const ref = vt.files!.doc! as { kind: "object"; fields: Record<string, unknown> };
+    const ext = (k: string) => ({ kind: "object", fields: { ...ref.fields, [k]: { shape: { kind: "string" }, optional: false } } });
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, either: { kind: "union", members: [ext("a"), ext("b")] } } } } };
+    const r1 = await upload(w, enc.encode("second member's"));
+    const id = await sealedVault(w, 1, async () => ({ fields: { title: "t", either: { ...r1, b: "B" } }, files: [r1.id] }));
+    await w.rotate();
+    expect(await runner(w, "rekey", { manifest: manifest as never })).toMatchObject({ state: "done", changed: 1 });
+    const d = (await get(w, id))!;
+    const f = (await openScope(w, d, 2)).either as unknown as E2eeFileRef & { b: string };
+    expect(f.id).not.toBe(r1.id);
+    expect(f.b).toBe("B");
+    expect(d._e2ee!.files).toEqual([f.id]);
+  });
+
+  it("reshape-fields: a nested v.file() of a union member that becomes an E2eeFileRef (same field names) is converted, not skipped (#207)", async () => {
+    const w = await migrationWorld();
+    const vt = w.manifest.tables.vault!;
+    const fv = fieldsVersion(vt.fields);
+    const member = (attachment: unknown) => ({ kind: "object", fields: { kind: { shape: { kind: "literal", value: "file" }, optional: false }, attachment: { shape: attachment, optional: false } } });
+    const text = { kind: "object", fields: { kind: { shape: { kind: "literal", value: "text" }, optional: false }, text: { shape: { kind: "string" }, optional: false } } };
+    // The field names stay (same `fv`); only the member's nested `attachment` changes from v.file() to an E2eeFileRef.
+    const after = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, either: { kind: "union", members: [member(vt.files!.doc!), text] } } } } };
+    const docId = makeIdMicros("vault", Date.now() * 1000 + 7, Math.random);
+    const doc = { shard: "org:acme", table: "vault", docId };
+    const seal = (d: typeof doc, f: Record<string, unknown>) => sealEnvelope({ doc: d, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields: f });
+    const att = await putFile(w, await sealFileBlob(enc.encode("nested"), { doc, field: "either", ordinal: 0 }, seal), true);
+    await insert(w, { _e2ee: await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields: { title: "t", either: { kind: "file", attachment: att } }, files: [att], fv }) }, docId);
+    expect(await runner(w, "reshape-fields", { manifest: after as never })).toMatchObject({ state: "done", changed: 1 });
+    const d = (await get(w, docId))!;
+    const got = (await openScope(w, d, 1)).either as unknown as { kind: string; attachment: E2eeFileRef };
+    expect(got.kind).toBe("file");
+    expect(typeof got.attachment).toBe("object");
+    expect(new TextDecoder().decode(await openFileBytes(await readFile(w, got.attachment.id), got.attachment))).toBe("nested");
+    expect(d._e2ee!.files).toEqual([got.attachment.id]);
+  });
+
+  it("a value no union member takes, holding a file: refused (never sealed with the file out of the inventory) (#207)", async () => {
+    const w = await migrationWorld();
+    const vt = w.manifest.tables.vault!;
+    const only = { kind: "object", fields: { kind: { shape: { kind: "literal", value: "text" }, optional: false }, text: { shape: { kind: "string" }, optional: false } } };
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, either: { kind: "union", members: [only, { kind: "file" }] } } } } };
+    const r1 = await upload(w, enc.encode("unreachable layout"));
+    const id = await sealedVault(w, 1, async () => ({ fields: { title: "t", either: { kind: "gone", ref: r1 } }, files: [r1.id] }));
+    await w.rotate();
+    await expect(runner(w, "rekey", { manifest: manifest as never })).rejects.toMatchObject({ data: { reason: "files" } });
+    expect((await status(w, "rekey")).lastError).toContain(`file ${r1.id} of document ${id}`);
+    expect((await get(w, id))!._e2ee!.epoch).toBe(1);
+  });
+
   it("reshape-fields: a v.file() that becomes v.union(E2eeFileRef, v.string()) keeps its file in the inventory; a string the envelope never listed stays a string (#207)", async () => {
     const w = await migrationWorld();
     const sentinel = "b".repeat(32);
@@ -513,7 +565,7 @@ async function resetWorld(grants: Array<{ epoch: number; tamper: "flip" | "short
   }
   for (const l of more) await w.as("ana").mutation(makeFunctionReference("chain:appendOrg") as never, { link: l } as never, ORG as never);
   const org = await view();
-  const run = (o: { transport?: ClientMigrationOptions["transport"]; drop?: string[] } = {}) =>
+  const run = (o: { transport?: ClientMigrationOptions["transport"]; drop?: string[]; extra?: Partial<ClientMigrationOptions> } = {}) =>
     runClientMigration({
       transport: o.transport ?? w.transport(),
       module: "mig",
@@ -527,6 +579,7 @@ async function resetWorld(grants: Array<{ epoch: number; tamper: "flip" | "short
       minHead: headOf(org),
       legacy: { signer: signer(w.ana.master), verifyKt: kt(2), timeoutMs: 2000, intervalMs: 5 },
       grants: { grantor: { userId: "ana", signer: signer(w.ana.master) }, ...(o.drop ? { drop: o.drop } : {}) },
+      ...o.extra,
     });
   return { w, id, gids, run };
 }
@@ -562,6 +615,15 @@ describe("#203 N3: liveness after a reset with an unproved scope grant", () => {
     expect(await run({ transport })).toMatchObject({ state: "done", changed: 1 });
     expect(older).toBe(0);
     expect((await item(w, id)).grants.map((g) => g.gid)).toEqual(gids);
+  });
+
+  it("an older generation's links that never arrive count as unreadable after historyTimeoutMs: the conservative rule, not a hang (#207)", async () => {
+    const { w, id, run } = await resetWorld([{ epoch: 2, tamper: "flip" }]);
+    const base = w.transport();
+    const transport = { ...base, query: (fn: string, a: Record<string, unknown>) => (fn === "mig:orgLinks" && a.chainGen === 1 ? new Promise<never>(() => {}) : base.query(fn, a)) };
+    await expect(run({ transport, extra: { historyTimeoutMs: 50 } })).rejects.toMatchObject({ data: { reason: "grants" } });
+    expect((await noteStatus(w)).lastError).toContain("is not in the keyring");
+    expect((await item(w, id)).grants).toHaveLength(1);
   });
 
   it("an epoch generation 1 DID publish, its key gone: the run stops (the grant may be real); --drop-grant <gid> drops that one, other grants kept", async () => {

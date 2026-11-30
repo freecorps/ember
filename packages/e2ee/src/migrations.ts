@@ -275,6 +275,41 @@ const isFileRefShape = (s: Shape): boolean => {
   return f.v?.shape.kind === "literal" && f.v.shape.value === 1 && f.id?.shape.kind === "file" && f.key?.shape.kind === "bytes" && f.fid?.shape.kind === "bytes" && !!f.chunk && !!f.size && !!f.sha256;
 };
 const FILE_REF_FIELDS: ReadonlySet<string> = new Set(Object.keys((e2eeFileRefValidator.shape as Extract<Shape, { kind: "object" }>).fields));
+/** A position no schema member fits: `migrateFile` refuses whatever it holds. */
+const NO_FIT: FileAccepts = { file: false, ref: false };
+const ANY: Shape = { kind: "any" };
+const relaxedMemo = new WeakMap<Shape, Shape>();
+/**
+ * `s` with every file position (a `v.file()`, an `E2eeFileRef`) taking anything: what a value still in a schema's
+ * previous file layout validates against. A reference shape keeps its own fields, only its extra ones relaxed.
+ */
+function relaxedFiles(s: Shape, top = true): Shape {
+  const hit = relaxedMemo.get(s);
+  if (hit && top) return hit;
+  let out: Shape;
+  if (s.kind === "file") out = ANY;
+  else if (s.kind === "object" && isFileRefShape(s)) out = top ? { kind: "object", fields: Object.fromEntries(Object.entries(s.fields).map(([k, f]) => [k, FILE_REF_FIELDS.has(k) ? f : { ...f, shape: relaxedFiles(f.shape, false) }])) } : ANY;
+  else if (s.kind === "object") out = { kind: "object", fields: Object.fromEntries(Object.entries(s.fields).map(([k, f]) => [k, { ...f, shape: relaxedFiles(f.shape, false) }])) };
+  else if (s.kind === "array") out = { ...s, item: relaxedFiles(s.item, false) };
+  else if (s.kind === "record") out = { ...s, value: relaxedFiles(s.value, false) };
+  else if (s.kind === "union") out = { kind: "union", members: s.members.map((m) => relaxedFiles(m, false)) };
+  else out = s;
+  if (top) relaxedMemo.set(s, out);
+  return out;
+}
+/** The first file a value holds (a reference object, or a string the envelope's inventory lists), at any depth. */
+function strayFile(x: unknown, known: ReadonlySet<string> | undefined, depth = 0): FileValue | undefined {
+  if (depth > 32) return undefined;
+  if (typeof x === "string") return known?.has(x) ? x : undefined;
+  if (typeof x !== "object" || x === null || x instanceof Uint8Array) return undefined;
+  const r = x as { v?: unknown; id?: unknown; key?: unknown };
+  if (r.v === 1 && typeof r.id === "string" && r.key instanceof Uint8Array) return x as E2eeFileRef;
+  for (const y of Array.isArray(x) ? x : Object.values(x)) {
+    const f = strayFile(y, known, depth + 1);
+    if (f !== undefined) return f;
+  }
+  return undefined;
+}
 /** The fields a reference shape adds to `e2eeFileRefValidator`'s (none for the validator itself). */
 const refExtras = (s: Shape): Array<[string, Shape]> => (s.kind === "object" ? Object.entries(s.fields).filter(([k]) => !FILE_REF_FIELDS.has(k)).map(([k, f]): [string, Shape] => [k, f.shape]) : []);
 /** What a file position accepts: a bare `v.file()` id, an `E2eeFileRef`, or both (a union of the two). */
@@ -317,17 +352,32 @@ async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, or
     }
     case "union": {
       const fileMember = shape.members.some((m) => m.kind === "file");
-      const refMember = shape.members.find(isFileRefShape);
+      const refMembers = shape.members.filter(isFileRefShape);
+      const refMember = refMembers[0];
       // A string that a non-file member takes (a literal sentinel, a `v.string()`, beside a reference with no bare
       // `v.file()`: CodeRabbit, #207) stays that member's, unless the payload's own (authenticated) inventory lists it
       // (`known`: the old envelope's `files`): then it is a file the document holds (a `v.file()` that became
       // `v.union(ref, v.string())`), kept in the new inventory. Any other id-like string is a file.
       const asOther = typeof value === "string" && !fileMember && !known?.has(value) && shape.members.some((m) => m.kind !== "file" && !isFileRefShape(m) && validate(m, value).ok);
       if (typeof value === "string" && !asOther && (fileMember || refMember) && isFileRef(value, true)) return fn(value, counter.n++, { file: fileMember, ref: !!refMember });
-      if (refMember && isRefValue(value) && validate(refMember, value).ok) return refPosition(refMember, value, fn, counter, true, known, fileMember);
+      // A reference: the reference member that takes it (of several extended ones, the one whose own fields it has:
+      // CodeRabbit, #207), else one that takes it with its own file positions as they were before a schema change.
+      if (isRefValue(value)) {
+        const rm = refMembers.find((m) => validate(m, value).ok) ?? refMembers.find((m) => validate(relaxedFiles(m), value).ok);
+        if (rm) return refPosition(rm, value, fn, counter, true, known, fileMember);
+      }
       const member = shape.members.find((m) => m.kind !== "file" && !isFileRefShape(m) && validate(m, value).ok);
       if (member) return mapFileValues(member, value, fn, counter, true, known);
       if (fileMember && !refMember && isRefValue(value) && validate(e2eeFileRefValidator.shape, value).ok) return fn(value, counter.n++, { file: true, ref: false });
+      // No member takes it as stored: one may with its file positions in either form (a nested `v.file()` that became
+      // an `E2eeFileRef`, or back, the payload still the old way: CodeRabbit, #207). Walked as that member, each such
+      // position reaches `fn`, which converts it or refuses it (`filesOutOfShape` sees it).
+      const loose = shape.members.find((m) => m.kind !== "file" && !isFileRefShape(m) && validate(relaxedFiles(m), value).ok);
+      if (loose) return mapFileValues(loose, value, fn, counter, true, known);
+      // Nothing takes it, and it holds a file (a reference, or an id the envelope lists): its layout cannot be told, so
+      // it is refused (`NO_FIT`) rather than sealed with that file left out of the inventory.
+      const stray = strayFile(value, known);
+      if (stray !== undefined) await fn(stray, counter.n++, NO_FIT);
       return value;
     }
     default:
@@ -406,6 +456,8 @@ type FileMode = "encrypt" | "decrypt" | "reseal" | "reshape";
  * id of an encrypted payload keeps its id, as before.
  */
 async function migrateFile(mode: FileMode, x: FileValue, accepts: FileAccepts, slot: FileSlot, was: FileSlot | undefined, io: FileIo): Promise<FileValue> {
+  // A file in a position no member of the schema fits (`NO_FIT`): its layout cannot be told, never guessed.
+  if (!accepts.file && !accepts.ref) throw migrationFailed("files");
   const toRef = async (plain: Bytes, meta: Parameters<typeof fileRef>[2]): Promise<E2eeFileRef> => {
     try {
       const s = await sealFileBytes(plain, io.provider ? { provider: io.provider } : {});
@@ -1287,6 +1339,11 @@ export type ClientMigrationOptions = {
    * fails with its own error.
    */
   cleanupTimeoutMs?: number;
+  /**
+   * How long reading the older generations' links (a proofless scope grant after a reset) is waited for (ms, default
+   * `HISTORY_TIMEOUT_MS`): past it the history counts as unreadable, the conservative rule (#207).
+   */
+  historyTimeoutMs?: number;
   /** Stops after the current batch (the job is paused: `ember e2ee resume`, or run again, continues it). */
   signal?: AbortSignal;
   /** `rekey`: every document on the first pass, also those already under the current epoch (retroactive revocation). */
@@ -1392,6 +1449,8 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** The default bound on a batch's file cleanup (`ClientMigrationOptions.cleanupTimeoutMs`). */
 export const CLEANUP_TIMEOUT_MS = 15_000;
+/** Default of `ClientMigrationOptions.historyTimeoutMs`. */
+export const HISTORY_TIMEOUT_MS = 30_000;
 
 /** `appendLegacy` lost its head check to another admin's link: the batch in hand is discarded and built again. */
 class HeadMoved {
@@ -1865,8 +1924,13 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   let history: { gen: number; epochs: Promise<Map<number, Set<string>> | null> } | undefined;
   const olderEpochs = () => {
     // Read again when the view moved to another generation (a reset during the run).
-    if (history?.gen !== org.state.chainGen) history = { gen: org.state.chainGen, epochs: readOlderEpochs() };
+    if (history?.gen !== org.state.chainGen) history = { gen: org.state.chainGen, epochs: bounded(readOlderEpochs(), o.historyTimeoutMs ?? HISTORY_TIMEOUT_MS) };
     return history.epochs;
+  };
+  /** `p`, or null once `ms` passed (a query that never settles reads as unreadable history: CodeRabbit, #207). */
+  const bounded = <T>(p: Promise<T | null>, ms: number): Promise<T | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([p, new Promise<null>((r) => (timer = setTimeout(() => r(null), ms)))]).finally(() => clearTimeout(timer));
   };
   const readOlderEpochs = () =>
     (async (): Promise<Map<number, Set<string>> | null> => {
