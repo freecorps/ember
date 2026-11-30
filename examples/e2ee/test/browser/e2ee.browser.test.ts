@@ -7,7 +7,8 @@
 //   - notes in clear, then the policy encrypts notes, then a sealed one: the hybrid search finds all three (the server
 //     two, the local index all), the sealed one only locally;
 //   - lock(): nothing readable; a reload (nothing kept) unlocks with the passphrase from the vault;
-//   - nothing of any plaintext in Web Storage nor IndexedDB.
+//   - nothing of any plaintext persisted: Web Storage read whole, no IndexedDB database and no OPFS file (and every
+//     record and file that would exist is read and searched).
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -115,9 +116,14 @@ describe.skipIf(!hasBrowser)("the encrypted org in Chromium, against the real ru
     // lock(): keys and decrypted cache gone, nothing readable.
     await t(page, "lock");
     expect(await t(page, "docs")).toBe("E2eeLocked");
-    // Nothing of any plaintext persisted by the origin (the session token and the pins are not key material).
-    const stored = (await t(page, "persisted")) as string;
-    for (const s of [title, "Globex", word, passphrase]) expect(stored).not.toContain(s);
+    // Nothing of any plaintext persisted by the origin: Web Storage holds the session token (not key material), and
+    // there is no IndexedDB database and no OPFS file at all (the local index lives in the Worker's memory). Every
+    // record and file that exists is read and searched anyway.
+    const stored = (await t(page, "persisted")) as { text: string; idb: string[]; opfs: string[] };
+    expect(stored.text).toContain("ember.session=");
+    expect(stored.idb).toEqual([]);
+    expect(stored.opfs).toEqual([]);
+    for (const s of [title, "Globex", word, passphrase]) expect(stored.text).not.toContain(s);
 
     // A reload: nothing in memory. The passphrase opens the vault (checked against the chain), the org opens again.
     await page.reload();

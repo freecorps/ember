@@ -5,6 +5,7 @@
 // DO row on the common write path.
 import { createExecutionContext, env, SELF } from "cloudflare:test";
 import { decodeJson, encodeJson, EmberClient } from "@freecorps/ember-client";
+import { idMicros, makeIdMicros } from "@freecorps/ember-server";
 import { e2eeMeta } from "@freecorps/ember-e2ee/client";
 import { runClientMigration, type E2eeMigrationTransport } from "@freecorps/ember-e2ee/migrations";
 import { afterEach, describe, expect, it } from "vitest";
@@ -19,8 +20,8 @@ const open: EmberClient[] = [];
 afterEach(() => {
   for (const c of open.splice(0)) c.close();
 });
-const dev = (who: Account) => {
-  const d = device(who);
+const dev = (who: Account, o: { now?: () => number } = {}) => {
+  const d = device(who, o);
   open.push(d.client);
   return d;
 };
@@ -35,13 +36,13 @@ async function encryptedOrg(o: { guests?: number } = {}) {
   await b.me.onboard({ passphrase: PASSPHRASE, deviceName: "Bob's laptop" });
   const g = guests.map((x) => dev(x));
   for (const x of g) await x.me.onboard({ passphrase: PASSPHRASE });
-  await a.me.createOrg(orgId, { modules: ["docs"] });
+  const root = await a.me.createOrg(orgId, { modules: ["docs"] });
   await a.me.addMember(orgId, bob.id);
   // Guests: in the org's chain (grants can target them), but no keybox: they read only what is shared with them.
   for (const x of guests) await a.me.addMember(orgId, x.id, { keys: false });
   await a.me.openOrg(orgId);
   await b.me.openOrg(orgId, { creatorUserId: ana.id });
-  return { orgId, shard: `org:${orgId}` as const, ana, bob, guests, a, b, g, kit };
+  return { orgId, shard: `org:${orgId}` as const, ana, bob, guests, a, b, g, kit, root };
 }
 
 const marker = (s: string) => `${s}-${crypto.randomUUID().slice(0, 8)}`;
@@ -88,7 +89,7 @@ describe("an encrypted org on workerd", () => {
     const laptop3 = dev(w.ana);
     await expect(laptop3.me.unlock({ passphrase: "not the passphrase" })).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
     await laptop3.me.unlock({ recoveryKey: w.kit.recoveryKey });
-    await laptop3.me.openOrg(w.orgId);
+    await laptop3.me.openOrg(w.orgId, { creatorUserId: w.ana.id });
     expect(((await laptop3.client.query(api.docs.get, { id }, { shard: w.shard })) as unknown as Doc).body).toBe(body);
 
     // lock(): keys zeroized, the decrypted cache purged; the next read is E2eeLocked, never plaintext.
@@ -98,29 +99,98 @@ describe("an encrypted org on workerd", () => {
 
   it("0 extra DO rows on the common path: an encrypted write costs what a write in clear costs, and no e2ee row", async () => {
     const w = await encryptedOrg();
-    const c0 = await counts(w.shard);
     // The same table ("optional" notes), the same fields: one note in clear, then (policy encrypts notes) one sealed.
+    const c0 = await counts(w.shard);
     const i0 = await inspect(w.shard);
     await w.a.client.mutation(plain(api.notes.add), { folder: "inbox", text: "a note in clear" }, { shard: w.shard });
     const i1 = await inspect(w.shard);
+    const c1 = await counts(w.shard);
     await w.a.me.setPolicy(w.orgId, "all");
     await w.a.me.refreshOrg();
+    const c2 = await counts(w.shard);
     const i2 = await inspect(w.shard);
     const sealedId = (await w.a.client.mutation(plain(api.notes.add), { folder: "inbox", text: "a sealed note" }, { shard: w.shard }));
     const i3 = await inspect(w.shard);
+    const c3 = await counts(w.shard);
     const plainRows = i1.rows.written - i0.rows.written;
     const sealedRows = i3.rows.written - i2.rows.written;
-    // In clear: the document, its index entry and its full-text row(s). Sealed: no full-text row (the server cannot
-    // index what it cannot read) and nothing else: the DEK travels inside `_e2ee.wk`.
-    expect(sealedRows).toBeLessThanOrEqual(plainRows);
-    // Encrypted documents add no row to the component's tables (no per-document key, grant or keybox).
-    const c1 = await counts(w.shard);
-    const delta = Object.fromEntries(Object.entries(c1).filter(([k, v]) => v !== c0[k]).map(([k, v]) => [k, v - (c0[k] ?? 0)]));
-    // The only e2ee rows added came from the policy link (`set_policy`), not from either write.
-    expect(delta).toEqual({ e2ee$org_sigchain: 1 });
+    // Exactly: the note in clear writes its document, its `by_folder` entry, the search index's filter entry and the
+    // full-text row of `text`; the sealed one the same rows minus that full-text row (the server cannot index what it
+    // cannot read). Nothing else: the DEK travels inside `_e2ee.wk`.
+    expect(plainRows).toBe(4);
+    expect(sealedRows).toBe(plainRows - 1);
+    // Each write on its own adds no row to the component's tables (no per-document key, grant or keybox).
+    expect(c1).toEqual(c0);
+    expect(c3).toEqual(c2);
     const [sealed] = await sql<Record<string, unknown>>(w.shard, `SELECT "text", "_e2ee" FROM "notes" WHERE "_id" = ?`, sealedId);
     expect(sealed!.text ?? null).toBeNull();
     expect(sealed!._e2ee).toBeTruthy();
+  });
+
+  it("ids the plugin generates on the real engine: a slot taken by another member is retried under a fresh id (S1, N3)", async () => {
+    const w = await encryptedOrg();
+    // Ana's device writes a burst in ONE millisecond (a frozen clock): its ids take consecutive µs slots.
+    const t0 = Date.now();
+    const burst = dev(w.ana, { now: () => t0 });
+    await burst.me.unlock({ passphrase: PASSPHRASE });
+    await burst.me.openOrg(w.orgId, { creatorUserId: w.ana.id });
+    const first = (await burst.client.mutation(plain(api.notes.add), { folder: "burst", text: "n0" }, { shard: w.shard })) as string;
+    const us = idMicros(first)!;
+    expect(Math.floor(us / 1000)).toBe(t0);
+    // Bob, a member, sees that id and writes notes with ids of his own choosing in the next slots (µs + 1 .. + 3).
+    const prefix = first.slice(0, first.lastIndexOf("_"));
+    const squat = [1, 2, 3].map((k) => makeIdMicros(prefix, us + k, Math.random));
+    for (const id of squat) await w.b.client.mutation(plain(api.notes.add), { id: id as never, folder: "burst", text: "squatter" }, { shard: w.shard });
+    // Ana's next writes would take exactly those slots: the engine refuses each (`DocumentExists`), the plugin seals
+    // it again under a fresh id, and every write lands.
+    const ids = (await Promise.all([1, 2, 3].map((i) => burst.client.mutation(plain(api.notes.add), { folder: "burst", text: `n${i}` }, { shard: w.shard })))) as string[];
+    expect(new Set([first, ...ids, ...squat]).size).toBe(7);
+    const listed = (await w.b.client.query(api.notes.list, { folder: "burst" }, { shard: w.shard })) as unknown as Note[];
+    expect(listed.filter((n) => n.text !== "squatter").map((n) => n.text).sort()).toEqual(["n0", "n1", "n2", "n3"]);
+    // An id the app gave is never replaced: taken, the call fails as it is.
+    await expect(w.a.client.mutation(plain(api.notes.add), { id: squat[0] as never, folder: "burst", text: "mine" }, { shard: w.shard })).rejects.toMatchObject({ code: "DocumentExists" });
+  });
+
+  it("first contact with an org's chain needs an anchor; lock() drops the device keys and the open org", async () => {
+    const w = await encryptedOrg();
+    // A new device without a pin: no anchor → refused (a chain of the server's choosing is never pinned); the root
+    // key id the creator shares out of band, or the creator, anchors it.
+    const fresh = dev(w.bob);
+    await fresh.me.unlock({ passphrase: PASSPHRASE });
+    await expect(fresh.me.openOrg(w.orgId)).rejects.toThrow(/first contact/);
+    await expect(fresh.me.openOrg(w.orgId, { expectRootKeyId: new Uint8Array(32).fill(7) })).rejects.toMatchObject({ code: "E2eeSigchainInvalid" });
+    const other = dev(w.bob);
+    await other.me.unlock({ passphrase: PASSPHRASE });
+    await other.me.openOrg(w.orgId, { expectRootKeyId: w.root });
+    expect(other.me.shard).toBe(w.shard);
+    // lock(): the device's secret keys (this onboarding device's) zeroized and dropped, no org open any more (`shard`
+    // throws), and what needs the Master Key or the org says "locked" instead of a TypeError.
+    const device = w.a.me.device!;
+    expect(device.enc.secretKey.some((x) => x !== 0)).toBe(true);
+    w.a.me.lock();
+    expect(device.enc.secretKey.every((x) => x === 0)).toBe(true);
+    expect(device.signing.secretKey.every((x) => x === 0)).toBe(true);
+    expect(w.a.me.device).toBeNull();
+    expect(() => w.a.me.shard).toThrow(/no org open/);
+    await expect(w.a.me.joinPairing("qr")).rejects.toThrow(/locked/);
+    await expect(w.a.me.openShared("docs_x" as never, w.ana.id)).rejects.toThrow(/locked/);
+    await expect(w.a.me.refreshOrg()).rejects.toThrow(/locked/);
+  });
+
+  it("refreshOrg tells the plugin a weakening is confirmed only when the user confirmed it in that call", async () => {
+    const w = await encryptedOrg();
+    await w.a.me.setPolicy(w.orgId, "all");
+    await w.b.me.refreshOrg();
+    // The admin weakens the policy back (notes in clear). Bob is asked and says no: notes stay sealed.
+    await w.a.me.setPolicy(w.orgId, ["docs"]);
+    await w.b.me.refreshOrg({ confirm: () => false });
+    expect(w.b.me.e2ee.getState().policy?.modules).toBe("all");
+    // His pin took the change in another call (the confirmation was not this one): the plugin is not told "confirmed".
+    await w.b.me.verifyOrg(w.orgId, { confirm: () => true });
+    await expect(w.b.me.refreshOrg({ confirm: () => false })).rejects.toMatchObject({ code: "E2eePolicyRefused" });
+    expect(w.b.me.e2ee.getState().policy?.modules).toBe("all");
+    const id = (await w.b.client.mutation(plain(api.notes.add), { folder: "inbox", text: "still sealed" }, { shard: w.shard })) as string;
+    expect((await sql<Record<string, unknown>>(w.shard, `SELECT "_e2ee" FROM "notes" WHERE "_id" = ?`, id))[0]!._e2ee).toBeTruthy();
   });
 
   it("encrypted files in R2 (EMBERF2): upload, whole and range reads; nothing in clear in the bucket", async () => {
@@ -134,6 +204,8 @@ describe("an encrypted org on workerd", () => {
     // The file id is bound in `_e2ee.files` (refcount, GC) while its key, name and type stay inside the envelope.
     expect((await sql(w.shard, `SELECT refcount FROM _files WHERE id = ?`, ref.id))[0]).toMatchObject({ refcount: 1 });
     const objects = (await env.EMBER_FILES.list()).objects;
+    // The loop below checks something: the upload is in the bucket.
+    expect(objects.length).toBeGreaterThan(0);
     for (const o of objects) {
       const raw = new TextDecoder("latin1").decode(new Uint8Array(await (await env.EMBER_FILES.get(o.key))!.arrayBuffer()));
       expect(raw).not.toContain(secret);
@@ -221,7 +293,10 @@ describe("an encrypted org on workerd", () => {
     expect(db).not.toContain(subject);
     expect(db).not.toContain(text);
     expect(db).toContain("hank@globex.test"); // routing metadata stays in clear (by design)
-    for (const o of (await env.EMBER_FILES.list()).objects) {
+    // The message's attachment went to the bucket: the loop below checks something.
+    const stored = (await env.EMBER_FILES.list()).objects;
+    expect(stored.length).toBeGreaterThan(0);
+    for (const o of stored) {
       const blob = new TextDecoder("latin1").decode(new Uint8Array(await (await env.EMBER_FILES.get(o.key))!.arrayBuffer()));
       expect(blob).not.toContain(text);
     }
@@ -231,6 +306,21 @@ describe("an encrypted org on workerd", () => {
     expect(inbox[0]).toMatchObject({ subject, provenance: "zero-access" });
     expect(inbox[0]!.text).toContain(text);
     expect(inbox[0]!.attachments.map((x) => x.filename)).toEqual(["terms.pdf"]);
+  });
+
+  it("the inbox pages: 31 threads all reach the member (the component pages 30 at a time)", async () => {
+    const w = await encryptedOrg();
+    const mailbox = `paged-${crypto.randomUUID().slice(0, 6)}`;
+    const address = `${mailbox}@acme.test`;
+    await w.a.me.connectMailbox(mailbox, address);
+    for (let i = 0; i < 31; i++) {
+      const raw = [`From: Hank <hank${i}@globex.test>`, `To: ${address}`, `Subject: thread ${i}`, `Message-ID: <${crypto.randomUUID()}@globex.test>`, "Content-Type: text/plain; charset=utf-8", "", `body ${i}`, ""].join("\r\n");
+      const bytes = new TextEncoder().encode(raw);
+      const msg = { from: `hank${i}@globex.test`, to: address, headers: new Headers(), raw: new Response(bytes).body!, rawSize: bytes.length, setReject: () => {}, forward: async () => ({}), reply: async () => ({}) };
+      await worker.email!(msg as never, env as never, createExecutionContext());
+    }
+    const inbox = await w.b.me.inbox(mailbox);
+    expect(inbox.map((m) => m.subject).sort()).toEqual(Array.from({ length: 31 }, (_, i) => `thread ${i}`).sort());
   });
 
   it("mixed search and the .e2ee() toggle: notes in clear, then encrypted by policy, then the old ones migrated", async () => {
@@ -307,7 +397,7 @@ describe("an encrypted org on workerd", () => {
     const chain = await phone.me.userChain(w.ana.id);
     expect([...chain.state.devices.values()].map((d) => d.name).sort()).toEqual(["Ana's laptop", "Ana's phone"]);
     phone.me.adoptUmk(paired.umk, chain.state, paired.device);
-    await phone.me.openOrg(w.orgId);
+    await phone.me.openOrg(w.orgId, { creatorUserId: w.ana.id });
     expect(((await phone.client.query(api.docs.get, { id }, { shard: w.shard })) as unknown as Doc).body).toBe("paired");
   });
 });

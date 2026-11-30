@@ -58,8 +58,8 @@ export async function organization(owner: Account, members: Account[] = []): Pro
 }
 
 /** A device of `who`: an EmberClient with the E2EE plugin, signed in, and its session. Close it at the end. */
-export function device(who: Account, o: { scrypt?: { N?: number } } = {}): { client: EmberClient; me: SecureSession } {
-  const e2ee = createE2ee();
+export function device(who: Account, o: { scrypt?: { N?: number }; now?: () => number } = {}): { client: EmberClient; me: SecureSession } {
+  const e2ee = createE2ee(o.now ? { now: o.now } : {});
   const client = testClient({ url: BASE, auth: () => who.jwt(), plugins: [e2ee.plugin], backoff: { initialMs: 5, maxMs: 20 } });
   // The scrypt floor (N = 2^16, r = 8: 64 MiB) keeps the tests fast; the page uses the default (2^17).
   return { client, me: new SecureSession(client, e2ee, who.id, { scrypt: o.scrypt ?? { N: 2 ** 16 } }) };

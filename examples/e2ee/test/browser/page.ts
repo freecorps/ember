@@ -25,12 +25,47 @@ const session = async () => {
 const need = () => me ?? (() => { throw new Error("no session"); })();
 const codeOf = (e: unknown) => (e as { code?: string }).code ?? String(e);
 
-/** Every key and value this origin persisted (Web Storage, IndexedDB names), as text. */
-async function persisted(): Promise<string> {
+const text = (v: unknown): string =>
+  JSON.stringify(v, (_k, x) => (x instanceof ArrayBuffer ? new TextDecoder("latin1").decode(x) : ArrayBuffer.isView(x) ? new TextDecoder("latin1").decode(x as Uint8Array) : x)) ?? String(v);
+
+/**
+ * Everything this origin persisted, as text: every Web Storage key and value, every record of every object store of
+ * every IndexedDB database, and every file in the origin's private file system (OPFS), with the names found.
+ */
+async function persisted(): Promise<{ text: string; idb: string[]; opfs: string[] }> {
   const out: string[] = [];
   for (const s of [localStorage, sessionStorage]) for (let i = 0; i < s.length; i++) out.push(`${s.key(i)}=${s.getItem(s.key(i)!)}`);
-  for (const db of (await indexedDB.databases?.()) ?? []) out.push(`idb:${db.name}`);
-  return out.join("\n");
+  const idb: string[] = [];
+  for (const { name } of (await indexedDB.databases?.()) ?? []) {
+    if (!name) continue;
+    idb.push(name);
+    const db = await new Promise<IDBDatabase>((res, rej) => {
+      const r = indexedDB.open(name);
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+    for (const store of [...db.objectStoreNames]) {
+      const rows = await new Promise<unknown[]>((res, rej) => {
+        const r = db.transaction(store, "readonly").objectStore(store).getAll();
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      });
+      out.push(`idb:${name}/${store}=${text(rows)}`);
+    }
+    db.close();
+  }
+  const opfs: string[] = [];
+  const walk = async (dir: FileSystemDirectoryHandle, path: string): Promise<void> => {
+    for await (const [name, h] of (dir as unknown as { entries(): AsyncIterable<[string, FileSystemHandle]> }).entries()) {
+      if (h.kind === "directory") await walk(h as FileSystemDirectoryHandle, `${path}${name}/`);
+      else {
+        opfs.push(`${path}${name}`);
+        out.push(`opfs:${path}${name}=${new TextDecoder("latin1").decode(await (await (h as FileSystemFileHandle).getFile()).arrayBuffer())}`);
+      }
+    }
+  };
+  await walk(await navigator.storage.getDirectory(), "/");
+  return { text: out.join("\n"), idb, opfs };
 }
 
 (globalThis as unknown as { t: unknown }).t = {
@@ -42,10 +77,12 @@ async function persisted(): Promise<string> {
     const org = await auth.request<{ id: string }>("/organization/create", { name: "Acme", slug: `acme-${Date.now()}` });
     await need().waitForOrg(org.id);
     await need().createOrg(org.id, { modules: ["docs"] });
+    // This device made the chain: its pin is the anchor (`createOrg` pinned it).
     await need().openOrg(org.id);
     return org.id;
   },
-  openOrg: async (orgId: string) => (await need().openOrg(orgId), "ok"),
+  // After a reload the pin (localStorage) is gone with `memoryPins`: the creator anchors the first contact again.
+  openOrg: async (orgId: string) => (await need().openOrg(orgId, { creatorUserId: need().userId }), "ok"),
   addDoc: (title: string, body: string) => client.mutation(plain(api.docs.add), { title, body }, { shard: need().shard }),
   docs: async () => {
     try {
@@ -63,7 +100,7 @@ async function persisted(): Promise<string> {
   },
   addNote: (text: string) => client.mutation(plain(api.notes.add), { folder: "inbox", text }, { shard: need().shard }),
   encryptNotes: async () => {
-    await need().setPolicy(need().orgId!, "all");
+    await need().setPolicy(need().org!.state.orgId, "all");
     await need().refreshOrg();
   },
   notes: async () => ((await client.query(api.notes.list, { folder: "inbox" }, { shard: need().shard })) as unknown as Note[]).map((n) => ({ text: n.text, encrypted: e2eeMeta(n)?.encrypted === true })),
