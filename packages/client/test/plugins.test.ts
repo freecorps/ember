@@ -478,6 +478,24 @@ describe("plugins: lifecycle", () => {
     client.close();
   });
 
+  it("a confirm promise resolving to no args drops that call (never sends undefined args) and the next one still goes (Mira)", async () => {
+    const s = server();
+    const plugin: ClientPlugin = {
+      name: "confirming",
+      mutationArgs: (args) => ({
+        wireArgs: args,
+        confirm: (w) => (w.body === "lost" ? (Promise.resolve(undefined) as unknown as Promise<Record<string, unknown>>) : undefined),
+      }),
+    };
+    const client = makeClient(s, { plugins: [plugin], storage: new MemoryPendingStorage() });
+    const a = client.mutation(api.messages.post, { channel: "c", body: "lost" });
+    const b = client.mutation(api.messages.post, { channel: "c", body: "kept" });
+    await expect(a).rejects.toThrow(/must resolve to the new args/);
+    await b;
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["kept"]);
+    client.close();
+  });
+
   it("a hook that re-enters and returns new optimistic args: the update runs again with them (CodeRabbit)", async () => {
     const s = server();
     let client!: ReturnType<typeof makeClient>;

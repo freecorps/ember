@@ -38,13 +38,19 @@ interface Host {
  * after `p.turn` was cleared). From its send on, a server's refusal of its only send goes through `retry` (`ref` and
  * `opts`: the call's, to queue it again).
  */
+const args = (w: unknown): Record<string, unknown> => {
+  if (typeof w !== "object" || w === null) throw new Error("ClientPlugin.confirm: a promise must resolve to the new args");
+  return w as Record<string, unknown>;
+};
+
 export async function seal(c: Host, p: Call, wire: Promise<[Record<string, unknown>, ClientPluginMutation]>, before: Promise<unknown>, fail: (e: unknown) => void, put: () => void, send: () => void, ref: unknown, opts: unknown): Promise<void> {
   const rel = p.turn!;
   try {
     await before;
     let [w, m] = await wire;
     // (`confirm` is called on `m`: its `this`.)
-    for (let y; c.pendingByMid.get(p.record.mid) === p; w = await y) {
+    // A promise from `confirm` must bring the new args: anything else drops the call (never sends `undefined` args).
+    for (let y; c.pendingByMid.get(p.record.mid) === p; w = args(await y)) {
       if ((y = m.confirm?.(w))) continue;
       p.record.args = w;
       // Async optimistic args (not after a lock dropped them): the update runs again with them.
