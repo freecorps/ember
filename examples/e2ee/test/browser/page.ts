@@ -15,6 +15,9 @@ const client = new EmberClient({ url: location.origin, defaultShard: "global:mai
 auth.subscribe(() => client.setAuth(() => auth.fetchToken()));
 const fts = memoryFtsWorker(new Worker("./search-worker.js", { type: "module" }));
 let me: SecureSession | null = null;
+// The org's shard, kept across `lock()` (which closes the session's org): a read after the lock still goes to it, and
+// the plugin, not the session, is what refuses it.
+let orgShard = "";
 let search: ReturnType<SecureSession["notesSearch"]> | null = null;
 const session = async () => {
   const s = await auth.request<{ user: { id: string } }>("/get-session");
@@ -79,14 +82,15 @@ async function persisted(): Promise<{ text: string; idb: string[]; opfs: string[
     await need().createOrg(org.id, { modules: ["docs"] });
     // This device made the chain: its pin is the anchor (`createOrg` pinned it).
     await need().openOrg(org.id);
+    orgShard = need().shard;
     return org.id;
   },
   // After a reload the pin (localStorage) is gone with `memoryPins`: the creator anchors the first contact again.
-  openOrg: async (orgId: string) => (await need().openOrg(orgId, { creatorUserId: need().userId }), "ok"),
+  openOrg: async (orgId: string) => (await need().openOrg(orgId, { creatorUserId: need().userId }), (orgShard = need().shard), "ok"),
   addDoc: (title: string, body: string) => client.mutation(plain(api.docs.add), { title, body }, { shard: need().shard }),
   docs: async () => {
     try {
-      const docs = (await client.query(api.docs.list, {}, { shard: need().shard })) as unknown as Doc[];
+      const docs = (await client.query(api.docs.list, {}, { shard: orgShard as never })) as unknown as Doc[];
       return docs.map((d) => ({ title: d.title, body: d.body, encrypted: e2eeMeta(d)?.encrypted === true }));
     } catch (e) {
       return codeOf(e);
@@ -113,6 +117,13 @@ async function persisted(): Promise<{ text: string; idb: string[]; opfs: string[
   lock: () => {
     need().lock();
     search = null;
+    // The session has no org open any more.
+    try {
+      void need().shard;
+      return "org still open";
+    } catch (e) {
+      return String((e as Error).message);
+    }
   },
   persisted,
 };

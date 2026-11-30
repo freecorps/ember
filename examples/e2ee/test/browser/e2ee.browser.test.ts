@@ -114,7 +114,7 @@ describe.skipIf(!hasBrowser)("the encrypted org in Chromium, against the real ru
     expect(byText[`${word} first, in clear`]).toMatchObject({ encrypted: false, sources: ["local", "server"] });
 
     // lock(): keys and decrypted cache gone, nothing readable.
-    await t(page, "lock");
+    expect(await t(page, "lock")).toBe("no org open");
     expect(await t(page, "docs")).toBe("E2eeLocked");
     // Nothing of any plaintext persisted by the origin: Web Storage holds the session token (not key material), and
     // there is no IndexedDB database and no OPFS file at all (the local index lives in the Worker's memory). Every
