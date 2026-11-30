@@ -69,7 +69,7 @@ export const fns = {
       },
     }),
     // config.zeroAccess.key (e2ee.test.ts): the mailbox's scope public key, or null.
-    zeroKey: queryGeneric({ args: { mailbox: v.string() }, handler: (_ctx: any, a: any) => probe.zeroKey?.(a.mailbox) ?? null }),
+    zeroKey: queryGeneric({ args: { mailbox: v.string() }, handler: (_ctx: any, a: any) => (probe.zeroKey ? probe.zeroKey(a.mailbox) : null) }),
     // hooks.onScreen: what `probe.screen` answers (a test sets it), and what it was given in `probe.screened`.
     screen: internalActionGeneric({
       args: { message: v.any() },

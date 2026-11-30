@@ -2987,12 +2987,18 @@ async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, b
     console.error(`ember email: the zero-access key query answered an unknown shape for mailbox ${mailbox}: message refused`);
     return "refuse";
   }
-  const key = answer;
-  if (!key) {
+  // Only `null` is "no key" (CodeRabbit, #207): another falsy answer (`false`, `0`, `""`, `undefined`) or any other
+  // non-object is a malformed answer, refused rather than taken as leave to store in clear.
+  if (answer === null) {
     if (!za.requireSealed) return null;
     console.error(`ember email: mailbox ${mailbox} has no zero-access key and the install requires sealing (requireSealed): message refused`);
     return "refuse";
   }
+  if (typeof answer !== "object" || Array.isArray(answer)) {
+    console.error(`ember email: the zero-access key query answered an unknown shape for mailbox ${mailbox}: message refused`);
+    return "refuse";
+  }
+  const key = answer;
   const name = ctx.component.name ?? "email";
   const sealer = sealers.get(name);
   if (!sealer || !canStore) {

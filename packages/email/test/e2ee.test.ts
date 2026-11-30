@@ -163,6 +163,27 @@ describe("zero-access inbound", () => {
     }
   });
 
+  test("only null is \"no key\": a falsy or non-object answer is refused, even without requireSealed (#207)", async () => {
+    setEmailZeroAccess(zeroAccessInbound());
+    for (const requireSealed of [undefined, false]) {
+      for (const bad of [false, 0, "", undefined, "key", 1, true, []]) {
+        const z = zeroHarness(true, requireSealed);
+        probe.zeroKey = () => bad;
+        expect(await deliver(z.h, z.store)).toBe("Mailbox unavailable");
+        expect(threads(z.h)).toEqual([]);
+        expect(z.blobs.size).toBe(0);
+        expect(dump(z.h).includes(SECRET)).toBe(false);
+      }
+      // `null` is still "no key" (stored in clear without requireSealed), `{ sealed: false }` the explicit opt-out.
+      for (const ok of [null, { sealed: false }]) {
+        const z = zeroHarness(true, requireSealed);
+        probe.zeroKey = () => ok;
+        expect(await deliver(z.h, z.store)).toBeNull();
+        expect(latest(z.h)).toMatchObject({ subject: SECRET });
+      }
+    }
+  });
+
   test("ingest refuses a sealed message with content in clear or files it does not bind", async () => {
     const { h } = zeroHarness();
     const sealed = { __e2ee: 1, wkm: "hpke-x25519", files: [] };
