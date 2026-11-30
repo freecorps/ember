@@ -13,11 +13,11 @@ Os três itens da §12.2 de [`docs/design/e2ee.md`](../../design/e2ee.md):
   - Motor: dentro de ±2,5% em todos os caminhos de µs, mediana de 3 A/B alternados contra `dedf8997` na mesma sessão.
   - Ponta a ponta: dentro de ±3% em todos os cenários, mediana de 3 rodadas em ordem alternada. A única exceção é `spread 32×50`, com +4,3% a favor do branch.
   - Offline: idêntico à baseline.
-  - `EmberClient` sem plugin: +1.021 B gzip on-load (27.390 → 28.411 B), abaixo da meta de < 1 KiB (1.024 B). É o gancho genérico `plugins`, o mesmo número desde a PR 5.
+  - `EmberClient` sem plugin: +1.023 B gzip on-load (27.390 → 28.413 B), abaixo da meta de < 1 KiB (1.024 B). É o gancho genérico `plugins`: +1.021 B desde a PR 5, e a rodada de revisão desta PR acrescentou o `retry` (ids do plugin) com uma reescrita mais curta do caminho de selagem, mesma semântica.
 - **Linhas extras no DO no caminho comum: 0.**
   - Uma escrita cifrada grava as mesmas linhas que a escrita em claro: 3,00 = 3,00 linhas por op em `put` 1×1; 2,03 × 2,02 em 8×50, e o 0,01 vem do group commit, explicado abaixo.
   - Nenhuma linha vai para as tabelas `e2ee$*`. A DEK vai embutida em `_e2ee.wk`, e nenhuma chave por documento é gravada.
-  - O teste `examples/e2ee/test/e2ee.test.ts` afirma o mesmo lendo o SQLite do DO.
+  - O teste `examples/e2ee/test/e2ee.test.ts` mede outra tabela, a `notes` mista do exemplo, que tem índice de busca: a nota em claro grava exatamente 4 linhas (o documento, a entrada de `by_folder`, a entrada de filtro do índice de busca e a linha de FTS do texto) e a cifrada exatamente 3 (a mesma menos a linha de FTS: o servidor não indexa o que não lê). Também afirma que nenhuma das duas escritas grava linha nas tabelas `e2ee$*`, cada uma medida sozinha.
 - **Ligado:** o custo fica no cliente.
   - Selar e abrir um envelope custa ~40–80 µs.
   - Uma escrita de 64 B gasta +~300 µs de CPU do cliente no harness e +~450 B no fio.
@@ -33,7 +33,7 @@ Os três itens da §12.2 de [`docs/design/e2ee.md`](../../design/e2ee.md):
 | workerd | o do Miniflare de `packages/cli` (via `@cloudflare/vitest-plugin` 1.5 / wrangler 4.157), DO SQLite, R2 local |
 | Commit medido | `feat/e2ee-pr10-example-bench-docs` sobre `fbb5febe` (`main` com as PRs 1–9) + as duas correções de ids do plugin desta PR (fora do caminho sem E2EE) |
 | Baseline | `dedf8997` (v0.10, a §12.1), medido de novo **na mesma sessão** num worktree temporário |
-| Load average | 1,7–2,2 nos gates; 2,3–2,9 no `e2ee.ts` (pico de 5,9 ao abrir os 1.000 sockets do fan-out), registrado em `evidence/e2ee-gate/uptime.txt` e em cada linha de `evidence/e2ee.txt` |
+| Load average | 1,7–2,2 nos gates; 2,3–2,9 no `e2ee.ts` (pico de 5,9 ao abrir os 1.000 sockets do fan-out), registrado em `evidence/e2ee-gate/uptime.txt` e em cada linha de `evidence/e2ee.txt`. Leituras e primeiro resultado medidos de novo na rodada de revisão (`ONLY=r,f`, 2026-11-30 01:45, load 1,78 → 1,88; `meta.sections` de `evidence/e2ee.json` diz quando cada seção foi medida) |
 | Data | 2026-11-30 |
 
 Rodou uma suíte por vez, sob o lock pesado do laptop.
@@ -210,40 +210,53 @@ Baseline v0.10 (§12.1): `spread` 1×1 405/s, p50 2,48 ms; 8×50 58.794/s, p50 5
   amortizam menos as linhas de metadados de cada commit. O pq-hybrid, com a mesma vazão, deu 2,02. Não há linha por
   documento.
 
-### Leituras (1.000 linhas no shard; resultado decifrado no cliente)
+### Leituras (1.000 linhas no shard, pelo socket já aberto)
 
 | Consulta | Modo | p50 / p95 / p99, c1 | p50 / p99, c4 | CPU cliente / consulta, c1 | Resposta do servidor |
 |---|---|---:|---:|---:|---:|
-| `ws recent(10)` | plaintext | 0,34 / 0,44 / 0,81 ms | 0,46 / 1,26 ms | 77 µs | 1.919 B |
-| | e2ee classic | 0,53 / 0,71 / 3,86 ms | 1,14 / 8,85 ms | 320 µs | 6.019 B |
-| | e2ee pq-hybrid | 0,47 / 0,55 / 1,76 ms | 1,02 / 6,53 ms | 177 µs | 6.039 B |
-| `ws page(20)` | plaintext | 0,35 / 0,40 / 0,93 ms | 0,54 / 1,22 ms | 80 µs | 3.853 B |
-| | e2ee classic | 0,69 / 0,78 / 6,16 ms | 1,82 / 6,11 ms | 350 µs | 12.054 B |
-| | e2ee pq-hybrid | 0,65 / 0,82 / 6,72 ms | 1,70 / 7,15 ms | 353 µs | 12.094 B |
+| `recent(10)` | plaintext | 0,10 / 0,16 / 0,45 ms | 0,23 / 0,63 ms | 50 µs | 1.919 B |
+| | e2ee classic, cache quente | 0,25 / 0,33 / 1,45 ms | 0,39 / 1,79 ms | 290 µs | 6.019 B |
+| | e2ee classic, decifrando | 0,59 / 0,70 / 2,71 ms | 1,20 / 12,72 ms | 900 µs | 6.019 B |
+| | e2ee pq-hybrid, cache quente | 0,20 / 0,23 / 0,33 ms | 0,39 / 1,52 ms | 117 µs | 6.039 B |
+| | e2ee pq-hybrid, decifrando | 0,55 / 0,62 / 2,24 ms | 1,21 / 7,55 ms | 683 µs | 6.039 B |
+| `page(20)` | plaintext | 0,11 / 0,14 / 0,40 ms | 0,30 / 0,70 ms | 30 µs | 3.853 B |
+| | e2ee classic, cache quente | 0,37 / 0,44 / 0,90 ms | 0,72 / 8,32 ms | 333 µs | 12.054 B |
+| | e2ee classic, decifrando | 1,08 / 1,30 / 8,48 ms | 2,35 / 12,99 ms | 1.663 µs | 12.054 B |
+| | e2ee pq-hybrid, cache quente | 0,35 / 0,41 / 1,50 ms | 0,72 / 7,10 ms | 253 µs | 12.094 B |
+| | e2ee pq-hybrid, decifrando | 1,05 / 1,18 / 9,19 ms | 2,33 / 13,92 ms | 1.377 µs | 12.094 B |
 
 Baseline v0.10 (§12.1, com o cliente de `bench.ts`): `ws recent(10)` p50 0,08 / 0,22 ms; `ws page(20)` p50 0,10 / 0,29 ms.
 
-- **Metodologia.** As colunas plaintext desta tabela usam o `query()` do `EmberClient` com o JWT de bench e o shard por
-  opção. É mais caro que o `wsQuery` por subscription do `bench.ts`, então os números não se comparam com a baseline um
-  a um; a comparação é entre os modos.
-- **Custo de abrir.** Decifrar 10 / 20 documentos custa ~+0,2 / +0,3 ms no p50. Uma `page(20)` gasta ~+270 µs de CPU do
-  cliente: uns 14 µs por documento, incluindo o SHA-256 do envelope que indexa o cache de decifragem.
+- **Metodologia.** Cada cliente abre o socket do shard antes de o relógio começar (uma subscription, mantida até o
+  fim), e o `query()` vai por ele: o harness conta as mensagens `q` enviadas no socket e falha a rodada se uma consulta
+  medida cair no HTTP (todas as 300 / 600 de cada linha foram pelo socket). Assim o plaintext fica na baseline (0,10 /
+  0,23 ms contra 0,08 / 0,22). A rodada anterior desta tabela dizia `ws`, mas não abria o socket: cada consulta ia por
+  `POST /api/query` (~0,35 ms em plaintext); foi trocada por esta.
+- **Cache quente × decifrando.** "Cache quente" é a leitura repetida de uma tela: o plugin já tem os documentos no
+  cache de decifragem, então o custo é achar cada um (o SHA-256 do envelope que indexa o cache) e montar o resultado,
+  ~+0,15 / +0,25 ms no p50 para 10 / 20 documentos. "Decifrando" é um cliente com `cacheMaxEntries: 0`: toda consulta
+  abre todos os envelopes (AES-GCM, `kc`, a AAD), ~+0,5 / +1,0 ms no p50 para 10 / 20, uns 50 µs por documento na
+  latência. A CPU do cliente inclui a parte do Miniflare que roda no mesmo processo Bun, então é um teto, não o custo
+  da cripto (o micro-benchmark da §2 dá ~40–80 µs por envelope selado e aberto). `pq-hybrid` decifra igual a `classic`:
+  os documentos estão em `scope-aes-gcm` nos dois.
 - **Resposta.** Fica ~3,1× maior para 64 B de texto, porque o envelope tem tamanho fixo. Com texto maior, a proporção
   cai: o overhead é de 151 B por documento antes do base64.
 - **Patch / rowdiff.** O cache indexado pelo digest só reabre o documento que mudou; isso já é testado na PR 5
   (`client-plugin.test.ts`, "paginate() and rowdiff").
 
-### Primeiro resultado (novo cliente, shard quente, `recent(10)`)
+### Primeiro resultado (novo cliente, por HTTP, shard quente, `recent(10)`)
 
 | Modo | p50 / p95 / p99 |
 |---|---:|
-| plaintext | 0,32 / 0,44 / 0,55 ms |
-| e2ee classic | 1,05 / 1,33 / 3,53 ms |
-| e2ee pq-hybrid | 1,45 / 1,69 / 1,77 ms |
+| plaintext | 0,37 / 0,51 / 0,65 ms |
+| e2ee classic | 1,02 / 1,15 / 1,28 ms |
+| e2ee pq-hybrid | 1,41 / 1,70 / 1,85 ms |
 
-Inclui criar o plugin, desbloquear com o keyring preenchido (derivar as chaves do escopo e o par HPKE) e decifrar 10
-documentos. Em pq-hybrid, a derivação do par X-Wing custa ~0,4 ms a mais (§2 acima). Baseline §12.1: `first result`
-warm, p50 0,83 ms, com o cliente do `bench.ts`.
+Um cliente novo ainda não tem socket para o shard: a consulta vai por `POST /api/query` (`transport: "http"`,
+explícito). O tempo inclui criar o plugin, desbloquear com o keyring preenchido (derivar as chaves do escopo e o par
+HPKE) e decifrar os 10 documentos pela primeira vez; não isola a decifragem (ela está na linha "decifrando" acima). Em
+pq-hybrid, a derivação do par X-Wing custa ~0,4 ms a mais (§2 acima). Baseline §12.1: `first result` warm, p50 0,83 ms,
+com o cliente do `bench.ts` (por outro caminho, sem plugin).
 
 ### Fan-out (um escritor, 20 updates a cada 250 ms; todos os inscritos no mesmo processo)
 

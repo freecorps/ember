@@ -8,15 +8,17 @@
 //
 //   bun --conditions=@freecorps/ember-source run docs/spikes/local-bench/e2ee.ts
 //   ONLY=w,r,f,c,s,x,q,m  DUR_MS=8000  FANOUT=100,1000  SEARCH_DOCS=10000  MIG_DOCS=1000  (subsets / sizes)
-//     w writes (put 1×1, spread 8×50)   r reads (ws recent(10), ws page(20))   f first result
+//     w writes (put 1×1, spread 8×50)   r reads over the socket (recent(10), page(20): cache hit and decrypt)
+//     f first result (a new client, over HTTP)
 //     c fan-out                         s O(1) sharing of a 50 MiB file        x R2 files 10 / 50 MiB
 //     q full search 10k docs            m batch migration 1k docs
 //
-// Results: ./evidence/e2ee.json, log in ./evidence/e2ee.txt. Server CPU is sampled with ps over the workerd
+// Results: ./evidence/e2ee.json (a run of a subset replaces only its sections; `meta.sections` says when each was
+// measured), log appended to ./evidence/e2ee.txt. Server CPU is sampled with ps over the workerd
 // processes; `rowsWritten` comes from the shard's own counters (`GET /api/_ember/inspect`, admin token). The dev laptop
 // is modest: run it under the heavy lock, alone (AGENTS.md).
 import { execFileSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, loadavg } from "node:os";
 import { join } from "node:path";
 import { transform } from "esbuild";
@@ -103,9 +105,9 @@ export const putItem = mutation({ args: row, handler: (ctx, a) => ctx.db.insert(
 export const putSealed = mutation({ e2ee: { table: "sealed", id: "id" }, args: { id: v.id("sealed"), ...row }, handler: (ctx, { id, ...doc }) => ctx.db.insert("sealed", doc, { id }) });
 const T = v.union(v.literal("items"), v.literal("sealed"));
 export const latest = query({ args: { t: T }, handler: (ctx, { t }) => ctx.db.query(t).order("desc").first() });
-export const recent = query({ args: { t: T, limit: v.optional(v.number()), salt: v.optional(v.number()) }, handler: (ctx, { t, limit }) => ctx.db.query(t).withIndex("by_n").order("desc").take(limit ?? 10) });
+export const recent = query({ args: { t: T, limit: v.optional(v.number()) }, handler: (ctx, { t, limit }) => ctx.db.query(t).withIndex("by_n").order("desc").take(limit ?? 10) });
 export const page = query({
-  args: { t: T, paginationOpts: v.object({ numItems: v.number(), cursor: v.union(v.string(), v.null()) }), salt: v.optional(v.number()) },
+  args: { t: T, paginationOpts: v.object({ numItems: v.number(), cursor: v.union(v.string(), v.null()) }) },
   handler: (ctx, { t, paginationOpts }) => ctx.db.query(t).withIndex("by_n").order("desc").paginate(paginationOpts),
 });
 export const uploadUrl = mutation({ args: { contentType: v.string(), size: v.number(), sha256: v.optional(v.string()), multipart: v.optional(v.boolean()) }, handler: (ctx, a) => ctx.storage.generateUploadUrl(a) });
@@ -206,7 +208,8 @@ const run = (fn: string, args: Record<string, unknown>, shard: string, as = "ana
 
 // ------------------------------------------------------------------ clients
 
-type Wire = { inBytes: number; outBytes: number; inFrames: number; outFrames: number };
+/** Bytes and frames each way; `queries`: one-shot `q` messages sent (a batch frame may carry several). */
+type Wire = { inBytes: number; outBytes: number; inFrames: number; outFrames: number; queries: number };
 function countingWebSocket(wire: Wire): WebSocketConstructor {
   return class implements WebSocketLike {
     private readonly ws: WebSocket;
@@ -231,6 +234,7 @@ function countingWebSocket(wire: Wire): WebSocketConstructor {
     send(data: string) {
       wire.outBytes += Buffer.byteLength(data);
       wire.outFrames++;
+      wire.queries += data.match(/"t":"q"/g)?.length ?? 0;
       this.ws.send(data);
     }
     close(code?: number, reason?: string) {
@@ -277,12 +281,15 @@ async function setupOrg(mode: Mode, key: string): Promise<Org> {
 }
 
 type Client = { c: EmberClient; wire: Wire; e2ee: E2eeClient | null; close(): void };
-/** A signed-in client of `o`'s org; e2ee modes get their own unlocked plugin (keys from the org's scope secret). */
-function client(o: Org): Client {
-  const wire: Wire = { inBytes: 0, outBytes: 0, inFrames: 0, outFrames: 0 };
+/**
+ * A signed-in client of `o`'s org; e2ee modes get their own unlocked plugin (keys from the org's scope secret).
+ * `cacheMaxEntries: 0`: the plugin keeps no decrypted document, so every read opens every envelope.
+ */
+function client(o: Org, opts: { cacheMaxEntries?: number } = {}): Client {
+  const wire: Wire = { inBytes: 0, outBytes: 0, inFrames: 0, outFrames: 0, queries: 0 };
   let e2ee: E2eeClient | null = null;
   if (o.org && o.secret) {
-    e2ee = e2eeClient({ manifest: MANIFEST });
+    e2ee = e2eeClient({ manifest: MANIFEST, ...opts });
     e2ee.keyring.addScope({ orgId: o.orgId, chainGen: 1, scope: o.shard, epoch: 1 }, o.secret, o.kem);
     e2ee.keyring.addSigner("master", o.anaMaster.suite, o.anaMaster.secretKey);
     e2ee.unlock({ userId: "ana", org: o.org });
@@ -294,6 +301,15 @@ const table = (m: Mode) => (m === "plaintext" ? "items" : "sealed");
 const putFn = (m: Mode) => (m === "plaintext" ? "bench:putItem" : "bench:putSealed");
 const mut = (cl: Client, fn: string, args: Record<string, unknown>, shard: string) => cl.c.mutation(fn as never, args as never, { shard } as never);
 const qry = (cl: Client, fn: string, args: Record<string, unknown>, shard: string) => cl.c.query(fn as never, args as never, { shard, transport: "socket" } as never);
+const qryHttp = (cl: Client, fn: string, args: Record<string, unknown>, shard: string) => cl.c.query(fn as never, args as never, { shard, transport: "http" } as never);
+/** Opens the client's socket to `shard` (a subscription, kept until `close`) and waits until it answered: `qry` then goes over it. */
+async function socketReady(cl: Client, shard: string, t: string): Promise<() => void> {
+  let off: () => void = () => {};
+  await new Promise<void>((res) => {
+    off = cl.c.subscribe("bench:latest" as never, { t } as never, { shard } as never, (snap: { status: string }) => void (snap.status === "success" && res()));
+  });
+  return off;
+}
 
 // ------------------------------------------------------------------ w. writes
 
@@ -354,39 +370,53 @@ async function seed(o: Org, rows: number) {
   cl.close();
 }
 
+/**
+ * Steady-state reads over a READY socket (a subscription to the shard is open before the clock starts; every measured
+ * query is counted as a `q` message on that socket, or the run fails instead of measuring HTTP). For the e2ee modes,
+ * two clients: one whose plugin cache already holds the documents (`cache hit`: the repeated read of a screen; costs
+ * the cache key, a SHA-256 of each envelope) and one with no cache (`decrypt`: every read opens all 10 / 20 envelopes).
+ */
 async function reads() {
   const out: Record<string, unknown> = {};
   for (const mode of MODES) {
     const o = await setupOrg(mode, "reads");
     await seed(o, 1000);
-    const cl = client(o);
-    await qry(cl, "bench:latest", { t: table(mode) }, o.shard);
-    let salt = 0;
-    const cases: Array<[string, () => Promise<unknown>]> = [
-      ["ws recent(10)", () => qry(cl, "bench:recent", { t: table(mode), limit: 10, salt: ++salt }, o.shard)],
-      ["ws page(20)", () => qry(cl, "bench:page", { t: table(mode), paginationOpts: { numItems: 20, cursor: null }, salt: ++salt }, o.shard)],
-    ];
-    for (const conc of [1, 4]) {
-      for (const [label, fn] of cases) {
-        const lat: number[] = [];
-        const cpu = cpuMeter();
-        const per = conc === 1 ? 300 : 150;
-        await Promise.all(Array.from({ length: conc }, async () => {
-          for (let i = 0; i < per; i++) {
-            const s = now();
-            const v = (await fn()) as { page?: unknown[] } | unknown[];
-            if (label.includes("page") ? (v as { page: unknown[] }).page.length !== 20 : (v as unknown[]).length !== 10) throw new Error("bad result");
-            lat.push(now() - s);
-          }
-        }));
-        const c = cpu();
-        const args = label.includes("page") ? { t: table(mode), paginationOpts: { numItems: 20, cursor: null } } : { t: table(mode), limit: 10 };
-        const answer = await (await fetch(`${BASE}/api/query`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer u:ana" }, body: encodeJson({ fn: label.includes("page") ? "bench:page" : "bench:recent", args, shard: o.shard }) })).text();
-        out[`${mode} ${label} c${conc}`] = { ...summary(lat), clientCpuUsPerQuery: Math.round((c.clientCpuMs * 1000) / lat.length), answerBytes: Buffer.byteLength(answer) };
-        say(`r ${label} c${conc} [${mode}]:`, out[`${mode} ${label} c${conc}`]);
+    const variants: Array<[string, Client]> = mode === "plaintext" ? [["", client(o)]] : [[" cache hit", client(o)], [" decrypt", client(o, { cacheMaxEntries: 0 })]];
+    for (const [variant, cl] of variants) {
+      const off = await socketReady(cl, o.shard, table(mode));
+      const cases: Array<[string, () => Promise<unknown>]> = [
+        ["socket recent(10)", () => qry(cl, "bench:recent", { t: table(mode), limit: 10 }, o.shard)],
+        ["socket page(20)", () => qry(cl, "bench:page", { t: table(mode), paginationOpts: { numItems: 20, cursor: null } }, o.shard)],
+      ];
+      // Warm-up (and, for `cache hit`, the documents into the cache).
+      for (const [, fn] of cases) await fn();
+      for (const conc of [1, 4]) {
+        for (const [label, fn] of cases) {
+          const lat: number[] = [];
+          const per = conc === 1 ? 300 : 150;
+          const q0 = cl.wire.queries;
+          const cpu = cpuMeter();
+          await Promise.all(Array.from({ length: conc }, async () => {
+            for (let i = 0; i < per; i++) {
+              const s = now();
+              const v = (await fn()) as { page?: unknown[] } | unknown[];
+              if (label.includes("page") ? (v as { page: unknown[] }).page.length !== 20 : (v as unknown[]).length !== 10) throw new Error("bad result");
+              lat.push(now() - s);
+            }
+          }));
+          const c = cpu();
+          const overSocket = cl.wire.queries - q0;
+          if (overSocket !== lat.length) throw new Error(`${label}${variant}: ${overSocket} of ${lat.length} queries went over the socket`);
+          const args = label.includes("page") ? { t: table(mode), paginationOpts: { numItems: 20, cursor: null } } : { t: table(mode), limit: 10 };
+          const answer = await (await fetch(`${BASE}/api/query`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer u:ana" }, body: encodeJson({ fn: label.includes("page") ? "bench:page" : "bench:recent", args, shard: o.shard }) })).text();
+          const key = `${mode} ${label}${variant} c${conc}`;
+          out[key] = { ...summary(lat), overSocket, clientCpuUsPerQuery: Math.round((c.clientCpuMs * 1000) / lat.length), answerBytes: Buffer.byteLength(answer) };
+          say(`r ${label}${variant} c${conc} [${mode}]:`, out[key]);
+        }
       }
+      off();
+      cl.close();
     }
-    cl.close();
   }
   return out;
 }
@@ -399,14 +429,16 @@ async function firstResult() {
     const xs: number[] = [];
     for (let i = 0; i < 30; i++) {
       const s = now();
-      const cl = client(o); // includes the plugin's unlock (keyring filled, verified org handed over)
-      const v = (await qry(cl, "bench:recent", { t: table(mode), limit: 10 }, o.shard)) as unknown[];
+      // Includes the plugin's creation and unlock (keyring filled, verified org handed over) and the first decrypt of
+      // the 10 documents; over HTTP (`POST /api/query`): a new client has no socket to the shard yet.
+      const cl = client(o);
+      const v = (await qryHttp(cl, "bench:recent", { t: table(mode), limit: 10 }, o.shard)) as unknown[];
       if (v.length !== 10) throw new Error("bad first result");
       xs.push(now() - s);
       cl.close();
     }
     out[mode] = summary(xs);
-    say(`f first result recent(10), new client, warm shard [${mode}]:`, out[mode]);
+    say(`f first result recent(10), new client over HTTP (plugin unlock + first decrypt included), warm shard [${mode}]:`, out[mode]);
   }
   return out;
 }
@@ -736,14 +768,21 @@ async function orgLinks(o: Org): Promise<SignedLink[]> {
 // ------------------------------------------------------------------ main
 
 mkdirSync(EVIDENCE, { recursive: true });
-const ev: Record<string, unknown> = {};
+const evFile = join(EVIDENCE, "e2ee.json");
+// A run of a subset (`ONLY`) replaces only the sections it measured; `meta.sections` says when each was measured.
+const ev: Record<string, unknown> = existsSync(evFile) ? (JSON.parse(readFileSync(evFile, "utf8")) as Record<string, unknown>) : {};
+const prevMeta = (ev.meta ?? {}) as { lastRun?: string; only?: string[]; sections?: Record<string, string> };
+const SECTIONS: Record<string, string> = { w: "writes", r: "reads", f: "first", c: "fanout", x: "files", s: "sharing", q: "search", m: "migration" };
 let app: Awaited<ReturnType<typeof startApp>> | null = null;
 let exitCode = 0;
 try {
   app = await startApp();
   BASE = app.url;
   MANIFEST = app.manifest;
-  ev.meta = { lastRun: new Date().toISOString(), runtime: `bun ${Bun.version}`, machine: machine(), cpu: cpus()[0]?.model, durationMs: DUR, only: ONLY };
+  const lastRun = new Date().toISOString();
+  const sections: Record<string, string> = { ...Object.fromEntries((prevMeta.only ?? []).map((k) => [SECTIONS[k] ?? k, prevMeta.lastRun ?? ""])), ...prevMeta.sections };
+  for (const k of ONLY) sections[SECTIONS[k] ?? k] = lastRun;
+  ev.meta = { lastRun, runtime: `bun ${Bun.version}`, machine: machine(), cpu: cpus()[0]?.model, durationMs: DUR, only: ONLY, sections };
   say("meta:", ev.meta);
   if (ONLY.includes("w")) ev.writes = await writes();
   if (ONLY.includes("r")) ev.reads = await reads();
@@ -757,8 +796,8 @@ try {
   exitCode = 1;
   say("FAILED:", String((e as Error)?.stack ?? e));
 } finally {
-  writeFileSync(join(EVIDENCE, "e2ee.json"), JSON.stringify(ev, null, 2));
-  writeFileSync(join(EVIDENCE, "e2ee.txt"), logLines.join("\n") + "\n");
+  writeFileSync(evFile, JSON.stringify(ev, null, 2));
+  appendFileSync(join(EVIDENCE, "e2ee.txt"), `\n--- run ${ONLY.join(",")} ---\n` + logLines.join("\n") + "\n");
   await app?.stop();
   process.exit(exitCode);
 }
