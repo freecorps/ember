@@ -153,6 +153,10 @@ describe("an encrypted org on workerd", () => {
 
   it("first contact with an org's chain needs an anchor; lock() drops the device keys and the open org", async () => {
     const w = await encryptedOrg();
+    // A user who never set up encryption: `NoEncryptedAccount` (the one case the page offers "set up"), unlike a chain
+    // that fails verification or a network error.
+    const carol = await signUp("carol");
+    await expect(dev(carol).me.userChain(carol.id)).rejects.toMatchObject({ code: "NoEncryptedAccount" });
     // A new device without a pin: no anchor → refused (a chain of the server's choosing is never pinned); the root
     // key id the creator shares out of band, or the creator, anchors it.
     const fresh = dev(w.bob);
