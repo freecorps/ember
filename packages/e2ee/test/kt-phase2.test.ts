@@ -245,6 +245,15 @@ describe("heads vouched for by cosignatures bundled with the proofs (#195)", () 
     await rejectsWith(verify({ ...bundle, cosigs: [cosigs[0]!, cosigs[0]!] }), "KtWitnessRequired", { reason: "unavailable" });
     // `strict` takes pinned cosigners in place of a witness; without either it needs one.
     await rejectsWith(verifyUserWithKt(ana.chain, opts("ana"), { bundle, logId: "users", verificationMode: "strict" }), "KtWitnessRequired", { reason: "none" });
+    // A threshold above the pinned cosigners is not vouched for (the fail-closed path), never a bad input; one below 1
+    // (or not an integer) is.
+    await rejectsWith(verify(bundle, { cosigThreshold: 4 }), "KtWitnessRequired", { reason: "unavailable" });
+    await rejectsWith(verify({ ...bundle, cosigs }, { cosigThreshold: 4 }), "KtWitnessRequired", { reason: "unavailable" });
+    expect((await verify({ ...bundle, cosigs }, { cosigThreshold: 3 })).ktStatus).toBe("verified");
+    const witness = t.raw[0]!;
+    expect((await verify(bundle, { cosigThreshold: 4, witness })).ktStatus).toBe("verified");
+    await rejectsWith(verify(bundle, { cosigThreshold: 0 }), "E2eeInvalidInput");
+    await rejectsWith(verify(bundle, { cosigThreshold: 1.5 }), "E2eeInvalidInput");
   });
 });
 
@@ -340,5 +349,38 @@ describe("the gossip channel (#195)", () => {
     expect(seen).toHaveLength(splits);
     old.stop();
     cur.stop();
+  });
+
+  it("concurrent announce() calls send once while the head is being read: the throttle holds (#208 review)", async () => {
+    const { log } = directory();
+    const net = hub();
+    let sent = 0;
+    const counting: KtGossipTransport = {
+      channel(name, o) {
+        const ch = net.channel(name, o);
+        return { ...ch, publish: (d) => (sent++, ch.publish(d)) };
+      },
+    };
+    const reads: (() => void)[] = [];
+    const g = createKtGossip(counting, {
+      logId: "users",
+      minBroadcastIntervalMs: 60_000,
+      // The client's head is read asynchronously (its storage): each read waits until released.
+      getSth: () => new Promise<SignedSth>((ok) => reads.push(() => ok(log.log.state()!.sth!))),
+      getConsistency: async (from, to) => consistencyBetween(log.log, from, to),
+      onSplitView: () => undefined,
+    });
+    // The announcement on joining is still reading the head: two more meanwhile.
+    const more = [g.announce(), g.announce()];
+    while (reads.length > 0) reads.shift()!();
+    await Promise.all(more);
+    await new Promise((r) => setTimeout(r, 0));
+    while (reads.length > 0) reads.shift()!();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sent).toBe(1);
+    // The interval passed: the next one goes out (at its end: a trailing one is already scheduled, never two).
+    await g.announce();
+    expect(sent).toBe(1);
+    g.stop();
   });
 });

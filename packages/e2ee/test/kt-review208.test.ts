@@ -1,0 +1,178 @@
+// Key Transparency phase 2, the review of PR #208: the append gates and `kt.unblock` of `kt/log.ts` over a fake
+// component database (the functions read and write through `ctx.db` only): with several witnesses, an issuer key a
+// seen witness lacks refuses the append; the org valve needs EVERY configured witness seen taking it; a superseded hold
+// is never requeued; an expired `legacyUntil` is no relaxation. Runs in Node and in workerd (no Node API).
+import { describe, expect, it } from "vitest";
+import { ktWitnessPolicy, type KtWitnessPolicy } from "../src/kt/core.ts";
+import { ktAssertionRefused, ktPolicyRelaxed, ktUnblockRows, ktValveRefused } from "../src/kt/log.ts";
+import { parseSigchainLink } from "../src/sigchain.ts";
+import { idpKeys, ktUser, T0 } from "./kt-world.ts";
+
+type Doc = Record<string, unknown> & { _id: string; _table: string };
+
+/** The few `ctx.db` calls `kt/log.ts` makes, over an array (index ranges: equality only; insertion order). */
+function fakeDb() {
+  const docs: Doc[] = [];
+  let n = 0;
+  const at = (id: string) => docs.findIndex((d) => d._id === id);
+  const query = (table: string) => {
+    const eqs: [string, unknown][] = [];
+    const run = () => docs.filter((d) => d._table === table && eqs.every(([k, v]) => d[k] === v));
+    const q = {
+      withIndex(_name: string, f?: (r: { eq(k: string, v: unknown): unknown }) => unknown) {
+        const r = {
+          eq(k: string, v: unknown) {
+            eqs.push([k, v]);
+            return r;
+          },
+        };
+        f?.(r);
+        return q;
+      },
+      order: () => q,
+      first: () => run()[0] ?? null,
+      take: (k: number) => run().slice(0, k),
+      collect: () => run(),
+    };
+    return q;
+  };
+  return {
+    docs,
+    of: (table: string) => docs.filter((d) => d._table === table),
+    query,
+    insert(table: string, doc: Record<string, unknown>) {
+      const _id = `${table}:${n++}`;
+      docs.push({ ...doc, _id, _table: table });
+      return _id;
+    },
+    patch: (id: string, p: Record<string, unknown>) => void Object.assign(docs[at(id)]!, p),
+    replace: (id: string, d: Record<string, unknown>) => void (docs[at(id)] = { ...d, _id: id, _table: docs[at(id)]!._table }),
+    delete: (id: string) => void docs.splice(at(id), 1),
+  };
+}
+
+const W1 = "https://w1.test/v1";
+const W2 = "https://w2.test/v1";
+const two = { idpKeys, witnesses: [{ id: "w1", url: W1 }, { id: "w2", url: W2 }] };
+const one = { idpKeys, witnessUrl: W1 };
+
+function ctxOf(kt: Record<string, unknown>) {
+  const db = fakeDb();
+  const jobs: { fn: string; args: unknown }[] = [];
+  const ctx = { db, now: T0, component: { config: { kt } }, scheduler: { runAfter: (_ms: number, fn: string, args: unknown) => void jobs.push({ fn, args }) } };
+  /** What `kt.relayed` keeps for a witness: its policy, from that URL. */
+  const seen = (witnessId: string | undefined, url: string, policy: KtWitnessPolicy) => db.insert("kt_relay", { logId: "users", ...(witnessId ? { witnessId } : {}), at: T0, status: "ok", attempt: 0, policy, policyUrl: url });
+  return { ctx, db, jobs, seen };
+}
+
+describe("the append's issuer-key gate with several witnesses (#208 review)", () => {
+  const init = parseSigchainLink(ktUser("ana").chain[0]!, "user");
+
+  it("a seen witness that holds no key for the issuer refuses the append, as one with another key does", () => {
+    const { ctx, seen } = ctxOf(two);
+    seen("w1", W1, ktWitnessPolicy({ idpKeys, revision: 1 }));
+    // w2 not seen yet: judged once seen (the batch waits for its policy), as with one witness.
+    expect(ktAssertionRefused(ctx, init, "users")).toBe(false);
+    seen("w2", W2, ktWitnessPolicy({ revision: 1 }));
+    expect(ktAssertionRefused(ctx, init, "users")).toBe(true);
+  });
+
+  it("both seen with the issuer's key: admitted; a policy kept from a witness's former URL says nothing", () => {
+    const { ctx, seen } = ctxOf(two);
+    seen("w1", W1, ktWitnessPolicy({ idpKeys, revision: 1 }));
+    seen("w2", "https://old.test/v1", ktWitnessPolicy({ revision: 1 }));
+    expect(ktAssertionRefused(ctx, init, "users")).toBe(false);
+    const b = ctxOf(two);
+    b.seen("w1", W1, ktWitnessPolicy({ idpKeys, revision: 1 }));
+    b.seen("w2", W2, ktWitnessPolicy({ idpKeys, revision: 1 }));
+    expect(ktAssertionRefused(b.ctx, init, "users")).toBe(false);
+  });
+
+  it("one witness: its policy without the issuer's key refuses; not seen yet admits (the README's pairing)", () => {
+    const { ctx, seen } = ctxOf(one);
+    expect(ktAssertionRefused(ctx, init, "users")).toBe(false);
+    seen(undefined, W1, ktWitnessPolicy({ revision: 1 }));
+    expect(ktAssertionRefused(ctx, init, "users")).toBe(true);
+  });
+});
+
+describe("the org valve with several witnesses (#208 review)", () => {
+  const valve = ktWitnessPolicy({ idpKeys, orgResetWithoutQuorum: true, revision: 1 });
+  const closed = ktWitnessPolicy({ idpKeys, revision: 1 });
+
+  it("fails closed until EVERY configured witness was seen taking it", () => {
+    const { ctx, seen } = ctxOf(two);
+    expect(ktValveRefused(ctx, "users")).toBe(true);
+    seen("w1", W1, valve);
+    expect(ktValveRefused(ctx, "users")).toBe(true);
+    seen("w2", W2, closed);
+    expect(ktValveRefused(ctx, "users")).toBe(true);
+    const b = ctxOf(two);
+    b.seen("w1", W1, valve);
+    b.seen("w2", "https://old.test/v1", valve);
+    // (w2's policy came from its former URL: not seen)
+    expect(ktValveRefused(b.ctx, "users")).toBe(true);
+    const c = ctxOf(two);
+    c.seen("w1", W1, valve);
+    c.seen("w2", W2, valve);
+    expect(ktValveRefused(c.ctx, "users")).toBe(false);
+  });
+
+  it("one witness: unknown is allowed, a policy without the valve refuses", () => {
+    const { ctx, seen } = ctxOf(one);
+    expect(ktValveRefused(ctx, "users")).toBe(false);
+    seen(undefined, W1, closed);
+    expect(ktValveRefused(ctx, "users")).toBe(true);
+    const b = ctxOf(one);
+    b.seen(undefined, W1, valve);
+    expect(ktValveRefused(b.ctx, "users")).toBe(false);
+  });
+});
+
+describe("kt.unblock never requeues a superseded hold (#208 review)", () => {
+  const entry = { latestSigchainHash: new Uint8Array(32), entryTimestamp: T0, genTimestamp: T0 };
+
+  it("a hold below the entity's mapped generation is dropped, not requeued; a live one is", () => {
+    const { ctx, db, jobs } = ctxOf(one);
+    db.insert("kt_blocked", { logId: "users", chain: "user", entity: "ana", chainGen: 1, seq: 1, reason: "assertion", at: T0 });
+    db.insert("kt_entries", { logId: "users", chain: "user", entity: "ana", chainGen: 2, latestSeq: 1, ...entry });
+    db.insert("kt_blocked", { logId: "users", chain: "user", entity: "bob", chainGen: 2, seq: 1, reason: "assertion", at: T0 });
+    db.insert("kt_entries", { logId: "users", chain: "user", entity: "bob", chainGen: 1, latestSeq: 3, ...entry });
+    // At the mapped generation, at or below the mapped seq: superseded too.
+    db.insert("kt_blocked", { logId: "users", chain: "user", entity: "cid", chainGen: 1, seq: 2, reason: "assertion", at: T0 });
+    db.insert("kt_entries", { logId: "users", chain: "user", entity: "cid", chainGen: 1, latestSeq: 2, ...entry });
+    expect(ktUnblockRows(ctx, { logId: "users", chain: "user", entity: "ana" })).toEqual({ unblocked: 0, entities: [] });
+    expect(db.of("kt_pending")).toEqual([]);
+    expect(db.of("kt_blocked").map((b) => b.entity)).toEqual(["bob", "cid"]);
+    expect(jobs).toEqual([]);
+    // In bulk: the live hold only.
+    expect(ktUnblockRows(ctx, { logId: "users", reason: "assertion" })).toEqual({ unblocked: 1, entities: [{ chain: "user", entity: "bob" }] });
+    expect(db.of("kt_pending").map((p) => [p.entity, p.prio])).toEqual([["bob", 0]]);
+    expect(db.of("kt_blocked")).toEqual([]);
+    expect(jobs).toHaveLength(1);
+  });
+
+  it("only the hold of the entity (and chain) asked for, with its compare-and-set", () => {
+    const { ctx, db } = ctxOf(one);
+    db.insert("kt_blocked", { logId: "users", chain: "org", entity: "ana", chainGen: 1, seq: 1, reason: "links", at: T0 });
+    db.insert("kt_blocked", { logId: "users", chain: "user", entity: "ana", chainGen: 1, seq: 1, reason: "assertion", at: T0 });
+    expect(ktUnblockRows(ctx, { logId: "users", chain: "user", entity: "ana", expectedChainGen: 2 }).unblocked).toBe(0);
+    expect(ktUnblockRows(ctx, { logId: "users", chain: "user", entity: "ana", expectedChainGen: 1, expectedSeq: 1 })).toEqual({ unblocked: 1, entities: [{ chain: "user", entity: "ana" }] });
+    expect(db.of("kt_blocked").map((b) => [b.chain, b.entity])).toEqual([["org", "ana"]]);
+  });
+});
+
+describe("ktPolicyRelaxed: legacyUntil only relaxes into the future (#208 review)", () => {
+  const p = (o: Parameters<typeof ktWitnessPolicy>[0]) => ktWitnessPolicy({ idpKeys, revision: 1, ...o });
+  it("a new or later window still ahead of now relaxes; an expired one does not", () => {
+    expect(ktPolicyRelaxed(p({}), p({ legacyUntil: T0 + 1 }), T0)).toBe(true);
+    expect(ktPolicyRelaxed(p({}), p({ legacyUntil: T0 - 1 }), T0)).toBe(false);
+    expect(ktPolicyRelaxed(p({}), p({ legacyUntil: T0 }), T0)).toBe(false);
+    expect(ktPolicyRelaxed(p({ legacyUntil: T0 - 10 }), p({ legacyUntil: T0 - 1 }), T0)).toBe(false);
+    expect(ktPolicyRelaxed(p({ legacyUntil: T0 - 10 }), p({ legacyUntil: T0 + 10 }), T0)).toBe(true);
+    expect(ktPolicyRelaxed(p({ legacyUntil: T0 + 10 }), p({ legacyUntil: T0 + 10 }), T0)).toBe(false);
+    // The other relaxations do not depend on the time.
+    expect(ktPolicyRelaxed(p({ idpKeys: {} }), p({}), T0)).toBe(true);
+    expect(ktPolicyRelaxed(p({}), p({ orgResetWithoutQuorum: true }), T0)).toBe(true);
+  });
+});

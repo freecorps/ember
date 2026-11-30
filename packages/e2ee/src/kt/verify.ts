@@ -33,7 +33,8 @@
  * With `cosigners` (witnesses' public keys the client pinned, by id), the bundle's `cosigs` (what the relay collected,
  * `kt.proof`) count as those witnesses' word on THIS STH: `cosigThreshold` distinct pinned witnesses, each cosignature
  * over exactly the STH served and at most `cosigMaxAgeMs` old, make step 2 `verified` without reaching any witness. Fewer
- * (none bundled, too old, not by a pinned key) fall back to `witness`, as without them; with no `witness` either, the
+ * (none bundled, too old, not by a pinned key; a threshold above the pinned cosigners) fall back to `witness`, as
+ * without them; with no `witness` either, the
  * head is not vouched for: `strict` fails closed (`KtWitnessRequired { unavailable }`), `tofu-alert` degrades as for
  * an unreachable witness. So `strict` takes either a witness or pinned cosigners.
  *
@@ -152,7 +153,9 @@ function cosigned(sth: SignedSth, o: KtVerifyOptions): boolean {
   const signers = o.cosigners;
   if (!Array.isArray(signers) || signers.length === 0) return false;
   const threshold = o.cosigThreshold ?? 1;
-  if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > signers.length) throw invalidInput("witness", "range");
+  if (!Number.isSafeInteger(threshold) || threshold < 1) throw invalidInput("witness", "range");
+  // More than the pinned cosigners can give: not vouched for (the witness, else the fail-closed path), never an error.
+  if (threshold > signers.length) return false;
   const cosigs = o.bundle.cosigs;
   if (!Array.isArray(cosigs)) return false;
   const now = o.now ?? Date.now();

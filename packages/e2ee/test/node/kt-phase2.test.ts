@@ -4,15 +4,16 @@
 // a relaxed policy (an invalid step re-blocked, the witness never poisoned), one epoch over a witness's bounds never
 // POSTed, and a backlog past 4,096 links relayed in bounded submissions.
 import { DatabaseSync } from "node:sqlite";
+import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateSigningKeyPair } from "../../src/crypto/index.ts";
 import { KT_LIMITS, ktWitnessPolicy, type KtProofBundle } from "../../src/kt/core.ts";
-import { verifyWitnessCosig } from "../../src/kt/sth.ts";
+import { signWitnessCosig, verifyWitnessCosig } from "../../src/kt/sth.ts";
 import { verifyUserWithKt } from "../../src/kt/verify.ts";
 import { createReferenceWitness, memoryWitnessStorage, sqlWitnessStorage, witnessHttpHandler, type KeyTransparencyWitness, type WitnessSql } from "../../src/kt/witness.ts";
-import { append, pub, signer } from "../chains.ts";
+import { append, makeOrg, pub, signer } from "../chains.ts";
 import { idpKeys, ktUser, newLog, T0 } from "../kt-world.ts";
-import { as, GLOBAL, relay, SECRET, world, type W } from "./kt-app.ts";
+import { as, GLOBAL, ORG, relay, SECRET, world, type W } from "./kt-app.ts";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -286,4 +287,106 @@ describe("a backlog past 4,096 links through the component (#203)", () => {
     expect((await w.witness.highest("users"))!.treeSize).toBe(st.treeSize);
     for (const id of ["b1", "b2"]) expect(((await w.t.query(w.api.kt.userProof, { userId: id }, GLOBAL)) as KtProofBundle).entry?.latestSeq).toBeGreaterThanOrEqual(L);
   }, 300_000);
+});
+
+describe("the review of PR #208: witnesses told apart by id AND url, cosignatures by the size they vouch for", () => {
+  const proofOf = (w: W, userId: string) => w.t.query(w.api.kt.userProof, { userId }, GLOBAL) as Promise<KtProofBundle>;
+
+  it("two witnesses sharing a URL never confirm an org's creator for each other", async () => {
+    const SHARED = "https://w.test/v1";
+    const S2 = "kt-relay-secret-2-0123456789";
+    const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: SHARED }, { id: "w2", url: SHARED, secretEnv: "W2_SECRET" }] }, env: { EMBER_KT_WITNESS_SECRET: SECRET, W2_SECRET: S2 } });
+    const now = () => w.t.now();
+    const A = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys });
+    const B = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys });
+    const hA = witnessHttpHandler(A, { base: "/v1", secret: SECRET });
+    const hB = witnessHttpHandler(B, { base: "/v1", secret: S2 });
+    // One host, two tenants told apart by their secret; B's `GET /entity` is down until `entityUp`.
+    let entityUp = false;
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => {
+      if (new Headers(init?.headers).get("authorization") !== `Bearer ${S2}`) return hA(new Request(u, init));
+      return new URL(u).pathname.endsWith("/entity") && !entityUp ? Promise.reject(new Error("down")) : hB(new Request(u, init));
+    });
+    const [ana] = await users(w, ["ana"]);
+    await w.t.advance(5000);
+    expect([(await A.highest("users"))?.treeSize, (await B.highest("users"))?.treeSize]).toEqual([2, 2]);
+    await w.t.syncReplicas();
+    await as(w, "ana").mutation(w.api.chain.appendOrg, { link: makeOrg("acme", ana!).chain[0] }, ORG);
+    const org = () => w.t.query(w.api.kt.status, { logId: "org:acme" }, ORG) as Promise<{ treeSize: number; waiting: unknown[] }>;
+    for (let i = 0; i < 6; i++) await w.t.advance(30_000);
+    // w1 confirmed ana's key; w2 (same URL) did not: the org waits for it.
+    expect(await org()).toMatchObject({ treeSize: 0, waiting: [{ creatorUserId: "ana" }] });
+    entityUp = true;
+    for (let i = 0; i < 8; i++) await w.t.advance(5 * 60_000);
+    expect(await org()).toMatchObject({ treeSize: 1, waiting: [] });
+    expect([(await A.highest("org:acme"))?.treeSize, (await B.highest("org:acme"))?.treeSize]).toEqual([1, 1]);
+  }, 60_000);
+
+  it("a cosignature is kept for the tree size it was given for, never stored under a later head", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const w = await world({ witnessUrl: "https://witness.test/v1", env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const W = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => w.t.now(), idpKeys, witnessKey: signer(k1) });
+    const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
+    // The witness cosigns the head it serves (`GET /sth`) but answers a submission without its cosignature.
+    vi.stubGlobal("fetch", async (u: string, init?: RequestInit) => {
+      const res = await h(new Request(u, init));
+      if (!new URL(u).pathname.endsWith("/submit")) return res;
+      const body = decodeJson(await res.text()) as Record<string, unknown>;
+      delete body.cosig;
+      return new Response(encodeJson(body), { status: res.status, headers: { "content-type": "application/json" } });
+    });
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    await users(w, ["bob"]);
+    await w.t.advance(5000);
+    const st = await status(w);
+    expect(st).toMatchObject({ treeSize: 4, relay: { status: "ok", witnessSize: 4 } });
+    // The relay read the witness's cosignature of size 2, then submitted up to 4: that one is not the word on 4.
+    const b = await proofOf(w, "bob");
+    expect(b.sth.treeSize).toBe(4);
+    expect(b.cosigs).toBeUndefined();
+  }, 60_000);
+
+  it("kt.proof serves a cosignature only from its witness's current URL; a replaced one is not carried over", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const A = "https://a.test/v1";
+    const B = "https://b.test/v1";
+    const witnesses = [{ id: "w1", url: A, key: pub(k1) }];
+    const w = await world({ ktExtra: { witnesses }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    // The witness is unreachable: its outcomes are reported by hand.
+    vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
+    const report = (url: string, outcome: Record<string, unknown>) => w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", witnessUrl: url, outcome }, GLOBAL);
+    await report(A, { status: "ok", witnessSize: 0, policyReadAt: 1, policy: ktWitnessPolicy({ idpKeys, revision: 1 }) });
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    const sth = (await proofOf(w, "ana")).sth;
+    expect(sth.treeSize).toBe(2);
+    const cosig = signWitnessCosig(sth, { witnessId: "w1", key: signer(k1), timestamp: w.t.now() });
+    // A cosignature given for another size than the outcome's is never kept.
+    await report(A, { status: "ok", witnessSize: 2, cosig, cosigSize: 1 });
+    expect((await proofOf(w, "ana")).cosigs).toBeUndefined();
+    await report(A, { status: "ok", witnessSize: 2, cosig, cosigSize: 2 });
+    expect((await proofOf(w, "ana")).cosigs).toEqual([cosig]);
+    // The witness moves (same id, another URL): its former URL's cosignature is not served...
+    witnesses[0]!.url = B;
+    expect((await proofOf(w, "ana")).cosigs).toBeUndefined();
+    // ... nor carried over by the new URL's outcomes (back at the old URL, nothing is left of it).
+    await report(B, { status: "unavailable" });
+    witnesses[0]!.url = A;
+    expect((await proofOf(w, "ana")).cosigs).toBeUndefined();
+  }, 60_000);
+
+  it("kt.status with no witness configured any more: the \"default\" witness's row, whichever was written first", async () => {
+    const witnesses = [
+      { id: "w2", url: "https://w2.test/v1" },
+      { id: "default", url: "https://witness.test/v1" },
+    ];
+    const w = await world({ ktExtra: { witnesses }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const report = (id: string, url: string, outcome: Record<string, unknown>) => w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: id, witnessUrl: url, outcome }, GLOBAL);
+    await report("w2", "https://w2.test/v1", { status: "config", reason: "secret" });
+    await report("default", "https://witness.test/v1", { status: "ok", witnessSize: 0 });
+    expect((await status(w)).relay).toMatchObject({ status: "config" });
+    witnesses.length = 0;
+    expect((await status(w)).relay).toMatchObject({ status: "ok" });
+  });
 });

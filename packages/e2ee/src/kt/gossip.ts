@@ -115,15 +115,33 @@ export function createKtGossip(channels: KtGossipTransport, o: KtGossipOptions):
     lastSent = Date.now();
     ch.publish(payload);
   }
+  // One send at a time: `lastSent` moves only once `getSth()` answered, so a concurrent `announce()` would pass the
+  // throttle too. Those asked meanwhile share ONE follow-up after it (throttled as any other), and resolve with it.
+  let inflight: Promise<void> | null = null;
+  let again: Promise<void> | null = null;
+  function broadcast(): Promise<void> {
+    if (inflight) {
+      const next = () => {
+        again = null;
+        return announce();
+      };
+      return (again ??= inflight.then(next, next));
+    }
+    const p: Promise<void> = send().finally(() => {
+      if (inflight === p) inflight = null;
+    });
+    inflight = p;
+    return p;
+  }
   async function announce(): Promise<void> {
     if (stopped) return;
     const wait = lastSent + interval - Date.now();
-    if (wait <= 0) return send();
+    if (inflight || wait <= 0) return broadcast();
     // Throttled: one trailing announcement at the end of the interval.
     if (!timer)
       timer = setTimeout(() => {
         timer = null;
-        void send().catch(() => undefined);
+        void broadcast().catch(() => undefined);
       }, wait);
   }
   async function check(data: unknown): Promise<void> {
