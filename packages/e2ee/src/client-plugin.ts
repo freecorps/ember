@@ -323,20 +323,40 @@ function filesIn(shape: Shape, value: unknown, out: string[], inUnion = false): 
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /**
+ * The last `(ms, µs)` slot handed out in this JS realm (every plugin instance of the page or process): ids it generates
+ * strictly increase. The engine keys a row by its creation microsecond (`_rowid`), so two ids of one table in the same
+ * millisecond with the same µs collide (`insert(): … already exists`), whatever their random characters: with a random
+ * µs that was ~1 in 1,000 per pair, so a burst of writes from one client failed.
+ */
+let lastSlot = { ms: -1, us: -1 };
+
+/**
  * `<prefix>_<ULID>` in the engine's id format (`makeIdMicros`), from a CSPRNG: the 48-bit millisecond, then the
- * microsecond within it (0–999) in the first two random characters (the engine refuses `insert(t, doc, { id })` with
- * any other value there), then 14 random characters.
+ * microsecond within it (0–999: the engine refuses `insert(t, doc, { id })` with any other value there) in the first
+ * two characters, then 14 random characters. A new millisecond starts at a random µs below 500 (headroom for a burst);
+ * the same (or an earlier) one takes the next µs, and past 999 the next millisecond (a burst of more than ~500 writes in
+ * 1 ms runs a little ahead of the clock, within the engine's allowed skew).
  */
 function newDocId(prefix: string, now: number): string {
-  let t = Math.max(0, Math.floor(now));
+  const r = randomBytes(16);
+  let ms = Math.max(0, Math.floor(now));
+  let us: number;
+  if (ms > lastSlot.ms) us = ((r[0]! << 8) | r[1]!) % 500;
+  else {
+    ms = lastSlot.ms;
+    us = lastSlot.us + 1;
+    if (us > 999) {
+      ms += 1;
+      us = 0;
+    }
+  }
+  lastSlot = { ms, us };
+  let t = ms;
   let ts = "";
   for (let i = 0; i < 10; i++) {
     ts = CROCKFORD[t % 32]! + ts;
     t = Math.floor(t / 32);
   }
-  const r = randomBytes(16);
-  // 16 random bits mapped onto 0..999 (the bias, below 2%, only skews which microsecond of the millisecond is used).
-  const us = ((r[0]! << 8) | r[1]!) % 1000;
   let rnd = CROCKFORD[us >> 5]! + CROCKFORD[us & 31]!;
   for (let i = 2; i < 16; i++) rnd += CROCKFORD[r[i]! & 31]!;
   return `${prefix}_${ts}${rnd}`;

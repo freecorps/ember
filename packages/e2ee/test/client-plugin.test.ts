@@ -111,7 +111,7 @@ describe("e2ee client plugin: reading and writing", () => {
     c.close();
   });
 
-  it("generates ids in the engine's format: the microsecond within the millisecond is 0..999 (insert with { id } takes them)", async () => {
+  it("generates ids in the engine's format (µs 0..999) and never reuses a row slot in a burst (insert with { id } takes them)", async () => {
     // PR 10 (examples/e2ee): ~2% of the ids had random µs characters >= 1000, refused by the engine's own-id insert.
     const w = world();
     const s = server();
@@ -124,6 +124,9 @@ describe("e2ee client plugin: reading and writing", () => {
     const ids = await Promise.all(Array.from({ length: 400 }, (_, i) => c.mutation(api.notes.add, { text: `n${i}` })));
     expect(new Set(ids).size).toBe(400);
     expect(ids.filter((id) => idMicros(id) === undefined)).toEqual([]);
+    // A burst in the same millisecond never reuses a row slot (the engine keys rows by their µs): strictly increasing.
+    const slots = ids.map((id) => idMicros(id)!);
+    expect(slots.every((x, i) => i === 0 || x > slots[i - 1]!)).toBe(true);
     c.close();
   });
 
