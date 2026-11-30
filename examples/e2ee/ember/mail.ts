@@ -3,6 +3,7 @@
 // to it BEFORE anything is stored: the server can never read it back. Members open it with the org's scope key.
 import { v } from "@freecorps/ember-server";
 import { e2ee } from "./e2ee";
+import { errors } from "./errors";
 import { internal } from "./_generated/api";
 import { action, components, internalMutation, internalQuery } from "./_generated/server";
 
@@ -36,18 +37,24 @@ export const register = internalMutation({
  * (the client takes it from the org's VERIFIED chain, never from the server).
  */
 export const connect = action({
+  errors: [errors.NotOrgAdmin],
   args: { orgId: v.string(), name: v.string(), address: v.string(), epoch: v.number(), wkm, publicKey: v.bytes() },
   handler: async (ctx, a) => {
     const role = await ctx.onShard(`org:${a.orgId}`).runQuery(internal.mail.roleIn, {});
-    if (!role.admin) throw new Error("only an org admin connects a mailbox");
+    if (!role.admin) throw errors.NotOrgAdmin();
     await ctx.runMutation(internal.mail.register, { name: a.name, address: a.address, orgId: a.orgId, scope: `org:${a.orgId}`, epoch: a.epoch, wkm: a.wkm, publicKey: a.publicKey });
   },
 });
 
 export const mailboxOf = internalQuery({ args: { mailbox: v.string() }, handler: (ctx, { mailbox }) => ctx.db.query("mailboxKeys").withIndex("by_mailbox", (q) => q.eq("mailbox", mailbox)).unique()?.orgId ?? null });
-/** The component's thread list and one thread (its messages), read where the component lives. */
-export const threadsOf = internalQuery({ args: { mailbox: v.string() }, handler: (ctx, { mailbox }): { page: Array<{ _id: string }> } => ctx.runQuery(components.email.lib.threads, { mailbox }) as never });
-export const threadOf = internalQuery({ args: { threadId: v.string() }, handler: (ctx, { threadId }): unknown => ctx.runQuery(components.email.lib.thread, { threadId: threadId as never }) });
+/** The component's threads of a mailbox with their messages, read where the component lives (one query, synchronous reads). */
+export const threadsOf = internalQuery({
+  args: { mailbox: v.string() },
+  handler: (ctx, { mailbox }): unknown[] => {
+    const threads = ctx.runQuery(components.email.lib.threads, { mailbox }) as { page: Array<{ _id: string }> };
+    return threads.page.map((t) => ctx.runQuery(components.email.lib.thread, { threadId: t._id as never }));
+  },
+});
 
 /** A member's inbox: the threads with their messages (sealed: `sealed` holds the envelope, the content fields are empty). */
 export const inbox = action({
@@ -56,9 +63,6 @@ export const inbox = action({
     const orgId = await ctx.runQuery(internal.mail.mailboxOf, { mailbox });
     if (!orgId) return [];
     await ctx.onShard(`org:${orgId}`).runQuery(internal.mail.roleIn, {}); // E2eeForbidden unless a member
-    const threads = await ctx.runQuery(internal.mail.threadsOf, { mailbox });
-    const out: unknown[] = [];
-    for (const t of threads.page) out.push(await ctx.runQuery(internal.mail.threadOf, { threadId: t._id }));
-    return out;
+    return ctx.runQuery(internal.mail.threadsOf, { mailbox });
   },
 });
