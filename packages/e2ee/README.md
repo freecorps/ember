@@ -653,8 +653,11 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   judged current is judged again (the pass is dirty; an `--all-documents` job starts its full re-seal over at once).
   A chain that keeps changing fails the job after the 5 passes, saying so. A batch's own imports never count as a
   move, however many scopes its page holds (the shard compares the head the batch was judged at, before its imports,
-  and records the head after them). Each client batch names its position in the job, so a duplicate or delayed
-  submission writes nothing (it cannot end a newer pass that was never read).
+  and records the head after them). A link that lands between a batch's judgment and its write (the batch is refused
+  as stale and writes nothing) is a move too, unless it is one of the runner's own imports: an `--all-documents` job
+  starts its full re-seal over, so a page re-sealed earlier never keeps a member removed in that window. Each client
+  batch names its position in the job, so a duplicate or delayed submission writes nothing (it cannot end a newer
+  pass that was never read).
 - **A current org view.** With `--witness` the run acts only once the witness covers every link the server served
   (it waits, then fails): links past the witnessed head may hold the removal and rotation it must honor. Neither a
   pin nor a witness says the view is current: a server can serve exactly the pinned prefix, and stop mapping links
@@ -744,7 +747,15 @@ The flag reaches the shards as `EMBER_E2EE_ALLOW`, bound to that schema version:
 That allowance holds for every shard on the version, so a deploy with `--allow-e2ee-migration` or
 `--allow-e2ee-downgrade` needs the guard to check every shard: one that does not answer (or no admin token, or a
 runtime without the preflight endpoint) stops it before anything is uploaded (`E2eeCoverageError`, naming the
-shards); retry once they answer. Without a flag, a shard that does not answer does not stop the deploy (no allowance
+shards); retry once they answer. So does anything that leaves the shard list or the plans unknown: no shard catalog
+(the registry off, `registry: false`: only `global:main` could be asked), a prebuilt input without its schema
+manifest, or a first deploy (no Worker to ask, and nothing for an allowance to relax). The plans must also come from
+the Worker being deployed: the guard URL (`--url`, else the auth URL, else workers.dev) receives the admin token, as
+`--wait` does, so point it only at your own deployment; with a flag its capabilities answer must name one of the
+script's active versions (read from the Cloudflare API), and every shard is then asked pinned to that version
+(`cloudflare-workers-version-overrides`). A URL that serves another Worker (staging behind a custom domain, say), or
+a runtime without `EMBER_VERSION`, stops the deploy. This binds the answers to the Worker against a wrong URL; it is
+not a proof against a host you gave the token to. Without a flag, a shard that does not answer does not stop the deploy (no allowance
 is sent, so it refuses a refused change itself when it wakes: `MigrationRefused`, out of service until a deploy that
 fixes it); the deploy says loudly how many shards it checked (`WARNING: e2ee deploy guard checked K of N shard(s)`),
 and `ember deploy --preflight` asks them again.
