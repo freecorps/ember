@@ -131,6 +131,11 @@
       "types": "./dist/react.d.ts",
       "default": "./dist/react.js"
     },
+    "./migrations": {
+      "@freecorps/ember-source": "./src/migrations.ts",
+      "types": "./dist/migrations.d.ts",
+      "default": "./dist/migrations.js"
+    },
     "./blind-index": {
       "@freecorps/ember-source": "./src/blind-index.ts",
       "types": "./dist/blind-index.d.ts",
@@ -162,7 +167,7 @@
     "access": "public"
   },
   "scripts": {
-    "test": "vitest run && vitest run -c vitest.workerd.config.ts && vitest run -c vitest.app.config.ts"
+    "test": "vitest run && vitest run -c vitest.workerd.config.ts && vitest run -c vitest.app.config.ts && vitest run -c vitest.migrations.config.ts"
   },
   "dependencies": {
     "@freecorps/ember-server": "workspace:*",
@@ -198,6 +203,7 @@
     "@freecorps/ember-react-query": "workspace:*",
     "@freecorps/ember-runtime": "workspace:*",
     "@freecorps/ember-testing": "workspace:*",
+    "@freecorps/ember-workpool": "workspace:*",
     "@sqlite.org/sqlite-wasm": "3.54.1-build1",
     "@tanstack/react-query": "5",
     "@testing-library/react": "^16.3.3",

@@ -7,7 +7,7 @@
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { checkSchemaHistory, schemaHistoryWarning, schemaRollbackLines, type DeployHistoryRow, type SchemaHistoryCheck } from "./schema-history.ts";
 
-export type PreflightStep = { op: string; table: string; field?: string; index?: string; kind?: string; staged?: boolean; reason?: string };
+export type PreflightStep = { op: string; table: string; field?: string; index?: string; kind?: string; staged?: boolean; reason?: string; e2ee?: string };
 
 export type PreflightResult =
   | {
@@ -61,11 +61,25 @@ export interface PreflightOptions {
   env?: string;
   /** `--allow-schema-rollback`: a rollback is reported but does not fail the preflight. */
   allowSchemaRollback?: boolean;
+  /**
+   * `--allow-e2ee-migration` / `--allow-e2ee-downgrade` (docs/design/e2ee.md §7.1): the shards plan with the `.e2ee()`
+   * refusals these relax, as the deploy with the same flags would migrate.
+   */
+  e2eeAllow?: E2eeAllowFlags;
   /** The Ember runtime version this deploy would ship (to warn when the deployed planner is another release). */
   localRuntime?: string | null;
   concurrency?: number;
   fetch?: typeof fetch;
   log?: (line: string) => void;
+  /** Each call to the runtime (capabilities, one shard's preflight) gives up after this long (ms, default 15 s). */
+  timeoutMs?: number;
+  /**
+   * The `.e2ee()` guard only (`e2eeDeployGuard`): the Worker its answers must come from. The capabilities call must
+   * answer with one of `versions` (the script's active versions, read from the Cloudflare API), and every shard is then
+   * asked pinned to that version (`cloudflare-workers-version-overrides`). Another answer (another Worker behind the
+   * URL, or a runtime without `EMBER_VERSION`) asks no shard (`unchecked: *`).
+   */
+  bind?: { worker: string; versions: readonly string[] };
 }
 
 /** Admin feature the endpoint is listed under in `GET /api/_ember/capabilities`. */
@@ -95,24 +109,52 @@ async function getJson(res: Response): Promise<Body | null> {
   }
 }
 
+/** The deployed Worker has no `EMBER_ADMIN_TOKEN` yet (the deploy about to run may be the one installing it). */
+export class AdminDisabled extends Error {
+  override readonly name = "AdminDisabled";
+}
+
 function tokenError(res: Response, body: Body | null): Error | null {
   if (res.status === 403 && body?.error?.code === "admin_disabled")
-    return new Error("The Worker has no EMBER_ADMIN_TOKEN: deploy once with EMBER_ADMIN_TOKEN set (it is uploaded as a secret) or set the secret by hand.");
+    return new AdminDisabled("The Worker has no EMBER_ADMIN_TOKEN: deploy once with EMBER_ADMIN_TOKEN set (it is uploaded as a secret) or set the secret by hand.");
   if (res.status === 401) return new Error("The Worker rejected the admin token (EMBER_ADMIN_TOKEN, or --admin-token, differs from the deployed secret).");
   return null;
 }
 
 /** The deployed runtime's admin level and whether it serves the preflight endpoint (a 404 is level 1, before capabilities). */
-export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch">): Promise<{ supported: boolean; level: number }> {
+/** Default of `PreflightOptions.timeoutMs`. */
+export const PREFLIGHT_TIMEOUT_MS = 15_000;
+const deadline = (o: Pick<PreflightOptions, "timeoutMs">): AbortSignal => AbortSignal.timeout(o.timeoutMs ?? PREFLIGHT_TIMEOUT_MS);
+
+export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs">): Promise<{ supported: boolean; level: number; e2ee?: boolean; version?: string }> {
   checkCredentialUrl(o.url);
-  const res = await (o.fetch ?? fetch)(apiUrl(o.url, "/api/_ember/capabilities"), { headers: { authorization: `Bearer ${o.adminToken}` } });
+  let res: Response;
+  try {
+    res = await (o.fetch ?? fetch)(apiUrl(o.url, "/api/_ember/capabilities"), { headers: { authorization: `Bearer ${o.adminToken}` }, signal: deadline(o) });
+  } catch (e) {
+    // No answer in time: the runtime is not there to ask (as a network error), never a hang.
+    if ((e as { name?: unknown }).name === "TimeoutError" || (e as { name?: unknown }).name === "AbortError") throw new CapabilitiesUnavailable(`GET /api/_ember/capabilities did not answer within ${o.timeoutMs ?? PREFLIGHT_TIMEOUT_MS} ms`);
+    throw e;
+  }
   const body = await getJson(res);
   const bad = tokenError(res, body);
   if (bad) throw bad;
   if (res.status === 404) return { supported: false, level: 1 };
-  if (!res.ok || !body?.ok) throw new Error(`GET /api/_ember/capabilities answered HTTP ${res.status}`);
+  if (!res.ok || !body?.ok) throw new CapabilitiesUnavailable(`GET /api/_ember/capabilities answered HTTP ${res.status}`);
   const features = Array.isArray(body.features) ? body.features : [];
-  return { supported: features.includes(PREFLIGHT_FEATURE), level: Number(body.level) || 2 };
+  const e2ee = (body as { e2ee?: unknown }).e2ee;
+  const version = (body as { version?: unknown }).version;
+  return { supported: features.includes(PREFLIGHT_FEATURE), level: Number(body.level) || 2, ...(typeof e2ee === "boolean" ? { e2ee } : {}), ...(typeof version === "string" && VERSION_ID.test(version) ? { version } : {}) };
+}
+
+/** A Worker version id as the capabilities endpoint reports it (`EMBER_VERSION`), safe in a header. */
+const VERSION_ID = /^[A-Za-z0-9-]{1,64}$/;
+/** Cloudflare's per-request version pin (gradual deployments): `<worker>="<version id>"`. */
+export const VERSION_OVERRIDE_HEADER = "cloudflare-workers-version-overrides";
+
+/** The capabilities endpoint did not answer (network, 5xx): the runtime is not there to ask, not a refusal. */
+export class CapabilitiesUnavailable extends Error {
+  override readonly name = "CapabilitiesUnavailable";
 }
 
 async function shardsToCheck(o: PreflightOptions, log: (l: string) => void): Promise<{ shards: string[]; unknown: string[] }> {
@@ -131,12 +173,13 @@ async function shardsToCheck(o: PreflightOptions, log: (l: string) => void): Pro
   return { shards: [...new Set(["global:main", ...(await o.catalog())])], unknown: [] };
 }
 
-async function askShard(o: PreflightOptions, shard: string): Promise<PreflightOutcome> {
+async function askShard(o: PreflightOptions & { headers?: Record<string, string> }, shard: string): Promise<PreflightOutcome> {
   try {
     const res = await (o.fetch ?? fetch)(apiUrl(o.url, "/api/_ember/preflight"), {
       method: "POST",
-      headers: { authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
-      body: JSON.stringify({ shard, schema: o.schema }),
+      headers: { ...(o.headers ?? {}), authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ shard, schema: o.schema, ...(o.e2eeAllow && (o.e2eeAllow.migration || o.e2eeAllow.downgrade) ? { e2eeAllow: o.e2eeAllow } : {}) }),
+      signal: deadline(o),
     });
     const body = await getJson(res);
     const bad = tokenError(res, body);
@@ -168,7 +211,7 @@ export function formatOutcome(x: PreflightOutcome): string[] {
   const from = r.fromVersion?.slice(0, 12) ?? "none";
   if (r.status === "refused") {
     out.push(`  ✗ ${x.shard}: would REFUSE schema ${from} → ${r.toVersion.slice(0, 12)}${now}`);
-    for (const s of r.steps.filter((s) => s.op === "refuse")) out.push(`      ${s.table}${s.field ? `.${s.field}` : ""}: ${s.reason}`);
+    for (const s of r.steps.filter((s) => s.op === "refuse")) out.push(`      ${s.table}${s.field ? `.${s.field}` : ""}: ${s.reason}${s.e2ee ? `  [${e2eeHint(s.e2ee)}]` : ""}`);
     return out;
   }
   if (!r.changed) out.push(`  ✓ ${x.shard}: schema unchanged (${from})${now}`);
@@ -225,4 +268,172 @@ export async function preflightDeploy(opts: PreflightOptions): Promise<Preflight
         : `Preflight passed: ${outcomes.length} shard(s) would accept schema ${o.schema.version.slice(0, 12)}`,
   );
   return { outcomes, ...withHistory, exitCode: bad.length || rollback ? 1 : 0 };
+}
+
+// ------------------------------------------------------------------------------------------------ `.e2ee()` guards
+
+/** The deploy's `--allow-e2ee-migration` / `--allow-e2ee-downgrade` (the planner's `E2eeAllow`). */
+export type E2eeAllowFlags = { migration?: boolean; downgrade?: boolean };
+
+export const ALLOW_E2EE_MIGRATION_FLAG = "--allow-e2ee-migration";
+export const ALLOW_E2EE_DOWNGRADE_FLAG = "--allow-e2ee-downgrade";
+
+/** What relaxes (or resolves) a `.e2ee()` refusal of the planner (`E2EE_RELAXED_BY` of @freecorps/ember-server). */
+export function e2eeHint(kind: string): string {
+  switch (kind) {
+    case "downgrade":
+      return `${ALLOW_E2EE_DOWNGRADE_FLAG} (the documents' encrypted fields go to clear as they are written), or keep the table as it is`;
+    case "wkm":
+      return `keep the mode in wkms and re-seal first (ember e2ee migrate --direction reseal-scope | rekey | upgrade-pq), or ${ALLOW_E2EE_DOWNGRADE_FLAG}`;
+    case "encrypt":
+      return "ember e2ee migrate --direction encrypt until 0 documents are in clear, then deploy";
+    case "remove":
+      return "ember e2ee migrate --direction decrypt until 0 documents are encrypted, then deploy";
+    case "scope":
+      return "no flag: the runners re-seal under the schema's scope only; ember e2ee migrate --direction decrypt first (with mode \"optional\"), or move the documents to a new table";
+    case "files":
+      return "no flag: the file references in _e2ee.files would never be released; keep the file field until no document references a file (decrypt, or write the documents without it)";
+    case "blindIndex":
+      return `${ALLOW_E2EE_MIGRATION_FLAG}, then recompute the blind indexes (ember e2ee migrate --direction rekey --all-documents, whose re-seal recomputes every _bi_*)`;
+    default:
+      return `${ALLOW_E2EE_MIGRATION_FLAG}, then ember e2ee migrate --direction reshape-fields`;
+  }
+}
+
+/** One `.e2ee()` refusal of one shard. */
+export type E2eeRefusalLine = { shard: string; table: string; field?: string; e2ee: string; reason: string };
+
+/** The `.e2ee()` refusals in a preflight's outcomes (every other refusal is the normal planner's). */
+export function e2eeRefusals(outcomes: readonly PreflightOutcome[]): E2eeRefusalLine[] {
+  const out: E2eeRefusalLine[] = [];
+  for (const x of outcomes) {
+    if (x.state !== "refused" || x.answer.result.status !== "refused") continue;
+    for (const s of x.answer.result.steps) if (s.op === "refuse" && s.e2ee) out.push({ shard: x.shard, table: s.table, ...(s.field ? { field: s.field } : {}), e2ee: s.e2ee, reason: s.reason ?? "" });
+  }
+  return out;
+}
+
+function e2eeLines(refusals: readonly E2eeRefusalLine[], env: string, nothing: string): string[] {
+  const shards = new Set(refusals.map((r) => r.shard)).size;
+  const kinds = new Set(refusals.map((r) => r.e2ee));
+  const flags = [kinds.has("downgrade") || kinds.has("wkm") ? ALLOW_E2EE_DOWNGRADE_FLAG : "", [...kinds].some((k) => k === "field" || k === "blindIndex") ? ALLOW_E2EE_MIGRATION_FLAG : ""].filter(Boolean);
+  // No flag relaxes these (`E2EE_RELAXED_BY`): the deploy waits for a data migration (or a schema change).
+  const blocked = [...kinds].some((k) => k === "encrypt" || k === "remove" || k === "scope" || k === "files");
+  return [
+    `e2ee: the schema would be refused by ${shards} shard(s) over their encrypted (or still clear) documents:`,
+    ...refusals.map((r) => `  ${r.shard}  ${r.table}${r.field ? `.${r.field}` : ""}: ${r.reason}  [${e2eeHint(r.e2ee)}]`),
+    `  ${nothing}.${flags.length && !blocked ? ` To deploy it anyway: ember deploy --env ${env} ${flags.join(" ")}` : ""}`,
+  ];
+}
+
+/** `ember deploy` over a `.e2ee()` downgrade (required -> optional, a field to clear, a mode dropped from wkms) without --allow-e2ee-downgrade. */
+export class E2eeDowngradeError extends Error {
+  override readonly name = "E2eeDowngradeError";
+  readonly refusals: readonly E2eeRefusalLine[];
+  constructor(refusals: readonly E2eeRefusalLine[], env: string) {
+    super(e2eeLines(refusals, env, "nothing was uploaded").join("\n"));
+    this.refusals = refusals;
+  }
+}
+
+/** `ember deploy` over another `.e2ee()` refusal (the payload, scope, files, blind indexes; documents in clear / encrypted). */
+export class E2eeMigrationError extends Error {
+  override readonly name = "E2eeMigrationError";
+  readonly refusals: readonly E2eeRefusalLine[];
+  constructor(refusals: readonly E2eeRefusalLine[], env: string) {
+    super(e2eeLines(refusals, env, "nothing was uploaded").join("\n"));
+    this.refusals = refusals;
+  }
+}
+
+/**
+ * `ember deploy --allow-e2ee-*` with shards the guard could not check: the allowance (`EMBER_E2EE_ALLOW`) applies to
+ * every shard on the schema version, so an unchecked one would take the relaxed change over documents nobody looked
+ * at. Thrown before anything is uploaded; `unchecked` names them (`*`: none could be asked; `+`: every shard but
+ * `global:main`, with no shard catalog to list them). `hint`: the last line, when retrying is not the way out.
+ */
+export class E2eeCoverageError extends Error {
+  override readonly name = "E2eeCoverageError";
+  readonly unchecked: readonly { shard: string; error: string }[];
+  constructor(flags: readonly string[], unchecked: readonly { shard: string; error: string }[], env: string, hint?: string) {
+    const list = unchecked.map((u) => `  ${u.shard === "*" ? "every shard" : u.shard === "+" ? "every shard but global:main" : u.shard}: ${u.error}`);
+    const none = unchecked.some((u) => u.shard === "*");
+    const rest = unchecked.some((u) => u.shard === "+");
+    super(
+      [
+        `e2ee: ${flags.join(" ")} needs the deploy guard to check every shard, and ${none ? "none could be checked" : rest ? "only global:main could be" : `${unchecked.length} could not be`}:`,
+        ...list,
+        `The allowance would apply to every shard on this schema version, the unchecked ones included; nothing was uploaded. ${hint ?? `Retry once they answer (\`ember deploy --preflight --env ${env}\` asks them), or deploy without the flag.`}`,
+      ].join("\n"),
+    );
+    this.unchecked = unchecked;
+  }
+}
+
+export type E2eeGuardReport = {
+  /** Shards asked (and how many answered). */
+  shards: number;
+  /** The deployed Worker has (or had) `.e2ee()` (`capabilities.e2ee`). */
+  deployedE2ee?: boolean;
+  refusals: E2eeRefusalLine[];
+  /** Shards that could not be checked (the shards themselves still refuse at boot: MigrationRefused). */
+  unchecked: Array<{ shard: string; error: string }>;
+  /** The deployed runtime has no preflight endpoint. */
+  tooOld?: boolean;
+  /**
+   * Every shard of a complete catalog was asked and answered (`catalog` given, no `shards` filter, nothing
+   * `unchecked`, not `tooOld`), by the Worker `bind` names when given. What a relaxing flag needs (`ember deploy`).
+   */
+  complete: boolean;
+};
+
+/**
+ * The `.e2ee()` guard `ember deploy` runs before uploading (docs/design/e2ee.md §7.1): every shard of the catalog
+ * plans the schema with the flags (`e2eeAllow`), and any `.e2ee()` refusal stops the deploy (`E2eeDowngradeError`
+ * for a downgrade, `E2eeMigrationError` otherwise) with the per-shard counts. Nothing is written anywhere. A shard
+ * that cannot be asked does not stop it (it would refuse the schema itself when it wakes, as before).
+ */
+export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardReport> {
+  checkCredentialUrl(o.url);
+  const log = o.log ?? ((l: string) => console.log(l));
+  let support: Awaited<ReturnType<typeof preflightSupport>>;
+  try {
+    support = await preflightSupport(o);
+  } catch (e) {
+    // The runtime did not answer (a network error, a 5xx): a warning, as for a shard that cannot be asked (each shard
+    // still refuses the schema itself when it wakes). A bad URL or a refused token stays an error.
+    if (e instanceof CapabilitiesUnavailable || e instanceof TypeError) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error: (e as Error).message }], complete: false };
+    // The deployed Worker has no admin token yet: this deploy installs it, so nothing can be asked now (a warning).
+    if (e instanceof AdminDisabled) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error: "the deployed Worker has no EMBER_ADMIN_TOKEN yet" }], complete: false };
+    throw e;
+  }
+  const deployed = support.e2ee === true ? { deployedE2ee: true } : {};
+  if (!support.supported) return { shards: 0, refusals: [], unchecked: [], tooOld: true, ...deployed, complete: false };
+  // Bound to the Worker being deployed: the URL must answer as one of its active versions, and every shard is asked
+  // on that version (a URL serving another Worker, or a gradual split's other version, never answers for it).
+  let pin: Record<string, string> = {};
+  if (o.bind) {
+    const v = support.version;
+    if (!v || !o.bind.versions.includes(v)) {
+      const origin = new URL(o.url).origin;
+      const error = `${origin} did not answer as ${o.bind.worker} (${v ? `version ${v} is not one of its active versions` : "no Worker version reported: a runtime without EMBER_VERSION"}); pass --url with ${o.bind.worker}'s own URL, or drop it`;
+      return { shards: 0, refusals: [], unchecked: [{ shard: "*", error }], ...deployed, complete: false };
+    }
+    pin = { [VERSION_OVERRIDE_HEADER]: `${o.bind.worker}="${v}"` };
+  }
+  const { shards, unknown } = await shardsToCheck({ ...o, log: () => {} }, log);
+  const outcomes = await pool(shards, o.concurrency ?? 8, (s) => askShard({ ...o, headers: pin }, s));
+  const refusals = e2eeRefusals(outcomes);
+  const unchecked = [
+    ...unknown.map((shard) => ({ shard, error: "not in the registry catalog" })),
+    ...outcomes.flatMap((x) => (x.state === "error" ? [{ shard: x.shard, error: x.error }] : x.state === "unchecked" && x.answer.result.status === "unchecked" ? [{ shard: x.shard, error: x.answer.result.message }] : [])),
+  ];
+  return { shards: outcomes.length, refusals, unchecked, ...deployed, complete: !!o.catalog && !o.shards?.length && unchecked.length === 0 };
+}
+
+/** Throws the guard's error for `report` (nothing when no `.e2ee()` refusal). */
+export function throwE2eeRefusals(report: Pick<E2eeGuardReport, "refusals">, env: string): void {
+  if (!report.refusals.length) return;
+  if (report.refusals.some((r) => r.e2ee === "downgrade" || r.e2ee === "wkm")) throw new E2eeDowngradeError(report.refusals, env);
+  throw new E2eeMigrationError(report.refusals, env);
 }

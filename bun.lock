@@ -316,6 +316,7 @@
         "@freecorps/ember-react-query": "workspace:*",
         "@freecorps/ember-runtime": "workspace:*",
         "@freecorps/ember-testing": "workspace:*",
+        "@freecorps/ember-workpool": "workspace:*",
         "@sqlite.org/sqlite-wasm": "3.54.1-build1",
         "@tanstack/react-query": "5",
         "@testing-library/react": "^16.3.3",

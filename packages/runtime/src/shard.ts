@@ -55,6 +55,9 @@ import {
   NestedQueryMemo,
   preflightMigration,
   usageFractions,
+  E2EE_ALLOW_VAR,
+  parseE2eeAllow,
+  type E2eeAllow,
 } from "@freecorps/ember-server";
 import type { ShardPreflight } from "./admin-api.ts";
 import { runReadOnlySql, type SqlQueryInput, type SqlQueryOutcome } from "./admin-sql.ts";
@@ -1074,6 +1077,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       ...(this.cfg.app?.limits ? { limits: this.cfg.app.limits } : {}),
       // `defineApp({ storage: { compactFormat } })` / `createEmberWorker({ compactFormat })`: the format of new tables.
       ...this.compactFormatOpt(),
+      // `ember deploy --allow-e2ee-migration | --allow-e2ee-downgrade` (docs/design/e2ee.md §7.1): bound to its schema.
+      ...this.e2eeAllowOpt(),
     });
     this.index = createMatchIndex<string>(this.cfg.schema);
     this.refused = null;
@@ -1144,6 +1149,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.catalogBoot();
     // After a migration (possibly fixing an earlier refusal, during which the alarm stood down) re-arm for jobs too.
     if (!this.refused && (migrated || this.getMeta("backfill") !== null)) this.armAlarm();
+  }
+
+  /** `{ e2eeAllow }` when the deploy set `EMBER_E2EE_ALLOW` (`parseE2eeAllow`), else nothing. */
+  private e2eeAllowOpt(): { e2eeAllow?: E2eeAllow & { version: string } } {
+    const allow = parseE2eeAllow((this.env as unknown as Record<string, unknown>)[E2EE_ALLOW_VAR]);
+    return allow ? { e2eeAllow: allow } : {};
   }
 
   /** `{ compactFormat }` when the config or the app sets one (`compactFormatOf`), else nothing (the engine's default). */
@@ -5078,12 +5089,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * runtime's planner and index kinds, in a transaction that is always rolled back. Not `setShardName`: nothing is
    * written (the name only decides how `.replicated()` tables plan).
    */
-  async preflight(shard: string, schema: unknown): Promise<ShardPreflight> {
+  async preflight(shard: string, schema: unknown, e2eeAllow?: E2eeAllow): Promise<ShardPreflight> {
     const a = this.runtimeAhead;
     // Refused by RuntimeSchemaTooNew: no plan is made (the planner reads the engine's tables in a format nobody checked).
     if (a) return { shard, schemaVersion: a.fromVersion, refused: this.refused, result: { status: "unchecked", code: "RuntimeSchemaTooNew", message: a.message } };
     // The same format choice as the engine's `migrate()`, so the plan shows the tables it would create.
-    const result = preflightMigration(this.driver, schema, this.cfg.schema.indexKinds, { compact: true, shard: this.shardName ?? shard, ...this.compactFormatOpt() });
+    const result = preflightMigration(this.driver, schema, this.cfg.schema.indexKinds, { compact: true, shard: this.shardName ?? shard, ...this.compactFormatOpt(), ...(e2eeAllow ? { e2eeAllow } : {}) });
     return { shard, schemaVersion: this.getMeta("schema_version"), refused: this.refused, result };
   }
 

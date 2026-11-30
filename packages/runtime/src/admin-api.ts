@@ -150,6 +150,12 @@ export interface AdminCapabilities {
   /** Whether the system DO (crons, restore journal) is bound. */
   system: boolean;
   /**
+   * Whether the deployed schema has an `.e2ee()` table, or an earlier one had (the `EMBER_E2EE_SEEN` secret, kept by
+   * every upload since): `ember deploy` then asks every shard before a schema without `.e2ee()` (a shard not woken since may
+   * still hold sealed documents: docs/design/e2ee.md §7.1, `remove`). Absent on older runtimes.
+   */
+  e2ee?: boolean;
+  /**
    * Id of the Worker version that answered (`version_metadata` EMBER_VERSION; null without it), level 14: a caller pins
    * its next requests to it (Cloudflare version affinity), so a gradual deployment's other version never serves them.
    */
@@ -169,7 +175,7 @@ export interface AdminShardRpc {
   importHash(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportHashPage>>;
   importMeta(shard: string): Promise<ImportOutcome<ImportMeta>>;
   importExport(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportExportPage>>;
-  preflight(shard: string, schema: unknown): Promise<ShardPreflight>;
+  preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }): Promise<ShardPreflight>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
   fileStuckCollect(shard: string, ids: string[], o: { graceMs: number }): Promise<FileResult<StuckCollectResult>>;
@@ -312,6 +318,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
       ...(deps.config.auth?.remote ? { authFrom: deps.config.auth.remote.from } : {}),
       files: !!deps.env.EMBER_FILES,
       system: !!deps.env.SYSTEM,
+      e2ee: (deps.env as unknown as Record<string, unknown>).EMBER_E2EE_SEEN === "1" || Object.values(deps.config.schema?.manifest?.tables ?? {}).some((t) => !!(t as { e2ee?: unknown }).e2ee),
       version: workerVersion(deps.env),
     };
     return deps.json(body);
@@ -639,7 +646,12 @@ async function handlePreflight(request: Request, deps: AdminDeps): Promise<Respo
   if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(body.shard)}`);
   const bad = manifestProblem(body.schema);
   if (bad) return deps.error(400, "bad_manifest", bad);
-  const value = await deps.stub(shard).preflight(shard, body.schema);
+  // `e2eeAllow`: the deploy's `--allow-e2ee-*` flags (docs/design/e2ee.md §7.1), planned as the deploy would set them.
+  const ea = body.e2eeAllow as Record<string, unknown> | undefined;
+  if (ea !== undefined && (typeof ea !== "object" || ea === null || Array.isArray(ea) || Object.keys(ea).some((k) => (k !== "migration" && k !== "downgrade") || typeof ea[k] !== "boolean")))
+    return deps.error(400, "bad_request", "e2eeAllow must be { migration?: boolean, downgrade?: boolean }");
+  const e2eeAllow = ea ? { ...(ea.migration === true ? { migration: true } : {}), ...(ea.downgrade === true ? { downgrade: true } : {}) } : undefined;
+  const value = await deps.stub(shard).preflight(shard, body.schema, ...(e2eeAllow ? [e2eeAllow] : []));
   const runtime = (deps.env as unknown as Record<string, unknown>).EMBER_RUNTIME_VERSION;
   return deps.json({ ok: true, value: { ...value, runtime: typeof runtime === "string" ? runtime : null, deployedVersion: deps.config.schema.manifest.version } });
 }

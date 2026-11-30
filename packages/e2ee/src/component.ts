@@ -70,6 +70,7 @@ import { componentBuilders, defineComponent, defineErrors, defineSchema, defineT
 import { encodeJsonStable, type JSONValue } from "@freecorps/ember-values";
 import { betterAuthOrgId, betterAuthRole, DEFAULT_ADMIN_ROLES, hasRole, rolesOf } from "./auth.ts";
 import { constantTimeEqual, type Bytes } from "./crypto/bytes.ts";
+import { LEGACY_PROOF_LATER, legacyProofFrom, legacyProofTree, type LegacyProofTree } from "./legacy-import.ts";
 import type { SignatureSuite } from "./crypto/ed25519.ts";
 import { parseGrant, grantTargetKey, type SignedGrant } from "./grants.ts";
 import { invalidInput, isOwnErrorCode } from "./errors.ts";
@@ -165,8 +166,65 @@ const schema = defineSchema({
       .index("by_target", ["orgId", "target", "gid"]),
     /** Members Better Auth removed (or demoted) whose `remove_member` / epoch rotation an admin still has to sign. */
     pending_revocations: defineTable({ orgId: v.string(), userId: v.string(), reason: v.string(), at: v.number(), resolvedSeq: v.optional(v.number()) }).index("by_user", ["orgId", "userId"]),
-    /** Skeleton for PR 7 (`ember e2ee migrate`). */
-    migration_jobs: defineTable({ orgId: v.string(), kind: v.string(), table: v.string(), state: v.string(), createdAt: v.number(), updatedAt: v.number() }).index("by_state", ["orgId", "state"]),
+    /**
+     * One data migration of one table in this shard (PR 7, `migrations.ts`, `ember e2ee migrate`): `kind` is the
+     * direction, `state` running / paused / canceled / done / failed, `run` the step token (a step of an older run
+     * writes nothing), `cursor` where the next batch starts (`_creationTime` pagination).
+     */
+    migration_jobs: defineTable({
+      orgId: v.string(),
+      kind: v.string(),
+      table: v.string(),
+      state: v.string(),
+      createdAt: v.number(),
+      updatedAt: v.number(),
+      name: v.optional(v.string()),
+      side: v.optional(v.string()),
+      run: v.optional(v.number()),
+      cursor: v.optional(v.union(v.string(), v.null())),
+      batchSize: v.optional(v.number()),
+      processed: v.optional(v.number()),
+      changed: v.optional(v.number()),
+      conflicts: v.optional(v.number()),
+      batches: v.optional(v.number()),
+      lastError: v.optional(v.string()),
+      finishedAt: v.optional(v.number()),
+      /** The pass over the table (1 the first; a pass that wrote or lost a CAS is followed by another, from the start). */
+      pass: v.optional(v.number()),
+      /** This pass wrote, or a write of it lost its CAS / was refused: the table is read again before `done`. */
+      dirty: v.optional(v.boolean()),
+      /**
+       * Documents a forced re-seal (`rekey --all`) did not write yet (a lost CAS, a refusal): read again on the next
+       * passes until written, even when already under the current epoch. At most `MIGRATION_MAX_PENDING`.
+       */
+      pending: v.optional(v.array(v.string())),
+      /** The job re-seals every document (`rekey --all-documents`): kept across runs and resumes. */
+      forced: v.optional(v.boolean()),
+      /**
+       * A forced job's revocation list (`grants.revoke`), as the runner's digest (`revokeDigest`): bound to the job, so
+       * a start with another list (or none) is refused unless it restarts (`begin`).
+       */
+      revoke: v.optional(v.string()),
+      /** `pending` overflowed: the next run scans again from the start, forced pass 1 included. */
+      rescan: v.optional(v.boolean()),
+      /**
+       * A client job's org head the last accepted batch was judged under (`checkpoint`): the documents before the
+       * cursor hold under it. A later batch judged under a head that moved by anything but the runner's own
+       * `legacy_import`s dirties the pass (a forced job scans again from the start). Kept across resumes and takeovers.
+       */
+      head: v.optional(v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() })),
+      /** A forced job's pass that re-seals every document (absent: 1): a forced scan restarted on a moved head. */
+      forcedPass: v.optional(v.number()),
+    })
+      .index("by_state", ["orgId", "state"])
+      .index("by_name", ["name"]),
+    /**
+     * The leaf keys of each `legacy_import` link (PR 7, §3.2): what the server builds the inclusion / non-inclusion
+     * proofs from (`legacy.proofs`, the client's `legacyProofs`). One row per import (at most `legacyKeys` keys).
+     */
+    legacy_imports: defineTable({ orgId: v.string(), chainGen: v.number(), seq: v.number(), table: v.string(), scope: v.string(), epoch: v.number(), root: v.bytes(), keys: v.bytes(), at: v.number() })
+      .index("by_seq", ["orgId", "chainGen", "seq"])
+      .index("by_scope", ["orgId", "chainGen", "table", "scope"]),
     /** Key Transparency (PR 9, `kt/log.ts`): the log of this shard's chains (the org's, or the directory's). */
     ...ktTables,
 
@@ -251,6 +309,15 @@ export const E2EE_COMPONENT_LIMITS = Object.freeze({
   userLinks: 4096,
   /** Default of `limits.linkBody`: bytes of a link's body (signatures are bounded by `MAX_SIGNERS` and their suite). */
   linkBody: 16384,
+  /** Leaf keys of one `legacy_import` (PR 7): one migration batch. */
+  legacyKeys: 4096,
+  /**
+   * Leaves of the import trees one `legacy.proofs` call may build (those not kept built from an earlier call; the
+   * first one always): the call's CPU bound. The imports past it are answered `LEGACY_PROOF_LATER` (ask again).
+   */
+  legacyProofLeaves: 16384,
+  /** Grants re-encapsulated in one `grants.rekey` (an item holds at most `grantsPerItem`). */
+  rekeyGrants: 1000,
 });
 
 // ------------------------------------------------------------------------------------------------ errors
@@ -864,6 +931,511 @@ const vKeyboxRow = v.object({ chainGen: v.number(), scope: v.string(), epoch: v.
 /** A page cursor names the generation it was issued in: a cursor of another generation is refused, never resumed. */
 const vKeyboxCursor = v.object({ chainGen: v.number(), recipient: v.string(), scope: v.string(), epoch: v.number() });
 
+// ------------------------------------------------------------------------------------ data migrations (PR 7)
+
+const MIGRATION_STATES = ["running", "paused", "canceled", "done", "failed"] as const;
+const vMigrationStatus = v.object({
+  name: v.string(),
+  direction: v.string(),
+  table: v.string(),
+  side: v.string(),
+  state: v.string(),
+  run: v.number(),
+  cursor: v.union(v.string(), v.null()),
+  batchSize: v.number(),
+  processed: v.number(),
+  changed: v.number(),
+  conflicts: v.number(),
+  batches: v.number(),
+  pass: v.number(),
+  pending: v.optional(v.array(v.string())),
+  forced: v.optional(v.boolean()),
+  forcedPass: v.optional(v.number()),
+  lastError: v.optional(v.string()),
+  createdAt: v.number(),
+  updatedAt: v.number(),
+  finishedAt: v.optional(v.number()),
+});
+
+/**
+ * Whether a scope grant's new target (`grants.rekey`) may replace the row's `scope:<scope>:<epoch>`: the same
+ * `<scope>`, at an epoch of the CURRENT generation (`scopes`) that is either later than the row's or the scope's
+ * current one. The second case is a reset: the epochs restart (a row of the previous generation at epoch 7, the scope
+ * now at epoch 1), and the row's key does not name its generation. Moving to the current epoch never widens access
+ * (its key goes to whom the current chain says, after every removal and rotation); a backward move to any other
+ * epoch, or to another scope, is refused.
+ */
+function scopeEpochMove(db: LooseDb, orgId: string, chainGen: number, rowTarget: string, t: { scope: string; epoch: number }): boolean {
+  const prefix = `scope:${t.scope}:`;
+  if (!rowTarget.startsWith(prefix)) return false;
+  const rest = rowTarget.slice(prefix.length);
+  if (!/^(0|[1-9][0-9]{0,15})$/.test(rest)) return false;
+  const top = db.query("scopes").withIndex("by_scope", (q) => q.eq("orgId", orgId).eq("chainGen", chainGen).eq("scope", t.scope)).order("desc").first();
+  if (!top) return false;
+  if (t.epoch === (top.epoch as number)) return true;
+  return Number(rest) < t.epoch && db.query("scopes").withIndex("by_scope", (q) => q.eq("orgId", orgId).eq("chainGen", chainGen).eq("scope", t.scope).eq("epoch", t.epoch)).first() !== null;
+}
+
+/** Passes over a table before a migration that keeps finding work fails (`checkpoint`): bounds a hot document. */
+export const MIGRATION_MAX_PASSES = 5;
+/** Documents a forced re-seal may leave for a later pass (`pending`); more fails the job. */
+export const MIGRATION_MAX_PENDING = 1000;
+/** Links `checkpoint` reads between a job's recorded head and a batch's (more: the head moved, the pass is dirty). */
+export const MIGRATION_MAX_HEAD_GAP = 64;
+
+type ChainHead = { chainGen: number; seq: number; hash: Uint8Array };
+/**
+ * Whether the org's chain moved from `from` (the head a job's earlier batches were judged under) to `to` by anything
+ * but `legacy_import`s appended by `by` (the runner's own imports change no member, key or policy). Another
+ * generation, a head that is not a descendant, or a gap over `MIGRATION_MAX_HEAD_GAP` links count as moved.
+ */
+function chainMoved(db: LooseDb, orgId: string, from: ChainHead, to: ChainHead, by: string | undefined): boolean {
+  if (from.chainGen !== to.chainGen || to.seq < from.seq) return true;
+  if (to.seq === from.seq) return !sameBytes(from.hash, to.hash);
+  const gap = to.seq - from.seq;
+  if (gap > MIGRATION_MAX_HEAD_GAP || by === undefined) return true;
+  const rows = db
+    .query("org_sigchain")
+    .withIndex("by_pos", (q) => q.eq("orgId", orgId).eq("chainGen", from.chainGen).gte("seq", from.seq))
+    .take(gap + 1);
+  if (rows.length !== gap + 1 || rows.some((r, i) => r.seq !== from.seq + i)) return true;
+  if (!sameBytes(rows[0]!.hash as Uint8Array, from.hash) || !sameBytes(rows[gap]!.hash as Uint8Array, to.hash)) return true;
+  return rows.slice(1).some((r) => r.type !== "legacy_import" || r.by !== by);
+}
+
+/**
+ * Whether `at` (the head a client batch was judged at, before its own `legacy_import`s) is `head` (the shard's head
+ * after them) or one of its ancestors in the same generation: one indexed read. The links between the two are the
+ * batch's own imports (each extended the runner's head under the chain's prev-hash check, and `apply` checked `head`
+ * against the shard's in the same transaction), so they are not read.
+ */
+function headAncestor(db: LooseDb, orgId: string, at: ChainHead, head: ChainHead): boolean {
+  if (at.chainGen !== head.chainGen || at.seq > head.seq) return false;
+  if (at.seq === head.seq) return sameBytes(at.hash, head.hash);
+  const row = db.query("org_sigchain").withIndex("by_pos", (q) => q.eq("orgId", orgId).eq("chainGen", at.chainGen).eq("seq", at.seq)).first();
+  return !!row && sameBytes(row.hash as Uint8Array, at.hash);
+}
+
+/**
+ * A job that failed at the pass limit starts its next run with a fresh scan (cursor, pass and dirty flag reset;
+ * counters and `pending` kept): the cause fixed, a clean pass can then finish it. Any other failure resumes from its
+ * cursor.
+ */
+const passReset = (r: Row): Record<string, unknown> => {
+  // `pending` overflowed: what it could not hold is only found by a forced first pass again (pending cleared).
+  // A scan from the start: no document behind the cursor, so no head they were judged under.
+  if (r.state === "failed" && r.rescan === true) return { cursor: null, pass: 1, dirty: false, pending: [], rescan: false, head: undefined, forcedPass: undefined };
+  return r.state === "failed" && ((r.pass as number | undefined) ?? 1) >= MIGRATION_MAX_PASSES && r.dirty === true ? { cursor: null, pass: 1, dirty: false, head: undefined, forcedPass: undefined } : {};
+};
+
+const jobOf = (db: LooseDb, name: string): Row | null => db.query("migration_jobs").withIndex("by_name", (q) => q.eq("name", name)).first();
+function jobStatus(r: Row): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    name: r.name,
+    direction: r.kind,
+    table: r.table,
+    side: r.side ?? "server",
+    state: r.state,
+    run: r.run ?? 0,
+    cursor: r.cursor ?? null,
+    batchSize: r.batchSize ?? 50,
+    processed: r.processed ?? 0,
+    changed: r.changed ?? 0,
+    conflicts: r.conflicts ?? 0,
+    batches: r.batches ?? 0,
+    pass: r.pass ?? 1,
+    createdAt: r.createdAt,
+    ...(Array.isArray(r.pending) && r.pending.length ? { pending: r.pending } : {}),
+    ...(r.forced === true ? { forced: true } : {}),
+    ...(r.forced === true && typeof r.forcedPass === "number" ? { forcedPass: r.forcedPass } : {}),
+    updatedAt: r.updatedAt,
+  };
+  if (r.lastError !== undefined) out.lastError = r.lastError;
+  if (r.finishedAt !== undefined) out.finishedAt = r.finishedAt;
+  return out;
+}
+
+/** A sorted, distinct list of 32-byte leaf keys packed in one `bytes` value: its tree. */
+function keysTree(packed: Uint8Array): LegacyProofTree {
+  if (packed.length === 0 || packed.length % 32 !== 0 || packed.length / 32 > E2EE_COMPONENT_LIMITS.legacyKeys) throw badRequest("keys");
+  try {
+    return legacyProofTree(packed);
+  } catch {
+    throw badRequest("keys");
+  }
+}
+
+/**
+ * The import trees `legacy.proofs` keeps built across calls (per isolate), least recently used first, at most
+ * `PROOF_CACHE_LEAVES` leaves in all (about 96 bytes each). Keyed by the import's position, checked against the
+ * row's root on every use (another shard of the isolate, or a test's other world, may hold the same position).
+ */
+const PROOF_CACHE_LEAVES = 65_536;
+const proofTrees = new Map<string, LegacyProofTree>();
+let proofTreeLeaves = 0;
+function keepProofTree(key: string, t: LegacyProofTree): void {
+  const old = proofTrees.get(key);
+  if (old) {
+    proofTrees.delete(key);
+    proofTreeLeaves -= old.size;
+  }
+  proofTrees.set(key, t);
+  proofTreeLeaves += t.size;
+  for (const [k, x] of proofTrees) {
+    if (proofTreeLeaves <= PROOF_CACHE_LEAVES) break;
+    proofTrees.delete(k);
+    proofTreeLeaves -= x.size;
+  }
+}
+
+/**
+ * The job state of `ember e2ee migrate` (PR 7, `migrations.ts`: the app's `E2eeMigrations` helper calls these; the
+ * CLI reaches them through the app's internal functions) and the `legacy_import` key sets the proofs come from.
+ */
+function rekeyAndMigrationFunctions() {
+  return {
+    migrations: {
+      /**
+       * Starts (or resumes) the job `name` in this shard. Running: nothing changes. Done (or `restart`): a fresh pass
+       * from the start of the table (cursor, counters and `pending` cleared): what was done may not be any more (a later
+       * epoch rotation, a member removed, `forced` asked now), and a clean pass is cheap (it ends `done` again). Paused,
+       * failed or canceled: running again from its cursor, unless `forced` comes for a job not forced yet (then a
+       * fresh pass too: its cursor skipped what a forced pass re-seals). `forced` is recorded on every start. Every
+       * start bumps `run`: a step of an older run writes nothing.
+       */
+      begin: mutation({
+        args: {
+          orgId: v.string(),
+          name: v.string(),
+          direction: v.string(),
+          table: v.string(),
+          side: v.string(),
+          batchSize: v.optional(v.number()),
+          restart: v.optional(v.boolean()),
+          leaseMs: v.optional(v.number()),
+          forced: v.optional(v.boolean()),
+          revoke: v.optional(v.string()),
+        },
+        returns: vMigrationStatus,
+        handler: (ctx, a) => {
+          const c = ctx as unknown as AnyCtx;
+          const db = dbOf(c);
+          const r = jobOf(db, a.name);
+          if (a.batchSize !== undefined && (!Number.isSafeInteger(a.batchSize) || a.batchSize < 1 || a.batchSize > 1000)) throw badRequest("batchSize");
+          if (a.side !== "server" && a.side !== "client") throw badRequest("side");
+          if (a.revoke !== undefined && (a.forced !== true || !/^[A-Za-z0-9_-]{43}$/.test(a.revoke))) throw badRequest("revoke");
+          if (r && (r.kind !== a.direction || r.table !== a.table)) throw conflict("job");
+          // A job is driven by one side: a client runner never joins (nor advances) a server-side job, nor the reverse.
+          // Only a restart moves it to the other side.
+          if (r && (r.side ?? "server") !== a.side && !a.restart && r.state !== "done") throw conflict("side");
+          // A forced request on a job not forced yet starts over: its cursor skipped documents already at the
+          // current epoch, which a forced pass must re-seal too.
+          // A forced job is bound to its revocation list: documents before its cursor were judged under that list; the
+          // same list resumes with its progress. A start that omits the job's list, or brings ANOTHER one, is refused
+          // (`E2eeConflict { revoke }`): the documents left would renew the grants it revoked (another admin's list
+          // replacing it would drop it for every document the job had not reached). Only `restart` (a fresh scan, the
+          // operator's explicit choice) replaces or drops it. A first list on a forced job without one scans again
+          // from the start, still forced.
+          const bound = !!r && r.forced === true && r.state !== "done" && typeof r.revoke === "string";
+          if (bound && a.revoke !== r!.revoke && a.restart !== true) throw conflict("revoke");
+          const revokeChanged = !!r && r.forced === true && r.state !== "done" && r.revoke === undefined && a.revoke !== undefined;
+          const restart = a.restart === true || (a.forced === true && !!r && r.forced !== true) || revokeChanged;
+          if (r && r.state === "running" && !restart) {
+            // A server-side job keeps its step chain, unless its lease ran out (a step lost to an eviction: no chain
+            // left, a new `run` starts one). A client-side job is taken over by the new runner (a new `run`): the
+            // previous runner's writes are refused from then on.
+            const stale = a.leaseMs !== undefined && c.now - (r.updatedAt as number) > a.leaseMs;
+            if (r.side !== "client" && !stale) return jobStatus(r) as never;
+          }
+          const fresh = !r || restart || r.state === "done";
+          const forced = a.forced === true || (!!r && r.forced === true && r.state !== "done" && a.restart !== true);
+          const doc = {
+            orgId: a.orgId,
+            name: a.name,
+            kind: a.direction,
+            table: a.table,
+            side: a.side,
+            state: "running",
+            run: ((r?.run as number | undefined) ?? 0) + 1,
+            cursor: fresh ? null : ((r!.cursor as string | null | undefined) ?? null),
+            batchSize: a.batchSize ?? (r?.batchSize as number | undefined) ?? 50,
+            processed: fresh ? 0 : ((r!.processed as number | undefined) ?? 0),
+            changed: fresh ? 0 : ((r!.changed as number | undefined) ?? 0),
+            conflicts: fresh ? 0 : ((r!.conflicts as number | undefined) ?? 0),
+            batches: fresh ? 0 : ((r!.batches as number | undefined) ?? 0),
+            pass: fresh ? 1 : ((r!.pass as number | undefined) ?? 1),
+            dirty: fresh ? false : ((r!.dirty as boolean | undefined) ?? false),
+            ...(fresh || !Array.isArray(r!.pending) ? {} : { pending: r!.pending }),
+            // A resume or a takeover keeps the head the documents behind the cursor were judged under: its first batch
+            // is compared with it (a rotation while paused dirties the pass).
+            ...(fresh || !r!.head ? {} : { head: r!.head }),
+            ...(fresh || typeof r!.forcedPass !== "number" ? {} : { forcedPass: r!.forcedPass }),
+            // Forced once, forced for the job's life (a resume that forgets the flag never skips what it must re-seal),
+            // until a `restart` or `done`.
+            ...(forced ? { forced: true } : {}),
+            ...(forced && a.revoke !== undefined ? { revoke: a.revoke } : {}),
+            ...(fresh ? {} : passReset(r!)),
+            createdAt: (r?.createdAt as number | undefined) ?? c.now,
+            updatedAt: c.now,
+          };
+          if (r) db.replace(r._id, doc);
+          else db.insert("migration_jobs", doc);
+          return jobStatus({ ...doc, _id: "" }) as never;
+        },
+      }),
+      status: query({
+        args: { name: v.string() },
+        returns: v.nullable(vMigrationStatus),
+        handler: (ctx, a) => {
+          const r = jobOf(dbOf(ctx as unknown as AnyCtx), a.name);
+          return (r ? jobStatus(r) : null) as never;
+        },
+      }),
+      list: query({
+        args: {},
+        returns: v.array(vMigrationStatus),
+        handler: (ctx) => {
+          const db = dbOf(ctx as unknown as AnyCtx);
+          return db.query("migration_jobs").withIndex("by_name").take(256).filter((r) => typeof r.name === "string").map(jobStatus) as never;
+        },
+      }),
+      /** Running → paused (the step in flight writes nothing: its `run` is stale). False when it was not running. */
+      /** `run`: only that run is paused (a runner pausing on its way out never pauses the run that took over). */
+      pause: mutation({
+        args: { name: v.string(), run: v.optional(v.number()) },
+        returns: v.boolean(),
+        handler: (ctx, a) => {
+          const c = ctx as unknown as AnyCtx;
+          if (a.run !== undefined && jobOf(dbOf(c), a.name)?.run !== a.run) return false;
+          return transition(c, a.name, ["running"], "paused");
+        },
+      }),
+      /** Paused, failed or canceled → running (a new `run`); returns the status, null when there is no such job. */
+      resume: mutation({
+        args: { name: v.string(), leaseMs: v.optional(v.number()) },
+        returns: v.nullable(vMigrationStatus),
+        handler: (ctx, a) => {
+          const c = ctx as unknown as AnyCtx;
+          const r = jobOf(dbOf(c), a.name);
+          // A running job whose lease ran out (no checkpoint for `leaseMs`: its step chain was lost) is resumable too.
+          const stale = !!r && r.state === "running" && a.leaseMs !== undefined && c.now - (r.updatedAt as number) > a.leaseMs;
+          const reset = r ? passReset(r) : {};
+          if (!transition(c, a.name, stale ? ["running"] : ["paused", "failed", "canceled"], "running")) return null;
+          if (Object.keys(reset).length) dbOf(c).patch(r!._id, reset);
+          return jobStatus(jobOf(dbOf(c), a.name)!) as never;
+        },
+      }),
+      /** Running or paused → canceled. */
+      cancel: mutation({
+        args: { name: v.string() },
+        returns: v.boolean(),
+        handler: (ctx, a) => transition(ctx as unknown as AnyCtx, a.name, ["running", "paused"], "canceled"),
+      }),
+      /**
+       * A batch's progress, CAS on `run` while running: `{ ok: false }` (nothing written) for a step of another run or a
+       * job no longer running. `cursor`: where the next batch starts. `dirty`: the batch wrote, or one of its writes lost
+       * its CAS or was refused. `end`: the batch reached the end of the table; the job is `done` only when the whole
+       * pass was clean (a full read found nothing to do), else the next pass starts from the beginning (a document
+       * written behind the cursor, or one that kept changing, is read again), up to `MIGRATION_MAX_PASSES`, then
+       * `failed`. `error`: failed (resumable). `head` (a client job): the org head in the batch's transaction, `by` the
+       * runner; `judgedHead`: the head the batch was judged at, before its own `legacy_import`s (default `head`), an
+       * ancestor of `head` (else the chain moved). Against the head recorded by the previous accepted batch (kept across
+       * resumes and takeovers), a move to `judgedHead` by anything but `by`'s own `legacy_import`s (`chainMoved`, at
+       * most `MIGRATION_MAX_HEAD_GAP` links read) dirties the pass, so a batch's own imports, however many, never
+       * count; `head` is what is recorded for the next batch. `staleHead`: a batch whose `apply` was refused because the
+       * shard's head is not the one it named (that head, or `null` when it named none): a move from it to `head` by
+       * anything but `by`'s own `legacy_import`s (or no head named) is a move too, so a link landing between a batch's
+       * judgment and its `apply` restarts a forced job's full re-seal (CodeRabbit r4734185127). What earlier batches judged current
+       * is judged again on the next pass; a forced job starts its full re-seal over from the start at once (the next
+       * pass, `forcedPass`). Both count towards `MIGRATION_MAX_PASSES`.
+       */
+      checkpoint: mutation({
+        args: {
+          name: v.string(),
+          run: v.number(),
+          cursor: v.optional(v.union(v.string(), v.null())),
+          processed: v.number(),
+          changed: v.number(),
+          conflicts: v.number(),
+          dirty: v.optional(v.boolean()),
+          end: v.optional(v.boolean()),
+          error: v.optional(v.string()),
+          pendingAdd: v.optional(v.array(v.string())),
+          pendingRemove: v.optional(v.array(v.string())),
+          head: v.optional(v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() })),
+          judgedHead: v.optional(v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() })),
+          staleHead: v.optional(v.union(v.null(), v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() }))),
+          by: v.optional(v.string()),
+        },
+        returns: v.object({ ok: v.boolean(), state: v.string() }),
+        handler: (ctx, a) => {
+          const c = ctx as unknown as AnyCtx;
+          const db = dbOf(c);
+          const r = jobOf(db, a.name);
+          if (!r) return { ok: false, state: "missing" };
+          if (r.state !== "running" || r.run !== a.run) return { ok: false, state: r.state as string };
+          const pass = (r.pass as number | undefined) ?? 1;
+          const recorded = r.head as ChainHead | undefined;
+          // The batch is judged at `judgedHead`: its own imports (between that and `head`) are not a move.
+          const judged = a.judgedHead ?? a.head;
+          // A stale batch (`staleHead`: the head its `apply` named, after its own imports; `null`: none named): the
+          // shard's head is not the runner's, so the gap from the runner's head to the shard's is read like any other
+          // (only `by`'s own `legacy_import`s are not a move). Its `judgedHead` is then no proof that nothing moved.
+          const staleMoved = a.staleHead !== undefined && (a.staleHead === null || !a.head || chainMoved(db, r.orgId as string, a.staleHead, a.head, a.by));
+          const moved =
+            a.error === undefined &&
+            (staleMoved ||
+              (!!a.head && ((a.judgedHead !== undefined && !headAncestor(db, r.orgId as string, a.judgedHead, a.head)) || (!!recorded && chainMoved(db, r.orgId as string, recorded, judged!, a.by)))));
+          const dirty = ((r.dirty as boolean | undefined) ?? false) || a.dirty === true || moved;
+          let state: "running" | "done" | "failed" = a.error !== undefined ? "failed" : "running";
+          let error = a.error;
+          let next: Record<string, unknown> = { ...(a.cursor !== undefined ? { cursor: a.cursor } : {}), dirty, ...(a.head && a.error === undefined ? { head: a.head } : {}) };
+          let pendingPatch: Record<string, unknown> = {};
+          if (a.pendingAdd?.length || a.pendingRemove?.length) {
+            const set = new Set(Array.isArray(r.pending) ? (r.pending as string[]) : []);
+            for (const x of a.pendingRemove ?? []) set.delete(x);
+            for (const x of a.pendingAdd ?? []) set.add(x);
+            if (set.size > MIGRATION_MAX_PENDING) {
+              // Never truncated: the job fails and its next run scans again from the start (`rescan`).
+              state = "failed";
+              error = `E2eeMigrationFailed: more than ${MIGRATION_MAX_PENDING} documents left for a later pass; resume scans the table again`;
+              pendingPatch = { rescan: true };
+            } else pendingPatch = { pending: [...set].sort() };
+          }
+          if (state === "running" && moved && r.forced === true) {
+            // A forced re-seal under a moved head (a member removed, a rotation, a policy): what it re-sealed before
+            // the cursor may still serve who lost access, and later passes skip documents at the current epoch. The
+            // full re-seal starts over at once, as the next pass (bounded like any other).
+            if (pass >= MIGRATION_MAX_PASSES) {
+              state = "failed";
+              error = `E2eeMigrationFailed: the org's chain kept changing during the forced re-seal (${pass} passes over the table); resume to scan again`;
+            } else next = { cursor: null, pass: pass + 1, dirty: false, forcedPass: pass + 1, head: undefined };
+          } else if (state === "running" && a.end) {
+            if (!dirty) state = "done";
+            else if (pass >= MIGRATION_MAX_PASSES) {
+              state = "failed";
+              error = moved
+                ? `E2eeMigrationFailed: the org's chain kept changing during the migration (${pass} passes over the table); resume to try again`
+                : `E2eeMigrationFailed: documents still changed (or were refused) after ${pass} passes over the table; resume to try again`;
+            }
+            // A new pass starts with no document behind its cursor: no head yet. A forced job keeps it: the passes
+            // after its full re-seal skip what that pass re-sealed (current epoch, current key), so a link appended at
+            // the boundary (a removal without a rotation) must still be seen by the next pass's first batch.
+            else next = { cursor: null, pass: pass + 1, dirty: false, head: r.forced === true ? (a.error === undefined && a.head ? a.head : recorded) : undefined };
+          }
+          db.patch(r._id, {
+            ...next,
+            ...pendingPatch,
+            processed: ((r.processed as number | undefined) ?? 0) + a.processed,
+            changed: ((r.changed as number | undefined) ?? 0) + a.changed,
+            conflicts: ((r.conflicts as number | undefined) ?? 0) + a.conflicts,
+            batches: ((r.batches as number | undefined) ?? 0) + 1,
+            state,
+            updatedAt: c.now,
+            ...(error !== undefined ? { lastError: error.slice(0, 500) } : {}),
+            ...(state === "done" ? { finishedAt: c.now } : {}),
+          });
+          return { ok: true, state };
+        },
+      }),
+    },
+    legacy: {
+      /**
+       * Stores the leaf keys of a `legacy_import` link already in the org's chain (the runner appends the signed link
+       * first): the link at `(chainGen, seq)` must be a `legacy_import` with this `table`, `scope`, `epoch` and a
+       * `root` that the keys rebuild. Idempotent for the same keys. Admins only.
+       */
+      record: mutation({
+        args: { orgId: v.string(), actor: vActor, chainGen: v.number(), seq: v.number(), keys: v.bytes() },
+        returns: v.null(),
+        handler: (ctx, a) => {
+          const c = ctx as unknown as AnyCtx;
+          requireActor(c, a.actor, a.orgId, "admin");
+          const db = dbOf(c);
+          const link = db
+            .query("org_sigchain")
+            .withIndex("by_pos", (q) => q.eq("orgId", a.orgId).eq("chainGen", a.chainGen).eq("seq", a.seq))
+            .first();
+          if (!link || link.type !== "legacy_import") throw badRequest("link");
+          const event = parseSigchainLink({ body: link.body as Bytes, sigs: link.sigs as Bytes[] }, "org").event as OrgEvent;
+          if (event.type !== "legacy_import") throw badRequest("link");
+          const root = keysTree(a.keys).root;
+          if (!constantTimeEqual(root, event.root)) throw badRequest("root");
+          const cur = db
+            .query("legacy_imports")
+            .withIndex("by_seq", (q) => q.eq("orgId", a.orgId).eq("chainGen", a.chainGen).eq("seq", a.seq))
+            .first();
+          if (cur) return null;
+          db.insert("legacy_imports", { orgId: a.orgId, chainGen: a.chainGen, seq: a.seq, table: event.table, scope: event.scope, epoch: event.epoch, root: new Uint8Array(event.root), keys: new Uint8Array(a.keys), at: c.now });
+          return null;
+        },
+      }),
+      /** The `legacy_import`s recorded for `(table, scope)` in the current generation (seq, epoch, root). */
+      imports: query({
+        args: { orgId: v.string(), table: v.string(), scope: v.string() },
+        returns: v.array(v.object({ seq: v.number(), epoch: v.number(), root: v.bytes() })),
+        handler: (ctx, a) => {
+          const db = dbOf(ctx as unknown as AnyCtx);
+          const gen = currentGen(db, a.orgId);
+          if (gen === null) return [];
+          return db
+            .query("legacy_imports")
+            .withIndex("by_scope", (q) => q.eq("orgId", a.orgId).eq("chainGen", gen).eq("table", a.table).eq("scope", a.scope))
+            .take(E2EE_COMPONENT_LIMITS.linksPerPage)
+            .map((r) => ({ seq: r.seq as number, epoch: r.epoch as number, root: r.root as Bytes }));
+        },
+      }),
+      /**
+       * The proofs about one pair `(docId, digest)` against the `legacy_import`s at `seqs` of the current generation
+       * (`legacyImportProof`: inclusion, or the adjacent leaves around it), in order; null for an import this server
+       * holds no keys for (the client then stays at `"legacy-import"`, fail-closed). What the client's `legacyProofs` asks.
+       * Trees are kept built across calls; one call builds at most `legacyProofLeaves` leaves (the first tree always),
+       * and answers the imports past that `LEGACY_PROOF_LATER` (`collectLegacyProofs` asks for them again).
+       */
+      proofs: query({
+        args: { orgId: v.string(), docId: v.string(), digest: v.bytes(), seqs: v.array(v.number()) },
+        returns: v.array(v.union(v.any(), v.null())),
+        handler: (ctx, a) => {
+          const db = dbOf(ctx as unknown as AnyCtx);
+          const gen = currentGen(db, a.orgId);
+          if (a.seqs.length > E2EE_COMPONENT_LIMITS.linksPerPage) throw badRequest("seqs");
+          if (a.digest.length !== 32) throw badRequest("digest");
+          let budget = E2EE_COMPONENT_LIMITS.legacyProofLeaves;
+          let built = false;
+          return a.seqs.map((seq) => {
+            if (gen === null) return null;
+            const r = db
+              .query("legacy_imports")
+              .withIndex("by_seq", (q) => q.eq("orgId", a.orgId).eq("chainGen", gen).eq("seq", seq))
+              .first();
+            if (!r) return null;
+            const key = `${a.orgId}\u0000${gen}\u0000${seq}`;
+            const root = r.root as Bytes;
+            let t = proofTrees.get(key);
+            if (!t || t.root.length !== root.length || !constantTimeEqual(t.root, root)) {
+              const n = (r.keys as Bytes).length / 32;
+              if (built && n > budget) return LEGACY_PROOF_LATER as never;
+              t = keysTree(r.keys as Bytes);
+              budget -= n;
+              built = true;
+            }
+            keepProofTree(key, t);
+            return legacyProofFrom(t, { docId: a.docId, digest: a.digest }) as never;
+          });
+        },
+      }),
+    },
+  };
+}
+
+function transition(c: AnyCtx, name: string, from: readonly string[], to: (typeof MIGRATION_STATES)[number]): boolean {
+  const db = dbOf(c);
+  const r = jobOf(db, name);
+  if (!r || !from.includes(r.state as string)) return false;
+  db.patch(r._id, { state: to, run: ((r.run as number | undefined) ?? 0) + 1, updatedAt: c.now });
+  return true;
+}
+
 // ------------------------------------------------------------------------------------------- functions
 
 export const functions = {
@@ -1083,7 +1655,8 @@ export const functions = {
       },
     }),
     /**
-     * Keyboxes for `recipients` in the current generation, one page at a time (`after`: the `next` of the previous
+     * Keyboxes for `recipients` in the current generation (or, with `chainGen`, an older one: the history a migration
+     * runner opens after an org reset, PR 7), one page at a time (`after`: the `next` of the previous
      * page; null at the end). Each box and the cursor carry that generation: a cursor issued in another generation
      * (an org reset between two pages) is `E2eeConflict { what: "generation" }`, so a continuation never reads the new
      * generation from the old position and reports a partial result as complete; start again without `after`. `user:<id>`: only that user; `recovery`: only admins; `org:` / `scope:` boxes
@@ -1091,7 +1664,7 @@ export const functions = {
      * revocation), before any admin signs `remove_member`.
      */
     forRecipients: query({
-      args: { orgId: v.string(), actor: vActor, recipients: v.array(v.string()), scope: v.optional(v.string()), after: v.optional(vKeyboxCursor) },
+      args: { orgId: v.string(), actor: vActor, recipients: v.array(v.string()), scope: v.optional(v.string()), after: v.optional(vKeyboxCursor), chainGen: v.optional(v.number()) },
       returns: v.object({ boxes: v.array(vKeyboxRow), next: v.nullable(vKeyboxCursor) }),
       handler: (ctx, a) => {
         const c = ctx as unknown as AnyCtx;
@@ -1104,7 +1677,11 @@ export const functions = {
           if (recipient === "recovery" && !admin) throw forbidden("role");
         }
         const db = dbOf(c);
-        const gen = currentGen(db, a.orgId);
+        const current = currentGen(db, a.orgId);
+        // An older generation's boxes on request (PR 7, issue #195): what a migration runner opens history with after
+        // an org reset. Same recipient rules; a generation after the current one does not exist.
+        if (a.chainGen !== undefined && (!Number.isSafeInteger(a.chainGen) || a.chainGen < 1 || current === null || a.chainGen > current)) throw badRequest("generation");
+        const gen = a.chainGen ?? current;
         if (gen === null) {
           if (a.after) throw conflict("generation");
           return { boxes: [], next: null };
@@ -1262,6 +1839,74 @@ export const functions = {
       },
     }),
     /**
+     * The grants half of a `rekey` (PR 7, docs/design/e2ee.md §5.2), in the SAME mutation as the item's new envelope
+     * (the app's helper writes the envelope next). CAS on what the runner read: the item's `kc` (`readKc` against the
+     * `currentKc` the helper reads from the document in this transaction) AND its `grantsVersion`
+     * (`E2eeConflict { what: "kc" | "grants" }`: re-read, re-decrypt, re-encapsulate). Then, at `grantsVersion + 1`:
+     * - every row in `replace` (same `gid`, same target, the new `kc`, signed by the actor) takes the new DEK;
+     * - every `#k=` link row is revoked (its key never reaches the server nor the runner: the owner issues a new link);
+     * - every other row (a target that lost access, a revoked or expired grant, an older tombstone) is deleted,
+     *   except one kept as a tombstone at the new version when nothing else carries it, so the item's version (the
+     *   max over its rows) never goes back to a value already read.
+     * Only an admin (Better Auth and the chain) rekeys. Returns the new `grantsVersion`.
+     */
+    rekey: mutation({
+      args: {
+        orgId: v.string(),
+        actor: vActor,
+        item: vItem,
+        readKc: v.bytes(),
+        currentKc: v.bytes(),
+        readGrantsVersion: v.number(),
+        newKc: v.bytes(),
+        replace: v.array(v.object({ body: v.bytes(), sig: v.bytes() })),
+      },
+      returns: v.number(),
+      handler: (ctx, a) => {
+        const c = ctx as unknown as AnyCtx;
+        requireActor(c, a.actor, a.orgId, "admin");
+        const db = dbOf(c);
+        const st = orgStateOf(db, a.orgId);
+        if (!st || !st.admins.some((x) => x.userId === a.actor.userId)) throw forbidden("chain-admin");
+        if (a.readKc.length !== a.currentKc.length || !constantTimeEqual(a.readKc, a.currentKc)) throw conflict("kc");
+        const version = grantsVersionOf(db, a.orgId, a.item);
+        if (version !== a.readGrantsVersion) throw conflict("grants");
+        if (a.replace.length > E2EE_COMPONENT_LIMITS.rekeyGrants) throw badRequest("grants");
+        const next = version + 1;
+        const rows = itemRows(db, a.orgId, a.item);
+        const byGid = new Map(rows.map((r) => [r.gid as string, r]));
+        const replaced = new Set<string>();
+        for (const x of a.replace) {
+          if (x.body.length > E2EE_COMPONENT_LIMITS.grantBody) throw badRequest("grant");
+          const g = parseGrant(x as SignedGrant);
+          const row = byGid.get(g.gid);
+          // Only a grant the item still has and serves: a revoked, expired or link row is never brought back.
+          if (!row || replaced.has(g.gid) || isLinkTarget(row.target) || servable(row, c.now) !== null) throw badRequest("grant");
+          if (g.org !== a.orgId || g.item.shard !== a.item.shard || g.item.table !== a.item.table || g.item.docId !== a.item.docId) throw badRequest("item");
+          // The same target, or the same scope at a later or the current epoch of the chain (a scope grant follows its
+          // scope's rotation, and its reset).
+          const target = grantTargetKey(g.target);
+          if (target !== row.target && !(g.target.kind === "scope" && scopeEpochMove(db, a.orgId, st.chainGen, row.target as string, g.target))) throw badRequest("target");
+          if (g.grantor.userId !== a.actor.userId) throw forbidden("grantor");
+          if (g.kc.length !== a.newKc.length || !constantTimeEqual(g.kc, a.newKc)) throw badRequest("kc");
+          replaced.add(g.gid);
+          db.patch(row._id, { kc: new Uint8Array(a.newKc), body: new Uint8Array(x.body), sig: new Uint8Array(x.sig), grantor: a.actor.userId, target, grantsVersion: next });
+        }
+        // A `#k=` link is gone like any row that is not kept (its key never reached the runner: the owner issues a new
+        // one), so it frees its slot of `grantsPerItem`; a deleted link is unavailable to `openLink` (`missing`).
+        let carried = replaced.size > 0;
+        for (const r of rows) {
+          if (replaced.has(r.gid as string)) continue;
+          if (!carried) {
+            // The tombstone: revoked, at the new version (the item's version is the max over its rows).
+            db.patch(r._id, { revokedAt: (r.revokedAt as number | undefined) ?? c.now, grantsVersion: next });
+            carried = true;
+          } else db.delete(r._id);
+        }
+        return carried ? next : version;
+      },
+    }),
+    /**
      * A link's grant, for whoever holds the URL (anonymous). Refused when revoked, expired or out of accesses; with
      * `maxAccesses`, each call counts one access (one row write). The key is in the URL fragment: never here.
      * `maxAccesses` and `expiresAt` are server policy (and the client's clock): they bound who fetches the grant
@@ -1292,6 +1937,8 @@ export const functions = {
       },
     }),
   },
+
+  ...rekeyAndMigrationFunctions(),
 
   revocations: {
     /**
@@ -1389,7 +2036,9 @@ type DirectoryApi = { append: Ref<"mutation">; links: Ref<"query">; user: Ref<"q
 export interface E2eeComponentApi {
   org: { head: Ref<"query">; links: Ref<"query">; append: Ref<"mutation">; vetoReset: Ref<"mutation">; state: Ref<"query">; scopePublicKey: Ref<"query"> };
   keyboxes: { publish: Ref<"mutation">; forRecipients: Ref<"query"> };
-  grants: { create: Ref<"mutation">; forItem: Ref<"query">; forUserOnItem: Ref<"query">; forTarget: Ref<"query">; version: Ref<"query">; revoke: Ref<"mutation">; openLink: Ref<"mutation"> };
+  grants: { create: Ref<"mutation">; forItem: Ref<"query">; forUserOnItem: Ref<"query">; forTarget: Ref<"query">; version: Ref<"query">; revoke: Ref<"mutation">; rekey: Ref<"mutation">; openLink: Ref<"mutation"> };
+  migrations: { begin: Ref<"mutation">; status: Ref<"query">; list: Ref<"query">; pause: Ref<"mutation">; resume: Ref<"mutation">; cancel: Ref<"mutation">; checkpoint: Ref<"mutation"> };
+  legacy: { record: Ref<"mutation">; imports: Ref<"query">; proofs: Ref<"query"> };
   revocations: { memberChanged: Ref<"mutation">; pending: Ref<"query"> };
   kt: { publish: Ref<"mutation">; sth: Ref<"query">; proof: Ref<"query">; consistency: Ref<"query">; submission: Ref<"query">; status: Ref<"query">; relayed: Ref<"mutation">; submit: Ref<"action">; confirmCreator: Ref<"action">; creatorConfirmed: Ref<"mutation"> };
   directory: DirectoryApi;
@@ -1597,10 +2246,18 @@ export class E2ee {
    * One page of the caller's keyboxes (`user:<me>` by default; add `org:<epoch>` / `scope:<scope>:<epoch>`
    * recipients). Pass the returned `next` as `after` until it is null. Each box and the cursor name the chain
    * generation; a cursor from before an org reset is `E2eeConflict { what: "generation" }`: start again without it.
+   * `chainGen`: an older generation's boxes (reading history after an org reset, a migration runner: PR 7).
    */
-  myKeyboxes(ctx: HelperCtx, o: { recipients?: string[]; scope?: string; after?: E2eeKeyboxCursor } = {}): { boxes: E2eeKeyboxInput[]; next: E2eeKeyboxCursor | null } {
+  myKeyboxes(ctx: HelperCtx, o: { recipients?: string[]; scope?: string; after?: E2eeKeyboxCursor; chainGen?: number } = {}): { boxes: E2eeKeyboxInput[]; next: E2eeKeyboxCursor | null } {
     const { orgId, actor } = this.actor(ctx);
-    return ctx.runQuery(this.component.keyboxes.forRecipients, { orgId, actor, recipients: o.recipients ?? [`user:${actor.userId}`], ...(o.scope !== undefined ? { scope: o.scope } : {}), ...(o.after !== undefined ? { after: o.after } : {}) }) as { boxes: E2eeKeyboxInput[]; next: E2eeKeyboxCursor | null };
+    return ctx.runQuery(this.component.keyboxes.forRecipients, {
+      orgId,
+      actor,
+      recipients: o.recipients ?? [`user:${actor.userId}`],
+      ...(o.scope !== undefined ? { scope: o.scope } : {}),
+      ...(o.after !== undefined ? { after: o.after } : {}),
+      ...(o.chainGen !== undefined ? { chainGen: o.chainGen } : {}),
+    }) as { boxes: E2eeKeyboxInput[]; next: E2eeKeyboxCursor | null };
   }
 
   // ---- grants

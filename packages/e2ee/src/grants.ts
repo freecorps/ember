@@ -10,12 +10,23 @@
  *
  * ## Grant format (v1)
  * `body` = canonical encoding (`codec.ts`, label `"ember-e2ee:v1:grant"`) of `(gid, org, item = (shard, table,
- * docId), kc, target, wrap, grantor = (userId, suite, keyId), createdAt, expiresAt?, maxAccesses?)`; `sig` = the
+ * docId), kc, target, wrap, grantor = (userId, suite, keyId), createdAt, expiresAt?, maxAccesses?, proof)`; `sig` = the
  * grantor's signature over `body` (context `"ember-e2ee:v1:grant"`) by their Master Identity Key or an active device
  * key, checked against their verified user sigchain. The wrap's AAD is the canonical `(gid, org, item, kc, target)`
  * under its own label, so a wrap cannot move to another grant, item, envelope version or target, and swapping the
  * wrapped DEK breaks the signature. The grant stores the `kc` of the envelope it opens; `openEnvelopeWithDek` then
  * checks that `kc` against the DEK (an envelope commits to one DEK), so a DEK the server substitutes fails there too.
+ *
+ * ## The DEK proof (`proof`, PR 7)
+ * `kc` is public, so a grant naming an item proves nothing about its grantor knowing the item's DEK: any member could
+ * sign a grant over a random DEK. Harmless to open (the recipient's DEK fails the `kc`), but a `rekey` re-encapsulates
+ * the item's NEW DEK for every grant it keeps, so a planted grant would be laundered into a real one. Every grant made
+ * here carries `proof = HMAC-SHA256(HKDF(DEK, "ember-e2ee:v1:grant-proof"), body without proof)`, which only a holder
+ * of the DEK computes and which binds every other field (`grantProof`); the rekey runner checks it against the item's
+ * OLD DEK and keeps only the grants that pass. A body without `proof` (made before PR 7) still parses and opens. The
+ * reverse does not hold: a client (or server component) of a release before PR 7 refuses a body with `proof`
+ * (`E2eeGrantInvalid { format }`), so upgrade every client and the app's `e2eeComponent` before sharing with this one
+ * (the package is pre-1.0: one coordinated release, no mixed fleet).
  *
  * What a grant authenticates: HOW the caller obtained the DEK (who granted it, to whom, for which item and envelope
  * version), never who wrote the payload: anyone holding the DEK can write one that opens (`source: "dek"`). A grantee
@@ -64,6 +75,7 @@ import { codecGuard, decodeLabeled, encodeLabeled, HASH_LENGTH, KEM_NAMES, SUITE
 import { GCM_TAG_LENGTH } from "./crypto/aes.ts";
 import { concat, constantTimeEqual, copy, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
 import { sign, SIGNATURE_SIZES, signingPublicKey, verify, type SignatureSuite } from "./crypto/ed25519.ts";
+import { hkdf, hmacSha256 } from "./crypto/hkdf.ts";
 import { hpkeOpen, hpkeSeal } from "./crypto/hpke.ts";
 import { randomBytes, type CryptoProvider } from "./crypto/provider.ts";
 import { checkScryptLimits, decodeScryptParams, deriveScryptKey, encodeScryptParams, newScryptParams, SCRYPT_HARD_LIMITS, type ScryptLimitOverrides } from "./crypto/scrypt.ts";
@@ -97,6 +109,8 @@ export type GrantBody = {
   createdAt: number;
   expiresAt?: number;
   maxAccesses?: number;
+  /** HMAC of the body without it, under a key from the item's DEK (see "The DEK proof"). Absent before PR 7. */
+  proof?: Bytes;
 };
 
 const GRANT_LABEL = "ember-e2ee:v1:grant";
@@ -105,6 +119,7 @@ const WRAP_LABEL = "ember-e2ee:v1:grant-wrap";
 const LINK_LABEL = "ember-e2ee:v1:link";
 const HPKE_INFO = utf8("ember-e2ee:v1:grant:hpke");
 const SCOPE_INFO = utf8("ember-e2ee:v1:grant:scope");
+const PROOF_INFO = utf8("ember-e2ee:v1:grant-proof");
 /** `ember-e2ee:v1:link:enc-key`, `…:commit-key` and the commitment's `…:commit` (the shared `commit.ts` construction). */
 const LINK_COMMIT = commitLabels("ember-e2ee:v1:link");
 export const LINK_KEY_LENGTH = 32;
@@ -121,20 +136,21 @@ const TARGET: Kind = {
     ["scrypt", { opt: "str" }],
   ],
 };
-const GRANT: Kind = {
-  struct: [
-    ["gid", "str"],
-    ["org", "str"],
-    ["item", ITEM],
-    ["kc", "hash"],
-    ["target", TARGET],
-    ["wrap", "bytes"],
-    ["grantor", { struct: [["userId", "str"], ["suite", { enum: SUITES }], ["keyId", "hash"]] }],
-    ["createdAt", "u64"],
-    ["expiresAt", { opt: "u64" }],
-    ["maxAccesses", { opt: "u64" }],
-  ],
-};
+/** The body without `proof`: the format before PR 7, and what the proof authenticates. */
+const GRANT_V0_FIELDS: Array<[string, Kind]> = [
+  ["gid", "str"],
+  ["org", "str"],
+  ["item", ITEM],
+  ["kc", "hash"],
+  ["target", TARGET],
+  ["wrap", "bytes"],
+  ["grantor", { struct: [["userId", "str"], ["suite", { enum: SUITES }], ["keyId", "hash"]] }],
+  ["createdAt", "u64"],
+  ["expiresAt", { opt: "u64" }],
+  ["maxAccesses", { opt: "u64" }],
+];
+const GRANT_V0: Kind = { struct: GRANT_V0_FIELDS };
+const GRANT: Kind = { struct: [...GRANT_V0_FIELDS, ["proof", "hash"]] };
 const WRAP_AAD: Kind = { struct: [["gid", "str"], ["org", "str"], ["item", ITEM], ["kc", "hash"], ["target", TARGET]] };
 
 function targetFields(t: GrantTarget): Record<string, unknown> {
@@ -198,7 +214,13 @@ export function parseGrant(grant: SignedGrant): GrantBody {
   }
   if (!(body instanceof Uint8Array) || !(sig instanceof Uint8Array)) throw bad();
   const b = new Uint8Array(body);
-  const raw = codecGuard(() => decodeLabeled(GRANT_LABEL, GRANT, b) as Record<string, unknown>, bad);
+  // With its DEK proof (PR 7), or a body made before it.
+  let raw: Record<string, unknown>;
+  try {
+    raw = codecGuard(() => decodeLabeled(GRANT_LABEL, GRANT, b) as Record<string, unknown>, bad);
+  } catch {
+    raw = codecGuard(() => decodeLabeled(GRANT_LABEL, GRANT_V0, b) as Record<string, unknown>, bad);
+  }
   let target: GrantTarget;
   try {
     target = targetOf(raw.target as Record<string, unknown>);
@@ -209,6 +231,7 @@ export function parseGrant(grant: SignedGrant): GrantBody {
   const out: GrantBody = { gid: g.gid, org: g.org, item: g.item, kc: g.kc, target, wrap: g.wrap, grantor: g.grantor, createdAt: g.createdAt };
   if (g.expiresAt !== undefined) out.expiresAt = g.expiresAt;
   if (g.maxAccesses !== undefined) out.maxAccesses = g.maxAccesses;
+  if (g.proof !== undefined) out.proof = g.proof;
   if (!GID.test(out.gid) || (out.target.kind === "link" && out.target.linkId !== out.gid)) throw bad();
   if (out.target.kind === "link" && out.target.scrypt !== undefined) {
     // The canonical format within the HARD limits (any link `createLinkGrant` may make): whether this client will pay
@@ -290,10 +313,59 @@ export type CreateGrantInput = {
 
 export type CreatedGrant = { gid: string; grant: SignedGrant; targetKey: string };
 
-function signGrant(body: Omit<GrantBody, "grantor">, grantor: { userId: string; signer: LinkSigner }): SignedGrant {
+/** The proof's input: the body without `proof`, canonically encoded. */
+function proofInput(b: GrantBody): Bytes {
+  const { proof: _p, ...rest } = b;
+  return codecGuard(
+    () => encodeLabeled(GRANT_LABEL, GRANT_V0, { ...rest, target: targetFields(rest.target) }),
+    () => invalidInput("grant", "format"),
+  );
+}
+
+function proofOf(dek: Uint8Array, b: GrantBody): Bytes {
+  const key = hkdf(dek, undefined, PROOF_INFO, 32);
+  try {
+    return hmacSha256(key, proofInput(b));
+  } finally {
+    zeroize(key);
+  }
+}
+
+/**
+ * Whether `grant`'s DEK proof holds for `dek` (see "The DEK proof"): `true` / `false`, or `null` for a body made
+ * before PR 7 (no proof: nothing to check). Authenticates nothing else (the signature is `verifyGrant`'s).
+ */
+export function grantProof(grant: SignedGrant, dek: Uint8Array): boolean | null {
+  const g = parseGrant(grant);
+  if (g.proof === undefined) return null;
+  assertBytes(dek, DEK_LENGTH, "dek");
+  return constantTimeEqual(proofOf(dek, g), g.proof);
+}
+
+/**
+ * Whether `grant`'s signature verifies under `key` (format checked; nothing else: who `key` belongs to, the item, the
+ * target and the expiry are the caller's, e.g. the rekey runner checking a grantor's key the org chain signed).
+ */
+export function grantSignedBy(grant: SignedGrant, key: { suite: SignatureSuite; publicKey: Uint8Array }): boolean {
+  const g = parseGrant(grant);
+  return g.grantor.suite === key.suite && verify(key.suite, key.publicKey, GRANT_SIG_CONTEXT, grant.body, grant.sig);
+}
+
+/**
+ * The DEK a `scope` grant wraps, unwrapped with that scope epoch's key (`E2eeDecryptFailed { grant }` otherwise).
+ * Authenticates only the wrap: the rekey runner compares the result with the item's DEK. Zeroize it when done.
+ */
+export async function unwrapScopeGrant(grant: SignedGrant, scopeKey: Uint8Array, provider?: CryptoProvider): Promise<Bytes> {
+  const g = parseGrant(grant);
+  if (g.target.kind !== "scope") throw grantInvalid("target");
+  return symUnwrap(scopeKey, SCOPE_INFO, g.wrap, wrapAad(WRAP_LABEL, g), DEK_LENGTH, () => decryptFailed({ stage: "grant" }), provider);
+}
+
+function signGrant(body: Omit<GrantBody, "grantor" | "proof">, grantor: { userId: string; signer: LinkSigner }, dek: Uint8Array): SignedGrant {
   const { suite, secretKey } = grantor.signer;
   const keyId = signingKeyId({ suite, publicKey: signingPublicKey(suite, secretKey) });
-  const full: GrantBody = { ...body, grantor: { userId: grantor.userId, suite, keyId } };
+  const unproven: GrantBody = { ...body, grantor: { userId: grantor.userId, suite, keyId } };
+  const full: GrantBody = { ...unproven, proof: proofOf(dek, unproven) };
   const bytes = codecGuard(
     () => encodeLabeled(GRANT_LABEL, GRANT, { ...full, target: targetFields(full.target) }),
     () => invalidInput("grant", "format"),
@@ -387,7 +459,7 @@ export async function createGrant(o: CreateGrantInput): Promise<CreatedGrant> {
     const { enc, ct } = await hpkeSeal(hpkeSuiteOf(pk.kem), pk.publicKey, o.dek, { info: HPKE_INFO, aad, ...provider });
     wrap = concat(enc, ct);
   }
-  const grant = signGrant({ ...base, wrap, createdAt: o.now, ...(o.expiresAt !== undefined ? { expiresAt: o.expiresAt } : {}), ...(o.maxAccesses !== undefined ? { maxAccesses: o.maxAccesses } : {}) }, o.grantor);
+  const grant = signGrant({ ...base, wrap, createdAt: o.now, ...(o.expiresAt !== undefined ? { expiresAt: o.expiresAt } : {}), ...(o.maxAccesses !== undefined ? { maxAccesses: o.maxAccesses } : {}) }, o.grantor, o.dek);
   return { gid, grant, targetKey: grantTargetKey(target) };
 }
 
@@ -417,7 +489,7 @@ export async function createLinkGrant(o: CreateLinkInput): Promise<CreatedGrant 
   const keys = linkKeys(fragmentKey, salt);
   try {
     const wrap = await commitSeal(keys, LINK_COMMIT, o.dek, aad, o.provider);
-    const grant = signGrant({ ...base, wrap, createdAt: o.now, ...(o.expiresAt !== undefined ? { expiresAt: o.expiresAt } : {}), ...(o.maxAccesses !== undefined ? { maxAccesses: o.maxAccesses } : {}) }, o.grantor);
+    const grant = signGrant({ ...base, wrap, createdAt: o.now, ...(o.expiresAt !== undefined ? { expiresAt: o.expiresAt } : {}), ...(o.maxAccesses !== undefined ? { maxAccesses: o.maxAccesses } : {}) }, o.grantor, o.dek);
     return { gid, grant, targetKey: grantTargetKey(target), fragmentKey };
   } finally {
     zeroize(keys.encKey, keys.commitKey, salt);
@@ -465,6 +537,20 @@ function grantorBoundToOrg(v: VerifiedOrgView, grantor: UserChainState, userId: 
   let ok = false;
   for (const id of signed) for (const mine of [grantor.masterKeyId, grantor.rootKeyId]) ok = (id.length === mine.length && constantTimeEqual(id, mine)) || ok;
   return ok;
+}
+
+/**
+ * Whether `grant` is signed by a key the grantor's VERIFIED user chain holds active (a device not revoked, or the
+ * Master Identity Key), that chain bound to the Master Identity Key the org signed for them, and they are still in
+ * the org. Only the signer's authority: the target, the item and the expiry are the caller's (the rekey runner judges
+ * an old target under the generation it was made in, after a reset too, with the DEK proof or the historical key).
+ */
+export function grantSignedByChain(grant: SignedGrant, grantor: UserChainState, verifiedOrg: VerifiedOrgView): boolean {
+  const g = parseGrant(grant);
+  const s = verifiedOrg.state;
+  if (g.grantor.userId !== grantor.userId || s.removed.has(g.grantor.userId) || !grantorBoundToOrg(verifiedOrg, grantor, g.grantor.userId)) return false;
+  const key = activeSigningKey(grantor, g.grantor.keyId);
+  return !!key && key.suite === g.grantor.suite && verify(key.suite, key.publicKey, GRANT_SIG_CONTEXT, grant.body, grant.sig);
 }
 
 /** Checks a grant's signature against the grantor's sigchain and both ends against the org (see the module comment). Returns its body. */

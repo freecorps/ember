@@ -99,7 +99,7 @@ import { isE2eeEnvelope, type E2eeEnvelope, type E2eeWkm } from "./envelope.ts";
 import { fail, invalidEnvelope, invalidInput, isOwnErrorCode, locked, policyRefused } from "./errors.ts";
 import { createGrant, openSharedItem, type CreatedGrant, type GrantRecipient, type OpenSharedItemInput } from "./grants.ts";
 import { E2eeKeyring } from "./keys.ts";
-import { checkLegacyImport, legacyImportDigest, type LegacyImportProof } from "./legacy-import.ts";
+import { checkLegacyImport, collectLegacyProofs, legacyImportDigest, type LegacyImportProof } from "./legacy-import.ts";
 import { plaintextAllowed, type LegacyImport, type LinkSigner, type OrgPolicy, type PolicyChange, type VerifiedOrgChain } from "./sigchain.ts";
 import { ktCovers, type KtResult } from "./kt/verify.ts";
 import { blindIndexHooks } from "./blind-index.ts";
@@ -935,7 +935,8 @@ export class E2eeClient {
     e.legacy = { ktSeq: kt.seq, value: ask ? "pending" : "legacy-import" };
     if (!ask) return;
     const gen = this.gen;
-    void ask({ orgId: kt.org.state.orgId, table: e.table, scope: e.scope, docId: e.docId, digest: copy(e.digest), imports })
+    // The imports the server deferred (its per-call budget, `LEGACY_PROOF_LATER`) are asked for again.
+    void collectLegacyProofs(imports, (sub) => ask({ orgId: kt.org.state.orgId, table: e.table, scope: e.scope, docId: e.docId, digest: copy(e.digest), imports: sub }))
       .then((proofs) => {
         if (gen !== this.gen || this.kt !== kt) return;
         const pair = { docId: e.docId, digest: e.digest };

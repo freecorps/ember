@@ -936,7 +936,7 @@ describe("planner: .e2ee() changes over encrypted documents are refused with the
   const refusals = (p: ReturnType<typeof plan>) => p.steps.filter((x) => x.op === "refuse") as Array<{ e2ee?: string; field?: string; reason: string }>;
   const cases: Array<[string, SchemaDefinition<any, any>, SchemaDefinition<any, any>, RegExp, string]> = [
     ["(a) an encrypted field removed from the schema", tbl(files, base), tbl({ mailboxId: files.mailboxId, subject: files.subject, attachments: files.attachments }, { ...base, fields: ["subject", "attachments"] }), /encrypted field body is removed from the schema but 1 encrypted document/, "field"],
-    ["(b) a field leaving the encrypted set", tbl(files, base), tbl(files, { ...base, fields: ["subject", "attachments"] }), /field body leaves \.e2ee\(\) \(it would be in clear\) but 1 encrypted document/, "field"],
+    ["(b) a field leaving the encrypted set", tbl(files, base), tbl(files, { ...base, fields: ["subject", "attachments"] }), /field body leaves \.e2ee\(\) \(it would be in clear\) but 1 encrypted document/, "downgrade"],
     ["(d) the scope changing", tbl(files, base), tbl(files, { ...base, scope: "org" }), /\.e2ee\(\{ scope \}\) changes but 1 encrypted document/, "scope"],
     [
       "(d) a mode dropped from wkms",

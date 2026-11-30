@@ -43,6 +43,7 @@ import {
   type BackfillProgress,
   type MigrationPlan,
   type MigrationReport,
+  type E2eeAllow,
   type PlanOptions,
 } from "./migrate.ts";
 import { QueryImpl, sqlPluginQuery, sqlScan, type QueryEnv, type QueryProfile, type TableRuntime } from "./query.ts";
@@ -97,6 +98,11 @@ export interface CreateEngineOptions {
   compactFormat?: CompactFormat;
   /** The shard this engine serves (`<kind>:<key>`), for functions declared with `shard:`; unknown = not checked. */
   shardName?: () => string | null | undefined;
+  /**
+   * The deploy's `--allow-e2ee-*` flags (`EMBER_E2EE_ALLOW`, `parseE2eeAllow`): `.e2ee()` refusals `migrate()` relaxes,
+   * only while the schema being migrated to is `version` (the allowance never carries over to another schema).
+   */
+  e2eeAllow?: E2eeAllow & { version: string };
   /**
    * Per-table triggers (`ember/triggers.ts`, contracts.md "Triggers"): `defineTriggers({...})` or a plain
    * `{ table: fn | fn[] }`. Only the app's own tables; anything else throws `InvalidTrigger` here.
@@ -672,6 +678,7 @@ class EngineImpl implements Engine {
   private readonly topRowid = new Map<string, number>();
   private readonly compact: boolean;
   private readonly compactFormat: CompactFormat | undefined;
+  private readonly e2eeAllow: CreateEngineOptions["e2eeAllow"];
   private readonly scopes: ComponentScopes;
   private readonly shardName: () => string | null | undefined;
   /** Physical table -> its triggers (app tables only). */
@@ -703,6 +710,7 @@ class EngineImpl implements Engine {
     this.scopes = scopesOf(o.schema);
     this.compact = (o.tableStorage ?? "compact") === "compact";
     this.compactFormat = o.compactFormat;
+    this.e2eeAllow = o.e2eeAllow;
     for (const [name, t] of Object.entries(this.manifest.tables)) {
       const layout: Layout = tableLayout(name, t);
       const keyIndexes = dbIndexesOf(t).map((i) => ({ name: i.name, fields: indexFields(t, i.name)!, sparse: i.sparse === true }));
@@ -800,7 +808,9 @@ class EngineImpl implements Engine {
   }
 
   private planOptions(): PlanOptions {
-    return { compact: this.compact, classic: classicTables(this.driver), shard: this.shardName() ?? null, ...(this.compactFormat ? { compactFormat: this.compactFormat } : {}) };
+    const allow = this.e2eeAllow;
+    const e2eeAllow = allow && allow.version === this.manifest.version ? { ...(allow.migration ? { migration: true } : {}), ...(allow.downgrade ? { downgrade: true } : {}) } : undefined;
+    return { compact: this.compact, classic: classicTables(this.driver), shard: this.shardName() ?? null, ...(this.compactFormat ? { compactFormat: this.compactFormat } : {}), ...(e2eeAllow ? { e2eeAllow } : {}) };
   }
 
   private refreshForeign() {
