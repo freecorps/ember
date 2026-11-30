@@ -29,6 +29,14 @@
  *    the generation's `genTimestamp` (the time the log took it, never this client's clock): `ktAssertionRefusal`,
  *    the rule the component and the witness apply too.
  *
+ * ## Cosigned heads (#195)
+ * With `cosigners` (witnesses' public keys the client pinned, by id), the bundle's `cosigs` (what the relay collected,
+ * `kt.proof`) count as those witnesses' word on THIS STH: `cosigThreshold` distinct pinned witnesses, each cosignature
+ * over exactly the STH served and at most `cosigMaxAgeMs` old, make step 2 `verified` without reaching any witness. Fewer
+ * (none bundled, too old, not by a pinned key) fall back to `witness`, as without them; with no `witness` either, the
+ * head is not vouched for: `strict` fails closed (`KtWitnessRequired { unavailable }`), `tofu-alert` degrades as for
+ * an unreachable witness. So `strict` takes either a witness or pinned cosigners.
+ *
  * ## Freshness
  * There is no heartbeat: a log publishes an STH only when something changed, so a "verified" head is the latest the
  * witness admitted, which may be old. `KtResult.timestamp` is that STH's time; a caller that needs a bound applies its
@@ -69,7 +77,8 @@ import {
 import { ktAssertionRefusal, type KtProofBundle } from "./core.ts";
 import { verifyMerkleConsistency, verifyMerkleInclusion } from "./merkle.ts";
 import { decodeSmtProof, isMapEntry, mapKey, verifySmtEntry, type MapEntry } from "./smt.ts";
-import { copySth, isSignedSth, ktLeafHash, sameKey, sameSth, verifySthSignature, type IdpKeys, type KtLogPin, type SignedSth } from "./sth.ts";
+import { copySth, isSignedSth, KT_COSIG_MAX_AGE_MS, ktLeafHash, sameKey, sameSth, verifySthSignature, verifyWitnessCosig, type IdpKeys, type KtLogPin, type SignedSth } from "./sth.ts";
+import type { SignatureKey } from "../codec.ts";
 import type { KeyTransparencyWitness } from "./witness.ts";
 
 /** How far the witness vouched for the head: `verified`; `unverified-offline` (tofu-alert, witness unreachable); `no-witness`. */
@@ -107,6 +116,13 @@ export type KtVerifyOptions = {
    * generation's `rootKeyId`), else `KtWitnessRequired { confirm }`.
    */
   acceptRootKeyId?: Uint8Array;
+  /** Witnesses whose cosignatures of the bundle's STH (`bundle.cosigs`) vouch for it (see "Cosigned heads"). */
+  cosigners?: ReadonlyArray<{ id: string; key: SignatureKey }>;
+  /** How many distinct `cosigners` must have cosigned (default 1). */
+  cosigThreshold?: number;
+  /** The oldest cosignature taken (default `KT_COSIG_MAX_AGE_MS`), by `now` (default `Date.now()`). */
+  cosigMaxAgeMs?: number;
+  now?: number;
 };
 
 export type KtResult = {
@@ -122,17 +138,38 @@ export type KtResult = {
   timestamp: number;
 };
 
-/** Whether `policy` may be `strict` with this witness configuration (`KtWitnessRequired { none }` otherwise). */
-export function assertWitnessForMode(mode: VerificationMode, witness: KeyTransparencyWitness | undefined): void {
+/**
+ * Whether `policy` may be `strict` with this witness configuration (`KtWitnessRequired { none }` otherwise): a witness,
+ * or pinned cosigners (`cosigners`, see "Cosigned heads").
+ */
+export function assertWitnessForMode(mode: VerificationMode, witness: KeyTransparencyWitness | undefined, cosigners?: KtVerifyOptions["cosigners"]): void {
   if (mode !== "strict" && mode !== "tofu-alert") throw invalidInput("mode", "type");
-  if (mode === "strict" && witness === undefined) throw ktWitness("none");
+  if (mode === "strict" && witness === undefined && !(Array.isArray(cosigners) && cosigners.length > 0)) throw ktWitness("none");
+}
+
+/** Whether `cosigThreshold` distinct pinned `cosigners` cosigned exactly `sth`, recently enough. */
+function cosigned(sth: SignedSth, o: KtVerifyOptions): boolean {
+  const signers = o.cosigners;
+  if (!Array.isArray(signers) || signers.length === 0) return false;
+  const threshold = o.cosigThreshold ?? 1;
+  if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > signers.length) throw invalidInput("witness", "range");
+  const cosigs = o.bundle.cosigs;
+  if (!Array.isArray(cosigs)) return false;
+  const now = o.now ?? Date.now();
+  const maxAgeMs = o.cosigMaxAgeMs ?? KT_COSIG_MAX_AGE_MS;
+  const seen = new Set<string>();
+  for (const s of signers) {
+    if (seen.has(s.id)) continue;
+    if (cosigs.some((c) => verifyWitnessCosig(sth, c, s.key, { witnessId: s.id, now, maxAgeMs }))) seen.add(s.id);
+  }
+  return seen.size >= threshold;
 }
 
 type Checked = { sth: SignedSth; status: KtStatus; entry: MapEntry };
 
 /** Steps 1–5 of the module comment that do not need the chain: the STH, the witness, the pin, the leaf, the map. */
 async function checkBundle(chain: SigchainName, entity: string, o: KtVerifyOptions, offlineAllowed: () => boolean): Promise<Checked & { offline: boolean }> {
-  assertWitnessForMode(o.verificationMode, o.witness);
+  assertWitnessForMode(o.verificationMode, o.witness, o.cosigners);
   const b = o.bundle;
   if (typeof b !== "object" || b === null || !isSignedSth(b.sth) || b.sth.logId !== o.logId) throw invalidInput("bundle", "format");
   const sth = copySth(b.sth);
@@ -141,10 +178,17 @@ async function checkBundle(chain: SigchainName, entity: string, o: KtVerifyOptio
   if (pin !== undefined && (pin.logId !== o.logId || !isSignedSth(pin.sth))) throw invalidInput("pin", "mismatch");
   if (pin && !sameKey(pin.sth.logKey, sth.logKey)) throw ktSplitView("log-key");
 
-  // 2. The witness, before anything is trusted.
+  // 2. The witness, before anything is trusted: its cosignatures (pinned keys), else its answer.
   let status: KtStatus = "no-witness";
   let offline = false;
-  if (o.witness) {
+  const vouchers = Array.isArray(o.cosigners) && o.cosigners.length > 0;
+  if (vouchers && cosigned(sth, o)) status = "verified";
+  else if (vouchers && !o.witness) {
+    // Pinned cosigners but none vouched (absent, too old) and no witness to ask: not "no-witness", unvouched.
+    if (o.verificationMode === "strict") throw ktWitness("unavailable");
+    offline = true;
+    status = "unverified-offline";
+  } else if (o.witness) {
     let highest: SignedSth | null | undefined;
     try {
       highest = await o.witness.highest(o.logId);
@@ -273,7 +317,7 @@ export async function verifyOrgWithKt(links: readonly SignedLink[], options: Ver
   // The strictest of the caller's mode, the pinned policy and the verified one: a `strict` org needs a witness, and
   // never degrades to `unverified-offline` (the witness is unreachable: fail closed).
   const strict = strictCaller || options.pin?.pinnedPolicy?.verificationMode === "strict" || v.effectivePolicy.verificationMode === "strict" || v.state.policy.verificationMode === "strict";
-  assertWitnessForMode(strict ? "strict" : "tofu-alert", kt.witness);
+  assertWitnessForMode(strict ? "strict" : "tofu-alert", kt.witness, kt.cosigners);
   if (c.offline && strict) throw ktWitness("unavailable");
   confirmWithoutWitness(c, v.firstContact, v.state.rootKeyId, kt);
   return { ...v, ...result(c, kt, pending) };

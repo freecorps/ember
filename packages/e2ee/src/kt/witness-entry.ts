@@ -12,9 +12,13 @@ export {
   KT_WITNESS_TIMEOUT_MS,
   ktWitnessTimeoutMs,
   memoryWitnessStorage,
+  quorumWitness,
   sqlWitnessStorage,
   witnessHttpHandler,
+  type HttpWitnessOptions,
   type KeyTransparencyWitness,
+  type KtQuorumMember,
+  type KtQuorumOptions,
   type KtWitnessEntity,
   type ReferenceWitnessOptions,
   type WitnessCommit,
@@ -25,3 +29,4 @@ export {
   type WitnessSql,
   type WitnessStorage,
 } from "./witness.ts";
+export { KT_COSIG_MAX_AGE_MS, ktPolicyHash, signKtPolicy, signWitnessCosig, verifyKtPolicy, verifyWitnessCosig, type KtSignedPolicy, type WitnessCosig } from "./sth.ts";

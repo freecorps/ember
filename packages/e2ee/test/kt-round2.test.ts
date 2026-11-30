@@ -4,7 +4,7 @@
 // way out. Runs in Node and in workerd (no Node API). The full-size probes are `bench/kt-witness.ts` (not in CI).
 import { describe, expect, it } from "vitest";
 import { generateSigningKeyPair, type SigningKeyPair } from "../src/crypto/index.ts";
-import { KT_LIMITS, ktLinkCost, type KtLimits, type KtSubmission } from "../src/kt/core.ts";
+import { KT_LIMITS, ktLinkBytes, ktLinkCost, type KtLimits, type KtSubmission } from "../src/kt/core.ts";
 import { verifyUserWithKt } from "../src/kt/verify.ts";
 import { ktOnAppend } from "../src/kt/log.ts";
 import { httpWitness, isKtWitnessPolicy, witnessHttpHandler } from "../src/kt/witness.ts";
@@ -43,6 +43,74 @@ function drain(log: TestKtLog, ents: { chain: "user" | "org"; entity: string }[]
 /** What a submission costs the witness (`ktLinkCost`) and how many link rows it read. */
 const costOf = (s: KtSubmission) => s.epochs.reduce((t, e) => t + e.updates.reduce((n, u) => n + u.links.reduce((m, l) => m + ktLinkCost(l), 0), 0), 0);
 const linksOf = (s: KtSubmission) => s.epochs.reduce((t, e) => t + e.updates.reduce((n, u) => n + u.links.length, 0), 0);
+
+const bytesOf = (s: KtSubmission) => s.epochs.reduce((t, e) => t + e.updates.reduce((n, u) => n + u.links.reduce((m, l) => m + ktLinkBytes(l), 0), 0), 0);
+
+/**
+ * Relays a whole backlog submission by submission, counting each epoch's `updates` read (an epoch that does not fit a
+ * submission is never read for it: its recorded cost decides first).
+ */
+async function relayBacklog(log: TestKtLog, witness: { submit(s: KtSubmission): Promise<{ treeSize: number }> }, limits: KtLimits = KT_LIMITS) {
+  const reads = new Map<number, number>();
+  const updates = log.updates.bind(log);
+  log.updates = (i) => (reads.set(i, (reads.get(i) ?? 0) + 1), updates(i));
+  const subs: KtSubmission[] = [];
+  let size = 0;
+  for (let sub = log.submission(size, limits); sub; sub = log.submission(size, limits)) {
+    subs.push(sub);
+    size = (await witness.submit(sub)).treeSize;
+  }
+  log.updates = updates;
+  return { subs, reads, size };
+}
+
+describe("#203: backlogs past one submission (> 4,096 links), relayed incrementally", () => {
+  it("5,000 classic links in one window: many batches, many submissions, each within its cost and bytes; epochs read once", async () => {
+    const u = ktUser("big");
+    grow(u, 5000);
+    const log = newLog("users");
+    log.setLinks("user", "big", 1, u.chain);
+    const batches = drain(log, [user$("big")], T0);
+    expect(batches.every((b) => b.blocked.length === 0)).toBe(true);
+    expect(batches.length).toBeGreaterThan(4);
+    const epochs = log.state()!.treeSize;
+    // Every epoch carries its links' cost and bytes (outside the leaf hash).
+    for (let i = 0; i < epochs; i++) expect(log.epoch(i)).toMatchObject({ cost: expect.any(Number), bytes: expect.any(Number) });
+    const { witness } = newWitness();
+    const { subs, reads, size } = await relayBacklog(log, witness);
+    expect(subs.length).toBeGreaterThan(1);
+    expect(subs.reduce((t, x) => t + linksOf(x), 0)).toBe(u.chain.length);
+    expect(subs.reduce((t, x) => t + costOf(x), 0)).toBeGreaterThan(KT_LIMITS.costPerSubmission);
+    for (const x of subs) {
+      expect(costOf(x)).toBeLessThanOrEqual(KT_LIMITS.costPerSubmission);
+      expect(bytesOf(x)).toBeLessThanOrEqual(KT_LIMITS.submissionBytes);
+    }
+    // No epoch's updates (nor links) read for a submission it did not go into.
+    expect([...reads.values()].every((n) => n === 1)).toBe(true);
+    expect(reads.size).toBe(epochs);
+    expect(size).toBe(epochs);
+    expect(log.entry("user", "big")?.latestSeq).toBe(u.chain.length);
+  }, 120_000);
+
+  it("pq-hybrid links past costPerSubmission (10 per signature): the same, under a witness's lower cost bound", async () => {
+    const u = makeUser("pq", "pq-hybrid");
+    grow(u, 300, u.master);
+    const log = newLog("users");
+    log.setLinks("user", "pq", 1, u.chain);
+    // No IdP here (`makeUser`'s init carries no assertion): the batch and the witness take it as is.
+    for (let pending = [user$("pq")], i = 0; pending.length > 0 && i < 500; i++) pending = log.publish(pending, T0 + i, { admission: {} }).pending as typeof pending;
+    const total = u.chain.reduce((t, l) => t + ktLinkCost(l), 0);
+    expect(total).toBeGreaterThan(KT_LIMITS.costPerSubmission);
+    // A witness bounded lower than the install: the relay composes under its bound (`ktHardenedLimits`).
+    const limits: KtLimits = { ...KT_LIMITS, costPerSubmission: 2048, costPerEpoch: 1024 };
+    const { witness } = newWitness({ idpKeys: {}, limits: { costPerSubmission: 2048 } });
+    const { subs, reads } = await relayBacklog(log, witness, limits);
+    expect(subs.length).toBeGreaterThan(2);
+    for (const x of subs) expect(costOf(x)).toBeLessThanOrEqual(2048);
+    expect([...reads.values()].every((n) => n === 1)).toBe(true);
+    expect((await witness.highest("users"))!.treeSize).toBe(log.state()!.treeSize);
+  }, 120_000);
+});
 
 describe("NB1 / NB2: what a submission reads and what the witness verifies are bounded, whatever the chains' lengths", () => {
   it("K long chains in one batch window: every submission within its cost (reads and CPU), all admitted", async () => {
