@@ -374,7 +374,10 @@ export type ReferenceWitnessOptions = {
    * comment). Its public key is what clients (`httpWitness({ witnessKey })`) and the install (`kt.witnessKey`) pin.
    */
   witnessKey?: { suite: SignatureSuite; secretKey: Uint8Array };
-  /** How long a cosignature of an unchanged head is served before a fresh one is signed (default 60 s; capped at `KT_COSIG_MAX_AGE_MS`). */
+  /**
+   * How long a cosignature of an unchanged head is served before a fresh one is signed (default 60 s; capped at
+   * `KT_COSIG_SERVE_MAX_MS`, half of `KT_COSIG_MAX_AGE_MS`: what a client takes keeps that much life left for relays).
+   */
   cosigRefreshMs?: number;
 };
 
@@ -417,8 +420,9 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
   const wpub: SignatureKey | undefined = wkey ? { suite: wkey.suite, publicKey: signingPublicKey(wkey.suite, wkey.secretKey) } : undefined;
   const rawRefresh = o.cosigRefreshMs ?? 60_000;
   if (!Number.isSafeInteger(rawRefresh) || rawRefresh < 0) throw invalidInput("witness", "range");
-  // Never serve a cached cosignature whose age at read time would exceed the client max age (`KT_COSIG_MAX_AGE_MS`).
-  const refresh = Math.min(rawRefresh, KT_COSIG_MAX_AGE_MS);
+  // Never serve a cached cosignature past half the client max age: a relay that reads it still has at least half of
+  // its life to bundle it and to read the next one before it expires.
+  const refresh = Math.min(rawRefresh, KT_COSIG_SERVE_MAX_MS);
   // The latest cosignature served per log (a fresh one past `refresh`): one signature per head and interval, not per read.
   const served = new Map<string, WitnessCosig>();
   const cosign = (sth: SignedSth, at: number): WitnessCosig => signWitnessCosig(sth, { witnessId, key: wkey!, timestamp: at });
@@ -1170,6 +1174,9 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
     },
   };
 }
+
+/** The oldest cosignature the reference witness serves (a fresh one past it): half of `KT_COSIG_MAX_AGE_MS`, 5 minutes. */
+export const KT_COSIG_SERVE_MAX_MS = KT_COSIG_MAX_AGE_MS / 2;
 
 /** The relay's default timeout per witness call: a submission's verification (`costPerSubmission`) with a wide margin. */
 export const KT_WITNESS_TIMEOUT_MS = ktWitnessTimeoutMs(KT_LIMITS.costPerSubmission);

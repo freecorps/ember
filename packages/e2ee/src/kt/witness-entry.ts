@@ -8,6 +8,7 @@ export {
   entityVersion,
   httpWitness,
   isKtWitnessPolicy,
+  KT_COSIG_SERVE_MAX_MS,
   KT_WITNESS_AUTH_HEADER,
   KT_WITNESS_TIMEOUT_MS,
   ktWitnessTimeoutMs,

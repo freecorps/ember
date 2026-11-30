@@ -11,7 +11,7 @@ import { consistencyBetween, KT_LIMITS, KT_WITNESS_MAX_BODY_BYTES, ktUpdateBytes
 import { createKtGossip, ktGossipChannel, ktGossipChannelName, type KtGossipTransport } from "../src/kt/gossip.ts";
 import { KT_COSIG_MAX_AGE_MS, ktPolicyHash, signKtPolicy, signWitnessCosig, verifyKtPolicy, verifyWitnessCosig, type SignedSth, type WitnessCosig } from "../src/kt/sth.ts";
 import { verifyUserWithKt } from "../src/kt/verify.ts";
-import { createReferenceWitness, httpWitness, memoryWitnessStorage, quorumWitness, witnessHttpHandler, type KeyTransparencyWitness, type KtQuorumMember } from "../src/kt/witness.ts";
+import { createReferenceWitness, httpWitness, KT_COSIG_SERVE_MAX_MS, memoryWitnessStorage, quorumWitness, witnessHttpHandler, type KeyTransparencyWitness, type KtQuorumMember } from "../src/kt/witness.ts";
 import { pub, signer } from "./chains.ts";
 import { rejectsWith } from "./helpers.ts";
 import { idpKeys, ktUser, newLog, ScriptedLog, T0 } from "./kt-world.ts";
@@ -646,18 +646,19 @@ describe("the review of PR #208, third round (unit)", () => {
     expect(() => quorumWitness(t.members, { threshold: 2, timeoutMs: 1.5 })).toThrow();
   });
 
-  it("createReferenceWitness caps cosigRefreshMs at KT_COSIG_MAX_AGE_MS so cached cosigs never expire on read", async () => {
+  it("createReferenceWitness caps cosigRefreshMs at KT_COSIG_SERVE_MAX_MS (half the client max age): what it serves keeps half its life", async () => {
     const wk = generateSigningKeyPair("classic");
     const clock = { now: T0 };
     const { witness } = keyedWitness("w1", wk, clock, { cosigRefreshMs: 24 * 60 * 60_000 });
     const { log } = directory();
     const first = await witness.submitCosigned!(log.log.submission(0)!);
     expect(first.cosig!.timestamp).toBe(T0);
-    // Just before KT_COSIG_MAX_AGE_MS: cached cosignature is still fresh and reused.
-    clock.now = T0 + KT_COSIG_MAX_AGE_MS - 1;
+    // Just before KT_COSIG_SERVE_MAX_MS: the cached cosignature is reused.
+    expect(KT_COSIG_SERVE_MAX_MS).toBe(KT_COSIG_MAX_AGE_MS / 2);
+    clock.now = T0 + KT_COSIG_SERVE_MAX_MS - 1;
     expect((await witness.highestCosigned!("users"))!.cosig!.timestamp).toBe(T0);
-    // At KT_COSIG_MAX_AGE_MS: witness signs a fresh cosignature rather than serving an expired one.
-    clock.now = T0 + KT_COSIG_MAX_AGE_MS;
+    // At KT_COSIG_SERVE_MAX_MS: a fresh one, never one with less than half its life left.
+    clock.now = T0 + KT_COSIG_SERVE_MAX_MS;
     const refreshed = await witness.highestCosigned!("users");
     expect(refreshed!.cosig!.timestamp).toBe(clock.now);
     expect(verifyWitnessCosig(refreshed!.sth, refreshed!.cosig, pub(wk), { witnessId: "w1", now: clock.now, maxAgeMs: KT_COSIG_MAX_AGE_MS })).toBe(true);

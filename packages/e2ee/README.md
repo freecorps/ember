@@ -509,7 +509,8 @@ await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
   witness's (lowered) bounds is reported as `config` (`costPerSubmission`, `maxBodyBytes`, `updatesPerEpoch`,
   `linksPerUpdate`) in `kt.status`, after the prefix that fits, never POSTed.
 - A pinned witness's cosignature of an idle log's head is refreshed every `kt.cosigRefreshMs` (default 5 minutes, 0:
-  off), so the bundled cosignatures never expire while nothing is published. A policy is kept per witness id, URL and
+  off), and always a minute before the kept one expires, so the bundled cosignatures never expire while nothing is
+  published (the reference witness never serves one older than `KT_COSIG_SERVE_MAX_MS`, half the clients' max age). A policy is kept per witness id, URL and
   pinned key: pinning another key starts over.
 
 ### The install and its witness: one configuration, both sides

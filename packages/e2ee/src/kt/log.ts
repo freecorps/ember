@@ -237,8 +237,6 @@ export const KT_SUBMIT_BUDGET_MS = 30_000;
 export const KT_COSIG_REFRESH_MS = KT_COSIG_MAX_AGE_MS / 2;
 /** How long before a kept cosignature expires its refresh runs (time to get the next one): 1 minute. */
 const COSIG_REFRESH_MARGIN_MS = KT_COSIG_MAX_AGE_MS / 10;
-/** The soonest a refresh runs again (a witness still serving an old cosignature is not asked in a loop): 15 s. */
-const COSIG_REFRESH_FLOOR_MS = 15_000;
 /** The install's cosignature refresh interval (0: off; clamped to [1 s, `KT_COSIG_MAX_AGE_MS`]). */
 const cosigRefreshOf = (cfg: KtConfig | undefined): number => {
   const ms = cfg?.cosigRefreshMs;
@@ -1598,10 +1596,13 @@ export const ktFunctions = {
       const refreshMs = cosigRefreshOf(configOf(c));
       const willRefresh = Boolean(w.key && refreshMs > 0 && got && caughtUp);
       // The kept cosignature expires at its SIGNING time + `KT_COSIG_MAX_AGE_MS` (a witness may serve a cached one, already
-      // old): the next refresh runs `COSIG_REFRESH_MARGIN_MS` before that, never later than `refreshMs`, never sooner
-      // than `COSIG_REFRESH_FLOOR_MS` (a witness that keeps serving an old one is asked again slowly, not in a loop).
+      // old): the next refresh runs `COSIG_REFRESH_MARGIN_MS` before that, never later than `refreshMs`. One already
+      // inside the margin (a witness that served an old cached one) is read again AT its expiry, when a witness must
+      // sign a fresh one (the reference witness never serves one past half its life, `KT_COSIG_SERVE_MAX_MS`), never
+      // sooner than 1 s (no loop).
       const keptCosig = (cosig as { cosig?: WitnessCosig }).cosig;
-      const refreshIn = keptCosig ? Math.max(Math.min(refreshMs, COSIG_REFRESH_FLOOR_MS), Math.min(refreshMs, keptCosig.timestamp + KT_COSIG_MAX_AGE_MS - COSIG_REFRESH_MARGIN_MS - c.now)) : refreshMs;
+      const untilExpiry = keptCosig ? keptCosig.timestamp + KT_COSIG_MAX_AGE_MS - c.now : Infinity;
+      const refreshIn = Math.min(refreshMs, Math.max(1000, untilExpiry - COSIG_REFRESH_MARGIN_MS >= 1000 ? untilExpiry - COSIG_REFRESH_MARGIN_MS : untilExpiry));
       // `config` judged under a policy (read now, or kept because `/policy` failed: the witness may fix it) is re-read
       // with backoff; `config` without one (no secret, a bad URL) waits for the operator.
       const needsBackoff = o.status === "unavailable" || o.status === "refused" || o.status === "diverged" || (o.status === "config" && (o.policy !== undefined || o.policyFailed === true)) || noPolicy;
