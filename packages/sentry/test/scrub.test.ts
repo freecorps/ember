@@ -239,4 +239,20 @@ describe("E2EE scrubbing at ingest", () => {
     // The per-input bound above is the linearity check; the test as a whole gets room for a machine running every
     // workspace's suite at once (`bun run check`: ~17× slower here than alone, where it takes ~3 s).
   }, 60_000);
+
+  it("a key is classified by its decoded name too: an escaped _bi_ or _e2ee key never lets its value through (CodeRabbit r4733881543)", () => {
+    const out = scrubE2ee({
+      extra: {
+        doc: { "_bi%5Femail": "EQHASH01", "%5Fbi_cpf": "EQHASH02", "\\u005fbi_x": "EQHASH03", "_BI%5FUpper": "EQHASH04", "&#95;bi_y": "EQHASH05" },
+        enc: { "%5Fe2ee": { not: "an envelope", body: "SEALEDBODY1" }, "\\u005f\\u005fe2ee": 1, other: "kept" },
+        inner: { "%5F%5Fe2ee": 1, ct: "SEALEDBODY2" },
+      },
+    }) as { extra: Record<string, Record<string, unknown> | string> };
+    const json = JSON.stringify(out);
+    for (const s of ["EQHASH0", "SEALEDBODY"]) expect(json.includes(s), s).toBe(false);
+    expect(out.extra.doc).toEqual({ "_bi%5Femail": "[Filtered]", "%5Fbi_cpf": "[Filtered]", "\\u005fbi_x": "[Filtered]", "_BI%5FUpper": "[Filtered]", "&#95;bi_y": "[Filtered]" });
+    // A decoded `__e2ee` key marks an envelope: the whole object goes.
+    expect(out.extra.enc).toBe("[e2ee]");
+    expect(out.extra.inner).toBe("[e2ee]");
+  });
 });

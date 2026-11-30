@@ -147,6 +147,9 @@ function scrubPlain(x: string): string {
   return s;
 }
 
+/** A key's name for the checks: lower case, its ASCII escapes decoded when it has any (`normalize`). */
+const keyName = (k: string): string => (ESCAPES.test(k) ? normalize(k) : k).toLowerCase();
+
 function scrubValue(x: unknown, depth: number): unknown {
   if (typeof x === "string") return scrubString(x);
   if (typeof x !== "object" || x === null) return x;
@@ -156,13 +159,16 @@ function scrubValue(x: unknown, depth: number): unknown {
   const json = (x as { toJSON?: unknown }).toJSON;
   if (typeof json === "function") return scrubValue((json as () => unknown).call(x), depth + 1);
   const keys = Object.keys(x);
-  if (keys.some((k) => k.toLowerCase() === "__e2ee")) return E2EE_REDACTED;
+  // Keys are classified by their decoded name too (`_bi%5Femail`, `\u005fe2ee`, `&#95;bi_`): what a reader that
+  // decodes the key would see (CodeRabbit r4733881543).
+  const names = keys.map(keyName);
+  if (names.some((k) => k === "__e2ee")) return E2EE_REDACTED;
   const out: Record<string, unknown> = {};
-  for (const k of keys) {
+  keys.forEach((k, i) => {
     const v = (x as Record<string, unknown>)[k];
-    const lower = k.toLowerCase();
-    out[scrubString(k)] = lower === "_e2ee" ? E2EE_REDACTED : lower.startsWith("_bi_") ? FILTERED : scrubValue(v, depth + 1);
-  }
+    const name = names[i]!;
+    out[scrubString(k)] = name === "_e2ee" ? E2EE_REDACTED : name.startsWith("_bi_") ? FILTERED : scrubValue(v, depth + 1);
+  });
   return out;
 }
 
