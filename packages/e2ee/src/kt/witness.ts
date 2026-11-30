@@ -439,7 +439,12 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
   }
   // The policy's revision: bumped (in storage) when what it states changes; cached by hash between calls.
   let meta: PolicyMeta | null = null;
-  async function published(maxBodyBytes?: number): Promise<KtWitnessPolicy> {
+  // The body limit the HTTP handler last published (`signedPolicy({ maxBodyBytes })`): a call without one (`policy()`
+  // in process) states the same, so reads of either kind never flip the hash (and the revision) back and forth.
+  let servedMax: number | undefined;
+  async function published(given?: number): Promise<KtWitnessPolicy> {
+    if (given !== undefined) servedMax = given;
+    const maxBodyBytes = given ?? servedMax;
     const { revision: _r, issuedAt: _i, ...base } = policy;
     const p: KtWitnessPolicy = { ...base, idpKeyIds: { ...policy.idpKeyIds }, ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}), revision: 0 };
     const hash = ktPolicyHash(p, witnessId, wpub);

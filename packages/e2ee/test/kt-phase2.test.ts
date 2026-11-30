@@ -865,3 +865,22 @@ describe("the review of PR #208, fourth round (unit)", () => {
     ).toBe("verified");
   });
 });
+
+describe("the review of PR #208, sixth round (unit)", () => {
+  it("the policy's revision is stable whether it is read over HTTP (with the handler's maxBodyBytes) or in process", async () => {
+    const storage = memoryWitnessStorage();
+    const wk = generateSigningKeyPair("classic");
+    const w = createReferenceWitness({ storage, now: () => T0, idpKeys, witnessId: "w1", witnessKey: signer(wk) });
+    const http = via(witnessHttpHandler(w, { allowAnySubmitter: true }), { key: wk, id: "w1" });
+    const first = await http.policy!();
+    for (let i = 0; i < 3; i++) {
+      expect(await w.policy!()).toMatchObject({ revision: first.revision, maxBodyBytes: KT_WITNESS_MAX_BODY_BYTES });
+      expect((await http.policy!()).revision).toBe(first.revision);
+    }
+    // What it states changes (another body limit): one new revision, then stable again.
+    const smaller = via(witnessHttpHandler(w, { allowAnySubmitter: true, maxBodyBytes: 1024 * 1024 }), { key: wk, id: "w1" });
+    const next = await smaller.policy!();
+    expect(next.revision).toBe(first.revision + 1);
+    expect((await w.policy!()).revision).toBe(next.revision);
+  });
+});
