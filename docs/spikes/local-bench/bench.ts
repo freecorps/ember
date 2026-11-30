@@ -545,7 +545,13 @@ try {
   // The file merges blocks of many runs (`<backend>#<ROUND>`): a run without Convex keeps the Convex setup the file
   // already names (the blocks still in it were produced with it), and every scenario records its own setup below.
   const prev = (ev.meta ?? {}) as Record<string, unknown>;
-  ev.meta = { lastRun, runtime: `bun ${Bun.version}`, machine: machine(), cpu: cpus()[0]?.model, durationMs: DUR, convexBinary: want.includes("convex") ? convexBin : (prev.convexBinary ?? null), convexKnobs: want.includes("convex") ? convexKnobs : (prev.convexKnobs ?? null), convexClient: "convex@1.49.0" };
+  // `lastRun` and `machine` describe the file's first session (the Convex comparison) unless this run includes Convex;
+  // each block's own session is in `sessions` (key = `<backend>[#ROUND]`), so a later Ember-only round never certifies
+  // the Convex blocks as measured then.
+  const keys = want.map((n) => n + (ROUND ? `#${ROUND}` : ""));
+  const sessions = { ...((prev.sessions as Record<string, string> | undefined) ?? {}), ...Object.fromEntries(keys.map((k) => [k, lastRun])) };
+  const fresh = want.includes("convex") || prev.lastRun === undefined;
+  ev.meta = { lastRun: fresh ? lastRun : prev.lastRun, sessions, runtime: `bun ${Bun.version}`, machine: fresh ? machine() : prev.machine, cpu: cpus()[0]?.model, durationMs: DUR, convexBinary: want.includes("convex") ? convexBin : (prev.convexBinary ?? null), convexKnobs: want.includes("convex") ? convexKnobs : (prev.convexKnobs ?? null), convexClient: "convex@1.49.0" };
   say("meta:", ev.meta);
   for (const b of backends) {
     const key = b.name + (ROUND ? `#${ROUND}` : "");
