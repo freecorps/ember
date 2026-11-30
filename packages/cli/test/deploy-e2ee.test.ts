@@ -33,7 +33,7 @@ type Kind = "downgrade" | "field" | "encrypt" | "remove";
  * The Worker's admin API: `org:acme` refuses with `kind` unless the flag that relaxes it was sent. `caps`: what the
  * capabilities endpoint says (`e2ee`: the deployed schema has `.e2ee()`; `down`: it answers 503).
  */
-function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disabled?: boolean } = {}) {
+function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disabled?: boolean; failShard?: string } = {}) {
   const asked: Array<{ shard: string; e2eeAllow?: { migration?: boolean; downgrade?: boolean } }> = [];
   const seen = { capabilities: 0 };
   const handle = async (url: URL, init?: RequestInit): Promise<Response> => {
@@ -44,6 +44,7 @@ function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disa
     if (url.pathname !== "/api/_ember/preflight") return new Response("not found", { status: 404 });
     const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string }; e2eeAllow?: { migration?: boolean; downgrade?: boolean } };
     asked.push({ shard: body.shard, ...(body.e2eeAllow ? { e2eeAllow: body.e2eeAllow } : {}) });
+    if (body.shard === caps.failShard) return new Response("shard unavailable", { status: 500 });
     const relaxed = kind === "downgrade" ? body.e2eeAllow?.downgrade : kind === "field" ? body.e2eeAllow?.migration : false;
     const reason =
       kind === "downgrade"
@@ -64,7 +65,7 @@ function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disa
 }
 
 let n = 0;
-function setup(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disabled?: boolean } = {}, prod: Record<string, unknown> = {}) {
+function setup(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disabled?: boolean; failShard?: string } = {}, prod: Record<string, unknown> = {}) {
   const cf = fakeAccount();
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
@@ -125,6 +126,19 @@ describe("ember deploy: the .e2ee() guard", () => {
     expect(t.rt.asked.every((a) => a.e2eeAllow?.downgrade === true)).toBe(true);
     expect(t.allowVar(from)).toEqual({ type: "plain_text", name: "EMBER_E2EE_ALLOW", text: `${S2}:downgrade` });
     expect(t.lines).toContain("  e2ee: 3 shard(s) accept the .e2ee() changes (--allow-e2ee-downgrade)");
+  });
+
+  it("a shard that cannot be asked: the deploy goes on, with a loud coverage warning (it fails closed when it wakes)", async () => {
+    const t = setup(null, { failShard: "org:beta" });
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme", "org:beta");
+    const from = t.cf.calls.length;
+    const r = await t.go(S2, { adminToken: "tok" });
+    expect(r.e2ee?.unchecked.map((u) => u.shard)).toEqual(["org:beta"]);
+    expect(t.uploads(from).length).toBeGreaterThan(0);
+    expect(t.lines.some((l) => l.startsWith("  warning: e2ee deploy guard: org:beta not checked"))).toBe(true);
+    expect(t.lines).toContainEqual(expect.stringMatching(/^ {2}WARNING: e2ee deploy guard checked 2 of 3 shard\(s\); 1 not checked \(above\)\. Deploying anyway: .*MigrationRefused.*ember deploy --preflight --env prod/));
+    expect(t.lines).toContain("  e2ee: 2 shard(s) accept the .e2ee() changes");
   });
 
   it("another .e2ee() refusal is E2eeMigrationError, relaxed by --allow-e2ee-migration", async () => {

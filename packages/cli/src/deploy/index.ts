@@ -539,7 +539,17 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       if (e2eeReport.tooOld) notChecked("the deployed runtime has no preflight endpoint");
       for (const u of e2eeReport.unchecked) log(u.shard === "*" ? `  warning: e2ee deploy guard not checked (${u.error}); each shard still refuses an .e2ee() change over its documents when it wakes` : `  warning: e2ee deploy guard: ${u.shard} not checked: ${u.error}`);
       throwE2eeRefusals(e2eeReport, env.name);
-      if (!e2eeReport.tooOld && e2eeReport.shards > 0) log(`  e2ee: ${e2eeReport.shards} shard(s) accept the .e2ee() changes${e2eeFlags.migration || e2eeFlags.downgrade ? ` (${[e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean).join(" ")})` : ""}`);
+      // Incomplete coverage does not stop the deploy (an unreachable shard would block every deploy), but it is
+      // said loudly: those shards fail closed, refusing the schema when they wake (MigrationRefused, out of service
+      // until a deploy that fixes it), never running it over their documents.
+      const missed = e2eeReport.unchecked.filter((u) => u.shard !== "*");
+      // `shards`: those asked; a shard outside the registry catalog was not asked (still listed as not checked).
+      const total = e2eeReport.shards + missed.filter((u) => u.error === "not in the registry catalog").length;
+      const accepted = total - missed.length;
+      if (missed.length) {
+        log(`  WARNING: e2ee deploy guard checked ${accepted} of ${total} shard(s); ${missed.length} not checked (above). Deploying anyway: a shard among them whose documents refuse the .e2ee() change stops with MigrationRefused when it wakes, until a deploy that fixes it. Ask them with \`ember deploy --preflight --env ${env.name}\` once they answer.`);
+      }
+      if (!e2eeReport.tooOld && accepted > 0) log(`  e2ee: ${accepted} shard(s) accept the .e2ee() changes${e2eeFlags.migration || e2eeFlags.downgrade ? ` (${[e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean).join(" ")})` : ""}`);
     }
   }
   let authUrl: string | null = null;
