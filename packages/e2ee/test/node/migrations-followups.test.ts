@@ -1,0 +1,444 @@
+// #203, PR 7 follow-ups of `ember e2ee migrate`, over the real engine (`emberTest`, node:sqlite):
+// - the server-side runner deletes the sealed objects it stored for a document whose write was not committed (a
+//   conflict, a step that failed): no orphan in R2 until the GC;
+// - the runners write `EMBERF2` (`sealFileBytes`, the File DEK in the payload's `E2eeFileRef`) wherever the schema
+//   holds a reference, rotate a reference's File DEK on every re-seal, upgrade an `EMBERF1` bare id where a reference
+//   fits, decrypt a reference only where a bare id fits, and fail closed on a blob whose format does not fit its field;
+// - N3: a proofless scope grant whose wrap cannot unwrap under any key, or that names an epoch no older generation
+//   published, no longer halts the run; `grants.drop` drops one grant by gid without `--all-documents`.
+import { makeFunctionReference, makeIdMicros } from "@freecorps/ember-server";
+import { describe, expect, it } from "vitest";
+import { generateSigningKeyPair } from "../../src/crypto/index.ts";
+import { sign } from "../../src/crypto/ed25519.ts";
+import { envelopeContext, openEnvelope, sealEnvelope, unwrapDek } from "../../src/envelope-crypto.ts";
+import type { E2eeEnvelope } from "../../src/envelope.ts";
+import { fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileRef } from "../../src/files.ts";
+import { createGrant, parseGrant, type SignedGrant } from "../../src/grants.ts";
+import { E2eeKeyring, newScopeSecret, scopePublicKey } from "../../src/keys.ts";
+import type { KtResult } from "../../src/kt/verify.ts";
+import { openFileBlob, runClientMigration, sealFileBlob, type ClientMigrationOptions, type E2eeMigrationStatus, type TrustedOrgChain } from "../../src/migrations.ts";
+import { collectSigchainPages, linkRef, signingKeyId, verifyOrgSigchain, type SigchainPage, type SignedLink } from "../../src/sigchain.ts";
+import { append, memberKey, pub, signer } from "../chains.ts";
+import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
+
+const enc = new TextEncoder();
+type Vault = { _id: string; title?: string; doc?: E2eeFileRef; either?: string | E2eeFileRef; plain?: string; _e2ee?: E2eeEnvelope };
+type Note = { _id: string; _e2ee?: E2eeEnvelope };
+
+const status = (w: MigrationWorld, direction: string, table = "vault") => w.as("ana").query(w.api.mig("status"), { table, direction } as never, ORG as never) as Promise<E2eeMigrationStatus>;
+const all = (w: MigrationWorld) => w.as("ana").query(w.api.vault.all!, {} as never, ORG as never) as Promise<Vault[]>;
+const get = (w: MigrationWorld, id: string) => w.as("ana").query(w.api.vault.get!, { id } as never, ORG as never) as Promise<Vault | null>;
+const insert = (w: MigrationWorld, doc: Record<string, unknown>, id?: string) => w.as("ana").mutation(w.api.vault.insert!, { doc, ...(id ? { id } : {}) } as never, ORG as never) as Promise<string>;
+const putFile = (w: MigrationWorld, bytes: Uint8Array, sealed = false) => w.transport().action("mig:writeFile", { bytes, sealed }) as Promise<string>;
+const readFile = async (w: MigrationWorld, id: string) => new Uint8Array(((await w.transport().action("mig:readFile", { id })) as Uint8Array | null)!);
+/** An `EMBERF2` object uploaded as a client would (`sealFileBytes`), and its reference. */
+async function upload(w: MigrationWorld, bytes: Uint8Array, meta: { name?: string; type?: string } = {}): Promise<E2eeFileRef> {
+  const s = await sealFileBytes(bytes);
+  return fileRef(s.file, { storageId: await putFile(w, s.sealed, true), sha256: s.sha256 }, meta);
+}
+/** The shard's `_files` rows (id, refcount): what is stored in R2 and who references it. */
+const fileRows = (w: MigrationWorld) =>
+  (w.t.engine("org:acme") as unknown as { driver: { exec(sql: string): { rows: Array<{ id: string; refcount: number }> } } }).driver.exec(`SELECT "id", "refcount" FROM "_files"`).rows;
+/** Objects stored since `before` that nothing references (what a runner left behind). */
+const orphansSince = (w: MigrationWorld, before: Set<string>) => fileRows(w).filter((r) => !before.has(r.id) && Number(r.refcount) < 1);
+const ids = (w: MigrationWorld) => new Set(fileRows(w).map((r) => r.id));
+const kt = (gen = 1): (() => Promise<KtResult>) => async () => ({ ktStatus: "verified", entry: { chainGen: gen, latestSeq: 1 << 20 }, timestamp: Date.now() }) as unknown as KtResult;
+const headOf = (o: TrustedOrgChain) => ({ chainGen: o.state.chainGen, seq: o.state.seq });
+
+async function runner(w: MigrationWorld, direction: ClientMigrationOptions["direction"], extra: Partial<ClientMigrationOptions> = {}) {
+  const org = await w.serverOrg();
+  return runClientMigration({
+    transport: w.transport(),
+    module: "mig",
+    manifest: w.manifest,
+    table: "vault",
+    direction,
+    keyring: w.keyring(),
+    org,
+    refreshOrg: () => w.serverOrg(),
+    minHead: headOf(org),
+    shard: "org:acme",
+    legacy: { signer: signer(w.ana.master), verifyKt: kt(), timeoutMs: 2000, intervalMs: 5 },
+    ...extra,
+  });
+}
+
+/** Runs the shard's scheduled jobs one at a time until `until()` holds (bounded). */
+async function stepUntil(w: MigrationWorld, until: () => Promise<boolean>) {
+  for (let i = 0; i < 200 && !(await until()); i++) {
+    const next = w.t.scheduled()[0];
+    if (!next) break;
+    await w.t.runScheduled(next.id);
+  }
+}
+
+const openHpke = async (w: MigrationWorld, d: Vault) =>
+  (await openEnvelope({ doc: { shard: "org:acme", table: "vault", docId: d._id }, envelope: d._e2ee, key: { wkm: "hpke-x25519", secretKey: w.hpkeSecret() }, expect: { scope: "org:acme", wkm: "hpke-x25519" } })).fields as Omit<Vault, "_id" | "_e2ee">;
+const openScope = async (w: MigrationWorld, d: Vault, epoch: number) =>
+  (await openEnvelope({ doc: { shard: "org:acme", table: "vault", docId: d._id }, envelope: d._e2ee, key: { wkm: "scope-aes-gcm", scopeKey: w.keyring().scopeKey(w.ref(epoch))! }, expect: { scope: "org:acme", wkm: ["scope-aes-gcm"] } })).fields as Omit<Vault, "_id" | "_e2ee">;
+const sealKey = (w: MigrationWorld, epoch: number) => ({ wkm: "scope-aes-gcm" as const, scopeKey: w.keyring().scopeKey(w.ref(epoch))! });
+
+/** A vault document a member sealed (scope-aes-gcm, `epoch`): `fields` as given, `files` its file ids. */
+async function sealedVault(w: MigrationWorld, epoch: number, make: (seal: (d: { shard: string; table: string; docId: string }, f: Record<string, unknown>) => Promise<E2eeEnvelope>, docId: string) => Promise<{ fields: Record<string, unknown>; files: string[] }>) {
+  const id = makeIdMicros("vault", Date.now() * 1000 + Math.floor(Math.random() * 1000), Math.random);
+  const doc = { shard: "org:acme", table: "vault", docId: id };
+  const seal = (d: typeof doc, fields: Record<string, unknown>) => sealEnvelope({ doc: d, scope: "org:acme", epoch, key: sealKey(w, epoch), fields });
+  const { fields, files } = await make(seal, id);
+  const env = await sealEnvelope({ doc, scope: "org:acme", epoch, key: sealKey(w, epoch), fields, files });
+  await insert(w, { _e2ee: env }, id);
+  return id;
+}
+
+describe("#203: EMBERF2 in the server-side encrypt (zero-access, path A)", () => {
+  it("a reference in clear gets a NEW File DEK and object; a bare id where a reference fits becomes one; a bare v.file() stays EMBERF1", async () => {
+    const w = await migrationWorld();
+    const report = enc.encode("%PDF-1.7 the quarterly report");
+    const refIn = await upload(w, report, { name: "q3.pdf", type: "application/pdf" });
+    const a = await insert(w, { title: "a", doc: refIn });
+    const b = await insert(w, { title: "b", either: await putFile(w, enc.encode("either in clear")) });
+    const c = await insert(w, { title: "c", plain: await putFile(w, enc.encode("bare in clear")) });
+    const before = ids(w);
+    await w.as("ana").mutation(w.api.mig("start"), { table: "vault", direction: "encrypt" } as never, ORG as never);
+    await w.t.finishScheduled();
+    expect(await status(w, "encrypt")).toMatchObject({ state: "done", changed: 3 });
+
+    const fa = await openHpke(w, (await get(w, a))!);
+    const ref = fa.doc!;
+    // Rotated: a new object under a new key and file id (the old key was in clear on the server); its name and type kept.
+    expect(ref).toMatchObject({ v: 1, name: "q3.pdf", type: "application/pdf", size: report.length });
+    expect(ref.id).not.toBe(refIn.id);
+    expect(ref.key).not.toEqual(refIn.key);
+    expect(ref.fid).not.toEqual(refIn.fid);
+    const blobA = await readFile(w, ref.id);
+    expect(sealedFileFormat(blobA)).toBe("EMBERF2");
+    expect(await openFileBytes(blobA, ref)).toEqual(report);
+    await expect(openFileBytes(blobA, { ...refIn, id: ref.id, sha256: ref.sha256 })).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
+    expect((await get(w, a))!._e2ee!.files).toEqual([ref.id]);
+
+    const fb = await openHpke(w, (await get(w, b))!);
+    expect(typeof fb.either).toBe("object");
+    const rb = fb.either as E2eeFileRef;
+    expect(sealedFileFormat(await readFile(w, rb.id))).toBe("EMBERF2");
+    expect(new TextDecoder().decode(await openFileBytes(await readFile(w, rb.id), rb))).toBe("either in clear");
+
+    const fc = await openHpke(w, (await get(w, c))!);
+    expect(typeof fc.plain).toBe("string");
+    const blobC = await readFile(w, fc.plain!);
+    expect(sealedFileFormat(blobC)).toBe("EMBERF1");
+    const opened = await openFileBlob(blobC, { doc: { shard: "org:acme", table: "vault", docId: c }, field: "plain", ordinal: 0 }, async (doc, envelope) => (await openEnvelope({ doc, envelope, key: { wkm: "hpke-x25519", secretKey: w.hpkeSecret() }, expect: { scope: "org:acme", wkm: "hpke-x25519" } })).fields);
+    expect(new TextDecoder().decode(opened)).toBe("bare in clear");
+    // Every object stored is referenced (the originals in clear lost theirs: the GC's).
+    expect(orphansSince(w, before)).toEqual([]);
+  });
+
+  it("an EMBERF2 object behind a bare v.file() fails closed; what the step had stored for the batch is deleted", async () => {
+    const w = await migrationWorld();
+    await insert(w, { title: "ok", plain: await putFile(w, enc.encode("fine")) });
+    const sealed = await sealFileBytes(enc.encode("a sealed object whose key is nowhere"));
+    const bad = await insert(w, { title: "bad", plain: await putFile(w, sealed.sealed, true) });
+    const before = ids(w);
+    await w.as("ana").mutation(w.api.mig("start"), { table: "vault", direction: "encrypt" } as never, ORG as never);
+    await w.t.finishScheduled();
+    expect(await status(w, "encrypt")).toMatchObject({ state: "failed", changed: 0, lastError: "E2eeMigrationFailed" });
+    expect((await get(w, bad))!._e2ee).toBeUndefined();
+    // The first document's sealed object was stored, then deleted with the failed step: nothing new is left.
+    expect(fileRows(w).filter((r) => !before.has(r.id))).toEqual([]);
+  });
+});
+
+describe("#203: the server-side step leaves no orphan sealed object", () => {
+  it("a write that loses its CAS: its object is deleted at once; the written ones keep theirs; the next pass seals it again", async () => {
+    let edit: string | null = null;
+    const w = await migrationWorld({
+      commitHook: (ctx, a) => {
+        if (edit === null && a.items.length) {
+          edit = a.items[0].id as string;
+          ctx.db.patch(edit, { title: "edited between the step's read and its commit" });
+        }
+      },
+    });
+    for (let i = 0; i < 3; i++) await insert(w, { title: `t${i}`, plain: await putFile(w, enc.encode(`file ${i}`)) });
+    const before = ids(w);
+    await w.as("ana").mutation(w.api.mig("start"), { table: "vault", direction: "encrypt", batchSize: 10 } as never, ORG as never);
+    await stepUntil(w, async () => (await status(w, "encrypt")).batches >= 1);
+    expect(edit).not.toBeNull();
+    // After the first step: two written (their objects referenced), one conflict (its object gone).
+    expect((await all(w)).filter((d) => d._e2ee).length).toBe(2);
+    expect(orphansSince(w, before)).toEqual([]);
+    expect(fileRows(w).filter((r) => !before.has(r.id)).length).toBe(2);
+    await w.t.finishScheduled();
+    expect(await status(w, "encrypt")).toMatchObject({ state: "done", changed: 3 });
+    expect(orphansSince(w, before)).toEqual([]);
+    const fields = await openHpke(w, (await get(w, edit!))!);
+    expect(fields.title).toBe("edited between the step's read and its commit");
+  });
+
+  it("a commit that throws: every object of the step is deleted, the job fails resumable", async () => {
+    let boom = true;
+    const w = await migrationWorld({
+      commitHook: () => {
+        if (boom) throw new Error("lost the shard");
+      },
+    });
+    for (let i = 0; i < 2; i++) await insert(w, { title: `t${i}`, plain: await putFile(w, enc.encode(`file ${i}`)) });
+    const before = ids(w);
+    await w.as("ana").mutation(w.api.mig("start"), { table: "vault", direction: "encrypt" } as never, ORG as never);
+    await w.t.finishScheduled();
+    expect((await status(w, "encrypt")).state).toBe("failed");
+    expect(fileRows(w).filter((r) => !before.has(r.id))).toEqual([]);
+    boom = false;
+    await w.as("ana").mutation(w.api.mig("resume"), { table: "vault", direction: "encrypt" } as never, ORG as never);
+    await w.t.finishScheduled();
+    expect(await status(w, "encrypt")).toMatchObject({ state: "done", changed: 2 });
+    expect(orphansSince(w, before)).toEqual([]);
+  });
+});
+
+describe("#203: EMBERF2 in the client runner (path B)", () => {
+  it("rekey: every reference gets a new File DEK and object; an EMBERF1 bare id where a reference fits is upgraded; a bare v.file() stays EMBERF1", async () => {
+    const w = await migrationWorld();
+    const pdf = enc.encode("%PDF-1.7 contract");
+    const ref1 = await upload(w, pdf, { name: "c.pdf" });
+    const id = await sealedVault(w, 1, async (seal, docId) => {
+      const doc = { shard: "org:acme", table: "vault", docId };
+      const either = await putFile(w, await sealFileBlob(enc.encode("legacy either"), { doc, field: "either", ordinal: 0 }, seal), true);
+      const plain = await putFile(w, await sealFileBlob(enc.encode("legacy plain"), { doc, field: "plain", ordinal: 0 }, seal), true);
+      return { fields: { title: "t", doc: ref1, either, plain }, files: [ref1.id, either, plain] };
+    });
+    await w.rotate();
+    const before = ids(w);
+    expect(await runner(w, "rekey")).toMatchObject({ state: "done", changed: 1 });
+    const d = (await get(w, id))!;
+    expect(d._e2ee!.epoch).toBe(2);
+    const f = await openScope(w, d, 2);
+    expect(f.doc!.id).not.toBe(ref1.id);
+    expect(f.doc!.key).not.toEqual(ref1.key);
+    expect(f.doc!.name).toBe("c.pdf");
+    expect(await openFileBytes(await readFile(w, f.doc!.id), f.doc!)).toEqual(pdf);
+    const either = f.either as E2eeFileRef;
+    expect(typeof either).toBe("object");
+    expect(new TextDecoder().decode(await openFileBytes(await readFile(w, either.id), either))).toBe("legacy either");
+    expect(typeof f.plain).toBe("string");
+    const plainBlob = await readFile(w, f.plain!);
+    expect(sealedFileFormat(plainBlob)).toBe("EMBERF1");
+    const opened = await openFileBlob(plainBlob, { doc: { shard: "org:acme", table: "vault", docId: id }, field: "plain", ordinal: 0 }, async (doc, envelope) => (await openEnvelope({ doc, envelope, key: sealKey(w, 2), expect: { scope: "org:acme", wkm: ["scope-aes-gcm"] } })).fields);
+    expect(new TextDecoder().decode(opened)).toBe("legacy plain");
+    expect(new Set(d._e2ee!.files)).toEqual(new Set([f.doc!.id, either.id, f.plain!]));
+    expect(orphansSince(w, before)).toEqual([]);
+  });
+
+  it("an EMBERF2 object behind a bare v.file() of an encrypted document stops the run, naming it", async () => {
+    const w = await migrationWorld();
+    const stray = await sealFileBytes(enc.encode("someone's EMBERF2 object"));
+    const strayId = await putFile(w, stray.sealed, true);
+    const id = await sealedVault(w, 1, async () => ({ fields: { title: "t", plain: strayId }, files: [strayId] }));
+    await w.rotate();
+    await expect(runner(w, "rekey")).rejects.toMatchObject({ data: { reason: "files" } });
+    const st = await status(w, "rekey");
+    expect(st.state).toBe("failed");
+    expect(st.lastError).toContain(`file ${strayId} of document ${id}`);
+    expect((await get(w, id))!._e2ee!.epoch).toBe(1);
+  });
+
+  it("decrypt: a reference becomes plaintext where a bare id fits; one where only a reference fits is refused (no File DEK left in clear)", async () => {
+    const w = await migrationWorld();
+    await w.appendOrg({ type: "set_policy", enabled: true, modules: ["mail"], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false } as never);
+    const r1 = await upload(w, enc.encode("either sealed"));
+    const ok = await sealedVault(w, 1, async () => ({ fields: { title: "t", either: r1 }, files: [r1.id] }));
+    expect(await runner(w, "decrypt")).toMatchObject({ state: "done", changed: 1 });
+    const d = (await get(w, ok))!;
+    expect(d._e2ee).toBeUndefined();
+    expect(typeof d.either).toBe("string");
+    expect(new TextDecoder().decode(await readFile(w, d.either as string))).toBe("either sealed");
+
+    const r2 = await upload(w, enc.encode("a reference-only field"));
+    const refused = await sealedVault(w, 1, async () => ({ fields: { title: "t", doc: r2 }, files: [r2.id] }));
+    await expect(runner(w, "decrypt")).rejects.toMatchObject({ data: { reason: "files" } });
+    const st = await status(w, "decrypt");
+    expect(st.state).toBe("failed");
+    expect(st.lastError).toContain(`file ${r2.id} of document ${refused}`);
+    expect((await get(w, refused))!._e2ee).toBeDefined();
+  });
+
+  it("reshape-fields: a bare EMBERF1 id whose field becomes an E2eeFileRef is upgraded to EMBERF2", async () => {
+    const w = await migrationWorld();
+    const id = await sealedVault(w, 1, async (seal, docId) => {
+      const plain = await putFile(w, await sealFileBlob(enc.encode("reshaped"), { doc: { shard: "org:acme", table: "vault", docId }, field: "plain", ordinal: 0 }, seal), true);
+      return { fields: { title: "t", plain }, files: [plain] };
+    });
+    const vt = w.manifest.tables.vault!;
+    // The new schema: `plain` holds an E2eeFileRef (and the payload has a new field: another fields version).
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, fields: [...vt.fields, "note"], files: { ...vt.files, plain: vt.files!.doc! } } } };
+    expect(await runner(w, "reshape-fields", { manifest: manifest as never })).toMatchObject({ state: "done", changed: 1 });
+    const f = await openScope(w, (await get(w, id))!, 1);
+    const ref = f.plain as unknown as E2eeFileRef;
+    expect(typeof ref).toBe("object");
+    expect(new TextDecoder().decode(await openFileBytes(await readFile(w, ref.id), ref))).toBe("reshaped");
+  });
+});
+
+// ------------------------------------------------------------------------------------------------ N3
+
+const ORG_LINKS = makeFunctionReference("mig:orgLinks") as never;
+const servedLinks = async (w: MigrationWorld) => (await collectSigchainPages("org", async (fromSeq) => (await w.as("ana").query(ORG_LINKS, { fromSeq } as never, ORG as never)) as SigchainPage | null))!.links;
+const item = (w: MigrationWorld, docId: string) => w.as("ana").query(w.api.notes.item!, { docId } as never, ORG as never) as Promise<{ envelope: E2eeEnvelope; grants: Array<SignedGrant & { gid: string }> }>;
+const noteStatus = (w: MigrationWorld) => status(w, "rekey", "notes");
+
+/** A grant body re-signed by ana without its DEK proof (a release before PR 7), its wrap changed by `tamper`. */
+function proofless(w: MigrationWorld, grant: SignedGrant, tamper: "flip" | "short" | "none"): SignedGrant {
+  let body = grant.body.slice(0, -36);
+  const wrap = parseGrant(grant).wrap;
+  const at = (() => {
+    for (let i = 4; i + wrap.length <= body.length; i++) if (wrap.every((b, j) => body[i + j] === b)) return i;
+    throw new Error("wrap not found");
+  })();
+  if (tamper === "flip") {
+    body = new Uint8Array(body);
+    body[at + 40]! ^= 0xff;
+  } else if (tamper === "short") {
+    // Length prefix (u32, big endian) one less and the last byte of the wrap gone: well framed, never unwraps.
+    const shorter = new Uint8Array(body.length - 1);
+    shorter.set(body.subarray(0, at + wrap.length - 1));
+    shorter.set(body.subarray(at + wrap.length), at + wrap.length - 1);
+    new DataView(shorter.buffer).setUint32(at - 4, wrap.length - 1);
+    body = shorter;
+  }
+  const out = { body, sig: sign(w.ana.master.suite, w.ana.master.secretKey, "ember-e2ee:v1:grant", body) };
+  expect(parseGrant(out).proof).toBeUndefined();
+  return out;
+}
+
+/**
+ * Generation 1 published `org:acme` epoch 1 only; the reset to generation 2 publishes epochs 1 and 2, then 3. A
+ * document of generation 2 (epoch 2), and the operator's keyring holds generation 2's keys only (generation 1's are
+ * gone). `grants` are scope grants of generation 2 for that document (epoch `epoch`, wrap tampered as asked).
+ */
+async function resetWorld(grants: Array<{ epoch: number; tamper: "flip" | "short" | "none" }>) {
+  const w = await migrationWorld();
+  const last = (await servedLinks(w)).at(-1) as SignedLink;
+  const root2 = generateSigningKeyPair("classic");
+  const gen2: SignedLink[] = [];
+  append(gen2, "org", "acme", { type: "recovery_reset", orgId: "acme", orgRootKey: pub(root2), creatorUserId: "ana", creatorMasterKey: pub(w.ana.master), replaces: linkRef(last, "org"), approvers: [] }, [signer(root2), signer(w.ana.master)], { chainGen: 2, seq: 1, prevHash: null });
+  append(gen2, "org", "acme", memberKey(w.bob), [signer(w.ana.master)]);
+  const keyring = new E2eeKeyring();
+  const secrets = new Map<number, Uint8Array>();
+  const ref2 = (epoch: number) => ({ orgId: "acme", chainGen: 2, scope: "org:acme", epoch });
+  const rotate2 = (list: SignedLink[], epoch: number) => {
+    const s = newScopeSecret();
+    secrets.set(epoch, s);
+    keyring.addScope(ref2(epoch), s, "x25519");
+    append(list, "org", "acme", { type: "rotate_org_epoch", epoch, publicKey: scopePublicKey(s, "x25519", ref2(epoch)) }, [signer(w.ana.master)]);
+  };
+  rotate2(gen2, 1);
+  rotate2(gen2, 2);
+  for (const l of gen2) await w.as("ana").mutation(makeFunctionReference("chain:appendOrg") as never, { link: l } as never, ORG as never);
+  const view = async () => ({ ...verifyOrgSigchain(await servedLinks(w), { orgId: "acme", acceptReset: { chainGen: 2, rootKeyId: signingKeyId(pub(root2)), verifiedBy: "out-of-band" } }), ktStatus: "verified", pendingLinks: 0 }) as TrustedOrgChain;
+  const g2 = await view();
+  expect(g2.state.chainGen).toBe(2);
+  // The document, sealed under generation 2's epoch 2.
+  const id = makeIdMicros("notes", Date.now() * 1000, Math.random);
+  const doc = { shard: "org:acme", table: "notes", docId: id };
+  const key = { wkm: "scope-aes-gcm" as const, scopeKey: keyring.scopeKey(ref2(2))! };
+  const env = await sealEnvelope({ doc, scope: "org:acme", epoch: 2, key, fields: { title: "t", body: "b" } });
+  await w.as("ana").mutation(w.api.notes.insert!, { doc: { _e2ee: env }, id } as never, ORG as never);
+  const dek = await unwrapDek(envelopeContext(doc, env), env, key);
+  const gids: string[] = [];
+  for (const g of grants) {
+    const made = await createGrant({ org: "acme", item: doc, kc: env.kc, dek, to: { kind: "scope", scope: "org:acme", epoch: g.epoch, scopeKey: keyring.scopeKey(ref2(g.epoch))! }, grantor: { userId: "ana", signer: signer(w.ana.master) }, now: Date.now(), verifiedOrg: g2 });
+    await w.as("ana").mutation(w.api.notes.share!, { docId: id, grant: proofless(w, made.grant, g.tamper) } as never, ORG as never);
+    gids.push(made.gid);
+  }
+  // Generation 2 moves on to epoch 3: the document needs a rekey.
+  const more: SignedLink[] = [];
+  const head = g2.state;
+  {
+    const s = newScopeSecret();
+    keyring.addScope(ref2(3), s, "x25519");
+    const { signLink } = await import("../../src/sigchain.ts");
+    more.push(signLink({ chain: "org", entity: "acme", chainGen: 2, seq: head.seq + 1, prevHash: head.head, time: Date.now(), event: { type: "rotate_org_epoch", epoch: 3, publicKey: scopePublicKey(s, "x25519", ref2(3)) }, signers: [signer(w.ana.master)] }));
+  }
+  for (const l of more) await w.as("ana").mutation(makeFunctionReference("chain:appendOrg") as never, { link: l } as never, ORG as never);
+  const org = await view();
+  const run = (o: { transport?: ClientMigrationOptions["transport"]; drop?: string[] } = {}) =>
+    runClientMigration({
+      transport: o.transport ?? w.transport(),
+      module: "mig",
+      manifest: w.manifest,
+      table: "notes",
+      direction: "rekey",
+      shard: "org:acme",
+      keyring,
+      org,
+      refreshOrg: view,
+      minHead: headOf(org),
+      legacy: { signer: signer(w.ana.master), verifyKt: kt(2), timeoutMs: 2000, intervalMs: 5 },
+      grants: { grantor: { userId: "ana", signer: signer(w.ana.master) }, ...(o.drop ? { drop: o.drop } : {}) },
+    });
+  return { w, id, gids, run };
+}
+
+describe("#203 N3: liveness after a reset with an unproved scope grant", () => {
+  it("a wrap that can never unwrap (wrong length) is dropped, even where a generation's key is missing", async () => {
+    const { w, id, run } = await resetWorld([{ epoch: 1, tamper: "short" }]);
+    expect(await run()).toMatchObject({ state: "done", changed: 1 });
+    expect((await item(w, id)).grants).toEqual([]);
+  });
+
+  it("an epoch no older generation published (generation 1 never had epoch 2) never halts the run: dropped", async () => {
+    const { w, id, run } = await resetWorld([{ epoch: 2, tamper: "flip" }]);
+    expect(await run()).toMatchObject({ state: "done", changed: 1 });
+    expect((await item(w, id)).grants).toEqual([]);
+  });
+
+  it("when the older generation cannot be read (or does not chain to the reset), the conservative rule holds: the run stops", async () => {
+    const { w, id, run } = await resetWorld([{ epoch: 2, tamper: "flip" }]);
+    const base = w.transport();
+    const transport = { ...base, query: (fn: string, a: Record<string, unknown>) => (fn === "mig:orgLinks" && a.chainGen === 1 ? Promise.resolve(null) : base.query(fn, a)) };
+    await expect(run({ transport })).rejects.toMatchObject({ data: { reason: "grants" } });
+    expect((await noteStatus(w)).lastError).toContain("is not in the keyring");
+    expect((await item(w, id)).grants).toHaveLength(1);
+  });
+
+  it("an epoch generation 1 DID publish, its key gone: the run stops (the grant may be real); --drop-grant <gid> drops that one, other grants kept", async () => {
+    const { w, id, gids, run } = await resetWorld([
+      { epoch: 1, tamper: "flip" },
+      { epoch: 2, tamper: "none" },
+    ]);
+    await expect(run()).rejects.toMatchObject({ data: { reason: "grants" } });
+    const st = await noteStatus(w);
+    expect(st.lastError).toContain(`grant ${gids[0]} of document ${id}`);
+    expect(st.lastError).toContain(`--drop-grant ${gids[0]}`);
+    // Without --all-documents: only that grant goes; the one that proves the old DEK follows the document.
+    expect(await run({ drop: [gids[0]!] })).toMatchObject({ state: "done", changed: 1 });
+    const left = (await item(w, id)).grants;
+    expect(left.map((g) => g.gid)).toEqual([gids[1]]);
+    expect(parseGrant(left[0]!).target).toEqual({ kind: "scope", scope: "org:acme", epoch: 3 });
+  });
+});
+
+describe("#203 (S6): purgeAudit, the table's plaintext history out of the app's audit log", () => {
+  const purge = (w: MigrationWorld, a: Record<string, unknown>) => w.as("ana").action(makeFunctionReference("pubfiles:purgeAudit") as never, { a } as never, ORG as never);
+  it("only once the table's encrypt is done; the table's encrypted fields are what it redacts; rows, then archives", async () => {
+    const w = await migrationWorld({ audit: true });
+    await insert(w, { title: "t" });
+    await expect(purge(w, { table: "vault", mode: "redact" })).rejects.toMatchObject({ data: { reason: "state" } });
+    await w.as("ana").mutation(w.api.mig("start"), { table: "vault", direction: "encrypt" } as never, ORG as never);
+    await w.t.finishScheduled();
+    expect(await purge(w, { table: "vault", mode: "redact", cursor: null })).toMatchObject({ done: false, cursor: "next" });
+    expect(await purge(w, { table: "vault", mode: "redact", cursor: "next" })).toMatchObject({ done: true });
+    expect(await purge(w, { table: "vault", mode: "delete", archives: true })).toMatchObject({ done: true, rows: 1 });
+    expect(w.auditCalls).toEqual([
+      { fn: "redactTable", args: { table: "vault", mode: "redact", fields: ["title", "doc", "either", "plain"], cursor: null } },
+      { fn: "redactTable", args: { table: "vault", mode: "redact", fields: ["title", "doc", "either", "plain"], cursor: "next" } },
+      { fn: "scrubArchives", args: { table: "vault", mode: "delete", fields: ["title", "doc", "either", "plain"], cursor: null } },
+    ]);
+  });
+
+  it("without the app's audit log: E2eeMigrationFailed { audit }", async () => {
+    const w = await migrationWorld();
+    await expect(purge(w, { table: "vault", mode: "redact" })).rejects.toMatchObject({ data: { reason: "audit" } });
+  });
+});
+
+// Unused in some branches: keeps the type import honest.
+export type { Note };

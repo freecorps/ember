@@ -20,7 +20,10 @@ import {
   type GenericId,
   type PaginationResult,
 } from "@freecorps/ember-server";
+import { encodeJson } from "@freecorps/ember-values";
 import { archiveKey, gunzipNdjson, gzipNdjson, type R2BucketLike } from "./archive.ts";
+import { REDACTED } from "./diff.ts";
+import { isE2eeSystemField, summarizeEnvelopes } from "./e2ee.ts";
 
 export const DEFAULT_RETAIN_DAYS = 30;
 export const DEFAULT_BATCH_SIZE = 1000;
@@ -256,6 +259,43 @@ async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
   return { batch: batch._id, key: cfg?.archive === false ? null : batch.key, archived, deleted: r.deleted, more: r.more, skippedPut };
 }
 
+/** How `redactTable` / `scrubArchives` purge a table's history: redact its fields in place, or delete its rows. */
+export type PurgeMode = "redact" | "delete";
+const vPurgeMode = v.union(v.literal("redact"), v.literal("delete"));
+export type RedactTableResult = { processed: number; redacted: number; deleted: number; cursor: string | null; done: boolean };
+export type ScrubArchivesResult = { scanned: number; rewritten: number; removed: number; rows: number; cursor: string | null; done: boolean };
+
+/**
+ * A row's `diff` with `fields`, every blind index (`_bi_*`) and `_e2ee` past values gone: `fields` and `_bi_*` become
+ * `"[redacted]"` (their `from` / `to` kept as keys), every envelope (an `_e2ee`, or nested in a value) its summary.
+ * Null when nothing changed.
+ */
+function redactDiff(diff: unknown, fields: ReadonlySet<string>): Record<string, unknown> | null {
+  if (typeof diff !== "object" || diff === null || Array.isArray(diff)) return null;
+  const out: Record<string, unknown> = {};
+  let changed = false;
+  for (const [k, change] of Object.entries(diff as Record<string, unknown>)) {
+    let next: unknown = change;
+    if ((fields.has(k) || (isE2eeSystemField(k) && k !== "_e2ee")) && typeof change === "object" && change !== null) {
+      const c = change as { from?: unknown; to?: unknown };
+      next = { ...(Object.hasOwn(c, "from") ? { from: REDACTED } : {}), ...(Object.hasOwn(c, "to") ? { to: REDACTED } : {}) };
+    } else next = summarizeEnvelopes(change);
+    if (encodeJson(next) !== encodeJson(change)) changed = true;
+    out[k] = next;
+  }
+  return changed ? out : null;
+}
+
+/** What an archived row becomes under a purge of `table`: the same row, a redacted one, or null (deleted). */
+function purgeRow(row: AuditEntry, table: string, mode: PurgeMode, fields: ReadonlySet<string>): { row: AuditEntry | null; changed: boolean } {
+  if (row.table !== table) return { row, changed: false };
+  if (mode === "delete") return { row: null, changed: true };
+  const diff = redactDiff(row.diff, fields);
+  return diff ? { row: { ...row, diff: diff as NonNullable<AuditEntry["diff"]> }, changed: true } : { row, changed: false };
+}
+
+const archiveScrubbedRef = unsafeRef<"mutation">("lib:archiveScrubbed");
+
 export const functions = {
   lib: {
     /** One audited write (what `auditTriggers` calls, in the caller's transaction). The actor is the caller's identity. */
@@ -376,6 +416,100 @@ export const functions = {
         const more = ctx.db.query("entries").withIndex("by_at", (q) => q.lt("at", b.cutoff)).first() !== null;
         if (more) ctx.scheduler.runAfter(0, archiveRef, {});
         return { deleted, more };
+      },
+    }),
+    /**
+     * Purges one batch of this shard's history of `table` (#203: what `ember e2ee migrate --purge-audit` runs once a
+     * table is encrypted, so its plaintext from before is not kept here): rows read through `by_table_doc` from
+     * `cursor`, at most `limit` (default and maximum `MAX_BATCH_SIZE`). `"redact"`: each row's `diff` loses `fields`
+     * and every `_bi_*` (`"[redacted]"`) and keeps envelopes only as their summary (`_e2ee` included); `"delete"`: the
+     * rows go. Call again with `cursor` until `done`. Archives in R2 are `scrubArchives`'.
+     */
+    redactTable: mutation({
+      args: { table: v.string(), mode: vPurgeMode, fields: v.optional(v.array(v.string())), cursor: v.optional(v.union(v.string(), v.null())), limit: v.optional(v.number()) },
+      handler: (ctx, a): RedactTableResult => {
+        if (!a.table) throw new EmberError("ValidationError", "audit: redactTable needs a table (app events have none)");
+        const numItems = Math.max(1, Math.min(MAX_BATCH_SIZE, Math.floor(a.limit ?? MAX_BATCH_SIZE)));
+        const fields = new Set(a.fields ?? []);
+        const page = ctx.db
+          .query("entries")
+          .withIndex("by_table_doc", (q) => q.eq("table", a.table))
+          .paginate({ numItems, cursor: a.cursor ?? null });
+        let redacted = 0;
+        let deleted = 0;
+        for (const row of page.page) {
+          if (a.mode === "delete") {
+            ctx.db.delete(row._id);
+            deleted++;
+            continue;
+          }
+          const diff = redactDiff(row.diff, fields);
+          if (!diff) continue;
+          ctx.db.patch(row._id, { diff });
+          redacted++;
+        }
+        return { processed: page.page.length, redacted, deleted, cursor: page.isDone ? null : page.continueCursor, done: page.isDone };
+      },
+    }),
+    /**
+     * The R2 side of `redactTable`: one page (`limit` objects, default 20, at most 100) of this install's archives
+     * from `cursor`. An archive holding rows of `table` is rewritten with them redacted (or without them, `"delete"`;
+     * an archive left with no row is removed when the bucket can, else rewritten empty), its metadata (`count`) and
+     * its batch's (`count`, `bytes`, in the shard that archived it) updated. Run `redactTable` on every shard first,
+     * so the cron never archives an unpurged row after this pass. Call again with `cursor` until `done`.
+     */
+    scrubArchives: action({
+      args: { table: v.string(), mode: vPurgeMode, fields: v.optional(v.array(v.string())), cursor: v.optional(v.union(v.string(), v.null())), limit: v.optional(v.number()) },
+      handler: async (ctx, a): Promise<ScrubArchivesResult> => {
+        if (!a.table) throw new EmberError("ValidationError", "audit: scrubArchives needs a table (app events have none)");
+        const bucket = bucketOf(ctx);
+        const fields = new Set(a.fields ?? []);
+        const page = await bucket.list({ prefix: `${prefixOf(ctx)}/`, limit: Math.max(1, Math.min(100, Math.floor(a.limit ?? 20))), include: ["customMetadata", "httpMetadata"], ...(a.cursor ? { cursor: a.cursor } : {}) });
+        let rewritten = 0;
+        let removed = 0;
+        let rows = 0;
+        for (const o of page.objects) {
+          const obj = await bucket.get(o.key);
+          if (!obj) continue;
+          const before = (await gunzipNdjson(await obj.arrayBuffer())) as AuditEntry[];
+          let changed = 0;
+          const after: AuditEntry[] = [];
+          for (const r of before) {
+            const x = purgeRow(r, a.table, a.mode, fields);
+            if (x.changed) changed++;
+            if (x.row) after.push(x.row);
+          }
+          if (!changed) continue;
+          rows += changed;
+          const meta = o.customMetadata ?? {};
+          let bytes = 0;
+          if (!after.length && bucket.delete) {
+            await bucket.delete(o.key);
+            removed++;
+          } else {
+            const body = await gzipNdjson(after);
+            await bucket.put(o.key, body, {
+              httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+              customMetadata: { ...meta, count: String(after.length) },
+            });
+            bytes = body.byteLength;
+            rewritten++;
+          }
+          if (meta.batch) await ctx.runMutation(archiveScrubbedRef, { batch: meta.batch, count: after.length, bytes, removed: !after.length && !!bucket.delete });
+        }
+        return { scanned: page.objects.length, rewritten, removed, rows, cursor: page.truncated ? (page.cursor ?? null) : null, done: !page.truncated };
+      },
+    }),
+    /** An archive `scrubArchives` rewrote (or removed): its batch row, when this shard archived it. */
+    archiveScrubbed: internalMutation({
+      args: { batch: v.string(), count: v.number(), bytes: v.number(), removed: v.boolean() },
+      handler: (ctx, a) => {
+        const id = ctx.db.normalizeId("batches", a.batch);
+        const b = id ? ctx.db.get(id) : null;
+        if (!b || b.state !== "archived") return false;
+        if (a.removed) ctx.db.delete(b._id);
+        else ctx.db.patch(b._id, { count: a.count, bytes: a.bytes });
+        return true;
       },
     }),
     /** One archive's rows (`offset`/`limit`, at most 500): for the dashboard and admin tooling only. */

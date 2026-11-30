@@ -17,7 +17,7 @@
  * gzip NDJSON, in idempotent batches.
  */
 import type { FunctionReference, PaginationResult } from "@freecorps/ember-server";
-import type { AuditEntry, AuditOp } from "./component.ts";
+import type { AuditEntry, AuditOp, PurgeMode, RedactTableResult, ScrubArchivesResult } from "./component.ts";
 import { gunzipNdjson, type R2BucketLike } from "./archive.ts";
 import { auditDiff, type DiffOptions } from "./diff.ts";
 import { e2eeAuditRedactor } from "./e2ee.ts";
@@ -36,6 +36,9 @@ export {
   type AuditEntry,
   type AuditInstallConfig,
   type AuditOp,
+  type PurgeMode,
+  type RedactTableResult,
+  type ScrubArchivesResult,
 } from "./component.ts";
 export { auditDiff, capDiff, DEFAULT_MAX_DIFF_BYTES, MAX_DIFF_BYTES, REDACTED, TRUNCATED, type Diff, type DiffOptions, type DiffResult, type FieldChange } from "./diff.ts";
 export { e2eeAuditRedactor, e2eeAuditSummary, isE2eeSystemField, summarizeEnvelopes, type E2eeAuditOptions, type E2eeAuditSummary } from "./e2ee.ts";
@@ -54,8 +57,13 @@ export interface AuditComponentApi {
     list: FunctionReference<"query", "public", ListOptions, PaginationResult<AuditEntry>>;
     get: FunctionReference<"query", "public", { id: string }, AuditEntry | null>;
     archives: FunctionReference<"action", "public", { cursor?: string; limit?: number }, { objects: ArchiveObject[]; cursor: string | null }>;
+    redactTable: FunctionReference<"mutation", "public", PurgeArgs & { limit?: number }, RedactTableResult>;
+    scrubArchives: FunctionReference<"action", "public", PurgeArgs & { limit?: number }, ScrubArchivesResult>;
   };
 }
+type PurgeArgs = { table: string; mode: PurgeMode; fields?: string[]; cursor?: string | null };
+/** What `Audit.purgeTable` did: the shard's rows, then (with `archives`) the R2 archives of the install. */
+export type PurgeTableResult = { rows: { processed: number; redacted: number; deleted: number }; archives?: { scanned: number; rewritten: number; removed: number; rows: number } };
 
 type MutationRef = FunctionReference<"mutation", "public">;
 type QueryRef = FunctionReference<"query", "public">;
@@ -160,6 +168,38 @@ export class Audit {
   list(ctx: AsyncCtx, o: ListOptions): Promise<PaginationResult<AuditEntry>>;
   list(ctx: SyncReadCtx | AsyncCtx, o: ListOptions): PaginationResult<AuditEntry> | Promise<PaginationResult<AuditEntry>> {
     return ctx.runQuery(this.component.lib.list, o) as PaginationResult<AuditEntry>;
+  }
+
+  /**
+   * Purges `table`'s history in this shard (an action: batches of `redactTable` until done), then, with `archives`,
+   * in the install's R2 archives (`scrubArchives` pages). `"redact"`: `fields` (the table's encrypted fields), every
+   * blind index and envelope past values go (`"[redacted]"`, summaries); `"delete"`: its rows go. What a table that
+   * was just encrypted (`ember e2ee migrate --direction encrypt --purge-audit`) leaves of its plaintext history.
+   * Rows of other shards: run it there too (archives once, after every shard).
+   */
+  async purgeTable(ctx: AsyncCtx, o: { table: string; mode: PurgeMode; fields?: readonly string[]; archives?: boolean; batchSize?: number }): Promise<PurgeTableResult> {
+    const base = { table: o.table, mode: o.mode, ...(o.fields ? { fields: [...o.fields] } : {}) };
+    const rows = { processed: 0, redacted: 0, deleted: 0 };
+    let cursor: string | null = null;
+    do {
+      const r = (await ctx.runMutation(this.component.lib.redactTable, { ...base, cursor, ...(o.batchSize ? { limit: o.batchSize } : {}) })) as RedactTableResult;
+      rows.processed += r.processed;
+      rows.redacted += r.redacted;
+      rows.deleted += r.deleted;
+      cursor = r.done ? null : r.cursor;
+    } while (cursor !== null);
+    if (!o.archives) return { rows };
+    const archives = { scanned: 0, rewritten: 0, removed: 0, rows: 0 };
+    let next: string | null = null;
+    do {
+      const r = (await ctx.runAction(this.component.lib.scrubArchives, { ...base, cursor: next })) as ScrubArchivesResult;
+      archives.scanned += r.scanned;
+      archives.rewritten += r.rewritten;
+      archives.removed += r.removed;
+      archives.rows += r.rows;
+      next = r.done ? null : r.cursor;
+    } while (next !== null);
+    return { rows, archives };
   }
 
   /** The archive objects in R2 (an action). */

@@ -89,11 +89,13 @@ import { sealToPublicKey, type E2eePublicWkm } from "./seal.ts";
 import { checkLegacyImport, collectLegacyProofs, legacyImportDigest, legacyImportTree, type LegacyImportPair } from "./legacy-import.ts";
 import { base64url, createGrant, grantProof, grantSignedBy, grantSignedByChain, grantTargetKey, parseGrant, unwrapScopeGrant, type GrantBody, type GrantRecipient, type SignedGrant } from "./grants.ts";
 import type { E2eeKeyring } from "./keys.ts";
-import { linkRef, plaintextAllowed, signLink, type LinkSigner, type SignedLink, type UserChainState, type VerifiedOrgChain } from "./sigchain.ts";
+import { collectSigchainPages, linkRef, parseSigchainLink, plaintextAllowed, signLink, type ChainRef, type LinkSigner, type OrgEvent, type SignedLink, type SigchainPage, type UserChainState, type VerifiedOrgChain } from "./sigchain.ts";
+import { symWrapLength } from "./sym-wrap.ts";
 import { waitForKtCoverage } from "./kt/monitor.ts";
 import type { KtResult } from "./kt/verify.ts";
 import type { CryptoProvider } from "./crypto/provider.ts";
 import type { E2ee, E2eeComponentApi, E2eeGrantRow } from "./component.ts";
+import { fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileRef } from "./files.ts";
 
 // ------------------------------------------------------------------------------------------------ the contract
 
@@ -242,34 +244,180 @@ export async function mapFiles(shape: Shape, value: unknown, fn: (id: string, or
 /** Where a file sits in a document's payload: its field and its position among that field's files. */
 export type FileSlot = { field: string; ordinal: number };
 
+/** The slot of every file id of `fields` (no I/O): where each one was sealed (a file ref: its `id`). */
+async function fileSlots(t: E2eeClientTable, fields: Record<string, unknown>): Promise<Map<string, FileSlot>> {
+  const slots = new Map<string, FileSlot>();
+  await rewriteFileValues(t, fields, async (x, slot) => {
+    const id = typeof x === "string" ? x : x.id;
+    if (!slots.has(id)) slots.set(id, slot);
+    return x;
+  });
+  return slots;
+}
+
+// ------------------------------------------------------------------------------------------------ files (EMBERF2)
+
 /**
- * The fields' file ids, rewritten by `fn` with their slot (`FileSlot`: per field, so a field added or dropped by a
- * `reshape-fields` never moves another field's files), and the new ids (what `_e2ee.files` lists).
+ * Whether a shape is an `E2eeFileRef` (`e2eeFileRefValidator`): an object with `v: 1`, a `v.file()` `id`, the File
+ * DEK `key` and the header's `fid` (bytes), `chunk`, `size`, `sha256`. Its file is an `EMBERF2` object whose key
+ * travels in the payload (PR 8), not a `sealFileBlob` (`EMBERF1`) bound to the document's slot.
  */
-async function rewriteFiles(t: E2eeClientTable, fields: Record<string, unknown>, fn: (id: string, slot: FileSlot) => Promise<string>): Promise<{ fields: Record<string, unknown>; files: string[] }> {
+const isFileRefShape = (s: Shape): boolean => {
+  if (s.kind !== "object") return false;
+  const f = s.fields;
+  return f.v?.shape.kind === "literal" && f.v.shape.value === 1 && f.id?.shape.kind === "file" && f.key?.shape.kind === "bytes" && f.fid?.shape.kind === "bytes" && !!f.chunk && !!f.size && !!f.sha256;
+};
+/** What a file position accepts: a bare `v.file()` id, an `E2eeFileRef`, or both (a union of the two). */
+type FileAccepts = { file: boolean; ref: boolean };
+type FileValue = string | E2eeFileRef;
+const isRefValue = (x: unknown): x is E2eeFileRef => typeof x === "object" && x !== null && !Array.isArray(x) && typeof (x as { id?: unknown }).id === "string";
+
+/**
+ * `mapFiles` that stops at an `E2eeFileRef` (the whole reference is one file position, its `id` the file) and tells
+ * `fn` what the position accepts. A bare id where only a reference fits (a `reshape-fields` from `v.file()` to an
+ * `E2eeFileRef`) is handed over too. Ordinals count positions in traversal order, as `mapFiles` counts ids.
+ */
+async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, ordinal: number, accepts: FileAccepts) => Promise<FileValue>, counter: { n: number }, inUnion = false): Promise<unknown> {
+  if (value === undefined || value === null) return value;
+  if (isFileRefShape(shape)) {
+    if (isRefValue(value)) return fn(value, counter.n++, { file: false, ref: true });
+    return isFileRef(value, inUnion) ? fn(value, counter.n++, { file: false, ref: true }) : value;
+  }
+  switch (shape.kind) {
+    case "file":
+      return isFileRef(value, inUnion) ? fn(value, counter.n++, { file: true, ref: false }) : value;
+    case "object": {
+      if (typeof value !== "object" || Array.isArray(value)) return value;
+      const out: Record<string, unknown> = { ...(value as Record<string, unknown>) };
+      for (const [k, f] of Object.entries(shape.fields)) if (Object.hasOwn(out, k)) out[k] = await mapFileValues(f.shape, out[k], fn, counter, inUnion);
+      return out;
+    }
+    case "array": {
+      if (!Array.isArray(value)) return value;
+      const out: unknown[] = [];
+      for (const x of value) out.push(await mapFileValues(shape.item, x, fn, counter, inUnion));
+      return out;
+    }
+    case "record": {
+      if (typeof value !== "object" || Array.isArray(value)) return value;
+      const out: Record<string, unknown> = {};
+      for (const [k, x] of Object.entries(value as Record<string, unknown>)) out[k] = await mapFileValues(shape.value, x, fn, counter, inUnion);
+      return out;
+    }
+    case "union": {
+      const fileMember = shape.members.some((m) => m.kind === "file");
+      const refMember = shape.members.find(isFileRefShape);
+      if (typeof value === "string" && (fileMember || refMember) && isFileRef(value, true)) return fn(value, counter.n++, { file: fileMember, ref: !!refMember });
+      if (refMember && isRefValue(value) && validate(refMember, value).ok) return fn(value, counter.n++, { file: fileMember, ref: true });
+      const member = shape.members.find((m) => m.kind !== "file" && !isFileRefShape(m) && validate(m, value).ok);
+      return member ? mapFileValues(member, value, fn, counter, true) : value;
+    }
+    default:
+      return value;
+  }
+}
+
+/** `rewriteFiles` over file positions (bare ids and `E2eeFileRef`s): the new fields and every file id they hold. */
+async function rewriteFileValues(t: E2eeClientTable, fields: Record<string, unknown>, fn: (x: FileValue, slot: FileSlot, accepts: FileAccepts) => Promise<FileValue>): Promise<{ fields: Record<string, unknown>; files: string[] }> {
   if (!t.files) return { fields, files: [] };
   const files: string[] = [];
   const out: Record<string, unknown> = { ...fields };
   for (const f of Object.keys(t.files).sort()) {
     const shape = t.files[f];
     if (!shape || !Object.hasOwn(out, f)) continue;
-    out[f] = await mapFiles(shape, out[f], async (id, ordinal) => {
-      const next = await fn(id, { field: f, ordinal });
-      files.push(next);
-      return next;
-    });
+    out[f] = await mapFileValues(
+      shape,
+      out[f],
+      async (x, ordinal, accepts) => {
+        const next = await fn(x, { field: f, ordinal }, accepts);
+        files.push(typeof next === "string" ? next : next.id);
+        return next;
+      },
+      { n: 0 },
+    );
   }
   return { fields: out, files };
 }
 
-/** The slot of every file id of `fields` (no I/O): where each one was sealed. */
-async function fileSlots(t: E2eeClientTable, fields: Record<string, unknown>): Promise<Map<string, FileSlot>> {
-  const slots = new Map<string, FileSlot>();
-  await rewriteFiles(t, fields, async (id, slot) => {
-    if (!slots.has(id)) slots.set(id, slot);
-    return id;
-  });
-  return slots;
+/** What a file migration step reads, writes and seals with (the server's storage or the client's transport). */
+type FileIo = {
+  read(id: string): Promise<Bytes>;
+  /** Stores bytes (a sealed object, or a decrypt's plaintext): recorded for the batch's cleanup. */
+  store(bytes: Uint8Array, sealed: boolean): Promise<string>;
+  /** `EMBERF1` at a slot of this document (a bare `v.file()` of an encrypted payload). */
+  sealF1(plain: Bytes, slot: FileSlot): Promise<Bytes>;
+  openF1(id: string, blob: Bytes, slot: FileSlot): Promise<Bytes>;
+  /** The new File DEKs (zeroized once the envelope holding them is sealed). */
+  keys: Uint8Array[];
+  provider?: CryptoProvider;
+};
+/**
+ * What happens to the files: `encrypt` (a payload in clear), `decrypt`, `reseal` (`rekey`, `upgrade-pq`,
+ * `reseal-scope`: every File DEK rotates, the server or a past key holder may know the old one) and `reshape`
+ * (`reshape-fields`: references kept, bare ids re-sealed at their new slot or upgraded to references).
+ */
+type FileMode = "encrypt" | "decrypt" | "reseal" | "reshape";
+
+/**
+ * One file position of a migrated payload (#203: the runners write `EMBERF2` wherever the schema holds an
+ * `E2eeFileRef`). The blob's format is read from its header (`sealedFileFormat`) and has to fit the position: an
+ * `EMBERF2` object only behind a reference (its key is in the payload: a bare id has none, fail closed), an `EMBERF1`
+ * blob only behind a bare id of an encrypted payload (opened at its old slot), never a sealed object in a payload in
+ * clear. A reference is opened with its own key and sealed again under a NEW File DEK and `fid` (a fresh object); a
+ * bare `EMBERF1` id where a reference fits is upgraded to one. `decrypt` writes a reference's plaintext only where a
+ * bare id fits (never a live File DEK in clear beside the sealed object). The app's own blob (no header) behind a bare
+ * id of an encrypted payload keeps its id, as before.
+ */
+async function migrateFile(mode: FileMode, x: FileValue, accepts: FileAccepts, slot: FileSlot, was: FileSlot | undefined, io: FileIo): Promise<FileValue> {
+  const toRef = async (plain: Bytes, meta: Parameters<typeof fileRef>[2]): Promise<E2eeFileRef> => {
+    try {
+      const s = await sealFileBytes(plain, io.provider ? { provider: io.provider } : {});
+      io.keys.push(s.file.key);
+      const id = await io.store(s.sealed, true);
+      return fileRef(s.file, { storageId: id, sha256: s.sha256 }, meta);
+    } finally {
+      zeroize(plain);
+    }
+  };
+  if (typeof x === "string") {
+    const blob = await io.read(x);
+    const format = sealedFileFormat(blob);
+    if (format === "EMBERF2") throw migrationFailed("files");
+    if (mode === "encrypt") {
+      if (format !== null) throw migrationFailed("files");
+      return accepts.ref ? toRef(blob, {}) : io.store(await io.sealF1(blob, slot), true);
+    }
+    if (format === null) {
+      // The app's own upload: kept as it is (never opened, never taken as plaintext); it cannot become a reference.
+      if (!accepts.file) throw migrationFailed("files");
+      return x;
+    }
+    if (!was) throw migrationFailed("files");
+    const plain = await io.openF1(x, blob, was);
+    if (mode === "decrypt") return io.store(plain, false);
+    if (accepts.ref) return toRef(plain, {});
+    return io.store(await io.sealF1(plain, slot), true);
+  }
+  // A reference: a reshape keeps it (the payload is sealed again; the object and its key do not change).
+  if (mode === "reshape") return x;
+  const blob = await io.read(x.id);
+  if (sealedFileFormat(blob) !== "EMBERF2") throw migrationFailed("files");
+  if (mode === "decrypt" && !accepts.file) throw migrationFailed("files");
+  const plain = await openFileBytes(blob, x, io.provider ? { provider: io.provider } : {});
+  if (mode === "decrypt") return io.store(plain, false);
+  return toRef(plain, { ...(x.name !== undefined ? { name: x.name } : {}), ...(x.type !== undefined ? { type: x.type } : {}), ...(x.thumb !== undefined ? { thumb: x.thumb } : {}) });
+}
+
+/** Best effort, bounded by `ms`: what is still in flight then is left to the file store's GC. */
+async function deleteBounded(ids: readonly string[], del: (id: string) => Promise<unknown>, ms: number): Promise<void> {
+  if (!ids.length) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((r) => (timer = setTimeout(r, ms)));
+  try {
+    await Promise.race([Promise.all(ids.map((id) => Promise.resolve().then(() => del(id)).catch(() => undefined))), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const MAGIC = utf8("EMBERF1\u0000");
@@ -283,7 +431,9 @@ const MAGIC = utf8("EMBERF1\u0000");
  * An app upload that itself starts with the header (an exported `EMBERF1` blob attached as is) is authenticated as
  * this document's and stops the run (`E2eeMigrationFailed { files }`, nothing written, the job's `lastError` naming
  * the file and the document): fail closed. Telling it apart needs provenance the
- * server cannot forge (the file key in the payload, PR 8), not server metadata.
+ * server cannot forge (the file key in the payload, PR 8), not server metadata: since #203 the runners write
+ * `EMBERF2` (`sealFileBytes`, the key in the payload's `E2eeFileRef`) wherever the schema holds a reference, and read
+ * each blob's format from its header (`sealedFileFormat`, `migrateFile`).
  */
 export const isSealedFileBlob = (blob: Uint8Array): boolean => blob.length >= MAGIC.length && MAGIC.every((b, i) => blob[i] === b);
 
@@ -392,6 +542,12 @@ export type E2eeMigrationsOptions = {
   pool?: MigrationPool;
   /** The scope of a document of a `scope: "user"` table (the server cannot tell which user it is for). */
   userScope?: (table: string, doc: Readonly<Record<string, unknown>>) => string;
+  /**
+   * The app's audit log (`components.audit.lib` of `@freecorps/ember-audit`, structurally: its `redactTable` and
+   * `scrubArchives`): `purgeAudit` (`ember e2ee migrate --purge-audit redact|delete`) removes a table's plaintext
+   * history from it once the table is encrypted (S6 of the PR 8 review, #203).
+   */
+  audit?: { redactTable: unknown; scrubArchives: unknown };
 };
 
 type Ctx = { db: unknown; auth: { getUserIdentity(): { subject: string } | null }; runQuery(fn: unknown, args?: unknown): unknown; runMutation(fn: unknown, args?: unknown): unknown; scheduler?: { runAfter(ms: number, fn: unknown, args: unknown): unknown } };
@@ -556,6 +712,28 @@ export class E2eeMigrations {
         handler: (c0: unknown, a) => {
           const ctx = c0 as Ctx;
           return ctx.runMutation(c.migrations.cancel, { name: migrationJobName(a.table, a.direction) });
+        },
+      }),
+
+      /**
+       * Purges the plaintext history `table` left in the app's audit log (`options.audit`), once its `encrypt` job is
+       * `done` in this shard: one batch of this shard's rows (`redactTable`), or with `archives` one page of the
+       * install's R2 archives (`scrubArchives`; run it once, after every shard). `"redact"`: the table's encrypted
+       * fields, blind indexes and envelopes become `"[redacted]"` / summaries; `"delete"`: its rows go. Call again
+       * with the returned `cursor` until `done`. `E2eeMigrationFailed { audit }` without `options.audit`, `{ state }`
+       * before the job is done.
+       */
+      purgeAudit: internalActionGeneric({
+        args: { table: v.string(), mode: v.union(v.literal("redact"), v.literal("delete")), archives: v.optional(v.boolean()), cursor: v.optional(v.union(v.string(), v.null())) },
+        handler: async (c0: unknown, a) => {
+          const ctx = c0 as ActionCtxLike & { runAction(fn: unknown, args?: unknown): Promise<unknown> };
+          const audit = self.options.audit;
+          if (!audit) throw migrationFailed("audit");
+          const t = self.table(a.table);
+          const st = (await ctx.runQuery(c.migrations.status, { name: migrationJobName(a.table, "encrypt") })) as E2eeMigrationStatus | null;
+          if (st?.state !== "done") throw migrationFailed("state");
+          const args = { table: a.table, mode: a.mode, fields: [...t.fields], cursor: a.cursor ?? null };
+          return a.archives ? ctx.runAction(audit.scrubArchives, args) : ctx.runMutation(audit.redactTable, args);
         },
       }),
 
@@ -732,10 +910,24 @@ export class E2eeMigrations {
     };
   }
 
-  /** Path A's step (see the module comment). Any error fails the job (resumable: `ember e2ee resume`). */
+  /**
+   * Path A's step (see the module comment). Any error fails the job (resumable: `ember e2ee resume`). The sealed
+   * objects it stored for a document are deleted again (best effort, `CLEANUP_TIMEOUT_MS`) unless that document's
+   * write was committed: a refused or conflicting item, a batch `commit` did not take (another run, not running) and a
+   * step that failed leave no orphan in R2 (#203). The file store refuses to delete a file a document references, so a
+   * commit whose answer was lost keeps its files.
+   */
   private async serverStep(ctx: ActionCtxLike, name: string, run: number, seq: number): Promise<void> {
     const st = (await ctx.runQuery(this.component.migrations.status, { name })) as E2eeMigrationStatus | null;
     if (!st || st.state !== "running" || st.run !== run || st.batches !== seq || st.side !== "server") return;
+    /** The objects this step stored, per document. */
+    const made = new Map<string, string[]>();
+    const discard = (docIds: Iterable<string>) =>
+      deleteBounded(
+        [...docIds].flatMap((id) => made.get(id) ?? []),
+        (id) => ctx.storage.delete(id),
+        CLEANUP_TIMEOUT_MS,
+      );
     try {
       const t = this.table(st.table);
       if (!this.publicWkm(st.table)) throw migrationFailed("direction");
@@ -765,17 +957,38 @@ export class E2eeMigrations {
           sealToPublicKey({ doc, scope, epoch: k.epoch, wkm: k.wkm, publicKey: k.publicKey, fields, ...(files?.length ? { files } : {}), fv });
         const covered: Record<string, unknown> = {};
         for (const f of t.fields) if (d.doc[f] !== undefined) covered[f] = d.doc[f];
-        const { fields, files } = await rewriteFiles(t, covered, async (id, slot) => {
-          const blob = await ctx.storage.get(id);
-          if (!blob) throw migrationFailed("files");
-          const sealed = await sealFileBlob(new Uint8Array(await blob.arrayBuffer()), { doc: docCtx, ...slot }, seal);
-          return ctx.storage.store(sealed, { contentType: SEALED_FILE_CONTENT_TYPE });
-        });
-        const envelope = await seal(docCtx, fields, files);
-        items.push({ id: d.id, hash: d.hash, envelope });
+        // Bare `v.file()` ids become `EMBERF1` blobs bound to their slot; `E2eeFileRef` positions get an `EMBERF2`
+        // object under a new File DEK (a reference already in clear: its key was the server's, so it is rotated).
+        const io: FileIo = {
+          read: async (id) => {
+            const blob = await ctx.storage.get(id);
+            if (!blob) throw migrationFailed("files");
+            return new Uint8Array(await blob.arrayBuffer()) as Bytes;
+          },
+          store: async (bytes, sealed) => {
+            const id = await ctx.storage.store(bytes, sealed ? { contentType: SEALED_FILE_CONTENT_TYPE } : {});
+            const list = made.get(d.id);
+            if (list) list.push(id);
+            else made.set(d.id, [id]);
+            return id;
+          },
+          sealF1: (plain, slot) => sealFileBlob(plain, { doc: docCtx, ...slot }, seal),
+          openF1: () => Promise.reject(migrationFailed("files")),
+          keys: [],
+        };
+        try {
+          const { fields, files } = await rewriteFileValues(t, covered, (x, slot, accepts) => migrateFile("encrypt", x, accepts, slot, undefined, io));
+          const envelope = await seal(docCtx, fields, files);
+          items.push({ id: d.id, hash: d.hash, envelope });
+        } finally {
+          zeroize(...io.keys);
+        }
       }
-      await ctx.runMutation(this.ref("commit"), { name, run, seq, items, cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length });
+      const res = (await ctx.runMutation(this.ref("commit"), { name, run, seq, items, cursor: page.continueCursor, isDone: page.isDone, processed: page.page.length })) as { ok: boolean; results: MigrationItemResult[] } | null;
+      // Only the documents written keep the objects stored for them.
+      await discard(items.flatMap((it, i) => (res?.ok && res.results[i] === "ok" ? [] : [it.id])));
     } catch (e) {
+      await discard(made.keys());
       const code = (e as { code?: unknown }).code;
       await ctx.runMutation(this.component.migrations.checkpoint, { name, run, processed: 0, changed: 0, conflicts: 0, error: typeof code === "string" ? code : "StepFailed" });
     }
@@ -1025,6 +1238,14 @@ export type ClientMigrationOptions = {
      * in `lastError`.
      */
     dropUnreachable?: boolean;
+    /**
+     * Grants to drop by `gid` (matched against the signed body), on any re-seal (not only `rekey` with `all`, unlike
+     * `revoke`): the surgical way out when ONE grant stops the run (a pre-PR-7 scope grant whose epoch's key is gone
+     * after a reset) without dropping every unreachable grant (`dropUnreachable`). Only the documents this run
+     * re-seals lose it (they get a new DEK, so it unwraps nothing current); counted in `droppedGrants`. Its recipients
+     * lose access to those items (re-share).
+     */
+    drop?: readonly string[];
     /**
      * The VERIFIED user chain of a grantor (`verifyUserSigchain`; `grantSignedByChain` then checks it is bound to the Master
      * Identity Key the org signed), for a grant one of their devices signed: the org chain holds only Master Identity
@@ -1357,16 +1578,46 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
         throw migrationFailed("files");
       }
     };
+    /** The document's file I/O for `migrateFile` (a file it cannot handle is named in the job's `lastError`). */
+    const ioFor = (seal?: (doc: E2eeDocContext, fields: Record<string, unknown>) => Promise<E2eeEnvelope>): FileIo => ({
+      read: (id) => readBlob(id),
+      store: (bytes, sealed) => storeBlob(d.id, bytes, sealed),
+      sealF1: (plain, slot) => (seal ? sealFileBlob(plain, { doc: docCtx, ...slot }, seal) : Promise.reject(migrationFailed("files"))),
+      openF1: (id, b, slot) => openFile(id, b, slot),
+      keys: [],
+      ...(o.provider ? { provider: o.provider } : {}),
+    });
+    /** `migrateFile` for each position; a file it refuses stops the run naming it and the document. */
+    const files = (mode: FileMode, fields: Record<string, unknown>, io: FileIo, was?: Map<string, FileSlot>, check?: (x: FileValue) => void) =>
+      rewriteFileValues(t, fields, async (x, slot, accepts) => {
+        check?.(x);
+        const id = typeof x === "string" ? x : x.id;
+        try {
+          return await migrateFile(mode, x, accepts, slot, was?.get(id), io);
+        } catch (e) {
+          const code = (e as { code?: unknown }).code;
+          if (code === "E2eeDecryptFailed" || code === "E2eeInvalidInput" || (code === "E2eeMigrationFailed" && (e as { data?: { reason?: unknown } }).data?.reason === "files")) {
+            stopped ??= `E2eeMigrationFailed: files: file ${id} of document ${d.id} (its format does not fit the field: an EMBERF2 object behind a bare v.file(), a sealed object in a document in clear, a reference whose object does not open, or a reference decrypt would leave in clear)`;
+            throw migrationFailed("files");
+          }
+          throw e;
+        }
+      });
     if (o.direction === "encrypt") {
       if (env !== undefined) return null;
       const k = currentKey(scope);
       const covered: Record<string, unknown> = {};
       for (const f of t.fields) if (d.doc[f] !== undefined) covered[f] = d.doc[f];
       const seal = (doc: E2eeDocContext, fields: Record<string, unknown>, files?: string[]) => sealEnvelope({ doc, scope, epoch: k.epoch, key: k.key, fields, ...(files?.length ? { files } : {}), fv, ...(o.provider ? { provider: o.provider } : {}) });
-      const r = await rewriteFiles(t, covered, async (id, slot) => reupload(d.id, id, (b) => sealFileBlob(b, { doc: docCtx, ...slot }, seal)));
-      const envelope = await seal(docCtx, r.fields, r.files);
-      const bi = blindIndexesOf(scope, envelope.epoch, covered);
-      return { item: { id: d.id, hash: d.hash, envelope, ...(bi ? { bi } : {}) }, legacy: { scope, epoch: k.epoch, pair: { docId: d.id, digest: legacyImportDigest(envelope) } }, dropped: 0 };
+      const io = ioFor(seal);
+      try {
+        const r = await files("encrypt", covered, io);
+        const envelope = await seal(docCtx, r.fields, r.files);
+        const bi = blindIndexesOf(scope, envelope.epoch, covered);
+        return { item: { id: d.id, hash: d.hash, envelope, ...(bi ? { bi } : {}) }, legacy: { scope, epoch: k.epoch, pair: { docId: d.id, digest: legacyImportDigest(envelope) } }, dropped: 0 };
+      } finally {
+        zeroize(...io.keys);
+      }
     }
     if (env === undefined) return null;
     if (!isE2eeEnvelope(env)) throw migrationFailed("state");
@@ -1374,7 +1625,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     if (o.direction === "decrypt") {
       const opened = await open(docCtx, env);
       const slots = await fileSlots(t, opened.fields);
-      const r = await rewriteFiles(t, opened.fields, async (id) => reupload(d.id, id, (b) => openFile(id, b, slots.get(id)!), false, true));
+      const r = await files("decrypt", opened.fields, ioFor(), slots);
       return { item: { id: d.id, readKc: env.kc, plain: r.fields, ...(d.grants ? { grants: { readGrantsVersion: d.grants.grantsVersion, replace: [] } } : {}) }, dropped: d.grants?.rows.length ?? 0 };
     }
     const cur = currentKey(scope);
@@ -1417,15 +1668,22 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     } else {
       seal = (doc, f, files) => sealEnvelope({ doc, scope, epoch: cur.epoch, key: cur.key, fields: f, ...(files?.length ? { files } : {}), fv, ...(o.provider ? { provider: o.provider } : {}) });
     }
-    // Each file is opened at the slot it was sealed at (the OLD payload's layout) and sealed at its new one; a file
-    // id the old payload does not hold (a custom reshape made it up) is refused.
-    const r = await rewriteFiles(t, fields, async (id, slot) => {
-      const was = slots.get(id);
-      if (!was) throw migrationFailed("files");
-      return reupload(d.id, id, async (b) => sealFileBlob(await openFile(id, b, was), { doc: docCtx, ...slot }, seal), true, true);
-    });
-    const envelope = await seal(docCtx, r.fields, r.files);
-    const bi = blindIndexesOf(scope, envelope.epoch, r.fields);
+    // Each file is opened at the slot it was sealed at (the OLD payload's layout) and sealed at its new one (a
+    // reference: under a new File DEK, except in a reshape); a file id the old payload does not hold (a custom reshape
+    // made it up) is refused.
+    const io = ioFor(seal);
+    let r: { fields: Record<string, unknown>; files: string[] };
+    let envelope: E2eeEnvelope;
+    let bi: MigrationBlindIndexes | undefined;
+    try {
+      r = await files(o.direction === "reshape-fields" ? "reshape" : "reseal", fields, io, slots, (x) => {
+        if (!slots.has(typeof x === "string" ? x : x.id)) throw migrationFailed("files");
+      });
+      envelope = await seal(docCtx, r.fields, r.files);
+      bi = blindIndexesOf(scope, envelope.epoch, r.fields);
+    } finally {
+      zeroize(...io.keys);
+    }
     const item: MigrationItem = { id: d.id, readKc: env.kc, envelope, ...(bi ? { bi } : {}) };
     let dropped = 0;
     if (d.grants) {
@@ -1440,17 +1698,17 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     return legacy ? { item, legacy: { scope, epoch: envelope.epoch, pair: { docId: d.id, digest: legacyImportDigest(envelope) } }, dropped } : { item, dropped };
   };
 
-  /**
-   * Downloads a file, transforms it, uploads the result (a sealed or a plaintext object). `appKept`: a blob of the app's
-   * own format (not `isSealedFileBlob`) keeps its id, untouched (see `isSealedFileBlob`).
-   */
   /** The files the current batch wrote, per document: deleted again unless that document's write was committed. */
   const made = new Map<string, string[]>();
-  const reupload = async (docId: string, id: string, f: (bytes: Bytes) => Promise<Bytes>, sealed = true, appKept = false): Promise<string> => {
+  /** A file's bytes through the app's `readFile`. */
+  const readBlob = async (id: string): Promise<Bytes> => {
     const bytes = (await o.transport.action(fn("readFile"), { id })) as Uint8Array | null;
     if (!(bytes instanceof Uint8Array)) throw migrationFailed("files");
-    if (appKept && !isSealedFileBlob(bytes)) return id;
-    const out = (await o.transport.action(fn("writeFile"), { bytes: await f(new Uint8Array(bytes) as Bytes), sealed })) as string;
+    return new Uint8Array(bytes) as Bytes;
+  };
+  /** Uploads a sealed object or a decrypt's plaintext for `docId` (recorded for the batch's cleanup). */
+  const storeBlob = async (docId: string, bytes: Uint8Array, sealed: boolean): Promise<string> => {
+    const out = (await o.transport.action(fn("writeFile"), { bytes, sealed })) as string;
     const list = made.get(docId);
     if (list) list.push(out);
     else made.set(docId, [out]);
@@ -1465,17 +1723,10 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   const discard = async (docIds: Iterable<string>) => {
     const ids = [...docIds].flatMap((id) => made.get(id) ?? []);
     made.clear();
-    if (!ids.length) return;
     // Bounded (`cleanupTimeoutMs`): a delete that never settles must not hold the failure checkpoint (the job would
     // stay `running`) nor the next batch. What is still in flight at the deadline is left to the GC; the batch's own
     // error, if any, is what the caller throws (a cleanup never replaces it).
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<void>((r) => (timer = setTimeout(r, o.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS)));
-    try {
-      await Promise.race([Promise.all(ids.map((id) => Promise.resolve().then(() => o.transport.action(fn("deleteFile"), { id })).catch(() => undefined))), deadline]);
-    } finally {
-      clearTimeout(timer);
-    }
+    await deleteBounded(ids, (id) => o.transport.action(fn("deleteFile"), { id }), o.cleanupTimeoutMs ?? CLEANUP_TIMEOUT_MS);
   };
 
   /** The DEK a `wk` wraps, with the key the runner holds for its `(scope, epoch, wkm)`. Zeroize it when done. */
@@ -1506,6 +1757,48 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       return false;
     }
   };
+
+  /**
+   * The `(scope, epoch)` pairs (`scope\0epoch`) each older generation published, from its links as the app serves
+   * them (`orgLinks({ chainGen })`) and authenticated by their hash chain alone: generation `g`'s links must end at the
+   * head the next generation's verified `recovery_reset` replaces (`state.replaces`, then each older generation's own
+   * first link). No signature is needed: the hash is the verified chain's. Null when a generation cannot be read or
+   * does not chain to it (the caller then keeps the conservative rule). Read once per run.
+   */
+  let history: { gen: number; epochs: Promise<Map<number, Set<string>> | null> } | undefined;
+  const olderEpochs = () => {
+    // Read again when the view moved to another generation (a reset during the run).
+    if (history?.gen !== org.state.chainGen) history = { gen: org.state.chainGen, epochs: readOlderEpochs() };
+    return history.epochs;
+  };
+  const readOlderEpochs = () =>
+    (async (): Promise<Map<number, Set<string>> | null> => {
+      const out = new Map<number, Set<string>>();
+      let ref: ChainRef | undefined = org.state.replaces;
+      while (ref) {
+        const r: ChainRef = ref;
+        if (r.chainGen >= org.state.chainGen || out.has(r.chainGen)) return null;
+        const page = await collectSigchainPages("org", async (fromSeq) => (await o.transport.query(fn("orgLinks"), { chainGen: r.chainGen, fromSeq })) as SigchainPage | null);
+        if (!page || page.chainGen !== r.chainGen || page.links.length < r.seq) return null;
+        const set = new Set<string>();
+        let prev: Uint8Array | null = null;
+        let next: ChainRef | undefined;
+        for (let i = 0; i < r.seq; i++) {
+          const p = parseSigchainLink(page.links[i]!, "org");
+          const linked = i === 0 ? p.prevHash === null : !!p.prevHash && !!prev && constantTimeEqual(p.prevHash, prev);
+          if (p.chainGen !== r.chainGen || p.seq !== i + 1 || p.entity !== orgId || !linked) return null;
+          const e = p.event as OrgEvent;
+          if (e.type === "create_scope" || e.type === "rotate_scope_epoch") set.add(`${e.scope}\u0000${e.epoch}`);
+          else if (e.type === "rotate_org_epoch") set.add(`org:${orgId}\u0000${e.epoch}`);
+          else if (e.type === "recovery_reset" && i === 0) next = e.replaces;
+          prev = p.hash;
+        }
+        if (!prev || prev.length !== r.hash.length || !constantTimeEqual(prev, r.hash)) return null;
+        out.set(r.chainGen, set);
+        ref = next;
+      }
+      return out;
+    })().catch(() => null);
 
   /**
    * Whether a stored grant was made by someone who held the item's OLD DEK (see the module comment): its grantor is
@@ -1543,12 +1836,20 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // A body without a proof (made before PR 7), its signer verified either way (the chain's key, or a device the
     // grantor's verified user chain holds and never revoked): only a scope target the runner unwraps proves the old DEK.
     if (g.target.kind !== "scope") return false;
-    // A generation whose key of `(scope, epoch)` the keyring lacks (for the current one: an epoch its chain holds).
+    // A wrap of any other length never unwraps under any key: it proves nothing, whatever the keyring holds (N3).
+    if (!(g.wrap instanceof Uint8Array) || g.wrap.length !== symWrapLength(32)) return false;
+    // A generation whose key of `(scope, epoch)` the keyring lacks, only when that generation published that epoch:
+    // the current one by its verified state, an older one by its links (`olderEpochs`; when they cannot be read, any
+    // older generation may have, the conservative rule). A post-reset grant naming an epoch no generation had never
+    // halts the run (N3).
+    const history = gens().length > 1 ? await olderEpochs() : null;
     let lacking = false;
     for (const gen of gens()) {
       const k = scopeKeyAt(g.target.scope, g.target.epoch, gen);
       if (!k) {
-        if (gen !== org.state.chainGen || org.state.scopes.get(g.target.scope)?.epochs.has(g.target.epoch)) lacking = true;
+        const published =
+          gen === org.state.chainGen ? !!org.state.scopes.get(g.target.scope)?.epochs.has(g.target.epoch) : !history || !!history.get(gen)?.has(`${g.target.scope}\u0000${g.target.epoch}`);
+        if (published) lacking = true;
         continue;
       }
       let dek: Bytes | undefined;
@@ -1566,7 +1867,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // signer), so it is never dropped silently. The run stops before anything is written, unless the operator opted in.
     if (lacking) {
       if (o.grants?.dropUnreachable) return false;
-      stopped ??= `E2eeMigrationFailed: grants: grant ${g.gid} of document ${docCtx.docId} (its scope key scope:${g.target.scope}:${g.target.epoch} is not in the keyring: add that epoch's keybox, or drop it with --drop-unreachable-grants)`;
+      stopped ??= `E2eeMigrationFailed: grants: grant ${g.gid} of document ${docCtx.docId} (its scope key scope:${g.target.scope}:${g.target.epoch} is not in the keyring: add that epoch's keybox, or drop it with --drop-grant ${g.gid}, or every such grant with --drop-unreachable-grants)`;
       throw migrationFailed("grants");
     }
     return false;
@@ -1578,6 +1879,8 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
    * the run before anything of the item is written.
    */
   const revoked = new Set(revokeList);
+  /** The operator's surgical drops (`grants.drop`, gids): on any re-seal. */
+  const dropList = new Set(Array.from(o.grants?.drop ?? []));
   /** Whether the server serves the document a grant the operator revoked (signed body): re-sealed on any pass. */
   const isRevoked = (g: GrantBody) => revoked.has(g.gid) || revoked.has(grantTargetKey(g.target));
   const servesRevoked = (d: MigrationBatchDoc): boolean =>
@@ -1608,8 +1911,9 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
           dropped++;
           continue;
         }
-        // The operator's own revocations, against the signed body (the server's `gid` / `target` columns are its own).
-        if (isRevoked(g)) {
+        // The operator's own revocations and drops, against the signed body (the server's `gid` / `target` columns
+        // are its own).
+        if (isRevoked(g) || dropList.has(g.gid)) {
           dropped++;
           continue;
         }

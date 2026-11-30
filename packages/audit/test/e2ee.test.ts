@@ -1,12 +1,13 @@
 // E2EE and the audit log (PR 8, docs/design/e2ee.md §9.2 `audit`): over the real engine, `auditTriggers` on an
 // `.e2ee()` table never records `_e2ee` (only its summary), nor a blind index, and with `e2eeAuditRedactor` never an
 // encrypted field even on a plaintext document of a mixed table, nor an envelope nested in another value.
-import { defineApp, defineSchema, defineTable, defineTriggers, makeIdMicros, mutationGeneric, queryGeneric, unsafeRef, v } from "@freecorps/ember-server";
+import { actionGeneric, defineApp, defineSchema, defineTable, defineTriggers, makeIdMicros, mutationGeneric, queryGeneric, unsafeRef, v } from "@freecorps/ember-server";
 import { anyComponents } from "@freecorps/ember-server";
 import { encodeJson } from "@freecorps/ember-values";
 import { emberTest } from "@freecorps/ember-testing";
 import { describe, expect, test } from "vitest";
-import { Audit, audit, auditDiff, auditTriggers, e2eeAuditRedactor, REDACTED, type AuditEntry } from "../src/index.ts";
+import { Audit, audit, auditDiff, auditTriggers, e2eeAuditRedactor, gunzipNdjson, REDACTED, type AuditEntry } from "../src/index.ts";
+import { memoryBucket } from "./fakes.ts";
 
 /** An envelope as the server sees one (structure only: the server never decrypts). */
 const envelope = (scope: string, seed: number, ctLen = 64) => ({
@@ -99,5 +100,111 @@ describe("auditDiff (pure)", () => {
   test("blind indexes are redacted, a malformed _e2ee too", () => {
     const d = auditDiff(null, { _id: "x", _creationTime: 1, _bi_email: "abc", _e2ee: { not: "an envelope" } })!;
     expect(d.diff).toEqual({ _bi_email: { to: REDACTED }, _e2ee: { to: REDACTED } });
+  });
+});
+
+// #203 (S6 of the PR 8 review): a table that is encrypted (`ember e2ee migrate --direction encrypt --purge-audit`)
+// keeps no plaintext of its history: `redactTable` in the shard, `scrubArchives` in R2, `Audit.purgeTable` both.
+describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", () => {
+  const DAY = 86_400_000;
+  const purgeModules = {
+    ...modules,
+    hist: {
+      // What the log held before the table was encrypted: fields in clear, a blind index, a raw envelope, an event.
+      write: mutationGeneric({
+        args: { table: v.string(), docId: v.string(), secret: v.string() },
+        handler: (ctx: any, a: any) =>
+          ctx.runMutation(anyComponents.audit.lib.record, {
+            table: a.table,
+            docId: a.docId,
+            op: "update",
+            diff: { title: { from: `${a.secret}-old`, to: a.secret }, folder: { to: "inbox" }, _bi_title: { to: "aaaaaaaaaaaaaaaaaaaaaa" }, _e2ee: { to: envelope(scope, 5) } },
+          }),
+      }),
+    },
+    purge: {
+      run: actionGeneric({
+        args: { table: v.string(), mode: v.union(v.literal("redact"), v.literal("delete")), archives: v.boolean(), batchSize: v.optional(v.number()) },
+        handler: (ctx: any, a: any) => log.purgeTable(ctx, { table: a.table, mode: a.mode, fields: ["title"], archives: a.archives, ...(a.batchSize ? { batchSize: a.batchSize } : {}) }),
+      }),
+    },
+  };
+  function purgeSetup() {
+    const bucket = memoryBucket();
+    const ember = emberTest({ schema, modules: purgeModules, app: defineApp().use(audit, { config: { retainDays: 1 } }), triggers, env: { EMBER_FILES: bucket } });
+    const rows = async () => ((await ember.query(unsafeRef<"query">("read:list"), {})) as { page: AuditEntry[] }).page;
+    const internal = (name: string, args: unknown = {}) => (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, "global:main");
+    const archived = async () => {
+      const out: AuditEntry[] = [];
+      for (const o of bucket.objects.values()) out.push(...((await gunzipNdjson(o.body)) as AuditEntry[]));
+      return out;
+    };
+    return { ember, bucket, rows, internal, archived };
+  }
+
+  test("redact: in the shard and in R2, the table's fields, blind indexes and envelopes are gone; other tables untouched", async () => {
+    const { ember, bucket, rows, internal, archived } = purgeSetup();
+    // Old rows (archived), then recent ones (still in the shard).
+    for (let i = 0; i < 3; i++) await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: `m${i}`, secret: `SALARY-${i}` });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-OTHER" });
+    await ember.advance(2 * DAY);
+    expect(await internal("archive")).toMatchObject({ archived: 4, deleted: 4 });
+    for (let i = 3; i < 5; i++) await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: `m${i}`, secret: `SALARY-${i}` });
+    expect(encodeJson(await rows())).toContain("SALARY-3");
+    expect(encodeJson(await archived())).toContain("SALARY-0");
+
+    // One row per batch: the loop takes every batch.
+    const r = (await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "redact", archives: true, batchSize: 1 })) as { rows: { processed: number; redacted: number }; archives: { rewritten: number; rows: number } };
+    expect(r.rows).toEqual({ processed: 2, redacted: 2, deleted: 0 });
+    expect(r.archives).toMatchObject({ scanned: 1, rewritten: 1, removed: 0, rows: 3 });
+    const here = await rows();
+    expect(here).toHaveLength(2);
+    for (const x of here) {
+      expect(x.diff).toEqual({ title: { from: REDACTED, to: REDACTED }, folder: { to: "inbox" }, _bi_title: { to: REDACTED }, _e2ee: { to: expect.objectContaining({ __e2ee: 1, bytes: 64 }) } });
+    }
+    const all = await archived();
+    expect(encodeJson(here) + encodeJson(all.filter((x) => x.table === "mail"))).not.toMatch(/SALARY|\$bytes|aaaaaaaa/);
+    // Another table's history is not this purge's.
+    expect(encodeJson(all)).toContain("KEEP-OTHER");
+    expect(all).toHaveLength(4);
+    // The archive's metadata and its batch follow the rewrite (same row count: redacted in place).
+    const obj = [...bucket.objects.values()][0]!;
+    expect(obj.customMetadata.count).toBe("4");
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: Array<{ count: number; bytes: number }> };
+    expect(batches.page[0]).toMatchObject({ count: 4, bytes: obj.size });
+    // Idempotent: a second pass finds nothing to change.
+    expect(await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "redact", archives: true })).toMatchObject({ rows: { redacted: 0 }, archives: { rewritten: 0, rows: 0 } });
+  });
+
+  test("delete: the table's rows leave the shard and the archives; an archive left empty is removed with its batch", async () => {
+    const { ember, bucket, rows, internal, archived } = purgeSetup();
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "a", secret: "SALARY-A" });
+    await ember.advance(2 * DAY);
+    expect(await internal("archive")).toMatchObject({ archived: 1 });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o", secret: "KEEP-OTHER" });
+    await ember.advance(2 * DAY);
+    expect(await internal("archive")).toMatchObject({ archived: 1 });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "b", secret: "SALARY-B" });
+    expect(bucket.objects.size).toBe(2);
+    const r = await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true });
+    expect(r).toMatchObject({ rows: { processed: 1, deleted: 1 }, archives: { removed: 1, rewritten: 0, rows: 1 } });
+    expect(await rows()).toEqual([]);
+    expect(bucket.objects.size).toBe(1);
+    expect(encodeJson(await archived())).not.toContain("SALARY");
+    expect(encodeJson(await archived())).toContain("KEEP-OTHER");
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: unknown[] };
+    expect(batches.page).toHaveLength(1);
+  });
+
+  test("a bucket without delete: an archive left empty is rewritten empty; app events (no table) cannot be targeted", async () => {
+    const { ember, bucket, internal, archived } = purgeSetup();
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "a", secret: "SALARY-A" });
+    await ember.advance(2 * DAY);
+    await internal("archive");
+    (bucket as { delete?: unknown }).delete = undefined;
+    expect(await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true })).toMatchObject({ archives: { rewritten: 1, removed: 0 } });
+    expect(bucket.objects.size).toBe(1);
+    expect(await archived()).toEqual([]);
+    await expect(ember.action(unsafeRef<"action">("purge:run"), { table: "", mode: "delete", archives: false })).rejects.toThrow(/needs a table/);
   });
 });

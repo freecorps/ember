@@ -18,6 +18,8 @@ export interface R2BucketLike {
     limit?: number;
     include?: Array<"httpMetadata" | "customMetadata">;
   }): Promise<{ objects: Array<{ key: string; size: number; uploaded: Date; customMetadata?: Record<string, string> }>; truncated: boolean; cursor?: string }>;
+  /** Removes an object (`scrubArchives` with mode "delete", an archive left without rows). Optional: without it, such an archive is rewritten empty. */
+  delete?(key: string): Promise<void>;
 }
 
 /** Gzip of one tagged-JSON line per value. */

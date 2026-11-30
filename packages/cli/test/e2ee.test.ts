@@ -285,6 +285,13 @@ describe("ember e2ee", () => {
     // A revocation acts on every document: without --all-documents a current-epoch document would keep the grant.
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, revoke: ["g1"] })).rejects.toThrow(/--revoke needs --direction rekey --all-documents/);
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "upgrade-pq", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, revoke: ["g1"] })).rejects.toThrow(/--revoke needs --direction rekey --all-documents/);
+    // #203 (N3): one grant dropped by gid, on any client re-seal, without --all-documents.
+    seen.length = 0;
+    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, dropGrant: ["g7, g8"] });
+    expect(seen[0]).toMatchObject({ grants: { drop: ["g7", "g8"] } });
+    expect((seen[0]!.grants as { revoke?: unknown }).revoke).toBeUndefined();
+    for (const dropGrant of [[","], [""], ["g1,"]]) await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, dropGrant })).rejects.toThrow(/--drop-grant takes grant ids/);
+    for (const direction of ["encrypt", "decrypt"] as const) await expect(e2eeMigrate({ ...o, table: "notes", direction, keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, dropGrant: ["g1"] })).rejects.toThrow(/--drop-grant is for a client-side re-seal/);
     // Without --witness no device grant can be checked: dropping them all is said out loud.
     expect(warned.some((l) => /^warning: --drop-unreachable-grants without --witness drops EVERY grant a device signed/.test(l))).toBe(true);
     // Dropping grants takes the table name as its typed confirmation.
@@ -300,6 +307,42 @@ describe("ember e2ee", () => {
     await e2eeMigrate({ ...o, table: "diary", direction: "rekey", keyFile, noKt: true, minHead: "1:1", yes: true, e2ee: fake, userField: "owner" });
     expect((seen[0]!.userScope as (d: object) => string)({ owner: "u_1" })).toBe("user:u_1");
     expect(seen[0]!.blindIndexes).toEqual({ t: { field: "text", normalize: "exact" } });
+  });
+
+  it("--purge-audit (#203): once encrypt is done, the audit log of each shard, then the R2 archives once", async () => {
+    const withPurge = { ...manifest, functions: [...manifest.functions, { name: "e2eeMigrate:purgeAudit", type: "action", visibility: "internal" }] };
+    const p = project(withPurge);
+    const r = runner();
+    const purges: Array<{ shard: string; args: Record<string, unknown> }> = [];
+    const fetchImpl = (async (input: string, init?: RequestInit) => {
+      const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
+      if (body.fn !== "e2eeMigrate:purgeAudit") return r.fetch(input, init);
+      purges.push({ shard: body.shard, args: body.args });
+      // Two pages each: a cursor, then done.
+      const first = body.args.cursor === null;
+      return new Response(encodeJson({ ok: true, value: { done: !first, cursor: first ? "c1" : null, processed: 2, rows: 3 } }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const lines: string[] = [];
+    const o = { url: "http://127.0.0.1:8787", adminToken: "tok", project: p, fetch: fetchImpl, log: (l: string) => lines.push(l), all: true, catalog: async () => ["org:a", "org:b"] };
+    // The server side needs --wait (the purge runs once the job is done); only encrypt; only with the app's purgeAudit.
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "encrypt", purgeAudit: "redact" })).rejects.toThrow(/needs --wait/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", purgeAudit: "redact" })).rejects.toThrow(/--purge-audit is for --direction encrypt/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "encrypt", wait: true, purgeAudit: "nope" as never })).rejects.toThrow(/redact or delete/);
+    await expect(e2eeMigrate({ ...o, project: project(), table: "notes", direction: "encrypt", wait: true, purgeAudit: "redact" })).rejects.toThrow(/exports no purgeAudit/);
+    expect(purges).toEqual([]);
+    const outs = await e2eeMigrate({ ...o, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "redact" });
+    expect(outs.map((x) => [x.shard, x.job?.state, x.error])).toEqual([["org:a", "done", undefined], ["org:b", "done", undefined]]);
+    expect(purges.map((x) => [x.shard, x.args.archives ?? false, x.args.cursor])).toEqual([
+      ["org:a", false, null],
+      ["org:a", false, "c1"],
+      ["org:b", false, null],
+      ["org:b", false, "c1"],
+      ["org:a", true, null],
+      ["org:a", true, "c1"],
+    ]);
+    expect(purges.every((x) => x.args.table === "notes" && x.args.mode === "redact")).toBe(true);
+    expect(lines).toContain("  org:a: audit log: 4 row(s) of notes redacted where they held plaintext");
+    expect(lines).toContain("  audit archives (R2): 6 row(s) of notes redacted");
   });
 
   it("an empty --key-file is refused, never read as \"no key file\" (which would start the server-side encrypt)", async () => {

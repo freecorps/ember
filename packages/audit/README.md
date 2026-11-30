@@ -65,8 +65,18 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > **History from before sealing stays.** Rows written before a table was declared `.e2ee()`, before its documents were
 > sealed (PR 7's migration seals documents that were in clear) or before this version keep the plaintext values they
 > recorded, in the shard **and in the R2 archives** (gzip NDJSON, kept as long as your bucket keeps them). Redaction
-> applies to new rows only. Purge or rewrite them yourself if that matters (delete the archive objects, and the rows
-> by `table`); a purge on migration is a follow-up of PR 7 (`ember e2ee migrate`).
+> applies to new rows only. Purge them when the table is encrypted:
+> `ember e2ee migrate --direction encrypt --purge-audit redact|delete` (give `E2eeMigrations` the log:
+> `new E2eeMigrations(components.e2ee, { ..., audit: components.audit.lib })`), or from your own action:
+>
+> ```ts
+> await new Audit(components.audit).purgeTable(ctx, { table: "messages", mode: "redact", fields: ["subject", "body"], archives: true });
+> ```
+>
+> `"redact"` replaces `fields` and every `_bi_*` with `"[redacted]"` and keeps envelopes only as their summary;
+> `"delete"` removes the table's rows. It runs on the shard you call it on (`lib.redactTable`, batches of up to 1500),
+> then over the install's R2 archives (`lib.scrubArchives`: each archive holding the table's rows is rewritten, or
+> removed when it is left empty and the bucket has `delete`). Purge every shard before the archives.
 
 ## Reading
 

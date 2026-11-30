@@ -209,7 +209,11 @@ Commands:
                                           rekey --all-documents (every document gets a new DEK). A grant
                                           whose recipient cannot be reached, or a device grant whose grantor's chain
                                           cannot be verified with --witness, stops the run (its gid in the job's
-                                          error) unless --drop-unreachable-grants <table> (they lose access).
+                                          error) unless --drop-unreachable-grants <table> (they lose access),
+                                          or --drop-grant <gid> drops just that one (any client re-seal).
+                                          --purge-audit redact|delete (encrypt): once done, the table's plaintext
+                                          history leaves the app's audit log (E2eeMigrations({ audit })), shards
+                                          then R2 archives; the server side needs --wait.
                                           --user-field: the field naming each document's user (scope "user").
                                           --policy-module: the app's policy module of the table (decrypt).
                                           --accept-policy-change: confirm the signed policy change the run printed.
@@ -870,6 +874,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           "min-head": { type: "string" },
           revoke: { type: "string", multiple: true },
           "drop-unreachable-grants": { type: "string" },
+          "drop-grant": { type: "string", multiple: true },
+          "purge-audit": { type: "string" },
           "user-field": { type: "string" },
           as: { type: "string" },
           "concurrency-docs": { type: "string" },
@@ -933,6 +939,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         // The operands as given: e2eeMigrate splits them and refuses one with an empty selector (`--revoke=,`).
         ...(values.revoke !== undefined ? { revoke: values.revoke } : {}),
         ...(values["drop-unreachable-grants"] !== undefined ? { dropUnreachableGrants: values["drop-unreachable-grants"] } : {}),
+        ...(values["drop-grant"] !== undefined ? { dropGrant: values["drop-grant"] } : {}),
+        ...(values["purge-audit"] !== undefined ? { purgeAudit: values["purge-audit"] as "redact" | "delete" } : {}),
         ...(values["user-field"] ? { userField: values["user-field"] } : {}),
         ...(values["concurrency-docs"] ? { clientConcurrency: Math.max(1, num("concurrency-docs") || 4) } : {}),
         ...(values["delay-ms"] ? { delayMs: Math.max(0, num("delay-ms") || 0) } : {}),
