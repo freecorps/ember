@@ -535,9 +535,10 @@ export class E2eeKeyring {
   /** The generations of `orgId`'s chain this keyring holds any scope secret of, newest first. */
   generations(orgId: string): number[] {
     const out = new Set<number>();
-    for (const at of this.scopes.keys()) {
+    for (const [at, m] of this.scopes) {
+      if (m.size === 0) continue;
       const [o, g] = JSON.parse(at) as [string, number, string];
-      if (o === orgId && this.scopes.get(at)!.size > 0) out.add(g);
+      if (o === orgId) out.add(g);
     }
     return [...out].sort((a, b) => b - a);
   }
