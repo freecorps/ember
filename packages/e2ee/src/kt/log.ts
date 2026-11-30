@@ -235,6 +235,10 @@ const CONFIRM_STALE_MS = 10 * 60_000;
 export const KT_SUBMIT_BUDGET_MS = 30_000;
 /** The default interval of a pinned witness's cosignature refresh (`KtConfig.cosigRefreshMs`): 5 minutes. */
 export const KT_COSIG_REFRESH_MS = KT_COSIG_MAX_AGE_MS / 2;
+/** How long before a kept cosignature expires its refresh runs (time to get the next one): 1 minute. */
+const COSIG_REFRESH_MARGIN_MS = KT_COSIG_MAX_AGE_MS / 10;
+/** The soonest a refresh runs again (a witness still serving an old cosignature is not asked in a loop): 15 s. */
+const COSIG_REFRESH_FLOOR_MS = 15_000;
 /** The install's cosignature refresh interval (0: off; clamped to [1 s, `KT_COSIG_MAX_AGE_MS`]). */
 const cosigRefreshOf = (cfg: KtConfig | undefined): number => {
   const ms = cfg?.cosigRefreshMs;
@@ -1381,11 +1385,12 @@ export const ktFunctions = {
       const b = proofBundle(rowsOf(c.db as LooseReader, a.logId, false, c), a.chain, a.entity, a.fromSize);
       if (!b) return b;
       // The configured witnesses' cosignatures of exactly this head (a client checks them against its own pins).
-      // Each from its configured witness at that witness's CURRENT url (a replaced witness's is never served).
+      // Each from its configured witness at that witness's CURRENT url (a replaced witness's is never served), and
+      // only while a client would still take it (`KT_COSIG_MAX_AGE_MS`): a witness gone quiet leaves none, not a stale one.
       const cosigs: WitnessCosig[] = [];
       for (const w of witnessesOf(configOf(c))) {
         const r = relayRow(c.db as LooseReader, a.logId, w.id);
-        if (r && r.cosigUrl === w.url && r.cosigSize === b.sth.treeSize && isWitnessCosig(r.cosig) && byPin(r.cosig, w)) cosigs.push(r.cosig);
+        if (r && r.cosigUrl === w.url && r.cosigSize === b.sth.treeSize && isWitnessCosig(r.cosig) && byPin(r.cosig, w) && c.now - r.cosig.timestamp < KT_COSIG_MAX_AGE_MS) cosigs.push(r.cosig);
       }
       return cosigs.length > 0 ? { ...b, cosigs } : b;
     },
@@ -1505,7 +1510,7 @@ export const ktFunctions = {
    * nothing). A policy of a LOWER `revision` than the kept one never replaces it (equal: the later read wins); one that
    * relaxes the kept one retries the entities it may have blocked. Of two cosignatures of one witness, the higher
    * `cosigSize`, then the newer `timestamp`, is kept; a pinned witness caught up with one is refreshed every
-   * `cosigRefreshMs` (one chain per log and witness).
+   * `cosigRefreshMs` (one chain per log and witness), and always before the kept cosignature expires.
    */
   relayed: mutation({
     args: { logId: v.string(), attempt: v.number(), outcome: v.any(), witnessUrl: v.optional(v.string()), witnessId: v.optional(v.string()), policyKeyId: v.optional(v.string()) },
@@ -1557,6 +1562,11 @@ export const ktFunctions = {
       const caughtUp = o.status === "ok" || (o.caughtUp === true && o.status === "config");
       const refreshMs = cosigRefreshOf(configOf(c));
       const willRefresh = Boolean(w.key && refreshMs > 0 && got && caughtUp);
+      // The kept cosignature expires at its SIGNING time + `KT_COSIG_MAX_AGE_MS` (a witness may serve a cached one, already
+      // old): the next refresh runs `COSIG_REFRESH_MARGIN_MS` before that, never later than `refreshMs`, never sooner
+      // than `COSIG_REFRESH_FLOOR_MS` (a witness that keeps serving an old one is asked again slowly, not in a loop).
+      const keptCosig = (cosig as { cosig?: WitnessCosig }).cosig;
+      const refreshIn = keptCosig ? Math.max(Math.min(refreshMs, COSIG_REFRESH_FLOOR_MS), Math.min(refreshMs, keptCosig.timestamp + KT_COSIG_MAX_AGE_MS - COSIG_REFRESH_MARGIN_MS - c.now)) : refreshMs;
       const needsBackoff = o.status === "unavailable" || o.status === "refused" || o.status === "diverged" || (o.status === "config" && o.policy !== undefined) || noPolicy;
       let retryAt = r?.retryAt as number | undefined;
       let cosigRefreshAt = typeof r?.cosigRefreshAt === "number" && r.cosigUrl === w.url ? r.cosigRefreshAt : undefined;
@@ -1568,8 +1578,8 @@ export const ktFunctions = {
       // cosignature keeps refreshing while the policy mismatch stays visible.
       else if (needsBackoff) {
         attempt = a.attempt + 1;
-        const delay = willRefresh ? Math.min(RELAY_BACKOFF_MS(a.attempt), refreshMs) : RELAY_BACKOFF_MS(a.attempt);
-        const needRetry = retryAt === undefined || retryAt <= c.now || (willRefresh && retryAt > c.now + refreshMs);
+        const delay = willRefresh ? Math.min(RELAY_BACKOFF_MS(a.attempt), refreshIn) : RELAY_BACKOFF_MS(a.attempt);
+        const needRetry = retryAt === undefined || retryAt <= c.now || (willRefresh && retryAt > c.now + refreshIn);
         const coveredByRefresh = willRefresh && cosigRefreshAt !== undefined && cosigRefreshAt > c.now && cosigRefreshAt <= c.now + delay;
         if (needRetry && !coveredByRefresh) {
           retryAt = c.now + delay;
@@ -1578,9 +1588,11 @@ export const ktFunctions = {
         }
       } else {
         retryAt = undefined;
-        if (willRefresh && (cosigRefreshAt === undefined || cosigRefreshAt <= c.now)) {
-          cosigRefreshAt = c.now + refreshMs;
-          c.scheduler?.runAfter(refreshMs, SUBMIT, { logId: a.logId, witnessId: w.id });
+        // A refresh already due later than the kept cosignature allows is brought forward (the later run then finds
+        // this one's `cosigRefreshAt` ahead and schedules nothing).
+        if (willRefresh && (cosigRefreshAt === undefined || cosigRefreshAt <= c.now || cosigRefreshAt > c.now + refreshIn)) {
+          cosigRefreshAt = c.now + refreshIn;
+          c.scheduler?.runAfter(refreshIn, SUBMIT, { logId: a.logId, witnessId: w.id });
         }
       }
       // The witness's policy, kept once seen, with the URL it came from (the append gates read it for that witness only).

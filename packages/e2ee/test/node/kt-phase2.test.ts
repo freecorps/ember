@@ -505,7 +505,9 @@ describe("the review of PR #208, second round (the component)", () => {
     const W = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => w.t.now(), idpKeys, witnessId: "w1", witnessKey: signer(k1) });
     const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
     let sthReads = 0;
+    let up = true;
     vi.stubGlobal("fetch", (u: string, init?: RequestInit) => {
+      if (!up) return Promise.reject(new Error("down"));
       if (new URL(u).pathname.endsWith("/sth")) sthReads++;
       return h(new Request(u, init));
     });
@@ -527,7 +529,33 @@ describe("the review of PR #208, second round (the component)", () => {
     expect(sthReads - reads).toBeGreaterThanOrEqual(10);
     expect(sthReads - reads).toBeLessThanOrEqual(14);
     expect((await status(w)).treeSize).toBe(2);
+    // The witness goes quiet: once its last cosignature is past the clients' max age, the proof carries none (the
+    // plain proof), never the expired one.
+    up = false;
+    await w.t.advance(KT_COSIG_MAX_AGE_MS + 60_000);
+    const quiet = await proofOf(w, "ana");
+    expect(quiet.sth.treeSize).toBe(2);
+    expect(quiet.cosigs).toBeUndefined();
   }, 60_000);
+
+  it("the refresh runs before the KEPT cosignature expires, even when the witness serves an old cached one", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    // The install refreshes every 9 minutes; the witness serves a cached cosignature up to the 10-minute max age.
+    const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: "https://w1.test/v1", key: pub(k1) }], cosigRefreshMs: 9 * 60_000 }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const W = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => w.t.now(), idpKeys, witnessId: "w1", witnessKey: signer(k1), cosigRefreshMs: 24 * 60 * 60_000 });
+    const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => h(new Request(u, init)));
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    // Every 30 s for 40 minutes: a cosignature a client takes is always served (a refresh scheduled 9 minutes after
+    // reading a 9-minute-old cached one would leave the head without one for 8 minutes).
+    for (let i = 0; i < 80; i++) {
+      await w.t.advance(30_000);
+      const b = await proofOf(w, "ana");
+      expect(b.cosigs?.length, `at ${(i + 1) * 30} s`).toBe(1);
+      expect(verifyWitnessCosig(b.sth, b.cosigs![0], pub(k1), { witnessId: "w1", now: w.t.now(), maxAgeMs: KT_COSIG_MAX_AGE_MS })).toBe(true);
+    }
+  }, 120_000);
 
   it("each witness gets submissions under its OWN bounds: a strict one never shrinks another's", async () => {
     const SECRET2 = "kt-relay-secret-2-0123456789";
