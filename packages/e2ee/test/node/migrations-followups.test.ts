@@ -387,20 +387,47 @@ describe("#203: EMBERF2 in the client runner (path B)", () => {
     expect(d._e2ee!.files ?? []).toEqual([]);
   });
 
-  it("an object with the reference's fields plus others is not one reference: never rotated into a reference without them (#207)", async () => {
+  it("an object with the reference's fields plus others: its reference is rotated, its other fields kept and walked (#207)", async () => {
     const w = await migrationWorld();
     const vt = w.manifest.tables.vault!;
     const refShape = vt.files!.doc! as { kind: "object"; fields: Record<string, unknown> };
-    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, doc: { kind: "object", fields: { ...refShape.fields, attachment: { shape: { kind: "file" }, optional: true } } } } } } };
-    const ref1 = await upload(w, enc.encode("the main file"));
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, doc: { kind: "object", fields: { ...refShape.fields, caption: { shape: { kind: "string" }, optional: true }, attachment: { shape: { kind: "file" }, optional: true } } } } } } };
+    const ref1 = await upload(w, enc.encode("the main file"), { name: "main.pdf" });
     const attachment = await putFile(w, enc.encode("the app's own attachment"));
-    const id = await sealedVault(w, 1, async () => ({ fields: { title: "t", doc: { ...ref1, attachment } }, files: [ref1.id, attachment] }));
+    const id = await sealedVault(w, 1, async () => ({ fields: { title: "t", doc: { ...ref1, caption: "Q3", attachment } }, files: [ref1.id, attachment] }));
     await w.rotate();
-    // Walked as an object: its `id` is a bare v.file() holding an EMBERF2 object, which fails closed (nothing dropped).
-    await expect(runner(w, "rekey", { manifest: manifest as never })).rejects.toMatchObject({ data: { reason: "files" } });
+    expect(await runner(w, "rekey", { manifest: manifest as never })).toMatchObject({ state: "done", changed: 1 });
     const d = (await get(w, id))!;
-    expect(d._e2ee!.epoch).toBe(1);
-    expect((await openScope(w, d, 1)).doc).toMatchObject({ id: ref1.id, attachment });
+    expect(d._e2ee!.epoch).toBe(2);
+    const f = (await openScope(w, d, 2)).doc as unknown as E2eeFileRef & { caption: string; attachment: string };
+    // The reference rotated (a new object and File DEK), its own extra fields kept, the app's attachment as it was.
+    expect(f.id).not.toBe(ref1.id);
+    expect(f.key).not.toEqual(ref1.key);
+    expect(f).toMatchObject({ name: "main.pdf", caption: "Q3", attachment });
+    expect(new TextDecoder().decode(await openFileBytes(await readFile(w, f.id), f))).toBe("the main file");
+    expect(new Set(d._e2ee!.files)).toEqual(new Set([f.id, attachment]));
+  });
+
+  it("reshape-fields: a v.file() that becomes v.union(E2eeFileRef, v.string()) keeps its file in the inventory; a string the envelope never listed stays a string (#207)", async () => {
+    const w = await migrationWorld();
+    const sentinel = "b".repeat(32);
+    let bare = "";
+    const id = await sealedVault(w, 1, async (seal, docId) => {
+      bare = await putFile(w, await sealFileBlob(enc.encode("tracked"), { doc: { shard: "org:acme", table: "vault", docId }, field: "plain", ordinal: 0 }, seal), true);
+      return { fields: { title: "t", plain: bare }, files: [bare] };
+    });
+    const other = await sealedVault(w, 1, async () => ({ fields: { title: "u", plain: sentinel }, files: [] }));
+    const vt = w.manifest.tables.vault!;
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, fields: [...vt.fields, "note"], files: { ...vt.files, plain: { kind: "union", members: [vt.files!.doc!, { kind: "string" }] } } } } };
+    expect(await runner(w, "reshape-fields", { manifest: manifest as never })).toMatchObject({ state: "done", changed: 2 });
+    const d = (await get(w, id))!;
+    const ref = (await openScope(w, d, 1)).plain as unknown as E2eeFileRef;
+    expect(typeof ref).toBe("object");
+    expect(new TextDecoder().decode(await openFileBytes(await readFile(w, ref.id), ref))).toBe("tracked");
+    expect(d._e2ee!.files).toEqual([ref.id]);
+    const o = (await get(w, other))!;
+    expect((await openScope(w, o, 1)).plain).toBe(sentinel);
+    expect(o._e2ee!.files ?? []).toEqual([]);
   });
 });
 
@@ -526,6 +553,17 @@ describe("#203 N3: liveness after a reset with an unproved scope grant", () => {
     expect((await item(w, id)).grants).toHaveLength(1);
   });
 
+  it("a key the keyring holds opens the wrap: the older generation's links are never read (#207)", async () => {
+    const { w, id, gids, run } = await resetWorld([{ epoch: 2, tamper: "none" }]);
+    const base = w.transport();
+    let older = 0;
+    // A query for generation 1's links that never settles: the run must not wait on it.
+    const transport = { ...base, query: (fn: string, a: Record<string, unknown>) => (fn === "mig:orgLinks" && a.chainGen === 1 ? (older++, new Promise<never>(() => {})) : base.query(fn, a)) };
+    expect(await run({ transport })).toMatchObject({ state: "done", changed: 1 });
+    expect(older).toBe(0);
+    expect((await item(w, id)).grants.map((g) => g.gid)).toEqual(gids);
+  });
+
   it("an epoch generation 1 DID publish, its key gone: the run stops (the grant may be real); --drop-grant <gid> drops that one, other grants kept", async () => {
     const { w, id, gids, run } = await resetWorld([
       { epoch: 1, tamper: "flip" },
@@ -557,6 +595,8 @@ describe("#203 (S6): purgeAudit, the table's plaintext history out of the app's 
     expect(w.auditCalls).toEqual([
       { fn: "redactTable", args: { table: "vault", mode: "redact", fields: ["title", "doc", "either", "plain"], cursor: null } },
       { fn: "redactTable", args: { table: "vault", mode: "redact", fields: ["title", "doc", "either", "plain"], cursor: "next" } },
+      // The shard's rows are purged (the last page): its pending archive batch is settled before any archive scrub (#207).
+      { fn: "settlePending", args: {} },
       { fn: "scrubArchives", args: { table: "vault", mode: "delete", fields: ["title", "doc", "either", "plain"], cursor: null } },
     ]);
   });

@@ -77,7 +77,7 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
     manifest,
     module: "mig",
     pool: new Workpool(components.pool as never, { maxParallelism: 1 }) as never,
-    ...(o.audit ? { audit: { redactTable: anyApi.fakeAudit!.redactTable, scrubArchives: anyApi.fakeAudit!.scrubArchives } } : {}),
+    ...(o.audit ? { audit: { redactTable: anyApi.fakeAudit!.redactTable, scrubArchives: anyApi.fakeAudit!.scrubArchives, settlePending: anyApi.fakeAudit!.settlePending } } : {}),
   });
   const fns = m.functions();
   // emberTest calls only public actions from outside (the CLI's admin calls reach internal ones): public aliases.
@@ -129,6 +129,7 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
     },
     fakeAudit: {
       redactTable: mutationGeneric({ args: { table: v.string(), mode: v.string(), fields: v.optional(v.array(v.string())), cursor: v.optional(v.union(v.string(), v.null())) }, handler: (_ctx: any, a: any) => (auditCalls.push({ fn: "redactTable", args: a }), { processed: 1, redacted: 1, deleted: 0, cursor: a.cursor ? null : "next", done: !!a.cursor }) }),
+      settlePending: actionGeneric({ args: {}, handler: async () => (auditCalls.push({ fn: "settlePending", args: {} }), { settled: false }) }),
       scrubArchives: actionGeneric({ args: { table: v.string(), mode: v.string(), fields: v.optional(v.array(v.string())), cursor: v.optional(v.union(v.string(), v.null())) }, handler: async (_ctx: any, a: any) => (auditCalls.push({ fn: "scrubArchives", args: a }), { scanned: 1, rewritten: 1, removed: 0, rows: 1, cursor: null, done: true }) }),
     },
     vault: {

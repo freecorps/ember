@@ -245,13 +245,18 @@ export async function mapFiles(shape: Shape, value: unknown, fn: (id: string, or
 export type FileSlot = { field: string; ordinal: number };
 
 /** The slot of every file id of `fields` (no I/O): where each one was sealed (a file ref: its `id`). */
-async function fileSlots(t: E2eeClientTable, fields: Record<string, unknown>): Promise<Map<string, FileSlot>> {
+async function fileSlots(t: E2eeClientTable, fields: Record<string, unknown>, known?: ReadonlySet<string>): Promise<Map<string, FileSlot>> {
   const slots = new Map<string, FileSlot>();
-  await rewriteFileValues(t, fields, async (x, slot) => {
-    const id = typeof x === "string" ? x : x.id;
-    if (!slots.has(id)) slots.set(id, slot);
-    return x;
-  });
+  await rewriteFileValues(
+    t,
+    fields,
+    async (x, slot) => {
+      const id = typeof x === "string" ? x : x.id;
+      if (!slots.has(id)) slots.set(id, slot);
+      return x;
+    },
+    known,
+  );
   return slots;
 }
 
@@ -260,18 +265,18 @@ async function fileSlots(t: E2eeClientTable, fields: Record<string, unknown>): P
 /**
  * Whether a shape is an `E2eeFileRef` (`e2eeFileRefValidator`): an object with `v: 1`, a `v.file()` `id`, the File
  * DEK `key` and the header's `fid` (bytes), `chunk`, `size`, `sha256`. Its file is an `EMBERF2` object whose key
- * travels in the payload (PR 8), not a `sealFileBlob` (`EMBERF1`) bound to the document's slot.
+ * travels in the payload (PR 8), not a `sealFileBlob` (`EMBERF1`) bound to the document's slot. An object that adds
+ * fields of its own (`{ ...refFields, attachment: v.file() }`) is one too: its reference is rotated as one, and its
+ * other fields are kept and walked (`refPosition`, #207).
  */
 const isFileRefShape = (s: Shape): boolean => {
   if (s.kind !== "object") return false;
   const f = s.fields;
-  // Only the reference's own fields (CodeRabbit, #207): an object that adds others (an `attachment: v.file()` beside
-  // them) is not one reference, since rotating it (`fileRef`) would drop them. It is walked as any object: its `id` is
-  // then a bare `v.file()`, so an `EMBERF2` object there fails closed instead of losing the extra fields.
-  if (!Object.keys(f).every((k) => FILE_REF_FIELDS.has(k))) return false;
   return f.v?.shape.kind === "literal" && f.v.shape.value === 1 && f.id?.shape.kind === "file" && f.key?.shape.kind === "bytes" && f.fid?.shape.kind === "bytes" && !!f.chunk && !!f.size && !!f.sha256;
 };
 const FILE_REF_FIELDS: ReadonlySet<string> = new Set(Object.keys((e2eeFileRefValidator.shape as Extract<Shape, { kind: "object" }>).fields));
+/** The fields a reference shape adds to `e2eeFileRefValidator`'s (none for the validator itself). */
+const refExtras = (s: Shape): Array<[string, Shape]> => (s.kind === "object" ? Object.entries(s.fields).filter(([k]) => !FILE_REF_FIELDS.has(k)).map(([k, f]): [string, Shape] => [k, f.shape]) : []);
 /** What a file position accepts: a bare `v.file()` id, an `E2eeFileRef`, or both (a union of the two). */
 type FileAccepts = { file: boolean; ref: boolean };
 type FileValue = string | E2eeFileRef;
@@ -282,10 +287,10 @@ const isRefValue = (x: unknown): x is E2eeFileRef => typeof x === "object" && x 
  * `fn` what the position accepts. A bare id where only a reference fits (a `reshape-fields` from `v.file()` to an
  * `E2eeFileRef`) is handed over too. Ordinals count positions in traversal order, as `mapFiles` counts ids.
  */
-async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, ordinal: number, accepts: FileAccepts) => Promise<FileValue>, counter: { n: number }, inUnion = false): Promise<unknown> {
+async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, ordinal: number, accepts: FileAccepts) => Promise<FileValue>, counter: { n: number }, inUnion = false, known?: ReadonlySet<string>): Promise<unknown> {
   if (value === undefined || value === null) return value;
   if (isFileRefShape(shape)) {
-    if (isRefValue(value)) return fn(value, counter.n++, { file: false, ref: true });
+    if (isRefValue(value)) return refPosition(shape, value, fn, counter, inUnion, known, false);
     return isFileRef(value, inUnion) ? fn(value, counter.n++, { file: false, ref: true }) : value;
   }
   switch (shape.kind) {
@@ -295,31 +300,33 @@ async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, or
     case "object": {
       if (typeof value !== "object" || Array.isArray(value)) return value;
       const out: Record<string, unknown> = { ...(value as Record<string, unknown>) };
-      for (const [k, f] of Object.entries(shape.fields)) if (Object.hasOwn(out, k)) out[k] = await mapFileValues(f.shape, out[k], fn, counter, inUnion);
+      for (const [k, f] of Object.entries(shape.fields)) if (Object.hasOwn(out, k)) out[k] = await mapFileValues(f.shape, out[k], fn, counter, inUnion, known);
       return out;
     }
     case "array": {
       if (!Array.isArray(value)) return value;
       const out: unknown[] = [];
-      for (const x of value) out.push(await mapFileValues(shape.item, x, fn, counter, inUnion));
+      for (const x of value) out.push(await mapFileValues(shape.item, x, fn, counter, inUnion, known));
       return out;
     }
     case "record": {
       if (typeof value !== "object" || Array.isArray(value)) return value;
       const out: Record<string, unknown> = {};
-      for (const [k, x] of Object.entries(value as Record<string, unknown>)) out[k] = await mapFileValues(shape.value, x, fn, counter, inUnion);
+      for (const [k, x] of Object.entries(value as Record<string, unknown>)) out[k] = await mapFileValues(shape.value, x, fn, counter, inUnion, known);
       return out;
     }
     case "union": {
       const fileMember = shape.members.some((m) => m.kind === "file");
       const refMember = shape.members.find(isFileRefShape);
-      // A string that a non-file member takes (a literal sentinel beside a reference, with no bare `v.file()`: CodeRabbit,
-      // #207) stays that member's; any other id-like string is a file (a bare `EMBERF1` id where a reference fits too).
-      const asOther = typeof value === "string" && !fileMember && shape.members.some((m) => m.kind !== "file" && !isFileRefShape(m) && validate(m, value).ok);
+      // A string that a non-file member takes (a literal sentinel, a `v.string()`, beside a reference with no bare
+      // `v.file()`: CodeRabbit, #207) stays that member's, unless the payload's own (authenticated) inventory lists it
+      // (`known`: the old envelope's `files`): then it is a file the document holds (a `v.file()` that became
+      // `v.union(ref, v.string())`), kept in the new inventory. Any other id-like string is a file.
+      const asOther = typeof value === "string" && !fileMember && !known?.has(value) && shape.members.some((m) => m.kind !== "file" && !isFileRefShape(m) && validate(m, value).ok);
       if (typeof value === "string" && !asOther && (fileMember || refMember) && isFileRef(value, true)) return fn(value, counter.n++, { file: fileMember, ref: !!refMember });
-      if (refMember && isRefValue(value) && validate(refMember, value).ok) return fn(value, counter.n++, { file: fileMember, ref: true });
+      if (refMember && isRefValue(value) && validate(refMember, value).ok) return refPosition(refMember, value, fn, counter, true, known, fileMember);
       const member = shape.members.find((m) => m.kind !== "file" && !isFileRefShape(m) && validate(m, value).ok);
-      if (member) return mapFileValues(member, value, fn, counter, true);
+      if (member) return mapFileValues(member, value, fn, counter, true, known);
       if (fileMember && !refMember && isRefValue(value) && validate(e2eeFileRefValidator.shape, value).ok) return fn(value, counter.n++, { file: true, ref: false });
       return value;
     }
@@ -328,8 +335,25 @@ async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, or
   }
 }
 
+/**
+ * One reference position: the reference handed to `fn` (rotated, kept, opened), then the fields its shape adds to
+ * `e2eeFileRefValidator`'s kept and walked in turn (their files counted after the reference's). A reference with such
+ * fields only fits a reference (`file: false`): a bare id would drop them.
+ */
+async function refPosition(shape: Shape, value: E2eeFileRef, fn: (x: FileValue, ordinal: number, accepts: FileAccepts) => Promise<FileValue>, counter: { n: number }, inUnion: boolean, known: ReadonlySet<string> | undefined, file: boolean): Promise<unknown> {
+  const extras = refExtras(shape);
+  const head = await fn(value, counter.n++, { file: file && !extras.length, ref: true });
+  if (!extras.length) return head;
+  if (typeof head === "string") throw migrationFailed("files");
+  const src = value as unknown as Record<string, unknown>;
+  const out: Record<string, unknown> = Object.fromEntries(Object.entries(src).filter(([k]) => !FILE_REF_FIELDS.has(k)));
+  Object.assign(out, head);
+  for (const [k, s] of extras) if (Object.hasOwn(src, k)) out[k] = await mapFileValues(s, src[k], fn, counter, inUnion, known);
+  return out;
+}
+
 /** `rewriteFiles` over file positions (bare ids and `E2eeFileRef`s): the new fields and every file id they hold. */
-async function rewriteFileValues(t: E2eeClientTable, fields: Record<string, unknown>, fn: (x: FileValue, slot: FileSlot, accepts: FileAccepts) => Promise<FileValue>): Promise<{ fields: Record<string, unknown>; files: string[] }> {
+async function rewriteFileValues(t: E2eeClientTable, fields: Record<string, unknown>, fn: (x: FileValue, slot: FileSlot, accepts: FileAccepts) => Promise<FileValue>, known?: ReadonlySet<string>): Promise<{ fields: Record<string, unknown>; files: string[] }> {
   if (!t.files) return { fields, files: [] };
   const files: string[] = [];
   const out: Record<string, unknown> = { ...fields };
@@ -345,6 +369,8 @@ async function rewriteFileValues(t: E2eeClientTable, fields: Record<string, unkn
         return next;
       },
       { n: 0 },
+      false,
+      known,
     );
   }
   return { fields: out, files };
@@ -434,12 +460,17 @@ async function migrateFile(mode: FileMode, x: FileValue, accepts: FileAccepts, s
  * (a `v.file()` field that became an `E2eeFileRef`), or a reference where only a bare id fits. A `reshape-fields` of
  * a document whose field names did not change (same `fv`) still has its files to convert then (CodeRabbit, #207).
  */
-async function filesOutOfShape(t: E2eeClientTable, fields: Record<string, unknown>): Promise<boolean> {
+async function filesOutOfShape(t: E2eeClientTable, fields: Record<string, unknown>, known?: ReadonlySet<string>): Promise<boolean> {
   let out = false;
-  await rewriteFileValues(t, fields, async (x, _slot, accepts) => {
-    if (typeof x === "string" ? !accepts.file : !accepts.ref) out = true;
-    return x;
-  });
+  await rewriteFileValues(
+    t,
+    fields,
+    async (x, _slot, accepts) => {
+      if (typeof x === "string" ? !accepts.file : !accepts.ref) out = true;
+      return x;
+    },
+    known,
+  );
   return out;
 }
 
@@ -578,11 +609,13 @@ export type E2eeMigrationsOptions = {
   /** The scope of a document of a `scope: "user"` table (the server cannot tell which user it is for). */
   userScope?: (table: string, doc: Readonly<Record<string, unknown>>) => string;
   /**
-   * The app's audit log (`components.audit.lib` of `@freecorps/ember-audit`, structurally: its `redactTable` and
-   * `scrubArchives`): `purgeAudit` (`ember e2ee migrate --purge-audit redact|delete`) removes a table's plaintext
-   * history from it once the table is encrypted (S6 of the PR 8 review, #203).
+   * The app's audit log (`components.audit.lib` of `@freecorps/ember-audit`, structurally: its `redactTable`,
+   * `scrubArchives` and `settlePending`): `purgeAudit` (`ember e2ee migrate --purge-audit redact|delete`) removes a
+   * table's plaintext history from it once the table is encrypted (S6 of the PR 8 review, #203). `settlePending` (an
+   * audit release before #207 has none) runs once the shard's rows are purged: an archive run that read them before
+   * the purge cannot publish them after the archives are scrubbed.
    */
-  audit?: { redactTable: unknown; scrubArchives: unknown };
+  audit?: { redactTable: unknown; scrubArchives: unknown; settlePending?: unknown };
 };
 
 type Ctx = { db: unknown; auth: { getUserIdentity(): { subject: string } | null }; runQuery(fn: unknown, args?: unknown): unknown; runMutation(fn: unknown, args?: unknown): unknown; scheduler?: { runAfter(ms: number, fn: unknown, args: unknown): unknown } };
@@ -768,7 +801,11 @@ export class E2eeMigrations {
           const st = (await ctx.runQuery(c.migrations.status, { name: migrationJobName(a.table, "encrypt") })) as E2eeMigrationStatus | null;
           if (st?.state !== "done") throw migrationFailed("state");
           const args = { table: a.table, mode: a.mode, fields: [...t.fields], cursor: a.cursor ?? null };
-          return a.archives ? ctx.runAction(audit.scrubArchives, args) : ctx.runMutation(audit.redactTable, args);
+          if (a.archives) return ctx.runAction(audit.scrubArchives, args);
+          const r = (await ctx.runMutation(audit.redactTable, args)) as { done?: unknown };
+          // The shard's rows are purged: its pending archive batch is written again from them (#207).
+          if (r?.done === true && audit.settlePending) await ctx.runAction(audit.settlePending, {});
+          return r;
         },
       }),
 
@@ -1638,6 +1675,11 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       keys: [],
       ...(o.provider ? { provider: o.provider } : {}),
     });
+    /**
+     * The file ids the document's envelope lists (`files`, bound in its AAD: they count once the envelope opened): a
+     * string a non-file member of a union also takes is a file when listed there (#207).
+     */
+    const known: ReadonlySet<string> | undefined = Array.isArray(env?.files) && env.files.length ? new Set(env.files) : undefined;
     /** `migrateFile` for each position; a file it refuses stops the run naming it and the document. */
     const files = (mode: FileMode, fields: Record<string, unknown>, io: FileIo, was?: Map<string, FileSlot>, check?: (x: FileValue) => void) =>
       rewriteFileValues(t, fields, async (x, slot, accepts) => {
@@ -1653,7 +1695,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
           }
           throw e;
         }
-      });
+      }, known);
     if (o.direction === "encrypt") {
       if (env !== undefined) return null;
       const k = currentKey(scope);
@@ -1675,7 +1717,7 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     const curWkm = env.wkm;
     if (o.direction === "decrypt") {
       const opened = await open(docCtx, env);
-      const slots = await fileSlots(t, opened.fields);
+      const slots = await fileSlots(t, opened.fields, known);
       const r = await files("decrypt", opened.fields, ioFor(), slots);
       return { item: { id: d.id, readKc: env.kc, plain: r.fields, ...(d.grants ? { grants: { readGrantsVersion: d.grants.grantsVersion, replace: [] } } : {}) }, dropped: d.grants?.rows.length ?? 0 };
     }
@@ -1698,12 +1740,12 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     if (sameFields && !t.files) return null;
     // Opened as the schema says (scope from the document, the table's accepted modes), never as the envelope says.
     const opened = await open(docCtx, env);
-    if (sameFields && !(await filesOutOfShape(t, opened.fields))) return null;
+    if (sameFields && !(await filesOutOfShape(t, opened.fields, known))) return null;
     // The new envelope: a NEW DEK every time (sealEnvelope / sealToPublicKey), under the scope's current epoch.
     let fields = opened.fields;
     const custom = o.direction === "reshape-fields" && !!o.reshape && !sameFields;
     // The slot each file was sealed at, taken from the OLD payload before any reshape (which gets its own copy).
-    const slots = await fileSlots(t, opened.fields);
+    const slots = await fileSlots(t, opened.fields, known);
     if (o.direction === "reshape-fields") {
       fields = custom ? o.reshape!(structuredClone(fields), structuredClone(d.doc)) : Object.fromEntries(Object.entries(fields).filter(([k]) => t.fields.includes(k)));
     }
@@ -1897,14 +1939,13 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
     // the current one by its verified state, an older one by its links (`olderEpochs`; when they cannot be read, any
     // older generation may have, the conservative rule). A post-reset grant naming an epoch no generation had never
     // halts the run (N3).
-    const history = gens().length > 1 ? await olderEpochs() : null;
-    let lacking = false;
+    // The keys the keyring holds are tried first: the older generations' links (`olderEpochs`, a query) are read only
+    // when no key opened the wrap and an older generation's key is missing (CodeRabbit, #207): the same decision.
+    const missing: number[] = [];
     for (const gen of gens()) {
       const k = scopeKeyAt(g.target.scope, g.target.epoch, gen);
       if (!k) {
-        const published =
-          gen === org.state.chainGen ? !!org.state.scopes.get(g.target.scope)?.epochs.has(g.target.epoch) : !history || !!history.get(gen)?.has(`${g.target.scope}\u0000${g.target.epoch}`);
-        if (published) lacking = true;
+        missing.push(gen);
         continue;
       }
       let dek: Bytes | undefined;
@@ -1917,6 +1958,13 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
       } finally {
         zeroize(k, dek);
       }
+    }
+    const history = missing.some((gen) => gen !== org.state.chainGen) ? await olderEpochs() : null;
+    let lacking = false;
+    for (const gen of missing) {
+      const published =
+        gen === org.state.chainGen ? !!org.state.scopes.get(g.target.scope)?.epochs.has(g.target.epoch) : !history || !!history.get(gen)?.has(`${g.target.scope}\u0000${g.target.epoch}`);
+      if (published) lacking = true;
     }
     // No key unwrapped it, and one the grant may be under is not in the keyring: the grant may be valid (a verified
     // signer), so it is never dropped silently. The run stops before anything is written, unless the operator opted in.
