@@ -1238,7 +1238,8 @@ export class E2eeClient {
    * and the refused envelope's cache entry dropped. Only under the identity `origin` names (`generatedOrigin`, kept
    * with the pending record): another user, org or chain generation is `E2eePolicyRefused { identity }`, nothing
    * sealed; locked, `E2eeLocked`. Never for an id the app gave nor for an exact id that exists (`slot` absent): the
-   * caller (`e2eeRestoredMutations`) checks both.
+   * caller (`e2eeRestoredMutations`) checks both. The result is never retried by the plugin's own `retry`: a slot
+   * refusal of it goes back to the caller, whose parked copy owns every retry.
    */
   async resealFreshId(call: { fn: string; shard: string }, wireArgs: Record<string, unknown>, origin: E2eeIdOrigin): Promise<Record<string, unknown>> {
     const f = this.o.manifest.functions[call.fn];
@@ -1261,6 +1262,9 @@ export class E2eeClient {
       RESEAL.add(plain);
     }
     delete plain[f.id];
+    // Generated (its origin kept, `generatedOrigin`) but never retried by this plugin's own `retry`: the caller's parked
+    // copy owns every retry of a restored call, so a crash never leaves a retry it does not link (a second document).
+    TRIES.set(plain, MAX_ID_RETRIES);
     try {
       return await this.seal(plain, { kind: "mutation", fn: call.fn, shard: call.shard }, env !== undefined).wireArgs;
     } finally {

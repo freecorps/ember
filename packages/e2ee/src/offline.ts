@@ -228,13 +228,32 @@ const linkOf = (r: PendingMutationRecord): Link | undefined => {
   return isObj(l) && typeof l.of === "string" && Number.isSafeInteger(l.n) && l.n >= 1 ? l : undefined;
 };
 
+/** A parked copy's mid: `<the refused mid>.e2ee<n>` (`e2eeRestoredMutations`, step 1). */
+const RETRY = /\.e2ee(\d+)$/;
+
 /**
  * Records a restart must not run (step 3 of `e2eeRestoredMutations`): a parked copy whose replacement was stored,
- * and an older replacement of the same parked copy (the server refused it as stale before the newer one was sealed).
+ * an older replacement of the same parked copy (the server refused it as stale before the newer one was sealed), and
+ * a refused record next to its own parked copy (`<mid>.e2ee<n>`, the same args: a crash after the copy was stored,
+ * before the refused one was removed): of one logical mutation only the copy parked last is kept, else each would be
+ * sealed and sent on its own (two documents under two fresh ids).
  */
 function superseded(records: readonly PendingMutationRecord[]): Set<string> {
   const newest = new Map<string, { mid: string; n: number }>();
   const out = new Set<string>();
+  const parked = new Map<string, { mid: string; n: number }>();
+  for (const r of records) {
+    const mid = String(r.mid);
+    const m = RETRY.exec(mid);
+    const base = m ? mid.slice(0, m.index) : mid;
+    const n = m ? Number(m[1]) : 0;
+    const cur = parked.get(base);
+    if (!cur) parked.set(base, { mid, n });
+    else if (n > cur.n) {
+      out.add(cur.mid);
+      parked.set(base, { mid, n });
+    } else out.add(mid);
+  }
   for (const r of records) {
     const l = linkOf(r);
     if (!l) continue;
@@ -405,7 +424,6 @@ export interface MutatingClient {
 
 /** How many times one logical mutation is sealed and sent again after `E2eeStaleEpoch` before it is given up (`onRefused`). */
 const MAX_RETRIES = 3;
-const RETRY = /\.e2ee(\d+)$/;
 
 /**
  * `EmberClientOptions.onRestoredMutationResult` for E2EE (layer 3 of the module comment): a restored mutation the

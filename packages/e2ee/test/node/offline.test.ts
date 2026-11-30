@@ -1065,6 +1065,72 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
     r.c.close();
   });
 
+  it("its replacement is never retried by the plugin itself: a second slot refusal goes back to the handler, whose parked copy owns the retry", async () => {
+    const w = world();
+    const first = e2eeClient({ manifest });
+    w.fill(first.keyring);
+    first.unlock({ userId: "ana", org: w.verify() });
+    const call = { fn: "messages:send", shard: SHARD };
+    const wire = await first.seal({ mailboxId: "mbx_1", folder: "inbox", subject: "s", body: "x" }, { kind: "mutation", ...call }).wireArgs;
+    const origin = first.generatedOrigin(wire)!;
+    const slotErr = (id: unknown) => Object.assign(new Error("slot"), { code: "DocumentExists", data: { table: "messages", id, slot: true } });
+    // A call of this session: the plugin retries it under a fresh id itself.
+    expect(await first.plugin.retry!({ ...call, args: wire }, slotErr(wire.id))).toBeDefined();
+    // The restored handler's replacement: still of a generated id (its origin), but the plugin leaves its retry alone.
+    const replacement = await first.resealFreshId(call, wire, origin);
+    expect(first.generatedOrigin(replacement)).toEqual(origin);
+    expect(first.plugin.retry!({ ...call, args: replacement }, slotErr(replacement.id))).toBeUndefined();
+
+    // End to end: the old id and the first fresh id both find their µs slot taken; the handler seals a third id.
+    const backend = new MemoryBackend(schema);
+    const record = await queuedVia(first, backend, "messages:send", { mailboxId: "mbx_1", folder: "inbox", subject: "s", body: SECRETS[2]! });
+    const sends: string[] = [];
+    const s = new FakeEmberServer({
+      queries: { "messages:list": (db, { mailboxId }) => db.where("messages", "mailboxId", mailboxId) },
+      mutations: {
+        "messages:send": (db, { id, ...doc }) => {
+          sends.push(id as string);
+          if (sends.length <= 2) throw new FakeFunctionError("DocumentExists", "another document holds that µs", { table: "messages", id, slot: true });
+          return db.insert("messages", { _id: id, ...doc });
+        },
+      },
+    });
+    const r = restart({ backend, server: s, org: w });
+    await until(() => r.results.length + r.refused.length === 1);
+    expect(r.results[0]).toMatchObject({ ok: true });
+    expect(sends).toHaveLength(3);
+    expect(sends[0]).toBe(record.args.id);
+    expect(new Set(sends).size).toBe(3);
+    expect(s.rows(SHARD, "messages").map((x) => x._id)).toEqual([sends[2]]);
+    await until(() => backend.pending.size === 0);
+    r.c.close();
+  });
+
+  it("a crash after the parked copy was stored, before the refused record was removed: one logical mutation, one document", async () => {
+    const w = world();
+    const first = e2eeClient({ manifest });
+    w.fill(first.keyring);
+    first.unlock({ userId: "ana", org: w.verify() });
+    const backend = new MemoryBackend(schema);
+    const record = await queuedVia(first, backend, "messages:send", { mailboxId: "mbx_1", folder: "inbox", subject: "s", body: SECRETS[0]! });
+    // On disk: the refused record AND its parked copy (same args), as that crash leaves them.
+    const stored = backend.pending.get(record.mid)!;
+    backend.pending.set(`${record.mid}.e2ee1`, { ...stored, mid: `${record.mid}.e2ee1` });
+    const { s, sends } = slotServer();
+    const oldId = record.args.id as string;
+    const blocker = `${oldId.slice(0, oldId.indexOf("_") + 13)}${"0".repeat(14)}`;
+    s.mutateDirect(SHARD, "seed:insert", { table: "messages", doc: { _id: blocker, mailboxId: "mbx_1", folder: "inbox" } });
+    const r = restart({ backend, server: s, org: w });
+    await until(() => r.results.length + r.refused.length >= 1);
+    await until(() => backend.pending.size === 0);
+    await new Promise((x) => setTimeout(x, 30));
+    expect(r.refused).toEqual([]);
+    expect(r.results).toMatchObject([{ ok: true }]);
+    expect(s.rows(SHARD, "messages").filter((x) => x._id !== blocker)).toHaveLength(1);
+    expect(sends.map((x) => x.id === oldId)).toEqual([true, false]);
+    r.c.close();
+  });
+
   it("anti-downgrade: the org relaxed its policy since (notes may go in clear now): the retry under a fresh id stays SEALED", async () => {
     const w = world();
     const first = e2eeClient({ manifest });
