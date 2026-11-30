@@ -281,7 +281,8 @@ const MAGIC = utf8("EMBERF1\u0000");
  * never opened, never re-sealed, never taken as plaintext); a blob WITH the header is always authenticated, never
  * read as the app's on a failure. PR 8 (`EMBERF2`, the file key in the payload's file ref) is told apart here too.
  * An app upload that itself starts with the header (an exported `EMBERF1` blob attached as is) is authenticated as
- * this document's and stops the run (`{ files }`, nothing written): fail closed. Telling it apart needs provenance the
+ * this document's and stops the run (`E2eeMigrationFailed { files }`, nothing written, the job's `lastError` naming
+ * the file and the document): fail closed. Telling it apart needs provenance the
  * server cannot forge (the file key in the payload, PR 8), not server metadata.
  */
 export const isSealedFileBlob = (blob: Uint8Array): boolean => blob.length >= MAGIC.length && MAGIC.every((b, i) => blob[i] === b);

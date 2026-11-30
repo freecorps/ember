@@ -647,7 +647,11 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   the table read again from the start (a document an offline client wrote behind the cursor is caught), up to 5
   passes, then the job fails (resumable). It is what the shard reports: the runner cannot see a document the server
   withholds. Running `migrate` again on a `done` job starts a fresh pass (after a later rotation, a removed member,
-  or with `--all-documents` now): a clean pass is cheap and ends `done` again.
+  or with `--all-documents` now): a clean pass is cheap and ends `done` again. A client-side job also remembers the
+  org head its last batch was judged under, across pauses, resumes and another admin taking it over: when the chain
+  moved by anything but the runner's own `legacy_import`s (a rotation, a removal, a policy), what earlier batches
+  judged current is judged again (the pass is dirty; an `--all-documents` job starts its full re-seal over at once).
+  A chain that keeps changing fails the job after the 5 passes, saying so.
 - **A current org view.** With `--witness` the run acts only once the witness covers every link the server served
   (it waits, then fails): links past the witnessed head may hold the removal and rotation it must honor. Neither a
   pin nor a witness says the view is current: a server can serve exactly the pinned prefix, and stop mapping links
@@ -677,11 +681,23 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   opted in: without `--witness` that is every device grant, and the CLI warns). A device-signed scope grant made
   before this version (no DEK proof) is checked by unwrapping it with the scope key of its epoch: when the keyring
   lacks that key (an older epoch than the item's), the run stops naming the grant and the key (load that epoch's
-  keybox, or `--drop-unreachable-grants`), never dropping it silently. The list of grants is the server's: `--revoke <gid|user:<id>|scope:<scope>:<epoch>>` always drops the
+  keybox, or `--drop-unreachable-grants`), never dropping it silently. A device's grant is judged by the device's
+  authority (active in the verified user chain, a valid signature) and by the generation it was made in (its DEK
+  proof, or that generation's scope key): after an org reset a generation-1 grant is kept and moves to the scope's
+  current epoch. Known liveness limit: after a reset, a current member can sign a proofless scope grant with a
+  garbage wrap for an older generation whose key your key file lacks; it stops the run (named in the error) until
+  you load that key or pass `--drop-unreachable-grants` (nothing leaks, nothing is renewed). The list of grants is the server's: `--revoke <gid|user:<id>|scope:<scope>:<epoch>>` always drops the
   grants you revoked (matched against the signed grant); without it, revoking one grant retroactively trusts the
   server to stop serving it. The list is bound to the `--all-documents` job (a digest in the job): the same list
-  resumes from the checkpoint, another one scans again from the start, and a resume that omits it is refused (pass
-  it again, or `--restart`). `decrypt` drops the item's grants.
+  resumes from the checkpoint; a run that omits it, or brings another list (another admin's, say), is refused,
+  since the documents the job had not reached would lose its revocations. Pass the same list, or `--restart` to
+  start over with yours (pass both lists together to keep both). The shard compares the digests: a malicious server
+  can ignore a list change, which is no weaker than what it already can do (it serves the pages and says when the
+  table is done). `decrypt` drops the item's grants. The files a batch wrote for a document it did not commit (a
+  `decrypt`'s plaintext copies included) are deleted again, best effort; the store keeps any a document references.
+- **An app upload that is an `EMBERF1` blob** of another document (attached as is) is authenticated as this
+  document's, does not open, and stops the run with nothing written: `E2eeMigrationFailed { files }`, the job's
+  error naming the file and the document.
 - **The epoch guard** (`E2ee.epochTriggers`, PR 6) accepts the runners' writes: both paths seal under the scope's
   current epoch. A runner acting on a stale view would seal under a superseded one, and the guard refuses it.
 - **Provenance:** content the server held (plaintext, `hpke-*`, or already from a `legacy_import`) is published in a
@@ -716,6 +732,9 @@ anything is uploaded, and the deploy stops on an `.e2ee()` refusal with the coun
 | `.e2ee()` removed over encrypted documents (also in two deploys, and checked once any deployed schema had it: the `EMBER_E2EE_SEEN` marker) | refused | never: `migrate --direction decrypt` first |
 
 The flag reaches the shards as `EMBER_E2EE_ALLOW`, bound to that schema version: the next deploy never inherits it.
+A shard that does not answer the guard does not stop the deploy (it still refuses the change when it wakes:
+`MigrationRefused`, out of service until a deploy that fixes it); the deploy says loudly how many shards it checked
+(`WARNING: e2ee deploy guard checked K of N shard(s)`), and `ember deploy --preflight` asks them again.
 
 ## Primitives (`/crypto`)
 
