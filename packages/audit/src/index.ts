@@ -147,6 +147,9 @@ export function auditTriggers<const T extends string>(component: AuditComponentA
 
 export type LogEntry = { action: string; target?: string; data?: unknown; actor?: string };
 
+/** Pages in a row a purge accepts without its cursor moving, before it stops (`Audit.purgeTable`). */
+const MAX_STALLED_PAGES = 5;
+
 /** Typed helper over an installed audit component. */
 export class Audit {
   constructor(readonly component: AuditComponentApi) {}
@@ -182,12 +185,21 @@ export class Audit {
     const base = { table: o.table, mode: o.mode, ...(o.fields ? { fields: [...o.fields] } : {}) };
     const rows = { processed: 0, redacted: 0, deleted: 0 };
     let cursor: string | null = null;
+    // A page that is not done must move the cursor: a few that do not (an archive's scrub lease held by another purge)
+    // are tried again, then the purge stops, naming where it would resume (#207).
+    let stalled = 0;
+    const progress = (what: string, sent: string | null, got: string | null) => {
+      if (got !== sent) return (stalled = 0);
+      if (++stalled > MAX_STALLED_PAGES) throw new Error(`audit: ${what} of ${o.table} did not advance past ${JSON.stringify(sent)} in ${MAX_STALLED_PAGES + 1} calls (another purge holds it?): the purge did not complete; run it again`);
+      return stalled;
+    };
     do {
       const r = (await ctx.runMutation(this.component.lib.redactTable, { ...base, cursor, ...(o.batchSize ? { limit: o.batchSize } : {}) })) as RedactTableResult;
       rows.processed += r.processed;
       rows.redacted += r.redacted;
       rows.deleted += r.deleted;
       if (!r.done && r.cursor === null) throw new Error(`audit: redactTable of ${o.table} is not done but returned no cursor: the purge did not complete`);
+      if (!r.done) progress("redactTable", cursor, r.cursor);
       cursor = r.done ? null : r.cursor;
     } while (cursor !== null);
     // An archive run that read this shard's rows before the purge: its batch is written again from the purged rows
@@ -196,6 +208,7 @@ export class Audit {
     if (!o.archives) return { rows };
     const archives = { scanned: 0, rewritten: 0, removed: 0, rows: 0 };
     let next: string | null = null;
+    stalled = 0;
     do {
       const r = (await ctx.runAction(this.component.lib.scrubArchives, { ...base, cursor: next })) as ScrubArchivesResult;
       archives.scanned += r.scanned;
@@ -203,6 +216,7 @@ export class Audit {
       archives.removed += r.removed;
       archives.rows += r.rows;
       if (!r.done && r.cursor === null) throw new Error(`audit: scrubArchives of ${o.table} is not done but returned no cursor: the purge did not complete`);
+      if (!r.done) progress("scrubArchives", next, r.cursor);
       next = r.done ? null : r.cursor;
     } while (next !== null);
     return { rows, archives };

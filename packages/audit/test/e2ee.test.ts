@@ -261,6 +261,17 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     await expect(log.purgeTable(ctx as never, { table: "mail", mode: "redact" })).rejects.toThrow(/redactTable of mail is not done but returned no cursor/);
     const shardDone = { runMutation: async () => ({ ...page, done: true }), runAction: async () => page, runQuery: async () => null };
     await expect(log.purgeTable(shardDone as never, { table: "mail", mode: "redact", archives: true })).rejects.toThrow(/scrubArchives of mail is not done but returned no cursor/);
+    // #207: a page whose cursor does not move (a scrub lease held meanwhile) is tried again a few times, then refused,
+    // naming the resume point; one that moves again goes on.
+    let calls = 0;
+    const stuck = { runMutation: async () => ({ ...page, done: true }), runAction: async (_f: unknown, a: { cursor?: string | null }) => (calls++, a && "cursor" in a ? { ...page, cursor: "after:k1" } : page), runQuery: async () => null };
+    await expect(log.purgeTable(stuck as never, { table: "mail", mode: "redact", archives: true })).rejects.toThrow(/scrubArchives of mail did not advance past "after:k1" in 6 calls/);
+    expect(calls).toBe(1 + 1 + 6);
+    let n = 0;
+    const slow = { runMutation: async () => ({ ...page, done: true }), runAction: async (_f: unknown, a: { cursor?: string | null }) => (a && "cursor" in a ? (++n < 4 ? { ...page, cursor: "after:k1" } : { ...page, done: true }) : page), runQuery: async () => null };
+    expect(await log.purgeTable(slow as never, { table: "mail", mode: "redact", archives: true })).toMatchObject({ archives: { scanned: 0 } });
+    const rowsStuck = { runMutation: async () => ({ ...page, cursor: "c" }), runAction: async () => page, runQuery: async () => null };
+    await expect(log.purgeTable(rowsStuck as never, { table: "mail", mode: "redact" })).rejects.toThrow(/redactTable of mail did not advance past "c"/);
   });
 
   test("#207: a purge between the archive's read of its rows and its put leaves no pre-purge plaintext in R2", async () => {
