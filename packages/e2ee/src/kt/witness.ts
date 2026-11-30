@@ -1063,7 +1063,11 @@ export function quorumWitness(given: ReadonlyArray<KtQuorumMember>, o: KtQuorumO
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw invalidInput("witness", "range");
   // A member that is itself a quorum gets its whole budget (its members, then its proofs) plus a margin, so its own
   // refusal (`stale`) arrives before this quorum gives up on it as unavailable.
-  const deadlineOf = (m: KtQuorumMember) => Math.max(timeoutMs, (QUORUM_BUDGET.get(m.witness) ?? 0) + QUORUM_NESTED_MARGIN_MS);
+  // Any other member: `timeoutMs` exactly.
+  const deadlineOf = (m: KtQuorumMember) => {
+    const nested = QUORUM_BUDGET.get(m.witness);
+    return nested === undefined ? timeoutMs : Math.max(timeoutMs, nested + QUORUM_NESTED_MARGIN_MS);
+  };
   const budget = Math.max(...members.map(deadlineOf)) + timeoutMs;
   /** Runs `task` on every member up to `timeoutMs`; the first split view rejects at once, timed-out members are unavailable. */
   function each<T>(task: (m: KtQuorumMember) => Promise<T>): Promise<({ ok: true; id: string; value: T } | { ok: false; id: string; error: unknown })[]> {

@@ -4,7 +4,7 @@
 // to, `kt.unblock`) is test/node/kt-phase2.test.ts, real Durable Objects test/workerd/kt.test.ts.
 import { authorizeChannel, checkChannels } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { generateSigningKeyPair, type SigningKeyPair } from "../src/crypto/index.ts";
 import { ktSplitView } from "../src/errors.ts";
 import { consistencyBetween, KT_LIMITS, KT_WITNESS_MAX_BODY_BYTES, ktUpdateBytes, ktWitnessPolicy, sthAt, submissionFrom } from "../src/kt/core.ts";
@@ -937,5 +937,28 @@ describe("the review of PR #208, seventh round (unit)", () => {
     const started = Date.now();
     await rejectsWith(quorumWitness([{ id: "h", witness: hang }], { threshold: 1, timeoutMs: 50 }).highest("users"), "KtWitnessRequired", { reason: "unavailable" });
     expect(Date.now() - started).toBeLessThan(1000);
+  });
+});
+
+describe("the review of PR #208, eighth round (unit)", () => {
+  it("an ordinary member's deadline is exactly timeoutMs (the nested-quorum margin applies to nested quorums only)", async () => {
+    const hang: KeyTransparencyWitness = { highest: () => new Promise(() => undefined), submit: () => new Promise(() => undefined) };
+    vi.useFakeTimers();
+    try {
+      let error: unknown;
+      const p = quorumWitness([{ id: "h", witness: hang }], { threshold: 1, timeoutMs: 50 })
+        .highest("users")
+        .then(
+          () => undefined,
+          (x: unknown) => void (error = x),
+        );
+      await vi.advanceTimersByTimeAsync(49);
+      expect(error).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await p;
+      expect(error).toMatchObject({ code: "KtWitnessRequired", data: { reason: "unavailable" } });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
