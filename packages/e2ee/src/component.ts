@@ -1662,6 +1662,24 @@ export const functions = {
       },
     }),
     /**
+     * The reset held for the org's veto window (`orgResetWithoutQuorum`) with the generation it would replace, or
+     * null: two rows read (the head and `pending_resets`), never the scopes nor the revocations `state` collects.
+     */
+    pendingReset: query({
+      args: { orgId: v.string() },
+      returns: v.nullable(v.object({ chainGen: v.number(), hash: v.bytes(), by: v.string(), at: v.number(), notBefore: v.number() })),
+      handler: (ctx, a) => {
+        const db = dbOf(ctx as unknown as AnyCtx);
+        const h = headOf(db, "org_sigchain", "orgId", a.orgId);
+        if (!h) return null;
+        const reset = db
+          .query("pending_resets")
+          .withIndex("by_org", (q) => q.eq("orgId", a.orgId))
+          .first();
+        return reset ? { chainGen: h.chainGen as number, hash: reset.hash as Bytes, by: reset.by as string, at: reset.at as number, notBefore: reset.notBefore as number } : null;
+      },
+    }),
+    /**
      * A scope's public key (current or given epoch) in the CURRENT generation, as the server read it from the chain:
      * zero-access sealing (§9.1). A scope a reset restarted resolves to its new epochs only.
      */
@@ -2116,7 +2134,7 @@ type DirectoryApi = { append: Ref<"mutation">; links: Ref<"query">; user: Ref<"q
 
 /** What `components.<name>` of the e2ee component looks like (structural: any install name works). */
 export interface E2eeComponentApi {
-  org: { head: Ref<"query">; links: Ref<"query">; append: Ref<"mutation">; vetoReset: Ref<"mutation">; state: Ref<"query">; scopePublicKey: Ref<"query"> };
+  org: { head: Ref<"query">; links: Ref<"query">; append: Ref<"mutation">; vetoReset: Ref<"mutation">; state: Ref<"query">; pendingReset: Ref<"query">; scopePublicKey: Ref<"query"> };
   keyboxes: { publish: Ref<"mutation">; forRecipients: Ref<"query"> };
   grants: { create: Ref<"mutation">; forItem: Ref<"query">; forUserOnItem: Ref<"query">; forTarget: Ref<"query">; version: Ref<"query">; revoke: Ref<"mutation">; rekey: Ref<"mutation">; openLink: Ref<"mutation"> };
   migrations: { begin: Ref<"mutation">; status: Ref<"query">; list: Ref<"query">; pause: Ref<"mutation">; resume: Ref<"mutation">; cancel: Ref<"mutation">; checkpoint: Ref<"mutation"> };
@@ -2308,9 +2326,9 @@ export class E2ee {
   orgPendingReset(ctx: HelperCtx): { orgId: string; chainGen: number; hash: Bytes; by: string; at: number; notBefore: number } | null {
     if (!ctx.auth.getUserIdentity()) throw forbidden("identity");
     const orgId = this.orgId(ctx);
-    const st = ctx.runQuery(this.component.org.state, { orgId }) as { head: E2eeHead | null; pendingReset: { hash: Bytes; by: string; at: number; notBefore: number } | null };
-    if (!st.head || !st.pendingReset) return null;
-    return { orgId, chainGen: st.head.chainGen, ...st.pendingReset };
+    // The head and the held reset only (`org.pendingReset`): a large org's scopes and revocations are never read here.
+    const p = ctx.runQuery(this.component.org.pendingReset, { orgId }) as { chainGen: number; hash: Bytes; by: string; at: number; notBefore: number } | null;
+    return p ? { orgId, ...p } : null;
   }
 
   /** The signed-in caller with their Better Auth role in this org, `""` when they have none (the component decides). */

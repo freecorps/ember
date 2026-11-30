@@ -509,6 +509,7 @@ describe("#195: the veto window does not depend on Better Auth (signed veto, cha
     // dora's real veto, relayed by anyone (the signature is the authorization): the reset is dropped.
     expect(await vetoAs(null, veto(w.dora.master))).toBe(true);
     expect(((await w.as("ana").query(w.api.chain.state, {}, ORG)) as { pendingReset: unknown }).pendingReset).toBeNull();
+    expect(await w.as("dora").query(w.api.chain.pendingReset, {}, ORG)).toBeNull();
     expect(await vetoAs(null, veto(w.dora.master))).toBe(false);
     // The same reset link again: refused for good, before and after a window would have passed (no fresh window).
     expect(await code(w.appendOrg("olga", first.link))).toBe('E2eeForbidden:{"reason":"vetoed"}');
