@@ -47,22 +47,25 @@ export const connect = action({
 });
 
 export const mailboxOf = internalQuery({ args: { mailbox: v.string() }, handler: (ctx, { mailbox }) => ctx.db.query("mailboxKeys").withIndex("by_mailbox", (q) => q.eq("mailbox", mailbox)).unique()?.orgId ?? null });
-/** The component's threads of a mailbox with their messages, read where the component lives (one query, synchronous reads). */
+/** A page of the component's threads of a mailbox (newest first) with their messages, read where the component lives. */
 export const threadsOf = internalQuery({
-  args: { mailbox: v.string() },
-  handler: (ctx, { mailbox }): unknown[] => {
-    const threads = ctx.runQuery(components.email.lib.threads, { mailbox }) as { page: Array<{ _id: string }> };
-    return threads.page.map((t) => ctx.runQuery(components.email.lib.thread, { threadId: t._id as never }));
+  args: { mailbox: v.string(), cursor: v.optional(v.union(v.string(), v.null())) },
+  handler: (ctx, { mailbox, cursor }): { threads: unknown[]; isDone: boolean; cursor: string } => {
+    const r = ctx.runQuery(components.email.lib.threads, { mailbox, paginationOpts: { numItems: 30, cursor: cursor ?? null } }) as { page: Array<{ _id: string }>; isDone: boolean; continueCursor: string };
+    return { threads: r.page.map((t) => ctx.runQuery(components.email.lib.thread, { threadId: t._id as never })), isDone: r.isDone, cursor: r.continueCursor };
   },
 });
 
-/** A member's inbox: the threads with their messages (sealed: `sealed` holds the envelope, the content fields are empty). */
+/**
+ * A member's inbox, one page of threads at a time (pass the previous page's `cursor` until `isDone`), with their
+ * messages (sealed: `sealed` holds the envelope, the content fields are empty).
+ */
 export const inbox = action({
-  args: { mailbox: v.string() },
-  handler: async (ctx, { mailbox }) => {
+  args: { mailbox: v.string(), cursor: v.optional(v.union(v.string(), v.null())) },
+  handler: async (ctx, { mailbox, cursor }) => {
     const orgId = await ctx.runQuery(internal.mail.mailboxOf, { mailbox });
-    if (!orgId) return [];
+    if (!orgId) return { threads: [], isDone: true, cursor: "" };
     await ctx.onShard(`org:${orgId}`).runQuery(internal.mail.roleIn, {}); // E2eeForbidden unless a member
-    return ctx.runQuery(internal.mail.threadsOf, { mailbox });
+    return ctx.runQuery(internal.mail.threadsOf, { mailbox, cursor: cursor ?? null });
   },
 });
