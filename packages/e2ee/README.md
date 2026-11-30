@@ -766,11 +766,12 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   objects its step stored: a document whose write was not committed (a conflict, a refusal, a step that failed)
   leaves no object behind.
 - **Files: `EMBERF2` where the schema holds an `E2eeFileRef`.** Both runners read each blob's format from its header
-  (`sealedFileFormat`). A reference (`e2eeFileRefValidator`, alone or in a union with `v.file()`) is written as
+  (`sealedFileFormat`). A reference (`e2eeFileRefValidator`'s fields and no others, alone or in a union with `v.file()`) is written as
   `EMBERF2` (`sealFileBytes`, the new File DEK in the payload): `encrypt` rotates a reference that was in clear (the
   server had its key) and turns a bare id into one where a reference fits; `rekey` / `upgrade-pq` / `reseal-scope`
   rotate every reference's File DEK (a new object) and upgrade an `EMBERF1` id where a reference fits;
-  `reshape-fields` keeps references and upgrades an `EMBERF1` id whose field became a reference; `decrypt` turns a
+  `reshape-fields` keeps references (once their object opens) and upgrades an `EMBERF1` id whose field became a
+  reference, also when the field names stay the same (same `fv`); `decrypt` turns a
   reference into a plaintext file only where the field also takes a bare `v.file()` (never a live File DEK in clear
   next to the sealed object). A bare `v.file()` keeps `EMBERF1`. An `EMBERF2` object behind a bare `v.file()`, a
   sealed object in a document in clear, or a reference whose object does not open stops the run
