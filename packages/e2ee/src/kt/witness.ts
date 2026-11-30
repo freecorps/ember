@@ -372,7 +372,7 @@ export type ReferenceWitnessOptions = {
    * comment). Its public key is what clients (`httpWitness({ witnessKey })`) and the install (`kt.witnessKey`) pin.
    */
   witnessKey?: { suite: SignatureSuite; secretKey: Uint8Array };
-  /** How long a cosignature of an unchanged head is served before a fresh one is signed (default 60 s). */
+  /** How long a cosignature of an unchanged head is served before a fresh one is signed (default 60 s; capped at `KT_COSIG_MAX_AGE_MS`). */
   cosigRefreshMs?: number;
 };
 
@@ -413,8 +413,10 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
   if (!isWitnessId(witnessId)) throw invalidInput("witness", "format");
   const wkey = o.witnessKey;
   const wpub: SignatureKey | undefined = wkey ? { suite: wkey.suite, publicKey: signingPublicKey(wkey.suite, wkey.secretKey) } : undefined;
-  const refresh = o.cosigRefreshMs ?? 60_000;
-  if (!Number.isSafeInteger(refresh) || refresh < 0) throw invalidInput("witness", "range");
+  const rawRefresh = o.cosigRefreshMs ?? 60_000;
+  if (!Number.isSafeInteger(rawRefresh) || rawRefresh < 0) throw invalidInput("witness", "range");
+  // Never serve a cached cosignature whose age at read time would exceed the client max age (`KT_COSIG_MAX_AGE_MS`).
+  const refresh = Math.min(rawRefresh, KT_COSIG_MAX_AGE_MS);
   // The latest cosignature served per log (a fresh one past `refresh`): one signature per head and interval, not per read.
   const served = new Map<string, WitnessCosig>();
   const cosign = (sth: SignedSth, at: number): WitnessCosig => signWitnessCosig(sth, { witnessId, key: wkey!, timestamp: at });
@@ -997,6 +999,12 @@ export type KtQuorumOptions = {
   /** The age bound of a pinned witness's cosignature (default `KT_COSIG_MAX_AGE_MS`) and the clock (ms). */
   maxCosigAgeMs?: number;
   now?: () => number;
+  /**
+   * Per-member deadline for `highest` and `submit` (ms; default `KT_WITNESS_TIMEOUT_MS`): a member that does not
+   * settle in time is treated as unavailable so a hanging witness never stalls the quorum; every other member still
+   * runs up to its deadline so a conflicting head is never missed.
+   */
+  timeoutMs?: number;
 };
 
 type Answer = { id: string; sth: SignedSth | null };
@@ -1024,19 +1032,48 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
   if (!Number.isSafeInteger(o.threshold) || o.threshold < 1 || o.threshold > members.length) throw invalidInput("witness", "range");
   const clock = o.now ?? (() => Date.now());
   const maxAge = o.maxCosigAgeMs ?? KT_COSIG_MAX_AGE_MS;
-  /** Runs `task` on every member; the first split view rejects at once, the rest settle as answers. */
+  const timeoutMs = o.timeoutMs ?? KT_WITNESS_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw invalidInput("witness", "range");
+  /** Runs `task` on every member up to `timeoutMs`; the first split view rejects at once, timed-out members are unavailable. */
   function each<T>(task: (m: KtQuorumMember) => Promise<T>): Promise<({ ok: true; id: string; value: T } | { ok: false; id: string; error: unknown })[]> {
     return new Promise((resolve, reject) => {
       const out: ({ ok: true; id: string; value: T } | { ok: false; id: string; error: unknown })[] = [];
       let left = members.length;
-      const done = () => {
-        if (--left === 0) resolve(out);
+      let aborted = false;
+      const timers = new Set<ReturnType<typeof setTimeout>>();
+      const clearAll = () => {
+        for (const t of timers) clearTimeout(t);
+        timers.clear();
       };
-      for (const m of members)
-        task(m).then(
-          (value) => (out.push({ ok: true, id: m.id, value }), done()),
-          (error) => (isOwnErrorCode(error, "KtSplitViewDetected") ? reject(error) : (out.push({ ok: false, id: m.id, error }), done())),
-        );
+      for (const m of members) {
+        let settled = false;
+        const finish = (entry: { ok: true; id: string; value: T } | { ok: false; id: string; error: unknown }) => {
+          if (settled || aborted) return;
+          settled = true;
+          clearTimeout(timer);
+          timers.delete(timer);
+          out.push(entry);
+          if (--left === 0) resolve(out);
+        };
+        const timer = setTimeout(() => finish({ ok: false, id: m.id, error: ktWitness("unavailable") }), timeoutMs);
+        timers.add(timer);
+        Promise.resolve()
+          .then(() => task(m))
+          .then(
+            (value) => finish({ ok: true, id: m.id, value }),
+            (error) => {
+              if (settled || aborted) return;
+              if (isOwnErrorCode(error, "KtSplitViewDetected")) {
+                settled = true;
+                aborted = true;
+                clearAll();
+                reject(error);
+                return;
+              }
+              finish({ ok: false, id: m.id, error });
+            },
+          );
+      }
     });
   }
   async function answerOf(m: KtQuorumMember, logId: string): Promise<Answer | null> {

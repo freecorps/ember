@@ -4,7 +4,7 @@
 // is never requeued; an expired `legacyUntil` is no relaxation. Runs in Node and in workerd (no Node API).
 import { describe, expect, it } from "vitest";
 import { ktWitnessPolicy, type KtWitnessPolicy } from "../src/kt/core.ts";
-import { ktAssertionRefused, ktPolicyRelaxed, ktUnblockRows, ktValveRefused } from "../src/kt/log.ts";
+import { ktAssertionRefused, ktPolicyRelaxed, ktUnblockRows, ktValveRefused, witnessesOf } from "../src/kt/log.ts";
 import { parseSigchainLink } from "../src/sigchain.ts";
 import { idpKeys, ktUser, T0 } from "./kt-world.ts";
 
@@ -174,5 +174,64 @@ describe("ktPolicyRelaxed: legacyUntil only relaxes into the future (#208 review
     // The other relaxations do not depend on the time.
     expect(ktPolicyRelaxed(p({ idpKeys: {} }), p({}), T0)).toBe(true);
     expect(ktPolicyRelaxed(p({}), p({ orgResetWithoutQuorum: true }), T0)).toBe(true);
+  });
+});
+
+describe("PR #208 review round 3: witness validation and by_log_witness backfill fallback", () => {
+  it("witnessesOf rejects empty ids, empty urls, and duplicate ids instead of silently dropping them", () => {
+    expect(witnessesOf(undefined)).toEqual([]);
+    expect(witnessesOf({})).toEqual([]);
+    expect(witnessesOf({ witnessUrl: W1 })).toEqual([{ id: "default", url: W1, secretEnv: "EMBER_KT_WITNESS_SECRET" }]);
+    expect(witnessesOf({ witnesses: [] })).toEqual([]);
+    expect(() => witnessesOf({ witnesses: [{ id: "", url: W1 }] })).toThrow();
+    expect(() => witnessesOf({ witnesses: [{ id: "w1", url: "" }] })).toThrow();
+    expect(() => witnessesOf({ witnesses: [{ id: "w1", url: "   " }] })).toThrow();
+    expect(() => witnessesOf({ witnesses: [{ id: "w1", url: W1 }, { id: "w1", url: W2 }] })).toThrow();
+    expect(() => witnessesOf({ witnesses: [{ id: "a".repeat(65), url: W1 }] })).toThrow();
+    expect(witnessesOf(two).map((w) => w.id)).toEqual(["w1", "w2"]);
+  });
+
+  it("relayRow falls back to by_log when by_log_witness throws IndexNotReady", () => {
+    const init = parseSigchainLink(ktUser("ana").chain[0]!, "user");
+    const { ctx, db, seen } = ctxOf(two);
+    seen("w1", W1, ktWitnessPolicy({ idpKeys, revision: 1 }));
+    seen("w2", W2, ktWitnessPolicy({ revision: 1 }));
+    // Simulate a staged `by_log_witness` index still backfilling on an existing shard.
+    const rawQuery = db.query;
+    db.query = (table: string) => {
+      const q = rawQuery(table);
+      const rawWithIndex = q.withIndex;
+      q.withIndex = (name: string, f?: (r: { eq(k: string, v: unknown): unknown }) => unknown) => {
+        if (table === "kt_relay" && name === "by_log_witness") throw Object.assign(new Error("Index kt_relay.by_log_witness is still backfilling"), { code: "IndexNotReady" });
+        return rawWithIndex(name, f);
+      };
+      return q;
+    };
+    expect(ktAssertionRefused(ctx, init, "users")).toBe(true);
+    // Legacy `"default"` row without `witnessId` also found via `by_log` during backfill.
+    const single = ctxOf(one);
+    single.seen(undefined, W1, ktWitnessPolicy({ revision: 1 }));
+    const rawSingleQuery = single.db.query;
+    single.db.query = (table: string) => {
+      const q = rawSingleQuery(table);
+      const rawWithIndex = q.withIndex;
+      q.withIndex = (name: string, f?: (r: { eq(k: string, v: unknown): unknown }) => unknown) => {
+        if (table === "kt_relay" && name === "by_log_witness") throw Object.assign(new Error("backfilling"), { code: "IndexNotReady" });
+        return rawWithIndex(name, f);
+      };
+      return q;
+    };
+    expect(ktAssertionRefused(single.ctx, init, "users")).toBe(true);
+    // Unexpected errors are NOT swallowed.
+    single.db.query = (table: string) => {
+      const q = rawSingleQuery(table);
+      const rawWithIndex = q.withIndex;
+      q.withIndex = (name: string, f?: (r: { eq(k: string, v: unknown): unknown }) => unknown) => {
+        if (table === "kt_relay" && name === "by_log_witness") throw new Error("boom");
+        return rawWithIndex(name, f);
+      };
+      return q;
+    };
+    expect(() => ktAssertionRefused(single.ctx, init, "users")).toThrow("boom");
   });
 });

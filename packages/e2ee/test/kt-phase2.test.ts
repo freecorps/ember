@@ -7,9 +7,9 @@ import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { describe, expect, it } from "vitest";
 import { generateSigningKeyPair, type SigningKeyPair } from "../src/crypto/index.ts";
 import { ktSplitView } from "../src/errors.ts";
-import { consistencyBetween, KT_WITNESS_MAX_BODY_BYTES, sthAt } from "../src/kt/core.ts";
+import { consistencyBetween, KT_LIMITS, KT_WITNESS_MAX_BODY_BYTES, ktUpdateBytes, ktWitnessPolicy, sthAt, submissionFrom } from "../src/kt/core.ts";
 import { createKtGossip, ktGossipChannel, ktGossipChannelName, type KtGossipTransport } from "../src/kt/gossip.ts";
-import { ktPolicyHash, signKtPolicy, signWitnessCosig, verifyKtPolicy, verifyWitnessCosig, type SignedSth, type WitnessCosig } from "../src/kt/sth.ts";
+import { KT_COSIG_MAX_AGE_MS, ktPolicyHash, signKtPolicy, signWitnessCosig, verifyKtPolicy, verifyWitnessCosig, type SignedSth, type WitnessCosig } from "../src/kt/sth.ts";
 import { verifyUserWithKt } from "../src/kt/verify.ts";
 import { createReferenceWitness, httpWitness, memoryWitnessStorage, quorumWitness, witnessHttpHandler, type KeyTransparencyWitness, type KtQuorumMember } from "../src/kt/witness.ts";
 import { pub, signer } from "./chains.ts";
@@ -600,5 +600,115 @@ describe("the review of PR #208, second round", () => {
     await h.settled();
     expect(calls2).toEqual([]);
     ahead.stop();
+  });
+});
+
+describe("the review of PR #208, third round (unit)", () => {
+  it("quorumWitness bounds per-member waits with timeoutMs without missing a slower conflicting head", async () => {
+    const { log } = directory();
+    const fork = log.fork();
+    log.setLinks("user", "bob", 1, ktUser("bob").chain).publish([{ chain: "user", entity: "bob" }], T0 + 1000);
+    fork.setLinks("user", "mallory", 1, ktUser("mallory").chain).publish([{ chain: "user", entity: "mallory" }], T0 + 1000);
+    const t = trio();
+    t.clock.now = T0 + 1000;
+    const sub = log.log.submission(0)!;
+    // Hanging third member never settles: highest and submit finish after timeoutMs instead of hanging.
+    const hanging: KtQuorumMember = {
+      id: "w3",
+      key: t.members[2]!.key!,
+      witness: {
+        highest: () => new Promise(() => undefined),
+        highestCosigned: () => new Promise(() => undefined),
+        submit: () => new Promise(() => undefined),
+        submitCosigned: () => new Promise(() => undefined),
+      },
+    };
+    const qHang = quorumWitness([t.members[0]!, t.members[1]!, hanging], { threshold: 2, now: () => t.clock.now, timeoutMs: 40 });
+    expect((await qHang.submit(sub)).treeSize).toBe(4);
+    expect((await qHang.highest("users"))!.treeSize).toBe(4);
+    // Do NOT short-circuit when threshold answers arrive: a slower conflicting member settling before timeoutMs still triggers KtSplitViewDetected.
+    await t.raw[2]!.submit(fork.log.submission(0)!);
+    const slowConflict: KtQuorumMember = {
+      id: "w3",
+      key: t.members[2]!.key!,
+      witness: {
+        highest: (id) => new Promise((ok) => setTimeout(() => ok(t.raw[2]!.highest(id)), 20)),
+        highestCosigned: (id) => new Promise((ok) => setTimeout(() => ok(t.raw[2]!.highestCosigned!(id)), 20)),
+        submit: (s) => t.raw[2]!.submit(s),
+        submitCosigned: (s) => t.raw[2]!.submitCosigned!(s),
+      },
+    };
+    const qConflict = quorumWitness([t.members[0]!, t.members[1]!, slowConflict], { threshold: 2, now: () => t.clock.now, timeoutMs: 250 });
+    await rejectsWith(qConflict.highest("users"), "KtSplitViewDetected", { reason: "equivocation" });
+    // Invalid timeoutMs rejected.
+    expect(() => quorumWitness(t.members, { threshold: 2, timeoutMs: 0 })).toThrow();
+    expect(() => quorumWitness(t.members, { threshold: 2, timeoutMs: -5 })).toThrow();
+    expect(() => quorumWitness(t.members, { threshold: 2, timeoutMs: 1.5 })).toThrow();
+  });
+
+  it("createReferenceWitness caps cosigRefreshMs at KT_COSIG_MAX_AGE_MS so cached cosigs never expire on read", async () => {
+    const wk = generateSigningKeyPair("classic");
+    const clock = { now: T0 };
+    const { witness } = keyedWitness("w1", wk, clock, { cosigRefreshMs: 24 * 60 * 60_000 });
+    const { log } = directory();
+    const first = await witness.submitCosigned!(log.log.submission(0)!);
+    expect(first.cosig!.timestamp).toBe(T0);
+    // Just before KT_COSIG_MAX_AGE_MS: cached cosignature is still fresh and reused.
+    clock.now = T0 + KT_COSIG_MAX_AGE_MS - 1;
+    expect((await witness.highestCosigned!("users"))!.cosig!.timestamp).toBe(T0);
+    // At KT_COSIG_MAX_AGE_MS: witness signs a fresh cosignature rather than serving an expired one.
+    clock.now = T0 + KT_COSIG_MAX_AGE_MS;
+    const refreshed = await witness.highestCosigned!("users");
+    expect(refreshed!.cosig!.timestamp).toBe(clock.now);
+    expect(verifyWitnessCosig(refreshed!.sth, refreshed!.cosig, pub(wk), { witnessId: "w1", now: clock.now, maxAgeMs: KT_COSIG_MAX_AGE_MS })).toBe(true);
+  });
+
+  it("negative legacyUntil is normalized to null in ktWitnessPolicy and unsigned witness policy hashing", async () => {
+    expect(ktWitnessPolicy({ legacyUntil: -1 }).legacyUntil).toBe(null);
+    expect(ktWitnessPolicy({ legacyUntil: -999 }).legacyUntil).toBe(null);
+    expect(ktWitnessPolicy({ legacyUntil: 0 }).legacyUntil).toBe(0);
+    expect(ktWitnessPolicy({ legacyUntil: T0 }).legacyUntil).toBe(T0);
+    // An unsigned witness with legacyUntil: -1 publishes and hashes its policy without failing u64 encoding.
+    const w = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => T0, idpKeys, legacyUntil: -1 });
+    const p = await w.policy!();
+    expect(p).toMatchObject({ legacyUntil: null, revision: 1 });
+    const h = witnessHttpHandler(w, { allowAnySubmitter: true });
+    // `witnessHttpHandler` adds `maxBodyBytes`, bumping the revision cleanly without failing u64 encoding.
+    expect(await via(h).policy!()).toMatchObject({ legacyUntil: null, revision: 2 });
+  });
+
+  it("submissionFrom charges update overhead before loading links for epochs with metadata", () => {
+    const ana = ktUser("ana");
+    const bob = ktUser("bob");
+    const log = new ScriptedLog("users").setLinks("user", "ana", 1, ana.chain).publish([ana$], T0);
+    log.setLinks("user", "bob", 1, bob.chain).publish([{ chain: "user", entity: "bob" }], T0 + 1000);
+    const e0 = log.log.epoch(0)!;
+    const e1 = log.log.epoch(1)!;
+    const e2 = log.log.epoch(2)!;
+    const ov = (idx: number) => log.log.updates(idx).reduce((t, u) => t + ktUpdateBytes(u), 0);
+    const total0 = e0.bytes! + ov(0);
+    const total1 = e1.bytes! + ov(1);
+    const linkOnly = total0 + total1 + e2.bytes!;
+    const withOverhead = linkOnly + ov(2);
+    expect(withOverhead).toBeGreaterThan(linkOnly);
+    const loaded: string[] = [];
+    const spyingSrc = {
+      head: log.log.head.bind(log.log),
+      genHead: log.log.genHead.bind(log.log),
+      linkHead: log.log.linkHead.bind(log.log),
+      links: (chain: "user" | "org", entity: string, chainGen: number, fromSeq: number, toSeq: number) => {
+        loaded.push(`${entity}:${fromSeq}-${toSeq}`);
+        return log.log.links(chain, entity, chainGen, fromSeq, toSeq);
+      },
+    };
+    // Budget fits epoch 0 + epoch 1 + epoch 2's link bytes, but NOT epoch 2's update overhead: epoch 2's links are never loaded.
+    const sub = submissionFrom(log.log, spyingSrc, "users", 0, { ...KT_LIMITS, submissionBytes: withOverhead - 1 });
+    expect(sub!.epochs.map((e) => e.index)).toEqual([0, 1]);
+    expect(loaded.every((x) => !x.startsWith("bob:"))).toBe(true);
+    // First-epoch exception still loads epoch 0 even when its bytes + overhead exceed submissionBytes.
+    loaded.length = 0;
+    const firstOnly = submissionFrom(log.log, spyingSrc, "users", 0, { ...KT_LIMITS, submissionBytes: 1 });
+    expect(firstOnly!.epochs.map((e) => e.index)).toEqual([0]);
+    expect(loaded.length).toBeGreaterThan(0);
   });
 });

@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateSigningKeyPair } from "../../src/crypto/index.ts";
 import { KT_LIMITS, ktLinkCost, ktWitnessPolicy, type KtProofBundle, type KtSubmission } from "../../src/kt/core.ts";
 import { hex } from "../../src/crypto/bytes.ts";
-import { signingKeyId } from "../../src/sigchain.ts";
+import { linkRef, signingKeyId } from "../../src/sigchain.ts";
 import { KT_COSIG_MAX_AGE_MS, signWitnessCosig, verifyWitnessCosig } from "../../src/kt/sth.ts";
 import { verifyUserWithKt } from "../../src/kt/verify.ts";
 import { createReferenceWitness, memoryWitnessStorage, sqlWitnessStorage, witnessHttpHandler, type KeyTransparencyWitness, type WitnessSql } from "../../src/kt/witness.ts";
@@ -188,7 +188,9 @@ describe("several witnesses (#195)", () => {
     const st = await status(w);
     expect(st).toMatchObject({ treeSize: 0, gate: null, pending: 0 });
     expect(st.blocked.map((b) => [b.entity, b.reason])).toEqual([["ana", "assertion"]]);
-    await expect(users(w, ["cid"])).rejects.toThrow();
+    // Submit ONLY cid's genesis (`init`, not `add_device`) and assert the stricter policy refuses genesis itself.
+    const cid = ktUser("cid", w.t.now());
+    await expect(as(w, "cid").mutation(w.api.chain.appendUser, { link: cid.chain[0] }, GLOBAL)).rejects.toThrow();
   }, 60_000);
 });
 
@@ -481,8 +483,12 @@ describe("the review of PR #208, second round (the component)", () => {
     await report({ status: "ok", witnessSize: 2, cosig: later, cosigSize: 2 });
     await report({ status: "ok", witnessSize: 2, cosig: cosig(at - 1000), cosigSize: 2 });
     expect((await proofOf(w, "ana")).cosigs).toEqual([later]);
-    // A smaller size reported late (even with a newer timestamp): the size-2 one stays.
-    await report({ status: "ok", witnessSize: 1, cosig: cosig(at + 1000), cosigSize: 1 });
+    // A smaller size reported late (valid cosignature over the actual size-1 STH with a newer timestamp): the size-2 one stays.
+    const sth1 = (await rawSubmission(w, { fromSize: 0, maxEpochs: 1 }))!.sth;
+    expect(sth1.treeSize).toBe(1);
+    const cosig1 = signWitnessCosig(sth1, { witnessId: "w1", key: signer(k1), timestamp: at + 1000 });
+    expect(verifyWitnessCosig(sth1, cosig1, pub(k1), { witnessId: "w1" })).toBe(true);
+    await report({ status: "ok", witnessSize: 1, cosig: cosig1, cosigSize: 1 });
     expect((await proofOf(w, "ana")).cosigs).toEqual([later]);
     // By another key than the pinned one: never kept.
     await report({ status: "ok", witnessSize: 2, cosig: cosig(at + 2000, generateSigningKeyPair("classic")), cosigSize: 2 });
@@ -627,4 +633,159 @@ describe("the review of PR #208, second round (the component)", () => {
     expect(posts).toBeGreaterThan(1);
     expect(tooLarge).toBe(0);
   }, 60_000);
+});
+
+describe("the review of PR #208, third round (the component)", () => {
+  const proofOf = (w: W, userId: string) => w.t.query(w.api.kt.userProof, { userId }, GLOBAL) as Promise<KtProofBundle>;
+
+  it("creator confirmations are scoped to the current witness pin: replacing a witness at the same (id, url) with a new key re-confirms", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const k2 = generateSigningKeyPair("classic");
+    const URL_ = "https://w1.test/v1";
+    const witnesses = [{ id: "w1", url: URL_, key: pub(k1) }];
+    const w = await world({ ktExtra: { witnesses, cosigRefreshMs: 0 }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const now = () => w.t.now();
+    const W1 = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys, witnessId: "w1", witnessKey: signer(k1) });
+    const W2 = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys, witnessId: "w1", witnessKey: signer(k2) });
+    let active: KeyTransparencyWitness = W1;
+    let entityUp = true;
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => {
+      if (!entityUp && new URL(u).pathname.endsWith("/entity")) return Promise.reject(new Error("down"));
+      return witnessHttpHandler(active, { base: "/v1", secret: SECRET })(new Request(u, init));
+    });
+    const [ana] = await users(w, ["ana"]);
+    await w.t.advance(5000);
+    expect((await W1.highest("users"))?.treeSize).toBe(2);
+    await w.t.syncReplicas();
+    // Publish org1 under pin k1: creator confirmation for ana is stored under pin k1.
+    const org1 = makeOrg("acme", ana!);
+    await as(w, "ana").mutation(w.api.chain.appendOrg, { link: org1.chain[0] }, ORG);
+    for (let i = 0; i < 6; i++) await w.t.advance(10_000);
+    expect((await W1.highest("org:acme"))?.treeSize).toBe(1);
+    // Operator replaces the witness at the SAME (id, url) with a new pinned key k2 and EMPTY storage.
+    witnesses[0]!.key = pub(k2);
+    active = W2;
+    entityUp = false;
+    // A reset of org:acme (gen 2, seq 1) naming ana as creator hits the SAME log's kt_creators table where k1's confirmation lives!
+    const root2 = generateSigningKeyPair("classic");
+    const reset = append([], "org", "acme", { type: "recovery_reset", orgId: "acme", orgRootKey: pub(root2), creatorUserId: "ana", creatorMasterKey: pub(ana!.master), replaces: linkRef(org1.chain[0]!, "org"), approvers: [] }, [signer(root2), signer(ana!.master)], { chainGen: 2, seq: 1, prevHash: null });
+    await as(w, "ana").mutation(w.api.chain.appendOrg, { link: reset }, ORG);
+    const orgStatus = () => w.t.query(w.api.kt.status, { logId: "org:acme" }, ORG) as Promise<{ treeSize: number; waiting: { creatorUserId: string }[]; relay: Relay }>;
+    // Fetch k2's policy first, then advance: the old confirmation under k1 must NOT count for k2, so org:acme waits instead of publishing an epoch W2 would refuse with `creator`.
+    for (let i = 0; i < 6; i++) await w.t.advance(30_000);
+    expect(await orgStatus()).toMatchObject({ treeSize: 1, waiting: [{ creatorUserId: "ana" }] });
+    // Now W2 learns ana's chain and `/entity` comes back: W2 confirms ana under k2, org:acme publishes and W2 admits it cleanly.
+    const usersSub = (await w.t.query(w.api.kt.rawSubmission, { a: { logId: "users", fromSize: 0 } }, GLOBAL)) as KtSubmission;
+    await W2.submit(usersSub);
+    entityUp = true;
+    for (let i = 0; i < 8; i++) await w.t.advance(5 * 60_000);
+    expect(await orgStatus()).toMatchObject({ treeSize: 2, waiting: [] });
+    expect((await W2.highest("org:acme"))?.treeSize).toBe(2);
+  }, 60_000);
+
+  it("historical epochs are packed under the witness's aggregate costPerSubmission even when below publication minimum (e.g. costPerSubmission: 1)", async () => {
+    const w = await world({ witnessUrl: "https://witness.test/v1", env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const now = () => w.t.now();
+    let current: KeyTransparencyWitness = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys });
+    let submitsDown = true;
+    let strict = false;
+    const postedCosts: number[] = [];
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => {
+      if (new URL(u).pathname.endsWith("/submit")) {
+        if (submitsDown) return Promise.reject(new Error("down"));
+        if (strict) postedCosts.push(costOf(init));
+      }
+      return witnessHttpHandler(current, { base: "/v1", secret: SECRET })(new Request(u, init));
+    });
+    // Publish two single-link cost-1 epochs (ana init, bob init), then a cost-2 epoch (ana add_device has 2 sigs).
+    const ana = ktUser("ana", w.t.now());
+    const bob = ktUser("bob", w.t.now());
+    await as(w, "ana").mutation(w.api.chain.appendUser, { link: ana.chain[0] }, GLOBAL);
+    await w.t.advance(5000);
+    await as(w, "bob").mutation(w.api.chain.appendUser, { link: bob.chain[0] }, GLOBAL);
+    await w.t.advance(5000);
+    await as(w, "ana").mutation(w.api.chain.appendUser, { link: ana.chain[1] }, GLOBAL);
+    await w.t.advance(5000);
+    expect((await status(w)).treeSize).toBe(3);
+    // Witness is redeployed with costPerSubmission: 1 (< KT_MAX_LINK_COST, so publication gate stays `limits`).
+    current = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys, limits: { costPerSubmission: 1 } });
+    strict = true;
+    submitsDown = false;
+    await w.t.advance(120_000);
+    // The two cost-1 historical epochs are packed ONE AT A TIME (never combined to cost 2!) and admitted;
+    // the cost-2 third epoch is NOT POSTed and reported as `config` (`costPerSubmission`).
+    expect((await current.highest("users"))?.treeSize).toBe(2);
+    expect(postedCosts).toEqual([1, 1]);
+    expect((await status(w)).relay).toMatchObject({ status: "config", reason: "costPerSubmission", witnessSize: 2 });
+    // New publications remain gated by `limits`.
+    const cid = ktUser("cid", w.t.now());
+    await as(w, "cid").mutation(w.api.chain.appendUser, { link: cid.chain[0] }, GLOBAL);
+    await w.t.advance(5000);
+    expect((await status(w)).gate).toBe("limits");
+  }, 60_000);
+
+  it("cosignature refresh continues on schedule when a caught-up witness has a policy mismatch (extra IdP issuer), and never refreshes a diverged head", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const extraIdp = generateSigningKeyPair("classic");
+    const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: "https://w1.test/v1", key: pub(k1) }] }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const now = () => w.t.now();
+    // Witness advertises an extra IdP issuer: policy mismatch (`config`), but accepts all epochs and returns valid cosigs.
+    const W = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys: { ...idpKeys, "https://extra.idp.test": pub(extraIdp) }, witnessId: "w1", witnessKey: signer(k1) });
+    const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => h(new Request(u, init)));
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    const fresh = async () => {
+      const b = await proofOf(w, "ana");
+      return (b.cosigs ?? []).filter((c) => verifyWitnessCosig(b.sth, c, pub(k1), { witnessId: "w1", now: w.t.now(), maxAgeMs: KT_COSIG_MAX_AGE_MS })).length;
+    };
+    expect(await status(w)).toMatchObject({ treeSize: 2, relay: { status: "config", mismatch: "idpKeys", witnessSize: 2 } });
+    expect(await fresh()).toBe(1);
+    // Over an hour of idle time: mismatch stays visible, cosig keeps refreshing on schedule (never expires past maxAgeMs!).
+    for (let i = 0; i < 6; i++) {
+      await w.t.advance(10 * 60_000);
+      expect(await fresh()).toBe(1);
+      expect((await status(w)).relay).toMatchObject({ status: "config", mismatch: "idpKeys", witnessSize: 2 });
+      expect(w.t.scheduled().filter((j) => j.fn.endsWith("kt:submit")).length).toBeLessThanOrEqual(1);
+    }
+    // Diverged head: never refreshes cosignatures.
+    const sth = (await proofOf(w, "ana")).sth;
+    const c = signWitnessCosig(sth, { witnessId: "w1", key: signer(k1), timestamp: w.t.now() });
+    const divW = await world({ ktExtra: { witnesses: [{ id: "w1", url: "https://w1.test/v1", key: pub(k1) }] }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
+    await divW.t.mutation(divW.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", witnessUrl: "https://w1.test/v1", policyKeyId: pinOf(k1), outcome: { status: "diverged", reason: "ahead", witnessSize: 5, cosig: c, cosigSize: 5 } }, GLOBAL);
+    expect((await status(divW)).relay).toMatchObject({ status: "diverged", reason: "ahead" });
+    // Backoff only, no separate cosig refresh job.
+    expect(divW.t.scheduled().filter((j) => j.fn.endsWith("kt:submit")).length).toBe(1);
+  }, 60_000);
+
+  it("config.kt.cosigRefreshMs above KT_COSIG_MAX_AGE_MS is clamped so idle cosigs still refresh within max age", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: "https://w1.test/v1", key: pub(k1) }], cosigRefreshMs: 24 * 60 * 60_000 }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const W = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => w.t.now(), idpKeys, witnessId: "w1", witnessKey: signer(k1) });
+    const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
+    let sthReads = 0;
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => {
+      if (new URL(u).pathname.endsWith("/sth")) sthReads++;
+      return h(new Request(u, init));
+    });
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    const before = sthReads;
+    // Advancing by KT_COSIG_MAX_AGE_MS + 1 s triggers the clamped refresh (rather than waiting 24 hours).
+    await w.t.advance(KT_COSIG_MAX_AGE_MS + 1000);
+    expect(sthReads).toBeGreaterThan(before);
+    const b = await proofOf(w, "ana");
+    expect((b.cosigs ?? []).some((c) => verifyWitnessCosig(b.sth, c, pub(k1), { witnessId: "w1", now: w.t.now(), maxAgeMs: KT_COSIG_MAX_AGE_MS }))).toBe(true);
+  }, 60_000);
+
+  it("invalid witness lists (empty id/url or duplicate ids) are rejected rather than silently skipping the policy gate", async () => {
+    await expect(world({ ktExtra: { witnesses: [{ id: "", url: "https://w1.test/v1" }] } })).rejects.toThrow();
+    await expect(world({ ktExtra: { witnesses: [{ id: "w1", url: "" }] } })).rejects.toThrow();
+    const dup = await world({
+      ktExtra: { witnesses: [{ id: "w1", url: "https://w1.test/v1" }, { id: "w1", url: "https://w2.test/v1" }] },
+      env: { EMBER_KT_WITNESS_SECRET: SECRET },
+    });
+    await expect(status(dup)).rejects.toThrow();
+  });
 });

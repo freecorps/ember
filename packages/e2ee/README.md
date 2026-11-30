@@ -466,7 +466,14 @@ const witness = quorumWitness(
 await verifyOrgWithKt(links, { orgId }, { bundle, logId, verificationMode: "strict", cosigners: [{ id: "w1", key: w1PublicKey }, { id: "w2", key: w2PublicKey }], cosigThreshold: 2 });
 
 // Gossip between members: server channel + client
-defineApp({ channels: { "e2ee-kt:*": ktGossipChannel() } });
+// (Default `authorize` permits any signed-in user at the channel layer; pass `authorize` to restrict org logs to org members.)
+defineApp({
+  channels: {
+    "e2ee-kt:*": ktGossipChannel({
+      authorize: (id, ch) => id !== null && (!ch.param.startsWith("org:") || id.claims?.org === ch.param.slice(4)),
+    }),
+  },
+});
 const g = createKtGossip(client, { logId, getSth: () => pinnedSth, getConsistency: (from, to) => ..., onSplitView: (e) => alertUser(e) });
 
 // Operator: put blocked entities back in the queue once the configuration is fixed (also the dashboard's "Unblock & retry")

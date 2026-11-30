@@ -471,7 +471,7 @@ export function ktWitnessPolicy(o: {
     requireInitAssertion: o.requireInitAssertion ?? Object.keys(idpKeyIds).length > 0,
     orgResetWithoutQuorum: o.orgResetWithoutQuorum === true,
     idpKeyIds,
-    legacyUntil: o.legacyUntil !== undefined && Number.isSafeInteger(o.legacyUntil) ? o.legacyUntil : null,
+    legacyUntil: o.legacyUntil !== undefined && Number.isSafeInteger(o.legacyUntil) && o.legacyUntil >= 0 ? o.legacyUntil : null,
     ...(o.costPerSubmission !== undefined ? { costPerSubmission: o.costPerSubmission } : {}),
     ...(o.maxBodyBytes !== undefined ? { maxBodyBytes: o.maxBodyBytes } : {}),
     ...(o.epochsPerSubmission !== undefined ? { epochsPerSubmission: o.epochsPerSubmission } : {}),
@@ -1193,13 +1193,15 @@ export function submissionFrom(store: KtLogStore, src: KtChainSource, logId: str
     const ranges = stored.map((u) => stepLinks(u.old, u.next));
     const n = ranges.reduce((t, r) => t + Math.max(0, r.to - r.from + 1), 0);
     if (epochs.length > 0 && count + n > limits.costPerSubmission) break;
+    // Serialized map proofs and entries travel too (an epoch's recorded `bytes` counts its links only): charge them
+    // before reading links so an epoch that cannot fit never loads its links unnecessarily.
+    const overhead = stored.reduce((t, u) => t + ktUpdateBytes(u), 0);
+    if (epochs.length > 0 && bytes + overhead + (typeof e.bytes === "number" ? e.bytes : 0) > limits.submissionBytes) break;
     let c = 0;
-    let b = 0;
+    let b = overhead;
     const updates = stored.map((u, k): KtSubmittedUpdate => {
       const r = ranges[k]!;
       const links = src.links(u.chain, u.entity, r.chainGen, r.from, r.to);
-      // Its serialized map proof and entries travel too (an epoch's recorded `bytes` counts its links only).
-      b += ktUpdateBytes(u);
       for (const l of links) {
         c += ktLinkCost(l);
         b += ktLinkBytes(l);
