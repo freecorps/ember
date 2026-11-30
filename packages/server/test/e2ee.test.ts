@@ -101,6 +101,16 @@ function fresh(o: { tableStorage?: "classic" | "compact"; schema?: SchemaDefinit
   return { driver, engine, clock, tx, run, sql };
 }
 
+/** The error itself (its `data` too). */
+const raw = (fn: () => unknown): EmberError => {
+  try {
+    fn();
+  } catch (e) {
+    return e as EmberError;
+  }
+  throw new Error("expected a throw");
+};
+
 const err = (fn: () => unknown): { code: string; message: string } => {
   try {
     fn();
@@ -413,7 +423,10 @@ describe("insert(table, doc, { id })", () => {
       const e = fresh({ tableStorage });
       const id = makeIdMicros("sealed", T0 * 1000, seededRandom(1));
       e.tx((db) => db.insert("sealed", { mailboxId: "mbx_1", folder: "in", _e2ee: env() }, { id }));
-      expect(err(() => e.tx((db) => db.insert("sealed", { mailboxId: "mbx_1", folder: "other", _e2ee: env() }, { id })))).toMatchObject({ code: "DocumentExists" });
+      // The exact id: never `slot` (a client must not retry it under another id: at-most-once).
+      const exact = raw(() => e.tx((db) => db.insert("sealed", { mailboxId: "mbx_1", folder: "other", _e2ee: env() }, { id })));
+      expect(exact).toMatchObject({ code: "DocumentExists", data: { table: "sealed", id } });
+      expect((exact as unknown as { data: { slot?: boolean } }).data.slot).toBeUndefined();
       expect(e.run((db) => db.get(id)).folder).toBe("in");
       // An existing engine-made id too.
       const made = e.tx((db) => db.insert("plain", { x: 1 }));
@@ -446,7 +459,10 @@ describe("insert(table, doc, { id })", () => {
     const b = makeIdMicros("plain", T0 * 1000, seededRandom(2));
     expect(a).not.toBe(b);
     e.tx((db) => db.insert("plain", { x: 1 }, { id: a }));
-    expect(err(() => e.tx((db) => db.insert("plain", { x: 2 }, { id: b })))).toMatchObject({ code: "DocumentExists" });
+    // Another id in the slot: `slot: true` (the caller's id was never written: a fresh one may be taken).
+    expect(raw(() => e.tx((db) => db.insert("plain", { x: 2 }, { id: b })))).toMatchObject({ code: "DocumentExists", data: { table: "plain", id: b, slot: true }, message: expect.stringMatching(/holds the µs of/) });
+    // The same id again: the exact match wins, no `slot`.
+    expect((raw(() => e.tx((db) => db.insert("plain", { x: 2 }, { id: a }))) as unknown as { data: { slot?: boolean } }).data.slot).toBeUndefined();
   });
 });
 

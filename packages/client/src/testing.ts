@@ -43,6 +43,8 @@ export class FakeFunctionError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    /** The error's `data` on the wire (an engine error's, such as `DocumentExists { table, id, slot }`). */
+    readonly data?: unknown,
   ) {
     super(message);
   }
@@ -798,9 +800,10 @@ function touch(writes: Set<string>, t: string, row: Record<string, unknown> | un
 
 const identityKey = (identity: FakeIdentity | null): string => (identity ? `user:${identity.subject}` : "anon");
 
-function errInfo(e: unknown, fallback: string): { code: string; message: string } {
+function errInfo(e: unknown, fallback: string): { code: string; message: string; data?: unknown } {
   const code = typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : fallback;
-  return { code, message: e instanceof Error ? e.message : String(e) };
+  const data = e instanceof FakeFunctionError ? e.data : undefined;
+  return { code, message: e instanceof Error ? e.message : String(e), ...(data !== undefined ? { data } : {}) };
 }
 
 /** Identity tag (feature "ident"): any stable short string per identity works for the fake. */

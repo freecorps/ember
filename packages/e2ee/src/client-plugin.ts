@@ -110,6 +110,9 @@ export type E2eeVerifiedOrg = Pick<VerifiedOrgChain, "state" | "effectivePolicy"
 /** Who is unlocked: the user and the org the keys are for (from the app's session, never from the server). */
 export type E2eeUnlock = { userId: string; org: E2eeVerifiedOrg };
 
+/** The E2EE identity a generated document id was sealed under (`E2eeClient.generatedOrigin`). */
+export type E2eeIdOrigin = { userId: string; orgId: string; chainGen: number };
+
 export type E2eeProvenance = "member" | "legacy-import" | "zero-access" | "grant";
 
 /** What the UI shows of a document (`e2eeMeta`): the lock badge and its verification. Routing metadata only. */
@@ -1205,6 +1208,54 @@ export class E2eeClient {
     for (const [k, v] of Object.entries(wireArgs)) if (k !== "_e2ee" && !k.startsWith("_bi_")) plain[k] = v;
     ORIGIN.set(plain, s);
     return { plain: Object.assign(plain, opened.fields), fields: opened.fields };
+  }
+
+  /**
+   * Who sealed `wireArgs` under a document id this client GENERATED (the app gave none): the E2EE identity, or
+   * undefined (an app's id, args sealed by the app, or not a call of this client). What `@freecorps/ember-e2ee/offline`
+   * keeps with a pending mutation (`e2eeGenId`), so a restored one refused for its µs slot may take a fresh id.
+   */
+  generatedOrigin(wireArgs: unknown): E2eeIdOrigin | undefined {
+    if (typeof wireArgs !== "object" || wireArgs === null || !TRIES.has(wireArgs)) return undefined;
+    const s = ORIGIN.get(wireArgs);
+    return s ? { userId: s.userId, orgId: s.orgId, chainGen: s.chainGen } : undefined;
+  }
+
+  /**
+   * Seals a call refused for its µs SLOT (`DocumentExists { slot: true }`: another document of the table holds that
+   * microsecond, the call's own id was never written) again under a FRESH generated id: its sealed args opened with
+   * the current keys, the old id dropped, sealed again (a sealed call stays sealed, whatever the policy allows now)
+   * and the refused envelope's cache entry dropped. Only under the identity `origin` names (`generatedOrigin`, kept
+   * with the pending record): another user, org or chain generation is `E2eePolicyRefused { identity }`, nothing
+   * sealed; locked, `E2eeLocked`. Never for an id the app gave nor for an exact id that exists (`slot` absent): the
+   * caller (`e2eeRestoredMutations`) checks both.
+   */
+  async resealFreshId(call: { fn: string; shard: string }, wireArgs: Record<string, unknown>, origin: E2eeIdOrigin): Promise<Record<string, unknown>> {
+    const f = this.o.manifest.functions[call.fn];
+    if (!f || f.id === undefined || typeof wireArgs !== "object" || wireArgs === null) throw invalidInput("envelope", "type");
+    const s = this.session;
+    if (!s) throw locked("locked");
+    if (typeof origin !== "object" || origin === null || !sameIdentity(origin as Session, s)) throw policyRefused("identity");
+    const env = wireArgs._e2ee;
+    const docId = wireArgs[f.id];
+    if (isE2eeEnvelope(env) && typeof docId === "string") this.cache.delete(cacheKey({ shard: call.shard, table: f.table, docId }, env));
+    let opened: { plain: Record<string, unknown>; fields: Record<string, unknown> } | undefined;
+    let plain: Record<string, unknown>;
+    if (env === undefined) {
+      plain = { ...wireArgs };
+      ORIGIN.set(plain, s);
+    } else {
+      opened = await this.unseal(call, wireArgs);
+      plain = opened!.plain;
+      // A sealed call stays sealed (anti-downgrade: a relaxation confirmed meanwhile never puts it in clear).
+      RESEAL.add(plain);
+    }
+    delete plain[f.id];
+    try {
+      return await this.seal(plain, { kind: "mutation", fn: call.fn, shard: call.shard }, env !== undefined).wireArgs;
+    } finally {
+      if (opened) zeroBytes(opened.fields);
+    }
   }
 
   /**

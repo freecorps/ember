@@ -781,3 +781,168 @@ describe("fix round 2 (security re-check N-a, N-b, N-f; CodeRabbit)", () => {
     expect(refused2[0]).toMatchObject({ code: "E2eePolicyRefused", data: { reason: "identity" } });
   });
 });
+
+describe("#203: a restored mutation whose µs slot was taken (DocumentExists { slot: true })", () => {
+  /** The engine's rule on a fake server: the exact id → `DocumentExists { table, id }`; another id in its µs slot → `{ slot: true }`. */
+  function slotServer(sends: { table: string; id: string; sealed: boolean }[] = []) {
+    const slotOf = (x: string) => x.slice(x.indexOf("_") + 1, x.indexOf("_") + 13);
+    const insert = (table: string) => (db: { all(t: string): unknown[]; insert(t: string, d: Record<string, unknown>): unknown }, { id, ...doc }: Record<string, unknown>) => {
+      sends.push({ table, id: id as string, sealed: doc._e2ee !== undefined });
+      const rows = db.all(table) as { _id: string }[];
+      if (rows.some((r) => r._id === id)) throw new FakeFunctionError("DocumentExists", `insert(): ${String(id)} already exists in ${table}`, { table, id });
+      if (rows.some((r) => slotOf(r._id) === slotOf(id as string))) throw new FakeFunctionError("DocumentExists", `insert(): another document of ${table} holds the µs of ${String(id)}`, { table, id, slot: true });
+      return db.insert(table, { _id: id, ...doc });
+    };
+    const s = new FakeEmberServer({
+      queries: { "messages:list": (db, { mailboxId }) => db.where("messages", "mailboxId", mailboxId), "notes:list": (db) => db.all("notes") },
+      mutations: {
+        "messages:send": insert("messages") as never,
+        "notes:add": insert("notes") as never,
+        "seed:insert": (db, { table, doc }) => db.insert(table as string, doc as Record<string, unknown>),
+      },
+    });
+    return { s, sends, slotOf };
+  }
+
+  /** A call sealed by `e2ee` (a GENERATED id) and queued through the wrapper, as a client that closed before sending it. */
+  async function queuedVia(e2ee: E2eeClient, backend: MemoryBackend, fn: "messages:send" | "notes:add", args: Record<string, unknown>) {
+    const wire = await e2ee.seal(args, { kind: "mutation", fn, shard: SHARD }).wireArgs;
+    const record: PendingMutationRecord = { mid: `q-${fn}`, shard: SHARD, fn, args: wire, createdAt: Date.now() };
+    const inner = memoryStorage({ schema, backend, queries: {} });
+    await inner.load();
+    await e2eeOfflineStorage(inner, { e2ee }).persistPending.put(record);
+    await inner.flush?.();
+    return record;
+  }
+
+  /** The restart: a new plugin unlocked as `org`, a client over the same backend with the handler. */
+  function restart(o: { backend: MemoryBackend; server: FakeEmberServer; org: ReturnType<typeof world> }) {
+    const e2ee = e2eeClient({ manifest });
+    o.org.fill(e2ee.keyring);
+    e2ee.unlock({ userId: "ana", org: o.org.verify() });
+    const storage = e2eeOfflineStorage(memoryStorage({ schema, backend: o.backend, queries: {} }), { e2ee });
+    const results: unknown[] = [];
+    const refused: unknown[] = [];
+    // eslint-disable-next-line prefer-const
+    let c: ReturnType<typeof client>;
+    c = client(o.server, [e2ee.plugin], {
+      storage,
+      onRestoredMutationResult: e2eeRestoredMutations({ e2ee, client: () => c as never, storage, onResult: (_r, x) => results.push(x), onRefused: (_r, e) => refused.push(e) }),
+    });
+    return { e2ee, c, results, refused };
+  }
+
+  it("the generated id's identity is kept with the pending record; another document in its µs slot: sealed again under a FRESH id and written", async () => {
+    const w = world();
+    const first = e2eeClient({ manifest });
+    w.fill(first.keyring);
+    first.unlock({ userId: "ana", org: w.verify() });
+    const backend = new MemoryBackend(schema);
+    const record = await queuedVia(first, backend, "messages:send", { mailboxId: "mbx_1", folder: "inbox", subject: "s", body: SECRETS[0]! });
+    const stored = [...backend.pending.values()][0] as { e2eeGenId?: unknown };
+    expect(stored.e2eeGenId).toEqual({ userId: "ana", orgId: "acme", chainGen: 1 });
+    expect(dump(backend)).not.toContain(SECRETS[0]);
+    // Meanwhile another member's document took the same µs of the table (same ms and µs, other random characters).
+    const { s, sends, slotOf } = slotServer();
+    const oldId = record.args.id as string;
+    const blocker = `${oldId.slice(0, oldId.indexOf("_") + 13)}${"0".repeat(14)}`;
+    s.mutateDirect(SHARD, "seed:insert", { table: "messages", doc: { _id: blocker, mailboxId: "mbx_1", folder: "inbox" } });
+    const r = restart({ backend, server: s, org: w });
+    await until(() => r.results.length === 1);
+    expect(r.results[0]).toMatchObject({ ok: true });
+    expect(r.refused).toEqual([]);
+    const mine = s.rows(SHARD, "messages").find((x) => x._id !== blocker)!;
+    expect(mine._id).not.toBe(oldId);
+    expect(slotOf(mine._id as string)).not.toBe(slotOf(oldId));
+    expect(((await r.e2ee.decode([mine], { kind: "query", fn: "messages:list", shard: SHARD })) as Msg[])[0]!.body).toBe(SECRETS[0]);
+    expect(sends.map((x) => x.id)).toEqual([oldId, mine._id]);
+    await until(() => backend.pending.size === 0);
+    r.c.close();
+  });
+
+  it("the EXACT id exists (the mutation may have run, its dedup expired): never retried under another id", async () => {
+    const w = world();
+    const first = e2eeClient({ manifest });
+    w.fill(first.keyring);
+    first.unlock({ userId: "ana", org: w.verify() });
+    const backend = new MemoryBackend(schema);
+    const record = await queuedVia(first, backend, "messages:send", { mailboxId: "mbx_1", folder: "inbox", subject: "s", body: SECRETS[1]! });
+    const { s, sends } = slotServer();
+    s.mutateDirect(SHARD, "seed:insert", { table: "messages", doc: { _id: record.args.id, mailboxId: "mbx_1", folder: "inbox", _e2ee: record.args._e2ee } });
+    const r = restart({ backend, server: s, org: w });
+    await until(() => r.results.length === 1);
+    expect(r.results[0]).toMatchObject({ ok: false, error: { code: "DocumentExists" } });
+    await new Promise((x) => setTimeout(x, 30));
+    expect(sends).toHaveLength(1);
+    expect(s.rows(SHARD, "messages")).toHaveLength(1);
+    await until(() => backend.pending.size === 0);
+    r.c.close();
+  });
+
+  it("an app-given id taken in its slot is not replaced (no e2eeGenId); another org unlocked by then: refused (identity), nothing sealed under its scope", async () => {
+    const w = world();
+    const first = e2eeClient({ manifest });
+    w.fill(first.keyring);
+    first.unlock({ userId: "ana", org: w.verify() });
+    const backend = new MemoryBackend(schema);
+    // The app's own id: kept as is, its slot refusal goes to onResult.
+    const given = `msg_${"01HZY3Q8W5"}${"AB"}${"C".repeat(14)}`;
+    const wire = await first.seal({ id: given, mailboxId: "mbx_1", folder: "inbox", subject: "s", body: "given" }, { kind: "mutation", fn: "messages:send", shard: SHARD }).wireArgs;
+    expect(first.generatedOrigin(wire)).toBeUndefined();
+    const { s, sends } = slotServer();
+    s.mutateDirect(SHARD, "seed:insert", { table: "messages", doc: { _id: `msg_01HZY3Q8W5AB${"D".repeat(14)}`, mailboxId: "mbx_1" } });
+    {
+      const inner = memoryStorage({ schema, backend, queries: {} });
+      await inner.load();
+      await e2eeOfflineStorage(inner, { e2ee: first }).persistPending.put({ mid: "given", shard: SHARD, fn: "messages:send", args: wire, createdAt: Date.now() });
+      await inner.flush?.();
+    }
+    expect(([...backend.pending.values()][0] as { e2eeGenId?: unknown }).e2eeGenId).toBeUndefined();
+    const r = restart({ backend, server: s, org: w });
+    await until(() => r.results.length === 1);
+    expect(r.results[0]).toMatchObject({ ok: false, error: { code: "DocumentExists", data: { slot: true } } });
+    expect(sends).toHaveLength(1);
+    r.c.close();
+
+    // A generated id, restored while ANOTHER org (globex) is unlocked: its fields are never sealed under globex.
+    const backend2 = new MemoryBackend(schema);
+    const record = await queuedVia(first, backend2, "messages:send", { mailboxId: "mbx_1", folder: "inbox", subject: "s", body: SECRETS[2]! });
+    const srv = slotServer();
+    const oldId = record.args.id as string;
+    srv.s.mutateDirect(SHARD, "seed:insert", { table: "messages", doc: { _id: `${oldId.slice(0, oldId.indexOf("_") + 13)}${"0".repeat(14)}`, mailboxId: "mbx_1" } });
+    const r2 = restart({ backend: backend2, server: srv.s, org: world({ user: w.ana, orgId: "globex" }) });
+    await until(() => r2.refused.length === 1);
+    expect(r2.refused[0]).toMatchObject({ code: "E2eePolicyRefused", data: { reason: "identity" } });
+    await new Promise((x) => setTimeout(x, 30));
+    expect(srv.sends).toHaveLength(1);
+    await until(() => backend2.pending.size === 0);
+    r2.c.close();
+  });
+
+  it("anti-downgrade: the org relaxed its policy since (notes may go in clear now): the retry under a fresh id stays SEALED", async () => {
+    const w = world();
+    const first = e2eeClient({ manifest });
+    w.fill(first.keyring);
+    first.unlock({ userId: "ana", org: w.verify() });
+    const backend = new MemoryBackend(schema);
+    const record = await queuedVia(first, backend, "notes:add", { text: SECRETS[0]! });
+    expect(record.args._e2ee).toBeDefined();
+    // Signed since: only "mail" is encrypted (notes in clear for new writes).
+    w.event({ type: "set_policy", enabled: true, modules: ["mail"], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false });
+    const { s, sends } = slotServer();
+    const oldId = record.args.id as string;
+    s.mutateDirect(SHARD, "seed:insert", { table: "notes", doc: { _id: `${oldId.slice(0, oldId.indexOf("_") + 13)}${"0".repeat(14)}`, text: "other" } });
+    const r = restart({ backend, server: s, org: w });
+    await until(() => r.results.length === 1);
+    expect(r.results[0]).toMatchObject({ ok: true });
+    expect(sends.map((x) => x.sealed)).toEqual([true, true]);
+    const mine = s.rows(SHARD, "notes").find((x) => x._id === sends[1]!.id)!;
+    expect(mine._e2ee).toBeDefined();
+    expect(mine.text).toBeUndefined();
+    expect(JSON.stringify(s.rows(SHARD, "notes"))).not.toContain(SECRETS[0]);
+    // A new note now goes in clear (the relaxed policy applies to new writes only).
+    await r.c.mutation(api.notes.add, { text: "public" });
+    expect(s.rows(SHARD, "notes").some((x) => x.text === "public" && x._e2ee === undefined)).toBe(true);
+    r.c.close();
+  });
+});

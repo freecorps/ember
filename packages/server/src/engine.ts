@@ -1522,9 +1522,17 @@ class EngineImpl implements Engine {
       idFree(t, id, micros);
       return micros;
     };
+    /**
+     * The id, or (compact storage) its µs slot, is free. An exact id that exists is `DocumentExists { table, id }`;
+     * ANOTHER id in the same µs slot is `DocumentExists { table, id, slot: true }`: the caller's id was never written,
+     * so a client that generated it may take a fresh one (a restored offline mutation, `@freecorps/ember-e2ee/offline`),
+     * while the exact id is never retried (at-most-once, even after a restart whose dedup window expired).
+     */
     const idFree = (t: ReturnType<EngineImpl["table"]>, id: string, micros: number): void => {
-      const taken = read(id) !== null || (t.storage.compact && tx.exec(`SELECT 1 AS x FROM ${q(t.name)} WHERE "_rowid" = ?`, micros).length > 0);
-      if (taken) throw new EmberError("DocumentExists", `insert(): ${id} already exists in ${t.name}`, { table: t.name, id });
+      if (read(id) !== null) throw new EmberError("DocumentExists", `insert(): ${id} already exists in ${t.name}`, { table: t.name, id });
+      if (t.storage.compact && tx.exec(`SELECT 1 AS x FROM ${q(t.name)} WHERE "_rowid" = ?`, micros).length > 0) {
+        throw new EmberError("DocumentExists", `insert(): another document of ${t.name} holds the µs of ${id} (compact storage keeps one per µs)`, { table: t.name, id, slot: true });
+      }
     };
     const replaceRaw = (cur: NonNullable<ReturnType<typeof getRaw>>, id: string, value: unknown): void => {
       const fields = Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.t.e2ee)).filter(([, x]) => x !== undefined));
