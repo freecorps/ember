@@ -478,15 +478,23 @@ await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
   orders two readings of a witness's policy by `revision`, never by which one landed last.
 - `quorumWitness` trusts the highest head `threshold` witnesses vouch for; ANY witness that equivocates (another STH
   at a size, another log key, heads no consistency proof joins) is `KtSplitViewDetected` at once. Witnesses an epoch
-  or two apart are reconciled by the log's consistency proof. Fewer than `threshold` answers: fail closed in `strict`.
+  or two apart are reconciled by the log's consistency proof (between any two sizes, transitively). The heads that
+  answered are compared first: a conflict is a split view even when fewer than `threshold` answered; fewer answers
+  that agree: fail closed in `strict`. Two members pinned to one key are refused, and `submit` counts a pinned member
+  only through its verified cosignature of that head.
 - With several witnesses the batch publishes only what EVERY one of them would admit (the strictest intersection of
   their policies, after seeing all of them), and one slow witness never holds the relay to the others back.
 - `kt.unblock` deletes only holds (`kt_blocked`), queues the entities and schedules a batch: the batch checks every
   step again under the policy of now, so a step still invalid is blocked again, never published. A witness policy that
   relaxes (an issuer key added, `legacyUntil` extended, ...) retries up to 100 blocked entities by itself.
 - A backlog of any size (thousands of links, hybrid signatures) is relayed in bounded submissions: each epoch records
-  its cost and bytes, so a submission stops before an epoch that does not fit without reading it. An epoch over a
-  witness's (lowered) bounds is reported as `config` (`costPerSubmission` / `maxBodyBytes`) in `kt.status`.
+  its cost and bytes, so a submission stops before an epoch that does not fit without reading it. Each witness gets
+  submissions under its OWN bounds; the body is measured as sent against its `maxBodyBytes`. An epoch over a
+  witness's (lowered) bounds is reported as `config` (`costPerSubmission`, `maxBodyBytes`, `updatesPerEpoch`,
+  `linksPerUpdate`) in `kt.status`, after the prefix that fits, never POSTed.
+- A pinned witness's cosignature of an idle log's head is refreshed every `kt.cosigRefreshMs` (default 5 minutes, 0:
+  off), so the bundled cosignatures never expire while nothing is published. A policy is kept per witness id, URL and
+  pinned key: pinning another key starts over.
 
 ### The install and its witness: one configuration, both sides
 
