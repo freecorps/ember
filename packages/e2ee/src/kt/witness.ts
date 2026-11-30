@@ -1002,7 +1002,9 @@ export type KtQuorumOptions = {
   /**
    * Per-member deadline for `highest` and `submit` (ms; default `KT_WITNESS_TIMEOUT_MS`): a member that does not
    * settle in time is treated as unavailable so a hanging witness never stalls the quorum; every other member still
-   * runs up to its deadline so a conflicting head is never missed.
+   * runs up to its deadline so a conflicting head is never missed. `highest`'s consistency proofs get the same deadline
+   * as one phase: a proof that does not come in time leaves its pair unjoined (a proof that comes and does not verify
+   * is still a split view).
    */
   timeoutMs?: number;
 };
@@ -1113,22 +1115,30 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
       // `reach[i]`: the larger sizes joined to size i by verified consistency proofs, any pair, transitively (a proof
       // i → j and one j → k join i to k). A pair already joined through another size is not asked again.
       const reach: Set<number>[] = sizes.map(() => new Set<number>());
-      for (let i = sizes.length - 2; i >= 0; i--) {
-        const a = bySize.get(sizes[i]!)!.sth;
-        for (let j = i + 1; j < sizes.length; j++) {
-          if (reach[i]!.has(j)) continue;
-          const b = bySize.get(sizes[j]!)!.sth;
-          let proof: readonly Uint8Array[] | undefined;
-          try {
-            proof = o.getConsistency ? await o.getConsistency(logId, a.treeSize, b.treeSize) : undefined;
-          } catch {
-            proof = undefined;
+      // The proof phase has its own deadline (`timeoutMs`, the members' having cleared): a proof that does not come
+      // in time is missing evidence (the pair stays unjoined), never a stall; one that comes and fails is a split view.
+      let phaseTimer: ReturnType<typeof setTimeout> | undefined;
+      const phaseOver = new Promise<undefined>((ok) => (phaseTimer = setTimeout(() => ok(undefined), timeoutMs)));
+      try {
+        for (let i = sizes.length - 2; i >= 0; i--) {
+          const a = bySize.get(sizes[i]!)!.sth;
+          for (let j = i + 1; j < sizes.length; j++) {
+            if (reach[i]!.has(j)) continue;
+            const b = bySize.get(sizes[j]!)!.sth;
+            let proof: readonly Uint8Array[] | undefined;
+            try {
+              proof = o.getConsistency ? await Promise.race([o.getConsistency(logId, a.treeSize, b.treeSize), phaseOver]) : undefined;
+            } catch {
+              proof = undefined;
+            }
+            if (proof === undefined) continue;
+            if (!Array.isArray(proof) || !verifyMerkleConsistency(a.treeSize, b.treeSize, a.logRoot, b.logRoot, proof)) throw ktSplitView("consistency");
+            reach[i]!.add(j);
+            for (const k of reach[j]!) reach[i]!.add(k);
           }
-          if (proof === undefined) continue;
-          if (!Array.isArray(proof) || !verifyMerkleConsistency(a.treeSize, b.treeSize, a.logRoot, b.logRoot, proof)) throw ktSplitView("consistency");
-          reach[i]!.add(j);
-          for (const k of reach[j]!) reach[i]!.add(k);
         }
+      } finally {
+        clearTimeout(phaseTimer);
       }
       // The heads agree: only now may too few answers be "unavailable".
       if (answers.length < o.threshold) throw ktWitness("unavailable");

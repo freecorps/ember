@@ -119,7 +119,7 @@ export type KtVerifyOptions = {
   acceptRootKeyId?: Uint8Array;
   /** Witnesses whose cosignatures of the bundle's STH (`bundle.cosigs`) vouch for it (see "Cosigned heads"). */
   cosigners?: ReadonlyArray<{ id: string; key: SignatureKey }>;
-  /** How many distinct `cosigners` must have cosigned (default 1). */
+  /** How many distinct `cosigners` must have cosigned (default 1): distinct ids and distinct keys (one key pinned under two ids counts once). */
   cosigThreshold?: number;
   /** The oldest cosignature taken (default `KT_COSIG_MAX_AGE_MS`), by `now` (default `Date.now()`). */
   cosigMaxAgeMs?: number;
@@ -148,7 +148,7 @@ export function assertWitnessForMode(mode: VerificationMode, witness: KeyTranspa
   if (mode === "strict" && witness === undefined && !(Array.isArray(cosigners) && cosigners.length > 0)) throw ktWitness("none");
 }
 
-/** Whether `cosigThreshold` distinct pinned `cosigners` cosigned exactly `sth`, recently enough. */
+/** Whether `cosigThreshold` distinct pinned `cosigners` (distinct ids AND keys) cosigned exactly `sth`, recently enough. */
 function cosigned(sth: SignedSth, o: KtVerifyOptions): boolean {
   const signers = o.cosigners;
   if (!Array.isArray(signers) || signers.length === 0) return false;
@@ -160,10 +160,15 @@ function cosigned(sth: SignedSth, o: KtVerifyOptions): boolean {
   if (!Array.isArray(cosigs)) return false;
   const now = o.now ?? Date.now();
   const maxAgeMs = o.cosigMaxAgeMs ?? KT_COSIG_MAX_AGE_MS;
+  // Each witness id, and each pinned KEY, counts once: one key holder pinned under two ids never vouches twice.
   const seen = new Set<string>();
+  const keys: SignatureKey[] = [];
   for (const s of signers) {
-    if (seen.has(s.id)) continue;
-    if (cosigs.some((c) => verifyWitnessCosig(sth, c, s.key, { witnessId: s.id, now, maxAgeMs }))) seen.add(s.id);
+    if (seen.has(s.id) || keys.some((k) => sameKey(k, s.key))) continue;
+    if (cosigs.some((c) => verifyWitnessCosig(sth, c, s.key, { witnessId: s.id, now, maxAgeMs }))) {
+      seen.add(s.id);
+      keys.push(s.key);
+    }
   }
   return seen.size >= threshold;
 }
@@ -196,8 +201,9 @@ async function checkBundle(chain: SigchainName, entity: string, o: KtVerifyOptio
     try {
       highest = await o.witness.highest(o.logId);
     } catch (x) {
-      // Unreachable (any failure of the transport). A conflict the witness reports is never "offline".
-      if (isOwnErrorCode(x, "KtSplitViewDetected")) throw x;
+      // Unreachable (any failure of the transport). A conflict the witness reports is never "offline", nor are
+      // witnesses that answered without vouching for any head (`quorumWitness`: `KtWitnessRequired { stale }`).
+      if (isOwnErrorCode(x, "KtSplitViewDetected") || (isOwnErrorCode(x, "KtWitnessRequired") && (x as { data?: { reason?: string } }).data?.reason === "stale")) throw x;
       highest = undefined;
     }
     if (highest === undefined) {

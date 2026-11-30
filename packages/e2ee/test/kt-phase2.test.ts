@@ -712,3 +712,67 @@ describe("the review of PR #208, third round (unit)", () => {
     expect(loaded.length).toBeGreaterThan(0);
   });
 });
+
+describe("the review of PR #208, fourth round (unit)", () => {
+  /** w3 at size 2, w1 and w2 at size 4 (honest, one epoch apart). */
+  function apart() {
+    const { ana, log } = directory();
+    const t = trio();
+    return (async () => {
+      await t.raw[2]!.submit(log.log.submission(0)!);
+      log.setLinks("user", "bob", 1, ktUser("bob").chain).publish([{ chain: "user", entity: "bob" }], T0 + 1000);
+      t.clock.now = T0 + 1000;
+      for (const w of t.raw.slice(0, 2)) await w.submit(log.log.submission(0)!);
+      return { ana, log, t };
+    })();
+  }
+
+  it("quorumWitness.highest: a consistency proof that never comes is missing evidence by the deadline, never a stall", async () => {
+    const { log, t } = await apart();
+    const asked: string[] = [];
+    const hanging = (_l: string, from: number, to: number) => (asked.push(`${from}->${to}`), new Promise<readonly Uint8Array[]>(() => undefined));
+    // Two agree at 4, the third lags at 2 and its proof never settles: the agreed head, once the deadline passes.
+    expect((await quorumWitness(t.members, { threshold: 2, getConsistency: hanging, now: () => t.clock.now, timeoutMs: 50 }).highest("users"))!.treeSize).toBe(4);
+    expect(asked).toEqual(["2->4"]);
+    // 3 of 3 needs that proof: without it, stale (never hangs).
+    await rejectsWith(quorumWitness(t.members, { threshold: 3, getConsistency: hanging, now: () => t.clock.now, timeoutMs: 50 }).highest("users"), "KtWitnessRequired", { reason: "stale" });
+    // A proof that comes in time and does not verify is still a split view.
+    const wrong = async () => consistencyBetween(log.log, 1, 4);
+    await rejectsWith(quorumWitness(t.members, { threshold: 2, getConsistency: wrong, now: () => t.clock.now, timeoutMs: 50 }).highest("users"), "KtSplitViewDetected", { reason: "consistency" });
+  });
+
+  it("verifyWithKt: witnesses that answered without vouching for the head (stale) are never `unverified-offline`", async () => {
+    const { ana, log, t } = await apart();
+    const verify = (witness: KeyTransparencyWitness, extra: Record<string, unknown> = {}, pin?: Awaited<ReturnType<typeof verifyUserWithKt>>["pin"]) =>
+      verifyUserWithKt(ana.chain, { ...opts("ana"), ...(pin ? { pin } : {}) }, { bundle: log.log.bundle("user", "ana")!, logId: "users", witness, verificationMode: "tofu-alert", ...extra });
+    const first = await verify(quorumWitness(t.members, { threshold: 2, now: () => t.clock.now }));
+    expect(first.ktStatus).toBe("verified");
+    // 3 of 3 without a proof joining 2 and 4: every witness answered, none vouched for by 3. With the pin and the same
+    // root, an unreachable quorum would pass as `unverified-offline`; this one is refused.
+    const stale = quorumWitness(t.members, { threshold: 3, now: () => t.clock.now });
+    await rejectsWith(verify(stale, { ktPin: first.ktPin }, first.pin), "KtWitnessRequired", { reason: "stale" });
+    // An unreachable one still falls back to offline in `tofu-alert`.
+    t.down.add("w1");
+    t.down.add("w2");
+    t.down.add("w3");
+    expect((await verify(quorumWitness(t.members, { threshold: 2, now: () => t.clock.now }), { ktPin: first.ktPin }, first.pin)).ktStatus).toBe("unverified-offline");
+  });
+
+  it("bundled cosignatures: one key pinned under two ids counts once toward cosigThreshold", async () => {
+    const { ana, log } = directory();
+    const t = trio();
+    const k = t.keys[0]!;
+    const c1 = (await t.raw[0]!.submitCosigned!(log.log.submission(0)!)).cosig!;
+    const bundle = log.log.bundle("user", "ana")!;
+    // The holder of w1's key signs under another id too.
+    const c2 = signWitnessCosig(bundle.sth, { witnessId: "w2", key: signer(k), timestamp: t.clock.now });
+    const verify = (cosigners: { id: string; key: ReturnType<typeof pub> }[]) =>
+      verifyUserWithKt(ana.chain, opts("ana"), { bundle: { ...bundle, cosigs: [c1, c2] }, logId: "users", verificationMode: "strict", cosigners, cosigThreshold: 2, now: t.clock.now });
+    await rejectsWith(verify([{ id: "w1", key: pub(k) }, { id: "w2", key: pub(k) }]), "KtWitnessRequired", { reason: "unavailable" });
+    // Two distinct keys, each under its id: vouched for.
+    const c3 = (await t.raw[1]!.submitCosigned!(log.log.submission(0)!)).cosig!;
+    expect(
+      (await verifyUserWithKt(ana.chain, opts("ana"), { bundle: { ...bundle, cosigs: [c1, c3] }, logId: "users", verificationMode: "strict", cosigners: [{ id: "w1", key: pub(k) }, { id: "w2", key: pub(t.keys[1]!) }], cosigThreshold: 2, now: t.clock.now })).ktStatus,
+    ).toBe("verified");
+  });
+});
