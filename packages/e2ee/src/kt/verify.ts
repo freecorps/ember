@@ -160,17 +160,35 @@ function cosigned(sth: SignedSth, o: KtVerifyOptions): boolean {
   if (!Array.isArray(cosigs)) return false;
   const now = o.now ?? Date.now();
   const maxAgeMs = o.cosigMaxAgeMs ?? KT_COSIG_MAX_AGE_MS;
-  // Each witness id, and each pinned KEY, counts once: one key holder pinned under two ids never vouches twice.
-  const seen = new Set<string>();
+  // Each witness id, and each pinned KEY, counts once: one key holder pinned under two ids never vouches twice. The
+  // votes are the largest set of verified (id, key) pairs with distinct ids and distinct keys (a maximum bipartite
+  // matching, so the order of `cosigners` never matters).
+  const ids: string[] = [];
   const keys: SignatureKey[] = [];
+  const edges: number[][] = [];
   for (const s of signers) {
-    if (seen.has(s.id) || keys.some((k) => sameKey(k, s.key))) continue;
-    if (cosigs.some((c) => verifyWitnessCosig(sth, c, s.key, { witnessId: s.id, now, maxAgeMs }))) {
-      seen.add(s.id);
-      keys.push(s.key);
-    }
+    if (!cosigs.some((c) => verifyWitnessCosig(sth, c, s.key, { witnessId: s.id, now, maxAgeMs }))) continue;
+    let i = ids.indexOf(s.id);
+    if (i < 0) i = ids.push(s.id) - 1;
+    let k = keys.findIndex((x) => sameKey(x, s.key));
+    if (k < 0) k = keys.push(s.key) - 1;
+    (edges[i] ??= []).push(k);
   }
-  return seen.size >= threshold;
+  const keyOwner: number[] = [];
+  const augment = (i: number, tried: Set<number>): boolean => {
+    for (const k of edges[i] ?? []) {
+      if (tried.has(k)) continue;
+      tried.add(k);
+      if (keyOwner[k] === undefined || augment(keyOwner[k]!, tried)) {
+        keyOwner[k] = i;
+        return true;
+      }
+    }
+    return false;
+  };
+  let votes = 0;
+  for (let i = 0; i < ids.length && votes < threshold; i++) if (augment(i, new Set())) votes++;
+  return votes >= threshold;
 }
 
 type Checked = { sth: SignedSth; status: KtStatus; entry: MapEntry };

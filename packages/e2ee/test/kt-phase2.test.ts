@@ -794,6 +794,23 @@ describe("the review of PR #208, fourth round (unit)", () => {
     await rejectsWith(good.highest("users"), "KtWitnessRequired", { reason: "unavailable" });
   });
 
+  it("bundled cosignatures: the votes are the LARGEST set of distinct ids and keys, whatever the order of cosigners", async () => {
+    const { ana, log } = directory();
+    const t = trio();
+    const [k1, k2] = [t.keys[0]!, t.keys[1]!];
+    const bundle = log.log.bundle("user", "ana")!;
+    const sign = (id: string, k: SigningKeyPair) => signWitnessCosig(bundle.sth, { witnessId: id, key: signer(k), timestamp: t.clock.now });
+    // (a, K1), (a, K2), (b, K1) all cosigned: first-fit would take (a, K1) and count 1; (a, K2) + (b, K1) are 2.
+    const cosigs = [sign("a", k1), sign("a", k2), sign("b", k1)];
+    const verify = (cosigners: { id: string; key: ReturnType<typeof pub> }[], cosigThreshold: number) =>
+      verifyUserWithKt(ana.chain, opts("ana"), { bundle: { ...bundle, cosigs }, logId: "users", verificationMode: "strict", cosigners, cosigThreshold, now: t.clock.now });
+    const pins = [{ id: "a", key: pub(k1) }, { id: "a", key: pub(k2) }, { id: "b", key: pub(k1) }];
+    expect((await verify(pins, 2)).ktStatus).toBe("verified");
+    expect((await verify([...pins].reverse(), 2)).ktStatus).toBe("verified");
+    // Two keys only: never 3 votes.
+    await rejectsWith(verify(pins, 3), "KtWitnessRequired", { reason: "unavailable" });
+  });
+
   it("verifyWithKt: a pinned witness's answer that fails authentication is never `unverified-offline`", async () => {
     const { ana, log } = directory();
     const wk = generateSigningKeyPair("classic");
