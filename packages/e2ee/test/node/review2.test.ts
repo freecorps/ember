@@ -541,8 +541,18 @@ describe("#195: the veto window does not depend on Better Auth (signed veto, cha
     const broken = candidate(w.carl.master);
     broken.sigs[0]![5]! ^= 1;
     expect(await code(w.appendOrg("carl", broken))).toBe('E2eeBadRequest:{"what":"signature"}');
-    // ...and an event the rules refuse (the last admin cannot be removed etc.) is still refused.
-    expect(await code(w.appendOrg("carl", append([...w.org.chain], "org", "acme", { type: "remove_member", userId: "zed" }, [signer(w.carl.master)])))).toBe('E2eeBadRequest:{"what":"event"}');
+    // Only his OWN member key passes without the role: nothing that changes anyone's authority (policy, admins, other
+    // members, epochs) does, even signed by his own chain-admin key (#206 review: the base's role gate stays).
+    const sec = newScopeSecret();
+    const others: OrgEvent[] = [
+      { type: "set_policy", enabled: false, modules: "all", suite: "classic", verificationMode: "tofu-alert", adminRecovery: true },
+      { type: "add_admin", userId: "mallory", masterKey: pub(makeUser("mallory").master) },
+      { type: "remove_admin", userId: "ana" },
+      memberKey(w.dora),
+      { type: "remove_member", userId: "ana" },
+      { type: "rotate_org_epoch", epoch: 9, publicKey: scopePublicKey(sec, "x25519", { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 9 }) },
+    ];
+    for (const ev of others) expect(await code(w.appendOrg("carl", append([...w.org.chain], "org", "acme", ev, [signer(w.carl.master)]))), ev.type).toBe('E2eeForbidden:{"reason":"role"}');
     expect((await state()).pendingReset).not.toBeNull();
     // carl (demoted) signs with his own key: taken, the held reset is cancelled.
     expect(await w.appendOrg("carl", append(w.org.chain, "org", "acme", memberKey(w.carl), [signer(w.carl.master)]))).toMatchObject({ seq: seq0 + 1 });
@@ -553,6 +563,11 @@ describe("#195: the veto window does not depend on Better Auth (signed veto, cha
     await w.appendOrg("olga", w.resetBy(olga, []).link);
     expect(await w.appendOrg("dora", append(w.org.chain, "org", "acme", memberKey(w.dora), [signer(w.dora.master)]))).toMatchObject({ seq: seq0 + 2 });
     expect((await state()).pendingReset).toBeNull();
+    // A member the chain removed is never re-admitted that way: ana (owner) signs carl's removal, then a reset is held.
+    expect(await code(w.appendOrg("ana", append(w.org.chain, "org", "acme", { type: "remove_member", userId: "carl" }, [signer(w.ana.master)])))).toBe("ok");
+    await w.appendOrg("olga", w.resetBy(olga, []).link);
+    expect(await code(w.appendOrg("carl", append([...w.org.chain], "org", "acme", memberKey(w.carl, 2), [signer(w.carl.master)])))).toBe('E2eeForbidden:{"reason":"role"}');
+    expect((await state()).pendingReset).not.toBeNull();
     // What the server stored is a chain the client verifies.
     expect(verifies(w.org.chain)).toBe("ok");
   });

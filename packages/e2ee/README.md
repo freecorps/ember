@@ -179,8 +179,9 @@ if (p) {
 ```
 
 A vetoed reset is remembered (`vetoed_resets`) and the same link is refused for good (`E2eeForbidden { reason:
-"vetoed" }`). While a reset is held, a chain admin's ordinary link signed by their OWN Master Identity Key is taken
-without any Better Auth role (and cancels the reset); everything else keeps the role gate. `E2ee.vetoOrgReset(ctx)`
+"vetoed" }`). While a reset is held, a chain admin's OWN `add_member_key` (their own member key, never a re-admission
+after `remove_member`) signed by their OWN Master Identity Key is taken without any Better Auth role (and cancels the
+reset); every other link (policy, admins, other members, epochs) keeps the role and pending-revocation gate. `E2ee.vetoOrgReset(ctx)`
 without a veto is the role-gated path (an admin of Better Auth and of the chain). The quorum counts one vote per
 distinct key (`keyId`): two admin ids sharing one Master Identity Key are one vote. A user's own `recovery_reset` is off by default (`config: { allowUserRecoveryReset: true }` plus
 `new E2ee(..., { recentAuth: (ctx) => … })`). Chains are capped (`config: { limits: { userLinks, linkBody, orgLinks } }`:

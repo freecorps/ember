@@ -416,13 +416,18 @@ function requireActor(ctx: AnyCtx, actor: Actor, orgId: string, need: "member" |
 }
 
 /**
- * Whether the signed-in `actor` relays an ordinary link signed by their OWN Master Identity Key as an admin of the
- * chain's current generation (`org_state`). Only consulted while a reset is held: such a link cancels it without any
- * Better Auth role (the reset's author, an owner, controls those). The signature itself is verified by `checkOrgLink`.
+ * Whether the signed-in `actor` relays a link that cancels a held reset without any Better Auth role (the reset's
+ * author, an owner, controls those): signed by their OWN Master Identity Key as an admin of the chain's current
+ * generation (`org_state`), and only their own `add_member_key` (a member key of their own, never a re-admission
+ * after `remove_member`). Nothing that changes anyone's authority (policy, admins, other members, epochs) passes
+ * without the role and pending-revocation gate. Only consulted while a reset is held; the signature and the event
+ * are still verified by `checkOrgLink`.
  */
 function chainAdminRelay(ctx: AnyCtx, actor: Actor, cur: OrgStateRow, p: ParsedLink): boolean {
   const me = ctx.auth.getUserIdentity();
   if (!me || me.subject !== actor.userId || p.signers.length !== 1) return false;
+  const e = p.event as OrgEvent;
+  if (e.type !== "add_member_key" || e.userId !== actor.userId || memberRowOf(dbOf(ctx), cur, actor.userId)?.removed === true) return false;
   const mine = cur.admins.find((a) => a.userId === actor.userId);
   if (!mine) return false;
   const k = sigKey(mine.suite, mine.publicKey);
@@ -1498,8 +1503,9 @@ export const functions = {
      * (`E2eeForbidden { reason: "quorum" }`), or the install's `orgResetWithoutQuorum`: then the first append holds
      * it (`pendingUntil`, nothing stored in the chain) and the same link appended again after the window is taken.
      * A vetoed reset (`vetoed_resets`) is `E2eeForbidden { reason: "vetoed" }` for good. While a reset is held, a
-     * chain admin of the current generation appending an ordinary link signed by their own Master Identity Key
-     * needs no Better Auth role (demoted or removed there, or pending revocation): that link cancels the reset.
+     * chain admin of the current generation appending their OWN `add_member_key` signed by their own Master Identity
+     * Key (not a re-admission) needs no Better Auth role (demoted or removed there, or pending revocation): that link
+     * cancels the reset. Every other link keeps the role gate.
      * At most `limits.orgLinks` links per generation (`E2eeBadRequest { what: "links" }`), a link cancelling a held
      * reset included (a reset then a cancel, again and again, would otherwise grow the chain past it): at the cap, a
      * held reset is cancelled by `vetoReset` (the signed veto stores no link).
