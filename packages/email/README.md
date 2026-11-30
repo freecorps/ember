@@ -264,8 +264,9 @@ Opt-in (an optional peer dependency on `@freecorps/ember-e2ee`; nothing of it lo
 null) and the sealer registered in the Worker's entry, every inbound message for such a mailbox is sealed **before
 anything is stored**. `null` means "this mailbox is plaintext": the body, and the raw mail and attachments when
 enabled, take the ordinary storage path. The component cannot tell a deliberate plaintext mailbox from a key lookup
-that wrongly answered `null`, so a mailbox that must be sealed should never have `key` return `null` (throw instead:
-a thrown or failed key rejects the message, nothing stored):
+that wrongly answered `null`, so a mailbox that must be sealed should never have `key` return `null`: throw instead.
+A key query that throws fails the delivery before anything is stored, and a returned key whose sealing fails (no
+sealer, no files bucket, a sealer error) rejects the message ("Mailbox unavailable"), never stored in clear:
 
 ```ts
 // ember/worker.ts (the entry): the sealer is code, so it is registered, not configured
