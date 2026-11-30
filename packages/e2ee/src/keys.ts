@@ -537,8 +537,14 @@ export class E2eeKeyring {
     const out = new Set<number>();
     for (const [at, m] of this.scopes) {
       if (m.size === 0) continue;
-      const [o, g] = JSON.parse(at) as [string, number, string];
-      if (o === orgId) out.add(g);
+      // Keys are only made by `scopeIndex`, but the resolver's fallback runs inside every open: never throw from it.
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(at);
+      } catch {
+        continue;
+      }
+      if (Array.isArray(parsed) && parsed[0] === orgId && Number.isSafeInteger(parsed[1])) out.add(parsed[1] as number);
     }
     return [...out].sort((a, b) => b - a);
   }
