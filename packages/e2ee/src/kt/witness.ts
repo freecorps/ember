@@ -1025,7 +1025,8 @@ type Answer = { id: string; sth: SignedSth | null };
  * members with another STH at one size, another log key, or a consistency proof between two of their heads that does
  * not verify, is `KtSplitViewDetected` AT ONCE, whatever the threshold and however few answered: the heads that did
  * answer are compared before anything else. Fewer than `threshold` answers (that agree): a member's
- * `KtUnauthenticatedHeadError` if one refused to authenticate, else `KtWitnessRequired { unavailable }` (what
+ * `KtUnauthenticatedHeadError` if one refused to authenticate, else a member's `KtWitnessRequired { stale }` (a nested
+ * quorum that could not vouch), else `KtWitnessRequired { unavailable }` (what
  * `verifyWithKt` fails closed on in `strict`); enough answers but no head `threshold` of them
  * vouch for: `KtWitnessRequired { stale }`, or null when `threshold` of them never admitted the log. `submit`
  * submits to every member and succeeds when `threshold` admit the head; a member with a pinned `key` counts only
@@ -1158,11 +1159,13 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
         for (const x of reach[j]!) reach[i]!.add(x);
       });
       // The heads agree: only now may too few answers be "unavailable".
-      // Too few: a member's refusal to authenticate (a pinned witness's head without its valid cosignature) is
-      // reported as such, never as an outage (`verifyWithKt` never takes it offline); else unavailable.
+      // Too few: a member's refusal is reported as such, never as an outage (`verifyWithKt` never takes it offline):
+      // first one to authenticate (a pinned witness's head without its valid cosignature), then a member that answered
+      // without vouching for a head (`KtWitnessRequired { stale }`, e.g. a nested quorum); else unavailable.
       if (answers.length < o.threshold) {
-        const refused = settled.find((r) => !r.ok && isOwnErrorCode(r.error, "KtUnauthenticatedHeadError"));
-        throw refused && !refused.ok ? refused.error : ktWitness("unavailable");
+        const failed = settled.flatMap((r) => (r.ok ? [] : [r.error]));
+        const stale = (x: unknown) => isOwnErrorCode(x, "KtWitnessRequired") && (x as { data?: { reason?: string } }).data?.reason === "stale";
+        throw failed.find((x) => isOwnErrorCode(x, "KtUnauthenticatedHeadError")) ?? failed.find(stale) ?? ktWitness("unavailable");
       }
       // The highest size `threshold` witnesses vouch for: its own, and every larger one joined to it.
       for (let i = sizes.length - 1; i >= 0; i--) {

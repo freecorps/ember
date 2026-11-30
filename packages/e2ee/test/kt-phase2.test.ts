@@ -811,6 +811,23 @@ describe("the review of PR #208, fourth round (unit)", () => {
     await rejectsWith(verify(pins, 3), "KtWitnessRequired", { reason: "unavailable" });
   });
 
+  it("quorumWitness: a nested quorum's `stale` stays `stale` through an outer one short of answers (never offline)", async () => {
+    const { ana, log } = directory();
+    const t = trio();
+    await t.raw[2]!.submit(log.log.submission(0)!);
+    log.setLinks("user", "bob", 1, ktUser("bob").chain).publish([{ chain: "user", entity: "bob" }], T0 + 1000);
+    t.clock.now = T0 + 1000;
+    for (const w of t.raw.slice(0, 2)) await w.submit(log.log.submission(0)!);
+    const first = await verifyUserWithKt(ana.chain, opts("ana"), { bundle: log.log.bundle("user", "ana")!, logId: "users", witness: quorumWitness(t.members, { threshold: 2, now: () => t.clock.now }), verificationMode: "tofu-alert" });
+    // 3 of 3 at sizes 2, 4, 4 without a proof: stale; as the sole member of a 1-of-1 quorum, still stale.
+    const inner = quorumWitness(t.members, { threshold: 3, now: () => t.clock.now });
+    const outer = quorumWitness([{ id: "q", witness: inner }], { threshold: 1, now: () => t.clock.now });
+    await rejectsWith(outer.highest("users"), "KtWitnessRequired", { reason: "stale" });
+    await rejectsWith(verifyUserWithKt(ana.chain, { ...opts("ana"), pin: first.pin }, { bundle: log.log.bundle("user", "ana")!, logId: "users", ktPin: first.ktPin, witness: outer, verificationMode: "tofu-alert" }), "KtWitnessRequired", { reason: "stale" });
+    // With a valid member beside it, the quorum still answers.
+    expect((await quorumWitness([{ id: "q", witness: inner }, t.members[0]!], { threshold: 1, now: () => t.clock.now }).highest("users"))!.treeSize).toBe(4);
+  });
+
   it("verifyWithKt: a pinned witness's answer that fails authentication is never `unverified-offline`", async () => {
     const { ana, log } = directory();
     const wk = generateSigningKeyPair("classic");
