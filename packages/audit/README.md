@@ -80,7 +80,8 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > `"delete"` removes the table's rows. It runs on the shard you call it on (`lib.redactTable`, batches of up to 1500,
 > then `lib.settlePending`: the shard's pending archive batch is written again from the purged rows), then, with
 > `archives: true`, over the install's R2 archives (`lib.scrubArchives`: each archive holding the table's rows is
-> rewritten, or removed when it is left empty and the bucket has `delete`). Purge every shard before the archives:
+> rewritten, or removed when it is left empty and the bucket has `delete`: emptied into a tombstone, which `archives`
+> does not list and a scrub a day later deletes). Purge every shard before the archives:
 > `archives: true` belongs only in the call made once every shard's purge succeeded (a shard still holding plaintext
 > rows would archive them later, after the scrub).
 >
@@ -88,10 +89,12 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > written again from the purged rows before they are deleted (the purge generation, `purgeGen` in the object's
 > metadata), and two purges of different tables over one archive take turns (a lease per archive, and R2's
 > conditional `put` on the etag read, so neither brings back what the other removed). Every archive write has its own
-> bytes (a nonce in the gzip header), so an etag names one write even for the same rows. An archive run whose batch
-> was archived by another run and then removed by a delete purge removes again what it wrote under that key. A batch
-> row is updated before its archive is rewritten (and removed only once the archive is emptied, which the next run
-> finishes if it stops there), so a failed update leaves the archive for the next run.
+> bytes (a nonce in the gzip header), so an etag names one write even for the same rows. A removed archive stays a
+> tombstone for a day, and an archive run writes its batch only within 10 minutes of starting: a run that read rows
+> before a removal can never create the key again, even if it stops right after its write. A purge also writes the
+> shard's pending batch again from the purged rows (`lib.settlePending`) before the archives are scrubbed. A batch row
+> is updated before its archive is rewritten (and removed once its tombstone is written; the next scrub of a
+> tombstone removes it again), so a failed update leaves the archive for the next run.
 
 ## Reading
 

@@ -157,7 +157,9 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
       for (const o of bucket.objects.values()) out.push(...((await gunzipNdjson(o.body)) as AuditEntry[]));
       return out;
     };
-    return { ember, bucket, rows, internal, archived };
+    /** The archives in R2, a removed archive's tombstone (empty, `removing`) left out. */
+    const live = () => [...bucket.objects.values()].filter((o) => o.customMetadata.removing !== "1");
+    return { ember, bucket, rows, internal, archived, live };
   }
 
   test("redact: in the shard and in R2, the table's fields, blind indexes and envelopes are gone; other tables untouched", async () => {
@@ -195,8 +197,8 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "redact", archives: true })).toMatchObject({ rows: { redacted: 0 }, archives: { rewritten: 0, rows: 0 } });
   });
 
-  test("delete: the table's rows leave the shard and the archives; an archive left empty is removed with its batch", async () => {
-    const { ember, bucket, rows, internal, archived } = purgeSetup();
+  test("delete: the table's rows leave the shard and the archives; an archive left empty is removed with its batch (a tombstone, deleted a day later)", async () => {
+    const { ember, bucket, rows, internal, archived, live } = purgeSetup();
     await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "a", secret: "SALARY-A" });
     await ember.advance(2 * DAY);
     expect(await internal("archive")).toMatchObject({ archived: 1 });
@@ -208,15 +210,24 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     const r = await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true });
     expect(r).toMatchObject({ rows: { processed: 1, deleted: 1 }, archives: { removed: 1, rewritten: 0, rows: 1 } });
     expect(await rows()).toEqual([]);
-    expect(bucket.objects.size).toBe(1);
+    // The removed archive is a tombstone (#207): empty, marked, not listed; its batch row gone.
+    expect(live()).toHaveLength(1);
+    expect(bucket.objects.size).toBe(2);
     expect(encodeJson(await archived())).not.toContain("SALARY");
     expect(encodeJson(await archived())).toContain("KEEP-OTHER");
     const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: unknown[] };
     expect(batches.page).toHaveLength(1);
+    expect(((await ember.action(unsafeRef<"action">("@audit/lib:archives"), {})) as { objects: unknown[] }).objects).toHaveLength(1);
+    // A scrub within a day keeps the tombstone; one past it deletes it.
+    await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true });
+    expect(bucket.objects.size).toBe(2);
+    await ember.advance(2 * DAY);
+    await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true });
+    expect(bucket.objects.size).toBe(1);
   });
 
   test("delete over several pages: an archive removed never shifts a later one out of the next page", async () => {
-    const { ember, bucket, internal, archived } = purgeSetup();
+    const { ember, bucket, internal, archived, live } = purgeSetup();
     // Three archives (one per day): two only of `mail` (removed), the last one mixed (rewritten).
     for (const [i, table] of ["mail", "mail", "other"].entries()) {
       await ember.mutation(unsafeRef<"mutation">("hist:write"), { table, docId: `d${i}`, secret: `SECRET-${i}` });
@@ -236,7 +247,7 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
       cursor = r.done ? null : r.cursor;
     } while (cursor !== null && ++pages < 10);
     expect(total).toEqual({ scanned: 3, removed: 2, rewritten: 1 });
-    expect(bucket.objects.size).toBe(1);
+    expect(live()).toHaveLength(1);
     const left = encodeJson(await archived());
     expect(left).not.toContain("SECRET-0");
     expect(left).not.toContain("SECRET-1");
@@ -571,9 +582,9 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(encodeJson(await archived())).not.toContain("DEL-ME");
   });
 
-  test("#207: a delayed archive never recreates a key a delete purge removed (its batch is gone: its own write is removed again)", async () => {
+  test("#207: a delayed archive never recreates a key a delete purge removed, even when it stops right after its put", async () => {
     let other: (() => Promise<unknown>) | null = null;
-    const { ember, bucket, internal, archived } = purgeSetup({
+    const { ember, bucket, internal, archived, live } = purgeSetup({
       wrap: (b) => ({
         ...b,
         head: b.head.bind(b),
@@ -581,12 +592,14 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
         list: b.list.bind(b),
         delete: b.delete.bind(b),
         // Action A read the rows (in clear) and saw no object; before its create-only put, Action B archives and
-        // commits the batch and a delete purge removes the object and its batch: the key is absent again.
+        // commits the batch and a delete purge removes the archive and its batch. A then puts, and dies right after.
         put: async (k: string, body: Uint8Array, opts: never) => {
           const run = other;
           other = null;
-          if (run) await run();
-          return b.put(k, body, opts);
+          if (!run) return b.put(k, body, opts);
+          await run();
+          await b.put(k, body, opts);
+          throw new Error("worker died after the write");
         },
       }),
     });
@@ -595,16 +608,58 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     other = async () => {
       expect(await internal("archive")).toMatchObject({ archived: 1, deleted: 1 });
       expect(await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true })).toMatchObject({ archives: { removed: 1 } });
-      expect(bucket.objects.size).toBe(0);
+      expect(live()).toHaveLength(0);
     };
-    expect(await internal("archive")).toMatchObject({ archived: 0, deleted: 0, skippedPut: true });
-    expect(bucket.objects.size).toBe(0);
+    await expect(internal("archive")).rejects.toThrow(/died/);
+    // The removal left a tombstone: A's create-only put lost (nothing to recover after its death).
+    expect(bucket.conflicts).toBe(1);
+    expect(live()).toHaveLength(0);
     expect(encodeJson(await archived())).not.toContain("SALARY");
     const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: unknown[] };
     expect(batches.page).toEqual([]);
   });
 
-  test("#207: a rewrite updates its batch row before the R2 write; a removal removes it between the fence and the delete", async () => {
+  test("#207: a write that lands for a batch gone is turned back into a tombstone; a cleanup that fails is the run's error", async () => {
+    for (const failCleanup of [false, true]) {
+      let other: (() => Promise<unknown>) | null = null;
+      const { ember, bucket, internal, archived, live } = purgeSetup({
+        wrap: (b) => ({
+          ...b,
+          head: b.head.bind(b),
+          get: b.get.bind(b),
+          list: b.list.bind(b),
+          delete: b.delete.bind(b),
+          // As above, and the key is then gone for good (its tombstone deleted): A's create-only put lands.
+          put: async (k: string, body: Uint8Array, opts: { customMetadata?: Record<string, string> }) => {
+            const run = other;
+            other = null;
+            if (run) {
+              await run();
+              b.objects.delete(k);
+            }
+            if (failCleanup && opts?.customMetadata?.removing === "1" && opts.customMetadata.purgeGen === "-1") throw new Error("R2 cleanup failed");
+            return b.put(k, body, opts as never);
+          },
+        }),
+      });
+      await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "SALARY-GONE" });
+      await ember.advance(2 * DAY);
+      other = async () => {
+        await internal("archive");
+        await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true });
+      };
+      if (failCleanup) {
+        await expect(internal("archive")).rejects.toThrow(/cleanup failed/);
+        continue;
+      }
+      expect(await internal("archive")).toMatchObject({ archived: 0, deleted: 0, skippedPut: true });
+      expect(live()).toHaveLength(0);
+      expect(bucket.objects.size).toBe(1);
+      expect(encodeJson(await archived())).not.toContain("SALARY");
+    }
+  });
+
+  test("#207: a rewrite updates its batch row before the R2 write; a removal removes it once its tombstone holds", async () => {
     const seen: Array<{ op: string; rows: number[] }> = [];
     let ember!: ReturnType<typeof purgeSetup>["ember"];
     const batchCounts = async () => ((await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: Array<{ count: number }> }).page.map((x) => x.count);
@@ -637,47 +692,31 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(await batchCounts()).toEqual([1, 2]);
     watch = true;
     expect(await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true })).toMatchObject({ archives: { rewritten: 1, removed: 1 } });
-    // The rewrite (2 → 1 row) found its batch row already updated; the removal removed its row only once its fence
-    // (the archive emptied) held, and before the delete.
+    // The rewrite (2 → 1 row) found its batch row already updated; the removal removes its row only once its
+    // tombstone (the archive emptied) holds, and deletes nothing.
     expect(seen).toEqual([
       { op: "put", rows: [1, 1] },
       { op: "put", rows: [1, 1] },
-      { op: "delete", rows: [1] },
     ]);
+    expect(await batchCounts()).toEqual([1]);
     expect(encodeJson(await w.archived())).not.toContain("SALARY");
   });
 
-  test("#207: a removal stopped after its fence (the delete failed) is finished by the next purge", async () => {
-    let failDelete = true;
-    const { ember, bucket, internal } = purgeSetup({
-      wrap: (b) => ({
-        ...b,
-        head: b.head.bind(b),
-        get: b.get.bind(b),
-        list: b.list.bind(b),
-        put: b.put.bind(b),
-        delete: async (k: string) => {
-          if (failDelete) {
-            failDelete = false;
-            throw new Error("R2 delete failed");
-          }
-          return b.delete(k);
-        },
-      }),
-    });
-    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "SALARY-LEFT" });
+  test("#207: a tombstone whose batch row was not removed (the update failed) gets it removed by the next purge", async () => {
+    const { ember, bucket, internal, live } = purgeSetup();
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "SALARY-LEFT" }, { shard: "org:acme" });
     await ember.advance(2 * DAY);
-    await internal("archive");
-    await expect(ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true })).rejects.toThrow(/delete failed/);
-    // Emptied (no plaintext left) and marked; its batch row already removed.
-    const [obj] = [...bucket.objects.values()];
-    expect(obj!.customMetadata.removing).toBe("1");
-    expect(await gunzipNdjson(obj!.body)).toEqual([]);
-    expect(await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true })).toMatchObject({ archives: { removed: 1 } });
-    expect(bucket.objects.size).toBe(0);
-    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: unknown[] };
-    expect(batches.page).toEqual([]);
+    await (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action("@audit/lib:archive", {}, "org:acme");
+    // A tombstone whose removal stopped before its batch row went: as a removal leaves it, the row still there.
+    const [key, obj] = [...bucket.objects.entries()][0]!;
+    await bucket.put(key, await gzipNdjson([]), { customMetadata: { ...obj.customMetadata, count: "0", removing: "1", removedAt: String(Date.now()) } });
+    const batches = async () => ((await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } }, { shard: "org:acme" })) as { page: unknown[] }).page;
+    expect(await batches()).toHaveLength(1);
+    await internal("scrubArchives", { table: "mail", mode: "delete", fields: ["title"] });
+    expect(await batches()).toEqual([]);
+    expect(live()).toHaveLength(0);
   });
+
 
   test("#207: a purge settles the shard's pending batch, so an archive run that read the rows before it can never publish them after the scrub", async () => {
     let purge: (() => Promise<unknown>) | null = null;

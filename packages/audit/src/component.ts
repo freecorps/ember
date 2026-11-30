@@ -268,6 +268,7 @@ async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
     if (!r.stale) return { batch: batch._id, key: batch.key, archived: count, deleted: r.deleted, more: r.more, skippedPut: true };
   }
   let writtenEtag: string | undefined;
+  const started = Date.now();
   for (let attempt = 0; attempt < ARCHIVE_SNAPSHOT_TRIES; attempt++) {
     if (attempt > 0) prev = await bucket.head(batch.key);
     const read = (await ctx.runQuery(rowsRef, { id: batch._id })) as { rows: AuditEntry[]; gen: number } | null;
@@ -281,6 +282,9 @@ async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
     const prevGen = prev?.customMetadata?.[GEN_META] !== undefined ? Number(prev.customMetadata[GEN_META]) : undefined;
     if (prev && prevGen !== undefined && prevGen > gen) continue;
     const body = await gzipNdjson(rows);
+    // A run past its publication window publishes nothing (#207): a removed archive's tombstone outlives that window
+    // (`TOMBSTONE_MS`), so no run that read its rows before the removal can create the key again once it is gone.
+    if (Date.now() - started > ARCHIVE_PUBLISH_MS) throw new EmberError("StorageError", "audit: this archive run took too long to write its batch; it stays pending and the next run archives it");
     // Fence against a concurrent action committing a newer snapshot between our `head` and `put` (CWE-362): only
     // overwrite the exact object we observed, or create when absent.
     const put = (await bucket.put(batch.key, body, {
@@ -294,10 +298,10 @@ async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
     // `put` resolved: the object is written (R2 writes are atomic and strongly consistent).
     const r = (await ctx.runMutation(commitRef, { id: batch._id, bytes: body.byteLength, count: rows.length, gen })) as { deleted: number; more: boolean; stale?: boolean; gone?: boolean };
     if (r.gone) {
-      // Another run archived the batch after our read, and a delete purge then removed its object and its batch
-      // (CodeRabbit, #207): the key was absent again, so our create-only `put` published the snapshot read before the
-      // purge. Removed again, only if it is still ours (`etagMatches`; every write's bytes are unique, `gzipNdjson`).
-      await dropOwnWrite(bucket, batch, ctx.shard, writtenEtag);
+      // The batch no longer exists (archived by another run, then its archive removed by a delete purge) and yet our
+      // `put` landed: a removal leaves a tombstone, so this needs the key gone for good meanwhile (#207). What we wrote
+      // is turned into a tombstone again, only if it is still ours; a failure is this run's error, never a success.
+      await dropOwnWrite(bucket, batch, ctx.shard, writtenEtag, ctx.now);
       return { batch: batch._id, key: batch.key, archived: 0, deleted: 0, more: false, skippedPut: true };
     }
     // A purge ran since the read: what was just written may hold rows as they were before it. Read them again.
@@ -321,19 +325,17 @@ async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
 }
 
 /**
- * Removes what this run wrote under a batch's key whose batch is gone: rewritten empty only over our own etag (the
- * fence: never another writer's object), then deleted when the bucket can (no batch row is left to commit to it).
+ * Turns what this run wrote under a batch's key whose batch is gone into a tombstone: rewritten empty only over our
+ * own etag (the fence: never another writer's object). A write that lost (someone changed the key since) leaves it
+ * to them; a failure throws (the caller never reports success over it).
  */
-async function dropOwnWrite(bucket: R2BucketLike, batch: Batch, shard: string, etag: string | undefined): Promise<void> {
-  if (etag === undefined) return;
-  const fenced = await bucket
-    .put(batch.key, await gzipNdjson([]), {
-      httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
-      customMetadata: { count: "0", firstAt: String(batch.firstAt), lastAt: String(batch.lastAt), batch: batch._id, shard, [GEN_META]: "-1" },
-      onlyIf: { etagMatches: etag },
-    })
-    .catch(() => null);
-  if (fenced !== null && bucket.delete) await bucket.delete(batch.key);
+async function dropOwnWrite(bucket: R2BucketLike, batch: Batch, shard: string, etag: string | undefined, now: number): Promise<void> {
+  if (etag === undefined) throw new EmberError("StorageError", `audit: the archive ${batch.key} of a removed batch was written without an etag; run the purge again`);
+  await bucket.put(batch.key, await gzipNdjson([]), {
+    httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+    customMetadata: { count: "0", firstAt: String(batch.firstAt), lastAt: String(batch.lastAt), batch: batch._id, shard, [GEN_META]: "-1", [REMOVING_META]: "1", [REMOVED_AT_META]: String(now) },
+    onlyIf: { etagMatches: etag },
+  });
 }
 
 /** How `redactTable` / `scrubArchives` purge a table's history: redact its fields in place, or delete its rows. */
@@ -380,8 +382,19 @@ const SCRUB_LEASE_WAIT_MS = 50;
 const SCRUB_LEASE_TRIES = 40;
 /** Times a scrub reads an archive again after its conditional `put` lost to another writer. */
 const SCRUB_PUT_TRIES = 5;
-/** The metadata of an archive a removal emptied before deleting it (`scrubOne`): a removal the next scrub finishes. */
+/**
+ * A removed archive is a tombstone (#207): emptied (no row left) and marked (`removing`, `removedAt`), never deleted
+ * at once. A run that read its rows before the removal (and was about to publish them) then finds the key taken (its
+ * create-only or etag-matched `put` loses), also when it stops right after: nothing to recover. A later scrub deletes
+ * a tombstone older than `TOMBSTONE_MS`, far past any run's publication window (`ARCHIVE_PUBLISH_MS`).
+ */
 const REMOVING_META = "removing";
+const REMOVED_AT_META = "removedAt";
+const TOMBSTONE_MS = DAY;
+/** How long after it starts an archive run may still write its batch's object (it fails after: the next run does). */
+const ARCHIVE_PUBLISH_MS = 10 * 60_000;
+/** Whether an archive object is a removed archive's tombstone. */
+export const isArchiveTombstone = (meta: Record<string, string> | undefined): boolean => meta?.[REMOVING_META] === "1";
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 type ScrubOne = { changed: number; rewritten: boolean; removed: boolean };
@@ -418,33 +431,33 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       if (x.changed) changed++;
       if (x.row) after.push(x.row);
     }
-    // An archive a removal emptied (its marker) and did not finish removing (its batch update or its `delete` failed):
-    // finished now (CodeRabbit, #207). The marker is only on the empty object the removal wrote: any later write (an
-    // archive run's snapshot) has its own metadata, and the fence below only matches the version read here.
-    const leftover = !before.length && meta[REMOVING_META] === "1" && !!bucket.delete;
-    if (!changed && !leftover) {
+    // A tombstone (an archive a removal emptied and marked, #207): its batch row removed again (idempotent: the removal
+    // may have stopped before it), and, once older than `TOMBSTONE_MS`, the object deleted. The marker is only on the
+    // empty object a removal wrote: any later write (an archive run's snapshot) has its own metadata.
+    if (!before.length && isArchiveTombstone(meta)) {
+      await sync(0, 0, true);
+      const at = Number(meta[REMOVED_AT_META]);
+      if (bucket.delete && Number.isFinite(at) && ctx.now - at > TOMBSTONE_MS) await bucket.delete(key);
+      return { changed: 0, rewritten: false, removed: false };
+    }
+    if (!changed) {
       // A write of ours lost and the winner left nothing to purge: the row follows the object as it is.
       if (synced) await sync(before.length, raw.byteLength, false);
       return { changed: 0, rewritten: false, removed: false };
     }
     const removed = !after.length && !!bucket.delete;
     if (removed) {
-      if (obj.etag !== undefined) {
-        // R2 `delete` has no conditional precondition: fence against a concurrent rewrite first via conditional `put`
-        // matching the etag we read. If another writer changed `key` since our `get`, `put` returns `null` and we retry
-        // without deleting their object. The batch row is removed only once the fence holds (CodeRabbit, #207): a
-        // rewrite that wins keeps its archive, and its batch row with it.
-        const fenced = await bucket.put(key, await gzipNdjson([]), {
-          httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
-          customMetadata: { ...meta, count: "0", [REMOVING_META]: "1" },
-          onlyIf: { etagMatches: obj.etag },
-        });
-        if (fenced === null) continue;
-      }
-      // The fence emptied the archive (no plaintext left) and marks it: if this update or the delete fails, the next
-      // purge lists it again and finishes both (`leftover` above).
+      // The tombstone, written only over the version read (`etagMatches`): a concurrent rewrite that wins keeps its
+      // archive, and its batch row with it (the row is removed only once the tombstone holds, CodeRabbit #207). It is
+      // never deleted now: see `REMOVING_META` (a run about to publish the rows it read before cannot recreate the key).
+      const tomb = await bucket.put(key, await gzipNdjson([]), {
+        httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+        customMetadata: { ...meta, count: "0", [REMOVING_META]: "1", [REMOVED_AT_META]: String(ctx.now) },
+        ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}),
+      });
+      if (tomb === null) continue;
+      // Emptied (no plaintext left) and marked: if this update fails, the next purge lists the tombstone and does it.
       await sync(0, 0, true);
-      await bucket.delete!(key);
     } else {
       const body = await gzipNdjson(after);
       await sync(after.length, body.byteLength, false);
@@ -508,7 +521,8 @@ export const functions = {
       handler: async (ctx, a) => {
         const page = await bucketOf(ctx).list({ prefix: `${prefixOf(ctx)}/`, limit: Math.max(1, Math.min(1000, Math.floor(a.limit ?? 100))), include: ["customMetadata"], ...(a.cursor ? { cursor: a.cursor } : {}) });
         return {
-          objects: page.objects.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded.getTime(), count: Number(o.customMetadata?.count ?? 0), firstAt: Number(o.customMetadata?.firstAt ?? 0), lastAt: Number(o.customMetadata?.lastAt ?? 0) })),
+          // A removed archive's tombstone (#207) is no archive: left out.
+          objects: page.objects.filter((o) => !isArchiveTombstone(o.customMetadata)).map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded.getTime(), count: Number(o.customMetadata?.count ?? 0), firstAt: Number(o.customMetadata?.firstAt ?? 0), lastAt: Number(o.customMetadata?.lastAt ?? 0) })),
           cursor: page.truncated ? (page.cursor ?? null) : null,
         };
       },
