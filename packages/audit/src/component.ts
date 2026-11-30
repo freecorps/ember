@@ -510,17 +510,20 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
     // A tombstone (an archive a removal emptied and marked, #207): its batch row removed again (idempotent: the removal
     // may have stopped before it), and, once older than `TOMBSTONE_MS`, the object deleted. The marker is only on the
     // empty object a removal wrote: any later write (an archive run's snapshot) has its own metadata.
-    if (!before.length && isArchiveTombstone(meta)) {
-      // A tombstone that names no shard: its shard is found while its batch row still exists, and written on it BEFORE
-      // that row is removed (CodeRabbit, #207); a scrub that stops in between leaves a tombstone naming its shard, which
-      // the next scrub goes to directly (the row is gone then: nothing left to find it by).
+    const tombstone = !before.length && isArchiveTombstone(meta);
+    // An archive that names no shard, about to have its batch row touched (it changes, or it is marked or a tombstone):
+    // its shard is found and written on it FIRST (its bytes unchanged, over the version read), and the archive read
+    // again (CodeRabbit, #207). Whatever stops this scrub after that, the archive names its shard, so every later visit
+    // compares its batch row with it and settles it (below); the row of a removed archive could not be found again.
+    if (!meta.shard && meta.batch && (changed || marked || tombstone) && (await originOf())) {
+      await bucket.put(key, new Uint8Array(raw), { httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" }, customMetadata: await withOrigin(meta), ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}) });
+      continue;
+    }
+    if (tombstone) {
+      // A tombstone whose shard could not be found: kept and reported until a scrub finds it.
       if (!meta.shard && meta.batch) {
-        if (!(await originOf())) {
-          unreconciled = true;
-          return { changed: 0, rewritten: false, removed: false, unreconciled: true };
-        }
-        const named = await bucket.put(key, new Uint8Array(raw), { httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" }, customMetadata: await withOrigin(meta), ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}) });
-        if (named === null) continue;
+        unreconciled = true;
+        return { changed: 0, rewritten: false, removed: false, unreconciled: true };
       }
       // Never deleted before its batch row is: an unreconciled tombstone stays (and is reported) until a scrub finds it.
       if (!(await sync(0, 0, true))) return { changed: 0, rewritten: false, removed: false, unreconciled: true };

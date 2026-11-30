@@ -98,7 +98,8 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > in `unreconciled` by every later scrub (a tombstone among them kept) until one finds its batch (add its shard kind
 > to `shardKinds`, or run the scrub on that shard). A batch row is updated before its archive is rewritten (and removed once its tombstone is written; the next scrub of a
 > tombstone removes it again), so a failed update leaves the archive for the next run. Every scrub also compares the batch row of each archive it
-> visits with the archive (one read in the shard that archived it) and brings it up to date when they differ.
+> visits with the archive (one read in the shard that archived it) and brings it up to date when they differ; an
+> archive that names no shard gets the shard it was found in written on it before its batch row is touched.
 
 ## Reading
 
