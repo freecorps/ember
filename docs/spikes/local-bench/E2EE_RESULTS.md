@@ -13,7 +13,7 @@ Os três itens da §12.2 de [`docs/design/e2ee.md`](../../design/e2ee.md):
   - Motor: dentro de ±2,5% em todos os caminhos de µs, mediana de 3 A/B alternados contra `dedf8997` na mesma sessão.
   - Ponta a ponta: dentro de ±3% em todos os cenários, mediana de 3 rodadas em ordem alternada. A única exceção é `spread 32×50`, com +4,3% a favor do branch.
   - Offline: idêntico à baseline.
-  - `EmberClient` sem plugin: +999 B gzip on-load com a zlib do Bun (27.390 → 28.389 B; o `main` de hoje mede 27.389 B: +1.000 B) e +988 B com a zlib do Node (27.282 → 28.270 B), abaixo da meta de < 1 KiB (1.024 B). É o gancho genérico `plugins`. A rodada de revisão desta PR acrescentou o `retry` (ids do plugin) e a segunda re-checagem de segurança o prendeu à recusa do servidor, à identidade e ao `discardPending`; para caber, a metade assíncrona do caminho do plugin (a vez da mutation, o `retry`, o `result` assíncrono, a hidratação sem WebSocket) foi para um chunk carregado com `import()` só quando há plugin (`packages/client/src/plugin-run.ts`), mesma semântica.
+  - `EmberClient` sem plugin: +997 B gzip on-load com a zlib do Bun (27.390 → 28.387 B) e +984 B com a zlib do Node (27.282 → 28.266 B), sobre a baseline de antes do gancho (`dedf8997`; o `main` de hoje, já com o gancho das PRs 5–8, mede 28.412 e 28.290 B), abaixo da meta de < 1 KiB (1.024 B). É o gancho genérico `plugins`. A rodada de revisão desta PR acrescentou o `retry` (ids do plugin) e as re-checagens de segurança o prenderam à recusa do servidor, à identidade do envio, ao `discardPending` e ao `close`; para caber, a metade assíncrona do caminho do plugin (a vez da mutation, o `retry` e a recusa que o dispara, a hidratação sem WebSocket) foi para um chunk carregado com `import()` só quando há plugin (`packages/client/src/plugin-run.ts`), mesma semântica.
 - **Linhas extras no DO no caminho comum: 0.**
   - Uma escrita cifrada grava as mesmas linhas que a escrita em claro: 3,00 = 3,00 linhas por op em `put` 1×1; 2,03 × 2,02 em 8×50, e o 0,01 vem do group commit, explicado abaixo.
   - Nenhuma linha vai para as tabelas `e2ee$*`. A DEK vai embutida em `_e2ee.wk`, e nenhuma chave por documento é gravada.
@@ -72,21 +72,21 @@ Todos os valores estão em ns/op. Os caminhos de dezenas de ns oscilam nos dois 
 
 | Medida | §12.1 | `dedf8997` hoje | branch |
 |---|---|---|---|
-| `new EmberClient(...)` split, on-load | 84,1 KiB (gzip 26,7) | 84,1 KiB, gzip **27.390 B** (zlib do Node: 27.282 B) | 86,4 KiB, gzip **28.389 B** (**+999 B**; zlib do Node: 28.270 B, **+988 B**) |
-| `new EmberClient(...)` one file | 119,7 KiB (gzip 37,9) | 119,7 KiB (gzip 37,9) | 123,0 KiB (gzip 39,3) |
-| `EmberClient + multiTab` (split) | 111,5 KiB (gzip 35,3) | gzip 36.159 B | gzip 37.170 B (+1.011 B) |
-| `EmberClient + files()` (split) | 89,3 KiB (gzip 29,2) | gzip 29.887 B | gzip 30.897 B (+1.010 B) |
+| `new EmberClient(...)` split, on-load | 84,1 KiB (gzip 26,7) | 84,1 KiB, gzip **27.390 B** (zlib do Node: 27.282 B) | 86,3 KiB, gzip **28.387 B** (**+997 B**; zlib do Node: 28.266 B, **+984 B**) |
+| `new EmberClient(...)` one file | 119,7 KiB (gzip 37,9) | 119,7 KiB (gzip 37,9) | 122,9 KiB (gzip 39,3) |
+| `EmberClient + multiTab` (split) | 111,5 KiB (gzip 35,3) | gzip 36.159 B | gzip 37.157 B (+998 B) |
+| `EmberClient + files()` (split) | 89,3 KiB (gzip 29,2) | gzip 29.887 B | gzip 30.886 B (+999 B) |
 | Offline boot (20 shards × 5 × 50, sqlite) | 1 DB, 0,4 ms / 1,0 ms | 1 DB, 0,4 / 1,0 ms | 1 DB, 0,4 / 1,0 ms |
 | Pending burst sqlite / idb / tinybase | 0,6 / 0,8 / 0,6 ms | 0,7 / 0,7 / 0,6 ms | 0,6 / 0,8 / 0,5 ms |
 | Mesmo valor de novo (cliente / clone) | 4,2 / 103,2 µs | 4,1 / 107,0 µs | 4,0 / 106,0 µs |
 | Bridge (500 linhas, 1 mudou) | 404 B | 404 B | 404 B |
 
 O delta do bundle é o gancho genérico `plugins` do `EmberClient` (PR 5, +1.021 B nas PRs 5–8) mais o `retry` desta
-PR: +999 B com a zlib do Bun e +988 B com a do Node (`bun packages/client/bench/bundle-size.ts`: chunks separados, o
+PR: +997 B com a zlib do Bun e +984 B com a do Node (`bun packages/client/bench/bundle-size.ts`: chunks separados, o
 que carrega com a página, gzip nível 9; as duas zlibs dão bytes diferentes para a mesma saída do esbuild). O que só um
 app com plugin usa e pode esperar uma promessa saiu do bundle de quem não tem plugin (`plugin-run.ts`, um chunk de
 `import()` que o cliente com plugin já carrega na construção: uma mutation feita offline depois o encontra carregado).
-Com plugin, o one file cresce um pouco (123,0 KiB) e o chunk de `import()` tem ~0,9 KiB a mais.
+Com plugin, o one file cresce um pouco (122,9 KiB) e o chunk de `import()` tem ~0,9 KiB a mais.
 
 ### Ponta a ponta (`bench.ts`, `BACKENDS=ember`, 8 s por cenário)
 

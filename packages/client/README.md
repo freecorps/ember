@@ -92,7 +92,7 @@ args, shard key or URL). A session that is not drawn loads and measures nothing.
 (sync), `mutationArgs` (wire args, possibly a promise, plus the args the optimistic update sees, in memory only),
 `restoredArgs`, `result` (every value the server hands over, after `patch`/`rowdiff`/`vdiff` are applied to the wire
 value; sync or a promise) and `session` (`signOut`, `authExpired`, `identityChanged`, `close`); `attach(host)` gives
-`host.refresh(lock?)`. Mutations keep their call order; the pending queue, the snapshot cache and the offline
+a frozen `{ refresh(lock?) }`, never the client (a plugin nearer the wire than another cannot read through it). Mutations keep their call order; the pending queue, the snapshot cache and the offline
 storage keep the wire values (what a plugin keeps in memory is its own: the E2EE plugin's decryption cache, and
 TanStack Query's cache with `@freecorps/ember-react-query`, hold decoded values until a lock). The client takes one
 plugin; compose several with `composePlugins(a, b)` (args in order, results in reverse order; out of the bundle of an
@@ -102,9 +102,12 @@ with `import()` only by a client given a plugin). The end-to-end encryption plug
 
 `retry(mutation, error)` (optional) hears only the server's refusal of a call's only send (never `discarded`,
 `identity_changed`, `closed` or a plugin's own error, nor a call that was sent again after a reconnect): new app args
-queue the same call again under a new mid, only while the client's identity is the one the call was made as, and
-`discardPending()` cancels (and counts) one in flight. What the app sees changes: the optimistic update runs again with
-the new args (an id the plugin generated is a new one), and the call goes after the mutations queued meanwhile.
+queue the same call again under a new mid, only while the client's identity is the one the refused send went out as
+(a JWT session's first call, made before its first token answer, is that identity's), and `discardPending()` and
+`close()` cancel one in flight (`discarded`, `closed`; `discardPending` counts it). What the app sees changes: the
+optimistic update runs again with the new args (an id the plugin generated is a new one), and the call goes after the
+mutations queued meanwhile. A write in the retry window is not persisted until the plugin gives its new args (the same
+as a fresh plugin mutation, so the E2EE plugin never puts plaintext at rest): a process exit in that window loses it.
 
 ## Several tabs: `multiTab`
 
