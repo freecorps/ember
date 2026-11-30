@@ -1,0 +1,37 @@
+encodeKey [ascii, number, id]                      140 ns/op
+encodeKey [unicode string]                          82 ns/op
+encodeKey [bigint, bool, null]                      61 ns/op
+encodeKey [object]                                 297 ns/op
+rangeFor eq+gte+lt                                 145 ns/op
+rangeFor eq only                                   130 ns/op
+decodeKey [ascii, number, id]                      305 ns/op
+decodeKey [unicode, bytes]                         279 ns/op
+validate object doc                                218 ns/op
+validate string min/max (40 chars)                  14 ns/op
+validate string regex                               43 ns/op
+validate discriminated union (last)                 70 ns/op
+encodeParts paginate (50 docs)                   15179 ns/op
+encodeParts plain object (no docs)                 428 ns/op
+rowDiffJson 50 docs (reversed, 8 changed)         5685 ns/op
+parseValue with \u escapes                         676 ns/op
+parseValue with tags                              1502 ns/op
+bytesToBase64 1 KiB                               1215 ns/op
+valueSize doc                                      631 ns/op
+engine patch (one column field)                  12469 ns/op
+engine increment                                 14294 ns/op
+engine query db.get                               5206 ns/op
+engine query withIndex take(10)                  22971 ns/op
+engine query filter take(10) (1 in 10 match)    528130 ns/op
+engine query filter collect (1000 rows, 12 match)    857090 ns/op
+engine query withIndex + filter collect         278227 ns/op
+engine mutation filter first (scan 1000)        966600 ns/op
+engine query db.sql                               3303 ns/op
+compileSql (no cache)                             2713 ns/op
+coerceRow                                          230 ns/op
+matchIndex.set same read set (1000 keys)            37 ns/op
+matchIndex.match update (non-key field)          90004 ns/op
+engine runMutationBatch 10 patches              125199 ns/op
+group commit 1 patch (as the shard)              14189 ns/op
+group commit 10 patches (as the shard)          123703 ns/op
+engine empty mutation                             1822 ns/op
+engine empty query                                 549 ns/op

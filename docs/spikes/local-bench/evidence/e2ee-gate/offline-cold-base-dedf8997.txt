@@ -1,0 +1,7 @@
+boot, 20 shards × 5 queries × 50 rows (sqlite): 1 databases opened before hello, 0.4 ms until hello can go, 1.0 ms until the first local result
+after clear(): 1 database files on disk (main + shards)
+pending burst, 40 put + 40 remove (sqlite): 2 write transactions, 0.7 ms
+pending burst, 40 put + 40 remove (indexeddb): 2 write transactions, 0.7 ms
+pending burst, 40 put + 40 remove (tinybase): 2 write transactions, 0.6 ms
+same value again (200 rows): 4.1 µs per update (the client's objects), 107.0 µs (a structured clone)
+bridge: a burst of 20 updates → 1 messages Page→Worker, 2 Worker→Page; watched result (500 rows, 1 changed) → 404 B Worker→Page
