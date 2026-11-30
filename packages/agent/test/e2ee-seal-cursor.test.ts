@@ -31,6 +31,7 @@ const fns = {
     answer: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => bank.sendMessage(ctx, { threadId: a.threadId }) }),
     save: mutationGeneric({ args: { threadId: v.string(), texts: v.array(v.string()) }, handler: (ctx: any, a: any) => a.texts.forEach((text: string) => bank.saveMessage(ctx, { threadId: a.threadId, text })) }),
     resume: queryGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => ctx.runQuery(anyComponents.agent.lib.getThread, { threadId: a.threadId }) }),
+    setResume: mutationGeneric({ args: { threadId: v.string(), order: v.number() }, handler: (ctx: any, a: any) => ctx.runMutation(anyComponents.agent.lib.setSealResume, { threadId: a.threadId, order: a.order }) }),
     peek: queryGeneric({ args: { messageId: v.string(), beforeOrder: v.optional(v.number()) }, handler: (ctx: any, a: any) => ctx.runQuery(anyComponents.agent.lib.turnToSeal, a) }),
     generate: bank.action(),
   },
@@ -203,6 +204,26 @@ describe("#207 (CodeRabbit): newly completed turns are sealed immediately even w
     expect(row3.sealedAt).not.toBeNull();
     expect(clearOld(h)).toBe(0);
     expect(resumeOf(h, threadId)).toBeUndefined();
+  }, 120_000);
+
+  test("a stored point with nothing left below it is cleared, so the next call scans down past the failing turns (keeping it would skip the turns above it forever) (#207)", async () => {
+    const { h, threadId } = setup();
+    save(h, threadId, "OLD-", 1);
+    const [first] = h.sql(`SELECT "order" FROM "agent$messages" ORDER BY "order" LIMIT 1`) as Array<{ order: number }>;
+    save(h, threadId, "OLD-MID-", 5);
+    save(h, threadId, "BROKEN-", 60);
+    // A stored point at the oldest turn: nothing unsealed lies below it.
+    h.mutate("chat:setResume", { threadId, order: first!.order });
+    // Call 1: the top batch fails (60 broken messages), so it jumps to the stored point; nothing below it: cleared.
+    h.mutate("chat:answer", { threadId });
+    expect((await quietly(() => h.tick())).threw).toBeDefined();
+    expect(resumeOf(h, threadId)).toBeUndefined();
+    expect(clearOld(h)).toBe(6);
+    // Call 2: no point to jump to, so the scan goes on below the failing turns and seals the older ones.
+    h.mutate("chat:answer", { threadId });
+    expect((await quietly(() => h.tick())).threw).toBeDefined();
+    expect(clearOld(h)).toBe(0);
+    expect(clearBroken(h)).toBe(60);
   }, 120_000);
 
   test("with a failing backlog and saved sealResume, a new turn is still sealed immediately while the historical cursor advances", async () => {
