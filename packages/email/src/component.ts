@@ -2994,7 +2994,20 @@ async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, b
     console.error(`ember email: mailbox ${mailbox} has no zero-access key and the install requires sealing (requireSealed): message refused`);
     return "refuse";
   }
-  if (typeof answer !== "object" || Array.isArray(answer)) {
+  // A key: `{ scope, epoch, wkm, publicKey }` with those types (Mira, #207). Any other object (`{}`, an error object, a
+  // key missing a field) is refused, never handed to the sealer.
+  const k = answer as { scope?: unknown; epoch?: unknown; wkm?: unknown; publicKey?: unknown };
+  if (
+    typeof answer !== "object" ||
+    Array.isArray(answer) ||
+    typeof k.scope !== "string" ||
+    !k.scope ||
+    !Number.isSafeInteger(k.epoch) ||
+    (k.epoch as number) < 0 ||
+    (k.wkm !== "hpke-x25519" && k.wkm !== "hpke-x25519-mlkem768") ||
+    !(k.publicKey instanceof Uint8Array) ||
+    !k.publicKey.length
+  ) {
     console.error(`ember email: the zero-access key query answered an unknown shape for mailbox ${mailbox}: message refused`);
     return "refuse";
   }

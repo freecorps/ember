@@ -163,10 +163,13 @@ describe("zero-access inbound", () => {
     }
   });
 
-  test("only null is \"no key\": a falsy or non-object answer is refused, even without requireSealed (#207)", async () => {
+  test("only null is \"no key\": a falsy, non-object or wrong-shaped answer is refused, even without requireSealed (#207)", async () => {
     setEmailZeroAccess(zeroAccessInbound());
     for (const requireSealed of [undefined, false]) {
-      for (const bad of [false, 0, "", undefined, "key", 1, true, []]) {
+      const good = { scope: "mailbox:support", epoch: 1, wkm: "hpke-x25519", publicKey: new Uint8Array(32).fill(7) };
+      // An object of the wrong shape too (Mira, #207): never handed to the sealer.
+      const wrong = [{}, { error: "not found" }, { ...good, publicKey: undefined }, { ...good, publicKey: "AAAA" }, { ...good, scope: "" }, { ...good, epoch: "1" }, { ...good, epoch: -1 }, { ...good, wkm: "scope-aes-gcm" }, { ...good, publicKey: new Uint8Array(0) }];
+      for (const bad of [false, 0, "", undefined, "key", 1, true, [], ...wrong]) {
         const z = zeroHarness(true, requireSealed);
         probe.zeroKey = () => bad;
         expect(await deliver(z.h, z.store)).toBe("Mailbox unavailable");
