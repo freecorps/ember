@@ -780,9 +780,11 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   (`E2eeMigrationFailed { files }`, naming the file and the document).
 - **Audit history:** `--purge-audit redact|delete` (encrypt; with `--wait` on the server side) removes the table's
   plaintext history from the app's audit log once the job is done, in each shard and then in the R2 archives (those
-  hold every shard's history: only a run over every shard, `--all` without `--kind`, scrubs them). Give
-  `E2eeMigrations` the log (`{ audit: components.audit.lib }`) and export `purgeAudit` from `functions()`, then run
-  `ember codegen` (the CLI refuses `--purge-audit` when the manifest has no `purgeAudit`).
+  hold every shard's history: only a run over every shard, `--all` without `--kind`, scrubs them). Install the audit
+  component (`.use(audit)` from `@freecorps/ember-audit`, a release with `settlePending`: an audit log without it is
+  refused, `E2eeMigrationFailed { audit }`), give `E2eeMigrations` the log (`{ audit: components.audit.lib }`) and
+  export `purgeAudit` from `functions()`, then run `ember codegen` (the CLI refuses `--purge-audit` when the manifest
+  has no `purgeAudit`).
 - **An app upload that is an `EMBERF1` blob** of another document (attached as is) is authenticated as this
   document's, does not open, and stops the run with nothing written: `E2eeMigrationFailed { files }`, the job's
   error naming the file and the document. So does a sealed file whose chunk is damaged (an envelope that does not
