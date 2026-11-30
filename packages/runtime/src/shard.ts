@@ -1709,8 +1709,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private openCatalogGate(): void {
     if (this.catalogGate) return;
-    const gate = this.registerInCatalog(false).then(() => {
-      this.catalogGate = null;
+    const gate = (async () => {
+      try {
+        await this.registerInCatalog(false);
+      } finally {
+        // Cleared before anything below can throw: a gate is never left wedged (the next mutation opens a new one).
+        this.catalogGate = null;
+      }
       if (!this.gatedOnCatalog()) {
         this.drain();
         return;
@@ -1718,7 +1723,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const waiting = this.pending.splice(0, this.pending.length);
       const error = { code: "Unavailable", message: `ember: ${this.shardName} is not in ${REPLICATED_SOURCE}'s shard catalog yet (its registration failed); nothing was written, retry` };
       for (const p of waiting) p.resolve({ ok: false, error });
-    });
+    })().catch((e: unknown) => console.error(`ember: shard catalog gate of ${this.shardName}`, e));
     this.catalogGate = gate;
     this.ctx.waitUntil(gate);
   }

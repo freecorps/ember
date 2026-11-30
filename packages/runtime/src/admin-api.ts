@@ -705,8 +705,13 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
   while (at < kinds.length && shards.length < limit) {
     const page = await dir.shardDirectory(kinds[at]!, { cursor: inner, limit: limit - shards.length });
     shards.push(...page.shards);
-    if (page.next) inner = page.next;
-    else {
+    if (page.next) {
+      // Forward progress or nothing: a cursor that does not move is an error (never a loop, never a skipped kind: the
+      // `.e2ee()` deploy guard must not miss a shard), and an empty page with a new cursor ends this response there.
+      if (page.next === inner) return deps.error(500, "internal", `global:main's shard catalog did not advance past ${JSON.stringify(`${at}.${inner}`)}`);
+      inner = page.next;
+      if (!page.shards.length) break;
+    } else {
       at++;
       inner = null;
     }

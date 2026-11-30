@@ -86,6 +86,19 @@ describe("GET /api/_ember/capabilities", () => {
     expect(calls.every((c) => c.kind !== "global")).toBe(true);
     expect((await get("/api/_ember/shards?kind=team")).body.shards.map((x: { shard: string }) => x.shard)).toEqual(["team:x"]);
     for (const bad of ["kind=global", "kind=nope", "limit=0", "limit=5000", "cursor=9.x", "cursor=zz"]) expect((await get(`/api/_ember/shards?${bad}`)).status, bad).toBe(400);
+    // Forward progress: a cursor that does not move is an error (no loop, no skipped kind); an empty page with a new
+    // cursor ends the response there, and the caller follows `next`.
+    const paging = async (shardDirectory: (kind: string, o: { cursor?: string | null }) => Promise<unknown>, path: string) => {
+      const url = new URL(`http://ember${path}`);
+      const res = (await handleAdminApi(new Request(url), url, { ...deps, stub: () => ({ shardDirectory }) } as unknown as AdminDeps))!;
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    let stuckCalls = 0;
+    const stuck = await paging(async () => (stuckCalls++, { shards: [], next: "same" }), "/api/_ember/shards?kind=org&cursor=0.same");
+    expect([stuck.status, stuckCalls]).toEqual([500, 1]);
+    const empty = await paging(async (_k, o) => (o.cursor ? { shards: [{ shard: "org:z", kind: "org", key: "z", registeredAt: 1 }], next: null } : { shards: [], next: "1" }), "/api/_ember/shards?kind=org");
+    expect(empty.body).toMatchObject({ ok: true, shards: [], next: "0.1" });
+    expect((await paging(async (_k, o) => (o.cursor ? { shards: [{ shard: "org:z", kind: "org", key: "z", registeredAt: 1 }], next: null } : { shards: [], next: "1" }), `/api/_ember/shards?kind=org&cursor=${empty.body.next}`)).body).toMatchObject({ shards: [{ shard: "org:z" }], next: null });
     // preflight: `arm` only as a token, and only with a relaxing flag.
     const post = async (body: unknown) => {
       const url = new URL("http://ember/api/_ember/preflight");
