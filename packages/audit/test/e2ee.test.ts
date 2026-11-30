@@ -679,6 +679,42 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(batches.page).toEqual([]);
   });
 
+  test("#207: a purge settles the shard's pending batch, so an archive run that read the rows before it can never publish them after the scrub", async () => {
+    let purge: (() => Promise<unknown>) | null = null;
+    const { ember, bucket, internal, archived } = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        delete: b.delete.bind(b),
+        // Action A read the rows (in clear) and saw no object; the whole purge (rows, archives) runs and reports done
+        // before A's create-only put, and A dies right after that put.
+        put: async (k: string, body: Uint8Array, opts: never) => {
+          const p = purge;
+          purge = null;
+          if (!p) return b.put(k, body, opts);
+          expect(await p()).toMatchObject({ rows: { redacted: 1 } });
+          await b.put(k, body, opts);
+          throw new Error("worker died after the write");
+        },
+      }),
+    });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "SALARY-INFLIGHT" });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-INFLIGHT" });
+    await ember.advance(2 * DAY);
+    purge = () => ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "redact", archives: true });
+    await expect(internal("archive")).rejects.toThrow(/died/);
+    // The purge archived the batch from the purged rows: A's create-only put lost, nothing in clear in R2.
+    expect(bucket.objects.size).toBe(1);
+    const all = await archived();
+    expect(all).toHaveLength(2);
+    expect(encodeJson(all)).not.toContain("SALARY");
+    expect(encodeJson(all)).toContain("KEEP-INFLIGHT");
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: Array<{ state: string }> };
+    expect(batches.page).toEqual([expect.objectContaining({ state: "archived" })]);
+  });
+
   test("#207: R2 etags are the MD5 of the bytes (the fake as R2): every archive write still gets its own etag", async () => {
     const b = memoryBucket();
     const rows = [{ table: "mail", docId: "m", op: "log", actor: "a", at: 1 }];

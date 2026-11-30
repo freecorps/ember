@@ -228,6 +228,7 @@ const rowsRef = unsafeRef<"query">("lib:batchRows");
 const commitRef = unsafeRef<"mutation">("lib:commit");
 const scrubLockRef = unsafeRef<"mutation">("lib:scrubLock");
 const scrubUnlockRef = unsafeRef<"mutation">("lib:scrubUnlock");
+const pendingRef = unsafeRef<"query">("lib:hasPending");
 
 type Batch = { _id: string; key: string; count: number; firstAt: number; lastAt: number; gen: number };
 export type ArchiveRunResult = { batch: string | null; key: string | null; archived: number; deleted: number; more: boolean; skippedPut: boolean };
@@ -684,6 +685,28 @@ export const functions = {
         const cursor = !page.truncated ? null : end !== undefined ? `${AFTER}${end}` : (page.cursor ?? null);
         return { scanned, rewritten, removed, rows, cursor, done: !page.truncated };
       },
+    }),
+    /**
+     * Archives this shard's pending batch again under its current purge generation (CodeRabbit, #207): what a purge
+     * runs once the shard's rows are purged (`redactTable` done) and before `scrubArchives`. An archive run that read
+     * the batch's rows before the purge may still hold them (in clear) and publish them after the scrub went by; once
+     * the batch's object is written from the purged rows and the batch committed, that run's conditional `put`
+     * (create-only, or over the version it saw) can no longer land, and its stale `commit` deletes nothing. No pending
+     * batch (or `archive: false`): nothing to do.
+     */
+    settlePending: action({
+      args: {},
+      handler: async (ctx): Promise<{ settled: boolean }> => {
+        if (ctx.component.config?.archive === false) return { settled: false };
+        if (!(await ctx.runQuery(pendingRef, {}))) return { settled: false };
+        await archiveOnce(ctx);
+        return { settled: true };
+      },
+    }),
+    /** Whether this shard has a pending archive batch. */
+    hasPending: internalQuery({
+      args: {},
+      handler: (ctx): boolean => ctx.db.query("batches").withIndex("by_state", (q) => q.eq("state", "pending")).first() !== null,
     }),
     /** Takes (or renews) `scrubArchives`' lease on one archive for `owner`; false while another scrub holds it. */
     scrubLock: internalMutation({

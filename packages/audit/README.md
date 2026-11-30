@@ -70,13 +70,19 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > `new E2eeMigrations(components.e2ee, { ..., audit: components.audit.lib })`), or from your own action:
 >
 > ```ts
+> // In each shard that holds the table's history (this call purges the shard it runs on):
+> await new Audit(components.audit).purgeTable(ctx, { table: "messages", mode: "redact", fields: ["subject", "body"] });
+> // Then once, only after that call succeeded on EVERY shard (the archives hold every shard's history):
 > await new Audit(components.audit).purgeTable(ctx, { table: "messages", mode: "redact", fields: ["subject", "body"], archives: true });
 > ```
 >
 > `"redact"` replaces `fields` and every `_bi_*` with `"[redacted]"` and keeps envelopes only as their summary;
-> `"delete"` removes the table's rows. It runs on the shard you call it on (`lib.redactTable`, batches of up to 1500),
-> then over the install's R2 archives (`lib.scrubArchives`: each archive holding the table's rows is rewritten, or
-> removed when it is left empty and the bucket has `delete`). Purge every shard before the archives.
+> `"delete"` removes the table's rows. It runs on the shard you call it on (`lib.redactTable`, batches of up to 1500,
+> then `lib.settlePending`: the shard's pending archive batch is written again from the purged rows), then, with
+> `archives: true`, over the install's R2 archives (`lib.scrubArchives`: each archive holding the table's rows is
+> rewritten, or removed when it is left empty and the bucket has `delete`). Purge every shard before the archives:
+> `archives: true` belongs only in the call made once every shard's purge succeeded (a shard still holding plaintext
+> rows would archive them later, after the scrub).
 >
 > Purges and archiving run safely side by side: an archive written from rows read before a purge of its shard is
 > written again from the purged rows before they are deleted (the purge generation, `purgeGen` in the object's
@@ -84,7 +90,8 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > conditional `put` on the etag read, so neither brings back what the other removed). Every archive write has its own
 > bytes (a nonce in the gzip header), so an etag names one write even for the same rows. An archive run whose batch
 > was archived by another run and then removed by a delete purge removes again what it wrote under that key. A batch
-> row is updated before its archive is rewritten or removed, so a failed update leaves the archive for the next run.
+> row is updated before its archive is rewritten (and removed only once the archive is emptied, which the next run
+> finishes if it stops there), so a failed update leaves the archive for the next run.
 
 ## Reading
 

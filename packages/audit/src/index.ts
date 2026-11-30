@@ -59,6 +59,7 @@ export interface AuditComponentApi {
     archives: FunctionReference<"action", "public", { cursor?: string; limit?: number }, { objects: ArchiveObject[]; cursor: string | null }>;
     redactTable: FunctionReference<"mutation", "public", PurgeArgs & { limit?: number }, RedactTableResult>;
     scrubArchives: FunctionReference<"action", "public", PurgeArgs & { limit?: number }, ScrubArchivesResult>;
+    settlePending: FunctionReference<"action", "public", Record<string, never>, { settled: boolean }>;
   };
 }
 type PurgeArgs = { table: string; mode: PurgeMode; fields?: string[]; cursor?: string | null };
@@ -189,6 +190,9 @@ export class Audit {
       if (!r.done && r.cursor === null) throw new Error(`audit: redactTable of ${o.table} is not done but returned no cursor: the purge did not complete`);
       cursor = r.done ? null : r.cursor;
     } while (cursor !== null);
+    // An archive run that read this shard's rows before the purge: its batch is written again from the purged rows
+    // now, so it cannot publish them after the archives are scrubbed (#207).
+    await ctx.runAction(this.component.lib.settlePending, {});
     if (!o.archives) return { rows };
     const archives = { scanned: 0, rewritten: 0, removed: 0, rows: 0 };
     let next: string | null = null;
