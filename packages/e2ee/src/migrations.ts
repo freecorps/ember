@@ -835,6 +835,9 @@ export class E2eeMigrations {
       // `legacy_import`s dirties the pass (a forced job re-seals again from the start).
       // `judgedHead` (the head before this batch's own imports) is what it compares; `head` is stored.
       ...(h ? { head: h, ...(a.judgedHead ? { judgedHead: a.judgedHead } : {}), ...(runner ? { by: runner } : {}) } : {}),
+      // A stale batch: the head its `apply` named (`null`: none) against the shard's is chain movement unless the gap is
+      // this runner's own imports (r4734185127: a forced job restarts its full re-seal; else the pass is only dirty).
+      ...(stale ? { staleHead: a.head ?? null } : {}),
     }) as { ok: boolean; state: string };
     if (side === "server" && cp.ok && cp.state === "running") this.enqueue(ctx, a.name, a.run, st.batches + 1);
     return { ok: cp.ok, state: cp.state, results };

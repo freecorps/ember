@@ -1242,7 +1242,10 @@ function rekeyAndMigrationFunctions() {
        * ancestor of `head` (else the chain moved). Against the head recorded by the previous accepted batch (kept across
        * resumes and takeovers), a move to `judgedHead` by anything but `by`'s own `legacy_import`s (`chainMoved`, at
        * most `MIGRATION_MAX_HEAD_GAP` links read) dirties the pass, so a batch's own imports, however many, never
-       * count; `head` is what is recorded for the next batch. What earlier batches judged current
+       * count; `head` is what is recorded for the next batch. `staleHead`: a batch whose `apply` was refused because the
+       * shard's head is not the one it named (that head, or `null` when it named none): a move from it to `head` by
+       * anything but `by`'s own `legacy_import`s (or no head named) is a move too, so a link landing between a batch's
+       * judgment and its `apply` restarts a forced job's full re-seal (CodeRabbit r4734185127). What earlier batches judged current
        * is judged again on the next pass; a forced job starts its full re-seal over from the start at once (the next
        * pass, `forcedPass`). Both count towards `MIGRATION_MAX_PASSES`.
        */
@@ -1261,6 +1264,7 @@ function rekeyAndMigrationFunctions() {
           pendingRemove: v.optional(v.array(v.string())),
           head: v.optional(v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() })),
           judgedHead: v.optional(v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() })),
+          staleHead: v.optional(v.union(v.null(), v.object({ chainGen: v.number(), seq: v.number(), hash: v.bytes() }))),
           by: v.optional(v.string()),
         },
         returns: v.object({ ok: v.boolean(), state: v.string() }),
@@ -1274,10 +1278,14 @@ function rekeyAndMigrationFunctions() {
           const recorded = r.head as ChainHead | undefined;
           // The batch is judged at `judgedHead`: its own imports (between that and `head`) are not a move.
           const judged = a.judgedHead ?? a.head;
+          // A stale batch (`staleHead`: the head its `apply` named, after its own imports; `null`: none named): the
+          // shard's head is not the runner's, so the gap from the runner's head to the shard's is read like any other
+          // (only `by`'s own `legacy_import`s are not a move). Its `judgedHead` is then no proof that nothing moved.
+          const staleMoved = a.staleHead !== undefined && (a.staleHead === null || !a.head || chainMoved(db, r.orgId as string, a.staleHead, a.head, a.by));
           const moved =
             a.error === undefined &&
-            !!a.head &&
-            ((a.judgedHead !== undefined && !headAncestor(db, r.orgId as string, a.judgedHead, a.head)) || (!!recorded && chainMoved(db, r.orgId as string, recorded, judged!, a.by)));
+            (staleMoved ||
+              (!!a.head && ((a.judgedHead !== undefined && !headAncestor(db, r.orgId as string, a.judgedHead, a.head)) || (!!recorded && chainMoved(db, r.orgId as string, recorded, judged!, a.by)))));
           const dirty = ((r.dirty as boolean | undefined) ?? false) || a.dirty === true || moved;
           let state: "running" | "done" | "failed" = a.error !== undefined ? "failed" : "running";
           let error = a.error;
