@@ -261,9 +261,18 @@ type Replacement = {
 
 /**
  * What `e2eeRestoredMutations` shares with the storage wrapper it is given: removals of refused records held until
- * their durable copy is stored, and the replacements it sends (their store linked, their removal held).
+ * their durable copy is stored, and the replacements it sends (their store linked, their removal held). A replacement
+ * is found by its envelope, or, sent in clear (a fresh id for a call of an "optional" table queued in clear), by its
+ * document id (`byDocId`): it has no envelope, and the client may seal it on its way out under one the handler never saw.
  */
-type Coordination = { holds: Map<string, Promise<boolean>>; replacing: WeakMap<object, Replacement>; byMid: Map<string, Replacement> };
+type Coordination = { holds: Map<string, Promise<boolean>>; replacing: WeakMap<object, Replacement>; byDocId: Map<string, Replacement>; byMid: Map<string, Replacement> };
+
+/** The key of `args`' document id for `byDocId` (undefined: the function names no id, or the args hold none). */
+const docIdKey = (e2ee: E2eeClient, r: { fn: string; shard: string; args?: Record<string, unknown> }): string | undefined => {
+  const idField = e2ee.manifest.functions[r.fn]?.id;
+  const id = idField === undefined ? undefined : r.args?.[idField];
+  return typeof id === "string" ? JSON.stringify([r.shard, r.fn, id]) : undefined;
+};
 const COORDINATION = new WeakMap<PendingStorage, Coordination>();
 
 /** `value` without plaintext (`assertNoPlaintext`), as a boolean. */
@@ -282,7 +291,7 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
   if (!e2ee || !inner) throw invalidInput("offline", "type");
   const feeds = (o.search ?? []).map((s) => ({ ...s, fns: new Set(typeof s.fn === "string" ? [s.fn] : s.fn) }));
   const pending = inner.persistPending;
-  const co: Coordination = { holds: new Map(), replacing: new WeakMap(), byMid: new Map() };
+  const co: Coordination = { holds: new Map(), replacing: new WeakMap(), byDocId: new Map(), byMid: new Map() };
   const persistPending: PendingStorage = {
     getClientId: () => pending.getClientId(),
     setClientId: (id) => pending.setClientId(id),
@@ -323,7 +332,8 @@ export function e2eeOfflineStorage<S extends StorageAdapter>(inner: S, o: E2eeOf
       const origin = e2ee.generatedOrigin(r0.args) ?? genIdOf(r0);
       const r = origin ? ({ ...r0, e2eeGenId: { userId: origin.userId, orgId: origin.orgId, chainGen: origin.chainGen } } as LinkedRecord) : r0;
       const env = r.args?._e2ee;
-      const rep = isObj(env) ? co.replacing.get(env) : undefined;
+      const idKey = docIdKey(e2ee, r);
+      const rep = (isObj(env) ? co.replacing.get(env) : undefined) ?? (idKey !== undefined ? co.byDocId.get(idKey) : undefined);
       if (!rep) return pending.put(r);
       // A replacement: stored with its link to the parked copy, its removal held until the handler decided.
       rep.mid = r.mid;
@@ -538,7 +548,9 @@ export function e2eeRestoredMutations(o: {
         // ---- synchronous: whoever is unlocked now is who it is sent as.
         if (e2ee.locked) continue;
         if (!mine()) return refuse(policyRefused("identity"));
-        const env = args._e2ee as object;
+        // Sealed, or in clear (a fresh id for a call of an "optional" table queued in clear): no envelope to key it by.
+        const env = isObj(args._e2ee) ? args._e2ee : undefined;
+        const idKey = env ? undefined : docIdKey(e2ee, { fn: record.fn, shard: record.shard, args });
         let decide!: () => void;
         const rep: Replacement = {
           link: { of: kept ?? parked.mid, n },
@@ -546,14 +558,16 @@ export function e2eeRestoredMutations(o: {
           onPut: (ok) => void (ok || drop()),
           settled: new Promise<void>((r) => (decide = r)),
         };
-        co?.replacing.set(env, rep);
+        if (env) co?.replacing.set(env, rep);
+        if (idKey !== undefined) co?.byDocId.set(idKey, rep);
         let out: { ok: true; value: unknown } | { ok: false; error: unknown };
         try {
           out = { ok: true, value: await o.client().mutation(unsafeRef<"mutation">(record.fn) as never, args as never, { shard: record.shard } as never) };
         } catch (e) {
           out = { ok: false, error: e };
         }
-        co?.replacing.delete(env);
+        if (env) co?.replacing.delete(env);
+        if (idKey !== undefined && co?.byDocId.get(idKey) === rep) co.byDocId.delete(idKey);
         // Refused as stale again, or its fresh id's slot taken again (it never ran): its removal goes, the parked
         // copy stays, sealed and sent again (the same kind of refusal only: an exact id that exists is an answer).
         if (!out.ok && (slot ? slotTaken(out.error, { ...record, args }) : stale(out.error))) {

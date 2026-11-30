@@ -919,6 +919,46 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
     r2.c.close();
   });
 
+  it("a call queued IN CLEAR (an optional table the policy allowed in clear) with a generated id: its slot taken, written in clear under a fresh id, the parked copy dropped", async () => {
+    const w = world();
+    // Only "mail" is encrypted: notes go in clear.
+    w.event({ type: "set_policy", enabled: true, modules: ["mail"], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false });
+    const first = e2eeClient({ manifest });
+    w.fill(first.keyring);
+    first.unlock({ userId: "ana", org: w.verify() });
+    const backend = new MemoryBackend(schema);
+    const record = await queuedVia(first, backend, "notes:add", { text: "in clear" });
+    expect(record.args._e2ee).toBeUndefined();
+    expect(([...backend.pending.values()][0] as { e2eeGenId?: unknown }).e2eeGenId).toEqual({ userId: "ana", orgId: "acme", chainGen: 1 });
+    const { s, sends, slotOf } = slotServer();
+    const oldId = record.args.id as string;
+    s.mutateDirect(SHARD, "seed:insert", { table: "notes", doc: { _id: `${oldId.slice(0, oldId.indexOf("_") + 13)}${"0".repeat(14)}`, text: "other" } });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const r = restart({ backend, server: s, org: w });
+      await until(() => r.results.length === 1);
+      expect(r.results[0]).toMatchObject({ ok: true });
+      expect(r.refused).toEqual([]);
+      expect(sends.map((x) => x.sealed)).toEqual([false, false]);
+      const mine = s.rows(SHARD, "notes").find((x) => x._id === sends[1]!.id)!;
+      expect(mine._id).not.toBe(oldId);
+      expect(slotOf(mine._id as string)).not.toBe(slotOf(oldId));
+      expect(mine.text).toBe("in clear");
+      // Answered: nothing left to run on the next start (no second execution of the parked copy).
+      await until(() => backend.pending.size === 0);
+      r.c.close();
+      const again = restart({ backend, server: s, org: w });
+      await new Promise((x) => setTimeout(x, 30));
+      expect(sends).toHaveLength(2);
+      again.c.close();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("anti-downgrade: the org relaxed its policy since (notes may go in clear now): the retry under a fresh id stays SEALED", async () => {
     const w = world();
     const first = e2eeClient({ manifest });
