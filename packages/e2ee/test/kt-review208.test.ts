@@ -304,3 +304,29 @@ describe("PR #208 review round 5: kt.relayed never writes back a cosignature no 
     }
   });
 });
+
+describe("PR #208 review round 7: kt.relayed re-reads a failed policy; creators resume when no witness remains", () => {
+  const relayed = (ktFunctions.relayed as unknown as { handler(ctx: unknown, a: unknown): unknown }).handler;
+  const creatorConfirmed = (ktFunctions.creatorConfirmed as unknown as { handler(ctx: unknown, a: unknown): unknown }).handler;
+
+  it("a caught-up witness whose /policy failed is retried (a policy kept or not); one fully read is not", () => {
+    for (const [policyFailed, retried] of [[true, true], [false, false]] as const) {
+      const { ctx, jobs, seen } = ctxOf(one);
+      seen(undefined, W1, ktWitnessPolicy({ revision: 1 }));
+      relayed(ctx, { logId: "users", attempt: 0, witnessId: "default", witnessUrl: W1, outcome: { status: "ok", witnessSize: 0, ...(policyFailed ? { policyFailed } : {}) } });
+      expect(jobs.some((j) => j.fn === "kt:submit"), `policyFailed ${policyFailed}`).toBe(retried);
+    }
+  });
+
+  it("with no witness configured any more, the steps waiting for a creator go back to the batch", () => {
+    const { ctx, db, jobs } = ctxOf({ idpKeys });
+    db.insert("kt_log", { logId: "org:acme", treeSize: 0, scheduled: false });
+    db.insert("kt_confirm", { logId: "org:acme", userId: "ana", token: "t", due: T0 });
+    db.insert("kt_waiting", { logId: "org:acme", chain: "org", entity: "acme", creatorUserId: "ana", creatorKeyId: new Uint8Array(32), at: T0 });
+    expect(creatorConfirmed(ctx, { logId: "org:acme", userId: "ana", keyIds: [], confirmations: [], attempt: 0, token: "t" })).toBe(true);
+    expect(db.of("kt_waiting")).toEqual([]);
+    expect(db.of("kt_pending").map((p) => p.entity)).toEqual(["acme"]);
+    expect(db.of("kt_confirm")).toEqual([]);
+    expect(jobs.map((j) => j.fn)).toEqual(["kt:publish"]);
+  });
+});

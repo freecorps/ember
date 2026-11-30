@@ -1538,7 +1538,8 @@ export const ktFunctions = {
    * retry chain per log and witness), whether or not anything is appended meanwhile, and so are a witness seen with a
    * policy that gates this install (`config` with a policy) and a divergence (`diverged`): both wait for the operator,
    * re-read slowly, never in a loop (a batch asks the relay only for a policy not seen yet), and a witness that answered
-   * but not its policy while none is kept for it (`policyFailed`: the gated batch resumes once one comes). No secret or a
+   * but not its policy (`policyFailed`, with or without one kept: the gated batch resumes once one comes, a relaxed one
+   * retries what it blocked). No secret or a
    * bad URL (`config` without a policy) is not retried: it waits for the operator (the next batch relays again).
    * `witnessId` / `witnessUrl`: the witness the relay used (a policy is kept under its URL, and counts only while it is
    * that witness's configured one, under its current signing-key pin: `policyKeyId`, a relay under a former pin changes
@@ -1612,8 +1613,10 @@ export const ktFunctions = {
       const untilExpiry = keptCosig ? keptCosig.timestamp + KT_COSIG_MAX_AGE_MS - c.now : Infinity;
       const refreshIn = Math.min(refreshMs, Math.max(1000, untilExpiry - COSIG_REFRESH_MARGIN_MS >= 1000 ? untilExpiry - COSIG_REFRESH_MARGIN_MS : untilExpiry));
       // `config` judged under a policy (read now, or kept because `/policy` failed: the witness may fix it) is re-read
-      // with backoff; `config` without one (no secret, a bad URL) waits for the operator.
-      const needsBackoff = o.status === "unavailable" || o.status === "refused" || o.status === "diverged" || (o.status === "config" && (o.policy !== undefined || o.policyFailed === true)) || noPolicy;
+      // with backoff, and so is a caught-up witness whose `/policy` failed (a policy that relaxes must still be read,
+      // to retry what it blocked); `config` without one (no secret, a bad URL) waits for the operator.
+      const needsBackoff =
+        o.status === "unavailable" || o.status === "refused" || o.status === "diverged" || (o.status === "config" && (o.policy !== undefined || o.policyFailed === true)) || (o.status === "ok" && o.policyFailed === true) || noPolicy;
       let retryAt = r?.retryAt as number | undefined;
       let cosigRefreshAt = typeof r?.cosigRefreshAt === "number" && r.cosigUrl === w.url ? r.cosigRefreshAt : undefined;
       let attempt = 0;
@@ -1776,7 +1779,9 @@ export const ktFunctions = {
             held.push({ witnessId: id, witnessUrl: g.witnessUrl, policyKeyId: pin, keyId: k as Bytes });
           }
       }
-      const byAll = (k: Bytes) => ws.length > 0 && ws.every((w) => has(w.id, w.url, pinIdOf(w), k));
+      // No witness left (the operator removed them): nothing to confirm, the steps go back to the batch (which no
+      // longer asks for a creator's confirmation).
+      const byAll = (k: Bytes) => ws.length === 0 || ws.every((w) => has(w.id, w.url, pinIdOf(w), k));
       const waiting = db
         .query("kt_waiting")
         .withIndex("by_creator", (q) => q.eq("logId", a.logId).eq("creatorUserId", a.userId))
