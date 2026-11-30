@@ -79,7 +79,7 @@ import { idFits } from "./codec.ts";
 import { putVaultSlots, removeVaultSlots, vaultSlots, type VaultSlotInput, type VaultSlotOut } from "./vault-server.ts";
 import { checkOrgLink, checkResetShape, checkUserGenesis, checkUserLink, linkSignedBy, parseSigchainLink, resetQuorum, signingKeyId, verifyResetVeto, type OrgEvent, type OrgRulesView, type ParsedLink, type PolicyModules, type SignatureKey, type SignedLink, type SignedResetVeto, type UserEvent, type UserRulesView } from "./sigchain.ts";
 import { directoryLogId, ktCheckpointGrowth, orgLogId } from "./kt/core.ts";
-import { ktAssertionRefused, ktFunctions, ktOnAppend, ktTables, ktValveRefused, vKtConfig, type KtConfig } from "./kt/log.ts";
+import { ktAssertionRefused, ktFunctions, ktOnAppend, ktTables, ktUnblockRows, ktValveRefused, vKtConfig, type KtConfig, type KtUnblockArgs } from "./kt/log.ts";
 
 // ------------------------------------------------------------------------------------------------ schema
 
@@ -2122,6 +2122,13 @@ const dashboardFunctions = {
   directory: internalQuery({ args: {}, handler: (ctx) => dash.directory(ctx) }),
   revocations: internalQuery({ args: {}, handler: (ctx) => dash.revocations(ctx) }),
   kt: internalQuery({ args: {}, handler: (ctx) => dash.kt(ctx) }),
+  ktBlocked: internalQuery({ args: {}, handler: (ctx) => dash.ktBlocked(ctx) }),
+  /** Row action of the blocked entities table (`kt.unblock` for that entity, CAS on the hold shown). */
+  ktUnblock: internalMutation({
+    args: { logId: v.string(), chain: v.union(v.literal("user"), v.literal("org")), entity: v.string(), expectedChainGen: v.optional(v.number()), expectedSeq: v.optional(v.number()) },
+    returns: v.number(),
+    handler: (ctx, a) => ktUnblockRows(ctx as unknown as Parameters<typeof ktUnblockRows>[0], a).unblocked,
+  }),
   migrations: internalQuery({ args: {}, handler: (ctx) => dash.migrations(ctx) }),
   /** Row action of the jobs table (destructive): `migrations.pause` by job name (running → paused). */
   pauseMigration: internalMutation({
@@ -2149,6 +2156,7 @@ export const e2eeComponent = defineComponent({
       { id: "pause", label: "Pause", fn: dashboardFunctions.pauseMigration, destructive: true, description: "Running → paused: the step in flight writes nothing. Resume with `ember e2ee migrate` (or the app's screen)." },
       { id: "cancel", label: "Cancel", fn: dashboardFunctions.cancelMigration, destructive: true, description: "Running or paused → canceled: the job stops where it is (resumable)." },
     ],
+    ktUnblock: dashboardFunctions.ktUnblock,
   }),
 });
 
@@ -2165,7 +2173,7 @@ export interface E2eeComponentApi {
   migrations: { begin: Ref<"mutation">; status: Ref<"query">; list: Ref<"query">; pause: Ref<"mutation">; resume: Ref<"mutation">; cancel: Ref<"mutation">; checkpoint: Ref<"mutation"> };
   legacy: { record: Ref<"mutation">; imports: Ref<"query">; proofs: Ref<"query"> };
   revocations: { memberChanged: Ref<"mutation">; pending: Ref<"query"> };
-  kt: { publish: Ref<"mutation">; sth: Ref<"query">; proof: Ref<"query">; consistency: Ref<"query">; submission: Ref<"query">; status: Ref<"query">; relayed: Ref<"mutation">; submit: Ref<"action">; confirmCreator: Ref<"action">; creatorConfirmed: Ref<"mutation"> };
+  kt: { publish: Ref<"mutation">; sth: Ref<"query">; proof: Ref<"query">; consistency: Ref<"query">; submission: Ref<"query">; status: Ref<"query">; unblock: Ref<"mutation">; relayed: Ref<"mutation">; submit: Ref<"action">; confirmCreator: Ref<"action">; creatorConfirmed: Ref<"mutation"> };
   directory: DirectoryApi;
   shardedDirectory: DirectoryApi;
   vault: { slots: Ref<"query">; put: Ref<"mutation">; remove: Ref<"mutation"> };
@@ -2538,6 +2546,17 @@ export class E2ee {
    */
   ktSubmission(ctx: Pick<HelperCtx, "runQuery">, logId: string, fromSize: number): unknown {
     return ctx.runQuery(this.component.kt.submission, { logId, fromSize });
+  }
+
+  /**
+   * Puts entities a Key Transparency batch blocked back in the queue (`kt.unblock`, #203), in the shard of `logId`:
+   * one (`chain` + `entity`, optional CAS `expectedChainGen` / `expectedSeq` on the hold) or up to `limit` (default
+   * 100, at most 500) blocked for `reason`. Only the holds go: the next batch checks each step again under the
+   * policy of now (still invalid: blocked again, never published). AN OPERATOR'S FUNCTION: authorize the caller
+   * yourself (an internal function, an admin check). Returns what it put back.
+   */
+  ktUnblock(ctx: Pick<HelperWriteCtx, "runMutation">, o: KtUnblockArgs): { unblocked: number; entities: { chain: string; entity: string }[] } {
+    return ctx.runMutation(this.component.kt.unblock, o) as { unblocked: number; entities: { chain: string; entity: string }[] };
   }
 
   // ---- vault (PR 4)

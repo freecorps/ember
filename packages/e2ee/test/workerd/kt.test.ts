@@ -13,12 +13,13 @@ import { generateHpkeKeyPair, generateSigningKeyPair, HPKE_CLASSIC } from "../..
 import type { KtProofBundle, KtSubmission } from "../../src/kt/core.ts";
 import { issueIdpAssertion } from "../../src/kt/sth.ts";
 import { verifyOrgWithKt, verifyUserWithKt } from "../../src/kt/verify.ts";
-import { httpWitness } from "../../src/kt/witness.ts";
+import { httpWitness, quorumWitness } from "../../src/kt/witness.ts";
+import { verifyWitnessCosig } from "../../src/kt/sth.ts";
 import { type SignedLink } from "../../src/sigchain.ts";
 import { append, kemPub, makeOrg, memberKey, pub, signer, type TestUser } from "../chains.ts";
-import { forgeStep, newLog } from "../kt-world.ts";
+import { forgeStep, newLog, ScriptedLog } from "../kt-world.ts";
 import { utf8 } from "../../src/crypto/bytes.ts";
-import { KT_IDP, KT_IDP_KEYS, KT_ISSUER } from "./kt-fixtures.ts";
+import { KT_IDP, KT_IDP_KEYS, KT_ISSUER, KT_WITNESS_KEYS } from "./kt-fixtures.ts";
 
 const BASE = "http://localhost:8787";
 const authStub = () => env.AUTH.get(env.AUTH.idFromName("auth")) as unknown as { replicaStatus(): Promise<{ journal: number; targets: { pending: number; snapshot: number; dead: number }[] }> };
@@ -249,3 +250,58 @@ describe("Key Transparency with real Durable Objects and a witness in its own DO
   });
 });
 
+
+describe("KT phase 2 (#195): a quorum of cosigning witnesses, each in its own Durable Object", () => {
+  /** Witness `id` (`w1`..`w3`) with its own key, in the Durable Object `name`; `down` cuts it off. */
+  const cosigner = (id: string, name: string, down: Set<string> = new Set()) =>
+    httpWitness(`https://witness.test/cosign/${id}`, {
+      witnessKey: pub(KT_WITNESS_KEYS[id]!),
+      witnessId: id,
+      fetch: (u, init) => (down.has(id) ? Promise.reject(new TypeError("network")) : witnessStub(name).fetch(u, init)),
+    });
+
+  it("2 of 3 verify the org's head with one witness down; two down fail closed; each answer cosigned by its pinned key", async () => {
+    const w = await world();
+    await waitForSize("global:main", "users", 2, w.anaA);
+    await waitForSize(w.shard, w.logId, 2, w.anaA);
+    const tag = `${Date.now()}-${n++}`;
+    const ids = ["w1", "w2", "w3"];
+    const name = (id: string) => `quorum-${tag}-${id}`;
+    // The directory first (each witness checks the org's creator against it), then the org.
+    for (const id of ids) {
+      await relay("global:main", "users", w.anaA, cosigner(id, name(id)));
+      await relay(w.shard, w.logId, w.anaA, cosigner(id, name(id)));
+    }
+    const h = await cosigner("w1", name("w1")).highestCosigned!(w.logId);
+    expect(verifyWitnessCosig(h!.sth, h!.cosig, pub(KT_WITNESS_KEYS.w1!), { witnessId: "w1", now: Date.now(), maxAgeMs: 60_000 })).toBe(true);
+    // Its policy is signed too (revision 1 in its own SQLite).
+    expect((await cosigner("w2", name("w2")).policy!()).revision).toBe(1);
+    const down = new Set<string>();
+    const q = quorumWitness(ids.map((id) => ({ id, witness: cosigner(id, name(id), down), key: pub(KT_WITNESS_KEYS[id]!) })), { threshold: 2 });
+    const ob = (await call("query", "kt:orgProof", {}, w.shard, w.bobA)) as KtProofBundle;
+    const ol = ((await call("query", "kt:orgLinks", {}, w.shard, w.bobA)) as { links: SignedLink[] }).links;
+    const verify = () => verifyOrgWithKt(ol, { orgId: w.orgId }, { bundle: ob, logId: w.logId, witness: q, verificationMode: "strict" });
+    expect((await verify()).ktStatus).toBe("verified");
+    down.add("w3");
+    expect((await verify()).ktStatus).toBe("verified");
+    down.add("w2");
+    expect(await refusal(verify())).toBe("KtWitnessRequired:unavailable");
+  });
+
+  it("one witness shown a forked log: the quorum is a split view at once", async () => {
+    const now = Date.now();
+    const tag = `${now}-${n++}`;
+    const name = (id: string) => `split-${tag}-${id}`;
+    const a = user(`qa-${tag}`);
+    const log = new ScriptedLog("users").setLinks("user", a.id, 1, a.chain).publish([{ chain: "user", entity: a.id }], now, { admission: { idpKeys: KT_IDP_KEYS } });
+    const fork = log.fork();
+    const b = user(`qb-${tag}`);
+    const m = user(`qm-${tag}`);
+    log.setLinks("user", b.id, 1, b.chain).publish([{ chain: "user", entity: b.id }], now + 1, { admission: { idpKeys: KT_IDP_KEYS } });
+    fork.setLinks("user", m.id, 1, m.chain).publish([{ chain: "user", entity: m.id }], now + 1, { admission: { idpKeys: KT_IDP_KEYS } });
+    for (const id of ["w1", "w2"]) await cosigner(id, name(id)).submit(log.log.submission(0)!);
+    await cosigner("w3", name("w3")).submit(fork.log.submission(0)!);
+    const q = quorumWitness(["w1", "w2", "w3"].map((id) => ({ id, witness: cosigner(id, name(id)), key: pub(KT_WITNESS_KEYS[id]!) })), { threshold: 2 });
+    expect(await refusal(q.highest("users"))).toBe("KtSplitViewDetected:equivocation");
+  });
+});

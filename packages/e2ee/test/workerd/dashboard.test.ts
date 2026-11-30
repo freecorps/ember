@@ -56,9 +56,14 @@ describe("dashboard over an E2EE app", () => {
     const spec = specs.find((d) => d.key === "e2ee")!;
     expect(spec.label).toBe("E2EE");
     expect(spec.tabs.map((t) => t.id)).toEqual(["chains", "scopes", "directory", "kt", "migrations"]);
-    // Read-only but for the migration jobs' row actions (pause, cancel: the component's own, destructive).
+    // Read-only but for the migration jobs' row actions (pause, cancel: the component's own, destructive) and the
+    // blocked KT entities' "Unblock & retry" (#203: puts the entity back in the queue, a CAS on the hold shown).
     const jobsBlock = spec.tabs.find((t) => t.id === "migrations")!.blocks.find((b) => b.id === "jobs")!;
-    expect(spec.tabs.flatMap((t) => t.blocks).filter((b) => b !== jobsBlock).every((b) => b.kind !== "actions" && !b.rowActions)).toBe(true);
+    const blockedBlock = spec.tabs.find((t) => t.id === "kt")!.blocks.find((b) => b.id === "blocked")!;
+    expect(spec.tabs.flatMap((t) => t.blocks).filter((b) => b !== jobsBlock && b !== blockedBlock).every((b) => b.kind !== "actions" && !b.rowActions)).toBe(true);
+    expect(blockedBlock.rowActions).toEqual([
+      expect.objectContaining({ id: "unblock", fn: "@e2ee/dashboard:ktUnblock", fromRow: { logId: "logId", chain: "chain", entity: "entity", expectedChainGen: "chainGen", expectedSeq: "seq" }, destructive: true }),
+    ]);
     expect(jobsBlock.rowActions).toEqual([
       expect.objectContaining({ id: "pause", fn: "@e2ee/dashboard:pauseMigration", fromRow: { name: "name" }, destructive: true }),
       expect.objectContaining({ id: "cancel", fn: "@e2ee/dashboard:cancelMigration", fromRow: { name: "name" }, destructive: true }),
@@ -74,6 +79,7 @@ describe("dashboard over an E2EE app", () => {
     expect(scopes.value[0]).toMatchObject({ scope: `org:${w.orgId}`, epoch: 1, kem: "x25519" });
     expect(scopes.value[0].publicKey).toMatch(/^[0-9a-f]{16}$/);
     expect((await run(block("kt", "logs"))).value).toEqual([]);
+    expect((await run(block("kt", "blocked"))).value).toEqual([]);
     expect((await run(block("migrations", "jobs"))).value).toEqual([]);
     // A job (as `ember e2ee migrate` records one): its progress columns, then paused and canceled from the screen.
     await call("mutation", "jobs:begin", { table: "messages" }, w.shard, w.anaA);
