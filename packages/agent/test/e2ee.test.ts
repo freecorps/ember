@@ -53,7 +53,7 @@ describe("zeroAccessHistory", () => {
     }
     // Nothing of it in any table of the shard (rows, deltas, FTS).
     const all = JSON.stringify(h.sql(`SELECT name FROM sqlite_master WHERE type = 'table'`).map((r: any) => h.sql(`SELECT * FROM "${r.name}"`)), (_k, x) => (x instanceof Uint8Array ? new TextDecoder().decode(x) : typeof x === "bigint" ? String(x) : x));
-    expect(all).not.toContain("4417");
+    expect(all).not.toContain("conta 4417");
     expect(all).not.toContain("9.300");
     // The client with the private key reads the history back.
     const key = { wkm: "hpke-x25519" as const, secretKey: keys.secretKey };
@@ -103,7 +103,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     action: "chat:generateLong",
     retry: false,
     maxSteps: 210,
-    tools: { ping: tool({ description: "ping", args: {}, handler: async () => "pong" }) },
+    tools: { ping: tool({ description: "ping", args: {}, handler: async () => "tool-pong-secret" }) },
     zeroAccessHistory: zeroAccessHistory({
       key: () => {
         if (keyFails) throw new Error("key service down");
@@ -196,7 +196,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     expect((await open(retried)).text).toBe("SEGREDO-RETRY-4417");
     const all = dump(h);
     expect(all).not.toContain("SEGREDO-RETRY-4417");
-    expect(all).not.toContain("3391");
+    expect(all).not.toContain("pergunta 3391");
   });
 
   test("a saved prompt not answered yet is not sealed by another turn's run (save, then generate)", async () => {
@@ -209,7 +209,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     await h.tick();
     expect(JSON.stringify(seen.at(-1))).toContain("salvo B 5555");
     expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
-    expect(dump(h)).not.toContain("5555");
+    expect(dump(h)).not.toContain("salvo B 5555");
   });
 
   test("a saved assistant-role message not answered yet is not sealed either (CodeRabbit r4733528977)", async () => {
@@ -223,7 +223,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     await h.tick();
     expect(JSON.stringify(seen.at(-1))).toContain("contexto salvo 4411");
     expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
-    expect(dump(h)).not.toContain("4411");
+    expect(dump(h)).not.toContain("contexto salvo 4411");
   });
 
   test("an error in clear beside a seal is clear content: never labelled zero-access", async () => {
@@ -282,7 +282,8 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     // One run seals 1,000 at most (20 batches of 50): the 412 + 6 rows are sealed by now.
     expect(clear()).toBe(0);
     const all = dump(h);
-    for (const secret of ["RESPOSTA-LONGA-6610", "PERGUNTA-LONGA-6609", "7701", "7721", "pong"]) expect(all).not.toContain(secret);
+    // Markers must not be 4-char Base32/Base64 substrings (which collide randomly with ULIDs and sealed ciphertext).
+    for (const secret of ["RESPOSTA-LONGA-6610", "PERGUNTA-LONGA-6609", "depois 0 7701", "depois 2 7721", "tool-pong-secret"]) expect(all).not.toContain(secret);
     expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
   }, 120_000);
 
@@ -325,7 +326,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     expect(snap.messages).toHaveLength(2);
     const n = (await h.runAction("chat:sealOnly", { messageId: msg })) as number;
     expect(n).toBe(2);
-    expect(dump(h)).not.toContain("8840");
+    expect(dump(h)).not.toContain("ANTIGA-8840");
   }, 120_000);
 
   test("while by_thread_seal backfills, a successful run seals nothing and does not fail; a later run seals (re-check N1)", async () => {
@@ -352,7 +353,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     h.mutate("chat:send", { threadId, text: "depois" });
     await h.tick();
     expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
-    expect(dump(h)).not.toContain("5521");
+    expect(dump(h)).not.toContain("NA-JANELA-5521");
   });
 
   test("after a successful generation, a sealing error of the component is logged, not the action's (re-check B1)", async () => {
@@ -387,7 +388,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     // B ran after A's run sealed the thread: it still saw its own prompt.
     expect(JSON.stringify(seen.at(-1))).toContain("turno B 2222");
     expect(list(h, threadId).every((m) => m.zeroAccess === true)).toBe(true);
-    expect(dump(h)).not.toContain("2222");
+    expect(dump(h)).not.toContain("turno B 2222");
   });
 
   test("an abort before the run started still seals the turn", async () => {
@@ -397,7 +398,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     await h.tick();
     const msgs = list(h, threadId);
     expect(msgs.map((m) => [m.role, m.status, m.zeroAccess])).toEqual([["assistant", "aborted", true], ["user", "success", true]]);
-    expect(dump(h)).not.toContain("5512");
+    expect(dump(h)).not.toContain("abortada 5512");
   });
 
   test("a turn whose seal failed is sealed by the next run of the thread (any turn, not only its own)", async () => {
@@ -407,7 +408,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     h.mutate("chat:send", { threadId, text: "primeira pergunta 8811" });
     // The generation succeeded: the seal's own error is the action's.
     await expect(h.tick()).rejects.toThrow("key service down");
-    expect(dump(h)).toContain("8812");
+    expect(dump(h)).toContain("primeira resposta 8812");
     keyFails = false;
     next = mockModel([{ text: "ok" }]);
     h.mutate("chat:send", { threadId, text: "segunda" });
@@ -416,8 +417,8 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     expect(msgs).toHaveLength(4);
     expect(msgs.every((m) => m.zeroAccess === true && m.text === "")).toBe(true);
     const all = dump(h);
-    expect(all).not.toContain("8811");
-    expect(all).not.toContain("8812");
+    expect(all).not.toContain("primeira pergunta 8811");
+    expect(all).not.toContain("primeira resposta 8812");
   });
 
   test("a seal that fails after a failed generation never replaces the generation's error", async () => {

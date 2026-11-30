@@ -38,6 +38,7 @@ import {
   replicaApplyFunction,
   receivesReplicated,
   replicatedSnapshot,
+  seededRandom,
   replicatedTablesOf,
   REPLICATED_SOURCE,
   shardKindOf,
@@ -761,14 +762,4 @@ function namedRef<T extends "query" | "mutation" | "action">(name: string): Func
 
 function unsupported(what: string) {
   return new Proxy({}, { get: () => () => Promise.reject(new Error(`${what} is not emulated by @freecorps/ember-testing (use the workerd tests for it)`)) });
-}
-
-function seededRandom(seed: number): () => number {
-  let s = (seed * 2654435761) >>> 0 || 1;
-  return () => {
-    s ^= s << 13;
-    s ^= s >>> 17;
-    s ^= s << 5;
-    return ((s >>> 0) % 1_000_000) / 1_000_000;
-  };
 }

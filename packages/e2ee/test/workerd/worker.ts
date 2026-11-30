@@ -8,7 +8,7 @@
 import { authReplicaSpec, defineAuth } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
 import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
-import { anyComponents, defineApp, defineSchema, defineShard, defineTable, defineTriggers, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
+import { anyComponents, defineApp, defineSchema, defineShard, defineTable, defineTriggers, mutationGeneric, queryGeneric, v, type ArgsValidator } from "@freecorps/ember-server";
 import { organization } from "better-auth/plugins";
 import { e2eeAuthTriggers } from "../../src/auth.ts";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
@@ -49,11 +49,10 @@ export const schema = defineSchema({
 });
 
 type Ctx = Parameters<E2ee["appendOrgLink"]>[0];
-const m = (handler: (ctx: Ctx, a: Record<string, unknown>) => unknown, args: Record<string, ReturnType<typeof v.any>> = {}) => mutationGeneric({ args, handler: handler as never });
-const q = (handler: (ctx: Ctx, a: Record<string, unknown>) => unknown, args: Record<string, ReturnType<typeof v.any>> = {}) => queryGeneric({ args, handler: handler as never });
+const m = (handler: (ctx: Ctx, a: Record<string, unknown>) => unknown, args: ArgsValidator = {}) => mutationGeneric({ args, handler: handler as never });
+const q = (handler: (ctx: Ctx, a: Record<string, unknown>) => unknown, args: ArgsValidator = {}) => queryGeneric({ args, handler: handler as never });
 const any = v.any();
-/** An optional argument, typed as the helpers' validator map takes it (the runtime check stays optional). */
-const optionalNumber = v.optional(v.number()) as unknown as ReturnType<typeof v.any>;
+const optionalNumber = v.optional(v.number());
 
 export const functions = {
   chain: {
@@ -90,7 +89,7 @@ export const functions = {
     put: m((ctx, a) => e2ee.putVaultSlots(ctx, a.slots as never), { slots: any }),
   },
   files: {
-    generateUploadUrl: m((ctx, a) => (ctx as unknown as { storage: { generateUploadUrl(o: unknown): unknown } }).storage.generateUploadUrl(a), { contentType: any, size: any, sha256: v.optional(v.string()) as unknown as ReturnType<typeof v.any>, multipart: v.optional(v.boolean()) as unknown as ReturnType<typeof v.any> }),
+    generateUploadUrl: m((ctx, a) => (ctx as unknown as { storage: { generateUploadUrl(o: unknown): unknown } }).storage.generateUploadUrl(a), { contentType: any, size: any, sha256: v.optional(v.string()), multipart: v.optional(v.boolean()) }),
     insert: m((ctx, a) => (ctx.db as { insert(t: string, d: unknown, o: unknown): unknown }).insert("docs", { _e2ee: a._e2ee }, { id: a.id }), { id: any, _e2ee: any }),
     remove: m((ctx, a) => (ctx.db as { delete(id: unknown): void }).delete(a.id), { id: any }),
     get: q((ctx, a) => (ctx.db as { get(id: unknown): unknown }).get(a.id), { id: any }),
@@ -120,7 +119,7 @@ export class Witness extends DurableObject {
   private readonly handler: (req: Request) => Promise<Response>;
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env as never);
-    const storage = sqlWitnessStorage(ctx.storage.sql, (fn) => ctx.storage.transactionSync(fn));
+    const storage = sqlWitnessStorage(ctx.storage.sql, <T>(fn: () => T) => ctx.storage.transactionSync(fn));
     this.handler = witnessHttpHandler(createReferenceWitness({ storage, idpKeys: KT_IDP_KEYS }), { allowAnySubmitter: true });
   }
   override fetch(req: Request): Promise<Response> {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   clearApnsTokenCache,
   clearFcmTokenCache,
@@ -146,15 +146,24 @@ describe("outbound concurrency (Workers: 6 open connections per invocation)", ()
   });
 
   test("a slot held past holdMs (its invocation gone) is taken back", async () => {
-    const limiter = createPushLimiter(1, { holdMs: 20 });
-    const stuck = await limiter.acquire(); // never released
-    const t0 = Date.now();
-    const release = await limiter.acquire();
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(15);
-    expect(limiter.active).toBe(1);
-    release();
-    stuck(); // late: does nothing
-    expect(limiter.active).toBe(0);
+    vi.useFakeTimers();
+    try {
+      const limiter = createPushLimiter(1, { holdMs: 20 });
+      const stuck = await limiter.acquire(); // never released
+      let release: (() => void) | null = null;
+      const pending = limiter.acquire().then((r) => (release = r));
+      await vi.advanceTimersByTimeAsync(19);
+      expect(release).toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
+      await pending;
+      expect(release).not.toBeNull();
+      expect(limiter.active).toBe(1);
+      release!();
+      stuck(); // late: does nothing
+      expect(limiter.active).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("a limiter passed in is shared by several sends at once; a smaller one caps lower", async () => {

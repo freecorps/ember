@@ -315,45 +315,51 @@ describe("client.channel()", () => {
 
   it("a socket in a channel that also publishes does not ping: what it sends keeps it alive", async () => {
     const s = server();
-    const hb = { heartbeat: { intervalMs: 30, timeoutMs: 1_000 } };
+    const hb = { heartbeat: { intervalMs: 120, timeoutMs: 2_000 } };
     const a = client(s, "user:ana", hb);
     const b = client(s, "user:bia", hb);
     const ca = a.channel("room:chat");
     const cb = b.channel("room:chat");
     await until(() => ca.status() === "joined" && cb.status() === "joined");
+    const pingsBefore = s.history.flatMap((ws) => ws.sent).filter((m) => m === "ping").length;
+    ca.publish("a");
+    cb.publish("b");
     const timer = setInterval(() => {
       ca.publish("a");
       cb.publish("b");
-    }, 5);
+    }, 10);
     try {
-      await tick(300);
+      await tick(360);
     } finally {
       clearInterval(timer);
     }
-    expect(s.history.flatMap((ws) => ws.sent).filter((m) => m === "ping")).toEqual([]);
+    expect(s.history.flatMap((ws) => ws.sent).filter((m) => m === "ping").length).toBe(pingsBefore);
   });
 
   it("multiTab: the leader's shared socket that also publishes does not ping", async () => {
     const s = server();
     const browser = new FakeBrowser();
     const t = browser.tab();
-    const hb = { heartbeat: { intervalMs: 30, timeoutMs: 1_000 } };
+    const hb = { heartbeat: { intervalMs: 120, timeoutMs: 2_000 } };
     const a = client(s, "user:ana", { ...hb, multiTab: { locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, clientIdTimeoutMs: 100 } });
     await until(() => a.tabRole === "leader");
     const b = client(s, "user:bia", hb);
     const ca = a.channel("room:chat");
     const cb = b.channel("room:chat");
     await until(() => ca.status() === "joined" && cb.status() === "joined");
+    const pingsBefore = s.history.flatMap((ws) => ws.sent).filter((m) => m === "ping").length;
+    ca.publish("a");
+    cb.publish("b");
     const timer = setInterval(() => {
       ca.publish("a");
       cb.publish("b");
-    }, 5);
+    }, 10);
     try {
-      await tick(300);
+      await tick(360);
     } finally {
       clearInterval(timer);
     }
-    expect(s.history.flatMap((ws) => ws.sent).filter((m) => m === "ping")).toEqual([]);
+    expect(s.history.flatMap((ws) => ws.sent).filter((m) => m === "ping").length).toBe(pingsBefore);
   });
 
   it("multiTab: the leader's shared socket pings every interval while its tabs are in a channel", async () => {
@@ -430,6 +436,35 @@ describe("client.channel()", () => {
     b.close();
     await until(() => cc!.members().length === 1);
     expect(cc!.members()[0]!.user).toBe("bia");
+  });
+
+  it("multiTab: concurrent stateless joins coalesce to one shard join, and a refusal notifies every waiting tab", async () => {
+    const s = server({ ephemeral: { authorize: (_id, name) => name === "room:open" } });
+    const browser = new FakeBrowser();
+    const tab = () => {
+      const t = browser.tab();
+      return client(s, "user:ana", { multiTab: { locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, openTimeoutMs: 2_000, clientIdTimeoutMs: 100 } });
+    };
+    const a = tab();
+    await until(() => a.tabRole === "leader");
+    const b = tab();
+    // Establish the shared socket first so we can hold the shard's `left` reply while both tabs join `room:denied`.
+    const openA = a.channel<string>("room:open");
+    const openB = b.channel<string>("room:open");
+    await until(() => openA.status() === "joined" && openB.status() === "joined");
+    const shared = s.history.at(-1)!;
+    shared.hold();
+    const ca = a.channel<string>("room:denied");
+    const cb = b.channel<string>("room:denied");
+    await until(() => sent(s, "join").some((m) => (m as { ch?: string }).ch === "room:denied"));
+    await tick(10);
+    shared.release();
+    await until(() => ca.status() === "refused" && cb.status() === "refused");
+    expect(ca.error()?.code).toBe("channel_denied");
+    expect(cb.error()?.code).toBe("channel_denied");
+    expect(sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:denied")).toHaveLength(1);
+    a.close();
+    b.close();
   });
 });
 

@@ -641,6 +641,7 @@ class EngineImpl implements Engine {
   private readonly functions: Map<string, AnyRegisteredFunction | RegisteredHttpAction>;
   private readonly now: () => number;
   private readonly random: () => number;
+  private mutationSeq = 0;
   private readonly limits: Limits;
   private readonly tables = new Map<
     string,
@@ -1937,7 +1938,7 @@ class EngineImpl implements Engine {
     const st: MutationState = {
       tx: this.tx(null, this.limitsOf(fn)),
       now: this.now(),
-      random: seededRandom(Math.floor(this.random() * 2 ** 32)),
+      random: seededRandom((Math.floor(this.random() * 2 ** 32) ^ (++this.mutationSeq * 2654435761)) >>> 0),
       changes: new ChangeMap(),
       scheduled: [],
       cancelled: [],

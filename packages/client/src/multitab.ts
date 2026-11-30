@@ -790,6 +790,10 @@ interface ChanRef {
   c: GroupChan;
   msg?: Record<string, unknown>;
   tabRef?: number | undefined;
+  /** True when this in-flight `join` carries no `state` (another stateless `join` can coalesce onto it). */
+  stateless?: boolean;
+  /** Other tabs whose stateless `join` coalesced onto this in-flight `join`. */
+  also?: Array<{ m: Member; tabRef: number | undefined }>;
 }
 
 /** `msg` with the tab's own `ref` (none: as it is). */
@@ -1508,9 +1512,18 @@ class Leader {
         back.push(withRef(JSON.parse(this.joinedOf(ch, c)) as Record<string, unknown>, tabRef));
         return;
       }
+      // Coalesce concurrent initial stateless joins onto the in-flight stateless join: one `join` on the shared socket.
+      if (!c.joined && state === undefined && !c.in.has(m)) {
+        const pending = [...g.refs.values()].find((r) => r.c === c && r.msg === undefined && r.stateless);
+        if (pending) {
+          c.waiting.add(m);
+          (pending.also ??= []).push({ m, tabRef });
+          return;
+        }
+      }
       // A tab already in stays in (its messages keep coming) while its state update waits for the shard.
       if (!c.in.has(m)) c.waiting.add(m);
-      out.push({ ...msg, ref: this.chanRef(g, { m, ch, c, tabRef }) });
+      out.push({ ...msg, ref: this.chanRef(g, { m, ch, c, tabRef, ...(state === undefined ? { stateless: true } : {}) }) });
       return;
     }
     if (msg.t === "leave") {
@@ -1564,7 +1577,8 @@ class Leader {
         c.joined = { self: String(msg.self), members };
         const self = members.get(c.joined.self);
         c.state = self && "state" in self ? JSON.stringify(self.state) : undefined;
-        for (const m of [...c.in, ...c.waiting]) to(m, m === r?.m ? withRef(msg, r.tabRef) : msg);
+        const tabRefOf = (m: Member): number | undefined => (m === r?.m ? r.tabRef : r?.also?.find((x) => x.m === m)?.tabRef);
+        for (const m of [...c.in, ...c.waiting]) to(m, withRef(msg, tabRefOf(m)));
         for (const m of c.waiting) c.in.add(m);
         c.waiting.clear();
         return;
@@ -1582,11 +1596,15 @@ class Leader {
         return;
       case "left":
         if (r && !c.joined) {
-          // The shared socket is not in: only this tab's join was refused (the others waiting get their own answer).
-          c.waiting.delete(r.m);
-          r.m.chans.delete(ch);
+          // The shared socket is not in: only this tab's join (and any stateless joins coalesced onto it) was refused.
+          const refused: Array<{ m: Member; tabRef: number | undefined }> = [{ m: r.m, tabRef: r.tabRef }, ...(r.also ?? [])];
+          for (const x of refused) {
+            if (!x.m.chans.has(ch)) continue;
+            c.waiting.delete(x.m);
+            x.m.chans.delete(ch);
+            to(x.m, withRef(msg, x.tabRef));
+          }
           if (!c.in.size && !c.waiting.size) g.chans.delete(ch);
-          to(r.m, withRef(msg, r.tabRef));
           return;
         }
         // Not (or no longer) a member on the shard: every tab in it is out.

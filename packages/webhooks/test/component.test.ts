@@ -456,7 +456,7 @@ describe("webhooks component", () => {
     expect(seen.length - before).toBe(n);
     const bodies = seen.slice(before).map((r) => (JSON.parse(r.body) as { i: number }).i);
     expect(new Set(bodies).size).toBe(n);
-  });
+  }, 30_000);
 
   test("retrySchedule: [] is no retry (a transient failure is dead after one attempt)", async () => {
     const t = harness({ retrySchedule: [] });

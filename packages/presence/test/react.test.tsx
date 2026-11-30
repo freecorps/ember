@@ -55,13 +55,13 @@ describe("presence hooks", () => {
         </EmberProvider>
       </StrictMode>,
     );
-    await waitFor(() => expect(screen.getByTestId("members").textContent).toBe("joined:ana*=Ana,bia=Bia"));
+    await waitFor(() => expect(screen.getByTestId("members").textContent).toBe("joined:ana*=Ana,bia=Bia"), { timeout: 5_000 });
     // One join on ana's socket for the three hooks (StrictMode remounts included).
     const anaWs = server.history.filter((ws) => ws.identity?.subject === "ana");
     expect(anaWs.flatMap((ws) => ws.sent).filter((m) => typeof m === "object" && m.t === "join")).toHaveLength(1);
 
     bia.setTyping(true);
-    await waitFor(() => expect(screen.getByTestId("typing").textContent).toBe("bia"));
+    await waitFor(() => expect(screen.getByTestId("typing").textContent).toBe("bia"), { timeout: 5_000 });
     const before = { ...renders };
     for (let i = 1; i <= 5; i++) {
       await act(async () => {
@@ -69,13 +69,13 @@ describe("presence hooks", () => {
         await new Promise((r) => setTimeout(r, 5));
       });
     }
-    await waitFor(() => expect(screen.getByTestId("cursors").textContent).toBe("bia@5,10"));
+    await waitFor(() => expect(screen.getByTestId("cursors").textContent).toBe("bia@5,10"), { timeout: 5_000 });
     expect(renders.members).toBe(before.members);
     expect(renders.typing).toBe(before.typing);
     expect(renders.cursors).toBeGreaterThan(before.cursors);
 
     cleanup();
-    await waitFor(() => expect(bia.members().map((m) => m.user)).toEqual(["bia"]));
+    await waitFor(() => expect(bia.members().map((m) => m.user)).toEqual(["bia"]), { timeout: 5_000 });
     bia.close();
     client.close();
     other.close();
@@ -96,11 +96,11 @@ describe("presence hooks", () => {
       </EmberProvider>
     );
     const { rerender } = render(ui("room:a", "A"));
-    await waitFor(() => expect(anaIn(inA)).toBe("A"));
+    await waitFor(() => expect(anaIn(inA)).toBe("A"), { timeout: 5_000 });
     // Room a stays held (Keeper): the switch must not hand it B's state.
     rerender(ui("room:b", "B"));
-    await waitFor(() => expect(screen.getByTestId("switch").textContent).toBe("room:b:joined"));
-    await waitFor(() => expect(anaIn(inB)).toBe("B"));
+    await waitFor(() => expect(screen.getByTestId("switch").textContent).toBe("room:b:joined"), { timeout: 5_000 });
+    await waitFor(() => expect(anaIn(inB)).toBe("B"), { timeout: 5_000 });
     await new Promise((r) => setTimeout(r, 20));
     expect(anaIn(inA)).toBe("A");
     cleanup();

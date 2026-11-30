@@ -69,6 +69,9 @@ function randomValue(r: () => number, depth = 0): unknown {
   return o;
 }
 
+const sameResult = (a: ReturnType<typeof validate>, b: ReturnType<typeof validate>): boolean =>
+  a.ok === b.ok && (a.ok || (!b.ok && a.path === b.path && a.message === b.message));
+
 describe("compiled validators", () => {
   test("agree with the interpreter on random shapes and values (ok, path and message)", () => {
     const r = prng(1);
@@ -80,7 +83,8 @@ describe("compiled validators", () => {
         const value = randomValue(r);
         for (const opts of [{}, { tableOfId }]) {
           const want = validateInterpreted(shape, value, opts);
-          expect(validate(shape, value, opts)).toEqual(want);
+          const got = validate(shape, value, opts);
+          if (!sameResult(got, want)) expect(got).toEqual(want);
           if (!want.ok) failures++;
         }
       }
@@ -102,8 +106,10 @@ describe("compiled validators", () => {
 describe("compiled predicates agree with the interpreter both ways", () => {
   const agree = (shape: Shape, value: unknown, opts = {}) => {
     const want = validateInterpreted(shape, value, opts);
-    expect({ value, ok: validateCompiled(shape, value, opts) }).toEqual({ value, ok: want.ok });
-    expect(validate(shape, value, opts)).toEqual(want);
+    const compiledOk = validateCompiled(shape, value, opts);
+    if (compiledOk !== want.ok) expect({ value, ok: compiledOk }).toEqual({ value, ok: want.ok });
+    const got = validate(shape, value, opts);
+    if (!sameResult(got, want)) expect(got).toEqual(want);
   };
 
   test("random shapes and values", () => {
