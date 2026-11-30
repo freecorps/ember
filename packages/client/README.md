@@ -96,8 +96,15 @@ value; sync or a promise) and `session` (`signOut`, `authExpired`, `identityChan
 storage keep the wire values (what a plugin keeps in memory is its own: the E2EE plugin's decryption cache, and
 TanStack Query's cache with `@freecorps/ember-react-query`, hold decoded values until a lock). The client takes one
 plugin; compose several with `composePlugins(a, b)` (args in order, results in reverse order; out of the bundle of an
-app that does not call it). Without plugins nothing of this runs. The end-to-end encryption plugin
+app that does not call it). Without plugins nothing of this runs (the async half of the plugin path is a chunk loaded
+with `import()` only by a client given a plugin). The end-to-end encryption plugin
 (`@freecorps/ember-e2ee/client`) is one.
+
+`retry(mutation, error)` (optional) hears only the server's refusal of a call's only send (never `discarded`,
+`identity_changed`, `closed` or a plugin's own error, nor a call that was sent again after a reconnect): new app args
+queue the same call again under a new mid, only while the client's identity is the one the call was made as, and
+`discardPending()` cancels (and counts) one in flight. What the app sees changes: the optimistic update runs again with
+the new args (an id the plugin generated is a new one), and the call goes after the mutations queued meanwhile.
 
 ## Several tabs: `multiTab`
 

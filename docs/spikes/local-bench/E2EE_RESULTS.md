@@ -13,7 +13,7 @@ Os três itens da §12.2 de [`docs/design/e2ee.md`](../../design/e2ee.md):
   - Motor: dentro de ±2,5% em todos os caminhos de µs, mediana de 3 A/B alternados contra `dedf8997` na mesma sessão.
   - Ponta a ponta: dentro de ±3% em todos os cenários, mediana de 3 rodadas em ordem alternada. A única exceção é `spread 32×50`, com +4,3% a favor do branch.
   - Offline: idêntico à baseline.
-  - `EmberClient` sem plugin: +1.023 B gzip on-load (27.390 → 28.413 B), abaixo da meta de < 1 KiB (1.024 B). É o gancho genérico `plugins`: +1.021 B desde a PR 5, e a rodada de revisão desta PR acrescentou o `retry` (ids do plugin) com uma reescrita mais curta do caminho de selagem, mesma semântica.
+  - `EmberClient` sem plugin: +999 B gzip on-load com a zlib do Bun (27.390 → 28.389 B; o `main` de hoje mede 27.389 B: +1.000 B) e +988 B com a zlib do Node (27.282 → 28.270 B), abaixo da meta de < 1 KiB (1.024 B). É o gancho genérico `plugins`. A rodada de revisão desta PR acrescentou o `retry` (ids do plugin) e a segunda re-checagem de segurança o prendeu à recusa do servidor, à identidade e ao `discardPending`; para caber, a metade assíncrona do caminho do plugin (a vez da mutation, o `retry`, o `result` assíncrono, a hidratação sem WebSocket) foi para um chunk carregado com `import()` só quando há plugin (`packages/client/src/plugin-run.ts`), mesma semântica.
 - **Linhas extras no DO no caminho comum: 0.**
   - Uma escrita cifrada grava as mesmas linhas que a escrita em claro: 3,00 = 3,00 linhas por op em `put` 1×1; 2,03 × 2,02 em 8×50, e o 0,01 vem do group commit, explicado abaixo.
   - Nenhuma linha vai para as tabelas `e2ee$*`. A DEK vai embutida em `_e2ee.wk`, e nenhuma chave por documento é gravada.
@@ -72,17 +72,21 @@ Todos os valores estão em ns/op. Os caminhos de dezenas de ns oscilam nos dois 
 
 | Medida | §12.1 | `dedf8997` hoje | branch |
 |---|---|---|---|
-| `new EmberClient(...)` split, on-load | 84,1 KiB (gzip 26,7) | 84,1 KiB, gzip **27.390 B** | 86,6 KiB, gzip **28.411 B** (**+1.021 B**) |
-| `new EmberClient(...)` one file | 119,7 KiB (gzip 37,9) | 119,7 KiB (gzip 37,9) | 122,2 KiB (gzip 38,9) |
-| `EmberClient + multiTab` (split) | 111,5 KiB (gzip 35,3) | gzip 36.159 B | gzip 37.186 B (+1.027 B) |
-| `EmberClient + files()` (split) | 89,3 KiB (gzip 29,2) | gzip 29.887 B | gzip 30.913 B (+1.026 B) |
+| `new EmberClient(...)` split, on-load | 84,1 KiB (gzip 26,7) | 84,1 KiB, gzip **27.390 B** (zlib do Node: 27.282 B) | 86,4 KiB, gzip **28.389 B** (**+999 B**; zlib do Node: 28.270 B, **+988 B**) |
+| `new EmberClient(...)` one file | 119,7 KiB (gzip 37,9) | 119,7 KiB (gzip 37,9) | 123,0 KiB (gzip 39,3) |
+| `EmberClient + multiTab` (split) | 111,5 KiB (gzip 35,3) | gzip 36.159 B | gzip 37.170 B (+1.011 B) |
+| `EmberClient + files()` (split) | 89,3 KiB (gzip 29,2) | gzip 29.887 B | gzip 30.897 B (+1.010 B) |
 | Offline boot (20 shards × 5 × 50, sqlite) | 1 DB, 0,4 ms / 1,0 ms | 1 DB, 0,4 / 1,0 ms | 1 DB, 0,4 / 1,0 ms |
 | Pending burst sqlite / idb / tinybase | 0,6 / 0,8 / 0,6 ms | 0,7 / 0,7 / 0,6 ms | 0,6 / 0,8 / 0,5 ms |
 | Mesmo valor de novo (cliente / clone) | 4,2 / 103,2 µs | 4,1 / 107,0 µs | 4,0 / 106,0 µs |
 | Bridge (500 linhas, 1 mudou) | 404 B | 404 B | 404 B |
 
-O delta do bundle é o gancho genérico `plugins` do `EmberClient` (PR 5): +1.021 B, a 3 B do teto. É o mesmo número
-registrado nas PRs 5–8. Nada desta PR toca `packages/client`.
+O delta do bundle é o gancho genérico `plugins` do `EmberClient` (PR 5, +1.021 B nas PRs 5–8) mais o `retry` desta
+PR: +999 B com a zlib do Bun e +988 B com a do Node (`bun packages/client/bench/bundle-size.ts`: chunks separados, o
+que carrega com a página, gzip nível 9; as duas zlibs dão bytes diferentes para a mesma saída do esbuild). O que só um
+app com plugin usa e pode esperar uma promessa saiu do bundle de quem não tem plugin (`plugin-run.ts`, um chunk de
+`import()` que o cliente com plugin já carrega na construção: uma mutation feita offline depois o encontra carregado).
+Com plugin, o one file cresce um pouco (123,0 KiB) e o chunk de `import()` tem ~0,9 KiB a mais.
 
 ### Ponta a ponta (`bench.ts`, `BACKENDS=ember`, 8 s por cenário)
 
@@ -133,8 +137,11 @@ Saída completa em `evidence/e2ee-crypto-{node,bun}.txt`. Os números abaixo sã
 | 1 MiB | 151 B | 5,37 / 4,79 ms | 4,89 / 4,84 ms | 186 / 209 | 204 / 207 |
 | Arquivo EMBERF2 16 MiB (chunks de 1 MiB) | +324 B (cabeçalho de 68 B + 16 B/chunk) | 68,8 / 75,7 ms | 70,6 / 76,3 ms (com SHA-256) | 233 / 211 | 227 / 210 |
 
-O overhead de 151 B por documento é igual nas duas suites: `wk` de 80 B, `iv` de 12 B, `kc` de 32 B, tag de 16 B e o
-JSON canônico. Até 4 KiB, o custo fixo (HKDF ×3, HMAC, dois AES-GCM) domina: são ~40–80 µs. Acima disso vale a vazão
+O overhead de 151 B por documento é igual nas duas suites para o envelope que os membros selam (`scope-aes-gcm`, a
+tabela acima): `wk` de 80 B, `iv` de 12 B, `kc` de 32 B, tag de 16 B e o JSON canônico. Um documento zero-access
+(`hpke-*`, a entrada de email selada à chave pública do escopo) leva uma encapsulação HPKE por documento: em `classic`
+o `wk` também tem 80 B (`hpke-x25519`), mas em `pq-hybrid` ele tem 1.168 B (`hpke-x25519-mlkem768`, X-Wing), ~1.239 B
+de overhead por documento. Até 4 KiB, o custo fixo (HKDF ×3, HMAC, dois AES-GCM) domina: são ~40–80 µs. Acima disso vale a vazão
 do AES-GCM do WebCrypto, ~200 MB/s.
 
 ### KEM: HPKE-X25519 × X-Wing (X25519 + ML-KEM-768)
@@ -240,7 +247,8 @@ Baseline v0.10 (§12.1, com o cliente de `bench.ts`): `ws recent(10)` p50 0,08 /
   da cripto (o micro-benchmark da §2 dá ~40–80 µs por envelope selado e aberto). `pq-hybrid` decifra igual a `classic`:
   os documentos estão em `scope-aes-gcm` nos dois.
 - **Resposta.** Fica ~3,1× maior para 64 B de texto, porque o envelope tem tamanho fixo. Com texto maior, a proporção
-  cai: o overhead é de 151 B por documento antes do base64.
+  cai: o overhead é de 151 B por documento `scope-aes-gcm` antes do base64 (um zero-access `pq-hybrid` leva ~1.239 B:
+  o `wk` HPKE X-Wing de 1.168 B, §2).
 - **Patch / rowdiff.** O cache indexado pelo digest só reabre o documento que mudou; isso já é testado na PR 5
   (`client-plugin.test.ts`, "paginate() and rowdiff").
 
