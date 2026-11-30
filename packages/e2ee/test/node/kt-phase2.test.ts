@@ -1079,3 +1079,26 @@ describe("the review of PR #208, eleventh round (the component)", () => {
     expect(st.treeSize).toBeGreaterThan(tree);
   }, 60_000);
 });
+
+describe("the review of PR #208, fifteenth round (the component)", () => {
+  it("every witness removed: an org's first link waiting for its creator is published as in an install without witnesses", async () => {
+    const witnesses = [{ id: "w1", url: "https://w1.test/v1" }];
+    const w = await world({ ktExtra: { witnesses }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const W = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => w.t.now(), idpKeys });
+    const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
+    // The witness admits the directory but never answers `GET /entity`: the org's creator is never confirmed.
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => (new URL(u).pathname.endsWith("/entity") ? Promise.reject(new Error("down")) : h(new Request(u, init))));
+    const [ana] = await users(w, ["ana"]);
+    await w.t.advance(5000);
+    await w.t.syncReplicas();
+    const org = () => w.t.query(w.api.kt.status, { logId: "org:acme" }, ORG) as Promise<{ treeSize: number; waiting: unknown[] }>;
+    await as(w, "ana").mutation(w.api.chain.appendOrg, { link: makeOrg("acme", ana!).chain[0] }, ORG);
+    for (let i = 0; i < 4; i++) await w.t.advance(30_000);
+    expect(await org()).toMatchObject({ treeSize: 0, waiting: [{ creatorUserId: "ana" }] });
+    // The operator removes every witness (its deploy config): the log is now one without witnesses, whose org first
+    // links never waited for a confirmation; the step goes back to the batch, which publishes it.
+    witnesses.length = 0;
+    for (let i = 0; i < 8; i++) await w.t.advance(5 * 60_000);
+    expect(await org()).toMatchObject({ treeSize: 1, waiting: [] });
+  }, 60_000);
+});

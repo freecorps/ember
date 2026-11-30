@@ -559,7 +559,9 @@ agree. `kt.submit` fetches the witness's `GET <base>/policy` and compares; a mis
   step: what it would refuse is never published, only that entity is blocked (`kt.status` lists it; its valid prefix
   is mapped), and the rest of the log goes on. A newer generation takes a blocked entity out (a user's reset with a
   fresh assertion; for an entity never admitted, any later generation). An org's first link of a generation waits
-  until the witness confirms it admitted the creator's key (`GET <base>/entity`). A backlog drains in several
+  until the witness confirms it admitted the creator's key (`GET <base>/entity`); with no witness configured (from
+  the start, or once the operator removes them all) there is no one to confirm it, and it is published as in any
+  install without a witness (clients keep their own witness configuration). A backlog drains in several
   batches, first come first served (generation starts first), each within the engine's limits. The relay retries a
   witness that was down, with backoff, without waiting for another append (also one that answers but not its
   `GET /policy`); a missing secret is a configuration error (`kt.status`: `config` / `secret`), not retried. The

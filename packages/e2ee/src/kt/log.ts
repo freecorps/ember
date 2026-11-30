@@ -1793,8 +1793,11 @@ export const ktFunctions = {
             held.push({ witnessId: id, witnessUrl: g.witnessUrl, policyKeyId: pin, keyId: k as Bytes });
           }
       }
-      // No witness left (the operator removed them): nothing to confirm, the steps go back to the batch (which no
-      // longer asks for a creator's confirmation).
+      // No witness left (the operator removed every one from the deploy config): the log is then one without witnesses,
+      // whose org first links never wait for a confirmation (the confirmation keeps the batch from publishing what a
+      // witness would refuse; with no witness there is none to refuse it). The steps go back to `kt_pending` only: the
+      // BATCH decides, under the configuration it runs with (`creatorKnown` again if a witness is configured by then),
+      // and the clients' own witness configuration (strict, pinned cosigners) is not the server's to drop.
       const byAll = (k: Bytes) => ws.length === 0 || ws.every((w) => has(w.id, w.url, pinIdOf(w), k));
       const waiting = db
         .query("kt_waiting")
