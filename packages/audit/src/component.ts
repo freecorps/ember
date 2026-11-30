@@ -230,6 +230,7 @@ const scrubLockRef = unsafeRef<"mutation">("lib:scrubLock");
 const scrubUnlockRef = unsafeRef<"mutation">("lib:scrubUnlock");
 const pendingRef = unsafeRef<"query">("lib:hasPending");
 const hasBatchRef = unsafeRef<"query">("lib:hasBatch");
+const batchInfoRef = unsafeRef<"query">("lib:batchInfo");
 
 type Batch = { _id: string; key: string; count: number; firstAt: number; lastAt: number; gen: number };
 export type ArchiveRunResult = { batch: string | null; key: string | null; archived: number; deleted: number; more: boolean; skippedPut: boolean };
@@ -536,6 +537,13 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
         // The mark cleared only over the version read; another scrub changed it meanwhile: read it again.
         if ((await clearMark()) === null) continue;
       }
+      // Any other archive this scrub visits: its batch row is compared with the object (one read in the shard that
+      // archived it) and settled when they differ (CodeRabbit, #207). A scrub that stopped between its R2 write and
+      // its settle, or a settle another scrub overwrote meanwhile, is repaired by the next pass, no marker needed.
+      else if (meta.batch && meta.shard) {
+        const row = (await (meta.shard === ctx.shard ? ctx : ctx.onShard(meta.shard)).runQuery(batchInfoRef, { batch: meta.batch })) as { count: number; bytes?: number } | null;
+        if (row && (row.count !== before.length || row.bytes !== raw.byteLength)) await settle();
+      }
       return { changed: 0, rewritten: false, removed: false };
     }
     const removed = !after.length && !!bucket.delete;
@@ -813,6 +821,15 @@ export const functions = {
         if (!(await ctx.runQuery(pendingRef, {}))) return { settled: false };
         await archiveOnce(ctx);
         return { settled: true };
+      },
+    }),
+    /** An archived batch's `count` and `bytes` (`scrubArchives` comparing it with its archive), or null. */
+    batchInfo: internalQuery({
+      args: { batch: v.string() },
+      handler: (ctx, a): { count: number; bytes?: number } | null => {
+        const id = ctx.db.normalizeId("batches", a.batch);
+        const b = id ? ctx.db.get(id) : null;
+        return b && b.state === "archived" ? { count: b.count, ...(b.bytes !== undefined ? { bytes: b.bytes } : {}) } : null;
       },
     }),
     /** Whether this shard holds batch row `batch` (`scrubArchives` finding the shard of an archive that names none). */

@@ -988,6 +988,49 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(batches.page[0]).toMatchObject({ count: 1, bytes: live.size });
   });
 
+  test("#207: a scrub that stops between its R2 write and its settle (another scrub settled in between) is repaired by the next scrub", async () => {
+    let race: (() => Promise<unknown>) | null = null;
+    const { ember, bucket } = purgeSetup({
+      config: { shardKinds: ["org"] },
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        delete: b.delete.bind(b),
+        // B updated the batch row for its two-row rewrite and is about to write it: A scrubs (and settles) now; B then
+        // writes and dies before its own settle.
+        put: async (k: string, body: Uint8Array, opts: { customMetadata?: Record<string, string> }) => {
+          const run = opts?.customMetadata?.count === "2" ? race : null;
+          if (!run) return b.put(k, body, opts as never);
+          race = null;
+          await run();
+          await b.put(k, body, opts as never);
+          throw new Error("worker died after its write, before its settle");
+        },
+      }),
+    });
+    const internalOn = (shard: string, name: string, args: unknown = {}) =>
+      (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, shard);
+    const row = async () => ((await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } }, { shard: "org:acme" })) as { page: Array<{ count: number; bytes: number }> }).page[0]!;
+    for (const table of ["other", "third", "fourth"]) await ember.mutation(unsafeRef<"mutation">("hist:write"), { table, docId: `${table}1`, secret: `S-${table}` }, { shard: "org:acme" });
+    await ember.advance(2 * DAY);
+    await internalOn("org:acme", "archive");
+    // Marked unreconciled (no shard), so A, scrubbing a table it does not hold, settles the row from what it reads.
+    const [key, obj] = [...bucket.objects.entries()][0]!;
+    const { shard: _s, ...legacy } = obj.customMetadata;
+    await bucket.put(key, obj.body, { customMetadata: { ...legacy, unreconciled: "1" } });
+    race = () => internalOn("org:acme", "scrubArchives", { table: "nope", mode: "delete", fields: ["title"] });
+    await expect(internalOn("global:main", "scrubArchives", { table: "third", mode: "delete", fields: ["title"] })).rejects.toThrow(/died/);
+    const live = () => [...bucket.objects.values()][0]!;
+    expect(live().customMetadata.count).toBe("2");
+    // A settled the three-row archive over B's row: the row is stale now.
+    expect((await row()).count).toBe(3);
+    // A later scrub with nothing to purge compares the row with the archive and settles it.
+    await internalOn("global:main", "scrubArchives", { table: "nope", mode: "delete", fields: ["title"] });
+    expect(await row()).toMatchObject({ count: 2, bytes: live().size });
+  });
+
   test("#207: scrubArchives updates the origin shard's batch row via archive shard metadata", async () => {
     const { ember, bucket } = purgeSetup();
     const internalOn = (shard: string, name: string, args: unknown = {}) =>
