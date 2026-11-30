@@ -788,6 +788,16 @@ function untilAborted<T>(p: Promise<T>, signal: AbortSignal | undefined): Promis
   });
 }
 
+/** Waits `ms`, or rejects with the signal's reason as soon as it aborts (the timer and the listener are dropped). */
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+  return new Promise<void>((resolve, reject) => {
+    const l = () => (clearTimeout(t), reject(abortReason(signal)));
+    const t = setTimeout(() => (signal.removeEventListener("abort", l), resolve()), ms);
+    signal.addEventListener("abort", l, { once: true });
+  });
+}
+
 /**
  * Starts a source's teardown and never waits for it: an async iterator's `return()` queues behind a `next()` that
  * stalls, and a `ReadableStream`'s cancel callback may never settle, so awaiting either could keep an upload from
@@ -804,12 +814,18 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
   const total = s.file.sealedSize;
   // Bound: `EmberClient.mutation` is a class method that reads `this` (CodeRabbit r4733696655; a closure fake hid it).
   const call = client.mutation.bind(client) as unknown as (fn: unknown, args: Record<string, unknown>, opts?: { shard: string }) => Promise<unknown>;
-  const ticket = (await call(o.mutation ?? "storage:generateUploadUrl", { ...(o.args ?? {}), contentType: E2EE_FILE_CONTENT_TYPE, size: total, multipart: true }, ...(o.shard ? [{ shard: o.shard }] : []))) as {
-    storageId?: unknown;
-    token?: unknown;
-    shard?: unknown;
-    multipart?: { partSize?: number };
-  };
+  type Ticket = { storageId?: unknown; token?: unknown; shard?: unknown; multipart?: { partSize?: number } };
+  // The ticket wait honours the caller's abort too (CodeRabbit r4733881538): checked before the mutation, and the
+  // wait rejects with the signal's reason as soon as it aborts (a slow or stalled mutation never holds it back).
+  let ticket: Ticket;
+  try {
+    if (o.signal?.aborted) throw abortReason(o.signal);
+    ticket = (await untilAborted(call(o.mutation ?? "storage:generateUploadUrl", { ...(o.args ?? {}), contentType: E2EE_FILE_CONTENT_TYPE, size: total, multipart: true }, ...(o.shard ? [{ shard: o.shard }] : [])), o.signal)) as Ticket;
+  } catch (e) {
+    zeroize(s.file.key);
+    fireTeardown(s.stream.cancel());
+    throw e;
+  }
   if (!ticket || typeof ticket.storageId !== "string" || typeof ticket.token !== "string" || typeof ticket.shard !== "string" || !ticket.multipart) throw invalidInput("upload", "format");
   const auth = { shard: ticket.shard, storageId: ticket.storageId, token: ticket.token };
   const post = async (body: Record<string, unknown>, signal: AbortSignal | undefined = o.signal): Promise<Record<string, unknown>> => {
@@ -868,7 +884,8 @@ async function multipart(client: EncryptedFilesClient, source: Source, sealOpts:
       const again = (!res || res.status === 429 || res.status >= 500) && !failed && attempt < attempts;
       await res?.body?.cancel().catch(() => undefined);
       if (!again) throw invalidInput("upload", "mismatch");
-      await new Promise((r) => setTimeout(r, Math.min(8000, 250 * 2 ** attempt)));
+      // The backoff ends as soon as the upload is cancelled (CodeRabbit r4733881540): no part job sleeps past it.
+      await delay(Math.min(8000, 250 * 2 ** attempt), parts.signal);
     }
   };
   const concurrency = Math.max(1, Math.min(8, Math.floor(finiteOr(o.concurrency, 3))));

@@ -308,7 +308,7 @@ describe("thumbnails (made on the client)", () => {
 });
 
 /** The storage protocol of the runtime, in memory (a ticket, `/api/storage/multipart` create/parts/complete/abort). */
-function fakeStorage(o: { partSize: number; failPart?: number; rejectPart?: number; stallPart?: number; onPart?: (n: number) => void } = { partSize: 4096 }) {
+function fakeStorage(o: { partSize: number; failPart?: number; busyPart?: number; rejectPart?: number; stallPart?: number; onPart?: (n: number) => void; ticket?: () => Promise<unknown> } = { partSize: 4096 }) {
   const objects = new Map<string, Uint8Array>();
   const uploads = new Map<string, Map<number, Uint8Array>>();
   const calls: string[] = [];
@@ -347,6 +347,7 @@ function fakeStorage(o: { partSize: number; failPart?: number; rejectPart?: numb
       await new Promise((r) => setTimeout(r, 1));
       open--;
       if (o.failPart === n && failed++ < 1) return new Response("busy", { status: 503 });
+      if (o.busyPart === n) return new Response("busy", { status: 503 });
       uploads.get("up1")!.set(n, new Uint8Array(init!.body as Uint8Array));
       return new Response(null, { status: 200, headers: { etag: `"e${n}"` } });
     }
@@ -356,6 +357,7 @@ function fakeStorage(o: { partSize: number; failPart?: number; rejectPart?: numb
     tickets: [],
     mutation: (async (_fn: unknown, args: unknown) => {
       client.tickets.push(args);
+      if (o.ticket) return o.ticket();
       return { storageId: "_storage_m", token: "t", shard: "global:main", multipart: { partSize: o.partSize } };
     }) as never,
     files: {
@@ -555,5 +557,47 @@ describe("uploadEncryptedFile", () => {
     // The plan passes; the (empty) source then fails its length, not the part-size check.
     await rejectsWith(uploadEncryptedFile(f.client, empty, { size, fetch: f.fetchImpl }), "E2eeInvalidInput", { what: "file", reason: "length" });
     expect(f.calls).toEqual(["create", "abort"]);
+  });
+
+  it("the caller's abort stops the wait for the upload ticket: checked before the mutation, then raced (CodeRabbit r4733881538)", async () => {
+    const plain = bytes(8 * CHUNK, 21);
+    // Already aborted: the ticket mutation is never called.
+    const f = fakeStorage({ partSize: 4096 });
+    const ac = new AbortController();
+    ac.abort(new Error("cancelled before the ticket"));
+    await expect(uploadEncryptedFile(f.client, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, fetch: f.fetchImpl, signal: ac.signal })).rejects.toThrow("cancelled before the ticket");
+    expect(f.client.tickets).toEqual([]);
+    expect(f.calls).toEqual([]);
+    // A ticket mutation that never answers: the abort rejects at once, and nothing reaches the multipart endpoint.
+    const f2 = fakeStorage({ partSize: 4096, ticket: () => new Promise(() => undefined) });
+    const ac2 = new AbortController();
+    setTimeout(() => ac2.abort(new Error("cancelled while waiting for the ticket")), 20);
+    const got = await settle(uploadEncryptedFile(f2.client, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, fetch: f2.fetchImpl, signal: ac2.signal }));
+    expect(got).not.toBe(HUNG);
+    expect((got as { err?: Error }).err?.message).toBe("cancelled while waiting for the ticket");
+    expect(f2.calls).toEqual([]);
+  });
+
+  it("a part's retry backoff ends as soon as the upload is cancelled (CodeRabbit r4733881540)", async () => {
+    const ac = new AbortController();
+    let abortedAt = 0;
+    // Part 2 always answers 503: its job sleeps 500 ms, 1 s, 2 s... between attempts.
+    const f = fakeStorage({
+      partSize: 4096,
+      busyPart: 2,
+      onPart: (n) =>
+        n === 2 &&
+        !abortedAt &&
+        setTimeout(() => {
+          abortedAt = Date.now();
+          ac.abort(new Error("user cancelled during backoff"));
+        }, 20),
+    });
+    const plain = bytes(8 * CHUNK, 22);
+    const up = uploadEncryptedFile(f.client, pieces(plain, 999), { size: plain.length, chunkSize: CHUNK, multipartThreshold: 1000, concurrency: 1, partAttempts: 10, fetch: f.fetchImpl, signal: ac.signal });
+    await expect(up).rejects.toThrow("user cancelled during backoff");
+    // Used to wait out the sleep (500 ms here, up to 8 s) before the upload rejected and the abort went out.
+    expect(Date.now() - abortedAt).toBeLessThan(300);
+    expect(f.calls.at(-1)).toBe("abort");
   });
 });
