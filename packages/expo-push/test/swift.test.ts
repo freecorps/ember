@@ -46,6 +46,13 @@ describe.skipIf(!hasSwift)("NSE crypto in Swift (CryptoKit) opens what the serve
         { userInfo: { ember: tampered } },
         { userInfo: { ember: { ...full, v: 2 } } },
         { userInfo: { aps: { alert: "plain" } } },
+        // Freshness (the NSE's `isFresh`): sealed at 1_700_000_000.
+        { userInfo: { ember: full }, now: 1_700_000_000 + 300 },
+        { userInfo: { ember: full }, now: 1_700_000_000 + 301 },
+        { userInfo: { ember: full }, now: 1_700_000_000 - 60 },
+        { userInfo: { ember: full }, now: 1_700_000_000 - 61 },
+        { userInfo: { ember: full }, now: 1_700_000_000 + 1_000, maxAgeSec: 1_000 },
+        { userInfo: { ember: full }, now: 1_700_000_000 - 5, skewSec: 0 },
       ],
     };
     writeFileSync(join(dir, "fixture.json"), JSON.stringify(fixture));
@@ -62,6 +69,12 @@ describe.skipIf(!hasSwift)("NSE crypto in Swift (CryptoKit) opens what the serve
       { error: "notOpened" },
       { error: "malformedEnvelope" },
       { error: "noEnvelope" },
+      expect.objectContaining({ iat: 1_700_000_000, body: "Segue em anexo ✓ — São Paulo" }),
+      { error: "staleContent" },
+      expect.objectContaining({ iat: 1_700_000_000 }),
+      { error: "staleContent" },
+      expect.objectContaining({ iat: 1_700_000_000 }),
+      { error: "staleContent" },
     ]);
   }, 120_000);
 

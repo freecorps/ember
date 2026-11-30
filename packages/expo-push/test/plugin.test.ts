@@ -43,7 +43,14 @@ describe("ember-expo-push config plugin", () => {
       keyName: "ember.push.keys.v1",
       deploymentTarget: "16.4",
       timeSensitive: true,
+      maxAgeSec: 300,
+      skewSec: 60,
     });
+    expect(plugin.emberPushSettings(config(), { maxAgeSec: 120, skewSec: 0 }, {})).toMatchObject({ maxAgeSec: 120, skewSec: 0 });
+    for (const bad of [-1, 1.5, "300", Number.NaN]) {
+      expect(() => plugin.emberPushSettings(config(), { maxAgeSec: bad as number }, {})).toThrow(/maxAgeSec/);
+      expect(() => plugin.emberPushSettings(config(), { skewSec: bad as number }, {})).toThrow(/skewSec/);
+    }
     expect(plugin.emberPushSettings(config(), { appGroup: "group.com.acme.shared", timeSensitive: false }, {})).toMatchObject({ appGroup: "group.com.acme.shared", timeSensitive: false });
     expect(() => plugin.emberPushSettings({ ios: {} }, {}, {})).toThrow(/bundleIdentifier/);
   });
@@ -69,6 +76,11 @@ describe("ember-expo-push config plugin", () => {
     expect(info).toContain("<string>com.apple.usernotifications.service</string>");
     expect(info).toContain("<string>$(PRODUCT_MODULE_NAME).NotificationService</string>");
     expect(info).toMatch(/<key>EmberPushAppGroup<\/key>\s*<string>group\.com\.acme\.mail\.ember<\/string>/);
+    expect(info).toMatch(/<key>EmberPushMaxAgeSec<\/key>\s*<integer>300<\/integer>/);
+    expect(info).toMatch(/<key>EmberPushSkewSec<\/key>\s*<integer>60<\/integer>/);
+    const custom = plugin.extensionInfoPlist(plugin.emberPushSettings(config(), { maxAgeSec: 900, skewSec: 5 }, {}));
+    expect(custom).toMatch(/<key>EmberPushMaxAgeSec<\/key>\s*<integer>900<\/integer>/);
+    expect(custom).toMatch(/<key>EmberPushSkewSec<\/key>\s*<integer>5<\/integer>/);
     expect(plugin.extensionEntitlements(s)).toMatch(/application-groups<\/key>\s*<array>\s*<string>group\.com\.acme\.mail\.ember<\/string>/);
   });
 

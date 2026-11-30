@@ -193,7 +193,8 @@ holds the title, subtitle, body and data. It is ported from Freecorps Brigade's 
 >   is the server's own claim, like the directory of `@freecorps/ember-e2ee` before its verifier checks it.
 > - **Replay.** `iat` (seconds) is inside the ciphertext: a device should refuse content much older than the push's
 >   TTL (`isFreshPush(opened, { maxAgeSec })` or `presentEncryptedPush(..., { maxAgeSec })` of
->   `@freecorps/ember-expo-push`; the iOS Notification Service Extension does not check it).
+>   `@freecorps/ember-expo-push`; its iOS Notification Service Extension checks it too, `maxAgeSec`/`skewSec` plugin
+>   options).
 > - **Wake-ups** (`wakeUpMessage`): the scope goes in clear, 1 to 256 characters of `[A-Za-z0-9_:.@/-]`.
 
 Device side: [`@freecorps/ember-expo-push`](../expo-push/README.md).

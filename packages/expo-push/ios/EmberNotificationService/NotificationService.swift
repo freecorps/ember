@@ -28,11 +28,16 @@ final class NotificationService: UNNotificationServiceExtension {
     let service = info["EmberPushKeychainService"] as? String ?? "ember.push"
     let account = info["EmberPushKeyName"] as? String ?? "ember.push.keys.v1"
     let group = info["EmberPushAppGroup"] as? String
+    let maxAgeSec = Self.intSetting(info["EmberPushMaxAgeSec"]) ?? 300
+    let skewSec = Self.intSetting(info["EmberPushSkewSec"]) ?? 60
     do {
       guard let stored = EmberPushCrypto.readKeychain(service: service, account: account, accessGroup: group) else {
         throw EmberPushError.noKeys
       }
       let opened = try EmberPushCrypto.open(envelope: envelope, keys: EmberPushCrypto.parseKeys(stored))
+      guard EmberPushCrypto.isFresh(opened, maxAgeSec: maxAgeSec, skewSec: skewSec) else {
+        throw EmberPushError.staleContent
+      }
       if let t = opened.title { content.title = t }
       if let s = opened.subtitle { content.subtitle = s }
       if let b = opened.body { content.body = b }
@@ -45,6 +50,14 @@ final class NotificationService: UNNotificationServiceExtension {
       log.error("push not decrypted: \(String(describing: error), privacy: .public)")
     }
     contentHandler(content)
+  }
+
+  /// An Info.plist number (the plugin writes `<integer>`; a `<string>` holding digits is accepted too).
+  static func intSetting(_ value: Any?) -> Int? {
+    if let n = value as? Int { return n }
+    if let n = value as? NSNumber { return n.intValue }
+    if let s = value as? String { return Int(s) }
+    return nil
   }
 
   override func serviceExtensionTimeWillExpire() {

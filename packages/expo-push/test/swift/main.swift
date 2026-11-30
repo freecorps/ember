@@ -1,5 +1,6 @@
 // Test driver for ios/EmberNotificationService/EmberPushCrypto.swift on macOS (test/swift.test.ts builds and runs it):
-// reads { "keys": <stored key JSON string>, "cases": [{ "userInfo": {...} }] } and prints one JSON result per case.
+// reads { "keys": <stored key JSON string>, "cases": [{ "userInfo": {...}, "now"?, "maxAgeSec"?, "skewSec"? }] } and
+// prints one JSON result per case. With `now`, the opened content must also pass `isFresh` (the NSE's check).
 import Foundation
 
 let input = try! JSONSerialization.jsonObject(with: try! Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))) as! [String: Any]
@@ -13,6 +14,11 @@ for c in input["cases"] as! [[String: Any]] {
   }
   do {
     let o = try EmberPushCrypto.open(envelope: envelope, keys: keys)
+    if let now = c["now"] as? Int {
+      let maxAge = c["maxAgeSec"] as? Int ?? 300
+      let skew = c["skewSec"] as? Int ?? 60
+      guard EmberPushCrypto.isFresh(o, maxAgeSec: maxAge, skewSec: skew, now: now) else { throw EmberPushError.staleContent }
+    }
     var r: [String: Any] = ["iat": o.iat]
     if let t = o.title { r["title"] = t }
     if let s = o.subtitle { r["subtitle"] = s }

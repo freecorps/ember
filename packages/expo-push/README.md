@@ -28,7 +28,7 @@ npm install @freecorps/ember-expo-push @freecorps/ember-react-native
 plugins: [
   "expo-secure-store",
   "expo-notifications",
-  ["@freecorps/ember-expo-push", { /* appGroup, apsEnvironment, timeSensitive, deploymentTarget */ }],
+  ["@freecorps/ember-expo-push", { /* appGroup, apsEnvironment, timeSensitive, deploymentTarget, maxAgeSec, skewSec */ }],
 ],
 ios: { bundleIdentifier: "com.acme.mail" },
 android: { package: "com.acme.mail", googleServicesFile: process.env.GOOGLE_SERVICES_JSON ?? "./google-services.json" },
@@ -64,6 +64,7 @@ if (r.status === "granted") {
 | `timeSensitive` | `true` | Adds `com.apple.developer.usernotifications.time-sensitive`, needed for `urgency: "high"`. EAS cannot enable it with an App Store Connect API key (see `@freecorps/ember-push`, "Real-device testing"); `false` if the app never sends `high` |
 | `deploymentTarget` | `16.4` | The extension's minimum iOS version. Decryption needs iOS 17 (CryptoKit HPKE); older devices show the fallback |
 | `keychainService`, `keyName` | `ember.push`, `ember.push.keys.v1` | Where the key lives (must match `ensurePushKey` options if you change them) |
+| `maxAgeSec`, `skewSec` | `300`, `60` | The extension's replay window (Info.plist `EmberPushMaxAgeSec`, `EmberPushSkewSec`): content whose `iat` is older than `maxAgeSec` or more than `skewSec` in the future keeps the fallback text (`EmberPushError.staleContent`), the same rule as `isFreshPush` |
 
 What it generates on iOS:
 - an `EmberNotificationService` app-extension target (bundle id `<bundle id>.EmberNotificationService`), embedded
@@ -89,7 +90,7 @@ Android needs nothing from the plugin.
 **Limits.** A sealed push is confidential, not authenticated: HPKE base mode has no sender key and the server holds the
 device's public key, so the server (or whoever controls it) can forge any notification, or register its own key for a
 device and read what is sealed to it. Do not act on a push's content without checking with the server; refuse stale
-content with `maxAgeSec`. The iOS extension does not check `iat`. Details: `@freecorps/ember-push` README, "Limits".
+content with `maxAgeSec`. The iOS extension checks `iat` the same way (`maxAgeSec`/`skewSec` plugin options). Details: `@freecorps/ember-push` README, "Limits".
 
 ## Verifying the extension (done for this package, macOS + Xcode)
 
