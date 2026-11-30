@@ -29,6 +29,8 @@ export function makeApp(o: { kt?: boolean; directoryMode?: "replicated" | "shard
     },
     kt: {
       orgProof: queryGeneric({ args: { fromSize: v.optional(v.number()) }, handler: (ctx: any, x: any) => e2ee.ktOrgProof(ctx, x.fromSize !== undefined ? { fromSize: x.fromSize } : {}) }),
+      orgConsistency: queryGeneric({ args: { from: v.number(), to: v.number() }, handler: (ctx: any, x: any) => e2ee.ktOrgConsistency(ctx, x.from, x.to) }),
+      userConsistency: queryGeneric({ args: { userId: v.string(), from: v.number(), to: v.number() }, handler: (ctx: any, x: any) => e2ee.ktUserConsistency(ctx, x.userId, x.from, x.to) }),
       userProof: queryGeneric({ args: { userId: v.string(), fromSize: v.optional(v.number()) }, handler: (ctx: any, x: any) => e2ee.ktUserProof(ctx, x.userId, x.fromSize !== undefined ? { fromSize: x.fromSize } : {}) }),
       submission: queryGeneric({ args: { logId: v.string(), fromSize: v.number() }, handler: (ctx: any, x: any) => e2ee.ktSubmission(ctx, x.logId, x.fromSize) }),
       status: queryGeneric({ args: { logId: v.string() }, handler: (ctx: any, x: any) => ctx.runQuery(components.e2ee.kt.status, { logId: x.logId }) }),

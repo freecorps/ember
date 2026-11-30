@@ -412,6 +412,8 @@ defineApp().use(e2eeComponent, { config: { directoryMode: "replicated", kt: { ba
 
 // App functions serve the proofs (in the org's shard; the directory's log where the directory is written)
 export const orgProof = query({ shard: { org: fromAuth("org") }, args: { fromSize: v.optional(v.number()) }, handler: (ctx, a) => e2ee.ktOrgProof(ctx, a) });
+// ...and the consistency proofs a quorum of witnesses (or gossip) joins two heads with: the org's log, members only
+export const orgConsistency = query({ shard: { org: fromAuth("org") }, args: { from: v.number(), to: v.number() }, handler: (ctx, a) => e2ee.ktOrgConsistency(ctx, a.from, a.to) });
 
 // Client
 import { httpWitness, orgLogId, verifyOrgWithKt } from "@freecorps/ember-e2ee/kt";
@@ -464,7 +466,8 @@ const witness = quorumWitness(
     { id: "w1", witness: httpWitness(url1, { witnessKey: w1PublicKey, witnessId: "w1" }), key: w1PublicKey },
     { id: "w2", witness: httpWitness(url2, { witnessKey: w2PublicKey, witnessId: "w2" }), key: w2PublicKey },
   ],
-  { threshold: 2, getConsistency: (logId, from, to) => client.query(api.kt.consistency, { logId, from, to }) },
+  // This org's log (the app's `orgConsistency` above; `e2ee.ktUserConsistency` serves the directory's)
+  { threshold: 2, getConsistency: (_logId, from, to) => client.query(api.kt.orgConsistency, { from, to }) },
 );
 // ...or the witnesses' cosignatures the server bundles with the proofs (no witness reached)
 await verifyOrgWithKt(links, { orgId }, { bundle, logId, verificationMode: "strict", cosigners: [{ id: "w1", key: w1PublicKey }, { id: "w2", key: w2PublicKey }], cosigThreshold: 2 });
@@ -478,7 +481,7 @@ defineApp({
     }),
   },
 });
-const g = createKtGossip(client, { logId, getSth: () => pinnedSth, getConsistency: (from, to) => ..., onSplitView: (e) => alertUser(e) });
+const g = createKtGossip(client, { logId, getSth: () => pinnedSth, getConsistency: (from, to) => client.query(api.kt.orgConsistency, { from, to }), onSplitView: (e) => alertUser(e) });
 
 // Operator: put blocked entities back in the queue once the configuration is fixed (also the dashboard's "Unblock & retry")
 await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });

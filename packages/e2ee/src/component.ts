@@ -2540,6 +2540,20 @@ export class E2ee {
   }
 
   /**
+   * A consistency proof between two sizes of this org's log (`kt.consistency`): what `quorumWitness`'s
+   * `getConsistency` and gossip's ask to join two heads. Members only (`actor`); call it in the org's shard.
+   */
+  ktOrgConsistency(ctx: HelperCtx, from: number, to: number): unknown {
+    const { orgId } = this.actor(ctx);
+    return ctx.runQuery(this.component.kt.consistency, { logId: orgLogId(orgId), from, to });
+  }
+
+  /** A consistency proof between two sizes of the directory's log holding `userId` (where `ktUserProof` is served). */
+  ktUserConsistency(ctx: Pick<HelperCtx, "runQuery">, userId: string, from: number, to: number): unknown {
+    return ctx.runQuery(this.component.kt.consistency, { logId: directoryLogId(this.options.directoryMode ?? "replicated", userId), from, to });
+  }
+
+  /**
    * A submission for a witness from `fromSize` (its `highestSth.treeSize`): self-authenticating, relay it as is. FOR
    * THE RELAY ONLY (an internal function or action, the install's `kt.submit`): an org log's submission carries the
    * org's chain (members, keys), which only members and the witness should read. Never expose it to clients.

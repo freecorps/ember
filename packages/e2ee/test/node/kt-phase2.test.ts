@@ -11,6 +11,7 @@ import { KT_LIMITS, ktLinkCost, ktWitnessPolicy, type KtProofBundle, type KtSubm
 import { hex } from "../../src/crypto/bytes.ts";
 import { linkRef, signingKeyId } from "../../src/sigchain.ts";
 import { KT_COSIG_MAX_AGE_MS, signWitnessCosig, verifyWitnessCosig } from "../../src/kt/sth.ts";
+import { verifyMerkleConsistency } from "../../src/kt/merkle.ts";
 import { verifyUserWithKt } from "../../src/kt/verify.ts";
 import { createReferenceWitness, memoryWitnessStorage, sqlWitnessStorage, witnessHttpHandler, type KeyTransparencyWitness, type WitnessSql } from "../../src/kt/witness.ts";
 
@@ -854,4 +855,27 @@ describe("the review of PR #208, third round (the component)", () => {
     });
     await expect(status(dup)).rejects.toThrow();
   });
+});
+
+describe("the review of PR #208, fourth round (the component)", () => {
+  it("the app serves consistency proofs: the directory's log to anyone, an org's log to its members only", async () => {
+    const w = await world();
+    const [ana] = await users(w, ["ana"]);
+    await w.t.finishScheduled();
+    await users(w, ["bob"]);
+    await w.t.finishScheduled();
+    const small = ((await w.t.query(w.api.kt.rawSubmission, { a: { logId: "users", fromSize: 0, maxEpochs: 1 } }, GLOBAL)) as KtSubmission).sth;
+    const big = ((await w.t.query(w.api.kt.userProof, { userId: "bob" }, GLOBAL)) as KtProofBundle).sth;
+    expect(big.treeSize).toBeGreaterThan(small.treeSize);
+    const proof = (await w.t.query(w.api.kt.userConsistency, { userId: "bob", from: small.treeSize, to: big.treeSize }, GLOBAL)) as Uint8Array[];
+    expect(verifyMerkleConsistency(small.treeSize, big.treeSize, small.logRoot, big.logRoot, proof)).toBe(true);
+    // The org's log: its members.
+    await w.t.syncReplicas();
+    await as(w, "ana").mutation(w.api.chain.appendOrg, { link: makeOrg("acme", ana!).chain[0] }, ORG);
+    await w.t.finishScheduled();
+    const size = ((await w.t.query(w.api.kt.status, { logId: "org:acme" }, ORG)) as { treeSize: number }).treeSize;
+    expect(size).toBeGreaterThan(0);
+    expect(Array.isArray(await as(w, "ana").query(w.api.kt.orgConsistency, { from: size, to: size }, ORG))).toBe(true);
+    await expect(as(w, "eve").query(w.api.kt.orgConsistency, { from: size, to: size }, ORG)).rejects.toThrow();
+  }, 60_000);
 });
