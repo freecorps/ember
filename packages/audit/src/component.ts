@@ -291,7 +291,14 @@ async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
     if (put === null) continue;
     writtenEtag = put?.etag;
     // `put` resolved: the object is written (R2 writes are atomic and strongly consistent).
-    const r = (await ctx.runMutation(commitRef, { id: batch._id, bytes: body.byteLength, count: rows.length, gen })) as { deleted: number; more: boolean; stale?: boolean };
+    const r = (await ctx.runMutation(commitRef, { id: batch._id, bytes: body.byteLength, count: rows.length, gen })) as { deleted: number; more: boolean; stale?: boolean; gone?: boolean };
+    if (r.gone) {
+      // Another run archived the batch after our read, and a delete purge then removed its object and its batch
+      // (CodeRabbit, #207): the key was absent again, so our create-only `put` published the snapshot read before the
+      // purge. Removed again, only if it is still ours (`etagMatches`; every write's bytes are unique, `gzipNdjson`).
+      await dropOwnWrite(bucket, batch, ctx.shard, writtenEtag);
+      return { batch: batch._id, key: batch.key, archived: 0, deleted: 0, more: false, skippedPut: true };
+    }
     // A purge ran since the read: what was just written may hold rows as they were before it. Read them again.
     if (r.stale) continue;
     return { batch: batch._id, key: batch.key, archived: rows.length, deleted: r.deleted, more: r.more, skippedPut: false };
@@ -310,6 +317,22 @@ async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
       .catch(() => {});
   }
   throw new EmberError("StorageError", "audit: purges kept running while this batch was archived; it stays pending and the next run archives it");
+}
+
+/**
+ * Removes what this run wrote under a batch's key whose batch is gone: rewritten empty only over our own etag (the
+ * fence: never another writer's object), then deleted when the bucket can (no batch row is left to commit to it).
+ */
+async function dropOwnWrite(bucket: R2BucketLike, batch: Batch, shard: string, etag: string | undefined): Promise<void> {
+  if (etag === undefined) return;
+  const fenced = await bucket
+    .put(batch.key, await gzipNdjson([]), {
+      httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+      customMetadata: { count: "0", firstAt: String(batch.firstAt), lastAt: String(batch.lastAt), batch: batch._id, shard, [GEN_META]: "-1" },
+      onlyIf: { etagMatches: etag },
+    })
+    .catch(() => null);
+  if (fenced !== null && bucket.delete) await bucket.delete(batch.key);
 }
 
 /** How `redactTable` / `scrubArchives` purge a table's history: redact its fields in place, or delete its rows. */
@@ -361,15 +384,28 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 type ScrubOne = { changed: number; rewritten: boolean; removed: boolean };
 
 /**
- * One archive under its lease: read, purge `table`'s rows, write back only over the version read (`etagMatches`), and
- * its batch row updated. A write that loses (another scrub from another shard, a re-archived batch) reads again.
+ * One archive under its lease: read, purge `table`'s rows, write back only over the version read (`etagMatches`). A
+ * write that loses (another scrub from another shard, a re-archived batch) reads again.
+ *
+ * The batch row (in the shard that archived it) is updated BEFORE the R2 change (CodeRabbit, #207): a failed update
+ * leaves the object as it was, so the next purge lists it again and repairs both; the other order would leave a
+ * stale row (a count, a size, a Read on a removed object) that no later scrub revisits, since the object no longer
+ * needs one. A row ahead of its object (the R2 change failed after it) is caught up by the purge run again.
  */
 async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: string, mode: PurgeMode, fields: ReadonlySet<string>): Promise<ScrubOne> {
+  let synced = false;
   for (let attempt = 0; attempt < SCRUB_PUT_TRIES; attempt++) {
     const obj = await bucket.get(key);
     if (!obj) return { changed: 0, rewritten: false, removed: false };
     const meta = obj.customMetadata ?? (await bucket.head(key))?.customMetadata ?? {};
-    const before = (await gunzipNdjson(await obj.arrayBuffer())) as AuditEntry[];
+    const raw = await obj.arrayBuffer();
+    const before = (await gunzipNdjson(raw)) as AuditEntry[];
+    const sync = async (count: number, bytes: number, removed: boolean) => {
+      if (!meta.batch) return;
+      const target = meta.shard && meta.shard !== ctx.shard ? ctx.onShard(meta.shard) : ctx;
+      await target.runMutation(archiveScrubbedRef, { batch: meta.batch, count, bytes, removed });
+      synced = true;
+    };
     let changed = 0;
     const after: AuditEntry[] = [];
     for (const r of before) {
@@ -377,10 +413,14 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       if (x.changed) changed++;
       if (x.row) after.push(x.row);
     }
-    if (!changed) return { changed: 0, rewritten: false, removed: false };
-    let bytes = 0;
+    if (!changed) {
+      // A write of ours lost and the winner left nothing to purge: the row follows the object as it is.
+      if (synced) await sync(before.length, raw.byteLength, false);
+      return { changed: 0, rewritten: false, removed: false };
+    }
     const removed = !after.length && !!bucket.delete;
     if (removed) {
+      await sync(0, 0, true);
       if (obj.etag !== undefined) {
         // R2 `delete` has no conditional precondition: fence against a concurrent rewrite first via conditional `put`
         // matching the etag we read. If another writer changed `key` since our `get`, `put` returns `null` and we retry
@@ -395,6 +435,7 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       await bucket.delete!(key);
     } else {
       const body = await gzipNdjson(after);
+      await sync(after.length, body.byteLength, false);
       const put = await bucket.put(key, body, {
         httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
         customMetadata: { ...meta, count: String(after.length) },
@@ -402,11 +443,6 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       });
       // R2 resolves a conditional put that lost to `null`: someone wrote this archive since the read. Read it again.
       if (put === null) continue;
-      bytes = body.byteLength;
-    }
-    if (meta.batch) {
-      const target = meta.shard && meta.shard !== ctx.shard ? ctx.onShard(meta.shard) : ctx;
-      await target.runMutation(archiveScrubbedRef, { batch: meta.batch, count: after.length, bytes, removed });
     }
     return { changed, rewritten: !removed, removed };
   }
@@ -523,13 +559,16 @@ export const functions = {
     /**
      * Deletes a batch's rows once its object exists; idempotent (a batch already archived does nothing). `gen`: the
      * purge generation the object's rows were read under; another one now (a purge ran since) deletes nothing and
-     * answers `stale` (#207).
+     * answers `stale` (#207). A batch that no longer exists answers `gone` (#207): what the caller just wrote under its
+     * key archives nothing (the batch's archive was removed by a purge) and is removed again.
      */
     commit: internalMutation({
       args: { id: v.id("batches"), bytes: v.number(), count: v.optional(v.number()), gen: v.optional(v.number()) },
       handler: (ctx, a) => {
         const b = ctx.db.get(a.id);
-        if (!b || b.state !== "pending") return { deleted: 0, more: false };
+        // Gone: archived by another run, then removed with its object by a delete purge (`archiveScrubbed`).
+        if (!b) return { deleted: 0, more: false, gone: true };
+        if (b.state !== "pending") return { deleted: 0, more: false };
         if (a.gen !== undefined && a.gen !== purgeGenOf(ctx)) return { deleted: 0, more: false, stale: true };
         let deleted = 0;
         for (const id of b.ids ?? []) {
@@ -655,7 +694,10 @@ export const functions = {
         return null;
       },
     }),
-    /** An archive `scrubArchives` rewrote (or removed): its batch row, when this shard archived it. */
+    /**
+     * An archive `scrubArchives` is about to rewrite (or remove): its batch row, when this shard archived it. Called
+     * before the R2 change and again after a write that lost, so it is idempotent (#207).
+     */
     archiveScrubbed: internalMutation({
       args: { batch: v.string(), count: v.number(), bytes: v.number(), removed: v.boolean() },
       handler: (ctx, a) => {

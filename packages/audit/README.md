@@ -81,7 +81,10 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > Purges and archiving run safely side by side: an archive written from rows read before a purge of its shard is
 > written again from the purged rows before they are deleted (the purge generation, `purgeGen` in the object's
 > metadata), and two purges of different tables over one archive take turns (a lease per archive, and R2's
-> conditional `put` on the etag read, so neither brings back what the other removed).
+> conditional `put` on the etag read, so neither brings back what the other removed). Every archive write has its own
+> bytes (a nonce in the gzip header), so an etag names one write even for the same rows. An archive run whose batch
+> was archived by another run and then removed by a delete purge removes again what it wrote under that key. A batch
+> row is updated before its archive is rewritten or removed, so a failed update leaves the archive for the next run.
 
 ## Reading
 

@@ -550,6 +550,81 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(encodeJson(await archived())).not.toContain("DEL-ME");
   });
 
+  test("#207: a delayed archive never recreates a key a delete purge removed (its batch is gone: its own write is removed again)", async () => {
+    let other: (() => Promise<unknown>) | null = null;
+    const { ember, bucket, internal, archived } = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        delete: b.delete.bind(b),
+        // Action A read the rows (in clear) and saw no object; before its create-only put, Action B archives and
+        // commits the batch and a delete purge removes the object and its batch: the key is absent again.
+        put: async (k: string, body: Uint8Array, opts: never) => {
+          const run = other;
+          other = null;
+          if (run) await run();
+          return b.put(k, body, opts);
+        },
+      }),
+    });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "SALARY-RECREATED" });
+    await ember.advance(2 * DAY);
+    other = async () => {
+      expect(await internal("archive")).toMatchObject({ archived: 1, deleted: 1 });
+      expect(await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true })).toMatchObject({ archives: { removed: 1 } });
+      expect(bucket.objects.size).toBe(0);
+    };
+    expect(await internal("archive")).toMatchObject({ archived: 0, deleted: 0, skippedPut: true });
+    expect(bucket.objects.size).toBe(0);
+    expect(encodeJson(await archived())).not.toContain("SALARY");
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: unknown[] };
+    expect(batches.page).toEqual([]);
+  });
+
+  test("#207: the batch row is updated before the R2 change (a failed update leaves the archive to the next run, never a stale row behind it)", async () => {
+    const seen: Array<{ op: string; rows: number[] }> = [];
+    let ember!: ReturnType<typeof purgeSetup>["ember"];
+    const batchCounts = async () => ((await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: Array<{ count: number }> }).page.map((x) => x.count);
+    let watch = false;
+    const w = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        // What the batch rows say at the moment R2 is changed.
+        put: async (k: string, body: Uint8Array, opts: never) => {
+          if (watch) seen.push({ op: "put", rows: await batchCounts() });
+          return b.put(k, body, opts);
+        },
+        delete: async (k: string) => {
+          if (watch) seen.push({ op: "delete", rows: await batchCounts() });
+          return b.delete(k);
+        },
+      }),
+    });
+    ember = w.ember;
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "SALARY-A" });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-A" });
+    await ember.advance(2 * DAY);
+    await w.internal("archive");
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m2", secret: "SALARY-B" });
+    await ember.advance(2 * DAY);
+    await w.internal("archive");
+    expect(await batchCounts()).toEqual([1, 2]);
+    watch = true;
+    expect(await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true })).toMatchObject({ archives: { rewritten: 1, removed: 1 } });
+    // The rewrite (2 → 1 row) and the removal (its fence and its delete) each found their batch row already updated.
+    expect(seen).toEqual([
+      { op: "put", rows: [1, 1] },
+      { op: "put", rows: [1] },
+      { op: "delete", rows: [1] },
+    ]);
+    expect(encodeJson(await w.archived())).not.toContain("SALARY");
+  });
+
   test("#207: R2 etags are the MD5 of the bytes (the fake as R2): every archive write still gets its own etag", async () => {
     const b = memoryBucket();
     const rows = [{ table: "mail", docId: "m", op: "log", actor: "a", at: 1 }];
