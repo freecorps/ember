@@ -148,8 +148,9 @@ returns `error` too). `retry` of a turn already sealed is refused (returns false
 client opens it and sends it again; a turn still in clear retries as usual and is sealed when it ends. Every run seals
 **every** finished message of the thread still in clear, not only its own turn, but never a turn still running (its
 prompt is what its next step reads) nor the thread's last turn while nothing answered it yet (`saveMessage`, then
-`sendMessage` without a prompt: it is sealed once answered), and `assistant.abort` schedules one more run to seal an
-aborted turn. A saved message is a turn of its own that only a generation step answers, whatever its `role` (a
+`sendMessage` without a prompt: it is sealed once answered), and `assistant.abort` schedules one run of **that**
+Agent's action to seal the aborted turns (never the action of a stopped row: a thread can hold rows of an Agent
+without `zeroAccessHistory`, whose action does not seal). A saved message is a turn of its own that only a generation step answers, whatever its `role` (a
 saved `assistant` message too). One call seals at most 1,000 messages (20 batches of 50), newest turn first. A batch
 also stops at 8 MiB of plaintext to seal (always at least one message), so 50 rows of 2 MiB never sit in one isolate.
 Each batch reads at most 51 candidate rows not sealed yet (index `by_thread_seal` over `sealedAt`, in pages of 8),
@@ -171,7 +172,9 @@ sealed to the thread's key.
 A row that cannot be sealed (see **Size** below: too large sealed, or file ids an envelope cannot bind) is **dropped,
 irreversibly**: its text, parts (but its file parts) and `error` are deleted, not moved anywhere. Turning
 `zeroAccessHistory` off again does not bring them back (nor does it unseal what was sealed: only a client with the
-scope's private key opens it). Export or trim such threads before you turn it on if their content matters.
+scope's private key opens it). A first run that succeeds proves nothing: during the `by_thread_seal` backfill (the
+deploy that adds it) a run seals nothing and succeeds, and a later run, once the index is ready, can then drop
+content. Export or trim such threads before you turn it on if their content matters.
 
 **Size.** A sealed row holds the canonical JSON of its content (`encodeJsonStable`: quotes, backslashes and newlines
 double, control characters take six bytes) plus the envelope (about 3 KB). It must fit the 2 MiB document limit, and
@@ -206,8 +209,14 @@ plain text (it is in `text` and in its text part), or about 1.4 MB of quotes. Wi
   gives the model no context;
 - the `seal` hook runs once per message. A message it cannot seal (it throws, or returns anything but an `hpke-*`
   envelope for the thread's key: mode, scope, epoch, and `files` exactly the message's file ids) stays in clear alone.
-  The call goes on past it (it is not offered to the hook again in that call; at most 50 such messages per call), the
-  rest of the thread is written, and the action then fails with the hook's error.
+  The call goes on past it (it is not offered to the hook again in that call), the rest of the thread is written, and
+  the action then fails with the hook's error (also when the component's write of that batch then fails: the hook's
+  failure is reported first). **Limit:** that list belongs to one call and is not kept on the row. A call stops after
+  the batch in which more than 50 messages failed, and every call starts with an empty list. So while the hook keeps
+  failing on the same newer messages (51 to 100 of them, depending on how batches split: 50 messages or 8 MiB), the
+  older sealable messages behind them stay in clear. A hook that fails on every message (the key service down) seals
+  nothing until it is fixed either way. The hook gets a copy of `files`: its envelope is checked against the
+  message's own ids.
 
 **Seeing failures.** Every sealing failure is logged with the prefix `agent: zero-access seal failed`, and passed to
 `zeroAccessHistory({ key, onSealError })` as `{ reason: "hook" | "component" | "too-large" | "files", error, threadId?, messageIds }`
@@ -227,8 +236,13 @@ Limits:
   RUN_EXPIRED`, the streamed text kept) and then seals them. Until then (up to `maxRunMs`, then the next pass) that
   turn is in clear. Keep `maxRunMs` above your longest run (all its steps and tool calls): a live run past it loses
   its steps. `assistant.abort` seals it at once;
+- **a step whose generation never starts** (its job's last attempt failed before the run started) stays `pending`.
+  The same pass aborts it (`RUN_EXPIRED`) and seals its turn once the scheduler says its job ended without starting
+  it (`failed`, `success` or `canceled`), or, when the scheduler no longer knows the job (past its retention), once the
+  row is older than `maxRunMs` + `PENDING_GRACE_MS` (1 hour). A step still queued is never touched;
 - a seal that fails after the generation failed is logged and never replaces the generation's error (a step failure the
-  agent records without throwing counts as failed too: a model error saved by `fail`, a step refused as too large); after a
+  agent records without throwing counts as failed too: a model error saved by `fail`, a step refused as too large, a
+  step `start` failed, such as `contextOptions.searchOtherMessages` on an install without search); after a
   successful generation only an error of your `zeroAccessHistory` hooks (`key`, `seal`) is the action's (a hook that
   throws a non-object is wrapped in an `Error` with it as `cause`), and one of
   the component's own query or mutation (a read limit, a lost RPC) is logged: a failure that would repeat on every run
