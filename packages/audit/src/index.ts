@@ -20,6 +20,7 @@ import type { FunctionReference, PaginationResult } from "@freecorps/ember-serve
 import type { AuditEntry, AuditOp } from "./component.ts";
 import { gunzipNdjson, type R2BucketLike } from "./archive.ts";
 import { auditDiff, type DiffOptions } from "./diff.ts";
+import { e2eeAuditRedactor } from "./e2ee.ts";
 
 export {
   audit,
@@ -37,6 +38,7 @@ export {
   type AuditOp,
 } from "./component.ts";
 export { auditDiff, capDiff, DEFAULT_MAX_DIFF_BYTES, MAX_DIFF_BYTES, REDACTED, TRUNCATED, type Diff, type DiffOptions, type DiffResult, type FieldChange } from "./diff.ts";
+export { e2eeAuditRedactor, e2eeAuditSummary, isE2eeSystemField, summarizeEnvelopes, type E2eeAuditOptions, type E2eeAuditSummary } from "./e2ee.ts";
 export { archiveKey, gunzipNdjson, gzipNdjson, ndjsonStream, type R2BucketLike } from "./archive.ts";
 
 type RecordArgs = { table: string; docId: string; op: "insert" | "update" | "delete"; diff: unknown; truncated?: boolean; omitted?: number };
@@ -93,24 +95,43 @@ export type AuditChange =
   | { id: unknown; operation: "delete"; oldDoc: object; newDoc: null };
 export type AuditTrigger = (ctx: SyncWriteCtx, change: AuditChange) => void;
 
+/** `TRIGGER_BIND` of `@freecorps/ember-server` (`Symbol.for`, so no runtime import): the engine passes the table's manifest. */
+const TRIGGER_BIND = Symbol.for("ember.trigger.bind");
+
 /**
  * Triggers for `defineTriggers` that write one audit row per write of each listed table, in the mutation's
  * transaction (a mutation that fails leaves none). Updates that change no audited field write nothing. To keep other
  * triggers on the same table, list both: `users: [auditTrigger, myTrigger]` (`auditTriggers(...).users`).
+ *
+ * An `.e2ee()` table gets `e2eeAuditRedactor` by itself (its encrypted fields from the schema's manifest, given by the
+ * engine when it resolves the triggers): its encrypted fields are never recorded, not even from a plaintext document
+ * of an "optional" table, and envelopes nested in any value become summaries. History written BEFORE a table was
+ * declared `.e2ee()` (or before this version) stays in the audit rows and their R2 archives: see the README.
  */
 export function auditTriggers<const T extends string>(component: AuditComponentApi, o: AuditTriggersOptions<T>): { [K in T]: AuditTrigger } {
   const out = {} as { [K in T]: AuditTrigger };
   for (const table of Object.keys(o.tables) as T[]) {
     const spec = o.tables[table];
     const opts: DiffOptions & { ops?: ReadonlyArray<string> } = spec === true ? {} : spec;
-    const diffOpts: DiffOptions = { ...(opts.fields ? { fields: opts.fields } : {}), ...(opts.ignore ? { ignore: opts.ignore } : {}), ...(opts.redact ? { redact: opts.redact } : {}), ...(o.maxDiffBytes !== undefined ? { maxBytes: o.maxDiffBytes } : {}) };
-    out[table] = (ctx, change) => {
+    const diffOpts: DiffOptions = { ...(opts.fields ? { fields: opts.fields } : {}), ...(opts.ignore ? { ignore: opts.ignore } : {}), ...(opts.redact ? { redact: opts.redact } : {}), ...(opts.envelopes ? { envelopes: true } : {}), ...(o.maxDiffBytes !== undefined ? { maxBytes: o.maxDiffBytes } : {}) };
+    const make = (d0: DiffOptions): AuditTrigger => (ctx, change) => {
       if (opts.ops && !opts.ops.includes(change.operation)) return;
-      const d = auditDiff(change.oldDoc as Record<string, unknown> | null, change.newDoc as Record<string, unknown> | null, diffOpts);
+      const d = auditDiff(change.oldDoc as Record<string, unknown> | null, change.newDoc as Record<string, unknown> | null, d0);
       if (!d) return;
       const args: RecordArgs = { table, docId: String(change.id), op: change.operation, diff: d.diff, ...(d.truncated ? { truncated: true } : {}), ...(d.omitted ? { omitted: d.omitted } : {}) };
       ctx.runMutation(component.lib.record, args);
     };
+    const trigger = make(diffOpts);
+    // An `.e2ee()` table: its encrypted fields redacted and nested envelopes summarized, whatever the app listed.
+    Object.defineProperty(trigger, TRIGGER_BIND, {
+      value: (tm: { e2ee?: { fields?: readonly string[] } } | undefined): AuditTrigger => {
+        const fields = tm?.e2ee?.fields;
+        if (!Array.isArray(fields)) return trigger;
+        const r = e2eeAuditRedactor({ fields, ...(diffOpts.redact ? { redact: diffOpts.redact } : {}) });
+        return make({ ...diffOpts, redact: r.redact, envelopes: true });
+      },
+    });
+    out[table] = trigger;
   }
   return out;
 }

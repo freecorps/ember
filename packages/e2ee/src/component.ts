@@ -68,6 +68,7 @@
  */
 import { componentBuilders, defineComponent, defineErrors, defineSchema, defineTable, v, type FunctionReference } from "@freecorps/ember-server";
 import { encodeJsonStable, type JSONValue } from "@freecorps/ember-values";
+import * as dash from "./dashboard.ts";
 import { betterAuthOrgId, betterAuthRole, DEFAULT_ADMIN_ROLES, hasRole, rolesOf } from "./auth.ts";
 import { constantTimeEqual, type Bytes } from "./crypto/bytes.ts";
 import { LEGACY_PROOF_LATER, legacyProofFrom, legacyProofTree, type LegacyProofTree } from "./legacy-import.ts";
@@ -165,7 +166,11 @@ const schema = defineSchema({
       .index("by_item", ["orgId", "itemShard", "itemTable", "itemId", "grantsVersion"])
       .index("by_target", ["orgId", "target", "gid"]),
     /** Members Better Auth removed (or demoted) whose `remove_member` / epoch rotation an admin still has to sign. */
-    pending_revocations: defineTable({ orgId: v.string(), userId: v.string(), reason: v.string(), at: v.number(), resolvedSeq: v.optional(v.number()) }).index("by_user", ["orgId", "userId"]),
+    pending_revocations: defineTable({ orgId: v.string(), userId: v.string(), reason: v.string(), at: v.number(), resolvedSeq: v.optional(v.number()) })
+      .index("by_user", ["orgId", "userId"])
+      // The dashboard's count and list of the ones still pending (`resolvedSeq` absent): resolved rows are never
+      // deleted, so a filter over the table would scan all of them (PR 8 re-check S1). Additive (createIndex).
+      .index("by_resolved", ["resolvedSeq"]),
     /**
      * One data migration of one table in this shard (PR 7, `migrations.ts`, `ember e2ee migrate`): `kind` is the
      * direction, `state` running / paused / canceled / done / failed, `run` the step token (a step of an older run
@@ -790,7 +795,7 @@ const stripSystem = (r: Row | null): Record<string, unknown> | null => {
   return rest;
 };
 
-const { query, mutation } = componentBuilders<typeof schema, E2eeConfig>();
+const { query, mutation, internalQuery } = componentBuilders<typeof schema, E2eeConfig>();
 const vVaultSlot = v.object({ slot: v.string(), kind: v.string(), data: v.bytes(), updatedAt: v.number() });
 const VAULT_ERRORS = { forbidden, badRequest, conflict };
 
@@ -2020,11 +2025,23 @@ export const functions = {
   },
 };
 
+/** The dashboard screen's read-only queries (PR 8, `dashboard.ts`): never a key, the server's own reading only. */
+const dashboardFunctions = {
+  overview: internalQuery({ args: {}, handler: (ctx) => dash.overview(ctx) }),
+  chains: internalQuery({ args: {}, handler: (ctx) => dash.chains(ctx) }),
+  scopes: internalQuery({ args: {}, handler: (ctx) => dash.scopes(ctx) }),
+  directory: internalQuery({ args: {}, handler: (ctx) => dash.directory(ctx) }),
+  revocations: internalQuery({ args: {}, handler: (ctx) => dash.revocations(ctx) }),
+  kt: internalQuery({ args: {}, handler: (ctx) => dash.kt(ctx) }),
+  migrations: internalQuery({ args: {}, handler: (ctx) => dash.migrations(ctx) }),
+};
+
 export const e2eeComponent = defineComponent({
   name: "e2ee",
   schema,
   config: configValidator,
-  functions,
+  functions: { ...functions, dashboard: dashboardFunctions },
+  dashboard: dash.e2eeDashboardSpec(dashboardFunctions),
 });
 
 // ------------------------------------------------------------------------------------------------ helper

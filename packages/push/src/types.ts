@@ -90,6 +90,12 @@ export interface PushMessage {
    * must report a call to CallKit for every one, or iOS stops delivering them. Devices without a VoIP token are skipped.
    */
   voip?: boolean;
+  /**
+   * Sender → device E2EE (`@freecorps/ember-push/sender` `sealForDevices`): envelopes the SENDER sealed, keyed by the
+   * device key id (`pushKeyId`). Direct devices whose key has one get it, the others the fallback text only; the
+   * message's own title / subtitle / body / data are never sent in clear alongside (dropped, the fallback replaces them).
+   */
+  sealedFor?: Record<string, PushEnvelope>;
 }
 
 /** A message for one device token. */

@@ -80,6 +80,11 @@ export const E2EE_INPUT_LABELS = [
   // PR 6 (offline, search)
   "search",
   "offline",
+  // PR 8 (encrypted files, component integrations)
+  "file",
+  "thumbnail",
+  "upload",
+  "range",
 ] as const;
 export type E2eeInputLabel = (typeof E2EE_INPUT_LABELS)[number];
 export const E2EE_INPUT_REASONS = ["length", "type", "format", "range", "mismatch", "reserved", "suite"] as const;
@@ -92,9 +97,9 @@ export type E2eeAadReason = (typeof E2EE_AAD_REASONS)[number];
 export const E2EE_ENVELOPE_REASONS = ["shape", "limit", "payload", "scope", "epoch", "wkm"] as const;
 export type E2eeEnvelopeReason = (typeof E2EE_ENVELOPE_REASONS)[number];
 /** Where authentication failed. */
-export const E2EE_STAGES = ["payload", "wk", "aead", "kem", "hpke", "keybox", "grant", "vault", "pairing", "backup", "search"] as const;
+export const E2EE_STAGES = ["payload", "wk", "aead", "kem", "hpke", "keybox", "grant", "vault", "pairing", "backup", "search", "file"] as const;
 export type E2eeStage = (typeof E2EE_STAGES)[number];
-export const E2EE_UNSUPPORTED_WHAT = ["version", "alg", "wkm", "suite", "kem", "kdf", "aead", "normalization", "prf"] as const;
+export const E2EE_UNSUPPORTED_WHAT = ["version", "alg", "wkm", "suite", "kem", "kdf", "aead", "normalization", "prf", "thumbnail"] as const;
 export type E2eeUnsupportedWhat = (typeof E2EE_UNSUPPORTED_WHAT)[number];
 /** Which internal operation failed (`E2eeCryptoFailed`). */
 export const E2EE_CRYPTO_STAGES = ["aead", "kem", "hpke", "sign", "kdf", "hkdf", "hmac", "hash", "internal", "webauthn"] as const;

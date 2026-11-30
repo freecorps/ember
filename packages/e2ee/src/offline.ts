@@ -77,10 +77,20 @@ function requiredByPrefix(e2ee: E2eeClient): Map<string, readonly string[]> {
   return m;
 }
 
+const isBytesLike = (x: unknown): boolean => x instanceof Uint8Array || (isObj(x) && typeof x.$bytes === "string");
+/**
+ * An `E2eeFileRef` of `/files` (PR 8) in clear: its `key` is the File DEK. Structural (`/files` is not imported here):
+ * `v: 1`, a string `id`, bytes `key` and `fid`, numbers `chunk` and `size`, a string `sha256`.
+ */
+const isFileRef = (x: Record<string, unknown>): boolean =>
+  x.v === 1 && typeof x.id === "string" && isBytesLike(x.key) && isBytesLike(x.fid) && typeof x.chunk === "number" && typeof x.size === "number" && typeof x.sha256 === "string";
+
 /**
  * Throws `E2eeInvalidInput { offline }` when `value` holds plaintext the storage must never see: a document the
- * plugin decrypted (`e2eeMeta(doc).encrypted`), or an object whose `_id` names a `"required"` table of the manifest
- * that carries one of its encrypted fields in clear.
+ * plugin decrypted (`e2eeMeta(doc).encrypted`), an object whose `_id` names a `"required"` table of the manifest
+ * that carries one of its encrypted fields in clear, or an encrypted file's reference (`E2eeFileRef`, with its File
+ * DEK) anywhere, under any field name: inside a sealed document it is ciphertext, so one in clear was copied out of
+ * a decrypted one.
  */
 export function assertNoPlaintext(e2ee: E2eeClient, value: unknown, depth = 0): void {
   if (depth > 1024) throw invalidInput("offline", "range");
@@ -89,7 +99,7 @@ export function assertNoPlaintext(e2ee: E2eeClient, value: unknown, depth = 0): 
     return;
   }
   if (!isObj(value)) return;
-  if (e2eeMeta(value)?.encrypted === true) throw invalidInput("offline", "mismatch");
+  if (e2eeMeta(value)?.encrypted === true || isFileRef(value)) throw invalidInput("offline", "mismatch");
   const id = value._id;
   if (typeof id === "string") {
     const at = id.lastIndexOf("_");

@@ -16,6 +16,7 @@ import { DurableObject } from "cloudflare:workers";
 import { createReferenceWitness, sqlWitnessStorage, witnessHttpHandler } from "../../src/kt/witness.ts";
 import { KT_IDP_KEYS } from "./kt-fixtures.ts";
 import { pairingChannel } from "../../src/pairing.ts";
+import { e2eeFileRefValidator } from "../../src/files.ts";
 
 export { Shard } from "@freecorps/ember-runtime";
 
@@ -42,6 +43,8 @@ export const schema = defineSchema({
   shards: { org: defineShard({ key: v.string() }) },
   tables: {
     messages: defineTable({ subject: v.string(), body: v.string() }).e2ee({ mode: "required", scope: "org", fields: ["subject", "body"] }),
+    /** PR 8 (files.test.ts): a document holding an encrypted file's reference (its id lands in `_e2ee.files`). */
+    docs: defineTable({ title: v.string(), file: e2eeFileRefValidator }).e2ee({ mode: "required", scope: "org", fields: ["title", "file"] }),
   },
 });
 
@@ -85,6 +88,15 @@ export const functions = {
   vault: {
     slots: q((ctx) => e2ee.vaultSlots(ctx)),
     put: m((ctx, a) => e2ee.putVaultSlots(ctx, a.slots as never), { slots: any }),
+  },
+  files: {
+    generateUploadUrl: m((ctx, a) => (ctx as unknown as { storage: { generateUploadUrl(o: unknown): unknown } }).storage.generateUploadUrl(a), { contentType: any, size: any, sha256: v.optional(v.string()) as unknown as ReturnType<typeof v.any>, multipart: v.optional(v.boolean()) as unknown as ReturnType<typeof v.any> }),
+    insert: m((ctx, a) => (ctx.db as { insert(t: string, d: unknown, o: unknown): unknown }).insert("docs", { _e2ee: a._e2ee }, { id: a.id }), { id: any, _e2ee: any }),
+    remove: m((ctx, a) => (ctx.db as { delete(id: unknown): void }).delete(a.id), { id: any }),
+    get: q((ctx, a) => (ctx.db as { get(id: unknown): unknown }).get(a.id), { id: any }),
+    url: q((ctx, a) => (ctx as unknown as { storage: { getUrl(id: unknown): unknown } }).storage.getUrl(a.id), { id: any }),
+    share: m((ctx, a) => e2ee.share(ctx, { table: "docs", docId: a.docId as string, grant: a.grant as never }), { docId: any, grant: any }),
+    item: q((ctx, a) => e2ee.itemWithGrants(ctx, { shard: a.shard as string, table: "docs", docId: a.docId as string, target: a.target as string }), { shard: any, docId: any, target: any }),
   },
   share: {
     create: m((ctx, a) => e2ee.share(ctx, { table: "messages", docId: a.docId as string, grant: a.grant as never }), { docId: any, grant: any }),

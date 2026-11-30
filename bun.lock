@@ -167,6 +167,7 @@
         "@cloudflare/vitest-plugin": "^1.5.1",
         "@cloudflare/workers-types": "^5.20261104.1",
         "@freecorps/ember-client": "workspace:*",
+        "@freecorps/ember-e2ee": "workspace:*",
         "@freecorps/ember-rate-limit": "workspace:*",
         "@freecorps/ember-react": "workspace:*",
         "@freecorps/ember-runtime": "workspace:*",
@@ -178,10 +179,12 @@
         "wrangler": "^4.157.0",
       },
       "peerDependencies": {
+        "@freecorps/ember-e2ee": "workspace:^",
         "@freecorps/ember-react": "workspace:^",
         "react": ">=18",
       },
       "optionalPeers": [
+        "@freecorps/ember-e2ee",
         "@freecorps/ember-react",
         "react",
       ],
@@ -350,6 +353,15 @@
         "@freecorps/ember-values": "workspace:*",
         "postal-mime": "^4.1.4",
       },
+      "devDependencies": {
+        "@freecorps/ember-e2ee": "workspace:*",
+      },
+      "peerDependencies": {
+        "@freecorps/ember-e2ee": "workspace:^",
+      },
+      "optionalPeers": [
+        "@freecorps/ember-e2ee",
+      ],
     },
     "packages/eslint-plugin": {
       "name": "@freecorps/eslint-plugin-ember",

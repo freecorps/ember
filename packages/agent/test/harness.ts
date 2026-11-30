@@ -2,7 +2,7 @@
 // (as in packages/workflows): mutation jobs run in the engine, action jobs run their handler with an ActionCtx that
 // resolves references like the runtime does. `live()` is a subscription: it re-runs when a commit touches its read
 // set and keeps the size of the patch the protocol would send (vdiff / rowdiff, else the whole value).
-import { checkAccess, composeApp, createEngine, resolveReference, splitFunctionName, type Job } from "@freecorps/ember-server";
+import { checkAccess, composeApp, createEngine, resolveReference, splitFunctionName, type Job, type ScheduledFunction } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { encodeJson, rowDiff, valueDiff } from "@freecorps/ember-values";
 
@@ -13,13 +13,28 @@ export function harness(def: {
   functions: any;
   app: any;
   env?: Record<string, unknown>;
+  /** Engine limits (`createEngine({ limits })`: a lower `documentSize`, say). */
+  limits?: Record<string, number>;
   /** Called before each `ctx.runMutation` of an action: a promise holds that call back (a slow RPC). */
   beforeMutation?: (name: string, args: unknown) => Promise<void> | undefined;
+  /**
+   * Gives the engine a `ctx.scheduler.get` reader over this runner's jobs (as the runtime's `_jobs`): pending until
+   * run, then success or failed (a job runs once here: no retries), canceled. `forgetJob` drops one (past retention).
+   */
+  jobStates?: boolean;
 }) {
   let now = T0;
   const composed = composeApp({ schema: def.schema, functions: def.functions, app: def.app });
   const driver = createNodeSqliteDriver();
-  const engine = createEngine({ schema: composed.schema, functions: composed.functions, driver, now: () => now });
+  const states = new Map<string, { job: Job; at: number; state: ScheduledFunction["state"]; attempts: number }>();
+  const scheduledFunctions = {
+    get: (id: string): ScheduledFunction | null => {
+      const s = states.get(id);
+      return s ? { id, _creationTime: s.at, name: s.job.fn, args: s.job.args, scheduledTime: s.job.runAt, state: s.state, attempts: s.attempts } : null;
+    },
+    list: () => [],
+  };
+  const engine = createEngine({ ...(def.jobStates ? { scheduledFunctions } : {}), schema: composed.schema, functions: composed.functions, driver, now: () => now, ...(def.limits ? { limits: def.limits } : {}) });
   engine.migrate();
   const fns = new Map(Object.entries(composed.functions));
   let jobs: Job[] = [];
@@ -27,6 +42,11 @@ export function harness(def: {
   const commit = (r: { scheduled: Job[]; cancelled: string[]; changes: any[] }) => {
     jobs.push(...r.scheduled);
     jobs = jobs.filter((j) => !r.cancelled.includes(j.id));
+    for (const j of r.scheduled) states.set(j.id, { job: j, at: now, state: { kind: "pending" }, attempts: 0 });
+    for (const id of r.cancelled) {
+      const s = states.get(id);
+      if (s?.state.kind === "pending") s.state = { kind: "canceled" };
+    }
     for (const s of subs) s.onCommit(r.changes);
   };
   /** node:sqlite usage (rows returned / changed) of every mutation and query, by function. */
@@ -65,6 +85,7 @@ export function harness(def: {
       env: def.env ?? {},
       now,
       storage: { getUrl: async (id: string) => `https://files.test/${id}` },
+      shard: "global:main",
     };
   };
   const runAction = async (name: string, args: unknown) => (fns.get(name) as any).handler(ctxFor(name), args);
@@ -74,8 +95,17 @@ export function harness(def: {
       const due = jobs.filter((j) => j.runAt <= now).sort((a, b) => a.runAt - b.runAt)[0];
       if (!due) return i;
       jobs = jobs.filter((j) => j !== due);
-      if (due.kind === "mutation") mutate(due.fn, due.args);
-      else await runAction(due.fn, due.args);
+      const st = states.get(due.id);
+      if (st) st.attempts++;
+      try {
+        if (due.kind === "mutation") mutate(due.fn, due.args);
+        else await runAction(due.fn, due.args);
+        if (st) st.state = { kind: "success" };
+      } catch (e) {
+        // Never prints the thrown value (a cyclic one, a throwing `toString`): the test sees it as thrown.
+        if (st) st.state = { kind: "failed", error: e instanceof Error ? e.message : "thrown" };
+        throw e;
+      }
     }
     throw new Error("tick: too many jobs");
   };
@@ -127,6 +157,7 @@ export function harness(def: {
     tick,
     runAction,
     advance: (ms: number) => (now += ms),
+    forgetJob: (id: string) => states.delete(id),
     live: (fn: string, args: unknown) => {
       const l = new Live(fn, args);
       subs.push(l);

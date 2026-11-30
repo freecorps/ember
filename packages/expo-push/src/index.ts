@@ -15,6 +15,7 @@ export {
   generatePushKeyPair,
   hpkeOpen,
   hpkeSeal,
+  isFreshPush,
   openPushEnvelope,
   parsePushEnvelope,
   pushKeyId,

@@ -56,6 +56,14 @@ signing until their own expiry (at most 5 sign at once; `graceMs: 0` revokes eve
 it reads the secrets again before it signs). Both signatures go space-separated in
 `webhook-signature`, as the Standard Webhooks spec defines, so a receiver holding either secret verifies.
 
+## E2EE payloads
+
+A webhook about an E2EE document never carries plaintext the server does not have. `send` replaces every envelope it
+finds in the payload by `{ encrypted: true, scope, epoch, wkm }` (default `e2ee: "metadata"`), or adds the ciphertext
+with `e2ee: "envelope"` for a receiver that holds the scope's keys (`webhookEnvelope(field)` from `/verify` turns it
+back into an `E2eeEnvelope` for `openEnvelope`). Blind indexes (`_bi_*`) are dropped. Per endpoint: one send per mode
+with `endpointIds`. A payload without envelopes costs nothing more (one substring test).
+
 ## Delivery
 
 | Answer | What happens |

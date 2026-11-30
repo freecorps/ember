@@ -14,9 +14,10 @@
  */
 import { sendApns, type ApnsOptions } from "./apns.ts";
 import { DEFAULT_PUSH_FALLBACK, sharedPushLimiter, type PushLimiter } from "./delivery.ts";
-import { sealPushContent } from "./envelope.ts";
+import { parsePushEnvelope, pushKeyId, sealPushContent, type PushEnvelope } from "./envelope.ts";
 import { sendExpoMessages, type ExpoPushOptions } from "./expo.ts";
 import { sendFcm, type FcmOptions } from "./fcm.ts";
+import { isWakeUpScope } from "./sender.ts";
 import { inferPushProvider, isPushProviderName, type PushProviderName } from "./devices.ts";
 import type { AddressedPushMessage, ApnsEnvironment, PushEncryption, PushFallback, PushMessage, PushPayload, PushTicket } from "./types.ts";
 
@@ -72,6 +73,17 @@ export interface DeviceSendResult {
 }
 
 const hasVisibleContent = (m: PushMessage) => !!(m.title || m.subtitle || m.body);
+/**
+ * A blind wake-up (`wakeUpMessage` of `/sender`): nothing to show and only `{ ember: { wake: 1, scope } }` as data, so
+ * nothing to seal: it goes as it is even under `required` (its data says which scope to sync, routing metadata).
+ */
+const isWakeUp = (m: PushMessage): boolean => {
+  if (hasVisibleContent(m) || !m.data) return false;
+  const keys = Object.keys(m.data);
+  const e = m.data.ember as { wake?: unknown; scope?: unknown } | undefined;
+  // The scope goes in clear: bounded and of a plain charset, so a wake-up never carries content under `required`.
+  return keys.length === 1 && keys[0] === "ember" && typeof e === "object" && e !== null && Object.keys(e).length === 2 && e.wake === 1 && isWakeUpScope(e.scope);
+};
 
 /** The fallback-only version of a message: no title/subtitle/body/data beyond the fallback text. */
 function fallbackOnly(m: PushMessage, fallback: PushFallback): PushMessage {
@@ -126,6 +138,22 @@ export async function sendToDevices(targets: Iterable<PushTarget>, message: Push
       let m: AddressedPushMessage = { ...message, to };
       if (provider === "apns" && (target.environment === "sandbox" || target.environment === "production")) m.environment = target.environment;
       const direct = provider === "apns" || provider === "fcm";
+      // Sealed by the sender: this device's envelope, or the fallback only; nothing of the message in clear.
+      if (message.sealedFor) {
+        const { sealedFor, title, subtitle, body, data, ...rest } = message;
+        void title, void subtitle, void body, void data;
+        let env: PushEnvelope | null = null;
+        if (direct && target.publicKey) {
+          try {
+            env = parsePushEnvelope(sealedFor[await pushKeyId(target.publicKey)]);
+          } catch {
+            env = null;
+          }
+        }
+        m = { ...fallbackOnly(rest, fallback), to, ...(m.environment ? { environment: m.environment } : {}), ...(env ? { sealed: env } : {}) };
+        groups[provider].push({ i, m });
+        return;
+      }
       if (direct && t.seal) {
         let own: PushPayload | null;
         try {
@@ -150,7 +178,7 @@ export async function sendToDevices(targets: Iterable<PushTarget>, message: Push
           tickets[i] = { token: to, status: "error", error: /over \d+/.test(msg) ? "MessageTooBig" : "RequestFailed", message: `cannot seal: ${msg}` };
           return;
         }
-      } else if (mode === "required") {
+      } else if (mode === "required" && !isWakeUp(message)) {
         const { data, ...withoutData } = message;
         void data;
         const base = hasVisibleContent(message) ? fallbackOnly(message, fallback) : withoutData;

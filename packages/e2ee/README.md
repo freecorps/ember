@@ -36,6 +36,7 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/search` | The local FTS5 index (`memoryFtsWorker`, `inlineFts`), the Search Indexer (`searchIndexer`, `queryPages`, `searchStatus`), the hybrid search (`hybridSearch`: dedup, RRF, `snippet` / `highlight`), the opt-in encrypted persistence. | ~26 KiB gzip |
 | `@freecorps/ember-e2ee/search/worker` | `serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule))`: the Worker half (sqlite-wasm `:memory:`; `@sqlite.org/sqlite-wasm` is the app's). | ~20 KiB gzip |
 | `@freecorps/ember-e2ee/blind-index` | `blindIndexQuery` (an equality query whose results are checked against the value asked), `blindIndexMatches`, `blindIndexValues` (one value per epoch held), `blindIndexHooks`. | ~13 KiB gzip |
+| `@freecorps/ember-e2ee/files` | Encrypted files in R2 (PR 8): 1 MiB AEAD chunks, the File DEK inside the document (`E2eeFileRef`, `e2eeFileRefValidator`), streaming seal/open, range reads, multipart upload, client thumbnails. | ~20 KiB gzip |
 | `@freecorps/ember-e2ee/multitab` | `e2eeMultiTab`: one unlock for every tab of an origin, in RAM (`BroadcastChannel`), and `lock()` in all of them. | ~37 KiB gzip |
 | `@freecorps/ember-e2ee/migrations` | Data migrations (`ember e2ee migrate`): `E2eeMigrations` (the app's functions: zero-access server-side `encrypt`, the client runner's batches, `legacy_import` proofs), `runClientMigration` (`decrypt`, `rekey`, `upgrade-pq`, `reshape-fields`, `reseal-scope`), sealed R2 files. | ~60 KiB gzip |
 | `@freecorps/ember-e2ee/react` | `E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, `useE2eeMeta`; TanStack cache purge for `@freecorps/ember-react-query`. | |
@@ -544,7 +545,8 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   sealed mutation args; `e2eeOfflineStorage` refuses anything else (a document the plugin decrypted, an encrypted
   field in clear of a "required" table: `E2eeInvalidInput { offline }`), and on the way back drops a queued mutation
   or a local value with plaintext (written before the wrapper). It cannot recognise plaintext the app copied under
-  another field name or into an object without `_id`. The local index lives in the Worker's RAM; every `lock()`
+  another field name or into an object without `_id`, except an encrypted file's reference (`E2eeFileRef`, with its
+  File DEK), refused anywhere. The local index lives in the Worker's RAM; every `lock()`
   (sign-out, `authExpired`, another tab's lock) drops every table with `secure_delete` and, in the Worker (or
   `inlineFts(sql, { reopen })`), zero-fills the whole sqlite-wasm heap and starts a fresh module, so no freed block
   keeps a decrypted byte. In this thread with a fixed connection, or on React Native's native SQLite, only the
@@ -774,6 +776,63 @@ and the app's `e2eeComponent` together (the package is pre-1.0: one coordinated 
 the software back after shares or a `rekey` / `upgrade-pq` / `reshape-fields` / `reseal-scope` ran leaves those items'
 grants unreadable to the older readers (the documents themselves open: the envelope format is unchanged; only shared
 access through grants is lost). Roll forward again, or re-share from the older release.
+
+## Encrypted files (PR 8, `/files`)
+
+A file is sealed on the client with a fresh **File DEK** and uploaded as opaque bytes (`application/vnd.ember.e2ee-file`).
+The key, the name, the MIME type and a thumbnail live in the **document**, inside its encrypted fields, as an
+`E2eeFileRef`; its `id` is a `v.file()`, so the client plugin binds it in `_e2ee.files` and the server keeps counting it
+(refcount, GC) without ever seeing the key.
+
+```ts
+// schema: the reference is an encrypted field like any other
+attachments: defineTable({ owner: v.string(), title: v.string(), file: e2eeFileRefValidator })
+  .e2ee({ mode: "required", scope: "org", fields: ["title", "file"] }),
+
+// client: seal + upload (one request up to 32 MiB sealed, multipart above, never the whole file in memory)
+const thumb = await makeThumbnail(file).catch(() => undefined);           // on the client, never the server
+const ref = await uploadEncryptedFile(client, file, { mutation: api.files.generateUploadUrl, name: file.name, type: file.type, ...(thumb ? { thumb } : {}) });
+await client.mutation(api.attachments.add, { owner, title, file: ref });   // the plugin seals { title, file }
+
+// read: whole (checks every chunk and the object's SHA-256) or just a range (only the chunks it covers)
+const bytes = await openFileBytes(new Uint8Array(await (await fetch(url)).arrayBuffer()), ref);
+const head = await fetchFileRange(url, ref, 0, 64 * 1024);
+```
+
+- **Format `EMBERF2`:** a 68-byte header (`fid`, chunk size, size, key commitment) then chunks of 1 MiB + 16 bytes.
+  Chunk `i` is AES-256-GCM under a per-file key derived from the File DEK and `fid`, nonce `(i, last)`, AAD = file id,
+  index, chunk count, the last flag and the header's hash: reordering, truncation, a dropped last chunk, a chunk of
+  another file or a flipped bit all fail as `E2eeDecryptFailed { stage: "file" }`.
+- **Sharing is O(1):** share the document (`share`, one grant row) and the grantee gets the reference, so the file.
+  Nothing is re-uploaded or re-encrypted.
+- **Who can forge:** a holder of the File DEK (a member, a grantee) can make chunks that authenticate. A full read also
+  checks `sha256` (in the document, which only a Scope Key holder can change); a range read cannot (it never sees the
+  whole object).
+- **GC:** deleting the document (or re-sealing it without the file) releases the refcount; the shard's GC removes the
+  object after its grace.
+- PR 7's server-side runner seals bare `v.file()` fields in its own format (`EMBERF1`, a scope-key envelope per chunk);
+  `sealedFileFormat` tells them apart. Moving the runner to `EMBERF2` is a follow-up.
+
+### Components (PR 8)
+
+Each official component integration is an opt-in entry point of that component, so an app that does not use E2EE
+loads none of it: `@freecorps/ember-email/e2ee` (zero-access inbound, `#k=` link emails), `@freecorps/ember-agent/e2ee`
+(`zeroAccessHistory`), `@freecorps/ember-presence/e2ee` (encrypted rooms), `@freecorps/ember-push/sender` (sender →
+device sealing, blind wake-up). What the other components keep, and its limits:
+- `@freecorps/ember-audit` records an envelope only as its summary (`scope`, `epoch`, `wkm`, size, `kc`) and a blind
+  index as `"[redacted]"` (by default on every `.e2ee()` table); rows written before a table was sealed keep what they
+  held, in the shard and in the R2 archive.
+- `@freecorps/ember-webhooks` sends, by default (`e2ee: "metadata"`), `{ encrypted: true, scope, epoch, wkm }` in place
+  of each envelope and drops blind indexes. The opt-in `e2ee: "envelope"` mode also sends the ciphertext (base64url),
+  so the receiver gets the envelope (still encrypted, never a key).
+- `@freecorps/ember-sentry` scrubs every event before it is queued, but only **best effort over the notations it
+  recognises** (envelopes, `_bi_*`, `#k=` link keys, also percent-, entity- or `\u00XX`-encoded up to 3 rounds). Text
+  it does not recognise (a key the app reformats, splits or encodes otherwise) passes: do not rely on it to remove
+  secrets from arbitrary logs, and never log them on purpose.
+
+The dashboard badges sealed documents, refuses to edit their
+encrypted fields, and shows this component's state (read-only) on its own screen. Details:
+[contracts.md "E2EE: arquivos e componentes"](../../docs/design/contracts.md).
 
 ## Primitives (`/crypto`)
 

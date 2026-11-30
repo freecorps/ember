@@ -148,3 +148,26 @@ export async function verifyWebhook<T = unknown>(secret: string | readonly strin
   }
   throw new WebhookVerificationError("no matching signature");
 }
+
+/**
+ * E2EE (`send(..., { e2ee: "envelope" })`): the `envelope` of an encrypted field back into an `E2eeEnvelope` (bytes as
+ * `Uint8Array`), to open with `openEnvelope` of `@freecorps/ember-e2ee` on a receiver holding the scope's keys. Shape
+ * only: the open authenticates it. Null for anything else.
+ */
+export function webhookEnvelope(field: unknown): { __e2ee: 1; alg: string; scope: string; epoch: number; wkm: string; wk: Uint8Array; iv: Uint8Array; ct: Uint8Array; kc: Uint8Array; files?: string[]; gid?: string; fv?: string } | null {
+  const f = field as { encrypted?: unknown; envelope?: Record<string, unknown> } | null;
+  const e = f && f.encrypted === true ? f.envelope : undefined;
+  if (!e || e.__e2ee !== 1 || typeof e.scope !== "string" || typeof e.epoch !== "number" || typeof e.wkm !== "string" || typeof e.alg !== "string") return null;
+  const bytes = (x: unknown): Uint8Array | null => {
+    if (typeof x !== "string" || !/^[A-Za-z0-9_-]*$/.test(x)) return null;
+    try {
+      return b64decode(x.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (x.length % 4)) % 4));
+    } catch {
+      return null;
+    }
+  };
+  const [wk, iv, ct, kc] = [bytes(e.wk), bytes(e.iv), bytes(e.ct), bytes(e.kc)];
+  if (!wk || !iv || !ct || !kc) return null;
+  const files = Array.isArray(e.files) && e.files.every((x) => typeof x === "string") ? (e.files as string[]) : undefined;
+  return { __e2ee: 1, alg: e.alg, scope: e.scope, epoch: e.epoch, wkm: e.wkm, wk, iv, ct, kc, ...(files ? { files } : {}), ...(typeof e.gid === "string" ? { gid: e.gid } : {}), ...(typeof e.fv === "string" ? { fv: e.fv } : {}) };
+}

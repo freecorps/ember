@@ -27,7 +27,9 @@ import { Email, email, setEmailTransport, TransportError, type OutboundMessage }
 export const mail = new Email(anyComponents.email);
 export const schema = defineSchema({ tables: { users: defineTable({ email: v.string() }), seen: defineTable({ kind: v.string(), data: v.any() }) } });
 
-export const inboundArgs = { threadId: v.string(), messageId: v.string(), mailbox: v.string(), number: v.number(), newThread: v.boolean(), status: v.string(), from: v.any(), subject: v.string(), snippet: v.string(), autoSubmitted: v.boolean() };
+// `sealed`: what the event carries for a zero-access message; a hook whose args do not declare it is refused for
+// sealed mail ("Unexpected field"), and the component only logs that.
+export const inboundArgs = { threadId: v.string(), messageId: v.string(), mailbox: v.string(), number: v.number(), newThread: v.boolean(), status: v.string(), from: v.any(), subject: v.string(), snippet: v.string(), autoSubmitted: v.boolean(), sealed: v.optional(v.boolean()) };
 export const fns = {
   app: {
     signup: mutationGeneric({
@@ -66,6 +68,8 @@ export const fns = {
         throw new Error("app bug");
       },
     }),
+    // config.zeroAccess.key (e2ee.test.ts): the mailbox's scope public key, or null.
+    zeroKey: queryGeneric({ args: { mailbox: v.string() }, handler: (_ctx: any, a: any) => probe.zeroKey?.(a.mailbox) ?? null }),
     // hooks.onScreen: what `probe.screen` answers (a test sets it), and what it was given in `probe.screened`.
     screen: internalActionGeneric({
       args: { message: v.any() },
@@ -180,7 +184,7 @@ export function fakeTransport(script: (m: OutboundMessage, n: number) => string 
   return sent;
 }
 afterEach(() => setEmailTransport(null));
-export const probe: { boom: number; screen: (m: any) => unknown; screened: any[] } = { boom: 0, screen: () => null, screened: [] };
+export const probe: { boom: number; screen: (m: any) => unknown; screened: any[]; zeroKey?: (mailbox: string) => unknown } = { boom: 0, screen: () => null, screened: [] };
 
 export const event = (type: string, messageId: string, extra: Record<string, unknown> = {}, eventId = `${type}-${messageId}`) => ({
   eventId,

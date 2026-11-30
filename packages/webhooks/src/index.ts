@@ -24,6 +24,7 @@ import type { Breaker } from "./policy.ts";
 
 export * from "./verify.ts";
 export * from "./policy.ts";
+export { e2eeWebhookPayload, type E2eeWebhookMode, type EncryptedField, type WebhookEnvelopeJson } from "./e2ee.ts";
 export {
   webhooks,
   functions as webhooksFunctions,
@@ -94,7 +95,7 @@ type SendResult = { messageId: string | null; deliveries: string[] };
 /** What `components.<name>` of the webhooks component looks like (structural: any install name works). */
 export interface WebhooksComponentApi {
   lib: {
-    send: FunctionReference<"mutation", "public", { event: string; payload: unknown; endpointIds?: string[] }, SendResult, PayloadTooLarge>;
+    send: FunctionReference<"mutation", "public", { event: string; payload: unknown; endpointIds?: string[]; e2ee?: "metadata" | "envelope" }, SendResult, PayloadTooLarge>;
     createEndpoint: FunctionReference<"mutation", "public", EndpointArgs, { endpointId: string; secret: string }>;
     updateEndpoint: FunctionReference<"mutation", "public", { endpointId: string } & Partial<EndpointArgs>, null, EndpointNotFound>;
     setEnabled: FunctionReference<"mutation", "public", { endpointId: string; enabled: boolean }, null, EndpointNotFound>;
@@ -124,9 +125,13 @@ const isSync = (ctx: SyncReadCtx | AsyncCtx): ctx is SyncReadCtx => "db" in ctx;
 export class Webhooks {
   constructor(readonly component: WebhooksComponentApi) {}
 
-  /** Queues `event` for every enabled endpoint subscribed to it (see `lib:send`). */
-  send<X extends SyncWriteCtx | AsyncCtx>(ctx: X, event: string, payload: unknown, opts: { endpointIds?: string[] } = {}): R<X, SendResult> {
-    return this.write(ctx).runMutation(this.component.lib.send, { event, payload, ...(opts.endpointIds ? { endpointIds: opts.endpointIds } : {}) }) as R<X, SendResult>;
+  /**
+   * Queues `event` for every enabled endpoint subscribed to it (see `lib:send`). An E2EE envelope in `payload` is sent
+   * as `{ encrypted: true, scope, epoch, wkm }` (`e2ee: "envelope"` adds the ciphertext), never as plaintext the
+   * server does not have (src/e2ee.ts).
+   */
+  send<X extends SyncWriteCtx | AsyncCtx>(ctx: X, event: string, payload: unknown, opts: { endpointIds?: string[]; e2ee?: "metadata" | "envelope" } = {}): R<X, SendResult> {
+    return this.write(ctx).runMutation(this.component.lib.send, { event, payload, ...(opts.endpointIds ? { endpointIds: opts.endpointIds } : {}), ...(opts.e2ee ? { e2ee: opts.e2ee } : {}) }) as R<X, SendResult>;
   }
   /** Adds an endpoint; returns its id and its secret (shown once: give it to the receiver). */
   createEndpoint<X extends SyncWriteCtx | AsyncCtx>(ctx: X, endpoint: EndpointArgs): R<X, { endpointId: string; secret: string }> {

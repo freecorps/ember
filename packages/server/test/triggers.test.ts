@@ -299,3 +299,22 @@ describe("triggers", () => {
     define({ nope: () => {} });
   });
 });
+
+describe("TRIGGER_BIND (a trigger bound to its table's manifest)", () => {
+  test("the engine calls the bind once with the table's manifest entry and runs what it returns", async () => {
+    const { resolveTriggers, TRIGGER_BIND } = await import("../src/triggers.ts");
+    const sch = defineSchema({ tables: { notes: defineTable({ title: v.string() }).e2ee({ mode: "optional", scope: "user", fields: ["title"] }), other: defineTable({ x: v.number() }) } });
+    const seen: unknown[] = [];
+    const base = () => undefined;
+    const bound = () => undefined;
+    Object.defineProperty(base, TRIGGER_BIND, { value: (t: { e2ee?: { fields: string[] } }) => (seen.push(t.e2ee?.fields ?? null), bound) });
+    const r = resolveTriggers(sch.manifest, { notes: base, other: [base] });
+    expect(r.get("notes")).toEqual([bound]);
+    expect(r.get("other")).toEqual([bound]);
+    expect(seen).toEqual([["title"], null]);
+    expect(TRIGGER_BIND).toBe(Symbol.for("ember.trigger.bind"));
+    const bad = () => undefined;
+    Object.defineProperty(bad, TRIGGER_BIND, { value: () => 1 });
+    expect(() => resolveTriggers(sch.manifest, { notes: bad })).toThrow("bind must return a function");
+  });
+});

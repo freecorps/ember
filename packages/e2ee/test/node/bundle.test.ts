@@ -57,6 +57,9 @@ async function bundle(entry: string) {
  *   /search 30 339 B (1.2% left under 30 KiB) -> 31 KiB, /offline 11 629 B (1.2% left) -> 12 KiB; /blind-index
  *   13 735 B, /search/worker 21 845 B, /client 62 509 B (3.1% left) keep theirs. /migrations 65 654 B (the per-index
  *   blind-index key, the R1 head checks) keeps 68 KiB (5.6% left).
+ * PR 8: /files 20.3 KiB (sealing, opening, ranges, upload; AES-GCM, HKDF and SHA-256 only, no HPKE or scrypt).
+ * Merge of PR 7 into PR 8 (macOS, ceilings kept): /files 21 723 B, /migrations 66 625 B (PR 8's labels in errors.ts;
+ *   4.3% left), /offline 11 722 B, /search 30 359 B; the others unchanged.
  */
 const KiB = 1024;
 const CEILINGS = {
@@ -80,6 +83,7 @@ const CEILINGS = {
   offline: 12 * KiB,
   search: 31 * KiB,
   searchWorker: 22.5 * KiB,
+  files: 22.5 * KiB,
 } as const;
 
 const report = (name: string, b: { bytes: number; gzip: number }) => console.log(`${name}: ${(b.bytes / 1024).toFixed(1)} KiB min, ${(b.gzip / 1024).toFixed(1)} KiB gzip (${b.gzip} B)`);
@@ -120,6 +124,7 @@ describe("bundle size", () => {
     ["@freecorps/ember-e2ee/offline", `export * from "@freecorps/ember-e2ee/offline";`, CEILINGS.offline],
     ["@freecorps/ember-e2ee/search (everything)", `export * from "@freecorps/ember-e2ee/search";`, CEILINGS.search],
     ["@freecorps/ember-e2ee/search/worker", `export * from "@freecorps/ember-e2ee/search/worker";`, CEILINGS.searchWorker],
+    ["@freecorps/ember-e2ee/files (everything)", `export * from "@freecorps/ember-e2ee/files";`, CEILINGS.files],
   ] as const)("%s stays under its ceiling", async (name, src, ceiling) => {
     const b = await bundle(src);
     report(name, b);

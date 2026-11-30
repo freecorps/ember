@@ -337,6 +337,13 @@ export const emailSchema = defineSchema({
       scheduledFor: v.optional(v.number()),
       /** An outbound message whose email never went out (canceled, or suppressed before its time): not in Sent. */
       unsent: v.optional(v.literal(true)),
+      /**
+       * Zero-access inbound (`config.zeroAccess`, `@freecorps/ember-email/e2ee`): subject, text, HTML and the file keys
+       * sealed to the mailbox scope's public key (an `hpke-*` `E2eeEnvelope` bound to this message's id). The content
+       * fields are then empty and `attachments` / `raw` hold sealed files. `v.any()` lives in `_json`: no column, no
+       * index, nothing in the full-text index.
+       */
+      sealed: v.optional(v.any()),
       at: v.number(),
     })
       .index("by_thread", ["threadId", "at"])

@@ -111,6 +111,11 @@
       "types": "./dist/backup.d.ts",
       "default": "./dist/backup.js"
     },
+    "./files": {
+      "@freecorps/ember-source": "./src/files.ts",
+      "types": "./dist/files.d.ts",
+      "default": "./dist/files.js"
+    },
     "./rn": {
       "@freecorps/ember-source": "./src/rn.ts",
       "types": "./dist/rn.d.ts",

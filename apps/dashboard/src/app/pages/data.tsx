@@ -85,6 +85,48 @@ function parseValue(raw: string): unknown {
 const SYSTEM = new Set(["_id", "_creationTime"]);
 const withoutSystem = (d: Doc) => Object.fromEntries(Object.entries(d).filter(([k]) => !SYSTEM.has(k)));
 
+// ------------------------------------------------------------------------------------------------ E2EE
+
+/** An `E2eeEnvelope` as the Data Browser reads one (structure only: the dashboard never decrypts). */
+type EnvelopeInfo = { scope: string; epoch: number; alg: string; wkm: string; bytes: number | null };
+export function envelopeOf(x: unknown): EnvelopeInfo | null {
+  if (!x || typeof x !== "object") return null;
+  const e = x as { __e2ee?: unknown; scope?: unknown; epoch?: unknown; alg?: unknown; wkm?: unknown; ct?: unknown };
+  if (e.__e2ee !== 1 || typeof e.scope !== "string" || typeof e.epoch !== "number") return null;
+  const ct = e.ct as { $bytes?: unknown } | undefined;
+  const bytes = typeof ct?.$bytes === "string" ? Math.floor((ct.$bytes.replace(/=+$/, "").length * 3) / 4) : null;
+  return { scope: e.scope, epoch: e.epoch, alg: typeof e.alg === "string" ? e.alg : "?", wkm: typeof e.wkm === "string" ? e.wkm : "?", bytes };
+}
+/** Whether a document is sealed (`_e2ee` holds an envelope). */
+const sealedDoc = (d: Doc) => envelopeOf(d._e2ee) !== null;
+/** Fields the dashboard never shows nor writes as data: the envelope and the blind indexes. */
+const isE2eeField = (k: string) => k === "_e2ee" || k.startsWith("_bi_");
+
+/** `🔒 E2EE (scope · epoch · alg)`; zero-access (`hpke-*`) envelopes say so. */
+function E2eeBadge({ info }: { info: EnvelopeInfo }) {
+  const zeroAccess = info.wkm.startsWith("hpke-");
+  return (
+    <Badge tone="info" title={zeroAccess ? "Sealed to the scope's public key (zero-access): the server cannot read it" : "Encrypted end to end: the server cannot read it"}>
+      🔒 {zeroAccess ? "zero-access" : "E2EE"} ({info.scope} · {info.epoch} · {info.alg})
+    </Badge>
+  );
+}
+
+/** A document as the dialog shows it: the envelope as its summary, never its ciphertext. */
+const shown = (d: Doc): Doc => {
+  const info = envelopeOf(d._e2ee);
+  if (!info) return d;
+  return { ...d, _e2ee: { encrypted: true, scope: info.scope, epoch: info.epoch, alg: info.alg, wkm: info.wkm, ...(info.bytes !== null ? { bytes: info.bytes } : {}) } };
+};
+
+/** What the editor refuses in a sealed document (the runtime refuses it too): null when the edit is fine. */
+function e2eeEditProblem(table: SchemaTable, edited: Doc): string | null {
+  const special = Object.keys(edited).find(isE2eeField);
+  if (special) return `${special} cannot be edited here: it is written by a client that holds the keys`;
+  const field = (table.e2ee?.fields ?? []).find((f) => edited[f] !== undefined);
+  return field ? `${field} is encrypted in this document: it cannot be read or set in clear here` : null;
+}
+
 export function DataBrowser({ project, env, shard, initialTable, initialId }: { project: string; env: string; shard: string; initialTable?: string; initialId?: string }) {
   // `initialTable`: the route's table (`data/<shard>/<table>`, the command palette's link); `initialId` the document a
   // `v.id()` link opens (`data/<shard>/<table>/<id>`).
@@ -188,6 +230,11 @@ interface RowLinks {
 
 function Cell({ value, field, links }: { value: unknown; field: string; links?: RowLinks | undefined }) {
   if (value === null || value === undefined) return <span className="muted">—</span>;
+  if (field === "_e2ee") {
+    const info = envelopeOf(value);
+    return info ? <E2eeBadge info={info} /> : <span className="muted">—</span>;
+  }
+  if (field.startsWith("_bi_")) return <span className="muted" title="Blind index (HMAC of an encrypted field): not the value">blind index</span>;
   const ref = links ? refOf(links.fields[field]?.shape) : null;
   if (ref && typeof value === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(value)) {
     const to =
@@ -404,6 +451,11 @@ function QueryView({ project, env, shard, table, onChanged, initialId }: { proje
           <strong>
             <Mono>{table.name}</Mono>
           </strong>
+          {table.e2ee && (
+            <Badge tone="info" title={`Encrypted fields (${table.e2ee.mode}): ${table.e2ee.fields.join(", ")}. The dashboard never reads nor edits them.`}>
+              🔒 E2EE
+            </Badge>
+          )}
           <label className="inline">
             Index
             <select value={draft.index} onChange={(e) => setDraft({ ...draft, index: e.target.value, eq: [], ...EMPTY_RANGE })} aria-label="Index">
@@ -461,7 +513,13 @@ function QueryView({ project, env, shard, table, onChanged, initialId }: { proje
             Schema
           </button>
           {s.isAdmin && (
-            <button type="button" className="primary" onClick={() => setCreating(true)}>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => setCreating(true)}
+              disabled={table.e2ee?.mode === "required"}
+              title={table.e2ee?.mode === "required" ? "Every document of this table is encrypted: only a client with the keys can write one" : undefined}
+            >
               New document
             </button>
           )}
@@ -669,12 +727,16 @@ function DocDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const id = String(doc._id);
+  const sealed = sealedDoc(doc);
+  // A sealed document: only its clear fields are editable; the envelope and blind indexes go back exactly as stored.
+  const kept = Object.fromEntries(Object.entries(doc).filter(([k]) => isE2eeField(k)));
   if (editing)
     return (
       <EditorDialog
         title={`Edit ${id}`}
-        initial={withoutSystem(doc)}
-        save={(d) => api.post<{ value: Doc }>("/api/doc/replace", { project, env, shard, table: table.name, id, doc: d }).then((r) => r.value)}
+        initial={sealed ? Object.fromEntries(Object.entries(withoutSystem(doc)).filter(([k]) => !isE2eeField(k))) : withoutSystem(doc)}
+        {...(sealed ? { check: (d: Doc) => e2eeEditProblem(table, d), note: "🔒 Encrypted document: only its clear fields are shown and editable; the envelope is kept as it is." } : {})}
+        save={(d) => api.post<{ value: Doc }>("/api/doc/replace", { project, env, shard, table: table.name, id, doc: sealed ? { ...d, ...kept } : d }).then((r) => r.value)}
         onClose={() => setEditing(false)}
         onSaved={(d) => {
           s.toast({ text: `Saved ${id}` });
@@ -687,7 +749,12 @@ function DocDialog({
     <>
       <Dialog open={!deleting} onClose={onClose} title={<Mono>{id}</Mono>} wide>
         <div className="dialog-body">
-          <JsonView value={doc} />
+          {sealed && (
+            <p className="muted small e2ee-note">
+              <E2eeBadge info={envelopeOf(doc._e2ee)!} /> {table.e2ee ? `Encrypted fields (${table.e2ee.fields.join(", ")}) are not readable here.` : "Its encrypted fields are not readable here."}
+            </p>
+          )}
+          <JsonView value={shown(doc)} />
         </div>
         {s.isAdmin && (
           <footer className="dialog-foot">
@@ -734,7 +801,24 @@ function DocDialog({
 }
 
 /** JSON editor for a document (tagged JSON: {"$int64": "1"}, {"$bytes": "<base64>"}). The engine validates on save. */
-function EditorDialog({ title, initial, save, onClose, onSaved }: { title: string; initial: Doc; save: (doc: Doc) => Promise<unknown>; onClose: () => void; onSaved: (result: unknown) => void }) {
+function EditorDialog({
+  title,
+  initial,
+  save,
+  onClose,
+  onSaved,
+  check,
+  note,
+}: {
+  title: string;
+  initial: Doc;
+  save: (doc: Doc) => Promise<unknown>;
+  onClose: () => void;
+  onSaved: (result: unknown) => void;
+  /** Refuses an edit before it is sent (a message), e.g. an encrypted field set in clear. */
+  check?: (doc: Doc) => string | null;
+  note?: string;
+}) {
   const [textValue, setText] = useState(() => JSON.stringify(initial, null, 2));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
@@ -743,7 +827,10 @@ function EditorDialog({ title, initial, save, onClose, onSaved }: { title: strin
   try {
     const v: unknown = JSON.parse(textValue);
     if (!v || typeof v !== "object" || Array.isArray(v)) parseError = "a document is a JSON object";
-    else parsed = v as Doc;
+    else {
+      parseError = check?.(v as Doc) ?? null;
+      if (!parseError) parsed = v as Doc;
+    }
   } catch (e) {
     parseError = (e as Error).message;
   }
@@ -766,6 +853,7 @@ function EditorDialog({ title, initial, save, onClose, onSaved }: { title: strin
       >
         <div className="dialog-body">
           <textarea className="editor" value={textValue} onChange={(e) => setText(e.target.value)} spellCheck={false} aria-label="Document JSON" rows={16} autoFocus />
+          {note && <p className="muted small">{note}</p>}
           <p className={parseError ? "bad small" : "muted small"}>{parseError ?? "System fields (_id, _creationTime) are set by the engine. The schema is checked when you save."}</p>
           {error && <Problem error={error} />}
         </div>

@@ -99,3 +99,4 @@ export function sentryErrorReporter(o: { project: string; install?: string; rele
 
 /** By-name reference to the install's capture action (when the typed `components` is not at hand). */
 export const captureRef = (install = "sentry") => unsafeRef<"action">(`@${install}/lib:capture`);
+export { scrubE2ee, E2EE_REDACTED, FILTERED, TRUNCATED } from "./scrub.ts";

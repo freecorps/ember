@@ -39,6 +39,11 @@
       "@freecorps/ember-source": "./src/react.ts",
       "types": "./dist/react.d.ts",
       "default": "./dist/react.js"
+    },
+    "./e2ee": {
+      "@freecorps/ember-source": "./src/e2ee.ts",
+      "types": "./dist/e2ee.d.ts",
+      "default": "./dist/e2ee.js"
     }
   },
   "files": [
@@ -59,13 +64,17 @@
   },
   "peerDependencies": {
     "@freecorps/ember-react": "workspace:^",
-    "react": ">=18"
+    "react": ">=18",
+    "@freecorps/ember-e2ee": "workspace:^"
   },
   "peerDependenciesMeta": {
     "@freecorps/ember-react": {
       "optional": true
     },
     "react": {
+      "optional": true
+    },
+    "@freecorps/ember-e2ee": {
       "optional": true
     }
   },
@@ -81,6 +90,7 @@
     "happy-dom": "^21.0.4",
     "react": "19",
     "react-dom": "19",
-    "wrangler": "^4.157.0"
+    "wrangler": "^4.157.0",
+    "@freecorps/ember-e2ee": "workspace:*"
   }
 }

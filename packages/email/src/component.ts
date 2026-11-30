@@ -18,7 +18,7 @@
  * All the component's state lives in ONE shard (`config.shard`, default `global:main`): the queue and email()
  * hooks write there, so app code that calls `send` must run on that shard too.
  */
-import { componentBuilders, cronJobs, defineComponent, EmberError, httpRouter, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId } from "@freecorps/ember-server";
+import { componentBuilders, cronJobs, defineComponent, EmberError, httpRouter, makeIdMicros, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type FileId, type GenericId } from "@freecorps/ember-server";
 import { rateLimit } from "@freecorps/ember-rate-limit";
 import {
   bareMessageId,
@@ -83,7 +83,37 @@ export type EmailInstallConfig = {
    * still threads either way.
    */
   replyToken?: boolean;
+  /**
+   * Zero-access inbound (docs/design/e2ee.md §9.2, `@freecorps/ember-email/e2ee`): `key` is the handle of an app query
+   * (`{ mailbox }` → `{ scope, epoch, wkm, publicKey } | null`) run on the component's shard for every inbound message.
+   * A key: the message is sealed to it before anything is stored (needs `setEmailZeroAccess(zeroAccessInbound())`;
+   * without the sealer the message is refused, never stored in clear). Null: stored in clear as usual.
+   */
+  zeroAccess?: { key: string };
 };
+
+/** What `setEmailZeroAccess` takes (structurally `ZeroAccessSealer` of `@freecorps/ember-email/e2ee`). */
+export type InboundSealer = (o: {
+  doc: { shard: string; table: string; docId: string };
+  key: { scope: string; epoch: number; wkm: "hpke-x25519" | "hpke-x25519-mlkem768"; publicKey: Uint8Array };
+  content: { subject: string; text: string; html?: string; attachments: Array<{ filename: string; contentType: string; content: Uint8Array; contentId?: string; inline?: boolean }>; raw?: Uint8Array };
+  store: (bytes: Uint8Array, contentType: string) => Promise<FileId>;
+}) => Promise<{ sealed: unknown; attachments: Array<{ filename: string; contentType: string; file: FileId; size: number }>; raw?: FileId }>;
+
+/** Sealers by install name (a function cannot be part of the install config, which holds values). */
+const sealers = new Map<string, InboundSealer>();
+
+/**
+ * Registers the zero-access sealer of the install `installName` (default `"email"`): call it in the Worker's entry,
+ * `setEmailZeroAccess(zeroAccessInbound())` (`@freecorps/ember-email/e2ee`). `null` removes it.
+ */
+export function setEmailZeroAccess(sealer: InboundSealer | null, installName = "email"): void {
+  if (sealer) sealers.set(installName, sealer);
+  else sealers.delete(installName);
+}
+
+/** What a sealed message's thread shows as its subject (the real one is inside the envelope). */
+export const SEALED_SUBJECT = "(encrypted)";
 
 const configV = v.optional(
   v.object({
@@ -103,6 +133,7 @@ const configV = v.optional(
     screenTimeoutMs: v.optional(v.number()),
     layout: v.optional(v.any()),
     replyToken: v.optional(v.boolean()),
+    zeroAccess: v.optional(v.object({ key: v.string() })),
   }),
 );
 
@@ -591,7 +622,8 @@ export type InboundScreenInput = {
  * The answer of `hooks.onScreen`: `spam` files the message as spam (a new conversation in Spam, no auto-reply; the
  * message's `spam` says `{ reason: "filter", category, score, signals }`), `reject` refuses it before anything is
  * stored. `null` (or anything else): filed as usual. `category` (e.g. "phishing") and `signals` (why) are the app's
- * words, kept for its clients.
+ * words, kept for its clients, IN CLEAR on the message even when it is sealed (`zeroAccess`): never quote the
+ * message's content in them.
  */
 export type InboundScreenVerdict = { action: "spam" | "reject"; category: string; score?: number; signals?: string[] } | null;
 
@@ -745,6 +777,12 @@ type IngestArgs = {
   date?: number;
   /** `hooks.onScreen` said spam (a reject never gets here). */
   screen?: { category: string; score?: number; signals?: string[] };
+  /**
+   * Zero-access (`config.zeroAccess`): the content sealed to the scope's public key (an `hpke-*` envelope bound to
+   * `id`, the message's id); `subject`, `text` and `html` are then empty and the files placeholders.
+   */
+  sealed?: unknown;
+  id?: string;
 };
 
 function ingest(ctx: Ctx, a: IngestArgs) {
@@ -847,7 +885,7 @@ function ingest(ctx: Ctx, a: IngestArgs) {
         ? { reason: "rate" }
         : undefined;
   if (verdict) countHit(ctx, verdict.rule._id);
-  const snippet = snippetOf(a.text);
+  const snippet = a.sealed ? "" : snippetOf(a.text);
   const isNew = !thread;
   if (!thread) {
     const number = mb.nextNumber;
@@ -856,7 +894,7 @@ function ingest(ctx: Ctx, a: IngestArgs) {
     const doc = {
       mailbox: a.mailbox,
       number,
-      subject: a.subject || "(no subject)",
+      subject: a.sealed ? SEALED_SUBJECT : a.subject || "(no subject)",
       subjectKey: key,
       contact,
       ...((a.replyTo ?? a.from).name ? { contactName: (a.replyTo ?? a.from).name } : {}),
@@ -874,7 +912,8 @@ function ingest(ctx: Ctx, a: IngestArgs) {
   }
   // The Message-ID as written, when it is the same id as the lookup one.
   const idRaw = a.messageId && a.messageIdRaw?.toLowerCase() === a.messageId ? a.messageIdRaw : undefined;
-  const msgId = ctx.db.insert("messages", {
+  if (a.sealed !== undefined) checkSealed(a);
+  const msgId = (ctx.db.insert as (t: "messages", d: unknown, o?: { id: string }) => GenericId<"messages">)("messages", {
     threadId: thread._id,
     mailbox: a.mailbox,
     direction: "inbound",
@@ -891,7 +930,7 @@ function ingest(ctx: Ctx, a: IngestArgs) {
     text: a.text,
     ...(a.html ? { html: a.html } : {}),
     snippet,
-    searchText: `${a.subject}\n${a.from.name ?? ""} ${a.from.email}\n${a.text}`.slice(0, 100_000),
+    searchText: a.sealed ? "" : `${a.subject}\n${a.from.name ?? ""} ${a.from.email}\n${a.text}`.slice(0, 100_000),
     ...(a.truncated ? { truncated: true } : {}),
     ...(a.raw ? { raw: a.raw } : {}),
     attachments: a.attachments,
@@ -899,8 +938,9 @@ function ingest(ctx: Ctx, a: IngestArgs) {
     auth: a.auth,
     autoSubmitted: a.autoSubmitted,
     ...(spamWhy ? { spam: spamWhy } : {}),
+    ...(a.sealed !== undefined ? { sealed: a.sealed } : {}),
     at: ctx.now,
-  });
+  }, ...(a.id ? [{ id: a.id }] : []));
   // A new message reopens a waiting/closed conversation (spam stays spam).
   const status = thread.status === "spam" ? "spam" : "open";
   if (!isNew) {
@@ -945,9 +985,10 @@ function ingest(ctx: Ctx, a: IngestArgs) {
     newThread: isNew,
     status,
     from: a.from,
-    subject: a.subject,
+    subject: a.sealed ? SEALED_SUBJECT : a.subject,
     snippet,
     autoSubmitted: a.autoSubmitted,
+    ...(a.sealed ? { sealed: true } : {}),
   };
   // The app's hook runs in a savepoint of this transaction; if it throws, its writes are undone and logged, but
   // the message stays filed (an app bug must not bounce customer mail).
@@ -960,6 +1001,26 @@ function ingest(ctx: Ctx, a: IngestArgs) {
     }
   }
   return { ...event, autoReplyId };
+}
+
+/** `E2EE_FILE_CONTENT_TYPE` of `@freecorps/ember-e2ee/files` (not imported: e2ee is an optional peer). */
+const SEALED_FILE_TYPE = "application/vnd.ember.e2ee-file";
+
+/**
+ * Sanity checks of a sealed message (the server cannot authenticate it; the client's open does): an `hpke-*` envelope
+ * shape, no content in clear (subject, text, HTML, an attachment's name, real content type, Content-ID or inline flag:
+ * a `cid:` tells what the HTML embeds), its `files` exactly the message's file ids.
+ */
+function checkSealed(a: IngestArgs): void {
+  const e = a.sealed as { __e2ee?: unknown; wkm?: unknown; files?: unknown };
+  if (typeof e !== "object" || e === null || e.__e2ee !== 1 || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768")) fail("ValidationError", "sealed: not a zero-access envelope");
+  if (a.subject || a.text || a.html || !a.id) fail("ValidationError", "sealed: content in clear beside the envelope");
+  if (a.attachments.some((x) => x.filename !== "" || x.contentType !== SEALED_FILE_TYPE || x.contentId !== undefined || x.inline !== undefined)) {
+    fail("ValidationError", "sealed: an attachment's name, type, Content-ID or inline flag in clear beside the envelope");
+  }
+  const ids = [...(a.raw ? [a.raw] : []), ...a.attachments.map((x) => x.file)].map(String).sort();
+  const bound = Array.isArray(e.files) ? [...(e.files as string[])].sort() : [];
+  if (ids.length !== bound.length || ids.some((x, i) => x !== bound[i])) fail("ValidationError", "sealed: its files are not the message's");
 }
 
 /** A message's Message-ID as its sender wrote it (the lowercased one for messages stored before 0.5.9). */
@@ -2844,6 +2905,17 @@ async function onEmail(ctx: ActCtx, message: import("@freecorps/ember-server").I
     return;
   }
   const canStore = !!ctx.env.EMBER_FILES;
+  if (c.zeroAccess) {
+    const sealedArgs = await zeroAccess(ctx, c, route.mailbox, bytes, p, canStore);
+    if (sealedArgs === "refuse") {
+      message.setReject("Mailbox unavailable");
+      return;
+    }
+    if (sealedArgs) {
+      await ctx.runMutation(unsafeRef<"mutation">("lib:ingest"), { message: { ...inboundArgs(route, message, from, p, screened), ...sealedArgs } });
+      return;
+    }
+  }
   // The raw message and the attachments are stored concurrently.
   const [raw, ...attachments] = await Promise.all([
     canStore && c.storeRaw !== false ? ctx.storage.store(bytes, { contentType: "message/rfc822" }) : Promise.resolve(undefined),
@@ -2853,6 +2925,22 @@ async function onEmail(ctx: ActCtx, message: import("@freecorps/ember-server").I
     }),
   ]);
   const args: IngestArgs = {
+    ...inboundArgs(route, message, from, p, screened),
+    subject: p.subject,
+    text: p.text,
+    ...(p.html ? { html: p.html } : {}),
+    ...(raw ? { raw } : {}),
+    attachments,
+    droppedAttachments: p.droppedAttachments + (canStore ? 0 : p.attachments.length),
+  };
+  await ctx.runMutation(unsafeRef<"mutation">("lib:ingest"), { message: args });
+}
+
+type Parsed = Awaited<ReturnType<typeof parseInbound>>;
+
+/** The ingest args every inbound message has (routing, threading and authentication metadata: never content). */
+function inboundArgs(route: { mailbox: string; tag: string | null }, message: { from: string }, from: EmailAddress, p: Parsed, screened: Exclude<InboundScreenVerdict, null> | null) {
+  return {
     mailbox: route.mailbox,
     ...(route.tag ? { tag: route.tag } : {}),
     envelopeFrom: message.from,
@@ -2865,19 +2953,50 @@ async function onEmail(ctx: ActCtx, message: import("@freecorps/ember-server").I
     ...(p.replyTo ? { replyTo: p.replyTo } : {}),
     to: p.to,
     cc: p.cc,
-    subject: p.subject,
-    text: p.text,
-    ...(p.html ? { html: p.html } : {}),
     truncated: p.truncated,
-    ...(raw ? { raw } : {}),
-    attachments,
-    droppedAttachments: p.droppedAttachments + (canStore ? 0 : p.attachments.length),
     auth: p.auth,
     autoSubmitted: p.autoSubmitted,
     ...(p.date ? { date: p.date } : {}),
     ...(screened ? { screen: { category: screened.category, ...(screened.score !== undefined ? { score: screened.score } : {}), ...(screened.signals ? { signals: screened.signals } : {}) } } : {}),
   };
-  await ctx.runMutation(unsafeRef<"mutation">("lib:ingest"), { message: args });
+}
+
+/**
+ * Zero-access (`config.zeroAccess`): the app's key query for the mailbox; with a key, the content sealed before
+ * anything is stored (the sealed args), null to store in clear, "refuse" when the mailbox wants sealing and it cannot
+ * be done (no sealer registered, no files bucket, a failure): never stored in clear then.
+ */
+async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, bytes: Uint8Array, p: Parsed, canStore: boolean): Promise<Partial<IngestArgs> | null | "refuse"> {
+  const key = (await ctx.runQuery(unsafeRef<"query">(c.zeroAccess!.key), { mailbox })) as Parameters<InboundSealer>[0]["key"] | null;
+  if (!key) return null;
+  const name = ctx.component.name ?? "email";
+  const sealer = sealers.get(name);
+  if (!sealer || !canStore) {
+    console.error(`ember email: mailbox ${mailbox} is zero-access but ${sealer ? "there is no files bucket" : "no sealer is registered (setEmailZeroAccess)"}: message refused`);
+    return "refuse";
+  }
+  const shard = c.shard ?? "global:main";
+  // The physical table (`<install path joined by $>$messages`): the id prefix and the AAD both name it.
+  const table = `${name.split("/").join("$")}$messages`;
+  const id = makeIdMicros(table, ctx.now * 1000, Math.random);
+  try {
+    const out = await sealer({
+      doc: { shard, table, docId: id },
+      key,
+      content: {
+        subject: p.subject,
+        text: p.text,
+        ...(p.html ? { html: p.html } : {}),
+        attachments: p.attachments.map((a) => ({ filename: a.filename, contentType: a.contentType, content: a.content, ...(a.contentId ? { contentId: a.contentId } : {}), ...(a.inline ? { inline: true } : {}) })),
+        ...(c.storeRaw !== false ? { raw: bytes } : {}),
+      },
+      store: (b, contentType) => ctx.storage.store(b, { contentType }),
+    });
+    return { id, sealed: out.sealed, subject: "", text: "", attachments: out.attachments, ...(out.raw ? { raw: out.raw } : {}), droppedAttachments: p.droppedAttachments };
+  } catch (e) {
+    console.error(`ember email: sealing an inbound message for ${mailbox} failed: ${(e as Error).message}`);
+    return "refuse";
+  }
 }
 
 const MAX_SCREEN_HEADERS = 100;

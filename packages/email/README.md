@@ -257,6 +257,49 @@ What it does:
 
 `emailSchema`: the component's tables only (no postal-mime), for clients composing a local replica schema, and `TAG_COLORS`.
 
+## Zero-access inbound and encrypted links: `@freecorps/ember-email/e2ee`
+
+Opt-in (an optional peer dependency on `@freecorps/ember-e2ee`; nothing of it loads otherwise). With
+`config.zeroAccess.key` (an app query: `{ mailbox }` → the scope's public key `{ scope, epoch, wkm, publicKey }`, or
+null) and the sealer registered in the Worker's entry, every inbound message for such a mailbox is sealed **before
+anything is stored**. `null` means "this mailbox is plaintext": the body, and the raw mail and attachments when
+enabled, take the ordinary storage path. The component cannot tell a deliberate plaintext mailbox from a key lookup
+that wrongly answered `null`, so a mailbox that must be sealed should never have `key` return `null`: throw instead.
+A key query that throws fails the delivery before anything is stored, and a returned key whose sealing fails (no
+sealer, no files bucket, a sealer error) rejects the message ("Mailbox unavailable"), never stored in clear:
+
+```ts
+// ember/worker.ts (the entry): the sealer is code, so it is registered, not configured
+import { setEmailZeroAccess } from "@freecorps/ember-email";
+import { zeroAccessInbound } from "@freecorps/ember-email/e2ee";
+setEmailZeroAccess(zeroAccessInbound());
+// ember.config.ts
+defineApp().use(email, { config: { zeroAccess: { key: createFunctionHandle(internal.mail.zeroAccessKey) } } });
+```
+
+- The `.eml` and each attachment become encrypted files (`@freecorps/ember-e2ee/files`, a File DEK each); subject, text,
+  HTML and the file keys go in one `hpke-*` envelope (`sealToPublicKey`) bound to the message's id, in `messages.sealed`.
+  The row keeps empty `subject` / `text` / `snippet` / `searchText` (nothing reaches the full-text index), placeholders
+  for the files (id, sealed size, the sealed content type; no name) and the thread shows `(encrypted)`.
+- In clear, as routing metadata: addresses, Message-ID / References, authentication results, sizes, times. Threading
+  by subject is off for sealed mail. `hooks.onScreen` (if set) still sees the message at ingress, before sealing, and
+  its verdict's `category`, `score` and `signals` are kept **in clear** on the message (`spam`): never quote content
+  in them.
+- The `onInbound` event of a sealed message carries `sealed: true`, subject `"(encrypted)"` and an empty snippet: declare
+  `sealed: v.optional(v.boolean())` in your hook's args, or the hook is refused for sealed mail (logged, the message is
+  still filed).
+- A mailbox that wants sealing but has no sealer (or no bucket, or a failure) **refuses** the message: never stored in clear.
+- `openInboundMessage(message, { key, scope })` opens it on a client with the private key (`provenance: "zero-access"`:
+  anyone with the public key, the server included, could have sealed it; it is never a member's content);
+  `openInboundFile(bytes, ref)` opens an attachment.
+- `secureLinkEmail({ url, grant })`: an email whose body is a `#k=` link to the item instead of its content. The email
+  goes through the server, which sees the link: without a link password the server could open the item, so it is
+  refused unless `allowWithoutPassword: true`. The password is checked on the link's `grant` (`target.scrypt`), never
+  taken on the caller's word (`passwordProtected: true` without the grant is refused). **Use
+  `generateLinkPassword()`** (80 bits, `XXXX-XXXX-XXXX-XXXX`) and share it out of band: the server holds the link key and
+  the grant's scrypt parameters, so it can guess a short or human-made password offline (scrypt slows each guess;
+  at least 60 bits is recommended; nothing enforces it, since `createLinkGrant` cannot measure a password a person chose).
+
 ## Example
 
 [`examples/email-lite`](https://github.com/freecorps/ember/tree/main/examples/email-lite) is the smallest app on the

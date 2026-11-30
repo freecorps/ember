@@ -155,6 +155,18 @@ export function openPushEnvelope(envelope: PushEnvelope, keys: readonly PushKeyP
   throw new Error(`push did not open: ${(last as Error).message}`);
 }
 
+/**
+ * Whether an opened push is recent: `iat` within `maxAgeSec` (default 300) before now and at most `skewSec` (default
+ * 60) after it. The envelope has no sender authentication (HPKE base mode, the server holds the device's public key):
+ * this does not stop a forged push, only the replay of an old one (a push the server, or anyone who kept it, sends
+ * again later). Pick `maxAgeSec` from your pushes' TTL.
+ */
+export function isFreshPush(opened: Pick<OpenedPush, "iat">, o: { maxAgeSec?: number; skewSec?: number; now?: number } = {}): boolean {
+  const now = Math.floor((o.now ?? Date.now()) / 1000);
+  const iat = opened.iat;
+  return Number.isSafeInteger(iat) && iat >= now - (o.maxAgeSec ?? 300) && iat <= now + (o.skewSec ?? 60);
+}
+
 function parseOpened(value: unknown): OpenedPush {
   if (!isRecord(value) || !Number.isSafeInteger(value.iat)) throw new Error("push content has no iat");
   const out: OpenedPush = { iat: value.iat as number };

@@ -72,6 +72,14 @@ export function triggersOf(input: unknown): TriggersDefinition {
 }
 
 /**
+ * A trigger function may carry `[TRIGGER_BIND](table)`: the engine calls it once, when it resolves the triggers, with
+ * the manifest entry of the trigger's table, and runs the function it returns instead (`auditTriggers` reads a table's
+ * `.e2ee()` fields this way). `Symbol.for`: a component binds without importing this module.
+ */
+export const TRIGGER_BIND: unique symbol = Symbol.for("ember.trigger.bind") as never;
+type Bindable = { [TRIGGER_BIND]?: (table: SchemaManifest["tables"][string]) => unknown };
+
+/**
  * The triggers of `input` by table, checked against the (composed) schema: only the app's own tables, never a
  * component's (`<install>$<table>`) or Ember's internals (`_*`). Throws `InvalidTrigger`. Used by `createEngine` and
  * by `ember codegen`.
@@ -88,7 +96,16 @@ export function resolveTriggers(manifest: Pick<SchemaManifest, "tables">, input:
           : `known tables: ${appTables.join(", ") || "none"}`;
       throw new EmberError("InvalidTrigger", `defineTriggers: ${JSON.stringify(table)} is not a table of the app (${why})`);
     }
-    if (fns.length) out.set(table, [...fns]);
+    if (fns.length)
+      out.set(
+        table,
+        fns.map((fn) => {
+          const bind = (fn as Bindable)[TRIGGER_BIND];
+          const bound = typeof bind === "function" ? bind(manifest.tables[table]!) : fn;
+          if (typeof bound !== "function") throw new EmberError("InvalidTrigger", `Trigger of ${table}: its bind must return a function (ctx, change) => void`);
+          return bound as (ctx: unknown, change: Change) => unknown;
+        }),
+      );
   }
   return out;
 }

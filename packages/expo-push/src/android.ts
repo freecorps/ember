@@ -13,7 +13,7 @@
  *
  * iOS needs none of this: the Notification Service Extension decrypts before the notification is shown.
  */
-import { openPushEnvelope, parsePushEnvelope, type OpenedPush, type PushKeyPair } from "./crypto.ts";
+import { isFreshPush, openPushEnvelope, parsePushEnvelope, type OpenedPush, type PushKeyPair } from "./crypto.ts";
 import { loadPushKeys, type PushKeyOptions } from "./keys.ts";
 import { loadNotifications, loadPlatformOS, loadTaskManager, type NotificationsLike, type TaskManagerLike } from "./modules.ts";
 
@@ -71,6 +71,11 @@ export interface PresentOptions extends PushKeyOptions {
   transform?: (opened: OpenedPush, data: EncryptedPushData) => Record<string, unknown> | null;
   /** Default fallback when the push carries none. */
   fallback?: { title: string; body: string };
+  /**
+   * Replay check (`isFreshPush`): content sealed more than this many seconds ago is not shown (the fallback is).
+   * Default: no check (a push may legitimately wait its TTL). Sender authentication it is not: see the README limits.
+   */
+  maxAgeSec?: number;
 }
 
 export type PresentResult = { shown: "content" | "fallback"; identifier: string; reason?: string } | { shown: "nothing"; reason: string };
@@ -91,6 +96,7 @@ export async function presentEncryptedPush(payload: unknown, o: PresentOptions =
     const keys = o.keys ?? (await loadPushKeys(o));
     if (!keys.length) throw new Error("no device key");
     const opened = openPushEnvelope(envelope, keys);
+    if (o.maxAgeSec !== undefined && !isFreshPush(opened, { maxAgeSec: o.maxAgeSec })) throw new Error("stale push");
     content = o.transform ? o.transform(opened, data) : { title: opened.title, subtitle: opened.subtitle, body: opened.body, data: opened.data ?? {}, sound: "default" };
     if (content === null) return { shown: "nothing", reason: "transform returned null" };
     for (const k of Object.keys(content)) if (content[k] === undefined) delete content[k];

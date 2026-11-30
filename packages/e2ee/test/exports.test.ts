@@ -28,6 +28,7 @@ import * as blindIndex from "../src/blind-index.ts";
 import * as offline from "../src/offline.ts";
 import * as search from "../src/search/index.ts";
 import * as searchWorker from "../src/search/worker.ts";
+import * as files from "../src/files.ts";
 
 const ENVELOPE = ["E2EE_ALG", "E2EE_IV_LENGTH", "E2EE_KC_LENGTH", "E2EE_LIMITS", "E2EE_TAG_LENGTH", "E2EE_VERSION", "E2EE_WKMS", "E2EE_WK_LENGTH", "e2eeEnvelopeValidator", "isE2eeEnvelope"];
 const SEAL = ["PUBLIC_KEY_LENGTH", "sealToPublicKey"];
@@ -101,6 +102,11 @@ const SEARCH = [
   "inlineFts", "matchesQuery", "memoryBlobStore", "memoryFtsWorker", "oo1Sql", "opfsBlobStore", "persistentEncryptedIndex", "queryPages", "renderParts", "searchIndexer", "snippet",
 ];
 const SEARCH_WORKER = ["memoryBlobStore", "oo1Sql", "opfsBlobStore", "persistentEncryptedIndex", "serveMemoryFts", "sqliteWasmFts"];
+// PR 8
+const FILES = [
+  "E2EE_FILE_CONTENT_TYPE", "FILE_CHUNK_SIZE", "FILE_HEADER_LENGTH", "FILE_LIMITS", "FILE_MAGIC", "decryptFileStream", "e2eeFileRefValidator", "fetchFileRange",
+  "fileRange", "fileRef", "makeThumbnail", "openFileBytes", "readFileRange", "sealFileBytes", "sealFileStream", "sealedFileFormat", "sealedFileSize", "uploadEncryptedFile",
+];
 const ROOT_ONLY = ["DEK_LENGTH", "E2EE_ERROR_CODES", "e2eeErrors", "envelopeContext", "isE2eeError", "openEnvelope", "openEnvelopeWithDek", "parseEnvelope", "sealEnvelope", "unwrapDek", "wrapDek"];
 
 /** Module-internal helpers that must never be reachable from an entry point. */
@@ -115,6 +121,8 @@ const INTERNAL = [
   "pairingFailed", "backupInvalid", "commitSeal", "commitOpen", "committingKeys", "commitment", "sealSlot", "openSlot", "sealPrfSlot", "prfKek", "prfInput",
   "decodePrfParams", "newPrfSalt", "encodeLocalSecrets", "decodeLocalSecrets", "vaultSlots", "putVaultSlots", "removeVaultSlots", "passphraseBytes", "BIP39_ENGLISH",
   // PR 5
+  // PR 8
+  "FileCipher", "checkRef", "readerOf", "sealedPieces", "plainChunks", "newCipher", "multipart",
   "locked", "policyRefused", "cacheKey", "framed", "freeze", "zeroBytes", "filesIn", "newDocId", "weakens", "INTERNAL", "whoOf", "encodeExport", "decodeExport",
   // PR 6
   "OMIT", "requiredByPrefix", "indexUnder", "indexesOf", "revalidate", "assertSealedRecord", "waitForUnlock", "rebuild", "filterKey", "collect", "spans", "partsOf", "fold",
@@ -147,13 +155,14 @@ describe("entry point surfaces", () => {
     ["@freecorps/ember-e2ee/offline", offline, OFFLINE],
     ["@freecorps/ember-e2ee/search", search, SEARCH],
     ["@freecorps/ember-e2ee/search/worker", searchWorker, SEARCH_WORKER],
+    ["@freecorps/ember-e2ee/files", files, FILES],
     ["@freecorps/ember-e2ee", root, [...ENVELOPE, ...SEAL, ...CRYPTO, ...SIGCHAIN, ...KEYS, ...GRANTS, ...ROOT_ONLY]],
   ] as const)("%s exports exactly its public API", (_name, mod, expected) => {
     expect(sorted(Object.keys(mod))).toEqual(sorted(expected));
   });
 
   it("no internal helper is reachable from any entry point", () => {
-    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore, custody, custodyWorker, pairing, backup, rn, clientPlugin, multitab, migrations, blindIndex, offline, search, searchWorker] as Array<Record<string, unknown>>) {
+    for (const mod of [root, envelope, seal, crypto, sigchain, keys, grants, component, auth, kt, ktWitness, ktCore, custody, custodyWorker, pairing, backup, rn, clientPlugin, multitab, migrations, blindIndex, offline, search, searchWorker, files] as Array<Record<string, unknown>>) {
       for (const name of INTERNAL) expect(name in mod, name).toBe(false);
     }
   });

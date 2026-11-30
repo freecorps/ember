@@ -84,6 +84,12 @@ Android needs nothing from the plugin.
 | `defineEmberPushTask(opts?)`, `registerEmberPushTask()` | Android: define the task at top level and register it after sign-in |
 | `presentEncryptedPush(payload, opts?)` | What the task does: decrypt, then show the content on its `channelId`, replacing by `tag` (the collapse id), or else the fallback |
 | `openPushEnvelope(envelope, keys)`, `hpkeOpen`, `hpkeSeal`, `pushKeyId` | Pure-JS HPKE for any JS client |
+| `isFreshPush(opened, { maxAgeSec?, skewSec?, now? })` | Replay check on `iat` (default: at most 300 s old, 60 s ahead). `presentEncryptedPush(payload, { maxAgeSec })` shows the fallback for older content |
+
+**Limits.** A sealed push is confidential, not authenticated: HPKE base mode has no sender key and the server holds the
+device's public key, so the server (or whoever controls it) can forge any notification, or register its own key for a
+device and read what is sealed to it. Do not act on a push's content without checking with the server; refuse stale
+content with `maxAgeSec`. The iOS extension does not check `iat`. Details: `@freecorps/ember-push` README, "Limits".
 
 ## Verifying the extension (done for this package, macOS + Xcode)
 

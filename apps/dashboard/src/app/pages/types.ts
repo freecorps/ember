@@ -109,6 +109,8 @@ export interface SchemaTable {
   replicated?: { to: string[] | null };
   /** Its SQLite table and columns (level 16), for the SQL Explorer. */
   sql?: { table: string; columns: string[] };
+  /** `.e2ee()` (docs/design/e2ee.md §9.2): the encrypted fields are never shown nor edited here (runtime with E2EE). */
+  e2ee?: { mode: "optional" | "required"; scope: unknown; fields: string[]; wkms: string[]; blindIndexes?: string[] };
 }
 
 export interface SchemaBody {

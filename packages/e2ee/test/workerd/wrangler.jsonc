@@ -11,7 +11,10 @@
       { "name": "WITNESS", "class_name": "Witness" }
     ]
   },
+  // PR 8 (files.test.ts): the files bucket. Simulated locally by Miniflare (vitest-pool-workers), as `ember dev`
+  // does: no bucket has to exist in any account, and nothing here reaches Cloudflare.
+  "r2_buckets": [{ "binding": "EMBER_FILES", "bucket_name": "ember-e2ee-it" }],
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "Auth", "Witness"] }],
   // What `ember dev` sets for the Auth DO: the secret and the public URL that pins the JWT issuer.
-  "vars": { "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789", "EMBER_AUTH_URL": "http://localhost:8787" }
+  "vars": { "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789", "EMBER_AUTH_URL": "http://localhost:8787", "EMBER_STORAGE_SECRET": "storage-secret-storage-secret-0123456789", "EMBER_PUBLIC_URL": "http://localhost:8787", "EMBER_ADMIN_TOKEN": "admin-secret" }
 }
