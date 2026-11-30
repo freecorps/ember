@@ -1092,7 +1092,8 @@ export type KtUnblockArgs = { logId: string; chain?: "user" | "org"; entity?: st
  * `KT_UNBLOCK_MAX`) blocked for `reason`. Deletes only their `kt_blocked` rows, marks them pending first in line
  * (`prio` 0) and schedules a batch: never an entry, a checkpoint or the log itself. The batch checks each step again
  * under the policy of now (`ktCheckStep`): one still invalid is blocked again, never published. Returns what it put
- * back.
+ * back. In bulk (`reason`) on a shard where `kt_blocked.by_reason` is still backfilling, the engine's `IndexNotReady`
+ * goes to the caller unchanged, nothing written: retry once the index is built (a partial scan could skip holds).
  */
 export function ktUnblockRows(ctx: KtCtx, a: KtUnblockArgs): { unblocked: number; entities: { chain: string; entity: string }[] } {
   const none = { unblocked: 0, entities: [] };
@@ -1157,18 +1158,38 @@ function requeue(ctx: KtCtx, logId: string, rows: Row[]): { unblocked: number; e
   return { unblocked: entities.length, entities };
 }
 
-/** After a witness's policy relaxed: up to `KT_UNBLOCK_DEFAULT` entities blocked for a reason it may resolve, retried. */
+/** The engine's `IndexNotReady`: an index added to an existing table is still backfilling. */
+const indexNotReady = (e: unknown): boolean => (e as { code?: unknown } | null)?.code === "IndexNotReady";
+/** How many holds the automatic retry reads while `kt_blocked.by_reason` is still backfilling (by entity instead). */
+const KT_UNBLOCK_SCAN = 1000;
+
+/**
+ * After a witness's policy relaxed: up to `KT_UNBLOCK_DEFAULT` entities blocked for a reason it may resolve, retried.
+ * While `by_reason` is still backfilling (a shard upgraded with holds), the log's first `KT_UNBLOCK_SCAN` holds are read
+ * by entity instead: best effort, never an error out of `kt.relayed` (`kt.unblock` does the rest).
+ */
 function retryRelaxable(ctx: KtCtx, logId: string): number {
   const db = ctx.db as LooseReader;
   const rows: Row[] = [];
-  for (const reason of RELAXABLE) {
-    if (rows.length >= KT_UNBLOCK_DEFAULT) break;
-    rows.push(
-      ...db
-        .query("kt_blocked")
-        .withIndex("by_reason", (q) => q.eq("logId", logId).eq("reason", reason))
-        .take(KT_UNBLOCK_DEFAULT - rows.length),
-    );
+  try {
+    for (const reason of RELAXABLE) {
+      if (rows.length >= KT_UNBLOCK_DEFAULT) break;
+      rows.push(
+        ...db
+          .query("kt_blocked")
+          .withIndex("by_reason", (q) => q.eq("logId", logId).eq("reason", reason))
+          .take(KT_UNBLOCK_DEFAULT - rows.length),
+      );
+    }
+  } catch (e) {
+    if (!indexNotReady(e)) throw e;
+    rows.length = 0;
+    const relaxable: readonly string[] = RELAXABLE;
+    for (const r of db
+      .query("kt_blocked")
+      .withIndex("by_entity", (q) => q.eq("logId", logId))
+      .take(KT_UNBLOCK_SCAN))
+      if (rows.length < KT_UNBLOCK_DEFAULT && relaxable.includes(r.reason as string)) rows.push(r);
   }
   return requeue(ctx, logId, live(ctx.db as LooseDb, logId, rows)).unblocked;
 }

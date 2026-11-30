@@ -4,7 +4,7 @@
 // is never requeued; an expired `legacyUntil` is no relaxation. Runs in Node and in workerd (no Node API).
 import { describe, expect, it } from "vitest";
 import { ktWitnessPolicy, type KtWitnessPolicy } from "../src/kt/core.ts";
-import { ktAssertionRefused, ktPolicyRelaxed, ktUnblockRows, ktValveRefused, witnessesOf } from "../src/kt/log.ts";
+import { ktAssertionRefused, ktFunctions, ktPolicyRelaxed, ktUnblockRows, ktValveRefused, witnessesOf } from "../src/kt/log.ts";
 import { parseSigchainLink } from "../src/sigchain.ts";
 import { idpKeys, ktUser, T0 } from "./kt-world.ts";
 
@@ -233,5 +233,48 @@ describe("PR #208 review round 3: witness validation and by_log_witness backfill
       return q;
     };
     expect(() => ktAssertionRefused(single.ctx, init, "users")).toThrow("boom");
+  });
+});
+
+describe("PR #208 review round 4: kt_blocked.by_reason still backfilling", () => {
+  /** `db` whose `kt_blocked.by_reason` throws the engine's `IndexNotReady` (a staged index on an upgraded shard). */
+  function staged(db: ReturnType<typeof fakeDb>) {
+    const raw = db.query;
+    db.query = (table: string) => {
+      const q = raw(table);
+      const withIndex = q.withIndex;
+      q.withIndex = (name: string, f?: (r: { eq(k: string, v: unknown): unknown }) => unknown) => {
+        if (table === "kt_blocked" && name === "by_reason") throw Object.assign(new Error("Index kt_blocked.by_reason is still backfilling"), { code: "IndexNotReady" });
+        return withIndex(name, f);
+      };
+      return q;
+    };
+  }
+  const relayed = (ktFunctions.relayed as unknown as { handler(ctx: unknown, a: unknown): unknown }).handler;
+
+  it("bulk kt.unblock surfaces IndexNotReady (retry later), nothing written; one entity still works", () => {
+    const { ctx, db, jobs } = ctxOf(one);
+    db.insert("kt_blocked", { logId: "users", chain: "user", entity: "ana", chainGen: 1, seq: 1, reason: "assertion", at: T0 });
+    db.insert("kt_blocked", { logId: "users", chain: "user", entity: "bob", chainGen: 1, seq: 1, reason: "assertion", at: T0 });
+    staged(db);
+    expect(() => ktUnblockRows(ctx, { logId: "users", reason: "assertion" })).toThrow(expect.objectContaining({ code: "IndexNotReady" }));
+    expect(db.of("kt_blocked")).toHaveLength(2);
+    expect(db.of("kt_pending")).toEqual([]);
+    expect(jobs).toEqual([]);
+    expect(ktUnblockRows(ctx, { logId: "users", chain: "user", entity: "ana" }).unblocked).toBe(1);
+  });
+
+  it("a relaxed witness policy retries the blocked entities by entity, and kt.relayed records its outcome", () => {
+    const { ctx, db, seen } = ctxOf(one);
+    seen(undefined, W1, ktWitnessPolicy({ revision: 1 }));
+    db.insert("kt_blocked", { logId: "users", chain: "user", entity: "ana", chainGen: 1, seq: 1, reason: "assertion", at: T0 });
+    db.insert("kt_blocked", { logId: "users", chain: "user", entity: "bob", chainGen: 1, seq: 1, reason: "creator", at: T0 });
+    staged(db);
+    // The witness gains the issuer's key (revision 2): a relaxation.
+    relayed(ctx, { logId: "users", attempt: 0, witnessId: "default", witnessUrl: W1, outcome: { status: "ok", witnessSize: 0, policyReadAt: T0, policy: ktWitnessPolicy({ idpKeys, revision: 2 }) } });
+    expect(db.of("kt_relay")).toEqual([expect.objectContaining({ status: "ok", policyRevision: 2 })]);
+    // The relaxable hold is requeued; the other one stays.
+    expect(db.of("kt_pending").map((p) => p.entity)).toEqual(["ana"]);
+    expect(db.of("kt_blocked").map((b) => b.entity)).toEqual(["bob"]);
   });
 });
