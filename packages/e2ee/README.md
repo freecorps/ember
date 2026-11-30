@@ -469,8 +469,9 @@ const witness = quorumWitness(
   // This org's log (the app's `orgConsistency` above; `e2ee.ktUserConsistency` serves the directory's)
   { threshold: 2, getConsistency: (_logId, from, to) => client.query(api.kt.orgConsistency, { from, to }) },
 );
-// ...or the witnesses' cosignatures the server bundles with the proofs (no witness reached)
-await verifyOrgWithKt(links, { orgId }, { bundle, logId, verificationMode: "strict", cosigners: [{ id: "w1", key: w1PublicKey }, { id: "w2", key: w2PublicKey }], cosigThreshold: 2 });
+// ...or the witnesses' cosignatures the server bundles with the proofs (no witness reached): the same pins, saved again
+const c = await verifyOrgWithKt(links, { orgId, pin }, { bundle, logId, ktPin, verificationMode: "strict", cosigners: [{ id: "w1", key: w1PublicKey }, { id: "w2", key: w2PublicKey }], cosigThreshold: 2 });
+save(c.pin, c.ktPin);
 
 // Gossip between members: server channel + client
 // (Default `authorize` permits any signed-in user at the channel layer; pass `authorize` to restrict org logs to org members.)
