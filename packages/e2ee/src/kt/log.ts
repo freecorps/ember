@@ -1593,10 +1593,11 @@ export const ktFunctions = {
           : null;
       const had = r && isWitnessCosig(r.cosig) && r.cosigUrl === w.url && typeof r.cosigSize === "number" && byPin(r.cosig, w) ? { cosig: r.cosig, cosigSize: r.cosigSize, cosigUrl: r.cosigUrl as string } : null;
       // Only a cosignature a client would take now (not expired, not dated past the clients' skew: a witness whose
-      // clock ran ahead) holds its place at its size: a future-dated one never keeps out a usable one, nor displaces it.
+      // clock ran ahead) holds its place at its size: a future-dated one never keeps out a usable one, nor displaces it,
+      // and one no longer usable is dropped, not written back.
       const usable = (x: WitnessCosig) => cosigUsable(x, c.now);
       const hadOk = had && usable(had.cosig) ? had : null;
-      const cosig = got && (!hadOk || got.cosigSize > hadOk.cosigSize || (got.cosigSize === hadOk.cosigSize && usable(got.cosig) && got.cosig.timestamp > hadOk.cosig.timestamp)) ? got : (had ?? {});
+      const cosig = got && (!hadOk || got.cosigSize > hadOk.cosigSize || (got.cosigSize === hadOk.cosigSize && usable(got.cosig) && got.cosig.timestamp > hadOk.cosig.timestamp)) ? got : (hadOk ?? {});
       // A pinned witness that returned a cosignature, caught up (even when a policy mismatch reports `config`): keep
       // idle cosignatures fresh on schedule (one chain per log and witness), never refreshing a diverged head.
       const caughtUp = o.status === "ok" || (o.caughtUp === true && o.status === "config");

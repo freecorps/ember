@@ -6,7 +6,10 @@ import { describe, expect, it } from "vitest";
 import { ktWitnessPolicy, type KtWitnessPolicy } from "../src/kt/core.ts";
 import { ktAssertionRefused, ktFunctions, ktPolicyRelaxed, ktUnblockRows, ktValveRefused, witnessesOf } from "../src/kt/log.ts";
 import { parseSigchainLink } from "../src/sigchain.ts";
-import { idpKeys, ktUser, T0 } from "./kt-world.ts";
+import { generateSigningKeyPair } from "../src/crypto/index.ts";
+import { KT_COSIG_MAX_AGE_MS, signWitnessCosig } from "../src/kt/sth.ts";
+import { signer } from "./chains.ts";
+import { idpKeys, ktUser, ScriptedLog, T0 } from "./kt-world.ts";
 
 type Doc = Record<string, unknown> & { _id: string; _table: string };
 
@@ -276,5 +279,28 @@ describe("PR #208 review round 4: kt_blocked.by_reason still backfilling", () =>
     // The relaxable hold is requeued; the other one stays.
     expect(db.of("kt_pending").map((p) => p.entity)).toEqual(["ana"]);
     expect(db.of("kt_blocked").map((b) => b.entity)).toEqual(["bob"]);
+  });
+});
+
+describe("PR #208 review round 5: kt.relayed never writes back a cosignature no longer usable", () => {
+  const relayed = (ktFunctions.relayed as unknown as { handler(ctx: unknown, a: unknown): unknown }).handler;
+
+  it("an expired or future-dated kept cosignature is dropped when the new read brings none; a usable one is kept", () => {
+    const sth = new ScriptedLog("users").setLinks("user", "ana", 1, ktUser("ana").chain).publish([{ chain: "user", entity: "ana" }], T0).log.state()!.sth!;
+    const k = generateSigningKeyPair("classic");
+    const cases: [number, boolean][] = [
+      [T0 - KT_COSIG_MAX_AGE_MS - 1, false],
+      [T0 + 60 * 60_000, false],
+      [T0 - 1000, true],
+    ];
+    for (const [timestamp, kept] of cases) {
+      const { ctx, db } = ctxOf(one);
+      const cosig = signWitnessCosig(sth, { witnessId: "default", key: signer(k), timestamp });
+      db.insert("kt_relay", { logId: "users", at: T0, status: "ok", attempt: 0, witnessSize: sth.treeSize, cosig, cosigSize: sth.treeSize, cosigUrl: W1 });
+      relayed(ctx, { logId: "users", attempt: 0, witnessId: "default", witnessUrl: W1, outcome: { status: "unavailable" } });
+      const row = db.of("kt_relay")[0]!;
+      expect(row.status).toBe("unavailable");
+      expect(row.cosig === undefined, `timestamp ${timestamp - T0}`).toBe(!kept);
+    }
   });
 });
