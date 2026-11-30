@@ -962,3 +962,46 @@ describe("the review of PR #208, eighth round (unit)", () => {
     }
   });
 });
+
+describe("the review of PR #208, eleventh round (unit)", () => {
+  it("gossip: announcements deferred by the interval go out once at its end, and the trailing timer checks the interval again", async () => {
+    const { log } = directory();
+    const head = log.log.state()!.sth!;
+    const net = hub();
+    let sent = 0;
+    const counting: KtGossipTransport = {
+      channel(name, o) {
+        const ch = net.channel(name, o);
+        return { ...ch, publish: (d) => (sent++, ch.publish(d)) };
+      },
+    };
+    vi.useFakeTimers();
+    try {
+      const g = createKtGossip(counting, { logId: "users", minBroadcastIntervalMs: 1000, getSth: () => head, getConsistency: async () => [], onSplitView: () => undefined });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent).toBe(1);
+      // Within the interval: deferred, nothing sent before its end, then exactly one.
+      await vi.advanceTimersByTimeAsync(500);
+      await g.announce();
+      await g.announce();
+      await vi.advanceTimersByTimeAsync(499);
+      expect(sent).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sent).toBe(2);
+      // A trailing announcement is scheduled; another send goes out before it runs (the clock moved, no timer ran).
+      await vi.advanceTimersByTimeAsync(500);
+      await g.announce();
+      vi.setSystemTime(Date.now() + 500);
+      await g.announce();
+      expect(sent).toBe(3);
+      // The trailing timer finds the interval not over: it reschedules, it does not send.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(sent).toBe(3);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sent).toBe(4);
+      g.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

@@ -144,7 +144,8 @@ export function createKtGossip(channels: KtGossipTransport, o: KtGossipOptions):
     if (!timer)
       timer = setTimeout(() => {
         timer = null;
-        void broadcast().catch(() => undefined);
+        // Through `announce()`: a send that went out meanwhile moved `lastSent`, and the interval is checked again.
+        void announce().catch(() => undefined);
       }, wait);
   }
   async function check(data: unknown): Promise<void> {
