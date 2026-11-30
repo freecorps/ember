@@ -322,6 +322,30 @@ describe("an encrypted org on workerd", () => {
     expect(c.me.umk).toEqual(umk);
   });
 
+  it("lock() while the chain is uploading: the vault slots still go (the account stays unlockable), nothing adopted", async () => {
+    const cy = await signUp("cy");
+    const a = dev(cy);
+    const mutation = a.client.mutation.bind(a.client) as unknown as (r: unknown, x: unknown, o?: unknown) => Promise<unknown>;
+    const sent: string[] = [];
+    a.client.mutation = ((ref: unknown, args: Record<string, unknown>, o: unknown) => {
+      // Locked as the FIRST link goes out.
+      if (args && "link" in args && sent.length === 0) a.me.lock();
+      sent.push(args && Array.isArray(args.slots) ? "slots" : "link");
+      return mutation(ref, args, o);
+    }) as unknown as typeof a.client.mutation;
+    await expect(a.me.onboard({ passphrase: PASSPHRASE })).rejects.toThrow(/locked/);
+    // Every link, then the slots: an account published without them could never be unlocked.
+    expect(sent).toEqual(["link", "link", "slots"]);
+    expect(a.me.umk).toBeNull();
+    expect(a.me.identity).toBeNull();
+    expect(a.me.device).toBeNull();
+    expect(a.me.e2ee.keyring.size).toBe(0);
+    // Another device opens the vault with the passphrase.
+    const b = dev(cy);
+    await b.me.unlock({ passphrase: PASSPHRASE });
+    expect(b.me.identity).not.toBeNull();
+  });
+
   it("refreshOrg tells the plugin a weakening is confirmed only when the user confirmed it in that call", async () => {
     const w = await encryptedOrg();
     await w.a.me.setPolicy(w.orgId, "all");

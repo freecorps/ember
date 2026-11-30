@@ -824,12 +824,13 @@ class NewDevice extends Side<PairingOutcome> {
     void this.reconcile();
   }
 
-  private later(ms: number, f: () => void): void {
+  private later(ms: number, f: () => void): ReturnType<typeof setTimeout> {
     const t = setTimeout(() => {
       this.timers.delete(t);
       f();
     }, Math.max(0, ms));
     this.timers.add(t);
+    return t;
   }
 
   /**
@@ -853,7 +854,7 @@ class NewDevice extends Side<PairingOutcome> {
       endWindow();
     };
     this.ending.signal.addEventListener("abort", stop, { once: true });
-    this.later(ms, stop);
+    const windowTimer = this.later(ms, stop);
     const probe = { link: this.signedLink(), device: this.device! };
     const read = async (): Promise<ChainRef | false | null> => {
       try {
@@ -865,7 +866,10 @@ class NewDevice extends Side<PairingOutcome> {
     try {
       await this.reconcileLoop(read, end, every, until, () => over);
     } finally {
+      // An early exit (found, or no longer committable) leaves no timer of its window running.
       this.ending.signal.removeEventListener("abort", stop);
+      clearTimeout(windowTimer);
+      this.timers.delete(windowTimer);
     }
   }
 
@@ -1129,7 +1133,11 @@ class UnlockedDevice extends Side<PairingAdded> {
       this.cosigBusy = false;
       return this.strike();
     }
-    if (this.st !== "transferring" || !this.session) return; // ended while decrypting: never appended
+    if (this.st !== "transferring" || !this.session) {
+      // Ended while decrypting: never appended (and not busy any more).
+      this.cosigBusy = false;
+      return;
+    }
     // Past the deadline nothing is appended (the new device then fails or reconciles: no link to find).
     if (this.expired()) {
       this.cosigBusy = false;

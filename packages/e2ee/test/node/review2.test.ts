@@ -230,7 +230,8 @@ describe("SF2: the server runs the client verifier's org rules on every append",
           } catch {
             pinned = "refused";
           }
-          expect(pinned === "refused", `pinned floor, seed ${seed} step ${step}: ${pinned} vs ${client}`).toBe(client !== "ok");
+          // Withheld (the pin's floor hides a later head): neither a take nor a refusal to compare with the client's.
+          if (pinned !== "withheld") expect(pinned === "refused", `pinned floor, seed ${seed} step ${step}: ${pinned} vs ${client}`).toBe(client !== "ok");
         }
         const at = `seed ${seed} step ${step} ${event.type}: server ${server}, client ${client}`;
         // Both verdicts explicitly: the client takes it and so does the server, or the client refuses it by a rule
@@ -350,7 +351,8 @@ describe("#195: user chains, client × server", () => {
             const deviceId = rnd() < 0.2 ? pick(deviceIds) : `d${step}`;
             next = { device: [deviceId, d] };
             // Sometimes without the device's proof of possession, or signed by an old device instead of the master.
-            const signers = rnd() < 0.15 ? [master] : rnd() < 0.1 ? [devices.get(`${id}-phone`)!, d] : [master, d];
+            const phone = devices.get(`${id}-phone`);
+            const signers = rnd() < 0.15 ? [master] : rnd() < 0.1 && phone ? [phone, d] : [master, d];
             return { event: { type: "add_device", deviceId, signingKey: pub(d) }, signers };
           },
           () => ({ event: { type: "revoke_device", deviceId: pick(deviceIds) }, signers: [rnd() < 0.15 ? generateSigningKeyPair(suite) : master] }),
@@ -564,6 +566,23 @@ describe("#195: the org chain is capped per generation (limits.orgLinks)", () =>
     // A reset with its quorum starts generation 2 at seq 1.
     const { link } = w.resetBy(w.ana, [w.carl]);
     expect(await w.appendOrg("ana", link)).toMatchObject({ chainGen: 2, seq: 1 });
+  });
+
+  it("at the cap, a reset held without quorum is cancelled by the SIGNED veto (a cancelling link would be past the cap)", async () => {
+    // org_init + 2 add_admin = 3 links: the generation is full.
+    const w = await threeAdmins({ limits: { orgLinks: 3 }, orgResetWithoutQuorum: { delayMs: E2EE_MIN_RESET_DELAY_MS } });
+    const olga = makeUser("olga");
+    const held = w.resetBy(olga, []);
+    expect((await w.appendOrg("olga", held.link)).pendingUntil).toBeDefined();
+    // The cap holds for a cancelling link too (else reset + cancel, again and again, would grow the chain past it).
+    expect(await code(w.appendOrg("carl", append([...w.org.chain], "org", "acme", memberKey(w.carl), [signer(w.carl.master)])))).toBe('E2eeBadRequest:{"what":"links"}');
+    const pending = (await w.as("carl").query(w.api.chain.pendingReset, {}, ORG)) as { hash: Uint8Array } | null;
+    expect(pending).not.toBeNull();
+    // The veto stores no link: a chain admin's signature cancels the reset whatever the chain's length.
+    const veto = signResetVeto({ orgId: "acme", chainGen: 1, resetHash: pending!.hash, time: w.t.now(), signer: signer(w.carl.master) });
+    expect(await w.t.mutation(w.api.chain.vetoSigned, { veto }, ORG)).toBe(true);
+    expect(((await w.as("ana").query(w.api.chain.state, {}, ORG)) as { pendingReset: unknown }).pendingReset).toBeNull();
+    expect(await code(w.appendOrg("olga", held.link))).toBe('E2eeForbidden:{"reason":"vetoed"}');
   });
 });
 

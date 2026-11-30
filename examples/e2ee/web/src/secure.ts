@@ -76,6 +76,18 @@ type PlainArgs<F> = F extends { readonly _e2ee?: { readonly args: infer A } } ? 
 export const plain = <F extends { readonly _e2ee?: unknown; readonly _returnType: unknown }>(ref: F) =>
   ref as unknown as FunctionReference<"mutation", "public", Omit<PlainArgs<F>, "id"> & { id?: PlainArgs<F> extends { id: infer I } ? I : never }, F["_returnType"]>;
 
+/**
+ * Drops a Recovery Kit that will never be shown (an onboarding locked or failed midway). Its forms are strings, which
+ * JavaScript cannot overwrite: the best a page can do is let go of every reference to them.
+ */
+const dropRecoveryKit = (kit: RecoveryKit): void => {
+  kit.words.fill("");
+  kit.words.length = 0;
+  kit.code = "";
+  kit.qr = "";
+  kit.fingerprint = "";
+};
+
 /** The modules the org's signed policy names (`set_policy`): a table's module is its name. */
 export type PolicyModules = "all" | string[];
 
@@ -165,8 +177,10 @@ export class SecureSession {
    * chain's `init` and this device's `add_device`. Nothing secret leaves the device in clear.
    */
   async onboard(o: { passphrase: string; suite?: SignatureSuite; deviceName?: string }): Promise<{ recoveryKit: RecoveryKit; recoveryKey: Uint8Array }> {
-    // A `lock()` while this runs (checked after every await): nothing is adopted, and every secret made here is
-    // zeroized (the Master Key, the identity, the device's keys, the Recovery Key), as on any failure.
+    // A `lock()` while this runs: nothing is adopted, and every secret made here is zeroized (the Master Key, the
+    // identity, the device's keys, the Recovery Key and its kit), as on any failure. Once the chain's links start
+    // going out, the vault slots go too, locked or not (as `createOrg` finishes publishing the creator's keybox): a
+    // chain without its slots would be an account no passphrase nor Recovery Key could ever unlock.
     const gen = this.locks;
     const a = await setupEncryptedAccount({
       userId: this.userId,
@@ -177,22 +191,24 @@ export class SecureSession {
       ...(o.suite ? { suite: o.suite } : {}),
       device: { name: o.deviceName ?? "This device" },
     });
+    const discard = () => {
+      a.umk.fill(0);
+      a.recoveryKey.fill(0);
+      dropRecoveryKit(a.recoveryKit);
+      zeroizeIdentity(a.identity);
+      zeroizeDevice(a.device);
+    };
     try {
+      // Locked while the account was made (scrypt takes a while): nothing went out yet.
       this.live(gen);
-      for (const link of a.links) {
-        await this.client.mutation(api.e2ee.appendUserLink, { link });
-        this.live(gen);
-      }
+      for (const link of a.links) await this.client.mutation(api.e2ee.appendUserLink, { link });
       await this.client.mutation(api.e2ee.putVaultSlots, { slots: a.slots });
       this.live(gen);
       // The pin of our own chain, from what the directory serves (it must be what we just appended).
       await this.userChain(this.userId);
       this.live(gen);
     } catch (e) {
-      a.umk.fill(0);
-      a.recoveryKey.fill(0);
-      zeroizeIdentity(a.identity);
-      zeroizeDevice(a.device);
+      discard();
       throw e;
     }
     this.adopt(a.umk, a.identity, a.device);
@@ -392,7 +408,7 @@ export class SecureSession {
       await this.publish(orgId, { scope, epoch, secret, userIds: [userId] });
       this.live(gen);
     } finally {
-      // The copy the keyring handed out: never left in memory.
+      // `scopeSecret` hands out a copy (the keyring keeps its own): this one is never left in memory.
       secret.fill(0);
     }
   }

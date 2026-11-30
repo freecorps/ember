@@ -1500,7 +1500,9 @@ export const functions = {
      * A vetoed reset (`vetoed_resets`) is `E2eeForbidden { reason: "vetoed" }` for good. While a reset is held, a
      * chain admin of the current generation appending an ordinary link signed by their own Master Identity Key
      * needs no Better Auth role (demoted or removed there, or pending revocation): that link cancels the reset.
-     * At most `limits.orgLinks` links per generation (`E2eeBadRequest { what: "links" }`).
+     * At most `limits.orgLinks` links per generation (`E2eeBadRequest { what: "links" }`), a link cancelling a held
+     * reset included (a reset then a cancel, again and again, would otherwise grow the chain past it): at the cap, a
+     * held reset is cancelled by `vetoReset` (the signed veto stores no link).
      */
     append: mutation({
       args: { orgId: v.string(), link: vLink, actor: vActor },

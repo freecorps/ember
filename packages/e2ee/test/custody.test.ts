@@ -484,6 +484,9 @@ describe("Org Admin Recovery, the user's side", () => {
     const id = identityFor(bobAcc.umk, bobNow.state)!;
     expect(await acceptKeyboxes(v, { userId: "bob", userKey: id.userKey, boxes: served, keyring: ring })).toBe(1);
     expect(ring.scopeSecret(ref)).toEqual(secret);
+    // Handed out as a copy: the caller zeroizing it (examples/e2ee `addMember`) leaves the keyring's own whole.
+    ring.scopeSecret(ref)!.fill(0);
+    expect(ring.scopeSecret(ref)).toEqual(secret);
     // The old User Key is not the signed one any more.
     expect(await errorOf(acceptKeyboxes(v, { userId: "bob", userKey: bobAcc.identity.userKey, boxes: served, keyring: ring }))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "key" } });
     // A box the server forged fails, and leaves the keyring as it was (no box of the batch is added).
