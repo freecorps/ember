@@ -1013,3 +1013,31 @@ describe("the review of PR #208, eighth round (the component)", () => {
     expect(((await w.t.query(w.api.kt.userProof, { userId: "ana" }, GLOBAL)) as KtProofBundle).cosigs).toBeUndefined();
   }, 60_000);
 });
+
+describe("the review of PR #208, eleventh round (the component)", () => {
+  it("a former URL's pending backoff never delays asking the witness's NEW URL for its policy", async () => {
+    const A = "https://a.test/v1";
+    const B = "https://b.test/v1";
+    const witnesses = [{ id: "w1", url: A }];
+    const w = await world({ ktExtra: { witnesses }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const W = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => w.t.now(), idpKeys });
+    const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
+    let aDown = false;
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => (new URL(u).host === "a.test" && aDown ? Promise.reject(new Error("down")) : h(new Request(u, init))));
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    const tree = (await status(w)).treeSize;
+    expect(tree).toBeGreaterThan(0);
+    // A has been down a long time: its next retry is an hour out.
+    aDown = true;
+    await w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 12, witnessId: "w1", witnessUrl: A, outcome: { status: "unavailable" } }, GLOBAL);
+    expect((await status(w)).relays[0]!.relay?.retryAt).toBe(w.t.now() + 60 * 60_000);
+    // The operator moves it to B (healthy, never seen: its policy gates the batch): the batch asks B right away.
+    witnesses[0]!.url = B;
+    await users(w, ["bob"]);
+    await w.t.advance(30_000);
+    const st = await status(w);
+    expect(st.gate).toBe(null);
+    expect(st.treeSize).toBeGreaterThan(tree);
+  }, 60_000);
+});

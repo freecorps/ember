@@ -337,6 +337,12 @@ export const ktTables = {
     witnessSize: v.optional(v.number()),
     attempt: v.number(),
     retryAt: v.optional(v.number()),
+    /**
+     * The witness as configured when this outcome was recorded (its URL, its pin's hex `keyId`, `""`: none): a retry
+     * scheduled for a former URL or pin is not this witness's (`retryOf`).
+     */
+    relayUrl: v.optional(v.string()),
+    relayKeyId: v.optional(v.string()),
     policy: v.optional(v.any()),
     /** The witness URL the policy came from: after a witness change, the old one's policy no longer applies. */
     policyUrl: v.optional(v.string()),
@@ -534,6 +540,9 @@ function relayRow(db: LooseReader, logId: string, witnessId: string): Row | null
 const pinIdOf = (w: { key?: SignatureKey }): string => (w.key ? hex(signingKeyId(w.key)) : "");
 /** Whether a client would take a cosignature at `now`: younger than `KT_COSIG_MAX_AGE_MS`, not dated past `KT_COSIG_MAX_SKEW_MS`. */
 const cosigUsable = (c: WitnessCosig, now: number): boolean => now - c.timestamp < KT_COSIG_MAX_AGE_MS && c.timestamp <= now + KT_COSIG_MAX_SKEW_MS;
+/** The pending retry of a witness's relay row, only if it was scheduled for the witness as configured now (URL, pin). */
+const retryOf = (r: Row | null, w: KtWitnessRef): number | undefined =>
+  r && r.relayUrl === w.url && ((r.relayKeyId as string | undefined) ?? "") === pinIdOf(w) && typeof r.retryAt === "number" ? r.retryAt : undefined;
 /** Whether a cosignature is by the witness's pinned key (any, without a pin). */
 const byPin = (c: WitnessCosig, w: KtWitnessRef): boolean => !w.key || sameKey(c.key, w.key);
 
@@ -1277,7 +1286,9 @@ export const ktFunctions = {
         if (bp.gate === "policy") {
           for (const w of witnessesOf(cfg)) {
             const relay = relayRow(db, a.logId, w.id);
-            if (keptPolicy(relay, w) || (typeof relay?.retryAt === "number" && relay.retryAt > c.now)) continue;
+            // (A retry still pending for a FORMER URL or pin of that witness holds nothing back: ask the current one.)
+            const retry = retryOf(relay, w);
+            if (keptPolicy(relay, w) || (retry !== undefined && retry > c.now)) continue;
             c.scheduler?.runAfter(0, SUBMIT, { logId: a.logId, witnessId: w.id });
           }
         }
@@ -1608,7 +1619,7 @@ export const ktFunctions = {
       // to retry what it blocked); `config` without one (no secret, a bad URL) waits for the operator.
       const needsBackoff =
         o.status === "unavailable" || o.status === "refused" || o.status === "diverged" || (o.status === "config" && (o.policy !== undefined || o.policyFailed === true)) || (o.status === "ok" && o.policyFailed === true) || noPolicy;
-      let retryAt = r?.retryAt as number | undefined;
+      let retryAt = retryOf(r, w);
       let cosigRefreshAt = typeof r?.cosigRefreshAt === "number" && r.cosigUrl === w.url ? r.cosigRefreshAt : undefined;
       let attempt = 0;
       if (o.status === "backlog") c.scheduler?.runAfter(0, SUBMIT, { logId: a.logId, witnessId: w.id });
@@ -1639,6 +1650,8 @@ export const ktFunctions = {
       const doc = {
         logId: a.logId,
         witnessId: w.id,
+        relayUrl: w.url,
+        relayKeyId: pin,
         at: c.now,
         status: o.status,
         attempt,
