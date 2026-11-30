@@ -1432,6 +1432,20 @@ export const ktFunctions = {
     },
   }),
   /**
+   * The policy kept for one configured witness (`witnessId`: read from its current URL, checked against its current
+   * signing-key pin), or null: what `kt.submit` packs and checks a submission under when its own `GET /policy` failed,
+   * the same bounds `kt.submission` applies for that witness.
+   */
+  relayPolicy: query({
+    args: { logId: v.string(), witnessId: v.string() },
+    returns: anyValue,
+    handler: (ctx, a) => {
+      const c = ctx as unknown as KtCtx;
+      const w = witnessesOf(configOf(c)).find((x) => x.id === a.witnessId);
+      return w ? keptPolicy(relayRow(c.db as LooseReader, a.logId, w.id), w) : null;
+    },
+  }),
+  /**
    * What the operator watches per log: the last relay of each witness (`relays`: status, the witness's refusal code
    * and reason, its size, a policy mismatch with the install, `diverged` when it holds a head this log does not;
    * `relay`: the first witness's, as before several), why batches publish nothing (`gate`), pending entities
@@ -1809,8 +1823,10 @@ async function relayTo(c: RelayCtx, root: RootConfig, cfg: KtConfig, wr: KtWitne
       const diverged = theirs ? (!mine || theirs.treeSize > mine.treeSize ? "ahead" : theirs.treeSize === mine.treeSize && !sameStatement(theirs, mine) ? "equivocation" : null) : null;
       outcome = diverged ? { status: "diverged", reason: diverged, witnessSize: size, ...seen } : { status: "backlog", witnessSize: size, ...seen };
       // This witness's own bounds: each submission is composed under them (never under another witness's), and one
-      // epoch alone over them is never sent (it would be refused again and again).
-      const p = seen.policy;
+      // epoch alone over them is never sent (it would be refused again and again). ONE policy for the packing and the
+      // final checks (`misfit`, `maxBodyBytes`): the one just read, else (its `/policy` failed) the one kept for this
+      // witness, which `kt.submission` packs under too.
+      const p = seen.policy ?? (((await c.runQuery("kt:relayPolicy", { logId, witnessId: wr.id })) as KtWitnessPolicy | null) ?? undefined);
       const own = p ? ktHardenedLimits(ktLimitsOf(cfg), p) : null;
       const bodyMax = Math.min(p?.maxBodyBytes ?? Infinity, cfg.witnessMaxBodyBytes ?? KT_WITNESS_MAX_BODY_BYTES);
       const ask = (maxEpochs?: number) =>

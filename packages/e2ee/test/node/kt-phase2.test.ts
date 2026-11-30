@@ -661,6 +661,44 @@ describe("the review of PR #208, second round (the component)", () => {
     expect(posts).toBeGreaterThan(1);
     expect(tooLarge).toBe(0);
   }, 60_000);
+
+  it("a witness whose /policy fails is checked under the policy KEPT for it: an epoch over its kept maxBodyBytes is `config`, never a 413", async () => {
+    const w = await world({ witnessUrl: "https://witness.test/v1", env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const now = () => w.t.now();
+    const witness = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys });
+    let submitsDown = true;
+    let policyDown = false;
+    let maxBodyBytes = KT_WITNESS_MAX_BODY;
+    let tooLarge = 0;
+    let posts = 0;
+    vi.stubGlobal("fetch", async (u: string, init?: RequestInit) => {
+      const path = new URL(u).pathname;
+      if (path.endsWith("/policy") && policyDown) throw new Error("down");
+      if (path.endsWith("/submit")) {
+        if (submitsDown) throw new Error("down");
+        posts++;
+      }
+      const res = await witnessHttpHandler(witness, { base: "/v1", secret: SECRET, maxBodyBytes })(new Request(u, init));
+      if (res.status === 413) tooLarge++;
+      return res;
+    });
+    await users(w, ["ana", "bob"]);
+    await w.t.advance(5000);
+    const tree = (await status(w)).treeSize;
+    expect(tree).toBeGreaterThanOrEqual(2);
+    const singles: number[] = [];
+    for (let i = 0; i < tree; i++) singles.push(bytesOf((await rawSubmission(w, { fromSize: i, maxEpochs: 1 }))!));
+    // The witness's limit drops below any epoch; the relay reads (and keeps) that policy while submissions still fail.
+    maxBodyBytes = Math.min(...singles) - 1;
+    await w.t.advance(120_000);
+    expect((await status(w)).relay).toMatchObject({ policyRevision: 2 });
+    // Then its `/policy` fails and submissions get through: the kept policy decides, nothing is POSTed.
+    policyDown = true;
+    submitsDown = false;
+    await w.t.advance(120_000);
+    expect((await status(w)).relay).toMatchObject({ status: "config", reason: "maxBodyBytes" });
+    expect([posts, tooLarge]).toEqual([0, 0]);
+  }, 60_000);
 });
 
 describe("the review of PR #208, third round (the component)", () => {
