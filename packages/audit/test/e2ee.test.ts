@@ -388,4 +388,182 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(await internal("readArchive", { key })).toMatchObject({ total: 0, entries: [], next: null });
     await expect(ember.action(unsafeRef<"action">("purge:run"), { table: "", mode: "delete", archives: false })).rejects.toThrow(/needs a table/);
   });
+
+  test("#207 (CWE-362): a delayed archiveOnce with a pre-purge snapshot never overwrites a post-purge committed archive", async () => {
+    let other: (() => Promise<unknown>) | null = null;
+    const { ember, bucket, internal, archived } = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        delete: b.delete.bind(b),
+        // Action A read the pre-purge rows and is about to put: meanwhile a purge runs AND Action B archives and commits.
+        put: async (k: string, body: Uint8Array, opts: never) => {
+          const run = other;
+          other = null;
+          if (run) await run();
+          return b.put(k, body, opts);
+        },
+      }),
+    });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "SALARY-DELAYED" });
+    await ember.advance(2 * DAY);
+    other = async () => {
+      await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "redact", archives: false });
+      await internal("archive");
+    };
+    const res = (await internal("archive")) as { skippedPut: boolean; deleted: number };
+    expect(res).toMatchObject({ skippedPut: true, deleted: 0 });
+    expect(bucket.conflicts).toBe(1);
+    const all = await archived();
+    expect(all).toHaveLength(1);
+    expect(encodeJson(all)).not.toContain("SALARY-DELAYED");
+  });
+
+  test("#207: 5-attempt exhaustion never deletes another action's committed archive; pending exhaustion wipes its own stale snapshot", async () => {
+    // Part 1: Action A exhausts all 5 attempts against purges; right before its exhaustion cleanup runs, Action B
+    // archives and commits the batch. Action A's conditional cleanup loses on etag and Action B's committed object stays.
+    let n = 0;
+    let triggerCommit: (() => Promise<unknown>) | null = null;
+    const { ember, bucket, internal, archived } = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        delete: b.delete.bind(b),
+        put: async (k: string, body: Uint8Array, opts: { customMetadata?: Record<string, string> }) => {
+          if (opts?.customMetadata?.purgeGen === "-1" && triggerCommit) {
+            const fn = triggerCommit;
+            triggerCommit = null;
+            await fn();
+          }
+          const out = await b.put(k, body, opts);
+          if (out !== null && opts?.customMetadata?.purgeGen !== "-1" && ++n <= 5) {
+            // Each time Action A puts, bump the purge generation so its commit returns `stale`.
+            await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: `bump${n}`, secret: `S-${n}` });
+            await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: false });
+          }
+          return out;
+        },
+      }),
+    });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-COMMITTED" });
+    await ember.advance(2 * DAY);
+    triggerCommit = () => internal("archive");
+    await expect(internal("archive")).rejects.toThrow(/purges kept running/);
+    // Action A's exhaustion cleanup lost the conditional put; Action B's committed object is intact.
+    expect(bucket.conflicts).toBe(1);
+    expect(bucket.objects.size).toBe(1);
+    expect(encodeJson(await archived())).toContain("KEEP-COMMITTED");
+
+    // Part 2: When no other action commits, exhaustion atomically wipes its own stale snapshot to an empty placeholder
+    // (`purgeGen: "-1"`) so no pre-purge plaintext stays in R2, and the next run archives cleanly.
+    let m = 0;
+    const w2 = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        delete: b.delete.bind(b),
+        put: async (k: string, body: Uint8Array, opts: { customMetadata?: Record<string, string> }) => {
+          const out = await b.put(k, body, opts);
+          if (out !== null && opts?.customMetadata?.purgeGen !== "-1" && ++m <= 5) {
+            await w2.ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: `b${m}`, secret: `S-${m}` });
+            await w2.ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "redact", archives: false });
+          }
+          return out;
+        },
+      }),
+    });
+    await w2.ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m0", secret: "SECRET-STALE" });
+    await w2.ember.advance(2 * DAY);
+    await expect(w2.internal("archive")).rejects.toThrow(/purges kept running/);
+    expect(encodeJson(await w2.archived())).not.toContain("SECRET-STALE");
+    expect([...w2.bucket.objects.values()][0]!.customMetadata.purgeGen).toBe("-1");
+    expect(await w2.internal("archive")).toMatchObject({ archived: 1, deleted: 1, skippedPut: false });
+    expect(encodeJson(await w2.archived())).not.toContain("SECRET-STALE");
+  });
+
+  test("#207: batch count matches actual archived rows when a delete purge removes rows from a pending batch", async () => {
+    let purge: (() => Promise<unknown>) | null = null;
+    const { ember, bucket, internal } = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        delete: b.delete.bind(b),
+        put: async (k: string, body: Uint8Array, opts: never) => {
+          const p = purge;
+          purge = null;
+          if (p) await p();
+          return b.put(k, body, opts);
+        },
+      }),
+    });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "DEL-1" });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m2", secret: "DEL-2" });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-1" });
+    await ember.advance(2 * DAY);
+    purge = () => ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: false });
+    expect(await internal("archive")).toMatchObject({ archived: 1, deleted: 1 });
+    const obj = [...bucket.objects.values()][0]!;
+    expect(obj.customMetadata.count).toBe("1");
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: Array<{ count: number; bytes: number }> };
+    expect(batches.page[0]).toMatchObject({ count: 1, bytes: obj.size });
+  });
+
+  test("#207 (Mira): scrubOne emptying an archive fences against a concurrent rewrite before deleting", async () => {
+    let raced = false;
+    const { ember, bucket, internal, archived } = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        list: b.list.bind(b),
+        put: b.put.bind(b),
+        delete: b.delete.bind(b),
+        get: async (k: string) => {
+          const o = await b.get(k);
+          if (o && !raced) {
+            raced = true;
+            // Concurrent writer rewrites the archive with a surviving `other` row after `scrubOne` read it.
+            const rows = (await gunzipNdjson(await o.arrayBuffer())) as AuditEntry[];
+            rows.push({ ...rows[0]!, _id: "other_1", table: "other", docId: "o1", diff: { title: { to: "CONCURRENT-KEEP" } } });
+            await b.put(k, await gzipNdjson(rows), { customMetadata: { ...o.customMetadata, count: String(rows.length) } });
+          }
+          return o;
+        },
+      }),
+    });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "DEL-ME" });
+    await ember.advance(2 * DAY);
+    await internal("archive");
+    const r = (await internal("scrubArchives", { table: "mail", mode: "delete", fields: ["title"] })) as { rewritten: number; removed: number; rows: number };
+    // Conditional fence failed against the concurrent rewrite, retried, and kept the surviving row instead of deleting the key.
+    expect(bucket.conflicts).toBe(1);
+    expect(r).toMatchObject({ rewritten: 1, removed: 0, rows: 1 });
+    expect(bucket.objects.size).toBe(1);
+    expect(encodeJson(await archived())).toContain("CONCURRENT-KEEP");
+    expect(encodeJson(await archived())).not.toContain("DEL-ME");
+  });
+
+  test("#207: scrubArchives updates the origin shard's batch row via archive shard metadata", async () => {
+    const { ember, bucket } = purgeSetup();
+    const internalOn = (shard: string, name: string, args: unknown = {}) =>
+      (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, shard);
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "S-ORG" }, { shard: "org:acme" });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-ORG" }, { shard: "org:acme" });
+    await ember.advance(2 * DAY);
+    await internalOn("org:acme", "archive");
+    const obj = [...bucket.objects.values()][0]!;
+    expect(obj.customMetadata.shard).toBe("org:acme");
+    // Scrub from a different shard (`global:main`): `org:acme`'s batch row must still be updated!
+    expect(await internalOn("global:main", "scrubArchives", { table: "mail", mode: "delete", fields: ["title"] })).toMatchObject({ rewritten: 1, rows: 1 });
+    const updatedObj = [...bucket.objects.values()][0]!;
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } }, { shard: "org:acme" })) as { page: Array<{ count: number; bytes: number }> };
+    expect(batches.page[0]).toMatchObject({ count: 1, bytes: updatedObj.size });
+  });
 });

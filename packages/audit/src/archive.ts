@@ -12,7 +12,11 @@ export interface R2BucketLike {
   put(
     key: string,
     value: ArrayBuffer | Uint8Array | string,
-    options?: { httpMetadata?: { contentType?: string; contentEncoding?: string }; customMetadata?: Record<string, string>; onlyIf?: { etagMatches?: string } },
+    options?: {
+      httpMetadata?: { contentType?: string; contentEncoding?: string };
+      customMetadata?: Record<string, string>;
+      onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string };
+    },
   ): Promise<unknown>;
   head(key: string): Promise<{ key: string; size: number; etag?: string; customMetadata?: Record<string, string> } | null>;
   get(key: string): Promise<{ body: ReadableStream<Uint8Array>; etag?: string; customMetadata?: Record<string, string>; arrayBuffer(): Promise<ArrayBuffer> } | null>;

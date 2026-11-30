@@ -258,14 +258,17 @@ async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
     return { batch: batch._id, key: null, archived: 0, deleted: r.deleted, more: r.more, skippedPut: false };
   }
   const bucket = bucketOf(ctx);
-  const there = await bucket.head(batch.key);
-  if (there && there.customMetadata?.[GEN_META] === String(batch.gen)) {
+  let prev = await bucket.head(batch.key);
+  if (prev && prev.customMetadata?.[GEN_META] === String(batch.gen)) {
     // A run before this one wrote the object (under the current purge generation) and stopped before the delete:
     // only the delete is left.
-    const r = (await ctx.runMutation(commitRef, { id: batch._id, bytes: there.size, gen: batch.gen })) as { deleted: number; more: boolean; stale?: boolean };
-    if (!r.stale) return { batch: batch._id, key: batch.key, archived: Number(there.customMetadata?.count ?? batch.count), deleted: r.deleted, more: r.more, skippedPut: true };
+    const count = prev.customMetadata?.count !== undefined ? Number(prev.customMetadata.count) : batch.count;
+    const r = (await ctx.runMutation(commitRef, { id: batch._id, bytes: prev.size, count, gen: batch.gen })) as { deleted: number; more: boolean; stale?: boolean };
+    if (!r.stale) return { batch: batch._id, key: batch.key, archived: count, deleted: r.deleted, more: r.more, skippedPut: true };
   }
+  let writtenEtag: string | undefined;
   for (let attempt = 0; attempt < ARCHIVE_SNAPSHOT_TRIES; attempt++) {
+    if (attempt > 0) prev = await bucket.head(batch.key);
     const read = (await ctx.runQuery(rowsRef, { id: batch._id })) as { rows: AuditEntry[]; gen: number } | null;
     if (read === null) {
       // Another run (the cron's job and the dashboard's "archive now", or a job recovered while the first one was
@@ -274,20 +277,38 @@ async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
       return { batch: batch._id, key: batch.key, archived: 0, deleted: 0, more: false, skippedPut: true };
     }
     const { rows, gen } = read;
+    const prevGen = prev?.customMetadata?.[GEN_META] !== undefined ? Number(prev.customMetadata[GEN_META]) : undefined;
+    if (prev && prevGen !== undefined && prevGen > gen) continue;
     const body = await gzipNdjson(rows);
-    await bucket.put(batch.key, body, {
+    // Fence against a concurrent action committing a newer snapshot between our `head` and `put` (CWE-362): only
+    // overwrite the exact object we observed, or create when absent.
+    const put = (await bucket.put(batch.key, body, {
       httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
-      customMetadata: { count: String(rows.length), firstAt: String(batch.firstAt), lastAt: String(batch.lastAt), batch: batch._id, [GEN_META]: String(gen) },
-    });
+      customMetadata: { count: String(rows.length), firstAt: String(batch.firstAt), lastAt: String(batch.lastAt), batch: batch._id, shard: ctx.shard, [GEN_META]: String(gen) },
+      onlyIf: prev?.etag !== undefined ? { etagMatches: prev.etag } : { etagDoesNotMatch: "*" },
+    })) as { etag?: string } | null;
+    // Another writer created or updated the object since our `head`: re-check before writing.
+    if (put === null) continue;
+    writtenEtag = put?.etag;
     // `put` resolved: the object is written (R2 writes are atomic and strongly consistent).
-    const r = (await ctx.runMutation(commitRef, { id: batch._id, bytes: body.byteLength, gen })) as { deleted: number; more: boolean; stale?: boolean };
+    const r = (await ctx.runMutation(commitRef, { id: batch._id, bytes: body.byteLength, count: rows.length, gen })) as { deleted: number; more: boolean; stale?: boolean };
     // A purge ran since the read: what was just written may hold rows as they were before it. Read them again.
     if (r.stale) continue;
     return { batch: batch._id, key: batch.key, archived: rows.length, deleted: r.deleted, more: r.more, skippedPut: false };
   }
-  // Purges kept moving the generation: the batch stays pending (the next run writes it again before any delete), and
-  // the snapshot just written goes (best effort: if it stays, that next run replaces it).
-  await bucket.delete?.(batch.key).catch(() => {});
+  // Purges kept moving the generation: the batch stays pending (the next run writes it again before any delete).
+  // Never issue an unguarded `delete` (another action may have committed this key meanwhile): if the batch is still
+  // pending and we wrote a stale snapshot, atomically wipe ONLY our own etag to an empty placeholder (`purgeGen: -1`)
+  // so no pre-purge plaintext stays in R2 while any concurrent commit is preserved.
+  if (writtenEtag !== undefined && (await ctx.runQuery(rowsRef, { id: batch._id })) !== null) {
+    await bucket
+      .put(batch.key, await gzipNdjson([]), {
+        httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+        customMetadata: { count: "0", firstAt: String(batch.firstAt), lastAt: String(batch.lastAt), batch: batch._id, shard: ctx.shard, [GEN_META]: "-1" },
+        onlyIf: { etagMatches: writtenEtag },
+      })
+      .catch(() => {});
+  }
   throw new EmberError("StorageError", "audit: purges kept running while this batch was archived; it stays pending and the next run archives it");
 }
 
@@ -360,7 +381,17 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
     let bytes = 0;
     const removed = !after.length && !!bucket.delete;
     if (removed) {
-      // Only `table`'s rows were in it: another purge (of another table) has nothing to keep here.
+      if (obj.etag !== undefined) {
+        // R2 `delete` has no conditional precondition: fence against a concurrent rewrite first via conditional `put`
+        // matching the etag we read. If another writer changed `key` since our `get`, `put` returns `null` and we retry
+        // without deleting their object.
+        const fenced = await bucket.put(key, await gzipNdjson([]), {
+          httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+          customMetadata: { ...meta, count: "0" },
+          onlyIf: { etagMatches: obj.etag },
+        });
+        if (fenced === null) continue;
+      }
       await bucket.delete!(key);
     } else {
       const body = await gzipNdjson(after);
@@ -373,7 +404,10 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       if (put === null) continue;
       bytes = body.byteLength;
     }
-    if (meta.batch) await ctx.runMutation(archiveScrubbedRef, { batch: meta.batch, count: after.length, bytes, removed });
+    if (meta.batch) {
+      const target = meta.shard && meta.shard !== ctx.shard ? ctx.onShard(meta.shard) : ctx;
+      await target.runMutation(archiveScrubbedRef, { batch: meta.batch, count: after.length, bytes, removed });
+    }
     return { changed, rewritten: !removed, removed };
   }
   throw new EmberError("StorageError", `audit: archive ${key} kept changing while it was scrubbed; run the purge again`);
@@ -492,7 +526,7 @@ export const functions = {
      * answers `stale` (#207).
      */
     commit: internalMutation({
-      args: { id: v.id("batches"), bytes: v.number(), gen: v.optional(v.number()) },
+      args: { id: v.id("batches"), bytes: v.number(), count: v.optional(v.number()), gen: v.optional(v.number()) },
       handler: (ctx, a) => {
         const b = ctx.db.get(a.id);
         if (!b || b.state !== "pending") return { deleted: 0, more: false };
@@ -504,7 +538,7 @@ export const functions = {
           ctx.db.delete(eid);
           deleted++;
         }
-        ctx.db.patch(a.id, { state: "archived", ids: undefined, archivedAt: ctx.now, bytes: a.bytes });
+        ctx.db.patch(a.id, { state: "archived", ids: undefined, archivedAt: ctx.now, bytes: a.bytes, ...(a.count !== undefined ? { count: a.count } : {}) });
         const more = ctx.db.query("entries").withIndex("by_at", (q) => q.lt("at", b.cutoff)).first() !== null;
         if (more) ctx.scheduler.runAfter(0, archiveRef, {});
         return { deleted, more };

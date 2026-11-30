@@ -13,11 +13,22 @@ export function memoryBucket(o: { conditional?: boolean } = {}) {
     puts: 0,
     /** Conditional puts that lost (their etag no longer the object's). */
     conflicts: 0,
-    async put(key: string, value: ArrayBuffer | Uint8Array | string, p?: { customMetadata?: Record<string, string>; httpMetadata?: Record<string, string>; onlyIf?: { etagMatches?: string } }) {
+    async put(
+      key: string,
+      value: ArrayBuffer | Uint8Array | string,
+      p?: { customMetadata?: Record<string, string>; httpMetadata?: Record<string, string>; onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string } },
+    ) {
       const want = p?.onlyIf?.etagMatches;
-      if (o.conditional !== false && want !== undefined && objects.get(key)?.etag !== want) {
-        this.conflicts++;
-        return null;
+      const forbid = p?.onlyIf?.etagDoesNotMatch;
+      if (o.conditional !== false) {
+        if (want !== undefined && objects.get(key)?.etag !== want) {
+          this.conflicts++;
+          return null;
+        }
+        if (forbid !== undefined && (forbid === "*" ? objects.has(key) : objects.get(key)?.etag === forbid)) {
+          this.conflicts++;
+          return null;
+        }
       }
       this.puts++;
       const body = toBytes(value).slice();
