@@ -490,6 +490,19 @@ describe("#203: the deploy guard's shard set, the allowance bound to it, and the
     expect(plain.lines.some((l) => l.includes("global:main's shard catalog could not be read") && l.includes("only the registry's shards are asked"))).toBe(true);
   });
 
+  it("the guard itself: an unread global:main catalog (a warning without a flag) never reports `complete`", async () => {
+    const rt = runtime(null, { directoryDown: true });
+    const f = (async (u: string | URL | Request, init?: RequestInit) => rt.handle(new URL(String(u)), init)) as typeof fetch;
+    const lines: string[] = [];
+    const base = { url: "https://app.example.workers.dev", adminToken: "tok", schema: { version: S2 }, fetch: f, log: (l: string) => lines.push(l), catalog: async () => ["org:a"] };
+    const r = await e2eeDeployGuard({ ...base, directory: true });
+    expect(r.unchecked).toEqual([]);
+    expect(r.complete).toBe(false);
+    expect(lines.some((l) => l.includes("global:main's shard catalog could not be read"))).toBe(true);
+    rt.caps.directoryDown = false;
+    expect((await e2eeDeployGuard({ ...base, directory: true })).complete).toBe(true);
+  });
+
   it("a runtime whose E2EE planner is not this CLI's: with a flag nothing is trusted (E2eeCoverageError), without one a warning", async () => {
     for (const planner of [null, 0, 2]) {
       const t = setup("downgrade", { planner });

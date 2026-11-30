@@ -487,6 +487,8 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
   const { unknown } = listed;
   // global:main's own catalog (every shard registers there; a `.e2ee()` shard before its first write), unioned with the
   // registry's best-effort list. With a relaxing flag, one that cannot be read checks nothing (fail closed).
+  // An unread catalog (a warning without a relaxing flag) never makes the guard `complete`.
+  let directoryRead = true;
   if (o.directory && !o.shards?.length) {
     try {
       if (!(support.features ?? []).includes(SHARDS_FEATURE)) throw new Error("the deployed runtime has no GET /api/_ember/shards (admin level 19)");
@@ -494,6 +496,7 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
     } catch (e) {
       const error = `global:main's shard catalog could not be read (${(e as Error).message})`;
       if (o.arm) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error }], ...deployed, ...(plannerMismatch ? { plannerMismatch } : {}), complete: false };
+      directoryRead = false;
       log(`  warning: e2ee deploy guard: ${error}; only the registry's shards are asked`);
     }
   }
@@ -505,7 +508,7 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
     // Armed: a shard that planned `ok` but did not record the token would not apply the allowance (it keeps its refusal).
     ...(o.arm ? outcomes.flatMap((x) => (x.state === "ok" && (x.answer as ShardPreflight & { armed?: unknown }).armed !== true ? [{ shard: x.shard, error: "it did not record the deploy's arm token (an older runtime)" }] : [])) : []),
   ];
-  return { shards: outcomes.length, refusals, unchecked, ...deployed, ...(plannerMismatch ? { plannerMismatch } : {}), complete: !!o.catalog && !o.shards?.length && unchecked.length === 0 };
+  return { shards: outcomes.length, refusals, unchecked, ...deployed, ...(plannerMismatch ? { plannerMismatch } : {}), complete: !!o.catalog && !o.shards?.length && directoryRead && unchecked.length === 0 };
 }
 
 /** Throws the guard's error for `report` (nothing when no `.e2ee()` refusal). */
