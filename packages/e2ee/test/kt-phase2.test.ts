@@ -179,7 +179,10 @@ describe("quorumWitness: k of n witnesses (#195)", () => {
     // A member whose cosignature does not verify (another key pinned) is not counted either.
     t.down.clear();
     const wrong = quorumWitness([{ ...t.members[0]!, key: pub(generateSigningKeyPair("classic")) }, t.members[1]!], { threshold: 2, now: () => t.clock.now });
-    await rejectsWith(wrong.highest("users"), "KtWitnessRequired", { reason: "unavailable" });
+    // Too few left: the refusal to authenticate is reported as such (never an outage).
+    await rejectsWith(wrong.highest("users"), "KtUnauthenticatedHeadError", { reason: "cosig" });
+    // Enough without it: the quorum still answers.
+    expect((await quorumWitness([{ ...t.members[0]!, key: pub(generateSigningKeyPair("classic")) }, t.members[1]!, t.members[2]!], { threshold: 2, now: () => t.clock.now }).highest("users"))!.treeSize).toBe(2);
   });
 
   it("one equivocating witness is a split view at once, whatever the threshold", async () => {
@@ -774,6 +777,21 @@ describe("the review of PR #208, fourth round (unit)", () => {
     t.down.add("w2");
     t.down.add("w3");
     expect((await verify(quorumWitness(t.members, { threshold: 2, now: () => t.clock.now }), { ktPin: first.ktPin }, first.pin)).ktStatus).toBe("unverified-offline");
+  });
+
+  it("quorumWitness: a 1-of-1 member that fails authentication is that refusal, not unavailable (never offline)", async () => {
+    const { ana, log } = directory();
+    const t = trio();
+    await t.raw[0]!.submit(log.log.submission(0)!);
+    const good = quorumWitness([t.members[0]!], { threshold: 1, now: () => t.clock.now });
+    const first = await verifyUserWithKt(ana.chain, opts("ana"), { bundle: log.log.bundle("user", "ana")!, logId: "users", witness: good, verificationMode: "tofu-alert" });
+    // The member's pinned key is another: its head does not authenticate.
+    const bad = quorumWitness([{ ...t.members[0]!, key: pub(generateSigningKeyPair("classic")) }], { threshold: 1, now: () => t.clock.now });
+    await rejectsWith(bad.highest("users"), "KtUnauthenticatedHeadError", { reason: "cosig" });
+    await rejectsWith(verifyUserWithKt(ana.chain, { ...opts("ana"), pin: first.pin }, { bundle: log.log.bundle("user", "ana")!, logId: "users", ktPin: first.ktPin, witness: bad, verificationMode: "tofu-alert" }), "KtUnauthenticatedHeadError", { reason: "cosig" });
+    // Down: still unavailable (offline for the pinned chain).
+    t.down.add("w1");
+    await rejectsWith(good.highest("users"), "KtWitnessRequired", { reason: "unavailable" });
   });
 
   it("verifyWithKt: a pinned witness's answer that fails authentication is never `unverified-offline`", async () => {

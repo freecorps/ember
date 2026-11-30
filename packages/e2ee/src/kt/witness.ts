@@ -1024,12 +1024,14 @@ type Answer = { id: string; sth: SignedSth | null };
  * `key`, cosigned by that key (fresh): an answer that is not is not counted. Any member that reports a split view, two
  * members with another STH at one size, another log key, or a consistency proof between two of their heads that does
  * not verify, is `KtSplitViewDetected` AT ONCE, whatever the threshold and however few answered: the heads that did
- * answer are compared before anything else. Fewer than `threshold` answers (that agree): `KtWitnessRequired
- * { unavailable }` (what `verifyWithKt` fails closed on in `strict`); enough answers but no head `threshold` of them
+ * answer are compared before anything else. Fewer than `threshold` answers (that agree): a member's
+ * `KtUnauthenticatedHeadError` if one refused to authenticate, else `KtWitnessRequired { unavailable }` (what
+ * `verifyWithKt` fails closed on in `strict`); enough answers but no head `threshold` of them
  * vouch for: `KtWitnessRequired { stale }`, or null when `threshold` of them never admitted the log. `submit`
  * submits to every member and succeeds when `threshold` admit the head; a member with a pinned `key` counts only
  * through `submitCosigned` and a cosignature of exactly that head by that key under its id. Members are independent:
- * two with one id, or two pinned to one key (one key holder counting twice toward `threshold`), are refused.
+ * two with one id, or two pinned to one key (one key holder counting twice toward `threshold`), are refused. An
+ * UNPINNED member is trusted to be the independent witness its id names (nothing proves it): pin every member.
  */
 export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuorumOptions): KeyTransparencyWitness {
   if (!Array.isArray(members) || members.length === 0 || !members.every((m) => typeof m === "object" && m !== null && isWitnessId(m.id) && typeof m.witness?.highest === "function")) throw invalidInput("witness", "format");
@@ -1084,11 +1086,12 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
       }
     });
   }
-  async function answerOf(m: KtQuorumMember, logId: string): Promise<Answer | null> {
+  /** A member's answer; one that fails authentication (its STH's signature, a pinned member's cosignature) is refused. */
+  async function answerOf(m: KtQuorumMember, logId: string): Promise<Answer> {
     const r = m.witness.highestCosigned ? await m.witness.highestCosigned(logId) : await m.witness.highest(logId).then((sth) => (sth ? { sth, cosig: null } : null));
     if (r === null) return { id: m.id, sth: null };
-    if (!isSignedSth(r.sth) || r.sth.logId !== logId || !verifySthSignature(r.sth)) return null;
-    if (m.key && !verifyWitnessCosig(r.sth, r.cosig, m.key, { witnessId: m.id, now: clock(), maxAgeMs: maxAge })) return null;
+    if (!isSignedSth(r.sth) || r.sth.logId !== logId || !verifySthSignature(r.sth)) throw ktUnauthenticated("signature");
+    if (m.key && !verifyWitnessCosig(r.sth, r.cosig, m.key, { witnessId: m.id, now: clock(), maxAgeMs: maxAge })) throw ktUnauthenticated("cosig");
     return { id: m.id, sth: copySth(r.sth) };
   }
   /** Whether member `m` admitted exactly `sth` (a pinned member: with its fresh cosignature of it). */
@@ -1105,7 +1108,7 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
     async highest(logId) {
       if (!isLogId(logId)) throw invalidInput("id", "format");
       const settled = await each((m) => answerOf(m, logId));
-      const answers = settled.flatMap((r) => (r.ok && r.value ? [r.value] : []));
+      const answers = settled.flatMap((r) => (r.ok ? [r.value] : []));
       const heads = answers.filter((a): a is { id: string; sth: SignedSth } => a.sth !== null);
       // First the heads that did answer, against one another (however few): one log key, one statement per size,
       // consistency proofs that verify. Else two views of the log, whatever the threshold.
@@ -1155,7 +1158,12 @@ export function quorumWitness(members: ReadonlyArray<KtQuorumMember>, o: KtQuoru
         for (const x of reach[j]!) reach[i]!.add(x);
       });
       // The heads agree: only now may too few answers be "unavailable".
-      if (answers.length < o.threshold) throw ktWitness("unavailable");
+      // Too few: a member's refusal to authenticate (a pinned witness's head without its valid cosignature) is
+      // reported as such, never as an outage (`verifyWithKt` never takes it offline); else unavailable.
+      if (answers.length < o.threshold) {
+        const refused = settled.find((r) => !r.ok && isOwnErrorCode(r.error, "KtUnauthenticatedHeadError"));
+        throw refused && !refused.ok ? refused.error : ktWitness("unavailable");
+      }
       // The highest size `threshold` witnesses vouch for: its own, and every larger one joined to it.
       for (let i = sizes.length - 1; i >= 0; i--) {
         let n = bySize.get(sizes[i]!)!.n;
