@@ -60,7 +60,7 @@ const optionalNumber = v.optional(v.number());
 export const functions = {
   chain: {
     appendOrg: m((ctx, a) => e2ee.appendOrgLink(ctx, a.link as never), { link: any }),
-    orgLinks: q((ctx, a) => e2ee.orgLinks(ctx, a.fromSeq ? { fromSeq: a.fromSeq as number } : {}), { fromSeq: v.optional(v.number()) }),
+    orgLinks: q((ctx, a) => e2ee.orgLinks(ctx, a.fromSeq ? { fromSeq: a.fromSeq as number } : {}), { fromSeq: optionalNumber }),
     appendUser: m((ctx, a) => e2ee.appendUserLink(ctx, a.link as never), { link: any }),
     userLinks: q((ctx, a) => e2ee.userLinks(ctx, a.userId as string), { userId: any }),
     pending: q((ctx) => e2ee.pendingRevocations(ctx)),
