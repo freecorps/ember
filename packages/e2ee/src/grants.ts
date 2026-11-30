@@ -177,13 +177,15 @@ function targetOf(f: Record<string, unknown>): GrantTarget {
   const kem = f.kem as KemName | undefined;
   switch (f.kind) {
     case "user":
-      if (!kem || !idFits(id)) throw new Error("kem");
+      if (!kem) throw new Error("kem");
+      if (!idFits(id)) throw new Error("id");
       return { kind: "user", userId: id, keyVersion: n, kem };
     case "scope":
       if (kem) throw new Error("kem");
       return { kind: "scope", scope: id, epoch: n };
     case "org":
-      if (!kem || !idFits(id)) throw new Error("kem");
+      if (!kem) throw new Error("kem");
+      if (!idFits(id)) throw new Error("id");
       return { kind: "org", orgId: id, epoch: n, kem };
     default:
       if (kem || n !== 0) throw new Error("link");
@@ -643,6 +645,9 @@ export async function openSharedItem<T extends Record<string, unknown> = Record<
   const want = o.item;
   if (typeof want !== "object" || want === null || typeof want.shard !== "string" || typeof want.table !== "string" || typeof want.docId !== "string") throw invalidInput("grant", "type");
   const item: GrantItem = { shard: want.shard, table: want.table, docId: want.docId };
+  // Required (`OpenGrantInput`): without the verified org nothing binds the grant's org, so no fetch is made.
+  const org = o.verifiedOrg;
+  if (typeof org !== "object" || org === null || typeof org.state !== "object" || org.state === null) throw invalidInput("grant", "type");
   const sameItem = (d: { shard: unknown; table: unknown; docId: unknown } | undefined) => typeof d === "object" && d !== null && d.shard === item.shard && d.table === item.table && d.docId === item.docId;
   const attempts = o.attempts ?? MAX_ATTEMPTS;
   if (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > MAX_ATTEMPTS) throw invalidInput("attempts", "range");
@@ -673,7 +678,7 @@ export async function openSharedItem<T extends Record<string, unknown> = Record<
     // that would otherwise send it into the retries (and end as `E2eeKeyMissing`).
     if (body && !sameItem(body.item)) throw grantInvalid("item");
     // Likewise a grant of another org, or for another key than the caller's: no retry can change either.
-    if (body && (typeof o.verifiedOrg !== "object" || o.verifiedOrg === null || body.org !== o.verifiedOrg.state?.orgId)) throw grantInvalid("item");
+    if (body && body.org !== org.state.orgId) throw grantInvalid("item");
     if (body && (typeof o.key !== "object" || o.key === null || !targetMatches(o.key, body.target))) throw grantInvalid("target");
     if (envelope && body) {
       last = { scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm };
