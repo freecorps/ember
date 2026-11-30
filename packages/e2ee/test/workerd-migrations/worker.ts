@@ -9,6 +9,7 @@ import { anyComponents, defineApp, defineSchema, defineShard, defineTable, e2eeC
 import { Workpool, workpool } from "@freecorps/ember-workpool";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
 import { E2eeMigrations } from "../../src/migrations.ts";
+import { e2eeFileRefValidator } from "../../src/files.ts";
 
 export { Shard } from "@freecorps/ember-runtime";
 
@@ -22,6 +23,8 @@ export const schema = defineSchema({
       .e2ee({ mode: "optional", scope: "org", fields: ["title", "body", "attachments"], wkms: ["scope-aes-gcm", "hpke-x25519"] })
       .index("by_n", ["n"]),
     vault: defineTable({ secret: v.string() }).e2ee({ mode: "required", scope: "org", fields: ["secret"] }),
+    /** #203: a field that holds a bare `v.file()` or an `E2eeFileRef`: the runners write `EMBERF2` there. */
+    refs: defineTable({ title: v.string(), file: v.optional(v.union(v.file(), e2eeFileRefValidator)) }).e2ee({ mode: "optional", scope: "org", fields: ["title", "file"], wkms: ["scope-aes-gcm", "hpke-x25519"] }),
   },
 });
 
@@ -40,6 +43,10 @@ export const functions = {
     insertMany: mutationGeneric({ args: { docs: v.array(any) }, handler: (ctx, a) => a.docs.map((d) => (ctx as unknown as Ctx).db.insert("notes", d)) }),
     patch: mutationGeneric({ args: { id: v.string(), doc: any }, handler: (ctx, a) => (ctx as unknown as Ctx).db.patch(a.id, a.doc) }),
     all: queryGeneric({ args: {}, handler: (ctx) => (ctx as unknown as Ctx).db.query("notes").collect() }),
+  },
+  refs: {
+    insert: mutationGeneric({ args: { doc: any }, handler: (ctx, a) => (ctx as unknown as Ctx).db.insert("refs", a.doc) }),
+    all: queryGeneric({ args: {}, handler: (ctx) => (ctx as unknown as Ctx).db.query("refs").collect() }),
   },
   vault: {
     insert: mutationGeneric({ args: { id: v.string(), _e2ee: any }, handler: (ctx, a) => (ctx as unknown as Ctx).db.insert("vault", { _e2ee: a._e2ee }, { id: a.id }) }),
