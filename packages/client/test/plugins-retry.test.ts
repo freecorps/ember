@@ -18,6 +18,8 @@ const api = anyApi as unknown as {
 function srv() {
   const ran: Array<{ body: unknown; who: unknown }> = [];
   const s = messagesServer({
+    // Opaque tokens `user:<sub>`, and JWTs (`jwt` below) of their `sub`.
+    verify: (t) => ({ subject: t.startsWith("user:") ? t.slice(5) : t.split(".x")[1]! }),
     mutations: {
       "messages:post": (db, { channel, body }, ctx) => {
         ran.push({ body, who: ctx.identity?.subject ?? null });
@@ -29,6 +31,9 @@ function srv() {
   return { s, ran };
 }
 
+const b64 = (o: unknown) => btoa(JSON.stringify(o)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+/** An unsigned JWT for `sub` (the fake server reads the subject after `.x`). */
+const jwt = (sub: string) => `${b64({ alg: "none" })}.${b64({ sub, iss: "t", exp: Math.floor(Date.now() / 1000) + 3600 })}.x${sub}`;
 const settle = (p: Promise<unknown>) => p.then((v) => ({ ok: v }), (e: { code?: string; message?: string }) => ({ err: e.code ?? e.message }));
 const code = (e: unknown) => (e as { code?: unknown }).code;
 
@@ -181,6 +186,81 @@ describe("plugins: retry", () => {
     expect(asked).toEqual([]);
     expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["once"]);
     client.close();
+  });
+
+  it("a JWT session's first call, made before its first token answer, is retried: the identity it was sent as is its own (S2)", async () => {
+    const { s, ran } = srv();
+    let asked = 0;
+    const plugin: ClientPlugin = { name: "p", mutationArgs: (a) => ({ wireArgs: { ...a } }), retry: (m) => (asked++, Promise.resolve({ ...m.args, body: "fresh" })) };
+    const client = makeClient(s, { plugins: [plugin], auth: async () => (await tick(5), jwt("alice")) });
+    expect(await settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }))).toHaveProperty("ok");
+    expect(asked).toBe(1);
+    expect(ran).toEqual([
+      { body: "taken", who: "alice" },
+      { body: "fresh", who: "alice" },
+    ]);
+    client.close();
+  });
+
+  it("the same fetcher answering for bob while a retry is in flight: nothing is queued as bob (S2)", async () => {
+    const { s, ran } = srv();
+    let who = "alice";
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let asked = 0;
+    const plugin: ClientPlugin = { name: "p", mutationArgs: (a) => ({ wireArgs: { ...a } }), retry: (m) => (asked++, gate.then(() => ({ ...m.args, body: "fresh" }))) };
+    const client = makeClient(s, { plugins: [plugin], auth: () => jwt(who) });
+    await settle(client.mutation(api.messages.post, { channel: "c", body: "warm" }));
+    const out = settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }));
+    await until(() => asked === 1);
+    who = "bob";
+    s.expireAuth();
+    await tick(50);
+    release();
+    expect(await out).toEqual({ err: "DocumentExists" });
+    await tick(20);
+    expect(ran.filter((r) => r.who === "bob")).toEqual([]);
+    client.close();
+  });
+
+  it("close() while a retry hook never settles: the caller rejects with `closed` (S1)", async () => {
+    const { s, ran } = srv();
+    let asked = 0;
+    const plugin: ClientPlugin = { name: "p", mutationArgs: (a) => ({ wireArgs: { ...a } }), retry: () => (asked++, new Promise(() => {})) };
+    const client = makeClient(s, { plugins: [plugin] });
+    const out = settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }));
+    await until(() => asked === 1);
+    client.close();
+    expect(await Promise.race([out, tick(50).then(() => "pending")])).toEqual({ err: "closed" });
+    expect(ran).toHaveLength(1);
+  });
+
+  it("a retry answering a value that is not a promise: the caller settles with the call it queued (N2)", async () => {
+    const { s, ran } = srv();
+    const plugin = { name: "p", mutationArgs: (a: Record<string, unknown>) => ({ wireArgs: { ...a } }), retry: () => ({ channel: "c", body: "plain value" }) } as unknown as ClientPlugin;
+    const client = makeClient(s, { plugins: [plugin] });
+    const out = settle(client.mutation(api.messages.post, { channel: "c", body: "taken" }));
+    expect(await Promise.race([out, tick(100).then(() => "pending")])).toHaveProperty("ok");
+    expect(ran.map((r) => r.body)).toEqual(["taken", "plain value"]);
+    // Nothing left in flight: discardPending counts none.
+    expect(await client.discardPending()).toBe(0);
+    client.close();
+  });
+});
+
+describe("plugins: the host", () => {
+  it("is a frozen `{ refresh }`, never the client: a plugin cannot read through it (S3)", () => {
+    const { s } = srv();
+    let host: unknown;
+    let closedWith: unknown;
+    const plugin: ClientPlugin = { name: "p", attach: (h) => (host = h), session: (e, h) => void (e === "close" && (closedWith = h)) };
+    const client = makeClient(s, { plugins: [plugin] });
+    expect(Object.keys(host as object)).toEqual(["refresh"]);
+    expect(Object.isFrozen(host)).toBe(true);
+    expect(host).not.toBe(client);
+    expect((host as { query?: unknown }).query).toBeUndefined();
+    client.close();
+    expect(closedWith).toBe(host);
   });
 });
 

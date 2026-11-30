@@ -378,10 +378,15 @@ interface Pending {
   opt?: Record<string, unknown> | undefined;
   /** While its plugin seals it: releases its place in the order (after the mutations before it), so a dropped one never blocks the rest. */
   turn?: (() => void) | undefined;
-  /** How many times its `mut` went out (a refusal after a resend may be of its own earlier, committed attempt). */
-  n?: number;
+  /**
+   * Plugins: `identityGen` when its `mut` first went out, on a socket carrying the client's current token; false when
+   * that socket ran as someone the client no longer is, or once it went out again (a refusal after a resend may be of
+   * its own earlier, committed attempt). A plugin's `retry` is asked only about a refusal with a number here, and the
+   * new call goes only as that identity.
+   */
+  ig?: number | false;
   resolve(value: unknown): void;
-  /** `server`: refused by the server, on the call's only send (only such a refusal goes through a plugin's `retry`). */
+  /** `server`: refused by the server (only such a refusal can go through a plugin's `retry`). */
   reject(e: EmberError, server?: boolean): void;
 }
 
@@ -623,6 +628,8 @@ const baseOf = (s: Sub | undefined): { value: unknown } | null => (s ? (s.confir
 const isThen = (x: unknown): x is PromiseLike<unknown> => typeof (x as { then?: unknown } | null)?.then === "function";
 /** A plugin's failure as the client reports it (a plugin's own error objects are kept as they are). */
 const plugErr = (e: unknown): EmberError => (e instanceof Error ? e : new EmberError("plugin_error", String(e))) as EmberError;
+/** The asynchronous half of the plugins' path (plugin-run.ts): one `import()`, a chunk loaded only by a client given a plugin. */
+const run = () => import("./plugin-run.ts");
 /** A frozen snapshot (not optimistic). */
 const snapOf = (status: QuerySnapshot["status"], value?: unknown, error?: unknown): QuerySnapshot => Object.freeze({ status, value, error, optimistic: false }) as QuerySnapshot;
 const LOADING: QuerySnapshot = snapOf("loading");
@@ -876,8 +883,10 @@ export class EmberClient {
   private app: WeakMap<object, Record<string, unknown>> | undefined;
   /** The chain that keeps plugin mutations in call order (each holds it until it is sent or dropped). */
   private lane: Promise<unknown> = Promise.resolve();
-  /** Plugins' `retry` calls in flight (their callers' `reject`): `discardPending` cancels them (with `discarded`). */
+  /** Plugins' `retry` calls in flight (each rejects its caller, once, and leaves): `discardPending` cancels them (with `discarded`), `close` with `closed`. */
   private rt: Set<(e: EmberError) => void> | undefined;
+  /** The plugin's host (`attach`, and `session("close")`). */
+  private host: ClientPluginHost | undefined;
 
   /** File uploads (PLAN §7): `client.files.upload(data, opts)`. */
   get files(): FilesApi {
@@ -950,9 +959,9 @@ export class EmberClient {
     if (ps?.[1]) throw new EmberError("bad_args", "use composePlugins");
     if ((this.px = ps?.[0])) {
       // Loaded now (see plugin-run.ts).
-      import("./plugin-run.ts").catch(() => {});
-      // The client is the plugin's host (`refresh` below).
-      this.px.attach?.(this as unknown as ClientPluginHost);
+      run().catch(() => {});
+      // Its host: `refresh` only (never the client: a plugin nearer the wire than another must not read through it).
+      this.px.attach?.((this.host = Object.freeze({ refresh: (l?: boolean) => this.refresh(l) })));
     }
 
     const connectivity = options.connectivity === undefined ? browserConnectivity() : options.connectivity;
@@ -1070,7 +1079,7 @@ export class EmberClient {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.px?.session?.("close", this as unknown as ClientPluginHost);
+    this.px?.session?.("close", this.host);
     // RUM: what was measured goes out now.
     this.rum?.stop();
     this.rum = null;
@@ -1088,7 +1097,9 @@ export class EmberClient {
       this.clearTimer(conn, "idleTimer");
       conn.state = "idle";
     }
-    for (const p of this.pending.splice(0)) p.reject(new EmberError("closed", "client closed"));
+    const closed = new EmberError("closed", "client closed");
+    // With the plugins' `retry` calls in flight (their outcome ignored: queued again, it is refused as `closed`).
+    for (const p of [...this.pending.splice(0), ...(this.rt ?? [])]) ((p as Pending).reject ?? p)(closed);
     this.pendingByMid.clear();
     this.rumMutAt.clear();
     for (const s of this.lingering) clearTimeout(s.graceTimer);
@@ -1605,15 +1616,16 @@ export class EmberClient {
     const d = s.dec;
     if (d && d.src === b.value) return d.v;
     const dd: NonNullable<Sub["dec"]> = (s.dec = { src: b.value, v: d?.err ? null : (d?.v ?? null) });
-    // A promise's outcome lands only while it is still this base value's (and then it is shown).
+    const fail = (e: unknown) => ((dd.v = null), (dd.err = plugErr(e)));
     try {
       const r = px.result(b.value, { kind: "query", fn: s.fn, shard: s.shard });
-      // Settled later (plugin-run.ts; its rejection handled now): shown then.
-      if (isThen(r)) Promise.resolve(r).catch(() => {}), import("./plugin-run.ts").then((m) => m.decoded(this as never, s, dd, r, plugErr));
+      // Settled later: shown then, while it is still the outcome of this base value (`s.dec` is still `dd`: a stale one
+      // is no entry's any more, and its recompute shows the same). Here, not in plugin-run.ts: no chunk to load, so
+      // nothing can leave it loading, nor ever show the undecoded value.
+      if (isThen(r)) Promise.resolve(r).then((value) => (dd.v = { value }), fail).then(() => this.recompute([s]));
       else dd.v = { value: r };
     } catch (e) {
-      dd.v = null;
-      dd.err = plugErr(e);
+      fail(e);
     }
     return dd.v;
   }
@@ -2244,7 +2256,7 @@ export class EmberClient {
       // on a server, once `result` ran here (`dehydrate()` still hands over the wire value).
       const e = { query: h, owner, snapshot: px?.result ? LOADING : snapOf("success", h.value) };
       this.hydrated.set(key, e);
-      if (px?.result && !this.WS) waits.push(import("./plugin-run.ts").then((m) => m.hydrated(this as never, h, key, e)));
+      if (px?.result && !this.WS) waits.push(run().then((m) => m.hydrated(this as never, h, key, e)));
     }
     return waits[0] && Promise.all(waits);
   }
@@ -2620,18 +2632,12 @@ export class EmberClient {
         // update runs now, with the plugin's `optimisticArgs` (or the app's args), in memory only.
         // Before the hook: a flush it causes (re-entrancy) never sends the app's args, and its place in the order is
         // taken (a mutation the hook itself queues goes after it). Released once it is sent or dropped.
-        // (`identityGen`: a retry only as the identity it was called as.)
-        const before = this.lane,
-          ig = this.identityGen;
+        const before = this.lane;
         let done!: () => void;
         this.lane = new Promise<void>((r) => (done = r));
-        const rel = (p.turn = () => before.then(done));
+        p.turn = () => before.then(done);
         // (`drop` releases its place in the order while `p.turn` is set.)
         const fail = (e: unknown) => this.drop(p, plugErr(e));
-        // A server's refusal goes through `retry` (plugin-run.ts, loaded: this call went through it): in flight until
-        // then, `discardPending` counts and cancels it.
-        p.reject = (e, server) =>
-          server ? ((this.rt ??= new Set()).add(reject), import("./plugin-run.ts").then((m) => m.retry(this as never, p, e, ref, opts, reject, ig))) : reject(e);
         try {
           // A throw of the hook drops the call now, before it is stored (by identity: the hook may have queued others
           // meanwhile, and their optimistic recompute may show this call's update).
@@ -2642,8 +2648,8 @@ export class EmberClient {
           const wire = Promise.resolve(r).then((m) => Promise.all([m.wireArgs, m]));
           // Handled now (its rejection is the call's once the mutations before it are done).
           wire.catch(() => {});
-          // Stored and sent in its turn (plugin-run.ts).
-          void import("./plugin-run.ts").then((m) => m.seal(this as never, p, wire, before, rel, fail, () => (put(), send())), fail);
+          // Stored and sent in its turn (plugin-run.ts), a server's refusal through the plugin's `retry` from then on.
+          void run().then((m) => m.seal(this as never, p, wire, before, fail, put, send, ref, opts), fail);
         } catch (e) {
           fail(e);
         }
@@ -3395,10 +3401,10 @@ export class EmberClient {
     }
     p.held = false;
     p.sentAuthSeq = conn.authSeq;
-    p.n = -~p.n!;
+    p.ig = p.ig == null && conn.lastToken === this.token && this.identityGen;
     // RUM: at most one mark per mutation in flight (a resend restarts it); bounded, in case one never settles.
-    if (this.rumWanted && (this.rumMutAt.size < RUM_MAX_IN_FLIGHT || this.rumMutAt.has(String(p.record.mid)))) {
-      this.rumMutAt.set(String(p.record.mid), this.rumMark()!);
+    if (this.rumWanted && (this.rumMutAt.size < RUM_MAX_IN_FLIGHT || this.rumMutAt.has(p.record.mid))) {
+      this.rumMutAt.set(p.record.mid, this.rumMark()!);
     }
     this.send(conn, { t: "mut", mid: p.record.mid, fn: p.record.fn, args: p.record.args });
   }
@@ -3407,7 +3413,7 @@ export class EmberClient {
   private drop(p: Pending, error: EmberError): void {
     if (this.pendingByMid.get(p.record.mid) !== p) return;
     this.pendingByMid.delete(p.record.mid);
-    this.rumMutAt.delete(String(p.record.mid));
+    this.rumMutAt.delete(p.record.mid);
     // Still in this turn's frame (not on the socket yet): it never goes out.
     const q = this.conns.get(p.record.shard)?.out;
     const at = q?.muts.get(p.record.mid);
@@ -3437,11 +3443,9 @@ export class EmberClient {
     await this.init.catch(() => undefined);
     // (With the plugins' `retry` calls in flight: their callers rejected now, their outcome ignored.)
     const all = [...this.pending, ...(this.rt ?? [])];
-    this.rt = undefined;
     for (const p of all) {
       const e = new EmberError("discarded", "pending mutation discarded");
-      if (typeof p === "function") p(e);
-      else this.drop(p, e);
+      typeof p == "function" ? p(e) : this.drop(p, e);
     }
     return all.length;
   }
@@ -3943,7 +3947,7 @@ export class EmberClient {
   private settle(conn: Conn, p: Pending, m: Extract<ServerMessage, { t: "mres" }>): void {
     if (this.pendingByMid.get(p.record.mid) !== p) return;
     this.pendingByMid.delete(p.record.mid);
-    this.rumMutAt.delete(String(p.record.mid));
+    this.rumMutAt.delete(p.record.mid);
     const i = this.pending.indexOf(p);
     if (i >= 0) this.pending.splice(i, 1);
     // Feature "ack": once the mutation is out of pending storage (it will never be resent), tell the shard.
@@ -3969,7 +3973,7 @@ export class EmberClient {
       if (isThen(v)) v.then(p.resolve, (e: unknown) => p.reject(plugErr(e)));
       else p.resolve(v);
     }
-    else p.reject(errorFromWire(m.error, "Error", "rejected"), p.n! < 2);
+    else p.reject(errorFromWire(m.error, "Error", "rejected"), true);
     this.emitState();
     this.release(conn.shard);
   }

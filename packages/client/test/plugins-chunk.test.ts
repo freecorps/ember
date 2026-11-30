@@ -1,0 +1,67 @@
+// The plugins' chunk (plugin-run.ts, loaded with `import()`) failing to load (a deploy replaced it, the network
+// dropped): the client bundled as an app's bundler splits it, with that chunk gone. A plugin mutation rejects and
+// nothing goes out, in clear or otherwise; a plugin's async `result` needs no chunk, so a subscription still shows
+// what it decodes, never the wire value, and never stays loading (N1).
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { afterAll, describe, expect, it } from "vitest";
+import type * as Index from "../src/index.ts";
+import type * as Testing from "../src/testing.ts";
+
+const src = join(import.meta.dirname, "../src");
+const dir = mkdtempSync(join(tmpdir(), "ember-chunk-"));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+async function bundleWithoutPluginChunk(): Promise<{ index: typeof Index; testing: typeof Testing }> {
+  await build({
+    entryPoints: { index: join(src, "index.ts"), testing: join(src, "testing.ts") },
+    bundle: true,
+    splitting: true,
+    format: "esm",
+    platform: "node",
+    conditions: ["@freecorps/ember-source"],
+    outdir: dir,
+    logLevel: "error",
+  });
+  const chunks = readdirSync(dir).filter((f) => f.startsWith("plugin-run"));
+  expect(chunks).toHaveLength(1);
+  for (const f of chunks) rmSync(join(dir, f));
+  const load = (f: string) => import(/* @vite-ignore */ pathToFileURL(join(dir, f)).href);
+  return { index: (await load("index.js")) as typeof Index, testing: (await load("testing.js")) as typeof Testing };
+}
+
+describe("plugins: the chunk fails to load", () => {
+  it("a mutation rejects, nothing is sent; an async `result` still decodes", async () => {
+    const { index, testing } = await bundleWithoutPluginChunk();
+    const frames: string[] = [];
+    const s = new testing.FakeEmberServer({
+      decodeClientMessage: (raw) => (frames.push(raw), JSON.parse(raw) as never),
+      mutations: { "notes:post": (db, a) => db.insert("notes", a) },
+      queries: { "notes:list": () => ["CIPHERTEXT"] },
+    });
+    const plugin: Index.ClientPlugin = {
+      name: "p",
+      mutationArgs: (a) => ({ wireArgs: Promise.resolve({ ...a, body: "SEALED" }) }),
+      result: async (v) => (Array.isArray(v) ? ["PLAIN"] : v),
+    };
+    const client = new index.EmberClient({ url: "https://x.test", WebSocket: s.WebSocket, fetch: s.fetch, connectivity: null, defaultShard: "org:acme", heartbeat: false, httpFirst: false, plugins: [plugin] });
+    const out = client.mutation(index.anyApi.notes!.post as never, { body: "plaintext" } as never).then(
+      () => "ok",
+      () => "rejected",
+    );
+    const w = client.watchQuery(index.anyApi.notes!.list as never, {} as never);
+    const shown: unknown[] = [];
+    w.subscribe(() => shown.push(w.getSnapshot()));
+    const deadline = Date.now() + 2_000;
+    while (w.getSnapshot().status === "loading" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+    expect(w.getSnapshot()).toMatchObject({ status: "success", value: ["PLAIN"] });
+    expect(JSON.stringify(shown)).not.toContain("CIPHERTEXT");
+    expect(await out).toBe("rejected");
+    expect(frames.filter((f) => f.includes('"t":"mut"'))).toEqual([]);
+    expect(frames.some((f) => f.includes("plaintext"))).toBe(false);
+    client.close();
+  });
+});
