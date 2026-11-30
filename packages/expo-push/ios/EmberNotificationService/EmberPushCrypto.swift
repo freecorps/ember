@@ -137,6 +137,25 @@ public enum EmberPushCrypto {
     return content.iat >= now - maxAge && content.iat <= now + skew
   }
 
+  /// An integer setting of the extension's Info.plist (`EmberPushMaxAgeSec`, `EmberPushSkewSec`): an `<integer>`, a
+  /// whole `<real>` or a `<string>` of digits, at least `min`; nil otherwise (the caller's default). A `<true/>` or
+  /// `<false/>` is not a number (CFBoolean bridges to NSNumber 1/0, so it is checked by type, not by `is Bool`, which
+  /// also matches a plain 0 or 1).
+  public static func intSetting(_ value: Any?, min: Int = 0) -> Int? {
+    guard let value else { return nil }
+    let n: Int?
+    if let s = value as? String {
+      n = Int(s)
+    } else if let num = value as? NSNumber {
+      if CFGetTypeID(num as CFTypeRef) == CFBooleanGetTypeID() { return nil }
+      n = Int(exactly: num.doubleValue)
+    } else {
+      n = nil
+    }
+    guard let n, n >= min else { return nil }
+    return n
+  }
+
   /// Reads the stored key JSON from the keychain (expo-secure-store's layout), or nil.
   ///
   /// The query mirrors expo-secure-store's (v57/v58 `SecureStoreModule.query`) byte for byte: generic password,

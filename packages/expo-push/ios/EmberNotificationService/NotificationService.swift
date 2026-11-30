@@ -28,8 +28,9 @@ final class NotificationService: UNNotificationServiceExtension {
     let service = info["EmberPushKeychainService"] as? String ?? "ember.push"
     let account = info["EmberPushKeyName"] as? String ?? "ember.push.keys.v1"
     let group = info["EmberPushAppGroup"] as? String
-    let maxAgeSec = Self.intSetting(info["EmberPushMaxAgeSec"]) ?? 300
-    let skewSec = Self.intSetting(info["EmberPushSkewSec"]) ?? 60
+    // A setting that is not an integer in range (a `<true/>`, `0` for the max age) keeps the default.
+    let maxAgeSec = EmberPushCrypto.intSetting(info["EmberPushMaxAgeSec"], min: 1) ?? 300
+    let skewSec = EmberPushCrypto.intSetting(info["EmberPushSkewSec"], min: 0) ?? 60
     do {
       guard let stored = EmberPushCrypto.readKeychain(service: service, account: account, accessGroup: group) else {
         throw EmberPushError.noKeys
@@ -53,13 +54,6 @@ final class NotificationService: UNNotificationServiceExtension {
   }
 
   /// An Info.plist number (the plugin writes `<integer>`; a `<string>` holding digits is accepted too).
-  static func intSetting(_ value: Any?) -> Int? {
-    if let n = value as? Int { return n }
-    if let n = value as? NSNumber { return n.intValue }
-    if let s = value as? String { return Int(s) }
-    return nil
-  }
-
   override func serviceExtensionTimeWillExpire() {
     if let contentHandler, let bestAttempt { contentHandler(bestAttempt) }
   }

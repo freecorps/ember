@@ -64,7 +64,7 @@ if (r.status === "granted") {
 | `timeSensitive` | `true` | Adds `com.apple.developer.usernotifications.time-sensitive`, needed for `urgency: "high"`. EAS cannot enable it with an App Store Connect API key (see `@freecorps/ember-push`, "Real-device testing"); `false` if the app never sends `high` |
 | `deploymentTarget` | `16.4` | The extension's minimum iOS version. Decryption needs iOS 17 (CryptoKit HPKE); older devices show the fallback |
 | `keychainService`, `keyName` | `ember.push`, `ember.push.keys.v1` | Where the key lives (must match `ensurePushKey` options if you change them) |
-| `maxAgeSec`, `skewSec` | `300`, `60` | The extension's replay window (Info.plist `EmberPushMaxAgeSec`, `EmberPushSkewSec`): content whose `iat` is older than `maxAgeSec` or more than `skewSec` in the future keeps the fallback text (`EmberPushError.staleContent`), the same rule as `isFreshPush` |
+| `maxAgeSec`, `skewSec` | `300`, `60` | The extension's replay window (Info.plist `EmberPushMaxAgeSec`, `EmberPushSkewSec`; `maxAgeSec` at least 1, `skewSec` at least 0, whole seconds): content whose `iat` is older than `maxAgeSec` or more than `skewSec` in the future keeps the fallback text (`EmberPushError.staleContent`), the same rule as `isFreshPush` |
 
 What it generates on iOS:
 - an `EmberNotificationService` app-extension target (bundle id `<bundle id>.EmberNotificationService`), embedded

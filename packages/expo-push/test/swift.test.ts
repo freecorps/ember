@@ -78,6 +78,30 @@ describe.skipIf(!hasSwift)("NSE crypto in Swift (CryptoKit) opens what the serve
     ]);
   }, 120_000);
 
+  test("Info.plist settings: an integer (or digits) at least the minimum; a <true/>, a fraction or text is the default", () => {
+    const settings = [
+      { plist: "<integer>300</integer>", min: 1 },
+      { plist: "<string>120</string>", min: 1 },
+      { plist: "<real>60</real>", min: 0 },
+      { plist: "<true/>", min: 1 },
+      { plist: "<false/>", min: 0 },
+      { plist: "<integer>1</integer>", min: 1 },
+      { plist: "<integer>0</integer>", min: 0 },
+      { plist: "<integer>0</integer>", min: 1 },
+      { plist: "<integer>-5</integer>", min: 0 },
+      { plist: "<real>1.5</real>", min: 0 },
+      { plist: "<string>soon</string>", min: 0 },
+      { plist: "<array/>", min: 0 },
+    ];
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ keys: "{}", cases: [], settings }));
+    const bin = join(dir, "nse-settings");
+    const build = spawnSync("xcrun", ["swiftc", "-target", "arm64-apple-macos14.0", join(NSE, "EmberPushCrypto.swift"), resolve(__dirname, "swift/main.swift"), "-o", bin], { encoding: "utf8" });
+    expect(build.status, build.stderr).toBe(0);
+    const run = spawnSync(bin, [join(dir, "settings.json")], { encoding: "utf8" });
+    expect(run.status, run.stderr).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual([300, 120, 60, null, null, 1, 0, null, null, null, null, null]);
+  }, 120_000);
+
   // The account attribute must match byte for byte what expo-secure-store writes (UTF-8 Data). Only the iOS keychain
   // (SecDb) can check that: the macOS file keychain drops a Data account and matches any. So this spawns the driver
   // in a booted iOS Simulator (or EMBER_TEST_SIMULATOR=<udid>), ad-hoc signed with the App Group, the only

@@ -51,6 +51,9 @@ describe("ember-expo-push config plugin", () => {
       expect(() => plugin.emberPushSettings(config(), { maxAgeSec: bad as number }, {})).toThrow(/maxAgeSec/);
       expect(() => plugin.emberPushSettings(config(), { skewSec: bad as number }, {})).toThrow(/skewSec/);
     }
+    // A max age of 0 would mark every push stale: at least 1 second (a skew of 0 is fine).
+    expect(() => plugin.emberPushSettings(config(), { maxAgeSec: 0 }, {})).toThrow(/maxAgeSec must be a positive integer/);
+    expect(plugin.emberPushSettings(config(), { maxAgeSec: 1 }, {})).toMatchObject({ maxAgeSec: 1 });
     expect(plugin.emberPushSettings(config(), { appGroup: "group.com.acme.shared", timeSensitive: false }, {})).toMatchObject({ appGroup: "group.com.acme.shared", timeSensitive: false });
     expect(() => plugin.emberPushSettings({ ios: {} }, {}, {})).toThrow(/bundleIdentifier/);
   });

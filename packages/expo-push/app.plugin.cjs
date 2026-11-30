@@ -51,10 +51,13 @@ function resolveApsEnvironment(props = {}, env = process.env) {
   return v;
 }
 
-/** @param {string} name @param {unknown} v @param {number} fallback @returns {number} */
-function seconds(name, v, fallback) {
+/**
+ * `min`: 1 for `maxAgeSec` (0 would mark every push stale), 0 for `skewSec`.
+ * @param {string} name @param {unknown} v @param {number} fallback @param {number} min @returns {number}
+ */
+function seconds(name, v, fallback, min) {
   if (v === undefined) return fallback;
-  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) throw new Error(`@freecorps/ember-expo-push: ${name} must be a non-negative integer (seconds), got ${JSON.stringify(v)}`);
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < min) throw new Error(`@freecorps/ember-expo-push: ${name} must be ${min === 1 ? "a positive" : "a non-negative"} integer (seconds), got ${JSON.stringify(v)}`);
   return v;
 }
 
@@ -71,8 +74,8 @@ function emberPushSettings(config, props = {}, env = process.env) {
     keyName: props.keyName ?? DEFAULTS.keyName,
     deploymentTarget: props.deploymentTarget ?? DEFAULTS.deploymentTarget,
     timeSensitive: props.timeSensitive ?? DEFAULTS.timeSensitive,
-    maxAgeSec: seconds("maxAgeSec", props.maxAgeSec, DEFAULTS.maxAgeSec),
-    skewSec: seconds("skewSec", props.skewSec, DEFAULTS.skewSec),
+    maxAgeSec: seconds("maxAgeSec", props.maxAgeSec, DEFAULTS.maxAgeSec, 1),
+    skewSec: seconds("skewSec", props.skewSec, DEFAULTS.skewSec, 0),
   };
 }
 
