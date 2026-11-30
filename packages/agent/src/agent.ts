@@ -17,7 +17,7 @@ type PromptArg = { role?: "user" | "assistant" | "tool" | "system"; parts: Messa
 type GenerateArg = { action: string; onUsage?: string; agentName?: string };
 type Started = { runId: string; threadId: string; userId?: string; agentName?: string; context: ContextMessage[] };
 /** What `turnToSeal` returns: a batch of a thread's finished messages in clear (`unsealable`: cannot be sealed, no content). */
-type SealBatch = { threadId: string; userId?: string; table: string; messages: Array<{ _id: string; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: Unsealable }>; more: boolean };
+type SealBatch = { threadId: string; userId?: string; table: string; messages: Array<{ _id: string; order: number; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: Unsealable }>; more: boolean; from?: number };
 
 /** What `components.<name>` of the agent component looks like (structural: any install name works). */
 export interface AgentComponentApi {
@@ -38,7 +38,8 @@ export interface AgentComponentApi {
     finishStep: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; usage?: Usage; finishReason?: string; model?: string; provider?: string; zeroAccess?: boolean }, { ok: boolean; toolMessageId?: string; failed?: true }>;
     toolResults: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; next: boolean; model?: string; zeroAccess?: boolean }, { ok: boolean; nextMessageId?: string; failed?: true }>;
     fail: Ref<"mutation", { messageId: string; runId: string; error: string; usage?: Usage; model?: string; provider?: string; zeroAccess?: boolean }, boolean>;
-    turnToSeal: Ref<"query", { messageId: string; skip?: string[] }, SealBatch | null>;
+    turnToSeal: Ref<"query", { messageId: string; skip?: string[]; beforeOrder?: number; resume?: boolean }, SealBatch | null>;
+    setSealResume: Ref<"mutation", { threadId: string; order?: number }, boolean>;
     sealTurn: Ref<"mutation", { items: Array<{ id: string; hash: string; sealed?: unknown; unsealable?: Unsealable }> }, { sealed: number; dropped: string[] }>;
     expireRuns: Ref<"mutation", { messageId: string; maxRunMs: number; zeroAccess?: boolean }, number>;
   };
@@ -155,10 +156,13 @@ export const DEFAULT_MAX_CHARS = 4000;
 /** `sealTurn`: at most this many batches of `turnToSeal` per call (a long thread in clear is sealed over runs). */
 const SEAL_ROUNDS = 20;
 /**
- * `sealTurn`: at most this many messages the seal hook could not seal are skipped in one call (`turnToSeal`'s `skip`,
- * N2, at most 50 there): the call stops after the batch that takes it past that. The list is not kept between calls
- * (nothing is written on the row), so while the hook keeps failing on 51 to 100 newer messages (batches of 50, or
- * fewer at 8 MiB) the older sealable ones behind them stay in clear (documented, CodeRabbit r4734133288).
+ * `sealTurn`: at most this many messages the seal hook could not seal are carried in `turnToSeal`'s `skip` (N2, at
+ * most 50 there). Since #203 the call does not stop there: it moves a cursor (`beforeOrder`, a range of
+ * `by_thread_seal`) below the turns it already went through, so `skip` only holds the failures of the turn the cursor
+ * is in, and the rows above the cursor are never read again. When the call ends with sealable turns left behind
+ * failing messages, the cursor is stored on the thread (`threads.sealResume`) and the next call starts there: older
+ * messages behind any number of failing newer ones are reached. One turn holding more than this many failing
+ * messages is passed whole (its later messages wait for a pass that starts above it).
  */
 const SEAL_SKIP = 50;
 /** Default `ZeroAccessHistory.maxRunMs`: a run streaming for longer is taken as dead (`expireRuns`). */
@@ -443,9 +447,8 @@ export class Agent {
         console.error(`agent: zeroAccessHistory.onSealError threw: ${errorText(e)}`);
       }
     };
-    // Messages the seal hook could not seal in this call: reported once, skipped by the next batches (N2), and the
+    // Messages the seal hook could not seal in this call: reported once, passed by the cursor below (N2), and the
     // first one's error thrown at the end, once the rest of the thread is written.
-    const skip: string[] = [];
     let hookFailure: { error: unknown } | null = null;
     /**
      * Reports a failure that stops this call, then throws it (`run` decides whether it is the action's). After a
@@ -473,19 +476,70 @@ export class Agent {
       if (hookFailure) throw hookFailure.error;
       return n;
     };
+    // The scan's cursor (#203): `turnToSeal` reads only turns below `cursor`. The first batch starts where an earlier
+    // call stopped behind failing messages (`threads.sealResume`, `resume: true`); a pass from there that reaches the
+    // thread's oldest turn clears it and goes on from the top (once). `skipped` holds the failures (and their turn) the
+    // cursor has not passed yet.
+    let cursor: number | undefined;
+    let first = true;
+    let fromResume = false;
+    let wrapped = false;
+    let passFailed = false;
+    let skipped: Array<{ id: string; order: number }> = [];
+    /** Stores (`order`) or clears where the next call resumes; best effort (a failure is logged, the seal stands). */
+    const saveResume = async (order: number | undefined) => {
+      if (threadId === undefined) return;
+      try {
+        await ctx.runMutation(this.component.lib.setSealResume, { threadId, ...(order !== undefined ? { order } : {}) });
+      } catch (e) {
+        console.error(`${SEAL_LOG}: setSealResume: ${errorText(e)}`);
+        report("component", e, []);
+      }
+    };
+    /** The call stops with sealable turns left: the next one resumes at the cursor when this pass left failures behind. */
+    const leave = async (): Promise<number> => {
+      if (cursor !== undefined && (passFailed || fromResume)) await saveResume(cursor);
+      return end();
+    };
     for (let round = 0; round < SEAL_ROUNDS; round++) {
       // The deploy that added `by_thread_seal` backfills it on shards with messages: until it is ready, nothing is
       // sealed (the turns of that window stay in clear) and a later run, once it is, seals them.
       let t: SealBatch | null;
+      const skip = skipped.map((x) => x.id);
       try {
-        t = await ctx.runQuery(this.component.lib.turnToSeal, { messageId, ...(skip.length ? { skip } : {}) });
+        t = await ctx.runQuery(this.component.lib.turnToSeal, {
+          messageId,
+          ...(skip.length ? { skip } : {}),
+          ...(cursor !== undefined ? { beforeOrder: cursor } : {}),
+          ...(first ? { resume: true } : {}),
+        });
       } catch (e) {
         if (indexNotReady(e)) return end();
         return stop("component", e, []);
       }
-      if (!t || !t.messages.length) return end();
+      if (first) {
+        first = false;
+        if (t?.from !== undefined) {
+          cursor = t.from;
+          fromResume = true;
+        }
+      }
+      if (t) threadId = t.threadId;
+      if (!t || !t.messages.length) {
+        // A pass from the stored resume point reached the oldest turn: clear it, then once from the top (the newer
+        // turns that pass never looked at).
+        if (t && fromResume && !wrapped) {
+          await saveResume(undefined);
+          wrapped = true;
+          fromResume = false;
+          passFailed = false;
+          cursor = undefined;
+          skipped = [];
+          continue;
+        }
+        return end();
+      }
       const turn = t;
-      threadId = turn.threadId;
       const ids = turn.messages.map((m) => m._id);
       const key = await fromHook(() => za.key(ctx, { threadId: turn.threadId, ...(turn.userId !== undefined ? { userId: turn.userId } : {}) })).catch((e: unknown) => stop("hook", e, ids));
       if (!key) return end();
@@ -516,7 +570,7 @@ export class Agent {
       if (failed.length) {
         report("hook", failed[0]!.error, failed.map((f) => f.id));
         hookFailure ??= { error: failed[0]!.error };
-        skip.push(...failed.map((f) => f.id));
+        passFailed = true;
       }
       let done = { sealed: 0, dropped: [] as string[] };
       if (items.length) {
@@ -536,11 +590,36 @@ export class Agent {
         console.error(`${SEAL_LOG}: ${of.length} message(s) of thread ${turn.threadId} ${why === "files" ? "with file ids an envelope cannot bind" : "too large to seal"}, content dropped (${of.join(", ")})`);
         report(why, new Error(why === "files" ? SEAL_FILES : SEAL_TOO_LARGE), of);
       }
-      // Stop when nothing is left, when nothing moved (every one changed meanwhile: the next run takes them), or
-      // when the skipped messages would pass `SEAL_SKIP`.
-      if (!turn.more || !(done.sealed + done.dropped.length + failed.length) || skip.length > SEAL_SKIP) return end();
+      // The cursor moves below the turns this batch went through: every row above the batch's oldest turn was
+      // looked at (sealed, dropped, failed, changed meanwhile or running), so the next batch starts at that turn and
+      // carries only that turn's failures in `skip`. Past SEAL_SKIP of them, the cursor passes the turn whole.
+      const oldest = Math.min(...turn.messages.map((m) => m.order));
+      const orderOf = new Map(turn.messages.map((m) => [m._id, m.order]));
+      skipped = [...skipped, ...failed.map((f) => ({ id: f.id, order: orderOf.get(f.id)! }))].filter((x) => x.order === oldest);
+      cursor = oldest + 1;
+      if (skipped.length > SEAL_SKIP) {
+        cursor = oldest;
+        skipped = [];
+      }
+      // Nothing left below the cursor: this pass is done. From the stored resume point, clear it and go on from the
+      // top once (the newer turns this pass never looked at); from the top, the thread is as clean as this call can
+      // make it. Nothing moved (every one changed meanwhile): the next run takes them.
+      if (!turn.more) {
+        if (fromResume && !wrapped) {
+          await saveResume(undefined);
+          wrapped = true;
+          fromResume = false;
+          passFailed = false;
+          cursor = undefined;
+          skipped = [];
+          continue;
+        }
+        // From the top with failures: the next call starts from the top too (the failing newer ones get retried).
+        return end();
+      }
+      if (!(done.sealed + done.dropped.length + failed.length)) return leave();
     }
-    return end();
+    return leave();
   }
 
   /** "failed": a step failed and was recorded (`lib.fail`, or refused as too large to seal); "done" otherwise. */

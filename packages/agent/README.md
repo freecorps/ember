@@ -211,12 +211,14 @@ plain text (it is in `text` and in its text part), or about 1.4 MB of quotes. Wi
   envelope for the thread's key: mode, scope, epoch, and `files` exactly the message's file ids) stays in clear alone.
   The call goes on past it (it is not offered to the hook again in that call), the rest of the thread is written, and
   the action then fails with the hook's error (also when the component's write of that batch then fails: the hook's
-  failure is reported first). **Limit:** that list belongs to one call and is not kept on the row. A call stops after
-  the batch in which more than 50 messages failed, and every call starts with an empty list. So while the hook keeps
-  failing on the same newer messages (51 to 100 of them, depending on how batches split: 50 messages or 8 MiB), the
-  older sealable messages behind them stay in clear. A hook that fails on every message (the key service down) seals
-  nothing until it is fixed either way. The hook gets a copy of `files`: its envelope is checked against the
-  message's own ids.
+  failure is reported first). The call moves a cursor past the turns it went through (an `order` range of
+  `by_thread_seal`: what is above it is never read again), so any number of failing newer messages never hides the
+  older sealable ones. When a call runs out of batches (20) with failures behind it, the cursor is kept on the thread
+  (`threads.sealResume`, in `_json`: no column, no index) and the next call resumes there; once that pass reaches the
+  thread's oldest turn it clears the cursor and seals from the newest turn again (the failing ones are retried). One
+  turn with more than 50 messages the hook cannot seal is passed whole (its other messages wait for a pass that
+  starts above it). A hook that fails on every message (the key service down) seals nothing until it is fixed. The
+  hook gets a copy of `files`: its envelope is checked against the message's own ids.
 
 **Seeing failures.** Every sealing failure is logged with the prefix `agent: zero-access seal failed`, and passed to
 `zeroAccessHistory({ key, onSealError })` as `{ reason: "hook" | "component" | "too-large" | "files", error, threadId?, messageIds }`

@@ -7,6 +7,8 @@
 // fix round re-recorded it again: `messages.unsealable` (`v.optional(v.literal("too-large"))`, a TEXT column); the
 // migration from the previous schema is one `addColumn unsealable`. Its fifth fix round re-recorded only the hash:
 // `messages.unsealable` widened to `"too-large" | "files"` (same column, DDL unchanged; the plan is one `noop`).
+// The #203 follow-ups re-recorded only its hash again: `threads.sealResume` (`v.optional(v.object({ order }))`, in
+// `_json`: DDL unchanged, the plan is one `noop`).
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fingerprint, schemas, type Fingerprint } from "./schema-fingerprints.ts";

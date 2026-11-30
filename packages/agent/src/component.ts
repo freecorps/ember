@@ -76,6 +76,13 @@ const schema = defineSchema({
       /** `order` of the last prompt (the next one gets +1). */
       lastOrder: v.number(),
       updatedAt: v.number(),
+      /**
+       * `zeroAccessHistory`: where the next `Agent.sealTurn` resumes its scan of `by_thread_seal` (`order` below
+       * which it starts), written when a call stopped with sealable turns left behind messages the seal hook kept
+       * failing on, cleared once a pass from it reaches the thread's oldest turn. An object, so it lives in `_json`:
+       * no column, no index (the migration is a `noop`).
+       */
+      sealResume: v.optional(v.object({ order: v.number() })),
     })
       .index("by_user", ["userId", "updatedAt"])
       // The dashboard's thread list (`dashboard:threads`): every thread by activity, and one status by activity.
@@ -1055,11 +1062,18 @@ export const functions = {
        * stay in clear for the next run): left out, so the call goes on past them (N2, fifth round). At most
        * SEAL_BATCH ids: the rows read grow by that many at most.
        */
-      args: { messageId: v.string(), skip: v.optional(v.array(v.string()).max(SEAL_BATCH)) },
+      /**
+       * `beforeOrder`: only turns with `order` below it (the cursor of `Agent.sealTurn`, a range of `by_thread_seal`:
+       * the turns above it are never read). `resume`: without `beforeOrder`, start below the thread's `sealResume`
+       * (returned as `from`), so a call goes on where an earlier one stopped behind failing messages.
+       */
+      args: { messageId: v.string(), skip: v.optional(v.array(v.string()).max(SEAL_BATCH)), beforeOrder: v.optional(v.number()), resume: v.optional(v.boolean()) },
       handler: (ctx, a) => {
         const id = ctx.db.normalizeId("messages", a.messageId);
         const m = id ? ctx.db.get(id) : null;
         if (!m) return null;
+        const thread = ctx.db.get(m.thread);
+        const from = a.beforeOrder ?? (a.resume ? thread?.sealResume?.order : undefined);
         const name = (ctx as unknown as { component: { name?: string } }).component.name ?? "agent";
         // The whole thread, not only this turn: a turn whose action died (isolate killed, CPU limit, a deploy), whose
         // key lookup threw, or that was aborted outside a run is sealed by the next run of the thread.
@@ -1069,7 +1083,7 @@ export const functions = {
         // The key is the thread's, so its owner is the thread's stored `userId`, never this message's: `send` keeps a
         // per-message `userId` override on the prompt and response rows only, and one such row must not pick the key
         // every row of the thread is sealed to (CodeRabbit r4733881536).
-        const owner = ctx.db.get(m.thread)?.userId;
+        const owner = thread?.userId;
         // Only the rows not sealed yet, a bounded slice of them, newest turn first: a thread's sealed history is never
         // read again, and one that ran for long before `zeroAccessHistory` is sealed over the next calls. The skipped
         // turns are jumped over, not read: one range of `order` per gap between them (an empty range reads nothing).
@@ -1078,13 +1092,14 @@ export const functions = {
         // A message that could not be sealed (`sealFit`: too large, or file ids an envelope refuses) goes back without
         // its content, marked `unsealable`: `sealTurn` drops its content, so it is never picked again and never fails
         // the batch (B2, B3; B1 of the fifth round).
-        type Out = { _id: string; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: Unsealable };
+        // `from` (the caller's cursor) is one more upper bound: the turns at or above it are never read.
+        type Out = { _id: string; order: number; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: Unsealable };
         const messages: Out[] = [];
         let bytes = 0;
         let more = false;
-        const cuts = [...running].sort((x, y) => y - x);
+        const cuts = [...running].filter((o) => from === undefined || o < from).sort((x, y) => y - x);
         for (let i = 0; i <= cuts.length && !more; i++) {
-          const hi = i > 0 ? cuts[i - 1] : undefined;
+          const hi = i > 0 ? cuts[i - 1] : from;
           const lo = cuts[i];
           if (hi !== undefined && lo !== undefined && hi - lo <= 1) continue;
           let cursor: string | null = null;
@@ -1106,17 +1121,32 @@ export const functions = {
               }
               const fit = sealFit(x);
               if (!fit.fits) {
-                messages.push({ _id: x._id, role: x.role, parts: [], text: "", hash: contentHash(x), unsealable: fit.reason });
+                messages.push({ _id: x._id, order: x.order, role: x.role, parts: [], text: "", hash: contentHash(x), unsealable: fit.reason });
                 continue;
               }
               bytes += fit.plaintext;
-              messages.push({ _id: x._id, role: x.role, parts: x.parts, text: x.text, ...(x.error !== undefined ? { error: x.error } : {}), hash: contentHash(x) });
+              messages.push({ _id: x._id, order: x.order, role: x.role, parts: x.parts, text: x.text, ...(x.error !== undefined ? { error: x.error } : {}), hash: contentHash(x) });
             }
             if (r.isDone) break;
             cursor = r.continueCursor;
           }
         }
-        return { threadId: m.thread, ...(owner !== undefined ? { userId: owner } : {}), table: `${name.split("/").join("$")}$messages`, messages, more };
+        return { threadId: m.thread, ...(owner !== undefined ? { userId: owner } : {}), table: `${name.split("/").join("$")}$messages`, messages, more, ...(from !== undefined ? { from } : {}) };
+      },
+    }),
+    /**
+     * `zeroAccessHistory`: stores (or, without `order`, clears) where the next `Agent.sealTurn` of the thread resumes
+     * (`threads.sealResume`). One row written, nothing read but the thread.
+     */
+    setSealResume: mutation({
+      args: { threadId: v.string(), order: v.optional(v.number()) },
+      handler: (ctx, a): boolean => {
+        const id = ctx.db.normalizeId("threads", a.threadId);
+        const t = id ? ctx.db.get(id) : null;
+        if (!t) return false;
+        if ((t.sealResume?.order ?? undefined) === a.order) return true;
+        ctx.db.patch(t._id, { sealResume: a.order === undefined ? undefined : { order: a.order } });
+        return true;
       },
     }),
     /**
