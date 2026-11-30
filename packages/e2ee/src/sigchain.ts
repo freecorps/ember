@@ -1123,6 +1123,7 @@ export type SignResetVetoInput = { orgId: string; chainGen: number; resetHash: U
 /** Signs a veto of the held reset `resetHash` of the org's generation `chainGen` (see `SignedResetVeto`). */
 export function signResetVeto(input: SignResetVetoInput): SignedResetVeto {
   if (!idFits(input.orgId) || input.orgId.length === 0) throw invalidInput("id", "length");
+  if (!Number.isSafeInteger(input.chainGen) || input.chainGen < 1) throw invalidInput("event", "format");
   const pub = { suite: input.signer.suite, publicKey: signingPublicKey(input.signer.suite, input.signer.secretKey) };
   const body = codecGuard(
     () =>

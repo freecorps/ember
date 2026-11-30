@@ -11,4 +11,6 @@ export const errors = defineErrors({
   MailboxTaken: { message: "This mailbox belongs to another organization", status: 409 },
   /** The key to seal to is not the org scope's current public key as the org's chain holds it. */
   KeyMismatch: { message: "Not the org scope's current public key", status: 409 },
+  /** `bootstrapOrg` expects between 1 and 8 initial links. */
+  InvalidBootstrapLinks: { message: "bootstrapOrg expects 1 to 8 links", status: 400 },
 });

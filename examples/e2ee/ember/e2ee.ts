@@ -5,6 +5,7 @@
 import { v } from "@freecorps/ember-server";
 import { E2ee, type E2eeComponentApi } from "@freecorps/ember-e2ee/component";
 import { components, mutation, query } from "./_generated/server";
+import { errors } from "./errors";
 
 /** The helper over the installed component (shared by the app's functions and its triggers). */
 export const e2ee = new E2ee(components.e2ee as unknown as E2eeComponentApi);
@@ -34,9 +35,10 @@ export const appendOrgLink = mutation({ shard: "org", args: { link }, handler: (
  */
 export const bootstrapOrg = mutation({
   shard: "org",
+  errors: [errors.InvalidBootstrapLinks],
   args: { links: v.array(link), boxes: v.any() },
   handler: (ctx, a) => {
-    if (a.links.length < 1 || a.links.length > 8) throw new Error("bootstrapOrg: 1 to 8 links");
+    if (a.links.length < 1 || a.links.length > 8) throw errors.InvalidBootstrapLinks();
     let head: unknown;
     for (const l of a.links) head = e2ee.appendOrgLink(ctx as never, l as never);
     const boxes = e2ee.publishKeyboxes(ctx as never, a.boxes as never);

@@ -78,7 +78,7 @@ export const markVerified = internalMutation({
     const mine = rows.find((d) => d.orgId === a.orgId);
     // The token read from DNS must be this claim's current one (a claim renewed meanwhile asks for the new one).
     if (!mine || mine.token !== a.token) throw errors.DomainUnverified();
-    ctx.db.patch(mine._id, { verifiedAt: Date.now() });
+    ctx.db.patch(mine._id, { verifiedAt: ctx.now });
   },
 });
 
@@ -130,6 +130,7 @@ export const register = internalMutation({
     // Ownership FIRST: another org's mailbox is never touched (its address, its routing), not even rewritten as it was.
     const old = ctx.db.query("mailboxKeys").withIndex("by_mailbox", (q) => q.eq("mailbox", name)).unique();
     if (old && old.orgId !== key.orgId) throw errors.MailboxTaken();
+    // Synchronous component mutation inside an internalMutation (PLAN D6; returns synchronously, never a Promise).
     ctx.runMutation(components.email.lib.upsertMailbox, { name, address });
     if (old) ctx.db.replace(old._id, { mailbox: name, ...key });
     else ctx.db.insert("mailboxKeys", { mailbox: name, ...key });

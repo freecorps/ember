@@ -116,4 +116,11 @@ describe("signed reset veto", () => {
     expect(verifyResetVeto(view, signResetVeto({ orgId: "acme", chainGen: 1, resetHash, time: 1, signer: signer(ana.master) }), { orgId: "acme", chainGen: 1, resetHash }).chainGen).toBe(1);
     expect(v.state.policy.suite).toBe("pq-hybrid");
   });
+
+  it("signResetVeto rejects non-positive or non-integer chainGen before signing", () => {
+    const { carl, resetHash } = setup();
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      expect(() => signResetVeto({ orgId: "acme", chainGen: bad, resetHash, time: 1, signer: signer(carl.master) })).toThrow(expect.objectContaining({ code: "E2eeInvalidInput" }));
+    }
+  });
 });
