@@ -760,6 +760,14 @@ is sent, so it refuses a refused change itself when it wakes: `MigrationRefused`
 fixes it); the deploy says loudly how many shards it checked (`WARNING: e2ee deploy guard checked K of N shard(s)`),
 and `ember deploy --preflight` asks them again.
 
+**What "every shard" means.** The guard knows the shards from the shard catalog (the registry), which each shard
+fills in itself after it starts: a shard that holds data but has never reported itself (or whose row was lost) is
+neither asked nor listed as unchecked. The allowance is the operator's consent for that schema version, and it holds
+on every shard on the version, listed or not: the preflight shows what would be refused where it can look, it does not
+authorize shard by shard. Before an `--allow-e2ee-*` deploy, make sure the catalog lists every shard that holds data
+(`ember deploy --preflight` prints the shards it asked). A shard running an older runtime whose planner predates these
+E2EE rules answers the preflight without them; the shard's own engine still applies the hard refusals when it wakes.
+
 **Upgrading and rolling back.** Every grant this version makes (a share, or one a re-seal renews) carries a DEK
 proof, and a release before PR 7 refuses a grant body with one (`E2eeGrantInvalid { format }`). Upgrade every client
 and the app's `e2eeComponent` together (the package is pre-1.0: one coordinated release, no mixed fleet). Rolling
