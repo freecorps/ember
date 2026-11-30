@@ -279,4 +279,14 @@ describe(".replicated() tables and ctx.shards", () => {
       { shard: "org:b", ok: true, value: 0 },
     ]);
   });
+
+  it("many mutations at the same frozen timestamp never collide on generated _id", async () => {
+    const t = emberTest({ schema: rschema, modules: { rates } });
+    const ids = new Set<string>();
+    for (let i = 0; i < 2_500; i++) {
+      const id = await t.mutation(rapi.rates.set, { base: `C${i}`, rate: i });
+      ids.add(id);
+    }
+    expect(ids.size).toBe(2_500);
+  });
 });

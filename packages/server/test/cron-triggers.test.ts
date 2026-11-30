@@ -98,7 +98,10 @@ describe("cronTriggers", () => {
     const exprs = crons.map((c) => [parseCron(c.schedule), c.tz ?? "UTC"] as const);
     const ticks = (ms: number) => triggers.some((e) => cronMatches(e, ms, "UTC"));
     let matches = 0;
+    // The four schedules only match UTC minutes 0, 15, 20, 30, 40, 45 (including Lord Howe's :30 standard offset).
+    const candidateMinutes = new Set([0, 15, 20, 30, 40, 45]);
     for (let m = NOW / 60_000, end = m + 366 * 1440; m < end; m++) {
+      if (!candidateMinutes.has(m % 60)) continue;
       if (!exprs.some(([e, tz]) => cronMatches(e, m * 60_000, tz))) continue;
       matches++;
       expect(ticks(m * 60_000), new Date(m * 60_000).toISOString()).toBe(true);

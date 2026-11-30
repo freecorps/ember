@@ -58,15 +58,15 @@ describe("Presence", () => {
 
   it("typing: on, refreshed, off; expires when not refreshed; its own indicator is not listed", async () => {
     const { client, presence } = setup();
-    const a = presence(client("ana"), { typingTimeoutMs: 200 });
-    const b = presence(client("bia"), { typingTimeoutMs: 200 });
+    const a = presence(client("ana"), { typingTimeoutMs: 300 });
+    const b = presence(client("bia"), { typingTimeoutMs: 300 });
     await until(() => a.status() === "joined" && b.status() === "joined" && a.members().length === 2);
     b.setTyping(true);
     await until(() => a.typing().length === 1);
     expect(a.typing()[0]).toMatchObject({ user: "bia", key: b.key });
     expect(b.typing()).toEqual([]);
     // Still typing after the timeout: refreshed at half of it.
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => setTimeout(r, 420));
     expect(a.typing()).toHaveLength(1);
     b.setTyping(false);
     await until(() => a.typing().length === 0);
@@ -76,14 +76,14 @@ describe("Presence", () => {
     const internal = b as unknown as { typingTimer: ReturnType<typeof setTimeout> | null };
     if (internal.typingTimer) clearTimeout(internal.typingTimer);
     internal.typingTimer = null;
-    await until(() => a.typing().length === 0, 1_000);
+    await until(() => a.typing().length === 0, 2_000);
   });
 
   it("cursors are throttled (the last position always goes); a late joiner gets them; a leaving member's cursor goes", async () => {
     const { client, presence, pubs } = setup();
-    const a = presence(client("ana"), { cursorThrottleMs: 40 });
+    const a = presence(client("ana"), { cursorThrottleMs: 120 });
     const bc = client("bia");
-    const b = presence(bc, { cursorThrottleMs: 40 });
+    const b = presence(bc, { cursorThrottleMs: 120 });
     await until(() => a.members().length === 2 && b.members().length === 2);
     let renders = 0;
     a.subscribeCursors(() => renders++);

@@ -913,7 +913,7 @@ describe("workflows component", () => {
   });
 
   test("retentionMs deletes completed workflows (and their journal) after the retention; failed ones per failedRetentionMs", async () => {
-    const h = harness({ app: defineApp().use(workflows, { config: { retentionMs: 60_000 } }) });
+    const h = harness({ app: defineApp().use(workflows, { config: { maxSteps: 20, retentionMs: 60_000 } }) });
     const ok = h.mutate("api:start", { flow: "chain", args: { n: 3 } }) as string;
     const bad = h.mutate("api:start", { flow: "catchy" }) as string;
     const failing = h.mutate("api:start", { flow: "forever" }) as string; // fails at maxSteps

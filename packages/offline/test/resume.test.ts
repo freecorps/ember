@@ -36,6 +36,8 @@ describe.each(["sqlite", "indexeddb", "memory", "tinybase"] as BackendKind[])("r
     await c1.flushStorage();
     c1.close();
     const c2 = open();
+    // Wait for cold storage open (`offline.load()`) so disk I/O under load does not race `LOCAL_WAIT_MS`.
+    await c2.ready();
     const s2: QuerySnapshot[] = [];
     c2.subscribe(unsafeRef("messages:count"), {}, {}, (s) => s2.push(s));
     await until(() => s2.some((s) => s.status === "success" && !s.source));

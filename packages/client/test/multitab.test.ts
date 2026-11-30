@@ -896,9 +896,13 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     await until(() => server.executions === 1);
     // b's virtual socket goes and comes back (offline, online): same group, and its client resends the mutation there.
     emit("offline");
-    await tick(10);
+    await until(() => b.client.connectionState().shards[SHARD] === "offline");
+    await tick(0);
     emit("online");
-    await tick(20);
+    await until(() => b.client.connectionState().shards[SHARD] === "open");
+    // Flush BroadcastChannel hops so the leader has received b's resent `mut` before `shared.release()`.
+    await tick(0);
+    await tick(0);
     // One attempt of a mid out at a time: the resend waits for the answer to the first one.
     expect(sentOf(shared, "mut")).toHaveLength(1);
     shared.release();
@@ -923,9 +927,12 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     const p = b.client.mutation(send, { channel: "g", body: "once" });
     await until(() => shared.held!.some((f) => f.includes('"t":"mres"')));
     emit("offline"); // its first virtual socket leaves with that attempt unanswered
-    await tick(10);
+    await until(() => b.client.connectionState().shards[SHARD] === "offline");
+    await tick(0);
     emit("online");
-    await tick(20);
+    await until(() => b.client.connectionState().shards[SHARD] === "open");
+    await tick(0);
+    await tick(0);
     expect(sentOf(shared, "mut")).toHaveLength(1);
     // The shard refused the first attempt (expired before it ran): that refusal is no answer to the resend.
     const at = shared.held!.findIndex((f) => f.includes('"t":"mres"'));

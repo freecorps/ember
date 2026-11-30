@@ -140,7 +140,7 @@ describe("encrypted presence against the shard", () => {
     const lag = encryptedChannels(lagging.src, { user: "bia", key: () => ({ epoch: 2, key: k2 }) }).channel("room:1");
     const rv = relay();
     const got: any[] = [];
-    const ch = encryptedChannels(rv.src, { user: "vic", key: ring, epochGraceMs: 80 }).channel("room:1");
+    const ch = encryptedChannels(rv.src, { user: "vic", key: ring, epochGraceMs: 250 }).channel("room:1");
     ch.subscribe((m) => got.push(m.data));
     lag.publish({ n: 1 });
     await until(() => lagging.sentMsg.length === 1);
@@ -156,7 +156,7 @@ describe("encrypted presence against the shard", () => {
     await until(() => lagging.sentMsg.length === 2);
     rv.deliver({ data: lagging.sentMsg[1], from: "m", user: "bia" });
     await until(() => got.length === 3);
-    await sleep(120);
+    await sleep(300);
     lag.publish({ n: 3 });
     await until(() => lagging.sentMsg.length === 3);
     rv.deliver({ data: lagging.sentMsg[2], from: "m", user: "bia" });
@@ -275,7 +275,7 @@ describe("encrypted presence across a rotation", () => {
     };
     const bia = await sealWith(2, k2, "bia", "state", { name: "Bia" });
     const rv = relay();
-    const ch = encryptedChannels(rv.src, { user: "vic", key: ring, epochGraceMs: 60 }).channel<unknown, { name: string }>("room:1");
+    const ch = encryptedChannels(rv.src, { user: "vic", key: ring, epochGraceMs: 200 }).channel<unknown, { name: string }>("room:1");
     let changes = 0;
     ch.onChange(() => changes++);
     rv.setMembers([{ id: "m-b", user: "bia", self: false, state: bia }]);
@@ -285,7 +285,7 @@ describe("encrypted presence across a rotation", () => {
     await sleep(20);
     expect(ch.members()[0]?.state).toEqual({ name: "Bia" }); // inside the grace
     const before = changes;
-    await sleep(80);
+    await until(() => ch.members()[0]?.state === undefined);
     expect(changes).toBeGreaterThan(before);
     expect(ch.members()[0]?.state).toBeUndefined();
   });

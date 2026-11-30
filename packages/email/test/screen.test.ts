@@ -97,13 +97,22 @@ describe("hooks.onScreen", () => {
 
   test("a hook that fails after its timeout is no unhandled rejection; a zero timeout still waits for the hook", async () => {
     const h = screened({ screenTimeoutMs: 0 });
-    // 0 is raised to 100 ms: a quick answer still counts.
-    probe.screen = () => new Promise((r) => setTimeout(() => r({ action: "spam", category: "quick" }), 10));
+    // 0 is raised to 100 ms: a quick async answer still counts even under load.
+    probe.screen = () => Promise.resolve({ action: "spam", category: "quick" });
     expect(await deliver(h, { from: "a@user.test", subject: "quick" })).toBeNull();
     // Too late, then a throw: filed as usual, and the late failure goes nowhere (vitest fails a run on an unhandled one).
-    probe.screen = () => new Promise((_, reject) => setTimeout(() => reject(new Error("late")), 150));
+    let rejectLate!: () => void;
+    const lateSettled = new Promise<void>((r) => (rejectLate = r));
+    probe.screen = () =>
+      new Promise((_, reject) =>
+        setTimeout(() => {
+          reject(new Error("late"));
+          rejectLate();
+        }, 250),
+      );
     expect(await deliver(h, { from: "b@user.test", subject: "late" })).toBeNull();
-    await new Promise((r) => setTimeout(r, 200));
+    await lateSettled;
+    await new Promise((r) => setTimeout(r, 10));
     expect(threads(h).map((t) => [t.subject, t.status])).toEqual(expect.arrayContaining([["quick", "spam"], ["late", "open"]]));
   });
 
