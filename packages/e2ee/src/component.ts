@@ -1288,8 +1288,10 @@ function rekeyAndMigrationFunctions() {
                 ? `E2eeMigrationFailed: the org's chain kept changing during the migration (${pass} passes over the table); resume to try again`
                 : `E2eeMigrationFailed: documents still changed (or were refused) after ${pass} passes over the table; resume to try again`;
             }
-            // A new pass starts with no document behind its cursor: no head yet.
-            else next = { cursor: null, pass: pass + 1, dirty: false, head: undefined };
+            // A new pass starts with no document behind its cursor: no head yet. A forced job keeps it: the passes
+            // after its full re-seal skip what that pass re-sealed (current epoch, current key), so a link appended at
+            // the boundary (a removal without a rotation) must still be seen by the next pass's first batch.
+            else next = { cursor: null, pass: pass + 1, dirty: false, head: r.forced === true ? (a.error === undefined && a.head ? a.head : recorded) : undefined };
           }
           db.patch(r._id, {
             ...next,

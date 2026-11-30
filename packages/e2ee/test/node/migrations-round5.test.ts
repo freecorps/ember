@@ -522,3 +522,37 @@ describe("CodeRabbit (advisory b): a decrypt batch not committed leaves no plain
     for (const id of plainIds) expect(await readFile(w, id)).toBeNull();
   });
 });
+
+describe("security re-check 4 B1′: a forced job keeps its head across the pass boundary", () => {
+  it("rekey --all: remove_member bob after pass 1 ends (no rotation) is seen by pass 2, and bob is no target at done", async () => {
+    const w = await migrationWorld();
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const d = await memberDoc(w, 1, w.keyring(), Date.now() * 1000 + i * 2000);
+      const dek = await unwrapDek(envelopeContext(d.doc, d.env), d.env, d.key as never);
+      const g = await createGrant({ org: "acme", item: d.doc, kc: d.env.kc, dek, to: { kind: "user", userId: "bob", keyVersion: 1, userKey: { kem: w.bob.userKey.kem, publicKey: w.bob.userKey.publicKey } }, grantor: { userId: "ana", signer: signer(w.ana.master) }, now: Date.now(), verifiedOrg: w.verify() });
+      await w.as("ana").mutation(w.api.notes.share!, { docId: d.id, grant: g.grant } as never, ORG as never);
+      ids.push(d.id);
+      await tick();
+    }
+    const base = w.transport();
+    let removed = false;
+    // The removal lands right after pass 1's last `apply` (its end: dirty, every document re-sealed with bob a target),
+    // before pass 2 reads anything: pass 2 skips what pass 1 re-sealed unless the job's head shows the removal.
+    const transport = {
+      ...base,
+      mutation: async (fn: string, x: Record<string, unknown>) => {
+        const r = await base.mutation(fn, x);
+        if (fn === "mig:apply" && x.isDone === true && !removed) {
+          removed = true;
+          await w.appendOrg({ type: "remove_member", userId: "bob" });
+        }
+        return r;
+      },
+    };
+    const st = await runClientMigration(await opts(w, { all: true, transport: transport as never }));
+    expect(removed).toBe(true);
+    expect(st.state).toBe("done");
+    for (const id of ids) expect((await item(w, id)).grants.map((g) => g.target)).not.toContain("user:bob");
+  });
+});
