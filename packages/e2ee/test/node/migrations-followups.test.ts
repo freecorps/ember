@@ -525,6 +525,23 @@ describe("#203: EMBERF2 in the client runner (path B)", () => {
     expect((await status(w, "reshape-fields")).lastError).toContain(`file ${att} of document ${id}`);
   });
 
+  it("the same inventoried id in a visited v.file() and in a position a member takes as text: counted per position, refused (#207)", async () => {
+    const w = await migrationWorld();
+    const vt = w.manifest.tables.vault!;
+    const fv = fieldsVersion(vt.fields);
+    const asText = { kind: "object", fields: { attachment: { shape: { kind: "string" }, optional: false } } };
+    const asRef = { kind: "object", fields: { attachment: { shape: vt.files!.doc!, optional: false } } };
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, either: { kind: "object", fields: { first: { shape: { kind: "file" }, optional: false }, second: { shape: { kind: "union", members: [asText, asRef] }, optional: false } } } } } } };
+    const docId = makeIdMicros("vault", Date.now() * 1000 + 11, Math.random);
+    const doc = { shard: "org:acme", table: "vault", docId };
+    const seal = (d: typeof doc, f: Record<string, unknown>) => sealEnvelope({ doc: d, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields: f });
+    const att = await putFile(w, await sealFileBlob(enc.encode("twice"), { doc, field: "either", ordinal: 0 }, seal), true);
+    await insert(w, { _e2ee: await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields: { title: "t", either: { first: att, second: { attachment: att } } }, files: [att], fv }) }, docId);
+    // Same field names (same `fv`): only a file out of place makes the reshape touch it, and the second one is.
+    await expect(runner(w, "reshape-fields", { manifest: manifest as never })).rejects.toMatchObject({ data: { reason: "files" } });
+    expect((await status(w, "reshape-fields")).lastError).toContain(`file ${att} of document ${docId}`);
+  });
+
   it("reshape-fields: a v.file() that becomes v.union(E2eeFileRef, v.string()) keeps its file in the inventory; a string the envelope never listed stays a string (#207)", async () => {
     const w = await migrationWorld();
     const sentinel = "b".repeat(32);

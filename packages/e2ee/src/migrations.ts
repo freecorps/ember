@@ -298,20 +298,36 @@ function relaxedFiles(s: Shape, top = true): Shape {
   return out;
 }
 /**
- * The first file a rewritten value still holds that the walk never handed to `fn` (its id not among `produced`): a
- * reference object, or a string the old envelope's inventory lists, at any depth. Undefined when every file is
- * accounted for.
+ * A file a rewritten value holds more often than the walk handed it to `fn` (`visits`, per id): a reference object,
+ * or a string the old envelope's inventory lists, at any depth. Counted per POSITION, not per id (CodeRabbit, #207): the
+ * same id in a visited `v.file()` and in a position a member took as text is still caught. Undefined when every
+ * occurrence went through the walk.
  */
-function unaccountedFile(x: unknown, known: ReadonlySet<string> | undefined, produced: ReadonlySet<string>, depth = 0): FileValue | undefined {
-  if (depth > 32) return undefined;
-  if (typeof x === "string") return known?.has(x) && !produced.has(x) ? x : undefined;
-  if (typeof x !== "object" || x === null || x instanceof Uint8Array) return undefined;
-  const r = x as { v?: unknown; id?: unknown; key?: unknown };
-  if (r.v === 1 && typeof r.id === "string" && r.key instanceof Uint8Array && !produced.has(r.id)) return x as E2eeFileRef;
-  for (const y of Array.isArray(x) ? x : Object.values(x)) {
-    const f = unaccountedFile(y, known, produced, depth + 1);
-    if (f !== undefined) return f;
-  }
+function unaccountedFile(x: unknown, known: ReadonlySet<string> | undefined, visits: ReadonlyMap<string, number>): FileValue | undefined {
+  const seen = new Map<string, { n: number; value: FileValue }>();
+  const count = (id: string, value: FileValue) => {
+    const c = seen.get(id);
+    if (c) c.n++;
+    else seen.set(id, { n: 1, value });
+  };
+  const walk = (y: unknown, depth: number): void => {
+    if (depth > 32) return;
+    if (typeof y === "string") {
+      if (known?.has(y)) count(y, y);
+      return;
+    }
+    if (typeof y !== "object" || y === null || y instanceof Uint8Array) return;
+    const r = y as { v?: unknown; id?: unknown; key?: unknown };
+    if (r.v === 1 && typeof r.id === "string" && r.key instanceof Uint8Array) {
+      // One reference: its id once; only the fields it adds are walked (an extended reference's own files).
+      count(r.id, y as E2eeFileRef);
+      for (const [k, z] of Object.entries(y)) if (!FILE_REF_FIELDS.has(k)) walk(z, depth + 1);
+      return;
+    }
+    for (const z of Array.isArray(y) ? y : Object.values(y)) walk(z, depth + 1);
+  };
+  walk(x, 0);
+  for (const [id, c] of seen) if (c.n > (visits.get(id) ?? 0)) return c.value;
   return undefined;
 }
 /** The fields a reference shape adds to `e2eeFileRefValidator`'s (none for the validator itself). */
@@ -426,7 +442,8 @@ async function rewriteFileValues(t: E2eeClientTable, fields: Record<string, unkn
     const shape = t.files[f];
     if (!shape || !Object.hasOwn(out, f)) continue;
     const counter = { n: 0 };
-    const produced = new Set<string>();
+    /** How many positions `fn` returned each id at (what the rewritten field must hold no more of). */
+    const visits = new Map<string, number>();
     const converted: FileValue[] = [];
     out[f] = await mapFileValues(
       shape,
@@ -435,7 +452,7 @@ async function rewriteFileValues(t: E2eeClientTable, fields: Record<string, unkn
         const next = await fn(x, { field: f, ordinal }, accepts);
         const id = typeof next === "string" ? next : next.id;
         files.push(id);
-        produced.add(id);
+        visits.set(id, (visits.get(id) ?? 0) + 1);
         if (typeof next !== typeof x) converted.push(x);
         return next;
       },
@@ -444,7 +461,7 @@ async function rewriteFileValues(t: E2eeClientTable, fields: Record<string, unkn
       known,
     );
     if (converted.length && !validate(shape, out[f]).ok) await fn(converted[0]!, { field: f, ordinal: counter.n++ }, NO_FIT);
-    const left = unaccountedFile(out[f], known, produced);
+    const left = unaccountedFile(out[f], known, visits);
     if (left !== undefined) await fn(left, { field: f, ordinal: counter.n++ }, NO_FIT);
   }
   return { fields: out, files };
