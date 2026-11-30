@@ -2,10 +2,10 @@
 // and schedule responses (sync, same transaction); `agent.action()` is the app's internalAction that runs the
 // model (D6: I/O only in actions), streams deltas, executes tools and records usage.
 
-import { createFunctionHandle, internalActionGeneric, v, type ActionCtx, type ArgsType, type ArgsValidator, type FileId, type FunctionReference, type PaginationOpts, type RegisteredAction } from "@freecorps/ember-server";
+import { createFunctionHandle, internalActionGeneric, isE2eeEnvelope, v, type ActionCtx, type ArgsType, type ArgsValidator, type FileId, type FunctionReference, type PaginationOpts, type RegisteredAction } from "@freecorps/ember-server";
 import { isValidator, toJsonSchema, withDefaults, type GenericValidator, type Visibility } from "@freecorps/ember-values";
 import { aiSdk, isLanguageModel, type LanguageModelLike } from "./ai-sdk.ts";
-import type { AgentMessage, AgentThread, ContextMessage, MessagePart, MessageRole, StreamDelta, Usage } from "./component.ts";
+import { SEAL_TOO_LARGE, type AgentMessage, type AgentThread, type ContextMessage, type MessagePart, type MessageRole, type StreamDelta, type Usage } from "./component.ts";
 import { withRetry, type AgentModel, type ModelMessage, type ModelPart, type ModelToolSpec, type RetryOptions } from "./model.ts";
 import { generateObject, type GenerateObjectOptions, type GenerateObjectResult, type ObjectSchema, type SchemaType } from "./object.ts";
 
@@ -16,6 +16,8 @@ type Page<T> = { page: T[]; isDone: boolean; continueCursor: string };
 type PromptArg = { role?: "user" | "assistant" | "tool" | "system"; parts: MessagePart[]; metadata?: unknown };
 type GenerateArg = { action: string; onUsage?: string; agentName?: string };
 type Started = { runId: string; threadId: string; userId?: string; agentName?: string; context: ContextMessage[] };
+/** What `turnToSeal` returns: a batch of a thread's finished messages in clear (`unsealable`: too large to seal, no content). */
+type SealBatch = { threadId: string; userId?: string; table: string; messages: Array<{ _id: string; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: "too-large" }>; more: boolean };
 
 /** What `components.<name>` of the agent component looks like (structural: any install name works). */
 export interface AgentComponentApi {
@@ -25,7 +27,7 @@ export interface AgentComponentApi {
     listThreads: Ref<"query", { userId?: string; paginationOpts: PaginationOpts }, Page<AgentThread>>;
     updateThread: Ref<"mutation", { threadId: string; patch: { title?: string; summary?: string; status?: "active" | "archived"; metadata?: unknown } }, AgentThread>;
     deleteThread: Ref<"mutation", { threadId: string }, boolean>;
-    send: Ref<"mutation", { threadId: string; userId?: string; prompt?: PromptArg; generate?: GenerateArg }, { messageId?: string; responseId?: string; order: number }>;
+    send: Ref<"mutation", { threadId: string; userId?: string; prompt?: PromptArg; generate?: GenerateArg; zeroAccess?: boolean }, { messageId?: string; responseId?: string; order: number }>;
     getMessage: Ref<"query", { messageId: string }, AgentMessage | null>;
     listMessages: Ref<"query", ListMessagesArgs, ListMessagesResult>;
     searchMessages: Ref<"query", { text: string; threadId?: string; userId?: string; limit?: number }, AgentMessage[]>;
@@ -33,11 +35,11 @@ export interface AgentComponentApi {
     retry: Ref<"mutation", { messageId: string }, boolean>;
     start: Ref<"mutation", { messageId: string; recentMessages: number; search?: { limit: number } }, Started | null>;
     appendDelta: Ref<"mutation", { messageId: string; runId: string; seq: number; text: string }, boolean>;
-    finishStep: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; usage?: Usage; finishReason?: string; model?: string; provider?: string }, { ok: boolean; toolMessageId?: string }>;
-    toolResults: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; next: boolean; model?: string }, { ok: boolean; nextMessageId?: string }>;
-    fail: Ref<"mutation", { messageId: string; runId: string; error: string; usage?: Usage; model?: string; provider?: string }, boolean>;
-    turnToSeal: Ref<"query", { messageId: string }, { threadId: string; userId?: string; table: string; messages: Array<{ _id: string; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string }>; more: boolean } | null>;
-    sealTurn: Ref<"mutation", { items: Array<{ id: string; hash: string; sealed: unknown }> }, number>;
+    finishStep: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; usage?: Usage; finishReason?: string; model?: string; provider?: string; zeroAccess?: boolean }, { ok: boolean; toolMessageId?: string; failed?: true }>;
+    toolResults: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; next: boolean; model?: string; zeroAccess?: boolean }, { ok: boolean; nextMessageId?: string; failed?: true }>;
+    fail: Ref<"mutation", { messageId: string; runId: string; error: string; usage?: Usage; model?: string; provider?: string; zeroAccess?: boolean }, boolean>;
+    turnToSeal: Ref<"query", { messageId: string }, SealBatch | null>;
+    sealTurn: Ref<"mutation", { items: Array<{ id: string; hash: string; sealed?: unknown; unsealable?: "too-large" }> }, { sealed: number; dropped: string[] }>;
   };
 }
 
@@ -163,14 +165,40 @@ const fromHook = async <T>(p: () => Promise<T> | T): Promise<T> => {
   try {
     return await p();
   } catch (e) {
-    if (typeof e === "object" && e !== null) hookErrors.add(e);
-    throw e;
+    // A primitive (a hook that throws a string) cannot go in the WeakSet: it is wrapped, keeping it as `cause`.
+    const err = typeof e === "object" && e !== null ? e : Object.assign(new Error(errorText(e)), { cause: e });
+    hookErrors.add(err);
+    throw err;
   }
 };
+/**
+ * What a `seal` hook must return: a structurally valid `hpke-*` envelope for the thread's key (scope, epoch, mode).
+ * Checked in the action, so a broken hook is the hook's error (the action's), not a component error after it.
+ */
+function checkSealed(e: unknown, key: ZeroAccessKey): void {
+  if (!isE2eeEnvelope(e) || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768") || e.wkm !== key.wkm || e.scope !== key.scope || e.epoch !== key.epoch) {
+    throw new Error(`agent: zeroAccessHistory.seal must return an hpke-* E2eeEnvelope sealed to the thread's key (${key.wkm}, ${key.scope}, epoch ${key.epoch})`);
+  }
+}
+/** The prefix of every sealing failure this module logs (`zeroAccessHistory`): grep for it, or pass `onSealError`. */
+const SEAL_LOG = "agent: zero-access seal failed";
 /** `IndexNotReady`: `by_thread_seal` still backfilling (the deploy that added it); this call seals nothing. */
 const indexNotReady = (e: unknown) => typeof e === "object" && e !== null && (e as { code?: unknown }).code === "IndexNotReady";
 
-const errorText = (e: unknown) => (e instanceof Error ? e.message : typeof e === "string" ? e : JSON.stringify(e));
+/** An error's text; never throws (a cyclic value, a throwing getter or `toString`: called in `finally` and `catch`). */
+const errorText = (e: unknown): string => {
+  try {
+    if (e instanceof Error) return String(e.message);
+    if (typeof e === "string") return e;
+    return JSON.stringify(e) ?? String(e);
+  } catch {
+    try {
+      return String(e);
+    } catch {
+      return "unprintable error";
+    }
+  }
+};
 
 type PreparedTool = { name: string; spec: ModelToolSpec; validator: GenericValidator; def: AgentTool<unknown, unknown> };
 
@@ -180,7 +208,16 @@ export interface ZeroAccessHistory {
   key(ctx: ActionCtx, thread: { threadId: string; userId?: string }): Promise<ZeroAccessKey | null> | ZeroAccessKey | null;
   /** Seals one message's fields to `key` for `doc` (`sealToPublicKey`), binding `files` in the AAD. */
   seal(o: { doc: { shard: string; table: string; docId: string }; key: ZeroAccessKey; fields: Record<string, unknown>; files: string[] }): Promise<unknown>;
+  /**
+   * Called once per sealing failure of `sealTurn` (besides the `agent: zero-access seal failed` log line), so a failure
+   * that repeats is seen: `"hook"` (`key` or `seal` threw, or `seal` returned no valid `hpke-*` envelope: those messages
+   * stay in clear, the rest of the batch is sealed, the action then fails), `"component"` (the component's query or
+   * mutation threw: logged only after a successful generation) and `"too-large"` (messages whose sealed form could not
+   * fit: their content was dropped, `unsealable`). A throw of this callback is logged and ignored.
+   */
+  onSealError?(e: ZeroAccessSealError): void;
 }
+export type ZeroAccessSealError = { reason: "hook" | "component" | "too-large"; error: unknown; threadId?: string; messageIds: string[] };
 export type ZeroAccessKey = { scope: string; epoch: number; wkm: "hpke-x25519" | "hpke-x25519-mlkem768"; publicKey: Uint8Array };
 
 export class Agent {
@@ -253,11 +290,13 @@ export class Agent {
   }
 
   private sendArgs(a: SendMessageArgs, generate: boolean) {
-    const out: { threadId: string; userId?: string; prompt?: PromptArg; generate?: GenerateArg } = { threadId: a.threadId };
+    const out: { threadId: string; userId?: string; prompt?: PromptArg; generate?: GenerateArg; zeroAccess?: boolean } = { threadId: a.threadId };
     if (a.userId !== undefined) out.userId = a.userId;
     const parts = a.parts ?? (a.text !== undefined ? [{ type: "text" as const, text: a.text }] : undefined);
     if (parts) out.prompt = { parts, ...(a.metadata !== undefined ? { metadata: a.metadata } : {}) };
     if (generate) out.generate = this.generateArg();
+    // `zeroAccessHistory`: a prompt whose sealed form would not fit is refused (`DocumentTooLarge`, `SEAL_TOO_LARGE`).
+    if (this.options.zeroAccessHistory) out.zeroAccess = true;
     return out;
   }
 
@@ -340,7 +379,9 @@ export class Agent {
   async run(ctx: ActionCtx, messageId: string): Promise<void> {
     let failed = false;
     try {
-      await this.generate(ctx, messageId);
+      // "failed": the step failed and `generate` recorded it (`lib.fail`, a refusal) without throwing: the seal that
+      // follows is best effort as after a throw (CodeRabbit r4733881527).
+      failed = (await this.generate(ctx, messageId)) === "failed";
     } catch (e) {
       failed = true;
       throw e;
@@ -351,7 +392,7 @@ export class Agent {
       if (this.options.zeroAccessHistory) {
         await this.sealTurn(ctx, messageId).catch((e: unknown) => {
           if (!failed && typeof e === "object" && e !== null && hookErrors.has(e)) throw e;
-          console.error(`agent: sealing after a ${failed ? "failed" : "successful"} generation: ${errorText(e)}`);
+          console.error(`${SEAL_LOG} after a ${failed ? "failed" : "successful"} generation: ${errorText(e)}`);
         });
       }
     }
@@ -367,34 +408,78 @@ export class Agent {
     const za = this.options.zeroAccessHistory;
     if (!za) return 0;
     let n = 0;
+    let threadId: string | undefined;
+    const report = (reason: ZeroAccessSealError["reason"], error: unknown, messageIds: string[]) => {
+      if (!za.onSealError) return;
+      try {
+        za.onSealError({ reason, error, messageIds, ...(threadId !== undefined ? { threadId } : {}) });
+      } catch (e) {
+        console.error(`agent: zeroAccessHistory.onSealError threw: ${errorText(e)}`);
+      }
+    };
+    /** Reports a failure that stops this call, then throws it (`run` decides whether it is the action's). */
+    const stop = (reason: "hook" | "component", error: unknown, messageIds: string[]): never => {
+      report(reason, error, messageIds);
+      throw error;
+    };
     for (let round = 0; round < SEAL_ROUNDS; round++) {
       // The deploy that added `by_thread_seal` backfills it on shards with messages: until it is ready, nothing is
       // sealed (the turns of that window stay in clear) and a later run, once it is, seals them.
-      const t = await ctx.runQuery(this.component.lib.turnToSeal, { messageId }).catch((e: unknown) => {
-        if (indexNotReady(e)) return null;
-        throw e;
-      });
+      let t: SealBatch | null;
+      try {
+        t = await ctx.runQuery(this.component.lib.turnToSeal, { messageId });
+      } catch (e) {
+        if (indexNotReady(e)) return n;
+        return stop("component", e, []);
+      }
       if (!t || !t.messages.length) return n;
-      const key = await fromHook(() => za.key(ctx, { threadId: t.threadId, ...(t.userId !== undefined ? { userId: t.userId } : {}) }));
+      const turn = t;
+      threadId = turn.threadId;
+      const ids = turn.messages.map((m) => m._id);
+      const key = await fromHook(() => za.key(ctx, { threadId: turn.threadId, ...(turn.userId !== undefined ? { userId: turn.userId } : {}) })).catch((e: unknown) => stop("hook", e, ids));
       if (!key) return n;
-      const items = await Promise.all(
-        t.messages.map(async (m) => {
+      // Each message on its own (B3): one the hook cannot seal leaves only itself in clear, the others are written.
+      // A message `turnToSeal` found too large to seal is sent as `unsealable` (no content: the mutation drops it).
+      const settled = await Promise.allSettled(
+        turn.messages.map(async (m) => {
+          if (m.unsealable) return { id: m._id, hash: m.hash, unsealable: m.unsealable };
           const files = m.parts.flatMap((p) => (p.type === "file" ? [String(p.file)] : []));
           const fields: Record<string, unknown> = { role: m.role, parts: m.parts, text: m.text };
           if (m.error !== undefined) fields.error = m.error;
-          const sealed = await fromHook(() => za.seal({ doc: { shard: ctx.shard, table: t.table, docId: m._id }, key, fields, files }));
+          const sealed = await fromHook(async () => {
+            const e = await za.seal({ doc: { shard: ctx.shard, table: turn.table, docId: m._id }, key, fields, files });
+            checkSealed(e, key);
+            return e;
+          });
           return { id: m._id, hash: m.hash, sealed };
         }),
       );
-      const sealed = await ctx.runMutation(this.component.lib.sealTurn, { items });
-      n += sealed;
+      const items: Array<{ id: string; hash: string; sealed?: unknown; unsealable?: "too-large" }> = [];
+      const failed: Array<{ id: string; error: unknown }> = [];
+      settled.forEach((r, i) => (r.status === "fulfilled" ? items.push(r.value) : failed.push({ id: ids[i]!, error: r.reason })));
+      let done = { sealed: 0, dropped: [] as string[] };
+      if (items.length) {
+        try {
+          done = await ctx.runMutation(this.component.lib.sealTurn, { items });
+        } catch (e) {
+          return stop("component", e, items.map((x) => x.id));
+        }
+      }
+      n += done.sealed + done.dropped.length;
+      if (done.dropped.length) {
+        console.error(`${SEAL_LOG}: ${done.dropped.length} message(s) of thread ${turn.threadId} too large to seal, content dropped (${done.dropped.join(", ")})`);
+        report("too-large", new Error(SEAL_TOO_LARGE), done.dropped);
+      }
+      // The hook's own failure, once the rest of the batch is written: the action's error (after a successful generation).
+      if (failed.length) stop("hook", failed[0]!.error, failed.map((f) => f.id));
       // Stop when nothing is left or nothing could be written (every one changed meanwhile: the next run takes them).
-      if (!t.more || !sealed) return n;
+      if (!turn.more || !(done.sealed + done.dropped.length)) return n;
     }
     return n;
   }
 
-  private async generate(ctx: ActionCtx, messageId: string): Promise<void> {
+  /** "failed": a step failed and was recorded (`lib.fail`, or refused as too large to seal); "done" otherwise. */
+  private async generate(ctx: ActionCtx, messageId: string): Promise<"done" | "failed"> {
     const lib = this.component.lib;
     const ctxOpts = this.options.contextOptions ?? {};
     const started = await ctx.runMutation(lib.start, {
@@ -402,10 +487,12 @@ export class Agent {
       recentMessages: ctxOpts.recentMessages ?? 20,
       ...(ctxOpts.searchOtherMessages ? { search: { limit: ctxOpts.searchOtherMessages.limit } } : {}),
     });
-    if (!started) return; // aborted before it ran, or a duplicate delivery
+    if (!started) return "done"; // aborted before it ran, or a duplicate delivery
     const { runId } = started;
     const model = this.streamModel;
     const meta = { model: model.modelId, provider: model.provider };
+    // `zeroAccessHistory`: a step whose sealed form would not fit fails (`SEAL_TOO_LARGE`), nothing of it kept in clear.
+    const za = this.options.zeroAccessHistory ? { zeroAccess: true } : {};
     const history: ModelMessage[] = await Promise.all(started.context.map(async (m) => ({ role: m.role, content: await this.modelParts(ctx, m.parts) })));
     const streaming = this.options.streaming === false ? null : { throttleMs: this.options.streaming?.throttleMs ?? 200, maxChars: this.options.streaming?.maxChars ?? DEFAULT_MAX_CHARS };
     const specs = [...this.tools.values()].map((t) => t.spec);
@@ -475,7 +562,7 @@ export class Agent {
       try {
         const events = await model.stream({ ...(this.options.instructions ? { system: this.options.instructions } : {}), messages: history, tools: specs, signal: abort.signal, env: ctx.env, ...this.options.callSettings });
         for await (const ev of events) {
-          if (writes.aborted) return;
+          if (writes.aborted) return "done";
           if (writes.failure) throw writes.failure.error;
           if (ev.type === "text-delta") {
             text += ev.text;
@@ -498,32 +585,35 @@ export class Agent {
         // No last flush: finishStep writes the whole text (and deletes the deltas) in one transaction, and it is
         // fenced like appendDelta (an abort meanwhile makes it return ok: false). The delta in flight lands first.
         await settled();
-        if (writes.aborted) return;
+        if (writes.aborted) return "done";
       } catch (e) {
-        if (abort.signal.aborted) return;
+        if (abort.signal.aborted) return "done";
         // What streamed so far stays on the failed message (`fail` keeps the deltas' text).
         await flushForFail();
-        await ctx.runMutation(lib.fail, { messageId: current, runId, error: errorText(e), ...(usage ? { usage } : {}), ...meta });
-        return;
+        await ctx.runMutation(lib.fail, { messageId: current, runId, error: errorText(e), ...(usage ? { usage } : {}), ...meta, ...za });
+        return "failed";
       }
 
       const parts: MessagePart[] = [];
       if (reasoning) parts.push({ type: "reasoning", text: reasoning });
       if (text) parts.push({ type: "text", text });
       for (const c of calls) parts.push({ type: "tool-call", toolCallId: c.toolCallId, toolName: c.toolName, args: c.args ?? {} });
-      const done = await ctx.runMutation(lib.finishStep, { messageId: current, runId, parts, ...(usage ? { usage } : {}), ...(finishReason !== undefined ? { finishReason } : {}), ...meta });
-      if (!done.ok || !done.toolMessageId) return;
+      const done = await ctx.runMutation(lib.finishStep, { messageId: current, runId, parts, ...(usage ? { usage } : {}), ...(finishReason !== undefined ? { finishReason } : {}), ...meta, ...za });
+      if (!done.ok) return done.failed ? "failed" : "done";
+      if (!done.toolMessageId) return "done";
       history.push({ role: "assistant", content: parts.map((p) => p as ModelPart) });
 
       // The step's tool calls run concurrently (results in call order).
       const toolMessageId = done.toolMessageId;
       const results: MessagePart[] = await Promise.all(calls.map((c) => this.callTool(ctx, started, toolMessageId, c)));
       const next = step + 1 < this.maxSteps;
-      const r = await ctx.runMutation(lib.toolResults, { messageId: done.toolMessageId, runId, parts: results, next, model: model.modelId });
-      if (!r.ok || !r.nextMessageId) return;
+      const r = await ctx.runMutation(lib.toolResults, { messageId: done.toolMessageId, runId, parts: results, next, model: model.modelId, ...za });
+      if (!r.ok) return r.failed ? "failed" : "done";
+      if (!r.nextMessageId) return "done";
       history.push({ role: "tool", content: results.map((p) => p as ModelPart) });
       current = r.nextMessageId;
     }
+    return "done";
   }
 
   /**

@@ -20,14 +20,19 @@ import type { E2eeKeyResolver, E2eeOpenKey } from "@freecorps/ember-e2ee";
 import { openEnvelope } from "@freecorps/ember-e2ee";
 import { sealToPublicKey } from "@freecorps/ember-e2ee/seal";
 import type { ActionCtx } from "@freecorps/ember-server";
-import type { ZeroAccessHistory, ZeroAccessKey } from "./agent.ts";
+import type { ZeroAccessHistory, ZeroAccessKey, ZeroAccessSealError } from "./agent.ts";
 import type { MessagePart, MessageRole } from "./component.ts";
 
 /** `AgentOptions.zeroAccessHistory`: `key` gives the thread's scope public key (null: that turn stays in clear). */
-export function zeroAccessHistory(o: { key: (ctx: ActionCtx, thread: { threadId: string; userId?: string }) => Promise<ZeroAccessKey | null> | ZeroAccessKey | null }): ZeroAccessHistory {
+export function zeroAccessHistory(o: {
+  key: (ctx: ActionCtx, thread: { threadId: string; userId?: string }) => Promise<ZeroAccessKey | null> | ZeroAccessKey | null;
+  /** Each sealing failure (`ZeroAccessHistory.onSealError`): a hook error, a component error, messages too large to seal. */
+  onSealError?: (e: ZeroAccessSealError) => void;
+}): ZeroAccessHistory {
   return {
     key: o.key,
     seal: ({ doc, key, fields, files }) => sealToPublicKey({ doc, scope: key.scope, epoch: key.epoch, wkm: key.wkm, publicKey: key.publicKey, fields, files }),
+    ...(o.onSealError ? { onSealError: o.onSealError } : {}),
   };
 }
 
@@ -37,9 +42,14 @@ export function zeroAccessHistory(o: { key: (ctx: ActionCtx, thread: { threadId:
  * client expects for the thread (from its own context, never from the envelope). Only `hpke-*` opens.
  */
 export async function openAgentMessage(
-  message: { _id: string; sealed?: unknown },
+  message: { _id: string; sealed?: unknown; role?: MessageRole; parts?: MessagePart[]; unsealable?: "too-large" },
   o: { key: E2eeOpenKey | E2eeKeyResolver; scope: string; shard: string; table?: string },
-): Promise<{ role: MessageRole; parts: MessagePart[]; text: string; error?: string; provenance: "zero-access" }> {
+): Promise<{ role: MessageRole; parts: MessagePart[]; text: string; error?: string; unsealable?: "too-large"; provenance: "zero-access" }> {
+  // A message too large to seal had its content dropped (`AgentMessage.unsealable`): nothing to open, a placeholder
+  // (its file parts, empty text) the UI shows as such.
+  if (message.unsealable !== undefined && message.sealed === undefined) {
+    return { role: message.role ?? "assistant", parts: (message.parts ?? []).filter((p) => p.type === "file"), text: "", unsealable: message.unsealable, provenance: "zero-access" };
+  }
   const opened = await openEnvelope({ doc: { shard: o.shard, table: o.table ?? "agent$messages", docId: message._id }, envelope: message.sealed, key: o.key, expect: { scope: o.scope, wkm: ["hpke-x25519", "hpke-x25519-mlkem768"] } });
   const f = opened.fields as { role: MessageRole; parts: MessagePart[]; text: string; error?: unknown };
   return { role: f.role, parts: f.parts, text: f.text, ...(typeof f.error === "string" ? { error: f.error } : {}), provenance: "zero-access" };

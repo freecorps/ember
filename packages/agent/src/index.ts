@@ -32,6 +32,7 @@ export {
   roleValidator,
   messageStatusValidator,
   streamArgsValidator,
+  SEAL_TOO_LARGE,
   type AgentInstallConfig,
   type AgentMessage,
   type AgentThread,
@@ -42,7 +43,7 @@ export {
   type StreamDelta,
   type Usage,
 } from "./component.ts";
-export { Agent, type ZeroAccessHistory, type ZeroAccessKey, tool, type AgentComponentApi, type AgentOptions, type AgentTool, type ToolCtx, type SendMessageArgs, type UsageEvent, type ListMessagesArgs, type ListMessagesResult, type StreamArgs } from "./agent.ts";
+export { Agent, type ZeroAccessHistory, type ZeroAccessKey, type ZeroAccessSealError, tool, type AgentComponentApi, type AgentOptions, type AgentTool, type ToolCtx, type SendMessageArgs, type UsageEvent, type ListMessagesArgs, type ListMessagesResult, type StreamArgs } from "./agent.ts";
 export {
   defineModel,
   mockModel,

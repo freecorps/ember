@@ -17,7 +17,9 @@
 
 import {
   componentBuilders,
+  DEFAULT_LIMITS,
   defineComponent,
+  E2EE_LIMITS,
   defineSchema,
   defineTable,
   EmberError,
@@ -31,6 +33,7 @@ import {
   unsafeRef,
   type PatchValue,
 } from "@freecorps/ember-server";
+import { encodeJsonStable, valueSize } from "@freecorps/ember-values";
 
 export const usageValidator = v.object({ inputTokens: v.number(), outputTokens: v.number(), totalTokens: v.number() });
 
@@ -110,6 +113,13 @@ const schema = defineSchema({
        * never read again.
        */
       sealedAt: v.optional(v.number()),
+      /**
+       * `zeroAccessHistory`: set by `sealTurn` (with `sealedAt`, never with `sealed`) on a finished message whose sealed
+       * form could never fit (`SEAL_TOO_LARGE`: a row written before the write-time refusal, a custom seal hook's
+       * larger envelope, a lowered document limit). Its content was dropped instead of kept in clear forever: `text`
+       * empty, `parts` only its file parts, no `error`. No column, no index.
+       */
+      unsealable: v.optional(v.literal("too-large")),
     })
       .index("by_thread", ["thread", "order", "stepOrder"])
       .index("by_thread_status", ["thread", "status"])
@@ -185,6 +195,11 @@ export type AgentMessage = {
   sealed?: unknown;
   /** True for a sealed message: label it "zero-access" (the model and the server saw it in transit), never "e2ee". */
   zeroAccess?: true;
+  /**
+   * `zeroAccessHistory`: the message could not be sealed (its sealed form would pass the 2 MiB document limit) and its
+   * content was dropped (`SEAL_TOO_LARGE`): no `sealed`, empty `text`, only file parts. Show a placeholder.
+   */
+  unsealable?: "too-large";
 };
 
 export type AgentThread = {
@@ -256,6 +271,9 @@ function publicMessage(m: MessageDoc): AgentMessage {
   if (m.sealed !== undefined && !clearContent(m)) {
     out.sealed = m.sealed;
     out.zeroAccess = true;
+  } else if (m.unsealable !== undefined) {
+    out.unsealable = m.unsealable;
+    out.zeroAccess = true;
   }
   return out;
 }
@@ -282,8 +300,9 @@ const unansweredOrder = (ctx: ReadCtx, thread: MessageDoc["thread"], order: numb
 /**
  * The turns of a thread the sealer leaves alone (`turnToSeal` and `sealTurn` read it once per thread): the turns still
  * running (a step pending or streaming: its prompt is what its next step reads) and the thread's last turn while
- * nothing answered it yet (`saveMessage`, then `sendMessage` without a prompt). Its reads are the thread's running rows
- * and two index probes, never a turn's rows: a turn of thousands of steps costs the same as one of two.
+ * nothing answered it yet (`saveMessage`, then `sendMessage` without a prompt). Its reads are one row per running message
+ * of the thread (pending or streaming: one per queued `sendMessage`, so they grow with the thread's queue) and two
+ * index probes, never a finished turn's rows: a turn of thousands of finished steps costs the same as one of two.
  */
 function unsealableOrders(ctx: ReadCtx, thread: MessageDoc["thread"]): Set<number> {
   const out = new Set<number>();
@@ -299,12 +318,82 @@ const FINISHED = new Set<MessageStatus>(["success", "failed", "aborted"]);
 /** Messages `sealTurn` takes per call (the action loops while the query says there are more). */
 const SEAL_BATCH = 50;
 /**
- * The rows `turnToSeal` reads from `by_thread_seal` per call: SEAL_BATCH + 1 (one more tells "there is more"). Fixed,
- * however long the thread, its sealed history or its turns. The turns it must skip (`unsealableOrders`) cost no row
- * of it: it reads only the ranges of `order` between them, so 500 newer turns still pending never fill the slice
- * and hide an older finished turn (CodeRabbit r4733696647).
+ * Plaintext bytes (the canonical JSON to seal) `turnToSeal` returns per call, besides the count: the batch stops once
+ * it holds this much (always at least one message), so 50 rows of 2 MiB never sit in one isolate (S2).
+ */
+const SEAL_BYTES = 8 * 1024 * 1024;
+/**
+ * `turnToSeal` reads `by_thread_seal` in pages of this many rows (plus one peeked), not one slice of 51: a page of
+ * 2 MiB rows is ~18 MiB decoded, and the scan stops as soon as the batch is full by count or by bytes.
+ */
+const SEAL_PAGE = 8;
+/**
+ * The rows `turnToSeal` reads from `by_thread_seal` per call: at most SEAL_BATCH + 1 candidates (one more tells
+ * "there is more"; a page's peeked row on top), however long the thread, its sealed history or its finished turns.
+ * The turns it must skip (`unsealableOrders`) cost no row of it: it reads only the ranges of `order` between them, so
+ * 500 newer turns still pending never fill the slice and hide an older finished turn (CodeRabbit r4733696647). What
+ * does grow is `unsealableOrders`: one row per running message of the thread.
  */
 const SEAL_SCAN = SEAL_BATCH + 1;
+
+/**
+ * `zeroAccessHistory` size bound. A sealed row holds `sealed` instead of its content: an envelope whose `ct` is the
+ * canonical JSON of the sealed fields (`encodeJsonStable` of `{ role, parts, text, error }`, what `sealToPublicKey`
+ * encrypts) plus the 16-byte tag, and the 2 MiB document limit applies to it; `sealToPublicKey` itself refuses a
+ * plaintext over `E2EE_LIMITS.ct` minus the tag. JSON escaping makes that form up to 6× the text (quotes, backslashes
+ * and newlines double, control characters take six bytes), so a row that fits in clear may not fit sealed: a row of
+ * ~2 MiB of plain text, or of ~1.4 MB of quotes.
+ * `SEAL_OVERHEAD` bounds every other envelope field but `files` (`__e2ee`, `alg`, a scope of up to 256 characters,
+ * `epoch`, a `wk` of up to 1,168 bytes, `wkm`, `iv`, `kc`, `gid`, `fv`, with their keys) plus the `sealed`,
+ * `sealedAt` and `unsealable` keys: about 3.2 KB, rounded up.
+ */
+const SEAL_OVERHEAD = 4096;
+const GCM_TAG = 16;
+/** The engine's document limit (`DEFAULT_LIMITS.documentSize`, 2 MiB; a project can only lower it). */
+const DOCUMENT_SIZE = DEFAULT_LIMITS.documentSize;
+/** What a refused (or dropped) message says: its sealed form would not fit in a document. */
+export const SEAL_TOO_LARGE = "agent: message too large to seal (zeroAccessHistory): its sealed form would pass the 2 MiB document limit";
+
+type SealedContent = Pick<MessageDoc, "role" | "parts" | "text" | "error">;
+/** Bytes of what `Agent.sealTurn` seals for this row (`sealToPublicKey` encodes `encodeJsonStable(fields)`). */
+function sealedPlaintextSize(m: SealedContent): number {
+  const fields: Record<string, unknown> = { role: m.role, parts: m.parts, text: m.text };
+  if (m.error !== undefined) fields.error = m.error;
+  // `valueSize` of a string is its UTF-8 length + 2.
+  return valueSize(encodeJsonStable(fields)) - 2;
+}
+/**
+ * Whether the row (as it will be written) can be sealed: its plaintext within `sealToPublicKey`'s cap, and the sealed
+ * row (the row without its content, the envelope bound, the file ids the envelope repeats) within the document limit.
+ * `plaintext`: the bytes a seal encrypts (what `SEAL_BYTES` counts).
+ */
+function sealFit(row: SealedContent & Record<string, unknown>): { fits: boolean; plaintext: number } {
+  const plaintext = sealedPlaintextSize(row);
+  const files = row.parts.filter((p) => p.type === "file");
+  const rest = valueSize({ ...row, parts: files, text: "", error: undefined, sealed: undefined, sealedAt: 0 });
+  const sealedRow = rest + SEAL_OVERHEAD + valueSize(files.map((p) => String(p.file))) + plaintext + GCM_TAG;
+  return { fits: plaintext + GCM_TAG <= E2EE_LIMITS.ct && sealedRow <= DOCUMENT_SIZE, plaintext };
+}
+/** Write-time refusal (`zeroAccess`): a prompt whose sealed form would not fit is never saved in clear. */
+function refuseUnsealable(row: SealedContent & Record<string, unknown>) {
+  const f = sealFit(row);
+  if (!f.fits) throw new EmberError("DocumentTooLarge", `${SEAL_TOO_LARGE} (${f.plaintext} bytes to seal)`);
+}
+/**
+ * Write-time refusal for a step's content (`zeroAccess`): a patch whose row could not be sealed keeps no content
+ * (parts but its files, text) and says why in `error` (after the patch's own error, `fail`'s or `abort`'s reason, when
+ * that still fits). Returns whether it had to (`finishStep` and `toolResults` then fail the step).
+ */
+function dropUnsealable(m: MessageDoc, patch: MessagePatch): boolean {
+  const merged = () => ({ ...m, ...patch }) as MessageDoc;
+  if (sealFit(merged()).fits) return false;
+  const own = patch.error;
+  patch.parts = merged().parts.filter((p) => p.type === "file");
+  patch.text = "";
+  patch.error = own ? `${own}; ${SEAL_TOO_LARGE}` : SEAL_TOO_LARGE;
+  if (own && !sealFit(merged()).fits) patch.error = SEAL_TOO_LARGE;
+  return true;
+}
 
 /** Content of the row still in clear (what a seal moves into `sealed`): text, non-file parts or the error. */
 const clearContent = (m: MessageDoc) => m.text !== "" || m.parts.some((p) => p.type !== "file") || m.error !== undefined;
@@ -314,7 +403,7 @@ const clearContent = (m: MessageDoc) => m.text !== "" || m.parts.some((p) => p.t
  * row with `sealed` never gets clear content back through the component. A row edited beside its seal by hand is
  * not reported zero-access (`publicMessage` checks `clearContent`); resealing it is not this function's job.
  */
-const needsSeal = (m: MessageDoc) => FINISHED.has(m.status) && m.sealed === undefined;
+const needsSeal = (m: MessageDoc) => FINISHED.has(m.status) && m.sealed === undefined && m.sealedAt === undefined;
 /**
  * What `sealTurn` compares before it writes a seal (the CAS of `turnToSeal` → `sealTurn`): the whole content, so a
  * retry or an edit in between (even one with the same text and part count) leaves the row for the next call.
@@ -418,7 +507,7 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /** The context window for the message at (order, stepOrder): the last `recent` messages before it, plus search hits. */
 function contextFor(ctx: ReadCtx, m: MessageDoc, recent: number, search: { text: string; limit: number } | undefined): ContextMessage[] {
   // A sealed message (`zeroAccessHistory`) is not readable here: the client resends what the model should see.
-  const usable = (x: MessageDoc) => x.sealed === undefined && (x.status === "success" || (x.status === "aborted" && x.text !== ""));
+  const usable = (x: MessageDoc) => x.sealed === undefined && x.sealedAt === undefined && (x.status === "success" || (x.status === "aborted" && x.text !== ""));
   const sameTurn = ctx.db
     .query("messages")
     .withIndex("by_thread", (q) => q.eq("thread", m.thread).eq("order", m.order).lt("stepOrder", m.stepOrder))
@@ -471,8 +560,11 @@ function deleteSome(ctx: Ctx, t: TId): boolean {
   return n >= DELETE_BATCH;
 }
 
-/** Stops a pending or streaming message: the job is cancelled, the streamed text kept. */
-function stop(ctx: Ctx, m: MessageDoc, reason: string) {
+/**
+ * Stops a pending or streaming message: the job is cancelled, the streamed text kept (with `zeroAccess`, dropped when
+ * the row could then not be sealed: `dropUnsealable`).
+ */
+function stop(ctx: Ctx, m: MessageDoc, reason: string, zeroAccess: boolean) {
   if (m.job) ctx.scheduler.cancel(m.job);
   const patch: MessagePatch = { status: "aborted", error: reason, job: undefined };
   const { text, reasoning } = takeDeltas(ctx, m);
@@ -484,6 +576,7 @@ function stop(ctx: Ctx, m: MessageDoc, reason: string) {
     ];
     patch.text = text;
   }
+  if (zeroAccess) dropUnsealable(m, patch);
   ctx.db.patch(m._id, patch);
 }
 
@@ -583,6 +676,8 @@ export const functions = {
         userId: v.optional(v.string()),
         prompt: v.optional(v.object({ role: v.optional(roleValidator), parts: v.array(partValidator), metadata: v.optional(v.any()) })),
         generate: v.optional(generationValidator),
+        /** `zeroAccessHistory` (the `Agent` sends it): a prompt whose sealed form would not fit is refused (`SEAL_TOO_LARGE`). */
+        zeroAccess: v.optional(v.boolean()),
       },
       handler: (ctx, a): { messageId?: string; responseId?: string; order: number } => {
         const t = mustThread(ctx, a.threadId);
@@ -598,6 +693,7 @@ export const functions = {
           const doc: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: t._id, order, stepOrder: 0, role: a.prompt.role ?? "user", parts: a.prompt.parts, text: textOf(a.prompt.parts), status: "success" };
           if (userId !== undefined) doc.userId = userId;
           if (a.prompt.metadata !== undefined) doc.metadata = a.prompt.metadata;
+          if (a.zeroAccess) refuseUnsealable(doc);
           messageId = ctx.db.insert("messages", doc);
         }
         const out: { messageId?: string; responseId?: string; order: number } = { order: Math.max(order, 0) };
@@ -701,7 +797,7 @@ export const functions = {
         if (a.messageId !== undefined) {
           const m = message(ctx, a.messageId);
           if (!m || (m.status !== "pending" && m.status !== "streaming")) return 0;
-          stop(ctx, m, reason);
+          stop(ctx, m, reason, a.seal === true);
           stopped.push(m);
         } else {
           if (a.threadId === undefined) throw new EmberError("ValidationError", "agent: abort needs threadId or messageId");
@@ -709,7 +805,7 @@ export const functions = {
           if (!t) return 0;
           for (const status of ["pending", "streaming"] as const) {
             for (const m of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", t._id).eq("status", status)).collect()) {
-              stop(ctx, m, reason);
+              stop(ctx, m, reason, a.seal === true);
               stopped.push(m);
             }
           }
@@ -730,10 +826,12 @@ export const functions = {
         if (!m || m.role !== "assistant" || !m.action || (m.status !== "failed" && m.status !== "aborted")) return false;
         // A turn already sealed (`zeroAccessHistory`): its prompt is not readable here, so a retry would answer nothing.
         // The client opens it and sends it again (`sendMessage`) instead.
-        if (m.sealed !== undefined || turnOf(ctx, m).some((x) => x.sealed !== undefined)) return false;
+        // A message whose content was dropped (`unsealable`, `sealedAt` without `sealed`) is no different.
+        const sealedRow = (x: MessageDoc) => x.sealed !== undefined || x.sealedAt !== undefined;
+        if (sealedRow(m) || turnOf(ctx, m).some(sealedRow)) return false;
         clearDeltas(ctx, m);
         // `sealed: undefined`: never set here (refused above), kept so no stale seal can survive a reset.
-        ctx.db.patch(m._id, { status: "pending", parts: [], text: "", error: undefined, sealed: undefined, sealedAt: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
+        ctx.db.patch(m._id, { status: "pending", parts: [], text: "", error: undefined, sealed: undefined, sealedAt: undefined, unsealable: undefined, usage: undefined, finishReason: undefined, runId: undefined, job: schedule(ctx, m._id, m.action) });
         return true;
       },
     }),
@@ -792,35 +890,68 @@ export const functions = {
         // key lookup threw, or that was aborted outside a run is sealed by the next run of the thread.
         // Never a turn still running, nor the thread's last turn while unanswered (`unsealableOrders`).
         const running = unsealableOrders(ctx, m.thread);
+        // The key is the thread's, so its owner is the thread's stored `userId`, never this message's: `send` keeps a
+        // per-message `userId` override on the prompt and response rows only, and one such row must not pick the key
+        // every row of the thread is sealed to (CodeRabbit r4733881536).
+        const owner = ctx.db.get(m.thread)?.userId;
         // Only the rows not sealed yet, a bounded slice of them, newest turn first: a thread's sealed history is never
         // read again, and one that ran for long before `zeroAccessHistory` is sealed over the next calls. The skipped
         // turns are jumped over, not read: one range of `order` per gap between them (an empty range reads nothing).
-        const todo: MessageDoc[] = [];
+        // Read in pages (SEAL_PAGE), and the batch stops at SEAL_BATCH messages or SEAL_BYTES of plaintext (at least
+        // one): the rows it holds, and what the action seals, stay a few MiB whatever the rows' sizes.
+        // A message whose sealed form could not fit (`sealFit`) goes back without its content, marked `unsealable`:
+        // `sealTurn` drops its content, so it is never picked again and never fails the batch (B2, B3).
+        type Out = { _id: string; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: "too-large" };
+        const messages: Out[] = [];
+        let bytes = 0;
+        let more = false;
         const cuts = [...running].sort((x, y) => y - x);
-        for (let i = 0; i <= cuts.length && todo.length < SEAL_SCAN; i++) {
+        for (let i = 0; i <= cuts.length && !more; i++) {
           const hi = i > 0 ? cuts[i - 1] : undefined;
           const lo = cuts[i];
           if (hi !== undefined && lo !== undefined && hi - lo <= 1) continue;
-          const gap = ctx.db.query("messages").withIndex("by_thread_seal", (q) => {
-            const b = q.eq("thread", m.thread).eq("sealedAt", undefined);
-            const low = lo === undefined ? b : b.gt("order", lo);
-            return hi === undefined ? low : low.lt("order", hi);
-          });
-          for (const x of gap.order("desc").take(SEAL_SCAN - todo.length)) {
-            if (needsSeal(x) && !running.has(x.order)) todo.push(x);
+          let cursor: string | null = null;
+          while (!more) {
+            const r = ctx.db
+              .query("messages")
+              .withIndex("by_thread_seal", (q) => {
+                const b = q.eq("thread", m.thread).eq("sealedAt", undefined);
+                const low = lo === undefined ? b : b.gt("order", lo);
+                return hi === undefined ? low : low.lt("order", hi);
+              })
+              .order("desc")
+              .paginate({ numItems: SEAL_PAGE, cursor });
+            for (const x of r.page) {
+              if (!needsSeal(x) || running.has(x.order)) continue;
+              if (messages.length >= SEAL_BATCH || bytes >= SEAL_BYTES) {
+                more = true;
+                break;
+              }
+              const fit = sealFit(x);
+              if (!fit.fits) {
+                messages.push({ _id: x._id, role: x.role, parts: [], text: "", hash: contentHash(x), unsealable: "too-large" });
+                continue;
+              }
+              bytes += fit.plaintext;
+              messages.push({ _id: x._id, role: x.role, parts: x.parts, text: x.text, ...(x.error !== undefined ? { error: x.error } : {}), hash: contentHash(x) });
+            }
+            if (r.isDone) break;
+            cursor = r.continueCursor;
           }
         }
-        const messages = todo.slice(0, SEAL_BATCH).map((x) => ({ _id: x._id, role: x.role, parts: x.parts, text: x.text, ...(x.error !== undefined ? { error: x.error } : {}), hash: contentHash(x) }));
-        return { threadId: m.thread, ...(m.userId !== undefined ? { userId: m.userId } : {}), table: `${name.split("/").join("$")}$messages`, messages, more: todo.length > SEAL_BATCH };
+        return { threadId: m.thread, ...(owner !== undefined ? { userId: owner } : {}), table: `${name.split("/").join("$")}$messages`, messages, more };
       },
     }),
     /**
      * `zeroAccessHistory`: replaces each message's content (text, non-file parts, error) by its seal, if it is still
-     * the content that was sealed (`hash` of `turnToSeal`; a retry or an edit in between: skipped). Returns how many.
+     * the content that was sealed (`hash` of `turnToSeal`; a retry or an edit in between: skipped). An item marked
+     * `unsealable` (by `turnToSeal`), or whose sealed row would pass the document limit, has its content dropped
+     * instead (`unsealable: "too-large"`, `sealedAt`), checked here again: one message never fails the batch, and a
+     * message that cannot be sealed is never kept in clear. Returns how many were sealed and the ids dropped.
      */
     sealTurn: mutation({
-      args: { items: v.array(v.object({ id: v.string(), hash: v.string(), sealed: v.any() })) },
-      handler: (ctx, a) => {
+      args: { items: v.array(v.object({ id: v.string(), hash: v.string(), sealed: v.optional(v.any()), unsealable: v.optional(v.literal("too-large")) })) },
+      handler: (ctx, a): { sealed: number; dropped: string[] } => {
         if (a.items.length > SEAL_BATCH) throw new EmberError("ValidationError", `agent: sealTurn takes at most ${SEAL_BATCH} items`);
         let n = 0;
         // Read once per thread, not once per item: re-reading each item's turn cost items × the turn's rows, and a
@@ -832,17 +963,38 @@ export const functions = {
           if (!s) skip.set(thread, (s = unsealableOrders(ctx, thread)));
           return s;
         };
+        const dropped: string[] = [];
         for (const it of a.items) {
           const id = ctx.db.normalizeId("messages", it.id);
           const m = id ? ctx.db.get(id) : null;
-          const e = it.sealed as { __e2ee?: unknown; wkm?: unknown } | null;
-          if (!e || e.__e2ee !== 1 || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768")) throw new EmberError("ValidationError", "agent: sealTurn takes zero-access (hpke-*) envelopes");
+          if (it.sealed !== undefined) {
+            const e = it.sealed as { __e2ee?: unknown; wkm?: unknown } | null;
+            if (!e || e.__e2ee !== 1 || (e.wkm !== "hpke-x25519" && e.wkm !== "hpke-x25519-mlkem768")) throw new EmberError("ValidationError", "agent: sealTurn takes zero-access (hpke-*) envelopes");
+          } else if (it.unsealable === undefined) throw new EmberError("ValidationError", "agent: a sealTurn item needs sealed or unsealable");
           if (!m || !needsSeal(m) || contentHash(m) !== it.hash) continue;
           if (skipOf(m.thread).has(m.order)) continue;
-          ctx.db.patch(m._id, { parts: m.parts.filter((p) => p.type === "file"), text: "", error: undefined, sealed: it.sealed, sealedAt: ctx.now });
-          n++;
+          const files = m.parts.filter((p) => p.type === "file");
+          if (it.sealed !== undefined) {
+            const patch = { parts: files, text: "", error: undefined, sealed: it.sealed, sealedAt: ctx.now };
+            const { _id, _creationTime, ...rest } = { ...m, ...patch };
+            void _id;
+            void _creationTime;
+            // Checked before the write (the engine's own measure), and the engine's refusal caught (a project with a
+            // lower document limit): the message is dropped, the batch goes on.
+            if (valueSize(rest) <= DOCUMENT_SIZE) {
+              try {
+                ctx.db.patch(m._id, patch);
+                n++;
+                continue;
+              } catch (err) {
+                if ((err as { code?: unknown } | null)?.code !== "DocumentTooLarge") throw err;
+              }
+            }
+          } else if (sealFit(m).fits) continue; // marked unsealable, but it fits: never drop what a seal can hold
+          ctx.db.patch(m._id, { parts: files, text: "", error: undefined, sealedAt: ctx.now, unsealable: "too-large" });
+          dropped.push(m._id);
         }
-        return n;
+        return { sealed: n, dropped };
       },
     }),
 
@@ -855,8 +1007,10 @@ export const functions = {
         finishReason: v.optional(v.string()),
         model: v.optional(v.string()),
         provider: v.optional(v.string()),
+        /** `zeroAccessHistory`: a step whose sealed form would not fit fails with `SEAL_TOO_LARGE`, its content dropped. */
+        zeroAccess: v.optional(v.boolean()),
       },
-      handler: (ctx, a): { ok: boolean; toolMessageId?: string } => {
+      handler: (ctx, a): { ok: boolean; toolMessageId?: string; failed?: true } => {
         const m = owned(ctx, a.messageId, a.runId);
         if (!m) return { ok: false };
         clearDeltas(ctx, m);
@@ -865,8 +1019,12 @@ export const functions = {
         if (a.finishReason !== undefined) patch.finishReason = a.finishReason;
         if (a.model !== undefined) patch.model = a.model;
         if (a.provider !== undefined) patch.provider = a.provider;
+        // Refused at write time: the step fails (the run stops: ok false), nothing of it is kept in clear.
+        const refused = a.zeroAccess === true && dropUnsealable(m, patch);
+        if (refused) patch.status = "failed";
         ctx.db.patch(m._id, patch);
         recordUsage(ctx, m, a.usage, a.model, a.provider, { updatedAt: ctx.now });
+        if (refused) return { ok: false, failed: true };
         if (!a.parts.some((p) => p.type === "tool-call")) return { ok: true };
         const tool: Omit<MessageDoc, "_id" | "_creationTime"> = { thread: m.thread, order: m.order, stepOrder: m.stepOrder + 1, role: "tool", parts: [], text: "", status: "streaming", runId: a.runId };
         if (m.userId !== undefined) tool.userId = m.userId;
@@ -880,11 +1038,17 @@ export const functions = {
 
     /** Tool results of a step; with `next`, opens the next assistant step (streaming, same run). */
     toolResults: mutation({
-      args: { messageId: v.string(), runId: v.string(), parts: v.array(partValidator), next: v.boolean(), model: v.optional(v.string()) },
-      handler: (ctx, a): { ok: boolean; nextMessageId?: string } => {
+      args: { messageId: v.string(), runId: v.string(), parts: v.array(partValidator), next: v.boolean(), model: v.optional(v.string()), zeroAccess: v.optional(v.boolean()) },
+      handler: (ctx, a): { ok: boolean; nextMessageId?: string; failed?: true } => {
         const m = owned(ctx, a.messageId, a.runId);
         if (!m) return { ok: false };
-        ctx.db.patch(m._id, { parts: a.parts, status: "success", runId: undefined, ...(a.next ? {} : { finishReason: "tool-calls" }) });
+        const patch: MessagePatch = { parts: a.parts, status: "success", runId: undefined, ...(a.next ? {} : { finishReason: "tool-calls" }) };
+        // `zeroAccessHistory`: tool results whose sealed form would not fit fail the step (`SEAL_TOO_LARGE`).
+        if (a.zeroAccess === true && dropUnsealable(m, patch)) {
+          ctx.db.patch(m._id, { ...patch, status: "failed", finishReason: undefined });
+          return { ok: false, failed: true };
+        }
+        ctx.db.patch(m._id, patch);
         if (!a.next) return { ok: true };
         // The step's own action/onUsage (`finishStep` copies them on the tool message); a tool message from before
         // 0.10 has neither: read from the step before it. That step always exists: `finishStep` inserts a tool message
@@ -909,7 +1073,7 @@ export const functions = {
 
     /** The step failed (model error): the streamed text is kept, status "failed" (`retry` runs it again). */
     fail: mutation({
-      args: { messageId: v.string(), runId: v.string(), error: v.string(), usage: v.optional(usageValidator), model: v.optional(v.string()), provider: v.optional(v.string()) },
+      args: { messageId: v.string(), runId: v.string(), error: v.string(), usage: v.optional(usageValidator), model: v.optional(v.string()), provider: v.optional(v.string()), zeroAccess: v.optional(v.boolean()) },
       returns: v.boolean(),
       handler: (ctx, a) => {
         const m = owned(ctx, a.messageId, a.runId);
@@ -920,6 +1084,8 @@ export const functions = {
         if (a.usage) patch.usage = a.usage;
         if (a.model !== undefined) patch.model = a.model;
         if (a.provider !== undefined) patch.provider = a.provider;
+        // `zeroAccessHistory`: streamed text whose sealed form would not fit is dropped (`SEAL_TOO_LARGE` in `error`).
+        if (a.zeroAccess === true) dropUnsealable(m, patch);
         ctx.db.patch(m._id, patch);
         recordUsage(ctx, m, a.usage, a.model, a.provider);
         return true;
@@ -965,7 +1131,7 @@ const dashboardFunctions = {
         .order("desc")
         .take(100)
         .reverse()
-        .map((m) => ({ at: m._creationTime, title: `${m.role}${m.agentName ? ` (${m.agentName})` : ""}${m.model ? ` · ${m.model}` : ""}`, status: m.status, detail: m.error ?? clip(m.text || toolSummary(m.parts)) }));
+        .map((m) => ({ at: m._creationTime, title: `${m.role}${m.agentName ? ` (${m.agentName})` : ""}${m.model ? ` · ${m.model}` : ""}`, status: m.status, detail: m.unsealable ? "content dropped: too large to seal" : (m.error ?? clip(m.text || toolSummary(m.parts))) }));
       return { ...publicThread(t), messages };
     },
   }),

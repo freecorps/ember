@@ -13,13 +13,15 @@ export function harness(def: {
   functions: any;
   app: any;
   env?: Record<string, unknown>;
+  /** Engine limits (`createEngine({ limits })`: a lower `documentSize`, say). */
+  limits?: Record<string, number>;
   /** Called before each `ctx.runMutation` of an action: a promise holds that call back (a slow RPC). */
   beforeMutation?: (name: string, args: unknown) => Promise<void> | undefined;
 }) {
   let now = T0;
   const composed = composeApp({ schema: def.schema, functions: def.functions, app: def.app });
   const driver = createNodeSqliteDriver();
-  const engine = createEngine({ schema: composed.schema, functions: composed.functions, driver, now: () => now });
+  const engine = createEngine({ schema: composed.schema, functions: composed.functions, driver, now: () => now, ...(def.limits ? { limits: def.limits } : {}) });
   engine.migrate();
   const fns = new Map(Object.entries(composed.functions));
   let jobs: Job[] = [];

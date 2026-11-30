@@ -3,7 +3,9 @@
 // PR 8 of e2ee re-recorded two manifest hashes on purpose: `email` and `components/agent` got `messages.sealed`
 // (`v.optional(v.any())`, in `_json`); their DDL (classic, compact 2 and 3) is unchanged. Its second fix round
 // re-recorded `components/agent` (hash and DDL) on purpose: `messages.sealedAt` (`v.optional(v.number())`) and the
-// index `by_thread_seal`; the migration from the previous schema is additive (addColumn + createIndex).
+// index `by_thread_seal`; the migration from the previous schema is additive (addColumn + createIndex). Its fourth
+// fix round re-recorded it again: `messages.unsealable` (`v.optional(v.literal("too-large"))`, a TEXT column); the
+// migration from the previous schema is one `addColumn unsealable`.
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fingerprint, schemas, type Fingerprint } from "./schema-fingerprints.ts";

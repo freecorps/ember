@@ -173,7 +173,16 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     next = mockModel([{ text: "parcial", error: "e", errorStatus: 400 }]);
     keyFails = true;
     h.mutate("chat:send", { threadId, text: "pergunta 3391" });
-    await expect(h.tick()).rejects.toThrow("key service down");
+    // The model failure was recorded (`lib.fail`): the seal after it is best effort, its key error logged (r4733881527).
+    const log = console.error;
+    const logged: string[] = [];
+    console.error = (...a: unknown[]) => void logged.push(a.join(" "));
+    try {
+      await h.tick();
+    } finally {
+      console.error = log;
+    }
+    expect(logged.join("\n")).toContain("key service down");
     const failed = list(h, threadId).find((m) => m.role === "assistant");
     expect(failed.zeroAccess).toBeUndefined();
     keyFails = false;
@@ -296,7 +305,7 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
       })),
     );
     const r = h.engine.runMutation("@agent/lib:sealTurn", { items });
-    expect(r.value).toBe(50);
+    expect(r.value).toEqual({ sealed: 50, dropped: [] });
     // 50 gets, the thread, two probes of its last turn and its running rows (none): not 50 × 412.
     expect(r.usage!.rowsRead).toBeLessThan(1000);
   }, 120_000);
@@ -438,7 +447,16 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     next = mockModel([{ reasoning: "raciocinio A", error: "e", errorStatus: 400 }]);
     keyFails = true;
     h.mutate("chat:send", { threadId, text: "q" });
-    await expect(h.tick()).rejects.toThrow("key service down");
+    // The model failure was recorded (`lib.fail`): the seal after it is best effort, its key error logged (r4733881527).
+    const log = console.error;
+    const logged: string[] = [];
+    console.error = (...a: unknown[]) => void logged.push(a.join(" "));
+    try {
+      await h.tick();
+    } finally {
+      console.error = log;
+    }
+    expect(logged.join("\n")).toContain("key service down");
     const failed = list(h, threadId).find((m) => m.role === "assistant");
     expect(failed).toMatchObject({ status: "failed", text: "", parts: [{ type: "reasoning", text: "raciocinio A" }] });
     const snap = h.query("@agent/lib:turnToSeal", { messageId: failed._id }) as { messages: Array<{ _id: string; hash: string }> };
@@ -446,10 +464,15 @@ describe("zeroAccessHistory: nothing finished stays in clear", () => {
     // A retry finishes with other content of the same shape (text "", one reasoning part) before the seal lands.
     next = mockModel([{ reasoning: "raciocinio B", error: "e", errorStatus: 400 }]);
     h.mutate("chat:retry", { messageId: failed._id });
-    await expect(h.tick()).rejects.toThrow("key service down");
+    console.error = () => {};
+    try {
+      await h.tick(); // a failed generation again: the key error is logged
+    } finally {
+      console.error = log;
+    }
     expect(list(h, threadId).find((m) => m._id === failed._id).parts).toEqual([{ type: "reasoning", text: "raciocinio B" }]);
     const staleSeal = await sealToPublicKey({ doc: { shard: "global:main", table: "agent$messages", docId: failed._id }, scope: "user:ana", epoch: 1, wkm: "hpke-x25519", publicKey: keys.publicKey, fields: { role: "assistant", parts: [{ type: "reasoning", text: "raciocinio A" }], text: "" }, files: [] });
-    expect(h.mutate("@agent/lib:sealTurn", { items: [{ id: old._id, hash: old.hash, sealed: staleSeal }] })).toBe(0);
+    expect(h.mutate("@agent/lib:sealTurn", { items: [{ id: old._id, hash: old.hash, sealed: staleSeal }] })).toEqual({ sealed: 0, dropped: [] });
     expect(list(h, threadId).find((m) => m._id === failed._id)).toMatchObject({ parts: [{ type: "reasoning", text: "raciocinio B" }] });
   });
 });
