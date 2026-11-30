@@ -846,6 +846,8 @@ function revokeOf(k: string): RevokeMatch | null {
 const errInfo = (e: unknown, fallback: string): WireError => errorInfo(e, fallback);
 /** A shard registers with global:main's catalog again after this long (replicated.ts). */
 const CATALOG_REREGISTER_MS = 24 * HOUR;
+/** Due mutation jobs of a `.e2ee()` shard whose catalog registration failed wait this long before it is tried again. */
+const CATALOG_JOB_RETRY_MS = 30_000;
 
 /**
  * A server frame's text without its subscription deliveries (`snap`, `patch`): null when nothing is left. For a frame
@@ -1726,6 +1728,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     })().catch((e: unknown) => console.error(`ember: shard catalog gate of ${this.shardName}`, e));
     this.catalogGate = gate;
     this.ctx.waitUntil(gate);
+  }
+
+  /**
+   * Whether scheduled mutations may commit (#207): not gated, or the registration this awaits (the one in flight, or
+   * a new attempt) put the shard in the catalog.
+   */
+  private async catalogReadyForJobs(): Promise<boolean> {
+    if (!this.gatedOnCatalog()) return true;
+    await this.registerInCatalog(false);
+    return !this.gatedOnCatalog();
+  }
+
+  /** Every due pending mutation job waits `CATALOG_JOB_RETRY_MS` (the catalog registration failed; nothing ran). */
+  private deferMutationJobs(now: number): void {
+    const at = now + CATALOG_JOB_RETRY_MS;
+    for (const r of this.driver.exec("UPDATE _jobs SET run_at = ?, updated_at = ? WHERE state = 'pending' AND kind != 'action' AND run_at <= ? RETURNING job_id", at, now, now).rows) {
+      this.jobChanged(r.job_id as string | null);
+    }
   }
 
   /** Registers this shard with `global:main` (`resync`: and asks for a full copy of the replicated tables). */
@@ -3651,6 +3671,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           if (batch.length > 1) await this.dispatchActionJobs(batch);
           else await this.runActionJob(job);
         } else {
+          // #207: a scheduled mutation commits through the catalog barrier too (a job enqueued by RPC, `enqueueJob`,
+          // reaches a new `.e2ee()` shard without a client mutation): registered first, else every due mutation job
+          // stays pending (no attempt counted) and the alarm tries again later. Action jobs go on (their writes are
+          // mutations, gated on their own).
+          if (!(await this.catalogReadyForJobs())) {
+            this.deferMutationJobs(now);
+            continue;
+          }
           const batch = room > 1 ? this.dueRun(now, Math.min(MUTATION_JOB_GROUP, room), (j) => j.kind !== "action") : [job];
           ran += batch.length;
           if (batch.length > 1) this.runMutationJobs(batch);
