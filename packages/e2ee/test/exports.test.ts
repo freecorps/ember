@@ -90,7 +90,7 @@ const RN = ["cryptoSupport", "forceNobleCrypto", "inlineScryptRunner", "secureSt
 const CLIENT = ["DEFAULT_MAX_KT_AGE_MS", "E2eeClient", "checkLegacyImport", "e2eeClient", "e2eeMeta", "legacyImportDigest", "legacyImportKey", "legacyImportProof", "legacyImportTree", "monitorOwnLink", "waitForKtCoverage"];
 const MULTITAB = ["e2eeMultiTab"];
 const MIGRATIONS = [
-  "DEFAULT_MIGRATION_BATCH", "E2EE_MIGRATION_DIRECTIONS", "E2EE_MIGRATION_LEASE_MS", "E2eeMigrations", "FILE_CHUNK_BYTES", "FRESH_HEAD_DIRECTIONS", "MAX_MIGRATION_BATCH", "MAX_MIGRATION_CONCURRENCY", "SEALED_FILE_CONTENT_TYPE",
+  "CLEANUP_TIMEOUT_MS", "DEFAULT_MIGRATION_BATCH", "E2EE_MIGRATION_DIRECTIONS", "E2EE_MIGRATION_LEASE_MS", "E2eeMigrations", "FILE_CHUNK_BYTES", "FRESH_HEAD_DIRECTIONS", "MAX_MIGRATION_BATCH", "MAX_MIGRATION_CONCURRENCY", "SEALED_FILE_CONTENT_TYPE",
   "docHash", "fieldsVersion", "isSealedFileBlob", "mapFiles", "migrationJobName", "openFileBlob", "revokeDigest", "runClientMigration", "scopeOfDoc", "sealFileBlob",
 ];
 // PR 6
