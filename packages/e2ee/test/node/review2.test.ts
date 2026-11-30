@@ -180,7 +180,8 @@ describe("SF2: the server runs the client verifier's org rules on every append",
       const chain: SignedLink[] = [...w.org.chain];
       const adminKeys = new Map<string, SigningKeyPair>([["ana", w.ana.master]]);
       // The pinned floor: a client that pinned the chain while it was pq-hybrid withholds (never refuses) the classic
-      // links a signed downgrade lets in; the server takes them. Its verdict is "refused" exactly when the client's is.
+      // links a signed downgrade lets in; the server takes them. When it reaches a link (not withheld), its verdict is
+      // "refused" exactly when the client's is.
       let floorPin: ReturnType<typeof verifyOrgSigchain>["pin"] | undefined;
       for (let step = 0; step < 45; step++) {
         const verified = verifyOrgSigchain(chain, { orgId: "acme" });

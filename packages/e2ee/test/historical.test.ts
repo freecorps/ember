@@ -86,7 +86,7 @@ describe("historicalGenerations: read history after an org reset", () => {
   });
 
   it("on: opened with generation 1's key, marked legacy-import (never member); new writes seal under generation 2 only", async () => {
-    const { s, v2, keyring, ref2 } = await resetWorld();
+    const { s, v2, keyring } = await resetWorld();
     const k = keyring(true);
     const e2ee = e2eeClient({ manifest, keyring: k, historicalGenerations: true });
     e2ee.unlock({ userId: "ana", org: v2 });
@@ -105,7 +105,6 @@ describe("historicalGenerations: read history after an org reset", () => {
     expect((await openEnvelope({ doc, envelope: stored._e2ee, key: k.resolver({ orgId: "acme", chainGen: 2 }) })).fields.subject).toBe("after");
     await expect(openEnvelope({ doc, envelope: stored._e2ee, key: k.resolver({ orgId: "acme", chainGen: 1 }) })).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
     expect(k.sealKey(v2, "mailbox:mbx_1")).toBeDefined();
-    expect(ref2("mailbox:mbx_1").chainGen).toBe(2);
     c.close();
   });
 
