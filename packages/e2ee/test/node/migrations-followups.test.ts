@@ -281,6 +281,23 @@ describe("#203: EMBERF2 in the client runner (path B)", () => {
     expect((await get(w, refused))!._e2ee).toBeDefined();
   });
 
+  it("decrypt: a bare EMBERF1 id in a reference-only field is refused (never writes plaintext into a ref-only slot)", async () => {
+    const w = await migrationWorld();
+    await w.appendOrg({ type: "set_policy", enabled: true, modules: ["mail"], suite: "classic", verificationMode: "tofu-alert", adminRecovery: false } as never);
+    let bareId = "";
+    const refused = await sealedVault(w, 1, async (seal, docId) => {
+      bareId = await putFile(w, await sealFileBlob(enc.encode("bare in ref-only"), { doc: { shard: "org:acme", table: "vault", docId }, field: "doc", ordinal: 0 }, seal), true);
+      return { fields: { title: "t", doc: bareId }, files: [bareId] };
+    });
+    const before = ids(w);
+    await expect(runner(w, "decrypt")).rejects.toMatchObject({ data: { reason: "files" } });
+    const st = await status(w, "decrypt");
+    expect(st.state).toBe("failed");
+    expect(st.lastError).toContain(`file ${bareId} of document ${refused}`);
+    expect((await get(w, refused))!._e2ee).toBeDefined();
+    expect(fileRows(w).filter((r) => !before.has(r.id))).toEqual([]);
+  });
+
   it("reshape-fields: a bare EMBERF1 id whose field becomes an E2eeFileRef is upgraded to EMBERF2", async () => {
     const w = await migrationWorld();
     const id = await sealedVault(w, 1, async (seal, docId) => {
@@ -295,6 +312,21 @@ describe("#203: EMBERF2 in the client runner (path B)", () => {
     const ref = f.plain as unknown as E2eeFileRef;
     expect(typeof ref).toBe("object");
     expect(new TextDecoder().decode(await openFileBytes(await readFile(w, ref.id), ref))).toBe("reshaped");
+  });
+
+  it("reshape-fields: an E2eeFileRef whose field becomes a bare v.file() fails closed (never drops its id from _e2ee.files)", async () => {
+    const w = await migrationWorld();
+    const refIn = await upload(w, enc.encode("keep me indexed"));
+    const id = await sealedVault(w, 1, async () => ({ fields: { title: "t", doc: refIn }, files: [refIn.id] }));
+    const vt = w.manifest.tables.vault!;
+    // The new schema narrows `doc` from E2eeFileRef to bare `v.file()`.
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, fields: [...vt.fields, "note"], files: { ...vt.files, doc: vt.files!.plain! } } } };
+    await expect(runner(w, "reshape-fields", { manifest: manifest as never })).rejects.toMatchObject({ data: { reason: "files" } });
+    const st = await status(w, "reshape-fields");
+    expect(st.state).toBe("failed");
+    expect(st.lastError).toContain(`file ${refIn.id} of document ${id}`);
+    // The original document and its file inventory stay intact.
+    expect((await get(w, id))!._e2ee!.files).toEqual([refIn.id]);
   });
 });
 

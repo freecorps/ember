@@ -95,7 +95,7 @@ import { waitForKtCoverage } from "./kt/monitor.ts";
 import type { KtResult } from "./kt/verify.ts";
 import type { CryptoProvider } from "./crypto/provider.ts";
 import type { E2ee, E2eeComponentApi, E2eeGrantRow } from "./component.ts";
-import { fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileRef } from "./files.ts";
+import { e2eeFileRefValidator, fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileRef } from "./files.ts";
 
 // ------------------------------------------------------------------------------------------------ the contract
 
@@ -285,6 +285,7 @@ async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, or
   }
   switch (shape.kind) {
     case "file":
+      if (isRefValue(value)) return fn(value, counter.n++, { file: true, ref: false });
       return isFileRef(value, inUnion) ? fn(value, counter.n++, { file: true, ref: false }) : value;
     case "object": {
       if (typeof value !== "object" || Array.isArray(value)) return value;
@@ -310,7 +311,9 @@ async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, or
       if (typeof value === "string" && (fileMember || refMember) && isFileRef(value, true)) return fn(value, counter.n++, { file: fileMember, ref: !!refMember });
       if (refMember && isRefValue(value) && validate(refMember, value).ok) return fn(value, counter.n++, { file: fileMember, ref: true });
       const member = shape.members.find((m) => m.kind !== "file" && !isFileRefShape(m) && validate(m, value).ok);
-      return member ? mapFileValues(member, value, fn, counter, true) : value;
+      if (member) return mapFileValues(member, value, fn, counter, true);
+      if (fileMember && !refMember && isRefValue(value) && validate(e2eeFileRefValidator.shape, value).ok) return fn(value, counter.n++, { file: true, ref: false });
+      return value;
     }
     default:
       return value;
@@ -393,13 +396,19 @@ async function migrateFile(mode: FileMode, x: FileValue, accepts: FileAccepts, s
       return x;
     }
     if (!was) throw migrationFailed("files");
+    if (mode === "decrypt" && !accepts.file) throw migrationFailed("files");
     const plain = await io.openF1(x, blob, was);
     if (mode === "decrypt") return io.store(plain, false);
     if (accepts.ref) return toRef(plain, {});
     return io.store(await io.sealF1(plain, slot), true);
   }
-  // A reference: a reshape keeps it (the payload is sealed again; the object and its key do not change).
-  if (mode === "reshape") return x;
+  // A reference: fits only where the schema holds one (except `decrypt`, which opens it into plaintext for a bare id).
+  // A reshape keeps a valid reference unchanged (the payload is sealed again; the object and its key do not change).
+  if (mode === "reshape") {
+    if (!accepts.ref) throw migrationFailed("files");
+    return x;
+  }
+  if (mode !== "decrypt" && !accepts.ref) throw migrationFailed("files");
   const blob = await io.read(x.id);
   if (sealedFileFormat(blob) !== "EMBERF2") throw migrationFailed("files");
   if (mode === "decrypt" && !accepts.file) throw migrationFailed("files");
