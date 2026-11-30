@@ -484,7 +484,6 @@ export class Agent {
     let savedResume: number | undefined;
     let first = true;
     let fromResume = false;
-    let passFailed = false;
     let skipped: Array<{ id: string; order: number }> = [];
     /** Stores (`order`) or clears where the next call resumes; best effort (a failure is logged, the seal stands). */
     const saveResume = async (order: number | undefined) => {
@@ -496,16 +495,6 @@ export class Agent {
         report("component", e, []);
       }
     };
-    /**
-     * The call stops with sealable turns left (`turnToSeal` said `more`): the next one resumes at the cursor, whether
-     * this pass left failures behind, continued a stored point, or only ran out of rounds on a long thread (it then
-     * seals newly completed turns from the top first and goes on below the cursor).
-     */
-    const leave = async (more: boolean): Promise<number> => {
-      if (cursor !== undefined && (passFailed || fromResume || more)) await saveResume(cursor);
-      return end();
-    };
-    let more = false;
     for (let round = 0; round < SEAL_ROUNDS; round++) {
       // The deploy that added `by_thread_seal` backfills it on shards with messages: until it is ready, nothing is
       // sealed (the turns of that window stay in clear) and a later run, once it is, seals them.
@@ -532,7 +521,6 @@ export class Agent {
         return end();
       }
       const turn = t;
-      more = turn.more;
       const ids = turn.messages.map((m) => m._id);
       const key = await fromHook(() => za.key(ctx, { threadId: turn.threadId, ...(turn.userId !== undefined ? { userId: turn.userId } : {}) })).catch((e: unknown) => stop("hook", e, ids));
       if (!key) return end();
@@ -563,7 +551,6 @@ export class Agent {
       if (failed.length) {
         report("hook", failed[0]!.error, failed.map((f) => f.id));
         hookFailure ??= { error: failed[0]!.error };
-        passFailed = true;
       }
       let done = { sealed: 0, dropped: [] as string[] };
       if (items.length) {
@@ -611,7 +598,12 @@ export class Agent {
         fromResume = true;
       }
     }
-    return leave(more);
+    // The rounds ran out with sealable turns left: every round whose batch said nothing is left below the cursor
+    // (`!turn.more`) returned above, so the last one said `more`. The next call resumes at the cursor (Mira, #207),
+    // whether this pass left failures behind, continued a stored point, or only ran out of rounds on a long thread (it
+    // then seals newly completed turns from the top first and goes on below the cursor).
+    if (cursor !== undefined) await saveResume(cursor);
+    return end();
   }
 
   /** "failed": a step failed and was recorded (`lib.fail`, or refused as too large to seal); "done" otherwise. */
