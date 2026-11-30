@@ -448,7 +448,8 @@ return witnessHttpHandler(w, { base: "/v1", secret: env.EMBER_KT_WITNESS_SECRET 
 ### Phase 2: cosigned heads, several witnesses, gossip, recovery (#195, #203)
 
 ```ts
-// The witness with its own key: it cosigns the heads it vouches for and signs its policy (whose `revision` only grows)
+// The witness with its own key: it cosigns the heads it vouches for and signs its policy (whose `revision` only grows;
+// across restarts with a persistent storage: `sqlWitnessStorage` over the DO's SQLite)
 const w = createReferenceWitness({ storage, idpKeys, witnessId: "w1", witnessKey: { suite: "classic", secretKey } });
 
 // The install: several witnesses, each relayed to on its own (`witnessUrl` alone is the witness "default")

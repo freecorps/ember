@@ -80,8 +80,8 @@
  * public key (`httpWitness(url, { witnessKey })`) trusts the answer by its signature, not by the channel alone (a proxy,
  * the app's own server, cannot answer for it), and a server can hand clients the witness's word with its proofs
  * (`KtProofBundle.cosigs`). It signs its policy too (`GET /policy` → `{ policy, witnessId, witnessKey, sig }`), whose
- * `revision` only grows across restarts (`WitnessStorage.policyRevision`, `kt_w_meta`): the install's relay orders two
- * answers by it. A witness without a key answers as before (unsigned, `revision` 0 from an older one).
+ * `revision` only grows (`WitnessStorage.policyRevision`; across restarts with a storage that survives them, the SQLite
+ * one's `kt_w_meta`): the install's relay orders two answers by it. A witness without a key answers as before (unsigned, `revision` 0 from an older one).
  *
  * ## Several witnesses (`quorumWitness`)
  * A client asks every witness at once and trusts a head only when `threshold` of them vouch for it (each one's
@@ -226,11 +226,13 @@ export interface WitnessStorage {
   commit(c: WitnessCommit): Promise<boolean>;
   /**
    * The policy's revision, atomically: the stored one when `hash` (`ktPolicyHash`) is the stored hash, else the stored
-   * revision + 1 (1 the first time) recorded with `hash` and `now`. Never goes back, across restarts. Optional: a
-   * storage without it keeps the revision in memory, the witness's clock (ms) as its floor on each change. That is a
-   * weaker guarantee: after a restart the revision only stays monotonic while the witness's clock never goes back (an
-   * unchanged policy is re-issued at the restart's time, a higher revision than before). The reference storages
-   * (`memoryWitnessStorage`, `sqlWitnessStorage`: `kt_w_meta`) implement it and are restart-safe.
+   * revision + 1 (1 the first time) recorded with `hash` and `now`. Never goes back while that state survives:
+   * `memoryWitnessStorage` only while the same storage object lives (a witness recreated over it, not a process
+   * restart), `sqlWitnessStorage` (`kt_w_meta`) while its database does. Restart-safe ordering needs a persistent
+   * storage that implements it. Optional: without it the revision lives in the witness's memory, its clock (ms) as the
+   * floor on each change, and NOTHING holds across a restart: two changes within one tick leave the revision above the
+   * clock (1000, then 1001), and a restart in that tick, or with a clock that went back, re-issues a lower one (1000),
+   * which the relay ignores (it keeps the higher revision it saw) until the witness publishes a higher one.
    */
   policyRevision?(hash: string, now: number): Promise<{ revision: number; issuedAt: number }>;
 }
@@ -439,8 +441,8 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
     const hash = ktPolicyHash(p, witnessId, wpub);
     if (!meta || meta.hash !== hash) {
       const at = now();
-      // A storage without `policyRevision` keeps it in memory, with the clock as a floor: a restart does not go back
-      // as long as the witness's clock does not (weaker than the stored revision; see `WitnessStorage.policyRevision`).
+      // A storage without `policyRevision` keeps it in memory, with the clock as a floor: no guarantee across a restart
+      // (see `WitnessStorage.policyRevision`).
       const r = o.storage.policyRevision ? await o.storage.policyRevision(hash, at) : { revision: Math.max((meta?.revision ?? 0) + 1, at), issuedAt: at };
       meta = { hash, revision: r.revision, issuedAt: r.issuedAt };
     }
