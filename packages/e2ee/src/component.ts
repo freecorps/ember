@@ -1793,8 +1793,6 @@ export class E2ee {
   }
 }
 
-const sameBytes = (a: unknown, b: unknown): boolean => a instanceof Uint8Array && b instanceof Uint8Array && constantTimeEqual(a, b);
-
 /** Two envelopes with every field equal, byte for byte (the stable encoding of each: any field, present or not). */
 function sameEnvelope(a: unknown, b: unknown): boolean {
   try {
