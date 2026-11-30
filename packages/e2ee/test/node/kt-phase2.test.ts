@@ -699,6 +699,13 @@ describe("the review of PR #208, second round (the component)", () => {
     await w.t.advance(120_000);
     expect((await status(w)).relay).toMatchObject({ status: "config", reason: "maxBodyBytes" });
     expect([posts, tooLarge]).toEqual([0, 0]);
+    // The log stays idle; the witness's `/policy` comes back with a larger limit: the relay re-reads it on its own
+    // (backoff) and the backlog goes through.
+    maxBodyBytes = KT_WITNESS_MAX_BODY;
+    policyDown = false;
+    for (let i = 0; i < 4; i++) await w.t.advance(15 * 60_000);
+    expect((await witness.highest("users"))!.treeSize).toBe(tree);
+    expect(tooLarge).toBe(0);
   }, 60_000);
 });
 

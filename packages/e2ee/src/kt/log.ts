@@ -1602,7 +1602,9 @@ export const ktFunctions = {
       // than `COSIG_REFRESH_FLOOR_MS` (a witness that keeps serving an old one is asked again slowly, not in a loop).
       const keptCosig = (cosig as { cosig?: WitnessCosig }).cosig;
       const refreshIn = keptCosig ? Math.max(Math.min(refreshMs, COSIG_REFRESH_FLOOR_MS), Math.min(refreshMs, keptCosig.timestamp + KT_COSIG_MAX_AGE_MS - COSIG_REFRESH_MARGIN_MS - c.now)) : refreshMs;
-      const needsBackoff = o.status === "unavailable" || o.status === "refused" || o.status === "diverged" || (o.status === "config" && o.policy !== undefined) || noPolicy;
+      // `config` judged under a policy (read now, or kept because `/policy` failed: the witness may fix it) is re-read
+      // with backoff; `config` without one (no secret, a bad URL) waits for the operator.
+      const needsBackoff = o.status === "unavailable" || o.status === "refused" || o.status === "diverged" || (o.status === "config" && (o.policy !== undefined || o.policyFailed === true)) || noPolicy;
       let retryAt = r?.retryAt as number | undefined;
       let cosigRefreshAt = typeof r?.cosigRefreshAt === "number" && r.cosigUrl === w.url ? r.cosigRefreshAt : undefined;
       let attempt = 0;
