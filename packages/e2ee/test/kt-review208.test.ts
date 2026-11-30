@@ -335,3 +335,17 @@ describe("PR #208 review round 7: kt.relayed re-reads a failed policy; creators 
     expect(jobs.map((j) => j.fn)).toEqual(["kt:publish"]);
   });
 });
+
+describe("PR #208 review round 11: a replaced witness's first policy retries the holds", () => {
+  const relayed = (ktFunctions.relayed as unknown as { handler(ctx: unknown, a: unknown): unknown }).handler;
+
+  it("the witness moved to another URL: its first policy there requeues what was blocked; a first policy ever does not", () => {
+    for (const [former, requeued] of [["https://old.test/v1", true], [null, false]] as const) {
+      const { ctx, db, seen } = ctxOf(one);
+      if (former) seen(undefined, former, ktWitnessPolicy({ revision: 9 }));
+      db.insert("kt_blocked", { logId: "users", chain: "user", entity: "ana", chainGen: 1, seq: 1, reason: "assertion", at: T0 });
+      relayed(ctx, { logId: "users", attempt: 0, witnessId: "default", witnessUrl: W1, outcome: { status: "ok", witnessSize: 0, policyReadAt: T0, policy: ktWitnessPolicy({ idpKeys, revision: 1 }) } });
+      expect(db.of("kt_pending").map((p) => p.entity), `former ${former}`).toEqual(requeued ? ["ana"] : []);
+    }
+  });
+});

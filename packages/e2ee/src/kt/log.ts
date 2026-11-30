@@ -1668,7 +1668,10 @@ export const ktFunctions = {
       if (r) db.replace(r._id, doc);
       else db.insert("kt_relay", doc);
       // A witness policy that relaxes the one kept: what it blocked may pass now (the batch decides, under every policy).
-      if (fresh && cached && ktPolicyRelaxed(cached.policy, fresh.policy, c.now)) retryRelaxable(c, a.logId);
+      // So may the first policy of a witness whose URL or pin changed (the former one's policy, kept no more, cannot be
+      // compared with it): its holds are retried as for a relaxation.
+      const replaced = !cached && r !== null && typeof r.policy === "object" && r.policy !== null;
+      if (fresh && (cached ? ktPolicyRelaxed(cached.policy, fresh.policy, c.now) : replaced)) retryRelaxable(c, a.logId);
       // A log whose batches waited for the witnesses' policies: a batch now (it decides again with them).
       const lr = logRow(db, a.logId);
       if (fresh && lr && lr.gate !== undefined && lr.scheduled !== true && batchPolicy(c, a.logId).gate === null && db.query("kt_pending").withIndex("by_order", (q) => q.eq("logId", a.logId)).first()) {
