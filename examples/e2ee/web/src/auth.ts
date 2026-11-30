@@ -4,7 +4,7 @@
 //   1. sign-up / sign-in answer with the session token in the `set-auth-token` header; we keep it in `storage`;
 //   2. calls to /api/auth/* send it as `Authorization: Bearer <session token>`;
 //   3. GET /api/auth/token swaps it for a short JWT (5 minutes), which is what `EmberClient` sends to the Worker.
-// A 401 from /token means the session ended (signed out elsewhere, expired): we forget it.
+// A 401 from /token means the session ended (signed out elsewhere, expired): we forget it. Any other failure throws.
 
 type Storage = { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
 
@@ -73,7 +73,11 @@ export function createAuth(opts: AuthOptions) {
       if (session) await call("/sign-out", {}).catch(() => undefined);
       set(null);
     },
-    /** The token source for `new EmberClient({ auth })`: a fresh JWT, or null when signed out. */
+    /**
+     * The token source for `new EmberClient({ auth })`: a fresh JWT, or null when signed out (no session, or the
+     * server answered 401: the session ended). Any other failure (network, 5xx) throws: the client keeps the token it
+     * has and tries again, and the identity does not change (null would read as a sign-out and lock the E2EE keys).
+     */
     async fetchToken(): Promise<string | null> {
       if (!session) return null;
       if (jwt && jwt.expiresAt - REFRESH_MARGIN_MS > Date.now()) return jwt.token;
@@ -86,7 +90,8 @@ export function createAuth(opts: AuthOptions) {
         if (used === session) jwt = { token, expiresAt: exp * 1000 };
         return token;
       } catch (e) {
-        if ((e as { status?: number }).status === 401 && used === session) set(null);
+        if ((e as { status?: number }).status !== 401) throw e;
+        if (used === session) set(null);
         return null;
       }
     },

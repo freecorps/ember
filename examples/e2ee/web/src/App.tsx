@@ -2,10 +2,22 @@
 // encrypted documents and mixed, searchable notes. Every key lives in `SecureSession` (memory only); the hooks below
 // read plaintext because the client plugin decrypts what the server sends.
 import { useQuery } from "@freecorps/ember-react";
-import { useEffect, useMemo, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 import { api } from "../../ember/_generated/api";
 import { auth, client, e2ee, fts, pins, scrypt } from "./ember";
 import { badge, plain, SecureSession, type Doc, type Note } from "./secure";
+
+const hex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+/**
+ * The org root key id an invite link carries (`#org=<id>&root=<hex>`, shared out of band by the creator): the anchor
+ * a member's first contact with the org's chain is checked against. Undefined for another org, or none given.
+ */
+function rootFromLink(orgId: string): Uint8Array | undefined {
+  const p = new URLSearchParams(window.location.hash.slice(1));
+  const root = p.get("root");
+  if (p.get("org") !== orgId || !root || !/^[0-9a-f]{64}$/.test(root)) return undefined;
+  return Uint8Array.from(root.match(/../g)!, (h) => parseInt(h, 16));
+}
 
 type Hit = { id: string; text: string; encrypted: boolean };
 
@@ -13,6 +25,7 @@ export function App() {
   const signedIn = useSyncExternalStore(auth.subscribe, () => auth.signedIn);
   const [me, setMe] = useState<SecureSession | null>(null);
   const [orgId, setOrgId] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState("");
   // The session mutates in place (unlocked, org opened): a counter re-renders after each step.
   const [, rerender] = useState(0);
   useEffect(() => {
@@ -22,11 +35,34 @@ export function App() {
       setOrgId(null);
       return;
     }
-    void auth.request<{ user: { id: string } } | null>("/get-session").then((s) => s && setMe(new SecureSession(client, e2ee, s.user.id, { runner: scrypt, pins })));
+    // A stored session the server ended answers `null` (or 401): signed out, never "Loading…" forever. A response
+    // that lands after sign-out (or a newer sign-in) changes nothing.
+    let live = true;
+    auth.request<{ user: { id: string } } | null>("/get-session").then(
+      (s) => {
+        if (!live) return;
+        if (s?.user?.id) setMe(new SecureSession(client, e2ee, s.user.id, { runner: scrypt, pins }));
+        else void auth.signOut();
+      },
+      (x: unknown) => {
+        if (live && (x as { status?: number }).status === 401) void auth.signOut();
+        else if (live) setSessionError((x as Error).message);
+      },
+    );
+    return () => {
+      live = false;
+    };
   }, [signedIn]);
 
   if (!signedIn) return <SignIn />;
-  if (!me) return <p>Loading…</p>;
+  if (!me)
+    return sessionError ? (
+      <p className="error">
+        {sessionError} <button onClick={() => void auth.signOut()}>Sign out</button>
+      </p>
+    ) : (
+      <p>Loading…</p>
+    );
   return (
     <main>
       <header>
@@ -34,7 +70,7 @@ export function App() {
         <button onClick={() => (me.lock(), setOrgId(null), setMe(new SecureSession(client, e2ee, me.userId, { runner: scrypt, pins })))}>Lock</button>
         <button onClick={() => void auth.signOut()}>Sign out</button>
       </header>
-      {!me.identity ? <Unlock me={me} onDone={() => rerender((n) => n + 1)} /> : !orgId ? <Orgs me={me} onOpen={setOrgId} /> : <Org me={me} />}
+      {!me.identity ? <Unlock me={me} onDone={() => rerender((n) => n + 1)} /> : !orgId ? <Orgs me={me} onOpen={setOrgId} /> : <Org me={me} orgId={orgId} />}
     </main>
   );
 }
@@ -69,7 +105,16 @@ function Unlock({ me, onDone }: { me: SecureSession; onDone: () => void }) {
   const [hasAccount, setHasAccount] = useState<boolean | null>(null);
   const [kit, setKit] = useState<string | null>(null);
   const [error, setError] = useState("");
-  useEffect(() => void me.userChain(me.userId).then(() => setHasAccount(true), () => setHasAccount(false)), [me]);
+  // Only "the directory has no chain" offers a setup: a network error or a chain that fails verification (a pin
+  // mismatch: a rolled-back or forged chain) is shown as an error, never as "set up encryption" again.
+  useEffect(
+    () =>
+      void me.userChain(me.userId).then(
+        () => setHasAccount(true),
+        (x: unknown) => ((x as { code?: string }).code === "NoEncryptedAccount" ? setHasAccount(false) : setError((x as { code?: string }).code ?? (x as Error).message)),
+      ),
+    [me],
+  );
   const go = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const passphrase = String(new FormData(e.currentTarget).get("passphrase"));
@@ -90,7 +135,7 @@ function Unlock({ me, onDone }: { me: SecureSession; onDone: () => void }) {
         <button onClick={onDone}>I saved it</button>
       </section>
     );
-  if (hasAccount === null) return <p>Checking your account…</p>;
+  if (hasAccount === null) return error ? <p className="error">{error}</p> : <p>Checking your account…</p>;
   return (
     <form onSubmit={go}>
       <h2>{hasAccount ? "Unlock" : "Set up encryption"}</h2>
@@ -105,9 +150,14 @@ function Orgs({ me, onOpen }: { me: SecureSession; onOpen: (id: string) => void 
   const [orgs, setOrgs] = useState<{ id: string; name: string }[]>([]);
   const [error, setError] = useState("");
   useEffect(() => void auth.request<{ id: string; name: string }[]>("/organization/list").then(setOrgs, () => undefined), []);
+  const [created, setCreated] = useState<{ id: string; root: string } | null>(null);
   const open = async (id: string) => {
     try {
-      await me.openOrg(id);
+      // First contact with an org's chain is anchored: the root key id of an invite link, else its creator (the
+      // owner), whose verified user chain must hold the Master Identity Key `org_init` names. Later: this device's pin.
+      const root = rootFromLink(id);
+      const owner = root ? undefined : (await auth.request<{ members?: { userId: string; role: string }[] }>(`/organization/get-full-organization?organizationId=${encodeURIComponent(id)}`))?.members?.find((m) => m.role === "owner")?.userId;
+      await me.openOrg(id, root ? { expectRootKeyId: root } : owner ? { creatorUserId: owner } : {});
       onOpen(id);
     } catch (x) {
       setError((x as { code?: string }).code ?? (x as Error).message);
@@ -120,7 +170,9 @@ function Orgs({ me, onOpen }: { me: SecureSession; onOpen: (id: string) => void 
       const org = await auth.request<{ id: string }>("/organization/create", { name, slug: `${name.toLowerCase().replace(/\W+/g, "-")}-${Date.now()}` });
       await me.waitForOrg(org.id);
       // Notes start in clear (the signed policy encrypts `docs` only); "Encrypt notes" below turns them on.
-      await me.createOrg(org.id, { modules: ["docs"] });
+      const root = await me.createOrg(org.id, { modules: ["docs"] });
+      // The invite link members open the org with (its root key id: their first contact is checked against it).
+      setCreated({ id: org.id, root: hex(root) });
       await open(org.id);
     } catch (x) {
       setError((x as { code?: string }).code ?? (x as Error).message);
@@ -140,16 +192,31 @@ function Orgs({ me, onOpen }: { me: SecureSession; onOpen: (id: string) => void 
         <input name="name" placeholder="new encrypted org" required />
         <button type="submit">Create</button>
       </form>
+      {created && (
+        <p>
+          Invite link (share it out of band): <code>{`${window.location.origin}/#org=${created.id}&root=${created.root}`}</code>
+        </p>
+      )}
       {error && <p className="error">{error}</p>}
     </section>
   );
 }
 
-function Org({ me }: { me: SecureSession }) {
+function Org({ me, orgId }: { me: SecureSession; orgId: string }) {
   const shard = me.shard;
   const docs = useQuery(api.docs.list, {}, { shard }) as unknown as Doc[] | undefined;
   const notes = useQuery(api.notes.list, { folder: "inbox" }, { shard }) as unknown as Note[] | undefined;
-  const search = useMemo(() => me.notesSearch(fts(), "inbox"), [me, shard]);
+  // The local index runs in a Worker (sqlite-wasm): started with the view, terminated when it goes (a lock, another
+  // org, StrictMode's second mount), never left running.
+  const [search, setSearch] = useState<ReturnType<SecureSession["notesSearch"]> | null>(null);
+  useEffect(() => {
+    const s = me.notesSearch(fts(), "inbox");
+    setSearch(s);
+    return () => {
+      setSearch(null);
+      s.close();
+    };
+  }, [me, shard]);
   const [hits, setHits] = useState<Hit[] | null>(null);
   const [policy, setPolicy] = useState(me.org?.effectivePolicy.modules);
   const addDoc = async (e: FormEvent<HTMLFormElement>) => {
@@ -166,12 +233,13 @@ function Org({ me }: { me: SecureSession }) {
   };
   const find = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!search) return;
     await search.backfill();
     const r = await search.search(String(new FormData(e.currentTarget).get("q")));
     setHits(r.hits.map((h) => ({ id: h.id, text: String((h.doc as Note).text), encrypted: h.encrypted })));
   };
   const encryptNotes = async () => {
-    await me.setPolicy(me.orgId!, "all");
+    await me.setPolicy(orgId, "all");
     setPolicy((await me.refreshOrg()).effectivePolicy.modules);
   };
   return (
