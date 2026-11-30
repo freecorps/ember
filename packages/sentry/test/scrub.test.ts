@@ -255,4 +255,10 @@ describe("E2EE scrubbing at ingest", () => {
     expect(out.extra.enc).toBe("[e2ee]");
     expect(out.extra.inner).toBe("[e2ee]");
   });
+
+  it("an encoded _e2ee key that is the object's only marker still redacts its value (CodeRabbit r4733963460)", () => {
+    // No `__e2ee` key and no other marker next to it: only the decoded name (`_e2ee`, a covered document's field)
+    // says what the value is.
+    expect(scrubE2ee({ extra: { "%5Fe2ee": { body: "SECRET" } } })).toEqual({ extra: { "%5Fe2ee": "[e2ee]" } });
+  });
 });
