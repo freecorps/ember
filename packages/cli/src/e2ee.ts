@@ -537,11 +537,15 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
   const loop = async (shard: string, archives: boolean) => {
     let cursor: string | null = null;
     let n = 0;
+    let stalled = 0;
     do {
       const r: { done: boolean; cursor: string | null; processed?: number; rows?: number } = await adminCall(o, fn, { table: o.table, mode, ...(archives ? { archives: true } : {}), cursor }, shard);
       n += (archives ? r.rows : r.processed) ?? 0;
       // A page that is not done must say where to go on (as `Audit.purgeTable`): never read as a finished purge.
       if (!r.done && (typeof r.cursor !== "string" || !r.cursor)) throw new Error(`${archives ? "the archive scrub" : "the purge"} of ${o.table} is not done but returned no cursor: run again`);
+      // Nor loop forever on a cursor that does not move (an archive's scrub lease held by another purge): a few tries.
+      if (!r.done && r.cursor === cursor && ++stalled > 5) throw new Error(`${archives ? "the archive scrub" : "the purge"} of ${o.table} did not advance past ${JSON.stringify(cursor)} (another purge holds it?): run again`);
+      if (r.cursor !== cursor) stalled = 0;
       cursor = r.done ? null : r.cursor;
     } while (cursor !== null);
     return n;
@@ -561,19 +565,28 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
   const skip = (why: string) => {
     if (!o.json) log(`  audit archives (R2): not scrubbed: ${why}`);
   };
+  /**
+   * An install-wide run (`--all`, no filter) that cannot scrub the archives did not finish its purge (#207): its first
+   * purged shard's outcome says so (in `--json` too), so the exit code is not 0 while archived plaintext remains.
+   */
+  const incomplete = (why: string) => {
+    skip(why);
+    const at = done[0] ?? outs[0];
+    if (at && !at.error) at.error = `audit archives (R2) not scrubbed: ${why}`;
+  };
   if (!o.all || o.kind || o.shard) return skip(`they hold every shard's history; run with --all (no --kind) once every shard's encrypt is done, or call ${fn} with { archives: true } once every shard is purged`);
   // A shard with no job was left alone: its audit log still holds the table's rows (in clear).
   const notPurged = outs.filter((x) => !done.includes(x)).map((x) => x.shard);
-  if (notPurged.length) return skip(`${notPurged.join(", ")} not purged (no job); run again once every shard's encrypt is done`);
+  if (notPurged.length) return incomplete(`${notPurged.join(", ")} not purged (no job); run again once every shard's encrypt is done`);
   let catalog: string[];
   try {
     catalog = await directoryShards({ url: o.url, adminToken: o.adminToken, ...(o.fetch ? { fetch: o.fetch } : {}) });
   } catch (e) {
-    return skip(`global:main's shard catalog could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
+    return incomplete(`global:main's shard catalog could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
   }
   const covered = new Set(outs.map((x) => x.shard));
   const missing = catalog.filter((x) => !covered.has(x));
-  if (missing.length) return skip(`global:main's shard catalog lists ${missing.length} shard(s) the registry did not (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", ..." : ""}): run again once the registry lists them`);
+  if (missing.length) return incomplete(`global:main's shard catalog lists ${missing.length} shard(s) the registry did not (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", ..." : ""}): run again once the registry lists them`);
   const first = done.find((x) => !x.error);
   if (!first) return;
   try {

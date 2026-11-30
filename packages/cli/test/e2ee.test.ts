@@ -423,11 +423,20 @@ describe("ember e2ee", () => {
       purges.length = 0;
       lines.length = 0;
       const outs5 = await e2eeMigrate({ ...o, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
-      expect(outs5.every((x) => !x.error)).toBe(true);
       expect(purges.filter((x) => !x.args.archives)).toHaveLength(4);
       expect(purges.some((x) => x.args.archives)).toBe(false);
       expect(lines.some((l) => l.startsWith(`  audit archives (R2): not scrubbed: ${why}`))).toBe(true);
+      // An install-wide purge that could not finish says so in its outcomes (`--json` included): a non-zero exit.
+      expect(outs5[0]!.error).toMatch(new RegExp(`^audit archives \\(R2\\) not scrubbed: ${why.slice(0, 30).replace(/[()]/g, "\\$&")}`));
+      expect(outs5.slice(1).every((x) => !x.error)).toBe(true);
+      expect(e2eeExitCode(outs5, "migrate")).toBe(1);
+      lines.length = 0;
+      const json = await e2eeMigrate({ ...o, json: true, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+      expect(JSON.parse(lines[0]!)[0].error).toMatch(/^audit archives \(R2\) not scrubbed: /);
+      expect(e2eeExitCode(json, "migrate")).toBe(1);
     }
+    // A --shard run skips the archives by design: not an error.
+    expect(one[0]!.error).toBeUndefined();
     runtimeCatalog = ["org:a", "org:b"];
 
     // A page that is not done without a cursor is an error on its shard, never read as the end of the purge.
@@ -439,6 +448,17 @@ describe("ember e2ee", () => {
     }) as unknown as typeof fetch;
     const outs4 = await e2eeMigrate({ ...o, fetch: noCursor, catalog: async () => ["org:a"], table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "redact" });
     expect(outs4[0]!.error).toBe("audit purge: the purge of notes is not done but returned no cursor: run again");
+    // Nor a cursor that never moves (#207): a few tries, then an error naming it.
+    let stuckCalls = 0;
+    const r5 = runner();
+    const stuckFetch = (async (input: string, init?: RequestInit) => {
+      if ((decodeJson(String(init?.body)) as { fn: string }).fn !== "e2eeMigrate:purgeAudit") return r5.fetch(input, init);
+      stuckCalls++;
+      return new Response(encodeJson({ ok: true, value: { done: false, cursor: "c1", processed: 0 } }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const outs6 = await e2eeMigrate({ ...o, fetch: stuckFetch, catalog: async () => ["org:a"], table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "redact" });
+    expect(outs6[0]!.error).toBe('audit purge: the purge of notes did not advance past "c1" (another purge holds it?): run again');
+    expect(stuckCalls).toBe(7);
   });
 
   it("an empty --key-file is refused, never read as \"no key file\" (which would start the server-side encrypt)", async () => {
