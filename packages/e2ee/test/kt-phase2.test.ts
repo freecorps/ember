@@ -741,6 +741,23 @@ describe("the review of PR #208, fourth round (unit)", () => {
     await rejectsWith(quorumWitness(t.members, { threshold: 2, getConsistency: wrong, now: () => t.clock.now, timeoutMs: 50 }).highest("users"), "KtSplitViewDetected", { reason: "consistency" });
   });
 
+  it("quorumWitness.highest asks every pair's proof at once: one that hangs never holds back the others", async () => {
+    const { log } = directory();
+    const t = trio();
+    await t.raw[0]!.submit(log.log.submission(0)!);
+    log.setLinks("user", "bob", 1, ktUser("bob").chain).publish([{ chain: "user", entity: "bob" }], T0 + 1000);
+    t.clock.now = T0 + 1000;
+    await t.raw[1]!.submit(log.log.submission(0)!);
+    log.setLinks("user", "carol", 1, ktUser("carol").chain).publish([{ chain: "user", entity: "carol" }], T0 + 2000);
+    t.clock.now = T0 + 2000;
+    await t.raw[2]!.submit(log.log.submission(0)!);
+    // 4→6 (asked first) never settles; 2→4 and 2→6 take 10 ms each, well within the 100 ms deadline: 3 of 3 vouch
+    // for size 2 (asked one after the other, they would only start once 4→6 used up the deadline).
+    const getConsistency = (_l: string, from: number, to: number) =>
+      from === 4 ? new Promise<readonly Uint8Array[]>(() => undefined) : new Promise<readonly Uint8Array[]>((ok) => setTimeout(() => ok(consistencyBetween(log.log, from, to)), 10));
+    expect((await quorumWitness(t.members, { threshold: 3, getConsistency, now: () => t.clock.now, timeoutMs: 100 }).highest("users"))!.treeSize).toBe(2);
+  });
+
   it("verifyWithKt: witnesses that answered without vouching for the head (stale) are never `unverified-offline`", async () => {
     const { ana, log, t } = await apart();
     const verify = (witness: KeyTransparencyWitness, extra: Record<string, unknown> = {}, pin?: Awaited<ReturnType<typeof verifyUserWithKt>>["pin"]) =>
