@@ -5149,7 +5149,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * `POST /api/_ember/preflight` (`ember deploy --preflight`): what `migrate()` would do with `schema` here, with this
    * runtime's planner and index kinds, in a transaction that is always rolled back. Not `setShardName`: nothing is
-   * written (the name only decides how `.replicated()` tables plan).
+   * written (the name only decides how `.replicated()` tables plan), except, with `arm` (`ember deploy
+   * --allow-e2ee-*`, #203), the deploy's token in one meta row when the plan is `ok`.
    */
   async preflight(shard: string, schema: unknown, e2eeAllow?: E2eeAllow, arm?: string): Promise<ShardPreflight> {
     const a = this.runtimeAhead;
