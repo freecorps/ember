@@ -137,7 +137,7 @@ describe("CodeRabbit r4733606090: a forced job is bound to its revocation list",
     return { w, docs, kc0 };
   }
 
-  it("the same list resumes from the checkpoint; another list scans again from the start", async () => {
+  it("the same list resumes from the checkpoint; another list is refused, and with --restart scans again from the start", async () => {
     const same = await paused();
     expect(await runner(same.w, "rekey", { all: true, batchSize: 1, grants: { grantor: grantor(same.w), revoke: ["user:cy"] } })).toMatchObject({ state: "done" });
     // Not re-sealed again: the resume kept its cursor (and later passes are not forced).
@@ -160,7 +160,12 @@ describe("CodeRabbit r4733606090: a forced job is bound to its revocation list",
         return b;
       },
     };
-    const st = await runner(other.w, "rekey", { transport: withholding, all: true, batchSize: 1, grants: { grantor: grantor(other.w), revoke: ["user:cy", bobOnFirst] } });
+    // Another list without `restart` (round 5, N2): refused, nothing moves (the running job's list would be dropped for
+    // the documents it has not reached).
+    const before = await status(other.w, "rekey");
+    await expect(runner(other.w, "rekey", { transport: withholding, all: true, batchSize: 1, grants: { grantor: grantor(other.w), revoke: ["user:cy", bobOnFirst] } })).rejects.toMatchObject({ code: "E2eeMigrationFailed", data: { reason: "revoke" } });
+    expect(await status(other.w, "rekey")).toEqual(before);
+    const st = await runner(other.w, "rekey", { transport: withholding, all: true, restart: true, batchSize: 1, grants: { grantor: grantor(other.w), revoke: ["user:cy", bobOnFirst] } });
     expect(st).toMatchObject({ state: "done", forced: true });
     expect((await get(other.w, other.docs[0]!.id))!._e2ee!.kc).not.toEqual(other.kc0);
     expect(await targets(other.w, other.docs[0]!.id)).toEqual([]);

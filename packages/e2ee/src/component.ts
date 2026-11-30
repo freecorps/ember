@@ -202,7 +202,7 @@ const schema = defineSchema({
       forced: v.optional(v.boolean()),
       /**
        * A forced job's revocation list (`grants.revoke`), as the runner's digest (`revokeDigest`): bound to the job, so
-       * a start with another list (or none) scans again from the start.
+       * a start with another list (or none) is refused unless it restarts (`begin`).
        */
       revoke: v.optional(v.string()),
       /** `pending` overflowed: the next run scans again from the start, forced pass 1 included. */
@@ -1117,13 +1117,15 @@ function rekeyAndMigrationFunctions() {
           if (r && (r.side ?? "server") !== a.side && !a.restart && r.state !== "done") throw conflict("side");
           // A forced request on a job not forced yet starts over: its cursor skipped documents already at the
           // current epoch, which a forced pass must re-seal too.
-          // A forced job is bound to its revocation list: documents before its cursor were judged under that list, so
-          // another list (one more gid, one less, a first one) scans again from the start, still forced; the same list
-          // resumes with its progress. A start that omits the job's list is refused (`E2eeConflict { revoke }`): the
-          // documents left would renew the grants it revoked. Only `restart` (a fresh scan) drops it.
+          // A forced job is bound to its revocation list: documents before its cursor were judged under that list; the
+          // same list resumes with its progress. A start that omits the job's list, or brings ANOTHER one, is refused
+          // (`E2eeConflict { revoke }`): the documents left would renew the grants it revoked (another admin's list
+          // replacing it would drop it for every document the job had not reached). Only `restart` (a fresh scan, the
+          // operator's explicit choice) replaces or drops it. A first list on a forced job without one scans again
+          // from the start, still forced.
           const bound = !!r && r.forced === true && r.state !== "done" && typeof r.revoke === "string";
-          if (bound && a.revoke === undefined && a.restart !== true) throw conflict("revoke");
-          const revokeChanged = !!r && r.forced === true && r.state !== "done" && (r.revoke as string | undefined) !== a.revoke;
+          if (bound && a.revoke !== r!.revoke && a.restart !== true) throw conflict("revoke");
+          const revokeChanged = !!r && r.forced === true && r.state !== "done" && r.revoke === undefined && a.revoke !== undefined;
           const restart = a.restart === true || (a.forced === true && !!r && r.forced !== true) || revokeChanged;
           if (r && r.state === "running" && !restart) {
             // A server-side job keeps its step chain, unless its lease ran out (a step lost to an eviction: no chain

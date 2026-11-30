@@ -987,8 +987,10 @@ export type ClientMigrationOptions = {
      * `all` (else `E2eeMigrationFailed { direction }` before anything is written): every document gets a new DEK, so
      * a revoked grant the server withholds now and serves later unwraps nothing current either; a document serving a
      * revoked grant is re-sealed on every pass. Bound to the job (`revokeDigest`): the same list resumes from the
-     * checkpoint, another one scans again from the start, and a run that omits the list of a job started with one is
-     * refused (`E2eeMigrationFailed { revoke }`; `restart` drops it).
+     * checkpoint; a run that omits the list of a job started with one, or brings another one, is refused
+     * (`E2eeMigrationFailed { revoke }`; `restart` replaces or drops it: the new list alone holds for every document).
+     * The server compares the digests (`begin`): one that ignores a change could equally serve other pages or claim
+     * `isDone` early, which a malicious server can already do.
      */
     revoke?: readonly string[];
     /**
@@ -1169,11 +1171,10 @@ export async function runClientMigration(o: ClientMigrationOptions): Promise<E2e
   // The operator's revocations act on every document: only a re-seal of each one (`rekey` with `all`) gives every
   // document a new DEK, so a revoked grant (served now, or withheld and served again later) unwraps nothing current.
   if (o.grants?.revoke?.length && (o.direction !== "rekey" || !o.all)) throw migrationFailed("direction");
-  // The revocation list is bound to the forced job (`revokeDigest`): the same list resumes from the checkpoint,
-  // another one (or none) scans again from the start (documents before the cursor were judged under the other list).
+  // The revocation list is bound to the forced job (`revokeDigest`): the same list resumes from the checkpoint. A
+  // forced job started with a list and started again without it, or with another one, is refused before anything
+  // runs (`{ revoke }`): the documents left would renew the grants it revoked. `restart` replaces it (a fresh scan).
   const revokeTag = o.grants?.revoke?.length ? revokeDigest(o.grants.revoke) : undefined;
-  // A forced job started with a list and resumed without it is refused before anything runs (`{ revoke }`): the
-  // documents left would renew the grants it revoked.
   let st = (await o.transport
     .mutation(fn("start"), {
       table: o.table,

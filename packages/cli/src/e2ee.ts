@@ -468,7 +468,7 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
         // A forced job bound to a --revoke list, resumed without it (nothing ran): how to go on.
         const hint =
           (e as { data?: { reason?: unknown } }).data?.reason === "revoke"
-            ? " (this --all-documents job was started with --revoke: pass the same --revoke list again to resume it, another list to scan again from the start, or --restart to drop it)"
+            ? " (this --all-documents job runs with another --revoke list, or none was passed: pass the same list again to resume it, or --restart to start over with this one; a different list replaces the job's for the documents it has not reached yet, so pass both lists together to keep its revocations)"
             : "";
         outs.push({ shard, job: null, error: `${(e as Error).message}${why}${hint}` });
       }
