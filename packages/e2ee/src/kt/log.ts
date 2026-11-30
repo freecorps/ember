@@ -1697,7 +1697,14 @@ export const ktFunctions = {
       const cfg = root.kt;
       const ws = witnessesOf(cfg);
       const targets = a.witnessId !== undefined ? ws.filter((w) => w.id === a.witnessId) : ws;
-      if (!cfg || targets.length === 0) return null;
+      if (!cfg) return null;
+      // The witness this relay was for is gone (removed, or every witness): nothing to relay, but pending links its
+      // policy or bounds gated may pass now. A batch decides under the configuration of now (a scheduled retry of a
+      // removed witness is often the only thing still running on an idle log).
+      if (targets.length === 0) {
+        await c.runMutation(PUBLISH, { logId: a.logId });
+        return null;
+      }
       const outcomes = await Promise.all(targets.map((w) => relayTo(c, root, cfg, w, a.logId, a.attempt ?? 0)));
       const first = outcomes[0]!;
       return first.status === "ok" || first.status === "backlog" || first.status === "config" ? (first.witnessSize ?? null) : null;

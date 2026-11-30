@@ -1015,6 +1015,19 @@ describe("the review of PR #208, eighth round (the component)", () => {
 });
 
 describe("the review of PR #208, eleventh round (the component)", () => {
+  it("removing the last witness: its pending retry runs a batch, the gated links are published without a new append", async () => {
+    const witnesses = [{ id: "w1", url: "https://w1.test/v1" }];
+    const w = await world({ ktExtra: { witnesses }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    // Its policy was never seen: the batch waits for it.
+    expect(await status(w)).toMatchObject({ treeSize: 0, gate: "policy" });
+    witnesses.length = 0;
+    await w.t.advance(60_000);
+    expect((await status(w)).treeSize).toBeGreaterThan(0);
+  }, 60_000);
+
   it("a former URL's pending backoff never delays asking the witness's NEW URL for its policy", async () => {
     const A = "https://a.test/v1";
     const B = "https://b.test/v1";
