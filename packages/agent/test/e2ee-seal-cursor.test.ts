@@ -173,3 +173,63 @@ describe("#207 (Mira): a batch that moves nothing does not store the cursor past
     expect(resumeOf(h, threadId)).toBeUndefined();
   });
 });
+
+describe("#207 (CodeRabbit): newly completed turns are sealed immediately even when a historical sealResume cursor is saved", () => {
+  test("a large sealable backlog stores sealResume; the next turn's messages are sealed immediately while the historical cursor advances", async () => {
+    const { h, threadId } = setup();
+    // 2,200 sealable historical messages: takes 3 calls (20 batches * 50 = 1,000 per call).
+    save(h, threadId, "OLD-", 2_200);
+    h.mutate("chat:answer", { threadId });
+    expect((await quietly(() => h.tick())).threw).toBeUndefined();
+    const afterFirst = resumeOf(h, threadId);
+    expect(afterFirst?.order).toBeGreaterThan(1_000);
+    expect(clearOld(h)).toBeGreaterThan(1_000);
+
+    // A new turn completes while a historical `sealResume` is stored: its message must be sealed immediately (not left
+    // in clear above the historical cursor), AND the historical cursor must advance downward on the same call.
+    const { responseId: msgId } = h.mutate("chat:answer", { threadId }) as { responseId: string };
+    expect((await quietly(() => h.tick())).threw).toBeUndefined();
+    const row = h.sql(`SELECT "sealedAt", "text" FROM "agent$messages" WHERE "_id" = '${msgId}'`)[0] as { sealedAt: number | null; text: string };
+    expect(row.sealedAt).not.toBeNull();
+    expect(row.text).toBe("");
+    const afterSecond = resumeOf(h, threadId);
+    expect(afterSecond?.order).toBeDefined();
+    expect(afterSecond!.order).toBeLessThan(afterFirst!.order);
+
+    // Third call finishes the historical backlog and clears `sealResume`.
+    const { responseId: msgId3 } = h.mutate("chat:answer", { threadId }) as { responseId: string };
+    expect((await quietly(() => h.tick())).threw).toBeUndefined();
+    const row3 = h.sql(`SELECT "sealedAt" FROM "agent$messages" WHERE "_id" = '${msgId3}'`)[0] as { sealedAt: number | null };
+    expect(row3.sealedAt).not.toBeNull();
+    expect(clearOld(h)).toBe(0);
+    expect(resumeOf(h, threadId)).toBeUndefined();
+  }, 120_000);
+
+  test("with a failing backlog and saved sealResume, a new turn is still sealed immediately while the historical cursor advances", async () => {
+    const { h, threadId } = setup();
+    save(h, threadId, "OLD-", 5);
+    save(h, threadId, "BROKEN-", 2_100);
+    h.mutate("chat:answer", { threadId });
+    expect((await quietly(() => h.tick())).threw).toBeDefined();
+    const afterFirst = resumeOf(h, threadId);
+    expect(afterFirst?.order).toBeGreaterThan(1_000);
+
+    // Call 2: seals the new turn immediately, then jumps to `sealResume` and advances it downward.
+    const { responseId: msgId2 } = h.mutate("chat:answer", { threadId }) as { responseId: string };
+    expect((await quietly(() => h.tick())).threw).toBeDefined();
+    const row2 = h.sql(`SELECT "sealedAt", "text" FROM "agent$messages" WHERE "_id" = '${msgId2}'`)[0] as { sealedAt: number | null; text: string };
+    expect(row2.sealedAt).not.toBeNull();
+    expect(row2.text).toBe("");
+    const afterSecond = resumeOf(h, threadId);
+    expect(afterSecond?.order).toBeDefined();
+    expect(afterSecond!.order).toBeLessThan(afterFirst!.order);
+
+    // Call 3: seals the new turn immediately, reaches OLD-*, seals all 5, and clears `sealResume`.
+    const { responseId: msgId3 } = h.mutate("chat:answer", { threadId }) as { responseId: string };
+    expect((await quietly(() => h.tick())).threw).toBeDefined();
+    const row3 = h.sql(`SELECT "sealedAt" FROM "agent$messages" WHERE "_id" = '${msgId3}'`)[0] as { sealedAt: number | null };
+    expect(row3.sealedAt).not.toBeNull();
+    expect(clearOld(h)).toBe(0);
+    expect(resumeOf(h, threadId)).toBeUndefined();
+  }, 120_000);
+});

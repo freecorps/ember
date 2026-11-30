@@ -17,7 +17,7 @@ type PromptArg = { role?: "user" | "assistant" | "tool" | "system"; parts: Messa
 type GenerateArg = { action: string; onUsage?: string; agentName?: string };
 type Started = { runId: string; threadId: string; userId?: string; agentName?: string; context: ContextMessage[] };
 /** What `turnToSeal` returns: a batch of a thread's finished messages in clear (`unsealable`: cannot be sealed, no content). */
-type SealBatch = { threadId: string; userId?: string; table: string; messages: Array<{ _id: string; order: number; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: Unsealable }>; more: boolean; from?: number };
+type SealBatch = { threadId: string; userId?: string; table: string; messages: Array<{ _id: string; order: number; role: MessageRole; parts: MessagePart[]; text: string; error?: string; hash: string; unsealable?: Unsealable }>; more: boolean; from?: number; resumeOrder?: number };
 
 /** What `components.<name>` of the agent component looks like (structural: any install name works). */
 export interface AgentComponentApi {
@@ -476,14 +476,14 @@ export class Agent {
       if (hookFailure) throw hookFailure.error;
       return n;
     };
-    // The scan's cursor (#203): `turnToSeal` reads only turns below `cursor`. The first batch starts where an earlier
-    // call stopped behind failing messages (`threads.sealResume`, `resume: true`); a pass from there that reaches the
-    // thread's oldest turn clears it and goes on from the top (once). `skipped` holds the failures (and their turn) the
-    // cursor has not passed yet.
+    // The scan's cursor (#203, #207): `turnToSeal` reads only turns below `cursor`. Every call starts from the top so
+    // newly completed turns are sealed immediately (never left in clear behind a historical `threads.sealResume`
+    // cursor); if a saved historical cursor exists and a top batch hits failures above it, the scan jumps to the saved
+    // cursor so failing newer messages do not starve older turns. Reaching the oldest turn clears `sealResume`.
     let cursor: number | undefined;
+    let savedResume: number | undefined;
     let first = true;
     let fromResume = false;
-    let wrapped = false;
     let passFailed = false;
     let skipped: Array<{ id: string; order: number }> = [];
     /** Stores (`order`) or clears where the next call resumes; best effort (a failure is logged, the seal stands). */
@@ -498,8 +498,8 @@ export class Agent {
     };
     /**
      * The call stops with sealable turns left (`turnToSeal` said `more`): the next one resumes at the cursor, whether
-     * this pass left failures behind, started from a stored point, or only ran out of rounds on a long thread (it then
-     * goes on below the cursor instead of starting over from the top, and wraps once it reaches the oldest turn).
+     * this pass left failures behind, continued a stored point, or only ran out of rounds on a long thread (it then
+     * seals newly completed turns from the top first and goes on below the cursor).
      */
     const leave = async (more: boolean): Promise<number> => {
       if (cursor !== undefined && (passFailed || fromResume || more)) await saveResume(cursor);
@@ -516,7 +516,6 @@ export class Agent {
           messageId,
           ...(skip.length ? { skip } : {}),
           ...(cursor !== undefined ? { beforeOrder: cursor } : {}),
-          ...(first ? { resume: true } : {}),
         });
       } catch (e) {
         if (indexNotReady(e)) return end();
@@ -524,24 +523,12 @@ export class Agent {
       }
       if (first) {
         first = false;
-        if (t?.from !== undefined) {
-          cursor = t.from;
-          fromResume = true;
-        }
+        savedResume = t?.resumeOrder;
       }
       if (t) threadId = t.threadId;
       if (!t || !t.messages.length) {
-        // A pass from the stored resume point reached the oldest turn: clear it, then once from the top (the newer
-        // turns that pass never looked at).
-        if (t && fromResume && !wrapped) {
-          await saveResume(undefined);
-          wrapped = true;
-          fromResume = false;
-          passFailed = false;
-          cursor = undefined;
-          skipped = [];
-          continue;
-        }
+        // Nothing left below `cursor` (or anywhere in the thread on round 0): clear any stored resume point.
+        if (t && savedResume !== undefined) await saveResume(undefined);
         return end();
       }
       const turn = t;
@@ -607,25 +594,22 @@ export class Agent {
         cursor = oldest;
         skipped = [];
       }
-      // Nothing left below the cursor: this pass is done. From the stored resume point, clear it and go on from the
-      // top once (the newer turns this pass never looked at); from the top, the thread is as clean as this call can
-      // make it. Nothing moved (every one changed meanwhile): the next run takes them.
+      if (savedResume !== undefined && cursor <= savedResume) fromResume = true;
+      // Nothing left below the cursor: the scan started from the top and reached the oldest turn.
       if (!turn.more) {
-        if (fromResume && !wrapped) {
-          await saveResume(undefined);
-          wrapped = true;
-          fromResume = false;
-          passFailed = false;
-          cursor = undefined;
-          skipped = [];
-          continue;
-        }
-        // From the top with failures: the next call starts from the top too (the failing newer ones get retried).
+        if (savedResume !== undefined) await saveResume(undefined);
         return end();
       }
       // Nothing moved in this batch (every turn changed meanwhile): the cursor already passed them, so it is not
       // stored (Mira, #207): the next call starts where this one did and takes them.
       if (!(done.sealed + done.dropped.length + failed.length)) return end();
+      // While scanning from the top above a saved historical cursor: once a batch hits failures, jump to the saved
+      // historical cursor so failing newer messages do not spend the remaining budget before older turns are reached.
+      if (!fromResume && savedResume !== undefined && cursor > savedResume && failed.length) {
+        cursor = savedResume;
+        skipped = [];
+        fromResume = true;
+      }
     }
     return leave(more);
   }

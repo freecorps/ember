@@ -1131,7 +1131,16 @@ export const functions = {
             cursor = r.continueCursor;
           }
         }
-        return { threadId: m.thread, ...(owner !== undefined ? { userId: owner } : {}), table: `${name.split("/").join("$")}$messages`, messages, more, ...(from !== undefined ? { from } : {}) };
+        const resumeOrder = thread?.sealResume?.order;
+        return {
+          threadId: m.thread,
+          ...(owner !== undefined ? { userId: owner } : {}),
+          table: `${name.split("/").join("$")}$messages`,
+          messages,
+          more,
+          ...(from !== undefined ? { from } : {}),
+          ...(resumeOrder !== undefined ? { resumeOrder } : {}),
+        };
       },
     }),
     /**
