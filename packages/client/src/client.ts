@@ -377,7 +377,7 @@ interface Pending {
   /** Plugins: the args its optimistic update runs with (in memory only), and whether `mutationArgs` is still running. */
   opt?: Record<string, unknown> | undefined;
   /** While its plugin seals it: releases its place in the order (after the mutations before it), so a dropped one never blocks the rest. */
-  sealing?: false | (() => void);
+  sealing?: (() => void) | undefined;
   resolve(value: unknown): void;
   reject(e: EmberError): void;
 }
@@ -1601,15 +1601,15 @@ export class EmberClient {
     if (d && d.src === b.value) return d.v;
     const dd: NonNullable<Sub["dec"]> = (s.dec = { src: b.value, v: d?.err ? null : (d?.v ?? null) });
     // A promise's outcome lands only while it is still this base value's (and then it is shown).
-    const set = (v: { value: unknown } | null, err?: unknown, later?: boolean) => {
+    const set = (v: { value: unknown } | null, err?: unknown) => {
       if (s.dec !== dd) return;
       dd.v = v;
       dd.err = err === undefined ? err : plugErr(err);
-      if (later) this.recompute([s]);
     };
     try {
       const r = px.result(b.value, { kind: "query", fn: s.fn, shard: s.shard });
-      if (isThen(r)) r.then((value) => set({ value }, undefined, true), (e: unknown) => set(null, e, true));
+      // Settled later: shown then (a stale outcome changes nothing, so its recompute shows the same).
+      if (isThen(r)) r.then((value) => set({ value }), (e: unknown) => set(null, e)).then(() => this.recompute([s]));
       else set({ value: r });
     } catch (e) {
       set(null, e);
@@ -2618,49 +2618,47 @@ export class EmberClient {
       if (px?.mutationArgs) {
         // Stored and sent once its wire args are ready, after those of every mutation called before it. The optimistic
         // update runs now, with the plugin's `optimisticArgs` (or the app's args), in memory only.
-        let r: ClientPluginMutation | PromiseLike<ClientPluginMutation>;
         // Before the hook: a flush it causes (re-entrancy) never sends the app's args, and its place in the order is
         // taken (a mutation the hook itself queues goes after it). Released once it is sent or dropped.
         const before = this.sealing;
         let done!: () => void;
         this.sealing = new Promise<void>((r) => (done = r));
-        p.sealing = () => void before.then(done);
-        try {
-          r = px.mutationArgs(a, { kind: "mutation", fn: record.fn, shard });
-        } catch (e) {
-          // Refused before it is stored (by identity: the hook may have queued others meanwhile, and their optimistic
-          // recompute may show this call's update: `drop` rolls it back).
-          // (`drop` releases its place in the order.)
-          this.drop(p, plugErr(e));
-          return;
-        }
-        p.opt = (!isThen(r) && r.optimisticArgs) || a;
-        // A recompute the hook caused (re-entrancy) may have run this update with the app's args: not with these.
-        this.overlayCache = null;
-        const wire = Promise.resolve(r).then((m) => Promise.all([m.wireArgs, m.optimisticArgs, m]));
-        // Handled now (its rejection is the call's, below, once the mutations before it are done).
-        wire.catch(() => {});
-        void before
-          .then(() => wire)
-          .then(([w0, o, m]) => {
+        p.sealing = () => before.then(done);
+        // A refusal goes through `retry` first: new app args queue the same call again (a new mutation, its outcome this one's).
+        p.reject = (e) => px.retry?.(record, e)?.then((x) => this.enqueueMutation(ref, x, opts)).then(resolve, reject) ?? reject(e);
+        void (async () => {
+          try {
+            // Synchronous up to the first await: a throw of the hook drops the call before it is stored (by identity: the
+            // hook may have queued others meanwhile, and their optimistic recompute may show this call's update).
+            const r = px.mutationArgs!(a, { kind: "mutation", fn: record.fn, shard });
+            p.opt = (!isThen(r) && r.optimisticArgs) || a;
+            // A recompute the hook caused (re-entrancy) may have run this update with the app's args: not with these.
+            this.overlayCache = null;
+            const wire = Promise.resolve(r).then((m) => Promise.all([m.wireArgs, m]));
+            // Handled now (its rejection is the call's, below, once the mutations before it are done).
+            wire.catch(() => {});
+            await before;
+            let [w, m] = await wire;
             // Its turn (the queue held): `confirm` has the last word, in the same synchronous section as the store and
             // the send: undefined (these args go), a promise of new ones (asked again about them), or a throw (dropped).
-            const go = (w: Record<string, unknown>): unknown => {
-              if (this.pendingByMid.get(record.mid) !== p) return;
-              // (Called on `m`: its `this`.)
-              const y = m.confirm?.(w);
-              if (y) return y.then(go);
+            // (Called on `m`: its `this`.)
+            for (let y; this.pendingByMid.get(record.mid) === p; w = await y) {
+              if ((y = m.confirm?.(w))) continue;
               record.args = w;
               // Async optimistic args (not after a lock dropped them): the update runs again with them.
+              const o = m.optimisticArgs;
               if (p.opt && o && o !== p.opt) (p.opt = o), (this.overlayCache = null), this.recompute();
-              p.sealing = false;
+              p.sealing = undefined;
               put();
               send();
-            };
-            return go(w0);
-          })
-          .catch((e: unknown) => this.drop(p, plugErr(e)))
-          .then(done);
+              break;
+            }
+          } catch (e) {
+            // (`drop` releases its place in the order.)
+            return this.drop(p, plugErr(e));
+          }
+          done();
+        })();
       } else put();
       if (p.update) this.recompute();
       send();
@@ -2750,7 +2748,7 @@ export class EmberClient {
       const base = this.view(s);
       const value = optimistic ? overlay.get(s.key) : base?.value;
       const hasValue = optimistic ? value !== undefined : base !== null;
-      const error = s.error ?? s.dec?.err ?? undefined;
+      const error = s.error ?? s.dec?.err;
       const status: QueryStatus = error && !optimistic ? "error" : hasValue ? "success" : "loading";
       const source = !s.confirmed && s.local && status === "success" ? s.local.source : undefined;
       // Tracked before the shortcut below: an optimistic `undefined` shows LOADING (not marked optimistic), so the
@@ -2762,7 +2760,7 @@ export class EmberClient {
       s.snapshot =
         status === "loading" && !error
           ? LOADING
-          : Object.freeze(source ? { status, value, error, optimistic, source } : { status, value, error, optimistic });
+          : Object.freeze({ status, value, error, optimistic, ...(source && { source }) });
       changed.push(s);
     }
     for (const s of changed) for (const l of [...s.listeners]) l();
@@ -3427,7 +3425,7 @@ export class EmberClient {
       q.bytes -= q.frames[at]!.length + 1;
       q.frames[at] = "";
     }
-    if (p.sealing) p.sealing();
+    p.sealing?.();
     const i = this.pending.indexOf(p);
     if (i >= 0) this.pending.splice(i, 1);
     void Promise.resolve()

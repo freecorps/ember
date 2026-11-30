@@ -17,6 +17,8 @@
 //   or throws (the call rejects, nothing stored nor sent). The E2EE plugin re-seals there when a scope rotated.
 // - `restoredArgs` (sync): a mutation restored from storage after a restart has only its wire args; this returns the
 //   args its optimistic update runs with, or `undefined` to run none.
+// - `retry`: a call of this session that failed (refused by the server, or dropped): new app args queue it again
+//   (the E2EE plugin answers a `DocumentExists` on an id it generated with the same fields under a fresh id).
 // - `result`: every value the server hands over: a subscription's snapshot after each `snap`, `patch`, `rowdiff`,
 //   `vdiff` (applied to the wire value first, then given here whole), a local/cached value, `query()`, a mutation's
 //   and an action's result. May be async: until it resolves the subscription keeps showing what it showed (or
@@ -66,6 +68,14 @@ export interface ClientPlugin {
   queryArgs?(args: Record<string, unknown>, call: ClientPluginCall): Record<string, unknown>;
   mutationArgs?(args: Record<string, unknown>, call: ClientPluginCall): ClientPluginMutation | Promise<ClientPluginMutation>;
   restoredArgs?(wireArgs: Record<string, unknown>, call: ClientPluginCall): Record<string, unknown> | undefined;
+  /**
+   * A call of this session's `mutation()` that failed (`error`: refused by the server, or dropped by the client;
+   * `mutation.args`: its wire args once they were ready, the app's before): undefined (the call rejects with `error`)
+   * or a promise of new app args, with which the same call is queued again (through `mutationArgs`, under a new mid,
+   * after the mutations queued meanwhile; the caller's promise settles with that one's outcome). Never asked about a
+   * mutation restored from storage (no caller waits for it: `onRestoredMutationResult` sees those).
+   */
+  retry?(mutation: { readonly fn: string; readonly shard: string; readonly args: Record<string, unknown> }, error: Error): Promise<Record<string, unknown>> | undefined;
   /** The value the app sees for `value` (or a promise of it). */
   result?(value: unknown, call: ClientPluginCall): unknown;
   /** `host` is the client the event is about (the one `attach` gave): after `close` it is never used again. */
@@ -125,6 +135,12 @@ export function composePlugins(...ps: ClientPlugin[]): ClientPlugin {
           return { wireArgs: r.then((x) => ((got = x), x.wireArgs)), optimisticArgs: o, confirm };
         }),
       ) as ClientPluginMutation | Promise<ClientPluginMutation>,
+    // The args `retry` gives go through every plugin again, and it reads the wire args: asked only when ONE plugin
+    // transforms mutation args (its input is then the app's args and its output the wire's).
+    retry: (m, e) => {
+      const t = ps.filter((p) => p.mutationArgs);
+      return t.length === 1 ? t[0]!.retry?.(m, e) : undefined;
+    },
     restoredArgs: (a, c) => rev.reduce<Record<string, unknown> | undefined>((x, p) => (x && p.restoredArgs ? p.restoredArgs(x, c) : x), a),
     result: (v, c) => pipe(v, rev.map((p) => (x: unknown) => (p.result ? p.result(x, c) : x))),
     session: (e, h) => ps.forEach((p) => p.session?.(e, h)),
