@@ -332,8 +332,26 @@ function unaccountedFile(x: unknown, known: ReadonlySet<string> | undefined, vis
 }
 /** The fields a reference shape adds to `e2eeFileRefValidator`'s (none for the validator itself). */
 const refExtras = (s: Shape): Array<[string, Shape]> => (s.kind === "object" ? Object.entries(s.fields).filter(([k]) => !FILE_REF_FIELDS.has(k)).map(([k, f]): [string, Shape] => [k, f.shape]) : []);
-/** What a file position accepts: a bare `v.file()` id, an `E2eeFileRef`, or both (a union of the two). */
-type FileAccepts = { file: boolean; ref: boolean };
+/**
+ * What a file position accepts: a bare `v.file()` id, an `E2eeFileRef`, or both (a union of the two). `ref`: the
+ * reference fields the position's shape gives (`refCore`): a reference written there validates against them, and its
+ * `chunk` follows them when they fix one (#207).
+ */
+type FileAccepts = { file: boolean; ref: boolean; refShape?: Shape };
+const refCoreMemo = new WeakMap<Shape, Shape>();
+/** The reference fields of a reference shape (an extended one's own fields left out): what a rotated reference must fit. */
+function refCore(s: Shape): Shape {
+  const hit = refCoreMemo.get(s);
+  if (hit) return hit;
+  const out: Shape = s.kind === "object" ? { kind: "object", fields: Object.fromEntries(Object.entries(s.fields).filter(([k]) => FILE_REF_FIELDS.has(k))) } : s;
+  refCoreMemo.set(s, out);
+  return out;
+}
+/** The chunk size a reference shape fixes (`chunk: v.literal(n)`), if any. */
+function fixedChunk(s: Shape | undefined): number | undefined {
+  const c = s?.kind === "object" ? s.fields.chunk?.shape : undefined;
+  return c?.kind === "literal" && typeof c.value === "number" ? c.value : undefined;
+}
 type FileValue = string | E2eeFileRef;
 const isRefValue = (x: unknown): x is E2eeFileRef => typeof x === "object" && x !== null && !Array.isArray(x) && typeof (x as { id?: unknown }).id === "string";
 
@@ -346,7 +364,7 @@ async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, or
   if (value === undefined || value === null) return value;
   if (isFileRefShape(shape)) {
     if (isRefValue(value)) return refPosition(shape, value, fn, counter, inUnion, known, false);
-    return isFileRef(value, inUnion) ? fn(value, counter.n++, { file: false, ref: true }) : value;
+    return isFileRef(value, inUnion) ? fn(value, counter.n++, { file: false, ref: true, refShape: refCore(shape) }) : value;
   }
   switch (shape.kind) {
     case "file":
@@ -379,7 +397,7 @@ async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, or
       // (`known`: the old envelope's `files`): then it is a file the document holds (a `v.file()` that became
       // `v.union(ref, v.string())`), kept in the new inventory. Any other id-like string is a file.
       const asOther = typeof value === "string" && !fileMember && !known?.has(value) && shape.members.some((m) => m.kind !== "file" && !isFileRefShape(m) && validate(m, value).ok);
-      if (typeof value === "string" && !asOther && (fileMember || refMember) && isFileRef(value, true)) return fn(value, counter.n++, { file: fileMember, ref: !!refMember });
+      if (typeof value === "string" && !asOther && (fileMember || refMember) && isFileRef(value, true)) return fn(value, counter.n++, { file: fileMember, ref: !!refMember, ...(refMember ? { refShape: refCore(refMember) } : {}) });
       // A reference: the reference member that takes it (of several extended ones, the one whose own fields it has:
       // CodeRabbit, #207), else one that takes it with its own file positions as they were before a schema change.
       if (isRefValue(value)) {
@@ -410,13 +428,13 @@ async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, or
  */
 async function refPosition(shape: Shape, value: E2eeFileRef, fn: (x: FileValue, ordinal: number, accepts: FileAccepts) => Promise<FileValue>, counter: { n: number }, inUnion: boolean, known: ReadonlySet<string> | undefined, file: boolean): Promise<unknown> {
   const extras = refExtras(shape);
-  if (!extras.length) return fn(value, counter.n++, { file, ref: true });
+  if (!extras.length) return fn(value, counter.n++, { file, ref: true, refShape: refCore(shape) });
   if (shape.kind !== "object") throw migrationFailed("files");
   const src = value as unknown as Record<string, unknown>;
   const walked: Record<string, unknown> = {};
   let head: FileValue | undefined;
   for (const [k, f] of Object.entries(shape.fields)) {
-    if (k === "id") head = await fn(value, counter.n++, { file: false, ref: true });
+    if (k === "id") head = await fn(value, counter.n++, { file: false, ref: true, refShape: refCore(shape) });
     else if (!FILE_REF_FIELDS.has(k) && Object.hasOwn(src, k)) walked[k] = await mapFileValues(f.shape, src[k], fn, counter, inUnion, known);
   }
   if (head === undefined || typeof head === "string") throw migrationFailed("files");
@@ -450,6 +468,9 @@ async function rewriteFileValues(t: E2eeClientTable, fields: Record<string, unkn
       out[f],
       async (x, ordinal, accepts) => {
         const next = await fn(x, { field: f, ordinal }, accepts);
+        // Every reference written (rotated, converted, kept) fits its position's reference fields (CodeRabbit, #207: a
+        // `chunk` the schema fixes, say); one that does not is refused, the original envelope kept.
+        if (typeof next !== "string" && accepts.refShape && !validate(accepts.refShape, next).ok) return fn(x, { field: f, ordinal }, NO_FIT);
         const id = typeof next === "string" ? next : next.id;
         files.push(id);
         visits.set(id, (visits.get(id) ?? 0) + 1);
@@ -499,9 +520,10 @@ type FileMode = "encrypt" | "decrypt" | "reseal" | "reshape";
 async function migrateFile(mode: FileMode, x: FileValue, accepts: FileAccepts, slot: FileSlot, was: FileSlot | undefined, io: FileIo): Promise<FileValue> {
   // A file in a position no member of the schema fits (`NO_FIT`): its layout cannot be told, never guessed.
   if (!accepts.file && !accepts.ref) throw migrationFailed("files");
-  const toRef = async (plain: Bytes, meta: Parameters<typeof fileRef>[2]): Promise<E2eeFileRef> => {
+  /** A reference to `plain` sealed anew, in `chunk`-byte chunks: the reference's own (a rotation keeps it), else the size the position fixes, else the default. */
+  const toRef = async (plain: Bytes, meta: Parameters<typeof fileRef>[2], chunk = fixedChunk(accepts.refShape)): Promise<E2eeFileRef> => {
     try {
-      const s = await sealFileBytes(plain, io.provider ? { provider: io.provider } : {});
+      const s = await sealFileBytes(plain, { ...(chunk !== undefined ? { chunkSize: chunk } : {}), ...(io.provider ? { provider: io.provider } : {}) });
       io.keys.push(s.file.key);
       const id = await io.store(s.sealed, true);
       return fileRef(s.file, { storageId: id, sha256: s.sha256 }, meta);
@@ -545,7 +567,7 @@ async function migrateFile(mode: FileMode, x: FileValue, accepts: FileAccepts, s
   if (mode === "decrypt" && !accepts.file) throw migrationFailed("files");
   const plain = await openFileBytes(blob, x, io.provider ? { provider: io.provider } : {});
   if (mode === "decrypt") return io.store(plain, false);
-  return toRef(plain, { ...(x.name !== undefined ? { name: x.name } : {}), ...(x.type !== undefined ? { type: x.type } : {}), ...(x.thumb !== undefined ? { thumb: x.thumb } : {}) });
+  return toRef(plain, { ...(x.name !== undefined ? { name: x.name } : {}), ...(x.type !== undefined ? { type: x.type } : {}), ...(x.thumb !== undefined ? { thumb: x.thumb } : {}) }, x.chunk);
 }
 
 /**

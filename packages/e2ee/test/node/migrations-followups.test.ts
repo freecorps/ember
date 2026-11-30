@@ -542,6 +542,33 @@ describe("#203: EMBERF2 in the client runner (path B)", () => {
     expect((await status(w, "reshape-fields")).lastError).toContain(`file ${att} of document ${docId}`);
   });
 
+  it("a reference whose schema fixes its chunk size keeps it when rotated; one that does not fit the position is refused (#207)", async () => {
+    const w = await migrationWorld();
+    const vt = w.manifest.tables.vault!;
+    const ref = vt.files!.doc! as { kind: "object"; fields: Record<string, { shape: unknown; optional: boolean }> };
+    const fixed = { kind: "object", fields: { ...ref.fields, chunk: { shape: { kind: "literal", value: 65536 }, optional: false } } };
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, doc: fixed } } } };
+    const bytes = enc.encode("x".repeat(200_000));
+    const s = await sealFileBytes(bytes, { chunkSize: 65536 });
+    const small = fileRef(s.file, { storageId: await putFile(w, s.sealed, true), sha256: s.sha256 });
+    const id = await sealedVault(w, 1, async () => ({ fields: { title: "t", doc: small }, files: [small.id] }));
+    await w.rotate();
+    expect(await runner(w, "rekey", { manifest: manifest as never })).toMatchObject({ state: "done", changed: 1 });
+    const f = (await openScope(w, (await get(w, id))!, 2)).doc as unknown as E2eeFileRef;
+    expect(f.id).not.toBe(small.id);
+    expect(f.chunk).toBe(65536);
+    expect(await openFileBytes(await readFile(w, f.id), f)).toEqual(bytes);
+
+    // A stored reference of another chunk size than the position fixes cannot be made to fit: refused, named.
+    const w2 = await migrationWorld();
+    const big = await upload(w2, enc.encode("default chunk"));
+    const id2 = await sealedVault(w2, 1, async () => ({ fields: { title: "t", doc: big }, files: [big.id] }));
+    await w2.rotate();
+    await expect(runner(w2, "rekey", { manifest: manifest as never })).rejects.toMatchObject({ data: { reason: "files" } });
+    expect((await status(w2, "rekey")).lastError).toContain(`file ${big.id} of document ${id2}`);
+    expect((await get(w2, id2))!._e2ee!.epoch).toBe(1);
+  });
+
   it("reshape-fields: a v.file() that becomes v.union(E2eeFileRef, v.string()) keeps its file in the inventory; a string the envelope never listed stays a string (#207)", async () => {
     const w = await migrationWorld();
     const sentinel = "b".repeat(32);
