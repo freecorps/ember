@@ -619,7 +619,7 @@ import { Workpool } from "@freecorps/ember-workpool";
 import { e2eeManifest } from "./_generated/e2ee";
 const e2ee = new E2ee(components.e2ee);
 export const m = new E2eeMigrations(components.e2ee, { e2ee, manifest: e2eeManifest, module: "e2eeMigrate", pool: new Workpool(components.e2eeMigrations, { maxParallelism: 1 }) });
-export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy, legacyProofs, orgLinks, userLinks, userKtProof, ktProof, keyboxes, scopeKey, readFile, writeFile } = m.functions();
+export const { start, status, list, pause, resume, cancel, step, commit, batch, apply, applyOne, appendLegacy, legacyProofs, orgLinks, userLinks, userKtProof, ktProof, keyboxes, scopeKey, readFile, writeFile, deleteFile } = m.functions();
 ```
 
 ```sh
@@ -651,7 +651,10 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   org head its last batch was judged under, across pauses, resumes and another admin taking it over: when the chain
   moved by anything but the runner's own `legacy_import`s (a rotation, a removal, a policy), what earlier batches
   judged current is judged again (the pass is dirty; an `--all-documents` job starts its full re-seal over at once).
-  A chain that keeps changing fails the job after the 5 passes, saying so.
+  A chain that keeps changing fails the job after the 5 passes, saying so. A batch's own imports never count as a
+  move, however many scopes its page holds (the shard compares the head the batch was judged at, before its imports,
+  and records the head after them). Each client batch names its position in the job, so a duplicate or delayed
+  submission writes nothing (it cannot end a newer pass that was never read).
 - **A current org view.** With `--witness` the run acts only once the witness covers every link the server served
   (it waits, then fails): links past the witnessed head may hold the removal and rotation it must honor. Neither a
   pin nor a witness says the view is current: a server can serve exactly the pinned prefix, and stop mapping links
@@ -694,10 +697,16 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   start over with yours (pass both lists together to keep both). The shard compares the digests: a malicious server
   can ignore a list change, which is no weaker than what it already can do (it serves the pages and says when the
   table is done). `decrypt` drops the item's grants. The files a batch wrote for a document it did not commit (a
-  `decrypt`'s plaintext copies included) are deleted again, best effort; the store keeps any a document references.
+  `decrypt`'s plaintext copies included) are deleted again, best effort, through `deleteFile` (export it: without
+  it the copies wait for the store's ordinary GC). A delete that succeeds marks an unreferenced file for the GC's
+  next sweep, it does not remove it from R2 there and then; the store refuses one any document references, and the
+  run waits at most `cleanupTimeoutMs` (15 s) for the cleanup, never letting a hung request hold up the batch's
+  outcome (a failed batch still fails with its own error).
 - **An app upload that is an `EMBERF1` blob** of another document (attached as is) is authenticated as this
   document's, does not open, and stops the run with nothing written: `E2eeMigrationFailed { files }`, the job's
-  error naming the file and the document.
+  error naming the file and the document. So does a sealed file whose chunk is damaged (an envelope that does not
+  parse, a wrapped key of the wrong length); a chunk under an epoch the key file lacks stays `E2eeKeyMissing` (add
+  that epoch's key and resume).
 - **The epoch guard** (`E2ee.epochTriggers`, PR 6) accepts the runners' writes: both paths seal under the scope's
   current epoch. A runner acting on a stale view would seal under a superseded one, and the guard refuses it.
 - **Provenance:** content the server held (plaintext, `hpke-*`, or already from a `legacy_import`) is published in a
@@ -732,9 +741,20 @@ anything is uploaded, and the deploy stops on an `.e2ee()` refusal with the coun
 | `.e2ee()` removed over encrypted documents (also in two deploys, and checked once any deployed schema had it: the `EMBER_E2EE_SEEN` marker) | refused | never: `migrate --direction decrypt` first |
 
 The flag reaches the shards as `EMBER_E2EE_ALLOW`, bound to that schema version: the next deploy never inherits it.
-A shard that does not answer the guard does not stop the deploy (it still refuses the change when it wakes:
-`MigrationRefused`, out of service until a deploy that fixes it); the deploy says loudly how many shards it checked
-(`WARNING: e2ee deploy guard checked K of N shard(s)`), and `ember deploy --preflight` asks them again.
+That allowance holds for every shard on the version, so a deploy with `--allow-e2ee-migration` or
+`--allow-e2ee-downgrade` needs the guard to check every shard: one that does not answer (or no admin token, or a
+runtime without the preflight endpoint) stops it before anything is uploaded (`E2eeCoverageError`, naming the
+shards); retry once they answer. Without a flag, a shard that does not answer does not stop the deploy (no allowance
+is sent, so it refuses a refused change itself when it wakes: `MigrationRefused`, out of service until a deploy that
+fixes it); the deploy says loudly how many shards it checked (`WARNING: e2ee deploy guard checked K of N shard(s)`),
+and `ember deploy --preflight` asks them again.
+
+**Upgrading and rolling back.** Every grant this version makes (a share, or one a re-seal renews) carries a DEK
+proof, and a release before PR 7 refuses a grant body with one (`E2eeGrantInvalid { format }`). Upgrade every client
+and the app's `e2eeComponent` together (the package is pre-1.0: one coordinated release, no mixed fleet). Rolling
+the software back after shares or a `rekey` / `upgrade-pq` / `reshape-fields` / `reseal-scope` ran leaves those items'
+grants unreadable to the older readers (the documents themselves open: the envelope format is unchanged; only shared
+access through grants is lost). Roll forward again, or re-share from the older release.
 
 ## Primitives (`/crypto`)
 
