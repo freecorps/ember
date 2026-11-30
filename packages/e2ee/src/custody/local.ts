@@ -18,7 +18,8 @@
  * `expect` (the VERIFIED state): without it, that check is the caller's (`umkMatchesChain`) before any use.
  *
  * A store failure (IndexedDB, SecureStore, a cancelled biometric prompt) is `E2eeCryptoFailed { stage: "internal" }`,
- * never the store's own error.
+ * never the store's own error; a `SubtleCrypto` failure while sealing (`generateKey`, `encrypt`) is
+ * `E2eeCryptoFailed { stage: "aead" }`, never the platform's `DOMException`.
  *
  * React Native / Expo: `secureStoreLocalSlot` in `@freecorps/ember-e2ee/rn` (the platform keychain / keystore).
  */
@@ -165,9 +166,16 @@ export function webLocalSlot(o: { store?: KeyValueStore; subtle?: SubtleCrypto; 
       const subtle = subtleOf(o.subtle);
       const plain = encodeLocalSecrets(secrets);
       try {
-        const key = await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
         const iv = randomBytes(12);
-        const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv, additionalData: aadFor(secrets.userId) }, key, plain));
+        // The platform's own errors (a DOMException, a TypeError of a polyfill) never leave: `E2eeCryptoFailed { aead }`.
+        let key: CryptoKey;
+        let ct: Uint8Array;
+        try {
+          key = (await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"])) as CryptoKey;
+          ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv, additionalData: aadFor(secrets.userId) }, key, plain));
+        } catch {
+          throw cryptoFailed("aead");
+        }
         const id = prefix + secrets.userId;
         await storeCall(() => store.set(id, { v: 1, key, iv, ct } satisfies StoredItem));
       } finally {

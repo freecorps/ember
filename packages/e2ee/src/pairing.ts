@@ -430,6 +430,9 @@ export function pairedLinkInChain(r: { link: SignedLink; device: DeviceSecrets }
   }
 }
 
+/** An optional duration or count: absent, or a positive safe integer. */
+const positiveMs = (x: unknown): boolean => x === undefined || (Number.isSafeInteger(x) && (x as number) > 0);
+
 /** The base of both sides: deadlines, attempts, the promises, cleanup. */
 abstract class Side<R> implements PairingSession<R> {
   readonly sas: Promise<PairingSas>;
@@ -442,12 +445,15 @@ abstract class Side<R> implements PairingSession<R> {
   private readonly maxAttempts: number;
   protected readonly now: () => number;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  /** The current deadline (ms, on `now()`), or null before the first. */
+  private deadlineAt: number | null = null;
   private resolveSas!: (s: PairingSas) => void;
   private rejectSas!: (e: unknown) => void;
   private resolveResult!: (r: R) => void;
   private rejectResult!: (e: unknown) => void;
 
   constructor(o: Common) {
+    if (!positiveMs(o.sessionTtlMs) || !positiveMs(o.maxAttempts)) throw invalidInput("pairing", "range");
     this.now = o.now ?? Date.now;
     this.maxAttempts = o.maxAttempts ?? PAIRING_DEFAULTS.maxAttempts;
     this.sas = new Promise<PairingSas>((res, rej) => {
@@ -469,7 +475,16 @@ abstract class Side<R> implements PairingSession<R> {
 
   protected deadline(at: number): void {
     if (this.timer) clearTimeout(this.timer);
+    this.deadlineAt = at;
     this.timer = setTimeout(() => this.onExpire(), Math.max(0, at - this.now()));
+  }
+
+  /**
+   * Whether the current deadline has passed by the clock, whatever the timer says: checked after every await that
+   * may outlive it (a slow `verifiedUser`, an encryption) before anything else goes out.
+   */
+  protected expired(): boolean {
+    return this.deadlineAt !== null && this.now() >= this.deadlineAt;
   }
 
   /** The current deadline passed. */
@@ -548,9 +563,10 @@ export type StartPairingInput = Common & {
   /**
    * The user's VERIFIED sigchain state, fetched fresh when the Master Key arrives: it must derive that chain's keys,
    * and the `add_device` must sit right after its head. Also read again (bounded) to reconcile a co-signed link the
-   * other device never confirmed (`done`): the pairing still completes if that exact link is in the chain.
+   * other device never confirmed (`done`): the pairing still completes if that exact link is in the chain. `signal`
+   * aborts when the session ends (a read still in flight is no longer awaited).
    */
-  verifiedUser: () => Promise<UserChainState> | UserChainState;
+  verifiedUser: (o?: { signal?: AbortSignal }) => Promise<UserChainState> | UserChainState;
   ttlMs?: number;
   /** The reconciliation window (`PAIRING_DEFAULTS.reconcileMs`) and the pause between its reads. */
   reconcileMs?: number;
@@ -579,11 +595,14 @@ class NewDevice extends Side<PairingOutcome> {
   private peerEnded: E2eePairingReason | null = null;
   private wake: (() => void) | null = null;
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  /** Aborted when the session ends: ends a `reconcile()` in flight and tells `verifiedUser` to stop. */
+  private readonly ending = new AbortController();
 
   constructor(private readonly o: StartPairingInput) {
     super(o);
     if (o.suite !== "classic" && o.suite !== "pq-hybrid") throw invalidInput("pairing", "suite");
     if (typeof o.verifiedUser !== "function") throw invalidInput("pairing", "type");
+    if (!positiveMs(o.ttlMs) || !positiveMs(o.reconcileMs) || !positiveMs(o.reconcileIntervalMs)) throw invalidInput("pairing", "range");
     const pid = base64url(randomBytes(16));
     this.expiresAt = this.now() + (o.ttlMs ?? PAIRING_DEFAULTS.ttlMs);
     this.kem = generateHpkeKeyPair(hpkeSuiteOf(kemForSuite(o.suite)));
@@ -693,8 +712,10 @@ class NewDevice extends Side<PairingOutcome> {
     this.pendingUmk = x.umk;
     let id: UnlockedIdentity | null = null;
     try {
-      const state = await this.o.verifiedUser();
+      const state = await this.o.verifiedUser({ signal: this.ending.signal });
       if (this.st !== "transferring") return; // ended meanwhile: the key was wiped with the session
+      // A read that outlived the deadline: nothing more goes out (the timer may not have fired yet).
+      if (this.expired()) return this.onExpire();
       id = identityFor(x.umk, state);
       if (!id) return this.fail("identity", true);
       const d = this.device!;
@@ -708,6 +729,8 @@ class NewDevice extends Side<PairingOutcome> {
       this.cosig = sig;
       const ct = await aesGcmEncrypt(this.session.n2e, iv(1), enc("cosig", COSIG, { sig }), aadOf(this.session, "cosig"));
       if (this.st !== "transferring") return;
+      // Past the deadline the co-signature never leaves: nothing can be committed, the session fails (and wipes).
+      if (this.expired()) return this.onExpire();
       this.wire.send("cosig", ct, this.bound!);
       // Sent only once every fragment left the queue (the transport accepted it): a co-signature still queued when
       // the session ends never reached E, so nothing can be committed and the session may fail (pair again).
@@ -815,31 +838,44 @@ class NewDevice extends Side<PairingOutcome> {
    * triggers a read right away.
    */
   private async reconcile(): Promise<void> {
-    if (this.reconciling || !this.mayBeCommitted()) return;
+    if (this.reconciling || !this.mayBeCommitted() || this.ending.signal.aborted) return;
     this.reconciling = true;
     const ms = this.o.reconcileMs ?? PAIRING_DEFAULTS.reconcileMs;
     const every = this.o.reconcileIntervalMs ?? PAIRING_DEFAULTS.reconcileIntervalMs;
+    const until = this.now() + ms;
     let over = false;
     let endWindow!: () => void;
     const end = new Promise<null>((r) => (endWindow = () => r(null)));
-    this.later(ms, () => {
+    // The window ends at `reconcileMs`, or as soon as the session ends (`zeroizeOwn` aborts `ending`): the loop below
+    // never outlives the session, even while a `verifiedUser` read hangs.
+    const stop = () => {
       over = true;
       endWindow();
-    });
+    };
+    this.ending.signal.addEventListener("abort", stop, { once: true });
+    this.later(ms, stop);
     const probe = { link: this.signedLink(), device: this.device! };
     const read = async (): Promise<ChainRef | false | null> => {
       try {
-        return pairedLinkInChain(probe, await this.o.verifiedUser()) ?? false;
+        return pairedLinkInChain(probe, await this.o.verifiedUser({ signal: this.ending.signal })) ?? false;
       } catch {
         return null; // a failed read tells nothing
       }
     };
-    while (!over && this.mayBeCommitted()) {
+    try {
+      await this.reconcileLoop(read, end, every, until, () => over);
+    } finally {
+      this.ending.signal.removeEventListener("abort", stop);
+    }
+  }
+
+  private async reconcileLoop(read: () => Promise<ChainRef | false | null>, end: Promise<null>, every: number, until: number, isOver: () => boolean): Promise<void> {
+    while (!isOver() && this.now() < until && this.mayBeCommitted()) {
       const afterPeer = this.peerEnded !== null; // fixed BEFORE the read starts
       const found = await Promise.race([read(), end]);
       if (!this.mayBeCommitted()) return; // `done` arrived, or the session ended meanwhile
       if (found) return this.complete(found);
-      if (over) break;
+      if (isOver()) break;
       if (!afterPeer && this.peerEnded !== null) continue; // the peer ended during that read: read again now
       await Promise.race([
         end,
@@ -856,6 +892,7 @@ class NewDevice extends Side<PairingOutcome> {
   protected zeroizeOwn(): void {
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
+    this.ending.abort();
     this.wake?.();
     this.wake = null;
     zeroize(this.kem.secretKey, this.q.qrSecret, this.r, this.umk ?? undefined, this.pendingUmk ?? undefined);
@@ -926,7 +963,7 @@ class UnlockedDevice extends Side<PairingAdded> {
     this.q = parseQr(o.qr);
     if (this.q.userId !== o.userId) throw pairingFailed("identity");
     const skew = o.clockSkewMs ?? PAIRING_DEFAULTS.clockSkewMs;
-    if (!Number.isSafeInteger(skew) || skew < 0) throw invalidInput("pairing", "range");
+    if (!Number.isSafeInteger(skew) || skew < 0 || !positiveMs(o.askIntervalMs)) throw invalidInput("pairing", "range");
     if (this.now() > this.q.expiresAt + skew) throw pairingFailed("expired");
     if (this.q.suite !== o.state.masterKey.suite) throw pairingFailed("identity");
     this.id = identityFor(o.umk, o.state);
@@ -1008,6 +1045,7 @@ class UnlockedDevice extends Side<PairingAdded> {
 
   private onReveal(b: Bytes): void {
     if (this.session) return; // a repeat: the SAS is fixed
+    if (this.expired()) return this.onExpire();
     if (!this.hello || !this.helloBytes || !this.kemMsg || !this.exported) return this.strike();
     let r: Bytes;
     try {
@@ -1025,6 +1063,7 @@ class UnlockedDevice extends Side<PairingAdded> {
   }
 
   private onOk(b: Bytes): void {
+    if (this.expired()) return this.onExpire();
     if (!this.session || this.okSeen) return this.strike();
     if (b.length !== 32 || !constantTimeEqual(b, okMac(this.session))) return this.strike();
     this.okSeen = true;
@@ -1069,6 +1108,8 @@ class UnlockedDevice extends Side<PairingAdded> {
     try {
       const ct = await aesGcmEncrypt(session.e2n, iv(1), plain, aadOf(session, "xfer"));
       if (this.st !== "transferring") return; // cancelled while encrypting: nothing goes out
+      // Past the deadline the Master Key never leaves.
+      if (this.expired()) return this.onExpire();
       this.wire.send("xfer", ct);
     } finally {
       zeroize(plain);
@@ -1089,6 +1130,11 @@ class UnlockedDevice extends Side<PairingAdded> {
       return this.strike();
     }
     if (this.st !== "transferring" || !this.session) return; // ended while decrypting: never appended
+    // Past the deadline nothing is appended (the new device then fails or reconciles: no link to find).
+    if (this.expired()) {
+      this.cosigBusy = false;
+      return this.onExpire();
+    }
     const link: SignedLink = { body: this.body, sigs: [this.masterSig, sig] };
     try {
       if (!linkSignedBy(parseSigchainLink(link, "user"), [this.o.state.masterKey, this.hello.device.signingKey])) {
