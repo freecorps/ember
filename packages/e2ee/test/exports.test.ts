@@ -73,7 +73,7 @@ const KT = [
 ];
 const KT_WITNESS = [
   "KT_WITNESS_AUTH_HEADER", "KT_WITNESS_TIMEOUT_MS", "createReferenceWitness", "entityVersion", "httpWitness", "isKtWitnessPolicy", "ktWitnessTimeoutMs", "memoryWitnessStorage", "sqlWitnessStorage", "witnessHttpHandler",
-  "KT_COSIG_MAX_AGE_MS", "ktPolicyHash", "quorumWitness", "signKtPolicy", "signWitnessCosig", "verifyKtPolicy", "verifyWitnessCosig",
+  "KT_COSIG_MAX_AGE_MS", "KT_COSIG_SERVE_MAX_MS", "ktPolicyHash", "quorumWitness", "signKtPolicy", "signWitnessCosig", "verifyKtPolicy", "verifyWitnessCosig",
 ];
 const KT_CORE = [
   "KT_LIMITS", "MemoryKtLog", "MemoryMerkleTree", "MemorySmt", "consistencyBetween", "directoryLogId", "emptyFrontier", "frontierAppend", "frontierRoot", "isFrontier",
