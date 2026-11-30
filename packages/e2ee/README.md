@@ -198,8 +198,10 @@ not use an email address as `userId`: one can pass 128 bytes (an RFC 5321 addres
 chainGen })`, `E2ee.orgLinksOf(ctx, orgId, { chainGen })`). `loadHistoricalKeyboxes` (`/custody`) walks back from the
 verified generation's `replaces`, verifies each older generation and anchors it on that exact head (another history
 is `E2eeSigchainInvalid { linkage }`), and opens its keyboxes into the keyring. They are for READING only:
-`keyring.resolver({ orgId, chainGen, fallbackOlder: true })` or `e2eeClient({ historicalGenerations: true })` (which
-marks such a document `provenance: "legacy-import"`, never `"member"`); sealing always uses the verified generation.
+`keyring.resolver({ orgId, chainGen, fallbackOlder: true })` or `e2eeClient({ historicalGenerations: true })`, which
+never marks such a document `"member"`: one opened with an older generation's Scope Key (`scope-aes-gcm`) is
+`provenance: "legacy-import"`, and a zero-access one (`hpke-*`) stays `"zero-access"`, like every HPKE document. Its
+blind indexes are checked under the generation that opened it. Sealing always uses the verified generation.
 
 On the client, everything the server serves is verified before use:
 
@@ -590,10 +592,13 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   under `navigator.locks` (`fts.openPersistence(key)` after unlock, `fts.checkpoint()` now and then; a reload restores
   it; a checkpoint built with another tokenizer than the index's is refused: backfill). Without `navigator.locks` saves
   are last-writer-wins and never remove a blob another writer may name, but they do reclaim orphans: page ids carry the
-writer's clock, a save removes the pages of the manifest it replaces (with or without a prior `load`), and sweeps
-every page blob no manifest names once it is `orphanGraceMs` old (default 10 minutes; a crashed writer's, a failed
-cleanup's): a page another tab is writing right now is fresh and stays. A cleanup that fails after the manifest is
-  published resolves `{ cleanup: "failed" }` (the next save retries). Not detected: the whole disk rolled back to an
+  writer's clock, every save writes all its pages anew (none reused, so each is as fresh as the save), removes right
+  away only its own superseded pages, and sweeps every other page blob no manifest names once it is `orphanGraceMs`
+  old (default 10 minutes; another tab's superseded pages, a crashed writer's, a failed cleanup's): a page another tab
+  is writing right now is fresh and stays. That holds only if every save publishes its manifest within
+  `orphanGraceMs` of starting; where that cannot be guaranteed (a very slow disk, a tab frozen mid-save), use Web Locks
+  (`navigator.locks`, or the `lock` option) instead. A manifest read back that does not open (or is gone) removes
+  nothing. A cleanup that fails after the manifest is published resolves `{ cleanup: "failed" }` (the next save retries). Not detected: the whole disk rolled back to an
   older checkpoint. The index then comes back older, and documents deleted since come back in local search until a
   delete reaches it (a complete feed removes only ids of a snapshot it applied in this session; `destroy()` and
   backfill where that matters).
