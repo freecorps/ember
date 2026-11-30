@@ -8,13 +8,15 @@
  * What it is not: verification. Everything here is the server's own reading, which a compromised server can fake;
  * only a client's verifier (`verifyOrgSigchain`, `verifyUserWithKt`…) authenticates a chain. The screen says so.
  *
- * Migration jobs: the `migration_jobs` rows as they are (PR 3's skeleton; PR 7 writes them). Starting, pausing or
- * cancelling one, with the typed confirmation of a destructive action, is PR 7's (`ember e2ee migrate`); its functions
- * join this screen as `rowActions` through `e2eeDashboardSpec(fns, { migrationActions })`, the extension point.
+ * Migration jobs: the `migration_jobs` rows (PR 7 writes them: name, side, progress, pass, last error). The screen's
+ * only writes are the component's own `pauseMigration` / `cancelMigration` (by job name), row actions through
+ * `e2eeDashboardSpec(fns, { migrationActions })` marked `destructive` (typed confirmation on protected environments);
+ * starting or resuming a job needs the app's `E2eeMigrations` functions (and, client side, the keys), so the app wires
+ * those on its own screen: `E2eeMigrations.dashboard(fns)` / `e2eeMigrationsDashboard` below.
  * Internal: `component.ts` registers the queries and the spec.
  */
 
-import type { DashboardQuery, DashboardSpecInput, DashboardWrite } from "@freecorps/ember-server";
+import type { DashboardActionInput, DashboardFromRow, DashboardQuery, DashboardSpecInput, DashboardTabInput, DashboardWrite } from "@freecorps/ember-server";
 
 type Row = Record<string, unknown>;
 interface Range {
@@ -195,20 +197,44 @@ export function kt(ctx: Ctx) {
   }));
 }
 
-/** Migration jobs as stored (see the module notes). */
+/** Migration jobs as stored (see the module notes): never a cursor, a token or a revocation list, only progress. */
 export function migrations(ctx: Ctx) {
-  return rows(ctx, "migration_jobs").map((j) => ({ _id: j._id, orgId: j.orgId, kind: j.kind, table: j.table, state: j.state, createdAt: j.createdAt, updatedAt: j.updatedAt }));
+  return rows(ctx, "migration_jobs").map((j) => ({
+    _id: j._id,
+    name: j.name ?? null,
+    orgId: j.orgId,
+    kind: j.kind,
+    table: j.table,
+    side: j.side ?? "server",
+    state: j.state,
+    processed: j.processed ?? 0,
+    changed: j.changed ?? 0,
+    conflicts: j.conflicts ?? 0,
+    pass: j.pass ?? 1,
+    lastError: j.lastError ?? null,
+    createdAt: j.createdAt,
+    updatedAt: j.updatedAt,
+  }));
 }
 
 /** Registered dashboard queries (as `component.ts` builds them). */
 export type E2eeDashboardFns = Record<"overview" | "chains" | "scopes" | "directory" | "revocations" | "kt" | "migrations", DashboardQuery>;
 
 /**
- * The screen (`defineComponent({ dashboard })`). `migrationActions`: PR 7's job functions (pause, resume, cancel…),
- * added to the migration jobs table as row actions (`fromRow: { jobId: "_id" }`); a destructive one gets the
- * dashboard's typed confirmation on protected environments.
+ * A row action of the migration jobs table. `fromRow` maps the function's args to the row's columns; default
+ * `{ name: "name" }` (the job name, what the component's `migrations.*` take).
  */
-export function e2eeDashboardSpec(f: E2eeDashboardFns, o: { migrationActions?: Array<{ id: string; label: string; fn: DashboardWrite; destructive?: boolean; description?: string }> } = {}): DashboardSpecInput {
+export type E2eeMigrationAction = { id: string; label: string; fn: DashboardWrite; destructive?: boolean; description?: string; fromRow?: DashboardFromRow };
+
+const migrationRowActions = (list: readonly E2eeMigrationAction[], fromRow: DashboardFromRow): DashboardActionInput[] =>
+  list.map(({ fromRow: own, ...a }) => ({ ...a, fromRow: own ?? fromRow }));
+
+/**
+ * The screen (`defineComponent({ dashboard })`). `migrationActions`: job functions (the component's pause / cancel,
+ * by name) added to the migration jobs table as row actions (`fromRow` default `{ name: "name" }`); a destructive one
+ * gets the dashboard's typed confirmation on protected environments.
+ */
+export function e2eeDashboardSpec(f: E2eeDashboardFns, o: { migrationActions?: readonly E2eeMigrationAction[] } = {}): DashboardSpecInput {
   return {
     label: "E2EE",
     icon: "shield",
@@ -338,17 +364,83 @@ export function e2eeDashboardSpec(f: E2eeDashboardFns, o: { migrationActions?: A
             query: f.migrations,
             rowKey: "_id",
             columns: [
+              { label: "Job", path: "name", format: "code" },
               { label: "Org", path: "orgId", format: "code" },
               { label: "Kind", path: "kind", format: "badge" },
               { label: "Table", path: "table", format: "code" },
+              { label: "Side", path: "side", format: "badge" },
               { label: "State", path: "state", format: "badge" },
+              { label: "Processed", path: "processed", format: "number" },
+              { label: "Changed", path: "changed", format: "number" },
+              { label: "Conflicts", path: "conflicts", format: "number" },
+              { label: "Pass", path: "pass", format: "number" },
+              { label: "Last error", path: "lastError" },
               { label: "Created", path: "createdAt", format: "ago" },
               { label: "Updated", path: "updatedAt", format: "ago" },
             ],
-            ...(o.migrationActions?.length ? { rowActions: o.migrationActions.map((a) => ({ ...a, fromRow: { jobId: "_id" } })) } : {}),
+            ...(o.migrationActions?.length ? { rowActions: migrationRowActions(o.migrationActions, { name: "name" }) } : {}),
           },
         ],
       },
     ],
+  };
+}
+
+/**
+ * The app's functions of `E2eeMigrations.functions()` a migrations screen runs: `list` (the rows), and the writes it
+ * offers. Each write takes `{ table, direction }`, filled from the row.
+ */
+export type E2eeMigrationsDashboardFns = { list: DashboardQuery; start?: DashboardWrite; resume?: DashboardWrite; pause?: DashboardWrite; cancel?: DashboardWrite };
+
+/**
+ * A tab for the APP's own screen (`defineApp({ dashboard })`) over its `E2eeMigrations` functions: the jobs of the
+ * shard picked in the dashboard and, as row actions, the writes passed in (start again, resume, pause, cancel), every
+ * one `destructive` (typed confirmation on protected environments: starting a server-side `encrypt` rewrites the
+ * table, cancelling stops it half way). Client-side jobs (`rekey`, `decrypt`, ...) need a runner with the keys
+ * (`ember e2ee migrate`): from the dashboard they can only be paused or cancelled meaningfully.
+ */
+export function e2eeMigrationsTab(f: E2eeMigrationsDashboardFns, o: { id?: string; label?: string } = {}): DashboardTabInput {
+  const fromRow = { table: "table", direction: "direction" };
+  const actions: E2eeMigrationAction[] = [
+    ...(f.start ? [{ id: "start", label: "Start again", fn: f.start, destructive: true, description: "Starts the job again from its checkpoint (a done job: a fresh pass). A server-side encrypt enqueues its next step." }] : []),
+    ...(f.resume ? [{ id: "resume", label: "Resume", fn: f.resume, destructive: true, description: "Paused, failed or canceled → running (a server-side job gets its next step)." }] : []),
+    ...(f.pause ? [{ id: "pause", label: "Pause", fn: f.pause, destructive: true, description: "Running → paused: the step in flight writes nothing." }] : []),
+    ...(f.cancel ? [{ id: "cancel", label: "Cancel", fn: f.cancel, destructive: true, description: "Running or paused → canceled." }] : []),
+  ];
+  return {
+    id: o.id ?? "e2ee-migrations",
+    label: o.label ?? "E2EE migrations",
+    blocks: [
+      {
+        kind: "table",
+        id: "jobs",
+        query: f.list,
+        rowKey: "name",
+        columns: [
+          { label: "Job", path: "name", format: "code" },
+          { label: "Table", path: "table", format: "code" },
+          { label: "Direction", path: "direction", format: "badge" },
+          { label: "Side", path: "side", format: "badge" },
+          { label: "State", path: "state", format: "badge" },
+          { label: "Processed", path: "processed", format: "number" },
+          { label: "Changed", path: "changed", format: "number" },
+          { label: "Conflicts", path: "conflicts", format: "number" },
+          { label: "Pass", path: "pass", format: "number" },
+          { label: "Last error", path: "lastError" },
+          { label: "Updated", path: "updatedAt", format: "ago" },
+        ],
+        ...(actions.length ? { rowActions: migrationRowActions(actions, fromRow) } : {}),
+      },
+    ],
+  };
+}
+
+/** A whole app screen with only `e2eeMigrationsTab` (per shard: pick the org's shard in the dashboard). */
+export function e2eeMigrationsDashboard(f: E2eeMigrationsDashboardFns): DashboardSpecInput {
+  return {
+    label: "E2EE migrations",
+    icon: "shield",
+    description: "Data migrations of this shard's .e2ee() tables (ember e2ee migrate): progress, and the job controls. Every control asks for a typed confirmation on protected environments.",
+    tabs: [e2eeMigrationsTab(f)],
   };
 }

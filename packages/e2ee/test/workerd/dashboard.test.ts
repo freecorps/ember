@@ -56,8 +56,13 @@ describe("dashboard over an E2EE app", () => {
     const spec = specs.find((d) => d.key === "e2ee")!;
     expect(spec.label).toBe("E2EE");
     expect(spec.tabs.map((t) => t.id)).toEqual(["chains", "scopes", "directory", "kt", "migrations"]);
-    // Read-only: no actions, no row actions (PR 7's migration actions plug in through `e2eeDashboardSpec`).
-    expect(spec.tabs.flatMap((t) => t.blocks).every((b) => b.kind !== "actions" && !b.rowActions)).toBe(true);
+    // Read-only but for the migration jobs' row actions (pause, cancel: the component's own, destructive).
+    const jobsBlock = spec.tabs.find((t) => t.id === "migrations")!.blocks.find((b) => b.id === "jobs")!;
+    expect(spec.tabs.flatMap((t) => t.blocks).filter((b) => b !== jobsBlock).every((b) => b.kind !== "actions" && !b.rowActions)).toBe(true);
+    expect(jobsBlock.rowActions).toEqual([
+      expect.objectContaining({ id: "pause", fn: "@e2ee/dashboard:pauseMigration", fromRow: { name: "name" }, destructive: true }),
+      expect.objectContaining({ id: "cancel", fn: "@e2ee/dashboard:cancelMigration", fromRow: { name: "name" }, destructive: true }),
+    ]);
     const run = async (fn: string) => (await admin(`dashboards/query?dashboard=e2ee&fn=${encodeURIComponent(fn)}&shard=${encodeURIComponent(w.shard)}`)).body;
     const block = (tab: string, id: string) => spec.tabs.find((t) => t.id === tab)!.blocks.find((b) => b.id === id)!.query!;
     const overview = await run(block("chains", "overview"));
@@ -70,6 +75,21 @@ describe("dashboard over an E2EE app", () => {
     expect(scopes.value[0].publicKey).toMatch(/^[0-9a-f]{16}$/);
     expect((await run(block("kt", "logs"))).value).toEqual([]);
     expect((await run(block("migrations", "jobs"))).value).toEqual([]);
+    // A job (as `ember e2ee migrate` records one): its progress columns, then paused and canceled from the screen.
+    await call("mutation", "jobs:begin", { table: "messages" }, w.shard, w.anaA);
+    const jobs = (await run(block("migrations", "jobs"))).value;
+    expect(jobs).toEqual([expect.objectContaining({ name: "messages:rekey", kind: "rekey", table: "messages", side: "client", state: "running", processed: 0, changed: 0, conflicts: 0, pass: 1, lastError: null })]);
+    expect(Object.keys(jobs[0]).sort()).toEqual(["_id", "changed", "conflicts", "createdAt", "kind", "lastError", "name", "orgId", "pass", "processed", "side", "state", "table", "updatedAt"]);
+    const write = (fn: string, args: unknown, destructive?: boolean) => admin("dashboards/run", { dashboard: "e2ee", fn, args, shard: w.shard, ...(destructive ? { destructive } : {}) });
+    // Destructive: the caller must have seen it as such (the dashboard's typed confirmation), else refused.
+    expect((await write("@e2ee/dashboard:pauseMigration", { name: "messages:rekey" })).status).toBe(409);
+    expect((await write("@e2ee/dashboard:pauseMigration", { name: "messages:rekey" }, true)).body).toMatchObject({ ok: true, value: true });
+    expect((await call("query", "jobs:status", { name: "messages:rekey" }, w.shard, w.anaA)).state).toBe("paused");
+    expect((await write("@e2ee/dashboard:pauseMigration", { name: "messages:rekey" }, true)).body).toMatchObject({ ok: true, value: false });
+    expect((await write("@e2ee/dashboard:cancelMigration", { name: "messages:rekey" }, true)).body).toMatchObject({ ok: true, value: true });
+    expect((await call("query", "jobs:status", { name: "messages:rekey" }, w.shard, w.anaA)).state).toBe("canceled");
+    // The component's other job functions are not the screen's: refused even as an admin.
+    expect((await write("@e2ee/migrations:resume", { name: "messages:rekey" }, true)).status).toBe(403);
     // A function the spec does not name is refused, even one of the same component.
     const other = await admin(`dashboards/query?dashboard=e2ee&fn=${encodeURIComponent("@e2ee/org:state")}&shard=${encodeURIComponent(w.shard)}`);
     expect(other.status).toBe(403);

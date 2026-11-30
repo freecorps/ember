@@ -828,7 +828,7 @@ const stripSystem = (r: Row | null): Record<string, unknown> | null => {
   return rest;
 };
 
-const { query, mutation, internalQuery } = componentBuilders<typeof schema, E2eeConfig>();
+const { query, mutation, internalQuery, internalMutation } = componentBuilders<typeof schema, E2eeConfig>();
 const vVaultSlot = v.object({ slot: v.string(), kind: v.string(), data: v.bytes(), updatedAt: v.number() });
 const VAULT_ERRORS = { forbidden, badRequest, conflict };
 
@@ -2123,14 +2123,33 @@ const dashboardFunctions = {
   revocations: internalQuery({ args: {}, handler: (ctx) => dash.revocations(ctx) }),
   kt: internalQuery({ args: {}, handler: (ctx) => dash.kt(ctx) }),
   migrations: internalQuery({ args: {}, handler: (ctx) => dash.migrations(ctx) }),
+  /** Row action of the jobs table (destructive): `migrations.pause` by job name (running → paused). */
+  pauseMigration: internalMutation({
+    args: { name: v.string() },
+    returns: v.boolean(),
+    handler: (ctx, a) => transition(ctx as unknown as AnyCtx, a.name, ["running"], "paused"),
+  }),
+  /** Row action of the jobs table (destructive): `migrations.cancel` by job name (running or paused → canceled). */
+  cancelMigration: internalMutation({
+    args: { name: v.string() },
+    returns: v.boolean(),
+    handler: (ctx, a) => transition(ctx as unknown as AnyCtx, a.name, ["running", "paused"], "canceled"),
+  }),
 };
+
+export { e2eeDashboardSpec, e2eeMigrationsDashboard, e2eeMigrationsTab, type E2eeDashboardFns, type E2eeMigrationAction, type E2eeMigrationsDashboardFns } from "./dashboard.ts";
 
 export const e2eeComponent = defineComponent({
   name: "e2ee",
   schema,
   config: configValidator,
   functions: { ...functions, dashboard: dashboardFunctions },
-  dashboard: dash.e2eeDashboardSpec(dashboardFunctions),
+  dashboard: dash.e2eeDashboardSpec(dashboardFunctions, {
+    migrationActions: [
+      { id: "pause", label: "Pause", fn: dashboardFunctions.pauseMigration, destructive: true, description: "Running → paused: the step in flight writes nothing. Resume with `ember e2ee migrate` (or the app's screen)." },
+      { id: "cancel", label: "Cancel", fn: dashboardFunctions.cancelMigration, destructive: true, description: "Running or paused → canceled: the job stops where it is (resumable)." },
+    ],
+  }),
 });
 
 // ------------------------------------------------------------------------------------------------ helper

@@ -885,7 +885,18 @@ device sealing, blind wake-up). What the other components keep, and its limits:
   secrets from arbitrary logs, and never log them on purpose.
 
 The dashboard badges sealed documents, refuses to edit their
-encrypted fields, and shows this component's state (read-only) on its own screen. Details:
+encrypted fields, and shows this component's state (read-only) on its own screen, where the migration jobs table can
+pause or cancel a job (destructive: typed confirmation on protected environments). To start or resume jobs from the
+dashboard, give the app its own screen over its `E2eeMigrations` functions:
+
+```ts
+import { e2eeMigrationsDashboard } from "@freecorps/ember-e2ee/component";
+export default defineApp({
+  dashboard: e2eeMigrationsDashboard({ list: internal.e2eeMigrate.list, start: internal.e2eeMigrate.start, resume: internal.e2eeMigrate.resume, pause: internal.e2eeMigrate.pause, cancel: internal.e2eeMigrate.cancel }),
+});
+```
+
+(`e2eeMigrationsTab` is the same as one tab of a screen the app already has.) Details:
 [contracts.md "E2EE: arquivos e componentes"](../../docs/design/contracts.md).
 
 ## Primitives (`/crypto`)
