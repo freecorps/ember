@@ -105,30 +105,52 @@ export const E2EE_RELAXED_BY: Readonly<Record<E2eeRefusal, keyof E2eeAllow | nul
   remove: null,
 });
 
-/** The Worker var the deploy sets with the flags: `<schema version>:<flag>[,<flag>]` (`migration`, `downgrade`). */
+/**
+ * The Worker var the deploy sets with the flags: `<schema version>:<flag>[,<flag>][:<arm token>]` (`migration`,
+ * `downgrade`; each at most once). The arm token (#203) binds the allowance to the shards the deploy checked: the
+ * preflight of each one records it there (`E2EE_ALLOW_ARM_META`), and a shard applies the allowance only when its own
+ * record holds the same token, so a shard the preflight never saw (missing from the catalog, created after it) does
+ * not inherit the relaxation: its refusal stands.
+ */
 export const E2EE_ALLOW_VAR = "EMBER_E2EE_ALLOW";
+/** The shard meta key the preflight records the deploy's arm token under. */
+export const E2EE_ALLOW_ARM_META = "e2ee_allow_armed";
+/** An arm token: 22 to 64 characters of base64url (the CLI's is 128 random bits). */
+export const isE2eeArmToken = (x: unknown): x is string => typeof x === "string" && /^[A-Za-z0-9_-]{22,64}$/.test(x);
 
 /**
  * Parses `EMBER_E2EE_ALLOW`. The allowance names the schema version it was given for: a later deploy of another
- * schema never inherits it (the engine applies it only when the version matches). Anything malformed: none.
+ * schema never inherits it (the engine applies it only when the version matches). `token`: the arm token the
+ * preflighted shards recorded (absent in a value from an older CLI: then the version alone binds it). Anything
+ * malformed (a flag twice, an unknown flag, a bad token): none.
  */
-export function parseE2eeAllow(text: unknown): (E2eeAllow & { version: string }) | undefined {
+export function parseE2eeAllow(text: unknown): (E2eeAllow & { version: string; token?: string }) | undefined {
   if (typeof text !== "string") return undefined;
-  const m = /^([0-9a-f]{8,128}):((?:migration|downgrade)(?:,(?:migration|downgrade))?)$/.exec(text.trim());
+  const m = /^([0-9a-f]{8,128}):((?:migration|downgrade)(?:,(?:migration|downgrade))?)(?::([^:]*))?$/.exec(text.trim());
   if (!m) return undefined;
   const flags = m[2]!.split(",");
-  return { version: m[1]!, ...(flags.includes("migration") ? { migration: true } : {}), ...(flags.includes("downgrade") ? { downgrade: true } : {}) };
+  if (new Set(flags).size !== flags.length) return undefined;
+  if (m[3] !== undefined && !isE2eeArmToken(m[3])) return undefined;
+  return { version: m[1]!, ...(flags.includes("migration") ? { migration: true } : {}), ...(flags.includes("downgrade") ? { downgrade: true } : {}), ...(m[3] !== undefined ? { token: m[3] } : {}) };
 }
 
-/** The `EMBER_E2EE_ALLOW` value for `version` and the flags (undefined: no flag). */
-export function formatE2eeAllow(version: string, allow: E2eeAllow): string | undefined {
+/** The `EMBER_E2EE_ALLOW` value for `version`, the flags and the deploy's arm token (undefined: no flag). */
+export function formatE2eeAllow(version: string, allow: E2eeAllow, token?: string): string | undefined {
   const flags = [allow.migration ? "migration" : "", allow.downgrade ? "downgrade" : ""].filter(Boolean);
   if (!flags.length) return undefined;
-  const text = `${version}:${flags.join(",")}`;
+  if (token !== undefined && !isE2eeArmToken(token)) throw new Error("EMBER_E2EE_ALLOW: the arm token must be 22 to 64 characters of base64url");
+  const text = `${version}:${flags.join(",")}${token !== undefined ? `:${token}` : ""}`;
   // Caught at deploy time, never at the shard: a value `parseE2eeAllow` would read as "no flag".
   if (!parseE2eeAllow(text)) throw new Error(`EMBER_E2EE_ALLOW: schema version ${JSON.stringify(version)} is not a manifest hash`);
   return text;
 }
+
+/**
+ * The version of the E2EE rules in this planner (`.e2ee()` refusals, `E2EE_RELAXED_BY`, the arm token of
+ * `EMBER_E2EE_ALLOW`): what the runtime publishes (`capabilities`, `preflight`) and `ember deploy` compares before
+ * trusting a preflight with `--allow-e2ee-*`. Monotonic: raise it whenever those rules change.
+ */
+export const E2EE_PLANNER_VERSION = 1;
 
 export type MigrationPlan = { fromVersion: string | null; toVersion: string; steps: MigrationStep[]; ok: boolean };
 

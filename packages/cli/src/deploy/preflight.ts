@@ -80,6 +80,23 @@ export interface PreflightOptions {
    * URL, or a runtime without `EMBER_VERSION`) asks no shard (`unchecked: *`).
    */
   bind?: { worker: string; versions: readonly string[] };
+  /**
+   * The `.e2ee()` guard only (#203): the deploy's arm token (sent with `--allow-e2ee-*`). Each shard records it when
+   * its plan with the flags is `ok`, and the new Worker applies `EMBER_E2EE_ALLOW` only on shards that did: one this
+   * guard never asked keeps its refusals. A shard that answers `ok` without recording it is unchecked.
+   */
+  arm?: string;
+  /**
+   * The `.e2ee()` guard only (#203): this CLI's `E2EE_PLANNER_VERSION`. A deployed runtime that does not report the
+   * same `e2eePlannerVersion` plans without these rules: with `arm` nothing is checked (fail closed), else a warning.
+   */
+  plannerVersion?: number;
+  /**
+   * The `.e2ee()` guard only (#203): also ask every shard of global:main's catalog (`GET /api/_ember/shards`), unioned
+   * with `catalog` (a shard that registered there but not in the registry is asked too). With `arm`, a catalog that
+   * cannot be read leaves every shard unchecked (fail closed: the registry alone is best effort).
+   */
+  directory?: boolean;
 }
 
 /** Admin feature the endpoint is listed under in `GET /api/_ember/capabilities`. */
@@ -126,7 +143,7 @@ function tokenError(res: Response, body: Body | null): Error | null {
 export const PREFLIGHT_TIMEOUT_MS = 15_000;
 const deadline = (o: Pick<PreflightOptions, "timeoutMs">): AbortSignal => AbortSignal.timeout(o.timeoutMs ?? PREFLIGHT_TIMEOUT_MS);
 
-export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs">): Promise<{ supported: boolean; level: number; e2ee?: boolean; version?: string }> {
+export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs">): Promise<{ supported: boolean; level: number; e2ee?: boolean; version?: string; e2eePlannerVersion?: number; features?: string[] }> {
   checkCredentialUrl(o.url);
   let res: Response;
   try {
@@ -141,10 +158,43 @@ export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminT
   if (bad) throw bad;
   if (res.status === 404) return { supported: false, level: 1 };
   if (!res.ok || !body?.ok) throw new CapabilitiesUnavailable(`GET /api/_ember/capabilities answered HTTP ${res.status}`);
-  const features = Array.isArray(body.features) ? body.features : [];
+  const features = Array.isArray(body.features) ? body.features.filter((f): f is string => typeof f === "string") : [];
   const e2ee = (body as { e2ee?: unknown }).e2ee;
   const version = (body as { version?: unknown }).version;
-  return { supported: features.includes(PREFLIGHT_FEATURE), level: Number(body.level) || 2, ...(typeof e2ee === "boolean" ? { e2ee } : {}), ...(typeof version === "string" && VERSION_ID.test(version) ? { version } : {}) };
+  const planner = (body as { e2eePlannerVersion?: unknown }).e2eePlannerVersion;
+  return {
+    supported: features.includes(PREFLIGHT_FEATURE),
+    level: Number(body.level) || 2,
+    features,
+    ...(typeof e2ee === "boolean" ? { e2ee } : {}),
+    ...(typeof version === "string" && VERSION_ID.test(version) ? { version } : {}),
+    ...(typeof planner === "number" && Number.isSafeInteger(planner) ? { e2eePlannerVersion: planner } : {}),
+  };
+}
+
+/** Admin feature of global:main's shard catalog (`GET /api/_ember/shards`, level 19). */
+export const SHARDS_FEATURE = "shards";
+
+/**
+ * Every shard of global:main's catalog (`GET /api/_ember/shards`, pages until `next` is null), on the pinned version
+ * (`headers`). Throws when a page cannot be read.
+ */
+export async function directoryShards(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs"> & { headers?: Record<string, string> }): Promise<string[]> {
+  const out: string[] = [];
+  let cursor: string | null = null;
+  for (let pages = 0; pages < 100_000; pages++) {
+    const path: string = `/api/_ember/shards${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`;
+    const res = await (o.fetch ?? fetch)(apiUrl(o.url, path), { headers: { ...(o.headers ?? {}), authorization: `Bearer ${o.adminToken}` }, signal: deadline(o) });
+    const body = (await getJson(res)) as (Body & { shards?: Array<{ shard?: unknown }>; next?: unknown }) | null;
+    const bad = tokenError(res, body);
+    if (bad) throw bad;
+    if (!res.ok || !body?.ok || !Array.isArray(body.shards)) throw new Error(`GET /api/_ember/shards answered HTTP ${res.status}${body?.error?.message ? `: ${body.error.message}` : ""}`);
+    for (const x of body.shards) if (typeof x.shard === "string") out.push(x.shard);
+    if (body.next === null || body.next === undefined) return out;
+    if (typeof body.next !== "string" || body.next === cursor) throw new Error("GET /api/_ember/shards: a page without progress");
+    cursor = body.next;
+  }
+  throw new Error("GET /api/_ember/shards: too many pages");
 }
 
 /** A Worker version id as the capabilities endpoint reports it (`EMBER_VERSION`), safe in a header. */
@@ -178,7 +228,7 @@ async function askShard(o: PreflightOptions & { headers?: Record<string, string>
     const res = await (o.fetch ?? fetch)(apiUrl(o.url, "/api/_ember/preflight"), {
       method: "POST",
       headers: { ...(o.headers ?? {}), authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
-      body: JSON.stringify({ shard, schema: o.schema, ...(o.e2eeAllow && (o.e2eeAllow.migration || o.e2eeAllow.downgrade) ? { e2eeAllow: o.e2eeAllow } : {}) }),
+      body: JSON.stringify({ shard, schema: o.schema, ...(o.e2eeAllow && (o.e2eeAllow.migration || o.e2eeAllow.downgrade) ? { e2eeAllow: o.e2eeAllow, ...(o.arm ? { arm: o.arm } : {}) } : {}) }),
       signal: deadline(o),
     });
     const body = await getJson(res);
@@ -380,6 +430,8 @@ export type E2eeGuardReport = {
   unchecked: Array<{ shard: string; error: string }>;
   /** The deployed runtime has no preflight endpoint. */
   tooOld?: boolean;
+  /** The deployed runtime's `e2eePlannerVersion` when it is not the CLI's (`plannerVersion`; null: it reports none). */
+  plannerMismatch?: { deployed: number | null; expected: number };
   /**
    * Every shard of a complete catalog was asked and answered (`catalog` given, no `shards` filter, nothing
    * `unchecked`, not `tooOld`), by the Worker `bind` names when given. What a relaxing flag needs (`ember deploy`).
@@ -421,14 +473,39 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
     }
     pin = { [VERSION_OVERRIDE_HEADER]: `${o.bind.worker}="${v}"` };
   }
-  const { shards, unknown } = await shardsToCheck({ ...o, log: () => {} }, log);
+  // #203: a runtime whose planner predates (or postdates) these `.e2ee()` rules plans without them: with a relaxing
+  // flag nothing it answers is trusted (fail closed), without one it is said loudly.
+  let plannerMismatch: E2eeGuardReport["plannerMismatch"];
+  if (o.plannerVersion !== undefined && support.e2eePlannerVersion !== o.plannerVersion) {
+    plannerMismatch = { deployed: support.e2eePlannerVersion ?? null, expected: o.plannerVersion };
+    const what = `the deployed runtime's E2EE planner is ${support.e2eePlannerVersion === undefined ? "older (it reports no e2eePlannerVersion)" : `version ${support.e2eePlannerVersion}`}, this CLI's is ${o.plannerVersion}`;
+    if (o.arm) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error: `${what}: its plans are not this deploy's rules (deploy the runtime once without --allow-e2ee-*, then again with it)` }], ...deployed, plannerMismatch, complete: false };
+    log(`  warning: e2ee deploy guard: ${what}; its plans may miss .e2ee() rules (each shard still applies the new runtime's rules when it migrates)`);
+  }
+  const listed = await shardsToCheck({ ...o, log: () => {} }, log);
+  let { shards } = listed;
+  const { unknown } = listed;
+  // global:main's own catalog (every shard registers there; a `.e2ee()` shard before its first write), unioned with the
+  // registry's best-effort list. With a relaxing flag, one that cannot be read checks nothing (fail closed).
+  if (o.directory && !o.shards?.length) {
+    try {
+      if (!(support.features ?? []).includes(SHARDS_FEATURE)) throw new Error("the deployed runtime has no GET /api/_ember/shards (admin level 19)");
+      shards = [...new Set([...shards, ...(await directoryShards({ ...o, headers: pin }))])];
+    } catch (e) {
+      const error = `global:main's shard catalog could not be read (${(e as Error).message})`;
+      if (o.arm) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error }], ...deployed, ...(plannerMismatch ? { plannerMismatch } : {}), complete: false };
+      log(`  warning: e2ee deploy guard: ${error}; only the registry's shards are asked`);
+    }
+  }
   const outcomes = await pool(shards, o.concurrency ?? 8, (s) => askShard({ ...o, headers: pin }, s));
   const refusals = e2eeRefusals(outcomes);
   const unchecked = [
     ...unknown.map((shard) => ({ shard, error: "not in the registry catalog" })),
     ...outcomes.flatMap((x) => (x.state === "error" ? [{ shard: x.shard, error: x.error }] : x.state === "unchecked" && x.answer.result.status === "unchecked" ? [{ shard: x.shard, error: x.answer.result.message }] : [])),
+    // Armed: a shard that planned `ok` but did not record the token would not apply the allowance (it keeps its refusal).
+    ...(o.arm ? outcomes.flatMap((x) => (x.state === "ok" && (x.answer as ShardPreflight & { armed?: unknown }).armed !== true ? [{ shard: x.shard, error: "it did not record the deploy's arm token (an older runtime)" }] : [])) : []),
   ];
-  return { shards: outcomes.length, refusals, unchecked, ...deployed, complete: !!o.catalog && !o.shards?.length && unchecked.length === 0 };
+  return { shards: outcomes.length, refusals, unchecked, ...deployed, ...(plannerMismatch ? { plannerMismatch } : {}), complete: !!o.catalog && !o.shards?.length && unchecked.length === 0 };
 }
 
 /** Throws the guard's error for `report` (nothing when no `.e2ee()` refusal). */

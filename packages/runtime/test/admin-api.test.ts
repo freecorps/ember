@@ -1,6 +1,7 @@
 // Admin endpoints added for the Ember Dashboard (admin-api.ts; docs/design/contracts.md "Dashboard").
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { E2EE_PLANNER_VERSION } from "@freecorps/ember-server";
 import { ADMIN_API_LEVEL, ADMIN_FEATURES, handleAdminApi, type AdminDeps } from "../src/admin-api.ts";
 
 const call = (path: string, init: RequestInit & { token?: string | null } = {}) => {
@@ -42,6 +43,61 @@ describe("GET /api/_ember/capabilities", () => {
     // Without the binding: null (nothing to pin to; `ember mcp` refuses such a deployment).
     const bare = await handleAdminApi(new Request(url), url, { ...deps, env: {} } as AdminDeps);
     expect(((await bare!.json()) as { version: unknown }).version).toBeNull();
+  });
+
+  it("#203: e2eePlannerVersion; GET shards pages global:main's catalog over every kind; preflight takes an arm token only with a flag", async () => {
+    const dir: Record<string, string[]> = { org: ["org:a", "org:b", "org:c"], team: ["team:x"] };
+    const calls: Array<{ kind: string; cursor: string | null | undefined; limit: number | undefined }> = [];
+    const preflights: unknown[][] = [];
+    const deps = {
+      config: { schema: { manifest: { version: "v", tables: {}, shards: { org: {}, team: {}, global: {} } } } },
+      env: {},
+      validShard: (s: string) => /^[^:]+:.+$/.test(s),
+      stub: () => ({
+        shardDirectory: async (kind: string, o: { cursor?: string | null; limit?: number } = {}) => {
+          calls.push({ kind, cursor: o.cursor, limit: o.limit });
+          const all = dir[kind] ?? [];
+          const at = o.cursor ? Number(o.cursor) : 0;
+          const n = Math.min(o.limit ?? 1000, 2);
+          return { shards: all.slice(at, at + n).map((shard) => ({ shard, kind, key: shard.split(":")[1]!, registeredAt: 1 })), next: at + n < all.length ? String(at + n) : null };
+        },
+        preflight: async (...a: unknown[]) => (preflights.push(a), { shard: a[0], schemaVersion: null, refused: null, result: { status: "ok" }, ...(a[3] ? { armed: true } : {}) }),
+      }),
+      json: (b: unknown, status = 200) => new Response(JSON.stringify(b), { status }),
+      error: (status: number, code: string, message: string) => new Response(JSON.stringify({ ok: false, error: { code, message } }), { status }),
+    } as unknown as AdminDeps;
+    const get = async (path: string) => {
+      const url = new URL(`http://ember${path}`);
+      const res = (await handleAdminApi(new Request(url), url, deps))!;
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    expect((await get("/api/_ember/capabilities")).body.e2eePlannerVersion).toBe(E2EE_PLANNER_VERSION);
+    // Every kind (global left out), page after page: the cursor names the kind and that kind's own cursor.
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 10; i++) {
+      const r = await get(`/api/_ember/shards?limit=2${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+      expect(r.status).toBe(200);
+      seen.push(...r.body.shards.map((x: { shard: string }) => x.shard));
+      cursor = r.body.next;
+      if (cursor === null) break;
+    }
+    expect(seen).toEqual(["org:a", "org:b", "org:c", "team:x"]);
+    expect(calls.every((c) => c.kind !== "global")).toBe(true);
+    expect((await get("/api/_ember/shards?kind=team")).body.shards.map((x: { shard: string }) => x.shard)).toEqual(["team:x"]);
+    for (const bad of ["kind=global", "kind=nope", "limit=0", "limit=5000", "cursor=9.x", "cursor=zz"]) expect((await get(`/api/_ember/shards?${bad}`)).status, bad).toBe(400);
+    // preflight: `arm` only as a token, and only with a relaxing flag.
+    const post = async (body: unknown) => {
+      const url = new URL("http://ember/api/_ember/preflight");
+      const res = (await handleAdminApi(new Request(url, { method: "POST", body: JSON.stringify(body) }), url, deps))!;
+      return { status: res.status, body: (await res.json()) as any };
+    };
+    const schema = { version: "a".repeat(64), tables: {} };
+    const token = "QXJtLXRva2VuLWZvci0yMDM";
+    const ok = await post({ shard: "org:a", schema, e2eeAllow: { downgrade: true }, arm: token });
+    expect(ok.body.value).toMatchObject({ armed: true, e2eePlannerVersion: E2EE_PLANNER_VERSION });
+    expect(preflights.at(-1)).toEqual(["org:a", schema, { downgrade: true }, token]);
+    for (const bad of [{ arm: token }, { e2eeAllow: {}, arm: token }, { e2eeAllow: { downgrade: true }, arm: "short" }, { e2eeAllow: { downgrade: true }, arm: 7 }]) expect((await post({ shard: "org:a", schema, ...bad })).status).toBe(400);
   });
 
   it("every listed GET feature answers (no listed endpoint is a 404)", async () => {

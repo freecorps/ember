@@ -10,7 +10,7 @@
  */
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { makeIdMicros } from "@freecorps/ember-server";
+import { E2EE_PLANNER_VERSION, makeIdMicros } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { openEnvelope, sealEnvelope } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
@@ -235,5 +235,29 @@ describe("ember deploy: the .e2ee() guard asks a real shard", () => {
     expect((await e2eeDeployGuard({ ...o, e2eeAllow: { downgrade: true } })).refusals).toEqual([]);
     // Nothing was written by asking: the shard still runs its schema, the documents are there.
     expect((await sql(`SELECT count(*) AS c FROM "vault"`))[0]).toEqual({ c: 3 });
+
+    // #203: the shard registered in global:main's catalog before its first mutation (an `.e2ee()` schema): the guard
+    // finds it there with no registry at all, and with the flag it records the deploy's arm token (the allowance binds
+    // to the shards checked); a runtime whose planner is not this CLI's is not trusted with the flag.
+    const listed = (await (await SELF.fetch(`${BASE}/api/_ember/shards`, { headers: { authorization: "Bearer admin-secret" } })).json()) as { ok: boolean; shards: Array<{ shard: string }>; next: string | null };
+    expect(listed.ok).toBe(true);
+    expect(listed.shards.map((x) => x.shard)).toContain(SHARD);
+    expect(listed.next).toBeNull();
+    const caps = (await (await SELF.fetch(`${BASE}/api/_ember/capabilities`, { headers: { authorization: "Bearer admin-secret" } })).json()) as { e2eePlannerVersion?: number; features: string[] };
+    expect(caps.e2eePlannerVersion).toBe(E2EE_PLANNER_VERSION);
+    expect(caps.features).toEqual(expect.arrayContaining(["shards", "preflight/arm"]));
+    const token = "QXJtLXRva2VuLWZvci0yMDM";
+    const { shards: _only, ...noFilter } = o;
+    void _only;
+    const armed = await e2eeDeployGuard({ ...noFilter, e2eeAllow: { downgrade: true }, arm: token, plannerVersion: E2EE_PLANNER_VERSION, directory: true });
+    expect(armed).toMatchObject({ refusals: [], unchecked: [] });
+    expect(armed.shards).toBeGreaterThanOrEqual(2);
+    expect((await sql<{ v: string }>(`SELECT v FROM "_ember_rt_meta" WHERE k = ?`, "e2ee_allow_armed"))[0]?.v).toBe(token);
+    // A refused plan records nothing (`--allow-e2ee-migration` does not relax a downgrade).
+    const other = "T3RoZXItdG9rZW4tZm9yLTIwMw";
+    await e2eeDeployGuard({ ...noFilter, e2eeAllow: { migration: true }, arm: other, plannerVersion: E2EE_PLANNER_VERSION, directory: true });
+    expect((await sql<{ v: string }>(`SELECT v FROM "_ember_rt_meta" WHERE k = ?`, "e2ee_allow_armed"))[0]?.v).toBe(token);
+    const stale = await e2eeDeployGuard({ ...noFilter, e2eeAllow: { downgrade: true }, arm: token, plannerVersion: E2EE_PLANNER_VERSION + 1, directory: true });
+    expect(stale.unchecked).toEqual([{ shard: "*", error: expect.stringContaining(`this CLI's is ${E2EE_PLANNER_VERSION + 1}`) }]);
   });
 });

@@ -30,22 +30,36 @@ const prebuilt = (schemaVersion: string, e2ee = true): NonNullable<DeployOptions
 
 type Kind = "downgrade" | "field" | "encrypt" | "remove";
 /** `version`: the Worker version the capabilities call reports (default `v0`, the fake account's active one; null: none). */
-type Caps = { e2ee?: boolean; down?: boolean; disabled?: boolean; failShard?: string; version?: string | null };
+/**
+ * #203: `planner` (the `e2eePlannerVersion` it reports; null: none, an older runtime), `directory` (global:main's own
+ * catalog, `GET /api/_ember/shards`; `directoryDown`: it fails), `noArm` (a preflight that never records the token).
+ */
+type Caps = { e2ee?: boolean; down?: boolean; disabled?: boolean; failShard?: string; version?: string | null; planner?: number | null; directory?: string[]; directoryDown?: boolean; noArm?: boolean };
 /**
  * The Worker's admin API: `org:acme` refuses with `kind` unless the flag that relaxes it was sent. `caps`: what the
  * capabilities endpoint says (`e2ee`: the deployed schema has `.e2ee()`; `down`: it answers 503).
  */
 function runtime(kind: Kind | null, caps: Caps = {}) {
-  const asked: Array<{ shard: string; e2eeAllow?: { migration?: boolean; downgrade?: boolean }; pin?: string | null }> = [];
+  const asked: Array<{ shard: string; e2eeAllow?: { migration?: boolean; downgrade?: boolean }; pin?: string | null; arm?: string }> = [];
   const seen = { capabilities: 0 };
   const handle = async (url: URL, init?: RequestInit): Promise<Response> => {
     const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
     if (url.pathname === "/api/_ember/capabilities") seen.capabilities++;
     if (caps.disabled) return new Response(JSON.stringify({ ok: false, error: { code: "admin_disabled", message: "no token" } }), { status: 403 });
-    if (url.pathname === "/api/_ember/capabilities") return caps.down ? new Response("unavailable", { status: 503 }) : json({ ok: true, level: 11, features: ["preflight"], ...(caps.e2ee !== undefined ? { e2ee: caps.e2ee } : {}), ...(caps.version === null ? {} : { version: caps.version ?? "v0" }) });
+    if (url.pathname === "/api/_ember/capabilities")
+      return caps.down
+        ? new Response("unavailable", { status: 503 })
+        : json({ ok: true, level: 19, features: ["preflight", "shards", "preflight/arm"], ...(caps.e2ee !== undefined ? { e2ee: caps.e2ee } : {}), ...(caps.version === null ? {} : { version: caps.version ?? "v0" }), ...(caps.planner === null ? {} : { e2eePlannerVersion: caps.planner ?? 1 }) });
+    if (url.pathname === "/api/_ember/shards") {
+      if (caps.directoryDown) return new Response("global:main unavailable", { status: 500 });
+      // Two pages: one shard each, to walk the cursor.
+      const all = (caps.directory ?? []).map((shard) => ({ shard, kind: shard.split(":")[0], key: shard.split(":")[1], registeredAt: 1 }));
+      const at = Number(url.searchParams.get("cursor") ?? "0");
+      return json({ ok: true, shards: all.slice(at, at + 1), next: at + 1 < all.length ? String(at + 1) : null });
+    }
     if (url.pathname !== "/api/_ember/preflight") return new Response("not found", { status: 404 });
-    const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string }; e2eeAllow?: { migration?: boolean; downgrade?: boolean } };
-    asked.push({ shard: body.shard, ...(body.e2eeAllow ? { e2eeAllow: body.e2eeAllow } : {}), pin: new Headers(init?.headers).get("cloudflare-workers-version-overrides") });
+    const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string }; e2eeAllow?: { migration?: boolean; downgrade?: boolean }; arm?: string };
+    asked.push({ shard: body.shard, ...(body.e2eeAllow ? { e2eeAllow: body.e2eeAllow } : {}), pin: new Headers(init?.headers).get("cloudflare-workers-version-overrides"), ...(body.arm ? { arm: body.arm } : {}) });
     if (body.shard === caps.failShard) return new Response("shard unavailable", { status: 500 });
     const relaxed = kind === "downgrade" ? body.e2eeAllow?.downgrade : kind === "field" ? body.e2eeAllow?.migration : false;
     const reason =
@@ -60,7 +74,15 @@ function runtime(kind: Kind | null, caps: Caps = {}) {
     const steps = kind && body.shard === "org:acme" ? [refused ? { op: "refuse", table: "messages", field: "_e2ee", e2ee: kind, reason } : { op: "noop", table: "messages", field: "_e2ee", e2ee: kind, reason: `allowed: ${reason}` }] : [];
     return json({
       ok: true,
-      value: { shard: body.shard, schemaVersion: S1, refused: null, runtime: null, deployedVersion: S1, result: { status: refused ? "refused" : "ok", fromVersion: S1, toVersion: body.schema.version, changed: true, steps, staged: [], conversions: [] } },
+      value: {
+        shard: body.shard,
+        schemaVersion: S1,
+        refused: null,
+        runtime: null,
+        deployedVersion: S1,
+        result: { status: refused ? "refused" : "ok", fromVersion: S1, toVersion: body.schema.version, changed: true, steps, staged: [], conversions: [] },
+        ...(body.arm ? { armed: !refused && !caps.noArm } : {}),
+      },
     });
   };
   return { asked, handle, caps, seen };
@@ -126,7 +148,13 @@ describe("ember deploy: the .e2ee() guard", () => {
     const r = await t.go(S2, { adminToken: "tok", allowE2eeDowngrade: true });
     expect(r.e2ee).toMatchObject({ shards: 3, refusals: [], unchecked: [] });
     expect(t.rt.asked.every((a) => a.e2eeAllow?.downgrade === true)).toBe(true);
-    expect(t.allowVar(from)).toEqual({ type: "plain_text", name: "EMBER_E2EE_ALLOW", text: `${S2}:downgrade` });
+    // Bound to the schema version and to the shards the guard checked: each recorded this deploy's arm token.
+    const allow = t.allowVar(from)!;
+    expect(allow).toMatchObject({ type: "plain_text", name: "EMBER_E2EE_ALLOW" });
+    const token = allow.text!.split(":")[2]!;
+    expect(allow.text).toBe(`${S2}:downgrade:${token}`);
+    expect(token).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(t.rt.asked.every((a) => a.arm === token)).toBe(true);
     expect(t.lines).toContain("  e2ee: 3 shard(s) accept the .e2ee() changes (--allow-e2ee-downgrade)");
   });
 
@@ -173,7 +201,7 @@ describe("ember deploy: the .e2ee() guard", () => {
     delete t.rt.caps.failShard;
     const from = t.cf.calls.length;
     await t.go(S2, { adminToken: "tok", allowE2eeDowngrade: true });
-    expect(t.allowVar(from)?.text).toBe(`${S2}:downgrade`);
+    expect(t.allowVar(from)?.text).toMatch(new RegExp(`^${S2}:downgrade:[A-Za-z0-9_-]{22}$`));
   });
 
   it("CodeRabbit advisory (a): a relaxing flag with no shard checkable (no token, runtime down) stops before upload", async () => {
@@ -207,7 +235,7 @@ describe("ember deploy: the .e2ee() guard", () => {
     expect((err as Error).message).toContain("To deploy it anyway: ember deploy --env prod --allow-e2ee-migration");
     const from = t.cf.calls.length;
     await t.go(S2, { adminToken: "tok", allowE2eeMigration: true });
-    expect(t.allowVar(from)?.text).toBe(`${S2}:migration`);
+    expect(t.allowVar(from)?.text).toMatch(new RegExp(`^${S2}:migration:[A-Za-z0-9_-]{22}$`));
   });
 
   it("documents still in clear for a required table: refused, no flag can deploy it (migrate --direction encrypt first)", async () => {
@@ -428,7 +456,66 @@ describe("round 7: an allowance only after a complete guard, bound to the Worker
       ["global:main", 'ember-chat-prod="v0"'],
       ["org:acme", 'ember-chat-prod="v0"'],
     ]);
-    expect(t.allowVar(from)?.text).toBe(`${S2}:downgrade`);
+    expect(t.allowVar(from)?.text).toMatch(new RegExp(`^${S2}:downgrade:[A-Za-z0-9_-]{22}$`));
   });
 });
 
+
+describe("#203: the deploy guard's shard set, the allowance bound to it, and the planner it trusts", () => {
+  it("global:main's own catalog is unioned with the registry's: a shard only there is asked and armed", async () => {
+    const t = setup("downgrade", { directory: ["org:acme", "org:gamma"] });
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme", "org:beta");
+    t.rt.asked.length = 0;
+    const from = t.cf.calls.length;
+    const r = await t.go(S2, { adminToken: "tok", allowE2eeDowngrade: true });
+    expect(t.rt.asked.map((a) => a.shard).sort()).toEqual(["global:main", "org:acme", "org:beta", "org:gamma"]);
+    expect(r.e2ee).toMatchObject({ shards: 4, unchecked: [] });
+    const token = t.allowVar(from)!.text!.split(":")[2];
+    expect(t.rt.asked.every((a) => a.arm === token)).toBe(true);
+  });
+
+  it("with a relaxing flag, a catalog global:main cannot serve fails closed (nothing uploaded); without one, a warning", async () => {
+    const t = setup("downgrade", { directoryDown: true });
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme");
+    const before = t.cf.calls.length;
+    const err = (await t.go(S2, { adminToken: "tok", allowE2eeDowngrade: true }).catch((e: unknown) => e)) as E2eeCoverageError;
+    expect(err).toBeInstanceOf(E2eeCoverageError);
+    expect(err.unchecked).toEqual([{ shard: "*", error: expect.stringContaining("global:main's shard catalog could not be read") }]);
+    expect(t.uploads(before)).toEqual([]);
+    const plain = setup(null, { directoryDown: true });
+    await plain.go(S1, { adminToken: "tok" });
+    await plain.go(S2, { adminToken: "tok" });
+    expect(plain.lines.some((l) => l.includes("global:main's shard catalog could not be read") && l.includes("only the registry's shards are asked"))).toBe(true);
+  });
+
+  it("a runtime whose E2EE planner is not this CLI's: with a flag nothing is trusted (E2eeCoverageError), without one a warning", async () => {
+    for (const planner of [null, 0, 2]) {
+      const t = setup("downgrade", { planner });
+      await t.go(S1, { adminToken: "tok" });
+      await t.catalog("org:acme");
+      t.rt.asked.length = 0;
+      const before = t.cf.calls.length;
+      const err = (await t.go(S2, { adminToken: "tok", allowE2eeDowngrade: true }).catch((e: unknown) => e)) as E2eeCoverageError;
+      expect(err).toBeInstanceOf(E2eeCoverageError);
+      expect(err.unchecked[0]!.error).toContain(planner === null ? "older (it reports no e2eePlannerVersion)" : `version ${planner}`);
+      expect(t.rt.asked).toEqual([]);
+      expect(t.uploads(before)).toEqual([]);
+    }
+    const t = setup(null, { planner: null });
+    await t.go(S1, { adminToken: "tok" });
+    await t.go(S2, { adminToken: "tok" });
+    expect(t.lines.some((l) => l.startsWith("  warning: e2ee deploy guard: the deployed runtime's E2EE planner is older"))).toBe(true);
+  });
+
+  it("a shard that plans ok but does not record the arm token (an older runtime) is unchecked: the flag stops", async () => {
+    const t = setup("downgrade", { noArm: true });
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme");
+    const err = (await t.go(S2, { adminToken: "tok", allowE2eeDowngrade: true }).catch((e: unknown) => e)) as E2eeCoverageError;
+    expect(err).toBeInstanceOf(E2eeCoverageError);
+    expect(err.unchecked.map((u) => u.shard).sort()).toEqual(["global:main", "org:acme"]);
+    expect(err.unchecked[0]!.error).toContain("did not record the deploy's arm token");
+  });
+});

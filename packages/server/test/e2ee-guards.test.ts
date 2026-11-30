@@ -6,7 +6,7 @@
 import { describe, expect, test } from "vitest";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import { createEngine, defineSchema, FileStore, defineTable, mutationGeneric, v, type E2eeEnvelope, type MutationCtx, type SchemaDefinition } from "../src/index.ts";
-import { E2EE_RELAXED_BY, formatE2eeAllow, parseE2eeAllow, planMigration, type E2eeAllow, type MigrationStep } from "../src/migrate.ts";
+import { E2EE_PLANNER_VERSION, E2EE_RELAXED_BY, formatE2eeAllow, isE2eeArmToken, parseE2eeAllow, planMigration, type E2eeAllow, type MigrationStep } from "../src/migrate.ts";
 
 const T0 = 1_700_000_000_000;
 const scope = { kind: "mailbox", field: "mailboxId" } as const;
@@ -241,6 +241,21 @@ describe("EMBER_E2EE_ALLOW: bound to the schema version it was given for", () =>
     for (const bad of [undefined, 3, "", "zz:downgrade", `${v1}:`, `${v1}:everything`, `${v1}:downgrade,x`, `${v1}`]) expect(parseE2eeAllow(bad)).toBeUndefined();
     // A version the shard would read as "no flag" is caught where the deploy writes it.
     for (const bad of ["sha256-abc", "AB".repeat(32), "abc"]) expect(() => formatE2eeAllow(bad, { downgrade: true })).toThrow(/not a manifest hash/);
+  });
+
+  test("#203: a flag twice is malformed; the arm token binds it to the shards the deploy checked", () => {
+    const v1 = "ab".repeat(32);
+    const token = "Q2hlY2tlZC1zaGFyZHMtMQ";
+    // Each flag at most once (`migration,migration` used to parse as `migration`).
+    for (const bad of [`${v1}:migration,migration`, `${v1}:downgrade,downgrade`, `${v1}:migration,downgrade,migration`, `${v1}:migration:`, `${v1}:migration:short`, `${v1}:migration:${"x".repeat(65)}`, `${v1}:migration:${token}:more`, `${v1}:migration:tok/en+tok/en+tok/en+`])
+      expect(parseE2eeAllow(bad), bad).toBeUndefined();
+    expect(formatE2eeAllow(v1, { migration: true }, token)).toBe(`${v1}:migration:${token}`);
+    expect(parseE2eeAllow(formatE2eeAllow(v1, { migration: true, downgrade: true }, token))).toEqual({ version: v1, migration: true, downgrade: true, token });
+    // Older CLIs send no token: still bound to the version alone.
+    expect(parseE2eeAllow(`${v1}:downgrade`)).toEqual({ version: v1, downgrade: true });
+    expect(() => formatE2eeAllow(v1, { downgrade: true }, "bad token")).toThrow(/arm token/);
+    expect(isE2eeArmToken(token)).toBe(true);
+    expect(E2EE_PLANNER_VERSION).toBeGreaterThanOrEqual(1);
   });
 
   test("the engine relaxes only while migrating to that version", () => {
