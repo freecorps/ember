@@ -133,7 +133,7 @@ import {
   type KtSubmission,
   type KtWitnessPolicy,
 } from "./core.ts";
-import { isWitnessCosig, isWitnessId, KT_COSIG_MAX_AGE_MS, KT_COSIG_MAX_SKEW_MS, sameKey, type SignedSth, type WitnessCosig } from "./sth.ts";
+import { isWitnessCosig, isWitnessId, KT_COSIG_MAX_AGE_MS, KT_COSIG_MAX_SKEW_MS, sameKey, sameSth, type SignedSth, type WitnessCosig } from "./sth.ts";
 import type { MapEntry, SmtNode, SmtStore } from "./smt.ts";
 import { httpWitness, KT_LEGACY_GRACE_MS, ktWitnessTimeoutMs, type KeyTransparencyWitness } from "./witness.ts";
 
@@ -989,15 +989,6 @@ type RelayOutcome = {
   /** Whether the witness holds this log's current head (even when a policy mismatch reports `config`). */
   caughtUp?: boolean;
 };
-
-/** Two STHs state the same head (size, roots, time, log key; the signature aside: a hybrid one is randomized). */
-const sameStatement = (x: SignedSth, y: SignedSth): boolean =>
-  x.treeSize === y.treeSize &&
-  x.timestamp === y.timestamp &&
-  constantTimeEqual(x.logRoot, y.logRoot) &&
-  constantTimeEqual(x.mapRoot, y.mapRoot) &&
-  x.logKey.suite === y.logKey.suite &&
-  constantTimeEqual(x.logKey.publicKey, y.logKey.publicKey);
 
 /** Whether the batch would block this org reset now (its log holds the replaced generation blocked midway). */
 function heldResetRefused(ctx: KtCtx, logId: string, entity: string, link: ParsedLink): boolean {
@@ -1857,7 +1848,7 @@ async function relayTo(c: RelayCtx, root: RootConfig, cfg: KtConfig, wr: KtWitne
       // A witness ahead of this log, or holding another head at its size, is a divergence (a restored database, a
       // fork): an error in `kt.status`, never "caught up".
       const mine = (await c.runQuery("kt:sth", { logId })) as SignedSth | null;
-      const diverged = theirs ? (!mine || theirs.treeSize > mine.treeSize ? "ahead" : theirs.treeSize === mine.treeSize && !sameStatement(theirs, mine) ? "equivocation" : null) : null;
+      const diverged = theirs ? (!mine || theirs.treeSize > mine.treeSize ? "ahead" : theirs.treeSize === mine.treeSize && !sameSth(theirs, mine) ? "equivocation" : null) : null;
       outcome = diverged ? { status: "diverged", reason: diverged, witnessSize: size, ...seen } : { status: "backlog", witnessSize: size, ...seen };
       // This witness's own bounds: each submission is composed under them (never under another witness's), and one
       // epoch alone over them is never sent (it would be refused again and again). ONE policy for the packing and the
@@ -1904,7 +1895,8 @@ async function relayTo(c: RelayCtx, root: RootConfig, cfg: KtConfig, wr: KtWitne
         }
         // It acknowledged ANOTHER statement than the one submitted (at its size, or beyond it): a divergence, never
         // progress, and its cosignature (of that other head) is never kept for this log's.
-        if (!sameStatement(r.sth, sub.sth)) {
+        // (`sameSth`: the same log id, size, roots, time and log key; the signature aside, a hybrid one is randomized.)
+        if (!sameSth(r.sth, sub.sth)) {
           outcome = next >= sub.sth.treeSize ? { status: "diverged", reason: next > sub.sth.treeSize ? "ahead" : "equivocation", witnessSize: next, ...seen } : { status: "refused", code: "KtWitnessRequired", reason: "stale", witnessSize: next, ...seen };
           cosig = undefined;
           break;

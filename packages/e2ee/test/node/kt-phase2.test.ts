@@ -991,3 +991,25 @@ describe("the review of PR #208, seventh round (the component)", () => {
     expect((await proofOf(w, "ana")).cosigs).toBeUndefined();
   }, 60_000);
 });
+
+describe("the review of PR #208, eighth round (the component)", () => {
+  it("a witness acknowledging the submitted statement under ANOTHER log id is a divergence, never progress", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: "https://w1.test/v1", key: pub(k1) }] }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const W = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => w.t.now(), idpKeys, witnessId: "w1", witnessKey: signer(k1) });
+    const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
+    let forged = 0;
+    vi.stubGlobal("fetch", async (u: string, init?: RequestInit) => {
+      if (!new URL(u).pathname.endsWith("/submit")) return h(new Request(u, init));
+      // The very statement submitted (size, roots, time, key), only its log id changed, cosigned by the witness.
+      const sth = { ...bodyOf(init)!.sth, logId: "org:other" };
+      forged++;
+      return new Response(encodeJson({ ok: true, sth, cosig: signWitnessCosig(sth, { witnessId: "w1", key: signer(k1), timestamp: w.t.now() }) }), { status: 200, headers: { "content-type": "application/json" } });
+    });
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    expect(forged).toBeGreaterThan(0);
+    expect((await status(w)).relay).toMatchObject({ status: "diverged", reason: "equivocation" });
+    expect(((await w.t.query(w.api.kt.userProof, { userId: "ana" }, GLOBAL)) as KtProofBundle).cosigs).toBeUndefined();
+  }, 60_000);
+});
