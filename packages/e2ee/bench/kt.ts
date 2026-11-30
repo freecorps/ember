@@ -4,6 +4,9 @@
 // proof bytes, microseconds). The dev laptop is modest: run it under the heavy lock (AGENTS.md).
 //
 //   bun --conditions=@freecorps/ember-source packages/e2ee/bench/kt.ts [1000,10000,100000]
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { utf8 } from "../src/crypto/bytes.ts";
 import { sha256 } from "../src/crypto/hkdf.ts";
 import { merkleLeafHash, MemoryMerkleTree, verifyMerkleConsistency, verifyMerkleInclusion } from "../src/kt/merkle.ts";
@@ -55,8 +58,18 @@ export function ktTable(sizes: readonly number[]): string[] {
   return rows;
 }
 
+/** Whether this file is the entry script: the resolved real paths compared (not a basename: another `kt.ts` that imports it is not). */
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
 // Run directly (not when imported by bench/crypto.ts).
-if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop()!)) {
+if (isMain) {
   const sizes = (process.argv[2] ?? "1000,10000,100000").split(",").map(Number);
   console.log(`Key Transparency micro-benchmark (${typeof Bun !== "undefined" ? `Bun ${Bun.version}` : `Node ${process.version}`}, ${ITER} checks each)\n`);
   console.log(ktTable(sizes).join("\n"));
