@@ -18,4 +18,5 @@ setEmailZeroAccess(zeroAccessInbound());
 export default defineApp({ channels: { "e2ee-pair:*": pairingChannel() } })
   .use(e2eeComponent)
   .use(workpool, { name: "e2eeMigrations" })
-  .use(email, { config: { zeroAccess: { key: createFunctionHandle(internal.mail.zeroKey) } } });
+  // requireSealed: a mailbox with no key row is refused, never stored in clear (this app has no plaintext mailboxes).
+  .use(email, { config: { zeroAccess: { key: createFunctionHandle(internal.mail.zeroKey), requireSealed: true } } });

@@ -262,11 +262,12 @@ What it does:
 Opt-in (an optional peer dependency on `@freecorps/ember-e2ee`; nothing of it loads otherwise). With
 `config.zeroAccess.key` (an app query: `{ mailbox }` → the scope's public key `{ scope, epoch, wkm, publicKey }`, or
 null) and the sealer registered in the Worker's entry, every inbound message for such a mailbox is sealed **before
-anything is stored**. `null` means "this mailbox is plaintext": the body, and the raw mail and attachments when
-enabled, take the ordinary storage path. The component cannot tell a deliberate plaintext mailbox from a key lookup
-that wrongly answered `null`, so a mailbox that must be sealed should never have `key` return `null`: throw instead.
-A key query that throws fails the delivery before anything is stored, and a returned key whose sealing fails (no
-sealer, no files bucket, a sealer error) rejects the message ("Mailbox unavailable"), never stored in clear:
+anything is stored**. `{ sealed: false }` is the app's explicit "this mailbox is plaintext": the body, and the raw
+mail and attachments when enabled, take the ordinary storage path. `null` ("no key") is plaintext too, unless the
+install sets `requireSealed: true`: then it is refused, so a mailbox whose key row is missing (or a lookup that
+wrongly answered `null`) never lands in clear, and a mixed install names its plaintext mailboxes with
+`{ sealed: false }`. A key query that throws, an answer of another shape, and a returned key whose sealing fails (no
+sealer, no files bucket, a sealer error) all reject the message ("Mailbox unavailable"), never stored in clear:
 
 ```ts
 // ember/ember.config.ts: the sealer is code, so it is registered, not configured (at module scope: the entry
@@ -274,7 +275,7 @@ sealer, no files bucket, a sealer error) rejects the message ("Mailbox unavailab
 import { setEmailZeroAccess } from "@freecorps/ember-email";
 import { zeroAccessInbound } from "@freecorps/ember-email/e2ee";
 setEmailZeroAccess(zeroAccessInbound());
-defineApp().use(email, { config: { zeroAccess: { key: createFunctionHandle(internal.mail.zeroAccessKey) } } });
+defineApp().use(email, { config: { zeroAccess: { key: createFunctionHandle(internal.mail.zeroAccessKey), requireSealed: true } } });
 ```
 
 - The `.eml` and each attachment become encrypted files (`@freecorps/ember-e2ee/files`, a File DEK each); subject, text,
