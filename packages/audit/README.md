@@ -77,6 +77,11 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > `"delete"` removes the table's rows. It runs on the shard you call it on (`lib.redactTable`, batches of up to 1500),
 > then over the install's R2 archives (`lib.scrubArchives`: each archive holding the table's rows is rewritten, or
 > removed when it is left empty and the bucket has `delete`). Purge every shard before the archives.
+>
+> Purges and archiving run safely side by side: an archive written from rows read before a purge of its shard is
+> written again from the purged rows before they are deleted (the purge generation, `purgeGen` in the object's
+> metadata), and two purges of different tables over one archive take turns (a lease per archive, and R2's
+> conditional `put` on the etag read, so neither brings back what the other removed).
 
 ## Reading
 

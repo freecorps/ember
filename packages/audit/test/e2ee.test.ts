@@ -6,7 +6,7 @@ import { anyComponents } from "@freecorps/ember-server";
 import { encodeJson } from "@freecorps/ember-values";
 import { emberTest } from "@freecorps/ember-testing";
 import { describe, expect, test } from "vitest";
-import { Audit, audit, auditDiff, auditTriggers, e2eeAuditRedactor, gunzipNdjson, REDACTED, type AuditEntry } from "../src/index.ts";
+import { Audit, audit, auditDiff, auditTriggers, e2eeAuditRedactor, gunzipNdjson, gzipNdjson, REDACTED, type AuditEntry } from "../src/index.ts";
 import { memoryBucket } from "./fakes.ts";
 
 /** An envelope as the server sees one (structure only: the server never decrypts). */
@@ -129,9 +129,9 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
       }),
     },
   };
-  function purgeSetup() {
-    const bucket = memoryBucket();
-    const ember = emberTest({ schema, modules: purgeModules, app: defineApp().use(audit, { config: { retainDays: 1 } }), triggers, env: { EMBER_FILES: bucket } });
+  function purgeSetup(o: { conditional?: boolean; wrap?: (b: ReturnType<typeof memoryBucket>) => unknown } = {}) {
+    const bucket = memoryBucket({ ...(o.conditional !== undefined ? { conditional: o.conditional } : {}) });
+    const ember = emberTest({ schema, modules: purgeModules, app: defineApp().use(audit, { config: { retainDays: 1 } }), triggers, env: { EMBER_FILES: o.wrap ? o.wrap(bucket) : bucket } });
     const rows = async () => ((await ember.query(unsafeRef<"query">("read:list"), {})) as { page: AuditEntry[] }).page;
     const internal = (name: string, args: unknown = {}) => (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, "global:main");
     const archived = async () => {
@@ -232,6 +232,143 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     await expect(log.purgeTable(ctx as never, { table: "mail", mode: "redact" })).rejects.toThrow(/redactTable of mail is not done but returned no cursor/);
     const shardDone = { runMutation: async () => ({ ...page, done: true }), runAction: async () => page, runQuery: async () => null };
     await expect(log.purgeTable(shardDone as never, { table: "mail", mode: "redact", archives: true })).rejects.toThrow(/scrubArchives of mail is not done but returned no cursor/);
+  });
+
+  test("#207: a purge between the archive's read of its rows and its put leaves no pre-purge plaintext in R2", async () => {
+    let purge: (() => Promise<unknown>) | null = null;
+    let raced = 0;
+    const { ember, bucket, rows, internal, archived } = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        delete: b.delete.bind(b),
+        // The archive read its rows (in clear) and is about to write them: the whole purge (rows, then archives) runs
+        // now, finds no object to scrub, and finishes first.
+        put: async (k: string, body: Uint8Array, opts: never) => {
+          const p = purge;
+          purge = null;
+          if (p) {
+            raced++;
+            await p();
+          }
+          return b.put(k, body, opts);
+        },
+      }),
+    });
+    for (let i = 0; i < 3; i++) await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: `m${i}`, secret: `SALARY-${i}` });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-OTHER" });
+    await ember.advance(2 * DAY);
+    purge = () => ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "redact", archives: true });
+    const r = (await internal("archive")) as { archived: number; deleted: number; skippedPut: boolean };
+    expect(raced).toBe(1);
+    // The snapshot written over the purge was replaced by the rows as the purge left them before any row was deleted.
+    expect(r).toMatchObject({ archived: 4, deleted: 4, skippedPut: false });
+    expect(await rows()).toEqual([]);
+    expect(bucket.objects.size).toBe(1);
+    const all = await archived();
+    expect(all).toHaveLength(4);
+    expect(encodeJson(all.filter((x) => x.table === "mail"))).not.toMatch(/SALARY|aaaaaaaa/);
+    expect(encodeJson(all)).not.toContain("SALARY");
+    expect(encodeJson(all)).toContain("KEEP-OTHER");
+    expect([...bucket.objects.values()][0]!.customMetadata.purgeGen).toBe("1");
+  });
+
+  test("#207: a resumed archive whose object predates a purge writes it again before deleting the rows", async () => {
+    let crash = true;
+    const { ember, bucket, rows, internal, archived } = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        delete: b.delete.bind(b),
+        put: async (k: string, body: Uint8Array, opts: never) => {
+          const out = await b.put(k, body, opts);
+          if (crash) {
+            crash = false;
+            throw new Error("worker died after the write");
+          }
+          return out;
+        },
+      }),
+    });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m", secret: "SALARY-R" });
+    await ember.advance(2 * DAY);
+    await expect(internal("archive")).rejects.toThrow(/died/);
+    // The object (in clear) is there, the batch pending; only the shard is purged (`archives: false`).
+    expect(encodeJson(await archived())).toContain("SALARY-R");
+    await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "redact", archives: false });
+    expect(await internal("archive")).toMatchObject({ archived: 1, deleted: 1, skippedPut: false });
+    expect(await rows()).toEqual([]);
+    expect(bucket.objects.size).toBe(1);
+    expect(encodeJson(await archived())).not.toContain("SALARY");
+  });
+
+  for (const conditional of [true, false]) {
+    test(`#207: two purges of different tables over one mixed archive at once: both redactions stay (${conditional ? "conditional put + lease" : "lease alone"})`, async () => {
+      const { ember, bucket, internal, archived } = purgeSetup({
+        conditional,
+        wrap: (b) => ({
+          ...b,
+          head: b.head.bind(b),
+          list: b.list.bind(b),
+          put: b.put.bind(b),
+          delete: b.delete.bind(b),
+          // A slow read: without serialization both purges read the original archive before either writes.
+          get: async (k: string) => {
+            const o = await b.get(k);
+            await new Promise((r) => setTimeout(r, 30));
+            return o;
+          },
+        }),
+      });
+      await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m", secret: "SALARY-MAIL" });
+      await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o", secret: "SALARY-OTHER" });
+      await ember.advance(2 * DAY);
+      expect(await internal("archive")).toMatchObject({ archived: 2 });
+      expect(bucket.objects.size).toBe(1);
+      const [a, b] = await Promise.all([
+        internal("scrubArchives", { table: "mail", mode: "redact", fields: ["title"] }),
+        internal("scrubArchives", { table: "other", mode: "redact", fields: ["title"] }),
+      ]);
+      expect([a, b]).toEqual([expect.objectContaining({ rewritten: 1, rows: 1, done: true }), expect.objectContaining({ rewritten: 1, rows: 1, done: true })]);
+      const all = await archived();
+      expect(all).toHaveLength(2);
+      expect(encodeJson(all)).not.toContain("SALARY");
+      expect(all.every((x) => (x.diff as { title: unknown }).title !== undefined && encodeJson(x.diff).includes(REDACTED))).toBe(true);
+    });
+  }
+
+  test("#207: a scrub whose write loses to another writer (a scrub from another shard) reads again: both redactions stay", async () => {
+    let other = true;
+    const { ember, bucket, internal, archived } = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        list: b.list.bind(b),
+        put: b.put.bind(b),
+        delete: b.delete.bind(b),
+        // Right after this scrub read the archive, another shard's scrub (its own lease) redacts `other` in it.
+        get: async (k: string) => {
+          const o = await b.get(k);
+          if (o && other) {
+            other = false;
+            const rows = ((await gunzipNdjson(await o.arrayBuffer())) as AuditEntry[]).map((r) => (r.table === "other" ? { ...r, diff: { ...r.diff, title: { from: REDACTED, to: REDACTED } } } : r));
+            await b.put(k, await gzipNdjson(rows), { customMetadata: { ...o.customMetadata } } as never);
+          }
+          return o;
+        },
+      }),
+    });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m", secret: "SALARY-MAIL" });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o", secret: "SALARY-OTHER" });
+    await ember.advance(2 * DAY);
+    await internal("archive");
+    expect(await internal("scrubArchives", { table: "mail", mode: "redact", fields: ["title"] })).toMatchObject({ rewritten: 1, rows: 1 });
+    expect(bucket.conflicts).toBe(1);
+    expect(encodeJson(await archived())).not.toContain("SALARY");
   });
 
   test("a bucket without delete: an archive left empty is rewritten empty; app events (no table) cannot be targeted", async () => {

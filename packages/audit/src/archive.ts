@@ -5,13 +5,17 @@ import { decodeJson, encodeJson } from "@freecorps/ember-values";
 
 /** The R2 bucket binding, structurally (the part this package uses). */
 export interface R2BucketLike {
+  /**
+   * Writes an object. With `onlyIf.etagMatches` (R2's conditional put), only over the object of that etag: a write
+   * whose condition fails resolves to `null` and changes nothing (`scrubArchives` re-reads and tries again).
+   */
   put(
     key: string,
     value: ArrayBuffer | Uint8Array | string,
-    options?: { httpMetadata?: { contentType?: string; contentEncoding?: string }; customMetadata?: Record<string, string> },
+    options?: { httpMetadata?: { contentType?: string; contentEncoding?: string }; customMetadata?: Record<string, string>; onlyIf?: { etagMatches?: string } },
   ): Promise<unknown>;
-  head(key: string): Promise<{ key: string; size: number; customMetadata?: Record<string, string> } | null>;
-  get(key: string): Promise<{ body: ReadableStream<Uint8Array>; arrayBuffer(): Promise<ArrayBuffer> } | null>;
+  head(key: string): Promise<{ key: string; size: number; etag?: string; customMetadata?: Record<string, string> } | null>;
+  get(key: string): Promise<{ body: ReadableStream<Uint8Array>; etag?: string; customMetadata?: Record<string, string>; arrayBuffer(): Promise<ArrayBuffer> } | null>;
   list(options?: {
     prefix?: string;
     cursor?: string;
