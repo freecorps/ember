@@ -151,8 +151,14 @@ export const connect = action({
     const role = await org.runQuery(internal.mail.roleIn, {});
     if (!role.admin || role.orgId !== a.orgId) throw errors.NotOrgAdmin();
     const at = a.address.lastIndexOf("@");
-    if (at < 1) throw errors.DomainUnverified();
-    if ((await ctx.runQuery(internal.mail.verifiedOwner, { domain: domainOf(a.address.slice(at + 1)) })) !== a.orgId) throw errors.DomainUnverified();
+    let domain: string;
+    try {
+      if (at < 1) throw new Error("no domain");
+      domain = domainOf(a.address.slice(at + 1));
+    } catch {
+      throw errors.DomainUnverified();
+    }
+    if ((await ctx.runQuery(internal.mail.verifiedOwner, { domain })) !== a.orgId) throw errors.DomainUnverified();
     const cur = await org.runQuery(internal.mail.orgScopeKey, {});
     const kem = a.wkm === "hpke-x25519-mlkem768" ? "x-wing" : "x25519";
     const same = !!cur && cur.epoch === a.epoch && cur.kem === kem && cur.publicKey.length === a.publicKey.length && cur.publicKey.every((b, i) => b === a.publicKey[i]);
