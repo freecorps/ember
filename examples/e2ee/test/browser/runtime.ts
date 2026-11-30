@@ -68,6 +68,8 @@ export async function front(runtime: Runtime, files: Map<string, [string, Uint8A
     up.on("error", () => rs.writeHead(502).end());
     rq.pipe(up);
   });
+  // Upgraded sockets are not tracked by `server.close()`: kept here and destroyed on `close()`.
+  const open = new Set<{ destroy(): void }>();
   server.on("upgrade", (rq, socket, head) => {
     const up = connect(Number(target.port), target.hostname, () => {
       const lines = [`${rq.method} ${rq.url} HTTP/1.1`, ...Object.entries(headersFor(rq.headers)).flatMap(([k, v]) => (Array.isArray(v) ? v.map((x) => `${k}: ${x}`) : v === undefined ? [] : [`${k}: ${v}`])), "", ""];
@@ -76,13 +78,24 @@ export async function front(runtime: Runtime, files: Map<string, [string, Uint8A
       up.pipe(socket);
       socket.pipe(up);
     });
+    open.add(up).add(socket);
     const end = () => {
       up.destroy();
       socket.destroy();
+      open.delete(up);
+      open.delete(socket);
     };
     up.on("error", end);
     socket.on("error", end);
+    up.on("close", end);
+    socket.on("close", end);
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  return { origin: `http://127.0.0.1:${(server.address() as { port: number }).port}`, close: () => void server.close() };
+  return { origin: `http://127.0.0.1:${(server.address() as { port: number }).port}`, close: () => {
+      server.close();
+      server.closeAllConnections();
+      for (const s of open) s.destroy();
+      open.clear();
+    },
+  };
 }
