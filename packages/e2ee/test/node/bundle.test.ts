@@ -64,7 +64,7 @@ async function bundle(entry: string) {
  *   retry is skipped for a replacement): its ceiling 12 KiB -> 12.5 KiB.
  * #203 follow-ups (PR 3 of them): /migrations 70 205 B on macOS (the runners write EMBERF2 where the schema holds an
  *   `E2eeFileRef`: `files.ts`'s in-memory sealer and opener come in; the N3 history read of older generations), past
- *   68 KiB: its ceiling is 70 KiB (2.1% left). The app-side dashboard helpers stay in `/component`, out of it.
+ *   68 KiB. The app-side dashboard helpers stay in `/component`, out of it.
  *   Linux CI's zlib packs it ~0.6% larger than macOS: 72 KiB keeps the same headroom there (~4% on macOS).
  */
 const KiB = 1024;
