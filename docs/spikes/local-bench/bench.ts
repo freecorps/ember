@@ -543,22 +543,30 @@ try {
   const convexKnobs = existsSync(CONVEX_STATE) ? JSON.parse(readFileSync(CONVEX_STATE, "utf8")).knobs : null;
   const lastRun = new Date().toISOString();
   // The file merges blocks of many runs (`<backend>#<ROUND>`): a run without Convex keeps the Convex setup the file
-  // already names (the blocks still in it were produced with it), and every block records its own setup below.
+  // already names (the blocks still in it were produced with it), and every scenario records its own setup below.
   const prev = (ev.meta ?? {}) as Record<string, unknown>;
   ev.meta = { lastRun, runtime: `bun ${Bun.version}`, machine: machine(), cpu: cpus()[0]?.model, durationMs: DUR, convexBinary: want.includes("convex") ? convexBin : (prev.convexBinary ?? null), convexKnobs: want.includes("convex") ? convexKnobs : (prev.convexKnobs ?? null), convexClient: "convex@1.49.0" };
   say("meta:", ev.meta);
   for (const b of backends) {
     const key = b.name + (ROUND ? `#${ROUND}` : "");
     ev[key] ??= {};
-    ev[key].setup = { lastRun, runtime: `bun ${Bun.version}`, ...(b.name === "convex" ? { convexBinary: convexBin, convexKnobs, convexClient: "convex@1.49.0" } : {}) };
+    const setup = { lastRun, runtime: `bun ${Bun.version}`, ...(b.name === "convex" ? { convexBinary: convexBin, convexKnobs, convexClient: "convex@1.49.0" } : {}) };
+    // Each scenario keeps the setup of the run that measured it (`setup.<scenario>`, written with its result): a later
+    // `ONLY=` run of the same ROUND replaces the setup only of what it measured, never of the scenarios it kept.
+    const run = async (s: string, measure: (b: Backend) => Promise<unknown>) => {
+      if (!only.includes(s)) return;
+      ev[key][s] = await measure(b);
+      (ev[key].setup ??= {})[s] = setup;
+      flush();
+    };
     // Reads first, on small tables: Convex's local SQLite index scans slow down as the write scenarios grow `items`.
-    if (only.includes("q")) (ev[key].q = await queryThroughput(b)), flush();
-    if (only.includes("d")) (ev[key].d = await queries(b)), flush();
-    if (only.includes("f")) (ev[key].f = await cold(b)), flush();
-    if (only.includes("c")) (ev[key].c = await fanout(b)), flush();
-    if (only.includes("n")) (ev[key].n = await noop(b)), flush();
-    if (only.includes("a")) (ev[key].a = await hot(b)), flush();
-    if (only.includes("b")) (ev[key].b = await spread(b)), flush();
+    await run("q", queryThroughput);
+    await run("d", queries);
+    await run("f", cold);
+    await run("c", fanout);
+    await run("n", noop);
+    await run("a", hot);
+    await run("b", spread);
   }
 } catch (e) {
   exitCode = 1;

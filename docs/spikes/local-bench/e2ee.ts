@@ -781,17 +781,24 @@ try {
   MANIFEST = app.manifest;
   const lastRun = new Date().toISOString();
   const sections: Record<string, string> = { ...Object.fromEntries((prevMeta.only ?? []).map((k) => [SECTIONS[k] ?? k, prevMeta.lastRun ?? ""])), ...prevMeta.sections };
-  for (const k of ONLY) sections[SECTIONS[k] ?? k] = lastRun;
   ev.meta = { lastRun, runtime: `bun ${Bun.version}`, machine: machine(), cpu: cpus()[0]?.model, durationMs: DUR, only: ONLY, sections };
   say("meta:", ev.meta);
-  if (ONLY.includes("w")) ev.writes = await writes();
-  if (ONLY.includes("r")) ev.reads = await reads();
-  if (ONLY.includes("f")) ev.first = await firstResult();
-  if (ONLY.includes("c")) ev.fanout = await fanout();
-  if (ONLY.includes("x")) ev.files = await r2Files();
-  if (ONLY.includes("s")) ev.sharing = await sharing();
-  if (ONLY.includes("q")) ev.search = await search();
-  if (ONLY.includes("m")) ev.migration = await migration();
+  // A section's time moves only once its measurement succeeded and its result is in `ev` (a failure, or a section
+  // never reached after one, keeps the time of the results the file still holds).
+  const measure = async (k: string, f: () => Promise<unknown>) => {
+    if (!ONLY.includes(k)) return;
+    const name = SECTIONS[k] ?? k;
+    ev[name] = await f();
+    sections[name] = lastRun;
+  };
+  await measure("w", writes);
+  await measure("r", reads);
+  await measure("f", firstResult);
+  await measure("c", fanout);
+  await measure("x", r2Files);
+  await measure("s", sharing);
+  await measure("q", search);
+  await measure("m", migration);
 } catch (e) {
   exitCode = 1;
   say("FAILED:", String((e as Error)?.stack ?? e));
