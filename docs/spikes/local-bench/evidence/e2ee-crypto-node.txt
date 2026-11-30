@@ -1,0 +1,45 @@
+# @freecorps/ember-e2ee crypto micro-benchmark (Node v24.22.1, darwin/arm64)
+
+## 1. Envelope (scope-aes-gcm: DEK + AAD + kc + wrap), full seal / open
+
+| payload | envelope overhead | seal p50 (p99) | open p50 (p99) | seal MB/s | open MB/s |
+|---:|---:|---:|---:|---:|---:|
+| 256 B | 151 B | 67.9 µs (149.9 µs) | 64.4 µs (87.0 µs) | 4 MB/s | 4 MB/s |
+| 4 KiB | 151 B | 83.4 µs (103.7 µs) | 81.2 µs (187.2 µs) | 47 MB/s | 48 MB/s |
+| 64 KiB | 151 B | 372.9 µs (852.4 µs) | 352.3 µs (777.8 µs) | 168 MB/s | 177 MB/s |
+| 1 MiB | 151 B | 5.37 ms (6.64 ms) | 4.89 ms (5.85 ms) | 186 MB/s | 204 MB/s |
+
+File EMBERF2, 16 MiB in 1 MiB chunks: seal 68.79 ms (233 MB/s), open + SHA-256 70.62 ms (227 MB/s); +324 B (68-byte header + 16 B per chunk)
+
+## 2. KEM / key wrapping: HPKE-X25519 vs X-Wing (X25519 + ML-KEM-768)
+
+| suite | keygen p50 | seal 32 B p50 (p99) | open p50 (p99) | bytes added (enc + tag) | public key | zero-access envelope seal / open p50 | `wk` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| HPKE-X25519 (classic) | 227.9 µs | 1.01 ms (1.15 ms) | 988.4 µs (1.12 ms) | 48 B | 32 B | 1.05 ms / 1.03 ms | 80 B |
+| X-Wing (pq-hybrid) | 491.2 µs | 1.56 ms (1.76 ms) | 1.52 ms (1.87 ms) | 1136 B | 1216 B | 1.61 ms / 1.55 ms | 1168 B |
+
+The common path (`scope-aes-gcm`, section 1) uses neither: the DEK is wrapped under the Scope Key (80 B, same in both suites). HPKE runs for keyboxes, grants and zero-access writes only.
+
+## 3. Signatures: Ed25519 vs Ed25519 + ML-DSA-65 (both verified)
+
+| suite | keygen p50 | sign p50 (p99) | verify p50 (p99) | signature | public key | org sigchain verify, 10 links | 100 links |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Ed25519 (classic) | 165.2 µs | 503.5 µs (560.0 µs) | 799.1 µs (919.5 µs) | 64 B | 32 B | 9.03 ms | 83.33 ms |
+| Ed25519 + ML-DSA-65 (pq-hybrid) | 1.94 ms | 10.42 ms (39.10 ms) | 2.88 ms (3.03 ms) | 3373 B | 1984 B | 34.04 ms | 313.64 ms |
+
+## 4. KDF and blind index
+
+| operation | p50 (p99) |
+|---|---:|
+| scrypt unlock, default N = 2^17, r = 8, p = 1 (128 MiB) | 264.10 ms (272.73 ms) |
+| scrypt at the floor, N = 2^16 (64 MiB) | 130.25 ms (135.72 ms) |
+| blindIndex (HKDF key + HMAC-SHA256), `exact` | 7.0 µs (8.5 µs) |
+| blindIndex, `email` normalization | 7.1 µs (9.0 µs) |
+
+## 5. Key Transparency (bench/kt.ts)
+
+| leaves | build log (ms) | build map (ms) | map nodes | inclusion µs (proof hashes) | consistency µs (proof hashes) | map proof µs (bytes, depth) | non-inclusion µs (bytes) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1000 | 2 | 22 | 2443 | 9.2 (8) | 14.8 (10) | 19.5 (487 B, 11) | 17.3 (449 B) |
+| 10000 | 21 | 252 | 24406 | 9.4 (8) | 18.5 (14) | 22.9 (609 B, 15) | 20.3 (561 B) |
+| 100000 | 201 | 3416 | 244391 | 11.8 (10) | 22.8 (17) | 27.2 (735 B, 18) | 25.1 (687 B) |

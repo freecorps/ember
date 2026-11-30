@@ -1,0 +1,3 @@
+new EmberClient(...)       one file 119.7 KiB (gzip 37.9 KiB) | split: on load 84.1 KiB (gzip 26.7 KiB = 27390 B), import() 35.2 KiB
+EmberClient + multiTab     one file 119.7 KiB (gzip 38.0 KiB) | split: on load 111.5 KiB (gzip 35.3 KiB = 36159 B), import() 7.8 KiB
+EmberClient + files()      one file 119.7 KiB (gzip 38.0 KiB) | split: on load 89.3 KiB (gzip 29.2 KiB = 29887 B), import() 30.1 KiB

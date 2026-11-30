@@ -1,0 +1,24 @@
+// Test-only Worker config for @cloudflare/vitest-plugin. Never deployed (ember deploy builds the real one). Everything
+// is simulated locally by Miniflare: the Durable Objects (DO SQLite), R2, the email binding and the events queue.
+{
+  "name": "ember-e2ee-test",
+  "main": "test/worker.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "SHARD", "class_name": "Shard" },
+      { "name": "SYSTEM", "class_name": "System" },
+      { "name": "AUTH", "class_name": "Auth" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "Auth"] }],
+  "r2_buckets": [{ "binding": "EMBER_FILES", "bucket_name": "ember-e2ee-test-files" }],
+  "send_email": [{ "name": "EMAIL" }],
+  "queues": {
+    "producers": [{ "binding": "EMBER_Q_EMAIL_EVENTS", "queue": "ember-e2ee-test-email-events" }],
+    "consumers": [{ "queue": "ember-e2ee-test-email-events", "max_batch_timeout": 0, "max_retries": 3, "retry_delay": 0 }]
+  },
+  // What `ember dev` sets for the Auth DO: the secret and the public URL that pins the JWT issuer.
+  "vars": { "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789", "EMBER_AUTH_URL": "http://localhost:8787", "EMBER_PUBLIC_URL": "http://localhost:8787" }
+}

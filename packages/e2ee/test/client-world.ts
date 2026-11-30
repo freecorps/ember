@@ -55,22 +55,23 @@ export const api = anyApi as unknown as {
   inbound: { list: FunctionReference<"query", "public", Record<string, never>, { _id: string; body: string }[]> };
 };
 
-/** The org, its keys and a fresh verification. `extra` events are appended (admin-signed) before verifying. */
-export function world(o: { user?: TestUser } = {}) {
+/** The org (`acme` unless `orgId`), its keys and a fresh verification. `extra` events are appended (admin-signed) before verifying. */
+export function world(o: { user?: TestUser; orgId?: string } = {}) {
   const ana = o.user ?? makeUser("ana");
-  const org = makeOrg("acme", ana);
+  const orgId = o.orgId ?? "acme";
+  const org = makeOrg(orgId, ana);
   orgEvent(org, ana, memberKey(ana));
   const secrets = new Map<string, Uint8Array>();
-  const ref = (scope: string, epoch = 1): ScopeRef => ({ orgId: "acme", chainGen: 1, scope, epoch });
+  const ref = (scope: string, epoch = 1): ScopeRef => ({ orgId, chainGen: 1, scope, epoch });
   const add = (scope: string, event: (pk: ReturnType<typeof scopePublicKey>) => OrgEvent) => {
     const s = newScopeSecret();
     secrets.set(scope, s);
     orgEvent(org, ana, event(scopePublicKey(s, "x25519", ref(scope))));
   };
-  add("org:acme", (publicKey) => ({ type: "rotate_org_epoch", epoch: 1, publicKey }));
+  add(`org:${orgId}`, (publicKey) => ({ type: "rotate_org_epoch", epoch: 1, publicKey }));
   add("mailbox:mbx_1", (publicKey) => ({ type: "create_scope", scope: "mailbox:mbx_1", epoch: 1, publicKey, corporate: false }));
   add("mailbox:mbx_2", (publicKey) => ({ type: "create_scope", scope: "mailbox:mbx_2", epoch: 1, publicKey, corporate: false }));
-  const verify = () => verifyOrgSigchain(org.chain, { orgId: "acme", creatorMasterKey: pub(ana.master) });
+  const verify = () => verifyOrgSigchain(org.chain, { orgId, creatorMasterKey: pub(ana.master) });
   const fill = (k: E2eeKeyring) => {
     for (const [scope, s] of secrets) k.addScope(ref(scope), s, "x25519");
     return k;

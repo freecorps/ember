@@ -1,6 +1,18 @@
 {
   "meta": {
     "lastRun": "2026-11-12T15:16:28.865Z",
+    "sessions": {
+      "convex#1": "2026-11-12T14:55:06.028Z",
+      "ember#1": "2026-11-12T14:55:06.028Z",
+      "convex#2": "2026-11-12T15:16:28.865Z",
+      "ember#2": "2026-11-12T15:16:28.865Z",
+      "ember#pr10-head": "2026-11-30T03:20:40.772Z",
+      "ember#pr10-base": "2026-11-30T03:22:34.726Z",
+      "ember#pr10-base2": "2026-11-30T03:27:01.896Z",
+      "ember#pr10-head2": "2026-11-30T03:28:18.501Z",
+      "ember#pr10-base3": "2026-11-30T03:29:34.736Z",
+      "ember#pr10-head3": "2026-11-30T03:30:50.616Z"
+    },
     "runtime": "bun 1.4.2",
     "machine": {
       "loadavg": [
@@ -1984,6 +1996,2036 @@
             3.5,
             3.1,
             2.8
+          ],
+          "cpus": 8
+        }
+      }
+    }
+  },
+  "ember#pr10-head": {
+    "q": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 102955,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 12869,
+        "ackMs": {
+          "n": 102955,
+          "p50": 0.07,
+          "p95": 0.08,
+          "p99": 0.09,
+          "max": 10.1
+        },
+        "clientCpuPct": 23,
+        "serverCpuPct": 87,
+        "serverCpuUsPerOp": 68,
+        "machine": {
+          "loadavg": [
+            2.1,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "8x50": {
+        "clients": 8,
+        "window": 50,
+        "inFlight": 400,
+        "ok": 149169,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 18598,
+        "ackMs": {
+          "n": 149169,
+          "p50": 20.75,
+          "p95": 24.54,
+          "p99": 31.31,
+          "max": 52.3
+        },
+        "clientCpuPct": 34,
+        "serverCpuPct": 103,
+        "serverCpuUsPerOp": 55,
+        "machine": {
+          "loadavg": [
+            2.1,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      }
+    },
+    "d": {
+      "ws recent(10) c1": {
+        "n": 300,
+        "p50": 0.08,
+        "p95": 0.09,
+        "p99": 0.12,
+        "max": 0.7,
+        "errors": 0
+      },
+      "ws page(20) c1": {
+        "n": 300,
+        "p50": 0.11,
+        "p95": 0.12,
+        "p99": 0.15,
+        "max": 0.8,
+        "errors": 0
+      },
+      "ws counter (point) c1": {
+        "n": 300,
+        "p50": 0.06,
+        "p95": 0.07,
+        "p99": 0.11,
+        "max": 0.3,
+        "errors": 0
+      },
+      "http recent(10) c1": {
+        "n": 300,
+        "p50": 0.28,
+        "p95": 0.36,
+        "p99": 0.52,
+        "max": 0.9,
+        "errors": 0
+      },
+      "http page(20) c1": {
+        "n": 300,
+        "p50": 0.3,
+        "p95": 0.34,
+        "p99": 0.72,
+        "max": 4.8,
+        "errors": 0
+      },
+      "ws recent(10) c4": {
+        "n": 600,
+        "p50": 0.22,
+        "p95": 0.24,
+        "p99": 0.31,
+        "max": 13.9,
+        "errors": 0
+      },
+      "ws page(20) c4": {
+        "n": 600,
+        "p50": 0.3,
+        "p95": 0.32,
+        "p99": 0.44,
+        "max": 2,
+        "errors": 0
+      },
+      "ws counter (point) c4": {
+        "n": 600,
+        "p50": 0.15,
+        "p95": 0.16,
+        "p99": 0.2,
+        "max": 0.2,
+        "errors": 0
+      },
+      "http recent(10) c4": {
+        "n": 600,
+        "p50": 0.38,
+        "p95": 0.53,
+        "p99": 0.99,
+        "max": 3.3,
+        "errors": 0
+      },
+      "http page(20) c4": {
+        "n": 600,
+        "p50": 0.47,
+        "p95": 0.5,
+        "p99": 0.92,
+        "max": 0.9,
+        "errors": 0
+      }
+    },
+    "f": {
+      "newClientWarmShard": {
+        "n": 30,
+        "p50": 0.89,
+        "p95": 1.17,
+        "p99": 1.18,
+        "max": 1.2
+      },
+      "newClientNewShard": {
+        "n": 10,
+        "p50": 3.77,
+        "p95": 4.29,
+        "p99": 4.29,
+        "max": 4.3
+      }
+    },
+    "c": {
+      "n100": {
+        "subscribers": 100,
+        "allSubscribed": true,
+        "subscribeMs": 47,
+        "updates": 2000,
+        "expected": 2000,
+        "subscribersAtFinalValue": 100,
+        "deliveryFromSendMs": {
+          "n": 2000,
+          "p50": 8.44,
+          "p95": 15.05,
+          "p99": 19.43,
+          "max": 20.9
+        },
+        "lastSubscriberMs": {
+          "n": 20,
+          "p50": 10.09,
+          "p95": 20.94,
+          "p99": 20.94,
+          "max": 20.9
+        },
+        "writerAckMs": {
+          "n": 20,
+          "p50": 10.11,
+          "p95": 21.04,
+          "p99": 21.04,
+          "max": 21
+        },
+        "bytesPerUpdate": 255,
+        "framesPerUpdate": 1,
+        "clientCpuPct": 3,
+        "serverCpuPct": 3,
+        "machine": {
+          "loadavg": [
+            2,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "n1000": {
+        "subscribers": 1000,
+        "allSubscribed": true,
+        "subscribeMs": 446,
+        "updates": 20000,
+        "expected": 20000,
+        "subscribersAtFinalValue": 1000,
+        "deliveryFromSendMs": {
+          "n": 20000,
+          "p50": 27.41,
+          "p95": 52.87,
+          "p99": 63.49,
+          "max": 66
+        },
+        "lastSubscriberMs": {
+          "n": 20,
+          "p50": 36.9,
+          "p95": 65.95,
+          "p99": 65.95,
+          "max": 66
+        },
+        "writerAckMs": {
+          "n": 20,
+          "p50": 36.93,
+          "p95": 65.98,
+          "p99": 65.98,
+          "max": 66
+        },
+        "bytesPerUpdate": 255,
+        "framesPerUpdate": 1,
+        "clientCpuPct": 7,
+        "serverCpuPct": 10,
+        "machine": {
+          "loadavg": [
+            2,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      }
+    },
+    "n": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 4295,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 537,
+        "ackMs": {
+          "n": 4295,
+          "p50": 1.88,
+          "p95": 2.06,
+          "p99": 2.21,
+          "max": 24.1
+        },
+        "clientCpuPct": 12,
+        "serverCpuPct": 26,
+        "serverCpuUsPerOp": 484,
+        "machine": {
+          "loadavg": [
+            1.9,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 2205787,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 275673,
+        "ackMs": {
+          "n": 2205787,
+          "p50": 1.96,
+          "p95": 2.95,
+          "p99": 5.38,
+          "max": 14.8
+        },
+        "clientCpuPct": 78,
+        "serverCpuPct": 106,
+        "serverCpuUsPerOp": 4,
+        "machine": {
+          "loadavg": [
+            2.1,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      }
+    },
+    "a": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3220,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 402,
+        "ackMs": {
+          "n": 3220,
+          "p50": 2.55,
+          "p95": 2.86,
+          "p99": 3.26,
+          "max": 12.5
+        },
+        "clientCpuPct": 11,
+        "serverCpuPct": 42,
+        "serverCpuUsPerOp": 1045,
+        "machine": {
+          "loadavg": [
+            1.9,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 3220,
+        "lostOrExtra": 0
+      },
+      "6x10": {
+        "clients": 6,
+        "window": 10,
+        "inFlight": 60,
+        "ok": 272560,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 34065,
+        "ackMs": {
+          "n": 272560,
+          "p50": 1.54,
+          "p95": 2.72,
+          "p99": 4.7,
+          "max": 221.7
+        },
+        "clientCpuPct": 17,
+        "serverCpuPct": 99,
+        "serverCpuUsPerOp": 29,
+        "machine": {
+          "loadavg": [
+            1.9,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 272560,
+        "lostOrExtra": 0
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 336000,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 41924,
+        "ackMs": {
+          "n": 336000,
+          "p50": 12.64,
+          "p95": 19.57,
+          "p99": 34.13,
+          "max": 96.1
+        },
+        "clientCpuPct": 16,
+        "serverCpuPct": 99,
+        "serverCpuUsPerOp": 24,
+        "machine": {
+          "loadavg": [
+            1.9,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 336000,
+        "lostOrExtra": 0
+      },
+      "60x1": {
+        "clients": 60,
+        "window": 1,
+        "inFlight": 60,
+        "ok": 159095,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 19880,
+        "ackMs": {
+          "n": 159095,
+          "p50": 2.76,
+          "p95": 5.04,
+          "p99": 6.7,
+          "max": 26.8
+        },
+        "clientCpuPct": 24,
+        "serverCpuPct": 105,
+        "serverCpuUsPerOp": 53,
+        "machine": {
+          "loadavg": [
+            2.1,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 159095,
+        "lostOrExtra": 0
+      }
+    },
+    "b": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3349,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 419,
+        "ackMs": {
+          "n": 3349,
+          "p50": 2.41,
+          "p95": 2.84,
+          "p99": 3.86,
+          "max": 13.9
+        },
+        "clientCpuPct": 11,
+        "serverCpuPct": 39,
+        "serverCpuUsPerOp": 932,
+        "machine": {
+          "loadavg": [
+            2.1,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "8x50": {
+        "clients": 8,
+        "window": 50,
+        "inFlight": 400,
+        "ok": 435600,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 54400,
+        "ackMs": {
+          "n": 435600,
+          "p50": 6.12,
+          "p95": 11.27,
+          "p99": 34.6,
+          "max": 74.5
+        },
+        "clientCpuPct": 24,
+        "serverCpuPct": 95,
+        "serverCpuUsPerOp": 17,
+        "machine": {
+          "loadavg": [
+            2,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "32x50": {
+        "clients": 32,
+        "window": 50,
+        "inFlight": 1600,
+        "ok": 406300,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 50633,
+        "ackMs": {
+          "n": 406300,
+          "p50": 27.72,
+          "p95": 44.75,
+          "p99": 155.88,
+          "max": 332.6
+        },
+        "clientCpuPct": 23,
+        "serverCpuPct": 90,
+        "serverCpuUsPerOp": 18,
+        "machine": {
+          "loadavg": [
+            2.1,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      }
+    }
+  },
+  "ember#pr10-head2": {
+    "n": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 4609,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 576,
+        "ackMs": {
+          "n": 4609,
+          "p50": 1.77,
+          "p95": 1.98,
+          "p99": 2.47,
+          "max": 22.2
+        },
+        "clientCpuPct": 11,
+        "serverCpuPct": 22,
+        "serverCpuUsPerOp": 382,
+        "machine": {
+          "loadavg": [
+            2,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 2286854,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 285788,
+        "ackMs": {
+          "n": 2286854,
+          "p50": 1.88,
+          "p95": 2.9,
+          "p99": 5.42,
+          "max": 11.8
+        },
+        "clientCpuPct": 76,
+        "serverCpuPct": 106,
+        "serverCpuUsPerOp": 4,
+        "machine": {
+          "loadavg": [
+            2.1,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      }
+    },
+    "a": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3405,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 426,
+        "ackMs": {
+          "n": 3405,
+          "p50": 2.44,
+          "p95": 2.85,
+          "p99": 3.83,
+          "max": 15.8
+        },
+        "clientCpuPct": 9,
+        "serverCpuPct": 40,
+        "serverCpuUsPerOp": 940,
+        "machine": {
+          "loadavg": [
+            2.1,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 3405,
+        "lostOrExtra": 0
+      },
+      "6x10": {
+        "clients": 6,
+        "window": 10,
+        "inFlight": 60,
+        "ok": 282280,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 35280,
+        "ackMs": {
+          "n": 282280,
+          "p50": 1.53,
+          "p95": 2.68,
+          "p99": 4.61,
+          "max": 14.5
+        },
+        "clientCpuPct": 19,
+        "serverCpuPct": 101,
+        "serverCpuUsPerOp": 29,
+        "machine": {
+          "loadavg": [
+            2.1,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 282280,
+        "lostOrExtra": 0
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 363400,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 45371,
+        "ackMs": {
+          "n": 363400,
+          "p50": 12.16,
+          "p95": 16.65,
+          "p99": 19.42,
+          "max": 34.8
+        },
+        "clientCpuPct": 16,
+        "serverCpuPct": 104,
+        "serverCpuUsPerOp": 23,
+        "machine": {
+          "loadavg": [
+            2.2,
+            2.1,
+            2.1
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 363400,
+        "lostOrExtra": 0
+      },
+      "60x1": {
+        "clients": 60,
+        "window": 1,
+        "inFlight": 60,
+        "ok": 158125,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 19760,
+        "ackMs": {
+          "n": 158125,
+          "p50": 2.75,
+          "p95": 5.28,
+          "p99": 7.22,
+          "max": 25.8
+        },
+        "clientCpuPct": 25,
+        "serverCpuPct": 105,
+        "serverCpuUsPerOp": 53,
+        "machine": {
+          "loadavg": [
+            2.2,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 158125,
+        "lostOrExtra": 0
+      }
+    },
+    "b": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3386,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 423,
+        "ackMs": {
+          "n": 3386,
+          "p50": 2.44,
+          "p95": 2.82,
+          "p99": 3.51,
+          "max": 11.9
+        },
+        "clientCpuPct": 9,
+        "serverCpuPct": 40,
+        "serverCpuUsPerOp": 945,
+        "machine": {
+          "loadavg": [
+            2.2,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      },
+      "8x50": {
+        "clients": 8,
+        "window": 50,
+        "inFlight": 400,
+        "ok": 456500,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 57024,
+        "ackMs": {
+          "n": 456500,
+          "p50": 6.02,
+          "p95": 10.66,
+          "p99": 21.57,
+          "max": 49.3
+        },
+        "clientCpuPct": 25,
+        "serverCpuPct": 98,
+        "serverCpuUsPerOp": 17,
+        "machine": {
+          "loadavg": [
+            2.1,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      },
+      "32x50": {
+        "clients": 32,
+        "window": 50,
+        "inFlight": 1600,
+        "ok": 444350,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 55419,
+        "ackMs": {
+          "n": 444350,
+          "p50": 27.27,
+          "p95": 33.5,
+          "p99": 123.51,
+          "max": 194
+        },
+        "clientCpuPct": 24,
+        "serverCpuPct": 95,
+        "serverCpuUsPerOp": 17,
+        "machine": {
+          "loadavg": [
+            2.1,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      }
+    }
+  },
+  "ember#pr10-head3": {
+    "n": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 4433,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 554,
+        "ackMs": {
+          "n": 4433,
+          "p50": 1.82,
+          "p95": 2,
+          "p99": 2.4,
+          "max": 10.4
+        },
+        "clientCpuPct": 12,
+        "serverCpuPct": 25,
+        "serverCpuUsPerOp": 451,
+        "machine": {
+          "loadavg": [
+            2.6,
+            2.2,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 2317980,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 289687,
+        "ackMs": {
+          "n": 2317980,
+          "p50": 1.85,
+          "p95": 2.85,
+          "p99": 5.54,
+          "max": 12.1
+        },
+        "clientCpuPct": 78,
+        "serverCpuPct": 106,
+        "serverCpuUsPerOp": 4,
+        "machine": {
+          "loadavg": [
+            2.5,
+            2.2,
+            2.2
+          ],
+          "cpus": 8
+        }
+      }
+    },
+    "a": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3291,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 411,
+        "ackMs": {
+          "n": 3291,
+          "p50": 2.48,
+          "p95": 2.83,
+          "p99": 3.61,
+          "max": 11.8
+        },
+        "clientCpuPct": 10,
+        "serverCpuPct": 41,
+        "serverCpuUsPerOp": 997,
+        "machine": {
+          "loadavg": [
+            2.5,
+            2.2,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 3291,
+        "lostOrExtra": 0
+      },
+      "6x10": {
+        "clients": 6,
+        "window": 10,
+        "inFlight": 60,
+        "ok": 287470,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 35922,
+        "ackMs": {
+          "n": 287470,
+          "p50": 1.51,
+          "p95": 2.54,
+          "p99": 4.54,
+          "max": 13.1
+        },
+        "clientCpuPct": 19,
+        "serverCpuPct": 103,
+        "serverCpuUsPerOp": 29,
+        "machine": {
+          "loadavg": [
+            2.4,
+            2.2,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 287470,
+        "lostOrExtra": 0
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 364100,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 45465,
+        "ackMs": {
+          "n": 364100,
+          "p50": 12.14,
+          "p95": 16.35,
+          "p99": 20.1,
+          "max": 35.6
+        },
+        "clientCpuPct": 16,
+        "serverCpuPct": 105,
+        "serverCpuUsPerOp": 23,
+        "machine": {
+          "loadavg": [
+            2.5,
+            2.2,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 364100,
+        "lostOrExtra": 0
+      },
+      "60x1": {
+        "clients": 60,
+        "window": 1,
+        "inFlight": 60,
+        "ok": 161271,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 20153,
+        "ackMs": {
+          "n": 161271,
+          "p50": 2.74,
+          "p95": 4.91,
+          "p99": 6.53,
+          "max": 27.6
+        },
+        "clientCpuPct": 24,
+        "serverCpuPct": 106,
+        "serverCpuUsPerOp": 53,
+        "machine": {
+          "loadavg": [
+            2.4,
+            2.2,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 161271,
+        "lostOrExtra": 0
+      }
+    },
+    "b": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3369,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 421,
+        "ackMs": {
+          "n": 3369,
+          "p50": 2.43,
+          "p95": 2.75,
+          "p99": 3.14,
+          "max": 13.2
+        },
+        "clientCpuPct": 9,
+        "serverCpuPct": 40,
+        "serverCpuUsPerOp": 950,
+        "machine": {
+          "loadavg": [
+            2.4,
+            2.2,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "8x50": {
+        "clients": 8,
+        "window": 50,
+        "inFlight": 400,
+        "ok": 462464,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 57777,
+        "ackMs": {
+          "n": 462464,
+          "p50": 6.01,
+          "p95": 10.6,
+          "p99": 20.7,
+          "max": 47
+        },
+        "clientCpuPct": 25,
+        "serverCpuPct": 99,
+        "serverCpuUsPerOp": 17,
+        "machine": {
+          "loadavg": [
+            2.3,
+            2.2,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "32x50": {
+        "clients": 32,
+        "window": 50,
+        "inFlight": 1600,
+        "ok": 442750,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 55209,
+        "ackMs": {
+          "n": 442750,
+          "p50": 27.23,
+          "p95": 31.68,
+          "p99": 142.41,
+          "max": 284.1
+        },
+        "clientCpuPct": 25,
+        "serverCpuPct": 93,
+        "serverCpuUsPerOp": 17,
+        "machine": {
+          "loadavg": [
+            2.4,
+            2.2,
+            2.2
+          ],
+          "cpus": 8
+        }
+      }
+    }
+  },
+  "ember#pr10-base": {
+    "q": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 103732,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 12966,
+        "ackMs": {
+          "n": 103732,
+          "p50": 0.07,
+          "p95": 0.08,
+          "p99": 0.1,
+          "max": 10.1
+        },
+        "clientCpuPct": 23,
+        "serverCpuPct": 88,
+        "serverCpuUsPerOp": 68,
+        "machine": {
+          "loadavg": [
+            2.1,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "8x50": {
+        "clients": 8,
+        "window": 50,
+        "inFlight": 400,
+        "ok": 149118,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 18593,
+        "ackMs": {
+          "n": 149118,
+          "p50": 20.72,
+          "p95": 24.53,
+          "p99": 31.14,
+          "max": 675.1
+        },
+        "clientCpuPct": 34,
+        "serverCpuPct": 103,
+        "serverCpuUsPerOp": 55,
+        "machine": {
+          "loadavg": [
+            2.1,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      }
+    },
+    "d": {
+      "ws recent(10) c1": {
+        "n": 300,
+        "p50": 0.08,
+        "p95": 0.09,
+        "p99": 0.71,
+        "max": 3,
+        "errors": 0
+      },
+      "ws page(20) c1": {
+        "n": 300,
+        "p50": 0.11,
+        "p95": 0.12,
+        "p99": 0.16,
+        "max": 0.5,
+        "errors": 0
+      },
+      "ws counter (point) c1": {
+        "n": 300,
+        "p50": 0.06,
+        "p95": 0.07,
+        "p99": 0.1,
+        "max": 0.3,
+        "errors": 0
+      },
+      "http recent(10) c1": {
+        "n": 300,
+        "p50": 0.31,
+        "p95": 0.89,
+        "p99": 1.17,
+        "max": 1.6,
+        "errors": 0
+      },
+      "http page(20) c1": {
+        "n": 300,
+        "p50": 0.3,
+        "p95": 0.82,
+        "p99": 1.27,
+        "max": 14.4,
+        "errors": 0
+      },
+      "ws recent(10) c4": {
+        "n": 600,
+        "p50": 0.22,
+        "p95": 0.24,
+        "p99": 0.29,
+        "max": 0.3,
+        "errors": 0
+      },
+      "ws page(20) c4": {
+        "n": 600,
+        "p50": 0.3,
+        "p95": 0.32,
+        "p99": 0.4,
+        "max": 3.8,
+        "errors": 0
+      },
+      "ws counter (point) c4": {
+        "n": 600,
+        "p50": 0.15,
+        "p95": 0.16,
+        "p99": 0.19,
+        "max": 0.2,
+        "errors": 0
+      },
+      "http recent(10) c4": {
+        "n": 600,
+        "p50": 0.39,
+        "p95": 0.5,
+        "p99": 0.94,
+        "max": 1.6,
+        "errors": 0
+      },
+      "http page(20) c4": {
+        "n": 600,
+        "p50": 0.48,
+        "p95": 0.53,
+        "p99": 0.96,
+        "max": 4.8,
+        "errors": 0
+      }
+    },
+    "f": {
+      "newClientWarmShard": {
+        "n": 30,
+        "p50": 0.9,
+        "p95": 1.24,
+        "p99": 1.33,
+        "max": 1.3
+      },
+      "newClientNewShard": {
+        "n": 10,
+        "p50": 3.8,
+        "p95": 5.32,
+        "p99": 5.32,
+        "max": 5.3
+      }
+    },
+    "c": {
+      "n100": {
+        "subscribers": 100,
+        "allSubscribed": true,
+        "subscribeMs": 43,
+        "updates": 2000,
+        "expected": 2000,
+        "subscribersAtFinalValue": 100,
+        "deliveryFromSendMs": {
+          "n": 2000,
+          "p50": 8.94,
+          "p95": 11.65,
+          "p99": 12.23,
+          "max": 12.9
+        },
+        "lastSubscriberMs": {
+          "n": 20,
+          "p50": 11.73,
+          "p95": 12.85,
+          "p99": 12.85,
+          "max": 12.9
+        },
+        "writerAckMs": {
+          "n": 20,
+          "p50": 11.84,
+          "p95": 12.95,
+          "p99": 12.95,
+          "max": 13
+        },
+        "bytesPerUpdate": 255,
+        "framesPerUpdate": 1,
+        "clientCpuPct": 4,
+        "serverCpuPct": 3,
+        "machine": {
+          "loadavg": [
+            2.1,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "n1000": {
+        "subscribers": 1000,
+        "allSubscribed": true,
+        "subscribeMs": 477,
+        "updates": 20000,
+        "expected": 20000,
+        "subscribersAtFinalValue": 1000,
+        "deliveryFromSendMs": {
+          "n": 20000,
+          "p50": 31.4,
+          "p95": 41.02,
+          "p99": 49.01,
+          "max": 51.9
+        },
+        "lastSubscriberMs": {
+          "n": 20,
+          "p50": 40.49,
+          "p95": 51.9,
+          "p99": 51.9,
+          "max": 51.9
+        },
+        "writerAckMs": {
+          "n": 20,
+          "p50": 40.53,
+          "p95": 51.94,
+          "p99": 51.94,
+          "max": 51.9
+        },
+        "bytesPerUpdate": 255,
+        "framesPerUpdate": 1,
+        "clientCpuPct": 8,
+        "serverCpuPct": 11,
+        "machine": {
+          "loadavg": [
+            2,
+            1.9,
+            2.2
+          ],
+          "cpus": 8
+        }
+      }
+    },
+    "n": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 4752,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 594,
+        "ackMs": {
+          "n": 4752,
+          "p50": 1.71,
+          "p95": 2.02,
+          "p99": 2.31,
+          "max": 18
+        },
+        "clientCpuPct": 10,
+        "serverCpuPct": 18,
+        "serverCpuUsPerOp": 303,
+        "machine": {
+          "loadavg": [
+            2.1,
+            2,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 2157900,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 269673,
+        "ackMs": {
+          "n": 2157900,
+          "p50": 2,
+          "p95": 3.07,
+          "p99": 5.69,
+          "max": 14.8
+        },
+        "clientCpuPct": 72,
+        "serverCpuPct": 106,
+        "serverCpuUsPerOp": 4,
+        "machine": {
+          "loadavg": [
+            2.8,
+            2.1,
+            2.2
+          ],
+          "cpus": 8
+        }
+      }
+    },
+    "a": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3688,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 461,
+        "ackMs": {
+          "n": 3688,
+          "p50": 2.28,
+          "p95": 2.76,
+          "p99": 3.27,
+          "max": 24.8
+        },
+        "clientCpuPct": 8,
+        "serverCpuPct": 34,
+        "serverCpuUsPerOp": 738,
+        "machine": {
+          "loadavg": [
+            2.7,
+            2.1,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 3688,
+        "lostOrExtra": 0
+      },
+      "6x10": {
+        "clients": 6,
+        "window": 10,
+        "inFlight": 60,
+        "ok": 280820,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 35098,
+        "ackMs": {
+          "n": 280820,
+          "p50": 1.54,
+          "p95": 2.57,
+          "p99": 4.77,
+          "max": 16.2
+        },
+        "clientCpuPct": 18,
+        "serverCpuPct": 102,
+        "serverCpuUsPerOp": 29,
+        "machine": {
+          "loadavg": [
+            2.6,
+            2.1,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 280820,
+        "lostOrExtra": 0
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 349400,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 43596,
+        "ackMs": {
+          "n": 349400,
+          "p50": 12.68,
+          "p95": 17.58,
+          "p99": 23.43,
+          "max": 38.3
+        },
+        "clientCpuPct": 15,
+        "serverCpuPct": 104,
+        "serverCpuUsPerOp": 24,
+        "machine": {
+          "loadavg": [
+            2.3,
+            2.1,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 349400,
+        "lostOrExtra": 0
+      },
+      "60x1": {
+        "clients": 60,
+        "window": 1,
+        "inFlight": 60,
+        "ok": 158714,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 19836,
+        "ackMs": {
+          "n": 158714,
+          "p50": 2.76,
+          "p95": 5.14,
+          "p99": 6.93,
+          "max": 25.7
+        },
+        "clientCpuPct": 24,
+        "serverCpuPct": 105,
+        "serverCpuUsPerOp": 53,
+        "machine": {
+          "loadavg": [
+            2.2,
+            2,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 158714,
+        "lostOrExtra": 0
+      }
+    },
+    "b": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3413,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 427,
+        "ackMs": {
+          "n": 3413,
+          "p50": 2.41,
+          "p95": 2.78,
+          "p99": 3.74,
+          "max": 12.4
+        },
+        "clientCpuPct": 8,
+        "serverCpuPct": 39,
+        "serverCpuUsPerOp": 914,
+        "machine": {
+          "loadavg": [
+            2.2,
+            2,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "8x50": {
+        "clients": 8,
+        "window": 50,
+        "inFlight": 400,
+        "ok": 441350,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 55136,
+        "ackMs": {
+          "n": 441350,
+          "p50": 6.02,
+          "p95": 9.51,
+          "p99": 32.99,
+          "max": 53.7
+        },
+        "clientCpuPct": 23,
+        "serverCpuPct": 95,
+        "serverCpuUsPerOp": 17,
+        "machine": {
+          "loadavg": [
+            2.2,
+            2.1,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "32x50": {
+        "clients": 32,
+        "window": 50,
+        "inFlight": 1600,
+        "ok": 424380,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 52908,
+        "ackMs": {
+          "n": 424380,
+          "p50": 27.64,
+          "p95": 35.31,
+          "p99": 154.71,
+          "max": 287.6
+        },
+        "clientCpuPct": 23,
+        "serverCpuPct": 91,
+        "serverCpuUsPerOp": 17,
+        "machine": {
+          "loadavg": [
+            2,
+            2,
+            2.2
+          ],
+          "cpus": 8
+        }
+      }
+    }
+  },
+  "ember#pr10-base2": {
+    "n": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 4442,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 555,
+        "ackMs": {
+          "n": 4442,
+          "p50": 1.8,
+          "p95": 2.01,
+          "p99": 2.47,
+          "max": 13.4
+        },
+        "clientCpuPct": 12,
+        "serverCpuPct": 24,
+        "serverCpuUsPerOp": 432,
+        "machine": {
+          "loadavg": [
+            1.8,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 2325737,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 290662,
+        "ackMs": {
+          "n": 2325737,
+          "p50": 1.85,
+          "p95": 2.78,
+          "p99": 5.41,
+          "max": 10.2
+        },
+        "clientCpuPct": 73,
+        "serverCpuPct": 106,
+        "serverCpuUsPerOp": 4,
+        "machine": {
+          "loadavg": [
+            1.7,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      }
+    },
+    "a": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3341,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 418,
+        "ackMs": {
+          "n": 3341,
+          "p50": 2.47,
+          "p95": 2.85,
+          "p99": 3.4,
+          "max": 11.1
+        },
+        "clientCpuPct": 9,
+        "serverCpuPct": 41,
+        "serverCpuUsPerOp": 982,
+        "machine": {
+          "loadavg": [
+            1.8,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 3341,
+        "lostOrExtra": 0
+      },
+      "6x10": {
+        "clients": 6,
+        "window": 10,
+        "inFlight": 60,
+        "ok": 281550,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 35187,
+        "ackMs": {
+          "n": 281550,
+          "p50": 1.53,
+          "p95": 2.9,
+          "p99": 4.71,
+          "max": 16.5
+        },
+        "clientCpuPct": 19,
+        "serverCpuPct": 101,
+        "serverCpuUsPerOp": 29,
+        "machine": {
+          "loadavg": [
+            1.6,
+            1.9,
+            2.1
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 281550,
+        "lostOrExtra": 0
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 358700,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 44761,
+        "ackMs": {
+          "n": 358700,
+          "p50": 12.39,
+          "p95": 17.16,
+          "p99": 20.34,
+          "max": 36.5
+        },
+        "clientCpuPct": 15,
+        "serverCpuPct": 104,
+        "serverCpuUsPerOp": 23,
+        "machine": {
+          "loadavg": [
+            1.9,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 358700,
+        "lostOrExtra": 0
+      },
+      "60x1": {
+        "clients": 60,
+        "window": 1,
+        "inFlight": 60,
+        "ok": 158692,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 19831,
+        "ackMs": {
+          "n": 158692,
+          "p50": 2.74,
+          "p95": 5.09,
+          "p99": 7.21,
+          "max": 27.9
+        },
+        "clientCpuPct": 24,
+        "serverCpuPct": 104,
+        "serverCpuUsPerOp": 52,
+        "machine": {
+          "loadavg": [
+            1.8,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 158692,
+        "lostOrExtra": 0
+      }
+    },
+    "b": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3363,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 420,
+        "ackMs": {
+          "n": 3363,
+          "p50": 2.43,
+          "p95": 2.75,
+          "p99": 3.39,
+          "max": 14.9
+        },
+        "clientCpuPct": 10,
+        "serverCpuPct": 40,
+        "serverCpuUsPerOp": 952,
+        "machine": {
+          "loadavg": [
+            1.8,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      },
+      "8x50": {
+        "clients": 8,
+        "window": 50,
+        "inFlight": 400,
+        "ok": 446300,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 55760,
+        "ackMs": {
+          "n": 446300,
+          "p50": 6.05,
+          "p95": 11.03,
+          "p99": 26.28,
+          "max": 55.8
+        },
+        "clientCpuPct": 24,
+        "serverCpuPct": 98,
+        "serverCpuUsPerOp": 18,
+        "machine": {
+          "loadavg": [
+            2,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      },
+      "32x50": {
+        "clients": 32,
+        "window": 50,
+        "inFlight": 1600,
+        "ok": 406700,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 50701,
+        "ackMs": {
+          "n": 406700,
+          "p50": 28.19,
+          "p95": 50.09,
+          "p99": 143.49,
+          "max": 230.1
+        },
+        "clientCpuPct": 23,
+        "serverCpuPct": 90,
+        "serverCpuUsPerOp": 18,
+        "machine": {
+          "loadavg": [
+            2.2,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      }
+    }
+  },
+  "ember#pr10-base3": {
+    "n": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 4429,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 554,
+        "ackMs": {
+          "n": 4429,
+          "p50": 1.85,
+          "p95": 2.05,
+          "p99": 2.47,
+          "max": 14.3
+        },
+        "clientCpuPct": 12,
+        "serverCpuPct": 24,
+        "serverCpuUsPerOp": 434,
+        "machine": {
+          "loadavg": [
+            2.1,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 2293500,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 286631,
+        "ackMs": {
+          "n": 2293500,
+          "p50": 1.87,
+          "p95": 2.83,
+          "p99": 5.91,
+          "max": 13.7
+        },
+        "clientCpuPct": 74,
+        "serverCpuPct": 106,
+        "serverCpuUsPerOp": 4,
+        "machine": {
+          "loadavg": [
+            1.9,
+            2,
+            2.1
+          ],
+          "cpus": 8
+        }
+      }
+    },
+    "a": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3325,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 416,
+        "ackMs": {
+          "n": 3325,
+          "p50": 2.46,
+          "p95": 2.85,
+          "p99": 3.98,
+          "max": 18.8
+        },
+        "clientCpuPct": 11,
+        "serverCpuPct": 40,
+        "serverCpuUsPerOp": 963,
+        "machine": {
+          "loadavg": [
+            2.5,
+            2.1,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 3325,
+        "lostOrExtra": 0
+      },
+      "6x10": {
+        "clients": 6,
+        "window": 10,
+        "inFlight": 60,
+        "ok": 283760,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 35467,
+        "ackMs": {
+          "n": 283760,
+          "p50": 1.53,
+          "p95": 2.49,
+          "p99": 4.57,
+          "max": 28.8
+        },
+        "clientCpuPct": 19,
+        "serverCpuPct": 102,
+        "serverCpuUsPerOp": 29,
+        "machine": {
+          "loadavg": [
+            2.4,
+            2.1,
+            2.2
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 283760,
+        "lostOrExtra": 0
+      },
+      "6x100": {
+        "clients": 6,
+        "window": 100,
+        "inFlight": 600,
+        "ok": 364900,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 45569,
+        "ackMs": {
+          "n": 364900,
+          "p50": 12.02,
+          "p95": 17.12,
+          "p99": 20.34,
+          "max": 35.5
+        },
+        "clientCpuPct": 15,
+        "serverCpuPct": 104,
+        "serverCpuUsPerOp": 23,
+        "machine": {
+          "loadavg": [
+            2.1,
+            2.1,
+            2.1
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 364900,
+        "lostOrExtra": 0
+      },
+      "60x1": {
+        "clients": 60,
+        "window": 1,
+        "inFlight": 60,
+        "ok": 160047,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 20000,
+        "ackMs": {
+          "n": 160047,
+          "p50": 2.74,
+          "p95": 5.24,
+          "p99": 6.89,
+          "max": 25.6
+        },
+        "clientCpuPct": 23,
+        "serverCpuPct": 104,
+        "serverCpuUsPerOp": 52,
+        "machine": {
+          "loadavg": [
+            2.2,
+            2.1,
+            2.1
+          ],
+          "cpus": 8
+        },
+        "finalCounter": 160047,
+        "lostOrExtra": 0
+      }
+    },
+    "b": {
+      "1x1": {
+        "clients": 1,
+        "window": 1,
+        "inFlight": 1,
+        "ok": 3407,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 426,
+        "ackMs": {
+          "n": 3407,
+          "p50": 2.41,
+          "p95": 2.76,
+          "p99": 3.69,
+          "max": 14.2
+        },
+        "clientCpuPct": 9,
+        "serverCpuPct": 39,
+        "serverCpuUsPerOp": 916,
+        "machine": {
+          "loadavg": [
+            2.3,
+            2.1,
+            2.2
+          ],
+          "cpus": 8
+        }
+      },
+      "8x50": {
+        "clients": 8,
+        "window": 50,
+        "inFlight": 400,
+        "ok": 451500,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 56404,
+        "ackMs": {
+          "n": 451500,
+          "p50": 6.05,
+          "p95": 12.01,
+          "p99": 20.46,
+          "max": 55.5
+        },
+        "clientCpuPct": 24,
+        "serverCpuPct": 98,
+        "serverCpuUsPerOp": 17,
+        "machine": {
+          "loadavg": [
+            2.2,
+            2.1,
+            2.1
+          ],
+          "cpus": 8
+        }
+      },
+      "32x50": {
+        "clients": 32,
+        "window": 50,
+        "inFlight": 1600,
+        "ok": 443150,
+        "errors": 0,
+        "firstErrors": [],
+        "perSecond": 55235,
+        "ackMs": {
+          "n": 443150,
+          "p50": 27.39,
+          "p95": 32.38,
+          "p99": 142.33,
+          "max": 167.7
+        },
+        "clientCpuPct": 23,
+        "serverCpuPct": 96,
+        "serverCpuUsPerOp": 17,
+        "machine": {
+          "loadavg": [
+            2.6,
+            2.2,
+            2.2
           ],
           "cpus": 8
         }

@@ -1,0 +1,73 @@
+meta: {"lastRun":"2026-11-30T03:37:25.819Z","runtime":"bun 1.4.2","machine":{"loadavg":[2.9,2.6,2.3],"cpus":8},"cpu":"Apple M3","durationMs":8000,"only":["w","r","f","c","s","x","q","m"]}
+w put 1x1 [plaintext]: {"ok":3331,"errors":0,"firstErrors":[],"perSecond":416,"ackMs":{"n":3331,"p50":2.45,"p95":2.83,"p99":4.36},"wallMs":8003,"clientCpuMs":909,"serverCpuMs":3260,"clientCpuPct":11,"serverCpuPct":41,"clientCpuUsPerOp":273,"serverCpuUsPerOp":979,"wireOutBytesPerOp":211,"rowsWrittenPerOp":3,"machine":{"loadavg":[2.6,2.5,2.3],"cpus":8}}
+w put 1x1 [e2ee classic]: {"ok":3161,"errors":0,"firstErrors":[],"perSecond":395,"ackMs":{"n":3161,"p50":2.29,"p95":3.61,"p99":4.59},"wallMs":8001,"clientCpuMs":1818,"serverCpuMs":2840,"clientCpuPct":23,"serverCpuPct":35,"clientCpuUsPerOp":575,"serverCpuUsPerOp":898,"wireOutBytesPerOp":664,"rowsWrittenPerOp":3,"machine":{"loadavg":[2.4,2.5,2.3],"cpus":8}}
+w put 1x1 [e2ee pq-hybrid]: {"ok":3112,"errors":0,"firstErrors":[],"perSecond":389,"ackMs":{"n":3112,"p50":2.53,"p95":3.7,"p99":4.8},"wallMs":8002,"clientCpuMs":1814,"serverCpuMs":2900,"clientCpuPct":23,"serverCpuPct":36,"clientCpuUsPerOp":583,"serverCpuUsPerOp":932,"wireOutBytesPerOp":666,"rowsWrittenPerOp":3,"machine":{"loadavg":[2.5,2.5,2.3],"cpus":8}}
+w put 8x50 [plaintext]: {"ok":461650,"errors":0,"firstErrors":[],"perSecond":57677,"ackMs":{"n":461650,"p50":6.06,"p95":10.37,"p99":20.5},"wallMs":8004,"clientCpuMs":1948,"serverCpuMs":8060,"clientCpuPct":24,"serverCpuPct":101,"clientCpuUsPerOp":4,"serverCpuUsPerOp":17,"wireOutBytesPerOp":194,"rowsWrittenPerOp":2.02,"machine":{"loadavg":[2.3,2.4,2.3],"cpus":8}}
+w put 8x50 [e2ee classic]: {"ok":75992,"errors":0,"firstErrors":[],"perSecond":9484,"ackMs":{"n":75992,"p50":41.36,"p95":54.55,"p99":87.43},"wallMs":8013,"clientCpuMs":5989,"serverCpuMs":8190,"clientCpuPct":75,"serverCpuPct":102,"clientCpuUsPerOp":79,"serverCpuUsPerOp":108,"wireOutBytesPerOp":644,"rowsWrittenPerOp":2.03,"machine":{"loadavg":[2.4,2.5,2.3],"cpus":8}}
+w put 8x50 [e2ee pq-hybrid]: {"ok":71371,"errors":0,"firstErrors":[],"perSecond":8886,"ackMs":{"n":71371,"p50":43.8,"p95":59.59,"p99":79.21},"wallMs":8032,"clientCpuMs":5640,"serverCpuMs":7950,"clientCpuPct":70,"serverCpuPct":99,"clientCpuUsPerOp":79,"serverCpuUsPerOp":111,"wireOutBytesPerOp":646,"rowsWrittenPerOp":2.02,"machine":{"loadavg":[2.3,2.4,2.3],"cpus":8}}
+r ws recent(10) c1 [plaintext]: {"n":300,"p50":0.34,"p95":0.44,"p99":0.81,"clientCpuUsPerQuery":77,"answerBytes":1919}
+r ws page(20) c1 [plaintext]: {"n":300,"p50":0.35,"p95":0.4,"p99":0.93,"clientCpuUsPerQuery":80,"answerBytes":3853}
+r ws recent(10) c4 [plaintext]: {"n":600,"p50":0.46,"p95":0.64,"p99":1.26,"clientCpuUsPerQuery":22,"answerBytes":1919}
+r ws page(20) c4 [plaintext]: {"n":600,"p50":0.54,"p95":0.68,"p99":1.22,"clientCpuUsPerQuery":20,"answerBytes":3853}
+r ws recent(10) c1 [e2ee classic]: {"n":300,"p50":0.53,"p95":0.71,"p99":3.86,"clientCpuUsPerQuery":320,"answerBytes":6019}
+r ws page(20) c1 [e2ee classic]: {"n":300,"p50":0.69,"p95":0.78,"p99":6.16,"clientCpuUsPerQuery":350,"answerBytes":12054}
+r ws recent(10) c4 [e2ee classic]: {"n":600,"p50":1.14,"p95":1.49,"p99":8.85,"clientCpuUsPerQuery":250,"answerBytes":6019}
+r ws page(20) c4 [e2ee classic]: {"n":600,"p50":1.82,"p95":3.1,"p99":6.11,"clientCpuUsPerQuery":268,"answerBytes":12054}
+r ws recent(10) c1 [e2ee pq-hybrid]: {"n":300,"p50":0.47,"p95":0.55,"p99":1.76,"clientCpuUsPerQuery":177,"answerBytes":6039}
+r ws page(20) c1 [e2ee pq-hybrid]: {"n":300,"p50":0.65,"p95":0.82,"p99":6.72,"clientCpuUsPerQuery":353,"answerBytes":12094}
+r ws recent(10) c4 [e2ee pq-hybrid]: {"n":600,"p50":1.02,"p95":1.25,"p99":6.53,"clientCpuUsPerQuery":135,"answerBytes":6039}
+r ws page(20) c4 [e2ee pq-hybrid]: {"n":600,"p50":1.7,"p95":1.99,"p99":7.15,"clientCpuUsPerQuery":238,"answerBytes":12094}
+f first result recent(10), new client, warm shard [plaintext]: {"n":30,"p50":0.32,"p95":0.44,"p99":0.55}
+f first result recent(10), new client, warm shard [e2ee classic]: {"n":30,"p50":1.05,"p95":1.33,"p99":3.53}
+f first result recent(10), new client, warm shard [e2ee pq-hybrid]: {"n":30,"p50":1.45,"p95":1.69,"p99":1.77}
+c fan-out 100 [plaintext]: {"subscribers":100,"allSubscribed":true,"updates":2000,"expected":2000,"deliveryFromSendMs":{"n":2000,"p50":7.57,"p95":11.04,"p99":12.32},"bytesPerUpdate":255,"clientCpuUsPerDelivery":91,"serverCpuMs":220,"machine":{"loadavg":[5.9,3.2,2.6],"cpus":8}}
+c fan-out 100 [e2ee classic]: {"subscribers":100,"allSubscribed":true,"updates":2000,"expected":2000,"deliveryFromSendMs":{"n":2000,"p50":20.63,"p95":29.64,"p99":31.1},"bytesPerUpdate":670,"clientCpuUsPerDelivery":373,"serverCpuMs":310,"machine":{"loadavg":[5.2,3.2,2.6],"cpus":8}}
+c fan-out 100 [e2ee pq-hybrid]: {"subscribers":100,"allSubscribed":true,"updates":2000,"expected":2000,"deliveryFromSendMs":{"n":2000,"p50":20.26,"p95":28.48,"p99":32.55},"bytesPerUpdate":672,"clientCpuUsPerDelivery":376,"serverCpuMs":320,"machine":{"loadavg":[4.5,3.1,2.5],"cpus":8}}
+c fan-out 1000 [plaintext]: {"subscribers":1000,"allSubscribed":true,"updates":20000,"expected":20000,"deliveryFromSendMs":{"n":20000,"p50":27.78,"p95":41.15,"p99":44.94},"bytesPerUpdate":255,"clientCpuUsPerDelivery":30,"serverCpuMs":820,"machine":{"loadavg":[3.7,3,2.5],"cpus":8}}
+c fan-out 1000 [e2ee classic]: {"subscribers":1000,"allSubscribed":true,"updates":20000,"expected":20000,"deliveryFromSendMs":{"n":20000,"p50":80.11,"p95":104.83,"p99":107.77},"bytesPerUpdate":671,"clientCpuUsPerDelivery":142,"serverCpuMs":880,"machine":{"loadavg":[3.3,2.9,2.5],"cpus":8}}
+c fan-out 1000 [e2ee pq-hybrid]: {"subscribers":1000,"allSubscribed":true,"updates":20000,"expected":20000,"deliveryFromSendMs":{"n":20000,"p50":90.24,"p95":111.9,"p99":116.95},"bytesPerUpdate":673,"clientCpuUsPerDelivery":146,"serverCpuMs":960,"machine":{"loadavg":[2.8,2.8,2.5],"cpus":8}}
+x file 10 MiB [plaintext]: {"uploadMBps":84,"uploadMs":119,"uploadPeakRssMiB":11.4,"downloadMBps":1328,"downloadPeakRssMiB":0,"rangeSeek4KiBMs":{"n":20,"p50":0.52,"p95":1.08,"p99":1.08},"machine":{"loadavg":[2.8,2.8,2.5],"cpus":8}}
+x file 10 MiB [e2ee classic]: {"uploadMBps":75,"uploadMs":134,"uploadPeakRssMiB":2.1,"downloadMBps":197,"downloadPeakRssMiB":0.2,"rangeSeek4KiBMs":{"n":20,"p50":1.39,"p95":3.41,"p99":3.41},"machine":{"loadavg":[2.8,2.8,2.5],"cpus":8}}
+x file 50 MiB [plaintext]: {"uploadMBps":35,"uploadMs":1430,"uploadPeakRssMiB":17.5,"downloadMBps":2264,"downloadPeakRssMiB":0,"rangeSeek4KiBMs":{"n":20,"p50":0.43,"p95":0.89,"p99":0.89},"machine":{"loadavg":[2.8,2.8,2.5],"cpus":8}}
+x file 50 MiB [e2ee classic]: {"uploadMBps":35,"uploadMs":1440,"uploadPeakRssMiB":14.2,"downloadMBps":186,"downloadPeakRssMiB":37,"rangeSeek4KiBMs":{"n":20,"p50":1.39,"p95":2.27,"p99":2.27},"machine":{"loadavg":[2.6,2.8,2.5],"cpus":8}}
+s grant body bytes [e2ee classic]: 389, created in 1.7 ms
+s O(1) share of a 50 MiB file [e2ee classic]: {"fileMiB":50,"shareMs":{"n":10,"p50":2.64,"p95":4.15,"p99":4.15},"rowsWrittenPerGrant":{"n":10,"p50":5,"p95":5,"p99":5},"bytesReuploaded":0,"filesRows":{"before":1,"after":1}}
+s grant body bytes [e2ee pq-hybrid]: 1481, created in 12.0 ms
+s O(1) share of a 50 MiB file [e2ee pq-hybrid]: {"fileMiB":50,"shareMs":{"n":10,"p50":16.96,"p95":31.87,"p99":31.87},"rowsWrittenPerGrant":{"n":10,"p50":5,"p95":5,"p99":5},"bytesReuploaded":0,"filesRows":{"before":1,"after":1}}
+q search 10000 docs [100% plaintext]: {"docs":10000,"sealed":0,"seedMs":350,"indexed":10000,"indexDocsPerSec":20130,"indexMs":497,"indexClientCpuMs":1027,"wasmHeapMiB":1.6,"wasmHeapTotalMiB":9.6,"rssGrowthMiB":10.1,"hybridQueryMs":{"n":200,"p50":6.51,"p95":7.29,"p99":11.41},"serverOnlyQueryMs":{"n":200,"p50":3.06,"p95":3.45,"p99":4.25},"avgHits":20,"machine":{"loadavg":[2.6,2.8,2.5],"cpus":8}}
+q search 10000 docs [100% encrypted]: {"docs":10000,"sealed":10000,"seedMs":1424,"indexed":10000,"indexDocsPerSec":15359,"indexMs":651,"indexClientCpuMs":609,"wasmHeapMiB":0,"wasmHeapTotalMiB":9.6,"rssGrowthMiB":0.4,"hybridQueryMs":{"n":200,"p50":3.19,"p95":3.34,"p99":4.36},"serverOnlyQueryMs":{"n":200,"p50":0.11,"p95":0.15,"p99":1.11},"avgHits":20,"machine":{"loadavg":[2.6,2.8,2.5],"cpus":8}}
+q search 10000 docs [50/50 mixed]: {"docs":10000,"sealed":5000,"seedMs":883,"indexed":10000,"indexDocsPerSec":19074,"indexMs":524,"indexClientCpuMs":492,"wasmHeapMiB":0,"wasmHeapTotalMiB":9.6,"rssGrowthMiB":0,"hybridQueryMs":{"n":200,"p50":4.7,"p95":5.17,"p99":5.31},"serverOnlyQueryMs":{"n":200,"p50":1.38,"p95":1.49,"p99":2.13},"avgHits":20,"machine":{"loadavg":[2.7,2.8,2.5],"cpus":8}}
+m encrypt server-side [e2ee classic]: {"docs":1000,"docsPerSec":1591,"ms":629,"batches":10,"serverCpuMsPerBatch":65,"rowsWritten":2524,"rowsWrittenPerDoc":2.52,"machine":{"loadavg":[2.7,2.8,2.5],"cpus":8}}
+m encrypt client-side [e2ee classic]: {"docs":1000,"changed":1000,"docsPerSec":2419,"ms":413,"clientCpuMsPerBatch":20,"serverCpuMsPerBatch":26,"rowsWritten":2115,"rowsWrittenPerDoc":2.12,"machine":{"loadavg":[2.7,2.8,2.5],"cpus":8}}
+m rekey client-side [e2ee classic]: {"docs":1000,"changed":1000,"docsPerSec":616,"ms":1623,"clientCpuMsPerBatch":71,"serverCpuMsPerBatch":146,"rowsWritten":1125,"rowsWrittenPerDoc":1.13,"machine":{"loadavg":[2.6,2.8,2.5],"cpus":8}}
+m decrypt client-side [e2ee classic]: {"docs":1000,"changed":1000,"docsPerSec":2038,"ms":491,"clientCpuMsPerBatch":23,"serverCpuMsPerBatch":28,"rowsWritten":2045,"rowsWrittenPerDoc":2.04,"machine":{"loadavg":[2.6,2.8,2.5],"cpus":8}}
+m encrypt server-side [e2ee pq-hybrid]: {"docs":1000,"docsPerSec":918,"ms":1089,"batches":10,"serverCpuMsPerBatch":104,"rowsWritten":2534,"rowsWrittenPerDoc":2.53,"machine":{"loadavg":[2.6,2.8,2.5],"cpus":8}}
+m encrypt client-side [e2ee pq-hybrid]: {"docs":1000,"changed":1000,"docsPerSec":818,"ms":1222,"clientCpuMsPerBatch":100,"serverCpuMsPerBatch":32,"rowsWritten":2115,"rowsWrittenPerDoc":2.12,"machine":{"loadavg":[2.6,2.8,2.5],"cpus":8}}
+m rekey client-side [e2ee pq-hybrid]: {"docs":1000,"changed":1000,"docsPerSec":331,"ms":3023,"clientCpuMsPerBatch":197,"serverCpuMsPerBatch":152,"rowsWritten":1125,"rowsWrittenPerDoc":1.13,"machine":{"loadavg":[2.7,2.8,2.5],"cpus":8}}
+m decrypt client-side [e2ee pq-hybrid]: {"docs":1000,"changed":1000,"docsPerSec":527,"ms":1896,"clientCpuMsPerBatch":163,"serverCpuMsPerBatch":36,"rowsWritten":2045,"rowsWrittenPerDoc":2.04,"machine":{"loadavg":[2.7,2.8,2.5],"cpus":8}}
+
+--- run r,f ---
+meta: {"lastRun":"2026-11-30T04:45:32.929Z","runtime":"bun 1.4.2","machine":{"loadavg":[1.8,2,2.2],"cpus":8},"cpu":"Apple M3","durationMs":8000,"only":["r","f"],"sections":{"writes":"2026-11-30T03:37:25.819Z","reads":"2026-11-30T04:45:32.929Z","first":"2026-11-30T04:45:32.929Z","fanout":"2026-11-30T03:37:25.819Z","sharing":"2026-11-30T03:37:25.819Z","files":"2026-11-30T03:37:25.819Z","search":"2026-11-30T03:37:25.819Z","migration":"2026-11-30T03:37:25.819Z"}}
+r socket recent(10) c1 [plaintext]: {"n":300,"p50":0.1,"p95":0.16,"p99":0.45,"overSocket":300,"clientCpuUsPerQuery":50,"answerBytes":1919}
+r socket page(20) c1 [plaintext]: {"n":300,"p50":0.11,"p95":0.14,"p99":0.4,"overSocket":300,"clientCpuUsPerQuery":30,"answerBytes":3853}
+r socket recent(10) c4 [plaintext]: {"n":600,"p50":0.23,"p95":0.26,"p99":0.63,"overSocket":600,"clientCpuUsPerQuery":25,"answerBytes":1919}
+r socket page(20) c4 [plaintext]: {"n":600,"p50":0.3,"p95":0.34,"p99":0.7,"overSocket":600,"clientCpuUsPerQuery":25,"answerBytes":3853}
+r socket recent(10) cache hit c1 [e2ee classic]: {"n":300,"p50":0.25,"p95":0.33,"p99":1.45,"overSocket":300,"clientCpuUsPerQuery":290,"answerBytes":6019}
+r socket page(20) cache hit c1 [e2ee classic]: {"n":300,"p50":0.37,"p95":0.44,"p99":0.9,"overSocket":300,"clientCpuUsPerQuery":333,"answerBytes":12054}
+r socket recent(10) cache hit c4 [e2ee classic]: {"n":600,"p50":0.39,"p95":0.91,"p99":1.79,"overSocket":600,"clientCpuUsPerQuery":240,"answerBytes":6019}
+r socket page(20) cache hit c4 [e2ee classic]: {"n":600,"p50":0.72,"p95":1.04,"p99":8.32,"overSocket":600,"clientCpuUsPerQuery":315,"answerBytes":12054}
+r socket recent(10) decrypt c1 [e2ee classic]: {"n":300,"p50":0.59,"p95":0.7,"p99":2.71,"overSocket":300,"clientCpuUsPerQuery":900,"answerBytes":6019}
+r socket page(20) decrypt c1 [e2ee classic]: {"n":300,"p50":1.08,"p95":1.3,"p99":8.48,"overSocket":300,"clientCpuUsPerQuery":1663,"answerBytes":12054}
+r socket recent(10) decrypt c4 [e2ee classic]: {"n":600,"p50":1.2,"p95":1.53,"p99":12.72,"overSocket":600,"clientCpuUsPerQuery":558,"answerBytes":6019}
+r socket page(20) decrypt c4 [e2ee classic]: {"n":600,"p50":2.35,"p95":2.54,"p99":12.99,"overSocket":600,"clientCpuUsPerQuery":843,"answerBytes":12054}
+r socket recent(10) cache hit c1 [e2ee pq-hybrid]: {"n":300,"p50":0.2,"p95":0.23,"p99":0.33,"overSocket":300,"clientCpuUsPerQuery":117,"answerBytes":6039}
+r socket page(20) cache hit c1 [e2ee pq-hybrid]: {"n":300,"p50":0.35,"p95":0.41,"p99":1.5,"overSocket":300,"clientCpuUsPerQuery":253,"answerBytes":12094}
+r socket recent(10) cache hit c4 [e2ee pq-hybrid]: {"n":600,"p50":0.39,"p95":0.45,"p99":1.52,"overSocket":600,"clientCpuUsPerQuery":115,"answerBytes":6039}
+r socket page(20) cache hit c4 [e2ee pq-hybrid]: {"n":600,"p50":0.72,"p95":1.42,"p99":7.1,"overSocket":600,"clientCpuUsPerQuery":255,"answerBytes":12094}
+r socket recent(10) decrypt c1 [e2ee pq-hybrid]: {"n":300,"p50":0.55,"p95":0.62,"p99":2.24,"overSocket":300,"clientCpuUsPerQuery":683,"answerBytes":6039}
+r socket page(20) decrypt c1 [e2ee pq-hybrid]: {"n":300,"p50":1.05,"p95":1.18,"p99":9.19,"overSocket":300,"clientCpuUsPerQuery":1377,"answerBytes":12094}
+r socket recent(10) decrypt c4 [e2ee pq-hybrid]: {"n":600,"p50":1.21,"p95":1.31,"p99":7.55,"overSocket":600,"clientCpuUsPerQuery":462,"answerBytes":6039}
+r socket page(20) decrypt c4 [e2ee pq-hybrid]: {"n":600,"p50":2.33,"p95":2.96,"p99":13.92,"overSocket":600,"clientCpuUsPerQuery":882,"answerBytes":12094}
+f first result recent(10), new client over HTTP (plugin unlock + first decrypt included), warm shard [plaintext]: {"n":30,"p50":0.37,"p95":0.51,"p99":0.65}
+f first result recent(10), new client over HTTP (plugin unlock + first decrypt included), warm shard [e2ee classic]: {"n":30,"p50":1.02,"p95":1.15,"p99":1.28}
+f first result recent(10), new client over HTTP (plugin unlock + first decrypt included), warm shard [e2ee pq-hybrid]: {"n":30,"p50":1.41,"p95":1.7,"p99":1.85}

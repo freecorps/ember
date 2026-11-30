@@ -4,6 +4,7 @@
 // session events and `refresh()`.
 import { describe, expect, it } from "vitest";
 import { anyApi, composePlugins, MemoryPendingStorage, watchPaginatedQuery, type ClientPlugin, type ClientPluginHost, type ClientSessionEvent, type FunctionReference, type PendingMutationRecord, type QuerySnapshot } from "../src/index.ts";
+import { FakeFunctionError } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
 type Msg = { _id: string; channel: string; body: string };
@@ -477,6 +478,24 @@ describe("plugins: lifecycle", () => {
     client.close();
   });
 
+  it("a confirm promise resolving to no args drops that call (never sends undefined args) and the next one still goes (Mira)", async () => {
+    const s = server();
+    const plugin: ClientPlugin = {
+      name: "confirming",
+      mutationArgs: (args) => ({
+        wireArgs: args,
+        confirm: (w) => (w.body === "lost" ? (Promise.resolve(undefined) as unknown as Promise<Record<string, unknown>>) : undefined),
+      }),
+    };
+    const client = makeClient(s, { plugins: [plugin], storage: new MemoryPendingStorage() });
+    const a = client.mutation(api.messages.post, { channel: "c", body: "lost" });
+    const b = client.mutation(api.messages.post, { channel: "c", body: "kept" });
+    await expect(a).rejects.toThrow(/must resolve to the new args/);
+    await b;
+    expect(s.rows(SHARD, "messages").map((m) => m.body)).toEqual(["kept"]);
+    client.close();
+  });
+
   it("a hook that re-enters and returns new optimistic args: the update runs again with them (CodeRabbit)", async () => {
     const s = server();
     let client!: ReturnType<typeof makeClient>;
@@ -597,4 +616,50 @@ describe("plugins: lifecycle", () => {
     client.close();
   });
 
+
+  it("retry: a refused call queued again with the args the plugin gives (a new mid); not for restored ones, nor under composePlugins with two transformers", async () => {
+    const s = server();
+    s.mutations["messages:post"] = (db, { channel, body }) => {
+      if (body === "taken") throw new FakeFunctionError("DocumentExists", "insert(): taken");
+      const id = db.insert("messages", { channel, body });
+      return db.all<Msg>("messages").find((m) => m._id === id);
+    };
+    const asked: Array<{ fn: string; body: unknown; code: unknown }> = [];
+    const retrying = (name: string): ClientPlugin => ({
+      name,
+      mutationArgs: (args) => ({ wireArgs: { ...args } }),
+      retry: (m, e) => {
+        asked.push({ fn: m.fn, body: m.args.body, code: (e as { code?: unknown }).code });
+        return (e as { code?: unknown }).code === "DocumentExists" ? Promise.resolve({ channel: m.args.channel, body: "fresh" }) : undefined;
+      },
+    });
+    const storage = new MemoryPendingStorage();
+    const client = makeClient(s, { plugins: [retrying("r")], storage });
+    const value = await client.mutation(api.messages.post, { channel: "c", body: "taken" });
+    expect(value).toMatchObject({ body: "fresh" });
+    expect(asked).toEqual([{ fn: "messages:post", body: "taken", code: "DocumentExists" }]);
+    const mids = s.history.flatMap((ws) => ws.sent).flatMap((m) => (m !== "ping" && m.t === "mut" ? [m.mid] : []));
+    expect(new Set(mids).size).toBe(2);
+    // Another refusal is the call's (`retry` answered undefined).
+    await expect(client.mutation(api.messages.edit, { id: "nope", body: "x" })).rejects.toMatchObject({ code: "not_found" });
+    expect(await storage.load()).toEqual([]);
+    client.close();
+
+    // Two plugins that transform args: no retry (the wire args are not the first one's output).
+    asked.length = 0;
+    const two = makeClient(s, { plugins: [composePlugins(retrying("a"), retrying("b"))] });
+    await expect(two.mutation(api.messages.post, { channel: "c", body: "taken" })).rejects.toMatchObject({ code: "DocumentExists" });
+    expect(asked).toEqual([]);
+    two.close();
+
+    // A restored mutation (no caller): `retry` is not asked, `onRestoredMutationResult` hears the refusal.
+    const restored = new MemoryPendingStorage();
+    await restored.put({ mid: "old-1", shard: SHARD, fn: "messages:post", args: { channel: "c", body: "taken" }, createdAt: Date.now() });
+    const results: unknown[] = [];
+    const again = makeClient(s, { plugins: [retrying("r")], storage: restored, onRestoredMutationResult: (_r, out) => results.push(out) });
+    await until(() => results.length === 1);
+    expect(results[0]).toMatchObject({ ok: false, error: { code: "DocumentExists" } });
+    expect(asked).toEqual([]);
+    again.close();
+  });
 });
