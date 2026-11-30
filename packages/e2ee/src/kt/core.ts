@@ -138,6 +138,14 @@ export const KT_BATCH_BUDGET: KtBudget = Object.freeze({ reads: 6000, writes: 20
 /** The wire size of a link (body and signatures, before encoding). */
 export const ktLinkBytes = (l: { body: Uint8Array; sigs: readonly Uint8Array[] }): number => l.body.length + l.sigs.reduce((n, s) => n + s.length, 0);
 
+/** What a submitted update weighs besides its links: an allowance for its entries and the JSON around them. */
+const KT_UPDATE_OVERHEAD = 256;
+/**
+ * The bytes a submission carries for one update besides its links: its serialized map proof (`proof`), its entity id
+ * (UTF-8, at most 3 bytes a code unit) and `KT_UPDATE_OVERHEAD`. Counted with the links against `submissionBytes`.
+ */
+export const ktUpdateBytes = (u: { entity: string; proof: Uint8Array }): number => u.proof.length + u.entity.length * 3 + KT_UPDATE_OVERHEAD;
+
 /**
  * The verification cost of a link, in units of one classic signature: 1 per Ed25519 signature (64 bytes), 10 per
  * hybrid one (Ed25519 + ML-DSA-65, ~10× the CPU). Read from the signatures' sizes, so it is known before verifying.
@@ -1156,8 +1164,9 @@ export type KtSubmission = { logId: string; fromSize: number; sth: SignedSth; co
 /**
  * The submission from `fromSize` (the witness's highest size): at most `epochsPerSubmission` epochs and, past the
  * first, `costPerSubmission` of links and `submissionBytes`, checked BEFORE an epoch's updates and links are read: from
- * the epoch's recorded `cost` and `bytes` (`KtStoredEpoch`), else (an epoch published before they were recorded) from
- * its link count (a link costs at least 1) and then its links. An epoch alone always fits (`costPerEpoch`,
+ * the epoch's recorded `cost` and `bytes` (`KtStoredEpoch`: its links' bytes, a lower bound), else (an epoch
+ * published before they were recorded) from its link count (a link costs at least 1); then from what it carries once
+ * read: its links and, per update, its serialized map proof and entries (`ktUpdateBytes`). An epoch alone always fits (`costPerEpoch`,
  * `epochBytes`), so what one submission reads and what the witness verifies are bounded whatever the chains' lengths:
  * a backlog of any size (thousands of links, hybrid signatures) goes in as many submissions as it needs.
  */
@@ -1189,6 +1198,8 @@ export function submissionFrom(store: KtLogStore, src: KtChainSource, logId: str
     const updates = stored.map((u, k): KtSubmittedUpdate => {
       const r = ranges[k]!;
       const links = src.links(u.chain, u.entity, r.chainGen, r.from, r.to);
+      // Its serialized map proof and entries travel too (an epoch's recorded `bytes` counts its links only).
+      b += ktUpdateBytes(u);
       for (const l of links) {
         c += ktLinkCost(l);
         b += ktLinkBytes(l);

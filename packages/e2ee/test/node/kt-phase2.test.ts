@@ -7,10 +7,14 @@ import { DatabaseSync } from "node:sqlite";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateSigningKeyPair } from "../../src/crypto/index.ts";
-import { KT_LIMITS, ktWitnessPolicy, type KtProofBundle } from "../../src/kt/core.ts";
-import { signWitnessCosig, verifyWitnessCosig } from "../../src/kt/sth.ts";
+import { KT_LIMITS, ktLinkCost, ktWitnessPolicy, type KtProofBundle, type KtSubmission } from "../../src/kt/core.ts";
+import { hex } from "../../src/crypto/bytes.ts";
+import { signingKeyId } from "../../src/sigchain.ts";
+import { KT_COSIG_MAX_AGE_MS, signWitnessCosig, verifyWitnessCosig } from "../../src/kt/sth.ts";
 import { verifyUserWithKt } from "../../src/kt/verify.ts";
 import { createReferenceWitness, memoryWitnessStorage, sqlWitnessStorage, witnessHttpHandler, type KeyTransparencyWitness, type WitnessSql } from "../../src/kt/witness.ts";
+
+const KT_WITNESS_MAX_BODY = 32 * 1024 * 1024;
 import { append, makeOrg, pub, signer } from "../chains.ts";
 import { idpKeys, ktUser, newLog, T0 } from "../kt-world.ts";
 import { as, GLOBAL, ORG, relay, SECRET, world, type W } from "./kt-app.ts";
@@ -45,6 +49,16 @@ function sqlite(): { sql: WitnessSql; tx: <T>(fn: () => T) => T } {
   };
   return { sql, tx };
 }
+
+/** The submission a relay POSTs (`init.body`), or null. */
+const bodyOf = (init?: RequestInit): KtSubmission | null => (typeof init?.body === "string" ? (decodeJson(init.body) as KtSubmission) : null);
+/** The verification cost of the links a POSTed submission carries. */
+const costOf = (init?: RequestInit): number => {
+  let n = 0;
+  for (const e of bodyOf(init)?.epochs ?? []) for (const u of e.updates) for (const l of u.links) n += ktLinkCost(l);
+  return n;
+};
+const pinOf = (k: ReturnType<typeof generateSigningKeyPair>) => hex(signingKeyId(pub(k)));
 
 /** `count` users appended (their whole chains) to the replicated directory. */
 async function users(w: W, ids: string[]) {
@@ -228,10 +242,14 @@ describe("one epoch over a witness's bounds is never POSTed (#203)", () => {
     let current: KeyTransparencyWitness = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys });
     let submitsDown = true;
     let posts = 0;
+    // POSTs carrying more than the redeployed witness's bound (700): none, in any window.
+    let overLimit = 0;
+    let strict = false;
     vi.stubGlobal("fetch", (u: string, init?: RequestInit) => {
       if (new URL(u).pathname.endsWith("/submit")) {
         if (submitsDown) return Promise.reject(new Error("down"));
         posts++;
+        if (strict && costOf(init) > 700) overLimit++;
       }
       return witnessHttpHandler(current, { base: "/v1", secret: SECRET })(new Request(u, init));
     });
@@ -252,14 +270,18 @@ describe("one epoch over a witness's bounds is never POSTed (#203)", () => {
     expect((await status(w)).treeSize).toBeGreaterThan(1);
     // The witness is redeployed with a lower bound (at least one link's worst cost), and submissions get through.
     current = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys, limits: { costPerSubmission: 700 } });
+    strict = true;
     submitsDown = false;
     await w.t.advance(120_000);
     const st = await status(w);
     expect(st.relay).toMatchObject({ status: "config", reason: "costPerSubmission" });
+    // The first window (from the redeploy to `config`) POSTed nothing over the bound either.
+    expect(overLimit).toBe(0);
     const before = posts;
     await w.t.advance(600_000);
     expect((await status(w)).relay).toMatchObject({ status: "config", reason: "costPerSubmission" });
     expect(posts).toBe(before);
+    expect(overLimit).toBe(0);
   }, 120_000);
 });
 
@@ -389,4 +411,220 @@ describe("the review of PR #208: witnesses told apart by id AND url, cosignature
     witnesses.length = 0;
     expect((await status(w)).relay).toMatchObject({ status: "ok" });
   });
+});
+
+describe("the review of PR #208, second round (the component)", () => {
+  const proofOf = (w: W, userId: string) => w.t.query(w.api.kt.userProof, { userId }, GLOBAL) as Promise<KtProofBundle>;
+  const rawSubmission = (w: W, a: Record<string, unknown>) => w.t.query(w.api.kt.rawSubmission, { a: { logId: "users", ...a } }, GLOBAL) as Promise<KtSubmission | null>;
+  const bytesOf = (sub: KtSubmission) => new TextEncoder().encode(encodeJson(sub)).length;
+
+  it("relay rows are looked up by (logId, witnessId): 70 retired witnesses' rows never hide the active one", async () => {
+    const witnesses: { id: string; url: string }[] = [];
+    for (let i = 0; i < 70; i++) witnesses.push({ id: `r${i}`, url: `https://r${i}.test/v1` });
+    const w = await world({ ktExtra: { witnesses }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
+    const report = (id: string, url: string, outcome: Record<string, unknown>) => w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: id, witnessUrl: url, outcome }, GLOBAL);
+    for (const x of witnesses) await report(x.id, x.url, { status: "config", reason: "secret" });
+    witnesses.length = 0;
+    witnesses.push({ id: "live", url: "https://live.test/v1" });
+    await report("live", "https://live.test/v1", { status: "ok", witnessSize: 0, policyReadAt: 1, policy: ktWitnessPolicy({ idpKeys, revision: 7 }) });
+    const st = await status(w);
+    expect(st.relays).toEqual([{ witnessId: "live", url: "https://live.test/v1", relay: expect.objectContaining({ status: "ok", policyRevision: 7 }) }]);
+    // The batch sees that witness's policy: it publishes (no `policy` gate).
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    expect(await status(w)).toMatchObject({ treeSize: 2 });
+  }, 60_000);
+
+  it("another signing-key pin at the same witness id and URL has seen no policy: revisions start over", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const k2 = generateSigningKeyPair("classic");
+    const U = "https://w1.test/v1";
+    const witnesses = [{ id: "w1", url: U, key: pub(k1) }];
+    const w = await world({ ktExtra: { witnesses, cosigRefreshMs: 0 }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
+    const report = (revision: number, policyKeyId: string) =>
+      w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", witnessUrl: U, policyKeyId, outcome: { status: "ok", witnessSize: 0, policyReadAt: revision * 10, policy: ktWitnessPolicy({ idpKeys, revision }) } }, GLOBAL);
+    await report(5, pinOf(k1));
+    expect((await status(w)).relays[0]!.relay).toMatchObject({ policyRevision: 5 });
+    witnesses[0]!.key = pub(k2);
+    // The former pin's policy is no policy of the new one: the batch waits for it.
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    expect(await status(w)).toMatchObject({ treeSize: 0, gate: "policy" });
+    // (The relay the gated batch asked for ran under the new pin: the former pin's policy is not kept for it.)
+    expect((await status(w)).relays[0]!.relay?.policyRevision).toBeUndefined();
+    // A late outcome of a relay under the former pin changes nothing.
+    await report(9, pinOf(k1));
+    expect((await status(w)).relays[0]!.relay?.policyRevision).toBeUndefined();
+    // The new pin's first policy is taken, at a lower revision; the gated batch runs.
+    await report(1, pinOf(k2));
+    expect((await status(w)).relays[0]!.relay).toMatchObject({ policyRevision: 1 });
+    await w.t.advance(5000);
+    expect(await status(w)).toMatchObject({ treeSize: 2 });
+  }, 60_000);
+
+  it("a slow, earlier relay never replaces a later cosignature: the higher size, then the newer timestamp, by the pinned key", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const A = "https://a.test/v1";
+    const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: A, key: pub(k1) }], cosigRefreshMs: 0 }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    vi.stubGlobal("fetch", () => Promise.reject(new Error("down")));
+    const report = (outcome: Record<string, unknown>) => w.t.mutation(w.api.kt.relayed, { logId: "users", attempt: 0, witnessId: "w1", witnessUrl: A, outcome }, GLOBAL);
+    await report({ status: "ok", witnessSize: 0, policyReadAt: 1, policy: ktWitnessPolicy({ idpKeys, revision: 1 }) });
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    const sth = (await proofOf(w, "ana")).sth;
+    expect(sth.treeSize).toBe(2);
+    const at = w.t.now();
+    const cosig = (timestamp: number, key = k1) => signWitnessCosig(sth, { witnessId: "w1", key: signer(key), timestamp });
+    const later = cosig(at);
+    await report({ status: "ok", witnessSize: 2, cosig: later, cosigSize: 2 });
+    await report({ status: "ok", witnessSize: 2, cosig: cosig(at - 1000), cosigSize: 2 });
+    expect((await proofOf(w, "ana")).cosigs).toEqual([later]);
+    // A smaller size reported late (even with a newer timestamp): the size-2 one stays.
+    await report({ status: "ok", witnessSize: 1, cosig: cosig(at + 1000), cosigSize: 1 });
+    expect((await proofOf(w, "ana")).cosigs).toEqual([later]);
+    // By another key than the pinned one: never kept.
+    await report({ status: "ok", witnessSize: 2, cosig: cosig(at + 2000, generateSigningKeyPair("classic")), cosigSize: 2 });
+    expect((await proofOf(w, "ana")).cosigs).toEqual([later]);
+    // A newer one at the same size replaces it.
+    const newer = cosig(at + 3000);
+    await report({ status: "ok", witnessSize: 2, cosig: newer, cosigSize: 2 });
+    expect((await proofOf(w, "ana")).cosigs).toEqual([newer]);
+  }, 60_000);
+
+  it("an idle log's bundled cosignature is refreshed, one chain per witness, never served expired", async () => {
+    const k1 = generateSigningKeyPair("classic");
+    const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: "https://w1.test/v1", key: pub(k1) }] }, env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const W = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => w.t.now(), idpKeys, witnessId: "w1", witnessKey: signer(k1) });
+    const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
+    let sthReads = 0;
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => {
+      if (new URL(u).pathname.endsWith("/sth")) sthReads++;
+      return h(new Request(u, init));
+    });
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    const fresh = async () => {
+      const b = await proofOf(w, "ana");
+      return (b.cosigs ?? []).filter((c) => verifyWitnessCosig(b.sth, c, pub(k1), { witnessId: "w1", now: w.t.now(), maxAgeMs: KT_COSIG_MAX_AGE_MS })).length;
+    };
+    expect(await fresh()).toBe(1);
+    const reads = sthReads;
+    for (let i = 0; i < 6; i++) {
+      await w.t.advance(10 * 60_000);
+      expect(await fresh()).toBe(1);
+      // One refresh pending at most (never a chain per relay).
+      expect(w.t.scheduled().filter((j) => j.fn.endsWith("kt:submit")).length).toBeLessThanOrEqual(1);
+    }
+    // Every 5 minutes for an hour: ~12 reads, nothing published meanwhile.
+    expect(sthReads - reads).toBeGreaterThanOrEqual(10);
+    expect(sthReads - reads).toBeLessThanOrEqual(14);
+    expect((await status(w)).treeSize).toBe(2);
+  }, 60_000);
+
+  it("each witness gets submissions under its OWN bounds: a strict one never shrinks another's", async () => {
+    const SECRET2 = "kt-relay-secret-2-0123456789";
+    const w = await world({ ktExtra: { witnesses: [{ id: "w1", url: "https://w1.test/v1" }, { id: "w2", url: "https://w2.test/v1", secretEnv: "W2_SECRET" }] }, env: { EMBER_KT_WITNESS_SECRET: SECRET, W2_SECRET: SECRET2 } });
+    const now = () => w.t.now();
+    const W1 = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys, limits: { epochs: 1 } });
+    const W2 = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys });
+    const h1 = witnessHttpHandler(W1, { base: "/v1", secret: SECRET });
+    const h2 = witnessHttpHandler(W2, { base: "/v1", secret: SECRET2 });
+    let w2up = false;
+    const epochs: Record<string, number[]> = { "w1.test": [], "w2.test": [] };
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => {
+      const url = new URL(u);
+      if (url.host === "w2.test" && !w2up && url.pathname.endsWith("/submit")) return Promise.reject(new Error("down"));
+      if (url.pathname.endsWith("/submit")) epochs[url.host]!.push(bodyOf(init)?.epochs.length ?? 0);
+      return (url.host === "w1.test" ? h1 : h2)(new Request(u, init));
+    });
+    for (const id of ["ana", "bob", "carol"]) {
+      await users(w, [id]);
+      await w.t.advance(5000);
+    }
+    const tree = (await status(w)).treeSize;
+    expect(tree).toBeGreaterThanOrEqual(3);
+    w2up = true;
+    await w.t.advance(60_000);
+    expect([(await W1.highest("users"))?.treeSize, (await W2.highest("users"))?.treeSize]).toEqual([tree, tree]);
+    expect(Math.max(...epochs["w1.test"]!)).toBe(1);
+    // w2's backlog went in submissions of several epochs (w1's bound of 1 never applied to it).
+    expect(Math.max(...epochs["w2.test"]!)).toBeGreaterThan(1);
+  }, 60_000);
+
+  it("an epoch over the witness's updatesPerEpoch: the prefix before it is relayed, then `config` (never POSTed)", async () => {
+    const w = await world({ witnessUrl: "https://witness.test/v1", env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const now = () => w.t.now();
+    let current: KeyTransparencyWitness = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys });
+    let submitsDown = true;
+    let limit = Infinity;
+    let overLimit = 0;
+    vi.stubGlobal("fetch", (u: string, init?: RequestInit) => {
+      if (new URL(u).pathname.endsWith("/submit")) {
+        if (submitsDown) return Promise.reject(new Error("down"));
+        if ((bodyOf(init)?.epochs ?? []).some((e) => e.updates.length > limit)) overLimit++;
+      }
+      return witnessHttpHandler(current, { base: "/v1", secret: SECRET })(new Request(u, init));
+    });
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    await users(w, ["bob", "carol", "dan"]);
+    await w.t.advance(5000);
+    const all = (await rawSubmission(w, { fromSize: 0 }))!;
+    const counts = all.epochs.map((e) => e.updates.length);
+    const most = Math.max(...counts);
+    expect(most).toBeGreaterThan(1);
+    limit = most - 1;
+    const first = counts.findIndex((n) => n > limit);
+    expect(first).toBeGreaterThan(0);
+    current = createReferenceWitness({ storage: memoryWitnessStorage(), now, idpKeys, limits: { updatesPerEpoch: limit } });
+    submitsDown = false;
+    await w.t.advance(120_000);
+    expect((await status(w)).relay).toMatchObject({ status: "config", reason: "updatesPerEpoch", witnessSize: first });
+    expect((await current.highest("users"))!.treeSize).toBe(first);
+    expect(overLimit).toBe(0);
+  }, 60_000);
+
+  it("the body as sent stays within the witness's maxBodyBytes: fewer epochs per POST, never a 413; one epoch over it is `config`", async () => {
+    const w = await world({ witnessUrl: "https://witness.test/v1", env: { EMBER_KT_WITNESS_SECRET: SECRET } });
+    const now = () => w.t.now();
+    const storage = memoryWitnessStorage();
+    const witness = createReferenceWitness({ storage, now, idpKeys });
+    let submitsDown = true;
+    let maxBodyBytes = KT_WITNESS_MAX_BODY;
+    let tooLarge = 0;
+    let posts = 0;
+    vi.stubGlobal("fetch", async (u: string, init?: RequestInit) => {
+      if (new URL(u).pathname.endsWith("/submit")) {
+        if (submitsDown) throw new Error("down");
+        posts++;
+      }
+      const res = await witnessHttpHandler(witness, { base: "/v1", secret: SECRET, maxBodyBytes })(new Request(u, init));
+      if (res.status === 413) tooLarge++;
+      return res;
+    });
+    await users(w, ["ana"]);
+    await w.t.advance(5000);
+    await users(w, ["bob"]);
+    await w.t.advance(5000);
+    const tree = (await status(w)).treeSize;
+    expect(tree).toBeGreaterThanOrEqual(3);
+    const singles: number[] = [];
+    for (let i = 0; i < tree; i++) singles.push(bytesOf((await rawSubmission(w, { fromSize: i, maxEpochs: 1 }))!));
+    const whole = bytesOf((await rawSubmission(w, { fromSize: 0 }))!);
+    // One epoch alone over the limit: `config`, nothing POSTed.
+    maxBodyBytes = Math.min(...singles) - 1;
+    submitsDown = false;
+    await w.t.advance(120_000);
+    expect((await status(w)).relay).toMatchObject({ status: "config", reason: "maxBodyBytes" });
+    expect([posts, tooLarge]).toEqual([0, 0]);
+    // Each epoch fits, all of them together do not: relayed in smaller POSTs, never a 413.
+    maxBodyBytes = Math.max(...singles);
+    expect(whole).toBeGreaterThan(maxBodyBytes);
+    await w.t.advance(60 * 60_000);
+    expect((await witness.highest("users"))!.treeSize).toBe(tree);
+    expect(posts).toBeGreaterThan(1);
+    expect(tooLarge).toBe(0);
+  }, 60_000);
 });
