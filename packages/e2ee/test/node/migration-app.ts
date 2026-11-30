@@ -46,7 +46,7 @@ const replicas = [
  * paused in between, a commit that throws). A `vault` table (#203) holds `E2eeFileRef`s: `doc` (a reference only),
  * `either` (a bare `v.file()` or a reference) and `plain` (a bare `v.file()`).
  */
-export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; epochGuard?: boolean; commitHook?: (ctx: any, a: any) => void; audit?: boolean } = {}) {
+export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; epochGuard?: boolean; commitHook?: (ctx: any, a: any) => void; audit?: boolean | "no-settle" } = {}) {
   const app = defineApp().use(e2eeComponent).use(workpool, { name: "pool" });
   const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi; pool: never };
   const e2ee = new E2ee(components.e2ee);
@@ -77,7 +77,7 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
     manifest,
     module: "mig",
     pool: new Workpool(components.pool as never, { maxParallelism: 1 }) as never,
-    ...(o.audit ? { audit: { redactTable: anyApi.fakeAudit!.redactTable, scrubArchives: anyApi.fakeAudit!.scrubArchives, settlePending: anyApi.fakeAudit!.settlePending } } : {}),
+    ...(o.audit ? { audit: { redactTable: anyApi.fakeAudit!.redactTable, scrubArchives: anyApi.fakeAudit!.scrubArchives, settlePending: o.audit === "no-settle" ? undefined : anyApi.fakeAudit!.settlePending } } : {}),
   });
   const fns = m.functions();
   // emberTest calls only public actions from outside (the CLI's admin calls reach internal ones): public aliases.

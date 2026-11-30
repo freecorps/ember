@@ -297,15 +297,19 @@ function relaxedFiles(s: Shape, top = true): Shape {
   if (top) relaxedMemo.set(s, out);
   return out;
 }
-/** The first file a value holds (a reference object, or a string the envelope's inventory lists), at any depth. */
-function strayFile(x: unknown, known: ReadonlySet<string> | undefined, depth = 0): FileValue | undefined {
+/**
+ * The first file a rewritten value still holds that the walk never handed to `fn` (its id not among `produced`): a
+ * reference object, or a string the old envelope's inventory lists, at any depth. Undefined when every file is
+ * accounted for.
+ */
+function unaccountedFile(x: unknown, known: ReadonlySet<string> | undefined, produced: ReadonlySet<string>, depth = 0): FileValue | undefined {
   if (depth > 32) return undefined;
-  if (typeof x === "string") return known?.has(x) ? x : undefined;
+  if (typeof x === "string") return known?.has(x) && !produced.has(x) ? x : undefined;
   if (typeof x !== "object" || x === null || x instanceof Uint8Array) return undefined;
   const r = x as { v?: unknown; id?: unknown; key?: unknown };
-  if (r.v === 1 && typeof r.id === "string" && r.key instanceof Uint8Array) return x as E2eeFileRef;
+  if (r.v === 1 && typeof r.id === "string" && r.key instanceof Uint8Array && !produced.has(r.id)) return x as E2eeFileRef;
   for (const y of Array.isArray(x) ? x : Object.values(x)) {
-    const f = strayFile(y, known, depth + 1);
+    const f = unaccountedFile(y, known, produced, depth + 1);
     if (f !== undefined) return f;
   }
   return undefined;
@@ -374,10 +378,7 @@ async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, or
       // position reaches `fn`, which converts it or refuses it (`filesOutOfShape` sees it).
       const loose = shape.members.find((m) => m.kind !== "file" && !isFileRefShape(m) && validate(relaxedFiles(m), value).ok);
       if (loose) return mapFileValues(loose, value, fn, counter, true, known);
-      // Nothing takes it, and it holds a file (a reference, or an id the envelope lists): its layout cannot be told, so
-      // it is refused (`NO_FIT`) rather than sealed with that file left out of the inventory.
-      const stray = strayFile(value, known);
-      if (stray !== undefined) await fn(stray, counter.n++, NO_FIT);
+      // Nothing takes it: kept as it is. A file in it is never handed to `fn`, which `rewriteFileValues` refuses.
       return value;
     }
     default:
@@ -386,23 +387,37 @@ async function mapFileValues(shape: Shape, value: unknown, fn: (x: FileValue, or
 }
 
 /**
- * One reference position: the reference handed to `fn` (rotated, kept, opened), then the fields its shape adds to
- * `e2eeFileRefValidator`'s kept and walked in turn (their files counted after the reference's). A reference with such
- * fields only fits a reference (`file: false`): a bare id would drop them.
+ * One reference position: the reference handed to `fn` (rotated, kept, opened) as one, and the fields its shape adds
+ * to `e2eeFileRefValidator`'s kept and walked. Ordinals follow the shape's field order, the reference taking its `id`
+ * field's place, as a plain object walk numbers them (an `EMBERF1` file in an extra field keeps the slot it was sealed
+ * at: CodeRabbit, #207). A reference with such fields only fits a reference (`file: false`): a bare id would drop them.
  */
 async function refPosition(shape: Shape, value: E2eeFileRef, fn: (x: FileValue, ordinal: number, accepts: FileAccepts) => Promise<FileValue>, counter: { n: number }, inUnion: boolean, known: ReadonlySet<string> | undefined, file: boolean): Promise<unknown> {
   const extras = refExtras(shape);
-  const head = await fn(value, counter.n++, { file: file && !extras.length, ref: true });
-  if (!extras.length) return head;
-  if (typeof head === "string") throw migrationFailed("files");
+  if (!extras.length) return fn(value, counter.n++, { file, ref: true });
+  if (shape.kind !== "object") throw migrationFailed("files");
   const src = value as unknown as Record<string, unknown>;
-  const out: Record<string, unknown> = Object.fromEntries(Object.entries(src).filter(([k]) => !FILE_REF_FIELDS.has(k)));
-  Object.assign(out, head);
-  for (const [k, s] of extras) if (Object.hasOwn(src, k)) out[k] = await mapFileValues(s, src[k], fn, counter, inUnion, known);
-  return out;
+  const walked: Record<string, unknown> = {};
+  let head: FileValue | undefined;
+  for (const [k, f] of Object.entries(shape.fields)) {
+    if (k === "id") head = await fn(value, counter.n++, { file: false, ref: true });
+    else if (!FILE_REF_FIELDS.has(k) && Object.hasOwn(src, k)) walked[k] = await mapFileValues(f.shape, src[k], fn, counter, inUnion, known);
+  }
+  if (head === undefined || typeof head === "string") throw migrationFailed("files");
+  return { ...Object.fromEntries(Object.entries(src).filter(([k]) => !FILE_REF_FIELDS.has(k))), ...head, ...walked };
 }
 
-/** `rewriteFiles` over file positions (bare ids and `E2eeFileRef`s): the new fields and every file id they hold. */
+/**
+ * `rewriteFiles` over file positions (bare ids and `E2eeFileRef`s): the new fields and every file id they hold.
+ *
+ * Two rules close the layout cases a walk over the destination schema cannot tell apart (#207), whatever union member
+ * or nesting led there; each refusal goes through `fn` with `NO_FIT` (`migrateFile` refuses it, naming the file):
+ * - every file the rewritten field still holds (a reference object, or a string the old envelope's inventory lists)
+ *   was handed to `fn`: none is sealed outside the new inventory (a member that took it as text, a value no member
+ *   takes);
+ * - a field where `fn` changed a file's form (a bare id into a reference, or back) validates against the field's
+ *   shape: a reference the runner cannot complete (an extended one with required fields of its own) is refused.
+ */
 async function rewriteFileValues(t: E2eeClientTable, fields: Record<string, unknown>, fn: (x: FileValue, slot: FileSlot, accepts: FileAccepts) => Promise<FileValue>, known?: ReadonlySet<string>): Promise<{ fields: Record<string, unknown>; files: string[] }> {
   if (!t.files) return { fields, files: [] };
   const files: string[] = [];
@@ -410,18 +425,27 @@ async function rewriteFileValues(t: E2eeClientTable, fields: Record<string, unkn
   for (const f of Object.keys(t.files).sort()) {
     const shape = t.files[f];
     if (!shape || !Object.hasOwn(out, f)) continue;
+    const counter = { n: 0 };
+    const produced = new Set<string>();
+    const converted: FileValue[] = [];
     out[f] = await mapFileValues(
       shape,
       out[f],
       async (x, ordinal, accepts) => {
         const next = await fn(x, { field: f, ordinal }, accepts);
-        files.push(typeof next === "string" ? next : next.id);
+        const id = typeof next === "string" ? next : next.id;
+        files.push(id);
+        produced.add(id);
+        if (typeof next !== typeof x) converted.push(x);
         return next;
       },
-      { n: 0 },
+      counter,
       false,
       known,
     );
+    if (converted.length && !validate(shape, out[f]).ok) await fn(converted[0]!, { field: f, ordinal: counter.n++ }, NO_FIT);
+    const left = unaccountedFile(out[f], known, produced);
+    if (left !== undefined) await fn(left, { field: f, ordinal: counter.n++ }, NO_FIT);
   }
   return { fields: out, files };
 }
@@ -663,11 +687,12 @@ export type E2eeMigrationsOptions = {
   /**
    * The app's audit log (`components.audit.lib` of `@freecorps/ember-audit`, structurally: its `redactTable`,
    * `scrubArchives` and `settlePending`): `purgeAudit` (`ember e2ee migrate --purge-audit redact|delete`) removes a
-   * table's plaintext history from it once the table is encrypted (S6 of the PR 8 review, #203). `settlePending` (an
-   * audit release before #207 has none) runs once the shard's rows are purged: an archive run that read them before
-   * the purge cannot publish them after the archives are scrubbed.
+   * table's plaintext history from it once the table is encrypted (S6 of the PR 8 review, #203). `settlePending` runs
+   * once the shard's rows are purged: an archive run that read them before the purge cannot publish them after the
+   * archives are scrubbed. Required (#207): an audit log without it (a release before #207) is refused, never purged
+   * without that fence.
    */
-  audit?: { redactTable: unknown; scrubArchives: unknown; settlePending?: unknown };
+  audit?: { redactTable: unknown; scrubArchives: unknown; settlePending: unknown };
 };
 
 type Ctx = { db: unknown; auth: { getUserIdentity(): { subject: string } | null }; runQuery(fn: unknown, args?: unknown): unknown; runMutation(fn: unknown, args?: unknown): unknown; scheduler?: { runAfter(ms: number, fn: unknown, args: unknown): unknown } };
@@ -848,7 +873,8 @@ export class E2eeMigrations {
         handler: async (c0: unknown, a) => {
           const ctx = c0 as ActionCtxLike & { runAction(fn: unknown, args?: unknown): Promise<unknown> };
           const audit = self.options.audit;
-          if (!audit) throw migrationFailed("audit");
+          // No audit log, or one that cannot settle its pending archive batch (#207): nothing is purged.
+          if (!audit || !audit.settlePending) throw migrationFailed("audit");
           const t = self.table(a.table);
           const st = (await ctx.runQuery(c.migrations.status, { name: migrationJobName(a.table, "encrypt") })) as E2eeMigrationStatus | null;
           if (st?.state !== "done") throw migrationFailed("state");
@@ -856,7 +882,7 @@ export class E2eeMigrations {
           if (a.archives) return ctx.runAction(audit.scrubArchives, args);
           const r = (await ctx.runMutation(audit.redactTable, args)) as { done?: unknown };
           // The shard's rows are purged: its pending archive batch is written again from them (#207).
-          if (r?.done === true && audit.settlePending) await ctx.runAction(audit.settlePending, {});
+          if (r?.done === true) await ctx.runAction(audit.settlePending, {});
           return r;
         },
       }),

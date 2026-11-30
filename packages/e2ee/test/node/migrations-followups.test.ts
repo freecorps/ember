@@ -461,6 +461,70 @@ describe("#203: EMBERF2 in the client runner (path B)", () => {
     expect((await get(w, id))!._e2ee!.epoch).toBe(1);
   });
 
+  it("an extended reference declaring a field before `id`: its EMBERF1 file keeps the slot it was sealed at (#207)", async () => {
+    const w = await migrationWorld();
+    const vt = w.manifest.tables.vault!;
+    const ref = vt.files!.doc! as { kind: "object"; fields: Record<string, unknown> };
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, doc: { kind: "object", fields: { attachment: { shape: { kind: "file" }, optional: true }, ...ref.fields } } } } } };
+    const r1 = await upload(w, enc.encode("main"));
+    let att = "";
+    const id = await sealedVault(w, 1, async (seal, docId) => {
+      // Sealed where a plain object walk puts it: `attachment` comes first, ordinal 0.
+      att = await putFile(w, await sealFileBlob(enc.encode("first field"), { doc: { shard: "org:acme", table: "vault", docId }, field: "doc", ordinal: 0 }, seal), true);
+      return { fields: { title: "t", doc: { ...r1, attachment: att } }, files: [att, r1.id] };
+    });
+    await w.rotate();
+    expect(await runner(w, "rekey", { manifest: manifest as never })).toMatchObject({ state: "done", changed: 1 });
+    const d = (await get(w, id))!;
+    const f = (await openScope(w, d, 2)).doc as unknown as E2eeFileRef & { attachment: string };
+    expect(f.id).not.toBe(r1.id);
+    const blob = await readFile(w, f.attachment);
+    const opened = await openFileBlob(blob, { doc: { shard: "org:acme", table: "vault", docId: id }, field: "doc", ordinal: 0 }, async (doc, envelope) => (await openEnvelope({ doc, envelope, key: sealKey(w, 2), expect: { scope: "org:acme", wkm: ["scope-aes-gcm"] } })).fields);
+    expect(new TextDecoder().decode(opened)).toBe("first field");
+    expect(new Set(d._e2ee!.files)).toEqual(new Set([f.id, f.attachment]));
+  });
+
+  it("reshape-fields: a v.file() that becomes a reference the runner cannot complete (a required field of its own) is refused (#207)", async () => {
+    const w = await migrationWorld();
+    let bare = "";
+    const id = await sealedVault(w, 1, async (seal, docId) => {
+      bare = await putFile(w, await sealFileBlob(enc.encode("needs a caption"), { doc: { shard: "org:acme", table: "vault", docId }, field: "plain", ordinal: 0 }, seal), true);
+      return { fields: { title: "t", plain: bare }, files: [bare] };
+    });
+    const vt = w.manifest.tables.vault!;
+    const ref = vt.files!.doc! as { kind: "object"; fields: Record<string, unknown> };
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, fields: [...vt.fields, "note"], files: { ...vt.files, plain: { kind: "object", fields: { ...ref.fields, caption: { shape: { kind: "string" }, optional: false } } } } } } };
+    await expect(runner(w, "reshape-fields", { manifest: manifest as never })).rejects.toMatchObject({ data: { reason: "files" } });
+    expect((await status(w, "reshape-fields")).lastError).toContain(`file ${bare} of document ${id}`);
+    expect((await get(w, id))!._e2ee!.files).toEqual([bare]);
+  });
+
+  it("a union member that takes an inventoried file id as text never hides it: refused; a string the inventory does not list stays text (#207)", async () => {
+    const w = await migrationWorld();
+    const vt = w.manifest.tables.vault!;
+    const fv = fieldsVersion(vt.fields);
+    const asText = { kind: "object", fields: { attachment: { shape: { kind: "string" }, optional: false } } };
+    const asRef = { kind: "object", fields: { attachment: { shape: vt.files!.doc!, optional: false } } };
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, either: { kind: "union", members: [asText, asRef] } } } } };
+    const sealedFv = async (make: (seal: (d: { shard: string; table: string; docId: string }, f: Record<string, unknown>) => Promise<E2eeEnvelope>, docId: string) => Promise<{ fields: Record<string, unknown>; files: string[] }>) => {
+      const docId = makeIdMicros("vault", Date.now() * 1000 + Math.floor(Math.random() * 1000), Math.random);
+      const doc = { shard: "org:acme", table: "vault", docId };
+      const { fields, files } = await make((d, f) => sealEnvelope({ doc: d, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields: f }), docId);
+      await insert(w, { _e2ee: await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields, ...(files.length ? { files } : {}), fv }) }, docId);
+      return docId;
+    };
+    // Text the inventory does not list: left alone (same fields version, nothing to do).
+    await sealedFv(async () => ({ fields: { title: "t", either: { attachment: "just text" } }, files: [] }));
+    expect(await runner(w, "reshape-fields", { manifest: manifest as never })).toMatchObject({ state: "done", changed: 0 });
+    let att = "";
+    const id = await sealedFv(async (seal, docId) => {
+      att = await putFile(w, await sealFileBlob(enc.encode("hidden as text"), { doc: { shard: "org:acme", table: "vault", docId }, field: "either", ordinal: 0 }, seal), true);
+      return { fields: { title: "t", either: { attachment: att } }, files: [att] };
+    });
+    await expect(runner(w, "reshape-fields", { manifest: manifest as never, restart: true })).rejects.toMatchObject({ data: { reason: "files" } });
+    expect((await status(w, "reshape-fields")).lastError).toContain(`file ${att} of document ${id}`);
+  });
+
   it("reshape-fields: a v.file() that becomes v.union(E2eeFileRef, v.string()) keeps its file in the inventory; a string the envelope never listed stays a string (#207)", async () => {
     const w = await migrationWorld();
     const sentinel = "b".repeat(32);
@@ -693,6 +757,15 @@ describe("#203 (S6): purgeAudit, the table's plaintext history out of the app's 
   it("without the app's audit log: E2eeMigrationFailed { audit }", async () => {
     const w = await migrationWorld();
     await expect(purge(w, { table: "vault", mode: "redact" })).rejects.toMatchObject({ data: { reason: "audit" } });
+  });
+
+  it("an audit log that cannot settle its pending archive batch (no settlePending) is refused before anything is purged (#207)", async () => {
+    const w = await migrationWorld({ audit: "no-settle" });
+    await insert(w, { title: "t" });
+    await w.as("ana").mutation(w.api.mig("start"), { table: "vault", direction: "encrypt" } as never, ORG as never);
+    await w.t.finishScheduled();
+    for (const archives of [false, true]) await expect(purge(w, { table: "vault", mode: "redact", archives })).rejects.toMatchObject({ data: { reason: "audit" } });
+    expect(w.auditCalls).toEqual([]);
   });
 });
 
