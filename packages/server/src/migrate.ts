@@ -126,7 +126,7 @@ export const isE2eeArmToken = (x: unknown): x is string => typeof x === "string"
  */
 export function parseE2eeAllow(text: unknown): (E2eeAllow & { version: string; token?: string }) | undefined {
   if (typeof text !== "string") return undefined;
-  const m = /^([0-9a-f]{8,128}):((?:migration|downgrade)(?:,(?:migration|downgrade))?)(?::([^:]*))?$/.exec(text.trim());
+  const m = /^([0-9a-f]{8,128}):((?:migration|downgrade)(?:,(?:migration|downgrade))?)(?::([A-Za-z0-9_-]{22,64}))?$/.exec(text.trim());
   if (!m) return undefined;
   const flags = m[2]!.split(",");
   if (new Set(flags).size !== flags.length) return undefined;

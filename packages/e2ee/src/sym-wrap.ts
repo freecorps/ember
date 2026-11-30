@@ -23,13 +23,13 @@ export async function symWrap(wrappingKey: Uint8Array, info: Uint8Array, plainte
   }
 }
 
-/** Inverse of `symWrap`: a wrong key or a tampered wrap is `failed()` (the caller's stage), never the AEAD's own. */
 /** Bytes of a `symWrap` of `length` bytes (salt, ciphertext, tag): any other length never unwraps under any key. */
 export const symWrapLength = (length: number): number => SALT_LENGTH + length + GCM_TAG_LENGTH;
 
+/** Inverse of `symWrap`: a wrong key or a tampered wrap is `failed()` (the caller's stage), never the AEAD's own. */
 export async function symUnwrap(wrappingKey: Uint8Array, info: Uint8Array, wrapped: Uint8Array, aad: Uint8Array, length: number, failed: () => Error, provider?: CryptoProvider): Promise<Bytes> {
   assertBytes(wrappingKey, 32, "scopeKey");
-  if (wrapped.length !== SALT_LENGTH + length + GCM_TAG_LENGTH) throw failed();
+  if (wrapped.length !== symWrapLength(length)) throw failed();
   const okm = hkdf(wrappingKey, wrapped.subarray(0, SALT_LENGTH), info, 32 + GCM_IV_LENGTH);
   try {
     return await authFailureAs(() => aesGcmDecrypt(okm.subarray(0, 32), okm.subarray(32), wrapped.subarray(SALT_LENGTH), aad, provider ? { provider } : {}), failed);
