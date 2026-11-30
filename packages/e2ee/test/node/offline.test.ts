@@ -783,14 +783,19 @@ describe("fix round 2 (security re-check N-a, N-b, N-f; CodeRabbit)", () => {
 });
 
 describe("#203: a restored mutation whose µs slot was taken (DocumentExists { slot: true })", () => {
-  /** The engine's rule on a fake server: the exact id → `DocumentExists { table, id }`; another id in its µs slot → `{ slot: true }`. */
-  function slotServer(sends: { table: string; id: string; sealed: boolean }[] = []) {
+  /**
+   * The engine's rule on a fake server: the exact id → `DocumentExists { table, id }`; another id in its µs slot →
+   * `{ slot: true }`. With `current`, then the epoch guard (`epochTriggers`): an older envelope → `E2eeStaleEpoch`.
+   */
+  function slotServer(sends: { table: string; id: string; sealed: boolean; epoch?: number }[] = [], current?: () => number) {
     const slotOf = (x: string) => x.slice(x.indexOf("_") + 1, x.indexOf("_") + 13);
     const insert = (table: string) => (db: { all(t: string): unknown[]; insert(t: string, d: Record<string, unknown>): unknown }, { id, ...doc }: Record<string, unknown>) => {
-      sends.push({ table, id: id as string, sealed: doc._e2ee !== undefined });
+      const env = doc._e2ee as { scope: string; epoch: number } | undefined;
+      sends.push({ table, id: id as string, sealed: env !== undefined, ...(env ? { epoch: env.epoch } : {}) });
       const rows = db.all(table) as { _id: string }[];
       if (rows.some((r) => r._id === id)) throw new FakeFunctionError("DocumentExists", `insert(): ${String(id)} already exists in ${table}`, { table, id });
       if (rows.some((r) => slotOf(r._id) === slotOf(id as string))) throw new FakeFunctionError("DocumentExists", `insert(): another document of ${table} holds the µs of ${String(id)}`, { table, id, slot: true });
+      if (current && env && env.epoch < current()) throw new FakeFunctionError("E2eeStaleEpoch", "e2ee: sealed under a superseded epoch", { scope: env.scope, epoch: env.epoch, current: current() });
       return db.insert(table, { _id: id, ...doc });
     };
     const s = new FakeEmberServer({
@@ -816,18 +821,26 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
   }
 
   /** The restart: a new plugin unlocked as `org`, a client over the same backend with the handler. */
-  function restart(o: { backend: MemoryBackend; server: FakeEmberServer; org: ReturnType<typeof world> }) {
+  function restart(o: { backend: MemoryBackend; server: FakeEmberServer; org: ReturnType<typeof world>; verifyOrg?: (e2ee: E2eeClient) => Promise<ReturnType<ReturnType<typeof world>["verify"]>> }) {
     const e2ee = e2eeClient({ manifest });
     o.org.fill(e2ee.keyring);
     e2ee.unlock({ userId: "ana", org: o.org.verify() });
     const storage = e2eeOfflineStorage(memoryStorage({ schema, backend: o.backend, queries: {} }), { e2ee });
     const results: unknown[] = [];
     const refused: unknown[] = [];
+    const verifyOrg = o.verifyOrg;
     // eslint-disable-next-line prefer-const
     let c: ReturnType<typeof client>;
     c = client(o.server, [e2ee.plugin], {
       storage,
-      onRestoredMutationResult: e2eeRestoredMutations({ e2ee, client: () => c as never, storage, onResult: (_r, x) => results.push(x), onRefused: (_r, e) => refused.push(e) }),
+      onRestoredMutationResult: e2eeRestoredMutations({
+        e2ee,
+        client: () => c as never,
+        storage,
+        ...(verifyOrg ? { verifyOrg: () => verifyOrg(e2ee) } : {}),
+        onResult: (_r, x) => results.push(x),
+        onRefused: (_r, e) => refused.push(e),
+      }),
     });
     return { e2ee, c, results, refused };
   }
@@ -1015,6 +1028,43 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
     }
   });
 
+  it("its fresh id refused as stale (the scope rotated meanwhile): the org verified again, then sealed under the new epoch", async () => {
+    const w = world();
+    const first = e2eeClient({ manifest });
+    w.fill(first.keyring);
+    first.unlock({ userId: "ana", org: w.verify() });
+    const backend = new MemoryBackend(schema);
+    const record = await queuedVia(first, backend, "messages:send", { mailboxId: "mbx_1", folder: "inbox", subject: "s", body: SECRETS[1]! });
+    // The server already holds epoch 2 of mbx_1; the restarted client still verifies epoch 1 until `verifyOrg`.
+    const sends: { table: string; id: string; sealed: boolean; epoch?: number }[] = [];
+    const { s } = slotServer(sends, () => 2);
+    const oldId = record.args.id as string;
+    s.mutateDirect(SHARD, "seed:insert", { table: "messages", doc: { _id: `${oldId.slice(0, oldId.indexOf("_") + 13)}${"0".repeat(14)}`, mailboxId: "mbx_1", folder: "inbox" } });
+    const sec2 = newScopeSecret();
+    let verified = 0;
+    const r = restart({
+      backend,
+      server: s,
+      org: w,
+      verifyOrg: async (e2ee) => {
+        if (verified++ === 0) w.event({ type: "rotate_scope_epoch", scope: "mailbox:mbx_1", epoch: 2, publicKey: scopePublicKey(sec2, "x25519", w.ref("mailbox:mbx_1", 2)) });
+        e2ee.keyring.addScope(w.ref("mailbox:mbx_1", 2), sec2, "x25519");
+        return w.verify();
+      },
+    });
+    await until(() => r.results.length + r.refused.length === 1);
+    expect(r.refused).toEqual([]);
+    expect(r.results[0]).toMatchObject({ ok: true });
+    expect(verified).toBe(1);
+    // The old id (its slot taken), a fresh id under epoch 1 (stale), another fresh id under epoch 2 (written).
+    expect(sends.map((x) => [x.id === oldId, x.epoch])).toEqual([[true, 1], [false, 1], [false, 2]]);
+    expect(sends[2]!.id).not.toBe(sends[1]!.id);
+    const mine = s.rows(SHARD, "messages").find((x) => x._id === sends[2]!.id)!;
+    expect(((await r.e2ee.decode([mine], { kind: "query", fn: "messages:list", shard: SHARD })) as Msg[])[0]!.body).toBe(SECRETS[1]);
+    await until(() => backend.pending.size === 0);
+    r.c.close();
+  });
+
   it("anti-downgrade: the org relaxed its policy since (notes may go in clear now): the retry under a fresh id stays SEALED", async () => {
     const w = world();
     const first = e2eeClient({ manifest });
@@ -1031,7 +1081,8 @@ describe("#203: a restored mutation whose µs slot was taken (DocumentExists { s
     const r = restart({ backend, server: s, org: w });
     await until(() => r.results.length === 1);
     expect(r.results[0]).toMatchObject({ ok: true });
-    expect(sends.map((x) => x.sealed)).toEqual([true, true]);
+    // The restored record itself (sealed under the old policy), then its retry under a fresh id: both sealed.
+    expect(sends.map((x) => [x.id === oldId, x.sealed])).toEqual([[true, true], [false, true]]);
     const mine = s.rows(SHARD, "notes").find((x) => x._id === sends[1]!.id)!;
     expect(mine._e2ee).toBeDefined();
     expect(mine.text).toBeUndefined();

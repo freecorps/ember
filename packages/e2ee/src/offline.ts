@@ -430,7 +430,8 @@ const RETRY = /\.e2ee(\d+)$/;
  *    (at most once, as a client mutation whose store failed).
  * Not sealable again (`E2eeKeyMissing`: a removed member) → `onRefused(record, E2eePolicyRefused { epoch })`. A
  * restored record with a GENERATED id (`e2eeGenId`) refused with `DocumentExists { slot: true }` goes the same way,
- * sealed under a fresh id (`resealFreshId`) instead of a new epoch (see the module comment). Every other result
+ * sealed under a fresh id (`resealFreshId`) instead of a new epoch (see the module comment); that fresh id refused
+ * with `E2eeStaleEpoch` takes step 2's verification before a fresh id is sealed again. Every other result
  * goes to `onResult`. A record without `identity` (a storage that does not keep it) is not compared.
  * Without the wrapper (`storage` a plain `PendingStorage`) nothing links or holds: the parked copy goes once the
  * replacement settled.
@@ -524,6 +525,14 @@ export function e2eeRestoredMutations(o: {
         let args: Record<string, unknown>;
         try {
           if (slot) {
+            // Its fresh id refused as stale (the scope rotated meanwhile): the org verified again first, as below; still
+            // behind the server's epoch, refused (never sealed again under the same stale epoch).
+            const current = stale(err) ? currentOf(err) : undefined;
+            const scope = (err as { data?: { scope?: unknown } } | null)?.data?.scope;
+            if (current !== undefined && typeof scope === "string" && (e2ee.scopeEpoch(scope) ?? 0) < current) {
+              if (o.verifyOrg) await e2ee.verifyOrg(o.verifyOrg);
+              if ((e2ee.scopeEpoch(scope) ?? 0) < current) return refuse(err);
+            }
             // Its µs slot is taken: the same fields under a fresh generated id, as the identity that queued it only.
             args = await e2ee.resealFreshId({ fn: record.fn, shard: record.shard }, record.args, origin!);
           } else {
@@ -574,9 +583,9 @@ export function e2eeRestoredMutations(o: {
         }
         if (env) co?.replacing.delete(env);
         if (idKey !== undefined && co?.byDocId.get(idKey) === rep) co.byDocId.delete(idKey);
-        // Refused as stale again, or its fresh id's slot taken again (it never ran): its removal goes, the parked
-        // copy stays, sealed and sent again (the same kind of refusal only: an exact id that exists is an answer).
-        if (!out.ok && (slot ? slotTaken(out.error, { ...record, args }) : stale(out.error))) {
+        // Refused as stale again, or its fresh id's slot taken again or refused as stale (it never ran): its removal
+        // goes, the parked copy stays, sealed and sent again (an exact id that exists is an answer, never retried).
+        if (!out.ok && (stale(out.error) || (slot && slotTaken(out.error, { ...record, args })))) {
           decide();
           if (++n > MAX_RETRIES) return refuse(out.error);
           err = out.error;
