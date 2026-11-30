@@ -138,3 +138,38 @@ describe("#203: persistent seal-hook failures on newer messages never starve old
     expect(count(h, `"sealedAt" IS NULL AND "status" IN ('success', 'failed', 'aborted')`)).toBeLessThanOrEqual(1);
   }, 120_000);
 });
+
+describe("#207 (Mira): a batch that moves nothing does not store the cursor past its turns", () => {
+  test("every turn of the first batch changed before `sealTurn`: no resume point below them, the next call seals them", async () => {
+    cfg.failing = true;
+    hookCalls = 0;
+    let stale = true;
+    const h = harness({
+      schema: defineSchema({ tables: {} }),
+      functions: fns,
+      app: defineApp().use(agent),
+      // The first `sealTurn` sees every item changed meanwhile (its hash no longer the row's): sealed 0, dropped 0.
+      beforeMutation: (name, args) => {
+        if (stale && name.endsWith("sealTurn")) {
+          stale = false;
+          for (const it of (args as { items: Array<{ hash: string }> }).items) it.hash = "changed-meanwhile";
+        }
+        return undefined;
+      },
+    });
+    const threadId = h.mutate("chat:createThread", {}) as string;
+    save(h, threadId, "OLD-", 120);
+    h.mutate("chat:answer", { threadId });
+    expect((await quietly(() => h.tick())).threw).toBeUndefined();
+    // The first batch (the newest 50 turns, `more` below them) moved nothing: the call stopped without storing a
+    // cursor below those turns, which are still in clear.
+    expect(stale).toBe(false);
+    expect(resumeOf(h, threadId)).toBeUndefined();
+    expect(clearOld(h)).toBe(120);
+    // The next call starts from the top again: every turn is sealed.
+    h.mutate("chat:answer", { threadId });
+    expect((await quietly(() => h.tick())).threw).toBeUndefined();
+    expect(clearOld(h)).toBe(0);
+    expect(resumeOf(h, threadId)).toBeUndefined();
+  });
+});

@@ -623,7 +623,9 @@ export class Agent {
         // From the top with failures: the next call starts from the top too (the failing newer ones get retried).
         return end();
       }
-      if (!(done.sealed + done.dropped.length + failed.length)) return leave(more);
+      // Nothing moved in this batch (every turn changed meanwhile): the cursor already passed them, so it is not
+      // stored (Mira, #207): the next call starts where this one did and takes them.
+      if (!(done.sealed + done.dropped.length + failed.length)) return end();
     }
     return leave(more);
   }
