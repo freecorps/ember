@@ -5,7 +5,8 @@
 // re-recorded `components/agent` (hash and DDL) on purpose: `messages.sealedAt` (`v.optional(v.number())`) and the
 // index `by_thread_seal`; the migration from the previous schema is additive (addColumn + createIndex). Its fourth
 // fix round re-recorded it again: `messages.unsealable` (`v.optional(v.literal("too-large"))`, a TEXT column); the
-// migration from the previous schema is one `addColumn unsealable`.
+// migration from the previous schema is one `addColumn unsealable`. Its fifth fix round re-recorded only the hash:
+// `messages.unsealable` widened to `"too-large" | "files"` (same column, DDL unchanged; the plan is one `noop`).
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fingerprint, schemas, type Fingerprint } from "./schema-fingerprints.ts";
