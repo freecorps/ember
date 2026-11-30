@@ -343,6 +343,29 @@ describe("ember e2ee", () => {
     expect(purges.every((x) => x.args.table === "notes" && x.args.mode === "redact")).toBe(true);
     expect(lines).toContain("  org:a: audit log: 4 row(s) of notes redacted where they held plaintext");
     expect(lines).toContain("  audit archives (R2): 6 row(s) of notes redacted");
+
+    // A shard whose job vanished (status: null, no error) is left alone, not failed; a shard whose job is not done fails.
+    const r2 = runner();
+    const purged: string[] = [];
+    const vanishing = (async (input: string, init?: RequestInit) => {
+      const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
+      if (body.fn === "e2eeMigrate:purgeAudit") {
+        purged.push(body.shard);
+        return new Response(encodeJson({ ok: true, value: { done: true, cursor: null, processed: 0, rows: 0 } }), { status: 200 });
+      }
+      if (body.fn === "e2eeMigrate:status" && body.shard === "org:b") return new Response(encodeJson({ ok: true, value: null }), { status: 200 });
+      if (body.fn === "e2eeMigrate:status" && body.shard === "org:c") return new Response(encodeJson({ ok: true, value: { ...r2.jobs.get("org:c/notes:encrypt")!, state: "paused" } }), { status: 200 });
+      return r2.fetch(input, init);
+    }) as unknown as typeof fetch;
+    lines.length = 0;
+    const outs2 = await e2eeMigrate({ ...o, fetch: vanishing, catalog: async () => ["org:a", "org:b", "org:c"], table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "redact" });
+    expect(outs2.map((x) => [x.shard, x.job?.state ?? null, x.error])).toEqual([
+      ["org:a", "done", undefined],
+      ["org:b", null, undefined],
+      ["org:c", "paused", "audit not purged: the job is paused (run again once it is done)"],
+    ]);
+    expect(lines).toContain("  org:b: no job, audit log left alone");
+    expect([...new Set(purged)]).toEqual(["org:a"]);
   });
 
   it("an empty --key-file is refused, never read as \"no key file\" (which would start the server-side encrypt)", async () => {

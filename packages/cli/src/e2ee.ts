@@ -516,13 +516,19 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
 /**
  * `--purge-audit`: on every shard whose job is `done`, the table's history in the audit log (`purgeAudit` batches
  * until done), then the install's R2 archives once (from the first such shard). A shard that fails gets the error on
- * its outcome; a shard whose job is not done is left alone (named in its outcome).
+ * its outcome; a shard whose job is not done is left alone (named in its outcome); one with no job is left alone too,
+ * not failed.
  */
 async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardOutcome[], log: (l: string) => void): Promise<void> {
   const mode = o.purgeAudit!;
   const fn = `${mod}:purgeAudit`;
   const done = outs.filter((x) => x.job?.state === "done" && !x.error);
-  for (const x of outs) if (!done.includes(x) && !x.error) x.error = `audit not purged: the job is ${x.job?.state ?? "missing"} (run again once it is done)`;
+  // A shard whose job did not finish fails its outcome; a shard with no job (nothing ran there) is only named.
+  for (const x of outs) {
+    if (done.includes(x) || x.error) continue;
+    if (x.job) x.error = `audit not purged: the job is ${x.job.state} (run again once it is done)`;
+    else if (!o.json) log(`  ${x.shard}: no job, audit log left alone`);
+  }
   const loop = async (shard: string, archives: boolean) => {
     let cursor: string | null = null;
     let n = 0;
