@@ -12,6 +12,7 @@
  *     and grants never `member`.
  */
 import { describe, expect, it, vi } from "vitest";
+import { idMicros } from "@freecorps/ember-server";
 import { MemoryPendingStorage, watchPaginatedQuery, type PendingMutationRecord, type QuerySnapshot } from "@freecorps/ember-client";
 import { e2eeClient, e2eeMeta, legacyImportDigest, legacyImportProof, legacyImportTree, type E2eeClient, type E2eeVerifiedOrg } from "../src/client-plugin.ts";
 import { sealEnvelope, unwrapDek } from "../src/envelope-crypto.ts";
@@ -107,6 +108,22 @@ describe("e2ee client plugin: reading and writing", () => {
     e2ee.setOrg(off, { confirmed: true });
     await send(c, "required");
     expect(s.rows(SHARD, "messages")[0]!._e2ee).toBeDefined();
+    c.close();
+  });
+
+  it("generates ids in the engine's format: the microsecond within the millisecond is 0..999 (insert with { id } takes them)", async () => {
+    // PR 10 (examples/e2ee): ~2% of the ids had random µs characters >= 1000, refused by the engine's own-id insert.
+    const w = world();
+    const s = server();
+    const e2ee = e2eeClient({ manifest });
+    w.fill(e2ee.keyring);
+    w.event({ type: "set_policy", enabled: false, modules: "all", suite: "classic", verificationMode: "tofu-alert", adminRecovery: false });
+    e2ee.unlock({ userId: "ana", org: w.verify() });
+    e2ee.setOrg(w.verify(), { confirmed: true });
+    const c = client(s, [e2ee.plugin]);
+    const ids = await Promise.all(Array.from({ length: 400 }, (_, i) => c.mutation(api.notes.add, { text: `n${i}` })));
+    expect(new Set(ids).size).toBe(400);
+    expect(ids.filter((id) => idMicros(id) === undefined)).toEqual([]);
     c.close();
   });
 

@@ -322,7 +322,11 @@ function filesIn(shape: Shape, value: unknown, out: string[], inUnion = false): 
 }
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-/** `<prefix>_<ULID>` (the engine's id format), from a CSPRNG. */
+/**
+ * `<prefix>_<ULID>` in the engine's id format (`makeIdMicros`), from a CSPRNG: the 48-bit millisecond, then the
+ * microsecond within it (0–999) in the first two random characters (the engine refuses `insert(t, doc, { id })` with
+ * any other value there), then 14 random characters.
+ */
 function newDocId(prefix: string, now: number): string {
   let t = Math.max(0, Math.floor(now));
   let ts = "";
@@ -331,8 +335,10 @@ function newDocId(prefix: string, now: number): string {
     t = Math.floor(t / 32);
   }
   const r = randomBytes(16);
-  let rnd = "";
-  for (let i = 0; i < 16; i++) rnd += CROCKFORD[r[i]! & 31]!;
+  // 16 random bits mapped onto 0..999 (the bias, below 2%, only skews which microsecond of the millisecond is used).
+  const us = ((r[0]! << 8) | r[1]!) % 1000;
+  let rnd = CROCKFORD[us >> 5]! + CROCKFORD[us & 31]!;
+  for (let i = 2; i < 16; i++) rnd += CROCKFORD[r[i]! & 31]!;
   return `${prefix}_${ts}${rnd}`;
 }
 
