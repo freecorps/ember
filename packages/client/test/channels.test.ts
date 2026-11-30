@@ -457,10 +457,13 @@ describe("client.channel()", () => {
     let ca!: ReturnType<typeof a.channel<string>>;
     let cb!: ReturnType<typeof b.channel<string>>;
     try {
+      const postedBefore = browser.posted;
       ca = a.channel<string>("room:denied");
       cb = b.channel<string>("room:denied");
-      await until(() => sent(s, "join").some((m) => (m as { ch?: string }).ch === "room:denied"));
-      await tick(10);
+      // Wait for both tab a's join (sent to shard) and tab b's BroadcastChannel frame to reach the leader before release.
+      await until(() => sent(s, "join").some((m) => (m as { ch?: string }).ch === "room:denied") && browser.posted >= postedBefore + 1);
+      await tick(0);
+      await tick(0);
     } finally {
       shared.release();
     }
