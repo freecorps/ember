@@ -1163,16 +1163,22 @@ export class E2eeClient {
    * The plugin's `retry`: a call refused with `DocumentExists` for an id this client GENERATED (the app gave none:
    * another device's id in the same µs slot, or one placed there on purpose) is sealed again from the same fields
    * under a fresh id, at most `MAX_ID_RETRIES` times; anything else is not retried. Its sealed args are opened again
-   * for it (the plaintext is not kept meanwhile): locked by then, the call rejects with `E2eeLocked`. A mutation
-   * restored from storage after a restart is not (its args were sealed in an earlier session): it fails as before.
+   * for it (the plaintext is not kept meanwhile): locked by then, the call rejects with `E2eeLocked`; the refused
+   * envelope's decrypt cache entry is dropped (N3). A mutation restored from storage after a restart is not retried
+   * (its args were sealed in an earlier session): it fails as before. The client asks only about the refusal of a
+   * call's only send, and queues the new call only as the identity it was made as (plugins.ts `retry`).
    */
   private retry(m: { fn: string; shard: string; args: Record<string, unknown> }, e: Error): Promise<Record<string, unknown>> | undefined {
     const n = TRIES.get(m.args);
     const id = this.o.manifest.functions[m.fn]?.id;
     const other = (e as { data?: { id?: unknown } }).data?.id;
     if (n === undefined || n >= MAX_ID_RETRIES || id === undefined || (e as { code?: unknown }).code !== "DocumentExists" || (typeof other === "string" && other !== m.args[id])) return undefined;
+    const env = m.args._e2ee;
+    const docId = m.args[id];
+    // The refused envelope's opened fields (cached when it was sealed) are of a document that never existed: out.
+    if (isE2eeEnvelope(env) && typeof docId === "string") this.cache.delete(cacheKey({ shard: m.shard, table: this.o.manifest.functions[m.fn]!.table, docId }, env));
     return (async () => {
-      const plain = m.args._e2ee === undefined ? { ...m.args } : (await this.unseal(m, m.args))!.plain;
+      const plain = env === undefined ? { ...m.args } : (await this.unseal(m, m.args))!.plain;
       delete plain[id];
       TRIES.set(plain, n + 1);
       return plain;
