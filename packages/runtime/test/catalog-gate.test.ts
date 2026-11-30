@@ -69,4 +69,70 @@ describe("#207: the catalog barrier holds for scheduled mutations", () => {
       expect(state.storage.sql.exec(`SELECT count(*) AS n FROM "runs" WHERE "label" = 'scheduled-plain'`).one().n).toBe(1);
     });
   });
+
+  it("openCatalogGate fails closed with Unavailable when registerInCatalog rejects (never hangs waiting callers)", async () => {
+    const shard = `gate-reject:${crypto.randomUUID()}`;
+    await runInDurableObject(shardStub(shard), async (inst: Shard, state) => {
+      const inner = inst as unknown as Inner;
+      inner.hasE2eeTablesMemo = true;
+      inner.registerInCatalog = async () => {
+        throw new Error("rpc exploded");
+      };
+      const outcome = await inst.mutation(shard, "jobs:record", { label: "should-fail-closed" }, null, true);
+      expect(outcome).toMatchObject({ ok: false, error: { code: "Unavailable" } });
+      expect(state.storage.sql.exec(`SELECT count(*) AS n FROM "runs" WHERE "label" = 'should-fail-closed'`).one().n).toBe(0);
+      // Gate was cleared: once registration succeeds, the next mutation commits normally.
+      delete (inner as Partial<Inner>).registerInCatalog;
+      const retry = await inst.mutation(shard, "jobs:record", { label: "after-recovery" }, null, true);
+      expect(retry.ok).toBe(true);
+      expect(state.storage.sql.exec(`SELECT count(*) AS n FROM "runs" WHERE "label" = 'after-recovery'`).one().n).toBe(1);
+    });
+  });
+
+  it("a job canceled while catalog registration is in flight does not run when registration finishes", async () => {
+    const shard = `gate-cancel:${crypto.randomUUID()}`;
+    await runInDurableObject(shardStub(shard), async (inst: Shard, state) => {
+      const inner = inst as unknown as Inner;
+      inner.hasE2eeTablesMemo = true;
+      const { id } = await inst.enqueueJob(shard, { fn: "jobs:record", args: { label: "canceled-in-flight" }, runAt: Date.now() + 60_000 });
+      expect(id).not.toBeNull();
+      state.storage.sql.exec("UPDATE _jobs SET run_at = ? WHERE job_id = ?", Date.now() - 1, id);
+      const protoReg = Object.getPrototypeOf(inst).registerInCatalog as (resync: boolean) => Promise<void>;
+      let canceled = false;
+      inner.registerInCatalog = async (resync: boolean) => {
+        // Cancel the due job while catalog registration is still in flight, then complete registration.
+        if (!canceled) {
+          canceled = true;
+          expect(await inst.cancelJob(shard, id!)).toBe(true);
+        }
+        await protoReg.call(inst, resync);
+      };
+      await inst.alarm();
+      expect(canceled).toBe(true);
+      expect(inner.getMeta("catalog_registered")).not.toBeNull();
+      expect(state.storage.sql.exec(`SELECT count(*) AS n FROM "runs" WHERE "label" = 'canceled-in-flight'`).one().n).toBe(0);
+      const row = state.storage.sql.exec("SELECT state FROM _jobs WHERE job_id = ?", id).one() as { state: string };
+      expect(row.state).toBe("canceled");
+    });
+  });
+
+  it("a slow failed registration defers due mutation jobs by CATALOG_JOB_RETRY_MS from completion time", async () => {
+    const shard = `gate-slow:${crypto.randomUUID()}`;
+    await runInDurableObject(shardStub(shard), async (inst: Shard, state) => {
+      const inner = inst as unknown as Inner;
+      inner.hasE2eeTablesMemo = true;
+      let finishedAt = 0;
+      inner.registerInCatalog = async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        finishedAt = Date.now();
+      };
+      const { id } = await inst.enqueueJob(shard, { fn: "jobs:record", args: { label: "slow-defer" }, runAt: Date.now() + 60_000 });
+      state.storage.sql.exec("UPDATE _jobs SET run_at = ? WHERE job_id = ?", Date.now() - 1, id);
+      await inst.alarm();
+      const row = state.storage.sql.exec("SELECT state, run_at FROM _jobs WHERE job_id = ?", id).one() as { state: string; run_at: number };
+      expect(row.state).toBe("pending");
+      // Must be deferred by the full CATALOG_JOB_RETRY_MS (30_000 ms) from completion time, not pre-await `now`.
+      expect(row.run_at).toBeGreaterThanOrEqual(finishedAt + 30_000);
+    });
+  });
 });

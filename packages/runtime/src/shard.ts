@@ -1675,7 +1675,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       return;
     }
-    if (this.registrationDue()) this.ctx.waitUntil(this.registerInCatalog(false));
+    if (this.registrationDue()) this.ctx.waitUntil(this.registerInCatalog(false).catch((e: unknown) => console.error(`ember: shard catalog: ${this.shardName} boot registration failed`, e)));
   }
 
   /**
@@ -1712,13 +1712,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private openCatalogGate(): void {
     if (this.catalogGate) return;
     const gate = (async () => {
+      let ok = true;
       try {
         await this.registerInCatalog(false);
+      } catch (e) {
+        ok = false;
+        console.error(`ember: shard catalog gate of ${this.shardName}`, e);
       } finally {
         // Cleared before anything below can throw: a gate is never left wedged (the next mutation opens a new one).
         this.catalogGate = null;
       }
-      if (!this.gatedOnCatalog()) {
+      if (ok && !this.gatedOnCatalog()) {
         this.drain();
         return;
       }
@@ -1736,7 +1740,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private async catalogReadyForJobs(): Promise<boolean> {
     if (!this.gatedOnCatalog()) return true;
-    await this.registerInCatalog(false);
+    try {
+      await this.registerInCatalog(false);
+    } catch (e) {
+      console.error(`ember: shard catalog gate of ${this.shardName}`, e);
+      return false;
+    }
     return !this.gatedOnCatalog();
   }
 
@@ -3674,9 +3683,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           // #207: a scheduled mutation commits through the catalog barrier too (a job enqueued by RPC, `enqueueJob`,
           // reaches a new `.e2ee()` shard without a client mutation): registered first, else every due mutation job
           // stays pending (no attempt counted) and the alarm tries again later. Action jobs go on (their writes are
-          // mutations, gated on their own).
-          if (!(await this.catalogReadyForJobs())) {
-            this.deferMutationJobs(now);
+          // mutations, gated on their own). Re-select after awaiting so a job canceled during registration never runs.
+          if (this.gatedOnCatalog()) {
+            if (!(await this.catalogReadyForJobs())) this.deferMutationJobs(Date.now());
             continue;
           }
           const batch = room > 1 ? this.dueRun(now, Math.min(MUTATION_JOB_GROUP, room), (j) => j.kind !== "action") : [job];
