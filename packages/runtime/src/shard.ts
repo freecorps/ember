@@ -5149,11 +5149,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
+  /**
+   * The catalog barrier for an import's writes (#207, CodeRabbit): they bypass the mutation queue, so a new `.e2ee()`
+   * shard registers first, as before its first mutation (else the deploy guard's catalog could miss a shard holding
+   * encrypted rows). A registration that fails refuses the call (`Unavailable`, nothing imported): retry.
+   */
+  private async importGate(shard: string): Promise<FileResult<never> | null> {
+    this.setShardName(shard);
+    if (this.refused || (await this.catalogReadyForJobs())) return null;
+    return { ok: false, code: "Unavailable", message: `ember: ${this.shardName} is not in ${REPLICATED_SOURCE}'s shard catalog yet (its registration failed); nothing was imported, retry` };
+  }
+
   async importBegin(shard: string, o: { foreignIds?: ForeignIds; tables: string[] }): Promise<FileResult<{ converted: string[] }>> {
-    return this.importOp(shard, true, () => this.engine.importer.begin(o));
+    return (await this.importGate(shard)) ?? this.importOp(shard, true, () => this.engine.importer.begin(o));
   }
 
   async importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<FileResult<ImportBatchResult & { deleted: number }>> {
+    const gated = await this.importGate(shard);
+    if (gated) return gated;
     return this.importOp(shard, true, () => {
       const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, o.strict ? { strict: true } : {}) : { written: 0, invalid: [] };
       const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes) : { deleted: 0 };
@@ -5162,7 +5175,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   async importFiles(shard: string, rows: ImportFileRow[]): Promise<FileResult<{ written: number }>> {
-    return this.importOp(shard, true, () => this.engine.importer.files(rows));
+    return (await this.importGate(shard)) ?? this.importOp(shard, true, () => this.engine.importer.files(rows));
   }
 
   /** Derived state after the batches; staged indexes are filled by the alarm's backfill. */

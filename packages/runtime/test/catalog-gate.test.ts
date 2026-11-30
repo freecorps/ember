@@ -135,4 +135,22 @@ describe("#207: the catalog barrier holds for scheduled mutations", () => {
       expect(row.run_at).toBeGreaterThanOrEqual(finishedAt + 30_000);
     });
   });
+
+  it("an import's writes wait for the catalog registration too: refused (Unavailable, nothing imported) while it fails", async () => {
+    const shard = `gate-import:${crypto.randomUUID()}`;
+    await runInDurableObject(shardStub(shard), async (inst: Shard, state) => {
+      const inner = inst as unknown as Inner;
+      inner.hasE2eeTablesMemo = true;
+      inner.registerInCatalog = async () => {};
+      const doc = { _id: "runs_import_1", _creationTime: 1, label: "imported" };
+      for (const r of [await inst.importBegin(shard, { tables: ["runs"] }), await inst.importBatch(shard, { table: "runs", docs: [doc] }), await inst.importFiles(shard, [])]) {
+        expect(r).toMatchObject({ ok: false, code: "Unavailable" });
+      }
+      expect(state.storage.sql.exec(`SELECT count(*) AS n FROM "runs"`).one().n).toBe(0);
+      // Registered: the import goes on.
+      delete (inner as Partial<Inner>).registerInCatalog;
+      expect(await inst.importBegin(shard, { tables: ["runs"] })).toMatchObject({ ok: true });
+      expect(inner.getMeta("catalog_registered")).not.toBeNull();
+    });
+  });
 });
