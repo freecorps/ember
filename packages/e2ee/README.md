@@ -776,7 +776,8 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   sealed object in a document in clear, or a reference whose object does not open stops the run
   (`E2eeMigrationFailed { files }`, naming the file and the document).
 - **Audit history:** `--purge-audit redact|delete` (encrypt; with `--wait` on the server side) removes the table's
-  plaintext history from the app's audit log once the job is done, in each shard and then in the R2 archives. Give
+  plaintext history from the app's audit log once the job is done, in each shard and then in the R2 archives (those
+  hold every shard's history: only a run over every shard, `--all` without `--kind`, scrubs them). Give
   `E2eeMigrations` the log (`{ audit: components.audit.lib }`) and export `purgeAudit` from `functions()`.
 - **An app upload that is an `EMBERF1` blob** of another document (attached as is) is authenticated as this
   document's, does not open, and stops the run with nothing written: `E2eeMigrationFailed { files }`, the job's

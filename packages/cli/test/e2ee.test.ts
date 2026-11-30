@@ -392,6 +392,31 @@ describe("ember e2ee", () => {
       { shard: "org:b", archives: false },
     ]);
     expect(JSON.parse(lines[0]!)).toEqual(outs3);
+
+    // #207: the archives hold every shard's history: a --shard run (or --all --kind) purges its shard only, never the
+    // archives by table name (another shard's archived rows were neither checked nor purged).
+    purges.length = 0;
+    lines.length = 0;
+    const one = await e2eeMigrate({ ...o, all: undefined, shard: "org:a", table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+    expect(one.map((x) => [x.shard, x.error])).toEqual([["org:a", undefined]]);
+    expect(purges.map((x) => [x.shard, x.args.archives ?? false])).toEqual([
+      ["org:a", false],
+      ["org:a", false],
+    ]);
+    expect(lines.some((l) => l.startsWith("  audit archives (R2): not scrubbed: they hold every shard's history; run with --all (no --kind)"))).toBe(true);
+    purges.length = 0;
+    await e2eeMigrate({ ...o, kind: "org", table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+    expect(purges.some((x) => x.args.archives)).toBe(false);
+
+    // A page that is not done without a cursor is an error on its shard, never read as the end of the purge.
+    const r4 = runner();
+    const noCursor = (async (input: string, init?: RequestInit) => {
+      const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
+      if (body.fn === "e2eeMigrate:purgeAudit") return new Response(encodeJson({ ok: true, value: { done: false, cursor: null, processed: 1 } }), { status: 200 });
+      return r4.fetch(input, init);
+    }) as unknown as typeof fetch;
+    const outs4 = await e2eeMigrate({ ...o, fetch: noCursor, catalog: async () => ["org:a"], table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "redact" });
+    expect(outs4[0]!.error).toBe("audit purge: the purge of notes is not done but returned no cursor: run again");
   });
 
   it("an empty --key-file is refused, never read as \"no key file\" (which would start the server-side encrypt)", async () => {

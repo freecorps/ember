@@ -517,7 +517,9 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
  * `--purge-audit`: on every shard whose job is `done`, the table's history in the audit log (`purgeAudit` batches
  * until done), then the install's R2 archives once (from the first such shard). A shard that fails gets the error on
  * its outcome; a shard whose job is not done is left alone (named in its outcome); one with no job is left alone too,
- * not failed.
+ * not failed. The archives hold every shard's history under one prefix: they are scrubbed only by a run over every
+ * shard of the registry (`--all` without `--kind`) in which no shard failed (#207), never by a `--shard` / `--kind`
+ * run (it would purge, by table name, the archived rows of shards it never checked nor purged).
  */
 async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardOutcome[], log: (l: string) => void): Promise<void> {
   const mode = o.purgeAudit!;
@@ -535,6 +537,8 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
     do {
       const r: { done: boolean; cursor: string | null; processed?: number; rows?: number } = await adminCall(o, fn, { table: o.table, mode, ...(archives ? { archives: true } : {}), cursor }, shard);
       n += (archives ? r.rows : r.processed) ?? 0;
+      // A page that is not done must say where to go on (as `Audit.purgeTable`): never read as a finished purge.
+      if (!r.done && (typeof r.cursor !== "string" || !r.cursor)) throw new Error(`${archives ? "the archive scrub" : "the purge"} of ${o.table} is not done but returned no cursor: run again`);
       cursor = r.done ? null : r.cursor;
     } while (cursor !== null);
     return n;
@@ -549,6 +553,10 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
   }
   if (outs.some((x) => x.error)) {
     if (!o.json) log("  audit archives (R2): skipped because one or more shards failed (re-run once every shard succeeds)");
+    return;
+  }
+  if (!o.all || o.kind) {
+    if (!o.json) log(`  audit archives (R2): not scrubbed: they hold every shard's history; run with --all (no --kind) once every shard's encrypt is done, or call ${fn} with { archives: true } once every shard is purged`);
     return;
   }
   const first = done.find((x) => !x.error);

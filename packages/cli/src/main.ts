@@ -213,7 +213,8 @@ Commands:
                                           or --drop-grant <gid> drops just that one (any client re-seal).
                                           --purge-audit redact|delete (encrypt): once done, the table's plaintext
                                           history leaves the app's audit log (E2eeMigrations({ audit })), shards
-                                          then R2 archives; the server side needs --wait.
+                                          then R2 archives (only with --all, no --kind: they hold every
+                                          shard's history); the server side needs --wait.
                                           --user-field: the field naming each document's user (scope "user").
                                           --policy-module: the app's policy module of the table (decrypt).
                                           --accept-policy-change: confirm the signed policy change the run printed.
