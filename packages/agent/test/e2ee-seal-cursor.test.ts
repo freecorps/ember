@@ -31,6 +31,7 @@ const fns = {
     answer: mutationGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => bank.sendMessage(ctx, { threadId: a.threadId }) }),
     save: mutationGeneric({ args: { threadId: v.string(), texts: v.array(v.string()) }, handler: (ctx: any, a: any) => a.texts.forEach((text: string) => bank.saveMessage(ctx, { threadId: a.threadId, text })) }),
     resume: queryGeneric({ args: { threadId: v.string() }, handler: (ctx: any, a: any) => ctx.runQuery(anyComponents.agent.lib.getThread, { threadId: a.threadId }) }),
+    peek: queryGeneric({ args: { messageId: v.string(), beforeOrder: v.optional(v.number()) }, handler: (ctx: any, a: any) => ctx.runQuery(anyComponents.agent.lib.turnToSeal, a) }),
     generate: bank.action(),
   },
 };
@@ -108,5 +109,32 @@ describe("#203: persistent seal-hook failures on newer messages never starve old
     expect(clearBroken(h)).toBe(0);
     expect(count(h, `"sealedAt" IS NULL AND "status" IN ('success', 'failed', 'aborted')`)).toBeLessThanOrEqual(1);
     expect(resumeOf(h, threadId)).toBeUndefined();
+  }, 120_000);
+
+  test("1,050 sealable messages and no failure (past one call's 20 batches): the cursor is stored, the next call goes on below it", async () => {
+    const { h, threadId } = setup();
+    save(h, threadId, "OLD-", 1_050);
+    // `turnToSeal({ beforeOrder })` with no running message: only the turns below it, newest first, `more` past a batch.
+    const rows = h.sql(`SELECT "_id", "order" FROM "agent$messages" ORDER BY "order"`) as Array<{ _id: string; order: number }>;
+    const peek = h.query("chat:peek", { messageId: rows[0]!._id, beforeOrder: rows[10]!.order }) as { messages: Array<{ order: number }>; more: boolean; from?: number };
+    expect(peek.messages.map((m) => m.order)).toEqual(rows.slice(0, 10).map((r) => r.order).reverse());
+    expect([peek.more, peek.from]).toEqual([false, rows[10]!.order]);
+    const page = h.query("chat:peek", { messageId: rows[0]!._id, beforeOrder: rows[200]!.order }) as { messages: Array<{ order: number }>; more: boolean };
+    expect([page.messages.length, page.more, page.messages[0]!.order]).toEqual([50, true, rows[199]!.order]);
+
+    h.mutate("chat:answer", { threadId });
+    expect((await quietly(() => h.tick())).threw).toBeUndefined();
+    // One call: 20 batches of 50 from the top; the call ran out of rounds with sealable turns left, and kept where.
+    expect(clearOld(h)).toBeGreaterThan(0);
+    const stored = resumeOf(h, threadId);
+    expect(stored?.order).toBeGreaterThan(0);
+    const left = clearOld(h);
+    // The next call resumes there (not from the top, already sealed): the rest is sealed and the cursor cleared.
+    h.mutate("chat:answer", { threadId });
+    expect((await quietly(() => h.tick())).threw).toBeUndefined();
+    expect(left).toBeLessThan(1_000);
+    expect(clearOld(h)).toBe(0);
+    expect(resumeOf(h, threadId)).toBeUndefined();
+    expect(count(h, `"sealedAt" IS NULL AND "status" IN ('success', 'failed', 'aborted')`)).toBeLessThanOrEqual(1);
   }, 120_000);
 });

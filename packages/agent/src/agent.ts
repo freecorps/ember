@@ -496,11 +496,16 @@ export class Agent {
         report("component", e, []);
       }
     };
-    /** The call stops with sealable turns left: the next one resumes at the cursor when this pass left failures behind. */
-    const leave = async (): Promise<number> => {
-      if (cursor !== undefined && (passFailed || fromResume)) await saveResume(cursor);
+    /**
+     * The call stops with sealable turns left (`turnToSeal` said `more`): the next one resumes at the cursor, whether
+     * this pass left failures behind, started from a stored point, or only ran out of rounds on a long thread (it then
+     * goes on below the cursor instead of starting over from the top, and wraps once it reaches the oldest turn).
+     */
+    const leave = async (more: boolean): Promise<number> => {
+      if (cursor !== undefined && (passFailed || fromResume || more)) await saveResume(cursor);
       return end();
     };
+    let more = false;
     for (let round = 0; round < SEAL_ROUNDS; round++) {
       // The deploy that added `by_thread_seal` backfills it on shards with messages: until it is ready, nothing is
       // sealed (the turns of that window stay in clear) and a later run, once it is, seals them.
@@ -540,6 +545,7 @@ export class Agent {
         return end();
       }
       const turn = t;
+      more = turn.more;
       const ids = turn.messages.map((m) => m._id);
       const key = await fromHook(() => za.key(ctx, { threadId: turn.threadId, ...(turn.userId !== undefined ? { userId: turn.userId } : {}) })).catch((e: unknown) => stop("hook", e, ids));
       if (!key) return end();
@@ -617,9 +623,9 @@ export class Agent {
         // From the top with failures: the next call starts from the top too (the failing newer ones get retried).
         return end();
       }
-      if (!(done.sealed + done.dropped.length + failed.length)) return leave();
+      if (!(done.sealed + done.dropped.length + failed.length)) return leave(more);
     }
-    return leave();
+    return leave(more);
   }
 
   /** "failed": a step failed and was recorded (`lib.fail`, or refused as too large to seal); "done" otherwise. */
