@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { afterAll, describe, expect, it } from "vitest";
 import type * as Index from "../src/index.ts";
+import type { FunctionReference } from "../src/index.ts";
 import type * as Testing from "../src/testing.ts";
 
 const src = join(import.meta.dirname, "../src");
@@ -47,12 +48,15 @@ describe("plugins: the chunk fails to load", () => {
       mutationArgs: (a) => ({ wireArgs: Promise.resolve({ ...a, body: "SEALED" }) }),
       result: async (v) => (Array.isArray(v) ? ["PLAIN"] : v),
     };
+    const api = index.anyApi as unknown as {
+      notes: { list: FunctionReference<"query", "public", Record<string, never>, string[]>; post: FunctionReference<"mutation", "public", { body: string }, string> };
+    };
     const client = new index.EmberClient({ url: "https://x.test", WebSocket: s.WebSocket, fetch: s.fetch, connectivity: null, defaultShard: "org:acme", heartbeat: false, httpFirst: false, plugins: [plugin] });
-    const out = client.mutation(index.anyApi.notes!.post as never, { body: "plaintext" } as never).then(
+    const out = client.mutation(api.notes.post, { body: "plaintext" }).then(
       () => "ok",
       () => "rejected",
     );
-    const w = client.watchQuery(index.anyApi.notes!.list as never, {} as never);
+    const w = client.watchQuery(api.notes.list, {});
     const shown: unknown[] = [];
     w.subscribe(() => shown.push(w.getSnapshot()));
     const deadline = Date.now() + 2_000;
