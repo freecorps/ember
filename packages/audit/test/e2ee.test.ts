@@ -118,7 +118,7 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
             table: a.table,
             docId: a.docId,
             op: "update",
-            diff: { title: { from: `${a.secret}-old`, to: a.secret }, folder: { to: "inbox" }, _bi_title: { to: "aaaaaaaaaaaaaaaaaaaaaa" }, _e2ee: { to: envelope(scope, 5) } },
+            diff: { title: { from: `${a.secret}-old`, to: a.secret }, folder: { to: "inbox" }, _bi_title: { to: "aaaaaaaaaaaaaaaaaaaaaa" }, _e2ee: { from: envelope(scope, 4), to: envelope(scope, 5) } },
           }),
       }),
     },
@@ -160,7 +160,8 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     const here = await rows();
     expect(here).toHaveLength(2);
     for (const x of here) {
-      expect(x.diff).toEqual({ title: { from: REDACTED, to: REDACTED }, folder: { to: "inbox" }, _bi_title: { to: REDACTED }, _e2ee: { to: expect.objectContaining({ __e2ee: 1, bytes: 64 }) } });
+      // A past envelope (`from`) is a summary too, never left raw.
+      expect(x.diff).toEqual({ title: { from: REDACTED, to: REDACTED }, folder: { to: "inbox" }, _bi_title: { to: REDACTED }, _e2ee: { from: expect.objectContaining({ __e2ee: 1, bytes: 64 }), to: expect.objectContaining({ __e2ee: 1, bytes: 64 }) } });
     }
     const all = await archived();
     expect(encodeJson(here) + encodeJson(all.filter((x) => x.table === "mail"))).not.toMatch(/SALARY|\$bytes|aaaaaaaa/);
@@ -196,6 +197,43 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(batches.page).toHaveLength(1);
   });
 
+  test("delete over several pages: an archive removed never shifts a later one out of the next page", async () => {
+    const { ember, bucket, internal, archived } = purgeSetup();
+    // Three archives (one per day): two only of `mail` (removed), the last one mixed (rewritten).
+    for (const [i, table] of ["mail", "mail", "other"].entries()) {
+      await ember.mutation(unsafeRef<"mutation">("hist:write"), { table, docId: `d${i}`, secret: `SECRET-${i}` });
+      if (table === "other") await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "d9", secret: "SECRET-9" });
+      await ember.advance(2 * DAY);
+      await internal("archive");
+    }
+    expect(bucket.objects.size).toBe(3);
+    let cursor: string | null = null;
+    let pages = 0;
+    const total = { scanned: 0, removed: 0, rewritten: 0 };
+    do {
+      const r = (await internal("scrubArchives", { table: "mail", mode: "delete", limit: 1, cursor })) as { scanned: number; removed: number; rewritten: number; cursor: string | null; done: boolean };
+      total.scanned += r.scanned;
+      total.removed += r.removed;
+      total.rewritten += r.rewritten;
+      cursor = r.done ? null : r.cursor;
+    } while (cursor !== null && ++pages < 10);
+    expect(total).toEqual({ scanned: 3, removed: 2, rewritten: 1 });
+    expect(bucket.objects.size).toBe(1);
+    const left = encodeJson(await archived());
+    expect(left).not.toContain("SECRET-0");
+    expect(left).not.toContain("SECRET-1");
+    expect(left).not.toContain("SECRET-9");
+    expect(left).toContain("SECRET-2");
+  });
+
+  test("purgeTable refuses a page that is not done without a cursor (never reports a purge it did not finish)", async () => {
+    const page = { processed: 0, redacted: 0, deleted: 0, scanned: 0, rewritten: 0, removed: 0, rows: 0, cursor: null, done: false };
+    const ctx = { runMutation: async () => page, runAction: async () => page, runQuery: async () => null };
+    await expect(log.purgeTable(ctx as never, { table: "mail", mode: "redact" })).rejects.toThrow(/redactTable of mail is not done but returned no cursor/);
+    const shardDone = { runMutation: async () => ({ ...page, done: true }), runAction: async () => page, runQuery: async () => null };
+    await expect(log.purgeTable(shardDone as never, { table: "mail", mode: "redact", archives: true })).rejects.toThrow(/scrubArchives of mail is not done but returned no cursor/);
+  });
+
   test("a bucket without delete: an archive left empty is rewritten empty; app events (no table) cannot be targeted", async () => {
     const { ember, bucket, internal, archived } = purgeSetup();
     await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "a", secret: "SALARY-A" });
@@ -205,6 +243,12 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(await ember.action(unsafeRef<"action">("purge:run"), { table: "mail", mode: "delete", archives: true })).toMatchObject({ archives: { rewritten: 1, removed: 0 } });
     expect(bucket.objects.size).toBe(1);
     expect(await archived()).toEqual([]);
+    // Readers take the empty archive as such: its metadata, its batch row (`count: 0`, kept) and `readArchive`.
+    const [key, obj] = [...bucket.objects.entries()][0]!;
+    expect(obj.customMetadata.count).toBe("0");
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } })) as { page: Array<{ count: number; bytes: number }> };
+    expect(batches.page).toEqual([expect.objectContaining({ count: 0, bytes: obj.size })]);
+    expect(await internal("readArchive", { key })).toMatchObject({ total: 0, entries: [], next: null });
     await expect(ember.action(unsafeRef<"action">("purge:run"), { table: "", mode: "delete", archives: false })).rejects.toThrow(/needs a table/);
   });
 });

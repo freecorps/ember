@@ -295,6 +295,8 @@ function purgeRow(row: AuditEntry, table: string, mode: PurgeMode, fields: Reado
 }
 
 const archiveScrubbedRef = unsafeRef<"mutation">("lib:archiveScrubbed");
+/** `scrubArchives`' cursor: the last key it listed (`startAfter`). */
+const AFTER = "after:";
 
 export const functions = {
   lib: {
@@ -464,7 +466,10 @@ export const functions = {
         if (!a.table) throw new EmberError("ValidationError", "audit: scrubArchives needs a table (app events have none)");
         const bucket = bucketOf(ctx);
         const fields = new Set(a.fields ?? []);
-        const page = await bucket.list({ prefix: `${prefixOf(ctx)}/`, limit: Math.max(1, Math.min(100, Math.floor(a.limit ?? 20))), include: ["customMetadata", "httpMetadata"], ...(a.cursor ? { cursor: a.cursor } : {}) });
+        // Paged by key (`after:<last key>` → `startAfter`), never by R2's own cursor: removing an emptied archive below
+        // must not shift a later one out of the next page (an archive skipped would keep its plaintext).
+        const after = a.cursor?.startsWith(AFTER) ? a.cursor.slice(AFTER.length) : undefined;
+        const page = await bucket.list({ prefix: `${prefixOf(ctx)}/`, limit: Math.max(1, Math.min(100, Math.floor(a.limit ?? 20))), include: ["customMetadata", "httpMetadata"], ...(after !== undefined ? { startAfter: after } : a.cursor ? { cursor: a.cursor } : {}) });
         let rewritten = 0;
         let removed = 0;
         let rows = 0;
@@ -497,7 +502,10 @@ export const functions = {
           }
           if (meta.batch) await ctx.runMutation(archiveScrubbedRef, { batch: meta.batch, count: after.length, bytes, removed: !after.length && !!bucket.delete });
         }
-        return { scanned: page.objects.length, rewritten, removed, rows, cursor: page.truncated ? (page.cursor ?? null) : null, done: !page.truncated };
+        const last = page.objects.at(-1)?.key;
+        // A truncated page without a key (R2 may return none with `include`): its own cursor, nothing was removed.
+        const cursor = !page.truncated ? null : last !== undefined ? `${AFTER}${last}` : (page.cursor ?? null);
+        return { scanned: page.objects.length, rewritten, removed, rows, cursor, done: !page.truncated };
       },
     }),
     /** An archive `scrubArchives` rewrote (or removed): its batch row, when this shard archived it. */

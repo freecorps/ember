@@ -186,6 +186,7 @@ export class Audit {
       rows.processed += r.processed;
       rows.redacted += r.redacted;
       rows.deleted += r.deleted;
+      if (!r.done && r.cursor === null) throw new Error(`audit: redactTable of ${o.table} is not done but returned no cursor: the purge did not complete`);
       cursor = r.done ? null : r.cursor;
     } while (cursor !== null);
     if (!o.archives) return { rows };
@@ -197,6 +198,7 @@ export class Audit {
       archives.rewritten += r.rewritten;
       archives.removed += r.removed;
       archives.rows += r.rows;
+      if (!r.done && r.cursor === null) throw new Error(`audit: scrubArchives of ${o.table} is not done but returned no cursor: the purge did not complete`);
       next = r.done ? null : r.cursor;
     } while (next !== null);
     return { rows, archives };

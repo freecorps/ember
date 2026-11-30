@@ -15,6 +15,8 @@ export interface R2BucketLike {
   list(options?: {
     prefix?: string;
     cursor?: string;
+    /** The keys after this one (R2's `startAfter`): `scrubArchives` pages by key, so a removed archive never shifts one. */
+    startAfter?: string;
     limit?: number;
     include?: Array<"httpMetadata" | "customMetadata">;
   }): Promise<{ objects: Array<{ key: string; size: number; uploaded: Date; customMetadata?: Record<string, string> }>; truncated: boolean; cursor?: string }>;

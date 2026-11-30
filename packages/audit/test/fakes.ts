@@ -23,8 +23,9 @@ export function memoryBucket() {
       if (!o) return null;
       return { ...o, body: new Blob([o.body as BlobPart]).stream(), arrayBuffer: async () => o.body.slice().buffer };
     },
-    async list(o: { prefix?: string; cursor?: string; limit?: number } = {}) {
-      const all = [...objects.values()].filter((x) => x.key.startsWith(o.prefix ?? "")).sort((a, b) => a.key.localeCompare(b.key));
+    // Like R2: `cursor` is a position in the listing (here an offset, which a delete shifts), `startAfter` a key.
+    async list(o: { prefix?: string; cursor?: string; startAfter?: string; limit?: number } = {}) {
+      const all = [...objects.values()].filter((x) => x.key.startsWith(o.prefix ?? "") && (o.startAfter === undefined || x.key > o.startAfter)).sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
       const start = o.cursor ? Number(o.cursor) : 0;
       const limit = o.limit ?? 1000;
       const page = all.slice(start, start + limit);
