@@ -99,7 +99,10 @@ Commands:
                                           change (decrypt first, or another table) and the last v.file() dropped
                                           while _e2ee.files lists files (drop the references first)
                                           An --allow-e2ee-* flag needs every shard checked (its allowance holds
-                                          for every shard on the version): one not checked stops the deploy
+                                          for every shard on the version): one not checked stops the deploy, as
+                                          do no shard catalog (registry off), a prebuilt input without its schema,
+                                          a first deploy, and a --url that does not answer as this Worker (one of
+                                          its active versions; each shard is then asked on that version)
                                           The first deploy in a terminal asks whether to add the Ember Dashboard
                                           and saves the answer ("dashboard" in ember.json); CI never asks.
                                           ember.json "limits": { "cpuMs" } and "placement": "smart" go up with a

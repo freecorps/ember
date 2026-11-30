@@ -29,21 +29,23 @@ const prebuilt = (schemaVersion: string, e2ee = true): NonNullable<DeployOptions
 });
 
 type Kind = "downgrade" | "field" | "encrypt" | "remove";
+/** `version`: the Worker version the capabilities call reports (default `v0`, the fake account's active one; null: none). */
+type Caps = { e2ee?: boolean; down?: boolean; disabled?: boolean; failShard?: string; version?: string | null };
 /**
  * The Worker's admin API: `org:acme` refuses with `kind` unless the flag that relaxes it was sent. `caps`: what the
  * capabilities endpoint says (`e2ee`: the deployed schema has `.e2ee()`; `down`: it answers 503).
  */
-function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disabled?: boolean; failShard?: string } = {}) {
-  const asked: Array<{ shard: string; e2eeAllow?: { migration?: boolean; downgrade?: boolean } }> = [];
+function runtime(kind: Kind | null, caps: Caps = {}) {
+  const asked: Array<{ shard: string; e2eeAllow?: { migration?: boolean; downgrade?: boolean }; pin?: string | null }> = [];
   const seen = { capabilities: 0 };
   const handle = async (url: URL, init?: RequestInit): Promise<Response> => {
     const json = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
     if (url.pathname === "/api/_ember/capabilities") seen.capabilities++;
     if (caps.disabled) return new Response(JSON.stringify({ ok: false, error: { code: "admin_disabled", message: "no token" } }), { status: 403 });
-    if (url.pathname === "/api/_ember/capabilities") return caps.down ? new Response("unavailable", { status: 503 }) : json({ ok: true, level: 11, features: ["preflight"], ...(caps.e2ee !== undefined ? { e2ee: caps.e2ee } : {}) });
+    if (url.pathname === "/api/_ember/capabilities") return caps.down ? new Response("unavailable", { status: 503 }) : json({ ok: true, level: 11, features: ["preflight"], ...(caps.e2ee !== undefined ? { e2ee: caps.e2ee } : {}), ...(caps.version === null ? {} : { version: caps.version ?? "v0" }) });
     if (url.pathname !== "/api/_ember/preflight") return new Response("not found", { status: 404 });
     const body = JSON.parse(String(init?.body)) as { shard: string; schema: { version: string }; e2eeAllow?: { migration?: boolean; downgrade?: boolean } };
-    asked.push({ shard: body.shard, ...(body.e2eeAllow ? { e2eeAllow: body.e2eeAllow } : {}) });
+    asked.push({ shard: body.shard, ...(body.e2eeAllow ? { e2eeAllow: body.e2eeAllow } : {}), pin: new Headers(init?.headers).get("cloudflare-workers-version-overrides") });
     if (body.shard === caps.failShard) return new Response("shard unavailable", { status: 500 });
     const relaxed = kind === "downgrade" ? body.e2eeAllow?.downgrade : kind === "field" ? body.e2eeAllow?.migration : false;
     const reason =
@@ -65,7 +67,7 @@ function runtime(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disa
 }
 
 let n = 0;
-function setup(kind: Kind | null, caps: { e2ee?: boolean; down?: boolean; disabled?: boolean; failShard?: string } = {}, prod: Record<string, unknown> = {}) {
+function setup(kind: Kind | null, caps: Caps = {}, prod: Record<string, unknown> = {}) {
   const cf = fakeAccount();
   const dir = join(root, `p${n++}`);
   mkdirSync(dir, { recursive: true });
@@ -318,3 +320,115 @@ describe("ember deploy: the .e2ee() guard", () => {
     await expect(t.go(S2, { adminToken: "tok" })).rejects.toThrow(/EMBER_E2EE_ALLOW is set by ember deploy/);
   });
 });
+
+describe("round 7: an allowance only after a complete guard, bound to the Worker being deployed", () => {
+  const FLAGS = [{ allowE2eeDowngrade: true }, { allowE2eeMigration: true }] as Partial<DeployOptions>[];
+
+  it("CodeRabbit r4734185124: `registry: false` (no shard catalog) with a relaxing flag stops before upload", async () => {
+    const t = setup("downgrade");
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme", "org:beta");
+    for (const flags of FLAGS) {
+      t.rt.asked.length = 0;
+      const before = t.cf.calls.length;
+      const err = await t.go(S2, { adminToken: "tok", registry: false, ...flags }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(E2eeCoverageError);
+      expect((err as E2eeCoverageError).unchecked).toEqual([{ shard: "+", error: expect.stringContaining("no shard catalog for this environment") }]);
+      expect((err as Error).message).toContain("needs the deploy guard to check every shard, and only global:main could be:");
+      expect((err as Error).message).toContain("every shard but global:main: no shard catalog");
+      expect(t.rt.asked.map((a) => a.shard)).toEqual(["global:main"]);
+      expect(t.uploads(before)).toEqual([]);
+      expect(t.allowVar(before)).toBeUndefined();
+    }
+    // Without a flag the same deploy only checks global:main and goes on (no allowance; the shards refuse at boot).
+    const from = t.cf.calls.length;
+    const r = await t.go(S2, { adminToken: "tok", registry: false });
+    expect(r.e2ee).toMatchObject({ shards: 1, unchecked: [], complete: false });
+    expect(t.lines).toContain("  no registry catalog for this target: checking global:main only (pass --env, or --shard kind:key)");
+    expect(t.uploads(from).length).toBeGreaterThan(0);
+    expect(t.allowVar(from)).toBeUndefined();
+  });
+
+  it("the guard itself: `complete` only with a catalog, no `--shard` filter and every shard answering", async () => {
+    const rt = runtime(null);
+    const f = (async (u: string | URL | Request, init?: RequestInit) => rt.handle(new URL(String(u)), init)) as typeof fetch;
+    const base = { url: "https://app.example.workers.dev", adminToken: "tok", schema: { version: S2 }, fetch: f, log: () => {} };
+    expect((await e2eeDeployGuard(base)).complete).toBe(false);
+    expect((await e2eeDeployGuard({ ...base, catalog: async () => ["org:a"] })).complete).toBe(true);
+    expect((await e2eeDeployGuard({ ...base, catalog: async () => ["org:a"], shards: ["org:a"] })).complete).toBe(false);
+    rt.caps.failShard = "org:a";
+    expect((await e2eeDeployGuard({ ...base, catalog: async () => ["org:a"] })).complete).toBe(false);
+  });
+
+  it("advisory (a): a schema-less prebuilt input with a relaxing flag uploads no allowance (the guard cannot plan it)", async () => {
+    const t = setup("downgrade");
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme");
+    const { schema: _drop, ...bare } = prebuilt(S2);
+    for (const flags of FLAGS) {
+      const before = t.cf.calls.length;
+      const err = await t.go(S2, { adminToken: "tok", prebuilt: bare, ...flags }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(E2eeCoverageError);
+      expect((err as E2eeCoverageError).unchecked).toEqual([{ shard: "*", error: "the prebuilt input has no schema manifest, so the shards cannot plan it" }]);
+      expect(t.uploads(before)).toEqual([]);
+      expect(t.allowVar(before)).toBeUndefined();
+    }
+    // Without a flag: deployed as before, with no allowance.
+    const from = t.cf.calls.length;
+    await t.go(S2, { adminToken: "tok", prebuilt: bare });
+    expect(t.uploads(from).length).toBeGreaterThan(0);
+    expect(t.allowVar(from)).toBeUndefined();
+  });
+
+  it("advisory (a): a first deploy (no Worker, no shard to ask) with a relaxing flag uploads nothing", async () => {
+    const t = setup("downgrade");
+    for (const flags of FLAGS) {
+      const err = await t.go(S1, { adminToken: "tok", ...flags }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(E2eeCoverageError);
+      expect((err as Error).message).toContain("ember-chat-prod is not deployed yet");
+      expect(t.uploads(0)).toEqual([]);
+    }
+    await t.go(S1, { adminToken: "tok" });
+    expect(t.uploads(0).length).toBeGreaterThan(0);
+  });
+
+  it("advisory (b): with a flag the answers must come from this Worker: another one behind --url, or no version, stops before upload", async () => {
+    for (const version of ["v9", null]) {
+      const t = setup("downgrade", { version });
+      await t.go(S1, { adminToken: "tok" });
+      await t.catalog("org:acme");
+      t.rt.asked.length = 0;
+      const before = t.cf.calls.length;
+      const err = await t.go(S2, { adminToken: "tok", allowE2eeDowngrade: true, e2eeGuardUrl: "https://staging.example.workers.dev" }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(E2eeCoverageError);
+      const why = (err as E2eeCoverageError).unchecked[0]!;
+      expect(why.shard).toBe("*");
+      expect(why.error).toContain("https://staging.example.workers.dev did not answer as ember-chat-prod");
+      expect(why.error).toContain(version ? "version v9 is not one of its active versions" : "no Worker version reported");
+      // No shard was asked with the flag: nothing it said could reach the allowance.
+      expect(t.rt.asked).toEqual([]);
+      expect(t.uploads(before)).toEqual([]);
+      expect(t.allowVar(before)).toBeUndefined();
+      // Without a flag the guard is not bound (advisory: no allowance is sent either way).
+      const from = t.cf.calls.length;
+      await t.go(S2, { adminToken: "tok", e2eeGuardUrl: "https://staging.example.workers.dev" }).catch(() => undefined);
+      expect(t.allowVar(from)).toBeUndefined();
+    }
+  });
+
+  it("advisory (b): the Worker's own version answers, and every shard is asked pinned to it", async () => {
+    const t = setup("downgrade");
+    await t.go(S1, { adminToken: "tok" });
+    await t.catalog("org:acme");
+    t.rt.asked.length = 0;
+    const from = t.cf.calls.length;
+    const r = await t.go(S2, { adminToken: "tok", allowE2eeDowngrade: true, e2eeGuardUrl: "https://custom.example.workers.dev" });
+    expect(r.e2ee).toMatchObject({ complete: true, unchecked: [] });
+    expect(t.rt.asked.map((a) => [a.shard, a.pin]).sort()).toEqual([
+      ["global:main", 'ember-chat-prod="v0"'],
+      ["org:acme", 'ember-chat-prod="v0"'],
+    ]);
+    expect(t.allowVar(from)?.text).toBe(`${S2}:downgrade`);
+  });
+});
+

@@ -122,7 +122,9 @@ export interface DeployOptions {
   allowE2eeDowngrade?: boolean;
   /**
    * Where the `.e2ee()` guard asks the shards (`POST /api/_ember/preflight`) before the upload. Default: `wait.url`,
-   * the auth URL, else the workers.dev URL.
+   * the auth URL, else the workers.dev URL. It receives the admin token (as `--wait` does). With `--allow-e2ee-*` its
+   * answers count only when it answers as this Worker (one of the script's active versions, from the Cloudflare
+   * API), and each shard is then asked pinned to that version; otherwise the deploy stops (`E2eeCoverageError`).
    */
   e2eeGuardUrl?: string;
 }
@@ -521,11 +523,14 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   // makes no call at all (no capabilities, no workers.dev lookup). A Worker that had `.e2ee()` before the marker
   // existed gets it on its next deploy with `.e2ee()`; until then each shard still refuses `remove` when it wakes.
   const seenBefore = (current.secrets ?? []).includes(E2EE_SEEN_VAR);
+  // A relaxing flag needs every shard checked: its allowance (`EMBER_E2EE_ALLOW`) applies to every shard on this
+  // schema version, so an unchecked one would take the relaxed change (a downgrade, a reshape) unasked. Without a
+  // flag an unchecked shard is only a warning: it refuses a refused change itself when it wakes (MigrationRefused).
+  const relaxing = [e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean);
+  // Set only when the guard asked every shard of the registry catalog, through the Worker being deployed, and none
+  // refused: the one way an allowance is uploaded (checked below, before anything is created or uploaded).
+  let e2eeCovered = false;
   if (current.exists && (e2eeSchema || seenBefore) && prepared.schema) {
-    // A relaxing flag needs every shard checked: its allowance (`EMBER_E2EE_ALLOW`) applies to every shard on this
-    // schema version, so an unchecked one would take the relaxed change (a downgrade, a reshape) unasked. Without a
-    // flag an unchecked shard is only a warning: it refuses a refused change itself when it wakes (MigrationRefused).
-    const relaxing = [e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean);
     const notChecked = (why: string) => {
       if (relaxing.length) throw new E2eeCoverageError(relaxing, [{ shard: "*", error: why }], env.name);
       log(`  warning: e2ee deploy guard not checked (${why}); without --allow-e2ee-* a shard still refuses an .e2ee() change over its documents when it wakes (MigrationRefused), and \`ember deploy --preflight\` asks them`);
@@ -541,12 +546,20 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         schema: prepared.schema as unknown as { version: string },
         e2eeAllow: e2eeFlags,
         ...(reg ? { catalog: async () => (await reg.exec("SELECT shard FROM shards WHERE project = ? AND env = ? ORDER BY shard", c.project, env.name)).map((r) => String(r.shard)) } : {}),
+        // With a flag, the plans must come from this Worker (the URL can be any `--url`): the capabilities call must
+        // answer as one of the script's active versions (Cloudflare API) and each shard is asked on that version.
+        ...(relaxing.length ? { bind: { worker, versions: current.activeVersions.map((v) => v.version_id) } } : {}),
         ...(opts.fetch ? { fetch: opts.fetch } : {}),
         log,
       });
       if (e2eeReport.tooOld) notChecked("the deployed runtime has no preflight endpoint");
       throwE2eeRefusals(e2eeReport, env.name);
       if (relaxing.length && e2eeReport.unchecked.length) throw new E2eeCoverageError(relaxing, e2eeReport.unchecked, env.name);
+      // No catalog (`registry: false`): only global:main was asked, so the other shards are unknown, not checked.
+      if (relaxing.length && !e2eeReport.complete) {
+        throw new E2eeCoverageError(relaxing, [{ shard: "+", error: "no shard catalog for this environment (the registry is off: registry: false), so only global:main was asked" }], env.name, "Deploy with the registry (its shard catalog lists every shard), or without the flag.");
+      }
+      e2eeCovered = relaxing.length > 0 && e2eeReport.complete;
       for (const u of e2eeReport.unchecked) log(u.shard === "*" ? `  warning: e2ee deploy guard not checked (${u.error}); each shard still refuses an .e2ee() change over its documents when it wakes` : `  warning: e2ee deploy guard: ${u.shard} not checked: ${u.error}`);
       // Without a relaxing flag, incomplete coverage does not stop the deploy (an unreachable shard would block every
       // deploy), but it is said loudly: those shards fail closed, refusing a refused change when they wake
@@ -560,6 +573,17 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       }
       if (!e2eeReport.tooOld && accepted > 0) log(`  e2ee: ${accepted} shard(s) accept the .e2ee() changes${e2eeFlags.migration || e2eeFlags.downgrade ? ` (${[e2eeFlags.migration ? "--allow-e2ee-migration" : "", e2eeFlags.downgrade ? "--allow-e2ee-downgrade" : ""].filter(Boolean).join(" ")})` : ""}`);
     }
+  }
+  // The allowance is never built for an upload the guard did not fully check (CodeRabbit advisory a, round 7): a
+  // schema-less prebuilt input (nothing to plan), a first deploy (no Worker to ask), or any path above that did not
+  // set `e2eeCovered`.
+  if (relaxing.length && !e2eeCovered) {
+    const why = !current.exists
+      ? { error: `${worker} is not deployed yet, so there is no shard to ask (and no sealed document for the allowance to relax)`, hint: "Deploy without the flag." }
+      : !prepared.schema
+        ? { error: "the prebuilt input has no schema manifest, so the shards cannot plan it", hint: "Pass the prebuilt input's schema (ember codegen's manifest), or deploy without the flag." }
+        : { error: "the deploy guard did not run", hint: "Deploy without the flag." };
+    throw new E2eeCoverageError(relaxing, [{ shard: "*", error: why.error }], env.name, why.hint);
   }
   let authUrl: string | null = null;
   if (localAuth) {

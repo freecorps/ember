@@ -84,7 +84,9 @@ describe("CodeRabbit r4734185127: a stale client batch is chain movement", () =>
   it("forced rekey --all: remove_member bob (no rotation) between page B's judgment and its apply; bob is no target at done", async () => {
     const w = await migrationWorld();
     const ids = await sharedDocs(w);
-    const t = landBeforeSecondApply(w, () => w.appendOrg({ type: "remove_member", userId: "bob" }));
+    const t = landBeforeSecondApply(w, async () => {
+      await w.appendOrg({ type: "remove_member", userId: "bob" });
+    });
     const st = await runClientMigration(await opts(w, { all: true, transport: t.transport as never }));
     expect(t.landed()).toBe(true);
     // Page A re-sealed at H (bob a target), page B refused as stale: nothing written.
