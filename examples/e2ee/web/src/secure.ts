@@ -112,6 +112,13 @@ export class SecureSession {
     this.pins = o.pins ?? memoryPins();
   }
   private readonly pins: PinStore;
+  /** How many times `lock()` ran: an `openOrg`/`createOrg` that spans one installs nothing and fails. */
+  private locks = 0;
+
+  /** Throws once a `lock()` ran since `gen` was read (`this.locks` then). */
+  private live(gen: number): void {
+    if (gen !== this.locks) throw new Error("locked");
+  }
 
   private get runner(): ScryptRunner {
     return this.o.runner ?? inlineScryptRunner;
@@ -198,6 +205,7 @@ export class SecureSession {
 
   /** Locks everything: the plugin's keys and decrypted cache, the identity, the device's secret keys, the Master Key. */
   lock(): void {
+    this.locks++;
     this.e2ee.lock();
     zeroizeIdentity(this.identity);
     zeroizeDevice(this.device);
@@ -219,17 +227,19 @@ export class SecureSession {
   }
 
   /**
-   * The org's chain verified against this device's pin. First contact (no pin) needs an anchor the org's server
-   * cannot pick: the org root key id learned out of band (`expectRootKeyId`: an invite link, a QR code), or the
-   * creator (`creatorUserId`), whose Master Identity Key from their VERIFIED user chain must be the one `org_init`
-   * names. Without either it throws (a chain signed by a root key of the server's choosing is never pinned). A signed
+   * The org's chain verified against this device's pin. First contact (no pin) needs an anchor: the org root key id
+   * learned out of band (`expectRootKeyId`: an invite link, a QR code), which the org's server cannot pick, or the
+   * creator (`creatorUserId`), whose Master Identity Key from their verified user chain must be the one `org_init`
+   * names. The creator is only as good as where its id came from: the page takes it from the server's Better Auth
+   * owner, so that path is trust on first use (a server that names a user it controls, with a chain of its own, gets
+   * its chain pinned); only the invite link is an anchor the server cannot pick. Without either it throws. A signed
    * WEAKENING policy change is accepted only when `confirm` says so (a UI asks the user); without it the pinned,
    * stricter policy stays in force.
    */
   async verifyOrg(orgId: string, o: { creatorUserId?: string; expectRootKeyId?: Uint8Array; confirm?: (c: NonNullable<VerifiedOrgChain["policyChange"]>) => boolean | Promise<boolean> } = {}): Promise<VerifiedOrgChain> {
     const links = await this.orgLinks(orgId);
     const pin = this.pins.get(`org:${orgId}`);
-    if (!pin && !o.creatorUserId && !o.expectRootKeyId) throw new Error(`first contact with org ${orgId}: pass creatorUserId or expectRootKeyId (an anchor the server cannot pick)`);
+    if (!pin && !o.creatorUserId && !o.expectRootKeyId) throw new Error(`first contact with org ${orgId}: pass expectRootKeyId (the invite link's root key id) or creatorUserId`);
     const creator = !pin && o.creatorUserId ? (await this.userChain(o.creatorUserId)).state.masterKey : undefined;
     let v = verifyOrgSigchain(links, {
       orgId,
@@ -265,6 +275,7 @@ export class SecureSession {
    */
   async createOrg(orgId: string, o: { suite?: SignatureSuite; modules?: PolicyModules } = {}): Promise<Uint8Array> {
     const suite = o.suite ?? "classic";
+    const gen = this.locks;
     const me = await this.userChain(this.userId);
     const id = this.need();
     const root = generateSigningKeyPair(suite);
@@ -283,11 +294,18 @@ export class SecureSession {
     sign({ type: "set_policy", enabled: true, modules: o.modules ?? "all", suite, verificationMode: "tofu-alert", adminRecovery: false }, [this.signer]);
     root.secretKey.fill(0);
     for (const link of links) await this.client.mutation(api.e2ee.appendOrgLink, { link }, { shard: scope });
-    this.org = await this.verifyOrg(orgId, { creatorUserId: this.userId });
-    await this.publish(orgId, { scope, epoch: 1, secret });
-    // This device keeps the epoch's key (copied into the keyring) without reading its own keybox back.
-    this.e2ee.keyring.addScope({ orgId, chainGen: 1, scope, epoch: 1 }, secret, kem);
-    secret.fill(0);
+    const v = await this.verifyOrg(orgId, { creatorUserId: this.userId });
+    this.live(gen);
+    this.org = v;
+    try {
+      await this.publish(orgId, { scope, epoch: 1, secret });
+      // This device keeps the epoch's key (copied into the keyring) without reading its own keybox back, unless the
+      // session was locked meanwhile (the org stays created; `openOrg` after an unlock opens its keybox).
+      this.live(gen);
+      this.e2ee.keyring.addScope({ orgId, chainGen: 1, scope, epoch: 1 }, secret, kem);
+    } finally {
+      secret.fill(0);
+    }
     return new Uint8Array(this.org.pin.rootKeyId);
   }
 
@@ -329,15 +347,26 @@ export class SecureSession {
    */
   async openOrg(orgId: string, o: { creatorUserId?: string; expectRootKeyId?: Uint8Array; confirm?: (c: NonNullable<VerifiedOrgChain["policyChange"]>) => boolean | Promise<boolean> } = {}): Promise<VerifiedOrgChain> {
     const id = this.need();
+    // A `lock()` while this runs: checked after every await, nothing is installed nor unlocked.
+    const gen = this.locks;
     const org = await this.verifyOrg(orgId, o);
+    this.live(gen);
     const boxes: ServedKeybox[] = [];
     let after: unknown;
     do {
       const page = (await this.client.query(api.e2ee.myKeyboxes, after ? { after } : {}, { shard: `org:${orgId}` as const })) as { boxes: ServedKeybox[]; next: unknown };
+      this.live(gen);
       boxes.push(...page.boxes);
       after = page.next;
     } while (after);
-    await acceptKeyboxes(org, { userId: this.userId, userKey: id.userKey, boxes, keyring: this.e2ee.keyring });
+    try {
+      await acceptKeyboxes(org, { userId: this.userId, userKey: id.userKey, boxes, keyring: this.e2ee.keyring });
+      this.live(gen);
+    } catch (e) {
+      // Locked during the last keybox open: the scope keys it put in the keyring (after the lock cleared it) go again.
+      if (gen !== this.locks) this.e2ee.lock();
+      throw e;
+    }
     this.org = org;
     this.orgId = orgId;
     this.e2ee.unlock({ userId: this.userId, org });

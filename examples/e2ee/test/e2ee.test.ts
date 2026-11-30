@@ -167,6 +167,18 @@ describe("an encrypted org on workerd", () => {
     await other.me.unlock({ passphrase: PASSPHRASE });
     await other.me.openOrg(w.orgId, { expectRootKeyId: w.root });
     expect(other.me.shard).toBe(w.shard);
+    // A lock() during the last keybox open (here: right before its key goes in the keyring the lock cleared) installs
+    // nothing, assigns no org and leaves the plugin locked (CodeRabbit).
+    const racing = dev(w.bob);
+    await racing.me.unlock({ passphrase: PASSPHRASE });
+    const keyring = racing.me.e2ee.keyring;
+    const add = keyring.addScope.bind(keyring);
+    keyring.addScope = (...a: Parameters<typeof add>) => (racing.me.lock(), add(...a));
+    await expect(racing.me.openOrg(w.orgId, { expectRootKeyId: w.root })).rejects.toThrow(/locked/);
+    expect(keyring.scopeSecret({ orgId: w.orgId, chainGen: 1, scope: w.shard, epoch: 1 })).toBeUndefined();
+    expect(racing.me.e2ee.locked).toBe(true);
+    expect(racing.me.org).toBeNull();
+    expect(() => racing.me.shard).toThrow(/no org open/);
     // lock(): the device's secret keys (this onboarding device's) zeroized and dropped, no org open any more (`shard`
     // throws), and what needs the Master Key or the org says "locked" instead of a TypeError.
     const device = w.a.me.device!;

@@ -150,7 +150,6 @@ function Orgs({ me, onOpen }: { me: SecureSession; onOpen: (id: string) => void 
   const [orgs, setOrgs] = useState<{ id: string; name: string }[]>([]);
   const [error, setError] = useState("");
   useEffect(() => void auth.request<{ id: string; name: string }[]>("/organization/list").then(setOrgs, () => undefined), []);
-  const [created, setCreated] = useState<{ id: string; root: string } | null>(null);
   const open = async (id: string) => {
     try {
       // First contact with an org's chain is anchored: the root key id of an invite link, else its creator (the
@@ -170,9 +169,8 @@ function Orgs({ me, onOpen }: { me: SecureSession; onOpen: (id: string) => void 
       const org = await auth.request<{ id: string }>("/organization/create", { name, slug: `${name.toLowerCase().replace(/\W+/g, "-")}-${Date.now()}` });
       await me.waitForOrg(org.id);
       // Notes start in clear (the signed policy encrypts `docs` only); "Encrypt notes" below turns them on.
-      const root = await me.createOrg(org.id, { modules: ["docs"] });
-      // The invite link members open the org with (its root key id: their first contact is checked against it).
-      setCreated({ id: org.id, root: hex(root) });
+      // (Its root key id goes in the invite link, which the org's view shows: `Org` below.)
+      await me.createOrg(org.id, { modules: ["docs"] });
       await open(org.id);
     } catch (x) {
       setError((x as { code?: string }).code ?? (x as Error).message);
@@ -192,11 +190,6 @@ function Orgs({ me, onOpen }: { me: SecureSession; onOpen: (id: string) => void 
         <input name="name" placeholder="new encrypted org" required />
         <button type="submit">Create</button>
       </form>
-      {created && (
-        <p>
-          Invite link (share it out of band): <code>{`${window.location.origin}/#org=${created.id}&root=${created.root}`}</code>
-        </p>
-      )}
       {error && <p className="error">{error}</p>}
     </section>
   );
@@ -219,6 +212,9 @@ function Org({ me, orgId }: { me: SecureSession; orgId: string }) {
   }, [me, shard]);
   const [hits, setHits] = useState<Hit[] | null>(null);
   const [policy, setPolicy] = useState(me.org?.effectivePolicy.modules);
+  // The invite link members open the org with: its root key id, from the verified chain (what `createOrg` returned),
+  // so their first contact is checked against it. Shown for as long as the org is open, to its creator and members.
+  const root = me.org?.pin.rootKeyId;
   const addDoc = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
@@ -244,6 +240,11 @@ function Org({ me, orgId }: { me: SecureSession; orgId: string }) {
   };
   return (
     <>
+      {root && (
+        <p>
+          Invite link (share it out of band): <code>{`${window.location.origin}/#org=${orgId}&root=${hex(root)}`}</code>
+        </p>
+      )}
       <section>
         <h2>Documents (always encrypted)</h2>
         <form onSubmit={addDoc}>
