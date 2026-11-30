@@ -605,6 +605,24 @@ export type UserDevice = {
 /** Bytes of a push public key: an uncompressed P-256 point (`0x04 ‖ X ‖ Y`). */
 export const PUSH_KEY_LENGTH = 65;
 
+// NIST P-256 (SEC 2 / FIPS 186-4): y² = x³ − 3x + b over GF(p). Cofactor 1, so a point on the curve is in the group.
+const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+const P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
+const bigBE = (b: Uint8Array): bigint => {
+  let n = 0n;
+  for (const x of b) n = (n << 8n) | BigInt(x);
+  return n;
+};
+/** True for an uncompressed P-256 point ON the curve (`0x04 ‖ X ‖ Y`, both coordinates below p): no `@noble` weight. */
+function isP256PublicKey(b: Uint8Array): boolean {
+  if (!(b instanceof Uint8Array) || b.length !== PUSH_KEY_LENGTH || b[0] !== 0x04) return false;
+  const x = bigBE(b.subarray(1, 33));
+  const y = bigBE(b.subarray(33));
+  if (x >= P256_P || y >= P256_P) return false;
+  const rhs = (((x * x) % P256_P) * x - 3n * x + P256_B) % P256_P;
+  return (y * y) % P256_P === (rhs + P256_P) % P256_P;
+}
+
 export type UserChainState = {
   userId: string;
   chainGen: number;
@@ -691,7 +709,7 @@ export function checkUserLink(view: UserRulesView, link: ParsedLink, o: { earlyE
       signed([m]);
       const d = view.device(e.deviceId);
       if (!d || d.revoked) throw reject("event");
-      if (!(e.pushKey instanceof Uint8Array) || e.pushKey.length !== PUSH_KEY_LENGTH || e.pushKey[0] !== 0x04) throw reject("event");
+      if (!isP256PublicKey(e.pushKey)) throw reject("event");
       return;
     }
     case "rotate_user_key": {
@@ -827,7 +845,8 @@ const b64url = (b: Uint8Array): string => {
  */
 export function pushKeyVerifier(chains: Iterable<UserChainState>): (publicKey: string | Uint8Array) => boolean {
   const known = new Set(verifiedPushKeys(chains).map((k) => b64url(k.publicKey)));
-  return (publicKey) => (typeof publicKey === "string" ? known.has(publicKey.replace(/=+$/, "")) : publicKey instanceof Uint8Array && known.has(b64url(publicKey)));
+  // Served keys may be base64url or standard (padded) base64: both name the same bytes.
+  return (publicKey) => (typeof publicKey === "string" ? known.has(publicKey.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")) : publicKey instanceof Uint8Array && known.has(b64url(publicKey)));
 }
 
 /** Verifies a user's sigchain (every link of its latest generation) against the pin. See the module comment. */
