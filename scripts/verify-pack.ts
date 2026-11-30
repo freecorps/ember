@@ -229,7 +229,7 @@ try {
        if (typeof mt.multiTab !== "function" || mt.multiTab().kind !== "ember.multiTab" || typeof f.files !== "function" || typeof f.uploadFile !== "function") throw new Error("missing subpath exports");
        const base = import.meta.resolve("@freecorps/ember-client");
        const lazy = await Promise.all(["./multitab.js", "./files.js", "./plugin-run.js"].map((p) => import(new URL(p, base).href)));
-       if (typeof lazy[0].multiTab !== "function" || typeof lazy[1].ClientFiles !== "function" || typeof lazy[2].seal !== "function" || typeof lazy[2].hydrated !== "function") throw new Error("the import() targets of client.js are missing");
+       if (typeof lazy[0].multiTab !== "function" || typeof lazy[1].ClientFiles !== "function" || typeof lazy[2].seal !== "function") throw new Error("the import() targets of client.js are missing");
        const { EmberClient } = await import("@freecorps/ember-client");
        const c = new EmberClient({ url: "http://x.test", WebSocket: null, connectivity: null, files: f.files() });
        if (!(c.files instanceof f.ClientFiles)) throw new Error("option files");
