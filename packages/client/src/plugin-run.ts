@@ -80,7 +80,9 @@ export function hydrated(c: Host, h: { fn: string; shard: string; value: unknown
  * client's current token (`p.ig` a number: its `identityGen` then, which every `setAuth` and every switch of who the
  * token is moves); else it rejects with `e`, the plugin not asked. The plugin's `retry` gives new app args (or
  * undefined, or throws: the call rejects with `e`; a rejection of its promise is the call's; anything that is not a
- * promise counts as its value), which queue the same call again (a new mutation, its outcome the caller's), only
+ * promise counts as its value), which queue the same call again (a new mutation, its outcome the caller's) on the
+ * refused call's shard (never routed again: a token claim that moved meanwhile, or a routing arg the plugin changed,
+ * does not send it elsewhere), only
  * while the client's identity is still the one the call was sent as (else it rejects with `e`) and only if
  * `discardPending` or `close` did not take it meanwhile (in flight in `c.rt` until then: rejected with `discarded`
  * or `closed` there, its outcome ignored).
@@ -96,7 +98,7 @@ function retry(c: Host, p: Call, e: Error, ref: unknown, opts: unknown, reject: 
   try {
     r = c.px.retry?.(p.record, e);
   } catch {}
-  const end = (x?: Record<string, unknown>) => void (x && ig === c.identityGen ? c.rt?.delete(k) && c.enqueueMutation(ref, x, opts).then(p.resolve, reject) : k(e));
+  const end = (x?: Record<string, unknown>) => void (x && ig === c.identityGen ? c.rt?.delete(k) && c.enqueueMutation(ref, x, { ...(opts as object), shard: p.record.shard }).then(p.resolve, reject) : k(e));
   if (r) Promise.resolve(r).then(end, k);
   else end();
 }

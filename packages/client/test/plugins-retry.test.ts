@@ -3,7 +3,7 @@
 // client-side drop; a retry re-queues only as the identity the call was made as, and `discardPending` cancels one in
 // flight; a call that fails after its turn (the encoder refuses its args) still releases the order.
 import { describe, expect, it } from "vitest";
-import { anyApi, type ClientPlugin, type FunctionReference } from "../src/index.ts";
+import { anyApi, FUNCTION_SHARD, makeFunctionReference, type ClientPlugin, type FunctionReference } from "../src/index.ts";
 import { FakeFunctionError } from "../src/testing.ts";
 import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
 
@@ -37,7 +37,69 @@ const jwt = (sub: string) => `${b64({ alg: "none" })}.${b64({ sub, iss: "t", exp
 const settle = (p: Promise<unknown>) => p.then((v) => ({ ok: v }), (e: { code?: string; message?: string }) => ({ err: e.code ?? e.message }));
 const code = (e: unknown) => (e as { code?: unknown }).code;
 
+/** A reference routed by `spec` (as generated code tags a sharded function). */
+function routed<F>(name: string, spec: { kind: string; fromClaim?: string; fromArg?: string }): F {
+  const ref = makeFunctionReference(name) as unknown as Record<symbol, unknown>;
+  ref[FUNCTION_SHARD] = spec;
+  return ref as unknown as F;
+}
+
+/** `notes:add` records the shard it ran in and refuses the body "taken" with `DocumentExists`. */
+function shardSrv() {
+  const ran: Array<{ body: unknown; shard: string }> = [];
+  const s = messagesServer({
+    verify: (t) => {
+      const p = JSON.parse(atob(t.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/"))) as { sub: string; org: string };
+      return { subject: p.sub, claims: { org: p.org } };
+    },
+    mutations: {
+      "notes:add": (db, { body }, ctx) => {
+        ran.push({ body, shard: ctx.shard });
+        if (body === "taken") throw new FakeFunctionError("DocumentExists", "insert(): taken");
+        return db.insert("notes", { body });
+      },
+    },
+  });
+  return { s, ran };
+}
+
 describe("plugins: retry", () => {
+  it("a fromAuth call whose token's claim moves (same user, a refresh) during the retry: the replacement goes to the refused call's shard (r4736082122)", async () => {
+    const { s, ran } = shardSrv();
+    const add = routed<FunctionReference<"mutation", "public", { body: string }, string>>("notes:add", { kind: "org", fromClaim: "org" });
+    let org = "a";
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let asked = 0;
+    const plugin: ClientPlugin = { name: "p", mutationArgs: (a) => ({ wireArgs: { ...a } }), retry: () => (asked++, gate.then(() => ({ body: "fresh" }))) };
+    const client = makeClient(s, { plugins: [plugin], defaultShard: undefined as never, auth: () => `${b64({ alg: "none" })}.${b64({ sub: "ana", org })}.x` });
+    const out = settle(client.mutation(add, { body: "taken" }));
+    await until(() => asked === 1);
+    // The active org changes on a refresh of the same user's token: not an identity switch (`identityGen` stays).
+    org = "b";
+    s.expireAuth();
+    await tick(30);
+    release();
+    expect(await out).toMatchObject({ ok: expect.any(String) });
+    expect(ran).toEqual([
+      { body: "taken", shard: "org:a" },
+      { body: "fresh", shard: "org:a" },
+    ]);
+    expect(s.rows("org:b", "notes")).toEqual([]);
+    client.close();
+  });
+
+  it("a call routed by its args: a replacement with another routing value still goes to the refused call's shard", async () => {
+    const { s, ran } = shardSrv();
+    const add = routed<FunctionReference<"mutation", "public", { org: string; body: string }, string>>("notes:add", { kind: "org", fromArg: "org" });
+    const plugin: ClientPlugin = { name: "p", mutationArgs: (a) => ({ wireArgs: { ...a } }), retry: () => Promise.resolve({ org: "b", body: "fresh" }) };
+    const client = makeClient(s, { plugins: [plugin], defaultShard: undefined as never });
+    expect(await settle(client.mutation(add, { org: "a", body: "taken" }))).toMatchObject({ ok: expect.any(String) });
+    expect(ran.map((r) => r.shard)).toEqual(["org:a", "org:a"]);
+    expect(s.rows("org:b", "notes")).toEqual([]);
+    client.close();
+  });
+
   it("a refusal retried after setAuth(bob) is not queued again as bob: the call rejects with the server's error (P1)", async () => {
     const { s, ran } = srv();
     let release!: () => void;

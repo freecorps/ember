@@ -102,7 +102,8 @@ with `import()` only by a client given a plugin). The end-to-end encryption plug
 
 `retry(mutation, error)` (optional) hears only the server's refusal of a call's only send (never `discarded`,
 `identity_changed`, `closed` or a plugin's own error, nor a call that was sent again after a reconnect): new app args
-queue the same call again under a new mid, only while the client's identity is the one the refused send went out as
+queue the same call again under a new mid, on the refused call's shard (not routed again: a `fromAuth` claim that
+moved on a token refresh, or a routing arg the plugin changed, does not send it elsewhere), only while the client's identity is the one the refused send went out as
 (a JWT session's first call, made before its first token answer, is that identity's), and `discardPending()` and
 `close()` cancel one in flight (`discarded`, `closed`; `discardPending` counts it). What the app sees changes: the
 optimistic update runs again with the new args (an id the plugin generated is a new one), and the call goes after the

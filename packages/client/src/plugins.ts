@@ -19,7 +19,7 @@
 //   args its optimistic update runs with, or `undefined` to run none.
 // - `retry`: a call of this session the server refused on its only send (never a client-side drop: `discarded`,
 //   `identity_changed`, `closed`, a plugin's own failure): new app args queue it again, as a new mutation after those
-//   queued meanwhile (the E2EE plugin answers a `DocumentExists` on an id it generated with the same fields under a
+//   queued meanwhile, on the refused call's shard (the E2EE plugin answers a `DocumentExists` on an id it generated with the same fields under a
 //   fresh id).
 // - `result`: every value the server hands over: a subscription's snapshot after each `snap`, `patch`, `rowdiff`,
 //   `vdiff` (applied to the wire value first, then given here whole), a local/cached value, `query()`, a mutation's
