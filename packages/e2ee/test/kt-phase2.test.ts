@@ -9,9 +9,9 @@ import { generateSigningKeyPair, type SigningKeyPair } from "../src/crypto/index
 import { ktSplitView } from "../src/errors.ts";
 import { consistencyBetween, KT_LIMITS, KT_WITNESS_MAX_BODY_BYTES, ktUpdateBytes, ktWitnessPolicy, sthAt, submissionFrom } from "../src/kt/core.ts";
 import { createKtGossip, ktGossipChannel, ktGossipChannelName, type KtGossipTransport } from "../src/kt/gossip.ts";
-import { KT_COSIG_MAX_AGE_MS, ktPolicyHash, signKtPolicy, signWitnessCosig, verifyKtPolicy, verifyWitnessCosig, type SignedSth, type WitnessCosig } from "../src/kt/sth.ts";
+import { KT_COSIG_MAX_AGE_MS, ktPolicyHash, signKtPolicy, signSth, signWitnessCosig, verifyKtPolicy, verifyWitnessCosig, type SignedSth, type WitnessCosig } from "../src/kt/sth.ts";
 import { verifyUserWithKt } from "../src/kt/verify.ts";
-import { createReferenceWitness, httpWitness, KT_COSIG_SERVE_MAX_MS, memoryWitnessStorage, quorumWitness, witnessHttpHandler, type KeyTransparencyWitness, type KtQuorumMember } from "../src/kt/witness.ts";
+import { createReferenceWitness, encodeGossip, httpWitness, KT_COSIG_SERVE_MAX_MS, memoryWitnessStorage, quorumWitness, witnessHttpHandler, type KeyTransparencyWitness, type KtQuorumMember } from "../src/kt/witness.ts";
 import { pub, signer } from "./chains.ts";
 import { rejectsWith } from "./helpers.ts";
 import { idpKeys, ktUser, newLog, ScriptedLog, T0 } from "./kt-world.ts";
@@ -896,6 +896,18 @@ describe("the review of PR #208, seventh round (unit)", () => {
     for (const w of t.raw.slice(0, 2)) await w.submit(log.log.submission(0)!);
     return { ana, log, t };
   }
+
+  it("gossip payloads: a classic head with its cosignature fits the 8 KiB default, a pq-hybrid one the README's 24 KiB", () => {
+    const size = (suite: "classic" | "pq-hybrid") => {
+      const k = generateSigningKeyPair(suite);
+      const sth = signSth({ logId: "org:acme", treeSize: 2 ** 40, logRoot: new Uint8Array(32), mapRoot: new Uint8Array(32), timestamp: T0 }, { suite, secretKey: k.secretKey });
+      return encodeGossip(sth, signWitnessCosig(sth, { witnessId: "w".repeat(64), key: { suite, secretKey: k.secretKey }, timestamp: T0 })).length;
+    };
+    expect(size("classic")).toBeLessThanOrEqual(8 * 1024);
+    const pq = size("pq-hybrid");
+    expect(pq).toBeGreaterThan(16 * 1024);
+    expect(pq).toBeLessThanOrEqual(24 * 1024);
+  });
 
   it("quorumWitness snapshots its configuration: a threshold, member list or pinned key changed afterwards changes nothing", async () => {
     const { t } = await apart();

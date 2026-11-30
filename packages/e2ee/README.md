@@ -475,14 +475,22 @@ save(c.pin, c.ktPin);
 
 // Gossip between members: server channel + client
 // (Default `authorize` permits any signed-in user at the channel layer; pass `authorize` to restrict org logs to org members.)
+// The payload cap (default 8 KiB) fits a classic head with its cosignature (~0.7 KB); a `pq-hybrid` head is ~11 KB,
+// ~22 KB with its cosignature: set the SAME `maxPayloadBytes` on both sides (24 KiB here; at most 64 KiB).
+const maxPayloadBytes = 24 * 1024;
 defineApp({
   channels: {
     "e2ee-kt:*": ktGossipChannel({
+      maxPayloadBytes,
       authorize: (id, ch) => id !== null && (!ch.param.startsWith("org:") || id.claims?.org === ch.param.slice(4)),
     }),
   },
 });
-const g = createKtGossip(client, { logId, getSth: () => pinnedSth, getConsistency: (from, to) => client.query(api.kt.orgConsistency, { from, to }), onSplitView: (e) => alertUser(e) });
+const g = createKtGossip(client, { logId, maxPayloadBytes, getSth: () => pinnedSth, getConsistency: (from, to) => client.query(api.kt.orgConsistency, { from, to }), onSplitView: (e) => alertUser(e) });
+// It announces once when created: after each head this client accepts (a new `pinnedSth`), announce again (throttled
+// by `minBroadcastIntervalMs`, 30 s).
+pinnedSth = r.ktPin.sth;
+void g.announce();
 
 // Operator: put blocked entities back in the queue once the configuration is fixed (also the dashboard's "Unblock & retry")
 await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
@@ -499,8 +507,13 @@ await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
   answered are compared first: a conflict is a split view even when fewer than `threshold` answered; fewer answers
   that agree: fail closed in `strict`. Two members pinned to one key are refused, and `submit` counts a pinned member
   only through its verified cosignature of that head.
-- With several witnesses the batch publishes only what EVERY one of them would admit (the strictest intersection of
-  their policies, after seeing all of them), and one slow witness never holds the relay to the others back.
+- With several witnesses the batch publishes only what EVERY one of them would admit under the policies seen at
+  publication (the strictest intersection, after seeing all of them), and one slow witness never holds the relay to
+  the others back. A witness that TIGHTENS its policy after an epoch was published refuses that epoch, and every
+  later one behind it, on each retry: a published epoch is never withdrawn (the log is append-only). `kt.status` shows
+  the refusal and the mismatch; the recovery is the witness's (restore the policy it published under, or roll the
+  change out on both sides: the install's `kt` config first, so the batch stops publishing what it would refuse, then
+  the witness once it has admitted the backlog), or the operator removing that witness.
 - `kt.unblock` deletes only holds (`kt_blocked`), queues the entities and schedules a batch: the batch checks every
   step again under the policy of now, so a step still invalid is blocked again, never published. A witness policy that
   relaxes (an issuer key added, `legacyUntil` extended, ...) retries up to 100 blocked entities by itself.
@@ -510,9 +523,12 @@ await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
   witness's (lowered) bounds is reported as `config` (`costPerSubmission`, `maxBodyBytes`, `updatesPerEpoch`,
   `linksPerUpdate`) in `kt.status`, after the prefix that fits, never POSTed.
 - A pinned witness's cosignature of an idle log's head is refreshed every `kt.cosigRefreshMs` (default 5 minutes, 0:
-  off), and always a minute before the kept one expires, so the bundled cosignatures never expire while nothing is
-  published (the reference witness never serves one older than `KT_COSIG_SERVE_MAX_MS`, half the clients' max age). A policy is kept per witness id, URL and
-  pinned key: pinning another key starts over.
+  off), and always a minute before the kept one expires, so the bundled cosignatures do not expire while nothing is
+  published (the reference witness never serves one older than `KT_COSIG_SERVE_MAX_MS`, half the clients' max age).
+  That holds only while refresh is on and the witness answers: with `cosigRefreshMs: 0`, or a witness down past the
+  10-minute max age, `kt.proof` carries no cosignature and a client that relies on bundled cosignatures alone fails
+  (`strict`: `KtWitnessRequired`) until it can reach a witness. A policy is kept per witness id, URL and pinned key:
+  pinning another key starts over.
 
 ### The install and its witness: one configuration, both sides
 

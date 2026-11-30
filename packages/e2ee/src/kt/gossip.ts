@@ -5,11 +5,13 @@
  *
  * - Server: `defineApp({ channels: { "e2ee-kt:*": ktGossipChannel() } })`: signed-in members only (or your own
  *   `authorize`), the channel's parameter a log id (`e2ee-kt:org:<orgId>`, `e2ee-kt:users`), payloads a string of at
- *   most `maxPayloadBytes` (default 8 KiB: a classic STH with its cosignature; a `pq-hybrid` log's STH needs ~16 KiB).
+ *   most `maxPayloadBytes` (default 8 KiB: a classic STH with its cosignature, ~0.7 KB; a `pq-hybrid` STH is ~11 KB,
+ *   ~22 KB with its cosignature: set the same 24 KiB on both sides).
  *   Nothing is stored: no row, no version.
  * - Client: `createKtGossip(client, { logId, getSth, getConsistency, onSplitView })` joins `e2ee-kt:<logId>`,
- *   announces the latest STH this client verified (`getSth`, with the witness's cosignature when it has one) at most
- *   once per `minBroadcastIntervalMs`, and checks every peer's: signed by its log key (`decodeGossip`), then the same
+ *   announces the latest STH this client verified (`getSth`, with the witness's cosignature when it has one) once when
+ *   created and on each `announce()` (call it after each head the client accepts), at most once per
+ *   `minBroadcastIntervalMs`, and checks every peer's: signed by its log key (`decodeGossip`), then the same
  *   key, the same statement at the same size, a consistency proof across sizes (`getConsistency`, the log's
  *   `kt.consistency`), `compareGossip`. A conflict is `onSplitView(KtSplitViewDetected, theirs)`: alert the user, as
  *   for the witness. A peer ahead is `onNewerSth` (verify again). A peer's message never changes what this client
