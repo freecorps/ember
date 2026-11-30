@@ -147,9 +147,9 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
       }),
     },
   };
-  function purgeSetup(o: { conditional?: boolean; wrap?: (b: ReturnType<typeof memoryBucket>) => unknown } = {}) {
+  function purgeSetup(o: { conditional?: boolean; wrap?: (b: ReturnType<typeof memoryBucket>) => unknown; config?: Record<string, unknown> } = {}) {
     const bucket = memoryBucket({ ...(o.conditional !== undefined ? { conditional: o.conditional } : {}) });
-    const ember = emberTest({ schema, modules: purgeModules, app: defineApp().use(audit, { config: { retainDays: 1 } }), triggers, env: { EMBER_FILES: o.wrap ? o.wrap(bucket) : bucket } });
+    const ember = emberTest({ schema, modules: purgeModules, app: defineApp().use(audit, { config: { retainDays: 1, ...o.config } }), triggers, env: { EMBER_FILES: o.wrap ? o.wrap(bucket) : bucket } });
     const rows = async () => ((await ember.query(unsafeRef<"query">("read:list"), {})) as { page: AuditEntry[] }).page;
     const internal = (name: string, args: unknown = {}) => (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, "global:main");
     const archived = async () => {
@@ -783,6 +783,26 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(e3).not.toBe(e1);
     expect(await b.put("k", bytes, { onlyIf: { etagMatches: e1 } })).toBeNull();
     expect(await gunzipNdjson(again)).toEqual(await gunzipNdjson(bytes));
+  });
+
+  test("#207: an archive written before archives named their shard: its batch row is found in the shard that archived it", async () => {
+    const { ember, bucket } = purgeSetup({ config: { shardKinds: ["org"] } });
+    const internalOn = (shard: string, name: string, args: unknown = {}) =>
+      (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, shard);
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "S-LEGACY" }, { shard: "org:acme" });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-LEGACY" }, { shard: "org:acme" });
+    await ember.advance(2 * DAY);
+    await internalOn("org:acme", "archive");
+    // As an archive of a release before: its batch id, no shard.
+    const [key, obj] = [...bucket.objects.entries()][0]!;
+    const { shard: _shard, ...legacy } = obj.customMetadata;
+    await bucket.put(key, obj.body, { customMetadata: legacy });
+    expect(await internalOn("global:main", "scrubArchives", { table: "mail", mode: "delete", fields: ["title"] })).toMatchObject({ rewritten: 1, rows: 1 });
+    const updated = [...bucket.objects.values()][0]!;
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } }, { shard: "org:acme" })) as { page: Array<{ count: number; bytes: number }> };
+    expect(batches.page[0]).toMatchObject({ count: 1, bytes: updated.size });
+    // The shard it found is written back: the next scrub goes there directly.
+    expect(updated.customMetadata.shard).toBe("org:acme");
   });
 
   test("#207: scrubArchives updates the origin shard's batch row via archive shard metadata", async () => {

@@ -229,6 +229,7 @@ const commitRef = unsafeRef<"mutation">("lib:commit");
 const scrubLockRef = unsafeRef<"mutation">("lib:scrubLock");
 const scrubUnlockRef = unsafeRef<"mutation">("lib:scrubUnlock");
 const pendingRef = unsafeRef<"query">("lib:hasPending");
+const hasBatchRef = unsafeRef<"query">("lib:hasBatch");
 
 type Batch = { _id: string; key: string; count: number; firstAt: number; lastAt: number; gen: number };
 export type ArchiveRunResult = { batch: string | null; key: string | null; archived: number; deleted: number; more: boolean; skippedPut: boolean };
@@ -338,6 +339,33 @@ async function dropOwnWrite(bucket: R2BucketLike, batch: Batch, shard: string, e
   });
 }
 
+/**
+ * The shard holding batch `batch` (an archive written before #207 does not name it): this one, the cron's
+ * (`config.shard`), then every shard of `config.shardKinds`, the shards the cron archives. Undefined when none has it.
+ */
+async function findOrigin(ctx: ActCtx, batch: string): Promise<string | undefined> {
+  const has = async (shard: string) => (await (shard === ctx.shard ? ctx : ctx.onShard(shard)).runQuery(hasBatchRef, { batch })) as boolean;
+  const tried = new Set<string>();
+  for (const shard of [ctx.shard, ctx.component.config?.shard ?? "global:main"]) {
+    if (tried.has(shard)) continue;
+    tried.add(shard);
+    if (await has(shard)) return shard;
+  }
+  for (const kind of ctx.component.config?.shardKinds ?? []) {
+    let cursor: string | null = null;
+    do {
+      const page: { shards: Array<{ shard: string }>; next: string | null } = await ctx.shards.list(kind, { cursor, limit: 1000 });
+      for (const s of page.shards) {
+        if (tried.has(s.shard)) continue;
+        tried.add(s.shard);
+        if (await has(s.shard)) return s.shard;
+      }
+      cursor = page.next;
+    } while (cursor);
+  }
+  return undefined;
+}
+
 /** How `redactTable` / `scrubArchives` purge a table's history: redact its fields in place, or delete its rows. */
 export type PurgeMode = "redact" | "delete";
 const vPurgeMode = v.union(v.literal("redact"), v.literal("delete"));
@@ -418,9 +446,18 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
     const meta = obj.customMetadata ?? (await bucket.head(key))?.customMetadata ?? {};
     const raw = await obj.arrayBuffer();
     const before = (await gunzipNdjson(raw)) as AuditEntry[];
+    // The shard that archived it (its batch row): named in the metadata since #207; an archive written before has
+    // only its batch id, found among the install's shards (CodeRabbit, #207) and written into what we write back.
+    let origin: Promise<string | undefined> | undefined;
+    const originOf = () => (origin ??= meta.shard ? Promise.resolve(meta.shard) : meta.batch ? findOrigin(ctx, meta.batch) : Promise.resolve(undefined));
+    const withOrigin = async (m: Record<string, string>) => {
+      const o = await originOf();
+      return o && !m.shard ? { ...m, shard: o } : m;
+    };
     const sync = async (count: number, bytes: number, removed: boolean) => {
       if (!meta.batch) return;
-      const target = meta.shard && meta.shard !== ctx.shard ? ctx.onShard(meta.shard) : ctx;
+      const o = await originOf();
+      const target = o && o !== ctx.shard ? ctx.onShard(o) : ctx;
       await target.runMutation(archiveScrubbedRef, { batch: meta.batch, count, bytes, removed });
       synced = true;
     };
@@ -452,7 +489,7 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       // never deleted now: see `REMOVING_META` (a run about to publish the rows it read before cannot recreate the key).
       const tomb = await bucket.put(key, await gzipNdjson([]), {
         httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
-        customMetadata: { ...meta, count: "0", [REMOVING_META]: "1", [REMOVED_AT_META]: String(ctx.now) },
+        customMetadata: await withOrigin({ ...meta, count: "0", [REMOVING_META]: "1", [REMOVED_AT_META]: String(ctx.now) }),
         ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}),
       });
       if (tomb === null) continue;
@@ -463,7 +500,7 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       await sync(after.length, body.byteLength, false);
       const put = await bucket.put(key, body, {
         httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
-        customMetadata: { ...meta, count: String(after.length) },
+        customMetadata: await withOrigin({ ...meta, count: String(after.length) }),
         ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}),
       });
       // R2 resolves a conditional put that lost to `null`: someone wrote this archive since the read. Read it again.
@@ -715,6 +752,14 @@ export const functions = {
         if (!(await ctx.runQuery(pendingRef, {}))) return { settled: false };
         await archiveOnce(ctx);
         return { settled: true };
+      },
+    }),
+    /** Whether this shard holds batch row `batch` (`scrubArchives` finding the shard of an archive that names none). */
+    hasBatch: internalQuery({
+      args: { batch: v.string() },
+      handler: (ctx, a): boolean => {
+        const id = ctx.db.normalizeId("batches", a.batch);
+        return id !== null && ctx.db.get(id) !== null;
       },
     }),
     /** Whether this shard has a pending archive batch. */
