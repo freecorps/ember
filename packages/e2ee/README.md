@@ -518,7 +518,8 @@ await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
   step again under the policy of now, so a step still invalid is blocked again, never published. A witness policy that
   relaxes (an issuer key added, `legacyUntil` extended, ...) retries up to 100 blocked entities by itself.
 - A backlog of any size (thousands of links, hybrid signatures) is relayed in bounded submissions: each epoch records
-  its cost and bytes, so a submission stops before an epoch that does not fit without reading it. Each witness gets
+  its cost and bytes, so a submission stops before a LATER epoch that does not fit without reading it (the first
+  epoch is always loaded: one that cannot fit even alone is read to say why, then reported as `config`, never sent). Each witness gets
   submissions under its OWN bounds; the body is measured as sent against its `maxBodyBytes`. An epoch over a
   witness's (lowered) bounds is reported as `config` (`costPerSubmission`, `maxBodyBytes`, `updatesPerEpoch`,
   `linksPerUpdate`) in `kt.status`, after the prefix that fits, never POSTed.

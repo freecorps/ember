@@ -964,6 +964,25 @@ describe("the review of PR #208, eighth round (unit)", () => {
 });
 
 describe("the review of PR #208, eleventh round (unit)", () => {
+  it("a malformed head from a PINNED witness is an authentication failure (never offline); unpinned, unavailable", async () => {
+    const { ana, log } = directory();
+    const wk = generateSigningKeyPair("classic");
+    const clock = { now: T0 };
+    const { witness } = keyedWitness("w1", wk, clock);
+    await witness.submit(log.log.submission(0)!);
+    const h = witnessHttpHandler(witness, { allowAnySubmitter: true });
+    const first = await verifyUserWithKt(ana.chain, opts("ana"), { bundle: log.log.bundle("user", "ana")!, logId: "users", witness: via(h, { key: wk, id: "w1", now: () => clock.now }), verificationMode: "tofu-alert" });
+    const garbled = (b: Record<string, any>) => void (b.sth = { logId: "users", treeSize: "two" });
+    const pinned = via(h, { key: wk, id: "w1", now: () => clock.now, tamper: garbled });
+    await rejectsWith(pinned.highest("users"), "KtUnauthenticatedHeadError", { reason: "cosig" });
+    await rejectsWith(
+      verifyUserWithKt(ana.chain, { ...opts("ana"), pin: first.pin }, { bundle: log.log.bundle("user", "ana")!, logId: "users", ktPin: first.ktPin, witness: pinned, verificationMode: "tofu-alert" }),
+      "KtUnauthenticatedHeadError",
+      { reason: "cosig" },
+    );
+    await rejectsWith(via(h, { tamper: garbled }).highest("users"), "KtWitnessRequired", { reason: "unavailable" });
+  });
+
   it("gossip: announcements deferred by the interval go out once at its end, and the trailing timer checks the interval again", async () => {
     const { log } = directory();
     const head = log.log.state()!.sth!;

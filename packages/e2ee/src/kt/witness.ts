@@ -941,7 +941,9 @@ export function httpWitness(baseUrl: string, o: HttpWitnessOptions = {}): KeyTra
   }
   /** The head and its cosignature as served: checked against the pinned key (a stranger's word is no witness's). */
   function cosigned(b: Record<string, unknown>): { sth: SignedSth; cosig: WitnessCosig | null } {
-    if (!isSignedSth(b.sth)) throw ktWitness("unavailable");
+    // A head that is not one: from a pinned witness, an answer that does not authenticate (as a bad cosignature, in
+    // every verification mode); unpinned, an unusable answer (unavailable). A body that does not parse is `call`'s.
+    if (!isSignedSth(b.sth)) throw pinned ? ktUnauthenticated("cosig") : ktWitness("unavailable");
     const sth = b.sth;
     if (pinned) {
       const time = o.checkCosigTime === false ? {} : { now: clock(), maxAgeMs: maxAge };
