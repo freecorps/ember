@@ -53,7 +53,7 @@ final class NotificationService: UNNotificationServiceExtension {
     contentHandler(content)
   }
 
-  /// An Info.plist number (the plugin writes `<integer>`; a `<string>` holding digits is accepted too).
+  /// Out of time: the best attempt so far (the fallback text), never nothing.
   override func serviceExtensionTimeWillExpire() {
     if let contentHandler, let bestAttempt { contentHandler(bestAttempt) }
   }
