@@ -104,6 +104,72 @@ describe("E2EE client: retry under the session's changes", () => {
   });
 });
 
+/**
+ * Runs `during` once the plugin's `retry` has opened the refused call's fields and before the client seals its
+ * replacement (the gap between the two: the Ember token, so `identityGen`, does not move).
+ */
+function afterRetryOpened(e2ee: ReturnType<typeof rig>["e2ee"], during: () => void) {
+  const orig = e2ee.plugin.retry!;
+  (e2ee.plugin as { retry: typeof orig }).retry = (m, e) => {
+    const r = orig.call(e2ee.plugin, m, e);
+    return r && r.then((x) => (during(), x));
+  };
+}
+
+describe("E2EE client: a retry stays the E2EE identity's it was sealed as (r4736082130)", () => {
+  it("lock, then unlock ANOTHER org in the retry gap: refused with E2eeLocked, nothing written (org A's fields never sealed under B)", async () => {
+    const { s, e2ee, ran } = rig();
+    const b = world({ orgId: "globex" });
+    const c = client(s, [e2ee.plugin]);
+    afterRetryOpened(e2ee, () => {
+      e2ee.lock();
+      b.fill(e2ee.keyring);
+      e2ee.unlock({ userId: "ana", org: b.verify() });
+    });
+    expect(await settle(c.mutation(api.notes.add, { text: "org A only" }))).toEqual({ err: "E2eeLocked" });
+    await tick(50);
+    expect(ran.map((r) => r.ok)).toEqual([false]);
+    expect(s.rows("org:acme", "notes")).toEqual([]);
+    expect(s.rows("org:globex", "notes")).toEqual([]);
+    c.close();
+  });
+
+  it("ANOTHER org unlocked while the call is in flight (before the refusal): refused with E2eeLocked, nothing written", async () => {
+    const { s, e2ee, ran } = rig();
+    const b = world({ orgId: "globex" });
+    const c = client(s, [e2ee.plugin]);
+    const orig = e2ee.plugin.retry!;
+    (e2ee.plugin as { retry: typeof orig }).retry = (m, e) => {
+      e2ee.lock();
+      b.fill(e2ee.keyring);
+      e2ee.unlock({ userId: "ana", org: b.verify() });
+      return orig.call(e2ee.plugin, m, e);
+    };
+    expect(await settle(c.mutation(api.notes.add, { text: "org A only" }))).toEqual({ err: "E2eeLocked" });
+    await tick(50);
+    expect(ran).toHaveLength(1);
+    expect(s.rows("org:acme", "notes")).toEqual([]);
+    c.close();
+  });
+
+  it("lock, then unlock the SAME org in the retry gap: the same identity, the replacement goes (sealed under that org)", async () => {
+    const { s, e2ee, ran, w } = rig();
+    const c = client(s, [e2ee.plugin]);
+    afterRetryOpened(e2ee, () => {
+      e2ee.lock();
+      w.fill(e2ee.keyring);
+      e2ee.unlock({ userId: "ana", org: w.verify() });
+    });
+    const id = await c.mutation(api.notes.add, { text: "same org again" });
+    expect(ran.map((r) => r.ok)).toEqual([false, true]);
+    const rows = s.rows("org:acme", "notes");
+    expect(rows.map((r) => r._id)).toEqual([id]);
+    expect((rows[0]!._e2ee as { scope: string }).scope).toBe("org:acme");
+    expect(JSON.stringify(rows)).not.toContain("same org again");
+    c.close();
+  });
+});
+
 describe("E2EE client: the order of sealed writes", () => {
   it("a call the encoder refuses (a function in its args) never holds the sealed writes after it (P4)", async () => {
     const s = server();

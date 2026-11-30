@@ -335,6 +335,14 @@ const MAX_ID_RETRIES = 3;
 const TRIES = new WeakMap<object, number>();
 /** App args a `retry` opened from a SEALED call: sealed again whatever the policy allows now (`seal` with `force`). */
 const RESEAL = new WeakSet<object>();
+/**
+ * Wire args sealed under an id this client generated, and app args opened from a sealed call (`unseal`) or built by a
+ * `retry` → the session they were sealed (or opened) under. `seal` refuses such args under another identity (user,
+ * org or chain generation: `E2eeLocked { cancelled }`): one org's fields are never sealed under another org's scope.
+ * The same identity unlocked again after a `lock()` is not another one (the same org's keys, scope and shard).
+ */
+const ORIGIN = new WeakMap<object, Session>();
+const sameIdentity = (a: Session, b: Session) => a.userId === b.userId && a.orgId === b.orgId && a.chainGen === b.chainGen;
 
 /**
  * `<prefix>_<ULID>` in the engine's id format (`makeIdMicros`), from a CSPRNG: the 48-bit millisecond, then the
@@ -1013,6 +1021,8 @@ export class E2eeClient {
     }
     const s = this.session;
     if (!s) throw locked("locked");
+    const from = ORIGIN.get(args);
+    if (from && !sameIdentity(from, s)) throw locked("cancelled");
     // The document id the envelope binds: the app's, or a new one (the optimistic update sees it too).
     const plain = { ...args };
     let docId = f.id === undefined ? undefined : args[f.id];
@@ -1022,7 +1032,7 @@ export class E2eeClient {
       plain[f.id] = docId = newDocId(t.prefix, this.o.now ?? Date.now);
       tries = TRIES.get(args) ?? 0;
     }
-    const mine = (w: Record<string, unknown>) => (tries === undefined || TRIES.set(w, tries), w);
+    const mine = (w: Record<string, unknown>) => (tries === undefined || (TRIES.set(w, tries), ORIGIN.set(w, s)), w);
     // (`force`: `reseal`, or a `retry` of a sealed call, never turns a sealed call into one in clear, whatever the
     // policy allows now.)
     if (!force && !RESEAL.has(args) && t.mode === "optional" && plaintextAllowed(s.org, (this.o.moduleOf ?? ((x: string) => x))(f.table))) return { wireArgs: mine(plain), optimisticArgs: plain };
@@ -1159,6 +1169,7 @@ export class E2eeClient {
     }
     const plain: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(wireArgs)) if (k !== "_e2ee" && !k.startsWith("_bi_")) plain[k] = v;
+    ORIGIN.set(plain, s);
     return { plain: Object.assign(plain, opened.fields), fields: opened.fields };
   }
 
@@ -1169,8 +1180,12 @@ export class E2eeClient {
    * for it (the plaintext is not kept meanwhile): locked by then, the call rejects with `E2eeLocked`; the refused
    * envelope's decrypt cache entry is dropped (N3). A mutation restored from storage after a restart is not retried
    * (its args were sealed in an earlier session): it fails as before. A sealed call stays sealed: its retry is sealed
-   * again whatever the policy allows by then (a relaxation confirmed meanwhile never puts it in clear). The client asks only about the refusal of a
-   * call's only send, and queues the new call only as the identity it was made as (plugins.ts `retry`).
+   * again whatever the policy allows by then (a relaxation confirmed meanwhile never puts it in clear). It stays the
+   * E2EE identity's it was sealed as (`ORIGIN`): another user, org or chain generation unlocked by the time it is opened
+   * or sealed again (a `lock()` then `unlock()` of another org, which the Ember token does not see) rejects it with
+   * `E2eeLocked { cancelled }`, nothing sent; the same identity unlocked again goes on. The client asks only about the
+   * refusal of a call's only send, and queues the new call only as the identity it was made as, on the shard the
+   * refused call went to (plugins.ts `retry`).
    */
   private retry(m: { fn: string; shard: string; args: Record<string, unknown> }, e: Error): Promise<Record<string, unknown>> | undefined {
     const n = TRIES.get(m.args);
@@ -1181,8 +1196,11 @@ export class E2eeClient {
     const docId = m.args[id];
     // The refused envelope's opened fields (cached when it was sealed) are of a document that never existed: out.
     if (isE2eeEnvelope(env) && typeof docId === "string") this.cache.delete(cacheKey({ shard: m.shard, table: this.o.manifest.functions[m.fn]!.table, docId }, env));
+    const from = ORIGIN.get(m.args);
     return (async () => {
+      if (from && this.session && !sameIdentity(from, this.session)) throw locked("cancelled");
       const plain = env === undefined ? { ...m.args } : (await this.unseal(m, m.args))!.plain;
+      if (from) ORIGIN.set(plain, from);
       delete plain[id];
       TRIES.set(plain, n + 1);
       if (env !== undefined) RESEAL.add(plain);

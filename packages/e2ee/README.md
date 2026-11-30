@@ -493,7 +493,9 @@ e2ee.lock(); // keys zeroized, decrypted cache purged, every shown value becomes
   plaintext args (and the generated id), in memory only. Only storage ids go in `_e2ee.files` (in clear): text at a
   `v.file()` position is refused. A seal that crosses a scope rotation is sealed again under the new epoch. A call
   refused with `DocumentExists` on an id the plugin generated is sealed again under a fresh id (at most 3 times), and
-  a call that was sealed stays sealed whatever the policy allows by then; until it is sealed again it is in memory only
+  a call that was sealed stays sealed whatever the policy allows by then, under the E2EE identity it was sealed as
+  (another org or user unlocked meanwhile rejects it with `E2eeLocked { reason: "cancelled" }`; the same org unlocked
+  again after a `lock()` goes on), on the shard the refused call went to; until it is sealed again it is in memory only
   (no plaintext at rest, the same as a fresh mutation), so a process exit in that window loses it. A write
   whose RESULT is decoded after a lock rejects with
   `E2eeLocked { reason: "result" }`: the write happened.
