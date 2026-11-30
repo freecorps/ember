@@ -692,6 +692,22 @@ function runStart(runId: string | undefined): number | undefined {
   return Number.isSafeInteger(t) ? t : undefined;
 }
 
+/**
+ * `expireRuns`: how long past `maxRunMs` a `pending` message whose job the scheduler no longer knows may wait before it
+ * is taken as dead (the job's retries with backoff, an hour at most each by default, and the actions Queue's lease).
+ */
+export const PENDING_GRACE_MS = 60 * 60_000;
+/**
+ * A `pending` message whose generation can never start: every `pending` row has a job (`send`, `retry`), and `start`
+ * clears it when the row leaves `pending`. A job that ended (failed after its last attempt, succeeded without starting
+ * the step, cancelled) never will; a job the scheduler does not know (past its retention, or no job reader) only by age.
+ */
+function pendingDead(ctx: Ctx, x: MessageDoc, maxRunMs: number): boolean {
+  const job = x.job === undefined ? null : ctx.scheduler.get(x.job);
+  if (job) return job.state.kind === "failed" || job.state.kind === "success" || job.state.kind === "canceled";
+  return ctx.now - x._creationTime > maxRunMs + PENDING_GRACE_MS;
+}
+
 /** The streaming message of run `runId`, or null when it was aborted, finished or taken by another run. */
 function owned(ctx: ReadCtx, id: string, runId: string): MessageDoc | null {
   const m = message(ctx, id);
@@ -898,10 +914,13 @@ export const functions = {
     /** Aborts the pending/streaming messages of a thread, or one message. Returns how many. */
     abort: mutation({
       /**
-       * `seal` (the `Agent` sends it with `zeroAccessHistory`): the generation action is scheduled once more, so the
-       * aborted turn is sealed even when no run is left to do it (aborted before it started, or its isolate died).
+       * `seal` (the `Agent` sends it with `zeroAccessHistory`): write-time refusal of the stopped steps (`stop`), and
+       * `action`, the handle of THAT Agent's generation action, is scheduled once more on one stopped message, so the
+       * aborted turns are sealed even when no run is left to do it (aborted before it started, or its isolate died).
+       * Never a stopped row's own `action`: a thread can hold rows of a plain Agent, whose action does not seal
+       * (CodeRabbit r4734133315). Without `action` nothing is scheduled.
        */
-      args: { threadId: v.optional(v.string()), messageId: v.optional(v.string()), reason: v.optional(v.string()), seal: v.optional(v.boolean()) },
+      args: { threadId: v.optional(v.string()), messageId: v.optional(v.string()), reason: v.optional(v.string()), seal: v.optional(v.boolean()), action: v.optional(v.string()) },
       returns: v.number(),
       handler: (ctx, a) => {
         const reason = a.reason ?? "aborted";
@@ -923,8 +942,7 @@ export const functions = {
           }
         }
         // One run seals the whole thread (`turnToSeal`): its `start` finds the message aborted and only seals.
-        const withAction = a.seal ? stopped.find((m) => m.action !== undefined) : undefined;
-        if (withAction?.action) schedule(ctx, withAction._id, withAction.action);
+        if (a.seal && a.action !== undefined && stopped[0]) schedule(ctx, stopped[0]._id, a.action);
         return stopped.length;
       },
     }),
@@ -935,8 +953,12 @@ export const functions = {
      * died (an evicted or crashed isolate, a deploy) never finishes its steps, and a redelivery of its job finds them
      * `streaming` and does nothing (`start`), so without this its turn stayed `streaming`, skipped by the sealer, its
      * prompt in clear until someone aborted it. A live run past that age loses its steps (its next write finds them
-     * aborted and stops). Pending messages are left to their jobs. Reads one row per running message of the thread,
-     * like `unsealableOrders`. Returns how many it aborted.
+     * aborted and stops). A `pending` message whose generation can no longer start is aborted the same way (advisory
+     * (a), sixth round): its job ended without starting it (`failed` after its last attempt, `success`, `canceled`),
+     * or, when the scheduler no longer knows the job (past its retention, or no job reader), the row is older than
+     * `maxRunMs` + `PENDING_GRACE_MS`; otherwise the sealer skipped its turn and its prompt stayed in clear forever.
+     * Reads one row per running message of the thread, like `unsealableOrders`, plus one job per pending one.
+     * Returns how many it aborted.
      */
     expireRuns: mutation({
       args: { messageId: v.string(), maxRunMs: v.number(), zeroAccess: v.optional(v.boolean()) },
@@ -948,6 +970,11 @@ export const functions = {
         for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", "streaming")).collect()) {
           const started = runStart(x.runId);
           if (started === undefined || ctx.now - started <= a.maxRunMs) continue;
+          stop(ctx, x, RUN_EXPIRED, a.zeroAccess === true);
+          n++;
+        }
+        for (const x of ctx.db.query("messages").withIndex("by_thread_status", (q) => q.eq("thread", m.thread).eq("status", "pending")).collect()) {
+          if (!pendingDead(ctx, x, a.maxRunMs)) continue;
           stop(ctx, x, RUN_EXPIRED, a.zeroAccess === true);
           n++;
         }
@@ -976,17 +1003,22 @@ export const functions = {
 
     // ------------------------------------------------------------------- the generation run (called by agent.action())
 
-    /** pending → streaming, owned by a fresh runId; returns the context window. Null: aborted, or a duplicate job. */
+    /**
+     * pending → streaming, owned by a fresh runId; returns the context window. Null: aborted, or a duplicate job.
+     * `{ failed: true }`: the step was failed here (a context search on an install without search).
+     */
     start: mutation({
       args: { messageId: v.string(), recentMessages: v.number(), search: v.optional(v.object({ limit: v.number() })) },
-      handler: (ctx, a): { runId: string; threadId: string; userId?: string; agentName?: string; context: ContextMessage[] } | null => {
+      handler: (ctx, a): { runId: string; threadId: string; userId?: string; agentName?: string; context: ContextMessage[] } | { failed: true } | null => {
         const m = message(ctx, a.messageId);
         if (!m || m.status !== "pending") return null;
         // `contextOptions.searchOtherMessages` on an install without search: checked before the message is touched,
         // and the step fails with the reason (a throw would leave it pending while its job is retried and gives up).
+        // `{ failed: true }`: the step failed and is recorded, unlike `null` (nothing to do), so the seal that follows
+        // is best effort as after any failed generation (CodeRabbit r4734133311).
         if (a.search && !searchOn(ctx)) {
           ctx.db.patch(m._id, { status: "failed", error: SEARCH_OFF, job: undefined });
-          return null;
+          return { failed: true };
         }
         const runId = `${ctx.now.toString(36)}-${Math.floor(ctx.random() * 2 ** 48).toString(36)}`;
         ctx.db.patch(m._id, { status: "streaming", runId, job: undefined });

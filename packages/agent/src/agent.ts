@@ -31,9 +31,9 @@ export interface AgentComponentApi {
     getMessage: Ref<"query", { messageId: string }, AgentMessage | null>;
     listMessages: Ref<"query", ListMessagesArgs, ListMessagesResult>;
     searchMessages: Ref<"query", { text: string; threadId?: string; userId?: string; limit?: number }, AgentMessage[]>;
-    abort: Ref<"mutation", { threadId?: string; messageId?: string; reason?: string; seal?: boolean }, number>;
+    abort: Ref<"mutation", { threadId?: string; messageId?: string; reason?: string; seal?: boolean; action?: string }, number>;
     retry: Ref<"mutation", { messageId: string }, boolean>;
-    start: Ref<"mutation", { messageId: string; recentMessages: number; search?: { limit: number } }, Started | null>;
+    start: Ref<"mutation", { messageId: string; recentMessages: number; search?: { limit: number } }, Started | { failed: true } | null>;
     appendDelta: Ref<"mutation", { messageId: string; runId: string; seq: number; text: string }, boolean>;
     finishStep: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; usage?: Usage; finishReason?: string; model?: string; provider?: string; zeroAccess?: boolean }, { ok: boolean; toolMessageId?: string; failed?: true }>;
     toolResults: Ref<"mutation", { messageId: string; runId: string; parts: MessagePart[]; next: boolean; model?: string; zeroAccess?: boolean }, { ok: boolean; nextMessageId?: string; failed?: true }>;
@@ -156,7 +156,9 @@ export const DEFAULT_MAX_CHARS = 4000;
 const SEAL_ROUNDS = 20;
 /**
  * `sealTurn`: at most this many messages the seal hook could not seal are skipped in one call (`turnToSeal`'s `skip`,
- * N2, at most 50 there): past that the call stops.
+ * N2, at most 50 there): the call stops after the batch that takes it past that. The list is not kept between calls
+ * (nothing is written on the row), so while the hook keeps failing on 51 to 100 newer messages (batches of 50, or
+ * fewer at 8 MiB) the older sealable ones behind them stay in clear (documented, CodeRabbit r4734133288).
  */
 const SEAL_SKIP = 50;
 /** Default `ZeroAccessHistory.maxRunMs`: a run streaming for longer is taken as dead (`expireRuns`). */
@@ -368,11 +370,15 @@ export class Agent {
     return ctx.runQuery(this.component.lib.searchMessages, args);
   }
 
-  /** Stops a response: a pending one never runs; a streaming one keeps its text so far. Returns how many. */
+  /**
+   * Stops a response: a pending one never runs; a streaming one keeps its text so far. Returns how many. With
+   * `zeroAccessHistory`, this Agent's action is scheduled once to seal the thread (whoever's rows were stopped).
+   */
   abort(ctx: SyncCtx, target: { threadId: string } | { messageId: string }, reason?: string): number;
   abort(ctx: AsyncCtx, target: { threadId: string } | { messageId: string }, reason?: string): Promise<number>;
   abort(ctx: AnyCtx, target: { threadId: string } | { messageId: string }, reason?: string) {
-    return mutate<number>(ctx, "abort", this.component.lib.abort, { ...target, ...(reason !== undefined ? { reason } : {}), ...(this.options.zeroAccessHistory ? { seal: true } : {}) });
+    const seal = this.options.zeroAccessHistory ? { seal: true, action: createFunctionHandle(this.options.action) } : {};
+    return mutate<number>(ctx, "abort", this.component.lib.abort, { ...target, ...(reason !== undefined ? { reason } : {}), ...seal });
   }
 
   /** Runs a failed or aborted step again. */
@@ -492,7 +498,9 @@ export class Agent {
           const fields: Record<string, unknown> = { role: m.role, parts: m.parts, text: m.text };
           if (m.error !== undefined) fields.error = m.error;
           const sealed = await fromHook(async () => {
-            const e = await za.seal({ doc: { shard: ctx.shard, table: turn.table, docId: m._id }, key, fields, files });
+            // A copy: a hook that changes the array it gets cannot change the set its envelope is checked against
+            // (CodeRabbit r4734133300).
+            const e = await za.seal({ doc: { shard: ctx.shard, table: turn.table, docId: m._id }, key, fields, files: [...files] });
             checkSealed(e, key, files);
             return e;
           });
@@ -502,6 +510,14 @@ export class Agent {
       const items: Array<{ id: string; hash: string; sealed?: unknown; unsealable?: Unsealable }> = [];
       const failed: Array<{ id: string; error: unknown }> = [];
       settled.forEach((r, i) => (r.status === "fulfilled" ? items.push(r.value) : failed.push({ id: ids[i]!, error: r.reason })));
+      // The hook's own failure: reported and recorded before the mutation (a mutation that throws then still ends
+      // with the hook's error, CodeRabbit r4734133303), skipped by the next batches, thrown once the rest is written
+      // (the action's error after a successful generation).
+      if (failed.length) {
+        report("hook", failed[0]!.error, failed.map((f) => f.id));
+        hookFailure ??= { error: failed[0]!.error };
+        skip.push(...failed.map((f) => f.id));
+      }
       let done = { sealed: 0, dropped: [] as string[] };
       if (items.length) {
         try {
@@ -520,13 +536,6 @@ export class Agent {
         console.error(`${SEAL_LOG}: ${of.length} message(s) of thread ${turn.threadId} ${why === "files" ? "with file ids an envelope cannot bind" : "too large to seal"}, content dropped (${of.join(", ")})`);
         report(why, new Error(why === "files" ? SEAL_FILES : SEAL_TOO_LARGE), of);
       }
-      // The hook's own failure: reported now, skipped by the next batches, thrown once the rest is written (the
-      // action's error after a successful generation).
-      if (failed.length) {
-        report("hook", failed[0]!.error, failed.map((f) => f.id));
-        hookFailure ??= { error: failed[0]!.error };
-        skip.push(...failed.map((f) => f.id));
-      }
       // Stop when nothing is left, when nothing moved (every one changed meanwhile: the next run takes them), or
       // when the skipped messages would pass `SEAL_SKIP`.
       if (!turn.more || !(done.sealed + done.dropped.length + failed.length) || skip.length > SEAL_SKIP) return end();
@@ -544,6 +553,7 @@ export class Agent {
       ...(ctxOpts.searchOtherMessages ? { search: { limit: ctxOpts.searchOtherMessages.limit } } : {}),
     });
     if (!started) return "done"; // aborted before it ran, or a duplicate delivery
+    if ("failed" in started) return "failed"; // `start` failed the step (a context search with search off)
     const { runId } = started;
     const model = this.streamModel;
     const meta = { model: model.modelId, provider: model.provider };
