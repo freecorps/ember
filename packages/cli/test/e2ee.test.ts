@@ -314,7 +314,12 @@ describe("ember e2ee", () => {
     const p = project(withPurge);
     const r = runner();
     const purges: Array<{ shard: string; args: Record<string, unknown> }> = [];
+    /** What global:main's own shard catalog (`GET /api/_ember/shards`) lists; null: it answers HTTP 500. */
+    let runtimeCatalog: string[] | null = ["org:a", "org:b"];
     const fetchImpl = (async (input: string, init?: RequestInit) => {
+      if (String(input).includes("/api/_ember/shards")) {
+        return runtimeCatalog ? new Response(JSON.stringify({ ok: true, shards: runtimeCatalog.map((shard) => ({ shard })), next: null }), { status: 200 }) : new Response(JSON.stringify({ ok: false, error: { message: "down" } }), { status: 500 });
+      }
       const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
       if (body.fn !== "e2eeMigrate:purgeAudit") return r.fetch(input, init);
       purges.push({ shard: body.shard, args: body.args });
@@ -407,6 +412,23 @@ describe("ember e2ee", () => {
     purges.length = 0;
     await e2eeMigrate({ ...o, kind: "org", table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
     expect(purges.some((x) => x.args.archives)).toBe(false);
+
+    // #207: global:main's own catalog names a shard the registry missed (never checked nor purged): no archive scrub.
+    // Nor when that catalog cannot be read (fail closed).
+    for (const [cat, why] of [
+      [["org:a", "org:b", "org:z"], "global:main's shard catalog lists 1 shard(s) the registry did not (org:z): run again once the registry lists them"],
+      [null, "global:main's shard catalog could not be read"],
+    ] as const) {
+      runtimeCatalog = cat ? [...cat] : null;
+      purges.length = 0;
+      lines.length = 0;
+      const outs5 = await e2eeMigrate({ ...o, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+      expect(outs5.every((x) => !x.error)).toBe(true);
+      expect(purges.filter((x) => !x.args.archives)).toHaveLength(4);
+      expect(purges.some((x) => x.args.archives)).toBe(false);
+      expect(lines.some((l) => l.startsWith(`  audit archives (R2): not scrubbed: ${why}`))).toBe(true);
+    }
+    runtimeCatalog = ["org:a", "org:b"];
 
     // A page that is not done without a cursor is an error on its shard, never read as the end of the purge.
     const r4 = runner();

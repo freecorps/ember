@@ -35,6 +35,7 @@ import { e2eeClientManifest } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import type { EmberManifest } from "./codegen/index.ts";
 import type { Project } from "./config.ts";
+import { directoryShards } from "./deploy/preflight.ts";
 import { manifestOf, pool } from "./migrations.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 
@@ -518,8 +519,10 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
  * until done), then the install's R2 archives once (from the first such shard). A shard that fails gets the error on
  * its outcome; a shard whose job is not done is left alone (named in its outcome); one with no job is left alone too,
  * not failed. The archives hold every shard's history under one prefix: they are scrubbed only by a run over every
- * shard of the registry (`--all` without `--kind`) in which no shard failed (#207), never by a `--shard` / `--kind`
- * run (it would purge, by table name, the archived rows of shards it never checked nor purged).
+ * shard of the registry (`--all` without `--kind` nor `--shard`) in which every shard's audit log was purged (#207),
+ * and only when `global:main`'s own shard catalog (`GET /api/_ember/shards`) names no shard the run did not cover: a
+ * shard the registry misses (its rows never checked nor purged) would otherwise lose, by table name, archived rows
+ * it may later archive again in clear. A catalog that cannot be read skips the archives too (fail closed).
  */
 async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardOutcome[], log: (l: string) => void): Promise<void> {
   const mode = o.purgeAudit!;
@@ -555,10 +558,22 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
     if (!o.json) log("  audit archives (R2): skipped because one or more shards failed (re-run once every shard succeeds)");
     return;
   }
-  if (!o.all || o.kind) {
-    if (!o.json) log(`  audit archives (R2): not scrubbed: they hold every shard's history; run with --all (no --kind) once every shard's encrypt is done, or call ${fn} with { archives: true } once every shard is purged`);
-    return;
+  const skip = (why: string) => {
+    if (!o.json) log(`  audit archives (R2): not scrubbed: ${why}`);
+  };
+  if (!o.all || o.kind || o.shard) return skip(`they hold every shard's history; run with --all (no --kind) once every shard's encrypt is done, or call ${fn} with { archives: true } once every shard is purged`);
+  // A shard with no job was left alone: its audit log still holds the table's rows (in clear).
+  const notPurged = outs.filter((x) => !done.includes(x)).map((x) => x.shard);
+  if (notPurged.length) return skip(`${notPurged.join(", ")} not purged (no job); run again once every shard's encrypt is done`);
+  let catalog: string[];
+  try {
+    catalog = await directoryShards({ url: o.url, adminToken: o.adminToken, ...(o.fetch ? { fetch: o.fetch } : {}) });
+  } catch (e) {
+    return skip(`global:main's shard catalog could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
   }
+  const covered = new Set(outs.map((x) => x.shard));
+  const missing = catalog.filter((x) => !covered.has(x));
+  if (missing.length) return skip(`global:main's shard catalog lists ${missing.length} shard(s) the registry did not (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", ..." : ""}): run again once the registry lists them`);
   const first = done.find((x) => !x.error);
   if (!first) return;
   try {
