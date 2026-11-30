@@ -22,6 +22,7 @@ import {
   memberKeyEvent,
   setupEncryptedAccount,
   unlockVault,
+  zeroizeDevice,
   zeroizeIdentity,
   type DeviceSecrets,
   type RecoveryKit,
@@ -56,7 +57,15 @@ import { e2eeManifest } from "../../ember/_generated/e2ee";
 import type { Id, PlainDoc } from "../../ember/_generated/dataModel";
 
 /** The plugin for this app's schema (`ember/_generated/e2ee`): one per page, passed to `new EmberClient({ plugins })`. */
-export const createE2ee = (): E2eeClient => e2eeClient({ manifest: e2eeManifest });
+export const createE2ee = (o: { now?: () => number } = {}): E2eeClient => e2eeClient({ manifest: e2eeManifest, ...o });
+
+/** `userChain` of a user who never set up encryption (the directory has no chain): the one case "set up" is offered for. */
+export class NoEncryptedAccount extends Error {
+  readonly code = "NoEncryptedAccount";
+}
+
+/** Verified org chains whose weakening policy change the user confirmed (`verifyOrg`'s `confirm` returned true). */
+const confirmedChange = new WeakSet<VerifiedOrgChain>();
 
 type PlainArgs<F> = F extends { readonly _e2ee?: { readonly args: infer A } } ? A : never;
 /**
@@ -125,12 +134,18 @@ export class SecureSession {
     return this.identity;
   }
 
+  /** The org opened on this session (`openOrg`), or a clear error: none opened yet, or locked since. */
+  private needOrg(): VerifiedOrgChain {
+    if (!this.org) throw new Error(this.identity ? "no org open" : "locked");
+    return this.org;
+  }
+
   // ---------------------------------------------------------------------------------------------- user and custody
 
   /** A user's chain as the directory serves it, verified (tofu-alert) against this device's pin for it. */
   async userChain(userId: string): Promise<{ state: UserChainState; firstContact: boolean }> {
     const page = await collectSigchainPages("user", (fromSeq) => this.client.query(api.e2ee.userLinks, { userId, fromSeq }) as Promise<SigchainPage | null>);
-    if (!page) throw new Error(`no encrypted account for ${userId}`);
+    if (!page) throw new NoEncryptedAccount(`no encrypted account for ${userId}`);
     const pin = this.pins.get(`user:${userId}`);
     const v = verifyUserSigchain(page.links, { userId, verificationMode: "tofu-alert", ...(pin ? { pin } : {}) });
     this.pins.set(`user:${userId}`, v.pin);
@@ -181,14 +196,18 @@ export class SecureSession {
     loadIdentity(this.e2ee.keyring, id);
   }
 
-  /** Locks everything: the plugin's keys and decrypted cache, the identity, the Master Key. */
+  /** Locks everything: the plugin's keys and decrypted cache, the identity, the device's secret keys, the Master Key. */
   lock(): void {
     this.e2ee.lock();
     zeroizeIdentity(this.identity);
+    zeroizeDevice(this.device);
     this.umk?.fill(0);
     this.identity = null;
+    this.device = null;
     this.umk = null;
     this.org = null;
+    // No org open any more: `shard` throws instead of naming one the session cannot read.
+    this.orgId = null;
   }
 
   // ---------------------------------------------------------------------------------------------- the org
@@ -200,20 +219,32 @@ export class SecureSession {
   }
 
   /**
-   * The org's chain verified against this device's pin (first contact: cross-checked with the creator's Master
-   * Identity Key from their verified user chain). A signed WEAKENING policy change is accepted only when `confirm`
-   * says so (a UI asks the user); without it the pinned, stricter policy stays in force.
+   * The org's chain verified against this device's pin. First contact (no pin) needs an anchor the org's server
+   * cannot pick: the org root key id learned out of band (`expectRootKeyId`: an invite link, a QR code), or the
+   * creator (`creatorUserId`), whose Master Identity Key from their VERIFIED user chain must be the one `org_init`
+   * names. Without either it throws (a chain signed by a root key of the server's choosing is never pinned). A signed
+   * WEAKENING policy change is accepted only when `confirm` says so (a UI asks the user); without it the pinned,
+   * stricter policy stays in force.
    */
-  async verifyOrg(orgId: string, o: { creatorUserId?: string; confirm?: (c: NonNullable<VerifiedOrgChain["policyChange"]>) => boolean | Promise<boolean> } = {}): Promise<VerifiedOrgChain> {
+  async verifyOrg(orgId: string, o: { creatorUserId?: string; expectRootKeyId?: Uint8Array; confirm?: (c: NonNullable<VerifiedOrgChain["policyChange"]>) => boolean | Promise<boolean> } = {}): Promise<VerifiedOrgChain> {
     const links = await this.orgLinks(orgId);
     const pin = this.pins.get(`org:${orgId}`);
+    if (!pin && !o.creatorUserId && !o.expectRootKeyId) throw new Error(`first contact with org ${orgId}: pass creatorUserId or expectRootKeyId (an anchor the server cannot pick)`);
     const creator = !pin && o.creatorUserId ? (await this.userChain(o.creatorUserId)).state.masterKey : undefined;
-    let v = verifyOrgSigchain(links, { orgId, ...(pin ? { pin } : {}), ...(creator ? { creatorMasterKey: { suite: creator.suite, publicKey: creator.publicKey } } : {}) });
-    if (v.status === "policyChanged" && v.policyChange && (await o.confirm?.(v.policyChange))) {
+    let v = verifyOrgSigchain(links, {
+      orgId,
+      ...(pin ? { pin } : {}),
+      ...(creator ? { creatorMasterKey: { suite: creator.suite, publicKey: creator.publicKey } } : {}),
+      ...(!pin && o.expectRootKeyId ? { expectRootKeyId: o.expectRootKeyId } : {}),
+    });
+    let confirmed = false;
+    if (v.status === "policyChanged" && v.policyChange && (await o.confirm?.(v.policyChange)) === true) {
       const c = v.policyChange;
       v = verifyOrgSigchain(links, { orgId, pin: v.pin, acceptPolicyChange: { chainGen: c.chainGen, seq: c.seq, hash: c.hash } });
+      confirmed = true;
     }
     this.pins.set(`org:${orgId}`, v.pin);
+    if (confirmed) confirmedChange.add(v);
     return v;
   }
 
@@ -230,9 +261,9 @@ export class SecureSession {
    * Creates the org's chain (the Better Auth organization must exist, with this user as its owner): `org_init`
    * co-signed by a fresh org root key and the creator, the creator's member key, the org scope's epoch 1 and the
    * signed policy; then the epoch's keybox for the creator. Returns the org's root key id (share it out of band:
-   * members verify the org on first contact with it).
+   * members verify the org on first contact with it, `openOrg(orgId, { expectRootKeyId })`).
    */
-  async createOrg(orgId: string, o: { suite?: SignatureSuite; modules?: PolicyModules } = {}): Promise<void> {
+  async createOrg(orgId: string, o: { suite?: SignatureSuite; modules?: PolicyModules } = {}): Promise<Uint8Array> {
     const suite = o.suite ?? "classic";
     const me = await this.userChain(this.userId);
     const id = this.need();
@@ -257,6 +288,7 @@ export class SecureSession {
     // This device keeps the epoch's key (copied into the keyring) without reading its own keybox back.
     this.e2ee.keyring.addScope({ orgId, chainGen: 1, scope, epoch: 1 }, secret, kem);
     secret.fill(0);
+    return new Uint8Array(this.org.pin.rootKeyId);
   }
 
   /** Seals a scope secret for the members of the VERIFIED org (all, or `userIds`) and publishes the keyboxes. */
@@ -277,8 +309,10 @@ export class SecureSession {
     await this.appendOrg(orgId, memberKeyEvent(them, (org.state.members.get(userId)?.keyVersion ?? 0) + 1));
     if (o.keys === false) return;
     const scope = `org:${orgId}` as const;
-    const epoch = this.org!.state.scopes.get(scope)!.epoch;
-    const secret = this.e2ee.keyring.scopeSecret({ orgId, chainGen: this.org!.state.chainGen, scope, epoch });
+    const verified = this.needOrg();
+    const epoch = verified.state.scopes.get(scope)?.epoch;
+    if (epoch === undefined) throw new Error("the verified org has no key of the org scope");
+    const secret = this.e2ee.keyring.scopeSecret({ orgId, chainGen: verified.state.chainGen, scope, epoch });
     if (!secret) throw new Error("this device holds no key of the org scope");
     await this.publish(orgId, { scope, epoch, secret, userIds: [userId] });
   }
@@ -293,7 +327,7 @@ export class SecureSession {
    * Opens an org on this device: the chain verified (pin, or first contact cross-checked with the creator), this
    * user's keyboxes opened against the keys the chain signed, and the plugin unlocked for it.
    */
-  async openOrg(orgId: string, o: { creatorUserId?: string; confirm?: (c: NonNullable<VerifiedOrgChain["policyChange"]>) => boolean | Promise<boolean> } = {}): Promise<VerifiedOrgChain> {
+  async openOrg(orgId: string, o: { creatorUserId?: string; expectRootKeyId?: Uint8Array; confirm?: (c: NonNullable<VerifiedOrgChain["policyChange"]>) => boolean | Promise<boolean> } = {}): Promise<VerifiedOrgChain> {
     const id = this.need();
     const org = await this.verifyOrg(orgId, o);
     const boxes: ServedKeybox[] = [];
@@ -310,11 +344,15 @@ export class SecureSession {
     return org;
   }
 
-  /** The verified org again (after a policy change, a rotation): the plugin enforces the new view. */
+  /**
+   * The verified org again (after a policy change, a rotation): the plugin enforces the new view. A weakening reaches
+   * the plugin as confirmed only when `confirm` returned true for it (a refusal keeps the pinned, stricter policy).
+   */
   async refreshOrg(o: { confirm?: (c: NonNullable<VerifiedOrgChain["policyChange"]>) => boolean | Promise<boolean> } = {}): Promise<VerifiedOrgChain> {
-    const org = await this.verifyOrg(this.orgId!, o);
+    const orgId = this.needOrg().state.orgId;
+    const org = await this.verifyOrg(orgId, o);
     this.org = org;
-    this.e2ee.setOrg(org, { confirmed: o.confirm !== undefined });
+    this.e2ee.setOrg(org, { confirmed: confirmedChange.has(org) });
     return org;
   }
 
@@ -348,6 +386,11 @@ export class SecureSession {
     const search = hybridSearch({ indexer, server: (q) => this.client.query(api.notes.search, { text: q.text, folder, limit: q.limit }, { shard }) as Promise<readonly unknown[]> });
     return {
       indexer,
+      /** Stops indexing (the lock listener goes) and closes the port (its Worker terminated). */
+      close: () => {
+        indexer.dispose();
+        fts.close?.();
+      },
       /** The whole folder, newest first, decrypted page by page into the local index. */
       backfill: () => indexer.backfill(queryPages(this.client as never, api.notes.page, { folder }, { shard })),
       search: (text: string) => search.search(text, { filters: { folder } }),
@@ -383,7 +426,7 @@ export class SecureSession {
    * the server. Nothing is re-encrypted, no file re-uploaded (the file's key is inside the document).
    */
   async share(doc: Doc, toUserId: string): Promise<string> {
-    const m = this.org!.state.members.get(toUserId);
+    const m = this.needOrg().state.members.get(toUserId);
     if (!m) throw new Error(`${toUserId} is not a member of the verified org`);
     const g = await this.e2ee.share(doc, { to: { kind: "user", userId: toUserId, keyVersion: m.keyVersion, userKey: m.userKey }, signer: this.signer });
     await this.client.mutation(api.e2ee.share, { docId: doc._id, grant: g.grant }, { shard: this.shard });
@@ -393,6 +436,9 @@ export class SecureSession {
   /** The grantee's side: the document through the grant made for them (`provenance: "grant"`). */
   async openShared(docId: Id<"docs">, grantorUserId: string): Promise<Doc> {
     const id = this.need();
+    const org = this.needOrg();
+    const mine = org.state.members.get(this.userId);
+    if (!mine) throw new Error("you are not a member of the verified org");
     const item = { shard: this.shard, table: "docs", docId };
     const grantor = (await this.userChain(grantorUserId)).state;
     const fetchItem = async () => {
@@ -404,9 +450,9 @@ export class SecureSession {
       item,
       fetch: fetchItem,
       grantor,
-      key: { kind: "user", userId: this.userId, keyVersion: this.org!.state.members.get(this.userId)!.keyVersion, kem: id.userKey.kem, secretKey: id.userKey.secretKey },
+      key: { kind: "user", userId: this.userId, keyVersion: mine.keyVersion, kem: id.userKey.kem, secretKey: id.userKey.secretKey },
       now: Date.now(),
-      verifiedOrg: this.org!,
+      verifiedOrg: org,
     });
     return { _id: docId, _creationTime: 0, ...opened.fields };
   }
@@ -415,17 +461,26 @@ export class SecureSession {
 
   /** Connects a mailbox: inbound mail is sealed to the org scope's CURRENT public key, as the VERIFIED chain signed it. */
   async connectMailbox(name: string, address: string): Promise<void> {
-    const org = this.org!;
+    const org = this.needOrg();
     const scope = `org:${org.state.orgId}`;
-    const s = org.state.scopes.get(scope)!;
-    const k = s.epochs.get(s.epoch)!;
+    const s = org.state.scopes.get(scope);
+    const k = s?.epochs.get(s.epoch);
+    if (!s || !k) throw new Error("the verified org has no public key of the org scope");
     await this.client.action(api.mail.connect, { orgId: org.state.orgId, name, address, epoch: s.epoch, wkm: k.kem === "x-wing" ? "hpke-x25519-mlkem768" : "hpke-x25519", publicKey: k.publicKey });
   }
 
   /** The mailbox's messages, opened here with the org scope's private key (`provenance: "zero-access"`). */
   async inbox(mailbox: string): Promise<Array<OpenedInbound & { _id: string; from: string; provenance: "zero-access" }>> {
-    const threads = (await this.client.action(api.mail.inbox, { mailbox })) as Array<{ messages: Array<{ _id: string; from?: string; sealed?: unknown; raw?: string; attachments?: { file: string }[] }> }>;
-    const org = this.org!;
+    // Every page of threads (30 per page), newest first.
+    type Thread = { messages: Array<{ _id: string; from?: string; sealed?: unknown; raw?: string; attachments?: { file: string }[] }> };
+    const threads: Thread[] = [];
+    for (let cursor: string | null = null; ; ) {
+      const page = (await this.client.action(api.mail.inbox, { mailbox, cursor })) as { threads: Thread[]; isDone: boolean; cursor: string };
+      threads.push(...page.threads);
+      if (page.isDone) break;
+      cursor = page.cursor;
+    }
+    const org = this.needOrg();
     const key = this.e2ee.keyring.resolver({ orgId: org.state.orgId, chainGen: org.state.chainGen });
     const out = [];
     for (const t of threads) for (const m of t.messages) if (m.sealed) out.push({ _id: m._id, from: m.from ?? "", ...(await openInboundMessage(m, { key, scope: `org:${org.state.orgId}` })) });
@@ -441,12 +496,15 @@ export class SecureSession {
 
   /** The UNLOCKED device: scans the new device's QR, compares the SAS, co-signs its `add_device` and appends it. */
   async joinPairing(qr: string, o: { askIntervalMs?: number } = {}) {
+    // Only an unlocked device hands its Master Key over.
+    const umk = this.umk;
+    if (!umk) throw new Error("locked");
     const state = (await this.userChain(this.userId)).state;
     return joinPairing({
       transport: this.client,
       userId: this.userId,
       qr: qr as never,
-      umk: this.umk!,
+      umk,
       state,
       append: async (link) => {
         await this.client.mutation(api.e2ee.appendUserLink, { link });
