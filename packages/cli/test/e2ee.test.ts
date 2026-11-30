@@ -325,7 +325,7 @@ describe("ember e2ee", () => {
       purges.push({ shard: body.shard, args: body.args });
       // Two pages each: a cursor, then done.
       const first = body.args.cursor === null;
-      return new Response(encodeJson({ ok: true, value: { done: !first, cursor: first ? "c1" : null, processed: 2, rows: 3 } }), { status: 200 });
+      return new Response(encodeJson({ ok: true, value: { done: !first, cursor: first ? "c1" : null, processed: 2, rows: 3, ...(body.args.archives ? { unreconciled: 1 } : {}) } }), { status: 200 });
     }) as unknown as typeof fetch;
     const lines: string[] = [];
     const o = { url: "http://127.0.0.1:8787", adminToken: "tok", project: p, fetch: fetchImpl, log: (l: string) => lines.push(l), all: true, catalog: async () => ["org:a", "org:b"] };
@@ -348,6 +348,8 @@ describe("ember e2ee", () => {
     expect(purges.every((x) => x.args.table === "notes" && x.args.mode === "redact")).toBe(true);
     expect(lines).toContain("  org:a: audit log: 4 row(s) of notes redacted where they held plaintext");
     expect(lines).toContain("  audit archives (R2): 6 row(s) of notes redacted");
+    // Archives scrubbed whose batch rows the scrub could not find are said out loud (#207).
+    expect(lines).toContain("warning: 2 archive(s) from before this release name no shard and their batch is in none of the audit cron's shards (config.shardKinds): scrubbed, but their dashboard rows keep the old count");
 
     // A shard whose job vanished (status: null, no error) is left alone, not failed; a shard whose job is not done fails,
     // and any failed shard prevents scrubbing the shared R2 archive prefix (so plaintext on that shard is not archived after).

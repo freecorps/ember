@@ -370,7 +370,11 @@ async function findOrigin(ctx: ActCtx, batch: string): Promise<string | undefine
 export type PurgeMode = "redact" | "delete";
 const vPurgeMode = v.union(v.literal("redact"), v.literal("delete"));
 export type RedactTableResult = { processed: number; redacted: number; deleted: number; cursor: string | null; done: boolean };
-export type ScrubArchivesResult = { scanned: number; rewritten: number; removed: number; rows: number; cursor: string | null; done: boolean };
+/**
+ * `unreconciled`: archives this page changed whose batch row it could not update (an archive written before #207 that
+ * names no shard, its batch in none of the cron's shards, `config.shardKinds`): their dashboard rows stay stale.
+ */
+export type ScrubArchivesResult = { scanned: number; rewritten: number; removed: number; rows: number; unreconciled: number; cursor: string | null; done: boolean };
 
 /**
  * A row's `diff` with `fields`, every blind index (`_bi_*`) and `_e2ee` past values gone: `fields` and `_bi_*` become
@@ -425,7 +429,7 @@ const ARCHIVE_PUBLISH_MS = 10 * 60_000;
 export const isArchiveTombstone = (meta: Record<string, string> | undefined): boolean => meta?.[REMOVING_META] === "1";
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-type ScrubOne = { changed: number; rewritten: boolean; removed: boolean };
+type ScrubOne = { changed: number; rewritten: boolean; removed: boolean; unreconciled?: boolean };
 
 /**
  * One archive under its lease: read, purge `table`'s rows, write back only over the version read (`etagMatches`). A
@@ -440,6 +444,7 @@ type ScrubOne = { changed: number; rewritten: boolean; removed: boolean };
  */
 async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: string, mode: PurgeMode, fields: ReadonlySet<string>): Promise<ScrubOne> {
   let synced = false;
+  let unreconciled = false;
   for (let attempt = 0; attempt < SCRUB_PUT_TRIES; attempt++) {
     const obj = await bucket.get(key);
     if (!obj) return { changed: 0, rewritten: false, removed: false };
@@ -457,8 +462,12 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
     const sync = async (count: number, bytes: number, removed: boolean) => {
       if (!meta.batch) return;
       const o = await originOf();
-      const target = o && o !== ctx.shard ? ctx.onShard(o) : ctx;
-      await target.runMutation(archiveScrubbedRef, { batch: meta.batch, count, bytes, removed });
+      // No shard holds its batch (CodeRabbit, #207): reported (`unreconciled`), never taken as this shard's.
+      if (!o) {
+        unreconciled = true;
+        return;
+      }
+      await (o === ctx.shard ? ctx : ctx.onShard(o)).runMutation(archiveScrubbedRef, { batch: meta.batch, count, bytes, removed });
       synced = true;
     };
     let changed = 0;
@@ -506,7 +515,7 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       // R2 resolves a conditional put that lost to `null`: someone wrote this archive since the read. Read it again.
       if (put === null) continue;
     }
-    return { changed, rewritten: !removed, removed };
+    return { changed, rewritten: !removed, removed, ...(unreconciled ? { unreconciled } : {}) };
   }
   throw new EmberError("StorageError", `audit: archive ${key} kept changing while it was scrubbed; run the purge again`);
 }
@@ -706,6 +715,7 @@ export const functions = {
         let rewritten = 0;
         let removed = 0;
         let rows = 0;
+        let unreconciled = 0;
         let scanned = 0;
         /** The last key this call went through (its resume point when it stops early). */
         let last: string | undefined = after || undefined;
@@ -719,10 +729,11 @@ export const functions = {
             if (!held) await sleep(SCRUB_LEASE_WAIT_MS);
           }
           // Still taken: stop before it (not done); the caller calls again from here.
-          if (!held) return { scanned, rewritten, removed, rows, cursor: `${AFTER}${last ?? ""}`, done: false };
+          if (!held) return { scanned, rewritten, removed, rows, unreconciled, cursor: `${AFTER}${last ?? ""}`, done: false };
           try {
             const r = await scrubOne(ctx, bucket, o.key, a.table, a.mode, fields);
             rows += r.changed;
+            if (r.unreconciled) unreconciled++;
             if (r.removed) removed++;
             else if (r.rewritten) rewritten++;
           } finally {
@@ -734,7 +745,7 @@ export const functions = {
         const end = page.objects.at(-1)?.key;
         // A truncated page without a key (R2 may return none with `include`): its own cursor, nothing was removed.
         const cursor = !page.truncated ? null : end !== undefined ? `${AFTER}${end}` : (page.cursor ?? null);
-        return { scanned, rewritten, removed, rows, cursor, done: !page.truncated };
+        return { scanned, rewritten, removed, rows, unreconciled, cursor, done: !page.truncated };
       },
     }),
     /**

@@ -805,6 +805,24 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(updated.customMetadata.shard).toBe("org:acme");
   });
 
+  test("#207: an archive that names no shard, its batch in none of the cron's shards: scrubbed, and reported unreconciled (never taken as this shard's)", async () => {
+    const { ember, bucket } = purgeSetup();
+    const internalOn = (shard: string, name: string, args: unknown = {}) =>
+      (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, shard);
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "S-LOST" }, { shard: "org:acme" });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-LOST" }, { shard: "org:acme" });
+    await ember.advance(2 * DAY);
+    await internalOn("org:acme", "archive");
+    const [key, obj] = [...bucket.objects.entries()][0]!;
+    const { shard: _shard, ...legacy } = obj.customMetadata;
+    await bucket.put(key, obj.body, { customMetadata: legacy });
+    // No `shardKinds`: org:acme is not among the shards the scrub can search.
+    expect(await internalOn("global:main", "scrubArchives", { table: "mail", mode: "delete", fields: ["title"] })).toMatchObject({ rewritten: 1, rows: 1, unreconciled: 1 });
+    expect(encodeJson(await gunzipNdjson([...bucket.objects.values()][0]!.body))).not.toContain("S-LOST");
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } }, { shard: "org:acme" })) as { page: Array<{ count: number }> };
+    expect(batches.page[0]).toMatchObject({ count: 2 });
+  });
+
   test("#207: scrubArchives updates the origin shard's batch row via archive shard metadata", async () => {
     const { ember, bucket } = purgeSetup();
     const internalOn = (shard: string, name: string, args: unknown = {}) =>

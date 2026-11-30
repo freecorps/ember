@@ -64,7 +64,7 @@ export interface AuditComponentApi {
 }
 type PurgeArgs = { table: string; mode: PurgeMode; fields?: string[]; cursor?: string | null };
 /** What `Audit.purgeTable` did: the shard's rows, then (with `archives`) the R2 archives of the install. */
-export type PurgeTableResult = { rows: { processed: number; redacted: number; deleted: number }; archives?: { scanned: number; rewritten: number; removed: number; rows: number } };
+export type PurgeTableResult = { rows: { processed: number; redacted: number; deleted: number }; archives?: { scanned: number; rewritten: number; removed: number; rows: number; unreconciled: number } };
 
 type MutationRef = FunctionReference<"mutation", "public">;
 type QueryRef = FunctionReference<"query", "public">;
@@ -206,7 +206,7 @@ export class Audit {
     // now, so it cannot publish them after the archives are scrubbed (#207).
     await ctx.runAction(this.component.lib.settlePending, {});
     if (!o.archives) return { rows };
-    const archives = { scanned: 0, rewritten: 0, removed: 0, rows: 0 };
+    const archives = { scanned: 0, rewritten: 0, removed: 0, rows: 0, unreconciled: 0 };
     let next: string | null = null;
     stalled = 0;
     do {
@@ -215,6 +215,7 @@ export class Audit {
       archives.rewritten += r.rewritten;
       archives.removed += r.removed;
       archives.rows += r.rows;
+      archives.unreconciled += r.unreconciled ?? 0;
       if (!r.done && r.cursor === null) throw new Error(`audit: scrubArchives of ${o.table} is not done but returned no cursor: the purge did not complete`);
       if (!r.done) progress("scrubArchives", next, r.cursor);
       next = r.done ? null : r.cursor;

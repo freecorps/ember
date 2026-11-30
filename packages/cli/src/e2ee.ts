@@ -534,13 +534,15 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
     if (x.job) x.error = `audit not purged: the job is ${x.job.state} (run again once it is done)`;
     else if (!o.json) log(`  ${x.shard}: no job, audit log left alone`);
   }
+  let unreconciled = 0;
   const loop = async (shard: string, archives: boolean) => {
     let cursor: string | null = null;
     let n = 0;
     let stalled = 0;
     do {
-      const r: { done: boolean; cursor: string | null; processed?: number; rows?: number } = await adminCall(o, fn, { table: o.table, mode, ...(archives ? { archives: true } : {}), cursor }, shard);
+      const r: { done: boolean; cursor: string | null; processed?: number; rows?: number; unreconciled?: number } = await adminCall(o, fn, { table: o.table, mode, ...(archives ? { archives: true } : {}), cursor }, shard);
       n += (archives ? r.rows : r.processed) ?? 0;
+      unreconciled += r.unreconciled ?? 0;
       // A page that is not done must say where to go on (as `Audit.purgeTable`): never read as a finished purge.
       if (!r.done && (typeof r.cursor !== "string" || !r.cursor)) throw new Error(`${archives ? "the archive scrub" : "the purge"} of ${o.table} is not done but returned no cursor: run again`);
       // Nor loop forever on a cursor that does not move (an archive's scrub lease held by another purge): a few tries.
@@ -592,6 +594,8 @@ async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardO
   try {
     const n = await loop(first.shard, true);
     if (!o.json) log(`  audit archives (R2): ${n} row(s) of ${o.table} ${mode === "delete" ? "deleted" : "redacted"}`);
+    // Scrubbed, but their batch rows (the dashboard's archive list) could not be found to update (#207).
+    if (unreconciled) (o.json ? (l: string) => console.error(l) : log)(`warning: ${unreconciled} archive(s) from before this release name no shard and their batch is in none of the audit cron's shards (config.shardKinds): scrubbed, but their dashboard rows keep the old count`);
   } catch (e) {
     first.error = `audit archives: ${(e as Error).message}`;
   }
