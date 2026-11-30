@@ -860,6 +860,52 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(await scrub("global:main")).toMatchObject({ unreconciled: 0 });
   });
 
+  test("#207: an unreconciled tombstone names its shard before its batch row goes: a scrub that stops in between is finished by the next", async () => {
+    let failNaming: "before" | "after" | null = null;
+    const { ember, bucket } = purgeSetup({
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: b.get.bind(b),
+        list: b.list.bind(b),
+        delete: b.delete.bind(b),
+        // The scrub that finds the shard stops at the write that records it on the tombstone, or right after it.
+        put: async (k: string, body: Uint8Array, opts: { customMetadata?: Record<string, string> }) => {
+          const when = opts?.customMetadata?.removing === "1" && opts.customMetadata.shard ? failNaming : null;
+          if (when) failNaming = null;
+          if (when === "before") throw new Error("worker died before the tombstone named its shard");
+          const out = await b.put(k, body, opts as never);
+          if (when === "after") throw new Error("worker died after the tombstone named its shard");
+          return out;
+        },
+      }),
+    });
+    const internalOn = (shard: string, name: string, args: unknown = {}) =>
+      (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, shard);
+    const batches = async () => ((await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } }, { shard: "org:acme" })) as { page: unknown[] }).page;
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "S-TOMB" }, { shard: "org:acme" });
+    await ember.advance(2 * DAY);
+    await internalOn("org:acme", "archive");
+    const [key, obj] = [...bucket.objects.entries()][0]!;
+    const { shard: _s, ...legacy } = obj.customMetadata;
+    await bucket.put(key, obj.body, { customMetadata: legacy });
+    const scrub = (shard: string) => internalOn(shard, "scrubArchives", { table: "mail", mode: "delete", fields: ["title"] }) as Promise<{ unreconciled: number }>;
+    expect(await scrub("global:main")).toMatchObject({ removed: 1, unreconciled: 1 });
+    expect(await batches()).toHaveLength(1);
+    // Stops at the write naming the shard: the batch row is still there, so the next scrub on org:acme finds it.
+    failNaming = "before";
+    await expect(scrub("org:acme")).rejects.toThrow(/died before/);
+    expect(await batches()).toHaveLength(1);
+    // Stops right after it: the tombstone names org:acme now, so even a scrub from global:main goes there and finishes.
+    failNaming = "after";
+    await expect(scrub("org:acme")).rejects.toThrow(/died after/);
+    expect(await batches()).toHaveLength(1);
+    expect(await scrub("global:main")).toMatchObject({ unreconciled: 0 });
+    expect(await batches()).toEqual([]);
+    expect([...bucket.objects.values()][0]!.customMetadata).toMatchObject({ shard: "org:acme", removing: "1" });
+    expect([...bucket.objects.values()][0]!.customMetadata.unreconciled).toBeUndefined();
+  });
+
   test("#207: scrubArchives updates the origin shard's batch row via archive shard metadata", async () => {
     const { ember, bucket } = purgeSetup();
     const internalOn = (shard: string, name: string, args: unknown = {}) =>

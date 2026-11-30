@@ -493,11 +493,21 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
     // may have stopped before it), and, once older than `TOMBSTONE_MS`, the object deleted. The marker is only on the
     // empty object a removal wrote: any later write (an archive run's snapshot) has its own metadata.
     if (!before.length && isArchiveTombstone(meta)) {
+      // A tombstone that names no shard: its shard is found while its batch row still exists, and written on it BEFORE
+      // that row is removed (CodeRabbit, #207); a scrub that stops in between leaves a tombstone naming its shard, which
+      // the next scrub goes to directly (the row is gone then: nothing left to find it by).
+      if (!meta.shard && meta.batch) {
+        if (!(await originOf())) {
+          unreconciled = true;
+          return { changed: 0, rewritten: false, removed: false, unreconciled: true };
+        }
+        const named = await bucket.put(key, new Uint8Array(raw), { httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" }, customMetadata: await withOrigin(meta), ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}) });
+        if (named === null) continue;
+      }
       // Never deleted before its batch row is: an unreconciled tombstone stays (and is reported) until a scrub finds it.
       if (!(await sync(0, 0, true))) return { changed: 0, rewritten: false, removed: false, unreconciled: true };
       const at = Number(meta[REMOVED_AT_META]);
       if (bucket.delete && Number.isFinite(at) && ctx.now - at > TOMBSTONE_MS) await bucket.delete(key);
-      else if (marked) await clearMark();
       return { changed: 0, rewritten: false, removed: false };
     }
     if (!changed) {
