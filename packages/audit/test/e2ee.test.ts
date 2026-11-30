@@ -906,6 +906,46 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect([...bucket.objects.values()][0]!.customMetadata.unreconciled).toBeUndefined();
   });
 
+  test("#207: a scrub clearing an unreconciled mark whose write loses to another scrub reads the archive again and reconciles against it", async () => {
+    let concurrent: (() => Promise<unknown>) | null = null;
+    const { ember, bucket } = purgeSetup({
+      config: { shardKinds: ["org"] },
+      wrap: (b) => ({
+        ...b,
+        head: b.head.bind(b),
+        get: async (k: string) => {
+          const o = await b.get(k);
+          // Right after this scrub read the marked archive, a scrub from another shard purges a row of it.
+          const run = concurrent;
+          concurrent = null;
+          if (o && run) await run();
+          return o;
+        },
+        list: b.list.bind(b),
+        put: b.put.bind(b),
+        delete: b.delete.bind(b),
+      }),
+    });
+    const internalOn = (shard: string, name: string, args: unknown = {}) =>
+      (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, shard);
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-1" }, { shard: "org:acme" });
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "third", docId: "t1", secret: "GONE-1" }, { shard: "org:acme" });
+    await ember.advance(2 * DAY);
+    await internalOn("org:acme", "archive");
+    // As a scrub of an earlier release left it: marked unreconciled, no shard.
+    const [key, obj] = [...bucket.objects.entries()][0]!;
+    const { shard: _s, ...legacy } = obj.customMetadata;
+    await bucket.put(key, obj.body, { customMetadata: { ...legacy, unreconciled: "1" } });
+    concurrent = () => internalOn("global:main", "scrubArchives", { table: "third", mode: "delete", fields: ["title"] });
+    // This scrub (a table the archive does not hold) reconciles the mark: its write loses to the concurrent one.
+    expect(await internalOn("org:acme", "scrubArchives", { table: "nope", mode: "delete", fields: ["title"] })).toMatchObject({ unreconciled: 0 });
+    const live = [...bucket.objects.values()][0]!;
+    expect(encodeJson(await gunzipNdjson(live.body))).not.toContain("GONE-1");
+    expect(live.customMetadata.unreconciled).toBeUndefined();
+    const batches = (await ember.query(unsafeRef<"query">("@audit/dashboard:batches"), { paginationOpts: { numItems: 10, cursor: null } }, { shard: "org:acme" })) as { page: Array<{ count: number; bytes: number }> };
+    expect(batches.page[0]).toMatchObject({ count: 1, bytes: live.size });
+  });
+
   test("#207: scrubArchives updates the origin shard's batch row via archive shard metadata", async () => {
     const { ember, bucket } = purgeSetup();
     const internalOn = (shard: string, name: string, args: unknown = {}) =>

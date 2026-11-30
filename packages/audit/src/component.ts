@@ -478,9 +478,8 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       return true;
     };
     /** The archive's metadata rewritten over the version read (its bytes unchanged): the marker cleared, the shard named. */
-    const clearMark = async () => {
-      await bucket.put(key, new Uint8Array(raw), { httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" }, customMetadata: await withOrigin(meta), ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}) });
-    };
+    /** Null when the archive changed since the read (the conditional write lost): the caller reads it again. */
+    const clearMark = () => withOrigin(meta).then((m) => bucket.put(key, new Uint8Array(raw), { httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" }, customMetadata: m, ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}) }));
     const marked = meta[UNRECONCILED_META] === "1";
     let changed = 0;
     const after: AuditEntry[] = [];
@@ -516,7 +515,9 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       // An archive whose batch row an earlier scrub could not find (`unreconciled`): tried again, reported until found.
       else if (marked) {
         if (!(await sync(before.length, raw.byteLength, false))) return { changed: 0, rewritten: false, removed: false, unreconciled: true };
-        await clearMark();
+        // Another scrub changed the archive since our read (CodeRabbit, #207): the row just written may describe the
+        // version read, so read it again and reconcile against what is there now (the `synced` re-sync above).
+        if ((await clearMark()) === null) continue;
       }
       return { changed: 0, rewritten: false, removed: false };
     }
