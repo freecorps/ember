@@ -17,7 +17,12 @@ type Doc = Record<string, unknown> & { _id: string; _table: string };
 function fakeDb() {
   const docs: Doc[] = [];
   let n = 0;
-  const at = (id: string) => docs.findIndex((d) => d._id === id);
+  // A missing id is a test bug, never a silent write: splice(-1) would drop the last doc, docs[-1] would add a key.
+  const at = (id: string) => {
+    const i = docs.findIndex((d) => d._id === id);
+    if (i < 0) throw new Error(`fakeDb: no document ${id}`);
+    return i;
+  };
   const query = (table: string) => {
     const eqs: [string, unknown][] = [];
     const run = () => docs.filter((d) => d._table === table && eqs.every(([k, v]) => d[k] === v));
