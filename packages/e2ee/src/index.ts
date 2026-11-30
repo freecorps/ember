@@ -304,6 +304,7 @@ export {
   type GrantTarget,
   grantProof,
   grantSignedBy,
+  grantSignedByChain,
   grantTargetKey,
   LINK_KEY_LENGTH,
   linkFragment,
