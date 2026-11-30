@@ -159,6 +159,8 @@ export const connect = action({
     } catch {
       throw errors.DomainUnverified();
     }
+    // `orgDomains` lives in global:main (this action's shard, as for `claimDomain`/`verifyDomain`): one place for every
+    // org's claims, so a domain verified by one org is never verified by another (`DomainTaken`).
     if ((await ctx.runQuery(internal.mail.verifiedOwner, { domain })) !== a.orgId) throw errors.DomainUnverified();
     const cur = await org.runQuery(internal.mail.orgScopeKey, {});
     const kem = a.wkm === "hpke-x25519-mlkem768" ? "x-wing" : "x25519";
