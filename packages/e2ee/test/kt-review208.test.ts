@@ -440,3 +440,46 @@ describe("PR #208 review round 19: an older relay row known by its cosignature, 
     }
   });
 });
+
+describe("PR #208 review round 20", () => {
+  const relayed = (ktFunctions.relayed as unknown as { handler(ctx: unknown, a: unknown): unknown }).handler;
+
+  it("an explicitly empty `witnesses` list is no witness, even with the legacy witnessUrl left in place", () => {
+    expect(witnessesOf({ witnessUrl: W1, witnesses: [] })).toEqual([]);
+    expect(witnessesOf({ witnessUrl: W1 }).map((w) => w.id)).toEqual(["default"]);
+  });
+
+  it("a report naming only a URL that two configured witnesses share is taken by neither", () => {
+    const shared = { idpKeys, witnesses: [{ id: "w1", url: W1 }, { id: "w2", url: W1 }] };
+    const report = { logId: "users", attempt: 0, witnessUrl: W1, outcome: { status: "ok", witnessSize: 0, policyReadAt: T0, policy: ktWitnessPolicy({ revision: 1 }) } };
+    const a = ctxOf(shared);
+    relayed(a.ctx, report);
+    expect(a.db.of("kt_relay")).toEqual([]);
+    // One witness at that URL: it is that one's.
+    const b = ctxOf({ idpKeys, witnesses: [{ id: "w1", url: W1 }, { id: "w2", url: W2 }] });
+    relayed(b.ctx, report);
+    expect(b.db.of("kt_relay").map((r) => r.witnessId)).toEqual(["w1"]);
+    // Neither an id nor a URL, with several witnesses: nobody's.
+    const c = ctxOf(two);
+    relayed(c.ctx, { logId: "users", attempt: 0, outcome: { status: "ok", witnessSize: 0 } });
+    expect(c.db.of("kt_relay")).toEqual([]);
+  });
+
+  it("a relay completing after its witness was removed runs the batch its gate held (pending links)", () => {
+    for (const [pending, scheduled] of [[true, true], [false, false]] as const) {
+      const { ctx, db, jobs } = ctxOf(one);
+      db.insert("kt_log", { logId: "users", treeSize: 0, scheduled: false, gate: "policy" });
+      if (pending) db.insert("kt_pending", { logId: "users", chain: "user", entity: "ana", prio: 0 });
+      relayed(ctx, { logId: "users", attempt: 0, witnessId: "gone", witnessUrl: "https://gone.test/v1", outcome: { status: "ok", witnessSize: 0 } });
+      expect(db.of("kt_relay")).toEqual([]);
+      expect(jobs.map((j) => j.fn), `pending ${pending}`).toEqual(scheduled ? ["kt:publish"] : []);
+      expect(db.of("kt_log")[0]!.scheduled).toBe(scheduled);
+    }
+  });
+
+  it("a failed policy read with NO policy kept yet is retried too (the batch waits for it)", () => {
+    const { ctx, jobs } = ctxOf(one);
+    relayed(ctx, { logId: "users", attempt: 0, witnessId: "default", witnessUrl: W1, outcome: { status: "ok", witnessSize: 0, policyFailed: true } });
+    expect(jobs.some((j) => j.fn === "kt:submit")).toBe(true);
+  });
+});

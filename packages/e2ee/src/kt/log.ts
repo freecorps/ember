@@ -426,22 +426,23 @@ export function ktLimitsOf(cfg: KtConfig | undefined): KtLimits {
 
 /** One witness of the install, as the relay reaches it. */
 export type KtWitnessRef = { id: string; url: string; secretEnv: string; key?: SignatureKey };
-/** The install's witnesses: `witnesses` (validated: non-empty unique ids, non-empty urls), else `witnessUrl` as `"default"`. */
+/**
+ * The install's witnesses: `witnesses` when set (validated: non-empty unique ids, non-empty urls; an empty list is no
+ * witness, whatever `witnessUrl` says), else `witnessUrl` as `"default"`.
+ */
 export function witnessesOf(cfg: KtConfig | undefined): KtWitnessRef[] {
   if (!cfg) return [];
   const env = cfg.witnessSecretEnv ?? KT_WITNESS_SECRET_ENV;
   if (cfg.witnesses !== undefined) {
     if (!Array.isArray(cfg.witnesses)) throw invalidInput("witness", "format");
-    if (cfg.witnesses.length > 0) {
-      const out: KtWitnessRef[] = [];
-      const ids = new Set<string>();
-      for (const w of cfg.witnesses) {
-        if (typeof w !== "object" || w === null || !isWitnessId(w.id) || typeof w.url !== "string" || w.url.trim().length === 0 || ids.has(w.id)) throw invalidInput("witness", "format");
-        ids.add(w.id);
-        out.push({ id: w.id, url: w.url, secretEnv: w.secretEnv ?? env, ...(w.key ? { key: w.key } : {}) });
-      }
-      return out;
+    const out: KtWitnessRef[] = [];
+    const ids = new Set<string>();
+    for (const w of cfg.witnesses) {
+      if (typeof w !== "object" || w === null || !isWitnessId(w.id) || typeof w.url !== "string" || w.url.trim().length === 0 || ids.has(w.id)) throw invalidInput("witness", "format");
+      ids.add(w.id);
+      out.push({ id: w.id, url: w.url, secretEnv: w.secretEnv ?? env, ...(w.key ? { key: w.key } : {}) });
     }
+    return out;
   }
   return cfg.witnessUrl ? [{ id: "default", url: cfg.witnessUrl, secretEnv: env, ...(cfg.witnessKey ? { key: cfg.witnessKey } : {}) }] : [];
 }
@@ -1578,14 +1579,26 @@ export const ktFunctions = {
       const db = c.db as LooseDb;
       const o = a.outcome as RelayOutcome;
       const ws = witnessesOf(configOf(c));
-      // The witness this outcome is about: by id, else (a relay scheduled before several witnesses) by URL.
-      const w = a.witnessId !== undefined ? ws.find((x) => x.id === a.witnessId) : ws.find((x) => x.url === a.witnessUrl) ?? (a.witnessUrl === undefined ? ws[0] : undefined);
+      // The witness this outcome is about: by id, else (a relay scheduled before several witnesses) by URL, only when ONE
+      // configured witness has it (two sharing a URL are never told apart by it: neither takes the report), and with
+      // neither, only when there is one witness.
+      const byUrl = ws.filter((x) => x.url === a.witnessUrl);
+      const w = a.witnessId !== undefined ? ws.find((x) => x.id === a.witnessId) : a.witnessUrl !== undefined ? (byUrl.length === 1 ? byUrl[0] : undefined) : ws.length === 1 ? ws[0] : undefined;
       // A late completion of a former witness (the configuration changed meanwhile) says nothing of the configured one:
       // its status, size, retry and policy stay as they are, and nothing is scheduled.
       // Likewise a relay that ran under the witness's former signing-key pin (its policy was checked against that key),
       // and one that names no pin (a relay from before pinning: unpinned, `""`) while the witness has one.
       const pin = w ? pinIdOf(w) : "";
-      if (!w || (a.witnessUrl !== undefined && a.witnessUrl !== w.url) || (a.policyKeyId ?? "") !== pin) return null;
+      if (!w || (a.witnessUrl !== undefined && a.witnessUrl !== w.url) || (a.policyKeyId ?? "") !== pin) {
+        // Nothing of it is recorded; but the witness changed after this relay started, so a batch the gate held decides
+        // again under the configuration of now (as `kt.submit` does for a removed witness).
+        const lr = logRow(db, a.logId);
+        if (lr && lr.gate !== undefined && lr.scheduled !== true && db.query("kt_pending").withIndex("by_order", (q) => q.eq("logId", a.logId)).first()) {
+          db.patch(lr._id, { scheduled: true, scheduledAt: c.now });
+          c.scheduler?.runAfter(0, PUBLISH, { logId: a.logId });
+        }
+        return null;
+      }
       const r = relayRow(db, a.logId, w.id);
       // The policy kept for the configured witness (one the relay read from another, earlier URL, or checked against
       // another pin, never replaces it, and its revision is not compared: that pin has seen none yet).
