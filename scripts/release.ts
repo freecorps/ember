@@ -12,8 +12,9 @@
 // We publish with npm (not `bun publish`) because the workflow needs `npm publish --provenance` (Sigstore via GitHub
 // OIDC) and npm trusted publishing; npm itself would publish `workspace:*` verbatim, hence the staging.
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { basename, join } from "node:path";
 import { build, publishablePackages, ROOT } from "./build.ts";
 
@@ -109,13 +110,36 @@ export interface PackInfo {
   files: Array<{ path: string; size: number }>;
 }
 
-/** `npm pack` every staged package into dest; returns the tarball paths and npm's file listing. */
-export function pack(staged: Staged[], dest: string): Array<Staged & { tarball: string; info: PackInfo }> {
-  mkdirSync(dest, { recursive: true });
-  return staged.map((s) => {
-    const [info] = JSON.parse(npm(["pack", "--json", "--pack-destination", dest], s.dir, true)) as PackInfo[];
-    return { ...s, tarball: join(dest, info!.filename), info: info! };
+function npmAsync(args: string[], cwd: string): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn("npm", args, { cwd, stdio: ["ignore", "pipe", "inherit"] });
+    let stdout = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (d) => (stdout += d));
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      if (code === 0) resolvePromise(stdout);
+      else reject(new Error(`npm ${args.join(" ")} failed in ${cwd} (exit ${code ?? "signal"})`));
+    });
   });
+}
+
+/** `npm pack` every staged package into dest (in parallel); returns the tarball paths and npm's file listing. */
+export async function pack(staged: Staged[], dest: string): Promise<Array<Staged & { tarball: string; info: PackInfo }>> {
+  mkdirSync(dest, { recursive: true });
+  const results = new Array<Staged & { tarball: string; info: PackInfo }>(staged.length);
+  const concurrency = Math.min(Math.max(availableParallelism(), 2), 6);
+  let next = 0;
+  async function worker() {
+    while (next < staged.length) {
+      const i = next++;
+      const s = staged[i]!;
+      const [info] = JSON.parse(await npmAsync(["pack", "--json", "--pack-destination", dest], s.dir)) as PackInfo[];
+      results[i] = { ...s, tarball: join(dest, info!.filename), info: info! };
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, staged.length) }, worker));
+  return results;
 }
 
 function published(name: string, version: string): boolean {
@@ -191,7 +215,7 @@ if (import.meta.main) {
     for (const s of await stage({ build: !flag("--no-build") })) console.log(`staged ${s.name}@${s.version} → ${s.dir}`);
   } else if (cmd === "pack") {
     const dest = rest.find((a) => !a.startsWith("--")) ?? join(RELEASE_DIR, "tarballs");
-    for (const t of pack(await stage({ build: !flag("--no-build") }), dest)) console.log(t.tarball);
+    for (const t of await pack(await stage({ build: !flag("--no-build") }), dest)) console.log(t.tarball);
   } else if (cmd === "publish") {
     const staged = await stage({ build: !flag("--no-build") });
     const expected = value("--expect-version");

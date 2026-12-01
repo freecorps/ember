@@ -15,7 +15,7 @@ import { api } from "../ember/_generated/api";
 import { e2eeManifest } from "../ember/_generated/e2ee";
 import { plain, type Doc, type Note } from "../web/src/secure.ts";
 import worker from "./worker.ts";
-import { BASE, device, dump, inspect, organization, PASSPHRASE, signUp, sql, type Account } from "./world.ts";
+import { BASE, device, dump, fastTestRunner, inspect, organization, PASSPHRASE, signUp, sql, type Account } from "./world.ts";
 
 const MiB = 1024 * 1024;
 const open: EmberClient[] = [];
@@ -29,14 +29,15 @@ const dev = (who: Account, o: { now?: () => number; runner?: ScryptRunner } = {}
 };
 
 /** Ana (owner, chain admin) and Bob (member) in an encrypted org; notes start in clear (the policy encrypts `docs` only). */
-async function encryptedOrg(o: { guests?: number } = {}) {
+async function encryptedOrg(o: { guests?: number; runner?: ScryptRunner } = {}) {
   const [ana, bob, ...guests] = await Promise.all([signUp("ana"), signUp("bob"), ...Array.from({ length: o.guests ?? 0 }, (_, i) => signUp(`guest${i}`))]);
   const orgId = await organization(ana, [bob, ...guests]);
-  const a = dev(ana);
-  const b = dev(bob);
+  const devOpts = o.runner ? { runner: o.runner } : {};
+  const a = dev(ana, devOpts);
+  const b = dev(bob, devOpts);
   const kit = await a.me.onboard({ passphrase: PASSPHRASE, deviceName: "Ana's laptop" });
   await b.me.onboard({ passphrase: PASSPHRASE, deviceName: "Bob's laptop" });
-  const g = guests.map((x) => dev(x));
+  const g = guests.map((x) => dev(x, devOpts));
   for (const x of g) await x.me.onboard({ passphrase: PASSPHRASE });
   const root = await a.me.createOrg(orgId, { modules: ["docs"] });
   await a.me.addMember(orgId, bob.id);
@@ -66,7 +67,7 @@ const counts = async (shard: string) => {
 
 describe("an encrypted org on workerd", () => {
   it("org creation and sigchain, unlock on a new device (passphrase and Recovery Key), encrypted documents", async () => {
-    const w = await encryptedOrg();
+    const w = await encryptedOrg({ runner: inlineScryptRunner });
     // The chain both members verified: ana admin, both members, epoch 1 of the org scope, the signed policy.
     const org = w.b.me.org!;
     expect(org.state.admins.has(w.ana.id)).toBe(true);
@@ -92,12 +93,12 @@ describe("an encrypted org on workerd", () => {
     expect(db).not.toContain(body);
 
     // A new device of ana's: nothing local, the vault unlocked with the passphrase, checked against her chain.
-    const laptop2 = dev(w.ana);
+    const laptop2 = dev(w.ana, { runner: inlineScryptRunner });
     await laptop2.me.unlock({ passphrase: PASSPHRASE });
     await laptop2.me.openOrg(w.orgId, { creatorUserId: w.ana.id });
     expect(((await laptop2.client.query(api.docs.get, { id }, { shard: w.shard })) as unknown as Doc).title).toBe(title);
     // And with the Recovery Key instead (the kit shown once at onboarding); a wrong passphrase fails.
-    const laptop3 = dev(w.ana);
+    const laptop3 = dev(w.ana, { runner: inlineScryptRunner });
     await expect(laptop3.me.unlock({ passphrase: "not the passphrase" })).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
     await laptop3.me.unlock({ recoveryKey: w.kit.recoveryKey });
     await laptop3.me.openOrg(w.orgId, { creatorUserId: w.ana.id });
@@ -300,7 +301,7 @@ describe("an encrypted org on workerd", () => {
     let b: ReturnType<typeof dev>;
     b = dev(ana, {
       runner: async (job) => {
-        const k = await inlineScryptRunner(job);
+        const k = await fastTestRunner(job);
         b.me.lock(); // locked while the vault is opened: the key it derives still comes back
         return k;
       },

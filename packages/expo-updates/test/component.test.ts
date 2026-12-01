@@ -330,11 +330,14 @@ describe("expo updates component", () => {
 
   test("a sweep stops before the mutation's write budget (rows holding many references); the next runs finish it", async () => {
     const t = harness();
-    const prep = (body: string) => t.mutation(m("prepareAssets"), { assets: [{ sha256: hex(body), size: body.length, contentType: "image/png" }] });
     // 110 hashes, each with 16 uploads in flight and 64 more in their grace: ~81 references per row (~8 900 writes to
     // release them all at once, over the 8 192 of a mutation).
+    const assets = Array.from({ length: 110 }, (_, a) => {
+      const body = `heavy-${a}`;
+      return { sha256: hex(body), size: body.length, contentType: "image/png" };
+    });
     for (let round = 0; round < 5; round++) {
-      for (let a = 0; a < 110; a++) for (let i = 0; i < 16; i++) await prep(`heavy-${a}`);
+      for (let i = 0; i < 16; i++) await t.mutation(m("prepareAssets"), { assets });
       await t.advance(2 * 3600_000);
     }
     await t.advance(26 * 3600_000); // every ticket past its grace
@@ -349,14 +352,21 @@ describe("expo updates component", () => {
 
   test("a publish of ready assets spends no writes on their expired references (the sweep's job)", async () => {
     const t = harness();
-    const files: string[] = [];
-    for (let a = 0; a < 520; a++) {
-      const body = `ready-${a}`;
-      files.push(body);
-      let last: { url: string; headers: Record<string, string>; storageId: string; shard: string; token: string } | undefined;
-      for (let i = 0; i < 16; i++) last = ((await t.mutation(m("prepareAssets"), { assets: [{ sha256: hex(body), size: body.length, contentType: "image/png" }] })) as Array<{ upload?: typeof last }>)[0]!.upload;
-      expect((await t.fetch(last!.url, { method: "PUT", headers: last!.headers, body })).status).toBe(200);
-      expect((await t.fetch("/api/storage/confirm", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ shard: last!.shard, storageId: last!.storageId, token: last!.token }) })).status).toBe(200);
+    const files = Array.from({ length: 520 }, (_, a) => `ready-${a}`);
+    const entries = files.map((body) => ({ sha256: hex(body), size: body.length, contentType: "image/png" }));
+    type PrepItem = { upload?: { url: string; headers: Record<string, string>; storageId: string; shard: string; token: string } };
+    let last: PrepItem[] = [];
+    for (let i = 0; i < 16; i++) {
+      const round: PrepItem[] = [];
+      for (let off = 0; off < entries.length; off += 130) {
+        round.push(...((await t.mutation(m("prepareAssets"), { assets: entries.slice(off, off + 130) })) as PrepItem[]));
+      }
+      last = round;
+    }
+    for (let a = 0; a < files.length; a++) {
+      const up = last[a]!.upload!;
+      expect((await t.fetch(up.url, { method: "PUT", headers: up.headers, body: files[a]! })).status).toBe(200);
+      expect((await t.fetch("/api/storage/confirm", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ shard: up.shard, storageId: up.storageId, token: up.token }) })).status).toBe(200);
     }
     await t.advance(26 * 3600_000); // the 15 other tickets of each row expired and out of their grace
     const updates = Array.from({ length: 8 }, (_, j) => ({
@@ -371,18 +381,22 @@ describe("expo updates component", () => {
 
   test("a publish promoting a secondary upload keeps the expired references for the sweep (no write budget spent)", async () => {
     const t = harness();
-    const files: string[] = [];
-    for (let a = 0; a < 520; a++) {
-      const body = `second-${a}`;
-      files.push(body);
-      let first: { url: string; headers: Record<string, string>; storageId: string; shard: string; token: string } | undefined;
-      for (let i = 0; i < 16; i++) {
-        const up = ((await t.mutation(m("prepareAssets"), { assets: [{ sha256: hex(body), size: body.length, contentType: "image/png" }] })) as Array<{ upload?: typeof first }>)[0]!.upload;
-        first ??= up;
+    const files = Array.from({ length: 520 }, (_, a) => `second-${a}`);
+    const entries = files.map((body) => ({ sha256: hex(body), size: body.length, contentType: "image/png" }));
+    type PrepItem = { upload?: { url: string; headers: Record<string, string>; storageId: string; shard: string; token: string } };
+    let first: PrepItem[] = [];
+    for (let i = 0; i < 16; i++) {
+      const round: PrepItem[] = [];
+      for (let off = 0; off < entries.length; off += 130) {
+        round.push(...((await t.mutation(m("prepareAssets"), { assets: entries.slice(off, off + 130) })) as PrepItem[]));
       }
+      if (i === 0) first = round;
+    }
+    for (let a = 0; a < files.length; a++) {
       // Only the first ticket is confirmed: the row's file is the last (pending), the ready one a secondary.
-      expect((await t.fetch(first!.url, { method: "PUT", headers: first!.headers, body })).status).toBe(200);
-      expect((await t.fetch("/api/storage/confirm", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ shard: first!.shard, storageId: first!.storageId, token: first!.token }) })).status).toBe(200);
+      const up = first[a]!.upload!;
+      expect((await t.fetch(up.url, { method: "PUT", headers: up.headers, body: files[a]! })).status).toBe(200);
+      expect((await t.fetch("/api/storage/confirm", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ shard: up.shard, storageId: up.storageId, token: up.token }) })).status).toBe(200);
     }
     await t.advance(26 * 3600_000);
     const updates = Array.from({ length: 8 }, (_, j) => ({
