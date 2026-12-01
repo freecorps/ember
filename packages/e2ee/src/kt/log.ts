@@ -365,6 +365,11 @@ export const ktTables = {
     cosigUrl: v.optional(v.string()),
     /** When the pending cosignature refresh runs (`cosigRefreshMs`): one chain per log and witness. */
     cosigRefreshAt: v.optional(v.number()),
+    /**
+     * The witness's URL or pin changed while a former one's policy was kept, and no policy of the current one is kept
+     * yet: its first usable policy retries the holds as a relaxation would (`kt.relayed`). Never used for publication.
+     */
+    replacing: v.optional(v.boolean()),
   })
     .index("by_log", ["logId"])
     // A witness's row directly (rows of retired witnesses never hide it); a row from before several witnesses has no
@@ -1484,7 +1489,10 @@ export const ktFunctions = {
       const db = c.db as LooseReader;
       const view = (r: Row | null) => (r ? { at: r.at, status: r.status, code: r.code, reason: r.reason, witnessSize: r.witnessSize, attempt: r.attempt, retryAt: r.retryAt, mismatch: r.mismatch, policyRevision: r.policyRevision, policyReadAt: r.policyReadAt } : null);
       const ws = witnessesOf(configOf(c));
-      const relays = ws.map((w) => ({ witnessId: w.id, url: w.url, relay: view(relayRow(db, a.logId, w.id)) }));
+      // Each witness's row as configured NOW (its URL and pin): a former URL's or pin's progress is not this one's (nor
+      // its legacy deadline's); a row from before rows named theirs (no `relayUrl`) is shown as is.
+      const current = (r: Row | null, w: KtWitnessRef) => (r && (r.relayUrl === undefined || (r.relayUrl === w.url && ((r.relayKeyId as string | undefined) ?? "") === pinIdOf(w))) ? r : null);
+      const relays = ws.map((w) => ({ witnessId: w.id, url: w.url, relay: view(current(relayRow(db, a.logId, w.id), w)) }));
       const relay =
         ws.length > 0
           ? relays[0]!.relay
@@ -1646,6 +1654,9 @@ export const ktFunctions = {
           c.scheduler?.runAfter(refreshIn, SUBMIT, { logId: a.logId, witnessId: w.id });
         }
       }
+      // A former URL's or pin's policy was kept (or a failed first read already noted it): the replacement's first
+      // usable policy retries the holds; until it comes, the row keeps that evidence (`replacing`), never that policy.
+      const replaced = !cached && r !== null && ((typeof r.policy === "object" && r.policy !== null) || r.replacing === true);
       // The witness's policy, kept once seen, with the URL it came from (the append gates read it for that witness only).
       const doc = {
         logId: a.logId,
@@ -1664,13 +1675,13 @@ export const ktFunctions = {
         ...(fresh || !o.policy ? (o.mismatch ? { mismatch: o.mismatch } : {}) : typeof r?.mismatch === "string" ? { mismatch: r.mismatch } : {}),
         ...cosig,
         ...(cosigRefreshAt !== undefined ? { cosigRefreshAt } : {}),
+        ...(replaced && !fresh ? { replacing: true } : {}),
       };
       if (r) db.replace(r._id, doc);
       else db.insert("kt_relay", doc);
       // A witness policy that relaxes the one kept: what it blocked may pass now (the batch decides, under every policy).
       // So may the first policy of a witness whose URL or pin changed (the former one's policy, kept no more, cannot be
       // compared with it): its holds are retried as for a relaxation.
-      const replaced = !cached && r !== null && typeof r.policy === "object" && r.policy !== null;
       if (fresh && (cached ? ktPolicyRelaxed(cached.policy, fresh.policy, c.now) : replaced)) retryRelaxable(c, a.logId);
       // A log whose batches waited for the witnesses' policies: a batch now (it decides again with them).
       const lr = logRow(db, a.logId);

@@ -349,3 +349,30 @@ describe("PR #208 review round 11: a replaced witness's first policy retries the
     }
   });
 });
+
+describe("PR #208 review round 16: a replaced witness", () => {
+  const relayed = (ktFunctions.relayed as unknown as { handler(ctx: unknown, a: unknown): unknown }).handler;
+  const status = (ktFunctions.status as unknown as { handler(ctx: unknown, a: unknown): unknown }).handler;
+
+  it("a failed first policy read at the new URL keeps the replacement pending: the next usable policy still requeues the holds", () => {
+    const { ctx, db, seen } = ctxOf(one);
+    seen(undefined, "https://old.test/v1", ktWitnessPolicy({ revision: 9 }));
+    db.insert("kt_blocked", { logId: "users", chain: "user", entity: "ana", chainGen: 1, seq: 1, reason: "assertion", at: T0 });
+    relayed(ctx, { logId: "users", attempt: 0, witnessId: "default", witnessUrl: W1, outcome: { status: "ok", witnessSize: 0, policyFailed: true } });
+    expect(db.of("kt_relay")[0]).toMatchObject({ replacing: true });
+    expect(db.of("kt_relay")[0]!.policy).toBeUndefined();
+    expect(db.of("kt_pending")).toEqual([]);
+    relayed(ctx, { logId: "users", attempt: 0, witnessId: "default", witnessUrl: W1, outcome: { status: "ok", witnessSize: 0, policyReadAt: T0, policy: ktWitnessPolicy({ idpKeys, revision: 1 }) } });
+    expect(db.of("kt_pending").map((p) => p.entity)).toEqual(["ana"]);
+    expect(db.of("kt_relay")[0]!.replacing).toBeUndefined();
+  });
+
+  it("kt.status never shows a former URL's progress under the replacement's", () => {
+    const { ctx, db } = ctxOf(one);
+    db.insert("kt_log", { logId: "users", treeSize: 5, scheduled: false });
+    db.insert("kt_relay", { logId: "users", witnessId: "default", relayUrl: "https://old.test/v1", relayKeyId: "", at: T0, status: "ok", attempt: 0, witnessSize: 5 });
+    expect((status(ctx, { logId: "users" }) as { relays: { relay: unknown }[] }).relays[0]!.relay).toBe(null);
+    db.of("kt_relay")[0]!.relayUrl = W1;
+    expect((status(ctx, { logId: "users" }) as { relays: { relay: unknown }[] }).relays[0]!.relay).toMatchObject({ status: "ok", witnessSize: 5 });
+  });
+});
