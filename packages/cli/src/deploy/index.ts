@@ -15,7 +15,7 @@ import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
 import { parseAuthFrom, resolveAuthFrom, withAuthFrom, type SsoRegistry } from "../sso.ts";
-import { E2EE_ALLOW_VAR, formatE2eeAllow, replicatedDeployNotes, type TableManifest } from "@freecorps/ember-server";
+import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, replicatedDeployNotes, type TableManifest } from "@freecorps/ember-server";
 
 /** Set on every upload once the app has used `.e2ee()` (see the deploy's vars); read by the runtime's capabilities. */
 export const E2EE_SEEN_VAR = "EMBER_E2EE_SEEN";
@@ -293,6 +293,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   if (wait?.url && !opts.dryRun) checkCredentialUrl(wait.url);
   const message = opts.message ?? `ember deploy (schema ${schemaVersion.slice(0, 12)})`;
   const e2eeFlags = { ...(opts.allowE2eeMigration ? { migration: true } : {}), ...(opts.allowE2eeDowngrade ? { downgrade: true } : {}) };
+  // #203: with a relaxing flag, a fresh token per deploy. The guard's preflight makes each checked shard record it, and
+  // `EMBER_E2EE_ALLOW` carries it: a shard the guard never asked does not apply the allowance.
+  const e2eeArmToken = e2eeFlags.migration || e2eeFlags.downgrade ? randomBytes(16).toString("base64url") : undefined;
   // EMBER_E2EE_ALLOW is the deploy's own (`--allow-e2ee-*`, bound to this schema): never a var of ember.json.
   if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_ALLOW_VAR)) throw new Error(`ember.json vars: ${E2EE_ALLOW_VAR} is set by ember deploy from --allow-e2ee-migration / --allow-e2ee-downgrade; remove it`);
   if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_SEEN_VAR)) throw new Error(`ember.json vars: ${E2EE_SEEN_VAR} is set by ember deploy (the app has used .e2ee()); remove it`);
@@ -327,8 +330,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     // EMBER_RUNTIME_VERSION: the Ember release the Worker runs (apps show it); ember.json vars may override it.
     ...(() => {
       const version = runtimeVersion(project.dir);
-      // `--allow-e2ee-*`: bound to this schema version (the shards apply it only while migrating to it).
-      const allow = formatE2eeAllow(schemaVersion, e2eeFlags);
+      // `--allow-e2ee-*`: bound to this schema version (the shards apply it only while migrating to it) and to the
+      // shards the guard checked (#203: each recorded this deploy's arm token in its preflight).
+      const allow = formatE2eeAllow(schemaVersion, e2eeFlags, e2eeArmToken);
       const vars = { ...(version ? { EMBER_RUNTIME_VERSION: version } : {}), ...(env.config.vars ?? {}), ...(allow ? { [E2EE_ALLOW_VAR]: allow } : {}) };
       return Object.keys(vars).length ? { vars } : {};
     })(),
@@ -549,6 +553,11 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         // With a flag, the plans must come from this Worker (the URL can be any `--url`): the capabilities call must
         // answer as one of the script's active versions (Cloudflare API) and each shard is asked on that version.
         ...(relaxing.length ? { bind: { worker, versions: current.activeVersions.map((v) => v.version_id) } } : {}),
+        // #203: the arm token the checked shards record (the allowance binds to them), the planner this CLI's rules
+        // need, and global:main's own catalog unioned with the registry's (fail closed with a flag when unreadable).
+        ...(e2eeArmToken ? { arm: e2eeArmToken } : {}),
+        plannerVersion: E2EE_PLANNER_VERSION,
+        directory: true,
         ...(opts.fetch ? { fetch: opts.fetch } : {}),
         log,
       });

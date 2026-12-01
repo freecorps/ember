@@ -56,6 +56,8 @@ import {
   preflightMigration,
   usageFractions,
   E2EE_ALLOW_VAR,
+  E2EE_ALLOW_ARM_META,
+  isE2eeArmToken,
   parseE2eeAllow,
   type E2eeAllow,
 } from "@freecorps/ember-server";
@@ -844,6 +846,8 @@ function revokeOf(k: string): RevokeMatch | null {
 const errInfo = (e: unknown, fallback: string): WireError => errorInfo(e, fallback);
 /** A shard registers with global:main's catalog again after this long (replicated.ts). */
 const CATALOG_REREGISTER_MS = 24 * HOUR;
+/** Due mutation jobs of a `.e2ee()` shard whose catalog registration failed wait this long before it is tried again. */
+const CATALOG_JOB_RETRY_MS = 30_000;
 
 /**
  * A server frame's text without its subscription deliveries (`snap`, `patch`): null when nothing is left. For a frame
@@ -956,6 +960,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private bcastDraining: Promise<void> | null = null;
   /** The catalog registration (replicated.ts) of this object instance, once started. */
   private registering: Promise<void> | null = null;
+  /**
+   * #203: a schema with `.e2ee()` tables commits no mutation on a shard before that shard is in `global:main`'s catalog
+   * (`ember deploy --allow-e2ee-*` checks every shard of it: a shard with encrypted data must never be missed). The
+   * registration in flight that holds the mutations queued meanwhile; `catalogKnown` once the meta says it is done.
+   */
+  private catalogGate: Promise<void> | null = null;
+  private catalogKnown = false;
+  private hasE2eeTablesMemo: boolean | undefined;
   private flushing: Promise<void> | null = null;
   private flushAgain = false;
   /**
@@ -1151,10 +1163,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!this.refused && (migrated || this.getMeta("backfill") !== null)) this.armAlarm();
   }
 
-  /** `{ e2eeAllow }` when the deploy set `EMBER_E2EE_ALLOW` (`parseE2eeAllow`), else nothing. */
+  /**
+   * `{ e2eeAllow }` when the deploy set `EMBER_E2EE_ALLOW` (`parseE2eeAllow`), else nothing. With an arm token (#203),
+   * only on a shard whose preflight recorded that same token: a shard the deploy did not check keeps its refusals.
+   */
   private e2eeAllowOpt(): { e2eeAllow?: E2eeAllow & { version: string } } {
     const allow = parseE2eeAllow((this.env as unknown as Record<string, unknown>)[E2EE_ALLOW_VAR]);
-    return allow ? { e2eeAllow: allow } : {};
+    if (!allow) return {};
+    if (allow.token !== undefined && this.getMeta(E2EE_ALLOW_ARM_META) !== allow.token) return {};
+    const { token: _token, ...bound } = allow;
+    return { e2eeAllow: bound };
   }
 
   /** `{ compactFormat }` when the config or the app sets one (`compactFormatOf`), else nothing (the engine's default). */
@@ -1657,7 +1675,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       return;
     }
-    if (this.registrationDue()) this.ctx.waitUntil(this.registerInCatalog(false));
+    if (this.registrationDue()) this.ctx.waitUntil(this.registerInCatalog(false).catch((e: unknown) => console.error(`ember: shard catalog: ${this.shardName} boot registration failed`, e)));
   }
 
   /**
@@ -1667,6 +1685,76 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private registrationDue(): boolean {
     const at = this.getMeta("catalog_registered");
     return at === null || Date.now() - Number(at) > CATALOG_REREGISTER_MS;
+  }
+
+  /** Whether the deployed schema has a `.e2ee()` table (the catalog gate applies). */
+  private get hasE2eeTables(): boolean {
+    return (this.hasE2eeTablesMemo ??= Object.values(this.cfg.schema.manifest.tables).some((t) => (t as { e2ee?: unknown }).e2ee !== undefined));
+  }
+
+  /**
+   * Mutations wait for the catalog (#203): a named shard (not `global:main`) of a `.e2ee()` schema that never
+   * registered. Once registered (the meta row), never again: the daily re-registration stays in the background.
+   */
+  private gatedOnCatalog(): boolean {
+    if (this.catalogKnown || !this.shardName || this.isReplicatedSource || this.refused || this.runtimeAhead || !this.hasE2eeTables) return false;
+    if (this.getMeta("catalog_registered") !== null) {
+      this.catalogKnown = true;
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Registers now (once at a time) and then commits what waited; a registration that fails refuses the mutations that
+   * waited (`Unavailable`, nothing written: fail closed), and the next mutation tries again.
+   */
+  private openCatalogGate(): void {
+    if (this.catalogGate) return;
+    const gate = (async () => {
+      let ok = true;
+      try {
+        await this.registerInCatalog(false);
+      } catch (e) {
+        ok = false;
+        console.error(`ember: shard catalog gate of ${this.shardName}`, e);
+      } finally {
+        // Cleared before anything below can throw: a gate is never left wedged (the next mutation opens a new one).
+        this.catalogGate = null;
+      }
+      if (ok && !this.gatedOnCatalog()) {
+        this.drain();
+        return;
+      }
+      const waiting = this.pending.splice(0, this.pending.length);
+      const error = { code: "Unavailable", message: `ember: ${this.shardName} is not in ${REPLICATED_SOURCE}'s shard catalog yet (its registration failed); nothing was written, retry` };
+      for (const p of waiting) p.resolve({ ok: false, error });
+    })().catch((e: unknown) => console.error(`ember: shard catalog gate of ${this.shardName}`, e));
+    this.catalogGate = gate;
+    this.ctx.waitUntil(gate);
+  }
+
+  /**
+   * Whether scheduled mutations may commit (#207): not gated, or the registration this awaits (the one in flight, or
+   * a new attempt) put the shard in the catalog.
+   */
+  private async catalogReadyForJobs(): Promise<boolean> {
+    if (!this.gatedOnCatalog()) return true;
+    try {
+      await this.registerInCatalog(false);
+    } catch (e) {
+      console.error(`ember: shard catalog gate of ${this.shardName}`, e);
+      return false;
+    }
+    return !this.gatedOnCatalog();
+  }
+
+  /** Every due pending mutation job waits `CATALOG_JOB_RETRY_MS` (the catalog registration failed; nothing ran). */
+  private deferMutationJobs(now: number): void {
+    const at = now + CATALOG_JOB_RETRY_MS;
+    for (const r of this.driver.exec("UPDATE _jobs SET run_at = ?, updated_at = ? WHERE state = 'pending' AND kind != 'action' AND run_at <= ? RETURNING job_id", at, now, now).rows) {
+      this.jobChanged(r.job_id as string | null);
+    }
   }
 
   /** Registers this shard with `global:main` (`resync`: and asks for a full copy of the replicated tables). */
@@ -2711,6 +2799,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   private enqueue(p: Pending): void {
     this.pending.push(p);
+    if (this.gatedOnCatalog()) {
+      this.openCatalogGate();
+      return;
+    }
     const max = this.cfg.groupCommit?.maxBatch ?? DEFAULT_MAX_BATCH;
     if (this.pending.length >= max) {
       this.drain();
@@ -2722,6 +2814,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private drain(): void {
     if (this.drainTimer) clearTimeout(this.drainTimer);
     this.drainTimer = null;
+    if (this.gatedOnCatalog()) {
+      this.openCatalogGate();
+      return;
+    }
     const max = this.cfg.groupCommit?.maxBatch ?? DEFAULT_MAX_BATCH;
     while (this.pending.length) this.commitBatch(this.pending.splice(0, max));
   }
@@ -3584,6 +3680,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           if (batch.length > 1) await this.dispatchActionJobs(batch);
           else await this.runActionJob(job);
         } else {
+          // #207: a scheduled mutation commits through the catalog barrier too (a job enqueued by RPC, `enqueueJob`,
+          // reaches a new `.e2ee()` shard without a client mutation): registered first, else every due mutation job
+          // stays pending (no attempt counted) and the alarm tries again later. Action jobs go on (their writes are
+          // mutations, gated on their own). Re-select after awaiting so a job canceled during registration never runs.
+          if (this.gatedOnCatalog()) {
+            if (!(await this.catalogReadyForJobs())) this.deferMutationJobs(Date.now());
+            continue;
+          }
           const batch = room > 1 ? this.dueRun(now, Math.min(MUTATION_JOB_GROUP, room), (j) => j.kind !== "action") : [job];
           ran += batch.length;
           if (batch.length > 1) this.runMutationJobs(batch);
@@ -5045,11 +5149,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
+  /**
+   * The catalog barrier for an import's writes (#207, CodeRabbit): they bypass the mutation queue, so a new `.e2ee()`
+   * shard registers first, as before its first mutation (else the deploy guard's catalog could miss a shard holding
+   * encrypted rows). A registration that fails refuses the call (`Unavailable`, nothing imported): retry.
+   */
+  private async importGate(shard: string): Promise<FileResult<never> | null> {
+    this.setShardName(shard);
+    if (this.refused || (await this.catalogReadyForJobs())) return null;
+    return { ok: false, code: "Unavailable", message: `ember: ${this.shardName} is not in ${REPLICATED_SOURCE}'s shard catalog yet (its registration failed); nothing was imported, retry` };
+  }
+
   async importBegin(shard: string, o: { foreignIds?: ForeignIds; tables: string[] }): Promise<FileResult<{ converted: string[] }>> {
-    return this.importOp(shard, true, () => this.engine.importer.begin(o));
+    return (await this.importGate(shard)) ?? this.importOp(shard, true, () => this.engine.importer.begin(o));
   }
 
   async importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<FileResult<ImportBatchResult & { deleted: number }>> {
+    const gated = await this.importGate(shard);
+    if (gated) return gated;
     return this.importOp(shard, true, () => {
       const r = o.docs?.length ? this.engine.importer.documents(o.table, o.docs, o.strict ? { strict: true } : {}) : { written: 0, invalid: [] };
       const d = o.deletes?.length ? this.engine.importer.delete(o.table, o.deletes) : { deleted: 0 };
@@ -5058,7 +5175,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   async importFiles(shard: string, rows: ImportFileRow[]): Promise<FileResult<{ written: number }>> {
-    return this.importOp(shard, true, () => this.engine.importer.files(rows));
+    return (await this.importGate(shard)) ?? this.importOp(shard, true, () => this.engine.importer.files(rows));
   }
 
   /** Derived state after the batches; staged indexes are filled by the alarm's backfill. */
@@ -5087,15 +5204,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * `POST /api/_ember/preflight` (`ember deploy --preflight`): what `migrate()` would do with `schema` here, with this
    * runtime's planner and index kinds, in a transaction that is always rolled back. Not `setShardName`: nothing is
-   * written (the name only decides how `.replicated()` tables plan).
+   * written (the name only decides how `.replicated()` tables plan), except, with `arm` (`ember deploy
+   * --allow-e2ee-*`, #203), the deploy's token in one meta row when the plan is `ok`.
    */
-  async preflight(shard: string, schema: unknown, e2eeAllow?: E2eeAllow): Promise<ShardPreflight> {
+  async preflight(shard: string, schema: unknown, e2eeAllow?: E2eeAllow, arm?: string): Promise<ShardPreflight> {
     const a = this.runtimeAhead;
     // Refused by RuntimeSchemaTooNew: no plan is made (the planner reads the engine's tables in a format nobody checked).
     if (a) return { shard, schemaVersion: a.fromVersion, refused: this.refused, result: { status: "unchecked", code: "RuntimeSchemaTooNew", message: a.message } };
     // The same format choice as the engine's `migrate()`, so the plan shows the tables it would create.
     const result = preflightMigration(this.driver, schema, this.cfg.schema.indexKinds, { compact: true, shard: this.shardName ?? shard, ...this.compactFormatOpt(), ...(e2eeAllow ? { e2eeAllow } : {}) });
-    return { shard, schemaVersion: this.getMeta("schema_version"), refused: this.refused, result };
+    // #203: the deploy's arm token, recorded only by a shard whose plan with the flags is `ok` (the deploy stops on any
+    // other answer). The next Worker applies `EMBER_E2EE_ALLOW` here only with this token: a shard never checked
+    // (missing from the catalog, created since) keeps its refusal.
+    let armed = false;
+    if (arm !== undefined && isE2eeArmToken(arm) && e2eeAllow && result.status === "ok") {
+      this.setMeta(E2EE_ALLOW_ARM_META, arm);
+      armed = true;
+    }
+    return { shard, schemaVersion: this.getMeta("schema_version"), refused: this.refused, result, ...(arm !== undefined ? { armed } : {}) };
   }
 
   /**

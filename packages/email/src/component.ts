@@ -87,9 +87,12 @@ export type EmailInstallConfig = {
    * Zero-access inbound (docs/design/e2ee.md §9.2, `@freecorps/ember-email/e2ee`): `key` is the handle of an app query
    * (`{ mailbox }` → `{ scope, epoch, wkm, publicKey } | null`) run on the component's shard for every inbound message.
    * A key: the message is sealed to it before anything is stored (needs `setEmailZeroAccess(zeroAccessInbound())`;
-   * without the sealer the message is refused, never stored in clear). Null: stored in clear as usual.
+   * without the sealer the message is refused, never stored in clear). `{ sealed: false }`: the app's explicit "this
+   * mailbox is in clear", stored as usual. `null`: stored in clear too, unless `requireSealed`, which refuses it
+   * (SMTP "Mailbox unavailable"): with it a mailbox the app forgot (or whose key row is missing) never lands in clear.
+   * A key query that throws always refuses the message: an error is never read as "in clear".
    */
-  zeroAccess?: { key: string };
+  zeroAccess?: { key: string; requireSealed?: boolean };
 };
 
 /** What `setEmailZeroAccess` takes (structurally `ZeroAccessSealer` of `@freecorps/ember-email/e2ee`). */
@@ -133,7 +136,7 @@ const configV = v.optional(
     screenTimeoutMs: v.optional(v.number()),
     layout: v.optional(v.any()),
     replyToken: v.optional(v.boolean()),
-    zeroAccess: v.optional(v.object({ key: v.string() })),
+    zeroAccess: v.optional(v.object({ key: v.string(), requireSealed: v.optional(v.boolean()) })),
   }),
 );
 
@@ -2961,14 +2964,54 @@ function inboundArgs(route: { mailbox: string; tag: string | null }, message: { 
   };
 }
 
+/** What the zero-access key query answers: the mailbox's key, an explicit "in clear", or null (no key). */
+type ZeroAccessKey = Parameters<InboundSealer>[0]["key"] | { sealed: false } | null;
+
 /**
  * Zero-access (`config.zeroAccess`): the app's key query for the mailbox; with a key, the content sealed before
- * anything is stored (the sealed args), null to store in clear, "refuse" when the mailbox wants sealing and it cannot
- * be done (no sealer registered, no files bucket, a failure): never stored in clear then.
+ * anything is stored (the sealed args), null to store in clear (`{ sealed: false }`, or no key without
+ * `requireSealed`), "refuse" when the mailbox wants sealing and it cannot be done (the key query failed, no key under
+ * `requireSealed`, no sealer registered, no files bucket, a failure): never stored in clear then.
  */
 async function zeroAccess(ctx: ActCtx, c: EmailInstallConfig, mailbox: string, bytes: Uint8Array, p: Parsed, canStore: boolean): Promise<Partial<IngestArgs> | null | "refuse"> {
-  const key = (await ctx.runQuery(unsafeRef<"query">(c.zeroAccess!.key), { mailbox })) as Parameters<InboundSealer>[0]["key"] | null;
-  if (!key) return null;
+  const za = c.zeroAccess!;
+  let answer: ZeroAccessKey;
+  try {
+    answer = (await ctx.runQuery(unsafeRef<"query">(za.key), { mailbox })) as ZeroAccessKey;
+  } catch (e) {
+    console.error(`ember email: the zero-access key query failed for mailbox ${mailbox}: ${(e as Error).message}: message refused`);
+    return "refuse";
+  }
+  if (answer && typeof answer === "object" && "sealed" in answer) {
+    if (answer.sealed === false) return null;
+    console.error(`ember email: the zero-access key query answered an unknown shape for mailbox ${mailbox}: message refused`);
+    return "refuse";
+  }
+  // Only `null` is "no key" (CodeRabbit, #207): another falsy answer (`false`, `0`, `""`, `undefined`) or any other
+  // non-object is a malformed answer, refused rather than taken as leave to store in clear.
+  if (answer === null) {
+    if (!za.requireSealed) return null;
+    console.error(`ember email: mailbox ${mailbox} has no zero-access key and the install requires sealing (requireSealed): message refused`);
+    return "refuse";
+  }
+  // A key: `{ scope, epoch, wkm, publicKey }` with those types (Mira, #207). Any other object (`{}`, an error object, a
+  // key missing a field) is refused, never handed to the sealer.
+  const k = answer as { scope?: unknown; epoch?: unknown; wkm?: unknown; publicKey?: unknown };
+  if (
+    typeof answer !== "object" ||
+    Array.isArray(answer) ||
+    typeof k.scope !== "string" ||
+    !k.scope ||
+    !Number.isSafeInteger(k.epoch) ||
+    (k.epoch as number) < 0 ||
+    (k.wkm !== "hpke-x25519" && k.wkm !== "hpke-x25519-mlkem768") ||
+    !(k.publicKey instanceof Uint8Array) ||
+    !k.publicKey.length
+  ) {
+    console.error(`ember email: the zero-access key query answered an unknown shape for mailbox ${mailbox}: message refused`);
+    return "refuse";
+  }
+  const key = answer;
   const name = ctx.component.name ?? "email";
   const sealer = sealers.get(name);
   if (!sealer || !canStore) {

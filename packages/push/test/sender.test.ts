@@ -88,6 +88,20 @@ describe("sender → device", () => {
   });
 });
 
+describe("sender → device, only to verified keys (#203)", () => {
+  test("verify: a key it refuses (the server's own, a revoked device's) gets no envelope; the device shows the fallback", async () => {
+    const mine = await device();
+    const swapped = await device();
+    // What `pushKeyVerifier(chains)` of @freecorps/ember-e2ee/sigchain gives: only the keys verified chains bind.
+    const trusted = new Set([mine.publicKey]);
+    const sealedFor = await sealForDevices([mine.publicKey, swapped.publicKey], { body: "secret" }, { verify: (k) => trusted.has(k) });
+    expect(Object.keys(sealedFor)).toEqual([await pushKeyId(mine.publicKey)]);
+    const opened = await openPushEnvelope(mine.recipient, sealedFor[await pushKeyId(mine.publicKey)]!);
+    expect(opened.body).toBe("secret");
+    expect(await sealForDevices([swapped.publicKey], { body: "secret" }, { verify: () => false })).toEqual({});
+  });
+});
+
 describe("blind wake-up", () => {
   test("a background push with only the scope to sync", async () => {
     const w = await world();

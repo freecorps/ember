@@ -746,9 +746,11 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   keybox, or `--drop-unreachable-grants`), never dropping it silently. A device's grant is judged by the device's
   authority (active in the verified user chain, a valid signature) and by the generation it was made in (its DEK
   proof, or that generation's scope key): after an org reset a generation-1 grant is kept and moves to the scope's
-  current epoch. Known liveness limit: after a reset, a current member can sign a proofless scope grant with a
-  garbage wrap for an older generation whose key your key file lacks; it stops the run (named in the error) until
-  you load that key or pass `--drop-unreachable-grants` (nothing leaks, nothing is renewed). The list of grants is the server's: `--revoke <gid|user:<id>|scope:<scope>:<epoch>>` always drops the
+  current epoch. After a reset, a proofless scope grant whose wrap has a length no key unwraps is dropped, and one
+  naming an epoch no older generation published (the runner reads those generations' links, authenticated by their
+  hash chain to the reset) is dropped too; one naming an epoch an older generation DID publish, whose key your key
+  file lacks, still stops the run (it may be real): load that key, drop just that grant with `--drop-grant <gid>`
+  (any client re-seal, no `--all-documents`), or every such grant with `--drop-unreachable-grants`. The list of grants is the server's: `--revoke <gid|user:<id>|scope:<scope>:<epoch>>` always drops the
   grants you revoked (matched against the signed grant); without it, revoking one grant retroactively trusts the
   server to stop serving it. The list is bound to the `--all-documents` job (a digest in the job): the same list
   resumes from the checkpoint; a run that omits it, or brings another list (another admin's, say), is refused,
@@ -760,7 +762,29 @@ ember e2ee status --table messages --direction rekey --all --env prod     # exit
   it the copies wait for the store's ordinary GC). A delete that succeeds marks an unreferenced file for the GC's
   next sweep, it does not remove it from R2 there and then; the store refuses one any document references, and the
   run waits at most `cleanupTimeoutMs` (15 s) for the cleanup, never letting a hung request hold up the batch's
-  outcome (a failed batch still fails with its own error).
+  outcome (a failed batch still fails with its own error). The server-side `encrypt` does the same with the sealed
+  objects its step stored, bounded and best effort: for a document whose write was not committed (a conflict, a
+  refusal, a step that failed) it asks the store to delete them (`CLEANUP_TIMEOUT_MS`); a delete that fails or times
+  out leaves the object to the store's ordinary GC, and one that succeeds marks it for the GC's next sweep.
+- **Files: `EMBERF2` where the schema holds an `E2eeFileRef`.** Both runners read each blob's format from its header
+  (`sealedFileFormat`). A reference (`e2eeFileRefValidator`, alone or in a union with `v.file()`; an object adding fields of its own is one
+  too, its other fields kept and walked) is written as
+  `EMBERF2` (`sealFileBytes`, the new File DEK in the payload): `encrypt` rotates a reference that was in clear (the
+  server had its key) and turns a bare id into one where a reference fits; `rekey` / `upgrade-pq` / `reseal-scope`
+  rotate every reference's File DEK (a new object) and upgrade an `EMBERF1` id where a reference fits;
+  `reshape-fields` keeps references (once their object opens) and upgrades an `EMBERF1` id whose field became a
+  reference, also when the field names stay the same (same `fv`); `decrypt` turns a
+  reference into a plaintext file only where the field also takes a bare `v.file()` (never a live File DEK in clear
+  next to the sealed object). A bare `v.file()` keeps `EMBERF1`. An `EMBERF2` object behind a bare `v.file()`, a
+  sealed object in a document in clear, or a reference whose object does not open stops the run
+  (`E2eeMigrationFailed { files }`, naming the file and the document).
+- **Audit history:** `--purge-audit redact|delete` (encrypt; with `--wait` on the server side) removes the table's
+  plaintext history from the app's audit log once the job is done, in each shard and then in the R2 archives (those
+  hold every shard's history: only a run over every shard, `--all` without `--kind`, scrubs them). Install the audit
+  component (`.use(audit)` from `@freecorps/ember-audit`, a release with `settlePending`: an audit log without it is
+  refused, `E2eeMigrationFailed { audit }`), give `E2eeMigrations` the log (`{ audit: components.audit.lib }`) and
+  export `purgeAudit` from `functions()`, then run `ember codegen` (the CLI refuses `--purge-audit` when the manifest
+  has no `purgeAudit`).
 - **An app upload that is an `EMBERF1` blob** of another document (attached as is) is authenticated as this
   document's, does not open, and stops the run with nothing written: `E2eeMigrationFailed { files }`, the job's
   error naming the file and the document. So does a sealed file whose chunk is damaged (an envelope that does not
@@ -864,8 +888,8 @@ const head = await fetchFileRange(url, ref, 0, 64 * 1024);
   whole object).
 - **GC:** deleting the document (or re-sealing it without the file) releases the refcount; the shard's GC removes the
   object after its grace.
-- PR 7's server-side runner seals bare `v.file()` fields in its own format (`EMBERF1`, a scope-key envelope per chunk);
-  `sealedFileFormat` tells them apart. Moving the runner to `EMBERF2` is a follow-up.
+- PR 7's runners seal bare `v.file()` fields in their own format (`EMBERF1`, a scope-key envelope per chunk) and, since
+  #203, write `EMBERF2` wherever the schema holds an `E2eeFileRef`; `sealedFileFormat` tells them apart.
 
 ### Components (PR 8)
 
@@ -885,7 +909,18 @@ device sealing, blind wake-up). What the other components keep, and its limits:
   secrets from arbitrary logs, and never log them on purpose.
 
 The dashboard badges sealed documents, refuses to edit their
-encrypted fields, and shows this component's state (read-only) on its own screen. Details:
+encrypted fields, and shows this component's state (read-only) on its own screen, where the migration jobs table can
+pause or cancel a job (destructive: typed confirmation on protected environments). To start or resume jobs from the
+dashboard, give the app its own screen over its `E2eeMigrations` functions:
+
+```ts
+import { e2eeMigrationsDashboard } from "@freecorps/ember-e2ee/component";
+export default defineApp({
+  dashboard: e2eeMigrationsDashboard({ list: internal.e2eeMigrate.list, start: internal.e2eeMigrate.start, resume: internal.e2eeMigrate.resume, pause: internal.e2eeMigrate.pause, cancel: internal.e2eeMigrate.cancel }),
+});
+```
+
+(`e2eeMigrationsTab` is the same as one tab of a screen the app already has.) Details:
 [contracts.md "E2EE: arquivos e componentes"](../../docs/design/contracts.md).
 
 ## Primitives (`/crypto`)

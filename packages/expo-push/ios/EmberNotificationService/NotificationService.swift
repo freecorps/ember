@@ -28,11 +28,17 @@ final class NotificationService: UNNotificationServiceExtension {
     let service = info["EmberPushKeychainService"] as? String ?? "ember.push"
     let account = info["EmberPushKeyName"] as? String ?? "ember.push.keys.v1"
     let group = info["EmberPushAppGroup"] as? String
+    // A setting that is not an integer in range (a `<true/>`, `0` for the max age) keeps the default.
+    let maxAgeSec = EmberPushCrypto.intSetting(info["EmberPushMaxAgeSec"], min: 1) ?? 300
+    let skewSec = EmberPushCrypto.intSetting(info["EmberPushSkewSec"], min: 0) ?? 60
     do {
       guard let stored = EmberPushCrypto.readKeychain(service: service, account: account, accessGroup: group) else {
         throw EmberPushError.noKeys
       }
       let opened = try EmberPushCrypto.open(envelope: envelope, keys: EmberPushCrypto.parseKeys(stored))
+      guard EmberPushCrypto.isFresh(opened, maxAgeSec: maxAgeSec, skewSec: skewSec) else {
+        throw EmberPushError.staleContent
+      }
       if let t = opened.title { content.title = t }
       if let s = opened.subtitle { content.subtitle = s }
       if let b = opened.body { content.body = b }
@@ -47,6 +53,7 @@ final class NotificationService: UNNotificationServiceExtension {
     contentHandler(content)
   }
 
+  /// Out of time: the best attempt so far (the fallback text), never nothing.
   override func serviceExtensionTimeWillExpire() {
     if let contentHandler, let bestAttempt { contentHandler(bestAttempt) }
   }

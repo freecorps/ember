@@ -5,7 +5,7 @@
 // front of an older runtime shows "update the runtime" instead of failing on a 404. A runtime without this endpoint
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
-import { checkReadOnlySql, errorCodesOf, fileKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "@freecorps/ember-server";
+import { E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, fileKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
@@ -17,7 +17,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 18;
+export const ADMIN_API_LEVEL = 19;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -104,6 +104,11 @@ export const ADMIN_FEATURES = [
   "files/orphans/delete",
   "files/stuck",
   "files/stuck/delete",
+  // level 19 (#203): `ember deploy`'s `.e2ee()` guard. `GET shards` pages global:main's shard catalog over every shard
+  // kind (the CLI unions it with the registry's list); `preflight` takes `arm` (the deploy's token: the shard records
+  // it, and applies `EMBER_E2EE_ALLOW` only with that token) and answers `e2eePlannerVersion`, as `capabilities` does
+  "shards",
+  "preflight/arm",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -156,6 +161,11 @@ export interface AdminCapabilities {
    */
   e2ee?: boolean;
   /**
+   * The version of the `.e2ee()` planner rules (`E2EE_PLANNER_VERSION` of `@freecorps/ember-server`), level 19: `ember
+   * deploy --allow-e2ee-*` trusts a preflight only from a runtime at the CLI's version (absent: older, refused).
+   */
+  e2eePlannerVersion?: number;
+  /**
    * Id of the Worker version that answered (`version_metadata` EMBER_VERSION; null without it), level 14: a caller pins
    * its next requests to it (Cloudflare version affinity), so a gradual deployment's other version never serves them.
    */
@@ -175,7 +185,8 @@ export interface AdminShardRpc {
   importHash(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportHashPage>>;
   importMeta(shard: string): Promise<ImportOutcome<ImportMeta>>;
   importExport(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportExportPage>>;
-  preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }): Promise<ShardPreflight>;
+  preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }, arm?: string): Promise<ShardPreflight>;
+  shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number }): Promise<{ shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }>; next: string | null }>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
   fileStuckCollect(shard: string, ids: string[], o: { graceMs: number }): Promise<FileResult<StuckCollectResult>>;
@@ -189,6 +200,8 @@ export type ShardPreflight = {
   /** The shard refuses the deployed schema right now (a refused migration): the deployed code is not serving it. */
   refused: { code: string; message: string } | null;
   result: PreflightResult;
+  /** With `arm` (level 19): the shard recorded the deploy's token (its plan was `ok`), so it applies `EMBER_E2EE_ALLOW`. */
+  armed?: boolean;
 };
 
 /** Largest schema manifest `POST /api/_ember/preflight` accepts. */
@@ -319,10 +332,12 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
       files: !!deps.env.EMBER_FILES,
       system: !!deps.env.SYSTEM,
       e2ee: (deps.env as unknown as Record<string, unknown>).EMBER_E2EE_SEEN === "1" || Object.values(deps.config.schema?.manifest?.tables ?? {}).some((t) => !!(t as { e2ee?: unknown }).e2ee),
+      e2eePlannerVersion: E2EE_PLANNER_VERSION,
       version: workerVersion(deps.env),
     };
     return deps.json(body);
   }
+  if (url.pathname === "/api/_ember/shards") return handleShards(request, url, deps);
   if (url.pathname === "/api/_ember/schema") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     return deps.json({ ok: true, ...schemaSummary(deps.config.schema.manifest) });
@@ -651,9 +666,57 @@ async function handlePreflight(request: Request, deps: AdminDeps): Promise<Respo
   if (ea !== undefined && (typeof ea !== "object" || ea === null || Array.isArray(ea) || Object.keys(ea).some((k) => (k !== "migration" && k !== "downgrade") || typeof ea[k] !== "boolean")))
     return deps.error(400, "bad_request", "e2eeAllow must be { migration?: boolean, downgrade?: boolean }");
   const e2eeAllow = ea ? { ...(ea.migration === true ? { migration: true } : {}), ...(ea.downgrade === true ? { downgrade: true } : {}) } : undefined;
-  const value = await deps.stub(shard).preflight(shard, body.schema, ...(e2eeAllow ? [e2eeAllow] : []));
+  // `arm` (level 19, #203): the deploy's token, recorded by the shard when its plan with the flags is `ok`.
+  if (body.arm !== undefined && (!isE2eeArmToken(body.arm) || !e2eeAllow || (!e2eeAllow.migration && !e2eeAllow.downgrade)))
+    return deps.error(400, "bad_request", "arm must be 22 to 64 characters of base64url, with an e2eeAllow flag");
+  const value = await deps.stub(shard).preflight(shard, body.schema, e2eeAllow, ...(typeof body.arm === "string" ? [body.arm] : []));
   const runtime = (deps.env as unknown as Record<string, unknown>).EMBER_RUNTIME_VERSION;
-  return deps.json({ ok: true, value: { ...value, runtime: typeof runtime === "string" ? runtime : null, deployedVersion: deps.config.schema.manifest.version } });
+  return deps.json({ ok: true, value: { ...value, runtime: typeof runtime === "string" ? runtime : null, deployedVersion: deps.config.schema.manifest.version, e2eePlannerVersion: E2EE_PLANNER_VERSION } });
+}
+
+/** Largest page of `GET shards`. */
+export const SHARDS_PAGE_MAX = 1000;
+
+/**
+ * `GET /api/_ember/shards?kind&cursor&limit` (level 19, #203): global:main's shard catalog (`_ember_shard_directory`,
+ * where every shard registers; a shard of a `.e2ee()` schema before its first mutation), a page at a time over every
+ * shard kind of the deployed schema (or only `kind`). `next`: pass it as `cursor` (`<kind index>.<that kind's
+ * cursor>`); null at the end. What `ember deploy`'s `.e2ee()` guard unions with the registry's list.
+ */
+async function handleShards(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
+  if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
+  const only = url.searchParams.get("kind");
+  const kinds = only !== null ? [only] : Object.keys(deps.config.schema.manifest.shards ?? {}).filter((k) => k !== "global").sort();
+  if (only !== null && (only === "global" || !Object.hasOwn(deps.config.schema.manifest.shards ?? {}, only))) return deps.error(400, "bad_request", `unknown shard kind ${JSON.stringify(only)}`);
+  const limitText = url.searchParams.get("limit");
+  const limit = limitText === null ? SHARDS_PAGE_MAX : Number(limitText);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > SHARDS_PAGE_MAX) return deps.error(400, "bad_request", `limit must be 1..${SHARDS_PAGE_MAX}`);
+  const cursor = url.searchParams.get("cursor");
+  let at = 0;
+  let inner: string | null = null;
+  if (cursor) {
+    const m = /^(\d{1,6})\.(.*)$/s.exec(cursor);
+    if (!m || Number(m[1]) >= kinds.length) return deps.error(400, "bad_request", "invalid cursor");
+    at = Number(m[1]);
+    inner = m[2] || null;
+  }
+  const shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }> = [];
+  const dir = deps.stub(REPLICATED_SOURCE);
+  while (at < kinds.length && shards.length < limit) {
+    const page = await dir.shardDirectory(kinds[at]!, { cursor: inner, limit: limit - shards.length });
+    shards.push(...page.shards);
+    if (page.next) {
+      // Forward progress or nothing: a cursor that does not move is an error (never a loop, never a skipped kind: the
+      // `.e2ee()` deploy guard must not miss a shard), and an empty page with a new cursor ends this response there.
+      if (page.next === inner) return deps.error(500, "internal", `global:main's shard catalog did not advance past ${JSON.stringify(`${at}.${inner}`)}`);
+      inner = page.next;
+      if (!page.shards.length) break;
+    } else {
+      at++;
+      inner = null;
+    }
+  }
+  return deps.json({ ok: true, shards, next: at < kinds.length ? `${at}.${inner ?? ""}` : null });
 }
 
 /** The `no_local_auth` message: with remote auth it names where users, sessions and keys live. */

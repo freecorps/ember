@@ -1,7 +1,7 @@
 // @ts-check
 /**
  * Expo config plugin for Ember's end-to-end encrypted pushes (`plugins: ["@freecorps/ember-expo-push"]` or
- * `["@freecorps/ember-expo-push", { appGroup, apsEnvironment, timeSensitive, deploymentTarget }]`).
+ * `["@freecorps/ember-expo-push", { appGroup, apsEnvironment, timeSensitive, deploymentTarget, maxAgeSec, skewSec }]`).
  *
  * iOS (written for Ember from Apple's and Expo's documentation; same arrangement Freecorps Brigade verified on a real
  * iPhone in its spike S1):
@@ -15,7 +15,9 @@
  *   `extra.emberPush.apsEnvironment` so the app registers its tokens with the right environment (`pushEnvironment()`
  *   in @freecorps/ember-react-native);
  * - `com.apple.developer.usernotifications.time-sensitive` (urgency `high`) unless `timeSensitive: false`;
- * - the extension declared to EAS Build (`extra.eas.build.experimental.ios.appExtensions`) so EAS signs it.
+ * - the extension declared to EAS Build (`extra.eas.build.experimental.ios.appExtensions`) so EAS signs it;
+ * - the extension's freshness window in its Info.plist (`EmberPushMaxAgeSec`, default 300; `EmberPushSkewSec`, default
+ *   60): a push whose `iat` is older, or further in the future, keeps the fallback text (a replayed envelope is not shown).
  *
  * Android needs nothing from this plugin: sealed pushes are data-only FCM messages the app decrypts in a background
  * task (`defineEmberPushTask`). Set `android.googleServicesFile` for FCM as usual.
@@ -34,17 +36,28 @@ function configPlugins() {
 
 const TARGET = "EmberNotificationService";
 const SWIFT_FILES = ["NotificationService.swift", "EmberPushCrypto.swift"];
-const DEFAULTS = { keychainService: "ember.push", keyName: "ember.push.keys.v1", deploymentTarget: "16.4", timeSensitive: true };
+const DEFAULTS = { keychainService: "ember.push", keyName: "ember.push.keys.v1", deploymentTarget: "16.4", timeSensitive: true, maxAgeSec: 300, skewSec: 60 };
 
 /**
  * @typedef {{ appGroup?: string; apsEnvironment?: "development" | "production"; timeSensitive?: boolean;
- *   deploymentTarget?: string; keychainService?: string; keyName?: string; extensionBundleIdentifier?: string }} EmberPushPluginProps
+ *   deploymentTarget?: string; keychainService?: string; keyName?: string; extensionBundleIdentifier?: string;
+ *   maxAgeSec?: number; skewSec?: number }} EmberPushPluginProps
  */
 
 /** @param {EmberPushPluginProps} props @param {Record<string, string | undefined>} env */
 function resolveApsEnvironment(props = {}, env = process.env) {
   const v = props.apsEnvironment ?? env.EMBER_APS_ENVIRONMENT ?? (env.EAS_BUILD ? "production" : "development");
   if (v !== "development" && v !== "production") throw new Error(`@freecorps/ember-expo-push: apsEnvironment must be "development" or "production", got ${JSON.stringify(v)}`);
+  return v;
+}
+
+/**
+ * `min`: 1 for `maxAgeSec` (0 would mark every push stale), 0 for `skewSec`.
+ * @param {string} name @param {unknown} v @param {number} fallback @param {number} min @returns {number}
+ */
+function seconds(name, v, fallback, min) {
+  if (v === undefined) return fallback;
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < min) throw new Error(`@freecorps/ember-expo-push: ${name} must be ${min === 1 ? "a positive" : "a non-negative"} integer (seconds), got ${JSON.stringify(v)}`);
   return v;
 }
 
@@ -61,6 +74,8 @@ function emberPushSettings(config, props = {}, env = process.env) {
     keyName: props.keyName ?? DEFAULTS.keyName,
     deploymentTarget: props.deploymentTarget ?? DEFAULTS.deploymentTarget,
     timeSensitive: props.timeSensitive ?? DEFAULTS.timeSensitive,
+    maxAgeSec: seconds("maxAgeSec", props.maxAgeSec, DEFAULTS.maxAgeSec, 1),
+    skewSec: seconds("skewSec", props.skewSec, DEFAULTS.skewSec, 0),
   };
 }
 
@@ -69,6 +84,7 @@ function plistValue(v, indent) {
   const esc = (/** @type {string} */ s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   if (Array.isArray(v)) return `<array>\n${v.map((x) => `${indent}\t${plistValue(x, indent + "\t")}`).join("\n")}\n${indent}</array>`;
   if (typeof v === "boolean") return v ? "<true/>" : "<false/>";
+  if (typeof v === "number" && Number.isSafeInteger(v)) return `<integer>${v}</integer>`;
   if (v && typeof v === "object") {
     const lines = Object.entries(v).map(([k, x]) => `${indent}\t<key>${esc(k)}</key>\n${indent}\t${plistValue(x, indent + "\t")}`);
     return `<dict>\n${lines.join("\n")}\n${indent}</dict>`;
@@ -97,6 +113,8 @@ function extensionInfoPlist(/** @type {ReturnType<typeof emberPushSettings>} */ 
     EmberPushAppGroup: s.appGroup,
     EmberPushKeychainService: s.keychainService,
     EmberPushKeyName: s.keyName,
+    EmberPushMaxAgeSec: s.maxAgeSec,
+    EmberPushSkewSec: s.skewSec,
   });
 }
 

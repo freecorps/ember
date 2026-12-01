@@ -42,9 +42,9 @@
  * once and kept until it is sent, so a retried part resends the same bytes (re-encrypting under the counter nonce from
  * a source that changed would reuse a nonce).
  *
- * PR 7's server-side runner (`sealFileBlob`, `EMBERF1`) seals each chunk as its own envelope under the scope key and
- * keeps bare `v.file()` fields; `sealedFileFormat` tells the two apart. A table whose field holds an `E2eeFileRef` uses
- * this format (follow-up: the runner switches to `sealFileBytes` for such fields).
+ * PR 7's runners (`sealFileBlob`, `EMBERF1`) seal each chunk as its own envelope under the scope key for bare
+ * `v.file()` fields; `sealedFileFormat` tells the two apart. Since #203 the runners write this format wherever the
+ * schema holds an `E2eeFileRef` (a new File DEK on every re-seal; an `EMBERF1` bare id upgraded where a reference fits).
  */
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
 import { v } from "@freecorps/ember-values";

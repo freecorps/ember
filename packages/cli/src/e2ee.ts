@@ -35,6 +35,7 @@ import { e2eeClientManifest } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import type { EmberManifest } from "./codegen/index.ts";
 import type { Project } from "./config.ts";
+import { directoryShards } from "./deploy/preflight.ts";
 import { manifestOf, pool } from "./migrations.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 
@@ -121,6 +122,17 @@ export interface E2eeMigrateOptions extends E2eeCliOptions {
    * grantor chain cannot be verified) instead of stopping. The typed confirmation: the table name.
    */
   dropUnreachableGrants?: string;
+  /**
+   * Client-side re-seals (rekey, upgrade-pq, reshape-fields, reseal-scope): grants to drop by gid (the signed body's),
+   * without `--all-documents`: the surgical way out when one grant stops the run (#203, N3).
+   */
+  dropGrant?: string[];
+  /**
+   * `encrypt`: once the job is done on a shard, purge the table's plaintext history from the app's audit log
+   * (`E2eeMigrations({ audit })`, `purgeAudit`): `redact` its encrypted fields, blind indexes and envelopes, or
+   * `delete` its rows, in each shard, then the R2 archives once. The server side needs `--wait`.
+   */
+  purgeAudit?: "redact" | "delete";
   /** Client-side runs of a `scope: "user"` table: the document field holding its user (`user:<doc[field]>`). */
   userField?: string;
   /** Client-side throttling: documents transformed at once, pause between batches (ms). */
@@ -320,8 +332,18 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
   if (revoke?.some((r) => !r.length) || (o.revoke && !revoke?.length)) throw new Error("--revoke takes a grant id or a target (user:<id>, scope:<scope>:<epoch>), comma-separated, none empty");
   // A revocation acts on every document: only a forced rekey re-seals each one (a new DEK everywhere).
   if (revoke?.length && (o.direction !== "rekey" || !o.allDocuments)) throw new Error("--revoke needs --direction rekey --all-documents: every document is re-sealed with a new DEK, so the revoked grants unwrap nothing current (without it, a document already at the current epoch would keep them)");
+  const dropGrant = o.dropGrant?.flatMap((r) => (typeof r === "string" ? r.split(",") : [""]).map((x) => x.trim()));
+  if (dropGrant?.some((r) => !r.length) || (o.dropGrant && !dropGrant?.length)) throw new Error("--drop-grant takes grant ids, comma-separated, none empty");
+  if (dropGrant?.length && !["rekey", "upgrade-pq", "reshape-fields", "reseal-scope"].includes(o.direction)) throw new Error("--drop-grant is for a client-side re-seal (rekey, upgrade-pq, reshape-fields, reseal-scope): the documents it re-seals get a new DEK without those grants");
+  if (o.purgeAudit !== undefined) {
+    if (o.purgeAudit !== "redact" && o.purgeAudit !== "delete") throw new Error("--purge-audit must be redact or delete");
+    if (o.direction !== "encrypt") throw new Error("--purge-audit is for --direction encrypt: once the table is encrypted, its plaintext history leaves the audit log");
+    if (!manifest.functions.some((f) => !f.component && f.name === `${mod}:purgeAudit`)) throw new Error(`--purge-audit: ${mod} exports no purgeAudit (give E2eeMigrations the app's audit log: new E2eeMigrations(..., { audit: components.audit.lib }), and export purgeAudit from functions())`);
+  }
   if (o.keyFile !== undefined && (typeof o.keyFile !== "string" || !o.keyFile.trim())) throw new Error("--key-file needs a path (omit the flag to run encrypt on the server)");
   const side = e2eeSide(t, o.direction, o.keyFile);
+  if (dropGrant?.length && side !== "client") throw new Error("--drop-grant is for a client-side run (--key-file)");
+  if (o.purgeAudit !== undefined && side === "server" && !o.wait) throw new Error("--purge-audit on the server side needs --wait: the audit log is purged once the job is done");
   if (o.direction === "encrypt" && side === "client" && !t.wkms.includes("scope-aes-gcm"))
     throw new Error(t.wkms.some((w) => w.startsWith("hpke-")) ? `${o.table} accepts no scope-aes-gcm: encrypt it on the server (without --key-file)` : `${o.table} accepts neither scope-aes-gcm nor an hpke-* mode: add one to .e2ee({ wkms }) first`);
   const shards = await shardsOf(o);
@@ -338,6 +360,7 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
       }
     });
     if (o.wait) outs = await waitFor(o, mod, outs);
+    if (o.purgeAudit) await purgeAuditOf(o, mod, outs, log);
     print(o, outs);
     return outs;
   }
@@ -440,6 +463,7 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
           grants: {
             grantor: { userId: keys.userId, signer },
             ...(revoke?.length ? { revoke } : {}),
+            ...(dropGrant?.length ? { drop: dropGrant } : {}),
             ...(o.dropUnreachableGrants !== undefined ? { dropUnreachable: true } : {}),
             // A device-signed grant is checked against its grantor's user chain, verified with Key Transparency
             // against the witness (`verifyGrant` then binds it to the Master Identity Key the verified org chain
@@ -485,8 +509,96 @@ export async function e2eeMigrate(o: E2eeMigrateOptions): Promise<E2eeShardOutco
     for (const x of secrets) x.fill(0);
     signer.secretKey.fill(0);
   }
+  if (o.purgeAudit) await purgeAuditOf({ ...o, as }, mod, outs, log);
   print(o, outs);
   return outs;
+}
+
+/**
+ * `--purge-audit`: on every shard whose job is `done`, the table's history in the audit log (`purgeAudit` batches
+ * until done), then the install's R2 archives once (from the first such shard). A shard that fails gets the error on
+ * its outcome; a shard whose job is not done is left alone (named in its outcome); one with no job is left alone too,
+ * not failed. The archives hold every shard's history under one prefix: they are scrubbed only by a run over every
+ * shard of the registry (`--all` without `--kind` nor `--shard`) in which every shard's audit log was purged (#207),
+ * and only when `global:main`'s own shard catalog (`GET /api/_ember/shards`) names no shard the run did not cover: a
+ * shard the registry misses (its rows never checked nor purged) would otherwise lose, by table name, archived rows
+ * it may later archive again in clear. A catalog that cannot be read skips the archives too (fail closed).
+ */
+async function purgeAuditOf(o: E2eeMigrateOptions, mod: string, outs: E2eeShardOutcome[], log: (l: string) => void): Promise<void> {
+  const mode = o.purgeAudit!;
+  const fn = `${mod}:purgeAudit`;
+  const done = outs.filter((x) => x.job?.state === "done" && !x.error);
+  // A shard whose job did not finish fails its outcome; a shard with no job (nothing ran there) is only named.
+  for (const x of outs) {
+    if (done.includes(x) || x.error) continue;
+    if (x.job) x.error = `audit not purged: the job is ${x.job.state} (run again once it is done)`;
+    else if (!o.json) log(`  ${x.shard}: no job, audit log left alone`);
+  }
+  let unreconciled = 0;
+  const loop = async (shard: string, archives: boolean) => {
+    let cursor: string | null = null;
+    let n = 0;
+    let stalled = 0;
+    do {
+      const r: { done: boolean; cursor: string | null; processed?: number; rows?: number; unreconciled?: number } = await adminCall(o, fn, { table: o.table, mode, ...(archives ? { archives: true } : {}), cursor }, shard);
+      n += (archives ? r.rows : r.processed) ?? 0;
+      unreconciled += r.unreconciled ?? 0;
+      // A page that is not done must say where to go on (as `Audit.purgeTable`): never read as a finished purge.
+      if (!r.done && (typeof r.cursor !== "string" || !r.cursor)) throw new Error(`${archives ? "the archive scrub" : "the purge"} of ${o.table} is not done but returned no cursor: run again`);
+      // Nor loop forever on a cursor that does not move (an archive's scrub lease held by another purge): a few tries.
+      if (!r.done && r.cursor === cursor && ++stalled > 5) throw new Error(`${archives ? "the archive scrub" : "the purge"} of ${o.table} did not advance past ${JSON.stringify(cursor)} (another purge holds it?): run again`);
+      if (r.cursor !== cursor) stalled = 0;
+      cursor = r.done ? null : r.cursor;
+    } while (cursor !== null);
+    return n;
+  };
+  for (const x of done) {
+    try {
+      const n = await loop(x.shard, false);
+      if (!o.json) log(`  ${x.shard}: audit log: ${n} row(s) of ${o.table} ${mode === "delete" ? "deleted" : "redacted where they held plaintext"}`);
+    } catch (e) {
+      x.error = `audit purge: ${(e as Error).message}`;
+    }
+  }
+  if (outs.some((x) => x.error)) {
+    if (!o.json) log("  audit archives (R2): skipped because one or more shards failed (re-run once every shard succeeds)");
+    return;
+  }
+  const skip = (why: string) => {
+    if (!o.json) log(`  audit archives (R2): not scrubbed: ${why}`);
+  };
+  /**
+   * An install-wide run (`--all`, no filter) that cannot scrub the archives did not finish its purge (#207): its first
+   * purged shard's outcome says so (in `--json` too), so the exit code is not 0 while archived plaintext remains.
+   */
+  const incomplete = (why: string) => {
+    skip(why);
+    const at = done[0] ?? outs[0];
+    if (at && !at.error) at.error = `audit archives (R2) not scrubbed: ${why}`;
+  };
+  if (!o.all || o.kind || o.shard) return skip(`they hold every shard's history; run with --all (no --kind) once every shard's encrypt is done, or call ${fn} with { archives: true } once every shard is purged`);
+  // A shard with no job was left alone: its audit log still holds the table's rows (in clear).
+  const notPurged = outs.filter((x) => !done.includes(x)).map((x) => x.shard);
+  if (notPurged.length) return incomplete(`${notPurged.join(", ")} not purged (no job); run again once every shard's encrypt is done`);
+  let catalog: string[];
+  try {
+    catalog = await directoryShards({ url: o.url, adminToken: o.adminToken, ...(o.fetch ? { fetch: o.fetch } : {}) });
+  } catch (e) {
+    return incomplete(`global:main's shard catalog could not be read (${(e as Error).message}): the run cannot show it covered every shard`);
+  }
+  const covered = new Set(outs.map((x) => x.shard));
+  const missing = catalog.filter((x) => !covered.has(x));
+  if (missing.length) return incomplete(`global:main's shard catalog lists ${missing.length} shard(s) the registry did not (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", ..." : ""}): run again once the registry lists them`);
+  const first = done.find((x) => !x.error);
+  if (!first) return;
+  try {
+    const n = await loop(first.shard, true);
+    if (!o.json) log(`  audit archives (R2): ${n} row(s) of ${o.table} ${mode === "delete" ? "deleted" : "redacted"}`);
+    // Scrubbed, but their batch rows (the dashboard's archive list) could not be found to update (#207).
+    if (unreconciled) (o.json ? (l: string) => console.error(l) : log)(`warning: ${unreconciled} archive(s) from before this release name no shard and their batch is in none of the audit cron's shards (config.shardKinds): scrubbed, but their dashboard rows keep the old count`);
+  } catch (e) {
+    first.error = `audit archives: ${(e as Error).message}`;
+  }
 }
 
 /** `--min-head <chainGen>:<seq>`: the org head the operator knows the chain reached. */

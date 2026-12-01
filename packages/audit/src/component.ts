@@ -20,7 +20,10 @@ import {
   type GenericId,
   type PaginationResult,
 } from "@freecorps/ember-server";
+import { encodeJson } from "@freecorps/ember-values";
 import { archiveKey, gunzipNdjson, gzipNdjson, type R2BucketLike } from "./archive.ts";
+import { REDACTED } from "./diff.ts";
+import { isE2eeSystemField, summarizeEnvelopes } from "./e2ee.ts";
 
 export const DEFAULT_RETAIN_DAYS = 30;
 export const DEFAULT_BATCH_SIZE = 1000;
@@ -73,6 +76,16 @@ const schema = defineSchema({
     })
       .index("by_state", ["state", "at"])
       .index("by_at", ["at"]),
+    /**
+     * One row: this shard's purge generation (#207). `redactTable` moves it whenever it changes a row; an archive
+     * snapshot read under an older generation is never committed (`commit` refuses it: the rows are read again).
+     */
+    purges: defineTable({ gen: v.number() }),
+    /**
+     * `scrubArchives`' lease per archive key (#207): two purges of different tables over one mixed archive take turns,
+     * so the second reads what the first wrote (with the conditional `put`, which also covers scrubs from other shards).
+     */
+    scrubLocks: defineTable({ key: v.string(), owner: v.string(), until: v.number() }).index("by_key", ["key"]),
   },
 });
 
@@ -213,47 +226,366 @@ const archiveRef = "lib:archive";
 const claimRef = unsafeRef<"mutation">("lib:claim");
 const rowsRef = unsafeRef<"query">("lib:batchRows");
 const commitRef = unsafeRef<"mutation">("lib:commit");
+const scrubLockRef = unsafeRef<"mutation">("lib:scrubLock");
+const scrubUnlockRef = unsafeRef<"mutation">("lib:scrubUnlock");
+const pendingRef = unsafeRef<"query">("lib:hasPending");
+const hasBatchRef = unsafeRef<"query">("lib:hasBatch");
+const batchInfoRef = unsafeRef<"query">("lib:batchInfo");
 
-type Batch = { _id: string; key: string; count: number; firstAt: number; lastAt: number };
+type Batch = { _id: string; key: string; count: number; firstAt: number; lastAt: number; gen: number };
 export type ArchiveRunResult = { batch: string | null; key: string | null; archived: number; deleted: number; more: boolean; skippedPut: boolean };
+/** Times one run writes a batch again because a purge moved the generation meanwhile, before it gives up for now. */
+const ARCHIVE_SNAPSHOT_TRIES = 5;
+/** The archive's metadata naming the purge generation its rows were read under. */
+const GEN_META = "purgeGen";
 
-/** One batch: claim (or resume) → write the object unless it is already there → delete its rows. */
+/** This shard's purge generation (0 before any purge). */
+const purgeGenOf = (ctx: QCtx | MCtx): number => ctx.db.query("purges").first()?.gen ?? 0;
+
+/**
+ * One batch: claim (or resume) → write the object unless it is already there → delete its rows.
+ *
+ * #207: a purge (`redactTable`, then `scrubArchives`) can run between the read of the rows and the `put`: the purge's
+ * scrub finds no object yet, and the `put` would then publish the rows as they were before it. So the object names
+ * the purge generation its rows were read under, and `commit` deletes the rows only under that same generation;
+ * otherwise the rows (redacted now) are read again and written over the same key. An object found by a resumed run is
+ * kept only when it names the current generation.
+ */
 async function archiveOnce(ctx: ActCtx): Promise<ArchiveRunResult> {
   const cfg = ctx.component.config;
   const cutoff = ctx.now - retainDaysOf(cfg) * DAY;
   const batch = (await ctx.runMutation(claimRef, { cutoff, limit: batchSizeOf(cfg) })) as Batch | null;
   if (!batch) return { batch: null, key: null, archived: 0, deleted: 0, more: false, skippedPut: false };
-  let bytes = 0;
-  let skippedPut = false;
-  let archived = 0;
-  if (cfg?.archive !== false) {
-    const bucket = bucketOf(ctx);
-    const there = await bucket.head(batch.key);
-    if (there) {
-      // A run before this one wrote the object and stopped before the delete: only the delete is left.
-      skippedPut = true;
-      bytes = there.size;
-      archived = Number(there.customMetadata?.count ?? batch.count);
-    } else {
-      const rows = (await ctx.runQuery(rowsRef, { id: batch._id })) as AuditEntry[] | null;
-      if (rows === null) {
-        // Another run (the cron's job and the dashboard's "archive now", or a job recovered while the first one was
-        // still alive) archived this batch between our `head` and now: its object is written and its rows are gone.
-        // Writing now would replace that object with an empty one.
-        return { batch: batch._id, key: batch.key, archived: 0, deleted: 0, more: false, skippedPut: true };
-      }
-      const body = await gzipNdjson(rows);
-      await bucket.put(batch.key, body, {
-        httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
-        customMetadata: { count: String(rows.length), firstAt: String(batch.firstAt), lastAt: String(batch.lastAt), batch: batch._id },
-      });
-      // `put` resolved: the object is written (R2 writes are atomic and strongly consistent).
-      bytes = body.byteLength;
-      archived = rows.length;
-    }
+  if (cfg?.archive === false) {
+    const r = (await ctx.runMutation(commitRef, { id: batch._id, bytes: 0 })) as { deleted: number; more: boolean };
+    return { batch: batch._id, key: null, archived: 0, deleted: r.deleted, more: r.more, skippedPut: false };
   }
-  const r = (await ctx.runMutation(commitRef, { id: batch._id, bytes })) as { deleted: number; more: boolean };
-  return { batch: batch._id, key: cfg?.archive === false ? null : batch.key, archived, deleted: r.deleted, more: r.more, skippedPut };
+  const bucket = bucketOf(ctx);
+  let prev = await bucket.head(batch.key);
+  if (prev && prev.customMetadata?.[GEN_META] === String(batch.gen)) {
+    // A run before this one wrote the object (under the current purge generation) and stopped before the delete:
+    // only the delete is left.
+    const count = prev.customMetadata?.count !== undefined ? Number(prev.customMetadata.count) : batch.count;
+    const r = (await ctx.runMutation(commitRef, { id: batch._id, bytes: prev.size, count, gen: batch.gen })) as { deleted: number; more: boolean; stale?: boolean };
+    if (!r.stale) return { batch: batch._id, key: batch.key, archived: count, deleted: r.deleted, more: r.more, skippedPut: true };
+  }
+  let writtenEtag: string | undefined;
+  const started = Date.now();
+  for (let attempt = 0; attempt < ARCHIVE_SNAPSHOT_TRIES; attempt++) {
+    if (attempt > 0) prev = await bucket.head(batch.key);
+    const read = (await ctx.runQuery(rowsRef, { id: batch._id })) as { rows: AuditEntry[]; gen: number } | null;
+    if (read === null) {
+      // Another run (the cron's job and the dashboard's "archive now", or a job recovered while the first one was
+      // still alive) archived this batch between our `head` and now: its object is written and its rows are gone.
+      // Writing now would replace that object with an empty one.
+      return { batch: batch._id, key: batch.key, archived: 0, deleted: 0, more: false, skippedPut: true };
+    }
+    const { rows, gen } = read;
+    const prevGen = prev?.customMetadata?.[GEN_META] !== undefined ? Number(prev.customMetadata[GEN_META]) : undefined;
+    if (prev && prevGen !== undefined && prevGen > gen) continue;
+    const body = await gzipNdjson(rows);
+    // A run past its publication window publishes nothing (#207): a removed archive's tombstone outlives that window
+    // (`TOMBSTONE_MS`), so no run that read its rows before the removal can create the key again once it is gone.
+    if (Date.now() - started > ARCHIVE_PUBLISH_MS) throw new EmberError("StorageError", "audit: this archive run took too long to write its batch; it stays pending and the next run archives it");
+    // Fence against a concurrent action committing a newer snapshot between our `head` and `put` (CWE-362): only
+    // overwrite the exact object we observed, or create when absent.
+    const put = (await bucket.put(batch.key, body, {
+      httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+      customMetadata: { count: String(rows.length), firstAt: String(batch.firstAt), lastAt: String(batch.lastAt), batch: batch._id, shard: ctx.shard, [GEN_META]: String(gen) },
+      onlyIf: prev?.etag !== undefined ? { etagMatches: prev.etag } : { etagDoesNotMatch: "*" },
+    })) as { etag?: string } | null;
+    // Another writer created or updated the object since our `head`: re-check before writing.
+    if (put === null) continue;
+    writtenEtag = put?.etag;
+    // `put` resolved: the object is written (R2 writes are atomic and strongly consistent).
+    const r = (await ctx.runMutation(commitRef, { id: batch._id, bytes: body.byteLength, count: rows.length, gen })) as { deleted: number; more: boolean; stale?: boolean; gone?: boolean };
+    if (r.gone) {
+      // The batch no longer exists (archived by another run, then its archive removed by a delete purge) and yet our
+      // `put` landed: a removal leaves a tombstone, so this needs the key gone for good meanwhile (#207). What we wrote
+      // is turned into a tombstone again, only if it is still ours; a failure is this run's error, never a success.
+      await dropOwnWrite(bucket, batch, ctx.shard, writtenEtag, ctx.now);
+      return { batch: batch._id, key: batch.key, archived: 0, deleted: 0, more: false, skippedPut: true };
+    }
+    // A purge ran since the read: what was just written may hold rows as they were before it. Read them again.
+    if (r.stale) continue;
+    return { batch: batch._id, key: batch.key, archived: rows.length, deleted: r.deleted, more: r.more, skippedPut: false };
+  }
+  // Purges kept moving the generation: the batch stays pending (the next run writes it again before any delete).
+  // Never issue an unguarded `delete` (another action may have committed this key meanwhile): if the batch is still
+  // pending and we wrote a stale snapshot, atomically wipe ONLY our own etag to an empty placeholder (`purgeGen: -1`)
+  // so no pre-purge plaintext stays in R2 while any concurrent commit is preserved.
+  if (writtenEtag !== undefined && (await ctx.runQuery(rowsRef, { id: batch._id })) !== null) {
+    await bucket
+      .put(batch.key, await gzipNdjson([]), {
+        httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+        customMetadata: { count: "0", firstAt: String(batch.firstAt), lastAt: String(batch.lastAt), batch: batch._id, shard: ctx.shard, [GEN_META]: "-1" },
+        onlyIf: { etagMatches: writtenEtag },
+      })
+      .catch(() => {});
+  }
+  throw new EmberError("StorageError", "audit: purges kept running while this batch was archived; it stays pending and the next run archives it");
+}
+
+/**
+ * Turns what this run wrote under a batch's key whose batch is gone into a tombstone: rewritten empty only over our
+ * own etag (the fence: never another writer's object). A write that lost (someone changed the key since) leaves it
+ * to them; a failure throws (the caller never reports success over it).
+ */
+async function dropOwnWrite(bucket: R2BucketLike, batch: Batch, shard: string, etag: string | undefined, now: number): Promise<void> {
+  if (etag === undefined) throw new EmberError("StorageError", `audit: the archive ${batch.key} of a removed batch was written without an etag; run the purge again`);
+  await bucket.put(batch.key, await gzipNdjson([]), {
+    httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+    customMetadata: { count: "0", firstAt: String(batch.firstAt), lastAt: String(batch.lastAt), batch: batch._id, shard, [GEN_META]: "-1", [REMOVING_META]: "1", [REMOVED_AT_META]: String(now) },
+    onlyIf: { etagMatches: etag },
+  });
+}
+
+/**
+ * The shard holding batch `batch` (an archive written before #207 does not name it): this one, the cron's
+ * (`config.shard`), then every shard of `config.shardKinds`, the shards the cron archives. Undefined when none has it.
+ */
+async function findOrigin(ctx: ActCtx, batch: string): Promise<string | undefined> {
+  const has = async (shard: string) => (await (shard === ctx.shard ? ctx : ctx.onShard(shard)).runQuery(hasBatchRef, { batch })) as boolean;
+  const tried = new Set<string>();
+  for (const shard of [ctx.shard, ctx.component.config?.shard ?? "global:main"]) {
+    if (tried.has(shard)) continue;
+    tried.add(shard);
+    if (await has(shard)) return shard;
+  }
+  for (const kind of ctx.component.config?.shardKinds ?? []) {
+    let cursor: string | null = null;
+    do {
+      const page: { shards: Array<{ shard: string }>; next: string | null } = await ctx.shards.list(kind, { cursor, limit: 1000 });
+      for (const s of page.shards) {
+        if (tried.has(s.shard)) continue;
+        tried.add(s.shard);
+        if (await has(s.shard)) return s.shard;
+      }
+      cursor = page.next;
+    } while (cursor);
+  }
+  return undefined;
+}
+
+/** How `redactTable` / `scrubArchives` purge a table's history: redact its fields in place, or delete its rows. */
+export type PurgeMode = "redact" | "delete";
+const vPurgeMode = v.union(v.literal("redact"), v.literal("delete"));
+export type RedactTableResult = { processed: number; redacted: number; deleted: number; cursor: string | null; done: boolean };
+/**
+ * `unreconciled`: archives this page changed whose batch row it could not update (an archive written before #207 that
+ * names no shard, its batch in none of the cron's shards, `config.shardKinds`): their dashboard rows stay stale.
+ */
+export type ScrubArchivesResult = { scanned: number; rewritten: number; removed: number; rows: number; unreconciled: number; cursor: string | null; done: boolean };
+
+/**
+ * A row's `diff` with `fields`, every blind index (`_bi_*`) and `_e2ee` past values gone: `fields` and `_bi_*` become
+ * `"[redacted]"` (their `from` / `to` kept as keys), every envelope (an `_e2ee`, or nested in a value) its summary.
+ * Null when nothing changed.
+ */
+function redactDiff(diff: unknown, fields: ReadonlySet<string>): Record<string, unknown> | null {
+  if (typeof diff !== "object" || diff === null || Array.isArray(diff)) return null;
+  const out: Record<string, unknown> = {};
+  let changed = false;
+  for (const [k, change] of Object.entries(diff as Record<string, unknown>)) {
+    let next: unknown = change;
+    if ((fields.has(k) || (isE2eeSystemField(k) && k !== "_e2ee")) && typeof change === "object" && change !== null) {
+      const c = change as { from?: unknown; to?: unknown };
+      next = { ...(Object.hasOwn(c, "from") ? { from: REDACTED } : {}), ...(Object.hasOwn(c, "to") ? { to: REDACTED } : {}) };
+    } else next = summarizeEnvelopes(change);
+    if (encodeJson(next) !== encodeJson(change)) changed = true;
+    out[k] = next;
+  }
+  return changed ? out : null;
+}
+
+/** What an archived row becomes under a purge of `table`: the same row, a redacted one, or null (deleted). */
+function purgeRow(row: AuditEntry, table: string, mode: PurgeMode, fields: ReadonlySet<string>): { row: AuditEntry | null; changed: boolean } {
+  if (row.table !== table) return { row, changed: false };
+  if (mode === "delete") return { row: null, changed: true };
+  const diff = redactDiff(row.diff, fields);
+  return diff ? { row: { ...row, diff: diff as NonNullable<AuditEntry["diff"]> }, changed: true } : { row, changed: false };
+}
+
+const archiveScrubbedRef = unsafeRef<"mutation">("lib:archiveScrubbed");
+/** `scrubArchives`' cursor: the last key it listed (`startAfter`). */
+const AFTER = "after:";
+/** An archive's scrub lease: how long it holds, how often and how many times a scrub asks again while it is taken. */
+const SCRUB_LEASE_MS = 60_000;
+const SCRUB_LEASE_WAIT_MS = 50;
+const SCRUB_LEASE_TRIES = 40;
+/** Times a scrub reads an archive again after its conditional `put` lost to another writer. */
+const SCRUB_PUT_TRIES = 5;
+/**
+ * A removed archive is a tombstone (#207): emptied (no row left) and marked (`removing`, `removedAt`), never deleted
+ * at once. A run that read its rows before the removal (and was about to publish them) then finds the key taken (its
+ * create-only or etag-matched `put` loses), also when it stops right after: nothing to recover. A later scrub deletes
+ * a tombstone older than `TOMBSTONE_MS`, far past any run's publication window (`ARCHIVE_PUBLISH_MS`).
+ */
+const REMOVING_META = "removing";
+/** An archive whose batch row a scrub could not find (it names no shard, and none of the cron's holds its batch). */
+const UNRECONCILED_META = "unreconciled";
+const REMOVED_AT_META = "removedAt";
+const TOMBSTONE_MS = DAY;
+/** How long after it starts an archive run may still write its batch's object (it fails after: the next run does). */
+const ARCHIVE_PUBLISH_MS = 10 * 60_000;
+/** Whether an archive object is a removed archive's tombstone. */
+export const isArchiveTombstone = (meta: Record<string, string> | undefined): boolean => meta?.[REMOVING_META] === "1";
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+type ScrubOne = { changed: number; rewritten: boolean; removed: boolean; unreconciled?: boolean };
+
+/**
+ * One archive under its lease: read, purge `table`'s rows, write back only over the version read (`etagMatches`). A
+ * write that loses (another scrub from another shard, a re-archived batch) reads again.
+ *
+ * The batch row (in the shard that archived it) never ends behind its object for good (CodeRabbit, #207): a rewrite
+ * updates it BEFORE the R2 write (a failed update leaves the object as it was, so the next purge lists it again and
+ * repairs both; a row ahead of its object is caught up the same way). A removal first empties the archive with the
+ * fence (marked `removing`), then removes the row, then the object: a fence that loses removes nothing (the archive
+ * that won keeps its row), and a removal stopped after the fence is finished by the next purge (the marked empty
+ * archive is listed again).
+ */
+async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: string, mode: PurgeMode, fields: ReadonlySet<string>): Promise<ScrubOne> {
+  let synced = false;
+  let unreconciled = false;
+  for (let attempt = 0; attempt < SCRUB_PUT_TRIES; attempt++) {
+    const obj = await bucket.get(key);
+    if (!obj) return { changed: 0, rewritten: false, removed: false };
+    const meta = obj.customMetadata ?? (await bucket.head(key))?.customMetadata ?? {};
+    const raw = await obj.arrayBuffer();
+    const before = (await gunzipNdjson(raw)) as AuditEntry[];
+    // The shard that archived it (its batch row): named in the metadata since #207; an archive written before has
+    // only its batch id, found among the install's shards (CodeRabbit, #207) and written into what we write back.
+    let origin: Promise<string | undefined> | undefined;
+    const originOf = () => (origin ??= meta.shard ? Promise.resolve(meta.shard) : meta.batch ? findOrigin(ctx, meta.batch) : Promise.resolve(undefined));
+    // What we write back names the shard found; one not found leaves the archive marked `unreconciled` (CodeRabbit,
+    // #207), so every later scrub tries its batch row again (and reports it) until one finds it.
+    const withOrigin = async (m: Record<string, string>): Promise<Record<string, string>> => {
+      const o = await originOf();
+      const { [UNRECONCILED_META]: _mark, ...rest } = m;
+      if (o) return rest.shard ? rest : { ...rest, shard: o };
+      return meta.batch ? { ...rest, [UNRECONCILED_META]: "1" } : rest;
+    };
+    /** The batch row updated in its shard; false when no shard holds its batch (reported, never taken as this one's). */
+    const sync = async (count: number, bytes: number, removed: boolean): Promise<boolean> => {
+      if (!meta.batch) return true;
+      const o = await originOf();
+      if (!o) {
+        unreconciled = true;
+        return false;
+      }
+      await (o === ctx.shard ? ctx : ctx.onShard(o)).runMutation(archiveScrubbedRef, { batch: meta.batch, count, bytes, removed });
+      synced = true;
+      return true;
+    };
+    /**
+     * The one rule every path that leaves an archive ends on (#207, the scrubs' races on its batch row): the row brought
+     * to the archive's CURRENT version. Head it, write the row from that version (its `count`, its size; a tombstone:
+     * removed), head it again, and repeat while another writer moved it in between (bounded). Each writer settles after
+     * its own write, so whoever wrote the archive last settles last: the row ends describing the live object, whatever
+     * the interleaving. False when no shard holds the batch (reported).
+     */
+    const settle = async (): Promise<boolean> => {
+      if (!meta.batch) return true;
+      for (let i = 0; i < SCRUB_PUT_TRIES; i++) {
+        const h = await bucket.head(key);
+        if (!h) return true;
+        const m = h.customMetadata ?? {};
+        if (!(isArchiveTombstone(m) ? await sync(0, 0, true) : await sync(Number(m.count ?? 0), h.size, false))) return false;
+        if ((await bucket.head(key))?.etag === h.etag) return true;
+      }
+      throw new EmberError("StorageError", `audit: archive ${key} kept changing while its batch row was updated; run the purge again`);
+    };
+    /** The archive's metadata rewritten over the version read (its bytes unchanged): the marker cleared, the shard named. */
+    /** Null when the archive changed since the read (the conditional write lost): the caller reads it again. */
+    const clearMark = () => withOrigin(meta).then((m) => bucket.put(key, new Uint8Array(raw), { httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" }, customMetadata: m, ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}) }));
+    const marked = meta[UNRECONCILED_META] === "1";
+    let changed = 0;
+    const after: AuditEntry[] = [];
+    for (const r of before) {
+      const x = purgeRow(r, table, mode, fields);
+      if (x.changed) changed++;
+      if (x.row) after.push(x.row);
+    }
+    // A tombstone (an archive a removal emptied and marked, #207): its batch row removed again (idempotent: the removal
+    // may have stopped before it), and, once older than `TOMBSTONE_MS`, the object deleted. The marker is only on the
+    // empty object a removal wrote: any later write (an archive run's snapshot) has its own metadata.
+    const tombstone = !before.length && isArchiveTombstone(meta);
+    // An archive that names no shard, about to have its batch row touched (it changes, or it is marked or a tombstone):
+    // its shard is found and written on it FIRST (its bytes unchanged, over the version read), and the archive read
+    // again (CodeRabbit, #207). Whatever stops this scrub after that, the archive names its shard, so every later visit
+    // compares its batch row with it and settles it (below); the row of a removed archive could not be found again.
+    if (!meta.shard && meta.batch && (changed || marked || tombstone) && (await originOf())) {
+      await bucket.put(key, new Uint8Array(raw), { httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" }, customMetadata: await withOrigin(meta), ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}) });
+      continue;
+    }
+    if (tombstone) {
+      // A tombstone whose shard could not be found: kept and reported until a scrub finds it.
+      if (!meta.shard && meta.batch) {
+        unreconciled = true;
+        return { changed: 0, rewritten: false, removed: false, unreconciled: true };
+      }
+      // Never deleted before its batch row is: an unreconciled tombstone stays (and is reported) until a scrub finds it.
+      if (!(await sync(0, 0, true))) return { changed: 0, rewritten: false, removed: false, unreconciled: true };
+      const at = Number(meta[REMOVED_AT_META]);
+      if (bucket.delete && Number.isFinite(at) && ctx.now - at > TOMBSTONE_MS) await bucket.delete(key);
+      return { changed: 0, rewritten: false, removed: false };
+    }
+    if (!changed) {
+      // A write of ours lost and the winner left nothing to purge: the row follows the object as it is now.
+      if (synced) await settle();
+      // An archive whose batch row an earlier scrub could not find (`unreconciled`): tried again, reported until found.
+      else if (marked) {
+        if (!(await settle())) return { changed: 0, rewritten: false, removed: false, unreconciled: true };
+        // The mark cleared only over the version read; another scrub changed it meanwhile: read it again.
+        if ((await clearMark()) === null) continue;
+      }
+      // Any other archive this scrub visits: its batch row is compared with the object (one read in the shard that
+      // archived it) and settled when they differ (CodeRabbit, #207). A scrub that stopped between its R2 write and
+      // its settle, or a settle another scrub overwrote meanwhile, is repaired by the next pass, no marker needed.
+      // Best effort (CodeRabbit, #207): this archive needs no purge, so its shard being out of reach never stops the scrub
+      // of the next ones; the check is reported (`unreconciled`) and done again by the next scrub.
+      else if (meta.batch && meta.shard) {
+        try {
+          const row = (await (meta.shard === ctx.shard ? ctx : ctx.onShard(meta.shard)).runQuery(batchInfoRef, { batch: meta.batch })) as { count: number; bytes?: number } | null;
+          if (row && (row.count !== before.length || row.bytes !== raw.byteLength)) await settle();
+        } catch (e) {
+          console.error(`audit: the batch row of archive ${key} (shard ${meta.shard}) could not be checked; the next scrub checks it again`, e);
+          return { changed: 0, rewritten: false, removed: false, unreconciled: true };
+        }
+      }
+      return { changed: 0, rewritten: false, removed: false };
+    }
+    const removed = !after.length && !!bucket.delete;
+    if (removed) {
+      // The tombstone, written only over the version read (`etagMatches`): a concurrent rewrite that wins keeps its
+      // archive, and its batch row with it (the row is removed only once the tombstone holds, CodeRabbit #207). It is
+      // never deleted now: see `REMOVING_META` (a run about to publish the rows it read before cannot recreate the key).
+      const tomb = await bucket.put(key, await gzipNdjson([]), {
+        httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+        customMetadata: await withOrigin({ ...meta, count: "0", [REMOVING_META]: "1", [REMOVED_AT_META]: String(ctx.now) }),
+        ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}),
+      });
+      if (tomb === null) continue;
+      // Emptied (no plaintext left) and marked: if this update fails, the next purge lists the tombstone and does it.
+      await settle();
+    } else {
+      const body = await gzipNdjson(after);
+      await sync(after.length, body.byteLength, false);
+      const put = await bucket.put(key, body, {
+        httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+        customMetadata: await withOrigin({ ...meta, count: String(after.length) }),
+        ...(obj.etag !== undefined ? { onlyIf: { etagMatches: obj.etag } } : {}),
+      });
+      // R2 resolves a conditional put that lost to `null`: someone wrote this archive since the read. Read it again.
+      if (put === null) continue;
+      // The row was written before the archive (a failure between them leaves the archive to the next run); it is
+      // settled now against what the archive is after our write and whatever wrote it since.
+      await settle();
+    }
+    return { changed, rewritten: !removed, removed, ...(unreconciled ? { unreconciled } : {}) };
+  }
+  throw new EmberError("StorageError", `audit: archive ${key} kept changing while it was scrubbed; run the purge again`);
 }
 
 export const functions = {
@@ -303,7 +635,8 @@ export const functions = {
       handler: async (ctx, a) => {
         const page = await bucketOf(ctx).list({ prefix: `${prefixOf(ctx)}/`, limit: Math.max(1, Math.min(1000, Math.floor(a.limit ?? 100))), include: ["customMetadata"], ...(a.cursor ? { cursor: a.cursor } : {}) });
         return {
-          objects: page.objects.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded.getTime(), count: Number(o.customMetadata?.count ?? 0), firstAt: Number(o.customMetadata?.firstAt ?? 0), lastAt: Number(o.customMetadata?.lastAt ?? 0) })),
+          // A removed archive's tombstone (#207) is no archive: left out.
+          objects: page.objects.filter((o) => !isArchiveTombstone(o.customMetadata)).map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded.getTime(), count: Number(o.customMetadata?.count ?? 0), firstAt: Number(o.customMetadata?.firstAt ?? 0), lastAt: Number(o.customMetadata?.lastAt ?? 0) })),
           cursor: page.truncated ? (page.cursor ?? null) : null,
         };
       },
@@ -338,8 +671,9 @@ export const functions = {
     claim: internalMutation({
       args: { cutoff: v.number(), limit: v.number() },
       handler: (ctx, a) => {
+        const gen = purgeGenOf(ctx);
         const pending = ctx.db.query("batches").withIndex("by_state", (q) => q.eq("state", "pending")).first();
-        if (pending) return { _id: pending._id, key: pending.key, count: pending.count, firstAt: pending.firstAt, lastAt: pending.lastAt };
+        if (pending) return { _id: pending._id, key: pending.key, count: pending.count, firstAt: pending.firstAt, lastAt: pending.lastAt, gen };
         const rows = ctx.db.query("entries").withIndex("by_at", (q) => q.lt("at", a.cutoff)).take(a.limit);
         if (!rows.length) return null;
         const first = rows[0]!;
@@ -347,24 +681,35 @@ export const functions = {
         const name = `${first.at}-${Math.floor(ctx.random() * 0xffffffff).toString(16).padStart(8, "0")}`;
         const key = archiveKey(prefixOf(ctx), first.at, name);
         const id = ctx.db.insert("batches", { key, state: "pending", ids: rows.map((r) => r._id), count: rows.length, firstAt: first.at, lastAt: last.at, cutoff: a.cutoff, at: ctx.now });
-        return { _id: id, key, count: rows.length, firstAt: first.at, lastAt: last.at };
+        return { _id: id, key, count: rows.length, firstAt: first.at, lastAt: last.at, gen };
       },
     }),
-    /** The rows of a pending batch, oldest first; null once it is archived (or gone): there is nothing to write. */
+    /**
+     * The rows of a pending batch, oldest first, and the purge generation they were read under; null once it is
+     * archived (or gone): there is nothing to write.
+     */
     batchRows: internalQuery({
       args: { id: v.id("batches") },
       handler: (ctx, a) => {
         const b = ctx.db.get(a.id);
         if (!b || b.state !== "pending") return null;
-        return (b.ids ?? []).map((id) => ctx.db.get(id as GenericId<"entries">)).filter((r) => r !== null);
+        return { rows: (b.ids ?? []).map((id) => ctx.db.get(id as GenericId<"entries">)).filter((r) => r !== null), gen: purgeGenOf(ctx) };
       },
     }),
-    /** Deletes a batch's rows once its object exists; idempotent (a batch already archived does nothing). */
+    /**
+     * Deletes a batch's rows once its object exists; idempotent (a batch already archived does nothing). `gen`: the
+     * purge generation the object's rows were read under; another one now (a purge ran since) deletes nothing and
+     * answers `stale` (#207). A batch that no longer exists answers `gone` (#207): what the caller just wrote under its
+     * key archives nothing (the batch's archive was removed by a purge) and is removed again.
+     */
     commit: internalMutation({
-      args: { id: v.id("batches"), bytes: v.number() },
+      args: { id: v.id("batches"), bytes: v.number(), count: v.optional(v.number()), gen: v.optional(v.number()) },
       handler: (ctx, a) => {
         const b = ctx.db.get(a.id);
-        if (!b || b.state !== "pending") return { deleted: 0, more: false };
+        // Gone: archived by another run, then removed with its object by a delete purge (`archiveScrubbed`).
+        if (!b) return { deleted: 0, more: false, gone: true };
+        if (b.state !== "pending") return { deleted: 0, more: false };
+        if (a.gen !== undefined && a.gen !== purgeGenOf(ctx)) return { deleted: 0, more: false, stale: true };
         let deleted = 0;
         for (const id of b.ids ?? []) {
           const eid = id as GenericId<"entries">;
@@ -372,10 +717,177 @@ export const functions = {
           ctx.db.delete(eid);
           deleted++;
         }
-        ctx.db.patch(a.id, { state: "archived", ids: undefined, archivedAt: ctx.now, bytes: a.bytes });
+        ctx.db.patch(a.id, { state: "archived", ids: undefined, archivedAt: ctx.now, bytes: a.bytes, ...(a.count !== undefined ? { count: a.count } : {}) });
         const more = ctx.db.query("entries").withIndex("by_at", (q) => q.lt("at", b.cutoff)).first() !== null;
         if (more) ctx.scheduler.runAfter(0, archiveRef, {});
         return { deleted, more };
+      },
+    }),
+    /**
+     * Purges one batch of this shard's history of `table` (#203: what `ember e2ee migrate --purge-audit` runs once a
+     * table is encrypted, so its plaintext from before is not kept here): rows read through `by_table_doc` from
+     * `cursor`, at most `limit` (default and maximum `MAX_BATCH_SIZE`). `"redact"`: each row's `diff` loses `fields`
+     * and every `_bi_*` (`"[redacted]"`) and keeps envelopes only as their summary (`_e2ee` included); `"delete"`: the
+     * rows go. Call again with `cursor` until `done`. Archives in R2 are `scrubArchives`'.
+     */
+    redactTable: mutation({
+      args: { table: v.string(), mode: vPurgeMode, fields: v.optional(v.array(v.string())), cursor: v.optional(v.union(v.string(), v.null())), limit: v.optional(v.number()) },
+      handler: (ctx, a): RedactTableResult => {
+        if (!a.table) throw new EmberError("ValidationError", "audit: redactTable needs a table (app events have none)");
+        const numItems = Math.max(1, Math.min(MAX_BATCH_SIZE, Math.floor(a.limit ?? MAX_BATCH_SIZE)));
+        const fields = new Set(a.fields ?? []);
+        const page = ctx.db
+          .query("entries")
+          .withIndex("by_table_doc", (q) => q.eq("table", a.table))
+          .paginate({ numItems, cursor: a.cursor ?? null });
+        let redacted = 0;
+        let deleted = 0;
+        for (const row of page.page) {
+          if (a.mode === "delete") {
+            ctx.db.delete(row._id);
+            deleted++;
+            continue;
+          }
+          const diff = redactDiff(row.diff, fields);
+          if (!diff) continue;
+          ctx.db.patch(row._id, { diff });
+          redacted++;
+        }
+        // A row changed: an archive snapshot read before this commit is stale (`commit` refuses it, #207).
+        if (redacted + deleted) {
+          const p = ctx.db.query("purges").first();
+          if (p) ctx.db.patch(p._id, { gen: p.gen + 1 });
+          else ctx.db.insert("purges", { gen: 1 });
+        }
+        return { processed: page.page.length, redacted, deleted, cursor: page.isDone ? null : page.continueCursor, done: page.isDone };
+      },
+    }),
+    /**
+     * The R2 side of `redactTable`: one page (`limit` objects, default 20, at most 100) of this install's archives
+     * from `cursor`. An archive holding rows of `table` is rewritten with them redacted (or without them, `"delete"`;
+     * an archive left with no row is removed when the bucket can, else rewritten empty), its metadata (`count`) and
+     * its batch's (`count`, `bytes`, in the shard that archived it) updated. Run `redactTable` on every shard first,
+     * so the cron never archives an unpurged row after this pass. Call again with `cursor` until `done`.
+     */
+    scrubArchives: action({
+      args: { table: v.string(), mode: vPurgeMode, fields: v.optional(v.array(v.string())), cursor: v.optional(v.union(v.string(), v.null())), limit: v.optional(v.number()) },
+      handler: async (ctx, a): Promise<ScrubArchivesResult> => {
+        if (!a.table) throw new EmberError("ValidationError", "audit: scrubArchives needs a table (app events have none)");
+        const bucket = bucketOf(ctx);
+        const fields = new Set(a.fields ?? []);
+        // Paged by key (`after:<last key>` → `startAfter`), never by R2's own cursor: removing an emptied archive below
+        // must not shift a later one out of the next page (an archive skipped would keep its plaintext). `after:`
+        // alone: from the first key.
+        const after = a.cursor?.startsWith(AFTER) ? a.cursor.slice(AFTER.length) : undefined;
+        const page = await bucket.list({ prefix: `${prefixOf(ctx)}/`, limit: Math.max(1, Math.min(100, Math.floor(a.limit ?? 20))), include: ["customMetadata", "httpMetadata"], ...(after ? { startAfter: after } : after === undefined && a.cursor ? { cursor: a.cursor } : {}) });
+        let rewritten = 0;
+        let removed = 0;
+        let rows = 0;
+        let unreconciled = 0;
+        let scanned = 0;
+        /** The last key this call went through (its resume point when it stops early). */
+        let last: string | undefined = after || undefined;
+        const owner = crypto.randomUUID();
+        for (const o of page.objects) {
+          // #207: one scrub at a time per archive (two purges of different tables over one mixed archive would each
+          // write back their own redaction over the original, and the last one would bring the other's plaintext back).
+          let held = false;
+          for (let i = 0; i < SCRUB_LEASE_TRIES && !held; i++) {
+            held = (await ctx.runMutation(scrubLockRef, { key: o.key, owner, ttlMs: SCRUB_LEASE_MS })) as boolean;
+            if (!held) await sleep(SCRUB_LEASE_WAIT_MS);
+          }
+          // Still taken: stop before it (not done); the caller calls again from here.
+          if (!held) return { scanned, rewritten, removed, rows, unreconciled, cursor: `${AFTER}${last ?? ""}`, done: false };
+          try {
+            const r = await scrubOne(ctx, bucket, o.key, a.table, a.mode, fields);
+            rows += r.changed;
+            if (r.unreconciled) unreconciled++;
+            if (r.removed) removed++;
+            else if (r.rewritten) rewritten++;
+          } finally {
+            await ctx.runMutation(scrubUnlockRef, { key: o.key, owner });
+          }
+          scanned++;
+          last = o.key;
+        }
+        const end = page.objects.at(-1)?.key;
+        // A truncated page without a key (R2 may return none with `include`): its own cursor, nothing was removed.
+        const cursor = !page.truncated ? null : end !== undefined ? `${AFTER}${end}` : (page.cursor ?? null);
+        return { scanned, rewritten, removed, rows, unreconciled, cursor, done: !page.truncated };
+      },
+    }),
+    /**
+     * Archives this shard's pending batch again under its current purge generation (CodeRabbit, #207): what a purge
+     * runs once the shard's rows are purged (`redactTable` done) and before `scrubArchives`. An archive run that read
+     * the batch's rows before the purge may still hold them (in clear) and publish them after the scrub went by; once
+     * the batch's object is written from the purged rows and the batch committed, that run's conditional `put`
+     * (create-only, or over the version it saw) can no longer land, and its stale `commit` deletes nothing. No pending
+     * batch (or `archive: false`): nothing to do.
+     */
+    settlePending: action({
+      args: {},
+      handler: async (ctx): Promise<{ settled: boolean }> => {
+        if (ctx.component.config?.archive === false) return { settled: false };
+        if (!(await ctx.runQuery(pendingRef, {}))) return { settled: false };
+        await archiveOnce(ctx);
+        return { settled: true };
+      },
+    }),
+    /** An archived batch's `count` and `bytes` (`scrubArchives` comparing it with its archive), or null. */
+    batchInfo: internalQuery({
+      args: { batch: v.string() },
+      handler: (ctx, a): { count: number; bytes?: number } | null => {
+        const id = ctx.db.normalizeId("batches", a.batch);
+        const b = id ? ctx.db.get(id) : null;
+        return b && b.state === "archived" ? { count: b.count, ...(b.bytes !== undefined ? { bytes: b.bytes } : {}) } : null;
+      },
+    }),
+    /** Whether this shard holds batch row `batch` (`scrubArchives` finding the shard of an archive that names none). */
+    hasBatch: internalQuery({
+      args: { batch: v.string() },
+      handler: (ctx, a): boolean => {
+        const id = ctx.db.normalizeId("batches", a.batch);
+        return id !== null && ctx.db.get(id) !== null;
+      },
+    }),
+    /** Whether this shard has a pending archive batch. */
+    hasPending: internalQuery({
+      args: {},
+      handler: (ctx): boolean => ctx.db.query("batches").withIndex("by_state", (q) => q.eq("state", "pending")).first() !== null,
+    }),
+    /** Takes (or renews) `scrubArchives`' lease on one archive for `owner`; false while another scrub holds it. */
+    scrubLock: internalMutation({
+      args: { key: v.string(), owner: v.string(), ttlMs: v.number() },
+      handler: (ctx, a): boolean => {
+        const l = ctx.db.query("scrubLocks").withIndex("by_key", (q) => q.eq("key", a.key)).first();
+        if (l && l.owner !== a.owner && l.until > ctx.now) return false;
+        if (l) ctx.db.patch(l._id, { owner: a.owner, until: ctx.now + a.ttlMs });
+        else ctx.db.insert("scrubLocks", { key: a.key, owner: a.owner, until: ctx.now + a.ttlMs });
+        return true;
+      },
+    }),
+    /** Releases `owner`'s lease on one archive (another owner's is left alone). */
+    scrubUnlock: internalMutation({
+      args: { key: v.string(), owner: v.string() },
+      handler: (ctx, a): null => {
+        const l = ctx.db.query("scrubLocks").withIndex("by_key", (q) => q.eq("key", a.key)).first();
+        if (l && l.owner === a.owner) ctx.db.delete(l._id);
+        return null;
+      },
+    }),
+    /**
+     * An archive `scrubArchives` is about to rewrite (or remove): its batch row, when this shard archived it. Called
+     * before the R2 change and again after a write that lost, so it is idempotent (#207).
+     */
+    archiveScrubbed: internalMutation({
+      args: { batch: v.string(), count: v.number(), bytes: v.number(), removed: v.boolean() },
+      handler: (ctx, a) => {
+        const id = ctx.db.normalizeId("batches", a.batch);
+        const b = id ? ctx.db.get(id) : null;
+        if (!b || b.state !== "archived") return false;
+        if (a.removed) ctx.db.delete(b._id);
+        else ctx.db.patch(b._id, { count: a.count, bytes: a.bytes });
+        return true;
       },
     }),
     /** One archive's rows (`offset`/`limit`, at most 500): for the dashboard and admin tooling only. */

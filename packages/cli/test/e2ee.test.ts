@@ -285,6 +285,13 @@ describe("ember e2ee", () => {
     // A revocation acts on every document: without --all-documents a current-epoch document would keep the grant.
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, revoke: ["g1"] })).rejects.toThrow(/--revoke needs --direction rekey --all-documents/);
     await expect(e2eeMigrate({ ...o, table: "notes", direction: "upgrade-pq", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, revoke: ["g1"] })).rejects.toThrow(/--revoke needs --direction rekey --all-documents/);
+    // #203 (N3): one grant dropped by gid, on any client re-seal, without --all-documents.
+    seen.length = 0;
+    await e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, dropGrant: ["g7, g8"] });
+    expect(seen[0]).toMatchObject({ grants: { drop: ["g7", "g8"] } });
+    expect((seen[0]!.grants as { revoke?: unknown }).revoke).toBeUndefined();
+    for (const dropGrant of [[","], [""], ["g1,"]]) await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, dropGrant })).rejects.toThrow(/--drop-grant takes grant ids/);
+    for (const direction of ["encrypt", "decrypt"] as const) await expect(e2eeMigrate({ ...o, table: "notes", direction, keyFile, noKt: true, minHead: "1:42", yes: true, e2ee: fake, dropGrant: ["g1"] })).rejects.toThrow(/--drop-grant is for a client-side re-seal/);
     // Without --witness no device grant can be checked: dropping them all is said out loud.
     expect(warned.some((l) => /^warning: --drop-unreachable-grants without --witness drops EVERY grant a device signed/.test(l))).toBe(true);
     // Dropping grants takes the table name as its typed confirmation.
@@ -300,6 +307,160 @@ describe("ember e2ee", () => {
     await e2eeMigrate({ ...o, table: "diary", direction: "rekey", keyFile, noKt: true, minHead: "1:1", yes: true, e2ee: fake, userField: "owner" });
     expect((seen[0]!.userScope as (d: object) => string)({ owner: "u_1" })).toBe("user:u_1");
     expect(seen[0]!.blindIndexes).toEqual({ t: { field: "text", normalize: "exact" } });
+  });
+
+  it("--purge-audit (#203): once encrypt is done, the audit log of each shard, then the R2 archives once", async () => {
+    const withPurge = { ...manifest, functions: [...manifest.functions, { name: "e2eeMigrate:purgeAudit", type: "action", visibility: "internal" }] };
+    const p = project(withPurge);
+    const r = runner();
+    const purges: Array<{ shard: string; args: Record<string, unknown> }> = [];
+    /** What global:main's own shard catalog (`GET /api/_ember/shards`) lists; null: it answers HTTP 500. */
+    let runtimeCatalog: string[] | null = ["org:a", "org:b"];
+    const fetchImpl = (async (input: string, init?: RequestInit) => {
+      if (String(input).includes("/api/_ember/shards")) {
+        return runtimeCatalog ? new Response(JSON.stringify({ ok: true, shards: runtimeCatalog.map((shard) => ({ shard })), next: null }), { status: 200 }) : new Response(JSON.stringify({ ok: false, error: { message: "down" } }), { status: 500 });
+      }
+      const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
+      if (body.fn !== "e2eeMigrate:purgeAudit") return r.fetch(input, init);
+      purges.push({ shard: body.shard, args: body.args });
+      // Two pages each: a cursor, then done.
+      const first = body.args.cursor === null;
+      return new Response(encodeJson({ ok: true, value: { done: !first, cursor: first ? "c1" : null, processed: 2, rows: 3, ...(body.args.archives ? { unreconciled: 1 } : {}) } }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const lines: string[] = [];
+    const o = { url: "http://127.0.0.1:8787", adminToken: "tok", project: p, fetch: fetchImpl, log: (l: string) => lines.push(l), all: true, catalog: async () => ["org:a", "org:b"] };
+    // The server side needs --wait (the purge runs once the job is done); only encrypt; only with the app's purgeAudit.
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "encrypt", purgeAudit: "redact" })).rejects.toThrow(/needs --wait/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "rekey", purgeAudit: "redact" })).rejects.toThrow(/--purge-audit is for --direction encrypt/);
+    await expect(e2eeMigrate({ ...o, table: "notes", direction: "encrypt", wait: true, purgeAudit: "nope" as never })).rejects.toThrow(/redact or delete/);
+    await expect(e2eeMigrate({ ...o, project: project(), table: "notes", direction: "encrypt", wait: true, purgeAudit: "redact" })).rejects.toThrow(/exports no purgeAudit/);
+    expect(purges).toEqual([]);
+    const outs = await e2eeMigrate({ ...o, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "redact" });
+    expect(outs.map((x) => [x.shard, x.job?.state, x.error])).toEqual([["org:a", "done", undefined], ["org:b", "done", undefined]]);
+    expect(purges.map((x) => [x.shard, x.args.archives ?? false, x.args.cursor])).toEqual([
+      ["org:a", false, null],
+      ["org:a", false, "c1"],
+      ["org:b", false, null],
+      ["org:b", false, "c1"],
+      ["org:a", true, null],
+      ["org:a", true, "c1"],
+    ]);
+    expect(purges.every((x) => x.args.table === "notes" && x.args.mode === "redact")).toBe(true);
+    expect(lines).toContain("  org:a: audit log: 4 row(s) of notes redacted where they held plaintext");
+    expect(lines).toContain("  audit archives (R2): 6 row(s) of notes redacted");
+    // Archives scrubbed whose batch rows the scrub could not find are said out loud (#207).
+    expect(lines).toContain("warning: 2 archive(s) from before this release name no shard and their batch is in none of the audit cron's shards (config.shardKinds): scrubbed, but their dashboard rows keep the old count");
+
+    // A shard whose job vanished (status: null, no error) is left alone, not failed; a shard whose job is not done fails,
+    // and any failed shard prevents scrubbing the shared R2 archive prefix (so plaintext on that shard is not archived after).
+    const r2 = runner();
+    const purged: Array<{ shard: string; archives: boolean }> = [];
+    const vanishing = (async (input: string, init?: RequestInit) => {
+      const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
+      if (body.fn === "e2eeMigrate:purgeAudit") {
+        purged.push({ shard: body.shard, archives: Boolean(body.args.archives) });
+        return new Response(encodeJson({ ok: true, value: { done: true, cursor: null, processed: 0, rows: 0 } }), { status: 200 });
+      }
+      if (body.fn === "e2eeMigrate:status" && body.shard === "org:b") return new Response(encodeJson({ ok: true, value: null }), { status: 200 });
+      if (body.fn === "e2eeMigrate:status" && body.shard === "org:c") return new Response(encodeJson({ ok: true, value: { ...r2.jobs.get("org:c/notes:encrypt")!, state: "paused" } }), { status: 200 });
+      return r2.fetch(input, init);
+    }) as unknown as typeof fetch;
+    lines.length = 0;
+    const outs2 = await e2eeMigrate({ ...o, fetch: vanishing, catalog: async () => ["org:a", "org:b", "org:c"], table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "redact" });
+    expect(outs2.map((x) => [x.shard, x.job?.state ?? null, x.error])).toEqual([
+      ["org:a", "done", undefined],
+      ["org:b", null, undefined],
+      ["org:c", "paused", "audit not purged: the job is paused (run again once it is done)"],
+    ]);
+    expect(lines).toContain("  org:b: no job, audit log left alone");
+    expect(lines).toContain("  audit archives (R2): skipped because one or more shards failed (re-run once every shard succeeds)");
+    expect(purged).toEqual([{ shard: "org:a", archives: false }]);
+
+    // If a shard's audit purge fails, R2 archive scrubbing is skipped as well (and JSON output stays valid JSON).
+    const r3 = runner();
+    const purged3: Array<{ shard: string; archives: boolean }> = [];
+    const failingPurge = (async (input: string, init?: RequestInit) => {
+      const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
+      if (body.fn === "e2eeMigrate:purgeAudit") {
+        purged3.push({ shard: body.shard, archives: Boolean(body.args.archives) });
+        if (body.shard === "org:b") return new Response(encodeJson({ ok: false, error: { code: "Internal", message: "shard b purge broke" } }), { status: 500 });
+        return new Response(encodeJson({ ok: true, value: { done: true, cursor: null, processed: 1, rows: 0 } }), { status: 200 });
+      }
+      return r3.fetch(input, init);
+    }) as unknown as typeof fetch;
+    lines.length = 0;
+    const outs3 = await e2eeMigrate({ ...o, json: true, fetch: failingPurge, catalog: async () => ["org:a", "org:b"], table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "redact" });
+    expect(outs3.map((x) => [x.shard, x.job?.state, x.error])).toEqual([
+      ["org:a", "done", undefined],
+      ["org:b", "done", "audit purge: shard b purge broke"],
+    ]);
+    expect(purged3).toEqual([
+      { shard: "org:a", archives: false },
+      { shard: "org:b", archives: false },
+    ]);
+    expect(JSON.parse(lines[0]!)).toEqual(outs3);
+
+    // #207: the archives hold every shard's history: a --shard run (or --all --kind) purges its shard only, never the
+    // archives by table name (another shard's archived rows were neither checked nor purged).
+    purges.length = 0;
+    lines.length = 0;
+    const one = await e2eeMigrate({ ...o, all: false, shard: "org:a", table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+    expect(one.map((x) => [x.shard, x.error])).toEqual([["org:a", undefined]]);
+    expect(purges.map((x) => [x.shard, x.args.archives ?? false])).toEqual([
+      ["org:a", false],
+      ["org:a", false],
+    ]);
+    expect(lines.some((l) => l.startsWith("  audit archives (R2): not scrubbed: they hold every shard's history; run with --all (no --kind)"))).toBe(true);
+    purges.length = 0;
+    await e2eeMigrate({ ...o, kind: "org", table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+    expect(purges.some((x) => x.args.archives)).toBe(false);
+
+    // #207: global:main's own catalog names a shard the registry missed (never checked nor purged): no archive scrub.
+    // Nor when that catalog cannot be read (fail closed).
+    for (const [cat, why] of [
+      [["org:a", "org:b", "org:z"], "global:main's shard catalog lists 1 shard(s) the registry did not (org:z): run again once the registry lists them"],
+      [null, "global:main's shard catalog could not be read"],
+    ] as const) {
+      runtimeCatalog = cat ? [...cat] : null;
+      purges.length = 0;
+      lines.length = 0;
+      const outs5 = await e2eeMigrate({ ...o, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+      expect(purges.filter((x) => !x.args.archives)).toHaveLength(4);
+      expect(purges.some((x) => x.args.archives)).toBe(false);
+      expect(lines.some((l) => l.startsWith(`  audit archives (R2): not scrubbed: ${why}`))).toBe(true);
+      // An install-wide purge that could not finish says so in its outcomes (`--json` included): a non-zero exit.
+      expect(outs5[0]!.error).toMatch(new RegExp(`^audit archives \\(R2\\) not scrubbed: ${why.slice(0, 30).replace(/[()]/g, "\\$&")}`));
+      expect(outs5.slice(1).every((x) => !x.error)).toBe(true);
+      expect(e2eeExitCode(outs5, "migrate")).toBe(1);
+      lines.length = 0;
+      const json = await e2eeMigrate({ ...o, json: true, table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "delete" });
+      expect(JSON.parse(lines[0]!)[0].error).toMatch(/^audit archives \(R2\) not scrubbed: /);
+      expect(e2eeExitCode(json, "migrate")).toBe(1);
+    }
+    // A --shard run skips the archives by design: not an error.
+    expect(one[0]!.error).toBeUndefined();
+    runtimeCatalog = ["org:a", "org:b"];
+
+    // A page that is not done without a cursor is an error on its shard, never read as the end of the purge.
+    const r4 = runner();
+    const noCursor = (async (input: string, init?: RequestInit) => {
+      const body = decodeJson(String(init?.body)) as { fn: string; args: Record<string, unknown>; shard: string };
+      if (body.fn === "e2eeMigrate:purgeAudit") return new Response(encodeJson({ ok: true, value: { done: false, cursor: null, processed: 1 } }), { status: 200 });
+      return r4.fetch(input, init);
+    }) as unknown as typeof fetch;
+    const outs4 = await e2eeMigrate({ ...o, fetch: noCursor, catalog: async () => ["org:a"], table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "redact" });
+    expect(outs4[0]!.error).toBe("audit purge: the purge of notes is not done but returned no cursor: run again");
+    // Nor a cursor that never moves (#207): a few tries, then an error naming it.
+    let stuckCalls = 0;
+    const r5 = runner();
+    const stuckFetch = (async (input: string, init?: RequestInit) => {
+      if ((decodeJson(String(init?.body)) as { fn: string }).fn !== "e2eeMigrate:purgeAudit") return r5.fetch(input, init);
+      stuckCalls++;
+      return new Response(encodeJson({ ok: true, value: { done: false, cursor: "c1", processed: 0 } }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const outs6 = await e2eeMigrate({ ...o, fetch: stuckFetch, catalog: async () => ["org:a"], table: "notes", direction: "encrypt", wait: true, pollMs: 1, purgeAudit: "redact" });
+    expect(outs6[0]!.error).toBe('audit purge: the purge of notes did not advance past "c1" (another purge holds it?): run again');
+    expect(stuckCalls).toBe(7);
   });
 
   it("an empty --key-file is refused, never read as \"no key file\" (which would start the server-side encrypt)", async () => {

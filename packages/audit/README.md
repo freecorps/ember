@@ -65,8 +65,41 @@ auditTriggers(components.audit, { tables: { messages: true, outbox: e2eeAuditRed
 > **History from before sealing stays.** Rows written before a table was declared `.e2ee()`, before its documents were
 > sealed (PR 7's migration seals documents that were in clear) or before this version keep the plaintext values they
 > recorded, in the shard **and in the R2 archives** (gzip NDJSON, kept as long as your bucket keeps them). Redaction
-> applies to new rows only. Purge or rewrite them yourself if that matters (delete the archive objects, and the rows
-> by `table`); a purge on migration is a follow-up of PR 7 (`ember e2ee migrate`).
+> applies to new rows only. Purge them when the table is encrypted:
+> `ember e2ee migrate --direction encrypt --purge-audit redact|delete` (give `E2eeMigrations` the log:
+> `new E2eeMigrations(components.e2ee, { ..., audit: components.audit.lib })`), or from your own action:
+>
+> ```ts
+> // In each shard that holds the table's history (this call purges the shard it runs on):
+> await new Audit(components.audit).purgeTable(ctx, { table: "messages", mode: "redact", fields: ["subject", "body"] });
+> // Then once, only after that call succeeded on EVERY shard (the archives hold every shard's history):
+> await new Audit(components.audit).purgeTable(ctx, { table: "messages", mode: "redact", fields: ["subject", "body"], archives: true });
+> ```
+>
+> `"redact"` replaces `fields` and every `_bi_*` with `"[redacted]"` and keeps envelopes only as their summary;
+> `"delete"` removes the table's rows. It runs on the shard you call it on (`lib.redactTable`, batches of up to 1500,
+> then `lib.settlePending`: the shard's pending archive batch is written again from the purged rows), then, with
+> `archives: true`, over the install's R2 archives (`lib.scrubArchives`: each archive holding the table's rows is
+> rewritten, or removed when it is left empty and the bucket has `delete`: emptied into a tombstone, which `archives`
+> does not list and a scrub a day later deletes). Purge every shard before the archives:
+> `archives: true` belongs only in the call made once every shard's purge succeeded (a shard still holding plaintext
+> rows would archive them later, after the scrub).
+>
+> Purges and archiving run safely side by side: an archive written from rows read before a purge of its shard is
+> written again from the purged rows before they are deleted (the purge generation, `purgeGen` in the object's
+> metadata), and two purges of different tables over one archive take turns (a lease per archive, and R2's
+> conditional `put` on the etag read, so neither brings back what the other removed). Every archive write has its own
+> bytes (a nonce in the gzip header), so an etag names one write even for the same rows. A removed archive stays a
+> tombstone for a day, and an archive run writes its batch only within 10 minutes of starting: a run that read rows
+> before a removal can never create the key again, even if it stops right after its write. A purge also writes the
+> shard's pending batch again from the purged rows (`lib.settlePending`) before the archives are scrubbed. An archive
+> written before this release names no shard: the scrub looks for its batch in this shard, the cron's and every shard
+> of `shardKinds`, and writes the shard it finds back; one it cannot find is still scrubbed, marked and counted
+> in `unreconciled` by every later scrub (a tombstone among them kept) until one finds its batch (add its shard kind
+> to `shardKinds`, or run the scrub on that shard). A batch row is updated before its archive is rewritten (and removed once its tombstone is written; the next scrub of a
+> tombstone removes it again), so a failed update leaves the archive for the next run. Every scrub also compares the batch row of each archive it
+> visits with the archive (one read in the shard that archived it) and brings it up to date when they differ; an
+> archive that names no shard gets the shard it was found in written on it before its batch row is touched.
 
 ## Reading
 

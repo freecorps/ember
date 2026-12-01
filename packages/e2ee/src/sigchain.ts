@@ -80,6 +80,12 @@ export type UserEvent =
   | { type: "init"; masterKey: SignatureKey; userKey: KemKey; assertion?: IdpAssertion }
   | { type: "add_device"; deviceId: string; signingKey: SignatureKey; encKey?: KemKey; name?: string }
   | { type: "revoke_device"; deviceId: string }
+  /**
+   * Binds an active device's push public key (65-byte uncompressed P-256, `0x04 ‖ X ‖ Y`: the HPKE key
+   * `@freecorps/ember-push` seals notifications to) to the chain (#203). Signed by the Master Identity Key; the latest
+   * one per device holds; a revoked device's key goes with it. `verifiedPushKeys` / `pushKeyVerifier` read it.
+   */
+  | { type: "set_push_key"; deviceId: string; pushKey: Uint8Array }
   | { type: "rotate_user_key"; userKey: KemKey; keyVersion: number }
   | { type: "upgrade_pq"; masterKey: SignatureKey; userKey: KemKey; keyVersion: number }
   | { type: "recovery_reset"; masterKey: SignatureKey; userKey: KemKey; replaces: ChainRef; assertion?: IdpAssertion };
@@ -135,6 +141,7 @@ const USER_EVENTS: Readonly<Record<UserEventType, Fields>> = {
   init: [["masterKey", "sigKey"], ["userKey", "kemKey"], ["assertion", { opt: ASSERTION }]],
   add_device: [["deviceId", "id"], ["signingKey", "sigKey"], ["encKey", { opt: "kemKey" }], ["name", { opt: "str" }]],
   revoke_device: [["deviceId", "id"]],
+  set_push_key: [["deviceId", "id"], ["pushKey", "bytes"]],
   rotate_user_key: [["userKey", "kemKey"], ["keyVersion", "u64"]],
   upgrade_pq: [["masterKey", "sigKey"], ["userKey", "kemKey"], ["keyVersion", "u64"]],
   recovery_reset: [["masterKey", "sigKey"], ["userKey", "kemKey"], ["replaces", REPLACES], ["assertion", { opt: ASSERTION }]],
@@ -590,7 +597,31 @@ export type UserDevice = {
   revoked: boolean;
   addedSeq: number;
   revokedSeq?: number;
+  /** The push public key the chain binds to this device (`set_push_key`: the latest one), and its link. */
+  pushKey?: Bytes;
+  pushKeySeq?: number;
 };
+
+/** Bytes of a push public key: an uncompressed P-256 point (`0x04 ‖ X ‖ Y`). */
+export const PUSH_KEY_LENGTH = 65;
+
+// NIST P-256 (SEC 2 / FIPS 186-4): y² = x³ − 3x + b over GF(p). Cofactor 1, so a point on the curve is in the group.
+const P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+const P256_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn;
+const bigBE = (b: Uint8Array): bigint => {
+  let n = 0n;
+  for (const x of b) n = (n << 8n) | BigInt(x);
+  return n;
+};
+/** True for an uncompressed P-256 point ON the curve (`0x04 ‖ X ‖ Y`, both coordinates below p): no `@noble` weight. */
+function isP256PublicKey(b: Uint8Array): boolean {
+  if (!(b instanceof Uint8Array) || b.length !== PUSH_KEY_LENGTH || b[0] !== 0x04) return false;
+  const x = bigBE(b.subarray(1, 33));
+  const y = bigBE(b.subarray(33));
+  if (x >= P256_P || y >= P256_P) return false;
+  const rhs = (((x * x) % P256_P) * x - 3n * x + P256_B) % P256_P;
+  return (y * y) % P256_P === (rhs + P256_P) % P256_P;
+}
 
 export type UserChainState = {
   userId: string;
@@ -673,6 +704,14 @@ export function checkUserLink(view: UserRulesView, link: ParsedLink, o: { earlyE
       if (!d || d.revoked) throw reject("event");
       return;
     }
+    case "set_push_key": {
+      // The Master Identity Key binds it, to an active device of this generation, in the one wire form a sender seals to.
+      signed([m]);
+      const d = view.device(e.deviceId);
+      if (!d || d.revoked) throw reject("event");
+      if (!isP256PublicKey(e.pushKey)) throw reject("event");
+      return;
+    }
     case "rotate_user_key": {
       signed([m]);
       if (e.keyVersion !== view.userKeyVersion + 1) throw reject("event");
@@ -744,6 +783,12 @@ function applyUserEvent(s: MutableUserState, link: ParsedLink): void {
       d.revokedSeq = link.seq;
       break;
     }
+    case "set_push_key": {
+      const d = s.devices.get(e.deviceId)!;
+      d.pushKey = new Uint8Array(e.pushKey) as Bytes;
+      d.pushKeySeq = link.seq;
+      break;
+    }
     case "rotate_user_key":
       s.userKey = copyKey(e.userKey);
       s.userKeyVersion = e.keyVersion;
@@ -764,6 +809,44 @@ function applyUserEvent(s: MutableUserState, link: ParsedLink): void {
     default:
       break;
   }
+}
+
+/** A verified push key: the user, the device, and the key (65-byte uncompressed P-256). */
+export type VerifiedPushKey = { userId: string; deviceId: string; publicKey: Bytes };
+
+/**
+ * The push public keys VERIFIED user chains bind to their active devices (`set_push_key`; a revoked device's key is
+ * left out, and so is a device that never bound one). Pass only `UserChainState`s from `verifyUserSigchain` (or
+ * `verifyUserWithKt`): the push registry's own list (`pushDevices`) is the server's word, which a server can fill with
+ * its own key. `@freecorps/ember-push/sender`'s `sealForDevices({ verify: pushKeyVerifier(chains) })` seals only to these.
+ */
+export function verifiedPushKeys(chains: Iterable<UserChainState>): VerifiedPushKey[] {
+  const out: VerifiedPushKey[] = [];
+  for (const c of chains) {
+    for (const d of c.devices.values()) {
+      if (d.revoked || !d.pushKey || d.pushKey.length !== PUSH_KEY_LENGTH) continue;
+      out.push({ userId: c.userId, deviceId: d.deviceId, publicKey: new Uint8Array(d.pushKey) as Bytes });
+    }
+  }
+  return out;
+}
+
+/** base64url without padding (how devices register their push keys, and how a sender names them). */
+const b64url = (b: Uint8Array): string => {
+  let s = "";
+  for (const x of b) s += String.fromCharCode(x);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+
+/**
+ * A predicate over served push keys (base64url, or bytes): true only for a key a verified chain binds to an active
+ * device (`verifiedPushKeys`). What `sealForDevices(keys, content, { verify })` of `@freecorps/ember-push/sender`
+ * takes, so a key the server swapped in (or a revoked device's) is never sealed to: that device gets the fallback.
+ */
+export function pushKeyVerifier(chains: Iterable<UserChainState>): (publicKey: string | Uint8Array) => boolean {
+  const known = new Set(verifiedPushKeys(chains).map((k) => b64url(k.publicKey)));
+  // Served keys may be base64url or standard (padded) base64: both name the same bytes.
+  return (publicKey) => (typeof publicKey === "string" ? known.has(publicKey.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")) : publicKey instanceof Uint8Array && known.has(b64url(publicKey)));
 }
 
 /** Verifies a user's sigchain (every link of its latest generation) against the pin. See the module comment. */

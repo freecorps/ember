@@ -42,7 +42,7 @@
     "compact3": "1792f160e01ede5f9c5ac795af6c3f7b2df1831c5d66b4ec7299c71433e73f0c"
   },
   "components/agent": {
-    "hash": "bb4bef731aaa6596d083a5381e64dd842180cb3a7090d4c59cc2b38953470450",
+    "hash": "3c05491bb21d088898a97a947b812c792621ac5c9e52b031234c3ec1c7e8522a",
     "classic": "37c5f9ecc01cedac5826d1daddea50b11056e410519cc2ecd9d3b5b1c0ada523",
     "compact2": "54ea750ec00bd8e97b30a6e20def706815daae9c9c8c84ea31a59be4cc95c7f4",
     "compact3": "1a8b1d7c8a32b71a02b1de49a6fcd6a4528a81d6b219e9d8eb24b198561ae408"
@@ -54,10 +54,10 @@
     "compact3": "d307dfad4467fb4c8a7d30c92706ccc1e6169b598e7eca8b79a232f681dd574a"
   },
   "components/audit": {
-    "hash": "e261a0a49cf21a675b7c3ec89ea375d6383143676a809bce4e5185e8ab1ac7a0",
-    "classic": "0a21923a7f6e6933f4432cadd24a3dce015b80d4b69aad06026c1728268f0729",
-    "compact2": "d62c88764d8dafcd3494b0380ac3ad8f851fcb1d5ef96a6738458eb309fc3c00",
-    "compact3": "8ccf6ca4bd0e1820cbeba29593073099f282d5d3c0f74d125d3b0338e51e9430"
+    "hash": "ebf603acd45cda573e81cbce44e5bac5310c739fd9ef73ee6cb2a346a395742e",
+    "classic": "e7ae298b0fcfeecd4331df12abdad5866f155a66e08e164e82fc8899785b5493",
+    "compact2": "9c756a1b5d2f0d504d16e803ff0ab6c8de26f7d0e1362a2d99db484019560b48",
+    "compact3": "fb507f88e5a913e2c2599f6e70703906805fafc32f752fccc64341c1f6fb49d2"
   },
   "components/flags": {
     "hash": "47614ba7386dc422e7311629a6d78819337891152a9b080fa8128ffbad17d685",

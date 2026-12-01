@@ -11,11 +11,12 @@
  *    the app wakes, fetches the new data from its shard and decrypts it with its own keys. Nothing to seal, nothing
  *    readable by APNs, FCM or the server; iOS limits background pushes (2–3 per hour), so it suits a "sync now".
  *
- * What it does not give: the device keys are P-256 keys the devices registered in the push registry, served by the
- * server; they are not in the user's sigchain. Against APNs / FCM and a server that only reads, the content is
- * end-to-end; a server that actively swaps a device key for its own can read what is sealed to that key. Bind the push
- * key to the user's sigchain (an app-level signed record) where that matters. Pure WebCrypto: browsers, React Native
- * with a WebCrypto polyfill, Workers.
+ * Key swap: the device keys the push registry serves are the server's word; a server that swaps a device key for its
+ * own reads what is sealed to it. With `@freecorps/ember-e2ee`, each device binds its key to the user's sigchain
+ * (`set_push_key`, signed by the Master Identity Key) and the sender passes `verify: pushKeyVerifier(chains)` (from
+ * VERIFIED user chains): a key no verified chain binds to an active device is never sealed to (that device gets the
+ * fallback). This package does not depend on `@freecorps/ember-e2ee`: `verify` is any predicate. Pure WebCrypto:
+ * browsers, React Native with a WebCrypto polyfill, Workers.
  */
 import { pushKeyId, sealPushContent, type EncryptedPushContent, type PushEnvelope } from "./envelope.ts";
 import type { PushMessage } from "./types.ts";
@@ -25,11 +26,14 @@ export { pushKeyId, type EncryptedPushContent, type PushEnvelope } from "./envel
 /**
  * Seals `content` for every device public key (base64url P-256, as devices registered them): envelopes keyed by key id,
  * what `PushMessage.sealedFor` takes. Duplicate keys are sealed once. Throws over `PUSH_PLAINTEXT_MAX_BYTES`.
+ * `verify`: only the keys it accepts are sealed to (`pushKeyVerifier(chains)` of `@freecorps/ember-e2ee/sigchain`: the
+ * keys verified user chains bind to active devices); the others get no envelope, so their devices show the fallback.
  */
-export async function sealForDevices(publicKeys: Iterable<string>, content: EncryptedPushContent, o: { now?: number } = {}): Promise<Record<string, PushEnvelope>> {
+export async function sealForDevices(publicKeys: Iterable<string>, content: EncryptedPushContent, o: { now?: number; verify?: (publicKey: string) => boolean } = {}): Promise<Record<string, PushEnvelope>> {
   const out: Record<string, PushEnvelope> = {};
   for (const key of new Set(publicKeys)) {
-    const env = await sealPushContent(key, content, o);
+    if (o.verify && !o.verify(key)) continue;
+    const env = await sealPushContent(key, content, o.now !== undefined ? { now: o.now } : {});
     out[env.k] = env;
   }
   return out;

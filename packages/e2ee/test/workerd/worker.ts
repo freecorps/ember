@@ -73,6 +73,11 @@ export const functions = {
     publish: m((ctx, a) => e2ee.publishKeyboxes(ctx, a.boxes as never), { boxes: any }),
     mine: q((ctx) => e2ee.myKeyboxes(ctx)),
   },
+  /** dashboard.test.ts: a migration job of this shard (what `E2eeMigrations.start` records), to drive from the screen. */
+  jobs: {
+    begin: m((ctx, a) => ctx.runMutation(component.migrations.begin, { orgId: e2ee.orgId(ctx), name: `${a.table}:rekey`, direction: "rekey", table: a.table, side: "client" }), { table: any }),
+    status: q((ctx, a) => ctx.runQuery(component.migrations.status, { name: a.name }), { name: any }),
+  },
   msgs: {
     insert: m((ctx, a) => (ctx.db as { insert(t: string, d: unknown, o: unknown): unknown }).insert("messages", { _e2ee: a._e2ee }, { id: a.id }), { id: any, _e2ee: any }),
     replace: m((ctx, a) => (ctx.db as { replace(id: unknown, d: unknown): unknown }).replace(a.id, { _e2ee: a._e2ee }), { id: any, _e2ee: any }),

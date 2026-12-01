@@ -15,8 +15,8 @@ const SECRET = "Contrato-sigiloso-7731";
 const PDF = "%PDF-1.4 conteudo-do-anexo-sigiloso";
 
 /** A harness whose `ctx.storage.store` registers real files of the shard (refcounted) and keeps their bytes. */
-function zeroHarness(withKey = true) {
-  const h = inboxHarness({ zeroAccess: { key: createFunctionHandle("hooks:zeroKey") } });
+function zeroHarness(withKey = true, requireSealed?: boolean) {
+  const h = inboxHarness({ zeroAccess: { key: createFunctionHandle("hooks:zeroKey"), ...(requireSealed !== undefined ? { requireSealed } : {}) } });
   const keys = generateHpkeKeyPair(HPKE_CLASSIC);
   probe.zeroKey = (mailbox) => (withKey && mailbox === "support" ? { scope: "mailbox:support", epoch: 1, wkm: "hpke-x25519", publicKey: keys.publicKey } : null);
   const blobs = new Map<string, Uint8Array>();
@@ -126,6 +126,65 @@ describe("zero-access inbound", () => {
     expect(await deliver(plain.h, plain.store)).toBeNull();
     expect(latest(plain.h)).toMatchObject({ subject: SECRET });
     expect(latest(plain.h).sealed).toBeUndefined();
+  });
+
+  test("requireSealed: no key refuses (never in clear); { sealed: false } is the explicit plaintext mailbox", async () => {
+    setEmailZeroAccess(zeroAccessInbound());
+    const strict = zeroHarness(false, true);
+    expect(await deliver(strict.h, strict.store)).toBe("Mailbox unavailable");
+    expect(threads(strict.h)).toEqual([]);
+    expect(strict.blobs.size).toBe(0);
+    expect(dump(strict.h).includes(SECRET)).toBe(false);
+    // The app names a plaintext mailbox explicitly: stored as usual even under requireSealed.
+    const optOut = zeroHarness(false, true);
+    probe.zeroKey = () => ({ sealed: false });
+    expect(await deliver(optOut.h, optOut.store)).toBeNull();
+    expect(latest(optOut.h)).toMatchObject({ subject: SECRET });
+    expect(latest(optOut.h).sealed).toBeUndefined();
+    // With a key, requireSealed changes nothing: sealed.
+    const sealed = zeroHarness(true, true);
+    expect(await deliver(sealed.h, sealed.store)).toBeNull();
+    expect(latest(sealed.h).sealed).toMatchObject({ scope: "mailbox:support" });
+  });
+
+  test("a key query that throws, or answers another shape, refuses the message cleanly (never read as plaintext)", async () => {
+    setEmailZeroAccess(zeroAccessInbound());
+    for (const requireSealed of [undefined, false, true]) {
+      const z = zeroHarness(true, requireSealed);
+      probe.zeroKey = () => {
+        throw new Error("key service down");
+      };
+      expect(await deliver(z.h, z.store)).toBe("Mailbox unavailable");
+      expect(threads(z.h)).toEqual([]);
+      const odd = zeroHarness(true, requireSealed);
+      probe.zeroKey = () => ({ sealed: true });
+      expect(await deliver(odd.h, odd.store)).toBe("Mailbox unavailable");
+      expect(threads(odd.h)).toEqual([]);
+    }
+  });
+
+  test("only null is \"no key\": a falsy, non-object or wrong-shaped answer is refused, even without requireSealed (#207)", async () => {
+    setEmailZeroAccess(zeroAccessInbound());
+    for (const requireSealed of [undefined, false]) {
+      const good = { scope: "mailbox:support", epoch: 1, wkm: "hpke-x25519", publicKey: new Uint8Array(32).fill(7) };
+      // An object of the wrong shape too (Mira, #207): never handed to the sealer.
+      const wrong = [{}, { error: "not found" }, { ...good, publicKey: undefined }, { ...good, publicKey: "AAAA" }, { ...good, scope: "" }, { ...good, epoch: "1" }, { ...good, epoch: -1 }, { ...good, wkm: "scope-aes-gcm" }, { ...good, publicKey: new Uint8Array(0) }];
+      for (const bad of [false, 0, "", undefined, "key", 1, true, [], ...wrong]) {
+        const z = zeroHarness(true, requireSealed);
+        probe.zeroKey = () => bad;
+        expect(await deliver(z.h, z.store)).toBe("Mailbox unavailable");
+        expect(threads(z.h)).toEqual([]);
+        expect(z.blobs.size).toBe(0);
+        expect(dump(z.h).includes(SECRET)).toBe(false);
+      }
+      // `null` is still "no key" (stored in clear without requireSealed), `{ sealed: false }` the explicit opt-out.
+      for (const ok of [null, { sealed: false }]) {
+        const z = zeroHarness(true, requireSealed);
+        probe.zeroKey = () => ok;
+        expect(await deliver(z.h, z.store)).toBeNull();
+        expect(latest(z.h)).toMatchObject({ subject: SECRET });
+      }
+    }
   });
 
   test("ingest refuses a sealed message with content in clear or files it does not bind", async () => {

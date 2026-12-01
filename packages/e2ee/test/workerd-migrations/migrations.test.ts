@@ -10,12 +10,13 @@
  */
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { makeIdMicros } from "@freecorps/ember-server";
+import { E2EE_PLANNER_VERSION, makeIdMicros } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { openEnvelope, sealEnvelope } from "../../src/envelope-crypto.ts";
 import type { E2eeEnvelope } from "../../src/envelope.ts";
 import { deriveScopeKeys, E2eeKeyring, newScopeSecret, scopePublicKey, sealForMembers } from "../../src/keys.ts";
 import { openFileBlob, runClientMigration, type E2eeMigrationStatus, type E2eeMigrationTransport } from "../../src/migrations.ts";
+import { fileRef, openFileBytes, sealedFileFormat, sealFileBytes, type E2eeFileRef } from "../../src/files.ts";
 import { collectSigchainPages, signLink, verifyOrgSigchain, type SigchainPage, type SigchainPin } from "../../src/sigchain.ts";
 import { append, makeOrg, makeUser, memberKey, signer } from "../chains.ts";
 import { e2eeDeployGuard, throwE2eeRefusals, E2eeDowngradeError } from "../../../cli/src/deploy/preflight.ts";
@@ -38,6 +39,7 @@ async function run(fn: string, args: Record<string, unknown>, who = "ana"): Prom
 }
 const transport: E2eeMigrationTransport = { query: (fn, a) => run(fn, a), mutation: (fn, a) => run(fn, a), action: (fn, a) => run(fn, a) };
 const status = (direction: string) => run("mig:status", { table: "notes", direction }) as Promise<E2eeMigrationStatus>;
+const status_ = (table: string, direction: string) => run("mig:status", { table, direction }) as Promise<E2eeMigrationStatus>;
 const sql = <T = Record<string, unknown>>(statement: string, ...params: unknown[]) => runInDurableObject(shardStub(), (_i, state) => state.storage.sql.exec(statement, ...(params as never[])).toArray()) as Promise<T[]>;
 
 type Note = { _id: string; n: number; title?: string; body?: string; attachments?: string[]; _e2ee?: E2eeEnvelope };
@@ -91,6 +93,35 @@ const keyring = () => {
   k.addScope(ref, secret, "x25519");
   return k;
 };
+
+describe("#203: EMBERF2 where the schema holds an E2eeFileRef (real R2)", () => {
+  it("the server-side encrypt turns a bare id into a reference and rotates a reference that was in clear", async () => {
+    await setup();
+    const enc = new TextEncoder();
+    const plainId = await run("mig:writeFile", { bytes: enc.encode("a plaintext attachment"), sealed: false });
+    const inClear = await sealFileBytes(enc.encode("a sealed object whose key sits in clear"));
+    const oldRef = fileRef(inClear.file, { storageId: await run("mig:writeFile", { bytes: inClear.sealed, sealed: true }), sha256: inClear.sha256 }, { name: "k.pdf" });
+    const a = await run("refs:insert", { doc: { title: "bare", file: plainId } });
+    const b = await run("refs:insert", { doc: { title: "ref", file: oldRef } });
+    expect(await run("mig:start", { table: "refs", direction: "encrypt" })).toMatchObject({ side: "server", state: "running" });
+    await poll(async () => (await status_("refs", "encrypt")).state === "done");
+    const docs = (await run("refs:all", {})) as Array<{ _id: string; _e2ee: E2eeEnvelope }>;
+    const key = { wkm: "hpke-x25519" as const, secretKey: deriveScopeKeys(secret, "x25519", ref).secretKey };
+    const open = async (id: string) => {
+      const d = docs.find((x) => x._id === id)!;
+      return (await openEnvelope({ doc: { shard: SHARD, table: "refs", docId: id }, envelope: d._e2ee, key, expect: { scope: "org:acme", wkm: "hpke-x25519" } })).fields as { file: E2eeFileRef };
+    };
+    const blob = async (id: string) => new Uint8Array((await run("mig:readFile", { id })) as Uint8Array);
+    const fa = (await open(a)).file;
+    expect(sealedFileFormat(await blob(fa.id))).toBe("EMBERF2");
+    expect(new TextDecoder().decode(await openFileBytes(await blob(fa.id), fa))).toBe("a plaintext attachment");
+    const fb = (await open(b)).file;
+    expect(fb.id).not.toBe(oldRef.id);
+    expect(fb.key).not.toEqual(oldRef.key);
+    expect(fb.name).toBe("k.pdf");
+    expect(new TextDecoder().decode(await openFileBytes(await blob(fb.id), fb))).toBe("a sealed object whose key sits in clear");
+  });
+});
 
 describe("encrypt on the server: 500 documents + R2 files", () => {
   it("pause / resume midway, concurrent writes kept (CAS), plaintext blobs released; decrypt back on the client", async () => {
@@ -235,5 +266,29 @@ describe("ember deploy: the .e2ee() guard asks a real shard", () => {
     expect((await e2eeDeployGuard({ ...o, e2eeAllow: { downgrade: true } })).refusals).toEqual([]);
     // Nothing was written by asking: the shard still runs its schema, the documents are there.
     expect((await sql(`SELECT count(*) AS c FROM "vault"`))[0]).toEqual({ c: 3 });
+
+    // #203: the shard registered in global:main's catalog before its first mutation (an `.e2ee()` schema): the guard
+    // finds it there with no registry at all, and with the flag it records the deploy's arm token (the allowance binds
+    // to the shards checked); a runtime whose planner is not this CLI's is not trusted with the flag.
+    const listed = (await (await SELF.fetch(`${BASE}/api/_ember/shards`, { headers: { authorization: "Bearer admin-secret" } })).json()) as { ok: boolean; shards: Array<{ shard: string }>; next: string | null };
+    expect(listed.ok).toBe(true);
+    expect(listed.shards.map((x) => x.shard)).toContain(SHARD);
+    expect(listed.next).toBeNull();
+    const caps = (await (await SELF.fetch(`${BASE}/api/_ember/capabilities`, { headers: { authorization: "Bearer admin-secret" } })).json()) as { e2eePlannerVersion?: number; features: string[] };
+    expect(caps.e2eePlannerVersion).toBe(E2EE_PLANNER_VERSION);
+    expect(caps.features).toEqual(expect.arrayContaining(["shards", "preflight/arm"]));
+    const token = "QXJtLXRva2VuLWZvci0yMDM";
+    const { shards: _only, ...noFilter } = o;
+    void _only;
+    const armed = await e2eeDeployGuard({ ...noFilter, e2eeAllow: { downgrade: true }, arm: token, plannerVersion: E2EE_PLANNER_VERSION, directory: true });
+    expect(armed).toMatchObject({ refusals: [], unchecked: [] });
+    expect(armed.shards).toBeGreaterThanOrEqual(2);
+    expect((await sql<{ v: string }>(`SELECT v FROM "_ember_rt_meta" WHERE k = ?`, "e2ee_allow_armed"))[0]?.v).toBe(token);
+    // A refused plan records nothing (`--allow-e2ee-migration` does not relax a downgrade).
+    const other = "T3RoZXItdG9rZW4tZm9yLTIwMw";
+    await e2eeDeployGuard({ ...noFilter, e2eeAllow: { migration: true }, arm: other, plannerVersion: E2EE_PLANNER_VERSION, directory: true });
+    expect((await sql<{ v: string }>(`SELECT v FROM "_ember_rt_meta" WHERE k = ?`, "e2ee_allow_armed"))[0]?.v).toBe(token);
+    const stale = await e2eeDeployGuard({ ...noFilter, e2eeAllow: { downgrade: true }, arm: token, plannerVersion: E2EE_PLANNER_VERSION + 1, directory: true });
+    expect(stale.unchecked).toEqual([{ shard: "*", error: expect.stringContaining(`this CLI's is ${E2EE_PLANNER_VERSION + 1}`) }]);
   });
 });

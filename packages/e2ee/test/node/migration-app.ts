@@ -5,7 +5,8 @@
  * `E2eeMigrations` functions in module `mig` with a workpool for the server-side steps, and the client runner's
  * transport over the harness.
  */
-import { actionGeneric, anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, defineTriggers, e2eeClientManifest, makeFunctionReference, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
+import { actionGeneric, anyApi, componentsOf, defineApp, defineSchema, defineShard, defineTable, defineTriggers, e2eeClientManifest, internalMutationGeneric, makeFunctionReference, mutationGeneric, queryGeneric, v } from "@freecorps/ember-server";
+import { e2eeFileRefValidator } from "../../src/files.ts";
 import { emberTest } from "@freecorps/ember-testing";
 import { Workpool, workpool } from "@freecorps/ember-workpool";
 import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
@@ -39,8 +40,13 @@ const replicas = [
   },
 ];
 
-/** `epochGuard`: the app installs PR 6's `E2ee.epochTriggers(schema)` (every write to `notes` checked against the epoch). */
-export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; epochGuard?: boolean } = {}) {
+/**
+ * `epochGuard`: the app installs PR 6's `E2ee.epochTriggers(schema)` (every write to `notes` checked against the epoch).
+ * `commitHook`: runs inside the server-side `commit` mutation, before it writes (#203: a write that conflicts, a job
+ * paused in between, a commit that throws). A `vault` table (#203) holds `E2eeFileRef`s: `doc` (a reference only),
+ * `either` (a bare `v.file()` or a reference) and `plain` (a bare `v.file()`).
+ */
+export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; epochGuard?: boolean; commitHook?: (ctx: any, a: any) => void; audit?: boolean | "no-settle" } = {}) {
   const app = defineApp().use(e2eeComponent).use(workpool, { name: "pool" });
   const components = componentsOf(app) as unknown as { e2ee: E2eeComponentApi; pool: never };
   const e2ee = new E2ee(components.e2ee);
@@ -55,19 +61,46 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
         blindIndexes: { title: { field: "title", normalize: "lowercase" } },
       }),
       projects: defineTable({ project: v.string(), title: v.string() }).e2ee({ mode: "optional", scope: { kind: "project", field: "project" }, fields: ["title"], wkms: ["scope-aes-gcm"] as never }),
+      vault: defineTable({ title: v.string(), doc: v.optional(e2eeFileRefValidator), either: v.optional(v.union(v.file(), e2eeFileRefValidator)), plain: v.optional(v.file()) }).e2ee({
+        mode: "optional",
+        scope: "org",
+        fields: ["title", "doc", "either", "plain"],
+        wkms: ["scope-aes-gcm", "hpke-x25519"] as never,
+      }),
     },
   });
   const manifest = e2eeClientManifest(schema.manifest.tables as never, []);
-  const m = new E2eeMigrations(components.e2ee, { e2ee, manifest, module: "mig", pool: new Workpool(components.pool as never, { maxParallelism: 1 }) as never });
+  /** `audit`: what the app's audit log (`fakeAudit`, the shape of `@freecorps/ember-audit`'s lib) was asked to purge. */
+  const auditCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+  const m = new E2eeMigrations(components.e2ee, {
+    e2ee,
+    manifest,
+    module: "mig",
+    pool: new Workpool(components.pool as never, { maxParallelism: 1 }) as never,
+    ...(o.audit ? { audit: { redactTable: anyApi.fakeAudit!.redactTable, scrubArchives: anyApi.fakeAudit!.scrubArchives, settlePending: o.audit === "no-settle" ? undefined : anyApi.fakeAudit!.settlePending } } : {}),
+  });
   const fns = m.functions();
   // emberTest calls only public actions from outside (the CLI's admin calls reach internal ones): public aliases.
   const handler = (f: unknown) => (f as { handler: (ctx: unknown, a: unknown) => unknown }).handler;
+  const commit = fns.commit as unknown as { handler: (ctx: unknown, a: unknown) => unknown };
   const modules = {
-    mig: fns,
+    mig: o.commitHook
+      ? {
+          ...fns,
+          commit: internalMutationGeneric({
+            args: { name: v.string(), run: v.number(), seq: v.number(), items: v.array(v.any()), cursor: v.string(), isDone: v.boolean(), processed: v.number() },
+            handler: (ctx: any, a: any) => {
+              o.commitHook!(ctx, a);
+              return commit.handler(ctx, a) as never;
+            },
+          }),
+        }
+      : fns,
     pubfiles: {
       readFile: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.readFile)(ctx, a) as never }),
       writeFile: actionGeneric({ args: { bytes: v.bytes(), sealed: v.boolean() }, handler: (ctx: any, a: any) => handler(fns.writeFile)(ctx, a) as never }),
       deleteFile: actionGeneric({ args: { id: v.string() }, handler: (ctx: any, a: any) => handler(fns.deleteFile)(ctx, a) as never }),
+      purgeAudit: actionGeneric({ args: { a: v.any() }, handler: (ctx: any, x: any) => handler(fns.purgeAudit)(ctx, x.a) as never }),
     },
     /** The component's job functions as they are (no `E2eeMigrations` around them): a job with no step chain. */
     dbg: {
@@ -93,6 +126,16 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
       link: mutationGeneric({ args: { gid: v.string() }, handler: (ctx: any, x: any) => e2ee.openLink(ctx, { gid: x.gid }) }),
       grantList: queryGeneric({ args: { docId: v.string() }, handler: (ctx: any, x: any) => ctx.runQuery(components.e2ee.grants.forItem, { orgId: "acme", item: { shard: "org:acme", table: "notes", docId: x.docId } }) }),
       grantRows: queryGeneric({ args: { docId: v.string() }, handler: (ctx: any, x: any) => ctx.runQuery(components.e2ee.grants.version, { orgId: "acme", item: { shard: "org:acme", table: "notes", docId: x.docId } }) }),
+    },
+    fakeAudit: {
+      redactTable: mutationGeneric({ args: { table: v.string(), mode: v.string(), fields: v.optional(v.array(v.string())), cursor: v.optional(v.union(v.string(), v.null())) }, handler: (_ctx: any, a: any) => (auditCalls.push({ fn: "redactTable", args: a }), { processed: 1, redacted: 1, deleted: 0, cursor: a.cursor ? null : "next", done: !!a.cursor }) }),
+      settlePending: actionGeneric({ args: {}, handler: async () => (auditCalls.push({ fn: "settlePending", args: {} }), { settled: false }) }),
+      scrubArchives: actionGeneric({ args: { table: v.string(), mode: v.string(), fields: v.optional(v.array(v.string())), cursor: v.optional(v.union(v.string(), v.null())) }, handler: async (_ctx: any, a: any) => (auditCalls.push({ fn: "scrubArchives", args: a }), { scanned: 1, rewritten: 1, removed: 0, rows: 1, cursor: null, done: true }) }),
+    },
+    vault: {
+      insert: mutationGeneric({ args: { doc: v.any(), id: v.optional(v.string()) }, handler: (ctx: any, x: any) => (x.id ? ctx.db.insert("vault", x.doc, { id: x.id }) : ctx.db.insert("vault", x.doc)) }),
+      get: queryGeneric({ args: { id: v.string() }, handler: (ctx: any, x: any) => ctx.db.get(x.id) }),
+      all: queryGeneric({ args: {}, handler: (ctx: any) => ctx.db.query("vault").collect() }),
     },
     projects: {
       insert: mutationGeneric({ args: { doc: v.any() }, handler: (ctx: any, x: any) => ctx.db.insert("projects", x.doc) }),
@@ -189,8 +232,9 @@ export async function migrationWorld(o: { wkms?: string[]; batchSize?: number; e
     mig: (name: string) => makeFunctionReference(`mig:${name}`) as never,
     notes: anyApi.notes as Record<string, never>,
     projects: anyApi.projects as Record<string, never>,
+    vault: anyApi.vault as Record<string, never>,
   };
-  return { t, as, ana, bob, cy, org, e2ee, components, manifest, secrets, ref, rotate, appendOrg, createScopes, verify, serverOrg, pin, keyring, hpkeSecret, transport, api, schema };
+  return { t, as, ana, bob, cy, org, e2ee, components, manifest, secrets, ref, rotate, appendOrg, createScopes, verify, serverOrg, pin, keyring, hpkeSecret, transport, api, schema, auditCalls };
 }
 
 export type MigrationWorld = Awaited<ReturnType<typeof migrationWorld>>;

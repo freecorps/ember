@@ -49,6 +49,7 @@ const CRYPTO = [
 const SIGCHAIN = [
   "MAX_CHAIN_LINKS", "MAX_ID_BYTES", "MAX_ORG_ADMINS", "MAX_SIGNERS", "ORG_EVENT_TYPES", "USER_EVENT_TYPES", "activeSigningKey", "checkOrgLink", "checkResetShape", "checkUserGenesis", "checkUserLink", "extendSigchain", "extendSigchainPrefix", "sigchainCheckpoint", "collectSigchainPages", "comparePolicies", "fingerprint", "inspectOrg", "linkBody", "linkHash", "linkRef", "linkSignedBy",
   "nextPosition", "parseResetVeto", "parseSigchainLink", "pinFromJSON", "pinToJSON", "plaintextAllowed", "resetQuorum", "signLink", "signLinkBody", "signResetVeto", "signingKeyId", "verifyOrgSigchain", "verifyResetVeto", "verifyUserSigchain",
+  "PUSH_KEY_LENGTH", "pushKeyVerifier", "verifiedPushKeys",
 ];
 const KEYS = [
   "E2eeKeyring", "SCOPE_SECRET_LENGTH", "clearKeysOnIdentityChange", "deriveScopeKeys", "hpkeSuiteOf", "kemForSuite", "newScopeSecret", "openKeybox",
@@ -58,7 +59,7 @@ const GRANTS = [
   "LINK_KEY_LENGTH", "base64url", "buildLinkUrl", "createGrant", "createLinkGrant", "fromBase64url", "grantProof", "grantSignedBy", "grantSignedByChain", "grantTargetKey", "linkFragment", "newGrantId",
   "openGrant", "openLink", "openSharedItem", "parseGrant", "parseLinkFragment", "unwrapScopeGrant", "verifyGrant",
 ];
-const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2EE_MIN_RESET_DELAY_MS", "E2ee", "MIGRATION_MAX_HEAD_GAP", "MIGRATION_MAX_PASSES", "MIGRATION_MAX_PENDING", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "functions", "vDirectoryMode"];
+const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2EE_MIN_RESET_DELAY_MS", "E2ee", "MIGRATION_MAX_HEAD_GAP", "MIGRATION_MAX_PASSES", "MIGRATION_MAX_PENDING", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "e2eeDashboardSpec", "e2eeMigrationsDashboard", "e2eeMigrationsTab", "functions", "vDirectoryMode"];
 const AUTH = ["DEFAULT_ADMIN_ROLES", "E2eeKeyring", "betterAuthOrgId", "betterAuthRole", "clearKeysOnIdentityChange", "e2eeAuthTriggers", "hasRole", "rolesOf"];
 const KT = [
   "KT_GOSSIP_CHANNEL", "KT_SPLIT_VIEW_REASONS", "KT_SUPERSEDED_REASONS", "KT_UNAUTHENTICATED_REASONS", "KT_WITNESS_REASONS", "MAX_LOG_ID_BYTES", "SMT_DEPTH", "SMT_EMPTY",
@@ -91,7 +92,7 @@ const RN = ["cryptoSupport", "forceNobleCrypto", "inlineScryptRunner", "secureSt
 const CLIENT = ["DEFAULT_MAX_KT_AGE_MS", "E2eeClient", "checkLegacyImport", "e2eeClient", "e2eeMeta", "legacyImportDigest", "legacyImportKey", "legacyImportProof", "legacyImportTree", "monitorOwnLink", "waitForKtCoverage"];
 const MULTITAB = ["e2eeMultiTab"];
 const MIGRATIONS = [
-  "CLEANUP_TIMEOUT_MS", "DEFAULT_MIGRATION_BATCH", "E2EE_MIGRATION_DIRECTIONS", "E2EE_MIGRATION_LEASE_MS", "E2eeMigrations", "FILE_CHUNK_BYTES", "FRESH_HEAD_DIRECTIONS", "MAX_MIGRATION_BATCH", "MAX_MIGRATION_CONCURRENCY", "SEALED_FILE_CONTENT_TYPE",
+  "CLEANUP_TIMEOUT_MS", "DEFAULT_MIGRATION_BATCH", "E2EE_MIGRATION_DIRECTIONS", "E2EE_MIGRATION_LEASE_MS", "E2eeMigrations", "FILE_CHUNK_BYTES", "FRESH_HEAD_DIRECTIONS", "HISTORY_TIMEOUT_MS", "MAX_MIGRATION_BATCH", "MAX_MIGRATION_CONCURRENCY", "SEALED_FILE_CONTENT_TYPE",
   "docHash", "fieldsVersion", "isSealedFileBlob", "mapFiles", "migrationJobName", "openFileBlob", "revokeDigest", "runClientMigration", "scopeOfDoc", "sealFileBlob",
 ];
 // PR 6

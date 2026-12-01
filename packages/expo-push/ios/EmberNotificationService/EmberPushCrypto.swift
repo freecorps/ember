@@ -23,7 +23,7 @@ public struct EmberPushContent {
 }
 
 public enum EmberPushError: Error, CustomStringConvertible {
-  case noEnvelope, malformedEnvelope, noKeys, unsupportedOS, notOpened, malformedContent
+  case noEnvelope, malformedEnvelope, noKeys, unsupportedOS, notOpened, malformedContent, staleContent
 
   public var description: String {
     switch self {
@@ -33,6 +33,7 @@ public enum EmberPushError: Error, CustomStringConvertible {
     case .unsupportedOS: return "unsupportedOS"
     case .notOpened: return "notOpened"
     case .malformedContent: return "malformedContent"
+    case .staleContent: return "staleContent"
     }
   }
 }
@@ -123,6 +124,36 @@ public enum EmberPushCrypto {
       data = dict
     }
     return EmberPushContent(title: try str("title"), subtitle: try str("subtitle"), body: try str("body"), data: data, iat: iat)
+  }
+
+  /// Whether an opened push is recent: `iat` at most `maxAgeSec` (default 300) before `now` and at most `skewSec`
+  /// (default 60) after it, the same rule as `isFreshPush` in @freecorps/ember-expo-push. A replayed old envelope (or
+  /// one claiming to come from the future) opens fine but is not shown: the NSE keeps the fallback text.
+  public static func isFresh(
+    _ content: EmberPushContent, maxAgeSec: Int = 300, skewSec: Int = 60, now: Int = Int(Date().timeIntervalSince1970)
+  ) -> Bool {
+    let maxAge = max(0, maxAgeSec)
+    let skew = max(0, skewSec)
+    return content.iat >= now - maxAge && content.iat <= now + skew
+  }
+
+  /// An integer setting of the extension's Info.plist (`EmberPushMaxAgeSec`, `EmberPushSkewSec`): an `<integer>`, a
+  /// whole `<real>` or a `<string>` of digits, at least `min`; nil otherwise (the caller's default). A `<true/>` or
+  /// `<false/>` is not a number (CFBoolean bridges to NSNumber 1/0, so it is checked by type, not by `is Bool`, which
+  /// also matches a plain 0 or 1).
+  public static func intSetting(_ value: Any?, min: Int = 0) -> Int? {
+    guard let value else { return nil }
+    let n: Int?
+    if let s = value as? String {
+      n = Int(s)
+    } else if let num = value as? NSNumber {
+      if CFGetTypeID(num as CFTypeRef) == CFBooleanGetTypeID() { return nil }
+      n = Int(exactly: num.doubleValue)
+    } else {
+      n = nil
+    }
+    guard let n, n >= min else { return nil }
+    return n
   }
 
   /// Reads the stored key JSON from the keychain (expo-secure-store's layout), or nil.

@@ -255,7 +255,7 @@ export type E2eePolicyReason = (typeof E2EE_POLICY_REASONS)[number];
  * acts on revocations without a `minHead`); `revoke`: a forced job started with a revocation list (`grants.revoke`)
  * resumed without it (pass the same list again, or restart).
  */
-export const E2EE_MIGRATION_REASONS = ["direction", "table", "module", "batch", "scope", "key", "files", "grants", "legacy", "kt", "state", "retries", "pin", "policy", "binding", "recipient", "head", "revoke"] as const;
+export const E2EE_MIGRATION_REASONS = ["direction", "table", "module", "batch", "scope", "key", "files", "grants", "legacy", "kt", "state", "retries", "pin", "policy", "binding", "recipient", "head", "revoke", "audit"] as const;
 export type E2eeMigrationReason = (typeof E2EE_MIGRATION_REASONS)[number];
 
 /** Routing metadata longer than this is not echoed (the envelope limits keep real values far below it). */
