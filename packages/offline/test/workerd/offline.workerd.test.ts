@@ -1,5 +1,5 @@
 /**
- * PLAN §17 phase 5 "exemplo offline com busca local", end to end: EmberClient with IndexedDB offline storage
+ * PLAN §17 phase 5 "offline example with local search", end to end: EmberClient with IndexedDB offline storage
  * (fake-indexeddb) against the real runtime (Shard DO, hibernating WebSockets, engine) in workerd.
  *
  * subscribe → go offline → reload a fresh client on the same storage → the query and a search run locally →

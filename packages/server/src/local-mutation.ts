@@ -1,4 +1,4 @@
-// Mutations run on the client (PLAN §10 "Fica para depois", Brigade RFC 0016 gap G5). The same `mutation(...)`
+// Mutations run on the client (PLAN §10 "Deferred", Brigade RFC 0016 gap G5). The same `mutation(...)`
 // handler the server registers runs over a writable overlay of a local replica, so a client gets an optimistic
 // result without a hand-written update per query: the overlay's documents are what local queries then read.
 //

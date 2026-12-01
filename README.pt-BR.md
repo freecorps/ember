@@ -263,7 +263,7 @@ Cada mutation na fila lembra qual identidade (JWT `sub`) a criou: ao sair ela ag
 
 ### Criptografia Ponta a Ponta (opcional)
 
-Marque tabelas com `.e2ee({ mode: "required" | "optional", fields, scope })` e adicione `@freecorps/ember-e2ee/client` em `EmberClient({ plugins })`. Seu app lê e escreve objetos tipados normalmente enquanto o plugin cuida da verificação de chaves, selagem AEAD e blind indexes — o servidor nunca vê chaves nem campos cifrados em claro. Os bytes de arquivos são selados à parte com `uploadEncryptedFile` (`@freecorps/ember-e2ee/files`) antes de chegar ao R2, e a busca full-text sobre documentos decifrados vem de `@freecorps/ember-e2ee/search` (`searchIndexer` + `memoryFtsWorker`), junto com o plugin.
+Marque tabelas com `.e2ee({ mode: "required" | "optional", fields, scope })` e adicione `@freecorps/ember-e2ee/client` em `EmberClient({ plugins })`. Seu app lê e escreve objetos tipados normalmente enquanto o plugin cuida da verificação de chaves, selagem AEAD e blind indexes — o servidor nunca vê as chaves em claro nem o conteúdo em claro dos campos selados. Uma tabela `optional` também aceita documentos em claro, que o servidor guarda sem cifrar; use `mode: "required"` para recusar escritas em claro. Os bytes de arquivos são selados à parte com `uploadEncryptedFile` (`@freecorps/ember-e2ee/files`) antes de chegar ao R2, e a busca full-text sobre documentos decifrados vem de `@freecorps/ember-e2ee/search` (`searchIndexer` + `memoryFtsWorker`), junto com o plugin.
 
 Veja [`packages/e2ee/README.md`](packages/e2ee/README.md), [`examples/e2ee`](examples/e2ee) e [docs/design/e2ee.md](docs/design/e2ee.md).
 

@@ -263,7 +263,7 @@ Queued mutations are bound to the issuing identity (JWT subject): signing out pa
 
 ### End-to-End Encryption (optional)
 
-Mark tables with `.e2ee({ mode: "required" | "optional", fields, scope })` and plug `@freecorps/ember-e2ee/client` into `EmberClient({ plugins })`. Your app reads and writes normal typed objects while the client plugin handles key verification, AEAD sealing, and blind indexes — the server never sees plaintext keys or encrypted fields. File bytes are sealed separately with `uploadEncryptedFile` (`@freecorps/ember-e2ee/files`) before they reach R2, and full-text search over decrypted documents comes from `@freecorps/ember-e2ee/search` (`searchIndexer` + `memoryFtsWorker`), alongside the plugin.
+Mark tables with `.e2ee({ mode: "required" | "optional", fields, scope })` and plug `@freecorps/ember-e2ee/client` into `EmberClient({ plugins })`. Your app reads and writes normal typed objects while the client plugin handles key verification, AEAD sealing, and blind indexes — the server never sees plaintext keys or the plaintext of sealed fields. An `optional` table can also hold plaintext documents, which the server stores unencrypted; use `mode: "required"` to reject plaintext writes. File bytes are sealed separately with `uploadEncryptedFile` (`@freecorps/ember-e2ee/files`) before they reach R2, and full-text search over decrypted documents comes from `@freecorps/ember-e2ee/search` (`searchIndexer` + `memoryFtsWorker`), alongside the plugin.
 
 See [`packages/e2ee/README.md`](packages/e2ee/README.md), [`examples/e2ee`](examples/e2ee), and [docs/design/e2ee.md](docs/design/e2ee.md).
 

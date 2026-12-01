@@ -1,4 +1,4 @@
-// Offline / local query execution (PLAN §10 "Offline completo"). An offline client keeps a replica of the rows its
+// Offline / local query execution (PLAN §10 "Full offline"). An offline client keeps a replica of the rows its
 // queries returned (same documents, same encoded index keys) and runs *explicitly registered* queries against it
 // with the same `QueryImpl` as the engine: same index ranges, filters, order, pagination cursors and read sets.
 //

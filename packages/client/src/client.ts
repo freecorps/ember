@@ -106,7 +106,7 @@ export interface EmberClientOptions {
    */
   unsubscribeGraceMs?: number;
   /**
-   * Pre-warm (PLAN §19 "Primeira requisição"): open the shard socket while the auth token is being fetched (the TLS
+   * Pre-warm (PLAN §19 "First request"): open the shard socket while the auth token is being fetched (the TLS
    * handshake and the Durable Object's cold wake overlap the token round trip) and send the subscriptions right after
    * `hello`, without waiting for `ready` (the server handles a socket's frames in order). Default true; `false` =
    * token first, then socket, then subscriptions after `ready`.
