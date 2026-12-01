@@ -11,7 +11,8 @@
  * - Client: `createKtGossip(client, { logId, getSth, getConsistency, onSplitView })` joins `e2ee-kt:<logId>`,
  *   announces the latest STH this client verified (`getSth`, with the witness's cosignature when it has one) once when
  *   created and on each `announce()` (call it after each head the client accepts), at most once per
- *   `minBroadcastIntervalMs`, and checks every peer's: signed by its log key (`decodeGossip`), then the same
+ *   `minBroadcastIntervalMs` (one the channel refuses, not joined yet, is tried again shortly, never counted as sent),
+ *   and checks every peer's (each proof waited for at most `proofTimeoutMs`): signed by its log key (`decodeGossip`), then the same
  *   key, the same statement at the same size, a consistency proof across sizes (`getConsistency`, the log's
  *   `kt.consistency`), `compareGossip`. A conflict is `onSplitView(KtSplitViewDetected, theirs)`: alert the user, as
  *   for the witness. A peer ahead is `onNewerSth` (verify again). A peer's message never changes what this client
@@ -76,6 +77,11 @@ export type KtGossipOptions = {
   minBroadcastIntervalMs?: number;
   /** The channel's payload cap (default `KT_GOSSIP_MAX_PAYLOAD`): a cosignature that does not fit is left out. */
   maxPayloadBytes?: number;
+  /**
+   * How long one peer's consistency proof is waited for (default 10 s): past it, nothing is decided from that message
+   * (as for a refused proof) and the next messages are checked.
+   */
+  proofTimeoutMs?: number;
 };
 
 export type KtGossip = {
@@ -99,11 +105,14 @@ export function createKtGossip(channels: KtGossipTransport, o: KtGossipOptions):
   if (!isKtLogIdShape(o.logId) || typeof o.getSth !== "function" || typeof o.getConsistency !== "function" || typeof o.onSplitView !== "function") throw invalidInput("witness", "format");
   const interval = o.minBroadcastIntervalMs ?? KT_GOSSIP_INTERVAL_MS;
   const max = o.maxPayloadBytes ?? KT_GOSSIP_MAX_PAYLOAD;
-  if (!Number.isSafeInteger(interval) || interval < 0 || !Number.isSafeInteger(max) || max < 1) throw invalidInput("witness", "range");
+  const proofTimeout = o.proofTimeoutMs ?? 10_000;
+  if (!Number.isSafeInteger(interval) || interval < 0 || !Number.isSafeInteger(max) || max < 1 || !Number.isSafeInteger(proofTimeout) || proofTimeout < 1) throw invalidInput("witness", "range");
   const ch = channels.channel(ktGossipChannelName(o.logId), o.shard !== undefined ? { shard: o.shard } : {});
   let stopped = false;
   let lastSent = -Infinity;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  // A publish the channel refused (not joined yet): retried after this long, doubling up to 30 s.
+  let retryMs = 500;
   // Messages are checked one at a time, in arrival order (a check awaits the client's head and the log's proof).
   let queue: Promise<void> = Promise.resolve();
 
@@ -115,8 +124,18 @@ export function createKtGossip(channels: KtGossipTransport, o: KtGossipOptions):
     let payload = encodeGossip(head.sth, head.cosig);
     if (payload.length > max) payload = encodeGossip(head.sth);
     if (payload.length > max) return;
+    // Refused (the channel has not joined yet): not delivered, so not counted (`lastSent`); tried again shortly.
+    if (ch.publish(payload) === false) {
+      if (!timer)
+        timer = setTimeout(() => {
+          timer = null;
+          void announce().catch(() => undefined);
+        }, retryMs);
+      retryMs = Math.min(retryMs * 2, 30_000);
+      return;
+    }
+    retryMs = 500;
     lastSent = Date.now();
-    ch.publish(payload);
   }
   // One send at a time: `lastSent` moves only once `getSth()` answered, so a concurrent `announce()` would pass the
   // throttle too. Those asked meanwhile share ONE follow-up after it (throttled as any other), and resolve with it.
@@ -167,11 +186,18 @@ export function createKtGossip(channels: KtGossipTransport, o: KtGossipOptions):
     }
     let proof: readonly Uint8Array[] | undefined;
     if (mine.sth.treeSize !== theirs.sth.treeSize) {
+      let deadline: ReturnType<typeof setTimeout> | undefined;
       try {
-        proof = await o.getConsistency(Math.min(mine.sth.treeSize, theirs.sth.treeSize), Math.max(mine.sth.treeSize, theirs.sth.treeSize));
+        // Bounded: a proof that never comes never holds back the messages behind this one.
+        proof = await Promise.race([
+          o.getConsistency(Math.min(mine.sth.treeSize, theirs.sth.treeSize), Math.max(mine.sth.treeSize, theirs.sth.treeSize)),
+          new Promise<never>((_, no) => (deadline = setTimeout(() => no(new Error("timeout")), proofTimeout))),
+        ]);
       } catch {
-        // No proof served (same key): nothing can be decided (and nothing is trusted) from this message.
+        // No proof served (same key), or not in time: nothing can be decided (and nothing is trusted) from this message.
         return;
+      } finally {
+        clearTimeout(deadline);
       }
       if (stopped) return;
     }

@@ -1024,3 +1024,59 @@ describe("the review of PR #208, eleventh round (unit)", () => {
     }
   });
 });
+
+describe("the review of PR #208, sixteenth round (unit)", () => {
+  it("gossip: an announcement the channel refuses (not joined yet) is not counted as sent and goes out once it joins", async () => {
+    const { log } = directory();
+    const head = log.log.state()!.sth!;
+    const net = hub();
+    let joined = false;
+    let delivered = 0;
+    const joining: KtGossipTransport = {
+      channel(name, o) {
+        const ch = net.channel(name, o);
+        return { ...ch, publish: (d) => (joined ? (delivered++, ch.publish(d)) : false) };
+      },
+    };
+    vi.useFakeTimers();
+    try {
+      const g = createKtGossip(joining, { logId: "users", minBroadcastIntervalMs: 60_000, getSth: () => head, getConsistency: async () => [], onSplitView: () => undefined });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(delivered).toBe(0);
+      joined = true;
+      // Retried shortly, not at the end of the 60 s interval (nothing was sent).
+      await vi.advanceTimersByTimeAsync(500);
+      expect(delivered).toBe(1);
+      g.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gossip: a consistency proof that never comes is given up after proofTimeoutMs, and the next peer's conflict is reported", async () => {
+    const { log } = directory();
+    const small = log.log.state()!.sth!;
+    const fork = log.fork();
+    log.setLinks("user", "bob", 1, ktUser("bob").chain).publish([{ chain: "user", entity: "bob" }], T0 + 1000);
+    fork.setLinks("user", "mallory", 1, ktUser("mallory").chain).publish([{ chain: "user", entity: "mallory" }], T0 + 1000);
+    const mine = log.log.state()!.sth!;
+    const other = fork.log.state()!.sth!;
+    expect(other.treeSize).toBe(mine.treeSize);
+    const net = hub();
+    const splits: unknown[] = [];
+    const g = createKtGossip(net, {
+      logId: "users",
+      minBroadcastIntervalMs: 60_000,
+      proofTimeoutMs: 50,
+      getSth: () => mine,
+      getConsistency: () => new Promise(() => undefined),
+      onSplitView: (e) => splits.push((e as { data?: { reason?: string } }).data?.reason),
+    });
+    const peer = net.channel(ktGossipChannelName("users"), {});
+    peer.publish(encodeGossip(small)); // another size: its proof never comes
+    peer.publish(encodeGossip(other)); // the same size, another statement: a split view
+    await g.settled();
+    expect(splits).toEqual(["equivocation"]);
+    g.stop();
+  });
+});
