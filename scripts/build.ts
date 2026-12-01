@@ -64,6 +64,8 @@ async function buildCli(p: Pkg) {
   mkdirSync(out, { recursive: true });
   const external = Object.keys(p.json.dependencies ?? {}).flatMap((d) => [d, `${d}/*`]);
   const { dashboardFromSource, dashboardDir } = await import("../packages/cli/src/dashboard.ts");
+  // Resolve every input before starting any task, so a resolution failure leaves no task running.
+  const workerEntry = join(dashboardDir(), "src/worker.ts");
   const results = await Promise.allSettled([
     tsc(p.dir, ["--emitDeclarationOnly"]),
     esbuild.build({
@@ -81,7 +83,7 @@ async function buildCli(p: Pkg) {
       writeFileSync(join(out, "app.css"), src.css);
     }),
     esbuild.build({
-      entryPoints: [join(dashboardDir(), "src/worker.ts")],
+      entryPoints: [workerEntry],
       outfile: join(out, "worker.js"),
       bundle: true,
       format: "esm",
