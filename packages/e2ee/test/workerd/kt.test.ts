@@ -288,6 +288,14 @@ describe("KT phase 2 (#195): a quorum of cosigning witnesses, each in its own Du
     expect(await refusal(verify())).toBe("KtWitnessRequired:unavailable");
   });
 
+  it("one Durable Object serving several cosigning ids: each answers under its own id and key, whatever the order", async () => {
+    const shared = `shared-${Date.now()}-${n++}`;
+    for (const id of ["w2", "w1", "w3", "w2"]) {
+      const sp = await cosigner(id, shared).signedPolicy!();
+      expect(sp.witnessId).toBe(id);
+    }
+  });
+
   it("one witness shown a forked log: the quorum is a split view at once", async () => {
     const now = Date.now();
     const tag = `${now}-${n++}`;

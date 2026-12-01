@@ -136,7 +136,8 @@ export const app = defineApp({ channels: { "e2ee-pair:*": pairingChannel(), "e2e
 export class Witness extends DurableObject {
   private readonly handler: (req: Request) => Promise<Response>;
   private readonly storage: ReturnType<typeof sqlWitnessStorage>;
-  private cosigning: ((req: Request) => Promise<Response>) | null = null;
+  /** One cosigning handler per witness id (its base path and key). */
+  private readonly cosigning = new Map<string, (req: Request) => Promise<Response>>();
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env as never);
     this.storage = sqlWitnessStorage(ctx.storage.sql, <T>(fn: () => T) => ctx.storage.transactionSync(fn));
@@ -148,8 +149,12 @@ export class Witness extends DurableObject {
     if (!m) return this.handler(req);
     const id = m[1]!;
     const key = KT_WITNESS_KEYS[id]!;
-    this.cosigning ??= witnessHttpHandler(createReferenceWitness({ storage: this.storage, idpKeys: KT_IDP_KEYS, witnessId: id, witnessKey: { suite: key.suite, secretKey: key.secretKey } }), { base: `/cosign/${id}`, allowAnySubmitter: true });
-    return this.cosigning(req);
+    let handler = this.cosigning.get(id);
+    if (!handler) {
+      handler = witnessHttpHandler(createReferenceWitness({ storage: this.storage, idpKeys: KT_IDP_KEYS, witnessId: id, witnessKey: { suite: key.suite, secretKey: key.secretKey } }), { base: `/cosign/${id}`, allowAnySubmitter: true });
+      this.cosigning.set(id, handler);
+    }
+    return handler(req);
   }
 }
 
