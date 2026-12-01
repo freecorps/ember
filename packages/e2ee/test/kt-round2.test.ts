@@ -56,11 +56,15 @@ async function relayBacklog(log: TestKtLog, witness: { submit(s: KtSubmission): 
   log.updates = (i) => (reads.set(i, (reads.get(i) ?? 0) + 1), updates(i));
   const subs: KtSubmission[] = [];
   let size = 0;
-  for (let sub = log.submission(size, limits); sub; sub = log.submission(size, limits)) {
-    subs.push(sub);
-    size = (await witness.submit(sub)).treeSize;
+  try {
+    for (let sub = log.submission(size, limits); sub; sub = log.submission(size, limits)) {
+      subs.push(sub);
+      size = (await witness.submit(sub)).treeSize;
+    }
+  } finally {
+    // Restored even when a submission is refused: the counting wrapper never outlives this relay.
+    log.updates = updates;
   }
-  log.updates = updates;
   return { subs, reads, size };
 }
 
