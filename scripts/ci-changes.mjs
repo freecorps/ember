@@ -25,6 +25,8 @@ const PACK_ONLY = [/^LICENSE$/, /^packages\/[^/]+\/README\.md$/];
 const EXTRA_DEPS = {
   // `ember e2ee migrate` dynamically loads @freecorps/ember-e2ee from the user's project.
   "@freecorps/ember-cli": ["@freecorps/ember-e2ee"],
+  // apps/dashboard/test/worker.test.ts imports packages/server/src/limits.ts to check parity with the engine.
+  "@freecorps/ember-dashboard": ["@freecorps/ember-server"],
 };
 
 /** Workspaces that have dedicated CI jobs outside `rest`. */

@@ -73,6 +73,14 @@ describe("ci-changes", () => {
     expect(r.test_e2ee).toBe(false);
   });
 
+  test("a server-only change runs the dashboard suite (its tests import packages/server/src/limits.ts)", () => {
+    const r = detectChanges(["packages/server/src/limits.ts"], workspaces);
+    expect(r.all).toBe(false);
+    expect(r.affected).toContain("@freecorps/ember-dashboard");
+    expect(r.test_browser).toBe(true);
+    expect(r.browser_packages.split(" ")).toContain("@freecorps/ember-dashboard");
+  });
+
   test("an example-only change skips pack and unrelated packages", () => {
     const r = detectChanges(["examples/chat/ember/messages.ts"], workspaces);
     expect(r.all).toBe(false);
