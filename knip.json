@@ -1,0 +1,66 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "rules": {
+    "exports": "off",
+    "types": "off",
+    "nsTypes": "off",
+    "duplicates": "off",
+    "optionalPeerDependencies": "off"
+  },
+  "ignore": [
+    "docs/**",
+    "examples/**",
+    "apps/example-expo/**",
+    "packages/cli/test/fixtures/**"
+  ],
+  "ignoreDependencies": [
+    "@cloudflare/workers-types",
+    "@freecorps/ember-values",
+    "wrangler"
+  ],
+  "ignoreBinaries": [
+    "playwright-core"
+  ],
+  "workspaces": {
+    ".": {
+      "project": ["scripts/**/*.{ts,mjs}"],
+      "entry": [
+        "scripts/bench-hot-path.ts",
+        "vitest.shared.mjs"
+      ]
+    },
+    "packages/*": {
+      "entry": [
+        "bench/*.ts",
+        "scripts/*.ts",
+        "test/*.typecheck.ts",
+        "test/workerd*/worker.ts",
+        "test/browser/*page.ts",
+        "test/browser/*worker.ts"
+      ],
+      "project": ["src/**/*.{ts,tsx}", "test/**/*.{ts,tsx}", "scripts/**/*.{ts,mjs}", "bench/**/*.{ts,mjs}"]
+    },
+    "packages/cli": {
+      "ignoreDependencies": [
+        "@freecorps/ember-client",
+        "@freecorps/ember-runtime",
+        "@freecorps/ember-migrations"
+      ]
+    },
+    "packages/client": {
+      "entry": [
+        "bench/*.ts",
+        "test/workerd/worker.ts"
+      ]
+    },
+    "packages/expo-push": {
+      "ignoreDependencies": [
+        "react-native"
+      ]
+    },
+    "apps/dashboard": {
+      "entry": ["src/app/embed.tsx", "test/**/*.test.{ts,tsx}"],
+      "project": ["src/**/*.{ts,tsx}", "test/**/*.{ts,tsx}"]
+    }
+  }
+}

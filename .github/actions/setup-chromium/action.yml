@@ -1,0 +1,44 @@
+name: setup-chromium
+description: Cached Playwright Chromium, skipping apt install-deps unless shared libraries are missing.
+inputs:
+  working-directory:
+    description: Workspace directory that depends on playwright-core.
+    default: apps/dashboard
+runs:
+  using: composite
+  steps:
+    - name: Resolve playwright-core version
+      id: playwright
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Chromium
+      id: chromium-cache
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-chromium-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+
+    - name: Install Chromium
+      if: steps.chromium-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: npx --no playwright-core install chromium
+
+    - name: Install missing Chromium OS dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        bins=$(find "$HOME/.cache/ms-playwright" -type f \( -name chrome -o -name chrome-headless-shell \))
+        test -n "$bins"
+        missing=0
+        while IFS= read -r bin; do
+          if ldd "$bin" | grep '=> not found'; then
+            missing=1
+          fi
+        done <<< "$bins"
+        if [[ "$missing" -eq 1 ]]; then
+          npx --no playwright-core install-deps chromium
+        fi

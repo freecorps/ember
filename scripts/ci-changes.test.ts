@@ -1,0 +1,182 @@
+import { describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { ROOT, detectChanges, readWorkspaces } from "./ci-changes.mjs";
+import { shardWorkspaces } from "./run-rest-tests.mjs";
+
+const workspaces = readWorkspaces();
+
+describe("ci-changes", () => {
+  test("docs and markdown-only PRs skip all heavy jobs", () => {
+    const r = detectChanges(["docs/PLAN.md", "README.md", "examples/e2ee/README.md", "AGENTS.md"], workspaces);
+    expect(r.all).toBe(false);
+    expect(r.types).toBe(false);
+    expect(r.pack).toBe(false);
+    expect(r.test_runtime).toBe(false);
+    expect(r.test_cli).toBe(false);
+    expect(r.test_auth).toBe(false);
+    expect(r.test_e2ee).toBe(false);
+    expect(r.test_e2ee_example).toBe(false);
+    expect(r.test_browser).toBe(false);
+    expect(r.test_rest).toBe(false);
+  });
+
+  test("LICENSE or publishable package README changes trigger pack only", () => {
+    for (const file of ["LICENSE", "packages/e2ee/README.md"]) {
+      const r = detectChanges([file], workspaces);
+      expect(r.all).toBe(false);
+      expect(r.pack).toBe(true);
+      expect(r.types).toBe(false);
+      expect(r.test_runtime).toBe(false);
+      expect(r.test_e2ee).toBe(false);
+      expect(r.test_rest).toBe(false);
+    }
+  });
+
+  test("a leaf component change runs types, pack, that package in rest, and cli (reads its schema)", () => {
+    const r = detectChanges(["packages/flags/src/index.ts"], workspaces);
+    expect(r.all).toBe(false);
+    expect(r.types).toBe(true);
+    expect(r.pack).toBe(true);
+    expect(r.test_runtime).toBe(false);
+    expect(r.test_cli).toBe(true);
+    expect(r.affected).not.toContain("@freecorps/ember-cli");
+    expect(r.test_auth).toBe(false);
+    expect(r.test_e2ee).toBe(false);
+    expect(r.test_e2ee_example).toBe(false);
+    expect(r.test_browser).toBe(false);
+    expect(r.test_rest).toBe(true);
+    expect(r.rest_packages).toBe("@freecorps/ember-flags");
+  });
+
+  test("an e2ee change triggers e2ee, browser (e2ee browser tests), e2ee example, cli (dynamic load), and pack", () => {
+    const r = detectChanges(["packages/e2ee/src/keys.ts"], workspaces);
+    expect(r.all).toBe(false);
+    expect(r.types).toBe(true);
+    expect(r.pack).toBe(true);
+    expect(r.test_e2ee).toBe(true);
+    expect(r.test_e2ee_example).toBe(true);
+    expect(r.test_browser).toBe(true);
+    expect(r.browser_packages).toContain("@freecorps/ember-e2ee");
+    expect(r.test_cli).toBe(true);
+    expect(r.test_runtime).toBe(false);
+    expect(r.test_auth).toBe(false);
+  });
+
+  test("an apps/dashboard change triggers browser, cli (bundles dashboard), pack, and files-auth-jobs", () => {
+    const r = detectChanges(["apps/dashboard/src/worker.ts"], workspaces);
+    expect(r.all).toBe(false);
+    expect(r.types).toBe(true);
+    expect(r.pack).toBe(true);
+    expect(r.test_browser).toBe(true);
+    expect(r.browser_packages.split(" ")).toContain("@freecorps/ember-dashboard");
+    expect(r.test_cli).toBe(true);
+    expect(r.test_rest).toBe(true);
+    expect(r.rest_packages).toContain("@freecorps/ember-example-files-auth-jobs");
+    expect(r.test_runtime).toBe(false);
+    expect(r.test_auth).toBe(false);
+  });
+
+  test("a cli-only change runs the e2ee suite (its migration tests run the CLI's deploy guard)", () => {
+    const r = detectChanges(["packages/cli/src/deploy/preflight.ts"], workspaces);
+    expect(r.all).toBe(false);
+    expect(r.test_cli).toBe(true);
+    expect(r.test_e2ee).toBe(true);
+    expect(r.affected).not.toContain("@freecorps/ember-e2ee");
+    expect(r.test_runtime).toBe(false);
+  });
+
+  test("a server-only change runs the dashboard suite (its tests import packages/server/src/limits.ts)", () => {
+    const r = detectChanges(["packages/server/src/limits.ts"], workspaces);
+    expect(r.all).toBe(false);
+    expect(r.tested).toContain("@freecorps/ember-dashboard");
+    expect(r.test_browser).toBe(true);
+    expect(r.browser_packages.split(" ")).toContain("@freecorps/ember-dashboard");
+  });
+
+  test("an example-only change runs cli (reads its schema) but skips pack and unrelated packages", () => {
+    const r = detectChanges(["examples/chat/ember/messages.ts"], workspaces);
+    expect(r.all).toBe(false);
+    expect(r.types).toBe(true);
+    expect(r.pack).toBe(false);
+    expect(r.test_rest).toBe(true);
+    expect(r.rest_packages).toBe("@freecorps/ember-example-chat");
+    expect(r.test_cli).toBe(true);
+    expect(r.test_e2ee_example).toBe(false);
+    expect(r.test_runtime).toBe(false);
+    expect(r.test_e2ee).toBe(false);
+  });
+
+  test("root / workflow / script files fail open and run everything", () => {
+    for (const file of ["package.json", "bun.lock", "vitest.shared.mjs", ".github/workflows/ci.yml", "scripts/build.ts"]) {
+      const r = detectChanges([file], workspaces);
+      expect(r.all).toBe(true);
+      expect(r.types).toBe(true);
+      expect(r.pack).toBe(true);
+      expect(r.test_runtime).toBe(true);
+      expect(r.test_e2ee).toBe(true);
+      expect(r.rest_packages).toBe("");
+    }
+  });
+
+  test("null file list (push to main / workflow_call / unresolved diff) fails open", () => {
+    const r = detectChanges(null, workspaces);
+    expect(r.all).toBe(true);
+    expect(r.test_runtime).toBe(true);
+    expect(r.test_rest).toBe(true);
+    expect(r.rest_packages).toBe("");
+  });
+
+  test("a file under a deleted workspace manifest fails open", () => {
+    const withoutFlags = workspaces.filter((w) => w.name !== "@freecorps/ember-flags");
+    const r = detectChanges(["packages/flags/package.json", "packages/flags/src/index.ts"], withoutFlags);
+    expect(r.all).toBe(true);
+    expect(r.test_rest).toBe(true);
+    expect(r.rest_packages).toBe("");
+  });
+});
+
+describe("shardWorkspaces", () => {
+  test("partitions every workspace cleanly across 2 shards with no duplicates or drops", () => {
+    const testable = workspaces.filter((w) => w.hasTest);
+    const s1 = shardWorkspaces(testable, 1, 2).map((w) => w.name);
+    const s2 = shardWorkspaces(testable, 2, 2).map((w) => w.name);
+    expect(s1.length).toBeGreaterThan(0);
+    expect(s2.length).toBeGreaterThan(0);
+    expect(new Set([...s1, ...s2]).size).toBe(testable.length);
+    expect(s1.length + s2.length).toBe(testable.length);
+  });
+});
+
+describe("cross-workspace path imports", () => {
+  // A workspace that imports another's files by relative path (not through package.json) must still be tested when
+  // that workspace changes: through a declared dependency, EXTRA_DEPS or TEST_READS. Template-literal paths
+  // (e.g. `../../${pkg}/src/component.ts`) are not resolved here; list those in TEST_READS by hand.
+  test("every static relative import into another workspace is covered by the selector", () => {
+    const byDir = [...workspaces].sort((a, b) => b.dir.length - a.dir.length);
+    const ownerOf = (rel: string) => byDir.find((w) => rel === w.dir || rel.startsWith(`${w.dir}/`));
+    const skip = new Set(["node_modules", "dist", "_generated", ".wrangler"]);
+    const walk = function* (dir: string): Generator<string> {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        if (skip.has(e.name)) continue;
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) yield* walk(p);
+        else if (/\.(ts|tsx|mts|mjs|js|cjs)$/.test(e.name) && !e.name.endsWith(".d.ts")) yield p;
+      }
+    };
+    const missing: string[] = [];
+    for (const w of workspaces) {
+      for (const file of walk(path.join(ROOT, w.dir))) {
+        for (const m of readFileSync(file, "utf8").matchAll(/["'`]((?:\.\.\/)+[^"'`\s$]+)["'`]/g)) {
+          const rel = path.relative(ROOT, path.resolve(path.dirname(file), m[1]!)).replaceAll("\\", "/");
+          const target = rel.startsWith("..") ? undefined : ownerOf(rel);
+          if (!target || target.name === w.name) continue;
+          if (!detectChanges([`${target.dir}/src/index.ts`], workspaces).tested.includes(w.name)) {
+            missing.push(`${path.relative(ROOT, file)} imports ${m[1]} (${target.name}) but is not tested when it changes`);
+          }
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+});

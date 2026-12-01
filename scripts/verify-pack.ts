@@ -9,9 +9,9 @@
 //   - Node-safe packages import at runtime; the CLI builds the dashboard from its prebuilt copy;
 //   - `ember dev` bundles the published runtime into a Worker, serves it, and a mutation + query round-trip works.
 //
-//   bun scripts/verify-pack.ts [--no-build] [--keep] [--node /path/to/node] [--skip-dev]
+//   bun scripts/verify-pack.ts [--no-build] [--keep] [--node /path/to/node] [--npm-cache /path/to/cache] [--skip-dev]
 //
-// Temp dirs (project, tarballs, npm cache) are removed at the end unless --keep.
+// Temp dirs (project, tarballs, npm cache unless --npm-cache / EMBER_VERIFY_PACK_NPM_CACHE is set) are removed at the end unless --keep.
 
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
@@ -21,11 +21,16 @@ import { pack, stage } from "./release.ts";
 
 const args = process.argv.slice(2);
 const flag = (f: string) => args.includes(f);
-const NODE = flag("--node") ? args[args.indexOf("--node") + 1]! : "node";
+const flagValue = (f: string) => {
+  const i = args.indexOf(f);
+  return i >= 0 ? args[i + 1] : undefined;
+};
+const NODE = flagValue("--node") ?? "node";
 
 const tmp = mkdtempSync(join(tmpdir(), "ember-verify-"));
 const app = join(tmp, "app");
-const cache = join(tmp, "npm-cache");
+const cache = flagValue("--npm-cache") ?? process.env.EMBER_VERIFY_PACK_NPM_CACHE ?? join(tmp, "npm-cache");
+mkdirSync(cache, { recursive: true });
 // Plain Node: no inherited flags or loaders from the caller.
 const env = { ...process.env, NODE_OPTIONS: "", npm_config_cache: cache, npm_config_update_notifier: "false" };
 let failures = 0;
@@ -49,10 +54,27 @@ function run(cmd: string, argv: string[], cwd = app, expectFail = false): string
   return out;
 }
 
+function runAsync(cmd: string, argv: string[], cwd = app, expectFail = false): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(cmd, argv, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (expectFail ? code === 0 : code !== 0) reject(new Error(`${cmd} ${argv.join(" ")} → exit ${code}\n${out.slice(-4000)}`));
+      else resolvePromise(out);
+    });
+  });
+}
+
 // Through the bin link npm created (proves the package.json "bin" entry survives packing).
 const EMBER_BIN = () => join(app, "node_modules/.bin/ember");
 const ember = (...a: string[]) => run(NODE, [EMBER_BIN(), ...a]);
 const tsc = (project: string, expectFail = false) => run(NODE, [join(app, "node_modules/typescript/bin/tsc"), "--noEmit", "-p", project], app, expectFail);
+const tscAsync = (project: string, expectFail = false) => runAsync(NODE, [join(app, "node_modules/typescript/bin/tsc"), "--noEmit", "-p", project], app, expectFail);
 
 const CONSUMER = `import { EmberClient } from "@freecorps/ember-client";
 import { useSmoothText } from "@freecorps/ember-agent/react";
@@ -162,7 +184,7 @@ async function devRoundTrip() {
 try {
   console.log(`verify-pack: ${tmp} (node: ${run(NODE, ["--version"], tmp).trim()})`);
   const staged = await stage({ build: !flag("--no-build") });
-  const packed = pack(staged, join(tmp, "tarballs"));
+  const packed = await pack(staged, join(tmp, "tarballs"));
 
   console.log("\ntarballs:");
   for (const p of packed) {
@@ -186,8 +208,8 @@ try {
   mkdirSync(app, { recursive: true });
   writeFileSync(join(app, "package.json"), JSON.stringify({ name: "ember-verify-app", private: true, type: "module" }, null, 2));
   const ts = JSON.parse(readFileSync(join(import.meta.dir, "..", "node_modules/typescript/package.json"), "utf8")).version;
-  await step("npm install tarballs (+ typescript, react, @types/react)", () => {
-    run("npm", ["install", "--no-audit", "--no-fund", "--loglevel=error", ...packed.map((p) => p.tarball), `typescript@${ts}`, "react@19", "@types/react@19"]);
+  await step("npm install tarballs (+ typescript, react, @types/react, @types/node)", () => {
+    run("npm", ["install", "--no-audit", "--no-fund", "--prefer-offline", "--loglevel=error", ...packed.map((p) => p.tarball), `typescript@${ts}`, "react@19", "@types/react@19", "@types/node@22"]);
   });
   await step("ember --help on plain node", () => {
     const out = ember("--help");
@@ -211,15 +233,14 @@ try {
   writeFileSync(join(app, "tsconfig.bundler.json"), tsconfig(bundler, ["src/consumer.ts"]));
   writeFileSync(join(app, "tsconfig.error.json"), tsconfig(bundler, ["src/consumer-error.ts"]));
   writeFileSync(join(app, "tsconfig.nodenext.json"), tsconfig({ module: "NodeNext", moduleResolution: "NodeNext", types: ["node"] }, ["src/nodenext.ts"]));
-  await step("types: server + client + react + agent/react + presence/react + flags/react + dashboard-sdk + generated api (bundler, skipLibCheck off)", () => void tsc("tsconfig.bundler.json"));
-  await step("types: a wrong arg type is rejected (types are not any)", () => {
-    const out = tsc("tsconfig.error.json", true);
-    if (!/TS2322|TS2345|TS2769/.test(out)) throw new Error(`unexpected tsc output:\n${out}`);
-  });
-  await step("types: values + server(/testing) + client + e2ee (NodeNext)", () => {
-    run("npm", ["install", "--no-audit", "--no-fund", "--loglevel=error", "@types/node@22"]);
-    tsc("tsconfig.nodenext.json");
-  });
+  await Promise.all([
+    step("types: server + client + react + agent/react + presence/react + flags/react + dashboard-sdk + generated api (bundler, skipLibCheck off)", () => tscAsync("tsconfig.bundler.json").then(() => undefined)),
+    step("types: a wrong arg type is rejected (types are not any)", async () => {
+      const out = await tscAsync("tsconfig.error.json", true);
+      if (!/TS2322|TS2345|TS2769/.test(out)) throw new Error(`unexpected tsc output:\n${out}`);
+    }),
+    step("types: values + server(/testing) + client + e2ee (NodeNext)", () => tscAsync("tsconfig.nodenext.json").then(() => undefined)),
+  ]);
   await step("client subpaths on node: /multitab and /files, and the modules the client loads with import()", () => {
     run(NODE, [
       "--input-type=module",

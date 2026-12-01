@@ -10,8 +10,8 @@
     "web": "vite web",
     "build:web": "vite build web",
     "codegen": "ember codegen",
-    "typecheck": "ember codegen && tsc -b tsconfig.json && tsc -p web/tsconfig.json",
-    "test": "ember codegen && tsc -b tsconfig.json && tsc -p web/tsconfig.json && vitest run",
+    "typecheck": "ember codegen && tsgo -b tsconfig.json && tsgo -p web/tsconfig.json",
+    "test": "ember codegen && tsgo -b tsconfig.json && tsgo -p web/tsconfig.json && vitest run",
     "deploy": "ember deploy --wait"
   },
   "dependencies": {

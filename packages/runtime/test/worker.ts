@@ -96,7 +96,7 @@ export const input: EmberConfig = {
     if ((msg.args as { fail?: boolean }).fail) throw new Error("queue down");
   },
   files: {
-    gcGraceMs: 300,
+    gcGraceMs: 1000,
     // Stands in for the Images binding: "transforms" by prefixing the bytes with the requested width/format.
     images: {
       input(stream: ReadableStream<Uint8Array>) {

@@ -172,7 +172,12 @@
     "access": "public"
   },
   "scripts": {
-    "test": "vitest run && vitest run -c vitest.workerd.config.ts && vitest run -c vitest.app.config.ts && vitest run -c vitest.migrations.config.ts"
+    "test": "vitest run && vitest run -c vitest.browser.config.ts && vitest run -c vitest.workerd.config.ts && vitest run -c vitest.app.config.ts && vitest run -c vitest.migrations.config.ts",
+    "test:node": "vitest run",
+    "test:browser": "vitest run -c vitest.browser.config.ts",
+    "test:workerd": "vitest run -c vitest.workerd.config.ts",
+    "test:app": "vitest run -c vitest.app.config.ts",
+    "test:migrations": "vitest run -c vitest.migrations.config.ts"
   },
   "dependencies": {
     "@freecorps/ember-server": "workspace:*",

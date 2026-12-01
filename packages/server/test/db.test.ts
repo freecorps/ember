@@ -159,11 +159,7 @@ describe("functions", () => {
     const s = fresh();
     const author = withUser(s);
     // @ts-expect-error mutation handlers must be synchronous
-    const bad = mutationGeneric({
-      handler: async (ctx) => {
-        ctx.db.insert("messages", { channel: "a", author, body: "x", likes: 0 });
-      },
-    });
+    const bad = mutationGeneric({ handler: async (ctx) => { ctx.db.insert("messages", { channel: "a", author, body: "x", likes: 0 }); } });
     expect(code(() => s.engine.runMutation(bad as any))).toBe("AsyncHandler");
     expect(s.run((db) => db.query("messages").collect()).value).toEqual([]);
     // @ts-expect-error query handlers must be synchronous too

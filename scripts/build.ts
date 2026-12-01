@@ -9,8 +9,9 @@
 //
 // In-repo development does not need this: tests, typecheck and `ember dev` run from the TypeScript sources.
 
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import * as esbuild from "esbuild";
 
@@ -47,53 +48,112 @@ export function publishablePackages(): Pkg[] {
   return out;
 }
 
-function tsc(dir: string, extra: string[] = []) {
-  const r = spawnSync(TSC, ["-p", join(dir, "tsconfig.build.json"), ...extra], { stdio: "inherit", cwd: dir });
-  if (r.status !== 0) throw new Error(`tsc failed in ${dir}`);
+function tsc(dir: string, extra: string[] = []): Promise<void> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(TSC, ["-p", join(dir, "tsconfig.build.json"), ...extra], { stdio: "inherit", cwd: dir });
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      if (code === 0) resolvePromise();
+      else reject(new Error(`tsc failed in ${dir} (exit ${code ?? "signal"})`));
+    });
+  });
 }
 
 async function buildCli(p: Pkg) {
-  tsc(p.dir, ["--emitDeclarationOnly"]);
-  const external = Object.keys(p.json.dependencies ?? {}).flatMap((d) => [d, `${d}/*`]);
-  await esbuild.build({
-    entryPoints: [join(p.dir, "src/index.ts")],
-    outfile: join(p.dir, "dist/index.js"),
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    target: "node22",
-    external,
-    logLevel: "warning",
-  });
-
-  // Prebuilt dashboard: SPA (React from apps/dashboard) and the Worker module exporting createDashboard.
-  const { dashboardFromSource, dashboardDir } = await import("../packages/cli/src/dashboard.ts");
   const out = join(p.dir, "dist/dashboard");
   mkdirSync(out, { recursive: true });
-  const src = await dashboardFromSource();
-  writeFileSync(join(out, "app.js"), src.js);
-  writeFileSync(join(out, "app.css"), src.css);
-  await esbuild.build({
-    entryPoints: [join(dashboardDir(), "src/worker.ts")],
-    outfile: join(out, "worker.js"),
-    bundle: true,
-    format: "esm",
-    platform: "neutral",
-    target: "es2023",
-    logLevel: "warning",
-  });
+  const external = Object.keys(p.json.dependencies ?? {}).flatMap((d) => [d, `${d}/*`]);
+  const { dashboardFromSource, dashboardDir } = await import("../packages/cli/src/dashboard.ts");
+  // Resolve every input before starting any task, so a resolution failure leaves no task running.
+  const workerEntry = join(dashboardDir(), "src/worker.ts");
+  const results = await Promise.allSettled([
+    tsc(p.dir, ["--emitDeclarationOnly"]),
+    esbuild.build({
+      entryPoints: [join(p.dir, "src/index.ts")],
+      outfile: join(p.dir, "dist/index.js"),
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "node22",
+      external,
+      logLevel: "warning",
+    }),
+    dashboardFromSource().then((src) => {
+      writeFileSync(join(out, "app.js"), src.js);
+      writeFileSync(join(out, "app.css"), src.css);
+    }),
+    esbuild.build({
+      entryPoints: [workerEntry],
+      outfile: join(out, "worker.js"),
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      target: "es2023",
+      logLevel: "warning",
+    }),
+  ]);
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+  if (failed) throw failed.reason;
+}
+
+async function buildOne(p: Pkg) {
+  const t = performance.now();
+  rmSync(join(p.dir, "dist"), { recursive: true, force: true });
+  if (p.name === "@freecorps/ember-cli") await buildCli(p);
+  else await tsc(p.dir);
+  if (!existsSync(join(p.dir, "dist/index.js"))) throw new Error(`${p.name}: dist/index.js missing after build`);
+  console.log(`built ${p.name} (${Math.round(performance.now() - t)} ms)`);
 }
 
 export async function build(only?: string[]) {
-  for (const p of publishablePackages()) {
-    if (only?.length && !only.some((o) => p.name === o || p.name.endsWith(`-${o}`))) continue;
-    const t = performance.now();
-    rmSync(join(p.dir, "dist"), { recursive: true, force: true });
-    if (p.name === "@freecorps/ember-cli") await buildCli(p);
-    else tsc(p.dir);
-    if (!existsSync(join(p.dir, "dist/index.js"))) throw new Error(`${p.name}: dist/index.js missing after build`);
-    console.log(`built ${p.name} (${Math.round(performance.now() - t)} ms)`);
+  const all = publishablePackages();
+  const selected = only?.length
+    ? all.filter((p) => only.some((o) => p.name === o || p.name.endsWith(`-${o}`)))
+    : all;
+  const selectedNames = new Set(selected.map((p) => p.name));
+  const depsOf = new Map<string, Set<string>>();
+  for (const p of selected) {
+    const deps = new Set<string>();
+    for (const dep of Object.keys({ ...p.json.dependencies, ...p.json.peerDependencies })) {
+      if (selectedNames.has(dep)) deps.add(dep);
+    }
+    depsOf.set(p.name, deps);
   }
+
+  const concurrency = Math.max(
+    1,
+    Number(process.env.EMBER_BUILD_CONCURRENCY) || Math.min(Math.max(availableParallelism(), 2), 6),
+  );
+  const done = new Set<string>();
+  const pending = new Set(selected);
+  const running = new Set<Promise<void>>();
+  let firstError: unknown = null;
+
+  const ready = () => [...pending].filter((p) => [...depsOf.get(p.name)!].every((d) => done.has(d)));
+
+  while ((pending.size > 0 || running.size > 0) && !firstError) {
+    for (const p of ready()) {
+      if (running.size >= concurrency || firstError) break;
+      pending.delete(p);
+      const task = buildOne(p)
+        .then(() => {
+          done.add(p.name);
+        })
+        .catch((err) => {
+          firstError ??= err;
+        })
+        .finally(() => {
+          running.delete(task);
+        });
+      running.add(task);
+    }
+    if (running.size === 0 && pending.size > 0) {
+      throw new Error(`build deadlock: unresolved dependencies for ${[...pending].map((p) => p.name).join(", ")}`);
+    }
+    if (running.size > 0) await Promise.race(running);
+  }
+  await Promise.allSettled(running);
+  if (firstError) throw firstError;
 }
 
 if (import.meta.main) await build(process.argv.slice(2));

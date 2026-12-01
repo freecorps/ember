@@ -300,9 +300,10 @@ describe("files: refcount + GC", () => {
     const shard = "org:files6";
     const a = await uploadSingle(shard, enc.encode("keep me"));
     const b = await uploadSingle(shard, enc.encode("drop me"));
-    for (const x of [a, b]) expect((await confirm(shard, x.ticket)).status).toBe(200);
+    // Reference both before confirming so a slow runner cannot fire the GC alarm between confirm and files:add.
     const keepId = await mutate(shard, "files:add", { title: "keep", file: a.ticket.storageId });
     const dropId = await mutate(shard, "files:add", { title: "drop", file: b.ticket.storageId });
+    for (const x of [a, b]) expect((await confirm(shard, x.ticket)).status).toBe(200);
     // Explicit delete of a referenced file is refused.
     await expect(mutate(shard, "files:deleteFile", { id: b.ticket.storageId })).rejects.toMatchObject({ code: "FileInUse" });
     // Taken before the remove: never later than the moment the shard marks the file unreferenced.
@@ -313,12 +314,12 @@ describe("files: refcount + GC", () => {
 
     const stub = shardStub(shard);
     await runDurableObjectAlarm(stub);
-    // Before the grace period (gcGraceMs 300) nothing is collected. On a slow runner the grace may already be over by
+    // Before the grace period (gcGraceMs 1000) nothing is collected. On a slow runner the grace may already be over by
     // the time this alarm ran: the file is then rightly gone, so only check while the grace is known not to be over.
-    // Read first, then the clock: under 300 ms after the read means it was still inside the grace when read.
+    // Read first, then the clock: under 1000 ms after the read means it was still inside the grace when read.
     const early = await query(shard, "files:meta", { id: b.ticket.storageId });
-    if (Date.now() - unreferencedBy < 300) expect(early).toMatchObject({ state: "ready" });
-    await sleep(350);
+    if (Date.now() - unreferencedBy < 1000) expect(early).toMatchObject({ state: "ready" });
+    await sleep(1050);
     const alarm = await runInDurableObject(stub, (_i: Shard, state) => state.storage.getAlarm());
     expect(alarm).not.toBeNull();
     await runDurableObjectAlarm(stub);
@@ -402,7 +403,7 @@ describe("files: objects no row references (orphan sweep)", () => {
     // Referenced: a ready file (row), and a pending upload's t/ object (row).
     const kept = await adminPost(`files/upload?shard=${shard}`, "kept bytes");
     expect(kept.status).toBe(200);
-    // Referenced by a document: unreferenced, the shard's own GC (gcGraceMs 300 here) could take it on a slow runner.
+    // Referenced by a document: unreferenced, the shard's own GC (gcGraceMs 1000 here) could take it on a slow runner.
     await mutate(shard, "files:add", { title: "kept", file: kept.body.value.id });
     const keptKey = fileKey(shard, await sha(enc.encode("kept bytes")));
     const pending = (await mutate(shard, "files:generate", { contentType: "text/plain" })) as UploadTicket;

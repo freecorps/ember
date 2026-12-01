@@ -16,6 +16,7 @@
     "noEmit": false,
     "emitDeclarationOnly": true,
     "allowImportingTsExtensions": true,
-    "customConditions": ["@freecorps/ember-source"]
+    "customConditions": ["@freecorps/ember-source"],
+    "types": ["node"]
   }
 }
