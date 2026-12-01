@@ -1,0 +1,279 @@
+// Maps changed files to affected workspace packages (and their transitive dependents) and CI job gates.
+// Pure Node ESM with zero dependencies so the `changes` CI job runs directly on GitHub's preinstalled Node
+// without installing Bun or workspace dependencies (~3s). Also imported by `scripts/check-changed.ts`.
+import { execFileSync } from "node:child_process";
+import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/** Paths that cannot affect typecheck, build, packaging, or any test suite. */
+const INERT = [
+  /^docs\//,
+  /^[^/]+\.md$/,
+  /^(packages|apps|examples)\/[^/]+\/README\.md$/,
+  /^LICENSE$/,
+  /^\.(vscode|cursor|agents|devcontainer)\//,
+  /^\.github\/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE)\//,
+  /^\.github\/workflows\/pr-size\.yml$/,
+];
+
+/** Cross-package links not declared in package.json (e.g. runtime dynamic imports). */
+const EXTRA_DEPS = {
+  // `ember e2ee migrate` dynamically loads @freecorps/ember-e2ee from the user's project.
+  "@freecorps/ember-cli": ["@freecorps/ember-e2ee"],
+};
+
+/** Workspaces that have dedicated CI jobs outside `rest`. */
+export const DEDICATED_TEST_PACKAGES = new Set([
+  "@freecorps/ember-runtime",
+  "@freecorps/ember-cli",
+  "@freecorps/ember-auth",
+  "@freecorps/ember-e2ee",
+  "@freecorps/ember-example-e2ee",
+  "@freecorps/ember-offline",
+  "@freecorps/ember-dashboard",
+]);
+
+export const BROWSER_PACKAGES = [
+  "@freecorps/ember-offline",
+  "@freecorps/ember-dashboard",
+  "@freecorps/ember-e2ee",
+];
+
+/**
+ * Reads workspace manifests from root package.json `workspaces`.
+ * Works with a sparse checkout containing only root package.json and workspace package.json files.
+ */
+export function readWorkspaces(root = ROOT) {
+  const rootPkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+  const patterns = Array.isArray(rootPkg.workspaces) ? rootPkg.workspaces : [];
+  const dirs = [];
+  for (const pattern of patterns) {
+    if (pattern.endsWith("/*")) {
+      const parent = pattern.slice(0, -2);
+      const absParent = path.join(root, parent);
+      if (!existsSync(absParent)) continue;
+      for (const entry of readdirSync(absParent, { withFileTypes: true })) {
+        if (entry.isDirectory()) dirs.push(`${parent}/${entry.name}`);
+      }
+    } else {
+      dirs.push(pattern);
+    }
+  }
+
+  const packages = [];
+  for (const dir of dirs.sort()) {
+    const manifestPath = path.join(root, dir, "package.json");
+    if (!existsSync(manifestPath)) continue;
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    if (!manifest.name) continue;
+    const allDeps = {
+      ...manifest.dependencies,
+      ...manifest.devDependencies,
+      ...manifest.peerDependencies,
+    };
+    const deps = Object.keys(allDeps).filter((dep) => String(allDeps[dep]).startsWith("workspace:"));
+    for (const extra of EXTRA_DEPS[manifest.name] ?? []) {
+      if (!deps.includes(extra)) deps.push(extra);
+    }
+    packages.push({
+      name: manifest.name,
+      dir,
+      publishable: dir.startsWith("packages/") && !manifest.private,
+      hasTest: Boolean(manifest.scripts?.test),
+      deps,
+    });
+  }
+  return packages;
+}
+
+/**
+ * Computes CI gate outputs for a list of changed file paths (relative to repo root, POSIX slashes).
+ * Returns `{ all: true, ... }` (fail-open) if `files` is null or any file is outside recognized workspaces
+ * and not inert.
+ */
+export function detectChanges(files, packages = readWorkspaces()) {
+  const allOn = (reason) => ({
+    all: true,
+    reason,
+    types: true,
+    pack: true,
+    test_runtime: true,
+    test_cli: true,
+    test_auth: true,
+    test_e2ee: true,
+    test_e2ee_example: true,
+    test_browser: true,
+    test_rest: true,
+    browser_packages: "",
+    rest_packages: "",
+    affected: packages.map((p) => p.name),
+  });
+
+  if (files === null) return allOn("full run (non-PR event or unresolved diff)");
+
+  const normalized = files.map((f) => f.replaceAll("\\", "/")).filter(Boolean);
+  if (normalized.length === 0) {
+    return {
+      all: false,
+      reason: "no changed files",
+      types: false,
+      pack: false,
+      test_runtime: false,
+      test_cli: false,
+      test_auth: false,
+      test_e2ee: false,
+      test_e2ee_example: false,
+      test_browser: false,
+      test_rest: false,
+      browser_packages: "",
+      rest_packages: "",
+      affected: [],
+    };
+  }
+
+  // Sort longest dir first so nested workspaces match specifically if ever added.
+  const byDir = [...packages].sort((a, b) => b.dir.length - a.dir.length);
+  const directlyAffected = new Set();
+
+  for (const file of normalized) {
+    if (INERT.some((re) => re.test(file))) continue;
+    const owner = byDir.find((p) => file === p.dir || file.startsWith(`${p.dir}/`));
+    if (!owner) return allOn(`global file changed: ${file}`);
+    directlyAffected.add(owner.name);
+  }
+
+  if (directlyAffected.size === 0) {
+    return {
+      all: false,
+      reason: "docs / inert files only",
+      types: false,
+      pack: false,
+      test_runtime: false,
+      test_cli: false,
+      test_auth: false,
+      test_e2ee: false,
+      test_e2ee_example: false,
+      test_browser: false,
+      test_rest: false,
+      browser_packages: "",
+      rest_packages: "",
+      affected: [],
+    };
+  }
+
+  // Build reverse dependency graph: dep -> [dependents]
+  const dependents = new Map(packages.map((p) => [p.name, []]));
+  for (const pkg of packages) {
+    for (const dep of pkg.deps) {
+      dependents.get(dep)?.push(pkg.name);
+    }
+  }
+
+  // BFS transitive closure
+  const affected = new Set(directlyAffected);
+  const queue = [...directlyAffected];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    for (const next of dependents.get(cur) ?? []) {
+      if (!affected.has(next)) {
+        affected.add(next);
+        queue.push(next);
+      }
+    }
+  }
+
+  const byName = new Map(packages.map((p) => [p.name, p]));
+  const has = (name) => affected.has(name);
+
+  const pack = [...affected].some((name) => {
+    const p = byName.get(name);
+    return p && (p.publishable || name === "@freecorps/ember-dashboard");
+  });
+
+  const browserAffected = BROWSER_PACKAGES.filter(has);
+  const restAffected = packages
+    .filter((p) => p.hasTest && !DEDICATED_TEST_PACKAGES.has(p.name) && affected.has(p.name))
+    .map((p) => p.name);
+
+  return {
+    all: false,
+    reason: `affected ${affected.size} workspace(s) from ${[...directlyAffected].sort().join(", ")}`,
+    types: true,
+    pack,
+    test_runtime: has("@freecorps/ember-runtime"),
+    test_cli: has("@freecorps/ember-cli"),
+    test_auth: has("@freecorps/ember-auth"),
+    test_e2ee: has("@freecorps/ember-e2ee"),
+    test_e2ee_example: has("@freecorps/ember-example-e2ee"),
+    test_browser: browserAffected.length > 0,
+    test_rest: restAffected.length > 0,
+    browser_packages: browserAffected.join(" "),
+    rest_packages: restAffected.join(" "),
+    affected: [...affected].sort(),
+  };
+}
+
+/** Resolves changed files for a GitHub Actions PR event (or returns null to fail open). */
+function resolveCiFiles() {
+  const event = process.env.GITHUB_EVENT_NAME;
+  if (event !== "pull_request") return null;
+
+  // GitHub PR checkouts with fetch-depth >= 2 are merge commits (HEAD^1 = target branch tip, HEAD^2 = PR head).
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "HEAD^2"], { cwd: ROOT, stdio: "ignore" });
+    const out = execFileSync("git", ["diff", "--name-only", "HEAD^1", "HEAD"], {
+      cwd: ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return out.split(/\r?\n/).filter(Boolean);
+  } catch {
+    // Fallback when running against a non-merge checkout with explicit base/head SHAs.
+    const baseSha = process.env.PR_BASE_SHA;
+    const headSha = process.env.PR_HEAD_SHA || "HEAD";
+    if (!baseSha) return null;
+    try {
+      const out = execFileSync("git", ["diff", "--name-only", `${baseSha}...${headSha}`], {
+        cwd: ROOT,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      return out.split(/\r?\n/).filter(Boolean);
+    } catch {
+      return null;
+    }
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const result = detectChanges(resolveCiFiles());
+  const outputs = {
+    all: String(result.all),
+    reason: result.reason,
+    types: String(result.types),
+    pack: String(result.pack),
+    test_runtime: String(result.test_runtime),
+    test_cli: String(result.test_cli),
+    test_auth: String(result.test_auth),
+    test_e2ee: String(result.test_e2ee),
+    test_e2ee_example: String(result.test_e2ee_example),
+    test_browser: String(result.test_browser),
+    test_rest: String(result.test_rest),
+    browser_packages: result.browser_packages,
+    rest_packages: result.rest_packages,
+  };
+
+  console.log(`ci-changes: ${result.reason}`);
+  for (const [k, v] of Object.entries(outputs)) {
+    console.log(`  ${k}=${v}`);
+  }
+
+  const outFile = process.env.GITHUB_OUTPUT;
+  if (outFile) {
+    const lines = Object.entries(outputs).map(([k, v]) => `${k}=${v.replace(/\r?\n/g, " ")}`).join("\n") + "\n";
+    appendFileSync(outFile, lines);
+  }
+}

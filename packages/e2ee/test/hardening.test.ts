@@ -648,7 +648,7 @@ describe("CSPRNG", () => {
     const sizes: number[] = [];
     vi.stubGlobal("crypto", {
       subtle,
-      getRandomValues: (a: Uint8Array) => {
+      getRandomValues: (a: Uint8Array<ArrayBuffer>) => {
         sizes.push(a.byteLength);
         if (a.byteLength > 65536) throw new Error("QuotaExceededError");
         return real(a);

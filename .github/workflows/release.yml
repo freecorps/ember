@@ -41,24 +41,33 @@ jobs:
   # The published CLI must also run on the oldest Node it supports (`engines`: >= 22).
   verify-node-22:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with: { node-version: "22" }
+      - name: Restore verify-pack npm cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ember-verify-pack-npm
+          key: verify-pack-npm-v1-${{ runner.os }}-${{ hashFiles('bun.lock', 'scripts/verify-pack.ts') }}
+          restore-keys: |
+            verify-pack-npm-v1-${{ runner.os }}-
       - run: bun run build
       # Installs the packed tarballs in a temp project; runs the CLI on this Node version.
-      - run: bun scripts/verify-pack.ts --no-build
+      - run: bun scripts/verify-pack.ts --no-build --npm-cache ~/.cache/ember-verify-pack-npm
 
   publish:
     needs: [ci, verify-node-22]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org

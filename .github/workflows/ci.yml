@@ -1,12 +1,15 @@
-# Everything `bun run check`, the two app typechecks, `bun run build` and `verify-pack` cover, as parallel jobs: the
-# wall time is the slowest job (about a minute and a half), not the sum. One job used to run it all in about 8 minutes,
-# most of it waiting for the runtime's workerd suite (49 files, one after the other).
+# Everything `bun run check`, the two app typechecks, `bun run build` and `verify-pack` cover, as parallel,
+# change-aware jobs (inspired by pingdotgg/t3code):
 #
-#   - types: tsc for the packages and the two apps, and lint:any;
-#   - test:  one job per row of the matrix below. The heavy suites get their own runners (the runtime's and the CLI's
-#            are split with `vitest --shard`); `rest` is every other workspace, so a new package's tests run there
-#            with no change to this file;
-#   - pack:  build + verify-pack (what npm would get).
+#   - changes: sparse-checkouts only package.json manifests + scripts/ci-changes.mjs on preinstalled Node (~3s) and
+#              maps changed files through the workspace dependency graph to the exact jobs affected. Pushes to main,
+#              releases (`workflow_call`), and global/root changes fail open and run everything;
+#   - types:   tsgo typecheck for packages/*, apps/dashboard, apps/example-expo, knip dead-code check, lint:any, test:scripts;
+#   - pack:    parallel DAG `bun run build` + `verify-pack` with cached npm store;
+#   - test_*:  parallel sharded suites tuned to finish in ~45-70s each on GitHub's 20-runner public quota.
+#              `test_rest` automatically discovers every other workspace with a `test` script;
+#   - check:   single required status check (`Check`) for branch protection — passes only when every job passed or
+#              was legitimately skipped by `changes`, and posts a run summary table to `$GITHUB_STEP_SUMMARY`.
 #
 # release.yml calls this workflow before publishing.
 name: ci
@@ -28,90 +31,275 @@ permissions:
 
 env:
   # The real-Chromium tests (packages/offline/test/browser, packages/e2ee/test/browser, apps/dashboard/test/browser,
-  # examples/e2ee/test/browser) skip without a browser
-  # locally; here a missing browser fails. Set for every job: a browser test added to a package outside the `browser`
-  # row fails there instead of skipping unnoticed.
+  # examples/e2ee/test/browser) skip without a browser locally; here a missing browser fails.
   EMBER_REQUIRE_BROWSER: "1"
 
 jobs:
-  types:
+  # Sparse checkout + plain Node (~3s): skips unaffected jobs on PRs, fails open on main / releases / root changes.
+  changes:
+    name: changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      all: ${{ steps.detect.outputs.all }}
+      reason: ${{ steps.detect.outputs.reason }}
+      types: ${{ steps.detect.outputs.types }}
+      pack: ${{ steps.detect.outputs.pack }}
+      test_runtime: ${{ steps.detect.outputs.test_runtime }}
+      test_cli: ${{ steps.detect.outputs.test_cli }}
+      test_auth: ${{ steps.detect.outputs.test_auth }}
+      test_e2ee: ${{ steps.detect.outputs.test_e2ee }}
+      test_e2ee_example: ${{ steps.detect.outputs.test_e2ee_example }}
+      test_browser: ${{ steps.detect.outputs.test_browser }}
+      test_rest: ${{ steps.detect.outputs.test_rest }}
+      browser_packages: ${{ steps.detect.outputs.browser_packages }}
+      rest_packages: ${{ steps.detect.outputs.rest_packages }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          sparse-checkout: |
+            /package.json
+            /scripts/ci-changes.mjs
+            /packages/*/package.json
+            /apps/*/package.json
+            /examples/*/package.json
+          sparse-checkout-cone-mode: false
+      - name: Detect affected jobs
+        id: detect
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/ci-changes.mjs
+
+  types:
+    name: types
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.types != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run typecheck
-      - run: bun run lint:any
-      # The release script's own tests (bun's runner; not a workspace, so `bun run test` does not reach them).
-      - run: bun run test:scripts
-      # Own tsconfigs, outside the root `tsc -b packages/*`; their tests do not type-check.
-      - run: bun run --cwd apps/dashboard typecheck
-      - run: bun run --cwd apps/example-expo typecheck
+        with:
+          save-bun-cache: "true"
+      - name: Typecheck (tsgo), knip, lint:any, and script tests
+        run: |
+          set -euo pipefail
+          # tsgo runs cold in ~2-3s, so run all static checks in parallel without .tsbuild cache overhead.
+          (bun run lint:any && bun run test:scripts) &
+          p_scripts=$!
+          bun run knip &
+          p_knip=$!
+          bun run --cwd apps/dashboard typecheck &
+          p_dash=$!
+          bun run --cwd apps/example-expo typecheck &
+          p_expo=$!
+          bun run typecheck
+          wait "$p_scripts" "$p_knip" "$p_dash" "$p_expo"
 
-  test:
-    name: test (${{ matrix.name }})
+  pack:
+    name: pack
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.pack != 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Restore verify-pack npm cache
+        id: npm-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ember-verify-pack-npm
+          key: verify-pack-npm-v1-${{ runner.os }}-${{ hashFiles('bun.lock', 'scripts/verify-pack.ts') }}
+          restore-keys: |
+            verify-pack-npm-v1-${{ runner.os }}-
+      - run: bun run build
+      # Packs every package, installs the tarballs in a temp project, runs the CLI and `ember dev`.
+      - run: bun scripts/verify-pack.ts --no-build --npm-cache ~/.cache/ember-verify-pack-npm
+      - name: Save verify-pack npm cache
+        if: github.event_name == 'push' && steps.npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ember-verify-pack-npm
+          key: ${{ steps.npm-cache.outputs.cache-primary-key }}
+
+  test_runtime:
+    name: test (runtime ${{ matrix.shard }}/5)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_runtime != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: bun run --cwd packages/runtime test --shard=${{ matrix.shard }}/5
+
+  test_cli:
+    name: test (cli ${{ matrix.shard }}/3)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_cli != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: bun run --cwd packages/cli test --shard=${{ matrix.shard }}/3
+
+  test_auth:
+    name: test (${{ matrix.name }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_auth != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: runtime 1/4, run: "bun run --cwd packages/runtime test --shard=1/4" }
-          - { name: runtime 2/4, run: "bun run --cwd packages/runtime test --shard=2/4" }
-          - { name: runtime 3/4, run: "bun run --cwd packages/runtime test --shard=3/4" }
-          - { name: runtime 4/4, run: "bun run --cwd packages/runtime test --shard=4/4" }
-          - { name: cli 1/2, run: "bun run --cwd packages/cli test --shard=1/2" }
-          - { name: cli 2/2, run: "bun run --cwd packages/cli test --shard=2/2" }
-          - { name: auth, run: "bun run --cwd packages/auth test:auth" }
-          - { name: auth plugins, run: "bun run --cwd packages/auth test:plugins && bun run --cwd packages/auth test:node" }
-          # The suites with test/browser. Only these rows install Chromium.
-          - name: browser
-            browser: true
-            run: "bun run --filter '@freecorps/ember-offline' --filter '@freecorps/ember-dashboard' test"
-          # The e2ee package: its Node, workerd and app suites, and test/browser (the client plugin, multiTab).
-          - name: e2ee
-            browser: true
-            run: "bun run --cwd packages/e2ee test"
-          # The e2ee example app: its workerd suite and test/browser (Chromium against the app on Miniflare).
-          - name: e2ee example
-            browser: true
-            run: "bun run --cwd examples/e2ee test"
-          # Every workspace not named above.
-          - name: rest
-            run: >-
-              bun run --filter '*'
-              --filter '!@freecorps/ember-runtime' --filter '!@freecorps/ember-cli' --filter '!@freecorps/ember-auth'
-              --filter '!@freecorps/ember-offline' --filter '!@freecorps/ember-dashboard' --filter '!@freecorps/ember-e2ee'
-              --filter '!@freecorps/ember-example-e2ee'
-              test
+          - { name: auth, run: "bun run --cwd packages/auth test:auth && bun run --cwd packages/auth test:node" }
+          - { name: auth plugins, run: "bun run --cwd packages/auth test:plugins" }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      # Chromium for playwright-core, at the revision the installed playwright-core expects (cached per version).
-      - name: playwright-core version
-        if: matrix.browser
-        id: playwright
-        working-directory: apps/dashboard
-        run: echo "version=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v6
-        if: matrix.browser
-        id: playwright-cache
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium
-      - name: Install Chromium (and its OS dependencies)
-        if: matrix.browser && steps.playwright-cache.outputs.cache-hit != 'true'
-        working-directory: apps/dashboard
-        run: npx --no playwright-core install --with-deps chromium
-      - name: Chromium OS dependencies (browser from cache)
-        if: matrix.browser && steps.playwright-cache.outputs.cache-hit == 'true'
-        working-directory: apps/dashboard
-        run: npx --no playwright-core install-deps chromium
       - run: ${{ matrix.run }}
 
-  pack:
+  test_e2ee:
+    name: test (${{ matrix.name }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_e2ee != 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: e2ee node 1/2, run: "bun run --cwd packages/e2ee test:node --shard=1/2" }
+          - { name: e2ee node 2/2, run: "bun run --cwd packages/e2ee test:node --shard=2/2" }
+          - { name: e2ee workerd, run: "bun run --cwd packages/e2ee test:workerd" }
+          - { name: e2ee app, run: "bun run --cwd packages/e2ee test:app && bun run --cwd packages/e2ee test:migrations" }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run build
-      # Packs every package, installs the tarballs in a temp project, runs the CLI and `ember dev`.
-      - run: bun scripts/verify-pack.ts --no-build
+      - run: ${{ matrix.run }}
+
+  test_e2ee_example:
+    name: test (e2ee example)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_e2ee_example != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/setup-chromium
+      - run: bun run --cwd examples/e2ee test
+
+  # Real-Chromium suites for offline, dashboard, and packages/e2ee (shared Chromium cache, zero apt when libs exist).
+  test_browser:
+    name: test (browser)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_browser != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: ./.github/actions/setup-chromium
+      - name: Run affected browser suites
+        env:
+          BROWSER_PACKAGES: ${{ needs.changes.outputs.browser_packages }}
+        run: |
+          set -euo pipefail
+          has() { [[ -z "$BROWSER_PACKAGES" || " $BROWSER_PACKAGES " == *" $1 "* ]]; }
+          if has "@freecorps/ember-offline"; then
+            bun run --cwd packages/offline test
+          fi
+          if has "@freecorps/ember-dashboard"; then
+            bun run --cwd apps/dashboard test
+          fi
+          if has "@freecorps/ember-e2ee"; then
+            bun run --cwd packages/e2ee test:browser
+          fi
+
+  # Every other workspace with a `test` script, discovered automatically and balanced across 2 shards.
+  test_rest:
+    name: test (rest ${{ matrix.shard }}/2)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_rest != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Run rest workspace tests
+        env:
+          REST_PACKAGES: ${{ needs.changes.outputs.rest_packages }}
+        run: node scripts/run-rest-tests.mjs --shard=${{ matrix.shard }}/2 --concurrency=2 --packages "$REST_PACKAGES"
+
+  # Single required check for branch protection (`Check`). Passes only when every job succeeded or was
+  # legitimately skipped by `changes`, so adding or resharding jobs never requires updating rulesets.
+  check:
+    name: Check
+    if: ${{ always() }}
+    needs:
+      [
+        changes,
+        types,
+        pack,
+        test_runtime,
+        test_cli,
+        test_auth,
+        test_e2ee,
+        test_e2ee_example,
+        test_browser,
+        test_rest,
+      ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required gates and write summary
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          REASON: ${{ needs.changes.outputs.reason }}
+        run: |
+          {
+            echo "### CI Summary"
+            echo ""
+            echo "**Scope:** ${REASON:-full run}"
+            echo ""
+            echo "| Job | Gate | Result |"
+            echo "| --- | --- | --- |"
+            echo "$RESULTS" | jq -r '
+              .changes.outputs as $gates
+              | to_entries[]
+              | .key as $k
+              | .value.result as $r
+              | ($gates[$k] // "-") as $g
+              | (if $r == "success" then "✅ success"
+                 elif $r == "skipped" then "⏭️ skipped"
+                 elif $r == "cancelled" then "🚫 cancelled"
+                 else "❌ \($r)" end) as $badge
+              | "| `\($k)` | `\($g)` | \($badge) |"
+            '
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e '
+            .changes.outputs as $gates
+            | all(to_entries[];
+                .value.result == "success"
+                or (.value.result == "skipped" and .key != "changes" and $gates[.key] == "false"))
+          ' > /dev/null

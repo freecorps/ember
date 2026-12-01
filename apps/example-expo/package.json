@@ -8,7 +8,7 @@
     "start": "expo start",
     "ios": "expo start --ios",
     "android": "expo start --android",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsgo --noEmit -p tsconfig.json",
     "backend:dev": "ember dev",
     "backend:deploy": "ember deploy --env prod --wait",
     "eas:submit-ids": "node scripts/set-submit-ids.mjs"

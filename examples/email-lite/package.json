@@ -6,8 +6,8 @@
   "type": "module",
   "description": "Smallest app on the Ember email component: mailboxes, send, inbound. Used by the email E2E driver.",
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.json --noEmit && vitest run",
+    "typecheck": "tsgo -p tsconfig.json --noEmit",
+    "test": "tsgo -p tsconfig.json --noEmit && vitest run",
     "dev": "ember dev",
     "deploy": "ember deploy --wait"
   },

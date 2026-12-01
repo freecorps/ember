@@ -10,9 +10,12 @@
   ],
   "scripts": {
     "build": "bun scripts/build.ts",
-    "typecheck": "tsc -b packages/*/tsconfig.json",
+    "typecheck": "tsgo -b packages/*/tsconfig.json",
+    "typecheck:tsc": "tsc -b packages/*/tsconfig.json",
     "test": "bun run --filter '*' test",
-    "check": "bun run typecheck && bun run lint:any && bun run test:scripts && bun run test",
+    "check": "bun run typecheck && bun run lint:any && bun run knip && bun run test:scripts && bun run test",
+    "check:changed": "bun scripts/check-changed.ts",
+    "knip": "knip --no-progress",
     "test:scripts": "bun test ./scripts/",
     "verify:pack": "bun scripts/verify-pack.ts",
     "release:stage": "bun scripts/release.ts stage",
@@ -20,10 +23,12 @@
     "lint:any": "bun scripts/check-any.ts"
   },
   "devDependencies": {
-    "typescript": "^5.9.3",
-    "vitest": "^4.1.12",
     "@types/node": "^24.0.0",
-    "esbuild": "0.28.2"
+    "@typescript/native-preview": "^7.0.0-dev.20260707.2",
+    "esbuild": "0.28.2",
+    "knip": "^6.49.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
   },
   "engines": {
     "node": ">=24"
