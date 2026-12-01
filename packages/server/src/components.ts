@@ -1,4 +1,4 @@
-// Components (PLAN §12, contracts.md "Componentes"): packaged features with their own tables, functions, config,
+// Components (PLAN §12, contracts.md "Components"): packaged features with their own tables, functions, config,
 // scheduled jobs and HTTP routes, installed by an app with `defineApp().use(component, { name?, config? })`.
 //
 // Ember composes an app and its components into ONE schema and ONE function map before the engine sees them:
@@ -90,7 +90,7 @@ export interface ComponentQueueBatch<Body = unknown> {
 }
 
 /**
- * A Queue a component owns (contracts.md "Componentes", hooks): `ember deploy` creates
+ * A Queue a component owns (contracts.md "Components", hooks): `ember deploy` creates
  * `ember-<project>-<env>-<install>-<name>`, binds it as a producer (`binding`) and makes the Worker its consumer;
  * the Worker hands each batch of that queue to `handler`, which runs like an action in the component's scope.
  * A handler that throws retries the whole batch (messages it already acked/retried keep that outcome).
@@ -194,7 +194,7 @@ export interface DefineComponentOptions<Name extends string, Modules extends Rec
    */
   omitIndexes?: (config: CV extends GenericValidator ? Infer<CV> : undefined, installName: string) => string[];
   /**
-   * Screens the Ember Dashboard shows for each install (contracts.md "Telas declarativas"): plain data naming this
+   * Screens the Ember Dashboard shows for each install (contracts.md "Declarative screens"): plain data naming this
    * component's own functions by reference (`functions.lib.stats`). Checked here: refs that exist, the right kind of
    * function, args that fit its validators.
    */
@@ -290,7 +290,7 @@ export interface AppDefinition<Components extends Record<string, AnyComponentDef
   readonly env: Env;
   /** Project limits (`defineApp({ limits })`, PLAN §3): over `DEFAULT_LIMITS`, under `MAX_LIMITS`. */
   readonly limits: Readonly<Partial<Limits>>;
-  /** Storage choices (`defineApp({ storage })`): `compactFormat` of the tables created from now on (contracts.md "Armazenamento compacto"). */
+  /** Storage choices (`defineApp({ storage })`): `compactFormat` of the tables created from now on (contracts.md "Compact storage"). */
   readonly storage: Readonly<AppStorage>;
   /**
    * Ephemeral channels (`defineApp({ channels })`, contracts.md "Feature `ephemeral`"): name patterns sockets may join,
@@ -318,7 +318,7 @@ const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
 /** `defineApp({ storage })`. */
 export interface AppStorage {
   /**
-   * The compact format of the tables migrations create from now on (contracts.md "Armazenamento compacto"). Default 3;
+   * The compact format of the tables migrations create from now on (contracts.md "Compact storage"). Default 3;
    * 2 is the way back if format 3 shows a problem. Existing tables keep their format (format 3 tables stay readable),
    * and 3 never skips a pending classic → compact conversion.
    */
@@ -351,7 +351,7 @@ export function defineApp<const Env extends PropertyValidators = {}>(
     limits?: Partial<Limits>;
     storage?: AppStorage;
     /**
-     * The app's screens in the Ember Dashboard (contracts.md "Telas declarativas"), naming its functions by reference
+     * The app's screens in the Ember Dashboard (contracts.md "Declarative screens"), naming its functions by reference
      * (`internal.jobs.list` from `./_generated/api`). The refs are checked against the app's functions when it is
      * composed (codegen, the Worker).
      */

@@ -1,5 +1,5 @@
 /**
- * Blind indexes on the client (docs/design/e2ee.md §8.2 item 5, contracts.md "Blind indexes no cliente"): the
+ * Blind indexes on the client (docs/design/e2ee.md §8.2 item 5, contracts.md "Client-side blind indexes"): the
  * `_bi_<name>` columns a table declares with `.e2ee({ blindIndexes })` are computed when the client plugin seals and
  * CHECKED when it decodes. Automatic: `e2eeClient` installs these hooks for every table of the manifest that has
  * blind indexes (`blindIndexHooks`); `blindIndexQuery` runs an equality query and keeps only true matches.

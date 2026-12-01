@@ -1,4 +1,4 @@
-// Component queues (PLAN §12, contracts.md "Componentes", hooks): a component declares `queues: { events: {...} }`
+// Component queues (PLAN §12, contracts.md "Components", hooks): a component declares `queues: { events: {...} }`
 // and the composed manifest lists them under `manifest.components[key].queues` ({ name, queue: suffix, binding,
 // consumer }). The deploy:
 //   - before the upload: creates `ember-<project>-<env>-<suffix>` (idempotent), so the producer binding resolves;

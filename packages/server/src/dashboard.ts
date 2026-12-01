@@ -1,4 +1,4 @@
-// Declarative dashboard screens (contracts.md "Dashboard", "Telas declarativas"): a component or an app describes the
+// Declarative dashboard screens (contracts.md "Dashboard", "Declarative screens"): a component or an app describes the
 // screens the Ember Dashboard shows for it — `defineComponent({ dashboard })`, `defineApp({ dashboard })` — as plain
 // data. The dashboard renders the blocks generically, runs only the functions the spec names (the runtime's allowlist),
 // generates filters and forms from those functions' `v.*` args, and applies its roles, CSRF, audit log and typed

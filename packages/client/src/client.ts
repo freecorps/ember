@@ -149,7 +149,7 @@ export interface EmberClientOptions {
    * other tabs' clients go through it over a BroadcastChannel; each tab's subscriptions, mutations and identity stay
    * its own (a tab signed in as someone else gets a socket of its own), and a leader that goes away hands over to the
    * next tab (mutations without an answer are resent with the same mid and the shared clientId: the shard dedups
-   * them). Tabs subscribed to the same query share one subscription on the shard (contracts.md "Várias abas").
+   * them). Tabs subscribed to the same query share one subscription on the shard (contracts.md "Multi-tab").
    * Without Web Locks or BroadcastChannel (React Native, older Node, old browsers) nothing changes.
    *
    * `multiTab({ name, openTimeoutMs, ... })` from `@freecorps/ember-client/multitab`: the hub is in the app's bundle

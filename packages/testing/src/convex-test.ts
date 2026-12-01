@@ -11,7 +11,7 @@
 //   await t.finishInProgressScheduledFunctions();    // ...and is awaited
 //   await t.finishAllScheduledFunctions(vi.runAllTimers);
 //
-// Differences from convex-test (docs/design/contracts.md "Testes"):
+// Differences from convex-test (docs/design/contracts.md "Tests"):
 // - the db API is synchronous (PLAN D6): `await ctx.db.get(id)` still works (awaiting a value), but handlers must
 //   be; `t.run(async (ctx) => ...)` runs up to its first real `await` inside the mutation, the rest after it;
 // - one shard per name (`<kind>:<key>`), as in `emberTest`: calls route by the function's shard argument, else

@@ -118,7 +118,7 @@ export interface EmberTestOptions {
   /** `ember/http.ts`'s default export (`httpRouter()`), for `fetch`. */
   http?: HttpRouter;
   /**
-   * Replica tables (contracts.md "Replicação entre shards"), as the Worker adds them: `authReplicaTables(authConfig)` of
+   * Replica tables (contracts.md "Cross-shard replication"), as the Worker adds them: `authReplicaTables(authConfig)` of
    * `@freecorps/ember-auth` for Better Auth organizations. Read-only for functions; fill them with `t.seedReplica`.
    */
   replicas?: ReplicaTableSpec[];

@@ -82,7 +82,7 @@ export interface EmberManifest {
   auth?: { mode: "local"; tables: AuthTableDescriptor[]; replicas?: ReplicaTableManifest[] } | { mode: "remote"; from: string };
   /**
    * Dashboard screens (`defineApp({ dashboard })` and each installed component's `defineComponent({ dashboard })`),
-   * with absolute function names (contracts.md "Telas declarativas"). Not part of the schema hash.
+   * with absolute function names (contracts.md "Declarative screens"). Not part of the schema hash.
    */
   dashboards?: DashboardManifest[];
   /**

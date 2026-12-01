@@ -1,4 +1,4 @@
-// Declarative dashboard screens (contracts.md "Telas declarativas"): the spec is plain data, checked when the component
+// Declarative dashboard screens (contracts.md "Declarative screens"): the spec is plain data, checked when the component
 // or app is defined/composed, and serialized with absolute function names.
 import { describe, expect, test } from "vitest";
 import {

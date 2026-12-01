@@ -1,4 +1,4 @@
-// `.replicated()` tables, source side (PLAN §22 L5, contracts.md "Tabelas replicadas"), and the shard catalog that
+// `.replicated()` tables, source side (PLAN §22 L5, contracts.md "Replicated tables"), and the shard catalog that
 // `global:main` keeps (`ctx.shards`).
 //
 // - **Catalog** (`_ember_shard_directory`): every shard registers with `global:main` the first time it knows its name

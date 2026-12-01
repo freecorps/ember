@@ -1,4 +1,4 @@
-// `.replicated()` tables (PLAN §22 L5, contracts.md "Tabelas replicadas"): written in global:main only, copied with the
+// `.replicated()` tables (PLAN §22 L5, contracts.md "Replicated tables"): written in global:main only, copied with the
 // same `_id`s to the other shards through `_ember:replicaApply`.
 import { describe, expect, test } from "vitest";
 import {

@@ -12,7 +12,7 @@
 // - Vectorize allows 50,000 namespaces per index. Past that (or when the shard count is unbounded), set
 //   `shardIsolation: "filter"`: the shard goes into a metadata field (`_shard`, indexed) and every search filters on
 //   it. That takes one of the 10 metadata slots (9 filter fields left) and is part of the index identity, so
-//   switching modes builds a new index through the staged backfill (contracts.md, "Índices externos").
+//   switching modes builds a new index through the staged backfill (contracts.md, "External indexes").
 // - Up to 10 filter fields (Vectorize metadata indexes; strings/numbers/booleans, first 64 bytes of a string).
 // - With `embed`, the consumer embeds the text field with Workers AI and `ctx.vectorSearch` accepts `{ text }`.
 // - Not reactive and not readable from queries/mutations (it is an external service: actions only).

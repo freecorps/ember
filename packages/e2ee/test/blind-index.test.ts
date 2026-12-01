@@ -1,4 +1,4 @@
-// PR 6: blind indexes on the client (contracts.md "Blind indexes no cliente"; requirement deferred by PR 5): `_bi_*`
+// PR 6: blind indexes on the client (contracts.md "Client-side blind indexes"; requirement deferred by PR 5): `_bi_*`
 // computed by the plugin on every seal (under the epoch sealed with) and CHECKED on every decode. A document whose
 // present `_bi_*` does not match its own field (decrypted, or in clear) is dropped: the server cannot inject a match.
 // Node and workerd.

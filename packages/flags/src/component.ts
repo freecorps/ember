@@ -2,7 +2,7 @@
 //
 // The source of truth is `global:main`: the admin mutations (`setFlag`, `setRules`, `setRollout`, `toggle`,
 // `deleteFlag`) only run there (anywhere else the engine refuses the write with `ReadOnlyTable`). Every write is
-// copied to every shard by the runtime's replication (contracts.md "Tabelas replicadas"), so evaluating a flag in any
+// copied to every shard by the runtime's replication (contracts.md "Replicated tables"), so evaluating a flag in any
 // shard's query or mutation is a synchronous read of the local copy: 0 RTT, reactive (a query re-runs when the copy
 // changes), and the same evaluator (`./eval.ts`) runs on the client over a snapshot.
 
@@ -367,7 +367,7 @@ export const flags = defineComponent({
   name: "flags",
   schema,
   functions: { ...functions, dashboard: dashboardFunctions },
-  // The flags' screen in the Ember Dashboard (contracts.md "Telas declarativas"): global, since flags are written in
+  // The flags' screen in the Ember Dashboard (contracts.md "Declarative screens"): global, since flags are written in
   // global:main only.
   dashboard: {
     label: "Feature flags",

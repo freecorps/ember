@@ -13,7 +13,7 @@
 //   replaces the item (same item id, measured); deletes look the item up by key.
 // - Not reactive; indexing is asynchronous on Cloudflare's side (seconds to minutes after the upload).
 // - Billing (Cloudflare, from 2026-12-01): ingestion tokens, storage, $0.75 / 1k semantic/hybrid queries beyond
-//   the monthly allowance (docs/design/contracts.md, "Índices externos").
+//   the monthly allowance (docs/design/contracts.md, "External indexes").
 
 import { shapeAtPath, type GenericValidator, type JSONValue, type Shape } from "@freecorps/ember-values";
 import { externalBackfill, metadataOf, type ExternalDocument } from "./external.ts";

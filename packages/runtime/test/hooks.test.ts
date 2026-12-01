@@ -1,4 +1,4 @@
-// Component hooks (PLAN §12, contracts.md "Componentes"): crons declared by a component, a queue it owns and
+// Component hooks (PLAN §12, contracts.md "Components"): crons declared by a component, a queue it owns and
 // consumes, and the Worker's email() handler.
 import { createExecutionContext, createMessageBatch, env, getQueueResult, runDurableObjectAlarm, waitOnExecutionContext } from "cloudflare:test";
 import { describe, expect, it } from "vitest";

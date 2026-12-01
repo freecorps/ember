@@ -1,5 +1,5 @@
 // `ember e2ee migrate|status|pause|resume|cancel`: the encryption data migrations of `@freecorps/ember-e2ee`
-// (docs/design/e2ee.md §7.2, PR 7; contracts.md "E2EE: migrações") across shards, the patterns of
+// (docs/design/e2ee.md §7.2, PR 7; contracts.md "E2EE: migrations") across shards, the patterns of
 // `ember migrations run|status|cancel` (migrations.ts): every call goes through the admin function runner
 // (`POST /api/_ember/run`, EMBER_ADMIN_TOKEN, tagged JSON) to the app's `E2eeMigrations.functions()` module.
 //

@@ -399,7 +399,7 @@ const limitsOf = (ctx: AnyCtx): { userLinks: number; linkBody: number; orgLinks:
 
 /**
  * Who calls, as the app's helper resolved it from Better Auth (`E2ee` reads the shard's `auth:member` replica): the
- * user and their role in the org. Clients never call component functions directly (contracts.md "Componentes"), so
+ * user and their role in the org. Clients never call component functions directly (contracts.md "Components"), so
  * this comes from app code; the component still checks it is the signed-in identity.
  */
 const vActor = v.object({ userId: v.string(), role: v.string() });

@@ -770,7 +770,7 @@ export const workflows = defineComponent({
   schema,
   functions: { ...functions, dashboard: dashboardFunctions },
   config: v.optional(v.object({ maxSteps: v.optional(v.number()), retentionMs: v.optional(v.number()), failedRetentionMs: v.optional(v.number()) })),
-  // The workflows' screen in the Ember Dashboard (contracts.md "Telas declarativas"): per shard, where each one runs.
+  // The workflows' screen in the Ember Dashboard (contracts.md "Declarative screens"): per shard, where each one runs.
   dashboard: {
     label: "Workflows",
     icon: "workflow",

@@ -1,4 +1,4 @@
-// Declarative screens (contracts.md "Telas declarativas"): the specs of `defineComponent({ dashboard })` and
+// Declarative screens (contracts.md "Declarative screens"): the specs of `defineComponent({ dashboard })` and
 // `defineApp({ dashboard })`, rendered generically. Every block runs only the functions its spec names: queries through
 // `/api/dash/query` (any role), mutations and actions through `/api/dash/run` (admin, CSRF, audited, typed confirmation
 // for destructive ones on protected environments). Filters and forms come from the functions' `v.*` args. Everything
@@ -151,7 +151,7 @@ export function Screens({ project, env, shard, kind, rest }: { project: string; 
     if (!spec)
       return (
         <Empty>
-          This app has no screens yet. Add <code>dashboard</code> to <code>defineApp()</code> in <code>ember/ember.config.ts</code> (contracts.md, "Telas declarativas").
+          This app has no screens yet. Add <code>dashboard</code> to <code>defineApp()</code> in <code>ember/ember.config.ts</code> (contracts.md, "Declarative screens").
         </Empty>
       );
     return <Screen key={`${project}/${env}`} project={project} env={env} shard={shard} spec={spec} tab={rest[0]} link={(tab) => href({ project, env, section: "app", shard, rest: tab ? [tab] : [] })} />;

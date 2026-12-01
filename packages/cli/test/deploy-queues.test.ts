@@ -1,4 +1,4 @@
-// `ember deploy` with component hooks against a mocked Cloudflare API (PLAN §12, contracts.md "Componentes"):
+// `ember deploy` with component hooks against a mocked Cloudflare API (PLAN §12, contracts.md "Components"):
 // queues a component owns are created before the upload, bound as producers, consumed by the Worker after it;
 // a queue that left the app is detached and deleted after the deploy; `ember destroy` deletes them; send_email
 // bindings go to the metadata; `ember dev` gets local queues and a simulated send_email.

@@ -1,4 +1,4 @@
-// Dashboard screens in the codegen manifest (contracts.md "Telas declarativas"): a component's spec and the app's,
+// Dashboard screens in the codegen manifest (contracts.md "Declarative screens"): a component's spec and the app's,
 // with absolute function names, outside the schema hash; the app names its functions through ./_generated/api.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

@@ -1,4 +1,4 @@
-// Reopening with a cached value (contracts.md "Retomar do que o cliente tem"): the store keeps the version, epoch,
+// Reopening with a cached value (contracts.md "Resuming from what the client holds"): the store keeps the version, epoch,
 // identity tag and owner of each server value, hands them back with the cached value of its owner only, and the
 // client subscribes with `resume` from it (the shard answers `unchanged`: nothing downloaded).
 import { afterEach, describe, expect, it, vi } from "vitest";

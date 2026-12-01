@@ -360,7 +360,7 @@ let warnedEsmEval = false;
 
 /**
  * Bundles the user's code for Node and evaluates it (validates the schema, yields function metadata). Resolves as Node
- * (no package.json `browser` maps), unlike the Worker bundle (WORKER_BUILD_OPTIONS): contracts.md "Bundle do Worker".
+ * (no package.json `browser` maps), unlike the Worker bundle (WORKER_BUILD_OPTIONS): contracts.md "Worker bundle".
  *
  * Evaluated as a CommonJS function in this realm (`vm.runInThisContext`), not `import()`ed: Node never unloads an ES
  * module, so `ember dev` importing a new bundle on every save (each with its own copy of the bundled packages) grew the

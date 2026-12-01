@@ -1359,7 +1359,7 @@ export const agent = defineComponent({
   name: "agent",
   schema,
   functions: { ...functions, dashboard: dashboardFunctions },
-  // The threads' screen in the Ember Dashboard (contracts.md "Telas declarativas"): threads live per shard.
+  // The threads' screen in the Ember Dashboard (contracts.md "Declarative screens"): threads live per shard.
   dashboard: {
     label: "Agent",
     icon: "bot",
