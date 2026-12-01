@@ -53,6 +53,7 @@ import { defineSchema, defineTable, v } from "@freecorps/ember-server";
 
 export default defineSchema({
   tables: {
+    rooms: defineTable({ name: v.string() }),
     messages: defineTable({
       roomId: v.id("rooms"),
       author: v.string(),
@@ -85,11 +86,25 @@ export const send = mutation({
 // web/src/Room.tsx
 import { useMutation, useQuery } from "@freecorps/ember-react";
 import { api } from "../../ember/_generated/api";
+import type { Id } from "../../ember/_generated/dataModel";
 
 export function Room({ roomId }: { roomId: Id<"rooms"> }) {
   const messages = useQuery(api.messages.list, { roomId });
   const send = useMutation(api.messages.send);
   // Re-renderiza automaticamente quando qualquer cliente insere uma mensagem nesta sala
+  if (messages === undefined) return <p>Carregando…</p>;
+  return (
+    <>
+      <ul>
+        {messages.map((m) => (
+          <li key={m._id}>
+            <b>{m.author}</b>: {m.body}
+          </li>
+        ))}
+      </ul>
+      <button onClick={() => send({ roomId, author: "eu", body: "oi" })}>Enviar</button>
+    </>
+  );
 }
 ```
 
@@ -229,9 +244,14 @@ import { coordinateTabs } from "@freecorps/ember-offline";                 // um
 
 // ember-offline.worker.ts
 import { serveOpfsStorage } from "@freecorps/ember-offline/opfs-worker";
-serveOpfsStorage({ name: "chat", schema, queries: { "messages:list": list, "messages:search": search }, sync });
+import schema from "../../ember/schema";
+import { list } from "../../ember/messages";
+serveOpfsStorage({ name: "chat", schema, queries: { "messages:list": list } });
 
 // app
+import { EmberClient } from "@freecorps/ember-client";
+import { addMessage } from "./optimistic"; // seu optimistic update de messages:send
+
 const client = new EmberClient({
   url,
   storage: opfsStorage({ worker: new Worker(new URL("./ember-offline.worker.ts", import.meta.url), { type: "module" }) }),
@@ -243,7 +263,7 @@ Cada mutation na fila lembra qual identidade (JWT `sub`) a criou: ao sair ela ag
 
 ### Criptografia Ponta a Ponta (opcional)
 
-Marque tabelas com `.e2ee({ mode: "required" | "optional", fields, scope })` e adicione `@freecorps/ember-e2ee/client` em `EmberClient({ plugins })`. Seu app lê e escreve objetos tipados normalmente enquanto o plugin cuida da verificação de chaves, selagem AEAD, blind indexes, arquivos R2 cifrados e busca full-text no cliente — o servidor nunca vê chaves nem campos cifrados em claro.
+Marque tabelas com `.e2ee({ mode: "required" | "optional", fields, scope })` e adicione `@freecorps/ember-e2ee/client` em `EmberClient({ plugins })`. Seu app lê e escreve objetos tipados normalmente enquanto o plugin cuida da verificação de chaves, selagem AEAD e blind indexes — o servidor nunca vê chaves nem campos cifrados em claro. Os bytes de arquivos são selados à parte com `uploadEncryptedFile` (`@freecorps/ember-e2ee/files`) antes de chegar ao R2, e a busca full-text sobre documentos decifrados vem de `@freecorps/ember-e2ee/search` (`searchIndexer` + `memoryFtsWorker`), junto com o plugin.
 
 Veja [`packages/e2ee/README.md`](packages/e2ee/README.md), [`examples/e2ee`](examples/e2ee) e [docs/design/e2ee.md](docs/design/e2ee.md).
 

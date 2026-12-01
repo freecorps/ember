@@ -137,7 +137,7 @@ hits 1.8k/s vs. Convex's 31/s.
   - From Brazil, RTT (~150–180 ms) dominates both backends.
   - Remaining levers: placement (no DO in South America today), optimistic updates, and local queries (offline).
   - Ember does not get 100× lower end-to-end latency. It wins where Convex stalls: hot doc (57× throughput, 88×
-    p99 from the laptop; 100×+ in-region vs. 26/s) and large fan-out (100% vs. 66% of
+    p99 from the laptop; not measured in-region on Ember, so there is no in-region multiple) and large fan-out (100% vs. 66% of
     updates).
 - **Bill:** ~2.7 rows written per mutation today. Larger batches amortize the change-log row across more mutations.
 

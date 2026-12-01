@@ -53,6 +53,7 @@ import { defineSchema, defineTable, v } from "@freecorps/ember-server";
 
 export default defineSchema({
   tables: {
+    rooms: defineTable({ name: v.string() }),
     messages: defineTable({
       roomId: v.id("rooms"),
       author: v.string(),
@@ -85,11 +86,25 @@ export const send = mutation({
 // web/src/Room.tsx
 import { useMutation, useQuery } from "@freecorps/ember-react";
 import { api } from "../../ember/_generated/api";
+import type { Id } from "../../ember/_generated/dataModel";
 
 export function Room({ roomId }: { roomId: Id<"rooms"> }) {
   const messages = useQuery(api.messages.list, { roomId });
   const send = useMutation(api.messages.send);
   // Automatically re-renders when any client inserts a message in this room
+  if (messages === undefined) return <p>Loading…</p>;
+  return (
+    <>
+      <ul>
+        {messages.map((m) => (
+          <li key={m._id}>
+            <b>{m.author}</b>: {m.body}
+          </li>
+        ))}
+      </ul>
+      <button onClick={() => send({ roomId, author: "me", body: "hi" })}>Send</button>
+    </>
+  );
 }
 ```
 
@@ -229,9 +244,14 @@ import { coordinateTabs } from "@freecorps/ember-offline";                 // on
 
 // ember-offline.worker.ts
 import { serveOpfsStorage } from "@freecorps/ember-offline/opfs-worker";
-serveOpfsStorage({ name: "chat", schema, queries: { "messages:list": list, "messages:search": search }, sync });
+import schema from "../../ember/schema";
+import { list } from "../../ember/messages";
+serveOpfsStorage({ name: "chat", schema, queries: { "messages:list": list } });
 
 // app
+import { EmberClient } from "@freecorps/ember-client";
+import { addMessage } from "./optimistic"; // your optimistic update for messages:send
+
 const client = new EmberClient({
   url,
   storage: opfsStorage({ worker: new Worker(new URL("./ember-offline.worker.ts", import.meta.url), { type: "module" }) }),
@@ -243,7 +263,7 @@ Queued mutations are bound to the issuing identity (JWT subject): signing out pa
 
 ### End-to-End Encryption (optional)
 
-Mark tables with `.e2ee({ mode: "required" | "optional", fields, scope })` and plug `@freecorps/ember-e2ee/client` into `EmberClient({ plugins })`. Your app reads and writes normal typed objects while the client plugin handles key verification, AEAD sealing, blind indexes, encrypted R2 files, and client-side full-text search — the server never sees plaintext keys or encrypted fields.
+Mark tables with `.e2ee({ mode: "required" | "optional", fields, scope })` and plug `@freecorps/ember-e2ee/client` into `EmberClient({ plugins })`. Your app reads and writes normal typed objects while the client plugin handles key verification, AEAD sealing, and blind indexes — the server never sees plaintext keys or encrypted fields. File bytes are sealed separately with `uploadEncryptedFile` (`@freecorps/ember-e2ee/files`) before they reach R2, and full-text search over decrypted documents comes from `@freecorps/ember-e2ee/search` (`searchIndexer` + `memoryFtsWorker`), alongside the plugin.
 
 See [`packages/e2ee/README.md`](packages/e2ee/README.md), [`examples/e2ee`](examples/e2ee), and [docs/design/e2ee.md](docs/design/e2ee.md).
 

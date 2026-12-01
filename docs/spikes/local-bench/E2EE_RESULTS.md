@@ -11,7 +11,8 @@ nothing. The three items from §12.2 of [`docs/design/e2ee.md`](../../design/e2e
 
 - **Regression with E2EE disabled: none outside noise.**
   - Engine: within ±2.5% across all µs paths, median of 3 alternating A/B runs against `dedf8997` in the same session.
-  - End-to-end: within ±3% across all scenarios, median of 3 runs in alternating order. The sole exception is `spread 32×50`, at +4.3% in favor of the branch.
+  - End-to-end writes: within ±3% across all write scenarios, median of 3 runs in alternating order. The sole exception is `spread 32×50`, at +4.3% in favor of the branch.
+  - Reads and fan-out ran once per side, so they are not evidence for this verdict: p50 matched or improved, but fan-out p99 rose (100 subscribers: 12.23 → 19.43 ms; 1,000 subscribers: 49.01 → 63.49 ms) in that single run.
   - Offline: identical to baseline.
   - `EmberClient` without a plugin: +983 B gzip on-load with Bun's zlib (27,390 → 28,373 B) and +977 B with Node's zlib (27,282 → 28,259 B), over the pre-hook baseline (`dedf8997`; current `main`, already with the PR 5–8 hook, measures 28,412 and 28,290 B), under the < 1 KiB (1,024 B) target. That is the generic `plugins` hook. This PR's review round added `retry` (plugin ids) and security re-checks bound it to server refusal, send identity, `discardPending`, and `close`; to stay under budget, the async half of the plugin path (mutation turn, `retry`, and the refusal that triggers it) moved to an `import()` chunk loaded only when a plugin is present (`packages/client/src/plugin-run.ts`), with identical semantics; WebSocket-less hydration moved back into the core in round 4 (a chunk that fails to load won't leave it stuck in `loading`).
 - **Extra DO rows on the hot path: 0.**
@@ -21,8 +22,8 @@ nothing. The three items from §12.2 of [`docs/design/e2ee.md`](../../design/e2e
 - **Enabled:** the cost lives on the client.
   - Sealing and opening an envelope costs ~40–80 µs.
   - A 64 B write adds ~300 µs of client CPU in the harness and ~450 B on the wire.
-  - The server spends the same or less: FTS does not index what it cannot read.
-  - **`pq-hybrid` costs nothing extra per document.** Data remains under `scope-aes-gcm`. PQ only affects keyboxes, grants (1,481 vs. 389 B, 17 vs. 2.6 ms), and chain signatures.
+  - Server CPU per op is about the same for single writes (`put` 1×1: 898–932 µs vs. 979 µs plaintext) but rises under concurrent spread writes (`spread` 8×50: 108–111 µs vs. 17 µs plaintext), from smaller group-commit batches and the per-write epoch guard (§3, "Writes"). FTS does not index what it cannot read.
+  - **`pq-hybrid` costs nothing extra per `scope-aes-gcm` document.** Member-sealed data remains under `scope-aes-gcm`. Zero-access writes (`hpke-*`, e.g. inbound email or server-side `encrypt`) do pay per document: an X-Wing `wk` of 1,168 B and a slower seal (§2, "KEM"). PQ only affects keyboxes, grants (1,481 vs. 389 B, 17 vs. 2.6 ms), and chain signatures.
 
 ## Environment
 

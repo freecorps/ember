@@ -14,7 +14,7 @@ ember migrate convex [--src convex] [--out ember | --in-place] [--dry-run] [--fo
 - `--check`: exits with code 1 while there are still **manual** items (for CI to track migration progress).
 - `--verify`: after writing, runs `ember codegen` and `tsc --noEmit` on the converted directory and lists any remaining errors (only for the converted files; uses the directory's `tsconfig.json`, if present).
 
-Next: add an `ember.json` at the root with `"functionsDir"` pointing to the converted directory (`ember init` creates one), then run `ember codegen` and `tsc --noEmit`. Any leftover `await` on a value that is no longer a Promise will not break anything; the `@typescript-eslint/await-thenable` rule flags each one.
+Next: add an `ember.json` at the root with `"functionsDir"` pointing to the converted directory (`ember init` creates one), then run `ember codegen` and `tsc --noEmit`. Any leftover `await` on a value that is no longer a Promise will not break anything; the `@typescript-eslint/await-thenable` rule flags each one. A query or mutation handler that the codemod left `async` (it still awaits I/O; listed under "Needs a decision") is different: the engine refuses async handlers (`AsyncHandler`), so split it before running the migrated function.
 
 ## How it decides what becomes synchronous
 
