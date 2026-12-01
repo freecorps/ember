@@ -95,8 +95,12 @@ jobs:
           p_dash=$!
           bun run --cwd apps/example-expo typecheck &
           p_expo=$!
-          bun run typecheck
-          wait "$p_scripts" "$p_knip" "$p_dash" "$p_expo"
+          rc=0
+          bun run typecheck || rc=1
+          for pid in "$p_scripts" "$p_knip" "$p_dash" "$p_expo"; do
+            wait "$pid" || rc=1
+          done
+          exit "$rc"
 
   pack:
     name: pack

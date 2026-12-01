@@ -63,7 +63,7 @@ function runAsync(cmd: string, argv: string[], cwd = app, expectFail = false): P
     child.stdout.on("data", (d) => (out += d));
     child.stderr.on("data", (d) => (out += d));
     child.on("error", reject);
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (expectFail ? code === 0 : code !== 0) reject(new Error(`${cmd} ${argv.join(" ")} → exit ${code}\n${out.slice(-4000)}`));
       else resolvePromise(out);
     });

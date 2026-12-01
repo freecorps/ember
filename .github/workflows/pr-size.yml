@@ -85,7 +85,13 @@ jobs:
             }
 
             const managedNames = new Set(managed.map((l) => l.name));
-            const current = (pr.labels || []).map((l) => l.name);
+            const liveLabels = await github.paginate(github.rest.issues.listLabelsOnIssue, {
+              owner,
+              repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+            const current = liveLabels.map((l) => l.name);
             const toRemove = current.filter((n) => managedNames.has(n) && n !== target.name);
 
             for (const name of toRemove) {

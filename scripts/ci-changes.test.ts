@@ -91,6 +91,14 @@ describe("ci-changes", () => {
     expect(r.test_rest).toBe(true);
     expect(r.rest_packages).toBe("");
   });
+
+  test("a file under a deleted workspace manifest fails open", () => {
+    const withoutFlags = workspaces.filter((w) => w.name !== "@freecorps/ember-flags");
+    const r = detectChanges(["packages/flags/package.json", "packages/flags/src/index.ts"], withoutFlags);
+    expect(r.all).toBe(true);
+    expect(r.test_rest).toBe(true);
+    expect(r.rest_packages).toBe("");
+  });
 });
 
 describe("shardWorkspaces", () => {

@@ -117,7 +117,7 @@ function npmAsync(args: string[], cwd: string): Promise<string> {
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (d) => (stdout += d));
     child.on("error", reject);
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (code === 0) resolvePromise(stdout);
       else reject(new Error(`npm ${args.join(" ")} failed in ${cwd} (exit ${code ?? "signal"})`));
     });

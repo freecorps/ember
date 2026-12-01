@@ -222,21 +222,22 @@ function resolveCiFiles() {
   if (event !== "pull_request") return null;
 
   // GitHub PR checkouts with fetch-depth >= 2 are merge commits (HEAD^1 = target branch tip, HEAD^2 = PR head).
+  // --no-renames ensures a move (e.g. packages/a/x.ts -> docs/x.ts) reports both old and new paths.
   try {
     execFileSync("git", ["rev-parse", "--verify", "HEAD^2"], { cwd: ROOT, stdio: "ignore" });
-    const out = execFileSync("git", ["diff", "--name-only", "HEAD^1", "HEAD"], {
+    const out = execFileSync("git", ["diff", "--name-only", "--no-renames", "HEAD^1", "HEAD"], {
       cwd: ROOT,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
     return out.split(/\r?\n/).filter(Boolean);
   } catch {
-    // Fallback when running against a non-merge checkout with explicit base/head SHAs.
+    // Fallback when running against a non-merge checkout with explicit base/head SHAs (two-dot: no merge-base needed).
     const baseSha = process.env.PR_BASE_SHA;
     const headSha = process.env.PR_HEAD_SHA || "HEAD";
     if (!baseSha) return null;
     try {
-      const out = execFileSync("git", ["diff", "--name-only", `${baseSha}...${headSha}`], {
+      const out = execFileSync("git", ["diff", "--name-only", "--no-renames", baseSha, headSha], {
         cwd: ROOT,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],

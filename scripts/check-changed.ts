@@ -10,7 +10,7 @@ const baseRef = process.argv[2] ?? "origin/main";
 function gitChangedFiles(ref: string): string[] | null {
   try {
     const mergeBase = execFileSync("git", ["merge-base", ref, "HEAD"], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    const committed = execFileSync("git", ["diff", "--name-only", mergeBase], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const committed = execFileSync("git", ["diff", "--name-only", "--no-renames", mergeBase], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     const untracked = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     return [...new Set([...committed.split(/\r?\n/), ...untracked.split(/\r?\n/)].filter(Boolean))];
   } catch {

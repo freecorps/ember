@@ -8,36 +8,36 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEDICATED_TEST_PACKAGES, readWorkspaces, ROOT } from "./ci-changes.mjs";
 
-// Approximate CI durations (seconds) used for greedy LPT bin-packing across `--shard=i/n`.
+// Measured CI durations (seconds) used for greedy LPT bin-packing across `--shard=i/n`.
 // Unknown / new packages get DEFAULT_WEIGHT_S and are automatically included.
 const REST_WEIGHTS = {
-  "@freecorps/ember-agent": 57,
-  "@freecorps/ember-client": 52,
-  "@freecorps/ember-sentry": 36,
-  "@freecorps/ember-example-files-auth-jobs": 31,
-  "@freecorps/ember-push": 28,
-  "@freecorps/ember-expo-updates": 25,
-  "@freecorps/ember-workpool": 24,
-  "@freecorps/ember-email": 23,
-  "@freecorps/ember-audit": 23,
-  "@freecorps/ember-presence": 21,
-  "@freecorps/ember-analytics": 21,
-  "@freecorps/ember-flags": 18,
-  "@freecorps/ember-server": 17,
-  "@freecorps/ember-workflows": 10,
-  "@freecorps/ember-webhooks": 10,
-  "@freecorps/ember-react-native": 10,
-  "@freecorps/ember-values": 6,
-  "@freecorps/ember-example-chat": 6,
+  "@freecorps/ember-expo-updates": 90,
+  "@freecorps/ember-example-files-auth-jobs": 50,
+  "@freecorps/ember-client": 33,
+  "@freecorps/ember-server": 28,
+  "@freecorps/ember-agent": 26,
+  "@freecorps/ember-sentry": 19,
+  "@freecorps/ember-example-todo": 16,
+  "@freecorps/ember-example-chat": 9,
+  "@freecorps/ember-email": 8,
+  "@freecorps/ember-push": 7,
+  "@freecorps/ember-workpool": 7,
+  "@freecorps/ember-webhooks": 7,
+  "@freecorps/ember-values": 7,
+  "@freecorps/ember-presence": 6,
+  "@freecorps/ember-flags": 6,
   "@freecorps/ember-example-email-lite": 6,
-  "@freecorps/ember-migrations": 5,
-  "@freecorps/ember-react-query": 5,
-  "@freecorps/ember-example-todo": 5,
-  "@freecorps/ember-testing": 4,
+  "@freecorps/ember-audit": 5,
+  "@freecorps/ember-analytics": 5,
+  "@freecorps/ember-react-query": 4,
   "@freecorps/ember-react": 4,
-  "@freecorps/ember-expo-push": 4,
-  "@freecorps/ember-rate-limit": 4,
-  "@freecorps/eslint-plugin-ember": 3,
+  "@freecorps/ember-workflows": 3,
+  "@freecorps/ember-react-native": 3,
+  "@freecorps/ember-expo-push": 2,
+  "@freecorps/eslint-plugin-ember": 2,
+  "@freecorps/ember-testing": 2,
+  "@freecorps/ember-rate-limit": 2,
+  "@freecorps/ember-migrations": 1,
   "@freecorps/ember-dashboard-sdk": 1,
 };
 const DEFAULT_WEIGHT_S = 10;
@@ -86,20 +86,25 @@ function runWorkspaceTest(ws) {
       env: process.env,
     });
     let output = "";
+    let settled = false;
+    const finish = (ok, code, extra = "") => {
+      if (settled) return;
+      settled = true;
+      resolvePromise({
+        name: ws.name,
+        dir: ws.dir,
+        ok,
+        code,
+        seconds: (performance.now() - start) / 1000,
+        output: extra ? `${output}${extra}` : output,
+      });
+    };
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => (output += chunk));
     child.stderr.on("data", (chunk) => (output += chunk));
-    child.on("exit", (code, signal) => {
-      resolvePromise({
-        name: ws.name,
-        dir: ws.dir,
-        ok: code === 0,
-        code: code ?? (signal ? 1 : 0),
-        seconds: (performance.now() - start) / 1000,
-        output,
-      });
-    });
+    child.on("error", (err) => finish(false, 1, `\n${String(err)}\n`));
+    child.on("close", (code, signal) => finish(code === 0, code ?? (signal ? 1 : 0)));
   });
 }
 
@@ -118,6 +123,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     }
     index = Number(m[1]);
     count = Number(m[2]);
+    if (!Number.isSafeInteger(index) || !Number.isSafeInteger(count) || count < 1 || index < 1 || index > count) {
+      console.error(`Invalid --shard value: ${shard} (index must be between 1 and count)`);
+      process.exit(1);
+    }
   }
 
   const assigned = shardWorkspaces(selected, index, count);
