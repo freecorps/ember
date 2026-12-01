@@ -143,6 +143,9 @@ export async function build(only?: string[]) {
         });
       running.add(task);
     }
+    if (running.size === 0 && pending.size > 0) {
+      throw new Error(`build deadlock: unresolved dependencies for ${[...pending].map((p) => p.name).join(", ")}`);
+    }
     if (running.size > 0) await Promise.race(running);
   }
   await Promise.allSettled(running);

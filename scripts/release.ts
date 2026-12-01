@@ -130,15 +130,21 @@ export async function pack(staged: Staged[], dest: string): Promise<Array<Staged
   const results = new Array<Staged & { tarball: string; info: PackInfo }>(staged.length);
   const concurrency = Math.min(Math.max(availableParallelism(), 2), 6);
   let next = 0;
+  let firstError: unknown = null;
   async function worker() {
-    while (next < staged.length) {
+    while (next < staged.length && !firstError) {
       const i = next++;
       const s = staged[i]!;
-      const [info] = JSON.parse(await npmAsync(["pack", "--json", "--pack-destination", dest], s.dir)) as PackInfo[];
-      results[i] = { ...s, tarball: join(dest, info!.filename), info: info! };
+      try {
+        const [info] = JSON.parse(await npmAsync(["pack", "--json", "--pack-destination", dest], s.dir)) as PackInfo[];
+        results[i] = { ...s, tarball: join(dest, info!.filename), info: info! };
+      } catch (err) {
+        firstError ??= err;
+      }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(concurrency, staged.length) }, worker));
+  await Promise.allSettled(Array.from({ length: Math.min(concurrency, staged.length) }, worker));
+  if (firstError) throw firstError;
   return results;
 }
 
