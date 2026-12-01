@@ -524,11 +524,13 @@ await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
   witness's (lowered) bounds is reported as `config` (`costPerSubmission`, `maxBodyBytes`, `updatesPerEpoch`,
   `linksPerUpdate`) in `kt.status`, after the prefix that fits, never POSTed.
 - A pinned witness's cosignature of an idle log's head is refreshed every `kt.cosigRefreshMs` (default 5 minutes, 0:
-  off), and always a minute before the kept one expires, so the bundled cosignatures do not expire while nothing is
+  off), normally a minute before the kept one expires, so the bundled cosignatures do not expire while nothing is
   published (the reference witness never serves one older than `KT_COSIG_SERVE_MAX_MS`, half the clients' max age).
-  That holds only while refresh is on and the witness answers: with `cosigRefreshMs: 0`, or a witness down past the
-  10-minute max age, `kt.proof` carries no cosignature and a client that relies on bundled cosignatures alone fails
-  (`strict`: `KtWitnessRequired`) until it can reach a witness. A policy is kept per witness id, URL and pinned key:
+  A witness that serves one already inside that minute is read again AT its expiry: `kt.proof` may carry none until
+  that read completes. That holds only while refresh is on and the witness answers: with `cosigRefreshMs: 0`, or a
+  witness down past the 10-minute max age, `kt.proof` carries no cosignature and a client verifying with bundled
+  cosignatures alone (no `witness`, as above) fails (`strict`: `KtWitnessRequired`): fetch a new bundle once the
+  relay has fresh cosignatures again, or pass a live `witness` as the fallback. A policy is kept per witness id, URL and pinned key:
   pinning another key starts over.
 
 ### The install and its witness: one configuration, both sides
