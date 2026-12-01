@@ -347,6 +347,8 @@ function refCore(s: Shape): Shape {
   refCoreMemo.set(s, out);
   return out;
 }
+/** A reference value's own fields (those of `e2eeFileRefValidator`), its other fields left out. */
+const refFieldsOf = (x: E2eeFileRef): Record<string, unknown> => Object.fromEntries(Object.entries(x).filter(([k]) => FILE_REF_FIELDS.has(k)));
 /** The chunk size a reference shape fixes (`chunk: v.literal(n)`), if any. */
 function fixedChunk(s: Shape | undefined): number | undefined {
   const c = s?.kind === "object" ? s.fields.chunk?.shape : undefined;
@@ -470,7 +472,9 @@ async function rewriteFileValues(t: E2eeClientTable, fields: Record<string, unkn
         const next = await fn(x, { field: f, ordinal }, accepts);
         // Every reference written (rotated, converted, kept) fits its position's reference fields (CodeRabbit, #207: a
         // `chunk` the schema fixes, say); one that does not is refused, the original envelope kept.
-        if (typeof next !== "string" && accepts.refShape && !validate(accepts.refShape, next).ok) return fn(x, { field: f, ordinal }, NO_FIT);
+        // Its own fields only (CodeRabbit, #207): an extended reference kept as it is still carries its other fields,
+        // which `refPosition` walks and puts back.
+        if (typeof next !== "string" && accepts.refShape && !validate(accepts.refShape, refFieldsOf(next)).ok) return fn(x, { field: f, ordinal }, NO_FIT);
         const id = typeof next === "string" ? next : next.id;
         files.push(id);
         visits.set(id, (visits.get(id) ?? 0) + 1);

@@ -569,6 +569,21 @@ describe("#203: EMBERF2 in the client runner (path B)", () => {
     expect((await get(w2, id2))!._e2ee!.epoch).toBe(1);
   });
 
+  it("reshape-fields keeps an extended reference (its own fields checked, its other fields kept) (#207)", async () => {
+    const w = await migrationWorld();
+    const vt = w.manifest.tables.vault!;
+    const ref = vt.files!.doc! as { kind: "object"; fields: Record<string, unknown> };
+    const extended = { kind: "object", fields: { ...ref.fields, caption: { shape: { kind: "string" }, optional: false } } };
+    const r1 = await upload(w, enc.encode("kept as it is"));
+    const id = await sealedVault(w, 1, async () => ({ fields: { title: "t", doc: { ...r1, caption: "text" } }, files: [r1.id] }));
+    const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, fields: [...vt.fields, "note"], files: { ...vt.files, doc: extended } } } };
+    expect(await runner(w, "reshape-fields", { manifest: manifest as never })).toMatchObject({ state: "done", changed: 1 });
+    const d = (await get(w, id))!;
+    const f = (await openScope(w, d, 1)).doc as unknown as E2eeFileRef & { caption: string };
+    expect(f).toMatchObject({ id: r1.id, caption: "text" });
+    expect(d._e2ee!.files).toEqual([r1.id]);
+  });
+
   it("reshape-fields: a v.file() that becomes v.union(E2eeFileRef, v.string()) keeps its file in the inventory; a string the envelope never listed stays a string (#207)", async () => {
     const w = await migrationWorld();
     const sentinel = "b".repeat(32);
