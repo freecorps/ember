@@ -584,7 +584,7 @@ describe("the review of PR #208, second round", () => {
     peer.stop();
     // A consistency proof that resolves after stop(): no callback either.
     const net2 = hub();
-    let release: (() => void) | null = null;
+    let release = null as (() => void) | null;
     const calls2: string[] = [];
     const h = createKtGossip(net2, {
       logId: "users",

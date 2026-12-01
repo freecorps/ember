@@ -1020,9 +1020,11 @@ describe("the review of PR #208, eleventh round (the component)", () => {
     const W = createReferenceWitness({ storage: memoryWitnessStorage(), now: () => w.t.now(), idpKeys });
     const h = witnessHttpHandler(W, { base: "/v1", secret: SECRET });
     let replayOld = false;
+    let replayed = 0;
     vi.stubGlobal("fetch", async (u: string, init?: RequestInit) => {
       const res = await h(new Request(u, init));
       if (!replayOld || !new URL(u).pathname.endsWith("/policy")) return res;
+      replayed++;
       // A replayed, older answer: revision 0 and a bound no epoch fits.
       const body = decodeJson(await res.text()) as { policy: Record<string, unknown> };
       body.policy = { ...body.policy, revision: 0, costPerSubmission: 1 };
@@ -1032,10 +1034,15 @@ describe("the review of PR #208, eleventh round (the component)", () => {
     await w.t.advance(5000);
     const kept = (await status(w)).relay?.policyRevision;
     expect(kept).toBeGreaterThan(0);
+    const before = (await W.highest("users"))!.treeSize;
+    expect(before).toBe((await status(w)).treeSize);
     replayOld = true;
     await users(w, ["bob"]);
     await w.t.advance(30_000);
     const st = await status(w);
+    // The relay did read the older answer, and still advanced the witness past where it was.
+    expect(replayed).toBeGreaterThan(0);
+    expect(st.treeSize).toBeGreaterThan(before);
     expect(st.relay).toMatchObject({ status: "ok", policyRevision: kept });
     expect((await W.highest("users"))!.treeSize).toBe(st.treeSize);
   }, 60_000);
