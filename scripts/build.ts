@@ -64,7 +64,7 @@ async function buildCli(p: Pkg) {
   mkdirSync(out, { recursive: true });
   const external = Object.keys(p.json.dependencies ?? {}).flatMap((d) => [d, `${d}/*`]);
   const { dashboardFromSource, dashboardDir } = await import("../packages/cli/src/dashboard.ts");
-  await Promise.all([
+  const results = await Promise.allSettled([
     tsc(p.dir, ["--emitDeclarationOnly"]),
     esbuild.build({
       entryPoints: [join(p.dir, "src/index.ts")],
@@ -90,6 +90,8 @@ async function buildCli(p: Pkg) {
       logLevel: "warning",
     }),
   ]);
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+  if (failed) throw failed.reason;
 }
 
 async function buildOne(p: Pkg) {

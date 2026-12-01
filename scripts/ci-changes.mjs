@@ -12,12 +12,14 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 const INERT = [
   /^docs\//,
   /^[^/]+\.md$/,
-  /^(packages|apps|examples)\/[^/]+\/README\.md$/,
-  /^LICENSE$/,
+  /^(apps|examples)\/[^/]+\/README\.md$/,
   /^\.(vscode|cursor|agents|devcontainer)\//,
   /^\.github\/(ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE)\//,
   /^\.github\/workflows\/pr-size\.yml$/,
 ];
+
+/** Paths copied into published npm tarballs (`scripts/release.ts`), affecting `pack` only. */
+const PACK_ONLY = [/^LICENSE$/, /^packages\/[^/]+\/README\.md$/];
 
 /** Cross-package links not declared in package.json (e.g. runtime dynamic imports). */
 const EXTRA_DEPS = {
@@ -137,9 +139,14 @@ export function detectChanges(files, packages = readWorkspaces()) {
   // Sort longest dir first so nested workspaces match specifically if ever added.
   const byDir = [...packages].sort((a, b) => b.dir.length - a.dir.length);
   const directlyAffected = new Set();
+  let packOnlyChanged = false;
 
   for (const file of normalized) {
     if (INERT.some((re) => re.test(file))) continue;
+    if (PACK_ONLY.some((re) => re.test(file))) {
+      packOnlyChanged = true;
+      continue;
+    }
     const owner = byDir.find((p) => file === p.dir || file.startsWith(`${p.dir}/`));
     if (!owner) return allOn(`global file changed: ${file}`);
     directlyAffected.add(owner.name);
@@ -148,9 +155,9 @@ export function detectChanges(files, packages = readWorkspaces()) {
   if (directlyAffected.size === 0) {
     return {
       all: false,
-      reason: "docs / inert files only",
+      reason: packOnlyChanged ? "packaging metadata only (LICENSE / package README)" : "docs / inert files only",
       types: false,
-      pack: false,
+      pack: packOnlyChanged,
       test_runtime: false,
       test_cli: false,
       test_auth: false,
@@ -188,10 +195,12 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const byName = new Map(packages.map((p) => [p.name, p]));
   const has = (name) => affected.has(name);
 
-  const pack = [...affected].some((name) => {
-    const p = byName.get(name);
-    return p && (p.publishable || name === "@freecorps/ember-dashboard");
-  });
+  const pack =
+    packOnlyChanged ||
+    [...affected].some((name) => {
+      const p = byName.get(name);
+      return p && (p.publishable || name === "@freecorps/ember-dashboard");
+    });
 
   const browserAffected = BROWSER_PACKAGES.filter(has);
   const restAffected = packages

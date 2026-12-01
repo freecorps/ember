@@ -11,8 +11,7 @@
     "docs/**",
     "examples/**",
     "apps/example-expo/**",
-    "packages/cli/test/fixtures/**",
-    "**/dist/**"
+    "packages/cli/test/fixtures/**"
   ],
   "ignoreDependencies": [
     "@cloudflare/workers-types",

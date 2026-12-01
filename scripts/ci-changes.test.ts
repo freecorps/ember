@@ -6,7 +6,7 @@ const workspaces = readWorkspaces();
 
 describe("ci-changes", () => {
   test("docs and markdown-only PRs skip all heavy jobs", () => {
-    const r = detectChanges(["docs/PLAN.md", "README.md", "packages/e2ee/README.md", "AGENTS.md"], workspaces);
+    const r = detectChanges(["docs/PLAN.md", "README.md", "examples/e2ee/README.md", "AGENTS.md"], workspaces);
     expect(r.all).toBe(false);
     expect(r.types).toBe(false);
     expect(r.pack).toBe(false);
@@ -17,6 +17,18 @@ describe("ci-changes", () => {
     expect(r.test_e2ee_example).toBe(false);
     expect(r.test_browser).toBe(false);
     expect(r.test_rest).toBe(false);
+  });
+
+  test("LICENSE or publishable package README changes trigger pack only", () => {
+    for (const file of ["LICENSE", "packages/e2ee/README.md"]) {
+      const r = detectChanges([file], workspaces);
+      expect(r.all).toBe(false);
+      expect(r.pack).toBe(true);
+      expect(r.types).toBe(false);
+      expect(r.test_runtime).toBe(false);
+      expect(r.test_e2ee).toBe(false);
+      expect(r.test_rest).toBe(false);
+    }
   });
 
   test("a leaf component change runs only types, pack, and that package in rest", () => {
