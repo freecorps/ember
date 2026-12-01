@@ -486,7 +486,8 @@ defineApp({
     }),
   },
 });
-const g = createKtGossip(client, { logId, maxPayloadBytes, getSth: () => pinnedSth, getConsistency: (from, to) => client.query(api.kt.orgConsistency, { from, to }), onSplitView: (e) => alertUser(e) });
+// The org log's channel lives in the org's shard: name it (a client's default shard may be another, or none).
+const g = createKtGossip(client, { logId, shard: `org:${orgId}`, maxPayloadBytes, getSth: () => pinnedSth, getConsistency: (from, to) => client.query(api.kt.orgConsistency, { from, to }), onSplitView: (e) => alertUser(e) });
 // It announces once when created: after each head this client accepts (a new `pinnedSth`), announce again (throttled
 // by `minBroadcastIntervalMs`, 30 s).
 pinnedSth = r.ktPin.sth;
@@ -511,9 +512,10 @@ await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
   publication (the strictest intersection, after seeing all of them), and one slow witness never holds the relay to
   the others back. A witness that TIGHTENS its policy after an epoch was published refuses that epoch, and every
   later one behind it, on each retry: a published epoch is never withdrawn (the log is append-only). `kt.status` shows
-  the refusal and the mismatch; the recovery is the witness's (restore the policy it published under, or roll the
-  change out on both sides: the install's `kt` config first, so the batch stops publishing what it would refuse, then
-  the witness once it has admitted the backlog), or the operator removing that witness.
+  the refusal and the mismatch. To recover, restore a witness policy that accepts that epoch (it is resent as is) or
+  remove the witness; changing only the install's `kt` config does not release the queue. To avoid it, tighten the
+  install's `kt` config first (the batch stops publishing what the witness would refuse), then the witness once it
+  has admitted the backlog.
 - `kt.unblock` deletes only holds (`kt_blocked`), queues the entities and schedules a batch: the batch checks every
   step again under the policy of now, so a step still invalid is blocked again, never published. A witness policy that
   relaxes (an issuer key added, `legacyUntil` extended, ...) retries up to 100 blocked entities by itself.
