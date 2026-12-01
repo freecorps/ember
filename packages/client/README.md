@@ -162,8 +162,8 @@ Without a `StorageAdapter` the client keeps results in memory and queues mutatio
 identity that issued it: signed out it waits, another identity signing in drops it (`identity_changed`).
 `discardPending()` drops the whole queue and rolls back its optimistic effects.
 
-Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md) (in
-Portuguese), "Protocolo WS v1", "Várias abas", "Contrato das funções", "Arquivos" and "Offline". Examples:
+Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):
+"WS Protocol v1", "Multi-tab", "Function contract", "Files", and "Offline". Examples:
 [`examples/chat`](https://github.com/freecorps/ember/tree/main/examples/chat) (optimistic send, pagination),
 [`examples/todo`](https://github.com/freecorps/ember/tree/main/examples/todo) (offline queue).
 

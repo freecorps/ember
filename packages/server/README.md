@@ -108,8 +108,8 @@ export const send = mutation({
 - `defineApp({ storage: { compactFormat: 2 } })` makes migrations create format 2 compact tables from then on (the
   rollback lever for format 3, the default); existing tables keep their format.
 
-Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md)
-(in Portuguese), sections "Engine", "Contrato das funções", "Crons", "Replicação entre shards", "Componentes".
+Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),
+sections "Engine", "Function contract", "Crons", "Cross-shard replication", "Components".
 Typing rules: [`docs/design/dx.md`](https://github.com/freecorps/ember/blob/main/docs/design/dx.md). Examples:
 [`examples/`](https://github.com/freecorps/ember/tree/main/examples).
 

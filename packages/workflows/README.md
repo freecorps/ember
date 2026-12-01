@@ -85,7 +85,7 @@ export const progress = query({ args: { id: v.string() }, handler: (ctx, { id })
 - The workflow lives in the caller's shard; throughput is that shard's.
 - Built on the shard scheduler rather than Cloudflare Workflows; contracts.md explains why.
 
-Contract: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md) (in
-Portuguese), "Componentes" → `workflows`. Tests with usage: [`packages/workflows/test`](https://github.com/freecorps/ember/tree/main/packages/workflows/test).
+Contract: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),
+"Components" → `workflows`. Tests with usage: [`packages/workflows/test`](https://github.com/freecorps/ember/tree/main/packages/workflows/test).
 
 License: MIT.

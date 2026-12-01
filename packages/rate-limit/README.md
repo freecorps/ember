@@ -70,8 +70,8 @@ await limiter.limit(ctx, "signUp");
   chosen shard from an action (`ctx.onShard("global:main")`).
 - The Cloudflare binding is approximate and per location: use it to cut abuse, not for quotas.
 
-Contract: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md) (in
-Portuguese), "Componentes" → `rateLimit`. Used by `@freecorps/ember-email` (per-project send rate); tests in
+Contract: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),
+"Components" → `rateLimit`. Used by `@freecorps/ember-email` (per-project send rate); tests in
 [`packages/rate-limit/test`](https://github.com/freecorps/ember/tree/main/packages/rate-limit/test).
 
 License: MIT.

@@ -1,71 +1,71 @@
-# Migrar do Convex: `ember migrate convex`
+# Migrating from Convex: `ember migrate convex`
 
-> PLAN §22 L9. Código em `packages/cli/src/migrate/`; testes em `packages/cli/test/migrate-convex.test.ts`, sobre um app Convex de fixture (`packages/cli/test/fixtures/convex-app/convex`) e a árvore esperada (`expected/`).
+> PLAN §22 L9. Code in `packages/cli/src/migrate/`; tests in `packages/cli/test/migrate-convex.test.ts`, running against a fixture Convex app (`packages/cli/test/fixtures/convex-app/convex`) and the expected output tree (`expected/`).
 
-O Ember segue a API do Convex (D2), com uma diferença que toca quase toda linha de servidor: **queries e mutations são síncronas por dentro** (D6). `ctx.db.get`, as cadeias de query, `ctx.runQuery`, `ctx.runMutation`, `ctx.storage.getUrl`, `ctx.scheduler.*` e `ctx.auth.getUserIdentity()` devolvem o valor, não uma Promise. Num app com milhares de `await ctx.db...`, o codemod faz essa troca de forma mecânica e lista o que precisa de alguém para decidir.
+Ember follows the Convex API (D2), with one difference that touches almost every line of server code: **queries and mutations are synchronous inside** (D6). `ctx.db.get`, query chains, `ctx.runQuery`, `ctx.runMutation`, `ctx.storage.getUrl`, `ctx.scheduler.*`, and `ctx.auth.getUserIdentity()` return the value directly, not a Promise. In an app with thousands of `await ctx.db...` calls, the codemod performs that conversion mechanically and lists everything that requires a human decision.
 
 ```sh
 ember migrate convex [--src convex] [--out ember | --in-place] [--dry-run] [--force] [--report report.md] [--check] [--verify]
 ```
 
-- `--src` (padrão `convex`) e `--out` (padrão `ember`): copia a árvore mantendo os caminhos (o caminho do módulo é o nome da função: `convex/lib/teams.ts` → `ember/lib/teams.ts`). `--out` cheio é recusado sem `--force`. `--in-place` reescreve a própria pasta (apague antes o `_generated/` do Convex).
-- `--dry-run`: analisa e imprime o relatório, sem gravar nada.
-- `--report arquivo.md`: grava o relatório no arquivo e imprime só o resumo (sem a flag, o relatório inteiro vai para o stdout).
-- `--check`: termina com código 1 enquanto houver itens **manuais** (para o CI acompanhar a migração).
-- `--verify`: depois de gravar, roda `ember codegen` e `tsc --noEmit` na pasta convertida e lista os erros que sobraram (só os dos arquivos convertidos; usa o `tsconfig.json` da pasta, se houver).
+- `--src` (default `convex`) and `--out` (default `ember`): copies the tree while preserving paths (the module path is the function name: `convex/lib/teams.ts` → `ember/lib/teams.ts`). A non-empty `--out` is rejected without `--force`. `--in-place` rewrites the source directory itself (delete Convex's `_generated/` first).
+- `--dry-run`: analyzes and prints the report without writing anything.
+- `--report file.md`: writes the report to the file and prints only the summary (without the flag, the entire report goes to stdout).
+- `--check`: exits with code 1 while there are still **manual** items (for CI to track migration progress).
+- `--verify`: after writing, runs `ember codegen` and `tsc --noEmit` on the converted directory and lists any remaining errors (only for the converted files; uses the directory's `tsconfig.json`, if present).
 
-Depois: um `ember.json` na raiz com `"functionsDir"` apontando para a pasta convertida (`ember init` cria um), `ember codegen` e `tsc --noEmit`. `await` que sobrou sobre um valor que já não é Promise não quebra nada; a regra `@typescript-eslint/await-thenable` aponta cada um.
+Next: add an `ember.json` at the root with `"functionsDir"` pointing to the converted directory (`ember init` creates one), then run `ember codegen` and `tsc --noEmit`. Any leftover `await` on a value that is no longer a Promise will not break anything; the `@typescript-eslint/await-thenable` rule flags each one.
 
-## Como decide o que fica síncrono
+## How it decides what becomes synchronous
 
-Usa a API do compilador TypeScript (a mesma dependência do codegen, sem ts-morph), com um `Program` sobre a pasta inteira: os símbolos resolvem entre módulos, então `ctx` pode ter qualquer nome, `const { db } = ctx` e `const db = ctx.db` são seguidos, e uma chamada `helper(ctx)` chega à declaração do helper mesmo por import. O pacote `convex` não precisa estar instalado nem o `_generated/` do Convex presente: os tipos de ctx são reconhecidos pelo nome quando a declaração está fora do projeto, e o checker de tipos só é consultado para um `await` que nenhuma regra cobre.
+It uses the TypeScript compiler API (the same dependency as codegen, without ts-morph), building a `Program` over the entire directory: symbols resolve across modules, so `ctx` can have any name, `const { db } = ctx` and `const db = ctx.db` are tracked, and a `helper(ctx)` call reaches the helper's declaration even through imports. The `convex` package does not need to be installed, nor does Convex's `_generated/` need to be present: context types are recognized by name when their declaration lies outside the project, and the type checker is only consulted for an `await` that no rule covers.
 
-**Candidatas** a ficar síncronas:
+**Candidates** to become synchronous:
 
-- handlers de `query`, `internalQuery`, `mutation`, `internalMutation` (do `_generated/server`, os genéricos do `convex/server` e os builders do `convex-helpers`: `customQuery(query, ...)`, também importados de outro módulo);
-- toda função com um parâmetro tipado `QueryCtx`, `MutationCtx`, `DatabaseReader`, `DatabaseWriter` (ou os `Generic*`) ou um tipo feito deles (alias, `interface extends`, interseção, `Pick`/`Omit`, `{ db: DatabaseReader }`);
-- as funções aninhadas nelas (callbacks de `.map`, closures), os triggers e middlewares do `convex-helpers`;
-- as funções async que esperam uma candidata, transitivamente (um helper com tipo de parâmetro opaco que só espera helpers convertidos também vira síncrono).
+- handlers of `query`, `internalQuery`, `mutation`, `internalMutation` (from `_generated/server`, the generics from `convex/server`, and `convex-helpers` builders: `customQuery(query, ...)`, including those imported from another module);
+- any function with a parameter typed as `QueryCtx`, `MutationCtx`, `DatabaseReader`, `DatabaseWriter` (or their `Generic*` counterparts) or a type built from them (alias, `interface extends`, intersection, `Pick`/`Omit`, `{ db: DatabaseReader }`);
+- functions nested inside them (`.map` callbacks, closures), as well as `convex-helpers` triggers and middlewares;
+- async functions that await a candidate, transitively (a helper with an opaque parameter type that only awaits converted helpers also becomes synchronous).
 
-**Ponto fixo:** toda candidata começa síncrona; cai a que espera (ou devolve) algo que continua Promise: I/O de verdade (`fetch`, `ctx.runAction`, timers, `new Promise`), uma função que continua async, `Promise.allSettled`/`race`, ou um valor cujo tipo é Promise (ou desconhecido). Repete até nada mudar, então cadeias de qualquer profundidade e recursão se resolvem. Uma função aninhada numa que caiu cai junto: o que fica async fica **exatamente como estava**, para alguém dividir.
+**Fixed point:** every candidate starts out synchronous; any candidate that awaits (or returns) something that remains a Promise drops out: real I/O (`fetch`, `ctx.runAction`, timers, `new Promise`), a function that stays async, `Promise.allSettled`/`race`, or a value whose type is Promise (or unknown). This repeats until nothing changes, so chains of arbitrary depth and recursion resolve cleanly. A function nested inside one that dropped out drops out along with it: anything that stays async is left **exactly as it was**, for a human to split.
 
-**Na que fica síncrona:** sai o `await` de cada expressão, sai o `async`, `Promise<T>`/`PromiseLike<T>` no retorno vira `T`, `Promise.all([...])`/`Promise.all(xs.map(fn))` sobre valores síncronos vira o array (`await Promise.all(ids.map((id) => ctx.db.get(id)))` → `ids.map((id) => ctx.db.get(id))`), e `for await (const x of ctx.db.query(...))` vira `for (const x of ctx.db.query(...).collect())` (aviso no relatório: o laço lê tudo antes, um `break` não economiza leituras).
+**In functions that become synchronous:** `await` is removed from each expression, `async` is removed, `Promise<T>`/`PromiseLike<T>` return types become `T`, `Promise.all([...])`/`Promise.all(xs.map(fn))` over synchronous values becomes the array (`await Promise.all(ids.map((id) => ctx.db.get(id)))` → `ids.map((id) => ctx.db.get(id))`), and `for await (const x of ctx.db.query(...))` becomes `for (const x of ctx.db.query(...).collect())` (flagged in the report: the loop reads everything up front, so a `break` does not save reads).
 
-**Nunca mexe** em `action`, `internalAction`, `httpAction` (nem no que está dentro deles): lá o I/O é permitido e `ctx.runQuery`/`runMutation` continuam async.
+**Never touches** `action`, `internalAction`, or `httpAction` (nor anything inside them): I/O is allowed there and `ctx.runQuery`/`runMutation` remain async.
 
-## O que mais é reescrito
+## What else is rewritten
 
 | Convex | Ember |
 |---|---|
-| `import { ... } from "convex/server" \| "convex/values"` | `@freecorps/ember-server`; nomes trocados entram como `Ember as Convex` (`QueryCtx as GenericQueryCtx`, `Identity as UserIdentity`, `DataModelFromSchema as DataModelFromSchemaDefinition`...), para o resto do arquivo não mudar; tipos de validador (`Validator`, `PropertyValidators`, `ObjectType`) vêm de `@freecorps/ember-values`; nome sem equivalente fica no import original e vai para o relatório |
-| `DataModel` de `_generated/dataModel`, `components` de `_generated/api` | de `_generated/server` (os demais nomes do `_generated` são os mesmos: `Id`, `Doc`, `QueryCtx`, `MutationCtx`, `ActionCtx`, `DatabaseReader/Writer`, `api`, `internal`) |
-| `ctx.db.get("tabela", id)`, `patch/replace/delete` com a tabela primeiro | `ctx.db.get(id)` etc. |
-| `ctx.db.system.get(id)` / `("_storage", id)` de arquivo | `ctx.storage.getMetadata(id)` (mesmos campos do `_storage`; `sha256` em hex) |
-| `ctx.db.system.get("_scheduled_functions", id)`, `.query("_scheduled_functions").collect()` | `ctx.scheduler.get(id)`, `ctx.scheduler.list({ limit: 1000 })` (L7; o máximo de uma chamada, sem cursor: o Convex devolvia todos, então vai para o relatório como revisão; outras cadeias sobre `_scheduled_functions` e `_storage` vão para o relatório) |
-| `v.id("_storage")`, `Id<"_storage">`, `Doc<"_storage">` | `v.file()` (o refcount de arquivos segue os campos `v.file()`), `FileId`, `FileMetadata` |
+| `import { ... } from "convex/server" \| "convex/values"` | `@freecorps/ember-server`; renamed identifiers are imported as `Ember as Convex` (`QueryCtx as GenericQueryCtx`, `Identity as UserIdentity`, `DataModelFromSchema as DataModelFromSchemaDefinition`...), so the rest of the file stays unchanged; validator types (`Validator`, `PropertyValidators`, `ObjectType`) come from `@freecorps/ember-values`; names with no equivalent stay in the original import and are added to the report |
+| `DataModel` from `_generated/dataModel`, `components` from `_generated/api` | from `_generated/server` (all other `_generated` names are the same: `Id`, `Doc`, `QueryCtx`, `MutationCtx`, `ActionCtx`, `DatabaseReader/Writer`, `api`, `internal`) |
+| `ctx.db.get("table", id)`, `patch/replace/delete` with table first | `ctx.db.get(id)` etc. |
+| `ctx.db.system.get(id)` / `("_storage", id)` for files | `ctx.storage.getMetadata(id)` (same fields as `_storage`; `sha256` in hex) |
+| `ctx.db.system.get("_scheduled_functions", id)`, `.query("_scheduled_functions").collect()` | `ctx.scheduler.get(id)`, `ctx.scheduler.list({ limit: 1000 })` (L7; max per call, no cursor: Convex returned all of them, so it goes into the report for review; other chains over `_scheduled_functions` and `_storage` go into the report) |
+| `v.id("_storage")`, `Id<"_storage">`, `Doc<"_storage">` | `v.file()` (file refcounting tracks `v.file()` fields), `FileId`, `FileMetadata` |
 | `v.id("_scheduled_functions")`, `Id<"_scheduled_functions">` | `v.string()`, `string` |
-| `v.record(chaves, valores)`, `v.bigint()` | `v.record(valores)` (chaves que não eram `v.string()` vão para o relatório), `v.int64()` |
-| `throw new ConvexError("NOT_FOUND")`, `new ConvexError({ code: "not-found", ... })` | `throw errors.NotFound(payload)`, com `ember/errors.ts` gerado: um `defineErrors` com cada código distinto em PascalCase, `data: v.any() /* refine */` e uma mensagem tirada do payload. O payload é o mesmo que o Convex lançava, então o cliente que lê `error.data` continua igual. Sem código (template, variável) → `errors.AppError(payload)`, listado para revisão |
-| `e instanceof ConvexError` | `isAppError(e)`; `ConvexError` ainda usado como tipo vira `AppError` |
-| `cronJobs()`, `{ hourUTC, minuteUTC }`, `dayOfWeek: "monday"`, `interval({ seconds: 300 })` | `cronJobs({ shard: "global:main" })`, `{ hour, minute }` (fuso padrão UTC, como no Convex), `dayOfWeek: 1`, `{ minutes: 5 }` (segundos que não fecham minuto → relatório) |
-| `convex-helpers` `Triggers`: `triggers.register("t", fn)` + `customMutation(mutation, customCtx(triggers.wrapDB))` | `export const tTrigger = (ctx: TriggerCtx, change: Change<"t">) => ...` no mesmo módulo, `ember/triggers.ts` gerado com `defineTriggers({ t: [tTrigger] })`, e o builder volta a ser o `mutation` (triggers são nativos, L2) |
-| `customQuery(query, customCtx(fn))`, `customQuery(query, { args, input })` | `query.use((ctx) => ({ ctx: fn(ctx) }))`, `query.use({ args, handler })` (o `ctx` devolvido é somado ao ctx que chega, `{ ...ctx, ...devolvido }` como no `customCtx`, então `ctx.db` e `ctx.auth` continuam; do `{ args, input }` só o `ctx` devolvido é usado e o handler recebe todos os argumentos) |
+| `v.record(keys, values)`, `v.bigint()` | `v.record(values)` (keys that were not `v.string()` go into the report), `v.int64()` |
+| `throw new ConvexError("NOT_FOUND")`, `new ConvexError({ code: "not-found", ... })` | `throw errors.NotFound(payload)`, with a generated `ember/errors.ts`: a `defineErrors` containing each distinct code in PascalCase, `data: v.any() /* refine */`, and a message extracted from the payload. The payload is the same one Convex threw, so clients reading `error.data` keep working unchanged. Without a literal code (template, variable) → `errors.AppError(payload)`, listed for review |
+| `e instanceof ConvexError` | `isAppError(e)`; `ConvexError` still used as a type becomes `AppError` |
+| `cronJobs()`, `{ hourUTC, minuteUTC }`, `dayOfWeek: "monday"`, `interval({ seconds: 300 })` | `cronJobs({ shard: "global:main" })`, `{ hour, minute }` (default timezone UTC, as in Convex), `dayOfWeek: 1`, `{ minutes: 5 }` (seconds that do not divide into whole minutes → report) |
+| `convex-helpers` `Triggers`: `triggers.register("t", fn)` + `customMutation(mutation, customCtx(triggers.wrapDB))` | `export const tTrigger = (ctx: TriggerCtx, change: Change<"t">) => ...` in the same module, generated `ember/triggers.ts` with `defineTriggers({ t: [tTrigger] })`, and the builder reverts to `mutation` (triggers are native, L2) |
+| `customQuery(query, customCtx(fn))`, `customQuery(query, { args, input })` | `query.use((ctx) => ({ ctx: fn(ctx) }))`, `query.use({ args, handler })` (the returned `ctx` is merged into the incoming ctx, `{ ...ctx, ...returned }` just like `customCtx`, so `ctx.db` and `ctx.auth` remain; from `{ args, input }` only the returned `ctx` is used and the handler receives all arguments) |
 | `import ... from "convex-test"` | `@freecorps/ember-testing/convex-test` (L8) |
 
-`schema.ts`, `crons.ts` e `http.ts` passam pelas mesmas regras (imports, validadores). `auth.config.ts` (providers do Convex) e `convex.config.ts` (componentes) **não** são copiados: no Ember o primeiro é Better Auth (`defineAuth`) e o segundo é `ember.config.ts` (`defineApp().use(...)`). Arquivos que não são código vão como estão.
+`schema.ts`, `crons.ts`, and `http.ts` go through the same rules (imports, validators). `auth.config.ts` (Convex providers) and `convex.config.ts` (components) are **not** copied: in Ember, the former is Better Auth (`defineAuth`) and the latter is `ember.config.ts` (`defineApp().use(...)`). Non-code files are copied as-is.
 
-## O relatório
+## The report
 
-Markdown, em inglês como o resto do CLI: resumo com contagens (funções convertidas, `await` removidos, cada reescrita), depois:
+Markdown, in English like the rest of the CLI: summary with counts (converted functions, removed `await`s, each rewrite), followed by:
 
-- **Needs a decision** (manual, o que faz `--check` falhar): helpers que misturam banco e I/O (dividir: a parte de banco síncrona, o I/O numa action, por exemplo `ctx.scheduler.runAfter(0, ...)` a partir da mutation), handlers que continuam async e o motivo (com a linha de cada `await` que impede), `await` em Promise desconhecida, helper que recebe `QueryCtx | ActionCtx`, `fetch` dentro de mutation, `.then()` sobre chamada que ficou síncrona, APIs sem equivalente (`ctx.db.system.query("_storage")`, nomes do `convex/server` que o Ember não tem, `convex-helpers` sem forma automática com uma sugestão, pacotes `@convex-dev/*` com o equivalente do Ember quando existe), `auth.config.ts`, `convex.config.ts`;
-- **To review**: `ConvexError` sem código, middlewares convertidos, `ctx.storage.generateUploadUrl()` (no Ember devolve um ticket `{ url, headers, ... }`), campos da identidade que no Ember estão em `claims` (`identity.email` → `identity.claims?.email`; `tokenIdentifier` → `` `${issuer}|${subject}` ``), `ctx.vectorSearch`;
-- **"use node" files** com os imports de cada um (insumo do spike L13);
-- os códigos de erro gerados, os triggers extraídos, e o que mudou em cada arquivo.
+- **Needs a decision** (manual, which causes `--check` to fail): helpers mixing DB access and I/O (split them: synchronous DB part, I/O in an action, e.g. `ctx.scheduler.runAfter(0, ...)` from the mutation), handlers that remain async and why (with the line of each blocking `await`), `await` on an unknown Promise, helpers taking `QueryCtx | ActionCtx`, `fetch` inside a mutation, `.then()` on a call that became synchronous, APIs with no equivalent (`ctx.db.system.query("_storage")`, `convex/server` names Ember does not have, `convex-helpers` without an automatic rewrite along with a suggestion, `@convex-dev/*` packages with Ember equivalents where available), `auth.config.ts`, `convex.config.ts`;
+- **To review**: `ConvexError` without a literal code, converted middlewares, `ctx.storage.generateUploadUrl()` (in Ember it returns a ticket `{ url, headers, ... }`), identity fields that live under `claims` in Ember (`identity.email` → `identity.claims?.email`; `tokenIdentifier` → `` `${issuer}|${subject}` ``), `ctx.vectorSearch`;
+- **"use node" files** with each file's imports (input for the L13 spike);
+- generated error codes, extracted triggers, and what changed in each file.
 
-## Limites conhecidos
+## Known limits
 
-- O que é decidido pelo nome do tipo (`QueryCtx`...) assume os nomes do Convex. Um parâmetro sem tipo (`ctx`) só é seguido dentro de handlers e de funções que já são candidatas.
-- `Promise.all` só some quando é trivialmente seguro (array literal, `xs.map(fn)` com `fn` síncrona, ou uma `const` disso); o resto mantém a função async e aparece no relatório.
-- `v.any()` no Ember é `unknown` (D13): código que lia um campo `v.any()` sem estreitar aparece no `tsc`.
-- O codemod é idempotente: rodar de novo sobre a saída não muda nada.
+- Anything decided by type name (`QueryCtx`...) assumes Convex's naming. An untyped parameter (`ctx`) is only tracked inside handlers and functions that are already candidates.
+- `Promise.all` is only removed when trivially safe (array literal, `xs.map(fn)` with synchronous `fn`, or a `const` holding one); anything else keeps the function async and appears in the report.
+- `v.any()` in Ember is `unknown` (D13): code reading a `v.any()` field without narrowing will be flagged by `tsc`.
+- The codemod is idempotent: running it again on its output changes nothing.

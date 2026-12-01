@@ -67,7 +67,7 @@ function Messages({ roomId }: { roomId: Id<"rooms"> }) {
   identity) and Ember queries nobody observes are removed, so nothing read for the previous identity is shown.
 - Needs `@tanstack/react-query` 5.89.0 or later (`emberAction` reads the `QueryClient` from the `mutationFn` context).
 
-Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md) (in
-Portuguese), "Protocolo WS v1". Tests with usage: [`packages/react-query/test`](https://github.com/freecorps/ember/tree/main/packages/react-query/test).
+Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),
+"WS Protocol v1". Tests with usage: [`packages/react-query/test`](https://github.com/freecorps/ember/tree/main/packages/react-query/test).
 
 License: MIT.

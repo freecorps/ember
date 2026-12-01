@@ -1,67 +1,51 @@
-# Teste 11 / R10 — modelo de embedding padrão em pt-BR
+# Test 11 / R10 — Default Embedding Model in pt-BR
 
-Rodado em 2026-11-04 na conta FreeCorps (`<ACCOUNT_ID>`), Workers AI pela REST API (`POST /ai/run/<model>`), token
-da CLI (OAuth do wrangler), sem criar recursos. Script: `bench.ts`; dados: `dataset.ts`; saída crua:
-`evidence/run-2026-11-04.json`.
+Run on 2026-11-04 on the FreeCorps account (`<ACCOUNT_ID>`), Workers AI via the REST API (`POST /ai/run/<model>`), using the CLI token (wrangler OAuth), without creating any resources. Script: `bench.ts`; data: `dataset.ts`; raw output: `evidence/run-2026-11-04.json`.
 
-## Conjunto
+## Dataset
 
-- 30 documentos curtos de domínios reais de um inbox de suporte (cobrança, logística, RH, produto, e-mail, LGPD).
-- 30 consultas, **uma relevante por consulta**, escritas com outras palavras: sinônimos ("devolução" × "reembolso"),
-  fala informal ("quando cai o VR?"), sem acento ("nao consigo entrar"), siglas ("NF", "e-CNPJ"), inglês misturado
-  ("too many requests"). Vários documentos são quase-acertos de propósito (d05 × d06 × d27, d03 × d24).
-- Métricas: Recall@1, Recall@3, MRR@10 (similaridade de cosseno), dimensões, latência do lado do cliente
-  (Campinas → Cloudflare, inclui o RTT).
-- Linha de base: BM25 com o mesmo tokenizer do `.searchIndex()` (sem stemming) — mostra que o conjunto exige
-  semântica.
+- 30 short documents from real support-inbox domains (billing, logistics, HR, product, email, LGPD), in pt-BR.
+- 30 queries, **one relevant document per query**, phrased in different words: synonyms ("devolução" × "reembolso", return vs. refund), informal speech ("quando cai o VR?", "when does the meal voucher drop?"), missing accents ("nao consigo entrar", "I can't log in"), acronyms ("NF" for invoice, "e-CNPJ" for digital corporate certificate), mixed English ("too many requests"). Several documents are intentional near-misses (d05 × d06 × d27, d03 × d24).
+- Metrics: Recall@1, Recall@3, MRR@10 (cosine similarity), dimensions, client-side latency (Campinas → Cloudflare, including RTT).
+- Baseline: BM25 with the same tokenizer as `.searchIndex()` (no stemming) — shows that the dataset requires semantic matching.
 
-## Resultado
+## Results
 
-| Modelo | Variante | Dims | R@1 | R@3 | MRR@10 | 1 consulta (mediana) | lote de 30 docs |
+| Model | Variant | Dims | R@1 | R@3 | MRR@10 | 1 query (median) | 30-doc batch |
 |---|---|---|---|---|---|---|---|
-| BM25 (tokenizer do searchIndex) | — | — | 0,233 | 0,400 | 0,340 | — | — |
-| `@cf/baai/bge-m3` | texto puro | 1024 | **0,933** | **1,000** | **0,967** | 317 ms | 1,5 s |
-| `@cf/google/embeddinggemma-300m` | prompts de busca (`task: search result \| query:` / `title: none \| text:`) | 768 | **0,933** | **1,000** | **0,967** | 382 ms | 0,7 s |
-| `@cf/google/embeddinggemma-300m` | texto puro | 768 | 0,900 | 0,933 | 0,931 | 363 ms | 1,1 s |
-| `@cf/qwen/qwen3-embedding-0.6b` | `queries` (com instrução) / `documents` | 1024 | 0,867 | 0,967 | 0,921 | 2,6 s | 1,9 s |
-| `@cf/qwen/qwen3-embedding-0.6b` | texto puro | 1024 | 0,733 | 0,967 | 0,853 | 462 ms | 1,5 s |
+| BM25 (`searchIndex` tokenizer) | — | — | 0.233 | 0.400 | 0.340 | — | — |
+| `@cf/baai/bge-m3` | plain text | 1024 | **0.933** | **1.000** | **0.967** | 317 ms | 1.5 s |
+| `@cf/google/embeddinggemma-300m` | search prompts (`task: search result \| query:` / `title: none \| text:`) | 768 | **0.933** | **1.000** | **0.967** | 382 ms | 0.7 s |
+| `@cf/google/embeddinggemma-300m` | plain text | 768 | 0.900 | 0.933 | 0.931 | 363 ms | 1.1 s |
+| `@cf/qwen/qwen3-embedding-0.6b` | `queries` (with instruction) / `documents` | 1024 | 0.867 | 0.967 | 0.921 | 2.6 s | 1.9 s |
+| `@cf/qwen/qwen3-embedding-0.6b` | plain text | 1024 | 0.733 | 0.967 | 0.853 | 462 ms | 1.5 s |
 
-Erros dos dois primeiros (posição do documento relevante):
-- bge-m3: "preciso da NF da minha compra" → 2º; "fiquei doente, como justifico a falta" → 2º.
-- embeddinggemma (prompts): "preciso da NF da minha compra" → 2º; "quando cai o VR?" → 2º.
+Misses for the top two (rank of the relevant document):
+- bge-m3: "preciso da NF da minha compra" ("I need the invoice for my purchase") → 2nd; "fiquei doente, como justifico a falta" ("I got sick, how do I justify my absence") → 2nd.
+- embeddinggemma (prompts): "preciso da NF da minha compra" ("I need the invoice for my purchase") → 2nd; "quando cai o VR?" ("when does the meal voucher drop?") → 2nd.
 
-## Decisão
+## Decision
 
-**Padrão: `@cf/baai/bge-m3`** (para `.vectorIndex({ embed })` e para as instâncias de `.aiSearchIndex()`).
+**Default: `@cf/baai/bge-m3`** (for `.vectorIndex({ embed })` and for `.aiSearchIndex()` instances).
 
-- Empata em qualidade com o embeddinggemma no nosso conjunto e fica bem acima do qwen3 (MRR 0,967 × 0,921) e do
-  BM25 (0,340).
-- É GA (o embeddinggemma está marcado `beta` no catálogo) e tem preço publicado ($0,0118 por milhão de tokens).
-- Não depende de prompt: o embeddinggemma perde 3,6 pontos de MRR sem os prompts de busca, e um erro de template no
-  código do usuário passaria despercebido.
-- Contexto de 60k tokens no Workers AI (no AI Search, 512 tokens por chunk); 1024 dimensões cabem no limite do
-  Vectorize (32–1536).
-- O qwen3 é o padrão do AI Search, mas foi o pior aqui e o mais lento por consulta com instrução (2,6 s).
+- Ties embeddinggemma on quality in our dataset and sits well ahead of qwen3 (MRR 0.967 × 0.921) and BM25 (0.340).
+- It is GA (embeddinggemma is marked `beta` in the catalog) and has published pricing ($0.0118 per million tokens).
+- Does not depend on prompts: embeddinggemma loses 3.6 MRR points without search prompts, and a template bug in user code would go unnoticed.
+- 60k-token context window on Workers AI (in AI Search, 512 tokens per chunk); 1024 dimensions fit within Vectorize's limit (32–1536).
+- qwen3 is the AI Search default, but it performed worst here and was the slowest per query with instructions (2.6 s).
 
-Configurável por índice: `embed: { field, model }` e `aiSearchIndex(..., { embeddingModel })`. O runtime usa a forma
-de entrada documentada de cada modelo (`queries`/`documents` no qwen3, prompts no embeddinggemma, `text` nos outros).
+Configurable per index: `embed: { field, model }` and `aiSearchIndex(..., { embeddingModel })`. The runtime uses each model's documented input format (`queries`/`documents` for qwen3, prompts for embeddinggemma, `text` for the rest).
 
-Limitações: 30 pares é pouco para separar bge-m3 de embeddinggemma; o empate deve ser revisto com o tráfego real do
-serviço de email (follow-up). Latências medidas do Brasil, com RTT incluído.
+Limitations: 30 pairs is too small to separate bge-m3 from embeddinggemma; the tie should be revisited with real email-service traffic (follow-up). Latencies were measured from Brazil, RTT included.
 
-## AI Search em pt-BR: tokenizer porter × trigram (2026-11-05)
+## AI Search in pt-BR: porter × trigram Tokenizer (2026-11-05)
 
-O AI Search não tem opção de idioma nem de stemmer. O que existe é `indexing_options.keyword_tokenizer`, com
-`porter` (padrão, stemming inglês) ou `trigram`. Medido com este conjunto em duas instâncias reais, mesmos 30
-documentos, bge-m3, `keyword_match_mode: "or"`. Foram duas rodadas, com resultados idênticos
-(`docs/spikes/remote/integrations-e2e.md` §5):
+AI Search has no language or stemmer option. What it exposes is `indexing_options.keyword_tokenizer`, with `porter` (default, English stemming) or `trigram`. Measured with this pt-BR dataset across two real instances, same 30 documents, bge-m3, `keyword_match_mode: "or"`. Two runs produced identical results (`docs/spikes/remote/integrations-e2e.md` §5):
 
-| Modo | porter MRR@10 (R@1 / R@3) | trigram MRR@10 (R@1 / R@3) |
+| Mode | porter MRR@10 (R@1 / R@3) | trigram MRR@10 (R@1 / R@3) |
 |---|---|---|
-| `hybrid` (RRF) | 0,681 (0,567 / 0,700) | 0,717 (0,567 / 0,800) |
-| `keyword` | 0,385 (0,267 / 0,433) | 0,332 (0,267 / 0,367) |
-| `vector` | **0,950** (0,900 / 1,000) | **0,950** (0,900 / 1,000) |
+| `hybrid` (RRF) | 0.681 (0.567 / 0.700) | 0.717 (0.567 / 0.800) |
+| `keyword` | 0.385 (0.267 / 0.433) | 0.332 (0.267 / 0.367) |
+| `vector` | **0.950** (0.900 / 1.000) | **0.950** (0.900 / 1.000) |
 
-O trigram ajuda o híbrido um pouco, mas o lado de palavras-chave continua puxando a fusão para baixo. Recomendação
-para pt-BR: `aiSearchIndex(..., { defaultMode: "vector" })`. Quando o híbrido for necessário (códigos, nomes, termos
-exatos), use `keywordTokenizer: "trigram"`.
+Trigram helps hybrid search slightly, but the keyword side still drags down the fused ranking. Recommendation for pt-BR: `aiSearchIndex(..., { defaultMode: "vector" })`. When hybrid search is needed (codes, names, exact terms), use `keywordTokenizer: "trigram"`.

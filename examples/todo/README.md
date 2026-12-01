@@ -1,55 +1,44 @@
 # Todo
 
-Listas de tarefas com filtros reativos e suporte offline. Mostra o `@freecorps/ember-offline` (IndexedDB) e a fila de
-mutations offline.
+Task lists with reactive filters and offline support. Demonstrates `@freecorps/ember-offline` (IndexedDB) and the offline mutation queue.
 
-## O que mostra
+## What it shows
 
-| Peça | Onde |
+| Feature | Where |
 |---|---|
-| Índices: `by_list` e `by_list_done` (o filtro "pendentes/feitas" faz parte do índice) | [`ember/schema.ts`](ember/schema.ts) |
-| Filtro reativo: cada filtro é uma query viva própria e só roda de novo quando uma linha do seu intervalo muda | `todos.list` em [`ember/todos.ts`](ember/todos.ts) |
-| Offline: um `StorageAdapter` (IndexedDB) guarda a fila de mutations, o último resultado de cada query e as linhas por trás deles | [`web/src/ember.ts`](web/src/ember.ts) |
-| As mesmas queries rodam no aparelho, sobre a réplica local, quando não há rede (inclusive filtros que nunca foram abertos) | `queries: { ... }` em `ember.ts` |
-| Atualizações otimistas registradas **por nome**: uma edição feita offline continua visível depois de recarregar a página | [`web/src/optimistic.ts`](web/src/optimistic.ts) |
-| Mutations idempotentes por desenho: apagar uma tarefa que já sumiu não é erro, então reenviar a fila é seguro | `todos.remove` |
+| Indexes: `by_list` and `by_list_done` (the "pending/completed" filter is part of the index) | [`ember/schema.ts`](ember/schema.ts) |
+| Reactive filtering: each filter is its own live query and only re-runs when a row in its range changes | `todos.list` in [`ember/todos.ts`](ember/todos.ts) |
+| Offline: a `StorageAdapter` (IndexedDB) persists the mutation queue, the latest result of each query, and their backing rows | [`web/src/ember.ts`](web/src/ember.ts) |
+| The exact same queries run on-device over the local replica when offline (including filters that were never opened before) | `queries: { ... }` in `ember.ts` |
+| Optimistic updates registered **by name**: edits made offline remain visible after reloading the page | [`web/src/optimistic.ts`](web/src/optimistic.ts) |
+| Idempotent mutations by design: deleting a task that is already gone is not an error, so replaying the queue is safe | `todos.remove` |
 
-## Rodar
+## Run
 
 ```sh
-bun install                       # na raiz do repositório
+bun install                       # from the repository root
 cd examples/todo
 
-bun run dev                       # terminal 1: o backend (ember dev) em http://localhost:8787
-bun run web                       # terminal 2: a página, em http://localhost:5173
+bun run dev                       # terminal 1: backend (ember dev) on http://localhost:8787
+bun run web                       # terminal 2: web app on http://localhost:5173
 ```
 
-Para ver o offline, marque **Work offline** na barra lateral (ou use DevTools → Network → Offline). Adicione e marque
-tarefas: elas aparecem na hora, esmaecidas, e o contador mostra "N changes waiting". Desmarque e a fila é reenviada, uma
-vez cada (o servidor deduplica por `clientId` + `mid`), e as linhas esmaecidas viram as do servidor. Recarregar a página
-com o backend parado mostra as listas e todos os filtros a partir do IndexedDB (DevTools → Application → IndexedDB →
-`ember-todo`).
+To try offline mode, check **Work offline** in the sidebar (or use DevTools → Network → Offline). Add and toggle tasks: they appear immediately, dimmed, and the counter shows `"N changes waiting"`. Uncheck it and the queue replays once per mutation (the server deduplicates by `clientId` + `mid`), and the dimmed rows settle into server-confirmed rows. Reloading the page with the backend stopped serves the lists and all filters from IndexedDB (DevTools → Application → IndexedDB → `ember-todo`).
 
-O que o offline **não** faz: mutations não rodam no cliente, então uma escrita offline não muda a réplica local, só as
-camadas otimistas por cima dela. E a página em si (o app shell) não é guardada em cache: abrir o site sem rede exige um
-service worker, que está fora do escopo deste exemplo.
+What offline does **not** do: mutations do not run on the client, so an offline write does not modify the local replica directly — only the optimistic layers on top of it. Also, the page itself (the app shell) is not cached: loading the site while offline requires a service worker, which is outside the scope of this example.
 
-## Testes
+## Tests
 
 ```sh
-bun run test      # ember codegen + tsc (backend e web) + vitest no workerd
+bun run test      # ember codegen + tsc (backend and web) + vitest in workerd
 ```
 
-[`test/todo.test.ts`](test/todo.test.ts): os filtros por índice e as views vivas (completar uma tarefa a move de
-"pendentes" para "feitas"; mudanças em outra lista não fazem a query rodar), e o cenário offline de ponta a ponta com
-`fake-indexeddb` contra o runtime real: online → recarrega sem rede (lista e filtros saem do IndexedDB) → edita offline
-(otimista, na fila) → recarrega de novo (a fila e as edições continuam) → volta a rede → a fila é reenviada e tudo converge
-com o servidor.
+[`test/todo.test.ts`](test/todo.test.ts): index-backed filters and live views (completing a task moves it from "pending" to "done"; changes in another list do not re-run the query), plus an end-to-end offline scenario with `fake-indexeddb` against the real runtime: online → reload offline (list and filters served from IndexedDB) → edit offline (optimistic, queued) → reload again (queue and edits persist) → reconnect → queue replays and everything converges with the server.
 
-## Estrutura
+## Layout
 
 ```
-ember/            o backend: schema.ts, lists.ts, todos.ts (+ _generated, gerado)
-web/              a página (Vite + React): src/App.tsx, src/ember.ts (cliente offline), src/optimistic.ts
-test/             worker de teste e os testes
+ember/            backend: schema.ts, lists.ts, todos.ts (+ _generated, codegen output)
+web/              frontend (Vite + React): src/App.tsx, src/ember.ts (offline client), src/optimistic.ts
+test/             test worker and tests
 ```

@@ -76,7 +76,7 @@ if (r.status === "granted") {
 Sending pushes is `@freecorps/ember-push` (server side); decrypting end-to-end encrypted pushes on the device is
 `@freecorps/ember-expo-push`.
 
-Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md) (in
-Portuguese), "Auth" and "Push direto e E2E".
+Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),
+"Auth" and "Direct and E2E push".
 
 License: MIT.

@@ -1,11 +1,11 @@
-# Índices externos E2E na produção da Cloudflare (PLAN §6, §13, §14 — Fase 5b)
+# External Indexes E2E in Cloudflare Production (PLAN §6, §13, §14 — Phase 5b)
 
-Rodado em 2026-11-04, entre ~22:30 e ~23:50 UTC, na conta FreeCorps (`<ACCOUNT_ID>`). Só recursos `ember-spike-*`
-foram criados; todos foram apagados no fim (ver Limpeza).
+Run on 2026-11-04, between ~22:30 and ~23:50 UTC, on the FreeCorps account (`<ACCOUNT_ID>`). Only `ember-spike-*`
+resources were created; all were deleted at the end (see Cleanup).
 
-- **Projeto.** `init` do `ember` (`project: "spike-ai"`, env `test`, var `EMBER_TRACE=1`, métricas no dataset
-  `ember_spike_metrics`) em `packages/cli/.tmp/ember-spike-ai` (apagado no fim). Worker `ember-spike-ai-test`.
-  Registro da conta desligado (`registry: false`): nenhum D1 criado.
+- **Project.** `ember init` (`project: "spike-ai"`, env `test`, var `EMBER_TRACE=1`, metrics in dataset
+  `ember_spike_metrics`) in `packages/cli/.tmp/ember-spike-ai` (deleted at the end). Worker `ember-spike-ai-test`.
+  Account registry disabled (`registry: false`): no D1 created.
 - **Schema.**
   ```ts
   notes: defineTable({ title: v.string(), body: v.string(), lang: v.string(), topic: v.string(), vec: v.optional(v.array(v.number())) })
@@ -13,14 +13,14 @@ foram criados; todos foram apagados no fim (ver Limpeza).
     .vectorIndex("by_vec", { vectorField: "vec", dimensions: 32, metric: "cosine", filterFields: ["lang"] })
     .aiSearchIndex("hybrid", { fields: ["title", "body"], filterFields: ["topic"] })
   ```
-  Actions `semantic` (`ctx.vectorSearch(..., { text })`), `similar` (`{ vector }`), `hybrid` (`ctx.aiSearch`, com
+  Actions `semantic` (`ctx.vectorSearch(..., { text })`), `similar` (`{ vector }`), `hybrid` (`ctx.aiSearch`, with
   `mode`/`fusion`); mutations `addMany`, `patch`, `remove`.
-- **Driver.** `docs/spikes/remote/scripts/ai-indexes-e2e.ts` (fases `deploy`, `load`, `search`, `update`,
-  `durations`, `metric`, `destroy`), chamando a API programática da CLI (`deploy`, `destroy`) e `fetch` nas URLs.
-- **Segredos.** Token da Cloudflare pela CLI (OAuth do wrangler), em memória. Admin token aleatório por processo, em
-  memória. Saídas redigidas (`<ACCOUNT_ID>`, `<subdomain>`, caminhos locais).
-- **Dados.** Os 30 documentos e 30 consultas pt-BR de `docs/spikes/ai-embeddings/dataset.ts` (uma resposta certa por
-  consulta), num shard `global:main`, mais 1 documento em `global:other` (isolamento).
+- **Driver.** `docs/spikes/remote/scripts/ai-indexes-e2e.ts` (phases `deploy`, `load`, `search`, `update`,
+  `durations`, `metric`, `destroy`), calling the CLI programmatic API (`deploy`, `destroy`) and `fetch` against the URLs.
+- **Secrets.** Cloudflare token via the CLI (wrangler OAuth), in memory. Random admin token per process, in
+  memory. Outputs redacted (`<ACCOUNT_ID>`, `<subdomain>`, local paths).
+- **Data.** The 30 pt-BR documents and 30 queries from `docs/spikes/ai-embeddings/dataset.ts` (one correct answer per
+  query), in shard `global:main`, plus 1 document in `global:other` (isolation).
 
 ## 1. Deploy (`ember deploy --env test --wait`)
 
@@ -38,30 +38,30 @@ ember-spike-ai-test → https://ember-spike-ai-test.<subdomain>.workers.dev
 deploy (cosine) took 32433 ms
 ```
 
-- Upload da Worker com os bindings novos aceito numa Script PUT junto com os `exports` dos DOs:
+- Worker upload with the new bindings accepted in a single Script PUT alongside the DO `exports`:
   `{"type":"vectorize","name":"EMBER_VEC__notes__semantic","index_name":"…"}`, `{"type":"ai_search","name":"EMBER_AIS__notes__hybrid","instance_name":"…"}`,
   `{"type":"ai","name":"EMBER_AI"}`, `{"type":"queue","name":"EMBER_INDEXING",…}`.
-- Instância AI Search criada com `embedding_model: @cf/baai/bge-m3`, `cache: false`, `custom_metadata: [{topic,text}]`,
+- AI Search instance created with `embedding_model: @cf/baai/bge-m3`, `cache: false`, `custom_metadata: [{topic,text}]`,
   `retrieval_options.keyword_match_mode: "or"` (namespace `default`).
-- **Três achados da API real, corrigidos no código antes deste deploy passar:**
-  1. Vectorize recusa índice de 3 dimensões: `3003 vectorize.index.invalid_config - Dimensions must be in range: [32, 1536]`.
-     O `defineSchema` agora recusa fora de 32..1536.
-  2. `GET …/metadata_index/list` devolve `indexType: "String"`; o create recebe `"string"`. A comparação estava
-     sensível a maiúsculas e um re-deploy tentou recriar (`40004 metadata index already exists`). Corrigido
-     (comparação sem caixa; 40004 = já feito).
-  3. (No destroy, seção 7.)
+- **Three real-API findings, fixed in code before this deploy passed:**
+  1. Vectorize rejects a 3-dimensional index: `3003 vectorize.index.invalid_config - Dimensions must be in range: [32, 1536]`.
+     `defineSchema` now rejects values outside 32..1536.
+  2. `GET …/metadata_index/list` returns `indexType: "String"`; create accepts `"string"`. The comparison was
+     case-sensitive and a redeploy tried to recreate it (`40004 metadata index already exists`). Fixed
+     (case-insensitive comparison; 40004 = already exists).
+  3. (In destroy, section 7.)
 
-## 2. Escrita → buscável (`load`)
+## 2. Write → searchable (`load`)
 
-Uma mutation com 30 documentos (855 ms HTTP), polling das actions a partir do fim da escrita:
+One mutation with 30 documents (855 ms HTTP), polling the actions from the end of the write:
 
-| Índice | Buscável depois de |
+| Index | Searchable after |
 |---|---|
-| Vectorize `by_vec` (30 vetores, valores do documento) | 74,3 s |
-| Vectorize `semantic` (embed bge-m3 no consumer) | 89,3 s |
-| AI Search `hybrid` | 95,6 s |
+| Vectorize `by_vec` (30 vectors, values from document) | 74.3 s |
+| Vectorize `semantic` (bge-m3 embed in consumer) | 89.3 s |
+| AI Search `hybrid` | 95.6 s |
 
-De onde vem o tempo (linhas `ember:index` com `EMBER_TRACE=1`, patches avulsos depois):
+Where the time goes (`ember:index` lines with `EMBER_TRACE=1`, standalone patches afterward):
 
 ```
 ember:index {"index":"notes.hybrid","upserted":1,"attempt":1,"queuedMs":637,"deliverMs":2033}
@@ -70,49 +70,49 @@ ember:index {"index":"notes.hybrid","upserted":1,"attempt":1,"queuedMs":3429,"de
 ember:index {"index":"notes.semantic","upserted":1,"attempt":1,"queuedMs":5330,"deliverMs":936}
 ```
 
-A mensagem chega ao consumer 0,6–5,3 s depois do commit, e a entrega leva ~1 s (embed + upsert no Vectorize) ou ~2 s
-(upload no AI Search). **O resto (minutos) é a indexação assíncrona dos próprios serviços.** O AI Search respondeu
-várias vezes `AiSearchError: ai_search_instance_overloaded` e `DownstreamConfigApiError: rag_config_api request timed
-out after 30000ms`; o consumer fez `retry` com backoff e entregou depois. O patch só mudou `body`: `by_vec` (campos
-`vec`, `lang`) **não** recebeu mensagem (detecção de mudança por campo, em produção).
+The message reaches the consumer 0.6–5.3 s after commit, and delivery takes ~1 s (embed + upsert into Vectorize) or ~2 s
+(upload into AI Search). **The rest (minutes) is asynchronous indexing inside the services themselves.** AI Search returned
+`AiSearchError: ai_search_instance_overloaded` and `DownstreamConfigApiError: rag_config_api request timed
+out after 30000ms` several times; the consumer retried with backoff and delivered afterward. The patch only changed `body`: `by_vec` (fields
+`vec`, `lang`) did **not** receive a message (per-field change detection, in production).
 
-## 3. Qualidade e latência das buscas (`search`, antes de qualquer update)
+## 3. Search quality and latency (`search`, before any update)
 
-30 consultas, ação HTTP a partir de Campinas (latência inclui RTT + Worker + serviço):
+30 queries, HTTP action from Campinas (latency includes RTT + Worker + service):
 
-| Caminho | R@1 | R@3 | MRR@10 | ação p50 / p95 |
+| Path | R@1 | R@3 | MRR@10 | action p50 / p95 |
 |---|---|---|---|---|
-| `ctx.vectorSearch` semantic (Vectorize + bge-m3, via Ember) | 0,933 | 1,000 | **0,967** | 483 / 830 ms |
-| `ctx.aiSearch` `mode: "vector"` | 0,900 | 1,000 | **0,950** | 747 / 1086 ms |
-| `ctx.aiSearch` `mode: "hybrid"` (RRF, padrão) | 0,50–0,53 | 0,667 | 0,63–0,65 | 851–955 / 1287–2343 ms |
-| `ctx.aiSearch` `mode: "keyword"` | 0,267 | 0,40–0,43 | 0,37–0,39 | 562–663 / 783–852 ms |
-| `ctx.aiSearch` `fusion: "max"` (rodada pós-update) | 0,233 | 0,367 | 0,368 | 792 / 1223 ms |
+| `ctx.vectorSearch` semantic (Vectorize + bge-m3, via Ember) | 0.933 | 1.000 | **0.967** | 483 / 830 ms |
+| `ctx.aiSearch` `mode: "vector"` | 0.900 | 1.000 | **0.950** | 747 / 1086 ms |
+| `ctx.aiSearch` `mode: "hybrid"` (RRF, default) | 0.50–0.53 | 0.667 | 0.63–0.65 | 851–955 / 1287–2343 ms |
+| `ctx.aiSearch` `mode: "keyword"` | 0.267 | 0.40–0.43 | 0.37–0.39 | 562–663 / 783–852 ms |
+| `ctx.aiSearch` `fusion: "max"` (post-update run) | 0.233 | 0.367 | 0.368 | 792 / 1223 ms |
 
-- O Vectorize via Ember repete exatamente o MRR do teste offline do bge-m3 (0,967): outbox, embed no consumer e
-  busca com o mesmo modelo não perdem nada.
-- **O híbrido do AI Search piora em pt-BR:** o lado BM25 usa o tokenizer `porter` (stemming inglês) e, na fusão,
-  derruba o que o vetor acertou. Para pt-BR, `mode: "vector"`. `fusion: "max"` é pior ainda. (Faixas: duas rodadas;
-  a rodada pós-update tem 5 documentos relevantes alterados/apagados e por isso números menores em todas as linhas.)
-- Filtros: `semantic` com `topic: "rh"` → só os 4 documentos de RH (`d14, d24, d13, d15`); AI Search com
-  `topic: "rh"` → `d13, d14`; `by_vec` com `lang: "en"` → só documentos `en`.
-- **Isolamento por shard:** do shard `global:other`, `ctx.vectorSearch` (namespace) e `ctx.aiSearch` (pasta) devolvem
-  1 resultado cada, o documento dele, nenhum de `global:main`.
+- Vectorize via Ember matches the offline bge-m3 test MRR exactly (0.967): outbox, consumer embedding, and
+  querying with the same model lose nothing.
+- **AI Search hybrid hurts pt-BR:** the BM25 side uses the `porter` tokenizer (English stemming) and, during fusion,
+  drags down what vector search got right. For pt-BR, use `mode: "vector"`. `fusion: "max"` is even worse. (Ranges: two runs;
+  the post-update run had 5 relevant documents modified/deleted and therefore lower numbers across all rows.)
+- Filters: `semantic` with `topic: "rh"` → only the 4 HR documents (`d14, d24, d13, d15`); AI Search with
+  `topic: "rh"` → `d13, d14`; `by_vec` with `lang: "en"` → only `en` documents.
+- **Per-shard isolation:** from shard `global:other`, `ctx.vectorSearch` (namespace) and `ctx.aiSearch` (folder) return
+  1 result each—its own document, and none from `global:main`.
 
-## 4. Update e delete (`update`)
+## 4. Update and delete (`update`)
 
-`patch` do `body` de um documento e `delete` de outro, polling até refletir:
+`patch` on one document's `body` and `delete` of another, polling until reflected:
 
 | | Vectorize (semantic) | AI Search |
 |---|---|---|
-| documento alterado achado pelo texto novo | 210,0 s | 212,8 s |
-| documento apagado some dos resultados | 210,7 s | 214,3 s |
+| modified document found by new text | 210.0 s | 212.8 s |
+| deleted document disappears from results | 210.7 s | 214.3 s |
 
-(Uma primeira rodada foi interrompida por um erro de rede do lado do cliente — `socket connection was closed
-unexpectedly` no laptop — e repetida com outros documentos. O driver agora repete chamadas idempotentes.)
+(A first run was interrupted by a client-side network error—`socket connection was closed
+unexpectedly` on the laptop—and repeated with other documents. The driver now retries idempotent calls.)
 
-## 5. Mudança de métrica: índice novo + backfill (`metric`)
+## 5. Metric change: new index + backfill (`metric`)
 
-`by_vec` de `cosine` para `euclidean` (imutável no Vectorize):
+`by_vec` changed from `cosine` to `euclidean` (immutable in Vectorize):
 
 ```
 deploy ember-spike-ai-test: code-only
@@ -126,41 +126,41 @@ waiting for shards to migrate (schema 2b0dc98f9c37)...
   shards ready: global:main
 ```
 
-- Índice novo criado antes do upload; o velho apagado só depois do deploy a 100%; o shard fez o backfill staged
-  pelo outbox. Depois: `similar` devolve `d01` com distância **0** (métrica euclidiana: menor é melhor), seguido de
+- New index created before upload; old one deleted only after deploy reached 100%; the shard ran the staged backfill
+  through the outbox. Afterward: `similar` returns `d01` with distance **0** (euclidean metric: lower is better), followed by
   `1.009, 1.478…`.
-- O tempo exato do refill não foi medido: o driver perdeu o mapa de ids no re-deploy (corrigido) e a checagem só rodou
-  num segundo re-deploy, já com o índice cheio.
-- O segundo re-deploy (só código, mesmo schema) mostrou `ai indexes: … (ok)`: nada criado, bindings mantidos.
+- The exact refill time was not measured: the driver lost the id map across the redeploy (fixed) and the check only ran
+  on a second redeploy, when the index was already populated.
+- The second redeploy (code-only, same schema) showed `ai indexes: … (ok)`: nothing created, bindings kept.
 
-## 6. Durações (`durations`, Analytics Engine SQL)
+## 6. Durations (`durations`, Analytics Engine SQL)
 
-Tráfego: 10 × (HTTP `notes:count` + HTTP `notes:addMany`) e 10 `mut` por WebSocket com uma inscrição aberta, além das
-ações das fases anteriores. `ember_spike_metrics`, projeto `spike-ai`:
+Traffic: 10 × (HTTP `notes:count` + HTTP `notes:addMany`) and 10 `mut` over WebSocket with an open subscription, plus the
+actions from earlier phases. `ember_spike_metrics`, project `spike-ai`:
 
-| kind | timing | n | p50 | média | mín | máx |
+| kind | timing | n | p50 | mean | min | max |
 |---|---|---|---|---|---|---|
-| query | rpc | 20 | 8 ms | 21,7 ms | 6 ms | 131 ms |
-| mutation | rpc | 30 | 42 ms | 93,8 ms | 39 ms | 236 ms |
+| query | rpc | 20 | 8 ms | 21.7 ms | 6 ms | 131 ms |
+| mutation | rpc | 30 | 42 ms | 93.8 ms | 39 ms | 236 ms |
 | mutation | commit | 8 | 49 ms | 49 ms | 49 ms | 49 ms |
 | subscription | none | 5 | 0 | 0 | 0 | 0 |
 | action | wall | 445 | 553 ms | 578 ms | 181 ms | 6233 ms |
 
-- Antes (Fase 4b, `platform-e2e.md`) toda query/mutation saía **0 ms**. Agora: `rpc` = tempo de parede no Worker em
-  volta do RPC ao DO (hop + fila + execução + commit durável para mutations); `commit` = do recebimento do `mut` no DO
-  até `storage.sync()` (um lote de group commit: todos os itens com o mesmo fim); `none` = reexecução de
-  subscription, síncrona no DO, sem medida possível em produção (0, como esperado).
-- `commit` n=8: a segunda rodada de `mut` reusou os mesmos `mid`/`clientId` e foi deduplicada (sem execução, sem
-  ponto).
+- Previously (Phase 4b, `platform-e2e.md`), every query/mutation reported **0 ms**. Now: `rpc` = wall time in the Worker
+  around the DO RPC (hop + queue + execution + durable commit for mutations); `commit` = from receiving `mut` in the DO
+  until `storage.sync()` (one group commit batch: all items share the same end timestamp); `none` = subscription
+  re-execution, synchronous inside the DO, unmeasurable in production (0, as expected).
+- `commit` n=8: the second batch of `mut` reused the same `mid`/`clientId` and was deduplicated (no execution, no
+  data point).
 
-## 7. Limpeza (`ember destroy --env test --yes`)
+## 7. Cleanup (`ember destroy --env test --yes`)
 
-Primeira tentativa:
+First attempt:
 ```
 FAILED: DELETE worker ember-spike-ai-test: Cannot delete this Worker as it is a consumer for a Queue. Remove it from
 the Queue's consumers first, then retry.
 ```
-Corrigido (`destroy` tira a Worker dos consumers das filas do env antes). Segunda:
+Fixed (`destroy` detaches the Worker from the env's queue consumers first). Second attempt:
 ```
   detached ember-spike-ai-test from queue ember-spike-ai-test-indexing
   deleted worker ember-spike-ai-test
@@ -168,32 +168,32 @@ Corrigido (`destroy` tira a Worker dos consumers das filas do env antes). Segund
   deleted vectorize ember-spike-ai-test-notes-semantic-2d7cc194
   deleted ai-search ember-spike-ai-test__notes_hybrid_e091d3
   deleted queue ember-spike-ai-test-indexing
-after destroy: {"workers":[],"vectorize":[],"aiSearch":[],"queues":[],"d1":[],"durableObjectNamespaces":[]}   (filtro /ember-spike/)
+after destroy: {"workers":[],"vectorize":[],"aiSearch":[],"queues":[],"d1":[],"durableObjectNamespaces":[]}   (filter /ember-spike/)
 ```
-Verificação independente por GET de cada nome:
+Independent verification via GET for each resource name:
 ```
 GET /workers/scripts/ember-spike-ai-test                               -> 404 [10007 This Worker does not exist on your account.]
 GET /vectorize/v2/indexes/ember-spike-ai-test-notes-semantic-2d7cc194  -> 410 [3005 vectorize.index.deleted]
 GET /vectorize/v2/indexes/ember-spike-ai-test-notes-by-vec-4907be06    -> 410 [3005 vectorize.index.deleted]
-GET /vectorize/v2/indexes/ember-spike-ai-test-notes-by-vec-f93e3e4d    -> 410 [3005 vectorize.index.deleted]   (apagado pelo prune do deploy da seção 5)
+GET /vectorize/v2/indexes/ember-spike-ai-test-notes-by-vec-f93e3e4d    -> 410 [3005 vectorize.index.deleted]   (deleted by the section 5 deploy prune)
 GET /ai-search/namespaces/default/instances/ember-spike-ai-test__notes_hybrid_e091d3 -> 404 [7002 ai_search_not_found]
-GET /ai-search/namespaces/default/instances/ember-spike-probe          -> 404 [7002 ai_search_not_found]   (sonda da API, abaixo)
+GET /ai-search/namespaces/default/instances/ember-spike-probe          -> 404 [7002 ai_search_not_found]   (API probe, below)
 queues named ember-spike-ai-test-indexing: 0
 ```
-O inventário antes do run não tinha nenhum recurso `ember-spike-*`. Ficam só os pontos no dataset do Analytics
-Engine `ember_spike_metrics` (datasets não são recursos apagáveis; o mesmo dataset dos spikes anteriores).
+The pre-run inventory had no `ember-spike-*` resources. Only the data points in the Analytics Engine dataset
+`ember_spike_metrics` remain (datasets are not deletable resources; same dataset used by earlier spikes).
 
-## Anexo: sonda da API do AI Search (antes do código)
+## Appendix: AI Search API probe (before implementation)
 
-Instância `ember-spike-probe` (REST, namespace `default`), apagada no fim (404 acima):
-- `POST …/instances {id, custom_metadata}` → 201 em 3,1 s. Padrões da instância: `embedding_model: @cf/qwen/qwen3-embedding-0.6b`,
+Instance `ember-spike-probe` (REST, namespace `default`), deleted at the end (404 above):
+- `POST …/instances {id, custom_metadata}` → 201 in 3.1 s. Instance defaults: `embedding_model: @cf/qwen/qwen3-embedding-0.6b`,
   `cache: true` (`close_enough`, TTL 172800 s), `keyword_tokenizer: porter`, `keyword_match_mode: and`.
-- `POST …/items` multipart (`file` + `metadata` JSON + `wait_for_completion`) → 200 em ~26 s (orçamento de 25 s),
-  item ainda `queued`/`running`. Reenviar a **mesma chave** devolveu o **mesmo id** com metadados novos (substitui).
-- `GET …/items?key=<chave>` acha o item pela chave exata; `DELETE …/items/<id>` → 200, e de novo → 200 (idempotente);
-  o chunk apagado ainda saiu na busca logo depois e sumiu minutos depois.
-- Busca com o cache padrão devolveu o texto **antigo** minutos depois da substituição (mesmo score 0,5711); com
-  `cache: { enabled: false }` veio o novo (0,8272). Por isso o Ember cria instâncias com `cache: false` e desliga o
-  cache por consulta.
-- `filters: { folder: "s-aaa/" }` isola a pasta; combinado com metadado custom (`prio: { $lte: 1 }`) funciona.
-- Keyword `and` não achou "estorno no cartão"; `or` achou, e "cartao" casa com "cartão".
+- `POST …/items` multipart (`file` + `metadata` JSON + `wait_for_completion`) → 200 in ~26 s (25 s budget),
+  item still `queued`/`running`. Re-uploading the **same key** returned the **same id** with updated metadata (overwrites).
+- `GET …/items?key=<key>` finds the item by exact key; `DELETE …/items/<id>` → 200, and again → 200 (idempotent);
+  the deleted chunk still appeared in search right afterward and disappeared minutes later.
+- Search with the default cache returned the **old** text minutes after replacement (same score 0.5711); with
+  `cache: { enabled: false }` it returned the new one (0.8272). That is why Ember creates instances with `cache: false` and disables
+  caching per query.
+- `filters: { folder: "s-aaa/" }` isolates the folder; combined with custom metadata (`prio: { $lte: 1 }`) it works.
+- Keyword `and` failed to match `"estorno no cartão"`; `or` matched, and `"cartao"` matches `"cartão"`.

@@ -74,7 +74,7 @@ ember migrations cancel migrations:addPlan --all
   own: the planner refuses that change on a table with data even when every document has the field.
 - Not to be confused with `ember migrate convex`, the codemod.
 
-Contract: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md) (in
-Portuguese), "Migrações de dados". Tests with usage: [`packages/migrations/test`](https://github.com/freecorps/ember/tree/main/packages/migrations/test).
+Contract: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),
+"Data migrations". Tests with usage: [`packages/migrations/test`](https://github.com/freecorps/ember/tree/main/packages/migrations/test).
 
 License: MIT.

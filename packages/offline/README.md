@@ -79,8 +79,8 @@ Common options: `schema`, `queries` (functions that run locally, by name), `sync
 - Local identity comes from the JWT's `sub` / `iss`, unverified. A queued mutation only goes out under the identity
   that issued it.
 
-Contract and limits: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md)
-(in Portuguese), "Offline" and "Mutations no cliente". Examples: [`examples/todo`](https://github.com/freecorps/ember/tree/main/examples/todo)
+Contract and limits: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),
+"Offline" and "Client-side mutations". Examples: [`examples/todo`](https://github.com/freecorps/ember/tree/main/examples/todo)
 (IndexedDB); the browser tests in [`packages/offline/test/browser`](https://github.com/freecorps/ember/tree/main/packages/offline/test/browser)
 (OPFS and multi-tab in Chromium).
 

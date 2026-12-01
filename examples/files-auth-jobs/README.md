@@ -1,71 +1,58 @@
-# Arquivos, login e jobs
+# Files, Auth, and Jobs
 
-Login com Better Auth, upload de arquivos para o R2 com URLs pré-assinadas e um job agendado (mais um cron) que processa
-cada upload e atualiza o documento em tempo real. É o "exemplo com login, upload e job agendado" da Fase 2 do
-[PLAN](../../docs/PLAN.md).
+Authentication with Better Auth, file uploads to R2 with presigned URLs, and a scheduled job (plus a cron) that processes each upload and updates the document in real time. This is the "auth, upload, and scheduled job example" from Phase 2 of [PLAN](../../docs/PLAN.md).
 
-## O que mostra
+## What it shows
 
-| Peça | Onde |
+| Feature | Where |
 |---|---|
-| Better Auth no Durable Object `Auth` (e-mail + senha); `ember` acrescenta o banco, o segredo e os plugins `bearer()` e `jwt()` | [`ember/auth.config.ts`](ember/auth.config.ts) |
-| `ctx.auth.getUserIdentity()` nas funções: o Worker verifica o JWT (5 min) antes de rodar a função | [`ember/users.ts`](ember/users.ts), [`ember/files.ts`](ember/files.ts) |
-| Upload em dois passos: a mutation `generateUploadUrl` decide quem pode enviar e devolve a URL pré-assinada do R2; os bytes vão direto para o R2; `save` registra o documento | `files.generateUploadUrl`, `files.save`, `client.files.upload` em [`web/src/App.tsx`](web/src/App.tsx) |
-| `v.file()`: referência a um arquivo, com contagem de referências (o objeto é coletado depois que o último documento some) | [`ember/schema.ts`](ember/schema.ts) |
-| Job agendado: `ctx.scheduler.runAfter(0, internal.files.process, ...)`, uma action que lê o arquivo do R2, calcula os metadados e grava o resultado com uma mutation | `files.process`, `files.finish` |
-| Reatividade: a linha vai de `processing` para `ready` (ou `failed`) sozinha na tela | `files.list` |
-| Cron: `retry-stuck-uploads` a cada 5 min reagenda o job de quem ficou em `processing` (job perdido, deploy no meio) | [`ember/crons.ts`](ember/crons.ts), `files.sweep` |
-| Organizações (plugin `organization` com times): `ember.replicate` copia organização, membros, convites, times e o usuário de cada membro para o shard `org:<id>` como tabelas `auth:*` só de leitura; a checagem de papel é uma leitura local | [`ember/auth.config.ts`](ember/auth.config.ts), [`ember/orgs.ts`](ember/orgs.ts), [`test/orgs.test.ts`](test/orgs.test.ts) |
+| Better Auth in the `Auth` Durable Object (email + password); `ember` wires up the database, secret, and `bearer()` + `jwt()` plugins | [`ember/auth.config.ts`](ember/auth.config.ts) |
+| `ctx.auth.getUserIdentity()` in functions: the Worker verifies the short-lived JWT (5 min) before running the function | [`ember/users.ts`](ember/users.ts), [`ember/files.ts`](ember/files.ts) |
+| Two-step upload: `generateUploadUrl` checks authorization and returns a presigned R2 URL; bytes upload straight to R2; `save` records the document | `files.generateUploadUrl`, `files.save`, `client.files.upload` in [`web/src/App.tsx`](web/src/App.tsx) |
+| `v.file()`: reference-counted file reference (the object is garbage-collected after the last referencing document is deleted) | [`ember/schema.ts`](ember/schema.ts) |
+| Scheduled job: `ctx.scheduler.runAfter(0, internal.files.process, ...)`, an action that reads the file from R2, computes metadata, and saves the result via a mutation | `files.process`, `files.finish` |
+| Reactivity: the row transitions from `processing` to `ready` (or `failed`) automatically in the UI | `files.list` |
+| Cron: `retry-stuck-uploads` runs every 5 min to reschedule jobs stuck in `processing` (lost job, mid-deploy restart) | [`ember/crons.ts`](ember/crons.ts), `files.sweep` |
+| Organizations (`organization` plugin with teams): `ember.replicate` replicates orgs, members, invites, teams, and each member's user row to shard `org:<id>` as read-only `auth:*` tables so role checks are local reads | [`ember/auth.config.ts`](ember/auth.config.ts), [`ember/orgs.ts`](ember/orgs.ts), [`test/orgs.test.ts`](test/orgs.test.ts) |
 
-O job entende texto (linhas, palavras, prévia) e PNG (largura e altura); um PNG corrompido termina em `failed` com o erro.
-Cada pessoa só vê e apaga os próprios uploads.
+The job inspects text files (lines, words, preview) and PNGs (width and height); a corrupted PNG ends in `failed` with the error message. Each user can only view and delete their own uploads.
 
-## Rodar
+## Run
 
 ```sh
-bun install                       # na raiz do repositório
+bun install                       # from the repository root
 cd examples/files-auth-jobs
 
-bun run dev                       # terminal 1: o backend (ember dev) em http://localhost:8787
-bun run web                       # terminal 2: a página, em http://localhost:5173
+bun run dev                       # terminal 1: backend (ember dev) on http://localhost:8787
+bun run web                       # terminal 2: web app on http://localhost:5173
 ```
 
-Crie uma conta, envie um `.txt` ou um `.png` e veja o selo passar de `processing` para `ready`.
+Create an account, upload a `.txt` or `.png` file, and watch the badge transition from `processing` to `ready`.
 
-- **R2.** Em `ember dev` o bucket é local (Miniflare) e as URLs de upload e download são assinadas pelo próprio Worker
-  (modo proxy). Num deploy com `resources.files` e credenciais S3 do R2 (`EMBER_R2_ACCESS_KEY_ID` e
-  `EMBER_R2_SECRET_ACCESS_KEY`, ou o token que o `ember deploy` cria), as URLs passam a ser pré-assinadas (SigV4) e os bytes
-  nunca passam pelo Worker. O código do app é o mesmo nos dois modos.
-- **Origem.** O Better Auth recusa origens que não conhece. A página em `localhost:5173` está em `trustedOrigins`
-  (`ember/auth.config.ts`); troque pela origem do seu site. O Worker não envia cabeçalhos CORS em `/api`, então a página
-  fala com ele na mesma origem (proxy do Vite aqui).
-- **Sessão.** [`web/src/auth.ts`](web/src/auth.ts) guarda o token de sessão no `localStorage` e troca por um JWT curto em
-  `GET /api/auth/token`, que é o que o `EmberClient` envia. Entrar e sair reautentica a conexão aberta (`client.setAuth`),
-  e todas as queries rodam de novo com a nova identidade.
+- **R2.** Under `ember dev`, the bucket is local (Miniflare) and upload/download URLs are signed by the Worker itself (proxy mode). In a deployment with `resources.files` and R2 S3 credentials (`EMBER_R2_ACCESS_KEY_ID` and `EMBER_R2_SECRET_ACCESS_KEY`, or the token created by `ember deploy`), URLs switch to SigV4 presigned URLs so bytes never pass through the Worker. App code is identical in both modes.
+- **Origin.** Better Auth rejects unknown origins. `http://localhost:5173` is listed in `trustedOrigins` (`ember/auth.config.ts`); replace it with your production origin. The Worker does not send CORS headers on `/api`, so the page talks to it on the same origin (via Vite's proxy here).
+- **Session.** [`web/src/auth.ts`](web/src/auth.ts) stores the session token in `localStorage` and exchanges it for a short-lived JWT at `GET /api/auth/token`, which `EmberClient` sends. Signing in and out re-authenticates the live connection (`client.setAuth`), and all queries re-run under the new identity.
 
-## Testes
+## Tests
 
 ```sh
-bun run test      # ember codegen + tsc (backend e web) + vitest no workerd
+bun run test      # ember codegen + tsc (backend and web) + vitest in workerd
 ```
 
-[`test/uploads.test.ts`](test/uploads.test.ts) roda tudo no workerd, com o Durable Object `Auth` de verdade:
+[`test/uploads.test.ts`](test/uploads.test.ts) runs everything in workerd against the real `Auth` Durable Object:
 
-- sem login, as funções não veem identidade e o upload é recusado; depois do cadastro o JWT identifica a pessoa, e sair
-  encerra isso;
-- upload → o documento nasce `processing` → o job (pelo alarm do shard) o termina → a query viva mostra os metadados
-  (texto, PNG, PNG inválido → `failed`); a URL de download funciona; uma pessoa não vê nem apaga os uploads de outra;
-- arquivo grande demais, arquivo que não foi enviado e quem não está logado são recusados;
-- o cron: um tick do System Durable Object despacha `retry-stuck-uploads` e o upload esquecido é processado.
+- without signing in, functions see no identity and uploads are rejected; after sign-up the JWT identifies the user, and sign-out clears it;
+- upload → document starts in `processing` → job (via shard alarm) completes it → live query shows metadata (text, PNG, invalid PNG → `failed`); download URL works; one user cannot see or delete another's uploads;
+- oversized files, missing uploads, and unauthenticated callers are rejected;
+- cron: a `System` Durable Object tick dispatches `retry-stuck-uploads` and processes a stuck upload.
 
-O teste usa o mesmo `web/src/auth.ts` da página. O worker de teste ([`test/worker.ts`](test/worker.ts)) tem um relógio que o
-teste pode mover, e [`test/testing.ts`](test/testing.ts) uma mutation só de teste que cria o upload "esquecido".
+The test uses the same `web/src/auth.ts` as the page. The test worker ([`test/worker.ts`](test/worker.ts)) exposes a controllable clock, and [`test/testing.ts`](test/testing.ts) provides a test-only mutation to create a "stuck" upload.
 
-## Estrutura
+## Layout
 
 ```
-ember/            o backend: schema.ts, auth.config.ts, files.ts, users.ts, crons.ts, _metadata.ts (+ _generated)
-web/              a página (Vite + React): src/App.tsx, src/auth.ts, src/ember.ts
-test/             worker de teste (com o DO Auth) e os testes
-ember.json        resources.files: true cria o bucket do R2 (e a fila de eventos) no deploy
+ember/            backend: schema.ts, auth.config.ts, files.ts, users.ts, crons.ts, _metadata.ts (+ _generated)
+web/              frontend (Vite + React): src/App.tsx, src/auth.ts, src/ember.ts
+test/             test worker (with the Auth DO) and tests
+ember.json        resources.files: true provisions the R2 bucket (and event queue) on deploy
 ```
