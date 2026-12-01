@@ -31,13 +31,14 @@ describe("ci-changes", () => {
     }
   });
 
-  test("a leaf component change runs only types, pack, and that package in rest", () => {
+  test("a leaf component change runs types, pack, that package in rest, and cli (reads its schema)", () => {
     const r = detectChanges(["packages/flags/src/index.ts"], workspaces);
     expect(r.all).toBe(false);
     expect(r.types).toBe(true);
     expect(r.pack).toBe(true);
     expect(r.test_runtime).toBe(false);
-    expect(r.test_cli).toBe(false);
+    expect(r.test_cli).toBe(true);
+    expect(r.affected).not.toContain("@freecorps/ember-cli");
     expect(r.test_auth).toBe(false);
     expect(r.test_e2ee).toBe(false);
     expect(r.test_e2ee_example).toBe(false);
@@ -76,18 +77,20 @@ describe("ci-changes", () => {
   test("a server-only change runs the dashboard suite (its tests import packages/server/src/limits.ts)", () => {
     const r = detectChanges(["packages/server/src/limits.ts"], workspaces);
     expect(r.all).toBe(false);
-    expect(r.affected).toContain("@freecorps/ember-dashboard");
+    expect(r.tested).toContain("@freecorps/ember-dashboard");
     expect(r.test_browser).toBe(true);
     expect(r.browser_packages.split(" ")).toContain("@freecorps/ember-dashboard");
   });
 
-  test("an example-only change skips pack and unrelated packages", () => {
+  test("an example-only change runs cli (reads its schema) but skips pack and unrelated packages", () => {
     const r = detectChanges(["examples/chat/ember/messages.ts"], workspaces);
     expect(r.all).toBe(false);
     expect(r.types).toBe(true);
     expect(r.pack).toBe(false);
     expect(r.test_rest).toBe(true);
     expect(r.rest_packages).toBe("@freecorps/ember-example-chat");
+    expect(r.test_cli).toBe(true);
+    expect(r.test_e2ee_example).toBe(false);
     expect(r.test_runtime).toBe(false);
     expect(r.test_e2ee).toBe(false);
   });

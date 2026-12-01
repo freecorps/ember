@@ -54,7 +54,7 @@ if (plan.types) {
 if (plan.all) {
   results.push(runStep("all workspace tests", "bun", ["run", "test"]));
 } else {
-  const testable = plan.affected.map((name) => byName.get(name)!).filter((w) => w?.hasTest);
+  const testable = plan.tested.map((name) => byName.get(name)!).filter((w) => w?.hasTest);
   for (const ws of testable) {
     results.push(runStep(`test (${ws.name})`, "bun", ["run", "--cwd", ws.dir, "test"]));
   }

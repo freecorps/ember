@@ -21,10 +21,39 @@ const INERT = [
 /** Paths copied into published npm tarballs (`scripts/release.ts`), affecting `pack` only. */
 const PACK_ONLY = [/^LICENSE$/, /^packages\/[^/]+\/README\.md$/];
 
-/** Cross-package links not declared in package.json (e.g. runtime dynamic imports). */
+/** Cross-package code links not declared in package.json (e.g. runtime dynamic imports). Propagate to dependents. */
 const EXTRA_DEPS = {
   // `ember e2ee migrate` dynamically loads @freecorps/ember-e2ee from the user's project.
   "@freecorps/ember-cli": ["@freecorps/ember-e2ee"],
+};
+
+/**
+ * Test suites that read other workspaces' sources directly (by path). A change there runs the reader's tests only:
+ * the reader's own code did not change, so its dependents and its package are not affected.
+ */
+const TEST_READS = {
+  // packages/cli/test: schema-fingerprints.ts loads every example's and official component's schema (hash + DDL
+  // compatibility); sso.test.ts discovers examples/chat/ember.
+  "@freecorps/ember-cli": [
+    "@freecorps/ember-example-chat",
+    "@freecorps/ember-example-email-lite",
+    "@freecorps/ember-example-files-auth-jobs",
+    "@freecorps/ember-example-todo",
+    "@freecorps/ember-example-expo",
+    "@freecorps/ember-email",
+    "@freecorps/ember-agent",
+    "@freecorps/ember-analytics",
+    "@freecorps/ember-audit",
+    "@freecorps/ember-flags",
+    "@freecorps/ember-migrations",
+    "@freecorps/ember-expo-updates",
+    "@freecorps/ember-rate-limit",
+    "@freecorps/ember-push",
+    "@freecorps/ember-sentry",
+    "@freecorps/ember-workpool",
+    "@freecorps/ember-webhooks",
+    "@freecorps/ember-workflows",
+  ],
   // apps/dashboard/test/worker.test.ts imports packages/server/src/limits.ts to check parity with the engine.
   "@freecorps/ember-dashboard": ["@freecorps/ember-server"],
 };
@@ -114,6 +143,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     browser_packages: "",
     rest_packages: "",
     affected: packages.map((p) => p.name),
+    tested: packages.map((p) => p.name),
   });
 
   if (files === null) return allOn("full run (non-PR event or unresolved diff)");
@@ -135,6 +165,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       browser_packages: "",
       rest_packages: "",
       affected: [],
+      tested: [],
     };
   }
 
@@ -170,6 +201,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       browser_packages: "",
       rest_packages: "",
       affected: [],
+      tested: [],
     };
   }
 
@@ -194,8 +226,13 @@ export function detectChanges(files, packages = readWorkspaces()) {
     }
   }
 
+  const tested = new Set(affected);
+  for (const [reader, reads] of Object.entries(TEST_READS)) {
+    if (reads.some((name) => affected.has(name))) tested.add(reader);
+  }
+
   const byName = new Map(packages.map((p) => [p.name, p]));
-  const has = (name) => affected.has(name);
+  const has = (name) => tested.has(name);
 
   const pack =
     packOnlyChanged ||
@@ -206,7 +243,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
 
   const browserAffected = BROWSER_PACKAGES.filter(has);
   const restAffected = packages
-    .filter((p) => p.hasTest && !DEDICATED_TEST_PACKAGES.has(p.name) && affected.has(p.name))
+    .filter((p) => p.hasTest && !DEDICATED_TEST_PACKAGES.has(p.name) && tested.has(p.name))
     .map((p) => p.name);
 
   return {
@@ -224,6 +261,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     browser_packages: browserAffected.join(" "),
     rest_packages: restAffected.join(" "),
     affected: [...affected].sort(),
+    tested: [...tested].sort(),
   };
 }
 
