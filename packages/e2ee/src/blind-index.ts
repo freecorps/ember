@@ -55,14 +55,18 @@ class KeyCache {
     for (const k of this.keys.values()) if (k) zeroize(k);
     this.keys.clear();
   }
-  /** The index's key under `(scope, epoch)` of the unlocked session (undefined while locked or not held). */
-  key(scope: string, epoch: number, table: string, ix: Index): Bytes | undefined {
+  /**
+   * The index's key under `(scope, epoch)` of the unlocked session (undefined while locked or not held), in generation
+   * `chainGen` (default: the session's; an older one for a document opened with `historicalGenerations`).
+   */
+  key(scope: string, epoch: number, table: string, ix: Index, chainGen?: number): Bytes | undefined {
     const st = this.e2ee.getState();
     if (st.locked || st.orgId === null || st.chainGen === null) return undefined;
-    const at = JSON.stringify([st.orgId, st.chainGen, scope, epoch, table, ix.name, ix.field, ix.normalize]);
+    const gen = chainGen ?? st.chainGen;
+    const at = JSON.stringify([st.orgId, gen, scope, epoch, table, ix.name, ix.field, ix.normalize]);
     const hit = this.keys.get(at);
     if (hit !== undefined) return hit ?? undefined;
-    const sk = this.e2ee.keyring.scopeKey({ orgId: st.orgId, chainGen: st.chainGen, scope, epoch });
+    const sk = this.e2ee.keyring.scopeKey({ orgId: st.orgId, chainGen: gen, scope, epoch });
     let k: Bytes | null = null;
     try {
       if (sk) k = namedBlindIndexKey(sk, { table, name: ix.name, field: ix.field, normalize: ix.normalize });
@@ -146,7 +150,7 @@ export function blindIndexHooks(manifest: E2eeClientManifest, e2ee: E2eeClient):
         // No field (removed by a patch; its old index stayed): nothing of its own to check, and no value it can match.
         if (v === undefined || v === null) continue;
         if (d.encrypted) {
-          if (d.scope === undefined || d.epoch === undefined || !same(stored, indexUnder(cache.key(d.scope, d.epoch, d.table, ix), ix, v))) return false;
+          if (d.scope === undefined || d.epoch === undefined || !same(stored, indexUnder(cache.key(d.scope, d.epoch, d.table, ix, d.chainGen), ix, v))) return false;
           continue;
         }
         // In clear: under one of the scope's epochs this client holds (the writer's epoch is not in the document).

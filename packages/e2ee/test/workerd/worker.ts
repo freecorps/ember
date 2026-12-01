@@ -11,7 +11,7 @@ import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
 import { anyComponents, defineApp, defineSchema, defineShard, defineTable, defineTriggers, mutationGeneric, queryGeneric, v, type ArgsValidator } from "@freecorps/ember-server";
 import { organization } from "better-auth/plugins";
 import { e2eeAuthTriggers } from "../../src/auth.ts";
-import { E2ee, e2eeComponent, type E2eeComponentApi } from "../../src/component.ts";
+import { E2ee, e2eeComponent, E2EE_MIN_RESET_DELAY_MS, type E2eeComponentApi } from "../../src/component.ts";
 import { DurableObject } from "cloudflare:workers";
 import { createReferenceWitness, sqlWitnessStorage, witnessHttpHandler } from "../../src/kt/witness.ts";
 import { KT_IDP_KEYS } from "./kt-fixtures.ts";
@@ -38,6 +38,9 @@ const e2ee = new E2ee(component);
 /** A second install with Key Transparency on (test/workerd/kt.test.ts): the attack suite's install stays as it was. */
 const ktComponent = anyComponents.e2eeKt as E2eeComponentApi;
 const ktE2ee = new E2ee(ktComponent, { recentAuth: () => true });
+/** A third install with the `orgResetWithoutQuorum` valve (attacks.test.ts, #195: the signed veto). */
+const valveComponent = anyComponents.e2eeValve as E2eeComponentApi;
+const valve = new E2ee(valveComponent);
 
 export const schema = defineSchema({
   shards: { org: defineShard({ key: v.string() }) },
@@ -57,7 +60,7 @@ const optionalNumber = v.optional(v.number());
 export const functions = {
   chain: {
     appendOrg: m((ctx, a) => e2ee.appendOrgLink(ctx, a.link as never), { link: any }),
-    orgLinks: q((ctx, a) => e2ee.orgLinks(ctx, a.fromSeq ? { fromSeq: a.fromSeq as number } : {}), { fromSeq: v.optional(v.number()) }),
+    orgLinks: q((ctx, a) => e2ee.orgLinks(ctx, a.fromSeq ? { fromSeq: a.fromSeq as number } : {}), { fromSeq: optionalNumber }),
     appendUser: m((ctx, a) => e2ee.appendUserLink(ctx, a.link as never), { link: any }),
     userLinks: q((ctx, a) => e2ee.userLinks(ctx, a.userId as string), { userId: any }),
     pending: q((ctx) => e2ee.pendingRevocations(ctx)),
@@ -84,6 +87,14 @@ export const functions = {
     submission: q((ctx, a) => ktE2ee.ktSubmission(ctx, a.logId as string, a.fromSize as number), { logId: any, fromSize: any }),
     sth: q((ctx, a) => ctx.runQuery(ktComponent.kt.sth, { logId: a.logId }), { logId: any }),
   },
+  valve: {
+    appendOrg: m((ctx, a) => valve.appendOrgLink(ctx, a.link as never), { link: any }),
+    orgLinks: q((ctx) => valve.orgLinks(ctx)),
+    veto: m((ctx) => valve.vetoOrgReset(ctx)),
+    vetoSigned: m((ctx, a) => valve.vetoOrgReset(ctx, a.veto as never), { veto: any }),
+    pendingReset: q((ctx) => valve.orgPendingReset(ctx)),
+    pending: q((ctx) => ctx.runQuery(valveComponent.revocations.pending, { orgId: valve.orgId(ctx) })),
+  },
   vault: {
     slots: q((ctx) => e2ee.vaultSlots(ctx)),
     put: m((ctx, a) => e2ee.putVaultSlots(ctx, a.slots as never), { slots: any }),
@@ -105,10 +116,11 @@ export const functions = {
   },
 };
 
-export const triggers = defineTriggers(e2eeAuthTriggers(component) as never);
+export const triggers = defineTriggers({ "auth:member": [e2eeAuthTriggers(component)["auth:member"], e2eeAuthTriggers(valveComponent)["auth:member"]] } as never);
 export const app = defineApp({ channels: { "e2ee-pair:*": pairingChannel() } })
   .use(e2eeComponent)
-  .use(e2eeComponent, { name: "e2eeKt", config: { allowUserRecoveryReset: true, kt: { batchDelayMs: 20, idpKeys: KT_IDP_KEYS } } });
+  .use(e2eeComponent, { name: "e2eeKt", config: { allowUserRecoveryReset: true, kt: { batchDelayMs: 20, idpKeys: KT_IDP_KEYS } } })
+  .use(e2eeComponent, { name: "e2eeValve", config: { orgResetWithoutQuorum: { delayMs: E2EE_MIN_RESET_DELAY_MS } } });
 
 /**
  * The independent witness, in its own Durable Object with its own SQLite (`sqlWitnessStorage`): nothing it stores is

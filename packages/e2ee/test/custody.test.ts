@@ -362,6 +362,32 @@ describe("local slots", () => {
     for (const p of [() => ob.load("ana"), () => ob.save({ userId: "ana", umk: a.umk }), () => ob.remove("ana")]) expect(await errorOf(p)).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "internal" } });
   });
 
+  it("Web: a SubtleCrypto failure while saving (generateKey or encrypt) is E2eeCryptoFailed { aead }, never the platform's error; nothing is stored", async () => {
+    const a = await account();
+    const real = globalThis.crypto.subtle;
+    const failing = (which: "generateKey" | "encrypt"): SubtleCrypto =>
+      new Proxy(real, {
+        get(target, prop) {
+          if (prop === which) return async () => Promise.reject(Object.assign(new Error("OperationError: key material ana-secret-ish"), { name: "OperationError" }));
+          const v = Reflect.get(target, prop) as unknown;
+          return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(target) : v;
+        },
+      });
+    for (const which of ["generateKey", "encrypt"] as const) {
+      const store = memoryStore();
+      const slot = webLocalSlot({ store, subtle: failing(which) });
+      const e = await errorOf(slot.save({ userId: "ana", umk: a.umk, device: a.device }));
+      expect(e, which).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "aead" } });
+      expect(JSON.stringify(e)).not.toContain("secret-ish");
+      expect((e as { message?: string }).message ?? "").not.toContain("secret-ish");
+      expect((e as { cause?: unknown }).cause).toBeUndefined();
+      expect(store.m.size).toBe(0);
+    }
+    // A synchronous throw of the platform (some polyfills) is mapped the same way.
+    const sync = new Proxy(real, { get: (t, p) => (p === "generateKey" ? () => { throw new TypeError("raw"); } : (Reflect.get(t, p) as (...x: unknown[]) => unknown).bind?.(t) ?? Reflect.get(t, p)) });
+    expect(await errorOf(webLocalSlot({ store: memoryStore(), subtle: sync as SubtleCrypto }).save({ userId: "ana", umk: a.umk }))).toMatchObject({ code: "E2eeCryptoFailed", data: { stage: "aead" } });
+  });
+
   it("React Native: SecureStore keys in its alphabet; round trip; another user's value is refused", async () => {
     const a = await account();
     const m = new Map<string, string>();
@@ -457,6 +483,9 @@ describe("Org Admin Recovery, the user's side", () => {
     const ring = new E2eeKeyring();
     const id = identityFor(bobAcc.umk, bobNow.state)!;
     expect(await acceptKeyboxes(v, { userId: "bob", userKey: id.userKey, boxes: served, keyring: ring })).toBe(1);
+    expect(ring.scopeSecret(ref)).toEqual(secret);
+    // Handed out as a copy: the caller zeroizing it (examples/e2ee `addMember`) leaves the keyring's own whole.
+    ring.scopeSecret(ref)!.fill(0);
     expect(ring.scopeSecret(ref)).toEqual(secret);
     // The old User Key is not the signed one any more.
     expect(await errorOf(acceptKeyboxes(v, { userId: "bob", userKey: bobAcc.identity.userKey, boxes: served, keyring: ring }))).toMatchObject({ code: "E2eeInvalidInput", data: { what: "key" } });

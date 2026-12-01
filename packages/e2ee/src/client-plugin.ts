@@ -110,6 +110,9 @@ export type E2eeVerifiedOrg = Pick<VerifiedOrgChain, "state" | "effectivePolicy"
 /** Who is unlocked: the user and the org the keys are for (from the app's session, never from the server). */
 export type E2eeUnlock = { userId: string; org: E2eeVerifiedOrg };
 
+/** The E2EE identity a generated document id was sealed under (`E2eeClient.generatedOrigin`). */
+export type E2eeIdOrigin = { userId: string; orgId: string; chainGen: number };
+
 export type E2eeProvenance = "member" | "legacy-import" | "zero-access" | "grant";
 
 /** What the UI shows of a document (`e2eeMeta`): the lock badge and its verification. Routing metadata only. */
@@ -150,6 +153,14 @@ export type E2eeClientOptions = {
    * (`DEFAULT_MAX_KT_AGE_MS`); `Infinity` turns the bound off (a head verified once then counts forever: not advised).
    */
   maxKtAgeMs?: number;
+  /**
+   * Opt-in: read history after an org reset. A document the verified generation's keys do not open (no key, or a
+   * failed authentication: epochs restart at 1 in each generation) is tried with each OLDER generation's secrets the
+   * keyring holds (`loadHistoricalKeyboxes`), newest first; what opens that way is marked `provenance: "legacy-import"`
+   * (never `"member"`: an older generation's keys may be exactly what the reset meant to retire) until it is migrated
+   * (`ember e2ee migrate rekey`). Sealing never uses an older generation. Default false.
+   */
+  historicalGenerations?: boolean;
   /** The server's non-inclusion proofs for a document (§3.2): one per import, in order; null when unavailable. */
   legacyProofs?: (q: E2eeLegacyProofsRequest) => Promise<readonly unknown[] | null>;
   /**
@@ -179,6 +190,11 @@ export type E2eeDecodedDoc = {
   /** Its envelope's scope and epoch (encrypted); a document in clear: the scope it would be sealed under, if known. */
   readonly scope?: string;
   readonly epoch?: number;
+  /**
+   * Encrypted: the generation whose keys opened it (the session's, or an older one with `historicalGenerations`).
+   * `scopeKey` answers under that generation.
+   */
+  readonly chainGen?: number;
   /** The scope's current epoch in the verified org. */
   readonly currentEpoch: (scope: string) => number | undefined;
   readonly scopeKey: E2eeScopeKeyOf;
@@ -230,6 +246,8 @@ type Entry = {
   legacy?: { ktSeq: number; value: "member" | "legacy-import" | "pending" };
   /** `onKeyMissing: "omit"`: no key for this envelope (never cached). */
   missing?: true;
+  /** Opened with an OLDER generation's secrets (`historicalGenerations`): never `"member"`. */
+  historical?: number;
 };
 
 /** Internal per-output record (`share` needs the envelope; `e2eeMeta` the badge). */
@@ -865,8 +883,8 @@ export class E2eeClient {
     const running = this.inflight.get(key);
     if (running) return running;
     const seen = ++this.seq;
-    const p = openEnvelope({ doc: ctx, envelope: env, key: this.keyring.resolver({ orgId: s.orgId, chainGen: s.chainGen }), expect: { scope, wkm: wkms }, ...(this.o.provider ? { provider: this.o.provider } : {}) }).then(
-      (opened) => {
+    const p = this.openAnyGeneration(ctx, env, scope, wkms, s).then(
+      ({ opened, historical }) => {
         if (this.inflight.get(key) === p) this.inflight.delete(key);
         // ---- synchronous section: no await from the check to the write.
         if (gen !== this.gen || this.session !== s) {
@@ -874,7 +892,7 @@ export class E2eeClient {
           throw locked("cancelled");
         }
         const fields = freeze(opened.fields);
-        const e: Entry = { fields, wkm: opened.wkm, scope: opened.scope, epoch: opened.epoch, table: ctx.table, docId: ctx.docId, digest: legacyImportDigest(env), seen, gen };
+        const e: Entry = { fields, wkm: opened.wkm, scope: opened.scope, epoch: opened.epoch, table: ctx.table, docId: ctx.docId, digest: legacyImportDigest(env), seen, gen, ...(historical !== undefined ? { historical } : {}) };
         this.put(key, e);
         return e;
       },
@@ -886,6 +904,31 @@ export class E2eeClient {
     );
     this.inflight.set(key, p);
     return p;
+  }
+
+  /**
+   * Opens with the verified generation's keys; with `historicalGenerations`, a missing key or a failed authentication
+   * is tried again with each older generation held (newest first). If none opens, the first authentication failure
+   * takes precedence over a missing key.
+   */
+  private async openAnyGeneration(ctx: E2eeDocContext, env: E2eeEnvelope, scope: string, wkms: readonly E2eeWkm[], s: Session): Promise<{ opened: Awaited<ReturnType<typeof openEnvelope>>; historical?: number }> {
+    const at = (chainGen: number) => openEnvelope({ doc: ctx, envelope: env, key: this.keyring.resolver({ orgId: s.orgId, chainGen }), expect: { scope, wkm: wkms }, ...(this.o.provider ? { provider: this.o.provider } : {}) });
+    try {
+      return { opened: await at(s.chainGen) };
+    } catch (first) {
+      if (this.o.historicalGenerations !== true || !(isOwnErrorCode(first, "E2eeKeyMissing") || isOwnErrorCode(first, "E2eeDecryptFailed"))) throw first;
+      let authenticationFailure = isOwnErrorCode(first, "E2eeDecryptFailed") ? first : undefined;
+      for (const g of this.keyring.generations(s.orgId)) {
+        if (g >= s.chainGen) continue;
+        try {
+          return { opened: await at(g), historical: g };
+        } catch (x) {
+          if (isOwnErrorCode(x, "E2eeDecryptFailed")) authenticationFailure ??= x;
+          else if (!isOwnErrorCode(x, "E2eeKeyMissing")) throw x;
+        }
+      }
+      throw authenticationFailure ?? first;
+    }
   }
 
   private put(key: string, e: Entry): void {
@@ -912,7 +955,9 @@ export class E2eeClient {
       INTERNAL.set(rest, { meta: Object.freeze({ encrypted: true, mode: env.wkm === "scope-aes-gcm" ? "e2ee" : "zero-access", table: e.table, scope: env.scope, epoch: env.epoch, wkm: env.wkm, verified: false }) });
       return rest;
     }
-    if (this.verify && this.verify({ table: e.table, doc: rest, fields: e.fields, encrypted: true, scope: e.scope, epoch: e.epoch, currentEpoch: (sc) => this.scopeEpoch(sc), scopeKey: this.scopeKeyOf() }) === false) return OMIT;
+    // Checked under the generation that opened it: a historical document's `_bi_*` were derived from that generation's keys.
+    const chainGen = e.historical ?? this.session?.chainGen;
+    if (this.verify && this.verify({ table: e.table, doc: rest, fields: e.fields, encrypted: true, scope: e.scope, epoch: e.epoch, ...(chainGen !== undefined ? { chainGen } : {}), currentEpoch: (sc) => this.scopeEpoch(sc), scopeKey: this.scopeKeyOf(chainGen) }) === false) return OMIT;
     const out = { ...rest, ...e.fields };
     const provenance = this.provenance(e);
     INTERNAL.set(out, {
@@ -946,15 +991,17 @@ export class E2eeClient {
     return this.session?.org.state.scopes.get(scope)?.epoch;
   }
 
-  /** Copies of the unlocked session's Scope Keys (none while locked). */
-  private scopeKeyOf(): E2eeScopeKeyOf {
+  /** Copies of the unlocked session's Scope Keys (none while locked), of generation `chainGen` (default: the session's). */
+  private scopeKeyOf(chainGen?: number): E2eeScopeKeyOf {
     const s = this.session;
-    return (scope, epoch) => (s && s === this.session ? this.keyring.scopeKey({ orgId: s.orgId, chainGen: s.chainGen, scope, epoch }) : undefined);
+    return (scope, epoch) => (s && s === this.session ? this.keyring.scopeKey({ orgId: s.orgId, chainGen: chainGen ?? s.chainGen, scope, epoch }) : undefined);
   }
 
   /** §3.2: `"member"` only with every proof (see the module comment); fail-closed otherwise. */
   private provenance(e: Entry): E2eeProvenance {
     if (e.wkm !== "scope-aes-gcm") return "zero-access";
+    // An older generation's key (read history after a reset): never "member".
+    if (e.historical !== undefined) return "legacy-import";
     const kt = this.kt;
     const s = this.session;
     if (!kt || !s || kt.seq <= e.seen || kt.org.ktStatus !== "verified" || !kt.org.entry) return "legacy-import";
@@ -1171,6 +1218,58 @@ export class E2eeClient {
     for (const [k, v] of Object.entries(wireArgs)) if (k !== "_e2ee" && !k.startsWith("_bi_")) plain[k] = v;
     ORIGIN.set(plain, s);
     return { plain: Object.assign(plain, opened.fields), fields: opened.fields };
+  }
+
+  /**
+   * Who sealed `wireArgs` under a document id this client GENERATED (the app gave none): the E2EE identity, or
+   * undefined (an app's id, args sealed by the app, or not a call of this client). What `@freecorps/ember-e2ee/offline`
+   * keeps with a pending mutation (`e2eeGenId`), so a restored one refused for its µs slot may take a fresh id.
+   */
+  generatedOrigin(wireArgs: unknown): E2eeIdOrigin | undefined {
+    if (typeof wireArgs !== "object" || wireArgs === null || !TRIES.has(wireArgs)) return undefined;
+    const s = ORIGIN.get(wireArgs);
+    return s ? { userId: s.userId, orgId: s.orgId, chainGen: s.chainGen } : undefined;
+  }
+
+  /**
+   * Seals a call refused for its µs SLOT (`DocumentExists { slot: true }`: another document of the table holds that
+   * microsecond, the call's own id was never written) again under a FRESH generated id: its sealed args opened with
+   * the current keys, the old id dropped, sealed again (a sealed call stays sealed, whatever the policy allows now)
+   * and the refused envelope's cache entry dropped. Only under the identity `origin` names (`generatedOrigin`, kept
+   * with the pending record): another user, org or chain generation is `E2eePolicyRefused { identity }`, nothing
+   * sealed; locked, `E2eeLocked`. Never for an id the app gave nor for an exact id that exists (`slot` absent): the
+   * caller (`e2eeRestoredMutations`) checks both. The result is never retried by the plugin's own `retry`: a slot
+   * refusal of it goes back to the caller, whose parked copy owns every retry.
+   */
+  async resealFreshId(call: { fn: string; shard: string }, wireArgs: Record<string, unknown>, origin: E2eeIdOrigin): Promise<Record<string, unknown>> {
+    const f = this.o.manifest.functions[call.fn];
+    if (!f || f.id === undefined || typeof wireArgs !== "object" || wireArgs === null) throw invalidInput("envelope", "type");
+    const s = this.session;
+    if (!s) throw locked("locked");
+    if (typeof origin !== "object" || origin === null || !sameIdentity(origin as Session, s)) throw policyRefused("identity");
+    const env = wireArgs._e2ee;
+    const docId = wireArgs[f.id];
+    if (isE2eeEnvelope(env) && typeof docId === "string") this.cache.delete(cacheKey({ shard: call.shard, table: f.table, docId }, env));
+    let opened: { plain: Record<string, unknown>; fields: Record<string, unknown> } | undefined;
+    let plain: Record<string, unknown>;
+    if (env === undefined) {
+      plain = { ...wireArgs };
+      ORIGIN.set(plain, s);
+    } else {
+      opened = await this.unseal(call, wireArgs);
+      plain = opened!.plain;
+      // A sealed call stays sealed (anti-downgrade: a relaxation confirmed meanwhile never puts it in clear).
+      RESEAL.add(plain);
+    }
+    delete plain[f.id];
+    // Generated (its origin kept, `generatedOrigin`) but never retried by this plugin's own `retry`: the caller's parked
+    // copy owns every retry of a restored call, so a crash never leaves a retry it does not link (a second document).
+    TRIES.set(plain, MAX_ID_RETRIES);
+    try {
+      return await this.seal(plain, { kind: "mutation", fn: call.fn, shard: call.shard }, env !== undefined).wireArgs;
+    } finally {
+      if (opened) zeroBytes(opened.fields);
+    }
   }
 
   /**

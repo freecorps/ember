@@ -26,7 +26,7 @@
  * org chain SIGNED for that `(scope, epoch)`. A forged keybox (a secret the server chose) fails there, before the
  * secret is used for anything.
  */
-import { codecGuard, encodeLabeled, KEM_NAMES, type KemKey, type KemName, type Kind } from "./codec.ts";
+import { codecGuard, encodeLabeled, idFits, KEM_NAMES, type KemKey, type KemName, type Kind } from "./codec.ts";
 import { concat, constantTimeEqual, copy, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
 import { hkdf } from "./crypto/hkdf.ts";
 import { HPKE_CLASSIC, HPKE_PQ_HYBRID, hpkeOpen, hpkeSeal, type HpkeSuite } from "./crypto/hpke.ts";
@@ -43,7 +43,8 @@ export type { KemKey, KemName };
 export const SCOPE_SECRET_LENGTH = 32;
 const SYM_INFO_LABEL = "ember-e2ee:v1:scope:sym";
 const HPKE_INFO_PREFIX = "ember-e2ee:v1:scope:hpke:";
-const SCOPE_REF: Kind = { struct: [["orgId", "str"], ["chainGen", "u64"], ["scope", "str"], ["epoch", "u64"]] };
+// `orgId` is an id (at most `MAX_ID_BYTES`, as the org chain names it); `id` and `str` share one wire encoding.
+const SCOPE_REF: Kind = { struct: [["orgId", "id"], ["chainGen", "u64"], ["scope", "str"], ["epoch", "u64"]] };
 const KEYBOX_INFO = utf8("ember-e2ee:v1:keybox");
 const KEYBOX_SYM_INFO = utf8("ember-e2ee:v1:keybox:sym");
 const KEYBOX_AAD_LABEL = "ember-e2ee:v1:keybox";
@@ -116,7 +117,7 @@ export type KeyboxRecipient =
   | { kind: "recovery"; kem: KemName };
 
 const RECIPIENT: Kind = { struct: [["kind", { enum: ["user", "org", "scope", "recovery"] }], ["id", "str"], ["n", "u64"], ["kem", { opt: { enum: KEM_NAMES } }]] };
-const KEYBOX_AAD: Kind = { struct: [["orgId", "str"], ["chainGen", "u64"], ["scope", "str"], ["epoch", "u64"], ["kem", { enum: KEM_NAMES }], ["recipient", RECIPIENT]] };
+const KEYBOX_AAD: Kind = { struct: [["orgId", "id"], ["chainGen", "u64"], ["scope", "str"], ["epoch", "u64"], ["kem", { enum: KEM_NAMES }], ["recipient", RECIPIENT]] };
 
 const recipientFields = (r: KeyboxRecipient): { kind: string; id: string; n: number; kem?: KemName } =>
   r.kind === "user"
@@ -151,6 +152,8 @@ function keyboxAad(c: KeyboxContext): Bytes {
   if (!Number.isSafeInteger(c.chainGen) || c.chainGen < 1) throw invalidInput("keybox", "range");
   const r = c.recipient;
   if (isHpkeRecipient(r) ? !(KEM_NAMES as readonly unknown[]).includes((r as { kem?: unknown }).kem) : "kem" in r) throw invalidInput("keybox", "format");
+  // A user recipient names a user chain: within `MAX_ID_BYTES` like the chain itself.
+  if (r.kind === "user" && !idFits(r.userId)) throw invalidInput("id", "length");
   return codecGuard(
     () => encodeLabeled(KEYBOX_AAD_LABEL, KEYBOX_AAD, { orgId: c.orgId, chainGen: c.chainGen, scope: c.scope, epoch: c.epoch, kem: c.kem, recipient: recipientFields(r) }),
     () => invalidInput("keybox", "format"),
@@ -423,7 +426,7 @@ function isKeyringExport(x: unknown): x is KeyringExport {
   if (!Array.isArray(e.scopes) || !Array.isArray(e.userKeys) || !Array.isArray(e.signers)) return false;
   const kem = (k: unknown) => (KEM_NAMES as readonly unknown[]).includes(k);
   return (
-    e.scopes.every((s: Partial<KeyringExport["scopes"][number]> | null) => !!s && isName(s.orgId) && isGen(s.chainGen) && isName(s.scope) && isCount(s.epoch) && kem(s.kem) && isSecret(s.secret, SCOPE_SECRET_LENGTH)) &&
+    e.scopes.every((s: Partial<KeyringExport["scopes"][number]> | null) => !!s && idFits(s.orgId) && s.orgId.length > 0 && isGen(s.chainGen) && isName(s.scope) && isCount(s.epoch) && kem(s.kem) && isSecret(s.secret, SCOPE_SECRET_LENGTH)) &&
     e.userKeys.every((u: Partial<KeyringExport["userKeys"][number]> | null) => !!u && isCount(u.keyVersion) && kem(u.kem) && isSecret(u.secretKey)) &&
     e.signers.every((g: Partial<KeyringExport["signers"][number]> | null) => !!g && isName(g.name) && SUITES.includes(g.suite) && isSecret(g.secretKey))
   );
@@ -508,13 +511,20 @@ export class E2eeKeyring {
 
   /**
    * A resolver for `openEnvelope` in one org and generation (an envelope names `(scope, epoch)` only): the Scope Key,
-   * or (zero-access envelopes) the scope's HPKE secret key.
+   * or (zero-access envelopes) the scope's HPKE secret key. With `fallbackOlder` (opt-in, for READING history after an
+   * org reset: never for sealing, `sealKey` stays on the verified generation), a `(scope, epoch)` this generation does
+   * not hold resolves to the newest OLDER generation of the org that does (secrets loaded by
+   * `loadHistoricalKeyboxes`). Epochs restart at 1 in each generation, so an envelope sealed in an older generation
+   * under an epoch the current one also has does not open this way: `E2eeClient`'s `historicalGenerations` retries
+   * each older generation in turn, and marks what it opened as not `"member"`.
    */
-  resolver(at: { orgId: string; chainGen: number }): E2eeKeyResolver {
+  resolver(at: { orgId: string; chainGen: number; fallbackOlder?: boolean }): E2eeKeyResolver {
     const orgId = at.orgId;
     const chainGen = at.chainGen;
+    const older = at.fallbackOlder === true;
     return ({ scope, epoch, wkm }): E2eeOpenKey | undefined => {
-      const e = this.entry({ orgId, chainGen, scope, epoch });
+      let e = this.entry({ orgId, chainGen, scope, epoch });
+      if (!e && older) for (const g of this.generations(orgId)) if (g < chainGen && (e = this.entry({ orgId, chainGen: g, scope, epoch }))) break;
       if (!e) return undefined;
       if (wkm === "scope-aes-gcm") return { wkm, scopeKey: copy(e.scopeKey) };
       if (wkm === "hpke-x25519" && e.kem === "x25519") return { wkm, secretKey: copy(e.secretKey) };
@@ -522,6 +532,23 @@ export class E2eeKeyring {
       return undefined;
     };
   }
+  /** The generations of `orgId`'s chain this keyring holds any scope secret of, newest first. */
+  generations(orgId: string): number[] {
+    const out = new Set<number>();
+    for (const [at, m] of this.scopes) {
+      if (m.size === 0) continue;
+      // Keys are only made by `scopeIndex`, but the resolver's fallback runs inside every open: never throw from it.
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(at);
+      } catch {
+        continue;
+      }
+      if (Array.isArray(parsed) && parsed[0] === orgId && Number.isSafeInteger(parsed[1])) out.add(parsed[1] as number);
+    }
+    return [...out].sort((a, b) => b - a);
+  }
+
   addUserKey(keyVersion: number, kem: KemName, secretKey: Uint8Array): void {
     const prev = this.userKeys.get(keyVersion);
     if (prev) zeroize(prev.secretKey);

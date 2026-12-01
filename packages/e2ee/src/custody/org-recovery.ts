@@ -19,9 +19,9 @@
  */
 import { constantTimeEqual, zeroize } from "../crypto/bytes.ts";
 import type { CryptoProvider } from "../crypto/provider.ts";
-import { invalidInput } from "../errors.ts";
+import { invalidInput, sigchainInvalid } from "../errors.ts";
 import { hpkeSuiteOf, openKeybox, type E2eeKeyring, type KemName, type VerifiedOrgView } from "../keys.ts";
-import type { OrgEvent, VerifiedUserChain } from "../sigchain.ts";
+import { collectSigchainPages, parseSigchainLink, signingKeyId, verifyOrgSigchain, type ChainRef, type OrgEvent, type SigchainPage, type VerifiedOrgChain, type VerifiedUserChain } from "../sigchain.ts";
 
 /**
  * The `add_member_key` an admin signs for a user (their current Master Identity Key and User Key, from the VERIFIED
@@ -72,4 +72,80 @@ export async function acceptKeyboxes(verified: VerifiedOrgView, o: { userId: str
   } finally {
     for (const x of opened) zeroize(x.secret);
   }
+}
+
+/** The most generations `loadHistoricalKeyboxes` walks back by default, and the most keybox pages per generation. */
+const HISTORY_DEFAULT_GENERATIONS = 8;
+const HISTORY_MAX_PAGES = 4096;
+
+export type HistoricalKeyboxesInput = {
+  /** The org's CURRENT generation, verified (`verifyOrgSigchain` with the pin and `acceptReset`): its `replaces` anchors the walk. */
+  current: Pick<VerifiedOrgChain, "state">;
+  /** One page of generation `chainGen` from `fromSeq` (`E2ee.orgLinksOf(ctx, orgId, { chainGen, fromSeq })`). */
+  fetchLinks: (chainGen: number, fromSeq: number) => Promise<SigchainPage | null> | SigchainPage | null;
+  /** One page of the caller's keyboxes of generation `chainGen` (`E2ee.myKeyboxes(ctx, { chainGen, after })`). */
+  fetchKeyboxes: (chainGen: number, after: unknown) => Promise<{ boxes: readonly ServedKeybox[]; next: unknown }>;
+  userId: string;
+  /** The user's secret User Keys (current and older versions): each generation uses the one its chain signed for them. */
+  userKeys: readonly { kem: KemName; secretKey: Uint8Array }[];
+  keyring: E2eeKeyring;
+  /** How many generations to walk back (default 8). */
+  maxGenerations?: number;
+  provider?: CryptoProvider;
+};
+
+/**
+ * Loads the user's keyboxes of the org's OLDER generations (after one or more `recovery_reset`s) into `keyring`, to
+ * READ history (`E2eeKeyring.resolver({ fallbackOlder })`, `E2eeClient`'s `historicalGenerations`); nothing is ever
+ * sealed under them. Walks `current.state.replaces` backwards: each replaced generation is fetched whole, verified as a
+ * chain (its own rules and signatures) AND anchored: its head must be exactly the `(seq, hash)` the newer generation's
+ * verified reset names (`E2eeSigchainInvalid { reason: "linkage" }` otherwise), so the server cannot substitute
+ * another history. Its keyboxes are then opened like `acceptKeyboxes` does (each secret checked against the public key
+ * that generation signed for its `(scope, epoch)`; a forged box throws and that generation adds nothing). A generation
+ * where the user was no member, or none of `userKeys` is the key it signed for them, adds nothing and the walk goes on.
+ * Returns, newest first, how many scope secrets each generation added.
+ */
+export async function loadHistoricalKeyboxes(o: HistoricalKeyboxesInput): Promise<{ chainGen: number; added: number }[]> {
+  const max = o.maxGenerations ?? HISTORY_DEFAULT_GENERATIONS;
+  if (!Number.isSafeInteger(max) || max < 1) throw invalidInput("keybox", "range");
+  const orgId = o.current.state.orgId;
+  const out: { chainGen: number; added: number }[] = [];
+  let anchor: ChainRef | undefined = o.current.state.replaces;
+  while (anchor && out.length < max) {
+    const gen = anchor.chainGen;
+    const page = await collectSigchainPages("org", (fromSeq) => o.fetchLinks(gen, fromSeq));
+    if (!page || page.chainGen !== gen || page.links.length < anchor.seq) throw sigchainInvalid("org", "linkage");
+    const links = page.links.slice(0, anchor.seq);
+    // A generation after the first opens with its own reset: what anchors it is the newer generation's `replaces`
+    // (already verified), so its own root is taken as named by its first link.
+    const first = parseSigchainLink(links[0]!, "org");
+    const e = first.event as OrgEvent;
+    const accept = gen > 1 && e.type === "recovery_reset" ? { acceptReset: { chainGen: gen, rootKeyId: signingKeyId(e.orgRootKey), verifiedBy: "out-of-band" as const } } : {};
+    const v = verifyOrgSigchain(links, { orgId, ...accept });
+    if (v.chainGen !== gen || v.state.seq !== anchor.seq || !constantTimeEqual(v.state.head, anchor.hash)) throw sigchainInvalid("org", "linkage");
+    out.push({ chainGen: gen, added: await openGeneration(v, gen, o) });
+    anchor = v.state.replaces;
+  }
+  return out;
+}
+
+async function openGeneration(v: VerifiedOrgChain, gen: number, o: HistoricalKeyboxesInput): Promise<number> {
+  const m = v.state.members.get(o.userId);
+  if (!m || v.state.removed.has(o.userId)) return 0;
+  const userKey = o.userKeys.find((k) => {
+    if (k.kem !== m.userKey.kem) return false;
+    const pub = hpkeSuiteOf(k.kem).kem.publicKeyOf(k.secretKey);
+    return pub.length === m.userKey.publicKey.length && constantTimeEqual(pub, m.userKey.publicKey);
+  });
+  if (!userKey) return 0;
+  const boxes: ServedKeybox[] = [];
+  let after: unknown;
+  for (let pages = 0; ; pages++) {
+    if (pages >= HISTORY_MAX_PAGES) throw invalidInput("keybox", "range");
+    const r = await o.fetchKeyboxes(gen, after);
+    boxes.push(...r.boxes);
+    if (r.next === null || r.next === undefined) break;
+    after = r.next;
+  }
+  return acceptKeyboxes(v, { userId: o.userId, userKey, boxes, keyring: o.keyring, ...(o.provider ? { provider: o.provider } : {}) });
 }

@@ -6,7 +6,9 @@
  *
  * Layout (names in a `BlobStore`, by default an OPFS directory):
  *   <name>.m               the manifest: { size, pageSize, pages: [{ ver, id, h }] } sealed under the manifest key
- *   <name>.p<i>.<ver>.<id> page i of the database image, version ver, a random id per write: IV (12) ‖ AES-GCM(page)
+ *   <name>.p<i>.<ver>.<id> page i of the database image, version ver, an id per write: IV (12) ‖ AES-GCM(page); the
+ *                          id is `<12 hex: the writer's clock, ms>-<16 hex: random>` (before: 16 hex, still read)
+ *   <name>.legacy.<tail>   an authenticated cleanup marker for an untimed page, removed after that page is deleted
  * Each page's AAD binds `(name, i, ver, id)`, and the manifest (itself authenticated) binds every page's version, id
  * and the SHA-256 of its blob: a page moved, replayed from another version or swapped with another file fails. A
  * checkpoint rewrites only the pages whose plaintext changed (their digests are kept in RAM, never on disk), each to a
@@ -19,10 +21,17 @@
  *   its own, and the cleanup removes every blob of the index the manifest does not name (a failed save's, a crashed
  *   writer's, another tab's superseded ones);
  * - without one (`lock: null`, or no `navigator.locks`), saves are last-writer-wins and the cleanup never removes a
- *   blob another writer's manifest may name: a writer reuses only pages it wrote itself, and removes only blobs it
- *   wrote or loaded, superseded, and not named by the manifest it reads back right before (another tab's, published or
- *   being written, and a crashed writer's stay until a save under a lock or `destroy()`). A load that meets a blob
- *   removed under it fails (`E2eeDecryptFailed`): `destroy()` and backfill, never a wrong index.
+ *   blob another writer's manifest may name: every save writes ALL its pages to new blobs (it reuses none, not even
+ *   its own: a reused page would be as old as its first write, and another writer's age sweep could remove it before
+ *   this save's manifest names it), and removes right away only the blobs it wrote itself (and the replaced manifest's
+ *   pages with an id from before ids had a time, which no age sweep can judge) that are superseded and not named by
+ *   the manifest it reads back right after publishing; every other page blob no manifest names (another
+ *   writer's superseded ones, a crashed writer's, a failed cleanup's after `forget()`) is swept once it is
+ *   `orphanGraceMs` old by the time in its id (default 10 minutes). A page another writer is writing right now is
+ *   fresh, so it stays until its manifest names it, PROVIDED every save publishes within `orphanGraceMs` of starting
+ *   (a slower one may find a page of its own removed: use a lock where that bound cannot be guaranteed). Nothing is
+ *   removed when the manifest read back does not open (or is gone): nothing tells what it names. A load that meets a
+ *   blob removed under it fails (`E2eeDecryptFailed`): `destroy()` and backfill, never a wrong index.
  *
  * Not detected: a manifest replayed as a whole with its own pages (the disk rolled back to an older checkpoint). The
  * index comes back older: edits revert until the incremental updates or a backfill write the newer versions, and
@@ -104,7 +113,12 @@ const platformLock = (): Lock | null => {
   const locks = (globalThis as { navigator?: { locks?: { request(n: string, f: () => Promise<unknown>): Promise<unknown> } } }).navigator?.locks;
   return locks ? (n, f) => locks.request(`ember-e2ee-search:${n}`, f) as Promise<Awaited<ReturnType<typeof f>>> : null;
 };
-const ID = /^[0-9a-f]{16}$/;
+/** A page blob's id: `<12 hex: ms>-<16 hex>`, or the earlier 16 hex (no time: never swept by age). */
+const ID = /^(?:[0-9a-f]{12}-)?[0-9a-f]{16}$/;
+/** The tail of a page blob's name after `<name>.p`: index, version, and the id's time when it has one. */
+const PAGE_TAIL = /^(\d+)\.(\d+)\.(?:([0-9a-f]{12})-)?[0-9a-f]{16}$/;
+/** `orphanGraceMs`' default: a page blob no manifest names is swept (without a lock) once this old. */
+const ORPHAN_GRACE_MS = 10 * 60_000;
 
 /**
  * The encrypted persistence of the index `name` in `blobs` under `key` (32 bytes, copied; zeroize yours). Pass it to
@@ -118,9 +132,20 @@ export function persistentEncryptedIndex(o: {
   provider?: CryptoProvider;
   /** The exclusive lock per index (default `navigator.locks`); null: none (the cleanup of the module comment). */
   lock?: Lock | null;
+  /**
+   * Without a lock: how old (by the time in its id) a page blob no manifest names must be before a save sweeps it
+   * (default 10 minutes). Above the longest a save may take from its start to publishing its manifest: a slower save
+   * may find a page of its own removed (use a lock where that bound cannot be guaranteed).
+   */
+  orphanGraceMs?: number;
+  /** The clock page ids carry and the sweep compares against (ms; default `Date.now`). */
+  now?: () => number;
 }): EncryptedIndexStore {
   assertBytes(o.key, 32, "key");
   if (typeof o.name !== "string" || !NAME.test(o.name)) throw invalidInput("search", "format");
+  const grace = o.orphanGraceMs ?? ORPHAN_GRACE_MS;
+  if (!Number.isSafeInteger(grace) || grace < 0) throw invalidInput("search", "range");
+  const now = o.now ?? Date.now;
   const pageSize = o.pageSize ?? SEARCH_INDEX_PAGE_SIZE;
   if (!Number.isSafeInteger(pageSize) || pageSize < 512 || pageSize > 1 << 24) throw invalidInput("length", "range");
   const name = o.name;
@@ -137,7 +162,7 @@ export function persistentEncryptedIndex(o: {
   const lock = o.lock === undefined ? platformLock() : o.lock;
   const exclusive = lock !== null;
   // Without a shared lock, this instance's own calls still run one at a time (a save never interleaves with its own
-  // other save, load or destroy: they share `owned`, `loaded` and `state`).
+  // other save, load or destroy: they share `owned` and `state`).
   let queue: Promise<unknown> = Promise.resolve();
   const locked_ = <T>(f: () => Promise<T>): Promise<T> => {
     if (lock) return lock(name, f);
@@ -145,9 +170,8 @@ export function persistentEncryptedIndex(o: {
     queue = r.catch(() => undefined);
     return r;
   };
-  /** Without a lock: the blobs this store wrote (it alone may reuse them) and those of manifests it loaded. */
+  /** Without a lock: the blobs this store wrote (it alone removes them before the age sweep). */
   const owned = new Set<string>();
-  const loaded = new Set<string>();
   const drop = (xs: typeof state) => {
     for (const p of xs) if (!state.includes(p)) zeroize(p.plain);
   };
@@ -156,7 +180,24 @@ export function persistentEncryptedIndex(o: {
   };
   const pageAad = (i: number, ver: number, id: string) => framed(utf8(`${LABEL}:page`), utf8(name), utf8(String(i)), utf8(String(ver)), utf8(id));
   const manifestAad = framed(utf8(`${LABEL}:manifest`), utf8(name));
+  const legacyPrefix = `${name}.legacy.`;
+  const legacyMarker = (f: string) => legacyPrefix + f.slice(name.length + 2);
+  const legacyAad = (f: string) => framed(utf8(`${LABEL}:legacy`), utf8(f));
   const blob = (i: number, ver: number, id: string) => `${name}.p${i}.${ver}.${id}`;
+  /** A new page id: the writer's clock (12 hex digits of ms) and 64 random bits. */
+  const newId = () => `${Math.max(0, Math.floor(now())).toString(16).padStart(12, "0").slice(-12)}-${hex(randomBytes(8))}`;
+  /** The time in a page blob's id (ms), or null: not a page blob of this index, or an id from before ids had one. */
+  const bornAt = (f: string): number | null => {
+    if (!f.startsWith(`${name}.p`)) return null;
+    const m = PAGE_TAIL.exec(f.slice(name.length + 2));
+    return m && m[3] !== undefined ? parseInt(m[3], 16) : null;
+  };
+  /** A page blob of this index with an id from before ids had a time (never swept by age). */
+  const legacyPage = (f: string): boolean => {
+    if (!f.startsWith(`${name}.p`)) return false;
+    const m = PAGE_TAIL.exec(f.slice(name.length + 2));
+    return m !== null && m[3] === undefined;
+  };
 
   const seal = async (key: Uint8Array, plain: Uint8Array, aad: Uint8Array): Promise<Bytes> => {
     const iv = randomBytes(GCM_IV_LENGTH);
@@ -167,11 +208,14 @@ export function persistentEncryptedIndex(o: {
     return aesGcmDecrypt(key, b.subarray(0, GCM_IV_LENGTH), b.subarray(GCM_IV_LENGTH), aad, opts);
   };
 
-  /** The blobs the manifest on disk names (another writer's, published since). Unreadable: refused (nothing removed). */
-  const namedOnDisk = async (): Promise<Set<string>> => {
-    const m = await o.blobs.get(`${name}.m`);
-    if (!m) return new Set();
-    const manifest = JSON.parse(fromUtf8(await open(manifestKey, m, manifestAad))) as Manifest;
+  /**
+   * The blobs the manifest on disk names (another writer's, published since). Unreadable, or gone (a `destroy()`
+   * meanwhile): refused, so the cleanup removes nothing (fail-closed: what the live manifest names is unknown).
+   */
+  const namedOnDisk = async (m?: Uint8Array): Promise<Set<string>> => {
+    const bytes = m ?? (await o.blobs.get(`${name}.m`));
+    if (!bytes) throw decryptFailed({ stage: "search" });
+    const manifest = JSON.parse(fromUtf8(await open(manifestKey, bytes, manifestAad))) as Manifest;
     if (!Array.isArray(manifest.pages)) throw decryptFailed({ stage: "search" });
     return new Set(manifest.pages.map((p, i) => blob(i, p.ver, p.id)));
   };
@@ -206,9 +250,8 @@ export function persistentEncryptedIndex(o: {
           throw e;
         }
         for (const p of state) zeroize(p.plain);
-        // Without a lock, pages another writer wrote are never reused (only it knows when it removes them).
+        // Without a lock, no page is reused (see the module comment): only the versions are kept.
         state = exclusive ? next : (drop(next), []);
-        if (!exclusive) next.forEach((p, i) => loaded.add(blob(i, p.ver, p.id)));
         known = hex(sha256(m));
         return image;
       }),
@@ -222,6 +265,17 @@ export function persistentEncryptedIndex(o: {
           for (const p of state) zeroize(p.plain);
           state = [];
         }
+        // Without a lock: the pages with an id from before ids had a time that the manifest this save replaces names
+        // (no age to sweep them by). No save of this build writes one and, without a lock, none reuses one: removed
+        // once superseded. Best effort: a manifest that does not open leaves them.
+        const legacy = new Set<string>();
+        if (!exclusive && cur) {
+          try {
+            for (const f of await namedOnDisk(cur)) if (legacyPage(f)) legacy.add(f);
+          } catch {
+            // nothing known of it: nothing removed for it
+          }
+        }
         live();
         const n = Math.ceil(image.length / pageSize);
         const next: typeof state = [];
@@ -231,13 +285,14 @@ export function persistentEncryptedIndex(o: {
             const page = image.subarray(i * pageSize, Math.min(image.length, (i + 1) * pageSize));
             const d = sha256(page);
             const prev = state[i];
-            if (prev && constantTimeEqual(prev.plain, d)) {
+            // Without a lock nothing is reused: every page this save's manifest names is as fresh as the save.
+            if (exclusive && prev && constantTimeEqual(prev.plain, d)) {
               zeroize(d);
               next.push(prev);
               continue;
             }
             const ver = (prev?.ver ?? 0) + 1;
-            const id = hex(randomBytes(8));
+            const id = newId();
             const entry = { ver, id, plain: d, h: "" };
             next.push(entry);
             const b = await seal(pageKey, page, pageAad(i, ver, id));
@@ -252,6 +307,14 @@ export function persistentEncryptedIndex(o: {
           const manifest: Manifest = { v: 1, size: image.length, pageSize, pages: next.map((p) => ({ ver: p.ver, id: p.id, h: p.h })) };
           live();
           const sealed = await seal(manifestKey, utf8(JSON.stringify(manifest)), manifestAad);
+          live();
+          // Persist each cleanup candidate before replacing the manifest that vouches for it. Per-page markers let
+          // unlocked writers record candidates independently; a failed publish still leaves live pages protected.
+          for (const f of legacy) {
+            const marker = await seal(manifestKey, new Uint8Array(0), legacyAad(f));
+            live();
+            await o.blobs.put(legacyMarker(f), marker);
+          }
           live();
           await o.blobs.put(`${name}.m`, sealed);
           // Locked meanwhile (`forget`): the new digests are not kept.
@@ -270,15 +333,43 @@ export function persistentEncryptedIndex(o: {
         try {
           if (exclusive) {
             // Every blob of this index the manifest does not name: the superseded pages, a failed save's, another tab's.
-            for (const f of await o.blobs.list()) if (f.startsWith(`${name}.p`) && !keep.has(f)) await o.blobs.delete(f);
+            const files = await o.blobs.list();
+            for (const f of files) if (f.startsWith(`${name}.p`) && !keep.has(f)) await o.blobs.delete(f);
+            for (const f of files) {
+              if (f.startsWith(legacyPrefix) && !keep.has(`${name}.p${f.slice(legacyPrefix.length)}`)) await o.blobs.delete(f);
+            }
           } else {
-            // Only blobs no other writer may name: written or loaded here, superseded, and not in the manifest on disk.
+            // Fix the age cutoff before reading the live manifest. An unreadable or missing manifest stops cleanup.
+            const t = now();
             const named = await namedOnDisk();
-            for (const f of [...owned, ...loaded]) {
+            // Blobs this store wrote, superseded and not in the manifest on disk: no other writer names them.
+            for (const f of owned) {
               if (keep.has(f) || named.has(f)) continue;
               await o.blobs.delete(f);
               owned.delete(f);
-              loaded.delete(f);
+            }
+            // Then every page blob no manifest names once it is `orphanGraceMs` old (another writer's superseded
+            // ones, a crashed writer's, a failed cleanup's): a page another writer is writing now is fresh and stays
+            // until its manifest names it (every page of a save without a lock is written by that save).
+            for (const f of await o.blobs.list()) {
+              if (f.startsWith(legacyPrefix)) {
+                const page = `${name}.p${f.slice(legacyPrefix.length)}`;
+                if (!legacyPage(page) || keep.has(page) || named.has(page)) continue;
+                try {
+                  const marker = await o.blobs.get(f);
+                  if (!marker) continue;
+                  await open(manifestKey, marker, legacyAad(page));
+                  await o.blobs.delete(page);
+                  await o.blobs.delete(f);
+                } catch {
+                  cleanup = "failed";
+                }
+                continue;
+              }
+              const born = bornAt(f);
+              if (born === null || keep.has(f) || named.has(f) || t - born < grace) continue;
+              await o.blobs.delete(f);
+              owned.delete(f);
             }
           }
         } catch {
@@ -297,12 +388,13 @@ export function persistentEncryptedIndex(o: {
 
     destroy: () =>
       locked_(async () => {
-        for (const f of await o.blobs.list()) if (f === `${name}.m` || f.startsWith(`${name}.p`)) await o.blobs.delete(f);
+        const files = await o.blobs.list();
+        for (const f of files) if (f === `${name}.m` || f.startsWith(`${name}.p`)) await o.blobs.delete(f);
+        for (const f of files) if (f.startsWith(legacyPrefix)) await o.blobs.delete(f);
         for (const p of state) zeroize(p.plain);
         state = [];
         known = null;
         owned.clear();
-        loaded.clear();
       }),
   };
 }

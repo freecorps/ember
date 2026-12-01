@@ -162,13 +162,31 @@ shared rules it refuses what clients refuse (an insider with only a role cannot 
 replaces the client's verification: a reset taken through the veto window below still needs `acceptReset`, and after
 a signed `pq-hybrid` → `classic` the server takes classic links a pinned client withholds until `acceptPolicyChange`. An org `recovery_reset` needs a strict
 majority of the replaced generation's admins among its signers; for an org that lost every admin key, the install can
-opt into a veto window (`config: { orgResetWithoutQuorum: { delayMs } }`, at least 1 hour: the reset waits, an admin
-of Better Auth (not pending removal) who is also an admin of the chain vetoes with `E2ee.vetoOrgReset`, any signed link cancels it, the same link appended after the window is taken;
-clients still need `acceptReset`). Limit: the veto passes the Better Auth role gate, which the reset's owner controls,
-so an owner who first demotes every chain admin can let the window pass; enable the valve only where owners are
-trusted with that (a veto signed by a chain admin's key, independent of Better Auth, is a follow-up). A user's own `recovery_reset` is off by default (`config: { allowUserRecoveryReset: true }` plus
-`new E2ee(..., { recentAuth: (ctx) => … })`). User chains are capped (`config: { limits: { userLinks, linkBody } }`,
-defaults 4096 links and 16 KiB per link body). Chains, grants, keyboxes and devices are served in pages
+opt into a veto window (`config: { orgResetWithoutQuorum: { delayMs } }`, at least 1 hour: the reset waits, a chain
+admin vetoes it, any signed link cancels it, the same link appended after the window is taken; clients still need
+`acceptReset`). The veto and the cancelling link do not depend on Better Auth, whose roles the reset's owner controls:
+
+```ts
+import { signResetVeto } from "@freecorps/ember-e2ee/sigchain";
+// A chain admin (or whoever holds the org root key), demoted or even removed in Better Auth: reads the held reset...
+const p = await client.query(api.e2ee.pendingReset, {});          // E2ee.orgPendingReset(ctx): signed-in only
+// null: no reset held (none, or already vetoed or cancelled): nothing to sign.
+if (p) {
+  // ...and signs a veto over its hash with their Master Identity Key (its own signing context, never a link's).
+  const veto = signResetVeto({ orgId: p.orgId, chainGen: p.chainGen, resetHash: p.hash, time: Date.now(), signer });
+  await client.mutation(api.e2ee.vetoReset, { veto });             // E2ee.vetoOrgReset(ctx, veto): no role needed
+}
+```
+
+A vetoed reset is remembered (`vetoed_resets`) and the same link is refused for good (`E2eeForbidden { reason:
+"vetoed" }`). While a reset is held, a chain admin's OWN `add_member_key` (their own member key, never a re-admission
+after `remove_member`) signed by their OWN Master Identity Key is taken without any Better Auth role (and cancels the
+reset); every other link (policy, admins, other members, epochs) keeps the role and pending-revocation gate. `E2ee.vetoOrgReset(ctx)`
+without a veto is the role-gated path (an admin of Better Auth and of the chain). The quorum counts one vote per
+distinct key (`keyId`): two admin ids sharing one Master Identity Key are one vote. A user's own `recovery_reset` is off by default (`config: { allowUserRecoveryReset: true }` plus
+`new E2ee(..., { recentAuth: (ctx) => … })`). Chains are capped (`config: { limits: { userLinks, linkBody, orgLinks } }`:
+4096 links per user across generations, 16 KiB per link body, 8192 links per generation of an org chain, with or
+without Key Transparency). Chains, grants, keyboxes and devices are served in pages
 (`collectSigchainPages`), never truncated. A keybox row and a keybox page cursor name the chain generation
 (`chainGen`): a row sealed in another generation than the current one (a batch from before an org reset) or a cursor
 issued in one is `E2eeConflict { what: "generation" }` (re-verify the chain, seal again / page again from the start).
@@ -176,7 +194,21 @@ issued in one is `E2eeConflict { what: "generation" }` (re-verify the chain, sea
 User, org and device ids are at most `MAX_ID_BYTES` (128) UTF-8 bytes: the codec bounds them so a reset naming every
 admin fits a link. Better Auth's default ids (32 characters) fit; a custom `advanced.database.generateId` must stay
 within it, or onboarding fails with `E2eeInvalidInput { what: "id" }` (`signLink`) or `E2eeBadRequest { what: "id" }`
-(the `E2ee` helper).
+(the `E2ee` helper). The same bound holds outside the chains: a grant's `org`, grantor and `user`/`org` target, a
+keybox's org and `user` recipient, a `ScopeRef`'s `orgId` (same wire encoding as before: nothing stored changes). Do
+not use an email address as `userId`: one can pass 128 bytes (an RFC 5321 address may be 254).
+
+**History after an org reset.** Keyboxes of an older generation are served on request (`E2ee.myKeyboxes(ctx, {
+chainGen })`, `E2ee.orgLinksOf(ctx, orgId, { chainGen })`). `loadHistoricalKeyboxes` (`/custody`) walks back from the
+verified generation's `replaces`, verifies each older generation and anchors it on that exact head (another history
+is `E2eeSigchainInvalid { linkage }`), and opens its keyboxes into the keyring. They are for READING only:
+`e2eeClient({ historicalGenerations: true })`, or `keyring.resolver({ orgId, chainGen, fallbackOlder: true })` by hand.
+The resolver falls back to an older generation only for a `(scope, epoch)` the current one does not hold, and epochs
+restart at 1 in every generation: a document sealed under epoch 1 of the old generation resolves to the NEW epoch 1
+key and fails to authenticate (no retry). `historicalGenerations` retries each older generation in turn after such a
+failure (or pass that generation's `chainGen` to `keyring.resolver` yourself), and never marks such a document
+`"member"`: one opened with an older generation's Scope Key (`scope-aes-gcm`) is `provenance: "legacy-import"`, and a zero-access one (`hpke-*`) stays `"zero-access"`, like every HPKE document. Its
+blind indexes are checked under the generation that opened it. Sealing always uses the verified generation.
 
 On the client, everything the server serves is verified before use:
 
@@ -275,7 +307,9 @@ await webLocalSlot().save({ userId, umk, device: a.device });
 const local = await webLocalSlot().load(userId, { expect: verified.state }); // checked against the chain
 ```
 
-The Web local slot keeps the item AES-GCM under a non-extractable `CryptoKey`: that stops casual inspection of the
+The Web local slot keeps the item AES-GCM under a non-extractable `CryptoKey` (a `SubtleCrypto` failure while saving
+is `E2eeCryptoFailed { stage: "aead" }`, never the platform's error; checked in a real Chromium, reload included,
+`test/browser/local-slot.browser.test.ts`): that stops casual inspection of the
 storage and exporting the key from JavaScript, **not** a copy of the browser profile (the key's material is stored
 with the IndexedDB data) nor script in the origin (XSS). For protection at rest, unlock from the vault each session or
 wrap the local item under a passkey PRF or a passphrase. A passkey's PRF belongs to its `rpId`, not to an origin:
@@ -339,7 +373,11 @@ may time out and still commit, a replica may lag, the peer's `abort` is not auth
 `{ status: "complete" }` or `{ status: "unknown" }` (keys handed over, decide with `pairedLinkInChain` on a later
 verified state; its `null` means absent only against an honest server whose read follows the commit). On the unlocked
 device, an `append` that rejects means "not confirmed": the app's `append` must time out on its own, should reject only
-on a definitive refusal when it can, and the UI checks the device list after such a failure.
+on a definitive refusal when it can, and the UI checks the device list after such a failure. Durations and counts
+(`ttlMs`, `sessionTtlMs`, `reconcileMs`, `reconcileIntervalMs`, `maxAttempts`, `askIntervalMs`) are positive integers.
+The session deadline is checked by the clock after every wait that may outlive it (a slow `verifiedUser`, an
+encryption): past it, nothing more goes out (no co-signature, no Master Key, no `append`), even before the timer
+fires. `verifiedUser` gets `{ signal }`, aborted when the session ends, and reconciliation never outlives the session.
 
 **Backups** (`@freecorps/ember-e2ee/backup`): `createBackup({ sink, key: { recoveryKey } | { passphrase }, signer,
 userId, schemaVersion, now })`, then `addRows(table, rows)` / `addFile(fileId, bytes)` / `finish()`. AES-256-GCM in
@@ -560,8 +598,14 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   in the Worker checkpoints the index to OPFS as AES-256-GCM pages, each write to a new blob, one writer at a time
   under `navigator.locks` (`fts.openPersistence(key)` after unlock, `fts.checkpoint()` now and then; a reload restores
   it; a checkpoint built with another tokenizer than the index's is refused: backfill). Without `navigator.locks` saves
-  are last-writer-wins and never remove a blob another writer may name. A cleanup that fails after the manifest is
-  published resolves `{ cleanup: "failed" }` (the next save retries). Not detected: the whole disk rolled back to an
+  are last-writer-wins and never remove a blob another writer may name, but they do reclaim orphans: page ids carry the
+  writer's clock, every save writes all its pages anew (none reused, so each is as fresh as the save), removes right
+  away only its own superseded pages, and sweeps every other page blob no manifest names once it is `orphanGraceMs`
+  old (default 10 minutes; another tab's superseded pages, a crashed writer's, a failed cleanup's): a page another tab
+  is writing right now is fresh and stays. That holds only if every save publishes its manifest within
+  `orphanGraceMs` of starting; where that cannot be guaranteed (a very slow disk, a tab frozen mid-save), use Web Locks
+  (`navigator.locks`, or the `lock` option) instead. A manifest read back that does not open (or is gone) removes
+  nothing. A cleanup that fails after the manifest is published resolves `{ cleanup: "failed" }` (the next save retries). Not detected: the whole disk rolled back to an
   older checkpoint. The index then comes back older, and documents deleted since come back in local search until a
   delete reaches it (a complete feed removes only ids of a snapshot it applied in this session; `destroy()` and
   backfill where that matters).
@@ -591,7 +635,12 @@ serveMemoryFts(self, () => sqliteWasmFts(sqlite3InitModule));
   crash: the parked copy is marked in flight before each send and kept until the server answers, the resend's record
   links it, and a restart that finds both drops the copy (one marked without its resend may have run:
   `E2eePolicyRefused { replay }`: an UNKNOWN outcome, the resend may have run; reconcile before calling again, never
-  resend blindly). Another user's records are left alone at load. Pass the client's own `storage`.
+  resend blindly). Another user's records are left alone at load. Pass the client's own `storage`. The same machinery
+  takes a restored mutation whose document id the plugin GENERATED (kept with the record: `e2eeGenId`) and that the
+  server refused for its µs slot (`DocumentExists { slot: true }`: another document holds that microsecond, this id was
+  never written): sealed again under a fresh id (`E2eeClient.resealFreshId`, only as the E2EE identity that sealed it,
+  always sealed whatever the policy allows now). An exact id that exists (`slot` absent: the mutation may have run) and
+  an id the app gave are never retried.
   One that cannot be sealed again (a removed member) is dropped and handed to `onRefused`
   (`E2eePolicyRefused { epoch }`). After a server refusal it did not happen; dropped at LOAD it is an unknown outcome
   (it may have been sent and run, same `mid`, before a crash): reconcile before calling again. A mutation called in this session and refused that way

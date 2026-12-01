@@ -1086,14 +1086,102 @@ export function checkResetShape(link: ParsedLink, e: OrgReset): void {
  */
 export function resetQuorum(admins: ReadonlyMap<string, { readonly masterKey: SignatureKey }>, e: OrgReset, seq = 1): { keys: SignatureKey[]; votes: number; met: boolean } {
   const keys: SignatureKey[] = [];
+  // One vote per distinct Master Identity Key (its `keyId`), not per user id: two admin ids that share one key are
+  // one holder, so one vote. `keys` stays one per approver (signer i + 2 ↔ approver i, checked by the caller).
+  const voters = new Set<string>();
   for (const id of e.approvers) {
     const a = admins.get(id);
     if (!a) throw sigchainInvalid("org", "quorum", seq);
     keys.push(a.masterKey);
+    voters.add(hex(signingKeyId(a.masterKey)));
   }
   const creator = admins.get(e.creatorUserId);
-  const votes = keys.length + (creator && sameKey(creator.masterKey, e.creatorMasterKey) ? 1 : 0);
+  if (creator && sameKey(creator.masterKey, e.creatorMasterKey)) voters.add(hex(signingKeyId(creator.masterKey)));
+  const votes = voters.size;
   return { keys, votes, met: votes * 2 > admins.size };
+}
+
+// ------------------------------------------------------------------------------------- signed reset veto
+
+const VETO_LABEL = "ember-e2ee:v1:org-reset-veto";
+/** The veto's own signing context: a veto signature is never a link signature, nor the reverse. */
+const VETO_CONTEXT = "ember-e2ee:v1:org-reset-veto";
+const VETO: Kind = { struct: [["orgId", "id"], ["chainGen", "u64"], ["resetHash", "hash"], ["time", "u64"], ["signer", SIGNER]] };
+
+/**
+ * A chain admin's veto of an org reset held for the install's veto window (`orgResetWithoutQuorum`): the canonical
+ * encoding (`codec.ts`) of `"ember-e2ee:v1:org-reset-veto" ‖ orgId ‖ chainGen ‖ resetHash ‖ time ‖ signer`, and the
+ * signer's signature over it under the context `"ember-e2ee:v1:org-reset-veto"`. `chainGen` is the generation the
+ * reset would replace (the current one), `resetHash` the held reset's link hash, `signer` the root key or an admin's
+ * Master Identity Key of that generation. It authenticates by the chain alone: no Better Auth role is involved.
+ */
+export type SignedResetVeto = { body: Uint8Array; sig: Uint8Array };
+export type ParsedResetVeto = { orgId: string; chainGen: number; resetHash: Bytes; time: number; signer: LinkSignerRef; body: Bytes; sig: Bytes };
+
+export type SignResetVetoInput = { orgId: string; chainGen: number; resetHash: Uint8Array; time: number; signer: LinkSigner };
+
+/** Signs a veto of the held reset `resetHash` of the org's generation `chainGen` (see `SignedResetVeto`). */
+export function signResetVeto(input: SignResetVetoInput): SignedResetVeto {
+  if (!idFits(input.orgId) || input.orgId.length === 0) throw invalidInput("id", "length");
+  if (!Number.isSafeInteger(input.chainGen) || input.chainGen < 1) throw invalidInput("event", "format");
+  const pub = { suite: input.signer.suite, publicKey: signingPublicKey(input.signer.suite, input.signer.secretKey) };
+  const body = codecGuard(
+    () =>
+      encodeLabeled(VETO_LABEL, VETO, {
+        orgId: input.orgId,
+        chainGen: input.chainGen,
+        resetHash: input.resetHash,
+        time: input.time,
+        signer: { suite: pub.suite, keyId: signingKeyId(pub) },
+      }),
+    () => invalidInput("event", "format"),
+  );
+  return { body, sig: sign(input.signer.suite, input.signer.secretKey, VETO_CONTEXT, body) };
+}
+
+/** Parses a veto (canonical body, a signature of its signer's size). Authenticates nothing. `E2eeSigchainInvalid { format }`. */
+export function parseResetVeto(veto: SignedResetVeto): ParsedResetVeto {
+  const bad = () => sigchainInvalid("org", "format");
+  if (typeof veto !== "object" || veto === null) throw bad();
+  let body: unknown;
+  let sig: unknown;
+  try {
+    body = veto.body;
+    sig = veto.sig;
+  } catch {
+    throw bad();
+  }
+  if (!(body instanceof Uint8Array) || !(sig instanceof Uint8Array)) throw bad();
+  const b = new Uint8Array(body);
+  const h = codecGuard(() => decodeLabeled(VETO_LABEL, VETO, b) as Record<string, unknown>, bad);
+  const signer = h.signer as LinkSignerRef;
+  const orgId = h.orgId as string;
+  const chainGen = h.chainGen as number;
+  if (typeof orgId !== "string" || orgId.length === 0 || !Number.isSafeInteger(chainGen) || chainGen < 1) throw bad();
+  if (sig.length !== signatureLength(signer.suite)) throw bad();
+  return { orgId, chainGen, resetHash: h.resetHash as Bytes, time: h.time as number, signer, body: b, sig: new Uint8Array(sig) };
+}
+
+/**
+ * Verifies a veto against the org's CURRENT generation (`view`: its root key and admins) and the held reset it must
+ * name: the same org (`entity`), generation and reset hash (`linkage`), a signer the chain authorizes (`orgSigner`:
+ * the root key or an admin's Master Identity Key, `unauthorized`), of the suite the policy demands (`suite`), and its
+ * signature (`signature`). Shared by the server (`org.vetoReset`) and any client that checks one. Throws
+ * `E2eeSigchainInvalid`.
+ */
+export function verifyResetVeto(
+  view: Pick<OrgRulesView, "rootKey" | "rootKeyId" | "admins"> & { readonly suite?: SignatureSuite },
+  veto: SignedResetVeto,
+  expected: { orgId: string; chainGen: number; resetHash: Uint8Array },
+): ParsedResetVeto {
+  const v = parseResetVeto(veto);
+  if (v.orgId !== expected.orgId) throw sigchainInvalid("org", "entity");
+  if (v.chainGen !== expected.chainGen || !(expected.resetHash instanceof Uint8Array) || expected.resetHash.length !== HASH_LENGTH || !constantTimeEqual(v.resetHash, expected.resetHash)) throw sigchainInvalid("org", "linkage");
+  const key = orgSigner(view, v.signer.keyId);
+  if (!key || key.suite !== v.signer.suite) throw sigchainInvalid("org", "unauthorized");
+  if (view.suite === "pq-hybrid" && key.suite !== "pq-hybrid") throw sigchainInvalid("org", "suite");
+  if (!verify(key.suite, key.publicKey, VETO_CONTEXT, v.body, v.sig)) throw sigchainInvalid("org", "signature");
+  return v;
 }
 
 /** The client's in-memory state as the rules' view (one view per replay: it reads `s` as it changes). */

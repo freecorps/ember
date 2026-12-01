@@ -678,3 +678,123 @@ describe("no phantom device: the endings once the link may be in the chain", () 
     expect(pairedLinkInChain(r2, p2.u.state())).toEqual(linkRef(added2.link, "user"));
   });
 });
+
+describe("#203: deadlines across slow reads, option ranges, and no reconcile outliving the session", () => {
+  it("options: durations and counts are positive safe integers (E2eeInvalidInput { pairing, range })", async () => {
+    const u = await user();
+    const base = { transport: new Hub().endpoint("ana"), userId: "ana", suite: "classic" as const, verifiedUser: u.state };
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      for (const k of ["ttlMs", "sessionTtlMs", "reconcileMs", "reconcileIntervalMs", "maxAttempts"] as const) {
+        expect(await errorOf(() => startPairing({ ...base, [k]: bad })), `${k}=${bad}`).toMatchObject({ code: "E2eeInvalidInput", data: { what: "pairing", reason: "range" } });
+      }
+    }
+    const n = track(startPairing(base));
+    for (const k of ["sessionTtlMs", "maxAttempts", "askIntervalMs"] as const) {
+      expect(await errorOf(() => joinPairing({ transport: new Hub().endpoint("ana"), userId: "ana", qr: n.qr, umk: u.a.umk, state: u.state(), append: u.append, [k]: 0 })), k).toMatchObject({ code: "E2eeInvalidInput", data: { what: "pairing", reason: "range" } });
+    }
+  });
+
+  it("N: a verifiedUser read that outlives the deadline (the clock passed it, the timer not yet) sends no co-signature and fails expired", async () => {
+    const u = await user();
+    const hub = new Hub();
+    let clock = Date.now();
+    let reads = 0;
+    const verifiedUser = async () => {
+      reads++;
+      clock += 60_000; // the device slept through the deadline while the chain was read
+      return u.state();
+    };
+    const n = track(startPairing({ transport: hub.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser, now: () => clock, sessionTtlMs: 10_000 }));
+    const e = track(joinPairing({ transport: hub.endpoint("ana", "E"), userId: "ana", qr: n.qr, umk: u.a.umk, state: u.state(), append: u.append, askIntervalMs: 10, now: () => clock }));
+    await Promise.all([n.sas, e.sas]);
+    n.confirm(true);
+    e.confirm(true);
+    expect(await errorOf(n.result)).toMatchObject({ code: "E2eePairingFailed", data: { reason: "expired" } });
+    expect(reads).toBe(1);
+    expect(hub.log.filter((x) => x.from === "N" && x.frame.k === "cosig")).toHaveLength(0);
+    // E is told and never appends; the chain is unchanged.
+    expect(await errorOf(e.result)).toMatchObject({ code: "E2eePairingFailed" });
+    expect(u.chain).toHaveLength(2);
+  });
+
+  it("E: past its deadline (by the clock) nothing goes out: no Master Key after the SAS, no append after the co-signature", async () => {
+    const u = await user();
+    const hub = new Hub();
+    let clock = Date.now();
+    const n = track(startPairing({ transport: hub.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser: u.state, sessionTtlMs: 10_000 }));
+    const e = track(joinPairing({ transport: hub.endpoint("ana", "E"), userId: "ana", qr: n.qr, umk: u.a.umk, state: u.state(), append: u.append, askIntervalMs: 10, now: () => clock, sessionTtlMs: 10_000 }));
+    await Promise.all([n.sas, e.sas]);
+    clock += 20_000; // E's session deadline passed (its timer has not fired yet)
+    n.confirm(true);
+    e.confirm(true);
+    expect(await errorOf(e.result)).toMatchObject({ code: "E2eePairingFailed", data: { reason: "expired" } });
+    expect(hub.log.filter((x) => x.from === "E" && x.frame.k === "xfer")).toHaveLength(0);
+    expect(await errorOf(n.result)).toMatchObject({ code: "E2eePairingFailed" });
+    expect(u.chain).toHaveLength(2);
+  });
+
+  it("N: reconcile() is bounded by the clock and ends with the session; a hanging read is told to stop (signal) and never re-awaited", async () => {
+    const u = await user();
+    const hub = new Hub();
+    hub.route = (_f, _t, f) => (f.k === "done" ? null : f);
+    let clock = Date.now();
+    const signals: AbortSignal[] = [];
+    let reads = 0;
+    // The xfer's read answers; every reconciliation read hangs (a stuck network) and records its signal.
+    const verifiedUser = (o?: { signal?: AbortSignal }) => {
+      reads++;
+      if (reads === 1) return u.state();
+      if (o?.signal) signals.push(o.signal);
+      return new Promise<never>(() => undefined);
+    };
+    const held = heldAppend(u);
+    const n = track(startPairing({ transport: hub.endpoint("ana", "N"), userId: "ana", suite: "classic", verifiedUser, now: () => clock, sessionTtlMs: 60_000, reconcileMs: 60_000, reconcileIntervalMs: 10 }));
+    const e = track(joinPairing({ transport: hub.endpoint("ana", "E"), userId: "ana", qr: n.qr, umk: u.a.umk, state: u.state(), append: held.append, askIntervalMs: 10 }));
+    await Promise.all([n.sas, e.sas]);
+    n.confirm(true);
+    e.confirm(true);
+    await vi.waitFor(() => expect(held.calls()).toBe(1), { timeout: 2000, interval: 5 });
+    held.release("commit-then-throw"); // E tells N `append`: N reconciles (the link IS in the chain)
+    await vi.waitFor(() => expect(signals.length).toBe(1), { timeout: 2000, interval: 5 });
+    expect(signals[0]!.aborted).toBe(false);
+    // The session ends (the user gives up): the hanging read is aborted, the result settles at once.
+    n.cancel();
+    const got = await n.result;
+    expect(got.status).toBe("unknown"); // never proven absent: the keys are handed over
+    expect(pairedLinkInChain(got, u.state())).not.toBeNull();
+    expect(signals[0]!.aborted).toBe(true);
+    const after = reads;
+    await settle(100);
+    expect(reads).toBe(after); // no read after the session ended
+
+    // Bounded by the clock: with the window passed by `now()` (its timer far away), one missed read ends it.
+    const u2 = await user();
+    const hub2 = new Hub();
+    hub2.route = (_f, _t, f) => (f.k === "done" ? null : f);
+    let reads2 = 0;
+    const n2 = track(
+      startPairing({
+        transport: hub2.endpoint("ana", "N"),
+        userId: "ana",
+        suite: "classic",
+        verifiedUser: () => {
+          if (++reads2 > 1) clock += 120_000;
+          return u2.state();
+        },
+        now: () => clock,
+        sessionTtlMs: 600_000,
+        reconcileMs: 60_000,
+        reconcileIntervalMs: 10,
+      }),
+    );
+    const e2 = track(joinPairing({ transport: hub2.endpoint("ana", "E"), userId: "ana", qr: n2.qr, umk: u2.a.umk, state: u2.state(), append: () => Promise.reject(new Error("refused")), askIntervalMs: 10 }));
+    await Promise.all([n2.sas, e2.sas]);
+    n2.confirm(true);
+    e2.confirm(true);
+    const t0 = Date.now();
+    const got2 = await n2.result;
+    expect(got2.status).toBe("unknown");
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(reads2).toBe(2);
+  });
+});

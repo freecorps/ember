@@ -10,7 +10,7 @@ import { E2ee, e2eeComponent, E2EE_COMPONENT_LIMITS, E2EE_MIN_RESET_DELAY_MS, ty
 import { generateHpkeKeyPair, generateSigningKeyPair, HPKE_CLASSIC, HPKE_PQ_HYBRID, randomBytes, type SigningKeyPair } from "../../src/crypto/index.ts";
 import { createLinkGrant } from "../../src/grants.ts";
 import { scopePublicKey, newScopeSecret } from "../../src/keys.ts";
-import { linkRef, nextPosition, signingKeyId, signLink, verifyOrgSigchain, type KemKey, type OrgEvent, type SignedLink } from "../../src/sigchain.ts";
+import { linkRef, nextPosition, signingKeyId, signLink, signResetVeto, verifyOrgSigchain, verifyUserSigchain, type KemKey, type OrgEvent, type SignedLink, type UserEvent } from "../../src/sigchain.ts";
 import { append, makeOrg, makeUser, memberKey, pub, signer, type TestOrg, type TestUser } from "../chains.ts";
 
 const ORG = { shard: "org:acme" };
@@ -26,6 +26,8 @@ function makeApp(config: NonNullable<E2eeConfig> = {}) {
     chain: {
       appendOrg: mutationGeneric({ args: { link: v.any() }, handler: (ctx: any, x: any) => e2ee.appendOrgLink(ctx, x.link) }),
       veto: mutationGeneric({ args: {}, handler: (ctx: any) => e2ee.vetoOrgReset(ctx) }),
+      vetoSigned: mutationGeneric({ args: { veto: v.any() }, handler: (ctx: any, x: any) => e2ee.vetoOrgReset(ctx, x.veto) }),
+      pendingReset: queryGeneric({ args: {}, handler: (ctx: any) => e2ee.orgPendingReset(ctx) }),
       orgLinks: queryGeneric({ args: { fromSeq: v.optional(v.number()) }, handler: (ctx: any, x: any) => e2ee.orgLinks(ctx, x.fromSeq ? { fromSeq: x.fromSeq } : {}) }),
       state: queryGeneric({ args: {}, handler: (ctx: any) => ctx.runQuery(c.org.state, { orgId: e2ee.orgId(ctx) }) }),
       appendUser: mutationGeneric({ args: { link: v.any() }, handler: (ctx: any, x: any) => e2ee.appendUserLink(ctx, x.link) }),
@@ -167,6 +169,7 @@ describe("SF2: the server runs the client verifier's org rules on every append",
     ];
     let agreed = 0;
     let taken = 0;
+    const resets = { taken: 0, refused: 0 };
     for (const seed of [1, 2, 3]) {
       const w = await world();
       const rnd = prng(seed);
@@ -176,8 +179,14 @@ describe("SF2: the server runs the client verifier's org rules on every append",
       masters.get("ana")!.classic = w.ana.master;
       const chain: SignedLink[] = [...w.org.chain];
       const adminKeys = new Map<string, SigningKeyPair>([["ana", w.ana.master]]);
+      // The pinned floor: a client that pinned the chain while it was pq-hybrid withholds (never refuses) the classic
+      // links a signed downgrade lets in; the server takes them. When it reaches a link (not withheld), its verdict is
+      // "refused" exactly when the client's is.
+      let floorPin: ReturnType<typeof verifyOrgSigchain>["pin"] | undefined;
       for (let step = 0; step < 45; step++) {
-        const state = verifyOrgSigchain(chain, { orgId: "acme" }).state;
+        const verified = verifyOrgSigchain(chain, { orgId: "acme" });
+        const state = verified.state;
+        if (!floorPin && state.policy.suite === "pq-hybrid") floorPin = verified.pin;
         const epochOf = (scope: string) => state.scopes.get(scope)?.epoch ?? 0;
         const userId = pick(ids);
         const key = (id: string) => masters.get(id)![rnd() < 0.3 ? "pq" : "classic"];
@@ -192,7 +201,8 @@ describe("SF2: the server runs the client verifier's org rules on every append",
             adminRecovery: rnd() < 0.4,
             ...(rnd() < 0.5 ? { recoveryKey: pick(kems) } : {}),
           }),
-          () => ((newAdmin = key(userId)), { type: "add_admin", userId, masterKey: pub(newAdmin) }),
+          // Sometimes with ANOTHER user's key: two admin ids sharing one Master Identity Key (one vote in a reset).
+          () => ((newAdmin = rnd() < 0.2 ? key(pick(ids)) : key(userId)), { type: "add_admin", userId, masterKey: pub(newAdmin) }),
           () => ({ type: "remove_admin", userId }),
           () => ({ type: "add_member_key", userId, userKey: pick(kems), keyVersion: int(0, 3), masterKey: pub(key(userId)) }),
           () => ({ type: "remove_member", userId }),
@@ -209,9 +219,21 @@ describe("SF2: the server runs the client verifier's org rules on every append",
         const r = rnd();
         const by = r < 0.8 ? adminKeys.get(pick([...state.admins.keys()]))! : r < 0.9 ? w.org.root : key(pick(ids));
         const pos = nextPosition(linkRef(chain[chain.length - 1]!, "org"));
-        const link = signLink({ chain: "org", entity: "acme", ...pos, time: step, event, signers: [signer(by)] });
+        // Now and then a second signer (an ordinary org link has exactly one): refused by both.
+        const signers = rnd() < 0.06 ? [signer(by), signer(adminKeys.get(pick([...state.admins.keys()]))!)] : [signer(by)];
+        const link = signLink({ chain: "org", entity: "acme", ...pos, time: step, event, signers });
         const server = await code(w.appendOrg("ana", link));
         const client = verifies([...chain, link]);
+        if (floorPin) {
+          let pinned: string;
+          try {
+            pinned = verifyOrgSigchain([...chain, link], { orgId: "acme", pin: floorPin }).withheldFrom !== undefined ? "withheld" : "ok";
+          } catch {
+            pinned = "refused";
+          }
+          // Withheld (the pin's floor hides a later head): neither a take nor a refusal to compare with the client's.
+          if (pinned !== "withheld") expect(pinned === "refused", `pinned floor, seed ${seed} step ${step}: ${pinned} vs ${client}`).toBe(client !== "ok");
+        }
         const at = `seed ${seed} step ${step} ${event.type}: server ${server}, client ${client}`;
         // Both verdicts explicitly: the client takes it and so does the server, or the client refuses it by a rule
         // and the server refuses it by the shared rule too (`E2eeBadRequest`), never for an unrelated reason.
@@ -229,14 +251,146 @@ describe("SF2: the server runs the client verifier's org rules on every append",
       }
       const served = (await w.as("ana").query(w.api.chain.orgLinks, {}, ORG)) as { links: SignedLink[] };
       expect(verifies(served.links)).toBe("ok");
+      // Resets against this generation: random approvers (admins, duplicate keys, outsiders, wrong keys, missing
+      // signatures), by an owner who may or may not be an admin. The server takes one exactly when the client's
+      // verifier, given the replaced generation (`previous`), finds its quorum; the first one taken ends the seed.
+      const prev = verifyOrgSigchain(chain, { orgId: "acme" });
+      const olga = generateSigningKeyPair("classic");
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const admins = [...prev.state.admins.keys()];
+        const creatorId = rnd() < 0.5 ? "ana" : "olga";
+        const creatorKey = creatorId === "ana" ? w.ana.master : olga;
+        const approvers = [...new Set(Array.from({ length: int(0, admins.length + 1) }, () => (rnd() < 0.1 ? "zed" : pick(admins))))].filter((a) => a !== creatorId);
+        const root2 = generateSigningKeyPair("classic");
+        const approverSigners = approvers.map((a) => signer(rnd() < 0.08 || !adminKeys.has(a) ? generateSigningKeyPair("classic") : adminKeys.get(a)!));
+        // Sometimes only the root and the creator sign (2 signers for a reset that names approvers).
+        const signers = [signer(root2), signer(creatorKey), ...(rnd() < 0.1 ? [] : approverSigners)];
+        const reset = signLink({ chain: "org", entity: "acme", chainGen: 2, seq: 1, prevHash: null, time: attempt, event: { type: "recovery_reset", orgId: "acme", orgRootKey: pub(root2), creatorUserId: creatorId, creatorMasterKey: pub(creatorKey), replaces: linkRef(chain[chain.length - 1]!, "org"), approvers }, signers });
+        const server = await code(w.appendOrg(creatorId, reset));
+        let client = "ok";
+        try {
+          verifyOrgSigchain([reset], { orgId: "acme", pin: prev.pin, acceptReset: { chainGen: 2, rootKeyId: signingKeyId(pub(root2)), verifiedBy: "out-of-band" }, previous: chain });
+        } catch (e) {
+          client = `${(e as { code?: string }).code}:${(e as { data?: { reason?: string } }).data?.reason}`;
+        }
+        const at = `seed ${seed} reset ${attempt} (${approvers.join(",")} by ${creatorId}): server ${server}, client ${client}`;
+        if (client === "ok") expect(server, at).toBe("ok");
+        else {
+          expect(client, at).toMatch(/^E2eeSigchainInvalid:/);
+          expect(server, at).toMatch(/^E2ee(BadRequest|Forbidden):/);
+        }
+        if (server !== "ok") resets.refused++;
+        else {
+          resets.taken++;
+          break;
+        }
+      }
     }
-    // Both sides were exercised: links taken and links refused.
+    // Both sides were exercised: links taken and links refused, resets taken and refused.
+    expect(resets.taken).toBeGreaterThan(0);
+    expect(resets.refused).toBeGreaterThan(3);
     expect(agreed).toBe(3 * 45);
     expect(taken).toBeGreaterThan(10);
     expect(agreed - taken).toBeGreaterThan(10);
     // ~4 s alone (each step re-verifies the whole chain, hybrid links included); minutes of headroom under a full
     // `bun run check`, where every workspace runs at once.
   }, 180_000);
+});
+
+describe("#195: the pinned pq-hybrid floor, client × server", () => {
+  it("after a signed pq-hybrid → classic, the server takes a classic link; a client pinned before withholds it (never refuses it), an unpinned one takes it", async () => {
+    const w = await world();
+    const hy = makeUser("hy", "pq-hybrid");
+    const policy = { type: "set_policy" as const, enabled: true, modules: "all" as const, verificationMode: "tofu-alert" as const, adminRecovery: false };
+    expect(await code(w.appendOrg("ana", append(w.org.chain, "org", "acme", { type: "add_admin", userId: "hy", masterKey: pub(hy.master) }, [signer(w.ana.master)])))).toBe("ok");
+    expect(await code(w.appendOrg("ana", append(w.org.chain, "org", "acme", { ...policy, suite: "pq-hybrid" }, [signer(w.ana.master)])))).toBe("ok");
+    const pin = verifyOrgSigchain(w.org.chain, { orgId: "acme" }).pin;
+    // Under pq-hybrid a classic signer is refused by both sides.
+    const early = append([...w.org.chain], "org", "acme", memberKey(w.ana), [signer(w.ana.master)]);
+    expect(await code(w.appendOrg("ana", early))).toBe('E2eeBadRequest:{"what":"suite"}');
+    expect(() => verifyOrgSigchain([...w.org.chain, early], { orgId: "acme", pin })).toThrow(expect.objectContaining({ data: expect.objectContaining({ reason: "suite" }) }));
+    expect(await code(w.appendOrg("ana", append(w.org.chain, "org", "acme", { ...policy, suite: "classic" }, [signer(hy.master)])))).toBe("ok");
+    const classic = append(w.org.chain, "org", "acme", memberKey(w.ana), [signer(w.ana.master)]);
+    expect(await code(w.appendOrg("ana", classic))).toBe("ok");
+    expect(verifies(w.org.chain)).toBe("ok");
+    const pinned = verifyOrgSigchain(w.org.chain, { orgId: "acme", pin });
+    expect(pinned.status).toBe("policyChanged");
+    expect(pinned.withheldFrom).toBe(linkRef(classic, "org").seq);
+  });
+});
+
+describe("#195: user chains, client × server", () => {
+  it("property: over random user links, the server's append takes a link exactly when verifyUserSigchain does", async () => {
+    const prng = (seed: number) => () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    let taken = 0;
+    let refused = 0;
+    for (const seed of [11, 12, 13]) {
+      const w = await world();
+      const rnd = prng(seed);
+      const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)]!;
+      const id = `u${seed}`;
+      const u = makeUser(id, rnd() < 0.3 ? "pq-hybrid" : "classic");
+      const asU = w.as(id);
+      for (const l of u.chain) expect(await code(asU.mutation(w.api.chain.appendUser, { link: l }, GLOBAL))).toBe("ok");
+      const chain = [...u.chain];
+      let master = u.master;
+      const devices = new Map<string, SigningKeyPair>([[`${id}-phone`, u.device]]);
+      const kem = (suite: string) => ({ kem: suite === "pq-hybrid" ? ("x-wing" as const) : ("x25519" as const), publicKey: generateHpkeKeyPair(suite === "pq-hybrid" ? HPKE_PQ_HYBRID : HPKE_CLASSIC).publicKey });
+      for (let step = 0; step < 30; step++) {
+        const st = verifyUserSigchain(chain, { verificationMode: "tofu-alert", userId: id }).state;
+        const suite = st.masterKey.suite;
+        const deviceIds = [...devices.keys(), "ghost"];
+        let next: { key?: SigningKeyPair; device?: [string, SigningKeyPair] } = {};
+        const steps: (() => { event: UserEvent; signers: SigningKeyPair[] })[] = [
+          () => {
+            const d = generateSigningKeyPair(rnd() < 0.2 ? (suite === "pq-hybrid" ? "classic" : "pq-hybrid") : suite);
+            const deviceId = rnd() < 0.2 ? pick(deviceIds) : `d${step}`;
+            next = { device: [deviceId, d] };
+            // Sometimes without the device's proof of possession, or signed by an old device instead of the master.
+            const phone = devices.get(`${id}-phone`);
+            const signers = rnd() < 0.15 ? [master] : rnd() < 0.1 && phone ? [phone, d] : [master, d];
+            return { event: { type: "add_device", deviceId, signingKey: pub(d) }, signers };
+          },
+          () => ({ event: { type: "revoke_device", deviceId: pick(deviceIds) }, signers: [rnd() < 0.15 ? generateSigningKeyPair(suite) : master] }),
+          () => ({ event: { type: "rotate_user_key", userKey: kem(rnd() < 0.2 ? "classic" : suite), keyVersion: st.userKeyVersion + pick([0, 1, 1, 1, 2]) }, signers: [master] }),
+          () => {
+            const k = generateSigningKeyPair(rnd() < 0.8 ? "pq-hybrid" : "classic");
+            next = { key: k };
+            return { event: { type: "upgrade_pq", masterKey: pub(k), userKey: kem(rnd() < 0.8 ? "pq-hybrid" : "classic"), keyVersion: st.userKeyVersion + pick([1, 1, 2]) }, signers: rnd() < 0.1 ? [master] : [master, k] };
+          },
+        ];
+        const { event, signers } = pick(steps)();
+        const link = signLink({ chain: "user", entity: id, ...nextPosition(linkRef(chain[chain.length - 1]!, "user")), time: step, event, signers: signers.map(signer) });
+        const server = await code(asU.mutation(w.api.chain.appendUser, { link }, GLOBAL));
+        let client = "ok";
+        try {
+          verifyUserSigchain([...chain, link], { verificationMode: "tofu-alert", userId: id });
+        } catch (e) {
+          client = `${(e as { code?: string }).code}:${(e as { data?: { reason?: string } }).data?.reason}`;
+        }
+        const at = `seed ${seed} step ${step} ${event.type}: server ${server}, client ${client}`;
+        if (client === "ok") expect(server, at).toBe("ok");
+        else {
+          expect(client, at).toMatch(/^E2eeSigchainInvalid:/);
+          expect(server, at).toMatch(/^E2eeBadRequest:/);
+        }
+        if (server === "ok") {
+          taken++;
+          chain.push(link);
+          if (event.type === "upgrade_pq") master = next.key!;
+          if (event.type === "add_device") devices.set(next.device![0], next.device![1]);
+          if (event.type === "revoke_device") devices.delete(event.deviceId);
+        } else refused++;
+      }
+    }
+    expect(taken).toBeGreaterThan(10);
+    expect(refused).toBeGreaterThan(10);
+  }, 120_000);
 });
 
 /** ana (creator), carl and dora as chain admins: a quorum is 2 of 3. */
@@ -318,6 +472,134 @@ describe("SF3: an org reset needs a strict majority of the replaced generation's
     const accept = { chainGen: 2, rootKeyId: signingKeyId(pub(last.root2)), verifiedBy: "user-confirmation" as const };
     expect(verifyOrgSigchain([last.link], { orgId: "acme", pin, acceptReset: accept }).chainGen).toBe(2);
     expect(() => verifyOrgSigchain([last.link], { orgId: "acme", pin, acceptReset: accept, previous: w.org.chain })).toThrow(expect.objectContaining({ code: "E2eeSigchainInvalid", data: expect.objectContaining({ reason: "quorum" }) }));
+  });
+});
+
+describe("#195: the veto window does not depend on Better Auth (signed veto, chain admins cancel)", () => {
+  const delayMs = E2EE_MIN_RESET_DELAY_MS;
+  type Pending = { orgId: string; chainGen: number; hash: Uint8Array; by: string; notBefore: number } | null;
+
+  it("an owner demotes / removes every chain admin in Better Auth: a SIGNED veto still lands, and the vetoed link is refused for good", async () => {
+    const w = await threeAdmins({ orgResetWithoutQuorum: { delayMs } });
+    const olga = makeUser("olga");
+    const first = w.resetBy(olga, []);
+    expect((await w.appendOrg("olga", first.link)).pendingUntil).toBe(w.t.now() + delayMs);
+    // Olga (owner) demotes carl and removes dora from the org in Better Auth: the role-gated veto is gone for them.
+    await w.t.seedReplica("auth:member", [{ id: "m-carl", userId: "carl", organizationId: "acme", role: "member" }, { id: "m-dora", delete: true }], ORG);
+    expect(await code(w.as("carl").mutation(w.api.chain.veto, {}, ORG))).toBe('E2eeForbidden:{"reason":"role"}');
+    expect(await code(w.as("dora").mutation(w.api.chain.veto, {}, ORG))).toBe('E2eeForbidden:{"reason":"member"}');
+    // A demoted chain admin still reads what to veto (no admin role needed): the held reset's hash and generation.
+    const pending = (await w.as("dora").query(w.api.chain.pendingReset, {}, ORG)) as Pending;
+    expect(pending).toMatchObject({ orgId: "acme", chainGen: 1, by: "olga" });
+    expect(pending!.hash).toEqual(linkRef(first.link, "org").hash);
+    const veto = (k: SigningKeyPair, o: { orgId?: string; chainGen?: number; resetHash?: Uint8Array } = {}) =>
+      signResetVeto({ orgId: o.orgId ?? "acme", chainGen: o.chainGen ?? 1, resetHash: o.resetHash ?? pending!.hash, time: w.t.now(), signer: signer(k) });
+    const vetoAs = (user: string | null, x: unknown) => (user ? w.as(user) : w.t).mutation(w.api.chain.vetoSigned, { veto: x }, ORG);
+    // Refused: another org, another reset, another generation, a key the chain does not authorize, a forged signature.
+    expect(await code(vetoAs("dora", veto(w.dora.master, { orgId: "globex" })))).toBe('E2eeBadRequest:{"what":"entity"}');
+    expect(await code(vetoAs("dora", veto(w.dora.master, { resetHash: randomBytes(32) })))).toBe('E2eeBadRequest:{"what":"linkage"}');
+    expect(await code(vetoAs("dora", veto(w.dora.master, { chainGen: 2 })))).toBe('E2eeBadRequest:{"what":"linkage"}');
+    expect(await code(vetoAs("olga", veto(olga.master)))).toBe('E2eeBadRequest:{"what":"signature"}');
+    expect(await code(vetoAs("bob", veto(makeUser("bob").master)))).toBe('E2eeBadRequest:{"what":"signature"}');
+    const forged = veto(w.dora.master);
+    forged.sig[0]! ^= 1;
+    expect(await code(vetoAs("dora", forged))).toBe('E2eeBadRequest:{"what":"signature"}');
+    expect(await code(vetoAs("dora", { body: randomBytes(64), sig: forged.sig }))).toBe('E2eeBadRequest:{"what":"format"}');
+    expect(((await w.as("ana").query(w.api.chain.state, {}, ORG)) as { pendingReset: unknown }).pendingReset).not.toBeNull();
+    // dora's real veto, relayed by anyone (the signature is the authorization): the reset is dropped.
+    expect(await vetoAs(null, veto(w.dora.master))).toBe(true);
+    expect(((await w.as("ana").query(w.api.chain.state, {}, ORG)) as { pendingReset: unknown }).pendingReset).toBeNull();
+    expect(await w.as("dora").query(w.api.chain.pendingReset, {}, ORG)).toBeNull();
+    expect(await vetoAs(null, veto(w.dora.master))).toBe(false);
+    // The same reset link again: refused for good, before and after a window would have passed (no fresh window).
+    expect(await code(w.appendOrg("olga", first.link))).toBe('E2eeForbidden:{"reason":"vetoed"}');
+    await w.t.advance(2 * delayMs);
+    expect(await code(w.appendOrg("olga", first.link))).toBe('E2eeForbidden:{"reason":"vetoed"}');
+    expect(((await w.as("ana").query(w.api.chain.state, {}, ORG)) as { head: { chainGen: number } }).head.chainGen).toBe(1);
+    // The root key vetoes too (an org whose admins lost their keys but kept the root's).
+    const second = w.resetBy(olga, []);
+    await w.appendOrg("olga", second.link);
+    const p2 = (await w.as("carl").query(w.api.chain.pendingReset, {}, ORG)) as Pending;
+    expect(await vetoAs("carl", signResetVeto({ orgId: "acme", chainGen: 1, resetHash: p2!.hash, time: 1, signer: signer(w.org.root) }))).toBe(true);
+    expect(await code(w.appendOrg("olga", second.link))).toBe('E2eeForbidden:{"reason":"vetoed"}');
+  });
+
+  it("a demoted (or removed) chain admin cancels the held reset with a link signed by their own key; nobody else bypasses the role", async () => {
+    const w = await threeAdmins({ orgResetWithoutQuorum: { delayMs } });
+    const olga = makeUser("olga");
+    const held = w.resetBy(olga, []);
+    await w.appendOrg("olga", held.link);
+    await w.t.seedReplica("auth:member", [{ id: "m-carl", userId: "carl", organizationId: "acme", role: "member" }, { id: "m-dora", delete: true }], ORG);
+    const state = async () => (await w.as("ana").query(w.api.chain.state, {}, ORG)) as { head: { seq: number }; pendingReset: unknown };
+    const seq0 = (await state()).head.seq;
+    const candidate = (by: SigningKeyPair) => append([...w.org.chain], "org", "acme", memberKey(w.carl), [signer(by)]);
+    // Not a chain admin (bob, a Better Auth member) and not the relayer's own key (carl relaying ana's link): the
+    // Better Auth role applies as before.
+    expect(await code(w.appendOrg("bob", candidate(makeUser("bob").master)))).toBe('E2eeForbidden:{"reason":"role"}');
+    expect(await code(w.appendOrg("carl", candidate(w.ana.master)))).toBe('E2eeForbidden:{"reason":"role"}');
+    // carl's own key, a broken signature: refused by the shared rules (the bypass never skips verification).
+    const broken = candidate(w.carl.master);
+    broken.sigs[0]![5]! ^= 1;
+    expect(await code(w.appendOrg("carl", broken))).toBe('E2eeBadRequest:{"what":"signature"}');
+    // Only his OWN member key passes without the role: nothing that changes anyone's authority (policy, admins, other
+    // members, epochs) does, even signed by his own chain-admin key (#206 review: the base's role gate stays).
+    const sec = newScopeSecret();
+    const others: OrgEvent[] = [
+      { type: "set_policy", enabled: false, modules: "all", suite: "classic", verificationMode: "tofu-alert", adminRecovery: true },
+      { type: "add_admin", userId: "mallory", masterKey: pub(makeUser("mallory").master) },
+      { type: "remove_admin", userId: "ana" },
+      memberKey(w.dora),
+      { type: "remove_member", userId: "ana" },
+      { type: "rotate_org_epoch", epoch: 9, publicKey: scopePublicKey(sec, "x25519", { orgId: "acme", chainGen: 1, scope: "org:acme", epoch: 9 }) },
+    ];
+    for (const ev of others) expect(await code(w.appendOrg("carl", append([...w.org.chain], "org", "acme", ev, [signer(w.carl.master)]))), ev.type).toBe('E2eeForbidden:{"reason":"role"}');
+    expect((await state()).pendingReset).not.toBeNull();
+    // carl (demoted) signs with his own key: taken, the held reset is cancelled.
+    expect(await w.appendOrg("carl", append(w.org.chain, "org", "acme", memberKey(w.carl), [signer(w.carl.master)]))).toMatchObject({ seq: seq0 + 1 });
+    expect((await state()).pendingReset).toBeNull();
+    // With no reset held, the role gate is back: carl (member in Better Auth) can no longer append.
+    expect(await code(w.appendOrg("carl", candidate(w.carl.master)))).toBe('E2eeForbidden:{"reason":"role"}');
+    // dora, removed from the org in Better Auth, cancels the next held reset the same way.
+    await w.appendOrg("olga", w.resetBy(olga, []).link);
+    expect(await w.appendOrg("dora", append(w.org.chain, "org", "acme", memberKey(w.dora), [signer(w.dora.master)]))).toMatchObject({ seq: seq0 + 2 });
+    expect((await state()).pendingReset).toBeNull();
+    // A member the chain removed is never re-admitted that way: ana (owner) signs carl's removal, then a reset is held.
+    expect(await code(w.appendOrg("ana", append(w.org.chain, "org", "acme", { type: "remove_member", userId: "carl" }, [signer(w.ana.master)])))).toBe("ok");
+    await w.appendOrg("olga", w.resetBy(olga, []).link);
+    expect(await code(w.appendOrg("carl", append([...w.org.chain], "org", "acme", memberKey(w.carl, 2), [signer(w.carl.master)])))).toBe('E2eeForbidden:{"reason":"role"}');
+    expect((await state()).pendingReset).not.toBeNull();
+    // What the server stored is a chain the client verifies.
+    expect(verifies(w.org.chain)).toBe("ok");
+  });
+});
+
+describe("#195: the org chain is capped per generation (limits.orgLinks)", () => {
+  it("refuses the link past the cap, with or without Key Transparency; a reset opens a new generation", async () => {
+    expect(E2EE_COMPONENT_LIMITS.orgLinks).toBe(8192);
+    const w = await threeAdmins({ limits: { orgLinks: 4 } });
+    // org_init + 2 add_admin = 3 links; the 4th is the last one taken.
+    expect(await code(w.appendOrg("ana", append(w.org.chain, "org", "acme", memberKey(w.ana), [signer(w.ana.master)])))).toBe("ok");
+    expect(await code(w.appendOrg("ana", append([...w.org.chain], "org", "acme", memberKey(w.carl), [signer(w.ana.master)])))).toBe('E2eeBadRequest:{"what":"links"}');
+    // A reset with its quorum starts generation 2 at seq 1.
+    const { link } = w.resetBy(w.ana, [w.carl]);
+    expect(await w.appendOrg("ana", link)).toMatchObject({ chainGen: 2, seq: 1 });
+  });
+
+  it("at the cap, a reset held without quorum is cancelled by the SIGNED veto (a cancelling link would be past the cap)", async () => {
+    // org_init + 2 add_admin = 3 links: the generation is full.
+    const w = await threeAdmins({ limits: { orgLinks: 3 }, orgResetWithoutQuorum: { delayMs: E2EE_MIN_RESET_DELAY_MS } });
+    const olga = makeUser("olga");
+    const held = w.resetBy(olga, []);
+    expect((await w.appendOrg("olga", held.link)).pendingUntil).toBeDefined();
+    // The cap holds for a cancelling link too (else reset + cancel, again and again, would grow the chain past it).
+    expect(await code(w.appendOrg("carl", append([...w.org.chain], "org", "acme", memberKey(w.carl), [signer(w.carl.master)])))).toBe('E2eeBadRequest:{"what":"links"}');
+    const pending = (await w.as("carl").query(w.api.chain.pendingReset, {}, ORG)) as { hash: Uint8Array } | null;
+    expect(pending).not.toBeNull();
+    // The veto stores no link: a chain admin's signature cancels the reset whatever the chain's length.
+    const veto = signResetVeto({ orgId: "acme", chainGen: 1, resetHash: pending!.hash, time: w.t.now(), signer: signer(w.carl.master) });
+    expect(await w.t.mutation(w.api.chain.vetoSigned, { veto }, ORG)).toBe(true);
+    expect(((await w.as("ana").query(w.api.chain.state, {}, ORG)) as { pendingReset: unknown }).pendingReset).toBeNull();
+    expect(await code(w.appendOrg("olga", held.link))).toBe('E2eeForbidden:{"reason":"vetoed"}');
   });
 });
 

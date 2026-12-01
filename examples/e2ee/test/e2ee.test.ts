@@ -7,6 +7,8 @@ import { createExecutionContext, env, SELF } from "cloudflare:test";
 import { decodeJson, encodeJson, EmberClient } from "@freecorps/ember-client";
 import { idMicros, makeIdMicros } from "@freecorps/ember-server";
 import { e2eeMeta } from "@freecorps/ember-e2ee/client";
+import { signingPublicKey } from "@freecorps/ember-e2ee/crypto";
+import { identityFor, inlineScryptRunner, type ScryptRunner } from "@freecorps/ember-e2ee/custody";
 import { runClientMigration, type E2eeMigrationTransport } from "@freecorps/ember-e2ee/migrations";
 import { afterEach, describe, expect, it } from "vitest";
 import { api } from "../ember/_generated/api";
@@ -20,7 +22,7 @@ const open: EmberClient[] = [];
 afterEach(() => {
   for (const c of open.splice(0)) c.close();
 });
-const dev = (who: Account, o: { now?: () => number } = {}) => {
+const dev = (who: Account, o: { now?: () => number; runner?: ScryptRunner } = {}) => {
   const d = device(who, o);
   open.push(d.client);
   return d;
@@ -46,6 +48,15 @@ async function encryptedOrg(o: { guests?: number } = {}) {
 }
 
 const marker = (s: string) => `${s}-${crypto.randomUUID().slice(0, 8)}`;
+
+/** An org proves it owns `domain`: claims it, publishes the TXT record in the fake DNS (test/dns.ts), verifies it. */
+async function verifiedDomain(me: ReturnType<typeof device>["me"], domain: string): Promise<void> {
+  const rec = await me.claimDomain(domain);
+  expect(rec.name).toBe(`_ember-mail.${domain}`);
+  await fetch("https://dns.test/__txt", { method: "POST", body: JSON.stringify(rec) });
+  await me.verifyDomain(domain);
+}
+const freshDomain = () => `acme-${crypto.randomUUID().slice(0, 8)}.test`;
 const counts = async (shard: string) => {
   const rows = await sql<{ name: string }>(shard, `SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'e2ee$%'`);
   const out: Record<string, number> = {};
@@ -220,21 +231,119 @@ describe("an encrypted org on workerd", () => {
     expect(await dump(a.me.shard)).not.toContain(title);
   });
 
-  it("createOrg interrupted after the links and before the keybox: a half-provisioned error, and a new createOrg is refused (README, Limites)", async () => {
+  it("createOrg is atomic (bootstrapOrg): a refused keybox stores no link either, and createOrg simply runs again", async () => {
     const ana = await signUp("ana");
     const orgId = await organization(ana);
     const a = dev(ana);
     await a.me.onboard({ passphrase: PASSPHRASE });
-    const publish = a.me.publish.bind(a.me);
-    a.me.publish = async () => {
-      a.me.publish = publish;
-      throw new Error("network dropped");
-    };
-    await expect(a.me.createOrg(orgId)).rejects.toThrow(/half-provisioned: 4 of its chain's links are on the server, the creator's keybox is not \(network dropped\)/);
-    // Nothing installed here, and the chain cannot start over (out of the example's scope).
+    // The keybox part of the one call is refused (here: a box the server rejects): the links in that call go with it.
+    const mutation = a.client.mutation.bind(a.client) as unknown as (r: unknown, x: unknown, o?: unknown) => Promise<unknown>;
+    a.client.mutation = ((ref: unknown, args: Record<string, unknown>, o: unknown) => {
+      if (args && Array.isArray(args.links) && Array.isArray(args.boxes)) {
+        a.client.mutation = mutation as typeof a.client.mutation;
+        return mutation(ref, { ...args, boxes: (args.boxes as Record<string, unknown>[]).map((b) => ({ ...b, wrapped: new Uint8Array(0) })) }, o);
+      }
+      return mutation(ref, args, o);
+    }) as unknown as typeof a.client.mutation;
+    await expect(a.me.createOrg(orgId)).rejects.toMatchObject({ code: "E2eeBadRequest" });
     expect(a.me.org).toBeNull();
-    await expect(a.me.createOrg(orgId)).rejects.toThrow();
-    await expect(a.me.createOrg(orgId)).rejects.not.toThrow(/half-provisioned/);
+    expect(await a.client.query(api.e2ee.orgLinks, {}, { shard: `org:${orgId}` as const })).toBeNull();
+    expect(await counts(`org:${orgId}`)).toMatchObject({ "e2ee$org_sigchain": 0, "e2ee$scope_keyboxes": 0 });
+    // Nothing half-made: the same call again creates the org, with its keybox.
+    await a.me.createOrg(orgId);
+    a.me.lock();
+    await a.me.unlock({ passphrase: PASSPHRASE });
+    await a.me.openOrg(orgId, { creatorUserId: ana.id });
+    expect(await counts(`org:${orgId}`)).toMatchObject({ "e2ee$org_sigchain": 4, "e2ee$scope_keyboxes": 1 });
+  });
+
+  it("lock() during an in-flight onboard() or unlock(): nothing adopted, the keyring locked and empty, the secrets zeroized", async () => {
+    // Every buffer zero-filled meanwhile, as it was right before (what a wipe wiped).
+    const wiped: Uint8Array[] = [];
+    const fill = Uint8Array.prototype.fill;
+    const spy = function (this: Uint8Array, ...args: Parameters<Uint8Array["fill"]>) {
+      if (args[0] === 0 && args.length === 1 && this.byteLength > 0 && this.some((x) => x !== 0)) wiped.push(new Uint8Array(this));
+      return fill.apply(this, args);
+    };
+    const ana = await signUp("ana");
+    // onboard: the lock lands once the chain is uploaded, while the vault slots are stored.
+    const a = dev(ana);
+    const mutation = a.client.mutation.bind(a.client) as unknown as (r: unknown, x: unknown, o?: unknown) => Promise<unknown>;
+    a.client.mutation = ((ref: unknown, args: Record<string, unknown>, o: unknown) => {
+      if (args && Array.isArray(args.slots)) a.me.lock();
+      return mutation(ref, args, o);
+    }) as unknown as typeof a.client.mutation;
+    Uint8Array.prototype.fill = spy as typeof fill;
+    try {
+      await expect(a.me.onboard({ passphrase: PASSPHRASE })).rejects.toThrow(/locked/);
+    } finally {
+      Uint8Array.prototype.fill = fill;
+    }
+    expect(a.me.umk).toBeNull();
+    expect(a.me.identity).toBeNull();
+    expect(a.me.device).toBeNull();
+    expect(a.me.e2ee.locked).toBe(true);
+    expect(a.me.e2ee.keyring.size).toBe(0);
+    // The chain it uploaded names the keys that were wiped: the Master Key (it derives that chain) and its master key.
+    const chain = (await a.me.userChain(ana.id)).state;
+    const umk = wiped.find((b) => b.length === 32 && identityFor(b, chain) !== null);
+    expect(umk).toBeDefined();
+    const master = identityFor(umk!, chain)!;
+    expect(wiped.some((b) => b.length === master.master.secretKey.length && b.every((x, i) => x === master.master.secretKey[i]))).toBe(true);
+    // The device's keys too (its signing key is in the chain's add_device).
+    const deviceKeys = [...chain.devices.values()].map((d) => d.signingKey.publicKey);
+    expect(wiped.some((b) => deviceKeys.some((pk) => { try { return signingPublicKey("classic", b).every((x, i) => x === pk[i]); } catch { return false; } }))).toBe(true);
+
+    // unlock on another device: the lock lands while the vault is opened (scrypt): the Master Key never stays.
+    wiped.length = 0;
+    // eslint-disable-next-line prefer-const
+    let b: ReturnType<typeof dev>;
+    b = dev(ana, {
+      runner: async (job) => {
+        const k = await inlineScryptRunner(job);
+        b.me.lock(); // locked while the vault is opened: the key it derives still comes back
+        return k;
+      },
+    });
+    // The slots were stored before the first lock (the mutation ran): the vault opens.
+    Uint8Array.prototype.fill = spy as typeof fill;
+    try {
+      await expect(b.me.unlock({ passphrase: PASSPHRASE })).rejects.toThrow(/locked/);
+    } finally {
+      Uint8Array.prototype.fill = fill;
+    }
+    expect(b.me.umk).toBeNull();
+    expect(b.me.identity).toBeNull();
+    expect(b.me.e2ee.keyring.size).toBe(0);
+    expect(wiped.some((x) => x.length === 32 && x.every((v, i) => v === umk![i]))).toBe(true);
+    // Unlocked for real afterwards (a device without the hook): the same Master Key.
+    const c = dev(ana);
+    await c.me.unlock({ passphrase: PASSPHRASE });
+    expect(c.me.umk).toEqual(umk);
+  });
+
+  it("lock() while the chain is uploading: the vault slots still go (the account stays unlockable), nothing adopted", async () => {
+    const cy = await signUp("cy");
+    const a = dev(cy);
+    const mutation = a.client.mutation.bind(a.client) as unknown as (r: unknown, x: unknown, o?: unknown) => Promise<unknown>;
+    const sent: string[] = [];
+    a.client.mutation = ((ref: unknown, args: Record<string, unknown>, o: unknown) => {
+      // Locked as the FIRST link goes out.
+      if (args && "link" in args && sent.length === 0) a.me.lock();
+      sent.push(args && Array.isArray(args.slots) ? "slots" : "link");
+      return mutation(ref, args, o);
+    }) as unknown as typeof a.client.mutation;
+    await expect(a.me.onboard({ passphrase: PASSPHRASE })).rejects.toThrow(/locked/);
+    // Every link, then the slots: an account published without them could never be unlocked.
+    expect(sent).toEqual(["link", "link", "slots"]);
+    expect(a.me.umk).toBeNull();
+    expect(a.me.identity).toBeNull();
+    expect(a.me.device).toBeNull();
+    expect(a.me.e2ee.keyring.size).toBe(0);
+    // Another device opens the vault with the passphrase.
+    const b = dev(cy);
+    await b.me.unlock({ passphrase: PASSPHRASE });
+    expect(b.me.identity).not.toBeNull();
   });
 
   it("refreshOrg tells the plugin a weakening is confirmed only when the user confirmed it in that call", async () => {
@@ -313,7 +422,9 @@ describe("an encrypted org on workerd", () => {
   it("zero-access email intake: sealed to the org's public key before anything is stored; members open it", async () => {
     const w = await encryptedOrg();
     const mailbox = `support-${crypto.randomUUID().slice(0, 6)}`;
-    const address = `${mailbox}@acme.test`;
+    const domain = freshDomain();
+    const address = `${mailbox}@${domain}`;
+    await verifiedDomain(w.a.me, domain);
     await w.a.me.connectMailbox(mailbox, address);
     // Bob (a member, not an admin) cannot connect a mailbox.
     await expect(w.b.me.connectMailbox(`x-${mailbox}`, `x-${address}`)).rejects.toThrow();
@@ -371,7 +482,9 @@ describe("an encrypted org on workerd", () => {
   it("the inbox pages: 31 threads all reach the member (the component pages 30 at a time)", async () => {
     const w = await encryptedOrg();
     const mailbox = `paged-${crypto.randomUUID().slice(0, 6)}`;
-    const address = `${mailbox}@acme.test`;
+    const domain = freshDomain();
+    const address = `${mailbox}@${domain}`;
+    await verifiedDomain(w.a.me, domain);
     await w.a.me.connectMailbox(mailbox, address);
     for (let i = 0; i < 31; i++) {
       const raw = [`From: Hank <hank${i}@globex.test>`, `To: ${address}`, `Subject: thread ${i}`, `Message-ID: <${crypto.randomUUID()}@globex.test>`, "Content-Type: text/plain; charset=utf-8", "", `body ${i}`, ""].join("\r\n");
@@ -381,6 +494,53 @@ describe("an encrypted org on workerd", () => {
     }
     const inbox = await w.b.me.inbox(mailbox);
     expect(inbox.map((m) => m.subject).sort()).toEqual(Array.from({ length: 31 }, (_, i) => `thread ${i}`).sort());
+  });
+
+  it("a zero-access mailbox needs a domain the org proved it owns, the org scope's CURRENT key, and a name no other org holds", async () => {
+    const w = await encryptedOrg();
+    const domain = freshDomain();
+    const code = async (p: Promise<unknown>) => {
+      try {
+        await p;
+        return "ok";
+      } catch (e) {
+        return (e as { code?: string }).code ?? String(e);
+      }
+    };
+    // No claim, a claim without its TXT record, a TXT record with another value: not verified, nothing connected.
+    expect(await code(w.a.me.connectMailbox("sales", `sales@${domain}`))).toBe("DomainUnverified");
+    const rec = await w.a.me.claimDomain(domain);
+    expect(await code(w.a.me.verifyDomain(domain))).toBe("DomainUnverified");
+    await fetch("https://dns.test/__txt", { method: "POST", body: JSON.stringify({ name: rec.name, value: "ember-mail-verify=not-the-token" }) });
+    expect(await code(w.a.me.verifyDomain(domain))).toBe("DomainUnverified");
+    // Bob is a member, not an admin: he claims nothing.
+    expect(await code(w.b.me.claimDomain(freshDomain()))).toBe("NotOrgAdmin");
+    await fetch("https://dns.test/__txt", { method: "POST", body: JSON.stringify(rec) });
+    await w.a.me.verifyDomain(domain);
+    // A key that is not the org scope's current one (made up, or of another epoch) is refused before anything is written.
+    const org = w.a.me.org!;
+    const k = org.state.scopes.get(w.shard)!;
+    const bogus = new Uint8Array(32).fill(9);
+    expect(await code(w.a.client.action(api.mail.connect, { orgId: w.orgId, name: "sales", address: `sales@${domain}`, epoch: k.epoch, wkm: "hpke-x25519", publicKey: bogus }))).toBe("KeyMismatch");
+    expect(await code(w.a.client.action(api.mail.connect, { orgId: w.orgId, name: "sales", address: `sales@${domain}`, epoch: k.epoch + 1, wkm: "hpke-x25519", publicKey: k.epochs.get(k.epoch)!.publicKey }))).toBe("KeyMismatch");
+    expect(await code(w.a.client.action(api.mail.connect, { orgId: w.orgId, name: "sales", address: `sales@${domain}`, epoch: k.epoch, wkm: "hpke-x25519-mlkem768", publicKey: k.epochs.get(k.epoch)!.publicKey }))).toBe("KeyMismatch");
+    expect(await dump("global:main")).not.toContain(`sales@${domain}`);
+    await w.a.me.connectMailbox("sales", `sales@${domain}`);
+    // Another org: its admin cannot claim this domain, nor connect an address on it, nor take the mailbox name with an
+    // address on a domain of its own (the email component's mailbox is never rewritten for it).
+    const eve = await signUp("eve");
+    const orgId2 = await organization(eve);
+    const e = dev(eve);
+    await e.me.onboard({ passphrase: PASSPHRASE });
+    await e.me.createOrg(orgId2);
+    await e.me.openOrg(orgId2, { creatorUserId: eve.id });
+    expect(await code(e.me.claimDomain(domain))).toBe("DomainTaken");
+    expect(await code(e.me.connectMailbox("sales2", `sales2@${domain}`))).toBe("DomainUnverified");
+    const evil = freshDomain();
+    await verifiedDomain(e.me, evil);
+    expect(await code(e.me.connectMailbox("sales", `sales@${evil}`))).toBe("MailboxTaken");
+    expect(await dump("global:main")).not.toContain(`sales@${evil}`);
+    await e.me.connectMailbox("eve-desk", `desk@${evil}`);
   });
 
   it("mixed search and the .e2ee() toggle: notes in clear, then encrypted by policy, then the old ones migrated", async () => {

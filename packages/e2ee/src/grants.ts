@@ -71,7 +71,7 @@
  * (`stage: "payload"`) after the same work (a payload decryption is attempted even when the wrap fails), so none of
  * them is an oracle for the others.
  */
-import { codecGuard, decodeLabeled, encodeLabeled, HASH_LENGTH, KEM_NAMES, SUITES, type KemKey, type KemName, type Kind } from "./codec.ts";
+import { codecGuard, decodeLabeled, encodeLabeled, HASH_LENGTH, idFits, KEM_NAMES, SUITES, type KemKey, type KemName, type Kind } from "./codec.ts";
 import { GCM_TAG_LENGTH } from "./crypto/aes.ts";
 import { concat, constantTimeEqual, copy, utf8, zeroize, type Bytes } from "./crypto/bytes.ts";
 import { sign, SIGNATURE_SIZES, signingPublicKey, verify, type SignatureSuite } from "./crypto/ed25519.ts";
@@ -137,29 +137,34 @@ const TARGET: Kind = {
   ],
 };
 /** The body without `proof`: the format before PR 7, and what the proof authenticates. */
+// `org` and `grantor.userId` are ids (`id`: at most `MAX_ID_BYTES`, the bound the sigchains name them by); `id` and `str`
+// share one wire encoding, so every grant made before stays readable.
 const GRANT_V0_FIELDS: Array<[string, Kind]> = [
   ["gid", "str"],
-  ["org", "str"],
+  ["org", "id"],
   ["item", ITEM],
   ["kc", "hash"],
   ["target", TARGET],
   ["wrap", "bytes"],
-  ["grantor", { struct: [["userId", "str"], ["suite", { enum: SUITES }], ["keyId", "hash"]] }],
+  ["grantor", { struct: [["userId", "id"], ["suite", { enum: SUITES }], ["keyId", "hash"]] }],
   ["createdAt", "u64"],
   ["expiresAt", { opt: "u64" }],
   ["maxAccesses", { opt: "u64" }],
 ];
 const GRANT_V0: Kind = { struct: GRANT_V0_FIELDS };
 const GRANT: Kind = { struct: [...GRANT_V0_FIELDS, ["proof", "hash"]] };
-const WRAP_AAD: Kind = { struct: [["gid", "str"], ["org", "str"], ["item", ITEM], ["kc", "hash"], ["target", TARGET]] };
+const WRAP_AAD: Kind = { struct: [["gid", "str"], ["org", "id"], ["item", ITEM], ["kc", "hash"], ["target", TARGET]] };
 
 function targetFields(t: GrantTarget): Record<string, unknown> {
   switch (t.kind) {
     case "user":
+      // A user or org target names a chain: within `MAX_ID_BYTES` like the chain itself.
+      if (!idFits(t.userId)) throw invalidInput("id", "length");
       return { kind: "user", id: t.userId, n: t.keyVersion, kem: t.kem };
     case "scope":
       return { kind: "scope", id: t.scope, n: t.epoch };
     case "org":
+      if (!idFits(t.orgId)) throw invalidInput("id", "length");
       return { kind: "org", id: t.orgId, n: t.epoch, kem: t.kem };
     case "link":
       return { kind: "link", id: t.linkId, n: 0, ...(t.scrypt !== undefined ? { scrypt: t.scrypt } : {}) };
@@ -173,12 +178,14 @@ function targetOf(f: Record<string, unknown>): GrantTarget {
   switch (f.kind) {
     case "user":
       if (!kem) throw new Error("kem");
+      if (!idFits(id)) throw new Error("id");
       return { kind: "user", userId: id, keyVersion: n, kem };
     case "scope":
       if (kem) throw new Error("kem");
       return { kind: "scope", scope: id, epoch: n };
     case "org":
       if (!kem) throw new Error("kem");
+      if (!idFits(id)) throw new Error("id");
       return { kind: "org", orgId: id, epoch: n, kem };
     default:
       if (kem || n !== 0) throw new Error("link");
@@ -579,16 +586,20 @@ export function verifyGrant(grant: SignedGrant, o: Pick<OpenGrantInput, "item" |
   return g;
 }
 
+/** Whether the caller's key is the one the grant's target names (kind, id, version / epoch, KEM). */
+function targetMatches(k: OpenGrantInput["key"], t: GrantTarget): boolean {
+  return (
+    (k.kind === "user" && t.kind === "user" && k.userId === t.userId && k.keyVersion === t.keyVersion && k.kem === t.kem) ||
+    (k.kind === "scope" && t.kind === "scope" && k.scope === t.scope && k.epoch === t.epoch) ||
+    (k.kind === "org" && t.kind === "org" && k.orgId === t.orgId && k.epoch === t.epoch && k.kem === t.kem)
+  );
+}
+
 /** Verifies a grant and unwraps its DEK with the target's key (zeroize `dek` when done). */
 export async function openGrant(o: OpenGrantInput): Promise<OpenedGrant> {
   const g = verifyGrant(o.grant, o);
   const k = o.key;
-  const t = g.target;
-  const matches =
-    (k.kind === "user" && t.kind === "user" && k.userId === t.userId && k.keyVersion === t.keyVersion && k.kem === t.kem) ||
-    (k.kind === "scope" && t.kind === "scope" && k.scope === t.scope && k.epoch === t.epoch) ||
-    (k.kind === "org" && t.kind === "org" && k.orgId === t.orgId && k.epoch === t.epoch && k.kem === t.kem);
-  if (!matches) throw grantInvalid("target");
+  if (!targetMatches(k, g.target)) throw grantInvalid("target");
   const aad = wrapAad(WRAP_LABEL, g);
   const failed = () => decryptFailed({ stage: "grant" });
   let dek: Bytes;
@@ -634,6 +645,9 @@ export async function openSharedItem<T extends Record<string, unknown> = Record<
   const want = o.item;
   if (typeof want !== "object" || want === null || typeof want.shard !== "string" || typeof want.table !== "string" || typeof want.docId !== "string") throw invalidInput("grant", "type");
   const item: GrantItem = { shard: want.shard, table: want.table, docId: want.docId };
+  // Required (`OpenGrantInput`): without the verified org nothing binds the grant's org, so no fetch is made.
+  const org = o.verifiedOrg;
+  if (typeof org !== "object" || org === null || typeof org.state !== "object" || org.state === null) throw invalidInput("grant", "type");
   const sameItem = (d: { shard: unknown; table: unknown; docId: unknown } | undefined) => typeof d === "object" && d !== null && d.shard === item.shard && d.table === item.table && d.docId === item.docId;
   const attempts = o.attempts ?? MAX_ATTEMPTS;
   if (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > MAX_ATTEMPTS) throw invalidInput("attempts", "range");
@@ -663,6 +677,9 @@ export async function openSharedItem<T extends Record<string, unknown> = Record<
     // A grant of another item is tampering too, whatever its `kc`: refused now, before the commitment comparison
     // that would otherwise send it into the retries (and end as `E2eeKeyMissing`).
     if (body && !sameItem(body.item)) throw grantInvalid("item");
+    // Likewise a grant of another org, or for another key than the caller's: no retry can change either.
+    if (body && body.org !== org.state.orgId) throw grantInvalid("item");
+    if (body && (typeof o.key !== "object" || o.key === null || !targetMatches(o.key, body.target))) throw grantInvalid("target");
     if (envelope && body) {
       last = { scope: envelope.scope, epoch: envelope.epoch, wkm: envelope.wkm };
       if (constantTimeEqual(body.kc, envelope.kc)) {

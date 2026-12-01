@@ -204,6 +204,12 @@ describe("SF5: openSharedItem opens the item asked for, never another one the se
     expect(opened.fields.body).toBe("what bob may read");
     expect(opened.item).toEqual(msg("msg_01"));
     await rejectsWith(Promise.resolve().then(() => openSharedItem({ ...base, fetch: async () => asked } as never)), "E2eeInvalidInput", { what: "grant", reason: "type" });
+    // `verifiedOrg` is required: a call without it (or a malformed one) is the caller's input error, before any fetch.
+    calls = 0;
+    for (const bad of [undefined, null, {}]) {
+      await rejectsWith(Promise.resolve().then(() => openSharedItem({ ...base, verifiedOrg: bad, item: msg("msg_01"), fetch: async () => (calls++, asked) } as never)), "E2eeInvalidInput", { what: "grant", reason: "type" });
+    }
+    expect(calls).toBe(0);
   });
 });
 

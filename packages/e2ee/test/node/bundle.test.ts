@@ -60,6 +60,8 @@ async function bundle(entry: string) {
  * PR 8: /files 20.3 KiB (sealing, opening, ranges, upload; AES-GCM, HKDF and SHA-256 only, no HPKE or scrypt).
  * Merge of PR 7 into PR 8 (macOS, ceilings kept): /files 21 723 B, /migrations 66 625 B (PR 8's labels in errors.ts;
  *   4.3% left), /offline 11 722 B, /search 30 359 B; the others unchanged.
+ * #206 review: /offline 12 292 B on Linux CI (a restored retry keeps its parked copy across a crash; the plugin's own
+ *   retry is skipped for a replacement): its ceiling 12 KiB -> 12.5 KiB.
  */
 const KiB = 1024;
 const CEILINGS = {
@@ -80,7 +82,7 @@ const CEILINGS = {
   multitab: 41 * KiB,
   migrations: 68 * KiB,
   blindIndex: 14.5 * KiB,
-  offline: 12 * KiB,
+  offline: 12.5 * KiB,
   search: 31 * KiB,
   searchWorker: 22.5 * KiB,
   files: 22.5 * KiB,
