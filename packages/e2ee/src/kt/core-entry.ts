@@ -45,6 +45,7 @@ export {
   type KtProofBundle,
   type KtStepPolicy,
   type KtStepVerdict,
+  type KtStoredEpoch,
   type KtStoredUpdate,
   type KtSubmission,
   type KtSubmittedEpoch,

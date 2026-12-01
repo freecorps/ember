@@ -14,7 +14,8 @@ import { e2eeAuthTriggers } from "../../src/auth.ts";
 import { E2ee, e2eeComponent, E2EE_MIN_RESET_DELAY_MS, type E2eeComponentApi } from "../../src/component.ts";
 import { DurableObject } from "cloudflare:workers";
 import { createReferenceWitness, sqlWitnessStorage, witnessHttpHandler } from "../../src/kt/witness.ts";
-import { KT_IDP_KEYS } from "./kt-fixtures.ts";
+import { KT_IDP_KEYS, KT_WITNESS_KEYS } from "./kt-fixtures.ts";
+import { ktGossipChannel } from "../../src/kt/gossip.ts";
 import { pairingChannel } from "../../src/pairing.ts";
 import { e2eeFileRefValidator } from "../../src/files.ts";
 
@@ -122,7 +123,7 @@ export const functions = {
 };
 
 export const triggers = defineTriggers({ "auth:member": [e2eeAuthTriggers(component)["auth:member"], e2eeAuthTriggers(valveComponent)["auth:member"]] } as never);
-export const app = defineApp({ channels: { "e2ee-pair:*": pairingChannel() } })
+export const app = defineApp({ channels: { "e2ee-pair:*": pairingChannel(), "e2ee-kt:*": ktGossipChannel() } })
   .use(e2eeComponent)
   .use(e2eeComponent, { name: "e2eeKt", config: { allowUserRecoveryReset: true, kt: { batchDelayMs: 20, idpKeys: KT_IDP_KEYS } } })
   .use(e2eeComponent, { name: "e2eeValve", config: { orgResetWithoutQuorum: { delayMs: E2EE_MIN_RESET_DELAY_MS } } });
@@ -134,13 +135,26 @@ export const app = defineApp({ channels: { "e2ee-pair:*": pairingChannel() } })
  */
 export class Witness extends DurableObject {
   private readonly handler: (req: Request) => Promise<Response>;
+  private readonly storage: ReturnType<typeof sqlWitnessStorage>;
+  /** One cosigning handler per witness id (its base path and key). */
+  private readonly cosigning = new Map<string, (req: Request) => Promise<Response>>();
   constructor(ctx: DurableObjectState, env: unknown) {
     super(ctx, env as never);
-    const storage = sqlWitnessStorage(ctx.storage.sql, <T>(fn: () => T) => ctx.storage.transactionSync(fn));
-    this.handler = witnessHttpHandler(createReferenceWitness({ storage, idpKeys: KT_IDP_KEYS }), { allowAnySubmitter: true });
+    this.storage = sqlWitnessStorage(ctx.storage.sql, <T>(fn: () => T) => ctx.storage.transactionSync(fn));
+    this.handler = witnessHttpHandler(createReferenceWitness({ storage: this.storage, idpKeys: KT_IDP_KEYS }), { allowAnySubmitter: true });
   }
+  /** `/cosign/<id>/…`: the same witness with its own key (`KT_WITNESS_KEYS[id]`): cosigned heads, signed policy. */
   override fetch(req: Request): Promise<Response> {
-    return this.handler(req);
+    const m = /^\/cosign\/(w[0-9])\//.exec(new URL(req.url).pathname);
+    if (!m) return this.handler(req);
+    const id = m[1]!;
+    const key = KT_WITNESS_KEYS[id]!;
+    let handler = this.cosigning.get(id);
+    if (!handler) {
+      handler = witnessHttpHandler(createReferenceWitness({ storage: this.storage, idpKeys: KT_IDP_KEYS, witnessId: id, witnessKey: { suite: key.suite, secretKey: key.secretKey } }), { base: `/cosign/${id}`, allowAnySubmitter: true });
+      this.cosigning.set(id, handler);
+    }
+    return handler(req);
   }
 }
 

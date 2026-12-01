@@ -40,7 +40,7 @@ npm install @freecorps/ember-e2ee
 | `@freecorps/ember-e2ee/multitab` | `e2eeMultiTab`: one unlock for every tab of an origin, in RAM (`BroadcastChannel`), and `lock()` in all of them. | ~37 KiB gzip |
 | `@freecorps/ember-e2ee/migrations` | Data migrations (`ember e2ee migrate`): `E2eeMigrations` (the app's functions: zero-access server-side `encrypt`, the client runner's batches, `legacy_import` proofs), `runClientMigration` (`decrypt`, `rekey`, `upgrade-pq`, `reshape-fields`, `reseal-scope`), sealed R2 files. | ~60 KiB gzip |
 | `@freecorps/ember-e2ee/react` | `E2eeProvider`, `useE2ee`, `useE2eePolicy`, `useE2eeShare`, `useE2eeMeta`; TanStack cache purge for `@freecorps/ember-react-query`. | |
-| `@freecorps/ember-e2ee/kt` | Key Transparency for clients: `verifyUserWithKt` / `verifyOrgWithKt` (map proof under a witnessed STH), `httpWitness`, gossip, the formats. | ~45 KiB gzip |
+| `@freecorps/ember-e2ee/kt` | Key Transparency for clients: `verifyUserWithKt` / `verifyOrgWithKt` (map proof under a witnessed STH), `httpWitness` (cosigned heads), `quorumWitness`, gossip (`ktGossipChannel`, `createKtGossip`), the formats. | ~50 KiB gzip |
 | `@freecorps/ember-e2ee/kt/witness` | The reference witness (`createReferenceWitness`, `sqlWitnessStorage` for a Durable Object, `witnessHttpHandler`). | |
 | `@freecorps/ember-e2ee/kt/core` | The log engine over any synchronous store (`MemoryKtLog`, Merkle and SMT blocks). | |
 | `@freecorps/ember-e2ee/component` | Server: `e2eeComponent` (including `vault.*` and, with `config.kt`, `kt.*`) and the app-side `E2ee` helper. | |
@@ -412,6 +412,8 @@ defineApp().use(e2eeComponent, { config: { directoryMode: "replicated", kt: { ba
 
 // App functions serve the proofs (in the org's shard; the directory's log where the directory is written)
 export const orgProof = query({ shard: { org: fromAuth("org") }, args: { fromSize: v.optional(v.number()) }, handler: (ctx, a) => e2ee.ktOrgProof(ctx, a) });
+// ...and the consistency proofs a quorum of witnesses (or gossip) joins two heads with: the org's log, members only
+export const orgConsistency = query({ shard: { org: fromAuth("org") }, args: { from: v.number(), to: v.number() }, handler: (ctx, a) => e2ee.ktOrgConsistency(ctx, a.from, a.to) });
 
 // Client
 import { httpWitness, orgLogId, verifyOrgWithKt } from "@freecorps/ember-e2ee/kt";
@@ -442,8 +444,96 @@ return witnessHttpHandler(w, { base: "/v1", secret: env.EMBER_KT_WITNESS_SECRET 
 - Only your relay submits: `witnessHttpHandler` requires `secret` (or `authorize`), and `kt.submit` sends the secret
   from `ctx.env`. A submission authenticates itself, but the first one for a log id pins its key. Pin the shared
   `users` log's key in advance with `logKeys` (then it is an allowlist); org and per-user logs pin on first use.
-- Clients reach the witness DIRECTLY over TLS (`httpWitness(itsOwnUrl)`), never through a proxy of the app: its
-  `GET /sth` answer is not signed by the witness.
+- Clients reach the witness DIRECTLY over TLS (`httpWitness(itsOwnUrl)`), never through a proxy of the app: a
+  witness without its own key does not sign its `GET /sth` answer. Give it one (`witnessKey`, below) and pin it.
+
+### Phase 2: cosigned heads, several witnesses, gossip, recovery (#195, #203)
+
+```ts
+// The witness with its own key: it cosigns the heads it vouches for and signs its policy (whose `revision` only grows;
+// across restarts with a persistent storage: `sqlWitnessStorage` over the DO's SQLite)
+const w = createReferenceWitness({ storage, idpKeys, witnessId: "w1", witnessKey: { suite: "classic", secretKey } });
+
+// The install: several witnesses, each relayed to on its own (`witnessUrl` alone is the witness "default")
+kt: { idpKeys, witnesses: [
+  { id: "w1", url: "https://w1.example.com/v1", key: w1PublicKey },
+  { id: "w2", url: "https://w2.example.org/v1", key: w2PublicKey, secretEnv: "EMBER_KT_WITNESS_SECRET_W2" },
+] }
+
+// Clients: k of n witnesses, each answer cosigned by its pinned key
+const witness = quorumWitness(
+  [
+    { id: "w1", witness: httpWitness(url1, { witnessKey: w1PublicKey, witnessId: "w1" }), key: w1PublicKey },
+    { id: "w2", witness: httpWitness(url2, { witnessKey: w2PublicKey, witnessId: "w2" }), key: w2PublicKey },
+  ],
+  // This org's log (the app's `orgConsistency` above; `e2ee.ktUserConsistency` serves the directory's)
+  { threshold: 2, getConsistency: (_logId, from, to) => client.query(api.kt.orgConsistency, { from, to }) },
+);
+// ...or the witnesses' cosignatures the server bundles with the proofs (no witness reached): the same pins, saved again
+const c = await verifyOrgWithKt(links, { orgId, pin }, { bundle, logId, ktPin, verificationMode: "strict", cosigners: [{ id: "w1", key: w1PublicKey }, { id: "w2", key: w2PublicKey }], cosigThreshold: 2 });
+save(c.pin, c.ktPin);
+
+// Gossip between members: server channel + client
+// (Default `authorize` permits any signed-in user at the channel layer; pass `authorize` to restrict org logs to org members.)
+// The payload cap (default 8 KiB) fits a classic head with its cosignature (~0.7 KB); a `pq-hybrid` head is ~11 KB,
+// ~22 KB with its cosignature: set the SAME `maxPayloadBytes` on both sides (24 KiB here; at most 64 KiB).
+const maxPayloadBytes = 24 * 1024;
+defineApp({
+  channels: {
+    "e2ee-kt:*": ktGossipChannel({
+      maxPayloadBytes,
+      authorize: (id, ch) => id !== null && (!ch.param.startsWith("org:") || id.claims?.org === ch.param.slice(4)),
+    }),
+  },
+});
+// The org log's channel lives in the org's shard: name it (a client's default shard may be another, or none).
+const g = createKtGossip(client, { logId, shard: `org:${orgId}`, maxPayloadBytes, getSth: () => pinnedSth, getConsistency: (from, to) => client.query(api.kt.orgConsistency, { from, to }), onSplitView: (e) => alertUser(e) });
+// It announces once when created: after each head this client accepts (a new `pinnedSth`), announce again (throttled
+// by `minBroadcastIntervalMs`, 30 s).
+pinnedSth = r.ktPin.sth;
+void g.announce();
+
+// Operator: put blocked entities back in the queue once the configuration is fixed (also the dashboard's "Unblock & retry")
+await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
+```
+
+- A pinned witness's head must carry its cosignature over exactly that STH, at most 10 minutes old
+  (`maxCosigAgeMs`), and its policy must be signed (`KtUnauthenticatedHeadError { cosig }` / `{ policy }`). The relay
+  orders two readings of a witness's policy by `revision`, never by which one landed last.
+- `quorumWitness` trusts the highest head `threshold` witnesses vouch for; ANY witness that equivocates (another STH
+  at a size, another log key, heads whose returned consistency proof fails verification) is `KtSplitViewDetected` at
+  once. Heads with no proof (none served, or not within `timeoutMs`) stay unjoined and can give `KtWitnessRequired
+  { stale }`. Witnesses an epoch or two apart are reconciled by the log's consistency proof (between any two sizes,
+  transitively). The heads that
+  answered are compared first: a conflict is a split view even when fewer than `threshold` answered; fewer answers
+  that agree: fail closed in `strict`. Two members pinned to one key are refused, and `submit` counts a pinned member
+  only through its verified cosignature of that head.
+- With several witnesses the batch publishes only what EVERY one of them would admit under the policies seen at
+  publication (the strictest intersection, after seeing all of them), and one slow witness never holds the relay to
+  the others back. A witness that TIGHTENS its policy after an epoch was published refuses that epoch, and every
+  later one behind it, on each retry: a published epoch is never withdrawn (the log is append-only). `kt.status` shows
+  the refusal and the mismatch. To recover, restore a witness policy that accepts that epoch (it is resent as is) or
+  remove the witness; changing only the install's `kt` config does not release the queue. To avoid it, tighten the
+  install's `kt` config first (the batch stops publishing what the witness would refuse), then the witness once it
+  has admitted the backlog.
+- `kt.unblock` deletes only holds (`kt_blocked`), queues the entities and schedules a batch: the batch checks every
+  step again under the policy of now, so a step still invalid is blocked again, never published. A witness policy that
+  relaxes (an issuer key added, `legacyUntil` extended, ...) retries up to 100 blocked entities by itself.
+- A backlog of any size (thousands of links, hybrid signatures) is relayed in bounded submissions: each epoch records
+  its cost and bytes, so a submission stops before a LATER epoch that does not fit without reading it (the first
+  epoch is always loaded: one that cannot fit even alone is read to say why, then reported as `config`, never sent). Each witness gets
+  submissions under its OWN bounds; the body is measured as sent against its `maxBodyBytes`. An epoch over a
+  witness's (lowered) bounds is reported as `config` (`costPerSubmission`, `maxBodyBytes`, `updatesPerEpoch`,
+  `linksPerUpdate`) in `kt.status`, after the prefix that fits, never POSTed.
+- A pinned witness's cosignature of an idle log's head is refreshed every `kt.cosigRefreshMs` (default 5 minutes, 0:
+  off), normally a minute before the kept one expires, so the bundled cosignatures do not expire while nothing is
+  published (the reference witness never serves one older than `KT_COSIG_SERVE_MAX_MS`, half the clients' max age).
+  A witness that serves one already inside that minute is read again AT its expiry: `kt.proof` may carry none until
+  that read completes. That holds only while refresh is on and the witness answers: with `cosigRefreshMs: 0`, or a
+  witness down past the 10-minute max age, `kt.proof` carries no cosignature and a client verifying with bundled
+  cosignatures alone (no `witness`, as above) fails (`strict`: `KtWitnessRequired`): fetch a new bundle once the
+  relay has fresh cosignatures again, or pass a live `witness` as the fallback. A policy is kept per witness id, URL and pinned key:
+  pinning another key starts over.
 
 ### The install and its witness: one configuration, both sides
 
@@ -473,7 +563,9 @@ agree. `kt.submit` fetches the witness's `GET <base>/policy` and compares; a mis
   step: what it would refuse is never published, only that entity is blocked (`kt.status` lists it; its valid prefix
   is mapped), and the rest of the log goes on. A newer generation takes a blocked entity out (a user's reset with a
   fresh assertion; for an entity never admitted, any later generation). An org's first link of a generation waits
-  until the witness confirms it admitted the creator's key (`GET <base>/entity`). A backlog drains in several
+  until the witness confirms it admitted the creator's key (`GET <base>/entity`); with no witness configured (from
+  the start, or once the operator removes them all) there is no one to confirm it, and it is published as in any
+  install without a witness (clients keep their own witness configuration). A backlog drains in several
   batches, first come first served (generation starts first), each within the engine's limits. The relay retries a
   witness that was down, with backoff, without waiting for another append (also one that answers but not its
   `GET /policy`); a missing secret is a configuration error (`kt.status`: `config` / `secret`), not retried. The

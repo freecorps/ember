@@ -112,7 +112,7 @@ describe("zero-access inbound", () => {
     // The client's own context decides: another expected scope, the envelope under another message id, a file id
     // the envelope does not bind, all refused.
     await expect(openInboundMessage(m, { key: { wkm: "hpke-x25519", secretKey: keys.secretKey }, scope: "mailbox:privacy" })).rejects.toMatchObject({ code: "E2eeInvalidEnvelope" });
-    await expect(openInboundMessage({ ...m, _id: `${m._id.slice(0, -1)}X` }, { key: { wkm: "hpke-x25519", secretKey: keys.secretKey }, scope: "mailbox:support" })).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
+    await expect(openInboundMessage({ ...m, _id: `${m._id.slice(0, -1)}${m._id.endsWith("X") ? "Y" : "X"}` }, { key: { wkm: "hpke-x25519", secretKey: keys.secretKey }, scope: "mailbox:support" })).rejects.toMatchObject({ code: "E2eeDecryptFailed" });
     await expect(openInboundMessage({ ...m, attachments: [] }, { key: { wkm: "hpke-x25519", secretKey: keys.secretKey }, scope: "mailbox:support" })).rejects.toThrow(/files/);
   });
 

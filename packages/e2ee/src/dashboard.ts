@@ -13,6 +13,10 @@
  * `e2eeDashboardSpec(fns, { migrationActions })` marked `destructive` (typed confirmation on protected environments);
  * starting or resuming a job needs the app's `E2eeMigrations` functions (and, client side, the keys), so the app wires
  * those on its own screen: `E2eeMigrations.dashboard(fns)` / `e2eeMigrationsDashboard` below.
+ * Key Transparency: the logs, and the entities a batch blocked (`kt_blocked`: the step the witness would refuse, and
+ * why) with one row action, "Unblock & retry" (`kt.unblock` for that entity, a compare-and-set on the hold shown): it
+ * only puts the entity back in the queue, the batch checks it again under the policy of now (blocked again if still
+ * invalid, never published).
  * Internal: `component.ts` registers the queries and the spec.
  */
 
@@ -197,6 +201,11 @@ export function kt(ctx: Ctx) {
   }));
 }
 
+/** Entities a Key Transparency batch blocked (`kt_blocked`): the hold and its reason. */
+export function ktBlocked(ctx: Ctx) {
+  return rows(ctx, "kt_blocked").map((b) => ({ _id: b._id, logId: b.logId, chain: b.chain, entity: b.entity, chainGen: b.chainGen, seq: b.seq, reason: b.reason, at: b.at }));
+}
+
 /** Migration jobs as stored (see the module notes): never a cursor, a token or a revocation list, only progress. */
 export function migrations(ctx: Ctx) {
   return rows(ctx, "migration_jobs").map((j) => ({
@@ -218,7 +227,10 @@ export function migrations(ctx: Ctx) {
 }
 
 /** Registered dashboard queries (as `component.ts` builds them). */
-export type E2eeDashboardFns = Record<"overview" | "chains" | "scopes" | "directory" | "revocations" | "kt" | "migrations", DashboardQuery>;
+export type E2eeDashboardFns = Record<"overview" | "chains" | "scopes" | "directory" | "revocations" | "kt" | "migrations", DashboardQuery> & {
+  /** The blocked entities (`ktBlocked`): shown on the Key Transparency tab when given. */
+  ktBlocked?: DashboardQuery;
+};
 
 /**
  * A row action of the migration jobs table. `fromRow` maps the function's args to the row's columns; default
@@ -234,7 +246,7 @@ const migrationRowActions = (list: readonly E2eeMigrationAction[], fromRow: Dash
  * by name) added to the migration jobs table as row actions (`fromRow` default `{ name: "name" }`); a destructive one
  * gets the dashboard's typed confirmation on protected environments.
  */
-export function e2eeDashboardSpec(f: E2eeDashboardFns, o: { migrationActions?: readonly E2eeMigrationAction[] } = {}): DashboardSpecInput {
+export function e2eeDashboardSpec(f: E2eeDashboardFns, o: { migrationActions?: readonly E2eeMigrationAction[]; ktUnblock?: DashboardWrite } = {}): DashboardSpecInput {
   return {
     label: "E2EE",
     icon: "shield",
@@ -352,6 +364,39 @@ export function e2eeDashboardSpec(f: E2eeDashboardFns, o: { migrationActions?: r
               { label: "Gate", path: "gate", format: "badge" },
             ],
           },
+          ...(f.ktBlocked
+            ? [
+                {
+                  kind: "table" as const,
+                  id: "blocked",
+                  query: f.ktBlocked,
+                  rowKey: "_id",
+                  columns: [
+                    { label: "Log", path: "logId", format: "code" as const },
+                    { label: "Chain", path: "chain", format: "badge" as const },
+                    { label: "Entity", path: "entity", format: "code" as const },
+                    { label: "Generation", path: "chainGen", format: "number" as const },
+                    { label: "Seq", path: "seq", format: "number" as const },
+                    { label: "Reason", path: "reason", format: "badge" as const },
+                    { label: "Since", path: "at", format: "ago" as const },
+                  ],
+                  ...(o.ktUnblock
+                    ? {
+                        rowActions: [
+                          {
+                            id: "unblock",
+                            label: "Unblock & retry",
+                            fn: o.ktUnblock,
+                            destructive: true,
+                            description: "Puts the entity back in the queue: the next batch checks its step again under the witness's current policy (blocked again if still invalid, never published). Fix the configuration first (IdP keys, legacyUntil).",
+                            fromRow: { logId: "logId", chain: "chain", entity: "entity", expectedChainGen: "chainGen", expectedSeq: "seq" },
+                          },
+                        ],
+                      }
+                    : {}),
+                },
+              ]
+            : []),
         ],
       },
       {

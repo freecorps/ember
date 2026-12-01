@@ -186,7 +186,9 @@ export type KtSupersededReason = (typeof KT_SUPERSEDED_REASONS)[number];
  * `logRoot`; `transition`: a map root that the updates do not produce (or an epoch without updates); `timestamp`: a
  * time that goes back or lies in the future; `proof`: a map or log proof that does not verify; `format`: a malformed
  * submission; `namespace`: an entity outside its log; `limit`: a submission over the witness's bounds; `log`: a log id
- * the witness does not take (not of the install's `directoryMode`, or not in its `logKeys` allowlist).
+ * the witness does not take (not of the install's `directoryMode`, or not in its `logKeys` allowlist); `cosig`: a
+ * witness cosignature missing, signed by another key than the one pinned, over another STH, or too old; `policy`: a
+ * witness policy whose signature (by its pinned key) does not verify, or that is unsigned while a key is pinned.
  */
 export const KT_UNAUTHENTICATED_REASONS = [
   "signature",
@@ -212,6 +214,8 @@ export const KT_UNAUTHENTICATED_REASONS = [
   "namespace",
   "limit",
   "log",
+  "cosig",
+  "policy",
 ] as const;
 export type KtUnauthenticatedReason = (typeof KT_UNAUTHENTICATED_REASONS)[number];
 /**

@@ -73,6 +73,21 @@
  * prove equivocation of old STHs), one row per Master Identity Key admitted for a user (`kt_w_user_keys`, kept: each
  * one costs an assertion or a signed upgrade) and one `jti` per assertion (`kt_w_jtis`, pruned `jtiRetentionMs` after `exp`:
  * a pruned `jti` cannot be replayed, the entity's record already holds that generation).
+ *
+ * ## A witness with its own key (`witnessKey`, #195)
+ * Then it COSIGNS what it vouches for (`WitnessCosig`, sth.ts): the highest STH of a log, on admission (kept with the
+ * log's record) and on read (`GET /sth`, refreshed every `cosigRefreshMs`), so a client that pinned the witness's
+ * public key (`httpWitness(url, { witnessKey })`) trusts the answer by its signature, not by the channel alone (a proxy,
+ * the app's own server, cannot answer for it), and a server can hand clients the witness's word with its proofs
+ * (`KtProofBundle.cosigs`). It signs its policy too (`GET /policy` → `{ policy, witnessId, witnessKey, sig }`), whose
+ * `revision` only grows (`WitnessStorage.policyRevision`; across restarts with a storage that survives them, the SQLite
+ * one's `kt_w_meta`): the install's relay orders two answers by it. A witness without a key answers as before (unsigned, `revision` 0 from an older one).
+ *
+ * ## Several witnesses (`quorumWitness`)
+ * A client asks every witness at once and trusts a head only when `threshold` of them vouch for it (each one's
+ * cosignature checked against its pinned key): one that equivocates (another STH at a size, or a size not consistent
+ * with another's) is `KtSplitViewDetected` at once; honest witnesses one or two epochs apart are reconciled by
+ * consistency proofs from the log (`getConsistency`).
  */
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { idFits } from "../codec.ts";
@@ -82,7 +97,30 @@ import { parseSigchainLink, signingKeyId, type SigchainCheckpoint, type Sigchain
 import { isKtLogIdShape, KT_LIMITS, KT_WITNESS_MAX_BODY_BYTES, ktCheckStep, ktLinkCost, ktPolicyMismatch, ktWitnessPolicy, logNamespace, type KtStepPolicy, type KtSubmission, type KtSubmittedUpdate, type KtWitnessPolicy } from "./core.ts";
 import { emptyFrontier, frontierAppend, frontierRoot, isFrontier, merkleEmptyRoot, verifyMerkleConsistency, type MerkleFrontier } from "./merkle.ts";
 import { decodeSmtProof, isMapEntry, mapEntryHash, mapKey, SMT_EMPTY, smtRootAfter, verifySmtEntry, type MapEntry } from "./smt.ts";
-import { isLogId, isSignedSth, ktLeafHash, sameKey, sameSth, verifySthSignature, type IdpKeys, type SignedSth } from "./sth.ts";
+import {
+  copyCosig,
+  copySth,
+  isLogId,
+  isSignedSth,
+  isSuite,
+  isWitnessCosig,
+  KT_COSIG_MAX_AGE_MS,
+  isWitnessId,
+  ktLeafHash,
+  ktPolicyHash,
+  sameKey,
+  sameSth,
+  signKtPolicy,
+  signWitnessCosig,
+  verifyKtPolicy,
+  verifySthSignature,
+  verifyWitnessCosig,
+  type IdpKeys,
+  type KtSignedPolicy,
+  type SignedSth,
+  type WitnessCosig,
+} from "./sth.ts";
+import { signingPublicKey, type SignatureSuite } from "../crypto/ed25519.ts";
 import type { SignatureKey } from "../codec.ts";
 
 /** What a client (and a log) asks of an independent witness. */
@@ -96,6 +134,15 @@ export interface KeyTransparencyWitness {
   submit(submission: KtSubmission): Promise<SignedSth>;
   /** The witness's configuration, to compare with the install's (`ktPolicyMismatch`). Optional. */
   policy?(): Promise<KtWitnessPolicy>;
+  /**
+   * The policy as published, signed with the witness's key when it has one (`maxBodyBytes`: the HTTP handler's body
+   * limit, published and signed with it). Optional.
+   */
+  signedPolicy?(o?: { maxBodyBytes?: number }): Promise<KtSignedPolicy>;
+  /** `highest` with the witness's cosignature of it (null without a witness key). Optional. */
+  highestCosigned?(logId: string): Promise<{ sth: SignedSth; cosig: WitnessCosig | null } | null>;
+  /** `submit` with the witness's cosignature of the new highest (null without a witness key). Optional. */
+  submitCosigned?(submission: KtSubmission): Promise<{ sth: SignedSth; cosig: WitnessCosig | null }>;
   /**
    * What the witness admitted for an entity: its log, head, and (a user) the `keyId`s of the Master Identity Keys an
    * `org_init` / org reset may name as its creator's (`requireKnownCreator`): the current one, the generation's root,
@@ -128,7 +175,8 @@ const isCheckpoint = (cp: unknown, chain: SigchainName, entity: string): cp is S
 
 // ------------------------------------------------------------------------------------------------ storage
 
-export type WitnessLogRecord = { logId: string; sth: SignedSth; frontier: MerkleFrontier };
+/** A log's record: its highest STH, the frontier, and (a witness with a key) its cosignature at admission. */
+export type WitnessLogRecord = { logId: string; sth: SignedSth; frontier: MerkleFrontier; cosig?: WitnessCosig };
 /**
  * The witness's record of an entity: its head, and for a user the current Master Identity Key and the generation's
  * root. Every key it ever admitted for a user is kept apart, without a ceiling (`WitnessStorage.userKeyHeld`, one row
@@ -176,7 +224,21 @@ export interface WitnessStorage {
   userKeyHeld(userId: string, keyId: Uint8Array): Promise<boolean>;
   root(logId: string, treeSize: number): Promise<WitnessRoot | null>;
   commit(c: WitnessCommit): Promise<boolean>;
+  /**
+   * The policy's revision, atomically: the stored one when `hash` (`ktPolicyHash`) is the stored hash, else the stored
+   * revision + 1 (1 the first time) recorded with `hash` and `now`. Never goes back while that state survives:
+   * `memoryWitnessStorage` only while the same storage object lives (a witness recreated over it, not a process
+   * restart), `sqlWitnessStorage` (`kt_w_meta`) while its database does. Restart-safe ordering needs a persistent
+   * storage that implements it. Optional: without it the revision lives in the witness's memory, its clock (ms) as the
+   * floor on each change, and NOTHING holds across a restart: two changes within one tick leave the revision above the
+   * clock (1000, then 1001), and a restart in that tick, or with a clock that went back, re-issues a lower one (1000),
+   * which the relay ignores (it keeps the higher revision it saw) until the witness publishes a higher one.
+   */
+  policyRevision?(hash: string, now: number): Promise<{ revision: number; issuedAt: number }>;
 }
+
+type PolicyMeta = { hash: string; revision: number; issuedAt: number };
+const nextMeta = (cur: PolicyMeta | null, hash: string, now: number): PolicyMeta => (cur && cur.hash === hash ? cur : { hash, revision: (cur?.revision ?? 0) + 1, issuedAt: now });
 
 const ek = (chain: string, entity: string) => `${chain}\u0000${entity}`;
 
@@ -187,8 +249,13 @@ export function memoryWitnessStorage(): WitnessStorage & { readonly logs: Map<st
   const jtis = new Map<string, number>();
   const roots = new Map<string, WitnessRoot>();
   const userKeys = new Set<string>();
+  let meta: PolicyMeta | null = null;
   return {
     logs,
+    policyRevision: async (hash, now) => {
+      meta = nextMeta(meta, hash, now);
+      return { revision: meta.revision, issuedAt: meta.issuedAt };
+    },
     log: async (id) => logs.get(id) ?? null,
     entity: async (c, e) => entities.get(ek(c, e)) ?? null,
     jtiUsed: async (i, j) => jtis.has(ek(i, j)),
@@ -216,7 +283,7 @@ export interface WitnessSql {
 
 /**
  * Storage over a Durable Object's SQLite: `sqlWitnessStorage(ctx.storage.sql, (fn) => ctx.storage.transactionSync(fn))`.
- * Five tables (`kt_w_*`), created on first use; the commit runs in one synchronous transaction (a Durable Object runs
+ * Six tables (`kt_w_*`, `kt_w_meta` holding the policy's revision), created on first use; the commit runs in one synchronous transaction (a Durable Object runs
  * one at a time, so the reads it compares against are the current rows).
  */
 export function sqlWitnessStorage(sql: WitnessSql, transactionSync: <T>(fn: () => T) => T): WitnessStorage {
@@ -226,6 +293,7 @@ export function sqlWitnessStorage(sql: WitnessSql, transactionSync: <T>(fn: () =
   sql.exec(`CREATE INDEX IF NOT EXISTS kt_w_jtis_exp ON kt_w_jtis (exp)`);
   sql.exec(`CREATE TABLE IF NOT EXISTS kt_w_user_keys (user_id TEXT NOT NULL, key_id TEXT NOT NULL, PRIMARY KEY (user_id, key_id))`);
   sql.exec(`CREATE TABLE IF NOT EXISTS kt_w_roots (log_id TEXT NOT NULL, tree_size INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (log_id, tree_size))`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS kt_w_meta (k TEXT PRIMARY KEY, json TEXT NOT NULL)`);
   const one = (q: string, ...p: unknown[]) => sql.exec(q, ...p).toArray()[0];
   const json = <T>(row: Record<string, unknown> | undefined): T | null => (row ? (decodeJson(row.json as string) as T) : null);
   const entity = (c: string, e: string) => json<WitnessEntityRecord>(one(`SELECT json FROM kt_w_entities WHERE k = ?`, ek(c, e)));
@@ -235,6 +303,12 @@ export function sqlWitnessStorage(sql: WitnessSql, transactionSync: <T>(fn: () =
     jtiUsed: async (i, j) => one(`SELECT 1 AS x FROM kt_w_jtis WHERE k = ?`, ek(i, j)) !== undefined,
     userKeyHeld: async (u, k) => one(`SELECT 1 AS x FROM kt_w_user_keys WHERE user_id = ? AND key_id = ?`, u, hex(k)) !== undefined,
     root: async (id, n) => json<WitnessRoot>(one(`SELECT json FROM kt_w_roots WHERE log_id = ? AND tree_size = ?`, id, n)),
+    policyRevision: async (hash, now) =>
+      transactionSync(() => {
+        const m = nextMeta(json<PolicyMeta>(one(`SELECT json FROM kt_w_meta WHERE k = 'policy'`)), hash, now);
+        sql.exec(`INSERT INTO kt_w_meta (k, json) VALUES ('policy', ?) ON CONFLICT(k) DO UPDATE SET json = excluded.json`, encodeJson(m));
+        return { revision: m.revision, issuedAt: m.issuedAt };
+      }),
     commit: async (c) =>
       transactionSync(() => {
         const cur = one(`SELECT tree_size FROM kt_w_logs WHERE log_id = ?`, c.logId);
@@ -293,6 +367,18 @@ export type ReferenceWitnessOptions = {
    * links (`ktLinkCost`: what bounds the witness's CPU per submission; the install's `costPerSubmission`).
    */
   limits?: { epochs?: number; updatesPerEpoch?: number; linksPerUpdate?: number; costPerSubmission?: number };
+  /** This witness's id in its cosignatures and signed policy (default `"default"`; the install's `kt.witnesses[].id`). */
+  witnessId?: string;
+  /**
+   * The witness's own signing key: with it, it cosigns the STHs it vouches for and signs its policy (see the module
+   * comment). Its public key is what clients (`httpWitness({ witnessKey })`) and the install (`kt.witnessKey`) pin.
+   */
+  witnessKey?: { suite: SignatureSuite; secretKey: Uint8Array };
+  /**
+   * How long a cosignature of an unchanged head is served before a fresh one is signed (default 60 s; capped at
+   * `KT_COSIG_SERVE_MAX_MS`, half of `KT_COSIG_MAX_AGE_MS`: what a client takes keeps that much life left for relays).
+   */
+  cosigRefreshMs?: number;
 };
 
 const WITNESS_LIMITS = { epochs: 64, updatesPerEpoch: 1024, linksPerUpdate: KT_LIMITS.linksPerStep, costPerSubmission: KT_LIMITS.costPerSubmission };
@@ -328,6 +414,49 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
   const requireCreator = o.requireKnownCreator ?? true;
   const skew = o.maxSkewMs ?? 5 * 60 * 1000;
   const jtiRetention = o.jtiRetentionMs ?? 30 * 24 * 60 * 60 * 1000;
+  const witnessId = o.witnessId ?? "default";
+  if (!isWitnessId(witnessId)) throw invalidInput("witness", "format");
+  const wkey = o.witnessKey;
+  const wpub: SignatureKey | undefined = wkey ? { suite: wkey.suite, publicKey: signingPublicKey(wkey.suite, wkey.secretKey) } : undefined;
+  const rawRefresh = o.cosigRefreshMs ?? 60_000;
+  if (!Number.isSafeInteger(rawRefresh) || rawRefresh < 0) throw invalidInput("witness", "range");
+  // Never serve a cached cosignature past half the client max age: a relay that reads it still has at least half of
+  // its life to bundle it and to read the next one before it expires.
+  const refresh = Math.min(rawRefresh, KT_COSIG_SERVE_MAX_MS);
+  // The latest cosignature served per log (a fresh one past `refresh`): one signature per head and interval, not per read.
+  const served = new Map<string, WitnessCosig>();
+  const cosign = (sth: SignedSth, at: number): WitnessCosig => signWitnessCosig(sth, { witnessId, key: wkey!, timestamp: at });
+  function cosigOf(rec: WitnessLogRecord): WitnessCosig | null {
+    if (!wkey) return null;
+    const at = now();
+    const fresh = (c: WitnessCosig | undefined) => c !== undefined && isWitnessCosig(c) && sameKey(c.key, wpub!) && at - c.timestamp < refresh && at >= c.timestamp && verifyWitnessCosig(rec.sth, c, wpub!, { witnessId });
+    const kept = served.get(rec.logId);
+    if (fresh(kept)) return copyCosig(kept!);
+    if (fresh(rec.cosig)) return copyCosig(rec.cosig!);
+    const c = cosign(rec.sth, at);
+    served.set(rec.logId, c);
+    return copyCosig(c);
+  }
+  // The policy's revision: bumped (in storage) when what it states changes; cached by hash between calls.
+  let meta: PolicyMeta | null = null;
+  // The body limit the HTTP handler last published (`signedPolicy({ maxBodyBytes })`): a call without one (`policy()`
+  // in process) states the same, so reads of either kind never flip the hash (and the revision) back and forth.
+  let servedMax: number | undefined;
+  async function published(given?: number): Promise<KtWitnessPolicy> {
+    if (given !== undefined) servedMax = given;
+    const maxBodyBytes = given ?? servedMax;
+    const { revision: _r, issuedAt: _i, ...base } = policy;
+    const p: KtWitnessPolicy = { ...base, idpKeyIds: { ...policy.idpKeyIds }, ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}), revision: 0 };
+    const hash = ktPolicyHash(p, witnessId, wpub);
+    if (!meta || meta.hash !== hash) {
+      const at = now();
+      // A storage without `policyRevision` keeps it in memory, with the clock as a floor: no guarantee across a restart
+      // (see `WitnessStorage.policyRevision`).
+      const r = o.storage.policyRevision ? await o.storage.policyRevision(hash, at) : { revision: Math.max((meta?.revision ?? 0) + 1, at), issuedAt: at };
+      meta = { hash, revision: r.revision, issuedAt: r.issuedAt };
+    }
+    return { ...p, revision: meta.revision, issuedAt: meta.issuedAt };
+  }
   const listed = (logId: string) => o.logKeys !== undefined && Object.prototype.hasOwnProperty.call(o.logKeys, logId);
   const perEntity = (logId: string) => logId !== "users";
   const firstUse = o.firstUse ?? ((logId: string) => (o.logKeys ? perEntity(logId) : true));
@@ -359,7 +488,7 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
     return rec;
   }
 
-  async function admit(sub: KtSubmission): Promise<SignedSth> {
+  async function admit(sub: KtSubmission): Promise<{ sth: SignedSth; cosig: WitnessCosig | null }> {
     const fmt = () => ktUnauthenticated("format");
     if (typeof sub !== "object" || sub === null || !isLogId(sub.logId) || !isSignedSth(sub.sth) || sub.sth.logId !== sub.logId) throw fmt();
     if (!Number.isSafeInteger(sub.fromSize) || sub.fromSize < 0 || !Array.isArray(sub.epochs) || !Array.isArray(sub.consistency)) throw fmt();
@@ -374,7 +503,7 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
     // Not larger than what was accepted: the same statement, an older one, or equivocation.
     if (rec && sth.treeSize <= have) {
       if (sth.treeSize === have) {
-        if (sameSth(sth, rec.sth)) return rec.sth;
+        if (sameSth(sth, rec.sth)) return { sth: rec.sth, cosig: cosigOf(rec) };
         throw ktSplitView("equivocation");
       }
       const r = await o.storage.root(logId, sth.treeSize);
@@ -442,11 +571,13 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
       lastTs = ep.timestamp;
     }
     if (!constantTimeEqual(frontierRoot(frontier), sth.logRoot)) throw ktUnauthenticated("log-root");
+    // Its word on the new head, kept with it (a witness with a key).
+    const cosig = wkey ? cosign(sth, witnessNow) : null;
     const ok = await o.storage.commit({
       logId,
       expectedSize: have,
       entitiesRead: [...t.read.values()].map((r) => ({ chain: r.chain, entity: r.entity, version: r.version })),
-      log: { logId, sth, frontier },
+      log: { logId, sth, frontier, ...(cosig ? { cosig } : {}) },
       entities: [...t.overlay.values()],
       jtis: t.jtis,
       userKeys: [...t.userKeys.values()],
@@ -454,7 +585,8 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
       pruneJtisBefore: witnessNow - jtiRetention,
     });
     if (!ok) throw COMMIT_LOST;
-    return sth;
+    if (cosig) served.set(logId, cosig);
+    return { sth, cosig: cosig ? copyCosig(cosig) : null };
   }
 
   /** One map transition (see the module comment); returns the new map root. */
@@ -558,23 +690,33 @@ export function createReferenceWitness(o: ReferenceWitnessOptions): KeyTranspare
     return newRoot;
   }
 
-  return {
-    async highest(logId) {
-      if (!isLogId(logId)) throw fail("E2eeInvalidInput", { what: "id", reason: "format" });
-      return (await o.storage.log(logId))?.sth ?? null;
-    },
-    async submit(sub) {
-      // A lost compare-and-set (another submission advanced the log, or changed an entity it read): read again and
-      // re-check, twice at most.
-      for (let attempt = 0; ; attempt++) {
-        try {
-          return await admit(sub);
-        } catch (x) {
-          if (x !== COMMIT_LOST || attempt >= 2) throw x === COMMIT_LOST ? ktWitness("stale") : x;
-        }
+  async function submitCosigned(sub: KtSubmission): Promise<{ sth: SignedSth; cosig: WitnessCosig | null }> {
+    // A lost compare-and-set (another submission advanced the log, or changed an entity it read): read again and
+    // re-check, twice at most.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await admit(sub);
+      } catch (x) {
+        if (x !== COMMIT_LOST || attempt >= 2) throw x === COMMIT_LOST ? ktWitness("stale") : x;
       }
+    }
+  }
+  async function highestCosigned(logId: string): Promise<{ sth: SignedSth; cosig: WitnessCosig | null } | null> {
+    if (!isLogId(logId)) throw fail("E2eeInvalidInput", { what: "id", reason: "format" });
+    const rec = await o.storage.log(logId);
+    return rec ? { sth: rec.sth, cosig: cosigOf(rec) } : null;
+  }
+
+  return {
+    highest: async (logId) => (await highestCosigned(logId))?.sth ?? null,
+    highestCosigned,
+    submit: async (sub) => (await submitCosigned(sub)).sth,
+    submitCosigned,
+    policy: () => published(),
+    async signedPolicy(x = {}) {
+      const p = await published(x.maxBodyBytes);
+      return wkey ? signKtPolicy(p, { witnessId, key: wkey }) : { policy: p };
     },
-    policy: async () => ({ ...policy, idpKeyIds: { ...policy.idpKeyIds } }),
     async entity(chain, entity, keyIds = []) {
       if ((chain !== "user" && chain !== "org") || !idFits(entity) || !Array.isArray(keyIds) || keyIds.length > MAX_ASKED_KEYS || !keyIds.every((k) => k instanceof Uint8Array && k.length === 32)) throw fail("E2eeInvalidInput", { what: "id", reason: "format" });
       const r = await o.storage.entity(chain, entity);
@@ -638,19 +780,21 @@ export type WitnessHttpOptions = {
 };
 
 /**
- * Serves a witness over HTTP (in its own Worker / account): `GET <base>/sth?logId=…` → `{ sth }`, `GET <base>/policy`
- * → `{ policy }` (`KtWitnessPolicy`, what `kt.submit` compares with the install's), `GET <base>/entity?chain=…&entity=…`
- * → `{ entity }` (`KtWitnessEntity`: what it admitted, public data), `POST <base>/submit` (an
- * `encodeJson` submission) → `{ ok: true, sth }` or `{ ok: false, code, reason }` (a `Kt*` code; 409 for a split
- * view, 400 otherwise; 401 unauthorized, 413 over `maxBodyBytes`, checked on `content-length` and while streaming).
- * Bodies are Ember's tagged JSON (`encodeJson`: bytes survive).
+ * Serves a witness over HTTP (in its own Worker / account): `GET <base>/sth?logId=…` → `{ sth, cosig? }`, `GET
+ * <base>/policy` → `{ policy, witnessId?, witnessKey?, sig? }` (`KtWitnessPolicy` with its `revision`, signed by a
+ * witness with a key; what `kt.submit` compares with the install's), `GET <base>/entity?chain=…&entity=…` → `{ entity }`
+ * (`KtWitnessEntity`: what it admitted, public data), `POST <base>/submit` (an `encodeJson` submission) → `{ ok: true,
+ * sth, cosig? }` or `{ ok: false, code, reason }` (a `Kt*` code; 409 for a split view, 400 otherwise; 401
+ * unauthorized, 413 over `maxBodyBytes`, checked on `content-length` and while streaming). Bodies are Ember's tagged
+ * JSON (`encodeJson`: bytes survive).
  *
  * A submission authenticates itself, so who sends it does not matter for SAFETY. It matters for availability: the
  * first STH the witness admits for an unlisted log id pins that log's key. So submitting needs `secret` (the
  * install's relay, `kt.submit`, sends it) or `authorize`; without either (and without `allowAnySubmitter`) this throws.
  *
- * `GET <base>/sth` is NOT signed by the witness: a client must reach the witness directly over TLS (its own URL,
- * never a proxy of the app's server, which could answer for it). Co-signed witness heads are a follow-up.
+ * Without a `witnessKey`, `GET <base>/sth` is NOT signed by the witness: a client must reach the witness directly over
+ * TLS (its own URL, never a proxy of the app's server, which could answer for it). With one, every head it serves
+ * carries its cosignature (`cosig`), which a client that pinned the key checks (`httpWitness({ witnessKey })`).
  */
 export function witnessHttpHandler(witness: KeyTransparencyWitness, o: WitnessHttpOptions = {}): (req: Request) => Promise<Response> {
   const base = o.base ?? "";
@@ -672,10 +816,16 @@ export function witnessHttpHandler(witness: KeyTransparencyWitness, o: WitnessHt
     try {
       if (req.method === "GET" && url.pathname === `${base}/sth`) {
         const logId = url.searchParams.get("logId") ?? "";
+        if (witness.highestCosigned) {
+          const r = await witness.highestCosigned(logId);
+          return reply(200, { sth: r?.sth ?? null, ...(r?.cosig ? { cosig: r.cosig } : {}) });
+        }
         return reply(200, { sth: await witness.highest(logId) });
       }
       if (req.method === "GET" && url.pathname === `${base}/policy`) {
-        // The body limit is this handler's: published with the policy, so the install's relay hardens by it (N5).
+        // The body limit is this handler's: published (and signed) with the policy, so the install's relay hardens by
+        // it (N5).
+        if (witness.signedPolicy) return reply(200, await witness.signedPolicy({ maxBodyBytes: maxBody }));
         return reply(200, { policy: witness.policy ? { ...(await witness.policy()), maxBodyBytes: maxBody } : null });
       }
       if (req.method === "GET" && url.pathname === `${base}/entity`) {
@@ -691,8 +841,12 @@ export function witnessHttpHandler(witness: KeyTransparencyWitness, o: WitnessHt
         if (!(await authorized(req))) return reply(401, { ok: false });
         const text = await readCapped(req, maxBody);
         if (text === null) return reply(413, { ok: false, code: "KtUnauthenticatedHeadError", reason: "limit" });
-        const sth = await witness.submit(decodeJson(text) as KtSubmission);
-        return reply(200, { ok: true, sth });
+        const sub = decodeJson(text) as KtSubmission;
+        if (witness.submitCosigned) {
+          const r = await witness.submitCosigned(sub);
+          return reply(200, { ok: true, sth: r.sth, ...(r.cosig ? { cosig: r.cosig } : {}) });
+        }
+        return reply(200, { ok: true, sth: await witness.submit(sub) });
       }
       return reply(404, { ok: false });
     } catch (x) {
@@ -704,14 +858,39 @@ export function witnessHttpHandler(witness: KeyTransparencyWitness, o: WitnessHt
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
+export type HttpWitnessOptions = {
+  fetch?: (input: string, init?: RequestInit) => Promise<Response>;
+  timeoutMs?: number;
+  headers?: Readonly<Record<string, string>>;
+  maxResponseBytes?: number;
+  /**
+   * The witness's public key, pinned (its `createReferenceWitness({ witnessKey })`): every head it serves (`/sth`,
+   * `/submit`) must carry its cosignature over exactly that STH, at most `maxCosigAgeMs` old, and its policy must be
+   * signed by it; else `KtUnauthenticatedHeadError { cosig }` / `{ policy }` (an unsigned answer included).
+   */
+  witnessKey?: SignatureKey;
+  /** The witness's id its cosignatures and policy must name (default: whatever it names). */
+  witnessId?: string;
+  /** Default `KT_COSIG_MAX_AGE_MS`. */
+  maxCosigAgeMs?: number;
+  /** The clock cosignatures are aged by (ms; default `Date.now`). */
+  now?: () => number;
+  /**
+   * Whether a cosignature's time is checked (default true). The install's relay turns it off: it only keeps the
+   * cosignatures (signature and STH checked) for clients, who age them by their own clock.
+   */
+  checkCosigTime?: boolean;
+};
+
 /**
  * A client of a witness served by `witnessHttpHandler`. Any network failure, timeout or unexpected status is
  * `KtWitnessRequired { unavailable }` (what `verifyWithKt` degrades on in `tofu-alert`, and fails closed on in
  * `strict`); a witness's refusal is re-raised with its own code and reason (closed lists, checked by `fail`).
- * `baseUrl` must be `https:` (plain `http:` only to a loopback host): the client trusts the witness's `/sth` answer
- * through the channel alone (no witness signature), and a relay sends its credentials there.
+ * `baseUrl` must be `https:` (plain `http:` only to a loopback host). Without `witnessKey` the client trusts the
+ * witness's `/sth` answer through the channel alone; with it, by the witness's cosignature (see `HttpWitnessOptions`).
+ * An older witness's policy without a `revision` reads as revision 0.
  */
-export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?: RequestInit) => Promise<Response>; timeoutMs?: number; headers?: Readonly<Record<string, string>>; maxResponseBytes?: number } = {}): KeyTransparencyWitness {
+export function httpWitness(baseUrl: string, o: HttpWitnessOptions = {}): KeyTransparencyWitness {
   let u: URL;
   try {
     u = new URL(baseUrl);
@@ -720,10 +899,14 @@ export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?:
   }
   if (u.protocol !== "https:" && u.protocol !== "http:") throw invalidInput("witness", "format");
   if (u.protocol === "http:" && !LOOPBACK.has(u.hostname)) throw invalidInput("witness", "format");
+  if (o.witnessId !== undefined && !isWitnessId(o.witnessId)) throw invalidInput("witness", "format");
   const f = o.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
   const timeout = o.timeoutMs ?? KT_WITNESS_TIMEOUT_MS;
   // Answers are small (an STH, a policy, an entity's head and key ids, an error code): a witness never fills memory.
   const maxResponse = o.maxResponseBytes ?? 256 * 1024;
+  const pinned = o.witnessKey;
+  const clock = o.now ?? (() => Date.now());
+  const maxAge = o.maxCosigAgeMs ?? KT_COSIG_MAX_AGE_MS;
   async function call(path: string, init?: RequestInit): Promise<Record<string, unknown>> {
     let res: Response;
     let text: string | null;
@@ -756,24 +939,52 @@ export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?:
     }
     return b;
   }
+  /** The head and its cosignature as served: checked against the pinned key (a stranger's word is no witness's). */
+  function cosigned(b: Record<string, unknown>): { sth: SignedSth; cosig: WitnessCosig | null } {
+    // A head that is not one: from a pinned witness, an answer that does not authenticate (as a bad cosignature, in
+    // every verification mode); unpinned, an unusable answer (unavailable). A body that does not parse is `call`'s.
+    if (!isSignedSth(b.sth)) throw pinned ? ktUnauthenticated("cosig") : ktWitness("unavailable");
+    const sth = b.sth;
+    if (pinned) {
+      const time = o.checkCosigTime === false ? {} : { now: clock(), maxAgeMs: maxAge };
+      if (!verifyWitnessCosig(sth, b.cosig, pinned, { ...(o.witnessId !== undefined ? { witnessId: o.witnessId } : {}), ...time })) throw ktUnauthenticated("cosig");
+      return { sth, cosig: copyCosig(b.cosig as WitnessCosig) };
+    }
+    return { sth, cosig: isWitnessCosig(b.cosig) ? copyCosig(b.cosig) : null };
+  }
+  async function signedPolicy(): Promise<KtSignedPolicy> {
+    const b = await call(`/policy`);
+    const raw = b.policy;
+    if (pinned) {
+      // A pinned witness's policy is its signed statement, or nothing: never an unsigned or altered one.
+      const sp = { policy: raw, witnessId: b.witnessId, witnessKey: b.witnessKey, sig: b.sig } as KtSignedPolicy;
+      if (!verifyKtPolicy(sp, pinned, o.witnessId !== undefined ? { witnessId: o.witnessId } : {})) throw ktUnauthenticated("policy");
+      if (!isKtWitnessPolicy(raw)) throw ktWitness("unavailable");
+      return { policy: raw, ...(typeof b.witnessId === "string" ? { witnessId: b.witnessId } : {}), witnessKey: pinned, sig: b.sig as Uint8Array };
+    }
+    // An older witness publishes no revision: revision 0 (ordered by the relay's clock, as before).
+    const policy = typeof raw === "object" && raw !== null && (raw as Record<string, unknown>).revision === undefined ? { ...(raw as Record<string, unknown>), revision: 0 } : raw;
+    // A malformed policy is no policy: never kept, never compared as one.
+    if (!isKtWitnessPolicy(policy)) throw ktWitness("unavailable");
+    return { policy };
+  }
   return {
+    async highestCosigned(logId) {
+      const b = await call(`/sth?logId=${encodeURIComponent(logId)}`);
+      return b.sth === null ? null : cosigned(b);
+    },
     async highest(logId) {
       const b = await call(`/sth?logId=${encodeURIComponent(logId)}`);
-      if (b.sth === null) return null;
-      if (!isSignedSth(b.sth)) throw ktWitness("unavailable");
-      return b.sth;
+      return b.sth === null ? null : cosigned(b).sth;
+    },
+    async submitCosigned(sub) {
+      return cosigned(await call(`/submit`, { method: "POST", headers: { "content-type": "application/json" }, body: encodeJson(sub) }));
     },
     async submit(sub) {
-      const b = await call(`/submit`, { method: "POST", headers: { "content-type": "application/json" }, body: encodeJson(sub) });
-      if (!isSignedSth(b.sth)) throw ktWitness("unavailable");
-      return b.sth;
+      return cosigned(await call(`/submit`, { method: "POST", headers: { "content-type": "application/json" }, body: encodeJson(sub) })).sth;
     },
-    async policy() {
-      const b = await call(`/policy`);
-      // A malformed policy is no policy: never kept, never compared as one.
-      if (!isKtWitnessPolicy(b.policy)) throw ktWitness("unavailable");
-      return b.policy;
-    },
+    signedPolicy,
+    policy: async () => (await signedPolicy()).policy,
     async entity(chain, entity, keyIds = []) {
       const asked = keyIds.slice(0, MAX_ASKED_KEYS).map((k) => `&keyId=${hex(k)}`).join("");
       const b = await call(`/entity?chain=${encodeURIComponent(chain)}&entity=${encodeURIComponent(entity)}${asked}`);
@@ -784,6 +995,227 @@ export function httpWitness(baseUrl: string, o: { fetch?: (input: string, init?:
     },
   };
 }
+
+// ------------------------------------------------------------------------------------------------ quorum
+
+/** One witness of a quorum: its id (as its cosignatures name it), the client, and its pinned public key. */
+export type KtQuorumMember = { id: string; witness: KeyTransparencyWitness; key?: SignatureKey };
+export type KtQuorumOptions = {
+  /** How many distinct witnesses must vouch for a head (1 ≤ threshold ≤ witnesses). */
+  threshold: number;
+  /**
+   * A consistency proof between two sizes of the log (the log's `kt.consistency`): lets witnesses at different sizes
+   * (one or two epochs apart, the relay being per witness) vouch for the smaller head. Without it, only witnesses at
+   * the very same head count together.
+   */
+  getConsistency?: (logId: string, from: number, to: number) => Promise<readonly Uint8Array[]>;
+  /** The age bound of a pinned witness's cosignature (default `KT_COSIG_MAX_AGE_MS`) and the clock (ms). */
+  maxCosigAgeMs?: number;
+  now?: () => number;
+  /**
+   * Per-member deadline for `highest` and `submit` (ms; default `KT_WITNESS_TIMEOUT_MS`): a member that does not
+   * settle in time is treated as unavailable so a hanging witness never stalls the quorum; every other member still
+   * runs up to its deadline so a conflicting head is never missed (a member that is itself a quorum: its whole budget,
+   * so its own refusal arrives first). `highest`'s consistency proofs get the same deadline
+   * as one phase: a proof that does not come in time leaves its pair unjoined (a proof that comes and does not verify
+   * is still a split view).
+   */
+  timeoutMs?: number;
+};
+
+type Answer = { id: string; sth: SignedSth | null };
+
+/** The worst-case time of each quorum's `highest` (its members' deadlines, then its proof phase): what a quorum it is a member of waits. */
+const QUORUM_BUDGET = new WeakMap<KeyTransparencyWitness, number>();
+/** How much longer than a nested quorum's budget a quorum waits for it. */
+const QUORUM_NESTED_MARGIN_MS = 250;
+
+/**
+ * A witness made of several (#195): `highest` asks every one at once and returns the HIGHEST head at least `threshold`
+ * of them vouch for (a witness vouches for its own head and, through verified consistency proofs, for every smaller
+ * one: any pair of sizes, transitively). Each answer must be signed by its log key and, for a member with a pinned
+ * `key`, cosigned by that key (fresh): an answer that is not is not counted. Any member that reports a split view, two
+ * members with another STH at one size, another log key, or a consistency proof between two of their heads that does
+ * not verify, is `KtSplitViewDetected` AT ONCE, whatever the threshold and however few answered: the heads that did
+ * answer are compared before anything else. Fewer than `threshold` answers (that agree): a member's
+ * `KtUnauthenticatedHeadError` if one refused to authenticate, else a member's `KtWitnessRequired { stale }` (a nested
+ * quorum that could not vouch), else `KtWitnessRequired { unavailable }` (what
+ * `verifyWithKt` fails closed on in `strict`); enough answers but no head `threshold` of them
+ * vouch for: `KtWitnessRequired { stale }`, or null when `threshold` of them never admitted the log. `submit`
+ * submits to every member and succeeds when `threshold` admit the head; a member with a pinned `key` counts only
+ * through `submitCosigned` and a cosignature of exactly that head by that key under its id. Members are independent:
+ * two with one id, or two pinned to one key (one key holder counting twice toward `threshold`), are refused. An
+ * UNPINNED member is trusted to be the independent witness its id names (nothing proves it): pin every member.
+ */
+export function quorumWitness(given: ReadonlyArray<KtQuorumMember>, o: KtQuorumOptions): KeyTransparencyWitness {
+  if (!Array.isArray(given) || given.length === 0 || !given.every((m) => typeof m === "object" && m !== null && isWitnessId(m.id) && typeof m.witness?.highest === "function")) throw invalidInput("witness", "format");
+  if (!given.every((m) => m.key === undefined || (typeof m.key === "object" && m.key !== null && isSuite(m.key.suite) && m.key.publicKey instanceof Uint8Array))) throw invalidInput("witness", "format");
+  // A snapshot of the configuration (members, pinned key bytes, threshold, proof source): the caller changing its own
+  // objects afterwards never weakens the quorum. The witnesses stay by reference (their live state).
+  const members: KtQuorumMember[] = given.map((m) => ({ id: m.id, witness: m.witness, ...(m.key ? { key: { suite: m.key.suite, publicKey: new Uint8Array(m.key.publicKey) } } : {}) }));
+  const threshold = o.threshold;
+  const getConsistency = o.getConsistency;
+  if (new Set(members.map((m) => m.id)).size !== members.length) throw invalidInput("witness", "format");
+  const pinned = members.flatMap((m) => (m.key === undefined ? [] : [m.key]));
+  for (let i = 0; i < pinned.length; i++) for (let j = i + 1; j < pinned.length; j++) if (sameKey(pinned[i]!, pinned[j]!)) throw invalidInput("witness", "format");
+  if (!Number.isSafeInteger(threshold) || threshold < 1 || threshold > members.length) throw invalidInput("witness", "range");
+  const clock = o.now ?? (() => Date.now());
+  const maxAge = o.maxCosigAgeMs ?? KT_COSIG_MAX_AGE_MS;
+  const timeoutMs = o.timeoutMs ?? KT_WITNESS_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw invalidInput("witness", "range");
+  // A member that is itself a quorum gets its whole budget (its members, then its proofs) plus a margin, so its own
+  // refusal (`stale`) arrives before this quorum gives up on it as unavailable.
+  // Any other member: `timeoutMs` exactly.
+  const deadlineOf = (m: KtQuorumMember) => {
+    const nested = QUORUM_BUDGET.get(m.witness);
+    return nested === undefined ? timeoutMs : Math.max(timeoutMs, nested + QUORUM_NESTED_MARGIN_MS);
+  };
+  const budget = Math.max(...members.map(deadlineOf)) + timeoutMs;
+  /** Runs `task` on every member up to `timeoutMs`; the first split view rejects at once, timed-out members are unavailable. */
+  function each<T>(task: (m: KtQuorumMember) => Promise<T>): Promise<({ ok: true; id: string; value: T } | { ok: false; id: string; error: unknown })[]> {
+    return new Promise((resolve, reject) => {
+      const out: ({ ok: true; id: string; value: T } | { ok: false; id: string; error: unknown })[] = [];
+      let left = members.length;
+      let aborted = false;
+      const timers = new Set<ReturnType<typeof setTimeout>>();
+      const clearAll = () => {
+        for (const t of timers) clearTimeout(t);
+        timers.clear();
+      };
+      for (const m of members) {
+        let settled = false;
+        const finish = (entry: { ok: true; id: string; value: T } | { ok: false; id: string; error: unknown }) => {
+          if (settled || aborted) return;
+          settled = true;
+          clearTimeout(timer);
+          timers.delete(timer);
+          out.push(entry);
+          if (--left === 0) resolve(out);
+        };
+        const timer = setTimeout(() => finish({ ok: false, id: m.id, error: ktWitness("unavailable") }), deadlineOf(m));
+        timers.add(timer);
+        Promise.resolve()
+          .then(() => task(m))
+          .then(
+            (value) => finish({ ok: true, id: m.id, value }),
+            (error) => {
+              if (settled || aborted) return;
+              if (isOwnErrorCode(error, "KtSplitViewDetected")) {
+                settled = true;
+                aborted = true;
+                clearAll();
+                reject(error);
+                return;
+              }
+              finish({ ok: false, id: m.id, error });
+            },
+          );
+      }
+    });
+  }
+  /** A member's answer; one that fails authentication (its STH's signature, a pinned member's cosignature) is refused. */
+  async function answerOf(m: KtQuorumMember, logId: string): Promise<Answer> {
+    const r = m.witness.highestCosigned ? await m.witness.highestCosigned(logId) : await m.witness.highest(logId).then((sth) => (sth ? { sth, cosig: null } : null));
+    if (r === null) return { id: m.id, sth: null };
+    if (!isSignedSth(r.sth) || r.sth.logId !== logId || !verifySthSignature(r.sth)) throw ktUnauthenticated("signature");
+    if (m.key && !verifyWitnessCosig(r.sth, r.cosig, m.key, { witnessId: m.id, now: clock(), maxAgeMs: maxAge })) throw ktUnauthenticated("cosig");
+    return { id: m.id, sth: copySth(r.sth) };
+  }
+  /** Whether member `m` admitted exactly `sth` (a pinned member: with its fresh cosignature of it). */
+  async function admittedBy(m: KtQuorumMember, sub: KtSubmission): Promise<boolean> {
+    if (!m.key) {
+      const sth = await m.witness.submit(sub);
+      return isSignedSth(sth) && sameSth(sth, sub.sth);
+    }
+    if (!m.witness.submitCosigned) return false;
+    const r = await m.witness.submitCosigned(sub);
+    return typeof r === "object" && r !== null && isSignedSth(r.sth) && sameSth(r.sth, sub.sth) && verifyWitnessCosig(sub.sth, r.cosig, m.key, { witnessId: m.id, now: clock(), maxAgeMs: maxAge });
+  }
+  const q: KeyTransparencyWitness = {
+    async highest(logId) {
+      if (!isLogId(logId)) throw invalidInput("id", "format");
+      const settled = await each((m) => answerOf(m, logId));
+      const answers = settled.flatMap((r) => (r.ok ? [r.value] : []));
+      const heads = answers.filter((a): a is { id: string; sth: SignedSth } => a.sth !== null);
+      // First the heads that did answer, against one another (however few): one log key, one statement per size,
+      // consistency proofs that verify. Else two views of the log, whatever the threshold.
+      const first = heads[0]?.sth;
+      if (first && heads.some((h) => !sameKey(h.sth.logKey, first.logKey))) throw ktSplitView("log-key");
+      const bySize = new Map<number, { sth: SignedSth; n: number }>();
+      for (const h of heads) {
+        const g = bySize.get(h.sth.treeSize);
+        if (g && !sameSth(g.sth, h.sth)) throw ktSplitView("equivocation");
+        bySize.set(h.sth.treeSize, { sth: g?.sth ?? h.sth, n: (g?.n ?? 0) + 1 });
+      }
+      const sizes = [...bySize.keys()].sort((a, b) => a - b);
+      // `reach[i]`: the larger sizes joined to size i by verified consistency proofs, any pair, transitively (a proof
+      // i → j and one j → k join i to k).
+      const reach: Set<number>[] = sizes.map(() => new Set<number>());
+      // The proof phase has its own deadline (`timeoutMs`, the members' having cleared): every pair's proof is asked AT
+      // ONCE, each raced against it; one that does not come in time is missing evidence (the pair stays unjoined),
+      // never a stall, and never holds back another pair's. One that comes and does not verify is a split view.
+      let phaseTimer: ReturnType<typeof setTimeout> | undefined;
+      const phaseOver = new Promise<undefined>((ok) => (phaseTimer = setTimeout(() => ok(undefined), timeoutMs)));
+      const pairs: { i: number; j: number }[] = [];
+      for (let i = sizes.length - 2; i >= 0; i--) for (let j = i + 1; j < sizes.length; j++) pairs.push({ i, j });
+      let proofs: (readonly Uint8Array[] | undefined)[];
+      try {
+        const ask = getConsistency;
+        proofs = ask
+          ? await Promise.all(
+              pairs.map(({ i, j }) =>
+                Promise.race([Promise.resolve().then(() => ask(logId, sizes[i]!, sizes[j]!)), phaseOver]).then(
+                  (p) => p,
+                  () => undefined,
+                ),
+              ),
+            )
+          : pairs.map(() => undefined);
+      } finally {
+        clearTimeout(phaseTimer);
+      }
+      // Checked in order (larger sizes first, so `reach[j]` is complete when size i takes it).
+      pairs.forEach(({ i, j }, k) => {
+        const proof = proofs[k];
+        if (proof === undefined) return;
+        const a = bySize.get(sizes[i]!)!.sth;
+        const b = bySize.get(sizes[j]!)!.sth;
+        if (!Array.isArray(proof) || !verifyMerkleConsistency(a.treeSize, b.treeSize, a.logRoot, b.logRoot, proof)) throw ktSplitView("consistency");
+        reach[i]!.add(j);
+        for (const x of reach[j]!) reach[i]!.add(x);
+      });
+      // The heads agree: only now may too few answers be "unavailable".
+      // Too few: a member's refusal is reported as such, never as an outage (`verifyWithKt` never takes it offline):
+      // first one to authenticate (a pinned witness's head without its valid cosignature), then a member that answered
+      // without vouching for a head (`KtWitnessRequired { stale }`, e.g. a nested quorum); else unavailable.
+      if (answers.length < threshold) {
+        const failed = settled.flatMap((r) => (r.ok ? [] : [r.error]));
+        const stale = (x: unknown) => isOwnErrorCode(x, "KtWitnessRequired") && (x as { data?: { reason?: string } }).data?.reason === "stale";
+        throw failed.find((x) => isOwnErrorCode(x, "KtUnauthenticatedHeadError")) ?? failed.find(stale) ?? ktWitness("unavailable");
+      }
+      // The highest size `threshold` witnesses vouch for: its own, and every larger one joined to it.
+      for (let i = sizes.length - 1; i >= 0; i--) {
+        let n = bySize.get(sizes[i]!)!.n;
+        for (const j of reach[i]!) n += bySize.get(sizes[j]!)!.n;
+        if (n >= threshold) return bySize.get(sizes[i]!)!.sth;
+      }
+      if (answers.length - heads.length >= threshold) return null;
+      throw ktWitness("stale");
+    },
+    async submit(sub) {
+      const settled = await each((m) => admittedBy(m, sub));
+      const admitted = settled.filter((r) => r.ok && r.value === true).length;
+      if (admitted >= threshold) return sub.sth;
+      const refusal = settled.find((r) => !r.ok && KT_CODES.some((c) => isOwnErrorCode(r.error, c)));
+      throw refusal && !refusal.ok ? refusal.error : ktWitness("unavailable");
+    },
+  };
+  QUORUM_BUDGET.set(q, budget);
+  return q;
+}
+
+/** The oldest cosignature the reference witness serves (a fresh one past it): half of `KT_COSIG_MAX_AGE_MS`, 5 minutes. */
+export const KT_COSIG_SERVE_MAX_MS = KT_COSIG_MAX_AGE_MS / 2;
 
 /** The relay's default timeout per witness call: a submission's verification (`costPerSubmission`) with a wide margin. */
 export const KT_WITNESS_TIMEOUT_MS = ktWitnessTimeoutMs(KT_LIMITS.costPerSubmission);
@@ -805,6 +1237,8 @@ export function isKtWitnessPolicy(x: unknown): x is KtWitnessPolicy {
   if (typeof ids !== "object" || ids === null || Array.isArray(ids)) return false;
   if (p.legacyUntil !== null && !Number.isSafeInteger(p.legacyUntil)) return false;
   for (const f of ["costPerSubmission", "maxBodyBytes", "epochsPerSubmission", "updatesPerEpoch", "linksPerUpdate"] as const) if (p[f] !== undefined && !(Number.isSafeInteger(p[f]) && (p[f] as number) > 0)) return false;
+  if (!Number.isSafeInteger(p.revision) || (p.revision as number) < 0) return false;
+  if (p.issuedAt !== undefined && !(Number.isSafeInteger(p.issuedAt) && (p.issuedAt as number) >= 0)) return false;
   return Object.entries(ids).every(([k, v]) => k.length > 0 && typeof v === "string" && /^[0-9a-f]{64}$/.test(v));
 }
 
@@ -813,22 +1247,38 @@ export function isKtWitnessPolicy(x: unknown): x is KtWitnessPolicy {
 /** The `ephemeral` channel clients gossip STHs on (`defineApp({ channels })`, payload `encodeGossip`). */
 export const KT_GOSSIP_CHANNEL = "e2ee-kt";
 
-/** An STH as a gossip payload (plain JSON: hex bytes), and back (`null` when malformed). */
-export function encodeGossip(sth: SignedSth): string {
-  return JSON.stringify({ logId: sth.logId, treeSize: sth.treeSize, logRoot: hex(sth.logRoot), mapRoot: hex(sth.mapRoot), timestamp: sth.timestamp, suite: sth.logKey.suite, logKey: hex(sth.logKey.publicKey), sig: hex(sth.sig) });
+/**
+ * An STH as a gossip payload (plain JSON: hex bytes), with the witness's cosignature when there is one, and back
+ * (`null` when malformed or not signed by its log key; a malformed cosignature is dropped, never trusted).
+ */
+export function encodeGossip(sth: SignedSth, cosig?: WitnessCosig | null): string {
+  const c = cosig ? { cosig: { witnessId: cosig.witnessId, suite: cosig.key.suite, key: hex(cosig.key.publicKey), timestamp: cosig.timestamp, sig: hex(cosig.sig) } } : {};
+  return JSON.stringify({ logId: sth.logId, treeSize: sth.treeSize, logRoot: hex(sth.logRoot), mapRoot: hex(sth.mapRoot), timestamp: sth.timestamp, suite: sth.logKey.suite, logKey: hex(sth.logKey.publicKey), sig: hex(sth.sig), ...c });
 }
-export function decodeGossip(s: string): SignedSth | null {
+const unhexGossip = (v: unknown): Bytes => {
+  if (typeof v !== "string" || v.length % 2 !== 0 || !/^[0-9a-f]*$/.test(v)) throw new Error("hex");
+  return Uint8Array.from(v.match(/../g) ?? [], (b) => parseInt(b, 16)) as Bytes;
+};
+export function decodeGossipCosigned(s: string): { sth: SignedSth; cosig: WitnessCosig | null } | null {
   try {
     const x = JSON.parse(s) as Record<string, unknown>;
-    const unhex = (v: unknown) => {
-      if (typeof v !== "string" || v.length % 2 !== 0 || !/^[0-9a-f]*$/.test(v)) throw new Error("hex");
-      return Uint8Array.from(v.match(/../g) ?? [], (b) => parseInt(b, 16)) as Bytes;
-    };
-    const sth = { logId: x.logId, treeSize: x.treeSize, logRoot: unhex(x.logRoot), mapRoot: unhex(x.mapRoot), timestamp: x.timestamp, logKey: { suite: x.suite, publicKey: unhex(x.logKey) }, sig: unhex(x.sig) };
-    return isSignedSth(sth) && verifySthSignature(sth) ? sth : null;
+    const sth = { logId: x.logId, treeSize: x.treeSize, logRoot: unhexGossip(x.logRoot), mapRoot: unhexGossip(x.mapRoot), timestamp: x.timestamp, logKey: { suite: x.suite, publicKey: unhexGossip(x.logKey) }, sig: unhexGossip(x.sig) };
+    if (!isSignedSth(sth) || !verifySthSignature(sth)) return null;
+    let cosig: WitnessCosig | null = null;
+    try {
+      const c = x.cosig as Record<string, unknown> | undefined;
+      const cand = c ? { witnessId: c.witnessId, key: { suite: c.suite, publicKey: unhexGossip(c.key) }, timestamp: c.timestamp, sig: unhexGossip(c.sig) } : null;
+      cosig = isWitnessCosig(cand) ? cand : null;
+    } catch {
+      cosig = null;
+    }
+    return { sth, cosig };
   } catch {
     return null;
   }
+}
+export function decodeGossip(s: string): SignedSth | null {
+  return decodeGossipCosigned(s)?.sth ?? null;
 }
 
 /**

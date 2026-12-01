@@ -66,6 +66,10 @@ async function bundle(entry: string) {
  *   `E2eeFileRef`: `files.ts`'s in-memory sealer and opener come in; the N3 history read of older generations), past
  *   68 KiB. The app-side dashboard helpers stay in `/component`, out of it.
  *   Linux CI's zlib packs it ~0.6% larger than macOS: 72 KiB keeps the same headroom there (~4% on macOS).
+ * #195 / #203 follow-ups (PR 4 of them, KT phase 2): /kt 51 263 B on macOS (cosignature and signed-policy checks in
+ *   `httpWitness`, `quorumWitness`, the gossip client `createKtGossip` and `ktGossipChannel`; the channel's `v.string()`
+ *   is ~90 B of it), past 50 KiB: its ceiling is 55 KiB (~9% left). /client 63 571 B (the verifier's bundled
+ *   cosignatures), under its 63 KiB ceiling (1.5% left).
  */
 const KiB = 1024;
 const CEILINGS = {
@@ -76,7 +80,7 @@ const CEILINGS = {
   sigchain: 46 * KiB,
   grants: 55.5 * KiB,
   keys: 40 * KiB,
-  kt: 50 * KiB,
+  kt: 55 * KiB,
   custody: 66.5 * KiB,
   custodyWorker: 15 * KiB,
   pairing: 54 * KiB,

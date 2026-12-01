@@ -67,7 +67,7 @@ import { invalidInput, isOwnErrorCode, ktSplitView, ktUnauthenticated, type KtUn
 import { extendSigchainPrefix, MAX_SIGNERS, parseSigchainLink, signingKeyId, type IdpAssertion, type OrgEvent, type ParsedLink, type SigchainCheckpoint, type SigchainMark, type SigchainName, type SignedLink, type UserEvent } from "../sigchain.ts";
 import { merkleAppend, merkleConsistencyProof, merkleEmptyRoot, merkleInclusionProof, merkleRoot, type MerkleNodeAccessor } from "./merkle.ts";
 import { encodeSmtProof, mapEntryHash, mapKey, MemorySmt, smtProve, smtPut, smtStoredRoot, type MapEntry, type SmtStore } from "./smt.ts";
-import { ktLeafHash, signSth, verifyIdpAssertion, type IdpKeys, type KtLogLeaf, type SignedSth } from "./sth.ts";
+import { ktLeafHash, signSth, verifyIdpAssertion, type IdpKeys, type KtLogLeaf, type SignedSth, type WitnessCosig } from "./sth.ts";
 
 /** A chain position the log reads from the shard's chain tables. */
 export type KtHead = { chainGen: number; seq: number; hash: Bytes };
@@ -137,6 +137,14 @@ export const KT_BATCH_BUDGET: KtBudget = Object.freeze({ reads: 6000, writes: 20
 
 /** The wire size of a link (body and signatures, before encoding). */
 export const ktLinkBytes = (l: { body: Uint8Array; sigs: readonly Uint8Array[] }): number => l.body.length + l.sigs.reduce((n, s) => n + s.length, 0);
+
+/** What a submitted update weighs besides its links: an allowance for its entries and the JSON around them. */
+const KT_UPDATE_OVERHEAD = 256;
+/**
+ * The bytes a submission carries for one update besides its links: its serialized map proof (`proof`), its entity id
+ * (UTF-8, at most 3 bytes a code unit) and `KT_UPDATE_OVERHEAD`. Counted with the links against `submissionBytes`.
+ */
+export const ktUpdateBytes = (u: { entity: string; proof: Uint8Array }): number => u.proof.length + u.entity.length * 3 + KT_UPDATE_OVERHEAD;
 
 /**
  * The verification cost of a link, in units of one classic signature: 1 per Ed25519 signature (64 bytes), 10 per
@@ -429,6 +437,13 @@ export type KtWitnessPolicy = {
   epochsPerSubmission?: number;
   updatesPerEpoch?: number;
   linksPerUpdate?: number;
+  /**
+   * Monotonic: the witness bumps it (persisted, `WitnessStorage.policyRevision`) whenever what it states changes, so a
+   * relay orders two answers by it rather than by its own clock (an older witness, or the install's own: 0).
+   */
+  revision: number;
+  /** When the witness set this `revision` (its clock, ms). */
+  issuedAt?: number;
 };
 
 /** The witness's bounds the install must stay at or under (`ktPolicyMismatch`: a witness's below the install's). */
@@ -446,6 +461,8 @@ export function ktWitnessPolicy(o: {
   epochsPerSubmission?: number;
   updatesPerEpoch?: number;
   linksPerUpdate?: number;
+  revision?: number;
+  issuedAt?: number;
 }): KtWitnessPolicy {
   const idpKeyIds: Record<string, string> = {};
   for (const [issuer, k] of Object.entries(o.idpKeys ?? {})) idpKeyIds[issuer] = hex(signingKeyId(k));
@@ -454,12 +471,14 @@ export function ktWitnessPolicy(o: {
     requireInitAssertion: o.requireInitAssertion ?? Object.keys(idpKeyIds).length > 0,
     orgResetWithoutQuorum: o.orgResetWithoutQuorum === true,
     idpKeyIds,
-    legacyUntil: o.legacyUntil !== undefined && Number.isSafeInteger(o.legacyUntil) ? o.legacyUntil : null,
+    legacyUntil: o.legacyUntil !== undefined && Number.isSafeInteger(o.legacyUntil) && o.legacyUntil >= 0 ? o.legacyUntil : null,
     ...(o.costPerSubmission !== undefined ? { costPerSubmission: o.costPerSubmission } : {}),
     ...(o.maxBodyBytes !== undefined ? { maxBodyBytes: o.maxBodyBytes } : {}),
     ...(o.epochsPerSubmission !== undefined ? { epochsPerSubmission: o.epochsPerSubmission } : {}),
     ...(o.updatesPerEpoch !== undefined ? { updatesPerEpoch: o.updatesPerEpoch } : {}),
     ...(o.linksPerUpdate !== undefined ? { linksPerUpdate: o.linksPerUpdate } : {}),
+    revision: o.revision ?? 0,
+    ...(o.issuedAt !== undefined ? { issuedAt: o.issuedAt } : {}),
   };
 }
 
@@ -605,6 +624,12 @@ export function ktHigherHold(prev: KtHeld | null, next: KtHeld): KtHeld {
   return next.chainGen > prev.chainGen || (next.chainGen === prev.chainGen && next.seq > prev.seq) ? next : prev;
 }
 
+/**
+ * An epoch as stored: its leaf, and what its links cost (`ktLinkCost`) and weigh (`ktLinkBytes`), recorded by the batch
+ * that published it (absent on epochs published before they were recorded). Never part of the leaf hash.
+ */
+export type KtStoredEpoch = KtLogLeaf & { cost?: number; bytes?: number };
+
 /** Where a log keeps everything (rows in `e2eeComponent`, memory in tests). Synchronous. */
 export interface KtLogStore {
   readonly smt: SmtStore;
@@ -612,8 +637,9 @@ export interface KtLogStore {
   setState(s: KtLogState): void;
   readonly logNode: MerkleNodeAccessor;
   putLogNode(level: number, index: number, hash: Bytes): void;
-  epoch(index: number): KtLogLeaf | null;
-  putEpoch(leaf: KtLogLeaf): void;
+  epoch(index: number): KtStoredEpoch | null;
+  /** `meta`: the epoch's links' cost and bytes (what `submissionFrom` budgets with before reading them). */
+  putEpoch(leaf: KtLogLeaf, meta?: { cost: number; bytes: number }): void;
   entry(chain: SigchainName, entity: string): MapEntry | null;
   putEntry(chain: SigchainName, entity: string, e: MapEntry): void;
   /** The verifier's checkpoint at the entity's mapped head (the same the witness keeps), or null. */
@@ -1031,7 +1057,7 @@ export function publishBatch(store: KtLogStore, src: KtChainSource, logId: strin
     const mapRoot = smtStoredRoot(store.smt);
     const leaf: KtLogLeaf = { index, mapRoot, timestamp: ts };
     for (const n of merkleAppend(index, ktLeafHash(leaf), store.logNode)) store.putLogNode(n.level, n.index, n.hash);
-    store.putEpoch(leaf);
+    store.putEpoch(leaf, { cost: epochCost, bytes: epochBytes });
     updates.forEach((u, ord) => store.putUpdate(index, ord, u));
     const treeSize = index + 1;
     state = { logId, treeSize, logRoot: merkleRoot(treeSize, store.logNode), mapRoot, timestamp: ts, sth: null };
@@ -1083,13 +1109,21 @@ export type KtProofBundle = {
   entry: MapEntry | null;
   /** From `fromSize` to `sth.treeSize` (absent without `fromSize`). */
   consistency?: Bytes[];
+  /**
+   * Witnesses' cosignatures of `sth` the relay collected (`kt.submit`): a client that pinned their keys
+   * (`KtVerifyOptions.cosigners`) counts them as the witnesses' word without reaching them.
+   */
+  cosigs?: WitnessCosig[];
 };
+
+/** Just the leaf of a stored epoch (its cost and bytes stay on the server). */
+const leafOf = (e: KtStoredEpoch): KtLogLeaf => ({ index: e.index, mapRoot: e.mapRoot, timestamp: e.timestamp });
 
 export function proofBundle(store: KtLogStore, chain: SigchainName, entity: string, fromSize?: number): KtProofBundle | null {
   const state = store.state();
   if (!state || !state.sth) return null;
   const n = state.treeSize;
-  const leaf = store.epoch(n - 1)!;
+  const leaf = leafOf(store.epoch(n - 1)!);
   const bundle: KtProofBundle = {
     sth: state.sth,
     leaf,
@@ -1129,9 +1163,12 @@ export type KtSubmission = { logId: string; fromSize: number; sth: SignedSth; co
 
 /**
  * The submission from `fromSize` (the witness's highest size): at most `epochsPerSubmission` epochs and, past the
- * first, `costPerSubmission` of links (counted from the stored entries BEFORE reading them: a link costs at least 1)
- * and `submissionBytes`. An epoch alone always fits (`costPerEpoch`, `epochBytes`), so what one submission reads and
- * what the witness verifies are bounded whatever the chains' lengths.
+ * first, `costPerSubmission` of links and `submissionBytes`, checked BEFORE an epoch's updates and links are read: from
+ * the epoch's recorded `cost` and `bytes` (`KtStoredEpoch`: its links' bytes, a lower bound), else (an epoch
+ * published before they were recorded) from its link count (a link costs at least 1); then from what it carries once
+ * read: its links and, per update, its serialized map proof and entries (`ktUpdateBytes`). An epoch alone always fits (`costPerEpoch`,
+ * `epochBytes`), so what one submission reads and what the witness verifies are bounded whatever the chains' lengths:
+ * a backlog of any size (thousands of links, hybrid signatures) goes in as many submissions as it needs.
  */
 export function submissionFrom(store: KtLogStore, src: KtChainSource, logId: string, fromSize: number, limits: KtLimits = KT_LIMITS): KtSubmission | null {
   const state = store.state();
@@ -1148,13 +1185,20 @@ export function submissionFrom(store: KtLogStore, src: KtChainSource, logId: str
   let cost = 0;
   let bytes = 0;
   for (let i = fromSize; i < last; i++) {
-    const leaf = store.epoch(i)!;
+    const e = store.epoch(i)!;
+    const leaf = leafOf(e);
+    // Recorded: whether it fits is known before reading anything else of the epoch.
+    if (epochs.length > 0 && typeof e.cost === "number" && typeof e.bytes === "number" && (cost + e.cost > limits.costPerSubmission || bytes + e.bytes > limits.submissionBytes)) break;
     const stored = store.updates(i);
     const ranges = stored.map((u) => stepLinks(u.old, u.next));
     const n = ranges.reduce((t, r) => t + Math.max(0, r.to - r.from + 1), 0);
     if (epochs.length > 0 && count + n > limits.costPerSubmission) break;
+    // Serialized map proofs and entries travel too (an epoch's recorded `bytes` counts its links only): charge them
+    // before reading links so an epoch that cannot fit never loads its links unnecessarily.
+    const overhead = stored.reduce((t, u) => t + ktUpdateBytes(u), 0);
+    if (epochs.length > 0 && bytes + overhead + (typeof e.bytes === "number" ? e.bytes : 0) > limits.submissionBytes) break;
     let c = 0;
-    let b = 0;
+    let b = overhead;
     const updates = stored.map((u, k): KtSubmittedUpdate => {
       const r = ranges[k]!;
       const links = src.links(u.chain, u.entity, r.chainGen, r.from, r.to);
@@ -1184,7 +1228,7 @@ export class MemoryKtLog implements KtLogStore, KtChainSource {
   readonly smt = new MemorySmt();
   private st: KtLogState | null = null;
   private readonly nodes = new Map<string, Bytes>();
-  private readonly epochs: KtLogLeaf[] = [];
+  private readonly epochs: KtStoredEpoch[] = [];
   private readonly entries = new Map<string, MapEntry>();
   private readonly checkpoints = new Map<string, SigchainCheckpoint>();
   /** Blocked steps (what `e2eeComponent` keeps in `kt_blocked`), recorded and cleared by `publish`. */
@@ -1270,11 +1314,11 @@ export class MemoryKtLog implements KtLogStore, KtChainSource {
   putLogNode(level: number, index: number, hash: Bytes): void {
     this.nodes.set(`${level}/${index}`, hash);
   }
-  epoch(index: number): KtLogLeaf | null {
+  epoch(index: number): KtStoredEpoch | null {
     return this.epochs[index] ?? null;
   }
-  putEpoch(leaf: KtLogLeaf): void {
-    this.epochs[leaf.index] = leaf;
+  putEpoch(leaf: KtLogLeaf, meta?: { cost: number; bytes: number }): void {
+    this.epochs[leaf.index] = { ...leaf, ...meta };
   }
   entry(chain: SigchainName, entity: string): MapEntry | null {
     return this.entries.get(`${chain}\u0000${entity}`) ?? null;

@@ -67,8 +67,14 @@ const KT = [
   "isMapEntry", "isSignedSth", "issueIdpAssertion", "ktCovers", "ktLeafData", "ktLeafHash", "ktPinFromJSON", "ktPinToJSON", "logNamespace", "mapEntryHash", "mapKey",
   "merkleEmptyRoot", "merkleLeafHash", "merkleNodeHash", "orgLogId", "sameSth", "smtRootAfter", "verifyIdpAssertion", "verifyMerkleConsistency", "verifyMerkleInclusion",
   "verifyOrgWithKt", "verifySmtEntry", "verifySmtProof", "verifySthSignature", "verifyUserWithKt", "verifyWithKt",
+  // #195 (KT phase 2): cosignatures, signed policy, quorum, gossip channel
+  "KT_COSIG_MAX_AGE_MS", "KT_GOSSIP_INTERVAL_MS", "KT_GOSSIP_MAX_PAYLOAD", "createKtGossip", "decodeGossipCosigned", "isWitnessCosig", "isWitnessId", "ktGossipChannel",
+  "ktGossipChannelName", "quorumWitness", "verifyKtPolicy", "verifyWitnessCosig",
 ];
-const KT_WITNESS = ["KT_WITNESS_AUTH_HEADER", "KT_WITNESS_TIMEOUT_MS", "createReferenceWitness", "entityVersion", "httpWitness", "isKtWitnessPolicy", "ktWitnessTimeoutMs", "memoryWitnessStorage", "sqlWitnessStorage", "witnessHttpHandler"];
+const KT_WITNESS = [
+  "KT_WITNESS_AUTH_HEADER", "KT_WITNESS_TIMEOUT_MS", "createReferenceWitness", "entityVersion", "httpWitness", "isKtWitnessPolicy", "ktWitnessTimeoutMs", "memoryWitnessStorage", "sqlWitnessStorage", "witnessHttpHandler",
+  "KT_COSIG_MAX_AGE_MS", "KT_COSIG_SERVE_MAX_MS", "ktPolicyHash", "quorumWitness", "signKtPolicy", "signWitnessCosig", "verifyKtPolicy", "verifyWitnessCosig",
+];
 const KT_CORE = [
   "KT_LIMITS", "MemoryKtLog", "MemoryMerkleTree", "MemorySmt", "consistencyBetween", "directoryLogId", "emptyFrontier", "frontierAppend", "frontierRoot", "isFrontier",
   "logNamespace", "merkleAppend", "merkleConsistencyProof", "merkleInclusionProof", "merkleRoot", "nextStep", "orgLogId", "proofBundle", "publishBatch", "signSth", "smtProve",
