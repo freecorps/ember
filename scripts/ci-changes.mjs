@@ -56,6 +56,8 @@ const TEST_READS = {
   ],
   // apps/dashboard/test/worker.test.ts imports packages/server/src/limits.ts to check parity with the engine.
   "@freecorps/ember-dashboard": ["@freecorps/ember-server"],
+  // packages/e2ee/test/workerd-migrations runs the CLI's deploy guard (packages/cli/src/deploy/preflight.ts) against a shard.
+  "@freecorps/ember-e2ee": ["@freecorps/ember-cli"],
 };
 
 /** Workspaces that have dedicated CI jobs outside `rest`. */

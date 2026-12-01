@@ -31,7 +31,7 @@ const byName = new Map(workspaces.map((w) => [w.name, w]));
 const plan = detectChanges(files, workspaces);
 
 console.log(`check:changed (vs ${baseRef}): ${plan.reason}`);
-if (!plan.types && !plan.pack && plan.affected.length === 0) {
+if (!plan.types && !plan.pack && plan.tested.length === 0) {
   console.log("Nothing to run — only inert/doc files changed.");
   process.exit(0);
 }
@@ -49,6 +49,13 @@ if (plan.types) {
   if (plan.all || plan.affected.includes("@freecorps/ember-example-expo")) {
     results.push(runStep("typecheck (apps/example-expo)", "bun", ["run", "--cwd", "apps/example-expo", "typecheck"]));
   }
+}
+
+if (plan.pack) {
+  // CI's `pack` job: build every package, then check the publishable tarballs (LICENSE, README, exports, types).
+  const build = runStep("build", "bun", ["run", "build"]);
+  results.push(build);
+  if (build.ok) results.push(runStep("verify:pack", "bun", ["run", "verify:pack"]));
 }
 
 if (plan.all) {
