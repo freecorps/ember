@@ -5,10 +5,11 @@
 import { describe, expect, it } from "vitest";
 import { ktWitnessPolicy, type KtWitnessPolicy } from "../src/kt/core.ts";
 import { ktAssertionRefused, ktFunctions, ktPolicyRelaxed, ktUnblockRows, ktValveRefused, witnessesOf } from "../src/kt/log.ts";
-import { parseSigchainLink } from "../src/sigchain.ts";
+import { parseSigchainLink, signingKeyId } from "../src/sigchain.ts";
 import { generateSigningKeyPair } from "../src/crypto/index.ts";
 import { KT_COSIG_MAX_AGE_MS, signWitnessCosig } from "../src/kt/sth.ts";
-import { signer } from "./chains.ts";
+import { hex } from "../src/crypto/bytes.ts";
+import { pub, signer } from "./chains.ts";
 import { idpKeys, ktUser, ScriptedLog, T0 } from "./kt-world.ts";
 
 type Doc = Record<string, unknown> & { _id: string; _table: string };
@@ -400,10 +401,13 @@ describe("PR #208 review round 16: a replaced witness", () => {
   });
 
   it("a row from before rows named their witness: its policy's URL (and pin) tells whose it is; none, unknown", () => {
+    const sth = new ScriptedLog("users").setLinks("user", "ana", 1, ktUser("ana").chain).publish([{ chain: "user", entity: "ana" }], T0).log.state()!.sth!;
+    const cosig = signWitnessCosig(sth, { witnessId: "default", key: signer(generateSigningKeyPair("classic")), timestamp: T0 });
     for (const [extra, known] of [
       [{ policyUrl: W1 }, true],
       [{ policyUrl: "https://old.test/v1" }, false],
-      [{ cosigUrl: W1 }, true],
+      [{ cosigUrl: W1, cosig }, true],
+      [{ cosigUrl: W1 }, false],
       [{}, false],
     ] as const) {
       const { ctx, db } = legacyCtx();
@@ -411,6 +415,28 @@ describe("PR #208 review round 16: a replaced witness", () => {
       const st = status(ctx, { logId: "users" }) as St;
       expect(st.relays[0]!.relay === null, JSON.stringify(extra)).toBe(!known);
       expect(st.legacy === null, JSON.stringify(extra)).toBe(known);
+    }
+  });
+});
+
+describe("PR #208 review round 19: an older relay row known by its cosignature, the pin changed at the same URL", () => {
+  const status = (ktFunctions.status as unknown as { handler(ctx: unknown, a: unknown): unknown }).handler;
+  const relayed = (ktFunctions.relayed as unknown as { handler(ctx: unknown, a: unknown): unknown }).handler;
+
+  it("counts only under the current pin: another key's cosignature at the same URL is unknown progress", () => {
+    const sth = new ScriptedLog("users").setLinks("user", "ana", 1, ktUser("ana").chain).publish([{ chain: "user", entity: "ana" }], T0).log.state()!.sth!;
+    const [k1, k2] = [generateSigningKeyPair("classic"), generateSigningKeyPair("classic")];
+    for (const [signedBy, known] of [[k1, false], [k2, true]] as const) {
+      const x = ctxOf({ idpKeys, witnessUrl: W1, witnessKey: pub(k2), legacyUntil: T0 });
+      x.db.insert("kt_log", { logId: "users", treeSize: sth.treeSize, scheduled: false });
+      const cosig = signWitnessCosig(sth, { witnessId: "default", key: signer(signedBy), timestamp: T0 });
+      x.db.insert("kt_relay", { logId: "users", witnessId: "default", at: T0, status: "ok", attempt: 0, witnessSize: sth.treeSize, cosig, cosigSize: sth.treeSize, cosigUrl: W1 });
+      const st = status(x.ctx, { logId: "users" }) as { relays: { relay: unknown }[]; legacy: unknown };
+      expect(st.relays[0]!.relay === null, `known ${known}`).toBe(!known);
+      expect(st.legacy === null, `known ${known}`).toBe(known);
+      // The replacement unreachable: it inherits the former size only when the row is its own.
+      relayed(x.ctx, { logId: "users", attempt: 0, witnessId: "default", witnessUrl: W1, policyKeyId: hex(signingKeyId(pub(k2))), outcome: { status: "unavailable" } });
+      expect(x.db.of("kt_relay")[0]!.witnessSize, `known ${known}`).toBe(known ? sth.treeSize : undefined);
     }
   });
 });

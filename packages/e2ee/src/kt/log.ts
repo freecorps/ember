@@ -547,13 +547,16 @@ const pinIdOf = (w: { key?: SignatureKey }): string => (w.key ? hex(signingKeyId
 const cosigUsable = (c: WitnessCosig, now: number): boolean => now - c.timestamp < KT_COSIG_MAX_AGE_MS && c.timestamp <= now + KT_COSIG_MAX_SKEW_MS;
 /**
  * Whether a relay row was written for the witness as configured now (its URL and pin). A row from before rows named
- * theirs (no `relayUrl`): by the URL its policy (with its pin) or cosignature came from; none: unknown, so not this one.
+ * theirs (no `relayUrl`): by the URL and pin its policy was checked under, else by the URL its cosignature came from
+ * and that cosignature's key (the current pin's, when pinned); none: unknown, so not this one.
  */
 function rowIsFor(r: Row, w: KtWitnessRef): boolean {
   const pin = pinIdOf(w);
   if (typeof r.relayUrl === "string") return r.relayUrl === w.url && ((r.relayKeyId as string | undefined) ?? "") === pin;
   if (typeof r.policyUrl === "string") return r.policyUrl === w.url && ((r.policyKeyId as string | undefined) ?? "") === pin;
-  return typeof r.cosigUrl === "string" && r.cosigUrl === w.url;
+  // By its cosignature: from this URL, and by the CURRENT pinned key (a pin changed at the same URL is another
+  // witness: unknown); an unpinned witness has no key to tell.
+  return typeof r.cosigUrl === "string" && r.cosigUrl === w.url && isWitnessCosig(r.cosig) && byPin(r.cosig, w);
 }
 /** The pending retry of a witness's relay row, only if it was scheduled for the witness as configured now (URL, pin). */
 const retryOf = (r: Row | null, w: KtWitnessRef): number | undefined => (r && rowIsFor(r, w) && typeof r.retryAt === "number" ? r.retryAt : undefined);
