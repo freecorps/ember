@@ -16,6 +16,7 @@
   ],
   "ignoreDependencies": [
     "@cloudflare/workers-types",
+    "@freecorps/ember-values",
     "wrangler"
   ],
   "ignoreBinaries": [
