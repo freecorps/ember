@@ -545,9 +545,18 @@ function relayRow(db: LooseReader, logId: string, witnessId: string): Row | null
 const pinIdOf = (w: { key?: SignatureKey }): string => (w.key ? hex(signingKeyId(w.key)) : "");
 /** Whether a client would take a cosignature at `now`: younger than `KT_COSIG_MAX_AGE_MS`, not dated past `KT_COSIG_MAX_SKEW_MS`. */
 const cosigUsable = (c: WitnessCosig, now: number): boolean => now - c.timestamp < KT_COSIG_MAX_AGE_MS && c.timestamp <= now + KT_COSIG_MAX_SKEW_MS;
+/**
+ * Whether a relay row was written for the witness as configured now (its URL and pin). A row from before rows named
+ * theirs (no `relayUrl`): by the URL its policy (with its pin) or cosignature came from; none: unknown, so not this one.
+ */
+function rowIsFor(r: Row, w: KtWitnessRef): boolean {
+  const pin = pinIdOf(w);
+  if (typeof r.relayUrl === "string") return r.relayUrl === w.url && ((r.relayKeyId as string | undefined) ?? "") === pin;
+  if (typeof r.policyUrl === "string") return r.policyUrl === w.url && ((r.policyKeyId as string | undefined) ?? "") === pin;
+  return typeof r.cosigUrl === "string" && r.cosigUrl === w.url;
+}
 /** The pending retry of a witness's relay row, only if it was scheduled for the witness as configured now (URL, pin). */
-const retryOf = (r: Row | null, w: KtWitnessRef): number | undefined =>
-  r && r.relayUrl === w.url && ((r.relayKeyId as string | undefined) ?? "") === pinIdOf(w) && typeof r.retryAt === "number" ? r.retryAt : undefined;
+const retryOf = (r: Row | null, w: KtWitnessRef): number | undefined => (r && rowIsFor(r, w) && typeof r.retryAt === "number" ? r.retryAt : undefined);
 /** Whether a cosignature is by the witness's pinned key (any, without a pin). */
 const byPin = (c: WitnessCosig, w: KtWitnessRef): boolean => !w.key || sameKey(c.key, w.key);
 
@@ -1489,9 +1498,9 @@ export const ktFunctions = {
       const db = c.db as LooseReader;
       const view = (r: Row | null) => (r ? { at: r.at, status: r.status, code: r.code, reason: r.reason, witnessSize: r.witnessSize, attempt: r.attempt, retryAt: r.retryAt, mismatch: r.mismatch, policyRevision: r.policyRevision, policyReadAt: r.policyReadAt } : null);
       const ws = witnessesOf(configOf(c));
-      // Each witness's row as configured NOW (its URL and pin): a former URL's or pin's progress is not this one's (nor
-      // its legacy deadline's); a row from before rows named theirs (no `relayUrl`) is shown as is.
-      const current = (r: Row | null, w: KtWitnessRef) => (r && (r.relayUrl === undefined || (r.relayUrl === w.url && ((r.relayKeyId as string | undefined) ?? "") === pinIdOf(w))) ? r : null);
+      // Each witness's row as configured NOW (its URL and pin, `rowIsFor`): a former URL's or pin's progress, or a row
+      // that cannot be matched, is unknown (null), so the legacy deadline counts that witness as not caught up.
+      const current = (r: Row | null, w: KtWitnessRef) => (r && rowIsFor(r, w) ? r : null);
       const relays = ws.map((w) => ({ witnessId: w.id, url: w.url, relay: view(current(relayRow(db, a.logId, w.id), w)) }));
       const relay =
         ws.length > 0
@@ -1668,7 +1677,8 @@ export const ktFunctions = {
         attempt,
         ...(o.code ? { code: o.code } : {}),
         ...(o.reason ? { reason: o.reason } : noPolicy && o.status === "ok" ? { reason: "policy" } : {}),
-        ...(o.witnessSize !== undefined ? { witnessSize: o.witnessSize } : typeof r?.witnessSize === "number" ? { witnessSize: r.witnessSize } : {}),
+        // The last known size only from this witness as configured now: a former URL's or pin's is not the replacement's.
+        ...(o.witnessSize !== undefined ? { witnessSize: o.witnessSize } : r && rowIsFor(r, w) && typeof r.witnessSize === "number" ? { witnessSize: r.witnessSize } : {}),
         ...(retryAt !== undefined ? { retryAt } : {}),
         ...keep,
         // The mismatch goes with the policy it was computed from: a stale read keeps the kept policy's.

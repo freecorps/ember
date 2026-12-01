@@ -375,4 +375,42 @@ describe("PR #208 review round 16: a replaced witness", () => {
     db.of("kt_relay")[0]!.relayUrl = W1;
     expect((status(ctx, { logId: "users" }) as { relays: { relay: unknown }[] }).relays[0]!.relay).toMatchObject({ status: "ok", witnessSize: 5 });
   });
+
+  type St = { relays: { relay: { witnessSize?: number } | null }[]; legacy: unknown };
+  const legacyCtx = () => {
+    const x = ctxOf({ ...one, legacyUntil: T0 });
+    x.db.insert("kt_log", { logId: "users", treeSize: 5, scheduled: false });
+    return x;
+  };
+
+  it("the replacement unreachable: its row never inherits the former URL's size, and the legacy deadline stays", () => {
+    const { ctx, db } = legacyCtx();
+    db.insert("kt_relay", { logId: "users", witnessId: "default", relayUrl: "https://old.test/v1", relayKeyId: "", at: T0, status: "ok", attempt: 0, witnessSize: 5 });
+    relayed(ctx, { logId: "users", attempt: 0, witnessId: "default", witnessUrl: W1, outcome: { status: "unavailable" } });
+    expect(db.of("kt_relay")[0]).toMatchObject({ relayUrl: W1, status: "unavailable" });
+    expect(db.of("kt_relay")[0]!.witnessSize).toBeUndefined();
+    const st = status(ctx, { logId: "users" }) as St;
+    expect(st.relays[0]!.relay?.witnessSize).toBeUndefined();
+    expect(st.legacy).not.toBe(null);
+    // The same witness unreachable again keeps its own last known size.
+    relayed(ctx, { logId: "users", attempt: 0, witnessId: "default", witnessUrl: W1, outcome: { status: "ok", witnessSize: 5 } });
+    relayed(ctx, { logId: "users", attempt: 0, witnessId: "default", witnessUrl: W1, outcome: { status: "unavailable" } });
+    expect(db.of("kt_relay")[0]!.witnessSize).toBe(5);
+    expect((status(ctx, { logId: "users" }) as St).legacy).toBe(null);
+  });
+
+  it("a row from before rows named their witness: its policy's URL (and pin) tells whose it is; none, unknown", () => {
+    for (const [extra, known] of [
+      [{ policyUrl: W1 }, true],
+      [{ policyUrl: "https://old.test/v1" }, false],
+      [{ cosigUrl: W1 }, true],
+      [{}, false],
+    ] as const) {
+      const { ctx, db } = legacyCtx();
+      db.insert("kt_relay", { logId: "users", witnessId: "default", at: T0, status: "ok", attempt: 0, witnessSize: 5, ...extra });
+      const st = status(ctx, { logId: "users" }) as St;
+      expect(st.relays[0]!.relay === null, JSON.stringify(extra)).toBe(!known);
+      expect(st.legacy === null, JSON.stringify(extra)).toBe(known);
+    }
+  });
 });
