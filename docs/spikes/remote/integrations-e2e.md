@@ -1,11 +1,11 @@
-# Integrações Cloudflare E2E na produção (PLAN §13, §6, §11)
+# Cloudflare Integrations E2E in Production (PLAN §13, §6, §11)
 
-Rodado em 2026-11-05, entre ~04:25 e ~05:05 UTC, na conta FreeCorps (`<ACCOUNT_ID>`). Só recursos `ember-spike-*`
-foram criados; todos foram apagados no fim e a remoção conferida com GET (ver Limpeza).
+Run on 2026-11-05, between ~04:25 and ~05:05 UTC, on the FreeCorps account (`<ACCOUNT_ID>`). Only `ember-spike-*` resources
+were created; all were deleted at the end and removal was verified via GET (see Cleanup).
 
-- **Projeto.** `ember init --auth` (`project: "spike-integ"`, env `e2e`, `metrics.enabled: false`,
-  `resources.browser: true`, `auth.turnstile: true`) em `packages/cli/.tmp/ember-spike-integ` (apagado no fim).
-  Worker `ember-spike-integ-e2e`. Registro da conta desligado (`registry: false`): nenhum D1 criado.
+- **Project.** `ember init --auth` (`project: "spike-integ"`, env `e2e`, `metrics.enabled: false`,
+  `resources.browser: true`, `auth.turnstile: true`) in `packages/cli/.tmp/ember-spike-integ` (deleted at the end).
+  Worker `ember-spike-integ-e2e`. Account registry disabled (`registry: false`): no D1 created.
 - **Schema.**
   ```ts
   notes: defineTable({ title: v.string(), body: v.string(), topic: v.string() })
@@ -13,18 +13,18 @@ foram criados; todos foram apagados no fim e a remoção conferida com GET (ver 
     .aiSearchIndex("kb_porter", { fields: ["title", "body"], defaultMode: "vector" })
     .aiSearchIndex("kb_trigram", { fields: ["title", "body"], keywordTokenizer: "trigram" })
   ```
-  Actions `notes:semantic`, `notes:kb` (índice e `mode`), `tools:pdf` / `tools:shot` (`ctx.browser`),
-  `tools:secretHash` (sha256 truncado de um env, nunca o valor).
-- **Driver.** `docs/spikes/remote/scripts/integrations-e2e.ts` (Node, não Bun: o proxy remoto do wrangler recusa Bun),
-  fases `deploy,env,turnstile,browser,load,search,remote-dev` e depois `destroy,verify-gone`, sobre a API programática
-  da CLI (`deploy`, `envSet/envList/envGet/envRm`, `dev`, `destroy`).
-- **Segredos.** Token da Cloudflare pela CLI (OAuth do wrangler), só em memória; admin token aleatório por processo,
-  só em memória; o valor de teste de `E2E_SECRET` também (o log só tem booleanos e hashes). Saídas redigidas
-  (`<ACCOUNT_ID>`, `<subdomain>`, caminhos locais). O log do próprio wrangler foi conferido: nenhum token.
-- **Dados.** Os 30 documentos e 30 consultas pt-BR de `docs/spikes/ai-embeddings/dataset.ts`, em `global:main`, mais
-  1 documento em `global:other` (isolamento).
+  Actions `notes:semantic`, `notes:kb` (index and `mode`), `tools:pdf` / `tools:shot` (`ctx.browser`),
+  `tools:secretHash` (truncated sha256 of an env var, never the value).
+- **Driver.** `docs/spikes/remote/scripts/integrations-e2e.ts` (Node, not Bun: wrangler's remote proxy refuses Bun),
+  phases `deploy,env,turnstile,browser,load,search,remote-dev` and then `destroy,verify-gone`, using the CLI's
+  programmatic API (`deploy`, `envSet/envList/envGet/envRm`, `dev`, `destroy`).
+- **Secrets.** Cloudflare token via the CLI (wrangler OAuth), in memory only; random admin token per process,
+  in memory only; the test value of `E2E_SECRET` as well (the log only contains booleans and hashes). Outputs redacted
+  (`<ACCOUNT_ID>`, `<subdomain>`, local paths). Wrangler's own log was checked: no tokens.
+- **Data.** The 30 pt-BR documents and 30 queries from `docs/spikes/ai-embeddings/dataset.ts`, in `global:main`, plus
+  1 document in `global:other` (isolation).
 
-## 1. Deploy (provisionamento)
+## 1. Deploy (provisioning)
 
 ```
 deploy ember-spike-integ-e2e: create (new DO classes: Shard, System, Auth)
@@ -40,12 +40,12 @@ first deploy: deploy took 87438 ms (strategy create); bindings: …, browser:EMB
   ai_search:EMBER_AIS__notes__kb_porter, ai_search:EMBER_AIS__notes__kb_trigram, ai:EMBER_AI, queue:EMBER_INDEXING
 ```
 
-- O binding `{ "type": "browser", "name": "EMBER_BROWSER" }` foi aceito no upload por script.
-- `_shard` foi criado como metadata index (`string`) **antes** de `topic` e antes do upload.
-- `POST /ai-search/namespaces/default/instances` aceitou `indexing_options.keyword_tokenizer: "trigram"`. O GET
-  devolve `{"keyword_tokenizer":"trigram","use_ocr":false}` (e `porter` na outra instância).
+- The `{ "type": "browser", "name": "EMBER_BROWSER" }` binding was accepted on script upload.
+- `_shard` was created as a metadata index (`string`) **before** `topic` and before upload.
+- `POST /ai-search/namespaces/default/instances` accepted `indexing_options.keyword_tokenizer: "trigram"`. GET
+  returns `{"keyword_tokenizer":"trigram","use_ocr":false}` (and `porter` on the other instance).
 
-## 2. `ember env` (secrets de Worker)
+## 2. `ember env` (Worker secrets)
 
 ```
 ember env set E2E_SECRET: {"kind":"secret","created":true}
@@ -66,12 +66,12 @@ after redeploy, ember env list: E2E_SECRET TURNSTILE_SECRET_KEY
 after redeploy, actions see the same E2E_SECRET: true
 ```
 
-- O `PUT …/secrets` publica uma versão nova na hora: a action já via o secret 159 ms depois.
-- O deploy só de código (com uma função nova) mantém os secrets: os uploads levam `keep_bindings: secret_text`.
-- `--reveal` passa por `POST /api/_ember/env/reveal`, que exige o admin token; nomes `EMBER_*` são recusados nos dois
-  sentidos.
+- `PUT …/secrets` publishes a new version immediately: the action saw the secret 159 ms later.
+- A code-only deploy (adding a new function) preserves secrets: uploads send `keep_bindings: secret_text`.
+- `--reveal` goes through `POST /api/_ember/env/reveal`, which requires the admin token; `EMBER_*` names are refused in both
+  directions.
 
-## 3. Turnstile no auth (chaves de teste da Cloudflare)
+## 3. Turnstile in auth (Cloudflare test keys)
 
 ```
 sign-up without token: 400 MISSING_RESPONSE
@@ -81,14 +81,14 @@ sign-in with the dummy token: 200 session token issued
 sign-in with the always-fail secret (2x…AA): 403 VERIFICATION_FAILED (6119 ms after the secret change)
 ```
 
-- A verificação é a do plugin `captcha` do Better Auth (`cloudflare-turnstile`), contra o siteverify real. Ela roda
-  na Worker antes do hash de senha.
-- Trocar o secret com `ember env set` passou a valer em ~6 s.
-- Na suíte local (`packages/auth/test/turnstile.test.ts`, também contra o siteverify real) há mais casos:
-  `3x…AA` (token já usado) → 403; `expectedAction` diferente → 403; sem secret → 500 `CAPTCHA_NOT_CONFIGURED`;
-  nenhum hash gasto quando o pedido é recusado.
+- Verification uses Better Auth's `captcha` plugin (`cloudflare-turnstile`) against the real siteverify endpoint. It runs
+  in the Worker before password hashing.
+- Swapping the secret via `ember env set` took effect in ~6 s.
+- The local suite (`packages/auth/test/turnstile.test.ts`, also against real siteverify) covers additional cases:
+  `3x…AA` (already-used token) → 403; mismatched `expectedAction` → 403; missing secret → 500 `CAPTCHA_NOT_CONFIGURED`;
+  no password hashing spent when the request is rejected.
 
-## 4. `ctx.browser` (quick actions do Browser Rendering)
+## 4. `ctx.browser` (Browser Rendering quick actions)
 
 ```
 deployed ctx.browser.pdf: 26839 bytes, application/pdf, starts with "%PDF-1.4", browserMs 0, action 1445 ms
@@ -96,47 +96,47 @@ deployed pdf pages: 1; sha256 36f87679b2f48989
 deployed ctx.browser.screenshot: {"size":21798,"contentType":"image/png","png":true,"browserMs":0}
 ```
 
-- HTML de fatura → PDF A4 com margens e CSS. O arquivo está em `evidence/integrations-deployed-invoice.pdf`: uma
-  página, renderizada e conferida.
-- O header `X-Browser-Ms-Used` veio `0` nas quick actions. O `browserMs` reflete o header como ele veio.
+- Invoice HTML → A4 PDF with margins and CSS. The file is at `evidence/integrations-deployed-invoice.pdf`: one
+  page, rendered and verified.
+- The `X-Browser-Ms-Used` header returned `0` for quick actions. `browserMs` reflects the header as returned.
 
-## 5. Vectorize com `shardIsolation: "filter"` e AI Search porter × trigram (`load`, `search`)
+## 5. Vectorize with `shardIsolation: "filter"` and AI Search porter × trigram (`load`, `search`)
 
-Escrita → buscável (30 docs numa mutation, 1025 ms HTTP):
+Write → searchable (30 docs in one mutation, 1025 ms HTTP):
 
-| Índice | Buscável depois de |
+| Index | Searchable after |
 |---|---|
-| Vectorize `semantic` (bge-m3, `_shard` como filtro) | 83,9 s |
-| AI Search `kb_porter` | 166,1 s |
-| AI Search `kb_trigram` | 169,6 s |
+| Vectorize `semantic` (bge-m3, `_shard` as filter) | 83.9 s |
+| AI Search `kb_porter` | 166.1 s |
+| AI Search `kb_trigram` | 169.6 s |
 
-Qualidade (30 consultas pt-BR, uma resposta certa cada). Foram duas rodadas, a segunda ~4 min depois da primeira, e
-as métricas de qualidade saíram idênticas. A latência é de ação HTTP a partir de Campinas.
+Quality (30 pt-BR queries, one correct answer each). Two runs were performed, the second ~4 min after the first, and
+the quality metrics came out identical. Latency is HTTP action latency from Campinas.
 
-| Caminho | R@1 | R@3 | MRR@10 | p50 / p95 (ms) |
+| Path | R@1 | R@3 | MRR@10 | p50 / p95 (ms) |
 |---|---|---|---|---|
-| `ctx.vectorSearch` semantic, shard como filtro | 0,933 | 1,000 | **0,967** | 359–720 / 823–2082 |
-| AI Search porter, `hybrid` | 0,567 | 0,700 | 0,681 | 662–673 / 1089–1552 |
-| AI Search porter, `keyword` | 0,267 | 0,433 | 0,385 | 543 / 652–739 |
-| AI Search porter, `vector` | 0,900 | 1,000 | **0,950** | 575–621 / 769–1398 |
-| AI Search **trigram**, `hybrid` | 0,567 | 0,800 | 0,717 | 644–783 / 1147–2022 |
-| AI Search **trigram**, `keyword` | 0,267 | 0,367 | 0,332 | 510–513 / 603–769 |
-| AI Search trigram, `vector` | 0,900 | 1,000 | **0,950** | 609–648 / 813–983 |
-| AI Search porter, sem `mode` (`defaultMode: "vector"`) | 0,900 | 1,000 | 0,950 | 640–1188 / 900–2246 |
+| `ctx.vectorSearch` semantic, shard as filter | 0.933 | 1.000 | **0.967** | 359–720 / 823–2082 |
+| AI Search porter, `hybrid` | 0.567 | 0.700 | 0.681 | 662–673 / 1089–1552 |
+| AI Search porter, `keyword` | 0.267 | 0.433 | 0.385 | 543 / 652–739 |
+| AI Search porter, `vector` | 0.900 | 1.000 | **0.950** | 575–621 / 769–1398 |
+| AI Search **trigram**, `hybrid` | 0.567 | 0.800 | 0.717 | 644–783 / 1147–2022 |
+| AI Search **trigram**, `keyword` | 0.267 | 0.367 | 0.332 | 510–513 / 603–769 |
+| AI Search trigram, `vector` | 0.900 | 1.000 | **0.950** | 609–648 / 813–983 |
+| AI Search porter, no `mode` (`defaultMode: "vector"`) | 0.900 | 1.000 | 0.950 | 640–1188 / 900–2246 |
 
-- **O shard como filtro não custa qualidade.** O MRR é o mesmo do modo namespace (0,967, `ai-indexes-e2e.md`).
-- **Isolamento com filtro:** de `global:other`, a busca devolve 1 resultado, o documento dele, e nada de
-  `global:main`. `topic: "rh"` combinado com `_shard` devolve só os 4 de RH (`d13, d14, d15, d24`).
-- **Tokenizer:** o AI Search só oferece `porter` (stemming inglês) ou `trigram`. Não há opção de idioma nem de
-  stemmer (API conferida em 2026-11).
-  - O trigram melhora um pouco o híbrido: MRR 0,681 → 0,717 e R@3 0,70 → 0,80.
-  - O keyword puro fica pior: 0,385 → 0,332.
-  - Nenhum dos dois chega perto do vetor (0,950).
-- **Recomendação para pt-BR:** `defaultMode: "vector"` no índice (quem quiser passa `mode` por busca). Se precisar de
-  híbrido (termos exatos, códigos, nomes), use `keywordTokenizer: "trigram"`.
-- `defaultMode` foi aplicado sem `mode`, com o mesmo resultado de `vector`.
+- **Shard-as-filter costs no quality.** MRR matches namespace mode (0.967, `ai-indexes-e2e.md`).
+- **Isolation with filter:** from `global:other`, search returns 1 result—its own document—and nothing from
+  `global:main`. `topic: "rh"` combined with `_shard` returns only the 4 HR docs (`d13, d14, d15, d24`).
+- **Tokenizer:** AI Search only offers `porter` (English stemming) or `trigram`. There is no language or stemmer
+  option (API checked in 2026-11).
+  - Trigram slightly improves hybrid: MRR 0.681 → 0.717 and R@3 0.70 → 0.80.
+  - Pure keyword gets worse: 0.385 → 0.332.
+  - Neither comes close to vector (0.950).
+- **Recommendation for pt-BR:** `defaultMode: "vector"` on the index (callers can pass `mode` per query if needed). If
+  hybrid is needed (exact terms, codes, names), use `keywordTokenizer: "trigram"`.
+- `defaultMode` took effect when `mode` was omitted, yielding the same result as `vector`.
 
-## 6. `ember dev --remote` (workerd local, bindings remotos)
+## 6. `ember dev --remote` (local workerd, remote bindings)
 
 ```
 [dev] ember dev --remote: binding real resources of "e2e" (billed; writes land in them)
@@ -154,23 +154,23 @@ remote-dev ctx.browser.screenshot: {"size":21798,"contentType":"image/png","png"
 [remote dev] after close: GET /workers/scripts/ember-spike-integ-e2e-dev-proxy -> 404
 ```
 
-- Funcionam pelo proxy: Workers AI (embeddings do consumer local e da busca), Vectorize (upsert e query com
-  `_shard`) e o binding `browser`, inclusive `quickAction`.
-- **AI Search não passa pelo proxy.** Numa primeira rodada ele estava ligado remoto e falhou:
+- Working over the proxy: Workers AI (embeddings in the local consumer and at query time), Vectorize (upsert and query with
+  `_shard`), and the `browser` binding, including `quickAction`.
+- **AI Search does not work over the proxy.** On a first run it was bound remotely and failed:
   - `items.upload` → `The RPC receiver does not implement the method "upload"`;
   - `search()` → `internal error; reference = …` (wrangler 4.157);
-  - também não está na lista de bindings remotos da Cloudflare.
+  - it is also not on Cloudflare's list of supported remote bindings.
 
-  O código foi mudado para deixar o AI Search no fallback local no modo `--remote`, com aviso, e esta é a rodada
-  depois da mudança.
-- **Dados compartilhados (trade-off documentado):** as 6 notas de `global:devremote` são as 3 desta rodada mais as 3
-  da rodada abortada. O nome de shard era o mesmo e os vetores remotos persistem entre sessões do dev, embora o
-  SQLite local não persista (`persist: false`). Por isso a recomendação é um env `dev` dedicado.
-- Latência da ação semântica no dev: p50 581 ms, contra 359–720 ms com o Worker deployado. Cada embed e cada query
-  atravessam a rede a partir do laptop.
-- Nenhuma Worker com o nome do proxy ficou na conta depois do `close`.
+  The code was changed to keep AI Search on the local fallback in `--remote` mode, with a warning, and this is the run
+  after that change.
+- **Shared data (documented trade-off):** the 6 notes in `global:devremote` are the 3 from this run plus the 3
+  from the aborted run. The shard name was the same and remote vectors persist across dev sessions, even though
+  local SQLite does not persist (`persist: false`). Hence the recommendation to use a dedicated `dev` env.
+- Semantic action latency in dev: p50 581 ms, versus 359–720 ms on the deployed Worker. Every embed and query
+  crosses the network from the laptop.
+- No Worker with the proxy name remained on the account after `close`.
 
-## Limpeza
+## Cleanup
 
 ```
 ember env rm E2E_SECRET: secret
@@ -192,5 +192,5 @@ ai-search instances named ember-spike-integ*: 0
 workers named ember-spike-integ*: []
 ```
 
-Nenhum D1 foi criado (`registry: false`) e nenhum dataset de Analytics Engine (`metrics.enabled: false`). O diretório
-local do projeto foi apagado.
+No D1 was created (`registry: false`) and no Analytics Engine dataset (`metrics.enabled: false`). The local
+project directory was deleted.

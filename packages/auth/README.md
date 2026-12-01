@@ -111,8 +111,7 @@ export default defineAuth({
 Every plugin below is tested end to end in workerd. Each test goes through the Ember Worker to a real `Auth` object
 with `strictHashing` on, and ends as an Ember identity in `ctx.auth`. The flows and notes for the plugins of
 `packages/auth/test/plugins` are in contracts.md,
-["Plugins do Better Auth: fluxos testados"](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md#plugins-do-better-auth-fluxos-testados-l3)
-(in Portuguese).
+["Better Auth plugins: tested flows"](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md#better-auth-plugins-tested-flows-l3).
 
 | Plugin | Verdict | What to know |
 |---|---|---|
@@ -199,8 +198,8 @@ migrated, and that secret fields are hidden.
   calls in the `Auth` object are affected, not your actions or the rest of the Worker.
 - Turnstile on sign-up / sign-in: `ember.json` `auth.turnstile`. Rotating keys: `ember keys rotate`.
 
-Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md) (in
-Portuguese): "Auth", "Turnstile no auth", "Rotação de chaves". Examples:
+Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):
+"Auth", "Turnstile in auth", "Key rotation". Examples:
 [`examples/files-auth-jobs`](https://github.com/freecorps/ember/tree/main/examples/files-auth-jobs),
 [`apps/example-expo`](https://github.com/freecorps/ember/tree/main/apps/example-expo).
 

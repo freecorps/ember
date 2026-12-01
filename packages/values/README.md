@@ -53,6 +53,6 @@ decodeJson(encodeJson({ seq: 1n }));            // bigint and bytes survive: {"s
 - `.default()` is for function arguments only; table schemas do not accept it.
 
 Contract: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),
-"Valores e JSON" (in Portuguese). Validator API and typing rules: [`docs/design/dx.md`](https://github.com/freecorps/ember/blob/main/docs/design/dx.md).
+"Values and JSON". Validator API and typing rules: [`docs/design/dx.md`](https://github.com/freecorps/ember/blob/main/docs/design/dx.md).
 
 License: MIT.

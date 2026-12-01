@@ -1,4 +1,4 @@
-// Live cursor pagination with fixed page boundaries (docs/design/contracts.md "Paginação").
+// Live cursor pagination with fixed page boundaries (docs/design/contracts.md "Pagination").
 //
 // Page `i` is a live query `(fn, {...args, paginationOpts})`. It first loads as `{numItems, cursor}` (cursor = the end
 // of the page before it; null for the first page) and, once its first value is in, is *pinned*: re-subscribed as

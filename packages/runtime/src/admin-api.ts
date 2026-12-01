@@ -60,7 +60,7 @@ export const ADMIN_FEATURES = [
   "auth/revoke",
   // level 7: cut an identity's sockets without a local Auth DO (an origin's session-end hook, L14)
   "auth/revoke-sockets",
-  // level 8: import (`ember import convex`, contracts.md "Importar do Convex")
+  // level 8: import (`ember import convex`, contracts.md "Importing from Convex")
   "import/begin",
   "import/batch",
   "import/blob",
@@ -521,7 +521,7 @@ async function handleSql(request: Request, deps: AdminDeps): Promise<Response> {
 const DASHBOARD_ARGS_MAX = 8192;
 
 /**
- * Declarative screens (contracts.md "Telas declarativas"). `GET dashboards`: the specs (app first, then each
+ * Declarative screens (contracts.md "Declarative screens"). `GET dashboards`: the specs (app first, then each
  * install). `GET dashboards/query?dashboard&fn&shard&args` runs a query the spec names; `POST dashboards/run
  * {dashboard, fn, args, shard}` a mutation or action it names. Any other function is refused (even an internal one of
  * the same component), and so is a query through `run` or a write through `query`: the dashboard maps its read role to
@@ -894,7 +894,7 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
 }
 
 /**
- * `ember import` (contracts.md "Importar do Convex"): raw batched writes into one shard, files with their original
+ * `ember import` (contracts.md "Importing from Convex"): raw batched writes into one shard, files with their original
  * storage ids, and the verify hash. Everything here is the administrator's: no triggers, no rate limits, no limits
  * per transaction; documents are still validated against the schema.
  */
@@ -1054,7 +1054,7 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
 }
 
 /**
- * Replication (contracts.md "Replicação entre shards"). `GET /api/_ember/replicas[?source=auth][&shard=org:x]`: each
+ * Replication (contracts.md "Cross-shard replication"). `GET /api/_ember/replicas[?source=auth][&shard=org:x]`: each
  * source's backlog and targets. `POST /api/_ember/replicas/resync { shard } | { all: true }` (and `source?`, default
  * every source): the source re-reads the rows the shard should hold and replaces them there.
  */

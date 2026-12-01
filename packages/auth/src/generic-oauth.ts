@@ -1,5 +1,5 @@
 /**
- * genericOAuth with OIDC discovery off the boot path (contracts.md "Plugins do Better Auth: fluxos testados (L3)").
+ * genericOAuth with OIDC discovery off the boot path (contracts.md "Better Auth plugins: tested flows (L3)").
  *
  * Better Auth builds its context once per instance (`betterAuth()` starts `init` at once; every request and
  * `auth.api.*` call awaits that one promise), running each plugin's `init` in turn. genericOAuth's `init` fetches the

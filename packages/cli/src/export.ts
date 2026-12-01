@@ -1,4 +1,4 @@
-// `ember export` and `ember import ember <zip>` (PLAN §22 L4, contracts.md "Importar do Convex", formato do Ember):
+// `ember export` and `ember import ember <zip>` (PLAN §22 L4, contracts.md "Importing from Convex", Ember format):
 // a ZIP with JSON Lines per shard and table plus the files, so a staging deployment can be refreshed from another
 // deployment without Convex. Layout:
 //   ember-export.json                                  { format: "ember-export", version: 1, project, createdAt, shards: [...] }

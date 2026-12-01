@@ -1,4 +1,4 @@
-// Point-in-time recovery (PLAN §11 `ember restore`, §19 "Operação"; evidence R6 in docs/spikes/remote/RESULTS.md).
+// Point-in-time recovery (PLAN §11 `ember restore`, §19 "Operations"; evidence R6 in docs/spikes/remote/RESULTS.md).
 //
 // R6 showed that `getCurrentBookmark` + `onNextSessionRestoreBookmark` + `ctx.abort()` restores a Durable Object
 // exactly and that the returned undo bookmark brings the newer state back, but that `getBookmarkForTime` is coarse

@@ -393,7 +393,7 @@ export interface RegisteredFunction<Type extends FunctionType, Vis extends Visib
   /**
    * Public queries: anonymous `GET /api/query/<fn>` calls are answered with `Cache-Control: public` and kept in the
    * edge cache (`caches.default`) for `maxAge` seconds, then served stale for `swr` more while one call refreshes
-   * them (contracts.md "Queries HTTP cacheáveis"). Signed-in calls are never cached.
+   * them (contracts.md "Cacheable HTTP queries"). Signed-in calls are never cached.
    */
   readonly cache?: QueryCache;
   /**

@@ -1,7 +1,7 @@
 // In-memory files for `@freecorps/ember-testing`: `ctx.storage` of actions and HTTP actions over the shard's real
 // `_files` table (FileStore, as the Shard's file RPCs) and a Map in place of the R2 bucket, so ids, dedup, refcounts,
 // `FileInUse` and the metadata (`sha256` lowercase hex, `size`, `contentType`, `state`) are the runtime's
-// (packages/runtime/src/files.ts `actionStorage`; contracts.md "Arquivos"). URLs are the proxy signer's
+// (packages/runtime/src/files.ts `actionStorage`; contracts.md "Files"). URLs are the proxy signer's
 // (`http://ember.test/api/storage/get?...`) and `t.fetch` serves them, and the proxy PUT of `generateUploadUrl` tickets.
 
 import { EmberError, FileStore, fileKey, fileMetadata, proxyGetSignature, proxySigner, type ActionStorage, type FileSigner, type SqlDriver, type StorableData, type StoredFile } from "@freecorps/ember-server";

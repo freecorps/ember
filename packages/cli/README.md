@@ -110,8 +110,8 @@ In `ember dev` the same names come from `.dev.vars` next to `ember.json`. Names 
 The package's main entry exports `main` (the CLI itself), `codegen`, `buildManifest`, `buildWorker` and the
 `ember.json` config helpers, for tooling that embeds the build.
 
-Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md) (in
-Portuguese): "Secrets e vars", "PITR / `ember restore`", "Importar do Convex", "Migrações de dados", "Bundle do
-Worker", "Dashboard". Release and packaging: [`docs/RELEASING.md`](https://github.com/freecorps/ember/blob/main/docs/RELEASING.md).
+Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):
+"Secrets and vars", "PITR / `ember restore`", "Importing from Convex", "Data migrations", "Worker bundle",
+"Dashboard". Release and packaging: [`docs/RELEASING.md`](https://github.com/freecorps/ember/blob/main/docs/RELEASING.md).
 
 License: MIT.

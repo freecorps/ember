@@ -40,7 +40,7 @@ export interface EmberWorker {
   queue(batch: MessageBatch<ActionJobMessage | R2EventMessage | IndexMessage>, env: EmberEnv, ctx: ExecutionContext): Promise<void>;
   /**
    * Email Routing (`email()` handler): handed to the first installed component whose `email` hook matches the
-   * recipient (contracts.md "Componentes", hooks); no match → rejected.
+   * recipient (contracts.md "Components", hooks); no match → rejected.
    */
   email(message: InboundEmailMessage, env: EmberEnv, ctx: ExecutionContext): Promise<void>;
   /**
@@ -469,7 +469,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   let isolateVersion: string | undefined;
 
   /**
-   * `GET /api/query/<module:fn>?args=<JSON>&shard=<shard>` (contracts.md "Queries HTTP cacheáveis"): only for public
+   * `GET /api/query/<module:fn>?args=<JSON>&shard=<shard>` (contracts.md "Cacheable HTTP queries"): only for public
    * queries declared with `cache: { maxAge, swr? }` (any other function: 405, as before). `args`: the arguments as
    * wire JSON (int64/bytes tagged), URL-encoded; absent = `{}`. The shard as in `POST /api/query/<fn>`.
    *

@@ -77,7 +77,7 @@ hashes replaced by `<hash>`).
   `deploy:` row on a first boot, so it would have been skipped and kept its 2 rows.
 - **Cleanup.** Worker and D1 deleted, a GET on each returned 10007 / 7404, and the `ember-spike*` inventory was empty.
 
-## 2. Shard pre-warm (PLAN §19 "Primeira requisição")
+## 2. Shard pre-warm (PLAN §19 "First request")
 
 - **What changed.**
   - `EmberClient` now opens the shard WebSocket **while** it fetches the auth token: TLS, the Worker and the Durable

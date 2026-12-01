@@ -1,5 +1,5 @@
 /**
- * The set a `legacy_import` event signs (docs/design/e2ee.md §3.2, "Proveniência do conteúdo migrado"): the pairs
+ * The set a `legacy_import` event signs (docs/design/e2ee.md §3.2, "Provenance of migrated content"): the pairs
  * `(docId, SHA-256(iv ‖ ct ‖ kc))` a migration runner sealed from content the server held (plaintext or `hpke-*`), as
  * an RFC 6962 Merkle tree whose leaves are the pairs' KEYS, `SHA-256(utf8(docId) ‖ 0x00 ‖ digest)`, sorted by their
  * bytes and distinct. `root` is what the event carries.

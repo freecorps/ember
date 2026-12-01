@@ -60,7 +60,7 @@ export const emailSchema = defineSchema({
        */
       threadMessageId: v.optional(v.id("messages")),
     })
-      // Sparse (contracts.md "Índices esparsos"): an email is in them only once it has the optional field (a key, the
+      // Sparse (contracts.md "Sparse indexes"): an email is in them only once it has the optional field (a key, the
       // provider's id, a thread), and they are only read by `eq` on it. A send without key or thread writes 3 index
       // rows less.
       .index("by_project_key", ["project", "idempotencyKey"], { sparse: true })

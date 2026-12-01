@@ -1,291 +1,291 @@
-# Latência e protocolo: onde o Ember ainda perde e o que dá para fazer (2026-11-14)
+# Latency and Protocol: Where Ember Still Loses and What Can Be Done (2026-11-14)
 
-Investigação sobre a `main` em `7e57209`, com uma mudança que saiu dela: o auth carregado sob demanda (§3).
+Investigation against `main` at `7e57209`, plus one change that came out of it: lazy-loaded auth (§3).
 
-**Rótulos dos números:**
-- **medido:** rodado aqui, com a saída em `evidence/` ou `../local-bench/evidence/`;
-- **lido do código;**
-- **extrapolado:** inferência, não medida.
+**Number labels:**
+- **measured:** run here, with output in `evidence/` or `../local-bench/evidence/`;
+- **read from code;**
+- **extrapolated:** inference, not measured.
 
-**Onde rodou:**
+**Where it ran:**
 - **Local:** Apple M3, workerd `1.20261103.1`, Miniflare `5.20261103.0-beta`.
-- **Produção:** conta FreeCorps, de 22:43 a 23:44 UTC.
-  - Laptop em Campinas, com a borda em VCP.
-  - DOs em MIA e EWR.
-  - Recursos `ember-spike-lat-*`, todos apagados (`evidence/latency-cleanup.txt`, inventário vazio).
+- **Production:** FreeCorps account, 22:43 to 23:44 UTC.
+  - Laptop in Campinas, edge at VCP.
+  - DOs in MIA and EWR.
+  - `ember-spike-lat-*` resources, all deleted (`evidence/latency-cleanup.txt`, empty inventory).
 
-## Resumo
+## Summary
 
-| Suspeita | Veredito | Número que decide |
+| Hypothesis | Verdict | Decisive number |
 |---|---|---|
-| **S1.** O deflate do WebSocket dobra o custo de envio do shard | **Derrubada em produção** (verdadeira só no workerd local) | CPU do DO por envio: 3–5 µs com ou sem compressão, para 472 B e 8,7 KB. No local eram 30–103 µs. |
-| **S2.** Uma leitura espera o flush da escrita de outro | **Confirmada** (medido) | Com 100 escritas SQL/s, toda leitura paga +~27 ms (p50 3 → 30). Com 20/s, o p95 sobe +30. Com 5/s, o p99 sobe +30. |
-| **S3.** O bundle com auth pesa no isolate frio | **Confirmada e reduzida à metade** | Antes: `startup_time_ms` 53 contra 6 sem auth, e primeira chamada ao shard +98 ms. Com o auth sob demanda: 32 ms e +48 ms. |
-| **S4.** +24 ms de RTT e cauda maior | **Não reproduz hoje** (medido, sem o Convex no mesmo dia) | Query p50 de 139 ms por HTTP e 127 ms pelo socket, contra 177–179 e 169–172 na rodada 7. A cauda vem da última milha do laptop (p95 de `/health` = 104 ms). |
-| **S5.** Pendências de produção das PRs #77 e #79 | **Não medido nesta rodada** | — |
-| **S6.** Telemetria do usuário real | **Implementado** na v0.10 (PR 6a-2; contrato em contracts.md "Telemetria", RUM) | — |
+| **S1.** WebSocket deflate doubles shard send cost | **Disproved in production** (true only in local workerd) | DO CPU per send: 3–5 µs with or without compression, for 472 B and 8.7 KB. Locally it was 30–103 µs. |
+| **S2.** A read waits on another write's flush | **Confirmed** (measured) | At 100 SQL writes/s, every read pays +~27 ms (p50 3 → 30). At 20/s, p95 rises +30. At 5/s, p99 rises +30. |
+| **S3.** The auth bundle weighs down cold isolates | **Confirmed and cut in half** | Before: `startup_time_ms` 53 vs. 6 without auth, and first shard call +98 ms. With lazy auth: 32 ms and +48 ms. |
+| **S4.** +24 ms RTT and heavier tail | **Does not reproduce today** (measured, without Convex on the same day) | Query p50 of 139 ms over HTTP and 127 ms over socket, vs. 177–179 and 169–172 in round 7. Tail comes from the laptop's last mile (`/health` p95 = 104 ms). |
+| **S5.** Production follow-ups from PRs #77 and #79 | **Not measured in this round** | — |
+| **S6.** Real-user telemetry | **Implemented** in v0.10 (PR 6a-2; contract in contracts.md "Telemetry", RUM) | — |
 
-## 1. S1: compressão do WebSocket (`permessage-deflate`)
+## 1. S1: WebSocket compression (`permessage-deflate`)
 
-### 1.1 Local (medido): quem negocia e quanto custa no workerd
+### 1.1 Local (measured): who negotiates it and what it costs in workerd
 
 Harness: `../local-bench/ws-compress.mjs`.
-- Workerd puro, com o Worker de entrada e o DO em serviços separados, cada um com as próprias flags. O Miniflare também
-  foi medido.
-- O DO aceita com hibernação e só faz o laço de `ws.send`.
-- Clientes em Node com o pacote `ws`.
-- CPU do processo workerd, N = 300, 100 broadcasts por tamanho, mediana de 3 (`ws-compress-1.txt`, `-2.txt`).
+- Raw workerd, with the entry Worker and the DO in separate services, each with its own flags. Miniflare was also
+  measured.
+- The DO accepts with hibernation and only runs the `ws.send` loop.
+- Node clients using the `ws` package.
+- workerd process CPU, N = 300, 100 broadcasts per size, median of 3 (`ws-compress-1.txt`, `-2.txt`).
 
-| Variante | 101 ao cliente | CPU por envio, 415 B / 8,7 KB |
+| Variant | 101 to client | CPU per send, 415 B / 8.7 KB |
 |---|---|---|
-| flags padrão, cliente pede | `permessage-deflate; client_max_window_bits=15` | **30 / 103 µs** |
-| flags padrão, cliente não pede | (nenhuma) | **3,3 / 5,3 µs** |
-| `no_web_socket_compression` só no Worker de entrada | (nenhuma) | 3,3 / 5,0 µs |
-| a flag só no Worker do DO | comprimido | 29 / 102 µs |
-| a entrada **remove** `Sec-WebSocket-Extensions` antes do DO | comprimido | 29 / 103 µs |
-| Miniflare com a flag no Worker | **comprimido** | 30 / 103 µs |
+| default flags, client requests | `permessage-deflate; client_max_window_bits=15` | **30 / 103 µs** |
+| default flags, client does not request | (none) | **3.3 / 5.3 µs** |
+| `no_web_socket_compression` on entry Worker only | (none) | 3.3 / 5.0 µs |
+| flag on DO Worker only | compressed | 29 / 102 µs |
+| entry **strips** `Sec-WebSocket-Extensions` before DO | compressed | 29 / 103 µs |
+| Miniflare with flag on Worker | **compressed** | 30 / 103 µs |
 
-- **Quem negocia é o salto que segura a conexão HTTP com o cliente.** O DO entrega texto puro a esse salto, e é ele
-  quem comprime.
-- **A flag não pegou no Miniflare** porque quem segura o socket é o worker de entrada dele, que usa flags padrão.
-- **No runtime real, local** (`reactive.ts DEFLATE=0`, `ws-compress-reactive.txt`):
-  - `fanout-anon` cai de 8,5 para 3,4 ms por commit;
-  - `fanout-page` cai de 9,1 para 3,35 ms.
-- **RSS:** +114 MB contra +36 MB para 300 sockets, ou seja ~260 KB por socket com zlib.
+- **Negotiation happens at the hop holding the client's HTTP connection.** The DO passes plaintext to that hop, which
+  handles compression.
+- **The flag did not take effect in Miniflare** because its own entry worker holds the socket using default flags.
+- **In the real runtime, locally** (`reactive.ts DEFLATE=0`, `ws-compress-reactive.txt`):
+  - `fanout-anon` drops from 8.5 to 3.4 ms per commit;
+  - `fanout-page` drops from 9.1 to 3.35 ms.
+- **RSS:** +114 MB vs. +36 MB for 300 sockets, i.e. ~260 KB per socket with zlib.
 
-### 1.2 Produção (medido): a compressão não cai na conta do DO
+### 1.2 Production (measured): compression does not land on the DO's bill
 
-Harness: `scripts/latency-ws.ts`, com `workers/wsbench.js` e `workers/wsagent.js`.
-- DO de broadcast com 300 sockets, segurados por 60 agentes DO dentro da Cloudflare (IAD/EWR/MIA).
-- Cada agente pede a extensão ou não (upgrade por `fetch`, com ou sem o header).
-- 10 frames por segundo para cada socket, durante um minuto UTC inteiro por caso.
-- A CPU vem do GraphQL `durableObjectsPeriodicGroups` daquele minuto, dividida pelos envios.
-- 2 rodadas, com a ordem das variantes invertida.
+Harness: `scripts/latency-ws.ts`, with `workers/wsbench.js` and `workers/wsagent.js`.
+- Broadcast DO with 300 sockets, held by 60 DO agents inside Cloudflare (IAD/EWR/MIA).
+- Each agent either requests the extension or does not (upgrade via `fetch`, with or without the header).
+- 10 frames/s per socket, for a full UTC minute per case.
+- CPU comes from GraphQL `durableObjectsPeriodicGroups` for that minute, divided by sends.
+- 2 rounds, with variant order reversed.
 
-| µs de CPU do DO por envio (rodada 1 / 2) | patch 472 B | frame 8,7 KB |
+| DO CPU µs per send (round 1 / 2) | 472 B patch | 8.7 KB frame |
 |---|---|---|
-| cliente pede deflate (o 101 confirma a extensão nos 300) | 2,0* / 4,3 | 2,9 / 3,4 |
-| cliente não pede | 4,0 / 4,4 | 3,1 / 3,1 |
-| Worker com `no_web_socket_compression` | 4,8 / 4,2 | 4,1 / 3,1 |
+| client requests deflate (101 confirms extension on all 300) | 2.0* / 4.3 | 2.9 / 3.4 |
+| client does not request | 4.0 / 4.4 | 3.1 / 3.1 |
+| Worker with `no_web_socket_compression` | 4.8 / 4.2 | 4.1 / 3.1 |
 
-\* `outboundWebsocketMsgCount` daquele minuto veio parcial (43 mil contra 170 mil enviados). O número é a CPU dividida
-pelos envios contados pelo driver.
+\* `outboundWebsocketMsgCount` for that minute came back partial (43k vs. 170k sent). The number is CPU divided
+by the sends counted by the driver.
 
-- **O 101 visto do laptop** (`check` em `evidence/latency-ws.json`):
-  - flags padrão: `permessage-deflate; client_max_window_bits=15`, com 100 patches de ~490 B em **15,2 KB** no fio,
-    contra 50 KB sem compressão;
-  - com `no_web_socket_compression`: sem a extensão. A flag funciona em produção.
-- **Conclusão:** em produção quem comprime é a borda. Para o shard, a compressão é banda grátis: 3,3× menos bytes, CPU
-  igual. **Não desligar.**
-- **Mapa da rodada 2 corrigido:** os "17–21 µs por socket do `ws.send` nativo" eram o deflate do workerd local. Em
-  produção, o envio custa 3–5 µs por socket na CPU do DO.
+- **The 101 seen from the laptop** (`check` in `evidence/latency-ws.json`):
+  - default flags: `permessage-deflate; client_max_window_bits=15`, with 100 patches of ~490 B taking **15.2 KB** on the wire,
+    vs. 50 KB uncompressed;
+  - with `no_web_socket_compression`: no extension. The flag works in production.
+- **Conclusion:** in production the edge handles compression. For the shard, compression is free bandwidth: 3.3× fewer bytes, same
+  CPU. **Keep it enabled.**
+- **Round 2 map corrected:** the "17–21 µs per socket of native `ws.send`" was local workerd's deflate. In
+  production, sending costs 3–5 µs per socket of DO CPU.
 
-## 2. S2: leitura esperando o flush de outra escrita (medido)
+## 2. S2: read waiting on another write's flush (measured)
 
-- **Lido do código:**
-  - O caminho de leitura (`q`, `snap`, `POST /api/query` → `Shard.query`) não escreve.
-  - Nenhuma resposta faz `await storage.sync()`.
-  - O que segura a saída é o output gate.
-- **Harness:** `scripts/latency-gate.ts` com `workers/gatebench.js`.
-  - Um DO "shard" com um laço de escrita dentro dele.
-  - Um DO cliente vizinho faz 200 leituras sequenciais pelo WebSocket e por RPC, que é o caminho HTTP do Ember.
-  - 2 rodadas.
+- **Read from code:**
+  - The read path (`q`, `snap`, `POST /api/query` → `Shard.query`) does not write.
+  - No response calls `await storage.sync()`.
+  - What holds output back is the output gate.
+- **Harness:** `scripts/latency-gate.ts` with `workers/gatebench.js`.
+  - A "shard" DO running a write loop internally.
+  - A neighboring client DO runs 200 sequential reads over WebSocket and over RPC (Ember's HTTP path).
+  - 2 rounds.
 
-| Escrita concorrente (p50 / p95 / p99, ms) | 0/s | 5/s | 20/s | 100/s |
+| Concurrent writes (p50 / p95 / p99, ms) | 0/s | 5/s | 20/s | 100/s |
 |---|---|---|---|---|
-| SQL `INSERT`, cliente no mesmo colo (rodada 1) | 3 / 4 / 4 | 3 / 4 / **32** | 3 / **34** / 36 | **30 / 31 / 32** |
-| SQL, cliente a 36 ms (rodada 2) | 36 / 37 / 38 | 36 / **56** / 57 | **50** / 52 / 53 | **60** / 62 / 68 |
-| KV `put` com `allowUnconfirmed` (controle) | — | 2 / 3 / 4 | 1 / 2 / 3 | 1 / 3 / 4 |
+| SQL `INSERT`, client in same colo (round 1) | 3 / 4 / 4 | 3 / 4 / **32** | 3 / **34** / 36 | **30 / 31 / 32** |
+| SQL, client 36 ms away (round 2) | 36 / 37 / 38 | 36 / **56** / 57 | **50** / 52 / 53 | **60** / 62 / 68 |
+| KV `put` with `allowUnconfirmed` (control) | — | 2 / 3 / 4 | 1 / 2 / 3 | 1 / 3 / 4 |
 
-- **Uma leitura sem relação com a escrita espera o flush do commit anterior,** pelo socket e por RPC. A partir de ~30
-  escritas/s isso vale para toda leitura, com +~25–30 ms.
-- **O controle mostra que o mecanismo é o output gate.** `allowUnconfirmed` remove o atraso, mas só existe para `put` da
-  API KV. Para `sql.exec` não há opção documentada
-  ([SQLite storage API](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/), lida em
+- **An unrelated read waits for the previous commit's flush,** over both socket and RPC. Starting around ~30
+  writes/s this affects every read, adding +~25–30 ms.
+- **The control confirms the mechanism is the output gate.** `allowUnconfirmed` removes the delay, but only exists for KV API's
+  `put`. For `sql.exec` there is no documented option
+  ([SQLite storage API](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/), checked
   2026-11-14).
-- **O que fazer:** documentar como limite. Não há correção no runtime que preserve a garantia de leitura, porque o gate
-  segura toda saída do objeto.
-  - A alternativa seria um seguidor sem storage (um DO que recebe o change log e serve queries com atraso limitado).
-  - Ela muda a garantia (ler a própria escrita) e a arquitetura: ganho alto só para apps de escrita constante, com
-    esforço alto.
+- **What to do:** document it as a platform limit. No runtime fix can preserve the read guarantee, because the gate
+  holds all output from the object.
+  - The alternative would be a storage-less follower (a DO receiving the change log and serving bounded-staleness queries).
+  - That changes the guarantee (read-your-writes) and the architecture: high payoff only for constant-write apps, at
+    high effort.
 
-## 3. S3: tamanho do Worker e o auth sob demanda
+## 3. S3: Worker size and lazy-loaded auth
 
-### 3.1 Local (medido): de onde vem o volume
+### 3.1 Local (measured): where the size comes from
 
-Harness: `../local-bench/worker-bundle.ts` (`evidence/worker-bundle.txt`). O startup é do spawn à primeira resposta,
-contra um Worker trivial.
+Harness: `../local-bench/worker-bundle.ts` (`evidence/worker-bundle.txt`). Startup is spawn to first response,
+minus a trivial Worker.
 
-| Bundle | min / gzip | Startup no workerd (− trivial) | Maiores fatias |
+| Bundle | min / gzip | Startup in workerd (− trivial) | Largest slices |
 |---|---|---|---|
-| `init` sem auth | 280 / 95 KiB | +8 ms | `runtime/shard.ts` 61, `ember-values` 26, `server/engine.ts` 22 KiB |
+| `init` without auth | 280 / 95 KiB | +8 ms | `runtime/shard.ts` 61, `ember-values` 26, `server/engine.ts` 22 KiB |
 | `examples/email-lite` | 465 / 152 KiB | +18 ms | `postal-mime` 89, `ember-email` 84 KiB |
-| `init` com auth local | 1.183 / 335 KiB | **+39 ms** | `better-auth` 314, `kysely` 186, `@better-auth/core` 124, `zod` 100 KiB |
+| `init` with local auth | 1,183 / 335 KiB | **+39 ms** | `better-auth` 314, `kysely` 186, `@better-auth/core` 124, `zod` 100 KiB |
 
-- **Lido do código:** o `Shard` e o Worker só precisam de `verify(token)`, que usa `jose` e `better-auth/cookies`
-  (153 KiB). Mesmo assim, todo isolate avaliava o Better Auth inteiro e o `auth.config.ts`.
-- **Medido, manual:** com o Better Auth e o config atrás de `import()` no mesmo bundle (sem code splitting), o startup
-  local cai de 45 para **31 ms**; sem auth são 16,5 ms.
-- **Onde fica o resto:** o workerd ainda compila o texto. Tirar tudo exigiria o `Auth` num script separado, o que move o
-  namespace do DO de auth de projetos em produção. Fica de fora.
+- **Read from code:** `Shard` and the Worker only need `verify(token)`, which uses `jose` and `better-auth/cookies`
+  (153 KiB). Yet every isolate was evaluating all of Better Auth and `auth.config.ts`.
+- **Measured, manual:** putting Better Auth and the config behind `import()` in the same bundle (no code splitting) drops local
+  startup from 45 to **31 ms**; without auth it is 16.5 ms.
+- **Where the rest goes:** workerd still parses/compiles the script text. Removing all of it would require moving `Auth` to a separate script,
+  which changes the auth DO namespace for deployed projects. Out of scope.
 
-### 3.2 Produção (medido): antes, depois e sem auth
+### 3.2 Production (measured): before, after, and without auth
 
 Harness: `scripts/latency-cold.ts`.
-- O app do `ember init`, minificado como no `ember deploy`, atrás de um módulo de sonda que mede no Worker a RPC que
-  acorda um shard.
-- A cada tentativa os três scripts sobem de novo com um nonce, então toda versão é nova e todo isolate frio.
-- Ordem rotativa, 10 tentativas, das quais 9 medem o frio.
+- The `ember init` app, minified as in `ember deploy`, behind a probe module measuring in the Worker the RPC that
+  wakes a shard.
+- On every trial all three scripts are re-uploaded with a nonce, so every version is new and every isolate is cold.
+- Rotating order, 10 trials, 9 of which measure cold starts.
 
-| | sem auth | auth antes (eager) | **auth sob demanda** |
+| | without auth | auth before (eager) | **lazy auth** |
 |---|---|---|---|
-| `startup_time_ms` da API de upload, p50 (faixa) | 6 (6–14) | 53 (47–76) | **32** (24–60) |
-| Worker → shard existente, primeira chamada da versão nova, p50 | 144 ms | 242 ms | **192 ms** |
-| idem, amostras (ms) | 116–271 | 122, 235–320 | 115–198 |
-| penalidade sobre sem auth | — | **+98 ms** | **+48 ms** |
-| quente | 112 ms | 118 ms | 112 ms |
-| shard novo (criação + DDL) | 515 ms | 637 ms | 617 ms |
+| upload API `startup_time_ms`, p50 (range) | 6 (6–14) | 53 (47–76) | **32** (24–60) |
+| Worker → existing shard, first call on new version, p50 | 144 ms | 242 ms | **192 ms** |
+| same, samples (ms) | 116–271 | 122, 235–320 | 115–198 |
+| penalty over no auth | — | **+98 ms** | **+48 ms** |
+| warm | 112 ms | 118 ms | 112 ms |
+| new shard (creation + DDL) | 515 ms | 637 ms | 617 ms |
 
-A rodada anterior, de 5 tentativas antes e depois, deu o mesmo: startup 55 → 35, frio 241 → 190.
+The previous 5-trial before/after run gave the same result: startup 55 → 35, cold 241 → 190.
 
-**A mudança** (esta PR) é a entrada gerada para `ember/auth.config.ts`, que passa a usar `emberAuthLazy` de
+**The change** (this PR) is the generated entry for `ember/auth.config.ts`, which now uses `emberAuthLazy` from
 `@freecorps/ember-auth/lazy`:
-- **O `Auth` DO** carrega o Better Auth e o config dentro do `blockConcurrencyWhile` do boot, antes de qualquer evento.
-  Depois disso, a migração roda como antes.
-- **`/api/auth/*`** carrega na primeira requisição a esse caminho. Os outros caminhos não carregam nada.
-- **`verify`** (JWT, cookie cache, sessão), `rotateKeys`, `admin`, `api` e o roteamento usam configurações estáticas
-  (`{ basePath, baseURL?, cookieStrategy }`). A CLI as calcula no build, avaliando o config em Node como o codegen já
-  faz.
-  - O verificador é o mesmo de `emberAuth`: `settings.ts` é compartilhado, e um teste compara os dois resultados.
-  - Na forma função `defineAuth((env) => …)`, o primeiro `verify` carrega tudo, como antes.
-  - Se o config resolvido em runtime divergir do que o build viu, `console.error` avisa.
-- **Um `@freecorps/ember-auth` antigo**, sem `/lazy`, recebe a entrada de antes.
+- **The `Auth` DO** loads Better Auth and the config inside boot's `blockConcurrencyWhile`, before any event.
+  Migration then runs as before.
+- **`/api/auth/*`** loads on the first request to that path. Other paths load nothing.
+- **`verify`** (JWT, cookie cache, session), `rotateKeys`, `admin`, `api`, and routing use static settings
+  (`{ basePath, baseURL?, cookieStrategy }`). The CLI computes them at build time by evaluating the config in Node just as codegen already
+  does.
+  - The verifier is identical to `emberAuth`: `settings.ts` is shared, and a test compares both outputs.
+  - With the function form `defineAuth((env) => …)`, the first `verify` loads everything, as before.
+  - If the runtime-resolved config diverges from what build time saw, `console.error` warns.
+- **An older `@freecorps/ember-auth`**, without `/lazy`, gets the previous entry.
 
-Testes:
-- `packages/auth/test/lazy.test.ts` (workerd): cadastro e login pelo caminho preguiçoso; `verify` das três formas sem
-  carregar o Better Auth; o resultado igual ao do verificador completo; rotação e admin sem carga; forma função;
-  divergência.
-- `packages/cli/test/auth.test.ts`: o fluxo completo no Miniflare com o bundle real e a forma eager de fallback.
-- `examples/files-auth-jobs`: ponta a ponta, com o painel.
+Tests:
+- `packages/auth/test/lazy.test.ts` (workerd): sign-up and sign-in via the lazy path; all three `verify` modes without
+  loading Better Auth; parity with the full verifier; rotation and admin without loading; function form;
+  divergence warning.
+- `packages/cli/test/auth.test.ts`: full flow in Miniflare with the real bundle and eager fallback.
+- `examples/files-auth-jobs`: end-to-end, with the dashboard.
 
-## 4. S4: a query do Brasil hoje (medido)
+## 4. S4: query latency from Brazil today (measured)
 
 Harness: `scripts/latency-query.ts`.
-- O app do `ember init` na `main`, sem auth.
-- O shard ficou em MIA (proxy: um DO `Where` criado do mesmo jeito leu `cdn-cgi/trace`), e o Worker ficou em VCP.
-- 2 rodadas de 200 chamadas sequenciais, intercaladas.
+- The `ember init` app on `main`, without auth.
+- The shard landed in MIA (proxy: a `Where` DO created the same way read `cdn-cgi/trace`), and the Worker ran in VCP.
+- 2 rounds of 200 sequential calls, interleaved.
 
-| ms (p50 / p95 / p99) | rodada 1 | rodada 2 |
+| ms (p50 / p95 / p99) | round 1 | round 2 |
 |---|---|---|
-| laptop ↔ borda (`GET /health`, só o Worker) | 24 / 104 / 129 | 23 / 103 / 113 |
-| Worker (VCP) → shard (MIA), medido no Worker | 114 / 116 / 121 | 113 / 116 / 120 |
-| query HTTP (`POST /api/query`, `messages:list` take 10) | **139** / 198 / 211 | **139** / 202 / 210 |
-| query pelo socket (`q` num socket aberto) | **127** / 210 / 215 | **127** / 200 / 208 |
+| laptop ↔ edge (`GET /health`, Worker only) | 24 / 104 / 129 | 23 / 103 / 113 |
+| Worker (VCP) → shard (MIA), measured in Worker | 114 / 116 / 121 | 113 / 116 / 120 |
+| HTTP query (`POST /api/query`, `messages:list` take 10) | **139** / 198 / 211 | **139** / 202 / 210 |
+| socket query (`q` on an open socket) | **127** / 210 / 215 | **127** / 200 / 208 |
 
-- **Os 24 ms a mais da rodada 7 não aparecem.**
-  - HTTP: 139 contra 177–179 ms.
-  - Socket: 127 contra 169–172 ms.
-  - Os dois ficam abaixo do Convex daquela rodada (163–166).
-  - **Não é uma comparação válida:** o Convex não foi medido no mesmo dia (o projeto `ember-bench` precisa do
-    `.env.local` do dono). A rota de rede varia entre dias, e o próprio perf-remote viu 36 → 61 ms entre rodadas.
-- **A parcela dentro da Cloudflare é estável e cara.** Os ~114 ms do Worker em VCP até o DO em MIA são o oceano: o p99
-  fica só 7 ms acima do p50.
-- **A cauda medida aqui é da última milha.** O p95 do `/health`, que nem chega ao DO, já é 104 ms.
-- **Sem DO na América do Sul, o que sobra é escolher melhor o colo** (MIA contra EWR, +~40 ms no R8) **e medir o
-  usuário real (S6).**
-- **Lido do código:** cada chamada HTTP com token faz duas RPCs ao DO (`warm()` em `waitUntil`, mais a chamada em si,
-  `worker.ts:345`). Como o `verify` é local, o `warm` não antecipa nada e dobra as requisições de DO cobradas no caminho
-  HTTP. É custo, não latência. Não mudado.
+- **Round 7's extra 24 ms do not appear.**
+  - HTTP: 139 vs. 177–179 ms.
+  - Socket: 127 vs. 169–172 ms.
+  - Both beat Convex from that round (163–166).
+  - **Not a valid comparison:** Convex was not measured on the same day (`ember-bench` needs the
+    owner's `.env.local`). Network routes shift day to day, and `perf-remote` itself saw 36 → 61 ms between rounds.
+- **The in-Cloudflare leg is stable and expensive.** The ~114 ms from the VCP Worker to the MIA DO is the ocean: p99
+  is only 7 ms above p50.
+- **The tail measured here is last-mile.** `/health`, which never touches the DO, already has a 104 ms p95.
+- **Without a DO in South America, what remains is better colo selection** (MIA vs. EWR, +~40 ms in R8) **and measuring
+  real users (S6).**
+- **Read from code:** every authenticated HTTP call makes two DO RPCs (`warm()` in `waitUntil`, plus the call itself,
+  `worker.ts:345`). Since `verify` is local, `warm` saves nothing and doubles billed DO requests on the HTTP
+  path. That is cost, not latency. Left unchanged.
 
-## 5. S5: pendências das PRs #77 e #79 (não medido)
+## 5. S5: follow-ups from PRs #77 and #79 (not measured)
 
-Precisam de um app com auth e de um gerador de carga que fale o protocolo autenticado (o `loadgen.js` não fala). Ficam
-para uma rodada própria:
-- CPU por commit do fan-out autenticado;
-- wake com inscrições dormentes;
-- `httpFirst` e `resume` de cache pela borda real;
-- `put` sob carga com um savepoint por lote;
-- paginação com fronteira fixa.
+These require an auth-enabled app and a load generator that speaks the authenticated protocol (`loadgen.js` does not). Deferred
+to a dedicated round:
+- CPU per commit for authenticated fan-out;
+- wake with dormant subscriptions;
+- `httpFirst` and cache `resume` through the real edge;
+- `put` under load with one savepoint per batch;
+- fixed-boundary pagination.
 
-## 6. S6: telemetria do usuário real (desenho; implementado na v0.10)
+## 6. S6: real-user telemetry (design; implemented in v0.10)
 
-> Implementado na PR 6a-2 com estas diferenças do desenho: `rum: { sampleRate }` (não `sample`), sem ajuste pelo
-> servidor no `ready`; um ponto por balde (`double10` balde, `double11` amostras, `double12` peso) em vez de baldes
-> em colunas; o colo do DO só em memória (não em `_ember_rt_meta` nem no catálogo), por `ready.colo` ou `{t:"colo"}`;
-> a tela mostra cartões e o mapa país × colo (sem a série com marcadores de deploy). Contrato: contracts.md, RUM.
+> Implemented in PR 6a-2 with these differences from the design: `rum: { sampleRate }` (not `sample`), no server-side
+> override in `ready`; one data point per bucket (`double10` bucket, `double11` samples, `double12` weight) instead of buckets
+> across columns; DO colo kept in memory only (not in `_ember_rt_meta` or the catalog), via `ready.colo` or `{t:"colo"}`;
+> the screen shows summary cards and the country × colo heatmap (no time series with deploy markers). Contract: contracts.md, RUM.
 
-**O que coletar no cliente** (`EmberClient`, sem custo quando desligado):
+**What to collect on the client** (`EmberClient`, zero cost when disabled):
 
-| Métrica | Como medir | Observação |
+| Metric | How to measure | Notes |
 |---|---|---|
-| `connect` | `new WebSocket` → `ready` (e → primeiro `snap`) | separa o socket do primeiro valor |
-| `first_value` | `subscribe()` → primeiro valor | com a origem: `cache`/`http`/`snap` |
-| `ack` | `mutate` → `mres` | RTT + flush; a cauda mostra fila e group commit |
-| `rtt` | o heartbeat que já existe (`ping` → `pong`, auto-resposta que não acorda o DO) | RTT puro até o DO |
-| `reconnect` | contagem, motivo (close code, heartbeat, `offline`) e tempo até `ready` | — |
-| `resume` | `unchanged` × valor inteiro, e bytes | mostra se o cache paga |
+| `connect` | `new WebSocket` → `ready` (and → first `snap`) | separates socket setup from first value |
+| `first_value` | `subscribe()` → first value | with source: `cache`/`http`/`snap` |
+| `ack` | `mutate` → `mres` | RTT + flush; tail reveals queuing and group commit |
+| `rtt` | existing heartbeat (`ping` → `pong`, auto-response that does not wake the DO) | pure RTT to the DO |
+| `reconnect` | count, reason (close code, heartbeat, `offline`), and time to `ready` | — |
+| `resume` | `unchanged` vs. full value, and bytes | shows whether the cache pays off |
 
-**Envio:**
-- **Sem frame novo no socket.** Um `POST /api/_ember/rum` em lote, a cada 60 s ou no `pagehide` (`sendBeacon`), com
-  no máximo ~2 KB.
-- **Formato:** histogramas agregados no cliente (buckets log₂ de ms) por métrica e shard.
-- **Amostragem por sessão:** `rum: { sample: 0.05 }`, sorteada uma vez por carga do app. O servidor pode ajustar pelo
+**Shipping:**
+- **No new socket frame.** A batched `POST /api/_ember/rum` every 60 s or on `pagehide` (`sendBeacon`), capped at
+  ~2 KB.
+- **Format:** client-aggregated histograms (log₂ ms buckets) per metric and shard.
+- **Per-session sampling:** `rum: { sample: 0.05 }`, drawn once per app load. The server may override it via
   `ready` (`rumSample`).
-- **Sem dado pessoal.** Não vai id de usuário, IP, `clientId` nem args.
-  - Vai o *kind* do shard; a *key* só quando o app marcar o shard como não sensível.
-  - Vão a função, a plataforma e a versão do SDK.
-  - O país vem de `request.cf.country` e o colo de entrada de `request.cf.colo`, ambos no Worker. O IP nunca é gravado.
+- **No personal data.** No user id, IP, `clientId`, or args.
+  - Sends the shard *kind*; *key* only when the app marks the shard as non-sensitive.
+  - Sends function name, platform, and SDK version.
+  - Country comes from `request.cf.country` and ingress colo from `request.cf.colo`, both in the Worker. IPs are never stored.
 
-**Onde guardar:**
-- No mesmo Analytics Engine (`EMBER_METRICS`), com `blob5 = "rum"`.
-- `blob4` = métrica, `blob8` = shard (ou kind), `blob10`–`12` = país, colo de entrada e colo do DO.
-- `double1`–`n` = buckets ou p50/p90/p99 e contagem do lote, com o peso em `double5`.
-- **O colo do DO:** o shard lê `/cdn-cgi/trace` uma vez por vida, guarda em `_ember_rt_meta` e o publica no catálogo
-  (coluna `colo` em `shards`) e no `ready`.
+**Storage:**
+- Same Analytics Engine dataset (`EMBER_METRICS`), with `blob5 = "rum"`.
+- `blob4` = metric, `blob8` = shard (or kind), `blob10`–`12` = country, ingress colo, and DO colo.
+- `double1`–`n` = buckets or p50/p90/p99 and batch count, with weight in `double5`.
+- **DO colo:** the shard reads `/cdn-cgi/trace` once in its lifetime, stores it in `_ember_rt_meta`, and publishes it in the catalog
+  (`colo` column in `shards`) and in `ready`.
 
-**Tela no painel (`apps/dashboard`):** uma página "Latência real", ao lado de `health.tsx` e `shards.tsx`.
-1. **Cartões:** p50/p95 de `first_value`, `ack` e `rtt` nas últimas 24 h, e a taxa de reconexão.
-2. **Mapa de calor país × colo do DO**, com p50 de `rtt` e sessões.
-3. **Tabela por shard:** colo, p50/p95 de `ack` e `first_value`, inscritos e última escrita.
-4. **Série temporal** de p95 com marcadores de deploy.
+**Dashboard screen (`apps/dashboard`):** a "Real Latency" page alongside `health.tsx` and `shards.tsx`.
+1. **Cards:** 24 h p50/p95 for `first_value`, `ack`, and `rtt`, plus reconnect rate.
+2. **Country × DO colo heatmap**, showing `rtt` p50 and session count.
+3. **Per-shard table:** colo, `ack` and `first_value` p50/p95, subscribers, and last write.
+4. **Time series** of p95 with deploy markers.
 
-A consulta é a de `metrics-sql.ts` com `WHERE blob5 = 'rum'`.
+Query reuses `metrics-sql.ts` with `WHERE blob5 = 'rum'`.
 
-## 7. Recursos e custo
+## 7. Resources and cost
 
-**Criados e apagados** (`evidence/latency-cleanup.txt`; inventário final vazio de scripts, namespaces e D1):
-- Workers `ember-spike-lat-ws`, `-ws-nocomp`, `-agent`, `-gate`, `-cold-noauth`, `-cold-auth`, `-cold-eager` e `-q`.
-- Os namespaces de DO deles.
-- Nada de D1, rota, domínio, R2 ou Queue.
-- Segredos gerados por processo, guardados como secrets dos Workers, fora de log e de arquivo versionado. A evidência
-  passa por redação (conta, subdomínio).
+**Created and deleted** (`evidence/latency-cleanup.txt`; final inventory empty of scripts, namespaces, and D1):
+- Workers `ember-spike-lat-ws`, `-ws-nocomp`, `-agent`, `-gate`, `-cold-noauth`, `-cold-auth`, `-cold-eager`, and `-q`.
+- Their DO namespaces.
+- No D1, route, domain, R2, or Queue.
+- Secrets generated per process, stored as Worker secrets, kept out of logs and tracked files. Evidence
+  is redacted (account, subdomain).
 
-**Volume** (extrapolado das contagens): ~2 M envios de WebSocket (que não são cobrados), ~30 mil requisições de DO e
-~20 mil linhas escritas. Ficou dentro do incluído no Workers Paid, com custo marginal de ~US$ 0.
+**Volume** (extrapolated from counts): ~2M WebSocket sends (unbilled), ~30k DO requests, and
+~20k rows written. Stayed inside Workers Paid included allowances, marginal cost ~$0.
 
-## 8. Recomendação (ordem de ganho por esforço)
+## 8. Recommendations (ordered by impact per effort)
 
-1. **Feito nesta PR, S3:** Better Auth sob demanda. Corta pela metade o custo do isolate frio com auth (+98 → +48 ms no
-   p50) e o startup (53 → 32 ms), sem mudar storage nem a API pública.
-2. **S6, telemetria do usuário real + colo do shard:** esforço médio. Sem ela, as conclusões de latência continuam
-   vindo de um laptop em Campinas. O colo (uma leitura de `cdn-cgi/trace` por vida do shard) é a parte mais barata e
-   pode vir antes.
-3. **`warm` só quando o `verify` vai à rede:** esforço mínimo. Metade das requisições de DO do caminho HTTP com token.
-4. **S3, o resto:** o `Auth` num script separado tiraria os 48 ms que sobram, mas exige migrar o namespace do DO de auth
-   dos projetos existentes. Só vale com um caminho de migração seguro.
-5. **S2:** documentado como limite da plataforma, com estes números. Um seguidor sem storage só se um app real de
-   escrita constante sofrer com isso.
-6. **S1:** nada a fazer. A compressão fica ligada.
-7. **S4 e S5:** repetir o lado Convex no mesmo dia e as pendências do §5 numa rodada própria.
+1. **Done in this PR, S3:** lazy Better Auth. Cuts cold-isolate auth overhead in half (+98 → +48 ms
+   p50) and startup time (53 → 32 ms), without changing storage or public APIs.
+2. **S6, real-user telemetry + shard colo:** medium effort. Without it, latency conclusions keep
+   coming from a single laptop in Campinas. Colo detection (one `cdn-cgi/trace` read per shard lifetime) is the cheapest part and
+   can land first.
+3. **`warm` only when `verify` hits the network:** minimal effort. Cuts DO requests in half on authenticated HTTP paths.
+4. **S3, the remainder:** moving `Auth` to a separate script would eliminate the remaining 48 ms, but requires migrating the auth DO namespace
+   for existing projects. Only worth doing with a safe migration path.
+5. **S2:** documented as a platform limit with these numbers. A storage-less follower is only warranted if a real
+   constant-write app actually hits this.
+6. **S1:** nothing to do. Keep compression on.
+7. **S4 and S5:** rerun the Convex side on the same day and cover the §5 follow-ups in a dedicated round.
 
-## Ressalvas
+## Caveats
 
-- **Agentes do P1:** a contagem de bytes e o JSON no lado dos agentes (o `ev.data` de um WebSocket cliente do Workers)
-  não bateram com o que o laptop recebeu. A CPU do DO e a contagem de mensagens não dependem disso, e o conteúdo foi
-  conferido pelo laptop (`check`).
-- **P3:** amostras de "frio" de ~115 ms, iguais ao quente, aparecem nas três variantes. Provavelmente a versão nova
-  ainda não tinha chegado ao isolate do DO. As medianas usam todas as amostras.
-- **P2:** é um micro-teste da plataforma, não o runtime do Ember. O efeito vale para qualquer saída do objeto, o que
-  inclui o Ember.
-- **Local:** o payload do S1 é sintético (ids e texto pseudoaleatórios), e o startup local inclui o processo do
-  workerd.
+- **P1 agents:** byte counts and JSON on the agent side (`ev.data` on a Workers client WebSocket)
+  did not match what the laptop received. DO CPU and message counts do not depend on that, and payload contents were
+  verified from the laptop (`check`).
+- **P3:** ~115 ms "cold" samples—matching warm latency—showed up in all three variants. Likely the new version
+  had not yet propagated to the DO isolate. Medians include all samples.
+- **P2:** platform micro-benchmark, not the Ember runtime. The effect applies to any output from the object, which
+  includes Ember.
+- **Local:** the S1 payload is synthetic (pseudorandom ids and text), and local startup includes spawning the
+  workerd process.

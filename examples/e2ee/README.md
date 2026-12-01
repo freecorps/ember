@@ -1,99 +1,54 @@
 # E2EE
 
-Uma org cifrada de ponta a ponta num app real: o exemplo da PR 10 do
-[`@freecorps/ember-e2ee`](../../packages/e2ee) ([desenho](../../docs/design/e2ee.md)). O servidor guarda cadeias assinadas,
-chaves seladas para chaves públicas e envelopes; nenhuma chave nem texto dos campos cifrados chega a ele em claro. Toda a
-parte do cliente que toca uma chave está em [`web/src/secure.ts`](web/src/secure.ts), sem DOM nem React: a página, os
-testes no workerd e o teste no Chromium rodam esse mesmo módulo.
+An end-to-end encrypted organization in a real app: the PR 10 example for [`@freecorps/ember-e2ee`](../../packages/e2ee) ([design doc](../../docs/design/e2ee.md)). The server stores signed keychains, keyboxes sealed to public keys, and encrypted envelopes; no key or plaintext of encrypted fields ever reaches the server. Every part of the client that touches a key lives in [`web/src/secure.ts`](web/src/secure.ts), free of DOM or React: the web app, workerd tests, and Chromium browser test all run that exact module.
 
-## O que mostra
+## What it shows
 
-| Fluxo | Onde | Teste |
+| Flow | Where | Test |
 |---|---|---|
-| Criação da org e sigchain: `org_init` coassinado pela chave raiz da org e pelo criador, chave de membro, epoch 1 do escopo, política assinada, keyboxes; os 4 elos e o keybox do criador numa única transação (`e2ee.bootstrapOrg`: tudo ou nada) | `SecureSession.createOrg` / `addMember` / `openOrg`, [`ember/e2ee.ts`](ember/e2ee.ts) | `test/e2ee.test.ts` (1º; "createOrg is atomic") |
-| Desbloqueio e custódia: Master Key, Recovery Key (kit de 24 palavras), vault com passphrase (scrypt), conferidos contra a cadeia verificada; `lock()` zera tudo, e um `lock()` no meio de `onboard`/`unlock` não adota nada e zera os segredos que eles criaram | `onboard` / `unlock` / `lock` | `test/e2ee.test.ts` (1º; "lock() during an in-flight onboard() or unlock()"), Chromium |
-| Documentos cifrados (`.e2ee({ mode: "required" })`): o app escreve e lê em claro, o plugin sela e abre | [`ember/docs.ts`](ember/docs.ts), [`ember/schema.ts`](ember/schema.ts) | `test/e2ee.test.ts` (1º, 2º), Chromium |
-| Arquivos cifrados no R2 (`EMBERF2`, chunks de 1 MiB, File DEK dentro do documento): leitura inteira e por range | `uploadFile` / `readFile` / `readRange` | `test/e2ee.test.ts` (6º) |
-| Compartilhamento O(1): 1 linha de grant, nada re-cifrado nem re-enviado; um convidado sem a chave da org abre o documento e o arquivo | `share` / `openShared` | `test/e2ee.test.ts` (7º) |
-| Entrada de email zero-access (`@freecorps/ember-email/e2ee`): o Worker sela a mensagem com a chave PÚBLICA do escopo antes de gravar qualquer coisa; a caixa só se conecta num domínio que a org provou ser dela (registro TXT `_ember-mail.<domínio>`), com a chave ATUAL do escopo como a cadeia da org a tem no servidor, e com um nome que nenhuma outra org tem | [`ember/mail.ts`](ember/mail.ts), [`ember/ember.config.ts`](ember/ember.config.ts), `claimDomain` / `verifyDomain` / `connectMailbox` | `test/e2ee.test.ts` (8º, 9º: a caixa pagina; "a zero-access mailbox needs a domain…") |
-| Tabela mista (`optional`) e busca completa: o FTS5 do servidor cobre as notas em claro, o índice local (sqlite-wasm `:memory:` num Worker) todas, `hybridSearch` junta | [`ember/notes.ts`](ember/notes.ts), `notesSearch` | `test/e2ee.test.ts` (10º), Chromium |
-| `.e2ee()` ligado: a política assinada passa a cifrar `notes`, e as notas antigas em claro migram com `runClientMigration` (`ember e2ee migrate --direction encrypt --key-file`) | [`ember/e2eeMigrate.ts`](ember/e2eeMigrate.ts) | `test/e2ee.test.ts` (10º) |
-| Pareamento de dispositivo (QR + SAS pelo canal efêmero do shard): o novo aparelho recebe a Master Key, nada gravado | `startPairing` / `joinPairing` | `test/e2ee.test.ts` (11º) |
-| Primeiro contato: a cadeia da org só é aceita sem pin com o id da chave raiz (o link de convite que `createOrg` permite montar: a âncora que o servidor não escolhe) ou com o criador (na página, o dono que o Better Auth do servidor informa: confiança no primeiro uso); `lock()` zera também as chaves do aparelho e um `lock()` durante `openOrg` não instala nada; `refreshOrg` só confirma uma política mais fraca que o usuário aceitou | `openOrg` / `lock` / `refreshOrg` | `test/e2ee.test.ts` (4º, 5º) |
-| Ids que o plugin gera, no engine real: um membro ocupa de propósito os slots seguintes de uma rajada e ela grava inteira (retry sob id novo) | o plugin (`@freecorps/ember-e2ee/client`) | `test/e2ee.test.ts` (3º) |
-| Guarda de epoch e gatilhos do Better Auth | [`ember/triggers.ts`](ember/triggers.ts) | (todos) |
+| Org creation & sigchain: `org_init` co-signed by the org root key and creator, member key, scope epoch 1, signed policy, keyboxes; all 4 links and the creator's keybox in one transaction (`e2ee.bootstrapOrg`: all-or-nothing) | `SecureSession.createOrg` / `addMember` / `openOrg`, [`ember/e2ee.ts`](ember/e2ee.ts) | `test/e2ee.test.ts` (1st; "createOrg is atomic") |
+| Unlock & custody: Master Key, Recovery Key (24-word kit), passphrase vault (scrypt), verified against the signed chain; `lock()` zeros everything, and a `lock()` mid-`onboard`/`unlock` adopts nothing and zeros any secrets created in flight | `onboard` / `unlock` / `lock` | `test/e2ee.test.ts` (1st; "lock() during an in-flight onboard() or unlock()"), Chromium |
+| Encrypted documents (`.e2ee({ mode: "required" })`): the app reads and writes plaintext objects while the plugin seals and opens envelopes | [`ember/docs.ts`](ember/docs.ts), [`ember/schema.ts`](ember/schema.ts) | `test/e2ee.test.ts` (1st, 2nd), Chromium |
+| Encrypted R2 files (`EMBERF2`, 1 MiB chunks, File DEK inside the document): full read and range reads | `uploadFile` / `readFile` / `readRange` | `test/e2ee.test.ts` (6th) |
+| O(1) sharing: 1 grant row, nothing re-encrypted or re-uploaded; a guest without the org key opens both the document and the file | `share` / `openShared` | `test/e2ee.test.ts` (7th) |
+| Zero-access inbound email (`@freecorps/ember-email/e2ee`): the Worker seals the incoming message to the scope's PUBLIC key before storing anything; a mailbox only binds to a domain the org proved it owns (`_ember-mail.<domain>` TXT record), with the scope's CURRENT key from the org chain, and a globally unique mailbox name | [`ember/mail.ts`](ember/mail.ts), [`ember/ember.config.ts`](ember/ember.config.ts), `claimDomain` / `verifyDomain` / `connectMailbox` | `test/e2ee.test.ts` (8th, 9th: mailbox pagination; "a zero-access mailbox needs a domain…") |
+| Mixed table (`optional`) and hybrid search: server FTS5 covers plaintext notes, the local index (sqlite-wasm `:memory:` in a Worker) covers all notes, `hybridSearch` merges them | [`ember/notes.ts`](ember/notes.ts), `notesSearch` | `test/e2ee.test.ts` (10th), Chromium |
+| Toggling `.e2ee()` on: the signed policy starts encrypting `notes`, and older plaintext notes migrate via `runClientMigration` (`ember e2ee migrate --direction encrypt --key-file`) | [`ember/e2eeMigrate.ts`](ember/e2eeMigrate.ts) | `test/e2ee.test.ts` (10th) |
+| Device pairing (QR + SAS over the shard's ephemeral channel): the new device receives the Master Key with nothing written to storage | `startPairing` / `joinPairing` | `test/e2ee.test.ts` (11th) |
+| First contact: without a pin, the org chain is only accepted with the root key id (the invite link `createOrg` produces — an anchor the server cannot choose) or the creator (on the page, the Better Auth owner: TOFU); `lock()` also zeros device keys, a `lock()` during `openOrg` installs nothing, and `refreshOrg` only confirms a weaker policy if the user accepted it | `openOrg` / `lock` / `refreshOrg` | `test/e2ee.test.ts` (4th, 5th) |
+| Plugin-generated IDs on the real engine: another member deliberately occupies the next slots of a burst and every write still commits (retried under a fresh ID) | the plugin (`@freecorps/ember-e2ee/client`) | `test/e2ee.test.ts` (3rd) |
+| Epoch guard and Better Auth triggers | [`ember/triggers.ts`](ember/triggers.ts) | (all) |
 
-Os invariantes do §2.2 do desenho aparecem nos testes: depois de cada fluxo, o teste lê o SQLite do próprio DO e o R2
-(`runInDurableObject`, `env.EMBER_FILES`), como faria alguém com o banco: nenhum texto de campo cifrado, nenhuma linha
-extra no caminho comum (na tabela mista `notes`, a nota em claro grava exatamente 4 linhas e a cifrada 3, a linha de
-FTS do texto a menos; nenhuma das duas escritas grava linha nas tabelas do componente), e o pareamento não grava nada
-no shard. No Chromium, depois do `lock()`, o teste lê o Web Storage inteiro, confirma que não há banco IndexedDB nem
-arquivo no OPFS (e leria e procuraria cada registro e arquivo que houvesse): nenhum plaintext.
+The invariants from §2.2 of the design doc are checked directly in the tests: after each flow, tests inspect the Durable Object's raw SQLite and R2 (`runInDurableObject`, `env.EMBER_FILES`), just as someone with direct database access could — zero plaintext of encrypted fields, zero extra rows on the hot path (in the mixed `notes` table, a plaintext note writes 4 rows and an encrypted note writes 3, skipping the FTS text row; neither write touches the E2EE component's tables), and pairing writes zero rows to the shard. In Chromium, after `lock()`, the test inspects all Web Storage and confirms there is no IndexedDB database or OPFS file (and would scan any present): zero plaintext.
 
-## Rodar
+## Run
 
 ```sh
-bun install                       # na raiz do repositório
+bun install                       # from the repository root
 cd examples/e2ee
 
-bun run dev                       # terminal 1: o backend (ember dev) em http://localhost:8787
-bun run web                       # terminal 2: a página, em http://localhost:5173
+bun run dev                       # terminal 1: backend (ember dev) on http://localhost:8787
+bun run web                       # terminal 2: web app on http://localhost:5173
 ```
 
-Crie uma conta, defina a passphrase (o Recovery Key aparece uma vez), crie uma org e escreva documentos e notas. As notas
-começam em claro (a política assinada cifra só `docs`); "Encrypt notes" assina a política nova e as próximas saem
-cifradas; a busca encontra todas. "Lock" apaga as chaves da memória; desbloqueie de novo com a passphrase.
+Create an account, set a passphrase (the Recovery Key is shown once), create an org, and write docs and notes. Notes start in plaintext (the initial signed policy encrypts only `docs`); "Encrypt notes" signs the updated policy so subsequent notes are encrypted, while search still finds all of them. "Lock" wipes keys from memory; unlock again with your passphrase.
 
-## Testes
+## Tests
 
 ```sh
-bun run test     # codegen, tsc, a suíte workerd (test/*.test.ts) e a do Chromium (test/browser)
+bun run test     # codegen, tsc, workerd suite (test/*.test.ts), and Chromium suite (test/browser)
 ```
 
-- `test/*.test.ts` (workerd, `vitest.config.ts`): o Worker do app com Durable Objects, R2, o DO do Better Auth, o
-  componente de email e o canal efêmero reais; cada cliente é um `EmberClient` com o plugin.
-- `test/browser` (`vitest.browser.config.ts`): o mesmo app no runtime local de verdade (o bundle que `ember deploy`
-  envia, no Miniflare/workerd) e um Chromium headless (playwright-core). Reaproveita um navegador do Playwright já
-  instalado e é pulado sem ele; com `EMBER_REQUIRE_BROWSER=1` (como no CI), a falta dele falha.
+- `test/*.test.ts` (workerd, `vitest.config.ts`): the app Worker with real Durable Objects, R2, the Better Auth DO, the email component, and ephemeral channels; each client is an `EmberClient` with the E2EE plugin.
+- `test/browser` (`vitest.browser.config.ts`): the same app running on the real local runtime (the exact bundle `ember deploy` uploads, on Miniflare/workerd) driven by headless Chromium (`playwright-core`). Reuses an already installed Playwright browser and skips if none is present; with `EMBER_REQUIRE_BROWSER=1` (as in CI), a missing browser fails the test.
 
-## Limites deste exemplo
+## Limitations of this example
 
-- Sem Key Transparency: a org usa `tofu-alert` com pins locais (o `--no-kt` da migração). Com KT, `verifyOrgWithKt` e um
-  witness entram no lugar de `verifyOrg` (README do pacote, "Key Transparency").
-- A busca completa (índice local + servidor) roda só no Chromium: o workerd não compila Wasm em tempo de execução, e o
-  SQLite do DO não aceita o `BEGIN`/`PRAGMA` do índice local. No workerd o teste cobre a metade do servidor (o FTS5 só vê
-  as notas em claro).
-- O compartilhamento usa um grant para um membro "convidado" (na cadeia, sem keybox). Links `#k=` com senha e grants para
-  outras orgs estão no README do pacote.
-- **Email zero-access não é cifrado de ponta a ponta na chegada.** O SMTP entrega a mensagem em claro ao Worker (o
-  hook `email()` do componente), que a sela com a chave pública do escopo antes de gravar qualquer coisa. O que fica no
-  servidor (DO, R2) é só ciphertext, mas o Worker viu o conteúdo naquela execução: quem controla o código do Worker
-  pode ler (ou desviar) o email que chega a partir de então. Os metadados de roteamento (remetente, destinatário,
-  horário) ficam em claro.
-- **Posse do domínio da caixa.** Um admin reivindica o domínio (`claimDomain`: o servidor devolve o registro TXT
-  `_ember-mail.<domínio>` = `ember-mail-verify=<token>`), publica no DNS e chama `verifyDomain`: o servidor lê o TXT por
-  DNS-over-HTTPS (`MAIL_DNS_URL`, padrão o resolvedor da Cloudflare; nos testes, o falso de `test/dns.ts`). Só um
-  endereço num domínio verificado para a org conecta uma caixa (`DomainUnverified`), um domínio verificado por uma org
-  não é reivindicado por outra (`DomainTaken`), e o nome de uma caixa de outra org é recusado ANTES de o componente de
-  email ser tocado (`MailboxTaken`). A chave enviada tem de ser a época ATUAL do escopo `org:<id>` como o servidor a lê
-  da cadeia (`org.scopePublicKey`; `KeyMismatch` senão): o cliente a tira da cadeia que ele verificou, e o servidor não
-  aceita uma chave inventada nem de outra época. Limite: a prova é a de quem controla o DNS do domínio naquele momento;
-  um domínio que muda de dono continua verificado para a org (revogar fica fora do exemplo).
-- **Primeiro contato com a org.** Sem pin (aparelho novo, storage limpo, membro convidado), `openOrg` exige o id da
-  chave raiz (o link de convite que a página mostra ao criar a org: `#org=<id>&root=<hex>`) ou o criador; a página usa o
-  dono da org no Better Auth como criador quando não há link, e a Master Key dele vem da cadeia de usuário dele, que
-  também é TOFU no primeiro contato (com KT, `verifyOrgWithKt` fecha essa porta).
-- **`createOrg` é atômico.** Os 4 elos iniciais (`org_init`, a chave de membro do criador, a época 1, a política) são
-  montados e VERIFICADOS no cliente, o keybox da época 1 do criador é selado contra essa cadeia verificada, e uma única
-  mutation (`e2ee.bootstrapOrg`) grava tudo numa transação do shard da org: ou tudo fica, ou nada (rede caída antes
-  de gravar, aba fechada: chame `createOrg` de novo). Se gravou e só a resposta se perdeu, um novo `createOrg` falha
-  com `E2eeConflict` (a cadeia já tem cabeça): desbloqueie e abra a org com `openOrg(orgId, { creatorUserId })`. Depois a cadeia é lida de volta, verificada contra o criador e comparada com a
-  montada, e só então a chave entra no keyring (um `lock()` no meio não instala nada; a org existe e abre depois de um
-  desbloqueio).
-- **Retry de ids.** O plugin repete sob um id novo uma escrita desta sessão recusada com `DocumentExists` num id que ele
-  gerou (até 3 vezes, também na fila offline da sessão). Uma mutation restaurada do storage depois de um restart também,
-  com `e2eeOfflineStorage` + `e2eeRestoredMutations` (`@freecorps/ember-e2ee/offline`): o registro guarda que o id foi
-  gerado pelo plugin e sob qual identidade E2EE (`e2eeGenId`), e uma recusa `DocumentExists { slot: true }` (OUTRO
-  documento ocupa aquele µs da tabela; o id dela nunca foi gravado) é selada de novo sob um id novo, só por essa
-  identidade e sempre cifrada. Um `DocumentExists` do id exato (sem `slot`: a mutation pode ter rodado) nunca é
-  repetido, nem um id que o app deu: chegam ao `onRestoredMutationResult` como vieram.
+- **No Key Transparency:** the org uses `tofu-alert` with local pins (`--no-kt` in migrations). With KT enabled, `verifyOrgWithKt` and a witness replace `verifyOrg` (see the package README, "Key Transparency").
+- **Full hybrid search runs only in Chromium:** workerd does not compile Wasm at runtime, and DO SQLite does not accept the local index's `BEGIN`/`PRAGMA` statements. The workerd test covers the server half (FTS5 only sees plaintext notes).
+- **Sharing** uses a grant to a "guest" member (on the chain, without a keybox). Password-protected `#k=` links and cross-org grants are documented in the package README.
+- **Zero-access email is not end-to-end encrypted on arrival.** SMTP delivers the message in plaintext to the Worker (the email component's `email()` hook), which seals it to the scope's public key before storing anything. Everything stored on the server (DO, R2) is ciphertext, but the Worker saw the content during that execution: whoever controls the Worker code can read (or divert) future incoming mail. Routing metadata (sender, recipient, timestamp) stays in plaintext.
+- **Mailbox domain ownership.** An admin claims a domain (`claimDomain`: the server returns a TXT record `_ember-mail.<domain>` = `ember-mail-verify=<token>`), publishes it in DNS, and calls `verifyDomain`: the server reads the TXT record over DNS-over-HTTPS (`MAIL_DNS_URL`, defaulting to Cloudflare's resolver; mocked in tests by `test/dns.ts`). Only an address on a domain verified for the org can connect a mailbox (`DomainUnverified`), a domain verified by one org cannot be claimed by another (`DomainTaken`), and a mailbox name belonging to another org is rejected BEFORE touching the email component (`MailboxTaken`). The supplied public key must match the CURRENT epoch of scope `org:<id>` as read from the org chain on the server (`org.scopePublicKey`; otherwise `KeyMismatch`): the client takes it from the chain it verified, and the server accepts neither an invented key nor one from another epoch. Limitation: proof reflects whoever controls DNS at verification time; a domain that later changes hands remains verified for the org (revocation is outside this example).
+- **Org first contact.** Without a pin (new device, cleared storage, invited member), `openOrg` requires either the root key id (the invite link shown on org creation: `#org=<id>&root=<hex>`) or the creator; when no link is present, the page uses the Better Auth org owner as creator, whose Master Key comes from their user chain, which is also TOFU on first contact (with KT, `verifyOrgWithKt` closes that gap).
+- **`createOrg` is atomic.** The 4 initial links (`org_init`, creator member key, epoch 1, policy) are built and VERIFIED on the client, the creator's epoch 1 keybox is sealed against that verified chain, and a single mutation (`e2ee.bootstrapOrg`) writes everything in one transaction on the org shard: all-or-nothing (if the network drops before committing or the tab closes, call `createOrg` again). If it committed and only the response was lost, retrying `createOrg` fails with `E2eeConflict` (the chain already has a head): unlock and open the org with `openOrg(orgId, { creatorUserId })`. The chain is then read back, verified against the creator, and compared with what was built before installing the key in the keyring (a mid-flight `lock()` installs nothing; the org exists and opens after unlocking).
+- **ID retries.** The plugin retries under a fresh ID any write from the current session rejected with `DocumentExists` on a plugin-generated ID (up to 3 times, including in the session's offline queue). A mutation restored from storage after a restart does the same when using `e2eeOfflineStorage` + `e2eeRestoredMutations` (`@freecorps/ember-e2ee/offline`): the record marks that the ID was plugin-generated and under which E2EE identity (`e2eeGenId`), and a `DocumentExists { slot: true }` rejection (ANOTHER document occupies that table microsecond; this ID was never written) is re-sealed under a fresh ID, only for that identity and always encrypted. An exact-ID `DocumentExists` (without `slot`: the mutation may have already run) is never retried, nor is an app-provided ID: both pass through to `onRestoredMutationResult` as-is.

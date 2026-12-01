@@ -1,4 +1,4 @@
-// `compactFormat` reaches every shard's engine (contracts.md "Armazenamento compacto", "Qual formato"): set by the app
+// `compactFormat` reaches every shard's engine (contracts.md "Compact storage", "Which format"): set by the app
 // (`defineApp({ storage: { compactFormat } })`) or by the Worker entry (`createEmberWorker({ compactFormat })`), it decides
 // the format of the tables a shard's migration creates. Default 3 (no `_k_by_creation_time` column, marker "3").
 import { runInDurableObject } from "cloudflare:test";

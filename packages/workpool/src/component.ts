@@ -897,7 +897,7 @@ export const workpool = defineComponent({
   schema,
   functions,
   config: installConfigValidator,
-  // The pool's screen in the Ember Dashboard (contracts.md "Telas declarativas"): per shard, like its tables.
+  // The pool's screen in the Ember Dashboard (contracts.md "Declarative screens"): per shard, like its tables.
   dashboard: {
     label: "Work pool",
     icon: "queue",

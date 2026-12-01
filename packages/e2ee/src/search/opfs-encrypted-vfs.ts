@@ -41,7 +41,7 @@
  * backfill never removes them. Where that matters, `destroy()` the persisted index and backfill again instead of
  * restoring.
  *
- * Deviation from §8.2 ("VFS cifrado por página"): this is a checkpointed image, not a live SQLite VFS. SQLite still
+ * Deviation from §8.2 ("page-encrypted VFS"): this is a checkpointed image, not a live SQLite VFS. SQLite still
  * runs on `:memory:` (the default path, unchanged); the persistence is a periodic, page-granular, encrypted snapshot
  * of it (`FtsPort.checkpoint()`), which needs no VFS plumbing in the Worker and keeps the zero-plaintext-at-rest
  * property the same way.

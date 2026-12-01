@@ -1,409 +1,409 @@
-# Convex vs Ember, lado a lado (PLAN §19)
+# Convex vs Ember, Side by Side (PLAN §19)
 
-Rodado em 2026-11-05 entre 06:17 e 06:57 UTC, a partir deste laptop em Campinas (SP), contra:
+Run on 2026-11-05 between 06:17 and 06:57 UTC, from this laptop in Campinas (SP), against:
 
-- **Convex**: projeto `ember-bench` no time FreeCorps (plano **Convex Professional**, classe de deployment S256),
-  deployment de dev em **aws-us-east-1** (região padrão do time; a URL do deployment não tem sufixo de região).
-  O tráfego entra pela Cloudflare em VCP (Campinas) e segue para a Virgínia.
-- **Ember**: projeto `spike-cvx`, env `test`, Worker `ember-spike-cvx-test` na conta FreeCorps (`<ACCOUNT_ID>`),
-  deployado com `ember deploy` a partir do runtime de `origin/main`, métricas desligadas. Shards `us:*` com
-  `locationHint: "enam"`. Edge em VCP; os DOs ficaram nos EUA (ver "Onde cada backend roda").
+- **Convex**: project `ember-bench` in the FreeCorps team (**Convex Professional** plan, S256 deployment class),
+  dev deployment in **aws-us-east-1** (team default region; the deployment URL has no region suffix).
+  Traffic enters Cloudflare at VCP (Campinas) and routes to Virginia.
+- **Ember**: project `spike-cvx`, env `test`, Worker `ember-spike-cvx-test` on the FreeCorps account (`<ACCOUNT_ID>`),
+  deployed with `ember deploy` from the `origin/main` runtime, metrics disabled. `us:*` shards with
+  `locationHint: "enam"`. Edge at VCP; DOs landed in the US (see "Where each backend runs").
 
-Todo recurso Cloudflare tinha nome `ember-spike-cvx-*` e foi apagado no fim (`evidence/convex-vs-ember-cleanup.txt`).
-Os dados do Convex foram apagados; o projeto continua lá (ver "Limpeza").
+Every Cloudflare resource was named `ember-spike-cvx-*` and deleted at the end (`evidence/convex-vs-ember-cleanup.txt`).
+Convex data was cleared; the project remains there (see "Cleanup").
 
-## Rodada 7 (2026-11-12)
+## Round 7 (2026-11-12)
 
-Em `perf-remote.md` §5, junto com a sonda da plataforma, o A/B de group commit dentro da Cloudflare e o protocolo em
-lote. Mesmo harness e runtime da `main`. Resumo:
-- doc quente: Ember 1.765/s contra 31/s do Convex (57×; p99 536 ms contra 47 s);
-- espalhado 32×50: Ember 7.774/s contra 1.234/s;
-- fan-out 430: Ember 100% das atualizações contra 66%, p50 197 contra 524 ms;
-- queries: empate (RTT);
-- cliente novo: Ember 1,3× mais rápido.
+In `perf-remote.md` §5, alongside the platform probe, the in-Cloudflare group commit A/B, and the batched protocol.
+Same harness and `main` runtime. Summary:
+- hot doc: Ember 1,765/s vs. Convex 31/s (57×; p99 536 ms vs. 47 s);
+- spread 32×50: Ember 7,774/s vs. 1,234/s;
+- fan-out 430: Ember 100% of updates vs. 66%, p50 197 vs. 524 ms;
+- queries: tie (RTT);
+- new client: Ember 1.3× faster.
 
-## Rodada de 2026-11-09 (depois dos PRs #31–#34)
+## 2026-11-09 round (after PRs #31–#34)
 
-Mesmo harness, mesmo laptop (load ~2 em 8 núcleos, bem mais calmo que em 2026-11-05) e mesmos projetos. As chaves no
-`evidence/convex-vs-ember.json` são:
-- `convex#3` e `ember-us#3`: os dois lados, rodada 3, com o runtime da `main` depois de #31–#33;
-- `ember-us#4`: só o Ember, com #34;
-- `ember-us#5`: repetição de `a` e `b` com #34, porque na rodada 4 o `b 8x50` pegou uma queda de rede do laptop (os 8
-  shards pararam juntos por ~20 s e voltaram por reconexão);
-- `ember-us#6`: `d` refeito com HTTP de verdade (ver nota ² da tabela);
-- `f#3` e `f#4`: primeiro resultado de um cliente novo;
-- `convex-inregion`: a medida dentro da região refeita (a de 2026-11-05 está em `convex-inregion#1`).
+Same harness, same laptop (load ~2 across 8 cores, much calmer than on 2026-11-05), and same projects. Keys in
+`evidence/convex-vs-ember.json`:
+- `convex#3` and `ember-us#3`: both sides, round 3, with the `main` runtime after #31–#33;
+- `ember-us#4`: Ember only, with #34;
+- `ember-us#5`: repeat of `a` and `b` with #34, because in round 4 `b 8x50` hit a laptop network drop (all 8
+  shards paused together for ~20 s and recovered via reconnect);
+- `ember-us#6`: `d` rerun over actual HTTP (see table note ²);
+- `f#3` and `f#4`: first result for a new client;
+- `convex-inregion`: in-region measurement rerun (the 2026-11-05 run is in `convex-inregion#1`).
 
-O que mudou no Ember desde a rodada de 2026-11-05:
-- **#31:** query one-shot pelo socket (`q`) e frames de patch pré-codificados.
-- **#32:** armazenamento compacto (1 linha por documento inserido).
-- **#33:** resultado das mutations no anel do change log, com ack do cliente (sem linha de dedup).
+What changed in Ember since the 2026-11-05 round:
+- **#31:** one-shot query over the socket (`q`) and pre-encoded patch frames.
+- **#32:** compact storage (1 row per inserted document).
+- **#33:** mutation results in the change-log ring, with client ack (no dedup row).
 - **#34:**
-  - frames em lote (feature `batch`): de ~3 frames por mutation para ~0,03 sob carga;
-  - `patch` grava só as colunas que mudaram;
-  - cache de leitura da mutation;
-  - bundle sem `keepNames`.
+  - batched frames (`batch` feature): from ~3 frames per mutation down to ~0.03 under load;
+  - `patch` writes only changed columns;
+  - mutation read cache;
+  - bundle without `keepNames`.
 
-| Cenário | Convex (#3) | Ember #3 (antes do #34) | **Ember com #34** (#4 / #5) |
+| Scenario | Convex (#3) | Ember #3 (before #34) | **Ember with #34** (#4 / #5) |
 |---|---|---|---|
-| a. Documento quente, 6×10 em voo | 44/s, p99 7.240 ms | 298/s, p99 322 ms | **335/s**, p99 276 ms |
-| a. Documento quente, 6×100 em voo | 45/s, p99 36.168 ms | 1.459/s, p50 381 ms | **2.750/s**, p50 205 ms, p99 356 ms |
-| a. Documento quente, 60×1 | 38/s, p99 7.837 ms | 259/s | **275–301/s**, p99 ≤ 441 ms |
-| b. Inserts espalhados, 8×50 | 402/s, p50 973 ms | 2.113/s | **2.205/s**, p99 273 ms |
-| b. Inserts espalhados, 32×50 | 1.293/s, p50 1.207 ms | 7.815/s | **8.493–8.560/s**, p99 ≤ 313 ms |
-| b. Inserts espalhados, 256×1 | 1.125/s, p99 1.305 ms | 1.279/s | **1.430/s**, p99 263 ms |
-| c. Fan-out, 100 inscritos (entrega p50/p99) | 206 / 426 ms | 184 / 234 ms | 176 ms / 1.114 ms¹ |
-| c. Fan-out, 430 inscritos (entrega p50/p99, atualizações) | 512 / 1.597 ms, 65% | 216 / 534 ms, 100% | **213 / 302 ms, 100%** |
-| d. Query socket `recent` (p50/p95/p99) | 168 / 196 / 260 | 137 / 218 / 385 | **132 / 145 / 216** (#6) |
-| d. Query socket `page` | 167 / 218 / 273 | 139 / 242 / 313 | **131 / 140** / 327 (#6) |
-| d. Query HTTP `recent` | 159 / 230 / 236 | —² | **146** / 230 / 253 (#6) |
-| d. Query HTTP `page` | 157 / 227 / 232 | —² | **146** / 234 / 239 (#6) |
-| e. Bytes por atualização | 477 | 255 | **255** |
-| f. Cliente novo, backend quente (p50) | 673 ms | 351 ms | **355 ms** |
-| f. Cliente novo depois de 100 s parado (p50) | 621 ms | 494 ms | **365 ms** |
-| Convex dentro da região (action, sem rede) | hot doc 56/s (60 em voo), 18/s (600); put 4.472–5.124/s | | |
+| a. Hot document, 6×10 in flight | 44/s, p99 7,240 ms | 298/s, p99 322 ms | **335/s**, p99 276 ms |
+| a. Hot document, 6×100 in flight | 45/s, p99 36,168 ms | 1,459/s, p50 381 ms | **2,750/s**, p50 205 ms, p99 356 ms |
+| a. Hot document, 60×1 | 38/s, p99 7,837 ms | 259/s | **275–301/s**, p99 ≤ 441 ms |
+| b. Spread inserts, 8×50 | 402/s, p50 973 ms | 2,113/s | **2,205/s**, p99 273 ms |
+| b. Spread inserts, 32×50 | 1,293/s, p50 1,207 ms | 7,815/s | **8,493–8,560/s**, p99 ≤ 313 ms |
+| b. Spread inserts, 256×1 | 1,125/s, p99 1,305 ms | 1,279/s | **1,430/s**, p99 263 ms |
+| c. Fan-out, 100 subscribers (delivery p50/p99) | 206 / 426 ms | 184 / 234 ms | 176 ms / 1,114 ms¹ |
+| c. Fan-out, 430 subscribers (delivery p50/p99, updates) | 512 / 1,597 ms, 65% | 216 / 534 ms, 100% | **213 / 302 ms, 100%** |
+| d. Socket query `recent` (p50/p95/p99) | 168 / 196 / 260 | 137 / 218 / 385 | **132 / 145 / 216** (#6) |
+| d. Socket query `page` | 167 / 218 / 273 | 139 / 242 / 313 | **131 / 140** / 327 (#6) |
+| d. HTTP query `recent` | 159 / 230 / 236 | —² | **146** / 230 / 253 (#6) |
+| d. HTTP query `page` | 157 / 227 / 232 | —² | **146** / 234 / 239 (#6) |
+| e. Bytes per update | 477 | 255 | **255** |
+| f. New client, warm backend (p50) | 673 ms | 351 ms | **355 ms** |
+| f. New client after 100 s idle (p50) | 621 ms | 494 ms | **365 ms** |
+| Convex in-region (action, no network) | hot doc 56/s (60 in flight), 18/s (600); put 4,472–5,124/s | | |
 
-² Nas rodadas #3 e #4, as linhas "HTTP" do Ember não mediram HTTP: com a inscrição aberta do cenário, o
-`client.query` do Ember (feature `query`) foi pelo socket. O harness agora força `transport: "http"`, e `d` foi
-refeito na rodada `ember-us#6`, que também mediu o socket de novo.
+² In rounds #3 and #4, the Ember "HTTP" rows did not measure HTTP: with the scenario's open subscription, Ember's
+`client.query` (`query` feature) went over the socket. The harness now forces `transport: "http"`, and `d` was
+rerun in round `ember-us#6`, which also re-measured the socket.
 
-¹ Uma das 20 escritas atrasou ~0,9 s para todos os inscritos (p95 = p99 = max); com 430 inscritos, a mesma rodada deu
+¹ One of the 20 writes stalled ~0.9 s for all subscribers (p95 = p99 = max); with 430 subscribers, the same round gave
 p99 302 ms.
 
-- **RTT do laptop** (HTTP keep-alive p50): Convex 147–158 ms (edge GRU), Ember 164–167 ms (edge VCP, DO em MIA/EWR).
-  O Ember entra com ~10–17 ms de desvantagem de rede.
-- **Documento quente:** 61× o Convex pelo laptop e 150× o Convex dentro da região (18/s com 600 em voo). Com 600 em
-  voo e ~190 ms de RTT, o teto que só a rede impõe é ~3.150/s, e o Ember chega a 2.750/s. Antes do #34 o shard era o
-  gargalo (custo fixo por frame do runtime); agora quase não é.
-- **Escala:** 8,5k/s em 32 shards pelo laptop, limitado pelo cliente (21% de CPU, 1.600 em voo × RTT). O Convex
-  Professional fica em ~5k/s mesmo dentro da região.
+- **Laptop RTT** (HTTP keep-alive p50): Convex 147–158 ms (GRU edge), Ember 164–167 ms (VCP edge, DO in MIA/EWR).
+  Ember starts with a ~10–17 ms network disadvantage.
+- **Hot document:** 61× Convex from the laptop and 150× Convex in-region (18/s with 600 in flight). With 600 in
+  flight and ~190 ms RTT, the ceiling imposed by the network alone is ~3,150/s, and Ember reaches 2,750/s. Before #34 the shard was the
+  bottleneck (fixed per-frame runtime overhead); now it barely is.
+- **Scale:** 8.5k/s across 32 shards from the laptop, client-bound (21% CPU, 1,600 in flight × RTT). Convex
+  Professional caps around ~5k/s even in-region.
 - **Queries:**
-  - O Ember ganha o p50 nos 4 casos, mesmo com RTT pior.
-  - Pelo socket, ganha também o p95 (145 contra 196–218 ms) e o p99 de `recent`. Perde o p99 de `page` (327 contra
-    273 ms); com 200 amostras, o p99 é a 2ª pior.
-  - Por HTTP, que passa pelo Worker antes do DO, o p95 empata e o p99 fica 7–17 ms atrás.
-  - Nenhum dos dois põe dados no Brasil: a cauda é da rede.
-- **Erros:** zero em todas as corridas do Ember; o Convex teve 11.511 conflitos OCC dentro da região com o documento
-  quente e reconexões no cliente.
+  - Ember wins p50 in all 4 cases, even with worse RTT.
+  - Over the socket, it also wins p95 (145 vs. 196–218 ms) and `recent` p99. It loses `page` p99 (327 vs.
+    273 ms); with 200 samples, p99 is the 2nd worst sample.
+  - Over HTTP, which hops through the Worker before the DO, p95 ties and p99 trails by 7–17 ms.
+  - Neither backend places data in Brazil: the tail is network.
+- **Errors:** zero across all Ember runs; Convex had 11,511 OCC conflicts in-region on the hot document
+  and client reconnects.
 
-### Custo por operação (preços de 2026-11-05)
+### Cost per operation (2026-11-05 pricing)
 
-Linhas escritas medidas no workerd (`packages/runtime/test/rows-written.test.ts`), a US$ 1 por milhão:
+Rows written measured in workerd (`packages/runtime/test/rows-written.test.ts`), at $1 per million:
 
-| Operação | Convex Professional | Ember, 1 mutation por commit | Ember sob carga (group commit) |
+| Operation | Convex Professional | Ember, 1 mutation per commit | Ember under load (group commit) |
 |---|---|---|---|
-| Insert sem índice do usuário (WS, com `ack`) | US$ 2,00/M chamadas + I/O (~US$ 0,05/M) | US$ 2/M (2 linhas) | **~US$ 1/M** |
-| Insert com 1 índice (`bench:put`) | US$ 2,05/M | US$ 3/M (3 linhas) | ~US$ 2/M |
-| Contador quente (`unique()` + `patch`, 1 índice; `bench:incr`) | US$ 2,05/M, e 45/s no máximo | **US$ 2/M** (2 linhas; eram 3 antes do #34) | **~US$ 1/M** |
-| Query, atualização de inscrição | US$ 2,00/M cada | linhas lidas a US$ 0,001/M; saída de WS grátis | idem |
-| Fan-out de 1 escrita para 430 inscritos | até 431 chamadas (~US$ 0,00086) | 1 mutation | idem |
-| Base mensal | US$ 25 por desenvolvedor (25M chamadas) | US$ 5 por conta (50M linhas escritas) | |
+| Insert with no user index (WS, with `ack`) | $2.00/M calls + I/O (~$0.05/M) | $2/M (2 rows) | **~$1/M** |
+| Insert with 1 index (`bench:put`) | $2.05/M | $3/M (3 rows) | ~$2/M |
+| Hot counter (`unique()` + `patch`, 1 index; `bench:incr`) | $2.05/M, and 45/s max | **$2/M** (2 rows; was 3 before #34) | **~$1/M** |
+| Query, subscription update | $2.00/M each | rows read at $0.001/M; outbound WS free | same |
+| Fan-out of 1 write to 430 subscribers | up to 431 calls (~$0.00086) | 1 mutation | same |
+| Monthly base | $25 per developer (25M calls) | $5 per account (50M rows written) | |
 
-- **Onde o Ember ainda não ganha:** insert numa tabela com índice, uma mutation por vez. Cada índice do usuário é uma
-  linha escrita (a Cloudflare cobra a entrada de índice), e o Convex cobra a chamada inteira com preço fixo. Sob carga,
-  o change log se divide pelo lote, e o Ember empata (1 índice) ou ganha (sem índice).
-- **Na conta de um app real, o Ember fica muito abaixo:** cada escrita dispara re-execuções de inscrição, que o Convex
-  cobra como chamada e o Ember entrega de graça. A base também é US$ 5 contra US$ 25 por desenvolvedor.
+- **Where Ember still does not win:** inserting into an indexed table, one mutation at a time. Each user index is a
+  row written (Cloudflare bills the index entry), whereas Convex bills the whole call at a flat rate. Under load,
+  the change log amortizes across the batch, and Ember ties (1 index) or wins (no index).
+- **On a real app's bill, Ember is far cheaper:** every write triggers subscription re-executions, which Convex
+  bills as function calls and Ember delivers for free. The base is also $5 vs. $25 per developer.
 
-### Veredito
+### Verdict
 
-- **Ember ganha:** documento quente (61–150×); escrita espalhada (5–7× com 8×50 e 32×50; 1,3× com 256×1, limitado pelo RTT dos dois lados); fan-out (2,4× no p50, 5× no p99, 100% das
-  atualizações); p50 de query; cliente novo (1,7–1,9×); banda (1,9×); custo de leitura, reatividade e base.
-- **Empata:**
-  - cauda de query por HTTP vinda do Brasil (rede, mais o salto Worker → DO);
-  - tempo para inscrever 430 clientes (~4,8–5 s nos dois, porque o harness abre os sockets em lotes de 20 com
-    200 ms entre eles).
-- **Perde:** custo marginal de um insert com índice a uma mutation por vez (US$ 3 contra US$ 2,05 por milhão).
+- **Ember wins:** hot document (61–150×); spread writes (5–7× at 8×50 and 32×50; 1.3× at 256×1, RTT-bound on both sides); fan-out (2.4× on p50, 5× on p99, 100% of
+  updates); query p50; new client (1.7–1.9×); bandwidth (1.9×); read, reactivity, and base cost.
+- **Ties:**
+  - HTTP query tail from Brazil (network, plus the Worker → DO hop);
+  - time to subscribe 430 clients (~4.8–5 s on both, because the harness opens sockets in batches of 20 spaced
+    200 ms apart).
+- **Loses:** marginal cost of an indexed insert at one mutation at a time ($3 vs. $2.05 per million).
 
-As seções abaixo são a rodada de 2026-11-05 (runtime antes de #31) e ficam como histórico.
+The sections below are the 2026-11-05 round (runtime before #31) and are kept for historical reference.
 
-## Método
+## Method
 
-- **Mesmo app nos dois lados.**
-  - **Tabelas:** `items { n, sentAt, body }`, com índice `by_n`, e `counters { name, value }`, com índice `by_name`.
-  - **Funções:**
-    - `bench:put` insere uma linha de 64 bytes;
-    - `bench:incr` faz read-modify-write de um contador: `withIndex("by_name").unique()` e depois `patch`;
-    - `bench:recent` faz `withIndex("by_n").order("desc").take(10)`;
-    - `bench:page` faz `.paginate({ numItems: 20 })`;
-    - `bench:latest` devolve a linha mais nova;
-    - `bench:counter` lê o contador.
-  - **Onde estão:**
+- **Same app on both sides.**
+  - **Tables:** `items { n, sentAt, body }`, with index `by_n`, and `counters { name, value }`, with index `by_name`.
+  - **Functions:**
+    - `bench:put` inserts a 64-byte row;
+    - `bench:incr` does a read-modify-write on a counter: `withIndex("by_name").unique()` followed by `patch`;
+    - `bench:recent` runs `withIndex("by_n").order("desc").take(10)`;
+    - `bench:page` runs `.paginate({ numItems: 20 })`;
+    - `bench:latest` returns the newest row;
+    - `bench:counter` reads the counter.
+  - **Locations:**
     - Convex: `convex-bench/convex/{schema,bench}.ts`;
-    - Ember: `EMBER_SCHEMA` e `EMBER_BENCH` em `scripts/convex-vs-ember.ts`.
-  - **Diferença de API:** no Ember os handlers são síncronos. O `ctx.db` é síncrono, e o tipo recusa `async`. No
-    Convex os handlers são `async`.
-- **Mesmo harness e clientes oficiais.** `scripts/convex-vs-ember.ts` roda os dois backends com a mesma lógica:
-  - Convex usa `ConvexClient` (`convex/browser` 1.49.0) para mutations, inscrições e queries pelo socket, e
-    `ConvexHttpClient` para queries HTTP.
-  - Ember usa `EmberClient` (`@freecorps/ember-client`, fonte deste repo) com `mutation`, `subscribe` e `query`
+    - Ember: `EMBER_SCHEMA` and `EMBER_BENCH` in `scripts/convex-vs-ember.ts`.
+  - **API difference:** in Ember handlers are synchronous. `ctx.db` is synchronous, and the type rejects `async`. In
+    Convex handlers are `async`.
+- **Same harness and official clients.** `scripts/convex-vs-ember.ts` drives both backends with the same logic:
+  - Convex uses `ConvexClient` (`convex/browser` 1.49.0) for mutations, subscriptions, and socket queries, and
+    `ConvexHttpClient` for HTTP queries.
+  - Ember uses `EmberClient` (`@freecorps/ember-client`, from source in this repo) with `mutation`, `subscribe`, and `query`
     (HTTP).
-  - Cada `WebSocket` é embrulhado para contar bytes e frames.
+  - Each `WebSocket` is wrapped to count bytes and frames.
   - Bun 1.4.2.
-  - Latência é `performance.now()` no mesmo processo. Na fan-out não há relógio de outra máquina na conta, ao
-    contrário do B4 do `bench.md`.
-- **Carga em laço fechado.** `clients` sockets, cada um com `window` chamadas em voo, por 20 s. A vazão é `ok /
-  parede`, e a parede inclui o dreno das chamadas ainda em voo no fim.
-- **Dentro da região (só Convex).** `convex-bench/convex/inregion.ts` é uma action que mantém `parallel`
-  `ctx.runMutation` em voo por 20 s. Ela mede o Convex sem o link Brasil→EUA e sem o laptop. É a contrapartida do
-  load generator do Ember dentro da Cloudflare (`bench.md`, mesmo dia, 01:30 UTC).
-- **Reproduzir.**
-  - Rode `npx convex dev --once` em `convex-bench/`. Isso cria o `.env.local`, que não é versionado.
-  - Depois rode `bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/convex-vs-ember.ts deploy
+  - Latency is `performance.now()` in the same process. Fan-out does not involve another machine's clock, unlike
+    B4 in `bench.md`.
+- **Closed-loop load.** `clients` sockets, each with `window` calls in flight, for 20 s. Throughput is `ok /
+  wall`, where wall time includes draining calls still in flight at the end.
+- **In-region (Convex only).** `convex-bench/convex/inregion.ts` is an action that keeps `parallel`
+  `ctx.runMutation` calls in flight for 20 s. It measures Convex without the Brazil→US link and without the laptop. It is the counterpart to
+  Ember's in-Cloudflare load generator (`bench.md`, same day, 01:30 UTC).
+- **Reproducing.**
+  - Run `npx convex dev --once` in `convex-bench/`. This creates `.env.local`, which is gitignored.
+  - Then run `bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/convex-vs-ember.ts deploy
     where inregion bench cleanup`.
-  - Use `BACKENDS=convex,ember-us`, `ONLY=a,b,c,d,f`, `ROUND=2` e `SPREAD=8x50,32x50,256x1` para rodar só uma parte.
-- **Números brutos.** Estão em `evidence/convex-vs-ember.json`:
-  - as chaves `convex`, `ember-us`, `convex#2` e `ember-us#2` são as rodadas 1 e 2;
-  - `convex-inregion` e `f` também estão lá;
-  - `evidence/convex-vs-ember-where.json` tem o posicionamento dos DOs;
-  - os `.txt` são os logs do último processo de cada fase.
-- **Máquina.** Laptop de 8 núcleos dividido com outro agente pesado (build mobile).
-  - O load average ficou entre 37 e 109 durante as rodadas. Cada rodada registra o seu em `machine.loadavg`.
-  - O harness rodou com `nice` e usou 1–8% de um núcleo.
-  - A carga da máquina pesa nas caudas (p95/p99) dos dois lados. Por isso as rodadas de b, c e d foram repetidas,
-    alternando os backends. A rodada 2 pegou a máquina mais calma (load 37–64) e é a usada nas tabelas, salvo
-    indicação.
-- **Volume.** Cerca de 344 mil chamadas de função no Convex (`npx convex deployment usage`: 0,136 GB-h de
-  query/mutation, 0,007 GB-h de action, 0,084 GB de I/O), dentro do incluído no Pro. No Ember foram cerca de 300 mil
-  mutations. Nenhuma corrida passou de 20 s de carga.
+  - Use `BACKENDS=convex,ember-us`, `ONLY=a,b,c,d,f`, `ROUND=2`, and `SPREAD=8x50,32x50,256x1` to run a subset.
+- **Raw numbers.** Stored in `evidence/convex-vs-ember.json`:
+  - keys `convex`, `ember-us`, `convex#2`, and `ember-us#2` are rounds 1 and 2;
+  - `convex-inregion` and `f` are there too;
+  - `evidence/convex-vs-ember-where.json` has DO placement;
+  - the `.txt` files are the logs from the last run of each phase.
+- **Machine.** 8-core laptop shared with another heavy agent (mobile build).
+  - Load average stayed between 37 and 109 during the runs. Each run records its own in `machine.loadavg`.
+  - The harness ran with `nice` and used 1–8% of one core.
+  - Machine load weighs on tails (p95/p99) on both sides. That is why b, c, and d were repeated,
+    alternating backends. Round 2 caught a quieter machine (load 37–64) and is used in the tables unless
+    noted.
+- **Volume.** Roughly 344k function calls on Convex (`npx convex deployment usage`: 0.136 GB-h of
+  query/mutation, 0.007 GB-h of action, 0.084 GB of I/O), within Pro's included allowance. On Ember, roughly 300k
+  mutations. No single run exceeded 20 s of load.
 
-### Onde cada backend roda
+### Where each backend runs
 
-| Medida | Convex | Ember `us:*` (enam) |
+| Metric | Convex | Ember `us:*` (enam) |
 |---|---|---|
-| Região dos dados | aws-us-east-1 (Virgínia) | DO em MIA, EWR ou IAD |
-| Edge de entrada | VCP | VCP |
+| Data region | aws-us-east-1 (Virginia) | DO in MIA, EWR, or IAD |
+| Ingress edge | VCP | VCP |
 | HTTP keep-alive p50 (ms) | 151–153 | 159–164 |
 
-- **A sonda `where`** (Worker temporário `ember-spike-cvx-where`, apagado no fim) criou 3 DOs por hint e leu
-  `/cdn-cgi/trace` de dentro de cada um:
-  - sem hint: EWR, MIA, EWR;
+- **The `where` probe** (temporary Worker `ember-spike-cvx-where`, deleted at the end) created 3 DOs per hint and read
+  `/cdn-cgi/trace` from inside each one:
+  - no hint: EWR, MIA, EWR;
   - `enam`: MIA, MIA, MIA;
   - **`sam`: IAD, ORD, MIA.**
-- **A Cloudflare ignorou o hint `sam` para este laptop.** Hoje nenhum DO fica na América do Sul, então o Ember
-  também não põe dados no Brasil. Os shards `sa:*` foram medidos na rodada de fumaça (`d`) e deram a mesma latência
-  dos `us:*`. Por isso ficaram fora das tabelas.
-- **Os dois backends ficam a ~150 ms do laptop.** A comparação abaixo é, na prática, Virgínia contra Miami/Nova
+- **Cloudflare ignored the `sam` hint from this laptop.** Today no DO lands in South America, so Ember
+  cannot place data in Brazil either. `sa:*` shards were measured in the smoke run (`d`) and gave the same latency as
+  `us:*`. They were omitted from the tables accordingly.
+- **Both backends sit ~150 ms from the laptop.** The comparison below is, in practice, Virginia vs. Miami/New
   Jersey.
 
-## Resultados
+## Results
 
-### a. Documento quente: contador com read-modify-write (20 s)
+### a. Hot document: counter with read-modify-write (20 s)
 
-| Em voo (sockets × janela) | Convex mutations/s | Convex ack p50 / p95 / p99 (ms) | Ember mutations/s | Ember ack p50 / p95 / p99 (ms) |
+| In flight (sockets × window) | Convex mutations/s | Convex ack p50 / p95 / p99 (ms) | Ember mutations/s | Ember ack p50 / p95 / p99 (ms) |
 |---|---|---|---|---|
-| 60 (6×10) | 45 | 239 / 5.709 / 9.677 | **212** | 219 / 582 / 1.184 |
-| 600 (6×100) | 38 | 2.481 / 40.575 / 41.815 | **1.454** | 397 / 558 / 592 |
-| 60 (60×1) | 26 | 803 / 7.677 / 14.293 | **127** | 217 / 1.118 / 5.185 |
+| 60 (6×10) | 45 | 239 / 5,709 / 9,677 | **212** | 219 / 582 / 1,184 |
+| 600 (6×100) | 38 | 2,481 / 40,575 / 41,815 | **1,454** | 397 / 558 / 592 |
+| 60 (60×1) | 26 | 803 / 7,677 / 14,293 | **127** | 217 / 1,118 / 5,185 |
 
-Dentro da região (Convex: action com `ctx.runMutation`; Ember: `bench.md` B2, mesmo shard quente mas com inserts):
+In-region (Convex: action with `ctx.runMutation`; Ember: `bench.md` B2, same hot shard but with inserts):
 
-| Em voo | Convex ok/s | Convex falhas OCC | Ember (B2) mutations/s |
+| In flight | Convex ok/s | Convex OCC failures | Ember (B2) mutations/s |
 |---|---|---|---|
-| 60 | 53 | 1.314 (54% das tentativas) | 660 |
-| 600 | **18** | **11.768 (97%)** | **1.479** |
+| 60 | 53 | 1,314 (54% of attempts) | 660 |
+| 600 | **18** | **11,768 (97%)** | **1,479** |
 
-- **O Convex não escala num documento quente.** Mutations concorrentes no mesmo documento conflitam (OCC). O Convex
-  tenta de novo e desiste com `Documents read from or written to the "counters" table changed while this mutation
+- **Convex does not scale on a hot document.** Concurrent mutations on the same document conflict (OCC). Convex
+  retries and gives up with `Documents read from or written to the "counters" table changed while this mutation
   was being run and on every subsequent retry`.
-  - Com mais concorrência a vazão cai: 53/s com 60 em voo e 18/s com 600.
-  - Pelo `ConvexClient`, a falha não chega ao app. O cliente derruba o WebSocket (`WebSocket reconnected … after
-    disconnect due to OptimisticConcurrencyControlFailure`), reconecta e reenvia. A mutation acaba confirmada, mas
-    com p99 de 10 a 42 s.
-- **O Ember serializa no shard e faz group commit.** Com 600 em voo chega a 1.454/s, a mesma vazão do B2 medido
-  dentro da Cloudflare (1.479/s). O teto do shard quente é a CPU do DO, não o link.
-  - O ack p50 de ~400 ms é o tempo de fila no shard mais o RTT.
-  - **Ember: 38× a vazão do Convex daqui do laptop, e 80× dentro da região.**
-- **Nenhum incremento perdido em nenhum dos dois.** O contador final é igual ao número de acks
+  - With higher concurrency throughput drops: 53/s at 60 in flight and 18/s at 600.
+  - Through `ConvexClient`, the failure never surfaces to the app. The client drops the WebSocket (`WebSocket reconnected … after
+    disconnect due to OptimisticConcurrencyControlFailure`), reconnects, and retries. The mutation eventually confirms, but
+    with p99 of 10 to 42 s.
+- **Ember serializes on the shard and group-commits.** At 600 in flight it reaches 1,454/s, the same throughput as B2 measured
+  inside Cloudflare (1,479/s). The hot-shard ceiling is DO CPU, not the network link.
+  - The ~400 ms ack p50 is queue time on the shard plus RTT.
+  - **Ember: 38× Convex's throughput from the laptop, and 80× in-region.**
+- **Zero lost increments on either side.** Final counter equals ack count
   (`lostOrExtra: 0`).
-- **Aqui o Ember usa o mesmo read-modify-write do Convex.** `ctx.db.increment` existe, mas não foi usado.
-- **Quando o Convex ganha:** não há cenário de documento quente em que o Convex ganhe. A recomendação do Convex para
-  esse caso é um contador shardeado (componente), o que é trabalho do app.
+- **Here Ember uses the same read-modify-write as Convex.** `ctx.db.increment` exists, but was not used.
+- **When Convex wins:** there is no hot-document scenario where Convex wins. Convex's recommendation for
+  this case is a sharded counter (component), which shifts the work to the app.
 
-### b. Escritas espalhadas: inserts independentes (20 s)
+### b. Spread writes: independent inserts (20 s)
 
-No Convex tudo vai para um único deployment. No Ember cada socket escreve no seu próprio shard (`us:sp-…-i`).
+In Convex everything hits one deployment. In Ember each socket writes to its own shard (`us:sp-…-i`).
 
-| Sockets × janela (em voo) | Convex mutations/s | Convex ack p50 / p99 (ms) | Ember mutations/s | Ember ack p50 / p99 (ms) |
+| Sockets × window (in flight) | Convex mutations/s | Convex ack p50 / p99 (ms) | Ember mutations/s | Ember ack p50 / p99 (ms) |
 |---|---|---|---|---|
-| 8×50 (400) | 276 | 1.312 / 3.804 | **1.778** | 190 / 712 |
-| 32×50 (1.600) | 623 | 1.576 / 9.007 | **4.483** | 252 / 2.360 |
-| 256×1 (256) | 410 | 271 / 6.457 | **1.065** | 180 / 1.738 |
+| 8×50 (400) | 276 | 1,312 / 3,804 | **1,778** | 190 / 712 |
+| 32×50 (1,600) | 623 | 1,576 / 9,007 | **4,483** | 252 / 2,360 |
+| 256×1 (256) | 410 | 271 / 6,457 | **1,065** | 180 / 1,738 |
 
-Dentro da região:
+In-region:
 
-| Em voo | Convex (action) mutations/s | Convex ack p50 / p99 (ms) | Ember (`bench.md` B1) mutations/s | Ember ack p50 / p99 (ms) |
+| In flight | Convex (action) mutations/s | Convex ack p50 / p99 (ms) | Ember (`bench.md` B1) mutations/s | Ember ack p50 / p99 (ms) |
 |---|---|---|---|---|
-| 256 (4 actions × 64) | 4.547 | 56 / 84 | — | — |
-| 800 (8 × 100) | **5.166** | 150 / 550 | — | — |
-| 400 (8 shards × 50) | — | — | 5.683 | 59 / 137 |
-| 1.600 (32 shards × 50) | — | — | **23.158** | 59 / 152 |
+| 256 (4 actions × 64) | 4,547 | 56 / 84 | — | — |
+| 800 (8 × 100) | **5,166** | 150 / 550 | — | — |
+| 400 (8 shards × 50) | — | — | 5,683 | 59 / 137 |
+| 1,600 (32 shards × 50) | — | — | **23,158** | 59 / 152 |
 
-- **O teto do Convex no Pro fica em ~5k inserts/s**, perto do limite de 256 mutations concorrentes da classe S256:
-  - de 256 para 800 em voo a vazão sobe só 14%;
-  - o ack p50 sobe de 56 para 150 ms, porque as chamadas fazem fila.
-- **O Ember escala com o número de shards:** 5,7k/s em 8 e 23k/s em 32 (`bench.md`). Com shards suficientes passa o
-  Convex Pro em ~4,5×. **Não há teto de plano:** o limite vem do número de shards e do orçamento do cliente.
-- **Do laptop, o Convex é limitado pelo número de conexões, não pela janela.** 8×50 dá ~280/s, ou ~35/s por
-  conexão. 32×50 dá ~620–790/s, ou ~20–25/s por conexão. Isso é consistente com o Convex executar em ordem as
-  mutations de um mesmo cliente.
-  - O Ember faz pipeline numa conexão: ~220/s por socket a 50 em voo.
-  - Com o mesmo orçamento de sockets e em voo, **o Ember fez 2,6–7× mais**.
-- **A rodada 1 de 32×50 no Ember deu 1.836/s, com o load da máquina em 109.** A rodada 2, com load 37, deu 4.483/s.
-  O cliente sofre com a carga da máquina, e essa diferença é a margem de erro do laptop.
+- **Convex's Pro ceiling sits around ~5k inserts/s**, near the S256 class limit of 256 concurrent mutations:
+  - going from 256 to 800 in flight raises throughput by only 14%;
+  - ack p50 climbs from 56 to 150 ms as calls queue up.
+- **Ember scales with shard count:** 5.7k/s on 8 shards and 23k/s on 32 (`bench.md`). With enough shards it beats
+  Convex Pro by ~4.5×. **There is no plan ceiling:** the limit is shard count and client budget.
+- **From the laptop, Convex is bounded by connection count, not window size.** 8×50 gives ~280/s, or ~35/s per
+  connection. 32×50 gives ~620–790/s, or ~20–25/s per connection. This is consistent with Convex executing
+  mutations from a single client in order.
+  - Ember pipelines over a single connection: ~220/s per socket at 50 in flight.
+  - With the same socket and in-flight budget, **Ember achieved 2.6–7× more**.
+- **Round 1 of 32×50 on Ember hit 1,836/s, with machine load at 109.** Round 2, at load 37, hit 4,483/s.
+  The client suffers under machine load, and that spread is the laptop's margin of error.
 
-### c. Fan-out reativo: N inscritos em `bench:latest`, um escritor (20 escritas, 500 ms entre elas)
+### c. Reactive fan-out: N subscribers on `bench:latest`, one writer (20 writes, 500 ms apart)
 
-As aberturas de socket foram escalonadas, 20 a cada 200 ms. "Entrega" é o tempo do envio da mutation pelo escritor
-até a atualização chegar a cada inscrito, no mesmo relógio.
+Socket opens were staggered, 20 every 200 ms. "Delivery" is the time from the writer sending the mutation
+until the update arrives at each subscriber, on the same clock.
 
-| Inscritos | Backend | Atualizações recebidas / esperadas | Inscritos com o valor final | Entrega p50 / p95 / p99 / max (ms) | Ack do escritor p50 (ms) |
+| Subscribers | Backend | Updates received / expected | Subscribers at final value | Delivery p50 / p95 / p99 / max (ms) | Writer ack p50 (ms) |
 |---|---|---|---|---|---|
-| 100 | Convex | 2.000 / 2.000 | 100 | 210 / 417 / 459 / 483 | 190 |
-| 100 | Ember | 2.000 / 2.000 | 100 | **198 / 274 / 275** / 276 | 200 |
-| 430 | Convex | **5.679 / 8.600 (66%)** | 430 | 587 / 2.003 / 2.234 / 2.614 | 174 |
-| 430 | Ember | **8.600 / 8.600** | 430 | **208 / 542 / 1.223** / 1.233 | 214 |
+| 100 | Convex | 2,000 / 2,000 | 100 | 210 / 417 / 459 / 483 | 190 |
+| 100 | Ember | 2,000 / 2,000 | 100 | **198 / 274 / 275** / 276 | 200 |
+| 430 | Convex | **5,679 / 8,600 (66%)** | 430 | 587 / 2,003 / 2,234 / 2,614 | 174 |
+| 430 | Ember | **8,600 / 8,600** | 430 | **208 / 542 / 1,223** / 1,233 | 214 |
 
-- **Com 100 inscritos os dois empatam no p50** (~200 ms, ou seja RTT mais commit). O Ember tem cauda menor.
-- **Com 430 inscritos o Convex junta estados.** Todos chegam ao valor final, mas um terço dos valores intermediários
-  nunca chega aos inscritos.
-  - Isso segue a semântica do Convex: o cliente recebe o estado consistente mais recente, não cada transição.
-  - Não é perda de dado. Mas um app que precisa de cada evento tem de ler um log, não um `latest`.
-  - A entrega p50 sobe para 587 ms (rodada 1: 627 ms).
-- **O Ember entregou todas as 8.600 atualizações, com p50 de 208 ms.**
-- **"Do ack até a atualização" tem sentidos diferentes nos dois.**
-  - No Convex, a atualização chega 15–300 ms depois do ack do escritor.
-  - No Ember, ela chega junto ou antes do `mres` do escritor (p50 ≈ 0 ms). O shard manda os patches na mesma volta
-    do commit, antes ou junto com o ack.
-  - O JSON tem `deliveryFromAckMs`, mas a medida que compara melhor é a do envio.
+- **At 100 subscribers both tie on p50** (~200 ms, i.e. RTT plus commit). Ember has a tighter tail.
+- **At 430 subscribers Convex coalesces states.** Everyone reaches the final value, but a third of intermediate values
+  never reach subscribers.
+  - This matches Convex's semantics: the client gets the latest consistent state, not every transition.
+  - It is not data loss. Still, an app that needs every event must read a log rather than a `latest` query.
+  - Delivery p50 rises to 587 ms (round 1: 627 ms).
+- **Ember delivered all 8,600 updates, with a 208 ms p50.**
+- **"From ack to update" means different things on the two systems.**
+  - On Convex, the update arrives 15–300 ms after the writer's ack.
+  - On Ember, it arrives with or before the writer's `mres` (p50 ≈ 0 ms). The shard sends patches on the same turn
+    as the commit, before or alongside the ack.
+  - The JSON records `deliveryFromAckMs`, but the fairest comparison is from send time.
 
-### d. Latência de query a partir do Brasil (4 concorrentes, 200 por caso, args distintos, sem cache)
+### d. Query latency from Brazil (4 concurrent, 200 per case, distinct args, no cache)
 
-| Caso | Convex p50 / p95 / p99 (ms) | Ember p50 / p95 / p99 (ms) |
+| Case | Convex p50 / p95 / p99 (ms) | Ember p50 / p95 / p99 (ms) |
 |---|---|---|
-| socket, `recent` (take 10) | **168 / 354 / 827** | 229 / 538 / 1.197 |
+| socket, `recent` (take 10) | **168 / 354 / 827** | 229 / 538 / 1,197 |
 | socket, `page` (paginate 20) | **155 / 348 / 637** | 228 / 659 / 759 |
-| HTTP, `recent` | **159 / 223 / 289** | 230 / 739 / 1.169 |
+| HTTP, `recent` | **159 / 223 / 289** | 230 / 739 / 1,169 |
 | HTTP, `page` | 158 / 225 / 282 | 162 / 295 / 354 |
 
-Os números são da rodada 2. A rodada 1 está no JSON: Convex 163–204 de p50, Ember 164–205.
+Numbers are from round 2. Round 1 is in the JSON: Convex 163–204 p50, Ember 164–205.
 
-- **Empate técnico no p50.** Os dois ficam entre RTT e RTT + 70 ms, e a rodada 1 inverteu metade das posições.
-- **O Convex teve cauda menor nas duas rodadas.**
-  - No Ember, a "query pelo socket" é `subscribe` → snapshot → `unsubscribe`. Isso registra e remove a inscrição em
-    `_ember_subs`, uma escrita no shard, enquanto o `client.query` do Convex é uma inscrição em memória.
-  - O HTTP do Ember passa pelo Worker antes do DO.
-- **O Ember não ganha aqui.** Para cortar latência, o Ember precisaria pôr o shard perto do usuário, e hoje não há DO
-  na América do Sul.
+- **Statistical tie on p50.** Both sit between RTT and RTT + 70 ms, and round 1 flipped half the positions.
+- **Convex had lower tails in both rounds.**
+  - In Ember, "query over the socket" is `subscribe` → snapshot → `unsubscribe`. That inserts and deletes a subscription row in
+    `_ember_subs`, a write on the shard, whereas Convex's `client.query` is an in-memory subscription.
+  - Ember HTTP passes through the Worker before hitting the DO.
+- **Ember does not win here.** To cut latency, Ember would need to place the shard close to the user, and today there are no DOs
+  in South America.
 
-### e. Banda por atualização (fan-out, c)
+### e. Bandwidth per update (fan-out, c)
 
-| Backend | Bytes por atualização por inscrito | Frames por atualização |
+| Backend | Bytes per update per subscriber | Frames per update |
 |---|---|---|
-| Convex | 476 | 1,00 |
-| Ember | **255** | 1,03 |
+| Convex | 476 | 1.00 |
+| Ember | **255** | 1.03 |
 
-- **É o payload dos frames recebidos**, contado no `onmessage` depois de qualquer descompressão. Não foi medido se o
-  permessage-deflate estava ativo no fio.
-- **O Ember manda ~46% menos para um documento de 64 bytes:**
-  - Convex: um `Transition` com versão, `modifications`, `QueryUpdated` e o valor inteiro;
-  - Ember: um `patch` com o valor.
-- **Em listas a diferença cresce:** o `rowdiff` do Ember manda só as linhas mudadas (PLAN §19, ~400× numa lista de
-  500 docs). Esse caso não foi medido aqui.
+- **This is the received frame payload**, counted in `onmessage` after any decompression. Whether
+  permessage-deflate was active on the wire was not measured.
+- **Ember sends ~46% less for a 64-byte document:**
+  - Convex: a `Transition` containing version, `modifications`, `QueryUpdated`, and the full value;
+  - Ember: a `patch` with the value.
+- **On lists the gap widens:** Ember's `rowdiff` sends only changed rows (PLAN §19, ~400× on a 500-doc
+  list). That case was not measured here.
 
-### f. Primeiro resultado de um cliente novo
+### f. First result for a new client
 
-Cada medida abre um cliente, faz o socket e o handshake, roda `bench:latest` e espera o primeiro resultado.
+Each measurement opens a client, completes the socket and handshake, runs `bench:latest`, and waits for the first result.
 
-| Situação | Convex p50 / max (ms) | Ember p50 / max (ms) |
+| Situation | Convex p50 / max (ms) | Ember p50 / max (ms) |
 |---|---|---|
-| Backend quente, 10 clientes em sequência | 681 / 825 | **379** / 1.409 |
-| Após 100 s parado (6 amostras; Ember: shards novos, já hibernados ou despejados) | 774 / 843 | **508** / 512 |
+| Warm backend, 10 sequential clients | 681 / 825 | **379** / 1,409 |
+| After 100 s idle (6 samples; Ember: fresh shards, already hibernated or evicted) | 774 / 843 | **508** / 512 |
 
-- **O Ember abre mais rápido:** o socket já leva as inscrições junto com o `hello`.
-- **Depois de 100 s parado, o Ember paga ~130 ms acordando o DO**, e o Convex ~90 ms. Os dois ficam abaixo de 1 s.
-- **O Convex não tem cold start de shard.** O deployment fica sempre de pé, e o custo extra é da conexão e da
-  sincronização inicial.
+- **Ember opens faster:** the socket carries subscriptions right alongside `hello`.
+- **After 100 s idle, Ember pays ~130 ms waking the DO**, and Convex ~90 ms. Both stay under 1 s.
+- **Convex has no shard cold start.** The deployment stays up, and the extra cost is connection setup and initial
+  sync.
 
-## Custo (preços públicos lidos em 2026-11-05)
+## Cost (public pricing read on 2026-11-05)
 
-Fontes:
-- Convex: https://www.convex.dev/pricing e https://docs.convex.dev/production/state/limits
-- Cloudflare: https://developers.cloudflare.com/durable-objects/platform/pricing/ e
+Sources:
+- Convex: https://www.convex.dev/pricing and https://docs.convex.dev/production/state/limits
+- Cloudflare: https://developers.cloudflare.com/durable-objects/platform/pricing/ and
   https://developers.cloudflare.com/workers/platform/pricing/
 
-| Item | Convex Professional | Ember na conta do usuário (Workers Paid) |
+| Item | Convex Professional | Ember on user's account (Workers Paid) |
 |---|---|---|
-| Base | US$ 25 por desenvolvedor por mês; 25M chamadas, 50 GB de I/O e 50 GB de armazenamento incluídos | US$ 5 por mês; 1M requests de DO, 400k GB-s, 50M linhas escritas, 25 bi linhas lidas e 5 GB incluídos |
-| Mutation (marginal) | **US$ 2,00 por milhão de chamadas**, mais I/O a US$ 0,20/GB (medido: ~0,25 KB por chamada, ou ~US$ 0,05/M) | Mensagem de WS que chega ao DO: 1/20 de request a US$ 0,15/M = US$ 0,0075/M. Linhas escritas a US$ 1,00/M: **US$ 6 por milhão de inserts via WS** (US$ 5 via HTTP) na tabela deste bench, que tem o índice `by_n`; medido depois do PR #15; antes, ~US$ 10 |
-| Query ou atualização de inscrição | US$ 2,00/M: os limites dizem que "subscription updates" contam como chamada | Pedido do cliente: US$ 0,0075/M. Mensagem do DO para o cliente: **grátis**. Linhas lidas: US$ 0,001/M |
-| Fan-out de 1 escrita para 430 inscritos | até 431 chamadas, ou ~US$ 0,00086 se cada atualização contar como chamada | 1 mutation, mais 430 mensagens de saída grátis |
-| Armazenamento | US$ 0,20 por GB por mês acima de 50 GB | US$ 0,20 por GB por mês acima de 5 GB |
-| Duração e computação | query/mutation grátis; action a US$ 0,30/GB-h | DO a US$ 12,50 por milhão de GB-s; 128 MB × tempo ativo; sockets hibernados não pagam. Shard ocupado 24/7: ~US$ 4/mês |
-| Teto de vazão | 256 mutations concorrentes; ~5k inserts/s medidos; 10.000 sessões concorrentes | Por shard (~1,5k/s quente); sem teto de plano somando shards |
+| Base | $25 per developer/month; 25M calls, 50 GB I/O, and 50 GB storage included | $5/month; 1M DO requests, 400k GB-s, 50M rows written, 25B rows read, and 5 GB included |
+| Mutation (marginal) | **$2.00 per million calls**, plus I/O at $0.20/GB (measured: ~0.25 KB per call, or ~$0.05/M) | Inbound WS message to DO: 1/20 of a request at $0.15/M = $0.0075/M. Rows written at $1.00/M: **$6 per million inserts via WS** ($5 via HTTP) on this bench's table, which has index `by_n`; measured after PR #15; previously ~$10 |
+| Query or subscription update | $2.00/M: limits state "subscription updates" count as calls | Client request: $0.0075/M. Outbound DO message to client: **free**. Rows read: $0.001/M |
+| Fan-out of 1 write to 430 subscribers | up to 431 calls, or ~$0.00086 if each update counts as a call | 1 mutation, plus 430 free outbound messages |
+| Storage | $0.20/GB-month above 50 GB | $0.20/GB-month above 5 GB |
+| Duration & compute | query/mutation free; action at $0.30/GB-h | DO at $12.50 per million GB-s; 128 MB × active time; hibernated sockets pay nothing. Busy 24/7 shard: ~$4/month |
+| Throughput ceiling | 256 concurrent mutations; ~5k inserts/s measured; 10,000 concurrent sessions | Per shard (~1.5k/s hot); no plan ceiling when summing shards |
 
-- **Linhas escritas por insert no Ember (medidas depois do PR #15, `docs/spikes/rows-written.md`).** Contadas com
-  `cursor.rowsWritten`, o mesmo contador que a Cloudflare cobra, no workerd local (a API de analytics da conta recusou a
-  consulta por limite de orçamento, então não foi conferido na fatura).
-  - **Antes:** 8 linhas por insert via WebSocket sem índice do usuário (+1 remoção da linha de dedup 7 dias depois); 6 via HTTP. A tabela deste bench tem o índice `by_n`, que soma 1 linha: 9 (+1) e 7.
-  - **Depois:** **5** via WebSocket e **4** via HTTP sem índice do usuário; **6** e **5** na tabela do bench. Sob carga, o changelog é dividido pelo lote e o insert via WS
-    chega a 4. Restam o documento, os índices `_id`/`_creationTime` do engine e a linha de dedup (sem índice; a
-    tabela inteira é descartada a cada semana, sem custo de linha). Inscrições não escrevem mais nada.
-  - **Resultado:** na carga deste bench, a marginal de escrita do Ember fica ~2,5–3× acima dos US$ 2/M do Convex (antes, ~5×); sem índice do usuário, ~2–2,5×.
-  - **Folga incluída:** os 50M de linhas incluídas cobrem ~8M de mutations por mês (com 1 índice) nos US$ 5, contra 25M de
-    chamadas nos US$ 25 do Convex Pro.
-- **Leituras, inscrições e fan-out:** o Ember fica 2–3 ordens de grandeza abaixo. Mensagem de saída de WS é grátis,
-  e linha lida custa US$ 0,001/M.
-- **Este experimento custou US$ 0 a mais nos dois.** Ficou tudo dentro do incluído: ~344k chamadas no Convex, e
-  menos de 1M de linhas escritas no Ember.
+- **Rows written per insert in Ember (measured after PR #15, `docs/spikes/rows-written.md`).** Counted via
+  `cursor.rowsWritten`, the same counter Cloudflare bills, in local workerd (the account analytics API refused the
+  query due to budget limits, so it was not checked on the bill).
+  - **Before:** 8 rows per insert over WebSocket without user indexes (+1 dedup row deletion 7 days later); 6 over HTTP. This bench's table has index `by_n`, adding 1 row: 9 (+1) and 7.
+  - **After:** **5** over WebSocket and **4** over HTTP without user indexes; **6** and **5** on the bench table. Under load, the changelog amortizes across the batch and WS inserts
+    drop to 4. What remains is the document, the engine's `_id`/`_creationTime` indexes, and the dedup row (unindexed; the
+    entire table is dropped weekly at zero row cost). Subscriptions no longer write anything.
+  - **Result:** on this bench workload, Ember's marginal write cost is ~2.5–3× Convex's $2/M (down from ~5×); without user indexes, ~2–2.5×.
+  - **Included headroom:** the 50M included rows cover ~8M mutations/month (with 1 index) in the $5 base, vs. 25M
+    calls in Convex Pro's $25 base.
+- **Reads, subscriptions, and fan-out:** Ember is 2–3 orders of magnitude cheaper. Outbound WS messages are free,
+  and rows read cost $0.001/M.
+- **This experiment cost $0 extra on both.** Everything fit within included allowances: ~344k calls on Convex, and
+  under 1M rows written on Ember.
 
-## Onde o Ember ganha e onde perde
+## Where Ember wins and where it loses
 
-**Ganha**
-- **Documento ou shard quente:** 1.454/s contra 38/s (laptop) e 1.479/s contra 18/s (dentro da região), sem erro de
-  conflito. É a maior diferença medida.
-- **Escala horizontal:** 23k/s em 32 shards contra o teto de ~5k/s do Convex Pro. Com o mesmo orçamento de cliente
-  no laptop, 2,6–7× mais.
-- **Fan-out com muitos inscritos:** 430 inscritos com p50 de 208 ms e 100% das atualizações, contra 587 ms e 66% dos
-  estados intermediários.
-- **Banda:** 255 contra 476 bytes por atualização, e o `rowdiff` amplia a diferença em listas.
-- **Custo de leitura e reatividade:** a saída de WS é grátis, e o Convex cobra cada atualização de inscrição como
-  chamada.
-- **Primeira resposta de um cliente novo:** 379 contra 681 ms, quente.
+**Wins**
+- **Hot document or shard:** 1,454/s vs. 38/s (laptop) and 1,479/s vs. 18/s (in-region), with zero conflict
+  errors. The single largest measured gap.
+- **Horizontal scale:** 23k/s on 32 shards vs. Convex Pro's ~5k/s ceiling. With the same client budget on the
+  laptop, 2.6–7× higher.
+- **Large fan-out:** 430 subscribers at 208 ms p50 and 100% of updates, vs. 587 ms and 66% of
+  intermediate states.
+- **Bandwidth:** 255 vs. 476 bytes per update, and `rowdiff` widens the gap on lists.
+- **Read and reactivity cost:** outbound WS is free, whereas Convex bills each subscription update as a
+  function call.
+- **First response for a new client:** 379 vs. 681 ms, warm.
 
-**Perde ou empata**
-- **Latência de query a partir do Brasil:** empata no p50, e o Convex tem cauda menor. A `query` do Ember pelo socket
-  cria e apaga uma inscrição, e o HTTP passa pelo Worker.
-- **Custo marginal de escrita:** US$ 5–6 por milhão de inserts na tabela do bench (1 índice) contra US$ 2 (era ~US$ 10 antes do PR #15). O que
-  sobra é o documento, os índices do engine e a linha de dedup por mutation; tirar os índices do engine exige mudar o
-  formato de id.
-- **Região:** nenhum dos dois põe dados no Brasil. O hint `sam` não pegou, e os DOs foram para MIA/IAD/ORD, então o
-  "perto do usuário" do PLAN §19 não vale para a América do Sul hoje.
-- **Modelo de programação:** OCC com handlers `async` no Convex, contra handlers síncronos num shard no Ember. O
-  Convex tem transação serializável global, e o Ember não (PLAN §19).
+**Loses or ties**
+- **Query latency from Brazil:** ties on p50, and Convex has a lower tail. Ember's socket `query`
+  creates and deletes a subscription, and HTTP goes through the Worker.
+- **Marginal write cost:** $5–6 per million inserts on the bench table (1 index) vs. $2 (was ~$10 before PR #15). What
+  remains is the document, engine indexes, and the per-mutation dedup row; removing engine indexes would require changing the
+  id format.
+- **Region:** neither puts data in Brazil. The `sam` hint did not take effect, and DOs landed in MIA/IAD/ORD, so
+  PLAN §19's "close to the user" does not apply to South America today.
+- **Programming model:** OCC with `async` handlers in Convex vs. synchronous handlers on a shard in Ember.
+  Convex has globally serializable transactions; Ember does not (PLAN §19).
 
-## Ressalvas
+## Caveats
 
-- **Máquina carregada.** O laptop tinha load 37–109 em 8 núcleos, por causa de outro agente. As caudas do lado do
-  cliente estão infladas nos dois backends, e foram feitas duas rodadas alternadas. Dentro de cada rodada, os
-  backends rodaram em sequência e não intercalados.
-- **Deployment de dev no Convex.** Classe S256, a mesma do plano. Prod não foi medido.
-- **Inserts no B1/B2 do Ember dentro da região.** O "dentro da região" do Ember usa `bench.md` (inserts no B2, load
-  generator em IAD/EWR). O do Convex usa `ctx.runMutation` de uma action, que está a um salto do banco, sem
-  WebSocket, ou seja, a medida mais favorável possível ao Convex.
-- **Clientes diferentes.** Os clientes têm semânticas diferentes: o Convex executa em ordem as mutations de um
-  cliente, e o Ember faz pipeline com group commit. O harness é o mesmo, mas "8 sockets × 50" significa paralelismo
-  de servidor diferente nos dois.
-- **Bytes do frame descomprimido.** Os bytes são do payload do frame depois da descompressão; a compressão no fio não
-  foi medida.
-- **Pontos a medir.** Conferir na fatura (analytics de DO SQL) as linhas escritas medidas no workerd; as inscrições
-  pelo socket já não escrevem em `_ember_subs` (PR #15).
+- **Loaded machine.** The laptop had load 37–109 across 8 cores due to another agent. Client-side tails are
+  inflated on both backends, and two alternating rounds were run. Within each round, backends ran
+  back-to-back rather than interleaved.
+- **Convex dev deployment.** S256 class, same as the plan. Prod was not measured.
+- **Inserts in Ember's in-region B1/B2.** Ember's "in-region" uses `bench.md` (inserts in B2, load
+  generator in IAD/EWR). Convex's uses `ctx.runMutation` from an action, one hop from the database with no
+  WebSocket—the most favorable measurement possible for Convex.
+- **Different clients.** The clients have different semantics: Convex runs a single client's mutations in order,
+  while Ember pipelines with group commit. The harness is identical, but "8 sockets × 50" produces different
+  server-side parallelism on each.
+- **Decompressed frame bytes.** Bytes count frame payloads after decompression; on-wire compression was
+  not measured.
+- **Items left to verify.** Cross-check the workerd-measured rows written against the bill (DO SQL analytics); socket
+  subscriptions no longer write to `_ember_subs` (PR #15).
 
-## Limpeza
+## Cleanup
 
-- **Cloudflare.** Foram apagados `ember-spike-cvx-test` (Worker e DOs), `ember-spike-cvx-where` e o D1
-  `ember-spike-cvx-registry`. O inventário final de `ember-spike*` está vazio: nenhum script, namespace ou D1.
+- **Cloudflare.** Deleted `ember-spike-cvx-test` (Worker and DOs), `ember-spike-cvx-where`, and D1
+  `ember-spike-cvx-registry`. Final `ember-spike*` inventory is empty: no scripts, namespaces, or D1s.
 - **Convex.**
-  - `items` e `counters` foram esvaziados (`npx convex import --replace` com arquivo vazio; `bench:clear` devolve 0).
-  - Ainda existem o projeto `ember-bench` no time FreeCorps e o seu deployment de dev (o CLI não apaga deployments).
-  - O dono pode apagar os dois em Dashboard → ember-bench → Settings → Delete project.
+  - `items` and `counters` were emptied (`npx convex import --replace` with an empty file; `bench:clear` returns 0).
+  - The `ember-bench` project in the FreeCorps team and its dev deployment still exist (the CLI does not delete deployments).
+  - The owner can delete both at Dashboard → ember-bench → Settings → Delete project.

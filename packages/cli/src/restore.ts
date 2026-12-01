@@ -1,4 +1,4 @@
-// `ember restore` (PLAN §11, §19 "Operação"): point-in-time recovery of shards through the bookmarks each shard
+// `ember restore` (PLAN §11, §19 "Operations"): point-in-time recovery of shards through the bookmarks each shard
 // records itself (per deploy, per migration, hourly; R6 showed `getBookmarkForTime` is too coarse). The Worker's
 // admin endpoints (`@freecorps/ember-runtime` restore.ts) list bookmarks and restore an exact one; this module
 // resolves `--to` (bookmark | deploy:<version> | time), shows the plan, asks for confirmation and prints the undo

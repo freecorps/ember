@@ -358,7 +358,7 @@ export const rateLimit = defineComponent({
   functions: { ...functions, dashboard: dashboardFunctions },
   config: v.optional(installConfigValidator),
   bindings: (config) => edgeBindingsOf(config),
-  // The limiter's screen in the Ember Dashboard (contracts.md "Telas declarativas"): buckets live per shard.
+  // The limiter's screen in the Ember Dashboard (contracts.md "Declarative screens"): buckets live per shard.
   dashboard: {
     label: "Rate limits",
     icon: "gauge",

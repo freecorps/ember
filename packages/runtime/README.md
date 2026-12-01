@@ -65,8 +65,8 @@ export default {
 - Browser Rendering and Images are optional bindings: `ctx.browser` throws `BrowserNotConfigured` without
   `EMBER_BROWSER`, and `ctx.images` throws without `EMBER_IMAGES`.
 
-Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md) (in
-Portuguese): "Protocolo WS v1", "Admin / status", "Arquivos", "Replicação entre shards", "Embutir o runtime num
-Worker existente". Design: [`docs/PLAN.md`](https://github.com/freecorps/ember/blob/main/docs/PLAN.md).
+Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):
+"WS Protocol v1", "Admin / status", "Files", "Cross-shard replication", "Embedding the runtime in an existing
+Worker". Design: [`docs/PLAN.md`](https://github.com/freecorps/ember/blob/main/docs/PLAN.md).
 
 License: MIT.

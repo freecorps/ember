@@ -127,7 +127,7 @@ export class TableDefinition<
   }
 
   /**
-   * Reference data (PLAN §22 L5, contracts.md "Tabelas replicadas"): written only in `global:main`, copied to every
+   * Reference data (PLAN §22 L5, contracts.md "Replicated tables"): written only in `global:main`, copied to every
    * shard (or the shards of the kinds in `to`) as a read-only table with the same name, indexes and `_id`s, so the
    * same queries and `ctx.db.get(id)` work in any shard. Eventual: `ctx.db.replicaStatus(table)` says how far a shard
    * is. Each write costs one delivery per target shard: for data written rarely (rates, catalogs, announcements).
@@ -298,7 +298,7 @@ export type SchemaManifest = {
   tables: Record<string, TableManifest>;
   shards: Record<string, ShardManifest>;
   /**
-   * Installed components (contracts.md "Componentes"), by install path ("rl", "email/rl"). Only present when the
+   * Installed components (contracts.md "Components"), by install path ("rl", "email/rl"). Only present when the
    * app installs components (`composeApp`); their tables are in `tables` under physical names (`rl$buckets`).
    */
   components?: Record<string, ComponentManifest>;

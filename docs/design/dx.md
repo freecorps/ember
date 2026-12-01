@@ -1,108 +1,108 @@
-# DX e tipos: o mapa completo
+# DX and Types: The Complete Map
 
-> Status: aceita (2026-11-12), com as recomendações da §7, e implementada: Fases A–C no PR #73 (`D13`), D no PR #74 (`D14`), E no PR 3 (`D15`); contratos em `contracts.md`.
-> Codegen incremental, `ember types`/`ember openapi` pelo `manifest.json` e claims da identidade tipados pelo `auth.config.ts`: PR 5a (v0.10).
-> Ficou de fora (para depois): o plugin de language service (§3.12, opcional); os componentes `push` (fronteira genérica do registro de devices) e partes polimórficas do `email` continuam com `any`, dentro do orçamento de `bun run lint:any`.
-> Evidências: o código atual do Ember (com reproduções feitas nesta análise) e o `groceryops`, um app grande em produção no Convex 1.46 (215 módulos em `convex/`, 1.208 linhas de `api.d.ts`).
+> Status: accepted (2026-11-12), with the recommendations in §7, and implemented: Phases A–C in PR #73 (`D13`), D in PR #74 (`D14`), E in PR 3 (`D15`); contracts in `contracts.md`.
+> Incremental codegen, `ember types`/`ember openapi` via `manifest.json`, and identity claims typed from `auth.config.ts`: PR 5a (v0.10).
+> Left out (for later): the language service plugin (§3.12, optional); the `push` component (generic boundary of the device registry) and polymorphic parts of `email` still contain `any`, within the `bun run lint:any` budget.
+> Evidence: the current Ember codebase (with reproductions performed in this analysis) and `groceryops`, a large production app on Convex 1.46 (215 modules in `convex/`, 1,208 lines of `api.d.ts`).
 
-**Objetivo:** passar o mouse sobre `api.messages.send` no VS Code e ver, sem abrir o servidor: os args, o retorno com nomes legíveis (`Doc<"messages">`, não 40 linhas expandidas), **os erros que a função pode lançar e o payload de cada um**, o shard onde ela roda, a documentação dela e um link para o handler. Tudo isso sem `any` na superfície pública e sem o cliente fazer typecheck do código do servidor.
-
----
-
-## 0. Resumo em uma tela
-
-| # | Proposta | Por quê | Convex tem? |
-|---|---|---|---|
-| DX1 | **Contrato por função** gerado estaticamente: args, retorno, **erros**, shard, visibilidade, docs, origem | é a base de todo o resto | parcial (sem erros e sem shard) |
-| DX2 | **Erros tipados por função** (`defineErrors`, `throw errors.X(...)`), inferidos pelo codegen e exibidos no hover | hoje `code: string` e `data: unknown`; o groceryops reinventa isso com casts | não (`ConvexError<any>`) |
-| DX3 | **Zero `any` público**: `unknown` no lugar de `any`, refs por string só com `unsafeRef()` | hoje `useQuery("x:y", { qualquer: 1 })` compila | não |
-| DX4 | **Args obrigatórios de verdade** no cliente | hoje `useMutation(api.messages.send)()` compila sem args (reproduzido) | sim |
-| DX5 | **Codegen convergente e incremental** (ponto fixo, programa TS reaproveitado, `--check` no CI) | hoje um clone limpo gera `any` em silêncio (reproduzido) | n/a (Convex importa os módulos) |
-| DX6 | **Hover curto + Go to Definition** (tipos nomeados, JSDoc propagado, declaration map) | hoje o retorno vem expandido inline, sem docs e sem F12 | F12 sim, à custa de typechecar o servidor inteiro |
-| DX7 | **Shards tipados e roteamento pelos args** | hoje `shard?: string` montado à mão | não existe (sem shards) |
-| DX8 | **Middleware tipado no builder** (`query.use(...)`) que soma ctx, args e erros | o groceryops depende de `convex-helpers` para isso | via `convex-helpers` |
-| DX9 | **Tipos do contexto**: `ctx.env`, claims da identidade, componentes gerados | hoje `Record<string, unknown>` e `Ref<>` escritos à mão | parcial |
-| DX10 | **Validadores v2**: `pick/omit/partial/extend`, `schema.doc()`, paginação, refinamentos, Standard Schema, pré-validação no cliente | o exemplo `chat` recria `paginationOpts` à mão | parcial |
-| DX11 | **Rotas HTTP tipadas** + cliente fetch tipado + OpenAPI | `httpAction` hoje é `Request → Response` cru | não |
-| DX12 | **Ferramentas**: diagnósticos no `ember dev`, ESLint plugin, guia para IA gerado a partir do projeto, harness de teste tipado | fecham o ciclo | parcial |
+**Goal:** hover over `api.messages.send` in VS Code and see, without opening the server: the args, the return type with readable names (`Doc<"messages">`, not 40 expanded lines), **the errors the function can throw and each one's payload**, the shard it runs on, its documentation, and a link to the handler. All of this with zero `any` on the public surface and without the client typechecking server code.
 
 ---
 
-## 1. Onde estamos
+## 0. One-Screen Summary
 
-### 1.1 O que o Ember já faz melhor que o Convex (manter)
-
-- **`api.d.ts` estático e sem imports do servidor** (`packages/cli/src/codegen/index.ts`). O Convex gera `import type * as accounts from "../accounts.js"` para **cada** módulo e monta `api` com `ApiFromModules<typeof fullApi>`. Consequências medidas no groceryops:
-  - o typecheck do projeto raiz usa **~3,6 GB de RAM** e só ficou tolerável depois de migrar para o TypeScript 7 (`scripts/typecheck.mjs`: "about five times faster than 5.9");
-  - **ciclos de inferência**: `api` depende dos módulos, que dependem de `api`. O guia oficial do Convex (`convex/_generated/ai/guidelines.md`) manda anotar o retorno do handler; o groceryops tem **35 `makeFunctionReference("mod:fn")` por nome** e comentários como `// inference across the pair is circular and resolves to any for both` (`convex/emailAutomationActions.ts:196`). Também escreveu **1.745 validadores `returns:`**, em boa parte para quebrar ciclos e baratear o typecheck.
-  - No Ember, o servidor importa o `api.d.ts` estático e o ciclo não existe. **Essa vantagem é estrutural e deve ser preservada em qualquer redesenho.**
-- Handlers síncronos checados no tipo (`SyncOnly<R>`), `ctx.vectorSearch`/`ctx.aiSearch` tipados por índice, `ctx.db.increment` restrito a campos numéricos, `IndexRangeBuilder` que segue a ordem dos campos do índice.
-- Os exemplos (`examples/*/ember`) têm zero `any`.
-
-### 1.2 Defeitos confirmados
-
-Todos foram reproduzidos nesta análise numa cópia do `examples/chat` (já apagada).
-
-| # | Defeito | Onde | Reprodução |
+| # | Proposal | Why | Does Convex have it? |
 |---|---|---|---|
-| B1 | **Args obrigatórios são opcionais no cliente.** `client.query/mutation/action` recebem `args?`; `useQuery` tem default `{}`; `ReactMutation` é `(args?) =>`; `useAction` idem. | `client/src/client.ts:793,855,891`, `react/src/index.ts:81,90,117`, `react-query` (`emberQuery`, `emberQueryOneShot`) | `c.mutation(api.messages.send)`, `useQuery(api.rooms.get)` e `send()` compilam; o erro só aparece em runtime (`ValidationError`). O lado do servidor já faz isso certo com `OptionalRestArgs`. |
-| B2 | **Refs por string são aceitas em toda a API e viram `unknown`/`Record<string, unknown>`.** | `QueryRef = FunctionReference<"query"> \| string` (react, react-query, client) | `useQuery("rooms:get", { nope: 1 })` compila. Um typo no nome da função só aparece em runtime (`FunctionNotFound`). |
-| B3 | **Codegen não converge: em um clone limpo, retornos que dependem de `ctx.runQuery` saem `any`, sem aviso.** O passo 1 escreve o stub `export declare const api: any` (`codegen/index.ts:72`), e a inferência roda uma vez sobre ele. | `codegen/index.ts`, `codegen/returnTypes.ts` | `outer = query({ handler: (ctx) => ctx.runQuery(internal.rooms.inner) })` → 1ª execução: `FunctionReference<"query","public",{},any>`; 2ª: o tipo certo. Pelo mesmo motivo, quando o callee muda, o chamador fica **uma geração atrasado**. Como `_generated/` não é commitado, todo CI e todo clone novo passa por isso. |
-| B4 | **Erros sem tipo.** `EmberError.code` é `string` e `data` é `unknown` no cliente; no servidor, `code` é restrito a `EmberErrorCode`, e o app não tem como lançar um código próprio. `throw new Error("No such room")` chega como `code: "Error"`. | `server/src/errors.ts:27`, `client/src/errors.ts` | O componente de email faz `new EmberError("RateLimited" as any, …)` (`email/src/component.ts:249`). |
-| B5 | **Hover ruim.** O retorno é impresso inline e expandido (sem `Doc<"rooms">`), sem o JSDoc da função e sem Go to Definition (o `.d.ts` não tem declaration map). | `codegen/returnTypes.ts` (`TypePrinter`), `apiDts()` | Em `api.messages.list`, o hover tem ~20 linhas de objeto literal. Num app como o groceryops, chega a centenas. |
-| B6 | **`any` vazando para o usuário.** `v.any()` infere `any` (`values/src/validators.ts:84`), `AnyDataModel.document: any`, `OptimisticUpdate<Args = any>`, `MutationOptions<Args = any>`, `anyApi: any`, `anyComponents: any`. | `values`, `server`, `client` | Um `v.any()` num campo desliga o typecheck de tudo que lê esse documento. |
-| B7 | **Componentes escrevem os próprios tipos à mão.** As refs do cliente são `Ref<"query", {...}, ...>` duplicadas (`email/src/client.ts:92+`, `workflows/src/index.ts:37+`), e os helpers internos usam `type Ctx = { db: any; … }` (`email/src/component.ts:108`) porque `componentBuilders` não exporta os tipos de ctx. | `email`, `workflows`, `push`, `rate-limit` | É a maior parte dos ~330 `any` (contagem por regex) em `packages/*/src`: email 97, server 83, workflows 33, push 27, client 20. |
-| B8 | **Shards são strings.** `ShardOptions.shard?: string`, e uma função não declara em que tipo de shard roda (o PLAN §3 previa `shard: "mailbox"` na definição; isso não foi feito). | `client/src/client.ts:104`, `server/src/functions.ts` | Chamar uma função de `mailbox` no shard `org:acme` compila. |
-| B9 | **Contexto sem tipo:** `ctx.env: Record<string, unknown>` e `Identity.claims?: Record<string, unknown>`. | `functions.ts:222`, `types.ts:59` | `ctx.env.STRIPE_KEY` é `unknown` e precisa de cast. |
-| B10 | **Faltam helpers de validador:** `paginationOptsValidator` (o chat recria à mão em `examples/chat/ember/messages.ts:7`), `paginationResultValidator`, `.pick/.omit/.partial/.extend`, `schema.doc(table)`, `v.record(keys, values)`. | `values` | — |
-| B11 | **Tipo de paginação duplicado e divergente:** o React declara `continueCursor: string \| null` (`react/src/index.ts:147`) e o servidor, `string` (`server/src/query.ts`). | `react`, `server` | — |
-| B12 | **Custo do codegen:** um `ts.createProgram` novo a cada salvamento no `ember dev`, sem reaproveitar o programa anterior. São ~550 ms no chat (8 funções); vai crescer com o app. Além disso, o TS 7 (que o groceryops já usa) não tem API JavaScript. | `returnTypes.ts` | — |
+| DX1 | **Per-function contract** statically generated: args, return type, **errors**, shard, visibility, docs, source | foundation for everything else | partial (no errors and no shard) |
+| DX2 | **Per-function typed errors** (`defineErrors`, `throw errors.X(...)`), inferred by codegen and shown on hover | today `code: string` and `data: unknown`; groceryops reinvents this with casts | no (`ConvexError<any>`) |
+| DX3 | **Zero public `any`**: `unknown` instead of `any`, string refs only via `unsafeRef()` | today `useQuery("x:y", { anything: 1 })` compiles | no |
+| DX4 | **Truly required args** on the client | today `useMutation(api.messages.send)()` compiles without args (reproduced) | yes |
+| DX5 | **Convergent and incremental codegen** (fixed point, reused TS program, `--check` in CI) | today a clean clone silently generates `any` (reproduced) | n/a (Convex imports modules) |
+| DX6 | **Short hover + Go to Definition** (named types, propagated JSDoc, declaration map) | today the return type is expanded inline, with no docs and no F12 | F12 yes, at the cost of typechecking the entire server |
+| DX7 | **Typed shards and routing from args** | today `shard?: string` built by hand | does not exist (no shards) |
+| DX8 | **Typed middleware on the builder** (`query.use(...)`) that adds ctx, args, and errors | groceryops relies on `convex-helpers` for this | via `convex-helpers` |
+| DX9 | **Context types**: `ctx.env`, identity claims, generated components | today `Record<string, unknown>` and hand-written `Ref<>` | partial |
+| DX10 | **Validators v2**: `pick/omit/partial/extend`, `schema.doc()`, pagination, refinements, Standard Schema, client pre-validation | the `chat` example recreates `paginationOpts` by hand | partial |
+| DX11 | **Typed HTTP routes** + typed fetch client + OpenAPI | `httpAction` today is raw `Request → Response` | no |
+| DX12 | **Tooling**: diagnostics in `ember dev`, ESLint plugin, AI guide generated from the project, typed test harness | closes the loop | partial |
 
-### 1.3 O que o groceryops ensina sobre o Convex em produção
+---
 
-Os números são ocorrências em `apps/`, `packages/` e `convex/`.
+## 1. Where We Are
 
-| Sinal | Números | O que significa para o Ember |
+### 1.1 What Ember already does better than Convex (keep)
+
+- **Static `api.d.ts` with no server imports** (`packages/cli/src/codegen/index.ts`). Convex generates `import type * as accounts from "../accounts.js"` for **every** module and builds `api` with `ApiFromModules<typeof fullApi>`. Measured consequences in groceryops:
+  - typechecking the root project uses **~3.6 GB of RAM** and only became tolerable after migrating to TypeScript 7 (`scripts/typecheck.mjs`: "about five times faster than 5.9");
+  - **inference cycles**: `api` depends on modules, which depend on `api`. The official Convex guide (`convex/_generated/ai/guidelines.md`) tells you to annotate the handler's return type; groceryops has **35 `makeFunctionReference("mod:fn")` by name** and comments such as `// inference across the pair is circular and resolves to any for both` (`convex/emailAutomationActions.ts:196`). It also wrote **1,745 `returns:` validators**, largely to break cycles and make typechecking cheaper.
+  - In Ember, the server imports the static `api.d.ts` and the cycle does not exist. **This advantage is structural and must be preserved in any redesign.**
+- Synchronous handlers checked at the type level (`SyncOnly<R>`), `ctx.vectorSearch`/`ctx.aiSearch` typed per index, `ctx.db.increment` restricted to numeric fields, `IndexRangeBuilder` following the index's field order.
+- The examples (`examples/*/ember`) have zero `any`.
+
+### 1.2 Confirmed defects
+
+All were reproduced in this analysis in a copy of `examples/chat` (since deleted).
+
+| # | Defect | Where | Reproduction |
+|---|---|---|---|
+| B1 | **Required args are optional on the client.** `client.query/mutation/action` take `args?`; `useQuery` defaults to `{}`; `ReactMutation` is `(args?) =>`; `useAction` likewise. | `client/src/client.ts:793,855,891`, `react/src/index.ts:81,90,117`, `react-query` (`emberQuery`, `emberQueryOneShot`) | `c.mutation(api.messages.send)`, `useQuery(api.rooms.get)`, and `send()` all compile; the error only shows up at runtime (`ValidationError`). The server side already gets this right with `OptionalRestArgs`. |
+| B2 | **String refs are accepted across the entire API and become `unknown`/`Record<string, unknown>`.** | `QueryRef = FunctionReference<"query"> \| string` (react, react-query, client) | `useQuery("rooms:get", { nope: 1 })` compiles. A typo in the function name only appears at runtime (`FunctionNotFound`). |
+| B3 | **Codegen does not converge: in a clean clone, return types depending on `ctx.runQuery` silently come out as `any`.** Step 1 writes the stub `export declare const api: any` (`codegen/index.ts:72`), and inference runs once against it. | `codegen/index.ts`, `codegen/returnTypes.ts` | `outer = query({ handler: (ctx) => ctx.runQuery(internal.rooms.inner) })` → 1st run: `FunctionReference<"query","public",{},any>`; 2nd: the right type. For the same reason, when the callee changes, the caller stays **one generation behind**. Because `_generated/` is not committed, every CI run and every fresh clone hits this. |
+| B4 | **Untyped errors.** `EmberError.code` is `string` and `data` is `unknown` on the client; on the server, `code` is restricted to `EmberErrorCode`, and the app has no way to throw a custom code. `throw new Error("No such room")` arrives as `code: "Error"`. | `server/src/errors.ts:27`, `client/src/errors.ts` | The email component does `new EmberError("RateLimited" as any, …)` (`email/src/component.ts:249`). |
+| B5 | **Poor hover.** The return type is printed inline and expanded (without `Doc<"rooms">`), with no function JSDoc and no Go to Definition (the `.d.ts` has no declaration map). | `codegen/returnTypes.ts` (`TypePrinter`), `apiDts()` | On `api.messages.list`, the hover is ~20 lines of object literal. In an app like groceryops, it reaches hundreds. |
+| B6 | **`any` leaking to the user.** `v.any()` infers `any` (`values/src/validators.ts:84`), `AnyDataModel.document: any`, `OptimisticUpdate<Args = any>`, `MutationOptions<Args = any>`, `anyApi: any`, `anyComponents: any`. | `values`, `server`, `client` | A `v.any()` on a field turns off typechecking for everything that reads that document. |
+| B7 | **Components write their own types by hand.** Client refs are duplicated `Ref<"query", {...}, ...>` (`email/src/client.ts:92+`, `workflows/src/index.ts:37+`), and internal helpers use `type Ctx = { db: any; … }` (`email/src/component.ts:108`) because `componentBuilders` does not export ctx types. | `email`, `workflows`, `push`, `rate-limit` | Accounts for most of the ~330 `any` occurrences (regex count) in `packages/*/src`: email 97, server 83, workflows 33, push 27, client 20. |
+| B8 | **Shards are strings.** `ShardOptions.shard?: string`, and a function does not declare which shard kind it runs on (PLAN §3 envisioned `shard: "mailbox"` on the definition; this was never done). | `client/src/client.ts:104`, `server/src/functions.ts` | Calling a `mailbox` function on shard `org:acme` compiles. |
+| B9 | **Untyped context:** `ctx.env: Record<string, unknown>` and `Identity.claims?: Record<string, unknown>`. | `functions.ts:222`, `types.ts:59` | `ctx.env.STRIPE_KEY` is `unknown` and requires a cast. |
+| B10 | **Missing validator helpers:** `paginationOptsValidator` (chat recreates it by hand in `examples/chat/ember/messages.ts:7`), `paginationResultValidator`, `.pick/.omit/.partial/.extend`, `schema.doc(table)`, `v.record(keys, values)`. | `values` | — |
+| B11 | **Duplicated and divergent pagination type:** React declares `continueCursor: string \| null` (`react/src/index.ts:147`) while the server declares `string` (`server/src/query.ts`). | `react`, `server` | — |
+| B12 | **Codegen cost:** a fresh `ts.createProgram` on every save in `ember dev`, without reusing the previous program. Takes ~550 ms in chat (8 functions); will grow with the app. Moreover, TS 7 (which groceryops already uses) has no JavaScript API. | `returnTypes.ts` | — |
+
+### 1.3 What groceryops teaches about Convex in production
+
+Counts are occurrences across `apps/`, `packages/`, and `convex/`.
+
+| Signal | Numbers | What it means for Ember |
 |---|---|---|
-| Tipos derivados à mão a partir de `api` | 476× `FunctionReturnType<typeof api.x.y>`, 100× `FunctionArgs<>`, padrões como `FunctionReturnType<typeof api.buyerPortalInvoices.listInvoices>["page"][number]` | Gerar **aliases nomeados** por função (`Returns<>`, `Item<>` para páginas) e exportar os tipos que o usuário declara no servidor |
-| `Doc<>` e `Id<>` por toda parte | 2.624× `Doc<"…">`, 3.720× `Id<"…">` | Manter `Doc`/`Id` e imprimi-los **pelo nome** no retorno gerado (B5) |
-| Erros de aplicação | `convex/lib/appError.ts`: uma união global com 50+ códigos, `details: Record<string, Value>` sem tipo, `appErrorCode(error: unknown)` com `(error as { data?: { code?: string } })` | Erros **por função**, com payload tipado por validador (DX2) |
-| Consumo dos erros no cliente | `apps/web/lib/app-errors.ts` normaliza `error.data` e `error.cause` e chega a ter `inferCodeFromMessage(...)`; diálogos fazem `if (data?.code !== "STOCK_SHORTFALL") return false` e depois `readStockShortfall(data.details)` para validar o payload em runtime | `isError(e, api.orders.confirm, "StockShortfall")` estreita o tipo; `e.data` já vem validado |
-| Commitou ou não? | o app mobile usa `!(error instanceof ConvexError)` para marcar trabalho como `uncertain` | O erro precisa dizer se a mutation **foi recusada** ou se o resultado **é desconhecido** (rede) |
-| Mensagens | `DEFAULT_MESSAGES` no servidor, `DEFAULT_ERROR_MESSAGES` e `ERROR_TITLES` no web | Mensagem padrão por código no servidor e mapa tipado por código no cliente (i18n) |
-| Middleware | `convex-helpers` `customMutation` + `Triggers`, com 7 "acumuladores" executados no fim da mutation (`convex/lib/functions.ts`) | `query.use()` / `mutation.use()` first-class, com `onSuccess` (DX8) |
-| Ciclos de tipo | 35 refs por nome, handlers anotados, 1.745 `returns:` | O Ember já resolve isso; o codegen só precisa convergir (B3) |
-| Custo do typecheck | TS 7, `--checkers 2`, ~3,6 GB | O cliente não deve importar o servidor (já é assim); o codegen precisa de estratégia para TS 7 (B12) |
+| Types hand-derived from `api` | 476× `FunctionReturnType<typeof api.x.y>`, 100× `FunctionArgs<>`, patterns like `FunctionReturnType<typeof api.buyerPortalInvoices.listInvoices>["page"][number]` | Generate **named aliases** per function (`Returns<>`, `Item<>` for pages) and export user-declared server types |
+| `Doc<>` and `Id<>` everywhere | 2,624× `Doc<"…">`, 3,720× `Id<"…">` | Keep `Doc`/`Id` and print them **by name** in the generated return type (B5) |
+| Application errors | `convex/lib/appError.ts`: a global union with 50+ codes, untyped `details: Record<string, Value>`, `appErrorCode(error: unknown)` with `(error as { data?: { code?: string } })` | **Per-function** errors, with payload typed by validator (DX2) |
+| Client error handling | `apps/web/lib/app-errors.ts` normalizes `error.data` and `error.cause` and even has `inferCodeFromMessage(...)`; dialogs check `if (data?.code !== "STOCK_SHORTFALL") return false` and then `readStockShortfall(data.details)` to validate the payload at runtime | `isError(e, api.orders.confirm, "StockShortfall")` narrows the type; `e.data` arrives already validated |
+| Did it commit or not? | the mobile app uses `!(error instanceof ConvexError)` to mark work as `uncertain` | Errors need to say whether the mutation **was rejected** or whether the outcome **is unknown** (network) |
+| Messages | `DEFAULT_MESSAGES` on the server, `DEFAULT_ERROR_MESSAGES` and `ERROR_TITLES` on web | Default message per code on the server and typed map per code on the client (i18n) |
+| Middleware | `convex-helpers` `customMutation` + `Triggers`, with 7 "accumulators" executed at the end of the mutation (`convex/lib/functions.ts`) | First-class `query.use()` / `mutation.use()`, with `onSuccess` (DX8) |
+| Type cycles | 35 refs by name, annotated handlers, 1,745 `returns:` | Ember already solves this; codegen just needs to converge (B3) |
+| Typecheck cost | TS 7, `--checkers 2`, ~3.6 GB | The client must not import the server (already true); codegen needs a TS 7 strategy (B12) |
 
 ---
 
-## 2. Princípios
+## 2. Principles
 
-1. **Um contrato por função, gerado, estático.** O `api.d.ts` continua sem importar código do servidor. O que o servidor sabe (validadores, handler, erros, shard, docs) vira texto de tipo.
-2. **O tipo diz a verdade ou falha alto.** Um `any` ou `unknown` inferido gera aviso no `ember dev` e erro no `ember codegen --strict`. Nunca em silêncio.
-3. **O caminho tipado é o caminho fácil.** Refs por string existem só atrás de um nome que assusta (`unsafeRef`).
-4. **Hover é UI.** Os tipos gerados são escritos para humanos: nomes curtos, docs, uma linha por conceito.
-5. **Inferir por padrão, declarar para travar.** Retornos e erros são inferidos; `returns:` e `errors:` viram contrato checado quando o autor quer estabilidade (API pública, componentes).
-6. **Nada de nova dependência obrigatória** em `values`/`server` (eles rodam em workerd, browser e RN).
+1. **One contract per function, generated, static.** `api.d.ts` continues to import no server code. What the server knows (validators, handler, errors, shard, docs) becomes type text.
+2. **Types tell the truth or fail loudly.** An inferred `any` or `unknown` emits a warning in `ember dev` and an error in `ember codegen --strict`. Never silent.
+3. **The typed path is the easy path.** String refs exist only behind a scary name (`unsafeRef`).
+4. **Hover is UI.** Generated types are written for humans: short names, docs, one line per concept.
+5. **Infer by default, declare to lock.** Returns and errors are inferred; `returns:` and `errors:` become a checked contract when the author wants stability (public API, components).
+6. **No new mandatory dependencies** in `values`/`server` (they run in workerd, browsers, and RN).
 
 ---
 
 ## 3. Design
 
-### 3.1 Contrato e `FunctionReference` v2
+### 3.1 Contract and `FunctionReference` v2
 
 ```ts
-// tipo único, compartilhado por server, client e o api.d.ts gerado (estruturalmente compatível)
+// single type, shared by server, client, and the generated api.d.ts (structurally compatible)
 declare const REF: unique symbol;
 export interface FunctionReference<
   Type extends "query" | "mutation" | "action",
   Vis extends "public" | "internal",
-  Args,            // o que o chamador manda (input: campos com default são opcionais)
+  Args,            // what the caller sends (input: fields with defaults are optional)
   Returns,
   Errors extends AppErrorShape = never,
   Shard extends ShardSpec = ShardSpec,
 > {
-  readonly [REF]: true;          // uma string não é atribuível (DX3)
+  readonly [REF]: true;          // a string is not assignable (DX3)
   readonly _type: Type;
   readonly _visibility: Vis;
   readonly _args: Args;
@@ -112,11 +112,11 @@ export interface FunctionReference<
 }
 ```
 
-- Os campos continuam fantasmas (só existem no tipo); o runtime segue sendo o Proxy com `Symbol.for("ember.functionName")`.
-- Helpers públicos: `Args<F>`, `Returns<F>`, `Errors<F>`, `Item<F>` (item de um retorno paginado), `Doc<T>`, `DocInput<T>` (sem campos de sistema), `Id<T>`.
-- Para o hover, o `api.d.ts` gerado usa aliases curtos: `Query<Args, Returns, Errors>`, `Mutation<…>`, `Action<…>`, `InternalQuery<…>`.
+- The fields remain phantom (type-only); the runtime remains the Proxy with `Symbol.for("ember.functionName")`.
+- Public helpers: `Args<F>`, `Returns<F>`, `Errors<F>`, `Item<F>` (item of a paginated return), `Doc<T>`, `DocInput<T>` (without system fields), `Id<T>`.
+- For hover, the generated `api.d.ts` uses short aliases: `Query<Args, Returns, Errors>`, `Mutation<…>`, `Action<…>`, `InternalQuery<…>`.
 
-**Hover alvo** (`api.messages.send`):
+**Target hover** (`api.messages.send`):
 
 ```
 (property) send: Mutation<{ roomId: Id<"rooms">; author: string; body: string }, Id<"messages">, RoomNotFound | MessageTooLong | Unauthenticated>
@@ -130,12 +130,12 @@ Sends a message to a room.
 @source ember/messages.ts:24
 ```
 
-### 3.2 Erros tipados (DX2)
+### 3.2 Typed errors (DX2)
 
-**Servidor:**
+**Server:**
 
 ```ts
-// ember/errors.ts (convenção; pode ficar em qualquer módulo de ember/)
+// ember/errors.ts (convention; can live in any module under ember/)
 import { defineErrors, v } from "@freecorps/ember-server";
 
 export const errors = defineErrors({
@@ -148,7 +148,7 @@ export const errors = defineErrors({
 // ember/messages.ts
 export const send = mutation({
   args: { roomId: v.id("rooms"), author: v.string(), body: v.string() },
-  errors: [errors.RoomNotFound, errors.MessageTooLong],   // opcional: trava o contrato
+  errors: [errors.RoomNotFound, errors.MessageTooLong],   // optional: locks the contract
   handler: (ctx, { roomId, body }) => {
     if (body.length > MAX) throw errors.MessageTooLong({ max: MAX });
     if (!ctx.db.get(roomId)) throw errors.RoomNotFound({ roomId });
@@ -157,19 +157,19 @@ export const send = mutation({
 });
 ```
 
-- `errors.X(data)` devolve uma `AppError<"X", Data>` (subclasse de `EmberError`) e funciona em qualquer lugar: handlers e helpers de `lib/` (o `throwAppError` do groceryops vira isso).
-- **No wire:** `{ kind: "app", code, message, data }`. O servidor valida `data` contra o validador antes de enviar: um payload errado vira erro de sistema e é logado, nunca vaza.
-- **Erros de sistema** continuam sendo `EmberErrorCode` (`ValidationError`, `TooManyReads`, …), com `kind: "system"`. `throw new Error(...)` do usuário vira `{ kind: "system", code: "Internal" }`, com a mensagem escondida em produção (como o Convex faz) e visível no `ember dev`.
-- **Do lado do cliente, o erro diz se houve commit:** `error.outcome: "rejected"` (o servidor respondeu e nada foi gravado) ou `"unknown"` (caiu a rede depois do envio; o dedup por `mid` torna o reenvio seguro). Isso substitui o `instanceof ConvexError → uncertain` do groceryops.
+- `errors.X(data)` returns an `AppError<"X", Data>` (subclass of `EmberError`) and works anywhere: handlers and `lib/` helpers (groceryops's `throwAppError` becomes this).
+- **On the wire:** `{ kind: "app", code, message, data }`. The server validates `data` against the validator before sending: a malformed payload becomes a system error and is logged, never leaked.
+- **System errors** remain `EmberErrorCode` (`ValidationError`, `TooManyReads`, …), with `kind: "system"`. A user's `throw new Error(...)` becomes `{ kind: "system", code: "Internal" }`, with the message hidden in production (as Convex does) and visible in `ember dev`.
+- **On the client side, the error says whether a commit happened:** `error.outcome: "rejected"` (the server responded and nothing was written) or `"unknown"` (network dropped after send; dedup by `mid` makes resending safe). This replaces groceryops's `instanceof ConvexError → uncertain`.
 
-**Como o codegen descobre os erros** (porque o TypeScript não tem `throws`):
+**How codegen discovers errors** (since TypeScript has no `throws`):
 
-1. **Inferência por grafo de chamadas** (melhor esforço, pelo type checker): no corpo do handler e nas funções do projeto que ele chama (resolvidas pelo checker, até N níveis), o codegen procura `throw errors.X(...)` e `ctx.fail.X(...)`, além de `ctx.runQuery/runMutation(ref)`, cujos erros são propagados. Uma chamada dentro de `try` só propaga se o `catch` relançar.
-2. **Declaração** (`errors: [...]`): é o contrato. O codegen avisa se a inferência encontrar um erro fora da lista ("`send` pode lançar `Forbidden` (lib/authz.ts:40) e não o declara") e, com `--strict`, falha.
-3. Erros somados por middleware (`.use()`, §3.8) entram automaticamente.
-4. Opcional, em nível de tipo: com `errors` declarado, `ctx.fail` só expõe os códigos da lista. Isso dá erro de compilação ao tentar lançar algo não declarado.
+1. **Call-graph inference** (best effort, via the type checker): in the handler body and in project functions it calls (resolved by the checker, up to N levels), codegen looks for `throw errors.X(...)` and `ctx.fail.X(...)`, as well as `ctx.runQuery/runMutation(ref)`, whose errors propagate. A call inside `try` only propagates if the `catch` rethrows.
+2. **Declaration** (`errors: [...]`): this is the contract. Codegen warns if inference finds an error outside the list ("`send` may throw `Forbidden` (lib/authz.ts:40) and does not declare it") and fails under `--strict`.
+3. Errors added by middleware (`.use()`, §3.8) are included automatically.
+4. Optional, at the type level: when `errors` is declared, `ctx.fail` exposes only the codes in the list. This gives a compile-time error when trying to throw something undeclared.
 
-**Cliente:**
+**Client:**
 
 ```ts
 import { isError } from "@freecorps/ember-client";
@@ -180,191 +180,191 @@ catch (e) {
   else throw e;
 }
 
-// ou sem exceção:
+// or without exceptions:
 const r = await send.safe({ roomId, author, body });
-if (!r.ok) switch (r.error.code) {           // união discriminada: "RoomNotFound" | "MessageTooLong" | SystemErrorCode
+if (!r.ok) switch (r.error.code) {           // discriminated union: "RoomNotFound" | "MessageTooLong" | SystemErrorCode
   case "RoomNotFound": …
 }
 ```
 
-- `_generated/errors.js` + `.d.ts`: cada erro com `.code` e `.is(e)`, sem importar o servidor, para usar fora do contexto de uma função.
-- Mensagens: o servidor tem a mensagem padrão; o cliente pode passar `errorMessages: { [code]: (data) => string }`, tipado pelos códigos do app (i18n).
-- React Query: `TError` vira `EmberErrorOf<F>`, e `useMutation({ ...emberMutation(api.x.y) })` já vem tipado.
+- `_generated/errors.js` + `.d.ts`: each error with `.code` and `.is(e)`, without importing the server, for use outside the context of a specific function.
+- Messages: the server holds the default message; the client can pass `errorMessages: { [code]: (data) => string }`, typed by the app's error codes (i18n).
+- React Query: `TError` becomes `EmberErrorOf<F>`, and `useMutation({ ...emberMutation(api.x.y) })` comes pre-typed.
 
-### 3.3 Args precisos (DX4)
+### 3.3 Precise args (DX4)
 
-- Todas as entradas do cliente usam o mesmo `OptionalRestArgs<F>` do servidor: `[args?]` só quando `{}` é atribuível a `Args`.
-  - `client.query(ref, ...args)`, `client.mutation(ref, ...[args, opts])`: as opções vão para um 3º parâmetro posicional, ou para uma sobrecarga com `{ args, shard, optimisticUpdate }`.
-  - `useQuery(ref, ...argsOrSkip)`: `"skip"` continua valendo.
-  - `ReactMutation<M>` vira `(...args: OptionalRestArgs<M>) => Promise<Returns<M>>`.
-- Args de **input** e de **output** se separam quando existirem `.default()` e transformações (§3.10): o cliente vê o input, o handler recebe o output.
-- Testes de tipo garantem os casos (`expectTypeOf`, §5).
+- All client entry points use the same `OptionalRestArgs<F>` as the server: `[args?]` only when `{}` is assignable to `Args`.
+  - `client.query(ref, ...args)`, `client.mutation(ref, ...[args, opts])`: options move to a 3rd positional parameter, or an overload taking `{ args, shard, optimisticUpdate }`.
+  - `useQuery(ref, ...argsOrSkip)`: `"skip"` still works.
+  - `ReactMutation<M>` becomes `(...args: OptionalRestArgs<M>) => Promise<Returns<M>>`.
+- **Input** and **output** args split when `.default()` and transforms exist (§3.10): the client sees the input, the handler receives the output.
+- Type tests enforce every case (`expectTypeOf`, §5).
 
-### 3.4 Sem `any` público (DX3)
+### 3.4 No public `any` (DX3)
 
-- Refs: os overloads tipados aceitam só `FunctionReference`. String só via `unsafeRef<"query">("mod:fn")`, que devolve `FunctionReference<"query", …, unknown, unknown>`.
-  - Um codemod troca as strings literais por `api.x.y` quando o nome existe no manifest.
-  - `optimisticUpdates: { "messages:send": … }` e `queries: { "messages:list": list }` (offline) passam a ser chaves tipadas (`keyof typeof api` achatado) ou uma lista de pares `[api.messages.send, fn]`.
-- `v.any()` → `unknown`. Quem quiser mesmo `any` usa `v.unsafeAny()`. É uma mudança que quebra código de propósito e vem anunciada no CHANGELOG.
-- `OptimisticUpdate<Args = unknown>`, `MutationOptions<Args = unknown>`. `anyApi`/`anyComponents` ficam internos.
-- Lint interno no CI: `@typescript-eslint/no-explicit-any` como erro em `packages/*/src`, com uma allowlist por arquivo que só pode encolher.
+- Refs: typed overloads accept only `FunctionReference`. Strings work only via `unsafeRef<"query">("mod:fn")`, which returns `FunctionReference<"query", …, unknown, unknown>`.
+  - A codemod replaces string literals with `api.x.y` when the name exists in the manifest.
+  - `optimisticUpdates: { "messages:send": … }` and `queries: { "messages:list": list }` (offline) become typed keys (flattened `keyof typeof api`) or a list of `[api.messages.send, fn]` pairs.
+- `v.any()` → `unknown`. Anyone who truly wants `any` uses `v.unsafeAny()`. This is an intentional breaking change, announced in the CHANGELOG.
+- `OptimisticUpdate<Args = unknown>`, `MutationOptions<Args = unknown>`. `anyApi`/`anyComponents` become internal.
+- Internal CI lint: `@typescript-eslint/no-explicit-any` as an error in `packages/*/src`, with a per-file allowlist that can only shrink.
 
 ### 3.5 Codegen v2 (DX5, DX6)
 
 **Pipeline:**
 
 ```
-discover → load (esbuild/eval, como hoje) → manifest
-        → type oracle (programa TS reaproveitado, com host virtual)
-        → ponto fixo: api.d.ts em memória → inferir → comparar → repetir (máx. 4)
-        → emitir: api.d.ts (+ .map), types.d.ts, errors.{js,d.ts}, dataModel.d.ts, server.d.ts, components.d.ts, manifest.json
+discover → load (esbuild/eval, as today) → manifest
+        → type oracle (reused TS program, with virtual host)
+        → fixed point: api.d.ts in memory → infer → compare → repeat (max 4)
+        → emit: api.d.ts (+ .map), types.d.ts, errors.{js,d.ts}, dataModel.d.ts, server.d.ts, components.d.ts, manifest.json
 ```
 
-1. **Convergência (corrige B3).** A inferência enxerga o `api.d.ts` da iteração anterior por um `CompilerHost` virtual (nada é escrito em disco entre as iterações).
-   - A 1ª iteração parte das funções com `returns:` e dos tipos já conhecidos. Para de iterar quando o texto não muda.
-   - Um ciclo real (A retorna B, que retorna A) termina em `unknown`, com um aviso que mostra o ciclo e sugere `returns:`.
-   - O stub `api: any` deixa de existir; o primeiro arquivo em disco já é o resultado convergido.
-2. **Incremental.** `ts.createSemanticDiagnosticsBuilderProgram` / `oldProgram`, reaproveitado entre salvamentos do `ember dev`. Só reinfere os módulos alterados e quem chama funções deles (grafo do manifest). Metas: **< 150 ms por salvamento** e **< 3 s a frio** num projeto sintético de 200 módulos (bench novo em `packages/cli/test`).
-   - ✅ Feito assim (PR 5a): o `TypeOracle` guarda o builder program e, por módulo, os tipos inferidos (retorno, erros, JSDoc, posição, os tipos nomeados que a impressão dele definiu) e os diagnósticos. A chave é a versão do módulo e de tudo que ele importa, transitivamente (`getAllDependencies` do builder), a dos scripts globais e dos módulos que aumentam o escopo global ou outro módulo (`declare global`, `declare module "x"`: usáveis sem import), mais os tipos nomeados definidos antes dele (o nome que um tipo recebe depende dos anteriores). Uma passada reinfere só os módulos cujo arquivo mudou e os que os importam; os outros saem do cache. O grafo é o de imports, não o do manifest: o corpo de um helper (`lib/`) muda os erros inferidos de quem o chama, então quem importa um arquivo alterado é reinferido mesmo com a assinatura igual. A contabilidade de diagnósticos do próprio builder (emitir `.d.ts` para comparar assinaturas) custava mais do que economizava e não é usada.
-   - Diagnósticos são pedidos uma vez, depois da passada que convergiu (antes eram calculados em toda passada depois da primeira).
-   - Uniões são impressas em ordem canônica (texto, `null`/`undefined` no fim): a ordem do compilador é a de criação dos tipos, que depende do que ele checou antes, e uma rodada incremental checa menos que uma completa. Teste: uma sequência de edições (corpo, helper, tipo de retorno, módulo novo/removido, erro de tipo) dá, a cada passo, os mesmos arquivos e avisos que um codegen do zero (`codegen-incremental.test.ts`).
-   - Medido (máquina de dev, oracle por rodada): projeto sintético de 30 módulos, edição de corpo **~100 → ~27 ms**, rodada sem mudança 103 → 7 ms, mudança de tipo de retorno (todo módulo que importa o `api` é reinferido) 175 → 125 ms, a frio igual (~660 ms). `examples/files-auth-jobs` (9 módulos): edição 46–49 → 35–43 ms, sem mudança 49 → 6 ms; ali o grosso é a primeira checagem dos tipos genéricos do `@freecorps/ember-server`, paga por qualquer módulo checado.
-3. **TS 7.** O "type oracle" fica atrás de uma interface. Hoje roda sobre o `typescript` 5.9 embutido no CLI, uma dependência própria que não se mistura com a versão do usuário. Quando a API do `tsgo` estabilizar, entra como segundo backend. O usuário pode usar `tsc` 7 no typecheck do app à vontade, porque o `api.d.ts` é texto.
-4. **Tipos nomeados (corrige B5).** O `TypePrinter` reconhece:
-   - `DocFor<T, V>` → `Doc<"t">` e `WithoutSystemFields<Doc<"t">>` → `DocInput<"t">`; `PaginationResult<X>` → `PaginationResult<…>`; os brands `Id`/`FileId` (como já faz);
-   - **tipos exportados pelo usuário em `ember/`** (`export type RoomSummary = …`, `export interface …`): emitidos uma vez em `_generated/types.d.ts` com o mesmo nome e referenciados pelo nome. O cliente faz `import type { RoomSummary } from "../ember/_generated/types"`.
-   - Um tipo anônimo grande (> N linhas) vira um alias gerado `Returns_messages_list`, para o hover mostrar o nome.
-5. **JSDoc propagado:** o comentário do `export const` vai para o membro do `api` e ganha as tags geradas `@shard`, `@throws`, `@source` e `@deprecated` (este último se o autor marcou).
-6. **Go to Definition:** `api.d.ts.map` (declaration map) mapeia cada membro para o `export const` no arquivo do servidor. F12 em `api.messages.send` abre `ember/messages.ts`, sem que o cliente precise typechecar o servidor.
-7. **Diagnósticos:** os erros de tipo dos módulos de `ember/` saem com code frame no `ember dev`, e cada retorno `unknown`/`any` vem com o motivo ("`res.json()` é `any` em ember/stripe.ts:31; use `returns:` ou um validador").
+1. **Convergence (fixes B3).** Inference sees the previous iteration's `api.d.ts` through a virtual `CompilerHost` (nothing is written to disk between iterations).
+   - Iteration 1 starts from functions with `returns:` and already-known types. Iteration stops when the text no longer changes.
+   - A genuine cycle (A returns B, which returns A) terminates at `unknown`, with a warning showing the cycle and suggesting `returns:`.
+   - The `api: any` stub goes away; the very first file written to disk is already the converged result.
+2. **Incremental.** `ts.createSemanticDiagnosticsBuilderProgram` / `oldProgram`, reused across saves in `ember dev`. Re-infers only changed modules and callers of their functions (manifest graph). Targets: **< 150 ms per save** and **< 3 s cold** on a synthetic 200-module project (new benchmark in `packages/cli/test`).
+   - ✅ Implemented as follows (PR 5a): `TypeOracle` keeps the builder program and, per module, its inferred types (return type, errors, JSDoc, source position, the named types defined while printing it) and diagnostics. The cache key is the version of the module and everything it transitively imports (the builder's `getAllDependencies`), global scripts and modules that augment the global scope or another module (`declare global`, `declare module "x"`: usable without import), plus the named types defined before it (the name a type receives depends on earlier ones). A pass re-infers only modules whose file changed and those that import them; the rest come from cache. The graph is the import graph, not the manifest graph: the body of a helper (`lib/`) changes the inferred errors of its callers, so anything importing a changed file is re-inferred even if its signature did not change. The builder's own diagnostic accounting (emitting `.d.ts` to compare signatures) cost more than it saved and is not used.
+   - Diagnostics are requested once, after the pass that converged (previously they were computed on every pass after the first).
+   - Unions are printed in canonical order (lexicographical, `null`/`undefined` at the end): the compiler's order is type-creation order, which depends on what it checked earlier, and an incremental run checks less than a full one. Test: a sequence of edits (body, helper, return type, added/removed module, type error) produces at every step the exact same files and warnings as a from-scratch codegen (`codegen-incremental.test.ts`).
+   - Measured (dev laptop, oracle per round): synthetic 30-module project, body edit **~100 → ~27 ms**, no-op round 103 → 7 ms, return-type change (every module importing `api` is re-inferred) 175 → 125 ms, cold unchanged (~660 ms). `examples/files-auth-jobs` (9 modules): edit 46–49 → 35–43 ms, no-op 49 → 6 ms; there the bulk of the time is the first check of `@freecorps/ember-server`'s generic types, paid by whichever module is checked.
+3. **TS 7.** The "type oracle" sits behind an interface. Today it runs on the `typescript` 5.9 bundled with the CLI, a private dependency that does not collide with the user's version. Once the `tsgo` API stabilizes, it slots in as a second backend. The user is free to use `tsc` 7 to typecheck their app, because `api.d.ts` is plain text.
+4. **Named types (fixes B5).** `TypePrinter` recognizes:
+   - `DocFor<T, V>` → `Doc<"t">` and `WithoutSystemFields<Doc<"t">>` → `DocInput<"t">`; `PaginationResult<X>` → `PaginationResult<…>`; the `Id`/`FileId` brands (as it already does);
+   - **user-exported types in `ember/`** (`export type RoomSummary = …`, `export interface …`): emitted once in `_generated/types.d.ts` under the same name and referenced by name. The client does `import type { RoomSummary } from "../ember/_generated/types"`.
+   - A large anonymous type (> N lines) becomes a generated alias `Returns_messages_list`, so hover shows the name.
+5. **Propagated JSDoc:** the comment on `export const` is copied to the `api` member and receives the generated `@shard`, `@throws`, `@source`, and `@deprecated` tags (the last one if the author marked it).
+6. **Go to Definition:** `api.d.ts.map` (declaration map) maps each member to the `export const` in the server file. F12 on `api.messages.send` opens `ember/messages.ts`, without the client needing to typecheck the server.
+7. **Diagnostics:** type errors in `ember/` modules are shown with code frames in `ember dev`, and every `unknown`/`any` return type reports why ("`res.json()` is `any` in ember/stripe.ts:31; use `returns:` or a validator").
 8. **CLI:**
-   - `ember codegen --check` (CI: falha se o `_generated` mudaria);
-   - `ember codegen --strict` (falha em `any`/`unknown` inferidos e em erros não declarados);
-   - `ember types <fn>` (imprime o contrato de uma função no terminal).
-   - `ember types` e `ember openapi` leem `_generated/manifest.json` (+ os contratos do `api.d.ts`) quando ele está atualizado, sem avaliar nem checar o projeto: o manifest guarda `sources` (sha256 de tudo em `ember/` menos `_generated`, dos arquivos fora de `ember/` que o codegen leu — os do programa de inferência e os que o bundle avaliado importa, como um `../route-shapes.ts` de `ember/http.ts`, inclusive de um pacote irmão do workspace (`../`), nunca de `node_modules` — e de `ember.json`/`package.json`/`tsconfig.json`); um manifest com caminhos que o codegen não escreve (absolutos, `node_modules`) não é aceito; com outro hash, caem no codegen em memória. `files-auth-jobs`: 0,66 → 0,18 s.
+   - `ember codegen --check` (CI: fails if `_generated` would change);
+   - `ember codegen --strict` (fails on inferred `any`/`unknown` and on undeclared errors);
+   - `ember types <fn>` (prints a function's contract in the terminal).
+   - `ember types` and `ember openapi` read `_generated/manifest.json` (+ the contracts from `api.d.ts`) when it is up to date, without evaluating or typechecking the project: the manifest stores `sources` (sha256 of everything under `ember/` except `_generated`, of files outside `ember/` that codegen read — those in the inference program and those imported by the evaluated bundle, such as a `../route-shapes.ts` from `ember/http.ts`, including from a sibling workspace package (`../`), never from `node_modules` — and of `ember.json`/`package.json`/`tsconfig.json`); a manifest containing paths codegen does not write (absolute paths, `node_modules`) is rejected; if any hash differs, they fall back to in-memory codegen. `files-auth-jobs`: 0.66 → 0.18 s.
 
-### 3.6 Shards tipados (DX7)
+### 3.6 Typed shards (DX7)
 
 ```ts
 // schema
 shards: { room: defineShard({ key: v.id("rooms") }), org: defineShard({ key: v.string() }) },
 
-// função: declara o tipo de shard e de onde vem a chave (serializável no manifest)
+// function: declares the shard kind and where the key comes from (serializable in the manifest)
 export const list = query({
-  shard: { room: "roomId" },                    // a chave é args.roomId
+  shard: { room: "roomId" },                    // key is args.roomId
   args: { roomId: v.id("rooms"), paginationOpts },
   handler: …,
 });
-export const stats = query({ shard: "org", handler: … });   // a chave vem do chamador
-export const mine = query({ shard: { org: fromAuth("org") }, handler: … });   // a chave é o claim `org` da sessão
+export const stats = query({ shard: "org", handler: … });   // key comes from the caller
+export const mine = query({ shard: { org: fromAuth("org") }, handler: … });   // key is the session's `org` claim
 ```
 
-- **Cliente:** `useQuery(api.messages.list, { roomId, paginationOpts })` roteia sozinho para `room:<roomId>`, sem `shard` nas opções. Para `stats`, o tipo **exige** `{ shard: ShardRef<"org"> }`. `shards.org("acme")` é gerado e devolve o brand `ShardRef<"org">`.
-- **Shard pela identidade (`fromAuth`, multi-tenant em que a org vem da sessão):** `fromAuth` sai de `./_generated/server` (e de `@freecorps/ember-server`). `useQuery(api.x.mine)` vai para `org:<claim org do token>` sem `shard`: o cliente lê o claim do payload do JWT, sem verificar (quem confere é o servidor). O Worker roteia as chamadas HTTP pelo claim verificado. O engine recusa sem identidade (`Unauthenticated`) e com outro claim (`WrongShard`), e confere por chamador sem perder o resultado compartilhado entre os membros da org.
-  - Trocar a org ativa troca o token; o cliente move as inscrições (`loading` até o valor da nova org). Uma mutation fica no shard de quando foi enfileirada.
-  - Token opaco (sem payload legível) ou sem o claim: `no_shard`, a menos que se passe `{ shard }`.
-  - Jobs agendados por essas funções rodam como sistema, sem identidade, no shard em que foram agendados.
-  - No `api.d.ts`: `OnClaimShard<"org", "org">`; no manifest: `{ kind, fromClaim }`.
-- **Servidor:** `ctx.onShard(shards.room(id))`; o `runtime` confere que as tabelas tocadas pertencem ao tipo de shard da função (o erro aponta a tabela).
-- No manifest, `FunctionManifest.shard = { kind, fromArg?, fromClaim? }`. É o que o PLAN §3 previa.
-- `defaultShard` continua existindo para apps de shard único e fica tipado por `ShardRef`.
+- **Client:** `useQuery(api.messages.list, { roomId, paginationOpts })` routes automatically to `room:<roomId>`, with no `shard` in options. For `stats`, the type **requires** `{ shard: ShardRef<"org"> }`. `shards.org("acme")` is generated and returns the `ShardRef<"org">` brand.
+- **Shard from identity (`fromAuth`, multi-tenant where the org comes from the session):** `fromAuth` is exported from `./_generated/server` (and from `@freecorps/ember-server`). `useQuery(api.x.mine)` routes to `org:<token's org claim>` without `shard`: the client reads the claim from the JWT payload without verifying it (the server verifies it). The Worker routes HTTP calls by the verified claim. The engine rejects missing identity (`Unauthenticated`) and a mismatched claim (`WrongShard`), checking per caller without losing the shared result across members of the org.
+  - Switching the active org switches the token; the client moves subscriptions (`loading` until the new org's value arrives). A mutation stays on the shard it had when enqueued.
+  - Opaque token (no readable payload) or missing claim: `no_shard`, unless `{ shard }` is passed.
+  - Jobs scheduled by these functions run as system, without identity, on the shard where they were scheduled.
+  - In `api.d.ts`: `OnClaimShard<"org", "org">`; in the manifest: `{ kind, fromClaim }`.
+- **Server:** `ctx.onShard(shards.room(id))`; `runtime` checks that every touched table belongs to the function's shard kind (the error points to the table).
+- In the manifest, `FunctionManifest.shard = { kind, fromArg?, fromClaim? }`. This is what PLAN §3 envisioned.
+- `defaultShard` continues to exist for single-shard apps and is typed as `ShardRef`.
 
-### 3.7 Contexto tipado (DX9)
+### 3.7 Typed context (DX9)
 
-- **`ctx.env`:** o codegen gera `Env` a partir de `ember.json` (`resources`: R2, AI, Queues, Browser…) e de uma declaração de variáveis em `ember.config.ts` (`env: { STRIPE_KEY: v.string(), FEATURE_X: v.optional(v.string()) }`).
-  - O deploy recusa subir se faltar variável obrigatória.
-  - O `ember dev` valida o `.dev.vars` contra a declaração.
-- **Identidade:** `Identity<Claims>`, com os claims vindos do `auth.config.ts`. Com o `ember-auth` local, `ctx.auth.user()` devolve `Doc<"auth:user"> | null`. `ctx.auth.require()` devolve a identidade ou lança o erro de sistema tipado `Unauthenticated`.
-  - ✅ Claims (PR 5a): `ClaimsOf<typeof authConfig>` (`@freecorps/ember-auth`) é o que o app declara: os do JWT de Better Auth (`sid`, `email`, `name`, `emailVerified`), `org?` com o plugin `organization()` e o que `ember.claims` devolve, **opcional** (só o JWT os carrega; uma identidade de session token ou de cookie tem só os de Better Auth). `defineAuth` carrega isso num campo só de tipo (`__claims`), nas duas formas (valor e função).
-  - O codegen imprime o tipo em `_generated/claims.d.ts` (`export type Claims = {...}`, sem imports: o cliente pode usar). O `_generated/server.d.ts` passa `Claims` aos builders (último parâmetro de `QueryBuilder`/`MutationBuilder`/`ActionBuilder`/`HttpActionBuilder`, `QueryCtx<DM, Claims>`...) e exporta `Identity` e um `fromAuth` cujo nome é `ClaimName<Claims>`: `fromAuth("tenant")` sem esse claim é erro de tipo, e o `shard` do builder recusa um `FromAuth` de outro nome também com o `fromAuth` genérico.
-  - O tipo sai de um programa TS separado (os tipos de Better Auth ficam fora do programa dos módulos) e é refeito só quando o `auth.config.ts` ou um arquivo que ele leu muda (tamanho/mtime; um pacote de `node_modules` pelo `package.json` dele); a resposta fica em `.ember/codegen/claims.json` entre processos (checar Better Auth leva ~0,5 s). Uma falha (um `any` no tipo, um import que não resolve) não fica no cache: o que a conserta pode ser um arquivo que o programa não leu. O `claims.d.ts` não usa os helpers dos outros arquivos gerados (`Id<"t">`, `FileId`...): um brand sai estrutural.
-  - Um claim de `ember.claims` com nome embutido (`email`) substitui o de Better Auth no JWT (o resultado é espalhado por último): o tipo é a união dos dois.
-  - Sem `auth.config.ts` (ou com `auth.from`, SSO): `Claims = Record<string, unknown>`, como antes (qualquer nome, valores `unknown`). Os builders genéricos de `@freecorps/ember-server` usam `AnyClaims` por padrão.
-- **Componentes:**
-  - o codegen emite a API pública de cada componente instalado em `_generated/components.d.ts`, a partir do manifest dele (mesmo mecanismo do `api.d.ts`), e os pacotes de componente param de manter `Ref<…>` à mão (`email/src/client.ts`, `workflows/src/index.ts`);
-  - `componentBuilders<typeof schema, Config>()` passa a exportar também `QueryCtx`/`MutationCtx`/`ActionCtx` do componente, o que remove os `type Ctx = { db: any … }`;
-  - erros de componente ficam com namespace (`email.RateLimited`).
+- **`ctx.env`:** codegen generates `Env` from `ember.json` (`resources`: R2, AI, Queues, Browser…) and from a variable declaration in `ember.config.ts` (`env: { STRIPE_KEY: v.string(), FEATURE_X: v.optional(v.string()) }`).
+  - Deploy refuses to push if a required variable is missing.
+  - `ember dev` validates `.dev.vars` against the declaration.
+- **Identity:** `Identity<Claims>`, with claims coming from `auth.config.ts`. With local `ember-auth`, `ctx.auth.user()` returns `Doc<"auth:user"> | null`. `ctx.auth.require()` returns the identity or throws the typed system error `Unauthenticated`.
+  - ✅ Claims (PR 5a): `ClaimsOf<typeof authConfig>` (`@freecorps/ember-auth`) is what the app declares: Better Auth's JWT claims (`sid`, `email`, `name`, `emailVerified`), `org?` with the `organization()` plugin, and whatever `ember.claims` returns, **optional** (only the JWT carries them; a session-token or cookie identity has only Better Auth's claims). `defineAuth` carries this on a type-only field (`__claims`), in both value and function forms.
+  - Codegen prints the type to `_generated/claims.d.ts` (`export type Claims = {...}`, no imports: usable on the client). `_generated/server.d.ts` passes `Claims` to the builders (last parameter of `QueryBuilder`/`MutationBuilder`/`ActionBuilder`/`HttpActionBuilder`, `QueryCtx<DM, Claims>`...) and exports `Identity` and a `fromAuth` whose name is `ClaimName<Claims>`: `fromAuth("tenant")` without that claim is a type error, and the builder's `shard` rejects a `FromAuth` with another name even when using the generic `fromAuth`.
+  - The type comes from a separate TS program (Better Auth's types stay out of the modules program) and is recomputed only when `auth.config.ts` or a file it read changes (size/mtime; a `node_modules` package via its `package.json`); the result is cached in `.ember/codegen/claims.json` across processes (checking Better Auth takes ~0.5 s). A failure (an `any` in the type, an unresolved import) is not cached: what fixes it might be a file the program did not read. `claims.d.ts` does not use helpers from the other generated files (`Id<"t">`, `FileId`...): brands come out structural.
+  - An `ember.claims` claim with a built-in name (`email`) overrides Better Auth's in the JWT (the result is spread last): its type is the union of both.
+  - Without `auth.config.ts` (or with `auth.from`, SSO): `Claims = Record<string, unknown>`, as before (any name, `unknown` values). Generic builders from `@freecorps/ember-server` default to `AnyClaims`.
+- **Components:**
+  - codegen emits the public API of every installed component into `_generated/components.d.ts`, from its manifest (same mechanism as `api.d.ts`), and component packages stop maintaining `Ref<…>` by hand (`email/src/client.ts`, `workflows/src/index.ts`);
+  - `componentBuilders<typeof schema, Config>()` now also exports the component's `QueryCtx`/`MutationCtx`/`ActionCtx`, eliminating `type Ctx = { db: any … }`;
+  - component errors are namespaced (`email.RateLimited`).
 
-### 3.8 Middleware tipado (DX8)
+### 3.8 Typed middleware (DX8)
 
 ```ts
 // ember/lib/builders.ts
 export const authed = mutation.use((ctx) => {
-  const user = ctx.auth.require();                       // pode lançar Unauthenticated (entra no contrato)
+  const user = ctx.auth.require();                       // may throw Unauthenticated (enters the contract)
   return { ctx: { user } };
 });
 
 export const orgMutation = authed.use({
-  args: { orgId: v.id("orgs") },                         // args somados e validados antes do handler
+  args: { orgId: v.id("orgs") },                         // args merged and validated before the handler
   errors: [errors.Forbidden],
   handler: (ctx, { orgId }) => {
     const member = membership(ctx, orgId);
     if (!member) throw errors.Forbidden({});
-    return { ctx: { org: member.org }, onSuccess: (ctx) => flushAccumulators(ctx) };   // os "acumuladores" do groceryops
+    return { ctx: { org: member.org }, onSuccess: (ctx) => flushAccumulators(ctx) };   // groceryops's "accumulators"
   },
 });
 
 export const rename = orgMutation({ args: { name: v.string() }, handler: (ctx, { orgId, name }) => … });
-// hover de api.orgs.rename: args { orgId, name }, erros Unauthenticated | Forbidden | ...
+// hover for api.orgs.rename: args { orgId, name }, errors Unauthenticated | Forbidden | ...
 ```
 
-- Middlewares de query e mutation são síncronos (D6); os de action podem ser `async`.
-- O `RegisteredFunction` guarda a cadeia (`args` compostos, `errors` unidos), então o manifest e o codegen veem o contrato final.
-- Vizinho dos middlewares: **triggers por tabela** (`ember/triggers.ts`, PLAN §22 L2), o equivalente ao `Triggers` do `convex-helpers`. O middleware envolve uma função; o trigger envolve cada escrita de uma tabela, venha de onde vier (mutation, job, action, painel):
+- Query and mutation middlewares are synchronous (D6); action middlewares may be `async`.
+- `RegisteredFunction` stores the chain (composed `args`, unioned `errors`), so the manifest and codegen see the final contract.
+- Sibling to middlewares: **per-table triggers** (`ember/triggers.ts`, PLAN §22 L2), the equivalent of `convex-helpers`'s `Triggers`. A middleware wraps a function; a trigger wraps every write to a table, regardless of origin (mutation, job, action, dashboard):
 
 ```ts
 // ember/triggers.ts
 import { defineTriggers } from "./_generated/server";
 export default defineTriggers({
-  messages: (ctx, change) => {               // change: { id, operation, oldDoc, newDoc }, tipados como Doc<"messages">
+  messages: (ctx, change) => {               // change: { id, operation, oldDoc, newDoc }, typed as Doc<"messages">
     if (change.operation === "insert") ctx.db.patch(change.newDoc.roomId, { lastMessageAt: change.newDoc._creationTime });
   },
 });
 ```
 
-  Roda na transação da mutation, é síncrono e uma tabela desconhecida não compila. Detalhes em contracts.md "Triggers".
+  Runs inside the mutation's transaction, is synchronous, and an unknown table does not compile. Details in `contracts.md` "Triggers".
 
-### 3.9 APIs de cliente
+### 3.9 Client APIs
 
 - **React:**
-  - `useQuery` (valor ou `undefined`, lança o erro para o error boundary, como hoje);
+  - `useQuery` (value or `undefined`, throws errors to the error boundary, as today);
   - `useQueryState` → `{ status: "loading" } | { status: "success"; data; optimistic; source? } | { status: "error"; error: EmberErrorOf<F> }`;
   - `useSuspenseQuery`;
-  - `useMutation` devolve uma função com `.safe()` e `.withOptimisticUpdate()` (ou `{ optimisticUpdate }` nas opções), e `useMutationState` dá `{ isPending, data, error, result }`;
-  - 0.10: `useQuery(ref, args, { select })` (re-render só quando a seleção muda), `useConnectionState(select?)`, `useActionState(ref)` (com `reducer` para o `useActionState` do React 19), `<EmberHydrate state>`, `preloadQuery`/`usePreloadedQuery` (contracts.md "Hooks React e React Query").
-- **Optimistic updates tipados:** `store.update(api.messages.list, { roomId }, (prev) => …)`, com `prev`/retorno do tipo do retorno da query. Os overloads por string saem.
-- **Paginação:**
-  - `usePaginatedQuery` só aceita refs cujos args têm `paginationOpts` e cujo retorno é `PaginationResult<T>`; a restrição vem com uma mensagem legível no erro de tipo;
-  - o `PaginationResult` passa a ter uma fonte só (`values` ou `server`), o que corrige B11.
-  - `watchPaginatedQuery<T>(client, ref, args, { initialNumItems, shard? })` (função, não método: quem não pagina não a empacota) (o que o hook usa; React Native e quem não usa React também): `{ subscribe, getSnapshot, loadMore }`, snapshot `PaginatedSnapshot<T>` (`results`, `status`, `isLoading`, `error?`). Páginas com fronteira fixa (contracts.md "Paginação").
-- **Retomar do que o cliente tem:**
-  - SSR/loaders: `client.fetchForHydration(ref, args, opts?)` → `HydratedQuery<Returns<F>>` (`fn`, `args`, `shard`, `value` tipado, mais `version`, `epoch`, `ik` do shard; serializável com `encodeJson`); no navegador `client.hydrate(...entries)`: a primeira inscrição mostra o valor na hora e assina com `resume`. No React Query, `prefetchEmberQuery`/`emberQueryOneShot` e o `EmberQueryClient` em modo SSR guardam os metadados numa entrada ao lado (`emberHydrationKey(key)`, desidratada junto) e o `EmberQueryClient` do navegador hidrata o cliente antes de assinar: nada muda na API;
-  - cache leve sem o motor offline: `new EmberClient({ snapshotCache: keyValueSnapshotCache(localStorage, { maxBytes?, maxAgeMs? }) })` (ou `memorySnapshotCache()`), interface `SnapshotCache` pública para outros armazenamentos;
-  - `LocalQueryResult` e `QueryUpdate` ganharam campos opcionais (`version`, `epoch`, `ik`; `ik`, `identity`): adaptadores antigos continuam valendo (sem `resume`).
-- **React Query:** `emberQuery` com `TError` tipado; `emberMutation(ref, opts)` devolve `mutationOptions` completo (`mutationFn`, `TVariables`, `TError`); 0.10: `emberAction(ref)` (o mesmo para actions) e `emberPaginatedQuery(ref, args, { numItems })` (`infiniteQueryOptions`).
-- **Offline:** o `_generated/offline.ts` (já previsto no PLAN §10) gera o mapa `queries` e o registro de optimistic updates com chaves tipadas.
-- **Fetch tipado e OpenAPI:**
-  - `createEmberHttpClient<typeof api>({ url })`, para server-to-server, scripts e SSR fora do React;
-  - `ember openapi`, para consumidores que não usam TS (os Shapes já carregam tudo).
+  - `useMutation` returns a function with `.safe()` and `.withOptimisticUpdate()` (or `{ optimisticUpdate }` in options), and `useMutationState` gives `{ isPending, data, error, result }`;
+  - 0.10: `useQuery(ref, args, { select })` (re-renders only when the selected value changes), `useConnectionState(select?)`, `useActionState(ref)` (with `reducer` for React 19's `useActionState`), `<EmberHydrate state>`, `preloadQuery`/`usePreloadedQuery` (`contracts.md` "React and React Query Hooks").
+- **Typed optimistic updates:** `store.update(api.messages.list, { roomId }, (prev) => …)`, with `prev`/return typed as the query's return type. String overloads are removed.
+- **Pagination:**
+  - `usePaginatedQuery` accepts only refs whose args include `paginationOpts` and whose return type is `PaginationResult<T>`; the constraint comes with a readable type-error message;
+  - `PaginationResult` moves to a single source of truth (`values` or `server`), fixing B11.
+  - `watchPaginatedQuery<T>(client, ref, args, { initialNumItems, shard? })` (a standalone function, not a method: apps that don't paginate don't bundle it) (used by the hook, as well as React Native and non-React consumers): `{ subscribe, getSnapshot, loadMore }`, snapshot `PaginatedSnapshot<T>` (`results`, `status`, `isLoading`, `error?`). Fixed-boundary pages (`contracts.md` "Pagination").
+- **Resuming from what the client already has:**
+  - SSR/loaders: `client.fetchForHydration(ref, args, opts?)` → `HydratedQuery<Returns<F>>` (`fn`, `args`, `shard`, typed `value`, plus the shard's `version`, `epoch`, `ik`; serializable with `encodeJson`); in the browser `client.hydrate(...entries)`: the first subscription displays the value immediately and subscribes with `resume`. In React Query, `prefetchEmberQuery`/`emberQueryOneShot` and `EmberQueryClient` in SSR mode store the metadata in an adjacent entry (`emberHydrationKey(key)`, dehydrated together) and the browser `EmberQueryClient` hydrates the client before subscribing: nothing changes in the API;
+  - lightweight cache without the offline engine: `new EmberClient({ snapshotCache: keyValueSnapshotCache(localStorage, { maxBytes?, maxAgeMs? }) })` (or `memorySnapshotCache()`), public `SnapshotCache` interface for other storage backends;
+  - `LocalQueryResult` and `QueryUpdate` gained optional fields (`version`, `epoch`, `ik`; `ik`, `identity`): older adapters remain valid (without `resume`).
+- **React Query:** `emberQuery` with typed `TError`; `emberMutation(ref, opts)` returns complete `mutationOptions` (`mutationFn`, `TVariables`, `TError`); 0.10: `emberAction(ref)` (same for actions) and `emberPaginatedQuery(ref, args, { numItems })` (`infiniteQueryOptions`).
+- **Offline:** `_generated/offline.ts` (already planned in PLAN §10) generates the `queries` map and the optimistic-updates registry with typed keys.
+- **Typed fetch and OpenAPI:**
+  - `createEmberHttpClient<typeof api>({ url })`, for server-to-server, scripts, and SSR outside React;
+  - `ember openapi`, for non-TS consumers (Shapes already carry everything).
 
-### 3.10 Validadores v2 (DX10)
+### 3.10 Validators v2 (DX10)
 
-- **Composição:** `v.object(f).pick("a")`, `.omit()`, `.partial()`, `.extend({…})`, `.fields`; `schema.doc("messages")`, `schema.input("messages")`; `v.record(keys, values)`.
-- **Paginação:** `paginationOptsValidator`, `paginationResultValidator(item)`.
-- **Refinamentos no Shape** (serializáveis, portanto chegam ao cliente, ao JSON Schema e ao OpenAPI):
+- **Composition:** `v.object(f).pick("a")`, `.omit()`, `.partial()`, `.extend({…})`, `.fields`; `schema.doc("messages")`, `schema.input("messages")`; `v.record(keys, values)`.
+- **Pagination:** `paginationOptsValidator`, `paginationResultValidator(item)`.
+- **Refinements in Shape** (serializable, so they reach the client, JSON Schema, and OpenAPI):
   - `v.string().min(1).max(200).email().url().regex(/…/)`;
   - `v.number().int().min(0)`;
   - `v.array(x).max(50)`;
-  - `.describe("…")` (vira JSDoc no tipo gerado);
-  - `.default(value)` (separa input de output, §3.3).
-  - Refinamento com closure fica de fora: o Shape precisa continuar sendo JSON.
-- **`ValidationError` com `issues: Array<{ path: (string | number)[]; expected: string; message }>`,** que é exatamente o que um formulário precisa para marcar o campo.
-- **Pré-validação no cliente (opcional):**
-  - com o manifest no bundle (`EmberClient({ manifest })`), args inválidos falham antes de sair, e no offline **antes de entrar na fila** (hoje uma mutation inválida fica na fila até a rede voltar);
-  - é um tree-shake por função: só os Shapes usados.
-- **Standard Schema:** os validadores `v.*` implementam `~standard`, então plugam direto em TanStack Form, react-hook-form e afins. O caminho inverso (aceitar Zod/Valibot em `args`) fica num pacote à parte `ember-zod`, convertendo pelo JSON Schema, e só se houver demanda; o core continua sem dependência.
+  - `.describe("…")` (becomes JSDoc in the generated type);
+  - `.default(value)` (splits input from output, §3.3).
+  - Closure-based refinements are out: Shape must remain JSON.
+- **`ValidationError` with `issues: Array<{ path: (string | number)[]; expected: string; message }>`,** which is exactly what a form needs to highlight the failing field.
+- **Client-side pre-validation (optional):**
+  - with the manifest in the bundle (`EmberClient({ manifest })`), invalid args fail before leaving the client, and when offline **before entering the queue** (today an invalid mutation sits in the queue until the network comes back);
+  - tree-shaken per function: only the Shapes actually used.
+- **Standard Schema:** `v.*` validators implement `~standard`, so they plug directly into TanStack Form, react-hook-form, and similar libraries. The reverse direction (accepting Zod/Valibot in `args`) belongs in a separate `ember-zod` package converting via JSON Schema, and only if there is demand; core stays dependency-free.
 
-### 3.11 Rotas HTTP tipadas (DX11)
+### 3.11 Typed HTTP routes (DX11)
 
 ```ts
 http.route({
@@ -373,157 +373,156 @@ http.route({
   body: v.object({ to: v.array(v.string()), subject: v.string() }),
   returns: v.object({ id: v.string() }),
   errors: [errors.MailboxNotFound],
-  handler: async (ctx, { params, query, body }) => ({ id: … }),   // Response opcional; objeto vira JSON
+  handler: async (ctx, { params, query, body }) => ({ id: … }),   // Response optional; object becomes JSON
 });
 ```
 
-- `httpAction` cru continua existindo para webhooks.
-- As rotas declaradas entram no manifest e geram `_generated/http.d.ts` (cliente fetch tipado) e o OpenAPI.
-- O `email-lite/ember/http.ts` (`await r.json() as any` nos testes) é o primeiro a migrar.
-- Queries públicas podem ser cacheadas na borda para chamadas anônimas: `query({ cache: { maxAge: 60, swr: 300 }, … })`
-  (segundos inteiros; `maxAge` 1 s a 1 ano, `swr` opcional) responde `GET /api/query/<fn>?args=<JSON URL-encoded>` com
-  `Cache-Control: public, max-age=60, stale-while-revalidate=300` e guarda em `caches.default` por versão do Worker.
-  Chamadas com token ou cookie de sessão nunca são cacheadas. Use para dados públicos (catálogo, página de status, feed):
-  o valor fica até `maxAge + swr` atrás das escritas. Sem `cache`, GET continua 405. O OpenAPI ganha o `get` dessas.
-- Jobs efêmeros: `mutation/action({ retainMs: 0 })` apaga a linha de `_jobs` de uma execução agendada assim que ela termina
-  bem (ou é cancelada), em vez de guardar 7 dias para `ctx.scheduler.get` — para jobs frequentes cujo histórico ninguém lê.
+- Raw `httpAction` continues to exist for webhooks.
+- Declared routes enter the manifest and generate `_generated/http.d.ts` (typed fetch client) and OpenAPI.
+- `email-lite/ember/http.ts` (`await r.json() as any` in tests) is the first to migrate.
+- Public queries can be edge-cached for anonymous calls: `query({ cache: { maxAge: 60, swr: 300 }, … })`
+  (integer seconds; `maxAge` 1 s to 1 year, `swr` optional) serves `GET /api/query/<fn>?args=<URL-encoded JSON>` with
+  `Cache-Control: public, max-age=60, stale-while-revalidate=300` and stores in `caches.default` keyed by Worker version.
+  Calls with a bearer token or session cookie are never cached. Use for public data (catalog, status page, feed):
+  the value can lag writes by up to `maxAge + swr`. Without `cache`, GET remains 405. OpenAPI gains the `get` for these.
+- Ephemeral jobs: `mutation/action({ retainMs: 0 })` deletes a scheduled run's `_jobs` row as soon as it finishes
+  successfully (or is canceled), instead of keeping it for 7 days for `ctx.scheduler.get` — for frequent jobs whose history nobody reads.
 
-### 3.12 Ferramentas (DX12)
+### 3.12 Tooling (DX12)
 
-- **`ember dev`:** diagnósticos de tipo e de contrato com code frame; um resumo por salvamento ("3 funções mudaram de contrato: `messages.send` ganhou o erro `Forbidden`").
+- **`ember dev`:** type and contract diagnostics with code frames; a per-save summary ("3 functions changed contract: `messages.send` gained error `Forbidden`").
 - **`@freecorps/eslint-plugin-ember`:**
   - `no-string-function-refs`;
-  - `no-floating-mutation` (Promise de mutation ignorada);
+  - `no-floating-mutation` (ignored mutation Promise);
   - `throw-declared-errors`;
-  - `no-async-query-handler` (reforça o `SyncOnly`, com uma mensagem melhor);
+  - `no-async-query-handler` (reinforces `SyncOnly`, with a better message);
   - `require-args-validators`;
-  - ✅ `no-db-in-loop` (dica de performance), `no-nondeterministic-in-sync` (`ctx.now` / `ctx.random()`), `no-collect-length`, `no-throw-raw-error` (o `throw-declared-errors` acima, só a parte sintática: `throw new Error` em função pública), e `no-async-query-handler` cobrindo `defineTriggers` e builders com `.use()`.
-- **Guia para IA gerado a partir do projeto:** `_generated/ai/guidelines.md`. O Convex entrega um guia estático (o groceryops tem o dele); o do Ember pode incluir as tabelas, índices, shards, erros e builders deste app, e ser bem melhor.
-- **Harness de teste tipado:** promover `examples/_testing` a `@freecorps/ember-testing`, com:
-  - `const t = emberTest({ schema, modules })`; com componentes, `emberTest({ schema, modules, app })` (o `ember.config.ts`), compostos como no Worker;
-  - `await t.mutation(api.messages.send, args)` tipado;
+  - ✅ `no-db-in-loop` (performance hint), `no-nondeterministic-in-sync` (`ctx.now` / `ctx.random()`), `no-collect-length`, `no-throw-raw-error` (the syntactic half of `throw-declared-errors` above: `throw new Error` in a public function), and `no-async-query-handler` covering `defineTriggers` and builders with `.use()`.
+- **Project-generated AI guide:** `_generated/ai/guidelines.md`. Convex ships a static guide (groceryops has its own); Ember's can include this app's tables, indexes, shards, errors, and builders, and be much better.
+- **Typed test harness:** promote `examples/_testing` to `@freecorps/ember-testing`, with:
+  - `const t = emberTest({ schema, modules })`; with components, `emberTest({ schema, modules, app })` (`ember.config.ts`), composed just like in the Worker;
+  - typed `await t.mutation(api.messages.send, args)`;
   - `t.withIdentity(...)`;
   - `await expect(t.mutation(...)).rejects.toBeEmberError(api.messages.send, "RoomNotFound")`.
-  - ✅ `t.fetch` para as rotas HTTP e, para portar suítes do Convex, `@freecorps/ember-testing/convex-test` (`convexTest(schema, import.meta.glob(...))`, `t.run`, `withIdentity`, `finishInProgressScheduledFunctions`, `finishAllScheduledFunctions(vi.runAllTimers)`; relógio = `Date.now()`, um `setTimeout` por job, então os fake timers do vitest dirigem o scheduler). Diferenças no README do pacote: db síncrono, `t.run` assíncrono só é transação até o primeiro `await`, claims da identidade dentro de `claims`, sem `registerComponent` (componentes Ember entram por `app`) (PLAN §22 L8).
-  - ✅ `ctx.storage` em memória nas actions/HTTP (a `_files` real do shard e um Map no lugar do R2: ids, `sha256`, dedup, `FileInUse`, GC; `t.fetch` serve as URLs), `t.measure(fn)` / `t.lastStats()` (`rowsRead`, `rowsWritten`, `documentsRead` do `usage` do engine), `t.close()` / `using` / `await using`.
-- **Plugin de language service (opcional, depois):** dicas no hover que só o Ember tem, como "esta query reexecuta quando `messages` muda no range `by_room[roomId]`" (o read set é conhecido), "índice usado: `by_room`" e "custo estimado: 1 range scan".
+  - ✅ `t.fetch` for HTTP routes and, for porting Convex test suites, `@freecorps/ember-testing/convex-test` (`convexTest(schema, import.meta.glob(...))`, `t.run`, `withIdentity`, `finishInProgressScheduledFunctions`, `finishAllScheduledFunctions(vi.runAllTimers)`; clock = `Date.now()`, one `setTimeout` per job, so vitest fake timers drive the scheduler). Differences noted in the package README: synchronous db, async `t.run` is transactional only up to the first `await`, identity claims live inside `claims`, no `registerComponent` (Ember components come through `app`) (PLAN §22 L8).
+  - ✅ in-memory `ctx.storage` in actions/HTTP (the shard's real `_files` table and a Map standing in for R2: ids, `sha256`, dedup, `FileInUse`, GC; `t.fetch` serves the URLs), `t.measure(fn)` / `t.lastStats()` (`rowsRead`, `rowsWritten`, `documentsRead` from engine `usage`), `t.close()` / `using` / `await using`.
+- **Language service plugin (optional, later):** hover hints that only Ember can provide, such as "this query re-runs when `messages` changes in range `by_room[roomId]`" (the read set is known), "index used: `by_room`", and "estimated cost: 1 range scan".
 
-### 3.13 Resultado compartilhado e `authorize`
+### 3.13 Shared results and `authorize`
 
-O shard guarda o resultado de cada inscrição por `(função, args)` e reexecuta depois de cada commit que toca o read set. Uma execução que **não leu** `ctx.auth` dá o mesmo valor para qualquer usuário, então o shard calcula uma vez para todos: 430 usuários numa lista são uma reexecução por commit, não 430. Isso é automático. Quase toda query real começa checando acesso, e ler a identidade faz o resultado ser de um usuário só; `authorize` separa as duas coisas:
+The shard stores each subscription's result per `(function, args)` and re-runs it after every commit that touches its read set. An execution that **did not read** `ctx.auth` yields the same value for every user, so the shard computes it once for everyone: 430 users watching a list mean one re-execution per commit, not 430. This happens automatically. Almost every real query starts by checking access, and reading identity makes the result per-user; `authorize` separates the two:
 
 ```ts
 export const list = query({
   args: { roomId: v.id("rooms") },
   errors: [errors.NotMember],
-  // Por usuário, com o próprio read set: reexecuta só quando a associação dele muda.
+  // Per user, with its own read set: re-runs only when this user's membership changes.
   authorize: (ctx, { roomId }) => {
     const me = ctx.auth.require();
     if (!isMember(ctx, roomId, me.subject)) ctx.fail.NotMember({ roomId });
   },
-  // Uma vez para todos os membros: `ctx.auth` não existe aqui (erro de tipo).
+  // Once for all members: `ctx.auth` does not exist here (type error).
   handler: (ctx, { roomId }) => ctx.db.query("messages").withIndex("by_room", (q) => q.eq("roomId", roomId)).order("desc").take(50),
 });
 ```
 
-- Recusar é lançar em `authorize` (`ctx.fail.X`, `ctx.auth.require()`); os erros entram no contrato como os do handler (o codegen os infere dos dois).
-- Middlewares rodam antes da checagem e antes do handler (as duas fases têm o `ctx` que o handler teria), ou seja, duas vezes numa chamada completa: mantenha-os sem efeitos colaterais; `onSuccess` só depois do handler. Um middleware que lê `ctx.auth` (`withUser`) torna o resultado por usuário de novo: correto, mas não compartilhado. Leia a identidade em `authorize`.
-- Segurança: o valor compartilhado só chega a quem passou na checagem e sai de quem deixa de passar (o socket recebe o erro). Se o handler ler a identidade por outro caminho (um middleware, JS sem tipos), o shard detecta a leitura e volta a calcular por usuário antes de mandar qualquer coisa.
-- Chamada aninhada (`ctx.runQuery`) e HTTP rodam `authorize` e depois o handler, como uma query comum.
-- **Visão por usuário sobre dado comum** ("curtido por mim", marcas de lido): a parte que todos veem fica numa query sem `ctx.auth`, e a query por usuário a chama com `ctx.runQuery(api.feed.list, args)` e junta só o dado do usuário. Num commit, o shard roda a lista uma vez e responde as outras chamadas aninhadas de um memo por versão (`NestedQueryMemo`): cada usuário recebe a própria cópia do valor (pode alterá-la), o read set da lista entra no de cada um, e o `authorize` da aninhada continua rodando por usuário. Uma chamada aninhada que lê a identidade não é reaproveitada. Medido: 300 usuários, lista de 50 + uma junção por usuário, 58,5 → 28,9 ms de CPU por commit (`docs/spikes/local-bench/RESULTS.md`). O `ember dev` mostra `a shared ctx.runQuery reused N×` na linha do commit e recomenda o padrão no aviso de query que lê `ctx.auth`; o guia de IA (`_generated/ai/guidelines.md`) também.
-
+- Denying access means throwing in `authorize` (`ctx.fail.X`, `ctx.auth.require()`); those errors enter the contract just like handler errors (codegen infers from both).
+- Middlewares run before the authorization check and before the handler (both phases get the same `ctx` the handler would), meaning twice on a full call: keep them side-effect-free; `onSuccess` runs only after the handler. A middleware that reads `ctx.auth` (`withUser`) makes the result per-user again: still correct, just not shared. Read identity in `authorize`.
+- Security: the shared value reaches only those who passed the check and is revoked from anyone who stops passing (the socket receives the error). If the handler reads identity through another path (a middleware, untyped JS), the shard detects the read and falls back to per-user computation before sending anything.
+- Nested calls (`ctx.runQuery`) and HTTP run `authorize` followed by the handler, like a regular query.
+- **Per-user view over shared data** ("liked by me", read markers): the part everyone sees lives in a query without `ctx.auth`, and the per-user query calls it via `ctx.runQuery(api.feed.list, args)` and merges only the user's own data. On a commit, the shard runs the list once and serves the other nested calls from a per-version memo (`NestedQueryMemo`): each user gets their own copy of the value (safe to mutate), the list's read set merges into each caller's, and the nested query's `authorize` still runs per user. A nested call that reads identity is not reused. Measured: 300 users, list of 50 + one join per user, 58.5 → 28.9 ms CPU per commit (`docs/spikes/local-bench/RESULTS.md`). `ember dev` displays `a shared ctx.runQuery reused N×` on the commit line and recommends this pattern in the warning for queries that read `ctx.auth`; the AI guide (`_generated/ai/guidelines.md`) does too.
 
 ---
 
-## 4. Comparativo
+## 4. Comparison
 
-| Capacidade | Convex | Ember hoje | Ember proposto |
+| Capability | Convex | Ember today | Ember proposed |
 |---|---|---|---|
-| Cliente typecheca o servidor | sim (lento; ~3,6 GB no groceryops) | não | não |
-| Ciclos de inferência servidor ↔ `api` | sim (anotar ou ref por nome) | não | não |
-| Codegen converge sozinho | n/a | **não (B3)** | sim, ponto fixo |
-| Args obrigatórios no cliente | sim | **não (B1)** | sim |
-| Ref por string aceita sem aviso | não | **sim (B2)** | só `unsafeRef` |
-| Hover com nomes (`Doc<"t">`) | sim (via `typeof`) | não | sim + aliases + tipos do usuário |
-| JSDoc da função no hover | sim | não | sim + `@throws`/`@shard`/`@source` |
-| Go to Definition para o handler | sim | não | sim (declaration map) |
-| Erros tipados por função | não | não | **sim, inferidos e declaráveis** |
-| "Commitou ou não?" no erro | não | não | `outcome: "rejected" \| "unknown"` |
-| Middleware tipado que soma erros | `convex-helpers` (sem erros) | não | first-class |
-| Shards tipados e roteamento por args | n/a | não | sim |
-| `env` tipado | não (`process.env`) | não | sim, validado no deploy |
-| Componentes com tipos gerados | sim | à mão | gerados |
-| Rotas HTTP tipadas + OpenAPI | não | não | sim |
-| Pré-validação no cliente / antes da fila offline | não | não | sim (opt-in) |
-| Standard Schema | não | não | sim |
-| Guia de IA do projeto | estático | não | gerado do projeto |
+| Client typechecks the server | yes (slow; ~3.6 GB in groceryops) | no | no |
+| Server ↔ `api` inference cycles | yes (annotate or ref by name) | no | no |
+| Codegen converges on its own | n/a | **no (B3)** | yes, fixed point |
+| Required args on the client | yes | **no (B1)** | yes |
+| String ref accepted without warning | no | **yes (B2)** | only `unsafeRef` |
+| Hover with names (`Doc<"t">`) | yes (via `typeof`) | no | yes + aliases + user types |
+| Function JSDoc in hover | yes | no | yes + `@throws`/`@shard`/`@source` |
+| Go to Definition to the handler | yes | no | yes (declaration map) |
+| Typed errors per function | no | no | **yes, inferred and declarable** |
+| "Did it commit?" on the error | no | no | `outcome: "rejected" \| "unknown"` |
+| Typed middleware that adds errors | `convex-helpers` (no errors) | no | first-class |
+| Typed shards and routing by args | n/a | no | yes |
+| Typed `env` | no (`process.env`) | no | yes, validated at deploy |
+| Components with generated types | yes | by hand | generated |
+| Typed HTTP routes + OpenAPI | no | no | yes |
+| Client pre-validation / before offline queue | no | no | yes (opt-in) |
+| Standard Schema | no | no | yes |
+| Project AI guide | static | no | generated from the project |
 
 ---
 
-## 5. Fases
+## 5. Phases
 
-Cada fase tem PRs pequenos (conventional commits) e testes de tipo:
-- **Testes de tipo:** arquivos `*.test-d.ts` com `expectTypeOf` do Vitest, rodando com `vitest --typecheck` em cada pacote;
-- **Golden files do codegen:** `packages/cli/test/codegen/__golden__/` para `api.d.ts`, `types.d.ts` e `errors.d.ts` de projetos de fixture;
-- **Bench:** projeto sintético de 200 módulos, com medição de tempo a frio e incremental.
+Each phase consists of small PRs (conventional commits) and type tests:
+- **Type tests:** `*.test-d.ts` files with Vitest's `expectTypeOf`, run with `vitest --typecheck` in each package;
+- **Codegen golden files:** `packages/cli/test/codegen/__golden__/` for `api.d.ts`, `types.d.ts`, and `errors.d.ts` of fixture projects;
+- **Benchmark:** synthetic 200-module project, measuring cold and incremental runtime.
 
-**Fase A — correções (sem conceito novo).**
-- B1: `OptionalRestArgs` em `client`, `react`, `react-query` e `react-native`.
-- B3: ponto fixo no codegen e fim do stub `any`.
-- B6: `v.any()` → `unknown`, defaults `unknown`.
+**Phase A — fixes (no new concepts).**
+- B1: `OptionalRestArgs` in `client`, `react`, `react-query`, and `react-native`.
+- B3: fixed point in codegen and removal of the `any` stub.
+- B6: `v.any()` → `unknown`, `unknown` defaults.
 - B10: `paginationOptsValidator`/`paginationResultValidator`, `pick/omit/partial/extend`.
-- B11: uma fonte só para `PaginationResult`.
-- Lint interno de `any`, com allowlist.
-- *Aceite:* os casos da §1.2 viram testes de tipo que falham hoje e passam depois; um clone limpo + `ember codegen` uma vez gera o mesmo `api.d.ts` que duas execuções.
+- B11: single source of truth for `PaginationResult`.
+- Internal `any` lint with allowlist.
+- *Acceptance:* the cases in §1.2 become type tests that fail today and pass afterward; a clean clone + a single `ember codegen` produces the exact same `api.d.ts` as two runs.
 
-**Fase B — contrato v2 e erros tipados.**
-- `FunctionReference` v2 (brand, `_errors`, `_shard`), `defineErrors`, `AppError` e o wire `kind/outcome`.
-- `isError`, `.safe()`, `useQueryState`/`useMutationState`, `TError` no React Query.
-- Inferência de erros por grafo de chamadas, `errors:` declarado, `_generated/errors.*`.
-- Refs por string só via `unsafeRef`, mais o codemod.
-- *Aceite:* o `examples/chat` usa `RoomNotFound`/`MessageTooLong` de ponta a ponta, e o hover mostra os erros.
+**Phase B — contract v2 and typed errors.**
+- `FunctionReference` v2 (brand, `_errors`, `_shard`), `defineErrors`, `AppError`, and wire `kind/outcome`.
+- `isError`, `.safe()`, `useQueryState`/`useMutationState`, `TError` in React Query.
+- Call-graph error inference, declared `errors:`, `_generated/errors.*`.
+- String refs only via `unsafeRef`, plus the codemod.
+- *Acceptance:* `examples/chat` uses `RoomNotFound`/`MessageTooLong` end to end, and hover shows the errors.
 
-**Fase C — codegen v2 (hover e navegação).**
-- Tipos nomeados (`Doc<>`, tipos exportados do usuário, aliases).
-- JSDoc + tags geradas, declaration map, programa incremental, `--check`/`--strict`/`ember types`, diagnósticos no `ember dev`.
-- Interface de "type oracle" (TS 5.9 hoje, tsgo depois).
-- *Aceite:* o hover de `api.messages.list` cabe em 3 linhas; F12 abre o handler; bench de 200 módulos < 150 ms incremental.
+**Phase C — codegen v2 (hover and navigation).**
+- Named types (`Doc<>`, user-exported types, aliases).
+- JSDoc + generated tags, declaration map, incremental program, `--check`/`--strict`/`ember types`, diagnostics in `ember dev`.
+- "Type oracle" interface (TS 5.9 today, tsgo later).
+- *Acceptance:* hover for `api.messages.list` fits in 3 lines; F12 opens the handler; 200-module benchmark < 150 ms incremental.
 
-**Fase D — contexto e composição.**
-- Shards tipados + roteamento por args (com runtime e manifest).
-- `env` tipado, `Identity<Claims>`, `ctx.auth.require()`.
-- `.use()` (middleware) com args, erros e `onSuccess`.
-- Componentes com tipos gerados e ctx exportado (migrar `email`, `workflows`, `push`, `rate-limit` e zerar os `any` deles).
-- *Aceite:* `packages/email` sem `any` fora da allowlist; um exemplo com dois tipos de shard que roteia sem `shard:` explícito.
+**Phase D — context and composition.**
+- Typed shards + routing by args (with runtime and manifest).
+- Typed `env`, `Identity<Claims>`, `ctx.auth.require()`.
+- `.use()` (middleware) with args, errors, and `onSuccess`.
+- Components with generated types and exported ctx (migrate `email`, `workflows`, `push`, `rate-limit` and eliminate their `any`s).
+- *Acceptance:* `packages/email` has no `any` outside the allowlist; an example with two shard kinds routes without explicit `shard:`.
 
-**Fase E — bordas.**
-- Refinamentos e `.default()` nos validadores, `issues` no `ValidationError`, pré-validação no cliente, Standard Schema.
-- Rotas HTTP tipadas + cliente fetch + `ember openapi`.
-- Plugin ESLint, guia de IA gerado e `@freecorps/ember-testing`.
-- Language service plugin (opcional).
+**Phase E — edges.**
+- Refinements and `.default()` on validators, `issues` on `ValidationError`, client pre-validation, Standard Schema.
+- Typed HTTP routes + fetch client + `ember openapi`.
+- ESLint plugin, generated AI guide, and `@freecorps/ember-testing`.
+- Language service plugin (optional).
 
-**Ordem sugerida:** A → B → C podem ir em sequência rápida (A é barato e destrava o resto). D e E podem se intercalar conforme a demanda do app de email e de um eventual port do groceryops.
-
----
-
-## 6. Compatibilidade
-
-- Estamos em 0.7.x: as quebras entram em minors, com notas no CHANGELOG e codemod (`ember migrate dx`) para:
-  - refs por string → `api.x.y`;
-  - `v.any()` → `v.unsafeAny()` (quando o usuário quiser manter o comportamento);
-  - `client.mutation(ref, args, opts)` (assinatura inalterada quando `args` existe);
-  - `optimisticUpdates`/`queries` com chaves string → pares tipados.
-- O `manifest.json` ganha `formatVersion: 2` (shard, errors, rotas HTTP, refinamentos). O runtime lê as versões 1 e 2 durante uma release.
-- O `api.d.ts` gerado continua estruturalmente compatível com o `FunctionReference` antigo durante a transição: os campos novos têm defaults.
+**Suggested order:** A → B → C can move in quick succession (A is cheap and unblocks the rest). D and E can interleave according to the needs of the email app and an eventual groceryops port.
 
 ---
 
-## 7. Decisões em aberto (para o autor do projeto)
+## 6. Compatibility
 
-1. **Erros: inferência por padrão ou declaração obrigatória?** Proposta: inferir por padrão; `--strict` exige a declaração nas funções públicas.
-2. **Sintaxe de erro:** `throw errors.X(data)` (funciona em helpers) e/ou `ctx.fail.X(data)` (checado no tipo)? Proposta: as duas, com `throw` como principal.
-3. **Onde moram os erros:** `ember/errors.ts` por convenção (um registro global, como o `appError.ts` do groceryops) ou `defineErrors` em qualquer módulo? Proposta: qualquer módulo, com códigos únicos checados pelo codegen.
-4. **Shard da função:** `shard: { room: "roomId" }` (declarativo, vai para o manifest) ou `shardKey: (args) => …` (closure, que o cliente não consegue rodar sem importar o servidor)? Proposta: declarativo.
-5. **Manter `useQuery` idêntico ao Convex** (valor ou `undefined`, lança no boundary) e somar `useQueryState`, ou mudar o padrão? Proposta: manter (migração fácil a partir do Convex) e somar.
-6. **Pré-validação no cliente:** opt-in (manifest no bundle) ou padrão? Proposta: opt-in, com padrão ligado só para a fila offline.
-7. **Zod/Valibot em `args`:** vale o pacote `ember-zod` desde já? Proposta: não; primeiro o Standard Schema de saída.
+- We are in 0.7.x: breaking changes land in minor releases, with CHANGELOG notes and a codemod (`ember migrate dx`) for:
+  - string refs → `api.x.y`;
+  - `v.any()` → `v.unsafeAny()` (when the user wants to keep the old behavior);
+  - `client.mutation(ref, args, opts)` (signature unchanged when `args` exists);
+  - string-keyed `optimisticUpdates`/`queries` → typed pairs.
+- `manifest.json` gains `formatVersion: 2` (shard, errors, HTTP routes, refinements). The runtime reads versions 1 and 2 for one release.
+- The generated `api.d.ts` remains structurally compatible with the old `FunctionReference` during the transition: new fields have defaults.
+
+---
+
+## 7. Open Decisions (for the project author)
+
+1. **Errors: inferred by default or required declaration?** Proposal: infer by default; `--strict` requires declaration on public functions.
+2. **Error syntax:** `throw errors.X(data)` (works in helpers) and/or `ctx.fail.X(data)` (type-checked)? Proposal: both, with `throw` as the primary form.
+3. **Where errors live:** `ember/errors.ts` by convention (a global registry, like groceryops's `appError.ts`) or `defineErrors` in any module? Proposal: any module, with codegen checking code uniqueness.
+4. **Function shard:** `shard: { room: "roomId" }` (declarative, goes into the manifest) or `shardKey: (args) => …` (closure, which the client cannot run without importing the server)? Proposal: declarative.
+5. **Keep `useQuery` identical to Convex** (value or `undefined`, throws to boundary) and add `useQueryState`, or change the default? Proposal: keep (easy migration from Convex) and add.
+6. **Client pre-validation:** opt-in (manifest in the bundle) or default? Proposal: opt-in, defaulted on only for the offline queue.
+7. **Zod/Valibot in `args`:** is the `ember-zod` package worth building now? Proposal: no; Standard Schema output first.

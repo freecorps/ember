@@ -1,5 +1,5 @@
 // `ember import convex --from-deployment <url> --deploy-key-env VAR [--since <cursor>] [--watch]` (PLAN §22 L4,
-// contracts.md "Importar do Convex", modo delta). Convex's streaming export API (the one its Fivetran and Airbyte
+// contracts.md "Importing from Convex", delta mode). Convex's streaming export API (the one its Fivetran and Airbyte
 // connectors use, public HTTP API docs): `GET /api/list_snapshot` walks a consistent snapshot (`snapshot`, `cursor`,
 // `hasMore`; one table at a time here, parents before `via` children), then `GET /api/document_deltas` walks the change
 // log from the snapshot's timestamp (`cursor`, `hasMore`; deletions are `{_id, _ts, _deleted: true}`, every value has

@@ -392,7 +392,7 @@ React Native / Expo (`@freecorps/ember-e2ee/rn`): `secureStoreLocalSlot(SecureSt
 true } })` for the local slot, stored `WHEN_UNLOCKED_THIS_DEVICE_ONLY` by default (never in an iOS backup; override
 `keychainAccessible` in `options`); AES-GCM falls back to `@noble/ciphers` by itself; a CSPRNG polyfill is still
 required.
-Contract and wire formats: [`docs/design/contracts.md`](../../docs/design/contracts.md) "E2EE: custódia, pareamento e
+Contract and wire formats: [`docs/design/contracts.md`](../../docs/design/contracts.md) "E2EE: custody, pairing, and
 backup".
 
 ## Key Transparency (PR 9)
@@ -1013,7 +1013,7 @@ export default defineApp({
 ```
 
 (`e2eeMigrationsTab` is the same as one tab of a screen the app already has.) Details:
-[contracts.md "E2EE: arquivos e componentes"](../../docs/design/contracts.md).
+[contracts.md "E2EE: files and components"](../../docs/design/contracts.md).
 
 ## Primitives (`/crypto`)
 

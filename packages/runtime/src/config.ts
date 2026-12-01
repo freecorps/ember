@@ -101,7 +101,7 @@ export interface ReplicationSourceRpc {
 }
 
 /**
- * Replica tables (contracts.md "Replicação entre shards"): read-only tables in every shard, written by their sources'
+ * Replica tables (contracts.md "Cross-shard replication"): read-only tables in every shard, written by their sources'
  * deliveries. `authOutbox({ replicate }).replicas` gives both parts for Better Auth organizations (PLAN §22 L3).
  */
 export interface ReplicasConfig {
@@ -116,7 +116,7 @@ export interface EmberConfig {
   replicas?: ReplicasConfig | undefined;
   functions: unknown;
   /**
-   * Mount point when the runtime is embedded in an existing Worker (contracts.md "Embutir o runtime"): `"/ember"`
+   * Mount point when the runtime is embedded in an existing Worker (contracts.md "Embedding the runtime"): `"/ember"`
    * serves `/ember/ws`, `/ember/api/query`, `/ember/api/storage/*` and so on, and file URLs carry the prefix. The
    * Worker's `fetch` answers 404 for paths outside it; `worker.handles(request)` tells the host which requests to hand
    * over. Default: none (the runtime owns the whole Worker, as `ember deploy` sets it up).
@@ -152,7 +152,7 @@ export interface EmberConfig {
   createEngine?: CreateEngine;
   /**
    * The compact format of the tables every shard's migration creates from now on (`createEngine({ compactFormat })`,
-   * contracts.md "Armazenamento compacto"). Default 3; 2 is the way back if format 3 shows a problem. Existing tables
+   * contracts.md "Compact storage"). Default 3; 2 is the way back if format 3 shows a problem. Existing tables
    * keep their format (format 3 tables already created stay readable), and 3 never skips a pending classic → compact
    * conversion. Same as `defineApp({ storage: { compactFormat } })`; set in both with different values,
    * `createEmberWorker` refuses.

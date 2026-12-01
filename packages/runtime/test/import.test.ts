@@ -1,4 +1,4 @@
-// `ember import` admin endpoints (admin-api.ts, contracts.md "Importar do Convex") in workerd: batches with foreign
+// `ember import` admin endpoints (admin-api.ts, contracts.md "Importing from Convex") in workerd: batches with foreign
 // ids, the validation report, search after the import, files with their original storage ids (bytes in
 // the local R2), the verify hash, and what live subscribers see.
 import { env, runDurableObjectAlarm, SELF } from "cloudflare:test";

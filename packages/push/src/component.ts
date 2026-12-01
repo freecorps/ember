@@ -662,7 +662,7 @@ export const pushComponent = defineComponent({
   name: "push",
   schema,
   functions: { ...pushFunctions, dashboard: dashboardFunctions },
-  // The devices' screen in the Ember Dashboard (contracts.md "Telas declarativas"): devices live per shard.
+  // The devices' screen in the Ember Dashboard (contracts.md "Declarative screens"): devices live per shard.
   dashboard: {
     label: "Push devices",
     icon: "bell",

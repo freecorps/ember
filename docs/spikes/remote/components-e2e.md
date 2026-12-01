@@ -1,22 +1,22 @@
-# Componentes E2E na produção da Cloudflare (PLAN §12)
+# Components E2E in Cloudflare Production (PLAN §12)
 
-Rodado em 2026-11-04 (~23:40 UTC), na conta FreeCorps (`<ACCOUNT_ID>`). Só foi criado o Worker `ember-spike-comp-test`;
-ele foi apagado no fim (ver Limpeza).
+Run on 2026-11-04 (~23:40 UTC), on the FreeCorps account (`<ACCOUNT_ID>`). Only the Worker `ember-spike-comp-test` was created;
+it was deleted at the end (see Cleanup).
 
-- **Driver:** `docs/spikes/remote/scripts/components-e2e.ts` (fases `deploy`, `run`, `destroy`, `inventory`), chamando a
-  API programática da CLI (`deploy`, `destroy`) e `fetch` nas URLs. Rodado com
-  `bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/components-e2e.ts <fase>` (código-fonte, sem build).
-- **Segredos:** token da Cloudflare pela busca da CLI (OAuth do wrangler), só em memória; admin token aleatório por
-  processo, em memória. Saídas redigidas (`<ACCOUNT_ID>`, `<subdomain>`, caminhos locais).
-- **Sem recursos extras:** registro da conta desligado (`registry: false`, nenhum D1), métricas desligadas (nenhum
-  dataset), sem fila de actions (jobs de action rodam no alarm do shard).
-- **App** (projeto `spike-comp`, env `test`, criado em `packages/runtime/.tmp`, apagado no fim):
+- **Driver:** `docs/spikes/remote/scripts/components-e2e.ts` (phases `deploy`, `run`, `destroy`, `inventory`), calling the
+  CLI programmatic API (`deploy`, `destroy`) and `fetch` against the URLs. Run with
+  `bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/components-e2e.ts <phase>` (from source, no build).
+- **Secrets:** Cloudflare token via CLI lookup (wrangler OAuth), in memory only; random admin token per
+  process, in memory. Outputs redacted (`<ACCOUNT_ID>`, `<subdomain>`, local paths).
+- **No extra resources:** account registry disabled (`registry: false`, no D1), metrics disabled (no
+  dataset), no actions queue (action jobs run on the shard alarm).
+- **App** (project `spike-comp`, env `test`, created in `packages/runtime/.tmp`, deleted at the end):
   ```ts
   // ember/ember.config.ts
   export default defineApp()
     .use(rateLimit, { config: { binding: { name: "EMBER_SPIKE_RL", limit: 5, period: 60 } } })
     .use(workflows)
-    .use(hits, { name: "web", config: { label: "spike" } });   // componente local: tabela + rota POST /in/* (montada em /web/in/*)
+    .use(hits, { name: "web", config: { label: "spike" } });   // local component: table + POST /in/* route (mounted at /web/in/*)
   // ember/http.ts: GET /hello
   // ember/fns.ts: post (RateLimiter, token bucket 2/min), tokens, hits, edge (edgeLimit), workflow flow
   //   (action → mutation → sleep 3 s → waitForEvent → mutation), start/status/journal/event/logs
@@ -37,13 +37,13 @@ deploy took 11261 ms
 ratelimit bindings on the Worker: [{"name":"EMBER_SPIKE_RL","namespace_id":"2065655931","simple":{"limit":5,"period":60},"type":"ratelimit"}]
 ```
 
-- O schema composto (tabelas `posts`, `log`, `rateLimit$rateLimits`, `workflows$workflows`, `workflows$steps`,
-  `workflows$events`, `web$hits`) migrou no primeiro acesso ao shard, como qualquer schema.
-- O binding `ratelimit` pedido pelo componente (`bindings` → `componentBindings` no deploy) foi aceito na Script PUT
-  junto com `exports`, os DOs e o secret `EMBER_ADMIN_TOKEN` (`keep_bindings`); o `namespace_id` é o derivado de
+- The composite schema (tables `posts`, `log`, `rateLimit$rateLimits`, `workflows$workflows`, `workflows$steps`,
+  `workflows$events`, `web$hits`) migrated on first access to the shard, just like any schema.
+- The `ratelimit` binding requested by the component (`bindings` → `componentBindings` on deploy) was accepted in the Script PUT
+  alongside `exports`, the DOs, and the `EMBER_ADMIN_TOKEN` secret (`keep_bindings`); `namespace_id` is derived from
   `ember-spike-comp-test/EMBER_SPIKE_RL`.
 
-## 2. Verificações (fase `run`, shard `global:e2e-<ts>`)
+## 2. Checks (`run` phase, shard `global:e2e-<ts>`)
 
 ```
 posts (capacity 2): [{"value":{"ok":true},"ms":724},{"value":{"ok":true},"ms":206},{"value":{"ok":false,"retryAfter":29559},"ms":188}]
@@ -73,24 +73,24 @@ edgeLimit results: [true,true,true,true,true,true,false,false,false,false,false,
 PASS edgeLimit: the binding works and eventually refuses {"allowed":6}
 ```
 
-O que isso mostra:
-- **`rateLimit` transacional em produção:** a mutation que falha depois de pegar o token devolve o token (o
-  consumo e a escrita do app estão na mesma `transactionSync`); o terceiro post é recusado com `retryAfter` ≈ 30 s
-  (token bucket 2/min).
-- **Isolamento:** funções de componente (públicas ou internas, inclusive o laço interno do `workflows`) não são
-  alcançáveis por clientes (`FunctionNotFound`, sem revelar que existem).
-- **HTTP:** rota do app e rota do componente montada em `/web` (rodando no escopo do componente, com
-  `ctx.component.config`), leitura da tabela do componente pelo app via `components.web.lib.get`, 405 por método.
-- **`workflows`:** start → action (rodou no alarm do shard, sem fila) → mutation → sleep de 3 s (alarm) → evento →
-  mutation → `completed` em 3,7 s no total; o evento destravou o workflow em 380 ms (mutation + job + action de
-  drive + mutation). As mutations do workflow rodaram uma vez cada. `ms: 0` nos passos de action/mutation é o
-  relógio do DO, que não anda durante trabalho síncrono (PLAN §14), não a duração real.
-- **Rate Limiting binding da Cloudflare:** limite 5/60 s, 12 chamadas com a mesma chave a partir da mesma máquina:
-  6 aceitas, depois recusadas. Uma a mais que o limite, como a documentação avisa (contagem local, sincronizada em
-  segundo plano; aproximada e por local). Por isso o `rateLimit` usa a tabela do shard para cotas exatas e o binding
-  só como corte barato em actions/HTTP.
+What this shows:
+- **Transactional `rateLimit` in production:** a mutation that fails after taking a token returns the token (both
+  consumption and the app write happen in the same `transactionSync`); the third post is refused with `retryAfter` ≈ 30 s
+  (2/min token bucket).
+- **Isolation:** component functions (public or internal, including the internal `workflows` drive loop) are not
+  reachable by clients (`FunctionNotFound`, without revealing they exist).
+- **HTTP:** app route and component route mounted at `/web` (running in the component's scope, with
+  `ctx.component.config`), app reading the component's table via `components.web.lib.get`, 405 on wrong method.
+- **`workflows`:** start → action (ran on the shard alarm, no queue) → mutation → 3 s sleep (alarm) → event →
+  mutation → `completed` in 3.7 s total; the event unblocked the workflow in 380 ms (mutation + job + drive action +
+  mutation). Workflow mutations ran once each. `ms: 0` on the action/mutation steps is the
+  DO clock, which does not advance during synchronous work (PLAN §14), not actual duration.
+- **Cloudflare Rate Limiting binding:** 5/60 s limit, 12 calls with the same key from the same machine:
+  6 allowed, then refused. One more than the limit, as documented (local counter, synced in the
+  background; approximate and per location). That is why `rateLimit` uses the shard table for exact quotas and the binding
+  only as a cheap cutoff in actions/HTTP.
 
-## 3. Limpeza
+## 3. Cleanup
 
 ```
   deleted worker ember-spike-comp-test
@@ -99,5 +99,5 @@ inventory ember-spike-comp*: workers [] queues [] d1 [] | local project exists: 
 GET ember-spike-comp-test/settings → HTTP 404
 ```
 
-O inventário antes do deploy também era vazio. O binding de Rate Limiting não cria recurso na conta (o namespace é
-só um número no binding), e nenhum D1, fila, bucket ou dataset foi criado.
+The pre-deploy inventory was also empty. The Rate Limiting binding does not create an account resource (the namespace is
+just a number in the binding), and no D1, queue, bucket, or dataset was created.

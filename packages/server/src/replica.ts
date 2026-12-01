@@ -1,4 +1,4 @@
-// Replica tables (contracts.md "Replicação entre shards"): read-only copies, in a shard, of rows owned by another
+// Replica tables (contracts.md "Cross-shard replication"): read-only copies, in a shard, of rows owned by another
 // Durable Object (the source: the Auth DO for `auth:*`, later `global:main` for `.replicated()` tables). The source
 // keeps an outbox written in the same transaction as its own write and delivers it, in order per target shard, to the
 // internal mutation `_ember:replicaApply` (`replicaApplyFunction`). The applier is the only writer of these tables: any

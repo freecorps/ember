@@ -385,7 +385,7 @@ export const migrations = defineComponent({
   name: "migrations",
   schema,
   functions,
-  // The migrations' screen in the Ember Dashboard (contracts.md "Telas declarativas"): per shard, where each one runs.
+  // The migrations' screen in the Ember Dashboard (contracts.md "Declarative screens"): per shard, where each one runs.
   dashboard: {
     label: "Data migrations",
     icon: "database",

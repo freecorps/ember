@@ -1,4 +1,4 @@
-// Cross-shard replication, source side (contracts.md "Replicação entre shards"). A source Durable Object (the Auth DO
+// Cross-shard replication, source side (contracts.md "Cross-shard replication"). A source Durable Object (the Auth DO
 // for `auth:*` tables; later `global:main` for `.replicated()` tables and projections) writes one outbox row per change
 // and target shard **in the same transaction** as its own write (`enqueueReplica`). Its alarm (`drainReplication`)
 // delivers them to `_ember:replicaApply` on each target shard:

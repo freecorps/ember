@@ -1,92 +1,281 @@
+<div align="center">
+
 # Ember
 
-Convex-style backend on Cloudflare: declare `schema.ts`, write `query`/`mutation`/`action`
-functions, and the `ember` CLI generates types and deploys a Worker + SQLite Durable Object
-shards with reactive sync over WebSocket. Optional offline-first client adapters.
+**A Convex-style reactive backend built natively on Cloudflare Workers & SQLite Durable Objects.**
 
-Status: early (0.x). See [docs/PLAN.md](docs/PLAN.md) and the spike evidence in [docs/spikes](docs/spikes). What 0.9.0 gained over 0.8.1, measured: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+Declare `schema.ts`, write typed `query`, `mutation`, and `action` functions, and let the `ember` CLI generate end-to-end types and deploy sharded SQLite Durable Objects with real-time WebSocket sync — right into your own Cloudflare account.
 
-## Install
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license)
+[![Node >= 24](https://img.shields.io/badge/Node-%3E%3D24-339933.svg)](package.json)
+[![TypeScript](https://img.shields.io/badge/TypeScript-Strict-3178C6.svg)](tsconfig.base.json)
+[![Status: 0.x](https://img.shields.io/badge/Status-0.x%20Early-orange.svg)](docs/PLAN.md)
 
-Node >= 22. The packages live under the `@freecorps` npm scope; the CLI binary is `ember`.
+**English** · [Português (Brasil)](README.pt-BR.md)
+
+[Quick Start](#quick-start) · [Architecture](#architecture) · [Packages](#packages) · [Examples](#examples) · [Docs](#documentation) · [Contributing](#contributing)
+
+</div>
+
+---
+
+## Why Ember?
+
+- **Reactive by default** — Live WebSocket subscriptions over SQLite Durable Objects with automatic read-set tracking, incremental patches, optimistic updates, and live pagination.
+- **Sharded per tenant** — Route each organization, workspace, or user to its own isolated SQLite Durable Object shard with zero connection pooling overhead, plus `.replicated()` tables for zero-RTT cross-shard reads.
+- **End-to-end TypeScript DX** — `defineSchema`, `v.*` validators, typed function references, structured `defineErrors`, automatic codegen (`ember codegen`), OpenAPI 3.1 export, and `ember mcp` for coding agents.
+- **Optional offline-first** — Run the exact same `query()` definitions locally on IndexedDB, OPFS SQLite-Wasm (with FTS5), `expo-sqlite`, or TinyBase, with queued mutations, server deduplication, and multi-tab coordination.
+- **End-to-End Encryption (E2EE)** — Opt-in `.e2ee()` tables with PQ-hybrid HPKE (X25519 + ML-KEM-768 / X-Wing), signed keychains, Key Transparency, O(1) sharing, encrypted R2 files, and client-side encrypted full-text search.
+- **Cloudflare-native** — Deploys straight to your Cloudflare account using Workers, Durable Objects (with PITR restore), R2, Queues, Better Auth, Email Service, Vectorize, AI Search, Analytics Engine, Browser Rendering, and Turnstile.
+- **Batteries-included components & dashboard** — Drop-in official components (Email, AI Agents, Presence, Sentry-compatible error tracking, Feature Flags, Webhooks, Analytics, Audit Logs, Push, Expo Updates, Workpool, Workflows, Rate Limit, Migrations) and an optional self-hosted Dashboard.
+
+---
+
+## Quick Start
+
+Requires **Node >= 24** (or **Bun**). Packages live under the `@freecorps` npm scope and the CLI binary is `ember`.
 
 ```sh
-npx @freecorps/ember-cli init          # ember.json + a sample app in ember/ (--auth adds Better Auth)
+npx @freecorps/ember-cli init          # creates ember.json + sample app in ember/ (--auth adds Better Auth)
 npm install @freecorps/ember-server @freecorps/ember-runtime @freecorps/ember-client
-npm install -D @freecorps/ember-cli    # then `npx ember ...`
-npx ember dev                          # local Worker (Miniflare/workerd), codegen on change
-npx ember deploy                       # to your Cloudflare account (wrangler login or CLOUDFLARE_API_TOKEN)
+npm install -D @freecorps/ember-cli
+npx ember dev                          # local workerd (Miniflare) + live codegen on file change
+npx ember deploy                       # deploy to your Cloudflare account (wrangler login or CLOUDFLARE_API_TOKEN)
 ```
 
-Front ends add `@freecorps/ember-react` (hooks), `@freecorps/ember-react-query` (TanStack Query) or
-`@freecorps/ember-react-native` (Expo/React Native).
+Add a frontend adapter as needed: `@freecorps/ember-react`, `@freecorps/ember-react-query` (TanStack Query), or `@freecorps/ember-react-native` (Expo / React Native).
 
-| Package | What it is |
+### Define your schema, write functions, subscribe in React
+
+```ts
+// ember/schema.ts
+import { defineSchema, defineTable, v } from "@freecorps/ember-server";
+
+export default defineSchema({
+  tables: {
+    rooms: defineTable({ name: v.string() }),
+    messages: defineTable({
+      roomId: v.id("rooms"),
+      author: v.string(),
+      body: v.string(),
+    })
+      .index("by_room", ["roomId"])
+      .searchIndex("search_body", { searchField: "body", filterFields: ["roomId"] }),
+  },
+});
+```
+
+```ts
+// ember/messages.ts
+import { v } from "@freecorps/ember-server";
+import { mutation, query } from "./_generated/server";
+
+export const list = query({
+  args: { roomId: v.id("rooms") },
+  handler: (ctx, { roomId }) =>
+    ctx.db.query("messages").withIndex("by_room", (q) => q.eq("roomId", roomId)).order("desc").take(50),
+});
+
+export const send = mutation({
+  args: { roomId: v.id("rooms"), author: v.string(), body: v.string() },
+  handler: (ctx, args) => ctx.db.insert("messages", args),
+});
+```
+
+```tsx
+// web/src/Room.tsx
+import { useMutation, useQuery } from "@freecorps/ember-react";
+import { api } from "../../ember/_generated/api";
+import type { Id } from "../../ember/_generated/dataModel";
+
+export function Room({ roomId }: { roomId: Id<"rooms"> }) {
+  const messages = useQuery(api.messages.list, { roomId });
+  const send = useMutation(api.messages.send);
+  // Automatically re-renders when any client inserts a message in this room
+  if (messages === undefined) return <p>Loading…</p>;
+  return (
+    <>
+      <ul>
+        {messages.map((m) => (
+          <li key={m._id}>
+            <b>{m.author}</b>: {m.body}
+          </li>
+        ))}
+      </ul>
+      <button onClick={() => send({ roomId, author: "me", body: "hi" })}>Send</button>
+    </>
+  );
+}
+```
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Clients["Clients"]
+    Web["Web / React / TanStack Query"]
+    Mobile["Expo / React Native"]
+    Local["Optional: Offline Storage & E2EE Plugin"]
+  end
+
+  subgraph Edge["Cloudflare Worker"]
+    Router["HTTP / WebSocket Router<br/>JWT Verification · Actions"]
+  end
+
+  subgraph DOs["Durable Objects (SQLite)"]
+    Shard1["Shard DO (org:a)<br/>SQLite · FTS5 · Read-sets<br/>Scheduler · Ephemeral Channels"]
+    Shard2["Shard DO (org:b)<br/>Isolated SQLite + Replicas"]
+    AuthDO["Auth DO<br/>Better Auth"]
+    SysDO["System DO<br/>Crons · Shard Catalog"]
+  end
+
+  subgraph CF["Cloudflare Platform"]
+    R2["R2 Files"]
+    Queues["Queues"]
+    AI["Vectorize / AI Search"]
+    Email["Email Service"]
+    AE["Analytics Engine"]
+  end
+
+  Clients <-->|"WebSocket (live patches) / HTTP"| Router
+  Router <--> Shard1
+  Router <--> Shard2
+  Router <--> AuthDO
+  Router <--> SysDO
+  Router --> R2
+  Router --> Queues
+  Router --> AI
+  Router --> Email
+  Router --> AE
+```
+
+---
+
+## Packages
+
+### Core
+
+| Package | Description |
 |---|---|
-| `@freecorps/ember-cli` | `ember` CLI: init, dev (`--remote`), codegen (`--check`, `--strict`), types, openapi, deploy (`--dry-run`, `--preflight`, `--allow-schema-rollback`), env, logs, domains, metrics, dashboard |
-| `@freecorps/ember-server` | `defineSchema`, `defineTable`, `v`, `query`/`mutation`/`action` builders |
-| `@freecorps/ember-runtime` | Worker + Durable Objects (bundled into your Worker by the CLI) |
-| `@freecorps/ember-values` | validators, shapes, index key encoding |
-| `@freecorps/ember-client` | sync client (WebSocket, optimistic updates, offline queue) |
-| `@freecorps/ember-react` | `EmberProvider`, `useQuery`, `useMutation`, `useAction`, `usePaginatedQuery` |
-| `@freecorps/ember-react-query` | `emberQuery()` for TanStack Query |
-| `@freecorps/ember-offline` | offline-first storage: IndexedDB, SQLite/expo-sqlite, SQLite-Wasm on OPFS (FTS5), TinyBase; reactive local queries, multi-tab |
-| `@freecorps/ember-react-native` | connectivity, AsyncStorage queue, SecureStore auth, push registration (Expo or native tokens) |
-| `@freecorps/ember-auth` | Better Auth in a dedicated Durable Object |
-| `@freecorps/ember-push` | push from your Worker: Expo Push, or APNs + FCM directly with optional end-to-end encryption; device registry and a `push` component |
-| `@freecorps/ember-expo-push` | device side of encrypted pushes: Expo config plugin (iOS Notification Service Extension), device key, Android decrypt task |
-| `@freecorps/ember-rate-limit` | `rateLimit` component: token bucket / fixed window per key, transactional in mutations |
-| `@freecorps/ember-workflows` | `workflows` component: durable multi-step functions on the shard scheduler |
-| `@freecorps/ember-migrations` | `migrations` component: data migrations in batches per shard (cursor, dry run, reactive status), `ember migrations run --all` |
-| `@freecorps/ember-workpool` | `workpool` component: at most N actions/mutations running per pool, retries with backoff, a transactional `onComplete`, reactive status |
-| `@freecorps/ember-sentry` | error tracking compatible with the Sentry Envelope API (official SDKs as is): 0 rows written at ingest, issues grouped per Queue batch, source maps symbolicated in pure JS, alerts, dashboard screen |
-| `@freecorps/ember-testing` | typed test harness in Node (real engine over `node:sqlite`): `t.query(api.x, args)`, identities, scheduled jobs, `expectError` |
-| `@freecorps/eslint-plugin-ember` | ESLint rules: typed references, synchronous queries/mutations, validated args, handled mutation promises |
-| `@freecorps/ember-email` | `email` component: send (atomic, scheduled, idempotent) via Cloudflare Email Service, templates, suppressions, delivery events, inbound mail into mailboxes and threads, attachments in files |
+| [`@freecorps/ember-cli`](packages/cli) | `ember` CLI: `init`, `dev` (`--remote`, `--dashboard`), `codegen`, `types`, `openapi`, `mcp`, `deploy`, `env`, `logs`, `domains`, `metrics`, `restore`, `export`, `import`, `migrate`, `e2ee`, `dashboard` |
+| [`@freecorps/ember-server`](packages/server) | `defineSchema`, `defineTable`, `defineShard`, `defineComponent`, `defineTriggers`, `query`/`mutation`/`action` builders, SQL compiler, schema planner |
+| [`@freecorps/ember-runtime`](packages/runtime) | Worker + Durable Objects (`Shard`, `Auth`, `System`): transactions, group commit, WebSocket protocol, scheduler, files, cross-shard replication |
+| [`@freecorps/ember-values`](packages/values) | `v.*` validators, `Shape`, JSON Schema, order-preserving index key encoding |
+| [`@freecorps/ember-auth`](packages/auth) | First-party Better Auth running in a dedicated `Auth` Durable Object, with org/member replication to shards |
 
-`@freecorps/ember-email/cloudflare` puts a domain on Cloudflare for the component (Email Service sending, Email
-Routing rules to your Worker, delivery events to the component's queue) and removes what it created;
-[`examples/email-lite`](examples/email-lite) is the smallest app on it. A full email service built on Ember (a
-Resend-style HTTP API, inbox and mobile app) lives in [freecorps/mail](https://github.com/freecorps/mail).
+### Client, UI & Mobile
+
+| Package | Description |
+|---|---|
+| [`@freecorps/ember-client`](packages/client) | Sync client: WebSocket protocol, optimistic updates, offline queue, multi-tab sync, ephemeral channels, and client plugins |
+| [`@freecorps/ember-react`](packages/react) | React hooks: `EmberProvider`, `useQuery`, `useMutation`, `useAction`, `usePaginatedQuery` |
+| [`@freecorps/ember-react-query`](packages/react-query) | `emberQuery()` adapter for TanStack Query |
+| [`@freecorps/ember-offline`](packages/offline) | Offline-first storage adapters (IndexedDB, OPFS SQLite-Wasm with FTS5, `expo-sqlite`, TinyBase), local query engine, and multi-tab coordination |
+| [`@freecorps/ember-react-native`](packages/react-native) | Expo / React Native integration: AppState + NetInfo connectivity, AsyncStorage queue, SecureStore auth, push registration |
+| [`@freecorps/ember-expo-push`](packages/expo-push) | Device side of encrypted push notifications: Expo config plugin (iOS Notification Service Extension), device keys, Android decrypt task |
+| [`@freecorps/ember-expo-updates`](packages/expo-updates) | Self-hosted EAS Update component (Expo Updates Protocol v1, edge-cached manifests, rollouts) + `ember expo` CLI |
+
+### End-to-End Encryption
+
+| Package | Description |
+|---|---|
+| [`@freecorps/ember-e2ee`](packages/e2ee) | Full E2EE stack: AES-256-GCM & PQ-hybrid HPKE (X25519 + ML-KEM-768 / X-Wing), user & org sigchains, Key Transparency, custody/vault/recovery/pairing, client plugin, encrypted offline/search/blind-indexes, data migrations, and `EMBERF2` encrypted R2 files |
+
+### Official Components
+
+| Package | Description |
+|---|---|
+| [`@freecorps/ember-email`](packages/email) | Transactional & inbound email via Cloudflare Email Service + Email Routing: templates, suppressions, threads, attachments, DNS setup (`/cloudflare`), and zero-access inbound (`/e2ee`) |
+| [`@freecorps/ember-agent`](packages/agent) | AI agent component: threads, streamed deltas over WebSocket, tool calls, usage tracking, React hooks (`/react`), and zero-access history (`/e2ee`) |
+| [`@freecorps/ember-presence`](packages/presence) | Real-time presence, typing indicators, and cursors over ephemeral shard channels (0 DB writes) + encrypted rooms (`/e2ee`) |
+| [`@freecorps/ember-push`](packages/push) | Push delivery from actions: Expo Push, direct APNs (HTTP/2) & FCM v1, device registry, and end-to-end encrypted envelopes (`/sender`) |
+| [`@freecorps/ember-sentry`](packages/sentry) | Sentry Envelope API-compatible error tracking (official SDKs work as-is): 0 DO rows at ingest, Queue batching, pure-JS sourcemap symbolication, R2 archives, alerts, E2EE scrubbing |
+| [`@freecorps/ember-analytics`](packages/analytics) | Product analytics on Workers Analytics Engine (0 DO writes): `/track` ingest, funnels & retention SQL queries, R2 archive, mini client SDK |
+| [`@freecorps/ember-audit`](packages/audit) | Transactional audit log via `defineTriggers` with field-level diffs, redaction, E2EE redactors, and daily R2 archival |
+| [`@freecorps/ember-flags`](packages/flags) | Feature flags & remote config in a `.replicated()` table evaluated locally in every shard (0 RTT), plus `/eval` and `/react` |
+| [`@freecorps/ember-webhooks`](packages/webhooks) | Outbound webhooks (Standard Webhooks HMAC, key rotation, backoff retries, circuit breaker, DLQ, replay) + receiver verification (`/verify`) |
+| [`@freecorps/ember-workpool`](packages/workpool) | Bounded-concurrency job pools for actions & mutations with backoff retries, transactional `onComplete`, and reactive status |
+| [`@freecorps/ember-workflows`](packages/workflows) | Durable multi-step workflows running on the shard scheduler |
+| [`@freecorps/ember-rate-limit`](packages/rate-limit) | Transactional token-bucket and fixed-window rate limiting inside mutations |
+| [`@freecorps/ember-migrations`](packages/migrations) | Batched, resumable data migrations across shards with dry-run, cursor tracking, reactive status, and `ember migrations` CLI |
+
+### Tooling, Testing & Dashboard
+
+| Package / App | Description |
+|---|---|
+| [`@freecorps/ember-testing`](packages/testing) | Typed Node test harness over the real engine (`node:sqlite`): `emberTest`, identities, scheduled jobs, `expectError` |
+| [`@freecorps/eslint-plugin-ember`](packages/eslint-plugin) | ESLint rules enforcing typed refs, synchronous queries/mutations, args validators, and handled mutation promises |
+| [`@freecorps/ember-dashboard-sdk`](packages/dashboard-sdk) | Zero-dependency SDK for sandboxed `embed` panels inside the Ember Dashboard |
+| [`apps/dashboard`](apps/dashboard) | Self-hosted Ember Dashboard (Worker API + React SPA): data browser (with E2EE badges), functions, logs, shards, component screens |
+
+> Looking for a full production app built on Ember? Check out [freecorps/mail](https://github.com/freecorps/mail) — a full email service (Resend-style HTTP API, inbox, and mobile app) powered by Ember and `@freecorps/ember-email`.
+
+---
 
 ## Examples
 
-Small apps, each an `ember/` backend plus a Vite/React page in `web/`, with tests that run the backend in workerd
-(`bun run check` runs them). Their READMEs (in Portuguese) say how to run them with `ember dev`.
+Each example contains a complete `ember/` backend, a Vite + React frontend in `web/` (except `email-lite`), and workerd integration tests run by `bun run check`.
 
-| Example | Shows |
+| Example | Highlights |
 |---|---|
-| [`examples/chat`](examples/chat) | rooms and messages, `useQuery`, optimistic send, paginated history, full-text search |
-| [`examples/todo`](examples/todo) | indexes, reactive filtering, offline support (IndexedDB queue and local queries) |
-| [`examples/files-auth-jobs`](examples/files-auth-jobs) | Better Auth sign-in and `ctx.auth`, uploads to R2 with presigned URLs, a scheduled job and a cron that process each file |
-| [`examples/email-lite`](examples/email-lite) | the smallest app on the `email` component |
-| [`apps/example-expo`](apps/example-expo) | Expo chat with sign-in, offline queue and push |
+| [`examples/chat`](examples/chat) | Real-time rooms & messages, `useQuery`, optimistic updates, live pagination, FTS5 search, transactional triggers |
+| [`examples/todo`](examples/todo) | Composite indexes, reactive filtering, offline-first IndexedDB storage, local queries, and offline mutation queue |
+| [`examples/files-auth-jobs`](examples/files-auth-jobs) | Better Auth sign-in & orgs, presigned R2 uploads (`v.file()`), scheduled background jobs, and crons |
+| [`examples/e2ee`](examples/e2ee) | End-to-end encrypted org: sigchains, vault unlock/lock, `.e2ee()` docs, `EMBERF2` R2 files, O(1) sharing, zero-access email, hybrid encrypted search, device pairing |
+| [`examples/email-lite`](examples/email-lite) | Minimal app demonstrating `@freecorps/ember-email` |
+| [`apps/example-expo`](apps/example-expo) | Expo / React Native chat app with sign-in, offline queue, and push notifications |
 
-## Secrets and vars
+---
 
-`ember env` is the way to give a deployed environment its secrets (API keys, the Turnstile secret, ...). Do not use
-`wrangler secret put`: it works, but `ember env` checks names against what Ember manages and against `ember.json` vars.
+## Feature Highlights
 
-```sh
-ember env set STRIPE_KEY --env prod          # value from a hidden prompt, or: echo -n "$KEY" | ember env set STRIPE_KEY
-ember env set STRIPE_KEY --from-env STRIPE_KEY   # CI: from an environment variable
-ember env list --env prod                     # names only (secrets on the Worker, vars in ember.json)
-ember env get STRIPE_KEY --env prod           # set or not; --reveal prints it (needs EMBER_ADMIN_TOKEN)
-ember env rm STRIPE_KEY --env prod
-ember env set PUBLIC_URL https://app.example --var --env prod   # plain var in ember.json, sent by the next deploy
-```
+### Offline-first (optional)
 
-Secrets are Worker secrets of `ember-<project>-<env>`: live as soon as they are set, kept by every `ember deploy`, never
-printed or written to disk by the CLI. In `ember dev` the same names come from `.dev.vars` next to `ember.json`
-(`KEY=value` lines; `ember init` gitignores it). Names starting with `EMBER_` belong to Ember.
-
-## Coming from Convex
-
-`ember import convex` loads a Convex snapshot ZIP (`npx convex export --path snapshot.zip`, with file storage if you
-use it) into the shards, keeping every document id, `_creationTime` and storage id as they are (ids stored in other
-systems keep working). `ember/import.config.ts` says where each document goes:
+`@freecorps/ember-offline` persists server query results and underlying rows on the device and executes your exact `query()` definitions locally (same index ranges, filters, pagination, and FTS5 search) while offline. Mutations made offline are queued, rendered via optimistic updates, and replayed with server-side deduplication once reconnected.
 
 ```ts
+import { opfsStorage } from "@freecorps/ember-offline/opfs";              // browsers: SQLite-Wasm on OPFS in a Worker
+import { indexedDbStorage } from "@freecorps/ember-offline/indexeddb";     // browsers: IndexedDB
+import { expoSqliteStorage } from "@freecorps/ember-offline/expo-sqlite";  // React Native / Expo
+import { tinybaseStorage } from "@freecorps/ember-offline/tinybase";       // apps already using TinyBase
+import { coordinateTabs } from "@freecorps/ember-offline";                 // one storage shared across tabs
+
+// ember-offline.worker.ts
+import { serveOpfsStorage } from "@freecorps/ember-offline/opfs-worker";
+import schema from "../../ember/schema";
+import { list } from "../../ember/messages";
+serveOpfsStorage({ name: "chat", schema, queries: { "messages:list": list } });
+
+// app
+import { EmberClient } from "@freecorps/ember-client";
+import { addMessage } from "./optimistic"; // your optimistic update for messages:send
+
+const client = new EmberClient({
+  url,
+  storage: opfsStorage({ worker: new Worker(new URL("./ember-offline.worker.ts", import.meta.url), { type: "module" }) }),
+  optimisticUpdates: { "messages:send": addMessage },
+});
+```
+
+Queued mutations are bound to the issuing identity (JWT subject): signing out pauses the queue, signing back in as the same user replays it, and signing in as a different user drops it (`identity_changed`). Call `client.discardPending()` to clear the queue manually (e.g. on sign-out from a shared device). See [docs/design/contracts.md](docs/design/contracts.md) ("Offline").
+
+### End-to-End Encryption (optional)
+
+Mark tables with `.e2ee({ mode: "required" | "optional", fields, scope })` and plug `@freecorps/ember-e2ee/client` into `EmberClient({ plugins })`. Your app reads and writes normal typed objects while the client plugin handles key verification, AEAD sealing, and blind indexes — the server never sees plaintext keys or the plaintext of sealed fields. An `optional` table can also hold plaintext documents, which the server stores unencrypted; use `mode: "required"` to reject plaintext writes. File bytes are sealed separately with `uploadEncryptedFile` (`@freecorps/ember-e2ee/files`) before they reach R2, and full-text search over decrypted documents comes from `@freecorps/ember-e2ee/search` (`searchIndexer` + `memoryFtsWorker`), alongside the plugin.
+
+See [`packages/e2ee/README.md`](packages/e2ee/README.md), [`examples/e2ee`](examples/e2ee), and [docs/design/e2ee.md](docs/design/e2ee.md).
+
+### Coming from Convex
+
+Ember provides both a **code codemod** and a **data importer** to migrate existing Convex apps:
+
+- **Code migration**: `ember migrate convex` rewrites a `convex/` directory to Ember (`schema.ts`, functions, triggers, middleware) — see [docs/migrate-from-convex.md](docs/migrate-from-convex.md).
+- **Data migration**: `ember import convex` imports Convex snapshot ZIPs (including file storage) directly into Ember shards while preserving `_id`, `_creationTime`, and storage IDs.
+
+```ts
+// ember/import.config.ts
 import { defineImport } from "@freecorps/ember-server";
 export default defineImport({
   route: (table, doc) => (table === "organizations" ? `org:${doc._id}` : `org:${doc.organizationId}`),
@@ -96,63 +285,68 @@ export default defineImport({
 ```
 
 ```sh
-ember import convex snapshot.zip --dry-run          # read, route and validate; nothing is uploaded
-EMBER_ADMIN_TOKEN=... ember import convex snapshot.zip --env staging   # resumable; --strict, --only t1,t2
-ember import verify convex snapshot.zip --env staging                  # counts + hash per table and shard
+ember import convex snapshot.zip --dry-run
+EMBER_ADMIN_TOKEN=... ember import convex snapshot.zip --env staging
+ember import verify convex snapshot.zip --env staging
 CONVEX_DEPLOY_KEY=... EMBER_ADMIN_TOKEN=... ember import convex --from-deployment https://x.convex.cloud --env staging --watch
-                                                    # snapshot + deltas (deletes too) until the cutover
-EMBER_ADMIN_TOKEN=... ember export --out staging.zip --all --env prod     # the prod project's token
-EMBER_ADMIN_TOKEN=... ember import ember staging.zip --env staging        # the staging project's token
 ```
 
-Details (formats, guarantees, what is not imported) in `docs/design/contracts.md`, "Importar do Convex".
+Details on formats, delta streaming, and `ember export` / `ember import ember`: [docs/design/contracts.md](docs/design/contracts.md) ("Importing from Convex").
 
-## Offline-first (optional)
+### Secrets & Environment Variables
 
-`@freecorps/ember-offline` keeps the last server results and their rows on the device and runs the same
-`query()` definitions locally (same index ranges, filters, pagination, FTS5 search where SQLite is used) until
-the server answers. Local results re-render when replicated rows change; mutations made offline are queued and
-replayed with server-side dedup.
+Manage Worker secrets and plain vars with `ember env` (names starting with `EMBER_` are reserved by Ember):
 
-```ts
-import { opfsStorage } from "@freecorps/ember-offline/opfs";            // browsers: SQLite-Wasm on OPFS, in a Worker
-import { indexedDbStorage } from "@freecorps/ember-offline/indexeddb";   // browsers: IndexedDB
-import { expoSqliteStorage } from "@freecorps/ember-offline/expo-sqlite"; // React Native / Expo
-import { tinybaseStorage } from "@freecorps/ember-offline/tinybase";     // apps already on TinyBase
-import { coordinateTabs } from "@freecorps/ember-offline";               // one storage, many tabs
-
-// ember-offline.worker.ts
-import { serveOpfsStorage } from "@freecorps/ember-offline/opfs-worker";
-serveOpfsStorage({ name: "chat", schema, queries: { "messages:list": list, "messages:search": search }, sync });
-
-// app
-const client = new EmberClient({
-  url,
-  storage: opfsStorage({ worker: new Worker(new URL("./ember-offline.worker.ts", import.meta.url), { type: "module" }) }),
-  optimisticUpdates: { "messages:send": addMessage },
-});
+```sh
+ember env set STRIPE_KEY --env prod                     # hidden prompt (or pipe via stdin)
+ember env set STRIPE_KEY --from-env STRIPE_KEY          # CI: read from environment variable
+ember env list --env prod                               # list names only
+ember env get STRIPE_KEY --env prod                     # check status (--reveal prints value with EMBER_ADMIN_TOKEN)
+ember env rm STRIPE_KEY --env prod
+ember env set PUBLIC_URL https://app.example --var --env prod   # plain var stored in ember.json
 ```
 
-A queued mutation remembers who issued it (the token's subject) and only ever goes out as that identity: signed out
-it waits, the same identity signing back in sends it, and another identity signing in on the device drops it
-(`identity_changed`), so one person's queued sends never run as someone else. `client.discardPending()` drops the
-whole queue (each caller's promise rejects with `discarded`, optimistic effects roll back), e.g. on sign-out from a
-shared device.
+Secrets live on the `ember-<project>-<env>` Worker, take effect immediately, and persist across `ember deploy`. Locally, `ember dev` loads them from `.dev.vars` next to `ember.json`.
 
-Contract and limits: [docs/design/contracts.md](docs/design/contracts.md) ("Offline").
+---
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/PLAN.md](docs/PLAN.md) | Architecture blueprint, design decisions (D1–D12), roadmap, and Cloudflare limits |
+| [docs/design/contracts.md](docs/design/contracts.md) | Internal contracts across engine, runtime, WS protocol, auth, files, offline, components, and E2EE |
+| [docs/design/dx.md](docs/design/dx.md) | TypeScript DX, validators, middleware, error handling, codegen, and OpenAPI |
+| [docs/design/e2ee.md](docs/design/e2ee.md) | End-to-End Encryption threat model, cryptography, sigchains, Key Transparency, and migrations |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Measured performance benchmarks and improvements |
+| [docs/migrate-from-convex.md](docs/migrate-from-convex.md) | Guide for `ember migrate convex` |
+| [docs/RELEASING.md](docs/RELEASING.md) | Packaging, export conditions, and npm release process |
+| [docs/spikes/](docs/spikes) | Prototype evidence, Cloudflare production benchmarks, and E2EE overhead measurements |
+
+---
 
 ## Development
 
-Bun workspaces. Everything runs from the TypeScript sources: no build is needed for tests, typecheck
-or `ember dev` inside the repo (the `@freecorps/ember-source` export condition, see `AGENTS.md`).
+Ember is a Bun workspace monorepo. Everything runs directly from TypeScript sources via the `@freecorps/ember-source` export condition — no build step is required for tests, typechecking, or `ember dev` inside the repo (see [AGENTS.md](AGENTS.md)).
 
 ```sh
 bun install
-bun run check          # typecheck + all tests
-bun run build          # dist/ for every package (what npm gets)
-bun run verify:pack    # pack, install the tarballs in a temp project, run the CLI and type-check a sample app
+bun run check          # typecheck + lint:any + knip + scripts tests + all package & example tests
+bun run check:changed  # run checks only for changed workspaces
+bun run build          # compile dist/ for every package (what npm receives)
+bun run verify:pack    # pack tarballs, install in a temp project, run CLI & typecheck a sample app
 ```
 
-Releasing: [docs/RELEASING.md](docs/RELEASING.md).
+---
 
-License: MIT.
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or pull request.
+
+> **Language policy:** All GitHub issues, pull requests, commit messages, technical documentation, and code comments must be written in **English**. Localized versions of the top-level README (like [README.pt-BR.md](README.pt-BR.md)) are welcome as companion files.
+
+---
+
+## License
+
+[MIT](LICENSE)

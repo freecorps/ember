@@ -1,4 +1,4 @@
-// Resuming from a value the client already holds (contracts.md "Retomar do que o cliente tem"): the light snapshot
+// Resuming from a value the client already holds (contracts.md "Resuming from what the client holds"): the light snapshot
 // cache, a server-rendered value (`fetchForHydration` → `hydrate`), and their safety: a value stored under one
 // identity is never shown or resumed under another, nor with an expired or revoked token, nor after a restore (epoch).
 import { describe, expect, it } from "vitest";

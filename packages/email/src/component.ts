@@ -3209,7 +3209,7 @@ export const email = defineComponent({
   schema: emailSchema,
   config: configV,
   functions: { ...emailFunctions, dashboard: dashboardFunctions },
-  // The outbox's screen in the Ember Dashboard (contracts.md "Telas declarativas"). The component lives in its install
+  // The outbox's screen in the Ember Dashboard (contracts.md "Declarative screens"). The component lives in its install
   // shard (`config.shard`, default global:main): pick that shard.
   dashboard: {
     label: "Email",

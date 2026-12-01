@@ -1,6 +1,6 @@
 /**
  * A bound on the outbound `fetch` Better Auth and its plugins make inside the `Auth` Durable Object (contracts.md
- * "`fetch` de saída no DO `Auth`"). Better Auth has no fetch option of its own: core, plugins (`betterFetch`) and jose
+ * "Outbound `fetch` in the `Auth` DO"). Better Auth has no fetch option of its own: core, plugins (`betterFetch`) and jose
  * all call the global `fetch` at call time. So the global is wrapped (when `defineAuth`'s module is imported, before
  * auth.config.ts builds its clients, and again by `withFetchTimeout` if something replaced it since), and the wrapper only acts inside
  * `withFetchTimeout` (an `AsyncLocalStorage` scope the DO opens around Better Auth's init and every call into it):

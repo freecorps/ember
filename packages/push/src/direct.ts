@@ -5,7 +5,7 @@
  * text.
  *
  *   const devices = await ctx.runQuery(internal.push.devicesOf, { userIds });
- *   const r = await sendToDevices(devices, { title: "Ana Souza", body: "Re: orçamento", urgency: "high" }, {
+ *   const r = await sendToDevices(devices, { title: "Ana Souza", body: "Re: quote", urgency: "high" }, {
  *     apns: { keyId: env.APNS_KEY_ID, teamId: env.APNS_TEAM_ID, key: env.APNS_KEY, topic: "com.acme.mail" },
  *     fcm: { serviceAccount: env.FCM_SERVICE_ACCOUNT },
  *     encryption: "required",

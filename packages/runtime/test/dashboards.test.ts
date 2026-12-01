@@ -1,4 +1,4 @@
-// Declarative screens through the admin API (admin-api.ts, contracts.md "Telas declarativas"): the specs of the app
+// Declarative screens through the admin API (admin-api.ts, contracts.md "Declarative screens"): the specs of the app
 // and its components, and running only the functions a spec names — queries through `dashboards/query`, writes
 // through `dashboards/run` — with the function's validators checked first.
 import { SELF } from "cloudflare:test";

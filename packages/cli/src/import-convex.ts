@@ -1,5 +1,5 @@
 // `ember import convex <snapshot.zip>` and `ember import verify convex <snapshot.zip>` (PLAN §22 L4, contracts.md
-// "Importar do Convex"). The snapshot ZIP is streamed (never loaded whole): one JSON Lines entry per table
+// "Importing from Convex"). The snapshot ZIP is streamed (never loaded whole): one JSON Lines entry per table
 // (`<table>/documents.jsonl`), `_tables/documents.jsonl` (table numbers), `_storage/documents.jsonl` plus one entry
 // per stored file (`_storage/<id>`). Every document goes through the same pipeline on every run: Convex JSON →
 // Ember values (by the table's schema), `transform`, routing (`route`, or the parent's shard for `via` tables). The

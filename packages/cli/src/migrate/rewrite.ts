@@ -128,7 +128,7 @@ export class FileRewriter {
     const segs = this.a.chain(n);
     if (segs && segs[0] === "ctx" && segs[1] === "db" && ts.isPropertyAccessExpression(callee)) this.dbCall(n, callee, segs);
     if (segs && segs.join(".") === "ctx.storage.generateUploadUrl" && this.inSyncCode(n)) {
-      this.find(n, "review", "upload-url", "ctx.storage.generateUploadUrl() returns an upload ticket `{ url, headers, storageId, ... }` in Ember, not a URL string: the client uploads with the ticket (contracts.md \"Arquivos\")");
+      this.find(n, "review", "upload-url", "ctx.storage.generateUploadUrl() returns an upload ticket `{ url, headers, storageId, ... }` in Ember, not a URL string: the client uploads with the ticket (contracts.md \"Files\")");
     }
     if (segs && segs[0] === "ctx" && segs[1] === "vectorSearch") {
       this.find(n, "review", "vector-search", "ctx.vectorSearch(table, index, query) takes `{ vector | text, limit, filter }` in Ember (PLAN §6) and returns `{ _id, _score }` like Convex: check the filter form");

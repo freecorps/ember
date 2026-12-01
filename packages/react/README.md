@@ -119,8 +119,8 @@ A preload the client refuses (read for another identity than the one signed in n
 - For TanStack Query, use `@freecorps/ember-react-query`; for Expo / React Native, `@freecorps/ember-react-native`
   (it re-exports these hooks).
 
-Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md) (in
-Portuguese), "Protocolo WS v1" and "Contrato das funções"; hook typing in
+Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md),
+"WS Protocol v1" and "Function contract"; hook typing in
 [`docs/design/dx.md`](https://github.com/freecorps/ember/blob/main/docs/design/dx.md). Examples:
 [`examples/chat`](https://github.com/freecorps/ember/tree/main/examples/chat),
 [`examples/todo`](https://github.com/freecorps/ember/tree/main/examples/todo).

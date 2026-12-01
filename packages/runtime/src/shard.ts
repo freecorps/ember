@@ -5113,7 +5113,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return state();
   }
 
-  // ------------------------------------------------------------------ import (admin: `ember import`, contracts "Importar do Convex")
+  // ------------------------------------------------------------------ import (admin: `ember import`, contracts "Importing from Convex")
 
   /** Runs an import step; a failure comes back as `{ ok: false }` (`ImportConflict`, `ValidationError`, ...). */
   private importOp<T>(shard: string, write: boolean, fn: () => T): FileResult<T> {

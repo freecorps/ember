@@ -1,4 +1,4 @@
-// Raw import (PLAN §22 L4, contracts.md "Importar do Convex"): documents written as they came, ids and
+// Raw import (PLAN §22 L4, contracts.md "Importing from Convex"): documents written as they came, ids and
 // `_creationTime` included, into tables pinned to classic storage. Admin only (the runtime's import endpoint); it
 // bypasses the per-transaction limits, triggers (L2) and rate limits, but validates every document against the
 // schema. Derived state is rebuilt by `finish()`: aggregates and external indexes are re-staged (the alarm's backfill
