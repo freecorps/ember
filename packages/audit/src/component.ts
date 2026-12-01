@@ -543,9 +543,16 @@ async function scrubOne(ctx: ActCtx, bucket: R2BucketLike, key: string, table: s
       // Any other archive this scrub visits: its batch row is compared with the object (one read in the shard that
       // archived it) and settled when they differ (CodeRabbit, #207). A scrub that stopped between its R2 write and
       // its settle, or a settle another scrub overwrote meanwhile, is repaired by the next pass, no marker needed.
+      // Best effort (CodeRabbit, #207): this archive needs no purge, so its shard being out of reach never stops the scrub
+      // of the next ones; the check is reported (`unreconciled`) and done again by the next scrub.
       else if (meta.batch && meta.shard) {
-        const row = (await (meta.shard === ctx.shard ? ctx : ctx.onShard(meta.shard)).runQuery(batchInfoRef, { batch: meta.batch })) as { count: number; bytes?: number } | null;
-        if (row && (row.count !== before.length || row.bytes !== raw.byteLength)) await settle();
+        try {
+          const row = (await (meta.shard === ctx.shard ? ctx : ctx.onShard(meta.shard)).runQuery(batchInfoRef, { batch: meta.batch })) as { count: number; bytes?: number } | null;
+          if (row && (row.count !== before.length || row.bytes !== raw.byteLength)) await settle();
+        } catch (e) {
+          console.error(`audit: the batch row of archive ${key} (shard ${meta.shard}) could not be checked; the next scrub checks it again`, e);
+          return { changed: 0, rewritten: false, removed: false, unreconciled: true };
+        }
       }
       return { changed: 0, rewritten: false, removed: false };
     }

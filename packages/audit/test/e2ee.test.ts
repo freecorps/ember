@@ -1071,6 +1071,29 @@ describe("purge on migration: redactTable / scrubArchives / Audit.purgeTable", (
     expect(await row()).toMatchObject({ count: 3, bytes: live().size });
   });
 
+  test("#207: an archive needing no purge whose shard is out of reach never stops the scrub of the others (reported unreconciled)", async () => {
+    const { ember, bucket } = purgeSetup();
+    const internalOn = (shard: string, name: string, args: unknown = {}) =>
+      (ember as unknown as { _action(n: string, a: unknown, s: string): Promise<unknown> })._action(`@audit/lib:${name}`, args, shard);
+    // An archive of org:acme with no `mail` row (first key), then one of global:main with one (second key).
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "other", docId: "o1", secret: "KEEP-AWAY" }, { shard: "org:acme" });
+    await ember.advance(2 * DAY);
+    await internalOn("org:acme", "archive");
+    await ember.mutation(unsafeRef<"mutation">("hist:write"), { table: "mail", docId: "m1", secret: "S-REACHED" });
+    await ember.advance(2 * DAY);
+    await internalOn("global:main", "archive");
+    expect(bucket.objects.size).toBe(2);
+    // org:acme is out of reach: every read of its batch rows fails.
+    const driver = (ember.engine("org:acme") as unknown as { driver: { exec(sql: string): unknown } }).driver;
+    const table = ((driver.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%batches'`) as { rows: Array<{ name: string }> }).rows[0]!).name;
+    driver.exec(`DROP TABLE "${table}"`);
+    const r = (await internalOn("global:main", "scrubArchives", { table: "mail", mode: "redact", fields: ["title"] })) as { rewritten: number; unreconciled: number; done: boolean };
+    expect(r).toMatchObject({ rewritten: 1, unreconciled: 1, done: true });
+    const all = await Promise.all([...bucket.objects.values()].map((o) => gunzipNdjson(o.body)));
+    expect(encodeJson(all)).not.toContain("S-REACHED");
+    expect(encodeJson(all)).toContain("KEEP-AWAY");
+  });
+
   test("#207: scrubArchives updates the origin shard's batch row via archive shard metadata", async () => {
     const { ember, bucket } = purgeSetup();
     const internalOn = (shard: string, name: string, args: unknown = {}) =>
