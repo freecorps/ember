@@ -1,6 +1,7 @@
 // Inputs generated in Node, once, into .tmp/fixtures (git-ignored): XLSX (shared strings, as Excel writes them),
-// CSV, PDF and ZIP of a given size.
-import { createWriteStream, mkdirSync, writeFileSync } from "node:fs";
+// CSV, PDF and ZIP of a given size, and a TrueType font for @pdf-lib/fontkit.
+import { copyFileSync, createWriteStream, mkdirSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { once } from "node:events";
 import ExcelJS from "exceljs";
@@ -65,4 +66,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const t0 = performance.now();
   const name = await { xlsx: ensureXlsx, csv: ensureCsv, pdf: ensurePdf, zip: ensureZip }[kind](Number(n));
   console.log(name, Math.round(performance.now() - t0), "ms");
+}
+
+// LiberationSans-Regular.ttf ships inside pdfjs-dist (already a dependency), so the font case needs no system font.
+export function ensureFont() {
+  const name = "font.ttf";
+  if (hasFixture(name)) return name;
+  const pdfjs = createRequire(import.meta.url).resolve("pdfjs-dist/package.json");
+  copyFileSync(join(pdfjs, "..", "standard_fonts", "LiberationSans-Regular.ttf"), join(FIXTURES, name));
+  return name;
 }

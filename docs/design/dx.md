@@ -300,7 +300,7 @@ export const orgMutation = authed.use({
   handler: (ctx, { orgId }) => {
     const member = membership(ctx, orgId);
     if (!member) throw errors.Forbidden({});
-    return { ctx: { org: member.org }, onSuccess: (ctx) => flushAccumulators(ctx) };   // groceryops's "accumulators"
+    return { ctx: { org: member.org }, onSuccess: (ctx) => flushAccumulators(ctx) };   // e.g. totals accumulated by the handler, written once before commit
   },
 });
 

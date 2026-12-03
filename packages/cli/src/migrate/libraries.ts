@@ -184,7 +184,7 @@ export const LIBRARIES: { version: number; runtime: { compatibilityDate: string;
     },
     "pdf-lib": {
       "verdict": "works",
-      "note": "Generate ~2,000 pages of text (OOM at 2,500); load + stamp 5,000 pages. Standard fonts; custom fonts need @pdf-lib/fontkit (not measured).",
+      "note": "Generate ~2,000 pages of text (OOM at 2,500); load + stamp 5,000 pages. Standard fonts; custom fonts through @pdf-lib/fontkit (tested, see that entry).",
       "evidence": "tested"
     },
     "pdfjs-dist": {
@@ -264,6 +264,41 @@ export const LIBRARIES: { version: number; runtime: { compatibilityDate: string;
     "exceljs/lib/exceljs.nodejs.js": {
       "verdict": "partial",
       "note": "exceljs' Node entry (streaming API): see `exceljs`.",
+      "evidence": "tested"
+    },
+    "ai": {
+      "verdict": "works",
+      "note": "AI SDK v7 (7.0.187): generateText and streamText with zod tools through @ai-sdk/openai (Responses and chat), @ai-sdk/anthropic and @openrouter/ai-sdk-provider against fake upstreams; bundle ~2.5 MiB.",
+      "evidence": "tested"
+    },
+    "@ai-sdk/openai": {
+      "verdict": "works",
+      "note": "4.0.127: `createOpenAI()(model)` (Responses API) and `.chat(model)`, generate + stream; see `ai`.",
+      "evidence": "tested"
+    },
+    "@ai-sdk/anthropic": {
+      "verdict": "works",
+      "note": "4.0.113: generate + stream; see `ai`.",
+      "evidence": "tested"
+    },
+    "@openrouter/ai-sdk-provider": {
+      "verdict": "works",
+      "note": "3.1.0: `.chat(model)` generate + stream; see `ai`.",
+      "evidence": "tested"
+    },
+    "better-auth": {
+      "verdict": "works",
+      "note": "1.7.28 with the organization plugin and its built-in memory adapter: sign up, sign in, create organization, get session (77 ms, +38 MB). Use 1.7.7 or later: 1.6.x has advisories (GHSA-965c-763c-88jm, critical). In Ember, Better Auth belongs in the Auth DO (PLAN §9); with 1.6.35, a static import of `better-auth/adapters/memory` was left uninitialised by esbuild's lazy ESM wrapper in this bundle (omit `database` instead).",
+      "evidence": "tested"
+    },
+    "zod": {
+      "verdict": "works",
+      "note": "4.6.7: parse, issues and `z.toJSONSchema`; workerd blocks `new Function`, so zod uses its non-JIT path (100k objects parsed in 39 ms).",
+      "evidence": "tested"
+    },
+    "@pdf-lib/fontkit": {
+      "verdict": "works",
+      "note": "1.1.1 with pdf-lib: embeds a TrueType font (LiberationSans) with and without subsetting; ~1,500 pages with the embedded font in 2 s, +168 MB RSS (OOM at 2,000): split long documents.",
       "evidence": "tested"
     }
   }

@@ -7,9 +7,15 @@
     "bench": "node run.mjs"
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.107",
+    "@ai-sdk/openai": "^4.0.122",
     "@anthropic-ai/sdk": "^1.8.0",
     "@aws-sdk/client-s3": "^3.1169.0",
     "@aws-sdk/s3-request-presigner": "^3.1169.0",
+    "@openrouter/ai-sdk-provider": "^3.1.0",
+    "@pdf-lib/fontkit": "^1.1.1",
+    "ai": "^7.0.181",
+    "better-auth": "1.7.28",
     "exceljs": "^4.4.0",
     "fflate": "^0.8.3",
     "jszip": "^3.10.2",
@@ -18,7 +24,8 @@
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.5.438",
     "sheetjs": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
-    "stripe": "^23.1.0"
+    "stripe": "^23.1.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
