@@ -57,7 +57,17 @@ async function fakeUpstream(req) {
     if (req.method === "PUT") return new Response("", { headers: { etag: '"abc123"' } });
     return new Response("hello", { headers: { "content-type": "text/plain", etag: '"abc123"', "content-length": "5" } });
   }
-  if (url.host === "api.openai.com") {
+  if (url.host === "api.openai.com" && url.pathname.endsWith("/responses")) {
+    // Minimal Responses API (the AI SDK's default for `createOpenAI()(model)`).
+    const item = { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "hello", annotations: [] }] };
+    const resp = { id: "resp_1", object: "response", created_at: 1, model: "gpt-x", status: "completed", output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } };
+    if (JSON.parse(body).stream) {
+      const ev = (d) => `data: ${JSON.stringify(d)}\n\n`;
+      return sse([ev({ type: "response.created", response: { ...resp, status: "in_progress", output: [] } }), ev({ type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } }), ev({ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: "hel" }), ev({ type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: "lo" }), ev({ type: "response.output_item.done", output_index: 0, item }), ev({ type: "response.completed", response: resp })]);
+    }
+    return json(resp);
+  }
+  if (url.host === "api.openai.com" || url.host === "openrouter.ai") {
     if (JSON.parse(body).stream) return sse(['data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"he"}}]}\n\n', 'data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"llo"}}]}\n\n', "data: [DONE]\n\n"]);
     return json({ id: "c", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "hello" }, finish_reason: "stop" }] });
   }
