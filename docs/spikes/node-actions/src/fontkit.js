@@ -1,5 +1,5 @@
-// pdf-lib + @pdf-lib/fontkit: embed a TrueType font (fixture `font.ttf`, a local system font copied into .tmp, not
-// committed), with and without subsetting, and render N pages.
+// pdf-lib + @pdf-lib/fontkit: embed a TrueType font (fixture `font.ttf`: LiberationSans-Regular from pdfjs-dist,
+// copied into .tmp by fixtures.mjs `ensureFont`), with and without subsetting, and render N pages.
 import { PDFDocument } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import { bytesOf, serve } from "./_serve.js";

@@ -275,7 +275,7 @@
     },
     "better-auth": {
       "verdict": "works",
-      "note": "1.6.35 with the organization plugin and its built-in memory adapter: sign up, sign in, create organization, get session (76 ms, +37 MB). In Ember, Better Auth belongs in the Auth DO (PLAN §9); a static import of `better-auth/adapters/memory` was left uninitialised by esbuild's lazy ESM wrapper in this bundle (omit `database` instead).",
+      "note": "1.7.28 with the organization plugin and its built-in memory adapter: sign up, sign in, create organization, get session (77 ms, +38 MB). Use 1.7.7 or later: 1.6.x has advisories (GHSA-965c-763c-88jm, critical). In Ember, Better Auth belongs in the Auth DO (PLAN §9); with 1.6.35, a static import of `better-auth/adapters/memory` was left uninitialised by esbuild's lazy ESM wrapper in this bundle (omit `database` instead).",
       "evidence": "tested"
     },
     "zod": {
@@ -285,7 +285,7 @@
     },
     "@pdf-lib/fontkit": {
       "verdict": "works",
-      "note": "1.1.1 with pdf-lib: embeds a TrueType font with and without subsetting; 2,000 pages with an embedded font in 7.7 s, +195 MB RSS (split long documents).",
+      "note": "1.1.1 with pdf-lib: embeds a TrueType font (LiberationSans) with and without subsetting; ~1,500 pages with the embedded font in 2 s, +168 MB RSS (OOM at 2,000): split long documents.",
       "evidence": "tested"
     }
   }

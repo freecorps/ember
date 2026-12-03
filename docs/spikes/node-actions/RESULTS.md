@@ -142,7 +142,7 @@ Verdict per library (✅ works, ⚠️ partial: size limit or caveat, ❌ no). S
 | SheetJS `xlsx` 0.18.5 (npm), **not recommended (advisories)** | ✅ | ⚠️ | read ~35k (OOM at 40k), measured before it was removed from the spike | 0.18.x, the last on npm, has GHSA-4r6h-8v6p-xvw6 (prototype pollution) and GHSA-5pgg-2g8v-p4x9 (ReDoS): use 0.20.x from cdn.sheetjs.com |
 | SheetJS 0.20.3 (cdn.sheetjs.com) | ✅ | ⚠️ | read ~35k, `dense: true` ~45k (OOM at 50k); write ~25k (OOM at 30k) | no streaming XLSX reader in SheetJS |
 | papaparse | ✅ | ✅ | whole string ~100k (OOM at 150k); **streaming flat: 1M rows in 4.2 s, +45 MB** | stream (recipe §5) |
-| pdf-lib | ✅ | ✅ | generate ~2,000 text pages (OOM at 2,500); load + stamp 5,000 pages OK | split documents; custom fonts (fontkit) not measured |
+| pdf-lib | ✅ | ✅ | generate ~2,000 text pages (OOM at 2,500); load + stamp 5,000 pages OK | split documents; with a custom TrueType font (@pdf-lib/fontkit) ~1,500 pages (OOM at 2,000), subset or not |
 | pdfjs-dist (text) | ✅ | ⚠️ | ~4,500 pages (OOM at 5,000), ~0.7 ms/page; needs the in-thread worker + `isEvalSupported: false` | no rendering to images (no canvas): Browser Rendering |
 | jszip | ✅ after fix | ⚠️ | zip ~4,000 × 10 KB files (OOM at 4,500); unzip 20,000 OK; **wall time 6–30x Node** (timer yields per entry; CPU 3–4x Node) | fflate |
 | fflate | ✅ | ✅ | zip/unzip 200 MB in memory pass the heap cap (data in `Uint8Array`s, 🌐); streaming `Unzip` flat (+108 MB at 200 MB of entries) | stream for big archives |
@@ -320,6 +320,30 @@ Threshold: fits at 2,000, OOM at 2,500 (* = bisection point).
 | 100 | ✅ | 54 ms | 0.09 s | 17 MB | 51 ms | 72 MB |
 | 1,000 | ✅ | 321 ms | 0.34 s | 91 MB | 334 ms | 204 MB |
 | 5,000 | ✅ | 1.7 s | 1.3 s | 180 MB | 1.7 s | 457 MB |
+
+#### fontkit.embed  (bundle 2140 KiB, gzip 618 KiB)
+
+| n | workerd (heap ≤128 MB) | wall | CPU | RSS growth | Node wall | Node RSS growth |
+|---:|---|---:|---:|---:|---:|---:|
+| 10 | ✅ | 48 ms | 0.09 s | 8 MB | 50 ms | 56 MB |
+| 100 | ✅ | 150 ms | 0.28 s | 33 MB | 170 ms | 118 MB |
+| 1,000 | ✅ | 1.3 s | 1.6 s | 139 MB | 1.3 s | 361 MB |
+| 1,500* | ✅ | 2.0 s | 2.25 s | 168 MB |  |  |
+| 2,000 | ❌ OOM | 2.6 s | — s | 123 MB | 2.6 s | 492 MB |
+
+Threshold: fits at 1,500, OOM at 2,000 (* = bisection point).
+
+#### fontkit.subset  (bundle 2140 KiB, gzip 618 KiB)
+
+| n | workerd (heap ≤128 MB) | wall | CPU | RSS growth | Node wall | Node RSS growth |
+|---:|---|---:|---:|---:|---:|---:|
+| 10 | ✅ | 40 ms | 0.09 s | 8 MB | 40 ms | 56 MB |
+| 100 | ✅ | 150 ms | 0.27 s | 40 MB | 163 ms | 118 MB |
+| 1,000 | ✅ | 1.3 s | 1.6 s | 134 MB | 1.4 s | 349 MB |
+| 1,500* | ✅ | 2.1 s | 2.4 s | 169 MB |  |  |
+| 2,000 | ❌ OOM | 2.7 s | — s | 121 MB | 2.6 s | 481 MB |
+
+The same text with LiberationSans-Regular (the TrueType font pdfjs-dist ships, copied into `.tmp/fixtures/font.ttf` by `ensureFont` in `fixtures.mjs`) embedded through `doc.registerFontkit(fontkit)`. Subsetting changes neither memory nor time here, since every page draws the same glyphs. Reproduce: `node run.mjs --only fontkit`.
 
 #### pdfjs.text  (bundle 3358 KiB, gzip 706 KiB)
 

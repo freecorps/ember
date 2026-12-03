@@ -4,7 +4,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { HERE, build, runInNode, runInWorkerd } from "./harness.mjs";
-import { ensureCsv, ensurePdf, ensureXlsx, ensureZip } from "./fixtures.mjs";
+import { ensureCsv, ensureFont, ensurePdf, ensureXlsx, ensureZip } from "./fixtures.mjs";
 
 const args = process.argv.slice(2);
 const only = args.includes("--only") ? args[args.indexOf("--only") + 1] : null;
@@ -21,6 +21,7 @@ const inputs = {
   rows: async (n) => ({ params: { rows: n } }),
   pages: async (n) => ({ params: { pages: n } }),
   files: async (n) => ({ params: { files: n } }),
+  fontPages: async (n) => ({ fixture: ensureFont(), params: { pages: n } }),
 };
 const CASES = [
   { id: "exceljs.read", entry: "exceljs", w: "read", input: "xlsx", sizes: XL },
@@ -35,6 +36,8 @@ const CASES = [
   { id: "papaparse.stream", entry: "papaparse", w: "stream", input: "csv", sizes: [10_000, 100_000, 500_000, 1_000_000] },
   { id: "pdf-lib.generate", entry: "pdf-lib", w: "generate", input: "pages", sizes: [10, 100, 1000, 5000] },
   { id: "pdf-lib.stamp", entry: "pdf-lib", w: "stamp", input: "pdf", sizes: [100, 1000, 5000] },
+  { id: "fontkit.embed", entry: "fontkit", w: "full", input: "fontPages", sizes: [10, 100, 1000, 2000, 5000] },
+  { id: "fontkit.subset", entry: "fontkit", w: "subset", input: "fontPages", sizes: [10, 100, 1000, 2000, 5000] },
   { id: "pdfjs.text", entry: "pdfjs", w: "text", input: "pdf", sizes: [10, 100, 1000, 5000] },
   { id: "jszip.zip", entry: "zip", w: "jszipZip", input: "files", sizes: [1000, 5000, 20_000] },
   { id: "jszip.unzip", entry: "zip", w: "jszipUnzip", input: "zip", sizes: [1000, 5000, 20_000] },

@@ -1,4 +1,4 @@
-// better-auth 1.6.x constructed in a Worker the way a "use node" auth action builds it (organization plugin, memory
+// better-auth 1.7.x constructed in a Worker the way a "use node" auth action builds it (organization plugin, memory
 // adapter, i.e. no `database`: a static import of `better-auth/adapters/memory` is left uninitialised by esbuild's lazy
 // ESM wrapper in this bundle, see RESULTS): sign up, sign in, create an organization, read the session.
 import { betterAuth } from "better-auth";
