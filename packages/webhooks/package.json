@@ -1,6 +1,6 @@
 {
   "name": "@freecorps/ember-webhooks",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Outbound webhooks for Ember: Standard Webhooks signatures (HMAC-SHA256, secret rotation), retries with backoff and jitter, a circuit breaker per endpoint, a dead-letter state and replays; deliveries queued in the caller's transaction and sent by a bounded workpool.",
   "keywords": [
     "ember",

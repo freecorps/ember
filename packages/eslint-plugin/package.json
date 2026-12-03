@@ -1,6 +1,6 @@
 {
   "name": "@freecorps/eslint-plugin-ember",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "ESLint rules for Ember apps: typed function references, synchronous and deterministic queries and mutations, validated arguments, typed errors, handled mutation promises, no N+1 database calls.",
   "keywords": [
     "ember",

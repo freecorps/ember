@@ -190,7 +190,7 @@
     },
     "packages/agent": {
       "name": "@freecorps/ember-agent",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -223,7 +223,7 @@
     },
     "packages/analytics": {
       "name": "@freecorps/ember-analytics",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-rate-limit": "workspace:*",
         "@freecorps/ember-server": "workspace:*",
@@ -238,7 +238,7 @@
     },
     "packages/audit": {
       "name": "@freecorps/ember-audit",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -253,7 +253,7 @@
     },
     "packages/auth": {
       "name": "@freecorps/ember-auth",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@better-auth/api-key": "~1.7.28",
         "@better-auth/core": "~1.7.28",
@@ -281,7 +281,7 @@
     },
     "packages/cli": {
       "name": "@freecorps/ember-cli",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "bin": {
         "ember": "bin/ember.js",
       },
@@ -311,7 +311,7 @@
     },
     "packages/client": {
       "name": "@freecorps/ember-client",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-values": "workspace:*",
       },
@@ -325,14 +325,14 @@
     },
     "packages/dashboard-sdk": {
       "name": "@freecorps/ember-dashboard-sdk",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "devDependencies": {
         "esbuild": "0.28.2",
       },
     },
     "packages/e2ee": {
       "name": "@freecorps/ember-e2ee",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -377,7 +377,7 @@
     },
     "packages/email": {
       "name": "@freecorps/ember-email",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-dashboard-sdk": "workspace:*",
         "@freecorps/ember-rate-limit": "workspace:*",
@@ -397,7 +397,7 @@
     },
     "packages/eslint-plugin": {
       "name": "@freecorps/eslint-plugin-ember",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "devDependencies": {
         "@typescript-eslint/parser": "8.46.0",
       },
@@ -407,7 +407,7 @@
     },
     "packages/expo-push": {
       "name": "@freecorps/ember-expo-push",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@noble/ciphers": "^2.4.0",
         "@noble/curves": "^2.4.0",
@@ -436,7 +436,7 @@
     },
     "packages/expo-updates": {
       "name": "@freecorps/ember-expo-updates",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -451,7 +451,7 @@
     },
     "packages/flags": {
       "name": "@freecorps/ember-flags",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -481,7 +481,7 @@
     },
     "packages/migrations": {
       "name": "@freecorps/ember-migrations",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -489,7 +489,7 @@
     },
     "packages/offline": {
       "name": "@freecorps/ember-offline",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-client": "workspace:*",
         "@freecorps/ember-server": "workspace:*",
@@ -519,7 +519,7 @@
     },
     "packages/presence": {
       "name": "@freecorps/ember-presence",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-client": "workspace:*",
         "@freecorps/ember-server": "workspace:*",
@@ -548,7 +548,7 @@
     },
     "packages/push": {
       "name": "@freecorps/ember-push",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -562,7 +562,7 @@
     },
     "packages/rate-limit": {
       "name": "@freecorps/ember-rate-limit",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -570,7 +570,7 @@
     },
     "packages/react": {
       "name": "@freecorps/ember-react",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-client": "workspace:*",
       },
@@ -590,7 +590,7 @@
     },
     "packages/react-native": {
       "name": "@freecorps/ember-react-native",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-client": "workspace:*",
         "@freecorps/ember-react": "workspace:*",
@@ -627,7 +627,7 @@
     },
     "packages/react-query": {
       "name": "@freecorps/ember-react-query",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-client": "workspace:*",
       },
@@ -648,7 +648,7 @@
     },
     "packages/runtime": {
       "name": "@freecorps/ember-runtime",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -664,7 +664,7 @@
     },
     "packages/sentry": {
       "name": "@freecorps/ember-sentry",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-dashboard-sdk": "workspace:*",
         "@freecorps/ember-server": "workspace:*",
@@ -680,14 +680,14 @@
     },
     "packages/server": {
       "name": "@freecorps/ember-server",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-values": "workspace:*",
       },
     },
     "packages/testing": {
       "name": "@freecorps/ember-testing",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -695,14 +695,14 @@
     },
     "packages/values": {
       "name": "@freecorps/ember-values",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "devDependencies": {
         "fast-check": "^4",
       },
     },
     "packages/webhooks": {
       "name": "@freecorps/ember-webhooks",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -718,7 +718,7 @@
     },
     "packages/workflows": {
       "name": "@freecorps/ember-workflows",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",
@@ -726,7 +726,7 @@
     },
     "packages/workpool": {
       "name": "@freecorps/ember-workpool",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "dependencies": {
         "@freecorps/ember-server": "workspace:*",
         "@freecorps/ember-values": "workspace:*",

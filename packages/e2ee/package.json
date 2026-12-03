@@ -1,6 +1,6 @@
 {
   "name": "@freecorps/ember-e2ee",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "End-to-end encryption for Ember: AES-256-GCM envelopes bound to their document by a canonical AAD, HPKE key wrapping (X25519 and the post-quantum hybrid X-Wing / ML-KEM-768), hybrid Ed25519 + ML-DSA-65 signatures, scrypt and blind indexes. Pure JS + WebCrypto: Workers, browsers, Node and React Native.",
   "keywords": [
     "ember",

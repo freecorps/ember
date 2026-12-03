@@ -1,6 +1,6 @@
 {
   "name": "@freecorps/ember-presence",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Presence for Ember over the shard's ephemeral channels: who is online in a room, typing indicators and live cursors, broadcast in memory (no row written, no version); typed payloads with v.*, throttled cursors, React hooks.",
   "keywords": [
     "ember",

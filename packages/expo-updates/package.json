@@ -1,6 +1,6 @@
 {
   "name": "@freecorps/ember-expo-updates",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Self-hosted EAS Update for Ember: the Expo Updates protocol v1 (signed multipart manifests, rollouts, rollbacks, kill switch) served from the edge cache, assets in R2, and `ember expo publish`.",
   "keywords": [
     "ember",
