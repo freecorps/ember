@@ -1,6 +1,6 @@
 {
   "name": "@freecorps/ember-sentry",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Error tracking for Ember compatible with the Sentry Envelope API: a Queue consumer that groups events into issues, source maps symbolicated in pure JS, payloads in R2, time series in Analytics Engine, alerts.",
   "keywords": [
     "ember",

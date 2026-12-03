@@ -1,6 +1,6 @@
 {
   "name": "@freecorps/ember-audit",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Transactional audit log component for Ember: triggers write one audit row per audited write in the same transaction (changed fields only, redaction, size cap), app-level audit.log, paginated filtered listing, a retention cron that archives old rows to R2 as gzip NDJSON in idempotent batches, and a dashboard screen.",
   "keywords": [
     "ember",

@@ -1,6 +1,6 @@
 {
   "name": "@freecorps/ember-analytics",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Product analytics component for Ember on Cloudflare: events go to Workers Analytics Engine (one data point each, no Durable Object write), an HTTP ingest route with caps and optional rate limiting, an optional gzip NDJSON archive in R2, counts, funnels and retention through the Analytics Engine SQL API (cached), a tiny batching browser client and a dashboard screen.",
   "keywords": [
     "ember",

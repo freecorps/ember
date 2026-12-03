@@ -1,6 +1,6 @@
 {
   "name": "@freecorps/ember-flags",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Feature flags and remote config for Ember: a .replicated() table written in global:main and evaluated with no round trip in every shard; targeting rules, deterministic percentage rollouts, a pure evaluator for clients and useFlag for React.",
   "keywords": [
     "ember",

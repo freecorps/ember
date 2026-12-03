@@ -1,6 +1,6 @@
 {
   "name": "@freecorps/ember-dashboard-sdk",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "SDK for pages embedded in the Ember Dashboard (a component's or app's `embed` block): run the functions the block allows over postMessage, every write confirmed in the dashboard; the dashboard's theme as CSS variables. Zero dependencies, browser-only.",
   "keywords": [
     "ember",
