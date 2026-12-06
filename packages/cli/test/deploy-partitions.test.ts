@@ -1,10 +1,11 @@
 // Issue #219 (slice 219a): `ember deploy` creates the actions queue (closing the "must exist" gap) and the partition
 // queues `-act-<i>` / `-idx-<i>` with their consumers from ember.json `queues.partitions`, idempotently (a second
 // deploy makes 0 Cloudflare writes to queues); a shrink keeps removed partitions consumed and deletes each one only
-// once no version the active deployment serves binds it, that deployment is an hour old and the Queues API reports it
-// empty; the account's queue limit is checked before creating; `ember destroy` deletes every partition. Against the
-// fake Cloudflare account (with versions and deployments as the API keeps them), counting requests. "Review round 1"
-// (PR #272, C1–C14) tests are marked with their decision.
+// once no version the active deployment serves binds it, the deployment that stopped binding it went live an hour
+// before (Cloudflare's clock) and the Queues API reports it empty; the account's queue limit is checked before
+// creating; `ember destroy` deletes every partition. Against the fake Cloudflare account (with versions and
+// deployments as the API keeps them), counting requests. "Review round 1" (PR #272, C1–C14) and "Review round 2"
+// (H1–H8) tests are marked with their decision.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -73,7 +74,11 @@ const names = (cf: Fake) => [...cf.queues.keys()].sort();
 const actions = (p: number) => ({ resources: { actions: true }, queues: { partitions: p } });
 const HOUR = 60 * 60_000;
 /** Past the delete gate: the active deployment is an hour (and a minute) old. */
-const later = (cf: Fake) => cf.ageDeployment(W, HOUR + 60_000);
+const later = (cf: Fake) => cf.ageDeployments(W, HOUR + 60_000);
+/** A deployment gate (unit tests of prune): the live deployment is this deploy's, and every partition unbound for `age`. */
+const gateAt = (age: number | undefined) => async () => ({ live: true as const, unboundFor: async () => age });
+const failing = (status: number, message: string) => new Response(JSON.stringify({ success: false, errors: [{ code: 10000, message }], result: null }), { status });
+const answer = (result: unknown) => new Response(JSON.stringify({ success: true, errors: [], result }), { status: 200 });
 const drainingVar = (cf: Fake) => lastUpload(cf).find((b) => b.name === "EMBER_QUEUE_DRAINING")?.text;
 const opts = (log: (l: string) => void = () => {}) => ({ worker: W, liveQueues: async () => null, log });
 
@@ -364,13 +369,13 @@ describe("deploy: P > 1", () => {
     // Back to back: unbound and empty, but too soon after the shrink.
     const soon = await run(cf, repo(actions(2)));
     expect(soon.queues?.deleted).toEqual([]);
-    expect(soon.queues?.kept).toEqual([{ queue: "ember-chat-prod-act-2", reason: "too soon after the shrink (the live deployment is 0 min old; it is deleted once that is 60 min)" }]);
+    expect(soon.queues?.kept).toEqual([{ queue: "ember-chat-prod-act-2", reason: "too soon after the shrink (the deployment that stopped binding it went live 0 min before this deploy's, by Cloudflare's clock; it is deleted once that is 60 min)" }]);
     expect(cf.queues.has("ember-chat-prod-act-2")).toBe(true);
     expect(PARTITION_DELETE_GRACE_MS).toBe(HOUR);
-    // 59 minutes: still kept (the deploy above made a new deployment; age that one).
-    cf.ageDeployment(W, 59 * 60_000);
+    // 59 minutes later: still kept.
+    cf.ageDeployments(W, 59 * 60_000);
     expect((await run(cf, repo(actions(2)))).queues?.kept[0]!.reason).toMatch(/too soon after the shrink/);
-    cf.ageDeployment(W, HOUR);
+    cf.ageDeployments(W, HOUR);
     expect((await run(cf, repo(actions(2)))).queues?.deleted).toEqual(["ember-chat-prod-act-2"]);
   });
 
@@ -379,8 +384,8 @@ describe("deploy: P > 1", () => {
     await run(cf, repo(actions(2)));
     const state = await ensurePartitionQueues(cf.client, "chat", "prod", { partitions: 1, actions: true, indexing: false }, opts());
     expect(state.removed.map((q) => q.name)).toEqual(["ember-chat-prod-act-1"]);
-    const r = await prunePartitionQueues(cf.client, W, state, { gradual: false, deployedAt: undefined }, () => {});
-    expect(r).toEqual({ deleted: [], kept: [{ queue: "ember-chat-prod-act-1", reason: "the live deployment's age is unknown; it is deleted once that deployment is 60 min old" }] });
+    const r = await prunePartitionQueues(cf.client, W, state, { gradual: false, gate: gateAt(undefined) }, () => {});
+    expect(r).toEqual({ deleted: [], kept: [{ queue: "ember-chat-prod-act-1", reason: "the age of the deployment that stopped binding it is unknown (no created_on); it is deleted once that deployment went live 60 min before a deploy" }] });
   });
 
   it("C4: an environment that stops managing queues still drains and deletes its partitions (live bindings, then EMBER_QUEUE_DRAINING)", async () => {
@@ -539,7 +544,7 @@ describe("deploy: P > 1", () => {
     // The external indexes leave the schema: the partitions are removed, and deleted once unbound and empty.
     const gone = await ensurePartitionQueues(cf.client, "chat", "prod", { partitions: 3, actions: false, indexing: false }, { ...opts(), liveQueues: async () => new Set() });
     expect(gone.removed.map((q) => q.name)).toEqual(["ember-chat-prod-idx-1", "ember-chat-prod-idx-2"]);
-    expect((await prunePartitionQueues(cf.client, W, gone, { gradual: false, deployedAt: Date.now() - PARTITION_DELETE_GRACE_MS }, () => {})).deleted).toEqual(["ember-chat-prod-idx-1", "ember-chat-prod-idx-2"]);
+    expect((await prunePartitionQueues(cf.client, W, gone, { gradual: false, gate: gateAt(PARTITION_DELETE_GRACE_MS) }, () => {})).deleted).toEqual(["ember-chat-prod-idx-1", "ember-chat-prod-idx-2"]);
     expect(cf.queues.size).toBe(0);
   });
 
@@ -547,8 +552,8 @@ describe("deploy: P > 1", () => {
     const cf = fake();
     const state = await ensurePartitionQueues(cf.client, "chat", "prod", { partitions: 2, actions: true, indexing: false }, opts());
     const removed = { ...state, desired: [], removed: state.desired.filter((q) => q.index > 0), stillBound: new Set<string>() };
-    const failing = { ...cf.client, request: async (m: string, p: string, b?: unknown) => (p.endsWith("/metrics") ? { status: 403, success: false, result: null, errors: [{ code: 10000, message: "no" }] } : cf.client.request(m, p, b)), call: cf.client.call.bind(cf.client) } as typeof cf.client;
-    const r = await prunePartitionQueues(failing, W, removed, { gradual: false, deployedAt: 0 }, () => {});
+    const failingMetrics = { ...cf.client, request: async (m: string, p: string, b?: unknown) => (p.endsWith("/metrics") ? { status: 403, success: false, result: null, errors: [{ code: 10000, message: "no" }] } : cf.client.request(m, p, b)), call: cf.client.call.bind(cf.client) } as typeof cf.client;
+    const r = await prunePartitionQueues(failingMetrics, W, removed, { gradual: false, gate: gateAt(PARTITION_DELETE_GRACE_MS) }, () => {});
     expect(r).toEqual({ deleted: [], kept: [{ queue: "ember-chat-prod-act-1", reason: "its backlog could not be read (403)" }] });
   });
 
@@ -558,6 +563,171 @@ describe("deploy: P > 1", () => {
     expect(r.plan.steps.find((s) => s.kind === "queue-partitions")).toEqual({ kind: "queue-partitions", partitions: 3, queues: ["ember-chat-prod-actions", "ember-chat-prod-act-1", "ember-chat-prod-act-2"] });
     expect(r.lines.join("\n")).toContain("ensure job queues (partitions 3): ember-chat-prod-actions, ember-chat-prod-act-1, ember-chat-prod-act-2");
     expect(queueCalls(cf)).toEqual([]);
+  });
+});
+
+describe("review round 2 (H1–H8)", () => {
+  /** A deploy whose fetch answers `path` (matched on the URL) with `respond`, everything else from the fake. */
+  const intercept = (cf: Fake, match: (url: string, method: string) => boolean, respond: () => Response | Promise<Response>) =>
+    (async (input: string | URL | Request, init?: RequestInit) => (match(String(input), init?.method ?? "GET") ? respond() : cf.fetchImpl(input, init))) as typeof fetch;
+  const liveVersion = (cf: Fake) => cf.deployments.get(W)!.versions[0]!.version_id;
+  /** Shrunk 3 → 2 and an hour later: act-2 is unbound, empty and old enough; only the case under test keeps it. */
+  const shrunk = async () => {
+    const cf = fake();
+    await run(cf, repo(actions(3)));
+    await run(cf, repo(actions(2)));
+    later(cf);
+    return cf;
+  };
+
+  it("H1: a failed live-version read in an environment that manages no queues still runs the step: every removed partition is kept and EMBER_QUEUE_DRAINING stays", async () => {
+    const cf = fake();
+    await run(cf, repo(actions(4)));
+    await run(cf, repo());
+    expect(drainingVar(cf)).toBe("act-1,act-2,act-3");
+    later(cf);
+    const live = liveVersion(cf);
+    const r = await run(cf, repo(), { fetch: intercept(cf, (u, m) => m === "GET" && u.endsWith(`/versions/${live}`), () => failing(403, "Authentication error")) });
+    expect(r.lines.join("\n")).toContain(`warning: the live version of ${W} could not be read`);
+    expect(r.queues?.deleted).toEqual([]);
+    expect(r.queues?.kept.map((k) => k.queue)).toEqual(["ember-chat-prod-act-1", "ember-chat-prod-act-2", "ember-chat-prod-act-3"]);
+    expect(r.queues?.kept[0]!.reason).toMatch(/a live version still sends to it/);
+    // The marker went up again with the new version, so the next deploy (the read working) still finds and deletes them.
+    expect(drainingVar(cf)).toBe("act-1,act-2,act-3");
+    later(cf);
+    expect((await run(cf, repo())).queues?.deleted).toEqual(["ember-chat-prod-act-1", "ember-chat-prod-act-2", "ember-chat-prod-act-3"]);
+  });
+
+  it("H3: the hour is measured on Cloudflare's clock (created_on), never the host's", async () => {
+    // Cloudflare's clock 2 h behind the host's: right after the shrink is still right after it.
+    const behind = fake();
+    behind.clock.now = () => Date.now() - 2 * HOUR;
+    await run(behind, repo(actions(3)));
+    await run(behind, repo(actions(2)));
+    const soon = await run(behind, repo(actions(2)));
+    expect(soon.queues?.deleted).toEqual([]);
+    expect(soon.queues?.kept[0]!.reason).toMatch(/^too soon after the shrink \(the deployment that stopped binding it went live 0 min before this deploy's, by Cloudflare's clock/);
+    // 2 h ahead: an hour later (on Cloudflare's clock) is an hour later.
+    const ahead = fake();
+    ahead.clock.now = () => Date.now() + 2 * HOUR;
+    await run(ahead, repo(actions(3)));
+    await run(ahead, repo(actions(2)));
+    later(ahead);
+    expect((await run(ahead, repo(actions(2)))).queues?.deleted).toEqual(["ember-chat-prod-act-2"]);
+  });
+
+  it("H3: the age is the deployment that stopped binding the partition's, not the latest one's: deploys less than an hour apart still delete it", async () => {
+    const cf = fake();
+    await run(cf, repo(actions(3)));
+    await run(cf, repo(actions(2)));
+    cf.ageDeployments(W, 40 * 60_000);
+    expect((await run(cf, repo(actions(2)))).queues?.kept[0]!.reason).toMatch(/went live 40 min before this deploy's/);
+    cf.ageDeployments(W, 40 * 60_000);
+    // The shrink went live 80 min ago, the deploy before this one 40 min ago.
+    expect((await run(cf, repo(actions(2)))).queues?.deleted).toEqual(["ember-chat-prod-act-2"]);
+  });
+
+  it("H3: a deployment that binds the partition ends the walk (a rollback past the shrink starts the hour again)", async () => {
+    const cf = fake();
+    await run(cf, repo(actions(3)));
+    const before = liveVersion(cf);
+    await run(cf, repo(actions(2)));
+    cf.ageDeployments(W, 2 * HOUR);
+    // Rolled back (dashboard) to the version from before the shrink, which binds act-2.
+    cf.deployNow(W, [{ version_id: before, percentage: 100 }]);
+    expect((await run(cf, repo(actions(2)))).queues?.kept[0]!.reason).toMatch(/a live version still sends to it/);
+    // The deploy above stopped binding it again just now: the shrink two hours ago no longer counts.
+    const r = await run(cf, repo(actions(2)));
+    expect(r.queues?.deleted).toEqual([]);
+    expect(r.queues?.kept[0]!.reason).toMatch(/went live 0 min before this deploy's/);
+  });
+
+  it("H3: a missing created_on on a deployment the age needs keeps the partition", async () => {
+    const cf = await shrunk();
+    const strip = intercept(
+      cf,
+      (u, m) => m === "GET" && u.endsWith(`/workers/scripts/${W}/deployments`),
+      async () => {
+        const body = (await (await cf.fetchImpl(`https://api.cloudflare.com/client/v4/accounts/acc/workers/scripts/${W}/deployments`)).json()) as { result: { deployments: Array<{ created_on?: string }> } };
+        // Only the head (this deploy's) keeps its timestamp.
+        body.result.deployments.slice(1).forEach((d) => delete d.created_on);
+        return answer(body.result);
+      },
+    );
+    const r = await run(cf, repo(actions(2)), { fetch: strip });
+    expect(r.queues?.deleted).toEqual([]);
+    expect(r.queues?.kept[0]!.reason).toMatch(/^the age of the deployment that stopped binding it is unknown/);
+  });
+
+  it("H4: a deploy that another one replaced while it ran (the live deployment is no longer its version at 100%) deletes nothing", async () => {
+    const cf = await shrunk();
+    // A concurrent deploy goes live right after this deploy's deployment (its version binds only act-1).
+    const other = cf.addVersion(W, [{ type: "queue", name: "EMBER_ACTIONS_1", queue_name: "ember-chat-prod-act-1" }]);
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const res = await cf.fetchImpl(input, init);
+      if (init?.method === "POST" && String(input).endsWith(`/workers/scripts/${W}/deployments`)) cf.deployNow(W, [{ version_id: other, percentage: 100 }]);
+      return res;
+    }) as typeof fetch;
+    const from = cf.calls.length;
+    const r = await run(cf, repo(actions(2)), { fetch: fetchImpl });
+    expect(r.queues?.deleted).toEqual([]);
+    expect(r.queues?.kept).toEqual([{ queue: "ember-chat-prod-act-2", reason: "the live deployment changed during this deploy (it is not this deploy's version at 100%)" }]);
+    expect(queueWrites(cf, from)).toEqual([]);
+  });
+
+  it("H5: a split deployment whose second (older) version alone binds EMBER_QUEUE_DRAINING makes an environment without queues run the step", async () => {
+    const cf = fake();
+    await run(cf, repo(actions(3)));
+    const newer = cf.addVersion(W, []);
+    const older = cf.addVersion(W, [{ type: "plain_text", name: "EMBER_QUEUE_DRAINING", text: "act-1,act-2" }]);
+    cf.deployNow(W, [{ version_id: newer, percentage: 50 }, { version_id: older, percentage: 50 }]);
+    const r = await run(cf, repo());
+    expect(r.queues?.kept).toEqual([
+      { queue: "ember-chat-prod-act-1", reason: "gradual deployment: an older version may still send to it" },
+      { queue: "ember-chat-prod-act-2", reason: "gradual deployment: an older version may still send to it" },
+    ]);
+    expect(drainingVar(cf)).toBe("act-1,act-2");
+  });
+
+  it("H5: a version answer without resources.bindings (`resources: {}`) keeps the partition", async () => {
+    const cf = await shrunk();
+    const live = liveVersion(cf);
+    const r = await run(cf, repo(actions(2)), { fetch: intercept(cf, (u, m) => m === "GET" && u.endsWith(`/versions/${live}`), () => answer({ id: live, resources: {} })) });
+    expect(r.queues?.deleted).toEqual([]);
+    expect(r.queues?.kept[0]!.reason).toMatch(/a live version still sends to it/);
+  });
+
+  it("H5: metrics without backlog_count, or with an oldest message, keep the partition", async () => {
+    for (const [metrics, reason] of [
+      [{}, "its backlog could not be read (no backlog_count in the metrics)"],
+      [{ backlog_count: 0, backlog_bytes: 0, oldest_message_timestamp_ms: 123 }, "the metrics still report an oldest message (oldest_message_timestamp_ms 123): still draining"],
+    ] as const) {
+      const cf = await shrunk();
+      const id = cf.queues.get("ember-chat-prod-act-2")!.id;
+      const r = await run(cf, repo(actions(2)), { fetch: intercept(cf, (u) => u.endsWith(`/queues/${id}/metrics`), () => answer(metrics)) });
+      expect(r.queues?.deleted, JSON.stringify(metrics)).toEqual([]);
+      expect(r.queues?.kept).toEqual([{ queue: "ember-chat-prod-act-2", reason }]);
+      expect(cf.queues.has("ember-chat-prod-act-2")).toBe(true);
+    }
+  });
+
+  it("H6: a queue delete that throws (network, after the client's retries) is kept and the destroy finishes its other cleanup", async () => {
+    const cf = fake();
+    await run(cf, repo(actions(3)));
+    cf.queues.set("ember-chat-prod-files", { id: "q-files", consumers: [], backlog: 0 });
+    const id = cf.queues.get("ember-chat-prod-act-2")!.id;
+    const fetchImpl = intercept(cf, (u, m) => m === "DELETE" && new URL(u).pathname.endsWith(`/queues/${id}`), () => Promise.reject(new TypeError("network down")));
+    const r = await destroy(repo({ ...actions(3), resources: { actions: true, files: true } }), { env: "prod", yes: true, token: "t", accountId: "acc", fetch: fetchImpl, sleep: async () => {}, log: () => {} });
+    expect(r.kept).toEqual(["ember-chat-prod-act-2"]);
+    expect(r.warnings).toEqual([`queue ember-chat-prod-act-2 was kept (DELETE /queues/${id}: network down)`]);
+    expect(r.deleted).toEqual(expect.arrayContaining([`worker ${W}`, "queue ember-chat-prod-actions", "queue ember-chat-prod-act-1", "queue ember-chat-prod-files"]));
+  });
+
+  it("H8: a dry run that plans no queue step says a real deploy may still manage removed partitions", async () => {
+    const none = await run(fake(), repo(), { dryRun: true, token: undefined as never });
+    expect(none.lines).toContain("  - a real deploy may also manage removed partitions a live version binds");
+    const some = await run(fake(), repo(actions(2)), { dryRun: true, token: undefined as never });
+    expect(some.lines.join("\n")).not.toContain("a real deploy may also manage removed partitions");
   });
 });
 

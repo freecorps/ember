@@ -21,12 +21,21 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean } = {}
   const state = { failSettings: false, failDeployments: 0 };
   /**
    * With `versions`: every upload is a version (`GET .../versions/{id}` → `resources.bindings`), a Script PUT also
-   * deploys it at 100%, `POST .../deployments` sets the active deployment (its `created_on` from `clock`), and
-   * `failDeployments` makes that many deployment calls fail (the upload stays, the old deployment serves).
-   * Without it: the legacy answers (`v0` active, `v1` uploaded), no version reads.
+   * deploys it at 100%, `POST .../deployments` sets the active deployment (its `created_on` from `clock`, Cloudflare's
+   * clock: a test may make it disagree with the host's), `GET .../deployments` lists it first and the older ones after
+   * it (newest first, `history`), and `failDeployments` makes that many deployment calls fail (the upload stays, the
+   * old deployment serves). Without it: the legacy answers (`v0` active, `v1` uploaded), no version reads.
    */
   const versionsOf = new Map<string, Map<string, unknown[]>>();
-  const deployments = new Map<string, { created_on: number; versions: Array<{ version_id: string; percentage: number }> }>();
+  type Deployment = { created_on: number; versions: Array<{ version_id: string; percentage: number }> };
+  /** The active deployment of each Worker (`history`'s first). */
+  const deployments = new Map<string, Deployment>();
+  const history = new Map<string, Deployment[]>();
+  const deployNow = (w: string, versions: Deployment["versions"]) => {
+    const d = { created_on: clock.now(), versions };
+    deployments.set(w, d);
+    (history.get(w) ?? history.set(w, []).get(w)!).unshift(d);
+  };
   const clock = { now: () => Date.now() };
   let versionN = 0;
   const addVersion = (w: string, bindings: unknown[]) => {
@@ -88,8 +97,8 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean } = {}
       if (method === "GET" && rest === "/deployments") {
         if (!workers.has(name!)) return fail(404, 10007, "no worker");
         // "The first deployment in the list is the latest deployment actively serving traffic."
-        const d = deployments.get(name!);
-        return ok({ deployments: o.versions && d ? [{ id: `d-${name}`, created_on: new Date(d.created_on).toISOString(), strategy: "percentage", versions: d.versions }] : [{ versions: [{ version_id: "v0", percentage: 100 }] }] });
+        const h = history.get(name!);
+        return ok({ deployments: o.versions && h?.length ? h.map((d, i) => ({ id: `d-${name}-${h.length - i}`, created_on: new Date(d.created_on).toISOString(), strategy: "percentage", versions: d.versions })) : [{ versions: [{ version_id: "v0", percentage: 100 }] }] });
       }
       const ver = rest.match(/^\/versions\/([^/]+)$/);
       if (o.versions && method === "GET" && ver) {
@@ -127,7 +136,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean } = {}
         provisioned.set(name!, Object.keys(call.metadata?.exports ?? {}));
         settings.set(name!, call.metadata);
         for (const b of call.metadata?.bindings ?? []) if (b.type === "secret_text") secretsOf(name!).set(b.name, b.text);
-        if (o.versions) deployments.set(name!, { created_on: clock.now(), versions: [{ version_id: addVersion(name!, call.metadata?.bindings ?? []), percentage: 100 }] });
+        if (o.versions) deployNow(name!, [{ version_id: addVersion(name!, call.metadata?.bindings ?? []), percentage: 100 }]);
         return ok({ id: name });
       }
       if (method === "PUT" && rest === "/schedules") return ok({});
@@ -145,7 +154,7 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean } = {}
           state.failDeployments--;
           return fail(400, 10021, "deployment failed");
         }
-        deployments.set(name!, { created_on: clock.now(), versions: call.json.versions });
+        deployNow(name!, call.json.versions);
         return ok({ id: `d-${name}` });
       }
       if (method === "POST" && rest === "/tails") return ok({ id: "tail-1", url: "wss://tail.example/1", expires_at: "x" });
@@ -222,16 +231,16 @@ export function fakeAccount(o: { namespaces?: boolean; versions?: boolean } = {}
   }) as typeof fetch;
   const client = new CfClient({ accountId: "acc", token: "t", fetch: fetchImpl, sleep: async () => {} });
   return {
-    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access, queues, queueState, versionsOf, deployments, clock,
+    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access, queues, queueState, versionsOf, deployments, history, deployNow, addVersion, clock,
     get failSettings() { return state.failSettings; },
     set failSettings(v: boolean) { state.failSettings = v; },
     get failDeployments() { return state.failDeployments; },
     set failDeployments(v: number) { state.failDeployments = v; },
-    /** With `versions`: makes the active deployment of `worker` `ms` older. */
-    ageDeployment(worker: string, ms: number) {
-      const d = deployments.get(worker);
-      if (!d) throw new Error(`no deployment of ${worker}`);
-      d.created_on -= ms;
+    /** With `versions`: time passes for `worker`: each of its deployments is `ms` older. */
+    ageDeployments(worker: string, ms: number) {
+      const h = history.get(worker);
+      if (!h?.length) throw new Error(`no deployment of ${worker}`);
+      for (const d of h) d.created_on -= ms;
     },
   };
 }

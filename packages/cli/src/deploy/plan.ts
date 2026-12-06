@@ -69,12 +69,6 @@ export interface CurrentState {
   provisionedClasses: string[];
   /** Versions of the active deployment (empty when the script does not exist). */
   activeVersions: Array<{ version_id: string; percentage: number }>;
-  /**
-   * When the active deployment was created (ms, its `created_on`; "The first deployment in the list is the latest
-   * deployment actively serving traffic", https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/deployments/methods/list/).
-   * Absent when unknown.
-   */
-  deployedAt?: number;
   /** Names of the Worker's secrets (values are never readable). Kept across uploads by `keep_bindings`. */
   secrets?: string[];
   /**

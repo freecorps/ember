@@ -11,7 +11,7 @@ import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueN
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
 import { buildMetadata, componentBindings, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, redactMetadata, versionMetadata, type CurrentState, type DeployPlan, type WorkerMetadata } from "./plan.ts";
 import { waitForShards, type WaitOptions } from "./wait.ts";
-import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredPartitionQueues, drainingValue, isPartitionReserved, prunePartitionQueues, QUEUE_PARTITIONS_VAR, scanPartitionQueues, wirePartitionQueues, type LiveBindings, type PartitionState, type PartitionSpec, type PruneResult } from "./partitions.ts";
+import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredPartitionQueues, drainingValue, isPartitionReserved, prunePartitionQueues, QUEUE_PARTITIONS_VAR, readDeploymentGate, scanPartitionQueues, versionReader, wirePartitionQueues, type LiveBindings, type PartitionState, type PartitionSpec, type PruneResult } from "./partitions.ts";
 import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources, wireIndexingQueue, type AiResources, type AiState, type SchemaManifestLike } from "./ai.ts";
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
@@ -221,19 +221,13 @@ async function activeVersion(client: CfClient, worker: string): Promise<string |
  * other); a Worker that turns out not to exist ignores the other three. `settings`: also its `limits` / `placement`
  * (`GET .../settings`, best effort), when ember.json manages one of them.
  */
-/** The active deployment's `created_on` as `{ deployedAt }` (ms), or nothing when absent or unparseable. */
-function deployedAt(createdOn: string | undefined): { deployedAt?: number } {
-  const t = createdOn ? Date.parse(createdOn) : NaN;
-  return Number.isFinite(t) ? { deployedAt: t } : {};
-}
-
 export async function fetchCurrentState(client: CfClient, worker: string, o: { versionsOnly?: boolean; settings?: boolean } = {}): Promise<CurrentState> {
-  const deployments = client.request<{ deployments: Array<{ created_on?: string; versions: Array<{ version_id: string; percentage: number }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
+  const deployments = client.request<{ deployments: Array<{ versions: Array<{ version_id: string; percentage: number }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
   if (o.versionsOnly) {
     const d = await deployments;
     if (d.status === 404 || d.errors.some((e) => e.code === 10007)) return { exists: false, provisionedClasses: [], activeVersions: [] };
     if (!d.success) throw new CloudflareApiError(`GET /workers/scripts/${worker}/deployments`, d.status, d.errors);
-    return { exists: true, provisionedClasses: [], activeVersions: d.result?.deployments?.[0]?.versions ?? [], ...deployedAt(d.result?.deployments?.[0]?.created_on) };
+    return { exists: true, provisionedClasses: [], activeVersions: d.result?.deployments?.[0]?.versions ?? [] };
   }
   const [d, ns, secrets, sub, set] = await Promise.all([
     deployments,
@@ -255,7 +249,6 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
     exists: true,
     provisionedClasses,
     activeVersions: d.result?.deployments?.[0]?.versions ?? [],
-    ...deployedAt(d.result?.deployments?.[0]?.created_on),
     secrets: (secrets.result ?? []).map((x) => x.name),
     ...(s && typeof s.enabled === "boolean" ? { subdomain: { enabled: s.enabled, previews_enabled: s.previews_enabled === true } } : {}),
     ...(st ? { settings: { cpuMs: typeof st.limits?.cpu_ms === "number" ? st.limits.cpu_ms : null, placement: typeof st.placement?.mode === "string" ? st.placement.mode : null } } : {}),
@@ -622,14 +615,22 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   }
   // Action / indexing queues: the bindings of the versions serving traffic (read once, when needed): a removed partition
   // one of them binds is not deleted, and an env that manages no queue now still looks for its partitions while a
-  // live version binds them (or EMBER_QUEUE_DRAINING says removed ones remain). Unreadable there: nothing to manage.
+  // live version binds them (or EMBER_QUEUE_DRAINING says removed ones remain). Unreadable there: the step runs anyway,
+  // so the scan keeps every removed partition (unknown = still bound) and the new version keeps EMBER_QUEUE_DRAINING;
+  // skipping it would drop the marker and orphan them.
+  const readVersion = versionReader(client, worker);
   let liveRead: Promise<LiveBindings | null> | undefined;
-  const liveBindings = () => (liveRead ??= current.exists ? activeVersionBindings(client, worker, current.activeVersions.map((v) => v.version_id)) : Promise.resolve(null));
+  const liveBindings = () => (liveRead ??= current.exists ? activeVersionBindings(readVersion, worker, current.activeVersions.map((v) => v.version_id)) : Promise.resolve(null));
   if (!partPlan.queuePartitions && current.exists) {
-    const b = await liveBindings().catch(() => null);
-    if (b && bindsPartitions(b)) {
+    try {
+      const b = await liveBindings();
+      if (b && bindsPartitions(b)) {
+        partPlan = partStep;
+        log(`  queues: a live version of ${worker} binds queue partitions (or removed ones still drain); looking for them`);
+      }
+    } catch (e) {
       partPlan = partStep;
-      log(`  queues: a live version of ${worker} binds queue partitions (or removed ones still drain); looking for them`);
+      log(`  warning: the live version of ${worker} could not be read (${(e as Error).message}); looking for queue partitions anyway (any removed one is kept)`);
     }
   }
   // Reads only, before the metadata: refuses above the account's queue limit or over a partition another script
@@ -799,7 +800,9 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           // A split deployment (this one, or the one it replaced) may keep an older version producing to a removed one.
           const gradual = plan.steps.some((x) => x.kind === "deploy" && x.versions.length > 1) || current.activeVersions.length > 1;
           try {
-            const r = await prunePartitionQueues(client, worker, partState, { gradual, deployedAt: current.deployedAt }, log);
+            // After this deploy went live: the live deployment must still be this version at 100%, and the ages come
+            // from Cloudflare's created_on timestamps (readDeploymentGate), never the local clock.
+            const r = await prunePartitionQueues(client, worker, partState, { gradual, gate: () => readDeploymentGate(client, worker, versionId, readVersion) }, log);
             partReport.deleted = r.deleted;
             partReport.kept = r.kept;
           } catch (e) {
@@ -897,9 +900,12 @@ function printPlan(plan: DeployPlan, build: WorkerBuild, log: (l: string) => voi
       else if (s.kind === "component-queues-prune") log(`  - delete component queues no longer declared: ${s.queues.join(", ")}`);
       else if (s.kind === "queue-partitions") log(`  - ensure job queues (partitions ${s.partitions}): ${s.queues.join(", ") || "none"} (refused above the account's default queue limit)`);
       else if (s.kind === "queue-partitions-wire") log(`  - job queues: Worker consumer (and removed partitions still draining)`);
-      else if (s.kind === "queue-partitions-prune") log(`  - delete removed queue partitions no live version binds, once the live deployment is an hour old and they are empty`);
+      else if (s.kind === "queue-partitions-prune") log(`  - delete removed queue partitions no live version binds, an hour after the deployment that stopped binding them went live, once they are empty`);
       else log(`  - ${s.method} /accounts/:account${s.path}${"body" in s ? ` ${JSON.stringify(s.body)}` : ""}${"versions" in s ? ` ${JSON.stringify(s.versions)}` : ""}`);
     }
+    // A dry run reads nothing: a live version that binds partitions (or EMBER_QUEUE_DRAINING) makes a real deploy run
+    // the queue step even when this plan has none.
+    if (!plan.steps.some((s) => s.kind === "queue-partitions")) log(`  - a real deploy may also manage removed partitions a live version binds`);
   }
 }
 

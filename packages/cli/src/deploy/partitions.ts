@@ -20,8 +20,10 @@
 //   - after the deploy (`prunePartitionQueues`): a partition queue of this env that the config no longer wants
 //     ("removed": a shrink, or its kind gone) keeps its queue and consumer so in-flight messages settle. It is deleted
 //     only once (a) no version the active deployment serves binds it (each read with `GET .../versions/{id}`), (b) the
-//     deploy is not gradual and did not replace a split deployment, (c) that deployment is at least
-//     `PARTITION_DELETE_GRACE_MS` old, (d) the Queues API reports it empty and (e) no other consumer reads it.
+//     deploy is not gradual and did not replace a split deployment, (c) the live deployment is still exactly this
+//     deploy's version at 100% (no concurrent deploy), (d) the deployment that stopped binding it went live at least
+//     `PARTITION_DELETE_GRACE_MS` before this deploy's, by Cloudflare's `created_on` timestamps only
+//     (`readDeploymentGate`), (e) the Queues API reports it empty and (f) no other consumer reads it.
 //     State lives in the API (queue names, the live versions' bindings), not in a local file. While removed
 //     partitions exist the uploaded version carries the var EMBER_QUEUE_DRAINING (their suffixes), so the next deploy
 //     looks for them even when the environment no longer manages queues (`resources.actions` off, P = 1, no index).
@@ -69,13 +71,14 @@ export const ACTIONS_CONSUMER = { batch_size: 10, max_retries: 3, max_wait_time_
 export const INDEXING_CONSUMER = { batch_size: 10, max_retries: 10, max_wait_time_ms: 500, max_concurrency: QUEUE_MAX_CONCURRENCY };
 
 /**
- * A removed partition is deleted only once the deployment that serves traffic is at least this old (and nothing else
- * keeps it). A Durable Object that started before that deployment may keep running the older code, which sends to
- * the removed partition, until it restarts (Cloudflare documents no bound for the default update; ember deploy never
- * sets `code_update_strategy: "deferred"`), and an action job dispatched just before it holds a lease of
- * `scheduler.actionLeaseMs` (5 minutes by default). One hour covers both with a wide margin. (Queue metrics are
- * best-effort, so "empty" alone is not enough right after a shrink; and a send to a deleted queue costs the job an
- * attempt today, contracts.md "Job queues".)
+ * A removed partition is deleted only once the deployment that stopped binding it went live at least this long ago
+ * (and nothing else keeps it; the age is `readDeploymentGate`'s, on Cloudflare's clock). A Durable Object that started
+ * before that deployment may keep running the older code, which sends to the removed partition, until it restarts
+ * (Cloudflare documents no bound for the default update; ember deploy never sets `code_update_strategy: "deferred"`),
+ * and an action job dispatched just before it holds a lease of `scheduler.actionLeaseMs` (5 minutes by default). One
+ * hour covers both with a wide margin. (Queue metrics are best-effort, so "empty" alone is not enough right after a
+ * shrink. A send to a deleted partition fails; with #219b, contract amendment D-16b of issue #219, the runtime retries
+ * it once on partition 0, then puts the job back to pending with no attempt charged.)
  */
 export const PARTITION_DELETE_GRACE_MS = 60 * 60_000;
 
@@ -153,26 +156,115 @@ export interface LiveBindings {
   names: Set<string>;
 }
 
+/** Reads one version's bindings (a version is immutable, so each id is read once per deploy; failures too). */
+export type VersionReader = (versionId: string) => Promise<LiveBindings>;
+
 /**
- * The bindings of every version the active deployment serves: `GET /workers/scripts/{worker}/versions/{id}`, whose
- * result carries `resources.bindings`
+ * A version's bindings: `GET /workers/scripts/{worker}/versions/{id}`, whose result carries `resources.bindings`
  * (https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/versions/methods/get/).
  * Not `GET .../settings`, which shows the latest uploaded version, not the ones serving traffic (an upload whose
- * deployment failed, or a rollback). Throws when any of them cannot be read: the caller then keeps every removed
- * partition.
+ * deployment failed, or a rollback). Rejects when the version cannot be read or the answer has no
+ * `resources.bindings` array (`resources: {}` included): unknown, never "binds nothing".
  */
-export async function activeVersionBindings(client: CfClient, worker: string, versionIds: string[]): Promise<LiveBindings> {
-  const out: LiveBindings = { queues: new Set(), names: new Set() };
-  for (const id of versionIds) {
+export function versionReader(client: CfClient, worker: string): VersionReader {
+  const cache = new Map<string, Promise<LiveBindings>>();
+  const read = async (id: string): Promise<LiveBindings> => {
     const v = await client.call<{ resources?: { bindings?: unknown } }>("GET", `/workers/scripts/${worker}/versions/${id}`);
     const bindings = v?.resources?.bindings;
     if (!Array.isArray(bindings)) throw new Error(`version ${id} of ${worker}: no bindings in the answer`);
+    const out: LiveBindings = { queues: new Set(), names: new Set() };
     for (const b of bindings as Array<{ type?: string; name?: string; queue_name?: string }>) {
       if (typeof b.name === "string") out.names.add(b.name);
       if (b.type === "queue" && typeof b.queue_name === "string") out.queues.add(b.queue_name);
     }
+    return out;
+  };
+  return (id) => {
+    let p = cache.get(id);
+    if (!p) {
+      p = read(id);
+      // Remembered either way; each caller handles the rejection.
+      p.catch(() => {});
+      cache.set(id, p);
+    }
+    return p;
+  };
+}
+
+/**
+ * The bindings of every version the active deployment serves (see `versionReader`). Throws when any of them cannot be
+ * read, or when no version is listed: the caller then keeps every removed partition.
+ */
+export async function activeVersionBindings(read: VersionReader, worker: string, versionIds: string[]): Promise<LiveBindings> {
+  if (!versionIds.length) throw new Error(`${worker}: the active deployment lists no version`);
+  const out: LiveBindings = { queues: new Set(), names: new Set() };
+  for (const id of versionIds) {
+    const b = await read(id);
+    for (const n of b.names) out.names.add(n);
+    for (const q of b.queues) out.queues.add(q);
   }
   return out;
+}
+
+type DeploymentRow = { created_on?: string; versions?: Array<{ version_id: string; percentage: number }> };
+
+/**
+ * What `prunePartitionQueues` needs from the Worker's deployments, read once after this deploy's own deployment:
+ * either the live deployment is not exactly this deploy's version at 100% (a concurrent deploy or rollback went out
+ * meanwhile: nothing is deleted), or, for a removed partition, how long ago the deployment that stopped binding it went
+ * live.
+ */
+export type DeploymentGate = { live: false; reason: string } | { live: true; unboundFor: (queue: string) => Promise<number | undefined> };
+
+/**
+ * `GET /workers/scripts/{worker}/deployments` ("The first deployment in the list is the latest deployment actively
+ * serving traffic"), read after this deploy went live.
+ *
+ * The age (`unboundFor`) is measured with Cloudflare's timestamps only, never the local clock: `created_on` of the
+ * head (this deploy's own deployment, i.e. "now" on Cloudflare's clock) minus `created_on` of the deployment that
+ * stopped binding the partition. That one is found by walking the history from the head toward older deployments
+ * (newest first) while no version of a deployment binds the queue (each version read once, `versionReader`): it is the
+ * oldest deployment of that unbroken run. A Durable Object that started at or after it runs code that never sends to
+ * the partition; one that started before may still run code that does, which is what the hour covers. So:
+ *   - the deployment right after the head binds it (e.g. a concurrent deploy, or the version this deploy replaced):
+ *     the head itself stopped binding it, age 0;
+ *   - a deployment whose version cannot be read, or that lists no version, counts as binding (the run stops there);
+ *   - the walk stops as soon as the run's oldest deployment is old enough; a history that ends inside the run
+ *     (Cloudflare keeps a limited history) gives the oldest listed one, which can only make the age smaller;
+ *   - a missing or unparseable `created_on` on a deployment the age needs: unknown (the partition is kept).
+ */
+export async function readDeploymentGate(client: CfClient, worker: string, versionId: string | null, read: VersionReader): Promise<DeploymentGate> {
+  const path = `/workers/scripts/${worker}/deployments`;
+  const r = await client.request<{ deployments?: DeploymentRow[] }>("GET", path);
+  if (!r.success) return { live: false, reason: `the live deployment could not be read (${r.errors.map((e) => e.message).join("; ") || r.status})` };
+  if (!versionId) return { live: false, reason: "this deploy's version id is unknown, so the live deployment cannot be checked" };
+  const [head, ...rest] = r.result?.deployments ?? [];
+  const only = head?.versions?.length === 1 ? head.versions[0]! : null;
+  if (!only || only.version_id !== versionId || only.percentage !== 100) return { live: false, reason: "the live deployment changed during this deploy (it is not this deploy's version at 100%)" };
+  const at = (d: DeploymentRow): number | undefined => {
+    const t = d.created_on ? Date.parse(d.created_on) : NaN;
+    return Number.isFinite(t) ? t : undefined;
+  };
+  const now = at(head!);
+  // Newest first; a row without `created_on` sorts first, so the walk reaches it at once and the age is unknown.
+  const older = rest.sort((a, b) => (at(b) ?? Infinity) - (at(a) ?? Infinity));
+  return {
+    live: true,
+    unboundFor: async (queue) => {
+      if (now === undefined) return undefined;
+      let first: DeploymentRow = head!;
+      for (const d of older) {
+        const ids = (d.versions ?? []).map((v) => v.version_id);
+        const binds = !ids.length || (await Promise.all(ids.map(read)).then((bs) => bs.some((b) => b.queues.has(queue)), () => true));
+        if (binds) break;
+        first = d;
+        const t = at(d);
+        if (t === undefined || now - t >= PARTITION_DELETE_GRACE_MS) break;
+      }
+      const t = at(first);
+      return t === undefined ? undefined : now - t;
+    },
+  };
 }
 
 /** The live versions bind queue partitions (or removed ones still drain): the deploy manages the env's queues. */
@@ -401,20 +493,22 @@ export interface PruneResult {
 export interface PruneOptions {
   /** This deploy split traffic, or the deployment it replaced was split (an older version may still produce). */
   gradual: boolean;
-  /** When the deployment serving traffic before this deploy was created (ms; `created_on`); undefined = unknown. */
-  deployedAt: number | undefined;
-  /** Now (ms; tests). */
-  now?: number;
+  /**
+   * The deployments read after this deploy (`readDeploymentGate`): called at most once, lazily, before the first
+   * delete; a throw keeps every partition still undecided.
+   */
+  gate: () => Promise<DeploymentGate>;
 }
 
 /**
- * After the deploy: deletes each removed partition that no active version binds, once the deployment serving traffic
- * is `PARTITION_DELETE_GRACE_MS` old, the Queues API reports it empty and no other consumer reads it, after detaching
- * this Worker. Anything else keeps it, with the reason.
+ * After the deploy: deletes each removed partition that no active version binds, while the live deployment is still
+ * this deploy's version at 100%, once the deployment that stopped binding it went live `PARTITION_DELETE_GRACE_MS`
+ * before (Cloudflare's clock), the Queues API reports it empty and no other consumer reads it, after detaching this
+ * Worker. Anything else keeps it, with the reason.
  */
 export async function prunePartitionQueues(client: CfClient, worker: string, state: PartitionState, o: PruneOptions, log: (l: string) => void): Promise<PruneResult> {
   const out: PruneResult = { deleted: [], kept: [] };
-  const now = o.now ?? Date.now();
+  let gate: Promise<DeploymentGate> | undefined;
   for (const q of state.removed) {
     const id = state.ids.get(q.name);
     if (!id) continue;
@@ -426,12 +520,21 @@ export async function prunePartitionQueues(client: CfClient, worker: string, sta
       out.kept.push({ queue: q.name, reason: "a live version still sends to it; a later deploy deletes it once unbound and empty" });
       continue;
     }
-    const age = o.deployedAt === undefined ? undefined : now - o.deployedAt;
+    // The same GET for every partition, right before the first delete could happen (H3, H4).
+    const g = await (gate ??= o.gate());
+    if (!g.live) {
+      out.kept.push({ queue: q.name, reason: g.reason });
+      continue;
+    }
+    const age = await g.unboundFor(q.name);
     if (age === undefined || !(age >= PARTITION_DELETE_GRACE_MS)) {
       const min = PARTITION_DELETE_GRACE_MS / 60_000;
       out.kept.push({
         queue: q.name,
-        reason: age === undefined ? `the live deployment's age is unknown; it is deleted once that deployment is ${min} min old` : `too soon after the shrink (the live deployment is ${Math.max(0, Math.floor(age / 60_000))} min old; it is deleted once that is ${min} min)`,
+        reason:
+          age === undefined
+            ? `the age of the deployment that stopped binding it is unknown (no created_on); it is deleted once that deployment went live ${min} min before a deploy`
+            : `too soon after the shrink (the deployment that stopped binding it went live ${Math.max(0, Math.floor(age / 60_000))} min before this deploy's, by Cloudflare's clock; it is deleted once that is ${min} min)`,
       });
       continue;
     }
@@ -439,8 +542,17 @@ export async function prunePartitionQueues(client: CfClient, worker: string, sta
     // only an answer that says empty on every count deletes; `oldest_message_timestamp_ms` is 0 when unknown.
     const m = await client.request<{ backlog_count?: number; backlog_bytes?: number; oldest_message_timestamp_ms?: number }>("GET", `/queues/${id}/metrics`);
     const backlog = m.success ? m.result?.backlog_count : undefined;
-    if (!m.success || backlog !== 0 || (m.result?.backlog_bytes ?? 0) !== 0 || !!m.result?.oldest_message_timestamp_ms) {
-      out.kept.push({ queue: q.name, reason: m.success ? `not empty (${backlog ?? "unknown"} message${backlog === 1 ? "" : "s"}): still draining` : `its backlog could not be read (${m.status})` });
+    const oldest = m.success ? m.result?.oldest_message_timestamp_ms : undefined;
+    if (!m.success || backlog === undefined) {
+      out.kept.push({ queue: q.name, reason: m.success ? "its backlog could not be read (no backlog_count in the metrics)" : `its backlog could not be read (${m.status})` });
+      continue;
+    }
+    if (backlog !== 0 || (m.result?.backlog_bytes ?? 0) !== 0) {
+      out.kept.push({ queue: q.name, reason: `not empty (${backlog} message${backlog === 1 ? "" : "s"}): still draining` });
+      continue;
+    }
+    if (oldest) {
+      out.kept.push({ queue: q.name, reason: `the metrics still report an oldest message (oldest_message_timestamp_ms ${oldest}): still draining` });
       continue;
     }
     const consumers = (await client.call<Consumer[]>("GET", `/queues/${id}/consumers`)) ?? [];
@@ -480,14 +592,19 @@ export async function detachConsumer(client: CfClient, queueId: string, worker: 
 
 /**
  * `ember destroy`: deletes the queue unless a consumer other than `worker` still reads it (a queue another script
- * consumes is skipped, as the deploy leaves it alone). Never throws: the outcome says why a queue was kept.
+ * consumes is skipped, as the deploy leaves it alone). Never throws (`CfClient.request` throws once a network error
+ * outlasts its retries): the outcome says why a queue was kept, and the destroy goes on with its other cleanup.
  */
 export async function deleteEnvQueue(client: CfClient, q: QueueRow, worker: string): Promise<{ deleted: true } | { deleted: false; reason: string }> {
-  const c = await client.request<Consumer[]>("GET", `/queues/${q.queue_id}/consumers`);
-  if (!c.success) return { deleted: false, reason: `its consumers could not be read (${c.errors.map((e) => e.message).join("; ") || c.status})` };
-  const foreign = (c.result ?? []).find((k) => consumerScript(k) !== worker);
-  if (foreign) return { deleted: false, reason: `consumed by ${describeConsumer(foreign)}, not ${worker}` };
-  const d = await client.request("DELETE", `/queues/${q.queue_id}`);
-  if (d.success || d.status === 404) return { deleted: true };
-  return { deleted: false, reason: d.errors.map((e) => e.message).join("; ") || String(d.status) };
+  try {
+    const c = await client.request<Consumer[]>("GET", `/queues/${q.queue_id}/consumers`);
+    if (!c.success) return { deleted: false, reason: `its consumers could not be read (${c.errors.map((e) => e.message).join("; ") || c.status})` };
+    const foreign = (c.result ?? []).find((k) => consumerScript(k) !== worker);
+    if (foreign) return { deleted: false, reason: `consumed by ${describeConsumer(foreign)}, not ${worker}` };
+    const d = await client.request("DELETE", `/queues/${q.queue_id}`);
+    if (d.success || d.status === 404) return { deleted: true };
+    return { deleted: false, reason: d.errors.map((e) => e.message).join("; ") || String(d.status) };
+  } catch (e) {
+    return { deleted: false, reason: (e as Error).message };
+  }
 }

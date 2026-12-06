@@ -86,7 +86,7 @@ lands, the extra queues are created and consumed but idle). A top-level `queues`
 its own, previews included. Partition 0 is the `-actions` / `-indexing` queue it always was; the others are
 `-act-<i>` / `-idx-<i>`. `ember deploy` creates them and their consumers (a second deploy changes nothing) and refuses
 when the account's default queue limit (10,000) would be exceeded. Lowering it keeps the removed queues consumed until
-they drain; a later deploy, at least an hour after the live deployment, deletes the empty ones no live version binds.
+they drain; a later deploy deletes the empty ones no live version binds, an hour after the deployment that stopped binding them.
 `ember destroy` deletes them all (a queue another Worker consumes is kept, with a warning).
 
 ## MCP server

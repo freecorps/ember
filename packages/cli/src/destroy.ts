@@ -29,6 +29,8 @@ export interface DestroyOptions {
   /** Required: destroying deletes data. */
   yes?: boolean;
   fetch?: typeof fetch;
+  /** Backoff between Cloudflare API retries (tests). */
+  sleep?: (ms: number) => Promise<void>;
   token?: string;
   accountId?: string;
   /** Registry database name (default EMBER_REGISTRY_NAME or `ember-registry`), for the dashboard's bindings. */
@@ -52,7 +54,7 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
   }
   const accountId = opts.accountId ?? env.config.account ?? c.account ?? process.env.CLOUDFLARE_ACCOUNT_ID;
   if (!accountId) throw new Error(`No Cloudflare account: set "account" in ember.json or CLOUDFLARE_ACCOUNT_ID.`);
-  const client = new CfClient({ accountId, token: opts.token ?? resolveToken(), ...(opts.fetch ? { fetch: opts.fetch } : {}) });
+  const client = new CfClient({ accountId, token: opts.token ?? resolveToken(), ...(opts.fetch ? { fetch: opts.fetch } : {}), ...(opts.sleep ? { sleep: opts.sleep } : {}) });
   const deleted: string[] = [];
   const warnings: string[] = [];
   const kept: string[] = [];
