@@ -1,10 +1,13 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { checkImportDoc, defineSchema, defineShard, defineTable, idMicros, internalMutationGeneric as internalMutation, queryGeneric as query, unsafeRef, v, type SchemaManifest } from "@freecorps/ember-server";
-import { decodeJson, encodeJson, validate, type Shape } from "@freecorps/ember-values";
-import { emberExportZip, loaderBatches, synthetic, SyntheticConfigError, type SyntheticConfig, type SyntheticRow } from "../src/synthetic.ts";
+import { decodeJson, encodeJson, validate, type GenericId, type GenericValidator, type Shape } from "@freecorps/ember-values";
+import { emberExportZip, loaderBatches, synthetic, SyntheticConfigError, type FieldSpec, type SyntheticConfig, type SyntheticContext, type SyntheticRow, type TableName } from "../src/synthetic.ts";
+import { permute, Rng } from "../src/synthetic-random.ts";
 import { crc32 } from "../src/synthetic-zip.ts";
 import { emberTest } from "../src/index.ts";
 
@@ -62,7 +65,7 @@ const config = (over: Partial<SyntheticConfig<typeof schema>> = {}): SyntheticCo
   tenants: { count: 3, shard: "org", key: "acme-{i:2}", sizes: { weights: [5, 3, 2] } },
   tables: {
     customers: { rows: { total: 300 }, fields: { tier: { weights: { free: 6, pro: 3, enterprise: 1 } }, note: { presence: 0.25 } } },
-    products: { rows: 20, fields: { tags: { min: 1, max: 4 }, "tags[]": { values: ["a", "b", "c"] }, "meta.dims": { presence: 1 }, "meta.dims[]": { min: 1, max: 9, int: true } } },
+    products: { rows: { total: 60 }, fields: { tags: { min: 1, max: 4 }, "tags[]": { values: ["a", "b", "c"] }, "meta.dims": { presence: 1 }, "meta.dims[]": { min: 1, max: 9, int: true } } },
     orders: {
       rows: { total: 1_000 },
       fields: { customerId: { ref: { zipf: 1.2 } }, status: { weights: [1, 3, 0] }, placedAt: { time: true }, total: { min: 10, max: 5_000 }, replaces: { presence: 0.1 } },
@@ -72,8 +75,8 @@ const config = (over: Partial<SyntheticConfig<typeof schema>> = {}): SyntheticCo
   ...over,
 });
 
-const all = (rows: Iterable<SyntheticRow>) => [...rows];
-const text = (rows: Iterable<SyntheticRow>) => all(rows).map((r) => encodeJson(r)).join("\n");
+const all = <R,>(rows: Iterable<R>): R[] => [...rows];
+const text = (rows: Iterable<SyntheticRow<typeof schema>>) => all(rows).map((r) => encodeJson(r)).join("\n");
 const prefixes = new Map(Object.entries(manifest.tables).map(([t, m]) => [m.idPrefix, t]));
 const tableOfId = (id: string) => prefixes.get(id.slice(0, id.lastIndexOf("_")));
 
@@ -83,6 +86,7 @@ function refsIn(shape: Shape, value: unknown, out: Array<[string, string]>): voi
   if (shape.kind === "id") out.push([shape.table, value as string]);
   else if (shape.kind === "object") for (const [k, f] of Object.entries(shape.fields)) refsIn(f.shape, (value as Record<string, unknown>)[k], out);
   else if (shape.kind === "array") for (const x of value as unknown[]) refsIn(shape.item, x, out);
+  else if (shape.kind === "record") for (const x of Object.values(value as Record<string, unknown>)) refsIn(shape.value, x, out);
   else if (shape.kind === "union") for (const m of shape.members) if (validate(m, value).ok) return refsIn(m, value, out);
 }
 
@@ -91,7 +95,7 @@ describe("synthetic: determinism", () => {
     const a = text(synthetic(schema, config()).rows());
     expect(text(synthetic(schema, config()).rows())).toBe(a);
     // The manifest alone gives the same documents.
-    expect(text(synthetic(manifest, config() as SyntheticConfig).rows())).toBe(a);
+    expect(text(synthetic(manifest, config() as SyntheticConfig).rows() as Iterable<SyntheticRow<typeof schema>>)).toBe(a);
     const b = text(synthetic(schema, config({ seed: 43 })).rows());
     expect(b).not.toBe(a);
     const stringSeed = text(synthetic(schema, config({ seed: "42" })).rows());
@@ -184,7 +188,7 @@ describe("synthetic: documents", () => {
       if (!byKey.has(k)) byKey.set(k, new Set());
       expect(byKey.get(k)!.has(us)).toBe(false);
       byKey.get(k)!.add(us);
-      if (r.table === "lines") expect(r.doc._creationTime).toBeGreaterThan(ordersById.get(r.doc.orderId as string)!._creationTime);
+      if (r.table === "lines") expect(r.doc._creationTime).toBeGreaterThan(ordersById.get(r.doc.orderId)!._creationTime);
     }
     // Ascending within each (table, tenant): appends to a compact table's B-tree.
     for (const t of data.tables) for (const i of [0, 1, 2]) {
@@ -225,7 +229,7 @@ describe("synthetic: documents", () => {
     expect(Math.abs(big.count("lines") / 20_000 - 8)).toBeLessThan(0.1);
     const lines = all(big.rows({ tables: ["lines"], end: 50 }));
     expect(lines).toHaveLength(50);
-    expect(lines.map((r) => r.doc.productId)).toEqual(lines.map((r) => big.id("products", 0, r.row % 20)));
+    expect(lines.map((r) => r.doc.productId)).toEqual(lines.map((r) => big.id("products", 0, r.row % big.count("products", 0))));
     // Tenant sizes: Zipf over tenants.
     const z = synthetic(schema, config({ tenants: { count: 4, shard: "org", sizes: { zipf: 1 } } }));
     expect([0, 1, 2, 3].map((i) => z.count("orders", i))).toEqual([480, 240, 160, 120]);
@@ -252,8 +256,8 @@ describe("synthetic: documents", () => {
     expect(orders.every((r) => (r.doc.total as number) % 100 === 0 && r.doc.status === (r.row % 2 ? "paid" : "open"))).toBe(true);
     // Schema order is kept, whatever order the overrides ran in.
     expect(Object.keys(orders[0]!.doc).slice(0, 6)).toEqual(["_id", "_creationTime", "orgId", "customerId", "status", "placedAt"]);
-    const firstLines = rows.filter((r) => r.table === "lines" && r.doc.orderId === orders[0]!.doc._id);
-    expect(firstLines.map((r) => r.doc.qty)).toEqual(firstLines.map((_, i) => Math.min(10, i + 1)));
+    const firstLines = rows.flatMap((r) => (r.table === "lines" && r.doc.orderId === orders[0]!.doc._id ? [r.doc] : []));
+    expect(firstLines.map((d) => d.qty)).toEqual(firstLines.map((_, i) => Math.min(10, i + 1)));
     type OrderOverrides = NonNullable<NonNullable<SyntheticConfig<typeof schema>["tables"]["orders"]>["overrides"]>;
     expectTypeOf<ReturnType<NonNullable<OrderOverrides["status"]>>>().toEqualTypeOf<"open" | "paid" | "void">();
     // @ts-expect-error: not a table of the schema
@@ -369,7 +373,7 @@ describe("synthetic: sinks", () => {
       for (const [table, count] of Object.entries(s.tables)) {
         const lines = new TextDecoder().decode(entries.get(`shards/${dir}/${table}/documents.jsonl`)!).split("\n").filter(Boolean);
         expect(lines.length).toBe(count);
-        expect(count).toBe(data.count(table, data.tenants.find((t) => t.shard === s.name)!.index));
+        expect(count).toBe(data.count(unsafeTable(table), data.tenants.find((t) => t.shard === s.name)!.index));
         for (const l of lines) {
           const doc = checkImportDoc(table, manifest.tables[table]!.document, decodeJson(l), { tableOfId, documentSize: 2 << 20 });
           if (typeof doc === "string") throw new Error(`${table}: ${doc}`);
@@ -397,15 +401,282 @@ describe("synthetic: portability", () => {
   });
 });
 
-describe("synthetic: memory", () => {
-  it("streams a million rows with bounded memory", () => {
-    // Retained heap after a full collection, sampled while streaming (garbage not yet collected does not count).
-    setFlagsFromString("--expose-gc");
-    const gc = runInNewContext("gc") as () => void;
-    const retained = () => {
-      gc();
-      return process.memoryUsage().heapUsed;
+describe("synthetic: shard keys and fields", () => {
+  it("a nested shard field gets the tenant key; every key is checked against the shard key validator", () => {
+    const key = () => v.string().regex(/^acme-\d+$/);
+    const s = defineSchema({
+      shards: { org: defineShard({ key: key() }) },
+      tables: { items: defineTable({ owner: v.object({ org: key(), name: v.string() }), n: v.number() }).shard("org", "owner.org") },
+    });
+    const data = synthetic(s, { seed: 1, tenants: { count: 2, shard: "org", key: "acme-{i}" }, tables: { items: { rows: 10 } } });
+    const rows = all(data.rows({ check: true }));
+    expect(rows).toHaveLength(10);
+    for (const r of rows) expect(r.doc.owner.org).toBe(data.tenants[r.tenant]!.key);
+    expect(() => synthetic(s, { seed: 1, tenants: { count: 2, shard: "org", key: "x{i}" }, tables: { items: { rows: 10 } } })).toThrow(/tenants\.key: tenant 0's key "x0" does not match shard org's key validator/);
+    // The shard field takes no spec and no override (the generator fills it).
+    expect(() => synthetic(s, { seed: 1, tenants: { count: 1, shard: "org", key: "acme-{i}" }, tables: { items: { rows: 1, fields: { "owner.org": { values: ["acme-9"] } } } } })).toThrow(/fields\["owner\.org"\]: the shard field holds the tenant key/);
+    expect(() => synthetic(s, { seed: 1, tenants: { count: 1, shard: "org", key: "acme-{i}" }, tables: { items: { rows: 1, overrides: { owner: () => ({ org: "acme-9", name: "x" }) } } } })).toThrow(/overrides\.owner: holds the shard field/);
+  });
+
+  it("typed shard keys: v.id (the default key), uuid and min length", () => {
+    const s = defineSchema({
+      shards: { team: defineShard({ key: v.id("teams") }), u: defineShard({ key: v.string().uuid() }), m: defineShard({ key: v.string().min(6) }) },
+      tables: {
+        teams: defineTable({ teamId: v.id("teams"), name: v.string() }).shard("team", "teamId"),
+        docs: defineTable({ owner: v.string().uuid(), n: v.number() }).shard("u", "owner"),
+        notes: defineTable({ owner: v.string().min(6), n: v.number() }).shard("m", "owner"),
+      },
+    });
+    const teams = synthetic(s, { seed: 2, tenants: { count: 3, shard: "team" }, tables: { teams: { rows: 3 } } });
+    for (const r of teams.rows({ tables: ["teams"], check: true })) expect(r.doc.teamId).toBe(r.doc._id);
+    expect(() => synthetic(s, { seed: 2, tenants: { count: 1, shard: "team", key: "t{i}" }, tables: { teams: { rows: 1 } } })).toThrow(/tenants\.key: tenant 0's key "t0" does not match shard team's key validator/);
+    const uuidKey = (i: number) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+    expect(all(synthetic(s, { seed: 2, tenants: { count: 2, shard: "u", key: uuidKey }, tables: { docs: { rows: 4 } } }).rows({ check: true }))).toHaveLength(4);
+    expect(() => synthetic(s, { seed: 2, tenants: { count: 1, shard: "u" }, tables: { docs: { rows: 1 } } })).toThrow(/tenants\.key: tenant 0's key "t0" does not match shard u's key validator: Expected a UUID/);
+    expect(all(synthetic(s, { seed: 2, tenants: { count: 2, shard: "m", key: "tenant-{i}" }, tables: { notes: { rows: 4 } } }).rows({ check: true }))).toHaveLength(4);
+    expect(() => synthetic(s, { seed: 2, tenants: { count: 1, shard: "m" }, tables: { notes: { rows: 1 } } })).toThrow(/does not match shard m's key validator/);
+  });
+
+  it("the children field takes no spec and no override", () => {
+    const c = config();
+    expect(() => synthetic(schema, { ...c, tables: { ...c.tables, lines: { ...c.tables.lines!, fields: { orderId: { ref: "sequential" } } } } })).toThrow(/fields\["orderId"\]: the children field holds the parent orders row's id/);
+    expect(() => synthetic(schema, { ...c, tables: { ...c.tables, lines: { ...c.tables.lines!, overrides: { orderId: (ctx) => ctx.ref("orders", 0) } } } })).toThrow(/overrides\.orderId: is the children field/);
+    expect(() => synthetic(schema, { ...c, tables: { ...c.tables, lines: { ...c.tables.lines!, overrides: { orgId: () => "x" } } } })).toThrow(/overrides\.orgId: is the shard field/);
+  });
+});
+
+describe("synthetic: config checks", () => {
+  const c = config();
+  const s1 = defineSchema({ tables: { a: defineTable({ n: v.number() }) } });
+  const one = { seed: 1, tenants: { count: 4, shard: "x" } };
+
+  it("values are checked against the field's validator when the config is built", () => {
+    const fields = (f: object) => ({ ...c, tables: { ...c.tables, customers: { rows: 3, fields: f } } }) as SyntheticConfig<typeof schema>;
+    expect(() => synthetic(schema, fields({ score: { values: [1, "x"] } }))).toThrow(/tables\.customers\.fields\["score"\]\.values\[1\]: Expected number/);
+    expect(() => synthetic(schema, fields({ score: { values: [101] } }))).toThrow(/fields\["score"\]\.values\[0\]: Expected at most 100/);
+    expect(() => synthetic(schema, fields({ email: { values: ["nope"] } }))).toThrow(/fields\["email"\]\.values\[0\]: Expected an email address/);
+    const product = synthetic(schema, config()).id("products", 0, 0);
+    expect(() => synthetic(schema, { ...c, tables: { ...c.tables, orders: { rows: 3, fields: { customerId: { values: [product] } } } } } as SyntheticConfig<typeof schema>)).toThrow(/fields\["customerId"\]\.values\[0\]/);
+    expect(() => synthetic(schema, { ...c, tables: { ...c.tables, products: { rows: 3, fields: { "meta.dims": { presence: 1 }, "meta.dims[]": { values: [1, "a"] } } } } } as SyntheticConfig<typeof schema>)).toThrow(/fields\["meta\.dims\[\]"\]\.values\[1\]/);
+    // Ids in values make their table a dependency.
+    const customer = synthetic(schema, config()).id("customers", 0, 0);
+    const d = synthetic(schema, { ...c, tables: { orders: { rows: 3, fields: { customerId: { values: [customer] } } }, customers: { rows: 3 } } } as SyntheticConfig<typeof schema>);
+    expect(d.tables).toEqual(["customers", "orders"]);
+  });
+
+  it("rows({ check: true }) and the sinks' check refuse what an override returns", () => {
+    const data = synthetic(schema, { ...c, tables: { ...c.tables, customers: { ...c.tables.customers!, overrides: { score: (ctx) => (ctx.row === 7 ? 1000 : 1) } } } });
+    expect(all(data.rows({ tables: ["customers"] })).length).toBe(300);
+    expect(() => all(data.rows({ tables: ["customers"], check: true }))).toThrow(/tables\.customers: row 7 of tenant 0 does not pass the table's validator: .*score.*Expected at most 100/);
+    expect(() => [...loaderBatches(data.rows({ tables: ["customers"] }), { check: data })]).toThrow(SyntheticConfigError);
+    expect(() => [...emberExportZip(data.rows({ tables: ["customers"] }), { check: data })]).toThrow(/row 7 of tenant 0/);
+    expect(() => [...loaderBatches(data.rows(), { check: {} as never })]).toThrow(/check must be the SyntheticData/);
+  });
+
+  it("a reference to a table with no rows in some tenant is refused when the config is built", () => {
+    // customers 2 over 3 tenants: tenant 2 has none, but it has orders.
+    expect(() => synthetic(schema, { seed: 1, tenants: { count: 3, shard: "org" }, tables: { customers: { rows: 2 }, orders: { rows: 30 } } })).toThrow(
+      /tables\.orders\.fields\["customerId"\]: references customers, which has no rows in tenant 2 \(t2\)/,
+    );
+    const s = defineSchema({ tables: { a: defineTable({ x: v.optional(v.id("b")) }), b: defineTable({ n: v.number() }) } });
+    const cfg = (presence: number) => ({ seed: 1, tenants: { count: 3, shard: "x" }, tables: { a: { rows: 30, fields: { x: { presence } } }, b: { rows: 2 } } });
+    expect(all(synthetic(s, cfg(0)).rows({ check: true })).length).toBe(32);
+    expect(() => synthetic(s, cfg(0.5))).toThrow(/fields\["x"\]: references b, which has no rows in tenant 2/);
+  });
+
+  it("rows: a number is a total; perTenant is exact; perTenant does not combine with sizes", () => {
+    const per = (rows: SyntheticConfig<typeof s1>["tables"]["a"]) => synthetic(s1, { ...one, tables: { a: rows! } });
+    expect([0, 1, 2, 3].map((i) => per({ rows: 10 }).count("a", i))).toEqual([3, 3, 2, 2]);
+    expect(per({ rows: { total: 10 } }).count("a")).toBe(10);
+    expect([0, 1, 2, 3].map((i) => per({ rows: { perTenant: 5 } }).count("a", i))).toEqual([5, 5, 5, 5]);
+    expect(() => synthetic(s1, { seed: 1, tenants: { count: 4, shard: "x", sizes: { zipf: 1 } }, tables: { a: { rows: { perTenant: 5 } } } })).toThrow(/tables\.a\.rows: \{ perTenant \} is exact in every tenant and does not combine with tenants\.sizes/);
+    expect(() => per({ rows: { total: 1, perTenant: 1 } as never })).toThrow(/tables\.a\.rows: expected a number, \{ total \} or \{ perTenant \}/);
+    expect(() => per({ rows: 1.5 })).toThrow(/tables\.a\.rows: expected a non-negative integer/);
+  });
+
+  it("formats fit their length bounds or are refused; int: false and time respect the validator", () => {
+    const at = Date.UTC(2027, 0, 1);
+    const s = defineSchema({ tables: { a: defineTable({ e: v.string().email().max(15), u: v.string().url().min(40), id: v.string().uuid(), n: v.number().int(), t: v.number().min(at) }) } });
+    const data = synthetic(s, { seed: 4, tenants: { count: 1, shard: "x" }, tables: { a: { rows: 300, fields: { e: { min: 14 }, t: { time: { start: at, end: at + 1000 } } } } } });
+    for (const r of data.rows({ check: true })) {
+      expect(r.doc.e.length).toBeGreaterThanOrEqual(14);
+      expect(r.doc.e.length).toBeLessThanOrEqual(15);
+      expect(r.doc.u.length).toBeGreaterThanOrEqual(40);
+    }
+    const cfg = (fields: Record<string, FieldSpec>) => ({ seed: 4, tenants: { count: 1, shard: "x" }, tables: { a: { rows: 1, fields } } });
+    const tiny = defineSchema({ tables: { a: defineTable({ e: v.string().email().max(10) }) } });
+    expect(() => synthetic(tiny, cfg({}))).toThrow(/fields\["e"\]: the generated emails .* cannot fit the length bounds \[0, 10\]/);
+    const shortUuid = defineSchema({ tables: { a: defineTable({ id: v.string().uuid().max(30) }) } });
+    expect(() => synthetic(shortUuid, cfg({}))).toThrow(/fields\["id"\]: a UUID has 36 characters/);
+    expect(() => synthetic(s, cfg({ n: { int: false } }))).toThrow(/fields\["n"\]\.int: the validator is \.int\(\)/);
+    expect(() => synthetic(s, cfg({ t: { time: true } }))).toThrow(/fields\["t"\]\.time: timestamps in .* fall outside the validator's bounds/);
+  });
+
+  it("spec keys that do not apply to the field are refused", () => {
+    const fields = (f: object) => ({ ...c, tables: { ...c.tables, customers: { rows: 3, fields: f } } }) as SyntheticConfig<typeof schema>;
+    expect(() => synthetic(schema, fields({ note: { presense: 0.5 } }))).toThrow(/fields\["note"\]\.presense: not a field spec key/);
+    expect(() => synthetic(schema, fields({ score: { probability: 0.5 } }))).toThrow(/fields\["score"\]\.probability: does not apply to a number field/);
+    expect(() => synthetic(schema, fields({ name: { ref: "uniform" } }))).toThrow(/fields\["name"\]\.ref: does not apply to a string field/);
+    expect(() => synthetic(schema, fields({ name: { values: ["abcd"], min: 3 } }))).toThrow(/fields\["name"\]\.min: does not apply to a field with values/);
+    expect(() => synthetic(schema, fields({ note: { presence: 0, min: 3, int: true } }))).toThrow(/fields\["note"\]\.int: does not apply to a string field/);
+    expect(() => synthetic(schema, { ...c, tables: { ...c.tables, customers: { rows: 1, field: {} } } } as never)).toThrow(/tables\.customers\.field: not a table option/);
+    // A union takes its members' keys.
+    const u = defineSchema({ tables: { a: defineTable({ x: v.union(v.number(), v.string()) }) } });
+    const ok = synthetic(u, { seed: 1, tenants: { count: 1, shard: "x" }, tables: { a: { rows: 50, fields: { x: { min: 2, max: 4, weights: [1, 1] } } } } });
+    for (const r of ok.rows({ check: true })) expect(typeof r.doc.x === "number" ? r.doc.x : r.doc.x.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("dependsOn puts a table after the tables its overrides reference", () => {
+    const s = defineSchema({ tables: { a: defineTable({ link: v.string() }), b: defineTable({ n: v.number() }) } });
+    const cfg = (dependsOn?: readonly "b"[]): SyntheticConfig<typeof s> => ({
+      seed: 1,
+      tenants: { count: 1, shard: "x" },
+      tables: { a: { rows: 3, ...(dependsOn ? { dependsOn } : {}), overrides: { link: (ctx) => ctx.ref("b", ctx.row) } }, b: { rows: 3 } },
+    });
+    expect(synthetic(s, cfg()).tables).toEqual(["a", "b"]);
+    const data = synthetic(s, cfg(["b"]));
+    expect(data.tables).toEqual(["b", "a"]);
+    expect(all(data.rows({ tables: ["a"] })).map((r) => r.doc.link)).toEqual([0, 1, 2].map((i) => data.id("b", 0, i)));
+    expect(() => synthetic(s, { ...cfg(), tables: { a: { rows: 1, dependsOn: ["c" as "b"] } } })).toThrow(/tables\.a\.dependsOn: "c" is not a generated table/);
+  });
+
+  it("union weights by literal value refuse members that share a key", () => {
+    const s = defineSchema({ tables: { a: defineTable({ x: v.union(v.literal(1), v.literal("1")), y: v.union(v.null(), v.literal("null"), v.literal(2)) }) } });
+    const cfg = (fields: Record<string, FieldSpec>) => ({ seed: 1, tenants: { count: 1, shard: "x" }, tables: { a: { rows: 20, fields } } });
+    expect(() => synthetic(s, cfg({ x: { weights: { "1": 1 } } }))).toThrow(/fields\["x"\]\.weights: members 0 and 1 share the key "1" \(v\.literal\(1\) and v\.literal\("1"\)\): weight them by index/);
+    expect(() => synthetic(s, cfg({ y: { weights: { "2": 1 } } }))).toThrow(/fields\["y"\]\.weights: members 0 and 1 share the key "null" \(v\.null\(\) and v\.literal\("null"\)\)/);
+    const ok = all(synthetic(s, cfg({ x: { weights: [0, 1] }, y: { weights: [1, 0, 0] } })).rows({ check: true }));
+    expect(ok.every((r) => r.doc.x === "1" && r.doc.y === null)).toBe(true);
+  });
+
+  it("zipf exponents must be finite and positive", () => {
+    const ref = (zipf: number) => ({ ...c, tables: { ...c.tables, orders: { ...c.tables.orders!, fields: { customerId: { ref: { zipf } } } } } });
+    for (const z of [Infinity, Number.NaN, 0, -1]) expect(() => synthetic(schema, ref(z))).toThrow(/fields\["customerId"\]\.ref: expected "uniform", "sequential" or \{ zipf/);
+    for (const z of [Infinity, Number.NaN]) expect(() => synthetic(schema, config({ tenants: { count: 2, shard: "org", sizes: { zipf: z } } }))).toThrow(/tenants\.sizes\.zipf must be a finite number > 0/);
+  });
+
+  it("rows() options are checked", () => {
+    const data = synthetic(schema, config());
+    expect(() => all(data.rows({ start: 1.5 }))).toThrow(/rows\(\): start must be an integer >= 0/);
+    expect(() => all(data.rows({ end: -1 }))).toThrow(/rows\(\): end must be an integer >= 0/);
+    expect(() => all(data.rows({ after: { table: "orders", tenant: 0, row: 0.5 } }))).toThrow(/rows\(\): after must be/);
+    expect(() => all(data.rows({ tabels: ["orders"] } as never))).toThrow(/rows\(\): unknown option tabels/);
+  });
+
+  it("sink options are checked", () => {
+    const data = synthetic(schema, config());
+    for (const chunkBytes of [Number.NaN, 0, -1, 1.5]) expect(() => [...emberExportZip(data.rows(), { chunkBytes })]).toThrow(/emberExportZip: chunkBytes must be a positive integer/);
+    expect(() => [...emberExportZip(data.rows(), { createdAt: Number.NaN })]).toThrow(/emberExportZip: createdAt/);
+    expect(() => [...loaderBatches(data.rows(), { maxBytes: Number.NaN })]).toThrow(/loaderBatches: maxBytes must be a positive integer/);
+  });
+});
+
+describe("synthetic: scatter", () => {
+  it("permute is a bijection of [0, n)", () => {
+    for (const n of [1, 2, 3, 5, 1000, 1024, 1025, 65_537]) {
+      const seen = new Set<number>();
+      let bad = 0;
+      for (let i = 0; i < n; i++) {
+        const x = permute(i, n, 0xabcdef);
+        if (!(Number.isInteger(x) && x >= 0 && x < n)) bad++;
+        seen.add(x);
+      }
+      expect(bad).toBe(0);
+      expect(seen.size).toBe(n);
+    }
+  });
+
+  it("zipf references with scatter spread the hot rows; tenant sizes can be scattered too", () => {
+    const tables = config().tables;
+    const big = synthetic(schema, config({ tenants: { count: 1, shard: "org" }, tables: { ...tables, customers: { ...tables.customers!, rows: 20_000 }, orders: { ...tables.orders!, rows: 20_000, fields: { ...tables.orders!.fields, customerId: { ref: { zipf: 1.2, scatter: true } } } } } }));
+    const rowOf = new Map(all(big.rows({ tables: ["customers"] })).map((r) => [r.doc._id, r.row]));
+    const hits = new Map<number, number>();
+    for (const r of big.rows({ tables: ["orders"] })) {
+      const row = rowOf.get(r.doc.customerId)!;
+      hits.set(row, (hits.get(row) ?? 0) + 1);
+    }
+    const ranked = [...hits].sort((a, b) => b[1] - a[1]);
+    const h = Array.from({ length: 20_000 }, (_, i) => 1 / Math.pow(i + 1, 1.2)).reduce((a, b) => a + b, 0);
+    // The same Zipf shares, on other rows: the ten hottest are not rows 0–9.
+    expect(Math.abs(ranked[0]![1] / 20_000 - 1 / h)).toBeLessThan(0.01);
+    expect(ranked.slice(0, 10).filter(([row]) => row < 10).length).toBeLessThan(3);
+    const sizes = (scatter: boolean) => {
+      const z = synthetic(schema, config({ tenants: { count: 8, shard: "org", sizes: { zipf: 1, scatter } } }));
+      return z.tenants.map((t) => z.count("orders", t.index));
     };
+    const plain = sizes(false);
+    const scattered = sizes(true);
+    expect([...scattered].sort((a, b) => b - a)).toEqual(plain);
+    expect(scattered).not.toEqual(plain);
+  });
+});
+
+describe("synthetic: types", () => {
+  it("table names, ids and documents come from the schema", () => {
+    const data = synthetic(schema, config());
+    expectTypeOf(data.id("customers", 0, 0)).toEqualTypeOf<GenericId<"customers">>();
+    expectTypeOf(data.doc("orders", 0, 0).status).toEqualTypeOf<"open" | "paid" | "void">();
+    for (const r of data.rows({ tables: ["lines"], end: 1 })) expectTypeOf(r.doc.orderId).toEqualTypeOf<GenericId<"orders">>();
+    // @ts-expect-error: not a table of the schema
+    expect(() => data.count("nope")).toThrow(SyntheticConfigError);
+    type Tables = TableName<typeof schema>;
+    const typeOnly = (ctx: SyntheticContext<Tables>) => {
+      expectTypeOf(ctx.ref("customers", 0)).toEqualTypeOf<GenericId<"customers">>();
+      // @ts-expect-error: not a table of the schema
+      ctx.ref("nope", 0);
+      // @ts-expect-error: not a table of the schema
+      ctx.count("nope");
+    };
+    void typeOnly;
+    type Overrides = NonNullable<NonNullable<SyntheticConfig<typeof schema>["tables"]["orders"]>["overrides"]>;
+    expectTypeOf<Parameters<NonNullable<Overrides["total"]>>[0]>().toEqualTypeOf<SyntheticContext<Tables>>();
+    // @ts-expect-error: dependsOn names tables of the schema
+    const bad: SyntheticConfig<typeof schema>["tables"] = { orders: { rows: 1, dependsOn: ["nope"] } };
+    void bad;
+  });
+});
+
+describe("synthetic: random schemas (property test)", () => {
+  it("every document passes its validator and every reference resolves, over every validator kind", () => {
+    const rng = new Rng(233);
+    let docs = 0;
+    for (let k = 0; k < 30; k++) {
+      const s = defineSchema({
+        tables: {
+          parent: defineTable(randomFields(rng, ["parent"], 0)),
+          child: defineTable({ parentId: v.id("parent"), ...randomFields(rng, ["parent", "child"], 0) }),
+        },
+      });
+      const tableOf = tableOfIdIn(s.manifest);
+      const data = synthetic(s, { seed: k, tenants: { count: 2, shard: "x" }, tables: { parent: { rows: 20 }, child: { rows: 40 } } });
+      const ids = new Set<string>(all(data.rows()).map((r) => r.doc._id));
+      for (const r of data.rows({ check: true })) {
+        const { _id, _creationTime, ...fields } = r.doc;
+        const doc = s.manifest.tables[r.table]!.document;
+        const res = validate(doc, fields, { tableOfId: tableOf });
+        if (!res.ok) throw new Error(`schema ${k} ${r.table}: ${res.path}: ${res.message}\n${JSON.stringify(doc)}`);
+        const refs: Array<[string, string]> = [];
+        refsIn(doc, fields, refs);
+        for (const [table, id] of refs) expect(ids.has(id) && tableOf(id) === table, `schema ${k}: ${table} ${id}`).toBe(true);
+        docs++;
+      }
+    }
+    expect(docs).toBe(30 * 60);
+  });
+});
+
+describe("synthetic: memory", () => {
+  // Retained memory after a full collection (garbage not yet collected does not count): the heap plus ArrayBuffer
+  // backing stores, which live outside it (a Float64Array per parent would not show in heapUsed).
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  const retained = () => {
+    gc();
+    const m = process.memoryUsage();
+    return m.heapUsed + m.arrayBuffers;
+  };
+
+  it("streams a million rows with bounded memory", () => {
     const s = defineSchema({ tables: { events: defineTable({ kind: v.union(v.literal("a"), v.literal("b")), at: v.number(), body: v.string() }) } });
     const data = synthetic(s, { seed: 7, tenants: { count: 1, shard: "x" }, text: { min: 4, max: 12 }, tables: { events: { rows: 1_000_000 } } });
     const before = retained();
@@ -420,9 +691,92 @@ describe("synthetic: memory", () => {
     // Keeping the documents would retain well over 100 MB; streaming keeps nothing between rows.
     expect(peak).toBeLessThan(8 * 1024 * 1024);
   }, 60_000);
+
+  const parentChild = defineSchema({ tables: { p: defineTable({ k: v.number() }), c: defineTable({ pId: v.id("p"), n: v.number() }) } });
+
+  it("random access into a children table keeps one number per 1,024 parents, not one per parent", () => {
+    const parents = 2_000_000;
+    const before = retained();
+    const data = synthetic(parentChild, { seed: 9, tenants: { count: 1, shard: "x" }, tables: { p: { rows: parents }, c: { children: { of: "p", field: "pId", count: { min: 0, max: 2 } } } } });
+    const n = data.count("c", 0);
+    const last = data.doc("c", 0, n - 1);
+    const tail = all(data.rows({ tables: ["c"], start: n - 3 }));
+    const kept = retained() - before;
+    expect(tail.map((r) => r.row)).toEqual([n - 3, n - 2, n - 1]);
+    expect(tail[2]!.doc).toEqual(last);
+    // One number per parent would retain 16 MB; checkpoints every 1,024 parents keep ~16 KB.
+    expect(kept).toBeLessThan(2 * 1024 * 1024);
+  }, 60_000);
+
+  it("checkpoints: random access across many blocks and more tenants than the cache keeps equals streaming", () => {
+    const data = synthetic(parentChild, { seed: 10, tenants: { count: 70, shard: "x" }, tables: { p: { rows: { perTenant: 2_100 } }, c: { children: { of: "p", field: "pId", count: { min: 0, max: 2 } } } } });
+    const streamed = new Map([0, 35, 69].map((t) => [t, all(data.rows({ tables: ["c"], tenants: [t] }))]));
+    const check = () => {
+      for (const [t, rows] of streamed) for (const i of [0, 1, 1023, 1024, 2047, rows.length - 1]) expect(data.doc("c", t, rows[i]!.row)).toEqual(rows[i]!.doc);
+    };
+    check();
+    // Touch every tenant (70 > the 64 kept), then the first ones again: rebuilt checkpoints give the same rows.
+    for (let t = 0; t < 70; t++) data.doc("c", t, data.count("c", t) - 1);
+    check();
+  });
 });
 
 // ---------------------------------------------------------------------------------------------- helpers
+
+/** `tableOfId` for any schema's manifest. */
+function tableOfIdIn(m: SchemaManifest): (id: string) => string | undefined {
+  const byPrefix = new Map(Object.entries(m.tables).map(([t, tm]) => [tm.idPrefix, t]));
+  return (id) => byPrefix.get(id.slice(0, id.lastIndexOf("_")));
+}
+
+/** Random object fields over every validator kind the generator fills (no files, no patterns). */
+function randomFields(rng: Rng, ids: readonly string[], depth: number): Record<string, GenericValidator> {
+  const out: Record<string, GenericValidator> = {};
+  for (let i = 0, n = rng.int(1, 4); i < n; i++) {
+    const x = randomValidator(rng, ids, depth);
+    out[`f${i}`] = rng.next() < 0.3 ? v.optional(x) : x;
+  }
+  return out;
+}
+
+function randomValidator(rng: Rng, ids: readonly string[], depth: number): GenericValidator {
+  const leaves: Array<() => GenericValidator> = [
+    () => v.string(),
+    () => v.string().min(2).max(9),
+    () => v.string().email(),
+    () => v.string().url(),
+    () => v.string().uuid(),
+    () => v.number(),
+    () => v.number().int().min(-3).max(3),
+    () => v.int64(),
+    () => v.boolean(),
+    () => v.null(),
+    () => v.any(),
+    () => v.bytes(),
+    () => v.literal("s"),
+    () => v.literal(3),
+    () => v.literal(true),
+    () => v.literal(5n),
+    ...ids.map((t) => () => v.id(t)),
+  ];
+  const sub = () => randomValidator(rng, ids, depth + 1);
+  const composites: Array<() => GenericValidator> = [
+    () => v.array(sub()),
+    () => v.array(sub()).min(1).max(3),
+    () => v.record(sub()),
+    () => v.object(randomFields(rng, ids, depth + 1)),
+    () => v.union(sub(), sub()),
+    () => v.nullable(sub()),
+    // Discriminated union of objects.
+    () => v.union(v.object({ kind: v.literal("a"), x: sub() }), v.object({ kind: v.literal("b"), y: v.optional(sub()) })),
+    // Records of objects, arrays of objects with optional fields.
+    () => v.record(v.object(randomFields(rng, ids, depth + 1))),
+    () => v.array(v.object({ p: v.optional(sub()), q: sub() })),
+    ...ids.map((t) => () => v.record(v.id(t))),
+  ];
+  const pool = depth < 3 && rng.next() < 0.5 ? composites : leaves;
+  return rng.pick(pool)();
+}
 
 /** A table name the test's generic functions take (they are not tied to one table). */
 const unsafeTable = (t: string) => t as "customers";

@@ -2,7 +2,7 @@
 // the `ember export` ZIP that `ember import ember` reads (contracts.md "Importing from Convex"). Pure JS.
 
 import { bytesToBase64, encodeJson } from "@freecorps/ember-values";
-import type { SyntheticRow } from "./synthetic.ts";
+import type { SyntheticDoc, SyntheticRow } from "./synthetic.ts";
 import { ZipStream } from "./synthetic-zip.ts";
 
 /** One loader mutation call: documents of one table for one shard, each carrying its `_id` (no `_creationTime`). */
@@ -12,11 +12,21 @@ export interface SyntheticBatch {
   docs: Array<{ _id: string } & Record<string, unknown>>;
 }
 
+/** What a sink's `check` takes: the `SyntheticData` the rows come from (its `checkRow`). */
+export interface RowChecker {
+  checkRow(row: { table: string; tenant: number; row: number; doc: SyntheticDoc }): void;
+}
+
 export interface LoaderBatchOptions {
   /** Documents per batch (default 500). Mind the engine's 8k rows written per transaction: index entries count. */
   maxDocs?: number;
   /** Tagged-JSON bytes per batch (default 512 KiB; a mutation's arguments go over the wire as JSON). */
   maxBytes?: number;
+  /**
+   * Check every document (overrides included) against its table's validator before batching it: pass the
+   * `SyntheticData` the rows come from (`loaderBatches(data.rows(), { check: data })`). A refused one throws.
+   */
+  check?: RowChecker;
 }
 
 /**
@@ -29,10 +39,12 @@ export function* loaderBatches(rows: Iterable<SyntheticRow>, o: LoaderBatchOptio
   const maxDocs = o.maxDocs ?? 500;
   const maxBytes = o.maxBytes ?? 512 * 1024;
   if (!(Number.isSafeInteger(maxDocs) && maxDocs > 0)) throw new RangeError("loaderBatches: maxDocs must be a positive integer");
-  if (!(maxBytes > 0)) throw new RangeError("loaderBatches: maxBytes must be positive");
+  if (!(Number.isSafeInteger(maxBytes) && maxBytes > 0)) throw new RangeError("loaderBatches: maxBytes must be a positive integer");
+  const check = checkerOf(o.check, "loaderBatches");
   let cur: SyntheticBatch | undefined;
   let bytes = 0;
   for (const r of rows) {
+    check?.checkRow(r);
     const { _creationTime: _, ...doc } = r.doc;
     const size = encodeJson(doc).length + 1;
     if (cur && (cur.shard !== r.shard || cur.table !== r.table || cur.docs.length >= maxDocs || bytes + size > maxBytes)) {
@@ -56,6 +68,13 @@ export interface EmberExportZipOptions {
   createdAt?: number;
   /** Bytes buffered before a chunk is emitted. Default 256 KiB. */
   chunkBytes?: number;
+  /** As `loaderBatches`'s `check`: the `SyntheticData` the rows come from, to check every document. */
+  check?: RowChecker;
+}
+
+function checkerOf(c: RowChecker | undefined, sink: string): RowChecker | undefined {
+  if (c !== undefined && typeof (c as Partial<RowChecker>)?.checkRow !== "function") throw new TypeError(`${sink}: check must be the SyntheticData the rows come from`);
+  return c;
 }
 
 const b64url = (s: string): string => bytesToBase64(new TextEncoder().encode(s), true);
@@ -69,6 +88,10 @@ const b64url = (s: string): string => bytesToBase64(new TextEncoder().encode(s),
  */
 export function* emberExportZip(rows: Iterable<SyntheticRow>, o: EmberExportZipOptions = {}): Generator<Uint8Array> {
   const chunkBytes = o.chunkBytes ?? 256 * 1024;
+  if (!(Number.isSafeInteger(chunkBytes) && chunkBytes > 0)) throw new RangeError("emberExportZip: chunkBytes must be a positive integer");
+  if (o.createdAt !== undefined && !(Number.isSafeInteger(o.createdAt) && o.createdAt >= 0)) throw new RangeError("emberExportZip: createdAt must be a timestamp in ms");
+  if (o.project !== undefined && typeof o.project !== "string") throw new TypeError("emberExportZip: project must be a string");
+  const check = checkerOf(o.check, "emberExportZip");
   const zip = new ZipStream();
   const enc = new TextEncoder();
   const shards = new Map<string, Record<string, number>>();
@@ -84,6 +107,7 @@ export function* emberExportZip(rows: Iterable<SyntheticRow>, o: EmberExportZipO
     return zip.write(bytes);
   };
   for (const r of rows) {
+    check?.checkRow(r);
     const key = `${r.shard}\u0000${r.table}`;
     if (key !== open) {
       if (open !== undefined) {

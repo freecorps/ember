@@ -150,6 +150,31 @@ function helper2(x: number): number {
 }
 
 /**
+ * A seeded bijection of [0, n) (n up to 2^53), in O(1) memory: a 4-round balanced Feistel network over the smallest
+ * even number of bits that covers `n`, cycle-walking until the value lands in [0, n) (the domain is under 4n, so a
+ * few rounds at most on average). `permute(i, n, key)` for i in [0, n) visits every index of [0, n) exactly once.
+ */
+export function permute(i: number, n: number, key: number): number {
+  if (n <= 1) return i;
+  const bits = Math.max(2, Math.ceil(Math.log2(n)));
+  const m = 2 ** Math.ceil(bits / 2);
+  let x = i;
+  do {
+    let l = Math.floor(x / m);
+    let r = x % m;
+    for (let k = 0; k < 4; k++) {
+      // Both halves are below m (a power of two up to 2^27), so the XOR stays below m.
+      const f = mix(mix(key, k), r) % m;
+      const next = l ^ f;
+      l = r;
+      r = next;
+    }
+    x = l * m + r;
+  } while (x >= n);
+  return x;
+}
+
+/**
  * Splits `total` into integer parts proportional to `weights` (largest remainder; ties to the lower index), so the
  * parts always sum to `total` exactly.
  */
