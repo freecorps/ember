@@ -43,8 +43,11 @@ const NATIVE_STUB_FILES = new Set([STUBS_FILE, "packages/runtime/src/index.ts"])
 export const SHARD_FILE = "packages/runtime/src/shard.ts";
 
 const ID_METHODS = new Set(["idFromName", "getByName", "idFromString"]);
-/** A file that mentions none of these cannot break a rule (checkRepo skips parsing it). */
-const MENTIONS = /idFromName|getByName|idFromString|SHARD|SYSTEM|AUTH|shardStub|ShardStub|\\u/;
+/**
+ * A file that mentions none of these cannot break a rule (checkRepo skips parsing it). `ShardStub` covers
+ * `nativeShardStub`. Every name a rule looks at must match: the test checks one snippet per rule.
+ */
+export const MENTIONS = /idFromName|getByName|idFromString|SHARD|SYSTEM|AUTH|shardStub|ShardStub|\\u/;
 const BINDINGS = new Set(["SHARD", "SYSTEM", "AUTH"]);
 /** Arguments that name a singleton instance: the message then points at the helper to use. */
 const SINGLETON_ARG = /^(["'`](system|auth|global:main)["'`]|REPLICATED_SOURCE|.*\binstance\b.*)$/;

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { checkEntryPoints, checkFile, checkRepo, listedEntryPoints, publicMethods, SHARD_FILE, shardMembers } from "./check-singletons.ts";
+import { checkEntryPoints, checkFile, checkRepo, listedEntryPoints, publicMethods, SHARD_FILE, shardMembers, MENTIONS } from "./check-singletons.ts";
 
 const root = join(import.meta.dir, "..");
 const messages = (path: string, text: string) => checkFile(path, text).map((v) => v.message);
@@ -141,6 +141,24 @@ export const SHARD_ENTRY_POINTS = [${listed}] as const;`;
       "Shard has a public member with a computed name, [name], that is not a string literal: RPC may expose it under a name SHARD_ENTRY_POINTS cannot list; use a plain method name, or make it private",
     ]);
     expect(checkEntryPoints(cls(`  private async [name](): Promise<void> {}`, ""))).toEqual([]);
+  });
+
+  test("checkRepo's prefilter keeps every file a rule could flag (one snippet per rule)", () => {
+    const snippets = [
+      `ns.idFromName(x)`,
+      `ns.getByName(x)`,
+      `ns.idFromString(x)`,
+      `env.SHARD`,
+      `env.SYSTEM`,
+      `const { AUTH } = env`,
+      `shardStub(env, m, REPLICATED_SOURCE)`,
+      `import { nativeShardStub } from "./stubs.ts"; nativeShardStub(env, m, s);`,
+      `env.\\u0053YSTEM`,
+    ];
+    for (const code of snippets) {
+      expect(MENTIONS.test(code)).toBe(true);
+      expect(messages("packages/runtime/src/x.ts", code).length).toBeGreaterThan(0);
+    }
   });
 
   test("nativeShardStub (the uncounted public helper) is refused outside stubs.ts and the runtime's index.ts", () => {
