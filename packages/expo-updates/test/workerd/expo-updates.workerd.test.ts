@@ -6,7 +6,7 @@
  */
 import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { parseMultipart, parseSfvDictionary } from "../../src/index.ts";
+import { inRollout, parseMultipart, parseSfvDictionary } from "../../src/index.ts";
 import worker, { expoUpdatesProbes as probes } from "./worker.ts";
 
 type Env = typeof env;
@@ -222,10 +222,10 @@ describe("expo-updates in workerd", () => {
     for (let i = 0; i < 200; i++) got.push(await ask(host, "expoUpdates", { "expo-channel-name": "ro", "eas-client-id": `dev-${i}` }, counted.env));
     expect(counted.rpcs()).toBe(1);
     expect(probes.renders - renders).toBe(2);
-    const share = got.filter((g) => g.id === v2.id).length / got.length;
-    expect(share).toBeGreaterThan(0.2);
-    expect(share).toBeLessThan(0.4);
-    expect(got.every((g) => g.id === v1.id || g.id === v2.id)).toBe(true);
+    // The salt is v2's random UUID, so the share is a binomial draw: check every install against the pure oracle
+    // instead of a band (uniformity over fixed salts is test/rollout.test.ts's job).
+    expect(got.map((g) => g.id)).toEqual(got.map((_, i) => (inRollout(`dev-${i}`, v2.id, 30) ? v2.id : v1.id)));
+    expect(got.some((g) => g.id === v2.id) && got.some((g) => g.id === v1.id)).toBe(true);
     expect(got.filter((g) => g.cache === "MISS")).toHaveLength(2);
   });
 
