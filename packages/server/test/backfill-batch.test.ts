@@ -276,17 +276,39 @@ describe("backfill: a projected row keys exactly like the whole document", () =>
     const layout = layoutOf("orders", (schema as any).manifest.tables.orders.document);
     const full = s.driver.exec(`SELECT * FROM "orders" ORDER BY "_rowid"`).rows.map((r) => decodeRow(layout, r) as Record<string, unknown>);
     const rnd = prng(5);
+    // Same checks as one expect() per comparison, collected and asserted once: ~300k expect() calls took ~2 s idle
+    // and timed out at 30 s under a full parallel run.
+    const mismatches: string[] = [];
+    let checks = 0;
+    let rows = 0;
     for (let t = 0; t < 200; t++) {
       const paths = PATHS.filter(() => rnd() < 0.3);
       if (!paths.length) paths.push(PATHS[Math.floor(rnd() * PATHS.length)]!);
       const p = projectLayout(layout, paths);
       const got = s.driver.exec(`SELECT ${p.select} FROM "orders" ORDER BY "_rowid"`).rows.map((r) => decodeRow(p.layout, r) as Record<string, unknown>);
+      if (got.length !== full.length) {
+        // Reported, and the rows of this path set are not compared (they cannot be paired); `rows` then falls short too.
+        mismatches.push(`${paths.join(",")}: ${got.length} rows, want ${full.length}`);
+        continue;
+      }
+      const key = (d: Record<string, unknown>) => Buffer.from(docKey(d as any, paths)).toString("hex");
       for (let i = 0; i < full.length; i++) {
-        const key = (d: Record<string, unknown>) => Buffer.from(docKey(d as any, paths)).toString("hex");
-        expect(key(got[i]!), `${paths.join(",")} row ${i}`).toBe(key(full[i]!));
-        for (const path of paths) expect(Object.is(fieldOf(got[i]!, path), fieldOf(full[i]!, path)) || typeof fieldOf(full[i]!, path) === "object").toBe(true);
+        rows++;
+        checks++;
+        const k = key(got[i]!);
+        const want = key(full[i]!);
+        if (k !== want) mismatches.push(`${paths.join(",")} row ${i}: key ${k}, want ${want}`);
+        for (const path of paths) {
+          checks++;
+          const g = fieldOf(got[i]!, path);
+          const f = fieldOf(full[i]!, path);
+          if (!(Object.is(g, f) || typeof f === "object")) mismatches.push(`${paths.join(",")} row ${i} ${path}: ${String(g)}, want ${String(f)}`);
+        }
       }
     }
+    expect(mismatches.slice(0, 20)).toEqual([]);
+    expect(rows).toBe(200 * 300);
+    expect(checks).toBeGreaterThan(rows);
   });
 
   test("db index and aggregate over dotted paths: backfilled = live", () => {
