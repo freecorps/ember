@@ -13,7 +13,7 @@ import { createExecutionContext, env, evictDurableObject, runInDurableObject, SE
 import { afterAll, describe, expect, it } from "vitest";
 import { action, defineSchema, defineShard, defineTable, mutation, query, tmpKey, v, type ActionCtx, type E2eeEnvelope, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
-import { ActionRunner, createEmberWorker, type ActionJobMessage, type EmberConfig, type IndexMessage, type R2EventMessage, type ShardApi, type VectorizeLike } from "../src/index.ts";
+import { ActionRunner, createEmberWorker, type ActionJobMessage, type EmberConfig, type IndexMessage, type R2EventMessage, type Shard, type ShardApi, type VectorizeLike } from "../src/index.ts";
 import { setMetricsSink } from "../src/metrics.ts";
 import { countedStub, SINGLETON_HOOK, singletonCallsBetween, singletonScope, singletonScopesAvailable, singletonTotals } from "../src/singletons.ts";
 import { shardStub as runtimeShardStub, singletonStub } from "../src/stubs.ts";
@@ -361,7 +361,7 @@ describe("singleton guard: counts land in the execution data point", () => {
     await until(() => registeredAt(shard), (at) => at !== null);
     await sleep(SETTLE_MS);
     const metricsOf = (o: unknown) => (o as { metrics?: { singletons?: unknown } }).metrics?.singletons;
-    const got = await runInDurableObject(shardStub(shard), async (inst: { mutation: (...a: unknown[]) => Promise<unknown> }) => {
+    const got = await runInDurableObject(shardStub(shard), async (inst: Shard) => {
       // Two callers batched into one group commit (windowMs 5). A's scope has no call and arms the drain timer, so the
       // batch flushes in A's scope; B counted one call before enqueuing. B's reply must carry it, A's must not.
       const a = singletonScope(() => inst.mutation(shard, "runs:add", { label: "a" }, null, false, { caller: true }), true);
