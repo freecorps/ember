@@ -1,6 +1,10 @@
 export { createEmberWorker, type EmberWorker, type StatusResponse } from "./worker.ts";
 export { ActionRunner, ActionCallError, type ShardApi, type RunActionOptions } from "./actions.ts";
-export { locationHintFor, shardStub } from "./stubs.ts";
+// The public `shardStub` is the native stub and counts nothing (PLAN D16): never give it a singleton name
+// (`global:main`); app code reaches singletons through the runtime, which counts them (stubs.ts `singletonStub`).
+export { locationHintFor, nativeShardStub as shardStub } from "./stubs.ts";
+/** Singleton guard diagnostics (PLAN D16): every singleton RPC this isolate counted, for tests and tooling. */
+export { singletonCallsBetween, singletonTotals, type SingletonCounts } from "./singletons.ts";
 export {
   Shard,
   DEFAULT_SEARCH_DEBOUNCE_MS,

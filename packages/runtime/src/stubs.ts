@@ -1,7 +1,8 @@
-import { resolveLocationHint } from "@freecorps/ember-server";
+import { REPLICATED_SOURCE, resolveLocationHint } from "@freecorps/ember-server";
 import { getEmberConfig, type EmberEnv } from "./config.ts";
 import type { SchemaManifest } from "./engine-types.ts";
 import type { Shard } from "./shard.ts";
+import { countedStub } from "./singletons.ts";
 import type { System } from "./system.ts";
 
 /**
@@ -38,15 +39,60 @@ function workerHint(shard: string): string | undefined {
   return typeof hint === "string" && hint ? hint : undefined;
 }
 
-export function shardStub(env: EmberEnv, manifest: Pick<SchemaManifest, "shards">, shard: string): DurableObjectStub<Shard> {
+/**
+ * `@freecorps/ember-runtime`'s public `shardStub`: the native Durable Object stub, uncounted for every shard, as before
+ * #221, so it stays usable where workerd wants a native stub (`evictDurableObject`, `runInDurableObject`). Like Auth's
+ * public `stub()`, it is app code's way in, not the runtime's: `lint:singletons` refuses it inside packages/*\/src
+ * (the runtime calls `shardStub` below).
+ */
+export function nativeShardStub(env: EmberEnv, manifest: Pick<SchemaManifest, "shards">, shard: string): DurableObjectStub<Shard> {
   const hint = locationHintFor(manifest, env, shard);
   const id = env.SHARD.idFromName(shard);
-  const stub = hint ? env.SHARD.get(id, { locationHint: hint as DurableObjectLocationHint }) : env.SHARD.get(id);
-  return stub as unknown as DurableObjectStub<Shard>;
+  return (hint ? env.SHARD.get(id, { locationHint: hint as DurableObjectLocationHint }) : env.SHARD.get(id)) as unknown as DurableObjectStub<Shard>;
 }
 
-/** The singleton System DO (crons, restore journal), or null when the Worker has no SYSTEM binding. */
-export function systemStub(env: EmberEnv): DurableObjectStub<System> | null {
-  const ns = env.SYSTEM;
-  return ns ? (ns.get(ns.idFromName("system")) as unknown as DurableObjectStub<System>) : null;
+/**
+ * A shard's Durable Object stub, as the runtime makes it. `global:main` is a singleton (PLAN D16): its stub counts
+ * every RPC made through it (singletons.ts), whether the name was written as `REPLICATED_SOURCE` or reached by routing
+ * (`ctx.onShard`, a function routed to the global shard).
+ */
+export function shardStub(env: EmberEnv, manifest: Pick<SchemaManifest, "shards">, shard: string): DurableObjectStub<Shard> {
+  const stub = nativeShardStub(env, manifest, shard);
+  return shard === REPLICATED_SOURCE ? countedStub(stub, "global") : stub;
+}
+
+/** The Auth DO's binding and instance name (`@freecorps/ember-auth`'s `binding` / `instance`; defaults AUTH, "auth"). */
+export interface AuthStubOptions {
+  binding?: string;
+  instance?: string;
+}
+
+/** A Durable Object namespace, or null when `v` is not one (absent, a plain var, another kind of binding). */
+function namespaceOf(v: unknown): DurableObjectNamespace | null {
+  const ns = v as { get?: unknown; idFromName?: unknown } | null | undefined;
+  return ns && typeof ns.get === "function" && typeof ns.idFromName === "function" ? (v as DurableObjectNamespace) : null;
+}
+
+/** Whether the Worker has the System DO's binding (no stub made, nothing counted). */
+export function hasSystemBinding(env: EmberEnv): boolean {
+  return namespaceOf(env.SYSTEM) !== null;
+}
+
+/**
+ * The one way to a singleton Durable Object (PLAN D16, `scripts/check-singletons.ts`): `global:main`, the System DO
+ * (crons, restore journal) or the Auth DO. Every RPC through the stub is counted (singletons.ts). null when the
+ * Worker has no such binding, or the name is bound to something that is not a Durable Object namespace (System, Auth).
+ */
+export function singletonStub(env: EmberEnv, kind: "global", manifest: Pick<SchemaManifest, "shards">): DurableObjectStub<Shard>;
+export function singletonStub(env: EmberEnv, kind: "system"): DurableObjectStub<System> | null;
+export function singletonStub<T extends object = DurableObjectStub>(env: EmberEnv, kind: "auth", o?: AuthStubOptions): T | null;
+export function singletonStub(env: EmberEnv, kind: "global" | "system" | "auth", o?: Pick<SchemaManifest, "shards"> | AuthStubOptions): object | null {
+  if (kind === "global") return shardStub(env, o as Pick<SchemaManifest, "shards">, REPLICATED_SOURCE);
+  if (kind === "system") {
+    const ns = namespaceOf(env.SYSTEM);
+    return ns ? countedStub(ns.get(ns.idFromName("system")) as unknown as DurableObjectStub<System>, "system") : null;
+  }
+  const a = (o ?? {}) as AuthStubOptions;
+  const ns = namespaceOf(env[a.binding ?? "AUTH"]);
+  return ns ? countedStub(ns.get(ns.idFromName(a.instance ?? "auth")), "auth") : null;
 }

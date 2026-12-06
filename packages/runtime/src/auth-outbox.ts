@@ -15,7 +15,7 @@ import { authReplicaReader, replicaTablesOfSpec, type AuthReplicaSpec } from "./
 import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
 import type { Shard } from "./shard.ts";
-import { shardStub } from "./stubs.ts";
+import { shardStub, singletonStub } from "./stubs.ts";
 
 export type UserChangeEvent = "create" | "update" | "delete";
 
@@ -497,9 +497,9 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
             tables: replicaTablesOfSpec(opts.replicate),
             sources: {
               auth: (env: EmberEnv) => {
-                const ns = env[opts.binding ?? "AUTH"] as DurableObjectNamespace | undefined;
-                if (!ns) throw new Error(`auth replication: missing Durable Object binding ${opts.binding ?? "AUTH"}`);
-                return ns.get(ns.idFromName("auth")) as unknown as ReplicationSourceRpc;
+                const stub = singletonStub<ReplicationSourceRpc>(env, "auth", opts.binding ? { binding: opts.binding } : {});
+                if (!stub) throw new Error(`auth replication: missing Durable Object binding ${opts.binding ?? "AUTH"}`);
+                return stub;
               },
             },
           },

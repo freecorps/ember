@@ -7,7 +7,7 @@ import { path } from "../api.ts";
 import { fmtNum, fmtPct, short, windowLabel, windows } from "../format.ts";
 import { href, useApi, useSession } from "../hooks.ts";
 import { Badge, Empty, Loading, Meter, Mono, Problem, Section, Stat, Table } from "../ui.tsx";
-import { limitWarnings } from "../../metrics-sql.ts";
+import { limitWarnings, singletonStat, type FunctionTotals } from "../../metrics-sql.ts";
 import type { FunctionRow, ShardRow, StatusBody } from "./types.ts";
 
 /** Mean rows read per call from which a query is listed as expensive (a sign of a missing index). */
@@ -46,7 +46,8 @@ export function Health({ project, env }: { project: string; env: string }) {
   const { me } = useSession();
   const scope = { project, env };
   // Without Analytics Engine there is nothing to ask: one notice instead of an error per panel.
-  const fns = useApi<{ functions: FunctionRow[] }>(me.metrics ? path("/api/functions", { ...scope, hours }) : null);
+  // `totals`: calls, errors and singleton RPCs by kind over every function (the rows are the 200 busiest only).
+  const fns = useApi<{ functions: FunctionRow[]; totals?: FunctionTotals[] }>(me.metrics ? path("/api/functions", { ...scope, hours, totals: 1 }) : null);
   const hot = useApi<{ shards: Array<{ shard: string; calls: number; errors: number; rowsRead: number; rowsWritten: number }> }>(me.metrics ? path("/api/hot-shards", { ...scope, hours }) : null);
   // The catalog only: no shard is woken up by opening this screen.
   const shards = useApi<{ shards: ShardRow[]; expected?: string | null }>(path("/api/shards", scope));
@@ -57,9 +58,15 @@ export function Health({ project, env }: { project: string; env: string }) {
   const caps = useApi<{ level: number; features: string[] }>(path("/api/capabilities", scope));
 
   const f = fns.data?.functions ?? [];
-  const calls = f.reduce((a, x) => a + x.calls, 0);
-  const errors = f.reduce((a, x) => a + x.errors, 0);
+  // A dashboard Worker without `totals` (older than this screen): the ranked rows, as before.
+  const totals: ReadonlyArray<{ kind: string; calls: number; errors: number; singletonRpcs?: FunctionTotals["singletonRpcs"] }> = fns.data?.totals ?? f;
+  const calls = totals.reduce((a, x) => a + x.calls, 0);
+  const errors = totals.reduce((a, x) => a + x.errors, 0);
   const rate = calls ? errors / calls : 0;
+  // PLAN D16: steady-state operations make no singleton RPC; what remains here is first contact, non-JWT session
+  // checks, functions routed to global:main and `ctx.shards`. Admin endpoints, the Cron Trigger and background work
+  // write no data point: their calls are not on this screen. "not reported" for a runtime that predates the counts.
+  const singletons = singletonStat(caps.data, fns.data ? totals : null);
   const p95 = f.filter((x) => x.timing === "rpc" || x.timing === "commit" || x.timing === "wall").reduce((a, x) => Math.max(a, x.p95), 0);
   const expensive = f.filter((x) => (x.kind === "query" || x.kind === "subscription") && x.avgRowsRead >= EXPENSIVE_ROWS).sort((a, b) => b.avgRowsRead - a.avgRowsRead).slice(0, 8);
   const failing = f.filter((x) => x.errors > 0).sort((a, b) => b.errors - a.errors).slice(0, 8);
@@ -104,6 +111,7 @@ export function Health({ project, env }: { project: string; env: string }) {
         <button
           type="button"
           onClick={() => {
+            caps.reload();
             fns.reload();
             hot.reload();
             shards.reload();
@@ -127,6 +135,7 @@ export function Health({ project, env }: { project: string; env: string }) {
         <Stat label={`Calls · ${windowLabel(hours)}`} value={fns.data ? fmtNum(calls) : "—"} />
         <Stat label="Error rate" value={fns.data ? fmtPct(rate) : "—"} tone={fns.data ? (rate >= BAD_ERROR_RATE ? "bad" : "ok") : undefined} hint={fns.data ? `${fmtNum(errors)} errors` : undefined} />
         <Stat label="Worst p95" value={fns.data ? `${fmtNum(p95, 1)} ms` : "—"} hint="rpc / commit / action wall time" />
+        <Stat label="Singleton RPCs / 1k ops" value={singletons.value} hint={singletons.hint} />
         <Stat label="Shards" value={shards.data ? fmtNum(shards.data.shards.length) : "—"} hint="in the catalog" />
         <Stat
           label="Migrations"

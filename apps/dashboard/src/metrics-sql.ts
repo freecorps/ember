@@ -30,6 +30,67 @@ export interface FunctionStats {
   documentsRead: number;
   /** Highest fraction of each per-transaction limit one call used in the window (0..1; see `limitWarnings`). */
   limitPeaks: LimitPeaks;
+  /**
+   * RPCs to the singleton Durable Objects made by its calls (double10..12, PLAN D16): `global:main`, System, Auth. 0 in
+   * steady state; 0 on points written before the runtime counted them.
+   */
+  singletonRpcs: SingletonRpcs;
+}
+
+export interface SingletonRpcs {
+  global: number;
+  system: number;
+  auth: number;
+}
+
+/**
+ * Singleton RPCs per 1,000 operations over the given function rows (the Health screen's figure), with the total by
+ * singleton; null without operations.
+ * - Numerator: the singleton RPCs of every row (double10..12, sample-weighted like every other sum here: each counted
+ *   call is in exactly one point, runtime singletons.ts).
+ * - Denominator (operations): the calls of every row except subscription runs (kind `subscription`). One point per
+ *   query, mutation, job and action: a shard call measured by the Worker (`rpc`: HTTP, or an action's
+ *   `runQuery`/`runMutation`), a socket mutation or job (`commit`), an action (`wall`), a socket query (`none`). A
+ *   commit re-runs every subscription it touches, so counting those runs would let one mutation with many subscribers
+ *   dilute the figure.
+ * Admin endpoints, the Cron Trigger's `System.tick` and background work write no point: their calls are not here.
+ */
+export function singletonRpcsPer1k(rows: ReadonlyArray<{ kind: string; calls: number; singletonRpcs?: SingletonRpcs }>): ({ per1k: number; operations: number } & SingletonRpcs) | null {
+  let operations = 0;
+  const t: SingletonRpcs = { global: 0, system: 0, auth: 0 };
+  for (const r of rows) {
+    if (r.kind !== "subscription") operations += r.calls;
+    t.global += r.singletonRpcs?.global ?? 0;
+    t.system += r.singletonRpcs?.system ?? 0;
+    t.auth += r.singletonRpcs?.auth ?? 0;
+  }
+  return operations > 0 ? { per1k: ((t.global + t.system + t.auth) * 1000) / operations, operations, ...t } : null;
+}
+
+/** The capability a runtime lists when its data points carry singleton RPCs (runtime admin-api.ts, level 20). */
+export const SINGLETON_FEATURE = "metrics/singletons";
+
+/**
+ * The Health screen's singleton stat: the rate, or "not reported" when the environment's runtime predates the counts
+ * (its points read 0 without having counted anything), or unknown ("—") while its capabilities are not known.
+ */
+export function singletonStat(
+  caps: { features: string[] } | null | undefined,
+  rows: ReadonlyArray<{ kind: string; calls: number; singletonRpcs?: SingletonRpcs }> | null | undefined,
+): { value: string; hint: string } {
+  const what = "RPCs to global:main, System and Auth per 1,000 operations (subscription runs not counted)";
+  if (!caps || !rows) return { value: "—", hint: what };
+  if (!caps.features.includes(SINGLETON_FEATURE)) return { value: "not reported", hint: "this runtime predates singleton counting: update @freecorps/ember-runtime and redeploy" };
+  // Rows without counters come from a dashboard Worker older than this screen (the SPA proxied to it in development):
+  // its 0 would be a missing figure, not a measured one.
+  if (rows.some((r) => r.singletonRpcs === undefined)) return { value: "not reported", hint: "this dashboard Worker predates singleton counting: redeploy the dashboard (ember dashboard deploy)" };
+  const s = singletonRpcsPer1k(rows);
+  if (!s) return { value: "—", hint: what };
+  const n = (x: number, digits = 0) => x.toLocaleString(undefined, { maximumFractionDigits: digits });
+  return {
+    value: n(s.per1k, 1),
+    hint: `global:main ${n(s.global)} · System ${n(s.system)} · Auth ${n(s.auth)} over ${n(s.operations)} operations (subscription runs not counted; points written before the runtime was updated read 0)`,
+  };
 }
 
 export type LimitCounter = "rowsRead" | "documentsRead" | "rowsWritten";
@@ -85,13 +146,56 @@ export function functionStatsSql(o: { dataset: string; project?: string; env?: s
     `  SUM(double6 * ${w}) AS docs_read,`,
     "  MAX(double7) AS peak_rows_read,",
     "  MAX(double8) AS peak_docs_read,",
-    "  MAX(double9) AS peak_rows_written",
+    "  MAX(double9) AS peak_rows_written,",
+    `  SUM(double10 * ${w}) AS singleton_global,`,
+    `  SUM(double11 * ${w}) AS singleton_system,`,
+    `  SUM(double12 * ${w}) AS singleton_auth`,
     `FROM ${o.dataset}`,
     `WHERE ${where.join(" AND ")}`,
     "GROUP BY project, env, fn, kind, timing",
     "ORDER BY calls DESC",
     `LIMIT ${Math.max(1, Math.min(1000, Math.floor(o.limit ?? 200)))}`,
   ].join("\n");
+}
+
+/**
+ * Calls, errors and singleton RPCs by kind over every function (no ranking, no per-function limit): the Health
+ * screen's totals (`GET /api/functions?totals=1`), which the top 200 rows of `functionStatsSql` would understate.
+ * Singleton RPCs gather in rarely called functions (first contact, `ctx.shards`, functions routed to `global:main`),
+ * exactly the rows a ranking by calls drops.
+ */
+export function functionTotalsSql(o: { dataset: string; project?: string; env?: string; sinceHours?: number }): string {
+  if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
+  const where = [...scopeWhere(o), "blob5 != 'rum'"];
+  const w = "_sample_interval * double5";
+  return [
+    "SELECT blob5 AS kind,",
+    `  SUM(${w}) AS calls,`,
+    `  SUM(IF(blob6 = 'error', ${w}, 0.0)) AS errors,`,
+    `  SUM(double10 * ${w}) AS singleton_global,`,
+    `  SUM(double11 * ${w}) AS singleton_system,`,
+    `  SUM(double12 * ${w}) AS singleton_auth`,
+    `FROM ${o.dataset}`,
+    `WHERE ${where.join(" AND ")}`,
+    "GROUP BY kind",
+  ].join("\n");
+}
+
+/** One row per kind of `functionTotalsSql`: the shape `singletonRpcsPer1k` takes. */
+export interface FunctionTotals {
+  kind: string;
+  calls: number;
+  errors: number;
+  singletonRpcs: SingletonRpcs;
+}
+
+export function parseFunctionTotals(body: { data?: Array<Record<string, unknown>> }): FunctionTotals[] {
+  return (body.data ?? []).map((r) => ({
+    kind: String(r.kind ?? ""),
+    calls: Number(r.calls) || 0,
+    errors: Number(r.errors) || 0,
+    singletonRpcs: { global: Number(r.singleton_global) || 0, system: Number(r.singleton_system) || 0, auth: Number(r.singleton_auth) || 0 },
+  }));
 }
 
 /**
@@ -147,6 +251,7 @@ export function parseFunctionStats(body: { data?: Array<Record<string, unknown>>
       bytesOut: Number(r.bytes_out) || 0,
       documentsRead: Number(r.docs_read) || 0,
       limitPeaks: { rowsRead: Number(r.peak_rows_read) || 0, documentsRead: Number(r.peak_docs_read) || 0, rowsWritten: Number(r.peak_rows_written) || 0 },
+      singletonRpcs: { global: Number(r.singleton_global) || 0, system: Number(r.singleton_system) || 0, auth: Number(r.singleton_auth) || 0 },
     };
   });
 }

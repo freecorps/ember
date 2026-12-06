@@ -30,6 +30,8 @@ import {
   rumSql,
   parseUsageTotals,
   usageTotalsSql,
+  functionTotalsSql,
+  parseFunctionTotals,
 } from "./metrics-sql.ts";
 import { relayTail, workersTailConnector, type TailConnector } from "./tail.ts";
 import { environment, pass, probeCapabilities, projectAdmin, projectAdminRaw, requireFeature, type ProjectEnv, type Target } from "./projects.ts";
@@ -1078,14 +1080,15 @@ export const ROUTES: Route[] = [
     method: "GET",
     path: "/api/functions",
     role: "read",
-    summary: "per-function calls, errors, p50/p95, rows (Analytics Engine)",
+    summary: "per-function calls, errors, p50/p95, rows (Analytics Engine); `totals=1` adds the unranked totals by kind",
     async run(c) {
       const project = c.q.get("project") ?? undefined;
       const envName = c.q.get("env") ?? undefined;
-      const r = await analytics(c, () =>
-        functionStatsSql({ dataset: c.env.METRICS_DATASET ?? "ember_metrics", ...(project ? { project } : {}), ...(envName ? { env: envName } : {}), sinceHours: hoursOf(c.q) }),
-      );
-      return r instanceof Response ? r : json({ ok: true, functions: parseFunctionStats(r) });
+      const o = { dataset: c.env.METRICS_DATASET ?? "ember_metrics", ...(project ? { project } : {}), ...(envName ? { env: envName } : {}), sinceHours: hoursOf(c.q) };
+      const [r, t] = await Promise.all([analytics(c, () => functionStatsSql(o)), c.q.get("totals") === "1" ? analytics(c, () => functionTotalsSql(o)) : null]);
+      if (r instanceof Response) return r;
+      if (t instanceof Response) return t;
+      return json({ ok: true, functions: parseFunctionStats(r), ...(t ? { totals: parseFunctionTotals(t) } : {}) });
     },
   },
   {

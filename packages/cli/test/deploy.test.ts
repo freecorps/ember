@@ -137,14 +137,31 @@ describe("ember deploy (mocked Cloudflare API)", () => {
     expect(f({ splitModules: true, compatibilityDate: "2026-11-18" })).toEqual(["nodejs_compat"]);
     expect(f({ splitModules: true, compatibilityDate: "2027-01-01" })).toEqual(["nodejs_compat"]);
     for (const bad of ["2026-11-7", "2026-1-20", "2026-02-30", "2026-13-01", "nope"]) expect(() => f({ splitModules: true, compatibilityDate: bad })).toThrow(/YYYY-MM-DD/);
-    expect(f({ splitModules: true, compatibilityFlags: ["legacy_module_registry"] })).toEqual(["legacy_module_registry"]);
-    expect(f({ splitModules: true, compatibilityFlags: ["new_module_registry"] })).toEqual(["new_module_registry"]);
+    expect(f({ splitModules: true, compatibilityFlags: ["legacy_module_registry"] })).toEqual(["legacy_module_registry", "nodejs_als"]);
+    expect(f({ splitModules: true, compatibilityFlags: ["new_module_registry"] })).toEqual(["new_module_registry", "nodejs_als"]);
     // The Auth DO still gets nodejs_compat; the input list is not mutated.
     const flags: string[] = [];
     expect(f({ splitModules: true, auth: true, compatibilityFlags: flags })).toEqual(["nodejs_compat", "new_module_registry"]);
     expect(flags).toEqual([]);
     expect(buildMetadata({ project: "p", env: "prod", compatibilityDate: "2026-10-01", provisionedClasses: [], splitModules: true }).metadata.compatibility_flags).toEqual(["nodejs_compat", "new_module_registry"]);
     expect(buildMetadata({ project: "p", env: "prod", compatibilityDate: "2026-10-01", provisionedClasses: [] }).metadata.compatibility_flags).toEqual(["nodejs_compat"]);
+  });
+
+  it("nodejs_als (AsyncLocalStorage for the runtime's per-operation singleton counts) unless nodejs_compat or nodejs_als is there", () => {
+    const f = (o: Partial<Parameters<typeof workerCompatibilityFlags>[0]>) => workerCompatibilityFlags({ compatibilityDate: "2026-10-01", ...o });
+    // The default (nodejs_compat) already has it.
+    expect(f({})).toEqual(["nodejs_compat"]);
+    expect(f({ compatibilityFlags: ["nodejs_compat", "streams_enable_constructors"] })).toEqual(["nodejs_compat", "streams_enable_constructors"]);
+    // ember.json without either: added once.
+    expect(f({ compatibilityFlags: [] })).toEqual(["nodejs_als"]);
+    expect(f({ compatibilityFlags: ["streams_enable_constructors"] })).toEqual(["streams_enable_constructors", "nodejs_als"]);
+    expect(f({ compatibilityFlags: ["nodejs_als"] })).toEqual(["nodejs_als"]);
+    // The project's own auth brings nodejs_compat, which has AsyncLocalStorage.
+    expect(f({ compatibilityFlags: [], auth: true })).toEqual(["nodejs_compat"]);
+    // nodejs_compat_v2 is nodejs_compat: neither nodejs_als nor (with auth) a second nodejs_compat is added.
+    expect(f({ compatibilityFlags: ["nodejs_compat_v2"] })).toEqual(["nodejs_compat_v2"]);
+    expect(f({ compatibilityFlags: ["nodejs_compat_v2"], auth: true })).toEqual(["nodejs_compat_v2"]);
+    expect(buildMetadata({ project: "p", env: "prod", compatibilityDate: "2026-10-01", provisionedClasses: [], compatibilityFlags: ["streams_enable_constructors"] }).metadata.compatibility_flags).toEqual(["streams_enable_constructors", "nodejs_als"]);
   });
 
   it("first deploy: one Script PUT with the full exports map (no migrations), cron, workers.dev", async () => {

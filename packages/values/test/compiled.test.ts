@@ -231,18 +231,35 @@ describe("string lengths decided from UTF-16 length (PR 3b)", () => {
     strings.push(s);
   }
   test("min / max / both agree with [...s].length", () => {
+    // Every (string, min, max) combination is still checked against the oracle; mismatches are collected and asserted
+    // once, and shapes are built once. ~600k separate expect() calls and validator constructions made this test time out
+    // under a full parallel run (#264).
+    const grid: { min: number; minOnly: Shape; pairs: { max: number; both: Shape; maxOnly: Shape }[] }[] = [];
+    for (let min = 0; min <= 9; min++) {
+      const pairs: { max: number; both: Shape; maxOnly: Shape }[] = [];
+      for (let max = min; max <= 13; max += 2) pairs.push({ max, both: v.string().min(min).max(max).shape, maxOnly: v.string().max(max).shape });
+      grid.push({ min, minOnly: v.string().min(min).shape, pairs });
+    }
+    const max3 = v.string().max(3).shape;
+    const mismatches: string[] = [];
+    let checks = 0;
+    const check = (got: boolean, want: boolean, what: string, s: string) => {
+      checks++;
+      if (got !== want) mismatches.push(`${what} on ${JSON.stringify(s)}: got ${got}, want ${want}`);
+    };
     for (const s of strings) {
       const n = [...s].length;
-      for (let min = 0; min <= 9; min++) {
-        const shape = v.string().min(min).shape;
-        expect(validateCompiled(shape, s)).toBe(n >= min);
-        for (let max = min; max <= 13; max += 2) {
-          expect(validateCompiled(v.string().min(min).max(max).shape, s)).toBe(n >= min && n <= max);
-          expect(validateCompiled(v.string().max(max).shape, s)).toBe(n <= max);
+      for (const { min, minOnly, pairs } of grid) {
+        check(validateCompiled(minOnly, s), n >= min, `min(${min})`, s);
+        for (const { max, both, maxOnly } of pairs) {
+          check(validateCompiled(both, s), n >= min && n <= max, `min(${min}).max(${max})`, s);
+          check(validateCompiled(maxOnly, s), n <= max, `max(${max})`, s);
         }
       }
-      expect(validate(v.string().max(3).shape, s)).toEqual(validateInterpreted(v.string().max(3).shape, s));
+      expect(validate(max3, s)).toEqual(validateInterpreted(max3, s));
     }
+    expect(mismatches).toEqual([]);
+    expect(checks).toBe(strings.length * grid.reduce((a, g) => a + 1 + 2 * g.pairs.length, 0));
   });
 
   test("a pattern is compiled once per validator, the same verdict on every call", () => {

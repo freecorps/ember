@@ -12,12 +12,14 @@ import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
 import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
+import { hasSystemBinding } from "./stubs.ts";
+import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 19;
+export const ADMIN_API_LEVEL = 20;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -109,6 +111,10 @@ export const ADMIN_FEATURES = [
   // it, and applies `EMBER_E2EE_ALLOW` only with that token) and answers `e2eePlannerVersion`, as `capabilities` does
   "shards",
   "preflight/arm",
+  // level 20 (#221): not an endpoint. The execution data points carry the singleton RPCs of each operation (doubles
+  // 10..12, metrics.ts, PLAN D16); points of an older runtime have no such doubles, which read as 0, so the dashboard
+  // shows its "Singleton RPCs / 1k ops" only for a runtime that lists this ("not reported" otherwise)
+  "metrics/singletons",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -140,6 +146,16 @@ const MANAGED = new Set(["BETTER_AUTH_SECRET"]);
 export const ADMIN_UPLOAD_MAX = 25 * 1024 * 1024;
 
 export type AdminFeature = (typeof ADMIN_FEATURES)[number];
+
+/**
+ * The features `capabilities` lists. Without AsyncLocalStorage (an embedded Worker with neither `nodejs_als` nor
+ * `nodejs_compat`) nothing is counted and doubles 10..12 read 0: leaving `metrics/singletons` out makes the dashboard
+ * say "not reported" rather than show a 0 nobody measured. (Worker entry points wait for AsyncLocalStorage to settle
+ * before the handler runs, worker.ts.)
+ */
+export function advertisedFeatures(singletonScopes: boolean): AdminFeature[] {
+  return ADMIN_FEATURES.filter((f) => f !== "metrics/singletons" || singletonScopes);
+}
 
 export interface AdminCapabilities {
   ok: true;
@@ -326,11 +342,11 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
     const body: AdminCapabilities = {
       ok: true,
       level: ADMIN_API_LEVEL,
-      features: [...ADMIN_FEATURES],
+      features: advertisedFeatures(singletonScopesAvailable()),
       auth: !!deps.config.auth?.rotateKeys,
       ...(deps.config.auth?.remote ? { authFrom: deps.config.auth.remote.from } : {}),
       files: !!deps.env.EMBER_FILES,
-      system: !!deps.env.SYSTEM,
+      system: hasSystemBinding(deps.env),
       e2ee: (deps.env as unknown as Record<string, unknown>).EMBER_E2EE_SEEN === "1" || Object.values(deps.config.schema?.manifest?.tables ?? {}).some((t) => !!(t as { e2ee?: unknown }).e2ee),
       e2eePlannerVersion: E2EE_PLANNER_VERSION,
       version: workerVersion(deps.env),

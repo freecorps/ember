@@ -9,11 +9,12 @@ import { actionStorage, bucketOf, isR2Event, type FileRpc, type R2EventMessage, 
 import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMessage } from "./ai-indexes.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
-import { recordCall } from "./metrics.ts";
+import { metricsEnabled, recordCall } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type ShardStatus } from "./shard.ts";
-import { shardStub, systemStub } from "./stubs.ts";
-import type { RestoreJournalRow, System } from "./system.ts";
+import { installSingletonHook, singletonScope, singletonScopesReady } from "./singletons.ts";
+import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
+import type { RestoreJournalRow } from "./system.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
 import { parse, stringify } from "./wire.ts";
 
@@ -50,6 +51,16 @@ export interface EmberWorker {
   revokeSockets(env: EmberEnv, shard: string, match: RevokeMatch, opts?: { forMs?: number; close?: boolean }): Promise<{ sockets: number }>;
   /** Whether `request` is under the runtime's `basePath` (always true without one): hand it to `fetch`. */
   handles(request: Request): boolean;
+}
+
+/**
+ * Runs a Worker entry point in a fresh singleton-counting scope. On an isolate whose AsyncLocalStorage still loads
+ * (`nodejs_als` without `nodejs_compat`: a dynamic import), the entry point waits for it first, so its counts are
+ * never dropped (in workerd it has settled before the first event; this only makes that a guarantee).
+ */
+function scoped<R>(fn: () => Promise<R>): Promise<R> {
+  const ready = singletonScopesReady();
+  return ready ? ready.then(() => singletonScope(fn, true)) : singletonScope(fn, true);
 }
 
 /**
@@ -306,7 +317,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   const replicas: EmberConfig["replicas"] = replicatedTablesOf(schema.manifest).length
     ? {
         tables: input.replicas?.tables ?? [],
-        sources: { ...input.replicas?.sources, [REPLICATED_SOURCE]: (env: EmberEnv) => shardStub(env, schema.manifest, REPLICATED_SOURCE) as unknown as ReplicationSourceRpc },
+        sources: { ...input.replicas?.sources, [REPLICATED_SOURCE]: (env: EmberEnv) => singletonStub(env, "global", schema.manifest) as unknown as ReplicationSourceRpc },
       }
     : input.replicas;
   const config: EmberConfig = {
@@ -326,6 +337,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     dashboards: composed.dashboards,
   };
   setEmberConfig(config);
+  installSingletonHook();
   const kinds = knownShardKinds(config);
   const manifest = config.schema.manifest;
 
@@ -572,7 +584,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     return answer(r.body, "MISS", 0);
   };
 
-  return {
+  const worker: EmberWorker = {
     handles(request) {
       return mounted(new URL(request.url).pathname);
     },
@@ -651,7 +663,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           const elsewhere = wrongEnvironment(request, env, error);
           if (elsewhere) return elsewhere;
           // Point-in-time recovery: list / record bookmarks, restore (restore.ts).
-          const pitr = await handleRestoreRequest(request, url, (s) => stub(env, s) as unknown as RestoreRpc, isValidShardName, systemStub(env));
+          const pitr = await handleRestoreRequest(request, url, (s) => stub(env, s) as unknown as RestoreRpc, isValidShardName, singletonStub(env, "system"));
           if (pitr) return pitr;
           // Endpoints added for the dashboard (admin-api.ts: capabilities, ...).
           const extra = await handleAdminApi(request, url, { config, env, json, error, stub: (s) => stub(env, s) as unknown as AdminShardRpc, validShard: (s) => !!checkShard(s), runAction: (fn, args, s, identity) => runAdminAction(env, fn, args, s, identity), files: (s) => (bucketOf(env) ? actionStorage(env, s, () => stub(env, s) as unknown as FileRpc) : null), bucket: () => bucketOf(env), orphans: (o) => { const b = bucketOf(env); return b ? sweepOrphans(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), o) : null; }, deleteOrphans: (keys, o) => { const b = bucketOf(env); return b ? deleteOrphanKeys(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), keys, o) : null; }, revokeSockets: (s, match, o) => (stub(env, s) as unknown as { revokeSockets(shard: string, m: RevokeMatch, o: object): Promise<{ sockets: number }> }).revokeSockets(s, match, o ?? {}), embedRoute: async (path, scope) => {
@@ -703,7 +715,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             return json(r, r.ok ? 200 : r.error.code === "not_found" ? 404 : refused ? 409 : 400);
           }
           if (url.pathname === "/api/_ember/crons") {
-            const state = env.SYSTEM ? await (env.SYSTEM.get(env.SYSTEM.idFromName("system")) as unknown as DurableObjectStub<System>).state() : [];
+            const system = singletonStub(env, "system");
+            const state = system ? await system.state() : [];
             const byName = new Map(state.map((c) => [c.name, c]));
             return json({ ok: true, crons: resolvedCrons(config).map((c) => ({ ...c, state: byName.get(c.name) ?? null })) });
           }
@@ -720,7 +733,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           for (const n of names) if (!isValidShardName(n)) return error(400, "bad_shard", `invalid shard ${JSON.stringify(n)}`);
           const shards = await Promise.all([...new Set(names)].map((n) => stub(env, n).status(n)));
           const asked = new Set(names);
-          const journal = systemStub(env);
+          const journal = singletonStub(env, "system");
           const restores = journal ? (await journal.restores()).filter((r) => asked.has(r.shard)) : [];
           const body: StatusResponse = { ok: true, expectedVersion: manifest.version, shards, restores };
           return json(body);
@@ -859,12 +872,12 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
 
     async scheduled(controller, env, ctx) {
       const crons = resolvedCrons(config);
-      if (!crons.length || !env.SYSTEM) return;
+      if (!crons.length || !hasSystemBinding(env)) return;
       // The trigger (`cronTriggers`: the minutes some cron may match, plus their heartbeat, or every minute) may tick more
       // often than needed; `System` is woken only on a minute some cron matches (plus a catch-up heartbeat).
       if (!cronWakeDue(crons, controller.scheduledTime, CRON_HEARTBEAT_MINUTES)) return;
-      const system = env.SYSTEM.get(env.SYSTEM.idFromName("system")) as unknown as DurableObjectStub<System>;
-      ctx.waitUntil(system.tick(controller.scheduledTime));
+      const system = singletonStub(env, "system");
+      if (system) ctx.waitUntil(system.tick(controller.scheduledTime));
     },
 
     async queue(batch, env) {
@@ -1030,8 +1043,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       // Messages are independent (each one runs, confirms or indexes on its own): a bounded number at a time, not
       // one after the other.
       let next = 0;
+      const scoped = metricsEnabled(env);
       const lane = async () => {
-        while (next < tasks.length) await tasks[next++]!();
+        // One singleton-counting scope per message (singletons.ts).
+        while (next < tasks.length) await singletonScope(tasks[next++]!, true, scoped);
       };
       await Promise.all(Array.from({ length: Math.min(QUEUE_CONCURRENCY, tasks.length) }, lane));
       // Every settle sent and finished before the batch returns: what still waits goes now (each group's last outcome
@@ -1057,6 +1072,14 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       }
     },
   };
+  // Singleton guard (PLAN D16, singletons.ts): with metrics on, each entry point counts its singleton RPCs in a scope
+  // of its own (a queue message gets its own inside the batch's, see `queue`). Metrics off: called as is (no closure).
+  const { fetch: onFetch, scheduled: onScheduled, queue: onQueue, email: onEmail } = worker;
+  worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? scoped(() => onFetch(request, env, ctx)) : onFetch(request, env, ctx));
+  worker.scheduled = (controller, env, ctx) => (metricsEnabled(env) ? scoped(() => onScheduled(controller, env, ctx)) : onScheduled(controller, env, ctx));
+  worker.queue = (batch, env, ctx) => (metricsEnabled(env) ? scoped(() => onQueue(batch, env, ctx)) : onQueue(batch, env, ctx));
+  worker.email = (message, env, ctx) => (metricsEnabled(env) ? scoped(() => onEmail(message, env, ctx)) : onEmail(message, env, ctx));
+  return worker;
 }
 
 /**

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { functionStatsSql, limitWarnings, parseFunctionStats } from "../src/metrics-sql.ts";
+import { functionStatsSql, limitWarnings, parseFunctionStats, SINGLETON_FEATURE, singletonRpcsPer1k, singletonStat } from "../src/metrics-sql.ts";
 import { limitWarnings as engineLimitWarnings } from "../../../packages/server/src/limits.ts";
 import { clearCapabilities, createDashboard, handleApi, verifyAccessJwt, type DashboardEnv } from "../src/worker.ts";
 import { registry } from "./helpers.ts";
@@ -122,12 +122,44 @@ describe("dashboard API", () => {
     expect((await get("/api/functions?project=chat&env=prod", env, auth, fetchImpl)).status).toBe(412);
     Object.assign(env, { CF_API_TOKEN: "cf", CF_ACCOUNT_ID: "acc", METRICS_DATASET: "ember_spike_metrics" });
     const r = (await (await get("/api/functions?project=chat&env=prod&hours=6", env, auth, fetchImpl)).json()) as any;
-    expect(r.functions).toEqual([{ project: "chat", env: "prod", fn: "m:send", kind: "mutation", timing: "rpc", calls: 10, errors: 1, errorRate: 0.1, p50: 2, p95: 9, rowsRead: 50, rowsWritten: 20, avgRowsRead: 5, bytesOut: 400, documentsRead: 0, limitPeaks: { rowsRead: 0, documentsRead: 0, rowsWritten: 0 } }]);
+    expect(r.functions).toEqual([{ project: "chat", env: "prod", fn: "m:send", kind: "mutation", timing: "rpc", calls: 10, errors: 1, errorRate: 0.1, p50: 2, p95: 9, rowsRead: 50, rowsWritten: 20, avgRowsRead: 5, bytesOut: 400, documentsRead: 0, limitPeaks: { rowsRead: 0, documentsRead: 0, rowsWritten: 0 }, singletonRpcs: { global: 0, system: 0, auth: 0 } }]);
     expect(body).toContain("FROM ember_spike_metrics");
     expect(body).toContain("blob1 = 'chat' AND blob2 = 'prod' AND index1 = 'chat/prod'");
     expect(body).toContain("INTERVAL '6' HOUR");
     // Real AE (platform E2E): IF() branches must share a type (Double), 0 would be refused with 422.
     expect(body).toContain("_sample_interval * double5, 0.0)");
+    expect(r.totals).toBeUndefined();
+  });
+
+  it("functions with totals=1: the unranked totals by kind beside the 200 ranked rows (the Health screen's figures)", async () => {
+    const { functionTotalsSql } = await import("../src/metrics-sql.ts");
+    const sql = functionTotalsSql({ dataset: "ember_metrics", project: "chat", env: "prod", sinceHours: 24 });
+    expect(sql).toContain("GROUP BY kind");
+    expect(sql).not.toContain("LIMIT");
+    expect(sql).toContain("blob5 != 'rum'");
+    expect(sql).toContain("SUM(double10 * _sample_interval * double5) AS singleton_global");
+    expect(() => functionTotalsSql({ dataset: "x; DROP" })).toThrow();
+    const bodies: string[] = [];
+    const fetchImpl = (async (_u: string, init: RequestInit) => {
+      const b = String(init.body);
+      bodies.push(b);
+      // The totals query (GROUP BY kind alone) sees a function the ranked rows left out: its singleton RPCs count.
+      return Response.json(
+        /GROUP BY kind\s*$/.test(b)
+          ? { data: [{ kind: "query", calls: 2000, errors: 3, singleton_global: 1, singleton_system: 0, singleton_auth: 2 }, { kind: "subscription", calls: 900, errors: 0, singleton_global: 0, singleton_system: 0, singleton_auth: 0 }] }
+          : { data: [{ project: "chat", env: "prod", fn: "q:list", kind: "query", timing: "rpc", calls: 1990, errors: 3 }] },
+      );
+    }) as typeof fetch;
+    const env: DashboardEnv = { DASHBOARD_TOKEN: "dash-secret", REGISTRY: registry(), CF_API_TOKEN: "cf", CF_ACCOUNT_ID: "acc" };
+    const r = (await (await get("/api/functions?project=chat&env=prod&hours=6&totals=1", env, auth, fetchImpl)).json()) as any;
+    expect(bodies).toHaveLength(2);
+    expect(r.functions).toHaveLength(1);
+    expect(r.totals).toEqual([
+      { kind: "query", calls: 2000, errors: 3, singletonRpcs: { global: 1, system: 0, auth: 2 } },
+      { kind: "subscription", calls: 900, errors: 0, singletonRpcs: { global: 0, system: 0, auth: 0 } },
+    ]);
+    // The Health stat over the totals: 3 RPCs over 2,000 operations (subscription runs excluded).
+    expect(singletonStat({ features: [SINGLETON_FEATURE] }, r.totals).value).toBe("1.5");
   });
 
   it("per-function series and errors: bucketed by window, the function name checked", async () => {
@@ -156,6 +188,45 @@ describe("dashboard API", () => {
     expect(limitWarnings(row!.limitPeaks).map((w) => w.counter)).toEqual(["documentsRead"]);
     // A copy (this module has no dependencies): the same text as @freecorps/ember-server's.
     for (const x of [{ rowsRead: 0.7 }, { documentsRead: 0.95, rowsWritten: 1 }, { rowsWritten: 0.8 }, { documentsRead: 0.5 }]) expect(limitWarnings(x)).toEqual(engineLimitWarnings(x));
+  });
+
+  it("singleton RPCs (PLAN D16): sample-weighted SUM of double10..12 per function; per 1k operations, subscription runs left out", () => {
+    const sql = functionStatsSql({ dataset: "ember_metrics" });
+    // Weighted like every count here: a sampled point stands for 1/rate executions, and so do its singleton calls.
+    expect(sql).toContain("SUM(double10 * _sample_interval * double5) AS singleton_global");
+    expect(sql).toContain("SUM(double11 * _sample_interval * double5) AS singleton_system");
+    expect(sql).toContain("SUM(double12 * _sample_interval * double5) AS singleton_auth");
+    // A mixed window: HTTP queries and mutations (rpc), socket mutations (commit), an action (wall) and its calls, and
+    // the subscription runs the commits caused (not operations: 1 mutation × many subscribers).
+    const rows = parseFunctionStats({
+      data: [
+        { fn: "q:list", kind: "query", timing: "rpc", calls: 1500, singleton_global: 3 },
+        { fn: "m:send", kind: "mutation", timing: "rpc", calls: 300, singleton_auth: 2 },
+        { fn: "m:send", kind: "mutation", timing: "commit", calls: 200, singleton_system: 1 },
+        { fn: "a:sync", kind: "action", timing: "wall", calls: 100, singleton_global: 1 },
+        { fn: "q:list", kind: "subscription", timing: "none", calls: 40_000 },
+      ],
+    });
+    expect(rows.map((r) => r.singletonRpcs)).toEqual([{ global: 3, system: 0, auth: 0 }, { global: 0, system: 0, auth: 2 }, { global: 0, system: 1, auth: 0 }, { global: 1, system: 0, auth: 0 }, { global: 0, system: 0, auth: 0 }]);
+    // 7 calls over 2,100 operations, not over 42,100 points.
+    expect(singletonRpcsPer1k(rows)).toEqual({ per1k: (7 * 1000) / 2100, operations: 2100, global: 4, system: 1, auth: 2 });
+    // Points written before the counts existed read 0; no operations, no rate.
+    expect(singletonRpcsPer1k([{ kind: "query", calls: 10 }])).toEqual({ per1k: 0, operations: 10, global: 0, system: 0, auth: 0 });
+    expect(singletonRpcsPer1k([{ kind: "subscription", calls: 10 }])).toBeNull();
+    expect(singletonRpcsPer1k([])).toBeNull();
+  });
+
+  it("the Health stat: \"not reported\" for a runtime that predates the counts, unknown until its capabilities are known", () => {
+    const rows = [{ kind: "query", calls: 2000, singletonRpcs: { global: 2, system: 0, auth: 1 } }];
+    expect(singletonStat({ features: ["capabilities", SINGLETON_FEATURE] }, rows)).toEqual({ value: "1.5", hint: "global:main 2 · System 0 · Auth 1 over 2,000 operations (subscription runs not counted; points written before the runtime was updated read 0)" });
+    // An older runtime: its points have no doubles 10..12, which read 0: never shown as a healthy 0.
+    expect(singletonStat({ features: ["capabilities", "status"] }, rows)).toEqual({ value: "not reported", hint: "this runtime predates singleton counting: update @freecorps/ember-runtime and redeploy" });
+    expect(singletonStat(undefined, rows).value).toBe("—");
+    expect(singletonStat({ features: [SINGLETON_FEATURE] }, null).value).toBe("—");
+    expect(singletonStat({ features: [SINGLETON_FEATURE] }, []).value).toBe("—");
+    // Rows without counters (a dashboard Worker older than this screen): missing, not a measured 0. A measured 0 stays 0.
+    expect(singletonStat({ features: [SINGLETON_FEATURE] }, [{ kind: "query", calls: 10 }])).toEqual({ value: "not reported", hint: "this dashboard Worker predates singleton counting: redeploy the dashboard (ember dashboard deploy)" });
+    expect(singletonStat({ features: [SINGLETON_FEATURE] }, [{ kind: "query", calls: 10, singletonRpcs: { global: 0, system: 0, auth: 0 } }]).value).toBe("0");
   });
 
   it("SQL builder refuses injection in names", () => {

@@ -2,7 +2,7 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { E2EE_PLANNER_VERSION } from "@freecorps/ember-server";
-import { ADMIN_API_LEVEL, ADMIN_FEATURES, handleAdminApi, type AdminDeps } from "../src/admin-api.ts";
+import { ADMIN_API_LEVEL, ADMIN_FEATURES, advertisedFeatures, handleAdminApi, type AdminDeps } from "../src/admin-api.ts";
 
 const call = (path: string, init: RequestInit & { token?: string | null } = {}) => {
   const { token = "admin-secret", ...rest } = init;
@@ -21,6 +21,11 @@ describe("GET /api/_ember/capabilities", () => {
     // The test Worker's EMBER_VERSION (vitest.config.ts).
     expect((body as { version?: unknown }).version).toBe("test-version-1");
     expect((await call("/api/_ember/capabilities", { method: "POST", body: "{}" })).status).toBe(405);
+  });
+
+  it("leaves metrics/singletons out when the Worker has no AsyncLocalStorage (nothing counted: never a 0 nobody measured)", () => {
+    expect(advertisedFeatures(true)).toEqual([...ADMIN_FEATURES]);
+    expect(advertisedFeatures(false)).toEqual(ADMIN_FEATURES.filter((f) => f !== "metrics/singletons"));
   });
 
   it("says which Worker version answered (EMBER_VERSION), for callers that pin their next requests to it", async () => {

@@ -31,6 +31,7 @@ import {
   type PasswordPlan,
   type PasswordRule,
 } from "./password.ts";
+import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
@@ -177,7 +178,10 @@ export interface EmberAuth {
   verifyRequest(request: Request, o?: VerifyOptions): Promise<Identity | null>;
   verifyDetailed(token: string, o?: VerifyOptions): Promise<VerifyResult | null>;
   verifyRequestDetailed(request: Request, o?: VerifyOptions): Promise<VerifyResult | null>;
-  /** Stub of the Auth DO (internal RPC). */
+  /**
+   * Stub of the Auth DO (internal RPC): the real `DurableObjectStub`, so its direct calls are not counted as singleton
+   * RPCs (PLAN D16); every call this package makes itself is.
+   */
   stub(env?: AuthEnv): AuthRpc;
   api(endpoint: string, input?: AuthApiInput, env?: AuthEnv): Promise<AuthApiResult>;
   /** Key rotation: retire the current JWT signing key(s) and mint a new one; returns the public JWKS. */
@@ -253,11 +257,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const baseURLOf = (env: AuthEnv) =>
     settings.baseURL ?? stringEnv(env, "EMBER_AUTH_URL") ?? (typeof config.baseURL === "string" ? config.baseURL : undefined);
 
-  const stubOf = (env: AuthEnv): AuthRpc => {
-    const ns = env[bindingName] as DurableObjectNamespace | undefined;
-    if (!ns) throw new Error(`auth: missing Durable Object binding ${bindingName}`);
-    return ns.get(ns.idFromName(instance)) as unknown as AuthRpc;
-  };
+  const stubOf = (env: AuthEnv): AuthRpc => authStub<AuthRpc>(env, bindingName, instance);
+  const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
 
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
 
@@ -702,8 +703,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     verifyRequest: (request: Request, o?: VerifyOptions) => getVerifier().verifyRequest(request, o),
     verifyDetailed: (token: string, o?: VerifyOptions): Promise<VerifyResult | null> => getVerifier().verifyDetailed(token, o),
     verifyRequestDetailed: (request: Request, o?: VerifyOptions) => getVerifier().verifyRequestDetailed(request, o),
-    /** Stub of the Auth DO (internal RPC). */
-    stub: (env: AuthEnv = getEnv()) => stubOf(env),
+    /** Stub of the Auth DO (internal RPC), uncounted (see `EmberAuth.stub`). */
+    stub: (env: AuthEnv = getEnv()) => rawStubOf(env),
     /** `AuthRpc.api`: a server-side call into Better Auth, from the Worker's own code. */
     api: (endpoint: string, input?: AuthApiInput, env: AuthEnv = getEnv()) => stubOf(env).api(endpoint, input),
     /** `EmberAuthHook.rotateKeys`: new JWT signing key; the Worker's verifier drops its cached keys. */

@@ -13,14 +13,15 @@
     "typecheck": "tsgo -b packages/*/tsconfig.json",
     "typecheck:tsc": "tsc -b packages/*/tsconfig.json",
     "test": "bun run --filter '*' test",
-    "check": "bun run typecheck && bun run lint:any && bun run knip && bun run test:scripts && bun run test",
+    "check": "bun run typecheck && bun run lint:any && bun run lint:singletons && bun run knip && bun run test:scripts && bun run test",
     "check:changed": "bun scripts/check-changed.ts",
     "knip": "knip --no-progress",
     "test:scripts": "bun test ./scripts/",
     "verify:pack": "bun scripts/verify-pack.ts",
     "release:stage": "bun scripts/release.ts stage",
     "release:publish": "bun scripts/release.ts publish",
-    "lint:any": "bun scripts/check-any.ts"
+    "lint:any": "bun scripts/check-any.ts",
+    "lint:singletons": "bun scripts/check-singletons.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
