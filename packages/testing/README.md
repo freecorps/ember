@@ -157,7 +157,7 @@ for (const r of data.rows({ check: true })) { /* every document checked against 
   split by `sizes`, or `{ perTenant }`, exactly that many in every tenant, which does not combine with `sizes`) or
   `children` (`of` a generated table through a `v.id(of)` field, `count` per parent: a number, `{ min, max }` or
   `{ values, weights }`), and `dependsOn` (tables an override reads with `ctx.ref`, generated first); per field (by
-  path: `a.b`, `items[]`, `tags{}`): `presence` (optional fields), `min`/`max` (number and int64 values, string and
+  path: `a.b`, `items[]`, `tags{}`): `presence` (optional fields only), `min`/`max` (number and int64 values, string and
   bytes lengths, array and record entries), `int`, `time`, `ref` (`uniform`, `sequential`, `{ zipf, scatter? }`),
   `weights` (union members by index or literal value), `probability` (booleans), `values` (pick from a list, each
   checked against the field's validator); `overrides` compute top-level fields from a context (`random`, `int`,
@@ -168,6 +168,8 @@ for (const r of data.rows({ check: true })) { /* every document checked against 
   and field (unknown fields, spec keys that do not apply to the field's type, a `.regex()` string or a `v.file()`
   without `values`, a required reference to a table that is not generated or has no rows in some tenant, too many rows
   for the ids window, ...). Optional references to tables that are not generated and optional files are left out.
+  A reference to the field's own table (`orders.replaces`) can point at a later row of that table: Ember does not
+  check that a referenced document exists.
   Tables a tenant shard cannot write (`.replicated()`, replicas, required `.e2ee()`) are refused. The shard field
   (nested paths too) and the `children` field are filled by the generator and take no spec or override.
 - **Zipf:** rank 0 is the hottest. Without `scatter`, rank r is row r (the oldest rows are the hot ones); with

@@ -64,7 +64,10 @@ export interface FieldSpec {
   int?: boolean;
   /** Numbers: a timestamp in ms, uniform in `{ start, end }` (`true`: the ids window); inside the validator's bounds. */
   time?: true | { start: number; end: number };
-  /** `v.id()` fields: how the referenced row is picked (default `uniform`). */
+  /**
+   * `v.id()` fields: how the referenced row is picked (default `uniform`). A reference to the field's own table can
+   * point at a later row of that table (Ember does not check that a referenced document exists).
+   */
   ref?: RefDistribution;
   /**
    * Unions: weights by member index (array), or by literal value (record: members not named are never generated;
@@ -527,6 +530,7 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
     for (const k of Object.keys(o)) if (!["tables", "tenants", "start", "end", "after", "check"].includes(k)) fail(`rows(): unknown option ${k}`);
     if (o.start !== undefined && !isInt(o.start)) fail("rows(): start must be an integer >= 0");
     if (o.end !== undefined && !isInt(o.end)) fail("rows(): end must be an integer >= 0");
+    if (o.start !== undefined && o.end !== undefined && o.start > o.end) fail(`rows(): start (${o.start}) must be <= end (${o.end})`);
     if (o.after !== undefined && !(isObject(o.after) && isInt(o.after.tenant) && isInt(o.after.row))) fail("rows(): after must be { table, tenant, row } with integer tenant and row");
     const only = o.tables as readonly string[] | undefined;
     for (const t of only ?? []) this.plan(t);
@@ -813,6 +817,13 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
         fail(`${where(p)}: ${p === shardPath ? "the shard field holds the tenant key" : `the children field holds the parent ${plan.children!.of.name} row's id`}: it takes no spec`);
       }
     }
+    // A spec on an object holding the shard field (`meta` for `meta.org`) would generate the key's parent itself
+    // (its `values` included), so the tenant key would not land there: refused, as on the shard field.
+    if (shardPath !== undefined) {
+      for (const p of Object.keys(specs)) {
+        if (shardPath.startsWith(`${p}.`)) fail(`${where(p)}: holds the shard field ${shardPath}, which the generator fills with the tenant key: it takes no spec (give its other fields specs by path)`);
+      }
+    }
     const overrides = (tc.overrides ?? {}) as Record<string, ((ctx: SyntheticContext) => unknown) | undefined>;
     if (!isObject(overrides)) fail(`tables.${plan.name}.overrides: expected an object of functions by field`);
     for (const k of Object.keys(overrides)) {
@@ -821,9 +832,10 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
       if (k === shardPath || shardPath?.startsWith(`${k}.`)) fail(`tables.${plan.name}.overrides.${k}: ${k === shardPath ? "is" : "holds"} the shard field, which the generator fills with the tenant key`);
       if (k === linkPath) fail(`tables.${plan.name}.overrides.${k}: is the children field, which the generator fills with the parent's id`);
     }
-    const ctx: CompileCtx = { plan, spec, where, shardPath };
+    const ctx: CompileCtx = { plan, spec, where, shardPath, neverGenerated: new Set() };
     for (const [name, fs] of Object.entries(tm.document.fields)) {
       const s = spec(name);
+      if (!fs.optional) refusePresence(s, name, where(name));
       const presence = fs.optional ? this.presenceOf(s, where(name)) : 1;
       const fp: FieldPlan = { name, hash: hashString(name), role: "gen", optional: fs.optional, presence };
       if (shardPath === name || linkPath === name) {
@@ -846,7 +858,9 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
       } else fp.gen = this.compile(fs.shape, name, ctx);
       plan.fields.push(fp);
     }
-    for (const path of Object.keys(specs)) if (!used.has(path)) fail(`${where(path)}: no such field in ${plan.name}`);
+    for (const path of Object.keys(specs)) {
+      if (!used.has(path)) fail(ctx.neverGenerated.has(path) ? `${where(path)}: the union member is never generated (weight 0)` : `${where(path)}: no such field in ${plan.name}`);
+    }
   }
 
   private presenceOf(s: FieldSpec, where: string): number {
@@ -891,6 +905,8 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
     if (member) s = member;
     else {
       s = ctx.spec(path);
+      // Array items and record values are always there (their container's `min`/`max` set how many).
+      if (path.endsWith("[]") || path.endsWith("{}")) refusePresence(s, path, where);
       this.checkKeys(shape, s, where);
       if (s.values !== undefined) {
         if (!Array.isArray(s.values) || !s.values.length) fail(`${where}.values: expected a non-empty array`);
@@ -1041,6 +1057,8 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
         delete inherited.weights;
         delete inherited.values;
         const gens = members.map((m, i) => (w[i]! > 0 ? this.compile(m, path, ctx, inherited) : undefined));
+        // Their nested paths are real but never read: a spec there says so instead of "no such field".
+        members.forEach((m, i) => w[i] === 0 && subPaths(m, path, ctx.neverGenerated));
         const total = w.reduce((a, b) => a + b, 0);
         return (rng, row) => gens[rng.weighted(w, total)]!(rng, row);
       }
@@ -1080,6 +1098,7 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
         continue;
       }
       const s = ctx.spec(path);
+      if (!fs.optional) refusePresence(s, path, ctx.where(path));
       let presence = fs.optional ? this.presenceOf(s, ctx.where(path)) : 1;
       if (fs.optional && s.presence === undefined && s.values === undefined && this.unfillable(fs.shape)) presence = 0;
       if (presence === 0) this.checkKeys(fs.shape, s, ctx.where(path));
@@ -1144,7 +1163,35 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
   }
 }
 
-type CompileCtx = { plan: TablePlan; spec: (path: string) => FieldSpec; where: (path: string) => string; shardPath: string | undefined };
+type CompileCtx = {
+  plan: TablePlan;
+  spec: (path: string) => FieldSpec;
+  where: (path: string) => string;
+  shardPath: string | undefined;
+  /** Paths only inside union members of weight 0 (never compiled). */
+  neverGenerated: Set<string>;
+};
+
+/** `presence` on a field that is always there would be ignored: refused. */
+function refusePresence(s: FieldSpec, path: string, where: string): void {
+  if (s.presence !== undefined) fail(`${where}.presence: ${path} is required (not v.optional()): presence applies only to optional fields`);
+}
+
+/** Every spec path nested in `shape` at `path` (object fields, `[]` items, `{}` values, through union members). */
+function subPaths(shape: Shape, path: string, out: Set<string>): void {
+  if (shape.kind === "object") {
+    for (const [k, f] of Object.entries(shape.fields) as Array<[string, FieldShape]>) {
+      out.add(`${path}.${k}`);
+      subPaths(f.shape, `${path}.${k}`, out);
+    }
+  } else if (shape.kind === "array") {
+    out.add(`${path}[]`);
+    subPaths(shape.item, `${path}[]`, out);
+  } else if (shape.kind === "record") {
+    out.add(`${path}{}`);
+    subPaths(shape.value, `${path}{}`, out);
+  } else if (shape.kind === "union") for (const m of shape.members) subPaths(m, path, out);
+}
 
 /** A validation failure as `path: message` (no path for the value itself). */
 function issue(res: { path: string; message: string }): string {

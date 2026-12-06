@@ -82,14 +82,14 @@ const text = (rows: Iterable<SyntheticRow<typeof schema>>) => all(rows).map((r) 
 const prefixes = new Map(Object.entries(manifest.tables).map(([t, m]) => [m.idPrefix, t]));
 const tableOfId = (id: string) => prefixes.get(id.slice(0, id.lastIndexOf("_")));
 
-/** Every id value in `value` with the table its shape names. */
-function refsIn(shape: Shape, value: unknown, out: Array<[string, string]>): void {
+/** Every id value in `value` with the table its shape names (`tableOf` tells union members `v.id(a) | v.id(b)` apart). */
+function refsIn(shape: Shape, value: unknown, out: Array<[string, string]>, tableOf: (id: string) => string | undefined): void {
   if (value === undefined) return;
   if (shape.kind === "id") out.push([shape.table, value as string]);
-  else if (shape.kind === "object") for (const [k, f] of Object.entries(shape.fields)) refsIn(f.shape, (value as Record<string, unknown>)[k], out);
-  else if (shape.kind === "array") for (const x of value as unknown[]) refsIn(shape.item, x, out);
-  else if (shape.kind === "record") for (const x of Object.values(value as Record<string, unknown>)) refsIn(shape.value, x, out);
-  else if (shape.kind === "union") for (const m of shape.members) if (validate(m, value).ok) return refsIn(m, value, out);
+  else if (shape.kind === "object") for (const [k, f] of Object.entries(shape.fields)) refsIn(f.shape, (value as Record<string, unknown>)[k], out, tableOf);
+  else if (shape.kind === "array") for (const x of value as unknown[]) refsIn(shape.item, x, out, tableOf);
+  else if (shape.kind === "record") for (const x of Object.values(value as Record<string, unknown>)) refsIn(shape.value, x, out, tableOf);
+  else if (shape.kind === "union") for (const m of shape.members) if (validate(m, value, { tableOfId: tableOf }).ok) return refsIn(m, value, out, tableOf);
 }
 
 describe("synthetic: determinism", () => {
@@ -164,7 +164,7 @@ describe("synthetic: documents", () => {
     const forward: Array<[string, string, string]> = [];
     for (const r of full) {
       const refs: Array<[string, string]> = [];
-      refsIn(manifest.tables[r.table]!.document, r.doc, refs);
+      refsIn(manifest.tables[r.table]!.document, r.doc, refs, tableOfId);
       for (const [table, id] of refs) {
         if (table === r.table) forward.push([r.shard, table, id]);
         else expect(seen.get(`${r.shard}/${table}`)?.has(id), `${r.table}.${table} ${id}`).toBe(true);
@@ -420,6 +420,19 @@ describe("synthetic: shard keys and fields", () => {
     expect(() => synthetic(s, { seed: 1, tenants: { count: 1, shard: "org", key: "acme-{i}" }, tables: { items: { rows: 1, overrides: { owner: () => ({ org: "acme-9", name: "x" }) } } } })).toThrow(/overrides\.owner: holds the shard field/);
   });
 
+  it("an object holding the shard field takes no spec (its values would replace the tenant key)", () => {
+    const key = () => v.string().regex(/^org-\d+$/);
+    const s = defineSchema({
+      shards: { org: defineShard({ key: key() }) },
+      tables: { items: defineTable({ meta: v.object({ org: key(), region: v.string() }), n: v.number() }).shard("org", "meta.org") },
+    });
+    const cfg = (fields: Record<string, FieldSpec>) => ({ seed: 1, tenants: { count: 2, shard: "org", key: "org-{i}" }, tables: { items: { rows: 4, fields } } });
+    expect(() => synthetic(s, cfg({ meta: { values: [{ org: "org-9", region: "eu" }] } }))).toThrow(/fields\["meta"\]: holds the shard field meta\.org, which the generator fills with the tenant key: it takes no spec/);
+    // Its other fields take specs by path, and the key lands in every row.
+    const data = synthetic(s, cfg({ "meta.region": { values: ["eu"] } }));
+    for (const r of data.rows({ check: true })) expect(r.doc.meta).toEqual({ org: data.tenants[r.tenant]!.key, region: "eu" });
+  });
+
   it("typed shard keys: v.id (the default key), uuid and min length", () => {
     const s = defineSchema({
       shards: { team: defineShard({ key: v.id("teams") }), u: defineShard({ key: v.string().uuid() }), m: defineShard({ key: v.string().min(6) }) },
@@ -512,6 +525,7 @@ describe("synthetic: config checks", () => {
     expect(() => synthetic(shortUuid, cfg({}))).toThrow(/fields\["id"\]: a UUID has 36 characters/);
     expect(() => synthetic(s, cfg({ n: { int: false } }))).toThrow(/fields\["n"\]\.int: the validator is \.int\(\)/);
     expect(() => synthetic(s, cfg({ t: { time: true } }))).toThrow(/fields\["t"\]\.time: timestamps in .* fall outside the validator's bounds/);
+    expect(() => synthetic(s, cfg({ t: { time: { start: at + 1000, end: at } } }))).toThrow(/fields\["t"\]\.time: expected true or \{ start, end \}/);
   });
 
   it("spec keys that do not apply to the field are refused", () => {
@@ -526,6 +540,26 @@ describe("synthetic: config checks", () => {
     const u = defineSchema({ tables: { a: defineTable({ x: v.union(v.number(), v.string()) }) } });
     const ok = synthetic(u, { seed: 1, tenants: { count: 1, shard: "x" }, tables: { a: { rows: 50, fields: { x: { min: 2, max: 4, weights: [1, 1] } } } } });
     for (const r of ok.rows({ check: true })) expect(typeof r.doc.x === "number" ? r.doc.x : r.doc.x.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("presence is refused on required fields, items and values; a spec under a weight-0 union member says so", () => {
+    const fields = (f: object) => ({ ...c, tables: { ...c.tables, customers: { rows: 3, fields: f } } }) as SyntheticConfig<typeof schema>;
+    const pfields = (f: object) => ({ ...c, tables: { ...c.tables, products: { rows: 3, fields: f } } }) as SyntheticConfig<typeof schema>;
+    expect(() => synthetic(schema, fields({ name: { presence: 0.5 } }))).toThrow(/fields\["name"\]\.presence: name is required \(not v\.optional\(\)\): presence applies only to optional fields/);
+    expect(() => synthetic(schema, fields({ name: { presence: 0 } }))).toThrow(/fields\["name"\]\.presence: name is required/);
+    expect(() => synthetic(schema, pfields({ "meta.weight": { presence: 1 } }))).toThrow(/fields\["meta\.weight"\]\.presence: meta\.weight is required/);
+    expect(() => synthetic(schema, pfields({ "tags[]": { presence: 0.5 } }))).toThrow(/fields\["tags\[\]"\]\.presence: tags\[\] is required/);
+    // Optional fields (nested too) still take it.
+    expect(() => synthetic(schema, pfields({ "meta.dims": { presence: 0.3 } }))).not.toThrow();
+    const u = defineSchema({
+      tables: { a: defineTable({ kind: v.union(v.object({ type: v.literal("click"), x: v.number() }), v.object({ type: v.literal("view"), page: v.string(), refs: v.array(v.string()) })) }) },
+    });
+    const cfg = (f: Record<string, FieldSpec>) => ({ seed: 1, tenants: { count: 1, shard: "x" }, tables: { a: { rows: 5, fields: f } } });
+    expect(() => synthetic(u, cfg({ kind: { weights: [1, 0] }, "kind.page": { min: 3 } }))).toThrow(/fields\["kind\.page"\]: the union member is never generated \(weight 0\)/);
+    expect(() => synthetic(u, cfg({ kind: { weights: [1, 0] }, "kind.refs[]": { min: 3 } }))).toThrow(/fields\["kind\.refs\[\]"\]: the union member is never generated \(weight 0\)/);
+    // A path both members have is still read by the generated one; a path neither has is still "no such field".
+    expect(all(synthetic(u, cfg({ kind: { weights: [1, 0] }, "kind.x": { min: 2, max: 2 } })).rows({ check: true })).every((r) => (r.doc.kind as { x: number }).x === 2)).toBe(true);
+    expect(() => synthetic(u, cfg({ kind: { weights: [1, 0] }, "kind.nope": { min: 3 } }))).toThrow(/fields\["kind\.nope"\]: no such field in a/);
   });
 
   it("dependsOn puts a table after the tables its overrides reference", () => {
@@ -561,6 +595,8 @@ describe("synthetic: config checks", () => {
     const data = synthetic(schema, config());
     expect(() => all(data.rows({ start: 1.5 }))).toThrow(/rows\(\): start must be an integer >= 0/);
     expect(() => all(data.rows({ end: -1 }))).toThrow(/rows\(\): end must be an integer >= 0/);
+    expect(() => all(data.rows({ start: 5, end: 2 }))).toThrow(/rows\(\): start \(5\) must be <= end \(2\)/);
+    expect(all(data.rows({ tables: ["orders"], tenants: [0], start: 3, end: 3 }))).toEqual([]);
     expect(() => all(data.rows({ after: { table: "orders", tenant: 0, row: 0.5 } }))).toThrow(/rows\(\): after must be/);
     expect(() => all(data.rows({ tabels: ["orders"] } as never))).toThrow(/rows\(\): unknown option tabels/);
   });
@@ -664,7 +700,7 @@ describe("synthetic: random schemas (property test)", () => {
         const res = validate(doc, fields, { tableOfId: tableOf });
         if (!res.ok) throw new Error(`schema ${k} ${r.table}: ${res.path}: ${res.message}\n${JSON.stringify(doc)}`);
         const refs: Array<[string, string]> = [];
-        refsIn(doc, fields, refs);
+        refsIn(doc, fields, refs, tableOf);
         for (const [table, id] of refs) expect(ids.has(id) && tableOf(id) === table, `schema ${k}: ${table} ${id}`).toBe(true);
         docs++;
       }
