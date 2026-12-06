@@ -436,27 +436,41 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
      * A first call per (client, shard) pair on the transport it will use, before a measured window: every socket the
      * window uses is open before it starts (no cold connect in it; `sampler` checks). A one-shot query does not open a
      * socket (without one it goes over HTTP), so "ws" subscribes until the first result: the socket then stays open
-     * (`idleTimeoutMs`) for the window's mutations.
+     * (`idleTimeoutMs`) for the window's mutations. Clients warm in parallel, each walking the shards in turn (a burst
+     * of every pair at once made Bun's fetch drop pooled connections), and a failed warm-up call is retried: it is
+     * not measured.
      */
+    const warmOne = (c: EmberClient, shard: string, transport: "http" | "ws"): Promise<unknown> => {
+      if (transport === "http") return c.query(summaryRef, {}, { shard, transport: "http" });
+      return new Promise<void>((resolve, reject) => {
+        let done = false;
+        let off: (() => void) | undefined;
+        off = c.subscribe(summaryRef, {}, { shard }, (s) => {
+          if (done || (s.status !== "success" && s.status !== "error")) return;
+          done = true;
+          queueMicrotask(() => off?.());
+          if (s.status === "success") resolve();
+          else reject(new Error(`warm-up subscription on ${shard} failed: ${String((s as { error?: { message?: string } }).error?.message ?? "error")}`));
+        });
+        if (done) off();
+      });
+    };
     const warm = (cs: EmberClient[], transport: "http" | "ws") =>
       Promise.all(
-        cs.flatMap((c) =>
-          shards.map((shard) => {
-            if (transport === "http") return c.query(summaryRef, {}, { shard, transport: "http" });
-            return new Promise<void>((resolve, reject) => {
-              let done = false;
-              let off: (() => void) | undefined;
-              off = c.subscribe(summaryRef, {}, { shard }, (s) => {
-                if (done || (s.status !== "success" && s.status !== "error")) return;
-                done = true;
-                queueMicrotask(() => off?.());
-                if (s.status === "success") resolve();
-                else reject(new Error(`warm-up subscription on ${shard} failed: ${String((s as { error?: { message?: string } }).error?.message ?? "error")}`));
-              });
-              if (done) off();
-            });
-          }),
-        ),
+        cs.map(async (c) => {
+          for (const shard of shards) {
+            for (let attempt = 1; ; attempt++) {
+              try {
+                await warmOne(c, shard, transport);
+                break;
+              } catch (e) {
+                if (attempt >= 3) throw e;
+                log(`[${mode}] warm-up on ${shard} (${transport}) failed, retrying: ${(e as Error).message}`);
+                await sleep(200);
+              }
+            }
+          }
+        }),
       );
 
     // ---------------------------------------------------------------- phase 1: import
