@@ -112,3 +112,73 @@ await t.finishAllScheduledFunctions(vi.runAllTimers);
   `defineApp({ limits })` apply, as in the Worker), `triggers`, `replicas`, `limits` (over the app's, key by key).
 - `t.close()` clears the timers of jobs not run yet and closes the `emberTest` underneath (`afterEach(() =>
   t.close())`); `using` / `await using` (which first waits for the scheduled functions in progress) work too.
+
+## Synthetic data: `@freecorps/ember-testing/synthetic`
+
+Schema-driven synthetic data for load tests and benchmarks: any Ember schema (the `defineSchema` result or its
+manifest) plus a shape config gives a stream of `{ shard, table, tenant, row, doc }`, parents before children, with ids
+in Ember's own format. Pure TS (no Node, no Cloudflare), so the same generator runs in a script, a test or a Worker.
+Synthetic only: never feed it real data.
+
+```ts
+import { emberExportZip, loaderBatches, synthetic } from "@freecorps/ember-testing/synthetic";
+import schema from "../ember/schema";
+
+const data = synthetic(schema, {
+  seed: 42,
+  tenants: { count: 10, shard: "org", key: "acme-{i:3}", sizes: { zipf: 1.1 } },   // rows split by tenant weight
+  ids: { end: Date.now() },               // creation times: (end - spanMs, end], spanMs default 7 days
+  tables: {
+    customers: { rows: { total: 10_000 }, fields: { tier: { weights: { free: 6, pro: 3, enterprise: 1 } }, note: { presence: 0.2 } } },
+    orders: {
+      rows: { perTenant: 5_000 },
+      fields: { customerId: { ref: { zipf: 1 } }, placedAt: { time: true }, total: { min: 10, max: 5_000 } },
+      overrides: { number: (ctx) => `SO-${ctx.row + 1}` },             // typed by the schema
+    },
+    lines: { children: { of: "orders", field: "orderId", count: { min: 1, max: 30 } }, fields: { productId: { ref: "sequential" } } },
+  },
+});
+
+data.count("orders", 0);                   // rows of one tenant; data.total() for everything
+data.doc("lines", 3, 120);                 // one document on its own (random access)
+for (const r of data.rows({ tables: ["orders"], tenants: [0], start: 1_000, end: 2_000 })) { /* a subset */ }
+for (const r of data.rows({ after: { table: "lines", tenant: 2, row: 99 } })) { /* resume */ }
+```
+
+- **Deterministic:** everything derives from `seed`. Each `(table, tenant, row)` and each field of it has its own PRNG
+  stream, so a subset, a resumed run, random access and parallel loaders (disjoint `start`/`end` ranges) reproduce the
+  same documents byte for byte, and changing one field's config leaves the other fields as they were.
+- **Shape config:** tenants (`count`, `shard` kind, `key` template or function, `sizes`: `uniform`, `{ zipf }` or
+  `{ weights }`); per table `rows` (a number per tenant, `{ perTenant }` or `{ total }`) or `children` (`of` a
+  generated table through a `v.id(of)` field, `count` per parent: a number, `{ min, max }` or `{ values, weights }`);
+  per field (by path: `a.b`, `items[]`, `tags{}`): `presence` (optional fields), `min`/`max` (number and int64 values,
+  string and bytes lengths, array and record entries), `int`, `time`, `ref` (`uniform`, `sequential`, `{ zipf }`),
+  `weights` (union members by index or literal value), `probability` (booleans), `values` (pick from a list);
+  `overrides` compute top-level fields from a context (`random`, `int`, `pick`, `row`, `id`, `parent`, the `doc` so
+  far, `ref(table, row)`, `count(table)`). Validator refinements (`.min()`, `.max()`, `.int()`, `.email()`, `.url()`,
+  `.uuid()`) are honored. A config that does not fit the schema throws `SyntheticConfigError` naming the table and
+  field (unknown fields, a `.regex()` string or a `v.file()` without `values`, a required reference to a table that is
+  not generated, too many rows for the ids window, ...). Optional references to tables that are not generated and
+  optional files are left out. Tables a tenant shard cannot write (`.replicated()`, replicas, required `.e2ee()`) are
+  refused.
+- **Ids:** `<prefix>_<ULID>` minted with the server's `makeIdMicros`, the ULID carrying the creation time in µs, as
+  compact storage keys the row by it (PLAN §2): distinct µs per (shard, table), ascending in row order (appends to
+  the B-tree), a child right after its parent. `ctx.db.insert(table, doc, { id })` takes such an id on any table, so
+  references stay valid without an id map, within the engine's window `[now - 30 days, now + 60 s]`: set `ids.end`
+  to the load time when loading through mutations.
+- **Memory:** nothing is kept between rows (a million rows stream with a bounded heap); only random access into a
+  `children` table keeps one number per parent row of that table and tenant.
+
+Two sinks:
+
+```ts
+// 1. Batches for a loader mutation (one (shard, table) each, `maxDocs` 500 / `maxBytes` 512 KiB by default):
+for (const b of loaderBatches(data.rows())) await client.mutation(api.load.batch, { table: b.table, docs: b.docs }, { shard: b.shard });
+//    the app's mutation: for (const { _id, ...fields } of docs) ctx.db.insert(table, fields, { id: _id });
+
+// 2. An `ember export` ZIP, streamed in chunks, for `ember import ember <zip>`:
+for (const chunk of emberExportZip(data.rows())) out.write(chunk);
+```
+
+A raw import (`ember import ember`) pins the tables it writes to classic storage (contracts.md "Importing from
+Convex"); load through mutations for the storage a running app has.
