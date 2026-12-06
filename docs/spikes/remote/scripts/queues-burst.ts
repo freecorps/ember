@@ -739,12 +739,14 @@ async function destroyPhase() {
   } else {
     // No project on disk (an earlier process removed it): delete what is left by name, after the same name check.
     say("no project on disk: deleting leftovers by name");
-    for (const q of (await envQueues()).filter((q) => q.queue_name.startsWith(`${WORKER}-`))) {
+    // One listing for both loops, so only queues whose consumers were detached (and that passed the name check) go.
+    const leftovers = (await envQueues()).filter((q) => q.queue_name.startsWith(`${WORKER}-`));
+    for (const q of leftovers) {
       assertBench(q.queue_name);
       for (const c of (await cf.request<any[]>("GET", `/queues/${q.queue_id}/consumers`)).result ?? []) await cf.request("DELETE", `/queues/${q.queue_id}/consumers/${c.consumer_id}`);
     }
     await cf.request("DELETE", `/workers/scripts/${WORKER}?force=true`);
-    for (const q of await envQueues()) await cf.request("DELETE", `/queues/${q.queue_id}`);
+    for (const q of leftovers) await cf.request("DELETE", `/queues/${q.queue_id}`);
     ev.teardown = { log: ["deleted leftovers by name"] };
   }
   const gone = await cf.request("GET", `/workers/scripts/${WORKER}/settings`);
@@ -779,7 +781,6 @@ try {
   failure = e;
   say(`FAILED: ${(e as Error).stack ?? e}`);
 } finally {
-  release();
   // Teardown whatever happened (the analytics phase alone deploys nothing, so it tears nothing down unless asked).
   if (order.includes("destroy") || order.some((p) => ["p1", "p4", "shrink", "recheck"].includes(p))) {
     try {
@@ -789,6 +790,8 @@ try {
       failure ??= e;
     }
   }
+  // The lock covers the teardown too, so no other heavy process starts while the Worker and queues are deleted.
+  release();
   flush();
 }
 if (failure) process.exit(1);

@@ -74,6 +74,9 @@ The log shows how these runs were done:
 | Burst, P = 4 | 30,000 (1,000 × 30) | 30,000 | 0 | **587** | 1,820 | 35.1 / 42.9 / 47.3 / 51.1 | T0 + 56.1 s |
 | Shrink 4 → 2 under load (60 s stream) | 30,000 (1,000 × 30) | 30,000 | 0 | 459 | 1,020 | 5.9 / 16.9 / 21.9 / 24.3 | T0 + 70.5 s |
 
+- **Backlog 0 at** is the first metrics sample that read 0 on every queue (samples every 2.6 s). The log's "backlog
+  drained" line comes two samples later, about 5.3 s after, because the script waits for three zero readings in a row
+  before reading the shards back.
 - **Jobs/s end to end** = jobs settled ÷ (last settle − T0): 30,000 in 73.0 s (P = 1), 51.1 s (P = 4) and 65.4 s
   (shrink). For the shrink run, T0 is the first cohort's due time. The jobs fell due over 60 s at about 500/s, so 459
   jobs/s is the stream's own rate, not a capacity.
@@ -205,7 +208,8 @@ cosmetic follow-up, not filed.
   "queue / consumer write" is any non-GET under `/queues`.
 - **The identical redeploy made 0 of them.** The log shows `queues (partitions 4): 4 queues (ok)` and no consumer
   line. Its three other writes are what every `ember deploy` does: `POST .../versions`, `POST .../deployments` and
-  `PUT .../schedules`.
+  `PUT .../schedules`. The deploy PUTs the schedules even with no cron triggers (an empty list), so a removed cron is
+  cleared; the evidence's `p4.redeploy.writes` lists all three with status 200.
 - **After P = 1 → 4**, the Worker had `EMBER_ACTIONS`, `EMBER_ACTIONS_1..3` and `EMBER_QUEUE_PARTITIONS = "4"`. Each
   of the four queues had the Worker as its consumer with the settings above.
 
@@ -239,7 +243,7 @@ migrations and the smoke jobs.
 | Item | Measured | Per job | Price | Cost |
 |---|---|---|---|---|
 | DO rows written | 970,502 | 10.78 | $1 per million (PLAN §18, R16) | **$0.97** |
-| DO rows read | 2,420,576 | 26.9 | $0.001 per million | $0.002 |
+| DO rows read | 2,420,576 | 26.9 | $0.001 per million beyond 25 billion included per month ([Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/), SQLite storage backend) | $0.002 |
 | Queues billable operations | 271,901 (91,799 writes, 91,078 reads, 89,024 deletes) | 3.02 | $0.40 per million beyond 1M included per month ([Queues pricing](https://developers.cloudflare.com/queues/platform/pricing/)) | $0.11 at list price ($0 within the included million) |
 | **Total** | | | | **≈ $1.08** |
 
