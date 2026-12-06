@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,7 @@ import { emberExportZip, loaderBatches, synthetic, SyntheticConfigError, type Fi
 import { permute, Rng } from "../src/synthetic-random.ts";
 import { crc32 } from "../src/synthetic-zip.ts";
 import { emberTest } from "../src/index.ts";
+import { GOLDEN, goldenDigest } from "./golden.ts";
 
 const org = () => v.string();
 const schema = defineSchema({
@@ -662,6 +664,54 @@ describe("synthetic: random schemas (property test)", () => {
       }
     }
     expect(docs).toBe(30 * 60);
+  });
+});
+
+describe("synthetic: golden digest", () => {
+  it("a fixed config gives pinned bytes in Node (test/workerd/golden.test.ts: the same in workerd)", () => {
+    expect(goldenDigest()).toEqual(GOLDEN);
+  });
+
+  it("Bun (JavaScriptCore) gives the same bytes", () => {
+    const r = spawnSync("bun", ["--conditions=@freecorps/ember-source", "run", new URL("./golden-bun.ts", import.meta.url).pathname], { encoding: "utf8" });
+    expect(r.error).toBeUndefined();
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout.trim())).toEqual(GOLDEN);
+  }, 30_000);
+
+  it("the ZIP reads back through the CLI's ZipReader (what `ember import ember` uses)", async () => {
+    type Entry = { name: string };
+    type Reader = { entries: Entry[]; entry(name: string): Entry | undefined; lines(e: Entry): AsyncGenerator<string>; bytes(e: Entry): Promise<Uint8Array>; close(): Promise<void> };
+    const { ZipReader } = (await import(new URL("../../cli/src/zip.ts", import.meta.url).href)) as { ZipReader: { open(path: string): Promise<Reader> } };
+    const data = synthetic(schema, config());
+    const dir = mkdtempSync(join(tmpdir(), "ember-synthetic-"));
+    try {
+      const file = join(dir, "export.zip");
+      writeFileSync(file, concat([...emberExportZip(data.rows(), { chunkBytes: 4096 })]));
+      const zip = await ZipReader.open(file);
+      try {
+        const m = JSON.parse(new TextDecoder().decode(await zip.bytes(zip.entry("ember-export.json")!))) as { shards: Array<{ name: string; tables: Record<string, number> }> };
+        let n = 0;
+        for (const s of m.shards) {
+          for (const [table, count] of Object.entries(s.tables)) {
+            let lines = 0;
+            for await (const l of zip.lines(zip.entry(`shards/${Buffer.from(s.name).toString("base64url")}/${table}/documents.jsonl`)!)) {
+              const doc = checkImportDoc(table, manifest.tables[table]!.document, decodeJson(l), { tableOfId, documentSize: 2 << 20 });
+              if (typeof doc === "string") throw new Error(`${table}: ${doc}`);
+              lines++;
+            }
+            expect(lines).toBe(count);
+            n += lines;
+          }
+        }
+        expect(n).toBe(data.total());
+        expect(zip.entries.length).toBe(m.shards.reduce((a, s) => a + Object.keys(s.tables).length, 0) + 1);
+      } finally {
+        await zip.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
