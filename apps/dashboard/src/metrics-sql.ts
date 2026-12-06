@@ -340,7 +340,8 @@ export interface FunctionPoint {
 export function functionSeriesSql(o: { dataset: string; project: string; env: string; fn: string; sinceHours: number }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
   if (!FN.test(o.fn)) throw new Error("invalid function name");
-  const where = [...scopeWhere(o), `blob4 = ${lit(o.fn)}`];
+  // A function named like a queue (`actions`, `indexing`) never picks up queue send events (blob4 = queue name).
+  const where = [...scopeWhere(o), `blob4 = ${lit(o.fn)}`, ...NOT_EXECUTIONS];
   const w = "_sample_interval * double5";
   return [
     `SELECT toStartOfInterval(timestamp, INTERVAL '${bucketMinutes(o.sinceHours)}' MINUTE) AS t,`,
@@ -392,7 +393,7 @@ export function seriesPeaks(points: Array<{ limitPeaks?: Partial<LimitPeaks> }>)
 export function functionErrorsSql(o: { dataset: string; project: string; env: string; fn: string; sinceHours: number; limit?: number }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
   if (!FN.test(o.fn)) throw new Error("invalid function name");
-  const where = [...scopeWhere(o), `blob4 = ${lit(o.fn)}`, "blob6 = 'error'"];
+  const where = [...scopeWhere(o), `blob4 = ${lit(o.fn)}`, "blob6 = 'error'", ...NOT_EXECUTIONS];
   return [
     "SELECT timestamp AS t, blob7 AS code, blob8 AS shard, blob5 AS kind, double1 AS ms",
     `FROM ${o.dataset}`,
