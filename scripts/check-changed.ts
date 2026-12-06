@@ -41,6 +41,7 @@ const results: Array<{ label: string; ok: boolean; seconds: number }> = [];
 if (plan.types) {
   results.push(runStep("typecheck", "bun", ["run", "typecheck"]));
   results.push(runStep("lint:any", "bun", ["run", "lint:any"]));
+  results.push(runStep("lint:singletons", "bun", ["run", "lint:singletons"]));
   results.push(runStep("knip", "bun", ["run", "knip"]));
   results.push(runStep("test:scripts", "bun", ["run", "test:scripts"]));
   if (plan.all || plan.affected.includes("@freecorps/ember-dashboard")) {

@@ -4,7 +4,7 @@
 #   - changes: sparse-checkouts only package.json manifests + scripts/ci-changes.mjs on preinstalled Node (~3s) and
 #              maps changed files through the workspace dependency graph to the exact jobs affected. Pushes to main,
 #              releases (`workflow_call`), and global/root changes fail open and run everything;
-#   - types:   tsgo typecheck for packages/*, apps/dashboard, apps/example-expo, knip dead-code check, lint:any, test:scripts;
+#   - types:   tsgo typecheck for packages/*, apps/dashboard, apps/example-expo, knip dead-code check, lint:any, lint:singletons, test:scripts;
 #   - pack:    parallel DAG `bun run build` + `verify-pack` with cached npm store;
 #   - test_*:  parallel sharded suites tuned to finish in ~45-70s each on GitHub's 20-runner public quota.
 #              `test_rest` automatically discovers every other workspace with a `test` script;
@@ -83,11 +83,11 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           save-bun-cache: "true"
-      - name: Typecheck (tsgo), knip, lint:any, and script tests
+      - name: Typecheck (tsgo), knip, lint:any, lint:singletons, and script tests
         run: |
           set -euo pipefail
           # tsgo runs cold in ~2-3s, so run all static checks in parallel without .tsbuild cache overhead.
-          (bun run lint:any && bun run test:scripts) &
+          (bun run lint:any && bun run lint:singletons && bun run test:scripts) &
           p_scripts=$!
           bun run knip &
           p_knip=$!
