@@ -285,16 +285,20 @@ Proven in the spike ✅:
   - the `Auth` DO migration.
 - Users cannot create tables with reserved names. Extra fields go through `additionalFields`.
 - Better Auth runs **inside the `Auth` DO**, because each flow executes 5–15 database queries, all local. This also provides strong uniqueness on email and slug.
-- **Password hashing in the Worker**, not the DO. Already implemented and avoids the ~27 sign-ins/s ceiling of a single DO 🌐 (needs load testing).
+- **Password hashing in the Worker**, not the DO, before the request reaches the DO (`PasswordPlan`). ✅🌐 Load-tested on 2026-12-06 (`docs/spikes/remote/auth-r7.md`): 200 sign-ups and 200 sign-ins at concurrency 20 ran at 74/s and 67/s, with 0 errors. The Auth DO spends 1.3–2.8 ms of CPU (p50) per sign-up or sign-in, and the Worker about 72 ms (scrypt).
 - **`ctx.auth`:** verification order in the Worker:
   1. short-lived JWT, verified in ~0.04 ms with cached JWKS;
   2. signed session cookie;
   3. lookup against the `Auth` DO.
 - **5-minute JWT TTL.** Mutations marked `sensitive: true` always check the session in the DO, guaranteeing immediate revocation.
+- **Measured ceilings of the single `Auth` DO** (2026-12-06, `docs/spikes/remote/auth-r7.md`, Better Auth's rate limiter off as in every deploy today, #285):
+  - **JWT refresh (`GET /api/auth/token`): about 390/s**, CPU-bound at about 1.5 ms (p50) to 1.9 ms (mean) of DO CPU per refresh. Throughput stays at 390/s from 50 to 100 concurrent clients while p50 doubles. 10M connected clients at a 5-minute TTL need about 33,000/s, about 85× more: slice (b) of #217 (mint and refresh in the Worker) removes the DO from this path.
+  - **`sensitive` session checks (`Auth.lookupSession` by `sid`): at least 1,200/s, not saturated** at 100 concurrent clients over 200 shards. p50 stays at 75–81 ms end to end, with 0.15–0.21 ms of DO CPU per check.
+  - Runs beyond the bench envelope (higher concurrency, and the limiter on) are specified in #283.
 - After sign-out, the socket receives `authExpired` and the client refreshes the token.
 - **User profile in the app:** Better Auth hooks (`databaseHooks`) call `internal.users.sync` on the target shard via outbox. ✅ Crash gap closed: triggers on the user table write a journal row in the same transaction; the hook consumes it alongside the outbox, and the alarm recovers (current state) any orphaned rows after 60 s (contracts.md).
 - **Key rotation** ✅🌐: `ember keys rotate [--jwt | --files | --auth-secret --yes]`. JWT: new key in the `Auth` DO, old keys remain published in JWKS (no logout). Secrets rotate by generation (`<NAME>_R<n>`: newest signs, all verify), because Worker secrets cannot be read back. `--auth-secret` terminates cookie sessions.
-- `secondaryStorage` is unused. Rate limiting lives in the `Auth` DO's own SQLite.
+- `secondaryStorage` is unused. Rate limiting lives in the `Auth` DO's own SQLite. ⚠️ Not on in deployed apps today: Better Auth enables it only when `NODE_ENV` is `production`, which nothing sets (#285).
 - Better Auth's minor version is pinned, because the index helper is internal.
 - ✅ **Plugin flows** tested end-to-end in workerd (real `Auth` DO all the way to `ctx.auth` in the shard): magic-link, email-otp, organization, 2FA, and api-key (`packages/auth/test/flows.test.ts`); sso (OIDC and SAML), scim, oauthProvider, passkey, apiKey, stripe, and expo (`packages/auth/test/plugins/`, with fake IdP, Stripe, and WebAuthn authenticator). Full table and app requirements in contracts.md "Auth". Schema-only validated: admin, anonymous, and social. Magic-link and OTP emails go through the email component.
 
@@ -523,7 +527,7 @@ Distributed as `@freecorps/ember-cli` (`ember` binary, Node >= 22, no experiment
 | 16 KB WebSocket attachment ✅ | minimal state in attachment, rest in SQL |
 | Fan-out: 10k sockets in a DO works, but broadcasting to 10k takes ~1 s in the DO and ~2.5 s to the last client (R4) | target ≤5k subscribers per shard for sub-1 s patches; beyond that, fan-out across broadcast DOs |
 | Durable write `storage.sync()` p50 22–34 ms (X2) | group commit amortizes this cost |
-| scrypt ~96 ms CPU in production (R7) | hash in the Worker **before** the Better Auth transaction; configurable cost parameters |
+| scrypt ~72 ms CPU (p50) in production (re-measured 2026-12-06, `auth-r7.md`; 96.5 ms in R7 on 2026-11-04) | ✅ hashed in the Worker **before** the Better Auth transaction (`PasswordPlan`); configurable cost parameters |
 | No local PITR ✅ | ✅🌐 `ember restore` with own bookmarks (deploy, migration, hourly, manual); local → 501 `pitr_unavailable` |
 | Hot shard: ~0.3 ms runtime per mutation (bench B2) | group commit (97 per commit at 600 in flight → 1.5k/s); throughput scales by spreading across shards (23k/s across 32). Optimizing per-mutation overhead is the next step |
 | Client Worker: 6 open outbound connections per invocation, including WebSockets (bench) | actions/agents opening WebSockets to shards hold 6 at a time |
@@ -574,7 +578,7 @@ All run on a disposable `ember-spike-*` Worker that is deleted afterward.
 | R4 | N WebSockets per DO (1k → 32k) and broadcast | per-shard subscription limit |
 | R5 | 2 MB per-row limit, whether production blocks the same PRAGMAs and functions, and rollback of writes in a failed alarm | runtime limits |
 | R6 | PITR: bookmark and restore | `ember restore`. ✅🌐 implemented and tested end-to-end (`ops-e2e.md` §1) |
-| R7 | Sign-in load with password hashing in Worker vs. DO | auth design |
+| R7 | Sign-in load with password hashing in Worker vs. DO | auth design. ✅🌐 re-measured 2026-12-06 on today's path (`auth-r7.md`): sign-up 74/s, sign-in 67/s at c=20, 0 errors; single Auth DO ≈ 390 JWT refreshes/s, ≥ 1,200 `sensitive` checks/s |
 | R8 | Real latency São Paulo → `sam` DO: query, mutation, and fan-out | performance baselines |
 | R9 | Vectorize and AI Search with `remote: true`, upload and pt-BR queries | AI plugins. ✅ `ai-indexes-e2e.md`; ✅ `ember dev --remote` (`integrations-e2e.md`) |
 | R10 | pt-BR embeddings (dimensions and MRR@10) | default model. ✅ bge-m3 (`docs/spikes/ai-embeddings/RESULTS.md`) |
@@ -653,7 +657,10 @@ Details in `docs/spikes/remote/RESULTS.md`. All `ember-spike-*` resources have b
   - **On-demand Better Auth:** moved out of `Shard` isolates, dropping `startup_time_ms` from 53 → 32 and cold-start overhead from +98 → +48 ms.
   - **Query from Brazil today:** p50 139 ms over HTTP and 127 ms over WebSocket, of which ~114 ms is the VCP → MIA hop.
 - **Partitioned job queues (#219, R19, `docs/spikes/remote/queues-burst.md`).** At envelope scale (30,000 trivial action jobs over 1,000 shards per run), P = 4 drains a burst 1.43× faster than P = 1 (587 vs. 411 jobs/s end to end), with every job settled exactly once and every partition at 24–25 %. The burst measures how fast a fixed backlog drains while Cloudflare scales the consumers up (about 33 jobs/s per queue for the first ~20 s), so it says nothing about sustained per-queue throughput or the 5,000 msgs/s limit. Marginal cost of an action job: 10.78 DO rows written (6.0 for dispatch, claim and settle) and 3.02 Queues operations, about $12 per million jobs at list prices. The sustained run (16,000 jobs/s at P = 4, about $138) is specified in #283.
-- **Auth:** sign-up is the expensive path (10/s when hashing in the DO). With Worker-side hashing, sign-in reaches 39/s. Sign-up requires restructuring the flow to hash before opening the transaction. For bulk registrations, sign-up can be sharded by email domain.
+- **Auth (re-measured 2026-12-06, `docs/spikes/remote/auth-r7.md`).**
+  - **Sign-up is no longer serialized.** Hashing in the Worker before the `PasswordPlan` reaches the DO removed the transaction hold. At R7's size (200 at concurrency 20), sign-up runs at 74/s (p50 187 ms) and sign-in at 67/s (p50 216 ms), with 0 errors and 0 CPU-limit errors; on 2026-11-04 they were 6.5/s and 39/s. That size is bounded by its clients, not by the DO: 1.3–2.8 ms of DO CPU per call.
+  - **The single `Auth` DO now caps JWT refresh at about 390/s** (CPU-bound, about 1.9 ms per refresh), about 85× short of the 33,000/s that 10M clients need. `sensitive` checks cost the DO about 10× less and passed 1,200/s unsaturated.
+  - The refresh cap is the next auth limit (#217 slices b and c). Better Auth's rate limiter is off in deployed apps (#285); with it on, each refresh also writes a row in the DO.
 
 ---
 
