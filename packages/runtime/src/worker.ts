@@ -12,8 +12,8 @@ import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { metricsEnabled, recordCall } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type ShardStatus } from "./shard.ts";
-import { installSingletonHook, singletonScope } from "./singletons.ts";
-import { shardStub, singletonStub } from "./stubs.ts";
+import { installSingletonHook, singletonScope, singletonScopesReady } from "./singletons.ts";
+import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
 import { parse, stringify } from "./wire.ts";
@@ -51,6 +51,16 @@ export interface EmberWorker {
   revokeSockets(env: EmberEnv, shard: string, match: RevokeMatch, opts?: { forMs?: number; close?: boolean }): Promise<{ sockets: number }>;
   /** Whether `request` is under the runtime's `basePath` (always true without one): hand it to `fetch`. */
   handles(request: Request): boolean;
+}
+
+/**
+ * Runs a Worker entry point in a fresh singleton-counting scope. On an isolate whose AsyncLocalStorage still loads
+ * (`nodejs_als` without `nodejs_compat`: a dynamic import), the entry point waits for it first, so its counts are
+ * never dropped (in workerd it has settled before the first event; this only makes that a guarantee).
+ */
+function scoped<R>(fn: () => Promise<R>): Promise<R> {
+  const ready = singletonScopesReady();
+  return ready ? ready.then(() => singletonScope(fn, true)) : singletonScope(fn, true);
 }
 
 /**
@@ -862,11 +872,12 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
 
     async scheduled(controller, env, ctx) {
       const crons = resolvedCrons(config);
-      if (!crons.length || !env.SYSTEM) return;
+      if (!crons.length || !hasSystemBinding(env)) return;
       // The trigger (`cronTriggers`: the minutes some cron may match, plus their heartbeat, or every minute) may tick more
       // often than needed; `System` is woken only on a minute some cron matches (plus a catch-up heartbeat).
       if (!cronWakeDue(crons, controller.scheduledTime, CRON_HEARTBEAT_MINUTES)) return;
-      ctx.waitUntil(singletonStub(env, "system")!.tick(controller.scheduledTime));
+      const system = singletonStub(env, "system");
+      if (system) ctx.waitUntil(system.tick(controller.scheduledTime));
     },
 
     async queue(batch, env) {
@@ -1062,12 +1073,12 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     },
   };
   // Singleton guard (PLAN D16, singletons.ts): with metrics on, each entry point counts its singleton RPCs in a scope
-  // of its own (a queue message gets its own inside the batch's, see `queue`).
+  // of its own (a queue message gets its own inside the batch's, see `queue`). Metrics off: called as is (no closure).
   const { fetch: onFetch, scheduled: onScheduled, queue: onQueue, email: onEmail } = worker;
-  worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? singletonScope(() => onFetch(request, env, ctx), true) : onFetch(request, env, ctx));
-  worker.scheduled = (controller, env, ctx) => singletonScope(() => onScheduled(controller, env, ctx), true, metricsEnabled(env));
-  worker.queue = (batch, env, ctx) => singletonScope(() => onQueue(batch, env, ctx), true, metricsEnabled(env));
-  worker.email = (message, env, ctx) => singletonScope(() => onEmail(message, env, ctx), true, metricsEnabled(env));
+  worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? scoped(() => onFetch(request, env, ctx)) : onFetch(request, env, ctx));
+  worker.scheduled = (controller, env, ctx) => (metricsEnabled(env) ? scoped(() => onScheduled(controller, env, ctx)) : onScheduled(controller, env, ctx));
+  worker.queue = (batch, env, ctx) => (metricsEnabled(env) ? scoped(() => onQueue(batch, env, ctx)) : onQueue(batch, env, ctx));
+  worker.email = (message, env, ctx) => (metricsEnabled(env) ? scoped(() => onEmail(message, env, ctx)) : onEmail(message, env, ctx));
   return worker;
 }
 

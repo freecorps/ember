@@ -16,7 +16,8 @@
 //             warns from 0.7 on (`limitWarnings` of @freecorps/ember-server).
 //   double10 / double11 / double12 = RPCs to the singleton Durable Objects made by the operation: `global:main` /
 //             System / Auth (singletons.ts, PLAN D16; 0 in steady state; 0 on points written before they existed).
-//             A shard's reply carries the counts of its side back to the Worker that writes the point.
+//             A shard's reply carries the counts of its side back to the Worker that writes the point; a queued
+//             mutation carries its own to its commit point (singletons.ts "Attribution").
 //
 // Sampling: EMBER_METRICS_SAMPLE (Worker var, 0..1, default 1). Errors are always written.
 // EMBER_TRACE = "1" also logs one `ember:exec {json}` line per execution (what `ember logs --fn/--shard` filters on).
@@ -103,10 +104,16 @@ export interface Execution {
   /** Already drawn by the caller with `sampleExecution` (so it could skip measuring a dropped point): not drawn again. */
   sampled?: boolean;
   /**
-   * Singleton RPCs made for this execution elsewhere (a shard's reply, `CallMetrics.singletons`). The ones counted in
-   * the current scope (singletons.ts) are added, and taken: each counted call lands in one point.
+   * Singleton RPCs made for this execution elsewhere (a shard's reply, `CallMetrics.singletons`; a queued mutation's,
+   * shard.ts). The ones counted in the current scope (singletons.ts) are added, and taken: each counted call lands in
+   * one point.
    */
   singletons?: SingletonCounts;
+  /**
+   * false: the current scope's counts are left alone (only `singletons` goes in): a commit point, written after the
+   * batch is durable in whatever scope flushed it, carries the counts its mutation was queued with (shard.ts `Pending`).
+   */
+  takeScope?: false;
 }
 
 interface TelemetryEnv {
@@ -173,7 +180,7 @@ export function recordExecution(env: TelemetryEnv, e: Execution, random: () => n
     const trace = env.EMBER_TRACE === "1";
     if (!ds && !trace) return false;
     // Taken before sampling: a dropped point drops its counts too (the weight of the sampled ones estimates the sum).
-    const singletons = addSingletonCounts(takeSingletonCounts(), e.singletons) ?? NO_SINGLETONS;
+    const singletons = (e.takeScope === false ? e.singletons : addSingletonCounts(takeSingletonCounts(), e.singletons)) ?? NO_SINGLETONS;
     const project = str(env.EMBER_PROJECT, "unknown");
     const envName = str(env.EMBER_ENV, "unknown");
     const shard = e.shard ?? "";

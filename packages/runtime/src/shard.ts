@@ -99,7 +99,7 @@ import {
 } from "./protocol.ts";
 import { bucketOf, fileSignerFromEnv, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
-import { installSingletonHook, scopeEntryPoints, takeSingletonCounts } from "./singletons.ts";
+import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
 import { shardStub, singletonStub } from "./stubs.ts";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
@@ -471,12 +471,12 @@ export interface MutationCallOptions {
   system?: boolean;
 }
 
-/** The AuthCtx of an RPC call: a system run's internal calls without identity skip the `fromAuth` claim check. */
 /** A reply's metrics with the singleton RPCs counted in this call's scope (singletons.ts), when there were any. */
 const withSingletons = (m: CallMetrics): CallMetrics => {
   const s = takeSingletonCounts();
   return s ? { ...m, singletons: s } : m;
 };
+/** The AuthCtx of an RPC call: a system run's internal calls without identity skip the `fromAuth` claim check. */
 const callerCtx = (identity: Identity | null, system: boolean): AuthCtx => (identity === null && system ? SYSTEM : { identity });
 
 export type MutationOutcome = (
@@ -733,6 +733,11 @@ interface Pending {
   at: number;
   /** The caller records the metrics point (see MutationCallOptions.caller). */
   caller?: boolean;
+  /**
+   * The singleton-counting scope it was queued in (singletons.ts `currentSingletonScope`; metrics on only): its point
+   * takes that scope's counts, not those of the event that flushes the batch.
+   */
+  scope?: SingletonCounts;
   /** `encoded`: `stringify(o)` when the commit already encoded it (dedup row / ring entry), so a reply reuses it. */
   resolve: (o: MutationOutcome, encoded?: string) => void;
 }
@@ -1908,9 +1913,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * Mutation points (`timing: "commit"`): written once the batch is durable, so the duration is receipt → durable
    * commit (the DO clock advances on that storage I/O; the synchronous transaction alone would read 0 ms).
    */
-  private emitAfterCommit(kind: ExecutionKind, all: Array<{ fn: string; at: number; error: { code: string } | null; rowsRead: number; rowsWritten: number; bytesOut?: () => number; usage?: Usage | undefined }>): void {
+  private emitAfterCommit(kind: ExecutionKind, all: Array<{ fn: string; at: number; error: { code: string } | null; rowsRead: number; rowsWritten: number; bytesOut?: () => number; usage?: Usage | undefined; singletons?: SingletonCounts | null }>): void {
     if (kind === "job") for (const it of all) if (it.error) this.reportError("job", it.fn, it.error);
     if (!all.length || !metricsEnabled(this.env)) return;
+    // Singleton RPCs (singletons.ts): each queued mutation brings its own scope's; what the committing turn's scope
+    // counted besides (a job's alarm turn) goes to its first point. Taken now: the points are written after the sync.
+    const rest = takeSingletonCounts();
+    if (rest) all[0] = { ...all[0]!, singletons: addSingletonCounts(all[0]!.singletons, rest) };
     // Sampled first: when every point is dropped, nothing waits for the commit (the object is not kept awake for it).
     const trace = this.env.EMBER_TRACE === "1";
     const items = all.map((it) => ({ it, sampled: sampleExecution(this.env, it.error !== null) })).filter((x) => x.sampled || trace);
@@ -1934,6 +1943,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             rowsWritten: it.rowsWritten,
             ...usageMetrics(it.usage, it.error),
             ...(it.bytesOut ? { bytesOut: it.bytesOut } : {}),
+            ...(it.singletons ? { singletons: it.singletons } : {}),
+            takeScope: false,
             timing: "commit",
           });
         }
@@ -2805,6 +2816,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   // ------------------------------------------------------------------ group commit
 
   private enqueue(p: Pending): void {
+    const scope = currentSingletonScope();
+    if (scope) p.scope = scope;
     this.pending.push(p);
     if (this.gatedOnCatalog()) {
       this.openCatalogGate();
@@ -2999,8 +3012,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (it.caller) {
         const o = outcomes[i];
         encoded[i] = undefined;
-        if (o) outcomes[i] = { ...o, metrics: withSingletons({ rowsRead: m.rowsRead, rowsWritten: m.rowsWritten, bytesOut: m.bytesOut && metricsEnabled(this.env) ? m.bytesOut() : 0, ...usageMetrics(m.usage, m.error) }) };
-      } else committed.push({ fn: it.fn, at: it.at, ...m });
+        const s = takeScopeCounts(it.scope);
+        if (o) outcomes[i] = { ...o, metrics: { rowsRead: m.rowsRead, rowsWritten: m.rowsWritten, bytesOut: m.bytesOut && metricsEnabled(this.env) ? m.bytesOut() : 0, ...usageMetrics(m.usage, m.error), ...(s ? { singletons: s } : {}) } };
+      } else committed.push({ fn: it.fn, at: it.at, ...m, singletons: takeScopeCounts(it.scope) });
       this.limitAdvice(it.fn, m.usage);
     });
     this.emitAfterCommit("mutation", committed);
@@ -5368,7 +5382,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 /**
  * Every method of `Shard` called from outside the object (RPC, WebSocket events, alarm, fetch): each call runs in a
  * singleton-counting scope (singletons.ts, PLAN D16). `scripts/check-singletons.ts` keeps the list equal to the
- * public async methods above; `satisfies` keeps private ones out.
+ * public methods above, read from the TypeScript AST (and refuses a public function-valued field, which this wrapping
+ * cannot reach); `satisfies` keeps private ones out.
  */
 export const SHARD_ENTRY_POINTS = [
   "registerShard",

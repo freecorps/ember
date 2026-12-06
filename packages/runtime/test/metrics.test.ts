@@ -45,7 +45,7 @@ describe("metrics (Analytics Engine)", () => {
     expect(points[1]!.doubles!.slice(5, 9)).toEqual([0, 0, 0, 1]);
   });
 
-  it("singleton RPCs (double10..12, PLAN D16): the scope's counts plus a reply's, taken once; also in the trace line", async () => {
+  it("singleton RPCs (double10..12, PLAN D16): the scope's counts plus a reply's, taken once (not by a commit point); also in the trace line", async () => {
     const { points, ds } = sink();
     const logs: string[] = [];
     const log = console.log;
@@ -53,7 +53,7 @@ describe("metrics (Analytics Engine)", () => {
     try {
       const e = { EMBER_METRICS: ds, EMBER_TRACE: "1" };
       const point = (fn: string, extra: object = {}) => recordExecution(e, { fn, kind: "query", shard: "x:1", status: "ok", durationMs: 0, ...extra });
-      const stub = countedStub({ registerShard: async () => 1, state: async () => 2, sessionLookup: async () => 3 }, "global");
+      const stub = countedStub({ registerShard: async () => 1, state: async () => 2, lookupSession: async () => 3 }, "global");
       await singletonScope(async () => {
         await stub.registerShard();
         await stub.registerShard();
@@ -61,16 +61,26 @@ describe("metrics (Analytics Engine)", () => {
         // Taken by the first point: the next one starts from zero.
         point("a:second");
       }, true);
+      // A commit point (takeScope: false): only its own queued counts; the scope's stay for the next point.
+      await singletonScope(async () => {
+        await stub.registerShard();
+        point("a:commit", { singletons: { global: 0, system: 0, auth: 3 }, takeScope: false });
+        point("a:next");
+      }, true);
       // No scope: only what the caller passes.
       point("a:outside", { singletons: { global: 0, system: 0, auth: 1 } });
       expect(points.map((p) => [p.blobs![3], p.doubles!.slice(9)])).toEqual([
         ["a:first", [2, 1, 2]],
         ["a:second", [0, 0, 0]],
+        ["a:commit", [0, 0, 3]],
+        ["a:next", [1, 0, 0]],
         ["a:outside", [0, 0, 1]],
       ]);
       expect(logs.filter((l) => l.startsWith("ember:exec ")).map((l) => JSON.parse(l.slice("ember:exec ".length)).singletons)).toEqual([
         { global: 2, system: 1, auth: 2 },
         { global: 0, system: 0, auth: 0 },
+        { global: 0, system: 0, auth: 3 },
+        { global: 1, system: 0, auth: 0 },
         { global: 0, system: 0, auth: 1 },
       ]);
     } finally {
