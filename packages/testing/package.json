@@ -34,6 +34,11 @@
       "@freecorps/ember-source": "./src/convex-test.ts",
       "types": "./dist/convex-test.d.ts",
       "default": "./dist/convex-test.js"
+    },
+    "./synthetic": {
+      "@freecorps/ember-source": "./src/synthetic.ts",
+      "types": "./dist/synthetic.d.ts",
+      "default": "./dist/synthetic.js"
     }
   },
   "files": [
@@ -46,10 +51,13 @@
     "access": "public"
   },
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run && vitest run -c vitest.workerd.config.ts"
   },
   "dependencies": {
     "@freecorps/ember-server": "workspace:*",
     "@freecorps/ember-values": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.5.1"
   }
 }

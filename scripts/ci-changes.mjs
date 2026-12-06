@@ -58,6 +58,8 @@ const TEST_READS = {
   "@freecorps/ember-dashboard": ["@freecorps/ember-server"],
   // packages/e2ee/test/workerd-migrations runs the CLI's deploy guard (packages/cli/src/deploy/preflight.ts) against a shard.
   "@freecorps/ember-e2ee": ["@freecorps/ember-cli"],
+  // packages/testing/test/synthetic.test.ts reads its synthetic ZIP back with the CLI's reader (packages/cli/src/zip.ts).
+  "@freecorps/ember-testing": ["@freecorps/ember-cli"],
 };
 
 /** Workspaces that have dedicated CI jobs outside `rest`. */
