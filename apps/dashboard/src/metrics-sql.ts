@@ -159,6 +159,46 @@ export function functionStatsSql(o: { dataset: string; project?: string; env?: s
 }
 
 /**
+ * Calls, errors and singleton RPCs by kind over every function (no ranking, no per-function limit): the Health
+ * screen's totals (`GET /api/functions?totals=1`), which the top 200 rows of `functionStatsSql` would understate.
+ * Singleton RPCs gather in rarely called functions (first contact, `ctx.shards`, functions routed to `global:main`),
+ * exactly the rows a ranking by calls drops.
+ */
+export function functionTotalsSql(o: { dataset: string; project?: string; env?: string; sinceHours?: number }): string {
+  if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
+  const where = [...scopeWhere(o), "blob5 != 'rum'"];
+  const w = "_sample_interval * double5";
+  return [
+    "SELECT blob5 AS kind,",
+    `  SUM(${w}) AS calls,`,
+    `  SUM(IF(blob6 = 'error', ${w}, 0.0)) AS errors,`,
+    `  SUM(double10 * ${w}) AS singleton_global,`,
+    `  SUM(double11 * ${w}) AS singleton_system,`,
+    `  SUM(double12 * ${w}) AS singleton_auth`,
+    `FROM ${o.dataset}`,
+    `WHERE ${where.join(" AND ")}`,
+    "GROUP BY kind",
+  ].join("\n");
+}
+
+/** One row per kind of `functionTotalsSql`: the shape `singletonRpcsPer1k` takes. */
+export interface FunctionTotals {
+  kind: string;
+  calls: number;
+  errors: number;
+  singletonRpcs: SingletonRpcs;
+}
+
+export function parseFunctionTotals(body: { data?: Array<Record<string, unknown>> }): FunctionTotals[] {
+  return (body.data ?? []).map((r) => ({
+    kind: String(r.kind ?? ""),
+    calls: Number(r.calls) || 0,
+    errors: Number(r.errors) || 0,
+    singletonRpcs: { global: Number(r.singleton_global) || 0, system: Number(r.singleton_system) || 0, auth: Number(r.singleton_auth) || 0 },
+  }));
+}
+
+/**
  * The whole environment's usage by kind and timing (no ranking, no per-function limit): what the cost estimate's
  * totals are computed from, while its tables show the ranked lists.
  */

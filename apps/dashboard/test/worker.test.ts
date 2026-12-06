@@ -128,6 +128,38 @@ describe("dashboard API", () => {
     expect(body).toContain("INTERVAL '6' HOUR");
     // Real AE (platform E2E): IF() branches must share a type (Double), 0 would be refused with 422.
     expect(body).toContain("_sample_interval * double5, 0.0)");
+    expect(r.totals).toBeUndefined();
+  });
+
+  it("functions with totals=1: the unranked totals by kind beside the 200 ranked rows (the Health screen's figures)", async () => {
+    const { functionTotalsSql } = await import("../src/metrics-sql.ts");
+    const sql = functionTotalsSql({ dataset: "ember_metrics", project: "chat", env: "prod", sinceHours: 24 });
+    expect(sql).toContain("GROUP BY kind");
+    expect(sql).not.toContain("LIMIT");
+    expect(sql).toContain("blob5 != 'rum'");
+    expect(sql).toContain("SUM(double10 * _sample_interval * double5) AS singleton_global");
+    expect(() => functionTotalsSql({ dataset: "x; DROP" })).toThrow();
+    const bodies: string[] = [];
+    const fetchImpl = (async (_u: string, init: RequestInit) => {
+      const b = String(init.body);
+      bodies.push(b);
+      // The totals query (GROUP BY kind alone) sees a function the ranked rows left out: its singleton RPCs count.
+      return Response.json(
+        /GROUP BY kind\s*$/.test(b)
+          ? { data: [{ kind: "query", calls: 2000, errors: 3, singleton_global: 1, singleton_system: 0, singleton_auth: 2 }, { kind: "subscription", calls: 900, errors: 0, singleton_global: 0, singleton_system: 0, singleton_auth: 0 }] }
+          : { data: [{ project: "chat", env: "prod", fn: "q:list", kind: "query", timing: "rpc", calls: 1990, errors: 3 }] },
+      );
+    }) as typeof fetch;
+    const env: DashboardEnv = { DASHBOARD_TOKEN: "dash-secret", REGISTRY: registry(), CF_API_TOKEN: "cf", CF_ACCOUNT_ID: "acc" };
+    const r = (await (await get("/api/functions?project=chat&env=prod&hours=6&totals=1", env, auth, fetchImpl)).json()) as any;
+    expect(bodies).toHaveLength(2);
+    expect(r.functions).toHaveLength(1);
+    expect(r.totals).toEqual([
+      { kind: "query", calls: 2000, errors: 3, singletonRpcs: { global: 1, system: 0, auth: 2 } },
+      { kind: "subscription", calls: 900, errors: 0, singletonRpcs: { global: 0, system: 0, auth: 0 } },
+    ]);
+    // The Health stat over the totals: 3 RPCs over 2,000 operations (subscription runs excluded).
+    expect(singletonStat({ features: [SINGLETON_FEATURE] }, r.totals).value).toBe("1.5");
   });
 
   it("per-function series and errors: bucketed by window, the function name checked", async () => {
