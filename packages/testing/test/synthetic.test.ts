@@ -196,28 +196,36 @@ describe("synthetic: documents", () => {
   it("distributions hold within tolerance", () => {
     const big = synthetic(schema, config({ tenants: { count: 1, shard: "org" }, tables: { ...config().tables, customers: { ...config().tables.customers!, rows: 20_000 }, orders: { ...config().tables.orders!, rows: 20_000 } } }));
     const customers = all(big.rows({ tables: ["customers"] })).map((r) => r.doc);
-    const share = (xs: unknown[], x: unknown) => xs.filter((y) => y === x).length / xs.length;
-    const tiers = customers.map((c) => c.tier);
-    expect(share(tiers, "free")).toBeCloseTo(0.6, 1);
-    expect(share(tiers, "pro")).toBeCloseTo(0.3, 1);
-    expect(share(tiers, "enterprise")).toBeCloseTo(0.1, 1);
+    // Shares of each value of a field, in one pass.
+    const shares = (docs: Array<Record<string, unknown>>, field: string) => {
+      const m = new Map<unknown, number>();
+      for (const d of docs) m.set(d[field], (m.get(d[field]) ?? 0) + 1);
+      return (x: unknown) => (m.get(x) ?? 0) / docs.length;
+    };
+    const tier = shares(customers, "tier");
+    expect(tier("free")).toBeCloseTo(0.6, 1);
+    expect(tier("pro")).toBeCloseTo(0.3, 1);
+    expect(tier("enterprise")).toBeCloseTo(0.1, 1);
     expect(Math.abs(customers.filter((c) => c.note !== undefined).length / customers.length - 0.25)).toBeLessThan(0.02);
     const orders = all(big.rows({ tables: ["orders"] })).map((r) => r.doc);
     // weights [1, 3, 0]: "void" never.
-    expect(share(orders.map((o) => o.status), "paid")).toBeCloseTo(0.75, 1);
+    expect(shares(orders, "status")("paid")).toBeCloseTo(0.75, 1);
     expect(orders.some((o) => o.status === "void")).toBe(false);
     // Zipf(1.2) over 20,000 customers: the hottest gets 1 / H(n, 1.2) of the references.
     const h = Array.from({ length: 20_000 }, (_, i) => 1 / Math.pow(i + 1, 1.2)).reduce((a, b) => a + b, 0);
     const hottest = big.id("customers", 0, 0);
-    expect(Math.abs(share(orders.map((o) => o.customerId), hottest) - 1 / h)).toBeLessThan(0.01);
-    expect(share(orders.map((o) => o.customerId), big.id("customers", 0, 1))).toBeLessThan(share(orders.map((o) => o.customerId), hottest));
+    const customer = shares(orders, "customerId");
+    expect(Math.abs(customer(hottest) - 1 / h)).toBeLessThan(0.01);
+    expect(customer(big.id("customers", 0, 1))).toBeLessThan(customer(hottest));
     // Numbers and times in range.
     expect(orders.every((o) => (o.total as number) >= 10 && (o.total as number) <= 5_000)).toBe(true);
     expect(orders.every((o) => (o.placedAt as number) >= Date.UTC(2026, 0, 1) - 7 * 86_400_000 && (o.placedAt as number) <= Date.UTC(2026, 0, 1))).toBe(true);
     // Children per parent uniform in [1, 15]: mean 8; sequential references round-robin.
-    const lines = all(big.rows({ tables: ["lines"] }));
-    expect(Math.abs(lines.length / 20_000 - 8)).toBeLessThan(0.1);
-    expect(lines.slice(0, 50).map((r) => r.doc.productId)).toEqual(lines.slice(0, 50).map((r) => big.id("products", 0, r.row % 20)));
+    // The count comes from the per-parent counts; the first rows show the round-robin (no need to build all ~160k).
+    expect(Math.abs(big.count("lines") / 20_000 - 8)).toBeLessThan(0.1);
+    const lines = all(big.rows({ tables: ["lines"], end: 50 }));
+    expect(lines).toHaveLength(50);
+    expect(lines.map((r) => r.doc.productId)).toEqual(lines.map((r) => big.id("products", 0, r.row % 20)));
     // Tenant sizes: Zipf over tenants.
     const z = synthetic(schema, config({ tenants: { count: 4, shard: "org", sizes: { zipf: 1 } } }));
     expect([0, 1, 2, 3].map((i) => z.count("orders", i))).toEqual([480, 240, 160, 120]);
