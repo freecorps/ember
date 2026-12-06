@@ -4,7 +4,8 @@
 // with its Durable Objects and their data, so nothing writes during the rest), then this
 // env's external index resources (Vectorize indexes by owner description, AI Search instances by the
 // `ember-<project>-<env>__` prefix, the indexing queue), the action queues (`-actions` and every partition
-// `-act-<i>` / `-idx-<i>`, deploy/partitions.ts, found by name in the queue list), then the files queue / notifications and bucket (the bucket
+// `-act-<i>` / `-idx-<i>`, deploy/partitions.ts, found by name in the queue list; one another consumer reads, or whose
+// delete fails, is kept with a warning and the rest goes on), then the files queue / notifications and bucket (the bucket
 // only when it is empty: R2 refuses otherwise, and objects are not deleted here). Resources of other projects or
 // environments are never matched (see deploy/ai.ts). The account registry row is kept (history). Before any of that,
 // the Ember Dashboard (when it exists and knows this Worker) drops its service binding and its admin token for it.
@@ -19,7 +20,7 @@ import { detachQueueConsumer, findQueue, indexingQueueName, pruneAiResources } f
 import { clearAiState } from "./deploy/index.ts";
 import { filesBucketName, filesQueueName } from "./deploy/files.ts";
 import { deleteComponentQueues, loadComponentQueueState, saveComponentQueueState } from "./deploy/queues.ts";
-import { detachConsumer, envPartitionQueues } from "./deploy/partitions.ts";
+import { deleteEnvQueue, detachConsumer, envPartitionQueues } from "./deploy/partitions.ts";
 import { unlinkDashboard } from "./dashboard-link.ts";
 import { D1Registry, registryName } from "./registry.ts";
 
@@ -37,7 +38,11 @@ export interface DestroyOptions {
   log?: (line: string) => void;
 }
 
-export async function destroy(project: Project, opts: DestroyOptions = {}): Promise<{ deleted: string[]; warnings: string[] }> {
+/**
+ * `deleted`: what went; `warnings`: what did not and why (the CLI exits 1 when there is any); `kept`: the queues that
+ * were left (another consumer, a failed delete), each also a warning.
+ */
+export async function destroy(project: Project, opts: DestroyOptions = {}): Promise<{ deleted: string[]; warnings: string[]; kept: string[] }> {
   const log = opts.log ?? ((l: string) => console.log(l));
   const env = resolveEnv(project, opts.env);
   const c = project.config;
@@ -50,6 +55,7 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
   const client = new CfClient({ accountId, token: opts.token ?? resolveToken(), ...(opts.fetch ? { fetch: opts.fetch } : {}) });
   const deleted: string[] = [];
   const warnings: string[] = [];
+  const kept: string[] = [];
   await checkOwner(client, project, env.name, worker, opts.registryName);
 
   // Best effort: the dashboard is optional and must not block a destroy (its next deploy drops the binding anyway).
@@ -77,8 +83,12 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
 
   deleted.push(...(await pruneAiResources(client, c.project, env.name, worker, null, log)));
   for (const q of jobQueues) {
-    await client.call("DELETE", `/queues/${q.queue_id}`);
-    deleted.push(`queue ${q.queue_name}`);
+    const r = await deleteEnvQueue(client, q, worker);
+    if (r.deleted) deleted.push(`queue ${q.queue_name}`);
+    else {
+      kept.push(q.queue_name);
+      warnings.push(`queue ${q.queue_name} was kept (${r.reason})`);
+    }
   }
   // Queues components owned (recorded by the deploys of this env).
   deleted.push(...(await deleteComponentQueues(client, worker, compQueues, log)));
@@ -100,7 +110,7 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
   }
   for (const d of deleted) log(`  deleted ${d}`);
   for (const x of warnings) log(`  warning: ${x}`);
-  return { deleted, warnings };
+  return { deleted, warnings, kept };
 }
 
 /**

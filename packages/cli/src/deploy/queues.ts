@@ -14,6 +14,7 @@ import type { CfClient } from "./cf.ts";
 import { detachQueueConsumer, findQueue } from "./ai.ts";
 import { isConflict } from "./files.ts";
 import type { Binding } from "./plan.ts";
+import { isPartitionReserved } from "./partitions.ts";
 
 export type ComponentQueueSpec = {
   /** Physical queue name. */
@@ -51,6 +52,7 @@ export function queueBindings(specs: ComponentQueueSpec[], taken: Binding[] = []
   const queues = new Set<string>();
   for (const s of specs) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(s.binding)) throw new Error(`Component ${s.component}: invalid queue binding name ${s.binding}`);
+    if (isPartitionReserved(s.binding)) throw new Error(`Component ${s.component}: the binding name ${s.binding} is reserved (ember deploy adds a platform binding with that name)`);
     if (names.has(s.binding)) throw new Error(`Components ask for the binding ${s.binding} twice (component ${s.component})`);
     if (queues.has(s.queue)) throw new Error(`Components declare the queue ${s.queue} twice (component ${s.component})`);
     names.add(s.binding);

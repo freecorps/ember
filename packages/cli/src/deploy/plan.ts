@@ -14,7 +14,7 @@ import { cronTriggers } from "@freecorps/ember-server";
 import { doClasses } from "../build.ts";
 import type { WorkerLimits, WorkerPlacement } from "../config.ts";
 import { aiBindings, type AiBinding, type AiResources } from "./ai.ts";
-import { PARTITION_BINDING_RE, partitionBindings, QUEUE_PARTITIONS_VAR } from "./partitions.ts";
+import { isPartitionReserved, partitionBindings, QUEUE_DRAINING_VAR, QUEUE_PARTITIONS_VAR } from "./partitions.ts";
 
 export type ExportEntry =
   | { type: "durable-object"; storage: "sqlite"; state?: "created" }
@@ -69,6 +69,12 @@ export interface CurrentState {
   provisionedClasses: string[];
   /** Versions of the active deployment (empty when the script does not exist). */
   activeVersions: Array<{ version_id: string; percentage: number }>;
+  /**
+   * When the active deployment was created (ms, its `created_on`; "The first deployment in the list is the latest
+   * deployment actively serving traffic", https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/deployments/methods/list/).
+   * Absent when unknown.
+   */
+  deployedAt?: number;
   /** Names of the Worker's secrets (values are never readable). Kept across uploads by `keep_bindings`. */
   secrets?: string[];
   /**
@@ -101,6 +107,11 @@ export interface MetadataInput {
    * EMBER_INDEXING_<i> (with an indexing queue) for 1 ≤ i < P, and the var EMBER_QUEUE_PARTITIONS.
    */
   queuePartitions?: number;
+  /**
+   * Removed partition queues still there (deploy/partitions.ts), as their suffixes (`act-2,idx-1`): the var
+   * EMBER_QUEUE_DRAINING, so the next deploy looks for them even when it manages no queue any more.
+   */
+  queueDraining?: string;
   /** Cloudflare account (R2 S3 endpoint for presigned URLs). */
   accountId?: string;
   /** Uploaded as `secret_text` bindings (e.g. EMBER_ADMIN_TOKEN); redacted when the plan is printed. */
@@ -155,6 +166,7 @@ const PLATFORM_BINDINGS = new Set([
   "EMBER_ACTIONS",
   "EMBER_INDEXING",
   QUEUE_PARTITIONS_VAR,
+  QUEUE_DRAINING_VAR,
 ]);
 const PLATFORM_PREFIXES = ["EMBER_VEC__", "EMBER_AIS__"];
 
@@ -177,7 +189,7 @@ export function componentBindings(components: ComponentsLike | undefined, projec
       // EMBER_AI is the Workers AI binding every install shares: no other binding may take the name.
       if (b.name === "EMBER_AI") throw new Error(`Component ${key}: EMBER_AI is reserved for the Workers AI binding ({ type: "ai" })`);
       if (b.name === "EMBER_METRICS") throw new Error(`Component ${key}: EMBER_METRICS is reserved for Ember's metrics dataset`);
-      if (PLATFORM_BINDINGS.has(b.name) || PLATFORM_PREFIXES.some((p) => b.name.startsWith(p)) || PARTITION_BINDING_RE.test(b.name)) {
+      if (PLATFORM_BINDINGS.has(b.name) || PLATFORM_PREFIXES.some((p) => b.name.startsWith(p)) || isPartitionReserved(b.name)) {
         throw new Error(`Component ${key}: the binding name ${b.name} is reserved (ember deploy adds a platform binding with that name)`);
       }
       if (seen.has(b.name)) throw new Error(`Components ask for the binding ${b.name} twice (component ${key})`);
@@ -318,6 +330,7 @@ export function buildMetadata(i: MetadataInput): { metadata: WorkerMetadata; cre
   if (i.resources?.actions) bindings.push({ type: "queue", name: "EMBER_ACTIONS", queue_name: `${prefix}-actions` });
   if (i.aiIndexes) bindings.push(...aiBindings(i.aiIndexes));
   if ((i.queuePartitions ?? 1) > 1) bindings.push(...partitionBindings({ partitions: i.queuePartitions!, actions: !!i.resources?.actions, indexing: !!i.aiIndexes?.queue }, i.project, i.env));
+  if (i.queueDraining) bindings.push({ type: "plain_text", name: QUEUE_DRAINING_VAR, text: i.queueDraining });
   if (i.componentBindings) bindings.push(...i.componentBindings.filter((b) => b.type !== "ai" || !bindings.some((x) => x.type === "ai")));
   const metadata: WorkerMetadata = {
     main_module: "index.js",
@@ -395,13 +408,17 @@ export type Step =
   /** After the deploy: delete component queues a previous deploy created that the app no longer declares. */
   | { kind: "component-queues-prune"; queues: string[] }
   /**
-   * Before the upload: the actions queue(s) and indexing partitions (deploy/partitions.ts), with the account's queue
-   * limit checked first; `queues` = the desired ones.
+   * Before the upload: create the missing actions queue(s) and indexing partitions (deploy/partitions.ts; the
+   * account's queue limit and the partitions' consumers were checked by the scan before the metadata was built);
+   * `queues` = the desired ones.
    */
   | { kind: "queue-partitions"; partitions: number; queues: string[] }
   /** After the upload: the Worker consumes them (and the removed partitions still draining). */
   | { kind: "queue-partitions-wire" }
-  /** After the deploy: delete removed partitions no live version binds once the Queues API reports them empty. */
+  /**
+   * After the deploy: delete removed partitions no active version binds, once the live deployment is an hour old and
+   * the Queues API reports them empty.
+   */
   | { kind: "queue-partitions-prune" }
   | { kind: "registry"; note: string };
 
