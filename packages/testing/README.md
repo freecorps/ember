@@ -142,6 +142,7 @@ const data = synthetic(schema, {
 data.count("orders", 0);                   // rows of one tenant; data.total() for everything
 data.doc("lines", 3, 120);                 // one document on its own (random access), typed by the table
 data.id("customers", 0, 7);                // GenericId<"customers">
+data.childRange("lines", 3, 17);           // { start, end }: the lines of order 17 in tenant 3
 for (const r of data.rows({ tables: ["orders"], tenants: [0], start: 1_000, end: 2_000 })) { /* a subset */ }
 for (const r of data.rows({ after: { table: "lines", tenant: 2, row: 99 } })) { /* resume */ }
 for (const r of data.rows({ check: true })) { /* every document checked against its validator, overrides included */ }
@@ -173,6 +174,8 @@ for (const r of data.rows({ check: true })) { /* every document checked against 
   `scatter: true` a seeded bijection (a Feistel network, O(1) memory) spreads the hot rows over the table, the same
   rows for every field that references that table in that tenant. For tenant sizes, `scatter` shuffles which tenant
   is the largest.
+- **`Rng`:** the generator's PRNG (sfc32, `new Rng(seed)`, `next()`, `int(min, max)`, `pick(xs)`) is exported for
+  workloads that draw from the same kind of stream as the data.
 - **Checks:** `values` are checked when the config is built; what overrides return is not, unless you ask:
   `rows({ check: true })`, or a sink's `check: data`.
 - **Ids:** `<prefix>_<ULID>` minted with the server's `makeIdMicros`, the ULID carrying the creation time in µs, as

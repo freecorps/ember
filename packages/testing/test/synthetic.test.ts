@@ -768,6 +768,15 @@ describe("synthetic: memory", () => {
     // Touch every tenant (70 > the 64 kept), then the first ones again: rebuilt checkpoints give the same rows.
     for (let t = 0; t < 70; t++) data.doc("c", t, data.count("c", t) - 1);
     check();
+    // childRange: the children of a parent, as streamed.
+    for (const [t, rows] of streamed) {
+      for (const p of [0, 1023, 1024, 2099]) {
+        const { start, end } = data.childRange("c", t, p);
+        expect(rows.slice(start, end).map((r) => r.doc.pId)).toEqual(new Array(end - start).fill(data.id("p", t, p)));
+        expect(rows[end]?.doc.pId).not.toBe(data.id("p", t, p));
+      }
+    }
+    expect(() => data.childRange("p", 0, 0)).toThrow(/childRange\(\): p is not a children table/);
   });
 });
 

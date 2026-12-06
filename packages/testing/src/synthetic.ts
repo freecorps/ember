@@ -25,6 +25,8 @@ import { literalValue, shapeAtPath, validate, type FieldShape, type GenericId, t
 import { makeIdMicros, parseId, type DataModelFromSchema, type SchemaManifest, type TableManifest } from "@freecorps/ember-server";
 import { apportion, hashString, mix, permute, Rng, Zipf } from "./synthetic-random.ts";
 
+/** The generator's PRNG (sfc32, reseedable): for workloads that should draw from the same kind of stream. */
+export { Rng } from "./synthetic-random.ts";
 export { emberExportZip, loaderBatches, type EmberExportZipOptions, type LoaderBatchOptions, type RowChecker, type SyntheticBatch } from "./synthetic-sinks.ts";
 
 // ------------------------------------------------------------------------------------------------ config types
@@ -497,6 +499,21 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
     const plan = this.plan(table);
     this.assertRow(plan, tenant, row);
     return this.build(plan, tenant, this.slot(plan, tenant, row)) as DocumentOf<S, T>;
+  }
+
+  /**
+   * The rows `[start, end)` of `table` (a `children` table) that hang off row `parentRow` of its parent, in `tenant`
+   * (`rows({ tables: [table], tenants: [tenant], start, end })` streams them). Costs a checkpoint lookup (see README).
+   */
+  childRange(table: TableName<S>, tenant: number, parentRow: number): { start: number; end: number } {
+    const plan = this.plan(table);
+    if (!plan.children) fail(`childRange(): ${plan.name} is not a children table`);
+    this.assertRow(plan.children!.of, tenant, parentRow);
+    const cp = this.checkpoints(plan, tenant);
+    const block = Math.floor(parentRow / CHECKPOINT_EVERY);
+    let start = cp[block]!;
+    for (let p = block * CHECKPOINT_EVERY; p < parentRow; p++) start += this.childCount(plan, tenant, p);
+    return { start, end: start + this.childCount(plan, tenant, parentRow) };
   }
 
   /**
