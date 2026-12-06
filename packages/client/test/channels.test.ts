@@ -1,10 +1,13 @@
 // `client.channel()` (feature "ephemeral") over the fake server: members and messages, handles of one channel, joins
 // again on a new socket and after an identity change, an older runtime, the keep-alive ping of a listening socket, and
-// the multiTab leader (one join for the tabs of a group, messages handed between them, the last tab out leaves).
-import { afterEach, describe, expect, it, vi } from "vitest";
+// the multiTab leader (one join for the tabs of a group, messages handed between them, the last tab out leaves), whose
+// cases run on simulated time.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeClient, messagesServer, tick, until } from "./helpers.ts";
-import { FakeBrowser, FakeEmberServer, type FakeServerOptions, type FakeSocket } from "../src/testing.ts";
+import { elapse, hubLoadTracker, until as untilSimulated, useRealTime, useSimulatedTime } from "./sim-time.ts";
+import { FakeBrowser, FakeEmberServer, type FakeServerOptions, type FakeSocket, type FakeTab } from "../src/testing.ts";
 import type { ChannelMessage, EmberClient } from "../src/index.ts";
+import type { MultiTabOptions } from "../src/multitab.ts";
 
 const open: EmberClient[] = [];
 afterEach(() => {
@@ -336,189 +339,200 @@ describe("client.channel()", () => {
     expect(s.history.flatMap((ws) => ws.sent).filter((m) => m === "ping").length).toBe(pingsBefore);
   });
 
-  it("multiTab: the leader's shared socket that also publishes does not ping", async () => {
-    const s = server();
-    const browser = new FakeBrowser();
-    const t = browser.tab();
-    const hb = { heartbeat: { intervalMs: 120, timeoutMs: 2_000 } };
-    const a = client(s, "user:ana", { ...hb, multiTab: { locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, clientIdTimeoutMs: 100 } });
-    await until(() => a.tabRole === "leader");
-    const b = client(s, "user:bia", hb);
-    const ca = a.channel("room:chat");
-    const cb = b.channel("room:chat");
-    await until(() => ca.status() === "joined" && cb.status() === "joined");
-    const pingsBefore = s.history.flatMap((ws) => ws.sent).filter((m) => m === "ping").length;
-    ca.publish("a");
-    cb.publish("b");
-    const timer = setInterval(() => {
+  // Simulated time (#274, as multitab.test.ts since #266; test/sim-time.ts). A follower's `cid?` handshake is two
+  // BroadcastChannel hops (0 ms timers of the fake tabs) racing the hub's `clientIdTimeoutMs` timer: on wall-clock time
+  // a busy machine let the timer win, the follower made its own clientId and the leader gave it a socket of its own.
+  // Here `until` runs the simulation in order and each fixed window is `elapse(ms)` of simulated time.
+  describe("on simulated time", () => {
+    const until = untilSimulated;
+    beforeEach(useSimulatedTime);
+    afterEach(() => {
+      for (const c of open.splice(0)) c.close();
+      useRealTime();
+    });
+
+    /** A client in FakeBrowser tab `t` (option `multiTab` as an options object: its hub module is loaded with `import()`). */
+    function tabClient(s: ReturnType<typeof server>, token: string | null, t: FakeTab, tabs: Partial<MultiTabOptions>, opts: Parameters<typeof makeClient>[1] = {}) {
+      const hub = hubLoadTracker(t.BroadcastChannel);
+      const c = client(s, token, { ...opts, multiTab: { locks: t.locks, BroadcastChannel: hub.BroadcastChannel, lifecycle: false, ...tabs } });
+      hub.track(c);
+      return c;
+    }
+
+    it("multiTab: the leader's shared socket that also publishes does not ping", async () => {
+      const s = server();
+      const browser = new FakeBrowser();
+      const t = browser.tab();
+      const hb = { heartbeat: { intervalMs: 120, timeoutMs: 2_000 } };
+      const a = tabClient(s, "user:ana", t, { clientIdTimeoutMs: 100 }, hb);
+      await until(() => a.tabRole === "leader");
+      const b = client(s, "user:bia", hb);
+      const ca = a.channel("room:chat");
+      const cb = b.channel("room:chat");
+      await until(() => ca.status() === "joined" && cb.status() === "joined");
+      const pingsBefore = s.history.flatMap((ws) => ws.sent).filter((m) => m === "ping").length;
       ca.publish("a");
       cb.publish("b");
-    }, 10);
-    try {
-      await tick(360);
-    } finally {
-      clearInterval(timer);
-    }
-    expect(s.history.flatMap((ws) => ws.sent).filter((m) => m === "ping").length).toBe(pingsBefore);
-  });
-
-  it("multiTab: the leader's shared socket pings every interval while its tabs are in a channel", async () => {
-    const s = server();
-    const browser = new FakeBrowser();
-    const t = browser.tab();
-    const a = client(s, "user:ana", { heartbeat: { intervalMs: 30, timeoutMs: 1_000 }, multiTab: { locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, clientIdTimeoutMs: 100 } });
-    await until(() => a.tabRole === "leader");
-    const talker = client(s, "user:bia");
-    const l = a.channel("room:busy");
-    const tc = talker.channel("room:busy");
-    await until(() => l.status() === "joined" && tc.status() === "joined");
-    const ws = s.history.find((x) => x.identity?.subject === "ana")!;
-    const timer = setInterval(() => tc.publish("tick"), 5);
-    try {
-      await until(() => ws.sent.filter((m) => m === "ping").length >= 2, 2_000);
-    } finally {
-      clearInterval(timer);
-    }
-  });
-
-  it("multiTab: a tab's state update the shard refused is not sent again on the next shared socket", async () => {
-    const s = server({
-      ephemeral: {
-        authorize: () => true,
-        state: (st) => (typeof (st as { color?: unknown } | undefined)?.color === "string" ? undefined : "invalid_state"),
-      },
+      const timer = setInterval(() => {
+        ca.publish("a");
+        cb.publish("b");
+      }, 10);
+      try {
+        await elapse(360);
+      } finally {
+        clearInterval(timer);
+      }
+      expect(s.history.flatMap((ws) => ws.sent).filter((m) => m === "ping").length).toBe(pingsBefore);
     });
-    const t = new FakeBrowser().tab();
-    const a = client(s, "user:ana", { multiTab: { locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, clientIdTimeoutMs: 100 } });
-    await until(() => a.tabRole === "leader");
-    const ch = a.channel<unknown, { color: unknown }>("room:mts", { state: { color: "red" } });
-    await until(() => ch.status() === "joined");
-    ch.setState({ color: 42 });
-    await until(() => ch.error()?.code === "invalid_state");
-    const n = s.history.length;
-    s.history.at(-1)!.drop();
-    await until(() => s.history.length > n && ch.status() === "joined");
-    const joins = s.history.at(-1)!.sent.filter((m) => typeof m === "object" && m.t === "join").map((m) => (m as { state?: unknown }).state);
-    expect(joins).toEqual([{ color: "red" }]);
-  });
 
-  it("multiTab: one join for the tabs of an identity; messages between them come from the leader; the last tab out leaves", async () => {
-    const s = server();
-    const browser = new FakeBrowser();
-    const tab = (token: string) => {
+    it("multiTab: the leader's shared socket pings every interval while its tabs are in a channel", async () => {
+      const s = server();
+      const browser = new FakeBrowser();
       const t = browser.tab();
-      return client(s, token, { multiTab: { locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, openTimeoutMs: 2_000, clientIdTimeoutMs: 100 } });
-    };
-    const a = tab("user:ana");
-    await until(() => a.tabRole === "leader");
-    const b = tab("user:ana");
-    const c = tab("user:bia");
-    const [ca, cb, cc] = [a, b, c].map((x) => x.channel<string>("room:mt"));
-    const inbox = [ca!, cb!, cc!].map((ch) => {
-      const got: string[] = [];
-      ch.subscribe((m) => got.push(m.data));
-      return got;
+      const a = tabClient(s, "user:ana", t, { clientIdTimeoutMs: 100 }, { heartbeat: { intervalMs: 30, timeoutMs: 1_000 } });
+      await until(() => a.tabRole === "leader");
+      const talker = client(s, "user:bia");
+      const l = a.channel("room:busy");
+      const tc = talker.channel("room:busy");
+      await until(() => l.status() === "joined" && tc.status() === "joined");
+      const ws = s.history.find((x) => x.identity?.subject === "ana")!;
+      const timer = setInterval(() => tc.publish("tick"), 5);
+      try {
+        await until(() => ws.sent.filter((m) => m === "ping").length >= 2, 2_000);
+      } finally {
+        clearInterval(timer);
+      }
     });
-    await until(() => [ca!, cb!, cc!].every((ch) => ch.status() === "joined"));
-    expect(s.history.filter((x) => x.readyState === 1)).toHaveLength(2);
-    expect(sent(s, "join")).toHaveLength(2); // one per real socket
-    await until(() => cc!.members().length === 2);
-    expect(ca!.self()).toBe(cb!.self());
 
-    cb!.publish("from b");
-    await until(() => inbox[0]!.length === 1 && inbox[2]!.length === 1);
-    expect(inbox).toEqual([["from b"], [], ["from b"]]);
-
-    ca!.leave();
-    await tick(10);
-    expect(sent(s, "leave")).toHaveLength(0);
-    expect(cc!.members()).toHaveLength(2);
-    b.close();
-    await until(() => cc!.members().length === 1);
-    expect(cc!.members()[0]!.user).toBe("bia");
-  });
-
-  it("multiTab: concurrent stateless joins coalesce to one shard join, and a refusal notifies every waiting tab", async () => {
-    const s = server({ ephemeral: { authorize: (_id, name) => name === "room:open" } });
-    const browser = new FakeBrowser();
-    const tab = () => {
-      const t = browser.tab();
-      return client(s, "user:ana", { multiTab: { locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, openTimeoutMs: 2_000, clientIdTimeoutMs: 100 } });
-    };
-    const a = tab();
-    await until(() => a.tabRole === "leader");
-    const b = tab();
-    // Establish the shared socket first so we can hold the shard's `left` reply while both tabs join `room:denied`.
-    const openA = a.channel<string>("room:open");
-    const openB = b.channel<string>("room:open");
-    await until(() => openA.status() === "joined" && openB.status() === "joined");
-    const shared = s.history.at(-1)!;
-    shared.hold();
-    let ca!: ReturnType<typeof a.channel<string>>;
-    let cb!: ReturnType<typeof b.channel<string>>;
-    try {
-      const postedBefore = browser.posted;
-      ca = a.channel<string>("room:denied");
-      cb = b.channel<string>("room:denied");
-      // Wait for both tab a's join (sent to shard) and tab b's BroadcastChannel frame to reach the leader before release.
-      await until(() => sent(s, "join").some((m) => (m as { ch?: string }).ch === "room:denied") && browser.posted >= postedBefore + 1);
-      await tick(0);
-      await tick(0);
-    } finally {
-      shared.release();
-    }
-    await until(() => ca.status() === "refused" && cb.status() === "refused");
-    expect(ca.error()?.code).toBe("channel_denied");
-    expect(cb.error()?.code).toBe("channel_denied");
-    expect(sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:denied")).toHaveLength(1);
-    a.close();
-    b.close();
-  });
-
-  it("multiTab: a stateless join after an intervening stateful join does not coalesce onto an earlier stateless join", async () => {
-    const s = server({
-      ephemeral: {
-        authorize: () => true,
-        state: (st) => (typeof (st as { color?: unknown } | undefined)?.color === "string" ? undefined : "invalid_state"),
-      },
+    it("multiTab: a tab's state update the shard refused is not sent again on the next shared socket", async () => {
+      const s = server({
+        ephemeral: {
+          authorize: () => true,
+          state: (st) => (typeof (st as { color?: unknown } | undefined)?.color === "string" ? undefined : "invalid_state"),
+        },
+      });
+      const t = new FakeBrowser().tab();
+      const a = tabClient(s, "user:ana", t, { clientIdTimeoutMs: 100 });
+      await until(() => a.tabRole === "leader");
+      const ch = a.channel<unknown, { color: unknown }>("room:mts", { state: { color: "red" } });
+      await until(() => ch.status() === "joined");
+      ch.setState({ color: 42 });
+      await until(() => ch.error()?.code === "invalid_state");
+      const n = s.history.length;
+      s.history.at(-1)!.drop();
+      await until(() => s.history.length > n && ch.status() === "joined");
+      const joins = s.history.at(-1)!.sent.filter((m) => typeof m === "object" && m.t === "join").map((m) => (m as { state?: unknown }).state);
+      expect(joins).toEqual([{ color: "red" }]);
     });
-    const browser = new FakeBrowser();
-    const tab = () => {
-      const t = browser.tab();
-      return client(s, "user:ana", { multiTab: { locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, openTimeoutMs: 2_000, clientIdTimeoutMs: 100 } });
-    };
-    const a = tab();
-    await until(() => a.tabRole === "leader");
-    const b = tab();
-    const c = tab();
-    const [sa, sb, sc] = [a, b, c].map((x) => x.channel<string, { color: string }>("room:seed", { state: { color: "ok" } }));
-    await until(() => [sa!, sb!, sc!].every((ch) => ch.status() === "joined"));
-    const shared = s.history.at(-1)!;
-    shared.hold();
-    let ca!: ReturnType<typeof a.channel<string, { color: string }>>;
-    let cb!: ReturnType<typeof b.channel<string, { color: string }>>;
-    let cc!: ReturnType<typeof c.channel<string, { color: string }>>;
-    try {
-      // A joins without state, B joins with valid state, C joins without state: C must NOT coalesce onto A.
-      ca = a.channel<string, { color: string }>("room:stateful");
-      await until(() => sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:stateful").length === 1);
-      cb = b.channel<string, { color: string }>("room:stateful", { state: { color: "red" } });
-      await until(() => sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:stateful").length === 2);
-      cc = c.channel<string, { color: string }>("room:stateful");
-      await until(() => sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:stateful").length === 3);
-      // Simulate the real runtime refusing A's stateless join (required state) while B and C succeed.
-      const refA = (sent(s, "join").find((m) => (m as { ch?: string }).ch === "room:stateful") as { ref?: number }).ref;
-      const at = shared.held!.findIndex((f) => f.includes('"t":"joined"') && f.includes('"ch":"room:stateful"') && f.includes(`"ref":${refA}`));
-      expect(at).toBeGreaterThanOrEqual(0);
-      shared.held![at] = JSON.stringify({ t: "left", ch: "room:stateful", code: "invalid_state", message: "state required", ref: refA });
-    } finally {
-      shared.release();
-    }
-    await until(() => ca.status() === "refused" && cb.status() === "joined" && cc.status() === "joined");
-    expect(ca.error()?.code).toBe("invalid_state");
-    a.close();
-    b.close();
-    c.close();
+
+    it("multiTab: one join for the tabs of an identity; messages between them come from the leader; the last tab out leaves", async () => {
+      const s = server();
+      const browser = new FakeBrowser();
+      const tab = (token: string) => tabClient(s, token, browser.tab(), { openTimeoutMs: 2_000, clientIdTimeoutMs: 100 });
+      const a = tab("user:ana");
+      await until(() => a.tabRole === "leader");
+      const b = tab("user:ana");
+      const c = tab("user:bia");
+      const [ca, cb, cc] = [a, b, c].map((x) => x.channel<string>("room:mt"));
+      const inbox = [ca!, cb!, cc!].map((ch) => {
+        const got: string[] = [];
+        ch.subscribe((m) => got.push(m.data));
+        return got;
+      });
+      await until(() => [ca!, cb!, cc!].every((ch) => ch.status() === "joined"));
+      expect(s.history.filter((x) => x.readyState === 1)).toHaveLength(2);
+      expect(sent(s, "join")).toHaveLength(2); // one per real socket
+      await until(() => cc!.members().length === 2);
+      expect(ca!.self()).toBe(cb!.self());
+
+      cb!.publish("from b");
+      await until(() => inbox[0]!.length === 1 && inbox[2]!.length === 1);
+      expect(inbox).toEqual([["from b"], [], ["from b"]]);
+
+      ca!.leave();
+      await elapse(10);
+      expect(sent(s, "leave")).toHaveLength(0);
+      expect(cc!.members()).toHaveLength(2);
+      b.close();
+      await until(() => cc!.members().length === 1);
+      expect(cc!.members()[0]!.user).toBe("bia");
+    });
+
+    it("multiTab: concurrent stateless joins coalesce to one shard join, and a refusal notifies every waiting tab", async () => {
+      const s = server({ ephemeral: { authorize: (_id, name) => name === "room:open" } });
+      const browser = new FakeBrowser();
+      const tab = () => tabClient(s, "user:ana", browser.tab(), { openTimeoutMs: 2_000, clientIdTimeoutMs: 100 });
+      const a = tab();
+      await until(() => a.tabRole === "leader");
+      const b = tab();
+      // Establish the shared socket first so we can hold the shard's `left` reply while both tabs join `room:denied`.
+      const openA = a.channel<string>("room:open");
+      const openB = b.channel<string>("room:open");
+      await until(() => openA.status() === "joined" && openB.status() === "joined");
+      const shared = s.history.at(-1)!;
+      shared.hold();
+      let ca!: ReturnType<typeof a.channel<string>>;
+      let cb!: ReturnType<typeof b.channel<string>>;
+      try {
+        const postedBefore = browser.posted;
+        ca = a.channel<string>("room:denied");
+        cb = b.channel<string>("room:denied");
+        // Wait for both tab a's join (sent to shard) and tab b's BroadcastChannel frame to reach the leader before release.
+        await until(() => sent(s, "join").some((m) => (m as { ch?: string }).ch === "room:denied") && browser.posted >= postedBefore + 1);
+        // The two 0 ms hops that followed (`tick(0)` twice): each is 1 ms on the clamped clock.
+        await elapse(2);
+      } finally {
+        shared.release();
+      }
+      await until(() => ca.status() === "refused" && cb.status() === "refused");
+      expect(ca.error()?.code).toBe("channel_denied");
+      expect(cb.error()?.code).toBe("channel_denied");
+      expect(sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:denied")).toHaveLength(1);
+      a.close();
+      b.close();
+    });
+
+    it("multiTab: a stateless join after an intervening stateful join does not coalesce onto an earlier stateless join", async () => {
+      const s = server({
+        ephemeral: {
+          authorize: () => true,
+          state: (st) => (typeof (st as { color?: unknown } | undefined)?.color === "string" ? undefined : "invalid_state"),
+        },
+      });
+      const browser = new FakeBrowser();
+      const tab = () => tabClient(s, "user:ana", browser.tab(), { openTimeoutMs: 2_000, clientIdTimeoutMs: 100 });
+      const a = tab();
+      await until(() => a.tabRole === "leader");
+      const b = tab();
+      const c = tab();
+      const [sa, sb, sc] = [a, b, c].map((x) => x.channel<string, { color: string }>("room:seed", { state: { color: "ok" } }));
+      await until(() => [sa!, sb!, sc!].every((ch) => ch.status() === "joined"));
+      const shared = s.history.at(-1)!;
+      shared.hold();
+      let ca!: ReturnType<typeof a.channel<string, { color: string }>>;
+      let cb!: ReturnType<typeof b.channel<string, { color: string }>>;
+      let cc!: ReturnType<typeof c.channel<string, { color: string }>>;
+      try {
+        // A joins without state, B joins with valid state, C joins without state: C must NOT coalesce onto A.
+        ca = a.channel<string, { color: string }>("room:stateful");
+        await until(() => sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:stateful").length === 1);
+        cb = b.channel<string, { color: string }>("room:stateful", { state: { color: "red" } });
+        await until(() => sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:stateful").length === 2);
+        cc = c.channel<string, { color: string }>("room:stateful");
+        await until(() => sent(s, "join").filter((m) => (m as { ch?: string }).ch === "room:stateful").length === 3);
+        // Simulate the real runtime refusing A's stateless join (required state) while B and C succeed.
+        const refA = (sent(s, "join").find((m) => (m as { ch?: string }).ch === "room:stateful") as { ref?: number }).ref;
+        const at = shared.held!.findIndex((f) => f.includes('"t":"joined"') && f.includes('"ch":"room:stateful"') && f.includes(`"ref":${refA}`));
+        expect(at).toBeGreaterThanOrEqual(0);
+        shared.held![at] = JSON.stringify({ t: "left", ch: "room:stateful", code: "invalid_state", message: "state required", ref: refA });
+      } finally {
+        shared.release();
+      }
+      await until(() => ca.status() === "refused" && cb.status() === "joined" && cc.status() === "joined");
+      expect(ca.error()?.code).toBe("invalid_state");
+      a.close();
+      b.close();
+      c.close();
+    });
   });
 });
-
