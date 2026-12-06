@@ -73,6 +73,13 @@ export function checkFile(path: string, text: string): Violation[] {
   const add = (node: ts.Node, message: string) => out.push({ file: path, line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1, message });
   const namedOk = path in NAMED_ID_FILES;
   const bindingOk = path in BINDING_FILES;
+  // Local names of the `shardStub` import (`import { shardStub as s } from …`): a call through any of them, or through
+  // a namespace (`runtime.shardStub(…)`), is checked like a bare `shardStub(…)`.
+  const shardStubNames = new Set(["shardStub"]);
+  for (const st of sf.statements) {
+    const named = ts.isImportDeclaration(st) ? st.importClause?.namedBindings : undefined;
+    if (named && ts.isNamedImports(named)) for (const el of named.elements) if ((el.propertyName ?? el.name).text === "shardStub") shardStubNames.add(el.name.text);
+  }
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
       const callee = node.expression;
@@ -89,7 +96,7 @@ export function checkFile(path: string, text: string): Violation[] {
             : `a Durable Object id by name or id string, ${name}(${args}): a singleton (global:main, System, Auth) goes through singletonStub / authStub; another named Durable Object needs a reviewed NAMED_ID_FILES entry in scripts/check-singletons.ts`,
         );
       }
-      if (path !== STUBS_FILE && ts.isIdentifier(callee) && callee.text === "shardStub") {
+      if (path !== STUBS_FILE && ((ts.isIdentifier(callee) && shardStubNames.has(callee.text)) || accessedName(callee) === "shardStub")) {
         const args = node.arguments.map((a) => a.getText(sf));
         if (args.some((a) => /^REPLICATED_SOURCE$|^["'`]global:main["'`]$/.test(a.trim()))) add(node, `shardStub(${args.join(", ")}) makes a global:main stub outside stubs.ts: use singletonStub(env, "global", manifest)`);
       }

@@ -67,6 +67,10 @@ describe("check-singletons", () => {
     expect(messages("packages/runtime/src/actions.ts", `shardStub(env, manifest, "global:main").query()`)).toHaveLength(1);
     // Any other shard is not a singleton (a dynamic name that turns out to be global:main is counted by shardStub).
     expect(messages("packages/runtime/src/actions.ts", `shardStub(env, manifest, shard)`)).toEqual([]);
+    // Through a namespace or an import alias (the public, uncounted export reached from a package).
+    expect(messages("packages/flags/src/x.ts", `import * as runtime from "@freecorps/ember-runtime";\nruntime.shardStub(env, manifest, "global:main");`)).toHaveLength(1);
+    expect(messages("packages/flags/src/x.ts", `import { shardStub as stubOf } from "@freecorps/ember-runtime";\nstubOf(env, manifest, REPLICATED_SOURCE);`)).toHaveLength(1);
+    expect(messages("packages/flags/src/x.ts", `import { shardStub as stubOf } from "@freecorps/ember-runtime";\nstubOf(env, manifest, shard);`)).toEqual([]);
   });
 
   test("the helpers themselves, comments, strings and template literals that only mention the calls pass", () => {
