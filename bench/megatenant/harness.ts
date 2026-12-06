@@ -294,7 +294,35 @@ function summaryDiff(want: Summary, got: Summary): string | null {
 
 // ------------------------------------------------------------------ the run
 
+/** What a run had measured when it threw: its `invalid` reasons so far and the phases it finished. */
+export type PartialHarnessResult = Partial<HarnessResult> & { invalid: string[] };
+
+/** A run that threw: the error's message, the error as `cause`, and what the run had measured (`partial`). */
+export class HarnessRunError extends Error {
+  constructor(
+    cause: unknown,
+    readonly partial: PartialHarnessResult,
+  ) {
+    super(String((cause as Error)?.message ?? cause), { cause });
+    this.name = "HarnessRunError";
+    if (cause instanceof Error && cause.stack) this.stack = cause.stack;
+  }
+}
+
+/**
+ * One run of the harness. When it throws, the error is a `HarnessRunError` carrying the phases already measured and
+ * the `invalid` reasons found so far, so the evidence keeps them.
+ */
 export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult> {
+  const partial: PartialHarnessResult = { invalid: [] };
+  try {
+    return await run(o, partial);
+  } catch (e) {
+    throw new HarnessRunError(e, partial);
+  }
+}
+
+async function run(o: HarnessOptions, partial: PartialHarnessResult): Promise<HarnessResult> {
   const t0 = now();
   const loadBefore = loadavg().map((x) => +x.toFixed(2));
   const log = o.log ?? ((l: string) => console.log(l));
@@ -329,7 +357,8 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     subscribeTimeoutMs: o.subscribeTimeoutMs ?? SUBSCRIBE_TIMEOUT_MS,
     inspectPollMs: INSPECT_POLL_MS,
   };
-  const invalid: string[] = [];
+  const invalid = partial.invalid;
+  Object.assign(partial, { mode, scale, seed, idsEnd, options });
   rmSync(stateDir, { recursive: true, force: true });
   mkdirSync(stateDir, { recursive: true });
 
@@ -502,6 +531,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     const { data, config } = megatenantData({ scale, mode, ...(o.tenants !== undefined ? { tenants: o.tenants } : {}), idsEnd, seed });
     const shards = data.tenants.map((t) => t.shard);
     const plan = Object.fromEntries(data.tables.map((t) => [t, data.count(t)]));
+    Object.assign(partial, { tenants: data.tenants.length, shards, plan: { ...plan, total: data.total() }, build: { ms: buildMs, workerBytes: build.code.length }, socketOpens: socketsIn });
     log(`[${mode}] plan: ${JSON.stringify(plan)} = ${data.total()} rows over ${shards.length} shard(s); seed ${seed}, idsEnd ${new Date(idsEnd).toISOString()}`);
     const loader = client();
     const loadRef = unsafeRef<"mutation">("load:batch");
@@ -582,6 +612,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
       sqliteFileBytes: sqliteBytes(stateDir),
       verified,
     };
+    partial.import = importResult;
     log(`[${mode}] import: ${JSON.stringify(importResult)}`);
 
     // ---------------------------------------------------------------- workload helpers
@@ -789,6 +820,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
       clientCpuPct: mixCpu.clientPct,
       counters: mixCounters,
     };
+    partial.mix = mixResult;
     log(`[${mode}] mix (${Math.round(now() - t2)} ms): ${JSON.stringify(mixResult)}`);
     for (const [name, x] of [["order create", orderCreate], ["invoice post", invoicePost], ["list page", listPage], ["dashboard", dashboard]] as const) {
       if (x.errors) invalid.push(`mix: ${x.errors} ${name} errors (${x.firstErrors.join("; ")})`);
@@ -807,10 +839,12 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     await sleep(options.stepMs);
     const idleCpu = idleMeter();
     const idle: HarnessResult["idle"] = { seconds: +idleCpu.wall.toFixed(2), serverCpuSeconds: idleCpu.cpu, serverCpuPct: idleCpu.pct, clientCpuPct: idleCpu.clientPct, counters: await idleSampler.stop() };
+    partial.idle = idle;
     log(`[${mode}] idle: ${JSON.stringify(idle)}`);
 
     // ---------------------------------------------------------------- phase 4: step load (open loop, order create)
     const steps: HarnessResult["steps"] = [];
+    partial.steps = steps;
     let prevStep: { w: typeof idleCpu; ops: number } | null = null;
     for (const [k, rate] of stepRates.entries()) {
       await warm(stepClients, "ws");

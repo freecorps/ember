@@ -1,5 +1,6 @@
 // Runs the megatenant harness (#233) locally, RUNS times per mode, and writes evidence/megatenant.{json,md,txt}:
-// every run's raw result, and the median and range over the runs of each headline number.
+// every run's raw result (a thrown run with what it had measured), and the median and range of each headline number
+// over the VALID runs ("n valid of N").
 //
 //   bun --conditions=@freecorps/ember-source run bench/megatenant/run.ts     (or `bun run bench` here)
 //
@@ -18,10 +19,10 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { BENCH_DIR, DEFAULT_MIX_RATES, DEFAULT_STEP_RATES, runHarness, type HarnessResult, type MixRates } from "./harness.ts";
-import { collectRuns } from "./runs.ts";
+import { BENCH_DIR, DEFAULT_MIX_RATES, DEFAULT_STEP_RATES, HarnessRunError, runHarness, type HarnessResult, type MixRates } from "./harness.ts";
+import { collectRuns, summarize } from "./runs.ts";
 import { DEFAULT_SEED, idsEndFor, type Mode } from "./shape.ts";
-import { spread, type Latency } from "./stats.ts";
+import type { Latency, spread } from "./stats.ts";
 
 const LOCK = "/tmp/ember-heavy.lock";
 const env = process.env;
@@ -132,22 +133,24 @@ const ENV_KEYS = ["SCALE", "MODES", "RUNS", "TENANTS", "SEED", "IDS_END", "MIX_M
 const envSet = Object.fromEntries(ENV_KEYS.filter((k) => env[k] !== undefined).map((k) => [k, env[k]]));
 
 const t0 = performance.now();
-// A run that throws (a failed spot check, a subscriber timeout, ...) is recorded as not valid, and the next one starts.
-const { results, failed, valid } = await collectRuns<HarnessResult>(modes, runs, (mode) => runHarness({ ...options, mode, log }), log, (e) =>
-  scrub(String((e as Error)?.stack ?? e))
-    .split("\n")
-    .slice(0, 4)
-    .join(" | "),
-);
+// A run that throws (a failed spot check, a subscriber timeout, ...) is recorded as not valid with what it had
+// measured, and the next one starts.
+const { results, failed, valid } = await collectRuns<HarnessResult>(modes, runs, (mode) => runHarness({ ...options, mode, log }), log, {
+  describe: (e) =>
+    scrub(String((e as Error)?.stack ?? e))
+      .split("\n")
+      .slice(0, 4)
+      .join(" | "),
+  partial: (e) => (e instanceof HarnessRunError ? e.partial : undefined),
+});
 const totalSeconds = Math.round((performance.now() - t0) / 1000);
 const all = Object.values(results).flat();
 
-// ---------------------------------------------------------------- summary: median (min–max) over runs
+// ---------------------------------------------------------------- summary: median (min–max) over the valid runs
 
 type Pick = (r: HarnessResult) => number | null | undefined;
 const fmt = (x: number) => (Math.abs(x) >= 100 ? Math.round(x).toLocaleString("en-US") : String(Math.round(x * 100) / 100));
-function cell(rs: HarnessResult[], pick: Pick): string {
-  const s = spread(rs.map(pick));
+function cell(s: ReturnType<typeof spread>): string {
   if (!s) return "–";
   return s.n > 1 ? `${fmt(s.median)} (${fmt(s.min)}–${fmt(s.max)})` : fmt(s.median);
 }
@@ -197,7 +200,7 @@ options.stepRates.forEach((rate, i) => {
     [`step ${rate}/s: creates per write batch`, (r) => r.steps[i]?.createsPerBatch],
   );
 });
-const summary = Object.fromEntries(modes.map((m) => [m, Object.fromEntries(summaryRows.map(([name, pick]) => [name, spread((results[m] ?? []).map(pick))]))]));
+const summary = summarize(modes, results, failed, summaryRows);
 
 const first = all[0];
 const notValid = [...all.filter((r) => !r.valid), ...failed].map((r) => `${r.mode}: ${r.invalid.join("; ")}`);
@@ -207,7 +210,7 @@ const machine = first
 const md: string[] = [
   `# Megatenant harness (#233), local, SCALE ${scale}`,
   "",
-  `${valid ? "All runs valid." : `**NOT VALID**: ${notValid.join(" / ")}`} ${runs} run${runs > 1 ? "s" : ""} per mode, cells are the median (min–max) over the runs that finished${failed.length ? ` (${failed.length} threw)` : ""}.`,
+  `${valid ? "All runs valid." : `**NOT VALID**: ${notValid.join(" / ")}`} ${runs} run${runs > 1 ? "s" : ""} per mode; cells are the median (min–max) over the valid runs only (${modes.map((m) => `${m}: ${summary[m]!.validRuns} valid of ${summary[m]!.runs}`).join(", ")})${failed.length ? `; ${failed.length} threw` : ""}.`,
   "",
   `Commit \`${commit.slice(0, 10)}\`${dirty ? ` (uncommitted changes: ${dirtyPaths.slice(0, 10).join(", ")}${dirtyPaths.length > 10 ? ", ..." : ""})` : ""}, ${new Date().toISOString().slice(0, 10)}; ${machine}. Seed ${options.seed}, ids end ${new Date(options.idsEnd).toISOString()}. Whole run: ${totalSeconds} s.`,
   "",
@@ -215,7 +218,8 @@ const md: string[] = [
   "",
   "| | " + modes.map((m) => `${m} (${results[m]?.[0]?.tenants ?? "?"} shard${(results[m]?.[0]?.tenants ?? 2) > 1 ? "s" : ""})`).join(" | ") + " |",
   "|---|" + modes.map(() => "---|").join(""),
-  ...summaryRows.map(([name, pick]) => `| ${name} | ${modes.map((m) => cell(results[m] ?? [], pick)).join(" | ")} |`),
+  `| valid runs | ${modes.map((m) => `${summary[m]!.validRuns} of ${summary[m]!.runs}`).join(" | ")} |`,
+  ...summaryRows.map(([name]) => `| ${name} | ${modes.map((m) => cell(summary[m]!.cells[name] ?? null)).join(" | ")} |`),
   "",
   "Open loop: requests arrive at the target rate whatever the server does, and latency runs from each request's intended send time (a slow server delays the schedule and the delay counts). A step is saturated when it achieved under 95 % of its target, left requests unsent, sent them over 100 ms late at p99, its median request waited over 100 ms (the server queued the arrivals), its p50 was over 5 × the lowest step's, or the p50 of its last third was over 2 × its first third's; `saturatedBy` in the JSON says which. Server CPU per create is net of an idle window (the same counter polling, no load, one step long): (window CPU − idle rate × window time) ÷ creates; the marginal figure is the rise in CPU rate over the rise in create rate from the step below. Raw numbers (every run, engine counters by SQL statement kind, error latencies, send lag, sockets opened per window): `megatenant.json`; log: `megatenant.txt`.",
   "",

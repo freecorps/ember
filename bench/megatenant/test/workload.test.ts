@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { counterDelta } from "../harness.ts";
-import { collectRuns, retryWithTimeout } from "../runs.ts";
+import { collectRuns, retryWithTimeout, summarize } from "../runs.ts";
 import { cpuPerOp, latency, marginalCpuUs, percentile, spread } from "../stats.ts";
 import { markRelativeSaturation, openLoop, POST_LAG_S, workloadPlan, workloadRng, type WorkloadShape } from "../workload.ts";
 
@@ -228,6 +228,41 @@ describe("run loop", () => {
     expect(failed).toEqual([{ valid: false, invalid: ["threw: import check: order x differs"], mode: "spread", run: 1, threw: true }]);
     expect([results.mega?.length, results.spread?.length]).toEqual([2, 1]);
     expect((await collectRuns(["mega"], 1, async () => ({ valid: true, invalid: [] }), () => {})).valid).toBe(true);
+  });
+
+  it("a thrown run keeps the reasons and the phases it had measured", async () => {
+    class Partial extends Error {
+      constructor(readonly partial: { invalid: string[]; import: { rows: number } }) {
+        super("mix: subscriber setup timed out");
+      }
+    }
+    const { failed } = await collectRuns(
+      ["mega"],
+      1,
+      async (): Promise<{ valid: boolean; invalid: string[] }> => {
+        throw new Partial({ invalid: ["import: shard instance restarted"], import: { rows: 1_000 } });
+      },
+      () => {},
+      { partial: (e) => (e instanceof Partial ? e.partial : undefined) },
+    );
+    expect(failed).toEqual([
+      {
+        valid: false,
+        invalid: ["import: shard instance restarted", "threw: mix: subscriber setup timed out"],
+        mode: "mega",
+        run: 1,
+        threw: true,
+        partial: { invalid: ["import: shard instance restarted"], import: { rows: 1_000 } },
+      },
+    ]);
+  });
+
+  it("medians and ranges are over the valid runs only, with n valid of N (thrown runs counted)", () => {
+    const r = (valid: boolean, x: number) => ({ valid, x });
+    const results = { mega: [r(true, 10), r(false, 1_000), r(true, 30), r(true, 20)], spread: [r(false, 5)] };
+    const s = summarize(["mega", "spread"], results, [{ mode: "mega" }, { mode: "spread" }], [["x", (q) => q.x]]);
+    expect(s.mega).toEqual({ runs: 5, validRuns: 3, cells: { x: { median: 20, min: 10, max: 30, n: 3 } } });
+    expect(s.spread).toEqual({ runs: 2, validRuns: 0, cells: { x: null } });
   });
 });
 

@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { emberExportZip } from "@freecorps/ember-testing/synthetic";
 import { ZipReader } from "../../../packages/cli/src/zip.ts";
-import { runHarness } from "../harness.ts";
+import { HarnessRunError, runHarness } from "../harness.ts";
 import { megatenantData } from "../shape.ts";
 
 const SCALE = 0.00002;
@@ -65,10 +65,17 @@ describe("megatenant harness", () => {
     });
   }
 
-  it("a subscriber setup that times out fails the run with a clear error", async () => {
-    await expect(
-      runHarness({ scale: SCALE / 4, mode: "mega", mixMs: 500, mixRates: { create: 5, post: 2, list: 2, dashboard: 1 }, stepRates: [5], stepMs: 300, subscribers: 4, watchersPerBoard: 2, spotChecks: 1, subscribeTimeoutMs: 1, log: () => {} }),
-    ).rejects.toThrow(/mix: subscriber setup timed out after 0\.001 s \(\d+ of 4 had their first result\)/);
+  it("a subscriber setup that times out fails the run with a clear error, keeping what it had measured", async () => {
+    const run = runHarness({ scale: SCALE / 4, mode: "mega", mixMs: 500, mixRates: { create: 5, post: 2, list: 2, dashboard: 1 }, stepRates: [5], stepMs: 300, subscribers: 4, watchersPerBoard: 2, spotChecks: 1, subscribeTimeoutMs: 1, log: () => {} });
+    await expect(run).rejects.toThrow(/mix: subscriber setup timed out after 0\.001 s \(\d+ of 4 had their first result\)/);
+    const e = await run.catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(HarnessRunError);
+    const { partial } = e as HarnessRunError;
+    // The import finished (and was checked) before the mix threw: it is kept; the phases after it are not there.
+    expect(partial.import!.rows).toBe(partial.plan!.total);
+    expect(partial.import!.verified.dashboards).toBe(1);
+    expect(partial.invalid).toEqual([]);
+    expect([partial.mix, partial.idle, partial.steps]).toEqual([undefined, undefined, undefined]);
   });
 
   it("the same data as an `ember export` ZIP reads back with the CLI's reader", async () => {
