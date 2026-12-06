@@ -45,18 +45,49 @@ export interface SingletonRpcs {
 
 /**
  * Singleton RPCs per 1,000 operations over the given function rows (the Health screen's figure), with the total by
- * singleton; null without calls. Rows of an older dashboard Worker (no `singletonRpcs`) count as 0.
+ * singleton; null without operations.
+ * - Numerator: the singleton RPCs of every row (double10..12, sample-weighted like every other sum here: each counted
+ *   call is in exactly one point, runtime singletons.ts).
+ * - Denominator (operations): the calls of every row except subscription runs (kind `subscription`). One point per
+ *   query, mutation, job and action: a shard call measured by the Worker (`rpc`: HTTP, or an action's
+ *   `runQuery`/`runMutation`), a socket mutation or job (`commit`), an action (`wall`), a socket query (`none`). A
+ *   commit re-runs every subscription it touches, so counting those runs would let one mutation with many subscribers
+ *   dilute the figure.
+ * Admin endpoints, the Cron Trigger's `System.tick` and background work write no point: their calls are not here.
  */
-export function singletonRpcsPer1k(rows: ReadonlyArray<{ calls: number; singletonRpcs?: SingletonRpcs }>): ({ per1k: number } & SingletonRpcs) | null {
-  let calls = 0;
+export function singletonRpcsPer1k(rows: ReadonlyArray<{ kind: string; calls: number; singletonRpcs?: SingletonRpcs }>): ({ per1k: number; operations: number } & SingletonRpcs) | null {
+  let operations = 0;
   const t: SingletonRpcs = { global: 0, system: 0, auth: 0 };
   for (const r of rows) {
-    calls += r.calls;
+    if (r.kind !== "subscription") operations += r.calls;
     t.global += r.singletonRpcs?.global ?? 0;
     t.system += r.singletonRpcs?.system ?? 0;
     t.auth += r.singletonRpcs?.auth ?? 0;
   }
-  return calls > 0 ? { per1k: ((t.global + t.system + t.auth) * 1000) / calls, ...t } : null;
+  return operations > 0 ? { per1k: ((t.global + t.system + t.auth) * 1000) / operations, operations, ...t } : null;
+}
+
+/** The capability a runtime lists when its data points carry singleton RPCs (runtime admin-api.ts, level 20). */
+export const SINGLETON_FEATURE = "metrics/singletons";
+
+/**
+ * The Health screen's singleton stat: the rate, or "not reported" when the environment's runtime predates the counts
+ * (its points read 0 without having counted anything), or unknown ("—") while its capabilities are not known.
+ */
+export function singletonStat(
+  caps: { features: string[] } | null | undefined,
+  rows: ReadonlyArray<{ kind: string; calls: number; singletonRpcs?: SingletonRpcs }> | null | undefined,
+): { value: string; hint: string } {
+  const what = "RPCs to global:main, System and Auth per 1,000 operations (subscription runs not counted)";
+  if (!caps || !rows) return { value: "—", hint: what };
+  if (!caps.features.includes(SINGLETON_FEATURE)) return { value: "not reported", hint: "this runtime predates singleton counting: update @freecorps/ember-runtime and redeploy" };
+  const s = singletonRpcsPer1k(rows);
+  if (!s) return { value: "—", hint: what };
+  const n = (x: number, digits = 0) => x.toLocaleString(undefined, { maximumFractionDigits: digits });
+  return {
+    value: n(s.per1k, 1),
+    hint: `global:main ${n(s.global)} · System ${n(s.system)} · Auth ${n(s.auth)} over ${n(s.operations)} operations (subscription runs not counted)`,
+  };
 }
 
 export type LimitCounter = "rowsRead" | "documentsRead" | "rowsWritten";

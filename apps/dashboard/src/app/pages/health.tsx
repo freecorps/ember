@@ -7,7 +7,7 @@ import { path } from "../api.ts";
 import { fmtNum, fmtPct, short, windowLabel, windows } from "../format.ts";
 import { href, useApi, useSession } from "../hooks.ts";
 import { Badge, Empty, Loading, Meter, Mono, Problem, Section, Stat, Table } from "../ui.tsx";
-import { limitWarnings, singletonRpcsPer1k } from "../../metrics-sql.ts";
+import { limitWarnings, singletonStat } from "../../metrics-sql.ts";
 import type { FunctionRow, ShardRow, StatusBody } from "./types.ts";
 
 /** Mean rows read per call from which a query is listed as expensive (a sign of a missing index). */
@@ -60,9 +60,10 @@ export function Health({ project, env }: { project: string; env: string }) {
   const calls = f.reduce((a, x) => a + x.calls, 0);
   const errors = f.reduce((a, x) => a + x.errors, 0);
   const rate = calls ? errors / calls : 0;
-  // PLAN D16: steady-state operations make no singleton RPC; what remains is first contact, admin, crons and functions
-  // routed to global:main.
-  const singletons = singletonRpcsPer1k(f);
+  // PLAN D16: steady-state operations make no singleton RPC; what remains here is first contact, non-JWT session
+  // checks, functions routed to global:main and `ctx.shards`. Admin endpoints, the Cron Trigger and background work
+  // write no data point: their calls are not on this screen. "not reported" for a runtime that predates the counts.
+  const singletons = singletonStat(caps.data, fns.data ? f : null);
   const p95 = f.filter((x) => x.timing === "rpc" || x.timing === "commit" || x.timing === "wall").reduce((a, x) => Math.max(a, x.p95), 0);
   const expensive = f.filter((x) => (x.kind === "query" || x.kind === "subscription") && x.avgRowsRead >= EXPENSIVE_ROWS).sort((a, b) => b.avgRowsRead - a.avgRowsRead).slice(0, 8);
   const failing = f.filter((x) => x.errors > 0).sort((a, b) => b.errors - a.errors).slice(0, 8);
@@ -130,11 +131,7 @@ export function Health({ project, env }: { project: string; env: string }) {
         <Stat label={`Calls · ${windowLabel(hours)}`} value={fns.data ? fmtNum(calls) : "—"} />
         <Stat label="Error rate" value={fns.data ? fmtPct(rate) : "—"} tone={fns.data ? (rate >= BAD_ERROR_RATE ? "bad" : "ok") : undefined} hint={fns.data ? `${fmtNum(errors)} errors` : undefined} />
         <Stat label="Worst p95" value={fns.data ? `${fmtNum(p95, 1)} ms` : "—"} hint="rpc / commit / action wall time" />
-        <Stat
-          label="Singleton RPCs / 1k ops"
-          value={singletons ? fmtNum(singletons.per1k, 1) : "—"}
-          hint={singletons ? `global:main ${fmtNum(singletons.global)} · System ${fmtNum(singletons.system)} · Auth ${fmtNum(singletons.auth)}` : "calls to global:main, System and Auth"}
-        />
+        <Stat label="Singleton RPCs / 1k ops" value={singletons.value} hint={singletons.hint} />
         <Stat label="Shards" value={shards.data ? fmtNum(shards.data.shards.length) : "—"} hint="in the catalog" />
         <Stat
           label="Migrations"

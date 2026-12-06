@@ -640,7 +640,7 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     try {
       const { page, problems, close } = await open("#/p/chat/prod/health");
       await page.getByText("Needs attention").waitFor();
-      // PLAN D16: 3 singleton RPCs over 120 operations.
+      // PLAN D16: 3 singleton RPCs over 120 operations (the fake runtime lists metrics/singletons).
       await page.locator(".stat", { hasText: "Singleton RPCs / 1k ops" }).getByText("25", { exact: true }).waitFor();
       await page.locator(".stat", { hasText: "Singleton RPCs / 1k ops" }).getByText("global:main 2 · System 1 · Auth 0").waitFor();
       await page.keyboard.press("e");

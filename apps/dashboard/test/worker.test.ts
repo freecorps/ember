@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { functionStatsSql, limitWarnings, parseFunctionStats, singletonRpcsPer1k } from "../src/metrics-sql.ts";
+import { functionStatsSql, limitWarnings, parseFunctionStats, SINGLETON_FEATURE, singletonRpcsPer1k, singletonStat } from "../src/metrics-sql.ts";
 import { limitWarnings as engineLimitWarnings } from "../../../packages/server/src/limits.ts";
 import { clearCapabilities, createDashboard, handleApi, verifyAccessJwt, type DashboardEnv } from "../src/worker.ts";
 import { registry } from "./helpers.ts";
@@ -158,17 +158,40 @@ describe("dashboard API", () => {
     for (const x of [{ rowsRead: 0.7 }, { documentsRead: 0.95, rowsWritten: 1 }, { rowsWritten: 0.8 }, { documentsRead: 0.5 }]) expect(limitWarnings(x)).toEqual(engineLimitWarnings(x));
   });
 
-  it("singleton RPCs (PLAN D16): SUM of double10..12 per function, and the Health screen's rate per 1k operations", () => {
+  it("singleton RPCs (PLAN D16): sample-weighted SUM of double10..12 per function; per 1k operations, subscription runs left out", () => {
     const sql = functionStatsSql({ dataset: "ember_metrics" });
+    // Weighted like every count here: a sampled point stands for 1/rate executions, and so do its singleton calls.
     expect(sql).toContain("SUM(double10 * _sample_interval * double5) AS singleton_global");
     expect(sql).toContain("SUM(double11 * _sample_interval * double5) AS singleton_system");
     expect(sql).toContain("SUM(double12 * _sample_interval * double5) AS singleton_auth");
-    const rows = parseFunctionStats({ data: [{ fn: "q:list", calls: 1500, singleton_global: 3 }, { fn: "m:send", calls: 500, singleton_system: 1, singleton_auth: 2 }] });
-    expect(rows.map((r) => r.singletonRpcs)).toEqual([{ global: 3, system: 0, auth: 0 }, { global: 0, system: 1, auth: 2 }]);
-    expect(singletonRpcsPer1k(rows)).toEqual({ per1k: 3, global: 3, system: 1, auth: 2 });
-    // Rows of an older dashboard Worker have none; no calls, no rate.
-    expect(singletonRpcsPer1k([{ calls: 10 }])).toEqual({ per1k: 0, global: 0, system: 0, auth: 0 });
+    // A mixed window: HTTP queries and mutations (rpc), socket mutations (commit), an action (wall) and its calls, and
+    // the subscription runs the commits caused (not operations: 1 mutation × many subscribers).
+    const rows = parseFunctionStats({
+      data: [
+        { fn: "q:list", kind: "query", timing: "rpc", calls: 1500, singleton_global: 3 },
+        { fn: "m:send", kind: "mutation", timing: "rpc", calls: 300, singleton_auth: 2 },
+        { fn: "m:send", kind: "mutation", timing: "commit", calls: 200, singleton_system: 1 },
+        { fn: "a:sync", kind: "action", timing: "wall", calls: 100, singleton_global: 1 },
+        { fn: "q:list", kind: "subscription", timing: "none", calls: 40_000 },
+      ],
+    });
+    expect(rows.map((r) => r.singletonRpcs)).toEqual([{ global: 3, system: 0, auth: 0 }, { global: 0, system: 0, auth: 2 }, { global: 0, system: 1, auth: 0 }, { global: 1, system: 0, auth: 0 }, { global: 0, system: 0, auth: 0 }]);
+    // 7 calls over 2,100 operations, not over 42,100 points.
+    expect(singletonRpcsPer1k(rows)).toEqual({ per1k: (7 * 1000) / 2100, operations: 2100, global: 4, system: 1, auth: 2 });
+    // Points written before the counts existed read 0; no operations, no rate.
+    expect(singletonRpcsPer1k([{ kind: "query", calls: 10 }])).toEqual({ per1k: 0, operations: 10, global: 0, system: 0, auth: 0 });
+    expect(singletonRpcsPer1k([{ kind: "subscription", calls: 10 }])).toBeNull();
     expect(singletonRpcsPer1k([])).toBeNull();
+  });
+
+  it("the Health stat: \"not reported\" for a runtime that predates the counts, unknown until its capabilities are known", () => {
+    const rows = [{ kind: "query", calls: 2000, singletonRpcs: { global: 2, system: 0, auth: 1 } }];
+    expect(singletonStat({ features: ["capabilities", SINGLETON_FEATURE] }, rows)).toEqual({ value: "1.5", hint: "global:main 2 · System 0 · Auth 1 over 2,000 operations (subscription runs not counted)" });
+    // An older runtime: its points have no doubles 10..12, which read 0: never shown as a healthy 0.
+    expect(singletonStat({ features: ["capabilities", "status"] }, rows)).toEqual({ value: "not reported", hint: "this runtime predates singleton counting: update @freecorps/ember-runtime and redeploy" });
+    expect(singletonStat(undefined, rows).value).toBe("—");
+    expect(singletonStat({ features: [SINGLETON_FEATURE] }, null).value).toBe("—");
+    expect(singletonStat({ features: [SINGLETON_FEATURE] }, []).value).toBe("—");
   });
 
   it("SQL builder refuses injection in names", () => {
