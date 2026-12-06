@@ -1,5 +1,6 @@
 // A fake Cloudflare account for CLI tests: D1 REST API backed by node:sqlite, a Workers API good enough for
-// `deploy` and the dashboard (settings, secrets per Worker), zones, custom domains, routes and Access.
+// `deploy` and the dashboard (settings, secrets per Worker), Queues (paged list, consumers, backlog metrics), zones,
+// custom domains, routes and Access.
 import { DatabaseSync } from "node:sqlite";
 import { CfClient } from "../src/deploy/cf.ts";
 
@@ -25,6 +26,13 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
   const access = { team: null as string | null, apps: [] as Array<{ id: string; aud: string; domain: string; name: string }> };
   const customDomains: Array<{ hostname: string; service: string; zone_id: string }> = [{ hostname: "taken.example.com", service: "someone-else", zone_id: "z1" }];
   const routes = [{ pattern: "*.legacy.example.com/*", script: "old-worker" }];
+  /**
+   * Queues by name. `backlog`: messages in it (`GET /queues/{id}/metrics`). `queueState.extra`: other queues of the
+   * account, counted in `result_info.total_count` but not listed (the account's usage against its limit).
+   */
+  const queues = new Map<string, { id: string; consumers: Array<{ consumer_id: string; script: string; settings?: unknown }>; backlog: number }>();
+  const queueState = { extra: 0, n: 0 };
+  const queueById = (id: string) => [...queues].find(([, q]) => q.id === id);
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const path = url.pathname.replace("/client/v4", "").replace("/accounts/acc", "");
@@ -67,6 +75,8 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
       const del = rest.match(/^\/secrets\/(.+)$/);
       if (method === "DELETE" && del) return secretsOf(name!).delete(del[1]!) ? ok(null) : fail(404, 10056, "no secret");
       if (method === "DELETE" && rest === "") {
+        // Like the API (measured): a Worker that still consumes a queue is not deleted.
+        if ([...queues.values()].some((q) => q.consumers.some((c) => c.script === name))) return fail(400, 10064, "the Worker is a queue consumer");
         if (!workers.delete(name!)) return fail(404, 10007, "no worker");
         provisioned.delete(name!);
         settings.delete(name!);
@@ -94,6 +104,8 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
       if (method === "POST" && rest === "/versions") {
         // A version's secret_text bindings set those secrets (the others are kept: keep_bindings).
         for (const b of call.metadata?.bindings ?? []) if (b.type === "secret_text") secretsOf(name!).set(b.name, b.text);
+        // The settings show the latest version's bindings (script-level limits / placement stay the Script PUT's).
+        if (settings.has(name!)) settings.set(name!, { ...settings.get(name!), bindings: call.metadata?.bindings ?? [] });
         return ok({ id: "v1" });
       }
       if (method === "POST" && rest === "/deployments") return ok({});
@@ -111,8 +123,44 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
       return ok({ id: "cd1", ...call.json });
     }
     if (method === "GET" && path === "/zones/z1/workers/routes") return ok(routes);
+    if (method === "GET" && path === "/queues") {
+      const named = url.searchParams.get("name");
+      const all = [...queues].filter(([n]) => named === null || n === named).map(([queue_name, q]) => ({ queue_id: q.id, queue_name }));
+      const per = Number(url.searchParams.get("per_page") ?? 100);
+      const page = Number(url.searchParams.get("page") ?? 1);
+      const rows = all.slice((page - 1) * per, page * per);
+      const total = all.length + (named === null ? queueState.extra : 0);
+      return new Response(JSON.stringify({ success: true, errors: [], result: rows, result_info: { page, per_page: per, count: rows.length, total_count: total, total_pages: Math.max(1, Math.ceil(all.length / per)) } }), { status: 200 });
+    }
+    if (method === "POST" && path === "/queues") {
+      if (queues.has(call.json.queue_name)) return fail(409, 11009, "queue name already taken");
+      const id = `q-${++queueState.n}`;
+      queues.set(call.json.queue_name, { id, consumers: [], backlog: 0 });
+      return ok({ queue_id: id, queue_name: call.json.queue_name });
+    }
+    const Q = path.match(/^\/queues\/([^/]+)(\/consumers(?:\/([^/]+))?|\/metrics)?$/);
+    if (Q) {
+      const q = queueById(Q[1]!);
+      if (!q) return fail(404, 11000, "queue not found");
+      const [qname, qs] = q;
+      if (method === "GET" && Q[2] === "/metrics") return ok({ backlog_count: qs.backlog, backlog_bytes: qs.backlog * 100, oldest_message_timestamp_ms: qs.backlog ? 1 : 0 });
+      if (method === "GET" && Q[2] === "/consumers") return ok(qs.consumers.map((c) => ({ consumer_id: c.consumer_id, script: c.script, type: "worker", settings: c.settings })));
+      if (method === "POST" && Q[2] === "/consumers") {
+        if (qs.consumers.length) return fail(400, 11001, "queue already has a consumer");
+        qs.consumers.push({ consumer_id: `c-${qname}`, script: call.json.script_name, settings: call.json.settings });
+        return ok({});
+      }
+      if (method === "DELETE" && Q[3]) {
+        qs.consumers = qs.consumers.filter((c) => c.consumer_id !== Q[3]);
+        return ok({});
+      }
+      if (method === "DELETE" && !Q[2]) {
+        queues.delete(qname);
+        return ok({});
+      }
+    }
     // Nothing else provisioned (destroy looks for these).
-    if (method === "GET" && (path === "/queues" || path.startsWith("/vectorize/") || path.startsWith("/ai-search/") || path.startsWith("/autorag/"))) return ok([]);
+    if (method === "GET" && (path.startsWith("/vectorize/") || path.startsWith("/ai-search/") || path.startsWith("/autorag/"))) return ok([]);
     if (method === "GET" && path === "/access/organizations") return access.team ? ok({ auth_domain: access.team }) : fail(404, 12130, "no organization");
     if (method === "GET" && path === "/access/apps") return ok(access.apps);
     if (method === "POST" && path === "/access/apps") {
@@ -125,7 +173,7 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
   }) as typeof fetch;
   const client = new CfClient({ accountId: "acc", token: "t", fetch: fetchImpl, sleep: async () => {} });
   return {
-    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access,
+    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access, queues, queueState,
     get failSettings() { return state.failSettings; },
     set failSettings(v: boolean) { state.failSettings = v; },
   };

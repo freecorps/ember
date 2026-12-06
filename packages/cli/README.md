@@ -70,6 +70,23 @@ Both are script-level settings: they go up with a Script PUT, so a redeploy that
 request, and one whose Worker already has them is a plain code upload. Absent, Ember leaves whatever the Worker has
 (removing a key from `ember.json` does not reset it).
 
+## `ember.json`: job queues
+
+```jsonc
+{
+  "resources": { "actions": true },  // action jobs through Queues: ember deploy creates ember-<project>-<env>-actions + its consumer
+  "queues": { "partitions": 4 },     // 1–32, default 1; per environment too: "environments": { "prod": { "queues": { "partitions": 8 } } }
+  "environments": { "prod": {} }
+}
+```
+
+Each Cloudflare queue takes 5,000 messages/s and 250 concurrent consumers; `partitions` spreads action jobs (and
+external index deliveries) over that many queues, a shard always using the same one. Partition 0 is the `-actions` /
+`-indexing` queue it always was; the others are `-act-<i>` / `-idx-<i>`. `ember deploy` creates them and their
+consumers (a second deploy changes nothing) and refuses when the account's queue limit would be exceeded. Lowering it
+keeps the removed queues consumed until they drain; a later deploy deletes the empty ones. `ember destroy` deletes them
+all.
+
 ## MCP server
 
 `ember mcp` serves the project to coding agents (Claude Code, Cursor, any MCP client) over stdio:

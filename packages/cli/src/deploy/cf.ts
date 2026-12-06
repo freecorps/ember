@@ -11,6 +11,8 @@ export interface CfResponse<T = any> {
   result: T;
   errors: Array<{ code: number; message: string }>;
   messages?: unknown[];
+  /** Pagination of list endpoints (`page`, `per_page`, `count`, `total_count`, `total_pages`), when the API sends it. */
+  resultInfo?: { page?: number; per_page?: number; count?: number; total_count?: number; total_pages?: number };
 }
 
 export class CloudflareApiError extends Error {
@@ -97,7 +99,7 @@ export class CfClient {
       } catch {
         json = { success: false, errors: [{ code: 0, message: text.slice(0, 500) }] };
       }
-      return { status: res.status, success: !!json.success && res.ok, result: json.result, errors: json.errors ?? [], messages: json.messages };
+      return { status: res.status, success: !!json.success && res.ok, result: json.result, errors: json.errors ?? [], messages: json.messages, ...(json.result_info ? { resultInfo: json.result_info } : {}) };
     }
   }
 

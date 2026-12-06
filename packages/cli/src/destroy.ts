@@ -3,7 +3,8 @@
 // Order: the Worker first (detached from its queues — Cloudflare refuses to delete a queue consumer — then deleted
 // with its Durable Objects and their data, so nothing writes during the rest), then this
 // env's external index resources (Vectorize indexes by owner description, AI Search instances by the
-// `ember-<project>-<env>__` prefix, the indexing queue), then the files queue / notifications and bucket (the bucket
+// `ember-<project>-<env>__` prefix, the indexing queue), the action queues (`-actions` and every partition
+// `-act-<i>` / `-idx-<i>`, deploy/partitions.ts, found by name in the queue list), then the files queue / notifications and bucket (the bucket
 // only when it is empty: R2 refuses otherwise, and objects are not deleted here). Resources of other projects or
 // environments are never matched (see deploy/ai.ts). The account registry row is kept (history). Before any of that,
 // the Ember Dashboard (when it exists and knows this Worker) drops its service binding and its admin token for it.
@@ -18,6 +19,7 @@ import { detachQueueConsumer, findQueue, indexingQueueName, pruneAiResources } f
 import { clearAiState } from "./deploy/index.ts";
 import { filesBucketName, filesQueueName } from "./deploy/files.ts";
 import { deleteComponentQueues, loadComponentQueueState, saveComponentQueueState } from "./deploy/queues.ts";
+import { detachConsumer, envPartitionQueues } from "./deploy/partitions.ts";
 import { unlinkDashboard } from "./dashboard-link.ts";
 import { D1Registry, registryName } from "./registry.ts";
 
@@ -63,14 +65,21 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
 
   // Cloudflare refuses to delete a Worker that consumes a queue (measured): detach it from this env's queues first.
   const compQueues = loadComponentQueueState(project, env.name);
-  for (const name of [indexingQueueName(c.project, env.name), filesQueueName(c.project, env.name), `ember-${c.project}-${env.name}-actions`, ...compQueues]) {
+  for (const name of [indexingQueueName(c.project, env.name), filesQueueName(c.project, env.name), ...compQueues]) {
     await detachQueueConsumer(client, name, worker, log);
   }
+  // `-actions` and every queue partition of this env (whatever `queues.partitions` says now: a shrink may have left some).
+  const jobQueues = await envPartitionQueues(client, c.project, env.name);
+  for (const q of jobQueues) if (await detachConsumer(client, q.queue_id, worker)) log(`  detached ${worker} from queue ${q.queue_name}`);
   const w = await client.request("DELETE", `/workers/scripts/${worker}?force=true`);
   if (w.success) deleted.push(`worker ${worker}`);
   else if (w.status !== 404 && !w.errors.some((e) => e.code === 10007)) throw new Error(`DELETE worker ${worker}: ${w.errors.map((e) => e.message).join("; ")}`);
 
   deleted.push(...(await pruneAiResources(client, c.project, env.name, worker, null, log)));
+  for (const q of jobQueues) {
+    await client.call("DELETE", `/queues/${q.queue_id}`);
+    deleted.push(`queue ${q.queue_name}`);
+  }
   // Queues components owned (recorded by the deploys of this env).
   deleted.push(...(await deleteComponentQueues(client, worker, compQueues, log)));
   saveComponentQueueState(project, env.name, []);

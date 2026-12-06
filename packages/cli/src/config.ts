@@ -67,7 +67,23 @@ export interface EnvironmentConfig {
   limits?: WorkerLimits;
   /** Overrides the project's `placement`. */
   placement?: WorkerPlacement;
+  /** Overrides the project's `queues` (merged key by key). */
+  queues?: QueueSettings;
 }
+
+/**
+ * Job queues (ember.json `queues`). `partitions` (integer 1–32, default 1): how many action and indexing queues the
+ * environment gets. Partition 0 is today's `-actions` / `-indexing` queue (bindings `EMBER_ACTIONS` /
+ * `EMBER_INDEXING`); partition i ≥ 1 is `-act-<i>` / `-idx-<i>` (`EMBER_ACTIONS_<i>` / `EMBER_INDEXING_<i>`). A shard's
+ * jobs always go to one partition (`partitionOf(shard, partitions)`), so each queue's 5,000 msgs/s and 250 concurrent
+ * consumers add up. With 1 (or absent) nothing changes.
+ */
+export interface QueueSettings {
+  partitions?: number;
+}
+
+/** Bounds of `queues.partitions`. */
+export const QUEUE_PARTITIONS_MAX = 32;
 
 /**
  * Worker limits (ember.json `limits`). `cpuMs`: CPU time one invocation of the Worker may use, in ms (Cloudflare's
@@ -123,7 +139,8 @@ export interface EmberConfigFile {
   /**
    * Optional bindings. `files`: R2 bucket `ember-<project>-<env>` (EMBER_FILES) + queue `-files` + event
    * notifications, provisioned by `ember deploy`; `images`: Images binding (EMBER_IMAGES); `actions`: queue
-   * `ember-<project>-<env>-actions` (EMBER_ACTIONS); `browser`: Browser Rendering binding (EMBER_BROWSER, `ctx.browser`).
+   * `ember-<project>-<env>-actions` (EMBER_ACTIONS), created with its consumer by `ember deploy` (plus its partitions,
+   * `queues.partitions`); `browser`: Browser Rendering binding (EMBER_BROWSER, `ctx.browser`).
    */
   resources?: { files?: boolean; actions?: boolean; images?: boolean; browser?: boolean };
   auth?: AuthSettings;
@@ -139,6 +156,8 @@ export interface EmberConfigFile {
   limits?: WorkerLimits;
   /** `"smart"`: Smart Placement, applied by `ember deploy`; environments may override it. */
   placement?: WorkerPlacement;
+  /** Job queue partitions (`partitions`), applied by `ember deploy`; environments may override them. */
+  queues?: QueueSettings;
 }
 
 export interface Project {
@@ -258,14 +277,24 @@ export function validateConfig(raw: unknown, where = CONFIG_FILE): EmberConfigFi
   const checkPlacement = (p: unknown, at: string) => {
     if (p !== undefined && p !== "smart") fail(`${at} must be "smart" (Smart Placement) or absent`);
   };
+  const checkQueues = (q: unknown, at: string) => {
+    if (q === undefined) return;
+    if (!q || typeof q !== "object" || Array.isArray(q)) fail(`${at} must be an object { partitions? }`);
+    const o = q as Record<string, unknown>;
+    for (const k of Object.keys(o)) if (k !== "partitions") fail(`${at}.${k} is unknown (partitions)`);
+    if (o.partitions !== undefined && (typeof o.partitions !== "number" || !Number.isInteger(o.partitions) || o.partitions < 1 || o.partitions > QUEUE_PARTITIONS_MAX))
+      fail(`${at}.partitions must be an integer from 1 to ${QUEUE_PARTITIONS_MAX}`);
+  };
   checkLimits(c.limits, `"limits"`);
   checkPlacement(c.placement, `"placement"`);
+  checkQueues(c.queues, `"queues"`);
   for (const [name, e] of Object.entries(envs as object)) {
     if (!NAME.test(name)) fail(`environment "${name}" must match ${NAME}`);
     if (!e || typeof e !== "object") fail(`environment "${name}" must be an object`);
     checkAuth((e as EnvironmentConfig).auth, `environments.${name}.auth`);
     checkLimits((e as EnvironmentConfig).limits, `environments.${name}.limits`);
     checkPlacement((e as EnvironmentConfig).placement, `environments.${name}.placement`);
+    checkQueues((e as EnvironmentConfig).queues, `environments.${name}.queues`);
   }
   const worker = workerName(c.project as string, Object.keys(envs as object).sort((a, b) => b.length - a.length)[0]!);
   if (worker.length > 63) fail(`project + environment names are too long for a Worker name (${worker})`);
@@ -329,7 +358,7 @@ export const PREVIEW_PREFIX = "preview-";
 
 /**
  * The longest suffix `ember deploy` appends to `ember-<project>-<env>` for a resource of its own (queues `-files`,
- * `-actions`, `-indexing`): a preview's slug leaves room for it, so every derived name fits Cloudflare's 63 characters.
+ * `-actions`, `-indexing`, and the partitions `-act-<i>` / `-idx-<i>`, i ≤ 31): a preview's slug leaves room for it, so every derived name fits Cloudflare's 63 characters.
  * (Vectorize indexes and AI Search instances budget their own names; component queues add their install's suffix.)
  */
 export const RESOURCE_SUFFIX_MAX = "-indexing".length;
@@ -384,6 +413,11 @@ export function workerSettings(project: Project, env: string): { limits?: Worker
   const limits = { ...(project.config.limits ?? {}), ...(e?.limits ?? {}) };
   const placement = e?.placement ?? project.config.placement;
   return { ...(limits.cpuMs !== undefined ? { limits } : {}), ...(placement ? { placement } : {}) };
+}
+
+/** `queues.partitions` of an environment (the environment's value over the project's; default 1). */
+export function queuePartitions(project: Project, env: string): number {
+  return envConfig(project, env)?.queues?.partitions ?? project.config.queues?.partitions ?? 1;
 }
 
 /** Sets one top-level key of ember.json, keeping the user's key order and the rest of the file as parsed. */
