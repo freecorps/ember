@@ -158,6 +158,9 @@ describe("ember deploy (mocked Cloudflare API)", () => {
     expect(f({ compatibilityFlags: ["nodejs_als"] })).toEqual(["nodejs_als"]);
     // The project's own auth brings nodejs_compat, which has AsyncLocalStorage.
     expect(f({ compatibilityFlags: [], auth: true })).toEqual(["nodejs_compat"]);
+    // nodejs_compat_v2 is nodejs_compat: neither nodejs_als nor (with auth) a second nodejs_compat is added.
+    expect(f({ compatibilityFlags: ["nodejs_compat_v2"] })).toEqual(["nodejs_compat_v2"]);
+    expect(f({ compatibilityFlags: ["nodejs_compat_v2"], auth: true })).toEqual(["nodejs_compat_v2"]);
     expect(buildMetadata({ project: "p", env: "prod", compatibilityDate: "2026-10-01", provisionedClasses: [], compatibilityFlags: ["streams_enable_constructors"] }).metadata.compatibility_flags).toEqual(["streams_enable_constructors", "nodejs_als"]);
   });
 

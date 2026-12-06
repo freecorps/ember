@@ -249,8 +249,9 @@ export const NEW_MODULE_REGISTRY_DEFAULT_DATE = "2026-11-17";
 
 /**
  * The Worker's compatibility flags: ember.json `compatibilityFlags` (default `["nodejs_compat"]`), plus
- * - `nodejs_compat` with the project's own auth: Better Auth needs node:async_hooks & co. in the Auth DO;
- * - `nodejs_als` when neither it nor `nodejs_compat` is there: the runtime counts singleton RPCs per operation with
+ * - `nodejs_compat` with the project's own auth: Better Auth needs node:async_hooks & co. in the Auth DO (unless
+ *   `nodejs_compat_v2` is there, which is the same);
+ * - `nodejs_als` when neither it nor `nodejs_compat` / `nodejs_compat_v2` is there: the runtime counts singleton RPCs per operation with
  *   AsyncLocalStorage (PLAN D16, runtime singletons.ts; without it that count is off, nothing fails);
  * - `new_module_registry` for a split build (`splitModules`: chunks besides `index.js`) with a compatibility date
  *   before 2026-11-17 (later dates have it by default). The legacy registry compiles every uploaded module when an
@@ -274,8 +275,10 @@ export function compatibilityDay(date: string): number {
 
 export function workerCompatibilityFlags(i: { compatibilityDate: string; compatibilityFlags?: string[]; auth?: boolean; splitModules?: boolean }): string[] {
   const flags = [...(i.compatibilityFlags ?? ["nodejs_compat"])];
-  if (i.auth && !flags.includes("nodejs_compat")) flags.push("nodejs_compat");
-  if (!flags.includes("nodejs_compat") && !flags.includes("nodejs_als")) flags.push("nodejs_als");
+  // `nodejs_compat_v2` is nodejs_compat (and AsyncLocalStorage) under its older explicit name.
+  const nodeCompat = () => flags.includes("nodejs_compat") || flags.includes("nodejs_compat_v2");
+  if (i.auth && !nodeCompat()) flags.push("nodejs_compat");
+  if (!nodeCompat() && !flags.includes("nodejs_als")) flags.push("nodejs_als");
   const registryChosen = flags.includes("new_module_registry") || flags.includes("legacy_module_registry");
   if (i.splitModules && !registryChosen && compatibilityDay(i.compatibilityDate) < compatibilityDay(NEW_MODULE_REGISTRY_DEFAULT_DATE)) flags.push("new_module_registry");
   return flags;

@@ -278,7 +278,7 @@ describe("ember deploy: files resources (mocked)", () => {
   it("ember dev runs with the deploy's compatibility flags: nodejs_als when ember.json has neither it nor nodejs_compat", () => {
     const flagsOf = (compatibilityFlags: string[] | undefined) => {
       const p = { ...project, config: { ...project.config, ...(compatibilityFlags ? { compatibilityFlags } : {}) } };
-      const w = (miniflareOptions(p, prebuilt.build, { persist: false }) as any).workers[0];
+      const w = (miniflareOptions(p, prebuilt.build, { persist: false }) as unknown as { workers: Array<{ config?: { compatibilityFlags?: string[] }; compatibilityFlags?: string[] }> }).workers[0]!;
       return w.config?.compatibilityFlags ?? w.compatibilityFlags;
     };
     expect(flagsOf(undefined)).toEqual(["nodejs_compat"]);
