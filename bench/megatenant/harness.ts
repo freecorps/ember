@@ -12,8 +12,9 @@
 //      per create net of the idle rate, the marginal CPU between steps, and engine counters per create.
 // `mode: "mega"` is today's architecture (the one tenant in one shard, `org:mega`); `mode: "spread"` puts the same
 // rows in N small tenants (one shard each) for comparison. Server CPU is the workerd process tree's (./cpu.ts).
-// Every (client, shard) pair a measured window uses is connected before it opens, and a socket opened inside one makes
-// the run invalid (a cold connect would be measured). A run is valid only with no error anywhere, every patch
+// Every (client, shard) pair a measured window uses has its WebSocket open (`ready`) before it opens, and a WebSocket
+// opened inside one makes the run invalid (a cold connect would be measured; HTTP keep-alive connections are not
+// counted). A run is valid only with no error anywhere, every patch
 // delivered, no socket opened in a measured window and the engine counters consistent (no shard restarted between two
 // samples): `result.valid`, and `result.invalid` says why not. Operations are drawn per arrival (`workloadPlan`), so
 // the same seed sends the same operations whatever the timing.
@@ -340,7 +341,8 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     const url = u.href.replace(/\/$/, "");
     const server = workerdPids(process.pid);
     log(`[${mode}] worker ${Math.round(build.code.length / 1024)} KiB built in ${buildMs} ms; serving ${url} (workerd pids ${server.join(",") || "none found"})`);
-    // Every socket any client opens is counted: a measured window must open none (see `sampler`).
+    // Every WebSocket any client opens is counted: a measured window must open none (see `sampler`). HTTP keep-alive
+    // connections (the one-shot queries) are not counted.
     let socketOpens = 0;
     const socketsIn: Record<string, number> = {};
     // The runtime's WebSocket is what the client uses by default; its DOM typing is wider than `WebSocketLike`.
@@ -348,8 +350,10 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
       socketOpens++;
       return new WebSocket(u);
     } as unknown as WebSocketConstructor;
+    // `httpFirst: false`: a subscription's first result comes over its socket, so a warm-up that has it has the socket
+    // open (with `httpFirst`, the first result can come over HTTP while the socket is still opening).
     const client = () => {
-      const c = new EmberClient({ url, connectivity: null, idleTimeoutMs: 600_000, WebSocket: CountingWebSocket });
+      const c = new EmberClient({ url, connectivity: null, idleTimeoutMs: 600_000, httpFirst: false, WebSocket: CountingWebSocket });
       clients.push(c);
       return c;
     };
@@ -433,10 +437,10 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     };
     const summaryRef = unsafeRef<"query">("dashboard:summary");
     /**
-     * A first call per (client, shard) pair on the transport it will use, before a measured window: every socket the
+     * A first call per (client, shard) pair on the transport it will use, before a measured window: every WebSocket the
      * window uses is open before it starts (no cold connect in it; `sampler` checks). A one-shot query does not open a
-     * socket (without one it goes over HTTP), so "ws" subscribes until the first result: the socket then stays open
-     * (`idleTimeoutMs`) for the window's mutations. Clients warm in parallel, each walking the shards in turn (a burst
+     * socket (without one it goes over HTTP), so "ws" subscribes until the first result and the shard's connection
+     * state is `open` (`ready` received): the socket then stays open (`idleTimeoutMs`) for the window's mutations. Clients warm in parallel, each walking the shards in turn (a burst
      * of every pair at once made Bun's fetch drop pooled connections), and a failed warm-up call is retried: it is
      * not measured.
      */
@@ -444,15 +448,33 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
       if (transport === "http") return c.query(summaryRef, {}, { shard, transport: "http" });
       return new Promise<void>((resolve, reject) => {
         let done = false;
+        let result = false;
         let off: (() => void) | undefined;
+        let offState: (() => void) | undefined;
+        const finish = (e?: Error) => {
+          if (done) return;
+          done = true;
+          queueMicrotask(() => {
+            off?.();
+            offState?.();
+          });
+          if (e) reject(e);
+          else resolve();
+        };
+        const check = () => {
+          if (result && c.connectionState().shards[shard] === "open") finish();
+        };
+        offState = c.onConnectionStateChange(check);
         off = c.subscribe(summaryRef, {}, { shard }, (s) => {
           if (done || (s.status !== "success" && s.status !== "error")) return;
-          done = true;
-          queueMicrotask(() => off?.());
-          if (s.status === "success") resolve();
-          else reject(new Error(`warm-up subscription on ${shard} failed: ${String((s as { error?: { message?: string } }).error?.message ?? "error")}`));
+          if (s.status === "error") return finish(new Error(`warm-up subscription on ${shard} failed: ${String((s as { error?: { message?: string } }).error?.message ?? "error")}`));
+          result = true;
+          check();
         });
-        if (done) off();
+        if (done) {
+          off();
+          offState();
+        }
       });
     };
     const warm = (cs: EmberClient[], transport: "http" | "ws") =>
@@ -540,6 +562,8 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
       if (diff) throw new Error(`import check: dashboard of ${t.shard}: ${diff}`);
       verified.dashboards++;
     }
+    // The loader is done: closed now, so its socket's idle close cannot land in a later window.
+    loader.close();
     const importResult: HarnessResult["import"] = {
       rows: loaded,
       batches,
@@ -594,6 +618,8 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     const watchers = new Map<string, number>();
     const arrivals = new Map<string, number[]>();
     const subs: Array<() => void> = [];
+    /** Every client of the mix, closed after it (the idle window and the steps run with their own clients only). */
+    const mixClients: EmberClient[] = [];
     const subErrors = { n: 0, first: [] as string[] };
     const boardRef = unsafeRef<"query">("orders:board");
     let ready = 0;
@@ -606,6 +632,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
         const { tenant, board } = watched[i % watched.length]!;
         watchers.set(boardKey(tenant, board), (watchers.get(boardKey(tenant, board)) ?? 0) + 1);
         const c = client();
+        mixClients.push(c);
         const seen = new Set<string>();
         return new Promise<void>((resolve) => {
           let first = true;
@@ -655,6 +682,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     const posters = Array.from({ length: 2 }, () => client());
     const readers = Array.from({ length: 2 }, () => client());
     const dashes = Array.from({ length: 1 }, () => client());
+    mixClients.push(...writers, ...posters, ...readers, ...dashes);
     await Promise.all([warm([...writers, ...posters], "ws"), warm([...readers, ...dashes], "http")]);
     const postRef = unsafeRef<"mutation">("invoices:post");
     const statusRef = unsafeRef<"query">("orders:byStatus");
@@ -744,6 +772,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     }
     subs.forEach((off) => off());
     const mixCounters = await mixSampler.stop();
+    mixClients.forEach((c) => c.close());
     if (mixCounters && mixCounters.rowsWritten < orderCreate.ok + posted) invalid.push(`mix: ${mixCounters.rowsWritten} DO rows written for ${orderCreate.ok + posted} writes (counters lost)`);
     const mixResult: HarnessResult["mix"] = {
       seconds: +mixSeconds.toFixed(2),
