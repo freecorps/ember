@@ -1,7 +1,9 @@
 // Smoke test of the megatenant harness at a tiny SCALE (~20k rows, both modes, a few seconds per phase): the app
 // builds, the synthetic data loads through the loader mutation with its own ids and reads back equal to the
-// generator's (spot checks + every dashboard), and every phase runs valid: no error, every patch delivered, no shard
-// restart. The baseline itself (SCALE 0.001) is `bun run bench` (docs/PERFORMANCE.md).
+// generator's (spot checks + every dashboard), and every phase runs valid: no error, every patch delivered, no socket
+// opened inside a measured window (spread: every client is connected to every shard first), no shard restart. A
+// subscriber setup that times out fails the run. The baseline itself (SCALE 0.001) is `bun run bench`
+// (docs/PERFORMANCE.md).
 
 import { createWriteStream, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -41,7 +43,12 @@ describe("megatenant harness", () => {
       expect(r.import.counters!.rowsWritten).toBeGreaterThanOrEqual(r.import.rows);
       expect(r.import.counters!.sql.insert[0]).toBeGreaterThan(0);
       // Unknown CPU is null, never 0.
-      if (r.import.serverCpuUsPerRow !== null) expect(r.import.serverCpuUsPerRow).toBeGreaterThan(0);
+      if (r.import.processCpuUsPerRow !== null) expect(r.import.processCpuUsPerRow).toBeGreaterThan(0);
+      // Sockets were opened (the counter works), none inside a measured window.
+      expect(r.socketsOpened).toBeGreaterThan(0);
+      expect(Object.keys(r.socketOpens)).toEqual(["import", "mix", "idle", ...r.steps.map((s) => `step ${s.targetPerSecond}/s`)]);
+      expect(Object.values(r.socketOpens).every((n) => n === 0)).toBe(true);
+      expect(r.idle.seconds).toBeGreaterThan(0.9);
       for (const x of [r.mix.orderCreate, r.mix.invoicePost, r.mix.listPage, r.mix.dashboard]) {
         expect(x.errors, x.firstErrors.join("; ")).toBe(0);
         expect(x.ok).toBeGreaterThan(0);
@@ -54,8 +61,15 @@ describe("megatenant harness", () => {
       expect(subs.delivered).toBe(subs.expected);
       expect(subs.boards * subs.watchersPerBoard).toBe(subs.count);
       for (const s of r.steps) expect([s.errors, s.ok > 0]).toEqual([0, true]);
+      expect(r.steps[0]!.marginalCpuUsPerOp).toBeNull();
     });
   }
+
+  it("a subscriber setup that times out fails the run with a clear error", async () => {
+    await expect(
+      runHarness({ scale: SCALE / 4, mode: "mega", mixMs: 500, mixRates: { create: 5, post: 2, list: 2, dashboard: 1 }, stepRates: [5], stepMs: 300, subscribers: 4, watchersPerBoard: 2, spotChecks: 1, subscribeTimeoutMs: 1, log: () => {} }),
+    ).rejects.toThrow(/mix: subscriber setup timed out after 0\.001 s \(\d+ of 4 had their first result\)/);
+  });
 
   it("the same data as an `ember export` ZIP reads back with the CLI's reader", async () => {
     const { data } = megatenantData({ scale: SCALE / 10, mode: "spread", tenants: 2, idsEnd: Date.UTC(2026, 0, 1) });

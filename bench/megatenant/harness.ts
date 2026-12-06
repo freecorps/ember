@@ -7,31 +7,37 @@
 //   2. mix (OPEN LOOP: a fixed arrival rate per operation, latency from each request's intended send time): order
 //      create with ~15 lines + stock reserve, invoice post, `paginate` pages on indexes, dashboard aggregates, and
 //      reactive subscribers on shared boards (patch latency, delivered / expected);
-//   3. step load (open loop): order creates at rising target rates: achieved rate, latency, saturation, server CPU
-//      and engine counters per create.
+//   3. an idle window (the same counter polling, no load, one step's duration): the server's background CPU rate;
+//   4. step load (open loop): order creates at rising target rates: achieved rate, latency, saturation, server CPU
+//      per create net of the idle rate, the marginal CPU between steps, and engine counters per create.
 // `mode: "mega"` is today's architecture (the one tenant in one shard, `org:mega`); `mode: "spread"` puts the same
 // rows in N small tenants (one shard each) for comparison. Server CPU is the workerd process tree's (./cpu.ts).
-// A run is valid only with no error anywhere, every patch delivered and the engine counters consistent (no shard
-// restarted between two samples): `result.valid`, and `result.invalid` says why not.
+// Every (client, shard) pair a measured window uses is connected before it opens, and a socket opened inside one makes
+// the run invalid (a cold connect would be measured). A run is valid only with no error anywhere, every patch
+// delivered, no socket opened in a measured window and the engine counters consistent (no shard restarted between two
+// samples): `result.valid`, and `result.invalid` says why not. Operations are drawn per arrival (`workloadPlan`), so
+// the same seed sends the same operations whatever the timing.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { cpus, loadavg, release, totalmem, type as osType } from "node:os";
 import { join } from "node:path";
 import { buildWorker, codegen, loadProject, startLocal } from "@freecorps/ember-cli";
-import { EmberClient } from "@freecorps/ember-client";
+import { EmberClient, type WebSocketConstructor } from "@freecorps/ember-client";
 import { unsafeRef } from "@freecorps/ember-server";
 import { encodeJsonStable } from "@freecorps/ember-values";
 import { loaderBatches, type SyntheticConfig, type SyntheticData } from "@freecorps/ember-testing/synthetic";
 import { cpuMeter, workerdPids } from "./cpu.ts";
 import type schema from "./ember/schema.ts";
 import { BOARDS, boardName, DEFAULT_SEED, idsEndFor, megatenantData, type Mode } from "./shape.ts";
-import { latency, type Latency } from "./stats.ts";
-import { openLoop, workloadRng, type OpenLoopResult } from "./workload.ts";
+import { cpuPerOp, latency, marginalCpuUs, type Latency } from "./stats.ts";
+import { markRelativeSaturation, openLoop, workloadPlan, workloadRng, type CreateOp, type OpenLoopResult } from "./workload.ts";
 
 export const BENCH_DIR = import.meta.dirname;
 const ADMIN_TOKEN = "megatenant-bench-admin";
 /** Engine counters are sampled this often in every measured window (see `sampler`). */
 const INSPECT_POLL_MS = 1_000;
+/** Subscribers must all have their first result within this (else the run throws, and run.ts records it as invalid). */
+const SUBSCRIBE_TIMEOUT_MS = 30_000;
 
 /** Target arrivals per second of each mix operation (open loop). */
 export interface MixRates {
@@ -71,6 +77,8 @@ export interface HarnessOptions {
   lines?: number;
   /** Spot checks after the import (default 10). */
   spotChecks?: number;
+  /** How long the mix's subscribers may take to get their first result before the run throws (default 30 s). */
+  subscribeTimeoutMs?: number;
   /** DO storage directory (default `.tmp/state-<mode>` here), emptied first and removed at the end unless `keepState`. */
   stateDir?: string;
   keepState?: boolean;
@@ -115,7 +123,8 @@ export interface HarnessResult {
     rowsPerSecond: number;
     /** Closed loop: `loadWindow` batches in flight. */
     batchMs: Latency;
-    serverCpuUsPerRow: number | null;
+    /** Process CPU ÷ rows: the server processes' CPU over the import (background included). */
+    processCpuUsPerRow: number | null;
     serverCpuPct: number | null;
     clientCpuPct: number;
     counters: CounterDelta | null;
@@ -148,7 +157,27 @@ export interface HarnessResult {
     clientCpuPct: number;
     counters: CounterDelta | null;
   };
-  steps: Array<OpenLoopResult & { serverCpuUsPerOp: number | null; serverCpuPct: number | null; clientCpuPct: number; counters: CounterDelta | null; rowsWrittenPerOp: number | null; createsPerBatch: number | null }>;
+  /** The idle window: the same counter polling, no load, `stepMs` long (after the mix, before the steps). */
+  idle: { seconds: number; serverCpuSeconds: number | null; serverCpuPct: number | null; clientCpuPct: number; counters: CounterDelta | null };
+  steps: Array<
+    OpenLoopResult & {
+      /** Process CPU ÷ creates (background included). */
+      processCpuUsPerOp: number | null;
+      /** (Window CPU − the idle rate × the window's wall time) ÷ creates. */
+      netCpuUsPerOp: number | null;
+      /** CPU per extra create from the previous step (null for the first): the rise in CPU rate ÷ the rise in create rate. */
+      marginalCpuUsPerOp: number | null;
+      serverCpuPct: number | null;
+      clientCpuPct: number;
+      counters: CounterDelta | null;
+      rowsWrittenPerOp: number | null;
+      createsPerBatch: number | null;
+    }
+  >;
+  /** Sockets opened inside each measured window (all 0 in a valid run: the clients are connected before it opens). */
+  socketOpens: Record<string, number>;
+  /** Sockets the run's clients opened in all (what the per-window counts are taken from). */
+  socketsOpened: number;
   totalSeconds: number;
   machine: { cpu: string | undefined; cpus: number; memGiB: number; os: string; loadavgBefore: number[]; runtime: string; workerd: string | null; miniflare: string | null };
 }
@@ -292,6 +321,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     maxInFlight,
     lines,
     spotChecks: o.spotChecks ?? 10,
+    subscribeTimeoutMs: o.subscribeTimeoutMs ?? SUBSCRIBE_TIMEOUT_MS,
     inspectPollMs: INSPECT_POLL_MS,
   };
   const invalid: string[] = [];
@@ -310,8 +340,16 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     const url = u.href.replace(/\/$/, "");
     const server = workerdPids(process.pid);
     log(`[${mode}] worker ${Math.round(build.code.length / 1024)} KiB built in ${buildMs} ms; serving ${url} (workerd pids ${server.join(",") || "none found"})`);
+    // Every socket any client opens is counted: a measured window must open none (see `sampler`).
+    let socketOpens = 0;
+    const socketsIn: Record<string, number> = {};
+    // The runtime's WebSocket is what the client uses by default; its DOM typing is wider than `WebSocketLike`.
+    const CountingWebSocket = function (u: string) {
+      socketOpens++;
+      return new WebSocket(u);
+    } as unknown as WebSocketConstructor;
     const client = () => {
-      const c = new EmberClient({ url, connectivity: null, idleTimeoutMs: 600_000 });
+      const c = new EmberClient({ url, connectivity: null, idleTimeoutMs: 600_000, WebSocket: CountingWebSocket });
       clients.push(c);
       return c;
     };
@@ -338,11 +376,24 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
      * The counters over a window, sampled every `INSPECT_POLL_MS` and summed per interval. The polling also keeps an
      * idle shard's instance alive (workerd evicts an idle Durable Object, and its counters start again from 0), so a
      * restart seen here is a real one: the run is not valid. The polls' own reads are in the counters (a few statements
-     * per shard per second).
+     * per shard per second). It also counts the sockets opened in the window: any is a cold connect, and the run is
+     * not valid.
      */
     const sampler = async (phase: string) => {
+      const opens0 = socketOpens;
+      const sockets = () => {
+        const n = (socketsIn[phase] = socketOpens - opens0);
+        if (n) invalid.push(`${phase}: ${n} socket(s) opened inside the measured window (a cold connect)`);
+      };
       let prev = await counters(shards);
-      if (!prev) return { stop: async () => null };
+      if (!prev) {
+        return {
+          stop: async () => {
+            sockets();
+            return null;
+          },
+        };
+      }
       const delta = zeroDelta();
       const restarted = new Set<string>();
       let busy: Promise<void> | null = null;
@@ -360,6 +411,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
           clearInterval(timer);
           await busy;
           await tick();
+          sockets();
           if (restarted.size) invalid.push(`${phase}: shard instance restarted (a counter went backwards) in ${[...restarted].join(", ")}`);
           return delta;
         },
@@ -380,8 +432,32 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
       }
     };
     const summaryRef = unsafeRef<"query">("dashboard:summary");
-    /** A first call per client on the transport it will use, before a measured window (no cold connect in it). */
-    const warm = (cs: EmberClient[], shard: string, transport: "http" | "ws") => Promise.all(cs.map((c) => c.query(summaryRef, {}, transport === "http" ? { shard, transport: "http" } : { shard })));
+    /**
+     * A first call per (client, shard) pair on the transport it will use, before a measured window: every socket the
+     * window uses is open before it starts (no cold connect in it; `sampler` checks). A one-shot query does not open a
+     * socket (without one it goes over HTTP), so "ws" subscribes until the first result: the socket then stays open
+     * (`idleTimeoutMs`) for the window's mutations.
+     */
+    const warm = (cs: EmberClient[], transport: "http" | "ws") =>
+      Promise.all(
+        cs.flatMap((c) =>
+          shards.map((shard) => {
+            if (transport === "http") return c.query(summaryRef, {}, { shard, transport: "http" });
+            return new Promise<void>((resolve, reject) => {
+              let done = false;
+              let off: (() => void) | undefined;
+              off = c.subscribe(summaryRef, {}, { shard }, (s) => {
+                if (done || (s.status !== "success" && s.status !== "error")) return;
+                done = true;
+                queueMicrotask(() => off?.());
+                if (s.status === "success") resolve();
+                else reject(new Error(`warm-up subscription on ${shard} failed: ${String((s as { error?: { message?: string } }).error?.message ?? "error")}`));
+              });
+              if (done) off();
+            });
+          }),
+        ),
+      );
 
     // ---------------------------------------------------------------- phase 1: import
     const { data, config } = megatenantData({ scale, mode, ...(o.tenants !== undefined ? { tenants: o.tenants } : {}), idsEnd, seed });
@@ -392,7 +468,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     const loadRef = unsafeRef<"mutation">("load:batch");
     // Wake every shard first (DDL on first wake is not import time).
     await Promise.all(shards.map((s) => loader.query(summaryRef, {}, { shard: s, transport: "http" })));
-    await warm([loader], shards[0]!, "ws");
+    await warm([loader], "ws");
     const importSampler = await sampler("import");
     const batchLat: number[] = [];
     let loaded = 0;
@@ -456,7 +532,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
       seconds: +importSeconds.toFixed(2),
       rowsPerSecond: Math.round(loaded / importSeconds),
       batchMs: latency(batchLat),
-      serverCpuUsPerRow: importCpu.cpu === null ? null : Math.round((importCpu.cpu * 1e6) / loaded),
+      processCpuUsPerRow: cpuPerOp(importCpu, loaded, null).processUs,
       serverCpuPct: importCpu.pct,
       clientCpuPct: importCpu.clientPct,
       counters: importCounters,
@@ -468,20 +544,28 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     log(`[${mode}] import: ${JSON.stringify(importResult)}`);
 
     // ---------------------------------------------------------------- workload helpers
-    // Uniform picks (an assumption: shape.ts) from the generator's PRNG.
-    const rng = workloadRng(seed);
-    const pickTenant = () => rng.int(0, data.tenants.length - 1);
+    // Every arrival's operation is a pure function of (seed, stream, arrival) (workload.ts): uniform picks (an
+    // assumption: shape.ts) from the generator's PRNG.
+    const ops = workloadPlan(
+      seed,
+      {
+        tenants: data.tenants.length,
+        boards: BOARDS,
+        lines,
+        customers: (t) => data.count("customers", t),
+        products: (t) => data.count("products", t),
+        orders: (t) => data.count("orders", t),
+        invoices: (t) => data.count("invoices", t),
+      },
+      mixRates,
+    );
     const createRef = unsafeRef<"mutation">("orders:create");
-    const orderArgs = (tenant: number, board: number) => {
-      const nc = data.count("customers", tenant);
-      const np = data.count("products", tenant);
-      return {
-        customerId: data.id("customers", tenant, rng.int(0, nc - 1)),
-        board: boardName(board),
-        lines: Array.from({ length: lines }, () => ({ productId: data.id("products", tenant, rng.int(0, np - 1)), qty: rng.int(1, 5) })),
-        actor: `user-${rng.int(0, 49)}`,
-      };
-    };
+    const orderArgs = (op: CreateOp) => ({
+      customerId: data.id("customers", op.tenant, op.customer),
+      board: boardName(op.board),
+      lines: op.lines.map((l) => ({ productId: data.id("products", op.tenant, l.product), qty: l.qty })),
+      actor: op.actor,
+    });
     const rr = <T>(xs: T[]) => {
       let i = 0;
       return () => xs[i++ % xs.length]!;
@@ -498,14 +582,23 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     const subs: Array<() => void> = [];
     const subErrors = { n: 0, first: [] as string[] };
     const boardRef = unsafeRef<"query">("orders:board");
-    await Promise.all(
+    let ready = 0;
+    let setupTimer: ReturnType<typeof setTimeout> | undefined;
+    const setupTimeout = new Promise<never>((_, reject) => {
+      setupTimer = setTimeout(() => reject(new Error(`mix: subscriber setup timed out after ${options.subscribeTimeoutMs / 1000} s (${ready} of ${subscriberCount} had their first result)`)), options.subscribeTimeoutMs);
+    });
+    const subscribed = Promise.all(
       Array.from({ length: subscriberCount }, (_, i) => {
         const { tenant, board } = watched[i % watched.length]!;
         watchers.set(boardKey(tenant, board), (watchers.get(boardKey(tenant, board)) ?? 0) + 1);
         const c = client();
         const seen = new Set<string>();
-        return new Promise<void>((ready) => {
+        return new Promise<void>((resolve) => {
           let first = true;
+          const isReady = () => {
+            ready++;
+            resolve();
+          };
           subs.push(
             c.subscribe(boardRef, { board: boardName(board) }, { shard: data.tenants[tenant]!.shard }, (s) => {
               if (s.status === "error") {
@@ -513,7 +606,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
                 if (subErrors.first.length < 3) subErrors.first.push(String((s as { error?: { message?: string } }).error?.message ?? "subscription error").slice(0, 200));
                 if (first) {
                   first = false;
-                  ready();
+                  isReady();
                 }
                 return;
               }
@@ -526,26 +619,32 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
               }
               if (first) {
                 first = false;
-                ready();
+                isReady();
               }
             }),
           );
         });
       }),
     );
+    try {
+      await Promise.race([subscribed, setupTimeout]);
+    } finally {
+      clearTimeout(setupTimer);
+    }
     log(`[${mode}] ${subscriberCount} subscribers on ${watchers.size} boards (${watchersPerBoard} per board)`);
     const created: Array<{ id: string; key: string; due: number }> = [];
-    const toInvoice: Array<{ tenant: number; id: string }> = [];
+    /** Create arrival i's order id (null when it failed), for the post that bills it (`workloadPlan.post`). */
+    const createdIds: Array<Promise<string | null>> = [];
+    /** List arrival i's result, for the arrival that reads its next page. */
+    const listResults: Array<Promise<{ continueCursor: string; isDone: boolean } | null>> = [];
     const writers = Array.from({ length: 4 }, () => client());
     const posters = Array.from({ length: 2 }, () => client());
     const readers = Array.from({ length: 2 }, () => client());
     const dashes = Array.from({ length: 1 }, () => client());
-    await Promise.all([warm([...writers, ...posters], shards[0]!, "ws"), warm([...readers, ...dashes], shards[0]!, "http")]);
+    await Promise.all([warm([...writers, ...posters], "ws"), warm([...readers, ...dashes], "http")]);
     const postRef = unsafeRef<"mutation">("invoices:post");
     const statusRef = unsafeRef<"query">("orders:byStatus");
     const invByCustomer = unsafeRef<"query">("invoices:byCustomer");
-    const statuses = ["open", "reserved", "invoiced", "shipped", "cancelled"] as const;
-    const cursors: Array<{ shard: string; status: string; cursor: string }> = [];
     let posted = 0;
     let skipped = 0;
     const writer = rr(writers);
@@ -562,27 +661,31 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
         rate: mixRates.create,
         ms: mixMs,
         maxInFlight,
-        fire: async () => {
-          const tenant = pickTenant();
-          const board = rng.int(0, BOARDS - 1);
-          const due = now();
-          const id = (await writer().mutation(createRef, orderArgs(tenant, board), { shard: data.tenants[tenant]!.shard })) as string;
-          created.push({ id, key: boardKey(tenant, board), due });
-          toInvoice.push({ tenant, id });
+        fire: (i, due) => {
+          const op = ops.create(i);
+          // Patch latency runs from the intended send time, as the create's own latency does.
+          const p = writer()
+            .mutation(createRef, orderArgs(op), { shard: data.tenants[op.tenant]!.shard })
+            .then((id) => {
+              created.push({ id: id as string, key: boardKey(op.tenant, op.board), due });
+              return id as string;
+            });
+          createdIds[i] = p.catch(() => null);
+          return p;
         },
       }),
       openLoop({
         rate: mixRates.post,
         ms: mixMs,
         maxInFlight,
-        fire: async () => {
-          // Orders created in this run first; otherwise a seed order the import did not invoice.
-          const next = toInvoice.shift();
-          const tenant = next?.tenant ?? pickTenant();
-          const n = data.count("orders", tenant);
-          const invoiced = data.count("invoices", tenant);
-          const orderId = next?.id ?? data.id("orders", tenant, rng.int(Math.min(invoiced, n - 1), n - 1));
-          if (await poster().mutation(postRef, { orderId, actor: "poster" }, { shard: data.tenants[tenant]!.shard })) posted++;
+        fire: async (i) => {
+          // The order created POST_LAG_S earlier in the create stream's schedule (waiting for it if it is still in
+          // flight); a seed order the import did not invoice when there is none (the window's first second, or a
+          // create that was not sent or failed).
+          const op = ops.post(i);
+          const id = op.create === null ? null : await (createdIds[op.create] ?? null);
+          const orderId = id ?? data.id("orders", op.tenant, op.order);
+          if (await poster().mutation(postRef, { orderId, actor: "poster" }, { shard: data.tenants[op.tenant]!.shard })) posted++;
           else skipped++;
         },
       }),
@@ -591,21 +694,22 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
         ms: mixMs,
         maxInFlight,
         fire: async (i) => {
-          // A page of a status list (the next page of an earlier one when there is one), or one customer's invoices.
-          if (i % 3 === 2) {
-            const tenant = pickTenant();
-            const customerId = data.id("customers", tenant, rng.int(0, data.count("customers", tenant) - 1));
-            await reader().query(invByCustomer, { customerId, paginationOpts: { numItems: 50, cursor: null } }, { shard: data.tenants[tenant]!.shard, transport: "http" });
+          // A status list's first page, the next page of the previous arrival's list (its first page again when that
+          // one was the last or failed), or one customer's invoices.
+          const op = ops.list(i);
+          if (op.kind === "invoices") {
+            const customerId = data.id("customers", op.tenant, op.customer);
+            await reader().query(invByCustomer, { customerId, paginationOpts: { numItems: 50, cursor: null } }, { shard: data.tenants[op.tenant]!.shard, transport: "http" });
             return;
           }
-          const prev = i % 3 === 1 ? cursors.shift() : undefined;
-          const shard = prev?.shard ?? data.tenants[pickTenant()]!.shard;
-          const status = prev?.status ?? statuses[rng.int(0, statuses.length - 1)]!;
-          const r = (await reader().query(statusRef, { status, paginationOpts: { numItems: 50, cursor: prev?.cursor ?? null } }, { shard, transport: "http" })) as { continueCursor: string; isDone: boolean };
-          if (!r.isDone && cursors.length < 100) cursors.push({ shard, status, cursor: r.continueCursor });
+          const prev = op.continues === null ? null : await (listResults[op.continues] ?? null);
+          const cursor = prev && !prev.isDone ? prev.continueCursor : null;
+          const p = reader().query(statusRef, { status: op.status, paginationOpts: { numItems: 50, cursor } }, { shard: data.tenants[op.tenant]!.shard, transport: "http" }) as Promise<{ continueCursor: string; isDone: boolean }>;
+          listResults[i] = p.catch(() => null);
+          await p;
         },
       }),
-      openLoop({ rate: mixRates.dashboard, ms: mixMs, maxInFlight, fire: () => dash().query(summaryRef, {}, { shard: data.tenants[pickTenant()]!.shard, transport: "http" }) }),
+      openLoop({ rate: mixRates.dashboard, ms: mixMs, maxInFlight, fire: (i) => dash().query(summaryRef, {}, { shard: data.tenants[ops.dashboard(i).tenant]!.shard, transport: "http" }) }),
     ]);
     const mixSeconds = (now() - m0) / 1000;
     const mixCpu = cpu2();
@@ -646,38 +750,56 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     if (subErrors.n) invalid.push(`mix: ${subErrors.n} subscription errors (${subErrors.first.join("; ")})`);
     if (delivered !== expected) invalid.push(`mix: ${delivered} patches delivered, ${expected} expected`);
 
-    // ---------------------------------------------------------------- phase 3: step load (open loop, order create)
-    const steps: HarnessResult["steps"] = [];
+    // ---------------------------------------------------------------- phase 3: idle window
+    // The same polling as every measured window, no load, one step's duration: the server's background CPU rate,
+    // subtracted from each step's CPU (`netCpuUsPerOp`).
     const stepClients = Array.from({ length: 8 }, () => client());
     const stepClient = rr(stepClients);
-    for (const rate of stepRates) {
-      await warm(stepClients, shards[0]!, "ws");
+    await warm(stepClients, "ws");
+    const idleSampler = await sampler("idle");
+    const idleMeter = cpuMeter(server);
+    await sleep(options.stepMs);
+    const idleCpu = idleMeter();
+    const idle: HarnessResult["idle"] = { seconds: +idleCpu.wall.toFixed(2), serverCpuSeconds: idleCpu.cpu, serverCpuPct: idleCpu.pct, clientCpuPct: idleCpu.clientPct, counters: await idleSampler.stop() };
+    log(`[${mode}] idle: ${JSON.stringify(idle)}`);
+
+    // ---------------------------------------------------------------- phase 4: step load (open loop, order create)
+    const steps: HarnessResult["steps"] = [];
+    let prevStep: { w: typeof idleCpu; ops: number } | null = null;
+    for (const [k, rate] of stepRates.entries()) {
+      await warm(stepClients, "ws");
       const stepSampler = await sampler(`step ${rate}/s`);
       const cpu = cpuMeter(server);
       const r = await openLoop({
         rate,
         ms: options.stepMs,
         maxInFlight,
-        fire: () => {
-          const tenant = pickTenant();
-          return stepClient().mutation(createRef, orderArgs(tenant, rng.int(0, BOARDS - 1)), { shard: data.tenants[tenant]!.shard });
+        fire: (i) => {
+          const op = ops.step(k, i);
+          return stepClient().mutation(createRef, orderArgs(op), { shard: data.tenants[op.tenant]!.shard });
         },
       });
       const c = cpu();
       const delta = await stepSampler.stop();
+      const perOp = cpuPerOp(c, r.ok, idleCpu);
       const step = {
         ...r,
-        serverCpuUsPerOp: c.cpu !== null && r.ok ? Math.round((c.cpu * 1e6) / r.ok) : null,
+        processCpuUsPerOp: perOp.processUs,
+        netCpuUsPerOp: perOp.netUs,
+        marginalCpuUsPerOp: prevStep ? marginalCpuUs(prevStep, { w: c, ops: r.ok }) : null,
         serverCpuPct: c.pct,
         clientCpuPct: c.clientPct,
         counters: delta,
         rowsWrittenPerOp: delta && r.ok ? +(delta.rowsWritten / r.ok).toFixed(1) : null,
         createsPerBatch: delta && delta.batches ? +(r.ok / delta.batches).toFixed(2) : null,
       };
+      prevStep = { w: c, ops: r.ok };
       steps.push(step);
       if (r.errors) invalid.push(`step ${rate}/s: ${r.errors} errors (${r.firstErrors.join("; ")})`);
       log(`[${mode}] step ${rate}/s: ${JSON.stringify(step)}`);
     }
+    // The relative criterion needs every step (workload.ts); it can only add saturation reasons.
+    markRelativeSaturation(steps);
 
     return {
       valid: invalid.length === 0,
@@ -694,7 +816,10 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
       build: { ms: buildMs, workerBytes: build.code.length },
       import: importResult,
       mix: mixResult,
+      idle,
       steps,
+      socketOpens: socketsIn,
+      socketsOpened: socketOpens,
       totalSeconds: Math.round((now() - t0) / 1000),
       machine: {
         cpu: cpus()[0]?.model,
