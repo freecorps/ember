@@ -1,0 +1,418 @@
+{
+  "commit": "65c8dc1c45",
+  "dirty": false,
+  "scale": 0.001,
+  "totalSeconds": 186,
+  "date": "2026-12-06T13:49:34.659Z",
+  "results": [
+    {
+      "mode": "mega",
+      "scale": 0.001,
+      "tenants": 1,
+      "shards": [
+        "org:mega"
+      ],
+      "plan": {
+        "customers": 1000,
+        "products": 200,
+        "orders": 50000,
+        "orderLines": 749763,
+        "invoices": 40000,
+        "stockMovements": 150000,
+        "audit": 50000,
+        "total": 1040963
+      },
+      "build": {
+        "ms": 440,
+        "workerBytes": 36389
+      },
+      "import": {
+        "rows": 1040963,
+        "batches": 2083,
+        "seconds": 23.23,
+        "rowsPerSecond": 44817,
+        "batchMs": {
+          "n": 2083,
+          "p50": 64.16,
+          "p95": 203.55,
+          "p99": 217.69,
+          "max": 232.19
+        },
+        "serverCpuUsPerRow": 21,
+        "serverCpuPct": 96,
+        "clientCpuPct": 22,
+        "doRowsWritten": 2463432,
+        "doRowsWrittenPerDoc": 2.37,
+        "databaseBytes": 405917696,
+        "sqliteFileBytes": 419276472,
+        "verified": 10
+      },
+      "mix": {
+        "seconds": 30.01,
+        "orderCreate": {
+          "ok": 12758,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 425,
+          "ms": {
+            "n": 12758,
+            "p50": 7.41,
+            "p95": 17.07,
+            "p99": 21.86,
+            "max": 38.7
+          }
+        },
+        "invoicePost": {
+          "ok": 6379,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 213,
+          "ms": {
+            "n": 6379,
+            "p50": 7.41,
+            "p95": 17.07,
+            "p99": 21.85,
+            "max": 28.01
+          },
+          "posted": 6377
+        },
+        "listPage": {
+          "ok": 3347,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 112,
+          "ms": {
+            "n": 3347,
+            "p50": 15.14,
+            "p95": 27.65,
+            "p99": 32.3,
+            "max": 43.29
+          }
+        },
+        "dashboard": {
+          "ok": 1673,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 56,
+          "ms": {
+            "n": 1673,
+            "p50": 15.07,
+            "p95": 27.66,
+            "p99": 32.32,
+            "max": 43.3
+          }
+        },
+        "subscribers": {
+          "count": 50,
+          "boards": 10,
+          "patchMs": {
+            "n": 63790,
+            "p50": 7.11,
+            "p95": 16.76,
+            "p99": 21.51,
+            "max": 38.37
+          },
+          "delivered": 63790,
+          "expected": 63790
+        },
+        "serverCpuPct": 90,
+        "clientCpuPct": 11,
+        "doRowsWritten": 1305269
+      },
+      "steps": [
+        {
+          "inFlight": 1,
+          "ok": 2626,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 263,
+          "ms": {
+            "n": 2626,
+            "p50": 3.2,
+            "p95": 10.46,
+            "p99": 11.85,
+            "max": 19.46
+          },
+          "serverCpuUsPerOp": 2113,
+          "serverCpuPct": 55,
+          "clientCpuPct": 3
+        },
+        {
+          "inFlight": 4,
+          "ok": 5107,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 510,
+          "ms": {
+            "n": 5107,
+            "p50": 5.88,
+            "p95": 13.68,
+            "p99": 18,
+            "max": 35.5
+          },
+          "serverCpuUsPerOp": 1639,
+          "serverCpuPct": 84,
+          "clientCpuPct": 3
+        },
+        {
+          "inFlight": 16,
+          "ok": 6472,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 647,
+          "ms": {
+            "n": 6472,
+            "p50": 26.52,
+            "p95": 33.11,
+            "p99": 40.37,
+            "max": 53.35
+          },
+          "serverCpuUsPerOp": 1301,
+          "serverCpuPct": 84,
+          "clientCpuPct": 4
+        },
+        {
+          "inFlight": 64,
+          "ok": 8200,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 814,
+          "ms": {
+            "n": 8200,
+            "p50": 77.81,
+            "p95": 88.82,
+            "p99": 98.24,
+            "max": 108.67
+          },
+          "serverCpuUsPerOp": 1068,
+          "serverCpuPct": 87,
+          "clientCpuPct": 4
+        }
+      ],
+      "totalSeconds": 95,
+      "machine": {
+        "cpu": "Apple M3",
+        "cpus": 8,
+        "memGiB": 16,
+        "loadavg": [
+          1.6,
+          2,
+          3.1
+        ],
+        "runtime": "bun 1.4.2"
+      }
+    },
+    {
+      "mode": "spread",
+      "scale": 0.001,
+      "tenants": 16,
+      "shards": [
+        "org:t00",
+        "org:t01",
+        "org:t02",
+        "org:t03",
+        "org:t04",
+        "org:t05",
+        "org:t06",
+        "org:t07",
+        "org:t08",
+        "org:t09",
+        "org:t10",
+        "org:t11",
+        "org:t12",
+        "org:t13",
+        "org:t14",
+        "org:t15"
+      ],
+      "plan": {
+        "customers": 1000,
+        "products": 200,
+        "orders": 50000,
+        "orderLines": 749582,
+        "invoices": 40000,
+        "stockMovements": 150000,
+        "audit": 50000,
+        "total": 1040782
+      },
+      "build": {
+        "ms": 316,
+        "workerBytes": 36389
+      },
+      "import": {
+        "rows": 1040782,
+        "batches": 2146,
+        "seconds": 18.8,
+        "rowsPerSecond": 55374,
+        "batchMs": {
+          "n": 2146,
+          "p50": 62.75,
+          "p95": 108.71,
+          "p99": 124.93,
+          "max": 181.4
+        },
+        "serverCpuUsPerRow": 18,
+        "serverCpuPct": 101,
+        "clientCpuPct": 26,
+        "doRowsWritten": 2321789,
+        "doRowsWrittenPerDoc": 2.23,
+        "databaseBytes": 407879680,
+        "sqliteFileBytes": 470482832,
+        "verified": 10
+      },
+      "mix": {
+        "seconds": 30.01,
+        "orderCreate": {
+          "ok": 14438,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 481,
+          "ms": {
+            "n": 14438,
+            "p50": 7.46,
+            "p95": 12.47,
+            "p99": 15.86,
+            "max": 62.23
+          }
+        },
+        "invoicePost": {
+          "ok": 7235,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 241,
+          "ms": {
+            "n": 7235,
+            "p50": 7.45,
+            "p95": 12.52,
+            "p99": 15.97,
+            "max": 62.21
+          },
+          "posted": 7233
+        },
+        "listPage": {
+          "ok": 3890,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 130,
+          "ms": {
+            "n": 3890,
+            "p50": 14.78,
+            "p95": 21.26,
+            "p99": 24.92,
+            "max": 72.4
+          }
+        },
+        "dashboard": {
+          "ok": 1944,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 65,
+          "ms": {
+            "n": 1944,
+            "p50": 14.79,
+            "p95": 21.31,
+            "p99": 24.37,
+            "max": 72.32
+          }
+        },
+        "subscribers": {
+          "count": 50,
+          "boards": 50,
+          "patchMs": {
+            "n": 4644,
+            "p50": 7.5,
+            "p95": 12.6,
+            "p99": 15.69,
+            "max": 62.22
+          },
+          "delivered": 4644,
+          "expected": 4644
+        },
+        "serverCpuPct": 94,
+        "clientCpuPct": 7,
+        "doRowsWritten": 1492203
+      },
+      "steps": [
+        {
+          "inFlight": 1,
+          "ok": 2819,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 282,
+          "ms": {
+            "n": 2819,
+            "p50": 3.27,
+            "p95": 6.59,
+            "p99": 9.41,
+            "max": 66.71
+          },
+          "serverCpuUsPerOp": 2033,
+          "serverCpuPct": 57,
+          "clientCpuPct": 4
+        },
+        {
+          "inFlight": 4,
+          "ok": 6437,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 643,
+          "ms": {
+            "n": 6437,
+            "p50": 5.44,
+            "p95": 9.55,
+            "p99": 13.04,
+            "max": 57.65
+          },
+          "serverCpuUsPerOp": 1417,
+          "serverCpuPct": 91,
+          "clientCpuPct": 5
+        },
+        {
+          "inFlight": 16,
+          "ok": 6197,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 618,
+          "ms": {
+            "n": 6197,
+            "p50": 24.89,
+            "p95": 34.22,
+            "p99": 65.4,
+            "max": 137.07
+          },
+          "serverCpuUsPerOp": 1444,
+          "serverCpuPct": 89,
+          "clientCpuPct": 6
+        },
+        {
+          "inFlight": 64,
+          "ok": 7194,
+          "errors": 0,
+          "firstErrors": [],
+          "perSecond": 716,
+          "ms": {
+            "n": 7194,
+            "p50": 92.59,
+            "p95": 112.07,
+            "p99": 151.94,
+            "max": 164.32
+          },
+          "serverCpuUsPerOp": 1293,
+          "serverCpuPct": 93,
+          "clientCpuPct": 6
+        }
+      ],
+      "totalSeconds": 91,
+      "machine": {
+        "cpu": "Apple M3",
+        "cpus": 8,
+        "memGiB": 16,
+        "loadavg": [
+          1.8,
+          1.9,
+          3
+        ],
+        "runtime": "bun 1.4.2"
+      }
+    }
+  ]
+}
