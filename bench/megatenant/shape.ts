@@ -39,7 +39,8 @@ export interface ShapeOptions {
   /**
    * The ids' window end (ms). Loading through `insert(t, doc, { id })` needs ids within the engine's window
    * (`[now - 30 days, now + 60 s]`), so it cannot be a fixed epoch: the harness uses the start of the current UTC day
-   * (`IDS_END` replays a run within 30 days) and records it in the evidence.
+   * and records it in the evidence. The oldest id is `idsEnd - 7 days` (the generator's default span), so `IDS_END`
+   * replays a run for about 23 days after it, not 30.
    */
   idsEnd: number;
   seed?: number;
