@@ -14,6 +14,7 @@ import { cronTriggers } from "@freecorps/ember-server";
 import { doClasses } from "../build.ts";
 import type { WorkerLimits, WorkerPlacement } from "../config.ts";
 import { aiBindings, type AiBinding, type AiResources } from "./ai.ts";
+import { isPartitionReserved, partitionBindings, QUEUE_DRAINING_VAR, QUEUE_PARTITIONS_VAR } from "./partitions.ts";
 
 export type ExportEntry =
   | { type: "durable-object"; storage: "sqlite"; state?: "created" }
@@ -92,9 +93,19 @@ export interface MetadataInput {
   /**
    * Optional resources. `files`: R2 bucket `ember-<project>-<env>` as EMBER_FILES (provisioned by the deploy with its
    * queue and event notifications, PLAN §7); `images`: the Images binding as EMBER_IMAGES (thumbnails); `actions`:
-   * queue `ember-<project>-<env>-actions` as EMBER_ACTIONS (must exist).
+   * queue `ember-<project>-<env>-actions` as EMBER_ACTIONS (created with its consumer by the deploy, deploy/partitions.ts).
    */
   resources?: { files?: boolean; actions?: boolean; images?: boolean; browser?: boolean };
+  /**
+   * ember.json `queues.partitions` (default 1). Above 1: EMBER_ACTIONS_<i> (with `resources.actions`) and
+   * EMBER_INDEXING_<i> (with an indexing queue) for 1 ≤ i < P, and the var EMBER_QUEUE_PARTITIONS.
+   */
+  queuePartitions?: number;
+  /**
+   * Removed partition queues still there (deploy/partitions.ts), as their suffixes (`act-2,idx-1`): the var
+   * EMBER_QUEUE_DRAINING, so the next deploy looks for them even when it manages no queue any more.
+   */
+  queueDraining?: string;
   /** Cloudflare account (R2 S3 endpoint for presigned URLs). */
   accountId?: string;
   /** Uploaded as `secret_text` bindings (e.g. EMBER_ADMIN_TOKEN); redacted when the plan is printed. */
@@ -148,6 +159,8 @@ const PLATFORM_BINDINGS = new Set([
   "EMBER_METRICS_SAMPLE",
   "EMBER_ACTIONS",
   "EMBER_INDEXING",
+  QUEUE_PARTITIONS_VAR,
+  QUEUE_DRAINING_VAR,
 ]);
 const PLATFORM_PREFIXES = ["EMBER_VEC__", "EMBER_AIS__"];
 
@@ -170,7 +183,7 @@ export function componentBindings(components: ComponentsLike | undefined, projec
       // EMBER_AI is the Workers AI binding every install shares: no other binding may take the name.
       if (b.name === "EMBER_AI") throw new Error(`Component ${key}: EMBER_AI is reserved for the Workers AI binding ({ type: "ai" })`);
       if (b.name === "EMBER_METRICS") throw new Error(`Component ${key}: EMBER_METRICS is reserved for Ember's metrics dataset`);
-      if (PLATFORM_BINDINGS.has(b.name) || PLATFORM_PREFIXES.some((p) => b.name.startsWith(p))) {
+      if (PLATFORM_BINDINGS.has(b.name) || PLATFORM_PREFIXES.some((p) => b.name.startsWith(p)) || isPartitionReserved(b.name)) {
         throw new Error(`Component ${key}: the binding name ${b.name} is reserved (ember deploy adds a platform binding with that name)`);
       }
       if (seen.has(b.name)) throw new Error(`Components ask for the binding ${b.name} twice (component ${key})`);
@@ -310,6 +323,8 @@ export function buildMetadata(i: MetadataInput): { metadata: WorkerMetadata; cre
   }
   if (i.resources?.actions) bindings.push({ type: "queue", name: "EMBER_ACTIONS", queue_name: `${prefix}-actions` });
   if (i.aiIndexes) bindings.push(...aiBindings(i.aiIndexes));
+  if ((i.queuePartitions ?? 1) > 1) bindings.push(...partitionBindings({ partitions: i.queuePartitions!, actions: !!i.resources?.actions, indexing: !!i.aiIndexes?.queue }, i.project, i.env));
+  if (i.queueDraining) bindings.push({ type: "plain_text", name: QUEUE_DRAINING_VAR, text: i.queueDraining });
   if (i.componentBindings) bindings.push(...i.componentBindings.filter((b) => b.type !== "ai" || !bindings.some((x) => x.type === "ai")));
   const metadata: WorkerMetadata = {
     main_module: "index.js",
@@ -386,6 +401,19 @@ export type Step =
   | { kind: "component-queues-wire"; queues: string[] }
   /** After the deploy: delete component queues a previous deploy created that the app no longer declares. */
   | { kind: "component-queues-prune"; queues: string[] }
+  /**
+   * Before the upload: create the missing actions queue(s) and indexing partitions (deploy/partitions.ts; the
+   * account's queue limit and the partitions' consumers were checked by the scan before the metadata was built);
+   * `queues` = the desired ones.
+   */
+  | { kind: "queue-partitions"; partitions: number; queues: string[] }
+  /** After the upload: the Worker consumes them (and the removed partitions still draining). */
+  | { kind: "queue-partitions-wire" }
+  /**
+   * After the deploy: delete removed partitions no active version binds, once the live deployment is an hour old and
+   * the Queues API reports them empty.
+   */
+  | { kind: "queue-partitions-prune" }
   | { kind: "registry"; note: string };
 
 export interface DeployPlan {
@@ -424,6 +452,8 @@ export function planDeploy(input: {
   aiPrune?: boolean;
   /** Component queues: the ones the app declares now, and the ones a previous deploy created that are gone. */
   componentQueues?: { current: string[]; stale: string[] };
+  /** Action / indexing partition queues (deploy/partitions.ts): P and the desired queue names. */
+  queuePartitions?: { partitions: number; queues: string[] };
 }): DeployPlan {
   const { worker, current, metadata, createdClasses } = input;
   const base = `/workers/scripts/${worker}`;
@@ -431,6 +461,8 @@ export function planDeploy(input: {
   const steps: Step[] = [];
   // A new Worker's Script PUT carries every setting: nothing "changes" then.
   const settings = current.exists ? settingsChanges(metadata, current) : [];
+  const qp = input.queuePartitions;
+  if (qp) steps.push({ kind: "queue-partitions", ...qp });
   if (input.files) steps.push({ kind: "files-resources", ...input.files });
   const ai = input.ai;
   if (ai && (ai.vectorize.length || ai.aiSearch.length)) {
@@ -479,6 +511,7 @@ export function planDeploy(input: {
   if (input.aiPrune) steps.push({ kind: "ai-prune" });
   if (cq?.current.length) steps.push({ kind: "component-queues-wire", queues: cq.current });
   if (cq?.stale.length) steps.push({ kind: "component-queues-prune", queues: cq.stale });
+  if (qp) steps.push({ kind: "queue-partitions-wire" }, { kind: "queue-partitions-prune" });
   if (input.authJwks) steps.push({ kind: "auth-jwks", method: "PUT", path: `${base}/secrets` });
   steps.push({ kind: "registry", note: "record the deployment in the account registry (D1 ember-registry)" });
   return { worker, strategy, createdClasses, metadata, steps, warnings, settings };

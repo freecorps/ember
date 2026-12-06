@@ -5,12 +5,13 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildWorker, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen } from "../codegen/index.ts";
-import { authSettings, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
+import { authSettings, queuePartitions, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
 import { CfClient, CloudflareApiError, resolveToken } from "./cf.ts";
 import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueName, wireFilesQueue, type FilesState } from "./files.ts";
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
 import { buildMetadata, componentBindings, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, redactMetadata, versionMetadata, type CurrentState, type DeployPlan, type WorkerMetadata } from "./plan.ts";
 import { waitForShards, type WaitOptions } from "./wait.ts";
+import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredPartitionQueues, drainingValue, isPartitionReserved, prunePartitionQueues, QUEUE_PARTITIONS_VAR, readDeploymentGate, scanPartitionQueues, versionReader, wirePartitionQueues, type LiveBindings, type PartitionState, type PartitionSpec, type PruneResult } from "./partitions.ts";
 import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources, wireIndexingQueue, type AiResources, type AiState, type SchemaManifestLike } from "./ai.ts";
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
@@ -50,6 +51,7 @@ export { CfClient, CloudflareApiError, resolveToken } from "./cf.ts";
 export * from "./schema-history.ts";
 export * from "./files.ts";
 export * from "./ai.ts";
+export * from "./partitions.ts";
 
 export { D1Registry, noopRegistry, RegistryConflictError, type ProjectRegistry } from "../registry.ts";
 
@@ -169,6 +171,11 @@ export interface DeployResult {
   schemaHistory?: SchemaHistoryCheck;
   /** The `.e2ee()` guard (present when it ran: an `.e2ee()` schema, or a flag, on an existing Worker). */
   e2ee?: E2eeGuardReport;
+  /**
+   * Action / indexing queues (deploy/partitions.ts), when the deploy managed them: P, the queues created, the
+   * consumers added, and the removed partitions deleted or kept (still draining).
+   */
+  queues?: { partitions: number; created: string[]; consumers: string[]; deleted: string[]; kept: PruneResult["kept"] };
 }
 
 /** `ember deploy`'s exit code: 1 for a dry run that found a schema rollback without --allow-schema-rollback. */
@@ -299,6 +306,10 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   // EMBER_E2EE_ALLOW is the deploy's own (`--allow-e2ee-*`, bound to this schema): never a var of ember.json.
   if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_ALLOW_VAR)) throw new Error(`ember.json vars: ${E2EE_ALLOW_VAR} is set by ember deploy from --allow-e2ee-migration / --allow-e2ee-downgrade; remove it`);
   if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_SEEN_VAR)) throw new Error(`ember.json vars: ${E2EE_SEEN_VAR} is set by ember deploy (the app has used .e2ee()); remove it`);
+  if (env.config.vars && Object.hasOwn(env.config.vars, QUEUE_PARTITIONS_VAR)) throw new Error(`ember.json vars: ${QUEUE_PARTITIONS_VAR} is set by ember deploy from "queues.partitions"; remove it`);
+  // EMBER_ACTIONS_<i> / EMBER_INDEXING_<i> / EMBER_QUEUE_DRAINING: the queue partitions' bindings, before any Cloudflare call.
+  const partVars = Object.keys(env.config.vars ?? {}).filter(isPartitionReserved);
+  if (partVars.length) throw new Error(`ember.json vars: ${partVars.join(", ")} ${partVars.length === 1 ? "is a name" : "are names"} ember deploy reserves for the queue partitions ("queues.partitions"); rename or remove ${partVars.length === 1 ? "it" : "them"}`);
   const schemaHasE2ee = Object.values(((prepared.schema as { tables?: Record<string, { e2ee?: unknown }> } | undefined)?.tables ?? {})).some((t) => !!t.e2ee);
   const localAuth = build.auth?.kind === "local";
   const authCfg = authSettings(project, env.name);
@@ -317,6 +328,13 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   const compBindings = [...plainBindings, ...queueBindings(compQueues, plainBindings)];
   const queuePlan = compQueues.length || staleQueues.length ? { componentQueues: { current: compQueues.map((q) => q.queue), stale: staleQueues } } : {};
   const filesNames = filesOn ? { bucket: filesBucketName(c.project, env.name), queue: filesQueueName(c.project, env.name) } : undefined;
+  // Action / indexing queues (deploy/partitions.ts): managed with `resources.actions`, with P > 1, or when this env has
+  // (or had) external indexes, so a removed partition is found and deleted once empty. Other envs make no call here.
+  const partitions = queuePartitions(project, env.name);
+  const partSpec: PartitionSpec = { partitions, actions: !!c.resources?.actions, indexing: hasAi };
+  const partStep = { queuePartitions: { partitions, queues: desiredPartitionQueues(c.project, env.name, partSpec).map((q) => q.name) } };
+  let partPlan: { queuePartitions?: typeof partStep.queuePartitions } = partSpec.actions || partitions > 1 || aiPrune ? partStep : {};
+  if (partitions > 1 && !partSpec.actions && !hasAi) log(`  note: queues.partitions is ${partitions} but this environment has no actions queue (resources.actions) nor external indexes: nothing to partition`);
   // ember.json `limits` / `placement`: script-level, so a redeploy reads the Worker's to skip a write that changes nothing.
   const settings = workerSettings(project, env.name);
   const managesSettings = Object.keys(settings).length > 0;
@@ -349,6 +367,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     ...settings,
     ...(build.modules?.length ? { splitModules: true } : {}),
     ...(hasAi ? { aiIndexes: ai } : {}),
+    ...(partitions > 1 ? { queuePartitions: partitions } : {}),
     ...(compBindings.length ? { componentBindings: compBindings } : {}),
   } as Omit<MetadataInput, "provisionedClasses">;
   /**
@@ -450,7 +469,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
     const { input: authed } = withAuth(metaInput, none, authCfg.url ?? `https://${worker}.<subdomain>.workers.dev`);
     const { input } = await withFiles(authed, none, `https://${worker}.<subdomain>.workers.dev`, null);
     const { metadata, createdClasses } = buildMetadata({ ...input, provisionedClasses: [] });
-    const plan = planDeploy({ worker, current: none, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks: localAuth, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
+    const plan = planDeploy({ worker, current: none, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks: localAuth, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...partPlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
     printPlan(plan, build, log, true);
     const notVars = missingEnv(prepared.env ?? [], Object.keys(metaInput.vars ?? {}));
     if (notVars.length) log(`  env: ${notVars.join(", ")} (defineApp({ env })) not in ember.json vars; a real deploy checks the Worker's secrets for ${notVars.length === 1 ? "it" : "them"}`);
@@ -594,6 +613,32 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         : { error: "the deploy guard did not run", hint: "Deploy without the flag." };
     throw new E2eeCoverageError(relaxing, [{ shard: "*", error: why.error }], env.name, why.hint);
   }
+  // Action / indexing queues: the bindings of the versions serving traffic (read once, when needed): a removed partition
+  // one of them binds is not deleted, and an env that manages no queue now still looks for its partitions while a
+  // live version binds them (or EMBER_QUEUE_DRAINING says removed ones remain). Unreadable there: the step runs anyway,
+  // so the scan keeps every removed partition (unknown = still bound) and the new version keeps EMBER_QUEUE_DRAINING;
+  // skipping it would drop the marker and orphan them.
+  const readVersion = versionReader(client, worker);
+  let liveRead: Promise<LiveBindings | null> | undefined;
+  const liveBindings = () => (liveRead ??= current.exists ? activeVersionBindings(readVersion, worker, current.activeVersions.map((v) => v.version_id)) : Promise.resolve(null));
+  if (!partPlan.queuePartitions && current.exists) {
+    try {
+      const b = await liveBindings();
+      if (b && bindsPartitions(b)) {
+        partPlan = partStep;
+        log(`  queues: a live version of ${worker} binds queue partitions (or removed ones still drain); looking for them`);
+      }
+    } catch (e) {
+      partPlan = partStep;
+      log(`  warning: the live version of ${worker} could not be read (${(e as Error).message}); looking for queue partitions anyway (any removed one is kept)`);
+    }
+  }
+  // Reads only, before the metadata: refuses above the account's queue limit or over a partition another script
+  // consumes before any queue is created or the Worker uploaded.
+  const partState: PartitionState | null = partPlan.queuePartitions
+    ? await scanPartitionQueues(client, c.project, env.name, partSpec, { worker, liveQueues: () => liveBindings().then((b) => b?.queues ?? null), log })
+    : null;
+  const draining = partState?.removed.length ? { queueDraining: drainingValue(c.project, env.name, partState.removed) } : {};
   let authUrl: string | null = null;
   if (localAuth) {
     authUrl = authCfg.url ?? (workersDev = await subdomain());
@@ -604,8 +649,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   if (filesOn && !workersDev) workersDev = await subdomain();
   const { input, credentials: filesCreds } = await withFiles(authed, current, workersDev, client);
   const authJwks = localAuth && !(current.secrets ?? []).includes("EMBER_AUTH_JWKS");
-  const { metadata, createdClasses } = buildMetadata({ ...input, provisionedClasses: current.provisionedClasses });
-  const plan = planDeploy({ worker, current, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
+  const { metadata, createdClasses } = buildMetadata({ ...input, ...draining, provisionedClasses: current.provisionedClasses });
+  const plan = planDeploy({ worker, current, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...partPlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
   printPlan(plan, build, log, false);
   if (localAuth) log(`  auth: ${authUrl} (EMBER_AUTH_SECRET ${generated ? "generated now" : "kept from the previous deploy"})`);
   if (build.auth?.kind === "local" && build.auth.turnstile && !(current.secrets ?? []).includes("TURNSTILE_SECRET_KEY")) {
@@ -627,6 +672,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   let aiState: AiState | null = null;
   let aiDeleted: string[] = [];
   let queueIds = new Map<string, string>();
+  let partReport: NonNullable<DeployResult["queues"]> | undefined;
 
   let versionId: string | null = null;
   let url: string | null = null;
@@ -741,6 +787,30 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
             log(`  warning: could not delete unused component queues (${(e as Error).message}); the next deploy retries`);
           }
           break;
+        case "queue-partitions":
+          if (!partState) throw new Error("internal: partition queues were not scanned");
+          partReport = { partitions, created: await createPartitionQueues(client, partState, partSpec, log), consumers: [], deleted: [], kept: [] };
+          break;
+        case "queue-partitions-wire":
+          if (!partState || !partReport) throw new Error("internal: partition queues were not provisioned");
+          partReport.consumers = await wirePartitionQueues(client, worker, partState, log);
+          break;
+        case "queue-partitions-prune": {
+          if (!partState || !partReport) throw new Error("internal: partition queues were not provisioned");
+          // A split deployment (this one, or the one it replaced) may keep an older version producing to a removed one.
+          const gradual = plan.steps.some((x) => x.kind === "deploy" && x.versions.length > 1) || current.activeVersions.length > 1;
+          try {
+            // After this deploy went live: the live deployment must still be this version at 100%, and the ages come
+            // from Cloudflare's created_on timestamps (readDeploymentGate), never the local clock.
+            const r = await prunePartitionQueues(client, worker, partState, { gradual, gate: () => readDeploymentGate(client, worker, versionId, readVersion) }, log);
+            partReport.deleted = r.deleted;
+            partReport.kept = r.kept;
+          } catch (e) {
+            partReport.kept = partState.removed.filter((q) => !partReport!.deleted.includes(q.name)).map((q) => ({ queue: q.name, reason: (e as Error).message }));
+            log(`  warning: could not delete removed queue partitions (${(e as Error).message}); the next deploy retries`);
+          }
+          break;
+        }
         case "registry":
           await registry.recordDeploy({ project: c.project, env: env.name, worker, url, versionId, schemaVersion, message, strategy: plan.strategy });
           if (ssoLink && "exec" in registry) {
@@ -781,10 +851,11 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
       ...(opts.sleep ? { sleep: opts.sleep } : {}),
     };
     const shards = await waitForShards(w);
-    return { plan, versionId, url, dryRun: false, shards, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}) };
+    return { plan, versionId, url, dryRun: false, shards, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}) };
   }
-  return { plan, versionId, url, dryRun: false, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}) };
+  return { plan, versionId, url, dryRun: false, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}) };
 }
+
 
 /** GET the Auth DO's JWKS through the public URL, retrying while a fresh workers.dev route propagates. */
 async function fetchJwks(url: string, fetchImpl: typeof fetch, timeoutMs: number, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))) {
@@ -827,8 +898,14 @@ function printPlan(plan: DeployPlan, build: WorkerBuild, log: (l: string) => voi
       else if (s.kind === "component-queues") log(`  - ensure component queues: ${s.queues.join(", ")}`);
       else if (s.kind === "component-queues-wire") log(`  - component queues: Worker consumer (${s.queues.join(", ")})`);
       else if (s.kind === "component-queues-prune") log(`  - delete component queues no longer declared: ${s.queues.join(", ")}`);
+      else if (s.kind === "queue-partitions") log(`  - ensure job queues (partitions ${s.partitions}): ${s.queues.join(", ") || "none"} (refused above the account's default queue limit)`);
+      else if (s.kind === "queue-partitions-wire") log(`  - job queues: Worker consumer (and removed partitions still draining)`);
+      else if (s.kind === "queue-partitions-prune") log(`  - delete removed queue partitions no live version binds, an hour after the deployment that stopped binding them went live, once they are empty`);
       else log(`  - ${s.method} /accounts/:account${s.path}${"body" in s ? ` ${JSON.stringify(s.body)}` : ""}${"versions" in s ? ` ${JSON.stringify(s.versions)}` : ""}`);
     }
+    // A dry run reads nothing: a live version that binds partitions (or EMBER_QUEUE_DRAINING) makes a real deploy run
+    // the queue step even when this plan has none.
+    if (!plan.steps.some((s) => s.kind === "queue-partitions")) log(`  - a real deploy may also manage removed partitions a live version binds`);
   }
 }
 

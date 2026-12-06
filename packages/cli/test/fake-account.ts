@@ -1,5 +1,6 @@
 // A fake Cloudflare account for CLI tests: D1 REST API backed by node:sqlite, a Workers API good enough for
-// `deploy` and the dashboard (settings, secrets per Worker), zones, custom domains, routes and Access.
+// `deploy` and the dashboard (settings, secrets per Worker; with `versions`, versions and deployments as the API keeps
+// them), Queues (paged list, consumers, backlog metrics), zones, custom domains, routes and Access.
 import { DatabaseSync } from "node:sqlite";
 import { CfClient } from "../src/deploy/cf.ts";
 
@@ -10,14 +11,38 @@ const fail = (status: number, code: number, message: string) => new Response(JSO
  * Fake Cloudflare account: D1 REST API backed by node:sqlite, a Workers API good enough for `deploy`, zones,
  * custom domains and routes. Every call is recorded.
  */
-export function fakeAccount(o: { namespaces?: boolean } = {}) {
+export function fakeAccount(o: { namespaces?: boolean; versions?: boolean } = {}) {
   /** With `namespaces`: the DO classes each Script PUT provisioned (`exports`), listed like the API does. */
   const provisioned = new Map<string, string[]>();
   const dbs = new Map<string, { name: string; db: DatabaseSync }>();
   const calls: Array<{ method: string; path: string; json?: any; metadata?: any }> = [];
   const workers = new Set<string>();
   const settings = new Map<string, any>();
-  const state = { failSettings: false };
+  const state = { failSettings: false, failDeployments: 0 };
+  /**
+   * With `versions`: every upload is a version (`GET .../versions/{id}` → `resources.bindings`), a Script PUT also
+   * deploys it at 100%, `POST .../deployments` sets the active deployment (its `created_on` from `clock`, Cloudflare's
+   * clock: a test may make it disagree with the host's), `GET .../deployments` lists it first and the older ones after
+   * it (newest first, `history`), and `failDeployments` makes that many deployment calls fail (the upload stays, the
+   * old deployment serves). Without it: the legacy answers (`v0` active, `v1` uploaded), no version reads.
+   */
+  const versionsOf = new Map<string, Map<string, unknown[]>>();
+  type Deployment = { created_on: number; versions: Array<{ version_id: string; percentage: number }> };
+  /** The active deployment of each Worker (`history`'s first). */
+  const deployments = new Map<string, Deployment>();
+  const history = new Map<string, Deployment[]>();
+  const deployNow = (w: string, versions: Deployment["versions"]) => {
+    const d = { created_on: clock.now(), versions };
+    deployments.set(w, d);
+    (history.get(w) ?? history.set(w, []).get(w)!).unshift(d);
+  };
+  const clock = { now: () => Date.now() };
+  let versionN = 0;
+  const addVersion = (w: string, bindings: unknown[]) => {
+    const id = `v${versionN++}`;
+    (versionsOf.get(w) ?? versionsOf.set(w, new Map()).get(w)!).set(id, bindings);
+    return id;
+  };
   /** Secret names per Worker (values kept for assertions: a real account never returns them). */
   const secrets = new Map<string, Map<string, string>>();
   const secretsOf = (w: string) => secrets.get(w) ?? secrets.set(w, new Map()).get(w)!;
@@ -25,6 +50,17 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
   const access = { team: null as string | null, apps: [] as Array<{ id: string; aud: string; domain: string; name: string }> };
   const customDomains: Array<{ hostname: string; service: string; zone_id: string }> = [{ hostname: "taken.example.com", service: "someone-else", zone_id: "z1" }];
   const routes = [{ pattern: "*.legacy.example.com/*", script: "old-worker" }];
+  /**
+   * Queues by name. `backlog`: messages in it (`GET /queues/{id}/metrics`). `queueState.extra`: other queues of the
+   * account, counted in `result_info.total_count` but not listed (the account's usage against its limit).
+   */
+  const queues = new Map<string, { id: string; consumers: Array<{ consumer_id: string; script?: string; type?: string; settings?: unknown }>; backlog: number }>();
+  /**
+   * `race`: queue names whose next consumer create loses to a concurrent deploy of the same Worker (attached, then
+   * refused); `failDelete`: queue names whose delete fails.
+   */
+  const queueState = { extra: 0, n: 0, race: new Set<string>(), failDelete: new Set<string>() };
+  const queueById = (id: string) => [...queues].find(([, q]) => q.id === id);
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     const path = url.pathname.replace("/client/v4", "").replace("/accounts/acc", "");
@@ -58,7 +94,18 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
     const W = path.match(/^\/workers\/scripts\/([^/]+)(\/.*)?$/);
     if (W) {
       const [, name, rest = ""] = W;
-      if (method === "GET" && rest === "/deployments") return workers.has(name!) ? ok({ deployments: [{ versions: [{ version_id: "v0", percentage: 100 }] }] }) : fail(404, 10007, "no worker");
+      if (method === "GET" && rest === "/deployments") {
+        if (!workers.has(name!)) return fail(404, 10007, "no worker");
+        // "The first deployment in the list is the latest deployment actively serving traffic."
+        const h = history.get(name!);
+        return ok({ deployments: o.versions && h?.length ? h.map((d, i) => ({ id: `d-${name}-${h.length - i}`, created_on: new Date(d.created_on).toISOString(), strategy: "percentage", versions: d.versions })) : [{ versions: [{ version_id: "v0", percentage: 100 }] }] });
+      }
+      const ver = rest.match(/^\/versions\/([^/]+)$/);
+      if (o.versions && method === "GET" && ver) {
+        const b = versionsOf.get(name!)?.get(ver[1]!);
+        // Like the API: plain bindings with their text, secrets by name only.
+        return b ? ok({ id: ver[1], resources: { bindings: b.map((x: any) => (x.type === "secret_text" ? { type: x.type, name: x.name } : x)) } }) : fail(404, 10007, "no such version");
+      }
       if (method === "GET" && rest === "/secrets") return workers.has(name!) ? ok([...secretsOf(name!).keys()].map((n) => ({ name: n, type: "secret_text" }))) : fail(404, 10007, "no worker");
       if (method === "PUT" && rest === "/secrets") {
         secretsOf(name!).set(call.json.name, call.json.text);
@@ -67,6 +114,8 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
       const del = rest.match(/^\/secrets\/(.+)$/);
       if (method === "DELETE" && del) return secretsOf(name!).delete(del[1]!) ? ok(null) : fail(404, 10056, "no secret");
       if (method === "DELETE" && rest === "") {
+        // Like the API (measured): a Worker that still consumes a queue is not deleted.
+        if ([...queues.values()].some((q) => q.consumers.some((c) => c.script === name))) return fail(400, 10064, "the Worker is a queue consumer");
         if (!workers.delete(name!)) return fail(404, 10007, "no worker");
         provisioned.delete(name!);
         settings.delete(name!);
@@ -87,6 +136,7 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
         provisioned.set(name!, Object.keys(call.metadata?.exports ?? {}));
         settings.set(name!, call.metadata);
         for (const b of call.metadata?.bindings ?? []) if (b.type === "secret_text") secretsOf(name!).set(b.name, b.text);
+        if (o.versions) deployNow(name!, [{ version_id: addVersion(name!, call.metadata?.bindings ?? []), percentage: 100 }]);
         return ok({ id: name });
       }
       if (method === "PUT" && rest === "/schedules") return ok({});
@@ -94,9 +144,19 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
       if (method === "POST" && rest === "/versions") {
         // A version's secret_text bindings set those secrets (the others are kept: keep_bindings).
         for (const b of call.metadata?.bindings ?? []) if (b.type === "secret_text") secretsOf(name!).set(b.name, b.text);
-        return ok({ id: "v1" });
+        // The settings show the latest version's bindings (script-level limits / placement stay the Script PUT's).
+        if (settings.has(name!)) settings.set(name!, { ...settings.get(name!), bindings: call.metadata?.bindings ?? [] });
+        return ok({ id: o.versions ? addVersion(name!, call.metadata?.bindings ?? []) : "v1" });
       }
-      if (method === "POST" && rest === "/deployments") return ok({});
+      if (method === "POST" && rest === "/deployments") {
+        if (!o.versions) return ok({});
+        if (state.failDeployments > 0) {
+          state.failDeployments--;
+          return fail(400, 10021, "deployment failed");
+        }
+        deployNow(name!, call.json.versions);
+        return ok({ id: `d-${name}` });
+      }
       if (method === "POST" && rest === "/tails") return ok({ id: "tail-1", url: "wss://tail.example/1", expires_at: "x" });
       if (method === "DELETE" && rest === "/tails/tail-1") return ok(null);
     }
@@ -111,8 +171,54 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
       return ok({ id: "cd1", ...call.json });
     }
     if (method === "GET" && path === "/zones/z1/workers/routes") return ok(routes);
+    if (method === "GET" && path === "/queues") {
+      const named = url.searchParams.get("name");
+      const all = [...queues].filter(([n]) => named === null || n === named).map(([queue_name, q]) => ({ queue_id: q.id, queue_name }));
+      const per = Number(url.searchParams.get("per_page") ?? 100);
+      const page = Number(url.searchParams.get("page") ?? 1);
+      const rows = all.slice((page - 1) * per, page * per);
+      const total = all.length + (named === null ? queueState.extra : 0);
+      return new Response(JSON.stringify({ success: true, errors: [], result: rows, result_info: { page, per_page: per, count: rows.length, total_count: total, total_pages: Math.max(1, Math.ceil(total / per)) } }), { status: 200 });
+    }
+    if (method === "POST" && path === "/queues") {
+      if (queues.has(call.json.queue_name)) return fail(409, 11009, "queue name already taken");
+      const id = `q-${++queueState.n}`;
+      queues.set(call.json.queue_name, { id, consumers: [], backlog: 0 });
+      return ok({ queue_id: id, queue_name: call.json.queue_name });
+    }
+    const Q = path.match(/^\/queues\/([^/]+)(\/consumers(?:\/([^/]+))?|\/metrics)?$/);
+    if (Q) {
+      const q = queueById(Q[1]!);
+      if (!q) return fail(404, 11000, "queue not found");
+      const [qname, qs] = q;
+      if (method === "GET" && Q[2] === "/metrics") return ok({ backlog_count: qs.backlog, backlog_bytes: qs.backlog * 100, oldest_message_timestamp_ms: qs.backlog ? 1 : 0 });
+      // Like the API: a Worker consumer's script is `script_name`; an http_pull consumer has none.
+      if (method === "GET" && Q[2] === "/consumers")
+        return ok(qs.consumers.map((c) => ({ consumer_id: c.consumer_id, queue_name: qname, type: c.type ?? "worker", ...(c.script ? { script_name: c.script } : {}), settings: c.settings })));
+      if (method === "POST" && Q[2] === "/consumers") {
+        if (queueState.race.delete(qname)) qs.consumers.push({ consumer_id: `c-${qname}-race`, script: call.json.script_name, settings: call.json.settings });
+        if (qs.consumers.length) return fail(400, 11001, "queue already has a consumer");
+        qs.consumers.push({ consumer_id: `c-${qname}`, script: call.json.script_name, settings: call.json.settings });
+        return ok({});
+      }
+      if (method === "DELETE" && Q[3]) {
+        const before = qs.consumers.length;
+        qs.consumers = qs.consumers.filter((c) => c.consumer_id !== Q[3]);
+        return qs.consumers.length < before ? ok({}) : fail(404, 11000, "consumer not found");
+      }
+      if (method === "DELETE" && !Q[2]) {
+        if (queueState.failDelete.has(qname)) return fail(400, 10013, "internal error");
+        // A queue that still has a consumer is not deleted (the CLI detaches first).
+        if (qs.consumers.length) return fail(400, 11005, "the queue still has consumers");
+        queues.delete(qname);
+        return ok({});
+      }
+    }
+    // No R2 bucket (destroy's files cleanup): the notification delete is a no-op, the bucket is not there.
+    if (method === "DELETE" && path.startsWith("/event_notifications/r2/")) return ok(null);
+    if (method === "DELETE" && path.startsWith("/r2/buckets/")) return fail(404, 10006, "The specified bucket does not exist.");
     // Nothing else provisioned (destroy looks for these).
-    if (method === "GET" && (path === "/queues" || path.startsWith("/vectorize/") || path.startsWith("/ai-search/") || path.startsWith("/autorag/"))) return ok([]);
+    if (method === "GET" && (path.startsWith("/vectorize/") || path.startsWith("/ai-search/") || path.startsWith("/autorag/"))) return ok([]);
     if (method === "GET" && path === "/access/organizations") return access.team ? ok({ auth_domain: access.team }) : fail(404, 12130, "no organization");
     if (method === "GET" && path === "/access/apps") return ok(access.apps);
     if (method === "POST" && path === "/access/apps") {
@@ -125,9 +231,17 @@ export function fakeAccount(o: { namespaces?: boolean } = {}) {
   }) as typeof fetch;
   const client = new CfClient({ accountId: "acc", token: "t", fetch: fetchImpl, sleep: async () => {} });
   return {
-    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access,
+    client, calls, dbs, workers, customDomains, fetchImpl, secrets, secretsOf, access, queues, queueState, versionsOf, deployments, history, deployNow, addVersion, clock,
     get failSettings() { return state.failSettings; },
     set failSettings(v: boolean) { state.failSettings = v; },
+    get failDeployments() { return state.failDeployments; },
+    set failDeployments(v: number) { state.failDeployments = v; },
+    /** With `versions`: time passes for `worker`: each of its deployments is `ms` older. */
+    ageDeployments(worker: string, ms: number) {
+      const h = history.get(worker);
+      if (!h?.length) throw new Error(`no deployment of ${worker}`);
+      for (const d of h) d.created_on -= ms;
+    },
   };
 }
 

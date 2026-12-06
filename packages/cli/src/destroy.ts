@@ -3,7 +3,9 @@
 // Order: the Worker first (detached from its queues — Cloudflare refuses to delete a queue consumer — then deleted
 // with its Durable Objects and their data, so nothing writes during the rest), then this
 // env's external index resources (Vectorize indexes by owner description, AI Search instances by the
-// `ember-<project>-<env>__` prefix, the indexing queue), then the files queue / notifications and bucket (the bucket
+// `ember-<project>-<env>__` prefix, the indexing queue), the action queues (`-actions` and every partition
+// `-act-<i>` / `-idx-<i>`, deploy/partitions.ts, found by name in the queue list; one another consumer reads, or whose
+// delete fails, is kept with a warning and the rest goes on), then the files queue / notifications and bucket (the bucket
 // only when it is empty: R2 refuses otherwise, and objects are not deleted here). Resources of other projects or
 // environments are never matched (see deploy/ai.ts). The account registry row is kept (history). Before any of that,
 // the Ember Dashboard (when it exists and knows this Worker) drops its service binding and its admin token for it.
@@ -18,6 +20,7 @@ import { detachQueueConsumer, findQueue, indexingQueueName, pruneAiResources } f
 import { clearAiState } from "./deploy/index.ts";
 import { filesBucketName, filesQueueName } from "./deploy/files.ts";
 import { deleteComponentQueues, loadComponentQueueState, saveComponentQueueState } from "./deploy/queues.ts";
+import { deleteEnvQueue, detachConsumer, envPartitionQueues } from "./deploy/partitions.ts";
 import { unlinkDashboard } from "./dashboard-link.ts";
 import { D1Registry, registryName } from "./registry.ts";
 
@@ -26,6 +29,8 @@ export interface DestroyOptions {
   /** Required: destroying deletes data. */
   yes?: boolean;
   fetch?: typeof fetch;
+  /** Backoff between Cloudflare API retries (tests). */
+  sleep?: (ms: number) => Promise<void>;
   token?: string;
   accountId?: string;
   /** Registry database name (default EMBER_REGISTRY_NAME or `ember-registry`), for the dashboard's bindings. */
@@ -35,7 +40,11 @@ export interface DestroyOptions {
   log?: (line: string) => void;
 }
 
-export async function destroy(project: Project, opts: DestroyOptions = {}): Promise<{ deleted: string[]; warnings: string[] }> {
+/**
+ * `deleted`: what went; `warnings`: what did not and why (the CLI exits 1 when there is any); `kept`: the queues that
+ * were left (another consumer, a failed delete), each also a warning.
+ */
+export async function destroy(project: Project, opts: DestroyOptions = {}): Promise<{ deleted: string[]; warnings: string[]; kept: string[] }> {
   const log = opts.log ?? ((l: string) => console.log(l));
   const env = resolveEnv(project, opts.env);
   const c = project.config;
@@ -45,9 +54,10 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
   }
   const accountId = opts.accountId ?? env.config.account ?? c.account ?? process.env.CLOUDFLARE_ACCOUNT_ID;
   if (!accountId) throw new Error(`No Cloudflare account: set "account" in ember.json or CLOUDFLARE_ACCOUNT_ID.`);
-  const client = new CfClient({ accountId, token: opts.token ?? resolveToken(), ...(opts.fetch ? { fetch: opts.fetch } : {}) });
+  const client = new CfClient({ accountId, token: opts.token ?? resolveToken(), ...(opts.fetch ? { fetch: opts.fetch } : {}), ...(opts.sleep ? { sleep: opts.sleep } : {}) });
   const deleted: string[] = [];
   const warnings: string[] = [];
+  const kept: string[] = [];
   await checkOwner(client, project, env.name, worker, opts.registryName);
 
   // Best effort: the dashboard is optional and must not block a destroy (its next deploy drops the binding anyway).
@@ -63,14 +73,25 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
 
   // Cloudflare refuses to delete a Worker that consumes a queue (measured): detach it from this env's queues first.
   const compQueues = loadComponentQueueState(project, env.name);
-  for (const name of [indexingQueueName(c.project, env.name), filesQueueName(c.project, env.name), `ember-${c.project}-${env.name}-actions`, ...compQueues]) {
+  for (const name of [indexingQueueName(c.project, env.name), filesQueueName(c.project, env.name), ...compQueues]) {
     await detachQueueConsumer(client, name, worker, log);
   }
+  // `-actions` and every queue partition of this env (whatever `queues.partitions` says now: a shrink may have left some).
+  const jobQueues = await envPartitionQueues(client, c.project, env.name);
+  for (const q of jobQueues) if (await detachConsumer(client, q.queue_id, worker)) log(`  detached ${worker} from queue ${q.queue_name}`);
   const w = await client.request("DELETE", `/workers/scripts/${worker}?force=true`);
   if (w.success) deleted.push(`worker ${worker}`);
   else if (w.status !== 404 && !w.errors.some((e) => e.code === 10007)) throw new Error(`DELETE worker ${worker}: ${w.errors.map((e) => e.message).join("; ")}`);
 
   deleted.push(...(await pruneAiResources(client, c.project, env.name, worker, null, log)));
+  for (const q of jobQueues) {
+    const r = await deleteEnvQueue(client, q, worker);
+    if (r.deleted) deleted.push(`queue ${q.queue_name}`);
+    else {
+      kept.push(q.queue_name);
+      warnings.push(`queue ${q.queue_name} was kept (${r.reason})`);
+    }
+  }
   // Queues components owned (recorded by the deploys of this env).
   deleted.push(...(await deleteComponentQueues(client, worker, compQueues, log)));
   saveComponentQueueState(project, env.name, []);
@@ -91,7 +112,7 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
   }
   for (const d of deleted) log(`  deleted ${d}`);
   for (const x of warnings) log(`  warning: ${x}`);
-  return { deleted, warnings };
+  return { deleted, warnings, kept };
 }
 
 /**

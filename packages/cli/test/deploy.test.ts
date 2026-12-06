@@ -50,6 +50,8 @@ function fakeCloudflare(state: { exists: boolean; classes: string[]; versions?: 
         ? ok({ deployments: [{ id: "d1", versions: state.versions ?? [{ version_id: "old-version", percentage: 100 }] }] })
         : new Response(JSON.stringify({ success: false, errors: [{ code: 10007, message: "This Worker does not exist on your account." }], result: null }), { status: 404 });
     }
+    // Like the API: a live version's bindings (`resources.bindings`); none of these Workers binds a queue partition.
+    if (call.method === "GET" && state.exists && path.startsWith(`${W}/versions/`)) return ok({ id: path.slice(`${W}/versions/`.length), resources: { bindings: [] } });
     if (call.method === "GET" && path.startsWith("/workers/durable_objects/namespaces"))
       return ok([
         ...state.classes.map((c) => ({ id: `ns-${c}`, name: `ember-chat-prod_${c}`, script: "ember-chat-prod", class: c, use_sqlite: true })),

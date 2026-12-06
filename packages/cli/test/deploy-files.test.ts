@@ -55,6 +55,8 @@ function fakeCloudflare(state: {
     calls.push(call);
     const m = `${call.method} ${path}`;
     if (m === `GET ${W}/deployments`) return state.workerExists ? ok({ deployments: [{ versions: [{ version_id: "v1", percentage: 100 }] }] }) : no(404, 10007, "no worker");
+    // Like the API: a live version's bindings (`resources.bindings`); this Worker binds no queue partition.
+    if (state.workerExists && m.startsWith(`GET ${W}/versions/`)) return ok({ id: m.slice(`GET ${W}/versions/`.length), resources: { bindings: [] } });
     if (m.startsWith("GET /workers/durable_objects/namespaces")) return ok(state.workerExists ? [{ script: "ember-pics-prod", class: "Shard" }, { script: "ember-pics-prod", class: "System" }] : []);
     if (m === `GET ${W}/secrets`) return ok((state.secrets ?? []).map((name) => ({ name, type: "secret_text" })));
     if (m === `PUT ${W}` || m === `POST ${W}/versions`) {
