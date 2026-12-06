@@ -274,4 +274,14 @@ describe("ember deploy: files resources (mocked)", () => {
     expect(JSON.stringify(w)).toContain("EMBER_FILES");
     expect(JSON.stringify(w)).toContain("http://127.0.0.1:8787");
   });
+
+  it("ember dev runs with the deploy's compatibility flags: nodejs_als when ember.json has neither it nor nodejs_compat", () => {
+    const flagsOf = (compatibilityFlags: string[] | undefined) => {
+      const p = { ...project, config: { ...project.config, ...(compatibilityFlags ? { compatibilityFlags } : {}) } };
+      const w = (miniflareOptions(p, prebuilt.build, { persist: false }) as any).workers[0];
+      return w.config?.compatibilityFlags ?? w.compatibilityFlags;
+    };
+    expect(flagsOf(undefined)).toEqual(["nodejs_compat"]);
+    expect(flagsOf(["streams_enable_constructors"])).toEqual(["streams_enable_constructors", "nodejs_als"]);
+  });
 });
