@@ -1,6 +1,6 @@
 import { env, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import { catalogDue, CATALOG_MIN_INTERVAL_MS, recordExecution, reportShard, sampleRate, setMetricsSink, usageMetrics, type AnalyticsEngineDatasetLike } from "../src/metrics.ts";
+import { catalogDue, CATALOG_MIN_INTERVAL_MS, recordExecution, recordQueueEvent, reportShard, sampleRate, setMetricsSink, usageMetrics, type AnalyticsEngineDatasetLike } from "../src/metrics.ts";
 import { countedStub, singletonScope } from "../src/singletons.ts";
 import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
 
@@ -95,6 +95,37 @@ describe("metrics (Analytics Engine)", () => {
       },
     };
     expect(recordExecution({ EMBER_METRICS: ds }, { fn: "a:b", kind: "query", shard: null, status: "ok", durationMs: 0 })).toBe(false);
+  });
+
+  it("queue sends (#219): a `blob5 = queue` point, execution positions 0 (no call counted), queue fields after double12; never throws", () => {
+    const e = { queue: "indexing" as const, event: "send_failed" as const, shard: "org:acme", partition: 3, target: 3, messages: 7, errorCode: "QueueSendError" };
+    expect(recordQueueEvent({}, e)).toBe(false);
+    const { points, ds } = sink();
+    expect(recordQueueEvent({ EMBER_METRICS: ds, EMBER_PROJECT: "chat", EMBER_ENV: "prod", EMBER_METRICS_SAMPLE: "0" }, e)).toBe(true);
+    expect(points).toEqual([
+      {
+        indexes: ["chat/prod"],
+        blobs: ["chat", "prod", "org", "indexing", "queue", "send_failed", "QueueSendError", "org:acme", ""],
+        doubles: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 7],
+      },
+    ]);
+    const logs: string[] = [];
+    const log = console.log;
+    console.log = (m: string) => void logs.push(m);
+    try {
+      const { errorCode: _code, ...fallback } = e;
+      expect(recordQueueEvent({ EMBER_TRACE: "1" }, { ...fallback, event: "fallback", partition: 0 })).toBe(false);
+    } finally {
+      console.log = log;
+    }
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0]!.slice("ember:queue ".length))).toMatchObject({ queue: "indexing", event: "fallback", shard: "org:acme", partition: 0, target: 3, messages: 7, errorCode: "" });
+    const broken: AnalyticsEngineDatasetLike = {
+      writeDataPoint: () => {
+        throw new Error("quota");
+      },
+    };
+    expect(recordQueueEvent({ EMBER_METRICS: broken }, e)).toBe(false);
   });
 
   it("shards and the Worker record queries, mutations, subscriptions-free HTTP calls and actions", async () => {

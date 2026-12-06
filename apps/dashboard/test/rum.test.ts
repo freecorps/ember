@@ -7,6 +7,9 @@ describe("RUM in the dashboard", () => {
   it("RUM points are read apart: never counted as function or shard executions", () => {
     expect(functionStatsSql({ dataset: "ember_metrics", project: "chat", env: "prod" })).toContain("blob5 != 'rum'");
     expect(shardStatsSql({ dataset: "ember_metrics", project: "chat", env: "prod" })).toContain("blob5 != 'rum'");
+    // Queue send events (#219) neither.
+    expect(functionStatsSql({ dataset: "ember_metrics", project: "chat", env: "prod" })).toContain("blob5 != 'queue'");
+    expect(shardStatsSql({ dataset: "ember_metrics", project: "chat", env: "prod" })).toContain("blob5 != 'queue'");
     const sql = rumSql({ dataset: "ember_metrics", project: "chat", env: "prod", sinceHours: 24 });
     expect(sql).toContain("blob5 = 'rum'");
     expect(sql).toContain("SUM(_sample_interval * double11 * double12) AS n");

@@ -660,6 +660,12 @@ export interface ComposedEmailHook {
   config: unknown;
 }
 
+/**
+ * The runtime's own queue producers (#219): `EMBER_ACTIONS` / `EMBER_INDEXING` and their partitions `…_<i>`. A
+ * component binding under one of these names would receive (or replace) action jobs or index deliveries.
+ */
+const QUEUE_PRODUCER_BINDING = /^EMBER_(?:ACTIONS|INDEXING)(?:_[0-9]+)?$/;
+
 /** Physical queue name of a component queue: `ember-<project>-<env>-<suffix>` (Cloudflare: max 63, [a-z0-9-]). */
 export function componentQueueName(project: string, env: string, suffix: string): string {
   return `ember-${project}-${env}-${suffix}`;
@@ -725,10 +731,12 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
       }
       const prefix = mount === "/" ? inst.httpPrefix : mount + (inst.httpPrefix === "/" ? "" : inst.httpPrefix);
       const bindings = c.bindings?.(inst.config, key.replace(/\//g, "_")) ?? [];
+      for (const b of bindings) if (QUEUE_PRODUCER_BINDING.test(b.name)) throw new Error(`Component ${key}: the binding name ${b.name} is reserved for Ember's queues`);
       const qs: ComponentQueueManifest[] = [];
       for (const [qname, def] of Object.entries(c.queues ?? {})) {
         const suffix = `${p.join("-")}-${qname}`.toLowerCase().replace(/_/g, "-");
         const binding = def.binding ?? `EMBER_Q_${p.join("_")}_${qname}`.toUpperCase().replace(/-/g, "_");
+        if (QUEUE_PRODUCER_BINDING.test(binding)) throw new Error(`Component ${key}: queue ${qname}: the binding name ${binding} is reserved for Ember's queues`);
         if (queues.some((q) => q.queue === suffix)) throw new Error(`Component ${key}: queue ${suffix} is declared twice`);
         if (queues.some((q) => q.binding === binding) || bindings.some((b) => b.name === binding)) throw new Error(`Component ${key}: binding ${binding} is declared twice`);
         const m: ComponentQueueManifest = { name: qname, queue: suffix, binding, ...(def.consumer ? { consumer: def.consumer } : {}) };

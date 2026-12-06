@@ -84,6 +84,7 @@ import {
   identityKey,
   indexEnv,
   type ActionJobMessage,
+  type ActionQueue,
   type EmberConfig,
   type EmberEnv,
 } from "./config.ts";
@@ -119,6 +120,7 @@ import {
 import { REPLICA_APPLY_FN } from "./replication.ts";
 import { reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
+import { countQueueSend, routeQueue } from "./queue-partitions.ts";
 import { parse, stableStringify, stringify } from "./wire.ts";
 import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
@@ -3449,14 +3451,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * queue has it and no `dispatchAction` overrides the send) carries them; else one send each, as `runActionJob`.
    */
   private async dispatchActionJobs(jobs: Array<Record<string, unknown>>): Promise<void> {
-    const queue = this.env.EMBER_ACTIONS;
+    const shard = this.shardName ?? "";
+    const route = routeQueue(this.env, "actions", shard);
+    const queue = route.producer as ActionQueue | undefined;
     if (this.cfg.dispatchAction || !queue || typeof queue.sendBatch !== "function") {
       for (const job of jobs) await this.runActionJob(job);
       return;
     }
     this.warmAll();
     const now = Date.now();
-    const shard = this.shardName ?? "";
     const messages = this.driver.transaction(() =>
       jobs.map((job) => {
         const fn = job.fn as string;
@@ -3489,7 +3492,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     for (const g of groups) {
       try {
         await queue.sendBatch(g.map((i) => messages[i]!));
+        if (route.partition !== route.target) countQueueSend(this.env, "actions", shard, route, g.length);
       } catch (e) {
+        countQueueSend(this.env, "actions", shard, route, g.length, e);
         this.driver.transaction(() => {
           for (const i of g) this.failJob(jobs[i]!, errInfo(e, "dispatch_failed"), now);
         });
@@ -3515,14 +3520,18 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // The row stays as the lease: the alarm finds it again if nobody reports back in time.
       this.driver.exec("UPDATE _jobs SET state = 'dispatched', run_at = ?, updated_at = ? WHERE id = ?", now + this.actionLease(fn), now, job.id as number);
       this.jobChanged(job.job_id as string | null);
+      // `config.dispatchAction` overrides the queue (and its partitions).
+      const route = this.cfg.dispatchAction ? null : routeQueue(this.env, "actions", msg.shard);
       try {
         const leased: ActionJobMessage = { ...msg, lease: true };
-        if (this.cfg.dispatchAction) await this.cfg.dispatchAction(this.env, leased);
+        if (!route) await this.cfg.dispatchAction!(this.env, leased);
         else {
           const { args: _parsed, ...rest } = leased;
-          await this.env.EMBER_ACTIONS!.send({ ...rest, ...queueArgs(job) });
+          await (route.producer as ActionQueue).send({ ...rest, ...queueArgs(job) });
+          if (route.partition !== route.target) countQueueSend(this.env, "actions", msg.shard, route, 1);
         }
       } catch (e) {
+        if (route) countQueueSend(this.env, "actions", msg.shard, route, 1, e);
         this.driver.transaction(() => this.failJob(job, errInfo(e, "dispatch_failed"), now));
       }
       return;
@@ -3695,7 +3704,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (!job) break;
         const room = MAX_JOBS_PER_ALARM - ran;
         if (job.kind === "action") {
-          const batchable = !this.cfg.dispatchAction && typeof this.env.EMBER_ACTIONS?.sendBatch === "function";
+          const batchable = !this.cfg.dispatchAction && typeof (routeQueue(this.env, "actions", this.shardName ?? "").producer as ActionQueue | undefined)?.sendBatch === "function";
           const batch = room > 1 && batchable && this.queuesAction(job) ? this.dueRun(now, Math.min(ACTION_JOB_GROUP, room), (j) => j.kind === "action" && this.queuesAction(j)) : [job];
           ran += batch.length;
           if (batch.length > 1) await this.dispatchActionJobs(batch);
@@ -3865,7 +3874,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const shard = this.shardName;
       if (!shard) return; // learned on the first RPC / socket; the alarm retries
       const env = indexEnv(this.cfg, this.env);
-      const queue = env[INDEXING_QUEUE_BINDING] as IndexQueue | undefined;
+      // The shard's indexing partition (EMBER_INDEXING without partitions), from the same env the indexer sees.
+      const route = routeQueue(env, "indexing", shard);
+      const queue = route.producer as IndexQueue | undefined;
       do {
         this.flushAgain = false;
         const { batches, parked } = this.driver.transaction(() =>
@@ -3878,9 +3889,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           try {
             await queue.sendBatch(messages.map((body) => ({ body })));
             this.stats.outboxSent += messages.length;
+            if (route.partition !== route.target) countQueueSend(env, "indexing", shard, route, messages.length);
           } catch (e) {
             // Still in flight, re-sent in 30 s by the alarm (not hammering a failing queue).
             this.stats.outboxFailed += messages.length;
+            countQueueSend(env, "indexing", shard, route, messages.length, e);
             console.error(`ember: indexing queue send failed (retrying in 30s): ${(e as Error).message}`);
             const at = Date.now() + 30_000;
             this.driver.transaction(() => batches.forEach((b) => outboxDefer(this.driver, b, at, this.outboxResendMs())));

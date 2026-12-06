@@ -4,7 +4,7 @@
 
 import { env } from "cloudflare:test";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { action, defineSchema, defineTable, mutation, v, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
+import { action, defineSchema, defineTable, mutation, partitionOf, v, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
 import {
   ActionRunner,
   aiSearchFolder,
@@ -54,8 +54,10 @@ const P = (...x: number[]) => [...x, ...new Array<number>(32 - x.length).fill(0)
 
 type Vec = { id: string; values: number[]; namespace?: string; metadata?: Record<string, unknown> };
 const fake = {
-  mode: "service" as "service" | "local",
+  mode: "service" as "service" | "local" | "partitioned",
   queue: [] as IndexMessage[],
+  /** The indexing partition each queued message was sent to (`partitioned`: EMBER_QUEUE_PARTITIONS = 4). */
+  partitionOf: new Map<IndexMessage, number>(),
   vectors: new Map<string, Map<string, Vec>>(), // binding -> id -> vector
   queries: [] as Array<{ binding: string; vector: number[]; opts: Record<string, unknown> }>,
   items: new Map<string, { id: string; key: string; text: string; metadata: Record<string, string> }>(),
@@ -124,6 +126,18 @@ const fakeAiSearch: AiSearchLike = {
   },
 };
 
+/** A fake indexing queue (partition `i`): its messages join `fake.queue`, noting where they were sent. */
+function partition(i: number) {
+  return {
+    sendBatch: async (ms: Array<{ body: IndexMessage }>) => {
+      for (const m of ms) {
+        fake.partitionOf.set(m.body, i);
+        fake.queue.push(m.body);
+      }
+    },
+  };
+}
+
 // Its own schema: neither the base app's crons nor its triggers (on tables this one does not have) apply.
 const { crons: _noCrons, triggers: _noTriggers, ...base } = baseConfig;
 const aiConfig: EmberConfig = {
@@ -137,7 +151,8 @@ const aiConfig: EmberConfig = {
       fake.mode === "local"
         ? { EMBER_AI_INDEXES: "local" }
         : {
-            EMBER_INDEXING: { sendBatch: async (ms: Array<{ body: IndexMessage }>) => void fake.queue.push(...ms.map((m) => m.body)) },
+            ...(fake.mode === "partitioned" ? { EMBER_QUEUE_PARTITIONS: "4", EMBER_INDEXING_1: partition(1), EMBER_INDEXING_2: partition(2), EMBER_INDEXING_3: partition(3) } : {}),
+            EMBER_INDEXING: partition(0),
             EMBER_VEC__notes__by_vec: fakeVectorize("EMBER_VEC__notes__by_vec"),
             EMBER_VEC__notes__semantic: fakeVectorize("EMBER_VEC__notes__semantic"),
             EMBER_VEC__wide__by_vec: fakeVectorize("EMBER_VEC__wide__by_vec"),
@@ -167,12 +182,12 @@ const mutate = async (shard: string, fn: string, args: unknown) => {
   return out.value as string;
 };
 /** Runs the captured queue messages through the Worker's consumer; returns acked / retried counts. */
-async function consume(attempts = 1) {
+async function consume(attempts = 1, queue = "ember-test-indexing") {
   const msgs = fake.queue.splice(0);
   const r = { acked: 0, retried: 0 };
   await worker.queue(
     {
-      queue: "ember-test-indexing",
+      queue,
       messages: msgs.map((body, i) => ({ id: String(i), timestamp: new Date(), attempts, body, ack: () => void r.acked++, retry: () => void r.retried++ })),
       ackAll() {},
       retryAll() {},
@@ -194,6 +209,7 @@ async function until<T>(f: () => Promise<T> | T, ok: (x: T) => boolean, ms = 300
 beforeEach(() => {
   fake.mode = "service";
   fake.queue.length = 0;
+  fake.partitionOf.clear();
   fake.vectors.clear();
   fake.queries.length = 0;
   fake.items.clear();
@@ -218,6 +234,28 @@ describe("outbox → queue → consumer → Vectorize / AI Search", () => {
     // Upload metadata is strings (the Items API type; AI Search casts to each field's data_type when indexing).
     expect(fake.items.get(aiSearchItemKey(shard, id))).toMatchObject({ text: "## title\n\nReembolso\n\n## body\n\ndinheiro de volta\n", metadata: { lang: "pt", stars: "4" } });
     expect((await stub(shard).inspect()).outbox).toEqual({ pending: 0, inFlight: 0, parked: 0 });
+  });
+
+  it("queue partitions (#219): a shard's deliveries go to its indexing partition, consumed from `…-idx-<i>` like `…-indexing`", async () => {
+    fake.mode = "partitioned";
+    const shards = Array.from({ length: 12 }, () => newShard());
+    const ids = new Map<string, string>();
+    for (const shard of shards) ids.set(shard, await mutate(shard, "notes:add", { title: "t", body: "b", lang: "pt", stars: 1, vec: P(1, 0, 0) }));
+    const msgs = await until(() => fake.queue, (q) => q.length >= 3 * shards.length);
+    expect(msgs).toHaveLength(3 * shards.length);
+    for (const m of msgs) expect(fake.partitionOf.get(m)).toBe(partitionOf(m.shard, 4));
+    expect(new Set(msgs.map((m) => fake.partitionOf.get(m))).size).toBeGreaterThan(1);
+    // Each partition's messages through the consumer under that partition's queue name.
+    const byPartition = new Map<number, IndexMessage[]>();
+    for (const m of fake.queue.splice(0)) byPartition.set(fake.partitionOf.get(m)!, [...(byPartition.get(fake.partitionOf.get(m)!) ?? []), m]);
+    for (const [i, list] of byPartition) {
+      fake.queue.push(...list);
+      expect(await consume(1, i === 0 ? "ember-test-test-indexing" : `ember-test-test-idx-${i}`)).toEqual({ acked: list.length, retried: 0 });
+    }
+    for (const shard of shards) {
+      expect(fake.vectors.get("EMBER_VEC__notes__by_vec")!.get(ids.get(shard)!)!.namespace).toBe(vectorNamespace(shard));
+      expect((await stub(shard).inspect()).outbox).toEqual({ pending: 0, inFlight: 0, parked: 0 });
+    }
   });
 
   it("a write while a delivery is in flight is delivered again (never an older state last)", async () => {

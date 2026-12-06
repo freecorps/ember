@@ -489,6 +489,32 @@ describe("component hooks (crons, queues, email)", () => {
     expect(() => composeApp({ schema: defineSchema({ tables: {} }), functions: {}, app: defineApp().use(clash) })).toThrow(/declared twice/);
   });
 
+  test("queue partitions (#219): a component queue never takes the name or the binding of one of Ember's queues", () => {
+    const schema = defineSchema({ tables: {} });
+    const handler = async () => {};
+    // Names: partition i ≥ 1 is `…-act-<i>` / `…-idx-<i>`, partition 0 `…-actions` / `…-indexing` (and `…-files`). A
+    // component queue's suffix is `<install>-<queue>` and a queue name starts with a letter, so even installs named
+    // like them stay apart.
+    const builtin = /^(?:actions|indexing|files|act-[0-9]+|idx-[0-9]+)$/;
+    expect(() => defineComponent({ name: "q", functions: {}, queues: { "1": { handler } } })).toThrow(/queue name/);
+    const like = defineComponent({ name: "like", functions: {}, queues: { a1: { handler }, "act-1": { handler }, x: { handler } } });
+    let app = defineApp();
+    for (const name of ["act", "idx", "actions", "indexing", "files", "act_1"]) app = app.use(like, { name });
+    const suffixes = composeApp({ schema, functions: {}, app }).queues.map((q) => q.queue);
+    expect(suffixes).toContain("act-a1");
+    expect(suffixes).toContain("act-1-act-1");
+    for (const s of suffixes) expect(builtin.test(s), s).toBe(false);
+    // Bindings: a component's queue or binding named like a queue producer would receive action jobs or index batches.
+    for (const name of ["EMBER_ACTIONS", "EMBER_ACTIONS_1", "EMBER_ACTIONS_31", "EMBER_INDEXING", "EMBER_INDEXING_2"]) {
+      const q = defineComponent({ name: "q", functions: {}, queues: { q: { binding: name, handler } } });
+      expect(() => composeApp({ schema, functions: {}, app: defineApp().use(q) }), name).toThrow(new RegExp(`binding name ${name} is reserved`));
+      const b = defineComponent({ name: "b", functions: {}, bindings: () => [{ type: "analytics_engine", name, dataset: "ds" }] });
+      expect(() => composeApp({ schema, functions: {}, app: defineApp().use(b) }), name).toThrow(new RegExp(`binding name ${name} is reserved`));
+    }
+    const fine = defineComponent({ name: "fine", functions: {}, queues: { q: { binding: "EMBER_ACTIONS_LOG", handler } } });
+    expect(composeApp({ schema, functions: {}, app: defineApp().use(fine) }).queues[0]!.binding).toBe("EMBER_ACTIONS_LOG");
+  });
+
   test("validation: queue names, handlers, cron targets, duplicate bindings", () => {
     expect(() => defineComponent({ name: "q", functions: {}, queues: { Bad_Name: { handler: async () => {} } } })).toThrow(/queue name/);
     expect(() => defineComponent({ name: "q", functions: {}, queues: { ok: {} as any } })).toThrow(/needs a handler/);
