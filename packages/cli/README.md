@@ -81,11 +81,13 @@ request, and one whose Worker already has them is a plain code upload. Absent, E
 ```
 
 Each Cloudflare queue takes 5,000 messages/s and 250 concurrent consumers; `partitions` spreads action jobs (and
-external index deliveries) over that many queues, a shard always using the same one. Partition 0 is the `-actions` /
-`-indexing` queue it always was; the others are `-act-<i>` / `-idx-<i>`. `ember deploy` creates them and their
-consumers (a second deploy changes nothing) and refuses when the account's queue limit would be exceeded. Lowering it
-keeps the removed queues consumed until they drain; a later deploy deletes the empty ones. `ember destroy` deletes them
-all.
+external index deliveries) over that many queues, a shard always using the same one (runtime routing: #219b; until it
+lands, the extra queues are created and consumed but idle). A top-level `queues` applies to every environment without
+its own, previews included. Partition 0 is the `-actions` / `-indexing` queue it always was; the others are
+`-act-<i>` / `-idx-<i>`. `ember deploy` creates them and their consumers (a second deploy changes nothing) and refuses
+when the account's default queue limit (10,000) would be exceeded. Lowering it keeps the removed queues consumed until
+they drain; a later deploy, at least an hour after the live deployment, deletes the empty ones no live version binds.
+`ember destroy` deletes them all (a queue another Worker consumes is kept, with a warning).
 
 ## MCP server
 
