@@ -178,7 +178,7 @@ export default defineSchema({
   - **Declared projections:** `defineProjection(source, target, map)` is maintained via outbox and delivered at-least-once with idempotency. Example: a per-organization thread list in an `org` shard.
   - **Replicated tables** are the "global → all" case of projections: `defineTable(...).replicated({ to? })` is written only in `global:main` and copied, with the same `_id`s and indexes, to every shard (or the kinds in `to`), where it is read-only and read synchronously (§22 L5, contracts.md "Replicated tables"). Targets come from the catalog maintained by `global:main` itself (each shard registers there on its first request), which is also what `ctx.shards.list/fanOut` traverses in actions.
 - **Time partitions (phase 4):** `.partitionBy("receivedAt", "year")` creates one child DO per partition, and time ranges select the matching partitions.
-- **Catalog:** the list of existing shards, sizes, and schema versions lives in D1 📄 (read replicas). It feeds the dashboard and bulk migrations.
+- **Catalog:** the list of existing shards, sizes, and schema versions lives in D1 📄 (read replicas). It feeds the dashboard and bulk migrations. Planned redesign for 100M+ shards (bucketed directory, register once, no per-shard D1 row): docs/design/catalog.md (#218).
 - **Automatic shard splitting:** out of scope. With explicit keys and partitions, it should not be needed.
 
 ---
