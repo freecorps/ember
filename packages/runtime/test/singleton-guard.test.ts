@@ -353,6 +353,26 @@ describe("singleton guard: counts land in the execution data point", () => {
       setMetricsSink(null);
     }
   });
+
+  it("a group commit attributes each queued mutation's calls to its own scope, not to the event that flushes the batch", async () => {
+    const shard = newShard();
+    // Registered first: the two mutations below make no singleton call of their own.
+    expect((await api("mutation", { fn: "runs:add", args: { label: "warm" }, shard })).body.ok).toBe(true);
+    await until(() => registeredAt(shard), (at) => at !== null);
+    await sleep(SETTLE_MS);
+    const metricsOf = (o: unknown) => (o as { metrics?: { singletons?: unknown } }).metrics?.singletons;
+    const got = await runInDurableObject(shardStub(shard), async (inst: { mutation: (...a: unknown[]) => Promise<unknown> }) => {
+      // Two callers batched into one group commit (windowMs 5). A's scope has no call and arms the drain timer, so the
+      // batch flushes in A's scope; B counted one call before enqueuing. B's reply must carry it, A's must not.
+      const a = singletonScope(() => inst.mutation(shard, "runs:add", { label: "a" }, null, false, { caller: true }), true);
+      const b = singletonScope(() => {
+        countedStub({ probe: () => undefined }, "system").probe();
+        return inst.mutation(shard, "runs:add", { label: "b" }, null, false, { caller: true });
+      }, true);
+      return (await Promise.all([a, b])).map(metricsOf);
+    });
+    expect(got).toEqual([undefined, { global: 0, system: 1, auth: 0 }]);
+  });
 });
 
 // ------------------------------------------------- a schema with a `.replicated()` table, a target kind, `.e2ee()`
