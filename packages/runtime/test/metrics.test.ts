@@ -1,6 +1,7 @@
 import { env, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { catalogDue, CATALOG_MIN_INTERVAL_MS, recordExecution, reportShard, sampleRate, setMetricsSink, usageMetrics, type AnalyticsEngineDatasetLike } from "../src/metrics.ts";
+import { countedStub, singletonScope } from "../src/singletons.ts";
 import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
 
 type Point = Parameters<AnalyticsEngineDatasetLike["writeDataPoint"]>[0] & {};
@@ -28,7 +29,7 @@ describe("metrics (Analytics Engine)", () => {
     expect(points[0]).toEqual({
       indexes: ["chat/prod"],
       blobs: ["chat", "prod", "org", "m:send", "mutation", "ok", "", "org:acme", ""],
-      doubles: [2.5, 3, 2, 10, 4, 0, 0, 0, 0],
+      doubles: [2.5, 3, 2, 10, 4, 0, 0, 0, 0, 0, 0, 0],
     });
     expect(points[1]!.blobs!.slice(5, 7)).toEqual(["error", "Boom"]);
     expect(points[1]!.doubles![4]).toBe(1);
@@ -40,8 +41,41 @@ describe("metrics (Analytics Engine)", () => {
     const limits = { rowsRead: 100, documentsRead: 10, rowsWritten: 50, documentSize: 1000, triggerRuns: 10 };
     recordExecution(e, { fn: "q:list", kind: "query", shard: "x:1", status: "ok", durationMs: 0, ...usageMetrics({ rowsRead: 20, documentsRead: 8, rowsWritten: 0, limits }) });
     recordExecution(e, { fn: "m:bulk", kind: "mutation", shard: "x:1", status: "error", errorCode: "TooManyWrites", durationMs: 0, ...usageMetrics(undefined, { code: "TooManyWrites" }) });
-    expect(points[0]!.doubles!.slice(5)).toEqual([8, 0.2, 0.8, 0]);
-    expect(points[1]!.doubles!.slice(5)).toEqual([0, 0, 0, 1]);
+    expect(points[0]!.doubles!.slice(5, 9)).toEqual([8, 0.2, 0.8, 0]);
+    expect(points[1]!.doubles!.slice(5, 9)).toEqual([0, 0, 0, 1]);
+  });
+
+  it("singleton RPCs (double10..12, PLAN D16): the scope's counts plus a reply's, taken once; also in the trace line", async () => {
+    const { points, ds } = sink();
+    const logs: string[] = [];
+    const log = console.log;
+    console.log = (...a: unknown[]) => void logs.push(a.map(String).join(" "));
+    try {
+      const e = { EMBER_METRICS: ds, EMBER_TRACE: "1" };
+      const point = (fn: string, extra: object = {}) => recordExecution(e, { fn, kind: "query", shard: "x:1", status: "ok", durationMs: 0, ...extra });
+      const stub = countedStub({ registerShard: async () => 1, state: async () => 2, sessionLookup: async () => 3 }, "global");
+      await singletonScope(async () => {
+        await stub.registerShard();
+        await stub.registerShard();
+        point("a:first", { singletons: { global: 0, system: 1, auth: 2 } });
+        // Taken by the first point: the next one starts from zero.
+        point("a:second");
+      }, true);
+      // No scope: only what the caller passes.
+      point("a:outside", { singletons: { global: 0, system: 0, auth: 1 } });
+      expect(points.map((p) => [p.blobs![3], p.doubles!.slice(9)])).toEqual([
+        ["a:first", [2, 1, 2]],
+        ["a:second", [0, 0, 0]],
+        ["a:outside", [0, 0, 1]],
+      ]);
+      expect(logs.filter((l) => l.startsWith("ember:exec ")).map((l) => JSON.parse(l.slice("ember:exec ".length)).singletons)).toEqual([
+        { global: 2, system: 1, auth: 2 },
+        { global: 0, system: 0, auth: 0 },
+        { global: 0, system: 0, auth: 1 },
+      ]);
+    } finally {
+      console.log = log;
+    }
   });
 
   it("never throws into the caller", () => {
