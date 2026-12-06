@@ -5,7 +5,7 @@
  * sees the stub or the arguments and cannot replace the stub. examples/files-auth-jobs/test/singletons.test.ts counts
  * the same calls through the real runtime.
  */
-import { env } from "cloudflare:test";
+import { env, evictDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { emberAuthLazy } from "../src/lazy.ts";
 import { authStub } from "../src/stub.ts";
@@ -64,5 +64,17 @@ describe("authStub and the runtime's counting hook", () => {
     const a = emberAuthLazy(async () => ({ default: config }), { project: "acme", binding: "AUTH_LAZY", static: knownStatic }, async () => import("../src/worker.ts"));
     expect(await a.verify("not-a-jwt-session-token-0123456789")).toBeNull();
     expect(seen).toEqual(["auth.lookupSession"]);
+  });
+
+  it("the public stub() is the real DurableObjectStub (evictDurableObject takes it), uncounted; the package's own RPCs are counted", async () => {
+    const seen: string[] = [];
+    install((kind: string, method: string) => void seen.push(`${kind}.${method}`));
+    const a = emberAuthLazy(async () => ({ default: config }), { project: "acme", binding: "AUTH_LAZY", static: knownStatic }, async () => import("../src/worker.ts"));
+    const stub = a.stub();
+    expect(Array.isArray((await stub.getJwks()).keys)).toBe(true);
+    await evictDurableObject(stub as unknown as DurableObjectStub);
+    expect(seen).toEqual([]);
+    await a.api("getSession", { headers: [] });
+    expect(seen).toEqual(["auth.api"]);
   });
 });

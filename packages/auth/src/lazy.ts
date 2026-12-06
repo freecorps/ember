@@ -34,7 +34,7 @@ import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import type { AuthEnv } from "./define.ts";
 import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, type AuthStaticSettings } from "./settings.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
-import { authStub } from "./stub.ts";
+import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
@@ -76,6 +76,7 @@ export interface EmberAuthLazy {
   verifyRequest(request: Request, o?: VerifyOptions): Promise<Identity | null>;
   verifyDetailed(token: string, o?: VerifyOptions): Promise<VerifyResult | null>;
   verifyRequestDetailed(request: Request, o?: VerifyOptions): Promise<VerifyResult | null>;
+  /** The Auth DO's real stub, uncounted (see `EmberAuth.stub`). */
   stub(env?: AuthEnv): AuthRpc;
   api(endpoint: string, input?: AuthApiInput, env?: AuthEnv): Promise<AuthApiResult>;
   rotateKeys(env?: AuthEnv): Promise<{ keys: Array<Record<string, unknown>> }>;
@@ -104,6 +105,7 @@ export function emberAuthLazy(
   const bindingName = settings.binding ?? "AUTH";
   const instance = settings.instance ?? "auth";
   const stubOf = (env: AuthEnv): AuthRpc => authStub<AuthRpc>(env, bindingName, instance);
+  const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
 
   /** The static settings in use: null after a divergence (this isolate then verifies and routes as `emberAuth`). */
   let active: AuthStaticSettings | null = known ?? null;
@@ -255,7 +257,7 @@ export function emberAuthLazy(
     verifyRequest: async (request, o) => (await getVerifier()).verifyRequest(request, o),
     verifyDetailed: async (token, o) => (await getVerifier()).verifyDetailed(token, o),
     verifyRequestDetailed: async (request, o) => (await getVerifier()).verifyRequestDetailed(request, o),
-    stub: (env = getEnv()) => stubOf(env),
+    stub: (env = getEnv()) => rawStubOf(env),
     api: (endpoint, input, env = getEnv()) => stubOf(env).api(endpoint, input),
     async rotateKeys(env = getEnv()) {
       // Without static settings the full verifier is the one in use: let it drop its cached keys itself.

@@ -22,14 +22,23 @@ function count(method: string): void {
 }
 
 /**
+ * The Auth DO's own stub, not counted: what the public `stub()` of `emberAuth` / `emberAuthLazy` returns, since tests
+ * and tools hand it to APIs that need the real `DurableObjectStub` (`evictDurableObject` refuses a Proxy). The
+ * package's own RPCs (verify, handle, api, rotateKeys, admin) go through `authStub`.
+ */
+export function uncountedAuthStub<T>(env: Record<string, unknown>, bindingName: string, instance: string): T {
+  const ns = env[bindingName] as DurableObjectNamespace | undefined;
+  if (!ns) throw new Error(`auth: missing Durable Object binding ${bindingName}`);
+  return ns.get(ns.idFromName(instance)) as unknown as T;
+}
+
+/**
  * The Auth DO's stub (binding `bindingName`, `idFromName(instance)`), its RPCs counted through the runtime's hook. A
  * method reads as a Proxy over the stub's own property (property access and pipelining reach the real stub; only
  * calling it counts), the same shape as the runtime's `countingProxy`.
  */
 export function authStub<T>(env: Record<string, unknown>, bindingName: string, instance: string): T {
-  const ns = env[bindingName] as DurableObjectNamespace | undefined;
-  if (!ns) throw new Error(`auth: missing Durable Object binding ${bindingName}`);
-  const stub = ns.get(ns.idFromName(instance)) as unknown as object;
+  const stub = uncountedAuthStub<object>(env, bindingName, instance);
   let methods: Map<string, unknown> | undefined;
   const outer: object = new Proxy(stub, {
     get(target, prop) {
