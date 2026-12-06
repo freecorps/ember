@@ -26,3 +26,29 @@ export function spread(xs: ReadonlyArray<number | null | undefined>): { median: 
   const median = v.length % 2 ? v[mid]! : (v[mid - 1]! + v[mid]!) / 2;
   return { median: r2(median), min: v[0]!, max: v[v.length - 1]!, n: v.length };
 }
+
+/** A CPU window: wall seconds, and the server's CPU seconds in it (null when unknown). */
+export type CpuSample = { wall: number; cpu: number | null };
+
+/**
+ * Server CPU per operation in a window, in µs: `processUs` is the server processes' CPU ÷ operations (background
+ * included: the counter polling, timers, idle sockets), `netUs` subtracts the idle window's CPU rate over the same
+ * wall time first. Null when the CPU is unknown or no operation completed.
+ */
+export function cpuPerOp(w: CpuSample, ops: number, idle: CpuSample | null): { processUs: number | null; netUs: number | null } {
+  if (w.cpu === null || !(ops > 0)) return { processUs: null, netUs: null };
+  const processUs = Math.round((w.cpu * 1e6) / ops);
+  if (!idle || idle.cpu === null || !(idle.wall > 0)) return { processUs, netUs: null };
+  return { processUs, netUs: Math.round(((w.cpu - (idle.cpu / idle.wall) * w.wall) * 1e6) / ops) };
+}
+
+/**
+ * The marginal server CPU per extra operation between two windows, in µs: the rise in the CPU rate over the rise in
+ * the operation rate (the background cancels out). Null when either CPU is unknown or the rate did not rise.
+ */
+export function marginalCpuUs(prev: { w: CpuSample; ops: number }, cur: { w: CpuSample; ops: number }): number | null {
+  if (prev.w.cpu === null || cur.w.cpu === null || !(prev.w.wall > 0 && cur.w.wall > 0)) return null;
+  const dOps = cur.ops / cur.w.wall - prev.ops / prev.w.wall;
+  if (!(dOps > 0)) return null;
+  return Math.round(((cur.w.cpu / cur.w.wall - prev.w.cpu / prev.w.wall) / dOps) * 1e6);
+}

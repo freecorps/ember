@@ -1,9 +1,11 @@
-// The harness's workload pieces (#233): the PRNG, nearest-rank percentiles, the open-loop driver, the counter deltas.
+// The harness's workload pieces (#233): the PRNG and the operation plan, nearest-rank percentiles, the open-loop driver
+// and its saturation criteria, CPU per operation, the counter deltas, the run loop.
 
 import { describe, expect, it } from "vitest";
 import { counterDelta } from "../harness.ts";
-import { latency, percentile, spread } from "../stats.ts";
-import { openLoop, workloadRng } from "../workload.ts";
+import { collectRuns } from "../runs.ts";
+import { cpuPerOp, latency, marginalCpuUs, percentile, spread } from "../stats.ts";
+import { markRelativeSaturation, openLoop, POST_LAG_S, workloadPlan, workloadRng, type WorkloadShape } from "../workload.ts";
 
 describe("workload PRNG", () => {
   it("has no short cycle: 1M draws are nearly all distinct", () => {
@@ -21,6 +23,77 @@ describe("workload PRNG", () => {
     const xs = Array.from({ length: 5 }, () => a.next());
     expect(Array.from({ length: 5 }, () => b.next())).toEqual(xs);
     expect(Array.from({ length: 5 }, () => c.next())).not.toEqual(xs);
+  });
+});
+
+describe("workload plan", () => {
+  const shape: WorkloadShape = { tenants: 16, boards: 10, lines: 15, customers: (t) => 60 + t, products: (t) => 12 + t, orders: (t) => 3_000 + t, invoices: (t) => 2_400 + t };
+  const rates = { create: 150, post: 75 };
+  const sequence = (seed: number, order: "streams" | "interleaved") => {
+    const p = workloadPlan(seed, shape, rates);
+    const n = 600;
+    const out: Record<string, unknown[]> = { create: [], post: [], list: [], dashboard: [], step: [] };
+    const draw = (i: number) => {
+      out.create!.push(p.create(i));
+      out.post!.push(p.post(i));
+      out.list!.push(p.list(i));
+      out.dashboard!.push(p.dashboard(i));
+      out.step!.push(p.step(2, i));
+    };
+    if (order === "interleaved") for (let i = 0; i < n; i++) draw(i);
+    else {
+      // Stream by stream, arrivals backwards: what a run with other timing would ask in another order.
+      for (let i = n - 1; i >= 0; i--) out.create!.unshift(p.create(i));
+      for (let i = n - 1; i >= 0; i--) out.post!.unshift(p.post(i));
+      for (let i = n - 1; i >= 0; i--) out.list!.unshift(p.list(i));
+      for (let i = n - 1; i >= 0; i--) out.dashboard!.unshift(p.dashboard(i));
+      for (let i = n - 1; i >= 0; i--) out.step!.unshift(p.step(2, i));
+    }
+    return out;
+  };
+
+  it("the same seed gives the same operation sequence, whatever order the streams draw in", () => {
+    const a = sequence(233, "interleaved");
+    expect(sequence(233, "interleaved")).toEqual(a);
+    expect(sequence(233, "streams")).toEqual(a);
+    expect(sequence(234, "interleaved").create).not.toEqual(a.create);
+  });
+
+  it("posts bill the create due POST_LAG_S before them, each once; earlier ones a seed order not invoiced", () => {
+    const p = workloadPlan(233, shape, rates);
+    const posts = Array.from({ length: 2_000 }, (_, i) => p.post(i));
+    const lag = POST_LAG_S * rates.post;
+    for (const [i, op] of posts.entries()) {
+      if (i < lag) {
+        expect(op.create).toBeNull();
+      } else {
+        expect(op.create).toBe((i - lag) * 2);
+        expect(op.tenant).toBe(p.create(op.create!).tenant);
+      }
+      expect(op.order).toBeGreaterThanOrEqual(shape.invoices(op.tenant));
+      expect(op.order).toBeLessThan(shape.orders(op.tenant));
+    }
+  });
+
+  it("a list's second arrival reads the next page of the first one's list", () => {
+    const p = workloadPlan(7, shape, rates);
+    for (let i = 0; i < 300; i += 3) {
+      const a = p.list(i);
+      const b = p.list(i + 1);
+      expect(a).toMatchObject({ kind: "status", continues: null });
+      expect(b).toEqual({ ...a, continues: i });
+      expect(p.list(i + 2).kind).toBe("invoices");
+    }
+  });
+
+  it("creates draw rows inside the tenant's tables", () => {
+    const p = workloadPlan(1, shape, rates);
+    for (let i = 0; i < 1_000; i++) {
+      const op = p.create(i);
+      expect(op.customer).toBeLessThan(shape.customers(op.tenant));
+      expect(op.lines).toHaveLength(15);
+      expect(op.lines.every((l) => l.product < shape.products(op.tenant) && l.qty >= 1 && l.qty <= 5)).toBe(true);
+    }
   });
 });
 
@@ -73,12 +146,88 @@ describe("open loop", () => {
     expect(r.achievedPerSecond).toBeLessThan(0.95 * 200);
   });
 
+  it("passes each arrival its intended send time", async () => {
+    const dues: number[] = [];
+    const t0 = performance.now();
+    await openLoop({
+      rate: 100,
+      ms: 200,
+      maxInFlight: 100,
+      fire: async (_, due) => {
+        dues.push(due);
+        await new Promise((ok) => setTimeout(ok, 30));
+      },
+    });
+    // `due` is the schedule (one arrival every 10 ms from the start), not the moment the request left.
+    // (Under load the loop may drop the last arrivals once the window is over: they are unsent, not late.)
+    expect(dues.length).toBeGreaterThanOrEqual(15);
+    for (let i = 1; i < dues.length; i++) expect(dues[i]! - dues[i - 1]!).toBeCloseTo(10, 5);
+    expect(dues[0]! - t0).toBeLessThan(5);
+  });
+
+  it("trend criterion: a p50 that more than doubles from the first third to the last is saturated", async () => {
+    const rising = await openLoop({ rate: 100, ms: 900, maxInFlight: 100, fire: (i) => new Promise((ok) => setTimeout(ok, i < 30 ? 2 : i < 60 ? 6 : 20)) });
+    expect(rising.trend.lastThirdP50!).toBeGreaterThan(2 * rising.trend.firstThirdP50!);
+    expect(rising.saturatedBy).toContain("p50 rising: last third > 2 × first third");
+    const flat = await openLoop({ rate: 100, ms: 900, maxInFlight: 100, fire: () => new Promise((ok) => setTimeout(ok, 5)) });
+    expect(flat.saturatedBy).toEqual([]);
+  });
+
   it("counts errors apart, with their own latency", async () => {
     const r = await openLoop({ rate: 100, ms: 100, maxInFlight: 10, fire: (i) => (i % 2 ? Promise.reject(new Error("boom")) : Promise.resolve()) });
     expect(r.errors).toBe(5);
     expect(r.ok).toBe(5);
     expect(r.errorMs.n).toBe(5);
     expect(r.firstErrors).toEqual(["boom", "boom", "boom"]);
+  });
+});
+
+describe("relative saturation", () => {
+  const step = (rate: number, p50: number) => ({ targetPerSecond: rate, ms: { n: 1, p50, p95: p50, p99: p50, max: p50 }, saturated: false, saturatedBy: [] as string[] });
+
+  it("a step whose p50 is over 5 × the lowest step's is saturated, and says so", () => {
+    const steps = [step(200, 3), step(100, 4), step(400, 19), step(800, 21)];
+    markRelativeSaturation(steps);
+    expect(steps.map((s) => s.saturated)).toEqual([false, false, false, true]);
+    expect(steps[3]!.saturatedBy).toEqual(["p50 > 5 × the 100/s step's p50"]);
+  });
+});
+
+describe("server CPU per operation", () => {
+  it("net of the idle window's rate over the same wall time; null when unknown", () => {
+    // 2 s of CPU over 10 s for 1,000 ops; idle burns 0.05 s per s: 0.5 s of it is background.
+    expect(cpuPerOp({ wall: 10, cpu: 2 }, 1_000, { wall: 10, cpu: 0.5 })).toEqual({ processUs: 2_000, netUs: 1_500 });
+    expect(cpuPerOp({ wall: 10, cpu: 2 }, 1_000, null)).toEqual({ processUs: 2_000, netUs: null });
+    expect(cpuPerOp({ wall: 10, cpu: null }, 1_000, { wall: 10, cpu: 0.5 })).toEqual({ processUs: null, netUs: null });
+    expect(cpuPerOp({ wall: 10, cpu: 2 }, 0, null)).toEqual({ processUs: null, netUs: null });
+  });
+
+  it("the marginal cost is the rise in CPU rate over the rise in operation rate (the background cancels)", () => {
+    // 100/s at 0.3 core, then 200/s at 0.5 core: 0.2 core for 100 more per second = 2,000 µs each.
+    expect(marginalCpuUs({ w: { wall: 10, cpu: 3 }, ops: 1_000 }, { w: { wall: 10, cpu: 5 }, ops: 2_000 })).toBe(2_000);
+    expect(marginalCpuUs({ w: { wall: 10, cpu: 3 }, ops: 1_000 }, { w: { wall: 10, cpu: 5 }, ops: 1_000 })).toBeNull();
+    expect(marginalCpuUs({ w: { wall: 10, cpu: null }, ops: 1_000 }, { w: { wall: 10, cpu: 5 }, ops: 2_000 })).toBeNull();
+  });
+});
+
+describe("run loop", () => {
+  it("a run that throws is recorded as not valid and the next runs still happen", async () => {
+    const seen: string[] = [];
+    const { results, failed, valid } = await collectRuns(
+      ["mega", "spread"],
+      2,
+      async (mode, run) => {
+        seen.push(`${mode}${run}`);
+        if (mode === "spread" && run === 1) throw new Error("import check: order x differs");
+        return { valid: true, invalid: [] as string[] };
+      },
+      () => {},
+    );
+    expect(seen).toEqual(["mega1", "spread1", "mega2", "spread2"]);
+    expect(valid).toBe(false);
+    expect(failed).toEqual([{ valid: false, invalid: ["threw: import check: order x differs"], mode: "spread", run: 1, threw: true }]);
+    expect([results.mega?.length, results.spread?.length]).toEqual([2, 1]);
+    expect((await collectRuns(["mega"], 1, async () => ({ valid: true, invalid: [] }), () => {})).valid).toBe(true);
   });
 });
 
