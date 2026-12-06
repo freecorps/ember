@@ -38,6 +38,8 @@ const STUBS_FILE = "packages/runtime/src/stubs.ts";
 export const SHARD_FILE = "packages/runtime/src/shard.ts";
 
 const ID_METHODS = new Set(["idFromName", "getByName", "idFromString"]);
+/** A file that mentions none of these cannot break a rule (checkRepo skips parsing it). */
+const MENTIONS = /idFromName|getByName|idFromString|SHARD|SYSTEM|AUTH|shardStub|\\u/;
 const BINDINGS = new Set(["SHARD", "SYSTEM", "AUTH"]);
 /** Arguments that name a singleton instance: the message then points at the helper to use. */
 const SINGLETON_ARG = /^(["'`](system|auth|global:main)["'`]|REPLICATED_SOURCE|.*\binstance\b.*)$/;
@@ -82,9 +84,16 @@ export function checkFile(path: string, text: string): Violation[] {
         if (args.some((a) => /^REPLICATED_SOURCE$|^["'`]global:main["'`]$/.test(a.trim()))) add(node, `shardStub(${args.join(", ")}) makes a global:main stub outside stubs.ts: use singletonStub(env, "global", manifest)`);
       }
     }
+    if (!namedOk && (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))) {
+      // The method read as a value rather than called (`ns.idFromName.call(…)`, `Reflect.apply(ns.idFromName, …)`,
+      // `const f = ns.getByName`): a call through it would escape the call rule above.
+      const name = accessedName(node);
+      const called = ts.isCallExpression(node.parent) && node.parent.expression === node;
+      if (name && ID_METHODS.has(name) && !called) add(node, `reads ${name} as a value (${node.getText(sf)}): a Durable Object id by name or id string; a singleton goes through singletonStub / authStub, another named Durable Object needs a reviewed NAMED_ID_FILES entry in scripts/check-singletons.ts`);
+    }
     if (!bindingOk && (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))) {
       const name = accessedName(node);
-      if (name && BINDINGS.has(name)) add(node, `reads the ${name} Durable Object binding: ${name === "SHARD" ? "use shardStub / singletonStub(env, \"global\", manifest)" : name === "SYSTEM" ? 'use singletonStub(env, "system") (hasSystemBinding to test for it)' : 'use singletonStub(env, "auth") or authStub'} (packages/runtime/src/stubs.ts)`);
+      if (name && BINDINGS.has(name)) add(node, `reads the ${name} Durable Object binding: ${name === "SHARD" ? "use shardStub / singletonStub(env, \"global\", manifest)" : name === "SYSTEM" ? 'use singletonStub(env, "system") (hasSystemBinding to test for it)' : 'use singletonStub(env, "auth") or authStub'} (packages/runtime/src/stubs.ts). Not a Durable Object binding? Rename the property, or add a reviewed BINDING_FILES entry in scripts/check-singletons.ts`);
     }
     if (!bindingOk && ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
       const key = node.propertyName ?? node.name;
@@ -99,7 +108,7 @@ export function checkFile(path: string, text: string): Violation[] {
 
 const hasModifier = (node: ts.Node, kind: ts.SyntaxKind) => (ts.canHaveModifiers(node) ? (ts.getModifiers(node) ?? []).some((m) => m.kind === kind) : false);
 
-/** The Shard class's public members: its RPC-reachable methods and the function-valued fields it must not have. */
+/** The Shard class's public members: its RPC-reachable methods, and the function-valued fields and accessors it must not have. */
 export function shardMembers(shardSource: string): { methods: string[]; fields: string[] } | null {
   const sf = parse(SHARD_FILE, shardSource);
   const cls = sf.statements.find((s): s is ts.ClassDeclaration => ts.isClassDeclaration(s) && s.name?.text === "Shard");
@@ -112,6 +121,9 @@ export function shardMembers(shardSource: string): { methods: string[]; fields: 
     if (!name) continue;
     if (ts.isMethodDeclaration(m)) {
       if (!methods.includes(name)) methods.push(name);
+    } else if (ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m)) {
+      // RPC exposes prototype accessors too; scopeEntryPoints wraps methods only.
+      if (!fields.includes(name)) fields.push(name);
     } else if (ts.isPropertyDeclaration(m) && m.initializer && (ts.isArrowFunction(m.initializer) || ts.isFunctionExpression(m.initializer))) fields.push(name);
   }
   return { methods, fields };
@@ -146,7 +158,7 @@ export function checkEntryPoints(shardSource: string): Violation[] {
   if (!members) return [{ file: SHARD_FILE, line: 1, message: "class Shard not found" }];
   const out: Violation[] = [];
   for (const m of members.methods) if (!listed.includes(m)) out.push({ file: SHARD_FILE, line: 1, message: `Shard.${m} is a public method missing from SHARD_ENTRY_POINTS (its calls would not be counted per operation)` });
-  for (const f of members.fields) out.push({ file: SHARD_FILE, line: 1, message: `Shard.${f} is a public function-valued field: make it a method (listed in SHARD_ENTRY_POINTS) or private; a field cannot run in a counting scope` });
+  for (const f of members.fields) out.push({ file: SHARD_FILE, line: 1, message: `Shard.${f} is a public function-valued field or accessor (get/set), reachable over RPC: make it a method (listed in SHARD_ENTRY_POINTS) or private; neither can run in a counting scope` });
   for (const l of listed) if (!members.methods.includes(l)) out.push({ file: SHARD_FILE, line: 1, message: `SHARD_ENTRY_POINTS lists ${l}, which is not a public method of Shard` });
   return out;
 }
@@ -171,7 +183,13 @@ export function checkRepo(root: string): Violation[] {
     } catch {
       continue;
     }
-    for (const f of sourceFiles(src)) out.push(...checkFile(relative(root, f).split("\\").join("/"), readFileSync(f, "utf8")));
+    for (const f of sourceFiles(src)) {
+      const text = readFileSync(f, "utf8");
+      // Only files that mention a name the rules look at are parsed (about 1 in 7); `\\u` keeps files with escaped
+      // identifiers (`\\u0053YSTEM`) in.
+      if (!MENTIONS.test(text)) continue;
+      out.push(...checkFile(relative(root, f).split("\\").join("/"), text));
+    }
   }
   out.push(...checkEntryPoints(readFileSync(join(root, SHARD_FILE), "utf8")));
   return out;

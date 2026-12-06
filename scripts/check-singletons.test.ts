@@ -8,9 +8,10 @@ const messages = (path: string, text: string) => checkFile(path, text).map((v) =
 const shard = readFileSync(join(root, SHARD_FILE), "utf8");
 
 describe("check-singletons", () => {
+  // Parses the files of packages/*/src that mention a rule's names; under a full parallel run that can take seconds.
   test("the repo passes: every singleton stub goes through the counting helpers", () => {
     expect(checkRepo(root)).toEqual([]);
-  });
+  }, 30_000);
 
   test("rejects a direct System DO stub (idFromName(\"system\"), env.SYSTEM)", () => {
     const v = messages("packages/runtime/src/worker.ts", `const s = env.SYSTEM.get(env.SYSTEM.idFromName("system"));`);
@@ -40,6 +41,11 @@ describe("check-singletons", () => {
     one(`const { idFromName } = ns; idFromName("system")`, `idFromName("system")`);
     // Another named Durable Object (not a singleton): told to add a reviewed entry.
     one(`env.ROOMS.idFromName(room)`, "needs a reviewed NAMED_ID_FILES entry");
+    // The method read as a value and called another way.
+    one(`ns.idFromName.call(ns, "system")`, "reads idFromName as a value");
+    one(`ns["getByName"].apply(ns, ["system"])`, "reads getByName as a value");
+    one(`Reflect.apply(ns.idFromName, ns, ["auth"])`, "reads idFromName as a value");
+    one(`const f = ns.idFromString.bind(ns); f(hex)`, "reads idFromString as a value");
   });
 
   test("any read of the SHARD, SYSTEM or AUTH binding outside the helpers (dot, ?., brackets, destructuring, aliases)", () => {
@@ -104,10 +110,15 @@ describe("check-singletons", () => {
   static make(): void {}
   private helper = () => 1;
   readonly data = 1;
+  get leak(): number { return 1; }
+  private get fine(): number { return 1; }
 }
 export const SHARD_ENTRY_POINTS = ["plain", "generic", "pub", "promised", "sync", "alarm", "prot"] as const satisfies readonly string[];`;
-    expect(shardMembers(cls)).toEqual({ methods: ["plain", "generic", "pub", "promised", "sync", "alarm", "prot"], fields: ["arrow"] });
-    expect(checkEntryPoints(cls).map((v) => v.message)).toEqual(["Shard.arrow is a public function-valued field: make it a method (listed in SHARD_ENTRY_POINTS) or private; a field cannot run in a counting scope"]);
+    expect(shardMembers(cls)).toEqual({ methods: ["plain", "generic", "pub", "promised", "sync", "alarm", "prot"], fields: ["arrow", "leak"] });
+    expect(checkEntryPoints(cls).map((v) => v.message)).toEqual([
+      "Shard.arrow is a public function-valued field or accessor (get/set), reachable over RPC: make it a method (listed in SHARD_ENTRY_POINTS) or private; neither can run in a counting scope",
+      "Shard.leak is a public function-valued field or accessor (get/set), reachable over RPC: make it a method (listed in SHARD_ENTRY_POINTS) or private; neither can run in a counting scope",
+    ]);
     // A list naming a field (not a prototype method) is refused too: scopeEntryPoints would throw at load.
     expect(checkEntryPoints(cls.replace(`"prot"]`, `"prot", "arrow"]`)).map((v) => v.message)).toContain("SHARD_ENTRY_POINTS lists arrow, which is not a public method of Shard");
   });
