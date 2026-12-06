@@ -248,7 +248,8 @@ const KIND_KEYS: Readonly<Record<Shape["kind"], readonly string[]>> = {
   null: [],
   bytes: ["min", "max"],
   file: [],
-  any: ["min", "max"],
+  // Quoted: `bun run lint:any` would read a bare `any:` key as the type.
+  "any": ["min", "max"],
   id: ["ref"],
   literal: [],
   array: ["min", "max"],
