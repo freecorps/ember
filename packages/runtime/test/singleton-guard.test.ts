@@ -105,6 +105,13 @@ async function deliverActionJobs(shard: string): Promise<number> {
   return mine.length;
 }
 
+/** An ActionRunner over the test app plus `guard:listShards`, an action that reads the catalog (`ctx.shards.list`). */
+function shardsRunner(): ActionRunner {
+  const listShards = action({ handler: async (ctx: ActionCtx) => (await ctx.shards.list("guard", { limit: 1 })).shards.length });
+  const cfg: EmberConfig = { ...config, functions: { ...(config.functions as Record<string, unknown>), guard: { listShards } } };
+  return new ActionRunner(cfg, env as never, (s) => runtimeShardStub(env as never, cfg.schema.manifest, s) as unknown as ShardApi);
+}
+
 const enc = new TextEncoder();
 const sha256 = async (data: Uint8Array) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", data))].map((x) => x.toString(16).padStart(2, "0")).join("");
 
@@ -217,8 +224,7 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
   });
 
   it(`ctx.shards (${ALLOWED.ctxShards.removedBy})`, async () => {
-    const cfg: EmberConfig = { ...config, functions: { ...config.functions, guard: { listShards: action({ handler: async (ctx: ActionCtx) => (await ctx.shards.list("guard", { limit: 1 })).shards.length }) } } };
-    const runner = new ActionRunner(cfg, env as never, (s) => runtimeShardStub(env as never, cfg.schema.manifest, s) as unknown as ShardApi);
+    const runner = shardsRunner();
     let out: { ok: boolean } | undefined;
     expect(await singletonCalls(async () => (out = await runner.run("guard:listShards", {}, "guard:fanout", null, { internal: true })))).toEqual(ALLOWED.ctxShards.expect);
     expect(out).toMatchObject({ ok: true });
@@ -268,8 +274,7 @@ describe("singleton guard: counts land in the execution data point", () => {
       expect(byShard("global:main")).toEqual([[1, 0, 0]]);
       // An action's own point (the Worker writes it): its ctx.shards call.
       points.length = 0;
-      const cfg: EmberConfig = { ...config, functions: { ...config.functions, guard: { listShards: action({ handler: async (ctx: ActionCtx) => (await ctx.shards.list("guard", { limit: 1 })).shards.length }) } } };
-      const runner = new ActionRunner(cfg, env as never, (s) => runtimeShardStub(env as never, cfg.schema.manifest, s) as unknown as ShardApi);
+      const runner = shardsRunner();
       await singletonScope(() => runner.run("guard:listShards", {}, "guard:fanout", null, { internal: true }), true);
       expect(points.filter((p) => p.blobs?.[3] === "guard:listShards").map((p) => p.doubles?.slice(9))).toEqual([[1, 0, 0]]);
     } finally {
