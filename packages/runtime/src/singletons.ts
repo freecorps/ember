@@ -9,7 +9,9 @@
 // - Per operation: one AsyncLocalStorage scope per entry point, opened by the Worker (each `fetch`, each queue
 //   message, `scheduled`) and by the Shard (each RPC method, WebSocket event and alarm turn: `scopeEntryPoints`).
 //   `recordExecution` (metrics.ts) takes the scope's counts into the execution data point; a shard's reply carries
-//   them back to the Worker that records the point (`CallMetrics.singletons`).
+//   them back to the Worker that records the point (`CallMetrics.singletons`). Scopes open only when metrics are on
+//   (`metricsEnabled`: EMBER_METRICS or EMBER_TRACE): with no data point to fill, the hot path pays nothing (no
+//   AsyncLocalStorage `run` or lookup), and the isolate totals still count every call.
 // - AsyncLocalStorage needs `nodejs_compat` or `nodejs_als` (`ember deploy` and `ember dev` add `nodejs_als` when
 //   neither is set). Without them (the runtime embedded in a foreign Worker), nothing fails: the per-operation counts
 //   are off and only the isolate totals count.
@@ -68,13 +70,18 @@ export function singletonScopesAvailable(): boolean {
   return als !== null;
 }
 
+/** Whether a scope was ever opened in this isolate (until then `takeSingletonCounts` makes no lookup). */
+let scopesOpened = false;
+
 /**
  * Runs `fn` in a counting scope. `fresh`: always a new scope (a Worker entry point, a queue message); otherwise one is
- * opened only when none is active (a Shard method called from inside another keeps its caller's scope).
+ * opened only when none is active (a Shard method called from inside another keeps its caller's scope). `on`: false
+ * runs `fn` as is (metrics off).
  */
-export function singletonScope<R>(fn: () => R, fresh = false): R {
+export function singletonScope<R>(fn: () => R, fresh = false, on = true): R {
   const a = als;
-  if (!a || (!fresh && a.getStore() !== undefined)) return fn();
+  if (!on || !a || (!fresh && a.getStore() !== undefined)) return fn();
+  scopesOpened = true;
   return a.run({ global: 0, system: 0, auth: 0 }, fn);
 }
 
@@ -93,6 +100,7 @@ export function countSingletonCall(kind: SingletonKind, method: string): void {
 
 /** The current scope's counts, reset to zero (they go into one data point); null when none or all zero. */
 export function takeSingletonCounts(): SingletonCounts | null {
+  if (!scopesOpened) return null;
   const s = als?.getStore();
   if (!s || (s.global === 0 && s.system === 0 && s.auth === 0)) return null;
   const out = { global: s.global, system: s.system, auth: s.auth };
@@ -143,15 +151,20 @@ export function installSingletonHook(): void {
 
 /**
  * Wraps the named methods of a Durable Object class's prototype in a counting scope (one per call made from outside
- * the object: an RPC, a WebSocket event, an alarm). A method called from inside another keeps the caller's scope.
+ * the object: an RPC, a WebSocket event, an alarm), when `on(instance)` (metrics on). A method called from inside
+ * another keeps the caller's scope.
  */
-export function scopeEntryPoints(proto: object, names: readonly string[]): void {
+export function scopeEntryPoints(proto: object, names: readonly string[], on: (instance: unknown) => boolean): void {
   const p = proto as Record<string, unknown>;
   for (const name of names) {
     const orig = p[name];
     if (typeof orig !== "function") throw new Error(`scopeEntryPoints: ${name} is not a method`);
+    const method = orig as (...a: unknown[]) => unknown;
     const wrapped = function (this: unknown, ...args: unknown[]): unknown {
-      return singletonScope(() => (orig as (...a: unknown[]) => unknown).apply(this, args));
+      const a = als;
+      if (!a || !on(this) || a.getStore() !== undefined) return method.apply(this, args);
+      scopesOpened = true;
+      return a.run({ global: 0, system: 0, auth: 0 }, () => method.apply(this, args));
     };
     Object.defineProperty(wrapped, "name", { value: name });
     Object.defineProperty(proto, name, { value: wrapped, writable: true, configurable: true, enumerable: false });

@@ -5431,4 +5431,5 @@ export const SHARD_ENTRY_POINTS = [
   "fileOrphansDone",
   "fileDelete",
 ] as const satisfies readonly (keyof Shard)[];
-scopeEntryPoints(Shard.prototype, SHARD_ENTRY_POINTS);
+// Metrics off: no scope (nothing would read its counts).
+scopeEntryPoints(Shard.prototype, SHARD_ENTRY_POINTS, (s) => metricsEnabled((s as { env: EmberEnv }).env));

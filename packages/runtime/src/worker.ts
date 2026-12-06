@@ -9,7 +9,7 @@ import { actionStorage, bucketOf, isR2Event, type FileRpc, type R2EventMessage, 
 import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMessage } from "./ai-indexes.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
-import { recordCall } from "./metrics.ts";
+import { metricsEnabled, recordCall } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type ShardStatus } from "./shard.ts";
 import { installSingletonHook, singletonScope } from "./singletons.ts";
@@ -1032,9 +1032,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       // Messages are independent (each one runs, confirms or indexes on its own): a bounded number at a time, not
       // one after the other.
       let next = 0;
+      const scoped = metricsEnabled(env);
       const lane = async () => {
         // One singleton-counting scope per message (singletons.ts).
-        while (next < tasks.length) await singletonScope(tasks[next++]!, true);
+        while (next < tasks.length) await singletonScope(tasks[next++]!, true, scoped);
       };
       await Promise.all(Array.from({ length: Math.min(QUEUE_CONCURRENCY, tasks.length) }, lane));
       // Every settle sent and finished before the batch returns: what still waits goes now (each group's last outcome
@@ -1060,13 +1061,13 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       }
     },
   };
-  // Singleton guard (PLAN D16, singletons.ts): each entry point counts its singleton RPCs in a scope of its own (a
-  // queue message gets its own inside the batch's, see `queue`).
+  // Singleton guard (PLAN D16, singletons.ts): with metrics on, each entry point counts its singleton RPCs in a scope
+  // of its own (a queue message gets its own inside the batch's, see `queue`).
   const { fetch: onFetch, scheduled: onScheduled, queue: onQueue, email: onEmail } = worker;
-  worker.fetch = (request, env, ctx) => singletonScope(() => onFetch(request, env, ctx), true);
-  worker.scheduled = (controller, env, ctx) => singletonScope(() => onScheduled(controller, env, ctx), true);
-  worker.queue = (batch, env, ctx) => singletonScope(() => onQueue(batch, env, ctx), true);
-  worker.email = (message, env, ctx) => singletonScope(() => onEmail(message, env, ctx), true);
+  worker.fetch = (request, env, ctx) => (metricsEnabled(env) ? singletonScope(() => onFetch(request, env, ctx), true) : onFetch(request, env, ctx));
+  worker.scheduled = (controller, env, ctx) => singletonScope(() => onScheduled(controller, env, ctx), true, metricsEnabled(env));
+  worker.queue = (batch, env, ctx) => singletonScope(() => onQueue(batch, env, ctx), true, metricsEnabled(env));
+  worker.email = (message, env, ctx) => singletonScope(() => onEmail(message, env, ctx), true, metricsEnabled(env));
   return worker;
 }
 
