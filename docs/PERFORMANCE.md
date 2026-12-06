@@ -180,65 +180,72 @@ Two layouts:
 - `spread`: the same shape and table sizes over 16 tenant shards. It is not the same rows: the generator draws per tenant.
 
 Method:
-- **Open loop.** Every operation in the mix and in the step load arrives at a fixed target rate, whatever the server does. Latency runs from each request's intended send time, so a slow server delays the schedule and the delay counts (no coordinated omission). Each stream reports achieved vs target. A stream is *saturated* when:
-  - it achieved under 95 % of its target, or
-  - it left requests unsent, or
-  - it sent them over 100 ms late at p99, or
-  - its median request waited over 100 ms, i.e. the server queued the arrivals.
+- **Open loop.** Every operation in the mix and in the step load arrives at a fixed target rate, whatever the server does. Latency runs from each request's intended send time, so a slow server delays the schedule and the delay counts (no coordinated omission). Each stream reports achieved vs target. A stream is *saturated* when any of these holds (`saturatedBy` in the JSON names which):
+  - it achieved under 95 % of its target;
+  - it left requests unsent, or sent them over 100 ms late at p99;
+  - its median request waited over 100 ms, i.e. the server queued the arrivals;
+  - (steps) its p50 is over 5 × the p50 of the lowest-rate step;
+  - the p50 of its last third is over 2 × the p50 of its first third (latency still rising).
+- **The workload is drawn per arrival.** Each arrival of each stream has its own PRNG stream, seeded from (seed, stream, arrival), so the same seed sends the same operations whatever the timing. A post bills the order made by the create due 1 s earlier in the create stream's schedule (waiting for it if it is still in flight), or a seed order the import did not invoice during the window's first second.
 - **Mix:** 30 s at fixed rates, all streams concurrent:
   - order create: 150/s, each with ≈15 lines, a stock reserve per line and an audit row (32 documents and 15 counter increments in one transaction);
   - invoice post: 75/s;
   - `paginate` pages: 40/s;
   - dashboard aggregates: 20/s;
-  - 50 board subscribers, 5 on each of 10 watched boards in both layouts, with patch latency measured from the create's send time.
-- **Step load:** order creates alone at 100, 200, 400 and 800/s, 10 s each.
+  - 50 board subscribers, 5 on each of 10 watched boards in both layouts, with patch latency measured from the create's intended send time.
+- **Idle window:** 10 s after the mix with the same counter polling and no load. It measures the server's background CPU.
+- **Step load:** order creates alone at 100, 200, 400 and 800/s, 10 s each. Server CPU per create is reported net of the idle rate: (window CPU − idle CPU rate × window time) ÷ creates. The *marginal* CPU per create is the rise in CPU rate over the rise in create rate from the step below. The raw figure, process CPU ÷ creates, includes background and is in the evidence.
 - **The import is closed loop:** 500-document batches, 8 in flight. Its rate is a throughput, not a latency under load.
 - **Percentiles** are nearest-rank. Error latencies are recorded apart, and every run here had 0 errors.
-- **Validity.** A run is valid only with no error, every patch delivered, and no shard instance restarted. The engine counters (`inspect`) are sampled every second through each window, and a counter going backwards is a restart. The polling also keeps idle shards from being evicted by workerd mid-window, and its own reads are included in the counters.
+- **Validity.** A run is valid only with no error, every patch delivered, no socket opened inside a measured window, and no shard instance restarted. Before each window, every client subscribes once on every shard the window uses, so its sockets are open, and every socket the clients open is counted. The engine counters (`inspect`) are sampled every second through each window, and a counter going backwards is a restart. The polling also keeps idle shards from being evicted by workerd mid-window, and its own reads are included in the counters. A run that throws is recorded as not valid, the next one still runs, and `run.ts` exits non-zero.
 - **Server CPU** is the workerd process tree's. Client CPU is the harness's own. CPU is null (never 0) when it cannot be read.
 
 | | mega (1 shard) | spread (16 shards) |
 |---|---|---|
 | rows loaded | 1,040,963 | 1,040,782 |
-| import rows/s (closed loop: 500-doc batches, 8 in flight) | 44,929 | 54,990 |
-| import batch p50 / p99 ms | 64.4 / 222 | 63.4 / 120 |
-| import server CPU µs/row (server / client CPU %) | 21 (96 / 23) | 18 (100 / 27) |
+| import rows/s (closed loop: 500-doc batches, 8 in flight) | 44,662 | 54,862 |
+| import batch p50 / p99 ms | 65.0 / 221 | 64.4 / 114 |
+| import: process CPU ÷ rows, µs (includes background; server / client CPU %) | 22 (96 / 23) | 18 (101 / 27) |
 | DO rows written per document loaded | 2.37 | 2.37 |
-| DO size (status / SQLite files on disk) | 387 / 400 MiB | 389 / 452 MiB |
-| mix: order create (≈15 lines + stock reserve), achieved / target per s, p50 / p99 ms | 150 / 150, 3.6 / 14.5 | 150 / 150, 3.4 / 10.9 |
-| mix: invoice post, achieved / target per s, p50 / p99 ms | 75 / 75, 1.4 / 14.4 | 75 / 75, 1.2 / 10 |
-| mix: paginate page (50), achieved / target per s, p50 / p99 ms | 40 / 40, 2.2 / 15.7 | 40 / 40, 1.8 / 12.4 |
-| mix: dashboard aggregates, achieved / target per s, p50 / p99 ms | 20 / 20, 2.7 / 15.6 | 20 / 20, 1.8 / 10.8 |
-| mix: invoices actually posted per s | 75 | 75 |
-| mix: board patch p50 / p99 ms (delivered / expected) | 3.5 / 13.8 (22,500 / 22,500) | 3.5 / 11.6 (1,475 / 1,475) |
-| mix: server / client CPU % | 46 / 7 | 43 / 5 |
-| step 100/s: achieved creates/s, p50 / p99 ms | 100, 4.6 / 17.6 | 100, 5 / 13.6 |
-| step 200/s: achieved creates/s, p50 / p99 ms | 200, 3.4 / 13.6 | 200, 3.4 / 11.4 |
-| step 400/s: achieved creates/s, p50 / p99 ms | 400, 2.9 / 16.6 | 400, 2.8 / 37.5 |
-| step 800/s: achieved creates/s, p50 / p99 ms | 795, 91 / 147 | 793, 110 / 174 (saturated: p50 > 100 ms) |
-| server CPU µs per create, 100 → 800/s | 2,820 → 2,245 → 1,702 → 1,123 | 3,210 → 2,300 → 1,533 → 1,175 |
-| creates per write batch, 100 → 800/s | 1 → 1.1 → 1.3 → 25.6 | 1 → 1 → 1 → 2.5 |
-| DO rows written per create (step load) | 97.1 | 97.4 |
+| DO size (status / SQLite files on disk) | 387 / 397 MiB | 389 / 453 MiB |
+| mix: order create (≈15 lines + stock reserve), achieved / target per s, p50 / p99 ms | 150 / 150, 3.7 / 12.9 | 150 / 150, 3.4 / 11.0 |
+| mix: invoice post, achieved / target per s, p50 / p99 ms | 75 / 75, 1.4 / 12.5 | 75 / 75, 1.2 / 8.8 |
+| mix: paginate page (50), achieved / target per s, p50 / p99 ms | 40 / 40, 2.1 / 14.9 | 40 / 40, 1.9 / 11.7 |
+| mix: dashboard aggregates, achieved / target per s, p50 / p99 ms | 20 / 20, 2.7 / 15.1 | 20 / 20, 2.1 / 12.1 |
+| mix: invoices actually posted per s | 74.5 | 74.6 |
+| mix: board patch p50 / p99 ms (delivered / expected) | 3.6 / 12.8 (22,500 / 22,500) | 3.9 / 9.5 (1,240 / 1,240) |
+| mix: server / client CPU % | 47 / 7 | 44 / 5 |
+| idle window (polling only): server CPU % | 0 (0.03 s in 10 s) | 1 (0.13 s in 10 s) |
+| step 100/s: achieved creates/s, p50 / p99 ms | 100, 5.1 / 17.9 | 100, 5.0 / 15.3 |
+| step 200/s: achieved creates/s, p50 / p99 ms | 200, 3.4 / 13.2 | 200, 3.4 / 12.1 |
+| step 400/s: achieved creates/s, p50 / p99 ms | 400, 2.7 / 15.3 | 400, 2.3 / 30.1 |
+| step 800/s: achieved creates/s, p50 / p99 ms | 795, 84 / 144 (saturated: p50 > 5 × the 100/s step's) | 793, 106 / 169 (saturated: p50 > 100 ms, p50 > 5 × the 100/s step's) |
+| server CPU % per step, 100 → 800/s | 34 → 46 → 64 → 88 | 34 → 47 → 59 → 93 |
+| server CPU µs per create, net of idle, 100 → 800/s | 3,350 → 2,260 → 1,593 → 1,109 | 3,230 → 2,295 → 1,435 → 1,155 |
+| marginal server CPU µs per extra create, 100→200, 200→400, 400→800/s | 1,169, 925, 619 | 1,359, 575, 870 |
+| creates per write batch, 100 → 800/s | 1 → 1.06 → 1.21 → 23.8 | 1 → 1 → 1.01 → 2.39 |
+| DO rows written per create (step load) | 97.1–98 | 97.4–98 |
 
-Run: PR #263 head, 2026-12-06, Apple M3 (8 cores, 16 GiB), macOS (Darwin 27.2.0), bun 1.4.2, workerd 1.20261103.1, Miniflare 5.20261103.0-beta. Alone under the heavy lock, load average 1.7–2.1 before each run, seed 233. The whole run took 188 s. Both runs are valid, with 0 errors in every phase. Raw numbers are in `bench/megatenant/evidence/megatenant.{json,md,txt}`: the SQL statements and rows by kind for every window, send lag, error latencies, the options and the shape config.
+Run: PR #263 head (`5707b6e8`, no uncommitted changes in `packages/` or `bench/`), 2026-12-06, Apple M3 (8 cores, 16 GiB), macOS (Darwin 27.2.0), bun 1.4.2, workerd 1.20261103.1, Miniflare 5.20261103.0-beta. Alone under the heavy lock, load average 2.0 and 1.3 before the two runs, seed 233. The whole run took 208 s. Both runs are valid: 0 errors in every phase, 0 sockets opened inside any measured window. Raw numbers are in `bench/megatenant/evidence/megatenant.{json,md,txt}`: the SQL statements and rows by kind for every window, send lag, error latencies, the latency trend per stream, sockets per window, the options and the shape config.
 
 What this run shows:
 
 - **At the mix rates, both layouts kept every target.**
-  - p99 was at most 15.7 ms for every operation.
+  - p99 was at most 15.1 ms for every operation.
   - Every patch was delivered.
-  - The server used 43–46 % of a core.
+  - The server used 44–47 % of a core.
 - **Step load (order creates alone):**
-  - Up to 400/s, both layouts kept the rate with a median of at most 5.02 ms. At 400/s, p99 was 16.6 ms (mega) and 37.5 ms (spread).
-  - At 800/s, both achieved 793–795/s but queued: the median was 91 ms (mega) and 110 ms (spread), 30–40 times the 400/s median, and the server ran at 89–93 % CPU. Only spread crossed the 100 ms saturation mark in this run.
+  - Up to 400/s, both layouts kept the rate with a median of at most 5.1 ms. At 400/s, p99 was 15.3 ms (mega) and 30.1 ms (spread).
+  - At 800/s, both achieved 793–795/s but queued: the median was 84 ms (mega) and 106 ms (spread), 17–21 times the 100/s median, with the server at 88–93 % CPU. Both steps are saturated by the relative criterion, and spread also crossed the 100 ms mark. Neither step's latency was still rising within the window (last third vs first third: 84 vs 83 ms, 111 vs 95 ms).
   - In this local setup, the ceiling for these 32-document creates is therefore between 400 and 800/s. One run per mode cannot rank the two layouts at that point.
-- **Server CPU per create falls from 2.8–3.2 ms at 100/s to 1.1–1.2 ms at 800/s.**
-  - In `mega`, group commit packs 25.6 creates per write batch at 800/s.
-  - In `spread`, the same load is split over 16 shards, and batches stay at 1–2.5 creates.
-  - A create writes about 97 DO rows: 32 documents with their index entries, the 15 product counters and the aggregates.
+- **Server CPU per create falls as the rate rises, in both layouts: 3.2–3.4 ms at 100/s, 1.1–1.2 ms at 800/s, net of idle.**
+  - Background does not explain it: the idle window used 0–1 % of a core, so the net and raw figures differ by at most 4 %.
+  - Group commit does not explain it either: in `spread`, writes stayed at about one create per batch up to 400/s (1.01) while CPU per create still fell from 3,230 to 1,435 µs. `mega` packed 23.8 creates per batch at 800/s and `spread` 2.39, at similar CPU per create (1,109 vs 1,155 µs).
+  - Each extra create cost 575–1,359 µs of CPU on the margin, below the average cost at the step below. This run does not show what the remaining per-request overhead is.
+  - A create writes about 97–98 DO rows: 32 documents with their index entries, the 15 product counters and the aggregates.
 - **The import writes 2.37 DO rows per document in both layouts** (the document plus its index entries).
-  - Throughput was 44.9k rows/s (mega) and 55.0k rows/s (spread). Both are closed loop.
-  - Batch p99 was 222 ms (mega) and 120 ms (spread).
+  - Throughput was 44.7k rows/s (mega) and 54.9k rows/s (spread). Both are closed loop.
+  - Batch p99 was 221 ms (mega) and 114 ms (spread).
   - Whether these differences hold is for the 3-run baseline.
 
 Caveats:
@@ -247,18 +254,23 @@ Caveats:
 - **Local latencies are a floor, not production latencies.** Local DO SQLite does not wait for production's durable flush, which is about 25–30 ms per write (see "End-to-end" above and `spikes/remote/perf-remote.md`).
 - **Subscriber fan-out differs between the layouts.** Both have 5 watchers on each of 10 watched boards.
   - In `mega`, those 10 boards are all the boards, so every create reaches 5 subscribers: 22,500 patches.
-  - In `spread`, they are 10 of 160 boards, so 6.6 % of the creates reach subscribers: 1,475 patches.
+  - In `spread`, they are 10 of 160 boards, so 5.5 % of the creates reach subscribers: 1,240 patches.
   - The patch latencies compare per patch, not the total fan-out cost.
+- **A restart between phases is not sampled.** The counters are polled only inside measured windows, not during the spot checks, the dashboard comparison or the subscriber setup. Each window starts from fresh samples, so its deltas stay right, but a shard evicted in between starts that window cold.
+- **Replaying a run:** `IDS_END` (recorded in the evidence) reproduces the ids. The oldest id is `IDS_END` − 7 days and the engine accepts ids up to 30 days old, so a replay works for about 23 days after the original run, not 30.
 - **Assumptions, not measured customer data** (listed in the header of `bench/megatenant/shape.ts`):
   - audit at 50M rows, which brings the full size near the issue's ~1B rows;
   - Zipf 1.1 for customer references and 1.0 for product references, each scattered over the table;
-  - uniform picks of tenants, customers and products by the workload;
+  - uniform picks of tenants, customers, products and boards by the workload;
   - an order's line count and total, and an invoice's amount and dates, are independent draws. An invoice copies its order's customer, and an order has an invoice exactly when its status is `invoiced` or `shipped`;
   - the mix rates are chosen, below saturation.
 
 ```sh
-cd bench/megatenant && bun run bench   # RUNS=3 per mode by default; alone, under the heavy lock (run.ts refuses to start otherwise)
+cd bench/megatenant && bun run bench           # one pass of both modes (RUNS=1), about 3.5 min on an Apple M3
+cd bench/megatenant && RUNS=3 bun run bench    # the baseline: 3 runs per mode, median and range, about 10.5 min there
 ```
+
+Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with your shell's pid in it). `run.ts` warns when no lock is held, and refuses to start while the lock is held by a process that is not one of its ancestors.
 
 ## Reproducing
 
@@ -274,7 +286,7 @@ bun --conditions=@freecorps/ember-source packages/offline/bench/cold.ts
 # actions out of startup (prints bundle sizes)
 bun run --cwd packages/cli vitest run test/lazy-actions.test.ts --disableConsoleIntercept
 # scale harness (#233): writes bench/megatenant/evidence/; env in the header of bench/megatenant/run.ts (RUNS, SCALE, MODES, MIX_RATES, STEP_RATES, ...)
-(cd bench/megatenant && bun run bench)
+(cd bench/megatenant && bun run bench)            # RUNS=1; the baseline is RUNS=3 (see "Scale harness")
 ```
 
 `bench.ts` requires the Convex client in `docs/spikes/remote/convex-bench/node_modules` even with `BACKENDS=ember` (static import). Its `summary` no longer uses `Math.max(...xs)`, which overflowed Bun's call stack on the ~700k samples of noop 6×100 in 0.8.1.
