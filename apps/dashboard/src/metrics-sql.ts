@@ -81,6 +81,9 @@ export function singletonStat(
   const what = "RPCs to global:main, System and Auth per 1,000 operations (subscription runs not counted)";
   if (!caps || !rows) return { value: "—", hint: what };
   if (!caps.features.includes(SINGLETON_FEATURE)) return { value: "not reported", hint: "this runtime predates singleton counting: update @freecorps/ember-runtime and redeploy" };
+  // Rows without counters come from a dashboard Worker older than this screen (the SPA proxied to it in development):
+  // its 0 would be a missing figure, not a measured one.
+  if (rows.some((r) => r.singletonRpcs === undefined)) return { value: "not reported", hint: "this dashboard Worker predates singleton counting: redeploy the dashboard (ember dashboard deploy)" };
   const s = singletonRpcsPer1k(rows);
   if (!s) return { value: "—", hint: what };
   const n = (x: number, digits = 0) => x.toLocaleString(undefined, { maximumFractionDigits: digits });

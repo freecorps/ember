@@ -192,6 +192,9 @@ describe("dashboard API", () => {
     expect(singletonStat(undefined, rows).value).toBe("—");
     expect(singletonStat({ features: [SINGLETON_FEATURE] }, null).value).toBe("—");
     expect(singletonStat({ features: [SINGLETON_FEATURE] }, []).value).toBe("—");
+    // Rows without counters (a dashboard Worker older than this screen): missing, not a measured 0. A measured 0 stays 0.
+    expect(singletonStat({ features: [SINGLETON_FEATURE] }, [{ kind: "query", calls: 10 }])).toEqual({ value: "not reported", hint: "this dashboard Worker predates singleton counting: redeploy the dashboard (ember dashboard deploy)" });
+    expect(singletonStat({ features: [SINGLETON_FEATURE] }, [{ kind: "query", calls: 10, singletonRpcs: { global: 0, system: 0, auth: 0 } }]).value).toBe("0");
   });
 
   it("SQL builder refuses injection in names", () => {

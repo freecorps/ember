@@ -13,7 +13,7 @@ import { createExecutionContext, env, evictDurableObject, runInDurableObject, SE
 import { afterAll, describe, expect, it } from "vitest";
 import { action, defineSchema, defineShard, defineTable, mutation, query, tmpKey, v, type ActionCtx, type E2eeEnvelope, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
-import { ActionRunner, createEmberWorker, type ActionJobMessage, type EmberConfig, type IndexMessage, type R2EventMessage, type Shard, type ShardApi, type VectorizeLike } from "../src/index.ts";
+import { ActionRunner, createEmberWorker, shardStub as publicShardStub, type ActionJobMessage, type EmberConfig, type IndexMessage, type R2EventMessage, type Shard, type ShardApi, type VectorizeLike } from "../src/index.ts";
 import { setMetricsSink } from "../src/metrics.ts";
 import { countedStub, SINGLETON_HOOK, singletonCallsBetween, singletonScope, singletonScopesAvailable, singletonTotals } from "../src/singletons.ts";
 import { shardStub as runtimeShardStub, singletonStub } from "../src/stubs.ts";
@@ -372,6 +372,15 @@ describe("singleton guard: counts land in the execution data point", () => {
       return (await Promise.all([a, b])).map(metricsOf);
     });
     expect(got).toEqual([undefined, { global: 0, system: 1, auth: 0 }]);
+  });
+
+  it("the public shardStub export stays the native stub for global:main (workerd's helpers accept it), uncounted", async () => {
+    const pub = publicShardStub(env as never, config.schema.manifest, "global:main");
+    const before = singletonTotals().counts.global;
+    // Both take only a native stub: a counting Proxy fails their conversion.
+    expect(await runInDurableObject(pub, () => "in")).toBe("in");
+    await evictDurableObject(pub);
+    expect(singletonTotals().counts.global).toBe(before);
   });
 });
 

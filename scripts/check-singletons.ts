@@ -11,10 +11,13 @@
 //     read. The binding names are configurable for auth (`binding`), and stay a string the helpers resolve;
 //   - `shardStub(…, REPLICATED_SOURCE)` or `shardStub(…, "global:main")` outside stubs.ts (use `singletonStub(env,
 //     "global", manifest)`);
+//   - `nativeShardStub` (the uncounted helper `@freecorps/ember-runtime` exports as `shardStub`, for app code) named
+//     anywhere but stubs.ts and the runtime's index.ts;
 // and checks that `SHARD_ENTRY_POINTS` (packages/runtime/src/shard.ts) lists exactly the Shard's public methods (RPC
-// exposes every one that is not `private`/`#private`/`static`), so each one runs in a counting scope; a public
-// function-valued field (an arrow property) is refused: it lives on the instance, where `scopeEntryPoints` cannot wrap
-// it.
+// exposes every one that is not `private`/`#private`/`static`; a computed string-literal name, `["query"]()`, counts
+// as its text), so each one runs in a counting scope; a public function-valued field (an arrow property) is refused:
+// it lives on the instance, where `scopeEntryPoints` cannot wrap it; so is a public member whose computed name is not
+// a literal (`[name]()`): its RPC name cannot be checked.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import ts from "typescript";
@@ -35,11 +38,13 @@ export const BINDING_FILES: Record<string, string> = {
   "packages/runtime/src/stubs.ts": "the runtime's stub helpers (shardStub, singletonStub, hasSystemBinding)",
 };
 const STUBS_FILE = "packages/runtime/src/stubs.ts";
+/** Files that may name `nativeShardStub`: where it is defined, and the entry point that exports it as `shardStub`. */
+const NATIVE_STUB_FILES = new Set([STUBS_FILE, "packages/runtime/src/index.ts"]);
 export const SHARD_FILE = "packages/runtime/src/shard.ts";
 
 const ID_METHODS = new Set(["idFromName", "getByName", "idFromString"]);
 /** A file that mentions none of these cannot break a rule (checkRepo skips parsing it). */
-const MENTIONS = /idFromName|getByName|idFromString|SHARD|SYSTEM|AUTH|shardStub|\\u/;
+const MENTIONS = /idFromName|getByName|idFromString|SHARD|SYSTEM|AUTH|shardStub|ShardStub|\\u/;
 const BINDINGS = new Set(["SHARD", "SYSTEM", "AUTH"]);
 /** Arguments that name a singleton instance: the message then points at the helper to use. */
 const SINGLETON_ARG = /^(["'`](system|auth|global:main)["'`]|REPLICATED_SOURCE|.*\binstance\b.*)$/;
@@ -84,6 +89,9 @@ export function checkFile(path: string, text: string): Violation[] {
         if (args.some((a) => /^REPLICATED_SOURCE$|^["'`]global:main["'`]$/.test(a.trim()))) add(node, `shardStub(${args.join(", ")}) makes a global:main stub outside stubs.ts: use singletonStub(env, "global", manifest)`);
       }
     }
+    if (!NATIVE_STUB_FILES.has(path) && ts.isIdentifier(node) && node.text === "nativeShardStub") {
+      add(node, "names nativeShardStub, the uncounted stub helper exported for app code: the runtime and components use shardStub / singletonStub (packages/runtime/src/stubs.ts), which count global:main");
+    }
     if (!namedOk && (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))) {
       // The method read as a value rather than called (`ns.idFromName.call(…)`, `Reflect.apply(ns.idFromName, …)`,
       // `const f = ns.getByName`): a call through it would escape the call rule above.
@@ -109,16 +117,22 @@ export function checkFile(path: string, text: string): Violation[] {
 const hasModifier = (node: ts.Node, kind: ts.SyntaxKind) => (ts.canHaveModifiers(node) ? (ts.getModifiers(node) ?? []).some((m) => m.kind === kind) : false);
 
 /** The Shard class's public members: its RPC-reachable methods, and the function-valued fields and accessors it must not have. */
-export function shardMembers(shardSource: string): { methods: string[]; fields: string[] } | null {
+export function shardMembers(shardSource: string): { methods: string[]; fields: string[]; computed: string[] } | null {
   const sf = parse(SHARD_FILE, shardSource);
   const cls = sf.statements.find((s): s is ts.ClassDeclaration => ts.isClassDeclaration(s) && s.name?.text === "Shard");
   if (!cls) return null;
   const methods: string[] = [];
   const fields: string[] = [];
+  const computed: string[] = [];
   for (const m of cls.members) {
     if (!m.name || ts.isPrivateIdentifier(m.name) || hasModifier(m, ts.SyntaxKind.PrivateKeyword) || hasModifier(m, ts.SyntaxKind.StaticKeyword)) continue;
-    const name = ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) ? m.name.text : null;
-    if (!name) continue;
+    const key = ts.isComputedPropertyName(m.name) ? m.name.expression : m.name;
+    const name = ts.isIdentifier(key) && !ts.isComputedPropertyName(m.name) ? key.text : ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key) || ts.isNumericLiteral(key) ? key.text : null;
+    if (name === null) {
+      // `[name]()`, `[Symbol.x]()`: RPC exposes a string-named one under a name this check cannot read.
+      if (ts.isMethodDeclaration(m) || ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m) || ts.isPropertyDeclaration(m)) computed.push(m.name.getText(sf));
+      continue;
+    }
     if (ts.isMethodDeclaration(m)) {
       if (!methods.includes(name)) methods.push(name);
     } else if (ts.isGetAccessorDeclaration(m) || ts.isSetAccessorDeclaration(m)) {
@@ -126,7 +140,7 @@ export function shardMembers(shardSource: string): { methods: string[]; fields: 
       if (!fields.includes(name)) fields.push(name);
     } else if (ts.isPropertyDeclaration(m) && m.initializer && (ts.isArrowFunction(m.initializer) || ts.isFunctionExpression(m.initializer))) fields.push(name);
   }
-  return { methods, fields };
+  return { methods, fields, computed };
 }
 
 /** The Shard's public methods (not `private`, `#private` or `static`), from shard.ts. */
@@ -159,6 +173,7 @@ export function checkEntryPoints(shardSource: string): Violation[] {
   const out: Violation[] = [];
   for (const m of members.methods) if (!listed.includes(m)) out.push({ file: SHARD_FILE, line: 1, message: `Shard.${m} is a public method missing from SHARD_ENTRY_POINTS (its calls would not be counted per operation)` });
   for (const f of members.fields) out.push({ file: SHARD_FILE, line: 1, message: `Shard.${f} is a public function-valued field or accessor (get/set), reachable over RPC: make it a method (listed in SHARD_ENTRY_POINTS) or private; neither can run in a counting scope` });
+  for (const c of members.computed) out.push({ file: SHARD_FILE, line: 1, message: `Shard has a public member with a computed name, ${c}, that is not a string literal: RPC may expose it under a name SHARD_ENTRY_POINTS cannot list; use a plain method name, or make it private` });
   for (const l of listed) if (!members.methods.includes(l)) out.push({ file: SHARD_FILE, line: 1, message: `SHARD_ENTRY_POINTS lists ${l}, which is not a public method of Shard` });
   return out;
 }

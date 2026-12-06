@@ -13,6 +13,7 @@ import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { hasSystemBinding } from "./stubs.ts";
+import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
@@ -145,6 +146,16 @@ const MANAGED = new Set(["BETTER_AUTH_SECRET"]);
 export const ADMIN_UPLOAD_MAX = 25 * 1024 * 1024;
 
 export type AdminFeature = (typeof ADMIN_FEATURES)[number];
+
+/**
+ * The features `capabilities` lists. Without AsyncLocalStorage (an embedded Worker with neither `nodejs_als` nor
+ * `nodejs_compat`) nothing is counted and doubles 10..12 read 0: leaving `metrics/singletons` out makes the dashboard
+ * say "not reported" rather than show a 0 nobody measured. (Worker entry points wait for AsyncLocalStorage to settle
+ * before the handler runs, worker.ts.)
+ */
+export function advertisedFeatures(singletonScopes: boolean): AdminFeature[] {
+  return ADMIN_FEATURES.filter((f) => f !== "metrics/singletons" || singletonScopes);
+}
 
 export interface AdminCapabilities {
   ok: true;
@@ -331,7 +342,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
     const body: AdminCapabilities = {
       ok: true,
       level: ADMIN_API_LEVEL,
-      features: [...ADMIN_FEATURES],
+      features: advertisedFeatures(singletonScopesAvailable()),
       auth: !!deps.config.auth?.rotateKeys,
       ...(deps.config.auth?.remote ? { authFrom: deps.config.auth.remote.from } : {}),
       files: !!deps.env.EMBER_FILES,

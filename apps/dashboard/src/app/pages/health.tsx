@@ -108,6 +108,7 @@ export function Health({ project, env }: { project: string; env: string }) {
         <button
           type="button"
           onClick={() => {
+            caps.reload();
             fns.reload();
             hot.reload();
             shards.reload();

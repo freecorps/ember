@@ -40,14 +40,24 @@ function workerHint(shard: string): string | undefined {
 }
 
 /**
- * A shard's Durable Object stub. `global:main` is a singleton (PLAN D16): its stub counts every RPC made through it
- * (singletons.ts), whether the name was written as `REPLICATED_SOURCE` or reached by routing (`ctx.onShard`, a
- * function routed to the global shard).
+ * `@freecorps/ember-runtime`'s public `shardStub`: the native Durable Object stub, uncounted for every shard, as before
+ * #221, so it stays usable where workerd wants a native stub (`evictDurableObject`, `runInDurableObject`). Like Auth's
+ * public `stub()`, it is app code's way in, not the runtime's: `lint:singletons` refuses it inside packages/*\/src
+ * (the runtime calls `shardStub` below).
  */
-export function shardStub(env: EmberEnv, manifest: Pick<SchemaManifest, "shards">, shard: string): DurableObjectStub<Shard> {
+export function nativeShardStub(env: EmberEnv, manifest: Pick<SchemaManifest, "shards">, shard: string): DurableObjectStub<Shard> {
   const hint = locationHintFor(manifest, env, shard);
   const id = env.SHARD.idFromName(shard);
-  const stub = (hint ? env.SHARD.get(id, { locationHint: hint as DurableObjectLocationHint }) : env.SHARD.get(id)) as unknown as DurableObjectStub<Shard>;
+  return (hint ? env.SHARD.get(id, { locationHint: hint as DurableObjectLocationHint }) : env.SHARD.get(id)) as unknown as DurableObjectStub<Shard>;
+}
+
+/**
+ * A shard's Durable Object stub, as the runtime makes it. `global:main` is a singleton (PLAN D16): its stub counts
+ * every RPC made through it (singletons.ts), whether the name was written as `REPLICATED_SOURCE` or reached by routing
+ * (`ctx.onShard`, a function routed to the global shard).
+ */
+export function shardStub(env: EmberEnv, manifest: Pick<SchemaManifest, "shards">, shard: string): DurableObjectStub<Shard> {
+  const stub = nativeShardStub(env, manifest, shard);
   return shard === REPLICATED_SOURCE ? countedStub(stub, "global") : stub;
 }
 

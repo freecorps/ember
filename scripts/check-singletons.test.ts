@@ -114,12 +114,39 @@ describe("check-singletons", () => {
   private get fine(): number { return 1; }
 }
 export const SHARD_ENTRY_POINTS = ["plain", "generic", "pub", "promised", "sync", "alarm", "prot"] as const satisfies readonly string[];`;
-    expect(shardMembers(cls)).toEqual({ methods: ["plain", "generic", "pub", "promised", "sync", "alarm", "prot"], fields: ["arrow", "leak"] });
+    expect(shardMembers(cls)).toEqual({ methods: ["plain", "generic", "pub", "promised", "sync", "alarm", "prot"], fields: ["arrow", "leak"], computed: [] });
     expect(checkEntryPoints(cls).map((v) => v.message)).toEqual([
       "Shard.arrow is a public function-valued field or accessor (get/set), reachable over RPC: make it a method (listed in SHARD_ENTRY_POINTS) or private; neither can run in a counting scope",
       "Shard.leak is a public function-valued field or accessor (get/set), reachable over RPC: make it a method (listed in SHARD_ENTRY_POINTS) or private; neither can run in a counting scope",
     ]);
     // A list naming a field (not a prototype method) is refused too: scopeEntryPoints would throw at load.
     expect(checkEntryPoints(cls.replace(`"prot"]`, `"prot", "arrow"]`)).map((v) => v.message)).toContain("SHARD_ENTRY_POINTS lists arrow, which is not a public method of Shard");
+  });
+
+  test("computed member names: a string literal counts as its text, any other computed name is refused", () => {
+    const cls = (members: string, listed: string) => `export class Shard extends DurableObject {
+${members}
+}
+export const SHARD_ENTRY_POINTS = [${listed}] as const;`;
+    // `["query"]()` is RPC method `query`: an empty list misses it, as it would miss `query()`.
+    expect(checkEntryPoints(cls(`  async ["query"](): Promise<void> {}`, "")).map((v) => v.message)).toEqual(["Shard.query is a public method missing from SHARD_ENTRY_POINTS (its calls would not be counted per operation)"]);
+    expect(checkEntryPoints(cls(`  async ["query"](): Promise<void> {}`, `"query"`))).toEqual([]);
+    expect(checkEntryPoints(cls("  async [`run`](): Promise<void> {}", `"run"`))).toEqual([]);
+    // A computed arrow field is a field like any other.
+    expect(checkEntryPoints(cls(`  ["query"] = async (): Promise<void> => {};`, "")).map((v) => v.message)).toEqual([
+      "Shard.query is a public function-valued field or accessor (get/set), reachable over RPC: make it a method (listed in SHARD_ENTRY_POINTS) or private; neither can run in a counting scope",
+    ]);
+    // A name the check cannot read is refused; a private one is fine.
+    expect(checkEntryPoints(cls(`  async [name](): Promise<void> {}`, "")).map((v) => v.message)).toEqual([
+      "Shard has a public member with a computed name, [name], that is not a string literal: RPC may expose it under a name SHARD_ENTRY_POINTS cannot list; use a plain method name, or make it private",
+    ]);
+    expect(checkEntryPoints(cls(`  private async [name](): Promise<void> {}`, ""))).toEqual([]);
+  });
+
+  test("nativeShardStub (the uncounted public helper) is refused outside stubs.ts and the runtime's index.ts", () => {
+    expect(messages("packages/runtime/src/x.ts", `import { nativeShardStub } from "./stubs.ts";\nnativeShardStub(env, manifest, shard);`)).toHaveLength(2);
+    expect(messages("packages/flags/src/x.ts", `const s = nativeShardStub;`)[0]).toMatch(/names nativeShardStub/);
+    expect(messages("packages/runtime/src/index.ts", `export { locationHintFor, nativeShardStub as shardStub } from "./stubs.ts";`)).toEqual([]);
+    expect(messages("packages/runtime/src/stubs.ts", `export function nativeShardStub() {}`)).toEqual([]);
   });
 });
