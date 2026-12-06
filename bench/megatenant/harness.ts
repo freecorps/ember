@@ -32,7 +32,7 @@ import { retryWithTimeout } from "./runs.ts";
 import type schema from "./ember/schema.ts";
 import { BOARDS, boardName, DEFAULT_SEED, idsEndFor, megatenantData, type Mode } from "./shape.ts";
 import { cpuPerOp, latency, marginalCpuUs, type Latency } from "./stats.ts";
-import { markRelativeSaturation, openLoop, workloadPlan, workloadRng, type CreateOp, type OpenLoopResult } from "./workload.ts";
+import { ArrivalResults, intendedArrivals, markRelativeSaturation, openLoop, workloadPlan, workloadRng, type CreateOp, type OpenLoopResult } from "./workload.ts";
 
 export const BENCH_DIR = import.meta.dirname;
 const ADMIN_TOKEN = "megatenant-bench-admin";
@@ -708,8 +708,11 @@ async function run(o: HarnessOptions, partial: PartialHarnessResult): Promise<Ha
     }
     log(`[${mode}] ${subscriberCount} subscribers on ${watchers.size} boards (${watchersPerBoard} per board)`);
     const created: Array<{ id: string; key: string; due: number }> = [];
-    /** Create arrival i's order id (null when it failed), for the post that bills it (`workloadPlan.post`). */
-    const createdIds: Array<Promise<string | null>> = [];
+    /**
+     * Create arrival i's order id, for the post that bills it (`workloadPlan.post`): one slot per intended arrival, so a
+     * post waits for its create even before it is sent; null when it failed or was never sent (saturation).
+     */
+    const createdIds = new ArrivalResults<string>(intendedArrivals(mixRates.create, options.mixMs));
     /** List arrival i's result, for the arrival that reads its next page. */
     const listResults: Array<Promise<{ continueCursor: string; isDone: boolean } | null>> = [];
     const writers = Array.from({ length: 4 }, () => client());
@@ -746,20 +749,23 @@ async function run(o: HarnessOptions, partial: PartialHarnessResult): Promise<Ha
               created.push({ id: id as string, key: boardKey(op.tenant, op.board), due });
               return id as string;
             });
-          createdIds[i] = p.catch(() => null);
+          p.then(
+            (id) => createdIds.settle(i, id),
+            () => createdIds.settle(i, null),
+          );
           return p;
         },
-      }),
+      }).finally(() => createdIds.settleRest()),
       openLoop({
         rate: mixRates.post,
         ms: mixMs,
         maxInFlight,
         fire: async (i) => {
-          // The order created POST_LAG_S earlier in the create stream's schedule (waiting for it if it is still in
-          // flight); a seed order the import did not invoice when there is none (the window's first second, or a
-          // create that was not sent or failed).
+          // The order created POST_LAG_S earlier in the create stream's schedule (waiting for it if it is not sent
+          // yet or still in flight); a seed order the import did not invoice when there is none (the window's first
+          // second), or when that create was not sent or failed.
           const op = ops.post(i);
-          const id = op.create === null ? null : await (createdIds[op.create] ?? null);
+          const id = op.create === null ? null : await createdIds.get(op.create);
           const orderId = id ?? data.id("orders", op.tenant, op.order);
           if (await poster().mutation(postRef, { orderId, actor: "poster" }, { shard: data.tenants[op.tenant]!.shard })) posted++;
           else skipped++;
@@ -878,8 +884,10 @@ async function run(o: HarnessOptions, partial: PartialHarnessResult): Promise<Ha
       if (r.errors) invalid.push(`step ${rate}/s: ${r.errors} errors (${r.firstErrors.join("; ")})`);
       log(`[${mode}] step ${rate}/s: ${JSON.stringify(step)}`);
     }
-    // The relative criterion needs every step (workload.ts); it can only add saturation reasons.
+    // The relative criterion needs every step (workload.ts); it can only add saturation reasons. The final state is
+    // logged (each step's line above was written before it).
     markRelativeSaturation(steps);
+    log(`[${mode}] steps, final saturation: ${steps.map((s) => `${s.targetPerSecond}/s ${s.saturated ? `saturated (${s.saturatedBy.join("; ")})` : "not saturated"}`).join(", ")}`);
 
     return {
       valid: invalid.length === 0,

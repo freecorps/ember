@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { counterDelta } from "../harness.ts";
 import { collectRuns, retryWithTimeout, summarize } from "../runs.ts";
 import { cpuPerOp, latency, marginalCpuUs, percentile, spread } from "../stats.ts";
-import { markRelativeSaturation, openLoop, POST_LAG_S, workloadPlan, workloadRng, type WorkloadShape } from "../workload.ts";
+import { ArrivalResults, intendedArrivals, markRelativeSaturation, openLoop, POST_LAG_S, workloadPlan, workloadRng, type WorkloadShape } from "../workload.ts";
 
 describe("workload PRNG", () => {
   it("has no short cycle: 1M draws are nearly all distinct", () => {
@@ -185,11 +185,64 @@ describe("open loop", () => {
 describe("relative saturation", () => {
   const step = (rate: number, p50: number) => ({ targetPerSecond: rate, ms: { n: 1, p50, p95: p50, p99: p50, max: p50 }, saturated: false, saturatedBy: [] as string[] });
 
-  it("a step whose p50 is over 5 × the lowest step's is saturated, and says so", () => {
-    const steps = [step(200, 3), step(100, 4), step(400, 19), step(800, 21)];
+  it("the baseline is the lowest p50 among unsaturated steps (not the lowest rate's), and the reason names it", () => {
+    const steps = [step(200, 3), step(100, 4), step(400, 19), step(800, 14)];
     markRelativeSaturation(steps);
-    expect(steps.map((s) => s.saturated)).toEqual([false, false, false, true]);
-    expect(steps[3]!.saturatedBy).toEqual(["p50 > 5 × the 100/s step's p50"]);
+    expect(steps.map((s) => s.saturated)).toEqual([false, false, true, false]);
+    expect(steps[2]!.saturatedBy).toEqual(["p50 > 5 × the 200/s step's p50 (the lowest unsaturated)"]);
+  });
+
+  it("a lowest-rate step that is already saturated is not the baseline", () => {
+    // The 100/s step queued (another criterion fired): its 200 ms p50 would hide every later step's queueing.
+    const sat = { ...step(100, 200), saturated: true, saturatedBy: ["p50 > 100 ms"] };
+    const steps = [sat, step(200, 3), step(400, 20), step(800, 10)];
+    markRelativeSaturation(steps);
+    expect(steps.map((s) => s.saturated)).toEqual([true, false, true, false]);
+    expect(steps[0]!.saturatedBy).toEqual(["p50 > 100 ms", "p50 > 5 × the 200/s step's p50 (the lowest unsaturated)"]);
+    expect(steps[2]!.saturatedBy).toEqual(["p50 > 5 × the 200/s step's p50 (the lowest unsaturated)"]);
+  });
+
+  it("with no unsaturated step, the criterion is skipped", () => {
+    const steps = [100, 200].map((r, i) => ({ ...step(r, 150 * (i + 1) ** 3), saturated: true, saturatedBy: ["p50 > 100 ms"] }));
+    markRelativeSaturation(steps);
+    expect(steps.map((s) => s.saturatedBy)).toEqual([["p50 > 100 ms"], ["p50 > 100 ms"]]);
+  });
+});
+
+describe("posts and their creates", () => {
+  it("a post waits for a create not sent yet, and gets null for an unsent or failed one", async () => {
+    // Creates: 1,000/s for 50 ms (50 intended), one in flight at a time, each taking 5 ms: the window closes long
+    // before they are all sent (unsent). Create 2 fails.
+    const ids = new ArrivalResults<string>(intendedArrivals(1_000, 50));
+    // A post of create 1 reads before create 1 is even sent: it must wait for it, not fall back to a seed order.
+    const early = ids.get(1);
+    const creates = openLoop({
+      rate: 1_000,
+      ms: 50,
+      maxInFlight: 1,
+      fire: async (i) => {
+        await new Promise((r) => setTimeout(r, 5));
+        if (i === 2) {
+          ids.settle(i, null);
+          throw new Error("conflict");
+        }
+        ids.settle(i, `order-${i}`);
+      },
+    }).finally(() => ids.settleRest());
+    expect(await early).toBe("order-1");
+    const r = await creates;
+    expect(r.unsent).toBeGreaterThan(0);
+    expect(r.errors).toBe(1);
+    const got = await Promise.all(Array.from({ length: r.intended }, (_, i) => ids.get(i)));
+    expect(got[0]).toBe("order-0");
+    expect(got[2]).toBeNull();
+    // Every create that was sent and succeeded has its id; every unsent one (the tail) is null.
+    expect(got.filter((x) => x !== null)).toHaveLength(r.ok);
+    expect(got.slice(r.sent).every((x) => x === null)).toBe(true);
+    // Out of range: null; a second settle is ignored.
+    expect(await ids.get(r.intended + 5)).toBeNull();
+    ids.settle(0, "other");
+    expect(await ids.get(0)).toBe("order-0");
   });
 });
 

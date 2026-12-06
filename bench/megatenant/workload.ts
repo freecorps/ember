@@ -59,8 +59,8 @@ export interface CreateOp {
 }
 
 /**
- * An invoice post: the order made by create arrival `create` (null: none is due yet), else, when that create was not
- * sent or failed, the seed order `order` of `tenant` (one the import did not invoice).
+ * An invoice post: the order made by create arrival `create` (null: none is due yet), or a seed order (`order` of
+ * `tenant`, one the import did not invoice) when that create was not sent or failed.
  */
 export interface PostOp {
   create: number | null;
@@ -180,12 +180,44 @@ const TREND_MIN_SAMPLES = 10;
 const now = () => performance.now();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** The arrivals an open-loop stream schedules in its window (`openLoop`'s `intended`). */
+export function intendedArrivals(rate: number, ms: number): number {
+  return Math.floor((rate * ms) / 1000);
+}
+
+/**
+ * One result per intended arrival of a stream, created before the stream starts: a reader of arrival i (a post
+ * billing create i) waits for it, whether that arrival was sent yet or not. `settle(i, v)` gives arrival i's result
+ * (null when it failed); `settleRest()`, when the stream is over, gives null to every arrival that was never sent.
+ * Out of range reads get null.
+ */
+export class ArrivalResults<T> {
+  private readonly slots: Array<{ promise: Promise<T | null>; resolve: (v: T | null) => void }>;
+  constructor(n: number) {
+    this.slots = Array.from({ length: n }, () => {
+      let resolve!: (v: T | null) => void;
+      const promise = new Promise<T | null>((r) => (resolve = r));
+      return { promise, resolve };
+    });
+  }
+  get(i: number): Promise<T | null> {
+    return this.slots[i]?.promise ?? Promise.resolve(null);
+  }
+  /** Arrival i's result; a later settle of the same arrival is ignored. */
+  settle(i: number, v: T | null): void {
+    this.slots[i]?.resolve(v);
+  }
+  settleRest(): void {
+    for (const s of this.slots) s.resolve(null);
+  }
+}
+
 /** Runs one open-loop stream: arrival i is due at `start + i / rate`, sent then whatever is still in flight. */
 export async function openLoop(o: OpenLoopOptions): Promise<OpenLoopResult> {
   if (!(o.rate > 0 && Number.isFinite(o.rate))) throw new RangeError(`openLoop: rate must be > 0, got ${o.rate}`);
   const t0 = now();
   const end = t0 + o.ms;
-  const intended = Math.floor((o.rate * o.ms) / 1000);
+  const intended = intendedArrivals(o.rate, o.ms);
   const lat: number[] = [];
   const first: number[] = [];
   const last: number[] = [];
@@ -267,17 +299,19 @@ export async function openLoop(o: OpenLoopOptions): Promise<OpenLoopResult> {
 }
 
 /**
- * The relative criterion over a step load: a step whose p50 is over RELATIVE_FACTOR times the p50 of the lowest-rate
- * step is saturated (the server queues long before the absolute SATURATED_MS mark when unloaded requests take ~3 ms).
- * Adds the reason to `saturatedBy` in place.
+ * The relative criterion over a step load: a step whose p50 is over RELATIVE_FACTOR times the baseline is saturated
+ * (the server queues long before the absolute SATURATED_MS mark when unloaded requests take ~3 ms). The baseline is
+ * the lowest p50 among the steps no other criterion saturated (a saturated step's p50 is not an unloaded one); with
+ * none, the criterion is skipped. Adds the reason to `saturatedBy` in place.
  */
 export function markRelativeSaturation(steps: Array<Pick<OpenLoopResult, "targetPerSecond" | "ms" | "saturated" | "saturatedBy">>): void {
-  const lowest = steps.reduce<(typeof steps)[number] | undefined>((a, s) => (!a || s.targetPerSecond < a.targetPerSecond ? s : a), undefined);
-  const base = lowest?.ms.p50;
-  if (!lowest || base === null || base === undefined) return;
+  let base: (typeof steps)[number] | undefined;
+  for (const s of steps) if (!s.saturated && s.ms.p50 !== null && (!base || s.ms.p50 < base.ms.p50!)) base = s;
+  if (!base) return;
+  const p50 = base.ms.p50!;
   for (const s of steps) {
-    if (s === lowest || s.ms.p50 === null || !(s.ms.p50 > RELATIVE_FACTOR * base)) continue;
-    s.saturatedBy.push(`p50 > ${RELATIVE_FACTOR} × the ${lowest.targetPerSecond}/s step's p50`);
+    if (s === base || s.ms.p50 === null || !(s.ms.p50 > RELATIVE_FACTOR * p50)) continue;
+    s.saturatedBy.push(`p50 > ${RELATIVE_FACTOR} × the ${base.targetPerSecond}/s step's p50 (the lowest unsaturated)`);
     s.saturated = true;
   }
 }
