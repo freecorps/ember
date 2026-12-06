@@ -21,7 +21,7 @@
 // id on any table, within the engine's window (`[now - 30 days, now + 60 s]`): set `ids.end` to the load time when
 // loading through mutations. A raw import (`ember import ember`, `emberExportZip`) has no window.
 
-import { literalValue, shapeAtPath, validate, type FieldShape, type GenericId, type ObjectShape, type Shape } from "@freecorps/ember-values";
+import { literalValue, validate, type FieldShape, type GenericId, type ObjectShape, type Shape } from "@freecorps/ember-values";
 import { makeIdMicros, parseId, type DataModelFromSchema, type SchemaManifest, type TableManifest } from "@freecorps/ember-server";
 import { apportion, hashString, mix, permute, Rng, Zipf } from "./synthetic-random.ts";
 

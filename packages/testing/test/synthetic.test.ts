@@ -586,6 +586,12 @@ describe("synthetic: scatter", () => {
       expect(bad).toBe(0);
       expect(seen.size).toBe(n);
     }
+    // Domains past 2^32 (the bit length is counted with integer ops, not Math.log2): values stay in range and distinct.
+    for (const n of [2 ** 32 + 1, 2 ** 40 + 3]) {
+      const xs = [0, 1, 2, n - 2, n - 1].map((i) => permute(i, n, 7));
+      expect(xs.every((x) => Number.isSafeInteger(x) && x >= 0 && x < n)).toBe(true);
+      expect(new Set(xs).size).toBe(xs.length);
+    }
   });
 
   it("zipf references with scatter spread the hot rows; tenant sizes can be scattered too", () => {
