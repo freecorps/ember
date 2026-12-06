@@ -286,7 +286,11 @@ describe("backfill: a projected row keys exactly like the whole document", () =>
       if (!paths.length) paths.push(PATHS[Math.floor(rnd() * PATHS.length)]!);
       const p = projectLayout(layout, paths);
       const got = s.driver.exec(`SELECT ${p.select} FROM "orders" ORDER BY "_rowid"`).rows.map((r) => decodeRow(p.layout, r) as Record<string, unknown>);
-      if (got.length !== full.length) mismatches.push(`${paths.join(",")}: ${got.length} rows, want ${full.length}`);
+      if (got.length !== full.length) {
+        // Reported, and the rows of this path set are not compared (they cannot be paired); `rows` then falls short too.
+        mismatches.push(`${paths.join(",")}: ${got.length} rows, want ${full.length}`);
+        continue;
+      }
       const key = (d: Record<string, unknown>) => Buffer.from(docKey(d as any, paths)).toString("hex");
       for (let i = 0; i < full.length; i++) {
         rows++;
