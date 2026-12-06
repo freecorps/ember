@@ -1,7 +1,14 @@
 // Option `multiTab` (PR 4C-4d): one socket per shard for all tabs of an origin, through the tab that leads. Tabs here are
 // clients with their own fake BroadcastChannel endpoints and Web Lock scopes (test/fake-tabs.ts) on one fake server.
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { makeClient, messagesServer, SHARD, tick, until } from "./helpers.ts";
+//
+// Simulated time (#266). Every test here except the one over the platform's own BroadcastChannel runs on fake
+// `setTimeout`/`setInterval`/`Date`: a BroadcastChannel hop of the fake tabs is a 0 ms timer, and the hub's own timers
+// (`clientIdTimeoutMs`, `openTimeoutMs`, heartbeats) are timers too. On wall-clock time a busy machine let those timers
+// win against message hops (a follower that missed the leader's clientId opened a socket of its own); here `until`
+// runs the simulation in order (what is due now, then the next timer), so CPU load cannot reorder it. A window in which
+// something must not happen is `elapse(ms)`: that much simulated time passes, every timer in it fires.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { makeClient, messagesServer, SHARD, until as untilRealTime } from "./helpers.ts";
 import { FakeBrowser, FakeFunctionError, type FakeTab } from "../src/testing.ts";
 import { multiTabSupported, unsafeRef, type EmberClientOptions, type QueryReference, type QuerySnapshot } from "../src/index.ts";
 import { createMultiTab, multiTab, socketIdentityKey, type LockManagerLike, type MultiTabOptions } from "../src/multitab.ts";
@@ -41,9 +48,82 @@ interface Tab {
 }
 
 const open: Tab[] = [];
+beforeEach(() => {
+  // `setImmediate` and `queueMicrotask` stay real: `until` yields to the event loop with the first, and the fake locks
+  // and sockets run on the second.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  // As Node does, a delay under 1 ms is 1 ms. The fake clock makes a 0 ms timer due at once outside a tick but 1 ms later
+  // inside one, so a timer set by the test (or in a microtask between ticks) could fire before an older one: two
+  // messages posted on a fake BroadcastChannel would arrive out of order. With the clamp, same-delay timers keep the order
+  // they were set in. (`useRealTimers` puts the real `setTimeout` back.)
+  const fakeSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = Object.assign((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => fakeSetTimeout(fn, Math.max(1, Number(ms) || 0), ...args), fakeSetTimeout) as typeof setTimeout;
+});
 afterEach(() => {
   for (const t of open.splice(0)) t.client.close();
+  hubsLoading.clear();
+  vi.useRealTimers();
 });
+
+const realTurn = () => new Promise<void>((r) => setImmediate(r));
+/**
+ * Clients whose hub module is still being loaded (the older `multiTab` option loads it with `import()`: real module
+ * loading, not a timer). No simulated time passes while one is: the load is instant on the simulated clock, so a
+ * hub timer can never fire because the machine was slow to load a module.
+ */
+const hubsLoading = new Set<() => boolean>();
+
+/** Real work the simulated clock must wait for: a hub still loading. */
+const hubLoading = () => [...hubsLoading].some((still) => still());
+
+/** Waits, on real time and without moving the simulated clock, while `busy()` holds (up to 5 s). */
+async function waitReal(busy: () => boolean, cond: () => unknown = () => false): Promise<void> {
+  const since = performance.now();
+  while (busy() && !cond()) {
+    if (performance.now() - since > 5_000) throw new Error("stuck for 5 s: a hub still loading, or no timer left and the condition never held");
+    await realTurn();
+  }
+}
+
+/**
+ * Runs the simulation until `cond` holds: whatever is due now settles (a real event-loop turn: every microtask), then
+ * the clock moves to the next timer and fires it. Fails once `budgetMs` of simulated time passed without it. While real
+ * work is in flight (a hub still loading, or no timer at all, as when a closed client's RUM chunk is still loading) no
+ * simulated time passes.
+ */
+async function until(cond: () => unknown, budgetMs = 2_000): Promise<void> {
+  const end = Date.now() + budgetMs;
+  for (;;) {
+    await realTurn();
+    if (cond()) return;
+    if (Date.now() >= end) throw new Error(`condition not met within ${budgetMs} simulated ms`);
+    if (hubLoading() || vi.getTimerCount() === 0) {
+      await waitReal(() => hubLoading() || vi.getTimerCount() === 0, cond);
+      continue;
+    }
+    await vi.advanceTimersToNextTimerAsync();
+  }
+}
+
+/** Runs the simulation until `p` settles: its outcome. */
+async function settled<T>(p: Promise<T>, budgetMs?: number): Promise<T> {
+  let done = false;
+  p.then(
+    () => (done = true),
+    () => (done = true),
+  );
+  await until(() => done, budgetMs);
+  return p;
+}
+
+/** Exactly `ms` of simulated time pass (1 ms at a time, no hub loading meanwhile): every timer due in it fires, in order. */
+async function elapse(ms: number): Promise<void> {
+  for (let i = 0; i < ms; i++) {
+    await waitReal(hubLoading);
+    await vi.advanceTimersByTimeAsync(1);
+  }
+  await waitReal(hubLoading);
+}
 
 function tabClient(browser: FakeBrowser, server: FakeEmberServer, opts: Partial<EmberClientOptions> & { openTimeoutMs?: number; tabs?: Partial<MultiTabOptions>; holdNew?: boolean; plugin?: boolean } = {}): Tab {
   const tab = browser.tab();
@@ -57,13 +137,23 @@ function tabClient(browser: FakeBrowser, server: FakeEmberServer, opts: Partial<
     }
   };
   const { openTimeoutMs, tabs, holdNew: _hold, plugin, ...rest } = opts;
-  const mt: MultiTabOptions = { locks: tab.locks, BroadcastChannel: tab.BroadcastChannel, lifecycle: false, openTimeoutMs: openTimeoutMs ?? 2_000, clientIdTimeoutMs: 100, ...tabs };
+  // The hub opens its channels in its constructor: the first one says it is built.
+  let built = false;
+  const BC = class extends tab.BroadcastChannel {
+    constructor(name: string) {
+      super(name);
+      built = true;
+    }
+  };
+  const mt: MultiTabOptions = { locks: tab.locks, BroadcastChannel: BC, lifecycle: false, openTimeoutMs: openTimeoutMs ?? 2_000, clientIdTimeoutMs: 100, ...tabs };
   const client = makeClient(server, {
     WebSocket: WS,
     // The older option (a plain object: the hub is loaded with `import()`), or `multiTab()` of the subpath.
     multiTab: plugin ? multiTab(mt) : mt,
     ...rest,
   });
+  // Until it is built the client says "starting"; a client closed before that ends up with no role.
+  hubsLoading.add(() => !built && client.tabRole === "starting");
   const t: Tab = {
     tab,
     client,
@@ -86,6 +176,20 @@ function watch(client: Tab["client"], ref: QueryReference, args: Record<string, 
 
 const shardSockets = (server: FakeEmberServer) => server.open(SHARD);
 const sentOf = (ws: FakeSocket, t: string) => ws.sent.filter((m) => m !== "ping" && m.t === t);
+
+/**
+ * Counts the frames of type `t` other tabs posted to the leader of hub `name`, as seen by a tab of its own on the
+ * leader's channel. It joined after the leader, so the leader got each message before it did, at the same instant.
+ */
+function toLeader(browser: FakeBrowser, name: string): (t: string) => number {
+  const got: unknown[] = [];
+  new (browser.tab().BroadcastChannel)(`ember-ws:${name}:leader`).addEventListener("message", (ev) => got.push(ev.data));
+  return (t) =>
+    got.filter((m) => {
+      const x = m as { k?: unknown; data?: unknown };
+      return x.k === "send" && typeof x.data === "string" && x.data.includes(`"t":"${t}"`);
+    }).length;
+}
 
 describe("socketIdentityKey", () => {
   it("anonymous, opaque by string, a JWT by its claims apart from exp/iat/nbf/jti", () => {
@@ -129,12 +233,12 @@ describe("multiTab: one socket per shard for every tab", () => {
     // The same query in three tabs: one subscription on the shard.
     expect(server.subscriptionCount(SHARD)).toBe(1);
     // Tabs without a stored clientId took the leader's: a mutation's dedup key does not depend on the socket.
-    await Promise.all([a.client.ready(), b.client.ready(), c.client.ready()]);
+    await settled(Promise.all([a.client.ready(), b.client.ready(), c.client.ready()]));
     expect(b.client.clientId).toBe(a.client.clientId);
     expect(c.client.clientId).toBe(a.client.clientId);
 
-    await expect(b.client.mutation(send, { channel: "g", body: "from b" })).resolves.toBeTypeOf("string");
-    await expect(c.client.mutation(send, { channel: "g", body: "from c" })).resolves.toBeTypeOf("string");
+    await expect(settled(b.client.mutation(send, { channel: "g", body: "from b" }))).resolves.toBeTypeOf("string");
+    await expect(settled(c.client.mutation(send, { channel: "g", body: "from c" }))).resolves.toBeTypeOf("string");
     await until(() => ws.every((w) => (w.value() as string[] | undefined)?.length === 2));
     expect(server.executions).toBe(2);
     expect(shardSockets(server)).toHaveLength(1);
@@ -165,10 +269,10 @@ describe("multiTab: one socket per shard for every tab", () => {
     const wa = watch(a.client, list, { channel: "g" });
     const wb = watch(b.client, list, { channel: "g" });
     await until(() => wa.ok() && wb.ok());
-    await Promise.all([b.client.mutation(send, { channel: "g", body: "1" }), b.client.mutation(send, { channel: "g", body: "2" })]);
+    await settled(Promise.all([b.client.mutation(send, { channel: "g", body: "1" }), b.client.mutation(send, { channel: "g", body: "2" })]));
     await until(() => (wa.value() as string[]).length === 2 && (wb.value() as string[]).length === 2);
     // One-shot over the socket (feature "query"): `q` with a rewritten qid, its `qres` routed back.
-    await expect(b.client.query(list, { channel: "g" })).resolves.toEqual(["1", "2"]);
+    await expect(settled(b.client.query(list, { channel: "g" }))).resolves.toEqual(["1", "2"]);
     const ws = shardSockets(server);
     expect(ws).toHaveLength(1);
     expect(ws[0]!.batchesIn).toBeGreaterThan(0);
@@ -225,10 +329,10 @@ describe("multiTab: one socket per shard for every tab", () => {
     // A commit's patch for both tabs is in flight on the shared socket when b switches account.
     shared.hold();
     server.mutateDirect(SHARD, "messages:send", { channel: "g", body: "x" }, { subject: "alice" });
-    await tick(5);
+    await elapse(5);
     const from = wb.seen.length;
     b.client.setAuth(() => "user:bob");
-    await tick(5);
+    await elapse(5);
     shared.release();
     await until(() => wb.value() === "bob:1");
     await until(() => wa.value() === "alice:1");
@@ -271,7 +375,7 @@ describe("multiTab: one socket per shard for every tab", () => {
     bExp = now + 4000;
     server.expireAuth(SHARD);
     await until(() => sentOf(shared[0]!, "auth").length >= 2);
-    await b.client.mutation(send, { channel: "g", body: "after" });
+    await settled(b.client.mutation(send, { channel: "g", body: "after" }));
     await until(() => (wa.value() as string[]).includes("after") && (wb.value() as string[]).includes("after"));
     expect(shardSockets(server)).toHaveLength(1);
   });
@@ -308,7 +412,7 @@ describe("multiTab: one socket per shard for every tab", () => {
     await until(() => (shared.heldIncoming ?? []).some((f) => f.includes('"mut"')));
     a.crash();
     await until(() => b.client.tabRole === "leader");
-    await expect(p).resolves.toBeTypeOf("string");
+    await expect(settled(p)).resolves.toBeTypeOf("string");
     await until(() => (wb.value() as string[]).includes("survives"));
     expect(server.executions).toBe(1);
     expect(b.client.connectionState().pendingMutations).toBe(0);
@@ -331,10 +435,10 @@ describe("multiTab: one socket per shard for every tab", () => {
     await until(() => server.executions === 1);
     const firstId = server.rows(SHARD, "messages")[0]!._id;
     a.crash();
-    await p;
+    await settled(p);
     expect(results).toEqual([firstId]);
     await until(() => (wb.value() as string[]).includes("once") && (wc.value() as string[]).includes("once"));
-    await tick(20);
+    await elapse(20);
     expect(server.executions).toBe(1);
     expect(server.rows(SHARD, "messages")).toHaveLength(1);
     expect(results).toHaveLength(1);
@@ -370,7 +474,7 @@ describe("multiTab: one socket per shard for every tab", () => {
     expect(b.client.tabRole).toBe("follower");
     expect(b.sockets).toHaveLength(1);
     expect(shardSockets(server)).toHaveLength(2);
-    await b.client.mutation(send, { channel: "g", body: "direct" });
+    await settled(b.client.mutation(send, { channel: "g", body: "direct" }));
     await until(() => (wb.value() as string[]).includes("direct"));
   });
 
@@ -447,8 +551,8 @@ describe("multiTab: tabs share one subscription per query", () => {
     expect(server.subscriptionCount(SHARD)).toBe(1);
 
     // Patches (row diffs) reach every tab; the leader's copy follows them.
-    await b.client.mutation(send, { channel: "g", body: "1" });
-    await a.client.mutation(send, { channel: "g", body: "2" });
+    await settled(b.client.mutation(send, { channel: "g", body: "1" }));
+    await settled(a.client.mutation(send, { channel: "g", body: "2" }));
     await until(() => bodies(wa.value()).length === 2 && bodies(wb.value()).length === 2);
     expect(ws!.received.some((m) => m !== "pong" && m.t === "patch" && m.changes.some((ch) => ch.diff))).toBe(true);
 
@@ -465,7 +569,7 @@ describe("multiTab: tabs share one subscription per query", () => {
     // Ref-counted: the shard keeps it until the last tab leaves.
     wb.off();
     wa.off();
-    await tick(10);
+    await elapse(10);
     expect(sentOf(ws!, "unsub")).toHaveLength(0);
     expect(server.subscriptionCount(SHARD)).toBe(1);
     wc.off();
@@ -536,7 +640,7 @@ describe("multiTab: tabs share one subscription per query", () => {
     const [ws] = shardSockets(server);
     // Both tabs are back on the new leader's socket.
     await until(() => b.client.connectionState().shards[SHARD] === "open" && c.client.connectionState().shards[SHARD] === "open");
-    await tick(20);
+    await elapse(20);
     expect(sentOf(ws!, "sub")).toHaveLength(1);
     const sub = sentOf(ws!, "sub")[0] as { resume?: unknown };
     expect(sub.resume).toBeDefined();
@@ -560,11 +664,11 @@ describe("multiTab: tabs share one subscription per query", () => {
     const server = messagesServer({ batch: true, ident: true });
     const a = tabClient(browser, server);
     await until(() => a.client.tabRole === "leader");
-    await tick(10);
+    await elapse(10);
     const posted = browser.posted;
     const wa = watch(a.client, list, { channel: "g" });
     await until(() => wa.ok());
-    await a.client.mutation(send, { channel: "g", body: "x" });
+    await settled(a.client.mutation(send, { channel: "g", body: "x" }));
     await until(() => (wa.value() as string[]).includes("x"));
     expect(browser.posted).toBe(posted);
     // A follower still goes over the channel.
@@ -577,6 +681,9 @@ describe("multiTab: tabs share one subscription per query", () => {
 
 describe("multiTab over the platform's own BroadcastChannel and Web Locks (Node 24 has both)", () => {
   it.skipIf(!multiTabSupported())("two clients share one socket; the leader closes and the other takes over", async () => {
+    // Real BroadcastChannel messages travel on the event loop, not on timers: this one runs on wall-clock time.
+    vi.useRealTimers();
+    const until = untilRealTime;
     const server = messagesServer();
     const name = `real-${Math.random()}`;
     const a = makeClient(server, { multiTab: { name, lifecycle: false } });
@@ -612,7 +719,7 @@ describe("multiTab heartbeats", () => {
     await until(() => wa.ok() && wb.ok());
     const first = shardSockets(server)[0]!;
     // Quiet for a while: the tabs' pings are answered by the leader (no reconnect), the leader pings the shard.
-    await tick(150);
+    await elapse(150);
     expect(shardSockets(server)).toEqual([first]);
     expect(first.sent.filter((m) => m === "ping").length).toBeGreaterThan(0);
     // Half-open shared socket: no pong. The leader closes it; both tabs reconnect onto a new shared socket.
@@ -640,7 +747,7 @@ describe("multiTab heartbeats", () => {
     const wb = watch(b.client, list, { channel: "g" });
     await until(() => wa.ok() && wb.ok());
     // Both tabs' clients ping through the leader (which answers them itself) for a while.
-    await tick(120);
+    await elapse(120);
     b.client.close();
     a.client.close();
     await until(() => bodies.length >= 2);
@@ -667,11 +774,11 @@ describe("multiTab heartbeats", () => {
     await until(() => wa.ok());
     // The probe answered after ready: the shard tells the socket where it runs.
     shardSockets(server)[0]!.deliver(JSON.stringify({ t: "colo", colo: "GRU" }));
-    await tick(5);
+    await elapse(5);
     const b = tabClient(browser, server, opts);
     const wb = watch(b.client, list, { channel: "g" });
     await until(() => wb.ok());
-    await b.client.mutation(send, { channel: "g", body: "x" }, { shard: SHARD });
+    await settled(b.client.mutation(send, { channel: "g", body: "x" }, { shard: SHARD }));
     b.client.close();
     await until(() => bodies.length >= 1);
     const h = (JSON.parse(bodies[0]!) as { h: Array<{ m: string; c: string }> }).h;
@@ -758,19 +865,19 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
   it("opened / msg / closed are only taken from the current leader", async () => {
     const h = manualHub();
     h.announce("L2");
-    await tick(5);
+    await elapse(5);
     const ws = new h.WS("wss://x/s");
     const got: unknown[] = [];
     ws.onmessage = (e) => got.push(e.data);
     await until(() => h.opens.length >= 1);
     const vid = h.opens[0]!;
     h.opened(vid, "L1"); // late answer of a leader that is gone
-    await tick(5);
+    await elapse(5);
     expect(ws.readyState).toBe(0);
     h.opened(vid, "L2");
     await until(() => ws.readyState === 1);
     h.closed(vid, "L1");
-    await tick(5);
+    await elapse(5);
     expect(ws.readyState).toBe(1);
     h.closed(vid, "L2");
     await until(() => ws.readyState === 3);
@@ -797,19 +904,19 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
       shiftMs = 120_000; // b's own token has expired; the shared socket's (a's) has not
       server.mutateDirect(SHARD, "messages:send", { channel: "g", body: "after b expired" }, { subject: "alice" });
       await until(() => (wa.value() as string[]).includes("after b expired"));
-      await tick(20);
+      await elapse(20);
       expect(wb.seen.some((x) => ((x.value as string[] | undefined) ?? []).includes("after b expired"))).toBe(false);
       // Its subscription left the shared socket; its mutation never reaches the shard.
       expect(server.subscriptionCount(SHARD)).toBe(1);
       const ran = server.executions;
-      await expect(b.client.mutation(send, { channel: "g", body: "from an expired tab" })).rejects.toMatchObject({ code: "auth_expired" });
+      await expect(settled(b.client.mutation(send, { channel: "g", body: "from an expired tab" }))).rejects.toMatchObject({ code: "auth_expired" });
       expect(server.executions).toBe(ran);
 
       // Its own renewal brings it back.
       bToken = jwt({ sub: "alice", exp: now + 200_000 });
       b.client.setAuth(() => bToken);
       await until(() => ((wb.value() as string[] | undefined) ?? []).includes("after b expired"));
-      await expect(b.client.mutation(send, { channel: "g", body: "renewed" })).resolves.toBeTypeOf("string");
+      await expect(settled(b.client.mutation(send, { channel: "g", body: "renewed" }))).resolves.toBeTypeOf("string");
       await until(() => (wa.value() as string[]).includes("renewed"));
       expect(shardSockets(server)).toHaveLength(1);
     } finally {
@@ -823,14 +930,15 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     // `jti: "bad"` is refused by the shard; the identity key leaves `jti` out, so both tokens have the same key.
     const server = messagesServer({ verify: (t) => (payloadOf(t) as { jti?: string }).jti === "bad" ? null : verifyJwt(t) });
     const bad = jwt({ sub: "alice", jti: "bad", exp: now + 1000 });
-    const a = tabClient(browser, server, { auth: () => bad, refreshAuthBeforeExpiryMs: false, holdNew: true });
+    const tabs = { name: "refused-hello" };
+    const a = tabClient(browser, server, { auth: () => bad, refreshAuthBeforeExpiryMs: false, holdNew: true, tabs });
     await until(() => a.client.tabRole === "leader");
-    const b = tabClient(browser, server, { auth: () => bad, refreshAuthBeforeExpiryMs: false });
+    const b = tabClient(browser, server, { auth: () => bad, refreshAuthBeforeExpiryMs: false, tabs });
+    const sent = toLeader(browser, tabs.name);
     const wa = watch(a.client, me);
     const wb = watch(b.client, me);
     // Both said hello on the shared socket before the shard's answer (the refusal, then ready) came.
-    await until(() => a.sockets.length === 1 && sentOf(a.sockets[0]!, "hello").length === 1);
-    await tick(20);
+    await until(() => a.sockets.length === 1 && sentOf(a.sockets[0]!, "hello").length === 1 && sent("hello") === 1);
     a.sockets[0]!.release();
     await until(() => wa.ok() && wb.ok());
     expect([wa.value(), wb.value()]).toEqual([null, null]);
@@ -838,7 +946,7 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     expect(refused).toHaveLength(1);
     b.client.setAuth(() => jwt({ sub: "alice", jti: "good", exp: now + 2000 }));
     await until(() => wb.value() === "alice");
-    await tick(20);
+    await elapse(20);
     expect(wa.seen.every((x) => x.value === undefined || x.value === null)).toBe(true);
     expect(sentOf(refused[0]!, "auth")).toHaveLength(0);
   });
@@ -862,7 +970,7 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     const NoWS = class {} as unknown as WebSocketConstructor;
     const hub = createMultiTab({ name: "closed-early", locks: tab.locks, BroadcastChannel: tab.BroadcastChannel, lifecycle: false, WebSocket: NoWS, heartbeat: false })!;
     hub.close(); // before the lock's grant callback ran
-    await tick(5);
+    await elapse(5);
     expect(browser.locks.holder(`ember-ws:closed-early:tab:${hub.id}`)).toBeUndefined();
     expect(browser.locks.holder("ember-ws:closed-early")).toBeUndefined();
   });
@@ -872,10 +980,10 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     const server = messagesServer();
     const a = tabClient(browser, server, { clientId: "explicit-leader-id" });
     await until(() => a.client.tabRole === "leader");
-    await a.client.ready();
+    await settled(a.client.ready());
     const storage = new MemoryPendingStorage();
     const b = tabClient(browser, server, { storage });
-    await b.client.ready();
+    await settled(b.client.ready());
     expect(b.client.clientId).toBe("explicit-leader-id");
     expect(await storage.getClientId()).toBe("explicit-leader-id");
   });
@@ -883,10 +991,12 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
   it("a mutation whose first socket left: its resend waits for that attempt's answer, a success settles it without going out again", async () => {
     const browser = new FakeBrowser();
     const server = messagesServer({ batch: true, ack: true });
-    const a = tabClient(browser, server, { auth: () => "user:alice" });
+    const tabs = { name: "resend-ok" };
+    const a = tabClient(browser, server, { auth: () => "user:alice", tabs });
     await until(() => a.client.tabRole === "leader");
     let emit: (e: "online" | "offline") => void = () => {};
-    const b = tabClient(browser, server, { auth: () => "user:alice", connectivity: { subscribe: (e) => ((emit = e as typeof emit), () => {}) } });
+    const b = tabClient(browser, server, { auth: () => "user:alice", tabs, connectivity: { subscribe: (e) => ((emit = e as typeof emit), () => {}) } });
+    const sent = toLeader(browser, tabs.name);
     const wa = watch(a.client, list, { channel: "g" });
     const wb = watch(b.client, list, { channel: "g" });
     await until(() => wa.ok() && wb.ok());
@@ -894,19 +1004,18 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     shared.hold();
     const p = b.client.mutation(send, { channel: "g", body: "once" });
     await until(() => server.executions === 1);
+    expect(sent("mut")).toBe(1);
     // b's virtual socket goes and comes back (offline, online): same group, and its client resends the mutation there.
     emit("offline");
     await until(() => b.client.connectionState().shards[SHARD] === "offline");
-    await tick(0);
     emit("online");
     await until(() => b.client.connectionState().shards[SHARD] === "open");
-    // Flush BroadcastChannel hops so the leader has received b's resent `mut` before `shared.release()`.
-    await tick(0);
-    await tick(0);
+    // The resent `mut` has reached the leader (before `shared.release()`).
+    await until(() => sent("mut") === 2);
     // One attempt of a mid out at a time: the resend waits for the answer to the first one.
     expect(sentOf(shared, "mut")).toHaveLength(1);
     shared.release();
-    await expect(p).resolves.toBeTypeOf("string");
+    await expect(settled(p)).resolves.toBeTypeOf("string");
     expect(sentOf(shared, "mut")).toHaveLength(1);
     expect(server.executions).toBe(1);
     expect(shardSockets(server)).toEqual([shared]);
@@ -915,10 +1024,12 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
   it("the answer to the attempt of a socket that left never settles the resent mutation: after a refusal, the resend goes out", async () => {
     const browser = new FakeBrowser();
     const server = messagesServer({ batch: true, ack: true });
-    const a = tabClient(browser, server, { auth: () => "user:alice" });
+    const tabs = { name: "resend-refused" };
+    const a = tabClient(browser, server, { auth: () => "user:alice", tabs });
     await until(() => a.client.tabRole === "leader");
     let emit: (e: "online" | "offline") => void = () => {};
-    const b = tabClient(browser, server, { auth: () => "user:alice", connectivity: { subscribe: (e) => ((emit = e as typeof emit), () => {}) } });
+    const b = tabClient(browser, server, { auth: () => "user:alice", tabs, connectivity: { subscribe: (e) => ((emit = e as typeof emit), () => {}) } });
+    const sent = toLeader(browser, tabs.name);
     const wa = watch(a.client, list, { channel: "g" }); // keeps the shared socket while b's virtual socket is away
     const wb = watch(b.client, list, { channel: "g" });
     await until(() => wa.ok() && wb.ok());
@@ -928,11 +1039,10 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     await until(() => shared.held!.some((f) => f.includes('"t":"mres"')));
     emit("offline"); // its first virtual socket leaves with that attempt unanswered
     await until(() => b.client.connectionState().shards[SHARD] === "offline");
-    await tick(0);
     emit("online");
     await until(() => b.client.connectionState().shards[SHARD] === "open");
-    await tick(0);
-    await tick(0);
+    // The resent `mut` has reached the leader, which keeps it while the first attempt is unanswered.
+    await until(() => sent("mut") === 2);
     expect(sentOf(shared, "mut")).toHaveLength(1);
     // The shard refused the first attempt (expired before it ran): that refusal is no answer to the resend.
     const at = shared.held!.findIndex((f) => f.includes('"t":"mres"'));
@@ -943,7 +1053,7 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     const frame = JSON.parse(shared.held![at]!) as unknown;
     shared.held![at] = JSON.stringify(Array.isArray(frame) ? frame.map(refuse) : refuse(frame));
     shared.release();
-    await expect(p).resolves.toBeTypeOf("string");
+    await expect(settled(p)).resolves.toBeTypeOf("string");
     // The resend went out after the refusal, and the shard answered it (from its dedup: one execution).
     expect(sentOf(shared, "mut")).toHaveLength(2);
     expect(server.executions).toBe(1);
@@ -954,10 +1064,12 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     // later one may run and commit first. Here the oldest attempt is refused last, after the later one succeeded.
     const browser = new FakeBrowser();
     const server = messagesServer({ batch: true, ack: true });
-    const a = tabClient(browser, server, { auth: () => "user:alice" });
+    const tabs = { name: "resend-sensitive" };
+    const a = tabClient(browser, server, { auth: () => "user:alice", tabs });
     await until(() => a.client.tabRole === "leader");
     let emit: (e: "online" | "offline") => void = () => {};
-    const b = tabClient(browser, server, { auth: () => "user:alice", connectivity: { subscribe: (e) => ((emit = e as typeof emit), () => {}) } });
+    const b = tabClient(browser, server, { auth: () => "user:alice", tabs, connectivity: { subscribe: (e) => ((emit = e as typeof emit), () => {}) } });
+    const sent = toLeader(browser, tabs.name);
     const wa = watch(a.client, list, { channel: "g" });
     const wb = watch(b.client, list, { channel: "g" });
     await until(() => wa.ok() && wb.ok());
@@ -968,9 +1080,11 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     const hasMut = (f: string) => f !== "ping" && [JSON.parse(f) as unknown].flat().some(isMut);
     await until(() => shared.heldIncoming!.some(hasMut));
     emit("offline");
-    await tick(10);
+    await until(() => b.client.connectionState().shards[SHARD] === "offline");
     emit("online");
-    await tick(20);
+    await until(() => b.client.connectionState().shards[SHARD] === "open");
+    // Its resend has reached the leader (it waits there for the oldest attempt's answer).
+    await until(() => sent("mut") === 2);
     // The oldest attempt waits on its session check (taken out); anything sent after it reaches the shard and runs.
     const at = shared.heldIncoming!.findIndex(hasMut);
     const oldest = [JSON.parse(shared.heldIncoming![at]!) as unknown].flat();
@@ -979,22 +1093,24 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
     if (rest.length) shared.heldIncoming![at] = JSON.stringify(rest);
     else shared.heldIncoming!.splice(at, 1);
     shared.releaseIncoming();
-    await tick(20);
+    await elapse(20);
     // Then its check fails (the session was signed out meanwhile, say): its refusal comes last.
     shared.deliver(JSON.stringify({ t: "mres", mid, ok: false, error: { code: "unauthenticated", message: "the session is no longer valid" } }));
-    await expect(p).resolves.toBeTypeOf("string");
+    await expect(settled(p)).resolves.toBeTypeOf("string");
     expect(server.executions).toBe(1);
   });
 
   it("waiting members are greeted when the shard refuses the hello token (unauthenticated, then ready, one frame)", async () => {
     const browser = new FakeBrowser();
     const server = messagesServer({ batch: true });
-    const a = tabClient(browser, server, { auth: () => "nope", holdNew: true });
+    const tabs = { name: "greeted" };
+    const a = tabClient(browser, server, { auth: () => "nope", holdNew: true, tabs });
     await until(() => a.client.tabRole === "leader");
-    const b = tabClient(browser, server, { auth: () => "nope" });
+    const b = tabClient(browser, server, { auth: () => "nope", tabs });
+    const sent = toLeader(browser, tabs.name);
     const w = [a, b].map((t) => watch(t.client, me));
-    await until(() => a.sockets.length === 1);
-    await tick(20);
+    // Both members said hello (b's waits at the leader) before the shard's answer comes.
+    await until(() => a.sockets.length === 1 && sentOf(a.sockets[0]!, "hello").length === 1 && sent("hello") === 1);
     a.sockets[0]!.release();
     await until(() => w.every((x) => x.ok()));
     expect(w.map((x) => x.value())).toEqual([null, null]);
@@ -1019,7 +1135,7 @@ describe("multiTab: identity, expiry and routing guarantees", () => {
       doc.dispatchEvent(new Event("freeze"));
       b.tab.freeze();
       const wb = watch(b.client, list, { channel: "g" });
-      await tick(30); // its `open` went out; the leader's `opened` did not reach the frozen page
+      await elapse(30); // its `open` went out; the leader's `opened` did not reach the frozen page
       b.tab.thaw();
       doc.dispatchEvent(new Event("resume"));
       await until(() => wb.ok(), 1000);
@@ -1051,11 +1167,13 @@ describe("FakeBrowser (testing helper)", () => {
     const c = browser.tab();
     c.crash();
     const d = browser.tab();
-    const held = d.locks.request("z", () => new Promise((r) => setTimeout(r, 20)));
+    let releaseZ!: () => void;
+    const held = d.locks.request("z", () => new Promise<void>((r) => (releaseZ = r)));
     const e = browser.tab();
     const pe = e.locks.request("z", { ifAvailable: true }, () => void ran.push("e"));
     e.crash();
     await expect(pe).rejects.toThrow(/gone/);
+    releaseZ();
     await held;
     expect(ran).toEqual(["b"]);
   });
@@ -1066,14 +1184,14 @@ describe("FakeBrowser (testing helper)", () => {
     const b = browser.tab();
     let release!: () => void;
     const held = a.locks.request("q", () => new Promise<void>((r) => (release = r)));
-    await tick(1);
+    await elapse(1);
     const ran: string[] = [];
     const pb = b.locks.request("q", () => void ran.push("b"));
     b.crash(); // queued behind a
     await expect(pb).rejects.toThrow(/gone/);
     release();
     await held;
-    await tick(1);
+    await elapse(1);
     expect(ran).toEqual([]);
     expect(browser.locks.holder("q")).toBeUndefined();
   });
@@ -1090,7 +1208,7 @@ describe("FakeBrowser (testing helper)", () => {
       });
     }
     from.postMessage({ n: 1 });
-    await tick(5);
+    await elapse(5);
     expect(seen).toEqual([{ n: 1 }, { n: 1 }]);
   });
 });
@@ -1180,7 +1298,7 @@ describe("multiTab: the leader's frames to the shard", () => {
       await until(() => server.subscriptionCount(SHARD) === 1);
       // And its unsub leaves nothing of it on the shard; a still holds the shared one.
       b.send([{ t: "unsub", qid: "w" }]);
-      await tick(20);
+      await elapse(20);
       expect(server.subscriptionCount(SHARD)).toBe(1);
     } finally {
       raw.close();
