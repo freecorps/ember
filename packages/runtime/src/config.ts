@@ -245,8 +245,13 @@ export function resolvedCrons(config: EmberConfig): ResolvedCron[] {
 
 /** The env external indexes see: the Worker's bindings plus `config.externalIndexes.env` (ai-indexes.ts). */
 export function indexEnv(config: EmberConfig, env: EmberEnv): Record<string, unknown> {
-  const extra = config.externalIndexes?.env?.(env);
+  const extra = indexOverlay(config, env);
   return extra ? { ...env, ...extra } : env;
+}
+
+/** `config.externalIndexes.env`'s overlay alone (undefined without one): what `indexEnv` lays over the bindings. */
+export function indexOverlay(config: EmberConfig, env: EmberEnv): Record<string, unknown> | undefined {
+  return config.externalIndexes?.env?.(env);
 }
 
 export function getEmberConfig(): EmberConfig {

@@ -20,7 +20,7 @@
 //             mutation carries its own to its commit point (singletons.ts "Attribution").
 //
 // Queue sends (#219, `recordQueueEvent`): a point with `blob5 = "queue"` per send that fell back to partition 0 or
-// failed (never per successful send), not sampled. Execution queries exclude it (as RUM's `blob5 = "rum"`):
+// failed (no point on a successful send to its own partition), not sampled. Execution queries exclude it (as RUM's `blob5 = "rum"`):
 //   blob1..9 = project, env, shard kind, queue ("actions" | "indexing"), "queue", event ("fallback" | "send_failed"),
 //              error code ("" on a fallback), shard name, ""
 //   double1..12 = 0 (double5, the execution weight, is 0: an execution count over these points adds 0)
@@ -245,7 +245,7 @@ export interface QueueEvent {
 
 /**
  * Records a queue send that fell back to partition 0 or failed (queue-partitions.ts): one point, never sampled (both
- * are rare: a failed send, or a Worker whose partition bindings lag behind its `EMBER_QUEUE_PARTITIONS`). Never throws.
+ * are rare: a failed send, or a configuration that sets `EMBER_QUEUE_PARTITIONS` without every partition binding). Never throws.
  */
 export function recordQueueEvent(env: TelemetryEnv, e: QueueEvent): boolean {
   try {
