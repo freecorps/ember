@@ -4,8 +4,8 @@
 //
 //   bun --conditions=@freecorps/ember-source run bench/megatenant/run.ts     (or `bun run bench` here)
 //
-// `bun run bench` makes one pass of both modes (RUNS=1, about 3.5 min on an Apple M3); the baseline in
-// docs/PERFORMANCE.md is `RUNS=3 bun run bench` (about 10.5 min there).
+// `bun run bench` makes one pass of both modes (RUNS=1, about 3.5 min on an Apple M3: the 10-minute criterion); the
+// baseline in docs/PERFORMANCE.md is `RUNS=3 bun run bench` (about 10.5 min there, stated as the baseline's time).
 //
 // Environment (defaults): SCALE=0.001 MODES=mega,spread RUNS=1 TENANTS=16 SEED=233 IDS_END=<start of today, UTC, ms>
 // MIX_MS=30000 MIX_RATES=150,75,40,20 (create,post,list,dashboard per second) STEP_RATES=100,200,400,800 STEP_MS=10000

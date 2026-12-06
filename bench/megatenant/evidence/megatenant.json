@@ -1,11 +1,13 @@
 {
   "valid": true,
-  "commit": "5707b6e8813b88f24ab8314fa23ae3603cb7e0a6",
+  "commit": "87eebb9d7820ab2ea5eb61bf753d1dc383444249",
   "dirty": false,
   "dirtyPaths": [],
-  "date": "2026-12-06T18:08:33.278Z",
+  "date": "2026-12-06T18:52:55.647Z",
   "command": "bun --conditions=@freecorps/ember-source run bench/megatenant/run.ts",
-  "env": {},
+  "env": {
+    "RUNS": "1"
+  },
   "argv": [
     "<path>"
   ],
@@ -42,849 +44,857 @@
   "totalSeconds": 208,
   "summary": {
     "mega": {
-      "rows loaded": {
-        "median": 1040963,
-        "min": 1040963,
-        "max": 1040963,
-        "n": 1
-      },
-      "import rows/s (closed loop, `loadWindow` batches in flight)": {
-        "median": 44662,
-        "min": 44662,
-        "max": 44662,
-        "n": 1
-      },
-      "import batch p50 ms (500 docs)": {
-        "median": 65.03,
-        "min": 65.03,
-        "max": 65.03,
-        "n": 1
-      },
-      "import batch p99 ms": {
-        "median": 221.2,
-        "min": 221.2,
-        "max": 221.2,
-        "n": 1
-      },
-      "import: process CPU ÷ rows, µs (includes background)": {
-        "median": 22,
-        "min": 22,
-        "max": 22,
-        "n": 1
-      },
-      "import DO rows written per doc": {
-        "median": 2.37,
-        "min": 2.37,
-        "max": 2.37,
-        "n": 1
-      },
-      "DO size MiB (status)": {
-        "median": 387.3,
-        "min": 387.3046875,
-        "max": 387.3046875,
-        "n": 1
-      },
-      "SQLite files MiB (on disk)": {
-        "median": 396.93,
-        "min": 396.9345397949219,
-        "max": 396.9345397949219,
-        "n": 1
-      },
-      "mix: order create (15 lines + reserve): target /s": {
-        "median": 150,
-        "min": 150,
-        "max": 150,
-        "n": 1
-      },
-      "mix: order create (15 lines + reserve): achieved /s": {
-        "median": 150,
-        "min": 150,
-        "max": 150,
-        "n": 1
-      },
-      "mix: order create (15 lines + reserve): p50 ms (open loop)": {
-        "median": 3.68,
-        "min": 3.68,
-        "max": 3.68,
-        "n": 1
-      },
-      "mix: order create (15 lines + reserve): p99 ms (open loop)": {
-        "median": 12.94,
-        "min": 12.94,
-        "max": 12.94,
-        "n": 1
-      },
-      "mix: invoice post: target /s": {
-        "median": 75,
-        "min": 75,
-        "max": 75,
-        "n": 1
-      },
-      "mix: invoice post: achieved /s": {
-        "median": 75,
-        "min": 75,
-        "max": 75,
-        "n": 1
-      },
-      "mix: invoice post: p50 ms (open loop)": {
-        "median": 1.36,
-        "min": 1.36,
-        "max": 1.36,
-        "n": 1
-      },
-      "mix: invoice post: p99 ms (open loop)": {
-        "median": 12.49,
-        "min": 12.49,
-        "max": 12.49,
-        "n": 1
-      },
-      "mix: paginate page (50): target /s": {
-        "median": 40,
-        "min": 40,
-        "max": 40,
-        "n": 1
-      },
-      "mix: paginate page (50): achieved /s": {
-        "median": 40,
-        "min": 40,
-        "max": 40,
-        "n": 1
-      },
-      "mix: paginate page (50): p50 ms (open loop)": {
-        "median": 2.1,
-        "min": 2.1,
-        "max": 2.1,
-        "n": 1
-      },
-      "mix: paginate page (50): p99 ms (open loop)": {
-        "median": 14.94,
-        "min": 14.94,
-        "max": 14.94,
-        "n": 1
-      },
-      "mix: dashboard aggregates: target /s": {
-        "median": 20,
-        "min": 20,
-        "max": 20,
-        "n": 1
-      },
-      "mix: dashboard aggregates: achieved /s": {
-        "median": 20,
-        "min": 20,
-        "max": 20,
-        "n": 1
-      },
-      "mix: dashboard aggregates: p50 ms (open loop)": {
-        "median": 2.71,
-        "min": 2.71,
-        "max": 2.71,
-        "n": 1
-      },
-      "mix: dashboard aggregates: p99 ms (open loop)": {
-        "median": 15.08,
-        "min": 15.08,
-        "max": 15.08,
-        "n": 1
-      },
-      "mix: invoices actually posted /s": {
-        "median": 74.5,
-        "min": 74.5,
-        "max": 74.5,
-        "n": 1
-      },
-      "mix: board patch p50 ms (from the create's send time)": {
-        "median": 3.61,
-        "min": 3.61,
-        "max": 3.61,
-        "n": 1
-      },
-      "mix: board patch p99 ms": {
-        "median": 12.84,
-        "min": 12.84,
-        "max": 12.84,
-        "n": 1
-      },
-      "mix: patches delivered / expected": {
-        "median": 1,
-        "min": 1,
-        "max": 1,
-        "n": 1
-      },
-      "mix: server CPU %": {
-        "median": 47,
-        "min": 47,
-        "max": 47,
-        "n": 1
-      },
-      "mix: client CPU %": {
-        "median": 7,
-        "min": 7,
-        "max": 7,
-        "n": 1
-      },
-      "idle (polling only, no load): server CPU %": {
-        "median": 0,
-        "min": 0,
-        "max": 0,
-        "n": 1
-      },
-      "step 100/s: achieved creates/s": {
-        "median": 100,
-        "min": 100,
-        "max": 100,
-        "n": 1
-      },
-      "step 100/s: p50 ms (open loop)": {
-        "median": 5.05,
-        "min": 5.05,
-        "max": 5.05,
-        "n": 1
-      },
-      "step 100/s: p99 ms (open loop)": {
-        "median": 17.9,
-        "min": 17.9,
-        "max": 17.9,
-        "n": 1
-      },
-      "step 100/s: saturated runs": {
-        "median": 0,
-        "min": 0,
-        "max": 0,
-        "n": 1
-      },
-      "step 100/s: server CPU µs/create, net of idle": {
-        "median": 3350,
-        "min": 3350,
-        "max": 3350,
-        "n": 1
-      },
-      "step 100/s: marginal server CPU µs per extra create (from the step below)": null,
-      "step 100/s: process CPU ÷ creates, µs (includes background)": {
-        "median": 3380,
-        "min": 3380,
-        "max": 3380,
-        "n": 1
-      },
-      "step 100/s: server CPU %": {
-        "median": 34,
-        "min": 34,
-        "max": 34,
-        "n": 1
-      },
-      "step 100/s: DO rows written/create": {
-        "median": 98,
-        "min": 98,
-        "max": 98,
-        "n": 1
-      },
-      "step 100/s: creates per write batch": {
-        "median": 1,
-        "min": 1,
-        "max": 1,
-        "n": 1
-      },
-      "step 200/s: achieved creates/s": {
-        "median": 200,
-        "min": 200,
-        "max": 200,
-        "n": 1
-      },
-      "step 200/s: p50 ms (open loop)": {
-        "median": 3.38,
-        "min": 3.38,
-        "max": 3.38,
-        "n": 1
-      },
-      "step 200/s: p99 ms (open loop)": {
-        "median": 13.22,
-        "min": 13.22,
-        "max": 13.22,
-        "n": 1
-      },
-      "step 200/s: saturated runs": {
-        "median": 0,
-        "min": 0,
-        "max": 0,
-        "n": 1
-      },
-      "step 200/s: server CPU µs/create, net of idle": {
-        "median": 2260,
-        "min": 2260,
-        "max": 2260,
-        "n": 1
-      },
-      "step 200/s: marginal server CPU µs per extra create (from the step below)": {
-        "median": 1169,
-        "min": 1169,
-        "max": 1169,
-        "n": 1
-      },
-      "step 200/s: process CPU ÷ creates, µs (includes background)": {
-        "median": 2275,
-        "min": 2275,
-        "max": 2275,
-        "n": 1
-      },
-      "step 200/s: server CPU %": {
-        "median": 46,
-        "min": 46,
-        "max": 46,
-        "n": 1
-      },
-      "step 200/s: DO rows written/create": {
-        "median": 97.9,
-        "min": 97.9,
-        "max": 97.9,
-        "n": 1
-      },
-      "step 200/s: creates per write batch": {
-        "median": 1.06,
-        "min": 1.06,
-        "max": 1.06,
-        "n": 1
-      },
-      "step 400/s: achieved creates/s": {
-        "median": 400,
-        "min": 400,
-        "max": 400,
-        "n": 1
-      },
-      "step 400/s: p50 ms (open loop)": {
-        "median": 2.66,
-        "min": 2.66,
-        "max": 2.66,
-        "n": 1
-      },
-      "step 400/s: p99 ms (open loop)": {
-        "median": 15.29,
-        "min": 15.29,
-        "max": 15.29,
-        "n": 1
-      },
-      "step 400/s: saturated runs": {
-        "median": 0,
-        "min": 0,
-        "max": 0,
-        "n": 1
-      },
-      "step 400/s: server CPU µs/create, net of idle": {
-        "median": 1593,
-        "min": 1593,
-        "max": 1593,
-        "n": 1
-      },
-      "step 400/s: marginal server CPU µs per extra create (from the step below)": {
-        "median": 925,
-        "min": 925,
-        "max": 925,
-        "n": 1
-      },
-      "step 400/s: process CPU ÷ creates, µs (includes background)": {
-        "median": 1600,
-        "min": 1600,
-        "max": 1600,
-        "n": 1
-      },
-      "step 400/s: server CPU %": {
-        "median": 64,
-        "min": 64,
-        "max": 64,
-        "n": 1
-      },
-      "step 400/s: DO rows written/create": {
-        "median": 97.8,
-        "min": 97.8,
-        "max": 97.8,
-        "n": 1
-      },
-      "step 400/s: creates per write batch": {
-        "median": 1.21,
-        "min": 1.21,
-        "max": 1.21,
-        "n": 1
-      },
-      "step 800/s: achieved creates/s": {
-        "median": 795,
-        "min": 795,
-        "max": 795,
-        "n": 1
-      },
-      "step 800/s: p50 ms (open loop)": {
-        "median": 84.35,
-        "min": 84.35,
-        "max": 84.35,
-        "n": 1
-      },
-      "step 800/s: p99 ms (open loop)": {
-        "median": 143.61,
-        "min": 143.61,
-        "max": 143.61,
-        "n": 1
-      },
-      "step 800/s: saturated runs": {
-        "median": 1,
-        "min": 1,
-        "max": 1,
-        "n": 1
-      },
-      "step 800/s: server CPU µs/create, net of idle": {
-        "median": 1109,
-        "min": 1109,
-        "max": 1109,
-        "n": 1
-      },
-      "step 800/s: marginal server CPU µs per extra create (from the step below)": {
-        "median": 619,
-        "min": 619,
-        "max": 619,
-        "n": 1
-      },
-      "step 800/s: process CPU ÷ creates, µs (includes background)": {
-        "median": 1112,
-        "min": 1112,
-        "max": 1112,
-        "n": 1
-      },
-      "step 800/s: server CPU %": {
-        "median": 88,
-        "min": 88,
-        "max": 88,
-        "n": 1
-      },
-      "step 800/s: DO rows written/create": {
-        "median": 97.1,
-        "min": 97.1,
-        "max": 97.1,
-        "n": 1
-      },
-      "step 800/s: creates per write batch": {
-        "median": 23.81,
-        "min": 23.81,
-        "max": 23.81,
-        "n": 1
+      "runs": 1,
+      "validRuns": 1,
+      "cells": {
+        "rows loaded": {
+          "median": 1040963,
+          "min": 1040963,
+          "max": 1040963,
+          "n": 1
+        },
+        "import rows/s (closed loop, `loadWindow` batches in flight)": {
+          "median": 45238,
+          "min": 45238,
+          "max": 45238,
+          "n": 1
+        },
+        "import batch p50 ms (500 docs)": {
+          "median": 64.24,
+          "min": 64.24,
+          "max": 64.24,
+          "n": 1
+        },
+        "import batch p99 ms": {
+          "median": 216.3,
+          "min": 216.3,
+          "max": 216.3,
+          "n": 1
+        },
+        "import: process CPU ÷ rows, µs (includes background)": {
+          "median": 21,
+          "min": 21,
+          "max": 21,
+          "n": 1
+        },
+        "import DO rows written per doc": {
+          "median": 2.37,
+          "min": 2.37,
+          "max": 2.37,
+          "n": 1
+        },
+        "DO size MiB (status)": {
+          "median": 387.31,
+          "min": 387.30859375,
+          "max": 387.30859375,
+          "n": 1
+        },
+        "SQLite files MiB (on disk)": {
+          "median": 400.12,
+          "min": 400.1231689453125,
+          "max": 400.1231689453125,
+          "n": 1
+        },
+        "mix: order create (15 lines + reserve): target /s": {
+          "median": 150,
+          "min": 150,
+          "max": 150,
+          "n": 1
+        },
+        "mix: order create (15 lines + reserve): achieved /s": {
+          "median": 150,
+          "min": 150,
+          "max": 150,
+          "n": 1
+        },
+        "mix: order create (15 lines + reserve): p50 ms (open loop)": {
+          "median": 3.67,
+          "min": 3.67,
+          "max": 3.67,
+          "n": 1
+        },
+        "mix: order create (15 lines + reserve): p99 ms (open loop)": {
+          "median": 13.07,
+          "min": 13.07,
+          "max": 13.07,
+          "n": 1
+        },
+        "mix: invoice post: target /s": {
+          "median": 75,
+          "min": 75,
+          "max": 75,
+          "n": 1
+        },
+        "mix: invoice post: achieved /s": {
+          "median": 75,
+          "min": 75,
+          "max": 75,
+          "n": 1
+        },
+        "mix: invoice post: p50 ms (open loop)": {
+          "median": 1.42,
+          "min": 1.42,
+          "max": 1.42,
+          "n": 1
+        },
+        "mix: invoice post: p99 ms (open loop)": {
+          "median": 12.69,
+          "min": 12.69,
+          "max": 12.69,
+          "n": 1
+        },
+        "mix: paginate page (50): target /s": {
+          "median": 40,
+          "min": 40,
+          "max": 40,
+          "n": 1
+        },
+        "mix: paginate page (50): achieved /s": {
+          "median": 40,
+          "min": 40,
+          "max": 40,
+          "n": 1
+        },
+        "mix: paginate page (50): p50 ms (open loop)": {
+          "median": 2.02,
+          "min": 2.02,
+          "max": 2.02,
+          "n": 1
+        },
+        "mix: paginate page (50): p99 ms (open loop)": {
+          "median": 15.05,
+          "min": 15.05,
+          "max": 15.05,
+          "n": 1
+        },
+        "mix: dashboard aggregates: target /s": {
+          "median": 20,
+          "min": 20,
+          "max": 20,
+          "n": 1
+        },
+        "mix: dashboard aggregates: achieved /s": {
+          "median": 20,
+          "min": 20,
+          "max": 20,
+          "n": 1
+        },
+        "mix: dashboard aggregates: p50 ms (open loop)": {
+          "median": 2.33,
+          "min": 2.33,
+          "max": 2.33,
+          "n": 1
+        },
+        "mix: dashboard aggregates: p99 ms (open loop)": {
+          "median": 13.78,
+          "min": 13.78,
+          "max": 13.78,
+          "n": 1
+        },
+        "mix: invoices actually posted /s": {
+          "median": 74.5,
+          "min": 74.5,
+          "max": 74.5,
+          "n": 1
+        },
+        "mix: board patch p50 ms (from the create's send time)": {
+          "median": 3.6,
+          "min": 3.6,
+          "max": 3.6,
+          "n": 1
+        },
+        "mix: board patch p99 ms": {
+          "median": 12.96,
+          "min": 12.96,
+          "max": 12.96,
+          "n": 1
+        },
+        "mix: patches delivered / expected": {
+          "median": 1,
+          "min": 1,
+          "max": 1,
+          "n": 1
+        },
+        "mix: server CPU %": {
+          "median": 47,
+          "min": 47,
+          "max": 47,
+          "n": 1
+        },
+        "mix: client CPU %": {
+          "median": 7,
+          "min": 7,
+          "max": 7,
+          "n": 1
+        },
+        "idle (polling only, no load): server CPU %": {
+          "median": 0,
+          "min": 0,
+          "max": 0,
+          "n": 1
+        },
+        "step 100/s: achieved creates/s": {
+          "median": 100,
+          "min": 100,
+          "max": 100,
+          "n": 1
+        },
+        "step 100/s: p50 ms (open loop)": {
+          "median": 4.88,
+          "min": 4.88,
+          "max": 4.88,
+          "n": 1
+        },
+        "step 100/s: p99 ms (open loop)": {
+          "median": 17.71,
+          "min": 17.71,
+          "max": 17.71,
+          "n": 1
+        },
+        "step 100/s: saturated runs": {
+          "median": 0,
+          "min": 0,
+          "max": 0,
+          "n": 1
+        },
+        "step 100/s: server CPU µs/create, net of idle": {
+          "median": 3120,
+          "min": 3120,
+          "max": 3120,
+          "n": 1
+        },
+        "step 100/s: marginal server CPU µs per extra create (from the step below)": null,
+        "step 100/s: process CPU ÷ creates, µs (includes background)": {
+          "median": 3150,
+          "min": 3150,
+          "max": 3150,
+          "n": 1
+        },
+        "step 100/s: server CPU %": {
+          "median": 32,
+          "min": 32,
+          "max": 32,
+          "n": 1
+        },
+        "step 100/s: DO rows written/create": {
+          "median": 98,
+          "min": 98,
+          "max": 98,
+          "n": 1
+        },
+        "step 100/s: creates per write batch": {
+          "median": 1,
+          "min": 1,
+          "max": 1,
+          "n": 1
+        },
+        "step 200/s: achieved creates/s": {
+          "median": 199.7,
+          "min": 199.7,
+          "max": 199.7,
+          "n": 1
+        },
+        "step 200/s: p50 ms (open loop)": {
+          "median": 3.36,
+          "min": 3.36,
+          "max": 3.36,
+          "n": 1
+        },
+        "step 200/s: p99 ms (open loop)": {
+          "median": 13.62,
+          "min": 13.62,
+          "max": 13.62,
+          "n": 1
+        },
+        "step 200/s: saturated runs": {
+          "median": 0,
+          "min": 0,
+          "max": 0,
+          "n": 1
+        },
+        "step 200/s: server CPU µs/create, net of idle": {
+          "median": 2230,
+          "min": 2230,
+          "max": 2230,
+          "n": 1
+        },
+        "step 200/s: marginal server CPU µs per extra create (from the step below)": {
+          "median": 1336,
+          "min": 1336,
+          "max": 1336,
+          "n": 1
+        },
+        "step 200/s: process CPU ÷ creates, µs (includes background)": {
+          "median": 2245,
+          "min": 2245,
+          "max": 2245,
+          "n": 1
+        },
+        "step 200/s: server CPU %": {
+          "median": 45,
+          "min": 45,
+          "max": 45,
+          "n": 1
+        },
+        "step 200/s: DO rows written/create": {
+          "median": 97.9,
+          "min": 97.9,
+          "max": 97.9,
+          "n": 1
+        },
+        "step 200/s: creates per write batch": {
+          "median": 1.06,
+          "min": 1.06,
+          "max": 1.06,
+          "n": 1
+        },
+        "step 400/s: achieved creates/s": {
+          "median": 399.8,
+          "min": 399.8,
+          "max": 399.8,
+          "n": 1
+        },
+        "step 400/s: p50 ms (open loop)": {
+          "median": 2.8,
+          "min": 2.8,
+          "max": 2.8,
+          "n": 1
+        },
+        "step 400/s: p99 ms (open loop)": {
+          "median": 15.64,
+          "min": 15.64,
+          "max": 15.64,
+          "n": 1
+        },
+        "step 400/s: saturated runs": {
+          "median": 0,
+          "min": 0,
+          "max": 0,
+          "n": 1
+        },
+        "step 400/s: server CPU µs/create, net of idle": {
+          "median": 1635,
+          "min": 1635,
+          "max": 1635,
+          "n": 1
+        },
+        "step 400/s: marginal server CPU µs per extra create (from the step below)": {
+          "median": 1041,
+          "min": 1041,
+          "max": 1041,
+          "n": 1
+        },
+        "step 400/s: process CPU ÷ creates, µs (includes background)": {
+          "median": 1643,
+          "min": 1643,
+          "max": 1643,
+          "n": 1
+        },
+        "step 400/s: server CPU %": {
+          "median": 66,
+          "min": 66,
+          "max": 66,
+          "n": 1
+        },
+        "step 400/s: DO rows written/create": {
+          "median": 97.8,
+          "min": 97.8,
+          "max": 97.8,
+          "n": 1
+        },
+        "step 400/s: creates per write batch": {
+          "median": 1.24,
+          "min": 1.24,
+          "max": 1.24,
+          "n": 1
+        },
+        "step 800/s: achieved creates/s": {
+          "median": 795.3,
+          "min": 795.3,
+          "max": 795.3,
+          "n": 1
+        },
+        "step 800/s: p50 ms (open loop)": {
+          "median": 89.47,
+          "min": 89.47,
+          "max": 89.47,
+          "n": 1
+        },
+        "step 800/s: p99 ms (open loop)": {
+          "median": 151.49,
+          "min": 151.49,
+          "max": 151.49,
+          "n": 1
+        },
+        "step 800/s: saturated runs": {
+          "median": 1,
+          "min": 1,
+          "max": 1,
+          "n": 1
+        },
+        "step 800/s: server CPU µs/create, net of idle": {
+          "median": 1102,
+          "min": 1102,
+          "max": 1102,
+          "n": 1
+        },
+        "step 800/s: marginal server CPU µs per extra create (from the step below)": {
+          "median": 564,
+          "min": 564,
+          "max": 564,
+          "n": 1
+        },
+        "step 800/s: process CPU ÷ creates, µs (includes background)": {
+          "median": 1106,
+          "min": 1106,
+          "max": 1106,
+          "n": 1
+        },
+        "step 800/s: server CPU %": {
+          "median": 88,
+          "min": 88,
+          "max": 88,
+          "n": 1
+        },
+        "step 800/s: DO rows written/create": {
+          "median": 97.1,
+          "min": 97.1,
+          "max": 97.1,
+          "n": 1
+        },
+        "step 800/s: creates per write batch": {
+          "median": 25.81,
+          "min": 25.81,
+          "max": 25.81,
+          "n": 1
+        }
       }
     },
     "spread": {
-      "rows loaded": {
-        "median": 1040782,
-        "min": 1040782,
-        "max": 1040782,
-        "n": 1
-      },
-      "import rows/s (closed loop, `loadWindow` batches in flight)": {
-        "median": 54862,
-        "min": 54862,
-        "max": 54862,
-        "n": 1
-      },
-      "import batch p50 ms (500 docs)": {
-        "median": 64.41,
-        "min": 64.41,
-        "max": 64.41,
-        "n": 1
-      },
-      "import batch p99 ms": {
-        "median": 114.21,
-        "min": 114.21,
-        "max": 114.21,
-        "n": 1
-      },
-      "import: process CPU ÷ rows, µs (includes background)": {
-        "median": 18,
-        "min": 18,
-        "max": 18,
-        "n": 1
-      },
-      "import DO rows written per doc": {
-        "median": 2.37,
-        "min": 2.37,
-        "max": 2.37,
-        "n": 1
-      },
-      "DO size MiB (status)": {
-        "median": 389.23,
-        "min": 389.2265625,
-        "max": 389.2265625,
-        "n": 1
-      },
-      "SQLite files MiB (on disk)": {
-        "median": 452.79,
-        "min": 452.7912902832031,
-        "max": 452.7912902832031,
-        "n": 1
-      },
-      "mix: order create (15 lines + reserve): target /s": {
-        "median": 150,
-        "min": 150,
-        "max": 150,
-        "n": 1
-      },
-      "mix: order create (15 lines + reserve): achieved /s": {
-        "median": 150,
-        "min": 150,
-        "max": 150,
-        "n": 1
-      },
-      "mix: order create (15 lines + reserve): p50 ms (open loop)": {
-        "median": 3.4,
-        "min": 3.4,
-        "max": 3.4,
-        "n": 1
-      },
-      "mix: order create (15 lines + reserve): p99 ms (open loop)": {
-        "median": 10.98,
-        "min": 10.98,
-        "max": 10.98,
-        "n": 1
-      },
-      "mix: invoice post: target /s": {
-        "median": 75,
-        "min": 75,
-        "max": 75,
-        "n": 1
-      },
-      "mix: invoice post: achieved /s": {
-        "median": 75,
-        "min": 75,
-        "max": 75,
-        "n": 1
-      },
-      "mix: invoice post: p50 ms (open loop)": {
-        "median": 1.17,
-        "min": 1.17,
-        "max": 1.17,
-        "n": 1
-      },
-      "mix: invoice post: p99 ms (open loop)": {
-        "median": 8.81,
-        "min": 8.81,
-        "max": 8.81,
-        "n": 1
-      },
-      "mix: paginate page (50): target /s": {
-        "median": 40,
-        "min": 40,
-        "max": 40,
-        "n": 1
-      },
-      "mix: paginate page (50): achieved /s": {
-        "median": 40,
-        "min": 40,
-        "max": 40,
-        "n": 1
-      },
-      "mix: paginate page (50): p50 ms (open loop)": {
-        "median": 1.92,
-        "min": 1.92,
-        "max": 1.92,
-        "n": 1
-      },
-      "mix: paginate page (50): p99 ms (open loop)": {
-        "median": 11.67,
-        "min": 11.67,
-        "max": 11.67,
-        "n": 1
-      },
-      "mix: dashboard aggregates: target /s": {
-        "median": 20,
-        "min": 20,
-        "max": 20,
-        "n": 1
-      },
-      "mix: dashboard aggregates: achieved /s": {
-        "median": 20,
-        "min": 20,
-        "max": 20,
-        "n": 1
-      },
-      "mix: dashboard aggregates: p50 ms (open loop)": {
-        "median": 2.07,
-        "min": 2.07,
-        "max": 2.07,
-        "n": 1
-      },
-      "mix: dashboard aggregates: p99 ms (open loop)": {
-        "median": 12.14,
-        "min": 12.14,
-        "max": 12.14,
-        "n": 1
-      },
-      "mix: invoices actually posted /s": {
-        "median": 74.6,
-        "min": 74.6,
-        "max": 74.6,
-        "n": 1
-      },
-      "mix: board patch p50 ms (from the create's send time)": {
-        "median": 3.85,
-        "min": 3.85,
-        "max": 3.85,
-        "n": 1
-      },
-      "mix: board patch p99 ms": {
-        "median": 9.53,
-        "min": 9.53,
-        "max": 9.53,
-        "n": 1
-      },
-      "mix: patches delivered / expected": {
-        "median": 1,
-        "min": 1,
-        "max": 1,
-        "n": 1
-      },
-      "mix: server CPU %": {
-        "median": 44,
-        "min": 44,
-        "max": 44,
-        "n": 1
-      },
-      "mix: client CPU %": {
-        "median": 5,
-        "min": 5,
-        "max": 5,
-        "n": 1
-      },
-      "idle (polling only, no load): server CPU %": {
-        "median": 1,
-        "min": 1,
-        "max": 1,
-        "n": 1
-      },
-      "step 100/s: achieved creates/s": {
-        "median": 100,
-        "min": 100,
-        "max": 100,
-        "n": 1
-      },
-      "step 100/s: p50 ms (open loop)": {
-        "median": 5.04,
-        "min": 5.04,
-        "max": 5.04,
-        "n": 1
-      },
-      "step 100/s: p99 ms (open loop)": {
-        "median": 15.27,
-        "min": 15.27,
-        "max": 15.27,
-        "n": 1
-      },
-      "step 100/s: saturated runs": {
-        "median": 0,
-        "min": 0,
-        "max": 0,
-        "n": 1
-      },
-      "step 100/s: server CPU µs/create, net of idle": {
-        "median": 3230,
-        "min": 3230,
-        "max": 3230,
-        "n": 1
-      },
-      "step 100/s: marginal server CPU µs per extra create (from the step below)": null,
-      "step 100/s: process CPU ÷ creates, µs (includes background)": {
-        "median": 3360,
-        "min": 3360,
-        "max": 3360,
-        "n": 1
-      },
-      "step 100/s: server CPU %": {
-        "median": 34,
-        "min": 34,
-        "max": 34,
-        "n": 1
-      },
-      "step 100/s: DO rows written/create": {
-        "median": 98,
-        "min": 98,
-        "max": 98,
-        "n": 1
-      },
-      "step 100/s: creates per write batch": {
-        "median": 1,
-        "min": 1,
-        "max": 1,
-        "n": 1
-      },
-      "step 200/s: achieved creates/s": {
-        "median": 200,
-        "min": 200,
-        "max": 200,
-        "n": 1
-      },
-      "step 200/s: p50 ms (open loop)": {
-        "median": 3.39,
-        "min": 3.39,
-        "max": 3.39,
-        "n": 1
-      },
-      "step 200/s: p99 ms (open loop)": {
-        "median": 12.11,
-        "min": 12.11,
-        "max": 12.11,
-        "n": 1
-      },
-      "step 200/s: saturated runs": {
-        "median": 0,
-        "min": 0,
-        "max": 0,
-        "n": 1
-      },
-      "step 200/s: server CPU µs/create, net of idle": {
-        "median": 2295,
-        "min": 2295,
-        "max": 2295,
-        "n": 1
-      },
-      "step 200/s: marginal server CPU µs per extra create (from the step below)": {
-        "median": 1359,
-        "min": 1359,
-        "max": 1359,
-        "n": 1
-      },
-      "step 200/s: process CPU ÷ creates, µs (includes background)": {
-        "median": 2360,
-        "min": 2360,
-        "max": 2360,
-        "n": 1
-      },
-      "step 200/s: server CPU %": {
-        "median": 47,
-        "min": 47,
-        "max": 47,
-        "n": 1
-      },
-      "step 200/s: DO rows written/create": {
-        "median": 98,
-        "min": 98,
-        "max": 98,
-        "n": 1
-      },
-      "step 200/s: creates per write batch": {
-        "median": 1,
-        "min": 1,
-        "max": 1,
-        "n": 1
-      },
-      "step 400/s: achieved creates/s": {
-        "median": 400,
-        "min": 400,
-        "max": 400,
-        "n": 1
-      },
-      "step 400/s: p50 ms (open loop)": {
-        "median": 2.27,
-        "min": 2.27,
-        "max": 2.27,
-        "n": 1
-      },
-      "step 400/s: p99 ms (open loop)": {
-        "median": 30.06,
-        "min": 30.06,
-        "max": 30.06,
-        "n": 1
-      },
-      "step 400/s: saturated runs": {
-        "median": 0,
-        "min": 0,
-        "max": 0,
-        "n": 1
-      },
-      "step 400/s: server CPU µs/create, net of idle": {
-        "median": 1435,
-        "min": 1435,
-        "max": 1435,
-        "n": 1
-      },
-      "step 400/s: marginal server CPU µs per extra create (from the step below)": {
-        "median": 575,
-        "min": 575,
-        "max": 575,
-        "n": 1
-      },
-      "step 400/s: process CPU ÷ creates, µs (includes background)": {
-        "median": 1468,
-        "min": 1468,
-        "max": 1468,
-        "n": 1
-      },
-      "step 400/s: server CPU %": {
-        "median": 59,
-        "min": 59,
-        "max": 59,
-        "n": 1
-      },
-      "step 400/s: DO rows written/create": {
-        "median": 98,
-        "min": 98,
-        "max": 98,
-        "n": 1
-      },
-      "step 400/s: creates per write batch": {
-        "median": 1.01,
-        "min": 1.01,
-        "max": 1.01,
-        "n": 1
-      },
-      "step 800/s: achieved creates/s": {
-        "median": 793.2,
-        "min": 793.2,
-        "max": 793.2,
-        "n": 1
-      },
-      "step 800/s: p50 ms (open loop)": {
-        "median": 106.22,
-        "min": 106.22,
-        "max": 106.22,
-        "n": 1
-      },
-      "step 800/s: p99 ms (open loop)": {
-        "median": 169.32,
-        "min": 169.32,
-        "max": 169.32,
-        "n": 1
-      },
-      "step 800/s: saturated runs": {
-        "median": 1,
-        "min": 1,
-        "max": 1,
-        "n": 1
-      },
-      "step 800/s: server CPU µs/create, net of idle": {
-        "median": 1155,
-        "min": 1155,
-        "max": 1155,
-        "n": 1
-      },
-      "step 800/s: marginal server CPU µs per extra create (from the step below)": {
-        "median": 870,
-        "min": 870,
-        "max": 870,
-        "n": 1
-      },
-      "step 800/s: process CPU ÷ creates, µs (includes background)": {
-        "median": 1171,
-        "min": 1171,
-        "max": 1171,
-        "n": 1
-      },
-      "step 800/s: server CPU %": {
-        "median": 93,
-        "min": 93,
-        "max": 93,
-        "n": 1
-      },
-      "step 800/s: DO rows written/create": {
-        "median": 97.4,
-        "min": 97.4,
-        "max": 97.4,
-        "n": 1
-      },
-      "step 800/s: creates per write batch": {
-        "median": 2.39,
-        "min": 2.39,
-        "max": 2.39,
-        "n": 1
+      "runs": 1,
+      "validRuns": 1,
+      "cells": {
+        "rows loaded": {
+          "median": 1040782,
+          "min": 1040782,
+          "max": 1040782,
+          "n": 1
+        },
+        "import rows/s (closed loop, `loadWindow` batches in flight)": {
+          "median": 54757,
+          "min": 54757,
+          "max": 54757,
+          "n": 1
+        },
+        "import batch p50 ms (500 docs)": {
+          "median": 64.15,
+          "min": 64.15,
+          "max": 64.15,
+          "n": 1
+        },
+        "import batch p99 ms": {
+          "median": 119.06,
+          "min": 119.06,
+          "max": 119.06,
+          "n": 1
+        },
+        "import: process CPU ÷ rows, µs (includes background)": {
+          "median": 18,
+          "min": 18,
+          "max": 18,
+          "n": 1
+        },
+        "import DO rows written per doc": {
+          "median": 2.37,
+          "min": 2.37,
+          "max": 2.37,
+          "n": 1
+        },
+        "DO size MiB (status)": {
+          "median": 389.3,
+          "min": 389.296875,
+          "max": 389.296875,
+          "n": 1
+        },
+        "SQLite files MiB (on disk)": {
+          "median": 451.71,
+          "min": 451.71219635009766,
+          "max": 451.71219635009766,
+          "n": 1
+        },
+        "mix: order create (15 lines + reserve): target /s": {
+          "median": 150,
+          "min": 150,
+          "max": 150,
+          "n": 1
+        },
+        "mix: order create (15 lines + reserve): achieved /s": {
+          "median": 150,
+          "min": 150,
+          "max": 150,
+          "n": 1
+        },
+        "mix: order create (15 lines + reserve): p50 ms (open loop)": {
+          "median": 3.37,
+          "min": 3.37,
+          "max": 3.37,
+          "n": 1
+        },
+        "mix: order create (15 lines + reserve): p99 ms (open loop)": {
+          "median": 10.51,
+          "min": 10.51,
+          "max": 10.51,
+          "n": 1
+        },
+        "mix: invoice post: target /s": {
+          "median": 75,
+          "min": 75,
+          "max": 75,
+          "n": 1
+        },
+        "mix: invoice post: achieved /s": {
+          "median": 75,
+          "min": 75,
+          "max": 75,
+          "n": 1
+        },
+        "mix: invoice post: p50 ms (open loop)": {
+          "median": 1.19,
+          "min": 1.19,
+          "max": 1.19,
+          "n": 1
+        },
+        "mix: invoice post: p99 ms (open loop)": {
+          "median": 9.38,
+          "min": 9.38,
+          "max": 9.38,
+          "n": 1
+        },
+        "mix: paginate page (50): target /s": {
+          "median": 40,
+          "min": 40,
+          "max": 40,
+          "n": 1
+        },
+        "mix: paginate page (50): achieved /s": {
+          "median": 40,
+          "min": 40,
+          "max": 40,
+          "n": 1
+        },
+        "mix: paginate page (50): p50 ms (open loop)": {
+          "median": 1.8,
+          "min": 1.8,
+          "max": 1.8,
+          "n": 1
+        },
+        "mix: paginate page (50): p99 ms (open loop)": {
+          "median": 12.13,
+          "min": 12.13,
+          "max": 12.13,
+          "n": 1
+        },
+        "mix: dashboard aggregates: target /s": {
+          "median": 20,
+          "min": 20,
+          "max": 20,
+          "n": 1
+        },
+        "mix: dashboard aggregates: achieved /s": {
+          "median": 20,
+          "min": 20,
+          "max": 20,
+          "n": 1
+        },
+        "mix: dashboard aggregates: p50 ms (open loop)": {
+          "median": 1.96,
+          "min": 1.96,
+          "max": 1.96,
+          "n": 1
+        },
+        "mix: dashboard aggregates: p99 ms (open loop)": {
+          "median": 12.04,
+          "min": 12.04,
+          "max": 12.04,
+          "n": 1
+        },
+        "mix: invoices actually posted /s": {
+          "median": 74.6,
+          "min": 74.6,
+          "max": 74.6,
+          "n": 1
+        },
+        "mix: board patch p50 ms (from the create's send time)": {
+          "median": 3.65,
+          "min": 3.65,
+          "max": 3.65,
+          "n": 1
+        },
+        "mix: board patch p99 ms": {
+          "median": 9.71,
+          "min": 9.71,
+          "max": 9.71,
+          "n": 1
+        },
+        "mix: patches delivered / expected": {
+          "median": 1,
+          "min": 1,
+          "max": 1,
+          "n": 1
+        },
+        "mix: server CPU %": {
+          "median": 43,
+          "min": 43,
+          "max": 43,
+          "n": 1
+        },
+        "mix: client CPU %": {
+          "median": 5,
+          "min": 5,
+          "max": 5,
+          "n": 1
+        },
+        "idle (polling only, no load): server CPU %": {
+          "median": 1,
+          "min": 1,
+          "max": 1,
+          "n": 1
+        },
+        "step 100/s: achieved creates/s": {
+          "median": 100,
+          "min": 100,
+          "max": 100,
+          "n": 1
+        },
+        "step 100/s: p50 ms (open loop)": {
+          "median": 4.9,
+          "min": 4.9,
+          "max": 4.9,
+          "n": 1
+        },
+        "step 100/s: p99 ms (open loop)": {
+          "median": 12.09,
+          "min": 12.09,
+          "max": 12.09,
+          "n": 1
+        },
+        "step 100/s: saturated runs": {
+          "median": 0,
+          "min": 0,
+          "max": 0,
+          "n": 1
+        },
+        "step 100/s: server CPU µs/create, net of idle": {
+          "median": 3050,
+          "min": 3050,
+          "max": 3050,
+          "n": 1
+        },
+        "step 100/s: marginal server CPU µs per extra create (from the step below)": null,
+        "step 100/s: process CPU ÷ creates, µs (includes background)": {
+          "median": 3190,
+          "min": 3190,
+          "max": 3190,
+          "n": 1
+        },
+        "step 100/s: server CPU %": {
+          "median": 32,
+          "min": 32,
+          "max": 32,
+          "n": 1
+        },
+        "step 100/s: DO rows written/create": {
+          "median": 98,
+          "min": 98,
+          "max": 98,
+          "n": 1
+        },
+        "step 100/s: creates per write batch": {
+          "median": 1,
+          "min": 1,
+          "max": 1,
+          "n": 1
+        },
+        "step 200/s: achieved creates/s": {
+          "median": 200,
+          "min": 200,
+          "max": 200,
+          "n": 1
+        },
+        "step 200/s: p50 ms (open loop)": {
+          "median": 3.33,
+          "min": 3.33,
+          "max": 3.33,
+          "n": 1
+        },
+        "step 200/s: p99 ms (open loop)": {
+          "median": 14.29,
+          "min": 14.29,
+          "max": 14.29,
+          "n": 1
+        },
+        "step 200/s: saturated runs": {
+          "median": 0,
+          "min": 0,
+          "max": 0,
+          "n": 1
+        },
+        "step 200/s: server CPU µs/create, net of idle": {
+          "median": 2185,
+          "min": 2185,
+          "max": 2185,
+          "n": 1
+        },
+        "step 200/s: marginal server CPU µs per extra create (from the step below)": {
+          "median": 1318,
+          "min": 1318,
+          "max": 1318,
+          "n": 1
+        },
+        "step 200/s: process CPU ÷ creates, µs (includes background)": {
+          "median": 2255,
+          "min": 2255,
+          "max": 2255,
+          "n": 1
+        },
+        "step 200/s: server CPU %": {
+          "median": 45,
+          "min": 45,
+          "max": 45,
+          "n": 1
+        },
+        "step 200/s: DO rows written/create": {
+          "median": 98,
+          "min": 98,
+          "max": 98,
+          "n": 1
+        },
+        "step 200/s: creates per write batch": {
+          "median": 1,
+          "min": 1,
+          "max": 1,
+          "n": 1
+        },
+        "step 400/s: achieved creates/s": {
+          "median": 400,
+          "min": 400,
+          "max": 400,
+          "n": 1
+        },
+        "step 400/s: p50 ms (open loop)": {
+          "median": 2.25,
+          "min": 2.25,
+          "max": 2.25,
+          "n": 1
+        },
+        "step 400/s: p99 ms (open loop)": {
+          "median": 12.11,
+          "min": 12.11,
+          "max": 12.11,
+          "n": 1
+        },
+        "step 400/s: saturated runs": {
+          "median": 0,
+          "min": 0,
+          "max": 0,
+          "n": 1
+        },
+        "step 400/s: server CPU µs/create, net of idle": {
+          "median": 1423,
+          "min": 1423,
+          "max": 1423,
+          "n": 1
+        },
+        "step 400/s: marginal server CPU µs per extra create (from the step below)": {
+          "median": 660,
+          "min": 660,
+          "max": 660,
+          "n": 1
+        },
+        "step 400/s: process CPU ÷ creates, µs (includes background)": {
+          "median": 1457,
+          "min": 1457,
+          "max": 1457,
+          "n": 1
+        },
+        "step 400/s: server CPU %": {
+          "median": 58,
+          "min": 58,
+          "max": 58,
+          "n": 1
+        },
+        "step 400/s: DO rows written/create": {
+          "median": 98,
+          "min": 98,
+          "max": 98,
+          "n": 1
+        },
+        "step 400/s: creates per write batch": {
+          "median": 1.01,
+          "min": 1.01,
+          "max": 1.01,
+          "n": 1
+        },
+        "step 800/s: achieved creates/s": {
+          "median": 791.7,
+          "min": 791.7,
+          "max": 791.7,
+          "n": 1
+        },
+        "step 800/s: p50 ms (open loop)": {
+          "median": 116.64,
+          "min": 116.64,
+          "max": 116.64,
+          "n": 1
+        },
+        "step 800/s: p99 ms (open loop)": {
+          "median": 202.29,
+          "min": 202.29,
+          "max": 202.29,
+          "n": 1
+        },
+        "step 800/s: saturated runs": {
+          "median": 1,
+          "min": 1,
+          "max": 1,
+          "n": 1
+        },
+        "step 800/s: server CPU µs/create, net of idle": {
+          "median": 1151,
+          "min": 1151,
+          "max": 1151,
+          "n": 1
+        },
+        "step 800/s: marginal server CPU µs per extra create (from the step below)": {
+          "median": 874,
+          "min": 874,
+          "max": 874,
+          "n": 1
+        },
+        "step 800/s: process CPU ÷ creates, µs (includes background)": {
+          "median": 1169,
+          "min": 1169,
+          "max": 1169,
+          "n": 1
+        },
+        "step 800/s: server CPU %": {
+          "median": 93,
+          "min": 93,
+          "max": 93,
+          "n": 1
+        },
+        "step 800/s: DO rows written/create": {
+          "median": 97.4,
+          "min": 97.4,
+          "max": 97.4,
+          "n": 1
+        },
+        "step 800/s: creates per write batch": {
+          "median": 2.55,
+          "min": 2.55,
+          "max": 2.55,
+          "n": 1
+        }
       }
     }
   },
@@ -1228,39 +1238,39 @@
           "total": 1040963
         },
         "build": {
-          "ms": 438,
+          "ms": 445,
           "workerBytes": 36389
         },
         "import": {
           "rows": 1040963,
           "batches": 2083,
-          "seconds": 23.31,
-          "rowsPerSecond": 44662,
+          "seconds": 23.01,
+          "rowsPerSecond": 45238,
           "batchMs": {
             "n": 2083,
-            "p50": 65.03,
-            "p95": 204.22,
-            "p99": 221.2,
-            "max": 231.41
+            "p50": 64.24,
+            "p95": 203.04,
+            "p99": 216.3,
+            "max": 219.5
           },
-          "processCpuUsPerRow": 22,
-          "serverCpuPct": 96,
-          "clientCpuPct": 23,
+          "processCpuUsPerRow": 21,
+          "serverCpuPct": 97,
+          "clientCpuPct": 24,
           "counters": {
-            "rowsWritten": 2463429,
-            "rowsRead": 3364346,
-            "batches": 519,
-            "transactions": 519,
+            "rowsWritten": 2463423,
+            "rowsRead": 3364333,
+            "batches": 517,
+            "transactions": 517,
             "sql": {
               "select": [
-                2322076,
-                2322130,
+                2322070,
+                2322123,
                 0
               ],
               "insert": [
-                1282002,
-                1042001,
-                2463166
+                1281998,
+                1041997,
+                2463162
               ],
               "update": [
                 0,
@@ -1268,9 +1278,9 @@
                 0
               ],
               "delete": [
-                263,
-                263,
-                263
+                261,
+                261,
+                261
               ],
               "other": [
                 0,
@@ -1280,8 +1290,8 @@
             }
           },
           "doRowsWrittenPerDoc": 2.37,
-          "databaseBytes": 406118400,
-          "sqliteFileBytes": 416216032,
+          "databaseBytes": 406122496,
+          "sqliteFileBytes": 419559552,
           "verified": {
             "orders": 10,
             "lines": 147,
@@ -1311,14 +1321,14 @@
             "saturatedBy": [],
             "ms": {
               "n": 4500,
-              "p50": 3.68,
-              "p95": 11.19,
-              "p99": 12.94,
-              "max": 31.54
+              "p50": 3.67,
+              "p95": 11.02,
+              "p99": 13.07,
+              "max": 22.11
             },
             "trend": {
-              "firstThirdP50": 3.67,
-              "lastThirdP50": 3.69
+              "firstThirdP50": 3.66,
+              "lastThirdP50": 3.7
             },
             "errorMs": {
               "n": 0,
@@ -1329,10 +1339,10 @@
             },
             "sendLagMs": {
               "n": 4500,
-              "p50": 0.15,
-              "p95": 0.95,
-              "p99": 1.41,
-              "max": 7.66
+              "p50": 0.14,
+              "p95": 0.94,
+              "p99": 1.35,
+              "max": 4.82
             },
             "maxInFlight": 256
           },
@@ -1351,14 +1361,14 @@
             "saturatedBy": [],
             "ms": {
               "n": 2250,
-              "p50": 1.36,
-              "p95": 8.63,
-              "p99": 12.49,
-              "max": 31.31
+              "p50": 1.42,
+              "p95": 9.1,
+              "p99": 12.69,
+              "max": 21.87
             },
             "trend": {
-              "firstThirdP50": 1.4,
-              "lastThirdP50": 1.38
+              "firstThirdP50": 1.46,
+              "lastThirdP50": 1.39
             },
             "errorMs": {
               "n": 0,
@@ -1370,9 +1380,9 @@
             "sendLagMs": {
               "n": 2250,
               "p50": 0,
-              "p95": 0.73,
-              "p99": 1.28,
-              "max": 6.86
+              "p95": 0.71,
+              "p99": 1.2,
+              "max": 3.96
             },
             "maxInFlight": 256,
             "posted": 2234,
@@ -1394,14 +1404,14 @@
             "saturatedBy": [],
             "ms": {
               "n": 1200,
-              "p50": 2.1,
-              "p95": 11.67,
-              "p99": 14.94,
-              "max": 29.28
+              "p50": 2.02,
+              "p95": 11.28,
+              "p99": 15.05,
+              "max": 26.89
             },
             "trend": {
-              "firstThirdP50": 2.21,
-              "lastThirdP50": 1.99
+              "firstThirdP50": 2.03,
+              "lastThirdP50": 2
             },
             "errorMs": {
               "n": 0,
@@ -1413,9 +1423,9 @@
             "sendLagMs": {
               "n": 1200,
               "p50": 0,
-              "p95": 0.66,
-              "p99": 0.99,
-              "max": 5.84
+              "p95": 0.58,
+              "p99": 1.11,
+              "max": 4.99
             },
             "maxInFlight": 256
           },
@@ -1434,14 +1444,14 @@
             "saturatedBy": [],
             "ms": {
               "n": 600,
-              "p50": 2.71,
-              "p95": 11.78,
-              "p99": 15.08,
-              "max": 29.24
+              "p50": 2.33,
+              "p95": 11.14,
+              "p99": 13.78,
+              "max": 22.87
             },
             "trend": {
-              "firstThirdP50": 2.6,
-              "lastThirdP50": 2.68
+              "firstThirdP50": 2.24,
+              "lastThirdP50": 2.22
             },
             "errorMs": {
               "n": 0,
@@ -1453,9 +1463,9 @@
             "sendLagMs": {
               "n": 600,
               "p50": 0,
-              "p95": 0.63,
-              "p99": 0.85,
-              "max": 5.71
+              "p95": 0.57,
+              "p99": 0.98,
+              "max": 1.41
             },
             "maxInFlight": 256
           },
@@ -1466,10 +1476,10 @@
             "watchedShare": 1,
             "patchMs": {
               "n": 22500,
-              "p50": 3.61,
-              "p95": 11.11,
-              "p99": 12.84,
-              "max": 31.33
+              "p50": 3.6,
+              "p95": 10.92,
+              "p99": 12.96,
+              "max": 21.65
             },
             "delivered": 22500,
             "expected": 22500,
@@ -1479,20 +1489,20 @@
           "serverCpuPct": 47,
           "clientCpuPct": 7,
           "counters": {
-            "rowsWritten": 465264,
-            "rowsRead": 595669,
-            "batches": 6176,
-            "transactions": 6176,
+            "rowsWritten": 465278,
+            "rowsRead": 595649,
+            "batches": 6196,
+            "transactions": 6196,
             "sql": {
               "select": [
-                169084,
-                371049,
+                169082,
+                371009,
                 0
               ],
               "insert": [
-                233338,
-                154630,
-                393040
+                233352,
+                154650,
+                393054
               ],
               "update": [
                 69734,
@@ -1567,14 +1577,14 @@
             "saturatedBy": [],
             "ms": {
               "n": 1000,
-              "p50": 5.05,
-              "p95": 15.91,
-              "p99": 17.9,
-              "max": 22.76
+              "p50": 4.88,
+              "p95": 14.04,
+              "p99": 17.71,
+              "max": 27.25
             },
             "trend": {
-              "firstThirdP50": 5,
-              "lastThirdP50": 5.05
+              "firstThirdP50": 4.91,
+              "lastThirdP50": 4.9
             },
             "errorMs": {
               "n": 0,
@@ -1586,21 +1596,21 @@
             "sendLagMs": {
               "n": 1000,
               "p50": 0.53,
-              "p95": 1.45,
-              "p99": 1.95,
-              "max": 3.1
+              "p95": 1.39,
+              "p99": 1.87,
+              "max": 2.46
             },
             "maxInFlight": 256,
-            "processCpuUsPerOp": 3380,
-            "netCpuUsPerOp": 3350,
+            "processCpuUsPerOp": 3150,
+            "netCpuUsPerOp": 3120,
             "marginalCpuUsPerOp": null,
-            "serverCpuPct": 34,
-            "clientCpuPct": 3,
+            "serverCpuPct": 32,
+            "clientCpuPct": 2,
             "counters": {
-              "rowsWritten": 98005,
-              "rowsRead": 79589,
-              "batches": 999,
-              "transactions": 999,
+              "rowsWritten": 97998,
+              "rowsRead": 79588,
+              "batches": 998,
+              "transactions": 998,
               "sql": {
                 "select": [
                   31588,
@@ -1608,9 +1618,9 @@
                   0
                 ],
                 "insert": [
-                  49005,
-                  32999,
-                  83005
+                  48998,
+                  32998,
+                  82998
                 ],
                 "update": [
                   15000,
@@ -1635,26 +1645,26 @@
           {
             "method": "open loop",
             "targetPerSecond": 200,
-            "seconds": 10,
+            "seconds": 10.01,
             "intended": 2000,
             "sent": 2000,
             "unsent": 0,
             "ok": 2000,
             "errors": 0,
             "firstErrors": [],
-            "achievedPerSecond": 200,
+            "achievedPerSecond": 199.7,
             "saturated": false,
             "saturatedBy": [],
             "ms": {
               "n": 2000,
-              "p50": 3.38,
-              "p95": 11.56,
-              "p99": 13.22,
-              "max": 17.46
+              "p50": 3.36,
+              "p95": 11.49,
+              "p99": 13.62,
+              "max": 21.58
             },
             "trend": {
-              "firstThirdP50": 3.34,
-              "lastThirdP50": 3.42
+              "firstThirdP50": 3.38,
+              "lastThirdP50": 3.37
             },
             "errorMs": {
               "n": 0,
@@ -1666,31 +1676,31 @@
             "sendLagMs": {
               "n": 2000,
               "p50": 0,
-              "p95": 0.63,
-              "p99": 1.06,
-              "max": 1.22
+              "p95": 0.62,
+              "p99": 1.09,
+              "max": 2.45
             },
             "maxInFlight": 256,
-            "processCpuUsPerOp": 2275,
-            "netCpuUsPerOp": 2260,
-            "marginalCpuUsPerOp": 1169,
-            "serverCpuPct": 46,
+            "processCpuUsPerOp": 2245,
+            "netCpuUsPerOp": 2230,
+            "marginalCpuUsPerOp": 1336,
+            "serverCpuPct": 45,
             "clientCpuPct": 3,
             "counters": {
-              "rowsWritten": 195880,
-              "rowsRead": 158980,
-              "batches": 1880,
-              "transactions": 1880,
+              "rowsWritten": 195883,
+              "rowsRead": 158990,
+              "batches": 1883,
+              "transactions": 1883,
               "sql": {
                 "select": [
-                  63090,
-                  63100,
+                  63096,
+                  63107,
                   0
                 ],
                 "insert": [
-                  97880,
-                  65880,
-                  165880
+                  97883,
+                  65883,
+                  165883
                 ],
                 "update": [
                   30000,
@@ -1722,19 +1732,19 @@
             "ok": 4000,
             "errors": 0,
             "firstErrors": [],
-            "achievedPerSecond": 400,
+            "achievedPerSecond": 399.8,
             "saturated": false,
             "saturatedBy": [],
             "ms": {
               "n": 4000,
-              "p50": 2.66,
-              "p95": 10.57,
-              "p99": 15.29,
-              "max": 26.55
+              "p50": 2.8,
+              "p95": 10.87,
+              "p99": 15.64,
+              "max": 55.05
             },
             "trend": {
-              "firstThirdP50": 2.65,
-              "lastThirdP50": 2.62
+              "firstThirdP50": 2.77,
+              "lastThirdP50": 2.83
             },
             "errorMs": {
               "n": 0,
@@ -1746,31 +1756,31 @@
             "sendLagMs": {
               "n": 4000,
               "p50": 0,
-              "p95": 0.37,
-              "p99": 0.68,
-              "max": 1.45
+              "p95": 0.42,
+              "p99": 0.67,
+              "max": 1.28
             },
             "maxInFlight": 256,
-            "processCpuUsPerOp": 1600,
-            "netCpuUsPerOp": 1593,
-            "marginalCpuUsPerOp": 925,
-            "serverCpuPct": 64,
+            "processCpuUsPerOp": 1643,
+            "netCpuUsPerOp": 1635,
+            "marginalCpuUsPerOp": 1041,
+            "serverCpuPct": 66,
             "clientCpuPct": 3,
             "counters": {
-              "rowsWritten": 391301,
-              "rowsRead": 317318,
-              "batches": 3301,
-              "transactions": 3301,
+              "rowsWritten": 391232,
+              "rowsRead": 317256,
+              "batches": 3231,
+              "transactions": 3231,
               "sql": {
                 "select": [
-                  126007,
-                  126017,
+                  126013,
+                  126024,
                   0
                 ],
                 "insert": [
-                  195301,
-                  131301,
-                  331301
+                  195232,
+                  131232,
+                  331232
                 ],
                 "update": [
                   60000,
@@ -1790,7 +1800,7 @@
               }
             },
             "rowsWrittenPerOp": 97.8,
-            "createsPerBatch": 1.21
+            "createsPerBatch": 1.24
           },
           {
             "method": "open loop",
@@ -1802,21 +1812,21 @@
             "ok": 8000,
             "errors": 0,
             "firstErrors": [],
-            "achievedPerSecond": 795,
+            "achievedPerSecond": 795.3,
             "saturated": true,
             "saturatedBy": [
-              "p50 > 5 × the 100/s step's p50"
+              "p50 > 5 × the 400/s step's p50 (the lowest unsaturated)"
             ],
             "ms": {
               "n": 8000,
-              "p50": 84.35,
-              "p95": 121.78,
-              "p99": 143.61,
-              "max": 185.99
+              "p50": 89.47,
+              "p95": 129.27,
+              "p99": 151.49,
+              "max": 174.55
             },
             "trend": {
-              "firstThirdP50": 82.96,
-              "lastThirdP50": 84.48
+              "firstThirdP50": 88.2,
+              "lastThirdP50": 95.74
             },
             "errorMs": {
               "n": 0,
@@ -1828,21 +1838,21 @@
             "sendLagMs": {
               "n": 8000,
               "p50": 0,
-              "p95": 0.36,
-              "p99": 0.47,
-              "max": 1.58
+              "p95": 0.38,
+              "p99": 0.48,
+              "max": 1.63
             },
             "maxInFlight": 256,
-            "processCpuUsPerOp": 1112,
-            "netCpuUsPerOp": 1109,
-            "marginalCpuUsPerOp": 619,
+            "processCpuUsPerOp": 1106,
+            "netCpuUsPerOp": 1102,
+            "marginalCpuUsPerOp": 564,
             "serverCpuPct": 88,
             "clientCpuPct": 5,
             "counters": {
-              "rowsWritten": 776621,
-              "rowsRead": 628581,
-              "batches": 336,
-              "transactions": 336,
+              "rowsWritten": 776595,
+              "rowsRead": 628555,
+              "batches": 310,
+              "transactions": 310,
               "sql": {
                 "select": [
                   251949,
@@ -1850,9 +1860,9 @@
                   0
                 ],
                 "insert": [
-                  384569,
-                  256569,
-                  656569
+                  384560,
+                  256560,
+                  656560
                 ],
                 "update": [
                   120000,
@@ -1860,9 +1870,9 @@
                   120000
                 ],
                 "delete": [
-                  52,
-                  52,
-                  52
+                  35,
+                  35,
+                  35
                 ],
                 "other": [
                   0,
@@ -1872,7 +1882,7 @@
               }
             },
             "rowsWrittenPerOp": 97.1,
-            "createsPerBatch": 23.81
+            "createsPerBatch": 25.81
           }
         ],
         "socketOpens": {
@@ -1892,9 +1902,9 @@
           "memGiB": 16,
           "os": "Darwin 27.2.0 arm64",
           "loadavgBefore": [
-            2.03,
-            3.4,
-            4.87
+            4.43,
+            14.26,
+            12.11
           ],
           "runtime": "bun 1.4.2",
           "miniflare": "5.20261103.0-beta",
@@ -2256,29 +2266,29 @@
           "total": 1040782
         },
         "build": {
-          "ms": 304,
+          "ms": 295,
           "workerBytes": 36389
         },
         "import": {
           "rows": 1040782,
           "batches": 2146,
-          "seconds": 18.97,
-          "rowsPerSecond": 54862,
+          "seconds": 19.01,
+          "rowsPerSecond": 54757,
           "batchMs": {
             "n": 2146,
-            "p50": 64.41,
-            "p95": 106.44,
-            "p99": 114.21,
-            "max": 129.74
+            "p50": 64.15,
+            "p95": 108.2,
+            "p99": 119.06,
+            "max": 136.52
           },
           "processCpuUsPerRow": 18,
-          "serverCpuPct": 101,
-          "clientCpuPct": 27,
+          "serverCpuPct": 100,
+          "clientCpuPct": 28,
           "counters": {
-            "rowsWritten": 2462980,
-            "rowsRead": 3364794,
-            "batches": 614,
-            "transactions": 614,
+            "rowsWritten": 2462982,
+            "rowsRead": 3364796,
+            "batches": 616,
+            "transactions": 616,
             "sql": {
               "select": [
                 2322908,
@@ -2286,9 +2296,9 @@
                 0
               ],
               "insert": [
-                1281982,
-                1041966,
-                2462980
+                1281984,
+                1041968,
+                2462982
               ],
               "update": [
                 0,
@@ -2308,8 +2318,8 @@
             }
           },
           "doRowsWrittenPerDoc": 2.37,
-          "databaseBytes": 408133632,
-          "sqliteFileBytes": 474786080,
+          "databaseBytes": 408207360,
+          "sqliteFileBytes": 473654568,
           "verified": {
             "orders": 10,
             "lines": 145,
@@ -2339,14 +2349,14 @@
             "saturatedBy": [],
             "ms": {
               "n": 4500,
-              "p50": 3.4,
-              "p95": 7.1,
-              "p99": 10.98,
-              "max": 61.11
+              "p50": 3.37,
+              "p95": 6.93,
+              "p99": 10.51,
+              "max": 55.17
             },
             "trend": {
-              "firstThirdP50": 3.38,
-              "lastThirdP50": 3.43
+              "firstThirdP50": 3.39,
+              "lastThirdP50": 3.35
             },
             "errorMs": {
               "n": 0,
@@ -2357,10 +2367,10 @@
             },
             "sendLagMs": {
               "n": 4500,
-              "p50": 0.12,
-              "p95": 0.87,
-              "p99": 1.22,
-              "max": 6.59
+              "p50": 0.14,
+              "p95": 0.86,
+              "p99": 1.19,
+              "max": 9.83
             },
             "maxInFlight": 256
           },
@@ -2379,13 +2389,13 @@
             "saturatedBy": [],
             "ms": {
               "n": 2250,
-              "p50": 1.17,
-              "p95": 4.92,
-              "p99": 8.81,
-              "max": 60.98
+              "p50": 1.19,
+              "p95": 5.07,
+              "p99": 9.38,
+              "max": 48.38
             },
             "trend": {
-              "firstThirdP50": 1.12,
+              "firstThirdP50": 1.17,
               "lastThirdP50": 1.23
             },
             "errorMs": {
@@ -2397,10 +2407,10 @@
             },
             "sendLagMs": {
               "n": 2250,
-              "p50": 0.02,
-              "p95": 0.68,
-              "p99": 1.06,
-              "max": 3.85
+              "p50": 0.01,
+              "p95": 0.66,
+              "p99": 1.08,
+              "max": 3.23
             },
             "maxInFlight": 256,
             "posted": 2238,
@@ -2422,14 +2432,14 @@
             "saturatedBy": [],
             "ms": {
               "n": 1200,
-              "p50": 1.92,
-              "p95": 6.5,
-              "p99": 11.67,
-              "max": 53.41
+              "p50": 1.8,
+              "p95": 6.15,
+              "p99": 12.13,
+              "max": 44.3
             },
             "trend": {
-              "firstThirdP50": 1.94,
-              "lastThirdP50": 1.94
+              "firstThirdP50": 1.79,
+              "lastThirdP50": 1.8
             },
             "errorMs": {
               "n": 0,
@@ -2441,9 +2451,9 @@
             "sendLagMs": {
               "n": 1200,
               "p50": 0,
-              "p95": 0.71,
-              "p99": 1.03,
-              "max": 3.36
+              "p95": 0.53,
+              "p99": 0.88,
+              "max": 5.91
             },
             "maxInFlight": 256
           },
@@ -2462,14 +2472,14 @@
             "saturatedBy": [],
             "ms": {
               "n": 600,
-              "p50": 2.07,
-              "p95": 7.03,
-              "p99": 12.14,
-              "max": 53.34
+              "p50": 1.96,
+              "p95": 6.91,
+              "p99": 12.04,
+              "max": 44.23
             },
             "trend": {
-              "firstThirdP50": 2.22,
-              "lastThirdP50": 1.93
+              "firstThirdP50": 1.97,
+              "lastThirdP50": 1.9
             },
             "errorMs": {
               "n": 0,
@@ -2481,9 +2491,9 @@
             "sendLagMs": {
               "n": 600,
               "p50": 0,
-              "p95": 0.74,
-              "p99": 0.98,
-              "max": 1.23
+              "p95": 0.55,
+              "p99": 0.92,
+              "max": 5.82
             },
             "maxInFlight": 256
           },
@@ -2494,23 +2504,23 @@
             "watchedShare": 0.055,
             "patchMs": {
               "n": 1240,
-              "p50": 3.85,
-              "p95": 7.03,
-              "p99": 9.53,
-              "max": 11.76
+              "p50": 3.65,
+              "p95": 7.66,
+              "p99": 9.71,
+              "max": 15.42
             },
             "delivered": 1240,
             "expected": 1240,
             "errors": 0,
             "firstErrors": []
           },
-          "serverCpuPct": 44,
+          "serverCpuPct": 43,
           "clientCpuPct": 5,
           "counters": {
-            "rowsWritten": 466284,
-            "rowsRead": 456314,
-            "batches": 6734,
-            "transactions": 6734,
+            "rowsWritten": 466168,
+            "rowsRead": 456310,
+            "batches": 6730,
+            "transactions": 6730,
             "sql": {
               "select": [
                 140981,
@@ -2518,9 +2528,9 @@
                 0
               ],
               "insert": [
-                234024,
-                155198,
-                393738
+                233908,
+                155194,
+                393622
               ],
               "update": [
                 69738,
@@ -2542,7 +2552,7 @@
         },
         "idle": {
           "seconds": 10,
-          "serverCpuSeconds": 0.13000000000000256,
+          "serverCpuSeconds": 0.14000000000000057,
           "serverCpuPct": 1,
           "clientCpuPct": 1,
           "counters": {
@@ -2595,14 +2605,14 @@
             "saturatedBy": [],
             "ms": {
               "n": 1000,
-              "p50": 5.04,
-              "p95": 9.81,
-              "p99": 15.27,
-              "max": 24.51
+              "p50": 4.9,
+              "p95": 8.47,
+              "p99": 12.09,
+              "max": 17.86
             },
             "trend": {
-              "firstThirdP50": 5.05,
-              "lastThirdP50": 5.03
+              "firstThirdP50": 4.87,
+              "lastThirdP50": 4.81
             },
             "errorMs": {
               "n": 0,
@@ -2613,16 +2623,16 @@
             },
             "sendLagMs": {
               "n": 1000,
-              "p50": 0.53,
+              "p50": 0.57,
               "p95": 1.31,
-              "p99": 1.67,
-              "max": 3.43
+              "p99": 1.58,
+              "max": 3.92
             },
             "maxInFlight": 256,
-            "processCpuUsPerOp": 3360,
-            "netCpuUsPerOp": 3230,
+            "processCpuUsPerOp": 3190,
+            "netCpuUsPerOp": 3050,
             "marginalCpuUsPerOp": null,
-            "serverCpuPct": 34,
+            "serverCpuPct": 32,
             "clientCpuPct": 3,
             "counters": {
               "rowsWritten": 98000,
@@ -2675,14 +2685,14 @@
             "saturatedBy": [],
             "ms": {
               "n": 2000,
-              "p50": 3.39,
-              "p95": 7.18,
-              "p99": 12.11,
-              "max": 64.86
+              "p50": 3.33,
+              "p95": 7.35,
+              "p99": 14.29,
+              "max": 84.27
             },
             "trend": {
-              "firstThirdP50": 3.36,
-              "lastThirdP50": 3.4
+              "firstThirdP50": 3.33,
+              "lastThirdP50": 3.34
             },
             "errorMs": {
               "n": 0,
@@ -2694,21 +2704,21 @@
             "sendLagMs": {
               "n": 2000,
               "p50": 0,
-              "p95": 0.48,
-              "p99": 1.03,
-              "max": 3.18
+              "p95": 0.46,
+              "p99": 0.98,
+              "max": 1.61
             },
             "maxInFlight": 256,
-            "processCpuUsPerOp": 2360,
-            "netCpuUsPerOp": 2295,
-            "marginalCpuUsPerOp": 1359,
-            "serverCpuPct": 47,
+            "processCpuUsPerOp": 2255,
+            "netCpuUsPerOp": 2185,
+            "marginalCpuUsPerOp": 1318,
+            "serverCpuPct": 45,
             "clientCpuPct": 4,
             "counters": {
-              "rowsWritten": 195998,
-              "rowsRead": 148947,
-              "batches": 1998,
-              "transactions": 1998,
+              "rowsWritten": 195995,
+              "rowsRead": 148944,
+              "batches": 1995,
+              "transactions": 1995,
               "sql": {
                 "select": [
                   52789,
@@ -2716,9 +2726,9 @@
                   0
                 ],
                 "insert": [
-                  97998,
-                  65998,
-                  165998
+                  97995,
+                  65995,
+                  165995
                 ],
                 "update": [
                   30000,
@@ -2755,13 +2765,13 @@
             "saturatedBy": [],
             "ms": {
               "n": 4000,
-              "p50": 2.27,
-              "p95": 6.89,
-              "p99": 30.06,
-              "max": 74.78
+              "p50": 2.25,
+              "p95": 6.37,
+              "p99": 12.11,
+              "max": 61.98
             },
             "trend": {
-              "firstThirdP50": 2.29,
+              "firstThirdP50": 2.22,
               "lastThirdP50": 2.26
             },
             "errorMs": {
@@ -2774,31 +2784,31 @@
             "sendLagMs": {
               "n": 4000,
               "p50": 0,
-              "p95": 0.21,
-              "p99": 0.59,
-              "max": 0.75
+              "p95": 0.19,
+              "p99": 0.58,
+              "max": 0.74
             },
             "maxInFlight": 256,
-            "processCpuUsPerOp": 1468,
-            "netCpuUsPerOp": 1435,
-            "marginalCpuUsPerOp": 575,
-            "serverCpuPct": 59,
+            "processCpuUsPerOp": 1457,
+            "netCpuUsPerOp": 1423,
+            "marginalCpuUsPerOp": 660,
+            "serverCpuPct": 58,
             "clientCpuPct": 4,
             "counters": {
-              "rowsWritten": 391959,
-              "rowsRead": 296728,
-              "batches": 3959,
-              "transactions": 3959,
+              "rowsWritten": 391968,
+              "rowsRead": 296849,
+              "batches": 3968,
+              "transactions": 3968,
               "sql": {
                 "select": [
-                  104609,
-                  104769,
+                  104705,
+                  104881,
                   0
                 ],
                 "insert": [
-                  195959,
-                  131959,
-                  331959
+                  195968,
+                  131968,
+                  331968
                 ],
                 "update": [
                   60000,
@@ -2823,29 +2833,29 @@
           {
             "method": "open loop",
             "targetPerSecond": 800,
-            "seconds": 10.09,
+            "seconds": 10.1,
             "intended": 8000,
             "sent": 8000,
             "unsent": 0,
             "ok": 8000,
             "errors": 0,
             "firstErrors": [],
-            "achievedPerSecond": 793.2,
+            "achievedPerSecond": 791.7,
             "saturated": true,
             "saturatedBy": [
               "p50 > 100 ms",
-              "p50 > 5 × the 100/s step's p50"
+              "p50 > 5 × the 400/s step's p50 (the lowest unsaturated)"
             ],
             "ms": {
               "n": 8000,
-              "p50": 106.22,
-              "p95": 141.75,
-              "p99": 169.32,
-              "max": 220.41
+              "p50": 116.64,
+              "p95": 172.97,
+              "p99": 202.29,
+              "max": 254.16
             },
             "trend": {
-              "firstThirdP50": 94.72,
-              "lastThirdP50": 110.59
+              "firstThirdP50": 103.95,
+              "lastThirdP50": 137.59
             },
             "errorMs": {
               "n": 0,
@@ -2857,31 +2867,31 @@
             "sendLagMs": {
               "n": 8000,
               "p50": 0,
-              "p95": 0.3,
+              "p95": 0.35,
               "p99": 0.47,
-              "max": 5.55
+              "max": 5.12
             },
             "maxInFlight": 256,
-            "processCpuUsPerOp": 1171,
-            "netCpuUsPerOp": 1155,
-            "marginalCpuUsPerOp": 870,
+            "processCpuUsPerOp": 1169,
+            "netCpuUsPerOp": 1151,
+            "marginalCpuUsPerOp": 874,
             "serverCpuPct": 93,
             "clientCpuPct": 7,
             "counters": {
-              "rowsWritten": 779354,
-              "rowsRead": 587278,
-              "batches": 3349,
-              "transactions": 3349,
+              "rowsWritten": 779148,
+              "rowsRead": 586960,
+              "batches": 3135,
+              "transactions": 3135,
               "sql": {
                 "select": [
-                  207844,
-                  207924,
+                  207748,
+                  207812,
                   0
                 ],
                 "insert": [
-                  387354,
-                  259354,
-                  659354
+                  387148,
+                  259148,
+                  659148
                 ],
                 "update": [
                   120000,
@@ -2901,7 +2911,7 @@
               }
             },
             "rowsWrittenPerOp": 97.4,
-            "createsPerBatch": 2.39
+            "createsPerBatch": 2.55
           }
         ],
         "socketOpens": {
@@ -2921,9 +2931,9 @@
           "memGiB": 16,
           "os": "Darwin 27.2.0 arm64",
           "loadavgBefore": [
-            1.3,
-            2.71,
-            4.43
+            2.23,
+            10.42,
+            10.86
           ],
           "runtime": "bun 1.4.2",
           "miniflare": "5.20261103.0-beta",

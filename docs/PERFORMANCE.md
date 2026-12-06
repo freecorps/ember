@@ -203,54 +203,55 @@ Method:
 | | mega (1 shard) | spread (16 shards) |
 |---|---|---|
 | rows loaded | 1,040,963 | 1,040,782 |
-| import rows/s (closed loop: 500-doc batches, 8 in flight) | 44,662 | 54,862 |
-| import batch p50 / p99 ms | 65.0 / 221 | 64.4 / 114 |
-| import: process CPU ÷ rows, µs (includes background; server / client CPU %) | 22 (96 / 23) | 18 (101 / 27) |
+| import rows/s (closed loop: 500-doc batches, 8 in flight) | 45,238 | 54,757 |
+| import batch p50 / p99 ms | 64.2 / 216 | 64.2 / 119 |
+| import: process CPU ÷ rows, µs (includes background; server / client CPU %) | 21 (97 / 24) | 18 (100 / 28) |
 | DO rows written per document loaded | 2.37 | 2.37 |
-| DO size (status / SQLite files on disk) | 387 / 397 MiB | 389 / 453 MiB |
-| mix: order create (≈15 lines + stock reserve), achieved / target per s, p50 / p99 ms | 150 / 150, 3.7 / 12.9 | 150 / 150, 3.4 / 11.0 |
-| mix: invoice post, achieved / target per s, p50 / p99 ms | 75 / 75, 1.4 / 12.5 | 75 / 75, 1.2 / 8.8 |
-| mix: paginate page (50), achieved / target per s, p50 / p99 ms | 40 / 40, 2.1 / 14.9 | 40 / 40, 1.9 / 11.7 |
-| mix: dashboard aggregates, achieved / target per s, p50 / p99 ms | 20 / 20, 2.7 / 15.1 | 20 / 20, 2.1 / 12.1 |
+| DO size (status / SQLite files on disk) | 387 / 400 MiB | 389 / 452 MiB |
+| mix: order create (≈15 lines + stock reserve), achieved / target per s, p50 / p99 ms | 150 / 150, 3.7 / 13.1 | 150 / 150, 3.4 / 10.5 |
+| mix: invoice post, achieved / target per s, p50 / p99 ms | 75 / 75, 1.4 / 12.7 | 75 / 75, 1.2 / 9.4 |
+| mix: paginate page (50), achieved / target per s, p50 / p99 ms | 40 / 40, 2.0 / 15.1 | 40 / 40, 1.8 / 12.1 |
+| mix: dashboard aggregates, achieved / target per s, p50 / p99 ms | 20 / 20, 2.3 / 13.8 | 20 / 20, 2.0 / 12.0 |
 | mix: invoices actually posted per s | 74.5 | 74.6 |
-| mix: board patch p50 / p99 ms (delivered / expected) | 3.6 / 12.8 (22,500 / 22,500) | 3.9 / 9.5 (1,240 / 1,240) |
-| mix: server / client CPU % | 47 / 7 | 44 / 5 |
-| idle window (polling only): server CPU % | 0 (0.03 s in 10 s) | 1 (0.13 s in 10 s) |
-| step 100/s: achieved creates/s, p50 / p99 ms | 100, 5.1 / 17.9 | 100, 5.0 / 15.3 |
-| step 200/s: achieved creates/s, p50 / p99 ms | 200, 3.4 / 13.2 | 200, 3.4 / 12.1 |
-| step 400/s: achieved creates/s, p50 / p99 ms | 400, 2.7 / 15.3 | 400, 2.3 / 30.1 |
-| step 800/s: achieved creates/s, p50 / p99 ms | 795, 84 / 144 (saturated: p50 > 5 × the 100/s step's) | 793, 106 / 169 (saturated: p50 > 100 ms, p50 > 5 × the 100/s step's) |
-| server CPU % per step, 100 → 800/s | 34 → 46 → 64 → 88 | 34 → 47 → 59 → 93 |
-| server CPU µs per create, net of idle, 100 → 800/s | 3,350 → 2,260 → 1,593 → 1,109 | 3,230 → 2,295 → 1,435 → 1,155 |
-| marginal server CPU µs per extra create, 100→200, 200→400, 400→800/s | 1,169, 925, 619 | 1,359, 575, 870 |
-| creates per write batch, 100 → 800/s | 1 → 1.06 → 1.21 → 23.8 | 1 → 1 → 1.01 → 2.39 |
+| mix: board patch p50 / p99 ms (delivered / expected) | 3.6 / 13.0 (22,500 / 22,500) | 3.7 / 9.7 (1,240 / 1,240) |
+| mix: server / client CPU % | 47 / 7 | 43 / 5 |
+| idle window (polling only): server CPU % | 0 (0.03 s in 10 s) | 1 (0.14 s in 10 s) |
+| step 100/s: achieved creates/s, p50 / p99 ms | 100, 4.9 / 17.7 | 100, 4.9 / 12.1 |
+| step 200/s: achieved creates/s, p50 / p99 ms | 200, 3.4 / 13.6 | 200, 3.3 / 14.3 |
+| step 400/s: achieved creates/s, p50 / p99 ms | 400, 2.8 / 15.6 | 400, 2.3 / 12.1 |
+| step 800/s: achieved creates/s, p50 / p99 ms | 795, 89 / 151 (saturated: p50 > 5 × the 400/s step's, the lowest unsaturated) | 792, 117 / 202 (saturated: p50 > 100 ms, p50 > 5 × the 400/s step's) |
+| server CPU % per step, 100 → 800/s | 32 → 45 → 66 → 88 | 32 → 45 → 58 → 93 |
+| server CPU µs per create, net of idle, 100 → 800/s | 3,120 → 2,230 → 1,635 → 1,102 | 3,050 → 2,185 → 1,423 → 1,151 |
+| marginal server CPU µs per extra create, 100→200, 200→400, 400→800/s (the last a lower bound: saturated step) | 1,336, 1,041, ≥ 564 | 1,318, 660, ≥ 874 |
+| creates per write batch, 100 → 800/s | 1 → 1.06 → 1.24 → 25.8 | 1 → 1 → 1.01 → 2.55 |
 | DO rows written per create (step load) | 97.1–98 | 97.4–98 |
 
-Run: PR #263 head (`5707b6e8`, no uncommitted changes in `packages/` or `bench/`), 2026-12-06, Apple M3 (8 cores, 16 GiB), macOS (Darwin 27.2.0), bun 1.4.2, workerd 1.20261103.1, Miniflare 5.20261103.0-beta. Alone under the heavy lock, load average 2.0 and 1.3 before the two runs, seed 233. The whole run took 208 s. Both runs are valid: 0 errors in every phase, 0 sockets opened inside any measured window. Raw numbers are in `bench/megatenant/evidence/megatenant.{json,md,txt}`: the SQL statements and rows by kind for every window, send lag, error latencies, the latency trend per stream, sockets per window, the options and the shape config.
+Run: PR #263 head (`87eebb9d`, no uncommitted changes in `packages/` or `bench/`), 2026-12-06, Apple M3 (8 cores, 16 GiB), macOS (Darwin 27.2.0), bun 1.4.2, workerd 1.20261103.1, Miniflare 5.20261103.0-beta. Alone under the heavy lock, seed 233. The 1-minute load average was 4.4 and 2.2 before the two runs, higher than in round 2 (2.0 and 1.3), because `check:changed` had just finished under the same lock. The whole run took 208 s. Both runs are valid: 0 errors in every phase, every patch delivered, 0 WebSockets opened inside any measured window (65 and 290 opened before them). Raw numbers are in `bench/megatenant/evidence/megatenant.{json,md,txt}`: the SQL statements and rows by kind for every window, send lag, error latencies, the latency trend per stream, WebSockets per window, the options and the shape config.
 
 What this run shows:
 
 - **At the mix rates, both layouts kept every target.**
   - p99 was at most 15.1 ms for every operation.
   - Every patch was delivered.
-  - The server used 44–47 % of a core.
+  - The server used 43–47 % of a core.
 - **Step load (order creates alone):**
-  - Up to 400/s, both layouts kept the rate with a median of at most 5.1 ms. At 400/s, p99 was 15.3 ms (mega) and 30.1 ms (spread).
-  - At 800/s, both achieved 793–795/s but queued: the median was 84 ms (mega) and 106 ms (spread), 17–21 times the 100/s median, with the server at 88–93 % CPU. Both steps are saturated by the relative criterion, and spread also crossed the 100 ms mark. Neither step's latency was still rising within the window (last third vs first third: 84 vs 83 ms, 111 vs 95 ms).
+  - Up to 400/s, both layouts kept the rate with a median of at most 4.9 ms. At 400/s, p99 was 15.6 ms (mega) and 12.1 ms (spread).
+  - At 800/s, both achieved 792–795/s but queued. The median was 89 ms (mega) and 117 ms (spread), 32 and 52 times the 400/s step's median (2.8 and 2.25 ms), with the server at 88–93 % CPU. The 400/s step was the lowest unsaturated median, so it was the relative baseline. Both 800/s steps are saturated by the relative criterion, and spread also crossed the 100 ms mark. Neither met the trend criterion (last third vs first third: 96 vs 88 ms, 138 vs 104 ms), but spread's median still rose by about a third within the window.
   - In this local setup, the ceiling for these 32-document creates is therefore between 400 and 800/s. One run per mode cannot rank the two layouts at that point.
-- **Server CPU per create falls as the rate rises, in both layouts: 3.2–3.4 ms at 100/s, 1.1–1.2 ms at 800/s, net of idle.**
-  - Background does not explain it: the idle window used 0–1 % of a core, so the net and raw figures differ by at most 4 %.
-  - Group commit does not explain it either: in `spread`, writes stayed at about one create per batch up to 400/s (1.01) while CPU per create still fell from 3,230 to 1,435 µs. `mega` packed 23.8 creates per batch at 800/s and `spread` 2.39, at similar CPU per create (1,109 vs 1,155 µs).
-  - Each extra create cost 575–1,359 µs of CPU on the margin, below the average cost at the step below. This run does not show what the remaining per-request overhead is.
+- **Server CPU per create falls as the rate rises, in both layouts: 3.05–3.12 ms at 100/s, 1.10–1.15 ms at 800/s, net of idle.**
+  - Background does not explain it: the idle window used 0–1 % of a core, so the net and raw figures differ by at most 5 %.
+  - CPU per create does not track batching in this run. In `spread`, writes stayed at about one create per batch up to 400/s (1.01), yet CPU per create fell from 3,050 to 1,423 µs. At 800/s, `mega` packed 25.8 creates per batch and `spread` 2.55, at similar CPU per create (1,102 vs 1,151 µs).
+  - Each extra create cost 564–1,336 µs of CPU on the margin, below the average cost at the step below. The 400→800/s figures are lower bounds, since that step is saturated. This run does not show what the remaining per-request overhead is.
   - A create writes about 97–98 DO rows: 32 documents with their index entries, the 15 product counters and the aggregates.
 - **The import writes 2.37 DO rows per document in both layouts** (the document plus its index entries).
-  - Throughput was 44.7k rows/s (mega) and 54.9k rows/s (spread). Both are closed loop.
-  - Batch p99 was 221 ms (mega) and 114 ms (spread).
+  - Throughput was 45.2k rows/s (mega) and 54.8k rows/s (spread). Both are closed loop.
+  - Batch p99 was 216 ms (mega) and 119 ms (spread).
   - Whether these differences hold is for the 3-run baseline.
 
 Caveats:
 
 - **Locally, the server is one workerd process: about one core, shared by all 16 shards.** So `spread` vs `mega` measures per-shard overhead here, not parallelism. On Cloudflare, each shard is its own DO. Parallelism and the per-DO ceiling are for the deployed runs of #233.
+- **Server CPU is CPU time, not cycles.** On the M3, frequency scaling, and whether workerd ran on performance or efficiency cores, change how much work a CPU-second does. So the per-create CPU figures, and their fall with the rate, can move with the machine's state as well as with the work. One run cannot separate the two.
 - **Local latencies are a floor, not production latencies.** Local DO SQLite does not wait for production's durable flush, which is about 25–30 ms per write (see "End-to-end" above and `spikes/remote/perf-remote.md`).
 - **Subscriber fan-out differs between the layouts.** Both have 5 watchers on each of 10 watched boards.
   - In `mega`, those 10 boards are all the boards, so every create reaches 5 subscribers: 22,500 patches.
@@ -266,8 +267,8 @@ Caveats:
   - the mix rates are chosen, below saturation.
 
 ```sh
-cd bench/megatenant && bun run bench           # one pass of both modes (RUNS=1), about 3.5 min on an Apple M3
-cd bench/megatenant && RUNS=3 bun run bench    # the baseline: 3 runs per mode, median and range, about 10.5 min there
+cd bench/megatenant && bun run bench           # one pass of both modes (RUNS=1): 208 s on an Apple M3, within the 10-minute criterion
+cd bench/megatenant && RUNS=3 bun run bench    # the baseline: 3 runs per mode, median and range: about 10.5 min there (over 10 min)
 ```
 
 Run either one alone, under the heavy lock (`mkdir /tmp/ember-heavy.lock` with your shell's pid in it). `run.ts` warns when no lock is held, and refuses to start while the lock is held by a process that is not one of its ancestors.
