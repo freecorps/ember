@@ -84,8 +84,10 @@ describe("engine counters", () => {
     expect(delta.sql.insert).toEqual([3, 0, 3]);
   });
 
-  it("a counter going backwards is a restart", () => {
-    expect(counterDelta(new Map([["a", c(10)]]), new Map([["a", c(3)]])).restarted).toEqual(["a"]);
+  it("a counter going backwards is a restart: the new instance's counters count from 0", () => {
+    const r = counterDelta(new Map([["a", c(10, 5)]]), new Map([["a", c(30, 2)]]));
+    expect(r.restarted).toEqual(["a"]);
+    expect([r.delta.rowsWritten, r.delta.sql.insert[0]]).toEqual([30, 2]);
     expect(counterDelta(new Map(), new Map([["a", c(3)]])).restarted).toEqual(["a"]);
   });
 });

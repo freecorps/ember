@@ -30,6 +30,8 @@ import { openLoop, workloadRng, type OpenLoopResult } from "./workload.ts";
 
 export const BENCH_DIR = import.meta.dirname;
 const ADMIN_TOKEN = "megatenant-bench-admin";
+/** Engine counters are sampled this often in every measured window (see `sampler`). */
+const INSPECT_POLL_MS = 1_000;
 
 /** Target arrivals per second of each mix operation (open loop). */
 export interface MixRates {
@@ -176,25 +178,34 @@ function sqliteBytes(dir: string): number {
 
 const SQL_KINDS: readonly SqlKind[] = ["select", "insert", "update", "delete", "other"];
 
-/** `after - before` per shard, summed; a counter that went backwards means the shard's instance restarted. */
+const zeroDelta = (): CounterDelta => ({ rowsWritten: 0, rowsRead: 0, batches: 0, transactions: 0, sql: Object.fromEntries(SQL_KINDS.map((k) => [k, [0, 0, 0]])) as CounterDelta["sql"] });
+
+const flat = (c: Counters) => [c.rowsWritten, c.rowsRead, c.batches, c.sql.transactions, ...SQL_KINDS.flatMap((k) => c.sql[k])];
+
+/**
+ * Adds one shard's `a - b` to `acc`. False when the shard's instance restarted in between (no `b`, or a counter went
+ * backwards): its counters start again from 0, so `a` itself is added, and what ran between `b` and the restart is lost.
+ */
+function addDelta(acc: CounterDelta, b: Counters | undefined, a: Counters): boolean {
+  const fb = b ? flat(b) : undefined;
+  const fa = flat(a);
+  const ok = !!fb && fa.every((x, i) => x >= fb[i]!);
+  const d = fa.map((x, i) => (ok ? x - fb![i]! : x));
+  acc.rowsWritten += d[0]!;
+  acc.rowsRead += d[1]!;
+  acc.batches += d[2]!;
+  acc.transactions += d[3]!;
+  SQL_KINDS.forEach((k, j) => {
+    for (let i = 0; i < 3; i++) acc.sql[k][i]! += d[4 + j * 3 + i]!;
+  });
+  return ok;
+}
+
+/** `after - before` summed over the shards, and the shards whose instance restarted in between. */
 export function counterDelta(before: Map<string, Counters>, after: Map<string, Counters>): { delta: CounterDelta; restarted: string[] } {
-  const delta: CounterDelta = { rowsWritten: 0, rowsRead: 0, batches: 0, transactions: 0, sql: Object.fromEntries(SQL_KINDS.map((k) => [k, [0, 0, 0]])) as CounterDelta["sql"] };
+  const delta = zeroDelta();
   const restarted: string[] = [];
-  for (const [shard, a] of after) {
-    const b = before.get(shard);
-    if (!b) {
-      restarted.push(shard);
-      continue;
-    }
-    const diffs = [a.rowsWritten - b.rowsWritten, a.rowsRead - b.rowsRead, a.batches - b.batches, a.sql.transactions - b.sql.transactions];
-    for (const k of SQL_KINDS) for (let i = 0; i < 3; i++) diffs.push(a.sql[k][i]! - b.sql[k][i]!);
-    if (diffs.some((d) => d < 0)) restarted.push(shard);
-    delta.rowsWritten += diffs[0]!;
-    delta.rowsRead += diffs[1]!;
-    delta.batches += diffs[2]!;
-    delta.transactions += diffs[3]!;
-    for (const k of SQL_KINDS) for (let i = 0; i < 3; i++) delta.sql[k][i]! += a.sql[k][i]! - b.sql[k][i]!;
-  }
+  for (const [shard, a] of after) if (!addDelta(delta, before.get(shard), a)) restarted.push(shard);
   return { delta, restarted };
 }
 
@@ -274,6 +285,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     maxInFlight,
     lines,
     spotChecks: o.spotChecks ?? 10,
+    inspectPollMs: INSPECT_POLL_MS,
   };
   const invalid: string[] = [];
   rmSync(stateDir, { recursive: true, force: true });
@@ -315,12 +327,36 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
         return null;
       }
     };
-    /** The counters over a window; a shard that restarted in it (a counter went backwards) invalidates the run. */
-    const window = (phase: string, a: Map<string, Counters> | null, b: Map<string, Counters> | null): CounterDelta | null => {
-      if (!a || !b) return null;
-      const { delta, restarted } = counterDelta(a, b);
-      if (restarted.length) invalid.push(`${phase}: shard instance restarted (a counter went backwards) in ${restarted.join(", ")}`);
-      return delta;
+    /**
+     * The counters over a window, sampled every `INSPECT_POLL_MS` and summed per interval. The polling also keeps an
+     * idle shard's instance alive (workerd evicts an idle Durable Object, and its counters start again from 0), so a
+     * restart seen here is a real one: the run is not valid. The polls' own reads are in the counters (a few statements
+     * per shard per second).
+     */
+    const sampler = async (phase: string) => {
+      let prev = await counters(shards);
+      if (!prev) return { stop: async () => null };
+      const delta = zeroDelta();
+      const restarted = new Set<string>();
+      let busy: Promise<void> | null = null;
+      const tick = async () => {
+        const next = await counters(shards);
+        if (!next) return;
+        for (const [s, a] of next) if (!addDelta(delta, prev!.get(s), a)) restarted.add(s);
+        prev = next;
+      };
+      const timer = setInterval(() => {
+        busy ??= tick().finally(() => (busy = null));
+      }, INSPECT_POLL_MS);
+      return {
+        stop: async (): Promise<CounterDelta> => {
+          clearInterval(timer);
+          await busy;
+          await tick();
+          if (restarted.size) invalid.push(`${phase}: shard instance restarted (a counter went backwards) in ${[...restarted].join(", ")}`);
+          return delta;
+        },
+      };
     };
     const databaseBytes = async (shards: string[]): Promise<number | null> => {
       try {
@@ -350,7 +386,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     // Wake every shard first (DDL on first wake is not import time).
     await Promise.all(shards.map((s) => loader.query(summaryRef, {}, { shard: s, transport: "http" })));
     await warm([loader], shards[0]!, "ws");
-    const c0 = await counters(shards);
+    const importSampler = await sampler("import");
     const batchLat: number[] = [];
     let loaded = 0;
     let batches = 0;
@@ -376,9 +412,8 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     );
     const importCpu = cpu1();
     const importSeconds = (now() - i0) / 1000;
-    const c1 = await counters(shards);
     if (loaded !== data.total()) throw new Error(`import: ${loaded} rows acknowledged, ${data.total()} planned`);
-    const importCounters = window("import", c0, c1);
+    const importCounters = await importSampler.stop();
     // Every document loaded writes at least its own row: fewer rows written than documents is a lost counter.
     if (importCounters && importCounters.rowsWritten < loaded) invalid.push(`import: ${importCounters.rowsWritten} DO rows written for ${loaded} documents (counters lost)`);
 
@@ -512,7 +547,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     const dash = rr(dashes);
     const mixMs = options.mixMs;
     const t2 = now();
-    const c2 = await counters(shards);
+    const mixSampler = await sampler("mix");
     const cpu2 = cpuMeter(server);
     const m0 = now();
     const [orderCreate, invoicePost, listPage, dashboard] = await Promise.all([
@@ -569,7 +604,6 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     const mixCpu = cpu2();
     // Let the last patches arrive.
     await sleep(1_500);
-    const c3 = await counters(shards);
     const patchMs: number[] = [];
     let delivered = 0;
     let expected = 0;
@@ -584,7 +618,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
       }
     }
     subs.forEach((off) => off());
-    const mixCounters = window("mix", c2, c3);
+    const mixCounters = await mixSampler.stop();
     if (mixCounters && mixCounters.rowsWritten < orderCreate.ok + posted) invalid.push(`mix: ${mixCounters.rowsWritten} DO rows written for ${orderCreate.ok + posted} writes (counters lost)`);
     const mixResult: HarnessResult["mix"] = {
       seconds: +mixSeconds.toFixed(2),
@@ -611,7 +645,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
     const stepClient = rr(stepClients);
     for (const rate of stepRates) {
       await warm(stepClients, shards[0]!, "ws");
-      const ca = await counters(shards);
+      const stepSampler = await sampler(`step ${rate}/s`);
       const cpu = cpuMeter(server);
       const r = await openLoop({
         rate,
@@ -623,8 +657,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
         },
       });
       const c = cpu();
-      const cb = await counters(shards);
-      const delta = window(`step ${rate}/s`, ca, cb);
+      const delta = await stepSampler.stop();
       const step = {
         ...r,
         serverCpuUsPerOp: c.cpu !== null && r.ok ? Math.round((c.cpu * 1e6) / r.ok) : null,
