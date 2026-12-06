@@ -2,13 +2,11 @@
 // clients with their own fake BroadcastChannel endpoints and Web Lock scopes (test/fake-tabs.ts) on one fake server.
 //
 // Simulated time (#266). Every test here except the one over the platform's own BroadcastChannel runs on fake
-// `setTimeout`/`setInterval`/`Date`: a BroadcastChannel hop of the fake tabs is a 0 ms timer, and the hub's own timers
-// (`clientIdTimeoutMs`, `openTimeoutMs`, heartbeats) are timers too. On wall-clock time a busy machine let those timers
-// win against message hops (a follower that missed the leader's clientId opened a socket of its own); here `until`
-// runs the simulation in order (what is due now, then the next timer), so CPU load cannot reorder it. A window in which
-// something must not happen is `elapse(ms)`: that much simulated time passes, every timer in it fires.
+// `setTimeout`/`setInterval`/`Date` (test/sim-time.ts): `until` runs the simulation in order, so CPU load cannot reorder
+// a BroadcastChannel hop and a hub timer, and a window in which something must not happen is `elapse(ms)`.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeClient, messagesServer, SHARD, until as untilRealTime } from "./helpers.ts";
+import { elapse, hubLoadTracker, settled, until, useRealTime, useSimulatedTime } from "./sim-time.ts";
 import { FakeBrowser, FakeFunctionError, type FakeTab } from "../src/testing.ts";
 import { multiTabSupported, unsafeRef, type EmberClientOptions, type QueryReference, type QuerySnapshot } from "../src/index.ts";
 import { createMultiTab, multiTab, socketIdentityKey, type LockManagerLike, type MultiTabOptions } from "../src/multitab.ts";
@@ -48,82 +46,11 @@ interface Tab {
 }
 
 const open: Tab[] = [];
-beforeEach(() => {
-  // `setImmediate` and `queueMicrotask` stay real: `until` yields to the event loop with the first, and the fake locks
-  // and sockets run on the second.
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
-  // As Node does, a delay under 1 ms is 1 ms. The fake clock makes a 0 ms timer due at once outside a tick but 1 ms later
-  // inside one, so a timer set by the test (or in a microtask between ticks) could fire before an older one: two
-  // messages posted on a fake BroadcastChannel would arrive out of order. With the clamp, same-delay timers keep the order
-  // they were set in. (`useRealTimers` puts the real `setTimeout` back.)
-  const fakeSetTimeout = globalThis.setTimeout;
-  globalThis.setTimeout = Object.assign((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => fakeSetTimeout(fn, Math.max(1, Number(ms) || 0), ...args), fakeSetTimeout) as typeof setTimeout;
-});
+beforeEach(useSimulatedTime);
 afterEach(() => {
   for (const t of open.splice(0)) t.client.close();
-  hubsLoading.clear();
-  vi.useRealTimers();
+  useRealTime();
 });
-
-const realTurn = () => new Promise<void>((r) => setImmediate(r));
-/**
- * Clients whose hub module is still being loaded (the older `multiTab` option loads it with `import()`: real module
- * loading, not a timer). No simulated time passes while one is: the load is instant on the simulated clock, so a
- * hub timer can never fire because the machine was slow to load a module.
- */
-const hubsLoading = new Set<() => boolean>();
-
-/** Real work the simulated clock must wait for: a hub still loading. */
-const hubLoading = () => [...hubsLoading].some((still) => still());
-
-/** Waits, on real time and without moving the simulated clock, while `busy()` holds (up to 5 s). */
-async function waitReal(busy: () => boolean, cond: () => unknown = () => false): Promise<void> {
-  const since = performance.now();
-  while (busy() && !cond()) {
-    if (performance.now() - since > 5_000) throw new Error("stuck for 5 s: a hub still loading, or no timer left and the condition never held");
-    await realTurn();
-  }
-}
-
-/**
- * Runs the simulation until `cond` holds: whatever is due now settles (a real event-loop turn: every microtask), then
- * the clock moves to the next timer and fires it. Fails once `budgetMs` of simulated time passed without it. While real
- * work is in flight (a hub still loading, or no timer at all, as when a closed client's RUM chunk is still loading) no
- * simulated time passes.
- */
-async function until(cond: () => unknown, budgetMs = 2_000): Promise<void> {
-  const end = Date.now() + budgetMs;
-  for (;;) {
-    await realTurn();
-    if (cond()) return;
-    if (Date.now() >= end) throw new Error(`condition not met within ${budgetMs} simulated ms`);
-    if (hubLoading() || vi.getTimerCount() === 0) {
-      await waitReal(() => hubLoading() || vi.getTimerCount() === 0, cond);
-      continue;
-    }
-    await vi.advanceTimersToNextTimerAsync();
-  }
-}
-
-/** Runs the simulation until `p` settles: its outcome. */
-async function settled<T>(p: Promise<T>, budgetMs?: number): Promise<T> {
-  let done = false;
-  p.then(
-    () => (done = true),
-    () => (done = true),
-  );
-  await until(() => done, budgetMs);
-  return p;
-}
-
-/** Exactly `ms` of simulated time pass (1 ms at a time, no hub loading meanwhile): every timer due in it fires, in order. */
-async function elapse(ms: number): Promise<void> {
-  for (let i = 0; i < ms; i++) {
-    await waitReal(hubLoading);
-    await vi.advanceTimersByTimeAsync(1);
-  }
-  await waitReal(hubLoading);
-}
 
 function tabClient(browser: FakeBrowser, server: FakeEmberServer, opts: Partial<EmberClientOptions> & { openTimeoutMs?: number; tabs?: Partial<MultiTabOptions>; holdNew?: boolean; plugin?: boolean } = {}): Tab {
   const tab = browser.tab();
@@ -137,23 +64,15 @@ function tabClient(browser: FakeBrowser, server: FakeEmberServer, opts: Partial<
     }
   };
   const { openTimeoutMs, tabs, holdNew: _hold, plugin, ...rest } = opts;
-  // The hub opens its channels in its constructor: the first one says it is built.
-  let built = false;
-  const BC = class extends tab.BroadcastChannel {
-    constructor(name: string) {
-      super(name);
-      built = true;
-    }
-  };
-  const mt: MultiTabOptions = { locks: tab.locks, BroadcastChannel: BC, lifecycle: false, openTimeoutMs: openTimeoutMs ?? 2_000, clientIdTimeoutMs: 100, ...tabs };
+  const hub = hubLoadTracker(tab.BroadcastChannel);
+  const mt: MultiTabOptions = { locks: tab.locks, BroadcastChannel: hub.BroadcastChannel, lifecycle: false, openTimeoutMs: openTimeoutMs ?? 2_000, clientIdTimeoutMs: 100, ...tabs };
   const client = makeClient(server, {
     WebSocket: WS,
     // The older option (a plain object: the hub is loaded with `import()`), or `multiTab()` of the subpath.
     multiTab: plugin ? multiTab(mt) : mt,
     ...rest,
   });
-  // Until it is built the client says "starting"; a client closed before that ends up with no role.
-  hubsLoading.add(() => !built && client.tabRole === "starting");
+  hub.track(client);
   const t: Tab = {
     tab,
     client,
