@@ -90,7 +90,14 @@ describe("e2eeOfflineStorage: zero plaintext at rest, search feed", () => {
     await storage.flush?.();
     const disk = dump(backend);
     expect(disk.length).toBeGreaterThan(1000);
-    for (const secret of [...SECRETS, "quarterly", "7319", "salary"]) expect(disk.includes(secret), secret).toBe(false);
+    // A secret word counts as leaked only as a token of its own: the dump also holds millisecond timestamps and base64
+    // ciphertext, where "7319" turns up by chance (CI on #273 failed that way). Neighbours from the digit/base64/base64url
+    // alphabets therefore do not count as a leak; any other neighbour (space, quote, punctuation) does.
+    const leaks = (needle: string) => new RegExp(`(?<![A-Za-z0-9+/_-])${needle}(?![A-Za-z0-9+/_-])`).test(disk);
+    for (const secret of SECRETS) expect(disk.includes(secret), secret).toBe(false);
+    for (const word of ["quarterly", "7319", "salary"]) expect(leaks(word), word).toBe(false);
+    // The check itself: a token in clear is caught, the same digits inside a timestamp or a base64 run are not.
+    expect([`{"b":"code 7319"}`, `{"t":17650519373190}`, `{"c":"ab7319Zx"}`].map((s) => new RegExp(`(?<![A-Za-z0-9+/_-])7319(?![A-Za-z0-9+/_-])`).test(s))).toEqual([true, false, false]);
 
     // The boundary: a decrypted document, or an encrypted field in clear of a "required" table, never gets in.
     const decoded = seen.at(-1)![0]!;
