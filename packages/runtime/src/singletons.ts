@@ -7,7 +7,9 @@
 //   a stub or reading a property counts nothing: a method comes back as a Proxy over the stub's own property, whose
 //   `apply` counts, so property access and promise pipelining (`stub.method.prop`) reach the real stub untouched.
 //   Names that are not RPCs (`then`, `toJSON`, `dup`, `Object.prototype`'s: `toString`, `valueOf`, `constructor`, ...)
-//   and symbols (`Symbol.dispose`) are passed through as they are. The RPC promise is returned as is.
+//   and symbols (`Symbol.dispose`) are passed through as they are. The RPC promise is returned as is. Not counted (no
+//   code here does either): a call through a pipelined property (`stub.method.prop()`) and a call on a pipelined
+//   result (`stub.m().x()`), each a further RPC to the same object.
 // - Per operation: one AsyncLocalStorage scope per entry point, opened by the Worker (each `fetch`, each queue
 //   message, `scheduled`, `email`) and by the Shard (each RPC method, WebSocket event and alarm turn:
 //   `scopeEntryPoints`). Scopes open only when metrics are on (`metricsEnabled`: EMBER_METRICS or EMBER_TRACE): with
@@ -20,7 +22,9 @@
 //   reply or commit point, never those of the event that happened to flush the batch. Where several points share one
 //   scope (an action's `runQuery`/`runMutation` calls in the Worker, the items of one `queryBatch`), the first point
 //   written after a call takes it. Calls made where no point is written (admin endpoints, the Cron Trigger's `System.tick`, background
-//   `waitUntil` work such as the daily catalog re-registration) are in the isolate totals only (`singletonTotals`).
+//   `waitUntil` work such as the daily catalog re-registration) are in the isolate totals only (`singletonTotals`), and
+//   so are the counts of mutations that never reach the commit loop's metrics: those refused when the `.e2ee()` catalog
+//   gate fails (shard.ts, the failed registration included) and dedup hits answered from a stored outcome.
 // - AsyncLocalStorage needs `nodejs_compat` (or `nodejs_compat_v2`) or `nodejs_als` (`ember deploy` and `ember dev`
 //   add `nodejs_als` when none is set). Without them (the runtime embedded in a foreign Worker), nothing fails: the
 //   per-operation counts are off and only the isolate totals count.
@@ -52,7 +56,10 @@ let alsLoading: Promise<void> | null = null;
  * load the runtime then): `process.getBuiltinModule` where it exists (`nodejs_compat`), else a dynamic import
  * (`nodejs_als`), which fails quietly without either flag. The Worker's entry points wait for that import
  * (`singletonScopesReady`) before opening their first scope; in workerd it settles before the isolate's first event
- * anyway (packages/cli/test/runtime-flags.test.ts asks first thing).
+ * anyway (packages/cli/test/runtime-flags.test.ts asks first thing). The Shard's entry points read `als` without
+ * waiting: under `nodejs_als` alone, a Durable Object isolate whose first event arrives before the import settled
+ * leaves that one event's calls out of its data point (Miniflare runs DOs in the Worker's isolate, so this is not
+ * shown for DOs); the isolate totals count it either way.
  */
 function loadAls(): void {
   try {

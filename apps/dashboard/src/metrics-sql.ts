@@ -86,7 +86,7 @@ export function singletonStat(
   const n = (x: number, digits = 0) => x.toLocaleString(undefined, { maximumFractionDigits: digits });
   return {
     value: n(s.per1k, 1),
-    hint: `global:main ${n(s.global)} · System ${n(s.system)} · Auth ${n(s.auth)} over ${n(s.operations)} operations (subscription runs not counted)`,
+    hint: `global:main ${n(s.global)} · System ${n(s.system)} · Auth ${n(s.auth)} over ${n(s.operations)} operations (subscription runs not counted; points written before the runtime was updated read 0)`,
   };
 }
 

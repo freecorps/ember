@@ -186,7 +186,7 @@ describe("dashboard API", () => {
 
   it("the Health stat: \"not reported\" for a runtime that predates the counts, unknown until its capabilities are known", () => {
     const rows = [{ kind: "query", calls: 2000, singletonRpcs: { global: 2, system: 0, auth: 1 } }];
-    expect(singletonStat({ features: ["capabilities", SINGLETON_FEATURE] }, rows)).toEqual({ value: "1.5", hint: "global:main 2 · System 0 · Auth 1 over 2,000 operations (subscription runs not counted)" });
+    expect(singletonStat({ features: ["capabilities", SINGLETON_FEATURE] }, rows)).toEqual({ value: "1.5", hint: "global:main 2 · System 0 · Auth 1 over 2,000 operations (subscription runs not counted; points written before the runtime was updated read 0)" });
     // An older runtime: its points have no doubles 10..12, which read 0: never shown as a healthy 0.
     expect(singletonStat({ features: ["capabilities", "status"] }, rows)).toEqual({ value: "not reported", hint: "this runtime predates singleton counting: update @freecorps/ember-runtime and redeploy" });
     expect(singletonStat(undefined, rows).value).toBe("—");
