@@ -346,6 +346,8 @@ describe("client.channel()", () => {
   describe("on simulated time", () => {
     const until = untilSimulated;
     beforeEach(useSimulatedTime);
+    // Inner hooks run before the file-level `afterEach`: the clients are closed here, still on simulated time, so the
+    // hubs' close timers run on the clock they were set on; the file-level cleanup then finds `open` empty.
     afterEach(() => {
       for (const c of open.splice(0)) c.close();
       useRealTime();
