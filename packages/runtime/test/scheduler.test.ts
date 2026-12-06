@@ -204,21 +204,23 @@ describe("scheduler", () => {
     expect(Math.abs(after.alarm! - (Date.now() + 30 * DAY))).toBeLessThan(5000);
   });
 
-  it("hands action jobs to the queue under a lease; failed dispatch is retried then marked failed", async () => {
+  it("hands action jobs to the queue under a lease; a failed dispatch is retried without charging an attempt (it never ran)", async () => {
     const shard = "sched:action";
     const stub = shardStub(shard);
     await stub.enqueueJob(shard, { fn: "actions:ping", args: { n: 1 }, kind: "action" });
-    await stub.enqueueJob(shard, { fn: "actions:ping", args: { fail: true }, kind: "action" });
-    const info = await until(
-      () => stub.inspect(),
-      (i) => i.jobs.some((j) => j.state === "failed"),
-    );
-    expect(info.jobs.find((j) => j.state === "failed")).toMatchObject({ attempts: 3, last_error: expect.stringContaining("queue down") });
+    const { id } = await stub.enqueueJob(shard, { fn: "actions:ping", args: { fail: true }, kind: "action" });
+    const failing = () => probes.actions.filter((a) => a.shard === shard && (a.args as { fail?: boolean }).fail);
+    // More dispatches than maxAttempts (3): never `failed`, every one its first attempt (#219 D-16b).
+    await until(() => Promise.resolve(failing().length), (n) => n >= 5);
+    const info = await stub.inspect();
+    expect(info.jobs.some((j) => j.state === "failed")).toBe(false);
+    expect(info.jobs.find((j) => j.job_id === id)).toMatchObject({ state: expect.stringMatching(/^(pending|dispatched)$/), attempts: 0, last_error: expect.stringContaining("queue down") });
     // The one the queue took stays as its lease until the consumer reports back.
-    expect(info.jobs.find((j) => j.state !== "failed")).toMatchObject({ state: "dispatched", attempts: 0 });
+    expect(info.jobs.find((j) => j.job_id !== id)).toMatchObject({ state: "dispatched", attempts: 0 });
     const mine = probes.actions.filter((a) => a.shard === shard);
     expect(mine.find((a) => (a.args as { n?: number }).n === 1)).toMatchObject({ fn: "actions:ping", attempt: 1 });
-    expect(mine.filter((a) => (a.args as { fail?: boolean }).fail).map((a) => a.attempt)).toEqual([1, 2, 3]);
+    expect(new Set(failing().map((a) => a.attempt))).toEqual(new Set([1]));
+    expect(await stub.cancelJob(shard, id!)).toBe(true);
   });
 
   it("records a restore bookmark on migrate", async () => {

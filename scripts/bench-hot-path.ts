@@ -18,7 +18,7 @@ import {
   valueSize,
 } from "../packages/values/src/index.ts";
 import { coerceRow } from "../packages/server/src/sqlQuery.ts";
-import { compileSql, createEngine, createMatchIndex, defineSchema, defineTable, mutationGeneric, queryGeneric } from "../packages/server/src/index.ts";
+import { compileSql, createEngine, createMatchIndex, defineSchema, defineTable, mutationGeneric, partitionOf, queryGeneric, stableHash } from "../packages/server/src/index.ts";
 import { createNodeSqliteDriver } from "../packages/server/src/testing.ts";
 
 const filter = process.argv[2];
@@ -159,3 +159,10 @@ bench("group commit 1 patch (as the shard)", () => group([flipItem]));
 bench("group commit 10 patches (as the shard)", () => group(batchItems));
 bench("engine empty mutation", () => mutate(() => null));
 bench("engine empty query", () => query(() => null));
+
+// ------------------------------------------------------------------------------------------------ queue partitions (#219)
+
+// Paid once per queue send by a shard with EMBER_QUEUE_PARTITIONS > 1 (none without it).
+bench("stableHash shard name (ascii)", () => stableHash("user:01J9Z3ABCDEFGHJKMNPQRSTVWX"));
+bench("stableHash shard name (non-ascii)", () => stableHash("org:ação-漢字"));
+bench("partitionOf shard name, P = 4", () => partitionOf("user:01J9Z3ABCDEFGHJKMNPQRSTVWX", 4));

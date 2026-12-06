@@ -129,10 +129,15 @@ const NAME = /^[a-z][a-z0-9-]{0,39}$/;
 
 const lit = (s: string) => `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 
+/**
+ * Points in the dataset that are not executions: RUM batches (`blob5 = 'rum'`, runtime rum.ts) and queue send events
+ * (`blob5 = 'queue'`: fallbacks to partition 0 and failed sends, runtime metrics.ts `recordQueueEvent`, #219).
+ */
+const NOT_EXECUTIONS = ["blob5 != 'rum'", "blob5 != 'queue'"];
+
 export function functionStatsSql(o: { dataset: string; project?: string; env?: string; sinceHours?: number; limit?: number }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
-  // RUM batches share the dataset (blob5 = 'rum', runtime rum.ts): not executions.
-  const where = [...scopeWhere(o), "blob5 != 'rum'"];
+  const where = [...scopeWhere(o), ...NOT_EXECUTIONS];
   const w = "_sample_interval * double5";
   return [
     "SELECT blob1 AS project, blob2 AS env, blob4 AS fn, blob5 AS kind, blob9 AS timing,",
@@ -166,7 +171,7 @@ export function functionStatsSql(o: { dataset: string; project?: string; env?: s
  */
 export function functionTotalsSql(o: { dataset: string; project?: string; env?: string; sinceHours?: number }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
-  const where = [...scopeWhere(o), "blob5 != 'rum'"];
+  const where = [...scopeWhere(o), ...NOT_EXECUTIONS];
   const w = "_sample_interval * double5";
   return [
     "SELECT blob5 AS kind,",
@@ -204,7 +209,7 @@ export function parseFunctionTotals(body: { data?: Array<Record<string, unknown>
  */
 export function usageTotalsSql(o: { dataset: string; project: string; env: string; sinceHours?: number }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
-  const where = [...scopeWhere(o), "blob5 != 'rum'"];
+  const where = [...scopeWhere(o), ...NOT_EXECUTIONS];
   const w = "_sample_interval * double5";
   return [
     "SELECT blob5 AS kind, blob9 AS timing,",
@@ -282,7 +287,7 @@ function scopeWhere(o: { project?: string; env?: string; sinceHours?: number }):
 /** Busiest shards (blob8) of a project/env: calls, errors, rows read and written. */
 export function shardStatsSql(o: { dataset: string; project?: string; env?: string; sinceHours?: number; limit?: number }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
-  const where = [...scopeWhere(o), "blob8 != ''", "blob5 != 'rum'"];
+  const where = [...scopeWhere(o), "blob8 != ''", ...NOT_EXECUTIONS];
   const w = "_sample_interval * double5";
   return [
     "SELECT blob8 AS shard,",
@@ -335,7 +340,8 @@ export interface FunctionPoint {
 export function functionSeriesSql(o: { dataset: string; project: string; env: string; fn: string; sinceHours: number }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
   if (!FN.test(o.fn)) throw new Error("invalid function name");
-  const where = [...scopeWhere(o), `blob4 = ${lit(o.fn)}`];
+  // A function named like a queue (`actions`, `indexing`) never picks up queue send events (blob4 = queue name).
+  const where = [...scopeWhere(o), `blob4 = ${lit(o.fn)}`, ...NOT_EXECUTIONS];
   const w = "_sample_interval * double5";
   return [
     `SELECT toStartOfInterval(timestamp, INTERVAL '${bucketMinutes(o.sinceHours)}' MINUTE) AS t,`,
@@ -387,7 +393,7 @@ export function seriesPeaks(points: Array<{ limitPeaks?: Partial<LimitPeaks> }>)
 export function functionErrorsSql(o: { dataset: string; project: string; env: string; fn: string; sinceHours: number; limit?: number }): string {
   if (!IDENT.test(o.dataset)) throw new Error(`invalid dataset name ${JSON.stringify(o.dataset)}`);
   if (!FN.test(o.fn)) throw new Error("invalid function name");
-  const where = [...scopeWhere(o), `blob4 = ${lit(o.fn)}`, "blob6 = 'error'"];
+  const where = [...scopeWhere(o), `blob4 = ${lit(o.fn)}`, "blob6 = 'error'", ...NOT_EXECUTIONS];
   return [
     "SELECT timestamp AS t, blob7 AS code, blob8 AS shard, blob5 AS kind, double1 AS ms",
     `FROM ${o.dataset}`,

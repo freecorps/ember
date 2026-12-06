@@ -31,6 +31,8 @@ export const appErrors = defineErrors({
 /** Same isolate as the tests: lets tests observe side effects outside SQL. */
 export const probes = {
   flaky: new Map<string, number>(),
+  /** Runs of `actions:count` / `actions:countLeased` by label (queue partitions: each job runs exactly once). */
+  ran: new Map<string, number>(),
   /** `users:sync` fails while > 0 (decremented per call): exercises outbox retries. */
   syncFailures: 0,
   syncCalls: 0,
@@ -354,6 +356,17 @@ const actions = {
     args: { label: v.string() },
     leaseMs: 1000,
     handler: async (ctx: ActionCtx, { label }: { label: string }) => ctx.runMutation("jobs:record" as any, { label } as any),
+  }),
+  /** Counts its runs in `probes.ran` (no write: thousands of jobs stay cheap). */
+  count: internalAction({
+    args: { label: v.string() },
+    handler: async (_ctx: ActionCtx, { label }: { label: string }) => void probes.ran.set(label, (probes.ran.get(label) ?? 0) + 1),
+  }),
+  /** `actions:count` leased for 1 s when handed to the queue. */
+  countLeased: internalAction({
+    args: { label: v.string() },
+    leaseMs: 1000,
+    handler: async (_ctx: ActionCtx, { label }: { label: string }) => void probes.ran.set(label, (probes.ran.get(label) ?? 0) + 1),
   }),
   /** `actions:record` after 2 s (default lease): a slow job of a batch. */
   slowRecord: internalAction({

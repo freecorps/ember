@@ -19,6 +19,13 @@
 //             A shard's reply carries the counts of its side back to the Worker that writes the point; a queued
 //             mutation carries its own to its commit point (singletons.ts "Attribution").
 //
+// Queue sends (#219, `recordQueueEvent`): a point with `blob5 = "queue"` per send that fell back to partition 0 or
+// failed (no point on a successful send to its own partition), not sampled. Execution queries exclude it (as RUM's `blob5 = "rum"`):
+//   blob1..9 = project, env, shard kind, queue ("actions" | "indexing"), "queue", event ("fallback" | "send_failed"),
+//              error code ("" on a fallback), shard name, ""
+//   double1..12 = 0 (double5, the execution weight, is 0: an execution count over these points adds 0)
+//   double13 = partition sent to   double14 = the shard's partition (differs on a fallback)   double15 = messages
+//
 // Sampling: EMBER_METRICS_SAMPLE (Worker var, 0..1, default 1). Errors are always written.
 // EMBER_TRACE = "1" also logs one `ember:exec {json}` line per execution (what `ember logs --fn/--shard` filters on).
 //
@@ -214,6 +221,48 @@ export function recordExecution(env: TelemetryEnv, e: Execution, random: () => n
       blobs: [project, envName, shardKind, e.fn, e.kind, e.status, row.errorCode, shard, row.timing],
       // Append-only: new doubles go at the end (dashboards read the existing ones by position).
       doubles: [row.durationMs, row.rowsRead, row.rowsWritten, bytesOut, weight, row.documentsRead, row.peaks.rowsRead, row.peaks.documentsRead, row.peaks.rowsWritten, singletons.global, singletons.system, singletons.auth],
+    });
+    return true;
+  } catch (err) {
+    console.error("ember: metrics write failed", err);
+    return false;
+  }
+}
+
+export type QueueEventKind = "fallback" | "send_failed";
+
+export interface QueueEvent {
+  queue: "actions" | "indexing";
+  event: QueueEventKind;
+  shard: string;
+  /** Partition sent to (0 on a fallback). */
+  partition: number;
+  /** The shard's own partition (`partitionOf(shard, P)`). */
+  target: number;
+  messages: number;
+  errorCode?: string;
+}
+
+/**
+ * Records a queue send that fell back to partition 0 or failed (queue-partitions.ts): one point, never sampled (both
+ * are rare: a failed send, or a configuration that sets `EMBER_QUEUE_PARTITIONS` without every partition binding). Never throws.
+ */
+export function recordQueueEvent(env: TelemetryEnv, e: QueueEvent): boolean {
+  try {
+    const ds = dataset(env);
+    const trace = env.EMBER_TRACE === "1";
+    if (!ds && !trace) return false;
+    const project = str(env.EMBER_PROJECT, "unknown");
+    const envName = str(env.EMBER_ENV, "unknown");
+    const shardKind = e.shard.includes(":") ? e.shard.slice(0, e.shard.indexOf(":")) : "";
+    const errorCode = e.errorCode ?? "";
+    if (trace) console.log(`ember:queue ${JSON.stringify({ project, env: envName, ...e, errorCode })}`);
+    if (!ds) return false;
+    ds.writeDataPoint({
+      indexes: [`${project}/${envName}`],
+      blobs: [project, envName, shardKind, e.queue, "queue", e.event, errorCode, e.shard, ""],
+      // Execution positions stay 0 (double5 = 0: no execution counted); queue fields appended after double12.
+      doubles: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, e.partition, e.target, e.messages],
     });
     return true;
   } catch (err) {

@@ -83,7 +83,9 @@ import {
   getEmberConfig,
   identityKey,
   indexEnv,
+  indexOverlay,
   type ActionJobMessage,
+  type ActionQueue,
   type EmberConfig,
   type EmberEnv,
 } from "./config.ts";
@@ -119,6 +121,7 @@ import {
 import { REPLICA_APPLY_FN } from "./replication.ts";
 import { reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
+import { routeQueue, sendRouted, type QueueRoute } from "./queue-partitions.ts";
 import { parse, stableStringify, stringify } from "./wire.ts";
 import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
@@ -190,6 +193,15 @@ const SEND_BATCH_BYTES = 240_000;
 const SEND_MESSAGE_BYTES = 120_000;
 const SEND_BATCH_OVERHEAD = 128;
 const UTF8 = new TextEncoder();
+/**
+ * An action job's message size as the sends count it: the stored args text (escaped as a string when it travels as
+ * `argsJson`), its fn and `SEND_BATCH_OVERHEAD`. `sent`: the message's args as built (else built here).
+ */
+function sendBytes(job: Record<string, unknown>, sent: { argsJson?: string } = queueArgs(job)): number {
+  // The stored text, never JSON.stringify of a body holding an int64 bigint (which throws).
+  const args = sent.argsJson === undefined ? (job.args as string) : JSON.stringify(sent.argsJson);
+  return UTF8.encode(args).byteLength + UTF8.encode(job.fn as string).byteLength + SEND_BATCH_OVERHEAD;
+}
 /** Job states a job ends in: kept `scheduler.retainMs` (7 days by default) for `ctx.scheduler.get`, then deleted. */
 const TERMINAL_STATES = "('success', 'failed', 'canceled')";
 export const JOB_RETENTION_MS = 7 * DAY;
@@ -3312,6 +3324,43 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (dispatchedAt === undefined || r.rows.length) this.jobChanged(job.job_id as string | null);
   }
 
+  /**
+   * Consecutive failed dispatches of this shard (no queue took the message, #219 D-16b): what an uncharged deferral
+   * backs off by. Kept in `_ember_rt_meta` (`dispatch_failures`) so a binding that stays broken keeps backing off
+   * across evictions; undefined until first read.
+   */
+  private dispatchFailures: number | undefined;
+
+  /** A dispatch went through: the backoff of the next failed one starts over. */
+  private dispatchOk(): void {
+    if (this.dispatchFailures === 0) return;
+    this.dispatchFailures ??= Number(this.getMeta("dispatch_failures") ?? 0);
+    if (this.dispatchFailures) this.deleteMeta("dispatch_failures");
+    this.dispatchFailures = 0;
+  }
+
+  /**
+   * A dispatch that failed (`config.dispatchAction` or every queue send threw, #219 D-16b): the job never ran, so it
+   * goes back to `pending` with `attempts` unchanged, due after the scheduler's backoff for this shard's consecutive
+   * failed dispatches (`backoffBaseMs` doubling up to `backoffMaxMs`: 1 s .. 1 h by default). Only while it is still
+   * that dispatch (`dispatched`, `updated_at` = `dispatchedAt`), as `failJob`. Once per failed send, for all its jobs.
+   */
+  private deferDispatch(jobs: Array<Record<string, unknown>>, error: { code: string; message: string }, dispatchedAt: number): void {
+    this.warmAll();
+    this.dispatchFailures ??= Number(this.getMeta("dispatch_failures") ?? 0);
+    this.dispatchFailures++;
+    this.setMeta("dispatch_failures", String(this.dispatchFailures));
+    const now = Date.now();
+    const runAt = now + this.backoff(this.dispatchFailures);
+    for (const job of jobs) {
+      const r = this.driver.exec(
+        "UPDATE _jobs SET state = 'pending', run_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND state = 'dispatched' AND updated_at = ? RETURNING id",
+        runAt, `${error.code}: ${error.message}`, now, job.id as number, dispatchedAt,
+      );
+      if (r.rows.length) this.jobChanged(job.job_id as string | null);
+    }
+  }
+
   /** The due jobs from the head of the queue, in order, while `same` holds (the head always does). */
   private dueRun(now: number, limit: number, same: (job: Record<string, unknown>) => boolean): Array<Record<string, unknown>> {
     const out: Array<Record<string, unknown>> = [];
@@ -3448,15 +3497,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * Due action jobs handed to `EMBER_ACTIONS` together: one transaction leases them all, one `sendBatch` (when the
    * queue has it and no `dispatchAction` overrides the send) carries them; else one send each, as `runActionJob`.
    */
-  private async dispatchActionJobs(jobs: Array<Record<string, unknown>>): Promise<void> {
-    const queue = this.env.EMBER_ACTIONS;
+  private async dispatchActionJobs(jobs: Array<Record<string, unknown>>, route: QueueRoute): Promise<void> {
+    const shard = this.shardName ?? "";
+    const queue = route.producer as ActionQueue | undefined;
     if (this.cfg.dispatchAction || !queue || typeof queue.sendBatch !== "function") {
-      for (const job of jobs) await this.runActionJob(job);
+      for (const job of jobs) await this.runActionJob(job, route);
       return;
     }
     this.warmAll();
     const now = Date.now();
-    const shard = this.shardName ?? "";
     const messages = this.driver.transaction(() =>
       jobs.map((job) => {
         const fn = job.fn as string;
@@ -3467,16 +3516,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     );
     // Queues takes at most 100 messages and 256 KB per `sendBatch`: split by size too (one too large alone fails alone).
     const groups: number[][] = [];
+    const oversized = new Set<number>();
     let bytes = 0;
     messages.forEach((m, i) => {
-      // The stored args text (never throws, unlike JSON.stringify of a body holding an int64 bigint), escaped as a
-      // string when it travels as `argsJson`, and the rest.
-      const args = m.body.argsJson === undefined ? (jobs[i]!.args as string) : JSON.stringify(m.body.argsJson);
-      const size = UTF8.encode(args).byteLength + UTF8.encode(m.body.fn).byteLength + SEND_BATCH_OVERHEAD;
+      const size = sendBytes(jobs[i]!, m.body);
       const last = groups[groups.length - 1];
       // Over the per-message limit (128 KB): alone, so its rejection fails only it (and the next starts a group).
       if (size > SEND_MESSAGE_BYTES) {
         groups.push([i]);
+        oversized.add(i);
         bytes = SEND_BATCH_BYTES;
       } else if (!last || bytes + size > SEND_BATCH_BYTES) {
         groups.push([i]);
@@ -3487,17 +3535,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
     });
     for (const g of groups) {
-      try {
-        await queue.sendBatch(g.map((i) => messages[i]!));
-      } catch (e) {
-        this.driver.transaction(() => {
-          for (const i of g) this.failJob(jobs[i]!, errInfo(e, "dispatch_failed"), now);
-        });
+      const batch = g.map((i) => messages[i]!);
+      const failure = await sendRouted(this.env, "actions", shard, route, g.length, (q) => (q as ActionQueue).sendBatch!(batch));
+      if (!failure) {
+        this.dispatchOk();
+        continue;
       }
+      const error = errInfo(failure.error, "dispatch_failed");
+      this.driver.transaction(() => {
+        // Over the per-message limit (alone in its group): no queue ever takes it, so it is charged (`maxAttempts`
+        // ends it). Any other failed send is the queue's: the jobs never ran, nothing charged.
+        if (g.length === 1 && oversized.has(g[0]!)) this.failJob(jobs[g[0]!]!, error, now);
+        else this.deferDispatch(g.map((i) => jobs[i]!), error, now);
+      });
     }
   }
 
-  private async runActionJob(job: Record<string, unknown>): Promise<void> {
+  /** `route`: the shard's action route for this alarm turn (computed once per turn, `routeQueue`). */
+  private async runActionJob(job: Record<string, unknown>, route: QueueRoute | undefined): Promise<void> {
     const fn = job.fn as string;
     const msg: ActionJobMessage = {
       shard: this.shardName ?? "",
@@ -3515,16 +3570,28 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // The row stays as the lease: the alarm finds it again if nobody reports back in time.
       this.driver.exec("UPDATE _jobs SET state = 'dispatched', run_at = ?, updated_at = ? WHERE id = ?", now + this.actionLease(fn), now, job.id as number);
       this.jobChanged(job.job_id as string | null);
-      try {
-        const leased: ActionJobMessage = { ...msg, lease: true };
-        if (this.cfg.dispatchAction) await this.cfg.dispatchAction(this.env, leased);
-        else {
-          const { args: _parsed, ...rest } = leased;
-          await this.env.EMBER_ACTIONS!.send({ ...rest, ...queueArgs(job) });
+      const leased: ActionJobMessage = { ...msg, lease: true };
+      let failure: { error: unknown } | null = null;
+      // `config.dispatchAction` overrides the queue (and its partitions).
+      if (this.cfg.dispatchAction) {
+        try {
+          await this.cfg.dispatchAction(this.env, leased);
+        } catch (error) {
+          failure = { error };
         }
-      } catch (e) {
-        this.driver.transaction(() => this.failJob(job, errInfo(e, "dispatch_failed"), now));
+      } else {
+        const { args: _parsed, ...rest } = leased;
+        const body = { ...rest, ...queueArgs(job) };
+        const r = route ?? routeQueue(this.env, "actions", msg.shard);
+        failure = await sendRouted(this.env, "actions", msg.shard, r, 1, (q) => (q as ActionQueue).send(body));
       }
+      if (!failure) {
+        this.dispatchOk();
+        return;
+      }
+      const error = errInfo(failure.error, "dispatch_failed");
+      // Over the per-message limit: charged, as in `dispatchActionJobs`; any other failed dispatch is not.
+      this.driver.transaction(() => (sendBytes(job) > SEND_MESSAGE_BYTES ? this.failJob(job, error, now) : this.deferDispatch([job], error, now)));
       return;
     }
     if (leaseOver) console.warn(`ember: action job ${msg.jobId} (${fn}) not finished by the queue within its lease; running it in the shard`);
@@ -3689,17 +3756,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.jobChanged(r.job_id as string | null);
       }
       if (this.getMeta("backfill") !== null) this.backfillTurn();
+      // The shard's action route (partition), once per turn: it depends only on the env and the shard name.
+      let actionRoute: QueueRoute | undefined;
+      const routeActions = () => (actionRoute ??= routeQueue(this.env, "actions", this.shardName ?? ""));
       while (ran < MAX_JOBS_PER_ALARM) {
         const now = Date.now();
         const job = this.driver.exec(NEXT_DUE_JOB_SQL, now).rows[0];
         if (!job) break;
         const room = MAX_JOBS_PER_ALARM - ran;
         if (job.kind === "action") {
-          const batchable = !this.cfg.dispatchAction && typeof this.env.EMBER_ACTIONS?.sendBatch === "function";
+          const route = this.cfg.dispatchAction ? undefined : routeActions();
+          const batchable = typeof (route?.producer as ActionQueue | undefined)?.sendBatch === "function";
           const batch = room > 1 && batchable && this.queuesAction(job) ? this.dueRun(now, Math.min(ACTION_JOB_GROUP, room), (j) => j.kind === "action" && this.queuesAction(j)) : [job];
           ran += batch.length;
-          if (batch.length > 1) await this.dispatchActionJobs(batch);
-          else await this.runActionJob(job);
+          if (batch.length > 1) await this.dispatchActionJobs(batch, route!);
+          else await this.runActionJob(job, route);
         } else {
           // #207: a scheduled mutation commits through the catalog barrier too (a job enqueued by RPC, `enqueueJob`,
           // reaches a new `.e2ee()` shard without a client mutation): registered first, else every due mutation job
@@ -3864,8 +3935,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const run = async () => {
       const shard = this.shardName;
       if (!shard) return; // learned on the first RPC / socket; the alarm retries
-      const env = indexEnv(this.cfg, this.env);
-      const queue = env[INDEXING_QUEUE_BINDING] as IndexQueue | undefined;
+      const overlay = indexOverlay(this.cfg, this.env);
+      const env = overlay ? { ...this.env, ...overlay } : this.env;
+      // The shard's indexing partition (EMBER_INDEXING without partitions), from the same env the indexer sees.
+      const route = routeQueue(env, "indexing", shard, overlay);
+      const queue = route.producer as IndexQueue | undefined;
       do {
         this.flushAgain = false;
         const { batches, parked } = this.driver.transaction(() =>
@@ -3875,13 +3949,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (!batches.length) break;
         const messages: IndexMessage[] = batches.map((b) => ({ t: "ember.index", shard, table: b.table, index: b.index, ids: b.ids, claim: b.claim }));
         if (queue && typeof queue.sendBatch === "function") {
-          try {
-            await queue.sendBatch(messages.map((body) => ({ body })));
-            this.stats.outboxSent += messages.length;
-          } catch (e) {
+          const batch = messages.map((body) => ({ body }));
+          const failure = await sendRouted(env, "indexing", shard, route, messages.length, (q) => (q as IndexQueue).sendBatch(batch));
+          if (!failure) this.stats.outboxSent += messages.length;
+          else {
             // Still in flight, re-sent in 30 s by the alarm (not hammering a failing queue).
             this.stats.outboxFailed += messages.length;
-            console.error(`ember: indexing queue send failed (retrying in 30s): ${(e as Error).message}`);
+            console.error(`ember: indexing queue send failed (retrying in 30s): ${(failure.error as Error)?.message ?? String(failure.error)}`);
             const at = Date.now() + 30_000;
             this.driver.transaction(() => batches.forEach((b) => outboxDefer(this.driver, b, at, this.outboxResendMs())));
             break;

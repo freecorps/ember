@@ -36,7 +36,8 @@ export interface EmberWorker {
   /**
    * Queue consumer: action jobs (`EMBER_ACTIONS`), R2 event notifications of the files bucket (object-create
    * confirms uploads, PLAN §7) and external-index deliveries (`EMBER_INDEXING`, PLAN §6). Messages are told apart
-   * by shape.
+   * by shape, not by queue name: a queue partition (`…-act-<i>` / `…-idx-<i>`, queue-partitions.ts) is handled like
+   * partition 0. Only component queues are matched by their exact name.
    */
   queue(batch: MessageBatch<ActionJobMessage | R2EventMessage | IndexMessage>, env: EmberEnv, ctx: ExecutionContext): Promise<void>;
   /**

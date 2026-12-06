@@ -6,8 +6,8 @@
 //
 // The suffixes are short so `RESOURCE_SUFFIX_MAX` ("-indexing") still bounds every name (preview names unchanged).
 // Actions queues exist with `resources.actions`, indexing partitions when the schema has external indexes (the
-// indexing queue itself stays deploy/ai.ts's). With P > 1 the Worker also gets the var EMBER_QUEUE_PARTITIONS. The
-// runtime routes to the partitions with slice #219b; until then they sit idle (consumed, harmless).
+// indexing queue itself stays deploy/ai.ts's). With P > 1 the Worker also gets the var EMBER_QUEUE_PARTITIONS, and
+// the runtime sends each shard's jobs to its partition (runtime queue-partitions.ts, contracts.md "Queue partitions").
 //
 // The deploy, all idempotent (a second run with the same config writes nothing here):
 //   - before the metadata is built (`scanPartitionQueues`, reads only): lists the account's queues once, reads the
@@ -28,6 +28,7 @@
 //     partitions exist the uploaded version carries the var EMBER_QUEUE_DRAINING (their suffixes), so the next deploy
 //     looks for them even when the environment no longer manages queues (`resources.actions` off, P = 1, no index).
 
+import { PARTITION_QUEUE_BINDING } from "@freecorps/ember-server";
 import type { CfClient } from "./cf.ts";
 import { CloudflareApiError } from "./cf.ts";
 import { QUEUE_PARTITIONS_MAX } from "../config.ts";
@@ -77,8 +78,8 @@ export const INDEXING_CONSUMER = { batch_size: 10, max_retries: 10, max_wait_tim
  * (Cloudflare documents no bound for the default update; ember deploy never sets `code_update_strategy: "deferred"`),
  * and an action job dispatched just before it holds a lease of `scheduler.actionLeaseMs` (5 minutes by default). One
  * hour covers both with a wide margin. (Queue metrics are best-effort, so "empty" alone is not enough right after a
- * shrink. A send to a deleted partition fails; with #219b, contract amendment D-16b of issue #219, the runtime retries
- * it once on partition 0, then puts the job back to pending with no attempt charged.)
+ * shrink. A send to a deleted partition fails; the runtime retries it once on partition 0, then puts the job back to
+ * pending with no attempt charged: contracts.md "Queue partitions", "Failures".)
  */
 export const PARTITION_DELETE_GRACE_MS = 60 * 60_000;
 
@@ -103,8 +104,12 @@ export const QUEUE_PARTITIONS_VAR = "EMBER_QUEUE_PARTITIONS";
  */
 export const QUEUE_DRAINING_VAR = "EMBER_QUEUE_DRAINING";
 
-/** Binding names partitions reserve (`ember.json` vars and components may not take them). */
-export const PARTITION_BINDING_RE = /^EMBER_(ACTIONS|INDEXING)_\d+$/;
+/**
+ * Binding names partitions reserve (`ember.json` vars and components may not take them): `EMBER_ACTIONS_<i>` /
+ * `EMBER_INDEXING_<i>`, `@freecorps/ember-server`'s `PARTITION_QUEUE_BINDING`, the same rule `composeApp` refuses
+ * with (`RESERVED_QUEUE_BINDING`, partition 0 included).
+ */
+export const PARTITION_BINDING_RE = PARTITION_QUEUE_BINDING;
 
 /** A name the deploy's queue partitions own: refused in `ember.json` vars and as a component (queue) binding. */
 export function isPartitionReserved(name: string): boolean {

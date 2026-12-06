@@ -2,9 +2,9 @@
 // consumer (`worker.queue`) → fake Vectorize / AI Search bindings → ack; retries and in-flight writes; the
 // action-side searches; the explicit local fallback (EMBER_AI_INDEXES=local) with in-process delivery.
 
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
-import { action, defineSchema, defineTable, mutation, v, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
+import { action, defineSchema, defineTable, mutation, partitionOf, v, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
 import {
   ActionRunner,
   aiSearchFolder,
@@ -18,6 +18,7 @@ import {
   type VectorizeLike,
 } from "../src/index.ts";
 import { setEmberConfig } from "../src/config.ts";
+import { setMetricsSink } from "../src/metrics.ts";
 import { config as baseConfig } from "./worker.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { shardStub, sleep } from "./helpers.ts";
@@ -54,8 +55,16 @@ const P = (...x: number[]) => [...x, ...new Array<number>(32 - x.length).fill(0)
 
 type Vec = { id: string; values: number[]; namespace?: string; metadata?: Record<string, unknown> };
 const fake = {
-  mode: "service" as "service" | "local",
+  mode: "service" as "service" | "local" | "partitioned",
   queue: [] as IndexMessage[],
+  /** The indexing partition each queued message was sent to (`partitioned`: EMBER_QUEUE_PARTITIONS = 4). */
+  partitionOf: new Map<IndexMessage, number>(),
+  /** Partitions whose sends throw (`partitioned`), as a deleted or rate-limited queue would. */
+  failPartitions: new Set<number>(),
+  /** `partitioned` without partition 0's binding (`EMBER_INDEXING`). */
+  noBase: false,
+  /** Messages sent to the Worker's own partition bindings, past the overlay (`masked`). */
+  raw: [] as Array<{ partition: number; body: IndexMessage }>,
   vectors: new Map<string, Map<string, Vec>>(), // binding -> id -> vector
   queries: [] as Array<{ binding: string; vector: number[]; opts: Record<string, unknown> }>,
   items: new Map<string, { id: string; key: string; text: string; metadata: Record<string, string> }>(),
@@ -124,6 +133,19 @@ const fakeAiSearch: AiSearchLike = {
   },
 };
 
+/** A fake indexing queue (partition `i`): its messages join `fake.queue`, noting where they were sent. */
+function partition(i: number) {
+  return {
+    sendBatch: async (ms: Array<{ body: IndexMessage }>) => {
+      if (fake.failPartitions.has(i)) throw Object.assign(new Error(`indexing partition ${i} unavailable`), { name: "QueueSendError" });
+      for (const m of ms) {
+        fake.partitionOf.set(m.body, i);
+        fake.queue.push(m.body);
+      }
+    },
+  };
+}
+
 // Its own schema: neither the base app's crons nor its triggers (on tables this one does not have) apply.
 const { crons: _noCrons, triggers: _noTriggers, ...base } = baseConfig;
 const aiConfig: EmberConfig = {
@@ -137,7 +159,8 @@ const aiConfig: EmberConfig = {
       fake.mode === "local"
         ? { EMBER_AI_INDEXES: "local" }
         : {
-            EMBER_INDEXING: { sendBatch: async (ms: Array<{ body: IndexMessage }>) => void fake.queue.push(...ms.map((m) => m.body)) },
+            ...(fake.mode === "partitioned" ? { EMBER_QUEUE_PARTITIONS: "4", EMBER_INDEXING_1: partition(1), EMBER_INDEXING_2: partition(2), EMBER_INDEXING_3: partition(3) } : {}),
+            ...(fake.noBase ? {} : { EMBER_INDEXING: partition(0) }),
             EMBER_VEC__notes__by_vec: fakeVectorize("EMBER_VEC__notes__by_vec"),
             EMBER_VEC__notes__semantic: fakeVectorize("EMBER_VEC__notes__semantic"),
             EMBER_VEC__wide__by_vec: fakeVectorize("EMBER_VEC__wide__by_vec"),
@@ -166,13 +189,18 @@ const mutate = async (shard: string, fn: string, args: unknown) => {
   if (!out.ok) throw new Error(`${fn}: ${out.error.code} ${out.error.message}`);
   return out.value as string;
 };
+/** A queue's real name in this env: `ember-<EMBER_PROJECT>-<EMBER_ENV>-<suffix>` (what `ember deploy` creates). */
+const queueName = (suffix: string) => {
+  const { EMBER_PROJECT, EMBER_ENV } = env as unknown as { EMBER_PROJECT: string; EMBER_ENV: string };
+  return `ember-${EMBER_PROJECT}-${EMBER_ENV}-${suffix}`;
+};
 /** Runs the captured queue messages through the Worker's consumer; returns acked / retried counts. */
-async function consume(attempts = 1) {
+async function consume(attempts = 1, queue = queueName("indexing")) {
   const msgs = fake.queue.splice(0);
   const r = { acked: 0, retried: 0 };
   await worker.queue(
     {
-      queue: "ember-test-indexing",
+      queue,
       messages: msgs.map((body, i) => ({ id: String(i), timestamp: new Date(), attempts, body, ack: () => void r.acked++, retry: () => void r.retried++ })),
       ackAll() {},
       retryAll() {},
@@ -194,6 +222,11 @@ async function until<T>(f: () => Promise<T> | T, ok: (x: T) => boolean, ms = 300
 beforeEach(() => {
   fake.mode = "service";
   fake.queue.length = 0;
+  fake.partitionOf.clear();
+  fake.failPartitions.clear();
+  fake.noBase = false;
+  fake.raw.length = 0;
+  setMetricsSink(null);
   fake.vectors.clear();
   fake.queries.length = 0;
   fake.items.clear();
@@ -218,6 +251,111 @@ describe("outbox → queue → consumer → Vectorize / AI Search", () => {
     // Upload metadata is strings (the Items API type; AI Search casts to each field's data_type when indexing).
     expect(fake.items.get(aiSearchItemKey(shard, id))).toMatchObject({ text: "## title\n\nReembolso\n\n## body\n\ndinheiro de volta\n", metadata: { lang: "pt", stars: "4" } });
     expect((await stub(shard).inspect()).outbox).toEqual({ pending: 0, inFlight: 0, parked: 0 });
+  });
+
+  it("queue partitions (#219): a shard's deliveries go to its indexing partition, consumed from `…-idx-<i>` like `…-indexing`", async () => {
+    fake.mode = "partitioned";
+    const shards = Array.from({ length: 12 }, () => newShard());
+    const ids = new Map<string, string>();
+    for (const shard of shards) ids.set(shard, await mutate(shard, "notes:add", { title: "t", body: "b", lang: "pt", stars: 1, vec: P(1, 0, 0) }));
+    await until(() => fake.queue, (q) => q.length >= 3 * shards.length);
+    // Settled (every flush done, the outbox all in flight), then exact: one delivery per shard and index, no more.
+    await until(() => Promise.all(shards.map(async (s) => (await stub(s).inspect()).outbox)), (os) => os.every((o) => o.pending === 0 && o.inFlight === 3));
+    await sleep(100);
+    const msgs = fake.queue;
+    expect(msgs).toHaveLength(3 * shards.length);
+    for (const shard of shards) expect(msgs.filter((m) => m.shard === shard).map((m) => m.index).sort(), shard).toEqual(["by_vec", "hybrid", "semantic"]);
+    for (const m of msgs) expect(fake.partitionOf.get(m)).toBe(partitionOf(m.shard, 4));
+    expect(new Set(msgs.map((m) => fake.partitionOf.get(m))).size).toBeGreaterThan(1);
+    // Each partition's messages through the consumer under that partition's real queue name.
+    const byPartition = new Map<number, IndexMessage[]>();
+    for (const m of fake.queue.splice(0)) byPartition.set(fake.partitionOf.get(m)!, [...(byPartition.get(fake.partitionOf.get(m)!) ?? []), m]);
+    for (const [i, list] of byPartition) {
+      fake.queue.push(...list);
+      expect(await consume(1, queueName(i === 0 ? "indexing" : `idx-${i}`))).toEqual({ acked: list.length, retried: 0 });
+    }
+    for (const shard of shards) {
+      expect(fake.vectors.get("EMBER_VEC__notes__by_vec")!.get(ids.get(shard)!)!.namespace).toBe(vectorNamespace(shard));
+      expect((await stub(shard).inspect()).outbox).toEqual({ pending: 0, inFlight: 0, parked: 0 });
+    }
+  });
+
+  it("queue partitions: a failed send to partition i > 0 is retried at once on partition 0, counted", async () => {
+    fake.mode = "partitioned";
+    fake.failPartitions = new Set([1, 2, 3]);
+    const points: Array<{ blobs?: (string | null)[]; doubles?: number[] }> = [];
+    setMetricsSink({ writeDataPoint: (p) => void points.push(p ?? {}) });
+    const shards: string[] = [];
+    while (shards.length < 3) {
+      const s = newShard();
+      if (partitionOf(s, 4) !== 0) shards.push(s);
+    }
+    for (const shard of shards) await mutate(shard, "notes:add", { title: "t", body: "b", lang: "pt", stars: 1, vec: P(1, 0, 0) });
+    await until(() => fake.queue, (q) => q.length >= 3 * shards.length);
+    await until(() => Promise.all(shards.map(async (s) => (await stub(s).inspect()).outbox)), (os) => os.every((o) => o.pending === 0 && o.inFlight === 3));
+    // In the same flush (not 30 s later): every message on partition 0.
+    expect(fake.queue).toHaveLength(3 * shards.length);
+    expect(fake.queue.every((m) => fake.partitionOf.get(m) === 0)).toBe(true);
+    const events = points.filter((p) => p.blobs?.[4] === "queue").map((p) => ({ shard: p.blobs?.[7], event: p.blobs?.[5], code: p.blobs?.[6], to: p.doubles?.[12], own: p.doubles?.[13] }));
+    for (const shard of shards) {
+      const own = partitionOf(shard, 4);
+      const mine = events.filter((e) => e.shard === shard);
+      const failed = mine.filter((e) => e.event === "send_failed");
+      const fell = mine.filter((e) => e.event === "fallback");
+      // One failed send to the shard's partition and one fallback (the retry that went through) per flush.
+      expect(failed.length).toBeGreaterThan(0);
+      expect(failed.every((e) => e.code === "QueueSendError" && e.to === own && e.own === own)).toBe(true);
+      expect(fell).toHaveLength(failed.length);
+      expect(fell.every((e) => e.to === 0 && e.own === own)).toBe(true);
+      expect(mine).toHaveLength(2 * failed.length);
+    }
+    expect(await consume(1, queueName("indexing"))).toEqual({ acked: 3 * shards.length, retried: 0 });
+    for (const shard of shards) expect((await stub(shard).inspect()).outbox).toEqual({ pending: 0, inFlight: 0, parked: 0 });
+  });
+
+  it("queue partitions: an externalIndexes.env overlay replacing EMBER_INDEXING (not its partitions) keeps every send on the overlay", async () => {
+    // service mode: the overlay gives EMBER_INDEXING (partition 0) only; the Worker itself has the var and partition
+    // bindings 1..3. A shard of partition i > 0 must not go past the overlay to the Worker's EMBER_INDEXING_<i>.
+    const points: Array<{ blobs?: (string | null)[]; doubles?: number[] }> = [];
+    setMetricsSink({ writeDataPoint: (p) => void points.push(p ?? {}) });
+    const raw = (i: number) => ({ sendBatch: async (ms: Array<{ body: IndexMessage }>) => void fake.raw.push(...ms.map((m) => ({ partition: i, body: m.body }))) });
+    const shards: string[] = [];
+    while (shards.length < 3) {
+      const s = newShard();
+      if (partitionOf(s, 4) !== 0) shards.push(s);
+    }
+    for (const shard of shards) {
+      await runInDurableObject(stub(shard), (instance) => {
+        const o = instance as unknown as { env: Record<string, unknown> };
+        o.env = { ...o.env, EMBER_QUEUE_PARTITIONS: "4", EMBER_INDEXING_1: raw(1), EMBER_INDEXING_2: raw(2), EMBER_INDEXING_3: raw(3) };
+      });
+      await mutate(shard, "notes:add", { title: "t", body: "b", lang: "pt", stars: 1, vec: P(1, 0, 0) });
+    }
+    await until(() => Promise.all(shards.map(async (s) => (await stub(s).inspect()).outbox)), (os) => os.every((o) => o.pending === 0 && o.inFlight === 3));
+    expect(fake.raw).toEqual([]);
+    expect(fake.queue).toHaveLength(3 * shards.length);
+    expect(fake.queue.every((m) => fake.partitionOf.get(m) === 0)).toBe(true);
+    // Counted as a fallback (the shard's messages are not in their partition).
+    const fallbacks = points.filter((p) => p.blobs?.[4] === "queue");
+    expect(fallbacks.length).toBeGreaterThan(0);
+    for (const p of fallbacks) expect([p.blobs?.[5], p.doubles?.[12], p.doubles?.[13]]).toEqual(["fallback", 0, partitionOf(p.blobs![7]!, 4)]);
+    expect(await consume()).toEqual({ acked: 3 * shards.length, retried: 0 });
+  });
+
+  it("queue partitions: without EMBER_INDEXING there is no indexing queue, partition bindings or not (delivered in the shard)", async () => {
+    fake.mode = "partitioned";
+    fake.noBase = true;
+    const shards: string[] = [];
+    while (shards.length < 3) {
+      const s = newShard();
+      if (partitionOf(s, 4) !== 0) shards.push(s);
+    }
+    const ids = new Map<string, string>();
+    for (const shard of shards) ids.set(shard, await mutate(shard, "notes:add", { title: "t", body: "b", lang: "pt", stars: 1, vec: P(1, 0, 0) }));
+    // Indexed by the shard itself, as without a queue (dev): nothing is sent to EMBER_INDEXING_<i>.
+    for (const shard of shards) await until(async () => (await stub(shard).inspect()).outbox, (o) => o.pending + o.inFlight === 0);
+    expect(fake.queue).toEqual([]);
+    for (const shard of shards) expect(fake.vectors.get("EMBER_VEC__notes__by_vec")?.get(ids.get(shard)!)?.namespace).toBe(vectorNamespace(shard));
   });
 
   it("a write while a delivery is in flight is delivered again (never an older state last)", async () => {
