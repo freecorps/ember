@@ -295,7 +295,7 @@ describe("synthetic: config errors name the table and field", () => {
     // Uniform: about half above the midpoint, and values well past 2^53.
     const above = xs.filter((x) => x > max / 2n).length / xs.length;
     expect(Math.abs(above - 0.5)).toBeLessThan(0.05);
-    expect(xs.some((x) => x > 2n ** 60n)).toBe(true);
+    expect(xs.filter((x) => x > 2n ** 55n).length).toBeGreaterThan(1_900);
     expect(() => synthetic(s, { seed: 3, tenants: { count: 1, shard: "x" }, tables: { a: { rows: 1, fields: { big: { max: 2n ** 63n } } } } })).toThrow(/int64 bounds must be within/);
   });
 
