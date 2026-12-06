@@ -1,0 +1,5335 @@
+{
+  "meta": {
+    "account": "FreeCorps",
+    "worker": "ember-bench-queues-burst",
+    "shards": 1000,
+    "jobsPerShard": 30,
+    "leadMs": 60000,
+    "locationHint": "enam",
+    "dataset": "ember_bench_metrics"
+  },
+  "p1": {
+    "deploy": {
+      "label": "p1 deploy",
+      "partitions": 1,
+      "ms": 30810,
+      "startedAt": "2026-12-06T21:56:29.412Z",
+      "endedAt": "2026-12-06T21:57:00.222Z",
+      "versionId": null,
+      "queues": {
+        "partitions": 1,
+        "created": [
+          "ember-bench-queues-burst-actions"
+        ],
+        "consumers": [
+          "ember-bench-queues-burst-actions"
+        ],
+        "deleted": [],
+        "kept": []
+      },
+      "cloudflareCalls": 11,
+      "writes": [
+        "POST /queues 200",
+        "PUT /workers/scripts/ember-bench-queues-burst 200",
+        "PUT /workers/scripts/ember-bench-queues-burst/schedules 200",
+        "POST /workers/scripts/ember-bench-queues-burst/subdomain 200",
+        "POST /queues/<id>/consumers 200"
+      ],
+      "queueOrConsumerWrites": [
+        "POST /queues 200",
+        "POST /queues/<id>/consumers 200"
+      ],
+      "log": [
+        "deploy ember-bench-queues-burst: create (new DO classes: Shard, System)",
+        "  bundle 527.4 KiB (main module 30.8 KiB + 16 chunks) sha256 4da03dee098e",
+        "  queues (partitions 1): 1 queue (created ember-bench-queues-burst-actions)",
+        "  uploaded ember-bench-queues-burst (created Shard, System)",
+        "  cron triggers: none",
+        "  queues: Worker consumer added (ember-bench-queues-burst-actions)",
+        "\nember-bench-queues-burst → https://ember-bench-queues-burst.<subdomain>.workers.dev",
+        "waiting for shards to migrate (schema 2b421806a96d)...",
+        "  status endpoint answered HTTP 404; retrying",
+        "  shards ready: global:main"
+      ]
+    },
+    "resources": {
+      "queues": [
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "consumers": [
+            {
+              "script": "ember-bench-queues-burst",
+              "settings": {
+                "batch_size": 10,
+                "max_retries": 3,
+                "max_wait_time_ms": 1000,
+                "retry_delay": 0
+              }
+            }
+          ],
+          "backlog": 0
+        }
+      ],
+      "bindings": [
+        {
+          "name": "EMBER_ACTIONS",
+          "type": "queue",
+          "queue": "ember-bench-queues-burst-actions"
+        }
+      ]
+    },
+    "smoke": [
+      {
+        "state": "success",
+        "attempts": 1,
+        "dueToSettleMs": 2487
+      },
+      {
+        "state": "success",
+        "attempts": 1,
+        "dueToSettleMs": 2487
+      }
+    ],
+    "result": {
+      "valid": true,
+      "enqueueMs": 13622,
+      "expected": 30000,
+      "found": 30000,
+      "byState": {
+        "success": 30000
+      },
+      "successAttempts": {
+        "1": 30000
+      },
+      "failed": 0,
+      "unfinishedShards": 0,
+      "exactlyOnce": {
+        "shardsChecked": 1000,
+        "shardsWithKDistinctJobs": 1000,
+        "shardsAllSettledOnce": 1000,
+        "jobsSettledOnce": 30000,
+        "expected": 30000,
+        "maxDueToSettleMs": 72993,
+        "withinLease": true,
+        "badShards": []
+      },
+      "throughput": {
+        "settled": 30000,
+        "lastSettleS": 72.993,
+        "jobsPerSecond": 411,
+        "t50S": 55.424,
+        "t90S": 69.486,
+        "t99S": 72.255,
+        "peak1sJobs": 1050,
+        "dueToSettleMs": {
+          "p50": 55428,
+          "p90": 69486,
+          "p99": 72257,
+          "max": 72993
+        },
+        "perSecond": [
+          [
+            4,
+            10
+          ],
+          [
+            5,
+            40
+          ],
+          [
+            6,
+            30
+          ],
+          [
+            7,
+            40
+          ],
+          [
+            8,
+            30
+          ],
+          [
+            9,
+            40
+          ],
+          [
+            10,
+            30
+          ],
+          [
+            11,
+            30
+          ],
+          [
+            12,
+            40
+          ],
+          [
+            13,
+            30
+          ],
+          [
+            14,
+            30
+          ],
+          [
+            15,
+            30
+          ],
+          [
+            16,
+            40
+          ],
+          [
+            17,
+            30
+          ],
+          [
+            18,
+            30
+          ],
+          [
+            19,
+            40
+          ],
+          [
+            20,
+            30
+          ],
+          [
+            21,
+            40
+          ],
+          [
+            22,
+            30
+          ],
+          [
+            23,
+            30
+          ],
+          [
+            24,
+            220
+          ],
+          [
+            25,
+            220
+          ],
+          [
+            26,
+            180
+          ],
+          [
+            27,
+            200
+          ],
+          [
+            28,
+            200
+          ],
+          [
+            29,
+            340
+          ],
+          [
+            30,
+            340
+          ],
+          [
+            31,
+            320
+          ],
+          [
+            32,
+            260
+          ],
+          [
+            33,
+            220
+          ],
+          [
+            34,
+            370
+          ],
+          [
+            35,
+            360
+          ],
+          [
+            36,
+            380
+          ],
+          [
+            37,
+            380
+          ],
+          [
+            38,
+            340
+          ],
+          [
+            39,
+            530
+          ],
+          [
+            40,
+            450
+          ],
+          [
+            41,
+            520
+          ],
+          [
+            42,
+            420
+          ],
+          [
+            43,
+            450
+          ],
+          [
+            44,
+            550
+          ],
+          [
+            45,
+            660
+          ],
+          [
+            46,
+            640
+          ],
+          [
+            47,
+            610
+          ],
+          [
+            48,
+            550
+          ],
+          [
+            49,
+            740
+          ],
+          [
+            50,
+            610
+          ],
+          [
+            51,
+            820
+          ],
+          [
+            52,
+            780
+          ],
+          [
+            53,
+            760
+          ],
+          [
+            54,
+            640
+          ],
+          [
+            55,
+            750
+          ],
+          [
+            56,
+            810
+          ],
+          [
+            57,
+            710
+          ],
+          [
+            58,
+            760
+          ],
+          [
+            59,
+            770
+          ],
+          [
+            60,
+            840
+          ],
+          [
+            61,
+            880
+          ],
+          [
+            62,
+            920
+          ],
+          [
+            63,
+            850
+          ],
+          [
+            64,
+            830
+          ],
+          [
+            65,
+            930
+          ],
+          [
+            66,
+            960
+          ],
+          [
+            67,
+            910
+          ],
+          [
+            68,
+            1050
+          ],
+          [
+            69,
+            700
+          ],
+          [
+            70,
+            1040
+          ],
+          [
+            71,
+            950
+          ],
+          [
+            72,
+            630
+          ]
+        ]
+      },
+      "computedShare": {
+        "p0": {
+          "shards": 1000,
+          "jobs": 30000,
+          "share": 1
+        }
+      },
+      "rows": {
+        "written": 0,
+        "read": 185380,
+        "writtenPerJob": 0,
+        "note": "Shard.inspect().rows of each shard's object instance (since it started)"
+      },
+      "backlogSamples": [
+        {
+          "t": -4321,
+          "p0": 0
+        },
+        {
+          "t": -1653,
+          "p0": 0
+        },
+        {
+          "t": 951,
+          "p0": 30
+        },
+        {
+          "t": 3563,
+          "p0": 30
+        },
+        {
+          "t": 6400,
+          "p0": 29990
+        },
+        {
+          "t": 9017,
+          "p0": 29990
+        },
+        {
+          "t": 11644,
+          "p0": 29990
+        },
+        {
+          "t": 14225,
+          "p0": 29990
+        },
+        {
+          "t": 16818,
+          "p0": 29650
+        },
+        {
+          "t": 19423,
+          "p0": 29650
+        },
+        {
+          "t": 21998,
+          "p0": 29480
+        },
+        {
+          "t": 24600,
+          "p0": 29480
+        },
+        {
+          "t": 27221,
+          "p0": 29100
+        },
+        {
+          "t": 29880,
+          "p0": 29100
+        },
+        {
+          "t": 32473,
+          "p0": 27870
+        },
+        {
+          "t": 35033,
+          "p0": 27870
+        },
+        {
+          "t": 37626,
+          "p0": 26330
+        },
+        {
+          "t": 40210,
+          "p0": 26330
+        },
+        {
+          "t": 42831,
+          "p0": 24220
+        },
+        {
+          "t": 45397,
+          "p0": 24220
+        },
+        {
+          "t": 48075,
+          "p0": 21520
+        },
+        {
+          "t": 50645,
+          "p0": 21520
+        },
+        {
+          "t": 53210,
+          "p0": 18160
+        },
+        {
+          "t": 55836,
+          "p0": 18160
+        },
+        {
+          "t": 58601,
+          "p0": 14310
+        },
+        {
+          "t": 61223,
+          "p0": 14310
+        },
+        {
+          "t": 63804,
+          "p0": 10040
+        },
+        {
+          "t": 66374,
+          "p0": 10040
+        },
+        {
+          "t": 68951,
+          "p0": 5150
+        },
+        {
+          "t": 71584,
+          "p0": 5150
+        },
+        {
+          "t": 74165,
+          "p0": 800
+        },
+        {
+          "t": 76855,
+          "p0": 800
+        },
+        {
+          "t": 79473,
+          "p0": 0
+        },
+        {
+          "t": 82014,
+          "p0": 0
+        },
+        {
+          "t": 84680,
+          "p0": 0
+        }
+      ],
+      "partitionsDeployed": 1
+    }
+  },
+  "p4": {
+    "deploy": {
+      "label": "p4 deploy",
+      "partitions": 4,
+      "ms": 17517,
+      "startedAt": "2026-12-06T21:59:46.290Z",
+      "endedAt": "2026-12-06T22:00:03.807Z",
+      "versionId": "23924874-7477-4223-8dca-45e57532c06c",
+      "queues": {
+        "partitions": 4,
+        "created": [
+          "ember-bench-queues-burst-act-1",
+          "ember-bench-queues-burst-act-2",
+          "ember-bench-queues-burst-act-3"
+        ],
+        "consumers": [
+          "ember-bench-queues-burst-act-1",
+          "ember-bench-queues-burst-act-2",
+          "ember-bench-queues-burst-act-3"
+        ],
+        "deleted": [],
+        "kept": []
+      },
+      "cloudflareCalls": 16,
+      "writes": [
+        "POST /queues 200",
+        "POST /queues 200",
+        "POST /queues 200",
+        "POST /workers/scripts/ember-bench-queues-burst/versions 200",
+        "POST /workers/scripts/ember-bench-queues-burst/deployments 200",
+        "PUT /workers/scripts/ember-bench-queues-burst/schedules 200",
+        "POST /queues/<id>/consumers 200",
+        "POST /queues/<id>/consumers 200",
+        "POST /queues/<id>/consumers 200"
+      ],
+      "queueOrConsumerWrites": [
+        "POST /queues 200",
+        "POST /queues 200",
+        "POST /queues 200",
+        "POST /queues/<id>/consumers 200",
+        "POST /queues/<id>/consumers 200",
+        "POST /queues/<id>/consumers 200"
+      ],
+      "log": [
+        "deploy ember-bench-queues-burst: code-only",
+        "  bundle 527.4 KiB (main module 30.8 KiB + 16 chunks) sha256 4da03dee098e",
+        "  queues (partitions 4): 4 queues (created ember-bench-queues-burst-act-1, ember-bench-queues-burst-act-2, ember-bench-queues-burst-act-3)",
+        "  uploaded version 23924874-7477-4223-8dca-45e57532c06c (#2)",
+        "  deployed 23924874@100%",
+        "  cron triggers: none",
+        "  queues: Worker consumer added (ember-bench-queues-burst-act-1, ember-bench-queues-burst-act-2, ember-bench-queues-burst-act-3)",
+        "\nember-bench-queues-burst → https://ember-bench-queues-burst.<subdomain>.workers.dev",
+        "waiting for shards to migrate (schema 2b421806a96d)...",
+        "  shards ready: global:main"
+      ]
+    },
+    "redeploy": {
+      "label": "p4 identical redeploy",
+      "partitions": 4,
+      "ms": 12071,
+      "startedAt": "2026-12-06T22:00:04.820Z",
+      "endedAt": "2026-12-06T22:00:16.891Z",
+      "versionId": "0f9e8076-058b-4fcb-bbb0-368b1e74e9dc",
+      "queues": {
+        "partitions": 4,
+        "created": [],
+        "consumers": [],
+        "deleted": [],
+        "kept": []
+      },
+      "cloudflareCalls": 13,
+      "writes": [
+        "POST /workers/scripts/ember-bench-queues-burst/versions 200",
+        "POST /workers/scripts/ember-bench-queues-burst/deployments 200",
+        "PUT /workers/scripts/ember-bench-queues-burst/schedules 200"
+      ],
+      "queueOrConsumerWrites": [],
+      "log": [
+        "deploy ember-bench-queues-burst: code-only",
+        "  bundle 527.4 KiB (main module 30.8 KiB + 16 chunks) sha256 4da03dee098e",
+        "  queues (partitions 4): 4 queues (ok)",
+        "  uploaded version 0f9e8076-058b-4fcb-bbb0-368b1e74e9dc (#3)",
+        "  deployed 0f9e8076@100%",
+        "  cron triggers: none",
+        "\nember-bench-queues-burst → https://ember-bench-queues-burst.<subdomain>.workers.dev",
+        "waiting for shards to migrate (schema 2b421806a96d)...",
+        "  shards ready: global:main"
+      ]
+    },
+    "resources": {
+      "queues": [
+        {
+          "queue": "ember-bench-queues-burst-act-1",
+          "consumers": [
+            {
+              "script": "ember-bench-queues-burst",
+              "settings": {
+                "batch_size": 10,
+                "max_retries": 3,
+                "max_wait_time_ms": 1000,
+                "retry_delay": 0
+              }
+            }
+          ],
+          "backlog": 0
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-2",
+          "consumers": [
+            {
+              "script": "ember-bench-queues-burst",
+              "settings": {
+                "batch_size": 10,
+                "max_retries": 3,
+                "max_wait_time_ms": 1000,
+                "retry_delay": 0
+              }
+            }
+          ],
+          "backlog": 0
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-3",
+          "consumers": [
+            {
+              "script": "ember-bench-queues-burst",
+              "settings": {
+                "batch_size": 10,
+                "max_retries": 3,
+                "max_wait_time_ms": 1000,
+                "retry_delay": 0
+              }
+            }
+          ],
+          "backlog": 0
+        },
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "consumers": [
+            {
+              "script": "ember-bench-queues-burst",
+              "settings": {
+                "batch_size": 10,
+                "max_retries": 3,
+                "max_wait_time_ms": 1000,
+                "retry_delay": 0
+              }
+            }
+          ],
+          "backlog": 0
+        }
+      ],
+      "bindings": [
+        {
+          "name": "EMBER_ACTIONS",
+          "type": "queue",
+          "queue": "ember-bench-queues-burst-actions"
+        },
+        {
+          "name": "EMBER_ACTIONS_1",
+          "type": "queue",
+          "queue": "ember-bench-queues-burst-act-1"
+        },
+        {
+          "name": "EMBER_ACTIONS_2",
+          "type": "queue",
+          "queue": "ember-bench-queues-burst-act-2"
+        },
+        {
+          "name": "EMBER_ACTIONS_3",
+          "type": "queue",
+          "queue": "ember-bench-queues-burst-act-3"
+        },
+        {
+          "name": "EMBER_QUEUE_PARTITIONS",
+          "type": "plain_text",
+          "text": "4"
+        }
+      ]
+    },
+    "smoke": [
+      {
+        "state": "success",
+        "attempts": 1,
+        "dueToSettleMs": 4390
+      },
+      {
+        "state": "success",
+        "attempts": 1,
+        "dueToSettleMs": 4390
+      }
+    ],
+    "result": {
+      "valid": true,
+      "enqueueMs": 13703,
+      "expected": 30000,
+      "found": 30000,
+      "byState": {
+        "success": 30000
+      },
+      "successAttempts": {
+        "1": 30000
+      },
+      "failed": 0,
+      "unfinishedShards": 0,
+      "exactlyOnce": {
+        "shardsChecked": 1000,
+        "shardsWithKDistinctJobs": 1000,
+        "shardsAllSettledOnce": 1000,
+        "jobsSettledOnce": 30000,
+        "expected": 30000,
+        "maxDueToSettleMs": 51147,
+        "withinLease": true,
+        "badShards": []
+      },
+      "throughput": {
+        "settled": 30000,
+        "lastSettleS": 51.147,
+        "jobsPerSecond": 587,
+        "t50S": 35.085,
+        "t90S": 42.849,
+        "t99S": 47.337,
+        "peak1sJobs": 1820,
+        "dueToSettleMs": {
+          "p50": 35088,
+          "p90": 42852,
+          "p99": 47340,
+          "max": 51147
+        },
+        "perSecond": [
+          [
+            1,
+            20
+          ],
+          [
+            2,
+            40
+          ],
+          [
+            3,
+            60
+          ],
+          [
+            4,
+            110
+          ],
+          [
+            5,
+            110
+          ],
+          [
+            6,
+            90
+          ],
+          [
+            7,
+            100
+          ],
+          [
+            8,
+            110
+          ],
+          [
+            9,
+            120
+          ],
+          [
+            10,
+            120
+          ],
+          [
+            11,
+            130
+          ],
+          [
+            12,
+            140
+          ],
+          [
+            13,
+            140
+          ],
+          [
+            14,
+            130
+          ],
+          [
+            15,
+            140
+          ],
+          [
+            16,
+            130
+          ],
+          [
+            17,
+            130
+          ],
+          [
+            18,
+            130
+          ],
+          [
+            19,
+            140
+          ],
+          [
+            20,
+            140
+          ],
+          [
+            21,
+            240
+          ],
+          [
+            22,
+            290
+          ],
+          [
+            23,
+            550
+          ],
+          [
+            24,
+            790
+          ],
+          [
+            25,
+            770
+          ],
+          [
+            26,
+            810
+          ],
+          [
+            27,
+            890
+          ],
+          [
+            28,
+            950
+          ],
+          [
+            29,
+            1160
+          ],
+          [
+            30,
+            1070
+          ],
+          [
+            31,
+            1120
+          ],
+          [
+            32,
+            1180
+          ],
+          [
+            33,
+            1250
+          ],
+          [
+            34,
+            1550
+          ],
+          [
+            35,
+            1510
+          ],
+          [
+            36,
+            1470
+          ],
+          [
+            37,
+            1580
+          ],
+          [
+            38,
+            1520
+          ],
+          [
+            39,
+            1770
+          ],
+          [
+            40,
+            1820
+          ],
+          [
+            41,
+            1240
+          ],
+          [
+            42,
+            1430
+          ],
+          [
+            43,
+            1530
+          ],
+          [
+            44,
+            280
+          ],
+          [
+            45,
+            380
+          ],
+          [
+            46,
+            210
+          ],
+          [
+            47,
+            230
+          ],
+          [
+            48,
+            120
+          ],
+          [
+            49,
+            10
+          ],
+          [
+            50,
+            40
+          ],
+          [
+            51,
+            10
+          ]
+        ]
+      },
+      "computedShare": {
+        "p0": {
+          "shards": 254,
+          "jobs": 7620,
+          "share": 0.254
+        },
+        "p1": {
+          "shards": 253,
+          "jobs": 7590,
+          "share": 0.253
+        },
+        "p2": {
+          "shards": 252,
+          "jobs": 7560,
+          "share": 0.252
+        },
+        "p3": {
+          "shards": 241,
+          "jobs": 7230,
+          "share": 0.241
+        }
+      },
+      "rows": {
+        "written": 0,
+        "read": 185404,
+        "writtenPerJob": 0,
+        "note": "Shard.inspect().rows of each shard's object instance (since it started)"
+      },
+      "backlogSamples": [
+        {
+          "t": -4104,
+          "p2": 0,
+          "p1": 0,
+          "p0": 0,
+          "p3": 0
+        },
+        {
+          "t": -1160,
+          "p1": 0,
+          "p0": 0,
+          "p3": 0,
+          "p2": 0
+        },
+        {
+          "t": 1972,
+          "p1": 30,
+          "p0": 330,
+          "p3": 7230,
+          "p2": 30
+        },
+        {
+          "t": 4810,
+          "p1": 7560,
+          "p0": 7610,
+          "p2": 30,
+          "p3": 7230
+        },
+        {
+          "t": 7406,
+          "p1": 7560,
+          "p2": 7530,
+          "p3": 7230,
+          "p0": 7580
+        },
+        {
+          "t": 10038,
+          "p1": 7560,
+          "p2": 7360,
+          "p0": 7580,
+          "p3": 7230
+        },
+        {
+          "t": 12919,
+          "p1": 7560,
+          "p0": 7570,
+          "p2": 7530,
+          "p3": 6990
+        },
+        {
+          "t": 15549,
+          "p1": 7310,
+          "p2": 7200,
+          "p0": 7410,
+          "p3": 6990
+        },
+        {
+          "t": 18427,
+          "p1": 7180,
+          "p0": 7330,
+          "p2": 7200,
+          "p3": 6720
+        },
+        {
+          "t": 21111,
+          "p1": 7180,
+          "p0": 7290,
+          "p3": 6720,
+          "p2": 7030
+        },
+        {
+          "t": 23756,
+          "p1": 6880,
+          "p2": 7030,
+          "p3": 6450,
+          "p0": 7190
+        },
+        {
+          "t": 26359,
+          "p1": 6880,
+          "p0": 7080,
+          "p2": 6570,
+          "p3": 6450
+        },
+        {
+          "t": 29100,
+          "p1": 6000,
+          "p2": 6570,
+          "p3": 5680,
+          "p0": 6520
+        },
+        {
+          "t": 31744,
+          "p1": 6000,
+          "p2": 5440,
+          "p0": 6170,
+          "p3": 5680
+        },
+        {
+          "t": 34379,
+          "p1": 4860,
+          "p2": 5440,
+          "p3": 4050,
+          "p0": 5320
+        },
+        {
+          "t": 37224,
+          "p1": 4860,
+          "p3": 4050,
+          "p0": 4910,
+          "p2": 4000
+        },
+        {
+          "t": 39954,
+          "p0": 3510,
+          "p2": 4000,
+          "p3": 1980,
+          "p1": 3020
+        },
+        {
+          "t": 42860,
+          "p0": 3010,
+          "p3": 0,
+          "p2": 1890,
+          "p1": 3020
+        },
+        {
+          "t": 45507,
+          "p3": 0,
+          "p1": 610,
+          "p2": 0,
+          "p0": 1400
+        },
+        {
+          "t": 48206,
+          "p2": 0,
+          "p1": 610,
+          "p0": 1110,
+          "p3": 0
+        },
+        {
+          "t": 50836,
+          "p1": 0,
+          "p3": 0,
+          "p0": 100,
+          "p2": 0
+        },
+        {
+          "t": 53477,
+          "p1": 0,
+          "p0": 50,
+          "p3": 0,
+          "p2": 0
+        },
+        {
+          "t": 56120,
+          "p1": 0,
+          "p2": 0,
+          "p0": 0,
+          "p3": 0
+        },
+        {
+          "t": 59040,
+          "p1": 0,
+          "p0": 0,
+          "p2": 0,
+          "p3": 0
+        },
+        {
+          "t": 61752,
+          "p1": 0,
+          "p0": 0,
+          "p3": 0,
+          "p2": 0
+        }
+      ],
+      "partitionsDeployed": 4
+    }
+  },
+  "shrink": {
+    "deployBefore": {
+      "label": "shrink: P = 4 before the run",
+      "partitions": 4,
+      "ms": 12006,
+      "startedAt": "2026-12-06T22:02:42.504Z",
+      "endedAt": "2026-12-06T22:02:54.510Z",
+      "versionId": "dfacd274-e03d-4ccf-afd8-eedc47bc7612",
+      "queues": {
+        "partitions": 4,
+        "created": [],
+        "consumers": [],
+        "deleted": [],
+        "kept": []
+      },
+      "cloudflareCalls": 13,
+      "writes": [
+        "POST /workers/scripts/ember-bench-queues-burst/versions 200",
+        "POST /workers/scripts/ember-bench-queues-burst/deployments 200",
+        "PUT /workers/scripts/ember-bench-queues-burst/schedules 200"
+      ],
+      "queueOrConsumerWrites": [],
+      "log": [
+        "deploy ember-bench-queues-burst: code-only",
+        "  bundle 527.4 KiB (main module 30.8 KiB + 16 chunks) sha256 4da03dee098e",
+        "  queues (partitions 4): 4 queues (ok)",
+        "  uploaded version dfacd274-e03d-4ccf-afd8-eedc47bc7612 (#4)",
+        "  deployed dfacd274@100%",
+        "  cron triggers: none",
+        "\nember-bench-queues-burst → https://ember-bench-queues-burst.<subdomain>.workers.dev",
+        "waiting for shards to migrate (schema 2b421806a96d)...",
+        "  shards ready: global:main"
+      ]
+    },
+    "deployShrink": {
+      "label": "shrink to P = 2 under load",
+      "partitions": 2,
+      "ms": 13467,
+      "startedAt": "2026-12-06T22:04:06.388Z",
+      "endedAt": "2026-12-06T22:04:19.855Z",
+      "versionId": "f9a7a267-4ad7-4c70-947f-d9247ed20839",
+      "queues": {
+        "partitions": 2,
+        "created": [],
+        "consumers": [],
+        "deleted": [],
+        "kept": [
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "reason": "a live version still sends to it; a later deploy deletes it once unbound and empty"
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "reason": "a live version still sends to it; a later deploy deletes it once unbound and empty"
+          }
+        ]
+      },
+      "cloudflareCalls": 14,
+      "writes": [
+        "POST /workers/scripts/ember-bench-queues-burst/versions 200",
+        "POST /workers/scripts/ember-bench-queues-burst/deployments 200",
+        "PUT /workers/scripts/ember-bench-queues-burst/schedules 200"
+      ],
+      "queueOrConsumerWrites": [],
+      "log": [
+        "[T0+17.7s] deploy ember-bench-queues-burst: code-only",
+        "[T0+17.7s]   bundle 527.4 KiB (main module 30.8 KiB + 16 chunks) sha256 4da03dee098e",
+        "[T0+17.7s]   queues (partitions 2): 2 queues (ok); 2 removed partitions still consumed (ember-bench-queues-burst-act-2, ember-bench-queues-burst-act-3)",
+        "[T0+20.6s]   uploaded version f9a7a267-4ad7-4c70-947f-d9247ed20839 (#5)",
+        "[T0+22.0s]   deployed f9a7a267@100%",
+        "[T0+22.9s]   cron triggers: none",
+        "[T0+24.1s]   queue ember-bench-queues-burst-act-2 kept: a live version still sends to it; a later deploy deletes it once unbound and empty",
+        "[T0+24.1s]   queue ember-bench-queues-burst-act-3 kept: a live version still sends to it; a later deploy deletes it once unbound and empty",
+        "[T0+24.1s] \nember-bench-queues-burst → https://ember-bench-queues-burst.<subdomain>.workers.dev",
+        "[T0+24.1s] waiting for shards to migrate (schema 2b421806a96d)...",
+        "[T0+24.5s]   shards ready: global:main"
+      ],
+      "liveAtT0S": 24.5,
+      "startedAtT0S": 11.033
+    },
+    "result": {
+      "valid": true,
+      "enqueueMs": 13584,
+      "expected": 30000,
+      "found": 30000,
+      "byState": {
+        "success": 30000
+      },
+      "successAttempts": {
+        "1": 30000
+      },
+      "failed": 0,
+      "unfinishedShards": 0,
+      "exactlyOnce": {
+        "shardsChecked": 1000,
+        "shardsWithKDistinctJobs": 1000,
+        "shardsAllSettledOnce": 1000,
+        "jobsSettledOnce": 30000,
+        "expected": 30000,
+        "maxDueToSettleMs": 24266,
+        "withinLease": true,
+        "badShards": []
+      },
+      "throughput": {
+        "settled": 30000,
+        "lastSettleS": 65.363,
+        "jobsPerSecond": 459,
+        "t50S": 35.078,
+        "t90S": 55.562,
+        "t99S": 63.327,
+        "peak1sJobs": 1020,
+        "dueToSettleMs": {
+          "p50": 5947,
+          "p90": 16871,
+          "p99": 21865,
+          "max": 24266
+        },
+        "perSecond": [
+          [
+            2,
+            10
+          ],
+          [
+            3,
+            40
+          ],
+          [
+            4,
+            60
+          ],
+          [
+            5,
+            90
+          ],
+          [
+            6,
+            80
+          ],
+          [
+            7,
+            90
+          ],
+          [
+            8,
+            90
+          ],
+          [
+            9,
+            90
+          ],
+          [
+            10,
+            80
+          ],
+          [
+            11,
+            80
+          ],
+          [
+            12,
+            100
+          ],
+          [
+            13,
+            110
+          ],
+          [
+            14,
+            80
+          ],
+          [
+            15,
+            70
+          ],
+          [
+            16,
+            100
+          ],
+          [
+            17,
+            210
+          ],
+          [
+            18,
+            280
+          ],
+          [
+            19,
+            540
+          ],
+          [
+            20,
+            630
+          ],
+          [
+            21,
+            660
+          ],
+          [
+            22,
+            760
+          ],
+          [
+            23,
+            770
+          ],
+          [
+            24,
+            900
+          ],
+          [
+            25,
+            960
+          ],
+          [
+            26,
+            1020
+          ],
+          [
+            27,
+            950
+          ],
+          [
+            28,
+            980
+          ],
+          [
+            29,
+            970
+          ],
+          [
+            30,
+            790
+          ],
+          [
+            31,
+            850
+          ],
+          [
+            32,
+            710
+          ],
+          [
+            33,
+            880
+          ],
+          [
+            34,
+            880
+          ],
+          [
+            35,
+            680
+          ],
+          [
+            36,
+            720
+          ],
+          [
+            37,
+            840
+          ],
+          [
+            38,
+            720
+          ],
+          [
+            39,
+            710
+          ],
+          [
+            40,
+            650
+          ],
+          [
+            41,
+            640
+          ],
+          [
+            42,
+            680
+          ],
+          [
+            43,
+            470
+          ],
+          [
+            44,
+            680
+          ],
+          [
+            45,
+            420
+          ],
+          [
+            46,
+            500
+          ],
+          [
+            47,
+            560
+          ],
+          [
+            48,
+            430
+          ],
+          [
+            49,
+            590
+          ],
+          [
+            50,
+            270
+          ],
+          [
+            51,
+            410
+          ],
+          [
+            52,
+            300
+          ],
+          [
+            53,
+            640
+          ],
+          [
+            54,
+            710
+          ],
+          [
+            55,
+            660
+          ],
+          [
+            56,
+            440
+          ],
+          [
+            57,
+            280
+          ],
+          [
+            58,
+            450
+          ],
+          [
+            59,
+            450
+          ],
+          [
+            60,
+            400
+          ],
+          [
+            61,
+            160
+          ],
+          [
+            62,
+            170
+          ],
+          [
+            63,
+            250
+          ],
+          [
+            64,
+            180
+          ],
+          [
+            65,
+            30
+          ]
+        ]
+      },
+      "computedShare": {
+        "p0": {
+          "shards": 249,
+          "jobs": 7470,
+          "share": 0.249
+        },
+        "p1": {
+          "shards": 238,
+          "jobs": 7140,
+          "share": 0.238
+        },
+        "p2": {
+          "shards": 272,
+          "jobs": 8160,
+          "share": 0.272
+        },
+        "p3": {
+          "shards": 241,
+          "jobs": 7230,
+          "share": 0.241
+        }
+      },
+      "rows": {
+        "written": 398,
+        "read": 187065,
+        "writtenPerJob": 0.01,
+        "note": "Shard.inspect().rows of each shard's object instance (since it started)"
+      },
+      "backlogSamples": [
+        {
+          "t": -4353,
+          "p3": 0,
+          "p0": 0,
+          "p1": 0,
+          "p2": 0
+        },
+        {
+          "t": -1726,
+          "p2": 0,
+          "p3": 0,
+          "p0": 0,
+          "p1": 0
+        },
+        {
+          "t": 1148,
+          "p0": 90,
+          "p3": 120,
+          "p2": 150,
+          "p1": 120
+        },
+        {
+          "t": 3844,
+          "p1": 170,
+          "p0": 270,
+          "p2": 240,
+          "p3": 390
+        },
+        {
+          "t": 6558,
+          "p1": 290,
+          "p2": 570,
+          "p0": 550,
+          "p3": 540
+        },
+        {
+          "t": 9152,
+          "p1": 490,
+          "p3": 980,
+          "p0": 720,
+          "p2": 1120
+        },
+        {
+          "t": 11941,
+          "p2": 1340,
+          "p1": 700,
+          "p0": 1120,
+          "p3": 1120
+        },
+        {
+          "t": 14567,
+          "p0": 1470,
+          "p3": 1470,
+          "p1": 990,
+          "p2": 1580
+        },
+        {
+          "t": 17288,
+          "p1": 1250,
+          "p0": 1750,
+          "p3": 1660,
+          "p2": 1960
+        },
+        {
+          "t": 19877,
+          "p0": 2040,
+          "p1": 1410,
+          "p3": 1980,
+          "p2": 2150
+        },
+        {
+          "t": 22483,
+          "p1": 1320,
+          "p2": 2470,
+          "p3": 2210,
+          "p0": 2080
+        },
+        {
+          "t": 25138,
+          "p0": 2150,
+          "p2": 2470,
+          "p1": 1330,
+          "p3": 2040
+        },
+        {
+          "t": 27799,
+          "p2": 1920,
+          "p1": 1330,
+          "p3": 1470,
+          "p0": 2320
+        },
+        {
+          "t": 30539,
+          "p3": 1090,
+          "p0": 2210,
+          "p2": 1260,
+          "p1": 1290
+        },
+        {
+          "t": 33155,
+          "p1": 1480,
+          "p3": 430,
+          "p2": 890,
+          "p0": 2150
+        },
+        {
+          "t": 35917,
+          "p0": 1820,
+          "p2": 380,
+          "p3": 160,
+          "p1": 1340
+        },
+        {
+          "t": 38555,
+          "p1": 1400,
+          "p0": 1890,
+          "p3": 10,
+          "p2": 270
+        },
+        {
+          "t": 41186,
+          "p2": 0,
+          "p1": 760,
+          "p3": 0,
+          "p0": 1230
+        },
+        {
+          "t": 43935,
+          "p3": 0,
+          "p2": 0,
+          "p0": 1030,
+          "p1": 800
+        },
+        {
+          "t": 46514,
+          "p1": 680,
+          "p0": 790,
+          "p2": 0,
+          "p3": 0
+        },
+        {
+          "t": 49221,
+          "p2": 0,
+          "p1": 530,
+          "p3": 0,
+          "p0": 840
+        },
+        {
+          "t": 51841,
+          "p2": 0,
+          "p0": 920,
+          "p3": 0,
+          "p1": 680
+        },
+        {
+          "t": 54436,
+          "p3": 0,
+          "p2": 0,
+          "p1": 330,
+          "p0": 900
+        },
+        {
+          "t": 57138,
+          "p1": 200,
+          "p0": 1160,
+          "p2": 0,
+          "p3": 0
+        },
+        {
+          "t": 59910,
+          "p3": 0,
+          "p0": 800,
+          "p2": 0,
+          "p1": 310
+        },
+        {
+          "t": 62492,
+          "p0": 600,
+          "p2": 0,
+          "p1": 190,
+          "p3": 0
+        },
+        {
+          "t": 65147,
+          "p1": 200,
+          "p0": 450,
+          "p3": 0,
+          "p2": 0
+        },
+        {
+          "t": 67801,
+          "p1": 60,
+          "p0": 20,
+          "p3": 0,
+          "p2": 0
+        },
+        {
+          "t": 70467,
+          "p0": 0,
+          "p1": 0,
+          "p2": 0,
+          "p3": 0
+        },
+        {
+          "t": 73177,
+          "p1": 0,
+          "p2": 0,
+          "p0": 0,
+          "p3": 0
+        },
+        {
+          "t": 75796,
+          "p1": 0,
+          "p2": 0,
+          "p3": 0,
+          "p0": 0
+        }
+      ],
+      "shardsInRemovedPartitions": 513,
+      "jobsOfThoseShardsSettledOnce": 15390
+    },
+    "queuesAfter": [
+      {
+        "queue": "ember-bench-queues-burst-act-1",
+        "consumers": [
+          {
+            "script": "ember-bench-queues-burst",
+            "settings": {
+              "batch_size": 10,
+              "max_retries": 3,
+              "max_wait_time_ms": 1000,
+              "retry_delay": 0
+            }
+          }
+        ],
+        "backlog": 0
+      },
+      {
+        "queue": "ember-bench-queues-burst-act-2",
+        "consumers": [
+          {
+            "script": "ember-bench-queues-burst",
+            "settings": {
+              "batch_size": 10,
+              "max_retries": 3,
+              "max_wait_time_ms": 1000,
+              "retry_delay": 0
+            }
+          }
+        ],
+        "backlog": 0
+      },
+      {
+        "queue": "ember-bench-queues-burst-act-3",
+        "consumers": [
+          {
+            "script": "ember-bench-queues-burst",
+            "settings": {
+              "batch_size": 10,
+              "max_retries": 3,
+              "max_wait_time_ms": 1000,
+              "retry_delay": 0
+            }
+          }
+        ],
+        "backlog": 0
+      },
+      {
+        "queue": "ember-bench-queues-burst-actions",
+        "consumers": [
+          {
+            "script": "ember-bench-queues-burst",
+            "settings": {
+              "batch_size": 10,
+              "max_retries": 3,
+              "max_wait_time_ms": 1000,
+              "retry_delay": 0
+            }
+          }
+        ],
+        "backlog": 0
+      }
+    ],
+    "bindingsAfter": [
+      {
+        "name": "EMBER_ACTIONS",
+        "type": "queue",
+        "queue": "ember-bench-queues-burst-actions"
+      },
+      {
+        "name": "EMBER_ACTIONS_1",
+        "type": "queue",
+        "queue": "ember-bench-queues-burst-act-1"
+      },
+      {
+        "name": "EMBER_QUEUE_DRAINING",
+        "type": "plain_text",
+        "text": "act-2,act-3"
+      },
+      {
+        "name": "EMBER_QUEUE_PARTITIONS",
+        "type": "plain_text",
+        "text": "2"
+      }
+    ],
+    "deployAgain": {
+      "label": "same P = 2 config again, within the hour",
+      "partitions": 2,
+      "ms": 14877,
+      "startedAt": "2026-12-06T22:06:16.647Z",
+      "endedAt": "2026-12-06T22:06:31.524Z",
+      "versionId": "60d3f142-73cf-42e5-8eff-57491013a997",
+      "queues": {
+        "partitions": 2,
+        "created": [],
+        "consumers": [],
+        "deleted": [],
+        "kept": [
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "reason": "too soon after the shrink (the deployment that stopped binding it went live 2 min before this deploy's, by Cloudflare's clock; it is deleted once that is 60 min)"
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "reason": "too soon after the shrink (the deployment that stopped binding it went live 2 min before this deploy's, by Cloudflare's clock; it is deleted once that is 60 min)"
+          }
+        ]
+      },
+      "cloudflareCalls": 16,
+      "writes": [
+        "POST /workers/scripts/ember-bench-queues-burst/versions 200",
+        "POST /workers/scripts/ember-bench-queues-burst/deployments 200",
+        "PUT /workers/scripts/ember-bench-queues-burst/schedules 200"
+      ],
+      "queueOrConsumerWrites": [],
+      "log": [
+        "deploy ember-bench-queues-burst: code-only",
+        "  bundle 527.4 KiB (main module 30.8 KiB + 16 chunks) sha256 4da03dee098e",
+        "  queues (partitions 2): 2 queues (ok); 2 removed partitions still consumed (ember-bench-queues-burst-act-2, ember-bench-queues-burst-act-3)",
+        "  uploaded version 60d3f142-73cf-42e5-8eff-57491013a997 (#6)",
+        "  deployed 60d3f142@100%",
+        "  cron triggers: none",
+        "  queue ember-bench-queues-burst-act-2 kept: too soon after the shrink (the deployment that stopped binding it went live 2 min before this deploy's, by Cloudflare's clock; it is deleted once that is 60 min)",
+        "  queue ember-bench-queues-burst-act-3 kept: too soon after the shrink (the deployment that stopped binding it went live 2 min before this deploy's, by Cloudflare's clock; it is deleted once that is 60 min)",
+        "\nember-bench-queues-burst → https://ember-bench-queues-burst.<subdomain>.workers.dev",
+        "waiting for shards to migrate (schema 2b421806a96d)...",
+        "  shards ready: global:main"
+      ]
+    },
+    "queuesAfterAgain": [
+      {
+        "queue": "ember-bench-queues-burst-act-1",
+        "consumers": [
+          {
+            "script": "ember-bench-queues-burst",
+            "settings": {
+              "batch_size": 10,
+              "max_retries": 3,
+              "max_wait_time_ms": 1000,
+              "retry_delay": 0
+            }
+          }
+        ],
+        "backlog": 0
+      },
+      {
+        "queue": "ember-bench-queues-burst-act-2",
+        "consumers": [
+          {
+            "script": "ember-bench-queues-burst",
+            "settings": {
+              "batch_size": 10,
+              "max_retries": 3,
+              "max_wait_time_ms": 1000,
+              "retry_delay": 0
+            }
+          }
+        ],
+        "backlog": 0
+      },
+      {
+        "queue": "ember-bench-queues-burst-act-3",
+        "consumers": [
+          {
+            "script": "ember-bench-queues-burst",
+            "settings": {
+              "batch_size": 10,
+              "max_retries": 3,
+              "max_wait_time_ms": 1000,
+              "retry_delay": 0
+            }
+          }
+        ],
+        "backlog": 0
+      },
+      {
+        "queue": "ember-bench-queues-burst-actions",
+        "consumers": [
+          {
+            "script": "ember-bench-queues-burst",
+            "settings": {
+              "batch_size": 10,
+              "max_retries": 3,
+              "max_wait_time_ms": 1000,
+              "retry_delay": 0
+            }
+          }
+        ],
+        "backlog": 0
+      }
+    ],
+    "bindingsAfterAgain": [
+      {
+        "name": "EMBER_ACTIONS",
+        "type": "queue",
+        "queue": "ember-bench-queues-burst-actions"
+      },
+      {
+        "name": "EMBER_ACTIONS_1",
+        "type": "queue",
+        "queue": "ember-bench-queues-burst-act-1"
+      },
+      {
+        "name": "EMBER_QUEUE_DRAINING",
+        "type": "plain_text",
+        "text": "act-2,act-3"
+      },
+      {
+        "name": "EMBER_QUEUE_PARTITIONS",
+        "type": "plain_text",
+        "text": "2"
+      }
+    ]
+  },
+  "analytics": {
+    "p1": {
+      "window": {
+        "start": "2026-12-06T21:57:10.053Z",
+        "t0": "2026-12-06T21:58:10.053Z",
+        "end": "2026-12-06T21:59:45.228Z"
+      },
+      "queues": {
+        "ember-bench-queues-burst-actions": {
+          "DeleteMessage": 30259,
+          "billableOperations": 91305,
+          "WriteMessage": 30185,
+          "ReadMessage": 30861,
+          "writeShare": 1
+        }
+      },
+      "totalWrites": 30185,
+      "concurrency": [
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "minute": "2026-12-06T21:58:00Z",
+          "avgConcurrency": 11.7
+        },
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "minute": "2026-12-06T21:57:00Z",
+          "avgConcurrency": 0.3
+        },
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "minute": "2026-12-06T21:59:00Z",
+          "avgConcurrency": 47.8
+        }
+      ],
+      "analyticsEngine": [
+        {
+          "kind": "action",
+          "fn": "bench:work",
+          "status": "ok",
+          "code": "",
+          "part": 0,
+          "points": "30000",
+          "executions": 30000,
+          "messages": 0
+        },
+        {
+          "kind": "mutation",
+          "fn": "bench:enqueue",
+          "status": "ok",
+          "code": "",
+          "part": 0,
+          "points": "1000",
+          "executions": 1000,
+          "messages": 0
+        }
+      ]
+    },
+    "p4": {
+      "window": {
+        "start": "2026-12-06T22:00:29.560Z",
+        "t0": "2026-12-06T22:01:29.560Z",
+        "end": "2026-12-06T22:02:41.446Z"
+      },
+      "queues": {
+        "ember-bench-queues-burst-act-1": {
+          "WriteMessage": 7085,
+          "billableOperations": 22261,
+          "DeleteMessage": 7706,
+          "ReadMessage": 7470,
+          "writeShare": 0.2345
+        },
+        "ember-bench-queues-burst-act-2": {
+          "DeleteMessage": 7144,
+          "billableOperations": 21404,
+          "ReadMessage": 7062,
+          "WriteMessage": 7198,
+          "writeShare": 0.2382
+        },
+        "ember-bench-queues-burst-actions": {
+          "DeleteMessage": 7855,
+          "billableOperations": 23109,
+          "WriteMessage": 7879,
+          "ReadMessage": 7375,
+          "writeShare": 0.2608
+        },
+        "ember-bench-queues-burst-act-3": {
+          "DeleteMessage": 7412,
+          "billableOperations": 22924,
+          "ReadMessage": 7461,
+          "WriteMessage": 8051,
+          "writeShare": 0.2665
+        }
+      },
+      "totalWrites": 30213,
+      "concurrency": [
+        {
+          "queue": "ember-bench-queues-burst-act-3",
+          "minute": "2026-12-06T22:02:00Z",
+          "avgConcurrency": 13.8
+        },
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "minute": "2026-12-06T22:00:00Z",
+          "avgConcurrency": 0
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-1",
+          "minute": "2026-12-06T22:02:00Z",
+          "avgConcurrency": 20.5
+        },
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "minute": "2026-12-06T22:02:00Z",
+          "avgConcurrency": 28.5
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-1",
+          "minute": "2026-12-06T22:00:00Z",
+          "avgConcurrency": 0
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-3",
+          "minute": "2026-12-06T22:00:00Z",
+          "avgConcurrency": 0
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-2",
+          "minute": "2026-12-06T22:01:00Z",
+          "avgConcurrency": 3.7
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-2",
+          "minute": "2026-12-06T22:00:00Z",
+          "avgConcurrency": 0.7
+        },
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "minute": "2026-12-06T22:01:00Z",
+          "avgConcurrency": 3
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-1",
+          "minute": "2026-12-06T22:01:00Z",
+          "avgConcurrency": 2.8
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-3",
+          "minute": "2026-12-06T22:01:00Z",
+          "avgConcurrency": 5
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-2",
+          "minute": "2026-12-06T22:02:00Z",
+          "avgConcurrency": 15.4
+        }
+      ],
+      "analyticsEngine": [
+        {
+          "kind": "action",
+          "fn": "bench:work",
+          "status": "ok",
+          "code": "",
+          "part": 0,
+          "points": "30000",
+          "executions": 30000,
+          "messages": 0
+        },
+        {
+          "kind": "mutation",
+          "fn": "bench:enqueue",
+          "status": "ok",
+          "code": "",
+          "part": 0,
+          "points": "1000",
+          "executions": 1000,
+          "messages": 0
+        }
+      ]
+    },
+    "shrink": {
+      "window": {
+        "start": "2026-12-06T22:02:55.355Z",
+        "t0": "2026-12-06T22:03:55.355Z",
+        "end": "2026-12-06T22:05:21.761Z"
+      },
+      "queues": {
+        "ember-bench-queues-burst-act-1": {
+          "WriteMessage": 12363,
+          "billableOperations": 35190,
+          "DeleteMessage": 10884,
+          "ReadMessage": 11943,
+          "writeShare": 0.3937
+        },
+        "ember-bench-queues-burst-act-2": {
+          "DeleteMessage": 3236,
+          "billableOperations": 9676,
+          "ReadMessage": 3015,
+          "WriteMessage": 3425,
+          "writeShare": 0.1091
+        },
+        "ember-bench-queues-burst-actions": {
+          "DeleteMessage": 12059,
+          "billableOperations": 37594,
+          "WriteMessage": 12468,
+          "ReadMessage": 13067,
+          "writeShare": 0.3971
+        },
+        "ember-bench-queues-burst-act-3": {
+          "DeleteMessage": 2469,
+          "billableOperations": 8438,
+          "ReadMessage": 2824,
+          "WriteMessage": 3145,
+          "writeShare": 0.1002
+        }
+      },
+      "totalWrites": 31401,
+      "concurrency": [
+        {
+          "queue": "ember-bench-queues-burst-act-3",
+          "minute": "2026-12-06T22:02:00Z",
+          "avgConcurrency": 0
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-3",
+          "minute": "2026-12-06T22:03:00Z",
+          "avgConcurrency": 0
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-1",
+          "minute": "2026-12-06T22:02:00Z",
+          "avgConcurrency": 0
+        },
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "minute": "2026-12-06T22:02:00Z",
+          "avgConcurrency": 6
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-3",
+          "minute": "2026-12-06T22:05:00Z",
+          "avgConcurrency": 0
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-2",
+          "minute": "2026-12-06T22:04:00Z",
+          "avgConcurrency": 16.9
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-2",
+          "minute": "2026-12-06T22:05:00Z",
+          "avgConcurrency": 1
+        },
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "minute": "2026-12-06T22:03:00Z",
+          "avgConcurrency": 0.2
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-3",
+          "minute": "2026-12-06T22:04:00Z",
+          "avgConcurrency": 10.6
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-1",
+          "minute": "2026-12-06T22:03:00Z",
+          "avgConcurrency": 0.1
+        },
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "minute": "2026-12-06T22:04:00Z",
+          "avgConcurrency": 28.5
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-2",
+          "minute": "2026-12-06T22:03:00Z",
+          "avgConcurrency": 0.1
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-1",
+          "minute": "2026-12-06T22:04:00Z",
+          "avgConcurrency": 28.5
+        },
+        {
+          "queue": "ember-bench-queues-burst-actions",
+          "minute": "2026-12-06T22:05:00Z",
+          "avgConcurrency": 48.5
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-2",
+          "minute": "2026-12-06T22:02:00Z",
+          "avgConcurrency": 0
+        },
+        {
+          "queue": "ember-bench-queues-burst-act-1",
+          "minute": "2026-12-06T22:05:00Z",
+          "avgConcurrency": 48.5
+        }
+      ],
+      "perSecond": {
+        "switchAtT0S": 22,
+        "removedPartitions": {
+          "writesBeforeSwitch": 6570,
+          "writesAfterSwitch": 0,
+          "readsAfterSwitch": 4112,
+          "deletesAfterSwitch": 3955,
+          "lastWriteT0S": 21.645,
+          "lastDeleteT0S": 37.645
+        },
+        "rows": [
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": -0.355,
+            "n": 113
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": -0.355,
+            "n": 141
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": -0.355,
+            "n": 136
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": -0.355,
+            "n": 85
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 0.645,
+            "n": 100
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 0.645,
+            "n": 13
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 0.645,
+            "n": 179
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 0.645,
+            "n": 211
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 1.645,
+            "n": 30
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 1.645,
+            "n": 88
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 1.645,
+            "n": 265
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 1.645,
+            "n": 122
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 2.645,
+            "n": 2
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 2.645,
+            "n": 96
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 2.645,
+            "n": 187
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 2.645,
+            "n": 132
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 2.645,
+            "n": 30
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 3.645,
+            "n": 120
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 3.645,
+            "n": 36
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 3.645,
+            "n": 229
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 3.645,
+            "n": 50
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 3.645,
+            "n": 24
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 3.645,
+            "n": 122
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 4.645,
+            "n": 38
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 4.645,
+            "n": 205
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 4.645,
+            "n": 114
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 4.645,
+            "n": 14
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 4.645,
+            "n": 142
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 4.645,
+            "n": 2
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 4.645,
+            "n": 12
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 4.645,
+            "n": 6
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 4.645,
+            "n": 166
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 5.645,
+            "n": 55
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 5.645,
+            "n": 217
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 5.645,
+            "n": 30
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 5.645,
+            "n": 56
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 5.645,
+            "n": 73
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 5.645,
+            "n": 10
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 5.645,
+            "n": 158
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 5.645,
+            "n": 24
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 6.645,
+            "n": 144
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 6.645,
+            "n": 62
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 6.645,
+            "n": 22
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 6.645,
+            "n": 128
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 6.645,
+            "n": 49
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 6.645,
+            "n": 42
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 6.645,
+            "n": 48
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 6.645,
+            "n": 13
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 6.645,
+            "n": 65
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 7.645,
+            "n": 75
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 7.645,
+            "n": 129
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 7.645,
+            "n": 56
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 7.645,
+            "n": 281
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 7.645,
+            "n": 64
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 7.645,
+            "n": 33
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 7.645,
+            "n": 126
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 7.645,
+            "n": 10
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 8.645,
+            "n": 110
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 8.645,
+            "n": 18
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 8.645,
+            "n": 32
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 8.645,
+            "n": 110
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 8.645,
+            "n": 152
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 8.645,
+            "n": 48
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 8.645,
+            "n": 361
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 9.645,
+            "n": 72
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 9.645,
+            "n": 168
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 9.645,
+            "n": 141
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 9.645,
+            "n": 40
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 9.645,
+            "n": 42
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 9.645,
+            "n": 8
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 10.645,
+            "n": 95
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 10.645,
+            "n": 25
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 10.645,
+            "n": 168
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 10.645,
+            "n": 108
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 10.645,
+            "n": 63
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 10.645,
+            "n": 36
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 10.645,
+            "n": 224
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 11.645,
+            "n": 297
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 11.645,
+            "n": 95
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 11.645,
+            "n": 149
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 11.645,
+            "n": 385
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 11.645,
+            "n": 36
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 11.645,
+            "n": 8
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 11.645,
+            "n": 30
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 11.645,
+            "n": 30
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 12.645,
+            "n": 36
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 12.645,
+            "n": 56
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 12.645,
+            "n": 30
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 12.645,
+            "n": 16
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 12.645,
+            "n": 249
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 12.645,
+            "n": 48
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 12.645,
+            "n": 52
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 12.645,
+            "n": 96
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 12.645,
+            "n": 72
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 12.645,
+            "n": 175
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 12.645,
+            "n": 13
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 13.645,
+            "n": 88
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 13.645,
+            "n": 72
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 13.645,
+            "n": 13
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 13.645,
+            "n": 63
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 13.645,
+            "n": 5
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 13.645,
+            "n": 194
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 13.645,
+            "n": 130
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 13.645,
+            "n": 38
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 14.645,
+            "n": 4
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 14.645,
+            "n": 52
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 14.645,
+            "n": 128
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 14.645,
+            "n": 251
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 14.645,
+            "n": 8
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 14.645,
+            "n": 60
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 15.645,
+            "n": 146
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 15.645,
+            "n": 95
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 15.645,
+            "n": 75
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 15.645,
+            "n": 201
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 15.645,
+            "n": 48
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 15.645,
+            "n": 65
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 15.645,
+            "n": 14
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 15.645,
+            "n": 24
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 15.645,
+            "n": 36
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 15.645,
+            "n": 68
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 16.645,
+            "n": 152
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 16.645,
+            "n": 65
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 16.645,
+            "n": 416
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 16.645,
+            "n": 78
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 16.645,
+            "n": 116
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 16.645,
+            "n": 30
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 16.645,
+            "n": 51
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 16.645,
+            "n": 132
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 17.645,
+            "n": 204
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 17.645,
+            "n": 245
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 17.645,
+            "n": 102
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 17.645,
+            "n": 64
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 17.645,
+            "n": 139
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 17.645,
+            "n": 104
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 17.645,
+            "n": 46
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 17.645,
+            "n": 36
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 17.645,
+            "n": 192
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 18.645,
+            "n": 267
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 18.645,
+            "n": 234
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 18.645,
+            "n": 48
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 18.645,
+            "n": 135
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 18.645,
+            "n": 94
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 18.645,
+            "n": 84
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 18.645,
+            "n": 30
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 18.645,
+            "n": 156
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 18.645,
+            "n": 133
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 18.645,
+            "n": 117
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 19.645,
+            "n": 116
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 19.645,
+            "n": 252
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 19.645,
+            "n": 175
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 19.645,
+            "n": 122
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 19.645,
+            "n": 252
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 19.645,
+            "n": 348
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 19.645,
+            "n": 232
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 19.645,
+            "n": 33
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 19.645,
+            "n": 73
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 19.645,
+            "n": 953
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 19.645,
+            "n": 140
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 20.645,
+            "n": 81
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 20.645,
+            "n": 188
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 20.645,
+            "n": 84
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 20.645,
+            "n": 170
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 20.645,
+            "n": 69
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 20.645,
+            "n": 188
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "WriteMessage",
+            "t": 20.645,
+            "n": 156
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 20.645,
+            "n": 199
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 20.645,
+            "n": 422
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 20.645,
+            "n": 292
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 20.645,
+            "n": 84
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 21.645,
+            "n": 234
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 21.645,
+            "n": 68
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "WriteMessage",
+            "t": 21.645,
+            "n": 52
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 21.645,
+            "n": 171
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 21.645,
+            "n": 167
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 21.645,
+            "n": 115
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 21.645,
+            "n": 60
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 21.645,
+            "n": 68
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 21.645,
+            "n": 42
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 21.645,
+            "n": 42
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 22.645,
+            "n": 576
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 22.645,
+            "n": 176
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 22.645,
+            "n": 389
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 22.645,
+            "n": 64
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 22.645,
+            "n": 216
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 22.645,
+            "n": 240
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 22.645,
+            "n": 224
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 22.645,
+            "n": 155
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 22.645,
+            "n": 95
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 22.645,
+            "n": 183
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 23.645,
+            "n": 138
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 23.645,
+            "n": 495
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 23.645,
+            "n": 414
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 23.645,
+            "n": 189
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 23.645,
+            "n": 382
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 23.645,
+            "n": 102
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 23.645,
+            "n": 135
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 23.645,
+            "n": 401
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 23.645,
+            "n": 327
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 24.645,
+            "n": 24
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 24.645,
+            "n": 291
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 24.645,
+            "n": 296
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 24.645,
+            "n": 252
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 24.645,
+            "n": 214
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 24.645,
+            "n": 136
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 24.645,
+            "n": 135
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 24.645,
+            "n": 167
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 24.645,
+            "n": 279
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 24.645,
+            "n": 155
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 25.645,
+            "n": 234
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 25.645,
+            "n": 197
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 25.645,
+            "n": 135
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 25.645,
+            "n": 275
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 25.645,
+            "n": 255
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 25.645,
+            "n": 387
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 25.645,
+            "n": 139
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 25.645,
+            "n": 109
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 25.645,
+            "n": 142
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 25.645,
+            "n": 218
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 26.645,
+            "n": 140
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 26.645,
+            "n": 460
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 26.645,
+            "n": 252
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 26.645,
+            "n": 249
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 26.645,
+            "n": 223
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 26.645,
+            "n": 287
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 26.645,
+            "n": 191
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 26.645,
+            "n": 155
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 26.645,
+            "n": 252
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 26.645,
+            "n": 314
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 27.645,
+            "n": 393
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 27.645,
+            "n": 388
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 27.645,
+            "n": 40
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 27.645,
+            "n": 42
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 27.645,
+            "n": 253
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 27.645,
+            "n": 186
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 27.645,
+            "n": 363
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 27.645,
+            "n": 304
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 27.645,
+            "n": 77
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 27.645,
+            "n": 449
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 28.645,
+            "n": 80
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 28.645,
+            "n": 322
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 28.645,
+            "n": 167
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 28.645,
+            "n": 118
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 28.645,
+            "n": 134
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 28.645,
+            "n": 222
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 28.645,
+            "n": 402
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 28.645,
+            "n": 122
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 29.645,
+            "n": 276
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 29.645,
+            "n": 270
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 29.645,
+            "n": 396
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 29.645,
+            "n": 80
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 29.645,
+            "n": 112
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 29.645,
+            "n": 74
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 29.645,
+            "n": 200
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 29.645,
+            "n": 102
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 29.645,
+            "n": 141
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 29.645,
+            "n": 298
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 30.645,
+            "n": 232
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 30.645,
+            "n": 192
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 30.645,
+            "n": 22
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 30.645,
+            "n": 58
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 30.645,
+            "n": 216
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 30.645,
+            "n": 182
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 30.645,
+            "n": 142
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 30.645,
+            "n": 267
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 30.645,
+            "n": 402
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 30.645,
+            "n": 269
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 31.645,
+            "n": 82
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 31.645,
+            "n": 178
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 31.645,
+            "n": 32
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 31.645,
+            "n": 87
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 31.645,
+            "n": 42
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 31.645,
+            "n": 126
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 31.645,
+            "n": 63
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 31.645,
+            "n": 361
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 31.645,
+            "n": 252
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 31.645,
+            "n": 383
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 32.645,
+            "n": 637
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 32.645,
+            "n": 895
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 32.645,
+            "n": 70
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 32.645,
+            "n": 72
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 32.645,
+            "n": 60
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 32.645,
+            "n": 37
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 32.645,
+            "n": 290
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 32.645,
+            "n": 798
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 33.645,
+            "n": 770
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 33.645,
+            "n": 363
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 33.645,
+            "n": 617
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 33.645,
+            "n": 55
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 33.645,
+            "n": 42
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "DeleteMessage",
+            "t": 33.645,
+            "n": 10
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-3",
+            "op": "ReadMessage",
+            "t": 33.645,
+            "n": 56
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 33.645,
+            "n": 415
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 33.645,
+            "n": 118
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 33.645,
+            "n": 14
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 34.645,
+            "n": 360
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 34.645,
+            "n": 256
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 34.645,
+            "n": 438
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 34.645,
+            "n": 30
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 34.645,
+            "n": 12
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 34.645,
+            "n": 364
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 34.645,
+            "n": 192
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 34.645,
+            "n": 499
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 35.645,
+            "n": 542
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 35.645,
+            "n": 19
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 35.645,
+            "n": 30
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 35.645,
+            "n": 47
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 35.645,
+            "n": 134
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 35.645,
+            "n": 547
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 35.645,
+            "n": 648
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 35.645,
+            "n": 192
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 36.645,
+            "n": 294
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 36.645,
+            "n": 761
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 36.645,
+            "n": 435
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 36.645,
+            "n": 61
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "ReadMessage",
+            "t": 36.645,
+            "n": 93
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 36.645,
+            "n": 246
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 36.645,
+            "n": 442
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 36.645,
+            "n": 346
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 37.645,
+            "n": 154
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 37.645,
+            "n": 506
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 37.645,
+            "n": 80
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-2",
+            "op": "DeleteMessage",
+            "t": 37.645,
+            "n": 63
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 37.645,
+            "n": 216
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 37.645,
+            "n": 549
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 37.645,
+            "n": 14
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 38.645,
+            "n": 510
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 38.645,
+            "n": 171
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 38.645,
+            "n": 718
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 38.645,
+            "n": 24
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 38.645,
+            "n": 218
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 38.645,
+            "n": 234
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 39.645,
+            "n": 508
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 39.645,
+            "n": 80
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 39.645,
+            "n": 153
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 39.645,
+            "n": 544
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 39.645,
+            "n": 490
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 40.645,
+            "n": 350
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 40.645,
+            "n": 547
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 40.645,
+            "n": 89
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 40.645,
+            "n": 293
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 40.645,
+            "n": 300
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 40.645,
+            "n": 485
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 41.645,
+            "n": 574
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 41.645,
+            "n": 392
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 41.645,
+            "n": 642
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 41.645,
+            "n": 285
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 41.645,
+            "n": 256
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 41.645,
+            "n": 13
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 42.645,
+            "n": 162
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 42.645,
+            "n": 37
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 42.645,
+            "n": 175
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 42.645,
+            "n": 135
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 42.645,
+            "n": 35
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 42.645,
+            "n": 386
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 43.645,
+            "n": 173
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 43.645,
+            "n": 168
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 43.645,
+            "n": 162
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 43.645,
+            "n": 475
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 43.645,
+            "n": 147
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 44.645,
+            "n": 204
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 44.645,
+            "n": 336
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 44.645,
+            "n": 359
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 44.645,
+            "n": 258
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 44.645,
+            "n": 555
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 44.645,
+            "n": 663
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 45.645,
+            "n": 366
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 45.645,
+            "n": 360
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 45.645,
+            "n": 117
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 45.645,
+            "n": 476
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 45.645,
+            "n": 230
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 45.645,
+            "n": 376
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 46.645,
+            "n": 184
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 46.645,
+            "n": 738
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 46.645,
+            "n": 234
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 46.645,
+            "n": 286
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 46.645,
+            "n": 35
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 46.645,
+            "n": 429
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 47.645,
+            "n": 270
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 47.645,
+            "n": 136
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 47.645,
+            "n": 262
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 47.645,
+            "n": 204
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 47.645,
+            "n": 105
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 47.645,
+            "n": 132
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 48.645,
+            "n": 721
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 48.645,
+            "n": 274
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 48.645,
+            "n": 446
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 48.645,
+            "n": 610
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 48.645,
+            "n": 213
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 48.645,
+            "n": 417
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 49.645,
+            "n": 72
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 49.645,
+            "n": 128
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 49.645,
+            "n": 196
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 49.645,
+            "n": 272
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 49.645,
+            "n": 246
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 50.645,
+            "n": 59
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 50.645,
+            "n": 179
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 50.645,
+            "n": 128
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 50.645,
+            "n": 140
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 50.645,
+            "n": 115
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 51.645,
+            "n": 268
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 51.645,
+            "n": 80
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 51.645,
+            "n": 125
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 51.645,
+            "n": 306
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 51.645,
+            "n": 122
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 52.645,
+            "n": 149
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 52.645,
+            "n": 241
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 52.645,
+            "n": 267
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 52.645,
+            "n": 471
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 52.645,
+            "n": 336
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 52.645,
+            "n": 172
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 53.645,
+            "n": 152
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 53.645,
+            "n": 390
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 53.645,
+            "n": 743
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 53.645,
+            "n": 314
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 53.645,
+            "n": 131
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 53.645,
+            "n": 125
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 54.645,
+            "n": 346
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 54.645,
+            "n": 193
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 54.645,
+            "n": 169
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 54.645,
+            "n": 136
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 54.645,
+            "n": 660
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 54.645,
+            "n": 327
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 55.645,
+            "n": 76
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 55.645,
+            "n": 133
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 55.645,
+            "n": 333
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 55.645,
+            "n": 97
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 55.645,
+            "n": 200
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 55.645,
+            "n": 377
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 56.645,
+            "n": 257
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 56.645,
+            "n": 380
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 56.645,
+            "n": 336
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 56.645,
+            "n": 412
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 57.645,
+            "n": 40
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 57.645,
+            "n": 125
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 57.645,
+            "n": 391
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 57.645,
+            "n": 130
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 57.645,
+            "n": 217
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 57.645,
+            "n": 528
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "WriteMessage",
+            "t": 58.645,
+            "n": 144
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 58.645,
+            "n": 30
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 58.645,
+            "n": 151
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 58.645,
+            "n": 216
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "WriteMessage",
+            "t": 58.645,
+            "n": 406
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 58.645,
+            "n": 356
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 59.645,
+            "n": 140
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 59.645,
+            "n": 27
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 59.645,
+            "n": 409
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 59.645,
+            "n": 247
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 60.645,
+            "n": 193
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 60.645,
+            "n": 230
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 61.645,
+            "n": 111
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 61.645,
+            "n": 167
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 62.645,
+            "n": 303
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 62.645,
+            "n": 441
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 62.645,
+            "n": 78
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 62.645,
+            "n": 65
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 63.645,
+            "n": 38
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "ReadMessage",
+            "t": 63.645,
+            "n": 20
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 63.645,
+            "n": 64
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 63.645,
+            "n": 74
+          },
+          {
+            "queue": "ember-bench-queues-burst-act-1",
+            "op": "DeleteMessage",
+            "t": 64.645,
+            "n": 20
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "DeleteMessage",
+            "t": 64.645,
+            "n": 122
+          },
+          {
+            "queue": "ember-bench-queues-burst-actions",
+            "op": "ReadMessage",
+            "t": 64.645,
+            "n": 107
+          }
+        ]
+      },
+      "analyticsEngine": [
+        {
+          "kind": "action",
+          "fn": "bench:work",
+          "status": "ok",
+          "code": "",
+          "part": 0,
+          "points": "30000",
+          "executions": 30000,
+          "messages": 0
+        },
+        {
+          "kind": "mutation",
+          "fn": "bench:enqueue",
+          "status": "ok",
+          "code": "",
+          "part": 0,
+          "points": "1000",
+          "executions": 1000,
+          "messages": 0
+        }
+      ]
+    },
+    "durableObjectsPerMinute": [
+      {
+        "minute": "2026-12-06T21:56:00Z",
+        "namespace": "Shard",
+        "rowsWritten": 3065,
+        "rowsRead": 1314
+      },
+      {
+        "minute": "2026-12-06T21:57:00Z",
+        "namespace": "Shard",
+        "rowsWritten": 140068,
+        "rowsRead": 282365
+      },
+      {
+        "minute": "2026-12-06T21:57:00Z",
+        "namespace": "System",
+        "rowsWritten": 8,
+        "rowsRead": 5
+      },
+      {
+        "minute": "2026-12-06T21:58:00Z",
+        "namespace": "Shard",
+        "rowsWritten": 104400,
+        "rowsRead": 228763
+      },
+      {
+        "minute": "2026-12-06T21:59:00Z",
+        "namespace": "Shard",
+        "rowsWritten": 75600,
+        "rowsRead": 304936
+      },
+      {
+        "minute": "2026-12-06T22:00:00Z",
+        "namespace": "Shard",
+        "rowsWritten": 143075,
+        "rowsRead": 283648
+      },
+      {
+        "minute": "2026-12-06T22:00:00Z",
+        "namespace": "System",
+        "rowsWritten": 0,
+        "rowsRead": 4
+      },
+      {
+        "minute": "2026-12-06T22:01:00Z",
+        "namespace": "Shard",
+        "rowsWritten": 97080,
+        "rowsRead": 217086
+      },
+      {
+        "minute": "2026-12-06T22:02:00Z",
+        "namespace": "Shard",
+        "rowsWritten": 133082,
+        "rowsRead": 412077
+      },
+      {
+        "minute": "2026-12-06T22:02:00Z",
+        "namespace": "System",
+        "rowsWritten": 0,
+        "rowsRead": 2
+      },
+      {
+        "minute": "2026-12-06T22:03:00Z",
+        "namespace": "Shard",
+        "rowsWritten": 101660,
+        "rowsRead": 204343
+      },
+      {
+        "minute": "2026-12-06T22:04:00Z",
+        "namespace": "Shard",
+        "rowsWritten": 172064,
+        "rowsRead": 290838
+      },
+      {
+        "minute": "2026-12-06T22:04:00Z",
+        "namespace": "System",
+        "rowsWritten": 0,
+        "rowsRead": 2
+      },
+      {
+        "minute": "2026-12-06T22:05:00Z",
+        "namespace": "Shard",
+        "rowsWritten": 398,
+        "rowsRead": 195065
+      },
+      {
+        "minute": "2026-12-06T22:06:00Z",
+        "namespace": "Shard",
+        "rowsWritten": 2,
+        "rowsRead": 126
+      },
+      {
+        "minute": "2026-12-06T22:06:00Z",
+        "namespace": "System",
+        "rowsWritten": 0,
+        "rowsRead": 2
+      }
+    ],
+    "durableObjectsTotal": {
+      "rowsWritten": 970502,
+      "rowsRead": 2420576,
+      "jobs": 90000,
+      "rowsWrittenPerJob": 10.78
+    }
+  },
+  "teardown": {
+    "log": [
+      "  detached ember-bench-queues-burst from queue ember-bench-queues-burst-act-1",
+      "  detached ember-bench-queues-burst from queue ember-bench-queues-burst-act-2",
+      "  detached ember-bench-queues-burst from queue ember-bench-queues-burst-act-3",
+      "  detached ember-bench-queues-burst from queue ember-bench-queues-burst-actions",
+      "  deleted worker ember-bench-queues-burst",
+      "  deleted queue ember-bench-queues-burst-act-1",
+      "  deleted queue ember-bench-queues-burst-act-2",
+      "  deleted queue ember-bench-queues-burst-act-3",
+      "  deleted queue ember-bench-queues-burst-actions"
+    ],
+    "result": {
+      "deleted": [
+        "worker ember-bench-queues-burst",
+        "queue ember-bench-queues-burst-act-1",
+        "queue ember-bench-queues-burst-act-2",
+        "queue ember-bench-queues-burst-act-3",
+        "queue ember-bench-queues-burst-actions"
+      ],
+      "warnings": [],
+      "kept": []
+    },
+    "workerSettingsAfter": "10007 (gone)",
+    "inventoryBefore": {
+      "totals": {
+        "workers": 28,
+        "queues": 10,
+        "r2Buckets": 9,
+        "d1": 6,
+        "doNamespaces": 19
+      },
+      "emberBench": {
+        "workers": [
+          "ember-bench-queues-burst"
+        ],
+        "queues": [
+          "ember-bench-queues-burst-act-1",
+          "ember-bench-queues-burst-act-2",
+          "ember-bench-queues-burst-act-3",
+          "ember-bench-queues-burst-actions"
+        ],
+        "r2Buckets": [],
+        "d1": [],
+        "doNamespaces": [
+          "ember-bench-queues-burst:ember-bench-queues-burst_System",
+          "ember-bench-queues-burst:ember-bench-queues-burst_Shard"
+        ]
+      }
+    },
+    "inventoryAfter": {
+      "totals": {
+        "workers": 27,
+        "queues": 6,
+        "r2Buckets": 9,
+        "d1": 6,
+        "doNamespaces": 17
+      },
+      "emberBench": {
+        "workers": [],
+        "queues": [],
+        "r2Buckets": [],
+        "d1": [],
+        "doNamespaces": []
+      }
+    },
+    "at": "2026-12-06T22:07:08.509Z"
+  }
+}
