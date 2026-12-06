@@ -562,6 +562,24 @@ describe("synthetic: config checks", () => {
     expect(() => synthetic(u, cfg({ kind: { weights: [1, 0] }, "kind.nope": { min: 3 } }))).toThrow(/fields\["kind\.nope"\]: no such field in a/);
   });
 
+  it("presence on a path optional in one union member and required in another is read by the optional one", () => {
+    const u = defineSchema({
+      tables: { a: defineTable({ kind: v.union(v.object({ type: v.literal("click"), x: v.number() }), v.object({ type: v.literal("view"), x: v.optional(v.number()) })) }) },
+    });
+    const cfg = (f: Record<string, FieldSpec>) => ({ seed: 3, tenants: { count: 1, shard: "x" }, tables: { a: { rows: 400, fields: f } } });
+    const rows = all(synthetic(u, cfg({ "kind.x": { presence: 0 } })).rows({ check: true })).map((r) => r.doc.kind as { type: string; x?: number });
+    // The required member always has it; the optional one takes presence 0.
+    expect(rows.filter((k) => k.type === "click").every((k) => typeof k.x === "number")).toBe(true);
+    expect(rows.filter((k) => k.type === "view").every((k) => !("x" in k))).toBe(true);
+    expect(rows.some((k) => k.type === "click") && rows.some((k) => k.type === "view")).toBe(true);
+    // Only the member where it is required is generated: refused, as on a plain required field.
+    expect(() => synthetic(u, cfg({ kind: { weights: [1, 0] }, "kind.x": { presence: 0.5 } }))).toThrow(/fields\["kind\.x"\]\.presence: kind\.x is required/);
+    const both = defineSchema({
+      tables: { a: defineTable({ kind: v.union(v.object({ type: v.literal("click"), x: v.number() }), v.object({ type: v.literal("view"), x: v.string() })) }) },
+    });
+    expect(() => synthetic(both, cfg({ "kind.x": { presence: 0.5 } }))).toThrow(/fields\["kind\.x"\]\.presence: kind\.x is required/);
+  });
+
   it("dependsOn puts a table after the tables its overrides reference", () => {
     const s = defineSchema({ tables: { a: defineTable({ link: v.string() }), b: defineTable({ n: v.number() }) } });
     const cfg = (dependsOn?: readonly "b"[]): SyntheticConfig<typeof s> => ({

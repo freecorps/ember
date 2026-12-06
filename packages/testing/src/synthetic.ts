@@ -52,7 +52,10 @@ export type CountSpec = number | { min: number; max: number } | { values: readon
  * path that matches no field. `presence` and `values` (with its `weights`) apply to every type.
  */
 export interface FieldSpec {
-  /** Optional fields: the probability the field is present (default: the config's `presence`, else 0.5). */
+  /**
+   * Optional fields: the probability the field is present (default: the config's `presence`, else 0.5). Refused on a
+   * path that is required everywhere it is generated; on a path a union member makes optional, that member reads it.
+   */
   presence?: number;
   /**
    * Numbers and int64: the value range (inclusive). Strings, bytes and `v.any()`: the length (with `.email()`,
@@ -832,10 +835,10 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
       if (k === shardPath || shardPath?.startsWith(`${k}.`)) fail(`tables.${plan.name}.overrides.${k}: ${k === shardPath ? "is" : "holds"} the shard field, which the generator fills with the tenant key`);
       if (k === linkPath) fail(`tables.${plan.name}.overrides.${k}: is the children field, which the generator fills with the parent's id`);
     }
-    const ctx: CompileCtx = { plan, spec, where, shardPath, neverGenerated: new Set() };
+    const ctx: CompileCtx = { plan, spec, where, shardPath, neverGenerated: new Set(), optionalAt: new Map() };
     for (const [name, fs] of Object.entries(tm.document.fields)) {
       const s = spec(name);
-      if (!fs.optional) refusePresence(s, name, where(name));
+      noteOptional(ctx, name, fs.optional);
       const presence = fs.optional ? this.presenceOf(s, where(name)) : 1;
       const fp: FieldPlan = { name, hash: hashString(name), role: "gen", optional: fs.optional, presence };
       if (shardPath === name || linkPath === name) {
@@ -860,6 +863,10 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
     }
     for (const path of Object.keys(specs)) {
       if (!used.has(path)) fail(ctx.neverGenerated.has(path) ? `${where(path)}: the union member is never generated (weight 0)` : `${where(path)}: no such field in ${plan.name}`);
+    }
+    // `presence` is refused only on a path required in every compiled union member: a member where it is optional reads it.
+    for (const [path, optional] of ctx.optionalAt) {
+      if (!optional) refusePresence(spec(path), path, where(path));
     }
   }
 
@@ -1098,7 +1105,7 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
         continue;
       }
       const s = ctx.spec(path);
-      if (!fs.optional) refusePresence(s, path, ctx.where(path));
+      noteOptional(ctx, path, fs.optional);
       let presence = fs.optional ? this.presenceOf(s, ctx.where(path)) : 1;
       if (fs.optional && s.presence === undefined && s.values === undefined && this.unfillable(fs.shape)) presence = 0;
       if (presence === 0) this.checkKeys(fs.shape, s, ctx.where(path));
@@ -1170,7 +1177,13 @@ type CompileCtx = {
   shardPath: string | undefined;
   /** Paths only inside union members of weight 0 (never compiled). */
   neverGenerated: Set<string>;
+  /** Every compiled field path: whether it is optional in at least one place (union members share paths). */
+  optionalAt: Map<string, boolean>;
 };
+
+function noteOptional(ctx: CompileCtx, path: string, optional: boolean): void {
+  ctx.optionalAt.set(path, ctx.optionalAt.get(path) === true || optional);
+}
 
 /** `presence` on a field that is always there would be ignored: refused. */
 function refusePresence(s: FieldSpec, path: string, where: string): void {
