@@ -1,15 +1,23 @@
 // `bun run lint:singletons` (PLAN D16, #221): every stub of a singleton Durable Object (`global:main`, System, Auth)
 // in packages/*/src is made by the helpers that count its RPCs: `singletonStub` / `shardStub` in
-// packages/runtime/src/stubs.ts, and `authStub` in packages/auth/src/stub.ts (through the runtime's hook). It fails on
-//   - a Durable Object id by name (`idFromName`) anywhere else: `idFromName("system")`, `idFromName("auth")`,
-//     `idFromName(instance)` (another DO namespace by name would get its own reviewed entry in NAMED_ID_FILES);
+// packages/runtime/src/stubs.ts, and `authStub` in packages/auth/src/stub.ts (through the runtime's hook). The files
+// are parsed with the TypeScript compiler (comments, strings and template literals are never mistaken for code), and
+// the check fails on
+//   - a Durable Object id or stub by name or by id string anywhere but NAMED_ID_FILES: `idFromName(…)`,
+//     `getByName(…)`, `idFromString(…)`, in any call form (`ns.x(…)`, `ns?.x(…)`, `ns["x"](…)`). A singleton goes
+//     through the helpers; another named Durable Object needs a reviewed NAMED_ID_FILES entry;
+//   - any read of the `SHARD`, `SYSTEM` or `AUTH` binding outside the helpers (`env.SYSTEM`, `env?.AUTH`,
+//     `env["SHARD"]`, `const { SYSTEM } = env`): aliasing the namespace (`const ns = env.SYSTEM`) is caught where it is
+//     read. The binding names are configurable for auth (`binding`), and stay a string the helpers resolve;
 //   - `shardStub(…, REPLICATED_SOURCE)` or `shardStub(…, "global:main")` outside stubs.ts (use `singletonStub(env,
 //     "global", manifest)`);
-//   - a direct `SYSTEM` / `AUTH` namespace `.get(…)` outside the helpers;
-// and checks that `SHARD_ENTRY_POINTS` (packages/runtime/src/shard.ts) lists exactly the Shard's public async
-// methods, so each one runs in a counting scope.
+// and checks that `SHARD_ENTRY_POINTS` (packages/runtime/src/shard.ts) lists exactly the Shard's public methods (RPC
+// exposes every one that is not `private`/`#private`/`static`), so each one runs in a counting scope; a public
+// function-valued field (an arrow property) is refused: it lives on the instance, where `scopeEntryPoints` cannot wrap
+// it.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
+import ts from "typescript";
 
 export interface Violation {
   file: string;
@@ -17,95 +25,129 @@ export interface Violation {
   message: string;
 }
 
-/** Files allowed to make Durable Object ids by name: the counting helpers. */
+/** Files allowed to make Durable Object ids by name or id string: the counting helpers. */
 export const NAMED_ID_FILES: Record<string, string> = {
   "packages/runtime/src/stubs.ts": "shardStub / singletonStub: the runtime's counting helpers",
   "packages/auth/src/stub.ts": "authStub: the Auth DO's stub, through the runtime's counting hook",
 };
+/** Files allowed to read the SHARD / SYSTEM / AUTH bindings: the helpers. */
+export const BINDING_FILES: Record<string, string> = {
+  "packages/runtime/src/stubs.ts": "the runtime's stub helpers (shardStub, singletonStub, hasSystemBinding)",
+};
 const STUBS_FILE = "packages/runtime/src/stubs.ts";
 export const SHARD_FILE = "packages/runtime/src/shard.ts";
 
-/** The text with comments blanked (strings kept: the rules read their literals). Newlines are kept for line numbers. */
-export function stripComments(text: string): string {
-  let out = "";
-  let i = 0;
-  while (i < text.length) {
-    const c = text[i]!;
-    const n = text[i + 1];
-    if (c === "/" && n === "/") {
-      while (i < text.length && text[i] !== "\n") i++;
-    } else if (c === "/" && n === "*") {
-      i += 2;
-      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) out += text[i++] === "\n" ? "\n" : "";
-      i += 2;
-    } else if (c === '"' || c === "'" || c === "`") {
-      const start = i++;
-      while (i < text.length && text[i] !== c) i += text[i] === "\\" ? 2 : 1;
-      out += text.slice(start, ++i);
-    } else {
-      out += c;
-      i++;
-    }
-  }
-  return out;
+const ID_METHODS = new Set(["idFromName", "getByName", "idFromString"]);
+const BINDINGS = new Set(["SHARD", "SYSTEM", "AUTH"]);
+/** Arguments that name a singleton instance: the message then points at the helper to use. */
+const SINGLETON_ARG = /^(["'`](system|auth|global:main)["'`]|REPLICATED_SOURCE|.*\binstance\b.*)$/;
+
+function parse(path: string, text: string): ts.SourceFile {
+  const kind = path.endsWith(".tsx") ? ts.ScriptKind.TSX : path.endsWith(".js") || path.endsWith(".mjs") ? ts.ScriptKind.JS : ts.ScriptKind.TS;
+  return ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, kind);
 }
 
-const lineOf = (text: string, index: number) => text.slice(0, index).split("\n").length;
-
-/** The argument text of the call whose `(` is at `open` (balanced parentheses). */
-function callArgs(text: string, open: number): string {
-  let depth = 0;
-  for (let i = open; i < text.length; i++) {
-    if (text[i] === "(") depth++;
-    else if (text[i] === ")" && --depth === 0) return text.slice(open + 1, i);
-  }
-  return text.slice(open + 1);
+/** The property name of `a.b`, `a?.b` or `a["b"]` (a string literal key), else null. */
+function accessedName(node: ts.Node): string | null {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text;
+  if (ts.isElementAccessExpression(node) && (ts.isStringLiteral(node.argumentExpression) || ts.isNoSubstitutionTemplateLiteral(node.argumentExpression))) return node.argumentExpression.text;
+  return null;
 }
 
 /** Violations of the stub rules in one file (`path` relative to the repo root). */
 export function checkFile(path: string, text: string): Violation[] {
-  const code = stripComments(text);
+  const sf = parse(path, text);
   const out: Violation[] = [];
-  const add = (index: number, message: string) => out.push({ file: path, line: lineOf(code, index), message });
-  if (!(path in NAMED_ID_FILES)) {
-    for (const m of code.matchAll(/\bidFromName\s*\(/g)) {
-      add(m.index, `a Durable Object id by name, idFromName(${callArgs(code, m.index + m[0].length - 1).trim()}): singletons go through singletonStub (packages/runtime/src/stubs.ts) or authStub (packages/auth/src/stub.ts)`);
+  const add = (node: ts.Node, message: string) => out.push({ file: path, line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1, message });
+  const namedOk = path in NAMED_ID_FILES;
+  const bindingOk = path in BINDING_FILES;
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const name = accessedName(callee) ?? (ts.isIdentifier(callee) ? callee.text : null);
+      if (!namedOk && name && ID_METHODS.has(name)) {
+        const args = node.arguments.map((a) => a.getText(sf)).join(", ");
+        // `ns.idFromName(…)`, or a bare `idFromName(…)` (the method destructured or bound first).
+        const receiver = ts.isIdentifier(callee) ? null : (callee as ts.PropertyAccessExpression | ts.ElementAccessExpression).expression;
+        const singleton = SINGLETON_ARG.test(args.trim()) || (receiver !== null && BINDINGS.has(accessedName(receiver) ?? ""));
+        add(
+          node,
+          singleton
+            ? `a singleton Durable Object id, ${name}(${args}): singletons go through singletonStub (packages/runtime/src/stubs.ts) or authStub (packages/auth/src/stub.ts)`
+            : `a Durable Object id by name or id string, ${name}(${args}): a singleton (global:main, System, Auth) goes through singletonStub / authStub; another named Durable Object needs a reviewed NAMED_ID_FILES entry in scripts/check-singletons.ts`,
+        );
+      }
+      if (path !== STUBS_FILE && ts.isIdentifier(callee) && callee.text === "shardStub") {
+        const args = node.arguments.map((a) => a.getText(sf));
+        if (args.some((a) => /^REPLICATED_SOURCE$|^["'`]global:main["'`]$/.test(a.trim()))) add(node, `shardStub(${args.join(", ")}) makes a global:main stub outside stubs.ts: use singletonStub(env, "global", manifest)`);
+      }
     }
-    for (const m of code.matchAll(/\b(SYSTEM|AUTH)\s*(\]|\))?\s*\.\s*get\s*\(/g)) {
-      add(m.index, `a direct ${m[1]} Durable Object stub: use singletonStub(env, "${m[1] === "SYSTEM" ? "system" : "auth"}")`);
+    if (!bindingOk && (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))) {
+      const name = accessedName(node);
+      if (name && BINDINGS.has(name)) add(node, `reads the ${name} Durable Object binding: ${name === "SHARD" ? "use shardStub / singletonStub(env, \"global\", manifest)" : name === "SYSTEM" ? 'use singletonStub(env, "system") (hasSystemBinding to test for it)' : 'use singletonStub(env, "auth") or authStub'} (packages/runtime/src/stubs.ts)`);
     }
-  }
-  if (path !== STUBS_FILE) {
-    for (const m of code.matchAll(/\bshardStub\s*\(/g)) {
-      const args = callArgs(code, m.index + m[0].length - 1);
-      if (/\bREPLICATED_SOURCE\b|["'`]global:main["'`]/.test(args)) add(m.index, `shardStub(${args.trim()}) makes a global:main stub outside stubs.ts: use singletonStub(env, "global", manifest)`);
+    if (!bindingOk && ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
+      const key = node.propertyName ?? node.name;
+      const name = ts.isIdentifier(key) || ts.isStringLiteral(key) ? key.text : null;
+      if (name && BINDINGS.has(name)) add(node, `destructures the ${name} Durable Object binding: singleton stubs come from packages/runtime/src/stubs.ts`);
     }
-  }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
   return out;
 }
 
-/** The Shard's public async methods (not `private`), from shard.ts. */
-export function publicAsyncMethods(shardSource: string): string[] {
-  const code = stripComments(shardSource);
-  const start = code.search(/export class Shard\b/);
-  if (start < 0) return [];
-  return [...code.slice(start).matchAll(/^ {2}(?:override )?async ([A-Za-z_$][\w$]*)\s*\(/gm)].map((m) => m[1]!);
+const hasModifier = (node: ts.Node, kind: ts.SyntaxKind) => (ts.canHaveModifiers(node) ? (ts.getModifiers(node) ?? []).some((m) => m.kind === kind) : false);
+
+/** The Shard class's public members: its RPC-reachable methods and the function-valued fields it must not have. */
+export function shardMembers(shardSource: string): { methods: string[]; fields: string[] } | null {
+  const sf = parse(SHARD_FILE, shardSource);
+  const cls = sf.statements.find((s): s is ts.ClassDeclaration => ts.isClassDeclaration(s) && s.name?.text === "Shard");
+  if (!cls) return null;
+  const methods: string[] = [];
+  const fields: string[] = [];
+  for (const m of cls.members) {
+    if (!m.name || ts.isPrivateIdentifier(m.name) || hasModifier(m, ts.SyntaxKind.PrivateKeyword) || hasModifier(m, ts.SyntaxKind.StaticKeyword)) continue;
+    const name = ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) ? m.name.text : null;
+    if (!name) continue;
+    if (ts.isMethodDeclaration(m)) {
+      if (!methods.includes(name)) methods.push(name);
+    } else if (ts.isPropertyDeclaration(m) && m.initializer && (ts.isArrowFunction(m.initializer) || ts.isFunctionExpression(m.initializer))) fields.push(name);
+  }
+  return { methods, fields };
+}
+
+/** The Shard's public methods (not `private`, `#private` or `static`), from shard.ts. */
+export function publicMethods(shardSource: string): string[] {
+  return shardMembers(shardSource)?.methods ?? [];
 }
 
 /** The names in `SHARD_ENTRY_POINTS = [...]`, from shard.ts. */
 export function listedEntryPoints(shardSource: string): string[] | null {
-  const m = /export const SHARD_ENTRY_POINTS = \[([\s\S]*?)\]/.exec(stripComments(shardSource));
-  return m ? [...m[1]!.matchAll(/["']([^"']+)["']/g)].map((x) => x[1]!) : null;
+  const sf = parse(SHARD_FILE, shardSource);
+  for (const s of sf.statements) {
+    if (!ts.isVariableStatement(s)) continue;
+    for (const d of s.declarationList.declarations) {
+      if (!ts.isIdentifier(d.name) || d.name.text !== "SHARD_ENTRY_POINTS" || !d.initializer) continue;
+      let e: ts.Expression = d.initializer;
+      while (ts.isSatisfiesExpression(e) || ts.isAsExpression(e) || ts.isParenthesizedExpression(e)) e = e.expression;
+      if (!ts.isArrayLiteralExpression(e)) return null;
+      return e.elements.filter((x): x is ts.StringLiteral => ts.isStringLiteral(x)).map((x) => x.text);
+    }
+  }
+  return null;
 }
 
-/** `SHARD_ENTRY_POINTS` against the Shard's public async methods. */
+/** `SHARD_ENTRY_POINTS` against the Shard's public methods. */
 export function checkEntryPoints(shardSource: string): Violation[] {
   const listed = listedEntryPoints(shardSource);
   if (!listed) return [{ file: SHARD_FILE, line: 1, message: "SHARD_ENTRY_POINTS not found: every Shard entry point must run in a singleton-counting scope" }];
-  const methods = publicAsyncMethods(shardSource);
+  const members = shardMembers(shardSource);
+  if (!members) return [{ file: SHARD_FILE, line: 1, message: "class Shard not found" }];
   const out: Violation[] = [];
-  for (const m of methods) if (!listed.includes(m)) out.push({ file: SHARD_FILE, line: 1, message: `Shard.${m} is a public async method missing from SHARD_ENTRY_POINTS (its calls would not be counted per operation)` });
-  for (const l of listed) if (!methods.includes(l)) out.push({ file: SHARD_FILE, line: 1, message: `SHARD_ENTRY_POINTS lists ${l}, which is not a public async method of Shard` });
+  for (const m of members.methods) if (!listed.includes(m)) out.push({ file: SHARD_FILE, line: 1, message: `Shard.${m} is a public method missing from SHARD_ENTRY_POINTS (its calls would not be counted per operation)` });
+  for (const f of members.fields) out.push({ file: SHARD_FILE, line: 1, message: `Shard.${f} is a public function-valued field: make it a method (listed in SHARD_ENTRY_POINTS) or private; a field cannot run in a counting scope` });
+  for (const l of listed) if (!members.methods.includes(l)) out.push({ file: SHARD_FILE, line: 1, message: `SHARD_ENTRY_POINTS lists ${l}, which is not a public method of Shard` });
   return out;
 }
 

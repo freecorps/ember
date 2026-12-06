@@ -1,27 +1,59 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { checkEntryPoints, checkFile, checkRepo, listedEntryPoints, publicAsyncMethods, SHARD_FILE } from "./check-singletons.ts";
+import { checkEntryPoints, checkFile, checkRepo, listedEntryPoints, publicMethods, SHARD_FILE, shardMembers } from "./check-singletons.ts";
 
 const root = join(import.meta.dir, "..");
 const messages = (path: string, text: string) => checkFile(path, text).map((v) => v.message);
+const shard = readFileSync(join(root, SHARD_FILE), "utf8");
 
 describe("check-singletons", () => {
   test("the repo passes: every singleton stub goes through the counting helpers", () => {
     expect(checkRepo(root)).toEqual([]);
   });
 
-  test("rejects a direct System DO stub (idFromName(\"system\"), SYSTEM.get)", () => {
+  test("rejects a direct System DO stub (idFromName(\"system\"), env.SYSTEM)", () => {
     const v = messages("packages/runtime/src/worker.ts", `const s = env.SYSTEM.get(env.SYSTEM.idFromName("system"));`);
-    expect(v).toHaveLength(2);
-    expect(v.join("\n")).toContain(`idFromName("system")`);
-    expect(v.join("\n")).toContain(`singletonStub(env, "system")`);
+    expect(v.filter((m) => m.includes(`idFromName("system")`) && m.includes("singletonStub"))).toHaveLength(1);
+    expect(v.filter((m) => m.includes("reads the SYSTEM Durable Object binding") && m.includes(`singletonStub(env, "system")`))).toHaveLength(2);
   });
 
-  test("rejects an Auth DO stub made outside authStub (idFromName(\"auth\"), idFromName(instance), AUTH.get)", () => {
+  test("rejects an Auth DO stub made outside authStub (idFromName(\"auth\"), idFromName(instance), env.AUTH)", () => {
     expect(messages("packages/runtime/src/auth-outbox.ts", `return ns.get(ns.idFromName("auth"));`)).toHaveLength(1);
-    expect(messages("packages/auth/src/worker.ts", `const stub = ns.get(ns.idFromName(instance));`)[0]).toContain("idFromName(instance)");
+    expect(messages("packages/auth/src/worker.ts", `const stub = ns.get(ns.idFromName(instance));`)[0]).toContain("idFromName(instance): singletons go through");
     expect(messages("packages/auth/src/lazy.ts", `env.AUTH.get(id)`)[0]).toContain(`singletonStub(env, "auth")`);
+  });
+
+  test("every way to an id or a stub by name or id string (getByName, idFromString, ?., brackets, a bare destructured method)", () => {
+    const one = (code: string, expected: string) => {
+      const v = messages("packages/runtime/src/x.ts", code);
+      expect(v, code).toHaveLength(1);
+      expect(v[0], code).toContain(expected);
+    };
+    // A named stub without an id (newer workerd), on an alias of the namespace: the call, not the binding read.
+    one(`ns.getByName("system").state()`, `getByName("system"): singletons go through`);
+    one(`ns?.getByName(name)`, "getByName(name): a singleton (global:main, System, Auth) goes through singletonStub / authStub; another named Durable Object needs a reviewed NAMED_ID_FILES entry");
+    one(`ns.idFromName?.("auth")`, `idFromName("auth")`);
+    one(`ns["idFromName"]("system")`, `idFromName("system")`);
+    one(`ns?.["getByName"](shard)`, "getByName(shard)");
+    one(`stub = ns.get(ns.idFromString(hex))`, "idFromString(hex)");
+    one(`const { idFromName } = ns; idFromName("system")`, `idFromName("system")`);
+    // Another named Durable Object (not a singleton): told to add a reviewed entry.
+    one(`env.ROOMS.idFromName(room)`, "needs a reviewed NAMED_ID_FILES entry");
+  });
+
+  test("any read of the SHARD, SYSTEM or AUTH binding outside the helpers (dot, ?., brackets, destructuring, aliases)", () => {
+    const reads = (code: string) => messages("packages/runtime/src/x.ts", code).filter((m) => /(reads|destructures) the (SHARD|SYSTEM|AUTH) Durable Object binding/.test(m));
+    expect(reads(`const ns = env.SYSTEM; ns.get(id)`)).toHaveLength(1);
+    expect(reads(`env?.SYSTEM?.get(id)`)).toHaveLength(1);
+    expect(reads(`env["SYSTEM"].get(id)`)).toHaveLength(1);
+    expect(reads("env[`AUTH`].get(id)")).toHaveLength(1);
+    expect(reads(`this.env.SHARD.get(env.SHARD.idFromString(x))`)).toHaveLength(2);
+    expect(reads(`if (!deps.env.SYSTEM) return;`)).toHaveLength(1);
+    expect(reads(`const { SYSTEM: sys, AUTH } = env;`)).toHaveLength(2);
+    expect(reads(`const { "SHARD": s } = env;`)).toHaveLength(1);
+    // Names that only mention the bindings: strings, types, declarations.
+    expect(messages("packages/cli/src/build.ts", `const DO = [{ className: "Shard", binding: "SHARD" }]; type E = { SYSTEM: DurableObjectNamespace }; const b = opts.binding ?? "AUTH";`)).toEqual([]);
   });
 
   test("rejects a global:main stub made with shardStub outside stubs.ts", () => {
@@ -31,26 +63,52 @@ describe("check-singletons", () => {
     expect(messages("packages/runtime/src/actions.ts", `shardStub(env, manifest, shard)`)).toEqual([]);
   });
 
-  test("the helpers themselves, comments and strings that only mention the calls pass", () => {
-    expect(messages("packages/runtime/src/stubs.ts", `ns.get(ns.idFromName("system")); shardStub(env, m, REPLICATED_SOURCE);`)).toEqual([]);
+  test("the helpers themselves, comments, strings and template literals that only mention the calls pass", () => {
+    expect(messages("packages/runtime/src/stubs.ts", `env.SYSTEM.get(env.SYSTEM.idFromName("system")); shardStub(env, m, REPLICATED_SOURCE);`)).toEqual([]);
     expect(messages("packages/auth/src/stub.ts", `ns.get(ns.idFromName(instance))`)).toEqual([]);
     expect(messages("packages/runtime/src/x.ts", `// env.SYSTEM.get(env.SYSTEM.idFromName("system"))\n/* shardStub(env, m, REPLICATED_SOURCE) */\nconst s = "idFromName";`)).toEqual([]);
+    // A template literal with a nested template and a "//" inside: the code after it is still read as code.
+    expect(messages("packages/runtime/src/x.ts", "const u = `${a ? `b` : \"c\"}//x`; env.SYSTEM.get(id);")).toHaveLength(1);
+    expect(messages("packages/runtime/src/x.ts", "const u = `${'`'} env.SYSTEM.get(id) ${\"`\"}`;")).toEqual([]);
   });
 
   test("reports the line of the call", () => {
     expect(checkFile("packages/x/src/a.ts", `const a = 1;\n// idFromName("x")\nns.idFromName("system");`)[0]!.line).toBe(3);
   });
 
-  test("SHARD_ENTRY_POINTS lists exactly the Shard's public async methods", () => {
-    const shard = readFileSync(join(root, SHARD_FILE), "utf8");
+  test("SHARD_ENTRY_POINTS lists exactly the Shard's public methods", () => {
     const listed = listedEntryPoints(shard);
     expect(listed).not.toBeNull();
-    expect([...listed!].sort()).toEqual(publicAsyncMethods(shard).sort());
+    expect([...listed!].sort()).toEqual(publicMethods(shard).sort());
     expect(listed).toEqual(expect.arrayContaining(["query", "mutation", "fetch", "alarm", "webSocketMessage"]));
     // A new public method missing from the list, or a listed one that is gone, fails.
     const added = shard.replace("export class Shard ", "export class Shard {\n  async brandNew(): Promise<void> {}\n}\nclass Unused ");
     expect(checkEntryPoints(added).map((v) => v.message).join("\n")).toContain("Shard.brandNew");
     const gone = shard.replace(/^ {2}async queryBatch\(/m, "  private async queryBatch(");
     expect(checkEntryPoints(gone).map((v) => v.message).join("\n")).toContain("lists queryBatch");
+  });
+
+  test("method shapes, read from the TypeScript AST: generic, public, non-async, arrow fields, private and static", () => {
+    const cls = `export class Shard extends DurableObject {
+  constructor(ctx: DurableObjectState, env: Env) { super(ctx, env); }
+  async plain(): Promise<void> {}
+  async generic<T extends object>(x: T): Promise<T> { return x; }
+  public async pub(): Promise<number> { return 1; }
+  promised(): Promise<number> { return Promise.resolve(1); }
+  sync(): number { return 1; }
+  override async alarm(): Promise<void> {}
+  arrow = async (): Promise<void> => {};
+  protected prot(): void {}
+  private async hidden(): Promise<void> {}
+  #secret(): void {}
+  static make(): void {}
+  private helper = () => 1;
+  readonly data = 1;
+}
+export const SHARD_ENTRY_POINTS = ["plain", "generic", "pub", "promised", "sync", "alarm", "prot"] as const satisfies readonly string[];`;
+    expect(shardMembers(cls)).toEqual({ methods: ["plain", "generic", "pub", "promised", "sync", "alarm", "prot"], fields: ["arrow"] });
+    expect(checkEntryPoints(cls).map((v) => v.message)).toEqual(["Shard.arrow is a public function-valued field: make it a method (listed in SHARD_ENTRY_POINTS) or private; a field cannot run in a counting scope"]);
+    // A list naming a field (not a prototype method) is refused too: scopeEntryPoints would throw at load.
+    expect(checkEntryPoints(cls.replace(`"prot"]`, `"prot", "arrow"]`)).map((v) => v.message)).toContain("SHARD_ENTRY_POINTS lists arrow, which is not a public method of Shard");
   });
 });
