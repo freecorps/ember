@@ -103,8 +103,9 @@ describe("partitionOf", () => {
     expect([0, 1, 2, 3, 4, 5, 6, 7].map((i) => partitionOf(`user:${i}`, 4))).toEqual([0, 1, 2, 3, 4, 5, 6, 7].map((i) => stableHash(`user:${i}`) % 4));
   });
 
-  test("p ≤ 1 or not an integer: partition 0", () => {
-    for (const p of [1, 0, -3, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) expect(partitionOf("user:alice", p)).toBe(0);
+  test("p = 1: partition 0; p not an integer ≥ 1: RangeError (callers sanitize P, a bad one is never one partition)", () => {
+    for (const s of ["user:alice", "global:main", ""]) expect(partitionOf(s, 1)).toBe(0);
+    for (const p of [0, -3, 2.5, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) expect(() => partitionOf("user:alice", p), String(p)).toThrow(RangeError);
   });
 
   test("distribution: 100k shard names over 2..32 partitions, each count within 4.5 binomial σ of an even share", () => {

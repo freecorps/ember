@@ -17,7 +17,9 @@ import {
   internalMutationGeneric,
   matchRoute,
   mutationGeneric,
+  PARTITION_QUEUE_BINDING,
   queryGeneric,
+  RESERVED_QUEUE_BINDING,
   resolveReference,
   v,
   type AppDefinition,
@@ -510,6 +512,14 @@ describe("component hooks (crons, queues, email)", () => {
       expect(() => composeApp({ schema, functions: {}, app: defineApp().use(q) }), name).toThrow(new RegExp(`binding name ${name} is reserved`));
       const b = defineComponent({ name: "b", functions: {}, bindings: () => [{ type: "analytics_engine", name, dataset: "ds" }] });
       expect(() => composeApp({ schema, functions: {}, app: defineApp().use(b) }), name).toThrow(new RegExp(`binding name ${name} is reserved`));
+    }
+    // One naming rule, exported for the CLI: the reserved names include partition 0, the partition names do not.
+    for (const name of ["EMBER_ACTIONS", "EMBER_INDEXING", "EMBER_ACTIONS_1", "EMBER_INDEXING_31"]) expect(RESERVED_QUEUE_BINDING.test(name), name).toBe(true);
+    for (const name of ["EMBER_ACTIONS_1", "EMBER_INDEXING_31"]) expect(PARTITION_QUEUE_BINDING.test(name), name).toBe(true);
+    for (const name of ["EMBER_ACTIONS", "EMBER_INDEXING"]) expect(PARTITION_QUEUE_BINDING.test(name), name).toBe(false);
+    for (const name of ["EMBER_ACTIONS_LOG", "EMBER_ACTIONS_", "EMBER_FILES", "MY_EMBER_ACTIONS", "EMBER_ACTIONS_1X"]) {
+      expect(RESERVED_QUEUE_BINDING.test(name), name).toBe(false);
+      expect(PARTITION_QUEUE_BINDING.test(name), name).toBe(false);
     }
     const fine = defineComponent({ name: "fine", functions: {}, queues: { q: { binding: "EMBER_ACTIONS_LOG", handler } } });
     expect(composeApp({ schema, functions: {}, app: defineApp().use(fine) }).queues[0]!.binding).toBe("EMBER_ACTIONS_LOG");

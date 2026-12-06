@@ -100,10 +100,11 @@ export function stableHash(s: string): number {
 }
 
 /**
- * The partition (0..p-1) a shard's queue messages go to: `stableHash(shard) mod p`. `p` below 1 or not an integer
- * counts as 1 (everything in partition 0).
+ * The partition (0..p-1) a shard's queue messages go to: `stableHash(shard) mod p` (0 for `p` = 1, without hashing).
+ * Throws a `RangeError` when `p` is not an integer ≥ 1: callers sanitize P first (the runtime reads anything else in
+ * `EMBER_QUEUE_PARTITIONS` as 1), so a bad P never silently becomes one partition.
  */
 export function partitionOf(shard: string, p: number): number {
-  if (!Number.isInteger(p) || p <= 1) return 0;
-  return stableHash(shard) % p;
+  if (!Number.isInteger(p) || p < 1) throw new RangeError(`partitionOf: p must be an integer >= 1, got ${String(p)}`);
+  return p === 1 ? 0 : stableHash(shard) % p;
 }
