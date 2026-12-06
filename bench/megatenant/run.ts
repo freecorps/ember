@@ -3,18 +3,23 @@
 //
 //   bun --conditions=@freecorps/ember-source run bench/megatenant/run.ts     (or `bun run bench` here)
 //
-// Environment (defaults): SCALE=0.001 MODES=mega,spread RUNS=3 TENANTS=16 SEED=233 IDS_END=<start of today, UTC, ms>
+// `bun run bench` makes one pass of both modes (RUNS=1, about 3.5 min on an Apple M3); the baseline in
+// docs/PERFORMANCE.md is `RUNS=3 bun run bench` (about 10.5 min there).
+//
+// Environment (defaults): SCALE=0.001 MODES=mega,spread RUNS=1 TENANTS=16 SEED=233 IDS_END=<start of today, UTC, ms>
 // MIX_MS=30000 MIX_RATES=150,75,40,20 (create,post,list,dashboard per second) STEP_RATES=100,200,400,800 STEP_MS=10000
 // SUBSCRIBERS=50 WATCHERS_PER_BOARD=5 MAX_IN_FLIGHT=256 SPOT_CHECKS=10 KEEP_STATE=1 (keep the DO files).
 // A malformed value is an error. Run it alone, under the machine's heavy lock (AGENTS.md: `mkdir /tmp/ember-heavy.lock`
-// and your shell's pid in it): it refuses to start while another process holds that lock. It exits non-zero when any
-// run is not valid (an error, a patch not delivered, a shard restarted), after writing the evidence anyway.
-// Absolute paths are scrubbed from the output.
+// and your shell's pid in it): it refuses to start while a process that is not one of its ancestors holds that lock,
+// and warns when nobody holds it. A run that throws is recorded as not valid and the next one starts. It exits
+// non-zero when any run is not valid (an error, a patch not delivered, a socket opened in a measured window, a shard
+// restarted, a thrown run), after writing the evidence anyway. Absolute paths are scrubbed from the output.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BENCH_DIR, DEFAULT_MIX_RATES, DEFAULT_STEP_RATES, runHarness, type HarnessResult, type MixRates } from "./harness.ts";
+import { collectRuns } from "./runs.ts";
 import { DEFAULT_SEED, idsEndFor, type Mode } from "./shape.ts";
 import { spread, type Latency } from "./stats.ts";
 
@@ -48,9 +53,9 @@ function list(k: string, d: number[], o: { min?: number } = {}): number[] {
 }
 
 const scale = num("SCALE", 0.001, { min: 1e-7, max: 1 });
-const modes = (env.MODES ?? "mega,spread").split(",").map((s) => s.trim());
+const modes = (env.MODES ?? "mega,spread").split(",").map((s) => s.trim()) as Mode[];
 for (const m of modes) if (m !== "mega" && m !== "spread") fail(`MODES: ${JSON.stringify(m)} is not mega or spread`);
-const runs = num("RUNS", 3, { int: true, min: 1 });
+const runs = num("RUNS", 1, { int: true, min: 1 });
 const rates = list("MIX_RATES", Object.values(DEFAULT_MIX_RATES), { min: 0.001 });
 if (rates.length !== 4) fail("MIX_RATES: expected 4 rates (create,post,list,dashboard)");
 const mixRates: MixRates = { create: rates[0]!, post: rates[1]!, list: rates[2]!, dashboard: rates[3]! };
@@ -111,24 +116,31 @@ const git = (...a: string[]) => {
   }
 };
 const commit = git("rev-parse", "HEAD");
-const dirty = git("status", "--porcelain", "--", ".").length > 0;
+// Uncommitted changes anywhere in the code a run executes (packages/ and bench/; this run's own evidence excluded).
+const root = git("rev-parse", "--show-toplevel");
+const dirtyPaths = (() => {
+  try {
+    const out = execFileSync("git", ["status", "--porcelain", "--", "packages", "bench", ":(exclude)bench/megatenant/evidence"], { cwd: root, encoding: "utf8" });
+    return out.split("\n").filter(Boolean).map((l) => l.slice(3));
+  } catch {
+    return ["unknown (git status failed)"];
+  }
+})();
+const dirty = dirtyPaths.length > 0;
 const command = `bun --conditions=@freecorps/ember-source run bench/megatenant/run.ts`;
 const ENV_KEYS = ["SCALE", "MODES", "RUNS", "TENANTS", "SEED", "IDS_END", "MIX_MS", "MIX_RATES", "STEP_RATES", "STEP_MS", "SUBSCRIBERS", "WATCHERS_PER_BOARD", "MAX_IN_FLIGHT", "SPOT_CHECKS", "KEEP_STATE"];
 const envSet = Object.fromEntries(ENV_KEYS.filter((k) => env[k] !== undefined).map((k) => [k, env[k]]));
 
-const results: Record<string, HarnessResult[]> = {};
 const t0 = performance.now();
-for (let run = 1; run <= runs; run++) {
-  for (const mode of modes as Mode[]) {
-    log(`==> run ${run}/${runs}, ${mode}`);
-    (results[mode] ??= []).push(await runHarness({ ...options, mode, log }));
-    const r = results[mode]!.at(-1)!;
-    log(`<== run ${run}/${runs}, ${mode}: ${r.valid ? "valid" : `NOT VALID: ${r.invalid.join("; ")}`}`);
-  }
-}
+// A run that throws (a failed spot check, a subscriber timeout, ...) is recorded as not valid, and the next one starts.
+const { results, failed, valid } = await collectRuns<HarnessResult>(modes, runs, (mode) => runHarness({ ...options, mode, log }), log, (e) =>
+  scrub(String((e as Error)?.stack ?? e))
+    .split("\n")
+    .slice(0, 4)
+    .join(" | "),
+);
 const totalSeconds = Math.round((performance.now() - t0) / 1000);
 const all = Object.values(results).flat();
-const valid = all.every((r) => r.valid);
 
 // ---------------------------------------------------------------- summary: median (min–max) over runs
 
@@ -145,7 +157,7 @@ const summaryRows: Array<[string, Pick]> = [
   ["import rows/s (closed loop, `loadWindow` batches in flight)", (r) => r.import.rowsPerSecond],
   ["import batch p50 ms (500 docs)", (r) => p(r.import.batchMs, "p50")],
   ["import batch p99 ms", (r) => p(r.import.batchMs, "p99")],
-  ["import server CPU µs/row", (r) => r.import.serverCpuUsPerRow],
+  ["import: process CPU ÷ rows, µs (includes background)", (r) => r.import.processCpuUsPerRow],
   ["import DO rows written per doc", (r) => r.import.doRowsWrittenPerDoc],
   ["DO size MiB (status)", (r) => (r.import.databaseBytes === null ? null : r.import.databaseBytes / 2 ** 20)],
   ["SQLite files MiB (on disk)", (r) => r.import.sqliteFileBytes / 2 ** 20],
@@ -169,6 +181,7 @@ summaryRows.push(
   ["mix: patches delivered / expected", (r) => (r.mix.subscribers.expected ? r.mix.subscribers.delivered / r.mix.subscribers.expected : null)],
   ["mix: server CPU %", (r) => r.mix.serverCpuPct],
   ["mix: client CPU %", (r) => r.mix.clientCpuPct],
+  ["idle (polling only, no load): server CPU %", (r) => r.idle.serverCpuPct],
 );
 options.stepRates.forEach((rate, i) => {
   summaryRows.push(
@@ -176,28 +189,35 @@ options.stepRates.forEach((rate, i) => {
     [`step ${rate}/s: p50 ms (open loop)`, (r) => (r.steps[i] ? p(r.steps[i]!.ms, "p50") : null)],
     [`step ${rate}/s: p99 ms (open loop)`, (r) => (r.steps[i] ? p(r.steps[i]!.ms, "p99") : null)],
     [`step ${rate}/s: saturated runs`, (r) => (r.steps[i] ? Number(r.steps[i]!.saturated) : null)],
-    [`step ${rate}/s: server CPU µs/create`, (r) => r.steps[i]?.serverCpuUsPerOp],
+    [`step ${rate}/s: server CPU µs/create, net of idle`, (r) => r.steps[i]?.netCpuUsPerOp],
+    [`step ${rate}/s: marginal server CPU µs per extra create (from the step below)`, (r) => r.steps[i]?.marginalCpuUsPerOp],
+    [`step ${rate}/s: process CPU ÷ creates, µs (includes background)`, (r) => r.steps[i]?.processCpuUsPerOp],
+    [`step ${rate}/s: server CPU %`, (r) => r.steps[i]?.serverCpuPct],
     [`step ${rate}/s: DO rows written/create`, (r) => r.steps[i]?.rowsWrittenPerOp],
     [`step ${rate}/s: creates per write batch`, (r) => r.steps[i]?.createsPerBatch],
   );
 });
 const summary = Object.fromEntries(modes.map((m) => [m, Object.fromEntries(summaryRows.map(([name, pick]) => [name, spread((results[m] ?? []).map(pick))]))]));
 
-const first = all[0]!;
+const first = all[0];
+const notValid = [...all.filter((r) => !r.valid), ...failed].map((r) => `${r.mode}: ${r.invalid.join("; ")}`);
+const machine = first
+  ? `${first.machine.cpu} (${first.machine.cpus} cores, ${first.machine.memGiB} GiB), ${first.machine.os}, ${first.machine.runtime}, workerd ${first.machine.workerd}, Miniflare ${first.machine.miniflare}; load before each run ${all.map((r) => r.machine.loadavgBefore[0]).join(", ")}`
+  : "no run finished";
 const md: string[] = [
   `# Megatenant harness (#233), local, SCALE ${scale}`,
   "",
-  `${valid ? "All runs valid." : `**NOT VALID**: ${all.filter((r) => !r.valid).map((r) => `${r.mode}: ${r.invalid.join("; ")}`).join(" / ")}`} ${runs} run${runs > 1 ? "s" : ""} per mode, cells are the median (min–max) over the runs.`,
+  `${valid ? "All runs valid." : `**NOT VALID**: ${notValid.join(" / ")}`} ${runs} run${runs > 1 ? "s" : ""} per mode, cells are the median (min–max) over the runs that finished${failed.length ? ` (${failed.length} threw)` : ""}.`,
   "",
-  `Commit \`${commit.slice(0, 10)}\`${dirty ? " (uncommitted changes in bench/megatenant)" : ""}, ${new Date().toISOString().slice(0, 10)}; ${first.machine.cpu} (${first.machine.cpus} cores, ${first.machine.memGiB} GiB), ${first.machine.os}, ${first.machine.runtime}, workerd ${first.machine.workerd}, Miniflare ${first.machine.miniflare}; load before each run ${all.map((r) => r.machine.loadavgBefore[0]).join(", ")}. Seed ${options.seed}, ids end ${new Date(options.idsEnd).toISOString()}. Whole run: ${totalSeconds} s.`,
+  `Commit \`${commit.slice(0, 10)}\`${dirty ? ` (uncommitted changes: ${dirtyPaths.slice(0, 10).join(", ")}${dirtyPaths.length > 10 ? ", ..." : ""})` : ""}, ${new Date().toISOString().slice(0, 10)}; ${machine}. Seed ${options.seed}, ids end ${new Date(options.idsEnd).toISOString()}. Whole run: ${totalSeconds} s.`,
   "",
   `Command: \`${Object.entries(envSet).map(([k, v]) => `${k}=${v} `).join("")}${command}\``,
   "",
-  "| | " + modes.map((m) => `${m} (${results[m]![0]!.tenants} shard${results[m]![0]!.tenants > 1 ? "s" : ""})`).join(" | ") + " |",
+  "| | " + modes.map((m) => `${m} (${results[m]?.[0]?.tenants ?? "?"} shard${(results[m]?.[0]?.tenants ?? 2) > 1 ? "s" : ""})`).join(" | ") + " |",
   "|---|" + modes.map(() => "---|").join(""),
-  ...summaryRows.map(([name, pick]) => `| ${name} | ${modes.map((m) => cell(results[m]!, pick)).join(" | ")} |`),
+  ...summaryRows.map(([name, pick]) => `| ${name} | ${modes.map((m) => cell(results[m] ?? [], pick)).join(" | ")} |`),
   "",
-  "Open loop: requests arrive at the target rate whatever the server does, and latency runs from each request's intended send time (a slow server delays the schedule and the delay counts). A step is saturated when it achieved under 95 % of its target, left requests unsent, sent them over 100 ms late at p99, or its median request waited over 100 ms (the server queued the arrivals); `saturatedBy` in the JSON says which. Raw numbers (every run, engine counters by SQL statement kind, error latencies, send lag): `megatenant.json`; log: `megatenant.txt`.",
+  "Open loop: requests arrive at the target rate whatever the server does, and latency runs from each request's intended send time (a slow server delays the schedule and the delay counts). A step is saturated when it achieved under 95 % of its target, left requests unsent, sent them over 100 ms late at p99, its median request waited over 100 ms (the server queued the arrivals), its p50 was over 5 × the lowest step's, or the p50 of its last third was over 2 × its first third's; `saturatedBy` in the JSON says which. Server CPU per create is net of an idle window (the same counter polling, no load, one step long): (window CPU − idle rate × window time) ÷ creates; the marginal figure is the rise in CPU rate over the rise in create rate from the step below. Raw numbers (every run, engine counters by SQL statement kind, error latencies, send lag, sockets opened per window): `megatenant.json`; log: `megatenant.txt`.",
   "",
 ];
 mkdirSync(evidence, { recursive: true });
@@ -205,6 +225,7 @@ const out = {
   valid,
   commit,
   dirty,
+  dirtyPaths,
   date: new Date().toISOString(),
   command,
   env: envSet,
@@ -213,6 +234,7 @@ const out = {
   totalSeconds,
   summary,
   results,
+  failed,
 };
 writeFileSync(join(evidence, "megatenant.json"), scrub(JSON.stringify(out, null, 2)) + "\n");
 writeFileSync(join(evidence, "megatenant.md"), scrub(md.join("\n")));
