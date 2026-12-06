@@ -10,6 +10,7 @@
   "ignore": [
     "docs/**",
     "examples/**",
+    "bench/**",
     "apps/example-expo/**",
     "packages/cli/test/fixtures/**"
   ],

@@ -6,7 +6,8 @@
   "workspaces": [
     "packages/*",
     "apps/*",
-    "examples/*"
+    "examples/*",
+    "bench/*"
   ],
   "scripts": {
     "build": "bun scripts/build.ts",

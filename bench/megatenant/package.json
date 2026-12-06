@@ -1,0 +1,23 @@
+{
+  "name": "@freecorps/ember-bench-megatenant",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Megatenant scale harness (#233): a synthetic B2B org at SCALE (default 1/1000) on Miniflare/workerd with on-disk DO SQLite.",
+  "scripts": {
+    "bench": "bun --conditions=@freecorps/ember-source run run.ts",
+    "codegen": "ember codegen",
+    "test": "ember codegen && tsgo -p tsconfig.json && vitest run"
+  },
+  "dependencies": {
+    "@freecorps/ember-server": "workspace:*",
+    "@freecorps/ember-values": "workspace:*"
+  },
+  "devDependencies": {
+    "@freecorps/ember-cli": "workspace:*",
+    "@freecorps/ember-client": "workspace:*",
+    "@freecorps/ember-runtime": "workspace:*",
+    "@freecorps/ember-testing": "workspace:*"
+  }
+}
