@@ -55,7 +55,7 @@ function fakeAnalytics(): typeof fetch {
     else if (sql.includes("toStartOfInterval")) data = Array.from({ length: 12 }, (_, i) => ({ t: at(i), calls: 10 + i * 3, errors: i % 4 === 0 ? 2 : 0, p50: 3 + (i % 3), p95: 12 + i, rows_read: 40 + i * 5, rows_written: i }));
     else if (sql.includes("blob7 AS code")) data = [{ t: at(11), code: "MessageTooLong", shard: "org:acme", kind: "mutation", ms: 4.2 }];
     else if (sql.includes("blob8 AS shard")) data = [{ shard: "org:acme", calls: 300, errors: 3, rows_read: 900, rows_written: 40 }];
-    else data = [{ project: "chat", env: "prod", fn: "messages:send", kind: "mutation", timing: "rpc", calls: 120, errors: 6, p50: 4, p95: 18, rows_read: 240, rows_written: 120, bytes_out: 9000 }];
+    else data = [{ project: "chat", env: "prod", fn: "messages:send", kind: "mutation", timing: "rpc", calls: 120, errors: 6, p50: 4, p95: 18, rows_read: 240, rows_written: 120, bytes_out: 9000, singleton_global: 2, singleton_system: 1 }];
     return new Response(JSON.stringify({ data, rows: data.length }));
   }) as typeof fetch;
 }
@@ -640,6 +640,9 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     try {
       const { page, problems, close } = await open("#/p/chat/prod/health");
       await page.getByText("Needs attention").waitFor();
+      // PLAN D16: 3 singleton RPCs over 120 operations.
+      await page.locator(".stat", { hasText: "Singleton RPCs / 1k ops" }).getByText("25", { exact: true }).waitFor();
+      await page.locator(".stat", { hasText: "Singleton RPCs / 1k ops" }).getByText("global:main 2 · System 1 · Auth 0").waitFor();
       await page.keyboard.press("e");
       await expect.poll(() => page.url()).toMatch(/\/cost$/);
       await page.getByRole("note").getByText("Estimate, not a bill").waitFor();

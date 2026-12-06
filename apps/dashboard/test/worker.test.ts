@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { functionStatsSql, limitWarnings, parseFunctionStats } from "../src/metrics-sql.ts";
+import { functionStatsSql, limitWarnings, parseFunctionStats, singletonRpcsPer1k } from "../src/metrics-sql.ts";
 import { limitWarnings as engineLimitWarnings } from "../../../packages/server/src/limits.ts";
 import { clearCapabilities, createDashboard, handleApi, verifyAccessJwt, type DashboardEnv } from "../src/worker.ts";
 import { registry } from "./helpers.ts";
@@ -122,7 +122,7 @@ describe("dashboard API", () => {
     expect((await get("/api/functions?project=chat&env=prod", env, auth, fetchImpl)).status).toBe(412);
     Object.assign(env, { CF_API_TOKEN: "cf", CF_ACCOUNT_ID: "acc", METRICS_DATASET: "ember_spike_metrics" });
     const r = (await (await get("/api/functions?project=chat&env=prod&hours=6", env, auth, fetchImpl)).json()) as any;
-    expect(r.functions).toEqual([{ project: "chat", env: "prod", fn: "m:send", kind: "mutation", timing: "rpc", calls: 10, errors: 1, errorRate: 0.1, p50: 2, p95: 9, rowsRead: 50, rowsWritten: 20, avgRowsRead: 5, bytesOut: 400, documentsRead: 0, limitPeaks: { rowsRead: 0, documentsRead: 0, rowsWritten: 0 } }]);
+    expect(r.functions).toEqual([{ project: "chat", env: "prod", fn: "m:send", kind: "mutation", timing: "rpc", calls: 10, errors: 1, errorRate: 0.1, p50: 2, p95: 9, rowsRead: 50, rowsWritten: 20, avgRowsRead: 5, bytesOut: 400, documentsRead: 0, limitPeaks: { rowsRead: 0, documentsRead: 0, rowsWritten: 0 }, singletonRpcs: { global: 0, system: 0, auth: 0 } }]);
     expect(body).toContain("FROM ember_spike_metrics");
     expect(body).toContain("blob1 = 'chat' AND blob2 = 'prod' AND index1 = 'chat/prod'");
     expect(body).toContain("INTERVAL '6' HOUR");
@@ -156,6 +156,19 @@ describe("dashboard API", () => {
     expect(limitWarnings(row!.limitPeaks).map((w) => w.counter)).toEqual(["documentsRead"]);
     // A copy (this module has no dependencies): the same text as @freecorps/ember-server's.
     for (const x of [{ rowsRead: 0.7 }, { documentsRead: 0.95, rowsWritten: 1 }, { rowsWritten: 0.8 }, { documentsRead: 0.5 }]) expect(limitWarnings(x)).toEqual(engineLimitWarnings(x));
+  });
+
+  it("singleton RPCs (PLAN D16): SUM of double10..12 per function, and the Health screen's rate per 1k operations", () => {
+    const sql = functionStatsSql({ dataset: "ember_metrics" });
+    expect(sql).toContain("SUM(double10 * _sample_interval * double5) AS singleton_global");
+    expect(sql).toContain("SUM(double11 * _sample_interval * double5) AS singleton_system");
+    expect(sql).toContain("SUM(double12 * _sample_interval * double5) AS singleton_auth");
+    const rows = parseFunctionStats({ data: [{ fn: "q:list", calls: 1500, singleton_global: 3 }, { fn: "m:send", calls: 500, singleton_system: 1, singleton_auth: 2 }] });
+    expect(rows.map((r) => r.singletonRpcs)).toEqual([{ global: 3, system: 0, auth: 0 }, { global: 0, system: 1, auth: 2 }]);
+    expect(singletonRpcsPer1k(rows)).toEqual({ per1k: 3, global: 3, system: 1, auth: 2 });
+    // Rows of an older dashboard Worker have none; no calls, no rate.
+    expect(singletonRpcsPer1k([{ calls: 10 }])).toEqual({ per1k: 0, global: 0, system: 0, auth: 0 });
+    expect(singletonRpcsPer1k([])).toBeNull();
   });
 
   it("SQL builder refuses injection in names", () => {

@@ -30,6 +30,33 @@ export interface FunctionStats {
   documentsRead: number;
   /** Highest fraction of each per-transaction limit one call used in the window (0..1; see `limitWarnings`). */
   limitPeaks: LimitPeaks;
+  /**
+   * RPCs to the singleton Durable Objects made by its calls (double10..12, PLAN D16): `global:main`, System, Auth. 0 in
+   * steady state; 0 on points written before the runtime counted them.
+   */
+  singletonRpcs: SingletonRpcs;
+}
+
+export interface SingletonRpcs {
+  global: number;
+  system: number;
+  auth: number;
+}
+
+/**
+ * Singleton RPCs per 1,000 operations over the given function rows (the Health screen's figure), with the total by
+ * singleton; null without calls. Rows of an older dashboard Worker (no `singletonRpcs`) count as 0.
+ */
+export function singletonRpcsPer1k(rows: ReadonlyArray<{ calls: number; singletonRpcs?: SingletonRpcs }>): ({ per1k: number } & SingletonRpcs) | null {
+  let calls = 0;
+  const t: SingletonRpcs = { global: 0, system: 0, auth: 0 };
+  for (const r of rows) {
+    calls += r.calls;
+    t.global += r.singletonRpcs?.global ?? 0;
+    t.system += r.singletonRpcs?.system ?? 0;
+    t.auth += r.singletonRpcs?.auth ?? 0;
+  }
+  return calls > 0 ? { per1k: ((t.global + t.system + t.auth) * 1000) / calls, ...t } : null;
 }
 
 export type LimitCounter = "rowsRead" | "documentsRead" | "rowsWritten";
@@ -85,7 +112,10 @@ export function functionStatsSql(o: { dataset: string; project?: string; env?: s
     `  SUM(double6 * ${w}) AS docs_read,`,
     "  MAX(double7) AS peak_rows_read,",
     "  MAX(double8) AS peak_docs_read,",
-    "  MAX(double9) AS peak_rows_written",
+    "  MAX(double9) AS peak_rows_written,",
+    `  SUM(double10 * ${w}) AS singleton_global,`,
+    `  SUM(double11 * ${w}) AS singleton_system,`,
+    `  SUM(double12 * ${w}) AS singleton_auth`,
     `FROM ${o.dataset}`,
     `WHERE ${where.join(" AND ")}`,
     "GROUP BY project, env, fn, kind, timing",
@@ -147,6 +177,7 @@ export function parseFunctionStats(body: { data?: Array<Record<string, unknown>>
       bytesOut: Number(r.bytes_out) || 0,
       documentsRead: Number(r.docs_read) || 0,
       limitPeaks: { rowsRead: Number(r.peak_rows_read) || 0, documentsRead: Number(r.peak_docs_read) || 0, rowsWritten: Number(r.peak_rows_written) || 0 },
+      singletonRpcs: { global: Number(r.singleton_global) || 0, system: Number(r.singleton_system) || 0, auth: Number(r.singleton_auth) || 0 },
     };
   });
 }

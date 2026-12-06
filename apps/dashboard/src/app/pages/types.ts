@@ -18,6 +18,8 @@ export interface FunctionRow {
   documentsRead?: number;
   /** Highest fraction of each limit one call used (absent from older dashboards' Workers). */
   limitPeaks?: { rowsRead: number; documentsRead: number; rowsWritten: number };
+  /** RPCs to the singleton DOs (`global:main`, System, Auth) its calls made (absent from older dashboards' Workers). */
+  singletonRpcs?: { global: number; system: number; auth: number };
 }
 
 export interface ShardRow {
