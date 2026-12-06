@@ -862,12 +862,11 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
 
     async scheduled(controller, env, ctx) {
       const crons = resolvedCrons(config);
-      const system = crons.length ? singletonStub(env, "system") : null;
-      if (!system) return;
+      if (!crons.length || !env.SYSTEM) return;
       // The trigger (`cronTriggers`: the minutes some cron may match, plus their heartbeat, or every minute) may tick more
       // often than needed; `System` is woken only on a minute some cron matches (plus a catch-up heartbeat).
       if (!cronWakeDue(crons, controller.scheduledTime, CRON_HEARTBEAT_MINUTES)) return;
-      ctx.waitUntil(system.tick(controller.scheduledTime));
+      ctx.waitUntil(singletonStub(env, "system")!.tick(controller.scheduledTime));
     },
 
     async queue(batch, env) {
