@@ -57,10 +57,21 @@ export interface AuthStubOptions {
   instance?: string;
 }
 
+/** A Durable Object namespace, or null when `v` is not one (absent, a plain var, another kind of binding). */
+function namespaceOf(v: unknown): DurableObjectNamespace | null {
+  const ns = v as { get?: unknown; idFromName?: unknown } | null | undefined;
+  return ns && typeof ns.get === "function" && typeof ns.idFromName === "function" ? (v as DurableObjectNamespace) : null;
+}
+
+/** Whether the Worker has the System DO's binding (no stub made, nothing counted). */
+export function hasSystemBinding(env: EmberEnv): boolean {
+  return namespaceOf(env.SYSTEM) !== null;
+}
+
 /**
  * The one way to a singleton Durable Object (PLAN D16, `scripts/check-singletons.ts`): `global:main`, the System DO
  * (crons, restore journal) or the Auth DO. Every RPC through the stub is counted (singletons.ts). null when the
- * Worker has no such binding (System, Auth).
+ * Worker has no such binding, or the name is bound to something that is not a Durable Object namespace (System, Auth).
  */
 export function singletonStub(env: EmberEnv, kind: "global", manifest: Pick<SchemaManifest, "shards">): DurableObjectStub<Shard>;
 export function singletonStub(env: EmberEnv, kind: "system"): DurableObjectStub<System> | null;
@@ -68,10 +79,10 @@ export function singletonStub<T extends object = DurableObjectStub>(env: EmberEn
 export function singletonStub(env: EmberEnv, kind: "global" | "system" | "auth", o?: Pick<SchemaManifest, "shards"> | AuthStubOptions): object | null {
   if (kind === "global") return shardStub(env, o as Pick<SchemaManifest, "shards">, REPLICATED_SOURCE);
   if (kind === "system") {
-    const ns = env.SYSTEM;
+    const ns = namespaceOf(env.SYSTEM);
     return ns ? countedStub(ns.get(ns.idFromName("system")) as unknown as DurableObjectStub<System>, "system") : null;
   }
   const a = (o ?? {}) as AuthStubOptions;
-  const ns = env[a.binding ?? "AUTH"] as DurableObjectNamespace | undefined;
+  const ns = namespaceOf(env[a.binding ?? "AUTH"]);
   return ns ? countedStub(ns.get(ns.idFromName(a.instance ?? "auth")), "auth") : null;
 }

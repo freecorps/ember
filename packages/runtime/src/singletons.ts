@@ -3,20 +3,30 @@
 // `test/singleton-guard.test.ts` holds the runtime to it and `scripts/check-singletons.ts` keeps every singleton stub
 // behind `singletonStub` / `shardStub` (stubs.ts), which hand out the counting stubs made here.
 //
-// - Counting: a singleton stub is a Proxy whose methods (RPC calls, `fetch`) increment the counters before the call;
-//   creating a stub counts nothing, and everything else (`id`, `name`, symbols such as `Symbol.dispose`) passes
-//   through untouched. The RPC promise the stub returns is returned as is (promise pipelining keeps working).
+// - Counting: a singleton stub is a Proxy whose RPC methods (and `fetch`) increment the counters when called. Creating
+//   a stub or reading a property counts nothing: a method comes back as a Proxy over the stub's own property, whose
+//   `apply` counts, so property access and promise pipelining (`stub.method.prop`) reach the real stub untouched.
+//   Names that are not RPCs (`then`, `toJSON`, `dup`, `Object.prototype`'s: `toString`, `valueOf`, `constructor`, ...)
+//   and symbols (`Symbol.dispose`) are passed through as they are. The RPC promise is returned as is.
 // - Per operation: one AsyncLocalStorage scope per entry point, opened by the Worker (each `fetch`, each queue
-//   message, `scheduled`) and by the Shard (each RPC method, WebSocket event and alarm turn: `scopeEntryPoints`).
-//   `recordExecution` (metrics.ts) takes the scope's counts into the execution data point; a shard's reply carries
-//   them back to the Worker that records the point (`CallMetrics.singletons`). Scopes open only when metrics are on
-//   (`metricsEnabled`: EMBER_METRICS or EMBER_TRACE): with no data point to fill, the hot path pays nothing (no
-//   AsyncLocalStorage `run` or lookup), and the isolate totals still count every call.
-// - AsyncLocalStorage needs `nodejs_compat` or `nodejs_als` (`ember deploy` and `ember dev` add `nodejs_als` when
-//   neither is set). Without them (the runtime embedded in a foreign Worker), nothing fails: the per-operation counts
-//   are off and only the isolate totals count.
-// - `@freecorps/ember-auth` does not depend on the runtime: it wraps its Auth DO stub through the hook published at
-//   `globalThis[Symbol.for("ember.singletonStub")]` (`installSingletonHook`); absent, its stubs are not counted.
+//   message, `scheduled`, `email`) and by the Shard (each RPC method, WebSocket event and alarm turn:
+//   `scopeEntryPoints`). Scopes open only when metrics are on (`metricsEnabled`: EMBER_METRICS or EMBER_TRACE): with
+//   no data point to fill, the hot path pays nothing (no AsyncLocalStorage `run` or lookup), and the isolate totals
+//   still count every call.
+// - Attribution (best effort; the isolate totals are exact): `recordExecution` (metrics.ts) takes the scope's counts
+//   into the next data point written in that scope, so each counted call lands in at most one point. A shard's reply
+//   carries the counts of its side back to the Worker that records the `rpc` point (`CallMetrics.singletons`); a
+//   mutation queued for a group commit keeps its own scope (shard.ts `Pending`) and takes that scope's counts into its
+//   reply or commit point, never those of the event that happened to flush the batch. Where several points share one
+//   scope (an action's `runQuery`/`runMutation` calls in the Worker, the items of one `queryBatch`), the first point
+//   written after a call takes it. Calls made where no point is written (admin endpoints, the Cron Trigger's `System.tick`, background
+//   `waitUntil` work such as the daily catalog re-registration) are in the isolate totals only (`singletonTotals`).
+// - AsyncLocalStorage needs `nodejs_compat` (or `nodejs_compat_v2`) or `nodejs_als` (`ember deploy` and `ember dev`
+//   add `nodejs_als` when none is set). Without them (the runtime embedded in a foreign Worker), nothing fails: the
+//   per-operation counts are off and only the isolate totals count.
+// - `@freecorps/ember-auth` does not depend on the runtime: it counts its Auth DO calls through the hook published at
+//   `globalThis[Symbol.for("ember.singletonStub")]` (`installSingletonHook`): `(kind, method) => void`, count only. The
+//   hook never sees the stub or the call's arguments, and cannot replace either: auth wraps its stub itself.
 
 export type SingletonKind = "global" | "system" | "auth";
 
@@ -34,16 +44,17 @@ interface Als<T> {
 type AlsModule = { AsyncLocalStorage?: new () => Als<SingletonCounts> };
 
 let als: Als<SingletonCounts> | null = null;
-let loading = false;
+/** The dynamic import of `node:async_hooks` while it is under way (`nodejs_als` without `nodejs_compat`), else null. */
+let alsLoading: Promise<void> | null = null;
 
 /**
  * Loads AsyncLocalStorage without a static `node:` import (a Worker without `nodejs_compat`/`nodejs_als` could not
- * load the runtime then): `process.getBuiltinModule` where it exists (`nodejs_compat`), else a dynamic import, which
- * settles before the isolate's first event (`nodejs_als`) or fails quietly (neither flag).
+ * load the runtime then): `process.getBuiltinModule` where it exists (`nodejs_compat`), else a dynamic import
+ * (`nodejs_als`), which fails quietly without either flag. The Worker's entry points wait for that import
+ * (`singletonScopesReady`) before opening their first scope; in workerd it settles before the isolate's first event
+ * anyway (packages/cli/test/runtime-flags.test.ts asks first thing).
  */
 function loadAls(): void {
-  if (als || loading) return;
-  loading = true;
   try {
     const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
     const m = proc?.getBuiltinModule?.("node:async_hooks") as AlsModule | undefined;
@@ -56,18 +67,27 @@ function loadAls(): void {
   }
   // A variable specifier: a bundler without Node builtins (a foreign Worker's) leaves it alone.
   const specifier = "node:async_hooks";
-  import(/* @vite-ignore */ specifier).then(
-    (m: AlsModule) => {
-      if (!als && m.AsyncLocalStorage) als = new m.AsyncLocalStorage();
-    },
-    () => undefined,
-  );
+  alsLoading = import(/* @vite-ignore */ specifier)
+    .then(
+      (m: AlsModule) => {
+        if (!als && m.AsyncLocalStorage) als = new m.AsyncLocalStorage();
+      },
+      () => undefined,
+    )
+    .then(() => {
+      alsLoading = null;
+    });
 }
 loadAls();
 
 /** Whether per-operation counting works in this isolate (AsyncLocalStorage loaded). */
 export function singletonScopesAvailable(): boolean {
   return als !== null;
+}
+
+/** null once AsyncLocalStorage is settled (loaded or unavailable); else the import to wait for. */
+export function singletonScopesReady(): Promise<void> | null {
+  return alsLoading;
 }
 
 /** Whether a scope was ever opened in this isolate (until then `takeSingletonCounts` makes no lookup). */
@@ -86,22 +106,40 @@ export function singletonScope<R>(fn: () => R, fresh = false, on = true): R {
 }
 
 const totals: SingletonCounts = { global: 0, system: 0, auth: 0 };
-const RECENT_MAX = 64;
+/** Calls counted since the isolate started (the index of the next one): `singletonTotals().seen`. */
+let seen = 0;
+const RECENT_MAX = 256;
 const recent: string[] = [];
 
 /** Counts one RPC to a singleton: the isolate totals, and the operation's scope when there is one. */
 export function countSingletonCall(kind: SingletonKind, method: string): void {
   totals[kind]++;
+  seen++;
   if (recent.length >= RECENT_MAX) recent.shift();
   recent.push(`${kind}.${method}`);
   const s = als?.getStore();
   if (s) s[kind]++;
 }
 
-/** The current scope's counts, reset to zero (they go into one data point); null when none or all zero. */
+/**
+ * The current scope's counts, reset to zero: they go into one data point (or one queued mutation, shard.ts); null when
+ * there is no scope or nothing was counted in it.
+ */
 export function takeSingletonCounts(): SingletonCounts | null {
-  if (!scopesOpened) return null;
-  const s = als?.getStore();
+  return scopesOpened ? takeScopeCounts(als?.getStore()) : null;
+}
+
+/**
+ * The current scope's counters themselves, or undefined (no scope, or none ever opened: no lookup then). A mutation
+ * queued for a group commit keeps them (shard.ts `Pending`) and takes them when its point is written
+ * (`takeScopeCounts`), so it gets the calls of its own scope, never those of the event that flushed the batch.
+ */
+export function currentSingletonScope(): SingletonCounts | undefined {
+  return scopesOpened ? als?.getStore() : undefined;
+}
+
+/** `takeSingletonCounts` for a scope kept by `currentSingletonScope`. */
+export function takeScopeCounts(s: SingletonCounts | undefined): SingletonCounts | null {
   if (!s || (s.global === 0 && s.system === 0 && s.auth === 0)) return null;
   const out = { global: s.global, system: s.system, auth: s.auth };
   s.global = s.system = s.auth = 0;
@@ -116,43 +154,87 @@ export function addSingletonCounts(a: SingletonCounts | null | undefined, b: Sin
 }
 
 /**
- * Every singleton RPC counted in this isolate since it started: the totals and the last calls (`<kind>.<method>`).
- * Tests and `ember dev` diagnostics; nothing in production reads it.
+ * Every singleton RPC counted in this isolate since it started: the totals, how many calls (`seen`) and the last
+ * `RECENT_MAX` of them (`<kind>.<method>`, oldest first). Tests and diagnostics; nothing in production reads it.
  */
-export function singletonTotals(): { counts: SingletonCounts; recent: string[] } {
-  return { counts: { ...totals }, recent: [...recent] };
+export function singletonTotals(): { counts: SingletonCounts; seen: number; recent: string[] } {
+  return { counts: { ...totals }, seen, recent: [...recent] };
 }
 
 /**
- * A stub of a singleton Durable Object whose method calls are counted (`countSingletonCall`). Only functions read by a
- * string key are wrapped; `then` stays as it is so a stub is never mistaken for a promise.
+ * The calls counted between two `singletonTotals()` snapshots, in order; throws when more happened than the ring keeps
+ * (never a silently shortened list).
  */
-export function countedStub<T extends object>(stub: T, kind: SingletonKind): T {
-  return new Proxy(stub, {
-    get(target, prop) {
-      const v: unknown = Reflect.get(target, prop);
-      if (typeof prop !== "string" || prop === "then" || typeof v !== "function") return v;
-      return (...args: unknown[]): unknown => {
-        countSingletonCall(kind, prop);
-        return Reflect.apply(v as (...a: unknown[]) => unknown, target, args);
-      };
-    },
-  });
+export function singletonCallsBetween(before: { seen: number }, after: { seen: number; recent: string[] }): string[] {
+  const n = after.seen - before.seen;
+  if (n > after.recent.length) throw new Error(`singletonCallsBetween: ${n} calls, more than the ${after.recent.length} kept`);
+  return n > 0 ? after.recent.slice(after.recent.length - n) : [];
 }
 
-/** Where the runtime publishes `countedStub` for packages that cannot import it (`@freecorps/ember-auth`). */
+/** Property names that are never RPC methods: read through as they are, never counted. */
+const NOT_RPC: ReadonlySet<string> = new Set(["then", "toJSON", "dup", ...Object.getOwnPropertyNames(Object.prototype)]);
+
+/**
+ * Wraps `stub` so that each call of one of its methods runs `onCall(method)` first (singleton counting; the same shape
+ * as `@freecorps/ember-auth`'s `authStub`). A method reads as a Proxy over the stub's own property (cached per name):
+ * reading a property counts nothing and its own properties stay reachable (pipelining); only `apply` counts.
+ */
+export function countingProxy<T extends object>(stub: T, onCall: (method: string) => void): T {
+  let methods: Map<string, unknown> | undefined;
+  const outer: T = new Proxy(stub, {
+    get(target, prop) {
+      const v: unknown = Reflect.get(target, prop);
+      if (typeof prop !== "string" || typeof v !== "function" || NOT_RPC.has(prop)) return v;
+      const cached = methods?.get(prop);
+      if (cached) return cached;
+      const fn = v as (...a: unknown[]) => unknown;
+      const method = new Proxy(fn, {
+        apply(f, self, args) {
+          onCall(prop);
+          return Reflect.apply(f, self === outer ? target : self, args);
+        },
+        get: (f, p) => Reflect.get(f, p),
+      });
+      (methods ??= new Map()).set(prop, method);
+      return method;
+    },
+  });
+  return outer;
+}
+
+/** A stub of a singleton Durable Object whose method calls are counted (`countSingletonCall`). */
+export function countedStub<T extends object>(stub: T, kind: SingletonKind): T {
+  return countingProxy(stub, (method) => countSingletonCall(kind, method));
+}
+
+/** Where the runtime publishes the counting hook for packages that cannot import it (`@freecorps/ember-auth`). */
 export const SINGLETON_HOOK: unique symbol = Symbol.for("ember.singletonStub") as typeof SINGLETON_HOOK;
 
-/** Publishes the counting hook (idempotent): the Worker and the Shard call it when they start. */
+/** The hook: counts one call (`kind`, `method`); it sees neither the stub nor the arguments. */
+export type SingletonHook = (kind: SingletonKind, method: string) => void;
+
+const hook: SingletonHook = (kind, method) => {
+  if (kind === "global" || kind === "system" || kind === "auth") countSingletonCall(kind, typeof method === "string" ? method : "?");
+};
+
+/**
+ * Publishes the counting hook (idempotent): the Worker and the Shard call it when they start. Non-writable and
+ * non-configurable, so nothing else in the isolate replaces it afterwards. Something else already there (a foreign
+ * value) stays: auth only ever calls the hook with `(kind, method)` and ignores what it returns, so it cannot be used
+ * to see or swap the Auth stub; those calls are just not counted here.
+ */
 export function installSingletonHook(): void {
   const g = globalThis as unknown as Record<symbol, unknown>;
-  if (g[SINGLETON_HOOK] === undefined) g[SINGLETON_HOOK] = (kind: SingletonKind, stub: object) => countedStub(stub, kind);
+  if (g[SINGLETON_HOOK] === hook) return;
+  if (Object.getOwnPropertyDescriptor(g, SINGLETON_HOOK)) return;
+  Object.defineProperty(g, SINGLETON_HOOK, { value: hook, writable: false, configurable: false, enumerable: false });
 }
 
 /**
  * Wraps the named methods of a Durable Object class's prototype in a counting scope (one per call made from outside
  * the object: an RPC, a WebSocket event, an alarm), when `on(instance)` (metrics on). A method called from inside
- * another keeps the caller's scope.
+ * another keeps the caller's scope. Every name must be a prototype method (`scripts/check-singletons.ts` checks the
+ * Shard's list, from its source); a name that is not throws here, when the module loads, so no test can pass with it.
  */
 export function scopeEntryPoints(proto: object, names: readonly string[], on: (instance: unknown) => boolean): void {
   const p = proto as Record<string, unknown>;

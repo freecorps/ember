@@ -1,7 +1,9 @@
 /**
- * The Auth DO is a singleton (PLAN D16): its stub is made in one place (`src/stub.ts`), which hands it to the counting
- * hook `@freecorps/ember-runtime` publishes at `Symbol.for("ember.singletonStub")` when it runs in the isolate. This
- * package does not depend on the runtime: without the hook the stub is used as is.
+ * The Auth DO is a singleton (PLAN D16): its stub is made in one place (`src/stub.ts`), which wraps it and tells the
+ * count-only hook `@freecorps/ember-runtime` publishes at `Symbol.for("ember.singletonStub")` about each RPC, as
+ * `("auth", method)`. This package does not depend on the runtime: without the hook nothing is counted. The hook never
+ * sees the stub or the arguments and cannot replace the stub. examples/files-auth-jobs/test/singletons.test.ts counts
+ * the same calls through the real runtime.
  */
 import { env } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
@@ -12,30 +14,55 @@ import { knownStatic } from "./worker.ts";
 
 const HOOK = Symbol.for("ember.singletonStub");
 const g = globalThis as unknown as Record<symbol, unknown>;
+/** Installs `hook` the way a test can undo (the runtime's own is non-configurable; it is not loaded here). */
+const install = (hook: unknown) => Object.defineProperty(g, HOOK, { value: hook, configurable: true, writable: true });
 afterEach(() => {
   delete g[HOOK];
 });
+const bindings = env as unknown as Record<string, unknown>;
 
 describe("authStub and the runtime's counting hook", () => {
-  it("without the hook: the namespace's own stub", () => {
-    const stub = authStub<object>(env as unknown as Record<string, unknown>, "AUTH", "auth");
-    expect(stub).toBeTruthy();
-    expect(() => authStub(env as unknown as Record<string, unknown>, "NO_SUCH_BINDING", "auth")).toThrow(/missing Durable Object binding NO_SUCH_BINDING/);
+  it("without the hook: the namespace's stub, its RPCs working", async () => {
+    const stub = authStub<{ getJwks(): Promise<{ keys: unknown[] }> }>(bindings, "AUTH", "auth");
+    expect(Array.isArray((await stub.getJwks()).keys)).toBe(true);
+    expect(() => authStub(bindings, "NO_SUCH_BINDING", "auth")).toThrow(/missing Durable Object binding NO_SUCH_BINDING/);
   });
 
-  it("with the hook: the stub goes through it as kind auth, and what it returns is used", () => {
-    const seen: Array<{ kind: string; stub: object }> = [];
-    const wrapped = { wrapped: true };
-    g[HOOK] = (kind: string, stub: object) => (seen.push({ kind, stub }), wrapped);
-    expect(authStub<object>(env as unknown as Record<string, unknown>, "AUTH", "auth")).toBe(wrapped);
-    expect(seen.map((s) => s.kind)).toEqual(["auth"]);
+  it("with the hook: each RPC is reported as (\"auth\", method), with nothing else; reading the stub reports nothing", async () => {
+    const seen: unknown[][] = [];
+    install((...a: unknown[]) => void seen.push(a));
+    const stub = authStub<{ getJwks(): Promise<{ keys: unknown[] }>; lookupSession(q: { token: string }): Promise<unknown> }>(bindings, "AUTH", "auth");
+    // Property reads, the same method twice, string and JSON conversions: not RPCs.
+    expect(typeof stub.getJwks).toBe("function");
+    expect(stub.getJwks).toBe(stub.getJwks);
+    void `${String(Object.prototype.toString.call(stub))}`;
+    expect(seen).toEqual([]);
+    await stub.getJwks();
+    expect(await stub.lookupSession({ token: "not-a-real-session-token" })).toBeNull();
+    // Only the kind and the method name: never the stub, the arguments (a token) or the result.
+    expect(seen).toEqual([
+      ["auth", "getJwks"],
+      ["auth", "lookupSession"],
+    ]);
   });
 
-  it("a session token (not a JWT) verified by emberAuthLazy reaches the Auth DO through the hook (#217)", async () => {
-    const kinds: string[] = [];
-    g[HOOK] = (kind: string, stub: object) => (kinds.push(kind), stub);
+  it("a hook installed by something else cannot swap the stub or forge a session; a throwing one breaks nothing", async () => {
+    const forged = { lookupSession: async () => ({ userId: "attacker", sessionId: "s", expiresAt: Date.now() + 60_000 }) };
+    install(() => forged);
+    const stub = authStub<{ lookupSession(q: { token: string }): Promise<unknown> }>(bindings, "AUTH", "auth");
+    // The real Auth DO answered: no such session.
+    expect(await stub.lookupSession({ token: "not-a-real-session-token" })).toBeNull();
+    install(() => {
+      throw new Error("broken hook");
+    });
+    expect(await stub.lookupSession({ token: "not-a-real-session-token" })).toBeNull();
+  });
+
+  it("a session token (not a JWT) verified by emberAuthLazy is one lookupSession RPC (#217)", async () => {
+    const seen: string[] = [];
+    install((kind: string, method: string) => void seen.push(`${kind}.${method}`));
     const a = emberAuthLazy(async () => ({ default: config }), { project: "acme", binding: "AUTH_LAZY", static: knownStatic }, async () => import("../src/worker.ts"));
     expect(await a.verify("not-a-jwt-session-token-0123456789")).toBeNull();
-    expect(kinds).toContain("auth");
+    expect(seen).toEqual(["auth.lookupSession"]);
   });
 });
