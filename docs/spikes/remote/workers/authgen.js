@@ -84,8 +84,12 @@ async function runSign(target, task, path) {
       });
       if (r.status === 200) {
         await r.arrayBuffer();
-        s.okAt(Date.now() - t);
-        if (task.keepTokens) tokens.push({ email: u.email, token: r.headers.get("set-auth-token") });
+        const token = r.headers.get("set-auth-token");
+        if (task.keepTokens && !token) s.fail("200 without set-auth-token");
+        else {
+          s.okAt(Date.now() - t);
+          if (task.keepTokens) tokens.push({ email: u.email, token });
+        }
       } else s.fail(await errKey(r));
     } catch (e) {
       s.fail(String(e).slice(0, 160));
@@ -209,6 +213,7 @@ export class Agent extends DurableObject {
       sensitive: runSensitive,
     };
     try {
+      if (!runners[task.kind]) throw new Error(`unknown task kind ${JSON.stringify(task.kind)}`);
       await untilStart(task.startAt);
       return { kind: task.kind, ...(await runners[task.kind](target, task)), colo: where };
     } catch (e) {
@@ -220,7 +225,7 @@ export class Agent extends DurableObject {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (request.headers.get("authorization") !== `Bearer ${env.LOADGEN_TOKEN}`) return new Response("no", { status: 401 });
+    if (!env.LOADGEN_TOKEN || request.headers.get("authorization") !== `Bearer ${env.LOADGEN_TOKEN}`) return new Response("no", { status: 401 });
     if (url.pathname !== "/run" || request.method !== "POST") return new Response("not found", { status: 404 });
     const { target, tasks, hint } = await request.json();
     const results = await Promise.all(

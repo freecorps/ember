@@ -27,7 +27,7 @@
 // users only (`@example.com`). Secrets (Cloudflare token, admin and load-generator tokens, passwords, session tokens,
 // JWTs) live in this process's memory only and are never printed. Output is redacted.
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { loadProject } from "../../../../packages/cli/src/config.ts";
@@ -270,7 +270,9 @@ async function heavyLock(): Promise<() => void> {
           alive = true;
         } catch {}
       }
-      if (!alive && pid) rmSync(dir, { recursive: true, force: true });
+      // No pid file: the holder died between mkdir and the write (or never wrote it); stale once a minute old.
+      const orphan = !pid && existsSync(dir) && Date.now() - statSync(dir).mtimeMs > 60_000;
+      if ((!alive && pid) || orphan) rmSync(dir, { recursive: true, force: true });
       else await sleep(30_000);
     }
   }
@@ -318,8 +320,9 @@ function summarize(label: string, concurrency: number, startAt: number, out: { r
   const errors: Record<string, number> = {};
   for (const x of rs) for (const [k, n] of Object.entries((x.errors ?? {}) as Record<string, number>)) errors[k] = (errors[k] ?? 0) + n;
   for (const x of rs) if (typeof x.failed === "string") errors[`agent failed: ${x.failed.slice(0, 120)}`] = (errors[`agent failed: ${x.failed.slice(0, 120)}`] ?? 0) + 1;
-  const end = Math.max(...rs.map((x) => x.endedAt ?? 0));
-  const wallMs = end - startAt;
+  const ends = rs.map((x) => x.endedAt).filter((t): t is number => typeof t === "number");
+  const end = ends.length ? Math.max(...ends) : startAt;
+  const wallMs = Math.max(1, end - startAt);
   const requests = ok + failed;
   const s: Step = {
     label,
@@ -348,7 +351,8 @@ function summarize(label: string, concurrency: number, startAt: number, out: { r
   return s;
 }
 
-const ipOf = (n: number) => `198.18.${(n >> 8) & 255}.${n & 255}`; // RFC 2544 benchmarking range
+// Client addresses from 198.18.0.0/15 (RFC 2544, benchmarking): users in 198.18.x.x, the refresh pool in 198.19.x.x.
+const ipOf = (n: number) => `198.18.${(n >> 8) & 255}.${n & 255}`;
 const ipPool = Array.from({ length: IP_POOL }, (_, i) => `198.19.${(i >> 8) & 255}.${i & 255}`);
 
 // ------------------------------------------------------------------ the run

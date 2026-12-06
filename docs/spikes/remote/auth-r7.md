@@ -95,6 +95,12 @@ bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r7.
 
 - **Token.** The script resolves it the way `ember deploy` does: `CLOUDFLARE_API_TOKEN`, else the wrangler OAuth
   login.
+- **Harness hardening after the run.** After review, the harness was hardened (PR #286); no measured number depends
+  on these changes:
+  - the load generator refuses all calls when its token is unset;
+  - a sign-in answering 200 without `set-auth-token` counts as a failure;
+  - a heavy lock left without a pid file is treated as stale;
+  - a step whose agents report no end time gets no negative wall time.
 - **Guards.** It refuses any resource not named `ember-bench-*` and any size outside the envelope. It holds the heavy
   lock (`/tmp/ember-heavy.lock`) through the teardown, and tears down in a `finally`.
 - **`analytics`.** This phase also works after teardown. Cloudflare then reports the deleted Worker's invocations under
@@ -151,8 +157,8 @@ bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/auth-r7.
 | 50 | 7,768 | 0 | 387.3 | 391 | 115 ms | 182 ms | 280 ms | 0.54 / 2.0 ms | 1.45 / 7.8 ms | 103 ms |
 | 100 | 7,797 | 0 | 387.2 | 391 | 231 ms | 395 ms | 444 ms | 0.58 / 2.4 ms | 1.41 / 14.3 ms | 210 ms |
 
-- **The ramp stopped at c = 100**, where p50 reached 231 ms, more than twice c = 50's 115 ms. That was the last step
-  anyway.
+- **The stop rule triggered at c = 100**, where p50 reached 231 ms, more than twice c = 50's 115 ms. c = 100 was the
+  last planned step, so all three steps ran.
 - **The knee is between c = 20 and c = 50.**
   - Going from 20 to 50 clients added 12 % throughput (347 → 387/s) and 85 % latency (62 → 115 ms).
   - Going from 50 to 100 added nothing (387/s both) and doubled the latency.
