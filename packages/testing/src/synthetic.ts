@@ -663,6 +663,7 @@ export class SyntheticData {
         if (c.format === "uuid") return uuid;
         const lo = c.minLength ?? Math.min(this.text.min, c.maxLength ?? Infinity);
         const [min, max] = range(s, lo, Math.min(c.maxLength ?? Infinity, Math.max(lo, this.text.max)), where);
+        withinChecks(min, max, c.minLength, c.maxLength, where);
         return (rng) => text(rng, rng.int(min, max));
       }
       case "number": {
@@ -677,6 +678,7 @@ export class SyntheticData {
         const min = s.min !== undefined ? Number(s.min) : s.max !== undefined ? Math.min(lo, Number(s.max)) : lo;
         const max = s.max !== undefined ? Number(s.max) : Math.max(min, Math.min(c.max ?? Infinity, min + 1000));
         if (!Number.isFinite(min) || !Number.isFinite(max) || min > max || (int && Math.ceil(min) > Math.floor(max))) fail(`${where}: expected min <= max (got ${min}, ${max})`);
+        withinChecks(min, max, c.min, c.max, where);
         if (int) return (rng) => rng.int(Math.ceil(min), Math.floor(max));
         return (rng) => Math.min(max, Math.max(min, Math.round((min + rng.next() * (max - min)) * 100) / 100));
       }
@@ -689,8 +691,20 @@ export class SyntheticData {
         const min = big(s.min, 0n);
         const max = big(s.max, min + 1_000_000n);
         if (min > max) fail(`${where}: min > max`);
-        const span = Number(max - min) + 1;
-        return (rng) => min + BigInt(Math.min(span - 1, Math.floor(rng.next() * span)));
+        if (min < INT64_MIN || max > INT64_MAX) fail(`${where}: int64 bounds must be within [-2^63, 2^63 - 1]`);
+        // Uniform over [min, max] in bigint arithmetic (a range wider than 2^53 does not fit a float): draw the
+        // range's bit length in 32-bit words and reject what lands above it.
+        const span = max - min;
+        const bits = BigInt(span.toString(2).length);
+        const mask = (1n << bits) - 1n;
+        return (rng) => {
+          for (;;) {
+            let r = 0n;
+            for (let b = 0n; b < bits; b += 32n) r = (r << 32n) | BigInt(Math.floor(rng.next() * 4294967296));
+            r &= mask;
+            if (r <= span) return min + r;
+          }
+        };
       }
       case "boolean": {
         const p = s.probability ?? 0.5;
@@ -723,6 +737,7 @@ export class SyntheticData {
         const c = shape.checks ?? {};
         const lo = c.minItems ?? 0;
         const [min, max] = range(s, lo, Math.min(c.maxItems ?? Infinity, Math.max(lo, 3)), where);
+        withinChecks(min, max, c.minItems, c.maxItems, where);
         const item = this.compile(shape.item, `${path}[]`, ctx);
         return (rng, row) => {
           const n = rng.int(min, max);
@@ -848,6 +863,15 @@ function range(s: FieldSpec, lo: number, hi: number, where: string): [number, nu
   const max = s.max !== undefined ? Number(s.max) : Math.max(min, hi);
   if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max) || min < 0 || min > max) fail(`${where}: expected integers 0 <= min <= max (got ${min}, ${max})`);
   return [min, max];
+}
+
+const INT64_MIN = -(2n ** 63n);
+const INT64_MAX = 2n ** 63n - 1n;
+
+/** A spec's [min, max] must lie inside the validator's own bounds, or the generated values would be refused. */
+function withinChecks(min: number, max: number, cmin: number | undefined, cmax: number | undefined, where: string): void {
+  if (cmin !== undefined && min < cmin) fail(`${where}: min ${min} is below the validator's minimum ${cmin}`);
+  if (cmax !== undefined && max > cmax) fail(`${where}: max ${max} is above the validator's maximum ${cmax}`);
 }
 
 function tenantWeights(count: number, sizes: SizeDistribution | undefined): number[] {

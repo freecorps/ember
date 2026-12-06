@@ -275,6 +275,30 @@ describe("synthetic: config errors name the table and field", () => {
     });
   }
 
+  it("spec bounds outside the validator's own bounds are refused", () => {
+    const s = defineSchema({ tables: { a: defineTable({ n: v.number().max(5), name: v.string().max(4), xs: v.array(v.number()).max(2) }) } });
+    const cfg = (fields: Record<string, object>) => ({ seed: 1, tenants: { count: 1, shard: "x" }, tables: { a: { rows: 1, fields } } });
+    expect(() => synthetic(s, cfg({ n: { min: 10 } }))).toThrow(/tables\.a\.fields\["n"\]: max 10 is above the validator's maximum 5/);
+    expect(() => synthetic(s, cfg({ n: { max: 9 } }))).toThrow(/tables\.a\.fields\["n"\]: max 9 is above the validator's maximum 5/);
+    expect(() => synthetic(s, cfg({ name: { min: 2, max: 8 } }))).toThrow(/tables\.a\.fields\["name"\]: max 8 is above the validator's maximum 4/);
+    expect(() => synthetic(s, cfg({ xs: { max: 3 } }))).toThrow(/tables\.a\.fields\["xs"\]: max 3 is above the validator's maximum 2/);
+    const ok = synthetic(s, { ...cfg({}), tables: { a: { rows: 200 } } });
+    for (const r of ok.rows()) expect(validate(s.manifest.tables.a!.document, { n: r.doc.n, name: r.doc.name, xs: r.doc.xs }).ok).toBe(true);
+  });
+
+  it("int64 ranges wider than 2^53 stay in bounds and spread over the range", () => {
+    const s = defineSchema({ tables: { a: defineTable({ big: v.int64() }) } });
+    const max = 10n ** 18n;
+    const data = synthetic(s, { seed: 3, tenants: { count: 1, shard: "x" }, tables: { a: { rows: 2_000, fields: { big: { min: 0n, max } } } } });
+    const xs = [...data.rows()].map((r) => r.doc.big as bigint);
+    expect(xs.every((x) => typeof x === "bigint" && x >= 0n && x <= max)).toBe(true);
+    // Uniform: about half above the midpoint, and values well past 2^53.
+    const above = xs.filter((x) => x > max / 2n).length / xs.length;
+    expect(Math.abs(above - 0.5)).toBeLessThan(0.05);
+    expect(xs.some((x) => x > 2n ** 60n)).toBe(true);
+    expect(() => synthetic(s, { seed: 3, tenants: { count: 1, shard: "x" }, tables: { a: { rows: 1, fields: { big: { max: 2n ** 63n } } } } })).toThrow(/int64 bounds must be within/);
+  });
+
   it("patterns and files need values or an override", () => {
     const s = defineSchema({
       tables: {
