@@ -1,9 +1,18 @@
 // The megatenant shape config (#233) for `@freecorps/ember-testing/synthetic`. Sizes are the issue's at full scale
 // (one org: customers 1M, products 200k, orders 50M with ~15 lines each, invoices 40M, stock movements 150M, audit
 // 50M: about 1B rows), multiplied by SCALE (default 1/1000: about 1M rows). Synthetic data only.
+//
+// Assumptions (not from measured customer data; docs/PERFORMANCE.md repeats them):
+// - audit 50M rows: picked so the total lands near the issue's ~1B rows;
+// - Zipf exponents: customers 1.1 (orders and invoices), products 1.0 (lines and stock movements), each with
+//   `scatter: true` so the hot rows are spread over the table instead of being its oldest rows;
+// - the workload (harness.ts) picks tenants, customers and products uniformly;
+// - simplifications: an order's `lineCount` and `total` are independent draws (not derived from its lines), and so
+//   are an invoice's `amount` and dates. An invoice's `customerId` is its order's, and an order has an invoice
+//   exactly when its status is `invoiced` or `shipped`.
 
-import type { SyntheticConfig } from "@freecorps/ember-testing/synthetic";
-import type schema from "./ember/schema.ts";
+import { synthetic, type SyntheticConfig, type SyntheticData } from "@freecorps/ember-testing/synthetic";
+import schema from "./ember/schema.ts";
 
 export const FULL = {
   customers: 1_000_000,
@@ -16,7 +25,7 @@ export const FULL = {
 
 /** Lines per order: uniform in [10, 20] (mean 15). */
 export const LINES = { min: 10, max: 20 } as const;
-/** Shared boards the reactive subscribers watch (orders spread over them). */
+/** Shared boards per tenant (orders spread over them; subscribers watch some). */
 export const BOARDS = 10;
 export const boardName = (i: number) => `board-${i}`;
 
@@ -27,27 +36,33 @@ export interface ShapeOptions {
   /** `mega`: one tenant in one shard (`org:mega`, today's architecture). `spread`: the same rows over `tenants` shards. */
   mode: Mode;
   tenants?: number;
-  /** The load time (ms): ids must be within the engine's window for `insert(t, doc, { id })`. */
+  /**
+   * The ids' window end (ms). Loading through `insert(t, doc, { id })` needs ids within the engine's window
+   * (`[now - 30 days, now + 60 s]`), so it cannot be a fixed epoch: the harness uses the start of the current UTC day
+   * (`IDS_END` replays a run within 30 days) and records it in the evidence.
+   */
   idsEnd: number;
   seed?: number;
 }
 
+export const DEFAULT_SEED = 233;
 
 const range = (n: number, f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i));
 
-export function megatenantShape(o: ShapeOptions): SyntheticConfig<typeof schema> {
+/** The shape config; `orders` resolves an order document (an invoice copies its order's customer). */
+export function megatenantShape(o: ShapeOptions, orders: () => SyntheticData<typeof schema>): SyntheticConfig<typeof schema> {
   const s = o.scale;
   const count = o.mode === "mega" ? 1 : (o.tenants ?? 16);
   // At least one row per tenant, so every tenant has customers and products to reference.
   const rows = (full: number, scale: number) => Math.max(count, Math.round(full * scale));
   const tenants = o.mode === "mega" ? { count: 1, shard: "org", key: "mega" } : { count, shard: "org", key: "t{i:2}" };
   return {
-    seed: o.seed ?? 233,
+    seed: o.seed ?? DEFAULT_SEED,
     tenants,
     ids: { end: o.idsEnd },
     tables: {
       customers: {
-        rows: { total: rows(FULL.customers, s) },
+        rows: rows(FULL.customers, s),
         fields: {
           name: { min: 6, max: 28 },
           segment: { weights: { smb: 70, mid: 25, enterprise: 5 } },
@@ -55,7 +70,7 @@ export function megatenantShape(o: ShapeOptions): SyntheticConfig<typeof schema>
         },
       },
       products: {
-        rows: { total: rows(FULL.products, s) },
+        rows: rows(FULL.products, s),
         fields: {
           name: { min: 8, max: 40 },
           category: { weights: { raw: 30, part: 40, finished: 25, service: 5 } },
@@ -66,38 +81,46 @@ export function megatenantShape(o: ShapeOptions): SyntheticConfig<typeof schema>
         overrides: { sku: (ctx) => `SKU-${ctx.tenant.index}-${String(ctx.row).padStart(7, "0")}` },
       },
       orders: {
-        rows: { total: rows(FULL.orders, s) },
+        rows: rows(FULL.orders, s),
         fields: {
-          customerId: { ref: { zipf: 1.1 } },
-          status: { weights: { open: 5, reserved: 10, invoiced: 70, shipped: 10, cancelled: 5 } },
+          customerId: { ref: { zipf: 1.1, scatter: true } },
           board: { values: range(BOARDS, boardName) },
           total: { min: 50, max: 20_000 },
           lineCount: { min: LINES.min, max: LINES.max, int: true },
           placedAt: { time: true },
           note: { presence: 0.1, min: 10, max: 120 },
         },
+        overrides: {
+          // Invoice i bills order i (below), so the first `count("invoices")` orders are the invoiced ones: 70 / 10
+          // invoiced / shipped among them, 5 / 10 / 5 open / reserved / cancelled among the rest (the issue's mix).
+          status: (ctx) => {
+            const r = ctx.random();
+            if (ctx.row < ctx.count("invoices")) return r < 70 / 80 ? "invoiced" : "shipped";
+            return r < 0.25 ? "open" : r < 0.75 ? "reserved" : "cancelled";
+          },
+        },
       },
       orderLines: {
         children: { of: "orders", field: "orderId", count: LINES },
-        fields: { productId: { ref: { zipf: 1 } }, qty: { min: 1, max: 20, int: true }, unitPrice: { min: 1, max: 500 } },
+        fields: { productId: { ref: { zipf: 1, scatter: true } }, qty: { min: 1, max: 20, int: true }, unitPrice: { min: 1, max: 500 } },
         overrides: { amount: (ctx) => Math.round((ctx.doc.qty as number) * (ctx.doc.unitPrice as number) * 100) / 100 },
       },
       invoices: {
-        rows: { total: rows(FULL.invoices, s) },
+        rows: rows(FULL.invoices, s),
         fields: {
           // Invoice i bills order i: 4 in 5 orders are invoiced, each once.
           orderId: { ref: "sequential" },
-          customerId: { ref: { zipf: 1.1 } },
           status: { weights: { draft: 5, posted: 30, paid: 60, void: 5 } },
           amount: { min: 50, max: 20_000 },
           issuedAt: { time: true },
           dueAt: { time: true },
         },
+        overrides: { customerId: (ctx) => orders().doc("orders", ctx.tenant.index, ctx.row % ctx.count("orders")).customerId },
       },
       stockMovements: {
-        rows: { total: rows(FULL.stockMovements, s) },
+        rows: rows(FULL.stockMovements, s),
         fields: {
-          productId: { ref: { zipf: 1 } },
+          productId: { ref: { zipf: 1, scatter: true } },
           orderId: { presence: 0.6 },
           kind: { weights: { receipt: 20, reserve: 40, release: 5, ship: 30, adjust: 5 } },
           qty: { min: -50, max: 50, int: true },
@@ -105,7 +128,7 @@ export function megatenantShape(o: ShapeOptions): SyntheticConfig<typeof schema>
         },
       },
       audit: {
-        rows: { total: rows(FULL.audit, s) },
+        rows: rows(FULL.audit, s),
         fields: {
           entity: { weights: { order: 60, invoice: 30, product: 5, customer: 5 } },
           entityId: { min: 26, max: 32 },
@@ -117,3 +140,14 @@ export function megatenantShape(o: ShapeOptions): SyntheticConfig<typeof schema>
     },
   };
 }
+
+/** The data set: the generator over the shape (invoices read their order from the same instance). */
+export function megatenantData(o: ShapeOptions): { data: SyntheticData<typeof schema>; config: SyntheticConfig<typeof schema> } {
+  let data: SyntheticData<typeof schema> | undefined;
+  const config = megatenantShape(o, () => data!);
+  data = synthetic(schema, config);
+  return { data, config };
+}
+
+/** The start of the UTC day of `ms`: the default ids window end (stable within a day, inside the engine's window). */
+export const idsEndFor = (ms: number) => Math.floor(ms / 86_400_000) * 86_400_000;
