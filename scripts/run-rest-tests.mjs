@@ -1,5 +1,5 @@
 // Runs tests for every non-dedicated ("rest") workspace with bounded concurrency and weighted sharding.
-// Automatically discovers any new workspace added to packages/*, apps/*, or examples/* that defines scripts.test.
+// Automatically discovers any new workspace added to packages/*, apps/*, examples/*, or bench/* that defines scripts.test.
 //
 // Usage:
 //   node scripts/run-rest-tests.mjs [--shard=1/2] [--concurrency=2] [--packages "pkgA pkgB"]
@@ -17,6 +17,7 @@ const REST_WEIGHTS = {
   "@freecorps/ember-server": 28,
   "@freecorps/ember-agent": 26,
   "@freecorps/ember-sentry": 19,
+  "@freecorps/ember-bench-megatenant": 17,
   "@freecorps/ember-example-todo": 16,
   "@freecorps/ember-testing": 11,
   "@freecorps/ember-example-chat": 9,

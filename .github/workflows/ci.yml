@@ -64,6 +64,7 @@ jobs:
             /packages/*/package.json
             /apps/*/package.json
             /examples/*/package.json
+            /bench/*/package.json
           sparse-checkout-cone-mode: false
       - name: Detect affected jobs
         id: detect

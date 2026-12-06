@@ -58,6 +58,20 @@
         "typescript": "^5.9.3",
       },
     },
+    "bench/megatenant": {
+      "name": "@freecorps/ember-bench-megatenant",
+      "version": "0.0.0",
+      "dependencies": {
+        "@freecorps/ember-server": "workspace:*",
+        "@freecorps/ember-values": "workspace:*",
+      },
+      "devDependencies": {
+        "@freecorps/ember-cli": "workspace:*",
+        "@freecorps/ember-client": "workspace:*",
+        "@freecorps/ember-runtime": "workspace:*",
+        "@freecorps/ember-testing": "workspace:*",
+      },
+    },
     "examples/_testing": {
       "name": "@freecorps/ember-example-testing",
       "version": "0.0.0",
@@ -1093,6 +1107,8 @@
     "@freecorps/ember-audit": ["@freecorps/ember-audit@workspace:packages/audit"],
 
     "@freecorps/ember-auth": ["@freecorps/ember-auth@workspace:packages/auth"],
+
+    "@freecorps/ember-bench-megatenant": ["@freecorps/ember-bench-megatenant@workspace:bench/megatenant"],
 
     "@freecorps/ember-cli": ["@freecorps/ember-cli@workspace:packages/cli"],
 
