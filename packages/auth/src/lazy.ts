@@ -34,6 +34,7 @@ import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import type { AuthEnv } from "./define.ts";
 import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, type AuthStaticSettings } from "./settings.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
+import { authStub } from "./stub.ts";
 import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
@@ -102,11 +103,7 @@ export function emberAuthLazy(
   const getEnv = (): AuthEnv => settings.env ?? (workerEnv as unknown as AuthEnv);
   const bindingName = settings.binding ?? "AUTH";
   const instance = settings.instance ?? "auth";
-  const stubOf = (env: AuthEnv): AuthRpc => {
-    const ns = env[bindingName] as DurableObjectNamespace | undefined;
-    if (!ns) throw new Error(`auth: missing Durable Object binding ${bindingName}`);
-    return ns.get(ns.idFromName(instance)) as unknown as AuthRpc;
-  };
+  const stubOf = (env: AuthEnv): AuthRpc => authStub<AuthRpc>(env, bindingName, instance);
 
   /** The static settings in use: null after a divergence (this isolate then verifies and routes as `emberAuth`). */
   let active: AuthStaticSettings | null = known ?? null;

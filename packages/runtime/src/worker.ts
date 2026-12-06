@@ -12,8 +12,9 @@ import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { recordCall } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type ShardStatus } from "./shard.ts";
-import { shardStub, systemStub } from "./stubs.ts";
-import type { RestoreJournalRow, System } from "./system.ts";
+import { installSingletonHook, singletonScope } from "./singletons.ts";
+import { shardStub, singletonStub } from "./stubs.ts";
+import type { RestoreJournalRow } from "./system.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
 import { parse, stringify } from "./wire.ts";
 
@@ -306,7 +307,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   const replicas: EmberConfig["replicas"] = replicatedTablesOf(schema.manifest).length
     ? {
         tables: input.replicas?.tables ?? [],
-        sources: { ...input.replicas?.sources, [REPLICATED_SOURCE]: (env: EmberEnv) => shardStub(env, schema.manifest, REPLICATED_SOURCE) as unknown as ReplicationSourceRpc },
+        sources: { ...input.replicas?.sources, [REPLICATED_SOURCE]: (env: EmberEnv) => singletonStub(env, "global", schema.manifest) as unknown as ReplicationSourceRpc },
       }
     : input.replicas;
   const config: EmberConfig = {
@@ -326,6 +327,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     dashboards: composed.dashboards,
   };
   setEmberConfig(config);
+  installSingletonHook();
   const kinds = knownShardKinds(config);
   const manifest = config.schema.manifest;
 
@@ -572,7 +574,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     return answer(r.body, "MISS", 0);
   };
 
-  return {
+  const worker: EmberWorker = {
     handles(request) {
       return mounted(new URL(request.url).pathname);
     },
@@ -651,7 +653,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           const elsewhere = wrongEnvironment(request, env, error);
           if (elsewhere) return elsewhere;
           // Point-in-time recovery: list / record bookmarks, restore (restore.ts).
-          const pitr = await handleRestoreRequest(request, url, (s) => stub(env, s) as unknown as RestoreRpc, isValidShardName, systemStub(env));
+          const pitr = await handleRestoreRequest(request, url, (s) => stub(env, s) as unknown as RestoreRpc, isValidShardName, singletonStub(env, "system"));
           if (pitr) return pitr;
           // Endpoints added for the dashboard (admin-api.ts: capabilities, ...).
           const extra = await handleAdminApi(request, url, { config, env, json, error, stub: (s) => stub(env, s) as unknown as AdminShardRpc, validShard: (s) => !!checkShard(s), runAction: (fn, args, s, identity) => runAdminAction(env, fn, args, s, identity), files: (s) => (bucketOf(env) ? actionStorage(env, s, () => stub(env, s) as unknown as FileRpc) : null), bucket: () => bucketOf(env), orphans: (o) => { const b = bucketOf(env); return b ? sweepOrphans(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), o) : null; }, deleteOrphans: (keys, o) => { const b = bucketOf(env); return b ? deleteOrphanKeys(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), keys, o) : null; }, revokeSockets: (s, match, o) => (stub(env, s) as unknown as { revokeSockets(shard: string, m: RevokeMatch, o: object): Promise<{ sockets: number }> }).revokeSockets(s, match, o ?? {}), embedRoute: async (path, scope) => {
@@ -703,7 +705,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             return json(r, r.ok ? 200 : r.error.code === "not_found" ? 404 : refused ? 409 : 400);
           }
           if (url.pathname === "/api/_ember/crons") {
-            const state = env.SYSTEM ? await (env.SYSTEM.get(env.SYSTEM.idFromName("system")) as unknown as DurableObjectStub<System>).state() : [];
+            const system = singletonStub(env, "system");
+            const state = system ? await system.state() : [];
             const byName = new Map(state.map((c) => [c.name, c]));
             return json({ ok: true, crons: resolvedCrons(config).map((c) => ({ ...c, state: byName.get(c.name) ?? null })) });
           }
@@ -720,7 +723,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           for (const n of names) if (!isValidShardName(n)) return error(400, "bad_shard", `invalid shard ${JSON.stringify(n)}`);
           const shards = await Promise.all([...new Set(names)].map((n) => stub(env, n).status(n)));
           const asked = new Set(names);
-          const journal = systemStub(env);
+          const journal = singletonStub(env, "system");
           const restores = journal ? (await journal.restores()).filter((r) => asked.has(r.shard)) : [];
           const body: StatusResponse = { ok: true, expectedVersion: manifest.version, shards, restores };
           return json(body);
@@ -859,11 +862,11 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
 
     async scheduled(controller, env, ctx) {
       const crons = resolvedCrons(config);
-      if (!crons.length || !env.SYSTEM) return;
+      const system = crons.length ? singletonStub(env, "system") : null;
+      if (!system) return;
       // The trigger (`cronTriggers`: the minutes some cron may match, plus their heartbeat, or every minute) may tick more
       // often than needed; `System` is woken only on a minute some cron matches (plus a catch-up heartbeat).
       if (!cronWakeDue(crons, controller.scheduledTime, CRON_HEARTBEAT_MINUTES)) return;
-      const system = env.SYSTEM.get(env.SYSTEM.idFromName("system")) as unknown as DurableObjectStub<System>;
       ctx.waitUntil(system.tick(controller.scheduledTime));
     },
 
@@ -1031,7 +1034,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       // one after the other.
       let next = 0;
       const lane = async () => {
-        while (next < tasks.length) await tasks[next++]!();
+        // One singleton-counting scope per message (singletons.ts).
+        while (next < tasks.length) await singletonScope(tasks[next++]!, true);
       };
       await Promise.all(Array.from({ length: Math.min(QUEUE_CONCURRENCY, tasks.length) }, lane));
       // Every settle sent and finished before the batch returns: what still waits goes now (each group's last outcome
@@ -1057,6 +1061,14 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       }
     },
   };
+  // Singleton guard (PLAN D16, singletons.ts): each entry point counts its singleton RPCs in a scope of its own (a
+  // queue message gets its own inside the batch's, see `queue`).
+  const { fetch: onFetch, scheduled: onScheduled, queue: onQueue, email: onEmail } = worker;
+  worker.fetch = (request, env, ctx) => singletonScope(() => onFetch(request, env, ctx), true);
+  worker.scheduled = (controller, env, ctx) => singletonScope(() => onScheduled(controller, env, ctx), true);
+  worker.queue = (batch, env, ctx) => singletonScope(() => onQueue(batch, env, ctx), true);
+  worker.email = (message, env, ctx) => singletonScope(() => onEmail(message, env, ctx), true);
+  return worker;
 }
 
 /**

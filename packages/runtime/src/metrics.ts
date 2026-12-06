@@ -14,6 +14,9 @@
 //   double7 / double8 / double9 = fraction of the call's limit used: rowsRead / documentsRead / rowsWritten (0..1;
 //             1 when the call failed on that limit; 0 on points written before limits were reported). The dashboard
 //             warns from 0.7 on (`limitWarnings` of @freecorps/ember-server).
+//   double10 / double11 / double12 = RPCs to the singleton Durable Objects made by the operation: `global:main` /
+//             System / Auth (singletons.ts, PLAN D16; 0 in steady state; 0 on points written before they existed).
+//             A shard's reply carries the counts of its side back to the Worker that writes the point.
 //
 // Sampling: EMBER_METRICS_SAMPLE (Worker var, 0..1, default 1). Errors are always written.
 // EMBER_TRACE = "1" also logs one `ember:exec {json}` line per execution (what `ember logs --fn/--shard` filters on).
@@ -25,6 +28,7 @@
 // alarm (failures are logged and retried on the next report).
 
 import { usageFractions, type LimitCounter, type Usage } from "@freecorps/ember-server";
+import { addSingletonCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
 
 export interface AnalyticsEngineDatasetLike {
   writeDataPoint(point?: { indexes?: (string | null)[]; blobs?: (string | null)[]; doubles?: number[] }): void;
@@ -61,6 +65,8 @@ export interface CallMetrics {
   /** Documents read and the fraction of each limit used (engine `usage`): absent when unknown. */
   documentsRead?: number;
   peaks?: LimitPeaks;
+  /** Singleton RPCs the shard made for the call (singletons.ts): absent when none. */
+  singletons?: SingletonCounts;
 }
 
 /** Fraction of each per-transaction limit one call used (`usageFractions`), 1 for the limit it failed on. */
@@ -96,6 +102,11 @@ export interface Execution {
   timing?: Timing;
   /** Already drawn by the caller with `sampleExecution` (so it could skip measuring a dropped point): not drawn again. */
   sampled?: boolean;
+  /**
+   * Singleton RPCs made for this execution elsewhere (a shard's reply, `CallMetrics.singletons`). The ones counted in
+   * the current scope (singletons.ts) are added, and taken: each counted call lands in one point.
+   */
+  singletons?: SingletonCounts;
 }
 
 interface TelemetryEnv {
@@ -161,6 +172,8 @@ export function recordExecution(env: TelemetryEnv, e: Execution, random: () => n
     const ds = dataset(env);
     const trace = env.EMBER_TRACE === "1";
     if (!ds && !trace) return false;
+    // Taken before sampling: a dropped point drops its counts too (the weight of the sampled ones estimates the sum).
+    const singletons = addSingletonCounts(takeSingletonCounts(), e.singletons) ?? NO_SINGLETONS;
     const project = str(env.EMBER_PROJECT, "unknown");
     const envName = str(env.EMBER_ENV, "unknown");
     const shard = e.shard ?? "";
@@ -184,6 +197,7 @@ export function recordExecution(env: TelemetryEnv, e: Execution, random: () => n
       timing: e.timing ?? "",
       documentsRead: e.documentsRead ?? 0,
       peaks: { rowsRead: peak(e.peaks?.rowsRead), documentsRead: peak(e.peaks?.documentsRead), rowsWritten: peak(e.peaks?.rowsWritten) },
+      singletons,
     };
     if (trace) console.log(`ember:exec ${JSON.stringify(row)}`);
     if (!ds || !sampled) return false;
@@ -191,7 +205,8 @@ export function recordExecution(env: TelemetryEnv, e: Execution, random: () => n
     ds.writeDataPoint({
       indexes: [`${project}/${envName}`],
       blobs: [project, envName, shardKind, e.fn, e.kind, e.status, row.errorCode, shard, row.timing],
-      doubles: [row.durationMs, row.rowsRead, row.rowsWritten, bytesOut, weight, row.documentsRead, row.peaks.rowsRead, row.peaks.documentsRead, row.peaks.rowsWritten],
+      // Append-only: new doubles go at the end (dashboards read the existing ones by position).
+      doubles: [row.durationMs, row.rowsRead, row.rowsWritten, bytesOut, weight, row.documentsRead, row.peaks.rowsRead, row.peaks.documentsRead, row.peaks.rowsWritten, singletons.global, singletons.system, singletons.auth],
     });
     return true;
   } catch (err) {
@@ -199,6 +214,8 @@ export function recordExecution(env: TelemetryEnv, e: Execution, random: () => n
     return false;
   }
 }
+
+const NO_SINGLETONS: SingletonCounts = Object.freeze({ global: 0, system: 0, auth: 0 });
 
 const round = (ms: number) => Math.round(ms * 1000) / 1000;
 const peak = (x: number | undefined) => (x === undefined || !Number.isFinite(x) ? 0 : Math.round(Math.min(1, Math.max(0, x)) * 1000) / 1000);
@@ -236,6 +253,7 @@ export function recordCall(
     bytesOut: out.metrics.bytesOut,
     ...(out.metrics.documentsRead !== undefined ? { documentsRead: out.metrics.documentsRead } : {}),
     ...(out.metrics.peaks ? { peaks: out.metrics.peaks } : {}),
+    ...(out.metrics.singletons ? { singletons: out.metrics.singletons } : {}),
     timing: "rpc",
   });
 }

@@ -31,6 +31,7 @@ import {
   type PasswordPlan,
   type PasswordRule,
 } from "./password.ts";
+import { authStub } from "./stub.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
@@ -253,11 +254,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const baseURLOf = (env: AuthEnv) =>
     settings.baseURL ?? stringEnv(env, "EMBER_AUTH_URL") ?? (typeof config.baseURL === "string" ? config.baseURL : undefined);
 
-  const stubOf = (env: AuthEnv): AuthRpc => {
-    const ns = env[bindingName] as DurableObjectNamespace | undefined;
-    if (!ns) throw new Error(`auth: missing Durable Object binding ${bindingName}`);
-    return ns.get(ns.idFromName(instance)) as unknown as AuthRpc;
-  };
+  const stubOf = (env: AuthEnv): AuthRpc => authStub<AuthRpc>(env, bindingName, instance);
 
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
 

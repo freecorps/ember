@@ -1,7 +1,8 @@
-import { resolveLocationHint } from "@freecorps/ember-server";
+import { REPLICATED_SOURCE, resolveLocationHint } from "@freecorps/ember-server";
 import { getEmberConfig, type EmberEnv } from "./config.ts";
 import type { SchemaManifest } from "./engine-types.ts";
 import type { Shard } from "./shard.ts";
+import { countedStub } from "./singletons.ts";
 import type { System } from "./system.ts";
 
 /**
@@ -38,15 +39,39 @@ function workerHint(shard: string): string | undefined {
   return typeof hint === "string" && hint ? hint : undefined;
 }
 
+/**
+ * A shard's Durable Object stub. `global:main` is a singleton (PLAN D16): its stub counts every RPC made through it
+ * (singletons.ts), whether the name was written as `REPLICATED_SOURCE` or reached by routing (`ctx.onShard`, a
+ * function routed to the global shard).
+ */
 export function shardStub(env: EmberEnv, manifest: Pick<SchemaManifest, "shards">, shard: string): DurableObjectStub<Shard> {
   const hint = locationHintFor(manifest, env, shard);
   const id = env.SHARD.idFromName(shard);
-  const stub = hint ? env.SHARD.get(id, { locationHint: hint as DurableObjectLocationHint }) : env.SHARD.get(id);
-  return stub as unknown as DurableObjectStub<Shard>;
+  const stub = (hint ? env.SHARD.get(id, { locationHint: hint as DurableObjectLocationHint }) : env.SHARD.get(id)) as unknown as DurableObjectStub<Shard>;
+  return shard === REPLICATED_SOURCE ? countedStub(stub, "global") : stub;
 }
 
-/** The singleton System DO (crons, restore journal), or null when the Worker has no SYSTEM binding. */
-export function systemStub(env: EmberEnv): DurableObjectStub<System> | null {
-  const ns = env.SYSTEM;
-  return ns ? (ns.get(ns.idFromName("system")) as unknown as DurableObjectStub<System>) : null;
+/** The Auth DO's binding and instance name (`@freecorps/ember-auth`'s `binding` / `instance`; defaults AUTH, "auth"). */
+export interface AuthStubOptions {
+  binding?: string;
+  instance?: string;
+}
+
+/**
+ * The one way to a singleton Durable Object (PLAN D16, `scripts/check-singletons.ts`): `global:main`, the System DO
+ * (crons, restore journal) or the Auth DO. Every RPC through the stub is counted (singletons.ts). null when the
+ * Worker has no such binding (System, Auth).
+ */
+export function singletonStub(env: EmberEnv, kind: "global", manifest: Pick<SchemaManifest, "shards">): DurableObjectStub<Shard>;
+export function singletonStub(env: EmberEnv, kind: "system"): DurableObjectStub<System> | null;
+export function singletonStub<T extends object = DurableObjectStub>(env: EmberEnv, kind: "auth", o?: AuthStubOptions): T | null;
+export function singletonStub(env: EmberEnv, kind: "global" | "system" | "auth", o?: Pick<SchemaManifest, "shards"> | AuthStubOptions): object | null {
+  if (kind === "global") return shardStub(env, o as Pick<SchemaManifest, "shards">, REPLICATED_SOURCE);
+  if (kind === "system") {
+    const ns = env.SYSTEM;
+    return ns ? countedStub(ns.get(ns.idFromName("system")) as unknown as DurableObjectStub<System>, "system") : null;
+  }
+  const a = (o ?? {}) as AuthStubOptions;
+  const ns = env[a.binding ?? "AUTH"] as DurableObjectNamespace | undefined;
+  return ns ? countedStub(ns.get(ns.idFromName(a.instance ?? "auth")), "auth") : null;
 }
