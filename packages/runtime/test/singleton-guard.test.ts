@@ -1,59 +1,26 @@
 // Singleton guard (PLAN D16, #221): a request routed to a non-global shard makes no call to a singleton Durable
 // Object (`global:main`, System, Auth) in steady state. Every singleton RPC is counted where it is made (the Worker or
 // a DO, singletons.ts), so this file counts the isolate's singleton RPCs around each scenario, on a warm shard and on
-// a cold one that registered before (evicted), and asserts EXACT counts: zero, except for the entries of ALLOWED,
-// each with its reason and the issue that removes it (or "by design").
-import { createExecutionContext, env, evictDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
+// a cold one that registered before (evicted), and asserts EXACT counts: zero, except for the entries of ALLOWED
+// (singleton-allowlist.ts), each with its reason and the issue that removes it (or "by design").
+//
+// What this Worker cannot show, and where it is shown instead: the real Auth DO (session tokens, the JWKS fetch of a
+// fresh verifier) and a replication target kind of Better Auth organizations are in
+// examples/files-auth-jobs/test/singletons.test.ts. A cold Worker isolate (its module-level caches, such as a
+// verifier's JWKS, reset) cannot be made here: Durable Objects are evicted, the test's own isolate stays; the JWKS
+// entry is therefore measured on a fresh verifier, which is what a new isolate starts with.
+import { createExecutionContext, env, evictDurableObject, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, describe, expect, it } from "vitest";
-import { action, defineSchema, defineTable, mutation, tmpKey, v, type ActionCtx, type MutationCtx } from "@freecorps/ember-server";
+import { action, defineSchema, defineShard, defineTable, mutation, query, tmpKey, v, type ActionCtx, type E2eeEnvelope, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { ActionRunner, createEmberWorker, type ActionJobMessage, type EmberConfig, type IndexMessage, type R2EventMessage, type ShardApi, type VectorizeLike } from "../src/index.ts";
 import { setMetricsSink } from "../src/metrics.ts";
-import { SINGLETON_HOOK, singletonScope, singletonScopesAvailable, singletonTotals, type SingletonCounts } from "../src/singletons.ts";
-import { shardStub as runtimeShardStub } from "../src/stubs.ts";
+import { countedStub, SINGLETON_HOOK, singletonCallsBetween, singletonScope, singletonScopesAvailable, singletonTotals } from "../src/singletons.ts";
+import { shardStub as runtimeShardStub, singletonStub } from "../src/stubs.ts";
 import { appWithoutScreens } from "./components-app.ts";
 import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
+import { ALLOWED, NONE, type Calls } from "./singleton-allowlist.ts";
 import worker, { config, probes } from "./worker.ts";
-
-type Calls = { counts: SingletonCounts; calls: string[] };
-const NONE: Calls = { counts: { global: 0, system: 0, auth: 0 }, calls: [] };
-
-/**
- * The singleton RPCs allowed off the steady state, with exact counts. Shrinks as the issues land: the test that uses
- * an entry fails once its call is gone, and the entry goes with it.
- */
-const ALLOWED = {
-  firstRegistration: {
-    expect: { counts: { global: 1, system: 0, auth: 0 }, calls: ["global.registerShard"] },
-    reason: "a shard's first contact registers it in global:main's shard catalog (once; re-registered daily in the background)",
-    removedBy: "#218",
-  },
-  sessionCheck: {
-    expect: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.sessionLookup"] },
-    reason: "a bearer token that is not a JWT (a session token) is looked up in the Auth DO",
-    removedBy: "#217",
-  },
-  routedToGlobal: {
-    expect: { counts: { global: 1, system: 0, auth: 0 }, calls: ["global.query"] },
-    reason: "a function explicitly routed to global:main runs there",
-    removedBy: "by design",
-  },
-  ctxShards: {
-    expect: { counts: { global: 1, system: 0, auth: 0 }, calls: ["global.shardDirectory"] },
-    reason: "ctx.shards.list reads the shard catalog, which lives in global:main",
-    removedBy: "by design (paged, rare: fan-outs and admin)",
-  },
-  admin: {
-    expect: { counts: { global: 0, system: 1, auth: 0 }, calls: ["system.state"] },
-    reason: "admin endpoints read the System DO (cron state, restore journal)",
-    removedBy: "by design",
-  },
-  crons: {
-    expect: { counts: { global: 0, system: 1, auth: 0 }, calls: ["system.tick"] },
-    reason: "the Cron Trigger wakes the System DO, which dispatches the due crons",
-    removedBy: "by design",
-  },
-} satisfies Record<string, { expect: Calls; reason: string; removedBy: string }>;
 
 /** Time for background work (registration, group commit, alarms) to finish before and after a measure. */
 const SETTLE_MS = 150;
@@ -66,8 +33,8 @@ async function singletonCalls(fn: () => Promise<unknown>): Promise<Calls> {
   await sleep(SETTLE_MS);
   const after = singletonTotals();
   const counts = { global: after.counts.global - before.counts.global, system: after.counts.system - before.counts.system, auth: after.counts.auth - before.counts.auth };
-  const n = counts.global + counts.system + counts.auth;
-  return { counts, calls: n ? after.recent.slice(-n) : [] };
+  // By sequence number (throws rather than shorten the list): any call in the window is one this isolate made.
+  return { counts, calls: singletonCallsBetween(before, after) };
 }
 
 async function until<T>(f: () => Promise<T> | T, ok: (x: T) => boolean, ms = 5000): Promise<T> {
@@ -84,9 +51,23 @@ let n = 0;
 const newShard = () => `guard:${Date.now()}-${n++}`;
 const labels = async (shard: string): Promise<string[]> => ((await api("query", { fn: "runs:list", args: {}, shard })).body.value as Array<{ label: string }>).map((r) => r.label);
 
+/** The shard's `catalog_registered` meta row (when it last registered with global:main), or null. */
+const registeredAt = (shard: string) =>
+  runInDurableObject(shardStub(shard), (_i, state: DurableObjectState) => {
+    const row = state.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'catalog_registered'").toArray()[0] as { v: string } | undefined;
+    return row ? Number(row.v) : null;
+  });
+
+/** Evicts a shard once its registration is recorded (never mid-registration: a cold run would register again). */
+async function evict(shard: string): Promise<void> {
+  await until(() => registeredAt(shard), (at) => at !== null);
+  await evictDurableObject(shardStub(shard));
+}
+
 /** First contact (registration with global:main, the allowed call) done and settled: the shard is warm. */
-async function registered(shard: string): Promise<void> {
-  expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard }))).toEqual(ALLOWED.firstRegistration.expect);
+async function registered(shard: string, first: () => Promise<unknown> = () => api("query", { fn: "runs:list", args: {}, shard })): Promise<void> {
+  expect(await singletonCalls(first)).toEqual(ALLOWED.firstRegistration.expect);
+  await until(() => registeredAt(shard), (at) => at !== null);
 }
 
 async function postAction(fn: string, args: unknown, shard: string) {
@@ -202,7 +183,7 @@ describe("singleton guard (PLAN D16): steady state makes no singleton RPC", () =
       const shard = newShard();
       await registered(shard);
       expect(await singletonCalls(() => s.run(shard, 1)), "warm").toEqual(NONE);
-      await evictDurableObject(shardStub(shard));
+      await evict(shard);
       expect(await singletonCalls(() => s.run(shard, 2)), "cold").toEqual(NONE);
       expect(await singletonCalls(() => s.run(shard, 3)), "warm again").toEqual(NONE);
     });
@@ -213,8 +194,23 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
   it(`first registration (${ALLOWED.firstRegistration.removedBy}): one registerShard, once per shard`, async () => {
     const shard = newShard();
     await registered(shard);
-    await evictDurableObject(shardStub(shard));
+    await evict(shard);
     expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard }))).toEqual(NONE);
+  });
+
+  it(`daily re-registration (${ALLOWED.dailyRegistration.removedBy}): once the last registration is over a day old, one registerShard`, async () => {
+    const shard = newShard();
+    await registered(shard);
+    // A day passes for this shard: its recorded registration moved back 25 hours (the clock it is compared to).
+    const at = (await registeredAt(shard))!;
+    await runInDurableObject(shardStub(shard), (_i, state: DurableObjectState) => void state.storage.sql.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'catalog_registered'", String(at - 25 * 3600_000)));
+    await evictDurableObject(shardStub(shard));
+    expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard }))).toEqual(ALLOWED.dailyRegistration.expect);
+    await until(() => registeredAt(shard), (t) => t !== null && t > at);
+    // Registered again: the next day's worth of requests make none, warm or cold.
+    expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard })), "warm").toEqual(NONE);
+    await evict(shard);
+    expect(await singletonCalls(() => api("query", { fn: "runs:list", args: {}, shard })), "cold").toEqual(NONE);
   });
 
   it(`a function routed to global:main (${ALLOWED.routedToGlobal.removedBy})`, async () => {
@@ -248,14 +244,69 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
     expect(res).toEqual(ALLOWED.crons.expect);
   });
 
-  it(`non-JWT session checks (${ALLOWED.sessionCheck.removedBy}): @freecorps/ember-auth's stub goes through the runtime's hook`, async () => {
-    // What `authStub` (packages/auth/src/stub.ts) does with the hook: here over a stand-in namespace (no Auth DO in
-    // this Worker); packages/auth/test/stub.test.ts covers its side.
-    const hook = (globalThis as unknown as Record<symbol, ((kind: "auth", stub: object) => object) | undefined>)[SINGLETON_HOOK];
+  it(`@freecorps/ember-auth's calls (${ALLOWED.sessionCheck.removedBy}): the runtime's hook counts (kind, method) and cannot be replaced`, async () => {
+    // What `authStub` (packages/auth/src/stub.ts) does on each Auth DO RPC; the real Auth DO's calls are counted in
+    // examples/files-auth-jobs/test/singletons.test.ts.
+    const g = globalThis as unknown as Record<symbol, unknown>;
+    const hook = g[SINGLETON_HOOK] as (kind: string, method: string) => unknown;
     expect(typeof hook).toBe("function");
-    const ns = { idFromName: (name: string) => name, get: () => ({ sessionLookup: async () => null }) };
-    const stub = hook!("auth", ns.get()) as { sessionLookup(): Promise<null> };
-    expect(await singletonCalls(() => stub.sessionLookup())).toEqual(ALLOWED.sessionCheck.expect);
+    expect(await singletonCalls(async () => hook("auth", "lookupSession"))).toEqual(ALLOWED.sessionCheck.expect);
+    expect(await singletonCalls(async () => hook("auth", "getJwks"))).toEqual(ALLOWED.jwksFetch.expect);
+    // Count only: no stub goes in or comes out, and nothing else in the isolate can swap it.
+    expect(hook("auth", "lookupSession")).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(g, SINGLETON_HOOK)).toMatchObject({ writable: false, configurable: false });
+    expect(() => {
+      g[SINGLETON_HOOK] = () => ({ forged: true });
+    }).toThrow(TypeError);
+    expect(() => Object.defineProperty(g, SINGLETON_HOOK, { value: () => undefined })).toThrow(TypeError);
+    expect(g[SINGLETON_HOOK]).toBe(hook);
+  });
+});
+
+describe("singleton guard: a counted stub is still the stub", () => {
+  it("property reads, conversions and JSON count nothing; methods stay the same function and still make the RPC", async () => {
+    const shard = newShard();
+    await registered(shard);
+    const res = await singletonCalls(async () => {
+      const stub = singletonStub(env as never, "global", config.schema.manifest);
+      // Not RPCs: reading a method (twice: the same function), its own properties, the id, conversions.
+      expect(typeof stub.shardDirectory).toBe("function");
+      expect(stub.shardDirectory).toBe(stub.shardDirectory);
+      void (stub.shardDirectory as unknown as Record<string, unknown>).length;
+      expect(stub.id.equals(env.SHARD.idFromName("global:main"))).toBe(true);
+      expect(stub.name).toBe("global:main");
+      expect(typeof `${Object.prototype.toString.call(stub)}`).toBe("string");
+      // One RPC, through the real stub.
+      const page = await stub.shardDirectory("guard", { limit: 1 });
+      expect(Array.isArray(page.shards)).toBe(true);
+    });
+    expect(res).toEqual(ALLOWED.ctxShards.expect);
+  });
+
+  it("countedStub over a plain object: Object.prototype names, then, toJSON and dup pass through uncounted", async () => {
+    const calls: string[] = [];
+    const target = {
+      ping: (x: number) => x + 1,
+      toJSON: () => ({ json: true }),
+      dup() {
+        return this;
+      },
+      inner: Object.assign(() => "called", { nested: "pipelined" }),
+    };
+    const before = singletonTotals();
+    const stub = countedStub(target, "system");
+    expect(JSON.stringify(stub)).toBe('{"json":true}');
+    expect(`${stub}`).toBe("[object Object]");
+    expect(String(stub.valueOf() === target || stub.valueOf() === stub)).toBe("true");
+    expect(stub.dup()).toBe(stub);
+    expect(stub.constructor).toBe(Object);
+    expect(stub.hasOwnProperty("ping")).toBe(true);
+    expect((stub.inner as unknown as { nested: string }).nested).toBe("pipelined");
+    expect(singletonCallsBetween(before, singletonTotals())).toEqual([]);
+    expect(stub.ping(1)).toBe(2);
+    expect(stub.inner()).toBe("called");
+    calls.push(...singletonCallsBetween(before, singletonTotals()));
+    expect(calls).toEqual(["system.ping", "system.inner"]);
   });
 });
 
@@ -281,6 +332,97 @@ describe("singleton guard: counts land in the execution data point", () => {
       setMetricsSink(null);
     }
   });
+
+  it("a group commit: each queued mutation's point carries its own scope's calls (a first contact's registration lands in one point)", async () => {
+    const points: Array<{ blobs?: (string | null)[]; doubles?: number[] }> = [];
+    setMetricsSink({ writeDataPoint: (p) => void points.push(p ?? {}) });
+    try {
+      const shard = newShard();
+      // Five mutations at once on a shard never contacted: one batch (groupCommit windowMs 5), flushed by whichever
+      // event runs the timer; the registration was counted in the scope of the RPC that named the shard first.
+      const outs = await Promise.all([0, 1, 2, 3, 4].map((i) => api("mutation", { fn: "runs:add", args: { label: `g${i}` }, shard })));
+      expect(outs.every((o) => o.body.ok)).toBe(true);
+      await until(() => registeredAt(shard), (at) => at !== null);
+      await sleep(SETTLE_MS);
+      const mine = points.filter((p) => p.blobs?.[7] === shard && p.blobs?.[3] === "runs:add").map((p) => p.doubles!.slice(9));
+      expect(mine).toHaveLength(5);
+      // Exactly once over the batch's points: not dropped, not repeated.
+      expect(mine.map((d) => d[0]).sort()).toEqual([0, 0, 0, 0, 1]);
+      expect(mine.every((d) => d[1] === 0 && d[2] === 0)).toBe(true);
+    } finally {
+      setMetricsSink(null);
+    }
+  });
+});
+
+// ------------------------------------------------- a schema with a `.replicated()` table, a target kind, `.e2ee()`
+
+/** The test app's config without its crons and triggers, for the configs below (their functions are their own). */
+const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
+
+const richSchema = defineSchema({
+  shards: { team: defineShard({ key: v.string() }) },
+  tables: {
+    // Written in global:main, copied to every shard (team: the replication target kind).
+    rates: defineTable({ base: v.string(), rate: v.number() }).index("by_base", ["base"]).replicated(),
+    // Encrypted documents (fake envelopes: the server checks structure only); mutations wait for the catalog once.
+    secrets: defineTable({ team: v.string(), body: v.string() }).index("by_team", ["team"]).e2ee({ mode: "optional", scope: { kind: "team", field: "team" }, fields: ["body"] }),
+  },
+});
+const sealed = (team: string): E2eeEnvelope => ({
+  __e2ee: 1,
+  alg: "aes-256-gcm",
+  scope: `team:${team}`,
+  epoch: 0,
+  wk: new Uint8Array(80).fill(7),
+  wkm: "scope-aes-gcm",
+  iv: new Uint8Array(12).fill(1),
+  ct: Uint8Array.from({ length: 64 }, (_, i) => i),
+  kc: new Uint8Array(32).fill(3),
+});
+type Db = { insert(table: string, doc: Record<string, unknown>): unknown; query(table: string): { collect(): unknown[] } };
+const richConfig: EmberConfig = {
+  ...base,
+  app: appWithoutScreens,
+  schema: richSchema,
+  functions: {
+    rich: {
+      rates: query({ handler: (ctx: QueryCtx) => (ctx.db as unknown as Db).query("rates").collect().length }),
+      put: mutation({ args: { team: v.string(), seal: v.boolean() }, handler: (ctx: MutationCtx, a: { team: string; seal: boolean }) => (ctx.db as unknown as Db).insert("secrets", a.seal ? { team: a.team, _e2ee: sealed(a.team) } : { team: a.team, body: "clear" }) }),
+      count: query({ handler: (ctx: QueryCtx) => (ctx.db as unknown as Db).query("secrets").collect().length }),
+    },
+  },
+};
+
+describe("singleton guard: a schema with a .replicated() table, its target kind and an .e2ee() table", () => {
+  afterAll(() => setEmberConfig(config));
+
+  it("query, encrypted and clear writes, replica reads: 0 on a warm, a cold and a warm-again shard of the target kind", async () => {
+    const richWorker = createEmberWorker(richConfig); // shards constructed from here on run this config
+    const call = async (path: "query" | "mutation", body: unknown) => {
+      const ctx = createExecutionContext();
+      const res = await richWorker.fetch(new Request(`http://ember/api/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), env as never, ctx);
+      await waitOnExecutionContext(ctx);
+      const out = (await res.json()) as { ok: boolean; value?: unknown; error?: unknown };
+      expect(out, JSON.stringify(body)).toMatchObject({ ok: true });
+      return out.value;
+    };
+    const team = `t${Date.now()}`;
+    const shard = `team:${team}`;
+    // First contact by an encrypted write: the catalog gate registers the shard (the allowed call), then commits.
+    await registered(shard, () => call("mutation", { fn: "rich:put", args: { team, seal: true }, shard }));
+    const steady = async (i: number) => {
+      await call("mutation", { fn: "rich:put", args: { team, seal: true }, shard });
+      await call("mutation", { fn: "rich:put", args: { team, seal: false }, shard });
+      expect(await call("query", { fn: "rich:count", args: {}, shard })).toBe(1 + 2 * i);
+      // The replica table (read-only here; global:main of this file runs the other schema, so it stays empty).
+      expect(await call("query", { fn: "rich:rates", args: {}, shard })).toBe(0);
+    };
+    expect(await singletonCalls(() => steady(1)), "warm").toEqual(NONE);
+    await evict(shard);
+    expect(await singletonCalls(() => steady(2)), "cold").toEqual(NONE);
+    expect(await singletonCalls(() => steady(3)), "warm again").toEqual(NONE);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------- external indexes
@@ -301,7 +443,6 @@ const vectorize: VectorizeLike = {
     return { matches: [] };
   },
 };
-const { crons: _noCrons, triggers: _noTriggers, ...base } = config;
 const indexConfig: EmberConfig = {
   ...base,
   app: appWithoutScreens,
@@ -334,7 +475,7 @@ describe("singleton guard: an index outbox flush", () => {
     };
     expect(await singletonCalls(() => flush(0))).toEqual(ALLOWED.firstRegistration.expect);
     expect(await singletonCalls(() => flush(1)), "warm").toEqual(NONE);
-    await evictDurableObject(shardStub(shard));
+    await evict(shard);
     expect(await singletonCalls(() => flush(2)), "cold").toEqual(NONE);
     expect(vectors.size).toBe(3);
   });
