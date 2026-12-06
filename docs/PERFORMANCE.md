@@ -184,9 +184,9 @@ Method:
   - it achieved under 95 % of its target;
   - it left requests unsent, or sent them over 100 ms late at p99;
   - its median request waited over 100 ms, i.e. the server queued the arrivals;
-  - (steps) its p50 is over 5 × the p50 of the lowest-rate step;
+  - (steps) its p50 is over 5 × the lowest p50 among the steps no other criterion saturated (none: skipped);
   - the p50 of its last third is over 2 × the p50 of its first third (latency still rising).
-- **The workload is drawn per arrival.** Each arrival of each stream has its own PRNG stream, seeded from (seed, stream, arrival), so the same seed sends the same operations whatever the timing. A post bills the order made by the create due 1 s earlier in the create stream's schedule (waiting for it if it is still in flight), or a seed order the import did not invoice during the window's first second.
+- **The workload is drawn per arrival.** Each arrival of each stream has its own PRNG stream, seeded from (seed, stream, arrival), so the same seed sends the same operations whatever the timing. A post bills the order made by the create due 1 s earlier in the create stream's schedule, waiting for it if it is not sent yet or still in flight. During the window's first second, or when that create was not sent or failed, it bills a seed order the import did not invoice.
 - **Mix:** 30 s at fixed rates, all streams concurrent:
   - order create: 150/s, each with ≈15 lines, a stock reserve per line and an audit row (32 documents and 15 counter increments in one transaction);
   - invoice post: 75/s;
@@ -197,7 +197,7 @@ Method:
 - **Step load:** order creates alone at 100, 200, 400 and 800/s, 10 s each. Server CPU per create is reported net of the idle rate: (window CPU − idle CPU rate × window time) ÷ creates. The *marginal* CPU per create is the rise in CPU rate over the rise in create rate from the step below. The raw figure, process CPU ÷ creates, includes background and is in the evidence.
 - **The import is closed loop:** 500-document batches, 8 in flight. Its rate is a throughput, not a latency under load.
 - **Percentiles** are nearest-rank. Error latencies are recorded apart, and every run here had 0 errors.
-- **Validity.** A run is valid only with no error, every patch delivered, no socket opened inside a measured window, and no shard instance restarted. Before each window, every client subscribes once on every shard the window uses, so its sockets are open, and every socket the clients open is counted. The engine counters (`inspect`) are sampled every second through each window, and a counter going backwards is a restart. The polling also keeps idle shards from being evicted by workerd mid-window, and its own reads are included in the counters. A run that throws is recorded as not valid, the next one still runs, and `run.ts` exits non-zero.
+- **Validity.** A run is valid only with no error, every patch delivered, no WebSocket opened inside a measured window, and no shard instance restarted. Before each window, every client that uses WebSockets subscribes once on every shard the window uses and waits until that shard's connection is open (`ready`). `httpFirst` is off, so the first result comes over the socket. Each warm-up attempt times out after 10 s and is retried up to 3 times. Every WebSocket the clients open is counted; HTTP keep-alive connections (the one-shot queries) are not. The loader and the mix's clients are closed after their phase. The engine counters (`inspect`) are sampled every second through each window, and a counter going backwards is a restart. The polling also keeps idle shards from being evicted by workerd mid-window, and its own reads are included in the counters. A run that throws is recorded as not valid with the phases it had measured, the next one still runs, and `run.ts` exits non-zero. Medians and ranges cover the valid runs only ("n valid of N").
 - **Server CPU** is the workerd process tree's. Client CPU is the harness's own. CPU is null (never 0) when it cannot be read.
 
 | | mega (1 shard) | spread (16 shards) |

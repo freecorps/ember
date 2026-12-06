@@ -1,6 +1,6 @@
 // Smoke test of the megatenant harness at a tiny SCALE (~20k rows, both modes, a few seconds per phase): the app
 // builds, the synthetic data loads through the loader mutation with its own ids and reads back equal to the
-// generator's (spot checks + every dashboard), and every phase runs valid: no error, every patch delivered, no socket
+// generator's (spot checks + every dashboard), and every phase runs valid: no error, every patch delivered, no WebSocket
 // opened inside a measured window (spread: every client is connected to every shard first), no shard restart. A
 // subscriber setup that times out fails the run. The baseline itself (SCALE 0.001) is `bun run bench`
 // (docs/PERFORMANCE.md).

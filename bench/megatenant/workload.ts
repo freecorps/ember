@@ -172,7 +172,7 @@ export interface OpenLoopOptions {
 export const SATURATED_MS = 100;
 /** Trend criterion: saturated when the last third's p50 is over TREND_FACTOR times the first third's. */
 export const TREND_FACTOR = 2;
-/** Relative criterion (`markRelativeSaturation`): a step's p50 over RELATIVE_FACTOR times the lowest step's. */
+/** Relative criterion (`markRelativeSaturation`): a step's p50 over RELATIVE_FACTOR times the lowest unsaturated step's. */
 export const RELATIVE_FACTOR = 5;
 /** Samples a third needs for the trend criterion to apply. */
 const TREND_MIN_SAMPLES = 10;
