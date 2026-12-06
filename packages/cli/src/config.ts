@@ -75,8 +75,8 @@ export interface EnvironmentConfig {
  * Job queues (ember.json `queues`). `partitions` (integer 1–32, default 1): how many action and indexing queues the
  * environment gets. Partition 0 is today's `-actions` / `-indexing` queue (bindings `EMBER_ACTIONS` /
  * `EMBER_INDEXING`); partition i ≥ 1 is `-act-<i>` / `-idx-<i>` (`EMBER_ACTIONS_<i>` / `EMBER_INDEXING_<i>`). Each
- * queue takes 5,000 msgs/s and 250 concurrent consumer invocations, so P queues add up once the runtime routes a
- * shard's jobs to one partition (runtime routing: #219b; until then the partitions are created and consumed but idle).
+ * queue takes 5,000 msgs/s and 250 concurrent consumer invocations, and the runtime routes each shard's jobs to one
+ * partition, so P queues add up (contracts.md "Queue partitions").
  * With 1 (or absent) nothing changes. A top-level value applies to every environment without its own, previews included.
  */
 export interface QueueSettings {
