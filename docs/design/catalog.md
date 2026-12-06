@@ -911,7 +911,7 @@ No minimum `@freecorps/ember-audit` version is needed (§5).
 
 ## 16. Open questions and objections
 
-- **Q1** Keyed hash (SipHash with a per-environment secret recorded like N) against adversarial shard names? It costs one more value that must never change. This note says no; the owner decides.
+- **Q1** Keyed hash (SipHash with a per-environment secret recorded like N) against adversarial shard names? It costs one more value that must never change. **Decided by the owner (2026-12-06): no.** The bucket hash stays unkeyed Murmur3 x86_32 (§3). The owner also approved §15 as written.
 - **Q2** Is N = 32 the right default (P6, §2)? It removes plan detection for the default and fits Free; the costs are a longer W and a 1.5B ceiling. Settled by R18: if DO RPCs do not count as subrequests, or Free's CPU or daily DO quota rules out N = 32 pages anyway, the fallback is to keep 256 and require an explicit `directory.buckets` on a new environment, refusing its first upload without it.
 - **Q4** Should target seeding (§8) be skipped when #220 lands in the same release as the default flip?
 
