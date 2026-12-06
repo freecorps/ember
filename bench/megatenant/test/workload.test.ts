@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { counterDelta } from "../harness.ts";
-import { collectRuns } from "../runs.ts";
+import { collectRuns, retryWithTimeout } from "../runs.ts";
 import { cpuPerOp, latency, marginalCpuUs, percentile, spread } from "../stats.ts";
 import { markRelativeSaturation, openLoop, POST_LAG_S, workloadPlan, workloadRng, type WorkloadShape } from "../workload.ts";
 
@@ -228,6 +228,36 @@ describe("run loop", () => {
     expect(failed).toEqual([{ valid: false, invalid: ["threw: import check: order x differs"], mode: "spread", run: 1, threw: true }]);
     expect([results.mega?.length, results.spread?.length]).toEqual([2, 1]);
     expect((await collectRuns(["mega"], 1, async () => ({ valid: true, invalid: [] }), () => {})).valid).toBe(true);
+  });
+});
+
+describe("warm-up retry", () => {
+  it("an attempt that never answers times out, aborts, and counts toward the attempts", async () => {
+    const aborted: number[] = [];
+    const retried: string[] = [];
+    let calls = 0;
+    const never = (signal: AbortSignal) => {
+      const n = ++calls;
+      signal.addEventListener("abort", () => aborted.push(n));
+      return new Promise<never>(() => {});
+    };
+    const t0 = performance.now();
+    await expect(retryWithTimeout(never, { attempts: 3, timeoutMs: 20, what: "warm-up on org:a (ws)", onRetry: (e) => retried.push((e as Error).message) })).rejects.toThrow(
+      "warm-up on org:a (ws): timed out after 0.02 s (attempt 3 of 3)",
+    );
+    expect(performance.now() - t0).toBeLessThan(1_000);
+    expect(calls).toBe(3);
+    expect(aborted).toEqual([1, 2, 3]);
+    expect(retried).toEqual(["warm-up on org:a (ws): timed out after 0.02 s (attempt 1 of 3)", "warm-up on org:a (ws): timed out after 0.02 s (attempt 2 of 3)"]);
+  });
+
+  it("a timed-out attempt followed by one that answers succeeds; a fast answer is not timed out", async () => {
+    let calls = 0;
+    const second = () => (++calls === 1 ? new Promise<never>(() => {}) : Promise.resolve("ok"));
+    await expect(retryWithTimeout(second, { attempts: 3, timeoutMs: 20, what: "w" })).resolves.toBe("ok");
+    expect(calls).toBe(2);
+    const fails = () => Promise.reject(new Error("socket closed"));
+    await expect(retryWithTimeout(fails, { attempts: 2, timeoutMs: 1_000, what: "w" })).rejects.toThrow("socket closed");
   });
 });
 

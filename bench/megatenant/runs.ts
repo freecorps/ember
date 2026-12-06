@@ -1,5 +1,6 @@
 // The run loop of run.ts (#233): RUNS passes over the modes, where a run that throws is recorded as not valid (with
-// what it threw) and the next one starts, so the evidence is always written and covers every run.
+// what it threw) and the next one starts, so the evidence is always written and covers every run. Also the harness's
+// retry with a timeout per attempt (`retryWithTimeout`, the warm-up calls).
 
 import type { Mode } from "./shape.ts";
 
@@ -31,4 +32,35 @@ export async function collectRuns<R extends { valid: boolean; invalid: string[] 
   }
   const valid = failed.length === 0 && Object.values(results).every((rs) => rs.every((r) => r.valid));
   return { results, failed, valid };
+}
+
+/**
+ * Calls `attempt` until it resolves, at most `attempts` times, `delayMs` apart. Each attempt has `timeoutMs`: past it,
+ * its signal aborts and the attempt counts as failed (toward `attempts`), so a call that never answers cannot hang the
+ * run. The last failure is thrown.
+ */
+export async function retryWithTimeout<T>(
+  attempt: (signal: AbortSignal) => Promise<T>,
+  o: { attempts: number; timeoutMs: number; what: string; delayMs?: number; onRetry?: (e: unknown, attempt: number) => void },
+): Promise<T> {
+  for (let n = 1; ; n++) {
+    const ac = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const e = new Error(`${o.what}: timed out after ${o.timeoutMs / 1000} s (attempt ${n} of ${o.attempts})`);
+        ac.abort(e);
+        reject(e);
+      }, o.timeoutMs);
+    });
+    try {
+      return await Promise.race([attempt(ac.signal), timeout]);
+    } catch (e) {
+      if (n >= o.attempts) throw e;
+      o.onRetry?.(e, n);
+      await new Promise((r) => setTimeout(r, o.delayMs ?? 0));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }

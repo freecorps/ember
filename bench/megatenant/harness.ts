@@ -28,6 +28,7 @@ import { unsafeRef } from "@freecorps/ember-server";
 import { encodeJsonStable } from "@freecorps/ember-values";
 import { loaderBatches, type SyntheticConfig, type SyntheticData } from "@freecorps/ember-testing/synthetic";
 import { cpuMeter, workerdPids } from "./cpu.ts";
+import { retryWithTimeout } from "./runs.ts";
 import type schema from "./ember/schema.ts";
 import { BOARDS, boardName, DEFAULT_SEED, idsEndFor, megatenantData, type Mode } from "./shape.ts";
 import { cpuPerOp, latency, marginalCpuUs, type Latency } from "./stats.ts";
@@ -39,6 +40,9 @@ const ADMIN_TOKEN = "megatenant-bench-admin";
 const INSPECT_POLL_MS = 1_000;
 /** Subscribers must all have their first result within this (else the run throws, and run.ts records it as invalid). */
 const SUBSCRIBE_TIMEOUT_MS = 30_000;
+/** A warm-up call (per client and shard) is retried up to WARM_ATTEMPTS times, each attempt WARM_TIMEOUT_MS at most. */
+const WARM_ATTEMPTS = 3;
+const WARM_TIMEOUT_MS = 10_000;
 
 /** Target arrivals per second of each mix operation (open loop). */
 export interface MixRates {
@@ -442,9 +446,10 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
      * socket (without one it goes over HTTP), so "ws" subscribes until the first result and the shard's connection
      * state is `open` (`ready` received): the socket then stays open (`idleTimeoutMs`) for the window's mutations. Clients warm in parallel, each walking the shards in turn (a burst
      * of every pair at once made Bun's fetch drop pooled connections), and a failed warm-up call is retried: it is
-     * not measured.
+     * not measured. Each attempt times out after WARM_TIMEOUT_MS (its subscription is dropped), which counts toward
+     * WARM_ATTEMPTS.
      */
-    const warmOne = (c: EmberClient, shard: string, transport: "http" | "ws"): Promise<unknown> => {
+    const warmOne = (c: EmberClient, shard: string, transport: "http" | "ws", signal: AbortSignal): Promise<unknown> => {
       if (transport === "http") return c.query(summaryRef, {}, { shard, transport: "http" });
       return new Promise<void>((resolve, reject) => {
         let done = false;
@@ -464,6 +469,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
         const check = () => {
           if (result && c.connectionState().shards[shard] === "open") finish();
         };
+        signal.addEventListener("abort", () => finish(signal.reason instanceof Error ? signal.reason : new Error("warm-up aborted")), { once: true });
         offState = c.onConnectionStateChange(check);
         off = c.subscribe(summaryRef, {}, { shard }, (s) => {
           if (done || (s.status !== "success" && s.status !== "error")) return;
@@ -481,16 +487,13 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
       Promise.all(
         cs.map(async (c) => {
           for (const shard of shards) {
-            for (let attempt = 1; ; attempt++) {
-              try {
-                await warmOne(c, shard, transport);
-                break;
-              } catch (e) {
-                if (attempt >= 3) throw e;
-                log(`[${mode}] warm-up on ${shard} (${transport}) failed, retrying: ${(e as Error).message}`);
-                await sleep(200);
-              }
-            }
+            await retryWithTimeout((signal) => warmOne(c, shard, transport, signal), {
+              attempts: WARM_ATTEMPTS,
+              timeoutMs: WARM_TIMEOUT_MS,
+              delayMs: 200,
+              what: `warm-up on ${shard} (${transport})`,
+              onRetry: (e) => log(`[${mode}] warm-up on ${shard} (${transport}) failed, retrying: ${(e as Error).message}`),
+            });
           }
         }),
       );
