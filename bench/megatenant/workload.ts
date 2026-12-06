@@ -24,8 +24,14 @@ export interface OpenLoopResult {
   firstErrors: string[];
   /** Completed requests per second, over the window plus the drain of the last ones in flight. */
   achievedPerSecond: number;
-  /** Achieved under 95 % of the target, requests left unsent, or sends late by more than 100 ms at p99. */
+  /** Any `saturatedBy` reason. */
   saturated: boolean;
+  /**
+   * Why the stream is saturated: the client could not keep the schedule (`unsent`, `send lag p99 > 100 ms`), the server
+   * did not keep up with the arrivals (`achieved < 95 % of target`), or it queued them (`p50 > 100 ms`: the median
+   * request waited over 100 ms from its intended send time; this harness's operations take a few ms unloaded).
+   */
+  saturatedBy: string[];
   /** Successful requests: from the intended send time to the response. */
   ms: Latency;
   /** Failed requests, the same way (counted apart from `ms`). */
@@ -45,6 +51,9 @@ export interface OpenLoopOptions {
   /** Sends arrival `i`. */
   fire: (i: number) => Promise<unknown>;
 }
+
+/** The delay past which a stream counts as saturated (see `saturatedBy`). */
+export const SATURATED_MS = 100;
 
 const now = () => performance.now();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -99,6 +108,13 @@ export async function openLoop(o: OpenLoopOptions): Promise<OpenLoopResult> {
   const seconds = Math.max(o.ms, now() - t0) / 1000;
   const achievedPerSecond = Math.round((ok / seconds) * 10) / 10;
   const sendLagMs = latency(lag);
+  const ms = latency(lat);
+  const saturatedBy = [
+    ...(intended > sent ? ["unsent"] : []),
+    ...((sendLagMs.p99 ?? 0) > SATURATED_MS ? [`send lag p99 > ${SATURATED_MS} ms`] : []),
+    ...(achievedPerSecond < 0.95 * o.rate ? ["achieved < 95 % of target"] : []),
+    ...((ms.p50 ?? 0) > SATURATED_MS ? [`p50 > ${SATURATED_MS} ms`] : []),
+  ];
   return {
     method: "open loop",
     targetPerSecond: o.rate,
@@ -110,8 +126,9 @@ export async function openLoop(o: OpenLoopOptions): Promise<OpenLoopResult> {
     errors,
     firstErrors,
     achievedPerSecond,
-    saturated: intended - sent > 0 || achievedPerSecond < 0.95 * o.rate || (sendLagMs.p99 ?? 0) > 100,
-    ms: latency(lat),
+    saturated: saturatedBy.length > 0,
+    saturatedBy,
+    ms,
     errorMs: latency(errLat),
     sendLagMs,
     maxInFlight: o.maxInFlight,

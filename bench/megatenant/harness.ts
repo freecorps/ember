@@ -14,7 +14,7 @@
 // A run is valid only with no error anywhere, every patch delivered and the engine counters consistent (no shard
 // restarted between two samples): `result.valid`, and `result.invalid` says why not.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { cpus, loadavg, release, totalmem, type as osType } from "node:os";
 import { join } from "node:path";
 import { buildWorker, codegen, loadProject, startLocal } from "@freecorps/ember-cli";
@@ -156,15 +156,22 @@ export interface HarnessResult {
 const now = () => performance.now();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** A package's version from the workspace's node_modules (null when not found). */
-function versionOf(pkg: string): string | null {
-  for (let dir = BENCH_DIR; ; ) {
-    const f = join(dir, "node_modules", pkg, "package.json");
-    if (existsSync(f)) return (JSON.parse(readFileSync(f, "utf8")) as { version: string }).version;
+/** The directory of package `pkg` as Node would find it from `from` (node_modules upwards, symlinks resolved). */
+function packageDir(pkg: string, from: string): string | null {
+  for (let dir = from; ; ) {
+    const d = join(dir, "node_modules", pkg);
+    if (existsSync(join(d, "package.json"))) return realpathSync(d);
     const up = join(dir, "..");
     if (up === dir) return null;
     dir = up;
   }
+}
+
+/** Miniflare's version as the CLI resolves it, and workerd's as Miniflare does (null when not found). */
+function serverVersions(): { miniflare: string | null; workerd: string | null } {
+  const version = (dir: string | null) => (dir ? (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version: string }).version : null);
+  const mf = packageDir("miniflare", join(BENCH_DIR, "..", "..", "packages", "cli"));
+  return { miniflare: version(mf), workerd: version(mf && packageDir("workerd", mf)) };
 }
 
 function sqliteBytes(dir: string): number {
@@ -696,8 +703,7 @@ export async function runHarness(o: HarnessOptions = {}): Promise<HarnessResult>
         os: `${osType()} ${release()} ${process.arch}`,
         loadavgBefore: loadBefore,
         runtime: process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.version}`,
-        workerd: versionOf("workerd"),
-        miniflare: versionOf("miniflare"),
+        ...serverVersions(),
       },
     };
   } finally {

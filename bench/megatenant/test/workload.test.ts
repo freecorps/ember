@@ -55,12 +55,20 @@ describe("open loop", () => {
     expect(r.sent).toBe(60);
     expect(r.ok).toBe(60);
     expect(r.ms.p50).toBeGreaterThanOrEqual(4);
+    expect(r.saturatedBy).toEqual([]);
+  });
+
+  it("a server that keeps the rate but queues the arrivals is saturated", async () => {
+    // Every request takes 150 ms: the throughput holds (enough in flight) but each one waits past SATURATED_MS.
+    const r = await openLoop({ rate: 100, ms: 200, maxInFlight: 100, fire: () => new Promise((ok) => setTimeout(ok, 150)) });
+    expect(r.saturatedBy).toContain("p50 > 100 ms");
   });
 
   it("a server slower than the rate shows up as latency and saturation, not as a lower rate", async () => {
     // One request in flight, each takes 20 ms, 200/s asked: requests queue behind each other and the wait counts.
     const r = await openLoop({ rate: 200, ms: 200, maxInFlight: 1, fire: () => new Promise((ok) => setTimeout(ok, 20)) });
     expect(r.saturated).toBe(true);
+    expect(r.saturatedBy).toContain("achieved < 95 % of target");
     expect(r.ms.max!).toBeGreaterThan(100);
     expect(r.achievedPerSecond).toBeLessThan(0.95 * 200);
   });

@@ -197,7 +197,7 @@ const md: string[] = [
   "|---|" + modes.map(() => "---|").join(""),
   ...summaryRows.map(([name, pick]) => `| ${name} | ${modes.map((m) => cell(results[m]!, pick)).join(" | ")} |`),
   "",
-  "Open loop: requests arrive at the target rate whatever the server does, and latency runs from each request's intended send time (a slow server delays the schedule and the delay counts). A step is saturated when it achieved under 95 % of its target, left requests unsent, or sent them over 100 ms late at p99. Raw numbers (every run, engine counters by SQL statement kind, error latencies, send lag): `megatenant.json`; log: `megatenant.txt`.",
+  "Open loop: requests arrive at the target rate whatever the server does, and latency runs from each request's intended send time (a slow server delays the schedule and the delay counts). A step is saturated when it achieved under 95 % of its target, left requests unsent, sent them over 100 ms late at p99, or its median request waited over 100 ms (the server queued the arrivals); `saturatedBy` in the JSON says which. Raw numbers (every run, engine counters by SQL statement kind, error latencies, send lag): `megatenant.json`; log: `megatenant.txt`.",
   "",
 ];
 mkdirSync(evidence, { recursive: true });
