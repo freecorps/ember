@@ -10,7 +10,8 @@
 //     `env["SHARD"]`, `const { SYSTEM } = env`): aliasing the namespace (`const ns = env.SYSTEM`) is caught where it is
 //     read. The binding names are configurable for auth (`binding`), and stay a string the helpers resolve;
 //   - `shardStub(…, REPLICATED_SOURCE)` or `shardStub(…, "global:main")` outside stubs.ts (use `singletonStub(env,
-//     "global", manifest)`);
+//     "global", manifest)`). Literal names only: a variable that resolves to `global:main` is not caught here (the
+//     runtime's own `shardStub` counts it; the public, uncounted one must not be given a singleton name);
 //   - `nativeShardStub` (the uncounted helper `@freecorps/ember-runtime` exports as `shardStub`, for app code) named
 //     anywhere but stubs.ts and the runtime's index.ts;
 // and checks that `SHARD_ENTRY_POINTS` (packages/runtime/src/shard.ts) lists exactly the Shard's public methods (RPC
@@ -45,9 +46,10 @@ export const SHARD_FILE = "packages/runtime/src/shard.ts";
 const ID_METHODS = new Set(["idFromName", "getByName", "idFromString"]);
 /**
  * A file that mentions none of these cannot break a rule (checkRepo skips parsing it). `ShardStub` covers
- * `nativeShardStub`. Every name a rule looks at must match: the test checks one snippet per rule.
+ * `nativeShardStub`; `\\u` and `\\x` keep files with escaped names (`\\u0053YSTEM`, `"\\x53YSTEM"`). Every name a
+ * rule looks at must match: the test checks one snippet per rule.
  */
-export const MENTIONS = /idFromName|getByName|idFromString|SHARD|SYSTEM|AUTH|shardStub|ShardStub|\\u/;
+export const MENTIONS = /idFromName|getByName|idFromString|SHARD|SYSTEM|AUTH|shardStub|ShardStub|\\[ux]/;
 const BINDINGS = new Set(["SHARD", "SYSTEM", "AUTH"]);
 /** Arguments that name a singleton instance: the message then points at the helper to use. */
 const SINGLETON_ARG = /^(["'`](system|auth|global:main)["'`]|REPLICATED_SOURCE|.*\binstance\b.*)$/;
@@ -203,8 +205,8 @@ export function checkRepo(root: string): Violation[] {
     }
     for (const f of sourceFiles(src)) {
       const text = readFileSync(f, "utf8");
-      // Only files that mention a name the rules look at are parsed (about 1 in 7); `\\u` keeps files with escaped
-      // identifiers (`\\u0053YSTEM`) in.
+      // Only files that mention a name the rules look at are parsed (about 1 in 7); `\\u` and `\\x` keep files with
+      // escaped names (`\\u0053YSTEM`, `env["\\x53YSTEM"]`) in.
       if (!MENTIONS.test(text)) continue;
       out.push(...checkFile(relative(root, f).split("\\").join("/"), text));
     }

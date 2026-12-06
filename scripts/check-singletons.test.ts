@@ -154,6 +154,8 @@ export const SHARD_ENTRY_POINTS = [${listed}] as const;`;
       `shardStub(env, m, REPLICATED_SOURCE)`,
       `import { nativeShardStub } from "./stubs.ts"; nativeShardStub(env, m, s);`,
       `env.\\u0053YSTEM`,
+      `env["\\x53YSTEM"].get(id)`,
+      `env["\\x41UTH"]`,
     ];
     for (const code of snippets) {
       expect(MENTIONS.test(code)).toBe(true);
