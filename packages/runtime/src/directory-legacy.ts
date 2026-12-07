@@ -340,7 +340,8 @@ export class LegacyCatalog {
    * from `copying` on, a forward to the shard's bucket first (a refusal refuses the registration) and its time (V12).
    */
   async register(shard: string, dir: { registeredAt?: unknown } | undefined, targets: () => { registered: boolean; snapshot: boolean }): Promise<{ registered: boolean; snapshot: boolean } | undefined> {
-    if (!DIR_TEST_FLAG || !isValidShardName(shard)) return undefined;
+    // `global:main` is never in the catalog (the copy and the mirror skip it): its own registration stays today's no-op.
+    if (!DIR_TEST_FLAG || !isValidShardName(shard) || shard === REPLICATED_SOURCE) return undefined;
     let at = Number.isSafeInteger(dir?.registeredAt) && (dir!.registeredAt as number) >= 0 ? (dir!.registeredAt as number) : undefined;
     if (this.phase === "global") {
       // Today's path in `global` without a dual write (K2): before `copying` no shard holds the secret in production

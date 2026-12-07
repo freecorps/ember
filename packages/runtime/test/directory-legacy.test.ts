@@ -1195,19 +1195,33 @@ describe("global:main's write checks run in the write's own synchronous section 
       release();
       // The freeze read of this instance, then a `retired` proposal the root merges and whose answer is lost.
       expect(await legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "pend:0", registeredAt: 1 }] })).toMatchObject({ ok: true, state: "applied" });
-      const inner = legacy as unknown as { rootFirst(p: { legacy?: LegacyPhase }): Promise<boolean>; host: LegacyHost };
+      const inner = legacy as unknown as { rootFirst(p: { legacy?: LegacyPhase }): Promise<boolean>; tick(): Promise<void>; host: LegacyHost };
       const real = inner.host.dirLegacy;
       inner.host.dirLegacy = async (a) => {
         await real(a);
         throw new Error("the answer was lost");
       };
       expect(await inner.rootFirst({ legacy: "retired" })).toBe(false);
-      inner.host.dirLegacy = real;
+      // The root the proposal reached: from now on it answers `retired` (the scratch root merges what it is sent).
+      const sent: Array<LegacyPhase | undefined> = [];
+      inner.host.dirLegacy = async (a) => {
+        sent.push(a.legacy);
+        const r = await real(a);
+        return r.ok ? { ...r, legacy: legacyRankOf(r.legacy) < legacyRankOf("retired") ? "retired" : r.legacy } : r;
+      };
+      const pending = inner.host.getMeta("dir_root_pending");
       const mirrored = await legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "pend:1", registeredAt: 1 }] });
       const registered = await legacy.register("pend:2", { registeredAt: 5 }, targets);
-      return { mirrored, registered, phase: legacy.phase, rows: rows() };
+      const before = { mirrored, registered, phase: legacy.phase, rows: rows(), pending };
+      // The repair (the alarm's tick) sends the pending `retired` again and commits it; then the mirror is told `retired`.
+      await inner.tick();
+      const after = { sent, phase: legacy.phase, pending: inner.host.getMeta("dir_root_pending"), next: await legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "pend:3", registeredAt: 1 }] }), rows: rows() };
+      return { before, after };
     });
-    expect(seen).toMatchObject({ mirrored: { ok: false, code: "Unavailable" }, registered: { registered: false }, phase: "copied", rows: ["pend:0"] });
+    expect(seen.before).toMatchObject({ mirrored: { ok: false, code: "Unavailable" }, registered: { registered: false }, phase: "copied", rows: ["pend:0"] });
+    expect(JSON.parse(String(seen.before.pending))).toMatchObject({ legacy: "retired" });
+    expect(seen.after).toMatchObject({ phase: "retired", pending: null, next: { ok: true, state: "retired" }, rows: ["pend:0"] });
+    expect(seen.after.sent).toContain("retired");
   });
 
   it("a registration whose freeze read commits `retired` writes no legacy row", async () => {
@@ -1253,5 +1267,24 @@ describe("global:main's write checks run in the write's own synchronous section 
       return { ans, rows: rows() };
     });
     expect(seen).toEqual({ ans: { ok: true, state: "applied", applied: 1, skipped: ["global:main"] }, rows: ["rest:1"] });
+  });
+
+  it("a registration of `global:main` itself stays today's no-op: no legacy row, in `global` and from `copying` on (CodeRabbit r4833492325)", async () => {
+    for (const phase of ["global", "copied"] as const) {
+      const seen = await scratch({ phase, rootLegacy: phase }, async ({ legacy, release, rows }) => {
+        release();
+        let called = false;
+        const out = await legacy.register("global:main", { registeredAt: 5 }, () => {
+          called = true;
+          return { registered: true, snapshot: false };
+        });
+        return { out, called, rows: rows() };
+      });
+      expect(seen, phase).toEqual({ out: undefined, called: false, rows: [] });
+    }
+    // Through the real object: the direct call with a dual-write time writes no legacy row for the reserved name.
+    await adopted();
+    await gm().registerShard("global:main", { dir: { registeredAt: 5 } });
+    expect(await legacyRow("global:main")).toBeNull();
   });
 });
