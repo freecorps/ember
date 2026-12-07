@@ -251,6 +251,24 @@ describe("#298: more than 100 jwks rows in the Auth DO", () => {
   const isLive = (r: Row) => r.expiresAt === null || new Date(r.expiresAt).getTime() > Date.now();
   const DAY = 24 * 60 * 60 * 1000;
 
+  it("the first key a fresh Auth DO mints goes through the adapter's onCreate (full and lazy): the front follows it", async () => {
+    for (const ns of [env.AUTH_REFRESH, env.AUTH_REFRESH_LAZY]) {
+      const stub = stubOf(ns, `first-mint-${rnd()}`);
+      // The first call boots the object (its jwks pass on the empty table writes the mark), then mints the first key.
+      const kid = (await stub.signingKey()).kid;
+      const state = await runInDurableObject(stub, (_i, st) => ({
+        jwks: st.storage.sql.exec(`SELECT rowid AS r, "id" FROM "jwks"`).toArray(),
+        meta: st.storage.sql.exec(`SELECT "key", "value" FROM "_ember_auth_meta" WHERE "key" LIKE 'jwks%' ORDER BY "key"`).toArray(),
+      }));
+      expect(state.jwks).toEqual([{ r: 0, id: kid }]);
+      // `jwks_front` is written only by `noteJwksRowid`, which only the adapter's onCreate calls for this insert.
+      expect(state.meta).toEqual([
+        { key: "jwks_front", value: "0" },
+        { key: "jwks_rowid", value: "0" },
+      ]);
+    }
+  });
+
   it("110 rotations, then a restart: every key published, the newest signs and nothing is minted; the boot deletes past-grace rows and retires surplus live keys", async () => {
     const stub = stubOf(env.AUTH_REFRESH_LAZY, `jwks-many-${rnd()}`);
     let last: Awaited<ReturnType<AuthRpc["rotateJwks"]>> | undefined;
