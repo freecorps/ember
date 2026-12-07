@@ -146,7 +146,6 @@ describe("Worker minter = Better Auth's getJwtToken (differential, random sessio
   const SECRETS = [legacy, rotated(1), rotated(3, 2)];
   // Every `claims` function under every secret setup; TTLs, users, names and organizations at random.
   const seeds = CLAIM_FUNCTIONS.flatMap((_, i) => SECRETS.map((_, j) => ({ seed: 1 + i * SECRETS.length + j, claims: CLAIM_FUNCTIONS[i]!, secrets: SECRETS[j]! })));
-  let withOrg = 0;
   for (const { seed, claims, secrets } of seeds) {
     it(`seed ${seed}: claims ${claims.name}, ${secrets.secrets ? `generations ${secrets.secrets.map((g) => g.version).join(",")}` : "legacy secret"}`, async () => {
       const r = rng(seed);
@@ -156,13 +155,17 @@ describe("Worker minter = Better Auth's getJwtToken (differential, random sessio
       const ttl = jwtTtlSeconds(jwtTtl)!;
       const imports = new SigningKeyImports("acme");
       const users = 2 + r.int(3);
+      // Every seed covers a session with an active organization: this user's, at least.
+      const orgUser = r.int(users);
       let checked = 0;
       for (let u = 0; u < users; u++) {
         const bearer = await d.signUp(`${r.pick(["a", "b", "c"])}${seed}-${u}@example.com`, r.pick(NAMES));
         // Sessions: the sign-up's, then sometimes an organization made active on it.
-        if (r.next() < 0.6) {
+        let orgId: string | null = null;
+        if (u === orgUser || r.next() < 0.6) {
           const org = await d.request("/organization/create", { body: { name: `Org ${u}`, slug: `org-${seed}-${u}` }, headers: { authorization: `Bearer ${bearer}` } });
           expect(org.status).toBe(200);
+          orgId = ((await org.json()) as { id: string }).id;
         }
         const doToken = await d.token(bearer);
         const memo = await d.signingKey();
@@ -185,7 +188,9 @@ describe("Worker minter = Better Auth's getJwtToken (differential, random sessio
         expect(w.exp! - w.iat!).toBe(payload.exp! - payload.iat!);
         expect(payload.exp! - payload.iat!).toBe(toExpJWT(jwtTtl ?? "5m", 0));
         expect(w.iat).toBe(iat);
-        if (typeof payload.org === "string") withOrg++;
+        // The organization made active on this session is in both tokens (`org`), and only then.
+        if (orgId !== null) expect(payload.org).toBe(orgId);
+        else expect(payload).not.toHaveProperty("org");
         // Registered names from `claims` are dropped on both: Ember's own iss/aud/sub/exp win, no nbf/jti.
         expect(payload.iss).toBe(issuer);
         expect(payload.aud).toBe(issuer);
@@ -201,8 +206,6 @@ describe("Worker minter = Better Auth's getJwtToken (differential, random sessio
       expect(checked).toBe(users);
     });
   }
-
-  it("the runs above covered sessions with an active organization", () => expect(withOrg).toBeGreaterThan(3));
 
   it("the minter drops registered names even when the grant's payload carries them", () => {
     const p = mintPayload({ p: { iss: "x", aud: "y", exp: 1, nbf: 2, jti: "j", iat: 3, sub: "s", a: 1 }, sub: "u", iat: 100, ttl: 300, issuer: ORIGIN });
