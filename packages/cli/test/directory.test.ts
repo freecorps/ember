@@ -219,4 +219,16 @@ describe("the directory flags belong to `ember shards directory` (Mira r48320461
       expect(String(e), args.join(" ")).not.toMatch(/Unknown option/);
     }
   });
+
+  it("`--kind` is refused by `shards directory`, which scopes nothing by kind, and still taken by `shards ls` (CodeRabbit r4833492316)", async () => {
+    for (const args of [
+      ["shards", "directory", "prune", "--quarantined", "all", "--kind", "org", "--yes"],
+      ["shards", "--kind", "org", "directory", "prune", "--quarantined", "all", "--yes"],
+      ["shards", "directory", "status", "--kind", "org"],
+    ]) {
+      await expect(main(args), args.join(" ")).rejects.toThrow("Unknown option '--kind'");
+    }
+    const e = await main(["shards", "ls", "--kind", "org"]).then(() => null, (x: unknown) => x);
+    expect(String(e)).not.toMatch(/Unknown option/);
+  });
 });

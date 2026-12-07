@@ -652,10 +652,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     }
     case "shards": {
       // `--quarantine`, `--quarantined` and `--yes` belong to `shards directory …` only: any other subcommand refuses
-      // them as unknown options (the subcommand is read first, leniently, so the flags may come before it).
-      const shardsOptions = { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, kind: { type: "string" }, json: { type: "boolean" }, registry: { type: "string" } } as const;
-      const directoryOptions = { ...shardsOptions, quarantine: { type: "boolean" }, quarantined: { type: "boolean" }, yes: { type: "boolean" } } as const;
-      const isDirectory = parseArgs({ args: rest, allowPositionals: true, strict: false, options: directoryOptions }).positionals[0] === "directory";
+      // them as unknown options (the subcommand is read first, leniently, so the flags may come before it). `--kind`
+      // belongs to `shards ls` only: no directory command scopes by kind, so it refuses `--kind` rather than ignore it.
+      const sharedOptions = { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" }, registry: { type: "string" } } as const;
+      const shardsOptions = { ...sharedOptions, kind: { type: "string" } } as const;
+      const directoryOptions = { ...sharedOptions, quarantine: { type: "boolean" }, quarantined: { type: "boolean" }, yes: { type: "boolean" } } as const;
+      const isDirectory = parseArgs({ args: rest, allowPositionals: true, strict: false, options: { ...shardsOptions, ...directoryOptions } }).positionals[0] === "directory";
       const { values, positionals } = isDirectory
         ? parseArgs({ args: rest, allowPositionals: true, options: directoryOptions })
         : parseArgs({ args: rest, allowPositionals: true, options: shardsOptions });
