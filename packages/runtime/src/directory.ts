@@ -654,8 +654,8 @@ export class DirRoot extends DirectoryObject {
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
     if (a.legacy !== undefined && legacyRank(a.legacy) < 0) return refuse("DirectoryMismatch", "legacy", `not a legacy phase: ${JSON.stringify(a.legacy)}`);
     if (a.frozenAt !== undefined && (!Number.isSafeInteger(a.frozenAt) || a.frozenAt < 0)) return refuse("DirectoryMismatch", "frozen", "a freeze time is an integer (ms)");
-    this.decide();
-    const record = this.record();
+    // A root never created (a `global` environment) stays empty: nothing to merge without an adopted layout.
+    const record = this.persisted ? (this.decide(), this.record()) : null;
     if (!record) return refuse("DirectoryMismatch", "not-adopted", "the directory root has adopted no layout");
     this.storage.transactionSync(() => {
       if (a.legacy !== undefined && legacyRank(a.legacy) > legacyRank(this.legacyPhase)) this.setMeta("legacy", a.legacy);

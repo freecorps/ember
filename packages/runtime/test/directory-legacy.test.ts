@@ -110,8 +110,11 @@ describe("a global environment (no layout): the always-on items only", () => {
     expect(await register(name!)).not.toBeNull();
     expect(await legacyRow(name!)).not.toBeNull();
     expect(await runInDurableObject(byName(name!), (i: Shard) => inner(i).getMeta("dir_registered"))).toBeNull();
-    // legacyMirror in the `global` phase applies (a duplicate of the dual write's own legacy row is harmless).
-    expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [] })).toEqual({ ok: true, state: "applied", applied: 0 });
+    // No bucket calls legacyMirror in a `global` environment; one that did would find no root to read the freeze from
+    // (and create none): Unavailable, nothing written.
+    expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [{ shard: "plain:mirrored", registeredAt: 1 }] })).toMatchObject({ ok: false, code: "Unavailable", reason: "directory" });
+    expect(await legacyRow("plain:mirrored")).toBeNull();
+    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "none" });
     expect(await gm().legacyMirror({ p: 0, rows: [] })).toMatchObject({ ok: false, code: "Unavailable", reason: "protocol" });
   });
 });

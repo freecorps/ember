@@ -126,6 +126,7 @@ export class LegacyCatalog {
         const frozen = this.frozenAt;
         const ans = await this.host.dirLegacy({ p: DIR_PROTOCOL, legacy: proposal.legacy ?? this.phase, ...(proposal.frozenAt !== undefined ? { frozenAt: proposal.frozenAt } : frozen !== null ? { frozenAt: frozen } : {}) });
         if (!ans.ok) throw new Error(`${ans.code} (${ans.reason}): ${ans.message}`);
+        const before = legacyRank(this.phase);
         this.host.db.transaction(() => {
           if (legacyRank(ans.legacy) > legacyRank(this.phase)) this.host.setMeta("dir_legacy", ans.legacy);
           const f = this.frozenAt;
@@ -133,6 +134,8 @@ export class LegacyCatalog {
           if (this.host.getMeta("dir_record") === null) this.host.setMeta("dir_record", JSON.stringify(ans.record));
         });
         this.freezeRead = true;
+        // A phase committed or read back (a crash between the root's ack and the commit, V2): the copy runs, or checks it is done.
+        if (legacyRank(this.phase) > before) this.host.wake(Date.now());
         return true;
       } catch (e) {
         console.error("ember: shard catalog: the directory root did not ack global:main's legacy state", e);
@@ -204,10 +207,9 @@ export class LegacyCatalog {
       return unavailable(`a legacy mirror batch is 0..${MIRROR_BATCH} rows of a valid shard name and an integer registeredAt`, "protocol");
     }
     if (legacyRank(this.phase) >= legacyRank("retired")) return { ok: true, state: "retired" };
-    if (this.phase !== "global") {
-      const w = await this.writable();
-      if (w !== true) return w;
-    }
+    // In every phase (buckets exist only once the root adopted a layout): the size cap holds from the first batch.
+    const w = await this.writable();
+    if (w !== true) return w;
     return { ok: true, state: "applied", applied: this.write(rows) };
   }
 
@@ -274,7 +276,7 @@ export class LegacyCatalog {
     const groups = new Map<number, Array<{ shard: string; registeredAt: number }>>();
     const bad: QuarantineEntry[] = [];
     for (const r of db.exec(`SELECT rowid AS id, CAST(shard AS BLOB) AS raw, registered_at FROM ${DIRECTORY_TABLE} WHERE rowid > ? AND rowid <= ? ORDER BY rowid`, cursor, end).rows) {
-      const shard = wtf8(new Uint8Array(r.raw as ArrayBuffer));
+      const shard = wtf8(r.raw instanceof Uint8Array ? r.raw : new Uint8Array(r.raw as unknown as ArrayBuffer));
       const row = { shard, registeredAt: Number(r.registered_at) };
       if (!isValidShardName(shard)) bad.push({ ...row, rowId: Number(r.id), at: Date.now() });
       else if (bucketOf(shard, rec.n) > last) {
