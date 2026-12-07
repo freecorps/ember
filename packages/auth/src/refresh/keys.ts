@@ -43,8 +43,9 @@ export interface AuthKeyStatus {
 /**
  * `rotateJwks`' answer: the Auth DO's public JWKS, plus the generation the readable key material is now wrapped under.
  * `replayed`: the rotation id was already applied (§4.3), so this is the recorded answer of the call that minted.
- * `order: "newest-first"`: the keys come newest first (#298; absent from an older Auth DO, whose keys come in table
- * order, oldest first), so the CLI keeps the newest that fit in EMBER_AUTH_JWKS.
+ * `order: "newest-first"`: the keys come newest first (#298), so the CLI keeps the newest that fit in EMBER_AUTH_JWKS.
+ * Absent from an older Auth DO, whose keys come in table order: oldest first in a table no version with #298 touched,
+ * the signing key first in one it did (`moveFirst`), so the CLI keeps both ends of such a set.
  */
 export type RotatedJwks = JSONWebKeySet & { wrappedUnder?: number; replayed?: true; order?: "newest-first" };
 
@@ -188,8 +189,8 @@ function readRotation(sql: SqlLike): RotationRecord | null {
  * call with that id that finds a kid the record lacks (the rotation committed, whether or not its answer got out, the
  * object restarted or not) mints nothing and answers `replayed`; one that finds none (it stopped before its mint)
  * mints. The answer is always computed now, never a stored copy: a rotation without an id that ran in between (the
- * dashboard's) is in its `keys`. Ember deletes only `jwks` rows past their grace period and, once, the rows no version
- * before #298 published (`maintainJwks`, `rotateJwkRows`), which never adds a kid, so a kid that appeared after the
+ * dashboard's) is in its `keys`. Ember deletes only `jwks` rows past their grace period and, at a boot that finds
+ * them, the rows no version before #298 published (`maintainJwks`, `rotateJwkRows`), which never adds a kid, so a kid that appeared after the
  * record is this rotation's or a later one's (Better Auth mints on its own only when no key is live, and every rotation
  * retires the live keys first), and no old key is left signing. Without an id, a rotation as before. The caller runs
  * one call at a time.
@@ -369,14 +370,30 @@ export function jwksReadLimit(options: BetterAuthOptions): number | null {
   return Math.max(PUBLISHED_BEFORE_298, Math.floor(v));
 }
 /**
- * `_ember_auth_meta` key: the highest `jwks` rowid this version has accounted for (#298), written at the end of every
- * boot pass and rotation that changes it, and by `noteJwksRowid` when a key is minted with a higher one (only under
- * `generateId: "serial"`: Ember's adapter gives every other key it inserts the table's lowest rowid). A row above it
- * was appended by another version: a version before #298 (absent: every row), or one rolled back to.
+ * `_ember_auth_meta` key: the highest `jwks` rowid this version has accounted for (#298). A row above it was appended
+ * by another version (a version before #298, or one rolled back to; absent: every row is). Raised only where every
+ * row up to the new value is known: by a boot pass that completed (its recovery moved out every row another version
+ * appended past the rows it read), and by `noteJwksRowid` under `generateId: "serial"` when the key just minted is the
+ * one row above it (Ember's adapter gives every other key it inserts the table's lowest rowid). Everywhere else it is
+ * only lowered to the table's highest rowid (a rotation's prune, `settleJwks`), so a row appended later is above it.
  */
 export const JWKS_ROWID_META = "jwks_rowid";
-/** Where the recovery moves the old `jwks` table; drained `JWKS_BATCH` rows per boot, rotation and drain batch. */
-export const UNPUBLISHED_JWKS_TABLE = "_ember_jwks_unpublished";
+/**
+ * `_ember_auth_meta` key: the lowest `jwks` rowid every version that may run next has seen (#298). A key Ember's adapter
+ * inserts below it (at the table's lowest rowid) lowers it when no row is above the mark (no other version has run
+ * since every row was accounted for, so any that runs next sees the key; a Durable Object runs one version at a time),
+ * and so does `settleJwks`; a completed boot pass sets it to the table's lowest rowid. Otherwise (a boot pass failed,
+ * and a rolled-back version's rows wait above the mark) it stays: the recovery does not count the rows below it among
+ * the ones such a version read, which keeps a few more rows, never fewer than it published. Absent: 1, below which a
+ * version before #298 never wrote.
+ */
+export const JWKS_FRONT_META = "jwks_front";
+/**
+ * Name prefix of the tables a recovery moves the old `jwks` to: each recovery renames it to a fresh
+ * `<prefix>_<n>` (one may still be draining when the next runs), drained oldest first, `JWKS_BATCH` rows per boot,
+ * rotation and drain batch (`unpublishedJwksTables`).
+ */
+export const UNPUBLISHED_JWKS_PREFIX = "_ember_jwks_unpublished";
 /**
  * Clock-skew leeway of Ember's JWT verifiers, added to a token's lifetime when deciding that every token a key signed
  * has expired: they allow none (jose's `jwtVerify` without `clockTolerance`, `verify-core.ts`), so 60 s of margin.
@@ -415,7 +432,17 @@ const count = (sql: SqlLike, q: string, ...params: unknown[]) => Number(one(sql,
 const iso = (ms: number) => new Date(ms).toISOString();
 /** Live (`!expiresAt || expiresAt > now`, `getLatestKeyByAlg`'s filter), one `?` for now's ISO text. */
 const liveWhere = (n: JwksNames & { expiresAt: string }) => `(${qi(n.expiresAt)} IS NULL OR ${qi(n.expiresAt)} > ?)`;
-const hasTable = (sql: SqlLike, name: string) => !!one(sql, `SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`, name);
+
+/** The recoveries' tables still to drain (`UNPUBLISHED_JWKS_PREFIX`), oldest first. */
+export function unpublishedJwksTables(sql: SqlLike): string[] {
+  const p = `${UNPUBLISHED_JWKS_PREFIX}_`;
+  return sql
+    .exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, ?) = ?`, p.length, p)
+    .toArray()
+    .map((r) => String(r.name))
+    .filter((name) => /^\d+$/.test(name.slice(p.length)))
+    .sort((a, b) => Number(a.slice(p.length)) - Number(b.slice(p.length)));
+}
 
 /**
  * The newest live key of each algorithm (a row without `alg` counts as `EdDSA`, Ember's only one), the default's first:
@@ -475,18 +502,20 @@ function prune(sql: SqlLike, n: JwksNames & { expiresAt: string }, graceMs: numb
 }
 
 /**
- * Deletes up to `JWKS_BATCH` rows of the recovery's unpublished table, and drops it once empty. The table has no
- * trigger (`recover` moves them to the new `jwks`), so nothing fires.
+ * Deletes up to `JWKS_BATCH` rows of the oldest recovery's unpublished table, and drops it once empty. The table has no
+ * trigger, index or view (`recover` moves them to the new `jwks`), so nothing fires. `left`: rows remain to drain.
  */
 function drain(sql: SqlLike): { drained: number; left: boolean } {
-  const t = qi(UNPUBLISHED_JWKS_TABLE);
-  if (!hasTable(sql, UNPUBLISHED_JWKS_TABLE)) return { drained: 0, left: false };
+  const tables = unpublishedJwksTables(sql);
+  const name = tables[0];
+  if (name === undefined) return { drained: 0, left: false };
+  const t = qi(name);
   const sel = `SELECT rowid FROM ${t} LIMIT ${JWKS_BATCH}`;
   const c = count(sql, `SELECT COUNT(*) AS n FROM (${sel})`);
   if (c) sql.exec(`DELETE FROM ${t} WHERE rowid IN (${sel})`);
   if (one(sql, `SELECT 1 AS x FROM ${t} LIMIT 1`)) return { drained: c, left: true };
   sql.exec(`DROP TABLE ${t}`);
-  return { drained: c, left: false };
+  return { drained: c, left: tables.length > 1 };
 }
 
 /**
@@ -506,37 +535,98 @@ export function drainJwks(o: { sql: SqlLike; transaction: (fn: () => void) => vo
   }
 }
 
-const readMark = (sql: SqlLike): number | null => {
-  const r = one(sql, `SELECT "value" FROM ${META} WHERE "key" = ?`, JWKS_ROWID_META);
+const readMeta = (sql: SqlLike, key: string): number | null => {
+  const r = one(sql, `SELECT "value" FROM ${META} WHERE "key" = ?`, key);
   return r ? Number(r.value) : null;
 };
-const setMark = (sql: SqlLike, v: number) => sql.exec(`INSERT OR REPLACE INTO ${META} ("key", "value") VALUES (?, ?)`, JWKS_ROWID_META, String(v));
-/** The mark set to the table's highest rowid (0 when empty), written only when it changes. */
+const setMeta = (sql: SqlLike, key: string, v: number) => {
+  if (readMeta(sql, key) !== v) sql.exec(`INSERT OR REPLACE INTO ${META} ("key", "value") VALUES (?, ?)`, key, String(v));
+};
+const maxRowid = (sql: SqlLike, n: JwksNames) => Number(one(sql, `SELECT MAX(rowid) AS r FROM ${qi(n.table)}`)?.r ?? 0);
+/**
+ * At the end of a boot pass that completed (recovery included): every row is accounted for, so the mark is the table's
+ * highest rowid (0 when empty) and the front its lowest (1 when empty). Each written only when it changes.
+ */
 function markAll(sql: SqlLike, n: JwksNames): void {
-  const max = Number(one(sql, `SELECT MAX(rowid) AS r FROM ${qi(n.table)}`)?.r ?? 0);
-  if (readMark(sql) !== max) setMark(sql, max);
+  setMeta(sql, JWKS_ROWID_META, maxRowid(sql, n));
+  setFront(sql, minRowid(sql, n));
+}
+const minRowid = (sql: SqlLike, n: JwksNames) => Number(one(sql, `SELECT COALESCE(MIN(rowid), 1) AS r FROM ${qi(n.table)}`)?.r ?? 1);
+/** The front (`JWKS_FRONT_META`, absent: 1), written only when it changes. */
+const setFront = (sql: SqlLike, v: number) => {
+  if ((readMeta(sql, JWKS_FRONT_META) ?? 1) !== v) sql.exec(`INSERT OR REPLACE INTO ${META} ("key", "value") VALUES (?, ?)`, JWKS_FRONT_META, String(v));
+};
+/**
+ * The front lowered to the table's lowest rowid when no row is above the mark: every row is accounted for, so a version
+ * that runs next sees every key this one inserted first. Not before the first completed boot pass (no mark).
+ */
+function lowerFront(sql: SqlLike, n: JwksNames): void {
+  const mark = readMeta(sql, JWKS_ROWID_META);
+  if (mark === null || one(sql, `SELECT 1 AS x FROM ${qi(n.table)} WHERE rowid > ? LIMIT 1`, mark)) return;
+  const min = minRowid(sql, n);
+  if (min < (readMeta(sql, JWKS_FRONT_META) ?? 1)) setFront(sql, min);
+}
+/**
+ * The mark lowered to the table's highest rowid when rows above it are gone (a prune deletes the highest rowids, since
+ * Ember inserts at the lowest): SQLite gives the next appended row `MAX(rowid) + 1`, which must stay above the mark.
+ * Never raised, never created: rows above it may be another version's that no boot has checked yet.
+ */
+function lowerMark(sql: SqlLike, n: JwksNames): void {
+  const mark = readMeta(sql, JWKS_ROWID_META);
+  if (mark === null) return;
+  const max = maxRowid(sql, n);
+  if (mark > max) setMeta(sql, JWKS_ROWID_META, max);
 }
 
 /**
- * A key this version minted got `rowid` (Ember's adapter, `generateId: "serial"`: the id is the rowid, so the key is
- * appended at the end): the mark is raised to it, so the next boot does not take the key for another version's.
- * Nothing before the first boot's mark.
+ * Ember's adapter inserted the `jwks` key `id` (the Auth DO's `onCreate`, in the insert's transaction). At the
+ * table's lowest rowid (a text id): the front is lowered to it (`lowerFront`). Appended (`generateId: "serial"`: the id
+ * is the rowid): the mark is raised to it when it is the one row above the mark, so the next boot does not take the key
+ * for another version's; not when other rows are above it (another version's, which only a boot may judge). Neither
+ * before the first completed boot pass (no mark).
  */
-export function noteJwksRowid(sql: SqlLike, rowid: number): void {
-  const mark = readMark(sql);
-  if (mark !== null && Number.isFinite(rowid) && rowid > mark) setMark(sql, rowid);
+export function noteJwksRowid(sql: SqlLike, n: JwksNames, id: unknown): void {
+  const mark = readMeta(sql, JWKS_ROWID_META);
+  if (mark === null || (typeof id !== "string" && typeof id !== "number")) return;
+  const at = one(sql, `SELECT rowid AS r FROM ${qi(n.table)} WHERE ${qi(n.id)} = ?`, id);
+  if (!at) return;
+  const rowid = Number(at.r);
+  if (rowid <= mark) return lowerFront(sql, n);
+  if (count(sql, `SELECT COUNT(*) AS n FROM ${qi(n.table)} WHERE rowid > ?`, mark) === 1) setMeta(sql, JWKS_ROWID_META, rowid);
 }
 
-/** The schema objects that name `table`, other than the table itself: its indexes and triggers, and the triggers and views whose SQL refers to it. */
-function dependents(sql: SqlLike, table: string): Array<{ type: string; name: string; sql: string }> {
-  return sql
-    .exec(
-      `SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('index', 'trigger', 'view') AND (tbl_name = ? OR instr(lower(sql), lower(?)) > 0)`,
-      table,
-      table,
-    )
-    .toArray()
-    .map((r) => ({ type: String(r.type), name: String(r.name), sql: String(r.sql) }));
+type Dependent = { type: string; name: string; sql: string; at: number };
+/**
+ * The schema objects that depend on `table`, other than the table itself: its indexes and triggers, the triggers and
+ * views whose SQL names it, then, transitively, the triggers and views whose SQL names one of those views (with
+ * `legacy_alter_table` off, `ALTER TABLE … RENAME` checks every view and trigger, so one left behind on a dropped view
+ * would fail the rename). Matched by name in the SQL: an unrelated object that merely mentions it is dropped and created
+ * again unchanged. `at`: its place in `sqlite_master`, the order it was created in, so creating them again in that order
+ * never names an object not yet there.
+ */
+function dependents(sql: SqlLike, table: string): Dependent[] {
+  const found = new Map<string, Dependent>();
+  let names = [table];
+  while (names.length) {
+    const next: string[] = [];
+    for (const name of names) {
+      const rows = sql
+        .exec(
+          `SELECT rowid AS at, type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('index', 'trigger', 'view') AND (tbl_name = ? OR instr(lower(sql), lower(?)) > 0)`,
+          name,
+          name,
+        )
+        .toArray();
+      for (const r of rows) {
+        const d = { type: String(r.type), name: String(r.name), sql: String(r.sql), at: Number(r.at) };
+        if (d.name === table || found.has(d.name)) continue;
+        found.set(d.name, d);
+        if (d.type === "view") next.push(d.name);
+      }
+    }
+    names = next;
+  }
+  return [...found.values()].sort((a, b) => a.at - b.at);
 }
 
 /**
@@ -545,13 +635,16 @@ function dependents(sql: SqlLike, table: string): Array<{ type: string; name: st
  * `EMBER_AUTH_JWKS`), and never deleted or moved a row, so a row it appended past them was never published by it, nor
  * by this version (above the mark: written after this version last accounted for the table), and no token it signed
  * ever verified: the keys the truncated reads minted, one per signature. Runs when such a row exists (past the first
- * `limit` rows, above the mark; absent mark: the first boot of a version with #298, every row): two lookups on the
- * rowid. Those rows are moved out in O(1) (the table renamed, `jwks`
- * recreated with its own DDL), and `jwks` gets back the newest live key of each algorithm, first, then every other row
- * (the keys those versions published, which keep their grace period, and this version's). Every read of `jwks` is then
- * bounded at once, whatever the outage left; the moved table is deleted in batches (`drain`). The indexes, triggers
- * and views that name `jwks` are dropped before the rename and created again after the copy: they stay on `jwks` and
- * none fires for the copy or the drain.
+ * `limit` rows counted from the front, `JWKS_FRONT_META`, and above the mark; absent mark: the first boot of a version
+ * with #298, every row): two lookups on the rowid. Whatever failed or rotated since the last completed boot pass, the
+ * mark has not been raised over such rows (`JWKS_ROWID_META`), so the next pass that completes moves them out. Those
+ * rows are moved out in O(1) (the table renamed to a fresh `UNPUBLISHED_JWKS_PREFIX` name, so an earlier recovery's
+ * table still draining is no obstacle, and `jwks` recreated with its own DDL), and `jwks` gets back the newest live key
+ * of each algorithm, first, then every other row (the keys those versions published, which keep their grace period,
+ * and this version's). Every read of `jwks` is then bounded at once, whatever the outage left; the moved table is
+ * deleted in batches (`drain`). The indexes, triggers and views that depend on `jwks`, transitively (`dependents`), are
+ * dropped before the rename and created again after the copy: they stay on `jwks` and none fires for the copy or the
+ * drain.
  *
  * Under `generateId: "serial"` the rows keep their ids, so the signing key keeps its place: when it would be the row
  * just past the first `limit`, a rollback would miss it, so the oldest retired key below it whose every token has
@@ -562,18 +655,23 @@ function recover(sql: SqlLike, n: JwksNames & { expiresAt: string }, now: number
   if (limit === null) return null;
   const t = qi(n.table);
   const nowIso = iso(now);
-  const atLimit = one(sql, `SELECT rowid AS r FROM ${t} ORDER BY rowid LIMIT 1 OFFSET ?`, limit - 1);
+  // The rows a version that ran before this boot read: its first `limit` from the front this version last saw at a
+  // completed boot (the keys Ember inserted since, below it, are not counted: such a version may not have seen them).
+  const front = readMeta(sql, JWKS_FRONT_META) ?? 1;
+  const atLimit = one(sql, `SELECT rowid AS r FROM ${t} WHERE rowid >= ? ORDER BY rowid LIMIT 1 OFFSET ?`, front, limit - 1);
   if (!atLimit) return null;
-  const mark = readMark(sql);
+  const mark = readMeta(sql, JWKS_ROWID_META);
   const cut = mark === null ? Number(atLimit.r) : Math.max(mark, Number(atLimit.r));
   if (!one(sql, `SELECT 1 AS x FROM ${t} WHERE rowid > ? LIMIT 1`, cut)) return null;
-  if (hasTable(sql, UNPUBLISHED_JWKS_TABLE)) throw new Error(`auth: ${UNPUBLISHED_JWKS_TABLE} exists already`);
   const keep = newestLivePerAlg(sql, n, nowIso);
   const ddl = one(sql, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, n.table)?.sql;
   if (typeof ddl !== "string") throw new Error("auth: no DDL for the jwks table");
   const deps = dependents(sql, n.table);
-  for (const d of deps) sql.exec(`DROP ${d.type.toUpperCase()} IF EXISTS ${qi(d.name)}`);
-  const old = qi(UNPUBLISHED_JWKS_TABLE);
+  for (const d of [...deps].reverse()) sql.exec(`DROP ${d.type.toUpperCase()} IF EXISTS ${qi(d.name)}`);
+  // A fresh name: an earlier recovery's table may still be draining.
+  const p = UNPUBLISHED_JWKS_PREFIX.length + 2;
+  const seq = Number(one(sql, `SELECT MAX(CAST(substr(name, ?) AS INTEGER)) AS k FROM sqlite_master WHERE type = 'table' AND substr(name, 1, ?) = ?`, p, p - 1, `${UNPUBLISHED_JWKS_PREFIX}_`)?.k ?? 0);
+  const old = qi(`${UNPUBLISHED_JWKS_PREFIX}_${seq + 1}`);
   sql.exec(`ALTER TABLE ${t} RENAME TO ${old}`);
   sql.exec(ddl);
   // The signing keys first: the lowest rowids (`moveFirst`; under serial they keep their ids).
@@ -602,6 +700,7 @@ function recover(sql: SqlLike, n: JwksNames & { expiresAt: string }, now: number
       } else overLimit = true;
     }
   }
+  // Created again in their own order (`dependents`): indexes before triggers, a view before the views on it.
   for (const d of deps.filter((x) => x.type === "index")) sql.exec(d.sql);
   for (const d of deps.filter((x) => x.type !== "index")) sql.exec(d.sql);
   const kept = count(sql, `SELECT COUNT(*) AS n FROM ${t}`);
@@ -650,7 +749,8 @@ const withExpiry = (n: JwksNames): (JwksNames & { expiresAt: string }) | null =>
  * The boot's pass over `jwks`, in one transaction (`transaction`, the DO's `transactionSync`), every statement set-based
  * and bounded: the recovery when the table calls for it (#298, `recover`); surplus live keys retired (all but the
  * newest of each algorithm: a table normally holds one, two mints racing can leave two) and the signing key moved
- * first; up to `JWKS_BATCH` rows past the grace period deleted; the mark (`JWKS_ROWID_META`) brought up to date; then,
+ * first; up to `JWKS_BATCH` rows past the grace period deleted; the mark and the front (`JWKS_ROWID_META`,
+ * `JWKS_FRONT_META`) set, every row now accounted for; then,
  * in its own transaction, up to `JWKS_BATCH` rows of the recovery's unpublished table. Writes nothing when there is
  * nothing to do (after the first boot's one meta row). `readLimit`: the rows a version before #298 read
  * (`jwksReadLimit`, default 100); `tokenTtlMs`: the JWT lifetime (`jwksTokenTtlMs`), for the serial case. Never throws: a failure is answered for the caller to log, and that transaction's writes are rolled
@@ -698,7 +798,8 @@ export function maintainJwks(o: {
  * `/jwks` publishes it for the grace period, so tokens already issued keep verifying), up to `JWKS_BATCH` rows past the
  * grace period deleted and as many of the recovery's unpublished table, in one transaction; then one JWT signed through
  * Better Auth (`mint`), which mints the new key under the newest secret generation; then the new key moved first (Ember's
- * adapter already inserts it there) and the mark brought up to date.
+ * adapter already inserts it there). The mark is only ever lowered here (after the prune, and in `settleJwks`): rows
+ * above it may be another version's, which only a completed boot pass may account for.
  */
 export async function rotateJwkRows(o: { sql: SqlLike; n: JwksNames; graceMs: number; transaction: (fn: () => void) => void; mint: () => Promise<unknown>; now?: number }): Promise<JwksMaintenance> {
   const n = withExpiry(o.n);
@@ -708,6 +809,8 @@ export async function rotateJwkRows(o: { sql: SqlLike; n: JwksNames; graceMs: nu
   o.transaction(() => {
     r.retired = retire(o.sql, n, iso(now), []);
     r.pruned = prune(o.sql, n, o.graceMs, now);
+    // The prune may delete the highest rowids: the next row another version appends must stay above the mark.
+    lowerMark(o.sql, n);
     const d = drain(o.sql);
     r.drained = d.drained;
     if (d.left) r.undrained = true;
@@ -719,7 +822,9 @@ export async function rotateJwkRows(o: { sql: SqlLike; n: JwksNames; graceMs: nu
 
 /**
  * The step after a mint (#298): the newest live key moved first (Ember's adapter already inserts it there, but a key
- * minted otherwise, or a table a rollback wrote, may need it) and the mark brought up to date, in one transaction.
+ * minted otherwise, or a table a rollback wrote, may need it) and the mark lowered if rows above it are gone, in one
+ * transaction. It never raises or creates the mark: after a boot pass that failed, the rows a rolled-back version
+ * appended stay above it, and the next boot moves them out.
  * `rotateJwkRows` runs it after its mint, and the Auth DO before every rotation answer (`rotateOnce`'s `settle`): a
  * rotation that minted but failed before this step is retried with the same id and replays, so the replay settles.
  */
@@ -729,7 +834,8 @@ export function settleJwks(o: { sql: SqlLike; n: JwksNames | null; transaction: 
   o.transaction(() => {
     const keep = newestLivePerAlg(o.sql, n, iso(o.now ?? Date.now()));
     if (keep[0] !== undefined) moveFirst(o.sql, n, keep[0]);
-    markAll(o.sql, n);
+    lowerMark(o.sql, n);
+    lowerFront(o.sql, n);
   });
 }
 

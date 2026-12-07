@@ -383,11 +383,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         secret: baseSecretOf(settings, env),
         ...(rotatedOf(env).length ? { secrets: [...rotatedOf(env), { version: 0, value: baseSecretOf(settings, env) }] } : {}),
         ...(baseURL ? { baseURL } : {}),
-        // Under `generateId: "serial"` a minted key's id is its rowid, at the end of the table: the mark follows it (#298).
+        // Every `jwks` key Ember inserts moves the front (first) or the mark (serial: appended) when it may (#298).
         database: doSqliteAdapter(executor, {
           onCreate: (table, row) => {
             const n = jwksNames(this.options);
-            if (n?.idIsRowid && table === n.table) noteJwksRowid(ctx.storage.sql, Number(row[n.id]));
+            if (n && table === n.table) noteJwksRowid(ctx.storage.sql, n, row[n.id]);
           },
         }),
         password,
