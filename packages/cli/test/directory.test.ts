@@ -2,6 +2,7 @@
 // admin endpoints faked as the runtime answers them, the account registry's `audit_log` on the fake D1.
 import { describe, expect, it } from "vitest";
 import { directoryStatus, DROP_CHUNK, formatDirectoryStatus, PREDATES, pruneQuarantined, type MigrationStatus, type QuarantineReport } from "../src/directory.ts";
+import { main } from "../src/main.ts";
 import { D1Registry } from "../src/registry.ts";
 import { fakeAccount } from "./fake-account.ts";
 
@@ -173,5 +174,28 @@ describe("ember shards directory prune --quarantined", () => {
     const audit = { exec: async () => Promise.reject(new Error("D1 is down")), actor: "cli", project: "chat", env: "prod" };
     await expect(pruneQuarantined(w.target, "all", audit)).rejects.toThrow(/D1 is down/);
     expect(w.seen).toEqual(["GET /api/_ember/shards/quarantine"]);
+  });
+});
+
+describe("the directory flags belong to `ember shards directory` (Mira r4832046130)", () => {
+  it("`--quarantine`, `--quarantined` and `--yes` are unknown options to every other shards subcommand", async () => {
+    for (const flag of ["--quarantine", "--quarantined", "--yes"]) {
+      await expect(main(["shards", "ls", flag])).rejects.toThrow(`Unknown option '${flag}'`);
+      await expect(main(["shards", flag])).rejects.toThrow(`Unknown option '${flag}'`);
+      await expect(main(["shards", "inspect", "chat:1", flag])).rejects.toThrow(`Unknown option '${flag}'`);
+      await expect(main(["shards", flag, "inspect", "chat:1"])).rejects.toThrow(`Unknown option '${flag}'`);
+    }
+  });
+
+  it("`shards directory` still takes them, before or after the subcommand", async () => {
+    // main() runs from a directory without ember.json: past the flags, it fails on the project lookup.
+    for (const args of [
+      ["shards", "directory", "status", "--quarantine"],
+      ["shards", "--quarantine", "directory", "status"],
+      ["shards", "directory", "prune", "--quarantined", "all", "--yes"],
+    ]) {
+      const e = await main(args).then(() => null, (x: unknown) => x);
+      expect(String(e), args.join(" ")).not.toMatch(/Unknown option/);
+    }
   });
 });

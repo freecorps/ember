@@ -651,11 +651,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 0;
     }
     case "shards": {
-      const { values, positionals } = parseArgs({
-        args: rest,
-        allowPositionals: true,
-        options: { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, kind: { type: "string" }, json: { type: "boolean" }, registry: { type: "string" }, quarantine: { type: "boolean" }, quarantined: { type: "boolean" }, yes: { type: "boolean" } },
-      });
+      // `--quarantine`, `--quarantined` and `--yes` belong to `shards directory …` only: any other subcommand refuses
+      // them as unknown options (the subcommand is read first, leniently, so the flags may come before it).
+      const shardsOptions = { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, kind: { type: "string" }, json: { type: "boolean" }, registry: { type: "string" } } as const;
+      const directoryOptions = { ...shardsOptions, quarantine: { type: "boolean" }, quarantined: { type: "boolean" }, yes: { type: "boolean" } } as const;
+      const isDirectory = parseArgs({ args: rest, allowPositionals: true, strict: false, options: directoryOptions }).positionals[0] === "directory";
+      const { values, positionals } = isDirectory
+        ? parseArgs({ args: rest, allowPositionals: true, options: directoryOptions })
+        : parseArgs({ args: rest, allowPositionals: true, options: shardsOptions });
       const [sub, shard] = positionals;
       const project = loadProject();
       if (sub === "directory") return await shardsDirectory(project, positionals.slice(1), values);
