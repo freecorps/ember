@@ -7,7 +7,7 @@
  */
 import { authReplicaSpec, defineAuth } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
-import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
+import { authOutbox, createEmberWorker, type EmberWorker } from "@freecorps/ember-runtime";
 import { anyComponents, defineApp, defineSchema, defineShard, defineTable, defineTriggers, mutationGeneric, queryGeneric, v, type ArgsValidator } from "@freecorps/ember-server";
 import { organization } from "better-auth/plugins";
 import { e2eeAuthTriggers } from "../../src/auth.ts";
@@ -23,8 +23,6 @@ export { Shard } from "@freecorps/ember-runtime";
 
 const authConfig = defineAuth({
   emailAndPassword: { enabled: true },
-  // On by default in a deployed app (#285); this harness signs up many users from one client, as packages/auth's do.
-  rateLimit: { enabled: false },
   plugins: [organization({ async sendInvitationEmail() {} })],
   ember: { replicate: { organization: true } },
 });
@@ -160,4 +158,19 @@ export class Witness extends DurableObject {
   }
 }
 
-export default createEmberWorker({ schema, functions, app, auth, replicas: outbox.replicas, triggers });
+let clients = 0;
+/**
+ * As Cloudflare's edge (#285): every request carries `cf-connecting-ip`, the address Better Auth's rate limiter keys on
+ * (on by default in a deployed app). A request without one gets a fresh address (RFC 2544's benchmark range): each
+ * request is its own simulated client, so the limiter runs on every auth request without one test's sign-ups counting
+ * against another's.
+ */
+function fromInternet(request: Request): Request {
+  if (request.headers.has("cf-connecting-ip")) return request;
+  const n = clients++;
+  const headers = new Headers(request.headers);
+  headers.set("cf-connecting-ip", `198.18.${(n >> 8) & 255}.${n & 255}`);
+  return new Request(request, { headers });
+}
+const worker = createEmberWorker({ schema, functions, app, auth, replicas: outbox.replicas, triggers });
+export default { ...worker, fetch: (request, env, ctx) => worker.fetch(fromInternet(request), env, ctx) } satisfies EmberWorker;
