@@ -35,14 +35,14 @@ export interface QuarantineReport {
 /** The names one prune POST carries (the runtime takes a body of up to 1 MiB). */
 export const DROP_CHUNK = 1000;
 
-/** The message for a runtime below admin API level 21, which has no quarantine endpoint. */
+/** The message for a runtime below admin API level 22, which has no quarantine endpoint. */
 export const PREDATES = "this runtime predates the bucketed catalog: it has no quarantine (its layout is global)";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
  * The migration status; a root that could not be read is asked again (after 0.5, 2 and 5 s) before it is reported as
- * `unknown`. null: the runtime predates the endpoint (admin API level 21), so the environment is in the `global` layout.
+ * `unknown`. null: the runtime predates the endpoint (admin API level 22), so the environment is in the `global` layout.
  */
 export async function directoryStatus(t: AdminTarget, o: { sleep?: (ms: number) => Promise<void> } = {}): Promise<MigrationStatus | null> {
   for (const wait of [500, 2000, 5000, -1]) {

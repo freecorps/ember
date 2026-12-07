@@ -13,6 +13,7 @@
 import type { BetterAuthOptions } from "better-auth";
 import { installFetchTimeout } from "./fetch-timeout.ts";
 import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
+import type { RegisteredClaim } from "./refresh/claims.ts";
 
 // Before auth.config.ts builds its clients (it imports defineAuth first): one that captures `globalThis.fetch` when
 // built, like the Stripe SDK's `createFetchHttpClient()`, then gets the bounded fetch (`ember.fetchTimeoutMs`).
@@ -25,7 +26,10 @@ export type AuthSession = {
 };
 
 export interface EmberAuthExtras {
-  /** Extra JWT claims (keep them small: they ride along with every request / socket). */
+  /**
+   * Extra JWT claims (keep them small: they ride along with every request / socket). Registered JWT names (`iss`,
+   * `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`) are dropped: Ember sets them itself.
+   */
   claims?: (session: AuthSession) => Record<string, unknown> | Promise<Record<string, unknown>>;
   /** JWT lifetime. Default "5m" (PLAN §9). */
   jwtTtl?: string | number;
@@ -100,7 +104,9 @@ type HasPlugin<O, Id extends string> = O extends { plugins?: infer P }
       : true
     : false
   : false;
-type CustomClaims<O> = O extends { ember?: { claims?: infer F } } ? (F extends (...args: never) => infer R ? Awaited<R> : {}) : {};
+/** `T` without the JWT registered names (`iss`, `exp`, ...), which `definePayload` drops (`refresh/claims.ts`). */
+type WithoutRegistered<T> = { [K in keyof T as K extends RegisteredClaim ? never : K]: T[K] };
+type CustomClaims<O> = O extends { ember?: { claims?: infer F } } ? (F extends (...args: never) => infer R ? WithoutRegistered<Awaited<R>> : {}) : {};
 /** The declared names of `T` (not those of an index signature). */
 type KnownKeys<T> = keyof { [K in keyof T as string extends K ? never : number extends K ? never : symbol extends K ? never : K]: 0 };
 /**

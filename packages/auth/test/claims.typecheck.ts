@@ -58,3 +58,8 @@ const record = defineAuth({ ember: { claims: (): Record<string, unknown> => ({})
 type Rec = ClaimsOf<typeof record>;
 assert<Equal<Rec["sid"], string>>();
 assert<Equal<Rec["anything"], unknown>>();
+
+// Registered JWT names returned by `ember.claims` are dropped (definePayload drops them at runtime too, #217).
+const registered = defineAuth({ ember: { claims: () => ({ iss: "x", sub: "y", aud: "z", exp: 1, nbf: 1, iat: 1, jti: "j", tier: "gold" as string }) } });
+assert<Equal<keyof ClaimsOf<typeof registered>, keyof Session | "tier">>();
+assert<Equal<ClaimsOf<typeof registered>["tier"], string | undefined>>();

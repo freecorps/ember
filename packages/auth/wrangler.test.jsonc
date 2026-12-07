@@ -14,7 +14,11 @@
       { "name": "AUTH_RL", "class_name": "RateLimitAuth" },
       { "name": "AUTH_RL_LOCAL", "class_name": "LocalRateLimitAuth" },
       { "name": "AUTH_RL_NAMED", "class_name": "NamedLocalRateLimitAuth" },
-      { "name": "AUTH_RL_LAZY", "class_name": "LazyRateLimitAuth" }
+      { "name": "AUTH_RL_LAZY", "class_name": "LazyRateLimitAuth" },
+      { "name": "AUTH_REFRESH", "class_name": "RefreshAuth" },
+      { "name": "AUTH_REFRESH_LAZY", "class_name": "LazyRefreshAuth" },
+      { "name": "AUTH_REFRESH_R1", "class_name": "RotatedRefreshAuth" },
+      { "name": "AUTH_PUBLIC_FLAG", "class_name": "PublicFlagAuth" }
     ]
   },
   "migrations": [
@@ -22,7 +26,9 @@
     { "tag": "v2", "new_sqlite_classes": ["PwAuth"] },
     { "tag": "v3", "new_sqlite_classes": ["NoSyncAuth"] },
     { "tag": "v4", "new_sqlite_classes": ["RateLimitAuth", "LocalRateLimitAuth"] },
-    { "tag": "v5", "new_sqlite_classes": ["NamedLocalRateLimitAuth", "LazyRateLimitAuth"] }
+    { "tag": "v5", "new_sqlite_classes": ["NamedLocalRateLimitAuth", "LazyRateLimitAuth"] },
+    { "tag": "v6", "new_sqlite_classes": ["RefreshAuth", "LazyRefreshAuth", "RotatedRefreshAuth"] },
+    { "tag": "v7", "new_sqlite_classes": ["PublicFlagAuth"] }
   ],
   "vars": {
     "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789",

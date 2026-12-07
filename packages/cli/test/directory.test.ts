@@ -145,7 +145,7 @@ describe("ember shards directory prune --quarantined", () => {
     expect(await rows()).toEqual([expect.objectContaining({ outcome: "started" })]);
   });
 
-  it("a runtime below level 21 (no endpoint) is refused with a message, not a bare 404", async () => {
+  it("a runtime below level 22 (no endpoint) is refused with a message, not a bare 404", async () => {
     const w = fakeWorker({ noEndpoint: true });
     const { audit, rows } = await registry();
     await expect(pruneQuarantined(w.target, "all", audit)).rejects.toThrow(PREDATES);

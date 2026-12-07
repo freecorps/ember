@@ -53,5 +53,7 @@ export { assertPasswordRules, CREDENTIAL_KEYS, PASSWORD_RULES } from "./password
 export type { CredentialKey, CredentialLookup, PasswordPlan, PasswordRule } from "./password.ts";
 export { HIDDEN_FIELDS, hiddenFieldsOf } from "./hidden.ts";
 export type { Identity } from "./types.ts";
+/** #217: the Auth DO's key handoff (`AuthRpc.signingKey`, internal until b5), `GET /api/_ember/auth/status`, `rotateJwks`. */
+export type { AuthKeyStatus, AuthSigningKey, RotatedJwks } from "./refresh/keys.ts";
 
 export { toAdminSession, toAdminUser, type AdminSession, type AdminUser, type UserQuery } from "./admin.ts";
