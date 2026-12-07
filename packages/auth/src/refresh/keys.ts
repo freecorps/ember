@@ -389,6 +389,15 @@ export const JWKS_ROWID_META = "jwks_rowid";
  */
 export const JWKS_FRONT_META = "jwks_front";
 /**
+ * `_ember_auth_meta` key: the kids this version signed with or minted while rows no completed boot pass has accounted
+ * for were in the table (#298; a JSON array): a boot pass failed (or none has completed yet), and a rolled-back
+ * version's rows may wait above the mark. Such a key can be one of those rows (the rolled-back version's newest key,
+ * which this version then signs with) or, under `generateId: "serial"`, a key this version appended after them; it
+ * signed tokens that are still valid, so the recovery keeps it with its grace period like any published key. Written
+ * by a rotation (the keys it is about to retire) and by `noteJwksRowid`; cleared by the next completed boot pass.
+ */
+export const JWKS_SIGNED_META = "jwks_signed";
+/**
  * Name prefix of the tables a recovery moves the old `jwks` to: each recovery renames it to a fresh
  * `<prefix>_<n>` (one may still be draining when the next runs), drained oldest first, `JWKS_BATCH` rows per boot,
  * rotation and drain batch (`unpublishedJwksTables`).
@@ -550,6 +559,30 @@ const maxRowid = (sql: SqlLike, n: JwksNames) => Number(one(sql, `SELECT MAX(row
 function markAll(sql: SqlLike, n: JwksNames): void {
   setMeta(sql, JWKS_ROWID_META, maxRowid(sql, n));
   setFront(sql, minRowid(sql, n));
+  if (readSigners(sql).length) sql.exec(`DELETE FROM ${META} WHERE "key" = ?`, JWKS_SIGNED_META);
+}
+/** The kids recorded in `JWKS_SIGNED_META`. */
+function readSigners(sql: SqlLike): string[] {
+  const r = one(sql, `SELECT "value" FROM ${META} WHERE "key" = ?`, JWKS_SIGNED_META);
+  if (!r) return [];
+  try {
+    const v: unknown = JSON.parse(String(r.value));
+    return Array.isArray(v) ? v.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+/** Rows no completed boot pass has accounted for may be in the table: no mark yet, or a row above it. */
+const unaccounted = (sql: SqlLike, n: JwksNames) => {
+  const mark = readMeta(sql, JWKS_ROWID_META);
+  return mark === null || !!one(sql, `SELECT 1 AS x FROM ${qi(n.table)} WHERE rowid > ? LIMIT 1`, mark);
+};
+/** Records `ids` in `JWKS_SIGNED_META` while the table is `unaccounted` (only then can a recovery move them out). */
+function noteSigners(sql: SqlLike, n: JwksNames, ids: string[]): void {
+  if (!ids.length || !unaccounted(sql, n)) return;
+  const known = readSigners(sql);
+  const next = [...known, ...ids.filter((id) => !known.includes(id))];
+  if (next.length !== known.length) sql.exec(`INSERT OR REPLACE INTO ${META} ("key", "value") VALUES (?, ?)`, JWKS_SIGNED_META, JSON.stringify(next));
 }
 const minRowid = (sql: SqlLike, n: JwksNames) => Number(one(sql, `SELECT COALESCE(MIN(rowid), 1) AS r FROM ${qi(n.table)}`)?.r ?? 1);
 /** The front (`JWKS_FRONT_META`, absent: 1), written only when it changes. */
@@ -582,17 +615,21 @@ function lowerMark(sql: SqlLike, n: JwksNames): void {
  * Ember's adapter inserted the `jwks` key `id` (the Auth DO's `onCreate`, in the insert's transaction). At the
  * table's lowest rowid (a text id): the front is lowered to it (`lowerFront`). Appended (`generateId: "serial"`: the id
  * is the rowid): the mark is raised to it when it is the one row above the mark, so the next boot does not take the key
- * for another version's; not when other rows are above it (another version's, which only a boot may judge). Neither
- * before the first completed boot pass (no mark).
+ * for another version's; not when other rows are above it (another version's, which only a boot may judge), nor before
+ * the first completed boot pass (no mark): then the key is recorded instead (`JWKS_SIGNED_META`), and the recovery
+ * keeps it.
  */
 export function noteJwksRowid(sql: SqlLike, n: JwksNames, id: unknown): void {
-  const mark = readMeta(sql, JWKS_ROWID_META);
-  if (mark === null || (typeof id !== "string" && typeof id !== "number")) return;
+  if (typeof id !== "string" && typeof id !== "number") return;
   const at = one(sql, `SELECT rowid AS r FROM ${qi(n.table)} WHERE ${qi(n.id)} = ?`, id);
   if (!at) return;
   const rowid = Number(at.r);
-  if (rowid <= mark) return lowerFront(sql, n);
-  if (count(sql, `SELECT COUNT(*) AS n FROM ${qi(n.table)} WHERE rowid > ?`, mark) === 1) setMeta(sql, JWKS_ROWID_META, rowid);
+  const mark = readMeta(sql, JWKS_ROWID_META);
+  if (mark !== null && rowid <= mark) return lowerFront(sql, n);
+  if (mark !== null && count(sql, `SELECT COUNT(*) AS n FROM ${qi(n.table)} WHERE rowid > ?`, mark) === 1) return setMeta(sql, JWKS_ROWID_META, rowid);
+  // Appended while rows no completed pass has accounted for are there (or before the first): a key this version
+  // signs with, which the next recovery keeps (`JWKS_SIGNED_META`).
+  noteSigners(sql, n, [String(id)]);
 }
 
 type Dependent = { type: string; name: string; sql: string; at: number };
@@ -694,7 +731,11 @@ function recover(sql: SqlLike, n: JwksNames & { expiresAt: string }, now: number
   // The signing keys first: the lowest rowids (`moveFirst`; under serial they keep their ids).
   for (const id of keep) sql.exec(`INSERT INTO ${t} SELECT * FROM ${old} WHERE ${qi(n.id)} = ?`, id);
   const not = keep.length ? ` AND ${qi(n.id)} NOT IN (${keep.map(() => "?").join(", ")})` : "";
-  sql.exec(`INSERT INTO ${t} SELECT * FROM ${old} WHERE rowid <= ?${not} ORDER BY rowid`, cut, ...keep);
+  // Then the rows up to the cut, and the keys this version signed with since the last completed pass
+  // (`JWKS_SIGNED_META`: tokens they signed may still be valid), in rowid order.
+  const signers = readSigners(sql).filter((id) => !keep.includes(id));
+  const signed = signers.length ? ` OR ${qi(n.id)} IN (${signers.map(() => "?").join(", ")})` : "";
+  sql.exec(`INSERT INTO ${t} SELECT * FROM ${old} WHERE (rowid <= ?${signed})${not} ORDER BY rowid`, cut, ...signers, ...keep);
   let dropped: string | undefined;
   let overLimit: true | undefined;
   if (n.idIsRowid && keep[0] !== undefined) {
@@ -823,6 +864,8 @@ export async function rotateJwkRows(o: { sql: SqlLike; n: JwksNames; graceMs: nu
   const now = o.now ?? Date.now();
   const r: JwksMaintenance = { retired: 0, pruned: 0, drained: 0 };
   o.transaction(() => {
+    // The keys Better Auth signs with until now, recorded while the table holds rows no completed pass accounted for.
+    noteSigners(o.sql, n, newestLivePerAlg(o.sql, n, iso(now)));
     r.retired = retire(o.sql, n, iso(now), []);
     r.pruned = prune(o.sql, n, o.graceMs, now);
     // The prune may delete the highest rowids: the next row another version appends must stay above the mark.
