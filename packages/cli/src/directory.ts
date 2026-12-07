@@ -119,11 +119,22 @@ const D1_NOW_MS = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
  * inserted first (`started`; if that fails nothing is sent), then the drop, then the row's outcome. Names the
  * quarantine does not hold are reported, not sent; nothing to drop records nothing.
  *
- * The audit row never contradicts the drop: a drop that failed closes it `error` (a close that fails too leaves it
- * `started` and the drop's own error is thrown, not the close's); a drop whose answer was lost (a timeout, a broken
- * connection: the batch may have been applied) closes it `unknown`, naming that batch, never `error`; a drop that happened closes it `ok`, and a close
+ * The audit row never contradicts the drop. A drop the runtime refused before dropping anything (`PRE_DROP`: a
+ * malformed body, auth, no endpoint) closes it `error`. Any other failure (no answer, a timeout, a broken connection,
+ * a 5xx from the runtime or a gateway after the send: the batch may have been applied) closes it `unknown`, never
+ * `error`. Either message starts with the batch's number, the rows confirmed dropped before it and the recovery
+ * command; only the trailing name preview is cut to fit the 500 characters. A close that fails too leaves the row
+ * `started`, and the drop's own error is thrown, not the close's. A drop that happened closes it `ok`, and a close
  * that fails then is returned as `auditWarning` (the row still says `started`), never recorded as `error`.
  */
+/**
+ * The statuses `POST /shards/quarantine` answers before it reaches `dirQuarantine` (admin-api.ts: 400 for a malformed
+ * body, 405, the admin auth's 401/403, 404 from a runtime without the endpoint): only these prove the batch was not
+ * applied. Every other failure may come after the drop.
+ */
+const PRE_DROP = new Set([400, 401, 403, 404, 405]);
+const AUDIT_ERROR_MAX = 500;
+
 export async function pruneQuarantined(t: AdminTarget, names: string[] | "all", audit: PruneAudit): Promise<{ dropped: string[]; missing: string[]; auditId: number | null; auditWarning?: string }> {
   const held = new Set((await quarantineOf(t)).entries.map((e) => e.shard));
   const want = names === "all" ? [...held] : [...new Set(names.filter((n) => held.has(n)))];
@@ -141,20 +152,26 @@ export async function pruneQuarantined(t: AdminTarget, names: string[] | "all", 
     audit.exec(`UPDATE audit_log SET outcome = ?, status = ?, error = ?, finished_at = ${D1_NOW_MS} WHERE id = ?`, outcome, status, error, auditId);
   const dropped: string[] = [];
   let batch: string[] = [];
+  let at = 0;
   try {
     for (let i = 0; i < want.length; i += DROP_CHUNK) {
+      at = i;
       batch = want.slice(i, i + DROP_CHUNK);
       const r = await adminRequest<QuarantineReport>(t, "POST", "/api/_ember/shards/quarantine", { drop: batch, caller: `cli:${audit.actor}` });
       dropped.push(...r.dropped);
     }
   } catch (e) {
-    const before = dropped.length ? ` (${dropped.length} dropped before it)` : "";
-    // No answer (status 0: a timeout, or a connection that broke after the send): the batch may have been dropped.
-    const lost = !(e instanceof AdminApiError) || e.status === 0;
-    const message = lost
-      ? `${String((e as Error).message)}: the answer to the drop of ${batch.length} row${batch.length === 1 ? "" : "s"} ${JSON.stringify((summarizeArgs({ drop: batch }) as { drop: unknown }).drop)} was lost, so whether they were dropped is unknown${before}; \`ember shards directory status --quarantine\` shows what remains`
-      : `${String((e as Error).message)}${before}`;
-    await finish(lost ? "unknown" : "error", e instanceof AdminApiError ? e.status : 0, message.slice(0, 500)).catch(() => undefined);
+    const refused = e instanceof AdminApiError && PRE_DROP.has(e.status);
+    const rows = `${batch.length} row${batch.length === 1 ? "" : "s"}`;
+    // The batch's number, what is confirmed and the recovery command come first; only the name preview is cut.
+    const head =
+      `batch ${at / DROP_CHUNK + 1} of ${Math.ceil(want.length / DROP_CHUNK)} (${rows}) ${refused ? "was refused before any drop" : "may have been dropped: its answer was lost or failed, so whether it was is unknown"}; ` +
+      `${dropped.length} row${dropped.length === 1 ? "" : "s"} confirmed dropped before it; \`ember shards directory status --quarantine\` shows what remains; ` +
+      `${String((e as Error).message).slice(0, 160)}`;
+    const preview = `; names: ${JSON.stringify((summarizeArgs({ drop: batch }) as { drop: unknown }).drop)}`;
+    const room = AUDIT_ERROR_MAX - head.length;
+    const message = preview.length <= room ? head + preview : head + (room > 1 ? `${preview.slice(0, room - 1)}…` : "");
+    await finish(refused ? "error" : "unknown", e instanceof AdminApiError ? e.status : 0, message).catch(() => undefined);
     throw e;
   }
   try {

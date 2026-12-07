@@ -9,7 +9,7 @@ import { fakeAccount } from "./fake-account.ts";
 const GLOBAL: MigrationStatus = { layout: "global", n: null, incarnation: null, root: "none", dirDoId: null, legacy: "global", legacyFrozenAt: null, globalMain: { legacy: "global", legacyFrozenAt: null }, copy: { cursor: 0, maxRowid: 0, batchEnd: null }, quarantined: 0 };
 const BUCKETS: MigrationStatus = { ...GLOBAL, layout: "buckets", n: 32, incarnation: "inc", root: "decided", dirDoId: "d", legacy: "copied", legacyFrozenAt: 1_790_000_000_000, globalMain: { legacy: "copied", legacyFrozenAt: 1_790_000_000_000 }, copy: { cursor: 10, maxRowid: 10, batchEnd: null }, quarantined: 2 };
 
-function fakeWorker(o: { status?: MigrationStatus[]; quarantine?: QuarantineReport; noEndpoint?: boolean; failPost?: boolean; losePost?: number; page?: number } = {}) {
+function fakeWorker(o: { status?: MigrationStatus[]; quarantine?: QuarantineReport; noEndpoint?: boolean; failPost?: 400 | 503; losePost?: number; page?: number } = {}) {
   const seen: string[] = [];
   const posts: Array<{ drop: string[] | "all"; caller: string }> = [];
   const statuses = [...(o.status ?? [GLOBAL])];
@@ -28,7 +28,9 @@ function fakeWorker(o: { status?: MigrationStatus[]; quarantine?: QuarantineRepo
         const page = rest.slice(0, o.page ?? 1000);
         return json({ ok: true, entries: page, drops: q.drops, next: rest.length > page.length ? page.at(-1)!.rowId : null, dropped: [] });
       }
-      if (o.failPost) return json({ ok: false, error: { code: "Unavailable", message: "global:main is down" } }, 503);
+      // 400: the runtime's refusal before `dirQuarantine` (a malformed body); 503: a failure that may follow the drop.
+      if (o.failPost === 400) return json({ ok: false, error: { code: "bad_request", message: "body must be { drop: [...] }" } }, 400);
+      if (o.failPost === 503) return json({ ok: false, error: { code: "Unavailable", message: "global:main is down" } }, 503);
       const body = JSON.parse(String(init.body)) as { drop: string[] | "all"; caller: string };
       posts.push(body);
       const dropped = q.entries.map((e) => e.shard).filter((s) => body.drop === "all" || body.drop.includes(s));
@@ -149,18 +151,40 @@ describe("ember shards directory prune --quarantined", () => {
     expect(w.quarantine().entries).toEqual([]);
     const [row] = await rows();
     expect(row).toMatchObject({ outcome: "unknown", status: 0 });
-    expect(String(row!.error)).toMatch(/the answer to the drop of 2 rows \["lost \d+","lost \d+"\] was lost, so whether they were dropped is unknown \(1000 dropped before it\)/);
+    expect(String(row!.error)).toMatch(/^batch 2 of 2 \(2 rows\) may have been dropped: its answer was lost or failed, so whether it was is unknown; 1000 rows confirmed dropped before it; `ember shards directory status --quarantine` shows what remains; .*Network connection lost.*; names: \["lost \d+","lost \d+"\]$/);
   });
 
-  it("a definite refusal still closes the row `error` (the batch was not applied)", async () => {
-    const w = fakeWorker({ quarantine: QUARANTINE, failPost: true });
+  it("a refusal the runtime makes before any drop (400) closes the row `error` (the batch was not applied; CodeRabbit r4833492307)", async () => {
+    const w = fakeWorker({ quarantine: QUARANTINE, failPost: 400 });
+    const { audit, rows } = await registry();
+    await expect(pruneQuarantined(w.target, "all", audit)).rejects.toThrow(/body must be/);
+    const [row] = await rows();
+    expect(row).toMatchObject({ outcome: "error", status: 400 });
+    expect(String(row!.error)).toMatch(/^batch 1 of 1 \(2 rows\) was refused before any drop; 0 rows confirmed dropped before it; /);
+  });
+
+  it("a 5xx after the send (the runtime's or a gateway's) closes the row `unknown`, never `error`: the drop may have happened (CodeRabbit r4833492307)", async () => {
+    const w = fakeWorker({ quarantine: QUARANTINE, failPost: 503 });
     const { audit, rows } = await registry();
     await expect(pruneQuarantined(w.target, "all", audit)).rejects.toThrow(/global:main is down/);
-    expect(await rows()).toEqual([expect.objectContaining({ outcome: "error", status: 503 })]);
+    const [row] = await rows();
+    expect(row).toMatchObject({ outcome: "unknown", status: 503 });
+    expect(String(row!.error)).toMatch(/^batch 1 of 1 \(2 rows\) may have been dropped: .*global:main is down.*; names: /);
+  });
+
+  it("long names: the bounded message keeps the batch, the confirmed count and the recovery command, and cuts only the name preview (CodeRabbit r4833492310)", async () => {
+    const long = (i: number) => `org:${String(i).padStart(4, "0")}${"x".repeat(190)}`;
+    const many: QuarantineReport = { entries: Array.from({ length: DROP_CHUNK + 20 }, (_, i) => ({ shard: long(i), rowId: i + 1, registeredAt: 1, at: 2 })), drops: [], dropped: [] };
+    const w = fakeWorker({ quarantine: many, losePost: 2 });
+    const { audit, rows } = await registry();
+    await expect(pruneQuarantined(w.target, "all", audit)).rejects.toThrow(/Network connection lost/);
+    const error = String((await rows())[0]!.error);
+    expect(error.length).toBeLessThanOrEqual(500);
+    expect(error).toMatch(/^batch 2 of 2 \(20 rows\) may have been dropped: .*; 1000 rows confirmed dropped before it; `ember shards directory status --quarantine` shows what remains; .*; names: \["org:1000x+.*…$/);
   });
 
   it("a failed drop whose close fails too throws the drop's error, not the close's", async () => {
-    const w = fakeWorker({ quarantine: QUARANTINE, failPost: true });
+    const w = fakeWorker({ quarantine: QUARANTINE, failPost: 503 });
     const { audit, rows } = await registry();
     const flaky = { ...audit, exec: (sql: string, ...p: unknown[]) => (sql.startsWith("UPDATE") ? Promise.reject(new Error("D1 blip")) : audit.exec(sql, ...p)) };
     await expect(pruneQuarantined(w.target, "all", flaky)).rejects.toThrow(/global:main is down/);
@@ -183,11 +207,11 @@ describe("ember shards directory prune --quarantined", () => {
     expect(await rows()).toEqual([]);
   });
 
-  it("a failed drop closes its audit row with the error", async () => {
-    const w = fakeWorker({ quarantine: QUARANTINE, failPost: true });
+  it("a refused drop closes its audit row with the error", async () => {
+    const w = fakeWorker({ quarantine: QUARANTINE, failPost: 400 });
     const { audit, rows } = await registry();
-    await expect(pruneQuarantined(w.target, "all", audit)).rejects.toThrow(/global:main is down/);
-    expect(await rows()).toEqual([expect.objectContaining({ outcome: "error", status: 503, error: expect.stringMatching(/Unavailable/) })]);
+    await expect(pruneQuarantined(w.target, "all", audit)).rejects.toThrow(/body must be/);
+    expect(await rows()).toEqual([expect.objectContaining({ outcome: "error", status: 400, error: expect.stringMatching(/bad_request|body must be/) })]);
   });
 
   it("an audit insert that fails sends nothing", async () => {
