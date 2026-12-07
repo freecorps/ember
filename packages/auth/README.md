@@ -99,6 +99,38 @@ export default defineAuth({
 - **What Ember sets, and refuses from you:**
   - `database`, `secret` and `secondaryStorage` are Ember's. Setting one in `auth.config.ts` is an error. Rate limits
     are stored in the `Auth` object's SQLite.
+  - **Rate limiting is on in a deployed app** (`ember deploy`, or a Worker that embeds the runtime) and off under
+    `ember dev`, whatever `NODE_ENV` says. Only `ember dev` sets the var that turns it off (`EMBER_LOCAL_DEV=1`);
+    `EMBER_ENV` plays no part. Change it in `auth.config.ts`: `rateLimit: { enabled: false }` turns it off everywhere,
+    `rateLimit: { enabled: true }` turns it on in `ember dev` too, and `window`, `max` and `customRules` tune it.
+    - **The rules** are Better Auth's: 3 requests on sign-in (`/sign-in/*`, the anonymous plugin's
+      `/sign-in/anonymous` included), sign-up, password change and email change; 3 on password reset and verification
+      emails with a 60 s window; 100 on every other endpoint, with a 10 s window. "3 per 10 s" is shorthand: a bucket
+      counts requests per client IP and path, and starts over only once a whole window has passed since the last
+      request it let through, so steady traffic just under the window is refused too. Many people behind one address
+      share a bucket: office, school or event Wi-Fi, carrier NAT. A refused request answers 429 with
+      `X-Retry-After` (seconds, a non-standard header); Ember's clients do not read it or back off yet (#289).
+    - **Not limited:** `/get-session`, `/token` and `/ok`. The first two already need a valid session token, and are
+      what every client, SSR proxy and `remoteAuth` satellite calls to refresh its JWT; `/ok` is the health check.
+      Ember sets them as `customRules: { <path>: false }`, and a `customRules` key of yours that matches the path wins:
+      a `/**` rule of yours also covers `/token`, `/get-session` and `/ok`, so name them `false` before it if they
+      should stay exempt. Requests no endpoint serves (unknown paths, CORS preflights) never reach the limiter: they
+      answer 404 and write nothing. The exception is a route with a path parameter (`/callback/:id`): any value is
+      served, so each value gets a bucket of its own (#291). Server-side calls (`auth.api`) are never limited.
+    - **The client IP** is Cloudflare's `cf-connecting-ip`, never the client-chosen `x-forwarded-for`.
+      `advanced.ipAddress.ipAddressHeaders` replaces it (an empty list counts as unset here, where Better Auth would
+      fall back to `x-forwarded-for`). The same option decides `session.ipAddress` and the api-key plugin's request
+      logs, which now come from `cf-connecting-ip` too, and the Turnstile gate's `remoteip`. A request without that
+      header (a service binding, say) counts against one bucket per path shared by all such requests.
+    - **Server-to-server callers** are keyed on their own address: an SSR or BFF backend calling `/api/auth/*` for its
+      users, an OAuth relying party, a SCIM client. Per Cloudflare's documentation (not verified here), a Worker
+      calling another zone's Worker carries a fixed Cloudflare IPv6 address in `cf-connecting-ip`, which Better Auth
+      groups by /64, so every such caller would share one bucket. Opt such paths out with `customRules`, point
+      `ipAddressHeaders` at a header your backend sets and the edge cannot forge, or set `enabled: false`.
+    - **Cost:** every limited request reads its bucket in the `Auth` object; one it lets through also writes the row,
+      and a refused one writes nothing. Expired buckets are pruned when a window starts over, over an index
+      (`rateLimit(lastRequest)`). A refused sign-in or sign-up still costs its password work: the Worker fetches the
+      stored hash and runs scrypt before the `Auth` object refuses the request (#288).
   - Ember adds `jwt()` (5-minute tokens verified in the Worker), so adding your own `jwt()` is an error. Ember also adds
     `bearer()` when you leave it out (yours is kept).
   - `session.cookieCache.strategy: "jwt"` is refused. Use `"compact"` (the default) or `"jwe"`.

@@ -1,7 +1,8 @@
 // Test-only Worker: this app on workerd (Miniflare), wired the way the entry `ember dev` / `ember deploy` generates
 // is (functions, triggers, components, the Better Auth Durable Object with organizations replicated into each org
 // shard). The zero-access email sealer is registered by ember/ember.config.ts itself.
-import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
+import { authOutbox, createEmberWorker, type EmberWorker } from "@freecorps/ember-runtime";
+import { fromInternet } from "@freecorps/ember-example-testing/edge";
 import { authReplicaSpec } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
 import app from "../ember/ember.config.ts";
@@ -24,7 +25,9 @@ const outbox = authOutbox({
 const auth = emberAuth(authConfig, { project: "e2ee", onUserChange: outbox.onUserChange });
 export const Auth = outbox.wrap(auth.Auth);
 
-export default createEmberWorker({
+// As Cloudflare's edge: every request carries a cf-connecting-ip (`fromInternet`), so the deployed default of Better
+// Auth's rate limiter runs here too (#285).
+const worker = createEmberWorker({
   schema,
   functions: { e2ee, docs, notes, mail, e2eeMigrate },
   app,
@@ -34,3 +37,4 @@ export default createEmberWorker({
   scheduler: { maxAttempts: 3, backoffBaseMs: 20, backoffMaxMs: 100 },
   files: { gcGraceMs: 60_000 },
 });
+export default { ...worker, fetch: (request, env, ctx) => worker.fetch(fromInternet(request), env, ctx) } satisfies EmberWorker;

@@ -139,6 +139,14 @@ type ComponentsLike = Record<
 >;
 
 /**
+ * Marks the Worker `ember dev` runs (`LOCAL_DEV_VAR` of `@freecorps/ember-auth`): Better Auth's rate limiter defaults
+ * to off there. Only `startLocal` (`local.ts`) sets it: no deploy binding carries it, `ember deploy` refuses it in
+ * `ember.json` `vars`, and `ember env` refuses every `EMBER_*` name. `EMBER_ENV` is not the signal: `ember deploy --env
+ * local` sets it too.
+ */
+export const LOCAL_DEV_VAR = "EMBER_LOCAL_DEV";
+
+/**
  * Binding names the deploy itself adds (`buildMetadata`, the AI resources): a component may not ask for one, or the
  * Worker would get two bindings of that name (the runtime would read the component's as the platform's, or the
  * upload would fail late). `EMBER_AI` is shared on purpose (`{ type: "ai" }`).
@@ -161,6 +169,7 @@ const PLATFORM_BINDINGS = new Set([
   "EMBER_INDEXING",
   QUEUE_PARTITIONS_VAR,
   QUEUE_DRAINING_VAR,
+  LOCAL_DEV_VAR,
 ]);
 const PLATFORM_PREFIXES = ["EMBER_VEC__", "EMBER_AIS__"];
 

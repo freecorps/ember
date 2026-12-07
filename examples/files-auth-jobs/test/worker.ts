@@ -1,6 +1,7 @@
 // Test-only Worker: this app on workerd (Miniflare), wired the way the entry that `ember dev` / `ember deploy`
 // generates is: functions + crons + the Better Auth Durable Object.
-import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
+import { authOutbox, createEmberWorker, type EmberWorker } from "@freecorps/ember-runtime";
+import { fromInternet } from "@freecorps/ember-example-testing/edge";
 import { authReplicaSpec } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
 import { emberAuthLazy } from "@freecorps/ember-auth/lazy";
@@ -46,7 +47,9 @@ for (const C of [Auth, LazyAuth]) {
 /** A clock the tests can move (Durable Objects run in the test's isolate): `ctx.now` is `Date.now() + skew`. */
 export const clock = { skew: 0 };
 
-export default createEmberWorker({
+// As Cloudflare's edge: every request carries a cf-connecting-ip (`fromInternet`), so the deployed default of Better
+// Auth's rate limiter runs here too (#285).
+const worker = createEmberWorker({
   schema,
   functions: { files, orgs, rates, users, testing },
   // ember/ember.config.ts: the app's dashboard screens (dashboard.test.ts).
@@ -58,3 +61,4 @@ export default createEmberWorker({
   scheduler: { maxAttempts: 3, backoffBaseMs: 20, backoffMaxMs: 100 },
   files: { gcGraceMs: 60_000 },
 });
+export default { ...worker, fetch: (request, env, ctx) => worker.fetch(fromInternet(request), env, ctx) } satisfies EmberWorker;

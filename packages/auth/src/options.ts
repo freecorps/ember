@@ -9,6 +9,7 @@ import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import { createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { bearer, jwt } from "better-auth/plugins";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
+import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
 
 import { DEFAULT_BASE_PATH, jwtIssuer } from "./settings.ts";
@@ -44,6 +45,73 @@ export interface ResolveOptions {
   /** Replaces `emailAndPassword.password` (the Auth DO passes its pre-hashed lookup here). */
   password?: PasswordHooks;
   onUserChange?: UserChangeHook;
+  /**
+   * The Auth DO runs under `ember dev` (`EMBER_LOCAL_DEV=1`, `LOCAL_DEV_VAR`): Better Auth's rate limiter defaults to
+   * off. Absent or false is a deployed app (`ember deploy`, or a Worker that embeds the runtime), where it defaults to
+   * on. An explicit `rateLimit.enabled` in the config wins either way.
+   */
+  local?: boolean;
+  /**
+   * Whether Better Auth's router has an endpoint for this request (method and path; the Auth DO answers it from the
+   * router's own table, `routes.ts`). Better Auth runs its rate limiter before routing, so without it a request to a
+   * path no endpoint serves (or a CORS preflight) would write a limiter row before its 404: with it, every
+   * `customRules` entry and a catch-all `/**` skip such requests (the router still answers them, 404).
+   */
+  routable?: (request: Request) => boolean | Promise<boolean>;
+}
+
+export { RATE_LIMIT_IP_HEADERS };
+
+/**
+ * The var only `ember dev` sets (`startLocal`, `packages/cli/src/local.ts`) on its local Worker: Better Auth's rate
+ * limiter defaults to off there. `ember deploy` never uploads it (it refuses it in `ember.json` `vars`, and `ember env`
+ * refuses every `EMBER_*` name); a Worker that embeds the runtime must never set it in production.
+ */
+export const LOCAL_DEV_VAR = "EMBER_LOCAL_DEV";
+
+/**
+ * Paths Ember exempts from Better Auth's rate limiter by default (`customRules: { <path>: false }`), relative to
+ * `basePath`. `/get-session` and `/token` need a valid session token already (high entropy, nothing to guess) and are
+ * what every client, SSR proxy and `remoteAuth` satellite calls to refresh its JWT, often many users behind one address;
+ * `/ok` is the health check. A `customRules` key of the app's that matches the path wins (Better Auth uses the first
+ * key that matches, and Ember's come after the app's).
+ */
+export const RATE_LIMIT_EXEMPT_PATHS: readonly string[] = ["/get-session", "/token", "/ok"];
+
+type RateLimitRules = NonNullable<NonNullable<BetterAuthOptions["rateLimit"]>["customRules"]>;
+type RateLimitRule = RateLimitRules[string];
+
+/**
+ * The app's `customRules`, then Ember's exemptions for the paths the app did not name. With `routable` (the Auth DO),
+ * every rule also skips requests no endpoint serves, and a catch-all `/**` (unless the app has one) does the same for
+ * paths no rule names: Better Auth then neither counts nor writes them, and its router answers 404.
+ */
+function rateLimitRules(app: RateLimitRules | undefined, routable: ResolveOptions["routable"]): RateLimitRules {
+  const rules: RateLimitRules = { ...app };
+  for (const path of RATE_LIMIT_EXEMPT_PATHS) if (!Object.hasOwn(rules, path)) rules[path] = false;
+  if (!routable) return rules;
+  if (!Object.hasOwn(rules, "/**")) rules["/**"] = (_request, current) => current;
+  const onlyRoutable = (rule: RateLimitRule): RateLimitRule =>
+    rule === false ? false : async (request, current) => ((await routable(request)) ? (typeof rule === "function" ? rule(request, current) : rule) : false);
+  return Object.fromEntries(Object.entries(rules).map(([path, rule]) => [path, onlyRoutable(rule)]));
+}
+
+/** The id of the plugin that keeps the app's rule windows visible to Better Auth's prune (`rateLimitWindowsPlugin`). */
+const RATE_LIMIT_WINDOWS_PLUGIN = "ember-rate-limit-windows";
+
+/**
+ * Better Auth deletes `rateLimit` rows older than the longest window it can see (`getConfiguredRateLimitWindows`): the
+ * global window, its special rules, every plugin's `rateLimit` and the `customRules` that are objects, never the ones
+ * that are functions. `rateLimitRules` turns the app's object rules into functions, so without this a rule
+ * `{ window: 3600, max: 1 }` would see its row pruned after about 60 s and allow a request per minute. This plugin
+ * carries the longest of those windows under a rule that matches no path, so the prune keeps their rows. `undefined`
+ * when there is nothing to carry (no `routable`, or no app object rule).
+ */
+function rateLimitWindowsPlugin(app: RateLimitRules | undefined, routable: ResolveOptions["routable"]): BetterAuthPlugin | undefined {
+  if (!routable || !app) return undefined;
+  const windows = Object.values(app).flatMap((rule) => (rule && typeof rule === "object" && Number.isFinite(rule.window) && rule.window > 0 ? [rule.window] : []));
+  if (windows.length === 0) return undefined;
+  return { id: RATE_LIMIT_WINDOWS_PLUGIN, rateLimit: [{ pathMatcher: () => false, window: Math.max(...windows), max: 1 }] };
 }
 
 const PROJECT_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
@@ -174,12 +242,20 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
   // `update` would otherwise reach the outbox before the `create` (an upserting `users.sync` would end on the stale row).
   const onUserChange = r.onUserChange;
   if (onUserChange) plugins.unshift(profileSyncPlugin(onUserChange));
+  const windows = rateLimitWindowsPlugin(options.rateLimit?.customRules, r.routable);
+  if (windows) plugins.push(windows);
 
   const out: BetterAuthOptions = {
     ...options,
     basePath: options.basePath ?? DEFAULT_BASE_PATH,
     plugins,
-    advanced: { ...options.advanced, cookiePrefix: r.project },
+    advanced: {
+      ...options.advanced,
+      cookiePrefix: r.project,
+      // Ember reads an empty list as unset (`cf-connecting-ip`), where Better Auth would read it as "no header" and fall
+      // back to the client-chosen `x-forwarded-for` (`client-ip.ts`).
+      ipAddress: { ...options.advanced?.ipAddress, ipAddressHeaders: clientIpHeaders(options.advanced?.ipAddress?.ipAddressHeaders) },
+    },
     session: {
       ...options.session,
       cookieCache: {
@@ -189,8 +265,14 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
         strategy,
       },
     },
-    // No secondaryStorage (PLAN §9): rate limits live in the Auth DO's SQLite.
-    rateLimit: { ...options.rateLimit, storage: options.rateLimit?.storage ?? "database" },
+    // No secondaryStorage (PLAN §9): rate limits live in the Auth DO's SQLite. On by default in a deployed app (#285):
+    // Better Auth's own default is `NODE_ENV === "production"`, which no Ember Worker sets. Off under `ember dev`.
+    rateLimit: {
+      ...options.rateLimit,
+      enabled: options.rateLimit?.enabled ?? !r.local,
+      storage: options.rateLimit?.storage ?? "database",
+      customRules: rateLimitRules(options.rateLimit?.customRules, r.routable),
+    },
   };
   if (baseURL) out.baseURL = baseURL;
   if (r.secret) out.secret = r.secret;

@@ -7,7 +7,7 @@
  */
 import { authReplicaSpec, defineAuth } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
-import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
+import { authOutbox, createEmberWorker, type EmberWorker } from "@freecorps/ember-runtime";
 import { anyComponents, defineApp, defineSchema, defineShard, defineTable, defineTriggers, mutationGeneric, queryGeneric, v, type ArgsValidator } from "@freecorps/ember-server";
 import { organization } from "better-auth/plugins";
 import { e2eeAuthTriggers } from "../../src/auth.ts";
@@ -158,4 +158,25 @@ export class Witness extends DurableObject {
   }
 }
 
-export default createEmberWorker({ schema, functions, app, auth, replicas: outbox.replicas, triggers });
+// A copy of `fromInternet` in examples/_testing/edge.ts (a package does not depend on the examples): keep the two alike.
+/** RFC 2544's benchmark range, 198.18.0.0/15: 2^17 addresses. */
+const RANGE = 0x20000;
+/** The next address's offset in the range; drawn at the first request (not at module load, where workerd restricts randomness). */
+let next: number | undefined;
+/**
+ * As Cloudflare's edge (#285): every request carries `cf-connecting-ip`, the address Better Auth's rate limiter keys on
+ * (on by default in a deployed app). A request without one gets a fresh address in 198.18.0.0/15, starting at a random
+ * point each run: each request is its own simulated client, so the limiter runs on every auth request without one
+ * test's sign-ups counting against another's, or a previous run's.
+ */
+function fromInternet(request: Request): Request {
+  if (request.headers.has("cf-connecting-ip")) return request;
+  next ??= Math.floor(Math.random() * RANGE);
+  const n = next;
+  next = (next + 1) % RANGE;
+  const headers = new Headers(request.headers);
+  headers.set("cf-connecting-ip", `198.${18 + (n >> 16)}.${(n >> 8) & 255}.${n & 255}`);
+  return new Request(request, { headers });
+}
+const worker = createEmberWorker({ schema, functions, app, auth, replicas: outbox.replicas, triggers });
+export default { ...worker, fetch: (request, env, ctx) => worker.fetch(fromInternet(request), env, ctx) } satisfies EmberWorker;

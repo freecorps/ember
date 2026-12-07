@@ -15,6 +15,7 @@
  * matching, the `remoteip` it sends, the checks on the answer); `test/node/turnstile-parity.test.ts` runs both against
  * the same fake siteverify.
  */
+import { clientIpHeaders } from "./client-ip.ts";
 
 /** Worker secret holding the Turnstile secret key. */
 export const TURNSTILE_SECRET_ENV = "TURNSTILE_SECRET_KEY";
@@ -75,10 +76,11 @@ export function turnstileGate(settings: TurnstileSettings | true, options: Turns
   const s: TurnstileSettings = settings === true ? {} : settings;
   const secretEnv = s.secretEnv ?? TURNSTILE_SECRET_ENV;
   const basePath = options.basePath ?? "/api/auth";
-  // On Cloudflare the client IP is `cf-connecting-ip` (Better Auth's default header is only `x-forwarded-for`).
+  // The client IP as the Auth DO reads it (`client-ip.ts`): `cf-connecting-ip` unless the config names headers, never
+  // the client-chosen `x-forwarded-for` by default (an empty list counts as unset).
   const ip: TurnstileIpAddressOptions = {
     ...options.advanced?.ipAddress,
-    ipAddressHeaders: options.advanced?.ipAddress?.ipAddressHeaders ?? ["cf-connecting-ip", "x-forwarded-for"],
+    ipAddressHeaders: clientIpHeaders(options.advanced?.ipAddress?.ipAddressHeaders),
   };
   const endpoints = s.endpoints?.length ? s.endpoints : TURNSTILE_DEFAULT_ENDPOINTS;
   const matchers = endpoints.map((e) => (e.includes("*") ? wildcardMatch(e) : (p: string) => p === e));

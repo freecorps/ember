@@ -1,7 +1,7 @@
 import { DurableObject, env } from "cloudflare:workers";
 import { emberAuth } from "../src/worker.ts";
 import { emberAuthLazy } from "../src/lazy.ts";
-import { resolveAuthConfig } from "../src/define.ts";
+import { defineAuth, resolveAuthConfig } from "../src/define.ts";
 import { authStaticSettings, staticSettingsOfResolved } from "../src/settings.ts";
 import config from "./auth.config.ts";
 import passwordsConfig from "./passwords.config.ts";
@@ -60,6 +60,32 @@ export const pwStatic = authStaticSettings(passwordsConfig);
 export const pwLazy = emberAuthLazy(async () => ({ default: passwordsConfig }), { project: "pw", strictHashing: true, binding: "AUTH_PW", static: pwStatic });
 
 /**
+ * Better Auth's rate limiter with Ember's defaults (#285): a config that says nothing about `rateLimit`, in its own Auth
+ * DO (`AUTH_RL`, requests with `x-auth: rl`). This harness sets no `EMBER_ENV`, as a Worker that embeds the runtime may
+ * not: the deployed default. The same config:
+ * - `AUTH_RL_LOCAL` (`x-auth: rl-local`): under `ember dev` (`EMBER_LOCAL_DEV=1`, what `startLocal` sets);
+ * - `AUTH_RL_NAMED` (`x-auth: rl-named`): a deployed environment named `local` (`EMBER_ENV=local` and nothing else);
+ * - `AUTH_RL_LAZY` (`x-auth: rl-lazy`): the generated Worker's form, `emberAuthLazy`.
+ */
+const rateLimitConfig = defineAuth({ emailAndPassword: { enabled: true } });
+export const rlAuth = emberAuth(rateLimitConfig, { project: "rl", binding: "AUTH_RL" });
+export const RateLimitAuth = rlAuth.Auth;
+export const rlLocalAuth = emberAuth(rateLimitConfig, { project: "rl", binding: "AUTH_RL_LOCAL" });
+export class LocalRateLimitAuth extends rlLocalAuth.Auth {
+  constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
+    super(ctx, { ...env, EMBER_LOCAL_DEV: "1" });
+  }
+}
+export const rlNamedAuth = emberAuth(rateLimitConfig, { project: "rl", binding: "AUTH_RL_NAMED" });
+export class NamedLocalRateLimitAuth extends rlNamedAuth.Auth {
+  constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
+    super(ctx, { ...env, EMBER_ENV: "local" });
+  }
+}
+export const rlLazyAuth = emberAuthLazy(async () => ({ default: rateLimitConfig }), { project: "rl", binding: "AUTH_RL_LAZY" });
+export const LazyRateLimitAuth = rlLazyAuth.Auth;
+
+/**
  * Plain SQLite DO for the adapter conformance suite (no Better Auth instance, no boot DDL), and where the config's
  * session hook records what it saw (`record`, `entries`).
  */
@@ -76,7 +102,15 @@ export class SqlBox extends DurableObject {
 export default {
   async fetch(request: Request) {
     const which = request.headers.get("x-auth");
-    const a = which === "pw" ? pwAuth : which === "pw-lazy" ? pwLazy : request.headers.get("x-lazy") === "1" ? lazyAuth : auth;
+    const a =
+      which === "pw" ? pwAuth
+      : which === "pw-lazy" ? pwLazy
+      : which === "rl" ? rlAuth
+      : which === "rl-local" ? rlLocalAuth
+      : which === "rl-named" ? rlNamedAuth
+      : which === "rl-lazy" ? rlLazyAuth
+      : request.headers.get("x-lazy") === "1" ? lazyAuth
+      : auth;
     const handled = await a.fetch(request);
     if (handled) return handled;
     const url = new URL(request.url);

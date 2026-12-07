@@ -105,6 +105,23 @@ describe("Auth DO migrations", () => {
     expect(tableSpecs(opts({ emailAndPassword: { enabled: true } })).find((t) => t.key === "user")!.indexes.map((i) => i.name)).not.toContain("user_createdAt_idx");
   });
 
+  it("rateLimit(lastRequest) is indexed in the Auth DO (Better Auth's prune of expired buckets), also on a database from before it", async () => {
+    await runInDurableObject(box(), (_i, state) => {
+      const sql = state.storage.sql;
+      const o = opts({ emailAndPassword: { enabled: true } });
+      migrate(sql, o);
+      const plan = () => sql.exec(`EXPLAIN QUERY PLAN DELETE FROM "rateLimit" WHERE "lastRequest" < ?`, Date.now()).toArray().map((r) => String(r.detail));
+      expect(plan().join(" ")).toMatch(/USING (COVERING )?INDEX rateLimit_lastRequest_idx/);
+      // A database created before the index (every deployed Auth DO): the next migration adds it, and nothing else.
+      sql.exec(`DROP INDEX "rateLimit_lastRequest_idx"`);
+      expect(plan().join(" ")).not.toMatch(/rateLimit_lastRequest_idx/);
+      expect(planMigration(sql, o).statements.filter((x) => !/^CREATE (UNIQUE )?INDEX IF NOT EXISTS/.test(x))).toEqual([]);
+      expect(migrate(sql, o)).toContain(`CREATE INDEX IF NOT EXISTS "rateLimit_lastRequest_idx" ON "rateLimit" ("lastRequest")`);
+      expect(plan().join(" ")).toMatch(/USING (COVERING )?INDEX rateLimit_lastRequest_idx/);
+    });
+    expect(tableSpecs(opts({ emailAndPassword: { enabled: true } })).find((t) => t.key === "rateLimit")!.indexes.map((i) => i.name)).not.toContain("rateLimit_lastRequest_idx");
+  });
+
   it("adds tables and columns when plugins are added, idempotently", async () => {
     await runInDurableObject(box(), (_i, state) => {
       const sql = state.storage.sql;

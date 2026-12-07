@@ -7,17 +7,22 @@
 import { getIP } from "@better-auth/core/utils/ip";
 import { captcha } from "better-auth/plugins";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clientIpHeaders } from "../../src/client-ip.ts";
 import { clientIP, turnstileGate, wildcardMatch, type TurnstileGateOptions, type TurnstileSettings } from "../../src/turnstile.ts";
 
 const SITEVERIFY = "https://siteverify.test/turnstile/v0/siteverify";
 
-/** The pre-0.8.2 gate: Better Auth's plugin, as `src/turnstile.ts` ran it. */
+/**
+ * The pre-0.8.2 gate: Better Auth's plugin, as `src/turnstile.ts` ran it, given the client-IP headers Ember hands Better
+ * Auth (`clientIpHeaders`: `cf-connecting-ip` unless the config names headers; until #285 the gate also fell back to
+ * the client-chosen `x-forwarded-for` and passed an empty list through).
+ */
 function pluginGate(settings: TurnstileSettings | true, options: TurnstileGateOptions) {
   const s: TurnstileSettings = settings === true ? {} : settings;
   const secretEnv = s.secretEnv ?? "TURNSTILE_SECRET_KEY";
   const ctxOptions = {
     basePath: options.basePath,
-    advanced: { ...options.advanced, ipAddress: { ...options.advanced?.ipAddress, ipAddressHeaders: options.advanced?.ipAddress?.ipAddressHeaders ?? ["cf-connecting-ip", "x-forwarded-for"] } },
+    advanced: { ...options.advanced, ipAddress: { ...options.advanced?.ipAddress, ipAddressHeaders: clientIpHeaders(options.advanced?.ipAddress?.ipAddressHeaders) } },
   };
   const logger = { error: () => {}, warn: () => {}, info: () => {}, debug: () => {} };
   return async (request: Request, env: Record<string, unknown>): Promise<Response | null> => {
@@ -202,5 +207,32 @@ describe("Turnstile gate: parity with Better Auth's captcha plugin", () => {
     const patterns = ["/sign-in/*", "/**", "**", "/a/**/b", "/a/*/b", "/x?", "*", "/a\\*b", "/a.b", "/sign-*/email", "/trail/"];
     const samples = ["/sign-in/email", "/sign-in/a/b", "/a/b", "/a/x/b", "/a/x/y/b", "/x1", "/x12", "/a*b", "/axb", "/a.b", "/aXb", "/sign-up/email", "/trail", "/trail/", ""];
     for (const p of patterns) for (const s of samples) expect([p, s, wildcardMatch(p)(s)]).toEqual([p, s, theirs(p)(s)]);
+  });
+});
+
+describe("Turnstile gate: the client IP it sends as remoteip (#285)", () => {
+  const remoteip = async (options: TurnstileGateOptions, headers: Record<string, string>) => {
+    calls = [];
+    answer = { body: JSON.stringify({ success: true }) };
+    const request = new Request("https://app.test/api/auth/sign-up/email", { method: "POST", headers: { "x-captcha-response": "tok", ...headers }, body: "{}" });
+    expect(await turnstileGate({ siteVerifyURL: SITEVERIFY }, options)(request, ENV)).toBeNull();
+    expect(calls).toHaveLength(1);
+    return (calls[0]!.body as { remoteip?: string }).remoteip;
+  };
+
+  it("is cf-connecting-ip, the same header as the rate limiter, never a client-chosen x-forwarded-for", async () => {
+    const options = { basePath: "/api/auth" };
+    expect(await remoteip(options, { "cf-connecting-ip": "203.0.113.7", "x-forwarded-for": "198.51.100.1" })).toBe("203.0.113.7");
+    // Without cf-connecting-ip: never the x-forwarded-for value (in production nothing; under NODE_ENV=test, as here,
+    // Better Auth's localhost fallback).
+    expect([undefined, "127.0.0.1"]).toContain(await remoteip(options, { "x-forwarded-for": "198.51.100.1" }));
+  });
+
+  it("an empty ipAddressHeaders list counts as unset (cf-connecting-ip), as in the Auth DO; the app's own list wins", async () => {
+    const empty = { basePath: "/api/auth", advanced: { ipAddress: { ipAddressHeaders: [] } } };
+    expect(await remoteip(empty, { "cf-connecting-ip": "203.0.113.7", "x-forwarded-for": "198.51.100.1" })).toBe("203.0.113.7");
+    expect([undefined, "127.0.0.1"]).toContain(await remoteip(empty, { "x-forwarded-for": "198.51.100.1" }));
+    const own = { basePath: "/api/auth", advanced: { ipAddress: { ipAddressHeaders: ["x-real-ip"] } } };
+    expect(await remoteip(own, { "cf-connecting-ip": "203.0.113.7", "x-real-ip": "192.0.2.4" })).toBe("192.0.2.4");
   });
 });

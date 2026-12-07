@@ -19,7 +19,8 @@ import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, t
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
-import { EMBER_SESSION_ENDPOINT, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type PasswordHooks, type UserChangeEvent } from "./options.ts";
+import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type PasswordHooks, type UserChangeEvent } from "./options.ts";
+import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
   assertPasswordRules,
@@ -312,12 +313,41 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         database: doSqliteAdapter(executor),
         password,
         ...(sync ? { onUserChange: (event, user) => sync(event, user, { storage: ctx.storage, env }) } : {}),
+        // Only `ember dev` sets it (never EMBER_ENV, which `ember deploy --env local` would also produce).
+        ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
+        routable: (request) => this.#routable(request),
       });
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
       this.auth = bounded(() => betterAuth(this.options)) as unknown as AuthInstance;
       const userFields = getAuthTables(this.options).user?.fields ?? {};
       this.hiddenUser = hiddenFieldsOf("user", userFields, hiddenUserFieldsOf(config));
       if (!opts?.deferBoot) void ctx.blockConcurrencyWhile(() => this.boot());
+    }
+
+    /** The route table and what the router reads from the context, built once (`#routable`). */
+    #router: Promise<{ routes: AuthRoutes; basePath: string; skipTrailingSlashes: boolean }> | undefined;
+
+    /**
+     * Whether Better Auth's router serves this request (`routes.ts`), asked by the rate limiter's rules: a path no
+     * endpoint serves writes no limiter row. Base path as the router derives it (`routerBasePath`). On any doubt, the
+     * request is limited.
+     */
+    async #routable(request: Request): Promise<boolean> {
+      try {
+        this.#router ??= (async () => {
+          const ctx = (await this.auth.$context) as { baseURL?: string; options: BetterAuthOptions };
+          return {
+            routes: authRoutes(this.auth.api),
+            basePath: routerBasePath(ctx.baseURL, ctx.options.basePath),
+            skipTrailingSlashes: ctx.options.advanced?.skipTrailingSlashes ?? false,
+          };
+        })();
+        const { routes, basePath, skipTrailingSlashes } = await this.#router;
+        return routes(request, basePath, skipTrailingSlashes);
+      } catch {
+        this.#router = undefined; // a failed init is not cached: the next request tries again
+        return true;
+      }
     }
 
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */

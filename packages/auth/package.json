@@ -80,7 +80,8 @@
     "@better-auth/core": "~1.7.28",
     "@better-auth/utils": "0.5.1",
     "better-auth": "~1.7.28",
-    "jose": "^6.2.3"
+    "jose": "^6.2.3",
+    "rou3": "^0.9.1"
   },
   "devDependencies": {
     "@better-auth/expo": "~1.7.28",
@@ -94,6 +95,7 @@
     "@cloudflare/workers-types": "^5.20261104.1",
     "@freecorps/ember-runtime": "workspace:*",
     "@freecorps/ember-server": "workspace:*",
+    "better-call": "1.4.6",
     "esbuild": "0.28.2",
     "samlify": "2.15.1",
     "stripe": "^20.4.1",
