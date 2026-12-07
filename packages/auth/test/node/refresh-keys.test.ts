@@ -24,12 +24,18 @@ import { withoutRegisteredClaims } from "../../src/refresh/claims.ts";
 import {
   generationOf,
   GrantKeyUnreadable,
+  jwksGraceMs,
   jwksNames,
   keyStatus,
   loadSigningKey,
+  maintainJwks,
+  missingKids,
+  newestLiveJwk,
   planRewrap,
+  publishedKids,
   readGrantKey,
   rewrapKeys,
+  rotateJwkRows,
   secretConfigOf,
   wrappedJwk,
   type SecretConfig,
@@ -105,8 +111,13 @@ function authDO(o: { secrets: Secrets; claims?: Claims; jwtTtl?: string; db?: Re
   const c = secretConfigOf(options);
   const signingKey = (memo: Awaited<ReturnType<typeof loadSigningKey>> | null = null) =>
     loadSigningKey({ sql: store.sql, n, c, memo, mint: () => (auth.api as unknown as { signJWT(i: unknown): Promise<unknown> }).signJWT({ body: { payload: { sub: "ember:signing-key" } } }) });
-  /** What the DO's boot runs (D-b12 step 1, `rewrapKeys`); answers the plan it carried out. */
+  const graceMs = jwksGraceMs(options);
+  const signJWT = () => (auth.api as unknown as { signJWT(i: unknown): Promise<unknown> }).signJWT({ body: { payload: { sub: "ember:key-rotation" } } });
+  /** What the DO's rotation runs (`rotateJwks` without an id): live keys retired, past-grace rows pruned, one mint. */
+  const rotate = () => rotateJwkRows({ sql: store.sql, n: n!, graceMs, transaction: (fn) => fn(), mint: signJWT });
+  /** What the DO's boot runs: the jwks pass (#298), then D-b12 step 1 (`rewrapKeys`); answers the plan it carried out. */
   const boot = async () => {
+    expect(maintainJwks({ sql: store.sql, n, graceMs, transaction: (fn) => fn() }).error).toBeUndefined();
     const plan = await planRewrap(store.sql, n, c);
     const r = await rewrapKeys({ sql: store.sql, n, c, transaction: (fn) => fn() });
     expect(r.error).toBeUndefined();
@@ -131,7 +142,7 @@ function authDO(o: { secrets: Secrets; claims?: Claims; jwtTtl?: string; db?: Re
     expect(res.status).toBe(200);
     return ((await res.json()) as { token: string }).token;
   };
-  return { store, options, auth, n, c, signingKey, boot, request, signUp, jwks, token, config };
+  return { store, options, auth, n, c, graceMs, signingKey, rotate, boot, request, signUp, jwks, token, config };
 }
 
 const NAMES = ["Ana", "Bo", "Zoë Ñandú", "李雷", "O'Brien \"Q\"", "x".repeat(60)];
@@ -578,5 +589,172 @@ describe("withoutRegisteredClaims", () => {
     expect(r.claims).not.toBe(own);
     r.claims.a = 2;
     expect(own.a).toBe(1);
+  });
+});
+
+/**
+ * #298: Better Auth's jwt plugin reads `jwks` with `findMany({ model: "jwks" })`, no limit, and the adapter factory used
+ * to apply its default of 100 rows: past 100 keys `/jwks` missed the newest key and every signature minted another.
+ */
+describe("#298: more than 100 jwks rows", () => {
+  const rows = (d: ReturnType<typeof authDO>) =>
+    d.store.sql.exec(`SELECT "id", "expiresAt" FROM "jwks"`).toArray() as Array<{ id: string; expiresAt: string | null }>;
+  const live = (d: ReturnType<typeof authDO>) => rows(d).filter((r) => r.expiresAt === null || new Date(r.expiresAt).getTime() > Date.now());
+  const DAY = 24 * 60 * 60 * 1000;
+  /** Sets `expiresAt` of the given rows `ago` ms in the past. */
+  const expire = (d: ReturnType<typeof authDO>, ids: string[], ago: number) => {
+    for (const id of ids) d.store.sql.exec(`UPDATE "jwks" SET "expiresAt" = ? WHERE "id" = ?`, new Date(Date.now() - ago).toISOString(), id);
+  };
+  const kidsOf = (set: JSONWebKeySet) => set.keys.map((k) => k.kid!);
+
+  /**
+   * The keys Better Auth signs with and publishes are the ones Ember reads: `/token` signs with the newest live key
+   * without minting, `/jwks` publishes every key the table publishes, and the Worker minter's key is Better Auth's.
+   */
+  const agree = async (d: ReturnType<typeof authDO>, bearer: string) => {
+    const newest = newestLiveJwk(d.store.sql, d.n!)!;
+    expect(newest).not.toBeNull();
+    const count = rows(d).length;
+    const jwks = await d.jwks();
+    expect(kidsOf(jwks)).toContain(newest.id);
+    expect(kidsOf(jwks).sort()).toEqual(publishedKids(d.store.sql, d.n!, d.graceMs).sort());
+    expect(missingKids(jwks, d.store.sql, d.n!, d.graceMs)).toEqual([]);
+    for (let i = 0; i < 3; i++) {
+      const token = await d.token(bearer);
+      expect(decodeProtectedHeader(token).kid).toBe(newest.id);
+      await expect(jwtVerify(token, createLocalJWKSet(jwks))).resolves.toBeTruthy();
+    }
+    const key = (await d.signingKey()).answer;
+    expect(key.kid).toBe(newest.id);
+    const minted = await mintJwt(await importSigningKey(key, "acme"), { p: { sid: "s" }, sub: "u", iat: Math.floor(Date.now() / 1000), ttl: 60, issuer: ORIGIN });
+    expect(decodeProtectedHeader(minted).kid).toBe(newest.id);
+    await expect(jwtVerify(minted, createLocalJWKSet(await d.jwks()))).resolves.toBeTruthy();
+    // Signing (Better Auth's and the handoff's) minted nothing.
+    expect(rows(d)).toHaveLength(count);
+  };
+
+  it("the grace period is Better Auth's default (Ember's jwt() sets none): 30 days", () => {
+    expect(authDO({ secrets: legacy }).graceMs).toBe(30 * DAY);
+  });
+
+  it("150 rotations: /jwks publishes all 150 keys, the newest included; one key live; signing mints nothing; the Worker minter's key is Better Auth's", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const bearer = await d.signUp("many@example.com", "Many");
+    for (let i = 0; i < 150; i++) await d.rotate();
+    expect(rows(d)).toHaveLength(150);
+    // Every rotation retired every live key, the ones past row 100 included: one key signs.
+    expect(live(d)).toHaveLength(1);
+    expect((await d.jwks()).keys).toHaveLength(150);
+    await agree(d, bearer);
+  });
+
+  it("the limit is lifted for jwks reads without a limit only: another model keeps Better Auth's 100, an explicit limit holds, a transaction reads every row", async () => {
+    const d = authDO({ secrets: legacy });
+    for (let i = 0; i < 120; i++) await d.rotate();
+    const ctx = (await d.auth.$context) as unknown as { adapter: { findMany(o: Record<string, unknown>): Promise<unknown[]>; create(o: Record<string, unknown>): Promise<unknown>; transaction<R>(fn: (tx: { findMany(o: Record<string, unknown>): Promise<unknown[]> }) => Promise<R>): Promise<R> } };
+    for (let i = 0; i < 120; i++) await ctx.adapter.create({ model: "verification", data: { identifier: `v${i}`, value: "x", expiresAt: new Date(Date.now() + DAY) } });
+    expect(await ctx.adapter.findMany({ model: "jwks" })).toHaveLength(120);
+    expect(await ctx.adapter.findMany({ model: "jwks", limit: 7 })).toHaveLength(7);
+    expect(await ctx.adapter.findMany({ model: "verification" })).toHaveLength(100);
+    expect(await ctx.adapter.findMany({ model: "verification", limit: 110 })).toHaveLength(110);
+    // This executor has no transactions: Better Auth runs the callback on the factory's own adapter object.
+    expect(await ctx.adapter.transaction((tx) => tx.findMany({ model: "jwks" }))).toHaveLength(120);
+    expect(await ctx.adapter.transaction((tx) => tx.findMany({ model: "verification" }))).toHaveLength(100);
+  });
+
+  it("rows past expiresAt + the grace period are deleted at the next rotation and at boot; rows within it stay published", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const bearer = await d.signUp("prune@example.com", "Prune");
+    for (let i = 0; i < 40; i++) await d.rotate();
+    const all = rows(d).map((r) => r.id);
+    // 10 keys expired 31 days ago, 10 expired 29 days ago (still published).
+    expire(d, all.slice(0, 10), 31 * DAY);
+    expire(d, all.slice(10, 20), 29 * DAY);
+    expect(kidsOf(await d.jwks())).not.toContain(all[0]);
+    expect(kidsOf(await d.jwks())).toContain(all[10]);
+    await d.rotate();
+    const after = rows(d).map((r) => r.id);
+    expect(after).toHaveLength(41 - 10);
+    for (const id of all.slice(0, 10)) expect(after).not.toContain(id);
+    for (const id of all.slice(10)) expect(after).toContain(id);
+    expect(kidsOf(await d.jwks()).sort()).toEqual([...after].sort());
+    // At boot too, before anything signs: 5 more past the grace period.
+    expire(d, all.slice(10, 15), 30 * DAY + 60_000);
+    await d.boot();
+    expect(rows(d)).toHaveLength(31 - 5);
+    for (const id of all.slice(10, 15)) expect(rows(d).map((r) => r.id)).not.toContain(id);
+    await agree(d, bearer);
+  });
+
+  it("a table left with more than 100 rows by the truncated reads recovers: the newest key published again, signing mints no more; the boot pass cleans up", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const bearer = await d.signUp("broken@example.com", "Broken");
+    for (let i = 0; i < 101; i++) await d.rotate();
+    // Better Auth over the adapter as it was: a whole-table `jwks` read stopped at 100 rows, in rowid order.
+    const truncated: SqlExecutor = {
+      ...d.store.executor,
+      exec: (q, params, o) => d.store.executor.exec(/^SELECT \* FROM "jwks"$/.test(q) ? `${q} LIMIT 100` : q, params, o),
+    };
+    const before = authDO({ secrets: rotated(1), db: { ...d.store, executor: truncated } });
+    // The bug, reproduced: the 100 oldest keys are all retired, so every signature mints, and /jwks lacks the new keys.
+    for (let i = 0; i < 4; i++) await before.token(bearer);
+    expect(rows(d)).toHaveLength(105);
+    expect(live(d)).toHaveLength(5);
+    const stale = await before.jwks();
+    expect(stale.keys).toHaveLength(100);
+    expect(kidsOf(stale)).not.toContain(newestLiveJwk(d.store.sql, d.n!)!.id);
+    // The new version's reads alone see every row: the newest live key is published and signs, nothing is minted.
+    await agree(d, bearer);
+    expect(rows(d)).toHaveLength(105);
+    // 20 of the oldest keys are also past the grace period.
+    const all = rows(d).map((r) => r.id);
+    expire(d, all.slice(0, 20), 31 * DAY);
+
+    // The new version boots: surplus live keys retired, rows past the grace period deleted.
+    const r = maintainJwks({ sql: d.store.sql, n: d.n, graceMs: d.graceMs, transaction: (fn) => fn() });
+    expect(r).toEqual({ retired: 4, pruned: 20 });
+    expect(rows(d)).toHaveLength(85);
+    expect(live(d)).toHaveLength(1);
+    // A second pass writes nothing.
+    const again = recording(d.store.sql);
+    expect(maintainJwks({ sql: again.sql, n: d.n, graceMs: d.graceMs, transaction: (fn) => fn() })).toEqual({ retired: 0, pruned: 0 });
+    expect(again.writes()).toEqual([]);
+    // Every retired key stays published for the grace period; the one live key signs, with nothing minted.
+    expect((await d.jwks()).keys).toHaveLength(85);
+    await agree(d, bearer);
+    // The next rotation retires it and mints one.
+    await d.rotate();
+    expect(rows(d)).toHaveLength(86);
+    expect(live(d)).toHaveLength(1);
+    await agree(d, bearer);
+  });
+
+  it("missingKids names the published kids an answer lacks", async () => {
+    const d = authDO({ secrets: legacy });
+    for (let i = 0; i < 3; i++) await d.rotate();
+    const set = await d.jwks();
+    expect(missingKids(set, d.store.sql, d.n!, d.graceMs)).toEqual([]);
+    const lost = set.keys[1]!.kid!;
+    expect(missingKids({ keys: set.keys.filter((k) => k.kid !== lost) }, d.store.sql, d.n!, d.graceMs)).toEqual([lost]);
+  });
+
+  it("the boot's jwks pass writes nothing on a default table and never throws", async () => {
+    for (const secrets of [legacy, rotated(1)]) {
+      const d = authDO({ secrets });
+      for (const step of ["empty", "with a JWT key", "after rotations"]) {
+        if (step === "with a JWT key") await d.token(await d.signUp(`m${Math.random()}@example.com`, "M"));
+        if (step === "after rotations") for (let i = 0; i < 3; i++) await d.rotate();
+        const r = recording(d.store.sql);
+        expect(maintainJwks({ sql: r.sql, n: d.n, graceMs: d.graceMs, transaction: (fn) => fn() }), step).toEqual({ retired: 0, pruned: 0 });
+        expect(r.writes(), step).toEqual([]);
+      }
+    }
+    const d = authDO({ secrets: legacy });
+    for (let i = 0; i < 2; i++) await d.rotate();
+    expire(d, rows(d).map((r) => r.id).slice(0, 1), 31 * DAY);
+    const failing = recording(d.store.sql, true);
+    const r = maintainJwks({ sql: failing.sql, n: d.n, graceMs: d.graceMs, transaction: (fn) => fn() });
+    expect(r.error).toMatch(/injected write failure/);
+    expect(rows(d)).toHaveLength(2);
   });
 });
