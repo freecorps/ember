@@ -8,10 +8,10 @@ Evidence for [`docs/design/auth-sharding.md`](../../design/auth-sharding.md) §5
 bun docs/spikes/auth-sharding/reservation-model.ts
 ```
 
-The run has two parts:
-- the `colo` and `remote` scenarios at `S_BOUNDS`, with safety and liveness;
+The run has two parts (`--seeded` runs only the second):
+- the `colo` and `remote` jobs (`JOBS`: the target bounds `S_BOUNDS` reduced in a stated way, design note §5.4), with safety and liveness;
 - each seeded bug at its own small bounds.
 
-It exits non-zero when a correct scenario fails or a seeded bug is not caught. The full run is heavy: run it under the shared heavy lock (AGENTS.md).
+It exits non-zero when a correct job fails or a seeded bug is not caught. The jobs take about 19 minutes; run them under the shared heavy lock (AGENTS.md), one job at a time when others are queued.
 
 Slice c2 moves this model into `packages/auth/test/` (design note §17). Nothing imports this directory.

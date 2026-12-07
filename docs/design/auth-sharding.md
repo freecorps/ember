@@ -15,7 +15,7 @@ Status: design, not implemented. Part of epic #250 ("Hyperscale 0: no singleton 
 | D-c1 | **Shard by the user's home.** Each user lives on one Auth shard, its *home* H, with every user-keyed row: sessions, accounts, two-factor rows, passkeys, API keys and user-referenced subscriptions. Organization rows live on the org's home O (D-c8). | Every hot flow touches one user (session check, refresh, sign-in) or one org. Better Auth runs 5–15 queries per flow (PLAN §9), and they stay local. |
 | D-c2 | **Ids and tokens carry their shard.** A tagged id or session token is 33 characters: `e`, then the virtual bucket v in 3 base-36 characters, then 29 random characters from Better Auth's alphabet (≈ 172 bits). The physical shard is `v mod N`, with v in [0, 4096) and N a power of two ≤ 4096, so `v mod N = bucketOf(key, N)` (`packages/server/src/directory.ts:13-16`). Legacy ids and tokens have 32 characters and live on shard 0. | The Worker routes a session token, a JWT `sid` or `sub`, an API key or an org id without asking anyone. The length tells a tagged value from a legacy one, so existing deployments need no rewrite. 4,096 virtual buckets keep a later split possible (§11). |
 | D-c3 | **A new user's home is the shard that holds its email's directory entry**, `bucketOf("email:" + email, N)`, when the creating request runs there, which is the case for every email sign-up. A flow that must run elsewhere (an OAuth or SSO callback runs where its state is) homes the user on the executing shard X. Its v keeps the high bits of the email's bucket, so later splits stay even. | Sign-up and sign-in by email cost what they cost today: the directory entry and the user commit in one local transaction. Only cross-shard flows pay the reservation protocol. |
-| D-c4 | **A uniqueness directory co-located in the Auth shards.** The table `_ember_auth_dir` on shard `bucketOf(kind + ":" + key, N)` maps each globally unique key to its home. It is kept by a reservation protocol: reserve, grant, commit only under a grant, confirm, release, and fence-on-query. The protocol is model-checked (§5.4). No new DO class (PLAN D4). | Better Auth relies on a SQL `UNIQUE` that a single DO gives for free (PLAN §9: "strong uniqueness on email and slug"). Across shards the guarantee needs a protocol. Co-locating the protocol makes the common case one local transaction. |
+| D-c4 | **A uniqueness directory co-located in the Auth shards.** The table `_ember_auth_dir` on shard `bucketOf(kind + ":" + key, N)` maps each globally unique key to its home. It is kept by a reservation protocol: reserve, grant, commit only under a grant, confirm, release, fence-on-query, and a per-home high-water mark of request ids that makes stale reserves harmless. The protocol is model-checked (§5.4); the model found the need for the mark. No new DO class (PLAN D4). | Better Auth relies on a SQL `UNIQUE` that a single DO gives for free (PLAN §9: "strong uniqueness on email and slug"). Across shards the guarantee needs a protocol. Co-locating the protocol makes the common case one local transaction. |
 | D-c5 | **Each request executes on one shard.** The Worker routes it from a static per-endpoint table (§3), the same pattern as `PASSWORD_RULES` (`packages/auth/src/password-rules.ts:32`). When the shard the Worker picked by key is not the user's home, it answers with a redirect to the home, once. Token-only links (reset password, email change, one-time tokens) are found with a fan-out probe across N shards. | Better Auth stays unmodified and runs in one DO per request, as today. The routing cost is zero DO calls for tagged requests, at most one redirect for keyed ones, and N parallel calls only on a rare emailed-link click. |
 | D-c6 | **Cross-shard adapter operations are narrow.** Allowed: point reads routed by a tag or the directory; writes routed by a tag outside a transaction; writes inside a local transaction deferred to just after its commit, before the answer; reservations inside a transaction. Also allowed are three listed scatter reads (§4.3). Any other cross-shard need fails with `AuthNotRoutable`. | The few flows that cross shards stay explicit and testable. There is no distributed transaction. A flow that would need one is refused at N > 1. |
 | D-c7 | **Each Auth shard is a complete slice-(b) instance.** It has its own `Kr`, JWT keys, invalidation feed, epoch, admission state and `claimsVersion` rollout. The Worker keeps one snapshot and one key cache per shard, chosen by the token's tag. JWKS is the union of every shard's keys. | (b)'s proofs hold per shard unchanged. A session's grants, feed rows and keys all live on its home. The only (b) mechanisms that need a fan-out are key and secret rotations (§7.3). |
@@ -270,6 +270,8 @@ Each is named in the router. A new scatter needs a design change, not a code cha
 
 Each home keeps `_ember_auth_req_grants(req TEXT PRIMARY KEY, kind, key, state)`, with state granted, fenced or used. A trigger on each owner model refuses a commit that sets a directory key unless the home holds a granted row for the same `(kind, key)`, or, when the home is the key's directory shard, a local entry naming the row. A remote-homed create can therefore never commit without its grant, whatever the code path (the `commit-without-grant` seeded bug).
 
+**Request ids** are `(home, seq)`, with `seq` from a counter in the home's SQLite, so they increase per home across crashes. **D keeps a high-water mark**, `_ember_auth_dir_seen(kind, key, home, seq, at)`: the newest request id it has seen from each home for each key. The mark outlives the entry, as a tombstone. A mark is dropped one hour after its key's entry is gone. That is safe because only a request in flight sends a reserve, and a request lives at most its 10 s deadline plus its retries.
+
 ### 5.2 Protocol
 
 The protocol for key K, directory shard D, and home h creating or changing a row that holds K:
@@ -277,10 +279,13 @@ The protocol for key K, directory shard D, and home h creating or changing a row
 1. **Co-located (h = D).** The entry and the row commit in one local transaction. An existing entry for K is a primary-key conflict, answered as Better Auth's error for the model (`USER_ALREADY_EXISTS`, …). This is every email sign-up (D-c3).
 2. **Remote (h ≠ D).**
    1. h sends `reserve(h, r, v)` to D, with r a fresh request id and v the row version it will commit.
-   2. D, with no entry, writes `pending(h, r, v)` and answers grant. With an entry, D answers conflict and marks the entry disputed.
+   2. D answers in this order:
+      - a reserve naming the entry's own `(h, r)` gets the grant again, since it is a duplicate;
+      - a reserve **older than the mark** for h, or equal to it once its entry is gone, is **stale**: D answers `stale` and changes nothing (the `reserve-without-high-water` seeded bug);
+      - otherwise D raises the mark, and either writes `pending(h, r, v)` and answers grant (no entry), or answers conflict and marks the entry disputed.
    3. h records the grant (unless r is fenced), then its transaction commits the row, with `confirm(r, v)` in its outbox in the same transaction.
    4. The outbox sends confirm until D answers. D turns `pending(h, r)` into active. A confirm naming any other request is ignored.
-   5. **On a conflict**, h retries reserve up to twice with backoff (200 ms, 800 ms) while D resolves the dispute. Then it answers the conflict error.
+   5. **On a conflict or `stale`**, h retries with a **new** request id, up to twice with backoff (200 ms, 800 ms), while D resolves the dispute. Then it answers the conflict error. A home that sees `stale` for a request it still waits on (its grant was lost, then fenced by D's check) also starts a new request.
 3. **Release.** A delete, or a change of the key (a new email), writes `release(v)` in h's outbox in the same transaction as the row change. D clears the entry only if its `(home, ver)` matches (the `release-without-version` seeded bug).
 4. **Check (D's query).** For a pending entry older than its timeout (30 s), or a disputed one, D asks its holder `query(r, v)`. The holder answers in one atomic step:
    - `held` when its row holds K at version v;
@@ -321,9 +326,50 @@ Liveness (the checker's F12 pass): from every non-quiescent state the progress s
 - no pending or disputed entry;
 - the entry is active exactly when its home holds K at its version, so there is no orphaned reservation and no unregistered row.
 
-Bounds: two creates per home (so a delete and a re-create), two reserve attempts per create, one message loss, one duplication and one crash in each trace.
+**What the model found.** The first version of the protocol had no high-water mark, and it failed liveness in both scenarios at the smallest bounds with faults (one create per home, one duplicated message, 14 steps):
+1. B reserves, and the reserve is duplicated.
+2. B commits and then deletes the row.
+3. The release clears the entry.
+4. The stale duplicate reserve arrives and re-creates `pending(B, r)`.
+5. B's late confirm activates it.
 
-<<MODEL_RESULTS>>
+The result is an active entry for a row that no longer exists, which no step ever asks about again: an email that can never be used. The mark (§5.1) and the `stale` answer (§5.2) fix it. The unfixed behavior is kept as the seeded bug `reserve-without-high-water`.
+
+**Bounds.** The target is two creates per home (so a delete and a re-create, which a version-blind release would confuse), two reserve attempts per create, and one loss, one duplicate and one crash per trace. Both scenarios exceed the checker's 5M-state budget at the target. The run therefore checks reduced jobs, each lowering one dimension or one fault, with no protocol change between jobs (`JOBS` in the script, ≈ 19 min on the dev laptop, under the heavy lock):
+
+| Scenario | Creates A / B, tries | Faults | States | Time | Result |
+|---|---|---|---|---|---|
+| colo | 2 / 2, 2 | loss, crash | 360,157 | 19 s | pass (safety and liveness) |
+| colo | 2 / 2, 2 | duplicate, crash | 1,564,903 | 87 s | pass |
+| colo | 2 / 2, 2 | loss, duplicate | 3,388,985 | 224 s | pass |
+| colo | 2 / 1, 2 | all three | 64,506 | 3 s | pass |
+| colo | 1 / 2, 2 | all three | 1,644,932 | 97 s | pass |
+| colo | 2 / 2, 1 | all three | 478,824 | 27 s | pass |
+| remote | 1 / 1, 2 | all three | 670,688 | 34 s | pass |
+| remote | 2 / 1, 1 (and 1 / 2, 1, symmetric: the same count) | all three | 3,599,466 | 262 s | pass |
+| remote | 2 / 1, 2 | loss, crash | 1,970,232 | 108 s | pass |
+
+**Unchecked at these bounds** (over 5M states, no violation found before the budget ran out):
+- both scenarios at the target;
+- remote at 2 / 2, 2 with any single fault or any pair;
+- remote at 2 / 1, 2 with all faults, duplicate plus crash, or loss plus duplicate;
+- remote at 1 / 2, 2 and 2 / 2, 1 with all faults.
+
+The remote scenario is larger because both homes run the message protocol. Closing the gap needs a symmetry reduction (A and B are interchangeable in `remote`) or partial-order reduction with per-channel steps. That is follow-up work for c2 (§18), not something this note claims.
+
+**Seeded bugs.** Each one, run at its own smallest bounds, is caught:
+
+| Bug | Scenario | Caught by | Time |
+|---|---|---|---|
+| `gc-without-asking`: D frees a pending entry on timeout without asking | remote | U2 (5 steps) | 8 ms |
+| `free-without-fence`: the home answers free without fencing the request | remote | U2 (7 steps) | 4 ms |
+| `release-without-version`: D clears the entry on any release from its home | remote | U2 (13 steps) | 471 ms |
+| `commit-without-grant`: the commit does not check the recorded grant | remote | U2 (7 steps) | 10 ms |
+| `confirm-without-request`: D activates on a confirm naming any request | remote | liveness (18 steps) | 67 ms |
+| `takeover-without-asking`: D replaces a conflicting entry | remote | U2 (6 steps) | 12 ms |
+| `delete-without-release`: the delete writes no release | remote | liveness (7 steps) | 17 ms |
+| `colo-checks-row-only`: the co-located create checks the user table, not the entry | colo | U1 (5 steps) | 7 ms |
+| `reserve-without-high-water`: D grants a stale reserve | remote | liveness (12 steps) | 23 ms |
 
 The model does not cover multiple keys per row (an org slug and an SSO domain in one create). Each key runs its own instance of the protocol, and a create commits only when it holds a grant for every key. The model also leaves out the D-c6 deferred writes, which are not part of uniqueness. Both are noted in §18 for c2's reviewers.
 
@@ -649,7 +695,7 @@ Remote runs stay inside the bench envelope (≤ ~1M rows). Anything larger is a 
 | Slice | Node | workerd | Model | Bench |
 |---|---|---|---|---|
 | c1 | tag round-trips; `shardOf` for legacy, tagged and malformed values; `bucketOf(·, 4096) mod N = bucketOf(·, N)` for every power of two; generators under the ALS scope and outside it; N = 1 tokens and ids byte-identical to today | 33-character tokens verify in `lookupSession`; a misrouted request is refused; the flag off gives today's DDL | — | — |
-| c2 | the protocol over N in-process shards on `node:sqlite` with a fault-injecting transport (loss, duplicate, crash, delay): every Better Auth flow that creates a unique key, two racers per key, U1 and U2 asserted after each step; a commit without a grant refused by the trigger | N = 4 real Auth DOs: concurrent sign-ups for one email (1 winner); a crash between grant and commit (`ctx.abort`), the entry cleared by D's check; the outbox re-sending a confirm | `reservation-model.ts` at the bounds of §5.4, plus multi-key creates (slug and domain) as a third scenario, in CI's `auth` row | — |
+| c2 | the protocol over N in-process shards on `node:sqlite` with a fault-injecting transport (loss, duplicate, crash, delay): every Better Auth flow that creates a unique key, two racers per key, U1 and U2 asserted after each step; a commit without a grant refused by the trigger | N = 4 real Auth DOs: concurrent sign-ups for one email (1 winner); a crash between grant and commit (`ctx.abort`), the entry cleared by D's check; the outbox re-sending a confirm | `reservation-model.ts` at the bounds of §5.4, plus multi-key creates (slug and domain) as a third scenario, in CI's `auth` row; a symmetry or partial-order reduction to close §5.4's unchecked remote bounds | — |
 | c3 | Better Auth's adapter suite (460 tests) at N = 1 unchanged, and through the router at N = 2 for the routable tests; `AuthNotRoutable` for each unlisted scan; accept-invitation and SSO deferral with an injected failure | the OAuth callback on X with a user on H; the grant reset after a remote write | — | — |
 | c4 | the routing table against Better Auth's endpoint list (a test fails on an unrouted endpoint of an audited plugin); probe ownership with plain, hashed and custom `storeIdentifier` | every endpoint of §3.2 end to end at N = 4 (`examples/files-auth-jobs` with `testShards: 4`); singleton exact counts at N = 4; isolate memory at N = 16 | — | local Miniflare (`docs/spikes/local-bench`): sign-up and sign-in rate at N = 1 vs 4, with the limiter on |
 | c5 | mirror convergence under reordered and duplicated deliveries; replica delivery from O and H racing | org create, invite to a new email, sign-up, accept and list at N = 4; replicas reach `org:<id>` with the user row before or with the member row | — | — |
@@ -675,7 +721,10 @@ Beyond the envelope (10M users, a 10k/s sign-up burst at N = 64, the real-gap dr
 2. **auth-refresh §4.3 assumes one DO.** Secret-rotation confirmation (`wrappedUnder`) and the emergency rotation do. At N > 1 they must fan out and confirm every shard (§7.3).
 3. **auth-refresh §5.1's grant reset reads only the executing DO's feed.** A write that lands on another shard is invisible to it. Remote writes must return their feed rows (§7.2).
 4. **auth-refresh §3.3's window and filter are per DO.** 16 pages and 1 MiB per snapshot do not scale to N snapshots per isolate. They must be divided by N (§7.2).
-5. **#217 proposes `hash(userId) % N`.** That cannot route a sign-in, a sign-up or a reset by email: the user id is unknown until the user is found. This note keys by the user's home with tagged ids and a directory instead.
+5. **#217 (option 3) proposes `auth:<hash(userId) % N>` with the directory as "a separate DO set".**
+   - `hash(userId)` cannot route a sign-in, a sign-up or a reset by email: the user id is unknown until the user is found. Even with a directory, every sign-in would then pay a directory call before reaching the user's shard.
+   - This note places a new user at its email's directory shard (D-c3) and tags its ids. A sign-up then commits the entry and the user in one local transaction, and a sign-in makes today's two calls.
+   - A separate directory DO set would be a new DO class (PLAN D4), and every sign-up would cross DOs.
 6. **#235's ordering and dedup are per source shard.** At N > 1 they become per (source shard, target Auth shard). A non-routable `where` must be refused (`CommandNotRoutable`). Recommended at N = 1 too, as a warning (§10.1).
 7. **#243's "once per minute per Auth DO isolate"** becomes up to N per org per minute. Moving the limit to the Worker, which auth-refresh's follow-up already does for the refresh path, makes it independent of N (§10.2).
 8. **PLAN §9's "strong uniqueness on email and slug"** comes from one DO's SQL and does not survive sharding by itself (§5).

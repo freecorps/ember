@@ -8,6 +8,8 @@
 //
 //   reserve(h, r, v) → D          D: entry none → pending(h, r, v), reply grant; else reply conflict (and mark the
 //                                  entry disputed, so D asks its holder whether it still holds it)
+//                                  A reserve older than D's high-water mark for (K, h), or equal to it once its entry
+//                                  is gone, is stale: reply conflict, change nothing (request ids increase per home)
 //   grant(r) → h                   h: records grant r (unless r is fenced), then its transaction may commit
 //   commit (local transaction)     h: only with a recorded, unfenced grant: row := v, outbox += confirm(r, v)
 //   confirm(h, r, v) → D           D: pending(h, r) → active
@@ -48,7 +50,8 @@ interface Home {
   grants: Array<[number, "g" | "f" | "u"]>; // durable: granted, fenced, used
   outbox: Msg[]; // durable: confirm / release rows written in the same transaction as the row change
 }
-interface Dir { st: 0 | 1 | 2; home: number; req: number; ver: number; disputed: boolean }
+// `seen` is D's per-key high-water mark of request ids per home, kept when the entry is cleared (a tombstone).
+interface Dir { st: 0 | 1 | 2; home: number; req: number; ver: number; disputed: boolean; seen: [number, number] }
 interface State { dir: Dir; homes: [Home, Home]; net: Msg[]; losses: number; dups: number; crashes: number }
 
 export type Scenario = "colo" | "remote";
@@ -60,10 +63,27 @@ export type Bug =
   | "confirm-without-request" // D activates the entry on a confirm whatever request it names
   | "takeover-without-asking" // D replaces a conflicting entry instead of asking its holder
   | "delete-without-release" // the home deletes its row without writing the release row
-  | "colo-checks-row-only"; // the co-located create checks the local user table, not the entry
+  | "colo-checks-row-only" // the co-located create checks the local user table, not the entry
+  | "reserve-without-high-water"; // D grants any reserve that finds no entry, even one older than a request it finished
 
 export interface Bounds { createsA: number; createsB: number; tries: number; losses: number; dups: number; crashes: number }
+// The target bounds. Both scenarios exceed the 5M-state budget at them, so the run checks the JOBS below instead: every
+// job keeps two of the three dimensions at 2 with all three faults, or all dimensions at 2 with two of the faults
+// (design note §5.4 lists which fit and their numbers).
 export const S_BOUNDS: Bounds = { createsA: 2, createsB: 2, tries: 2, losses: 1, dups: 1, crashes: 1 };
+const ALL = { losses: 1, dups: 1, crashes: 1 };
+export const JOBS: Array<{ scenario: Scenario; label: string; bounds: Bounds }> = [
+  { scenario: "colo", label: "2/2/2 loss+crash", bounds: { createsA: 2, createsB: 2, tries: 2, losses: 1, dups: 0, crashes: 1 } },
+  { scenario: "colo", label: "2/2/2 dup+crash", bounds: { createsA: 2, createsB: 2, tries: 2, losses: 0, dups: 1, crashes: 1 } },
+  { scenario: "colo", label: "2/2/2 loss+dup", bounds: { createsA: 2, createsB: 2, tries: 2, losses: 1, dups: 1, crashes: 0 } },
+  { scenario: "colo", label: "2/1/2 all faults", bounds: { createsA: 2, createsB: 1, tries: 2, ...ALL } },
+  { scenario: "colo", label: "1/2/2 all faults", bounds: { createsA: 1, createsB: 2, tries: 2, ...ALL } },
+  { scenario: "colo", label: "2/2/1 all faults", bounds: { createsA: 2, createsB: 2, tries: 1, ...ALL } },
+  { scenario: "remote", label: "1/1/2 all faults", bounds: { createsA: 1, createsB: 1, tries: 2, ...ALL } },
+  // A and B are symmetric in "remote", so 2/1/1 also stands for 1/2/1 (measured: the same 3,599,466 states).
+  { scenario: "remote", label: "2/1/1 all faults", bounds: { createsA: 2, createsB: 1, tries: 1, ...ALL } },
+  { scenario: "remote", label: "2/1/2 loss+crash", bounds: { createsA: 2, createsB: 1, tries: 2, losses: 1, dups: 0, crashes: 1 } },
+];
 
 const A = 0;
 const B = 1;
@@ -78,6 +98,7 @@ const setGrant = (h: Home, r: number, g: "g" | "f" | "u") => {
 };
 const msgKey = (m: Msg) => `${m.t}:${m.h}:${m.r}:${m.v}`;
 const inFlight = (s: State, p: (m: Msg) => boolean) => s.net.some(p);
+const cleared = (d: Dir): Dir => ({ st: 0, home: 0, req: 0, ver: 0, disputed: false, seen: d.seen });
 
 export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, bug?: Bug): Model<State> {
   const colo = scenario === "colo";
@@ -107,7 +128,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
           // Co-located: the entry and the row in one local transaction.
           const free = bug === "colo-checks-row-only" ? true : n.dir.st === 0;
           if (free) {
-            n.dir = { st: 2, home: h, req: 0, ver: x.v, disputed: false };
+            n.dir = { st: 2, home: h, req: 0, ver: x.v, disputed: false, seen: n.dir.seen };
             x.row = x.v;
             push(`${name(h)} creates v${x.v} locally (entry + row, one transaction)`, name(h), "progress", n);
           } else {
@@ -168,7 +189,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
           push(`${name(h)} deletes row v${v}`, name(h), "progress", n);
         } else {
           // Co-located: the entry goes in the same transaction.
-          if (bug !== "delete-without-release" && n.dir.home === h && n.dir.ver === v) n.dir = { st: 0, home: 0, req: 0, ver: 0, disputed: false };
+          if (bug !== "delete-without-release" && n.dir.home === h && n.dir.ver === v) n.dir = cleared(n.dir);
           push(`${name(h)} deletes row v${v} and its entry locally`, name(h), "progress", n);
         }
       }
@@ -192,7 +213,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
     if ((s.dir.st === 1 || (s.dir.st === 2 && s.dir.disputed)) && !inFlight(s, (m) => (m.t === "query" || m.t === "held" || m.t === "free") && m.h === s.dir.home)) {
       if (s.dir.st === 1 && bug === "gc-without-asking") {
         const n = clone(s);
-        n.dir = { st: 0, home: 0, req: 0, ver: 0, disputed: false };
+        n.dir = cleared(n.dir);
         push(`D frees pending r${s.dir.req} on timeout`, "D", "progress", n);
       } else {
         const n = clone(s);
@@ -214,20 +235,32 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
       const home = n.homes[m.h]!;
       let label = `deliver ${m.t} r${m.r} v${m.v} (${name(m.h)})`;
       switch (m.t) {
-        case "reserve":
-          if (d.st === 0) {
-            n.dir = { st: 1, home: m.h, req: m.r, ver: m.v, disputed: false };
+        case "reserve": {
+          // A reserve from h older than the newest one D has seen from h for this key, or equal to it once its entry
+          // is gone (released, or cleared by a "free" that fenced it), is stale: D answers conflict and changes
+          // nothing, and a home still waiting on it starts a new request. Without the mark, a duplicated reserve that
+          // arrives after its key was released re-creates a pending entry that a late confirm then activates.
+          const hw = bug === "reserve-without-high-water" ? -1 : d.seen[m.h]!;
+          if (d.st !== 0 && d.home === m.h && d.req === m.r) {
+            n.net.push({ t: "grant", h: m.h, r: m.r, v: m.v }); // a duplicate reserve of the entry's own request
+          } else if (m.r < hw || (m.r === hw && d.st === 0)) {
+            n.net.push({ t: "conflict", h: m.h, r: m.r, v: m.v });
+            label = `D refuses stale reserve r${m.r} (${name(m.h)})`;
+          } else if (d.st === 0) {
+            if (m.r > d.seen[m.h]!) d.seen[m.h] = m.r;
+            n.dir = { st: 1, home: m.h, req: m.r, ver: m.v, disputed: false, seen: d.seen };
             n.net.push({ t: "grant", h: m.h, r: m.r, v: m.v });
-          } else if (d.home === m.h && d.req === m.r) {
-            n.net.push({ t: d.st === 1 || d.st === 2 ? "grant" : "conflict", h: m.h, r: m.r, v: m.v }); // a duplicate reserve
           } else if (bug === "takeover-without-asking") {
-            n.dir = { st: 1, home: m.h, req: m.r, ver: m.v, disputed: false };
+            if (m.r > d.seen[m.h]!) d.seen[m.h] = m.r;
+            n.dir = { st: 1, home: m.h, req: m.r, ver: m.v, disputed: false, seen: d.seen };
             n.net.push({ t: "grant", h: m.h, r: m.r, v: m.v });
           } else {
+            if (m.r > d.seen[m.h]!) d.seen[m.h] = m.r;
             d.disputed = d.st === 2 ? true : d.disputed;
             n.net.push({ t: "conflict", h: m.h, r: m.r, v: m.v });
           }
           break;
+        }
         case "grant":
           if (home.ph === 1 && home.r === m.r) {
             if (grantOf(home, m.r) === "f") home.ph = 0;
@@ -242,10 +275,10 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
           break;
         case "confirm":
           if (d.st === 1 && d.home === m.h && (bug === "confirm-without-request" || d.req === m.r)) n.dir = { ...d, st: 2 };
-          else if (bug === "confirm-without-request" && d.st === 0) n.dir = { st: 2, home: m.h, req: m.r, ver: m.v, disputed: false };
+          else if (bug === "confirm-without-request" && d.st === 0) n.dir = { st: 2, home: m.h, req: m.r, ver: m.v, disputed: false, seen: d.seen };
           break;
         case "release":
-          if (d.st !== 0 && d.home === m.h && (bug === "release-without-version" || d.ver === m.v)) n.dir = { st: 0, home: 0, req: 0, ver: 0, disputed: false };
+          if (d.st !== 0 && d.home === m.h && (bug === "release-without-version" || d.ver === m.v)) n.dir = cleared(d);
           break;
         case "query": {
           // The home's answer is one atomic step, serialized with its transactions (D-b7).
@@ -261,7 +294,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
           if (d.home === m.h && d.ver === m.v && d.st !== 0) n.dir = { ...d, st: 2, disputed: false };
           break;
         case "free":
-          if (d.st !== 0 && d.home === m.h && d.ver === m.v && d.req === m.r) n.dir = { st: 0, home: 0, req: 0, ver: 0, disputed: false };
+          if (d.st !== 0 && d.home === m.h && d.ver === m.v && d.req === m.r) n.dir = cleared(d);
           break;
       }
       push(label, "net", "progress", n);
@@ -307,7 +340,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
   const home0 = (): Home => ({ row: 0, ph: 0, r: 0, v: 0, tries: 0, creates: 0, grants: [], outbox: [] });
   return {
     name: `reservation:${scenario}${bug ? `:${bug}` : ""}`,
-    initial: () => [{ dir: { st: 0, home: 0, req: 0, ver: 0, disputed: false }, homes: [home0(), home0()], net: [], losses: 0, dups: 0, crashes: 0 }],
+    initial: () => [{ dir: { st: 0, home: 0, req: 0, ver: 0, disputed: false, seen: [0, 0] }, homes: [home0(), home0()], net: [], losses: 0, dups: 0, crashes: 0 }],
     steps,
     canonical,
     decode: (b) => JSON.parse(new TextDecoder().decode(b)) as State,
@@ -333,7 +366,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
       return holder < 0;
     },
     vector: [
-      ["dir", 3 * 2 * 8 * 3 * 2],
+      ["dir", 3 * 2 * 8 * 3 * 2 * 64],
       ["homeA", 3 * 4 * 8 * 3 * 3 * 3 * 64 * 16],
       ["homeB", 3 * 4 * 8 * 3 * 3 * 3 * 64 * 16],
       ["net", 4096],
@@ -354,16 +387,18 @@ export const SEEDED: Array<{ bug: Bug; scenario: Scenario; bounds: Bounds }> = [
   { bug: "takeover-without-asking", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS } },
   { bug: "delete-without-release", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, ...NO_FAULTS } },
   { bug: "colo-checks-row-only", scenario: "colo", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS } },
+  { bug: "reserve-without-high-water", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0 } },
 ];
 
 const main = () => {
   const proc = (globalThis as unknown as { process: { exitCode?: number } }).process;
   const BUDGET = 5_000_000;
-  for (const scenario of ["colo", "remote"] as const) {
+  const seededOnly = (globalThis as unknown as { process: { argv: string[] } }).process.argv.includes("--seeded");
+  for (const { scenario, label, bounds } of seededOnly ? [] : JOBS) {
     try {
-      console.log(formatStats(check(reservationModel(scenario), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 600_000 })));
+      console.log(`${scenario} ${label}: ${formatStats(check(reservationModel(scenario, bounds), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 600_000 }))}`);
     } catch (e) {
-      console.log(`FAIL ${scenario}: ${e instanceof Error ? e.message : String(e)}`);
+      console.log(`FAIL ${scenario} ${label}: ${e instanceof Error ? e.message : String(e)}`);
       proc.exitCode = 1;
     }
   }
