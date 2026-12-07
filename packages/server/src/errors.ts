@@ -44,7 +44,32 @@ export type EmberErrorCode =
   /** A write to a replica table (`auth:member`, ...): only its source's replication writes it. */
   | "ReadOnlyTable"
   /** `ctx.db.insert(table, doc, { id })` with an id a document already has (an insert never overwrites). */
-  | "DocumentExists";
+  | "DocumentExists"
+  /**
+   * Nothing was written or read; retry later. `data` is an `UnavailableData` when the runtime knows why (the bucketed
+   * shard catalog, #218): `reason` names the cause and `retryAfterMs`, when present, when to retry. The `.e2ee()`
+   * catalog gate already returned this code (untyped, without `data`).
+   */
+  | "Unavailable";
+
+/** Why an `Unavailable` error was raised (catalog §15 row 25). */
+export type UnavailableReason =
+  /** The shard's first commit waits for its catalog registration, which failed (nothing was written). */
+  | "registration"
+  /** A catalog source (a bucket, the directory root, `global:main`'s legacy table) could not be read. */
+  | "directory"
+  /** A `ctx.shards` page ran out of the invocation's subrequest budget. */
+  | "subrequests"
+  /** The caller and the directory disagree on the layout or the protocol (the internal `DirectoryMismatch`). */
+  | "protocol"
+  /** `global:main`'s legacy catalog was retired (`"<n>+catalog"`) and this runtime cannot read the buckets. */
+  | "catalog-moved";
+
+/** The `data` of an `Unavailable` error raised by the runtime. */
+export interface UnavailableData {
+  reason: UnavailableReason;
+  retryAfterMs?: number;
+}
 
 /** A typed engine error. `code` is stable and goes on the wire (`{code, message, data?, kind?}`). */
 export class EmberError<Code extends string = EmberErrorCode> extends Error {

@@ -89,6 +89,20 @@ export { classicTables, CLASSIC_TABLES_META } from "./migrate.ts";
 export { preflightMigration, manifestProblem, unknownIndexKinds, type PreflightResult, type PreflightStep } from "./preflight.ts";
 export { sha256, sha256Hex } from "./sha256.ts";
 export { stableHash, partitionOf } from "./hash.ts";
+export {
+  bucketOf,
+  wellFormed,
+  isDirBuckets,
+  parseDirLayout,
+  sameDirLayout,
+  negotiateDirProtocol,
+  DIR_MIN_BUCKETS,
+  DIR_MAX_BUCKETS,
+  DIR_PROTOCOL,
+  DIR_P_FLOOR,
+  type DirLayout,
+  type DirLayoutRecord,
+} from "./directory.ts";
 export * from "./engine.ts";
 export * from "./scheduled.ts";
 export * from "./limits.ts";
