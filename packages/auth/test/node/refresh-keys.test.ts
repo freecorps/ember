@@ -1,0 +1,358 @@
+/**
+ * #217 slice b1 (docs/design/auth-refresh.md §9): the Worker minter against Better Auth's own `getJwtToken`, and the
+ * Auth DO's key handoff (`refresh/keys.ts`), on a real `betterAuth` with Ember's DO SQLite adapter over `node:sqlite`.
+ *
+ * - Differential property test: random users, sessions, organizations, `claims` functions (registered names
+ *   included), TTLs and secret generations; `/token` (Better Auth) and `mintJwt` (the Worker) give the same header and
+ *   the same payload modulo `iat`/`exp`, and both verify against the same JWKS.
+ * - Keys: `signingKey()`'s material under the legacy secret and `EMBER_AUTH_SECRET_R<n>`, a missing JWT key minted,
+ *   the grant key generated once, wrapped at rest, stable across boots; the re-wrap of D-b12 across three
+ *   `--auth-secret` rotations; a grant key under a deleted generation reported, never silent.
+ */
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { betterAuth } from "better-auth";
+import { toExpJWT } from "better-auth/plugins/jwt";
+import { organization } from "better-auth/plugins";
+import { createLocalJWKSet, decodeJwt, decodeProtectedHeader, jwtVerify, type JSONWebKeySet } from "jose";
+import { describe, expect, it } from "vitest";
+import { doSqliteAdapter, type SqlExecutor, type SqlValue } from "../../src/adapter.ts";
+import { migrate, type SqlLike } from "../../src/ddl.ts";
+import { defineAuth, type AuthSession } from "../../src/define.ts";
+import { resolveAuthOptions } from "../../src/options.ts";
+import { REGISTERED_CLAIMS } from "../../src/refresh/claims.ts";
+import {
+  applyRewrap,
+  generationOf,
+  GrantKeyUnreadable,
+  jwksNames,
+  keyStatus,
+  loadSigningKey,
+  planRewrap,
+  readGrantKey,
+  secretConfigOf,
+  wrappedJwk,
+  type SecretConfig,
+} from "../../src/refresh/keys.ts";
+import { importSigningKey, mintJwt, mintPayload, SigningKeyImports } from "../../src/refresh/mint.ts";
+import { jwtTtlSeconds, staticIssuer } from "../../src/settings.ts";
+
+const ORIGIN = "https://app.example";
+const BASE = "base-secret-base-secret-base-secret-0123456789";
+const gen = (n: number) => `generation-${n}-secret-generation-${n}-secret-0123456789`;
+
+/** A seeded PRNG (mulberry32): a failure names its seed. */
+function rng(seed: number) {
+  let a = seed >>> 0;
+  const next = () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return { next, int: (n: number) => Math.floor(next() * n), pick: <T>(xs: readonly T[]) => xs[Math.floor(next() * xs.length)]! };
+}
+
+/** `node:sqlite` as the DO's `SqlStorage` (`SqlLike`) and as the adapter's executor. */
+function sqlite() {
+  const db = new DatabaseSync(":memory:");
+  const bind = (v: unknown): SQLInputValue => (v instanceof ArrayBuffer ? new Uint8Array(v) : typeof v === "boolean" ? (v ? 1 : 0) : v === undefined ? null : (v as SQLInputValue));
+  const run = (q: string, params: unknown[]) => {
+    const st = db.prepare(q);
+    if (st.columns().length) return { rows: st.all(...params.map(bind)) as Record<string, unknown>[], changes: 0 };
+    const r = st.run(...params.map(bind));
+    return { rows: [], changes: Number(r.changes) };
+  };
+  const sql: SqlLike = {
+    exec(q, ...params) {
+      const { rows } = run(q, params);
+      return { toArray: () => rows };
+    },
+  };
+  const executor: SqlExecutor = {
+    exec(q: string, params: SqlValue[]) {
+      const { rows, changes } = run(q, params);
+      return { rows, rowsWritten: changes, changes };
+    },
+    reportsChanges: true,
+  };
+  return { db, sql, executor };
+}
+
+type Secrets = { secret: string; secrets?: Array<{ version: number; value: string }> };
+const legacy: Secrets = { secret: BASE };
+/** What the Auth DO resolves with `EMBER_AUTH_SECRET_R<n>` bound: newest first, then generation 0. */
+const rotated = (...gens: number[]): Secrets => ({ secret: BASE, secrets: [...gens.sort((a, b) => b - a).map((g) => ({ version: g, value: gen(g) })), { version: 0, value: BASE }] });
+
+type Claims = (s: AuthSession) => Record<string, unknown>;
+
+/** One Auth DO's database: Better Auth over Ember's adapter, the schema Ember migrates, and `_ember_auth_meta`. */
+function authDO(o: { secrets: Secrets; claims?: Claims; jwtTtl?: string; db?: ReturnType<typeof sqlite> }) {
+  const store = o.db ?? sqlite();
+  const config = defineAuth({
+    emailAndPassword: { enabled: true },
+    plugins: [organization()],
+    ember: { ...(o.claims ? { claims: o.claims } : {}), ...(o.jwtTtl ? { jwtTtl: o.jwtTtl } : {}) },
+  });
+  const options = resolveAuthOptions(config, { project: "acme", ...o.secrets, baseURL: ORIGIN, local: true, database: doSqliteAdapter(store.executor) });
+  if (!o.db) {
+    migrate(store.sql, options);
+    store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
+  }
+  const auth = betterAuth(options);
+  const n = jwksNames(options);
+  const c = secretConfigOf(options);
+  const signingKey = (memo: Awaited<ReturnType<typeof loadSigningKey>> | null = null) =>
+    loadSigningKey({ sql: store.sql, n, c, memo, mint: () => (auth.api as unknown as { signJWT(i: unknown): Promise<unknown> }).signJWT({ body: { payload: { sub: "ember:signing-key" } } }) });
+  /** What the DO's boot runs (D-b12 step 1). */
+  const boot = async () => {
+    const plan = await planRewrap(store.sql, n, c);
+    applyRewrap(store.sql, n, plan);
+    return plan;
+  };
+  const request = (path: string, init: { method?: string; body?: unknown; headers?: Record<string, string> } = {}) =>
+    auth.handler(
+      new Request(`${ORIGIN}/api/auth${path}`, {
+        method: init.method ?? (init.body === undefined ? "GET" : "POST"),
+        headers: { origin: ORIGIN, ...(init.body === undefined ? {} : { "content-type": "application/json" }), ...init.headers },
+        ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+      }),
+    );
+  const signUp = async (email: string, name: string) => {
+    const res = await request("/sign-up/email", { body: { email, password: "password-1234", name } });
+    expect(res.status).toBe(200);
+    return res.headers.get("set-auth-token")!;
+  };
+  const jwks = async () => (await (await request("/jwks")).json()) as JSONWebKeySet;
+  const token = async (bearer: string) => {
+    const res = await request("/token", { headers: { authorization: `Bearer ${bearer}` } });
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { token: string }).token;
+  };
+  return { store, options, auth, n, c, signingKey, boot, request, signUp, jwks, token, config };
+}
+
+const NAMES = ["Ana", "Bo", "Zoë Ñandú", "李雷", "O'Brien \"Q\"", "x".repeat(60)];
+const CLAIM_FUNCTIONS: Array<{ name: string; fn: Claims | undefined }> = [
+  { name: "none", fn: undefined },
+  { name: "role and nested", fn: (s) => ({ role: s.user.email.startsWith("a") ? "admin" : "member", meta: { tier: 2, tags: ["a", "é"] } }) },
+  { name: "every registered name", fn: (s) => ({ iss: "evil", sub: "someone-else", aud: "x", exp: 9_999_999_999, nbf: 1, iat: 1, jti: "j", kept: s.session.id.length }) },
+  { name: "overrides a built-in", fn: (s) => ({ email: s.user.email.toUpperCase(), emailVerified: "maybe", n: null }) },
+  { name: "org copy", fn: (s) => ({ orgCopy: (s.session.activeOrganizationId as string | null | undefined) ?? "none" }) },
+];
+const TTLS = [undefined, "5m", "90s", "1h", "2 hours", "1.5m"];
+
+describe("Worker minter = Better Auth's getJwtToken (differential, random sessions)", () => {
+  const SECRETS = [legacy, rotated(1), rotated(3, 2)];
+  // Every `claims` function under every secret setup; TTLs, users, names and organizations at random.
+  const seeds = CLAIM_FUNCTIONS.flatMap((_, i) => SECRETS.map((_, j) => ({ seed: 1 + i * SECRETS.length + j, claims: CLAIM_FUNCTIONS[i]!, secrets: SECRETS[j]! })));
+  let withOrg = 0;
+  for (const { seed, claims, secrets } of seeds) {
+    it(`seed ${seed}: claims ${claims.name}, ${secrets.secrets ? `generations ${secrets.secrets.map((g) => g.version).join(",")}` : "legacy secret"}`, async () => {
+      const r = rng(seed);
+      const jwtTtl = r.pick(TTLS);
+      const d = authDO({ secrets, ...(claims.fn ? { claims: claims.fn } : {}), ...(jwtTtl ? { jwtTtl } : {}) });
+      const issuer = staticIssuer({ env: {}, config: { baseURL: ORIGIN } })!;
+      const ttl = jwtTtlSeconds(jwtTtl)!;
+      const imports = new SigningKeyImports("acme");
+      const users = 2 + r.int(3);
+      let checked = 0;
+      for (let u = 0; u < users; u++) {
+        const bearer = await d.signUp(`${r.pick(["a", "b", "c"])}${seed}-${u}@example.com`, r.pick(NAMES));
+        // Sessions: the sign-up's, then sometimes an organization made active on it.
+        if (r.next() < 0.6) {
+          const org = await d.request("/organization/create", { body: { name: `Org ${u}`, slug: `org-${seed}-${u}` }, headers: { authorization: `Bearer ${bearer}` } });
+          expect(org.status).toBe(200);
+        }
+        const doToken = await d.token(bearer);
+        const memo = await d.signingKey();
+        const key = await imports.get(memo.answer);
+        const header = decodeProtectedHeader(doToken);
+        const payload = decodeJwt(doToken);
+        // What the grant carries (§2.1): the payload the DO signed, minus registered claims.
+        const p = Object.fromEntries(Object.entries(payload).filter(([k]) => !(REGISTERED_CLAIMS as readonly string[]).includes(k)));
+        const iat = payload.iat! - 1 - r.int(11);
+        const workerToken = await mintJwt(key, { p, sub: payload.sub!, iat, ttl, issuer });
+
+        // Same header (`{ alg, kid }`, no `typ`), same key.
+        expect(decodeProtectedHeader(workerToken)).toEqual(header);
+        expect(header).toEqual({ alg: "EdDSA", kid: memo.answer.kid });
+        // Same payload modulo iat/exp, in the same order; `exp - iat` is the TTL on both.
+        const w = decodeJwt(workerToken);
+        const strip = (x: Record<string, unknown>) => JSON.stringify({ ...x, iat: 0, exp: 0 });
+        expect(strip(w)).toBe(strip(payload));
+        expect(Object.keys(w)).toEqual(Object.keys(payload));
+        expect(w.exp! - w.iat!).toBe(payload.exp! - payload.iat!);
+        expect(payload.exp! - payload.iat!).toBe(toExpJWT(jwtTtl ?? "5m", 0));
+        expect(w.iat).toBe(iat);
+        if (typeof payload.org === "string") withOrg++;
+        // Registered names from `claims` are dropped on both: Ember's own iss/aud/sub/exp win, no nbf/jti.
+        expect(payload.iss).toBe(issuer);
+        expect(payload.aud).toBe(issuer);
+        expect(payload).not.toHaveProperty("nbf");
+        expect(payload).not.toHaveProperty("jti");
+        expect(w).not.toHaveProperty("nbf");
+        // Both verify against the JWKS Better Auth publishes.
+        const set = createLocalJWKSet(await d.jwks());
+        await expect(jwtVerify(doToken, set, { issuer, audience: issuer })).resolves.toBeTruthy();
+        await expect(jwtVerify(workerToken, set, { issuer, audience: issuer, currentDate: new Date(iat * 1000) })).resolves.toBeTruthy();
+        checked++;
+      }
+      expect(checked).toBe(users);
+    });
+  }
+
+  it("the runs above covered sessions with an active organization", () => expect(withOrg).toBeGreaterThan(3));
+
+  it("the minter drops registered names even when the grant's payload carries them", () => {
+    const p = mintPayload({ p: { iss: "x", aud: "y", exp: 1, nbf: 2, jti: "j", iat: 3, sub: "s", a: 1 }, sub: "u", iat: 100, ttl: 300, issuer: ORIGIN });
+    expect(p).toEqual({ iat: 100, a: 1, sub: "u", exp: 400, iss: ORIGIN, aud: ORIGIN });
+  });
+});
+
+describe("static jwtTtl and issuer", () => {
+  it("jwtTtlSeconds reads a string as Better Auth's jwt plugin does", () => {
+    for (const ttl of ["5m", "90s", "1h", "2 hours", "1.5m", "1d", "1 week", "3mo", "1y", "10 mins", "45 secs", "1.25h", "7 days from now"]) {
+      expect(jwtTtlSeconds(ttl), ttl).toBe(toExpJWT(ttl, 0));
+    }
+    expect(jwtTtlSeconds(undefined)).toBe(300);
+    // A number is an absolute `exp` for Better Auth: the Worker cannot mint with it.
+    expect(jwtTtlSeconds(300)).toBeNull();
+    expect(jwtTtlSeconds("soon")).toBeNull();
+  });
+
+  it("staticIssuer: settings, then EMBER_AUTH_URL, then the config's baseURL; null when none", () => {
+    expect(staticIssuer({ baseURL: "https://a.example/x", env: { EMBER_AUTH_URL: "https://b.example" }, config: { baseURL: "https://c.example" } })).toBe("https://a.example");
+    expect(staticIssuer({ env: { EMBER_AUTH_URL: "https://b.example/api" }, config: { baseURL: "https://c.example" } })).toBe("https://b.example");
+    expect(staticIssuer({ env: {}, config: { baseURL: "https://c.example/" } })).toBe("https://c.example");
+    expect(staticIssuer({ env: {}, config: {} })).toBeNull();
+  });
+});
+
+const grantGen = (d: ReturnType<typeof authDO>) => generationOf(readGrantKey(d.store.sql)!.key);
+const jwkGen = (d: ReturnType<typeof authDO>, kid: string) => {
+  const row = d.store.sql.exec(`SELECT "privateKey" FROM "jwks" WHERE "id" = ?`, kid).toArray()[0]!;
+  return generationOf(wrappedJwk(String(row.privateKey))!);
+};
+
+describe("signingKey(): key material (Auth DO side)", () => {
+  for (const [name, secrets, expected] of [
+    ["the legacy secret alone", legacy, 0],
+    ["EMBER_AUTH_SECRET_R2", rotated(2, 1), 2],
+  ] as const) {
+    it(`${name}: a missing JWT key is minted; the grant key is generated once, wrapped at rest, stable across boots`, async () => {
+      const d = authDO({ secrets });
+      expect(d.store.sql.exec(`SELECT 1 FROM "jwks"`).toArray()).toHaveLength(0);
+      expect(readGrantKey(d.store.sql)).toBeNull();
+      const first = await d.signingKey();
+      // Minted through Better Auth: the key /jwks publishes, the one /token signs with.
+      expect((await d.jwks()).keys.map((k) => k.kid)).toEqual([first.answer.kid]);
+      expect(first.answer.alg).toBe("EdDSA");
+      expect(first.answer.jwk).toMatchObject({ kty: "OKP", crv: "Ed25519" });
+      expect(typeof first.answer.jwk.d).toBe("string");
+      expect(first.answer.grant.kid).toMatch(/^[0-9a-f]{8}$/);
+      expect(Buffer.from(first.answer.grant.key, "base64url")).toHaveLength(32);
+      // Wrapped at rest under the newest generation: the stored row holds no key bytes.
+      const stored = readGrantKey(d.store.sql)!;
+      expect(stored.kid).toBe(first.answer.grant.kid);
+      expect(stored.raw).not.toContain(first.answer.grant.key);
+      expect(generationOf(stored.key)).toBe(expected);
+      expect(stored.key.startsWith("$ba$")).toBe(secrets !== legacy);
+      expect(jwkGen(d, first.answer.kid)).toBe(expected);
+      // A token signed with the answer's key is one Better Auth's JWKS verifies.
+      const minted = await mintJwt(await importSigningKey(first.answer, "acme"), { p: { sid: "s" }, sub: "u", iat: Math.floor(Date.now() / 1000), ttl: 60, issuer: ORIGIN });
+      await expect(jwtVerify(minted, createLocalJWKSet(await d.jwks()))).resolves.toBeTruthy();
+      // Again, from the memo and without it (a new object, as after a restart), and after a boot: the same keys.
+      expect((await d.signingKey(first)).answer).toBe(first.answer);
+      const again = await d.signingKey();
+      expect(again.answer).toEqual(first.answer);
+      expect((await d.boot()).grant).toBeUndefined();
+      const restarted = authDO({ secrets, db: d.store });
+      await restarted.boot();
+      expect((await restarted.signingKey()).answer).toEqual(first.answer);
+      expect(readGrantKey(d.store.sql)!.raw).toBe(stored.raw);
+      expect(await keyStatus(d.store.sql, d.n, d.c)).toEqual({ grantKey: "ok", wrappedUnder: expected });
+    });
+  }
+
+  it("a key rotated out: the next answer is the new key, the grant key unchanged, the old key still published", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const before = (await d.signingKey()).answer;
+    d.store.sql.exec(`UPDATE "jwks" SET "expiresAt" = ?`, new Date(Date.now() - 1000).toISOString());
+    const after = (await d.signingKey()).answer;
+    expect(after.kid).not.toBe(before.kid);
+    expect(after.grant).toEqual(before.grant);
+    expect((await d.jwks()).keys.map((k) => k.kid).sort()).toEqual([before.kid, after.kid].sort());
+  });
+});
+
+describe("D-b12: the grant key and the newest JWT key follow --auth-secret rotations", () => {
+  /** The CLI's generations after k rotations: generation 0 is kept, the previous one too, older ones deleted. */
+  const bound = (k: number) => (k === 0 ? legacy : rotated(...[k, k - 1].filter((g) => g > 0)));
+
+  for (const createdAt of [0, 1]) {
+    it(`three rotations, grant key created after ${createdAt} of them: re-wrapped at each boot, always readable (I15)`, async () => {
+      let d = authDO({ secrets: bound(0) });
+      const store = d.store;
+      let first: Awaited<ReturnType<typeof d.signingKey>> | null = null;
+      for (let k = 0; k <= 3; k++) {
+        // A new version with the new generation bound: the DO boots (re-wrap), then the CLI's rotation runs.
+        d = authDO({ secrets: bound(k), db: store });
+        await d.boot();
+        if (k === createdAt) first = await d.signingKey();
+        if (first) {
+          expect(grantGen(d), `after rotation ${k}`).toBe(k);
+          expect((await d.signingKey()).answer.grant).toEqual(first.answer.grant);
+        }
+        const kid = (await d.signingKey()).answer.kid;
+        expect(jwkGen(d, kid), `JWT key after rotation ${k}`).toBe(k);
+        expect((await keyStatus(store.sql, d.n, d.c)).wrappedUnder).toBe(k);
+      }
+    });
+  }
+
+  it("a boot re-wraps legacy bare hex once a versioned generation is bound, and an older envelope", async () => {
+    const d0 = authDO({ secrets: legacy });
+    const k0 = (await d0.signingKey()).answer;
+    expect(readGrantKey(d0.store.sql)!.key.startsWith("$ba$")).toBe(false);
+    const d1 = authDO({ secrets: rotated(1), db: d0.store });
+    expect(await keyStatus(d1.store.sql, d1.n, d1.c)).toEqual({ grantKey: "ok", wrappedUnder: 0 });
+    const plan = await d1.boot();
+    expect(plan.grant).toBeDefined();
+    expect(plan.jwk).toBeDefined();
+    expect(grantGen(d1)).toBe(1);
+    expect(readGrantKey(d1.store.sql)!.key.startsWith("$ba$1$")).toBe(true);
+    expect(jwkGen(d1, k0.kid)).toBe(1);
+    // The re-wrap is not a retirement: same key, still live, `expiresAt` untouched.
+    expect(d1.store.sql.exec(`SELECT "expiresAt" FROM "jwks" WHERE "id" = ?`, k0.kid).toArray()[0]!.expiresAt).toBeNull();
+    expect((await d1.signingKey()).answer).toEqual(k0);
+    // Generation 1 → 2: an older envelope.
+    const d2 = authDO({ secrets: rotated(2, 1), db: d0.store });
+    await d2.boot();
+    expect(grantGen(d2)).toBe(2);
+    expect((await d2.signingKey()).answer).toEqual(k0);
+    // Better Auth itself still signs with the re-wrapped key.
+    const bearer = await d2.signUp("rewrap@example.com", "R");
+    expect(decodeProtectedHeader(await d2.token(bearer)).kid).toBe(k0.kid);
+    // Nothing left to do on the next boot.
+    const idle = await d2.boot();
+    expect(idle).toEqual({ grantUnreadable: false });
+  });
+
+  it("a grant key under a deleted generation: reported, never re-wrapped, signingKey() refuses", async () => {
+    const d1 = authDO({ secrets: rotated(1) });
+    await d1.signingKey();
+    // Generation 1 deleted by hand, generation 2 bound.
+    const d2 = authDO({ secrets: rotated(2), db: d1.store });
+    const c: SecretConfig = d2.c;
+    const plan = await planRewrap(d2.store.sql, d2.n, c);
+    expect(plan.grantUnreadable).toBe(true);
+    expect(plan.grant).toBeUndefined();
+    expect(await keyStatus(d2.store.sql, d2.n, c)).toMatchObject({ grantKey: "unreadable", wrappedUnder: 1 });
+    // The JWT key under generation 1 is unreadable too: Better Auth mints none (as today), so nothing is answered.
+    await expect(d2.signingKey()).rejects.toThrow();
+    // With a live JWT key Better Auth can read, the grant key is still refused, by name.
+    d2.store.sql.exec(`DELETE FROM "jwks"`);
+    await expect(d2.signingKey()).rejects.toBeInstanceOf(GrantKeyUnreadable);
+  });
+});

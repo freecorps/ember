@@ -39,23 +39,15 @@ import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
 import type {
+  AuthKeyStatus,
   AuthApiInput,
   AuthApiResult,
   AuthDurableObject,
-  AuthImport,
-  AuthImportResult,
-  AuthTablesImport,
-  AuthTablesImportResult,
   AuthRpc,
-  AuthStats,
   DeferredAuthClass,
   EmberAuth,
   EmberAuthSettings,
 } from "./worker.ts";
-import type { PasswordPlan, CredentialLookup } from "./password.ts";
-import type { SessionInfo, SessionQuery } from "./verify.ts";
-import type { AdminSession, AdminUser, UserQuery } from "./admin.ts";
-import type { JSONWebKeySet } from "jose";
 
 export type { AuthStaticSettings };
 
@@ -79,7 +71,9 @@ export interface EmberAuthLazy {
   /** The Auth DO's real stub, uncounted (see `EmberAuth.stub`). */
   stub(env?: AuthEnv): AuthRpc;
   api(endpoint: string, input?: AuthApiInput, env?: AuthEnv): Promise<AuthApiResult>;
-  rotateKeys(env?: AuthEnv): Promise<{ keys: Array<Record<string, unknown>> }>;
+  rotateKeys(env?: AuthEnv): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number }>;
+  /** `GET /api/_ember/auth/status` (see `EmberAuth.status`). */
+  status(env?: AuthEnv): Promise<AuthKeyStatus>;
   admin: EmberAuth["admin"];
   /** The full `emberAuth` (loads Better Auth and the config). */
   load(): Promise<EmberAuth>;
@@ -170,44 +164,52 @@ export function emberAuthLazy(
       // What the full class's `fetch` does.
       return this.inner.handle(request);
     }
-    handle(request: Request, plan?: PasswordPlan): Promise<Response> {
-      return this.inner.handle(request, plan);
+    // Every RPC forwards all its arguments (`...args`): an option added to the full class reaches it through this one
+    // too, never dropped (docs/design/auth-refresh.md §2.2, §4.3).
+    handle(...args: Parameters<AuthRpc["handle"]>) {
+      return this.inner.handle(...args);
     }
-    credentialHash(lookup: CredentialLookup): Promise<string | null> {
-      return this.inner.credentialHash(lookup);
+    credentialHash(...args: Parameters<AuthRpc["credentialHash"]>) {
+      return this.inner.credentialHash(...args);
     }
-    lookupSession(q: SessionQuery): Promise<SessionInfo | null> {
-      return this.inner.lookupSession(q);
+    lookupSession(...args: Parameters<AuthRpc["lookupSession"]>) {
+      return this.inner.lookupSession(...args);
     }
-    getJwks(): Promise<JSONWebKeySet> {
-      return this.inner.getJwks();
+    getJwks(...args: Parameters<AuthRpc["getJwks"]>) {
+      return this.inner.getJwks(...args);
     }
-    stats(): Promise<AuthStats> {
-      return this.inner.stats();
+    stats(...args: Parameters<AuthRpc["stats"]>) {
+      return this.inner.stats(...args);
     }
-    userForSync(id: string): Promise<Record<string, unknown> | null> {
-      return this.inner.userForSync(id);
+    userForSync(...args: Parameters<AuthRpc["userForSync"]>) {
+      return this.inner.userForSync(...args);
     }
-    rotateJwks(): Promise<JSONWebKeySet> {
-      return this.inner.rotateJwks();
+    rotateJwks(...args: Parameters<AuthRpc["rotateJwks"]>) {
+      return this.inner.rotateJwks(...args);
     }
-    api(endpoint: string, input?: AuthApiInput): Promise<AuthApiResult> {
-      return this.inner.api(endpoint, input);
+    signingKey(...args: Parameters<AuthRpc["signingKey"]>) {
+      return this.inner.signingKey(...args);
     }
-    importUsers(rows: AuthImport): Promise<AuthImportResult> {
-      return this.inner.importUsers(rows);
+    authStatus(...args: Parameters<AuthRpc["authStatus"]>) {
+      return this.inner.authStatus(...args);
     }
-    importAuthTables(rows: AuthTablesImport): Promise<AuthTablesImportResult> {
-      return this.inner.importAuthTables(rows);
+    api(...args: Parameters<AuthRpc["api"]>) {
+      return this.inner.api(...args);
     }
-    adminUsers(q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }> {
-      return this.inner.adminUsers(q);
+    importUsers(...args: Parameters<AuthRpc["importUsers"]>) {
+      return this.inner.importUsers(...args);
     }
-    adminSessions(userId: string): Promise<AdminSession[]> {
-      return this.inner.adminSessions(userId);
+    importAuthTables(...args: Parameters<AuthRpc["importAuthTables"]>) {
+      return this.inner.importAuthTables(...args);
     }
-    adminRevoke(o: { userId: string; sessionId?: string }): Promise<{ revoked: number }> {
-      return this.inner.adminRevoke(o);
+    adminUsers(...args: Parameters<AuthRpc["adminUsers"]>) {
+      return this.inner.adminUsers(...args);
+    }
+    adminSessions(...args: Parameters<AuthRpc["adminSessions"]>) {
+      return this.inner.adminSessions(...args);
+    }
+    adminRevoke(...args: Parameters<AuthRpc["adminRevoke"]>) {
+      return this.inner.adminRevoke(...args);
     }
   }
   Object.defineProperty(Auth, "name", { value: "Auth" });
@@ -264,8 +266,9 @@ export function emberAuthLazy(
       if (!active) return (await loadOnce()).rotateKeys(env);
       const jwks = await stubOf(env).rotateJwks();
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>> };
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number };
     },
+    status: (env = getEnv()) => stubOf(env).authStatus(),
     admin: {
       users: (env, q) => stubOf(env).adminUsers(q),
       sessions: (env, userId) => stubOf(env).adminSessions(userId),

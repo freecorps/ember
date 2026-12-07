@@ -32,6 +32,7 @@ import {
   type PasswordPlan,
   type PasswordRule,
 } from "./password.ts";
+import { applyRewrap, GrantKeyUnreadable, jwksNames, keyStatus, loadSigningKey, planRewrap, RefreshDisabled, secretConfigOf, type AuthKeyStatus, type AuthSigningKey, type RewrapPlan, type SigningKeyMemo } from "./refresh/keys.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -84,6 +85,11 @@ export interface EmberAuthSettings {
    * session. `header`: the plugin's `apiKeyHeaders` (default `x-api-key`).
    */
   apiKeys?: boolean | { header?: string };
+  /**
+   * @internal Test flag of Worker-side JWT refresh (#217, docs/design/auth-refresh.md §10), until slice b5 ships
+   * `ember.refresh`: the Auth DO serves `signingKey()` only with it. Never set it in an app.
+   */
+  internalRefreshForTests?: boolean;
 }
 
 /** RPC surface of the Auth DO used by the Worker (narrow on purpose: Better Auth types are huge). */
@@ -95,8 +101,18 @@ export interface AuthRpc {
   stats(): Promise<AuthStats>;
   /** Current user row for profile sync (outbox recovery), or null. */
   userForSync(id: string): Promise<Record<string, unknown> | null>;
-  /** Retires the current JWT signing keys and mints a new one (key rotation); returns the public JWKS. */
-  rotateJwks(): Promise<JSONWebKeySet>;
+  /**
+   * Retires the current JWT signing keys and mints a new one (key rotation), re-wraps the grant key under the newest
+   * secret generation when it is older; answers the public JWKS and `wrappedUnder` (D-b12, `AuthKeyStatus`).
+   */
+  rotateJwks(): Promise<RotatedJwks>;
+  /**
+   * Internal (#217): the newest live JWT key, decrypted (minted first when none is live), and the grant key (generated at
+   * the first call). Throws `RefreshDisabled` unless the Worker-side refresh is on (`internalRefreshForTests` until b5).
+   */
+  signingKey(): Promise<AuthSigningKey>;
+  /** The grant key's state and the generation the key material is wrapped under (`GET /api/_ember/auth/status`). */
+  authStatus(): Promise<AuthKeyStatus>;
   /**
    * Runs `auth.api[endpoint]` in the DO (a server-side call: no HTTP, no cookies set) and answers its result, or
    * `{ error }` with Better Auth's status and code when it throws. For the Worker's own code only: anything a plugin
@@ -135,7 +151,18 @@ export type AuthTablesImport = { tables: Record<string, Record<string, unknown>[
 /** Inserted rows per model, or why nothing was imported. */
 export type AuthTablesImportResult = { ok: true; imported: Record<string, number>; skipped: number } | { ok: false; error: string };
 
-export type AuthStats = { localHashes: number; plannedHashes: number; plannedVerifies: number; migration: string[] };
+export type AuthStats = {
+  localHashes: number;
+  plannedHashes: number;
+  plannedVerifies: number;
+  migration: string[];
+  /** Times the grant key was found unreadable (a secret generation deleted by hand, D-b12). */
+  grantKeyUnreadable: number;
+};
+
+/** `rotateJwks`' answer: the public JWKS, plus the generation the key material is now wrapped under. */
+export type RotatedJwks = JSONWebKeySet & { wrappedUnder?: number };
+export type { AuthKeyStatus, AuthSigningKey };
 
 type AuthInstance = {
   handler(request: Request): Promise<Response>;
@@ -185,8 +212,13 @@ export interface EmberAuth {
    */
   stub(env?: AuthEnv): AuthRpc;
   api(endpoint: string, input?: AuthApiInput, env?: AuthEnv): Promise<AuthApiResult>;
-  /** Key rotation: retire the current JWT signing key(s) and mint a new one; returns the public JWKS. */
-  rotateKeys(env?: AuthEnv): Promise<{ keys: Array<Record<string, unknown>> }>;
+  /**
+   * Key rotation: retire the current JWT signing key(s) and mint a new one; returns the public JWKS and `wrappedUnder`,
+   * the secret generation the key material is wrapped under (the CLI's confirmation before it deletes older ones).
+   */
+  rotateKeys(env?: AuthEnv): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number }>;
+  /** `GET /api/_ember/auth/status`: the grant key's state and `wrappedUnder`. */
+  status(env?: AuthEnv): Promise<AuthKeyStatus>;
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
   admin: {
     users(env: AuthEnv, q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
@@ -273,7 +305,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     readonly options: BetterAuthOptions;
     /** `user` fields that never leave the DO (`hidden.ts`). */
     private hiddenUser: ReadonlySet<string> = new Set();
-    private counters = { localHashes: 0, plannedHashes: 0, plannedVerifies: 0 };
+    private counters = { localHashes: 0, plannedHashes: 0, plannedVerifies: 0, grantKeyUnreadable: 0 };
+    /** `signingKey()`'s decrypted material, by the stored ciphertexts it came from (§4.1). */
+    #keyMemo: SigningKeyMemo | null = null;
+    #grantUnreadableLogged = false;
     private applied: string[] = [];
 
     constructor(ctx: DurableObjectState, env: AuthEnv, opts?: { deferBoot?: boolean }) {
@@ -353,6 +388,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
       await this.migrate();
+      await this.#rewrapKeys("boot");
       // Profile sync: journal user writes atomically (triggers), so a change whose after-hook never ran (the DO died
       // in between) is recovered by the outbox alarm. A table rebuild drops triggers and an added column or a kind
       // change must reach the delete trigger's body: they are re-created (atomically) unless sqlite_master already
@@ -374,11 +410,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * publishing it in /jwks for `jwks.gracePeriod`, 30 days by default, so tokens already issued — 5 min TTL —
      * keep verifying), then one JWT is signed, which mints the new key (encrypted with the current secret).
      */
-    async rotateJwks(): Promise<JSONWebKeySet> {
+    async rotateJwks(): Promise<RotatedJwks> {
       return bounded(() => this.#rotateJwks());
     }
 
-    async #rotateJwks(): Promise<JSONWebKeySet> {
+    async #rotateJwks(): Promise<RotatedJwks> {
       const ctx = await this.auth.$context;
       const now = new Date();
       const keys = (await ctx.adapter.findMany({ model: "jwks" })) as Array<{ id: string; expiresAt?: Date | string | null }>;
@@ -387,7 +423,69 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         if (exp > now.getTime()) await ctx.adapter.update({ model: "jwks", where: [{ field: "id", value: k.id }], update: { expiresAt: now } });
       }
       await this.auth.api.signJWT!({ body: { payload: { sub: "ember:key-rotation" } } });
-      return this.getJwks();
+      const jwks = await this.getJwks();
+      // D-b12 step 2: the new JWT key is minted under the newest generation; the grant key follows it here too.
+      await this.#rewrapKeys("rotation");
+      const { wrappedUnder } = await this.authStatus();
+      return wrappedUnder === null ? jwks : { ...jwks, wrappedUnder };
+    }
+
+    /** Better Auth's secret config (the generations bound to this DO) and the `jwks` names. */
+    #keyContext() {
+      return { sql: this.ctx.storage.sql, n: jwksNames(this.options), c: secretConfigOf(this.options) };
+    }
+
+    #noteGrantUnreadable(): void {
+      this.counters.grantKeyUnreadable++;
+      if (this.#grantUnreadableLogged) return;
+      this.#grantUnreadableLogged = true;
+      console.error(
+        "ember: auth grant key unreadable (its secret generation is no longer bound: never delete EMBER_AUTH_SECRET_R<n> by hand); " +
+          "no grant is issued and every refresh takes the Auth DO path. Recover with an emergency key rotation (`ember keys status`)",
+      );
+    }
+
+    /**
+     * D-b12 step 1: the grant key and the newest live JWT key re-wrapped under the newest secret generation when theirs
+     * is older (or bare hex once a versioned one is bound), in one transaction. At boot no other event runs meanwhile;
+     * elsewhere each write applies only to the value it was planned from.
+     */
+    async #rewrapKeys(when: "boot" | "rotation"): Promise<void> {
+      const { sql, n, c } = this.#keyContext();
+      let plan: RewrapPlan;
+      try {
+        plan = await planRewrap(sql, n, c);
+      } catch (e) {
+        // Never a reason for the object not to start: Better Auth reads the keys as before.
+        console.error(`ember: auth key re-wrap (${when}) failed: ${(e as Error).message}`);
+        return;
+      }
+      if (plan.grantUnreadable) this.#noteGrantUnreadable();
+      if (plan.grant || plan.jwk) this.ctx.storage.transactionSync(() => applyRewrap(sql, n, plan));
+    }
+
+    async signingKey(): Promise<AuthSigningKey> {
+      return bounded(() => this.#signingKey());
+    }
+
+    async #signingKey(): Promise<AuthSigningKey> {
+      if (!settings.internalRefreshForTests) throw new RefreshDisabled();
+      try {
+        // None live: Better Auth's own path mints one (`resolveSigningKey`), under the newest generation. The grant key
+        // is generated lazily at the first call (slice b1; from b2 with the feed): random, wrapped at rest (D-b6).
+        this.#keyMemo = await loadSigningKey({ ...this.#keyContext(), mint: () => this.auth.api.signJWT!({ body: { payload: { sub: "ember:signing-key" } } }), memo: this.#keyMemo });
+      } catch (e) {
+        if (e instanceof GrantKeyUnreadable) this.#noteGrantUnreadable();
+        throw e;
+      }
+      return this.#keyMemo.answer;
+    }
+
+    async authStatus(): Promise<AuthKeyStatus> {
+      const { sql, n, c } = this.#keyContext();
+      const status = await keyStatus(sql, n, c);
+      if (status.grantKey === "unreadable") this.#noteGrantUnreadable();
+      return status;
     }
 
     /** The user's current row for profile sync (outbox recovery of a lost hook), or null when it is gone. */
@@ -741,8 +839,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     rotateKeys: async (env: AuthEnv = getEnv()) => {
       const jwks = await stubOf(env).rotateJwks();
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>> };
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number };
     },
+    status: (env: AuthEnv = getEnv()) => stubOf(env).authStatus(),
     verifier: getVerifier,
     workerStats: () => ({ ...workerStats }),
     staticSettings,

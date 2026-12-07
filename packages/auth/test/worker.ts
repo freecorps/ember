@@ -39,6 +39,23 @@ export const lazyAuth = emberAuthLazy(
 );
 export const LazyAuth = lazyAuth.Auth;
 
+/**
+ * Worker-side refresh's key handoff (#217 b1): the same config with the internal test flag, in its own Auth DOs (full:
+ * `AUTH_REFRESH`; lazy, `emberAuthLazy`'s forwarding: `AUTH_REFRESH_LAZY`).
+ */
+export const refreshAuth = emberAuth(config, { project: "acme", binding: "AUTH_REFRESH", internalRefreshForTests: true });
+export const RefreshAuth = refreshAuth.Auth;
+export const refreshLazy = emberAuthLazy(async () => ({ default: config }), { project: "acme", binding: "AUTH_REFRESH_LAZY", static: knownStatic, internalRefreshForTests: true });
+export const LazyRefreshAuth = refreshLazy.Auth;
+/** The same, with a rotated auth secret bound (`EMBER_AUTH_SECRET_R1`): the re-wrap of D-b12 (`AUTH_REFRESH_R1`). */
+export const ROTATED_SECRET = "rotated-secret-generation-1-rotated-secret-0123456789";
+export const refreshRotatedAuth = emberAuth(config, { project: "acme", binding: "AUTH_REFRESH_R1", internalRefreshForTests: true });
+export class RotatedRefreshAuth extends refreshRotatedAuth.Auth {
+  constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
+    super(ctx, { ...env, EMBER_AUTH_SECRET_R1: ROTATED_SECRET });
+  }
+}
+
 /** What the passwords Auth DO's profile hook received (hidden fields must not be there). */
 export const pwUserEvents: { event: string; user: Record<string, unknown> }[] = [];
 
