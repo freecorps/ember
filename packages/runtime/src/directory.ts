@@ -191,6 +191,12 @@ export interface DirRegistered {
   legacy: null;
 }
 
+/** The root's acknowledgment of a pair: the record it adopted and its identity. */
+interface Occupied {
+  record: DirLayoutRecord;
+  dirDoId: string;
+}
+
 export class DirBucket extends DirectoryObject {
   /** Single flight per (ns, grp) (V8): the root's first contact in flight, or done, for this instance. */
   private readonly occupying = new Map<string, Promise<DirOccupied>>();
@@ -216,7 +222,9 @@ export class DirBucket extends DirectoryObject {
    */
   private check(a: DirLayoutArgs, shards: readonly string[]): DirRefusal | null {
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `bucket ${this.b} serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
-    if (!isDirBuckets(a.n) || typeof a.incarnation !== "string") return refuse("DirectoryMismatch", "layout", "a directory call needs a valid n and incarnation");
+    if (!isDirBuckets(a.n) || !isDirIncarnation(a.incarnation)) return refuse("DirectoryMismatch", "layout", "a directory call needs a valid n and incarnation");
+    // Checked even with no row to route (an empty import, a page): a bucket outside the caller's layout holds nothing of it.
+    if (this.b >= a.n) return refuse("DirectoryMismatch", "bucket", `bucket ${this.b} is not a bucket of a layout with n = ${a.n}`);
     for (const s of shards) {
       if (typeof s !== "string" || !isValidShardName(s)) return refuse("DirectoryMismatch", "shard", `not a shard name: ${JSON.stringify(s)}`);
       // `global:main` is never in the catalog (`list("global")` answers it without one; today's registerInDirectory refuses it too).
@@ -231,13 +239,15 @@ export class DirBucket extends DirectoryObject {
   }
 
   /**
-   * Makes sure `(ns, grp)` is in the root's occupancy before a row of it is committed (§4.5): the pair is held, or this
-   * awaits the one `dirOccupy` in flight for it (single flight, V8; a failed call clears it and the next write retries).
-   * The answer's record is adopted (sticky) and the root's `dir_do_id` remembered as `root_do_id`. The bucket is the
-   * root's caller: it sends its own highest protocol, whatever its own caller negotiated, so one call serves every
-   * caller of the pair.
+   * Makes sure `(ns, grp)` is in the root's occupancy before a row of it is committed (§4.5): the pair is held (null),
+   * or this awaits the one `dirOccupy` in flight for it (single flight, V8; a failed call clears it and the next write
+   * retries) and returns the root's acknowledgment. It writes nothing: the caller adopts the acknowledged record and
+   * the root's `dir_do_id` in the transaction that commits its rows, once every group succeeded (`commitOccupied`), so
+   * a call that fails writes nothing (the root's occupancy is insert-only, so a retry may repeat a call that succeeded).
+   * The bucket is the root's caller: it sends its own highest protocol, whatever its own caller negotiated, so one call
+   * serves every caller of the pair.
    */
-  private async occupy(ns: string, grp: string, layout: { n: number; incarnation: string }): Promise<DirRefusal | null> {
+  private async occupy(ns: string, grp: string, layout: { n: number; incarnation: string }): Promise<DirRefusal | Occupied | null> {
     if (this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", ns, grp).length) return null;
     // The caller's layout goes with the call, so the root refuses another layout before it records any occupancy; it is
     // part of the key (callers that agree share one call, V8; only a misconfigured caller makes its own).
@@ -258,17 +268,37 @@ export class DirBucket extends DirectoryObject {
     if (!ans.ok) return ans;
     if (!ans.adopted) return refuse("DirectoryMismatch", "not-adopted", "the directory root has adopted no layout");
     if (negotiateDirProtocol(ans.p) === null) return refuse("DirectoryMismatch", "protocol", `the directory root answered protocol ${String(ans.p)}, below this bucket's floor`);
-    const mine = this.record();
-    if (mine && !sameDirLayout(mine, ans.record)) return refuse("DirectoryMismatch", "layout", `bucket ${this.b} holds n = ${mine.n}, incarnation ${mine.incarnation}, the root answered another layout`);
-    if (!mine) this.setMeta("dir_layout", JSON.stringify({ layout: "buckets", n: ans.record.n, incarnation: ans.record.incarnation }));
-    if (this.meta("root_do_id") !== ans.dirDoId) this.setMeta("root_do_id", ans.dirDoId);
-    return null;
+    return { record: ans.record, dirDoId: ans.dirDoId };
   }
 
-  /** Occupies every group of `kinds`, then re-checks the layout the root's answer may just have adopted. */
-  private async occupyAll(a: DirLayoutArgs, kinds: Iterable<string>): Promise<DirRefusal | null> {
-    const refused = (await Promise.all([...new Set(kinds)].map((k) => this.occupy(SHARDS, k, a)))).find((r) => r !== null);
-    return refused ?? this.check(a, []);
+  /**
+   * Occupies every group of `kinds`. Every acknowledgment must name one record, the stored one if any and the caller's
+   * (re-checked after the awaits, since a concurrent call may have adopted a record meanwhile). Writes nothing.
+   */
+  private async occupyAll(a: DirLayoutArgs, kinds: Iterable<string>): Promise<DirRefusal | Occupied[]> {
+    const answers = await Promise.all([...new Set(kinds)].map((k) => this.occupy(SHARDS, k, a)));
+    const acks: Occupied[] = [];
+    for (const r of answers) {
+      if (r === null) continue;
+      if ("ok" in r) return r;
+      acks.push(r);
+    }
+    const bad = this.check(a, []);
+    if (bad) return bad;
+    const mine = this.record();
+    for (const ack of acks) {
+      if (mine && !sameDirLayout(mine, ack.record)) return refuse("DirectoryMismatch", "layout", `bucket ${this.b} holds n = ${mine.n}, incarnation ${mine.incarnation}, the root answered another layout`);
+      if (!sameDirLayout(ack.record, { layout: "buckets", n: a.n, incarnation: a.incarnation })) return refuse("DirectoryMismatch", "layout", `the directory root holds n = ${ack.record.n}, incarnation ${ack.record.incarnation}; the caller sent n = ${a.n}, incarnation ${a.incarnation}`);
+    }
+    return acks;
+  }
+
+  /** Inside the commit's transaction: adopts the acknowledged record (sticky) and remembers the root's `dir_do_id`. */
+  private commitOccupied(acks: readonly Occupied[]): void {
+    for (const ack of acks) {
+      if (!this.record()) this.setMeta("dir_layout", JSON.stringify({ layout: "buckets", n: ack.record.n, incarnation: ack.record.incarnation }));
+      if (this.meta("root_do_id") !== ack.dirDoId) this.setMeta("root_do_id", ack.dirDoId);
+    }
   }
 
   /** `count(table, key) += d`, the row deleted when it reaches 0 (the counters hold only values some row has). */
@@ -326,10 +356,11 @@ export class DirBucket extends DirectoryObject {
     if (bad) return bad;
     const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
     const kind = a.shard.slice(0, a.shard.indexOf(":"));
-    const refused = await this.occupyAll(a, [kind]);
-    if (refused) return refused;
+    const acks = await this.occupyAll(a, [kind]);
+    if (!Array.isArray(acks)) return acks;
     const now = Date.now();
     const r = this.storage.transactionSync(() => {
+      this.commitOccupied(acks);
       this.holdKinds([kind], now);
       return this.upsert(a.shard, now, gen, "shard");
     });
@@ -346,11 +377,12 @@ export class DirBucket extends DirectoryObject {
     if (bad) return bad;
     if (a.rows.some((r) => !Number.isSafeInteger(r.registeredAt) || r.registeredAt < 0)) return refuse("DirectoryMismatch", "batch", "dirImport needs an integer registeredAt (ms) per row");
     const kinds = a.rows.map((r) => r.shard.slice(0, r.shard.indexOf(":")));
-    const refused = await this.occupyAll(a, kinds);
-    if (refused) return refused;
+    const acks = await this.occupyAll(a, kinds);
+    if (!Array.isArray(acks)) return acks;
     const now = Date.now();
     let inserted = 0;
     this.storage.transactionSync(() => {
+      this.commitOccupied(acks);
       this.holdKinds(kinds, now);
       for (const r of a.rows) if (this.upsert(r.shard, r.registeredAt, 0, "legacy").inserted) inserted++;
     });

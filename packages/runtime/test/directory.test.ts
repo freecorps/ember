@@ -22,6 +22,8 @@ const L = { p: DIR_PROTOCOL, n: N, incarnation: REC.incarnation };
 const byName = (name: string) => env.SHARD.get(env.SHARD.idFromName(name));
 const bucket = (b: number) => byName(`_dir:${b}`);
 const root = () => byName("_dir:root");
+/** The object of `name` reached through `idFromString`: it has no `ctx.id.name` (§14). */
+const asId = (name: string) => env.SHARD.get(env.SHARD.idFromString(env.SHARD.idFromName(name).toString()));
 
 /** Every table and index in an object's SQLite (workerd's own `_cf_*` excluded). */
 async function schemaOf(stub: DurableObjectStub<Shard>): Promise<string[]> {
@@ -81,8 +83,11 @@ const BUCKET_TABLES = [
 
 describe("directory roles (catalog §2.1)", () => {
   it("an empty root answers admin reads with 'no root' and writes nothing; a deciding call creates it", async () => {
-    // First in the file: the root's storage is empty.
-    expect(await root().dirRootStatus()).toEqual({ ok: true, root: "none" });
+    // First in the file: the root's storage is empty. The first read reaches it by id, without a name: the admin read
+    // takes the root role (the deferred boot's equals check) and still writes nothing (Y1).
+    expect(await runInDurableObject(asId("_dir:root"), (_i: Shard, state) => state.id.name)).toBeUndefined();
+    expect(await asId("_dir:root").dirRootStatus()).toEqual({ ok: true, root: "none" });
+    expect(await schemaOf(asId("_dir:root"))).toEqual([]);
     expect(await root().dirRootStatus()).toEqual({ ok: true, root: "none" });
     expect(await schemaOf(root())).toEqual([]);
     // dirOccupy is a deciding caller: the first transaction runs (marker, dir_role, dir_do_id), nothing adopted yet.
@@ -210,8 +215,6 @@ describe("directory roles (catalog §2.1)", () => {
   });
 
   it("deferred boot: an object with no name and empty storage takes its role from the first call (equals check)", async () => {
-    // Reached through idFromString, the object has no `ctx.id.name` (§14).
-    const asId = (name: string) => env.SHARD.get(env.SHARD.idFromString(env.SHARD.idFromName(name).toString()));
     expect(await runInDurableObject(asId("_dir:9"), (_i: Shard, state) => state.id.name)).toBeUndefined();
     expect(await schemaOf(asId("_dir:9"))).toEqual([]); // the boot created nothing
     // Another bucket's or the root's call does not match its id: refused, nothing written.
@@ -222,7 +225,7 @@ describe("directory roles (catalog §2.1)", () => {
     expect(await asId("_dir:9").dirKinds(9)).toEqual({ ok: true, pairs: [] });
     expect(await metaOf(asId("_dir:9"))).toEqual({ rt_schema: "dir", dir_role: "bucket:9" });
     expect(await message(asId("_dir:9").status("x:y"))).toMatch(/reached the shard catalog's bucket 9/);
-    // An unnamed root reached by id: an admin read takes the role and still writes nothing (Y1).
+    // A fresh unnamed object (an app shard reached by a unique id) starts empty too.
     const fresh = env.SHARD.newUniqueId();
     expect(await runInDurableObject(env.SHARD.get(fresh), (_i: Shard, state) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM sqlite_master WHERE name NOT LIKE '_cf_%'").one().n)).toBe(0);
     // An unnamed app object: the first app request runs today's boot, after which directory calls are refused.
@@ -283,6 +286,43 @@ describe("the root (catalog §4.5, §9.1)", () => {
 });
 
 describe("bucket RPCs (catalog §3, §5)", () => {
+  it("refuses a malformed incarnation and a bucket outside the caller's layout, even with nothing to route (#218 review)", async () => {
+    await adopted();
+    // Fresh buckets: no stored layout to compare, no row to route; the call itself must be refused.
+    expect(await bucket(26).dirPage({ ...L, incarnation: "", b: 26, ns: "shards", range: "org" })).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "layout" });
+    expect(await bucket(26).dirImport({ ...L, incarnation: "", b: 26, rows: [] })).toMatchObject({ ok: false, reason: "layout" });
+    expect(await bucket(25).dirPage({ ...L, n: 16, b: 25, ns: "shards", range: "org" })).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "bucket" });
+    expect(await bucket(25).dirImport({ ...L, n: 16, b: 25, rows: [] })).toMatchObject({ ok: false, reason: "bucket" });
+    expect(await rowsOf(bucket(25), "SELECT k FROM _ember_rt_meta WHERE k IN ('dir_layout', 'root_do_id')")).toEqual([]);
+    // The last bucket of a layout is in it: an empty page (bucket 15 at n = 16 holds nothing yet, and a page writes
+    // nothing) and an empty import answer.
+    expect(await bucket(15).dirPage({ ...L, n: 16, b: 15, ns: "shards", range: "none-here" })).toEqual({ ok: true, p: DIR_PROTOCOL, rows: [], more: false });
+    expect(await bucket(31).dirPage({ ...L, b: 31, ns: "shards", range: "none-here" })).toEqual({ ok: true, p: DIR_PROTOCOL, rows: [], more: false });
+    expect(await bucket(31).dirImport({ ...L, b: 31, rows: [] })).toEqual({ ok: true, p: DIR_PROTOCOL, inserted: 0, existing: 0 });
+  });
+
+  it("an import whose second group's root call fails writes nothing, metadata included; a retry commits it all (#218 review)", async () => {
+    await adopted();
+    const b = 27;
+    const ok = namesIn(b, "kok", 1)[0]!;
+    const bad = namesIn(b, "kfail", 1)[0]!;
+    await runInDurableObject(root(), (_i: Shard, state) => {
+      state.storage.sql.exec("CREATE TRIGGER fail_kfail BEFORE INSERT ON _ember_dir_occupancy WHEN NEW.grp = 'kfail' BEGIN SELECT RAISE(ABORT, 'injected'); END");
+    });
+    expect(await message(bucket(b).dirImport({ ...L, b, rows: [{ shard: ok, registeredAt: 1 }, { shard: bad, registeredAt: 2 }] }))).toMatch(/injected/);
+    // The root acknowledged kok (insert-only), but the bucket wrote nothing: no layout, no root identity, no pair, no row.
+    expect(await root().dirOccupancy({ p: DIR_PROTOCOL, record: REC, ns: "shards", grp: "kok" })).toMatchObject({ ok: true, buckets: [["shards", "kok", b]] });
+    expect(await metaOf(bucket(b))).toEqual({ rt_schema: "dir", dir_role: `bucket:${b}` });
+    expect(await bucket(b).dirKinds(b)).toEqual({ ok: true, pairs: [] });
+    expect(await rowsOf(bucket(b), "SELECT * FROM _ember_dir_shards")).toEqual([]);
+    await runInDurableObject(root(), (_i: Shard, state) => {
+      state.storage.sql.exec("DROP TRIGGER fail_kfail");
+    });
+    expect(await bucket(b).dirImport({ ...L, b, rows: [{ shard: ok, registeredAt: 1 }, { shard: bad, registeredAt: 2 }] })).toEqual({ ok: true, p: DIR_PROTOCOL, inserted: 2, existing: 0 });
+    expect(await metaOf(bucket(b))).toMatchObject({ dir_layout: JSON.stringify(REC), root_do_id: (await metaOf(root())).dir_do_id });
+    expect(await bucket(b).dirKinds(b)).toEqual({ ok: true, pairs: [["shards", "kfail"], ["shards", "kok"]] });
+  });
+
   it("dirRegister: the MIN upsert with its counters; the answer carries the layout and the protocol", async () => {
     await adopted();
     const b = 11;
