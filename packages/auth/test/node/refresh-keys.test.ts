@@ -906,7 +906,10 @@ describe("#298: more than 100 jwks rows", () => {
     const d = authDO({ secrets: legacy });
     for (let i = 0; i < 3; i++) await d.rotate();
     const [kept, ...rest] = rows(d).map((r) => r.id);
-    d.store.sql.exec(`UPDATE "jwks" SET "expiresAt" = NULL WHERE "id" = ?`, rest[1]!);
+    // Distinct creation times: three rotations can land in the same millisecond, and on a tie the lower rowid is the
+    // newer (Better Auth's stable sort over the table order, which `newestLivePerAlg` follows).
+    const created = String(d.store.sql.exec(`SELECT "createdAt" FROM "jwks" WHERE "id" = ?`, kept!).toArray()[0]!.createdAt);
+    d.store.sql.exec(`UPDATE "jwks" SET "expiresAt" = NULL, "createdAt" = ? WHERE "id" = ?`, new Date(Date.parse(created) - 1000).toISOString(), rest[1]!);
     d.store.sql.exec(`UPDATE "jwks" SET rowid = (SELECT MAX(rowid) FROM "jwks") + 1 WHERE "id" = ?`, kept!);
     expect(pass(d)).toEqual({ retired: 1, pruned: 0, drained: 0 });
     expect(rows(d)[0]!.id).toBe(kept);
