@@ -11,6 +11,7 @@ import { bearer, jwt } from "better-auth/plugins";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
 import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
+import { withoutRegisteredClaims } from "./refresh/claims.ts";
 
 import { DEFAULT_BASE_PATH, jwtIssuer } from "./settings.ts";
 
@@ -210,6 +211,18 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
   const baseURL = r.baseURL ?? (typeof options.baseURL === "string" ? options.baseURL : undefined);
   const issuer = jwtIssuer(baseURL);
   const claims = extras.claims;
+  // Registered names (`iss`, `exp`, ...) from `ember.claims` are dropped in every mode (#217): they used to override
+  // Better Auth's own (a `claims` returning `exp` could outlive the 5 min TTL), and the Worker minter could not agree.
+  let warnedRegistered = false;
+  const appClaims = async (session: AuthSession): Promise<Record<string, unknown>> => {
+    if (!claims) return {};
+    const { claims: kept, dropped } = withoutRegisteredClaims(await claims(session));
+    if (dropped.length && r.local && !warnedRegistered) {
+      warnedRegistered = true;
+      console.warn(`ember: auth ember.claims returned registered JWT claim names (${dropped.join(", ")}); Ember sets them itself and drops these`);
+    }
+    return kept;
+  };
   plugins.push(
     jwt({
       jwt: {
@@ -224,7 +237,7 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
             name: session.user.name,
             emailVerified: session.user.emailVerified,
             ...(typeof org === "string" ? { org } : {}),
-            ...(claims ? await claims(session) : {}),
+            ...(await appClaims(session)),
           };
         },
       },
