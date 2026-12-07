@@ -1,31 +1,48 @@
 # Sharded Auth DO (#217 slice c)
 
-Status: design, not implemented. Part of epic #250 ("Hyperscale 0: no singleton on the hot path"). This note decides whether, when and how the `Auth` Durable Object becomes N Auth shards. It builds on slice (b) as merged ([`auth-refresh.md`](auth-refresh.md), commit 73e81c95). Every slice of (b) lands before any slice of (c). Code is cited at ad84e792 as `path:line`, Better Auth 1.7.28 as `BA:<path>` under `packages/auth/node_modules/better-auth/dist/`.
+Status: design, not implemented. Revision 2 (after reviews A and B, CodeRabbit and freecorps-review on PR #300; Appendix A has one row per finding).
 
-**Goal.** Raise the Auth tier's ceiling for the load that (b) leaves on the DO: sign-ups, sign-ins, `sensitive` checks, reconfirmations and the fallbacks after a real gap. The ceiling should grow with N, without breaking Better Auth's guarantees: one account per email, OAuth account key, username, phone, passkey, slug and SSO domain. Plugins work, refuse to start, or are documented.
+Part of epic #250 ("Hyperscale 0: no singleton on the hot path"). Whether its implementation stays in #250 is Q2 in §21.
+
+This note decides whether, when and how the `Auth` Durable Object becomes N Auth shards. It builds on slice (b) as merged ([`auth-refresh.md`](auth-refresh.md), commit 73e81c95), and every slice of (b) lands before any slice of (c). Code is cited at ad84e792 as `path:line`, Better Auth 1.7.28 as `BA:<path>` under `packages/auth/node_modules/better-auth/dist/`, and its scoped packages as `@better-auth/<name>`.
+
+**Goal.** Make the Auth tier's throughput scale with N for the load that (b) leaves on the DO: sign-ups, sign-ins, `sensitive` checks, reconfirmations, and the fallbacks after a real gap. That includes existing deployments, by moving their users (§11.3). Better Auth's guarantees are kept:
+- one account per email, OAuth account key, username, phone, passkey, slug and SSO domain;
+- the cascades of user deletion;
+- the organization plugin's reads.
+
+Plugins either work or refuse to start.
 
 **Non-goal.** Moving JWT refreshes off the DO. (b) does that.
 
-**Default.** `ember.shards` = 1 is the default and changes nothing. An app that leaves the option out keeps one `Auth` DO named `instance` (`packages/auth/src/worker.ts:52-53,237`). It also keeps untagged 32-character ids and tokens, no directory table, no new DO calls, no new rows and the same cost. Everything below applies only when `ember.shards` > 1.
+**Default.** `ember.shards` = 1 is the default and changes nothing. An app that leaves it out keeps:
+- one `Auth` DO named `instance` (`packages/auth/src/worker.ts:52-53,237`);
+- untagged 32-character ids and tokens;
+- no directory, no router, no new DO calls, no new rows, the same DDL (foreign keys included), and the same cost.
+
+Everything below applies only when `ember.shards` > 1, except c1's acceptance of 33-character tokens (§15 row 1).
 
 ## 0. Decisions
 
 | # | Decision | Reason |
 |---|---|---|
-| D-c1 | **Shard by the user's home.** Each user lives on one Auth shard, its *home* H, with every user-keyed row: sessions, accounts, two-factor rows, passkeys, API keys and user-referenced subscriptions. Organization rows live on the org's home O (D-c8). | Every hot flow touches one user (session check, refresh, sign-in) or one org. Better Auth runs 5–15 queries per flow (PLAN §9), and they stay local. |
-| D-c2 | **Ids and tokens carry their shard.** A tagged id or session token is 33 characters: `e`, then the virtual bucket v in 3 base-36 characters, then 29 random characters from Better Auth's alphabet (≈ 172 bits). The physical shard is `v mod N`, with v in [0, 4096) and N a power of two ≤ 4096, so `v mod N = bucketOf(key, N)` (`packages/server/src/directory.ts:13-16`). Legacy ids and tokens have 32 characters and live on shard 0. | The Worker routes a session token, a JWT `sid` or `sub`, an API key or an org id without asking anyone. The length tells a tagged value from a legacy one, so existing deployments need no rewrite. 4,096 virtual buckets keep a later split possible (§11). |
-| D-c3 | **A new user's home is the shard that holds its email's directory entry**, `bucketOf("email:" + email, N)`, when the creating request runs there, which is the case for every email sign-up. A flow that must run elsewhere (an OAuth or SSO callback runs where its state is) homes the user on the executing shard X. Its v keeps the high bits of the email's bucket, so later splits stay even. | Sign-up and sign-in by email cost what they cost today: the directory entry and the user commit in one local transaction. Only cross-shard flows pay the reservation protocol. |
-| D-c4 | **A uniqueness directory co-located in the Auth shards.** The table `_ember_auth_dir` on shard `bucketOf(kind + ":" + key, N)` maps each globally unique key to its home. It is kept by a reservation protocol: reserve, grant, commit only under a grant, confirm, release, fence-on-query, and a per-home high-water mark of request ids that makes stale reserves harmless. The protocol is model-checked (§5.4); the model found the need for the mark. No new DO class (PLAN D4). | Better Auth relies on a SQL `UNIQUE` that a single DO gives for free (PLAN §9: "strong uniqueness on email and slug"). Across shards the guarantee needs a protocol. Co-locating the protocol makes the common case one local transaction. |
-| D-c5 | **Each request executes on one shard.** The Worker routes it from a static per-endpoint table (§3), the same pattern as `PASSWORD_RULES` (`packages/auth/src/password-rules.ts:32`). When the shard the Worker picked by key is not the user's home, it answers with a redirect to the home, once. Token-only links (reset password, email change, one-time tokens) are found with a fan-out probe across N shards. | Better Auth stays unmodified and runs in one DO per request, as today. The routing cost is zero DO calls for tagged requests, at most one redirect for keyed ones, and N parallel calls only on a rare emailed-link click. |
-| D-c6 | **Cross-shard adapter operations are narrow.** Allowed: point reads routed by a tag or the directory; writes routed by a tag outside a transaction; writes inside a local transaction deferred to just after its commit, before the answer; reservations inside a transaction. Also allowed are three listed scatter reads (§4.3). Any other cross-shard need fails with `AuthNotRoutable`. | The few flows that cross shards stay explicit and testable. There is no distributed transaction. A flow that would need one is refused at N > 1. |
-| D-c7 | **Each Auth shard is a complete slice-(b) instance.** It has its own `Kr`, JWT keys, invalidation feed, epoch, admission state and `claimsVersion` rollout. The Worker keeps one snapshot and one key cache per shard, chosen by the token's tag. JWKS is the union of every shard's keys. | (b)'s proofs hold per shard unchanged. A session's grants, feed rows and keys all live on its home. The only (b) mechanisms that need a fan-out are key and secret rotations (§7.3). |
-| D-c8 | **Organizations are sharded by org.** An org is homed at its creator's shard. Its member, invitation, team, teamMember and organizationRole rows take the org's tag. The user's home keeps a **membership mirror** (org ids). It is updated after the commit and before the answer, with an outbox for crashes. The mirror serves "my orgs" and replica routing. | Org endpoints touch one org, and the L3 replicas are per org (`packages/runtime/src/auth-replicas.ts:1-15`). The mirror avoids a scatter on every org-switcher render. |
-| D-c9 | **The rate limiter keeps one counter per key, cluster-wide.** At N > 1 Ember supplies Better Auth's `rateLimit.customStorage`. Each key's row lives on `bucketOf("rl:" + key, N)`, so a client cannot multiply its budget by spreading over shards. | A sign-in from one IP to many emails lands on many shards. Per-shard counters would give it N times the budget set in `rateLimit` (#285/#287). |
-| D-c10 | **Refused at N > 1 in v1:** SCIM, `oauthProvider`/`oidcProvider` (and `mcp`, built on it), `deviceAuthorization`, any plugin id this note does not audit, and a custom `advanced.database.generateId`. `defineAuth` throws, naming the plugin and the follow-up. | Each needs a multi-user transaction, a hard-coded untagged code that cannot be routed, or rows shared by two parties on different shards (§8). Refusing at config time beats a runtime `AuthNotRoutable`. |
-| D-c11 | **N is chosen per environment and sticky.** Moving an existing deployment from N = 1 to N > 1 is an opt-in **manual migration** (`ember auth shards enable --shards N`). No row moves: legacy users stay on shard 0, and the directory is backfilled from shard 0. Changing N > 1 to N' is refused in v1. | Moving users would rewrite every session token, id and replica key. Pinning legacy rows to shard 0 keeps their tokens valid. The backfill is bounded (§11). |
-| D-c12 | **D16 needs no new allowlist entry.** Auth shards are counted under the `auth` kind as today (`packages/runtime/src/singletons.ts`). The hot path still makes no Auth call. An unknown `kid` is fetched from the shard its tag names, so an isolate's JWKS fetches grow with the shards it sees, at most N. | The guard's meaning ("no call to Auth on the hot path") does not change. Only the D16 text that calls Auth a singleton changes (§16). |
-| D-c13 | **The design is ready; implementation waits for #283.** Implementation should go in a later epic (Hyperscale 1), after #283 measures the N = 1 ceilings with (b) on. | §1 puts the knee at ≈ 90 sign-ins/s at 10M sessions on one shard. That is an estimate from R7 numbers measured without the limiter. If #283 confirms it, (c) is needed only for apps beyond it. Seven slices (~7,000 lines) should not ship on an estimate. |
-| D-c14 | **Uniqueness conflicts surface as Better Auth's own errors** (`USER_ALREADY_EXISTS`, `ORGANIZATION_ALREADY_EXISTS`, …). A reservation that cannot finish within its deadline answers `AUTH_BUSY` (HTTP 503, `Retry-After: 1`). Existing apps never see that code at N = 1. | Apps and Better Auth's clients already handle the conflict errors. The new code covers only a shard that is down or overloaded, which a single DO answers with a platform error today. |
+| D-c1 | **Shard by the user's home.** Each user lives on one Auth shard, its *home* H, with every user-keyed row: sessions, accounts, two-factor rows, passkeys, user-owned API keys, user-referenced subscriptions. Organization rows live on the org's home O (D-c8). | Every hot flow touches one user (session check, refresh, sign-in) or one org. Better Auth runs 5–15 queries per flow (PLAN §9); they stay local. |
+| D-c2 | **Ids and tokens carry a virtual bucket.** A tagged id or session token is 33 characters: `e` + `v` in 3 base-36 characters + 29 random characters (≈ 172 bits). `v` is a virtual bucket in [0, 4096). The physical shard is `v mod N`, with N a power of two. A key-placed value takes `v = place(key)`, a keyed hash (§2.2, B22). API keys carry the same tag as a suffix (§2.2). Legacy (untagged) ids, tokens and keys route to shard 0, which serves them or forwards those of a moved user (§11.3). | The Worker routes a session token, a JWT `sid`, an API key or an org id without asking anyone. 4,096 virtual buckets leave room for a later split. |
+| D-c3 | **A new user's home is its email's directory shard** `D(email) = place("email:" + email) mod N` whenever the creating request can run there: every email sign-up, admin create and SSO or social flow whose start carried the email. A flow that must run elsewhere homes the user on the executing shard X, with a `v` that keeps the email bucket's high bits. That covers an OAuth callback that runs where its state is, IdP-initiated SAML, and phone or SIWE sign-up. Anonymous users take a random shard. The rebalance later moves misplaced users to `D(email)` (§11.3). | Sign-up commits the directory entry and the user in one local transaction, and sign-in keeps today's two DO calls. Tenants spread across shards (review A8). |
+| D-c4 | **A uniqueness directory co-located in the Auth shards.** `_ember_auth_dir` on `D(key) = place(kind + ":" + key) mod N` maps each globally unique key to its holder. The reservation protocol (§5) has these rules:<br>• **No cross-shard call ever runs inside a transaction.** A reservation is made before Better Auth's transaction opens, and the transaction only checks a grant that already exists.<br>• **Request ids are random 128-bit values, never reused**, and a binding is identified by the request id that acquired it.<br>• An aborted transaction fences its grant and cancels its entry.<br>• D keeps a tombstone set of answered request ids, and refuses reserves older than a stated age.<br>Model-checked, with 12 seeded bugs that include both reviews' counterexamples. No new DO class (PLAN D4). | Better Auth relies on SQL `UNIQUE`, which a single DO gives for free (PLAN §9). Revision 1 reserved inside the transaction, so a rollback reused request ids and broke uniqueness (A1, B1). It also held the shard across a round trip (A6). |
+| D-c5 | **Each request executes on one shard.** The Worker routes it with a static per-endpoint table (§3), in the pattern of `PASSWORD_RULES` (`packages/auth/src/password-rules.ts:32`). A keyed request whose key's shard is not the home gets one redirect. Token-only links are found with a fan-out probe across N shards. | Better Auth stays unmodified and runs in one DO per request. Routing a tagged request costs zero extra DO calls; keyed requests cost at most one redirect. Only rare emailed-link clicks cost N parallel calls. |
+| D-c6 | **Cross-shard adapter operations are narrow, and none runs inside a transaction.**<br>• Outside a transaction: remote point reads, routed by a placement field (§4.1) or by the directory.<br>• Inside a transaction: reads are served from a per-request prefetch cache. A miss aborts the transaction, the read runs outside it, and the transaction is retried, at most 3 times.<br>• Writes to another shard are deferred until after the local commit.<br>• Four listed scatter reads are allowed.<br>Anything else fails with `AuthNotRoutable`. | Workerd serializes a DO's async transaction (auth-refresh D-b7). An RPC inside a transaction would freeze the shard for the round trip, and two shards could deadlock (A6, B1). There is no distributed transaction. |
+| D-c7 | **Each Auth shard is a complete slice-(b) instance:** its own `Kr`, JWT keys, invalidation feed, epoch, admission state and `claimsVersion` rollout. The Worker keeps one snapshot and one key cache per shard, chosen by the token's tag. JWKS is the union of all shards' keys. | (b)'s proofs hold per shard unchanged. Only key and secret rotations fan out (§7.3). |
+| D-c8 | **Organizations are sharded by org**, with these parts:<br>• O keeps a **member-user copy** (`_ember_auth_member_users`) of every member's user row. It serves Better Auth's member→user joins and `user where id IN (…)` reads locally.<br>• Cross-shard foreign keys are dropped at N > 1. Each cross-shard `ON DELETE CASCADE` becomes an outboxed fan-out from H.<br>• H keeps a **membership mirror** with org summaries, which serves "my orgs" and "my teams".<br>• Each org's replicas come from one source, O, named `auth:<k>`. | `get-full-organization` runs on every app load (`BA:plugins/organization/client.mjs:52`). It must be one data shard and no scatter at any N (A2, A5, B2, B5). |
+| D-c9 | **The rate limiter keeps one counter per key, cluster-wide.** Ember supplies Better Auth's `rateLimit.customStorage`, whose 1.7.28 interface is one atomic `consume(key, rule)` (`BA:api/rate-limiter/index.mjs:196-293`). Each key's call goes to `place("rl:" + key) mod N`. | Per-shard counters would multiply a client's budget by N. One atomic call keeps the counter exact under concurrency (A-N3, B11). |
+| D-c10 | **Refused at N > 1 in v1:**<br>• SCIM;<br>• `oauthProvider`/`oidcProvider`, and `mcp`;<br>• `deviceAuthorization`;<br>• `oauthProxy` and `oauthPopup`, until audited;<br>• any unaudited plugin id;<br>• a custom `advanced.database.generateId`;<br>• a custom `generateRandomEmail` for anonymous users.<br>`defineAuth` throws, naming the plugin and the follow-up. | Each one needs a multi-user transaction, an untaggable hard-coded code, rows shared by two parties, or ids Ember cannot place. Refusing at config time beats a runtime `AuthNotRoutable`. |
+| D-c11 | **N is sticky; moving to N > 1 is a migration with three phases** (§11), run by `ember auth shards enable` and `ember auth shards rebalance`:<br>1. Enable: new users go to their natural homes.<br>2. Backfill the directory from shard 0.<br>3. **Rebalance**: move legacy users off shard 0 in the background. Ids are kept, and session tokens are re-issued tagged at the next request.<br>N → N' is refused in v1. | Without the rebalance, an existing app's users stay on one DO, and (c) gives the apps most likely to need it no relief (A3). Re-issuing a token signs nobody out (§11.3). |
+| D-c12 | **The singleton guard (D16).** At N > 1, Auth shards are not singletons. A session check or JWKS fetch goes to the shard the token names. The allowlist entries `sessionCheck` and `jwksFetch`, today marked "removed by #217", are re-labelled by c6 to "by design at N = 1 (D-b3: `sensitive` stays exact); sharded at N > 1 (#217 c)". | Neither (b) nor (c) removes those calls: `sensitive` checks stay exact by design, and a cold isolate still needs keys. (c) removes their single target (A4). |
+| D-c13 | **Scope versus #250** is the owner's call (§21 Q2), with two options. The recommendation is to keep (c) in #250, starting after #283 measures the N = 1 ceilings with (b) on. If #283 shows at least 2× headroom over the #217 target's peak, amend the criterion instead. | #250's exit criterion requires Auth throughput to scale with the number of Auth shards. The #217 target's morning peak sits at the estimated N = 1 knee (§1). |
+| D-c14 | **Errors.** A uniqueness conflict surfaces as Better Auth's own error (`USER_ALREADY_EXISTS`, `ORGANIZATION_ALREADY_EXISTS`, …). `AUTH_BUSY` (HTTP 503, `Retry-After: 1`) covers three cases: a reservation or remote call that cannot finish, a retry budget exhausted on `stale` answers, and a user being moved. | The conflict errors are the ones apps already handle. A stale answer does not mean the key is taken (B15). |
+| D-c15 | **N ≤ 64.** | Every isolate holds one (b) snapshot per shard it sees. Above 64 shards, per-shard floors push isolate memory toward the 128 MB limit (§7.2, CodeRabbit r4826898080). At 64, (c) gives about 64× today's ceilings. |
+| D-c16 | **Profile sync off `global:main` at N > 1.** `ember deploy` warns when an app with N > 1 keeps the default profile-sync target `global:main` (`packages/runtime/src/auth-outbox.ts:33,193`), and §1 states that sign-up throughput is capped by it. | Otherwise a sign-up burst that Auth can now absorb lands as one mutation per user in a single DO (B8). The option already exists: `shard` can be a function of the user. |
+| D-c17 | **One location for every shard.** Every Auth shard is created with the same location hint: `ember.locationHint` if set, else none. | Cross-shard calls (redirects, reservations, the limiter, the member-user copy) should stay in one region (B12). |
 
 ## 1. What is left on the single DO after (b), and the knee
 
@@ -37,55 +54,114 @@ After (b), with `ember.refresh.mode: "worker"`, JWT refreshes are minted in the 
 | First grants after sign-in | sign-in rate | ≈ 2.56 ms |
 | `claimsVersion` rollouts | ≤ 150/s during W (D-b19) | ≈ 2.56 ms |
 | Feed pages, keys, spill | ≈ 90–100/s at 330 colos (auth-refresh §3.4) | memory reads, ≈ 0.2 ms (est.) |
-| Sign-ups | sign-up rate | 2.8 ms CPU p50, 1 call (PLAN §9, R7); ≈ 4 ms wall time (est.) |
+| Sign-ups | sign-up rate | 2.8 ms CPU p50, 1 call (PLAN §9, R7); ≈ 5 ms wall time (est.: 2.8 ms × the refresh's time-to-CPU ratio 2.56 / 1.45) |
 | Sign-ins | sign-in rate | 1.3–1.5 ms CPU per call, 2 calls (`credentialHash`, `handle`); ≈ 5 ms wall time for both (est.) |
-| `sensitive` checks, session-token verifies | app traffic | 0.15–0.21 ms CPU (R7); ≈ 0.34 ms wall time (est., the refresh's CPU-to-time ratio) |
-| Rate limiter rows | every non-exempt `/api/auth/*` request (#285/#287) | one row read and one written |
+| `sensitive` checks, session-token verifies | app traffic | 0.15–0.21 ms CPU (R7); ≈ 0.34 ms wall time (est., the same ratio) |
+| Rate limiter `consume` | **every** `/api/auth/*` request Better Auth's limiter covers, `/get-session` included (#285/#287; `BA:api/rate-limiter/index.mjs:196-293`) | one row read and one written, ≈ 0.34 ms (est.) |
 | Org endpoints, `/get-session` without a grant, admin, outbox and replica alarms | app traffic | not measured |
 | Fallbacks after a real gap | D-b14: ≈ 7.1 h at 10M | 2.56 ms each, at the ceiling |
 
-The ceiling is one DO executing serially. R7's refresh ceiling of 390/s at 2.56 ms each is ≈ 1 DO-second per second, so this note uses 1 DO-s/s as the budget, with "est." marking per-call times derived rather than measured.
+The ceiling is one DO executing serially. R7's refresh ceiling of 390/s at 2.56 ms each is ≈ 1 DO-second per second, so this note uses 1 DO-s/s as the budget. "Est." marks per-call times derived rather than measured. R7's re-measure (2026-12-06) saw ≈ 1,200 `sensitive` checks/s without saturating the DO, which is consistent with the estimate.
 
-**At 10M live sessions (the #217 target), `reconfirmAfter` = 24 h:**
-- reconfirmations: 116/s × 2.56 ms ≈ 0.30 DO-s/s;
-- feed, keys and spill: ≈ 0.02 DO-s/s;
-- left over: ≈ 0.68 DO-s/s.
+**The cost of one sign-in** is ≈ 5 ms for the two calls, plus 2.56 ms for the first grant, plus 0.34 ms for the limiter's `consume`: **≈ 7.9 ms**. A sign-up costs the same, plus ≈ 0.7 ms on a directory shard (a reserve and a confirm, §5) when it has a second unique key whose shard is not the home (a username): ≈ 7.9–8.6 ms. Revision 1 left out the limiter (B10).
 
-That leftover is ≈ **90 sign-ins/s** (5 ms for the sign-in plus 2.56 ms for the first grant ≈ 7.6 ms), or ≈ **2,000 `sensitive` checks/s**, or a mix of the two. A `claimsVersion` rollout takes another 0.38 DO-s/s while it runs, leaving ≈ 40 sign-ins/s.
+**No shard is held across a round trip** (D-c4, D-c6). A remote step therefore costs the calling shard no DO time while it waits. Its costs are:
+- the callee's DO time (≈ 0.34 ms for a reserve, a confirm, a point read or a limiter `consume`);
+- one round trip of latency, a few milliseconds with one location for every shard (D-c17).
+
+Revision 1 reserved inside the transaction, which froze the home for the round trip and could deadlock two shards for 2 s (A6). The only flows that spend DO time twice are the transaction retries of §4.2. The router pre-reserves and prefetches the keys it can see, so those retries are the exception: an OAuth user created on a shard where its email has no entry, or a flow reading an org row it did not name. They cost one more run of the transaction, ≈ 1–3 ms.
+
+**At 10M live sessions (the #217 target), `reconfirmAfter` = 24 h**, the budget left for sign-ins across N shards is:
+- N DO-s/s;
+- minus reconfirmations: 116/s × 2.56 ms ≈ 0.30 DO-s/s in total (spread over the shards);
+- minus feed, keys and spill: ≈ 0.02 DO-s/s per shard (every colo reads every shard's head);
+- leaves **0.98 N − 0.30 DO-s/s**.
+
+| N | Sign-ins/s at 10M sessions (7.9 ms each) | `sensitive` checks/s instead (0.34 ms) |
+|---|---|---|
+| 1 | ≈ 86 | ≈ 2,000 |
+| 4 | ≈ 460 | ≈ 10,600 |
+| 16 | ≈ 1,950 | ≈ 45,000 |
+| 64 (the maximum, D-c15) | ≈ 7,900 | ≈ 184,000 |
+
+A `claimsVersion` rollout takes 0.38 DO-s/s per shard while it runs, since each shard runs its own at ≤ 150/s. At N = 1 that leaves ≈ 38 sign-ins/s.
 
 **The knee.** One Auth DO, with (b) on, saturates at roughly:
-- a morning sign-in burst above ≈ 90/s at 10M sessions, or ≈ 130/s with few sessions;
+- a morning sign-in burst above ≈ 86/s at 10M sessions, or ≈ 125/s with few sessions;
 - `sensitive` traffic above ≈ 2,000/s;
 - ≈ 33.7M sessions in steady state (D-b22);
 - any real gap at 10M, which takes ≈ 7.1 h to drain (D-b14).
 
-With N shards, each limit grows ≈ N times: every load above is per user or per session, and users spread evenly. A 10k/s sign-up burst (≈ 4 ms plus the 2.56 ms first grant ≈ 6.6 ms each ≈ 66 DO-s/s) needs N = 64 at the ceiling and N = 128 with headroom. N > 32 needs the Paid plan's subrequest limit for the fan-out probes (catalog.md §2).
+**Where the #217 target sits.** Auth-refresh §3.3 sizes it at 1M sign-ins a day, ≈ 12/s on average. Review A counts ≈ 23/s, but that figure includes 1M session ends. A morning peak of 4–8× the average is ≈ 46–93/s, so the target's peak is **at the knee**, not beyond it.
 
-**These numbers are estimates.** R7 measured them with the limiter off. #283 measures the sign-in, sign-up and `sensitive` ceilings at N = 1 with (b) and the limiter on. D-c13 makes that measurement the gate for implementation.
+**With N shards, each limit grows ≈ N times** for any population whose users spread over the shards:
+- new users, by D-c3;
+- existing users, after the rebalance (§11.3);
+- B2B tenants, since SSO users are homed by email (§6.6).
+
+Two limits do not grow with N:
+- **One user, or one org's org-tier rows.** An org's endpoints run on O (§6). A single tenant's sign-ins spread with its users, but its org endpoints load one shard, at ≈ 2,000 org calls/s.
+- **Profile sync.** Every user create or update is delivered as one `internal.users.sync` mutation to `opts.shard ?? "global:main"` (`packages/runtime/src/auth-outbox.ts:33,193`). A single app shard sustains ≈ 0.8–1.5k mutations/s (PLAN §20, `docs/spikes/remote/bench.md`). With the default target, **sign-ups above ≈ 1,000/s are capped by `global:main`, not by Auth**, whatever N is. `shard` already accepts a function of the user (for example `user => "user:" + user.id`), which removes the cap. At N > 1, `ember deploy` warns when the default is kept (D-c16, B8).
+
+Revision 1's example of a 10k/s sign-up burst at N = 64 was wrong (A-N1, B10). At ≈ 7.9 ms each that is ≈ 79 DO-s/s plus 0.30 for reconfirmations, ≈ 1.26 DO-s/s per shard at N = 64: over the ceiling, not at it. The maximum N of 64 carries ≈ 7,900 sign-ins or sign-ups per second at 10M sessions, with profile sync off `global:main`.
+
+**These numbers are estimates.** R7 measured them with the limiter off. #283 measures the sign-in, sign-up and `sensitive` ceilings at N = 1 with (b) and the limiter on. D-c13 and Q2 use that measurement to choose between the two scope options.
 
 ## 2. Shards, tags and placement
 
 ### 2.1 Shards
 
-- `ember.shards: N` in `auth.config.ts` (`EmberAuthExtras`, checked in `assertEmberExtras`, `packages/auth/src/define.ts:156`). N is a power of two from 1 to 4096; the default is 1.
+- `ember.shards: N` in `auth.config.ts` (`EmberAuthExtras`, checked in `assertEmberExtras`, `packages/auth/src/define.ts:156`). N is a power of two from 1 to 64 (D-c15); the default is 1.
 - It is part of the static settings embedded in the Worker, so the Worker and the DO always agree. `sameStaticSettings` refuses a deploy that changes it outside the migration command (§11).
-- Shard 0 is the existing DO, `idFromName(instance)`. Shard k > 0 is `idFromName(instance + ":" + k)`. Every stub still comes from `authStub`/`uncountedAuthStub` (`packages/auth/src/stub.ts:29-33`), which gains a shard argument.
+- Shard 0 is the existing DO, `idFromName(instance)`. Shard k > 0 is `idFromName(instance + ":" + k)`.
+  - Every stub still comes from `authStub`/`uncountedAuthStub` (`packages/auth/src/stub.ts:29-33`), which gains a shard argument.
+  - Every shard's stub is created with the same location hint: `ember.locationHint` if the app sets one (one of Cloudflare's hint values), and none otherwise (D-c17, B12). With a hint, every shard is created in that region. Without one, the shards are placed near their first callers, and §13 prices the inter-region round trips that can follow.
+  - The runtime's own hints (`locationHintFor`, `packages/runtime/src/stubs.ts:10-23`) are for app shards and are unchanged.
 - `lazy.ts:106-108` builds the stubs and `worker.ts:261` (`stubOf`) picks one. Both take the shard from the routing step (§3).
-- Each shard runs the same boot (`worker.ts:354-370`), DDL, triggers, journal and outbox (`packages/auth/src/ddl.ts:293-318,364-384`, `packages/runtime/src/auth-outbox.ts`). Shards never share rows. A shard learns its own index from its name at boot and refuses a request routed to another index (`AuthMisrouted`, a 500 logged with both indexes).
+- Each shard runs the same boot (`worker.ts:354-370`), DDL, triggers, journal and outbox (`packages/auth/src/ddl.ts:293-318,364-384`, `packages/runtime/src/auth-outbox.ts`). One exception: at N > 1 the DDL omits cross-model foreign keys (§6.2).
+- Shards never share rows, except the org tier's member-user copies (§6.3).
+- A shard learns its own index from its name at boot. It refuses a request routed to another index with `AuthMisrouted`, a 500 logged with both indexes.
 
 ### 2.2 Tags
 
-`tag(v) = "e" + v.toString(36).padStart(3, "0")`; an id is `tag(v) + random(29)`; `shardOf(id) = id.length === 33 && id[0] === "e" ? parseInt(id.slice(1, 4), 36) mod N : 0`.
+- `tag(v) = "e" + v.toString(36).padStart(3, "0")`, with v a virtual bucket in [0, 4096).
+- An id is `tag(v) + random(29)`.
+- `bucketOfTag(id) = id.length === 33 && id[0] === "e" ? parseInt(id.slice(1, 4), 36) : undefined`.
+- `shardOf(id) = bucketOfTag(id) mod N`, or shard 0 for a legacy value; shard 0 forwards the values of a moved user (§11.3).
 
-Better Auth calls the id generator as `fn({ model })` only (`@better-auth/core` `db/adapter/get-id-field.mjs:66-68`; `BA:context/create-context.mjs:107-120`). It does not see the row. Ember's `advanced.database.generateId` therefore reads the placement from an `AsyncLocalStorage` scope that the adapter sets for each create (§2.3). A create outside such a scope takes the executing shard's own v.
+**The placement hash is keyed** (B22). The catalog's `bucketOf` is unkeyed Murmur3 (`packages/server/src/directory.ts:13-16`), and Murmur3 has seed-independent multicollisions. An attacker could therefore pick emails or usernames that all land on one shard and aim a sign-up or sign-in flood at 1/N of the users. Auth placement uses its own hash instead:
+- `place(key) = uint16(HMAC-SHA-256(K_place, key)[0..2]) mod 4096`.
+- `K_place` is 32 random bytes drawn by `ember auth shards enable`, or at the first deploy with N > 1.
+- It is stored in every shard's `_ember_meta` and embedded in the Worker as the secret binding `EMBER_AUTH_PLACE_KEY`.
+- It never rotates: placement is sticky, so it is not derived from the auth secret, whose generations rotate (D-b12).
 
-**Session tokens.** Session tokens are not ids: `createSession` draws `generateId(32)` (`BA:db/internal-adapter.mjs:343`). Ember's `session.create.before` hook replaces the token with `tag(v_user) + random(29)`. Better Auth allows a create hook to return new data (`BA:db/with-hooks.mjs:19-21`).
+In this note, "the key's shard" for a directory key K of kind `kind` is `place(kind + ":" + K) mod N`, written `D(K)`.
+
+The tag stores the virtual bucket, not the physical shard. With N a power of two, the shard of a tagged value is its bucket's low bits, and the shard of a key is the same function of `place`. The Worker's routing (by the tag) and the directory's placement (by the key) therefore always agree. A later split from N to 2N changes only the `mod`, not the tags (freecorps-review on line 78).
+
+**Ids.** Better Auth calls the id generator as `fn({ model })` only (`@better-auth/core` `db/adapter/get-id-field.mjs:66-68`; `BA:context/create-context.mjs:107-120`), so it does not see the row. Ember's `advanced.database.generateId` therefore reads the placement from an `AsyncLocalStorage` scope that the adapter sets for each create (§2.3). A create outside such a scope takes the executing shard's own bucket.
+
+**Ids drawn outside the adapter.** Better Auth 1.7.28 calls `ctx.generateId({ model })` outside a create in a few places (B4). Each has its own handling:
+
+| Call site | When | Handling |
+|---|---|---|
+| `session`, `BA:db/internal-adapter.mjs:327` | only with `secondaryStorage` and not `storeSessionInDatabase` | Ember refuses `secondaryStorage` (`INJECTED_OPTIONS`, `packages/auth/src/define.ts:72`), so this branch never runs. The id then comes from the adapter's create, under the ALS scope. Ember's `session.create.before` hook still sets **both** `id` and `token` from the user's bucket, so a session created on another shard is placed by its user in any case. |
+| `user`, `BA:api/routes/sign-up.mjs:161` | the synthetic user answered for an existing email when `requireEmailVerification` hides duplicates | The id is never stored. No placement needed. |
+| `invitation`, organization plugin | without a custom invitation id generator | The create runs on O under the org's ALS scope. |
+| `apikey` | with secondary storage only | Refused with it. |
+
+c1 adds a test that fails when Better Auth gains another such call site.
+
+**Session tokens.** A session token is not an id: `createSession` draws `generateId(32)` (`BA:db/internal-adapter.mjs:343`). Ember's `session.create.before` hook replaces the token with `tag(v_user) + random(29)`. Better Auth lets a create-before hook return new data, which is merged over the generated row before the insert (`BA:db/with-hooks.mjs:19-21`); the token is generated at line 343, before that hook runs, so the hook's value wins. That answers freecorps-review's question on line 82. c1 tests it against 1.7.28.
 
 **The Worker must accept 33-character tokens.** `isSessionTokenShape` (`worker.ts:158`) checks for 32 characters today and gains 33. This is a *behavior* row in §15. It ships in c1, before any shard exists, so a rollback to c1's Worker still accepts tagged tokens.
 
-**Tagged API keys, magic-link tokens and JWT key ids.** Ember injects the generator for each value Better Auth lets it override:
-- API keys, through apiKey's `customKeyGenerator`;
-- magic-link tokens, through `generateToken`;
+**API keys** (A16). The apiKey plugin's `customKeyGenerator` receives only `{ length, prefix }`, before the adapter's create (`@better-auth/api-key/dist/index.mjs:779,852`), and legacy key lengths vary with `defaultKeyLength`. A tagged key therefore ends with a fixed suffix: `<prefix><random>-e<v in 3 base-36 characters>`. A key without that 5-character suffix is legacy and routes to shard 0 (§11.3). The default generator draws from `a-z` and `A-Z` only (`index.mjs:2398-2399`), so a legacy key never ends with that suffix. The bucket comes from the endpoint's own context, read through Better Auth's endpoint ALS (`getCurrentAuthEndpointContext`):
+- `organizationId` in the body gives an org-owned key, on the org's bucket;
+- otherwise the session's user.
+
+**Magic-link tokens and JWT key ids.**
+- Magic-link tokens come from `generateToken` and carry the tag at the front, like ids.
 - JWT key ids: a `jwks` row id is the JWS `kid` (`BA:plugins/jwt/index.mjs:137`), so a tagged row id is a tagged `kid`.
 
 At N = 1 none of these hooks is installed. Ids, tokens and keys stay exactly as they are.
@@ -94,166 +170,272 @@ At N = 1 none of these hooks is installed. Ids, tokens and keys stay exactly as 
 
 | Row | v |
 |---|---|
-| user, created by email sign-up or admin create | `bucketOf("email:" + lower(email), 4096)`. The request runs on that shard (§3). |
-| user, created by a flow running on X (OAuth or SSO callback, phone or SIWE sign-up routed by another key, anonymous) | `(v_k − v_k mod N) + X`, with `v_k` the bucket of the flow's first unique key: email, phone or wallet. For anonymous, a random v with `v mod N = X`. |
+| user, created by email sign-up, admin create, or an SSO or social flow whose start carried the email (§3.2) | `place("email:" + lower(email))`. The request runs on that shard (§3). |
+| user, created by a flow that runs on X for another reason (an OAuth callback that runs where its state is, IdP-initiated SAML, phone or SIWE sign-up routed by another key) | `(v_k − v_k mod N) + X`, with `v_k` the bucket of the flow's first unique key: email, phone or wallet. The high bits are kept, so the rebalance (§11.3) can later move the user to its natural shard. |
+| user, anonymous | a random v with `v mod N = X`, the random shard the request was sent to |
 | session, account, twoFactor, passkey, user-owned apiKey, walletAddress, user-referenced subscription | the user's v |
 | organization | `(v_slug − v_slug mod N) + H`, with H the creator's home |
-| member, invitation, team, teamMember, organizationRole, org-owned apiKey, org-referenced subscription, ssoProvider with an organizationId | the org's v |
-| ssoProvider without an org | the creating user's v |
+| member, invitation, team, teamMember, organizationRole, org-owned apiKey, org-referenced subscription, ssoProvider | the org's v. An ssoProvider without an org takes the creating user's v. |
 | jwks | the executing shard's own index |
 | verification | the executing shard. Routing puts every verification flow on the shard that will consume it (§3). |
-| rateLimit | `bucketOf("rl:" + key, 4096)` (D-c9) |
+| rateLimit | `place("rl:" + key)` (D-c9) |
 
-The adapter sets the ALS placement from the row it creates: its `userId`, `organizationId`, `referenceId`, or for a user the rule above. Only then does Better Auth's `generateId` run.
+The adapter sets the ALS placement from the row it creates, its `organizationId`, `referenceId` or `userId` field in that order (the owner rule of §4.1), and for a user from the rule above. Only then does Better Auth's `generateId` run.
 
-**A create whose owner is on another shard** is a remote write (§4.2). For example, an SSO callback on O creates a session for a user homed at H.
+**A create whose owner is on another shard** is a remote write (§4.2): direct outside a transaction, deferred until after the commit inside one. For example, an OAuth callback on X creates a session for a user homed at H.
 
 ## 3. Routing
 
 The Worker routes each `/api/auth/*` request before it reaches a DO. Two modules hold the rules:
-- `packages/auth/src/routing.ts`, which, like `password-rules.ts`, has no imports, so `lazy.ts` and `worker.ts` share it. It holds the static table `AUTH_ROUTES` keyed by path, with one rule per endpoint.
-- The DO's `handle`, which checks the rule and may answer `x-ember-auth-route: <k>`, once, when the key's directory shard is not the home.
+- `packages/auth/src/routing.ts`. Like `password-rules.ts`, it has no imports, so `lazy.ts` and `worker.ts` share it. It holds the static table `AUTH_ROUTES` keyed by path, with one rule per endpoint. Each rule names the route key and the keys the endpoint may create, which are pre-reserved (§4.2).
+- The DO's `handle`. It checks the rule and may answer `x-ember-auth-route: <k>`, once, when the key's directory shard is not the home.
 
 The Worker buffers the body (JSON or form, capped at Better Auth's 1 MiB limit), so it can re-send after a redirect. A second redirect is a 500 (`AuthRouteLoop`).
 
 ### 3.1 Route keys, in the order they are tried
 
-1. **A tagged credential:**
-   - the session token from the cookie or the bearer header;
-   - the JWT `sid` (for the `sensitive` path, `lookupSession`, `worker.ts:503-546`);
-   - an API key (`x-api-key`, `apiKeyById` `worker.ts:559-571`);
-   - an id in the path, query or body that the endpoint's rule names: `userId`, `organizationId`, `invitationId`, `memberId`, `teamId`, `referenceId`, `id`.
+**Precedence** (CodeRabbit r4826897962). A request runs where the row it acts on lives. Each rule names at most one route key, and these are tried in order: the id the endpoint names (step 1a), then the session (step 1b), then the steps below. The session of a request that runs elsewhere is read from its home by tag, outside any transaction (§4.2).
 
-   A legacy, untagged value routes to shard 0.
+Example: `accept-invitation` names `invitationId`, so it runs on O, and O reads the caller's session from H.
+
+1. **A tagged credential or id.**
+   1. An id in the path, query or body that the endpoint's rule names: `organizationId`, `invitationId`, `memberId`, `teamId`, `referenceId`, `userId`, `id`.
+   2. Otherwise, the caller's own credential:
+      - the session token from the cookie or the bearer header;
+      - the JWT `sid` (for the `sensitive` path, `lookupSession`, `worker.ts:503-546`);
+      - an API key (`x-api-key`, `apiKeyById`, `worker.ts:559-571`).
+
+   A legacy, untagged value routes to shard 0. Shard 0 serves it, or, for a user the rebalance moved, redirects once to the user's new home; the Worker caches that answer (§11.3).
 2. **A directory key** from the body, for endpoints acting on an identity that is not yet in a session:
-   - email (`/sign-in/email`, `/sign-up/email`, `/request-password-reset`, `/send-verification-email`, `/email-otp/*`, `/sign-in/magic-link`);
+   - email (`/sign-in/email`, `/sign-up/email`, `/request-password-reset`, `/send-verification-email`, `/email-otp/*`, `/sign-in/magic-link`, `/sign-in/sso` with an email);
    - username (`/sign-in/username`);
    - phone number (`/phone-number/*`);
    - wallet address and chain (`/siwe/*`);
    - org slug (`/organization/check-slug`);
-   - SSO providerId, domain or slug (`/sign-in/sso`, `/sso/callback/:providerId`, `/sso/saml2/sp/acs/:providerId`);
-   - the Stripe customer or subscription id read from an unverified webhook body (`/stripe/webhook`; the DO verifies the signature).
+   - SSO providerId or domain (`/sign-in/sso` without an email, `/sso/saml2/sp/acs/:providerId` for IdP-initiated SAML);
+   - the Stripe customer or subscription id, read from an unverified webhook body (`/stripe/webhook`; the DO verifies the signature).
 
-   The Worker sends the request to `bucketOf(kind + ":" + key, N)`. That shard looks the key up and either runs the request (no entry, or the entry's home is itself) or answers the redirect to the home.
+   The Worker sends the request to `D(key)`. That shard looks the key up and either runs the request (no entry, or the entry's home is itself) or answers the redirect to the home. During the migration's backfill, a miss is first checked against shard 0 (§11.2, B7).
 
-   **Sign-in by email** keeps today's two calls in the common case. The Worker's `credentialHash` RPC (`worker.ts:440-501`) goes to the email's shard. That shard answers either the hash, or `{ home }`, after which the Worker asks the home.
-3. **The email-verification JWT's payload.** `/verify-email?token=` carries a JWT whose `email` (or, for a change, `updateTo`) the Worker reads without verifying, only to route by email. The DO verifies it.
-4. **The route cookie** `<cookiePrefix>.auth_route`. The Worker sets it on the answer of each flow that continues in the same browser without a session:
-   - the OAuth start (`/sign-in/social`, `/sign-in/oauth2`, `/link-social`), whose state, in the database strategy (`BA:state.mjs:57-80`), is a verification row on the executing shard;
-   - a sign-in that answers `twoFactorRedirect`, whose `2fa-` cookie names a verification row on H;
-   - `/passkey/generate-authenticate-options`.
+   **Sign-in by email** keeps today's two calls in the common case. The Worker's `credentialHash` RPC (`worker.ts:440-501`) goes to `D(email)`, which answers either:
+   - the hash, when the user is local; the Worker then sends the sign-in to the same shard;
+   - or `{ home }` (with the entry's `owner`), when the user lives elsewhere. The Worker then calls `credentialHash` at the home and sends the sign-in there. That is 3 DO calls, the third being the redirect target (freecorps-review on line 139).
 
-   The value is `k.mac`: the shard index, with an HMAC under a key derived from the auth secret, so a forged value can only misroute, and the misrouted shard refuses. It expires with the flow (10 min). A request whose route cookie and session tag disagree follows the session.
+   The `credentialHash` answer type gains the `{ home }` variant in c4.
+3. **The email-verification JWT** (B6, A13). `/verify-email?token=` carries a JWT that the Worker reads without verifying, only to route; the DO verifies it.
+   - When the payload has `userId`, the request routes by that id's tag. It always does for an email change: Better Auth requires it with `updateTo` (`BA:api/routes/email-verification.mjs:183-193`).
+   - Otherwise it routes by `email`.
+4. **The route cookies.** Both are `k.mac`: the shard index, with an HMAC under a key derived from the auth secret. A forged value can only misroute, and the misrouted shard refuses or answers Better Auth's normal error.
+   1. **`<cookiePrefix>.auth_route`**, a 10-minute flow cookie. The Worker sets it on the answer of each flow that continues in the same browser without a session:
+      - the OAuth start (`/sign-in/social`, `/sign-in/oauth2`, `/link-social`, `/sign-in/sso`), whose state, in the database strategy (`BA:state.mjs:57-80`), is a verification row on the executing shard;
+      - `/expo-authorization-proxy` (A7, below);
+      - a sign-in that answers `twoFactorRedirect`, whose `2fa-` cookie names a verification row on H;
+      - `/passkey/generate-authenticate-options`.
+
+      A request whose flow cookie and session tag disagree follows the session.
+   2. **`<cookiePrefix>.auth_home`**, a hint that lives as long as the session cookie. It is set with every session cookie and names the user's home. A start with no other key goes there:
+      - social and generic OAuth starts;
+      - passkey `generate-authenticate-options`;
+      - anonymous sign-in.
+
+      So a returning user's OAuth callback creates its session locally, not by a remote write (B17). A start without the hint goes to a random shard.
+   3. **`<cookiePrefix>.auth_org`** names the shard of the session's active org. It is set by `set-active` and org create, and lets the Worker send an active-org request straight to O (§6.3). O checks it against the session it reads from H and redirects once if it is stale. Bearer clients have no cookie jar and pay one more call.
 5. **The fan-out probe**, for token-only links that arrive in another browser or app:
    - `/reset-password/:token` and `/reset-password` (token `generateId(24)`, identifier `reset-password:<token>`, `BA:api/routes/password.mjs:59,74-77`);
    - `/delete-user/callback`;
-   - the OAuth or SSO callback when the route cookie is missing, as with Expo, where the callback runs in the system browser;
+   - `/expo-authorization-proxy`, by the `state` parameter of its `authorizationURL` (A7);
+   - the OAuth or SSO callback when the flow cookie is missing;
    - `/one-time-token/verify`;
    - `/magic-link/verify` with a legacy (untagged) token.
 
-   The Worker calls `ownsVerification(kind, token)` on all N shards in parallel. Each shard computes the stored identifier exactly as Better Auth would: plain, hashed or custom, by `verification.storeIdentifier`. It answers whether an unexpired row exists. One owner gets the request. No owner gets it on shard 0, where Better Auth answers its usual `INVALID_TOKEN`. Two owners (a ≈ 2⁻¹⁴³ collision) also get `INVALID_TOKEN`.
+   **The probe is the routing decision, not a redirect** (freecorps-review on line 154):
+   1. The Worker calls `ownsVerification(kind, token)` on all N shards in parallel. Each shard computes the stored identifier exactly as Better Auth would: plain, hashed or custom, by `verification.storeIdentifier`. It answers whether an unexpired row exists.
+   2. The Worker then sends the request once, to the owner. A shard that owns nothing never gets it, so there is no redirect. With no owner, the request goes to shard 0, where Better Auth answers its usual `INVALID_TOKEN`; two owners (a ≈ 2⁻¹⁴³ collision) also get `INVALID_TOKEN`.
+
+   That is N + 1 DO calls and N + 1 subrequests (the Paid plan allows ≈ 10,000 per request; N ≤ 64).
+
+   **The Expo proxy** opens in the system browser with no cookie and no session (`@better-auth/expo/dist/client.js:671-672`). The endpoint reads the verification rows of the start shard (`@better-auth/expo/dist/index.js:24-62`). It is probed by the `state` in `authorizationURL`. Its answer sets the flow cookie in the system browser, so the callback that follows (in the same browser) needs no second probe. Revision 1 sent the proxy to shard 0, which broke Expo OAuth with probability (N−1)/N (A7).
 6. **Otherwise, shard 0.** This covers `/ok`, `/error`, `/jwks` (answered from the union, §7.1) and a request with no credential and no key.
 
 ### 3.2 Routing table (Better Auth core and audited plugins)
 
-| Endpoints | Rule | DO calls (common case) |
+"DO calls" counts every DO request the request makes in the common case: the executing shard, the session read when it runs elsewhere, and remote reads and writes. The limiter's `consume` is counted separately in §13 (one more call with probability (N−1)/N).
+
+| Endpoints | Rule | DO calls |
 |---|---|---|
-| `/get-session`, `/token`, `/sign-out`, `/list-sessions`, `/revoke-session(s)`, `/revoke-other-sessions`, `/update-user`, `/change-password`, `/verify-password`, `/update-session`, `/delete-user`, `/list-accounts`, `/unlink-account`, `/link-social`, `/get-access-token`, `/refresh-token`, `/account-info` | session tag | 1, as today |
-| `/sign-up/email` | email | 1 |
+| `/get-session`, `/token`, `/sign-out`, `/list-sessions`, `/revoke-session(s)`, `/revoke-other-sessions`, `/update-user`, `/change-password`, `/verify-password`, `/update-session`, `/delete-user`, `/list-accounts`, `/unlink-account`, `/link-social`, `/get-access-token`, `/refresh-token`, `/account-info` | session tag | 1, as today. `/delete-user` adds the deferred cascade (§6.2). |
+| `/sign-up/email` | email. Pre-reserves the email (co-located) and any username (remote with probability (N−1)/N). | 1, plus 2 directory calls (reserve, confirm) for a remote username |
 | `/sign-in/email` | email, then `credentialHash` redirect | 2, as today (3 for a user homed away from its email's shard) |
 | `/request-password-reset`, `/send-verification-email` | email, redirect | 1 (2) |
 | `/reset-password`, `/reset-password/:token`, `/delete-user/callback` | probe | N + 1 |
-| `/verify-email` | the JWT's email (or `updateTo`), redirect | 1 (2) |
-| `/change-email` | session tag. The new email is reserved remotely (§5). | 1, plus a reservation when the new email's shard ≠ H |
-| `/sign-in/social`, `/sign-in/oauth2`, `/sign-in/sso` (start) | session tag if any; otherwise the key's shard for SSO, a random shard for social. Sets the route cookie. | 1 |
-| `/callback/:id`, `/oauth2/callback/:id`, `/sso/callback/:providerId`, `/sso/saml2/sp/acs/:providerId` | route cookie, then providerId (SSO), then probe | 1 (N + 1 without the cookie) |
-| `/sign-in/social` with `idToken` (`BA:api/routes/sign-in.mjs:155-215`) | a random shard. The flow runs there with remote reads (§4.2) and creates new users there (D-c3). | 1 |
-| `/two-factor/*` | session tag, else route cookie | 1 |
+| `/verify-email` | the JWT's `userId` tag, else its email (redirect) | 1 (2). A change of email also reserves the new email (§5.2). |
+| `/change-email` | session tag. The new email is reserved here only when `updateEmailWithoutVerification` is on; otherwise at `/verify-email` (A13, B6). | 1, plus 2 directory calls when the new email's shard ≠ H |
+| `/sign-in/social`, `/sign-in/oauth2` (start) | session tag if any, else the home hint, else a random shard. Sets the flow cookie. | 1 |
+| `/sign-in/sso` (start) | session tag if any; else the email (§6.6); else providerId or domain through the directory. Sets the flow cookie. The provider row is read from O. | 2 (1 when the start runs on O) |
+| `/expo-authorization-proxy` | probe by `state`. Sets the flow cookie. | N + 1 |
+| `/callback/:id`, `/oauth2/callback/:id` | flow cookie, else probe | 1 for a user homed on the executing shard. A user homed at H ≠ X adds 1–2 reads and 1–2 writes on H (directory read, account read, account-token update, session create): 3–5 (B17). N + 1 more without the cookie. |
+| `/sso/callback/:providerId`, `/sso/saml2/sp/acs/:providerId` | flow cookie; else (IdP-initiated SAML) providerId through the directory | 2–3: the executing shard, the provider read on O, and the deferred member provisioning on O |
+| `/sign-in/social` with `idToken` (`BA:api/routes/sign-in.mjs:155-215`) | home hint, else a random shard. The flow runs there with remote reads (§4.2) and creates new users there (D-c3). | 1–5, as for the callback |
+| `/two-factor/*` | session tag, else flow cookie | 1 |
 | `/passkey/generate-register-options`, `/passkey/verify-registration`, list, delete, update | session tag | 1 |
-| `/passkey/generate-authenticate-options`, `/passkey/verify-authentication` | route cookie (set by the first). The credential is read from its home through the directory. | 1 each, plus 1 remote read |
+| `/passkey/generate-authenticate-options` | home hint, else a random shard (A15). Sets the flow cookie. | 1 |
+| `/passkey/verify-authentication` | flow cookie. The credential is read from its home through the directory; the session is created on H. | 1, plus 2–3 remote calls when H ≠ the executing shard |
 | `/sign-in/username`, `/is-username-available` | username, redirect | 1 (2) |
 | `/phone-number/send-otp`, `/phone-number/verify`, `/sign-in/phone-number`, `/phone-number/request-password-reset`, `/phone-number/reset-password` | phone, redirect | 1 (2) |
-| `/email-otp/send-verification-otp`, `/email-otp/verify-email`, `/sign-in/email-otp`, `/email-otp/request-password-reset`, `/email-otp/reset-password`, `/forget-password/email-otp`, `/email-otp/check-verification-otp` | email, redirect. Both the send and the check resolve to the same home. | 1 (2) |
-| `/email-otp/request-email-change`, `/email-otp/change-email` | session tag. The new email is reserved as for `/change-email`. | 1, plus a reservation when the new email's shard ≠ H |
+| `/email-otp/send-verification-otp`, `/email-otp/verify-email`, `/sign-in/email-otp`, `/email-otp/request-password-reset`, `/email-otp/reset-password`, `/forget-password/email-otp`, `/email-otp/check-verification-otp` | email, redirect. The send and the check resolve to the same home. | 1 (2) |
+| `/email-otp/request-email-change`, `/email-otp/change-email` | session tag. The new email is reserved at `/email-otp/change-email`, where the update commits. | 1, plus 2 directory calls when the new email's shard ≠ H |
 | `/sign-in/magic-link` | email, redirect | 1 (2) |
 | `/magic-link/verify` | the token's tag; probe for a legacy token | 1 |
-| `/sign-in/anonymous` | a random shard. The anonymous user is homed there. | 1 |
+| `/sign-in/anonymous` | home hint, else a random shard. The anonymous user is homed there. | 1 |
 | `/siwe/nonce`, `/siwe/verify` | wallet key (`walletAddress:chainId`), redirect | 1 (2) |
-| `/multi-session/list-device-sessions`, `/multi-session/set-active`, `/multi-session/revoke` | the active session's tag. The other tokens come from their own cookies and are read by tag (§4.3). | 1, plus 1 per other shard |
-| `/api-key/*` | session tag. `/api-key/verify` and API-key-authenticated requests use the key's tag (legacy keys: shard 0). | 1 |
+| `/multi-session/list-device-sessions`, `/multi-session/set-active`, `/multi-session/revoke` | the active session's tag. The other tokens come from their own cookies and are read by tag (§4.4). | 1, plus 1 per other shard |
+| `/api-key/*` | session tag, or the `organizationId` named in the body. `/api-key/verify` and API-key-authenticated requests use the key's suffix tag (legacy keys: shard 0, which forwards a moved owner's keys). | 1 (2 for an org key created from another shard) |
 | `/one-time-token/generate` | session tag | 1 |
 | `/one-time-token/verify` | probe | N + 1 |
-| `/organization/create` | session tag. The org is homed at H; the slug is reserved (§5). | 1, plus a reservation when the slug's shard ≠ H |
+| `/organization/create` | session tag. The org is homed at H; the slug is pre-reserved (§5). | 1, plus 2 directory calls when the slug's shard ≠ H |
 | `/organization/check-slug` | slug | 1 |
-| `/organization/*` with `organizationId`, `organizationSlug`, `invitationId`, `memberId` or `teamId` | that tag, or the slug through the directory | 1 |
-| `/organization/*` with none of these (the active org) | session tag. H reads `activeOrganizationId` and redirects to O. | 2 |
-| `/organization/list`, `/organization/list-user-teams` | session tag. H reads its mirror and does point reads per O (§6.2). | 1, plus 1 per distinct O |
-| `/organization/list-user-invitations` | session tag. Scatter by email (§4.3). | N + 1 |
-| `/organization/set-active` | session tag. The member is read at O by tag. | 1, plus 1 remote read |
+| `/organization/*` naming `organizationId`, `organizationSlug`, `invitationId`, `memberId` or `teamId` | that tag, or the slug through the directory. The session is read from H. | 2 (1 when H = O). All member and user reads are local to O (§6.3). |
+| `/organization/*` naming none of these (the active org: `get-full-organization` from `useActiveOrganization`, …) | the `auth_org` cookie, else the session tag (H redirects to O) | 2 with the cookie, 3 without (1 when H = O) |
+| `/organization/list`, `/organization/list-user-teams` | session tag. Served from H's membership mirror (§6.4). | 1 |
+| `/organization/list-user-invitations` | session tag. Scatter by email (§4.4). | N + 1 |
+| `/organization/set-active` | session tag. The member row is read at O by the org's tag. | 2 |
 | `/admin/list-users` | shard 0, which coordinates the scatter (§9) | N + 1 |
 | `/admin/create-user` | email | 1 |
-| `/admin/*` acting on a user (`set-role`, `ban-user`, `unban-user`, `impersonate-user`, `list-user-sessions`, `revoke-user-session(s)`, `remove-user`, `set-user-password`, `update-user`) | the `userId` tag | 1 |
+| `/admin/*` acting on a user (`set-role`, `ban-user`, `unban-user`, `impersonate-user`, `list-user-sessions`, `revoke-user-session(s)`, `remove-user`, `set-user-password`, `update-user`) | the `userId` tag. The admin's own session is read from its home. | 2 (1 when both are on one shard) |
 | `/admin/stop-impersonating` | session tag | 1 |
-| `/sso/register`, `/sso/providers`, `/sso/update-provider`, `/sso/delete-provider`, `/sso/request-domain-verification`, `/sso/verify-domain` | `organizationId` tag, else session tag | 1, plus a reservation for a new providerId or domain |
+| `/sso/register`, `/sso/providers`, `/sso/update-provider`, `/sso/delete-provider`, `/sso/request-domain-verification`, `/sso/verify-domain` | `organizationId` tag, else session tag | 2, plus 2 directory calls for a new providerId or domain whose shard ≠ O |
 | `/stripe/webhook` | customer or subscription id, through the directory | 1 (2) |
-| `/subscription/*` | `referenceId` tag, else session tag | 1 |
+| `/subscription/*` | `referenceId` tag, else session tag | 1–2 |
 | Any other path | refused at N > 1 when it belongs to an unaudited plugin (D-c10). Otherwise Better Auth's own 404, on shard 0. | — |
 
-**Redirect rate.** A redirect happens only for a user whose home is not its email's shard: users created by OAuth, SSO, idToken or anonymous flows, and legacy users after a migration (§11).
+**Redirect rate.** A redirect happens only for a user whose home is not its email's shard:
+- users created by OAuth or idToken flows on a random shard;
+- users created by IdP-initiated SAML or by phone or SIWE;
+- users whose email changed;
+- legacy users before the rebalance (§11).
 
-**A user's email's shard and home differ for good once its email changes.** That costs one extra DO call on its keyed endpoints, never on its session-tagged ones, which are the hot ones.
+The rebalance moves all of them back to their email's shard (§11.3). A user's session-tagged endpoints, which are the hot ones, never redirect.
 
 ## 4. Execution on one shard, and cross-shard adapter operations
 
-### 4.1 The adapter's router
+### 4.1 The adapter's router and the owner rule
 
-Ember's adapter (`packages/auth/src/adapter.ts`, `createAdapterFactory`, transactions at 100-103) gains a router in front of each operation. It classifies the `where` clause:
+Ember's adapter (`packages/auth/src/adapter.ts`, `createAdapterFactory`; transactions at 100-103) gains a router in front of each operation. The router sits in the inner adapter that `createAdapterFactory` wraps, so Better Auth's fallback joins, which call the inner instance directly (`@better-auth/core` `db/adapter/factory.mjs:349-395`), pass through it too (B2).
+
+**The owner rule** (CodeRabbit r4826897983, B2). Every model has one placement field, and a clause routes by that field's value whatever other tagged fields it carries:
+
+| Model | Placement field |
+|---|---|
+| user | `id` |
+| session, account, twoFactor, passkey, walletAddress | `userId` (a session also by `token`, which carries the same tag) |
+| organization | `id` |
+| member, invitation, team, organizationRole, ssoProvider with an org | `organizationId` |
+| teamMember | `teamId` (a team carries its org's tag) |
+| apikey, subscription | `referenceId` |
+| verification, rateLimit, jwks | none (local) |
+
+Consequences:
+- `checkMembership({ userId, organizationId })` routes to O. So do `member where userId = ? and organizationId = ?` and `teamMember where teamId = ? and userId = ?`.
+- `member where userId = ?` alone, with no `organizationId`, is not a placement clause. It is served by H's membership mirror when it is one of the rewritten reads (§6.4), and is `AuthNotRoutable` otherwise.
+
+The router classifies each `where` clause:
 
 | Where clause | Target |
 |---|---|
-| `id`, `token`, `userId`, `organizationId`, `referenceId`, `inviterId` equal to a tagged value | the tag's shard |
-| A directory key: `user.email`, `user.username`, `user.phoneNumber`, `account(providerId, accountId)`, `passkey.credentialID`, `walletAddress(address, chainId)`, `organization.slug`, `ssoProvider.providerId`, `ssoProvider.domain`, `user.stripeCustomerId`, `subscription.stripeSubscriptionId` | the directory's home for that key (a local read on the key's shard, then the home) |
+| The model's placement field equal to a tagged value, possibly with other conditions (AND) | the tag's shard |
+| The placement field `IN (…)` | split by tag; each shard's part goes to that shard, and the results are merged in input order |
+| `user where id IN (…)` or a join from member to user, on O | local, served from O's member-user copy (§6.3) |
+| A directory key: `user.email`, `user.username`, `user.phoneNumber`, `account(providerId, accountId)`, `passkey.credentialID`, `walletAddress(address, chainId)`, `organization.slug`, `ssoProvider.providerId`, `ssoProvider.domain`, `user.stripeCustomerId`, `subscription.stripeSubscriptionId` | the directory's `(home, owner)` for that key: a local read on D(key), then a point read by `owner` at the home |
+| `member where userId`, `teamMember where userId` (the organization plugin's `listOrganizations`, `listTeamsByUser`, `BA:plugins/organization/adapter.mjs:483,615`) | H's membership mirror (§6.4) |
 | `verification.identifier` | local. Routing (§3) put the request on the owning shard. |
-| Anything else: scans such as `deleteMany verification where expiresAt < now` (`BA:db/internal-adapter.mjs:836-842`), apiKey's expired-key sweep and rate-limit rows | local, for the models whose rows are complete on every shard (verification, rateLimit, jwks), and on the listed scatter reads (§4.3) |
-| Any other non-local need | `AuthNotRoutable`, with the model and the fields of the clause |
+| Scans of models with no placement field: `deleteMany verification where expiresAt < now` (`BA:db/internal-adapter.mjs:836-842`), the expired-key sweep, rate-limit rows | local. These models are partitioned, not replicated, and each shard's scan cleans its own part (A-N5). |
+| A listed scatter read (§4.4) | every shard |
+| Anything else | `AuthNotRoutable`, with the model and the fields of the clause |
 
-A legacy, untagged value routes to shard 0. The router is the only code that knows N. At N = 1 it is not installed (§15 *behavior*).
+A legacy, untagged value is local on the shard that holds its row (shard 0, or a moved user's new home, which records the legacy ids it holds), and otherwise goes to shard 0, which forwards it (§11.3). The router is the only code that knows N. At N = 1 it is not installed (§15 *behavior*).
 
-### 4.2 Remote operations (R-remote)
+### 4.2 Remote operations and transactions (R-remote)
 
-- **Remote point read:** `Auth.remote({ op: "findOne" | "findMany" | "count", model, where })`, sent to the target shard. That shard checks that the clause is routed to itself, which refuses a confused caller, and answers the rows.
-- **Remote write outside a transaction:** `Auth.remote({ op: "create" | "update" | "delete" | "deleteMany", … })`. The target runs it in its own transaction with its own triggers: the user journal, the (b) feed and the outbox. It answers the rows and **the feed rows the write produced** (`s:`, `u:`, §7.2).
-- **Remote write inside a local transaction:** Better Auth's transaction runs on one shard. A remote write issued inside it is queued and sent just after the local commit, **before the answer is returned**. Failure (a timeout or an error from the target) turns the answer into a 500 (`AuthPartialCommit`, logged with the flow), while the local part stays committed. Each such flow and what a retry does:
-  - **accept-invitation** (`BA:plugins/organization/routes/crud-invites.mjs:295`): member and invitation on O, plus `setActiveTeam` on H's session. A retry of `set-active` fixes the session. The accept itself answers `ALREADY_MEMBER`.
-  - **SSO OIDC and SAML callbacks with an existing user homed at H ≠ O** (the account link and member provisioning on O in one transaction, the session on H). The session create is post-commit. On failure the user signs in again. The account and member exist, so the second attempt touches only H.
-  - **OAuth callback with an existing user at H ≠ X** (`BA:oauth2/link-account.mjs:99-…`): the account update or link, and the session, on H. These are writes outside any transaction in Better Auth, so they are not deferred.
-- **Reservations** may run inside a transaction: they are calls to the directory, not writes to another shard's rows (§5).
-- **Hooks** (`databaseHooks`) run on the executing shard, where Better Auth calls them.
-  - Ember's own profile-sync hook skips a row whose owner is not local.
-  - The owner's journal trigger and its `rowOp` hand the row to the owner's outbox. So per-user ordering holds on H, which is the only writer of that user's journal (PLAN §9, contracts.md "Auth").
-  - An app hook that writes Auth rows through the adapter goes through the same router.
-- **Calls are bounded.** A remote call has a 2 s deadline. Its failure surfaces through Better Auth's normal error path, a 500 with `AuthRemoteUnavailable`. No remote call is made from the hot path: session checks and refreshes are local to H.
+**Rule: no cross-shard call while a transaction is open** (A6, B1). Workerd serializes a DO's async `transaction()` (auth-refresh D-b7). An RPC awaited inside one would freeze the shard for the round trip, and two shards each waiting on the other would deadlock until the 2 s deadline. The router enforces the rule. c3's tests assert that no outgoing Auth RPC starts while the adapter's transaction flag is set, and a workerd test runs two shards reserving on each other under load.
 
-### 4.3 Listed scatter reads
+**Outside a transaction:**
+- **Remote point read**: `Auth.remote({ op: "findOne" | "findMany" | "count", model, where })`, sent to the target shard. The target checks that the clause routes to itself, which refuses a confused caller, and answers the rows. Each answer is cached for the rest of the request.
+- **Remote write**: `Auth.remote({ op: "create" | "update" | "delete" | "deleteMany", … })`. The target runs it in its own transaction with its own triggers: the user journal, the (b) feed and the outbox. It answers the rows and **the feed rows the write produced** (`s:`, `u:`, §7.2).
+- **Reservations**: `reserve`, before the transaction that will use the grant (§5.2).
+
+**Inside a transaction: prefetch and retry.** Ember's adapter wraps Better Auth's transaction callback (`adapter.ts:100-103`). Inside it:
+- **A remote read** is served from the request's cache. A miss throws `NeedsRemote(read)`.
+- **A create or update that sets a directory key** K on a local row needs a grant for K recorded for this request (§5.2). Without one, it throws `NeedsReservation(K)`. The commit trigger is the backstop for any path that skips the check.
+- **A write to a row on another shard** is queued and sent after the local commit, before the answer (below).
+
+When the callback throws `NeedsRemote` or `NeedsReservation`:
+1. The transaction rolls back.
+2. The wrapper performs the read or the reservation outside any transaction.
+3. It runs Better Auth's callback again.
+
+The wrapper allows at most 3 runs, then answers `AUTH_BUSY`. A conflict on a reservation ends the request with the model's uniqueness error. That is the same answer Better Auth gives today when its insert loses a race on SQL `UNIQUE`.
+
+**Why a re-run is safe.**
+- Better Auth's `runWithTransaction` gives each run of the callback a fresh `pendingHooks` list (`@better-auth/core` `context/transaction.mjs:81-87`). Its after-commit work, such as the verification email of sign-up (`BA:api/routes/sign-up.mjs`, `queueAfterTransactionHook`), therefore runs once, after the run that commits.
+- Everything else in the callback is database work, which rolls back, or pure computation: id generation and the password hash, which the Worker computed before (`PasswordPlan`).
+- c3 audits each transaction of the audited plugins for other external effects before a possible abort point, and lists them in the code next to `AUTH_ROUTES`.
+
+**Pre-reservation and prefetch** make the re-runs rare. `AUTH_ROUTES` names, for each endpoint that creates a unique key, the body fields that carry it:
+- sign-up: email and username;
+- phone verify: the phone;
+- SIWE verify: the wallet;
+- org create: the slug;
+- SSO register: the providerId and domain.
+
+The Worker passes them to the shard, which reserves them before Better Auth runs. It also prefetches the session of a request routed elsewhere (§3.1) and, on O, nothing else: O's reads are local (§6). Re-runs remain for keys the router cannot see in the body: a new OAuth user's email and account key, known only after the token exchange, and an idToken sign-in.
+
+**Reservations that end unused.** When a request ends, the shard cancels every grant it holds that no commit used (§5.2), so an abandoned pre-reservation holds its key only for the request's lifetime. B13 asked which lookups reserve: none do. Revision 1's reserve-on-miss is gone. Only the creates above reserve, plus a create or update that sets a key. `/is-username-available` and a sign-in to an unknown email read the directory and reserve nothing.
+
+**Deferred writes** (a write to another shard's row inside a transaction). They are sent just after the local commit, **before the answer is returned**, and reads of them later in the request are served from the request's write cache. A failure (a timeout or an error from the target) turns the answer into a 500 (`AuthPartialCommit`, logged with the flow), while the local part stays committed. Each such flow, and what a retry does:
+- **accept-invitation** (`BA:plugins/organization/routes/crud-invites.mjs:295`) runs on O. The member and the invitation are on O, plus `setActiveTeam` on H's session. A retry of `set-active` fixes the session. The accept itself answers `ALREADY_MEMBER`.
+- **SSO callbacks** (`@better-auth/sso/dist/index.mjs` transactions at 3001/3020 for SAML, 3945/3965 for OIDC) run on the user's home (§6.6). The member provisioning on O is deferred. On failure the user signs in again: the user and account exist, and provisioning checks the member row before it creates one.
+- **Deletes that cascade across shards** (§6.2) are written to the outbox, not deferred, so they survive a crash.
+
+**Hooks.** `databaseHooks` run on the executing shard, where Better Auth calls them.
+- Ember's own profile-sync hook skips a row whose owner is not local.
+- The owner's journal trigger and its `rowOp` hand the row to the owner's outbox. So per-user ordering holds on H, the only writer of that user's journal (PLAN §9, contracts.md "Auth").
+- An app hook that writes Auth rows through the adapter goes through the same router.
+
+**Calls are bounded.** A remote call has a 2 s deadline. Its failure surfaces through Better Auth's normal error path, a 500 with `AuthRemoteUnavailable`. No remote call is made from the hot path: session checks and refreshes are local to H.
+
+### 4.3 Request lifetime
+
+A request's grants, cache and deferred writes live in the executing shard's memory for the request. A crash loses them. Grants are also recorded in SQLite outside any transaction (§5.1), so D's timeout check finds and fences them. Deferred writes of a crashed request are lost with its answer, which the client sees as a failed request. The flows above say what a retry does.
+
+### 4.4 Listed scatter reads
 
 | Read | Where | Merge | Cost |
 |---|---|---|---|
-| Invitations by email (`list-user-invitations`, and the organization plugin's check on sign-up) | every shard's `invitation where email = ?` | union | N calls |
+| Invitations by email (`list-user-invitations`) | every shard's `invitation where email = ?` | union | N calls |
 | Admin user listing and search (`/admin/list-users`, the dashboard) | every shard, each sorted and limited | k-way merge, cursor | §9 |
 | Sessions of the multi-session cookies | by each token's tag | union | 1 per distinct shard |
 
-Each is named in the router. A new scatter needs a design change, not a code change.
+Each is named in the router. A new scatter needs a design change, not a code change. Revision 1 listed "the organization plugin's check on sign-up" as a scatter; 1.7.28 has no such check (B20).
+
+**Per-shard load** (A19). A scatter or a probe costs every shard one call per request, so each shard sees the global rate of that request, which does not shrink with N. Each call is a cheap read (≈ 0.2–0.34 ms), so the shared ceiling is ≈ 3,000 such calls/s across all of them, at any N. A mobile app hits the probe once per Expo OAuth sign-in (the proxy) and never on its other flows. Invitations and admin listings are pages, not per-request work.
 
 ## 5. Uniqueness directory
 
-### 5.1 Table
+### 5.1 Tables
 
-`_ember_auth_dir(kind TEXT, key TEXT, home INTEGER, owner TEXT, state INTEGER, req TEXT, ver INTEGER, disputed INTEGER, at INTEGER, PRIMARY KEY (kind, key))` on every shard, holding the keys whose bucket is that shard.
+**On every shard, the entries for the keys whose shard it is:**
+
+`_ember_auth_dir(kind TEXT, key TEXT, home INTEGER, owner TEXT, state INTEGER, req BLOB, disputed INTEGER, at INTEGER, PRIMARY KEY (kind, key))`
 - `state`: 1 pending, 2 active.
-- `owner`: the row's id.
-- `req`: the reservation request.
-- `ver`: the holder's row version.
+- `home`: the shard that holds, or will hold, the row.
+- `owner`: the id of the row that holds the key. It is used in three places (B19):
+  - a directory lookup answers `(home, owner)`, so the home reads the row by id (§4.1);
+  - the commit trigger of the co-located path checks it;
+  - `query` asks the holder about that row.
+- `req`: the **binding id**, the 128-bit id of the request that acquired the key (below).
 - `at`: the time of the last state change. It drives the timeout of a pending entry.
+
+Revision 1's `ver` column is gone (A9, B3, CodeRabbit r4826898059).
 
 | Kind | Key (normalized) | Owner model |
 |---|---|---|
@@ -268,110 +450,162 @@ Each is named in the router. A new scatter needs a design change, not a code cha
 | `ssoDomain` | domain | ssoProvider |
 | `stripeCustomer`, `stripeSubscription` | Stripe ids | user or organization, subscription |
 
-Each home keeps `_ember_auth_req_grants(req TEXT PRIMARY KEY, kind, key, state)`, with state granted, fenced or used. A trigger on each owner model refuses a commit that sets a directory key unless the home holds a granted row for the same `(kind, key)`, or, when the home is the key's directory shard, a local entry naming the row. A remote-homed create can therefore never commit without its grant, whatever the code path (the `commit-without-grant` seeded bug).
+**Tombstones:** `_ember_auth_dir_seen(kind, key, req, at, PRIMARY KEY (kind, key, req))`. These are the request ids D has answered for a key, kept 10 minutes after the answer. The set outlives the entry, and it replaces revision 1's per-home high-water mark (§5.2).
 
-**Request ids** are `(home, seq)`, with `seq` from a counter in the home's SQLite, so they increase per home across crashes. **D keeps a high-water mark**, `_ember_auth_dir_seen(kind, key, home, seq, at)`: the newest request id it has seen from each home for each key. The mark outlives the entry, as a tombstone. A mark is dropped one hour after its key's entry is gone. That is safe because only a request in flight sends a reserve, and a request lives at most its 10 s deadline plus its retries.
+**On every home:**
+- **`_ember_auth_req_grants(req BLOB PRIMARY KEY, kind, key, state, at)`**, with state granted (`g`), fenced (`f`) or used (`u`). A grant is written **outside any transaction**, when the reserve's answer arrives, before Better Auth's transaction opens. Fencing (`f`) is also written outside any transaction. Only the commit's `g → u` runs inside the transaction, and an abort rolls it back to `g`, after which the abort fences it.
+- **`_ember_auth_bindings(kind, key, owner, bid, PRIMARY KEY (kind, key))`**: the key bindings of the rows on this home. `bid` is the binding id. It is written in the same transaction as the row change that sets or clears the key, and nothing else touches it. A profile update that leaves the key alone does not change the binding (A9).
+
+**The binding id.** Each acquisition of a key draws a fresh 128-bit random request id r (`crypto.getRandomValues`), in memory, outside any transaction. If the row commits, r becomes its binding id. This holds for the co-located path too, which draws an r it never sends.
+- Ids are never reused, after an abort or a crash, because nothing that can roll back produces them. Revision 1 drew `(home, seq)` from a counter inside the transaction (A1, B1); freecorps-review's "counter reset" concern no longer applies.
+- A release, a `held` answer and a `free` answer all name the binding id, so a message about one binding can never act on another (B3's VREUSE, CodeRabbit r4826898059).
+
+**Commit triggers.** Each owner model gets a trigger on INSERT and on UPDATE of a key column. The commit refuses (`RAISE(ABORT)`) unless `_ember_auth_bindings` has `(kind, new key, owner = NEW.id, bid)` with one of these:
+- a grant `(req = bid, kind, key)` in state `g`, which the trigger sets to `u`; or
+- when this home is D(key), a local entry `(kind, key, home = self, owner = NEW.id, req = bid)` written in the same transaction.
+
+The grant is therefore bound to its own request, not to any grant for the key (CodeRabbit r4826898018). A fenced or used grant cannot be reused, and a path that skips the adapter's check cannot commit a key it does not hold (the `commit-without-grant` seeded bug).
+
+**Exemptions.** The generated email of an anonymous user is `anon-<tagged id>@<domain>`. It is unique by construction, so it has no entry and the trigger exempts that exact form (A17). At N > 1, `defineAuth` refuses a custom `generateRandomEmail` (D-c10).
 
 ### 5.2 Protocol
 
-The protocol for key K, directory shard D, and home h creating or changing a row that holds K:
+For key K, directory shard D = D(K), and home h creating or changing a row that holds K:
 
-1. **Co-located (h = D).** The entry and the row commit in one local transaction. An existing entry for K is a primary-key conflict, answered as Better Auth's error for the model (`USER_ALREADY_EXISTS`, …). This is every email sign-up (D-c3).
-2. **Remote (h ≠ D).**
-   1. h sends `reserve(h, r, v)` to D, with r a fresh request id and v the row version it will commit.
+1. **Co-located (h = D).** The entry `(home h, owner, req r)` and the row commit in one local transaction. An existing entry for K is a primary-key conflict, answered as Better Auth's error for the model (`USER_ALREADY_EXISTS`, …). This covers every email sign-up (D-c3).
+2. **Remote (h ≠ D), before the transaction.**
+   1. h draws r and sends `reserve(h, r, owner, sentAt)` to D.
    2. D answers in this order:
-      - a reserve naming the entry's own `(h, r)` gets the grant again, since it is a duplicate;
-      - a reserve **older than the mark** for h, or equal to it once its entry is gone, is **stale**: D answers `stale` and changes nothing (the `reserve-without-high-water` seeded bug);
-      - otherwise D raises the mark, and either writes `pending(h, r, v)` and answers grant (no entry), or answers conflict and marks the entry disputed.
-   3. h records the grant (unless r is fenced), then its transaction commits the row, with `confirm(r, v)` in its outbox in the same transaction.
-   4. The outbox sends confirm until D answers. D turns `pending(h, r)` into active. A confirm naming any other request is ignored.
-   5. **On a conflict or `stale`**, h retries with a **new** request id, up to twice with backoff (200 ms, 800 ms), while D resolves the dispute. Then it answers the conflict error. A home that sees `stale` for a request it still waits on (its grant was lost, then fenced by D's check) also starts a new request.
-3. **Release.** A delete, or a change of the key (a new email), writes `release(v)` in h's outbox in the same transaction as the row change. D clears the entry only if its `(home, ver)` matches (the `release-without-version` seeded bug).
-4. **Check (D's query).** For a pending entry older than its timeout (30 s), or a disputed one, D asks its holder `query(r, v)`. The holder answers in one atomic step:
-   - `held` when its row holds K at version v;
+      - **duplicate**: a reserve naming the entry's own `(h, r)` gets the grant again;
+      - **stale**: a reserve whose r is in the tombstone set, or whose `sentAt` is more than 60 s old on D's clock, gets `stale`, and nothing changes (the `reserve-without-tombstone` seeded bug);
+      - **new**: otherwise D adds r to the tombstone set, then either writes `pending(h, r, owner)` and answers `grant` (no entry), or answers `conflict`. Only an **active** entry is marked disputed by a conflict, so D asks its holder at once. A pending entry is asked only after its timeout (B14). That keeps a competitor from fencing an in-progress create.
+
+      An entry that is active for the same home h with another r is a conflict like any other. That covers a re-create whose release has not arrived yet: D asks the holder, which answers `free` once the old binding is gone, and the retry wins (freecorps-review on line 285).
+   3. h records the grant (unless r is already fenced) **outside any transaction**.
+3. **Commit.** Better Auth's transaction runs. The create or update writes the binding `(kind, key, owner, r)`, and the trigger turns grant r into `u`. In the same transaction, h writes `confirm(r)` to its outbox. The outbox sends it until D answers, and D turns `pending(h, r)` into active. A confirm naming any other request is ignored (the `confirm-without-request` seeded bug).
+4. **Abort.** The transaction rolls back, including the `u`. Outside it, h fences r and writes `cancel(r)` to its outbox. D clears `pending(h, r)` on a cancel. Without the cancel the protocol is still safe and live: D's timeout check finds the entry, and h answers `free` because r is fenced. But a retry of the same sign-up with another username would then see `USER_ALREADY_EXISTS` for its own email for 30 s (A14). The `abort-without-cancel` variant checks that the cancel is only an optimisation: it passes.
+
+   **A request that ends with an unused grant** (a pre-reservation whose create never ran) is handled like an abort when the request ends.
+5. **On `conflict` or `stale`.** h retries with a **new** r, up to twice with backoff (200 ms, 800 ms), while D resolves the dispute.
+   - If the last answer was `conflict`, h answers the model's conflict error.
+   - If it was `stale`, h answers `AUTH_BUSY` (B15). A stale answer means this request's own message was late, not that the key is taken.
+
+   The model treats `stale` as a conflict, because the home's next step is the same for both, a retry with a fresh id (A-N6). The user-visible mapping is D-c14's.
+6. **Release.** A delete, or a change of the key (a new email), removes the binding and writes `release(kind, key, h, bid)` to h's outbox, both in the row change's transaction. D clears the entry only if its `(home, req)` is `(h, bid)` (the `release-without-binding` seeded bug).
+7. **Check (D's query).** For a pending entry older than 30 s, or a disputed one, D asks its holder `query(kind, key, r)`. The holder answers in one atomic step:
+   - `held` when `_ember_auth_bindings` has `(kind, key, owner, bid = r)` and the owner row still holds K;
    - otherwise it **fences** r, so a transaction that has not committed yet can never commit with that grant, and answers `free` (the `free-without-fence` seeded bug).
 
-   On `held`, D activates. On `free`, D clears the entry if it is still the one asked about. D never frees a pending entry without asking (the `gc-without-asking` seeded bug) and never replaces a conflicting one (the `takeover-without-asking` seeded bug).
-5. **Atomicity.** The Auth DO serializes RPCs against its own transactions (auth-refresh D-b7), so "answer and fence" and "commit under a grant" cannot interleave.
+   On `held`, D activates the entry and clears `disputed`. On `free`, D clears the entry if it is still `(h, r)`; a reply about an older binding changes nothing. D never frees a pending entry without asking (the `gc-without-asking` seeded bug) and never replaces a conflicting one (the `takeover-without-asking` seeded bug).
+8. **Atomicity.** The Auth DO serializes RPCs against its own transactions (auth-refresh D-b7). A `query` handler runs synchronous SQL only, so "check the binding and fence" cannot interleave with a commit under that grant. This is the one place the note relies on D-b7. No step awaits I/O while a transaction is open.
 
-**Reserve-on-miss.** A flow on X that looks a key up, finds nothing and may create it (OAuth's `findUserByEmail`, then `createOAuthUser` in a transaction at `BA:oauth2/link-account.mjs:316`) makes the lookup itself a `reserve`. A miss leaves X holding a pending entry. If X then does not create, it sends a release. If it crashes, D's check clears the entry: X answers free and fences. This closes the gap between "no such user" and the create, which Better Auth's own `UNIQUE` closes today.
+**Tombstones and message age** (CodeRabbit r4826898040, B21). A reserve can arrive late: a duplicate in the network, or an RPC queued behind a busy shard's input gate after its caller gave up. D refuses it in either of two cases:
+- its r is in the tombstone set, which is kept 10 minutes;
+- its `sentAt` is more than 60 s old.
+
+So a reserve that arrives after its tombstone is dropped is always refused by age, provided clock skew between shards stays under 9 minutes. Cloudflare's clocks are NTP-synchronised, so the margin is ample. Only fencing protects safety, and fencing does not depend on clocks: the age rule protects only liveness, by preventing an orphaned entry. Revision 1's mark was justified by "a request lives at most its 10 s deadline", a deadline the note never defined (B21).
+
+**Multiple keys.** A create that sets several keys (a sign-up with an email and a username; an org with a slug and an SSO domain) runs the protocol once per key. It commits only when it holds a grant for every key, which the trigger checks per key. On an abort, every grant is fenced and cancelled.
 
 **What the user sees.**
-- Two simultaneous sign-ups for one email: one succeeds and one gets `USER_ALREADY_EXISTS`, as today.
+- Two simultaneous sign-ups for one email: one succeeds, and the other gets `USER_ALREADY_EXISTS`, as today.
 - An OAuth sign-up racing an email sign-up for the same email: one wins. The OAuth one then follows Better Auth's account-linking rules against the winner, found through the directory.
 - A shard down during a reservation: `AUTH_BUSY` after the deadline (D-c14).
-- A home that crashed after its grant and before its commit: the next reserve for that key waits for D's check (≤ 30 s plus one round trip). A retry inside that window gets the conflict error.
+- A home that crashed after its grant and before its commit or cancel: the next reserve for that key waits for D's check, ≤ 30 s plus one round trip. A retry inside that window gets the conflict error.
+
+**Abuse.** A pending entry lasts only as long as its request, unless its home crashes. An unauthenticated client can still hold a chosen username for the length of its own sign-up requests. While it does, a competing sign-up retries and may get the conflict error. Better Auth's rate limiter bounds the attempts per client (cluster-wide, D-c9), as it bounds sign-up spam today.
 
 ### 5.3 Orphans
 
 There are three kinds:
-- **A pending entry whose create never committed.** D's check finds it after 30 s, and the home answers free and fences.
+- **A pending entry whose create never committed.** The cancel clears it. After a crash, D's check finds it after 30 s, and the home answers free and fences.
 - **A row whose confirm was lost.** The outbox re-sends it, as with any outbox row.
 - **An entry whose row was deleted.** The release is in the outbox, written in the delete's transaction.
 
-There is no background sweep over all entries. A daily alarm per shard audits a bounded sample of active entries (`query`) and logs any mismatch (`AuthDirectoryMismatch`). Normal operation produces none, so a mismatch means a bug.
+There is no background sweep over all entries. A daily alarm per shard audits a bounded sample of active entries (`query`) and logs any mismatch (`AuthDirectoryMismatch`). With bindings, the audit can no longer free a held key because of a profile update (A9). Normal operation produces no mismatch, so one means a bug.
 
 ### 5.4 Model check
 
-`docs/spikes/auth-sharding/reservation-model.ts` checks the protocol with the explicit-state checker of #218's directory model (`packages/runtime/test/directory-model/checker.ts`). It models one key, its directory shard D, two homes A and B, and a network that can lose or duplicate any message. A home can crash: its in-memory request state is lost and its SQLite is kept. There are two scenarios:
-- `colo`: A is D, local atomic entry and row. B is remote.
-- `remote`: D is a third shard.
+`docs/spikes/auth-sharding/reservation-model.ts` checks the protocol with the explicit-state checker of #218's directory model (`packages/runtime/test/directory-model/checker.ts`).
 
-Invariants checked in every reachable state:
+**What it models.**
+- One key, its directory shard D, and two homes A and B.
+- A network that can lose or duplicate any message.
+- Home crashes: a crash loses the home's in-memory request state and keeps its SQLite (grants, bindings, outbox).
+- Two scenarios:
+  - `colo`: A is D, with a local atomic entry and row; B is remote;
+  - `remote`: D is a third shard.
+
+**Revision 2 steps.**
+- The reserve is sent before the transaction.
+- Grants are written outside it.
+- Each create, and each retry, draws a fresh request id.
+- The row holds its binding id.
+- **commit and abort** are alternative outcomes of one transaction. An abort rolls back, then fences and cancels. The model deliberately lets either happen at any point, which is intended nondeterminism (freecorps-review on line 180).
+- D keeps a tombstone set. The model has no clock, so the age rule is abstracted to "a tombstone is kept until no copy of the message can arrive": the set is never pruned.
+
+**Properties**, checked in every reachable state:
 - **U1**: at most one home holds K.
-- **U2**: a holder is named by the entry with its version, pending or active.
+- **U2**: a home that holds K with binding b is named by the entry as `(home, req) = (h, b)`, pending or active.
 
-Liveness (the checker's F12 pass): from every non-quiescent state the progress steps, faults excluded, reach a quiescent state without a cycle. Every quiescent state satisfies **U3**:
+**Liveness** (the checker's F12 pass): from every non-quiescent state, the progress steps reach a quiescent state without a cycle, faults excluded. Every quiescent state satisfies **U3**:
 - no message, outbox row or request in flight;
 - no pending or disputed entry;
-- the entry is active exactly when its home holds K at its version, so there is no orphaned reservation and no unregistered row.
+- the entry is active exactly when its home holds K with that binding: no orphaned reservation and no unregistered row.
 
-**What the model found.** The first version of the protocol had no high-water mark, and it failed liveness in both scenarios at the smallest bounds with faults (one create per home, one duplicated message, 14 steps):
-1. B reserves, and the reserve is duplicated.
-2. B commits and then deletes the row.
-3. The release clears the entry.
-4. The stale duplicate reserve arrives and re-creates `pending(B, r)`.
-5. B's late confirm activates it.
+**Symmetry.** In `remote`, A and B are interchangeable. The canonical form of a state is the smaller of its encoding and the encoding with A and B swapped, request ids relabelled. It applies when both homes have the same bounds, and never to a seeded-bug run, whose trace must name the real actors. This was A10's first suggestion.
 
-The result is an active entry for a row that no longer exists, which no step ever asks about again: an email that can never be used. The mark (§5.1) and the `stale` answer (§5.2) fix it. The unfixed behavior is kept as the seeded bug `reserve-without-high-water`.
+**Reviewers' counterexamples.** Both now fail on the old protocol and pass on the new one, at the same bounds:
 
-**Bounds.** The target is two creates per home (so a delete and a re-create, which a version-blind release would confuse), two reserve attempts per create, and one loss, one duplicate and one crash per trace. Both scenarios exceed the checker's 5M-state budget at the target. The run therefore checks reduced jobs, each lowering one dimension or one fault, with no protocol change between jobs (`JOBS` in the script, ≈ 19 min on the dev laptop, under the heavy lock):
+| Counterexample | Old protocol (revision 1) | Revision 2 |
+|---|---|---|
+| A1/B1, id reused after a rollback. A's `300-review-A-variant-rollback.ts`, `remote 1/2/1`, no faults | U2 violated: "B holds K v2 but the entry does not name it" (A's file, run unchanged) | pass, 74,996 states |
+| Same class, seeded as `reservation-in-transaction` | caught: U2, 8 steps | — |
+| B3 "VREUSE", a binding that restarts per row, `remote 2/0/2`, no faults | seeded as `binding-restarts-per-row`: U2, 14 steps | pass, 2,905 states |
+| A9, a profile update bumps the version the query compares, seeded as `binding-bumped-by-update` | U2, 8 steps | pass (bindings are untouched by updates) |
+| B's ROLLBACK variant, `remote 2/1/1`, no faults | U2 in 8 steps (B's run) | pass, 74,996 states |
+
+**Jobs** (one heavy-lock acquisition per job, 5M-state budget, `--job <label>`):
 
 | Scenario | Creates A / B, tries | Faults | States | Time | Result |
 |---|---|---|---|---|---|
-| colo | 2 / 2, 2 | loss, crash | 360,157 | 19 s | pass (safety and liveness) |
-| colo | 2 / 2, 2 | duplicate, crash | 1,564,903 | 87 s | pass |
-| colo | 2 / 2, 2 | loss, duplicate | 3,388,985 | 224 s | pass |
-| colo | 2 / 1, 2 | all three | 64,506 | 3 s | pass |
-| colo | 1 / 2, 2 | all three | 1,644,932 | 97 s | pass |
-| colo | 2 / 2, 1 | all three | 478,824 | 27 s | pass |
-| remote | 1 / 1, 2 | all three | 670,688 | 34 s | pass |
-| remote | 2 / 1, 1 (and 1 / 2, 1, symmetric: the same count) | all three | 3,599,466 | 262 s | pass |
-| remote | 2 / 1, 2 | loss, crash | 1,970,232 | 108 s | pass |
+| colo | 2 / 1, 2 | loss, duplicate, crash | 52,242 | 2.6 s | pass (safety and liveness) |
+| colo | 2 / 2, 1 | all three | 421,929 | 25 s | pass |
+| colo | 1 / 2, 2 | all three | 2,221,139 | 139 s | pass |
+| colo | 2 / 2, 2 | loss, crash | 507,614 | 26 s | pass |
+| remote | 1 / 1, 2 | all three | 380,999 | 28 s | pass |
+| remote | 2 / 1, 1 | all three | 4,935,612 | 390 s | pass |
+| remote | 2 / 0, 2 | duplicate | 39,266 | 1.8 s | pass |
+| remote | 2 / 0, 2 | all three | 215,677 | 11 s | pass |
+| remote | 2 / 1, 2 | duplicate | > 5M | — | **unchecked at these bounds** |
+| remote | 2 / 2, 1 (symmetric) | duplicate | > 5M | — | **unchecked at these bounds** |
 
-**Unchecked at these bounds** (over 5M states, no violation found before the budget ran out):
-- both scenarios at the target;
-- remote at 2 / 2, 2 with any single fault or any pair;
-- remote at 2 / 1, 2 with all faults, duplicate plus crash, or loss plus duplicate;
-- remote at 1 / 2, 2 and 2 / 2, 1 with all faults.
+**A10's class** is a duplicate, a delete and re-create, and a retry on one home. It is covered by `remote 2/0/2`, with duplicates and with all faults. There A's re-create conflicts with its own old entry until the release lands, so it retries while late copies of earlier messages arrive. The class is checked with a competitor only without retries (`remote 2/1/1`) or without re-creates (`remote 1/1/2`). The full combination with a competitor (`remote 2/1/2` and `2/2/1` with duplicates) exceeds the budget even with the symmetry reduction, and stays **unchecked at these bounds**. No violation was found before the budget ran out. Per the heavy-lock rule, these jobs were not widened further. Closing the gap needs partial-order reduction with per-channel steps, which is c2's follow-up (§18).
 
-The remote scenario is larger because both homes run the message protocol. Closing the gap needs a symmetry reduction (A and B are interchangeable in `remote`) or partial-order reduction with per-channel steps. That is follow-up work for c2 (§18), not something this note claims.
+The target bounds (`S_BOUNDS`: 2 / 2, 2 with all faults) are unchecked in both scenarios.
 
-**Seeded bugs.** Each one, run at its own smallest bounds, is caught:
+**Seeded bugs**, each at its own smallest bounds, run once under the heavy lock (`--seeded`):
 
 | Bug | Scenario | Caught by | Time |
 |---|---|---|---|
-| `gc-without-asking`: D frees a pending entry on timeout without asking | remote | U2 (5 steps) | 8 ms |
-| `free-without-fence`: the home answers free without fencing the request | remote | U2 (7 steps) | 4 ms |
-| `release-without-version`: D clears the entry on any release from its home | remote | U2 (13 steps) | 471 ms |
-| `commit-without-grant`: the commit does not check the recorded grant | remote | U2 (7 steps) | 10 ms |
-| `confirm-without-request`: D activates on a confirm naming any request | remote | liveness (18 steps) | 67 ms |
-| `takeover-without-asking`: D replaces a conflicting entry | remote | U2 (6 steps) | 12 ms |
-| `delete-without-release`: the delete writes no release | remote | liveness (7 steps) | 17 ms |
-| `colo-checks-row-only`: the co-located create checks the user table, not the entry | colo | U1 (5 steps) | 7 ms |
-| `reserve-without-high-water`: D grants a stale reserve | remote | liveness (12 steps) | 23 ms |
+| `gc-without-asking`: D frees a pending entry on timeout without asking | remote | U2 (5 steps) | 3 ms |
+| `free-without-fence`: the home answers free without fencing the request | remote | U2 (7 steps) | 3 ms |
+| `release-without-binding`: D clears the entry on any release from its home | remote | U2 (13 steps) | 265 ms |
+| `commit-without-grant`: the commit does not check the recorded grant | remote | U2 (7 steps) | 2 ms |
+| `confirm-without-request`: D activates on a confirm naming any request | remote | liveness (18 steps) | 23 ms |
+| `takeover-without-asking`: D replaces a conflicting entry | remote | U2 (6 steps) | 1 ms |
+| `delete-without-release`: the delete writes no release | remote | liveness (7 steps) | 1 ms |
+| `colo-checks-row-only`: the co-located create checks the user table, not the entry | colo | U1 (5 steps) | 1 ms |
+| `reserve-without-tombstone`: D grants a reserve it already answered (revision 1's high-water bug, in its revision 2 form) | remote | liveness (12 steps) | 9 ms |
+| `reservation-in-transaction`: revision 1's protocol, the reserve inside the transaction with a rolled-back id (A1, B1) | remote | U2 (8 steps) | 4 ms |
+| `binding-restarts-per-row`: a per-row version that restarts at 1 (B3's VREUSE) | remote | U2 (14 steps) | 8 ms |
+| `binding-bumped-by-update`: a profile update bumps the version the query compares (A9) | remote | U2 (8 steps) | 3 ms |
+| `abort-without-cancel`: an abort leaves its entry to D's timeout | remote | **passes**, as expected: the cancel is an optimisation (2.8 s) | — |
 
-The model does not cover multiple keys per row (an org slug and an SSO domain in one create). Each key runs its own instance of the protocol, and a create commits only when it holds a grant for every key. The model also leaves out the D-c6 deferred writes, which are not part of uniqueness. Both are noted in §18 for c2's reviewers.
+**Not covered by the model.** These go to c2's reviewers (§18):
+- multiple keys per row, where each key runs its own instance and the trigger requires every grant;
+- the deferred writes of §4.2, which are not part of uniqueness;
+- the rebalance's transfers, which have their own move protocol (§11.3), model-checked in c8.
 
 ## 6. Organizations
 
@@ -379,59 +613,141 @@ The model does not cover multiple keys per row (an org slug and an SSO domain in
 
 An organization is homed at O, its creator's home at creation (§2.3). Its member, invitation, team, teamMember and organizationRole rows carry the org's tag. So does every org-scoped plugin row: org-owned API keys, org-referenced subscriptions and SSO providers.
 
-Every organization endpoint that names the org runs on O with local queries. This holds for invite, members, teams, roles, update and delete (§3.2).
+Every organization endpoint that names the org runs on O (§3.2). Its reads are local, by the owner rule (§4.1) and the member-user copy (§6.3). The only remote call is the caller's session, read from H outside the transaction.
 
-`/organization/create` runs on H = O. It reserves the slug when the slug's directory shard is not H (§5), creates the org and the creator's member row in one local transaction, and adds the mirror row on H. The mirror row is local, because the creator's home is O.
+`/organization/create` runs on H = O. It pre-reserves the slug when the slug's shard is not H (§5). It creates the org and the creator's member row in one local transaction, and adds the creator to O's member-user copy (local, since H = O) and to H's mirror (local too).
 
-### 6.2 The membership mirror
+### 6.2 Foreign keys and the cascade replacement
 
-`_ember_auth_memberships(userId, orgId, role, ver, PRIMARY KEY (userId, orgId))` on each user's home H.
+Ember creates Better Auth's tables `withReferences = true` by default (`packages/auth/src/ddl.ts:115-124,190,213,242,259,269`), which emits `REFERENCES user(id) ON DELETE CASCADE`. In 1.7.28 four org-tier columns reference `user`:
+- `member.userId`, `teamMember.userId` and `invitation.inviterId` (`BA:plugins/organization/organization.mjs:636-645,755-761,828-834`);
+- `ssoProvider.userId`.
 
-O writes it through its outbox in the same transaction as the member row (create, role change, delete). A flow that answers the acting user sends the outbox row at once, after the commit and before the answer (D-c6), so the next request from that client sees it:
+At N > 1 these rows live on O while the user lives on H, so the foreign keys would fail on insert, and DO SQLite enforces them (A2).
+
+**At N > 1 the DDL omits exactly these four references.** Every other reference stays, because both of its models share a placement field and therefore a shard:
+- session, account, twoFactor, passkey and walletAddress → user;
+- member, invitation, team and organizationRole → organization;
+- teamMember → team.
+
+An existing deployment's shard 0 changes its DDL at enable time. Dropping a foreign key is a table rebuild under `ddl.ts`'s "foreign keys changed" path (`ddl.ts:213-224`), which c7 runs in the enable step (§11.2).
+
+**The cascade they gave**, replaced by an outboxed fan-out. `internalAdapter.deleteUser` (`BA:db/internal-adapter.mjs:292-316`) deletes sessions and accounts itself and relies on the cascade for the rest. That path is reached from `/delete-user`, admin `remove-user` and the anonymous plugin's delete-on-link.
+1. **H knows every shard that references a user.** `_ember_auth_refs(userId, shard, PRIMARY KEY (userId, shard))` on H lists each O that holds a row referencing the user: a member, a teamMember, an invitation by the user, or an SSO provider the user registered.
+   - O adds itself with a `refAdd(userId, O)` outbox row, written in the transaction that stores the first such row.
+   - It removes itself with `refDel` when the last such row goes.
+2. **The user delete on H** writes `userDeleted(userId)` to its outbox for each shard in `_ember_auth_refs`, in the delete's transaction.
+3. **O applies it** in one transaction: delete `member` and `teamMember where userId`, `invitation where inviterId`, and `ssoProvider where userId`, delete the member-user copy (§6.3), and journal every delete for the replicas. Applying it twice changes nothing.
+
+**Consistency.** Between H's commit and O's apply (the outbox delay: seconds, longer while O is down), O still has the member rows of a deleted user. That is harmless:
+- The user's sessions are gone with the user on H, so it cannot act.
+- O's member-user copy still holds its row, since the copy goes in the same apply. `listMembers` and `findFullOrganization` therefore never meet a member without a user, so the `"User not found for member"` error A2 describes cannot happen.
+- The org's replicas lag by the same delay.
+
+### 6.3 The member-user copy on O
+
+`_ember_auth_member_users` on O holds a copy of the user row of every user that a row on O references, with the columns Better Auth reads plus `hseq`, the user's version on H. Its users are the ones in `_ember_auth_refs` on their homes.
+
+**What it serves** (A5, B2). On O, the adapter answers from the copy:
+- `user where id IN (…)`: `listMembers` and `findFullOrganization`, `BA:plugins/organization/adapter.mjs:221,449`;
+- member → user joins: `findMemberByOrgId`, `findMemberById` with `join: { user: true }`, `adapter.mjs:247-258,270-279`. These go through Ember's `IN` join (`packages/auth/src/adapter.ts:183-217`) or Better Auth's fallback join, and the router sees both (§4.1).
+
+A user read on O by an id that is not in the copy goes to the user's home by tag. In practice that is the session's own user, read with the session.
+
+**`get-full-organization`**, which `useActiveOrganization` calls on every app load (`BA:plugins/organization/client.mjs:52`), therefore runs entirely on O:
+- the org, its members, invitations and teams, and the members' users, from the copy;
+- plus the caller's session from H.
+
+That is **2 DO calls** (1 when H = O), whatever the number of members m and the number of shards N, and never a scatter.
+
+**How the copy is fed.** H is the only writer of a user row, and its journal gives each change a sequence number `hseq`, monotonic per shard.
+1. **A row referencing user U is added on O** (accept-invitation, add-member, SSO provisioning, an invitation by U, a team member). O already holds a fresh snapshot of U, with its `hseq`:
+   - from the session it read (accept, provisioning);
+   - or from a remote read by U's tag, prefetched before the transaction (add-member).
+
+   O writes the copy row and `refAdd(U, O)` in the same transaction as the member row.
+2. **H applies `refAdd`** by adding O to `_ember_auth_refs` and sending O the current user row at once. This covers an update that committed between O's snapshot and the `refAdd`.
+3. **Every later change of U on H** is sent, with its `hseq`, to each shard in `_ember_auth_refs`, through H's outbox (FIFO per target, retried).
+4. **O applies a user row only if U is still referenced on O and the row's `hseq` is higher than the copy's.** Re-deliveries, reorders and the refAdd resend all converge to the newest row.
+5. **The last row referencing U leaves O** (leave, remove-member, org deletion). O deletes the copy row and writes `refDel(U, O)` in the same transaction. A user row from H that arrives after that is dropped by step 4's first test, so **a removed member cannot reappear** (B5).
+
+   A later re-add goes back to step 1. The `refDel` and the new `refAdd` reach H in O's outbox order.
+
+**Staleness.** A profile change on H reaches O's copy within the outbox delay (seconds; longer while O is down). Until then O shows the member's old name, email or image. Access decisions never read the copy: they read the member row (role) and the caller's session, both exact.
+
+**Cost.** One more row write on O per member added and per user update per org of the user (≈ $1 per million). One outbox delivery per user update per org shard.
+
+### 6.4 The membership mirror on H
+
+`_ember_auth_memberships(userId, orgId, orgName, orgSlug, orgLogo, role, teamIds, oseq, PRIMARY KEY (userId, orgId))` on each user's home H.
+
+O writes it through its outbox in the transaction that creates, changes or deletes the member row or the user's team memberships. It sends the same row again when the org's name, slug or logo changes. `oseq` is O's journal sequence, and H keeps the newest.
+
+For a flow that answers the acting user, the row is sent right after the commit, before the answer, so the next request from that client sees it. Those flows are:
 - accept-invitation;
 - create;
 - leave;
 - remove-member, when it acts on oneself.
 
-The outbox re-sends it after a crash. Rows carry `ver`, so applying one twice or out of order converges.
+The outbox also re-sends the row after a crash.
 
-The mirror serves three things:
-- **`/organization/list`** ("my orgs"): H reads its mirror, then does one remote point read per distinct O for the organization rows. That is 1 + (distinct org shards) calls instead of N.
-- **`set-active`**: H checks membership with one remote point read of the member row at O, routed by the org tag. The mirror is not authoritative for access.
-- **Replica routing** (§6.3).
+**What it serves:**
+- **`/organization/list`** ("my orgs"). The plugin's `listOrganizations` reads `member where userId` with `join organization` (`BA:plugins/organization/adapter.mjs:483`). On H the router answers it from the mirror, with the org summary columns: **1 DO call**, local.
+- **`/organization/list-user-teams`** (`listTeamsByUser`, `teamMember where userId`, `adapter.mjs:615`). Also from the mirror: 1 call.
+- **The cascade's target list**, a subset of `_ember_auth_refs` (§6.2).
 
-Another user's membership change (an admin removing a member) reaches that user's mirror within the outbox delay, which is seconds. "My orgs" for that user can be stale for that long. The member row on O, which every access check reads, is exact.
+**What it does not serve:**
+- **`set-active`**. It reads the member row at O, by the org's tag (2 calls). The mirror is not authoritative for access.
+- **#235's authorization** (§10.1).
 
-### 6.3 L3 replicas
+**Staleness.** Another user's membership change (an admin removing a member) reaches that user's mirror within the outbox delay, which is seconds. "My orgs" for that user can be stale for that long. Every access check reads the member row on O, which is exact.
 
-Today the single Auth DO journals the organization, member, invitation, team and teamMember rows and the users that are members, and converts them into replica deliveries to the org's app shard (`packages/runtime/src/auth-replicas.ts:1-15`, the journal triggers at `packages/auth/src/ddl.ts:364-384`).
+### 6.5 L3 replicas
 
-At N > 1:
-- **Org rows** journal on O, and O's converter delivers them to `org:<orgId>` as today.
-- **A member's user row:**
-  - When a member row is added, O's alarm reads the user row from H by tag (a remote point read outside any request) and ships it in the same batch, before the member row. Today's order, where the user row arrives no later than the member, is kept.
-  - When the mirror add arrives, H also sends the user row to the org's app shard.
-  - Every later change of the user row on H goes from H's converter to each org in H's mirror.
-  - Deliveries carry the user row's version, and the replica applier keeps the newest (`packages/server/src/replica.ts`). Both senders therefore converge when they race. Example: an update on H racing the member add on O, while the mirror on H does not yet list the org. H's resend on the mirror add delivers the newest version.
-- **On member delete**, O ships the delete as today.
+Today the single Auth DO journals the organization, member, invitation, team, teamMember and user rows. It turns them into replica deliveries to the org's app shard under the source name `"auth"` (`packages/runtime/src/auth-replicas.ts:1-15`, `auth-outbox.ts:323`; journal triggers at `packages/auth/src/ddl.ts:364-384`).
 
-The replica contract (contracts.md "Auth": which models, which shard, idempotent by version) is unchanged. Delivery is no longer one ordered stream per org: user rows come from H, member rows from O. The applier's per-version rule already makes the order irrelevant for convergence. §20 lists this as a note for contracts.md.
+The applier does not compare row versions. It orders each source by its outbox sequence with a `prev` continuity check, replaces accepted rows unconditionally, and on resync deletes rows the page did not carry (`packages/server/src/replica.ts:299-306,321-334,426-445`). Revision 1 had two senders per org (O for member rows, H for user rows) and assumed per-row versions that do not exist (B5, CodeRabbit r4826898074).
 
-### 6.4 Invitations to an email with no user yet
+**At N > 1 each org's replicas have one source, O.**
+- **A source name per shard.** Each Auth shard drains under `auth:<k>`; N = 1 keeps `auth`. N sources never interleave their sequence numbers in one stream.
+- **One source per org.** Every replica row of org X comes from O alone, in O's commit order:
+  - the organization, member, invitation, team and teamMember rows;
+  - the members' user rows.
+
+  O journals its member-user copy (§6.3) like any other table. A change of user U on H reaches `org:X` as: H updates U, H's outbox delivers to O, O updates its copy, O journals the copy, O's converter delivers to `org:X`.
+- **Resync** of `org:X` from O's snapshot covers every row of the org, users included, since the copy is complete for the org's members. It deletes nothing another source wrote, because there is no other source.
+- **Removal.** On a member delete, O deletes the member row and, when U has no other row on O, the copy row, both in one transaction, and journals both. The "remove `auth:user` when the user has no other membership" rule (`auth-replicas.ts:9`) is evaluated on O, which holds every member row of the org.
+- **Order.** The user row reaches `org:X` before or with the member row, since both are journaled on O and the copy row commits with the member row. That is today's guarantee (freecorps-review on line 416).
+
+The replica contract (contracts.md "Auth": which models, which shard, ordered per source) is unchanged, except for the source name. That is §15 row 14 and §20 item 10.
+
+### 6.6 SSO tenants
+
+An SSO tenant's users are homed **by email**, like everyone else's. Only the org's rows (the provider, members, invitations, teams) live on O. Revision 1 homed them at O, which put a whole tenant on one shard (A8).
+- **SP-initiated sign-in with an email** (`/sign-in/sso` with `email`, the "enter your work email" form) routes by the email (§3.1). The start runs on the user's home (an existing user) or on D(email) (a new user), and reads the provider row from O by its domain through the directory. The callback follows the flow cookie back to that shard. `handleOAuthUserInfo` creates or updates the user and the account locally. The member provisioning on O is a deferred write (§4.2), checked first by a read of the member row at O (prefetched). Better Auth's `assignOrganization…` checks for an existing member before it creates one (`@better-auth/sso/dist/index.mjs:220-230`).
+- **IdP-initiated SAML, and starts by domain or providerId without an email**, run on O, the only shard that can find the provider. They create a new user on O, with a `v` that keeps its email bucket's high bits (§2.3). Those users are tenant-concentrated until the rebalance moves them to their email's shard (§11.3), which `ember auth shards rebalance` does for every misplaced user, not only legacy ones.
+
+**The per-tenant ceiling.** One shard carries a tenant's org endpoints (≈ 2,000 calls/s of the `get-full-organization` kind, §1) and, until the rebalance, the first sign-ins of its IdP-initiated users. Its users' sessions, reconfirmations and `sensitive` checks spread across the shards. #243's morning-burst scenario (thousands of members of one tenant at 9:00) is therefore bound by O only for org-endpoint calls, at ≈ 2,000/s.
+
+### 6.7 Invitations to an email with no user yet
 
 The invitation lives on O with its email. The invitee signs up, homed at its email's shard (D-c3).
-- `/organization/list-user-invitations` is the listed scatter by email (§4.3).
-- `get-invitation`, `accept-invitation` and `reject-invitation` route by the invitation id's tag to O. O checks the invitation's email against the session's user, read at H by tag (one remote read).
+- `/organization/list-user-invitations` is the listed scatter by email (§4.4).
+- `get-invitation`, `accept-invitation` and `reject-invitation` route by the invitation id's tag to O. O checks the invitation's email against the session's user, read from H with the session.
 
 A user who never asks for the list still gets an invitation emailed as a link that carries its id, which routes by tag.
 
 **Cost.** The scatter costs N calls per list. It is a page that lists pending invitations, not a hot path. If an app calls it on every render, a follow-up can add a pointer from the email's directory shard (§19).
 
-### 6.5 Org deletion
+### 6.8 Org deletion
 
-`deleteOrganization` deletes the org's members on O (local). Its outbox sends one mirror delete per member's home, batched per home.
+`deleteOrganization` deletes the org's rows on O, which is local. Its outbox then sends:
+- a mirror delete to each member's home;
+- `refDel` for each user who has no other row on O.
 
-Sessions on other homes whose `activeOrganizationId` names the org keep the dangling id, as today with one DO. Better Auth clears only the caller's session.
+Both are batched per home.
+
+Sessions on other homes whose `activeOrganizationId` names the org keep the dangling id, as today with one DO. Better Auth clears only the caller's session. The `auth_org` cookie of such a session sends its next active-org request to O, which no longer has the org and answers as Better Auth does today.
 
 ## 7. Slice (b) at N > 1
 
@@ -442,7 +758,7 @@ Each Auth shard runs (b) as written (D-c7). This section lists only what crosses
 - Each shard has its own JWT keys. Their `kid` is the tagged `jwks` row id (§2.2), so the Worker's verifier (`packages/auth/src/verify-core.ts`) fetches an unknown `kid` from the shard its tag names, not from a fixed DO.
 - The isolate keeps one key cache per shard it has seen.
 - `EMBER_AUTH_JWKS`, embedded by the CLI, is the union of every shard's published keys.
-- `GET /api/auth/jwks`, which third parties read, is answered by the Worker from the union. The Worker fetches it from all N shards in parallel and caches it like the embedded set (15 min, colo cache).
+- `GET /api/auth/jwks`, which third parties read, is answered by the Worker from the union. The Worker fetches the union from all N shards in parallel and caches it like the embedded set (15 min, colo cache).
 - Each shard's grant key `Kr` has a tagged `kid` too. The Worker checks a grant with its session's shard's `Kr`, taken from that shard's `signingKey()` answer.
 
 ### 7.2 Feed, snapshots, admission, claimsVersion
@@ -450,10 +766,27 @@ Each Auth shard runs (b) as written (D-c7). This section lists only what crosses
 - **Feed.** Each shard's feed holds the rows of its own sessions and users. A session's revocation, a user's change and a grant all live on H, so (b)'s bound B holds per session unchanged.
   - The isolate keeps one snapshot per shard, chosen by the grant's tag.
   - The colo cache keys already name the Auth DO (`…/feed/<instance>/…`, auth-refresh §3.4), so each shard has its own entries.
-- **Isolate memory.** (b) gives one snapshot a window of 16 pages and a spill filter of 2²³ bits (1 MiB) (auth-refresh §3.3). N snapshots of that size could reach 64 × (16 pages + 1 MiB) at N = 64, above the isolate's 128 MB. At N > 1 each shard's window is `max(2, 16 / N)` pages and its filter has `max(2¹⁸, 2²³ / N)` bits. Each shard writes about 1/N of the rows, so the fold rate per row is unchanged and the total isolate memory stays near today's. c4 measures it with a workerd test at N = 16.
+- **Isolate memory** (A12, CodeRabbit r4826898080). (b) gives one snapshot a window of 16 pages, a spill filter of 2²³ bits (1 MiB) and a spill cap of 2²⁰ keys (auth-refresh §3.3). At N > 1, each shard gets:
+  - a window of `max(1, 16 / N)` pages;
+  - a filter of `max(2¹⁷, 2²³ / N)` bits;
+  - a spill cap of `max(2¹⁴, 2²⁰ / N)` keys.
+
+  Each shard writes about 1/N of the rows, so the fold rate per row is unchanged. The ratio of keys to filter bits is today's, so the false-positive share at the cap stays at auth-refresh's 22 %. Revision 1 kept the 2²⁰ cap with a 2¹⁸-bit filter, ≈ 98 % (A12).
+
+  **Worst case, every shard at its window cap:**
+
+  | N | Pages | Pages × ≈ 375 KB | Filters | Total |
+  |---|---|---|---|---|
+  | 1 (today) | 16 | ≈ 6 MB | 1 MiB | ≈ 7 MB |
+  | 16 | 16 | ≈ 6 MB | 1 MiB | ≈ 7 MB |
+  | 64 (the maximum, D-c15) | 64 (the one-page floor) | ≈ 24 MB | 64 × 16 KiB = 1 MiB | ≈ 25 MB |
+
+  Key caches add a few KB per shard. 25 MB is under a fifth of the isolate's 128 MB.
+
+  Revision 1 allowed N up to 4,096, where the floors alone exceed the isolate (CodeRabbit r4826898080), hence D-c15. A burst confined to one shard (one tenant's mass change) overflows that shard's smaller window N times sooner than today's single window. Its grants then fall back to that shard's DO path, which is (b)'s documented degradation, on 1/N of the sessions. c4 measures isolate memory at N = 64 with every window full.
 - **Grant reset (auth-refresh §5.1).** The DO adds `x-ember-grant-reset` when the caller's `s:` or `u:` row lies in its own feed's new range. A remote write (§4.2) lands on another shard's feed. So every remote write answers the feed rows it produced, and the executing shard adds those to its reset check. Example: accept-invitation on O updates the session on H.
 - **Admission** (D-b11, D-b13) runs per (isolate, shard), against each shard's own ceiling. The DO-path capacity grows N times.
-- **`claimsVersion`.** The value is one per app, set in `auth.config.ts`. Each shard records it at its own boot and runs its own rollout, at ≤ 150/s and over `W_k = n_k / 150`. With sessions spread evenly, a bump finishes N times sooner.
+- **`claimsVersion`.** The value is one per app, set in `auth.config.ts`. Each shard records it at its own boot and runs its own rollout, at ≤ 150/s and over `W_k = n_k / 150`. With sessions spread evenly, a bump finishes N times sooner. Each shard's rollout costs that shard 0.38 DO-s/s while it runs (§1).
 - **D-b22's supported scale** becomes ≈ 20M sessions per shard. `beyondSupportedScale` is reported per shard. `GET /api/_ember/auth/status` lists shards with the highest first.
 - **D-b14.** A real gap on one shard (its epoch changes) sends only that shard's sessions to its DO path. A fleet-wide event (an emergency rotation, §7.3) drains in ≈ 7.1 h / N at 10M sessions.
 
@@ -462,8 +795,10 @@ Each Auth shard runs (b) as written (D-c7). This section lists only what crosses
 `rotateJwks` (`worker.ts:377-391`) and the runtime's rotation endpoint fan out to every shard.
 
 - **Normal rotation.** Each shard retires its keys and mints a new one. The CLI rewrites `EMBER_AUTH_JWKS` with the union.
-- **Emergency rotation.** Every shard must confirm `{ emergency: true }`. `deletedKids` is the union. The CLI's `/jwks` check checks the union. One shard that fails to confirm fails the command, which names the shard. Re-running it is safe: a shard that already rotated rotates again, which is an accepted cost in an incident.
-- **Secret rotation (D-b12).** The CLI deletes the old generations only after **every** shard answers a `wrappedUnder` equal to the newest generation. The rotation call wakes each shard, so its boot re-wrap runs (auth-refresh §4.3 step 1). This includes shards that served nobody yet. The answer type carries `{ wrappedUnder, shards: [{ shard, wrappedUnder, deletedKids? }] }`, where the top-level `wrappedUnder` is the oldest across shards.
+- **Emergency rotation.** Every shard must confirm `{ emergency: true }`. `deletedKids` is the union. The CLI's `/jwks` check checks the union. A shard that fails to confirm fails the command, which names the shard. Re-running it is safe: a shard that already rotated rotates again, which is an accepted cost in an incident.
+- **Secret rotation (D-b12).** The CLI deletes the old generations only after **every** shard answers a `wrappedUnder` equal to the newest generation. The rotation call wakes each shard, so its boot re-wrap runs (auth-refresh §4.3 step 1), including on shards that served nobody yet. The answer type carries `{ wrappedUnder, shards: [{ shard, wrappedUnder, deletedKids? }], missingShards? }`. Its top-level `wrappedUnder` is the oldest generation among the shards that answered, or `null` when any shard is missing.
+
+  **A shard that cannot be reached** (freecorps-review on line 466) appears in `missingShards`. The CLI then keeps every old generation, exits non-zero naming the shard, and tells the operator to re-run the command when the shard is back. Old generations are deleted only after a run in which every shard answered. A down shard therefore delays the clean-up and never strands a session.
 
 ## 8. Plugin audit
 
@@ -475,27 +810,28 @@ The classes:
 
 | Plugin | Class | How |
 |---|---|---|
-| `organization` | per shard (by org), directory (slug), fan-out (invitations by email) | §6. Teams and dynamic roles are org rows. `setActiveOrganization` is `updateSession(token)` on H (`BA:plugins/organization/adapter.mjs:404-405`). Accept-invitation's transaction defers `setActiveTeam` (§4.2). |
-| `admin` | per shard, fan-out (listing) | User actions route by `userId` tag. Impersonation creates a session on the target user's H, through the session tag of the admin's own request plus a remote create. `listUsers` and its `total` are the scatter of §9. |
-| `twoFactor` | per shard | Rows on H. The `2fa-<random>` verification row is on H, reached by the route cookie (§3.1). TOTP, OTP and backup codes are local. |
-| `passkey` | per shard, directory (`credentialID`) | Registration is on H by session. Discoverable sign-in follows the route cookie from `generate-authenticate-options` to `verify-authentication`, then a remote read of the credential through the directory. The session create on H is a remote write outside any transaction. `credentialID` is not unique in Better Auth's schema; the directory makes it unique, which WebAuthn's random ids already ensure. |
-| `apiKey` | per shard | Ember injects `customKeyGenerator`, so a key embeds its owner's tag after the app's prefix. Lookup by SHA-256 hash runs on the tag's shard. Legacy keys go to shard 0. The expired-key sweep is local. Org-owned keys (`referenceId` = org) use the org's tag. |
-| `sso` | per shard (by org), directory (`providerId`, domain) | Providers live on O. Start, callback and SAML ACS route by `providerId` through the directory (§3.2). That includes IdP-initiated SAML, whose ACS path names the provider. OIDC and SAML callbacks run `handleOAuthUserInfo` in a transaction with member provisioning; new users are homed at O (B2B co-location), and an existing user elsewhere gets a deferred session write. Domain verification is local to O. |
-| `scim` | **unsupported** | Group mutations and reconcile batches change many users in one transaction (`@better-auth/scim`, batches of 51). Users of one org may live on many homes. Follow-up (§19): SCIM homes provisioned users at O, which makes most batches local. |
-| `oauthProvider` / `oidcProvider` (and `mcp`) | **unsupported** | Authorization codes are hard-coded `generateRandomString(32)`, so they cannot carry a tag. A code is created on the user's shard and redeemed by a client with no route key. A probe on every `/oauth2/token` would cost N calls on a hot path. Opaque access and refresh tokens have generators, but the code does not. Follow-up (§19). |
-| `deviceAuthorization` | **unsupported** | Its rows are shared by two parties, the device (no user) and the approving user. `deviceCode` and `userCode` can be generated with tags, but polling by `deviceCode` and approval by `userCode` from two sessions need a single owner for the pair. Follow-up. |
+| `organization` | per shard (by org), directory (slug), fan-out (invitations by email) | §6: owner rule, member-user copy on O, membership mirror on H, the four cross-shard foreign keys dropped with the outboxed cascade, one replica source per org. Teams and dynamic roles are org rows. `setActiveOrganization` is `updateSession(token)` on H (`BA:plugins/organization/adapter.mjs:404-405`). Accept-invitation defers `setActiveTeam` (§4.2). |
+| `admin` | per shard, fan-out (listing) | User actions route by the `userId` tag. Impersonation creates a session on the target user's H: the request runs on H, and the admin's session is read from its own home. `listUsers` and its `total` are the scatter of §9. |
+| `twoFactor` | per shard | Rows on H. The `2fa-<random>` verification row is on H, reached by the flow cookie (§3.1). TOTP, OTP and backup codes are local. |
+| `passkey` | per shard, directory (`credentialID`) | Registration runs on H by session. Discoverable sign-in starts on the home hint or a random shard (A15) and follows the flow cookie to `verify-authentication`, which reads the credential from its home through the directory. The session is created on H by a remote write outside any transaction. `credentialID` is not unique in Better Auth's schema; the directory makes it unique, which WebAuthn's random ids already ensure. |
+| `apiKey` | per shard | Ember injects `customKeyGenerator`, so a key ends with its owner's tag as a fixed suffix (§2.2). Lookup by SHA-256 hash runs on the tag's shard. Legacy keys go to shard 0. The expired-key sweep is local. An org-owned key carries the org's tag, taken from `organizationId` in the endpoint's body. |
+| `sso` | per shard (users by email), directory (`providerId`, domain), org rows on O | §6.6. SP-initiated starts with an email run on the user's home. IdP-initiated SAML and starts without an email run on O. Member provisioning on O is a deferred write. Domain verification is local to O. |
+| `scim` | **unsupported** | Group mutations and reconcile batches change many users in one transaction (`@better-auth/scim`, batches of 51), and the users of one org may live on many homes. Follow-up (§19). |
+| `oauthProvider` / `oidcProvider` (and `mcp`) | **unsupported** | Authorization codes are hard-coded `generateRandomString(32)`, so they cannot carry a tag. A code is created on the user's shard and redeemed by a client with no route key. A probe on every `/oauth2/token` would cost N calls on a hot path. Follow-up (§19). |
+| `deviceAuthorization` | **unsupported** | Its rows are shared by two parties: the device, which has no user, and the approving user. Polling by `deviceCode` and approval by `userCode` from two sessions need a single owner for the pair. Follow-up. |
+| `oauthProxy`, `oauthPopup` (`BA:plugins/oauth-proxy`, `BA:plugins/oauth-popup`) | **unsupported until audited** | They forward OAuth callbacks between origins (preview deployments, popups) with state Ember has not traced. Refused at N > 1 rather than routed by guess (A-N7). Follow-up (§19). |
 | `magicLink` | per shard, fan-out (legacy tokens) | Sending routes by email to the home. Ember injects `generateToken`, so the link's token carries the home's tag and verification routes by tag. Legacy untagged tokens use the probe until they expire. |
-| `emailOTP` | per shard | The identifier is `${type}-otp-${email}`. Every endpoint routes by email to the same home, so send and check meet. A user created elsewhere between a send and its check makes the check fail as an invalid OTP, and a resend fixes it. |
-| `phoneNumber` | per shard, directory (phone) | The OTP is hard-coded but keyed by phone. Every endpoint routes by phone. Sign-up on verify homes the user at the phone's shard. |
-| `username` | per shard, directory (username) | The username is reserved like an email. Sign-in routes by username. `is-username-available` reads the directory. |
-| `anonymous` | per shard | Users are homed on a random shard, with no directory entry for their generated email (unique by construction). Linking on a later sign-in deletes the anonymous user by tag: a remote write outside any transaction. The app's `onLinkAccount` runs on the sign-in's shard, so its reads of the anonymous user's data are the app's own. |
-| `multiSession` | per shard, scatter by tag | Each `session_token_multi-*` cookie carries its own token and tag. Listing and revoking read or write each one on its shard (§4.3). |
+| `emailOTP` | per shard | The identifier is `${type}-otp-${email}`. Every endpoint routes by email to the same home, so send and check meet. If a user is created elsewhere between a send and its check, the check fails as an invalid OTP, and a resend fixes it. An email change reserves the new email at `/email-otp/change-email`. |
+| `phoneNumber` | per shard, directory (phone) | The OTP is hard-coded but keyed by phone, and every endpoint routes by phone. Sign-up on verify homes the user at the phone's shard and pre-reserves the phone. |
+| `username` | per shard, directory (username) | The username is pre-reserved at sign-up (remote with probability (N−1)/N, §4.2). Sign-in routes by username. `is-username-available` reads the directory and reserves nothing. |
+| `anonymous` | per shard | Users are homed on the home hint or a random shard. Their generated email `anon-<tagged id>@<domain>` is exempt from the directory (§5.1, A17). A custom `generateRandomEmail` is refused at N > 1. Linking on a later sign-in deletes the anonymous user by tag: a remote write outside any transaction, with the cascade of §6.2. |
+| `multiSession` | per shard, scatter by tag | Each `session_token_multi-*` cookie carries its own token and tag. Listing and revoking read or write each one on its shard (§4.4). |
 | `jwt` | per shard | Injected by Ember. Keys and JWKS per §7.1. |
-| `bearer` | per shard | Injected by Ember. The bearer token is the session token, routed by its tag. |
-| `expo` | per shard, fan-out | The trusted-origin and cookie handling is local. The OAuth callback in the system browser lacks the route cookie, so it uses the probe (§3.1 rule 5). |
+| `bearer` | per shard | Injected by Ember. The bearer token is the session token, routed by its tag. A moved user's new token is sent in `set-auth-token` (§11.3). |
+| `expo` | per shard, fan-out | `/expo-authorization-proxy` is probed by `state` and sets the flow cookie in the system browser, so the callback needs no second probe (§3.1, A7). The trusted-origin and cookie handling is local. |
 | `stripe` (`@better-auth/stripe`) | per shard, directory (customer id, subscription id) | Subscriptions take their `referenceId`'s tag (user or org). Webhooks route by customer or subscription id through the directory; the customer id is reserved when the plugin stores it on the user or org. |
-| `siwe` | per shard, directory (wallet) | The nonce identifier is `siwe:<address>:<chainId>`. Both endpoints route by wallet. |
-| `genericOAuth`, social providers, `oneTap`, `idToken` sign-in | per shard, directory (account) | §3.2. The callback runs where its state is. Existing users are reached through the directory (reserve-on-miss, §5.2). |
+| `siwe` | per shard, directory (wallet) | The nonce identifier is `siwe:<address>:<chainId>`. Both endpoints route by wallet; verify pre-reserves the wallet. |
+| `genericOAuth`, social providers, `oneTap`, `idToken` sign-in | per shard, directory (account, email) | §3.2. The callback runs where its state is: the user's home for a returning user with the home hint, a random shard otherwise. Existing users are found through the directory. A new user's email and account key are reserved on demand (§4.2). |
 | `oneTimeToken` | per shard, fan-out | Generated on H. Verification uses the probe. |
 | `customSession`, `haveIBeenPwned`, `captcha`, `openAPI`, `lastLoginMethod`, `additionalFields`, `twoFactor` hooks | per shard | No cross-user state. |
 | Any other plugin id | **unsupported** until audited | Its routes are unknown to `AUTH_ROUTES`. |
@@ -503,14 +839,20 @@ The classes:
 ## 9. Admin and listing
 
 - **`/admin/list-users` and the dashboard's user list** (`packages/runtime/src/admin-api.ts:1035-1038`, `auth/users`). At N > 1 the cursor becomes an opaque vector of per-shard positions, `(createdAt, id)` per shard.
-  - A page asks every shard for `limit` rows after its position and merges them (N calls, ≤ N × limit rows read).
+  - A page asks every shard for `limit` rows after its position and merges them: N calls, ≤ N × limit rows read.
   - Better Auth's offset form (`offset`, `limit`) costs `N × (offset + limit)` rows. Above 10,000 it is refused with a message pointing to the cursor.
   - `total` sums N counts. Each count scans one shard's user table, as the single count does today, with the same total of rows read.
   - A shard that does not answer within 2 s is left out of the page, and the answer lists `missingShards`. The dashboard shows a warning. The admin view alone may be partial.
-- **Search.** An exact email, username or phone routes through the directory (1–2 calls). A substring search scatters (N calls, each a local scan). That is today's total cost, spread over N.
-- **Per-user admin actions** route by the user id's tag (one call).
+  - A user moved by the rebalance (§11.3) is listed by its new shard only. Shard 0 keeps forwarding rows, not users.
+- **Search.** An exact email, username or phone routes through the directory (1–2 calls). A substring search scatters: N calls, each a local scan. That is today's total cost, spread over N.
+- **Per-user admin actions** route by the user id's tag (§3.2).
 - **Data Browser** (`auth:*` tables). It gains a shard picker and shows one shard at a time.
-- **`ember auth shards status`** (c6) lists, per shard: user and session counts, directory entries, pending entries older than the timeout, outbox depth, D-b22's reconfirmation rate, and `beyondSupportedScale`.
+- **`ember auth shards status`** (c6) lists, per shard:
+  - user and session counts;
+  - directory entries, and pending entries older than the timeout;
+  - outbox depth;
+  - D-b22's reconfirmation rate and `beyondSupportedScale`;
+  - the rebalance's progress (§11.3).
 
 **Limits.** An admin page costs N DO calls. At N = 64 and `limit` = 50 that is 64 calls and ≤ 3,200 rows read, under 50 ms of parallel latency on warm shards. Bulk exports scatter the same way and stream per shard.
 
@@ -521,23 +863,34 @@ The classes:
 Both stay implementable.
 
 **Commands (shard → Auth).**
-- **Target.** Each command gets its target Auth shard when it is inserted. The target comes from its `where`: a tagged id, user id, org id or reference id, by tag; a directory key (email, slug), by the directory at delivery. `_ember_auth_commands` gains a `target` column.
-- **Delivery.** The source shard's alarm delivers batches **per target**, in order. `Auth.applyCommands(shard, batch)` dedups on `(source shard, id)` at the target. Commands about one row always go to one Auth shard, so per-row order holds.
-  - **This changes #235.** Its ordering guarantee is per (source shard, target Auth shard), not per source shard. Two commands from one mutation that touch rows on two Auth shards apply independently. One may apply while the other waits for a down shard.
+- **Target, fixed at insert** (B18). `_ember_auth_commands` gains a `target` column, computed when the command is inserted, in the mutation, from the command's own fields:
+  - a tagged id in its `where` (by the owner rule, §4.1), or the placement field of the row it creates (`organizationId` for a member, invitation or team), takes that tag's shard;
+  - a directory key (an email for `user.update where email`, a slug), or a create keyed by one (`user.create({ email })`, `organization.create({ slug })`), takes `D(key)`. That is a pure function of the key, with no lookup at insert.
+- **Delivery and forwarding.**
+  - The source shard's alarm delivers batches **per target**, in order. `Auth.applyCommands(shard, batch)` dedups on `(source shard, id)` at the target.
+  - A create runs on its target: `D(email)` is the natural home of a new user (D-c3), and `D(slug)` becomes the home of an org created by a command, which has no creator.
+  - A keyed update whose holder lives elsewhere is forwarded once by `D(key)` to the home, through D's outbox, keeping the source's dedup key. Commands about one row therefore take one path, and per-row order holds.
+  - **This changes #235.** Its ordering guarantee becomes per (source shard, target Auth shard), not per source shard. Two commands from one mutation that touch rows on two Auth shards apply independently. One may apply while the other waits for a down shard.
+- **Create, then reference** (B18). A mutation that creates a user and then adds it to an org sends the user create to `D(email)` and the member create to O.
+  - The user's id is drawn at insert, tagged with `place("email:" + email)`, so the member create can name it.
+  - O may receive the member create first. O then reads the user by tag from its home (§6.3), finds nothing, and retries the command with backoff for up to 60 s, until the user exists.
+  - After that it fails with `USER_NOT_FOUND` in `onComplete`. #235's contract should state that commands to different targets are not ordered, and that a reference waits a bounded time for its target.
 - **Unroutable commands.** A `where` that is neither tagged nor a directory key (`update user where role = "x"`, `deleteMany member where createdAt < …`) cannot be routed. At N > 1, `ctx.authCommands` throws `CommandNotRoutable` at insert, in the mutation.
   - **Recommendation for #235.** Apply the rule at N = 1 too, at least as a dev-time warning, so an app does not break when it moves to N > 1.
 - **Uniqueness failures** already arrive in `onComplete` in #235's DX contract. A directory conflict is one of them (`USER_ALREADY_EXISTS`, `ORGANIZATION_ALREADY_EXISTS`).
-- **"Rows routed to the calling shard"** is checked on the target:
-  - an org row against its org (local on O);
-  - a user row against the user's memberships, through the mirror on H (§6.2).
-- **`ctx.authAdmin.*`** in actions uses the same routing. Scans are limited to §4.3's listed scatters.
+- **"Rows routed to the calling shard"** is checked on the target, against authoritative rows only (A11):
+  - an org row is checked against its org, locally on O;
+  - a user row commanded from `org:X`'s shard is checked against the member row of (X, user) on X's home O. This is a remote point read by X's tag, made by the target H outside any transaction, before it applies the batch.
+
+  The mirror on H is not used: it can lag a removal by the outbox delay. If O is down, the command waits and retries; it is never authorized from a stale copy.
+- **`ctx.authAdmin.*`** in actions uses the same routing. Scans are limited to §4.4's listed scatters.
 
 **Triggers (Auth → shards).**
 - `session` events come from H's outbox, which already owns that user's ordering.
 - `subscription` events come from the subscription's home: H for a user reference, O for an org reference.
-- `replicate: true` adds the model to O's replica set (§6.3).
+- `replicate: true` adds the model to O's replica set (§6.5).
 
-No change to #235's trigger design beyond "the source is the row's Auth shard".
+No change to #235's trigger design beyond "the source is the row's Auth shard", named `auth:<k>` (§6.5).
 
 ### 10.2 #243: Auth-driven pre-warm of org shards
 
@@ -545,49 +898,119 @@ Pre-warms stay implementable.
 - Session create and `set-active` run on H, which knows `activeOrganizationId` locally and can call `ctx.waitUntil(warm)` as #243 proposes.
 - The refresh path in worker mode is in the Worker, so its pre-warm moves to the Worker minter. That is consistent with auth-refresh's follow-up on #243.
 
-**What changes.** #243's rate limit is "once per minute per Auth DO isolate". With N Auth shards it allows up to N warms per org per minute, because members of one org live on up to N homes. SSO-provisioned members are co-located at O.
+**What changes.** #243's rate limit is "once per minute per Auth DO isolate". With N Auth shards it allows up to N warms per org per minute, because members of one org live on up to N homes. That includes SSO members since they are homed by email (§6.6).
 
 **Recommendation for #243.** Keep the limit in the Worker, per isolate and keyed by org, with a colo-cache marker. Then it is independent of N and of the minter's location. A warm is one DO request (≈ $0.15/M), so N times a small number is still cheap. The recommendation is about keeping the dashboard's "pre-warms per shard" stat meaningful.
 
 ## 11. Changing N
 
-- **A new environment** sets `ember.shards` before its first deploy. N is sticky:
-  - each shard records `(N, its index)` in `_ember_meta` at its first boot and refuses to boot with another (`AuthShardsChanged`);
-  - `ember deploy` refuses a change of `ember.shards` outside the command below.
-- **Existing deployment, N = 1 → N > 1: a manual migration**, opt-in and one-way. It is flagged for the owner (§21 Q4). `ember auth shards enable --shards N`:
-  1. **Preconditions.** The deployed runtime lists the admin feature `auth/shards` (c7), and every (b) slice is deployed. The CLI refuses otherwise. c1's 33-character token acceptance has been in every Worker since c1 shipped, so a rollback of the Worker after step 2 still accepts tagged tokens.
-  2. **Deploy with `ember.shards: N` and `migration: "backfill"`.** Shard 0 keeps every legacy row. New users are homed by D-c3, on any shard including 0.
-     - **Legacy probe.** Until the backfill is done, a directory miss is not trusted: the directory shard also asks shard 0 (`findOne` by the key) before granting. That costs one more DO call per miss, which is per sign-up, not per sign-in.
-  3. **Backfill.** Shard 0's alarm walks its rows holding directory keys in `rowid` order, in batches of 2,000:
-     - users: email, username, phone;
-     - accounts, passkeys, wallets;
-     - organizations: slugs;
-     - SSO providers;
-     - Stripe ids.
+### 11.1 A new environment
 
-     For each key it writes an `adopt(kind, key, home = 0, owner, ver)` row into its outbox, in a transaction. The outbox is FIFO per target, so an adopt is never overtaken by a later release of the same key from shard 0. A change committed before the batch read is read at its new version; one committed after is ordered behind the adopt. The target writes the entry as active. An existing entry for the key held by another home is a uniqueness violation that the legacy probe should have prevented: it is logged (`AuthDirectoryMismatch`) and the backfill stops.
-  4. **Completion.** When the walk reaches the end and the outbox is empty, shard 0 tells each shard `legacyProbe: off`. The CLI reports the time and the numbers.
-- **Numbers (estimates; c7 measures them in the bench envelope).** About 2 keys per user (an email, an account), so 1M users ≈ 2M entries:
-  - 2M rows written ≈ $2 at $1.00/M;
-  - ≈ 1,000 outbox calls of 2,000 keys;
-  - minutes at the alarm's pace.
+A new environment sets `ember.shards` before its first deploy. N is sticky:
+- each shard records `(N, its index, K_place)` in `_ember_meta` at its first boot and refuses to boot with another (`AuthShardsChanged`);
+- `ember deploy` refuses a change of `ember.shards` outside the commands below.
 
-  At 20M users, ≈ 40M entries ≈ $40 and about an hour.
-- **What does not change.**
-  - Legacy users stay on shard 0 for good. Their tokens, ids, JWTs and replicas keep working, and nothing is rewritten.
-  - **Shard 0 keeps the legacy population's load.** The migration relieves only new users' load. Moving legacy users would rewrite their session tokens, which signs them out, and their ids. That is a separate decision (§19).
+**Recommendation:** an app that expects to pass ≈ 50 sign-ins/s at peak, about half the N = 1 knee, should start at N > 1. Starting there costs no migration.
+
+### 11.2 Enable: N = 1 → N > 1 (`ember auth shards enable --shards N`)
+
+The migration is opt-in and one-way. It is flagged for the owner (§21 Q4).
+
+1. **Preconditions.** The CLI refuses unless all of these hold:
+   - The deployed runtime lists the admin feature `auth/shards` (c7), and every (b) slice is deployed.
+   - The app has no custom `advanced.database.generateId` (D-c10). Under `"serial"`, ids are integers, so tagged string ids cannot be added at all. Under `"uuid"` or a function, the app must remove the option first. Legacy rows keep their ids either way (A20).
+   - **No legacy id, session token or API key has the tagged shape** (33 characters starting with `e` and three base-36 characters). Shard 0 scans for them, and the CLI lists any it finds. Default 32-character ids never match; a custom generator's could (B23).
+   - c1's acceptance of 33-character tokens has been in every Worker since c1 shipped, so a rollback of the Worker after step 2 still accepts tagged tokens.
+2. **DDL.** Shard 0 rebuilds `member`, `teamMember`, `invitation` and `ssoProvider` without their user foreign keys (§6.2), through `ddl.ts`'s "foreign keys changed" path (`ddl.ts:213-224`). The cost is one row written per row of those tables. It also builds `_ember_auth_refs`, the member-user copy and the memberships from its own rows: at N = 1 every user is local, so these are local inserts.
+3. **Deploy with `ember.shards: N` and `migration: "backfill"`.** Shard 0 keeps every legacy row. New users are homed by D-c3 on any shard, including 0.
+   - **Legacy probe** (B7). Until the backfill is done, a directory miss is not trusted. D(key) asks shard 0 (`findOne` by the key) before it either **routes** or **grants**:
+     - a key found on shard 0 is routed there (a redirect) or refused (a conflict);
+     - only a key missing on both is treated as free.
+
+     This covers sign-in, reset, OTP and magic-link lookups as well as sign-ups, so a legacy user signs in, resets a password or uses a link at any point of the backfill.
+   - The probe costs one more DO call, on shard 0, per keyed request whose key has no entry yet: ≈ 0.2 ms of shard 0's time per call, and only during the backfill.
+4. **Backfill.** Shard 0's alarm walks its rows holding directory keys in `rowid` order, in batches of 2,000:
+   - users: email, username, phone;
+   - accounts, passkeys, wallets;
+   - organizations: slugs;
+   - SSO providers;
+   - Stripe ids.
+
+   For each key, in one transaction, it writes the binding `(kind, key, owner, bid)` with a fresh random bid, and an `adopt(kind, key, home = 0, owner, bid)` row to its outbox. The outbox is FIFO per target, so an adopt is never overtaken by a later release of the same key from shard 0.
+
+   A target writes the entry as active, unless an entry for the key already names another home. In that case D asks shard 0 `query(kind, key, bid)` before deciding (B16):
+   - **`free`**: the legacy row was deleted, or its key changed, after the batch was read, and a new user took the key legitimately under the legacy probe. The adopt is dropped.
+   - **`held`**: two homes hold the key, which the legacy probe should have prevented. D logs `AuthDirectoryMismatch` and the backfill stops.
+5. **Completion.** When the walk reaches the end and the outbox is empty, shard 0 tells each shard `legacyProbe: off`. The CLI reports the time and the numbers, and recommends the rebalance.
+
+**Numbers** (estimates; c7 measures them in the bench envelope). About 2 keys per user (an email, an account), so 1M users ≈ 2M entries. Corrected for A20:
+
+| Item | 1M users | 20M users |
+|---|---|---|
+| Rows written | ≈ 8M: on the targets, 2M entries; on shard 0, 2M bindings plus 2M outbox inserts and 2M outbox deletes | ≈ 160M |
+| Cost of those rows | ≈ $8 | ≈ $160 |
+| DO calls | ≈ 1,000 batches × up to N targets (16,000 at N = 16) | ≈ 20,000 × N |
+| Time | minutes at the alarm's pace | about an hour |
+
+### 11.3 Rebalance: moving users to their natural shard (`ember auth shards rebalance`)
+
+After the backfill, every legacy user still lives on shard 0. With the backfill alone, an existing app that hit the knee gets relief only for users created afterwards: its morning burst of existing users still lands on shard 0 (A3). The rebalance moves those users, with their sessions, accounts and other user-keyed rows, to `D(email)`. It also moves every user whose home differs from `D(email)` for another reason:
+- OAuth users created on a random shard;
+- IdP-initiated SSO users (§6.6);
+- users whose email changed.
+
+**Ids are kept; session tokens are re-issued.**
+- **A moved user keeps its user id.** JWT `sub`, app data, org members and replicas all name it, so rewriting it is not an option. A legacy user id is untagged, so it keeps routing to shard 0.
+  - Shard 0 keeps one forwarding row per moved user, `_ember_auth_moved(kind = "user", value, shard)`, and answers a request for that id with a redirect to the new home.
+  - The Worker caches the answer per isolate, since in v1 a user moves only once.
+  - The new home records the legacy ids it holds (`_ember_auth_legacy_local`), so its router treats them as local.
+- **Sessions are re-keyed.** Each session gets a new tagged id and a new tagged token on the target T. Shard 0 keeps forwarding rows for the old id and the old token (by hash) until the session's `expiresAt`.
+  - A request with an old token goes to shard 0 (it is legacy), which redirects it to T. T serves it as the new session and answers with the new token: `Set-Cookie` for browsers, Better Auth's `set-auth-token` header for bearer clients.
+  - The client's next request is tagged, so **nobody is signed out** and the forwarding is paid once per session.
+  - A JWT whose `sid` is an old id is forwarded the same way for its `sensitive` checks, until its next refresh. Shard 0's feed writes an `s:` row for every moved session, so (b)'s grant check sends that refresh to the DO path once. The DO path follows the forward to T, which grants the new session.
+- **API keys** of a moved user are moved like sessions. A legacy key keeps working through shard 0's forward by key hash. A new key is tagged.
+
+**The move of one user U from S (shard 0, or any shard) to T = D(email).** S's alarm drives it, and every step is idempotent by a move id.
+1. **Freeze (S, one transaction).** Record `moving(U, T, moveId)`. A trigger on S now refuses every write to U's rows (user, session, account, twoFactor, passkey, apikey, walletAddress) with `AUTH_BUSY`; the client retries after a second. The same transaction reads U's rows as the snapshot.
+2. **Transfer the keys (S → each D(K), outside transactions).** `transfer(K, from (S, b), to (T, b'))` succeeds only if the entry is active as `(S, b)`. It records `next = (T, b')` and grants b' to T. An entry that has moved on refuses, and the move is abandoned and unfrozen.
+3. **Copy (T, one transaction).** `moveIn(moveId, rows, grants)` inserts the rows (re-keying sessions), the bindings `b'`, the legacy-local ids, and a `confirm(b')` per key in T's outbox. Before the transaction, T records the grants as in §5.2. A repeat with the same move id does nothing.
+4. **Flip (each D(K)).** On `confirm(b')`, D swaps the entry to `(T, b')` active and drops `next`. A late `release(S, b)` from before the move no longer matches the binding and is ignored.
+5. **Delete and forward (S, one transaction), once T reports every confirm acknowledged.** S deletes U's rows and bindings and writes the forwarding rows. Its outbox sends `refMoved(U, T)` to each shard in U's `_ember_auth_refs`, so the org tier's copies and mirrors follow the user's new home. Then S clears `moving`.
+
+Between steps 3 and 5 both S and T hold U's rows. S's copy is frozen and only serves reads, and the directory names T from step 4 on. A crash in any step resumes from the recorded move. If T fails, the move is abandoned: `next` is dropped on D, S unfreezes, and T's partial copy, never confirmed, is deleted. The move protocol gets its own model in c8, with these seeded bugs:
+- a write to a frozen user;
+- a flip without a copy;
+- a delete before the flip.
+
+This note does not claim it is checked.
+
+**Numbers** (estimates; c8 measures them in the bench envelope):
+- **Rows written per user**: ≈ 17. About 8 rows are copied to T and deleted on S (the user, 1–2 accounts, ≈ 3 sessions, factors), plus the bindings, 2 entry flips, the forwarding rows and the outbox rows. 10M users ≈ 170M rows ≈ **$170**, once.
+- **DO requests per user**: ≈ 5 (`moveIn`, 2 transfers, 2 confirms). 10M users ≈ 50M ≈ $7.50.
+- **Time.** About 2 ms of S's DO time per user. At 50 % of shard 0's spare budget, ≈ 250 users/s, so 10M users take ≈ 11 h. The command runs at a set rate (`--rate`) and pauses while shard 0's DO time is above a threshold, so it can be run off-peak.
+- **Per request, during and after.** A moved user's first request per session costs one forward (2 DO calls). After that it costs today's single call, on T. Shard 0 keeps one forwarding row per moved user and per live old session (≈ 4 rows per user until the sessions expire, then 1).
+
+**What an existing app gets** (Q1, Q4). After `enable` (one deploy and a backfill: ≈ 1 h at 20M users), new users spread over N shards. After `rebalance` (≈ 11 h at 10M users at half of shard 0's spare budget), every user does, and §1's N-fold ceilings apply to the whole population.
+
+Nobody is signed out, and no id changes. The cost is ≈ $17 per million users, once.
+
+### 11.4 What is not supported
+
 - **One-way.** After the first user is homed on a shard other than 0, going back to N = 1 strands that user. The CLI says so and asks for `--yes`. A deploy with `ember.shards: 1` after that is refused.
-- **N → N' (N > 1).** Refused in v1. The 4,096 virtual buckets leave room for a later split, where a bucket moves by copy, then flip, then fence. That needs its own model and is a follow-up (§19).
+- **N → N' (N > 1).** Refused in v1. The 4,096 virtual buckets and the rebalance's move protocol are the pieces a split needs: moving a bucket is moving its users. A split still needs its own plan for directory entries and org rows, and is a follow-up (§19).
 
 ## 12. Singleton guard (D16)
 
 - **The hot path is unchanged.** A query, mutation, action or subscription on an app shard verifies its JWT in the Worker and calls no Auth shard. The guard tests' hot-path scenarios still expect 0.
-- **The allowlist entries keep their meaning.** `sessionCheck` (session-token verifies and `sensitive` checks) and `jwksFetch` (`packages/runtime/test/singleton-allowlist.ts`, removed by #217) now go to the shard the token's tag names. They are still counted under the `auth` kind (`packages/runtime/src/singletons.ts`).
-- **`jwksFetch` per isolate.** Its count becomes "one per shard seen, at most N". It comes in fact from the embedded union (`EMBER_AUTH_JWKS`) and from unknown tagged `kid`s.
-- **New exact-count scenarios.** c4 adds N = 4 scenarios to `examples/files-auth-jobs/test/singletons.test.ts` with their own exact counts.
-- **New RPCs are counted.** `remote`, `reserve`, `ownsVerification`, `applyDirectory` and the redirect re-sends are counted per operation like every Auth RPC. None of them is on the hot path.
+- **The allowlist entries `sessionCheck` and `jwksFetch`** (`packages/runtime/test/singleton-allowlist.ts:20-29`) are marked `removedBy: "#217"` today. Neither (b) nor (c) removes them (A4):
+  - `sessionCheck` covers session-token verifies and `sensitive` checks. Both stay exact by design: D-b3 keeps `sensitive` on the DO.
+  - `jwksFetch` covers a cold isolate's key fetch, and an isolate with no keys has to fetch them.
+
+  **Decision:** c6 re-labels both as "by design (D-b3); one Auth DO at N = 1, the token's Auth shard at N > 1 (#217 c)", and moves their `removedBy` to that wording. At N > 1 they no longer name a singleton, and they are still counted under the `auth` kind (`packages/runtime/src/singletons.ts`). #250's criterion 1 then reads true only with that exemption, which Q2 states.
+- **`jwksFetch` per isolate.** Its count becomes "one per shard seen, at most N". It comes from the embedded union (`EMBER_AUTH_JWKS`) and from unknown tagged `kid`s.
+- **New exact-count scenarios.** c4 adds N = 4 scenarios to `examples/files-auth-jobs/test/singletons.test.ts`, with their own exact counts.
+- **New RPCs are counted.** `remote`, `reserve`, `cancel`, `ownsVerification`, `applyDirectory`, `transfer`, `moveIn`, the limiter's `consume` and the redirect re-sends are counted per operation, like every Auth RPC. None of them is on the hot path.
 - **`lint:singletons`.** Every Auth stub still comes from `authStub`/`uncountedAuthStub`, which take the shard index. `scripts/check-singletons.ts` needs no change.
-- **No new allowlist entry** (D-c12).
 
 ## 13. Costs
 
@@ -602,38 +1025,66 @@ Prices are Cloudflare's Workers Paid plan as published (re-check at implementati
 | DO SQLite rows written | $1.00/M | 50M |
 | DO SQLite storage | $0.20/GB-month | 5 GB |
 
-| Item | N = 1 | N > 1 |
-|---|---|---|
-| Anything | unchanged | — |
-| An idle shard | — | storage only; a hibernated DO bills no duration |
-| Email sign-up (co-located) | — | +1 row written (the entry): +$1 per 1M sign-ups |
-| Remote create (OAuth/SSO new user homed off its email's shard; change-email; org create off the slug's shard) | — | +2–3 DO requests, +4 rows written (entry, grant, confirm, grant cleanup): ≈ $4.50 per 1M |
-| Sign-in | — | unchanged in the common case. +1 DO call for a user homed off its email's shard. The rate limiter's row is remote with probability (N−1)/N: +2 DO requests ≈ +$0.30 per 1M sign-ins |
-| Token-only link click (probe) | — | N DO requests: $4.80 per 1M clicks at N = 32 |
-| "My orgs" | — | 1 + distinct org shards |
-| Invitations by email | — | N requests per call |
-| Admin user page | — | N requests |
-| **(b)'s feed reads** | ≈ 100/s at the #217 target (auth-refresh §3.4): ≈ 263M requests/month ≈ $39, plus ≈ 329k GB-s ≈ $4 of duration (always awake) | **× N**: every colo reads every shard's head every A/2 once traffic spreads. ≈ $1,400/month at N = 32 |
+At N = 1 nothing changes. Every row below applies only at N > 1.
+
+| Item | Cost at N > 1 |
+|---|---|
+| An idle shard | storage only; a hibernated DO bills no duration |
+| **Rate limiter** (B11, A-N3) | one `consume` RPC per `/api/auth/*` request, remote with probability (N−1)/N: ≈ +$0.15 per 1M auth requests, `/get-session` included. The row read and write exist today; they move. |
+| Email sign-up (co-located) | +2 rows written (the entry, the binding): +$2 per 1M sign-ups |
+| Remote reservation (a remote username at sign-up, an OAuth or SSO new user off its email's shard, change-email, a remote slug) | +2 DO requests (reserve, confirm) and ≈ +9 rows written: the entry, its activation, the tombstone, the grant, its use and its clean-up, the binding, the confirm outbox insert and delete (A-N4). ≈ $9.30 per 1M. |
+| Sign-in | unchanged in the common case. +1 DO call for a user homed off its email's shard, until the rebalance. |
+| OAuth sign-in, returning user (home hint) | unchanged |
+| OAuth sign-in, user homed elsewhere, no hint (B17) | +3–4 DO requests: a directory read, account and user reads, an account-token update and a session create on H. ≈ $0.60 per 1M. |
+| Expo OAuth sign-in (A7, B17) | the proxy's probe: N + 1 DO requests. $2.55 per 1M Expo sign-ins at N = 16. |
+| Token-only link click (probe) | N + 1 DO requests: $4.95 per 1M clicks at N = 32 |
+| Org endpoint naming an org | +1 DO request (the session read from H) with probability (N−1)/N |
+| Active-org request without the `auth_org` cookie (bearer clients) | +1 more (H's redirect) |
+| Member-user copy | +1 row written on O per member added, and per user update per org of the user; one outbox delivery each |
+| Membership mirror | +1 row written on H per membership change and per org rename |
+| User delete | one `userDeleted` delivery per org shard of the user |
+| "My orgs", "my teams" | 1 call, local on H |
+| Invitations by email | N calls per list |
+| Admin user page | N calls |
+| Directory storage | ≈ 2 entries and 2 bindings per user, ≈ 200 B each: ≈ 0.8 GB per 1M users, ≈ $0.16/month |
+| **(b)'s feed reads** | **× N.** Every colo reads every shard's head every A/2 once traffic spreads. At the #217 target that is ≈ 100/s per shard (auth-refresh §3.4): ≈ 263M requests a month ≈ $39, plus ≈ 329k GB-s ≈ $4 of duration, per shard. ≈ $1,400/month at N = 32. |
+| Enable (backfill), once | ≈ $8 per 1M users (§11.2) |
+| Rebalance, once | ≈ $17 per 1M users (§11.3) |
+| Shards in different regions (no `ember.locationHint`, B12) | every cross-shard step above pays an inter-region round trip (≈ 70–150 ms across continents) instead of a few milliseconds. No DO time, since no shard waits inside a transaction (§4.2). Recommended: set the hint. |
 
 **Scale check on the feed reads.** The same target serves 33,000 refreshes/s through the Worker, ≈ 87B Worker requests a month ≈ $26,000. The feed reads at N = 32 are ≈ 5 % of that. They are the main cost of (c) and the reason to keep N as small as the load needs.
 
-Choose N from §1: the sign-in or sign-up burst over ≈ 90/s, the `sensitive` rate over ≈ 2,000/s, and sessions over 20M, per shard. Do not choose it from the session count alone.
+Choose N from §1, per shard:
+- a sign-in or sign-up burst over ≈ 86/s;
+- a `sensitive` rate over ≈ 2,000/s;
+- sessions over 20M.
+
+Do not choose it from the session count alone.
 
 ## 14. Failure analysis
 
 | Failure | Effect | Bound or recovery |
 |---|---|---|
-| One Auth shard down | Its users cannot sign in or pass `sensitive` checks. Their refreshes continue in the Worker until its snapshot ages past A, then fail as (b)'s DO-down case. Keys whose directory entry is on that shard cannot be signed up or looked up. Other shards' users are unaffected, except remote reads into the down shard (`AuthRemoteUnavailable`). | Platform restart. The blast radius is 1/N of users, where it is all users today. |
-| A remote call times out inside a flow | The flow fails with a 500 (§4.2). The local part may be committed (`AuthPartialCommit`). | Each flow's retry is idempotent (§4.2's list). |
-| A crash between grant and commit | A pending entry holds the key. | D's check after 30 s: the home fences and answers free (§5.2). Model-checked. |
-| A lost confirm or release | The entry stays pending, or active for a deleted row. | The outbox re-sends. D's check covers a pending entry. Model-checked. |
+| One Auth shard down | Its users cannot sign in or pass `sensitive` checks. Their refreshes continue in the Worker until its snapshot ages past A, then fail as (b)'s DO-down case. Keys whose directory entry is on that shard cannot be signed up or looked up. Org endpoints of the orgs homed there fail. Other shards' users are unaffected, except remote reads into the down shard (`AuthRemoteUnavailable`). | Platform restart. The blast radius is 1/N of users, where it is all users today. |
+| A remote call fails or times out | Outside a transaction: the flow fails with a 500 and nothing is committed. A deferred write after the commit: `AuthPartialCommit`, with the local part committed. | Each flow's retry is idempotent (§4.2's list). |
+| A transaction re-runs 3 times without settling | `AUTH_BUSY`, nothing committed | The client retries. It can only happen when the data a flow reads keeps changing under it. |
+| A crash between grant and commit | A pending entry holds the key; the grant is recorded. | D's check after 30 s: the home fences and answers free (§5.2). Model-checked. |
+| An abort | The grant is fenced and cancelled at once. | Model-checked, including the abort step itself. |
+| A lost confirm, cancel or release | The entry stays pending, or active for a deleted row. | The outbox re-sends. D's check covers a pending entry. Model-checked. |
+| Cross-shard deadlock | Not possible: no shard awaits another while a transaction is open (§4.2). | c3's assertion and the workerd cross-reservation test. |
 | A forged or stale route cookie | The request reaches a shard without the flow's row, which answers Better Auth's normal invalid-state error. A forged MAC is ignored. | The user restarts the flow. |
 | A misroute bug | The shard refuses (`AuthMisrouted`) and logs both indexes. | A bug, caught by tests. |
 | A redirect loop | `AuthRouteLoop` after one redirect. | A bug: logged. |
-| An outbox lag (mirror, replicas) | "My orgs" of another user, or a replica, is stale for seconds. Access checks read O and are exact. | Outbox retries, as today. |
+| An outbox lag (mirror, member-user copy, cascade, replicas) | "My orgs" of another user, an org's view of a member's profile, a deleted user's member rows, or a replica are stale for seconds, longer while the receiving shard is down. Access checks read O's member rows and H's sessions, which are exact. | Outbox retries, as today. |
+| O down while a user is deleted | The `userDeleted` delivery waits. The org keeps the deleted user's member row, with its copy, until O is back. The user cannot act: its sessions are gone. | Outbox retries. |
+| A shard down during a move | The move waits, with the user frozen on S: its writes answer `AUTH_BUSY` and its reads still work. | The move resumes or is abandoned (§11.3). |
 | Deploy skew: an old Worker and new DOs | An old Worker sends everything to shard 0. A shard refuses requests that are not its own. Shard 0 serves legacy and its own users and refuses the rest with `AuthMisrouted`. | `ember.shards` is a static setting. `sameStaticSettings` holds the deploy until Workers match, as (b) does for `refresh`. Gradual deploys therefore need the CLI's version gate: N > 1 is enabled only by the migration command or at an environment's first deploy. |
-| Rollback after enabling | Users homed on shards other than 0 are stranded. | Refused by the CLI (§11). |
-| A clock skew | Pending timeouts are measured on D's own clock. Fencing makes the timeout a liveness parameter, not a safety one. | Safe at any skew. The model has no clocks. |
+| Rollback after enabling | Users homed on shards other than 0 are stranded. | Refused by the CLI (§11.4). |
+| Clock skew | Pending timeouts and the reserve age are measured on D's own clock, against the home's `sentAt`. Fencing makes both liveness parameters, not safety ones. | Safe at any skew. Live while skew stays under 9 min (§5.2). The model has no clocks. |
+| **Enumeration side channel** (A18) | Sign-in for a user homed off its email's shard makes one more intra-region RPC (≈ 1–5 ms) than for a local user or an unknown email. That could reveal "this email exists and was created by OAuth or SSO, or changed". The difference sits next to the Worker's ≈ 72 ms scrypt, whose own spread is larger. | The rebalance shrinks the set of such users to those created since its last run. c4 measures both distributions and, if they can be told apart, pads the unknown-email path with one dummy call to a random shard. |
+| **Targeted hash flood** (B22) | An attacker who could choose keys of one shard could aim sign-up or sign-in floods at 1/N of the users. | Prevented: placement is keyed (`place`, §2.2), so keys cannot be aimed. The limiter is cluster-wide per key (D-c9). |
+| **Scatter and probe load** (A19) | Probes and scatters hit every shard once per call, so each shard sees their global rate. | They share a ≈ 3,000 cheap calls/s ceiling at any N (§4.4). A mobile app pays one probe per Expo OAuth sign-in. |
+| **Profile-sync bottleneck** (B8) | Sign-ups above ≈ 1,000/s queue in `global:main`'s profile sync while Auth keeps up. | A per-user `shard` for profile sync (D-c16). The deploy warns at N > 1. |
 
 ## 15. Public surface
 
@@ -642,20 +1093,27 @@ Rows marked *behavior* add no name but change what an existing name does. Every 
 | # | Surface | Type / values | Default | What | Slice |
 |---|---|---|---|---|---|
 | 1 | *behavior* `isSessionTokenShape` | — | — | Accepts 32- and 33-character tokens, so a Worker rolled back to c1 still accepts tagged tokens. | c1 |
-| 2 | `ember.shards` in `auth.config.ts` / `emberAuth({ shards })` | power of two, 1 to 4096 | 1 | The number of Auth shards (§2.1). Sticky. | c6 |
-| 3 | *behavior* `defineAuth` at N > 1 | throws | — | Refuses `scim`, `oauthProvider`, `oidcProvider`, `mcp`, `deviceAuthorization`, any unaudited plugin id, and `advanced.database.generateId` (D-c10). | c6 |
-| 4 | *behavior* ids, session tokens, API keys, magic-link tokens and JWT `kid`s at N > 1 | 33-character tagged form | — | Apps that parse ids or tokens must not assume 32 characters. Release note. | c1 (behind the test flag), public with c6 |
-| 5 | `AUTH_BUSY` | Better Auth API error, HTTP 503, `Retry-After: 1` | — | A reservation or remote call that cannot finish (D-c14). | c2 |
-| 6 | *behavior* Better Auth's rate limiter at N > 1 | — | — | One counter per key across shards (D-c9). | c4 |
-| 7 | Route cookie `<cookiePrefix>.auth_route` | HttpOnly, Secure, SameSite=Lax, 10 min | — | Pins a same-browser flow to its shard (§3.1). | c4 |
-| 8 | *behavior* `/api/auth/jwks` and `EMBER_AUTH_JWKS` | — | — | The union of every shard's keys. | c4 |
-| 9 | `EmberAuthHook.rotateKeys` answer, rotation endpoint JSON | `+ shards: Array<{ shard, wrappedUnder, deletedKids? }>`; `wrappedUnder` is the oldest | — | §7.3 | c6 |
-| 10 | `GET /api/_ember/auth/status` | `+ shards: Array<{ shard, sessions, reconfirmRate, beyondSupportedScale, directoryPending, outboxDepth }>` | — | §9 | c6 |
-| 11 | `/api/_ember/auth/users` | opaque cursor; `missingShards?: number[]` | — | §9. The numeric cursor still works at N = 1. | c6 |
-| 12 | `ember auth shards status` | CLI | — | §9 | c6 |
-| 13 | `ember auth shards enable --shards N [--yes]` | CLI, admin feature `auth/shards` | — | The manual migration (§11). | c7 |
-| 14 | *behavior* L3 replica delivery order at N > 1 | — | — | User rows come from H, member rows from O. The applier converges by version (§6.3). contracts.md note. | c5 |
-| 15 | *behavior* `ctx.authCommands` at N > 1 (when #235 lands) | throws `CommandNotRoutable` | — | §10.1 | #235 |
+| 2 | `ember.shards` in `auth.config.ts` / `emberAuth({ shards })` | power of two, 1 to 64 | 1 | The number of Auth shards (§2.1, D-c15). Sticky. | c6 |
+| 3 | `ember.locationHint` | a Cloudflare location hint | none | One location for every Auth shard (D-c17). | c6 |
+| 4 | *behavior* `defineAuth` at N > 1 | throws | — | Refuses `scim`, `oauthProvider`, `oidcProvider`, `mcp`, `deviceAuthorization`, `oauthProxy`, `oauthPopup`, any unaudited plugin id, `advanced.database.generateId` and a custom anonymous `generateRandomEmail` (D-c10). | c6 |
+| 5 | *behavior* ids, session tokens, magic-link tokens and JWT `kid`s at N > 1 | 33-character tagged form | — | Apps that parse ids or tokens must not assume 32 characters. Release note. | c1 (behind the test flag), public with c6 |
+| 6 | *behavior* API keys at N > 1 | `…-e<3 base-36>` suffix | — | §2.2. Release note. | c1, public with c6 |
+| 7 | `AUTH_BUSY` | Better Auth API error, HTTP 503, `Retry-After: 1` | — | D-c14: a reservation or remote call that cannot finish, retries exhausted on `stale`, a user being moved | c2 |
+| 8 | *behavior* Better Auth's rate limiter at N > 1 | — | — | One counter per key across shards (D-c9). | c4 |
+| 9 | Cookies `<cookiePrefix>.auth_route`, `.auth_home`, `.auth_org` | HttpOnly, Secure, SameSite=Lax; 10 min / the session's lifetime / the session's lifetime | — | §3.1 rule 4 | c4 (route, home), c5 (org) |
+| 10 | *behavior* `/api/auth/jwks` and `EMBER_AUTH_JWKS` | — | — | The union of every shard's keys. | c4 |
+| 11 | Secret binding `EMBER_AUTH_PLACE_KEY` | 32 bytes, set by the CLI | — | The placement key (§2.2). Never rotated. | c6 |
+| 12 | `EmberAuthHook.rotateKeys` answer, rotation endpoint JSON | `+ shards: Array<{ shard, wrappedUnder, deletedKids? }>`, `missingShards?`; `wrappedUnder` is the oldest, or `null` | — | §7.3 | c6 |
+| 13 | `GET /api/_ember/auth/status` | `+ shards: Array<{ shard, sessions, reconfirmRate, beyondSupportedScale, directoryPending, outboxDepth, moved }>` | — | §9 | c6 |
+| 14 | `/api/_ember/auth/users` | opaque cursor; `missingShards?: number[]` | — | §9. The numeric cursor still works at N = 1. | c6 |
+| 15 | `ember auth shards status` | CLI | — | §9 | c6 |
+| 16 | *behavior* L3 replica source names at N > 1 | `auth:<k>` | `auth` at N = 1 | One source per org, its home O (§6.5). contracts.md note. | c5 |
+| 17 | *behavior* DDL at N > 1 | the four org-tier user foreign keys omitted | — | §6.2. Cascade by outbox. | c5 |
+| 18 | *behavior* `ember deploy` at N > 1 | warning | — | Profile sync left on `global:main` (D-c16). | c6 |
+| 19 | `ember auth shards enable --shards N [--yes]` | CLI, admin feature `auth/shards` | — | §11.2 | c7 |
+| 20 | `ember auth shards rebalance [--rate R]` | CLI | — | §11.3 | c8 |
+| 21 | *behavior* re-issued session tokens for moved users | `Set-Cookie`, `set-auth-token` | — | §11.3. Clients that pin a session token outside Better Auth's client must accept a new one. | c8 |
+| 22 | *behavior* `ctx.authCommands` at N > 1 (when #235 lands) | throws `CommandNotRoutable` | — | §10.1 | #235 |
 
 ## 16. PLAN decisions changed
 
@@ -663,30 +1121,37 @@ Each change lands with the slice that makes it true. This PR adds only a pointer
 
 | Where | Today | Change | Slice |
 |---|---|---|---|
-| D8 | "first-party Better Auth running in a dedicated `Auth` DO" | "… in the `Auth` DO, optionally N Auth shards keyed by the user's home (`ember.shards`, [`auth-sharding.md`](design/auth-sharding.md))" | c6 |
-| D16 and §5 (line 175) | "`global:main`, `System` and `Auth` are single DOs" | "… `System` and `Auth` (one DO, or the token's Auth shard when `ember.shards` > 1) …". The JWKS fetch count becomes "per Auth shard seen". | c6 |
+| D8 | "first-party Better Auth running in a dedicated `Auth` DO" | "… in the `Auth` DO, optionally N ≤ 64 Auth shards keyed by the user's home (`ember.shards`, [`auth-sharding.md`](design/auth-sharding.md))" | c6 |
+| D16 and §5 (line 175) | "`global:main`, `System` and `Auth` are single DOs" | "… `System` and `Auth` (one DO, or the token's Auth shard when `ember.shards` > 1) …". The JWKS fetch count becomes "per Auth shard seen". The allowlist's `sessionCheck` and `jwksFetch` become "by design" (§12). | c6 |
 | §9 Design, "strong uniqueness on email and slug" | from the single DO's SQL `UNIQUE` | "… by SQL `UNIQUE` at N = 1, and by the uniqueness directory (§5 of the note) at N > 1" | c2 (text), c6 (public) |
 | §9, rate limiter | per DO | "one counter per key across Auth shards" | c4 |
-| §9 measured ceilings | single DO | adds the knee of §1 and "scales with `ember.shards`" once #283 or c6's bench measures it | c6 |
+| §9 measured ceilings | single DO | adds the knee of §1 and "scales with `ember.shards`" once c6's bench measures it | c6 |
+| §22 L3 | one source `auth` | "one source per Auth shard, `auth:<k>`; an org's rows all come from its home" | c5 |
 | D4 | fixed classes | unchanged: Auth shards are instances of `Auth` | — |
 
 ## 17. Slice plan
 
 Each slice is ≤ ~1,500 non-test lines (tests, models and docs excluded) and leaves `main` releasable. Nothing is reachable at N > 1 before c6 exposes `ember.shards`. Until then N > 1 exists only behind the internal `EmberAuthSettings.testShards` flag, as (b) did with its test flag.
 
-N = 1 stays the default after c6. No slice flips a default. Estimates are against code of the same kind: `adapter.ts`, `worker.ts`, `lazy.ts`, `ddl.ts` (428 lines), `auth-outbox.ts` (509), `auth-replicas.ts`.
+N = 1 stays the default after c6, and no slice flips a default. Estimates are against code of the same kind: `adapter.ts`, `worker.ts`, `lazy.ts`, `ddl.ts` (428 lines), `auth-outbox.ts` (509), `auth-replicas.ts`. c4 builds per-shard (b) on (b)'s code, which is not merged yet, so its estimate carries (b)'s uncertainty (A21).
 
 | Slice | Ships | Always on (why compatible) | Lines |
 |---|---|---|---|
-| **c1. Layout and tags** | `ember-auth` `routing.ts` (tag, `shardOf`, `bucketOf` over 4096, `AUTH_ROUTES` skeleton); shard-aware `authStub`; shard index self-check; ALS placement and the tagged `generateId`, session-token hook, `kid`, `customKeyGenerator`, magic-link `generateToken`; `testShards` flag | `isSessionTokenShape` accepts 33 (row 1). Everything else only under the flag. | ~900 (routing helpers 150, stubs 80, self-check 60, placement and generators 350, hooks 120, flag and settings 140) |
-| **c2. Directory and reservation** | `_ember_auth_dir`, `_ember_auth_req_grants` and the commit triggers; `reserve`/`grant`/`confirm`/`release`/`query` RPCs; confirm, release and query in the outbox and alarm; the co-located path; reserve-on-miss; the daily audit sample; `AUTH_BUSY`; the model moved from `docs/spikes` into `packages/auth/test/directory-model/` | DDL only under the flag | ~1,300 (DDL and triggers 300, RPCs 350, outbox and alarm 300, co-located path 150, reserve-on-miss 100, audit 60, error mapping 40) |
-| **c3. Adapter router and R-remote** | where-clause classification; `Auth.remote`; deferred post-commit writes; feed rows from remote writes into the reset check; listed scatters; `AuthNotRoutable`/`AuthPartialCommit`/`AuthRemoteUnavailable`; hook locality for profile sync | only under the flag | ~1,200 (classifier 350, remote RPC 250, deferral 200, reset rows 80, scatters 200, hooks 120) |
-| **c4. Worker routing and per-shard (b)** | the full `AUTH_ROUTES`; the redirect with body buffering; `credentialHash` redirect; route cookie; probe; routed rate-limit storage; per-shard snapshots, keys, admission and colo keys; window and filter scaling; JWKS union and tagged-`kid` fetch; singleton scenarios at N = 4 | only under the flag | ~1,400 (routes table 350, redirect and probe 250, route cookie 100, limiter 120, per-shard (b) state 350, JWKS 130, scaling 100) |
-| **c5. Org tier and replicas** | org placement; membership mirror and its outbox; `list`, `set-active`, accept-invitation deferral; invitations scatter; L3 converter on O with the user row read; H's mirror-driven user deliveries; org deletion fan-out | only under the flag | ~900 (placement 80, mirror 250, endpoints 200, replicas 300, deletion 70) |
-| **c6. Public option, admin, key ops** | `ember.shards` and its checks; `defineAuth` refusals; admin listing merge and cursor; dashboard shard picker and warning; rotation fan-out with per-shard answers; status per shard; `ember auth shards status`; contracts.md "Auth" and "Dashboard"; PLAN D8, D16, §9 edits | the public option, default 1. At 1, every path is today's (tests assert byte-identical DDL and tokens at N = 1). | ~1,000 (option and refusals 150, admin merge 250, dashboard 200, rotation fan-out 200, status and CLI 200) |
-| **c7. Migration N = 1 → N** | `ember auth shards enable`; `auth/shards` admin feature; legacy probe; backfill walker with `adopt`; completion; the CLI's one-way guard; the model extended with `adopt` and the legacy probe | the command is new | ~800 (CLI 250, probe 100, walker and adopt 300, completion and guard 150) |
+| **c1. Layout and tags** | `routing.ts` (tag, `shardOf`, keyed `place`, `AUTH_ROUTES` skeleton); shard-aware `authStub` with the location hint; shard index self-check; ALS placement and the tagged `generateId`; the session hook (id and token); `kid`; API-key suffix; magic-link `generateToken`; `testShards` flag | `isSessionTokenShape` accepts 33 (row 1). Everything else only under the flag. | ~950 (routing helpers and `place` 250, stubs and hint 100, self-check 60, placement and generators 300, hooks 100, flag and settings 140) |
+| **c2. Directory and reservation** | `_ember_auth_dir`, tombstones, grants, bindings and the commit triggers; `reserve`/`grant`/`confirm`/`cancel`/`release`/`query` RPCs with the message age; confirm, cancel, release and query in the outbox and alarm; the co-located path; fence-and-cancel on abort and at request end; the daily audit sample; `AUTH_BUSY`; the model moved from `docs/spikes` into `packages/auth/test/directory-model/` | DDL only under the flag | ~1,300 (DDL and triggers 350, RPCs 350, outbox and alarm 250, co-located path 150, abort and request end 100, audit 60, errors 40) |
+| **c3. Adapter router and R-remote** | the owner rule and the clause classifier (`IN` split, join path); `Auth.remote`; the prefetch-and-retry transaction wrapper with pre-reservation; deferred post-commit writes; feed rows from remote writes into the reset check; the no-RPC-in-transaction assertion; hook locality; `AuthNotRoutable`, `AuthPartialCommit`, `AuthRemoteUnavailable` | only under the flag | ~1,400 (classifier and owner rule 400, remote RPC 250, wrapper and pre-reservation 350, deferral 150, reset rows 80, hooks and errors 170) |
+| **c4. Worker routing and per-shard (b)** | the full `AUTH_ROUTES` (Expo proxy included); the redirect with body buffering; `credentialHash`'s `{ home }`; route and home cookies; the probe; routed `consume`; per-shard snapshots, keys, admission and colo keys; window, filter and spill scaling; the JWKS union and tagged-`kid` fetch; singleton scenarios at N = 4 | only under the flag | ~1,500 (routes table 400, redirect and probe 250, cookies 130, limiter 120, per-shard (b) state 350, JWKS 130, scaling 120) |
+| **c5. Org tier** | FK omission at N > 1; `_ember_auth_refs` and the `userDeleted` cascade; the member-user copy and its feed (`refAdd`, `refDel`, `hseq`); the membership mirror with org summaries and the rewritten reads; org endpoints (session read from H, the `auth_org` cookie, accept-invitation deferral); single-source replicas and `auth:<k>` source names; SSO homed by email; invitation scatter; org deletion | only under the flag | ~1,500 (DDL 60, refs and cascade 250, copy and feed 330, mirror and rewrites 230, replicas 220, SSO routing 100, endpoints 150, scatter and deletion 160) |
+| **c6. Public option, admin, key ops** | `ember.shards`, `ember.locationHint`, `EMBER_AUTH_PLACE_KEY` and their checks; `defineAuth` refusals; admin listing merge and cursor; dashboard shard picker and warning; rotation fan-out with per-shard answers and `missingShards`; status per shard; `ember auth shards status`; the profile-sync warning; allowlist re-label; contracts.md "Auth" and "Dashboard"; PLAN D8, D16, §9, §22 edits | the public option, default 1. At 1, every path is today's (tests assert byte-identical DDL and tokens at N = 1). | ~1,100 (options and refusals 200, admin merge 300, dashboard 200, rotation fan-out 200, status and CLI 200) |
+| **c7. Enable (N = 1 → N)** | `ember auth shards enable`; `auth/shards` admin feature; precondition scan; FK rebuild on shard 0 and the org-tier tables from its own rows; the legacy probe for routing and grants; backfill walker with bindings and `adopt`, and the adopt check of B16; completion; the CLI's one-way guard; the model extended with `adopt` and the legacy probe | the command is new | ~950 (CLI 250, preconditions 100, DDL and org tables 100, probe 150, walker and adopt 250, completion and guard 100) |
+| **c8. Rebalance** | `ember auth shards rebalance`; freeze, transfer, `moveIn`, flip and delete-and-forward; shard 0's forwarding rows and the Worker's cache; session re-keying and token re-issue (`Set-Cookie`, `set-auth-token`); `refMoved` for the org tier; rate and pause; the move model | the command is new | ~1,100 (move protocol 550, forwarding and re-issue 250, org-tier follow 100, CLI with rate and pause 200) |
 
-Total ≈ 7,500 non-test lines.
+Total ≈ **9,800** non-test lines over 8 PRs. Revision 1 said ≈ 7,500 here and ≈ 7,000 in D-c13 (A-N2, B10). The ≈ 2,300 added lines are:
+- the org tier's foreign keys, cascade and member-user copy;
+- the prefetch-and-retry wrapper;
+- the Expo proxy;
+- the bindings;
+- the rebalance.
 
 ## 18. Test plan
 
@@ -694,53 +1159,160 @@ Remote runs stay inside the bench envelope (≤ ~1M rows). Anything larger is a 
 
 | Slice | Node | workerd | Model | Bench |
 |---|---|---|---|---|
-| c1 | tag round-trips; `shardOf` for legacy, tagged and malformed values; `bucketOf(·, 4096) mod N = bucketOf(·, N)` for every power of two; generators under the ALS scope and outside it; N = 1 tokens and ids byte-identical to today | 33-character tokens verify in `lookupSession`; a misrouted request is refused; the flag off gives today's DDL | — | — |
-| c2 | the protocol over N in-process shards on `node:sqlite` with a fault-injecting transport (loss, duplicate, crash, delay): every Better Auth flow that creates a unique key, two racers per key, U1 and U2 asserted after each step; a commit without a grant refused by the trigger | N = 4 real Auth DOs: concurrent sign-ups for one email (1 winner); a crash between grant and commit (`ctx.abort`), the entry cleared by D's check; the outbox re-sending a confirm | `reservation-model.ts` at the bounds of §5.4, plus multi-key creates (slug and domain) as a third scenario, in CI's `auth` row; a symmetry or partial-order reduction to close §5.4's unchecked remote bounds | — |
-| c3 | Better Auth's adapter suite (460 tests) at N = 1 unchanged, and through the router at N = 2 for the routable tests; `AuthNotRoutable` for each unlisted scan; accept-invitation and SSO deferral with an injected failure | the OAuth callback on X with a user on H; the grant reset after a remote write | — | — |
-| c4 | the routing table against Better Auth's endpoint list (a test fails on an unrouted endpoint of an audited plugin); probe ownership with plain, hashed and custom `storeIdentifier` | every endpoint of §3.2 end to end at N = 4 (`examples/files-auth-jobs` with `testShards: 4`); singleton exact counts at N = 4; isolate memory at N = 16 | — | local Miniflare (`docs/spikes/local-bench`): sign-up and sign-in rate at N = 1 vs 4, with the limiter on |
-| c5 | mirror convergence under reordered and duplicated deliveries; replica delivery from O and H racing | org create, invite to a new email, sign-up, accept and list at N = 4; replicas reach `org:<id>` with the user row before or with the member row | — | — |
+| c1 | tag round-trips; `shardOf` for legacy, tagged and malformed values; `place(·) mod N` consistent for every power of two ≤ 64; generators under the ALS scope and outside it; the session hook sets id and token; a test that fails when Better Auth adds a `generateId` call outside the adapter; N = 1 tokens and ids byte-identical to today | 33-character tokens verify in `lookupSession`; a misrouted request is refused; the flag off gives today's DDL | — | — |
+| c2 | the protocol over N in-process shards on `node:sqlite` with a fault-injecting transport (loss, duplicate, crash, delay, abort): every Better Auth flow that creates a unique key, two racers per key, U1 and U2 asserted after each step; a commit without its own grant refused by the trigger; a profile update leaves the binding alone | N = 4 real Auth DOs: concurrent sign-ups for one email (1 winner); an abort releases at once; a crash between grant and commit (`ctx.abort`), the entry cleared by D's check; the outbox re-sending a confirm | `reservation-model.ts` at §5.4's jobs in CI's `auth` row; multi-key creates as a third scenario; the unchecked bounds with partial-order reduction | — |
+| c3 | Better Auth's adapter suite (460 tests) unchanged at N = 1, and at N = 2 through the router for the routable tests; the owner rule for every composite clause Better Auth issues; `AuthNotRoutable` for each unlisted scan; a re-run of every audited transaction (no duplicated after-commit hook); accept-invitation and SSO deferral with an injected failure | the OAuth callback on X with a user on H; the grant reset after a remote write; **two shards reserving on each other under load, no stall** | — | — |
+| c4 | the routing table against Better Auth's endpoint list (a test fails on an unrouted endpoint of an audited plugin, `/expo-authorization-proxy` included); probe ownership with plain, hashed and custom `storeIdentifier` | every endpoint of §3.2 end to end at N = 4 (`examples/files-auth-jobs` with `testShards: 4`); Expo OAuth through the proxy; singleton exact counts at N = 4; isolate memory at N = 64 with full windows | — | local Miniflare (`docs/spikes/local-bench`): sign-up, sign-in and `sensitive` rates at N = 1, 4 and 16, with the limiter on |
+| c5 | copy and mirror convergence under reordered and duplicated deliveries; refAdd/refDel races; the removed-member-does-not-reappear case; the cascade after a user delete with O down | org create, invite to a new email, sign-up, accept, list and `get-full-organization` at N = 4 (2 DO calls, asserted); replicas reach `org:<id>` from O only, with the user row before or with the member row; delete a member user | — | — |
 | c6 | `defineAuth` refusals; cursor merge with ties on `createdAt`; `missingShards` | rotation fan-out (normal, emergency, secret) with one shard failing; dashboard browser test with the shard picker | — | remote, in the envelope: N = 8 with 1M users and a sign-in burst, against N = 1 on the same data; the `sensitive` rate per shard |
-| c7 | backfill ordering against concurrent email changes and deletes on shard 0 | enable on a populated N = 1 deployment (10k users); legacy and new users sign in; legacy tokens keep working | the model extended with an initial row and no entry, `adopt` and the legacy probe, with seeded bugs (adopt overtaking a release, a probe skipped) | remote, in the envelope: backfill of 1M users, time and rows written |
+| c7 | the precondition scan; backfill ordering against concurrent email changes and deletes on shard 0; the B16 interleaving | enable on a populated N = 1 deployment (10k users); legacy users sign in and reset passwords **during** the backfill; legacy and new users sign in after it; legacy tokens keep working | the model extended with an initial row and no entry, `adopt`, the adopt check and the legacy probe, with seeded bugs (adopt overtaking a release, a probe skipped on routing) | remote, in the envelope: backfill of 1M users, time and rows written |
+| c8 | the move steps with crashes between each; forwarding and re-issue for cookie and bearer clients; a JWT with an old `sid` | rebalance 10k legacy users while they sign in; nobody is signed out; the org tier follows | the move model: one user, S, T and two directory shards, with loss, duplicate and crash, and seeded bugs (a write to a frozen user, a flip without a copy, a delete before the flip) | remote, in the envelope: rebalance of 1M users at a set rate, time, rows written and shard 0's load |
 
-Beyond the envelope (10M users, a 10k/s sign-up burst at N = 64, the real-gap drain at N = 32) the runs are proposals for #283, not part of any slice.
+Beyond the envelope (10M users, N = 64 at its ceiling, the real-gap drain at N = 32, a 10M-user rebalance) the runs are proposals for #283, not part of any slice.
 
 ## 19. Out of scope and follow-ups
 
-- **SCIM at N > 1.** Home provisioned users at O, so an org's SCIM batches are local, with a cross-shard path for users who joined elsewhere.
+- **SCIM at N > 1.** Its batches change many users in one transaction, whose homes are spread by email. A SCIM design needs per-user steps or per-home batches.
 - **`oauthProvider` / `oidcProvider` / `mcp`.** They need a tagged authorization code. That means an upstream option for the code generator, or a code-to-shard pointer written by the issuing shard.
 - **`deviceAuthorization`.** A single owner for the device/user pair.
-- **Moving legacy users off shard 0.** It rewrites session tokens (a sign-out) and ids, so it needs its own decision.
-- **Resharding N → N'.** Bucket moves with a copy, then flip, then fence protocol, and its own model.
+- **`oauthProxy`, `oauthPopup`.** An audit of their cross-origin state.
+- **Resharding N → N'.** Bucket moves with the rebalance's move protocol, plus a plan for directory entries and org rows.
 - **App-declared routes for unaudited plugins** (`ember.authRoutes`), the escape hatch for D-c10's refusal.
 - **An email-keyed pointer for invitations,** if the invitations scatter shows up in profiles.
 - **A secondary index for substring search over users at scale.**
+- **A per-user default for profile sync at N > 1** (D-c16 warns today; Q10).
 
-## 20. Tensions found in #217, #235, #243 and auth-refresh.md
+## 20. Tensions found in #217, #235, #243, #250 and auth-refresh.md
 
 1. **D-b22 budgets the whole DO for refresh work.** It gives the ≈ 390/s ceiling to reconfirmations (240/s) plus a rollout (150/s). That leaves nothing for sign-ins, `sensitive` checks, feed reads or the limiter on the same DO. Its "≈ 20M supported" therefore holds only with near-zero sign-in traffic. §1 states the combined budget. Suggested fix: auth-refresh's D-b22 text should say that its budget excludes sign-ins and `sensitive` checks.
 2. **auth-refresh §4.3 assumes one DO.** Secret-rotation confirmation (`wrappedUnder`) and the emergency rotation do. At N > 1 they must fan out and confirm every shard (§7.3).
 3. **auth-refresh §5.1's grant reset reads only the executing DO's feed.** A write that lands on another shard is invisible to it. Remote writes must return their feed rows (§7.2).
-4. **auth-refresh §3.3's window and filter are per DO.** 16 pages and 1 MiB per snapshot do not scale to N snapshots per isolate. They must be divided by N (§7.2).
+4. **auth-refresh §3.3's window, filter and spill cap are per DO.** 16 pages and 1 MiB per snapshot do not scale to N snapshots per isolate. They are divided by N, and N is capped at 64 (§7.2).
 5. **#217 (option 3) proposes `auth:<hash(userId) % N>` with the directory as "a separate DO set".**
-   - `hash(userId)` cannot route a sign-in, a sign-up or a reset by email: the user id is unknown until the user is found. Even with a directory, every sign-in would then pay a directory call before reaching the user's shard.
+   - `hash(userId)` cannot route a sign-in, a sign-up or a reset by email: the user id is unknown until the user is found. Even with a directory, every sign-in would pay a directory call before reaching the user's shard.
    - This note places a new user at its email's directory shard (D-c3) and tags its ids. A sign-up then commits the entry and the user in one local transaction, and a sign-in makes today's two calls.
    - A separate directory DO set would be a new DO class (PLAN D4), and every sign-up would cross DOs.
-6. **#235's ordering and dedup are per source shard.** At N > 1 they become per (source shard, target Auth shard). A non-routable `where` must be refused (`CommandNotRoutable`). Recommended at N = 1 too, as a warning (§10.1).
+6. **#235's ordering and dedup are per source shard.** At N > 1 they become per (source shard, target Auth shard). A non-routable `where` must be refused (`CommandNotRoutable`), and creates need a target rule (§10.1). Recommended at N = 1 too, as a warning.
 7. **#243's "once per minute per Auth DO isolate"** becomes up to N per org per minute. Moving the limit to the Worker, which auth-refresh's follow-up already does for the refresh path, makes it independent of N (§10.2).
 8. **PLAN §9's "strong uniqueness on email and slug"** comes from one DO's SQL and does not survive sharding by itself (§5).
 9. **PLAN D16 and §5 call `Auth` a single DO** (§16).
-10. **The L3 replica contract** implies one ordered stream per org from one DO. At N > 1 user rows and member rows come from two sources. Convergence holds by version, but contracts.md should say so (§6.3).
+10. **The L3 replica pipeline has one source name, `auth`, and orders by source sequence** (`auth-outbox.ts:323`, `replica.ts:426-445`). At N > 1 it needs a source per shard and a single source per org (§6.5). contracts.md should say so.
+11. **#250's exit criterion** ("Auth throughput … scales with the number of auth shards, re-measured and published") needs (c). The allowlist's `removedBy: "#217"` on `sessionCheck` and `jwksFetch` cannot be met by (b) or (c), since both calls stay by design (§12). Q2.
+12. **Profile sync's default target is the singleton `global:main`** (`auth-outbox.ts:33,193`). Sign-up throughput past ≈ 1,000/s needs a per-user target, whatever Auth does (§1, D-c16).
 
 ## 21. Decisions for the owner
 
 | # | Question | Recommendation | Reason |
 |---|---|---|---|
-| Q1 | **Go or no-go** on this design. | **Go on the design. No-go on implementing now.** Implement after #283 measures the N = 1 ceilings with (b) and the limiter on. | The knee (§1) is an estimate. If #283 confirms ≈ 90 sign-ins/s at 10M sessions, (c) is needed for apps with morning bursts above that; if it lands well above, (c) can wait. |
-| Q2 | **Epic.** In #250 or a later one? | **A later epic** ("Hyperscale 1: sharded Auth"), with #283 as its first item. | #250's goal is "no singleton on the hot path", and (b) already meets it: after (b) the hot path calls no Auth DO. (c) raises the ceiling of non-hot paths (sign-in, `sensitive`), a different goal with ~7,500 lines. |
-| Q3 | **PLAN changes** (§16): D8, D16 and §5, §9 uniqueness, §9 rate limiter, §9 ceilings. | Accept, each landing with its slice. | Each change only describes what the slice makes true. D4 is unchanged. |
-| Q4 | **Manual migration** for existing deployments, N = 1 → N > 1 (§11): one-way, legacy users stay on shard 0, backfill. | Accept as opt-in and one-way. Document that shard 0 keeps the legacy load. | Moving users would sign every user out. Pinning keeps tokens valid at zero cost, and new users get the capacity. |
-| Q5 | **N → N' refused** in v1. | Accept. | Virtual buckets keep the option. A split needs its own model and is not needed until an app outgrows its N. |
-| Q6 | **Plugins refused at N > 1** (D-c10): SCIM, `oauthProvider`/`oidcProvider`/`mcp`, `deviceAuthorization`, unaudited ids, a custom `generateId`. | Accept, with the follow-ups in §19. | A clear refusal at config time beats a runtime failure. N = 1 is unaffected. |
-| Q7 | **Public API beyond #217**: `ember.shards`, `AUTH_BUSY`, the route cookie, `ember auth shards status|enable`, per-shard fields in the status, rotation and users endpoints (§15). | Accept. Keep `ember.authRoutes` out of v1. | Each is needed to run, migrate or observe N > 1. The escape hatch for unaudited plugins can wait for a user who needs one. |
+| Q1 | **Go or no-go** on this design, and what an existing app gets. | **Go.** Under Q2's option (i), implementation starts right after #283 measures the N = 1 ceilings with (b) and the limiter on. An existing app gets, in order:<br>• `enable`: new users spread over N shards, after a backfill of ≈ 1 h at 20M users;<br>• `rebalance`: every user spreads, ≈ 11 h at 10M users at half of shard 0's spare capacity.<br>Nobody is signed out, no id changes, and the one-off cost is ≈ $25 per million users. After both, §1's N-fold ceilings hold for the whole population. | The #217 target's peak (≈ 46–93 sign-ins/s) sits at the estimated N = 1 knee (≈ 86/s). Revision 1 left existing users on shard 0, so it gave the apps most likely to hit the knee no relief (A3); the rebalance fixes that. |
+| Q2 | **Scope versus #250.** Its exit criterion: "Auth throughput (sign-in, sign-up, JWT refresh, `sensitive` checks) scales with the number of auth shards, re-measured and published". (b) alone does not meet it. | **(i) Implement (c) inside #250**, unless #283 measures the N = 1 ceiling at ≥ 2× the #217 target's peak (≥ ≈ 185 sign-ins/s at 10M sessions). In that case take (ii).<br><br>**(i) In #250.** Order: (b)'s slices, then #283's N = 1 measurement, then c1–c8 (≈ 9,800 lines, 8 PRs; c1–c3 can start while #283 runs, since they are invisible at N = 1). "Re-measured and published" means:<br>• local Miniflare rates at N = 1, 4 and 16 (c4);<br>• remote runs in the ≤ ~1M-row envelope: N = 1 vs N = 8 with 1M users for sign-in and `sensitive`, and the enable and rebalance of 1M users (c6–c8);<br>• the results in `docs/PERFORMANCE.md` and PLAN §9.<br>10M users and N = 64 are a #283 proposal. #217 closes with c8. The allowlist's `sessionCheck` and `jwksFetch` are re-labelled "by design" (§12), and #250's criterion 1 says so.<br><br>**(ii) Amend.** The criterion becomes "JWT refresh scales in the Worker; the Auth tier's remaining ceilings are measured at N = 1 (#283) and published". "Scales with the number of auth shards" moves to a "Hyperscale 1" epic with (c). #217 closes with (b) plus this note, and the allowlist entries are re-labelled the same way. | The target's peak is at the knee by the note's own numbers (A4), so deferring (c) leaves #250's own target app without headroom. Every environment created before (c) also pays the migration later. The (ii) threshold is the one that would make the target's peak comfortable on one DO. |
+| Q3 | **PLAN changes** (§16): D8, D16 and §5, §9 uniqueness, §9 rate limiter, §9 ceilings, §22 L3. | Accept, each landing with its slice. | Each change only describes what the slice makes true. D4 is unchanged. |
+| Q4 | **Migration** for existing deployments (§11): one-way `enable` with a backfill, then `rebalance`. | Accept both, as opt-in commands. Recommend new environments that expect > ≈ 50 sign-ins/s at peak to start at N > 1. | The rebalance gives existing apps the same ceilings as new ones, with no sign-out. Its cost (≈ $17 per million users, once) is small next to the feed reads' monthly cost. |
+| Q5 | **N ≤ 64, and N → N' refused** in v1. | Accept. | 64 bounds isolate memory at ≈ 25 MB worst case (§7.2) and gives ≈ 7,900 sign-ins/s at 10M sessions. A split reuses the move protocol, but needs its own plan. |
+| Q6 | **Plugins refused at N > 1** (D-c10): SCIM, `oauthProvider`/`oidcProvider`/`mcp`, `deviceAuthorization`, `oauthProxy`, `oauthPopup`, unaudited ids, a custom `generateId`, a custom anonymous `generateRandomEmail`. | Accept, with the follow-ups in §19. | A clear refusal at config time beats a runtime failure. N = 1 is unaffected. |
+| Q7 | **Public API beyond #217** (§15): `ember.shards`, `ember.locationHint`, `AUTH_BUSY`, the three cookies, `EMBER_AUTH_PLACE_KEY`, `ember auth shards status|enable|rebalance`, per-shard status, rotation and users fields, `auth:<k>` replica sources, token re-issue. | Accept. Keep `ember.authRoutes` out of v1. | Each is needed to run, migrate or observe N > 1. The escape hatch for unaudited plugins can wait for a user who needs one. |
 | Q8 | **Feed-read cost × N** (§13): ≈ $43 per shard per month at the #217 target. | Accept, and document "choose N from load, not sessions". | It is ≈ 5 % of the Worker request bill at that scale and buys a ceiling N times higher. |
-| Q9 | **#235 and #243 adjustments** (§10): per-target ordering, `CommandNotRoutable` (recommended as a warning at N = 1 too), the pre-warm limit in the Worker. | Accept. Post them as comments on #235 and #243 if go. | Both issues stay implementable. Adopting the rules before (c) avoids breaking apps later. |
+| Q9 | **#235 and #243 adjustments** (§10): per-target ordering, create targets, bounded waits for cross-target references, `CommandNotRoutable` (recommended as a warning at N = 1 too), authorization by the member row on O, and the pre-warm limit in the Worker. | Accept. Post them as comments on #235 and #243. | Both issues stay implementable. Adopting the rules before (c) avoids breaking apps later. |
+| Q10 | **Profile sync at N > 1** (D-c16): warn when it targets `global:main`, or default it to a per-user shard. | Warn in v1. Revisit the default once #283 measures the sign-up rate that `global:main` sustains. | Changing the default moves app data (the `users` table) between shards, which is the app's decision. |
+
+## Appendix A. Review resolutions
+
+One row per finding on revision 1 (head 5213b68d): review A (A1–A21, A-N1–A-N7), review B (B1–B23), CodeRabbit review 6223231041 (7 threads) and freecorps-review (19 comments). "Fixed" means the note or the model now does what the finding asks. "Answered" means the note explains why the finding does not apply.
+
+### Review A
+
+| ID | Finding | Resolution | Where |
+|---|---|---|---|
+| A1 | Request ids and grants roll back with the transaction, so an id is reused and U2, then U1, break | Fixed. Ids are random 128-bit values drawn in memory. Grants are written outside any transaction, and the reserve happens before the transaction. An abort fences and cancels. The seeded bug `reservation-in-transaction` reproduces A's counterexample, which fails on the old protocol and passes on the new one (A's variant run unchanged). | D-c4, §4.2, §5.1, §5.2, §5.4 |
+| A2 | Cross-shard foreign keys fail on insert, and dropping them loses the cascade | Fixed. At N > 1 the DDL omits exactly four references. An outboxed `userDeleted` fan-out to every shard in `_ember_auth_refs` replaces the cascade. The member-user copy is deleted in the same apply, so `"User not found for member"` cannot happen. | §6.2, §11.2 |
+| A3 | Legacy users stay on shard 0, so an existing app gets no relief | Fixed. `rebalance` moves every user to its email's shard. It keeps ids, re-issues session tokens on the next request, and signs nobody out: ≈ $17 per million users and ≈ 11 h per 10M users. | D-c11, §11.3, Q1, Q4 |
+| A4 | Moving (c) out of #250 contradicts its exit criterion; the allowlist entries cannot be removed | Fixed. Q2 gives options (i) and (ii) and recommends (i) with the numbers. `sessionCheck` and `jwksFetch` are re-labelled "by design" by c6. | D-c12, D-c13, §12, §20.11, Q2 |
+| A5 | `IN` reads and member→user joins span homes, and `get-full-organization` becomes a scatter | Fixed. The member-user copy on O serves both, so `get-full-organization` costs 2 DO calls at any m and N. The call counts are corrected. | §3.2, §4.1, §6.3 |
+| A6 | Remote calls inside a transaction hold the shard and can deadlock | Fixed. No cross-shard call is made while a transaction is open. Pre-reservation and prefetch, with re-runs on a miss, replace them. Deadlock is impossible, and a workerd test covers two shards reserving on each other. The knee is recomputed. | D-c6, §1, §4.2, §14 |
+| A7 | `/expo-authorization-proxy` is not routed | Fixed. It is probed by `state` and sets the flow cookie, so the callback needs no second probe. | §3.1, §3.2, §8, §18 c4 |
+| A8 | SSO and "org at the creator's home" put a tenant on one shard | Fixed. SSO users are homed by email, and only org rows live on O. IdP-initiated first sign-ins land on O until the rebalance. The per-tenant ceiling is stated. | D-c3, §2.3, §6.6 |
+| A9 | `ver` is undefined; a version bumped by updates frees a held key | Fixed. `ver` is replaced by the binding id, the acquiring request's id, kept in a home-side binding table that profile updates never touch. Seeded as `binding-bumped-by-update`. | §5.1, §5.2, §5.4 |
+| A10 | The checked bounds leave out duplicate × re-create × retry in `remote` | Fixed with symmetry reduction and targeted jobs: `remote 2/1/2 dup`, `remote 2/2/1 dup`, `remote 2/0/2 dup`, `remote 2/0/2 all`. The results, and the jobs over budget, are in §5.4; none was widened. | §5.4, model `JOBS` |
+| A11 | #235 authorizes through the non-authoritative mirror | Fixed. The member row on O, read by tag, authorizes. If O is down, the command waits. | §10.1 |
+| A12 | Isolate memory holds only in steady state; the floors break at large N | Fixed. N ≤ 64. The window, filter and spill cap all scale by 1/N, and the worst case is ≈ 25 MB. | D-c15, §7.2 |
+| A13 | `/verify-email` routing and the `/change-email` reservation are aimed at the wrong place | Fixed. Routing is by the JWT's `userId` tag. The new email is reserved where the update commits. | §3.1 rule 3, §3.2 |
+| A14 | A multi-key abort leaves pending entries, so retries see "already exists" for 30 s | Fixed. An abort fences and cancels every grant, and a request that ends with unused grants does the same. | §5.2 step 4 |
+| A15 | `/passkey/generate-authenticate-options` always starts on shard 0 | Fixed. It starts on the home hint or a random shard, and sets the flow cookie. | §3.2, §8 |
+| A16 | API-key tags are ambiguous, and the generator has no placement | Fixed. A fixed `-e<v>` suffix carries the tag (legacy keys have no `-`). Placement comes from the endpoint's ALS context (`organizationId`). | §2.2, §8 |
+| A17 | Anonymous users and `generateRandomEmail` | Fixed. The `anon-<tagged id>@` form is exempt from the trigger. A custom generator is refused at N > 1. | §5.1, D-c10, §8 |
+| A18 | The extra hop is an enumeration side channel | Fixed. Listed in §14, with the size of the difference. c4 measures it and pads if it is distinguishable. The rebalance shrinks the affected set. | §14 |
+| A19 | Scatters and probes have a per-shard load equal to the global rate | Fixed. The ceiling is stated, with what a mobile app hits per sign-in. | §4.4, §14 |
+| A20 | Migration preconditions and numbers are incomplete | Fixed. Custom or serial `generateId` and tagged-shaped legacy values are refused. The numbers now count N target calls and shard 0's outbox and binding rows (≈ $8 per 1M users). | §11.2 |
+| A21 | The slice estimate omits the gaps | Fixed. ≈ 9,800 lines over 8 slices. c4's dependence on (b) is stated. | §17 |
+| A-N1 | 10k sign-ups/s at N = 64 is not "at the ceiling" | Fixed. The example is removed, and §1 states N = 64's ≈ 7,900/s. | §1 |
+| A-N2 | 7,000 vs 7,500 lines | Fixed: one number, ≈ 9,800. | D-c13, §17 |
+| A-N3 | The limiter is one atomic `consume` | Fixed. D-c9 and §13 use one call. | D-c9, §13 |
+| A-N4 | A remote create writes more than 4 rows | Fixed: ≈ 9 rows, each listed. | §13 |
+| A-N5 | verification, rateLimit and jwks are partitioned, not complete | Fixed: "partitioned; each shard's scan cleans its own part". | §4.1 |
+| A-N6 | `stale` in the text, `conflict` in the model | Answered. The home's step is the same for both (retry with a fresh id), so the model merges them. The user-visible mapping differs (D-c14) and is stated. | §5.2 step 5 |
+| A-N7 | `oauthProxy`, `oauthPopup` not named | Fixed: refused at N > 1 until audited. | D-c10, §8, §19 |
+
+### Review B
+
+| ID | Finding | Resolution | Where |
+|---|---|---|---|
+| B1 | Reservations inside the transaction: id reuse, and the home held for the round trip | Fixed, as for A1 and A6. B's ROLLBACK variant scenario (`remote 2/1/1`, no faults) passes on the new model (74,996 states). | D-c4, D-c6, §4.2, §5 |
+| B2 | Org endpoints are not local on O | Fixed. The owner rule routes member, invitation and teamMember by `organizationId`/`teamId`. The router sits under Better Auth's fallback joins, and `IN` lists are split by tag. The member-user copy serves joins, and the mirror serves `listOrganizations` and `listTeamsByUser`. Costs are corrected. | §3.2, §4.1, §6.3, §6.4 |
+| B3 | `ver` is undefined, and both natural meanings break | Fixed. Binding ids replace `ver`. VREUSE is seeded as `binding-restarts-per-row`: it fails on the old protocol and passes on the new one at B's bounds (2,905 states). | §5.1, §5.4 |
+| B4 | A session id drawn outside the adapter takes the executing shard's tag | Partly incorrect: `internal-adapter.mjs:327` runs only with `secondaryStorage`, which Ember refuses (`define.ts:72`), so the id comes from the adapter's create. Adopted anyway: the session hook sets the id as well as the token, and every outside-the-adapter `generateId` call site is listed and tested. | §2.2 |
+| B5 | Replicas: no per-row version, a shared source name, and a removed member reappears | Fixed. Each shard drains under its own source name `auth:<k>`, and each org has a single source, O. User rows come from O's member-user copy, which drops H's updates once the user is no longer referenced. | §6.3, §6.5, §20.10 |
+| B6 | Change-email verification routes to the new email's shard | Fixed. `/verify-email` routes by `userId`, and the new email is reserved at the update. | §3.1 rule 3, §3.2 |
+| B7 | Legacy users cannot sign in or reset during the backfill | Fixed. The legacy probe applies to routing lookups as well as grants. | §3.1 rule 2, §11.2 |
+| B8 | Profile sync into `global:main` caps sign-ups | Fixed. Stated in the knee: ≈ 1,000/s with the default. A per-user `shard` removes the cap, and the deploy warns at N > 1. | D-c16, §1, §14, Q10 |
+| B9 | Q2 conflicts with #250's criterion | Fixed: options (i) and (ii), with a recommendation. | Q2 |
+| B10 | Small errors in §1 | Fixed: sign-up ≈ 5 ms; the limiter is in the per-sign-in cost (≈ 7.9 ms); N = 64 is over the ceiling for 10k/s; one line count. | §1, §17 |
+| B11 | The limiter's cost is counted for sign-in only, with the wrong call count | Fixed: one `consume` per `/api/auth/*` request, `/get-session` included. | §1, §13 |
+| B12 | No placement for Auth shards | Fixed. One location hint for every shard (`ember.locationHint`), and the cost without it is priced. | D-c17, §2.1, §13 |
+| B13 | Reserve-on-miss is scoped by one example | Fixed. Reserve-on-miss is removed. Only creates and key changes reserve, listed per endpoint, and lookups never reserve. Abuse is bounded. | §4.2, §5.2 |
+| B14 | Pending entries marked disputed: the note and the model differ | Fixed. Only active entries are disputed; pending ones are asked after their timeout. | §5.2 step 2 |
+| B15 | `stale` surfaces as "already exists" | Fixed: exhausted retries after `stale` give `AUTH_BUSY`. | §5.2 step 5, D-c14 |
+| B16 | A legitimate interleaving stops the backfill | Fixed. D asks shard 0 about the adopt's binding and drops it when shard 0 answers `free`. | §11.2 step 4 |
+| B17 | OAuth costs are understated | Fixed. The costs are listed, and the home-hint cookie makes a returning user's callback local. | §3.1 rule 4, §3.2, §13 |
+| B18 | #235 creates and per-target ordering | Fixed. Targets are fixed at insert from the command's fields, with forwarding for keyed updates and bounded waits for cross-target references. | §10.1 |
+| B19 | `owner` in the directory is unused | Fixed. It is used by lookups (a read by id at the home), by the co-located trigger and by `query`. | §5.1 |
+| B20 | The organization plugin's "check on sign-up" scatter does not exist | Fixed: removed. | §4.4 |
+| B21 | The mark's lifetime argues from an undefined deadline | Fixed. Reserves carry `sentAt`, D refuses those older than 60 s, and tombstones are kept 10 min. | §5.2 |
+| B22 | Unkeyed Murmur3 lets an attacker aim floods at one shard | Fixed: placement uses a keyed HMAC (`place`, `EMBER_AUTH_PLACE_KEY`). | §2.2, §14 |
+| B23 | Legacy custom ids could look tagged | Fixed: `enable` scans and refuses. | §11.2 |
+
+### CodeRabbit (review 6223231041)
+
+| Thread | Finding | Resolution | Where |
+|---|---|---|---|
+| r4826897962 | Routing precedence between tagged targets is undefined | Fixed. The id the endpoint names wins over the session, and the session is read from its home. | §3.1 |
+| r4826897983 | No owner rule for composite clauses | Fixed. The placement field per model decides, so `checkMembership({ userId, organizationId })` routes to O. | §4.1 |
+| r4826898018 | The commit trigger does not bind a grant to its request | Fixed. The trigger requires the binding's own grant, `req = bid`, in state `g`. | §5.1 |
+| r4826898040 | Delayed duplicate reserves after the mark expires | Fixed. Reserves carry `sentAt` and are refused after 60 s; tombstones are kept 10 min. | §5.2 |
+| r4826898059 | A release can clear a later holder's entry | Fixed. Releases name the binding id, which is unique. | §5.1, §5.2 step 6 |
+| r4826898074 | The replica version protocol is undefined | Fixed. Source names are per shard and each org has a single source. The applier needs no row versions. | §6.5 |
+| r4826898080 | Snapshot memory at N = 4096 | Fixed: N ≤ 64, with a ≈ 25 MB worst case. | D-c15, §7.2 |
+
+### freecorps-review
+
+| Comment | Finding | Resolution | Where |
+|---|---|---|---|
+| 4826761640 | `held` does not clear `disputed` | Answered, a false positive. The `held` case sets `disputed: false` (model, `case "held"`). | model |
+| 4826761648 | Per-shard floors exceed the isolate at large N | Fixed, as for r4826898080. | §7.2 |
+| 4826761660 | The commit step also pushes an abort from the same pre-state | Answered. Commit and abort are intended alternatives: a transaction may abort for a reason outside the model (a hook throws, another key conflicts). Revision 2 makes abort a named step, with rollback, fence and cancel. | §5.4, model |
+| 4826761667 | `shardOf` versus the virtual bucket | Fixed. The tag stores the bucket and the shard is `bucket mod N`; both are stated. | §2.2 |
+| 4826761701 | A request-id counter reset makes every reserve stale | Answered. There is no counter any more: ids are random. | §5.1 |
+| 4826761711 | `process.env` read without the `globalThis` cast | Fixed in the model. | model |
+| 4826761721 | The state-vector domain omits `seen` | Fixed. The `dir` domain includes the tombstone set; the vector is reporting only. | model |
+| 4826761733 | Grants sorted by request id only | Fixed: the sort ties on state. | model |
+| 4826761743 | `free` requires a `req` match | Answered. The query carries the entry's own `req`, so a `free` for another request is about an older entry and must be ignored. Revision 2 matches the binding too. | §5.2 step 7, model |
+| 4826761752 | The session-token hook contract is unverified | Fixed. Cited: the token is drawn at `internal-adapter.mjs:343`, and the create-before hook's data is merged over it (`with-hooks.mjs:19-21`). c1 tests it. | §2.2 |
+| 4826761761 | `query` answers `held` on version alone | Fixed. `held` checks the binding, a unique request id. | §5.2 step 7 |
+| 4826761775 | The `credentialHash` redirect contract | Fixed. The `{ home }` answer and the third call are described. | §3.1 rule 2 |
+| 4826761791 | The reserve answer order for an active entry of the same home | Fixed: it is a conflict, and D asks the holder. | §5.2 step 2 |
+| 4826761826 | Secret rotation with an unreachable shard | Fixed. `missingShards` is reported, the old generations are kept, and the command exits non-zero. | §7.3 |
+| 4826761844 | The probe's owner hop and subrequest cost | Fixed. The probe is the routing decision (no redirect): N + 1 calls and subrequests. | §3.1 rule 5 |
+| 4826761864 | What happens to the user row on a member delete | Fixed. It is removed on O with the member, and later updates are dropped. | §6.3, §6.5 |
+| 4826761881 | The duplicate-reserve branch bypasses the mark without a comment | Fixed: commented in the model. | model |
+| 4826761896 | The stale branch leaves `seen` unchanged without a comment | Fixed: commented. | model |
+| 4826761907 | Budget or timeout reported as an error | Fixed: reported as INCONCLUSIVE. | model |
+| 4826761920 | Dead `ph === undefined` check | Fixed: removed. | model |
