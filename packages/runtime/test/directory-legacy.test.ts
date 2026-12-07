@@ -8,7 +8,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
-import { DIR_TEST_FLAG, dirTest, type DirBucket, type LegacyMirrorAnswer, type LegacyMirrorArgs } from "../src/directory.ts";
+import { DIR_TEST_FLAG, dirTest, type DirBucket, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase } from "../src/directory.ts";
 import { LegacyCatalog, type LegacyHost } from "../src/directory-legacy.ts";
 import { BROADCAST_DDL } from "../src/replicated.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
@@ -268,6 +268,44 @@ describe("the legacy copy (catalog §9.2)", () => {
     const m = await getJson("/api/_ember/shards/migration");
     expect(m).toMatchObject({ legacy: "copied", quarantined: invalid.length, globalMain: { legacy: "copied" } });
     expect((m.copy as { cursor: number; maxRowid: number; batchEnd: number | null }).cursor).toBe((m.copy as { maxRowid: number }).maxRowid);
+  });
+
+  it("`start` from `global`, acked: { ok: true, legacy: copying }, committed, the copy woken; again it is a no-op", async () => {
+    // Its own LegacyCatalog over an in-memory host: this file's global:main left `global` in the copy test above, by
+    // the A7 path (the ack lost). The root here merges `legacy` by maximum, as DirRoot does.
+    const meta = new Map<string, string>();
+    const sent: Array<{ legacy: string | undefined; pending: string | null }> = [];
+    const woken: number[] = [];
+    let rootLegacy: LegacyPhase = "global";
+    const host: LegacyHost = {
+      db: { exec: () => ({ rows: [] }) as unknown as ReturnType<LegacyHost["db"]["exec"]>, transaction: <T>(f: () => T) => f() },
+      getMeta: (k) => meta.get(k) ?? null,
+      setMeta: (k, v) => void meta.set(k, v),
+      deleteMeta: (k) => void meta.delete(k),
+      databaseSize: () => 0,
+      dirLegacy: async (a) => {
+        sent.push({ legacy: a.legacy, pending: meta.get("dir_root_pending") ?? null });
+        if (a.legacy === "copying" && rootLegacy === "global") rootLegacy = "copying";
+        return { ok: true, p: DIR_PROTOCOL, legacy: rootLegacy, legacyFrozenAt: null, record: REC, dirDoId: "root" };
+      },
+      bucket: () => {
+        throw new Error("no bucket call expected");
+      },
+      wake: (at) => void woken.push(at),
+      background: () => {},
+    };
+    const legacy = new LegacyCatalog(host);
+    expect(legacy.phase).toBe("global");
+    expect(await legacy.start()).toEqual({ ok: true, legacy: "copying" });
+    // Root-first: the proposal persisted before the send, the root's answer committed, the pending cleared.
+    expect(sent).toEqual([{ legacy: "copying", pending: JSON.stringify({ legacy: "copying" }) }]);
+    expect(meta.get("dir_legacy")).toBe("copying");
+    expect(meta.get("dir_record")).toBe(JSON.stringify(REC));
+    expect(meta.has("dir_root_pending")).toBe(false);
+    expect(woken.length).toBeGreaterThan(0);
+    // At `copying` it sends nothing to the root.
+    expect(await legacy.start()).toEqual({ ok: true, legacy: "copying" });
+    expect(sent).toHaveLength(1);
   });
 
   it("the tail copy at boot (F15): a row old code wrote after the cursor comes in", async () => {
