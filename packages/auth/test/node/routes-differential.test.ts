@@ -5,7 +5,7 @@
  * configs (`test/auth.config.ts`; `test/plugins/auth.config.ts`, with every plugin the repo uses), as
  * `resolveAuthOptions` builds them (jwt, bearer and Ember's own endpoints added); each path with its params filled, and
  * variants around it (trailing slash, `//`, an extra segment, upper case, percent-escapes, `..`, outside the base
- * path); seven methods; four base paths, with and without `advanced.skipTrailingSlashes`. better-call gets stub
+ * path); seven methods; three base paths (`/api/auth`, `/auth/`, `/`), each with and without `advanced.skipTrailingSlashes`. better-call gets stub
  * endpoints with the same `path` and `options` (`createRouter` reads nothing else to route), so a stub answering is a
  * request routed, a 404 is not. The base path both are given is what Better Auth gives its router
  * (`new URL(ctx.baseURL).pathname`).
