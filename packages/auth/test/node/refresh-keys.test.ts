@@ -20,8 +20,8 @@ import { migrate, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth, type AuthSession } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
 import { REGISTERED_CLAIMS } from "../../src/refresh/claims.ts";
+import { withoutRegisteredClaims } from "../../src/refresh/claims.ts";
 import {
-  applyRewrap,
   generationOf,
   GrantKeyUnreadable,
   jwksNames,
@@ -29,6 +29,7 @@ import {
   loadSigningKey,
   planRewrap,
   readGrantKey,
+  rewrapKeys,
   secretConfigOf,
   wrappedJwk,
   type SecretConfig,
@@ -104,10 +105,11 @@ function authDO(o: { secrets: Secrets; claims?: Claims; jwtTtl?: string; db?: Re
   const c = secretConfigOf(options);
   const signingKey = (memo: Awaited<ReturnType<typeof loadSigningKey>> | null = null) =>
     loadSigningKey({ sql: store.sql, n, c, memo, mint: () => (auth.api as unknown as { signJWT(i: unknown): Promise<unknown> }).signJWT({ body: { payload: { sub: "ember:signing-key" } } }) });
-  /** What the DO's boot runs (D-b12 step 1). */
+  /** What the DO's boot runs (D-b12 step 1, `rewrapKeys`); answers the plan it carried out. */
   const boot = async () => {
     const plan = await planRewrap(store.sql, n, c);
-    applyRewrap(store.sql, n, plan);
+    const r = await rewrapKeys({ sql: store.sql, n, c, transaction: (fn) => fn() });
+    expect(r.error).toBeUndefined();
     return plan;
   };
   const request = (path: string, init: { method?: string; body?: unknown; headers?: Record<string, string> } = {}) =>
@@ -400,11 +402,162 @@ describe("D-b12: the grant key and the newest JWT key follow --auth-secret rotat
     const plan = await planRewrap(d2.store.sql, d2.n, c);
     expect(plan.grantUnreadable).toBe(true);
     expect(plan.grant).toBeUndefined();
-    expect(await keyStatus(d2.store.sql, d2.n, c)).toMatchObject({ grantKey: "unreadable", wrappedUnder: 1 });
+    // Neither the grant key nor the JWT key (both under generation 1) unwraps: no generation counts, none confirms.
+    expect(await keyStatus(d2.store.sql, d2.n, c)).toEqual({ grantKey: "unreadable", wrappedUnder: null });
     // The JWT key under generation 1 is unreadable too: Better Auth mints none (as today), so nothing is answered.
     await expect(d2.signingKey()).rejects.toThrow();
     // With a live JWT key Better Auth can read, the grant key is still refused, by name.
     d2.store.sql.exec(`DELETE FROM "jwks"`);
     await expect(d2.signingKey()).rejects.toBeInstanceOf(GrantKeyUnreadable);
+  });
+});
+
+describe("D-b12: no lost grant key when the value of EMBER_AUTH_SECRET_R<n> changes (two rotations at once, an overwrite)", () => {
+  /** Generations 0 and 2 bound, and generation 3 with the value `v` (`R3` written by one run, then by another). */
+  const with3 = (v: string): Secrets => ({ secret: BASE, secrets: [{ version: 3, value: v }, { version: 2, value: gen(2) }, { version: 0, value: BASE }] });
+  const X = "first-run-value-of-r3-first-run-value-of-r3-0123456789";
+  const Y = "second-run-value-of-r3-second-run-value-of-r3-012345678";
+
+  async function atGeneration2() {
+    const d = authDO({ secrets: rotated(2, 1) });
+    const first = (await d.signingKey()).answer;
+    return { store: d.store, first };
+  }
+
+  it("run A's R3 boots and re-wraps, then run B overwrites R3: the next boot reads the previous envelope and re-wraps", async () => {
+    const { store, first } = await atGeneration2();
+    const a = authDO({ secrets: with3(X), db: store });
+    await a.boot();
+    expect(readGrantKey(store.sql)!.key.startsWith("$ba$3$")).toBe(true);
+    expect(generationOf(readGrantKey(store.sql)!.prev!)).toBe(2);
+    expect(await keyStatus(store.sql, a.n, a.c)).toEqual({ grantKey: "ok", wrappedUnder: 3 });
+    // Run A deletes generation 1 (it keeps 2); run B's PUT replaces R3's value.
+    const b = authDO({ secrets: with3(Y), db: store });
+    // Before B's boot: the grant key still reads (from the envelope under 2), and only that generation counts.
+    expect(await keyStatus(store.sql, b.n, b.c)).toEqual({ grantKey: "ok", wrappedUnder: 2 });
+    const plan = await b.boot();
+    expect(plan.grant).toBeDefined();
+    expect(plan.grantUnreadable).toBe(false);
+    const row = readGrantKey(store.sql)!;
+    expect(row.key.startsWith("$ba$3$")).toBe(true);
+    expect(generationOf(row.prev!)).toBe(2);
+    // The grant key survived; the JWT key minted under the overwritten value does not count (B's rotation mints one).
+    expect((await keyStatus(store.sql, b.n, b.c)).grantKey).toBe("ok");
+    store.sql.exec(`DELETE FROM "jwks"`);
+    expect((await b.signingKey()).answer.grant).toEqual(first.grant);
+    expect(await keyStatus(store.sql, b.n, b.c)).toEqual({ grantKey: "ok", wrappedUnder: 3 });
+  });
+
+  it("both runs write R3 before any boot: the boot under the last value re-wraps from generation 2", async () => {
+    const { store, first } = await atGeneration2();
+    const b = authDO({ secrets: with3(Y), db: store });
+    await b.boot();
+    expect(await keyStatus(store.sql, b.n, b.c)).toEqual({ grantKey: "ok", wrappedUnder: 3 });
+    expect((await b.signingKey()).answer.grant).toEqual(first.grant);
+    // A DO still on run A's value (an older version) reads the grant key from the envelope under 2.
+    const a = authDO({ secrets: with3(X), db: store });
+    expect((await keyStatus(store.sql, a.n, a.c)).grantKey).toBe("ok");
+  });
+
+  it("neither envelope unwraps: unreadable, no generation counts, the boot writes nothing", async () => {
+    const { store } = await atGeneration2();
+    const lost = authDO({ secrets: { secret: BASE, secrets: [{ version: 3, value: Y }, { version: 0, value: BASE }] }, db: store });
+    expect(await keyStatus(store.sql, lost.n, lost.c)).toEqual({ grantKey: "unreadable", wrappedUnder: null });
+    const before = readGrantKey(store.sql)!.raw;
+    expect((await rewrapKeys({ sql: store.sql, n: lost.n, c: lost.c, transaction: (fn) => fn() })).grantUnreadable).toBe(true);
+    expect(readGrantKey(store.sql)!.raw).toBe(before);
+  });
+});
+
+/** `sql` with every statement recorded, and the writes made to throw when `failWrites` is set. */
+function recording(sql: SqlLike, failWrites = false) {
+  const statements: string[] = [];
+  const wrapped: SqlLike = {
+    exec(q, ...params) {
+      statements.push(q);
+      if (failWrites && /^\s*(UPDATE|INSERT|DELETE)/i.test(q)) throw new Error("SQLITE_FULL: injected write failure");
+      return sql.exec(q, ...params);
+    },
+  };
+  return { sql: wrapped, writes: () => statements.filter((q) => /^\s*(UPDATE|INSERT|DELETE)/i.test(q)) };
+}
+
+describe("the boot re-wrap: write-free by default, never fatal", () => {
+  it("a default app (no grant key, nothing older than the newest generation) boots without a single write", async () => {
+    for (const secrets of [legacy, rotated(1), rotated(3, 2)]) {
+      const d = authDO({ secrets });
+      // Before any key, and with the JWT key Better Auth minted under the newest generation.
+      for (const step of ["empty", "with a JWT key"]) {
+        if (step === "with a JWT key") await d.token(await d.signUp(`w${Math.random()}@example.com`, "W"));
+        const r = recording(d.store.sql);
+        expect(await rewrapKeys({ sql: r.sql, n: d.n, c: d.c, transaction: (fn) => fn() })).toEqual({ grantUnreadable: false });
+        expect(r.writes(), `${step}, ${secrets.secrets ? "rotated" : "legacy"}`).toEqual([]);
+      }
+    }
+  });
+
+  it("a failing write (the re-wrap's UPDATE) is answered, never thrown, and the keys stay as they were", async () => {
+    const d0 = authDO({ secrets: legacy });
+    await d0.signingKey();
+    const d1 = authDO({ secrets: rotated(1), db: d0.store });
+    const before = readGrantKey(d0.store.sql)!.raw;
+    const r = recording(d0.store.sql, true);
+    const result = await rewrapKeys({ sql: r.sql, n: d1.n, c: d1.c, transaction: (fn) => fn() });
+    expect(result.error).toMatch(/injected write failure/);
+    expect(result.grantUnreadable).toBe(false);
+    expect(readGrantKey(d0.store.sql)!.raw).toBe(before);
+    // Still readable, and the next boot does it.
+    expect((await d1.boot()).grant).toBeDefined();
+    expect(grantGen(d1)).toBe(1);
+  });
+});
+
+describe("secretConfigOf = Better Auth's own secretConfig", () => {
+  const ctxConfig = async (options: Record<string, unknown>) => {
+    const auth = betterAuth({ ...options, database: doSqliteAdapter(sqlite().executor) });
+    return (await auth.$context).secretConfig;
+  };
+  const withEnv = async <T>(vars: Record<string, string>, fn: () => Promise<T>): Promise<T> => {
+    const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, vars);
+    try {
+      return await fn();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  };
+
+  it("for what Ember resolves: the legacy secret, R1, R3 and R2", async () => {
+    for (const secrets of [legacy, rotated(1), rotated(3, 2)]) {
+      const d = authDO({ secrets });
+      expect(secretConfigOf(d.options), JSON.stringify(secrets)).toEqual((await d.auth.$context).secretConfig);
+    }
+  });
+
+  it("BETTER_AUTH_SECRETS without options.secrets, BETTER_AUTH_SECRET / AUTH_SECRET, and the placeholder rule", async () => {
+    const cases: Array<[string, Record<string, string>, Record<string, unknown>]> = [
+      ["BETTER_AUTH_SECRETS", { BETTER_AUTH_SECRETS: `2:${gen(2)}, 1:${gen(1)}` }, { secret: BASE }],
+      ["BETTER_AUTH_SECRETS, legacy from BETTER_AUTH_SECRET", { BETTER_AUTH_SECRETS: `5:${gen(5)}`, BETTER_AUTH_SECRET: gen(9) }, {}],
+      ["AUTH_SECRET alone", { AUTH_SECRET: gen(7) }, {}],
+      ["the placeholder is never a legacy secret", {}, { secret: "better-auth-secret-12345678901234567890", secrets: [{ version: 1, value: gen(1) }] }],
+      ["options.secrets win over the env", { BETTER_AUTH_SECRETS: `4:${gen(4)}` }, { secret: BASE, secrets: [{ version: 2, value: gen(2) }] }],
+    ];
+    for (const [name, vars, options] of cases) {
+      await withEnv(vars, async () => expect(secretConfigOf(options as Secrets), name).toEqual(await ctxConfig(options)));
+    }
+  });
+});
+
+describe("withoutRegisteredClaims", () => {
+  it("always answers a copy, never the callback's own object", () => {
+    const own = { a: 1, nested: { b: 2 } };
+    const r = withoutRegisteredClaims(own);
+    expect(r).toEqual({ claims: own, dropped: [] });
+    expect(r.claims).not.toBe(own);
+    r.claims.a = 2;
+    expect(own.a).toBe(1);
   });
 });

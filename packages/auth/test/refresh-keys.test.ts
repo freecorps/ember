@@ -4,7 +4,7 @@
  * isolate holds the old key; `rotateJwks`' `wrappedUnder` and the re-wrap at boot and in the rotation (D-b12); an
  * unreadable grant key logged, counted and reported; the lazy class forwarding every argument.
  */
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { symmetricEncrypt } from "better-auth/crypto";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import { describe, expect, it, vi } from "vitest";
@@ -32,6 +32,14 @@ describe("Auth.signingKey(): the internal test flag", () => {
       await refused(stub, /RefreshDisabled/);
       expect(await stub.authStatus()).toMatchObject({ grantKey: "absent" });
     }
+  });
+
+  it("the refusal reaches a Worker caller over RPC with RefreshDisabled in its message", async () => {
+    const res = await SELF.fetch("https://auth.test/__test/signing-key?ns=AUTH_LAZY&name=auth");
+    const body = (await res.json()) as { ok: boolean; name: string; message: string; text: string };
+    expect(body.ok).toBe(false);
+    expect(body.message).toMatch(/^RefreshDisabled: /);
+    expect(body.text).toMatch(/RefreshDisabled/);
   });
 
   it("the public options cannot turn it on: an EmberAuthSettings key or an ember key of the flag's name does nothing", async () => {
@@ -129,7 +137,7 @@ describe("D-b12 in the Auth DO: re-wrap at boot and in rotateJwks", () => {
     expect(JSON.parse(jwk).startsWith("$ba$1$")).toBe(true);
   });
 
-  it("an unreadable grant key: signingKey() refuses, logged once per wake, counted, reported by authStatus", async () => {
+  it("an unreadable grant key: signingKey() refuses, logged once per wake, each refusal counted once, reported by authStatus", async () => {
     const stub = stubOf(env.AUTH_REFRESH, `gone-${rnd()}`);
     await stub.signingKey();
     // Wrapped under a generation that is not bound (deleted by hand).
@@ -140,7 +148,12 @@ describe("D-b12 in the Auth DO: re-wrap at boot and in rotateJwks", () => {
     try {
       await refused(stub, /GrantKeyUnreadable/);
       await refused(stub, /GrantKeyUnreadable/);
+      // Only readable material counts: the JWT key's generation 0, never the grant key's 7.
       expect(await stub.authStatus()).toEqual({ grantKey: "unreadable", wrappedUnder: 0 });
+      expect(await stub.authStatus()).toEqual({ grantKey: "unreadable", wrappedUnder: 0 });
+      // Two refusals; status reads count nothing; a rotation that cannot re-wrap it counts once.
+      expect((await stub.stats()).grantKeyUnreadable).toBe(2);
+      expect((await stub.rotateJwks()).wrappedUnder).toBe(0);
       expect((await stub.stats()).grantKeyUnreadable).toBe(3);
       expect(logged.mock.calls.filter((c) => String(c[0]).includes("grant key unreadable"))).toHaveLength(1);
     } finally {

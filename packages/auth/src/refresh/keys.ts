@@ -7,8 +7,10 @@
  * Node next to a real `betterAuth`. Wrapping is Better Auth's own `symmetricEncrypt`/`symmetricDecrypt` (the `$ba$<v>$`
  * envelope, or bare hex under the legacy secret alone), so Ember never re-implements it.
  */
+import { env as betterAuthEnv } from "@better-auth/core/env";
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import type { BetterAuthOptions } from "better-auth";
+import type { JSONWebKeySet } from "jose";
 import { tableSpecs, type SqlLike } from "../ddl.ts";
 
 /** What `Auth.signingKey()` answers (§4.1; `page`, the open feed page, from slice b2). Internal. */
@@ -24,14 +26,21 @@ export interface AuthSigningKey {
 
 /** `GET /api/_ember/auth/status`'s key part (§11 row 10). */
 export interface AuthKeyStatus {
-  /** `absent`: no grant key yet (it is generated at the first `signingKey()`). */
+  /**
+   * `absent`: no grant key yet (it is generated at the first `signingKey()`). `unreadable`: no bound generation unwraps
+   * it (a secret deleted or overwritten by hand): no confirmation counts it, and the CLI deletes no generation.
+   */
   grantKey: "ok" | "unreadable" | "absent";
   /**
-   * The oldest secret generation the DO's live key material (the grant key, the newest live JWT key) is wrapped under;
-   * 0 for generation 0 and for bare hex (the legacy secret). Null when there is no such material yet.
+   * The oldest secret generation the DO's live key material (the grant key, the newest live JWT key) is wrapped under,
+   * counting only material a bound generation unwraps; 0 for generation 0 and for bare hex (the legacy secret). Null
+   * when there is no such material.
    */
   wrappedUnder: number | null;
 }
+
+/** `rotateJwks`' answer: the public JWKS, plus the generation the readable key material is now wrapped under. */
+export type RotatedJwks = JSONWebKeySet & { wrappedUnder?: number };
 
 /**
  * The Auth DO does not serve the Worker-side refresh (§3.2, D-b8): the Worker falls back to the DO path. The message
@@ -47,14 +56,33 @@ export class RefreshDisabled extends Error {
 /** Better Auth's `ctx.context.secretConfig` (`context/secret-utils.mjs`, `buildSecretConfig`). */
 export type SecretConfig = string | { keys: Map<number, string>; currentVersion: number; legacySecret?: string };
 
-/** The secret config Better Auth builds from the options Ember resolves (`secret`, versioned `secrets`). */
-export function secretConfigOf(options: Pick<BetterAuthOptions, "secret" | "secrets">): SecretConfig {
-  const secrets = options.secrets;
-  if (!secrets?.length) return options.secret ?? "";
+/** Better Auth's placeholder secret (`utils/constants.mjs`): never a legacy secret. */
+const DEFAULT_SECRET = "better-auth-secret-12345678901234567890";
+
+/** Better Auth's `parseSecretsEnv` (`BETTER_AUTH_SECRETS`: `"<version>:<secret>,..."`, newest first). */
+function secretsOfEnv(v: string | undefined): Array<{ version: number; value: string }> | null {
+  if (!v) return null;
+  return v.split(",").map((entry) => {
+    const e = entry.trim();
+    const i = e.indexOf(":");
+    if (i === -1) throw new Error("auth: invalid BETTER_AUTH_SECRETS entry");
+    return { version: parseInt(e.slice(0, i), 10), value: e.slice(i + 1).trim() };
+  });
+}
+
+/**
+ * The secret config Better Auth's `createAuthContext` builds (`buildSecretConfig`), rule for rule: `options.secrets`,
+ * else `BETTER_AUTH_SECRETS`; the legacy secret from `options.secret`, `BETTER_AUTH_SECRET` or `AUTH_SECRET`, never
+ * the placeholder; without versioned secrets, the legacy one (or the placeholder). For the boot, which must not
+ * initialize Better Auth; everywhere else the DO reads `(await auth.$context).secretConfig` itself.
+ */
+export function secretConfigOf(options: Pick<BetterAuthOptions, "secret" | "secrets">, env: Record<string, string | undefined> = betterAuthEnv): SecretConfig {
+  const secrets = options.secrets ?? secretsOfEnv(env.BETTER_AUTH_SECRETS);
+  const legacy = options.secret || env.BETTER_AUTH_SECRET || env.AUTH_SECRET || "";
+  if (!secrets?.length) return legacy || DEFAULT_SECRET;
   const keys = new Map<number, string>();
-  for (const s of secrets) keys.set(Number(s.version), s.value);
-  const legacy = options.secret;
-  return { keys, currentVersion: Number(secrets[0]!.version), ...(legacy ? { legacySecret: legacy } : {}) };
+  for (const s of secrets) keys.set(parseInt(String(s.version), 10), s.value);
+  return { keys, currentVersion: parseInt(String(secrets[0]!.version), 10), ...(legacy && legacy !== DEFAULT_SECRET ? { legacySecret: legacy } : {}) };
 }
 
 /** The generation a wrapped value names: `$ba$<v>$…` → v; bare hex (the legacy secret) → 0. */
@@ -79,21 +107,41 @@ export const unwrap = (c: SecretConfig, data: string): Promise<string> => symmet
 const b64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 
-/** `_ember_auth_meta` key of the grant key (§2.1): `{ kid, key }`, `key` wrapped. */
+/**
+ * `_ember_auth_meta` key of the grant key (§2.1): `{ kid, key, prev? }`, `key` wrapped under the newest generation the
+ * last re-wrap knew, `prev` the envelope that re-wrap read it from (D-b12). `prev` is what keeps `Kr` when the value of
+ * `EMBER_AUTH_SECRET_R<n>` changes after a re-wrap under it (two rotations at once, or a secret overwritten by hand):
+ * `key` no longer unwraps, `prev` (under the generation before, which the CLI keeps) does, and the next re-wrap reads it.
+ */
 export const GRANT_KEYS_META = "grant_keys";
 const META = `"_ember_auth_meta"`;
 
-type GrantRow = { kid: string; key: string; raw: string };
+type GrantRow = { kid: string; key: string; prev?: string; raw: string };
 
 export function readGrantKey(sql: SqlLike): GrantRow | null {
   const row = sql.exec(`SELECT "value" FROM ${META} WHERE "key" = ?`, GRANT_KEYS_META).toArray()[0];
   if (!row || typeof row.value !== "string") return null;
   try {
-    const v = JSON.parse(row.value) as { kid?: unknown; key?: unknown };
-    return typeof v.kid === "string" && typeof v.key === "string" ? { kid: v.kid, key: v.key, raw: row.value } : null;
+    const v = JSON.parse(row.value) as { kid?: unknown; key?: unknown; prev?: unknown };
+    if (typeof v.kid !== "string" || typeof v.key !== "string") return null;
+    return { kid: v.kid, key: v.key, ...(typeof v.prev === "string" ? { prev: v.prev } : {}), raw: row.value };
   } catch {
     return null;
   }
+}
+
+/** The grant key, from `key`, else from `prev`; null when no bound generation unwraps either. */
+async function unwrapGrant(c: SecretConfig, g: GrantRow): Promise<{ key: string; from: string } | null> {
+  for (const from of g.prev === undefined ? [g.key] : [g.key, g.prev]) {
+    const key = await unwrap(c, from).catch(() => null);
+    if (key !== null) return { key, from };
+  }
+  return null;
+}
+
+/** The private JWK inside a `jwks.privateKey` value when a bound generation unwraps it, else null. */
+async function readableJwk(c: SecretConfig, inner: string): Promise<string | null> {
+  return unwrap(c, inner).catch(() => null);
 }
 
 /** A new grant key (32 random bytes, an 8-hex-character `kid`), wrapped under the newest generation. */
@@ -165,25 +213,25 @@ export type RewrapPlan = {
 
 /**
  * What to re-wrap (§4.3 step 1): the grant key and the newest live JWT key, when their envelope names an older
- * generation than the newest bound one (or none while a versioned one is bound). A value that cannot be unwrapped is
- * left as it is (the grant key's case is reported).
+ * generation than the newest bound one (or none while a versioned one is bound); the grant key also whenever `key`
+ * does not unwrap and `prev` does. The new grant row keeps the envelope it was read from as `prev`. A value that
+ * cannot be unwrapped is left as it is (the grant key's case is reported).
  */
 export async function planRewrap(sql: SqlLike, n: JwksNames | null, c: SecretConfig, now = Date.now()): Promise<RewrapPlan> {
   const plan: RewrapPlan = { grantUnreadable: false };
   const grant = readGrantKey(sql);
   if (grant) {
-    try {
-      const key = await unwrap(c, grant.key);
-      if (needsRewrap(grant.key, c)) plan.grant = { from: grant.raw, to: JSON.stringify({ kid: grant.kid, key: await wrap(c, key) }) };
-    } catch {
-      plan.grantUnreadable = true;
+    const read = await unwrapGrant(c, grant);
+    if (!read) plan.grantUnreadable = true;
+    else if (read.from !== grant.key || needsRewrap(grant.key, c)) {
+      plan.grant = { from: grant.raw, to: JSON.stringify({ kid: grant.kid, key: await wrap(c, read.key), prev: read.from }) };
     }
   }
   const jwk = n ? newestLiveJwk(sql, n, now) : null;
   const inner = jwk && wrappedJwk(jwk.privateKey);
   if (jwk && inner && needsRewrap(inner, c)) {
     // Unreadable: Better Auth fails on it as it does today; nothing to re-wrap.
-    const plain = await unwrap(c, inner).catch(() => null);
+    const plain = await readableJwk(c, inner);
     if (plain !== null) plan.jwk = { id: jwk.id, from: jwk.privateKey, to: JSON.stringify(await wrap(c, plain)) };
   }
   return plan;
@@ -198,18 +246,45 @@ export function applyRewrap(sql: SqlLike, n: JwksNames | null, plan: RewrapPlan)
   if (plan.jwk && n) sql.exec(`UPDATE ${qi(n.table)} SET ${qi(n.privateKey)} = ? WHERE ${qi(n.id)} = ? AND ${qi(n.privateKey)} = ?`, plan.jwk.to, plan.jwk.id, plan.jwk.from);
 }
 
-/** `wrappedUnder` (§4.3 step 2) and the grant key's state, as stored now. */
+/**
+ * The outcome of a re-wrap pass (`rewrapKeys`): whether the grant key was unreadable, and the error that stopped the
+ * pass (logged by the caller; the keys are then as they were).
+ */
+export type RewrapResult = { grantUnreadable: boolean; error?: string };
+
+/**
+ * D-b12 step 1 as the DO runs it at boot and in `rotateJwks`: plan, then write in one transaction (`transaction`, the
+ * DO's `transactionSync`). Never throws: a failure, the write included, is answered for the caller to log, and Better
+ * Auth reads the keys as before.
+ */
+export async function rewrapKeys(o: { sql: SqlLike; n: JwksNames | null; c: SecretConfig; transaction: (fn: () => void) => void; now?: number }): Promise<RewrapResult> {
+  let grantUnreadable = false;
+  try {
+    const plan = await planRewrap(o.sql, o.n, o.c, o.now);
+    grantUnreadable = plan.grantUnreadable;
+    if (plan.grant || plan.jwk) o.transaction(() => applyRewrap(o.sql, o.n, plan));
+    return { grantUnreadable };
+  } catch (e) {
+    return { grantUnreadable, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * `wrappedUnder` (§4.3 step 2) and the grant key's state, as stored now. Only material a bound generation unwraps
+ * counts: an unreadable grant key (or JWT key) adds no generation, so it never confirms a rotation.
+ */
 export async function keyStatus(sql: SqlLike, n: JwksNames | null, c: SecretConfig, now = Date.now()): Promise<AuthKeyStatus> {
   const gens: number[] = [];
   const grant = readGrantKey(sql);
   let grantKey: AuthKeyStatus["grantKey"] = "absent";
   if (grant) {
-    gens.push(generationOf(grant.key));
-    grantKey = (await unwrap(c, grant.key).then(() => true, () => false)) ? "ok" : "unreadable";
+    const read = await unwrapGrant(c, grant);
+    grantKey = read ? "ok" : "unreadable";
+    if (read) gens.push(generationOf(read.from));
   }
   const jwk = n ? newestLiveJwk(sql, n, now) : null;
   const inner = jwk && wrappedJwk(jwk.privateKey);
-  if (inner) gens.push(generationOf(inner));
+  if (inner && (await readableJwk(c, inner)) !== null) gens.push(generationOf(inner));
   return { grantKey, wrappedUnder: gens.length ? Math.min(...gens) : null };
 }
 
@@ -254,8 +329,8 @@ export async function loadSigningKey(o: {
   const inner = wrappedJwk(jwk.privateKey);
   // `inner` null: a key stored without encryption (`jwks.disablePrivateKeyEncryption`, which Ember never sets).
   const privateJwk = JSON.parse(inner === null ? jwk.privateKey : await unwrap(c, inner)) as JsonWebKey;
-  const key = await unwrap(c, grant.key).catch(() => {
-    throw new GrantKeyUnreadable();
-  });
+  const read = await unwrapGrant(c, grant);
+  if (!read) throw new GrantKeyUnreadable();
+  const key = read.key;
   return { jwk: jwk.privateKey, grant: grant.raw, answer: { kid: jwk.id, alg: jwk.alg, jwk: privateJwk, grant: { kid: grant.kid, key } } };
 }

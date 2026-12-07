@@ -142,6 +142,17 @@ export default {
     const handled = await a.fetch(request);
     if (handled) return handled;
     const url = new URL(request.url);
+    if (url.pathname === "/__test/signing-key") {
+      // A refusal as the Worker sees it across the RPC boundary (b5's caller matches on the name in the message).
+      const ns = (env as unknown as Record<string, DurableObjectNamespace>)[url.searchParams.get("ns") ?? "AUTH"]!;
+      const stub = ns.get(ns.idFromName(url.searchParams.get("name") ?? "auth")) as unknown as { signingKey(): Promise<unknown> };
+      try {
+        await stub.signingKey();
+        return Response.json({ ok: true });
+      } catch (e) {
+        return Response.json({ ok: false, name: (e as Error).name, message: (e as Error).message, text: String(e) });
+      }
+    }
     if (url.pathname === "/whoami") {
       const r = await a.verifyRequestDetailed(request, { sensitive: url.searchParams.has("sensitive") });
       return Response.json(r, { status: r ? 200 : 401 });

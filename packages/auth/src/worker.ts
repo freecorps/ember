@@ -32,7 +32,20 @@ import {
   type PasswordPlan,
   type PasswordRule,
 } from "./password.ts";
-import { applyRewrap, GrantKeyUnreadable, jwksNames, keyStatus, loadSigningKey, planRewrap, RefreshDisabled, secretConfigOf, type AuthKeyStatus, type AuthSigningKey, type RewrapPlan, type SigningKeyMemo } from "./refresh/keys.ts";
+import {
+  GrantKeyUnreadable,
+  jwksNames,
+  keyStatus,
+  loadSigningKey,
+  RefreshDisabled,
+  rewrapKeys,
+  secretConfigOf,
+  type AuthKeyStatus,
+  type AuthSigningKey,
+  type RotatedJwks,
+  type SecretConfig,
+  type SigningKeyMemo,
+} from "./refresh/keys.ts";
 import { internalRefreshOn } from "./refresh/test-flag.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
@@ -152,13 +165,14 @@ export type AuthStats = {
   plannedHashes: number;
   plannedVerifies: number;
   migration: string[];
-  /** Times the grant key was found unreadable (a secret generation deleted by hand, D-b12). */
+  /**
+   * Refusals because the grant key was unreadable (a secret generation deleted or overwritten by hand, D-b12): one per
+   * refused `signingKey()`, per boot and per rotation that could not re-wrap it. Status reads do not count.
+   */
   grantKeyUnreadable: number;
 };
 
-/** `rotateJwks`' answer: the public JWKS, plus the generation the key material is now wrapped under. */
-export type RotatedJwks = JSONWebKeySet & { wrappedUnder?: number };
-export type { AuthKeyStatus, AuthSigningKey };
+export type { AuthKeyStatus, AuthSigningKey, RotatedJwks };
 
 type AuthInstance = {
   handler(request: Request): Promise<Response>;
@@ -386,7 +400,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
       await this.migrate();
-      await this.#rewrapKeys("boot");
+      // The boot does not initialize Better Auth: the secret config is recomputed with Better Auth's rules.
+      await this.#rewrapKeys("boot", secretConfigOf(this.options));
       // Profile sync: journal user writes atomically (triggers), so a change whose after-hook never ran (the DO died
       // in between) is recovered by the outbox alarm. A table rebuild drops triggers and an added column or a kind
       // change must reach the delete trigger's body: they are re-created (atomically) unless sqlite_master already
@@ -423,14 +438,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       await this.auth.api.signJWT!({ body: { payload: { sub: "ember:key-rotation" } } });
       const jwks = await this.getJwks();
       // D-b12 step 2: the new JWT key is minted under the newest generation; the grant key follows it here too.
-      await this.#rewrapKeys("rotation");
-      const { wrappedUnder } = await this.authStatus();
+      const c = ctx.secretConfig as SecretConfig;
+      await this.#rewrapKeys("rotation", c);
+      const { wrappedUnder } = await keyStatus(this.ctx.storage.sql, jwksNames(this.options), c);
       return wrappedUnder === null ? jwks : { ...jwks, wrappedUnder };
     }
 
-    /** Better Auth's secret config (the generations bound to this DO) and the `jwks` names. */
-    #keyContext() {
-      return { sql: this.ctx.storage.sql, n: jwksNames(this.options), c: secretConfigOf(this.options) };
+    /**
+     * The `jwks` names and a secret config (the generations bound to this DO): Better Auth's own once it is initialized
+     * (`$context.secretConfig`), the same rules recomputed at boot (`secretConfigOf`), which must not initialize it.
+     */
+    async #keyContext(c?: SecretConfig) {
+      return { sql: this.ctx.storage.sql, n: jwksNames(this.options), c: c ?? ((await this.auth.$context).secretConfig as SecretConfig) };
     }
 
     #noteGrantUnreadable(): void {
@@ -448,18 +467,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * is older (or bare hex once a versioned one is bound), in one transaction. At boot no other event runs meanwhile;
      * elsewhere each write applies only to the value it was planned from.
      */
-    async #rewrapKeys(when: "boot" | "rotation"): Promise<void> {
-      const { sql, n, c } = this.#keyContext();
-      let plan: RewrapPlan;
-      try {
-        plan = await planRewrap(sql, n, c);
-      } catch (e) {
-        // Never a reason for the object not to start: Better Auth reads the keys as before.
-        console.error(`ember: auth key re-wrap (${when}) failed: ${(e as Error).message}`);
-        return;
-      }
-      if (plan.grantUnreadable) this.#noteGrantUnreadable();
-      if (plan.grant || plan.jwk) this.ctx.storage.transactionSync(() => applyRewrap(sql, n, plan));
+    async #rewrapKeys(when: "boot" | "rotation", c: SecretConfig): Promise<void> {
+      const r = await rewrapKeys({ sql: this.ctx.storage.sql, n: jwksNames(this.options), c, transaction: (fn) => this.ctx.storage.transactionSync(fn) });
+      // Never a reason for the object not to start: Better Auth reads the keys as before.
+      if (r.error !== undefined) console.error(`ember: auth key re-wrap (${when}) failed: ${r.error}`);
+      if (r.grantUnreadable) this.#noteGrantUnreadable();
     }
 
     async signingKey(): Promise<AuthSigningKey> {
@@ -471,7 +483,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       try {
         // None live: Better Auth's own path mints one (`resolveSigningKey`), under the newest generation. The grant key
         // is generated lazily at the first call (slice b1; from b2 with the feed): random, wrapped at rest (D-b6).
-        this.#keyMemo = await loadSigningKey({ ...this.#keyContext(), mint: () => this.auth.api.signJWT!({ body: { payload: { sub: "ember:signing-key" } } }), memo: this.#keyMemo });
+        this.#keyMemo = await loadSigningKey({ ...(await this.#keyContext()), mint: () => this.auth.api.signJWT!({ body: { payload: { sub: "ember:signing-key" } } }), memo: this.#keyMemo });
       } catch (e) {
         if (e instanceof GrantKeyUnreadable) this.#noteGrantUnreadable();
         throw e;
@@ -479,11 +491,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.#keyMemo.answer;
     }
 
+    /** Reports only: an unreadable grant key is counted where something is refused (`grantKeyUnreadable`). */
     async authStatus(): Promise<AuthKeyStatus> {
-      const { sql, n, c } = this.#keyContext();
-      const status = await keyStatus(sql, n, c);
-      if (status.grantKey === "unreadable") this.#noteGrantUnreadable();
-      return status;
+      const { sql, n, c } = await this.#keyContext();
+      return keyStatus(sql, n, c);
     }
 
     /** The user's current row for profile sync (outbox recovery of a lost hook), or null when it is gone. */
