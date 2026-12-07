@@ -161,6 +161,20 @@ describe("GET /api/_ember/auth/status (#217)", () => {
     expect(await get(auth)).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 2 } });
     expect(seen).toEqual([{}]);
     expect((await get(auth, "POST")).status).toBe(405);
+    // The hook is called with its receiver: a class-based hook reading `this` works.
+    class Hook {
+      #wrappedUnder = 5;
+      verify() {
+        return null;
+      }
+      async rotateKeys() {
+        return { keys: [] };
+      }
+      async status() {
+        return { grantKey: "absent" as const, wrappedUnder: this.#wrappedUnder };
+      }
+    }
+    expect(await get(new Hook())).toEqual({ status: 200, body: { ok: true, grantKey: "absent", wrappedUnder: 5 } });
     const failing = { ...auth, status: async () => Promise.reject(new Error("boom")) };
     expect(await get(failing)).toEqual({ status: 500, body: { ok: false, error: { code: "AuthError", message: "boom" } } });
   });

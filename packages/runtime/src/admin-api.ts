@@ -1034,14 +1034,15 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
   if (p === "/api/_ember/auth/revoke-sockets") return revokeSocketsEndpoint(request, deps);
   if (p === "/api/_ember/auth/status") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
-    const status = deps.config.auth?.status;
-    if (!status) {
+    const auth = deps.config.auth;
+    if (!auth?.status) {
       // A local Auth DO from an older `@freecorps/ember-auth`: it has keys, but cannot report them.
-      if (deps.config.auth?.rotateKeys && !deps.config.auth.remote) return deps.error(501, "auth_status_unsupported", "this @freecorps/ember-auth does not report its key status: update it and redeploy");
+      if (auth?.rotateKeys && !auth.remote) return deps.error(501, "auth_status_unsupported", "this @freecorps/ember-auth does not report its key status: update it and redeploy");
       return deps.error(404, "no_local_auth", noLocalAuth(deps.config, "no auth keys here"));
     }
     try {
-      const s = await status(deps.env);
+      // Called on the hook (never detached): an implementation may read `this`.
+      const s = await auth.status(deps.env);
       return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder });
     } catch (e) {
       return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);
