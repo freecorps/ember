@@ -75,7 +75,7 @@
 // read acks without one; V12), "boot-arm" (no re-arm at boot: a reset before the arm strands the queue),
 // "boot-pending" (the boot does not repair a pending proposal: a crash after the root's ack of `copying` leaves
 // `global:main` at `global`) and "arm-after-answer" (round 0's order: the bucket answers, then arms; a reset in between
-// // strands the queue, since the caller, answered ok, never retries and nothing else boots the bucket), "queue-apart" (the
+// strands the queue, since the caller, answered ok, never retries and nothing else boots the bucket), "queue-apart" (the
 // row queued in a transaction apart from its bucket row's, a reset between them: the mirror rows check),
 // "retire-recheck" (the phase checked only before the freeze read's await: a read that commits `retired` is followed by a
 // write; the retire job), "cap-apart" (every waiter of a freeze read decides before any writes: a write past the
@@ -94,34 +94,40 @@
 // reduced, runs unreduced (fix round 1, B7): 5.37·10⁶ states, within D's S budget of 6·10⁶, the exception §12.1's per-job
 // budget states for D (every other sub-model but C2 has 2.5·10⁶), which `d.test.ts` enforces on every D S job.
 //
-// Measured (slice 2, #218, fix round 2; Apple M3, 8 cores, 16 GB, Node 24). §12.1's estimates for row D (with the
-// retirement, the reader and the versions with different `p`, which slice 2 does not model yet): S ≤ 1.5·10⁶ states
-// per job, F ≤ 9.3·10⁷, ≈ 37 B per state.
-//   S (`test:model`, d.test.ts: 6 jobs with safety and liveness, the POR check on the 3 version-none jobs, the vector
-//   check on the 6, 10 seeded bugs; with A1a's suite, 186 s in all, peak RSS 912 MB):
+// Measured (slice 2, #218, fix round 4; Apple M3, 8 cores, 16 GB, Node 24). §12.1's estimates for row D (with the
+// reader and the versions with different `p`, which slice 2 does not model yet): S ≤ 1.5·10⁶ states per job,
+// F ≤ 9.3·10⁷, ≈ 37 B per state.
+//   S (`test:model`, d.test.ts: 7 jobs with safety and liveness, the POR check on the 4 version-none jobs, the vector
+//   check on the 7, 13 seeded bugs; d.test.ts alone 188 s, peak RSS 905 MB; each job below in its own process):
 //     scenario              states     safety + liveness transitions   wall     B/state  peak RSS
-//     none / none            45,643       163,228 +    316,255          0.7 s   151       91 MB
-//     none / quarantine      27,881       101,126 +    191,080          0.4 s   210       95 MB
-//     none / freeze         164,341       616,058 +  1,190,704          2.5 s   104      135 MB
-//     rollback / none     1,636,681     9,130,585 + 16,895,630         32.8 s    80      415 MB
-//     rollback / quarantine 621,602     3,255,072 +  5,869,397         11.8 s   103      415 MB
-//     rollback / freeze   5,367,371    30,481,357 + 56,068,069        115.2 s    99      823 MB
-//   Seeded bugs: 12 in 1 step (1 ms), 54 in 12 steps (1.1 s), copy-groups in 8 (10 ms), m5 in 6 (4 ms), f15 (a
-//   deadlock) in 22 steps (16.6 s, in the rollback / none job, run first), b1-skip (V12) in 6 (2 ms), boot-arm (a
-//   deadlock) in 19 (0.3 s), boot-pending (a deadlock) in 7 (0.3 s), arm-after-answer (a deadlock) in 16 (0.3 s).
+//     none / none            67,043       242,538 +    467,607          1.0 s   143      144 MB
+//     none / quarantine      39,519       143,841 +    270,325          0.6 s   175      135 MB
+//     none / freeze         235,341       884,929 +  1,710,091          3.6 s    82      170 MB
+//     none / retire         144,315       583,364 +  1,088,504          2.2 s   104      165 MB
+//     rollback / none     1,636,681     9,130,585 + 16,895,630         32.3 s    80      444 MB
+//     rollback / quarantine 621,602     3,255,072 +  5,869,397         11.4 s   103      278 MB
+//     rollback / freeze   5,367,371    30,481,357 + 56,068,069        110.2 s    99      954 MB
+//   The rollback jobs' counts are fix round 2's: the refusal and the retire job are version-none only.
+//   Seeded bugs: 12 in 1 step (2 ms), 54 in 12 steps (1.7 s), copy-groups in 8 (13 ms), m5 in 6 (7 ms), f15 (a
+//   deadlock) in 22 steps (16.7 s, in the rollback / none job, run first), b1-skip (V12) in 6 (4 ms), boot-arm (a
+//   deadlock) in 19 (0.5 s), boot-pending (a deadlock) in 7 (0.4 s), arm-after-answer (a deadlock) in 16 (0.5 s),
+//   queue-apart (mirror rows) in 2 (< 1 ms), retire-recheck in 16 (0.1 s, the retire job), no-refusal-fallback (a
+//   livelock) in 14 (0.3 s), cap-apart (EE15) in 10 (74 ms, the none / freeze job at F bounds).
 //   F (`test:model:f d:<row>`, one process per row under the heavy lock; POR, safety only, budget 10⁸):
 //     row  scenario                 states        transitions   wall      transitions/s  B/state  peak RSS
-//     d:0  none / none              2,653,306     13,195,531    29.7 s   443,955        84       554 MB
-//     d:1  none / quarantine        2,003,548      9,769,433    22.0 s   443,520        64       393 MB
-//     d:2  none / freeze            8,469,098     48,194,543   109.4 s   440,714       109       1.34 GB
+//     d:0  none / none              6,448,284     35,430,293    77.4 s   457,874        76       857 MB
+//     d:1  none / quarantine        4,534,857     24,187,656    53.3 s   454,107        94       827 MB
+//     d:2  none / freeze           20,043,726    122,856,219   270.1 s   454,805        93       2.42 GB
 //     d:3  rollback / none          4,926,582     25,145,977    57.2 s   440,002        96       911 MB
 //     d:4  rollback / quarantine    3,644,664     18,287,544    41.3 s   443,115        73       643 MB
 //     d:5  rollback / freeze       16,725,130     96,668,996   218.5 s   442,498        68       1.63 GB
-//   Against §12.1's estimates: every F job is under 9.3·10⁷ (the largest 1.67·10⁷); two S jobs are over the 1.5·10⁶
-//   per-job estimate, rollback / none (1.64·10⁶) and the unreduced rollback / freeze (5.37·10⁶), both within D's
-//   stated S budget above. Bytes per state are 64–109 at the jobs above 10⁵ states (A1a's header says why the compact
-//   checker exceeds the planned 37 B). Peak RSS is the process's (`/usr/bin/time -l`). The largest collision
-//   probability (n²/2⁶⁵), d:5's, is 7.6·10⁻⁶.
+//     d:6  none / retire           12,704,925     74,194,239   161.8 s   458,445        79       1.41 GB
+//   d:3–d:5 are fix round 2's runs: their scenarios' code and S counts are unchanged since.
+//   Against §12.1's estimates: every F job is under 9.3·10⁷ (the largest, d:2, 2.0·10⁷); two S jobs are over the
+//   1.5·10⁶ per-job estimate, rollback / none (1.64·10⁶) and the unreduced rollback / freeze (5.37·10⁶), both within
+//   D's stated S budget above. Bytes per state are 68–104 at the jobs above 10⁵ states (A1a's header says why the
+//   compact checker exceeds the planned 37 B). Peak RSS is the process's (`/usr/bin/time -l`). The largest collision
+//   probability (n²/2⁶⁵), d:2's, is 1.1·10⁻⁵.
 
 import type { Model, Step } from "./checker.ts";
 
