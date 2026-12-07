@@ -678,6 +678,89 @@ describe("the registration's legacy write (V12, m9) and the bucket's alarm (I15)
     expect(await legacyRow(name!)).not.toBeNull();
   });
 
+  /** Runs `fn` in bucket 11 with its storage's `getAlarm` or `setAlarm` failing once, and records unhandled rejections. */
+  const failingOnce = (method: "getAlarm" | "setAlarm", fn: (dir: DirBucket, state: DurableObjectState) => Promise<void>) =>
+    runInDurableObject(bucket(11), async (i: Shard, state) => {
+      const dir = inner(i).dir as unknown as { storage: DurableObjectStorage };
+      const real = dir.storage;
+      let failures = 0;
+      dir.storage = new Proxy(real, {
+        get(t, k) {
+          if (k === method)
+            return (...a: unknown[]) => {
+              if (failures++ === 0) return Promise.reject(new Error(`injected ${method} failure`));
+              return (t[method] as (...x: unknown[]) => unknown)(...a);
+            };
+          const v: unknown = Reflect.get(t, k);
+          return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+        },
+      });
+      const unhandled: string[] = [];
+      const onUnhandled = (ev: PromiseRejectionEvent) => {
+        unhandled.push(String((ev.reason as Error)?.message ?? ev.reason));
+        ev.preventDefault();
+      };
+      globalThis.addEventListener("unhandledrejection", onUnhandled);
+      const errors: unknown[][] = [];
+      const realError = console.error;
+      console.error = (...a: unknown[]) => void errors.push(a);
+      try {
+        await fn(inner(i).dir, state);
+        return { failures, unhandled, logged: errors.map((a) => String(a[0])) };
+      } finally {
+        console.error = realError;
+        globalThis.removeEventListener("unhandledrejection", onUnhandled);
+        dir.storage = real;
+      }
+    });
+  const settle = () => new Promise((r) => setTimeout(r, 50));
+  const noAlarm = () =>
+    runInDurableObject(bucket(11), (_i: Shard, state) => {
+      state.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'mirror_alarm'");
+      return state.storage.deleteAlarm();
+    });
+
+  it("the boot's alarm check that fails is no unhandled rejection: it is logged, and the next request arms the queue (Mira r4832046116)", async () => {
+    await drain(11);
+    const [name] = names("rearm", 1, 11);
+    expect(await bucket(11).dirRegister({ ...L, b: 11, shard: name! })).toMatchObject({ ok: true });
+    await noAlarm();
+    const seen = await failingOnce("getAlarm", async (dir, state) => {
+      (dir as unknown as { rearmAtBoot(): void }).rearmAtBoot();
+      await settle();
+      expect(await state.storage.getAlarm()).toBeNull(); // the check failed: nothing armed yet
+      dir.kinds(); // the next request checks again
+      await settle();
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+    expect(seen.failures).toBe(2);
+    expect(seen.unhandled).toEqual([]);
+    expect(seen.logged).toEqual([expect.stringMatching(/bucket 11 could not read its legacy mirror's alarm; its next request checks again/)]);
+    await drain(11);
+    expect(await legacyRow(name!)).not.toBeNull();
+  });
+
+  it("an arm whose setAlarm fails is no unhandled rejection: it is logged, and the next request arms the queue (Mira r4832046116)", async () => {
+    await drain(11);
+    await noAlarm();
+    const [name] = names("rearm", 1, 11);
+    const seen = await failingOnce("setAlarm", async (dir, state) => {
+      expect(await dir.register({ ...L, b: 11, shard: name! })).toMatchObject({ ok: true });
+      await settle();
+      expect(await state.storage.getAlarm()).toBeNull(); // the arm failed
+      // `mirror_alarm` is cleared, so a later arm is not skipped as already set.
+      expect(state.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'mirror_alarm'").toArray()).toEqual([]);
+      dir.kinds(); // the next request checks again
+      await settle();
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+    expect(seen.failures).toBe(2);
+    expect(seen.unhandled).toEqual([]);
+    expect(seen.logged).toEqual([expect.stringMatching(/bucket 11 could not set its legacy mirror's alarm; its next request checks again/)]);
+    await drain(11);
+    expect(await legacyRow(name!)).not.toBeNull();
+  });
+
   it("legacyMirror answers per row: a name this version refuses is skipped and reported, the rest applied", async () => {
     const [good] = names("perrow", 1);
     expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [{ shard: "nocolon", registeredAt: 1 }, { shard: good!, registeredAt: 7 }] })).toEqual({ ok: true, state: "applied", applied: 1, skipped: ["nocolon"] });

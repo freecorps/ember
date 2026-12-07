@@ -387,6 +387,7 @@ export class DirBucket extends DirectoryObject {
 
   /** `dirRegister` (catalog §5): the shard's row, after its group's occupancy; the bucket's clock stamps it. */
   async register(a: DirRegisterArgs): Promise<DirAnswer<DirRegistered>> {
+    this.retryArm();
     const bad = this.check(a, [a.shard]);
     if (bad) return bad;
     const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
@@ -419,6 +420,7 @@ export class DirBucket extends DirectoryObject {
 
   /** `dirImport` (the legacy copy, §9.2): rows with their `registeredAt`, `origin = legacy`, in one transaction. */
   async import(a: DirImportArgs): Promise<DirAnswer<{ p: number; inserted: number; existing: number }>> {
+    this.retryArm();
     if (!Array.isArray(a.rows) || a.rows.length > DIR_IMPORT_MAX) return refuse("DirectoryMismatch", "batch", `dirImport takes 0..${DIR_IMPORT_MAX} rows`);
     const bad = this.check(
       a,
@@ -441,6 +443,7 @@ export class DirBucket extends DirectoryObject {
 
   /** `dirPage` (§3): rows of one kind in order-key order, after `after`, at most `limit`, and whether more follow. */
   page(a: DirPageArgs): DirAnswer<{ p: number; rows: DirShardRow[]; more: boolean }> {
+    this.retryArm();
     const bad = this.check(a, []);
     if (bad) return bad;
     if (a.ns !== SHARDS || typeof a.range !== "string") return refuse("DirectoryMismatch", "namespace", `bucket ${this.b} pages the shards namespace by kind`);
@@ -457,6 +460,7 @@ export class DirBucket extends DirectoryObject {
 
   /** `dirGet` (§3): one shard's row, or null. */
   get(a: { b: number; shard: string }): DirAnswer<{ row: DirShardRow | null }> {
+    this.retryArm();
     if (typeof a.shard !== "string" || !isValidShardName(a.shard)) return refuse("DirectoryMismatch", "shard", `not a shard name: ${JSON.stringify(a.shard)}`);
     const mine = this.record();
     if (mine && bucketOf(a.shard, mine.n) !== this.b) return refuse("DirectoryMismatch", "route", `${a.shard} belongs to bucket ${bucketOf(a.shard, mine.n)}, not ${this.b}`);
@@ -481,19 +485,53 @@ export class DirBucket extends DirectoryObject {
     const set = this.meta("mirror_alarm");
     if (set !== null && Number(set) <= at) return;
     this.setMeta("mirror_alarm", String(at));
-    void this.storage.setAlarm(at);
+    // A failed write leaves no alarm: `mirror_alarm` would make every later arm a no-op, so it is cleared (unless a
+    // later arm replaced it) and the check runs again on the next request (`retryArm`), or at the next boot.
+    Promise.resolve(this.storage.setAlarm(at)).catch((e: unknown) => {
+      if (this.meta("mirror_alarm") === String(at)) this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'mirror_alarm'");
+      this.armFailed("set", e);
+    });
   }
+
+  /** Set when the alarm's check or write failed: the next request runs the check again (`retryArm`). */
+  private rearmDue = false;
+  /** The check in flight (one at a time). */
+  private rearming = false;
 
   /** A queue with no alarm (a reset between the queued row and the arm, an alarm that exhausted its retries) is armed at boot. */
   private rearmAtBoot(): void {
+    this.rearm();
+  }
+
+  /** The next request after a failed check or arm runs the check again. */
+  private retryArm(): void {
+    if (this.rearmDue && !this.rearming) this.rearm();
+  }
+
+  /**
+   * Arms a queue that has no alarm. Never a floating rejection: a failed `getAlarm()` (or the arm's `setAlarm()`)
+   * is logged and leaves `rearmDue`, so the next request checks again, and a reset of the bucket checks at its boot.
+   */
+  private rearm(): void {
+    this.rearmDue = false;
     if (this.meta("mirror_stopped") !== null || !this.hasMirror) return;
     const first = this.rows("SELECT at FROM _ember_dir_mirror ORDER BY at, kind, key LIMIT 1")[0];
     if (!first) return;
-    void this.storage.getAlarm().then((cur) => {
-      if (cur !== null) return;
-      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'mirror_alarm'");
-      this.arm(Math.max(Date.now(), Number(first.at) + MIRROR_WAIT_MS, Number(this.meta("mirror_retry_at") ?? 0)));
-    });
+    this.rearming = true;
+    Promise.resolve()
+      .then(() => this.storage.getAlarm())
+      .then((cur) => {
+        if (cur !== null) return;
+        this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'mirror_alarm'");
+        this.arm(Math.max(Date.now(), Number(first.at) + MIRROR_WAIT_MS, Number(this.meta("mirror_retry_at") ?? 0)));
+      })
+      .catch((e: unknown) => this.armFailed("check", e))
+      .finally(() => (this.rearming = false));
+  }
+
+  private armFailed(what: "check" | "set", e: unknown): void {
+    this.rearmDue = true;
+    console.error(`ember: shard catalog: bucket ${this.b} could not ${what === "check" ? "read" : "set"} its legacy mirror's alarm; its next request checks again`, e);
   }
 
   /**
@@ -578,6 +616,7 @@ export class DirBucket extends DirectoryObject {
 
   /** `dirKinds(b)` (§2, V7): the (namespace, group) pairs this bucket holds. */
   kinds(): DirAnswer<{ pairs: Array<[string, string]> }> {
+    this.retryArm();
     return { ok: true, pairs: this.rows("SELECT ns, grp FROM _ember_dir_kinds ORDER BY ns, grp").map((r) => [String(r.ns), String(r.grp)]) };
   }
 }
