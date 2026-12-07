@@ -30,17 +30,24 @@ export function staticIssuer(o: { baseURL?: string | undefined; env: AuthEnv; co
   return jwtIssuer(o.baseURL ?? stringEnv(o.env, "EMBER_AUTH_URL") ?? o.config.baseURL);
 }
 
-const DURATION_UNITS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86_400, w: 604_800, mo: 2_592_000, y: 31_557_600 };
+// Better Auth's `utils/time.mjs`, constant for constant: the result is `Math.round(n * unitMs / 1000)`, and rounding
+// the same float product is what keeps `exp - iat` equal to the DO's for every fractional TTL ("2.175m": 130 s).
+const SEC = 1e3;
+const MIN = SEC * 60;
+const HOUR = MIN * 60;
+const DAY = HOUR * 24;
+const WEEK = DAY * 7;
+const MONTH = DAY * 30;
+const YEAR = DAY * 365.25;
 const DURATION_RE = /^(\+|-)? ?(\d+|\d+\.\d+) ?(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w|months?|mo|years?|yrs?|y)(?: (ago|from now))?$/i;
-const unitOf = (u: string): number => {
-  const l = u.toLowerCase();
-  if (l === "mo" || l.startsWith("month")) return DURATION_UNITS.mo!;
-  if (l.startsWith("y")) return DURATION_UNITS.y!;
-  if (l.startsWith("w")) return DURATION_UNITS.w!;
-  if (l.startsWith("d")) return DURATION_UNITS.d!;
-  if (l.startsWith("h")) return DURATION_UNITS.h!;
-  if (l.startsWith("m")) return DURATION_UNITS.m!;
-  return DURATION_UNITS.s!;
+const UNIT_MS: Record<string, number> = {
+  years: YEAR, year: YEAR, yrs: YEAR, yr: YEAR, y: YEAR,
+  months: MONTH, month: MONTH, mo: MONTH,
+  weeks: WEEK, week: WEEK, w: WEEK,
+  days: DAY, day: DAY, d: DAY,
+  hours: HOUR, hour: HOUR, hrs: HOUR, hr: HOUR, h: HOUR,
+  minutes: MIN, minute: MIN, mins: MIN, min: MIN, m: MIN,
+  seconds: SEC, second: SEC, secs: SEC, sec: SEC, s: SEC,
 };
 
 /**
@@ -53,8 +60,10 @@ export function jwtTtlSeconds(ttl: unknown): number | null {
   if (typeof ttl !== "string") return null;
   const m = DURATION_RE.exec(ttl);
   if (!m || (m[4] && m[1])) return null;
-  const seconds = Math.round(parseFloat(m[2]!) * unitOf(m[3]!));
-  return m[1] === "-" || m[4] === "ago" ? -seconds : seconds;
+  const unit = UNIT_MS[m[3]!.toLowerCase()];
+  if (unit === undefined) return null;
+  const ms = parseFloat(m[2]!) * unit;
+  return Math.round((m[1] === "-" || m[4] === "ago" ? -ms : ms) / 1000);
 }
 
 export const stringEnv = (env: AuthEnv, k: string) => (typeof env[k] === "string" && env[k] ? (env[k] as string) : undefined);

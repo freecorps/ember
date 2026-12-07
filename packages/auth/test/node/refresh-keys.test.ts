@@ -256,6 +256,23 @@ describe("static jwtTtl and issuer", () => {
     expect(jwtTtlSeconds("soon")).toBeNull();
   });
 
+  it("jwtTtlSeconds = toExpJWT, brute force: 0 to 40 in steps of 0.001 and every unit spelling, signs and suffixes", () => {
+    expect(jwtTtlSeconds("2.175m")).toBe(130);
+    const units = ["s", "sec", "secs", "second", "seconds", "m", "min", "mins", "minute", "minutes", "h", "hr", "hrs", "hour", "hours", "d", "day", "days", "w", "week", "weeks", "mo", "month", "months", "y", "yr", "yrs", "year", "years"];
+    const numbers: string[] = [];
+    for (let i = 0; i <= 40_000; i++) numbers.push(i % 1000 === 0 ? String(i / 1000) : (i / 1000).toFixed(3).replace(/0+$/, ""));
+    let checked = 0;
+    for (const u of units) {
+      for (const n of numbers) {
+        const ttl = `${n}${u}`;
+        if (jwtTtlSeconds(ttl) !== toExpJWT(ttl, 0)) expect(jwtTtlSeconds(ttl), ttl).toBe(toExpJWT(ttl, 0));
+        checked++;
+      }
+      for (const ttl of [`1.5 ${u}`, `-2.175 ${u}`, `+0.5${u}`, `3 ${u} ago`, `2.5 ${u} from now`, `7${u.toUpperCase()}`]) expect(jwtTtlSeconds(ttl), ttl).toBe(toExpJWT(ttl, 0));
+    }
+    expect(checked).toBe(units.length * 40_001);
+  });
+
   it("staticIssuer: settings, then EMBER_AUTH_URL, then the config's baseURL; null when none", () => {
     expect(staticIssuer({ baseURL: "https://a.example/x", env: { EMBER_AUTH_URL: "https://b.example" }, config: { baseURL: "https://c.example" } })).toBe("https://a.example");
     expect(staticIssuer({ env: { EMBER_AUTH_URL: "https://b.example/api" }, config: { baseURL: "https://c.example" } })).toBe("https://b.example");
