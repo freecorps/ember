@@ -1,6 +1,7 @@
 import { DurableObject, env } from "cloudflare:workers";
-import { emberAuth } from "../src/worker.ts";
+import { emberAuth, type EmberAuthSettings } from "../src/worker.ts";
 import { emberAuthLazy } from "../src/lazy.ts";
+import { withInternalRefreshForTests } from "../src/refresh/test-flag.ts";
 import { defineAuth, resolveAuthConfig } from "../src/define.ts";
 import { authStaticSettings, staticSettingsOfResolved } from "../src/settings.ts";
 import config from "./auth.config.ts";
@@ -43,18 +44,28 @@ export const LazyAuth = lazyAuth.Auth;
  * Worker-side refresh's key handoff (#217 b1): the same config with the internal test flag, in its own Auth DOs (full:
  * `AUTH_REFRESH`; lazy, `emberAuthLazy`'s forwarding: `AUTH_REFRESH_LAZY`).
  */
-export const refreshAuth = emberAuth(config, { project: "acme", binding: "AUTH_REFRESH", internalRefreshForTests: true });
+export const refreshAuth = emberAuth(config, withInternalRefreshForTests({ project: "acme", binding: "AUTH_REFRESH" }));
 export const RefreshAuth = refreshAuth.Auth;
-export const refreshLazy = emberAuthLazy(async () => ({ default: config }), { project: "acme", binding: "AUTH_REFRESH_LAZY", static: knownStatic, internalRefreshForTests: true });
+export const refreshLazy = emberAuthLazy(async () => ({ default: config }), withInternalRefreshForTests({ project: "acme", binding: "AUTH_REFRESH_LAZY", static: knownStatic }));
 export const LazyRefreshAuth = refreshLazy.Auth;
 /** The same, with a rotated auth secret bound (`EMBER_AUTH_SECRET_R1`): the re-wrap of D-b12 (`AUTH_REFRESH_R1`). */
 export const ROTATED_SECRET = "rotated-secret-generation-1-rotated-secret-0123456789";
-export const refreshRotatedAuth = emberAuth(config, { project: "acme", binding: "AUTH_REFRESH_R1", internalRefreshForTests: true });
+export const refreshRotatedAuth = emberAuth(config, withInternalRefreshForTests({ project: "acme", binding: "AUTH_REFRESH_R1" }));
 export class RotatedRefreshAuth extends refreshRotatedAuth.Auth {
   constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
     super(ctx, { ...env, EMBER_AUTH_SECRET_R1: ROTATED_SECRET });
   }
 }
+
+/**
+ * An app that tries to turn the Worker-side refresh on through the public options (#217 A5): the settings key and an
+ * `ember` key of the old name do nothing (`AUTH_PUBLIC_FLAG`).
+ */
+export const publicFlagAuth = emberAuth(
+  defineAuth({ emailAndPassword: { enabled: true }, ember: { internalRefreshForTests: true } as never }),
+  { project: "acme", binding: "AUTH_PUBLIC_FLAG", internalRefreshForTests: true, refresh: { mode: "worker" } } as unknown as EmberAuthSettings,
+);
+export const PublicFlagAuth = publicFlagAuth.Auth;
 
 /** What the passwords Auth DO's profile hook received (hidden fields must not be there). */
 export const pwUserEvents: { event: string; user: Record<string, unknown> }[] = [];

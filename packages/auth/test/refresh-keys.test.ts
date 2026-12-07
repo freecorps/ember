@@ -9,7 +9,7 @@ import { symmetricEncrypt } from "better-auth/crypto";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import { importSigningKey, mintJwt } from "../src/refresh/mint.ts";
-import type { AuthRpc } from "../src/worker.ts";
+import type { AuthRpc, EmberAuthSettings } from "../src/worker.ts";
 import { ORIGIN, rnd } from "./helpers.ts";
 import { refreshAuth, refreshLazy, ROTATED_SECRET } from "./worker.ts";
 
@@ -32,6 +32,16 @@ describe("Auth.signingKey(): the internal test flag", () => {
       await refused(stub, /RefreshDisabled/);
       expect(await stub.authStatus()).toMatchObject({ grantKey: "absent" });
     }
+  });
+
+  it("the public options cannot turn it on: an EmberAuthSettings key or an ember key of the flag's name does nothing", async () => {
+    const stub = stubOf(env.AUTH_PUBLIC_FLAG, `public-${rnd()}`);
+    await refused(stub, /RefreshDisabled/);
+    expect(await stub.authStatus()).toEqual({ grantKey: "absent", wrappedUnder: null });
+    // Not a published option either.
+    // @ts-expect-error the flag is no EmberAuthSettings property (refresh/test-flag.ts)
+    const settings: EmberAuthSettings = { project: "acme", internalRefreshForTests: true };
+    expect(settings).toBeTruthy();
   });
 });
 

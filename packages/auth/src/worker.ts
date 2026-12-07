@@ -33,6 +33,7 @@ import {
   type PasswordRule,
 } from "./password.ts";
 import { applyRewrap, GrantKeyUnreadable, jwksNames, keyStatus, loadSigningKey, planRewrap, RefreshDisabled, secretConfigOf, type AuthKeyStatus, type AuthSigningKey, type RewrapPlan, type SigningKeyMemo } from "./refresh/keys.ts";
+import { internalRefreshOn } from "./refresh/test-flag.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -85,11 +86,6 @@ export interface EmberAuthSettings {
    * session. `header`: the plugin's `apiKeyHeaders` (default `x-api-key`).
    */
   apiKeys?: boolean | { header?: string };
-  /**
-   * @internal Test flag of Worker-side JWT refresh (#217, docs/design/auth-refresh.md §10), until slice b5 ships
-   * `ember.refresh`: the Auth DO serves `signingKey()` only with it. Never set it in an app.
-   */
-  internalRefreshForTests?: boolean;
 }
 
 /** RPC surface of the Auth DO used by the Worker (narrow on purpose: Better Auth types are huge). */
@@ -108,7 +104,7 @@ export interface AuthRpc {
   rotateJwks(): Promise<RotatedJwks>;
   /**
    * Internal (#217): the newest live JWT key, decrypted (minted first when none is live), and the grant key (generated at
-   * the first call). Throws `RefreshDisabled` unless the Worker-side refresh is on (`internalRefreshForTests` until b5).
+   * the first call). Throws `RefreshDisabled` unless the Worker-side refresh is on (until b5, only under the internal test flag).
    */
   signingKey(): Promise<AuthSigningKey>;
   /** The grant key's state and the generation the key material is wrapped under (`GET /api/_ember/auth/status`). */
@@ -276,6 +272,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   };
   const hasher: PasswordHooks = userPasswordHooks(config) ?? defaultHasher;
   const workerStats = { workerHashes: 0, workerVerifies: 0 };
+  // Worker-side refresh (#217): off unless the internal test flag is set (`refresh/test-flag.ts`; b5's option later).
+  const refreshOn = internalRefreshOn(settings);
   if (settings.turnstile && (config.plugins ?? []).some((p) => p.id === "captcha")) {
     throw new Error("auth: auth.turnstile (ember.json) and a captcha() plugin in auth.config.ts are mutually exclusive: keep one");
   }
@@ -469,7 +467,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async #signingKey(): Promise<AuthSigningKey> {
-      if (!settings.internalRefreshForTests) throw new RefreshDisabled();
+      if (!refreshOn) throw new RefreshDisabled();
       try {
         // None live: Better Auth's own path mints one (`resolveSigningKey`), under the newest generation. The grant key
         // is generated lazily at the first call (slice b1; from b2 with the feed): random, wrapped at rest (D-b6).
