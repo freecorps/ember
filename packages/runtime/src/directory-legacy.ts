@@ -19,6 +19,11 @@ const COPY_BATCH = 25_600;
 const COPY_RPCS = 32;
 const COPY_BACKOFF_MAX_MS = 60_000;
 const QUARANTINE_RECHECK_MS = 86_400_000;
+/** `GET /shards/quarantine`: entries per page, and the most recent drops listed. */
+export const QUARANTINE_PAGE = 1000;
+const DROPS_LISTED = 100;
+/** A drop's recorded `caller` is cut to this many characters. */
+export const CALLER_MAX = 200;
 const QUARANTINE = "_ember_dir_quarantine";
 const DROPS = "_ember_dir_quarantine_drops";
 const QUARANTINE_DDL = [
@@ -88,6 +93,8 @@ const unavailable = (message: string, reason: "directory" | "protocol" = "direct
 export class LegacyCatalog {
   /** The root-first commit in flight (V2: at most one), and whether this boot read the root's freeze (FF4, §4.6). */
   private inflight: Promise<boolean> | null = null;
+  /** Freeze proposals queued or in flight (EE15: the only round trip a registration does not wait out). */
+  private freezing = 0;
   private freezeRead = false;
   private backoff = 0;
 
@@ -116,22 +123,53 @@ export class LegacyCatalog {
   }
 
   /**
+   * The proposal (`legacy`, the freeze) a root-first call sent that no commit of the root's answer has acked yet,
+   * persisted before the send: the root may have merged it (a crash, a lost answer, or an older instance's call still
+   * on its way), so every later call carries it until one commits (V2, §9.2). Empty when nothing is pending.
+   */
+  private pending(): { legacy?: LegacyPhase; frozenAt?: number } {
+    const v = this.host.getMeta("dir_root_pending");
+    if (v === null) return {};
+    const p = ((): { legacy?: unknown; frozenAt?: unknown } | null => {
+      try {
+        return JSON.parse(v) as { legacy?: unknown; frozenAt?: unknown } | null;
+      } catch {
+        return null;
+      }
+    })();
+    return { ...(legacyRank(p?.legacy) > 0 ? { legacy: p!.legacy as LegacyPhase } : {}), ...(Number.isSafeInteger(p?.frozenAt) ? { frozenAt: p!.frozenAt as number } : {}) };
+  }
+
+  /**
    * A root-first commit (V2, DD7), one at a time: the root merges the proposal (`legacy` by maximum, the freeze by the
    * earliest time) and answers its values, which `global:main` then commits; with `global:main`'s own values as the
-   * proposal it is the read back (§4.6) that also pushes them to a reset root. False when the root did not ack.
+   * proposal it is the read back (§4.6) that also pushes them to a reset root. Every call also carries the pending
+   * proposal (above), so the commit that clears it covers whatever the root may have merged. False when the root did
+   * not ack.
    */
   private rootFirst(proposal: { legacy?: LegacyPhase; frozenAt?: number }): Promise<boolean> {
+    const freeze = proposal.frozenAt !== undefined;
+    if (freeze) this.freezing++;
     const run = (this.inflight ?? Promise.resolve(true)).then(async () => {
       try {
+        const pending = this.pending();
+        const legacy = legacyRank(pending.legacy) > legacyRank(proposal.legacy) ? pending.legacy : proposal.legacy;
+        const frozenAt = pending.frozenAt === undefined ? proposal.frozenAt : proposal.frozenAt === undefined ? pending.frozenAt : Math.min(pending.frozenAt, proposal.frozenAt);
+        if (legacy !== undefined || frozenAt !== undefined) this.host.setMeta("dir_root_pending", JSON.stringify({ ...(legacy !== undefined ? { legacy } : {}), ...(frozenAt !== undefined ? { frozenAt } : {}) }));
         const frozen = this.frozenAt;
-        const ans = await this.host.dirLegacy({ p: DIR_PROTOCOL, legacy: proposal.legacy ?? this.phase, ...(proposal.frozenAt !== undefined ? { frozenAt: proposal.frozenAt } : frozen !== null ? { frozenAt: frozen } : {}) });
-        if (!ans.ok) throw new Error(`${ans.code} (${ans.reason}): ${ans.message}`);
+        const ans = await this.host.dirLegacy({ p: DIR_PROTOCOL, legacy: legacyRank(legacy) > legacyRank(this.phase) ? legacy! : this.phase, ...(frozenAt !== undefined ? { frozenAt } : frozen !== null ? { frozenAt: frozen } : {}) });
+        if (!ans.ok) {
+          // A refusal (no layout adopted, another protocol): the root merged nothing, so nothing this call carried is pending.
+          this.host.deleteMeta("dir_root_pending");
+          throw new Error(`${ans.code} (${ans.reason}): ${ans.message}`);
+        }
         const before = legacyRank(this.phase);
         this.host.db.transaction(() => {
           if (legacyRank(ans.legacy) > legacyRank(this.phase)) this.host.setMeta("dir_legacy", ans.legacy);
           const f = this.frozenAt;
           if (ans.legacyFrozenAt !== null && (f === null || ans.legacyFrozenAt < f)) this.host.setMeta("dir_frozen_at", String(ans.legacyFrozenAt));
           if (this.host.getMeta("dir_record") === null) this.host.setMeta("dir_record", JSON.stringify(ans.record));
+          this.host.deleteMeta("dir_root_pending");
         });
         this.freezeRead = true;
         // A phase committed or read back (a crash between the root's ack and the commit, V2): the copy runs, or checks it is done.
@@ -140,6 +178,8 @@ export class LegacyCatalog {
       } catch (e) {
         console.error("ember: shard catalog: the directory root did not ack global:main's legacy state", e);
         return false;
+      } finally {
+        if (freeze) this.freezing--;
       }
     });
     this.inflight = run;
@@ -160,10 +200,18 @@ export class LegacyCatalog {
     return { ok, legacy: this.phase };
   }
 
-  /** At boot (F15): from `copying` on, a tail the copy has not reached (old code wrote it) or an unfinished phase. */
+  /**
+   * At boot: a proposal the root may have acked before a crash is proposed again by the alarm (V2; a raised phase wakes the copy); from
+   * `copying` on, a tail the copy has not reached (old code wrote it, F15), an unfinished phase, or the quarantine's
+   * daily re-check (P1).
+   */
   boot(): void {
+    if (!DIR_TEST_FLAG) return;
+    // The repair runs in the alarm (`tick`), so a root that is down is retried with the copy's backoff.
+    if (this.host.getMeta("dir_root_pending") !== null) this.host.wake(Date.now());
     if (legacyRank(this.phase) < 1) return;
     if (this.phase === "copying" || this.host.getMeta("dir_copy_end") !== null || this.maxRowid() > this.cursor) this.host.wake(Date.now());
+    else if (this.quarantinedCount() > 0) this.host.wake(Math.max(Date.now(), Number(this.host.getMeta("dir_quarantine_check") ?? 0)));
   }
 
   /**
@@ -185,13 +233,42 @@ export class LegacyCatalog {
     return true;
   }
 
+  /**
+   * Whether a registration writes its legacy row before it acks (§4.2 V12, §5): always, but for the freeze, recorded,
+   * in its own round trip (EE15), or sent and unacked (`unknown`, FF4). Any other root-first commit in
+   * flight (a read, `copying`, `copied`) is waited out; a freeze that cannot be read refuses the registration (§4.6 m9).
+   */
+  private async legacyWritable(): Promise<boolean> {
+    for (;;) {
+      // A freeze sent and not yet acked (pending) may be recorded in the root: a known `unknown` (FF4).
+      if (this.frozenAt !== null || this.freezing || this.pending().frozenAt !== undefined) return false;
+      if (this.inflight) {
+        await this.inflight;
+        continue;
+      }
+      if (!this.freezeRead) {
+        if (await this.rootFirst({})) continue;
+        if (this.frozenAt !== null) return false;
+        throw new EmberError("Unavailable", "ember: global:main cannot read the legacy freeze from the directory root; retry", { reason: "directory" } satisfies UnavailableData);
+      }
+      if (this.host.databaseSize() >= (dirTest.freezeBytes ?? LEGACY_FREEZE_BYTES)) {
+        this.host.background(this.rootFirst({ frozenAt: Date.now() }));
+        return false;
+      }
+      return true;
+    }
+  }
+
   /** Legacy rows in one transaction; the copy cursor follows them when it was at `max(rowid)` (§9.2). */
   private write(rows: Array<{ shard: string; registeredAt: number }>, also?: () => void): number {
     ensureBroadcastTables(this.host.db);
     return this.host.db.transaction(() => {
-      const atMax = this.cursor >= this.maxRowid();
+      // A rowid above the previous maximum is a new row: the transaction inserts after it, and nothing else writes the
+      // table meanwhile (a DO runs one transaction at a time), so the rows it adds are exactly (max, new max].
+      const max = this.maxRowid();
+      const atMax = this.cursor >= max;
       let inserted = 0;
-      for (const r of rows) if (upsertLegacyRow(this.host.db, r.shard, r.registeredAt)) inserted++;
+      for (const r of rows) if (upsertLegacyRow(this.host.db, r.shard, r.registeredAt, max)) inserted++;
       if (atMax && inserted && legacyRank(this.phase) >= 1) this.host.setMeta("dir_copy_cursor", String(this.maxRowid()));
       also?.();
       return inserted;
@@ -202,15 +279,18 @@ export class LegacyCatalog {
   async mirror(a: LegacyMirrorArgs): Promise<LegacyMirrorAnswer> {
     if (!DIR_TEST_FLAG) return unavailable("this runtime takes no legacy mirror", "protocol");
     if (negotiateDirProtocol(a?.p) === null) return unavailable(`global:main serves directory protocol ${DIR_PROTOCOL}, not ${String(a?.p)}`, "protocol");
-    const rows = a.rows;
-    if (!Array.isArray(rows) || rows.length > MIRROR_BATCH || rows.some((r) => typeof r?.shard !== "string" || !isValidShardName(r.shard) || !Number.isSafeInteger(r.registeredAt) || r.registeredAt < 0)) {
-      return unavailable(`a legacy mirror batch is 0..${MIRROR_BATCH} rows of a valid shard name and an integer registeredAt`, "protocol");
-    }
+    const rows = a.rows as unknown;
+    if (!Array.isArray(rows) || rows.length > MIRROR_BATCH) return unavailable(`a legacy mirror batch is an array of 0..${MIRROR_BATCH} rows`, "protocol");
     if (legacyRank(this.phase) >= legacyRank("retired")) return { ok: true, state: "retired" };
     // In every phase (buckets exist only once the root adopted a layout): the size cap holds from the first batch.
     const w = await this.writable();
     if (w !== true) return w;
-    return { ok: true, state: "applied", applied: this.write(rows) };
+    // Per row: a name this version refuses (a stricter `isValidShardName`, §9.2) is skipped and reported, never a
+    // refusal of the batch, which would wedge the bucket's queue behind it.
+    const valid = (r: { shard?: unknown; registeredAt?: unknown }) => typeof r?.shard === "string" && isValidShardName(r.shard) && Number.isSafeInteger(r.registeredAt) && (r.registeredAt as number) >= 0;
+    const good = (rows as LegacyMirrorArgs["rows"]).filter(valid);
+    const skipped = (rows as LegacyMirrorArgs["rows"]).filter((r) => !valid(r)).map((r) => String(r?.shard));
+    return { ok: true, state: "applied", applied: this.write(good), ...(skipped.length ? { skipped } : {}) };
   }
 
   /**
@@ -222,6 +302,8 @@ export class LegacyCatalog {
     if (!DIR_TEST_FLAG || !isValidShardName(shard)) return undefined;
     let at = Number.isSafeInteger(dir?.registeredAt) && (dir!.registeredAt as number) >= 0 ? (dir!.registeredAt as number) : undefined;
     if (this.phase === "global") {
+      // Today's path in `global` without a dual write (K2): before `copying` no shard holds the secret in production
+      // (§9.1), so only a test layout reaches a freeze here.
       if (at === undefined) return undefined;
     } else if (at === undefined) {
       const rec = this.record;
@@ -230,29 +312,36 @@ export class LegacyCatalog {
       if (!r?.ok) throw new EmberError("Unavailable", `ember: global:main could not forward ${shard}'s registration to its bucket${r ? `: ${r.code} (${r.reason}) ${r.message}` : ""}; retry`, { reason: "directory" } satisfies UnavailableData);
       at = r.registeredAt;
     }
-    if (this.phase !== "global" && (await this.writable()) !== true) at = undefined; // the mirror's queue holds the row (m5)
+    // The dual write (also in `global`) and the forward: the row before the ack (V12), but for the freeze; after
+    // retirement no legacy row (slice 3a+).
+    const writes = legacyRank(this.phase) < legacyRank("retired") && (await this.legacyWritable());
     let out = { registered: false, snapshot: false };
-    this.write(at === undefined ? [] : [{ shard, registeredAt: at }], () => {
+    const inserted = this.write(writes ? [{ shard, registeredAt: at }] : [], () => {
       out = targets();
     });
-    return { registered: at !== undefined && out.registered, snapshot: out.snapshot };
+    return { registered: inserted > 0, snapshot: out.snapshot };
   }
 
   /**
    * The alarm's copy (§9.2): one batch of ~25,600 legacy rows by rowid, grouped by bucket into `dirImport` RPCs, at
    * most 32 per invocation (the last bucket done kept in meta; groups go in bucket order); the cursor advances only
    * once every group of the batch succeeded, with invalid names quarantined in the same transaction. Then `copied`,
-   * root-first; then, daily, the quarantine's re-check. A failure backs off (1 s doubling to 60 s).
+   * root-first; then, daily, the quarantine's re-check. A pending root-first proposal is repaired first. A failure
+   * backs off (1 s doubling to 60 s).
    */
   async tick(): Promise<void> {
-    if (!DIR_TEST_FLAG || legacyRank(this.phase) < 1) return;
-    const rec = this.record;
-    if (!rec) return;
+    if (!DIR_TEST_FLAG) return;
     try {
+      // A pending proposal first (V2): in any phase, `copying` included, which the copy below cannot see yet.
+      if (this.host.getMeta("dir_root_pending") !== null && !(await this.rootFirst({}))) throw new Error("the root did not ack global:main's pending proposal");
+      if (legacyRank(this.phase) < 1) return void (this.backoff = 0);
+      const rec = this.record;
+      if (!rec) return;
       if (await this.copyBatch(rec)) return this.host.wake(Date.now());
       if (this.phase === "copying" && !(await this.rootFirst({ legacy: "copied" }))) throw new Error("the root did not ack `copied`");
-      await this.recheckQuarantine(rec);
+      const next = await this.recheckQuarantine(rec);
       this.backoff = 0;
+      if (next !== null) this.host.wake(next);
     } catch (e) {
       console.error("ember: shard catalog: the legacy copy failed (retried)", e);
       this.backoff = Math.min(COPY_BACKOFF_MAX_MS, Math.max(1000, 2 * this.backoff));
@@ -305,52 +394,88 @@ export class LegacyCatalog {
     return true;
   }
 
-  /** Daily (P1): an entry whose name is valid now and whose bucket holds it (it re-registered) leaves the quarantine. */
-  private async recheckQuarantine(rec: DirLayoutRecord): Promise<void> {
+  /**
+   * Daily (P1): an entry whose name is valid now and whose bucket holds it (it re-registered) leaves the quarantine.
+   * 32 entries per invocation, by `row_id` from a persisted cursor, so every entry is checked; a failed bucket read
+   * retries with the copy's backoff instead of waiting a day. Returns when to run again (null: nothing quarantined).
+   */
+  private async recheckQuarantine(rec: DirLayoutRecord): Promise<number | null> {
+    if (!this.quarantinedCount()) return null;
     const due = Number(this.host.getMeta("dir_quarantine_check") ?? 0);
-    if (Date.now() < due || !this.hasTable(QUARANTINE)) return;
-    const gone: string[] = [];
-    for (const q of this.quarantine().entries.filter((e) => isValidShardName(e.shard)).slice(0, COPY_RPCS)) {
+    if (Date.now() < due) return due;
+    const after = Number(this.host.getMeta("dir_quarantine_after") ?? 0);
+    const page = this.host.db.exec(`SELECT row_id, shard FROM ${QUARANTINE} WHERE row_id > ? ORDER BY row_id LIMIT ?`, after, COPY_RPCS).rows.map((r) => ({ rowId: Number(r.row_id), shard: String(r.shard) }));
+    const gone: number[] = [];
+    for (const q of page) {
+      if (!isValidShardName(q.shard)) continue;
       const b = bucketOf(q.shard, rec.n);
       const r = await this.host.bucket(b).dirGet({ b, shard: q.shard });
-      if (r.ok && r.row) gone.push(q.shard);
+      if (!r.ok) throw new Error(`dirGet from bucket ${b}: ${r.code} (${r.reason}) ${r.message}`);
+      if (r.row) gone.push(q.rowId);
     }
+    const more = page.length === COPY_RPCS;
     this.host.db.transaction(() => {
-      this.drop(gone, "re-registered", null);
-      this.host.setMeta("dir_quarantine_check", String(Date.now() + QUARANTINE_RECHECK_MS));
+      this.dropRows(gone, "re-registered", null);
+      if (more) this.host.setMeta("dir_quarantine_after", String(page.at(-1)!.rowId));
+      else {
+        this.host.deleteMeta("dir_quarantine_after");
+        this.host.setMeta("dir_quarantine_check", String(Date.now() + QUARANTINE_RECHECK_MS));
+      }
     });
+    return !this.quarantinedCount() ? null : more ? Date.now() : Number(this.host.getMeta("dir_quarantine_check"));
   }
 
-  /** The quarantine and the drops recorded (`GET /shards/quarantine`); empty where the copy never quarantined. */
-  quarantine(): { entries: QuarantineEntry[]; drops: QuarantineDrop[] } {
-    if (!this.hasTable(QUARANTINE)) return { entries: [], drops: [] };
+  private quarantinedCount(): number {
+    return this.hasTable(QUARANTINE) ? Number(this.host.db.exec(`SELECT COUNT(*) AS n FROM ${QUARANTINE}`).rows[0]?.n ?? 0) : 0;
+  }
+
+  /**
+   * The quarantine (`GET /shards/quarantine`): entries by `row_id` after `after`, at most `limit` (≤ 1,000) and the
+   * next cursor, and the 100 most recent drops; empty where the copy never quarantined.
+   */
+  quarantine(o: { after?: number; limit?: number } = {}): { entries: QuarantineEntry[]; drops: QuarantineDrop[]; next: number | null } {
+    if (!this.hasTable(QUARANTINE)) return { entries: [], drops: [], next: null };
     const { db } = this.host;
-    return {
-      entries: db.exec(`SELECT shard, row_id, registered_at, at FROM ${QUARANTINE} ORDER BY row_id`).rows.map((r) => ({ shard: String(r.shard), rowId: Number(r.row_id), registeredAt: Number(r.registered_at), at: Number(r.at) })),
-      drops: db.exec(`SELECT shard, at, reason, caller FROM ${DROPS} ORDER BY id`).rows.map((r) => ({ shard: String(r.shard), at: Number(r.at), reason: String(r.reason), caller: r.caller === null ? null : String(r.caller) })),
-    };
+    const limit = Math.min(QUARANTINE_PAGE, Math.max(1, Math.floor(Number(o.limit ?? QUARANTINE_PAGE)) || QUARANTINE_PAGE));
+    const rows = db.exec(`SELECT shard, row_id, registered_at, at FROM ${QUARANTINE} WHERE row_id > ? ORDER BY row_id LIMIT ?`, Math.max(0, Math.floor(Number(o.after ?? 0)) || 0), limit + 1).rows;
+    const entries = rows.slice(0, limit).map((r) => ({ shard: String(r.shard), rowId: Number(r.row_id), registeredAt: Number(r.registered_at), at: Number(r.at) }));
+    const drops = db.exec(`SELECT shard, at, reason, caller FROM ${DROPS} ORDER BY id DESC LIMIT ?`, DROPS_LISTED).rows.reverse().map((r) => ({ shard: String(r.shard), at: Number(r.at), reason: String(r.reason), caller: r.caller === null ? null : String(r.caller) }));
+    return { entries, drops, next: rows.length > limit ? entries.at(-1)!.rowId : null };
   }
 
-  /** Drops entries (`prune --quarantined`, P1), each recorded in `global:main` with its time, reason and caller. */
+  /**
+   * Drops entries by the name `GET` listed (`prune --quarantined`, P1), each recorded with its time, reason and caller
+   * (cut to 200 characters). Matched and deleted by `row_id`: a lone surrogate's stored bytes never equal the name read
+   * back (three U+FFFD), so deleting by name would leave the entry in place.
+   */
   drop(names: string[] | "all", reason: string, caller: string | null): string[] {
     if (!this.hasTable(QUARANTINE)) return [];
-    const { db } = this.host;
-    return db.transaction(() => {
-      const want = names === "all" ? null : new Set(names);
-      const now = Date.now();
-      const dropped = this.quarantine().entries.map((e) => e.shard).filter((s) => !want || want.has(s));
-      for (const s of dropped) {
-        db.exec(`DELETE FROM ${QUARANTINE} WHERE shard = ?`, s);
-        db.exec(`INSERT INTO ${DROPS} (shard, at, reason, caller) VALUES (?, ?, ?, ?)`, s, now, reason, caller);
-      }
-      return dropped;
+    const want = names === "all" ? null : new Set(names);
+    return this.host.db.transaction(() => {
+      const hit = this.host.db.exec(`SELECT row_id, shard FROM ${QUARANTINE} ORDER BY row_id`).rows.filter((r) => !want || want.has(String(r.shard)));
+      return this.dropRows(hit.map((r) => Number(r.row_id)), reason, caller);
     });
+  }
+
+  private dropRows(rowIds: number[], reason: string, caller: string | null): string[] {
+    const { db } = this.host;
+    const now = Date.now();
+    const who = caller === null ? null : caller.slice(0, CALLER_MAX);
+    const out: string[] = [];
+    for (const id of rowIds) {
+      const shard = db.exec(`SELECT shard FROM ${QUARANTINE} WHERE row_id = ?`, id).rows[0]?.shard;
+      if (shard === undefined) continue;
+      // Copied in SQL, so the drop keeps the stored bytes.
+      db.exec(`INSERT INTO ${DROPS} (shard, at, reason, caller) SELECT shard, ?, ?, ? FROM ${QUARANTINE} WHERE row_id = ?`, now, reason, who, id);
+      db.exec(`DELETE FROM ${QUARANTINE} WHERE row_id = ?`, id);
+      out.push(String(shard));
+    }
+    return out;
   }
 
   /** `global:main`'s half of `/shards/migration`: no write, and no read of a table that does not exist. */
   status(): LegacyStatus {
     const end = this.host.getMeta("dir_copy_end");
-    const quarantined = this.hasTable(QUARANTINE) ? Number(this.host.db.exec(`SELECT COUNT(*) AS n FROM ${QUARANTINE}`).rows[0]?.n ?? 0) : 0;
-    return { legacy: this.phase, legacyFrozenAt: this.frozenAt, record: this.record, copy: { cursor: this.cursor, maxRowid: this.maxRowid(), batchEnd: end === null ? null : Number(end) }, quarantined };
+    return { legacy: this.phase, legacyFrozenAt: this.frozenAt, record: this.record, copy: { cursor: this.cursor, maxRowid: this.maxRowid(), batchEnd: end === null ? null : Number(end) }, quarantined: this.quarantinedCount() };
   }
 }

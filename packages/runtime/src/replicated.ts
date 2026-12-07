@@ -114,16 +114,17 @@ export function registerShard(db: Db, m: Pick<SchemaManifest, "tables">, shard: 
 
 /**
  * The legacy row's `MIN` upsert (catalog §9.2, EE4): the legacy mirror's and a forward's write, which never raises a
- * time and writes nothing for an unchanged row. Returns whether it inserted the row.
+ * time and writes nothing for an unchanged row. One statement: it inserted the row when the rowid it returns is above
+ * `maxRowid`, the table's maximum before it (an update keeps the row's rowid; a no-op returns nothing).
  */
-export function upsertLegacyRow(db: Db, shard: string, at: number): boolean {
+export function upsertLegacyRow(db: Db, shard: string, at: number, maxRowid: number): boolean {
   const kind = shardKindOf(shard);
-  const had = rows(db, `SELECT 1 AS x FROM ${DIRECTORY_TABLE} WHERE shard = ?`, shard).length > 0;
-  db.exec(
-    `INSERT INTO ${DIRECTORY_TABLE} (shard, kind, key, registered_at) VALUES (?, ?, ?, ?) ON CONFLICT (shard) DO UPDATE SET registered_at = excluded.registered_at WHERE excluded.registered_at < registered_at`,
+  const r = rows(
+    db,
+    `INSERT INTO ${DIRECTORY_TABLE} (shard, kind, key, registered_at) VALUES (?, ?, ?, ?) ON CONFLICT (shard) DO UPDATE SET registered_at = excluded.registered_at WHERE excluded.registered_at < registered_at RETURNING rowid AS id`,
     shard, kind, shard.slice(kind.length + 1), at,
   );
-  return !had;
+  return r.length > 0 && Number(r[0]!.id) > maxRowid;
 }
 
 /**

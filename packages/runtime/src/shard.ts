@@ -2047,18 +2047,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.legacy.status();
   }
 
-  /** RPC (admin `/shards/quarantine`, to `global:main`): the quarantine and its drops; `drop` removes entries (P1). */
-  async dirQuarantine(o: { drop?: string[] | "all"; caller?: string | null } = {}): Promise<{ entries: QuarantineEntry[]; drops: QuarantineDrop[]; dropped: string[] }> {
+  /**
+   * RPC (admin `/shards/quarantine`, to `global:main`): a page of the quarantine (`after`, `limit`) and the recent
+   * drops; `drop` removes entries first (P1). Synchronous: no other call runs between the drop and the listing.
+   */
+  async dirQuarantine(o: { drop?: string[] | "all"; caller?: string | null; after?: number; limit?: number } = {}): Promise<{ entries: QuarantineEntry[]; drops: QuarantineDrop[]; next: number | null; dropped: string[] }> {
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
     const dropped = o.drop === undefined ? [] : this.legacy.drop(o.drop, "pruned", o.caller ?? null);
-    return { ...this.legacy.quarantine(), dropped };
+    return { ...this.legacy.quarantine({ ...(o.after !== undefined ? { after: o.after } : {}), ...(o.limit !== undefined ? { limit: o.limit } : {}) }), dropped };
   }
 
   /**
-   * Every other entry point is an app request (catalog §2.1): on a directory object it is refused (an alarm does
-   * nothing: a directory object arms none in this slice); on a deferred boot it runs the app boot first, once. The
-   * check is one field read on the hot path.
+   * Every other entry point is an app request (catalog §2.1): on a directory object it is refused (an alarm runs
+   * only a bucket's legacy mirror, `DirBucket.alarm`); on a deferred boot it runs the app boot first, once. The check
+   * is one field read on the hot path.
    */
   static guardAppEntryPoints(names: readonly string[]): void {
     const proto = Shard.prototype as unknown as Record<string, (...a: unknown[]) => unknown>;

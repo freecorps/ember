@@ -14,7 +14,7 @@ import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { hasSystemBinding, rootStub } from "./stubs.ts";
 import type { DirAnswer, DirRootStatus } from "./directory.ts";
-import type { LegacyStatus, QuarantineDrop, QuarantineEntry } from "./directory-legacy.ts";
+import { CALLER_MAX, QUARANTINE_PAGE, type LegacyStatus, type QuarantineDrop, type QuarantineEntry } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { parse } from "./wire.ts";
@@ -210,7 +210,7 @@ export interface AdminShardRpc {
   preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }, arm?: string): Promise<ShardPreflight>;
   shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number }): Promise<{ shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }>; next: string | null }>;
   dirMigrationStatus(): Promise<LegacyStatus>;
-  dirQuarantine(o?: { drop?: string[] | "all"; caller?: string | null }): Promise<{ entries: QuarantineEntry[]; drops: QuarantineDrop[]; dropped: string[] }>;
+  dirQuarantine(o?: { drop?: string[] | "all"; caller?: string | null; after?: number; limit?: number }): Promise<{ entries: QuarantineEntry[]; drops: QuarantineDrop[]; next: number | null; dropped: string[] }>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
   fileStuckCollect(shard: string, ids: string[], o: { graceMs: number }): Promise<FileResult<StuckCollectResult>>;
@@ -363,7 +363,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   }
   if (url.pathname === "/api/_ember/shards") return handleShards(request, url, deps);
   if (url.pathname === "/api/_ember/shards/migration") return handleShardsMigration(request, deps);
-  if (url.pathname === "/api/_ember/shards/quarantine") return handleShardsQuarantine(request, deps);
+  if (url.pathname === "/api/_ember/shards/quarantine") return handleShardsQuarantine(request, url, deps);
   if (url.pathname === "/api/_ember/schema") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     return deps.json({ ok: true, ...schemaSummary(deps.config.schema.manifest) });
@@ -752,7 +752,12 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
  */
 async function handleShardsMigration(request: Request, deps: AdminDeps): Promise<Response> {
   if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
-  const gm = await deps.stub(REPLICATED_SOURCE).dirMigrationStatus();
+  let gm: LegacyStatus;
+  try {
+    gm = await deps.stub(REPLICATED_SOURCE).dirMigrationStatus();
+  } catch (e) {
+    return deps.error(503, "unavailable", `global:main could not be read: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
+  }
   let root: DirRootStatus | null = null;
   try {
     const r = await (rootStub(deps.env) as unknown as { dirRootStatus(): Promise<DirAnswer<DirRootStatus>> }).dirRootStatus();
@@ -778,10 +783,21 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
   });
 }
 
-/** `GET`/`POST /shards/quarantine` (catalog §9.2, P1): the legacy copy's quarantine; `{ drop: names | "all", caller? }` prunes. */
-async function handleShardsQuarantine(request: Request, deps: AdminDeps): Promise<Response> {
+/**
+ * `GET`/`POST /shards/quarantine` (catalog §9.2, P1): the legacy copy's quarantine, paged (`?after=<rowId>&limit=`,
+ * ≤ 1,000; `next`), with the 100 most recent drops; `{ drop: names | "all", caller? }` prunes (`caller` ≤ 200 chars).
+ */
+async function handleShardsQuarantine(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
   const gm = deps.stub(REPLICATED_SOURCE);
-  if (request.method === "GET") return deps.json({ ok: true, ...(await gm.dirQuarantine()) });
+  if (request.method === "GET") {
+    const num = (k: string) => (url.searchParams.has(k) ? Number(url.searchParams.get(k)) : undefined);
+    const after = num("after");
+    const limit = num("limit");
+    if ((after !== undefined && !(Number.isSafeInteger(after) && after >= 0)) || (limit !== undefined && !(Number.isSafeInteger(limit) && limit >= 1 && limit <= QUARANTINE_PAGE))) {
+      return deps.error(400, "bad_request", `after is a row id ≥ 0 and limit 1..${QUARANTINE_PAGE}`);
+    }
+    return deps.json({ ok: true, ...(await gm.dirQuarantine({ ...(after !== undefined ? { after } : {}), ...(limit !== undefined ? { limit } : {}) })) });
+  }
   if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use GET or POST");
   const usage = 'body must be { drop: ["<shard>", …] | "all", caller? }';
   const text = await readLimitedText(request, 1024 * 1024);
@@ -795,7 +811,7 @@ async function handleShardsQuarantine(request: Request, deps: AdminDeps): Promis
   const drop = b?.drop;
   if (!b || !(drop === "all" || (Array.isArray(drop) && drop.length <= 10_000 && drop.every((d) => typeof d === "string")))) return deps.error(400, "bad_request", usage);
   if (b.caller !== undefined && typeof b.caller !== "string") return deps.error(400, "bad_request", usage);
-  return deps.json({ ok: true, ...(await gm.dirQuarantine({ drop: drop as string[] | "all", caller: (b.caller as string | undefined) ?? null })) });
+  return deps.json({ ok: true, ...(await gm.dirQuarantine({ drop: drop as string[] | "all", caller: typeof b.caller === "string" ? b.caller.slice(0, CALLER_MAX) : null })) });
 }
 
 /** The `no_local_auth` message: with remote auth it names where users, sessions and keys live. */
