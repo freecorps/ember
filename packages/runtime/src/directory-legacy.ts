@@ -221,7 +221,7 @@ export class LegacyCatalog {
 
   /**
    * A mirror batch's legacy write, if one may happen (§9.2): not after retirement (`retired`), not when the freeze is
-   * recorded (`frozen`), while a root-first commit is in flight or the freeze is unread in this boot and the root
+   * recorded (`frozen`), while `retired` or the freeze is sent and unacked (pending), while a root-first commit is in flight or the freeze is unread in this boot and the root
    * cannot be read (EE15, FF4), nor at the size cap, where the first write to find it starts the freeze's root round
    * trip. The last checks and `apply` (the write) run in one synchronous section: an await between them would let the
    * freeze read commit `retired`, or another write cross the cap, after the check (CodeRabbit r4832167711, r4832167862).
@@ -238,6 +238,10 @@ export class LegacyCatalog {
     // `retired` sent and its answer lost: the root may hold it (as a pending freeze, FF4), so nothing is written until
     // the repair commits it (the next batch then gets `retired`).
     if (this.retiring()) return unavailable("global:main's retirement is not yet committed; retry");
+    // The same for a freeze sent and its answer lost: the root may hold it (FF4), whatever the size reads now (a
+    // smaller page count after deletes would pass the cap check), so nothing is written until the repair commits it
+    // (the next batch then gets `frozen`) (CodeRabbit r4833585821).
+    if (this.pending().frozenAt !== undefined) return unavailable("global:main's legacy freeze is not yet committed; retry");
     if (this.overCap()) return unavailable("global:main is recording the legacy freeze in the directory root; retry");
     return apply();
   }

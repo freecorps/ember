@@ -1224,6 +1224,34 @@ describe("global:main's write checks run in the write's own synchronous section 
     expect(seen.after.sent).toContain("retired");
   });
 
+  it("a freeze sent and its answer lost (pending), the size back under the cap: a mirror batch gets Unavailable until the repair commits the freeze, then `frozen` (CodeRabbit r4833585821)", async () => {
+    const T = 1_790_000_000_000;
+    const seen = await scratch({ phase: "copied", rootLegacy: "copied" }, async ({ legacy, release, rows }) => {
+      release();
+      expect(await legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "pfz:0", registeredAt: 1 }] })).toMatchObject({ ok: true, state: "applied" });
+      const inner = legacy as unknown as { rootFirst(p: { frozenAt?: number }): Promise<boolean>; tick(): Promise<void>; host: LegacyHost };
+      const real = inner.host.dirLegacy;
+      inner.host.dirLegacy = async (a) => {
+        await real(a);
+        throw new Error("the answer was lost");
+      };
+      // The freeze the cap started, merged by the root, its answer lost. The size reads 0 (under the cap) from here on.
+      expect(await inner.rootFirst({ frozenAt: T })).toBe(false);
+      // The root the proposal reached holds the freeze from now on.
+      inner.host.dirLegacy = async (a) => {
+        const r = await real(a);
+        return r.ok ? { ...r, legacyFrozenAt: T } : r;
+      };
+      const pending = inner.host.getMeta("dir_root_pending");
+      const refused = await legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "pfz:1", registeredAt: 1 }] });
+      await inner.tick();
+      const after = await legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "pfz:2", registeredAt: 1 }] });
+      return { pending, refused, after, cleared: inner.host.getMeta("dir_root_pending"), rows: rows() };
+    });
+    expect(JSON.parse(String(seen.pending))).toMatchObject({ frozenAt: T });
+    expect(seen).toMatchObject({ refused: { ok: false, code: "Unavailable" }, after: { ok: true, state: "frozen", legacyFrozenAt: T }, cleared: null, rows: ["pfz:0"] });
+  });
+
   it("a registration whose freeze read commits `retired` writes no legacy row", async () => {
     const seen = await scratch({ phase: "copied", rootLegacy: "retired" }, async ({ legacy, release, rows }) => {
       const r = legacy.register("ret:2", { registeredAt: 5 }, targets);
