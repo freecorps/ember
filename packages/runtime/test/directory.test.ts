@@ -6,10 +6,13 @@
 // reaches any of it in a `global` environment: the tests call the objects directly.
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
+import { action, bucketOf, DIR_PROTOCOL, type ActionCtx, type DirLayoutRecord } from "@freecorps/ember-server";
 import { catalogMarker, forgetVerifiedInIsolate, runtimeSchemaAhead, type Shard } from "../src/shard.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
+import { ActionRunner, type EmberConfig, type ShardApi } from "../src/index.ts";
+import { shardStub as runtimeShardStub } from "../src/stubs.ts";
 import { api, shardStub } from "./helpers.ts";
+import { config } from "./worker.ts";
 
 const N = 32;
 const REC: DirLayoutRecord = { layout: "buckets", n: N, incarnation: "inc-1" };
@@ -420,6 +423,12 @@ describe('the retirement marker "<n>+catalog" on global:main (W5, §9.2)', () =>
     expect(register).toEqual({ code: "Unavailable", data: { reason: "catalog-moved" } });
     // Over RPC the caller sees the refusal too.
     expect(await message(shardStub(g).shardDirectory("org"))).toMatch(/retired into the bucketed directory/);
+    // ...and an action whose `ctx.shards.list` lets it propagate returns `data.reason` to its client (§15 row 25).
+    const listShards = action({ handler: async (ctx: ActionCtx) => (await ctx.shards.list("org", { limit: 1 })).shards.length });
+    const cfg: EmberConfig = { ...config, functions: { ...(config.functions as Record<string, unknown>), w5: { listShards } } };
+    const runner = new ActionRunner(cfg, env as never, (s) => runtimeShardStub(env as never, cfg.schema.manifest, s) as unknown as ShardApi);
+    const out = await runner.run("w5:listShards", {}, "w5:x", null, { internal: true });
+    expect(out).toMatchObject({ ok: false, error: { code: "Unavailable", data: { reason: "catalog-moved" } } });
     // Restore the ordinary marker for the rest of the suite.
     await runInDurableObject(shardStub(g), (_i: Shard, state) => {
       state.storage.sql.exec("UPDATE _ember_rt_meta SET v = '5' WHERE k = 'rt_schema'");

@@ -64,6 +64,12 @@ describe("defineErrors", () => {
     expect(errorInfo(errors.Big({ n: 5n }))).toEqual({ code: "Big", message: "Big", data: { n: 5n }, kind: "app" });
     expect(errorInfo(new EmberError("NotFound", "x"))).toEqual({ code: "NotFound", message: "x" });
     expect(errorInfo(new Error("plain"))).toEqual({ code: "Error", message: "plain" });
+    // An EmberError rebuilt by Durable Object RPC (a plain Error with its own name, code and data) keeps its data (#218);
+    // another error's `data` never reaches the wire.
+    const remote = Object.assign(new Error("moved"), { name: "EmberError", code: "Unavailable", data: { reason: "catalog-moved" } });
+    expect(errorInfo(remote)).toEqual({ code: "Unavailable", message: "moved", data: { reason: "catalog-moved" } });
+    expect(errorInfo(Object.assign(new Error("lib"), { code: "ECONNRESET", data: { secret: 1 } }))).toEqual({ code: "ECONNRESET", message: "lib" });
+    expect(errorInfo(Object.assign(new Error("nameless"), { name: "EmberError", data: { x: 1 } }))).toEqual({ code: "Error", message: "nameless" });
     const back = errorFromWire({ code: "Big", message: "m", data: { n: 1n }, kind: "app" });
     expect(isAppError(back) && back.code).toBe("Big");
     expect(isAppError(errorFromWire({ code: "NotFound", message: "m" }))).toBe(false);
