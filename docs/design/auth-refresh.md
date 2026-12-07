@@ -362,6 +362,8 @@ The same two lemmas give §3.5's bound (a mint needs `now − E.at ≤ A`) and �
 
 **Latency of D-b20.** A request waits only when its isolate saw no request for longer than about A (per-isolate traffic below ≈ 1 request per 10 s; at 15 s per session the simulation's isolates get 0.27 requests/s), and then for one colo read (assumed 10 ms) or, when the colo copy is stale too, a colo read plus a DO feed read (assumed 110 ms in all), never more than 500 ms, after which it takes the DO path. At the #217 target (≈ 11 refreshes/s per isolate) no request waits. Revision 4 sent those requests to the DO instead (a renewal, ≈ 1.5 ms of DO CPU and the round trip), so the wait is also faster than the fallback it replaces.
 
+**What the simulation leaves out.** A refresh's answer takes effect at once in the simulation, although it records a 10 ms or 110 ms wait: requests that arrive at the same isolate while a refresh is in flight are not modelled. In the design they join the in-flight fetch (§3.4's coalescing). So the real wait share at low traffic is somewhat higher than the table's, by the requests that land within those 10–110 ms. The DO-read share can only be lower, since joiners add no fetch. The DO-path share does not change, because a joiner decides on the same fresh snapshot. Slice b5's colo-coalescing test measures the wait share with real in-flight fetches.
+
 Cost of R5: Worker tokens are born up to A + S + 1 s ≈ 12 s old (the floor adds up to 1 s), so they live ≈ 4 min 48 s; hence §2.6's `jwtTtl` lower bound. The RN client refreshes 30 s before `exp` (`auth.ts:295`).
 
 ### 5.1 Refresh after a revocation or an own write
