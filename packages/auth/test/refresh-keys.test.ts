@@ -297,6 +297,43 @@ describe("#298: more than 100 jwks rows in the Auth DO", () => {
     expect((await stub.getJwks()).order).toBe("newest-first");
     const served = (await (await stub.handle(new Request("https://app.example/api/auth/jwks"))).json()) as { keys: Array<{ kid: string }>; order?: string };
     expect(served).toEqual({ keys: next.keys, order: "newest-first" });
+    // Only the body changes: the status, its text and every header Better Auth's answer carries are its own; the length
+    // is the new body's, if any. Better Auth 1.7.28's /jwks sets only its content type, so the headers an app's hooks
+    // would add (caching, CORS, its own) are added here, around Better Auth's handler in the full class (`inner`).
+    type Inner = { inner: { auth: { handler(r: Request): Promise<Response>; realHandler?: (r: Request) => Promise<Response> } } };
+    const hooked = { "cache-control": "public, max-age=17", "access-control-allow-origin": "https://app.example", vary: "Origin", "x-app-hook": "1" };
+    await runInDurableObject(stub, (instance) => {
+      const a = (instance as unknown as Inner).inner.auth;
+      const real = a.handler.bind(a);
+      a.realHandler = real;
+      a.handler = async (r: Request) => {
+        const res = await real(r);
+        const headers = new Headers(res.headers);
+        for (const [k, v] of Object.entries(hooked)) headers.set(k, v);
+        return new Response(res.body, { status: res.status, statusText: "Keys", headers });
+      };
+    });
+    const request = () => new Request("https://app.example/api/auth/jwks", { headers: { origin: "https://app.example" } });
+    const meta = async (res: Response) => ({
+      status: res.status,
+      statusText: res.statusText,
+      headers: [...res.headers].filter(([k]) => k !== "content-length").sort(([a], [b]) => (a < b ? -1 : 1)),
+      length: res.headers.get("content-length"),
+      body: await res.text(),
+    });
+    const own = await runInDurableObject(stub, async (instance) => meta(await (instance as unknown as Inner).inner.auth.handler(request())));
+    const relayed = await meta(await stub.handle(request()));
+    await runInDurableObject(stub, (instance) => {
+      const a = (instance as unknown as Inner).inner.auth;
+      a.handler = a.realHandler!;
+    });
+    expect(own.status).toBe(200);
+    expect(own.statusText).toBe("Keys");
+    expect(Object.fromEntries(own.headers)).toMatchObject({ ...hooked, "content-type": expect.stringMatching(/^application\/json/) });
+    expect({ ...relayed, body: undefined, length: undefined }).toEqual({ ...own, body: undefined, length: undefined });
+    expect(relayed.length === null || Number(relayed.length) === new TextEncoder().encode(relayed.body).length).toBe(true);
+    expect(JSON.parse(relayed.body)).toEqual({ keys: next.keys, order: "newest-first" });
+    expect((JSON.parse(own.body) as { keys: unknown[] }).keys).toHaveLength(next.keys.length);
     expect(await runInDurableObject(stub, (_i, state) => state.storage.sql.exec(`SELECT "id" FROM "jwks" ORDER BY rowid LIMIT 1`).one().id)).toBe(all.at(-1)!.id);
   }, 60_000);
 
@@ -304,14 +341,14 @@ describe("#298: more than 100 jwks rows in the Auth DO", () => {
     const stub = stubOf(env.AUTH_REFRESH_LAZY, `jwks-outage-${rnd()}`);
     // A real key to sign with (minted through Better Auth), then the table as a version before #298 left it: 100 keys
     // it published (copies, retired), 50,000 it minted one per signature (copies, live, never published), the signing
-    // key last by rowid and newest. The first boot already ran (on the empty table): its mark is removed, as a version
-    // before #298 never wrote one.
+    // key last by rowid and newest. The first boot already ran (on the empty table): its mark and front are removed, as a
+    // version before #298 never wrote them.
     const signing = (await stub.signingKey()).kid;
     const SURPLUS = 50_000;
     await runInDurableObject(stub, (_i, state) => {
       const sql = state.storage.sql;
       const day = 24 * 60 * 60 * 1000;
-      sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = 'jwks_rowid'`);
+      sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" IN ('jwks_rowid', 'jwks_front')`);
       sql.exec(`UPDATE "jwks" SET rowid = 1000000, "createdAt" = ? WHERE "id" = ?`, new Date().toISOString(), signing);
       const copy = (n: number, offset: number, id: string, expiresAt: string | null, at: number) =>
         sql.exec(
@@ -348,8 +385,8 @@ describe("#298: more than 100 jwks rows in the Auth DO", () => {
     // The moved table: JWKS_BATCH (10,000) rows deleted per boot, then dropped.
     const left = () =>
       runInDurableObject(stub, (_i, state) => {
-        const t = state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = '_ember_jwks_unpublished'`).toArray().length;
-        return t ? Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM "_ember_jwks_unpublished"`).one().n) : null;
+        const t = state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = '_ember_jwks_unpublished_1'`).toArray().length;
+        return t ? Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM "_ember_jwks_unpublished_1"`).one().n) : null;
       });
     expect(await left()).toBe(100 + SURPLUS + 1 - 10_000);
     let boots = 1;
