@@ -31,7 +31,7 @@ export interface Violation {
 
 /** Files allowed to make Durable Object ids by name or id string: the counting helpers. */
 export const NAMED_ID_FILES: Record<string, string> = {
-  "packages/runtime/src/stubs.ts": "shardStub / singletonStub: the runtime's counting helpers",
+  "packages/runtime/src/stubs.ts": "shardStub / singletonStub: the runtime's counting helpers; dirStub / rootStub / isDirectoryId: the shard catalog's buckets `_dir:<b>` and its root `_dir:root` (#218, rootStub counted under `root`)",
   "packages/auth/src/stub.ts": "authStub: the Auth DO's stub, through the runtime's counting hook",
 };
 /** Files allowed to read the SHARD / SYSTEM / AUTH bindings: the helpers. */

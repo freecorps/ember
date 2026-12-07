@@ -1,0 +1,495 @@
+// The bucketed shard catalog's directory Durable Objects (#218, docs/design/catalog.md §2, §2.1, §3, §4.5): a bucket
+// `_dir:<b>` keeps the catalog rows of the shards that hash to it, and the root `_dir:root` keeps the sticky layout
+// record and the occupancy (which buckets hold which groups). Both are `Shard` instances (C1, no new DO class): the
+// Shard decides the role at boot (`directoryRoleAtBoot`) and hands its directory RPCs to the classes below, which use
+// the object's SQLite directly. A directory DO never creates an app engine, runs DDL of the app or the runtime, takes a
+// bookmark or runs a migration (I9). Slice 1 ships this core with no caller: nothing in a `global` environment reaches
+// it (`_dir:` names are invalid shard names, `isValidShardName`).
+//
+// Refusals are answers, not exceptions (`DirRefusal`): they cross RPC intact. `DirectoryMismatch` is the internal
+// refusal of catalog §4.1 (W13): a caller that cannot recover maps it to `Unavailable` with `reason: "protocol"`.
+
+import { bucketOf, DIR_PROTOCOL, isDirBuckets, negotiateDirProtocol, sameDirLayout, wellFormed, type DirLayoutRecord } from "@freecorps/ember-server";
+import { isValidShardName } from "./config.ts";
+
+/** The root's instance name, and each bucket's (`b` decimal, unpadded). */
+export const DIR_ROOT = "_dir:root";
+export const dirName = (b: number): string => `_dir:${b}`;
+/** `_ember_rt_meta.rt_schema` of a directory DO: non-numeric, so pre-bucket code refuses it before any DDL (§2.1). */
+export const DIR_MARKER = "dir";
+/** The namespaces of catalog §3; slice 1 serves `shards` (the catalog) and records occupancy for any of them. */
+export const DIR_NAMESPACES: ReadonlySet<string> = new Set(["shards", "gidx", "proj"]);
+const SHARDS = "shards";
+/** Largest page a bucket answers, and the largest import batch it takes in one call. */
+export const DIR_PAGE_MAX = 1000;
+export const DIR_IMPORT_MAX = 2000;
+
+export type DirRole = { kind: "bucket"; b: number } | { kind: "root" };
+export type DirRefusalCode = "DirectoryMismatch" | "DirectoryFenced" | "DirectoryRole";
+/** A directory RPC's refusal: nothing changed. */
+export interface DirRefusal {
+  ok: false;
+  code: DirRefusalCode;
+  reason: string;
+  message: string;
+}
+export type DirAnswer<T> = ({ ok: true } & T) | DirRefusal;
+
+export const refuse = (code: DirRefusalCode, reason: string, message: string): DirRefusal => ({ ok: false, code, reason, message });
+
+/** The role a `_dir:` name gives (`_dir:root`, `_dir:<b>` with `b` decimal and unpadded), else null. */
+export function dirRoleOfName(name: string | undefined): DirRole | null {
+  if (name === DIR_ROOT) return { kind: "root" };
+  const m = name === undefined ? null : /^_dir:(0|[1-9]\d{0,3})$/.exec(name);
+  return m ? { kind: "bucket", b: Number(m[1]) } : null;
+}
+
+/** `dir_role` as persisted (`bucket:<b>` or `root`). */
+const roleText = (r: DirRole): string => (r.kind === "root" ? "root" : `bucket:${r.b}`);
+function roleOfText(v: string | undefined): DirRole | null {
+  if (v === "root") return { kind: "root" };
+  const m = v === undefined ? null : /^bucket:(0|[1-9]\d{0,3})$/.exec(v);
+  return m ? { kind: "bucket", b: Number(m[1]) } : null;
+}
+
+export const sameRole = (a: DirRole, b: DirRole): boolean => a.kind === b.kind && (a.kind === "root" || a.b === (b as { b: number }).b);
+
+/**
+ * The role decided at boot (catalog §2.1), from the stored `_ember_rt_meta` (null: none) and `ctx.id.name`:
+ * 1. the marker → the persisted `dir_role` (a marker without a valid one throws: nothing may run there);
+ * 2. no runtime tables and a `_dir:` name → that role (a bucket persists it at once, an empty root on its first
+ *    deciding call, Y1);
+ * 3. no name and empty storage → `"deferred"`: the first call says which role it is;
+ * 4. otherwise null: an app shard, today's boot.
+ */
+export function directoryRoleAtBoot(stored: Map<string, string> | null, name: string | undefined): { role: DirRole; persisted: boolean } | "deferred" | null {
+  if (stored?.get("rt_schema") === DIR_MARKER) {
+    const role = roleOfText(stored.get("dir_role"));
+    if (!role) throw new Error(`ember: directory object with an unreadable dir_role (${String(stored.get("dir_role"))})`);
+    return { role, persisted: true };
+  }
+  if (stored?.has("rt_schema")) return null;
+  const role = dirRoleOfName(name);
+  if (role) return { role, persisted: false };
+  return name === undefined && stored === null ? "deferred" : null;
+}
+
+const META_DDL = "CREATE TABLE IF NOT EXISTS _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT";
+
+const BUCKET_DDL = [
+  // The catalog row (§2): one per shard, `WITHOUT ROWID`, ordered by (kind, key) = SQLite BINARY over UTF-8.
+  `CREATE TABLE IF NOT EXISTS _ember_dir_shards (kind TEXT NOT NULL, key TEXT NOT NULL, registered_at INTEGER NOT NULL,
+    gen INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL, malformed INTEGER NOT NULL DEFAULT 0, schema_id INTEGER,
+    db_size INTEGER, last_write INTEGER, reported_at INTEGER, report_epoch INTEGER, report_seq INTEGER,
+    PRIMARY KEY (kind, key)) WITHOUT ROWID`,
+  "CREATE INDEX IF NOT EXISTS _ember_dir_shards_size ON _ember_dir_shards (db_size DESC, kind, key)",
+  "CREATE TABLE IF NOT EXISTS _ember_dir_schemas (id INTEGER PRIMARY KEY, version TEXT NOT NULL UNIQUE)",
+  // Counters (F13), moved in the transaction of every registration and import (reports: slice 7a1).
+  "CREATE TABLE IF NOT EXISTS _ember_dir_stats (kind TEXT PRIMARY KEY, shards INTEGER NOT NULL, bytes INTEGER NOT NULL, newest INTEGER) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS _ember_dir_schema_counts (kind TEXT NOT NULL, schema_id INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (kind, schema_id)) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS _ember_dir_gen_counts (gen INTEGER PRIMARY KEY, n INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS _ember_dir_origin_counts (origin TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID",
+  // Groups held (§2, V7): the (namespace, group) pairs whose occupancy the root acknowledged.
+  "CREATE TABLE IF NOT EXISTS _ember_dir_kinds (ns TEXT NOT NULL, grp TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (ns, grp)) WITHOUT ROWID",
+];
+const ROOT_DDL = ["CREATE TABLE IF NOT EXISTS _ember_dir_occupancy (ns TEXT NOT NULL, grp TEXT NOT NULL, bucket INTEGER NOT NULL, PRIMARY KEY (ns, grp, bucket)) WITHOUT ROWID"];
+
+type Row = Record<string, SqlStorageValue>;
+
+/** The SQLite of a directory DO, with its `_ember_rt_meta`. */
+abstract class DirectoryObject {
+  constructor(
+    protected readonly storage: DurableObjectStorage,
+    readonly role: DirRole,
+    protected persisted: boolean,
+  ) {}
+
+  protected rows(sql: string, ...args: SqlStorageValue[]): Row[] {
+    return this.storage.sql.exec(sql, ...args).toArray();
+  }
+  protected meta(k: string): string | null {
+    const v = this.rows("SELECT v FROM _ember_rt_meta WHERE k = ?", k)[0]?.v;
+    return typeof v === "string" ? v : null;
+  }
+  protected setMeta(k: string, v: string): void {
+    this.storage.sql.exec("INSERT INTO _ember_rt_meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v", k, v);
+  }
+  protected record(): DirLayoutRecord | null {
+    const v = this.meta("dir_layout");
+    return v ? (JSON.parse(v) as DirLayoutRecord) : null;
+  }
+
+  /** The first transaction (§2.1): the marker, `dir_role`, then the role's tables (and `extra`, the root's identity). */
+  protected firstTransaction(ddl: readonly string[], extra?: () => void): void {
+    if (this.persisted) return;
+    this.storage.transactionSync(() => {
+      this.storage.sql.exec(META_DDL);
+      this.setMeta("rt_schema", DIR_MARKER);
+      this.setMeta("dir_role", roleText(this.role));
+      for (const s of ddl) this.storage.sql.exec(s);
+      extra?.();
+    });
+    this.persisted = true;
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ bucket
+
+/** A catalog row as a bucket answers it. */
+export interface DirShardRow {
+  shard: string;
+  kind: string;
+  key: string;
+  registeredAt: number;
+  gen: number;
+  origin: "shard" | "legacy";
+  malformed: boolean;
+}
+
+/** The root's `dirOccupy` answer. */
+export type DirOccupied = DirAnswer<{ adopted: true; p: number; record: DirLayoutRecord; dirDoId: string } | { adopted: false; dirDoId: string }>;
+/** How a bucket reaches the root (the Shard passes `rootStub(env).dirOccupy`). */
+export type OccupyCall = (a: DirOccupyArgs) => Promise<DirOccupied>;
+
+export interface DirLayoutArgs {
+  /** The target bucket (a deferred boot checks it against its id, §2.1). */
+  b: number;
+  /** The caller's highest directory protocol. */
+  p: number;
+  n: number;
+  incarnation: string;
+}
+export interface DirRegisterArgs extends DirLayoutArgs {
+  shard: string;
+  /** The directory generation the caller saw (§4.3): the secret's, or the one `global:main` returned. */
+  gen?: number;
+}
+export interface DirImportArgs extends DirLayoutArgs {
+  rows: Array<{ shard: string; registeredAt: number }>;
+}
+export interface DirPageArgs extends DirLayoutArgs {
+  ns: string;
+  /** The range: a kind, for the `shards` namespace. */
+  range: string;
+  /** The order key to start after (a key of that kind), exclusive. */
+  after?: string | null;
+  limit?: number;
+}
+
+/** The `{ registeredAt, gen, p, layout, legacy }` of catalog §5 (`legacy` comes from the root from slice 4a1). */
+export interface DirRegistered {
+  registeredAt: number;
+  gen: number;
+  p: number;
+  layout: DirLayoutRecord;
+  legacy: null;
+}
+
+export class DirBucket extends DirectoryObject {
+  /** Single flight per (ns, grp) (V8): the root's first contact in flight, or done, for this instance. */
+  private readonly occupying = new Map<string, Promise<DirOccupied>>();
+
+  constructor(
+    storage: DurableObjectStorage,
+    role: { kind: "bucket"; b: number },
+    persisted: boolean,
+    private readonly callRoot: OccupyCall,
+  ) {
+    super(storage, role, persisted);
+    // A bucket is persisted before anything else runs (§2.1): its first transaction runs at boot.
+    this.firstTransaction(BUCKET_DDL);
+  }
+
+  get b(): number {
+    return (this.role as { b: number }).b;
+  }
+
+  /** Protocol, route and layout checks shared by the writes and the page (catalog §4.1, I3). */
+  private check(a: DirLayoutArgs, shards: readonly string[]): DirRefusal | number {
+    const p = negotiateDirProtocol(a.p);
+    if (p === null) return refuse("DirectoryMismatch", "protocol", `bucket ${this.b} serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
+    if (!isDirBuckets(a.n) || typeof a.incarnation !== "string") return refuse("DirectoryMismatch", "layout", "a directory call needs a valid n and incarnation");
+    for (const s of shards) {
+      if (typeof s !== "string" || !isValidShardName(s)) return refuse("DirectoryMismatch", "shard", `not a shard name: ${JSON.stringify(s)}`);
+      if (bucketOf(s, a.n) !== this.b) return refuse("DirectoryMismatch", "route", `${s} belongs to bucket ${bucketOf(s, a.n)} at n = ${a.n}, not ${this.b}`);
+    }
+    const mine = this.record();
+    if (mine && !sameDirLayout(mine, { layout: "buckets", n: a.n, incarnation: a.incarnation })) {
+      return refuse("DirectoryMismatch", "layout", `bucket ${this.b} holds n = ${mine.n}, incarnation ${mine.incarnation}; the caller sent n = ${a.n}, incarnation ${a.incarnation}`);
+    }
+    return p;
+  }
+
+  /**
+   * Makes sure `(ns, grp)` is in the root's occupancy before a row of it is committed (§4.5): the pair is held, or this
+   * awaits the one `dirOccupy` in flight for it (single flight, V8; a failed call clears it and the next write retries).
+   * The answer's record is adopted (sticky) and the root's `dir_do_id` remembered as `root_do_id`.
+   */
+  private async occupy(ns: string, grp: string, p: number): Promise<DirRefusal | null> {
+    if (this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", ns, grp).length) return null;
+    const key = `${ns}\u0000${grp}`;
+    let call = this.occupying.get(key);
+    if (!call) {
+      const rootDoId = this.meta("root_do_id");
+      call = this.callRoot({ p, b: this.b, pairs: [[ns, grp]], ...(rootDoId ? { rootDoId } : {}) });
+      this.occupying.set(key, call);
+      call.then(
+        (ans) => {
+          if (!ans.ok || !ans.adopted) this.occupying.delete(key);
+        },
+        () => this.occupying.delete(key),
+      );
+    }
+    const ans = await call;
+    if (!ans.ok) return ans;
+    if (!ans.adopted) return refuse("DirectoryMismatch", "not-adopted", "the directory root has adopted no layout");
+    const mine = this.record();
+    if (mine && !sameDirLayout(mine, ans.record)) return refuse("DirectoryMismatch", "layout", `bucket ${this.b} holds n = ${mine.n}, incarnation ${mine.incarnation}, the root answered another layout`);
+    if (!mine) this.setMeta("dir_layout", JSON.stringify({ layout: "buckets", n: ans.record.n, incarnation: ans.record.incarnation }));
+    if (this.meta("root_do_id") !== ans.dirDoId) this.setMeta("root_do_id", ans.dirDoId);
+    return null;
+  }
+
+  /** Occupies every group of `kinds`, then re-checks the layout the root's answer may just have adopted. */
+  private async occupyAll(a: DirLayoutArgs, kinds: Iterable<string>, p: number): Promise<DirRefusal | null> {
+    const refused = (await Promise.all([...new Set(kinds)].map((k) => this.occupy(SHARDS, k, p)))).find((r) => r !== null);
+    if (refused) return refused;
+    const again = this.check(a, []);
+    return typeof again === "number" ? null : again;
+  }
+
+  /** `count(table, key) += d`, the row deleted when it reaches 0 (the counters hold only values some row has). */
+  private bump(table: "_ember_dir_gen_counts" | "_ember_dir_origin_counts", col: "gen" | "origin", v: SqlStorageValue, d: number): void {
+    this.storage.sql.exec(`INSERT INTO ${table} (${col}, n) VALUES (?, ?) ON CONFLICT (${col}) DO UPDATE SET n = n + excluded.n`, v, d);
+    if (d < 0) this.storage.sql.exec(`DELETE FROM ${table} WHERE ${col} = ? AND n <= 0`, v);
+  }
+
+  /**
+   * The `MIN` upsert of catalog §5 with its counters, inside the caller's transaction. A registration (`origin =
+   * shard`) raises `gen` and sets `origin = shard`; an import (`origin = legacy`, the copy) never overwrites a row's
+   * `origin` or `gen`. Returns the stored `(registered_at, gen)` and whether the row was inserted.
+   */
+  private upsert(shard: string, at: number, gen: number, origin: "shard" | "legacy"): { registeredAt: number; gen: number; inserted: boolean } {
+    const canon = wellFormed(shard);
+    const colon = canon.indexOf(":");
+    const kind = canon.slice(0, colon);
+    const key = canon.slice(colon + 1);
+    const malformed = canon === shard ? 0 : 1;
+    const old = this.rows("SELECT registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key = ?", kind, key)[0];
+    if (!old) {
+      this.storage.sql.exec("INSERT INTO _ember_dir_shards (kind, key, registered_at, gen, origin, malformed) VALUES (?, ?, ?, ?, ?, ?)", kind, key, at, gen, origin, malformed);
+      this.storage.sql.exec(
+        "INSERT INTO _ember_dir_stats (kind, shards, bytes, newest) VALUES (?, 1, 0, ?) ON CONFLICT (kind) DO UPDATE SET shards = shards + 1, newest = MAX(COALESCE(newest, 0), excluded.newest)",
+        kind,
+        at,
+      );
+      this.bump("_ember_dir_gen_counts", "gen", gen, 1);
+      this.bump("_ember_dir_origin_counts", "origin", origin, 1);
+      return { registeredAt: at, gen, inserted: true };
+    }
+    const was = { at: Number(old.registered_at), gen: Number(old.gen), origin: String(old.origin), malformed: Number(old.malformed) };
+    const next = { at: Math.min(was.at, at), gen: origin === "shard" ? Math.max(was.gen, gen) : was.gen, origin: origin === "shard" ? "shard" : was.origin, malformed: Math.max(was.malformed, malformed) };
+    if (next.at !== was.at || next.gen !== was.gen || next.origin !== was.origin || next.malformed !== was.malformed) {
+      this.storage.sql.exec("UPDATE _ember_dir_shards SET registered_at = ?, gen = ?, origin = ?, malformed = ? WHERE kind = ? AND key = ?", next.at, next.gen, next.origin, next.malformed, kind, key);
+    }
+    if (next.gen !== was.gen) {
+      this.bump("_ember_dir_gen_counts", "gen", was.gen, -1);
+      this.bump("_ember_dir_gen_counts", "gen", next.gen, 1);
+    }
+    if (next.origin !== was.origin) {
+      this.bump("_ember_dir_origin_counts", "origin", was.origin, -1);
+      this.bump("_ember_dir_origin_counts", "origin", next.origin, 1);
+    }
+    return { registeredAt: next.at, gen: next.gen, inserted: false };
+  }
+
+  private holdKinds(kinds: Iterable<string>, now: number): void {
+    for (const k of new Set(kinds)) this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_kinds (ns, grp, at) VALUES (?, ?, ?)", SHARDS, k, now);
+  }
+
+  /** `dirRegister` (catalog §5): the shard's row, after its group's occupancy; the bucket's clock stamps it. */
+  async register(a: DirRegisterArgs): Promise<DirAnswer<DirRegistered>> {
+    const p = this.check(a, [a.shard]);
+    if (typeof p !== "number") return p;
+    const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
+    const kind = a.shard.slice(0, a.shard.indexOf(":"));
+    const refused = await this.occupyAll(a, [kind], p);
+    if (refused) return refused;
+    const now = Date.now();
+    const r = this.storage.transactionSync(() => {
+      this.holdKinds([kind], now);
+      return this.upsert(a.shard, now, gen, "shard");
+    });
+    return { ok: true, registeredAt: r.registeredAt, gen: r.gen, p, layout: this.record()!, legacy: null };
+  }
+
+  /** `dirImport` (the legacy copy, §9.2): rows with their `registeredAt`, `origin = legacy`, in one transaction. */
+  async import(a: DirImportArgs): Promise<DirAnswer<{ p: number; inserted: number; existing: number }>> {
+    if (!Array.isArray(a.rows) || a.rows.length > DIR_IMPORT_MAX) return refuse("DirectoryMismatch", "batch", `dirImport takes 0..${DIR_IMPORT_MAX} rows`);
+    const p = this.check(
+      a,
+      a.rows.map((r) => r?.shard),
+    );
+    if (typeof p !== "number") return p;
+    if (a.rows.some((r) => !Number.isSafeInteger(r.registeredAt) || r.registeredAt < 0)) return refuse("DirectoryMismatch", "batch", "dirImport needs an integer registeredAt (ms) per row");
+    const kinds = a.rows.map((r) => r.shard.slice(0, r.shard.indexOf(":")));
+    const refused = await this.occupyAll(a, kinds, p);
+    if (refused) return refused;
+    const now = Date.now();
+    let inserted = 0;
+    this.storage.transactionSync(() => {
+      this.holdKinds(kinds, now);
+      for (const r of a.rows) if (this.upsert(r.shard, r.registeredAt, 0, "legacy").inserted) inserted++;
+    });
+    return { ok: true, p, inserted, existing: a.rows.length - inserted };
+  }
+
+  /** `dirPage` (§3): rows of one kind in order-key order, after `after`, at most `limit`, and whether more follow. */
+  page(a: DirPageArgs): DirAnswer<{ p: number; rows: DirShardRow[]; more: boolean }> {
+    const p = this.check(a, []);
+    if (typeof p !== "number") return p;
+    if (a.ns !== SHARDS || typeof a.range !== "string") return refuse("DirectoryMismatch", "namespace", `bucket ${this.b} pages the shards namespace by kind`);
+    const limit = Math.min(DIR_PAGE_MAX, Math.max(1, Math.floor(Number(a.limit ?? DIR_PAGE_MAX)) || 1));
+    const rows = this.rows(
+      "SELECT kind, key, registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key > ? ORDER BY key LIMIT ?",
+      a.range,
+      typeof a.after === "string" ? a.after : "",
+      limit + 1,
+    );
+    const more = rows.length > limit;
+    return { ok: true, p, rows: rows.slice(0, limit).map(toRow), more };
+  }
+
+  /** `dirGet` (§3): one shard's row, or null. */
+  get(a: { b: number; shard: string }): DirAnswer<{ row: DirShardRow | null }> {
+    if (typeof a.shard !== "string" || !isValidShardName(a.shard)) return refuse("DirectoryMismatch", "shard", `not a shard name: ${JSON.stringify(a.shard)}`);
+    const mine = this.record();
+    if (mine && bucketOf(a.shard, mine.n) !== this.b) return refuse("DirectoryMismatch", "route", `${a.shard} belongs to bucket ${bucketOf(a.shard, mine.n)}, not ${this.b}`);
+    const canon = wellFormed(a.shard);
+    const colon = canon.indexOf(":");
+    const row = this.rows("SELECT kind, key, registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key = ?", canon.slice(0, colon), canon.slice(colon + 1))[0];
+    return { ok: true, row: row ? toRow(row) : null };
+  }
+
+  /** `dirKinds(b)` (§2, V7): the (namespace, group) pairs this bucket holds. */
+  kinds(): DirAnswer<{ pairs: Array<[string, string]> }> {
+    return { ok: true, pairs: this.rows("SELECT ns, grp FROM _ember_dir_kinds ORDER BY ns, grp").map((r) => [String(r.ns), String(r.grp)]) };
+  }
+}
+
+function toRow(r: Row): DirShardRow {
+  return {
+    shard: `${String(r.kind)}:${String(r.key)}`,
+    kind: String(r.kind),
+    key: String(r.key),
+    registeredAt: Number(r.registered_at),
+    gen: Number(r.gen),
+    origin: r.origin === "legacy" ? "legacy" : "shard",
+    malformed: Number(r.malformed) === 1,
+  };
+}
+
+// ------------------------------------------------------------------------------------------------ root
+
+export interface DirOccupyArgs {
+  p: number;
+  b: number;
+  pairs: Array<[string, string]>;
+  /** The root identity the bucket remembers (compared with `dir_do_id` from slice 6b, §4.5). */
+  rootDoId?: string;
+}
+
+/** The root's admin read (§4.5, Y1): "no root" for empty storage, nothing written. */
+export type DirRootStatus = { root: "none" } | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; maxFence: number; occupied: number };
+
+const INCARNATION = /^[!-9;-~]{1,128}$/;
+
+export class DirRoot extends DirectoryObject {
+  /**
+   * The first transaction runs only for a deciding caller (§4.5, Y1): `adopt`, `dirOccupy` and a reader's
+   * `dirOccupancy`. Slice-1 roots write no `boot_check`: they are decided by construction (Y2).
+   */
+  private decide(): void {
+    this.firstTransaction(ROOT_DDL, () => this.setMeta("dir_do_id", crypto.randomUUID()));
+  }
+
+  private get dirDoId(): string {
+    return this.meta("dir_do_id")!;
+  }
+  private get maxFence(): number {
+    return Number(this.meta("max_fence") ?? "0");
+  }
+
+  /** An admin read: never creates the root (Y1). */
+  status(): DirRootStatus {
+    if (!this.persisted) return { root: "none" };
+    const occupied = Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_occupancy")[0]?.n ?? 0);
+    return { root: "decided", dirDoId: this.dirDoId, record: this.record(), maxFence: this.maxFence, occupied };
+  }
+
+  /**
+   * `adopt(record, fence?)` (§9.1 step 2, from `global:main`'s `start` in slice 4a1): the sticky layout record. The
+   * fence is checked before anything is recorded: below `max_fence` → `DirectoryFenced`; without one, accepted only
+   * while `max_fence = 0` (§4.1 rule 3; the registry check of the fence comes with slice 4b1a). Idempotent for the same
+   * record; a different one is refused (I7).
+   */
+  adopt(a: { record: DirLayoutRecord; fence?: number }): DirAnswer<{ record: DirLayoutRecord; dirDoId: string; maxFence: number }> {
+    const rec = a.record;
+    if (!rec || rec.layout !== "buckets" || !isDirBuckets(rec.n) || typeof rec.incarnation !== "string" || !INCARNATION.test(rec.incarnation)) {
+      return refuse("DirectoryMismatch", "layout", "adopt needs { layout: 'buckets', n: a power of two in 16..4096, incarnation }");
+    }
+    if (a.fence !== undefined && (!Number.isSafeInteger(a.fence) || a.fence < 1)) return refuse("DirectoryFenced", "fence", "a fence is a positive integer");
+    this.decide();
+    const max = this.maxFence;
+    if (a.fence === undefined ? max !== 0 : a.fence < max) return refuse("DirectoryFenced", "fence", `fence ${a.fence ?? "(none)"} is below the highest seen, ${max}`);
+    const mine = this.record();
+    if (mine && !sameDirLayout(mine, rec)) return refuse("DirectoryMismatch", "layout", `the root holds n = ${mine.n}, incarnation ${mine.incarnation}: a layout never changes`);
+    const record: DirLayoutRecord = { layout: "buckets", n: rec.n, incarnation: rec.incarnation };
+    this.storage.transactionSync(() => {
+      if (!mine) this.setMeta("dir_layout", JSON.stringify(record));
+      if (a.fence !== undefined && a.fence > max) this.setMeta("max_fence", String(a.fence));
+    });
+    return { ok: true, record, dirDoId: this.dirDoId, maxFence: Math.max(max, a.fence ?? 0) };
+  }
+
+  /** `dirOccupy` (§4.5): inserts the pairs of bucket `b` (insert-only), answers the record and `dir_do_id`. */
+  occupy(a: DirOccupyArgs): DirOccupied {
+    const p = negotiateDirProtocol(a.p);
+    if (p === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
+    if (!Array.isArray(a.pairs) || !a.pairs.every((x) => Array.isArray(x) && DIR_NAMESPACES.has(x[0]) && typeof x[1] === "string" && x[1].length > 0)) {
+      return refuse("DirectoryMismatch", "pairs", "dirOccupy takes [namespace, group] pairs of a known namespace");
+    }
+    this.decide();
+    const rec = this.record();
+    if (!rec) return { ok: true, adopted: false, dirDoId: this.dirDoId };
+    if (!Number.isInteger(a.b) || a.b < 0 || a.b >= rec.n) return refuse("DirectoryMismatch", "bucket", `bucket ${String(a.b)} is outside 0..${rec.n - 1}`);
+    this.storage.transactionSync(() => {
+      for (const [ns, grp] of a.pairs) this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_occupancy (ns, grp, bucket) VALUES (?, ?, ?)", ns, grp, a.b);
+    });
+    return { ok: true, adopted: true, p, record: rec, dirDoId: this.dirDoId };
+  }
+
+  /**
+   * `dirOccupancy` (§4.5, §6.1): one uncached read per reader page. The reader carries the `buckets` record it knows
+   * (so it is a deciding caller); a different record, or none adopted, is refused.
+   */
+  occupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string }): DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]> }> {
+    const p = negotiateDirProtocol(a.p);
+    if (p === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
+    if (!a.record || a.record.layout !== "buckets") return refuse("DirectoryMismatch", "layout", "dirOccupancy needs the reader's buckets record");
+    this.decide();
+    const rec = this.record();
+    if (!rec) return refuse("DirectoryMismatch", "not-adopted", "the directory root has adopted no layout");
+    if (!sameDirLayout(rec, a.record)) return refuse("DirectoryMismatch", "layout", `the root holds n = ${rec.n}, incarnation ${rec.incarnation}`);
+    const rows =
+      a.grp === undefined
+        ? this.rows("SELECT ns, grp, bucket FROM _ember_dir_occupancy WHERE ns = ? ORDER BY grp, bucket", a.ns)
+        : this.rows("SELECT ns, grp, bucket FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? ORDER BY bucket", a.ns, a.grp);
+    return { ok: true, p, record: rec, dirDoId: this.dirDoId, buckets: rows.map((r) => [String(r.ns), String(r.grp), Number(r.bucket)]) };
+  }
+}
+
+/** The directory object for `role` (a bucket runs its first transaction now, a root on its first deciding call). */
+export function openDirectory(storage: DurableObjectStorage, role: DirRole, persisted: boolean, callRoot: OccupyCall): DirBucket | DirRoot {
+  return role.kind === "root" ? new DirRoot(storage, role, persisted) : new DirBucket(storage, role, persisted, callRoot);
+}

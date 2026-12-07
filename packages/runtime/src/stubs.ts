@@ -3,6 +3,7 @@ import { getEmberConfig, type EmberEnv } from "./config.ts";
 import type { SchemaManifest } from "./engine-types.ts";
 import type { Shard } from "./shard.ts";
 import { countedStub } from "./singletons.ts";
+import { DIR_ROOT, dirName, type DirRole } from "./directory.ts";
 import type { System } from "./system.ts";
 
 /**
@@ -80,14 +81,17 @@ export function hasSystemBinding(env: EmberEnv): boolean {
 
 /**
  * The one way to a singleton Durable Object (PLAN D16, `scripts/check-singletons.ts`): `global:main`, the System DO
- * (crons, restore journal) or the Auth DO. Every RPC through the stub is counted (singletons.ts). null when the
- * Worker has no such binding, or the name is bound to something that is not a Durable Object namespace (System, Auth).
+ * (crons, restore journal), the Auth DO, or the shard catalog's directory root (`rootStub`). Every RPC through the stub
+ * is counted (singletons.ts). null when the Worker has no such binding, or the name is bound to something that is not a
+ * Durable Object namespace (System, Auth).
  */
 export function singletonStub(env: EmberEnv, kind: "global", manifest: Pick<SchemaManifest, "shards">): DurableObjectStub<Shard>;
+export function singletonStub(env: EmberEnv, kind: "root"): DurableObjectStub<Shard>;
 export function singletonStub(env: EmberEnv, kind: "system"): DurableObjectStub<System> | null;
 export function singletonStub<T extends object = DurableObjectStub>(env: EmberEnv, kind: "auth", o?: AuthStubOptions): T | null;
-export function singletonStub(env: EmberEnv, kind: "global" | "system" | "auth", o?: Pick<SchemaManifest, "shards"> | AuthStubOptions): object | null {
+export function singletonStub(env: EmberEnv, kind: "global" | "system" | "auth" | "root", o?: Pick<SchemaManifest, "shards"> | AuthStubOptions): object | null {
   if (kind === "global") return shardStub(env, o as Pick<SchemaManifest, "shards">, REPLICATED_SOURCE);
+  if (kind === "root") return countedStub(env.SHARD.get(env.SHARD.idFromName(DIR_ROOT)) as unknown as DurableObjectStub<Shard>, "root");
   if (kind === "system") {
     const ns = namespaceOf(env.SYSTEM);
     return ns ? countedStub(ns.get(ns.idFromName("system")) as unknown as DurableObjectStub<System>, "system") : null;
@@ -95,4 +99,25 @@ export function singletonStub(env: EmberEnv, kind: "global" | "system" | "auth",
   const a = (o ?? {}) as AuthStubOptions;
   const ns = namespaceOf(env[a.binding ?? "AUTH"]);
   return ns ? countedStub(ns.get(ns.idFromName(a.instance ?? "auth")), "auth") : null;
+}
+
+/**
+ * A bucket of the shard catalog, `_dir:<b>` (docs/design/catalog.md C1, #218): a `Shard` instance reached by name,
+ * never with a location hint. Not a singleton (one per bucket, 1/N of the traffic), so not counted.
+ */
+export function dirStub(env: EmberEnv, b: number): DurableObjectStub<Shard> {
+  return env.SHARD.get(env.SHARD.idFromName(dirName(b))) as unknown as DurableObjectStub<Shard>;
+}
+
+/** The shard catalog's directory root, `_dir:root` (catalog C1): a singleton, every RPC counted under `root`. */
+export function rootStub(env: EmberEnv): DurableObjectStub<Shard> {
+  return singletonStub(env, "root");
+}
+
+/**
+ * Whether `id` is the Durable Object of the directory role `role` (catalog §2.1 rule 3): a deferred boot (no
+ * `ctx.id.name`, empty storage) takes a role only from a call whose target passes `idFromName(<name>).equals(id)`.
+ */
+export function isDirectoryId(env: EmberEnv, id: DurableObjectId, role: DirRole): boolean {
+  return env.SHARD.idFromName(role.kind === "root" ? DIR_ROOT : dirName(role.b)).equals(id);
 }
