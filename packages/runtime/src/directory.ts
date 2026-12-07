@@ -401,8 +401,9 @@ export class DirBucket extends DirectoryObject {
       const up = this.upsert(a.shard, now, gen, "shard");
       // The legacy mirror (§9.2, m5): every row a registration inserts, a forward's included, until the mirror stops.
       // Not a malformed name: its canonical form may route elsewhere (§2), and the registration's own legacy write
-      // holds the name as registered.
-      if (up.inserted && this.meta("mirror_stopped") === null && wellFormed(a.shard) === a.shard) {
+      // holds the name as registered. Only under the test flag (slice 2): the shipped build queues nothing, since its
+      // `global:main` takes no `legacyMirror` (a queue there would retry forever).
+      if (DIR_TEST_FLAG && up.inserted && this.meta("mirror_stopped") === null && wellFormed(a.shard) === a.shard) {
         if (!this.hasMirror) {
           for (const sql of MIRROR_DDL) this.storage.sql.exec(sql);
           this.setMeta("mirror", "1");
@@ -720,6 +721,8 @@ export class DirRoot extends DirectoryObject {
    * proposal: a read. Refused before the root adopted a layout (a `global` environment has no phases past `global`).
    */
   legacy(a: { p: number; legacy?: LegacyPhase; frozenAt?: number }): DirLegacyAnswer {
+    // Slice 2's path: inert in the shipped build (nothing merged, nothing persisted).
+    if (!DIR_TEST_FLAG) return refuse("DirectoryMismatch", "protocol", "this runtime's directory root takes no legacy phase or freeze");
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
     if (a.legacy !== undefined && legacyRank(a.legacy) < 0) return refuse("DirectoryMismatch", "legacy", `not a legacy phase: ${JSON.stringify(a.legacy)}`);
     if (a.frozenAt !== undefined && (!Number.isSafeInteger(a.frozenAt) || a.frozenAt < 0)) return refuse("DirectoryMismatch", "frozen", "a freeze time is an integer (ms)");
