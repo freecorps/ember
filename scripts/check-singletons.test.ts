@@ -184,6 +184,11 @@ export const SHARD_ENTRY_POINTS = [${listed}] as const;`;
     expect(dir("packages/runtime/src/actions.ts", `import { dirName as dn } from "./directory.ts";\nshardStub(env, m, dn(3));`)).toHaveLength(1);
     expect(dir("packages/runtime/src/actions.ts", `import * as d from "./directory.ts";\nshardStub(env, m, d.dirName(3)); shardStub(env, m, d.DIR_ROOT);`)).toHaveLength(2);
     expect(dir("packages/flags/src/x.ts", "shardStub(env, m, `_dir:${b}`)")).toHaveLength(1);
+    // A raw id call through an alias gets the directory message, not the generic one (Mira on #295).
+    expect(messages("packages/runtime/src/actions.ts", `import { dirName as dn } from "./directory.ts";\nns.idFromName(dn(3));`)[0]).toMatch(/a shard catalog directory id, idFromName\(dn\(3\)\): .*dirStub\(env, b\) \/ rootStub\(env\)/);
+    expect(messages("packages/runtime/src/actions.ts", `import { DIR_ROOT as $R } from "./directory.ts";\nns.idFromName($R);`)[0]).toMatch(/a shard catalog directory id, idFromName\(\$R\)/);
+    // A name that merely contains an alias is not one (`dnx(3)`, `my$R`).
+    expect(messages("packages/runtime/src/actions.ts", `import { dirName as dn, DIR_ROOT as $R } from "./directory.ts";\nns.idFromName(dnx(3) + my$R);`)[0]).not.toMatch(/a shard catalog directory id/);
     // The helpers' file and the definitions pass; so do names that only contain `_dir:` later (`e2ee_dir:<user>`).
     expect(messages("packages/runtime/src/stubs.ts", `import { DIR_ROOT, dirName } from "./directory.ts";\nenv.SHARD.idFromName(DIR_ROOT); env.SHARD.idFromName(dirName(b));`)).toEqual([]);
     expect(messages("packages/runtime/src/directory.ts", "export const DIR_ROOT = \"_dir:root\"; export const dirName = (b: number) => `_dir:${b}`;")).toEqual([]);

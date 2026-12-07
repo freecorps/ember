@@ -101,6 +101,12 @@ export function checkFile(path: string, text: string): Violation[] {
       if (imported === "dirName") dirNameNames.add(el.name.text);
     }
   }
+  // DIR_ARG plus the file's own aliases of the directory names, so `idFromName(dn(3))` gets the directory message too.
+  const esc = (n: string) => n.replace(/[$]/g, "\\$&");
+  const aliasArg = new RegExp(
+    [...[...dirRootNames].map((n) => `(?<![\\w$])${esc(n)}(?![\\w$])`), ...[...dirNameNames].map((n) => `(?<![\\w$])${esc(n)}\\s*\\(`)].join("|"),
+  );
+  const isDirArg = (args: string) => DIR_ARG.test(args) || aliasArg.test(args);
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
       const callee = node.expression;
@@ -112,7 +118,7 @@ export function checkFile(path: string, text: string): Violation[] {
         const singleton = SINGLETON_ARG.test(args.trim()) || (receiver !== null && BINDINGS.has(accessedName(receiver) ?? ""));
         add(
           node,
-          DIR_ARG.test(args)
+          isDirArg(args)
             ? `a shard catalog directory id, ${name}(${args}): ${DIR_HELPERS}`
             : singleton
             ? `a singleton Durable Object id, ${name}(${args}): singletons go through singletonStub (packages/runtime/src/stubs.ts) or authStub (packages/auth/src/stub.ts)`
