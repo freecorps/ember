@@ -21,6 +21,42 @@ export function jwtIssuer(baseURL: string | undefined): string | null {
   return new URL(baseURL).origin;
 }
 
+/**
+ * The issuer (and audience) of Ember's JWTs when it is known without a request: `settings.baseURL`, else env
+ * `EMBER_AUTH_URL` (which `ember deploy` always sets), else the config's string `baseURL`. Null: resolved per request,
+ * so the Worker cannot mint (docs/design/auth-refresh.md §4.4).
+ */
+export function staticIssuer(o: { baseURL?: string | undefined; env: AuthEnv; config: { baseURL?: string | undefined } }): string | null {
+  return jwtIssuer(o.baseURL ?? stringEnv(o.env, "EMBER_AUTH_URL") ?? o.config.baseURL);
+}
+
+const DURATION_UNITS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86_400, w: 604_800, mo: 2_592_000, y: 31_557_600 };
+const DURATION_RE = /^(\+|-)? ?(\d+|\d+\.\d+) ?(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w|months?|mo|years?|yrs?|y)(?: (ago|from now))?$/i;
+const unitOf = (u: string): number => {
+  const l = u.toLowerCase();
+  if (l === "mo" || l.startsWith("month")) return DURATION_UNITS.mo!;
+  if (l.startsWith("y")) return DURATION_UNITS.y!;
+  if (l.startsWith("w")) return DURATION_UNITS.w!;
+  if (l.startsWith("d")) return DURATION_UNITS.d!;
+  if (l.startsWith("h")) return DURATION_UNITS.h!;
+  if (l.startsWith("m")) return DURATION_UNITS.m!;
+  return DURATION_UNITS.s!;
+};
+
+/**
+ * `ember.jwtTtl` in seconds, as Better Auth's jwt plugin reads a string `expirationTime` (`exp = iat + sec(ttl)`,
+ * `better-auth/dist/utils/time.mjs`), without loading Better Auth. Default `"5m"`. Null when the Worker cannot mint
+ * with it: a number, which Better Auth reads as an absolute `exp` (§2.6), or a string it would refuse.
+ */
+export function jwtTtlSeconds(ttl: unknown): number | null {
+  if (ttl === undefined) return 300;
+  if (typeof ttl !== "string") return null;
+  const m = DURATION_RE.exec(ttl);
+  if (!m || (m[4] && m[1])) return null;
+  const seconds = Math.round(parseFloat(m[2]!) * unitOf(m[3]!));
+  return m[1] === "-" || m[4] === "ago" ? -seconds : seconds;
+}
+
 export const stringEnv = (env: AuthEnv, k: string) => (typeof env[k] === "string" && env[k] ? (env[k] as string) : undefined);
 
 export function parseJwksEnv(v: unknown): JSONWebKeySet | null {
@@ -171,7 +207,7 @@ export function makeVerifier(o: {
   env: AuthEnv;
   stub: () => VerifierStub;
 }): Verifier {
-  const issuer = jwtIssuer(o.settings.baseURL ?? stringEnv(o.env, "EMBER_AUTH_URL") ?? o.config.baseURL);
+  const issuer = staticIssuer({ baseURL: o.settings.baseURL, env: o.env, config: o.config });
   return createVerifier({
     issuer,
     audience: issuer,
