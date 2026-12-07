@@ -67,7 +67,7 @@ export interface CheckOptions {
   por?: boolean;
   /** Run the liveness pass. Default true. */
   liveness?: boolean;
-  /** Wall-clock cap in ms (the seeded bugs' 30 s); exceeding it throws. */
+  /** Wall-clock cap in ms over both passes (the seeded bugs' 30 s); exceeding it throws. */
   timeLimitMs?: number;
 }
 
@@ -313,6 +313,9 @@ class Layer {
   private static readonly CHUNK = 1 << 20;
 
   push(no: number, sleep: Bits, only: Bits | null, bytes: Uint8Array): void {
+    // The entry's header holds the word counts in one byte each and the byte length in two: refuse what would not fit.
+    if (sleep.length > 255 || (only !== null && only.length > 254)) throw new Error(`a sleep set of more than ${255 * 32} step labels does not fit the frontier's encoding`);
+    if (bytes.length > 0xffff) throw new Error(`a canonical state of ${bytes.length} bytes does not fit the frontier's encoding (≤ 65,535)`);
     const size = 4 + 2 + 4 * sleep.length + (only ? 4 * only.length : 0) + 2 + bytes.length;
     let c = this.chunks[this.chunks.length - 1];
     let at = this.used[this.used.length - 1] ?? 0;
@@ -536,7 +539,7 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
 
   if (liveness) {
     const t1 = performance.now();
-    const r = checkLiveness(model, initial, visited, traceTo, stats, () => sample());
+    const r = checkLiveness(model, initial, visited, traceTo, stats, () => sample(), guard);
     livenessTransitions = r.transitions;
     livenessBytes = r.bytes;
     livenessMs = performance.now() - t1;
@@ -552,7 +555,7 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
  * over progress steps into non-goal states (two color bits: white, on the stack, done), so a cycle is found when it
  * closes on the stack.
  */
-function checkLiveness<S>(model: Model<S>, initial: S[], visited: Visited, traceTo: (no: number, last?: string) => string[], stats: () => CheckStats, sample: () => void): { transitions: number; bytes: number } {
+function checkLiveness<S>(model: Model<S>, initial: S[], visited: Visited, traceTo: (no: number, last?: string) => string[], stats: () => CheckStats, sample: () => void, guard: () => void): { transitions: number; bytes: number } {
   const n = visited.size;
   const seen = new Uint32Array((n + 31) >>> 5);
   const color = new Uint8Array((n + 3) >>> 2);
@@ -585,6 +588,7 @@ function checkLiveness<S>(model: Model<S>, initial: S[], visited: Visited, trace
       }
       if (!any) throw new Violation("liveness: a non-goal state with no progress step enabled (deadlock)", traceTo(no), stats());
       setColor(no, 1);
+      guard();
       stack.push({ no, bytes, out, i: 0 });
       stackBytes += 16 + bytes.length + out.reduce((x, [, b]) => x + 24 + b.length, 0);
       peakStack = Math.max(peakStack, stackBytes);
@@ -624,6 +628,7 @@ function checkLiveness<S>(model: Model<S>, initial: S[], visited: Visited, trace
     const current = layer.bytes;
     const next = new Layer();
     for (const { no, bytes } of layer.entries()) {
+      guard();
       const s = model.decode(bytes);
       if (colorOf(no) === 0 && !model.goal(s)) dfs(no, bytes.slice());
       for (const st of model.steps(s)) {
@@ -636,6 +641,7 @@ function checkLiveness<S>(model: Model<S>, initial: S[], visited: Visited, trace
     peakLayers = Math.max(peakLayers, current + next.bytes);
     layer = next;
   }
+  guard();
   return { transitions, bytes: seen.byteLength + color.byteLength + peakLayers + peakStack };
 }
 
