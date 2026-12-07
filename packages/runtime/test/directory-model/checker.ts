@@ -61,7 +61,7 @@ export interface Model<S> {
 }
 
 export interface CheckOptions {
-  /** Hard cap on reachable states (catalog §12.1: ≤ 2.5·10⁶ at S bounds, ≤ 10⁸ at F). */
+  /** Hard cap on reachable states (catalog §12.1: ≤ 2.5·10⁶ at S bounds, C2's 4·10⁶ and D's 6·10⁶ excepted; ≤ 10⁸ at F). */
   budget: number;
   /** Sleep-set partial-order reduction (safety only; never used by the liveness pass). Default true. */
   por?: boolean;

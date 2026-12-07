@@ -73,8 +73,8 @@
 // and × freeze jobs), and a crash in every phase of the freeze by the none × freeze jobs at both bounds. Unreduced,
 // slice 2's first model already passed 10⁸ states in the F rollback × none and rollback × quarantine jobs (1,221 s and
 // 1,347 s, 6.9 and 7.2 GB RSS); this model only adds state. The S rollback × freeze job, which the first model
-// reduced, runs unreduced (fix round 1, B7): 5.37·10⁶ states, so `d.test.ts` gives D an S budget of 6·10⁶ instead of
-// the 2.5·10⁶ the other sub-models use.
+// reduced, runs unreduced (fix round 1, B7): 5.37·10⁶ states, within D's S budget of 6·10⁶, the exception §12.1's per-job
+// budget states for D (every other sub-model but C2 has 2.5·10⁶), which `d.test.ts` enforces on every D S job.
 //
 // Measured (slice 2, #218, fix round 2; Apple M3, 8 cores, 16 GB, Node 24). §12.1's estimates for row D (with the
 // retirement, the reader and the versions with different `p`, which slice 2 does not model yet): S ≤ 1.5·10⁶ states

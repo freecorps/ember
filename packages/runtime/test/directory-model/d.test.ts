@@ -8,9 +8,8 @@ import { BudgetExceeded, check, formatStats, Violation } from "./checker.ts";
 import { dModel, dSJobs, D_S, type DBug, type DScenario } from "./d.ts";
 
 /**
- * D's S budget: the rollback × freeze job runs unreduced (5.37·10⁶ states, measured; d.ts's header), above the
- * 2.5·10⁶ the other sub-models' S jobs use, so D states its own (§12.1: a job over its budget is reduced or re-budgeted
- * in a stated way).
+ * D's S budget, §12.1's per-job budget exception for D (6·10⁶; every other sub-model but C2 has 2.5·10⁶): B7 requires
+ * the rollback × freeze job to run unreduced, and it fits (5.37·10⁶ states, measured; d.ts's header).
  */
 const S_BUDGET = 6_000_000;
 
