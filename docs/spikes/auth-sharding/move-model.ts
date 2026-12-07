@@ -679,16 +679,58 @@ export const SEEDED: Array<{ bug: Bug; finding: string; bounds: Bounds }> = [
   { bug: "free-after-handoff", finding: "RB1 (4), the binding", bounds: { ...NOTHING } },
 ];
 
+/**
+ * The command line: no arguments runs every job, then every seeded bug; `--job <label>` runs one job; `--seeded` runs
+ * every seeded bug; `--seeded --job <bug>` runs one seeded bug. Anything else (an unknown flag or label, a missing or
+ * repeated `--job`) is refused with exit code 2, so a script never reads "nothing ran" as a pass.
+ */
+const parseArgs = (args: string[], jobs: string[], bugs: string[]): { seeded: boolean; only?: string } | string => {
+  let seeded = false;
+  let only: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--seeded") {
+      if (seeded) return "--seeded given twice";
+      seeded = true;
+    } else if (a === "--job") {
+      const v = args[i + 1];
+      if (v === undefined || v.startsWith("--")) return "--job needs a label";
+      if (only !== undefined) return "--job given twice";
+      only = v;
+      i++;
+    } else return `unknown argument ${JSON.stringify(a)}`;
+  }
+  const names = seeded ? bugs : jobs;
+  if (only !== undefined && !names.includes(only)) {
+    return `no ${seeded ? "seeded bug" : "job"} named ${JSON.stringify(only)}; known: ${names.join(", ")}`;
+  }
+  return { seeded, only };
+};
+
 const main = () => {
   const g = globalThis as unknown as { process: { exitCode?: number; argv: string[]; env: Record<string, string | undefined> } };
   const proc = g.process;
   const argv = proc.argv;
   const BUDGET = 5_000_000;
-  const seededOnly = argv.includes("--seeded");
-  const jobArg = argv.indexOf("--job") >= 0 ? argv[argv.indexOf("--job") + 1] : undefined;
+  const end = (ran: number) => {
+    if (ran === 0) {
+      console.error("nothing ran");
+      proc.exitCode = 1;
+    }
+  };
+  const parsed = parseArgs(argv.slice(2), JOBS.map((j) => j.label), SEEDED.map((b) => b.bug));
+  if (typeof parsed === "string") {
+    console.error(`${parsed}\nusage: bun <model>.ts [--job <label>] | --seeded [--job <bug>]`);
+    proc.exitCode = 2;
+    return;
+  }
+  const { seeded: seededOnly, only } = parsed;
+  // Counts the checks that ran: a run that checked nothing must not exit 0, whatever the arguments were.
+  let ran = 0;
   if (!seededOnly) {
     for (const { label, bounds } of JOBS) {
-      if (jobArg !== undefined && label !== jobArg) continue;
+      if (only !== undefined && label !== only) continue;
+      ran++;
       try {
         console.log(`${label}: ${formatStats(check(moveModel(bounds), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 900_000 }))}`);
       } catch (e) {
@@ -698,8 +740,10 @@ const main = () => {
       }
     }
   }
-  if (jobArg !== undefined) return;
+  if (only !== undefined && !seededOnly) return end(ran);
   for (const { bug, finding, bounds } of SEEDED) {
+    if (only !== undefined && bug !== only) continue;
+    ran++;
     const t0 = performance.now();
     try {
       check(moveModel(bounds, bug), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 60_000 });
@@ -715,6 +759,7 @@ const main = () => {
       if (proc.env.SHOW_TRACES) console.log(e.trace.join("\n"));
     }
   }
+  end(ran);
 };
 
 if ((import.meta as unknown as { main?: boolean }).main) main();

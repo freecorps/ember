@@ -46,6 +46,14 @@ bun docs/spikes/auth-sharding/move-model.ts --seeded   # one seeded bug per revi
 
 ## Running
 
+Both scripts take the same arguments:
+- none: every job, then every seeded bug;
+- `--job <label>`: one job;
+- `--seeded`: every seeded bug;
+- `--seeded --job <bug>`: one seeded bug.
+
+Anything else is refused with exit code 2: an unknown flag, a label that names no job (or no seeded bug, with `--seeded`), or a missing or repeated `--job`. A run that checked nothing exits 1, so a script never reads "nothing ran" as a pass (Mira r4829804724).
+
 Each run exits non-zero when a correct job fails or a seeded bug is not caught. A job over the 5M-state budget, or over its time limit, is reported as "unchecked at these bounds", never as a pass.
 
 Run each job under the shared heavy lock (AGENTS.md), **one job per acquisition**, so queued work can get in between. The design note lists each job's numbers and the bounds that stay unchecked.
