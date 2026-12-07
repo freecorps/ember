@@ -18,8 +18,9 @@
 //       a (non-fresh) DO renewal sets g = { seq: head(t), at: t, iat: floor((t - S)/1000) }.
 // Not modelled: slides, reconfirmations, claims-version rollouts, revocations (each a DO renewal the note states),
 // and fetch latency: every refresh's answer (background or D-b20 wait) is adopted at once, so requests that
-// would join an in-flight fetch are not modelled; the wait share is a lower bound, the DO-read share an upper
-// bound, and the DO-path share is unaffected (auth-refresh.md §5, "What the simulation leaves out").
+// would join an in-flight fetch are not modelled, and a DO answer reaches the colo cache at once (two stale
+// isolates cannot both miss it). The wait share is a lower bound, the DO-read share is not bounded either way,
+// and the DO-path share is unaffected (auth-refresh.md §5, "What the simulation leaves out"; measured in b6).
 const A = 10_000, S = 1_000, ISOLATES = 50, SESSIONS = 200, TICK = 10, COLO_MS = 10, DO_MS = 100;
 
 function prng(seed) { // mulberry32: runs are reproducible
