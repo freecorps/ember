@@ -545,7 +545,11 @@ export function check<S>(model: Model<S>, opts: CheckOptions): CheckStats {
     livenessMs = performance.now() - t1;
   }
   sample();
-  return stats();
+  const done = stats();
+  // `outside` held at every state, so the product bounds them: more states than it is a vector that does not describe
+  // the state (a component missing from it, or a domain too small).
+  if (done.states > done.product) throw new Error(`${model.name}: ${done.states} states exceed the state vector's product ${done.product.toExponential(2)}`);
+  return done;
 }
 
 /**

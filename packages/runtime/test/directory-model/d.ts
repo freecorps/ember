@@ -12,6 +12,9 @@
 // secret: the dual write, catalog §5) and F (no secret: `global:main` forwards it, §4.2). Shard i belongs to bucket
 // i mod 2. At S one registrant, A or F (an initial choice); at F both.
 //
+// The state vector lists every component with its domain; `outside` checks each one at every state, and the checker
+// fails a run whose states exceed the vector's product.
+//
 // What each step is (a DO transaction between awaits, one RPC send, one delivery):
 //   - registration: A calls its bucket (the row, origin shard, queued for the mirror and the alarm armed in the same
 //     step, before the answer), then `registerShard` with the bucket's time; F calls `registerShard`. Old code, and
@@ -19,8 +22,9 @@
 //     row (in every phase), or from `copying` on forwards F to its bucket and then writes it, each through
 //     `legacyWritable` (below), and acks.
 //   - `legacyWritable` (V12, m9): the freeze recorded, in its own round trip or pending (FF4) → the ack without the
-//     write; another root call in flight → the request waits for it and runs again; the freeze unread in this instance
-//     → its own read (a failure refuses the registration, m9); the threshold → the freeze's root-first call and the ack
+//     write; the freeze read in flight → the request joins it (shared, `readFreeze`: its failure refuses every request
+//     it holds, m9); another root call in flight → the request waits for it and runs again; the freeze unread in this
+//     instance → the freeze read (a failure refuses the registration, m9); the threshold → the freeze's root-first call and the ack
 //     without the write. A continuation runs in the step of the root call it awaited (JS runs every awaiting
 //     continuation before the next input). The mirror's `writable()` answers `Unavailable` instead of waiting.
 //   - root-first calls (V2): one at a time; the root merges by maximum and answers its values, which `global:main`
@@ -55,12 +59,13 @@
 // nothing in flight, new code.
 //
 // Seeded bugs: 12 (`global:main` commits a `legacy` value before the root's ack), 54 (`legacyMirror` applies a batch
-// while the freeze's root-first commit is in flight), and six of this slice: "copy-groups" (the cursor advances once
+// while the freeze's root-first commit is in flight), and seven of this slice: "copy-groups" (the cursor advances once
 // the first bucket group succeeded), "m5" (a forwarded registration is not queued for the mirror), "f15" (the boot
 // does not look for a tail), "b1-skip" (the old rule: no legacy write while any root call is in flight, and a failed
-// read acks without one; V12), "boot-arm" (no re-arm at boot: a reset before the arm strands the queue) and
+// read acks without one; V12), "boot-arm" (no re-arm at boot: a reset before the arm strands the queue),
 // "boot-pending" (the boot does not repair a pending proposal: a crash after the root's ack of `copying` leaves
-// `global:main` at `global`). §12.1's 19, 20 and 39 need the retirement and the reader (slices 3a+).
+// `global:main` at `global`) and "arm-after-answer" (round 0's order: the bucket answers, then arms; a reset in between
+// strands the queue, since the caller, answered ok, never retries and nothing else boots the bucket). §12.1's 19, 20 and 39 need the retirement and the reader (slices 3a+).
 //
 // Reduction (stated, §12.1: a job over its budget is reduced in a stated way): only at F, in the rollback jobs, the
 // rollback is the job's one crash (no other crash follows it; the rollback is itself a restart of `global:main`).
@@ -71,32 +76,32 @@
 // reduced, runs unreduced (fix round 1, B7): 5.37·10⁶ states, so `d.test.ts` gives D an S budget of 6·10⁶ instead of
 // the 2.5·10⁶ the other sub-models use.
 //
-// Measured (slice 2, #218, fix round 1; Apple M3, 8 cores, 16 GB, Node 24). §12.1's estimates for row D (with the
+// Measured (slice 2, #218, fix round 2; Apple M3, 8 cores, 16 GB, Node 24). §12.1's estimates for row D (with the
 // retirement, the reader and the versions with different `p`, which slice 2 does not model yet): S ≤ 1.5·10⁶ states
 // per job, F ≤ 9.3·10⁷, ≈ 37 B per state.
-//   S (`test:model`, d.test.ts: 6 jobs with safety and liveness, the POR check on the 3 version-none jobs, 8 seeded
-//   bugs; with A1a's suite, 169 s in all, peak RSS 925 MB):
+//   S (`test:model`, d.test.ts: 6 jobs with safety and liveness, the POR check on the 3 version-none jobs, the vector
+//   check on the 6, 9 seeded bugs; with A1a's suite, 186 s in all, peak RSS 912 MB):
 //     scenario              states     safety + liveness transitions   wall     B/state  peak RSS
-//     none / none            45,658       163,273 +    316,325          0.7 s   151       91 MB
-//     none / quarantine      27,896       101,171 +    191,150          0.4 s   210      115 MB
-//     none / freeze         164,356       616,103 +  1,190,774          2.3 s   104      133 MB
-//     rollback / none     1,638,859     9,140,515 + 16,912,857         31.3 s    80      422 MB
-//     rollback / quarantine 622,420     3,258,524 +  5,875,160         11.5 s   103      406 MB
-//     rollback / freeze   5,369,549    30,491,287 + 56,085,296        109.9 s    99      799 MB
-//   Seeded bugs: 12 in 1 step (2 ms), 54 in 12 steps (1.1 s), copy-groups in 8 (9 ms), m5 in 6 (4 ms), f15 (a
-//   deadlock) in 22 steps (15.1 s, in the rollback / none job, run first), b1-skip (V12) in 6 (2 ms), boot-arm (a
-//   deadlock) in 19 (0.3 s), boot-pending (a deadlock) in 7 (0.3 s).
+//     none / none            45,643       163,228 +    316,255          0.7 s   151       91 MB
+//     none / quarantine      27,881       101,126 +    191,080          0.4 s   210       95 MB
+//     none / freeze         164,341       616,058 +  1,190,704          2.5 s   104      135 MB
+//     rollback / none     1,636,681     9,130,585 + 16,895,630         32.8 s    80      415 MB
+//     rollback / quarantine 621,602     3,255,072 +  5,869,397         11.8 s   103      415 MB
+//     rollback / freeze   5,367,371    30,481,357 + 56,068,069        115.2 s    99      823 MB
+//   Seeded bugs: 12 in 1 step (1 ms), 54 in 12 steps (1.1 s), copy-groups in 8 (10 ms), m5 in 6 (4 ms), f15 (a
+//   deadlock) in 22 steps (16.6 s, in the rollback / none job, run first), b1-skip (V12) in 6 (2 ms), boot-arm (a
+//   deadlock) in 19 (0.3 s), boot-pending (a deadlock) in 7 (0.3 s), arm-after-answer (a deadlock) in 16 (0.3 s).
 //   F (`test:model:f d:<row>`, one process per row under the heavy lock; POR, safety only, budget 10⁸):
 //     row  scenario                 states        transitions   wall      transitions/s  B/state  peak RSS
-//     d:0  none / none              2,667,646     13,287,438    26.7 s   497,241        83       554 MB
-//     d:1  none / quarantine        2,013,064      9,828,758    20.1 s   489,944        64       402 MB
-//     d:2  none / freeze            8,477,918     48,252,624    98.4 s   490,459       108       1.35 GB
-//     d:3  rollback / none          4,955,202     25,329,521    50.7 s   499,754        95       862 MB
-//     d:4  rollback / quarantine    3,663,636     18,405,956    36.8 s   500,123        72       568 MB
-//     d:5  rollback / freeze       16,742,710     96,786,538   196.9 s   491,481        68       1.52 GB
+//     d:0  none / none              2,653,306     13,195,531    29.7 s   443,955        84       554 MB
+//     d:1  none / quarantine        2,003,548      9,769,433    22.0 s   443,520        64       393 MB
+//     d:2  none / freeze            8,469,098     48,194,543   109.4 s   440,714       109       1.34 GB
+//     d:3  rollback / none          4,926,582     25,145,977    57.2 s   440,002        96       911 MB
+//     d:4  rollback / quarantine    3,644,664     18,287,544    41.3 s   443,115        73       643 MB
+//     d:5  rollback / freeze       16,725,130     96,668,996   218.5 s   442,498        68       1.63 GB
 //   Against §12.1's estimates: every F job is under 9.3·10⁷ (the largest 1.67·10⁷); two S jobs are over the 1.5·10⁶
 //   per-job estimate, rollback / none (1.64·10⁶) and the unreduced rollback / freeze (5.37·10⁶), both within D's
-//   stated S budget above. Bytes per state are 64–108 at the jobs above 10⁵ states (A1a's header says why the compact
+//   stated S budget above. Bytes per state are 64–109 at the jobs above 10⁵ states (A1a's header says why the compact
 //   checker exceeds the planned 37 B). Peak RSS is the process's (`/usr/bin/time -l`). The largest collision
 //   probability (n²/2⁶⁵), d:5's, is 7.6·10⁻⁶.
 
@@ -117,7 +122,7 @@ export interface DBounds {
 }
 export const D_S: DBounds = { legacy: 1, registrants: 1, rollbackIsCrash: false };
 export const D_F: DBounds = { legacy: 2, registrants: 2, rollbackIsCrash: true };
-export type DBug = 12 | 54 | "copy-groups" | "m5" | "f15" | "b1-skip" | "boot-arm" | "boot-pending";
+export type DBug = 12 | 54 | "copy-groups" | "m5" | "f15" | "b1-skip" | "boot-arm" | "boot-pending" | "arm-after-answer";
 
 const KIND = ["L", "A", "F"] as const;
 const L = 0;
@@ -164,7 +169,7 @@ interface State {
   qd: number;
   /** `dir_root_pending`: the proposal sent and not yet acked by a commit (legacy rank | freeze << 2), carried by every root call. */
   pd: number;
-  /** `global:main` in memory: instance, freeze read in this instance, the root-first call in flight (0, or 1 + its proposal | 8 when the alarm's), copy woken, `dirImport` in flight (1 + bucket). */
+  /** `global:main` in memory: instance, freeze read in this instance, the root-first call in flight (0, or 1 + its proposal | 8 when the alarm's | 16 when the freeze read), copy woken, `dirImport` in flight (1 + bucket). */
   g: number;
   fr: number;
   inf: number;
@@ -178,7 +183,7 @@ interface State {
    * Per shard: kind, legacy rowid (0 none), bucket row (0 none, 1 origin shard, 2 legacy), registration bits (1
    * dir_registered, 2 catalog_registered), call in flight (1 bucket, 2 gm), epoch, and gm's held requests of that
    * shard, one per caller instance (each RPC is its own promise): bit e awaiting the forward's ack, bit 2 + e awaiting
-   * a root call (`legacyWritable`), bit 4 + e that root call being its own read of the freeze (refused if it fails, m9).
+   * a root call (`legacyWritable`), bit 4 + e that root call being the freeze read, its own or joined (refused if it fails, m9).
    */
   kd: number[];
   row: number[];
@@ -219,6 +224,8 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
   /** The in-flight root call: its proposal's freeze (EE15's own round trip), and whether the alarm (the tick) made it. */
   const freezing = (t: State) => t.inf !== 0 && ((t.inf - 1) & 4) !== 0;
   const tickCall = (t: State) => t.inf !== 0 && ((t.inf - 1) & 8) !== 0;
+  /** The in-flight call is the freeze read (`readFreeze`, a registration's or the mirror's): every request joins it. */
+  const freezeRead = (t: State) => t.inf !== 0 && ((t.inf - 1) & 16) !== 0;
 
   // ------------------------------------------------------------------------------------------------- global:main
 
@@ -234,10 +241,10 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     return n;
   }
   /** A root-first call proposing `legacy` rank L and the freeze F, with the pending proposal merged in (persisted first). */
-  function rootFirst(t: State, L: number, F: number, tick = false): void {
+  function rootFirst(t: State, L: number, F: number, tick = false, read = false): void {
     const p = Math.max(L, t.pd & 3) | ((F | (t.pd >> 2)) << 2);
     if (p) t.pd = p;
-    t.inf = 1 + (p | (tick ? 8 : 0));
+    t.inf = 1 + (p | (tick ? 8 : 0) | (read ? 16 : 0));
     t.M.push(msg(RL, p, t.g));
     if (bugs.has(12) && L) t.gl = Math.max(t.gl, L);
   }
@@ -259,8 +266,9 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
       return oldRegFinish(t, s, e);
     }
     if (t.gf || freezing(t) || t.pd & 4) return ackReg(t, s, e);
-    if (t.inf) return void (t.gs[s] = t.gs[s]! | bit(2 + e));
-    if (!t.fr) return void (rootFirst(t, 0, 0), (t.gs[s] = t.gs[s]! | bit(2 + e) | bit(4 + e)));
+    // The freeze read in flight is shared: a request that joins it is refused with it (R4).
+    if (t.inf) return void (t.gs[s] = t.gs[s]! | bit(2 + e) | (freezeRead(t) ? bit(4 + e) : 0));
+    if (!t.fr) return void (rootFirst(t, 0, 0, false, true), (t.gs[s] = t.gs[s]! | bit(2 + e) | bit(4 + e)));
     if (big(t)) return rootFirst(t, 0, 1), ackReg(t, s, e);
     write(t, bit(s), true);
     ackReg(t, s, e);
@@ -278,7 +286,7 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     if (bugs.has(54) && freezing(t)) return void (write(t, rows, true), t.M.push(msg(MIRA, b, e, 0))), false;
     if (t.inf) return void t.M.push(msg(MIRA, b, e, 2)), true;
     if (!t.fr) {
-      rootFirst(t, 0, 0);
+      rootFirst(t, 0, 0, false, true);
       t.gb[b] = 1 + ((e << 4) | rows);
       return false;
     }
@@ -431,6 +439,18 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
             t.cr = 1;
             restartBucket(t, bk);
             t.M.push(b ? msg(REGF, a, c, b - 1) : msg(REGS, a, c, 1));
+          });
+        // Seeded bug: the arm after the answer (round 0's order). A reset in between leaves the queued row with no
+        // alarm, and the caller, answered ok, never retries, so no delivery boots the bucket to re-arm it.
+        if (bugs.has("arm-after-answer") && queues && !s.cr)
+          add(`${to}:answer-then-reset(${a},${b},${c})`, to, [to, b ? "gm" : `s${a}`], "fault", (t) => {
+            take(t);
+            bootBucket(t, bk);
+            if (!t.br[a]) t.br[a] = 1;
+            t.Q |= bit(a);
+            t.M.push(b ? msg(REGG, a, c, b - 1) : msg(REGS, a, c));
+            t.cr = 1;
+            restartBucket(t, bk);
           });
       } else if (ty === REGS) {
         add(label, to, [to], "progress", (t) => {
@@ -626,6 +646,32 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
 
   const MAX_MSGS = 10;
   const shardIdx = Array.from({ length: N }, (_, i) => i);
+
+  // ---------------------------------------------------------------------------------------------- the vector
+
+  // Every component of the state with its domain (values 0..size − 1): `outside` checks each one, and `vector` is
+  // their product, so a reachable state outside the product fails the run instead of passing unchecked.
+  type Scalar = { [K in keyof State]: State[K] extends number ? K : never }[keyof State];
+  type PerActor = { [K in keyof State]: State[K] extends number[] ? K : never }[keyof State];
+  const GM: ReadonlyArray<readonly [Scalar, number, string]> = [
+    ["code", 2, "code"], ["rb", 3, "rollback"], ["gl", 3, "legacy"], ["gf", 2, "frozen"], ["cur", N + 1, "cursor"], ["end", N + 1, "batch end"],
+    ["mx", N + 1, "max rowid"], ["done", 3, "last bucket done"], ["qd", 2, "quarantined"], ["pd", 8, "pending"], ["g", 4, "instance"],
+    ["fr", 2, "read"], ["inf", 33, "in flight"], ["wk", 2, "woken"], ["imp", 3, "import"], ["st", 3, "start"], ["bad", 4, "ghosts"],
+  ];
+  const ROOT: ReadonlyArray<readonly [Scalar, number, string]> = [["rl", 3, "legacy"], ["rf", 2, "frozen"]];
+  const SHARD: ReadonlyArray<readonly [PerActor, number, string]> = [
+    ["kd", 3, "kind"], ["row", N + 1, "rowid"], ["br", 3, "bucket row"], ["rg", 4, "registration"], ["call", 3, "call"], ["se", 2, "epoch"], ["gs", 64, "held"],
+  ];
+  const BUCKET: ReadonlyArray<readonly [PerActor, number, string]> = [["stop", 2, "stopped"], ["be", 2, "instance"], ["gb", 33, "held batch"], ["al", 2, "armed"], ["bt", 2, "booted"]];
+  const product = (c: ReadonlyArray<readonly [unknown, number, string]>) => c.reduce((p, [, d]) => p * d, 1);
+  const names = (c: ReadonlyArray<readonly [unknown, number, string]>) => c.map(([, d, n]) => `${n} ${d}`).join(" × ");
+  /** Multisets of at most MAX_MSGS message codes (16 bits each): Σ_k C(2¹⁶ + k − 1, k). */
+  const MSG_SETS = Array.from({ length: MAX_MSGS + 1 }, (_, k) => k).reduce((sum, k) => {
+    let c = 1;
+    for (let j = 1; j <= k; j++) c = (c * (2 ** 16 + j - 1)) / j;
+    return sum + c;
+  }, 0);
+  const inDomain = (v: number, d: number) => Number.isInteger(v) && v >= 0 && v < d;
   return {
     name: `D(slice 2; version ${sc.version}, extra ${sc.extra}; legacy rows ${NL}, registrants ${bounds.registrants})`,
     initial() {
@@ -644,7 +690,7 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     show(s) {
       const sh = shardIdx.map((i) => `${KIND[s.kd[i]!]}${i}{row${s.row[i]} b${s.br[i]} rg${s.rg[i]} call${s.call[i]} e${s.se[i]} gs${s.gs[i]}${s.Q & bit(i) ? " Q" : ""}${s.I & bit(i) ? " I" : ""}}`);
       const ms = s.M.map((m) => `${TYPE[mT(m)]}(${mA(m)},${mB(m)},${mC(m)})`);
-      return `gm{${s.code ? "old" : "new"} rb${s.rb} g${s.g} legacy${s.gl} frozen${s.gf} cur${s.cur} end${s.end} done${s.done} mx${s.mx} q${s.qd} pending:${s.pd ? proposal(s.pd) : "-"} read${s.fr} inf:${s.inf ? `${proposal((s.inf - 1) & 7)}${(s.inf - 1) & 8 ? "(alarm)" : ""}` : "-"} wk${s.wk} imp${s.imp} start${s.st}${s.bad ? ` BAD${s.bad}` : ""}} root{legacy${s.rl} frozen${s.rf}} b{stop${s.stop} e${s.be} held${s.gb} armed${s.al} booted${s.bt}} ${sh.join(" ")} cr${s.cr} M[${ms.join(" ")}]`;
+      return `gm{${s.code ? "old" : "new"} rb${s.rb} g${s.g} legacy${s.gl} frozen${s.gf} cur${s.cur} end${s.end} done${s.done} mx${s.mx} q${s.qd} pending:${s.pd ? proposal(s.pd) : "-"} read${s.fr} inf:${s.inf ? `${proposal((s.inf - 1) & 7)}${(s.inf - 1) & 8 ? "(alarm)" : ""}${(s.inf - 1) & 16 ? "(freeze read)" : ""}` : "-"} wk${s.wk} imp${s.imp} start${s.st}${s.bad ? ` BAD${s.bad}` : ""}} root{legacy${s.rl} frozen${s.rf}} b{stop${s.stop} e${s.be} held${s.gb} armed${s.al} booted${s.bt}} ${sh.join(" ")} cr${s.cr} M[${ms.join(" ")}]`;
     },
     invariant(s) {
       if (s.gl > s.rl) return `V2/I11: global:main committed legacy ${s.gl} while the root holds ${s.rl}`;
@@ -660,19 +706,29 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
       return null;
     },
     outside(s) {
+      for (const [k, d, n] of [...GM, ...ROOT, ["cr", 2, "crashes"] as const]) if (!inDomain(s[k], d)) return `${n} (${k}) is ${s[k]}, outside 0..${d - 1}`;
+      for (const [comps, count] of [[SHARD, N], [BUCKET, 2]] as const)
+        for (const [k, d, n] of comps) {
+          if (s[k].length !== count) return `${k} has ${s[k].length} entries, not ${count}`;
+          for (const [i, v] of s[k].entries()) if (!inDomain(v, d)) return `${n} (${k}[${i}]) is ${v}, outside 0..${d - 1}`;
+        }
+      for (const k of ["Q", "I"] as const) if (!inDomain(s[k], 2 ** N)) return `${k} is ${s[k]}, not a mask of ${N} shards`;
       if (s.M.length > MAX_MSGS) return `${s.M.length} messages in flight`;
-      if (s.g > 3) return "global:main's instance";
+      for (const [i, m] of s.M.entries()) {
+        if (!inDomain(m, 2 ** 16) || !TYPE[mT(m)]) return `message ${m} is not a 16-bit code of a known type`;
+        if (i > 0 && s.M[i - 1]! > m) return "the message multiset is not sorted";
+      }
       return null;
     },
     goal: (s) =>
       s.code === 0 && s.gl === 2 && s.rl === 2 && s.cur === s.mx && !s.end && !s.imp && !s.inf && !s.M.length && !s.I &&
       shardIdx.every((i) => i < NL || s.rg[i]! & 2) && s.gs.every((x) => !x) && s.gb.every((x) => !x) && [0, 1].every((b) => s.stop[b] || !(s.Q & MB[b]!)),
     vector: [
-      ["global:main (code 2 × rollback 3 × legacy 3 × frozen 2 × cursor, batch end, max rowid ≤ N+1 each × last bucket done 3 × quarantined 2 × instance 4 × read 2 × in flight 5 × woken 2 × import 3)", 2 * 3 * 3 * 2 * (N + 1) ** 3 * 3 * 2 * 4 * 2 * 5 * 2 * 3],
-      ["root (legacy 3 × frozen 2)", 6],
-      [`shards ${N} (rowid ≤ N+1 × bucket row 3 × registration 4 × call 3 × epoch 2 × held 16)`, ((N + 1) * 3 * 4 * 3 * 2 * 16) ** N],
-      ["buckets 2 (stopped 2 × instance 2 × held batch 33) and the queue and in-flight masks", (2 * 2 * 33) ** 2 * 4 ** N],
-      [`messages (a multiset of ≤ ${MAX_MSGS} over 2¹⁶ codes; bounded by the protocol: one call per actor in flight)`, 2 ** 16],
+      [`global:main (${names(GM)})`, product(GM)],
+      [`root (${names(ROOT)})`, product(ROOT)],
+      [`shards ${N} (${names(SHARD)})`, product(SHARD) ** N],
+      [`buckets 2 (${names(BUCKET)}), the queue and in-flight masks (2^${N} each)`, product(BUCKET) ** 2 * 4 ** N],
+      [`messages (a multiset of ≤ ${MAX_MSGS} 16-bit codes)`, MSG_SETS],
       ["crashes", 2],
     ],
   };

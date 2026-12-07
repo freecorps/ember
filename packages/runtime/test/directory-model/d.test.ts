@@ -31,6 +31,36 @@ describe("D at S bounds (copy, mirror, freeze, root legacy; one crash)", () => {
   });
 });
 
+describe("the state vector (Mira r4828496172): `outside` bounds every component, so it cannot pass vacuously", () => {
+  test.each(dSJobs())("%o: every scalar, every actor's entry and the message multiset", (sc) => {
+    const model = dModel(sc, D_S);
+    const [s0] = model.initial();
+    expect(model.outside!(s0!)).toBeNull();
+    let checked = 0;
+    for (const [k, v] of Object.entries(s0!)) {
+      if (k === "M") continue;
+      if (typeof v === "number") {
+        // Every numeric field, the masks included, at a value past any domain this model uses.
+        expect(model.outside!({ ...s0!, [k]: 2 ** 16 }), k).not.toBeNull();
+        expect(model.outside!({ ...s0!, [k]: -1 }), k).not.toBeNull();
+        checked++;
+      } else
+        for (let i = 0; i < (v as number[]).length; i++) {
+          const arr = [...(v as number[])];
+          arr[i] = 2 ** 16;
+          expect(model.outside!({ ...s0!, [k]: arr }), `${k}[${i}]`).not.toBeNull();
+          checked++;
+        }
+    }
+    expect(checked).toBeGreaterThan(30);
+    expect(model.outside!({ ...s0!, M: Array.from({ length: 11 }, () => 0x1000) })).toMatch(/11 messages/);
+    expect(model.outside!({ ...s0!, M: [0x0000] })).toMatch(/known type/);
+    expect(model.outside!({ ...s0!, M: [0x2000, 0x1000] })).toMatch(/not sorted/);
+    // The domains are the ones the run reaches: a job's states stay within the product (the checker throws otherwise).
+    expect(model.vector.reduce((p, [, d]) => p * d, 1)).toBeGreaterThan(1e30);
+  });
+});
+
 describe("seeded bugs (each must produce a counterexample; 30 s per scenario)", () => {
   // Each bug's scenarios in order: f15's deadlock needs new code to boot again (the rollback's roll forward finds it
   // first); the others show in the first scenario. A scenario that runs out of time is reported, and the next one runs.
@@ -44,6 +74,7 @@ describe("seeded bugs (each must produce a counterexample; 30 s per scenario)", 
     ["b1-skip", /V12: a registration was acked without its legacy row/, dSJobs()],
     ["boot-arm", /deadlock|livelock/, dSJobs()],
     ["boot-pending", /deadlock|livelock/, dSJobs()],
+    ["arm-after-answer", /deadlock|livelock/, dSJobs()],
   ];
   test.each(BUGS)("bug %s", (bug, property, order) => {
     let found: Violation | null = null;
