@@ -97,7 +97,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     if (st.status.grantKey === "unreadable") {
       throw new Error(
         "keys rotate --auth-secret: the Auth DO's grant key is unreadable (a secret generation was deleted or overwritten by hand), so no rotation can be confirmed; " +
-          "nothing was changed. Recovery is an emergency key rotation (`ember keys status`)",
+          "nothing was changed. No grant is issued and every JWT refresh takes the Auth DO path; it reads again only once the generation it is wrapped under is bound again with its old value",
       );
     }
   }
@@ -184,7 +184,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
       if (i < 19) await sleep(1500);
     }
     if (!last || last.grantKey === "unreadable" || last.wrappedUnder === null || last.wrappedUnder < gen) {
-      const why = !last ? "auth/status did not answer" : last.grantKey === "unreadable" ? "the grant key is unreadable (recovery: an emergency key rotation)" : `its key material is wrapped under generation ${String(last.wrappedUnder)}`;
+      const why = !last ? "auth/status did not answer" : last.grantKey === "unreadable" ? "the grant key is unreadable" : `its key material is wrapped under generation ${String(last.wrappedUnder)}`;
       throw new Error(`keys rotate: the Auth DO has not confirmed generation ${gen} (${why}); ${plan.next} is bound and signs; ${kept}. ${next}`);
     }
     out.jwt = { ...out.jwt!, wrappedUnder: last.wrappedUnder };
@@ -264,7 +264,7 @@ export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
     log("  note: older than the newest bound generation; the Auth DO re-wraps it at its next boot or key rotation. Do not delete older generations by hand");
   }
   if (grantKey === "unreadable") {
-    log("  warning: the grant key cannot be unwrapped (a secret generation was deleted or overwritten by hand): no grant is issued, every JWT refresh takes the Auth DO path, and `keys rotate --auth-secret` refuses to run; recovery is an emergency key rotation");
+    log("  warning: the grant key cannot be unwrapped (a secret generation was deleted or overwritten by hand): no grant is issued, every JWT refresh takes the Auth DO path, and `keys rotate --auth-secret` refuses to run; it reads again only once the generation it is wrapped under is bound again with its old value");
   }
   return out;
 }

@@ -288,7 +288,7 @@ export async function keyStatus(sql: SqlLike, n: JwksNames | null, c: SecretConf
   return { grantKey, wrappedUnder: gens.length ? Math.min(...gens) : null };
 }
 
-/** The grant key exists and none of the bound generations unwraps it (D-b12): a real gap until an emergency rotation. */
+/** The grant key exists and none of the bound generations unwraps it (D-b12): a real gap (no grant, every refresh on the DO path) until that generation is bound again with its old value. */
 export class GrantKeyUnreadable extends Error {
   constructor() {
     super("GrantKeyUnreadable: the auth grant key cannot be unwrapped with any bound secret generation");

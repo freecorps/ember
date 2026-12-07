@@ -458,7 +458,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       this.#grantUnreadableLogged = true;
       console.error(
         "ember: auth grant key unreadable (its secret generation is no longer bound: never delete EMBER_AUTH_SECRET_R<n> by hand); " +
-          "no grant is issued and every refresh takes the Auth DO path. Recover with an emergency key rotation (`ember keys status`)",
+          "no grant is issued and every refresh takes the Auth DO path; it reads again only once the generation it is wrapped under is bound again with its old value (`ember keys status`)",
       );
     }
 

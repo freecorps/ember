@@ -201,7 +201,7 @@ describe("key rotation by secret generation", () => {
     await keysStatus({ ...base, fetch: answer({ ok: true, grantKey: "unreadable", wrappedUnder: 1 }) });
     expect(lines.join("\n")).toMatch(/grant key: unreadable/);
     expect(lines.join("\n")).toMatch(/older than the newest bound generation/);
-    expect(lines.join("\n")).toMatch(/cannot be unwrapped.*emergency key rotation/);
+    expect(lines.join("\n")).toMatch(/cannot be unwrapped.*refuses to run; it reads again only once the generation it is wrapped under is bound again/);
     lines.length = 0;
     const { client: _client, ...noClient } = base;
     expect(await keysStatus({ ...noClient, fetch: answer({ ok: true, grantKey: "absent", wrappedUnder: null }) })).toEqual({ grantKey: "absent", wrappedUnder: null });
