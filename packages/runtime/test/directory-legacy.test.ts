@@ -6,7 +6,7 @@
 // first as a `global` environment sees them.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFailed } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
 import { DIR_TEST_FLAG, dirTest, type DirBucket, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase } from "../src/directory.ts";
 import { LegacyCatalog, type LegacyHost } from "../src/directory-legacy.ts";
@@ -548,31 +548,39 @@ describe("the registration's legacy write (V12, m9) and the bucket's alarm (I15)
   });
 
   it("the bucket's real alarm drains its queue, also after a reset between the queued row and the arm", async () => {
+    // It once timed out (20 s) under `check:changed`'s load and has not reproduced since: a failure names the step it
+    // stopped at, with the bucket's queue and alarm, so a recurrence says where it waited.
+    const at = { step: "" };
+    const step = <T,>(label: string, p: T): T => ((at.step = label), p);
+    onTestFailed(async () => {
+      const state = await runInDurableObject(bucket(11), async (i: Shard, st) => ({ mirror: inner(i).dir.mirrorState(), alarm: await st.storage.getAlarm(), now: Date.now() })).catch((e: unknown) => String(e));
+      console.error(`the bucket's real alarm test stopped at "${at.step}"`, JSON.stringify(state));
+    });
     // Nothing else queued or armed in this bucket, so no platform alarm runs meanwhile.
-    await drain(11);
-    await runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.deleteAlarm());
+    await step("drain", drain(11));
+    await step("deleteAlarm", runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.deleteAlarm()));
     const [name] = names("alarm", 1, 11);
-    expect(await bucket(11).dirRegister({ ...L, b: 11, shard: name! })).toMatchObject({ ok: true });
+    expect(await step("dirRegister", bucket(11).dirRegister({ ...L, b: 11, shard: name! }))).toMatchObject({ ok: true });
     // Armed before the answer: the alarm exists once the registration returned.
-    expect(await runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.getAlarm())).not.toBeNull();
-    await runInDurableObject(bucket(11), (_i: Shard, state) => void state.storage.sql.exec("UPDATE _ember_dir_mirror SET at = at - 120000"));
-    expect(await runDurableObjectAlarm(bucket(11))).toBe(true);
-    expect(await legacyRow(name!)).not.toBeNull();
+    expect(await step("getAlarm", runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.getAlarm()))).not.toBeNull();
+    await step("age", runInDurableObject(bucket(11), (_i: Shard, state) => void state.storage.sql.exec("UPDATE _ember_dir_mirror SET at = at - 120000")));
+    expect(await step("runAlarm", runDurableObjectAlarm(bucket(11)))).toBe(true);
+    expect(await step("legacyRow", legacyRow(name!))).not.toBeNull();
     // The arm lost (a reset after the commit, before the alarm's write landed): the next boot arms it again.
     const [lost] = names("alarm", 1, 11);
-    expect(await bucket(11).dirRegister({ ...L, b: 11, shard: lost! })).toMatchObject({ ok: true });
-    await runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.deleteAlarm());
-    expect(await runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.getAlarm())).toBeNull();
-    await evictDurableObject(bucket(11));
-    expect(await bucket(11).dirKinds(11)).toMatchObject({ ok: true }); // any call boots it
+    expect(await step("dirRegister lost", bucket(11).dirRegister({ ...L, b: 11, shard: lost! }))).toMatchObject({ ok: true });
+    await step("deleteAlarm lost", runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.deleteAlarm()));
+    expect(await step("getAlarm lost", runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.getAlarm()))).toBeNull();
+    await step("evict", evictDurableObject(bucket(11)));
+    expect(await step("boot", bucket(11).dirKinds(11))).toMatchObject({ ok: true }); // any call boots it
     let armed: number | null = null;
-    for (let n = 0; n < 50 && armed === null; n++) armed = await runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.getAlarm());
+    for (let n = 0; n < 50 && armed === null; n++) armed = await step(`poll ${n}`, runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.getAlarm()));
     // Re-armed at the queue's oldest row + MIRROR_WAIT_MS, so it has not fired yet.
     expect(armed).not.toBeNull();
-    expect(await legacyRow(lost!)).toBeNull();
-    await runInDurableObject(bucket(11), (_i: Shard, state) => void state.storage.sql.exec("UPDATE _ember_dir_mirror SET at = at - 120000"));
-    expect(await runDurableObjectAlarm(bucket(11))).toBe(true);
-    expect(await legacyRow(lost!)).not.toBeNull();
+    expect(await step("legacyRow lost (before)", legacyRow(lost!))).toBeNull();
+    await step("age lost", runInDurableObject(bucket(11), (_i: Shard, state) => void state.storage.sql.exec("UPDATE _ember_dir_mirror SET at = at - 120000")));
+    expect(await step("runAlarm lost", runDurableObjectAlarm(bucket(11)))).toBe(true);
+    expect(await step("legacyRow lost", legacyRow(lost!))).not.toBeNull();
   });
 
   it("the arm is issued before the answer, with no storage read awaited first (an arm after it is lost to a reset in between)", async () => {
