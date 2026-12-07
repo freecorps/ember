@@ -12,14 +12,16 @@ import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
 import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
-import { hasSystemBinding } from "./stubs.ts";
+import { hasSystemBinding, rootStub } from "./stubs.ts";
+import type { DirAnswer, DirRootStatus } from "./directory.ts";
+import type { LegacyStatus, QuarantineDrop, QuarantineEntry } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 20;
+export const ADMIN_API_LEVEL = 21;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -115,6 +117,10 @@ export const ADMIN_FEATURES = [
   // 10..12, metrics.ts, PLAN D16); points of an older runtime have no such doubles, which read as 0, so the dashboard
   // shows its "Singleton RPCs / 1k ops" only for a runtime that lists this ("not reported" otherwise)
   "metrics/singletons",
+  // level 21 (#218 slice 2): the bucketed catalog's migration status (`legacyFrozenAt` read from the directory root) and
+  // the legacy copy's quarantine (list, prune). A `global` environment answers `layout: "global"` and an empty list
+  "shards-migration",
+  "shards-quarantine",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -203,6 +209,8 @@ export interface AdminShardRpc {
   importExport(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportExportPage>>;
   preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }, arm?: string): Promise<ShardPreflight>;
   shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number }): Promise<{ shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }>; next: string | null }>;
+  dirMigrationStatus(): Promise<LegacyStatus>;
+  dirQuarantine(o?: { drop?: string[] | "all"; caller?: string | null }): Promise<{ entries: QuarantineEntry[]; drops: QuarantineDrop[]; dropped: string[] }>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
   fileStuckCollect(shard: string, ids: string[], o: { graceMs: number }): Promise<FileResult<StuckCollectResult>>;
@@ -354,6 +362,8 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
     return deps.json(body);
   }
   if (url.pathname === "/api/_ember/shards") return handleShards(request, url, deps);
+  if (url.pathname === "/api/_ember/shards/migration") return handleShardsMigration(request, deps);
+  if (url.pathname === "/api/_ember/shards/quarantine") return handleShardsQuarantine(request, deps);
   if (url.pathname === "/api/_ember/schema") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     return deps.json({ ok: true, ...schemaSummary(deps.config.schema.manifest) });
@@ -733,6 +743,59 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
     }
   }
   return deps.json({ ok: true, shards, next: at < kinds.length ? `${at}.${inner ?? ""}` : null });
+}
+
+/**
+ * `GET /shards/migration` (catalog §15 row 33): the layout and `legacy` with `legacyFrozenAt` as the directory root
+ * records them (DD7), `global:main`'s copy and quarantine count. A `global` environment answers `layout: "global"`
+ * (its root-only fields advisory); a root that cannot be read makes them `unknown`, with a note (X-m1).
+ */
+async function handleShardsMigration(request: Request, deps: AdminDeps): Promise<Response> {
+  if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
+  const gm = await deps.stub(REPLICATED_SOURCE).dirMigrationStatus();
+  let root: DirRootStatus | null = null;
+  try {
+    const r = await (rootStub(deps.env) as unknown as { dirRootStatus(): Promise<DirAnswer<DirRootStatus>> }).dirRootStatus();
+    if (r.ok) root = r;
+  } catch {
+    // unknown, below
+  }
+  const decided = root?.root === "decided" ? root : null;
+  const record = decided?.record ?? gm.record;
+  return deps.json({
+    ok: true,
+    layout: record ? "buckets" : "global",
+    n: record?.n ?? null,
+    incarnation: record?.incarnation ?? null,
+    root: root ? root.root : "unknown",
+    dirDoId: decided?.dirDoId ?? null,
+    legacy: root ? (decided?.legacy ?? "global") : "unknown",
+    legacyFrozenAt: root ? (decided?.legacyFrozenAt ?? null) : "unknown",
+    globalMain: { legacy: gm.legacy, legacyFrozenAt: gm.legacyFrozenAt },
+    copy: gm.copy,
+    quarantined: gm.quarantined,
+    ...(root ? {} : { note: record ? "the directory root could not be read: legacy and the freeze are unknown; retry" : "the directory root could not be read (advisory in the global layout)" }),
+  });
+}
+
+/** `GET`/`POST /shards/quarantine` (catalog §9.2, P1): the legacy copy's quarantine; `{ drop: names | "all", caller? }` prunes. */
+async function handleShardsQuarantine(request: Request, deps: AdminDeps): Promise<Response> {
+  const gm = deps.stub(REPLICATED_SOURCE);
+  if (request.method === "GET") return deps.json({ ok: true, ...(await gm.dirQuarantine()) });
+  if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use GET or POST");
+  const usage = 'body must be { drop: ["<shard>", …] | "all", caller? }';
+  const text = await readLimitedText(request, 1024 * 1024);
+  type Body = { drop?: unknown; caller?: unknown };
+  let b: Body | null = null;
+  try {
+    b = text === null ? null : (parse(text) as Body | null);
+  } catch {
+    // b stays null
+  }
+  const drop = b?.drop;
+  if (!b || !(drop === "all" || (Array.isArray(drop) && drop.length <= 10_000 && drop.every((d) => typeof d === "string")))) return deps.error(400, "bad_request", usage);
+  if (b.caller !== undefined && typeof b.caller !== "string") return deps.error(400, "bad_request", usage);
+  return deps.json({ ok: true, ...(await gm.dirQuarantine({ drop: drop as string[] | "all", caller: (b.caller as string | undefined) ?? null })) });
 }
 
 /** The `no_local_auth` message: with remote auth it names where users, sessions and keys live. */

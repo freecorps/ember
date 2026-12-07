@@ -9,7 +9,7 @@
 // Refusals are answers, not exceptions (`DirRefusal`): they cross RPC intact. `DirectoryMismatch` is the internal
 // refusal of catalog §4.1 (W13): a caller that cannot recover maps it to `Unavailable` with `reason: "protocol"`.
 
-import { bucketOf, DIR_MAX_BUCKETS, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, negotiateDirProtocol, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirLayoutRecord } from "@freecorps/ember-server";
+import { bucketOf, DIR_MAX_BUCKETS, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
 
 /** The root's instance name, and each bucket's (`b` decimal, unpadded). */
@@ -23,6 +23,34 @@ const SHARDS = "shards";
 /** Largest page a bucket answers, and the largest import batch it takes in one call. */
 export const DIR_PAGE_MAX = 1000;
 export const DIR_IMPORT_MAX = 2000;
+
+declare const __EMBER_DIR_TEST__: boolean | undefined;
+
+/**
+ * The slice-2/4 test flag (catalog §13, W24): a Vitest build-time constant (`define` in this package's
+ * vitest.config.ts), never a Worker var or secret, so no deployed Worker carries it. Off, every path of slices 2 and 4
+ * is inert: the layout secret is ignored (II5, as without bucket support), no shard calls a bucket, `global:main` never
+ * leaves the `global` phase and its new RPCs refuse.
+ */
+export const DIR_TEST_FLAG: boolean = typeof __EMBER_DIR_TEST__ === "boolean" && __EMBER_DIR_TEST__;
+
+/**
+ * @internal Tests only, read only under `DIR_TEST_FLAG`: the layout secret as a Worker would carry it (the test pool
+ * shares one env), the freeze threshold, and the copy's batch and per-invocation RPC cap, lowered so a test reaches them.
+ */
+export const dirTest: { layout?: string | undefined; freezeBytes?: number | undefined; copyBatch?: number | undefined; copyRpcs?: number | undefined } = {};
+
+/** The layout a runtime knows from its secret (catalog §4.2): null without the flag, without a secret, or malformed. */
+export function dirLayoutOf(env: object): DirLayout | null {
+  if (!DIR_TEST_FLAG) return null;
+  const p = parseDirLayout(dirTest.layout ?? (env as { EMBER_DIR_LAYOUT?: unknown }).EMBER_DIR_LAYOUT);
+  return p && "layout" in p ? p.layout : null;
+}
+
+/** `legacy` (catalog §4.1, §9.2), in order: merged by maximum, never decreasing in the root. */
+export const LEGACY_PHASES = ["global", "copying", "copied", "retired", "deleted"] as const;
+export type LegacyPhase = (typeof LEGACY_PHASES)[number];
+export const legacyRank = (v: unknown): number => LEGACY_PHASES.indexOf(v as LegacyPhase);
 
 export type DirRole = { kind: "bucket"; b: number } | { kind: "root" };
 export type DirRefusalCode = "DirectoryMismatch" | "DirectoryFenced" | "DirectoryRole";
@@ -97,6 +125,11 @@ const BUCKET_DDL = [
   "CREATE TABLE IF NOT EXISTS _ember_dir_origin_counts (origin TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID",
   // Groups held (§2, V7): the (namespace, group) pairs whose occupancy the root acknowledged.
   "CREATE TABLE IF NOT EXISTS _ember_dir_kinds (ns TEXT NOT NULL, grp TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (ns, grp)) WITHOUT ROWID",
+];
+/** The legacy mirror's queue (§9.2, P7, m5), created by the first registration that queues a row. */
+const MIRROR_DDL = [
+  "CREATE TABLE IF NOT EXISTS _ember_dir_mirror (kind TEXT NOT NULL, key TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (kind, key)) WITHOUT ROWID",
+  "CREATE INDEX IF NOT EXISTS _ember_dir_mirror_at ON _ember_dir_mirror (at, kind, key)",
 ];
 const ROOT_DDL = ["CREATE TABLE IF NOT EXISTS _ember_dir_occupancy (ns TEXT NOT NULL, grp TEXT NOT NULL, bucket INTEGER NOT NULL, PRIMARY KEY (ns, grp, bucket)) WITHOUT ROWID"];
 
@@ -206,6 +239,7 @@ export class DirBucket extends DirectoryObject {
     role: { kind: "bucket"; b: number },
     persisted: boolean,
     private readonly callRoot: OccupyCall,
+    private readonly callLegacy: LegacyMirrorCall,
   ) {
     super(storage, role, persisted);
     // A bucket is persisted before anything else runs (§2.1): its first transaction runs at boot.
@@ -313,11 +347,8 @@ export class DirBucket extends DirectoryObject {
    * `origin` or `gen`. Returns the stored `(registered_at, gen)` and whether the row was inserted.
    */
   private upsert(shard: string, at: number, gen: number, origin: "shard" | "legacy"): { registeredAt: number; gen: number; inserted: boolean } {
-    const canon = wellFormed(shard);
-    const colon = canon.indexOf(":");
-    const kind = canon.slice(0, colon);
-    const key = canon.slice(colon + 1);
-    const malformed = canon === shard ? 0 : 1;
+    const [kind, key] = canonicalId(shard);
+    const malformed = wellFormed(shard) === shard ? 0 : 1;
     const old = this.rows("SELECT registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key = ?", kind, key)[0];
     if (!old) {
       this.storage.sql.exec("INSERT INTO _ember_dir_shards (kind, key, registered_at, gen, origin, malformed) VALUES (?, ?, ?, ?, ?, ?)", kind, key, at, gen, origin, malformed);
@@ -362,8 +393,18 @@ export class DirBucket extends DirectoryObject {
     const r = this.storage.transactionSync(() => {
       this.commitOccupied(acks);
       this.holdKinds([kind], now);
-      return this.upsert(a.shard, now, gen, "shard");
+      const up = this.upsert(a.shard, now, gen, "shard");
+      // The legacy mirror (§9.2, m5): every row a registration inserts, a forward's included, until the mirror stops.
+      if (up.inserted && this.meta("mirror_stopped") === null) {
+        if (!this.hasMirror) {
+          for (const sql of MIRROR_DDL) this.storage.sql.exec(sql);
+          this.setMeta("mirror", "1");
+        }
+        this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_mirror (kind, key, at) VALUES (?, ?, ?)", ...canonicalId(a.shard), now);
+      }
+      return up;
     });
+    if (r.inserted) this.queued(now);
     return { ok: true, registeredAt: r.registeredAt, gen: r.gen, p: DIR_PROTOCOL, layout: this.record()!, legacy: null };
   }
 
@@ -410,10 +451,99 @@ export class DirBucket extends DirectoryObject {
     if (typeof a.shard !== "string" || !isValidShardName(a.shard)) return refuse("DirectoryMismatch", "shard", `not a shard name: ${JSON.stringify(a.shard)}`);
     const mine = this.record();
     if (mine && bucketOf(a.shard, mine.n) !== this.b) return refuse("DirectoryMismatch", "route", `${a.shard} belongs to bucket ${bucketOf(a.shard, mine.n)}, not ${this.b}`);
-    const canon = wellFormed(a.shard);
-    const colon = canon.indexOf(":");
-    const row = this.rows("SELECT kind, key, registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key = ?", canon.slice(0, colon), canon.slice(colon + 1))[0];
+    const row = this.rows("SELECT kind, key, registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key = ?", ...canonicalId(a.shard))[0];
     return { ok: true, row: row ? toRow(row) : null };
+  }
+
+  // ---------------------------------------------------------------------------------------------- the legacy mirror
+
+  /** The alarm as this instance last set it (undefined: not read since boot), and rows queued since it was armed. */
+  private armed: number | null | undefined;
+  private sinceArmed = 0;
+
+  private get hasMirror(): boolean {
+    return this.meta("mirror") !== null;
+  }
+
+  private async arm(at: number): Promise<void> {
+    if (this.armed === undefined) this.armed = await this.storage.getAlarm();
+    if (this.armed !== null && this.armed <= at) return;
+    this.armed = at;
+    await this.storage.setAlarm(at);
+  }
+
+  /** A row was queued: the drain runs 60 s after the oldest, or now once a batch is full (§9.2). */
+  private queued(now: number): void {
+    void this.arm(++this.sinceArmed >= MIRROR_BATCH ? now : now + MIRROR_WAIT_MS);
+  }
+
+  /**
+   * The bucket's alarm: one `legacyMirror` batch (§9.2, P7) of up to 1,000 queued rows, when 1,000 are queued or 60 s
+   * after the oldest. `applied`: the rows leave the queue; `frozen` (with `legacy_frozen_at`, persisted by minimum as
+   * `mirror_frozen_at`, FF4) and `retired`: the mirror stops for good; `Unavailable` or a failed call: the batch stays
+   * and the bucket backs off (1 s doubling to 60 s, with jitter), reset by the next ack.
+   */
+  async alarm(): Promise<void> {
+    this.armed = null;
+    this.sinceArmed = 0;
+    if (this.meta("mirror_stopped") !== null || !this.record() || !this.hasMirror) return;
+    const now = Date.now();
+    const retryAt = Number(this.meta("mirror_retry_at") ?? 0);
+    if (retryAt > now) return this.arm(retryAt);
+    const head = this.rows(
+      "SELECT m.kind, m.key, m.at, s.registered_at FROM _ember_dir_mirror m LEFT JOIN _ember_dir_shards s ON s.kind = m.kind AND s.key = m.key ORDER BY m.at, m.kind, m.key LIMIT ?",
+      MIRROR_BATCH,
+    );
+    if (!head.length) return;
+    const oldest = Number(head[0]!.at);
+    if (head.length < MIRROR_BATCH && oldest + MIRROR_WAIT_MS > now) return this.arm(oldest + MIRROR_WAIT_MS);
+    const sent = head.filter((r) => r.registered_at !== null);
+    let ans: LegacyMirrorAnswer;
+    try {
+      ans = await this.callLegacy({ p: DIR_PROTOCOL, rows: sent.map((r) => ({ shard: `${String(r.kind)}:${String(r.key)}`, registeredAt: Number(r.registered_at) })) });
+    } catch (e) {
+      ans = { ok: false, code: "Unavailable", reason: "directory", message: String((e as Error)?.message ?? e) };
+    }
+    const done = () => {
+      for (const r of head) this.storage.sql.exec("DELETE FROM _ember_dir_mirror WHERE kind = ? AND key = ?", r.kind, r.key);
+    };
+    if (ans.ok && ans.state === "applied") {
+      this.storage.transactionSync(() => {
+        done();
+        this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('mirror_backoff', 'mirror_retry_at')");
+      });
+      const first = this.rows("SELECT at FROM _ember_dir_mirror ORDER BY at, kind, key LIMIT 1")[0];
+      const full = this.rows("SELECT 1 FROM _ember_dir_mirror LIMIT 1 OFFSET ?", MIRROR_BATCH - 1).length > 0;
+      if (first) await this.arm(full ? Date.now() : Number(first.at) + MIRROR_WAIT_MS);
+      return;
+    }
+    if (ans.ok) {
+      // `retired` or `frozen`: the mirror stops for good; the freeze time is kept by minimum (FF4).
+      const stop = ans;
+      this.storage.transactionSync(() => {
+        if (stop.state === "frozen") {
+          const had = this.meta("mirror_frozen_at");
+          if (had === null || stop.legacyFrozenAt < Number(had)) this.setMeta("mirror_frozen_at", String(stop.legacyFrozenAt));
+        }
+        this.setMeta("mirror_stopped", stop.state);
+        if (this.hasMirror) this.storage.sql.exec("DELETE FROM _ember_dir_mirror");
+      });
+      return;
+    }
+    const backoff = Math.min(MIRROR_BACKOFF_MAX_MS, Math.max(MIRROR_BACKOFF_MIN_MS, 2 * Number(this.meta("mirror_backoff") ?? MIRROR_BACKOFF_MIN_MS / 2)));
+    const at = Date.now() + Math.round(backoff * (1 + Math.random() / 2));
+    this.storage.transactionSync(() => {
+      this.setMeta("mirror_backoff", String(backoff));
+      this.setMeta("mirror_retry_at", String(at));
+    });
+    await this.arm(at);
+  }
+
+  /** The mirror's state, for tests and status: queued rows, whether it stopped, the freeze it persisted. */
+  mirrorState(): { queued: number; stopped: string | null; frozenAt: number | null; retryAt: number | null } {
+    const f = this.meta("mirror_frozen_at");
+    const r = this.meta("mirror_retry_at");
+    return { queued: this.hasMirror ? Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_mirror")[0]?.n ?? 0) : 0, stopped: this.meta("mirror_stopped"), frozenAt: f === null ? null : Number(f), retryAt: r === null ? null : Number(r) };
   }
 
   /** `dirKinds(b)` (§2, V7): the (namespace, group) pairs this bucket holds. */
@@ -421,6 +551,32 @@ export class DirBucket extends DirectoryObject {
     return { ok: true, pairs: this.rows("SELECT ns, grp FROM _ember_dir_kinds ORDER BY ns, grp").map((r) => [String(r.ns), String(r.grp)]) };
   }
 }
+
+/** A shard name's catalog identity (§2): `(kind, key)` of its `toWellFormed()` form. */
+export function canonicalId(shard: string): [string, string] {
+  const canon = wellFormed(shard);
+  const colon = canon.indexOf(":");
+  return [canon.slice(0, colon), canon.slice(colon + 1)];
+}
+
+/** The legacy mirror's batch, its wait, and the bucket's backoff on `Unavailable` (§9.2). */
+export const MIRROR_BATCH = 1000;
+export const MIRROR_WAIT_MS = 60_000;
+const MIRROR_BACKOFF_MIN_MS = 1000;
+const MIRROR_BACKOFF_MAX_MS = 60_000;
+
+/** `global:main.legacyMirror`'s answer (§9.2): a refusal is an answer, so it crosses RPC intact. */
+export type LegacyMirrorAnswer =
+  | { ok: true; state: "applied"; applied: number }
+  | { ok: true; state: "retired" }
+  | { ok: true; state: "frozen"; legacyFrozenAt: number }
+  | { ok: false; code: "Unavailable"; reason: "directory" | "protocol"; message: string };
+export interface LegacyMirrorArgs {
+  p: number;
+  rows: Array<{ shard: string; registeredAt: number }>;
+}
+/** How a bucket reaches `global:main` (the Shard passes its counted stub's `legacyMirror`). */
+export type LegacyMirrorCall = (a: LegacyMirrorArgs) => Promise<LegacyMirrorAnswer>;
 
 function toRow(r: Row): DirShardRow {
   return {
@@ -447,7 +603,12 @@ export interface DirOccupyArgs {
 }
 
 /** The root's admin read (§4.5, Y1): "no root" for empty storage, nothing written. */
-export type DirRootStatus = { root: "none" } | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; maxFence: number; occupied: number };
+export type DirRootStatus =
+  | { root: "none" }
+  | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; maxFence: number; occupied: number; legacy?: LegacyPhase; legacyFrozenAt?: number };
+
+/** The root's `legacy` and freeze (§4.1, §9.2, DD7), as `dirLegacy` answers them. */
+export type DirLegacyAnswer = DirAnswer<{ p: number; legacy: LegacyPhase; legacyFrozenAt: number | null; record: DirLayoutRecord; dirDoId: string }>;
 
 export class DirRoot extends DirectoryObject {
   /**
@@ -469,7 +630,39 @@ export class DirRoot extends DirectoryObject {
   status(): DirRootStatus {
     if (!this.persisted) return { root: "none" };
     const occupied = Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_occupancy")[0]?.n ?? 0);
-    return { root: "decided", dirDoId: this.dirDoId, record: this.record(), maxFence: this.maxFence, occupied };
+    const legacy = this.legacyPhase;
+    const frozen = this.frozenAt;
+    // Past `global` only (slice 2): a root that never left it answers as slice 1's did.
+    return { root: "decided", dirDoId: this.dirDoId, record: this.record(), maxFence: this.maxFence, occupied, ...(legacy !== "global" ? { legacy } : {}), ...(frozen !== null ? { legacyFrozenAt: frozen } : {}) };
+  }
+
+  private get legacyPhase(): LegacyPhase {
+    return (this.meta("legacy") as LegacyPhase | null) ?? "global";
+  }
+  private get frozenAt(): number | null {
+    const v = this.meta("legacy_frozen_at");
+    return v === null ? null : Number(v);
+  }
+
+  /**
+   * `dirLegacy` (§9.2, V2, DD7): `global:main`'s root-first commits and its read back. A proposed `legacy` is merged by
+   * maximum and a proposed freeze by the earliest time (sticky: never cleared), in one transaction, and the answer is
+   * the root's value after it: `global:main` commits a transition or the freeze only once this ack names it. No
+   * proposal: a read. Refused before the root adopted a layout (a `global` environment has no phases past `global`).
+   */
+  legacy(a: { p: number; legacy?: LegacyPhase; frozenAt?: number }): DirLegacyAnswer {
+    if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
+    if (a.legacy !== undefined && legacyRank(a.legacy) < 0) return refuse("DirectoryMismatch", "legacy", `not a legacy phase: ${JSON.stringify(a.legacy)}`);
+    if (a.frozenAt !== undefined && (!Number.isSafeInteger(a.frozenAt) || a.frozenAt < 0)) return refuse("DirectoryMismatch", "frozen", "a freeze time is an integer (ms)");
+    this.decide();
+    const record = this.record();
+    if (!record) return refuse("DirectoryMismatch", "not-adopted", "the directory root has adopted no layout");
+    this.storage.transactionSync(() => {
+      if (a.legacy !== undefined && legacyRank(a.legacy) > legacyRank(this.legacyPhase)) this.setMeta("legacy", a.legacy);
+      const had = this.frozenAt;
+      if (a.frozenAt !== undefined && (had === null || a.frozenAt < had)) this.setMeta("legacy_frozen_at", String(a.frozenAt));
+    });
+    return { ok: true, p: DIR_PROTOCOL, legacy: this.legacyPhase, legacyFrozenAt: this.frozenAt, record, dirDoId: this.dirDoId };
   }
 
   /**
@@ -537,6 +730,6 @@ export class DirRoot extends DirectoryObject {
 }
 
 /** The directory object for `role` (a bucket runs its first transaction now, a root on its first deciding call). */
-export function openDirectory(storage: DurableObjectStorage, role: DirRole, persisted: boolean, callRoot: OccupyCall): DirBucket | DirRoot {
-  return role.kind === "root" ? new DirRoot(storage, role, persisted) : new DirBucket(storage, role, persisted, callRoot);
+export function openDirectory(storage: DurableObjectStorage, role: DirRole, persisted: boolean, callRoot: OccupyCall, callLegacy: LegacyMirrorCall): DirBucket | DirRoot {
+  return role.kind === "root" ? new DirRoot(storage, role, persisted) : new DirBucket(storage, role, persisted, callRoot, callLegacy);
 }

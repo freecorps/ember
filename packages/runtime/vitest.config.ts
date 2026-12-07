@@ -4,6 +4,9 @@ import { workerdSourceResolve } from "../../vitest.shared.mjs";
 
 export default defineConfig({
   ...workerdSourceResolve,
+  // The bucketed catalog's slice-2 test flag (catalog §13, W24): a build-time constant of this test build only, never
+  // a Worker var or secret, so no deployed Worker runs the shadow registration, the copy or the mirror.
+  define: { __EMBER_DIR_TEST__: "true" },
   plugins: [
     cloudflareTest({
       wrangler: { configPath: "./wrangler.test.jsonc" },

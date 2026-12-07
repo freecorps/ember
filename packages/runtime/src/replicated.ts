@@ -93,12 +93,13 @@ function requestSnapshot(db: Db, target: string, now: number): void {
  * A shard announces itself (its first request, or `resync` after a restore). New in the catalog → `registered`; a kind
  * that receives `.replicated()` tables gets a full copy (`snapshot`) when it is new to the targets or asks for one.
  */
-export function registerShard(db: Db, m: Pick<SchemaManifest, "tables">, shard: string, opts: { resync?: boolean } = {}, now = Date.now()): { registered: boolean; snapshot: boolean } {
+export function registerShard(db: Db, m: Pick<SchemaManifest, "tables">, shard: string, opts: { resync?: boolean; noRow?: boolean } = {}, now = Date.now()): { registered: boolean; snapshot: boolean } {
   if (!isValidShardName(shard) || shard === REPLICATED_SOURCE) return { registered: false, snapshot: false };
   ensureBroadcastTables(db);
   return db.transaction(() => {
     const kind = shardKindOf(shard);
-    const registered = rows(db, `INSERT INTO ${DIRECTORY_TABLE} (shard, kind, key, registered_at) VALUES (?, ?, ?, ?) ON CONFLICT (shard) DO NOTHING RETURNING shard`, shard, kind, shard.slice(kind.length + 1), now).length > 0;
+    // `noRow` (the bucketed catalog's legacy side, directory-legacy.ts): the caller wrote the row itself, or skipped it.
+    const registered = !opts.noRow && rows(db, `INSERT INTO ${DIRECTORY_TABLE} (shard, kind, key, registered_at) VALUES (?, ?, ?, ?) ON CONFLICT (shard) DO NOTHING RETURNING shard`, shard, kind, shard.slice(kind.length + 1), now).length > 0;
     let snapshot = false;
     if (kindReceivesReplicated(m, kind)) {
       const known = rows(db, `SELECT 1 AS x FROM ${BROADCAST_TARGETS} WHERE target = ?`, shard).length > 0;
@@ -109,6 +110,20 @@ export function registerShard(db: Db, m: Pick<SchemaManifest, "tables">, shard: 
     }
     return { registered, snapshot };
   });
+}
+
+/**
+ * The legacy row's `MIN` upsert (catalog §9.2, EE4): the legacy mirror's and a forward's write, which never raises a
+ * time and writes nothing for an unchanged row. Returns whether it inserted the row.
+ */
+export function upsertLegacyRow(db: Db, shard: string, at: number): boolean {
+  const kind = shardKindOf(shard);
+  const had = rows(db, `SELECT 1 AS x FROM ${DIRECTORY_TABLE} WHERE shard = ?`, shard).length > 0;
+  db.exec(
+    `INSERT INTO ${DIRECTORY_TABLE} (shard, kind, key, registered_at) VALUES (?, ?, ?, ?) ON CONFLICT (shard) DO UPDATE SET registered_at = excluded.registered_at WHERE excluded.registered_at < registered_at`,
+    shard, kind, shard.slice(kind.length + 1), at,
+  );
+  return !had;
 }
 
 /**
