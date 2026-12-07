@@ -132,6 +132,8 @@ export function checkFile(path: string, text: string): Violation[] {
     }
     if (!(path in DIR_FILES)) {
       if (ts.isIdentifier(node) && dirRootNames.has(node.text) && !ts.isImportSpecifier(node.parent)) add(node, `names DIR_ROOT${node.text === "DIR_ROOT" ? "" : ` (as ${node.text})`} outside stubs.ts: ${DIR_HELPERS}`);
+      // `d["DIR_ROOT"]` (a namespace read by a string key): `d.DIR_ROOT` is caught above through its identifier.
+      if (ts.isElementAccessExpression(node) && accessedName(node) === "DIR_ROOT") add(node, `names DIR_ROOT (${node.getText(sf)}) outside stubs.ts: ${DIR_HELPERS}`);
       if (ts.isCallExpression(node) && ((ts.isIdentifier(node.expression) && dirNameNames.has(node.expression.text)) || accessedName(node.expression) === "dirName")) add(node, `calls dirName(…) outside stubs.ts: ${DIR_HELPERS}`);
       const literal = ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ? node.text : ts.isTemplateExpression(node) ? node.head.text : null;
       if (literal !== null && literal.startsWith("_dir:") && !ts.isImportDeclaration(node.parent)) add(node, `names a directory object (${node.getText(sf)}) outside stubs.ts: ${DIR_HELPERS}`);

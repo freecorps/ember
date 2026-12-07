@@ -184,6 +184,9 @@ export const SHARD_ENTRY_POINTS = [${listed}] as const;`;
     expect(dir("packages/runtime/src/actions.ts", `import { dirName as dn } from "./directory.ts";\nshardStub(env, m, dn(3));`)).toHaveLength(1);
     expect(dir("packages/runtime/src/actions.ts", `import * as d from "./directory.ts";\nshardStub(env, m, d.dirName(3)); shardStub(env, m, d.DIR_ROOT);`)).toHaveLength(2);
     expect(dir("packages/flags/src/x.ts", "shardStub(env, m, `_dir:${b}`)")).toHaveLength(1);
+    // A namespace read by a string key is the same name (CodeRabbit on #295).
+    expect(dir("packages/runtime/src/actions.ts", `import * as d from "./directory.ts";\nshardStub(env, m, d["DIR_ROOT"]).dirRootStatus();`)).toHaveLength(1);
+    expect(dir("packages/runtime/src/actions.ts", `import * as d from "./directory.ts";\nshardStub(env, m, d["dirName"](3));`)).toHaveLength(1);
     // A raw id call through an alias gets the directory message, not the generic one (Mira on #295).
     expect(messages("packages/runtime/src/actions.ts", `import { dirName as dn } from "./directory.ts";\nns.idFromName(dn(3));`)[0]).toMatch(/a shard catalog directory id, idFromName\(dn\(3\)\): .*dirStub\(env, b\) \/ rootStub\(env\)/);
     expect(messages("packages/runtime/src/actions.ts", `import { DIR_ROOT as $R } from "./directory.ts";\nns.idFromName($R);`)[0]).toMatch(/a shard catalog directory id, idFromName\(\$R\)/);
