@@ -7,7 +7,7 @@
  */
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { symmetricEncrypt } from "better-auth/crypto";
-import { createLocalJWKSet, jwtVerify } from "jose";
+import { createLocalJWKSet, decodeProtectedHeader, jwtVerify } from "jose";
 import { describe, expect, it, vi } from "vitest";
 import { importSigningKey, mintJwt } from "../src/refresh/mint.ts";
 import type { AuthRpc, EmberAuthSettings } from "../src/worker.ts";
@@ -242,6 +242,54 @@ describe("rotateJwks with a rotation id (one per CLI run, §4.3): applied once, 
     expect((await stub.rotateJwks({ rotationId: id("d") })).replayed).toBe(true);
     expect(await kids(stub)).toEqual(now);
   });
+});
+
+describe("#298: more than 100 jwks rows in the Auth DO", () => {
+  type Row = { id: string; createdAt: string; expiresAt: string | null };
+  const rows = (stub: DurableObjectStub) => runInDurableObject(stub, (_i, state) => state.storage.sql.exec(`SELECT "id", "createdAt", "expiresAt" FROM "jwks"`).toArray() as Row[]);
+  const isLive = (r: Row) => r.expiresAt === null || new Date(r.expiresAt).getTime() > Date.now();
+  const DAY = 24 * 60 * 60 * 1000;
+
+  it("110 rotations, then a restart: every key published, the newest signs and nothing is minted; the boot deletes past-grace rows and retires surplus live keys", async () => {
+    const stub = stubOf(env.AUTH_REFRESH_LAZY, `jwks-many-${rnd()}`);
+    let last: Awaited<ReturnType<AuthRpc["rotateJwks"]>> | undefined;
+    for (let i = 0; i < 110; i++) last = await stub.rotateJwks();
+    let all = await rows(stub);
+    expect(all).toHaveLength(110);
+    expect(all.filter(isLive)).toHaveLength(1);
+    const newest = all.filter(isLive)[0]!.id;
+    // The rotation's answer (what the CLI copies into EMBER_AUTH_JWKS) and /jwks: all 110 keys, the newest included.
+    expect(last!.keys.map((k) => k.kid).sort()).toEqual(all.map((r) => r.id).sort());
+    expect((await stub.getJwks()).keys.map((k) => k.kid).sort()).toEqual(all.map((r) => r.id).sort());
+    // Better Auth signs with the newest key, and so does the Worker's minter; nothing is minted.
+    for (let i = 0; i < 3; i++) {
+      const signed = await stub.api("signJWT", { body: { payload: { sub: "user-1" } } });
+      expect(signed.ok).toBe(true);
+      const token = (signed as { value: { token: string } }).value.token;
+      expect(decodeProtectedHeader(token).kid).toBe(newest);
+      await expect(jwtVerify(token, createLocalJWKSet(await stub.getJwks()))).resolves.toBeTruthy();
+    }
+    expect((await stub.signingKey()).kid).toBe(newest);
+    expect(await rows(stub)).toHaveLength(110);
+
+    // A table as the truncated reads left it: 15 keys past the grace period, 3 extra live keys (older than the newest).
+    await runInDurableObject(stub, (_i, state) => {
+      for (const r of all.slice(0, 15)) state.storage.sql.exec(`UPDATE "jwks" SET "expiresAt" = ? WHERE "id" = ?`, new Date(Date.now() - 31 * DAY).toISOString(), r.id);
+      for (const r of all.slice(50, 53)) state.storage.sql.exec(`UPDATE "jwks" SET "expiresAt" = NULL WHERE "id" = ?`, r.id);
+    });
+    await evictDurableObject(stub);
+    const jwks = await stub.getJwks();
+    all = await rows(stub);
+    expect(all).toHaveLength(95);
+    expect(all.filter(isLive).map((r) => r.id)).toEqual([newest]);
+    expect(jwks.keys.map((k) => k.kid).sort()).toEqual(all.map((r) => r.id).sort());
+    expect((await stub.signingKey()).kid).toBe(newest);
+    // The next rotation answers the whole set again.
+    const next = await stub.rotateJwks();
+    all = await rows(stub);
+    expect(all).toHaveLength(96);
+    expect(next.keys.map((k) => k.kid).sort()).toEqual(all.map((r) => r.id).sort());
+  }, 60_000);
 });
 
 describe("the lazy Auth class forwards every argument", () => {
