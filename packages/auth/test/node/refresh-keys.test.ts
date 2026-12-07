@@ -207,6 +207,38 @@ describe("Worker minter = Better Auth's getJwtToken (differential, random sessio
     });
   }
 
+  it("claims returning null, undefined or a falsy value add nothing and never throw, as before #217", async () => {
+    const base = authDO({ secrets: legacy });
+    const plain = decodeJwt(await base.token(await base.signUp("plain@example.com", "P")));
+    const builtIns = (p: Record<string, unknown>) => Object.keys(p).filter((k) => k !== "sub" && k !== "sid");
+    // `s.user.role && { role }` with no role, and the other falsy results a JS `claims` can give.
+    const fns: Array<[string, (s: AuthSession) => unknown]> = [
+      ["null", () => null],
+      ["undefined", () => undefined],
+      ["false", () => false],
+      ["0", () => 0],
+      ["empty string", () => ""],
+      ["role && {...}", (s) => (s.user as { role?: string | null }).role && { role: (s.user as { role?: string | null }).role }],
+    ];
+    for (const [name, fn] of fns) {
+      const d = authDO({ secrets: legacy, claims: fn as Claims });
+      const payload = decodeJwt(await d.token(await d.signUp(`${name.length}-${Math.random()}@example.com`, "P")));
+      expect(builtIns(payload), name).toEqual(builtIns(plain));
+    }
+  });
+
+  it("a __proto__ claim stays a claim (own property), next to a dropped registered name, in both tokens", async () => {
+    const claims = () => JSON.parse(`{"__proto__":{"tier":2},"iss":"evil","kept":1}`) as Record<string, unknown>;
+    const d = authDO({ secrets: legacy, claims });
+    const payload = decodeJwt(await d.token(await d.signUp("proto@example.com", "P")));
+    expect(Object.keys(payload)).toEqual(expect.arrayContaining(["__proto__", "kept"]));
+    expect(Object.getOwnPropertyDescriptor(payload, "__proto__")?.value).toEqual({ tier: 2 });
+    expect(payload.iss).toBe(ORIGIN);
+    const p = mintPayload({ p: claims(), sub: "u", iat: 1, ttl: 60, issuer: ORIGIN });
+    expect(Object.keys(p)).toEqual(["iat", "__proto__", "kept", "sub", "exp", "iss", "aud"]);
+    expect(Object.getPrototypeOf(p)).toBe(Object.prototype);
+  });
+
   it("the minter drops registered names even when the grant's payload carries them", () => {
     const p = mintPayload({ p: { iss: "x", aud: "y", exp: 1, nbf: 2, jti: "j", iat: 3, sub: "s", a: 1 }, sub: "u", iat: 100, ttl: 300, issuer: ORIGIN });
     expect(p).toEqual({ iat: 100, a: 1, sub: "u", exp: 400, iss: ORIGIN, aud: ORIGIN });

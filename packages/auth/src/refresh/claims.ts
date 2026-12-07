@@ -8,11 +8,14 @@ export type RegisteredClaim = (typeof REGISTERED_CLAIMS)[number];
 
 const REGISTERED: ReadonlySet<string> = new Set(REGISTERED_CLAIMS);
 
-/** `claims` without the registered names, and which ones were dropped (empty when none). */
-export function withoutRegisteredClaims(claims: Record<string, unknown>): { claims: Record<string, unknown>; dropped: string[] } {
-  const dropped = Object.keys(claims).filter((k) => REGISTERED.has(k));
-  if (!dropped.length) return { claims, dropped };
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(claims)) if (!REGISTERED.has(k)) out[k] = v;
-  return { claims: out, dropped };
+/**
+ * What spreading `claims` into the payload adds (`{ ...claims }`, as `definePayload` always did: `null`, `undefined`
+ * and other falsy results add nothing), without the registered names, and which ones were dropped. Own properties are
+ * copied as data properties, so a `__proto__` claim stays a claim.
+ */
+export function withoutRegisteredClaims(claims: unknown): { claims: Record<string, unknown>; dropped: string[] } {
+  const own: Record<string, unknown> = { ...(claims as Record<string, unknown> | null | undefined) };
+  const dropped = Object.keys(own).filter((k) => REGISTERED.has(k));
+  if (!dropped.length) return { claims: own, dropped };
+  return { claims: Object.fromEntries(Object.entries(own).filter(([k]) => !REGISTERED.has(k))), dropped };
 }
