@@ -264,9 +264,11 @@ Commands:
   env rm <NAME> [--env name] [--var]      Delete a secret (or, with --var / a var name, the ember.json var)
   keys rotate [--env name] [--jwt] [--files] [--auth-secret --yes]
                                           Rotate the JWT signing key (default; no sign-out), the files URL secret,
-                                          or the auth secret (signs everyone out); old generations keep verifying
+                                          or the auth secret (signs everyone out); old generations keep verifying.
+                                          Never run two rotations at once (--auth-secret refuses a generation that
+                                          appeared meanwhile, and checks auth/status before any change)
   keys status [--env name]                The Auth DO's key material: grant key state, secret generation it is
-                                          wrapped under
+                                          wrapped under (exits 1 when the grant key is unreadable)
   dashboard deploy [--name ember-dashboard] [--access --access-email you@x.com [--access-domain x.com]
                    [--access-team T.cloudflareaccess.com] [--host H]] | [--access-team T --access-aud A]
                    [--admin you@x.com|@x.com ...]
@@ -1273,6 +1275,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         },
       });
       if (positionals[0] !== "rotate" && positionals[0] !== "status") throw new Error("usage: ember keys rotate [--env name] [--jwt] [--files] [--auth-secret --yes] | ember keys status [--env name]");
+      if (positionals[0] === "status") {
+        const rotateOnly = (["jwt", "files", "auth-secret", "yes"] as const).filter((k) => values[k]);
+        if (rotateOnly.length) throw new Error(`keys status takes no ${rotateOnly.map((k) => `--${k}`).join(", ")} (those are \`keys rotate\` flags)`);
+      }
       const project = loadProject();
       const env = resolveEnv(project, values.env);
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
@@ -1280,13 +1286,20 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (positionals[0] === "status") {
         const worker = workerName(project.config.project, env.name);
         console.log(`auth keys of ${worker}`);
-        await keysStatus({
-          client: accountClient(project, undefined, env.name),
+        // The Cloudflare account only adds the comparison with the bound generations: optional.
+        let client: ReturnType<typeof accountClient> | undefined;
+        try {
+          client = accountClient(project, undefined, env.name);
+        } catch {
+          client = undefined;
+        }
+        const st = await keysStatus({
+          ...(client ? { client } : {}),
           worker,
           url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env: env.name }),
           adminToken,
         });
-        return 0;
+        return st.grantKey === "unreadable" ? 1 : 0;
       }
       const kinds: RotateKind[] = [...(values.jwt ? ["jwt" as const] : []), ...(values.files ? ["files" as const] : []), ...(values["auth-secret"] ? ["auth-secret" as const] : [])];
       const worker = workerName(project.config.project, env.name);

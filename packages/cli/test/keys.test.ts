@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { generations, keysStatus, planRotation, rotateKeys } from "../src/keys.ts";
+import { main } from "../src/main.ts";
+import { cleanup, sampleProject } from "./helpers.ts";
 
 describe("key rotation by secret generation", () => {
   it("plans the next generation and drops the ones older than the current", () => {
@@ -27,6 +29,7 @@ describe("key rotation by secret generation", () => {
       // The runtime confirms the generation its key material is wrapped under (#217): the newest bound one.
       const wrappedUnder = Math.max(0, ...generations(names, "EMBER_AUTH_SECRET").map((g) => g.gen));
       if (p === "/api/_ember/keys/rotate") return Response.json({ ok: true, kids: ["old", "new"], wrappedUnder }, { status: init?.method === "POST" ? 200 : 405 });
+      if (p === "/api/_ember/auth/status") return Response.json({ ok: true, grantKey: "absent", wrappedUnder });
       if (p === "/api/auth/jwks") return Response.json({ keys: [{ kid: "old" }, { kid: "new" }] });
       return new Response("{}", { status: 404 });
     }) as typeof fetch;
@@ -58,17 +61,33 @@ describe("key rotation by secret generation", () => {
   });
 
   /**
-   * A fake deployment for `--auth-secret` (#217, D-b12): the Cloudflare secrets, and an Auth DO whose key material is
-   * wrapped under the newest generation bound to the version that answers. `stale` answers come from a version
-   * without the newest secret yet (a rollout in progress); `confirms: false` is a runtime older than `wrappedUnder`.
+   * A fake deployment for `--auth-secret` (#217, D-b12): the Cloudflare secrets, and an Auth DO whose readable key
+   * material is wrapped under the newest generation bound to the version that answers. `stale`: that many status reads
+   * still answer the previous generation (a rollout in progress). `confirms: false`: a runtime whose rotation does not
+   * answer `wrappedUnder`. `statusEndpoint`: an older runtime (`missing`) or auth package (`unsupported`).
+   * `grantKey: "unreadable"`: from the start, or (`"after-rotation"`) from the rotation on. `racer`: another run's
+   * generation, written between this run's listing and its write.
    */
-  function deployment(o: { names: string[]; stale?: number; confirms?: boolean }) {
-    let names = [...o.names];
+  function deployment(o: {
+    names: string[];
+    stale?: number;
+    confirms?: boolean;
+    statusEndpoint?: "missing" | "unsupported";
+    grantKey?: "unreadable" | "after-rotation";
+    racer?: string;
+  }) {
+    let names = [...o.names, "EMBER_AUTH_JWKS"];
     const log: string[] = [];
     let stale = o.stale ?? 0;
+    let lists = 0;
+    let rotated = false;
     const client = {
       call: async (method: string, path: string, body?: any) => {
-        if (method === "GET") return names.map((name) => ({ name, type: "secret_text" }));
+        if (method === "GET") {
+          // The racer writes its generation after this run's first listing.
+          if (o.racer && ++lists === 2) names = [...names, o.racer];
+          return names.map((name) => ({ name, type: "secret_text" }));
+        }
         log.push(`${method} ${body?.name ?? path.split("/").pop()}`);
         if (method === "PUT") names = [...new Set([...names, body.name])];
         if (method === "DELETE") names = names.filter((n) => !path.endsWith(`/${n}`));
@@ -76,53 +95,99 @@ describe("key rotation by secret generation", () => {
       },
     } as any;
     const newest = () => Math.max(0, ...generations(names, "EMBER_AUTH_SECRET").map((g) => g.gen));
-    const fetchImpl = (async (u: URL | string) => {
+    const grantKey = () => (o.grantKey === "unreadable" || (o.grantKey === "after-rotation" && rotated) ? "unreadable" : "ok");
+    const fetchImpl = (async (u: URL | string, init?: RequestInit) => {
       const p = new URL(String(u)).pathname;
-      if (p === "/api/_ember/keys/rotate") {
-        const wrappedUnder = stale > 0 ? (stale--, newest() - 1) : newest();
-        log.push(`rotate → ${wrappedUnder}`);
-        return Response.json({ ok: true, kids: ["k"], ...(o.confirms === false ? {} : { wrappedUnder }) });
+      if (p === "/api/_ember/keys/rotate" && init?.method === "POST") {
+        rotated = true;
+        log.push("rotate");
+        return Response.json({ ok: true, kids: ["k"], ...(o.confirms === false ? {} : { wrappedUnder: newest() }) });
       }
-      if (p === "/api/_ember/auth/status") return Response.json({ ok: true, grantKey: "ok", wrappedUnder: newest() });
+      if (p === "/api/auth/jwks") return Response.json({ keys: [{ kid: "k" }] });
+      if (p === "/api/_ember/auth/status") {
+        if (o.statusEndpoint === "missing") return Response.json({ ok: false, error: { code: "not_found", message: "not found" } }, { status: 404 });
+        if (o.statusEndpoint === "unsupported") return Response.json({ ok: false, error: { code: "auth_status_unsupported", message: "update it" } }, { status: 501 });
+        const wrappedUnder = stale > 0 && rotated ? (stale--, newest() - 1) : newest();
+        log.push(`status → ${wrappedUnder}${grantKey() === "unreadable" ? " unreadable" : ""}`);
+        return Response.json({ ok: true, grantKey: grantKey(), wrappedUnder });
+      }
       return new Response("{}", { status: 404 });
     }) as typeof fetch;
     const rotate = () => rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds: ["auth-secret"], yes: true, fetch: fetchImpl, log: () => {}, sleep: async () => {} });
     return { client, fetchImpl, rotate, log, names: () => names };
   }
+  const R123 = ["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2"];
 
-  it("--auth-secret three times: each new generation is confirmed (wrappedUnder) before older ones are deleted", async () => {
+  it("--auth-secret three times: preflight, one rotation, JWKS refreshed, the confirmation read, then the deletions", async () => {
     const d = deployment({ names: ["EMBER_AUTH_SECRET"] });
     for (const [n, removed] of [[1, []], [2, []], [3, ["EMBER_AUTH_SECRET_R1"]]] as const) {
       d.log.length = 0;
       const r = await d.rotate();
       expect(r.authSecret).toEqual({ added: `EMBER_AUTH_SECRET_R${n}`, removed });
       expect(r.jwt?.wrappedUnder).toBe(n);
-      // Order: the new generation, the confirmed rotation, then (only then) the deletions.
-      expect(d.log).toEqual([`PUT EMBER_AUTH_SECRET_R${n}`, `rotate → ${n}`, ...removed.map((x) => `DELETE ${x}`)]);
+      expect(d.log).toEqual([`status → ${n - 1}`, `PUT EMBER_AUTH_SECRET_R${n}`, "rotate", "PUT EMBER_AUTH_JWKS", `status → ${n}`, ...removed.map((x) => `DELETE ${x}`)]);
     }
-    expect(d.names().sort()).toEqual(["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3"]);
+    expect(d.names().sort()).toEqual(["EMBER_AUTH_JWKS", "EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3"]);
   });
 
-  it("an older wrappedUnder (a version without the new secret) is retried; deletion waits for the confirmation", async () => {
-    const d = deployment({ names: ["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2"], stale: 2 });
+  it("an older generation (a version without the new secret) is polled read-only: one rotation, one JWT key", async () => {
+    const d = deployment({ names: R123, stale: 2 });
     const r = await d.rotate();
     expect(r.authSecret?.removed).toEqual(["EMBER_AUTH_SECRET_R1"]);
-    expect(d.log).toEqual(["PUT EMBER_AUTH_SECRET_R3", "rotate → 2", "rotate → 2", "rotate → 3", "DELETE EMBER_AUTH_SECRET_R1"]);
+    expect(d.log).toEqual(["status → 2", "PUT EMBER_AUTH_SECRET_R3", "rotate", "PUT EMBER_AUTH_JWKS", "status → 2", "status → 2", "status → 3", "DELETE EMBER_AUTH_SECRET_R1"]);
+    expect(d.log.filter((l) => l === "rotate")).toHaveLength(1);
   });
 
-  it("never confirmed within the retries: fails and deletes nothing", async () => {
-    const d = deployment({ names: ["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2"], stale: 100 });
-    await expect(d.rotate()).rejects.toThrow(/still wrapped under generation 2, not 3; kept EMBER_AUTH_SECRET_R1/);
+  it("never confirmed within the polls: fails, deletes nothing, minted one key, refreshed EMBER_AUTH_JWKS; never says to rotate again", async () => {
+    const d = deployment({ names: R123, stale: 100 });
+    const err = await d.rotate().then(() => null, (e: Error) => e);
+    expect(err?.message).toMatch(/has not confirmed generation 3 \(its key material is wrapped under generation 2\); EMBER_AUTH_SECRET_R3 is bound and signs; kept EMBER_AUTH_SECRET_R1\./);
+    expect(err?.message).toMatch(/delete EMBER_AUTH_SECRET_R1 by hand/);
+    expect(err?.message).toMatch(/Do not run --auth-secret again/);
+    expect(err?.message).not.toMatch(/run the rotation again/);
     expect(d.log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
-    expect(d.log.filter((l) => l.startsWith("rotate"))).toHaveLength(20);
-    expect(d.names()).toContain("EMBER_AUTH_SECRET_R1");
+    expect(d.log.filter((l) => l === "rotate")).toHaveLength(1);
+    expect(d.log.filter((l) => l.startsWith("status")).length).toBe(1 + 20);
+    expect(d.log).toContain("PUT EMBER_AUTH_JWKS");
   });
 
-  it("a runtime that does not answer wrappedUnder stops the CLI before any deletion", async () => {
-    const d = deployment({ names: ["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2"], confirms: false });
-    await expect(d.rotate()).rejects.toThrow(/does not confirm .*kept EMBER_AUTH_SECRET_R1/);
-    expect(d.log).toEqual(["PUT EMBER_AUTH_SECRET_R3", "rotate → 3"]);
-    expect(d.names()).toContain("EMBER_AUTH_SECRET_R1");
+  it("a rotation answer without wrappedUnder stops before any deletion, after refreshing EMBER_AUTH_JWKS", async () => {
+    const d = deployment({ names: R123, confirms: false });
+    await expect(d.rotate()).rejects.toThrow(/did not confirm .*EMBER_AUTH_SECRET_R3 is bound and signs; kept EMBER_AUTH_SECRET_R1\./);
+    expect(d.log).toEqual(["status → 2", "PUT EMBER_AUTH_SECRET_R3", "rotate", "PUT EMBER_AUTH_JWKS"]);
+  });
+
+  it("with nothing older to delete, the stop message names none (no empty list)", async () => {
+    const d = deployment({ names: ["EMBER_AUTH_SECRET"], confirms: false });
+    const err = await d.rotate().then(() => null, (e: Error) => e);
+    expect(err?.message).toMatch(/no older generation was due for deletion/);
+    expect(err?.message).not.toMatch(/kept :|kept\s*\./);
+  });
+
+  it("preflight: an older runtime (404) or auth package (501) is refused before any change", async () => {
+    for (const [statusEndpoint, re] of [["missing", /no auth\/status endpoint.*nothing was changed/], ["unsupported", /does not report its key status.*nothing was changed/]] as const) {
+      const d = deployment({ names: R123, statusEndpoint });
+      await expect(d.rotate()).rejects.toThrow(re);
+      expect(d.log).toEqual([]);
+      expect(d.names()).not.toContain("EMBER_AUTH_SECRET_R3");
+    }
+  });
+
+  it("an unreadable grant key: refused before any change; and if it turns unreadable, nothing is confirmed or deleted", async () => {
+    const before = deployment({ names: R123, grantKey: "unreadable" });
+    await expect(before.rotate()).rejects.toThrow(/grant key is unreadable.*nothing was changed/);
+    expect(before.log).toEqual(["status → 2 unreadable"]);
+    // The rotation answers wrappedUnder 3 (the JWT key), but the grant key does not read: no confirmation.
+    const after = deployment({ names: R123, grantKey: "after-rotation" });
+    await expect(after.rotate()).rejects.toThrow(/has not confirmed generation 3 \(the grant key is unreadable/);
+    expect(after.log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
+    expect(after.names()).toContain("EMBER_AUTH_SECRET_R1");
+  });
+
+  it("a generation another run wrote meanwhile is never overwritten: refused before the write", async () => {
+    const d = deployment({ names: R123, racer: "EMBER_AUTH_SECRET_R3" });
+    await expect(d.rotate()).rejects.toThrow(/EMBER_AUTH_SECRET_R3 appeared meanwhile.*must not run concurrently.*not changed/);
+    expect(d.log).toEqual(["status → 2"]);
   });
 
   it("ember keys status prints the grant key's state and the generation, next to the newest bound one", async () => {
@@ -141,8 +206,43 @@ describe("key rotation by secret generation", () => {
     const { client: _client, ...noClient } = base;
     expect(await keysStatus({ ...noClient, fetch: answer({ ok: true, grantKey: "absent", wrappedUnder: null }) })).toEqual({ grantKey: "absent", wrappedUnder: null });
     expect(lines[0]).toMatch(/none yet/);
+    // A Cloudflare listing that fails only drops the comparison.
+    const failing = { call: async () => Promise.reject(new Error("no account")) } as any;
+    expect(await keysStatus({ ...base, client: failing, fetch: answer({ ok: true, grantKey: "ok", wrappedUnder: 2 }) })).toEqual({ grantKey: "ok", wrappedUnder: 2 });
+    await expect(keysStatus({ ...base, fetch: answer({ ok: false, error: { code: "auth_status_unsupported", message: "update it" } }, 501) })).rejects.toThrow(/does not report its key status/);
     await expect(keysStatus({ ...base, fetch: answer({ ok: false, error: { code: "not_found", message: "not found" } }, 404) })).rejects.toThrow(/no auth\/status endpoint/);
     await expect(keysStatus({ ...base, fetch: answer({ ok: false, error: { code: "no_local_auth", message: "auth is handled by x" } }, 404) })).rejects.toThrow(/no_local_auth: auth is handled by x/);
     await expect(keysStatus({ ...base, url: "http://w.example", fetch: answer({}) })).rejects.toThrow();
+  });
+});
+
+describe("ember keys status (command)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("refuses rotate-only flags, needs no Cloudflare account, and exits 1 when the grant key is unreadable", async () => {
+    await expect(main(["keys", "status", "--jwt"])).rejects.toThrow(/keys status takes no --jwt/);
+    await expect(main(["keys", "status", "--auth-secret", "--yes"])).rejects.toThrow(/takes no --auth-secret, --yes/);
+    const project = sampleProject("keys-status");
+    const cwd = process.cwd();
+    const saved = { account: process.env.CLOUDFLARE_ACCOUNT_ID, log: console.log };
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    let answer: Record<string, unknown> = {};
+    vi.stubGlobal("fetch", async () => Response.json(answer));
+    console.log = () => {};
+    process.chdir(project.root);
+    try {
+      const run = () => main(["keys", "status", "--url", "https://w.example", "--admin-token", "a"]);
+      answer = { ok: true, grantKey: "ok", wrappedUnder: 2 };
+      expect(await run()).toBe(0);
+      answer = { ok: true, grantKey: "absent", wrappedUnder: null };
+      expect(await run()).toBe(0);
+      answer = { ok: true, grantKey: "unreadable", wrappedUnder: 1 };
+      expect(await run()).toBe(1);
+    } finally {
+      process.chdir(cwd);
+      console.log = saved.log;
+      if (saved.account !== undefined) process.env.CLOUDFLARE_ACCOUNT_ID = saved.account;
+      cleanup(project);
+    }
   });
 });

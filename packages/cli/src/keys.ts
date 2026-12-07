@@ -12,10 +12,15 @@
 //   --auth-secret  new EMBER_AUTH_SECRET generation + a JWT key minted under it. Signs everybody out of cookie
 //                  sessions (they are signed with the old secret); generation 0 stays bound as Better Auth's legacy
 //                  key, used only to decrypt key material encrypted before the first rotation. Needs --yes.
-//                  Older generations are deleted last, once the Auth DO confirms (`wrappedUnder`) that its key material
-//                  is wrapped under the new one (docs/design/auth-refresh.md §4.3, D-b12).
+//                  A preflight (`GET /api/_ember/auth/status`) refuses before any change against a runtime or auth
+//                  package that cannot report its key material. Older generations are deleted last, once the Auth DO
+//                  confirms (`wrappedUnder`, polled read-only after one rotation) that its readable key material is
+//                  wrapped under the new one (docs/design/auth-refresh.md §4.3, D-b12). That covers the JWT and grant
+//                  keys only: other data Better Auth encrypts under an older generation is not re-wrapped (#299).
+//                  Rotations must not run concurrently (a generation is re-listed right before it is written).
 //
-// `ember keys status`: the Auth DO's key material (`GET /api/_ember/auth/status`).
+// `ember keys status`: the Auth DO's key material (`GET /api/_ember/auth/status`); non-zero exit when the grant key is
+// unreadable.
 
 import { randomBytes } from "node:crypto";
 import type { CfClient } from "./deploy/cf.ts";
@@ -84,43 +89,35 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   // Before any Cloudflare call: a refused URL must not leave a half-done rotation behind.
   // `--auth-secret` mints a JWT key through the admin endpoint too (it adds "jwt" below).
   if (kinds.has("jwt") || kinds.has("auth-secret")) checkCredentialUrl(o.url);
+  // `--auth-secret` preflight (#217), before any change (no secret written, nobody signed out): the runtime and the
+  // auth package must report the Auth DO's key material, which is how the rotation is confirmed before any deletion.
+  if (kinds.has("auth-secret")) {
+    const st = await readAuthStatus(f, o.url, o.adminToken);
+    if (!st.ok) throw new Error(`keys rotate --auth-secret: ${st.message}; nothing was changed`);
+    if (st.status.grantKey === "unreadable") {
+      throw new Error(
+        "keys rotate --auth-secret: the Auth DO's grant key is unreadable (a secret generation was deleted or overwritten by hand), so no rotation can be confirmed; " +
+          "nothing was changed. Recovery is an emergency key rotation (`ember keys status`)",
+      );
+    }
+  }
   let names = await secretNames(o.client, o.worker);
 
   /**
-   * `expect`: the auth secret generation just added. The rotation must answer `wrappedUnder` ≥ it (the Auth DO's key
-   * material wrapped under the new generation) before the caller deletes older ones: an older one (a Worker version
-   * without the new secret still serving) is retried like a failed call; none (an older runtime) stops here.
+   * One JWT key rotation (one POST: a failed call is retried, an answered one never), then `EMBER_AUTH_JWKS` refreshed
+   * whatever the caller does next: the new key is live from here on.
    */
-  const rotateJwt = async (expect?: { gen: number; keep: string[] }) => {
+  const rotateJwt = async (): Promise<{ wrappedUnder?: unknown }> => {
     // The Worker may still be rolling out a secret change: retry until the admin endpoint answers.
     let body: { ok?: boolean; kids?: string[]; wrappedUnder?: unknown; error?: { code: string; message: string } } = {};
-    let confirmed = expect === undefined;
     for (let i = 0; i < 20; i++) {
       const r = await f(apiUrl(o.url, "/api/_ember/keys/rotate"), { method: "POST", headers: { authorization: `Bearer ${o.adminToken}` } });
       body = (await r.json().catch(() => ({}))) as typeof body;
-      if (r.ok && body.ok) {
-        if (!expect) break;
-        if (typeof body.wrappedUnder !== "number") {
-          throw new Error(
-            `keys rotate: the runtime does not confirm which secret generation the Auth DO's keys are wrapped under (update @freecorps/ember-runtime and @freecorps/ember-auth, then redeploy); ` +
-              `kept ${expect.keep.join(", ")}: delete them by hand only after \`ember keys status\` names generation ${expect.gen}`,
-          );
-        }
-        if (body.wrappedUnder >= expect.gen) {
-          confirmed = true;
-          break;
-        }
-        log(`  auth-secret: the Auth DO still wraps its keys under generation ${body.wrappedUnder}; retrying`);
-      } else if (r.status === 404 || r.status === 401 || r.status === 403) throw new Error(`keys rotate: ${body.error?.code ?? r.status}: ${body.error?.message ?? ""}`);
+      if (r.ok && body.ok) break;
+      if (r.status === 404 || r.status === 401 || r.status === 403) throw new Error(`keys rotate: ${body.error?.code ?? r.status}: ${body.error?.message ?? ""}`);
       await sleep(1500);
     }
     if (!body.ok) throw new Error(`keys rotate: ${body.error?.code ?? "failed"}: ${body.error?.message ?? ""}`);
-    if (!confirmed) {
-      throw new Error(
-        `keys rotate: the Auth DO's keys are still wrapped under generation ${String(body.wrappedUnder)}, not ${expect!.gen}; kept ${expect!.keep.join(", ") || "every older generation"} ` +
-          "(see `ember keys status`, then run the rotation again)",
-      );
-    }
     log(`  jwt: new signing key; published kids: ${body.kids!.join(", ")}`);
     // The Worker verifies first with the JWKS embedded at deploy: refresh it so the new kid needs no DO round trip.
     let jwksSecret = false;
@@ -135,6 +132,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
       log(`  jwt: EMBER_AUTH_JWKS refreshed (${jwks.keys.length} keys)`);
     }
     out.jwt = { kids: body.kids!, jwksSecret, ...(typeof body.wrappedUnder === "number" ? { wrappedUnder: body.wrappedUnder } : {}) };
+    return body;
   };
 
   if (kinds.has("files")) {
@@ -148,25 +146,84 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   if (kinds.has("auth-secret")) {
     if (!names.includes("EMBER_AUTH_SECRET")) throw new Error("--auth-secret: this Worker has no EMBER_AUTH_SECRET (no local Auth DO)");
     const plan = planRotation(names, "EMBER_AUTH_SECRET", true);
+    // Right before the write: a generation another run added meanwhile would be overwritten (rotations must not run
+    // concurrently; D-b12 keeps the grant key through it, but the newest JWT key would be lost).
+    const fresh = await secretNames(o.client, o.worker);
+    if (fresh.includes(plan.next) || planRotation(fresh, "EMBER_AUTH_SECRET", true).next !== plan.next) {
+      throw new Error(`keys rotate --auth-secret: ${plan.next} appeared meanwhile: another rotation is running or just ran (rotations must not run concurrently); the auth secret was not changed`);
+    }
     await putSecret(o.client, o.worker, plan.next, randomBytes(32).toString("base64url"));
     log(`  auth-secret: ${plan.next} signs from now on; cookie sessions signed before are invalid`);
+    const gen = Number(plan.next.slice("EMBER_AUTH_SECRET_R".length));
+    const kept = plan.remove.length ? `kept ${plan.remove.join(", ")}` : "no older generation was due for deletion";
+    const byHand = plan.remove.length ? `, then delete ${plan.remove.join(", ")} by hand (\`ember env rm\`)` : "";
+    // Do not repeat the rotation: a second --auth-secret adds another generation and signs everyone out again.
+    const next = `Wait for the new version to serve, run \`ember keys status\` until it names generation ${gen} with the grant key not unreadable${byHand}. Do not run --auth-secret again for this: it would sign everyone out again`;
     // Let the new version (with the new secret) take traffic before minting the key that must be encrypted with it.
     await sleep(8000);
-    // A JWT key encrypted with the new secret (the old ones are retired, still published for verification), and the
-    // Auth DO's confirmation that its key material is wrapped under it: only then are older generations deleted, or a
-    // key wrapped under one of them would become unreadable (D-b12).
-    await rotateJwt({ gen: Number(plan.next.slice("EMBER_AUTH_SECRET_R".length)), keep: plan.remove });
+    // A JWT key encrypted with the new secret (the old ones are retired, still published for verification).
+    let rotated: { wrappedUnder?: unknown };
+    try {
+      rotated = await rotateJwt();
+    } catch (e) {
+      throw new Error(`${(e as Error).message}. ${plan.next} is bound and signs; ${kept}`);
+    }
+    if (typeof rotated.wrappedUnder !== "number") {
+      throw new Error(`keys rotate: the runtime did not confirm which secret generation the Auth DO's keys are wrapped under (an older runtime answered the rotation); ${plan.next} is bound and signs; ${kept}. Update @freecorps/ember-runtime and @freecorps/ember-auth and redeploy. ${next}`);
+    }
+    // The Auth DO's confirmation that its readable key material is wrapped under the new generation: only then are
+    // older generations deleted (D-b12). Read-only (the boot that binds the new generation re-wraps): no new key.
+    let last: AuthKeyStatus | null = null;
+    for (let i = 0; i < 20; i++) {
+      const st = await readAuthStatus(f, o.url, o.adminToken);
+      if (st.ok) {
+        last = st.status;
+        if (last.grantKey !== "unreadable" && last.wrappedUnder !== null && last.wrappedUnder >= gen) break;
+        log(`  auth-secret: the Auth DO reports generation ${String(last.wrappedUnder)}${last.grantKey === "unreadable" ? " and an unreadable grant key" : ""}; waiting for ${gen}`);
+      }
+      if (i < 19) await sleep(1500);
+    }
+    if (!last || last.grantKey === "unreadable" || last.wrappedUnder === null || last.wrappedUnder < gen) {
+      const why = !last ? "auth/status did not answer" : last.grantKey === "unreadable" ? "the grant key is unreadable (recovery: an emergency key rotation)" : `its key material is wrapped under generation ${String(last.wrappedUnder)}`;
+      throw new Error(`keys rotate: the Auth DO has not confirmed generation ${gen} (${why}); ${plan.next} is bound and signs; ${kept}. ${next}`);
+    }
+    out.jwt = { ...out.jwt!, wrappedUnder: last.wrappedUnder };
+    // Deleting a generation is safe for the JWT and grant keys only: other data Better Auth encrypts under it (2FA
+    // secrets, encrypted OAuth tokens) is not re-wrapped (#299).
     for (const n of plan.remove) await o.client.call("DELETE", `/workers/scripts/${o.worker}/secrets/${n}`);
     out.authSecret = { added: plan.next, removed: plan.remove };
-    if (plan.remove.length) log(`  auth-secret: removed ${plan.remove.join(", ")}`);
+    if (plan.remove.length) log(`  auth-secret: removed ${plan.remove.join(", ")} (see #299: data other than the JWT and grant keys may still need them)`);
     names = await secretNames(o.client, o.worker);
   }
   if (kinds.has("jwt") && !out.jwt) await rotateJwt();
   return out;
 }
 
+/** `GET /api/_ember/auth/status`, or why it cannot be used (an older runtime or auth package, an error). */
+async function readAuthStatus(f: typeof fetch, url: string, adminToken: string): Promise<{ ok: true; status: AuthKeyStatus } | { ok: false; message: string }> {
+  let r: Response;
+  try {
+    r = await f(apiUrl(url, "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${adminToken}` } });
+  } catch (e) {
+    return { ok: false, message: `GET /api/_ember/auth/status failed: ${(e as Error).message}` };
+  }
+  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; error?: { code: string; message: string } };
+  if (!r.ok || !body.ok) {
+    if (r.status === 404 && body.error?.code === "not_found") return { ok: false, message: "this runtime has no auth/status endpoint (an older @freecorps/ember-runtime): update it and redeploy" };
+    if (r.status === 501) return { ok: false, message: "this @freecorps/ember-auth does not report its key status: update it and redeploy" };
+    return { ok: false, message: `${body.error?.code ?? `HTTP ${r.status}`}: ${body.error?.message ?? ""}` };
+  }
+  const grantKey = body.grantKey === "ok" || body.grantKey === "unreadable" || body.grantKey === "absent" ? body.grantKey : null;
+  const wrappedUnder = typeof body.wrappedUnder === "number" ? body.wrappedUnder : body.wrappedUnder === null ? null : undefined;
+  if (!grantKey || wrappedUnder === undefined) return { ok: false, message: "unexpected answer from GET /api/_ember/auth/status" };
+  return { ok: true, status: { grantKey, wrappedUnder } };
+}
+
+/** The Auth DO's key material (`AuthKeyStatus` of `@freecorps/ember-auth`). */
+type AuthKeyStatus = { grantKey: "ok" | "unreadable" | "absent"; wrappedUnder: number | null };
+
 export interface KeysStatusOptions {
-  /** To compare with the generations bound to the Worker (optional). */
+  /** To compare with the generations bound to the Worker (optional: without a Cloudflare account, not compared). */
   client?: CfClient;
   worker?: string;
   url: string;
@@ -182,24 +239,24 @@ export interface KeysStatus {
   newestGeneration?: number;
 }
 
-/** `ember keys status`: the grant key's state and the generation the Auth DO's key material is wrapped under. */
+/**
+ * `ember keys status`: the grant key's state and the generation the Auth DO's readable key material is wrapped under.
+ * The caller exits non-zero when `grantKey` is `"unreadable"`.
+ */
 export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
   const log = o.log ?? ((l: string) => console.log(l));
-  const f = o.fetch ?? fetch;
   checkCredentialUrl(o.url);
-  const r = await f(apiUrl(o.url, "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${o.adminToken}` } });
-  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; error?: { code: string; message: string } };
-  if (!r.ok || !body.ok) {
-    if (r.status === 404 && body.error?.code === "not_found") throw new Error("keys status: this runtime has no auth/status endpoint: update @freecorps/ember-runtime and redeploy");
-    throw new Error(`keys status: ${body.error?.code ?? r.status}: ${body.error?.message ?? ""}`);
-  }
-  const grantKey = body.grantKey === "ok" || body.grantKey === "unreadable" || body.grantKey === "absent" ? body.grantKey : null;
-  const wrappedUnder = typeof body.wrappedUnder === "number" ? body.wrappedUnder : body.wrappedUnder === null ? null : undefined;
-  if (!grantKey || wrappedUnder === undefined) throw new Error("keys status: unexpected answer from the runtime");
+  const st = await readAuthStatus(o.fetch ?? fetch, o.url, o.adminToken);
+  if (!st.ok) throw new Error(`keys status: ${st.message}`);
+  const { grantKey, wrappedUnder } = st.status;
   const out: KeysStatus = { grantKey, wrappedUnder };
   if (o.client && o.worker) {
-    const gens = generations(await secretNames(o.client, o.worker), "EMBER_AUTH_SECRET");
-    if (gens.length) out.newestGeneration = gens[gens.length - 1]!.gen;
+    try {
+      const gens = generations(await secretNames(o.client, o.worker), "EMBER_AUTH_SECRET");
+      if (gens.length) out.newestGeneration = gens[gens.length - 1]!.gen;
+    } catch (e) {
+      log(`  (the bound generations could not be listed: ${(e as Error).message})`);
+    }
   }
   log(`  grant key: ${grantKey === "absent" ? "none yet (Worker-side refresh not used)" : grantKey}`);
   log(`  key material wrapped under: ${wrappedUnder === null ? "-" : `auth secret generation ${wrappedUnder}`}${out.newestGeneration !== undefined ? ` (newest bound: ${out.newestGeneration})` : ""}`);
@@ -207,7 +264,7 @@ export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
     log("  note: older than the newest bound generation; the Auth DO re-wraps it at its next boot or key rotation. Do not delete older generations by hand");
   }
   if (grantKey === "unreadable") {
-    log("  warning: the grant key cannot be unwrapped (a secret generation was deleted by hand): no grant is issued and every JWT refresh takes the Auth DO path; recovery is an emergency key rotation");
+    log("  warning: the grant key cannot be unwrapped (a secret generation was deleted or overwritten by hand): no grant is issued, every JWT refresh takes the Auth DO path, and `keys rotate --auth-secret` refuses to run; recovery is an emergency key rotation");
   }
   return out;
 }
