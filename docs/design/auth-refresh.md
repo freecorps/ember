@@ -364,7 +364,7 @@ An explicit-state model checker in `packages/auth/test/refresh-model/`, landing 
 
 **Checker.** Breadth-first search over canonical states (isolates symmetric, grant sets sorted), time in integer ticks with A = 2, S = 1, B = 3, `reconfirmAfter` = 6, `jwtTtl` = 4, `forMs` = 8. Bounds: 1 user, 2 sessions, 2 isolates, 1 colo, 1 shard, ≤ 2 keys, page size 2, exact window 2 pages, ≤ 6 DO writes, clock ≤ 12 ticks; the spill is exact (no false positives). Safety: I1–I8, I10 and I12 in every state, for serialized and interleaved runs. Liveness, on the fault-free suffix: a live session's refresh is eventually served by the Worker with no DO call; I9, I13, I14. Target: under 2 minutes in CI.
 
-**Seeded bugs.** Each must produce a counterexample within 30 s; one that does not means the model is too weak, and the run fails:
+**Seeded bugs.** The model describes the design, not one slice's code, so all 20 ship with it in b2, including those about behavior that later slices implement (14 and 20). Each must produce a counterexample within 30 s; one that does not means the model is too weak, and the run fails:
 
 1. a feed check that skips `u:<sub>` (I2; I1 on a user delete);
 2. `iat` taken from the Worker clock (I3);
@@ -399,7 +399,7 @@ An explicit-state model checker in `packages/auth/test/refresh-model/`, landing 
 
 ## 10. PR slicing
 
-Each slice is ≤ ~1,500 non-test lines (tests and the model excluded) and leaves `main` releasable. Nothing reaches users until b4 exposes the public option.
+Each slice is ≤ ~1,500 non-test lines (tests and the model excluded) and leaves `main` releasable. Nothing reaches users until b4 exposes the public option, with one exception: b1's `definePayload` drops registered claim names (`iss`, `aud`, `exp`, `iat`, …) from `claims` in every mode. That is a fix: today such a `claims` function can override the 5-minute expiry (§11 row 14, release-noted).
 
 | Slice | Ships | Always on (why compatible) | Lines |
 |---|---|---|---|
