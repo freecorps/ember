@@ -21,6 +21,33 @@ describe("ci-changes", () => {
     expect(r.test_rest).toBe(false);
   });
 
+  test("the directory model check runs on its own paths, not on the runtime gate (#218, D-25)", () => {
+    // Runtime code the models do not describe, or a runtime dependency: the runtime suites, not the model.
+    for (const files of [["packages/runtime/src/stubs.ts"], ["packages/server/src/limits.ts"], ["packages/runtime/test/directory.test.ts"]]) {
+      const r = detectChanges(files, workspaces);
+      expect(r.test_runtime).toBe(true);
+      expect(r.test_directory_model).toBe(false);
+    }
+    // The checker, a model, its config and scripts, and the protocol files the models describe.
+    for (const f of [
+      "packages/runtime/test/directory-model/checker.ts",
+      "packages/runtime/test/directory-model/a1a.ts",
+      "packages/runtime/vitest.model.config.ts",
+      "packages/runtime/package.json",
+      "packages/runtime/src/directory.ts",
+      "packages/server/src/directory.ts",
+      "packages/runtime/src/shard.ts",
+      "packages/runtime/src/replicated.ts",
+    ]) {
+      expect(detectChanges([f], workspaces).test_directory_model, f).toBe(true);
+    }
+    // The workflows are global files: everything runs. Docs run nothing.
+    expect(detectChanges([".github/workflows/ci.yml"], workspaces).test_directory_model).toBe(true);
+    expect(detectChanges([".github/workflows/model-check.yml"], workspaces).test_directory_model).toBe(true);
+    expect(detectChanges(["docs/design/catalog.md"], workspaces).test_directory_model).toBe(false);
+    expect(detectChanges(null, workspaces).test_directory_model).toBe(true);
+  });
+
   test("LICENSE or publishable package README changes trigger pack only", () => {
     for (const file of ["LICENSE", "packages/e2ee/README.md"]) {
       const r = detectChanges([file], workspaces);

@@ -32,22 +32,27 @@
 //   `globalThis[Symbol.for("ember.singletonStub")]` (`installSingletonHook`): `(kind, method) => void`, count only. The
 //   hook never sees the stub or the call's arguments, and cannot replace either: auth wraps its stub itself.
 
-export type SingletonKind = "global" | "system" | "auth";
+export type SingletonKind = "global" | "system" | "auth" | "root";
 
 /** RPCs made to each singleton Durable Object. */
 export interface SingletonCounts {
   global: number;
   system: number;
   auth: number;
+  /**
+   * The bucketed shard catalog's directory root `_dir:root` (#218, `rootStub`): present only once a call was counted
+   * (absent = 0), so counts made before the root existed keep their shape. Not yet in the metrics data point.
+   */
+  root?: number;
 }
 
 interface Als<T> {
   run<R>(store: T, fn: () => R): R;
   getStore(): T | undefined;
 }
-type AlsModule = { AsyncLocalStorage?: new () => Als<SingletonCounts> };
+type AlsModule = { AsyncLocalStorage?: new () => Als<Required<SingletonCounts>> };
 
-let als: Als<SingletonCounts> | null = null;
+let als: Als<Required<SingletonCounts>> | null = null;
 /** The dynamic import of `node:async_hooks` while it is under way (`nodejs_als` without `nodejs_compat`), else null. */
 let alsLoading: Promise<void> | null = null;
 
@@ -109,10 +114,13 @@ export function singletonScope<R>(fn: () => R, fresh = false, on = true): R {
   const a = als;
   if (!on || !a || (!fresh && a.getStore() !== undefined)) return fn();
   scopesOpened = true;
-  return a.run({ global: 0, system: 0, auth: 0 }, fn);
+  return a.run(newScope(), fn);
 }
 
-const totals: SingletonCounts = { global: 0, system: 0, auth: 0 };
+/** A scope's store: the same shape as the totals (every kind, `root` included), so a count is a plain increment. */
+const newScope = (): Required<SingletonCounts> => ({ global: 0, system: 0, auth: 0, root: 0 });
+
+const totals: Required<SingletonCounts> = newScope();
 /** Calls counted since the isolate started (the index of the next one): `singletonTotals().seen`. */
 let seen = 0;
 const RECENT_MAX = 256;
@@ -145,11 +153,16 @@ export function currentSingletonScope(): SingletonCounts | undefined {
   return scopesOpened ? als?.getStore() : undefined;
 }
 
-/** `takeSingletonCounts` for a scope kept by `currentSingletonScope`. */
+/**
+ * `takeSingletonCounts` for a scope kept by `currentSingletonScope`. The returned counts carry `root` only when it is not
+ * zero, so counts made before the root existed keep their shape.
+ */
 export function takeScopeCounts(s: SingletonCounts | undefined): SingletonCounts | null {
-  if (!s || (s.global === 0 && s.system === 0 && s.auth === 0)) return null;
-  const out = { global: s.global, system: s.system, auth: s.auth };
+  const root = s?.root ?? 0;
+  if (!s || (s.global === 0 && s.system === 0 && s.auth === 0 && root === 0)) return null;
+  const out: SingletonCounts = { global: s.global, system: s.system, auth: s.auth, ...(root ? { root } : {}) };
   s.global = s.system = s.auth = 0;
+  if (s.root !== undefined) s.root = 0;
   return out;
 }
 
@@ -157,14 +170,15 @@ export function takeScopeCounts(s: SingletonCounts | undefined): SingletonCounts
 export function addSingletonCounts(a: SingletonCounts | null | undefined, b: SingletonCounts | null | undefined): SingletonCounts | null {
   if (!a) return b ?? null;
   if (!b) return a;
-  return { global: a.global + b.global, system: a.system + b.system, auth: a.auth + b.auth };
+  const root = (a.root ?? 0) + (b.root ?? 0);
+  return { global: a.global + b.global, system: a.system + b.system, auth: a.auth + b.auth, ...(root ? { root } : {}) };
 }
 
 /**
  * Every singleton RPC counted in this isolate since it started: the totals, how many calls (`seen`) and the last
  * `RECENT_MAX` of them (`<kind>.<method>`, oldest first). Tests and diagnostics; nothing in production reads it.
  */
-export function singletonTotals(): { counts: SingletonCounts; seen: number; recent: string[] } {
+export function singletonTotals(): { counts: Required<SingletonCounts>; seen: number; recent: string[] } {
   return { counts: { ...totals }, seen, recent: [...recent] };
 }
 
@@ -221,7 +235,7 @@ export const SINGLETON_HOOK: unique symbol = Symbol.for("ember.singletonStub") a
 export type SingletonHook = (kind: SingletonKind, method: string) => void;
 
 const hook: SingletonHook = (kind, method) => {
-  if (kind === "global" || kind === "system" || kind === "auth") countSingletonCall(kind, typeof method === "string" ? method : "?");
+  if (kind === "global" || kind === "system" || kind === "auth" || kind === "root") countSingletonCall(kind, typeof method === "string" ? method : "?");
 };
 
 /**
@@ -253,7 +267,7 @@ export function scopeEntryPoints(proto: object, names: readonly string[], on: (i
       const a = als;
       if (!a || !on(this) || a.getStore() !== undefined) return method.apply(this, args);
       scopesOpened = true;
-      return a.run({ global: 0, system: 0, auth: 0 }, () => method.apply(this, args));
+      return a.run(newScope(), () => method.apply(this, args));
     };
     Object.defineProperty(wrapped, "name", { value: name });
     Object.defineProperty(proto, name, { value: wrapped, writable: true, configurable: true, enumerable: false });

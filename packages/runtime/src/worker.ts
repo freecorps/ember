@@ -5,7 +5,7 @@ import type { AdminShardRpc } from "./admin-api.ts";
 import { ADMIN_MODULE, adminDataFunctions } from "./admin-data.ts";
 import { compactFormatOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
-import { actionStorage, bucketOf, isR2Event, type FileRpc, type R2EventMessage, type StorageDeps } from "./files.ts";
+import { actionStorage, r2BucketOf, isR2Event, type FileRpc, type R2EventMessage, type StorageDeps } from "./files.ts";
 import { deliverIndexBatch, isIndexMessage, type ExternalIndexRpc, type IndexMessage } from "./ai-indexes.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
@@ -23,7 +23,7 @@ const jobArgs = (job: ActionJobMessage): unknown => (typeof job.argsJson === "st
 
 // Cold paths load on first use (`import()`): the admin endpoints, point-in-time restore, the storage routes and R2
 // events. In the split Worker build (`ember deploy`/`ember dev`) each is a chunk of its own, so an isolate that only
-// serves sync traffic never evaluates them (nor compiles them, under `new_module_registry`). Shared code (`bucketOf`,
+// serves sync traffic never evaluates them (nor compiles them, under `new_module_registry`). Shared code (`r2BucketOf`,
 // the Shard's own imports) stays in the main module.
 const adminApi = () => import("./admin-api.ts");
 const restoreApi = () => import("./restore.ts");
@@ -667,7 +667,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           const pitr = await handleRestoreRequest(request, url, (s) => stub(env, s) as unknown as RestoreRpc, isValidShardName, singletonStub(env, "system"));
           if (pitr) return pitr;
           // Endpoints added for the dashboard (admin-api.ts: capabilities, ...).
-          const extra = await handleAdminApi(request, url, { config, env, json, error, stub: (s) => stub(env, s) as unknown as AdminShardRpc, validShard: (s) => !!checkShard(s), runAction: (fn, args, s, identity) => runAdminAction(env, fn, args, s, identity), files: (s) => (bucketOf(env) ? actionStorage(env, s, () => stub(env, s) as unknown as FileRpc) : null), bucket: () => bucketOf(env), orphans: (o) => { const b = bucketOf(env); return b ? sweepOrphans(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), o) : null; }, deleteOrphans: (keys, o) => { const b = bucketOf(env); return b ? deleteOrphanKeys(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), keys, o) : null; }, revokeSockets: (s, match, o) => (stub(env, s) as unknown as { revokeSockets(shard: string, m: RevokeMatch, o: object): Promise<{ sockets: number }> }).revokeSockets(s, match, o ?? {}), embedRoute: async (path, scope) => {
+          const extra = await handleAdminApi(request, url, { config, env, json, error, stub: (s) => stub(env, s) as unknown as AdminShardRpc, validShard: (s) => !!checkShard(s), runAction: (fn, args, s, identity) => runAdminAction(env, fn, args, s, identity), files: (s) => (r2BucketOf(env) ? actionStorage(env, s, () => stub(env, s) as unknown as FileRpc) : null), bucket: () => r2BucketOf(env), orphans: (o) => { const b = r2BucketOf(env); return b ? sweepOrphans(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), o) : null; }, deleteOrphans: (keys, o) => { const b = r2BucketOf(env); return b ? deleteOrphanKeys(b, (s) => stub(env, s) as unknown as FileRpc, (s) => !!checkShard(s), keys, o) : null; }, revokeSockets: (s, match, o) => (stub(env, s) as unknown as { revokeSockets(shard: string, m: RevokeMatch, o: object): Promise<{ sockets: number }> }).revokeSockets(s, match, o ?? {}), embedRoute: async (path, scope) => {
             // Only that install's routes compete (another scope's route at the same path never shadows it), and never
             // an auth path (as for ingress below). `path` is mount-relative, like `config.routes` and `url` here
             // (a `basePath` is already gone): the handler sees the request as ingress would hand it.

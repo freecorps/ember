@@ -68,6 +68,11 @@ if (plan.all) {
   }
 }
 
+// The shard catalog's model check runs on its own paths (CI's `test (directory-model)` row), never in `bun run test`.
+if (plan.test_directory_model) {
+  results.push(runStep("test:model (@freecorps/ember-runtime, directory model)", "bun", ["run", "--cwd", "packages/runtime", "test:model"]));
+}
+
 console.log("\ncheck:changed summary:");
 for (const r of results) {
   console.log(`  ${r.ok ? "ok  " : "FAIL"}  ${r.seconds.toFixed(1).padStart(5)}s  ${r.label}`);

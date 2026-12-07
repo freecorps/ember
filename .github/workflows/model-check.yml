@@ -1,0 +1,43 @@
+# The shard catalog's weekly model check (docs/design/catalog.md §12.1, #218): the F-bound jobs (safety only, with
+# partial-order reduction, budget 10⁸ states each), one runner per job, plus the S-bound suite (every scenario, safety
+# and liveness, and the seeded bugs) in the same run. Not per pull request: ci.yml's `test (directory-model)` row runs
+# the S suite on the PRs that touch the model or the protocol files. Run it by hand from the Actions tab
+# (workflow_dispatch), for example before merging a change to the checker or to a model.
+name: model-check
+
+on:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays 04:17 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: model-check-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  f:
+    name: model F (A1a row ${{ matrix.row }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # A1A_F_JOBS in packages/runtime/test/directory-model/a1a.ts (measured numbers in that file's header).
+        row: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      # The row and a wall-clock cap in minutes (the job fails, never cuts silently, when it is exceeded).
+      - run: bun run --cwd packages/runtime test:model:f ${{ matrix.row }} 80
+
+  s:
+    name: model S (A1a, seeded bugs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: bun run --cwd packages/runtime test:model

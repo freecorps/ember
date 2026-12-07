@@ -1,0 +1,108 @@
+// The bucketed shard catalog's pure core (#218, docs/design/catalog.md §2, §3, §4.1): which bucket a route key goes
+// to, the layout record and the `EMBER_DIR_LAYOUT` secret's parser, and the directory protocol. No I/O, no Cloudflare
+// API: #248 computes a bucket inside a mutation, so all of it runs synchronously in workerd, browsers and React Native.
+
+import { stableHash } from "./hash.ts";
+
+/**
+ * The bucket (0..n-1) a route key belongs to (catalog C2): `murmur3_x86_32(utf8(routeKey.toWellFormed()), seed 0) mod
+ * n`, i.e. `stableHash(routeKey) % n`. The catalog's route key is the full shard name; #248 and #249 use their own
+ * (catalog §3). Throws a `RangeError` when `n` is not an integer ≥ 1 (a layout's N is checked by `parseDirLayout`).
+ * Never change it: every row already stored in a bucket depends on it.
+ */
+export function bucketOf(routeKey: string, n: number): number {
+  if (!Number.isInteger(n) || n < 1) throw new RangeError(`bucketOf: n must be an integer >= 1, got ${String(n)}`);
+  return stableHash(routeKey) % n;
+}
+
+/** `s.toWellFormed()` (ES2024, missing in Hermes): each lone surrogate becomes U+FFFD, the catalog's stored key (§2). */
+export function wellFormed(s: string): string {
+  let out = "";
+  let from = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0xd800 || c > 0xdfff) continue;
+    const d = c <= 0xdbff && i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+    if (d >= 0xdc00 && d <= 0xdfff) {
+      i++;
+      continue;
+    }
+    out += s.slice(from, i) + "�";
+    from = i + 1;
+  }
+  return from === 0 ? s : out + s.slice(from);
+}
+
+/** The smallest and largest N a layout may have (catalog §2): a power of two in 16..4096. */
+export const DIR_MIN_BUCKETS = 16;
+export const DIR_MAX_BUCKETS = 4096;
+
+/** Whether `n` is a valid N: an integer power of two in 16..4096. */
+export function isDirBuckets(n: unknown): n is number {
+  return typeof n === "number" && Number.isInteger(n) && n >= DIR_MIN_BUCKETS && n <= DIR_MAX_BUCKETS && (n & (n - 1)) === 0;
+}
+
+/** The sticky layout record of a bucketed environment (catalog C3): the root adopts it, every bucket learns it. */
+export interface DirLayoutRecord {
+  layout: "buckets";
+  n: number;
+  incarnation: string;
+}
+
+/** The `EMBER_DIR_LAYOUT` secret, parsed: the record plus the legacy spread (§9.3) and `born` (§4.5). */
+export interface DirLayout extends DirLayoutRecord {
+  spreadS: number;
+  born: boolean;
+}
+
+/** An incarnation is an opaque token: printable ASCII without `:` (the secret's separator), at most 128 characters. */
+const INCARNATION = /^[!-9;-~]{1,128}$/;
+
+/** Whether `s` is a valid incarnation (printable ASCII without `:` or spaces, 1..128 characters). */
+export function isDirIncarnation(s: unknown): s is string {
+  return typeof s === "string" && INCARNATION.test(s);
+}
+
+/**
+ * Parses the `EMBER_DIR_LAYOUT` secret, `buckets:<n>:<incarnation>:<spread_s>[:born]` (catalog §4.1). null when the
+ * secret is absent (`undefined`, `null` or empty: the `global` layout); `{ error }` when it is set but malformed (a
+ * caller treats that as an unknown layout and forwards, never as `global`). Fields after the fourth are optional and
+ * read only for the literal `born` in the fifth place; every further field, and any other fifth field, is ignored, so
+ * a later release can append fields without breaking this parser. The CLI is the only writer, so the parser is strict
+ * where a hand edit would otherwise be read two ways: numbers are canonical decimals (no leading zero), and whitespace
+ * anywhere (a trailing newline from `echo … | wrangler secret put` included) makes the secret malformed.
+ */
+export function parseDirLayout(raw: unknown): { layout: DirLayout } | { error: string } | null {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw !== "string") return { error: "EMBER_DIR_LAYOUT is not a string" };
+  if (/\s/.test(raw)) return { error: "EMBER_DIR_LAYOUT contains whitespace" };
+  const f = raw.split(":");
+  if (f.length < 4) return { error: "EMBER_DIR_LAYOUT needs buckets:<n>:<incarnation>:<spread_s>" };
+  if (f[0] !== "buckets") return { error: `EMBER_DIR_LAYOUT names an unknown layout "${f[0]}"` };
+  const n = /^[1-9]\d{0,4}$/.test(f[1]!) ? Number(f[1]) : NaN;
+  if (!isDirBuckets(n)) return { error: `EMBER_DIR_LAYOUT's n must be a power of two in ${DIR_MIN_BUCKETS}..${DIR_MAX_BUCKETS}, in canonical decimal` };
+  if (!INCARNATION.test(f[2]!)) return { error: "EMBER_DIR_LAYOUT's incarnation must be 1..128 printable characters without ':'" };
+  const spreadS = /^[1-9]\d{0,9}$/.test(f[3]!) ? Number(f[3]) : NaN;
+  if (!(spreadS >= 1)) return { error: "EMBER_DIR_LAYOUT's spread_s must be a positive integer (seconds), in canonical decimal" };
+  return { layout: { layout: "buckets", n, incarnation: f[2]!, spreadS, born: f[4] === "born" } };
+}
+
+/** Whether two layout records name the same layout (N and incarnation; the spread and `born` are not part of it). */
+export function sameDirLayout(a: DirLayoutRecord, b: DirLayoutRecord): boolean {
+  return a.layout === b.layout && a.n === b.n && a.incarnation === b.incarnation;
+}
+
+/**
+ * The directory protocol this build speaks (catalog §4.1), and the oldest one it still serves (`P_FLOOR`). Every
+ * negotiated call carries the caller's highest `p`; both sides use the lower one, and a common `p` below the floor is
+ * refused. Directory tables and RPC arguments change additively only.
+ */
+export const DIR_PROTOCOL = 1;
+export const DIR_P_FLOOR = 1;
+
+/** The protocol two sides use (the lower of both), or null when it is below `DIR_P_FLOOR` (or `theirs` is not one). */
+export function negotiateDirProtocol(theirs: unknown, ours = DIR_PROTOCOL, floor = DIR_P_FLOOR): number | null {
+  if (typeof theirs !== "number" || !Number.isInteger(theirs)) return null;
+  const p = Math.min(theirs, ours);
+  return p >= floor ? p : null;
+}

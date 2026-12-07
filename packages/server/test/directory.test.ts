@@ -1,0 +1,201 @@
+// The bucketed catalog's pure core (#218, docs/design/catalog.md §2, §4.1): `bucketOf` (C2), `wellFormed`, the
+// `EMBER_DIR_LAYOUT` parser (unknown trailing fields ignored, so `born` and later fields parse from slice 1), and the
+// protocol negotiation.
+
+import { describe, expect, test } from "vitest";
+import { murmur3x86_32 } from "../src/hash.ts";
+import { bucketOf, DIR_P_FLOOR, DIR_PROTOCOL, isDirBuckets, negotiateDirProtocol, parseDirLayout, sameDirLayout, wellFormed } from "../src/directory.ts";
+import * as server from "../src/index.ts";
+
+const UTF8 = new TextEncoder();
+
+/** A tiny deterministic PRNG (mulberry32) for the property tests. */
+function rng(seed: number): () => number {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** A random string mixing ASCII, 2-, 3- and 4-byte characters and lone surrogates. */
+function randomString(r: () => number, max = 24): string {
+  const len = Math.floor(r() * max);
+  let s = "";
+  for (let i = 0; i < len; i++) {
+    const k = r();
+    if (k < 0.4) s += String.fromCharCode(0x20 + Math.floor(r() * 95));
+    else if (k < 0.55) s += String.fromCharCode(0x80 + Math.floor(r() * 0x780));
+    else if (k < 0.7) s += String.fromCharCode(0x800 + Math.floor(r() * 0xd000));
+    else if (k < 0.85) s += String.fromCodePoint(0x10000 + Math.floor(r() * 0xfffff));
+    else s += String.fromCharCode(0xd800 + Math.floor(r() * 0x800)); // a lone surrogate (or half of an accidental pair)
+  }
+  return s;
+}
+
+/** The ES2024 reference, where the engine has it. */
+const toWellFormed = (s: string): string => (s as unknown as { toWellFormed(): string }).toWellFormed();
+
+describe("bucketOf (C2)", () => {
+  // Each value is stableHash (pinned against SMHasher's C reference in hash.test.ts) mod n: e.g. "user:alice" hashes to
+  // 0x5975a766, so 6 at N = 16 and 32, 0x66 = 102 at 256 and 0x766 = 1894 at 4096.
+  const VECTORS: Array<[string, [number, number, number, number]]> = [
+    ["user:alice", [6, 6, 102, 1894]],
+    ["org:acme", [10, 26, 58, 826]],
+    ["global:main", [11, 11, 75, 2635]],
+    ["ação:joão", [11, 11, 107, 3179]],
+    ["org:日本", [2, 18, 50, 2098]],
+    ["org:🔥", [7, 23, 215, 471]],
+    ["x:\ud800y", [3, 19, 179, 1203]], // a lone surrogate routes as U+FFFD
+    ["org:a", [5, 5, 197, 2501]],
+    ["org2:z", [1, 17, 113, 1137]],
+  ];
+
+  test.each(VECTORS)("%j at N = 16, 32, 256, 4096", (key, want) => {
+    expect([16, 32, 256, 4096].map((n) => bucketOf(key, n))).toEqual(want);
+  });
+
+  test("equals murmur3_x86_32(utf8(toWellFormed(key)), 0) mod n, for random keys and every N", () => {
+    const r = rng(218);
+    for (let i = 0; i < 2000; i++) {
+      const key = randomString(r);
+      const h = murmur3x86_32(UTF8.encode(toWellFormed(key)), 0);
+      for (const n of [1, 16, 32, 64, 256, 1024, 4096]) expect(bucketOf(key, n)).toBe(h % n);
+    }
+  });
+
+  test("a key and its toWellFormed() land in the same bucket (the catalog stores the canonical key, §2)", () => {
+    expect(bucketOf("org:\udc00x", 32)).toBe(bucketOf("org:\ufffdx", 32));
+  });
+
+  test("refuses an n that is not an integer >= 1", () => {
+    for (const n of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) expect(() => bucketOf("a:b", n)).toThrow(RangeError);
+  });
+
+  test("is exported from @freecorps/ember-server", () => {
+    expect(server.bucketOf).toBe(bucketOf);
+    expect(server.parseDirLayout).toBe(parseDirLayout);
+    expect(server.isDirIncarnation("inc-1")).toBe(true);
+    expect(server.isDirIncarnation("a:b")).toBe(false);
+    expect(server.isDirIncarnation("a b")).toBe(false);
+    expect(server.isDirIncarnation("x".repeat(129))).toBe(false);
+  });
+});
+
+describe("wellFormed", () => {
+  test("matches String.prototype.toWellFormed on random strings", () => {
+    const r = rng(7);
+    for (let i = 0; i < 5000; i++) {
+      const s = randomString(r);
+      expect(wellFormed(s)).toBe(toWellFormed(s));
+    }
+  });
+
+  test("returns the same string when nothing changes", () => {
+    const s = "org:日本🔥";
+    expect(wellFormed(s)).toBe(s);
+    expect(wellFormed("\ud800")).toBe("\ufffd");
+    expect(wellFormed("a\udc00\ud800b\ud83d")).toBe("a\ufffd\ufffdb\ufffd");
+  });
+});
+
+describe("isDirBuckets", () => {
+  test("a power of two in 16..4096", () => {
+    for (let n = 16; n <= 4096; n *= 2) expect(isDirBuckets(n)).toBe(true);
+    for (const n of [0, 1, 8, 24, 48, 8192, 32.5, "32", null]) expect(isDirBuckets(n)).toBe(false);
+  });
+});
+
+describe("parseDirLayout (EMBER_DIR_LAYOUT)", () => {
+  test("absent means the global layout", () => {
+    expect(parseDirLayout(undefined)).toBeNull();
+    expect(parseDirLayout(null)).toBeNull();
+    expect(parseDirLayout("")).toBeNull();
+  });
+
+  test("reads n, incarnation, spread_s and born", () => {
+    expect(parseDirLayout("buckets:32:inc-1:86400")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "inc-1", spreadS: 86400, born: false } });
+    expect(parseDirLayout("buckets:256:01J9:311040:born")).toEqual({ layout: { layout: "buckets", n: 256, incarnation: "01J9", spreadS: 311040, born: true } });
+    expect(parseDirLayout("buckets:32:dev:86400:born")).toEqual({ layout: { layout: "buckets", n: 32, incarnation: "dev", spreadS: 86400, born: true } });
+  });
+
+  test("ignores unknown trailing fields, and any fifth field other than born", () => {
+    const base = { layout: "buckets", n: 64, incarnation: "i", spreadS: 86400 };
+    expect(parseDirLayout("buckets:64:i:86400:born:x=1:y")).toEqual({ layout: { ...base, born: true } });
+    expect(parseDirLayout("buckets:64:i:86400:later")).toEqual({ layout: { ...base, born: false } });
+    expect(parseDirLayout("buckets:64:i:86400::born")).toEqual({ layout: { ...base, born: false } });
+  });
+
+  test("property: any trailing fields after a valid prefix leave the record unchanged", () => {
+    const r = rng(42);
+    for (let i = 0; i < 2000; i++) {
+      const n = 2 ** (4 + Math.floor(r() * 9));
+      const inc = `i${Math.floor(r() * 1e9).toString(36)}`;
+      const spread = 1 + Math.floor(r() * 1e7);
+      const born = r() < 0.5;
+      // Whitespace is refused anywhere (below), so the random trailing fields carry none.
+      const extra = Array.from({ length: Math.floor(r() * 4) }, () => randomString(r, 8).replaceAll(":", ";").replace(/\s/g, "_"));
+      if (!born && extra[0] === "born") extra[0] = "x";
+      const raw = [`buckets:${n}:${inc}:${spread}`, ...(born ? ["born"] : []), ...extra].join(":");
+      expect(parseDirLayout(raw)).toEqual({ layout: { layout: "buckets", n, incarnation: inc, spreadS: spread, born } });
+    }
+  });
+
+  test("refuses a malformed secret instead of reading it as global", () => {
+    for (const raw of [
+      "buckets",
+      "buckets:32:inc",
+      "global:32:inc:86400",
+      "buckets:24:inc:86400", // not a power of two
+      "buckets:8:inc:86400", // below 16
+      "buckets:8192:inc:86400", // above 4096
+      "buckets:032x:inc:86400",
+      "buckets:32::86400", // empty incarnation
+      "buckets:32:in c:86400", // a space
+      "buckets:32:inc:0",
+      "buckets:32:inc:-5",
+      "buckets:32:inc:1.5",
+      `buckets:32:${"x".repeat(129)}:86400`,
+      // Canonical decimals only (a hand-edited secret), and no whitespace in any field (#218 review).
+      "buckets:032:inc:86400",
+      "buckets:32:inc:086400",
+      "buckets:32:inc:86400\n",
+      "buckets:32:inc:86400:born\n",
+      "buckets:32:inc:86400:born:x y",
+      " buckets:32:inc:86400",
+      " ",
+    ]) {
+      expect(parseDirLayout(raw), raw).toHaveProperty("error");
+    }
+    expect(parseDirLayout(32)).toHaveProperty("error");
+  });
+
+  test("property: random strings never throw and never parse unless they start with a valid prefix", () => {
+    const r = rng(99);
+    for (let i = 0; i < 5000; i++) {
+      const raw = randomString(r, 40);
+      const got = parseDirLayout(raw);
+      if (got && "layout" in got) expect(raw.startsWith("buckets:") && !/\s/.test(raw)).toBe(true);
+    }
+  });
+
+  test("sameDirLayout compares N and the incarnation only", () => {
+    const a = { layout: "buckets" as const, n: 32, incarnation: "a" };
+    expect(sameDirLayout(a, { ...a })).toBe(true);
+    expect(sameDirLayout(a, { ...a, n: 64 })).toBe(false);
+    expect(sameDirLayout(a, { ...a, incarnation: "b" })).toBe(false);
+  });
+});
+
+describe("negotiateDirProtocol", () => {
+  test("both sides use the lower protocol; below the floor is refused", () => {
+    expect(negotiateDirProtocol(DIR_PROTOCOL)).toBe(DIR_PROTOCOL);
+    expect(negotiateDirProtocol(DIR_PROTOCOL + 5)).toBe(DIR_PROTOCOL);
+    expect(negotiateDirProtocol(3, 5, 2)).toBe(3);
+    expect(negotiateDirProtocol(1, 5, 2)).toBeNull();
+    expect(negotiateDirProtocol(DIR_P_FLOOR - 1)).toBeNull();
+    expect(negotiateDirProtocol("1")).toBeNull();
+    expect(negotiateDirProtocol(undefined)).toBeNull();
+  });
+});

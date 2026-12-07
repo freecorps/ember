@@ -99,10 +99,12 @@ import {
   type Id,
   type ServerMessage,
 } from "./protocol.ts";
-import { bucketOf, fileSignerFromEnv, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
+import { fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
-import { shardStub, singletonStub } from "./stubs.ts";
+import { isDirectoryId, rootStub, shardStub, singletonStub } from "./stubs.ts";
+import { directoryRoleAtBoot, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type DirRootStatus, type DirShardRow } from "./directory.ts";
+import type { DirLayoutRecord, UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -269,6 +271,17 @@ export function runtimeSchemaAhead(stored: string | null): boolean {
   return !(n <= RUNTIME_SCHEMA);
 }
 
+/**
+ * The retirement marker `"<n>+catalog"` (docs/design/catalog.md §9.2, W5): `global:main`'s legacy catalog was retired
+ * into the buckets. Accepted only on `global:main` (`shard`, its stored name) with `n` ≤ RUNTIME_SCHEMA: the runtime
+ * schema to upgrade from is `n`, and the suffix is kept when the tables are upgraded. null anywhere else (no marker,
+ * another shard, a newer `n`): the value is then read as today (a non-number refuses with `RuntimeSchemaTooNew`).
+ */
+export function catalogMarker(stored: string | null, shard: string | null | undefined): string | null {
+  const m = stored === null ? null : /^(0|[1-9]\d*)\+catalog$/.exec(stored);
+  return m && shard === REPLICATED_SOURCE && Number(m[1]) <= RUNTIME_SCHEMA ? m[1]! : null;
+}
+
 function runtimeSchemaTooNew(stored: string): EmberError {
   return new EmberError(
     "RuntimeSchemaTooNew",
@@ -412,6 +425,10 @@ const JOB_STATES_OF: Record<ScheduledFunctionStateKind, string[]> = {
 
 /** Per-isolate cache: DO id -> schema version already verified in this isolate. */
 const verifiedInIsolate = new Map<string, string>();
+/** @internal Tests only: the next boot of `id` in this isolate verifies its storage again (as a fresh isolate would). */
+export function forgetVerifiedInIsolate(id: string): void {
+  verifiedInIsolate.delete(id);
+}
 
 /** A batch frame to a client stays well under the 1 MiB WebSocket message limit (UTF-16 units: ≤ 768 KiB of UTF-8). */
 const MAX_BATCH_BYTES = 256 * 1024;
@@ -959,6 +976,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * anything, nothing is recorded in them, and `status()` reports this instead of `_ember_migrations`.
    */
   private runtimeAhead: MigrationErrorInfo | null = null;
+  /**
+   * The shard catalog's directory role (docs/design/catalog.md §2.1): a bucket or the root, decided at boot (no app
+   * engine then); `dirDeferred`: no `ctx.id.name` and empty storage, so the first call says which role this is.
+   * `notApp` is either, read on every entry point (`static` block below).
+   */
+  private dir: DirBucket | DirRoot | null = null;
+  private dirDeferred = false;
+  private notApp = false;
+  private appBooting: Promise<void> | null = null;
+  /** `global:main` carries the retirement marker `"<n>+catalog"` (W5): it refuses `shardDirectory` and `registerShard`. */
+  private catalogMoved = false;
   /** This object instance (a restart makes a new one): tells `restoreFinish` whether the object restarted. */
   private readonly instance = crypto.randomUUID();
   /** Nonce of the restore scheduled by this instance (it applies when the object restarts). */
@@ -1045,10 +1073,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   private async boot(): Promise<void> {
     this.stats.booted++;
-    const create = this.cfg.createEngine ?? DEFAULT_CREATE_ENGINE;
-    const schemaVersion = this.cfg.schema.manifest.version;
-    const idKey = this.ctx.id.toString();
-    const cached = verifiedInIsolate.get(idKey) === schemaVersion;
     // Before RUNTIME_DDL (which would create what a newer runtime dropped) and before any write: an older runtime
     // rolled back under a newer one must not run against tables it does not understand. Every boot (two small reads),
     // not only uncached ones.
@@ -1056,8 +1080,35 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.driver.readOnly = null;
     // `_ember_rt_meta` in one read for the whole boot (`getMeta` answers from it until the boot ends).
     const stored = allStoredMeta(this.ctx.storage.sql, this.driver);
+    // The shard catalog's directory roles (catalog §2.1), before anything else: a bucket or the root never runs the app
+    // boot (no runtime DDL, bookmark, migration or engine, I9).
+    const dir = directoryRoleAtBoot(stored, this.ctx.id.name);
+    if (dir !== null) {
+      this.notApp = true;
+      if (dir === "deferred") this.dirDeferred = true;
+      else this.dir = this.openDir(dir.role, dir.persisted);
+      return;
+    }
+    await this.bootApp(stored);
+  }
+
+  /** A directory role's object; a bucket reaches the root through the counted `rootStub` (its first contacts). */
+  private openDir(role: DirRole, persisted: boolean): DirBucket | DirRoot {
+    return openDirectory(this.ctx.storage, role, persisted, (a) => (rootStub(this.env) as unknown as Shard).dirOccupy(a));
+  }
+
+  /** Today's boot of an app shard (`stored`: its `_ember_rt_meta`, null when there is none). */
+  private async bootApp(stored: Map<string, string> | null): Promise<void> {
+    const create = this.cfg.createEngine ?? DEFAULT_CREATE_ENGINE;
+    const schemaVersion = this.cfg.schema.manifest.version;
+    const idKey = this.ctx.id.toString();
+    const cached = verifiedInIsolate.get(idKey) === schemaVersion;
     const rtValue = stored?.get("rt_schema") ?? null;
-    const storedRt = rtValue === null || rtValue.trim() === "" ? null : rtValue;
+    const raw = rtValue === null || rtValue.trim() === "" ? null : rtValue;
+    // `global:main`'s retirement marker (W5): upgraded from its `n`, kept as a suffix.
+    const moved = catalogMarker(raw, stored?.get("shard"));
+    this.catalogMoved = moved !== null;
+    const storedRt = moved ?? raw;
     if (runtimeSchemaAhead(storedRt)) return this.refuseRuntimeAhead(storedRt!, create, schemaVersion);
     this.metaCache = stored ?? new Map();
     try {
@@ -1090,11 +1141,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!cached && storedRt !== String(RUNTIME_SCHEMA)) {
       this.ctx.storage.sql.exec(RUNTIME_DDL);
       for (const sql of FILES_DDL) this.ctx.storage.sql.exec(sql);
-      const rt = Number(this.getMeta("rt_schema") ?? "0");
+      const rt = Number(storedRt ?? "0");
       if (rt < RUNTIME_SCHEMA) {
         this.ctx.storage.transactionSync(() => {
           upgradeRuntimeTables(this.ctx.storage.sql, rt, ringSize(this.cfg));
-          this.setMeta("rt_schema", String(RUNTIME_SCHEMA));
+          this.setMeta("rt_schema", this.catalogMoved ? `${RUNTIME_SCHEMA}+catalog` : String(RUNTIME_SCHEMA));
         });
       }
     }
@@ -1806,6 +1857,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.setShardName(REPLICATED_SOURCE);
     // The caller (`registerInCatalog`) logs it and registers again within the hour.
     this.assertNotAhead();
+    this.assertCatalogHere();
     const r = registerInDirectory(this.driver, this.cfg.schema.manifest, shard, opts);
     if (r.snapshot) {
       this.bcastNew = true;
@@ -1819,8 +1871,131 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async shardDirectory(kind: string, opts: { cursor?: string | null; limit?: number } = {}): Promise<{ shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }>; next: string | null }> {
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
+    this.assertCatalogHere();
     if (kind === "global") return { shards: [{ shard: REPLICATED_SOURCE, kind: "global", key: "main", registeredAt: 0 }], next: null };
     return listDirectory(this.driver, kind, opts);
+  }
+
+  /**
+   * W5 (docs/design/catalog.md §9.2): after retirement (`"<n>+catalog"`), `global:main`'s legacy table is a partial
+   * catalog, and this runtime has no bucket reader, so it refuses to serve it or to add to it. App traffic is served.
+   */
+  private assertCatalogHere(): void {
+    if (!this.catalogMoved) return;
+    const data: UnavailableData = { reason: "catalog-moved" };
+    throw new EmberError(
+      "Unavailable",
+      `ember: ${REPLICATED_SOURCE}'s shard catalog was retired into the bucketed directory; this runtime cannot read it (deploy a runtime that reads the buckets)`,
+      data,
+    );
+  }
+
+  // ------------------------------------------------------------------ the shard catalog's directory (#218)
+
+  /**
+   * The directory object of `want` (catalog §2.1). A deferred boot (no `ctx.id.name`, empty storage) takes the role
+   * here when this object is `want`'s by `idFromName(...).equals(ctx.id)`. An app shard, or the other role, refuses:
+   * a bucket RPC never runs on the root or an app shard, and the reverse.
+   */
+  private dirFor(want: { kind: "bucket"; b: number }): DirBucket | DirRefusal;
+  private dirFor(want: { kind: "root" }): DirRoot | DirRefusal;
+  private dirFor(want: DirRole): DirBucket | DirRoot | DirRefusal {
+    if (want.kind === "bucket" && !isBucketNumber(want.b)) return refuse("DirectoryRole", "bucket", `not a bucket: ${String(want.b)}`);
+    if (this.dirDeferred && !this.appBooting && isDirectoryId(this.env, this.ctx.id, want)) {
+      this.dirDeferred = false;
+      this.dir = this.openDir(want, false);
+    }
+    const d = this.dir;
+    if (!d) return refuse("DirectoryRole", "app", "a directory call reached an app shard");
+    if (!sameRole(d.role, want)) return refuse("DirectoryRole", "role", `a ${want.kind} call reached ${d.role.kind === "root" ? "the directory root" : `bucket ${d.role.b}`}`);
+    return d;
+  }
+
+  /** Bucket RPC `dirRegister` (catalog §5): registers `shard` (its group occupied in the root first, §4.5). */
+  async dirRegister(a: DirRegisterArgs): Promise<DirAnswer<DirRegistered>> {
+    const d = this.dirFor({ kind: "bucket", b: a.b });
+    return d instanceof DirBucket ? d.register(a) : d;
+  }
+
+  /** Bucket RPC `dirImport` (catalog §9.2): legacy rows, `origin = legacy`, never overwriting a registration. */
+  async dirImport(a: DirImportArgs): Promise<DirAnswer<{ p: number; inserted: number; existing: number }>> {
+    const d = this.dirFor({ kind: "bucket", b: a.b });
+    return d instanceof DirBucket ? d.import(a) : d;
+  }
+
+  /** Bucket RPC `dirPage` (catalog §3): one kind's rows in order-key order. */
+  async dirPage(a: DirPageArgs): Promise<DirAnswer<{ p: number; rows: DirShardRow[]; more: boolean }>> {
+    const d = this.dirFor({ kind: "bucket", b: a.b });
+    return d instanceof DirBucket ? d.page(a) : d;
+  }
+
+  /** Bucket RPC `dirGet` (catalog §3): one shard's row. */
+  async dirGet(a: { b: number; shard: string }): Promise<DirAnswer<{ row: DirShardRow | null }>> {
+    const d = this.dirFor({ kind: "bucket", b: a.b });
+    return d instanceof DirBucket ? d.get(a) : d;
+  }
+
+  /** Bucket RPC `dirKinds(b)` (catalog §2, V7): the (namespace, group) pairs the bucket holds. */
+  async dirKinds(b: number): Promise<DirAnswer<{ pairs: Array<[string, string]> }>> {
+    const d = this.dirFor({ kind: "bucket", b });
+    return d instanceof DirBucket ? d.kinds() : d;
+  }
+
+  /** Root RPC `dirOccupy` (catalog §4.5): a bucket's first contact for its groups. */
+  async dirOccupy(a: DirOccupyArgs): Promise<DirOccupied> {
+    const d = this.dirFor({ kind: "root" });
+    return d instanceof DirRoot ? d.occupy(a) : d;
+  }
+
+  /** Root RPC `dirOccupancy` (catalog §4.5, §6.1): the occupied buckets of a namespace (and group). */
+  async dirOccupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string }): Promise<DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]> }>> {
+    const d = this.dirFor({ kind: "root" });
+    return d instanceof DirRoot ? d.occupancy(a) : d;
+  }
+
+  /** Root RPC `adopt` (catalog §9.1): the sticky layout record, fenced. */
+  async adopt(a: { record: DirLayoutRecord; fence?: number }): Promise<DirAnswer<{ record: DirLayoutRecord; dirDoId: string; maxFence: number }>> {
+    const d = this.dirFor({ kind: "root" });
+    return d instanceof DirRoot ? d.adopt(a) : d;
+  }
+
+  /** The root's admin read (catalog §4.5, Y1): an empty root answers "no root" and writes nothing. */
+  async dirRootStatus(): Promise<DirAnswer<DirRootStatus>> {
+    const d = this.dirFor({ kind: "root" });
+    return d instanceof DirRoot ? { ok: true, ...d.status() } : d;
+  }
+
+  /**
+   * Every other entry point is an app request (catalog §2.1): on a directory object it is refused (an alarm does
+   * nothing: a directory object arms none in this slice); on a deferred boot it runs the app boot first, once. The
+   * check is one field read on the hot path.
+   */
+  static guardAppEntryPoints(names: readonly string[]): void {
+    const proto = Shard.prototype as unknown as Record<string, (...a: unknown[]) => unknown>;
+    for (const name of names) {
+      const orig = proto[name];
+      if (typeof orig !== "function") throw new Error(`guardAppEntryPoints: ${name} is not a method`);
+      const guarded = function (this: Shard, ...args: unknown[]): unknown {
+        return this.notApp ? this.enterApp(name).then((run) => (run ? orig.apply(this, args) : undefined)) : orig.apply(this, args);
+      };
+      Object.defineProperty(guarded, "name", { value: name });
+      Object.defineProperty(Shard.prototype, name, { value: guarded, writable: true, configurable: true, enumerable: false });
+    }
+  }
+
+  /** The app side of `notApp`: whether to run the entry point (false: an alarm on a directory object). */
+  private async enterApp(name: string): Promise<boolean> {
+    if (this.dir) {
+      if (name === "alarm") return false;
+      throw new EmberError<string>("DirectoryRole", `ember: an app request (${name}) reached the shard catalog's ${this.dir.role.kind === "root" ? "directory root" : `bucket ${this.dir.role.b}`}`);
+    }
+    this.appBooting ??= this.ctx.blockConcurrencyWhile(async () => {
+      this.dirDeferred = false;
+      await this.bootApp(null);
+      this.notApp = false;
+    });
+    await this.appBooting;
+    return true;
   }
 
   /** RPC (admin `POST /api/_ember/replicas/resync`, source `global:main`): resync one target, or all (`null`). */
@@ -3809,7 +3984,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const batch = this.driver.transaction(() => this.files.gcBegin(Date.now(), 100));
     if (!batch.length) return 0;
     const keys = [...new Set(batch.filter((b) => b.deleteObject).map((b) => b.key))];
-    const bucket = bucketOf(this.env);
+    const bucket = r2BucketOf(this.env);
     try {
       if (keys.length && bucket) await bucket.delete(keys);
     } catch (e) {
@@ -5460,6 +5635,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
  * cannot reach); `satisfies` keeps private ones out.
  */
 export const SHARD_ENTRY_POINTS = [
+  "dirRegister",
+  "dirImport",
+  "dirPage",
+  "dirGet",
+  "dirKinds",
+  "dirOccupy",
+  "dirOccupancy",
+  "adopt",
+  "dirRootStatus",
   "registerShard",
   "shardDirectory",
   "replicaResync",
@@ -5520,5 +5704,9 @@ export const SHARD_ENTRY_POINTS = [
   "fileOrphansDone",
   "fileDelete",
 ] as const satisfies readonly (keyof Shard)[];
+/** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
+export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirOccupy", "dirOccupancy", "adopt", "dirRootStatus"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
+// Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).
+Shard.guardAppEntryPoints(SHARD_ENTRY_POINTS.filter((n) => !(DIR_ENTRY_POINTS as readonly string[]).includes(n)));
 // Metrics off: no scope (nothing would read its counts).
 scopeEntryPoints(Shard.prototype, SHARD_ENTRY_POINTS, (s) => metricsEnabled((s as { env: EmberEnv }).env));

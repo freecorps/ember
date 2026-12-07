@@ -64,6 +64,25 @@ describe("defineErrors", () => {
     expect(errorInfo(errors.Big({ n: 5n }))).toEqual({ code: "Big", message: "Big", data: { n: 5n }, kind: "app" });
     expect(errorInfo(new EmberError("NotFound", "x"))).toEqual({ code: "NotFound", message: "x" });
     expect(errorInfo(new Error("plain"))).toEqual({ code: "Error", message: "plain" });
+    // An EmberError rebuilt by Durable Object RPC (a plain Error with its own name, code and data, marked `remote: true`
+    // by workerd) keeps its data (#218); another error's `data` never reaches the wire.
+    const remote = Object.assign(new Error("moved"), { name: "EmberError", code: "Unavailable", data: { reason: "catalog-moved" }, remote: true });
+    expect(errorInfo(remote)).toEqual({ code: "Unavailable", message: "moved", data: { reason: "catalog-moved" } });
+    // A local error named EmberError that never crossed RPC (the client SDK's own, kind `system`) keeps its data off.
+    class ClientEmberError extends Error {
+      constructor(
+        readonly code: string,
+        message: string,
+        readonly data: unknown,
+      ) {
+        super(message);
+        this.name = "EmberError";
+      }
+    }
+    expect(errorInfo(new ClientEmberError("Unauthenticated", "signed out", { reason: "signed_out" }))).toEqual({ code: "Unauthenticated", message: "signed out" });
+    expect(errorInfo(Object.assign(new Error("moved"), { name: "EmberError", code: "Unavailable", data: { x: 1 }, remote: "yes" }))).toEqual({ code: "Unavailable", message: "moved" });
+    expect(errorInfo(Object.assign(new Error("lib"), { code: "ECONNRESET", data: { secret: 1 } }))).toEqual({ code: "ECONNRESET", message: "lib" });
+    expect(errorInfo(Object.assign(new Error("nameless"), { name: "EmberError", data: { x: 1 } }))).toEqual({ code: "Error", message: "nameless" });
     const back = errorFromWire({ code: "Big", message: "m", data: { n: 1n }, kind: "app" });
     expect(isAppError(back) && back.code).toBe("Big");
     expect(isAppError(errorFromWire({ code: "NotFound", message: "m" }))).toBe(false);
