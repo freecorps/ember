@@ -47,7 +47,10 @@
     "access": "public"
   },
   "scripts": {
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run --passWithNoTests && vitest run -c vitest.model.config.ts",
+    "test:workerd": "vitest run --passWithNoTests",
+    "test:model": "vitest run -c vitest.model.config.ts",
+    "test:model:f": "node --conditions=@freecorps/ember-source --experimental-transform-types --no-warnings --max-old-space-size=6144 test/directory-model/run.ts"
   },
   "dependencies": {
     "@freecorps/ember-values": "workspace:*",

@@ -46,6 +46,8 @@ jobs:
       types: ${{ steps.detect.outputs.types }}
       pack: ${{ steps.detect.outputs.pack }}
       test_runtime: ${{ steps.detect.outputs.test_runtime }}
+      # Same gate as the runtime suites (the model lives in packages/runtime); its own key for the Check job.
+      test_directory_model: ${{ steps.detect.outputs.test_runtime }}
       test_cli: ${{ steps.detect.outputs.test_cli }}
       test_auth: ${{ steps.detect.outputs.test_auth }}
       test_e2ee: ${{ steps.detect.outputs.test_e2ee }}
@@ -143,7 +145,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run --cwd packages/runtime test --shard=${{ matrix.shard }}/5
+      - run: bun run --cwd packages/runtime test:workerd --shard=${{ matrix.shard }}/5
+
+  # The shard catalog's model check (docs/design/catalog.md §12.1): Node, pure state machines, its own row.
+  test_directory_model:
+    name: test (directory-model)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_directory_model != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: bun run --cwd packages/runtime test:model
 
   test_cli:
     name: test (cli ${{ matrix.shard }}/3)
@@ -265,6 +279,7 @@ jobs:
         types,
         pack,
         test_runtime,
+        test_directory_model,
         test_cli,
         test_auth,
         test_e2ee,

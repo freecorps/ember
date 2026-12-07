@@ -6,6 +6,6 @@
     "lib": ["ES2023"],
     "types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types"]
   },
-  "include": ["src", "test", "vitest.config.ts"],
+  "include": ["src", "test", "vitest.config.ts", "vitest.model.config.ts"],
   "references": [{ "path": "../auth" }, { "path": "../values" }, { "path": "../server" }, { "path": "../rate-limit" }, { "path": "../workflows" }]
 }

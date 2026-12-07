@@ -1,5 +1,5 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 import { workerdSourceResolve } from "../../vitest.shared.mjs";
 
 export default defineConfig({
@@ -13,5 +13,6 @@ export default defineConfig({
       },
     }),
   ],
-  test: { testTimeout: 20_000, hookTimeout: 20_000, fileParallelism: false },
+  // test/directory-model is the Node model check (vitest.model.config.ts).
+  test: { testTimeout: 20_000, hookTimeout: 20_000, fileParallelism: false, exclude: [...configDefaults.exclude, "test/directory-model/**"] },
 });
