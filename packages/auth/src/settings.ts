@@ -233,7 +233,6 @@ export function makeVerifier(o: {
 /** `Cache-Control` of `<basePath>/jwks` answered by the Worker (keys rotate with a grace period of days). */
 export const JWKS_CACHE_CONTROL = "public, max-age=300";
 
-
 /** `GET <basePath>/jwks`: public keys, never behind the captcha gate. */
 export const isJwksRequest = (request: Request, route: string) => route === "/jwks" && request.method === "GET";
 
