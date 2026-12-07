@@ -185,10 +185,10 @@ function readRotation(sql: SqlLike): RotationRecord | null {
  * call with that id that finds a kid the record lacks (the rotation committed, whether or not its answer got out, the
  * object restarted or not) mints nothing and answers `replayed`; one that finds none (it stopped before its mint)
  * mints. The answer is always computed now, never a stored copy: a rotation without an id that ran in between (the
- * dashboard's) is in its `keys`. Ember never deletes `jwks` rows, and a kid that appeared after the record is this
- * rotation's or a later one's (Better Auth mints on its own only when no key is live, and every rotation retires the
- * live keys first), so no old key is left signing. Without an id, a rotation as before. The caller runs one call at a
- * time.
+ * dashboard's) is in its `keys`. Ember deletes only `jwks` rows past their grace period (`pruneJwks`), which never adds a
+ * kid, so a kid that appeared after the record is this rotation's or a later one's (Better Auth mints on its own only
+ * when no key is live, and every rotation retires the live keys first), and no old key is left signing. Without an id,
+ * a rotation as before. The caller runs one call at a time.
  */
 export async function rotateOnce(o: {
   sql: SqlLike;
@@ -236,6 +236,151 @@ export function jwksNames(options: BetterAuthOptions): JwksNames | null {
 const qi = (s: string) => `"${s.replaceAll('"', '""')}"`;
 
 export type JwkRow = { id: string; alg: string; privateKey: string };
+
+/** Better Auth's jwt plugin default `jwks.gracePeriod` (`plugins/jwt/index.mjs`): 30 days, in seconds. */
+const DEFAULT_JWKS_GRACE_SECONDS = 30 * 24 * 60 * 60;
+
+/**
+ * How long `/jwks` keeps publishing a key past its `expiresAt` (ms): the `jwks.gracePeriod` of the jwt plugin in
+ * `options` (Ember injects it without one: Better Auth's 30 days).
+ */
+export function jwksGraceMs(options: BetterAuthOptions): number {
+  const jwt = (options.plugins ?? []).find((p) => p.id === "jwt") as { options?: { jwks?: { gracePeriod?: unknown } } } | undefined;
+  const g = jwt?.options?.jwks?.gracePeriod;
+  return (typeof g === "number" && Number.isFinite(g) && g >= 0 ? g : DEFAULT_JWKS_GRACE_SECONDS) * 1000;
+}
+
+type KeyTimes = { id: string; alg: string | null; createdAt: number; expiresAt: number | null };
+
+/** Every row's id, alg and times, in the table's order (SQL: no row limit). A date Better Auth would not parse is NaN. */
+function keyTimes(sql: SqlLike, n: JwksNames): KeyTimes[] {
+  return sql
+    .exec(`SELECT ${qi(n.id)} AS id, ${n.alg ? qi(n.alg) : "NULL"} AS alg, ${qi(n.createdAt)} AS createdAt, ${n.expiresAt ? qi(n.expiresAt) : "NULL"} AS expiresAt FROM ${qi(n.table)}`)
+    .toArray()
+    .map((r) => ({
+      id: String(r.id),
+      alg: typeof r.alg === "string" ? r.alg : null,
+      createdAt: new Date(r.createdAt as string).getTime(),
+      expiresAt: r.expiresAt === null || r.expiresAt === undefined ? null : new Date(r.expiresAt as string).getTime(),
+    }));
+}
+
+/** A key Better Auth may sign with: no `expiresAt`, or one still ahead (`getLatestKeyByAlg`'s filter). */
+const isLive = (k: KeyTimes, now: number) => k.expiresAt === null || k.expiresAt > now;
+/** A key `/jwks` publishes: live, or expired less than the grace period ago (`getJwks`' filter). */
+const isPublished = (k: KeyTimes, graceMs: number, now: number) => k.expiresAt === null || k.expiresAt + graceMs > now;
+
+/** The kids `/jwks` publishes at `now`, read with SQL (no row limit). */
+export function publishedKids(sql: SqlLike, n: JwksNames, graceMs: number, now = Date.now()): string[] {
+  return keyTimes(sql, n)
+    .filter((k) => isPublished(k, graceMs, now))
+    .map((k) => k.id);
+}
+
+/**
+ * The kids the table publishes at `now` that a JWKS answer lacks (#298): `rotateJwks` refuses to answer an incomplete
+ * set, which the CLI would copy into `EMBER_AUTH_JWKS`. Read after the answer: the set only shrinks with time, and
+ * Better Auth mints nothing while a key is live, so a complete answer never lacks one.
+ */
+export function missingKids(answer: JSONWebKeySet, sql: SqlLike, n: JwksNames, graceMs: number, now = Date.now()): string[] {
+  const have = new Set(answer.keys.map((k) => k.kid));
+  return publishedKids(sql, n, graceMs, now).filter((kid) => !have.has(kid));
+}
+
+/** What a `jwks` maintenance pass did (`pruneJwks`, `retireJwks`, `maintainJwks`). */
+export type JwksMaintenance = { pruned: number; retired: number; error?: string };
+
+/** Deletes the given rows, one statement each (a DO statement binds at most 100 parameters). */
+function deleteRows(sql: SqlLike, n: JwksNames, ids: string[]): void {
+  for (const id of ids) sql.exec(`DELETE FROM ${qi(n.table)} WHERE ${qi(n.id)} = ?`, id);
+}
+
+/** Sets `expiresAt = now` on the given rows (an ISO string, as Ember's adapter stores a Date). */
+function retireRows(sql: SqlLike, n: JwksNames, ids: string[], now: number): void {
+  if (!n.expiresAt) return;
+  const at = new Date(now).toISOString();
+  for (const id of ids) sql.exec(`UPDATE ${qi(n.table)} SET ${qi(n.expiresAt)} = ? WHERE ${qi(n.id)} = ?`, at, id);
+}
+
+/**
+ * Deletes the rows `/jwks` no longer publishes (#298): expired more than `graceMs` ago. Such a key signs nothing and
+ * verifies nothing a verifier would accept from `/jwks`, so the table stays at the keys of the last grace period.
+ * Writes nothing when there is none. The caller runs it in a transaction.
+ */
+export function pruneJwks(sql: SqlLike, n: JwksNames, graceMs: number, now = Date.now()): number {
+  const gone = keyTimes(sql, n)
+    .filter((k) => k.expiresAt !== null && !Number.isNaN(k.expiresAt) && k.expiresAt + graceMs <= now)
+    .map((k) => k.id);
+  deleteRows(sql, n, gone);
+  return gone.length;
+}
+
+/**
+ * Retires live keys (`expiresAt = now`; still published for the grace period): every one (`all`, a rotation), or all
+ * but the newest of each algorithm (a row without `alg` counts as `EdDSA`, Ember's only one), which a table normally
+ * never has: one Better Auth minted while its truncated read missed the live key (#298), or two mints racing when none
+ * was live. The key it signs with (`newestLiveJwk`) stays. Writes nothing when there is none.
+ */
+export function retireJwks(sql: SqlLike, n: JwksNames, o: { all: boolean; now?: number }): number {
+  const now = o.now ?? Date.now();
+  const live = keyTimes(sql, n).filter((k) => isLive(k, now));
+  let ids: string[];
+  if (o.all) ids = live.map((k) => k.id);
+  else {
+    // Newest first, as `newestLiveJwk` sorts (a stable sort: ties keep the table's order).
+    const newest = new Set<string>();
+    const kept = new Set<string>();
+    for (const k of [...live].sort((a, b) => b.createdAt - a.createdAt)) {
+      const alg = k.alg ?? "EdDSA";
+      if (!kept.has(alg)) {
+        kept.add(alg);
+        newest.add(k.id);
+      }
+    }
+    ids = live.filter((k) => !newest.has(k.id)).map((k) => k.id);
+  }
+  retireRows(sql, n, ids, now);
+  return ids.length;
+}
+
+/**
+ * The boot's pass over `jwks` (#298): surplus live keys retired, rows past the grace period deleted, in one transaction
+ * (`transaction`, the DO's `transactionSync`). A deployment left with more than 100 keys by the truncated reads comes
+ * back to one live key and the last grace period's keys. Never throws: a failure is answered for the caller to log,
+ * and the table is as it was.
+ */
+export function maintainJwks(o: { sql: SqlLike; n: JwksNames | null; graceMs: number; transaction: (fn: () => void) => void; now?: number }): JwksMaintenance {
+  const r: JwksMaintenance = { pruned: 0, retired: 0 };
+  if (!o.n) return r;
+  const n = o.n;
+  const now = o.now ?? Date.now();
+  try {
+    o.transaction(() => {
+      r.retired = retireJwks(o.sql, n, { all: false, now });
+      r.pruned = pruneJwks(o.sql, n, o.graceMs, now);
+    });
+    return r;
+  } catch (e) {
+    return { pruned: 0, retired: 0, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * A JWT key rotation's writes (§4.3, `Auth.rotateJwks`): every live key retired (Better Auth stops signing with it and
+ * `/jwks` publishes it for the grace period, so tokens already issued keep verifying) and the rows past the grace period
+ * deleted, in one transaction; then one JWT signed through Better Auth (`mint`), which mints the new key under the
+ * newest secret generation. Answers how many rows were pruned.
+ */
+export async function rotateJwkRows(o: { sql: SqlLike; n: JwksNames; graceMs: number; transaction: (fn: () => void) => void; mint: () => Promise<unknown>; now?: number }): Promise<JwksMaintenance> {
+  const now = o.now ?? Date.now();
+  const r: JwksMaintenance = { pruned: 0, retired: 0 };
+  o.transaction(() => {
+    r.retired = retireJwks(o.sql, o.n, { all: true, now });
+    r.pruned = pruneJwks(o.sql, o.n, o.graceMs, now);
+  });
+  await o.mint();
+  return r;
+}
 
 /**
  * The key Better Auth's `resolveSigningKey` signs with when no override is given (`sign.mjs`): the newest live key of

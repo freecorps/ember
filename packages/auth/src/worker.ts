@@ -35,11 +35,15 @@ import {
 import {
   allKids,
   GrantKeyUnreadable,
+  jwksGraceMs,
   jwksNames,
   keyStatus,
   loadSigningKey,
+  maintainJwks,
+  missingKids,
   RefreshDisabled,
   rewrapKeys,
+  rotateJwkRows,
   rotateOnce,
   secretConfigOf,
   type AuthKeyStatus,
@@ -413,6 +417,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
       await this.migrate();
+      // #298: surplus live JWT keys retired and keys past `/jwks`' grace period deleted, before anything reads the table.
+      const kept = maintainJwks({ sql: this.ctx.storage.sql, n: jwksNames(this.options), graceMs: jwksGraceMs(this.options), transaction: (fn) => this.ctx.storage.transactionSync(fn) });
+      if (kept.error !== undefined) console.error(`ember: auth jwks maintenance (boot) failed: ${kept.error}`);
       // The boot does not initialize Better Auth: the secret config is recomputed with Better Auth's rules, inside the
       // re-wrap's try (a malformed `BETTER_AUTH_SECRETS` is logged and the re-wrap skipped, never a failed boot).
       await this.#rewrapKeys("boot", () => secretConfigOf(this.options));
@@ -435,7 +442,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /**
      * Key rotation: every live signing key gets `expiresAt = now` (Better Auth stops signing with it but keeps
      * publishing it in /jwks for `jwks.gracePeriod`, 30 days by default, so tokens already issued — 5 min TTL —
-     * keep verifying), then one JWT is signed, which mints the new key (encrypted with the current secret).
+     * keep verifying) and the keys past that grace period are deleted (#298), then one JWT is signed, which mints the
+     * new key (encrypted with the current secret).
      */
     async rotateJwks(o: { rotationId?: string } = {}): Promise<RotatedJwks> {
       const id = typeof o?.rotationId === "string" ? o.rotationId : undefined;
@@ -459,6 +467,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const ctx = await this.auth.$context;
       const sql = this.ctx.storage.sql;
       const n = jwksNames(this.options);
+      const graceMs = jwksGraceMs(this.options);
       const c = ctx.secretConfig as SecretConfig;
       return rotateOnce({
         sql,
@@ -466,16 +475,21 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         kids: () => (n ? allKids(sql, n) : []),
         rotate: async () => {
           if (rotationDelay) await new Promise((r) => setTimeout(r, rotationDelay));
-          const now = new Date();
-          const keys = (await ctx.adapter.findMany({ model: "jwks" })) as Array<{ id: string; expiresAt?: Date | string | null }>;
-          for (const k of keys) {
-            const exp = k.expiresAt ? new Date(k.expiresAt).getTime() : Infinity;
-            if (exp > now.getTime()) await ctx.adapter.update({ model: "jwks", where: [{ field: "id", value: k.id }], update: { expiresAt: now } });
-          }
-          await this.auth.api.signJWT!({ body: { payload: { sub: "ember:key-rotation" } } });
+          if (!n) throw new Error("auth: no jwks table");
+          // SQL, not `ctx.adapter.findMany` (#298): every live key, however many rows the table holds.
+          await rotateJwkRows({
+            sql,
+            n,
+            graceMs,
+            transaction: (fn) => this.ctx.storage.transactionSync(fn),
+            mint: () => this.auth.api.signJWT!({ body: { payload: { sub: "ember:key-rotation" } } }),
+          });
         },
         answer: async () => {
           const jwks = await this.getJwks();
+          // The CLI copies `keys` into EMBER_AUTH_JWKS: an answer lacking a key the table publishes is refused (#298).
+          const missing = n ? missingKids(jwks, sql, n, graceMs) : [];
+          if (missing.length) throw new Error(`auth: the JWKS lacks ${missing.length} published key(s) of the jwks table (${missing.slice(0, 3).join(", ")}${missing.length > 3 ? ", ..." : ""}); not answered`);
           // D-b12 step 2: the new JWT key is minted under the newest generation; the grant key follows it here too.
           await this.#rewrapKeys("rotation", c);
           const { wrappedUnder } = await keyStatus(sql, n, c);

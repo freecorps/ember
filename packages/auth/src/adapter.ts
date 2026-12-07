@@ -14,6 +14,7 @@ import { createAdapterFactory, type DBAdapterDebugLogOption } from "@better-auth
 import type { CleanedWhere, JoinConfig } from "@better-auth/core/db/adapter";
 import type { BetterAuthOptions } from "better-auth";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
+import { tableSpecs } from "./ddl.ts";
 
 export type SqlValue = string | number | null | ArrayBuffer;
 export type ExecResult = {
@@ -59,6 +60,33 @@ export type DOSqliteAdapterConfig = {
   debugLogs?: DBAdapterDebugLogOption;
 };
 
+/**
+ * Models whose `findMany` without a `limit` reads every row (#298). Better Auth's adapter factory gives such a read
+ * `advanced.database.defaultFindManyLimit ?? 100`, one setting for every model. Its jwt plugin reads the whole `jwks`
+ * table that way (`getAllKeys`: `/jwks` and JWT verification; `getLatestKey`, `getLatestKeyByAlg`: signing) and sorts
+ * the rows itself: past 100 keys it misses the newest one, so `/jwks` stops publishing it and every signature mints
+ * another key. The table stays small (the Auth DO prunes keys past their grace period, `refresh/keys.ts`), and
+ * Ember's own key reads are SQL with no limit, so both see the same rows. Every other model keeps Better Auth's limit.
+ */
+const WHOLE_TABLE_MODELS = ["jwks"];
+/** The `limit` that reads every row (the SQL gets no `LIMIT`). */
+const ALL_ROWS = Number.MAX_SAFE_INTEGER;
+
+/**
+ * `findMany` on a `WHOLE_TABLE_MODELS` model with no `limit` gets `ALL_ROWS`, before the factory would apply its
+ * default. Patched on the factory's own object: its `transaction` without an implementation (`createAsIsTransaction`)
+ * hands that same object to the callback, so a read inside a transaction is covered too.
+ */
+function wholeTableReads(adapter: DBAdapter<BetterAuthOptions>, options: BetterAuthOptions): DBAdapter<BetterAuthOptions> {
+  // The factory resolves a model by its schema key or its table name (`getDefaultModelName`): both are matched.
+  const names = new Set<string>(WHOLE_TABLE_MODELS);
+  for (const t of tableSpecs(options)) if (WHOLE_TABLE_MODELS.includes(t.key)) names.add(t.name);
+  const findMany = adapter.findMany.bind(adapter);
+  type FindMany = DBAdapter<BetterAuthOptions>["findMany"];
+  adapter.findMany = ((args: Parameters<FindMany>[0]) => findMany(args.limit === undefined && names.has(args.model) ? { ...args, limit: ALL_ROWS } : args)) as FindMany;
+  return adapter;
+}
+
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 
 const toSqlValue = (v: unknown): SqlValue => {
@@ -84,8 +112,8 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
     return adapter;
   };
 
-  const build = (exec: SqlExecutor, inTransaction: boolean): ((o: BetterAuthOptions) => DBAdapter<BetterAuthOptions>) =>
-    createAdapterFactory({
+  const build = (exec: SqlExecutor, inTransaction: boolean): ((o: BetterAuthOptions) => DBAdapter<BetterAuthOptions>) => {
+    const factory = createAdapterFactory({
       config: {
         adapterId: "do-sqlite",
         adapterName: "Durable Object SQLite",
@@ -247,7 +275,8 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             if (!rows[0]) return null;
             return (await applyJoins(rows, join))[0] as any;
           },
-          async findMany({ model, modelKey = model, where, limit, select, sortBy, offset, join }) {
+          async findMany({ model, modelKey = model, where, limit: given, select, sortBy, offset, join }) {
+            const limit = given === ALL_ROWS ? undefined : given;
             const w = whereSql(modelKey, where);
             let sql = `SELECT ${selectList(modelKey, select)} FROM ${q(model)}${w.sql}`;
             const params = [...w.params];
@@ -339,6 +368,8 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         };
       },
     });
+    return (o) => wholeTableReads(factory(o), o);
+  };
 
   const creator = build(executor, false);
   return (options: BetterAuthOptions) => {
