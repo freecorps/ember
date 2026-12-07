@@ -23,7 +23,7 @@ describe("ci-changes", () => {
 
   test("the directory model check runs on its own paths, not on the runtime gate (#218, D-25)", () => {
     // Runtime code the models do not describe, or a runtime dependency: the runtime suites, not the model.
-    for (const files of [["packages/runtime/src/shard.ts"], ["packages/server/src/limits.ts"], ["packages/runtime/test/directory.test.ts"]]) {
+    for (const files of [["packages/runtime/src/stubs.ts"], ["packages/server/src/limits.ts"], ["packages/runtime/test/directory.test.ts"]]) {
       const r = detectChanges(files, workspaces);
       expect(r.test_runtime).toBe(true);
       expect(r.test_directory_model).toBe(false);
@@ -36,6 +36,8 @@ describe("ci-changes", () => {
       "packages/runtime/package.json",
       "packages/runtime/src/directory.ts",
       "packages/server/src/directory.ts",
+      "packages/runtime/src/shard.ts",
+      "packages/runtime/src/replicated.ts",
     ]) {
       expect(detectChanges([f], workspaces).test_directory_model, f).toBe(true);
     }

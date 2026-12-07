@@ -65,17 +65,22 @@ const TEST_READS = {
 /**
  * The shard catalog's model check (#218, docs/design/catalog.md §12.1; `bun run --cwd packages/runtime test:model`)
  * runs on its own paths only, not on the runtime's gate: the models import none of the runtime's code, so they need
- * re-checking when the checker or a model changes, or a file whose protocol a model describes. Each later slice adds
- * the protocol files of the sub-model it extends (slice 4a1: the registration gate and its backoff). The workflows are
- * listed for completeness: a change under .github/ is global and runs everything anyway.
+ * re-checking when the checker or a model changes, or a file whose protocol a model describes (§12.1's per-PR rule).
+ * Each later slice adds the protocol files of the sub-model it extends. The seeded bugs run with the model, since they
+ * test only the model (a stated deviation from §12.1, which lists them per PR unconditionally, D-25). The workflows
+ * are listed for completeness: a change under .github/ is global and runs everything anyway.
  */
 export const MODEL_PATHS = [
   /^packages\/runtime\/test\/directory-model\//,
   /^packages\/runtime\/vitest\.model\.config\.ts$/,
   /^packages\/runtime\/package\.json$/,
-  // The protocol files A1a describes so far: the directory objects and the pure core (route, layout, protocol).
+  // The protocol files A1a describes so far: the directory objects and the pure core (route, layout, protocol), and
+  // today's `global` path it models: the registration gate and `registerShard` (shard.ts), `global:main`'s legacy write
+  // with its `global`-mode ack (replicated.ts).
   /^packages\/runtime\/src\/directory\.ts$/,
   /^packages\/server\/src\/directory\.ts$/,
+  /^packages\/runtime\/src\/shard\.ts$/,
+  /^packages\/runtime\/src\/replicated\.ts$/,
   /^\.github\/workflows\/(ci|model-check)\.yml$/,
 ];
 
