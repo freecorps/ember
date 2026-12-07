@@ -56,6 +56,7 @@ import {
   type SecretConfig,
 } from "../../src/refresh/keys.ts";
 import { importSigningKey, mintJwt, mintPayload, SigningKeyImports } from "../../src/refresh/mint.ts";
+import { FEED_TABLE, feedDDL, installFeed } from "../../src/refresh/feed.ts";
 import { jwtTtlSeconds, staticIssuer } from "../../src/settings.ts";
 
 const ORIGIN = "https://app.example";
@@ -1310,6 +1311,58 @@ describe("#298: more than 100 jwks rows", () => {
     // The triggers are on jwks: the next rotation's retirement fires one.
     await d.rotate();
     expect(d.store.sql.exec(`SELECT "k" FROM "feed"`).toArray()).toEqual([{ k: `k:${signing}` }]);
+  });
+
+  /** The real feed (#217 b2, `refresh/feed.ts`) installed on this database, and the rows it holds. */
+  const withFeed = (d: DO) => {
+    d.store.transactionSync(() => installFeed(d.store.sql, feedDDL(d.options, {}), true));
+    return () => d.store.sql.exec(`SELECT "k" FROM "${FEED_TABLE}" ORDER BY seq`).toArray().map((r) => String(r.k));
+  };
+
+  it("b2's feed triggers on jwks: #298's recovery and drain write no feed row; the triggers fire on jwks afterwards", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const bearer = await d.signUp("feed-recovery@example.com", "Feed");
+    const old = before298(d);
+    for (let i = 0; i < 101; i++) await old.rotate();
+    for (let i = 0; i < 3; i++) await old.token(bearer);
+    const feed = withFeed(d);
+    const triggers = () => d.store.sql.exec(`SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE '_ember_feed_jwks%' ORDER BY name`).toArray();
+    const before = triggers();
+    expect(before.map((t) => t.name)).toEqual(["_ember_feed_jwks_del", "_ember_feed_jwks_upd"]);
+    const signing = newestLiveJwk(d.store.sql, d.n!)!.id;
+    const r = pass(d);
+    expect(r.recovered).toEqual({ kept: 101, unpublished: 3 });
+    expect(r.drained).toBe(104);
+    expect(triggers()).toEqual(before);
+    // Neither the copy nor the drain's deletes wrote a row.
+    expect(feed()).toEqual([]);
+    await d.rotate();
+    expect(feed()).toEqual([`k:${signing}`]);
+  });
+
+  it("b2's feed triggers on jwks: a retirement writes k:, a deletion past the grace period kx:, a re-wrap nothing (§3.1)", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    await d.token(await d.signUp("feed-rows@example.com", "Feed"));
+    const feed = withFeed(d);
+    const first = newestLiveJwk(d.store.sql, d.n!)!.id;
+    // Two live keys (two mints racing): the boot's maintenance retires the older: one k: row.
+    const second = "racing-key";
+    d.store.sql.exec(`INSERT INTO "jwks" ("id", "publicKey", "privateKey", "createdAt") SELECT ?, "publicKey", "privateKey", ? FROM "jwks" WHERE "id" = ?`, second, new Date(Date.now() + 1000).toISOString(), first);
+    expect(pass(d).retired).toBe(1);
+    expect(feed()).toEqual([`k:${first}`]);
+    // A rotation retires the live key (k:), then the key past its grace period goes at the next pass (kx:).
+    await d.rotate();
+    expect(feed()).toEqual([`k:${first}`, `k:${second}`]);
+    d.store.sql.exec(`UPDATE "jwks" SET "expiresAt" = ? WHERE "id" = ?`, new Date(Date.now() - d.graceMs - 1000).toISOString(), first);
+    expect(feed()).toHaveLength(3);
+    expect(pass(d).pruned).toBe(1);
+    expect(feed().slice(3)).toEqual([`kx:${first}`]);
+    // D-b12's re-wrap of the newest key (an older generation bound before) changes privateKey only: no row.
+    const rows = feed().length;
+    const d2 = authDO({ secrets: rotated(1, 2), db: d.store, transactions: false });
+    const plan = await d2.boot();
+    expect(plan.jwk).toBeDefined();
+    expect(feed()).toHaveLength(rows);
   });
 
   it("a table that never passed 100 rows: the first boot writes its one meta row, moves nothing; later boots write nothing", async () => {

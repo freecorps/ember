@@ -3,6 +3,7 @@
 import { env } from "cloudflare:workers";
 import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
 import createEngine from "@freecorps/ember-server";
+import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
 import { emberAuth } from "../../src/worker.ts";
 import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN } from "./auth.config.ts";
 import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./fakes.ts";
@@ -19,7 +20,8 @@ for (const c of [GENERIC_OIDC, GENERIC_OAUTH2]) idp.clients.set(c.clientId, c.cl
 
 export const SHARD = "global:main";
 const outbox = authOutbox({ shard: SHARD, fn: "users:sync", journalGraceMs: 500, backoffBaseMs: 20, backoffMaxMs: 100 });
-export const auth = emberAuth(authConfig, { project: "plug", strictHashing: true, apiKeys: true, onUserChange: outbox.onUserChange });
+// The feed (#217 b2) on, behind the internal test flag: `feed.test.ts` runs the plugins' rows of §3.1's table.
+export const auth = emberAuth(authConfig, withInternalRefreshForTests({ project: "plug", strictHashing: true, apiKeys: true, onUserChange: outbox.onUserChange }));
 export const Auth = outbox.wrap(auth.Auth);
 
 const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth, createEngine });

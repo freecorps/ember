@@ -1,0 +1,514 @@
+/**
+ * The invalidation feed on the Auth DO (docs/design/auth-refresh.md §3, slice b2): the table and the triggers that write
+ * it in the same transaction as every change a grant depends on (§3.1), the safe point (§3.2), the epoch and its real
+ * gaps, who serves the mode (D-b8), the claims version record (§2.6, D-b10, D-b19, D-b21), pages and their MACs, the
+ * in-memory index of hashed rows, and the exact-page prune that never deletes `page(head)` (§3.3, D-b16). The spill
+ * (folding, the cap trigger, the filter) is slice b3's.
+ *
+ * No Cloudflare API: the DO hands its `ctx.storage.sql` (Node tests: `node:sqlite`).
+ */
+import type { BetterAuthOptions } from "better-auth";
+import { tableSpecs, type SqlLike, type TableSpec } from "../ddl.ts";
+
+/** The feed table (§3.1). */
+export const FEED_TABLE = "_ember_auth_invalidations";
+/**
+ * The coverage version of the triggers this code writes (§3.2). A boot that finds another one, in either direction, is
+ * a real gap (new epoch). Raise it only with a fix to what the triggers cover (release-noted: every grant renews once).
+ */
+export const FEED_COVERAGE = 1;
+/** Sequence numbers per page (§3.3). */
+export const PAGE_SIZE = 4096;
+/** Pages one `invalidations({ from })` answer carries at most (§3.3). */
+export const MAX_PAGES = 8;
+/** Bytes per row on the wire: `seq − PAGE_SIZE·n` as a big-endian u16, then `Kf(k)[0..12]` (§3.3). */
+export const ROW_BYTES = 14;
+/** At most one prune per this many ms, inside `invalidations()` (§3.3: not in an alarm, which the outbox owns). */
+export const PRUNE_EVERY_MS = 60_000;
+
+const META = `"_ember_auth_meta"`;
+export const EPOCH_META = "feed_epoch";
+export const COVERAGE_META = "feed_cov";
+export const FLOOR_META = "feed_floor";
+export const CLAIMS_VERSION_META = "claims_version";
+/** Feed triggers share this prefix; the boot drops any of them it does not create (a column list changed, a model gone). */
+const TRIGGER_PREFIX = "_ember_feed_";
+/** `session(expiresAt)`, for the bounded live count of `claimsRollout: "auto"` (§2.6, D-b21). Created with the feed. */
+export const SESSION_EXPIRY_INDEX = "_ember_feed_session_expiresAt_idx";
+/** Slice b3's spill tables: a mode-off boot drops them with the feed already (D-b8). */
+const SPILL_TABLES = ["_ember_auth_feed_spill", "_ember_auth_feed_folded"];
+
+const q = (s: string) => `"${s.replaceAll('"', '""')}"`;
+const one = (sql: SqlLike, query: string, ...p: unknown[]) => sql.exec(query, ...p).toArray()[0];
+/** DO time in ms, as the user journal's triggers compute it. */
+const SQL_NOW = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+
+/** What the feed needs from the refresh settings (b2: the internal test flag; b5: `ember.refresh`). */
+export interface FeedSettings {
+  /** `claimsVersion` as the pages carry it (D-b10). */
+  claimsVersion: string;
+  /** `claimsRollout` in ms, or `"auto"` (D-b19). */
+  claimsRollout: number | "auto";
+  reconfirmAfterMs: number;
+  feedRetentionMs: number;
+  /** Columns no claim reads (§2.6), by field or column name: they leave the triggers' column lists. */
+  ignoreColumns: { user?: readonly string[]; session?: readonly string[] };
+}
+
+/** `_ember_auth_meta('claims_version')` (§2.6): the current version, the two before it, and their rollouts. */
+export interface ClaimsVersionRecord {
+  cv: string;
+  cvAt: number;
+  /** The current rollout's window in ms; null: unbounded, no turns (the live count reached its limit). */
+  cvW: number | null;
+  cv1: string | null;
+  cvAt1: number | null;
+  cvW1: number | null;
+  cv2: string | null;
+}
+
+/** One page answer (§3.3, §11 row 7). Internal. */
+export interface AuthFeedPage {
+  /** Feed epoch, base64url of 16 random bytes. */
+  ep: string;
+  /** The grant key's `kid`: `rows` and `mac` are under its `Kf`. */
+  kid: string;
+  /** Page number: `seq ∈ [PAGE_SIZE·n, PAGE_SIZE·(n+1))`. */
+  n: number;
+  /** The safe head has passed the page's end: no row can still land in it. */
+  closed: boolean;
+  /** The safe point of the whole answer: no row at or below `head` can still commit, every row above it commits at or after `at` (DO ms). */
+  head: number;
+  at: number;
+  /** First `seq` of the oldest exact page. */
+  floor: number;
+  /** The spill's range; null until slice b3. */
+  spill: { from: number; to: number } | null;
+  cv: string;
+  cvAt: number;
+  cvW: number | null;
+  cv1: string | null;
+  cvAt1: number | null;
+  cvW1: number | null;
+  cv2: string | null;
+  /** base64url of the page's rows at or below `head`, `ROW_BYTES` each, in `seq` order. */
+  rows: string;
+  /** base64url HMAC-SHA256(`Kf`, `pageMacInput`). */
+  mac: string;
+}
+
+/** The spill filter's answer (§11 row 7; slice b3). Internal. */
+export interface AuthFeedSpill {
+  ep: string;
+  kid: string;
+  from: number;
+  to: number;
+  bits: string;
+  mac: string;
+}
+
+export const pageOf = (seq: number) => Math.floor(seq / PAGE_SIZE);
+
+// ---------------------------------------------------------------------------------------------------------------------
+// DDL (§3.1)
+
+/** The feed's DDL for these options: the statements that create it, and each trigger's exact SQL by name. */
+export interface FeedDDL {
+  create: string[];
+  triggers: Map<string, string>;
+}
+
+function names(t: TableSpec, wanted: readonly string[], what: string): Set<string> {
+  const out = new Set<string>();
+  for (const w of wanted) {
+    const c = t.columns.find((x) => x.field === w || x.name === w);
+    if (!c) throw new Error(`auth: refresh ignoreColumns.${what}: ${JSON.stringify(w)} is not a column of ${t.name}`);
+    if (["id", "token", "userId", "expiresAt"].includes(c.field)) throw new Error(`auth: refresh ignoreColumns.${what}: ${c.field} cannot be ignored`);
+    out.add(c.name);
+  }
+  return out;
+}
+
+/**
+ * Tables, index and triggers of §3.1, column lists generated from `tableSpecs` minus `ignoreColumns`:
+ * - `session` DELETE → `s:<OLD.id>`; UPDATE of any column other than `expiresAt`, `updatedAt` and the ignored ones, or a
+ *   shortened `expiresAt` (`julianday`, so the text format does not matter) → `s:<NEW.id>`. INSERT writes nothing.
+ * - `user` UPDATE of any column other than `updatedAt` and the ignored ones; DELETE → `u:<id>`.
+ * - `jwks` UPDATE of `expiresAt` (a retirement; a re-wrap of `privateKey` writes nothing, D-b12) → `k:<id>`; DELETE → `kx:<id>`.
+ */
+export function feedDDL(options: BetterAuthOptions, ignore: FeedSettings["ignoreColumns"]): FeedDDL {
+  const specs = tableSpecs(options);
+  const t = (key: string) => specs.find((s) => s.key === key);
+  const col = (s: TableSpec, field: string) => s.columns.find((c) => c.field === field)?.name;
+  const insert = (key: string) => `INSERT INTO ${q(FEED_TABLE)} (k, at) VALUES (${key}, ${SQL_NOW})`;
+  const triggers = new Map<string, string>();
+  const trigger = (name: string, when: string, table: string, cond: string | null, body: string) =>
+    triggers.set(TRIGGER_PREFIX + name, `CREATE TRIGGER ${q(TRIGGER_PREFIX + name)} ${when} ON ${q(table)}${cond ? ` WHEN ${cond}` : ""} BEGIN ${body}; END`);
+  const changed = (s: TableSpec, skip: Set<string>) => s.columns.filter((c) => !skip.has(c.name)).map((c) => `OLD.${q(c.name)} IS NOT NEW.${q(c.name)}`);
+  const create = [`CREATE TABLE IF NOT EXISTS ${q(FEED_TABLE)} (seq INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT NOT NULL, at INTEGER NOT NULL)`];
+
+  const session = t("session");
+  if (!session) throw new Error("auth: no session table");
+  const sid = q(col(session, "id")!);
+  const exp = col(session, "expiresAt");
+  if (!exp) throw new Error("auth: the session table has no expiresAt column");
+  const sSkip = names(session, ignore.session ?? [], "session");
+  sSkip.add(exp);
+  const sUpdated = col(session, "updatedAt");
+  if (sUpdated) sSkip.add(sUpdated);
+  const shortened = `julianday(NEW.${q(exp)}) < julianday(OLD.${q(exp)})`;
+  trigger("session_del", "AFTER DELETE", session.name, null, insert(`'s:' || OLD.${sid}`));
+  trigger("session_upd", "AFTER UPDATE", session.name, [...changed(session, sSkip), shortened].join(" OR "), insert(`'s:' || NEW.${sid}`));
+  create.push(`CREATE INDEX IF NOT EXISTS ${q(SESSION_EXPIRY_INDEX)} ON ${q(session.name)} (${q(exp)})`);
+
+  const user = t("user");
+  if (!user) throw new Error("auth: no user table");
+  const uSkip = names(user, ignore.user ?? [], "user");
+  const uUpdated = col(user, "updatedAt");
+  if (uUpdated) uSkip.add(uUpdated);
+  const uid = q(col(user, "id")!);
+  const uChanged = changed(user, uSkip);
+  if (uChanged.length) trigger("user_upd", "AFTER UPDATE", user.name, uChanged.join(" OR "), insert(`'u:' || NEW.${uid}`));
+  trigger("user_del", "AFTER DELETE", user.name, null, insert(`'u:' || OLD.${uid}`));
+
+  const jwks = t("jwks");
+  if (jwks) {
+    const kid = q(col(jwks, "id")!);
+    const jExp = col(jwks, "expiresAt");
+    if (jExp) trigger("jwks_upd", "AFTER UPDATE", jwks.name, `OLD.${q(jExp)} IS NOT NEW.${q(jExp)}`, insert(`'k:' || NEW.${kid}`));
+    trigger("jwks_del", "AFTER DELETE", jwks.name, null, insert(`'kx:' || OLD.${kid}`));
+  }
+  return { create, triggers };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Boot: real gaps, install, mode off (§3.2, D-b8)
+
+const metaExists = (sql: SqlLike) => !!one(sql, `SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_meta'`);
+const readMeta = (sql: SqlLike, key: string): string | null => {
+  const r = one(sql, `SELECT "value" FROM ${META} WHERE "key" = ?`, key);
+  return r ? String(r.value) : null;
+};
+const writeMeta = (sql: SqlLike, key: string, value: string) => sql.exec(`INSERT OR REPLACE INTO ${META} ("key", "value") VALUES (?, ?)`, key, value);
+/** The feed triggers in the database, by name: their SQL. */
+const feedTriggers = (sql: SqlLike) =>
+  new Map(
+    sql
+      .exec(`SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND substr(name, 1, ?) = ?`, TRIGGER_PREFIX.length, TRIGGER_PREFIX)
+      .toArray()
+      .map((r) => [String(r.name), String(r.sql)] as const),
+  );
+const tableExists = (sql: SqlLike, name: string) => !!one(sql, `SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`, name);
+
+/**
+ * A real gap (§3.2), read at the start of boot, before `migrate()`: the epoch missing, the table or a feed trigger
+ * missing, or a coverage version different from `FEED_COVERAGE` (in either direction). A table `migrate()` rebuilds
+ * later in the same boot drops its triggers without a gap: they are re-created before any event.
+ */
+export function feedGap(sql: SqlLike, ddl: FeedDDL): boolean {
+  if (!metaExists(sql) || readMeta(sql, EPOCH_META) === null || readMeta(sql, COVERAGE_META) !== String(FEED_COVERAGE)) return true;
+  if (!tableExists(sql, FEED_TABLE)) return true;
+  const have = feedTriggers(sql);
+  return [...ddl.triggers.keys()].some((name) => !have.has(name));
+}
+
+/** Whether the feed in the database is exactly what `ddl` creates (same trigger SQL, no other feed trigger, the index there). */
+export function feedCurrent(sql: SqlLike, ddl: FeedDDL): boolean {
+  const have = feedTriggers(sql);
+  if (have.size !== ddl.triggers.size) return false;
+  for (const [name, stmt] of ddl.triggers) if (have.get(name) !== stmt) return false;
+  return !!one(sql, `SELECT 1 AS x FROM sqlite_master WHERE type = 'index' AND name = ?`, SESSION_EXPIRY_INDEX);
+}
+
+const b64url = (bytes: Uint8Array) => {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+};
+
+/**
+ * Creates (or re-creates) the feed; the caller runs it in one `transactionSync`, so no write escapes between a trigger's
+ * DROP and its CREATE. On a real gap (`gap`), a fresh table (a new `seq` space), a new epoch and floor 0; otherwise the
+ * epoch is kept, whatever changed in the trigger bodies (D-b9). Every (re)create writes this code's `FEED_COVERAGE`.
+ * Answers the epoch.
+ */
+export function installFeed(sql: SqlLike, ddl: FeedDDL, gap: boolean): { epoch: string; created: boolean } {
+  for (const name of feedTriggers(sql).keys()) sql.exec(`DROP TRIGGER IF EXISTS ${q(name)}`);
+  if (gap) sql.exec(`DROP TABLE IF EXISTS ${q(FEED_TABLE)}`);
+  for (const stmt of ddl.create) sql.exec(stmt);
+  for (const stmt of ddl.triggers.values()) sql.exec(stmt);
+  let epoch = gap ? null : readMeta(sql, EPOCH_META);
+  if (epoch === null) {
+    epoch = b64url(crypto.getRandomValues(new Uint8Array(16)));
+    writeMeta(sql, EPOCH_META, epoch);
+    writeMeta(sql, FLOOR_META, "0");
+  }
+  if (readMeta(sql, COVERAGE_META) !== String(FEED_COVERAGE)) writeMeta(sql, COVERAGE_META, String(FEED_COVERAGE));
+  return { epoch, created: gap };
+}
+
+/**
+ * A boot with the mode off (D-b8): one read; when it finds any part of the feed, the triggers, the table, the spill,
+ * the index and the epoch go in one transaction (`transaction`). The grant key and the claims version record stay.
+ * Answers whether it dropped anything.
+ */
+export function dropFeed(sql: SqlLike, transaction: (fn: () => void) => void): boolean {
+  const found = sql
+    .exec(
+      `SELECT type, name FROM sqlite_master WHERE (type = 'trigger' AND substr(name, 1, ?) = ?) OR name IN (SELECT value FROM json_each(?)) ` +
+        `UNION ALL SELECT 'meta', "key" FROM ${META} WHERE "key" IN (?, ?, ?)`,
+      TRIGGER_PREFIX.length,
+      TRIGGER_PREFIX,
+      JSON.stringify([FEED_TABLE, SESSION_EXPIRY_INDEX, ...SPILL_TABLES]),
+      EPOCH_META,
+      COVERAGE_META,
+      FLOOR_META,
+    )
+    .toArray();
+  if (!found.length) return false;
+  transaction(() => {
+    for (const r of found) if (r.type === "trigger") sql.exec(`DROP TRIGGER IF EXISTS ${q(String(r.name))}`);
+    for (const t of [FEED_TABLE, ...SPILL_TABLES]) sql.exec(`DROP TABLE IF EXISTS ${q(t)}`);
+    sql.exec(`DROP INDEX IF EXISTS ${q(SESSION_EXPIRY_INDEX)}`);
+    sql.exec(`DELETE FROM ${META} WHERE "key" IN (?, ?, ?)`, EPOCH_META, COVERAGE_META, FLOOR_META);
+  });
+  return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Safe point (§3.2, D-b7)
+
+/** The last allocated `seq` (`sqlite_sequence`, which AUTOINCREMENT keeps across deletes). */
+export function feedHead(sql: SqlLike): number {
+  return Number(one(sql, `SELECT seq FROM sqlite_sequence WHERE name = ?`, FEED_TABLE)?.seq ?? 0);
+}
+
+/**
+ * The safe point: `(head, now)` with no transaction open, else `(h_open, t_open)` of the oldest open one. Every row
+ * above the head commits at or after the time. Today workerd runs no other event during a transaction (D-b7), so the
+ * second case never arises; the rule is already right if that changes.
+ */
+export class SafePoint {
+  readonly #open: Array<{ h: number; t: number }> = [];
+
+  /** The adapter's outermost transaction opened (its first statement has not run yet). */
+  open(h: number, t: number): { h: number; t: number } {
+    const e = { h, t };
+    this.#open.push(e);
+    return e;
+  }
+
+  /** That transaction committed or rolled back. */
+  close(e: { h: number; t: number }): void {
+    const i = this.#open.indexOf(e);
+    if (i !== -1) this.#open.splice(i, 1);
+  }
+
+  read(head: number, now: number): { head: number; at: number } {
+    const o = this.#open[0];
+    return o ? { head: o.h, at: o.t } : { head, at: now };
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The claims version record (§2.6)
+
+/** Renewals per second a `claimsVersion` bump may add with `claimsRollout: "auto"` (D-b19). */
+export const ROLLOUT_RATE = 150;
+
+/**
+ * Live sessions, at most `limit`: unexpired rows over `session(expiresAt)` (ISO text, so index order is time order),
+ * never more than `limit` index entries read (D-b21).
+ */
+export function liveSessions(sql: SqlLike, options: BetterAuthOptions, now: number, limit: number): number {
+  const s = tableSpecs(options).find((x) => x.key === "session");
+  const exp = s?.columns.find((c) => c.field === "expiresAt")?.name;
+  if (!s || !exp) return 0;
+  return Number(one(sql, `SELECT count(*) AS n FROM (SELECT 1 FROM ${q(s.name)} WHERE ${q(exp)} > ? LIMIT ?)`, new Date(now).toISOString(), limit)?.n ?? 0);
+}
+
+export function readClaimsVersion(sql: SqlLike): ClaimsVersionRecord | null {
+  const v = readMeta(sql, CLAIMS_VERSION_META);
+  if (v === null) return null;
+  try {
+    const r = JSON.parse(v) as ClaimsVersionRecord;
+    return typeof r.cv === "string" && typeof r.cvAt === "number" ? r : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A rollout is open for `min(W, reconfirmAfter)` after its start (§2.6). */
+const openUntil = (at: number | null, w: number | null, reconfirmAfterMs: number) => (at === null ? -Infinity : at + Math.min(w ?? Infinity, reconfirmAfterMs));
+
+/**
+ * Records the configured claims version at boot (§2.6): unchanged, nothing; absent, the first record; otherwise a bump,
+ * with W from the bounded live count for `"auto"` (`n / 150 s⁻¹`; null when the count reaches `150 · reconfirmAfter`).
+ * The caller runs it in one transaction. Answers the record and what to log.
+ */
+export function recordClaimsVersion(sql: SqlLike, options: BetterAuthOptions, s: FeedSettings, now: number): { record: ClaimsVersionRecord; warnings: string[] } {
+  const old = readClaimsVersion(sql);
+  if (old?.cv === s.claimsVersion) return { record: old, warnings: [] };
+  const warnings: string[] = [];
+  let record: ClaimsVersionRecord;
+  if (!old) {
+    record = { cv: s.claimsVersion, cvAt: now, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null };
+  } else {
+    const limit = ROLLOUT_RATE * Math.floor(s.reconfirmAfterMs / 1000);
+    const n = liveSessions(sql, options, now, limit);
+    const auto = n >= limit ? null : Math.ceil((n * 1000) / ROLLOUT_RATE);
+    let w = auto;
+    if (s.claimsRollout !== "auto") {
+      w = s.claimsRollout;
+      if (auto === null || w < auto) {
+        warnings.push(
+          `ember: auth claimsRollout ${w} ms is shorter than ${n} live sessions / ${ROLLOUT_RATE} per second: ` +
+            "this claimsVersion bump can send more renewals to the Auth DO than it serves (docs/design/auth-refresh.md §6.3)",
+        );
+      }
+    }
+    if (old.cv1 !== null && now < openUntil(old.cvAt, old.cvW, s.reconfirmAfterMs)) {
+      warnings.push(
+        `ember: auth claimsVersion ${s.claimsVersion} while the rollout of ${old.cv} is still open: grants still on ${old.cv1} ` +
+          "whose turn has not come renew at the Auth DO at once",
+      );
+    }
+    record = { cv: s.claimsVersion, cvAt: now, cvW: w, cv1: old.cv, cvAt1: old.cvAt, cvW1: old.cvW, cv2: old.cv1 };
+  }
+  writeMeta(sql, CLAIMS_VERSION_META, JSON.stringify(record));
+  return { record, warnings };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pages (§3.3)
+
+/** What every page of one answer shares, read in one synchronous step (the safe point first). */
+export interface FeedPoint {
+  ep: string;
+  head: number;
+  at: number;
+  floor: number;
+  record: ClaimsVersionRecord;
+}
+
+export function readFeedPoint(sql: SqlLike, safe: SafePoint, now: number): FeedPoint {
+  const { head, at } = safe.read(feedHead(sql), now);
+  const ep = readMeta(sql, EPOCH_META);
+  const record = readClaimsVersion(sql);
+  if (ep === null || record === null) throw new Error("auth: the feed is not installed");
+  return { ep, head, at, floor: Number(readMeta(sql, FLOOR_META) ?? 0), record };
+}
+
+const utf8 = new TextEncoder();
+
+/** The bytes a page's `mac` covers: every other field, in the order of `AuthFeedPage`. */
+export function pageMacInput(p: Omit<AuthFeedPage, "mac">): Uint8Array<ArrayBuffer> {
+  return utf8.encode(
+    JSON.stringify(["ember/feed-page/v1", p.ep, p.kid, p.n, p.closed, p.head, p.at, p.floor, p.spill && [p.spill.from, p.spill.to], p.cv, p.cvAt, p.cvW, p.cv1, p.cvAt1, p.cvW1, p.cv2, p.rows]),
+  ) as Uint8Array<ArrayBuffer>;
+}
+
+export async function signPage(kf: CryptoKey, p: Omit<AuthFeedPage, "mac">): Promise<AuthFeedPage> {
+  return { ...p, mac: b64url(new Uint8Array(await crypto.subtle.sign("HMAC", kf, pageMacInput(p)))) };
+}
+
+/** The 12-byte keyed hash of a row's key (`Kf(k)[0..12]`): no id leaves the DO. */
+export async function hashRowKey(kf: CryptoKey, k: string): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.sign("HMAC", kf, utf8.encode(k)), 0, 12);
+}
+
+/**
+ * The hashed rows of recent pages, kept in memory (§3.3), so a page read costs no hashing: per page, its rows up to the
+ * `seq` loaded so far. The caller serializes its calls; `reset` on a new epoch or grant key.
+ */
+export class FeedIndex {
+  #id = "";
+  readonly #pages = new Map<number, { upTo: number; recs: Uint8Array }>();
+
+  /** The page's records with `seq ≤ head` (all rows at or below a safe head have committed). */
+  async records(sql: SqlLike, kf: CryptoKey, id: string, n: number, head: number): Promise<Uint8Array> {
+    if (id !== this.#id) {
+      this.#id = id;
+      this.#pages.clear();
+    }
+    const start = n * PAGE_SIZE;
+    const until = Math.min(head, start + PAGE_SIZE - 1);
+    let e = this.#pages.get(n) ?? { upTo: start - 1, recs: new Uint8Array(0) };
+    if (e.upTo < until) {
+      const rows = sql.exec(`SELECT seq, k FROM ${q(FEED_TABLE)} WHERE seq > ? AND seq <= ? ORDER BY seq`, Math.max(e.upTo, start - 1), until).toArray();
+      const hashes = await Promise.all(rows.map((r) => hashRowKey(kf, String(r.k))));
+      const add = new Uint8Array(rows.length * ROW_BYTES);
+      rows.forEach((r, i) => {
+        const off = Number(r.seq) - start;
+        add[i * ROW_BYTES] = off >> 8;
+        add[i * ROW_BYTES + 1] = off & 0xff;
+        add.set(hashes[i]!, i * ROW_BYTES + 2);
+      });
+      const recs = new Uint8Array(e.recs.length + add.length);
+      recs.set(e.recs);
+      recs.set(add, e.recs.length);
+      e = { upTo: until, recs };
+      this.#pages.set(n, e);
+    }
+    let end = e.recs.length;
+    while (end > 0 && start + ((e.recs[end - ROW_BYTES]! << 8) | e.recs[end - ROW_BYTES + 1]!) > head) end -= ROW_BYTES;
+    return e.recs.subarray(0, end);
+  }
+
+  /** Forgets pages below `n` (pruned). */
+  dropBelow(n: number): void {
+    for (const k of this.#pages.keys()) if (k < n) this.#pages.delete(k);
+  }
+}
+
+/**
+ * Pages `from` … up to `MAX_PAGES` or up to `page(head)` (§3.3), all under the same safe point `p`; `from` is clamped to
+ * `[page(floor), page(head)]`, so every answer is exact and the last page of a short run contains the head.
+ */
+export async function buildPages(o: { sql: SqlLike; index: FeedIndex; kf: CryptoKey; kid: string; point: FeedPoint; from: number; max?: number }): Promise<AuthFeedPage[]> {
+  const { point: p } = o;
+  const last = pageOf(p.head);
+  const first = Math.min(Math.max(o.from, pageOf(p.floor)), last);
+  const out: AuthFeedPage[] = [];
+  for (let n = first; n <= last && out.length < (o.max ?? MAX_PAGES); n++) {
+    const recs = await o.index.records(o.sql, o.kf, `${p.ep} ${o.kid}`, n, p.head);
+    const r = p.record;
+    out.push(
+      await signPage(o.kf, {
+        ep: p.ep,
+        kid: o.kid,
+        n,
+        closed: p.head >= (n + 1) * PAGE_SIZE - 1,
+        head: p.head,
+        at: p.at,
+        floor: p.floor,
+        spill: null,
+        cv: r.cv,
+        cvAt: r.cvAt,
+        cvW: r.cvW,
+        cv1: r.cv1,
+        cvAt1: r.cvAt1,
+        cvW1: r.cvW1,
+        cv2: r.cv2,
+        rows: b64url(recs),
+      }),
+    );
+  }
+  return out;
+}
+
+/**
+ * The exact-page prune (§3.3 step 3; steps 1–2 are the spill's, slice b3, and no folded page exists before it): the
+ * pages below `page(head)` whose newest row is older than `retentionMs`, deleted whole, oldest first, stopping at the
+ * first page that holds a recent row. **`page(head)` is never deleted** (D-b16): the next row lands in it again. `floor`
+ * only moves up. The caller runs it in one transaction. Answers the floor.
+ */
+export function pruneFeed(sql: SqlLike, o: { head: number; retentionMs: number; now: number }): number {
+  const floor = Number(readMeta(sql, FLOOR_META) ?? 0);
+  const recent = one(sql, `SELECT seq FROM ${q(FEED_TABLE)} WHERE seq >= ? AND at >= ? ORDER BY seq LIMIT 1`, floor, o.now - o.retentionMs);
+  const m = Math.min(pageOf(o.head), recent ? pageOf(Number(recent.seq)) : Infinity);
+  if (m * PAGE_SIZE <= floor) return floor;
+  sql.exec(`DELETE FROM ${q(FEED_TABLE)} WHERE seq < ?`, m * PAGE_SIZE);
+  writeMeta(sql, FLOOR_META, String(m * PAGE_SIZE));
+  return m * PAGE_SIZE;
+}

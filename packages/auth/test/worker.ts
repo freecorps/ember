@@ -1,5 +1,7 @@
 import { DurableObject, env } from "cloudflare:workers";
-import { emberAuth, type EmberAuthSettings } from "../src/worker.ts";
+import { emberAuth, type AuthDurableObject, type AuthRpc, type EmberAuth, type EmberAuthSettings } from "../src/worker.ts";
+import { createTableDDL, tableSpecs } from "../src/ddl.ts";
+import type { InternalRefreshForTests } from "../src/refresh/test-flag.ts";
 import { emberAuthLazy } from "../src/lazy.ts";
 import { withInternalRefreshForTests, withRotationDelayForTests } from "../src/refresh/test-flag.ts";
 import { defineAuth, resolveAuthConfig } from "../src/define.ts";
@@ -68,6 +70,118 @@ export const publicFlagAuth = emberAuth(
 );
 export const PublicFlagAuth = publicFlagAuth.Auth;
 
+/**
+ * The feed (#217 b2), in its own Auth DO (`AUTH_FEED`, requests with `x-auth: feed` and the object's name in
+ * `x-feed-name`): every boot reads its settings from `feedSwitch` (`withInternalRefreshForTests` getters), so a test
+ * changes the mode, the claims version, `ignoreColumns`, the config (a new session column) or the clock between two boots
+ * of the same object (`evictDurableObject`). `rebuild`: the next boot's `migrate()` rebuilds the session table (drops its
+ * triggers) after the feed's gap check, as a schema change would.
+ */
+export const feedSwitch = {
+  on: true,
+  claimsVersion: 0 as string | number,
+  claimsRollout: "auto" as number | "auto",
+  reconfirmAfterMs: 24 * 3600_000,
+  feedRetentionMs: 3600_000,
+  ignoreColumns: {} as { user?: string[]; session?: string[] },
+  column: false,
+  rebuild: false,
+  /** Added to `Date.now()` for the feed's clock (prune, safe point). */
+  offset: 0,
+};
+export const feedDefaults = { ...feedSwitch };
+const feedFlag: InternalRefreshForTests = {
+  get on() {
+    return feedSwitch.on;
+  },
+  get claimsVersion() {
+    return feedSwitch.claimsVersion;
+  },
+  get claimsRollout() {
+    return feedSwitch.claimsRollout;
+  },
+  get reconfirmAfterMs() {
+    return feedSwitch.reconfirmAfterMs;
+  },
+  get feedRetentionMs() {
+    return feedSwitch.feedRetentionMs;
+  },
+  get ignoreColumns() {
+    return feedSwitch.ignoreColumns;
+  },
+  now: () => Date.now() + feedSwitch.offset,
+};
+/**
+ * The feed objects' config: the package's own, plus the writers of §3.1's table it lacks (`revokeSessionsOnPasswordReset`,
+ * `changeEmail`); `columnConfig` adds a session column (`deviceLabel`): "a re-create with a new session column".
+ */
+const feedConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(config, e as Record<string, unknown>);
+  return {
+    ...c,
+    emailAndPassword: { ...c.emailAndPassword!, revokeSessionsOnPasswordReset: true },
+    user: { ...c.user, changeEmail: { enabled: true, updateEmailWithoutVerification: true } },
+  };
+});
+const columnConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
+  return { ...c, session: { ...c.session, additionalFields: { deviceLabel: { type: "string", required: false } } } };
+});
+const feedFactories = new Map<string, EmberAuth>();
+/** The `emberAuth` serving the feed object `name` (its Worker side: `fetch` routes to that object). */
+export function feedAuthOf(name: string, column = feedSwitch.column): EmberAuth {
+  const key = `${name}:${column}`;
+  let a = feedFactories.get(key);
+  if (!a) {
+    a = emberAuth(column ? columnConfig : feedConfig, withInternalRefreshForTests({ project: "acme", binding: "AUTH_FEED", instance: name, strictHashing: true }, feedFlag));
+    feedFactories.set(key, a);
+  }
+  return a;
+}
+type Inner = AuthDurableObject & { boot(): Promise<void> };
+type InnerClass = new (ctx: DurableObjectState, env: Record<string, unknown>, o: { deferBoot: true }) => Inner;
+function rebuildSession(sql: SqlStorage, inner: Inner) {
+  const spec = tableSpecs(inner.options).find((t) => t.key === "session")!;
+  sql.exec(`ALTER TABLE "${spec.name}" RENAME TO "_rebuild_old"`);
+  for (const stmt of createTableDDL(spec)) sql.exec(stmt);
+  sql.exec(`INSERT INTO "${spec.name}" SELECT * FROM "_rebuild_old"`);
+  sql.exec(`DROP TABLE "_rebuild_old"`);
+}
+export class FeedAuth extends DurableObject {
+  inner!: Inner;
+  constructor(ctx: DurableObjectState, e: Record<string, unknown>) {
+    super(ctx, e as never);
+    void ctx.blockConcurrencyWhile(async () => {
+      const Base = feedAuthOf("auth").Auth as unknown as InnerClass;
+      const Column = feedAuthOf("auth", true).Auth as unknown as InnerClass;
+      const C = feedSwitch.column ? Column : Base;
+      const rebuild = feedSwitch.rebuild;
+      class Rebuilding extends (C as unknown as new (...a: ConstructorParameters<InnerClass>) => Inner & { migrate(o?: object): Promise<void> }) {
+        override async migrate(o?: object) {
+          await super.migrate(o);
+          if (rebuild) ctx.storage.transactionSync(() => rebuildSession(ctx.storage.sql, this));
+        }
+      }
+      this.inner = new (rebuild ? (Rebuilding as unknown as InnerClass) : C)(ctx, e, { deferBoot: true });
+      await this.inner.boot();
+    });
+  }
+  override fetch(request: Request) {
+    return this.inner.handle(request);
+  }
+}
+// Every RPC of the Auth DO (`credentialHash`, `adminRevoke`, ...), forwarded to `inner`.
+for (let p: object | null = feedAuthOf("auth").Auth.prototype; p && p !== DurableObject.prototype; p = Object.getPrototypeOf(p)) {
+  for (const k of Object.getOwnPropertyNames(p)) {
+    if (k === "constructor" || k === "fetch" || k in FeedAuth.prototype || typeof Object.getOwnPropertyDescriptor(p, k)?.value !== "function") continue;
+    Object.defineProperty(FeedAuth.prototype, k, {
+      value(this: FeedAuth, ...a: unknown[]) {
+        return (this.inner as unknown as Record<string, (...a: unknown[]) => unknown>)[k]!(...a);
+      },
+    });
+  }
+}
+
 /** What the passwords Auth DO's profile hook received (hidden fields must not be there). */
 export const pwUserEvents: { event: string; user: Record<string, unknown> }[] = [];
 
@@ -131,6 +245,7 @@ export class SqlBox extends DurableObject {
 export default {
   async fetch(request: Request) {
     const which = request.headers.get("x-auth");
+    if (which === "feed") return (await feedAuthOf(request.headers.get("x-feed-name") ?? "auth").fetch(request)) ?? new Response("not found", { status: 404 });
     const a =
       which === "pw" ? pwAuth
       : which === "pw-lazy" ? pwLazy

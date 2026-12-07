@@ -61,12 +61,17 @@ for (const [name, ns, auth] of [
   describe(`Auth.signingKey() with the flag (${name})`, () => {
     it("answers the newest JWT key and a grant key generated once, wrapped at rest; the imports are non-extractable", async () => {
       const stub = stubOf(ns(), `keys-${rnd()}`);
-      expect(await stub.authStatus()).toEqual({ grantKey: "absent", wrappedUnder: null });
+      // From b2 the grant key is generated at the feed's first install (docs/design/auth-refresh.md §2.1), at boot.
+      expect(await stub.authStatus()).toMatchObject({ grantKey: "ok" });
       const first = await stub.signingKey();
       expect((await stub.getJwks()).keys.map((k) => k.kid)).toEqual([first.kid]);
       expect(first.grant.kid).toMatch(/^[0-9a-f]{8}$/);
       const again = await stub.signingKey();
-      expect(again).toEqual(first);
+      // The key is memoized; the open page (b2) carries a new safe point on every call.
+      const { page: p1, ...k1 } = first;
+      const { page: p2, ...k2 } = again;
+      expect(k2).toEqual(k1);
+      expect(p1 && p2 && p2.at >= p1.at).toBe(true);
       const stored = (await grantRow(stub))!;
       expect(stored.kid).toBe(first.grant.kid);
       expect(stored.key).not.toContain(first.grant.key);
