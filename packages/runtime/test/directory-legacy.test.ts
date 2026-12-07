@@ -1,5 +1,5 @@
-// The bucketed shard catalog, slice 2 (#218, docs/design/catalog.md §5, §9.2, §13): under the test flag (Vitest's
-// `define`, vitest.config.ts) the dual write (bucket, then global:main, the gate needing both), global:main's legacy
+// The bucketed shard catalog, slice 2 (#218, docs/design/catalog.md §5, §9.2, §13): under the test flag (the
+// `catalog` project's `define`, vitest.config.ts; test/directory-inert.test.ts checks the build without it) the dual write (bucket, then global:main, the gate needing both), global:main's legacy
 // copy (rowid cursor, ≤ 32 RPCs per invocation, quarantine, `malformed`, eviction between its awaits), the mirror
 // (forwards queued too, `applied`/`retired`/`frozen`/`Unavailable`, the EE4 upsert, the freeze recorded root-first and
 // read back, crash between the mirror's awaits), the forward's synchronous legacy write, and the admin endpoints,
@@ -10,6 +10,7 @@ import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-s
 import { DIR_TEST_FLAG, dirTest, type DirBucket, type LegacyMirrorAnswer, type LegacyMirrorArgs } from "../src/directory.ts";
 import { LegacyCatalog, type LegacyHost } from "../src/directory-legacy.ts";
 import { BROADCAST_DDL } from "../src/replicated.ts";
+import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import type { Shard } from "../src/shard.ts";
 
 const N = 32;
@@ -96,8 +97,9 @@ describe("a global environment (no layout): the always-on items only", () => {
     expect(DIR_TEST_FLAG).toBe(true); // the define reached the modules the Worker and the DOs run
     const m = await getJson("/api/_ember/shards/migration");
     expect(m).toMatchObject({ ok: true, layout: "global", root: "none", legacy: "global", legacyFrozenAt: null, globalMain: { legacy: "global", legacyFrozenAt: null }, quarantined: 0 });
-    expect(await getJson("/api/_ember/shards/quarantine")).toEqual({ ok: true, entries: [], drops: [], dropped: [] });
-    expect(await getJson("/api/_ember/shards/quarantine", { method: "POST", body: JSON.stringify({ drop: "all", caller: "test" }) })).toEqual({ ok: true, entries: [], drops: [], dropped: [] });
+    expect(await getJson("/api/_ember/shards/quarantine")).toEqual({ ok: true, entries: [], drops: [], next: null, dropped: [] });
+    expect(await getJson("/api/_ember/shards/quarantine", { method: "POST", body: JSON.stringify({ drop: "all", caller: "test" }) })).toEqual({ ok: true, entries: [], drops: [], next: null, dropped: [] });
+    expect((await call("/api/_ember/shards/quarantine?limit=0")).status).toBe(400);
     expect((await call("/api/_ember/shards/quarantine", { method: "POST", body: JSON.stringify({ drop: 3 }) })).status).toBe(400);
     expect((await call("/api/_ember/shards/migration", { method: "POST" })).status).toBe(405);
     // Reading wrote nothing: no quarantine table in global:main, and the root is still "none".
@@ -149,6 +151,12 @@ describe("the dual write and the gate (catalog §5)", () => {
     await runInDurableObject(gm(), (g: Shard) => void (inner(g).catalogMoved = false));
     expect(await register(name!)).not.toBeNull();
     expect(await legacyRow(name!)).toBe(row!.registeredAt);
+    // The dual write is gated in `global` too (EE15): global:main read the root's freeze before writing.
+    expect(await runInDurableObject(gm(), (g: Shard) => legacyOf(g).freezeRead)).toBe(true);
+    // `registered` is whether the legacy row was inserted (A9): a repeat inserts nothing.
+    expect(await gm().registerShard(name!, { dir: { registeredAt: row!.registeredAt } })).toMatchObject({ registered: false });
+    const [fresh] = names("dual", 1);
+    expect(await gm().registerShard(fresh!, { dir: { registeredAt: 5 } })).toMatchObject({ registered: true });
     // The bucket queued the row for the mirror (every inserted origin=shard row, §9.2).
     expect((await rowsOf(bucket(bucketOf(name!, N)), "SELECT kind, key FROM _ember_dir_mirror WHERE kind = 'dual'")).length).toBe(1);
   });
@@ -170,21 +178,24 @@ describe("the legacy copy (catalog §9.2)", () => {
 
   it("copies every legacy row by rowid, ≤ copyRpcs RPCs per invocation, across evictions, quarantining what the catalog cannot hold", async () => {
     valid = names("legacy", COPY_ROWS);
+    // A shard registered in its bucket (origin=shard, the bucket's time) whose legacy row is older: the copy keeps the
+    // registration's origin and takes the earlier time (MIN).
+    const [dual] = names("dualcopy", 1);
+    const db = bucketOf(dual!, N);
+    expect(await bucket(db).dirRegister({ ...L, b: db, shard: dual! })).toMatchObject({ ok: true });
     // Legacy rows as old code wrote them (one invalid name per kind of reason, and one not well formed).
     await runInDurableObject(gm(), (i: Shard, state) => {
       for (const q of BROADCAST_DDL) state.storage.sql.exec(q);
       const at = 1_700_000_000_000;
-      for (const [k, s] of [...valid, astral, ...invalid].entries()) {
+      for (const [k, s] of [...valid, astral, dual!, ...invalid].entries()) {
         const colon = s.indexOf(":");
         state.storage.sql.exec("INSERT INTO _ember_shard_directory (shard, kind, key, registered_at) VALUES (?, ?, ?, ?)", s, colon < 0 ? s : s.slice(0, colon), s.slice(colon + 1), at + k);
       }
       void i;
     });
+    // N = 32 with a cap of 4 RPCs per invocation (the real cap is 32 at N = 4096): the same splitting, at a size a test runs.
     dirTest.copyBatch = 100;
     dirTest.copyRpcs = 4;
-    expect(await gm().dirLegacyStart()).toEqual({ ok: true, legacy: "copying" });
-    // Root-first (V2): the root knows `copying` as soon as global:main does.
-    expect(await root().dirRootStatus()).toMatchObject({ ok: true, legacy: "copying" });
     // Drive the alarm (the platform runs it too: every invocation is counted, on the prototype), evicting global:main
     // every third round; count dirImport per invocation.
     const perTick: number[] = [];
@@ -206,6 +217,24 @@ describe("the legacy copy (catalog §9.2)", () => {
       }
     };
     try {
+      // V2 (A7): the root acks `copying` and global:main dies before its commit; its next boot proposes it again (the
+      // pending proposal, persisted before the send), in the alarm.
+      await runInDurableObject(gm(), (i: Shard) => {
+        const host = legacyOf(i).host;
+        const real = host.dirLegacy;
+        host.dirLegacy = async (a) => {
+          await real(a);
+          throw new Error("global:main died before its commit");
+        };
+      });
+      expect(await gm().dirLegacyStart()).toEqual({ ok: false, legacy: "global" });
+      expect(await root().dirRootStatus()).toMatchObject({ ok: true, legacy: "copying" });
+      expect(JSON.parse((await gmMeta("dir_root_pending"))!)).toEqual({ legacy: "copying" });
+      await evictDurableObject(gm());
+      await gm().dirMigrationStatus(); // boots it
+      for (let n = 0; n < 100 && (await gmMeta("dir_legacy")) === null; n++) await new Promise((r) => setTimeout(r, 10));
+      expect(await gmMeta("dir_legacy")).not.toBeNull(); // `copying` proposed again and committed (the copy woken), no second `start`
+      expect(await gmMeta("dir_root_pending")).toBeNull();
       for (let n = 0; n < 300 && (await gmMeta("dir_legacy")) !== "copied"; n++) {
         if (n % 3 === 2) await evictDurableObject(gm());
         await runDurableObjectAlarm(gm());
@@ -224,7 +253,9 @@ describe("the legacy copy (catalog §9.2)", () => {
     // bucket gets the canonical name (one U+FFFD), in the bucket of the name the shard itself uses, flagged malformed.
     expect(String((await rowsOf(gm(), "SELECT shard FROM _ember_shard_directory WHERE kind = 'astral'"))[0]?.shard)).toBe("astral:a\uFFFD\uFFFD\uFFFDb");
     expect(await bucketRow(astral)).toMatchObject({ shard: "astral:a\uFFFDb", origin: "legacy", malformed: true });
-    // The dual-written row kept origin=shard (dirImport never overwrites a registration).
+    // The dual-written row kept origin=shard (dirImport never overwrites a registration) and took the legacy time.
+    const dualAt = Number((await rowsOf(gm(), "SELECT registered_at FROM _ember_shard_directory WHERE shard = ?", dual!))[0]?.registered_at);
+    expect(await bucketRow(dual!)).toMatchObject({ origin: "shard", registeredAt: dualAt });
     const q = (await getJson("/api/_ember/shards/quarantine")) as { entries: Array<{ shard: string }> };
     expect(q.entries.map((e) => e.shard).sort()).toEqual([...invalid].sort());
     const m = await getJson("/api/_ember/shards/migration");
@@ -339,6 +370,289 @@ describe("the forward and the mirror (catalog §4.2, §9.2)", () => {
     expect(await bucket(7).dirRegister({ ...L, b: 7, shard: next! })).toMatchObject({ ok: true });
     await evictDurableObject(bucket(7));
     expect(await rowsOf(bucket(7), "SELECT key FROM _ember_dir_mirror")).toEqual([]);
+  });
+});
+
+describe("the registration's legacy write (V12, m9) and the bucket's alarm (I15)", () => {
+  /** Holds global:main's root calls of one kind (a plain flag: a promise cannot be settled across objects). */
+  const hold = { on: false };
+  const holdRoot = (match: (a: { legacy?: string; frozenAt?: number }) => boolean) =>
+    runInDurableObject(gm(), (i: Shard) => {
+      const host = legacyOf(i).host;
+      const real = host.dirLegacy;
+      host.dirLegacy = async (a) => {
+        while (hold.on && match(a)) await new Promise((r) => setTimeout(r, 5));
+        return real(a);
+      };
+    });
+  /** Starts registrations of `ns` (each forwarded: no layout), and reports which have returned. */
+  function registering(ns: string[]) {
+    const done = new Set<string>();
+    const all = Promise.all(ns.map((n) => register(n).then((r) => (done.add(n), r))));
+    return { done, all };
+  }
+
+  it("concurrent registrations during the first boot read wait for it, and each acks with its legacy row", async () => {
+    await evictDurableObject(gm()); // a new instance: the freeze is unread
+    hold.on = true;
+    await holdRoot((a) => a.frozenAt === undefined);
+    const ns = names("boot", 6);
+    const r = registering(ns);
+    await new Promise((res) => setTimeout(res, 100));
+    expect(r.done.size).toBe(0); // nobody acked while the read is in flight
+    hold.on = false;
+    expect((await r.all).every((x) => x !== null)).toBe(true);
+    for (const n of ns) expect(await legacyRow(n), n).not.toBeNull();
+    await evictDurableObject(gm());
+  });
+
+  it("registrations during another root-first commit (the copy's `copied`) wait it out and write their rows", async () => {
+    await gm().dirMigrationStatus();
+    hold.on = true;
+    await holdRoot((a) => a.legacy === "copied");
+    await runInDurableObject(gm(), (i: Shard) => void (legacyOf(i) as unknown as { rootFirst(p: object): Promise<boolean> }).rootFirst({ legacy: "copied" }));
+    const ns = names("round", 4);
+    const r = registering(ns);
+    await new Promise((res) => setTimeout(res, 100));
+    expect(r.done.size).toBe(0);
+    hold.on = false;
+    await r.all;
+    for (const n of ns) expect(await legacyRow(n), n).not.toBeNull();
+    await evictDurableObject(gm());
+  });
+
+  it("every root-first commit goes through the counted root stub (PLAN D16): each one is counted as root.dirLegacy", async () => {
+    await gm().dirMigrationStatus(); // running, with the Shard's own host (no test double installed on it)
+    await new Promise((res) => setTimeout(res, 50));
+    const before = singletonTotals();
+    // A read (whatever the root answers: the call is what is counted).
+    await runInDurableObject(gm(), (i: Shard) => (legacyOf(i) as unknown as { rootFirst(p: object): Promise<boolean> }).rootFirst({}));
+    const calls = singletonCallsBetween(before, singletonTotals());
+    expect(calls).toContain("root.dirLegacy");
+    expect(singletonTotals().counts.root - before.counts.root).toBeGreaterThanOrEqual(1);
+    await evictDurableObject(gm()); // the next test needs an instance whose freeze is unread
+  });
+
+  it("a freeze that cannot be read refuses the registration (m9): the gate stays shut, and opens with the row once it can", async () => {
+    await runInDurableObject(gm(), (i: Shard) => {
+      legacyOf(i).host.dirLegacy = async () => {
+        throw new Error("the directory root is unreachable");
+      };
+    });
+    const [name] = names("m9", 1);
+    expect(await register(name!)).toBeNull();
+    expect(await legacyRow(name!)).toBeNull();
+    await evictDurableObject(gm());
+    expect(await register(name!)).not.toBeNull();
+    expect(await legacyRow(name!)).not.toBeNull();
+  });
+
+  it("the bucket's real alarm drains its queue, also after a reset between the queued row and the arm", async () => {
+    // Nothing else queued or armed in this bucket, so no platform alarm runs meanwhile.
+    await drain(11);
+    await runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.deleteAlarm());
+    const [name] = names("alarm", 1, 11);
+    expect(await bucket(11).dirRegister({ ...L, b: 11, shard: name! })).toMatchObject({ ok: true });
+    // Armed before the answer: the alarm exists once the registration returned.
+    expect(await runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.getAlarm())).not.toBeNull();
+    await runInDurableObject(bucket(11), (_i: Shard, state) => void state.storage.sql.exec("UPDATE _ember_dir_mirror SET at = at - 120000"));
+    expect(await runDurableObjectAlarm(bucket(11))).toBe(true);
+    expect(await legacyRow(name!)).not.toBeNull();
+    // The arm lost (a reset after the commit, before the alarm's write landed): the next boot arms it again.
+    const [lost] = names("alarm", 1, 11);
+    expect(await bucket(11).dirRegister({ ...L, b: 11, shard: lost! })).toMatchObject({ ok: true });
+    await runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.deleteAlarm());
+    expect(await runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.getAlarm())).toBeNull();
+    await evictDurableObject(bucket(11));
+    expect(await bucket(11).dirKinds(11)).toMatchObject({ ok: true }); // any call boots it
+    let armed: number | null = null;
+    for (let n = 0; n < 50 && armed === null; n++) armed = await runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.getAlarm());
+    // Re-armed at the queue's oldest row + MIRROR_WAIT_MS, so it has not fired yet.
+    expect(armed).not.toBeNull();
+    expect(await legacyRow(lost!)).toBeNull();
+    await runInDurableObject(bucket(11), (_i: Shard, state) => void state.storage.sql.exec("UPDATE _ember_dir_mirror SET at = at - 120000"));
+    expect(await runDurableObjectAlarm(bucket(11))).toBe(true);
+    expect(await legacyRow(lost!)).not.toBeNull();
+  });
+
+  it("legacyMirror answers per row: a name this version refuses is skipped and reported, the rest applied", async () => {
+    const [good] = names("perrow", 1);
+    expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [{ shard: "nocolon", registeredAt: 1 }, { shard: good!, registeredAt: 7 }] })).toEqual({ ok: true, state: "applied", applied: 1, skipped: ["nocolon"] });
+    expect(await legacyRow(good!)).toBe(7);
+  });
+
+  it("a malformed name is not mirrored: its canonical form never reaches the legacy table (§2)", async () => {
+    const mal = "mal:a\uD800b";
+    const b = bucketOf(mal, N);
+    expect(await bucket(b).dirRegister({ ...L, b, shard: mal })).toMatchObject({ ok: true });
+    expect(await runInDurableObject(bucket(b), (_i: Shard, state) => (state.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = '_ember_dir_mirror'").toArray().length ? state.storage.sql.exec("SELECT key FROM _ember_dir_mirror WHERE kind = 'mal'").toArray() : []))).toEqual([]);
+    await drain(b);
+    expect(await rowsOf(gm(), "SELECT shard FROM _ember_shard_directory WHERE kind = 'mal'")).toEqual([]);
+  });
+});
+
+describe("the copy cursor (Mira's two claims) and a rollback", () => {
+  const oldCodeWrites = (shard: string, at = 3) =>
+    runInDurableObject(gm(), (_i: Shard, state) => void state.storage.sql.exec("INSERT INTO _ember_shard_directory (shard, kind, key, registered_at) VALUES (?, ?, ?, ?)", shard, shard.slice(0, shard.indexOf(":")), shard.slice(shard.indexOf(":") + 1), at));
+  const copyStatus = async () => (await getJson("/api/_ember/shards/migration")).copy as { cursor: number; maxRowid: number; batchEnd: number | null };
+
+  it("a mirror write moves the cursor only while it is at max(rowid), and only over the rows it inserted: an uncopied row is never passed", async () => {
+    const start = await copyStatus();
+    expect(start.cursor).toBe(start.maxRowid);
+    const [old] = names("cur", 1);
+    await oldCodeWrites(old!); // a tail row (old code): max(rowid) moves, the cursor does not
+    const [m1, m2] = names("cur", 2);
+    expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [{ shard: m1!, registeredAt: 1 }] })).toMatchObject({ applied: 1 });
+    const mid = await copyStatus();
+    expect(mid.cursor).toBe(start.cursor); // not at max: unchanged, the tail is still ahead of it
+    expect(mid.maxRowid).toBe(start.maxRowid + 2);
+    // The tail copy brings the old row in; then, at max, a mirror write moves the cursor to its own row.
+    await evictDurableObject(gm());
+    await gm().dirMigrationStatus();
+    for (let n = 0; n < 50 && !(await bucketRow(old!)); n++) await runDurableObjectAlarm(gm());
+    expect(await bucketRow(old!)).toMatchObject({ origin: "legacy" });
+    const copied = await copyStatus();
+    expect(copied.cursor).toBe(copied.maxRowid);
+    expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [{ shard: m2!, registeredAt: 1 }] })).toMatchObject({ applied: 1 });
+    const end = await copyStatus();
+    expect(end).toMatchObject({ cursor: copied.maxRowid + 1, maxRowid: copied.maxRowid + 1 });
+  });
+
+  it("a batch that fails after its first bucket group resumes after it: dir_copy_done skips only groups already imported", async () => {
+    // Old code's tail spread over several buckets, one batch.
+    const rows = names("resume", 12);
+    for (const r of rows) await oldCodeWrites(r!);
+    const buckets = [...new Set(rows.map((r) => bucketOf(r, N)))].sort((a, b) => a - b);
+    expect(buckets.length).toBeGreaterThan(2);
+    const second = buckets[1]!;
+    const seen: Array<{ done: string | null; failed: boolean }> = [];
+    let failed = false;
+    const proto = LegacyCatalog.prototype as unknown as { tick(this: LegacyInner): Promise<void> };
+    const realTick = proto.tick;
+    proto.tick = async function (this: LegacyInner) {
+      const host = this.host;
+      const real = host.bucket;
+      host.bucket = (b) => {
+        const s = real(b);
+        return {
+          dirImport: async (a) => {
+            if (!failed && b === second) {
+              failed = true;
+              throw new Error("bucket unreachable mid-batch");
+            }
+            return s.dirImport(a);
+          },
+          dirRegister: (a) => s.dirRegister(a),
+          dirGet: (a) => s.dirGet(a),
+        };
+      };
+      try {
+        await realTick.call(this);
+      } finally {
+        host.bucket = real;
+        seen.push({ done: host.getMeta("dir_copy_done"), failed });
+      }
+    };
+    try {
+      await evictDurableObject(gm());
+      await gm().dirMigrationStatus();
+      // The failure backs off (1 s, then doubling): the alarm is retried until the backoff has passed.
+      for (let n = 0; n < 100 && !(await Promise.all(rows.map(bucketRow))).every(Boolean); n++) {
+        await runDurableObjectAlarm(gm());
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    } finally {
+      proto.tick = realTick;
+    }
+    expect(failed).toBe(true);
+    // The failed invocation left the first group recorded as done; the retry imported the rest.
+    expect(seen.some((x) => x.failed && x.done === String(buckets[0]))).toBe(true);
+    for (const r of rows) expect(await bucketRow(r), r).toMatchObject({ origin: "legacy", registeredAt: 3 });
+    const st = await copyStatus();
+    expect(st).toMatchObject({ batchEnd: null });
+    expect(st.cursor).toBe(st.maxRowid);
+  });
+
+  it("a rollback to pre-bucket code: the queued registrations miss the legacy table until the roll forward, old code's rows come in by the tail copy", async () => {
+    const [queued] = names("rb", 1, 13);
+    expect(await bucket(13).dirRegister({ ...L, b: 13, shard: queued! })).toMatchObject({ ok: true });
+    // Rolled back: global:main has no legacyMirror (the bucket's call throws) and writes its legacy rows itself.
+    const proto = (await import("../src/shard.ts")).Shard.prototype as unknown as { legacyMirror: unknown };
+    const real = proto.legacyMirror;
+    proto.legacyMirror = undefined;
+    try {
+      const st = await drain(13);
+      expect(st.queued).toBeGreaterThan(0); // kept, backing off
+      expect(st.retryAt).not.toBeNull();
+      expect(await legacyRow(queued!)).toBeNull();
+    } finally {
+      proto.legacyMirror = real;
+    }
+    const [byOld] = names("rb", 1);
+    await oldCodeWrites(byOld!);
+    // Rolled forward: the boot's tail copy and the bucket's next batch.
+    await evictDurableObject(gm());
+    await gm().dirMigrationStatus();
+    for (let n = 0; n < 50 && !(await bucketRow(byOld!)); n++) await runDurableObjectAlarm(gm());
+    expect(await bucketRow(byOld!)).toMatchObject({ origin: "legacy" });
+    expect(await drain(13)).toMatchObject({ queued: 0, stopped: null });
+    expect(await legacyRow(queued!)).not.toBeNull();
+  });
+});
+
+describe("the quarantine's exits (P1)", () => {
+  it("the daily re-check is scheduled and pages every entry: a name valid now and back in its bucket leaves", async () => {
+    // Entries a stricter older rule quarantined (valid now): 34 re-registered, 6 not.
+    const back = names("requar", 34);
+    const away = names("stays", 6);
+    await runInDurableObject(gm(), (_i: Shard, state) => {
+      for (const [k, s] of [...back, ...away].entries()) state.storage.sql.exec("INSERT INTO _ember_dir_quarantine (shard, row_id, registered_at, at) VALUES (?, ?, 1, 1)", s, 1_000_000 + k);
+      state.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_quarantine_check', 'dir_quarantine_after')");
+    });
+    for (const s of back) {
+      const b = bucketOf(s, N);
+      expect(await bucket(b).dirRegister({ ...L, b, shard: s })).toMatchObject({ ok: true });
+    }
+    // The boot schedules the re-check (the quarantine is not empty), 32 entries per invocation.
+    await evictDurableObject(gm());
+    await gm().dirMigrationStatus();
+    const left = async () => ((await getJson("/api/_ember/shards/quarantine")) as { entries: Array<{ shard: string }> }).entries.map((e) => e.shard);
+    for (let n = 0; n < 20 && (await left()).some((s) => back.includes(s)); n++) await runDurableObjectAlarm(gm());
+    const now = await left();
+    expect(now.filter((s) => back.includes(s))).toEqual([]);
+    expect(away.every((s) => now.includes(s))).toBe(true);
+    const q = (await getJson("/api/_ember/shards/quarantine")) as { drops: Array<{ shard: string; reason: string }> };
+    expect(q.drops.filter((d) => d.reason === "re-registered").length).toBeGreaterThan(0);
+    // The next one is a day out, and armed.
+    const due = Number(await gmMeta("dir_quarantine_check"));
+    expect(due).toBeGreaterThan(Date.now() + 86_000_000);
+    expect(await gmMeta("dir_quarantine_after")).toBeNull();
+    const alarm = await runInDurableObject(gm(), (_i: Shard, state) => state.storage.getAlarm());
+    expect(alarm).not.toBeNull();
+    expect(alarm!).toBeLessThanOrEqual(due);
+  });
+
+  it("an entry whose name holds a lone surrogate is really dropped (matched by row_id, not by the name read back)", async () => {
+    await runInDurableObject(gm(), (_i: Shard, state) => void state.storage.sql.exec("INSERT INTO _ember_dir_quarantine (shard, row_id, registered_at, at) VALUES (?, 2000000, 1, 1)", "x:a\uD800 b"));
+    const listed = "x:a��� b";
+    const before = (await getJson("/api/_ember/shards/quarantine")) as { entries: Array<{ shard: string }> };
+    expect(before.entries.map((e) => e.shard)).toContain(listed);
+    const r = (await getJson("/api/_ember/shards/quarantine", { method: "POST", body: JSON.stringify({ drop: [listed], caller: "x".repeat(500) }) })) as { dropped: string[]; entries: Array<{ shard: string }>; drops: Array<{ caller: string }> };
+    expect(r.dropped).toEqual([listed]);
+    expect(r.entries.map((e) => e.shard)).not.toContain(listed);
+    expect(await rowsOf(gm(), "SELECT 1 FROM _ember_dir_quarantine WHERE row_id = 2000000")).toEqual([]);
+    expect(r.drops.at(-1)!.caller).toHaveLength(200);
+  });
+
+  it("GET pages the entries (after, limit, next)", async () => {
+    const all = ((await getJson("/api/_ember/shards/quarantine")) as { entries: Array<{ rowId: number }> }).entries;
+    expect(all.length).toBeGreaterThan(2);
+    const p1 = (await getJson("/api/_ember/shards/quarantine?limit=2")) as { entries: Array<{ rowId: number }>; next: number | null };
+    expect(p1.entries).toEqual(all.slice(0, 2));
+    expect(p1.next).toBe(all[1]!.rowId);
+    const p2 = (await getJson(`/api/_ember/shards/quarantine?after=${p1.next}&limit=1000`)) as { entries: Array<{ rowId: number }>; next: number | null };
+    expect(p2.entries).toEqual(all.slice(2));
+    expect(p2.next).toBeNull();
   });
 });
 
