@@ -596,12 +596,27 @@ export function noteJwksRowid(sql: SqlLike, n: JwksNames, id: unknown): void {
 }
 
 type Dependent = { type: string; name: string; sql: string; at: number };
+/** Objects SQLite or the Durable Object runtime own: never dropped or created again. */
+const RESERVED_OBJECT = /^(?:sqlite_|_cf_)/i;
+const reEscape = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/**
+ * Whether `text` (an object's SQL) names the identifier `name`: quoted (`"name"`, `[name]`, `` `name` ``) or bare on
+ * identifier boundaries, case-insensitively, outside string literals. A name inside another identifier (`v` in
+ * `overview`) or in a string (`'v'`) is not a reference.
+ */
+function namesIdentifier(text: string, name: string): boolean {
+  const t = text.replace(/'(?:[^']|'')*'/g, "''").toLowerCase();
+  const id = name.toLowerCase();
+  const quoted = new RegExp(`"${reEscape(id.replace(/"/g, '""'))}"|\\[${reEscape(id)}\\]|\`${reEscape(id.replace(/`/g, "``"))}\``);
+  if (quoted.test(t)) return true;
+  return new RegExp(`(?:^|[^a-z0-9_$\\u0080-\\uffff"\\[\`])${reEscape(id)}(?:$|[^a-z0-9_$\\u0080-\\uffff"\\]\`])`).test(t);
+}
 /**
  * The schema objects that depend on `table`, other than the table itself: its indexes and triggers, the triggers and
  * views whose SQL names it, then, transitively, the triggers and views whose SQL names one of those views (with
  * `legacy_alter_table` off, `ALTER TABLE … RENAME` checks every view and trigger, so one left behind on a dropped view
- * would fail the rename). Matched by name in the SQL: an unrelated object that merely mentions it is dropped and created
- * again unchanged. `at`: its place in `sqlite_master`, the order it was created in, so creating them again in that order
+ * would fail the rename). Matched as an identifier (`namesIdentifier`), never as a substring; `sqlite_*` and `_cf_*`
+ * objects are never touched. `at`: its place in `sqlite_master`, the order it was created in, so creating them again in that order
  * never names an object not yet there.
  */
 function dependents(sql: SqlLike, table: string): Dependent[] {
@@ -612,14 +627,16 @@ function dependents(sql: SqlLike, table: string): Dependent[] {
     for (const name of names) {
       const rows = sql
         .exec(
-          `SELECT rowid AS at, type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('index', 'trigger', 'view') AND (tbl_name = ? OR instr(lower(sql), lower(?)) > 0)`,
+          `SELECT rowid AS at, type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND type IN ('index', 'trigger', 'view') AND (tbl_name = ? OR instr(lower(sql), lower(?)) > 0)`,
           name,
           name,
         )
         .toArray();
       for (const r of rows) {
         const d = { type: String(r.type), name: String(r.name), sql: String(r.sql), at: Number(r.at) };
-        if (d.name === table || found.has(d.name)) continue;
+        if (d.name === table || found.has(d.name) || RESERVED_OBJECT.test(d.name)) continue;
+        // `instr` only narrows the scan: an object depends on `name` when it is on it or names it as an identifier.
+        if (String(r.tbl_name) !== name && !namesIdentifier(d.sql, name)) continue;
         found.set(d.name, d);
         if (d.type === "view") next.push(d.name);
       }
@@ -700,9 +717,8 @@ function recover(sql: SqlLike, n: JwksNames & { expiresAt: string }, now: number
       } else overLimit = true;
     }
   }
-  // Created again in their own order (`dependents`): indexes before triggers, a view before the views on it.
-  for (const d of deps.filter((x) => x.type === "index")) sql.exec(d.sql);
-  for (const d of deps.filter((x) => x.type !== "index")) sql.exec(d.sql);
+  // Created again in the order they were created (`dependents`), so `sqlite_master` keeps it.
+  for (const d of deps) sql.exec(d.sql);
   const kept = count(sql, `SELECT COUNT(*) AS n FROM ${t}`);
   return {
     kept,
