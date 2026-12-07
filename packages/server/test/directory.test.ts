@@ -76,6 +76,10 @@ describe("bucketOf (C2)", () => {
   test("is exported from @freecorps/ember-server", () => {
     expect(server.bucketOf).toBe(bucketOf);
     expect(server.parseDirLayout).toBe(parseDirLayout);
+    expect(server.isDirIncarnation("inc-1")).toBe(true);
+    expect(server.isDirIncarnation("a:b")).toBe(false);
+    expect(server.isDirIncarnation("a b")).toBe(false);
+    expect(server.isDirIncarnation("x".repeat(129))).toBe(false);
   });
 });
 
@@ -130,7 +134,8 @@ describe("parseDirLayout (EMBER_DIR_LAYOUT)", () => {
       const inc = `i${Math.floor(r() * 1e9).toString(36)}`;
       const spread = 1 + Math.floor(r() * 1e7);
       const born = r() < 0.5;
-      const extra = Array.from({ length: Math.floor(r() * 4) }, () => randomString(r, 8).replaceAll(":", ";"));
+      // Whitespace is refused anywhere (below), so the random trailing fields carry none.
+      const extra = Array.from({ length: Math.floor(r() * 4) }, () => randomString(r, 8).replaceAll(":", ";").replace(/\s/g, "_"));
       if (!born && extra[0] === "born") extra[0] = "x";
       const raw = [`buckets:${n}:${inc}:${spread}`, ...(born ? ["born"] : []), ...extra].join(":");
       expect(parseDirLayout(raw)).toEqual({ layout: { layout: "buckets", n, incarnation: inc, spreadS: spread, born } });
@@ -152,6 +157,14 @@ describe("parseDirLayout (EMBER_DIR_LAYOUT)", () => {
       "buckets:32:inc:-5",
       "buckets:32:inc:1.5",
       `buckets:32:${"x".repeat(129)}:86400`,
+      // Canonical decimals only (a hand-edited secret), and no whitespace in any field (#218 review).
+      "buckets:032:inc:86400",
+      "buckets:32:inc:086400",
+      "buckets:32:inc:86400\n",
+      "buckets:32:inc:86400:born\n",
+      "buckets:32:inc:86400:born:x y",
+      " buckets:32:inc:86400",
+      " ",
     ]) {
       expect(parseDirLayout(raw), raw).toHaveProperty("error");
     }
@@ -163,7 +176,7 @@ describe("parseDirLayout (EMBER_DIR_LAYOUT)", () => {
     for (let i = 0; i < 5000; i++) {
       const raw = randomString(r, 40);
       const got = parseDirLayout(raw);
-      if (got && "layout" in got) expect(raw.startsWith("buckets:")).toBe(true);
+      if (got && "layout" in got) expect(raw.startsWith("buckets:") && !/\s/.test(raw)).toBe(true);
     }
   });
 

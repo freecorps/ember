@@ -58,24 +58,32 @@ export interface DirLayout extends DirLayoutRecord {
 /** An incarnation is an opaque token: printable ASCII without `:` (the secret's separator), at most 128 characters. */
 const INCARNATION = /^[!-9;-~]{1,128}$/;
 
+/** Whether `s` is a valid incarnation (printable ASCII without `:` or spaces, 1..128 characters). */
+export function isDirIncarnation(s: unknown): s is string {
+  return typeof s === "string" && INCARNATION.test(s);
+}
+
 /**
  * Parses the `EMBER_DIR_LAYOUT` secret, `buckets:<n>:<incarnation>:<spread_s>[:born]` (catalog §4.1). null when the
  * secret is absent (`undefined`, `null` or empty: the `global` layout); `{ error }` when it is set but malformed (a
  * caller treats that as an unknown layout and forwards, never as `global`). Fields after the fourth are optional and
  * read only for the literal `born` in the fifth place; every further field, and any other fifth field, is ignored, so
- * a later release can append fields without breaking this parser.
+ * a later release can append fields without breaking this parser. The CLI is the only writer, so the parser is strict
+ * where a hand edit would otherwise be read two ways: numbers are canonical decimals (no leading zero), and whitespace
+ * anywhere (a trailing newline from `echo … | wrangler secret put` included) makes the secret malformed.
  */
 export function parseDirLayout(raw: unknown): { layout: DirLayout } | { error: string } | null {
   if (raw === undefined || raw === null || raw === "") return null;
   if (typeof raw !== "string") return { error: "EMBER_DIR_LAYOUT is not a string" };
+  if (/\s/.test(raw)) return { error: "EMBER_DIR_LAYOUT contains whitespace" };
   const f = raw.split(":");
   if (f.length < 4) return { error: "EMBER_DIR_LAYOUT needs buckets:<n>:<incarnation>:<spread_s>" };
   if (f[0] !== "buckets") return { error: `EMBER_DIR_LAYOUT names an unknown layout "${f[0]}"` };
-  const n = /^\d{1,5}$/.test(f[1]!) ? Number(f[1]) : NaN;
-  if (!isDirBuckets(n)) return { error: `EMBER_DIR_LAYOUT's n must be a power of two in ${DIR_MIN_BUCKETS}..${DIR_MAX_BUCKETS}` };
+  const n = /^[1-9]\d{0,4}$/.test(f[1]!) ? Number(f[1]) : NaN;
+  if (!isDirBuckets(n)) return { error: `EMBER_DIR_LAYOUT's n must be a power of two in ${DIR_MIN_BUCKETS}..${DIR_MAX_BUCKETS}, in canonical decimal` };
   if (!INCARNATION.test(f[2]!)) return { error: "EMBER_DIR_LAYOUT's incarnation must be 1..128 printable characters without ':'" };
-  const spreadS = /^\d{1,10}$/.test(f[3]!) ? Number(f[3]) : NaN;
-  if (!(spreadS >= 1)) return { error: "EMBER_DIR_LAYOUT's spread_s must be a positive integer (seconds)" };
+  const spreadS = /^[1-9]\d{0,9}$/.test(f[3]!) ? Number(f[3]) : NaN;
+  if (!(spreadS >= 1)) return { error: "EMBER_DIR_LAYOUT's spread_s must be a positive integer (seconds), in canonical decimal" };
   return { layout: { layout: "buckets", n, incarnation: f[2]!, spreadS, born: f[4] === "born" } };
 }
 

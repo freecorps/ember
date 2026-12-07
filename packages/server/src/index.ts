@@ -93,6 +93,7 @@ export {
   bucketOf,
   wellFormed,
   isDirBuckets,
+  isDirIncarnation,
   parseDirLayout,
   sameDirLayout,
   negotiateDirProtocol,
