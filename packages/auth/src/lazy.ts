@@ -73,6 +73,7 @@ export interface EmberAuthLazy {
   stub(env?: AuthEnv): AuthRpc;
   api(endpoint: string, input?: AuthApiInput, env?: AuthEnv): Promise<AuthApiResult>;
   rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
   /** `GET /api/_ember/auth/status` (see `EmberAuth.status`). */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
   admin: EmberAuth["admin"];
@@ -188,6 +189,9 @@ export function emberAuthLazy(
     rotateJwks(...args: Parameters<AuthRpc["rotateJwks"]>) {
       return this.inner.rotateJwks(...args);
     }
+    rotateJwksOnce(...args: Parameters<AuthRpc["rotateJwksOnce"]>) {
+      return this.inner.rotateJwksOnce(...args);
+    }
     signingKey(...args: Parameters<AuthRpc["signingKey"]>) {
       return this.inner.signingKey(...args);
     }
@@ -262,6 +266,12 @@ export function emberAuthLazy(
     verifyRequestDetailed: async (request, o) => (await getVerifier()).verifyRequestDetailed(request, o),
     stub: (env = getEnv()) => rawStubOf(env),
     api: (endpoint, input, env = getEnv()) => stubOf(env).api(endpoint, input),
+    async rotateKeysOnce(env, rotationId) {
+      if (!active) return (await loadOnce()).rotateKeysOnce(env, rotationId);
+      const jwks = await stubOf(env).rotateJwksOnce(rotationId);
+      verifier = null;
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
+    },
     async rotateKeys(env = getEnv(), o = {}) {
       // Without static settings the full verifier is the one in use: let it drop its cached keys itself.
       if (!active) return (await loadOnce()).rotateKeys(env, o);

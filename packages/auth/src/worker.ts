@@ -120,6 +120,11 @@ export interface AuthRpc {
    */
   rotateJwks(o?: { rotationId?: string }): Promise<RotatedJwks>;
   /**
+   * `rotateJwks({ rotationId })` with the id required: the method `keys/rotate-once` calls. An Auth DO of an older auth
+   * package has no such method, so the call fails before anything is minted instead of rotating without the id.
+   */
+  rotateJwksOnce(rotationId: string): Promise<RotatedJwks>;
+  /**
    * Internal (#217): the newest live JWT key, decrypted (minted first when none is live), and the grant key (generated at
    * the first call). Throws `RefreshDisabled` unless the Worker-side refresh is on (until b5, only under the internal test flag).
    */
@@ -232,6 +237,8 @@ export interface EmberAuth {
    * `rotationId`: idempotent per id (`AuthRpc.rotateJwks`); `replayed` when the id was already applied.
    */
   rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  /** `POST /api/_ember/keys/rotate-once`: `rotateKeys` with the id required, through `AuthRpc.rotateJwksOnce`. */
+  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
   /** `GET /api/_ember/auth/status`: the grant key's state and `wrappedUnder`. */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
@@ -441,6 +448,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     #rotations: Promise<unknown> = Promise.resolve();
+
+    /** `rotateJwks({ rotationId })` with the id required (`keys/rotate-once`; an older Auth DO has no such method). */
+    async rotateJwksOnce(rotationId: string): Promise<RotatedJwks> {
+      if (typeof rotationId !== "string" || !rotationId) throw new TypeError("rotateJwksOnce: a rotation id is required");
+      return this.rotateJwks({ rotationId });
+    }
 
     async #rotateJwks(rotationId: string | undefined): Promise<RotatedJwks> {
       const ctx = await this.auth.$context;
@@ -874,6 +887,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** `EmberAuthHook.rotateKeys`: new JWT signing key; the Worker's verifier drops its cached keys. */
     rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string } = {}) => {
       const jwks = await stubOf(env).rotateJwks(o.rotationId === undefined ? {} : { rotationId: o.rotationId });
+      verifier = null;
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
+    },
+    /** `EmberAuthHook.rotateKeysOnce`: `rotateKeys` with the id required, applied once (`AuthRpc.rotateJwksOnce`). */
+    rotateKeysOnce: async (env: AuthEnv, rotationId: string) => {
+      const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
       return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
     },

@@ -194,6 +194,21 @@ describe("rotateJwks with a rotation id (one per CLI run, §4.3): applied once, 
     expect(await kids(stub)).toHaveLength(after.length + 2);
   });
 
+  it("rotateJwksOnce (keys/rotate-once's method): the id required, applied once, full and lazy", async () => {
+    for (const ns of [env.AUTH_REFRESH, env.AUTH_REFRESH_LAZY]) {
+      const stub = stubOf(ns, `rotate-once-${rnd()}`);
+      await stub.rotateJwks();
+      const before = await kids(stub);
+      const a = await stub.rotateJwksOnce(id("f"));
+      const b = await stub.rotateJwksOnce(id("f"));
+      expect([a.replayed, b.replayed]).toEqual([undefined, true]);
+      expect(await kids(stub)).toHaveLength(before.length + 1);
+      // A missing id is refused before anything is minted (asserted on the object: see `refused`).
+      await runInDurableObject(stub, async (instance) => expect((instance as unknown as AuthRpc).rotateJwksOnce("")).rejects.toThrow(/rotation id is required/));
+      expect(await kids(stub)).toHaveLength(before.length + 1);
+    }
+  });
+
   it("a replay answers the Auth DO's keys now: a rotation without an id in between (the dashboard's) is in it", async () => {
     const stub = stubOf(env.AUTH_REFRESH, `rotation-fresh-${rnd()}`);
     const first = await stub.rotateJwks({ rotationId: id("e") });
@@ -231,7 +246,7 @@ describe("rotateJwks with a rotation id (one per CLI run, §4.3): applied once, 
 
 describe("the lazy Auth class forwards every argument", () => {
   it("each RPC reaches the full class with all the arguments it was given", async () => {
-    const methods = ["handle", "credentialHash", "lookupSession", "getJwks", "stats", "userForSync", "rotateJwks", "signingKey", "authStatus", "api", "importUsers", "importAuthTables", "adminUsers", "adminSessions", "adminRevoke"] as const;
+    const methods = ["handle", "credentialHash", "lookupSession", "getJwks", "stats", "userForSync", "rotateJwks", "rotateJwksOnce", "signingKey", "authStatus", "api", "importUsers", "importAuthTables", "adminUsers", "adminSessions", "adminRevoke"] as const;
     const args = ["a", { b: 1 }, ["c"], "extra"];
     await runInDurableObject(stubOf(env.AUTH_REFRESH_LAZY, `forward-${rnd()}`), async (instance) => {
       const lazy = instance as unknown as Record<string, (...a: unknown[]) => Promise<unknown>> & { inner: Record<string, unknown> };
