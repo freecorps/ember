@@ -400,8 +400,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
       await this.migrate();
-      // The boot does not initialize Better Auth: the secret config is recomputed with Better Auth's rules.
-      await this.#rewrapKeys("boot", secretConfigOf(this.options));
+      // The boot does not initialize Better Auth: the secret config is recomputed with Better Auth's rules, inside the
+      // re-wrap's try (a malformed `BETTER_AUTH_SECRETS` is logged and the re-wrap skipped, never a failed boot).
+      await this.#rewrapKeys("boot", () => secretConfigOf(this.options));
       // Profile sync: journal user writes atomically (triggers), so a change whose after-hook never ran (the DO died
       // in between) is recovered by the outbox alarm. A table rebuild drops triggers and an added column or a kind
       // change must reach the delete trigger's body: they are re-created (atomically) unless sqlite_master already
@@ -467,7 +468,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * is older (or bare hex once a versioned one is bound), in one transaction. At boot no other event runs meanwhile;
      * elsewhere each write applies only to the value it was planned from.
      */
-    async #rewrapKeys(when: "boot" | "rotation", c: SecretConfig): Promise<void> {
+    async #rewrapKeys(when: "boot" | "rotation", c: SecretConfig | (() => SecretConfig)): Promise<void> {
       const r = await rewrapKeys({ sql: this.ctx.storage.sql, n: jwksNames(this.options), c, transaction: (fn) => this.ctx.storage.transactionSync(fn) });
       // Never a reason for the object not to start: Better Auth reads the keys as before.
       if (r.error !== undefined) console.error(`ember: auth key re-wrap (${when}) failed: ${r.error}`);

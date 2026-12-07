@@ -254,13 +254,15 @@ export type RewrapResult = { grantUnreadable: boolean; error?: string };
 
 /**
  * D-b12 step 1 as the DO runs it at boot and in `rotateJwks`: plan, then write in one transaction (`transaction`, the
- * DO's `transactionSync`). Never throws: a failure, the write included, is answered for the caller to log, and Better
- * Auth reads the keys as before.
+ * DO's `transactionSync`). Never throws: a failure, computing the secret config (`c`, a function at boot: a malformed
+ * `BETTER_AUTH_SECRETS` throws there) and the write included, is answered for the caller to log, and Better Auth reads
+ * the keys as before.
  */
-export async function rewrapKeys(o: { sql: SqlLike; n: JwksNames | null; c: SecretConfig; transaction: (fn: () => void) => void; now?: number }): Promise<RewrapResult> {
+export async function rewrapKeys(o: { sql: SqlLike; n: JwksNames | null; c: SecretConfig | (() => SecretConfig); transaction: (fn: () => void) => void; now?: number }): Promise<RewrapResult> {
   let grantUnreadable = false;
   try {
-    const plan = await planRewrap(o.sql, o.n, o.c, o.now);
+    const c = typeof o.c === "function" ? o.c() : o.c;
+    const plan = await planRewrap(o.sql, o.n, c, o.now);
     grantUnreadable = plan.grantUnreadable;
     if (plan.grant || plan.jwk) o.transaction(() => applyRewrap(o.sql, o.n, plan));
     return { grantUnreadable };

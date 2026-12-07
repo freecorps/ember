@@ -496,6 +496,25 @@ describe("the boot re-wrap: write-free by default, never fatal", () => {
     }
   });
 
+  it("a malformed BETTER_AUTH_SECRETS (the boot's secret config throws) is answered, never thrown; nothing is written", async () => {
+    const d = authDO({ secrets: legacy });
+    await d.signingKey();
+    const before = readGrantKey(d.store.sql)!.raw;
+    const saved = process.env.BETTER_AUTH_SECRETS;
+    process.env.BETTER_AUTH_SECRETS = "no-version-separator";
+    try {
+      // What the DO's boot passes: the config computed inside the pass, from options without versioned secrets.
+      const r = recording(d.store.sql);
+      const result = await rewrapKeys({ sql: r.sql, n: d.n, c: () => secretConfigOf({ secret: BASE }), transaction: (fn) => fn() });
+      expect(result).toEqual({ grantUnreadable: false, error: "auth: invalid BETTER_AUTH_SECRETS entry" });
+      expect(r.writes()).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.BETTER_AUTH_SECRETS;
+      else process.env.BETTER_AUTH_SECRETS = saved;
+    }
+    expect(readGrantKey(d.store.sql)!.raw).toBe(before);
+  });
+
   it("a failing write (the re-wrap's UPDATE) is answered, never thrown, and the keys stay as they were", async () => {
     const d0 = authDO({ secrets: legacy });
     await d0.signingKey();
