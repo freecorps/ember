@@ -50,7 +50,9 @@ the prebuilt copy, and does an `ember dev` mutation + query round-trip. It delet
 Every pull request that changes what an operator sees or must do (a deploy step, a refusal, a release-noted behavior;
 each slice of the bucketed shard catalog, #218, `docs/design/catalog.md` §13, K17) carries an **"Operator notes"**
 section in its description, "None" included. The release PR aggregates the notes of every PR it ships under
-**"Breaking / operator notes"**, so the release notes list them in one place.
+**"Breaking / operator notes"**, and that section of the merged release PR *is* the release's notes: nothing
+generates or publishes notes automatically (the publish job below only runs `npm publish`). If a GitHub Release is
+created for the tag, whoever creates it copies that section into the Release's body by hand.
 
 ## Publishing (GitHub Actions, recommended)
 
