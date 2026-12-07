@@ -374,6 +374,34 @@ describe("the forward and the mirror (catalog §4.2, §9.2)", () => {
     expect(await legacyRow(name!)).toBe(500);
   });
 
+  it("a mirror batch reads max(rowid) once, upserts each row in one statement, and counts only real inserts (Mira r4828487833)", async () => {
+    const [older, later, fresh1, fresh2] = names("once", 4);
+    expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [{ shard: older!, registeredAt: 900 }, { shard: later!, registeredAt: 100 }] })).toMatchObject({ applied: 2 });
+    type Recorded = LegacyHost & { stmts?: string[]; realDb?: LegacyHost["db"] };
+    await runInDurableObject(gm(), (i: Shard) => {
+      const host = legacyOf(i).host as Recorded;
+      const db = (host.realDb = host.db);
+      const stmts: string[] = (host.stmts = []);
+      host.db = { exec: (sql, ...p) => (stmts.push(sql), db.exec(sql, ...p)), transaction: (f) => db.transaction(f) };
+    });
+    // One row updated to an earlier time, one unchanged (a later time), two new: `applied` counts the two inserts.
+    const rows = [{ shard: older!, registeredAt: 500 }, { shard: later!, registeredAt: 200 }, { shard: fresh1!, registeredAt: 7 }, { shard: fresh2!, registeredAt: 8 }];
+    expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows })).toEqual({ ok: true, state: "applied", applied: 2 });
+    const stmts = await runInDurableObject(gm(), (i: Shard) => {
+      const host = legacyOf(i).host as Recorded;
+      const out = host.stmts!;
+      host.db = host.realDb!;
+      delete host.stmts;
+      delete host.realDb;
+      return out;
+    });
+    const onTable = stmts.filter((q) => q.includes("_ember_shard_directory"));
+    expect(onTable.filter((q) => /MAX\(rowid\)/i.test(q))).toHaveLength(1);
+    expect(onTable.filter((q) => /^INSERT INTO _ember_shard_directory .* RETURNING rowid/.test(q))).toHaveLength(rows.length);
+    expect(onTable.filter((q) => /^\s*SELECT/i.test(q) && !/MAX\(rowid\)/i.test(q))).toEqual([]);
+    expect([await legacyRow(older!), await legacyRow(later!), await legacyRow(fresh1!), await legacyRow(fresh2!)]).toEqual([500, 100, 7, 8]);
+  });
+
   it("crash between the mirror's awaits: global:main applied, the bucket did not record it; the batch is resent and is harmless", async () => {
     const [name] = names("crash", 1);
     const b = bucketOf(name!, N);

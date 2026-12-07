@@ -284,11 +284,16 @@ export class LegacyCatalog {
     return this.host.db.transaction(() => {
       // A rowid above the previous maximum is a new row: the transaction inserts after it, and nothing else writes the
       // table meanwhile (a DO runs one transaction at a time), so the rows it adds are exactly (max, new max].
+      // One read of the maximum per batch; the new maximum is the highest rowid inserted.
       const max = this.maxRowid();
       const atMax = this.cursor >= max;
       let inserted = 0;
-      for (const r of rows) if (upsertLegacyRow(this.host.db, r.shard, r.registeredAt, max)) inserted++;
-      if (atMax && inserted && legacyRank(this.phase) >= 1) this.host.setMeta("dir_copy_cursor", String(this.maxRowid()));
+      let top = max;
+      for (const r of rows) {
+        const id = upsertLegacyRow(this.host.db, r.shard, r.registeredAt, max);
+        if (id) (inserted++, (top = Math.max(top, id)));
+      }
+      if (atMax && inserted && legacyRank(this.phase) >= 1) this.host.setMeta("dir_copy_cursor", String(top));
       also?.();
       return inserted;
     });
