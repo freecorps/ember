@@ -50,6 +50,7 @@ import type {
 } from "./worker.ts";
 
 export type { AuthStaticSettings };
+export type { AuthKeyStatus, AuthSigningKey, RotatedJwks } from "./refresh/keys.ts";
 
 export interface EmberAuthLazySettings extends EmberAuthSettings {
   /** From the CLI (`authStaticSettings(config)`); null or absent: the config is loaded to verify. */
