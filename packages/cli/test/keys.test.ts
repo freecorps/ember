@@ -74,6 +74,29 @@ describe("key rotation by secret generation", () => {
     expect(reads).not.toContain("/api/auth/jwks");
   });
 
+  it("EMBER_AUTH_JWKS gets every key of the answer, past 100 (#298): the Auth DO's whole published set, in its order", async () => {
+    const puts: Record<string, string> = {};
+    const client = {
+      call: async (method: string, _path: string, body?: any) => {
+        if (method === "PUT") puts[body.name] = body.text;
+        return method === "GET" ? [{ name: "EMBER_AUTH_JWKS", type: "secret_text" }] : null;
+      },
+    } as any;
+    const keys = Array.from({ length: 150 }, (_, i) => ({ kid: `k${i}`, kty: "OKP", crv: "Ed25519", alg: "EdDSA", x: `x${i}` }));
+    const fetchImpl = (async (u: URL | string) => {
+      const p = new URL(String(u)).pathname;
+      if (p === "/api/_ember/auth/status") return Response.json({ ok: true, grantKey: "absent", wrappedUnder: 0 });
+      if (p === "/api/_ember/keys/rotate-once") return Response.json({ ok: true, kids: keys.map((k) => k.kid), keys });
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+    const lines: string[] = [];
+    const r = await rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds: ["jwt"], fetch: fetchImpl, log: (l) => lines.push(l), sleep: async () => {} });
+    expect(r.jwt?.jwksSecret).toBe(true);
+    expect(r.jwt?.kids).toHaveLength(150);
+    expect(JSON.parse(puts.EMBER_AUTH_JWKS!)).toEqual({ keys });
+    expect(lines.join("\n")).toMatch(/EMBER_AUTH_JWKS refreshed from the Auth DO \(150 keys\)/);
+  });
+
   it("an older runtime's answer carries no keys: EMBER_AUTH_JWKS is left as it is, with a warning, and the public /jwks is not read", async () => {
     const calls: string[] = [];
     const client = {
