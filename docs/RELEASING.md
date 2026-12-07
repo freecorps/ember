@@ -45,11 +45,20 @@ bun scripts/release.ts publish --dry-run --no-build
 and consumer type checks (bundler and NodeNext). It also imports the packages on Node, builds the dashboard from
 the prebuilt copy, and does an `ember dev` mutation + query round-trip. It deletes the temp dirs afterwards.
 
+## Operator notes
+
+Every pull request that changes what an operator sees or must do (a deploy step, a refusal, a release-noted behavior;
+each slice of the bucketed shard catalog, #218, `docs/design/catalog.md` §13, K17) carries an **"Operator notes"**
+section in its description, "None" included. The release PR aggregates the notes of every PR it ships under
+**"Breaking / operator notes"**, so the release notes list them in one place.
+
 ## Publishing (GitHub Actions, recommended)
 
-1. Bump the version in every `packages/*/package.json` (they must all match), commit, and merge.
-2. `git tag v0.1.0 && git push origin v0.1.0`.
-3. `.github/workflows/release.yml` runs the whole of `ci.yml` (types, every test suite, `verify-pack` on Node 24)
+1. Collect the "Operator notes" of the PRs since the last release into the release PR's "Breaking / operator notes"
+   section (see above).
+2. Bump the version in every `packages/*/package.json` (they must all match), commit, and merge.
+3. `git tag v0.1.0 && git push origin v0.1.0`.
+4. `.github/workflows/release.yml` runs the whole of `ci.yml` (types, every test suite, `verify-pack` on Node 24)
    and `verify-pack` on Node 22, then `build` and
    `bun scripts/release.ts publish --provenance --expect-version v0.1.0`. The job fails if the tag does not match
    the package versions. Versions already on npm are skipped, so a partially failed release can be re-run. A package that fails to publish does not stop the others: everything that does not depend on it still goes out, and the job fails at the end naming what is left. The usual cause is a new package: its first publish needs `NPM_TOKEN` (see below), because trusted publishing is set up per package that already exists.
