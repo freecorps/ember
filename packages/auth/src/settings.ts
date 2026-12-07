@@ -233,23 +233,18 @@ export function makeVerifier(o: {
 /** `Cache-Control` of `<basePath>/jwks` answered by the Worker (keys rotate with a grace period of days). */
 export const JWKS_CACHE_CONTROL = "public, max-age=300";
 
-/**
- * `GET <basePath>/jwks` from the Worker's verifier (its cached copy of the Auth DO's JWKS), or null to let Better Auth
- * answer (another path or method, or the JWKS could not be read).
- */
-/**
- * Header of a `<basePath>/jwks` answered from the Auth DO's set, whose keys come newest first (#298): `ember deploy`
- * keeps the newest that fit in EMBER_AUTH_JWKS. Without it (Better Auth answered, or an older runtime) the order is the
- * table's, oldest first before #298.
- */
-export const JWKS_ORDER_HEADER = "x-ember-jwks-order";
 
 /** `GET <basePath>/jwks`: public keys, never behind the captcha gate. */
 export const isJwksRequest = (request: Request, route: string) => route === "/jwks" && request.method === "GET";
 
+/**
+ * `GET <basePath>/jwks` from the Worker's verifier (its cached copy of the Auth DO's JWKS, served as the DO answered it:
+ * newest first and marked `order: "newest-first"` by a DO with #298), or null to let the Auth DO answer (another path or
+ * method, or the JWKS could not be read).
+ */
 export async function jwksFromVerifier(request: Request, route: string, verifier: () => Promise<Verifier> | Verifier): Promise<Response | null> {
   if (!isJwksRequest(request, route)) return null;
   const jwks = await (await verifier()).publicJwks();
   if (!jwks) return null;
-  return new Response(JSON.stringify(jwks), { headers: { "content-type": "application/json", "cache-control": JWKS_CACHE_CONTROL, [JWKS_ORDER_HEADER]: "newest-first" } });
+  return new Response(JSON.stringify(jwks), { headers: { "content-type": "application/json", "cache-control": JWKS_CACHE_CONTROL } });
 }

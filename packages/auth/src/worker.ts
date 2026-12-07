@@ -21,7 +21,7 @@ import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
-import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
+import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, JWKS_CACHE_CONTROL, jwksFromVerifier, makeVerifier, rotatedSecretsOf, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
   assertPasswordRules,
   defaultHasher,
@@ -34,22 +34,28 @@ import {
 } from "./password.ts";
 import {
   allKids,
+  drainJwks,
   GrantKeyUnreadable,
-  JWKS_BATCH,
+  jwksBootWarnings,
   jwksGraceMs,
   jwksNames,
+  jwksReadLimit,
   keyStatus,
   loadSigningKey,
+  jwksTokenTtlMs,
   maintainJwks,
   missingKids,
   newestFirst,
+  noteJwksRowid,
   RefreshDisabled,
   rewrapKeys,
   rotateJwkRows,
   rotateOnce,
   secretConfigOf,
+  settleJwks,
   type AuthKeyStatus,
   type AuthSigningKey,
+  type OrderedJwks,
   type RotatedJwks,
   type SecretConfig,
   type SigningKeyMemo,
@@ -114,7 +120,8 @@ export interface AuthRpc {
   handle(request: Request, plan?: PasswordPlan): Promise<Response>;
   credentialHash(lookup: CredentialLookup): Promise<string | null>;
   lookupSession(q: SessionQuery): Promise<SessionInfo | null>;
-  getJwks(): Promise<JSONWebKeySet>;
+  /** Newest first, marked `order: "newest-first"` (#298). */
+  getJwks(): Promise<OrderedJwks>;
   stats(): Promise<AuthStats>;
   /** Current user row for profile sync (outbox recovery), or null. */
   userForSync(id: string): Promise<Record<string, unknown> | null>;
@@ -376,7 +383,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         secret: baseSecretOf(settings, env),
         ...(rotatedOf(env).length ? { secrets: [...rotatedOf(env), { version: 0, value: baseSecretOf(settings, env) }] } : {}),
         ...(baseURL ? { baseURL } : {}),
-        database: doSqliteAdapter(executor),
+        // Under `generateId: "serial"` a minted key's id is its rowid, at the end of the table: the mark follows it (#298).
+        database: doSqliteAdapter(executor, {
+          onCreate: (table, row) => {
+            const n = jwksNames(this.options);
+            if (n?.idIsRowid && table === n.table) noteJwksRowid(ctx.storage.sql, Number(row[n.id]));
+          },
+        }),
         password,
         ...(sync ? { onUserChange: (event, user) => sync(event, user, { storage: ctx.storage, env }) } : {}),
         // Only `ember dev` sets it (never EMBER_ENV, which `ember deploy --env local` would also produce).
@@ -419,16 +432,22 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
       await this.migrate();
-      // #298, before anything reads `jwks`: the first boot moves out the keys no earlier version ever published; then
-      // surplus live keys retired, the signing key first by rowid, a bounded batch of past-grace rows deleted.
-      const kept = maintainJwks({ sql: this.ctx.storage.sql, n: jwksNames(this.options), graceMs: jwksGraceMs(this.options), transaction: (fn) => this.ctx.storage.transactionSync(fn) });
-      if (kept.recovered) {
-        console.warn(
-          `ember: auth jwks recovered (#298): kept ${kept.recovered.kept} keys (the signing key and the ones /jwks published); ` +
-            `${kept.recovered.unpublished} keys no verifier ever had are deleted in batches of ${JWKS_BATCH}`,
-        );
-      }
+      // #298, before anything reads `jwks`: the keys no version ever published moved out (whenever another version
+      // appended past the rows it reads); surplus live keys retired, the signing key moved to the lowest rowid (not under
+      // `generateId: "serial"`, where the id is the rowid), a bounded batch of past-grace rows deleted.
+      const kept = maintainJwks({
+        sql: this.ctx.storage.sql,
+        n: jwksNames(this.options),
+        graceMs: jwksGraceMs(this.options),
+        readLimit: jwksReadLimit(this.options),
+        tokenTtlMs: jwksTokenTtlMs(this.options),
+        transaction: (fn) => this.ctx.storage.transactionSync(fn),
+      });
+      for (const line of jwksBootWarnings(kept)) console.warn(line);
       if (kept.error !== undefined) console.error(`ember: auth jwks maintenance (boot) failed: ${kept.error}`);
+      // The boot's own drain batch counts as this minute's (`#drainSome`).
+      this.#undrained = kept.undrained === true || kept.error !== undefined;
+      this.#drainedAt = Date.now();
       // The boot does not initialize Better Auth: the secret config is recomputed with Better Auth's rules, inside the
       // re-wrap's try (a malformed `BETTER_AUTH_SECRETS` is logged and the re-wrap skipped, never a failed boot).
       await this.#rewrapKeys("boot", () => secretConfigOf(this.options));
@@ -482,6 +501,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         sql,
         rotationId,
         kids: () => (n ? allKids(sql, n) : []),
+        // Before every answer, the replayed one too: a rotation that minted but failed before its ordering step (#298).
+        settle: () => settleJwks({ sql, n, transaction: (fn) => this.ctx.storage.transactionSync(fn) }),
         rotate: async () => {
           if (rotationDelay) await new Promise((r) => setTimeout(r, rotationDelay));
           if (!n) throw new Error("auth: no jwks table");
@@ -506,7 +527,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // D-b12 step 2: the new JWT key is minted under the newest generation; the grant key follows it here too.
           await this.#rewrapKeys("rotation", c);
           const { wrappedUnder } = await keyStatus(sql, n, c);
-          const ordered: RotatedJwks = { ...jwks, order: "newest-first" };
+          const ordered: RotatedJwks = jwks;
           return wrappedUnder === null ? ordered : { ...ordered, wrappedUnder };
         },
       });
@@ -590,7 +611,30 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async handle(request: Request, plan?: PasswordPlan) {
+      this.#drainSome();
+      // Better Auth's own `<basePath>/jwks` (the Worker's cache could not answer) comes in this DO's order, marked (#298).
+      if (request.method === "GET" && new URL(request.url).pathname === `${basePath}/jwks`) {
+        const jwks = await this.getJwks();
+        return new Response(JSON.stringify(jwks), { headers: { "content-type": "application/json", "cache-control": JWKS_CACHE_CONTROL } });
+      }
       return bounded(() => planStore.run(plan, () => this.auth.handler(strictSessionRequest(request, basePath))));
+    }
+
+    /** The recovery's unpublished table still holds rows (#298): `#drainSome` deletes the next batch. */
+    #undrained = false;
+    #drainedAt = 0;
+
+    /**
+     * One batch of the recovery's unpublished table (#298, `drainJwks`) on this object's own traffic, at most once a
+     * minute, while rows are left: the table is gone after ⌈rows / JWKS_BATCH⌉ minutes of traffic (an idle object is
+     * evicted, and its next boot drains). About 20 ms per batch; nothing at all once it is gone.
+     */
+    #drainSome(): void {
+      if (!this.#undrained || Date.now() - this.#drainedAt < 60_000) return;
+      this.#drainedAt = Date.now();
+      const r = drainJwks({ sql: this.ctx.storage.sql, transaction: (fn) => this.ctx.storage.transactionSync(fn) });
+      if (r.error !== undefined) console.error(`ember: auth jwks drain failed: ${r.error}`);
+      this.#undrained = r.left;
     }
 
     /** Physical table and column names of the models the direct reads below use (`tableSpecs`), or null. */
@@ -745,8 +789,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return toSessionInfo({ session: { id: key.id, expiresAt: Math.min(exp, Date.now() + 5 * 60_000) }, user });
     }
 
-    /** Better Auth's JWKS, newest key first (`newestFirst`: the CLI keeps the newest that fit in EMBER_AUTH_JWKS). */
-    async getJwks(): Promise<JSONWebKeySet> {
+    /**
+     * Better Auth's JWKS, newest key first and marked so (`newestFirst`: the CLI keeps the newest that fit in
+     * EMBER_AUTH_JWKS, whoever relays the set).
+     */
+    async getJwks(): Promise<OrderedJwks> {
+      this.#drainSome();
       return bounded(async () => {
         const set = (await this.auth.api.getJwks!()) as JSONWebKeySet;
         const n = jwksNames(this.options);
