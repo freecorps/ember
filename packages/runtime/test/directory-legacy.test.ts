@@ -482,6 +482,49 @@ describe("the registration's legacy write (V12, m9) and the bucket's alarm (I15)
     expect(await legacyRow(lost!)).not.toBeNull();
   });
 
+  it("the arm is issued before the answer, with no storage read awaited first (an arm after it is lost to a reset in between)", async () => {
+    // A reset after the answer and before a later arm strands the queue: the caller got `ok`, so no retry boots the
+    // bucket (round 0's A1). With `getAlarm` held, an arm deferred behind it has not run when `register` answers.
+    await drain(11);
+    await runInDurableObject(bucket(11), (_i: Shard, state) => {
+      state.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'mirror_alarm'");
+      return state.storage.deleteAlarm();
+    });
+    const [name] = names("armfirst", 1, 11);
+    const seen = await runInDurableObject(bucket(11), async (i: Shard, state) => {
+      const dir = inner(i).dir as unknown as { storage: DurableObjectStorage };
+      const real = dir.storage;
+      const armed: number[] = [];
+      let release = () => {};
+      const held = new Promise<void>((r) => (release = r));
+      dir.storage = new Proxy(real, {
+        get(t, k) {
+          if (k === "getAlarm") return async (o?: DurableObjectGetAlarmOptions) => (await held, t.getAlarm(o));
+          if (k === "setAlarm")
+            return (at: number | Date, o?: DurableObjectSetAlarmOptions) => {
+              armed.push(Number(at));
+              return t.setAlarm(at, o);
+            };
+          const v: unknown = Reflect.get(t, k);
+          return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+        },
+      });
+      try {
+        const r = await inner(i).dir.register({ ...L, b: 11, shard: name! });
+        return { ok: r.ok, armed: [...armed], meta: state.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'mirror_alarm'").toArray().map((m) => Number(m.v)) };
+      } finally {
+        release();
+        dir.storage = real;
+      }
+    });
+    expect(seen.ok).toBe(true);
+    expect(seen.armed).toHaveLength(1);
+    expect(seen.meta).toEqual(seen.armed);
+    expect(await runInDurableObject(bucket(11), (_i: Shard, state) => state.storage.getAlarm())).toBe(seen.armed[0]);
+    await drain(11);
+    expect(await legacyRow(name!)).not.toBeNull();
+  });
+
   it("legacyMirror answers per row: a name this version refuses is skipped and reported, the rest applied", async () => {
     const [good] = names("perrow", 1);
     expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [{ shard: "nocolon", registeredAt: 1 }, { shard: good!, registeredAt: 7 }] })).toEqual({ ok: true, state: "applied", applied: 1, skipped: ["nocolon"] });
