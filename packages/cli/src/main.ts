@@ -671,7 +671,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         try {
           shards = await catalogShards(() => D1Registry.open(accountClient(project, undefined, env.name), registryName(values.registry), { create: false, ddl: false }), project.config.project, env.name, {
             registry: registryName(values.registry),
-            ...(values.kind ? { kind: values.kind } : {}),
+            ...("kind" in values && values.kind ? { kind: values.kind } : {}),
           });
         } catch (e) {
           if (!(e instanceof CatalogUnavailableError)) throw e;
