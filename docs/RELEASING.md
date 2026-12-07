@@ -81,6 +81,8 @@ Both options publish with provenance.
 
 ## Publishing by hand (fallback)
 
+Collect the "Operator notes" first, as in step 1 above.
+
 ```sh
 npm login                                  # an account with publish rights on @freecorps
 bun run build
