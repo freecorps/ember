@@ -68,7 +68,8 @@ const TEST_READS = {
  * re-checking when the checker or a model changes, or a file whose protocol a model describes (§12.1's per-PR rule).
  * Each later slice adds the protocol files of the sub-model it extends. The seeded bugs run with the model, since they
  * test only the model (a stated deviation from §12.1, which lists them per PR unconditionally, D-25). The workflows
- * are listed for completeness: a change under .github/ is global and runs everything anyway.
+ * are not listed: a file under .github/ has no workspace owner, so `detectChanges` runs every job for it before this
+ * list is consulted.
  */
 export const MODEL_PATHS = [
   /^packages\/runtime\/test\/directory-model\//,
@@ -81,7 +82,6 @@ export const MODEL_PATHS = [
   /^packages\/server\/src\/directory\.ts$/,
   /^packages\/runtime\/src\/shard\.ts$/,
   /^packages\/runtime\/src\/replicated\.ts$/,
-  /^\.github\/workflows\/(ci|model-check)\.yml$/,
 ];
 
 /** Workspaces that have dedicated CI jobs outside `rest`. */
