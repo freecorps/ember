@@ -21,7 +21,7 @@ import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
-import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, JWKS_CACHE_CONTROL, jwksFromVerifier, makeVerifier, rotatedSecretsOf, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
+import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
   assertPasswordRules,
   defaultHasher,
@@ -612,12 +612,21 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     async handle(request: Request, plan?: PasswordPlan) {
       this.#drainSome();
-      // Better Auth's own `<basePath>/jwks` (the Worker's cache could not answer) comes in this DO's order, marked (#298).
-      if (request.method === "GET" && new URL(request.url).pathname === `${basePath}/jwks`) {
-        const jwks = await this.getJwks();
-        return new Response(JSON.stringify(jwks), { headers: { "content-type": "application/json", "cache-control": JWKS_CACHE_CONTROL } });
-      }
-      return bounded(() => planStore.run(plan, () => this.auth.handler(strictSessionRequest(request, basePath))));
+      const response = await bounded(() => planStore.run(plan, () => this.auth.handler(strictSessionRequest(request, basePath))));
+      // Better Auth's own `<basePath>/jwks` (the Worker's cache could not answer): Better Auth answers it (its hooks and
+      // headers), and its set comes in this DO's order, marked (#298).
+      if (request.method === "GET" && new URL(request.url).pathname === `${basePath}/jwks`) return this.#ordered(response);
+      return response;
+    }
+
+    async #ordered(response: Response): Promise<Response> {
+      const n = jwksNames(this.options);
+      if (!n || !response.ok || !(response.headers.get("content-type") ?? "").includes("application/json")) return response;
+      const body = (await response.clone().json().catch(() => null)) as JSONWebKeySet | null;
+      if (!body || typeof body !== "object" || !Array.isArray(body.keys)) return response;
+      const headers = new Headers(response.headers);
+      headers.delete("content-length");
+      return new Response(JSON.stringify(newestFirst(body, this.ctx.storage.sql, n)), { status: response.status, statusText: response.statusText, headers });
     }
 
     /** The recovery's unpublished table still holds rows (#298): `#drainSome` deletes the next batch. */
