@@ -426,14 +426,14 @@ describe("ember deploy with ember/auth.config.ts (mocked Cloudflare API)", () =>
   const authBuild: NonNullable<DeployOptions["prebuilt"]> = { ...prebuilt, build: { ...prebuilt.build, auth: { kind: "local", project: "chat", syncShard: "global:main" } } };
   const JWKS = { keys: [{ kty: "OKP", crv: "Ed25519", x: "abc", kid: "k1", alg: "EdDSA" }] };
   /** The fake API plus the deployed Worker's public /api/auth/jwks (unreachable for the first `down` calls). */
-  const withWorker = (cf: ReturnType<typeof fakeCloudflare>, down = 0, jwks: { keys: unknown[] } = JWKS, headers: Record<string, string> = {}) => {
+  const withWorker = (cf: ReturnType<typeof fakeCloudflare>, down = 0, jwks: { keys: unknown[]; order?: string } = JWKS) => {
     const hits: string[] = [];
     const fetchImpl = (async (input: any, init?: RequestInit) => {
       const u = new URL(String(input));
       if (u.hostname.endsWith("workers.dev") || u.hostname === "app.example.com") {
         hits.push(u.href);
         if (hits.length <= down) return new Response("not yet", { status: 404 });
-        return new Response(JSON.stringify(jwks), { status: 200, headers });
+        return new Response(JSON.stringify(jwks), { status: 200 });
       }
       return cf.fetchImpl(input, init);
     }) as typeof fetch;
@@ -460,15 +460,15 @@ describe("ember deploy with ember/auth.config.ts (mocked Cloudflare API)", () =>
     expect(r.auth).toEqual({ url: "https://ember-chat-prod.acme.workers.dev", generatedSecret: true, jwks: "embedded" });
   });
 
-  it("a JWKS over 5 KB (#298): the newest keys that fit, newest first by the Worker's order header (else from the end), a warning, never a failed deploy", async () => {
+  it("a JWKS over 5 KB (#298): the newest keys that fit when the set says its order (else its first and last, then from the end), a warning, never a failed deploy", async () => {
     const key = (i: number) => ({ alg: "EdDSA", crv: "Ed25519", kty: "OKP", x: `${String(i).padStart(6, "0")}${"x".repeat(37)}`, kid: `${String(i).padStart(6, "0")}${"k".repeat(26)}` });
     const keys = Array.from({ length: 80 }, (_, i) => key(i));
-    for (const [headers, expected] of [
-      [{ "x-ember-jwks-order": "newest-first" }, keys],
-      [{}, [...keys].reverse()],
+    for (const [jwks, expected, note] of [
+      [{ keys, order: "newest-first" }, keys.slice(0, 35), "the 35 newest of 80 keys"],
+      [{ keys }, [keys[0]!, ...keys.slice(46)], "35 of 80 keys (the set came without its order: its first and last, then from the end)"],
     ] as const) {
       const cf = fakeCloudflare({ exists: false, classes: [] });
-      const w = withWorker(cf, 0, { keys }, headers);
+      const w = withWorker(cf, 0, jwks);
       const lines: string[] = [];
       const r = await run(w.fetchImpl, { prebuilt: authBuild, sleep: async () => {}, log: (l) => lines.push(l) });
       expect(r.auth?.jwks).toBe("embedded");
@@ -476,9 +476,9 @@ describe("ember deploy with ember/auth.config.ts (mocked Cloudflare API)", () =>
       expect(put!.name).toBe("EMBER_AUTH_JWKS");
       expect(Buffer.byteLength(put!.text)).toBeLessThanOrEqual(4_800);
       const written = (JSON.parse(put!.text) as { keys: unknown[] }).keys;
-      expect(written).toEqual(expected.slice(0, 35));
+      expect(written).toEqual(expected);
       expect(lines.join("\n")).toMatch(/embedded the JWKS \(35 keys\) as EMBER_AUTH_JWKS/);
-      expect(lines.join("\n")).toMatch(/warning: EMBER_AUTH_JWKS holds the 35 newest of 80 keys/);
+      expect(lines.join("\n")).toContain(`warning: EMBER_AUTH_JWKS holds ${note} (Cloudflare caps a secret at 5 KB)`);
     }
   });
 

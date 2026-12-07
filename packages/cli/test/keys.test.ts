@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { EMBER_AUTH_JWKS_BUDGET, embeddedJwks } from "../src/auth-jwks.ts";
+import { EMBER_AUTH_JWKS_BUDGET, embeddedJwks, embeddedJwksNote } from "../src/auth-jwks.ts";
 import { generations, keysStatus, planRotation, rotateKeys } from "../src/keys.ts";
 import { main } from "../src/main.ts";
 import { cleanup, sampleProject } from "./helpers.ts";
@@ -71,8 +71,7 @@ describe("key rotation by secret generation", () => {
     }) as typeof fetch;
     const r = await rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds: ["jwt"], fetch: fetchImpl, log: () => {}, sleep: async () => {} });
     expect(r.jwt).toEqual({ kids: ["old", "new"], jwksSecret: true });
-    // The same set, newest first: an answer without `order` is in table order (oldest first) and is read from the end.
-    expect(JSON.parse(puts.EMBER_AUTH_JWKS!)).toEqual({ keys: [{ kid: "new" }, { kid: "old" }] });
+    expect(JSON.parse(puts.EMBER_AUTH_JWKS!)).toEqual({ keys: [{ kid: "old" }, { kid: "new" }] });
     expect(reads).not.toContain("/api/auth/jwks");
   });
 
@@ -116,12 +115,29 @@ describe("key rotation by secret generation", () => {
     expect(lines.join("\n")).toMatch(/warning: EMBER_AUTH_JWKS holds the 35 newest of 150 keys \(Cloudflare caps a secret at 5 KB\); the Worker verifies a token signed with another key through the Auth DO/);
   });
 
-  it("an answer without `order` (an older Auth DO: table order, oldest first) is read from the end: the newest keys still go in", async () => {
-    const keys = Array.from({ length: 60 }, (_, i) => edKey(i));
-    const { puts } = await rotateAnswering({ kids: keys.map((k) => k.kid), keys });
-    const written = (JSON.parse(puts.EMBER_AUTH_JWKS!) as { keys: unknown[] }).keys;
-    expect(written).toEqual([...keys].reverse().slice(0, written.length));
-    expect(written[0]).toEqual(keys.at(-1));
+  it("an answer without `order` keeps its first and its last key whatever its order, then the others from the end (#298)", async () => {
+    // Where the signing key is in a set that does not say its order: the first row (table order after #298 moved it
+    // there: Better Auth's own /jwks, a rollback to an older runtime), the first key (a newer Auth DO behind an older
+    // runtime, which drops `order`: newest first), or the last row (an older Auth DO, table order: oldest first; a newer
+    // Worker in front of it adds no mark, which only the Auth DO that ordered the set gives).
+    const keys = Array.from({ length: 80 }, (_, i) => edKey(i));
+    const signing = edKey(999);
+    const origins = {
+      "Better Auth's own /jwks after #298 (table order, signing key moved first)": [signing, ...keys],
+      "a rollback to an older runtime after #298 ran (table order)": [signing, ...keys],
+      "a newer Auth DO behind an older runtime (newest first, the mark dropped)": [signing, ...[...keys].reverse()],
+      "an older Auth DO, whatever Worker is in front (table order, oldest first)": [...keys, signing],
+    };
+    for (const [origin, set] of Object.entries(origins)) {
+      const { puts, lines } = await rotateAnswering({ kids: set.map((k) => k.kid), keys: set });
+      const written = (JSON.parse(puts.EMBER_AUTH_JWKS!) as { keys: Array<{ kid: string }> }).keys;
+      expect(written.map((k) => k.kid), origin).toContain(signing.kid);
+      expect(written[0], origin).toEqual(set[0]);
+      expect(written.at(-1), origin).toEqual(set.at(-1));
+      // The first, then the last 34: in the set's own order.
+      expect(written, origin).toEqual([set[0], ...set.slice(set.length - 34)]);
+      expect(lines.join("\n"), origin).toMatch(/warning: EMBER_AUTH_JWKS holds 35 of 81 keys \(the set came without its order: its first and last, then from the end\)/);
+    }
   });
 
   it("a set that fits is written whole, newest first, with no warning", async () => {
@@ -131,12 +147,34 @@ describe("key rotation by secret generation", () => {
     expect(lines.join("\n")).not.toMatch(/EMBER_AUTH_JWKS holds/);
   });
 
-  it("embeddedJwks: the budget is in UTF-8 bytes; nothing fits → no text", () => {
+  it("embeddedJwks: the budget is in UTF-8 bytes, not string length; nothing fits → nothing written, and the note says so", () => {
     const keys = [edKey(1), edKey(2)];
-    expect(embeddedJwks(keys, true, 100)).toEqual({ text: null, kept: 0, total: 2 });
+    expect(embeddedJwks({ keys, order: "newest-first" }, 100)).toEqual({ text: null, kept: 0, total: 2, ordered: true });
     const one = JSON.stringify({ keys: [keys[0]] });
-    expect(embeddedJwks(keys, true, Buffer.byteLength(one))).toEqual({ text: one, kept: 1, total: 2 });
-    expect(embeddedJwks([{ kid: "é".repeat(10) }], true, 25).kept).toBe(0);
+    expect(embeddedJwks({ keys, order: "newest-first" }, Buffer.byteLength(one))).toEqual({ text: one, kept: 1, total: 2, ordered: true });
+    // `{"keys":[{"kid":"éééééééééé"}]}`: 31 characters, 41 bytes.
+    const wide = { keys: [{ kid: "é".repeat(10) }] };
+    expect(JSON.stringify(wide).length).toBe(31);
+    expect(embeddedJwks(wide, 35).kept).toBe(0);
+    expect(embeddedJwks(wide, 40).kept).toBe(0);
+    expect(embeddedJwks(wide, 41)).toEqual({ text: JSON.stringify(wide), kept: 1, total: 1, ordered: false });
+    // The note matches what is written: nothing, the newest, or the first and last then from the end.
+    expect(embeddedJwksNote(embeddedJwks({ keys, order: "newest-first" }, 100))).toBe(
+      "no key fits in EMBER_AUTH_JWKS (Cloudflare caps a secret at 5 KB): it was not written; the Worker verifies through the Auth DO",
+    );
+    expect(embeddedJwksNote(embeddedJwks({ keys, order: "newest-first" }, Buffer.byteLength(one)))).toBe(
+      "EMBER_AUTH_JWKS holds the 1 newest of 2 keys (Cloudflare caps a secret at 5 KB); the Worker verifies a token signed with another key through the Auth DO",
+    );
+    expect(embeddedJwksNote(embeddedJwks({ keys }))).toBeNull();
+  });
+
+  it("no key of the answer fits: EMBER_AUTH_JWKS is not written, and the warning says so (never that it was refreshed)", async () => {
+    const huge = { kid: "huge", kty: "OKP", x: "x".repeat(6_000) };
+    const { r, puts, lines } = await rotateAnswering({ kids: ["huge"], keys: [huge], order: "newest-first" });
+    expect(puts.EMBER_AUTH_JWKS).toBeUndefined();
+    expect(r.jwt?.jwksSecret).toBe(false);
+    expect(lines.join("\n")).not.toMatch(/refreshed/);
+    expect(lines.join("\n")).toMatch(/warning: no key fits in EMBER_AUTH_JWKS \(Cloudflare caps a secret at 5 KB\): it was not written/);
   });
 
   it("an older runtime's answer carries no keys: EMBER_AUTH_JWKS is left as it is, with a warning, and the public /jwks is not read", async () => {
@@ -377,8 +415,7 @@ describe("key rotation by secret generation", () => {
     expect(r.jwt).toEqual({ kids: ["k0", "k1"], jwksSecret: true, wrappedUnder: 3 });
     expect(r.authSecret?.removed).toEqual(["EMBER_AUTH_SECRET_R1"]);
     // EMBER_AUTH_JWKS gets the Auth DO's set, not the public /jwks (still the old one): never read.
-    // Newest first (the answer carries no `order`: table order, read from the end).
-    expect(d.jwksSecret()).toEqual(["k1", "k0"]);
+    expect(d.jwksSecret()).toEqual(["k0", "k1"]);
     expect(d.log).not.toContain("GET /api/auth/jwks");
   });
 
@@ -396,8 +433,7 @@ describe("key rotation by secret generation", () => {
     expect(d.log.filter((l) => l === "rotate")).toHaveLength(2);
     expect(d.minted()).toEqual(["k1"]);
     expect(r.jwt?.kids).toEqual(["k0", "k1"]);
-    // Newest first (the answer carries no `order`: table order, read from the end).
-    expect(d.jwksSecret()).toEqual(["k1", "k0"]);
+    expect(d.jwksSecret()).toEqual(["k0", "k1"]);
     expect(r.authSecret?.removed).toEqual(["EMBER_AUTH_SECRET_R1"]);
   });
 
@@ -407,8 +443,7 @@ describe("key rotation by secret generation", () => {
     expect(d.minted()).toEqual(["k1"]);
     expect(d.log.filter((l) => l === "rotate")).toHaveLength(2);
     expect(r.jwt?.kids).toEqual(["k0", "k1"]);
-    // Newest first (the answer carries no `order`: table order, read from the end).
-    expect(d.jwksSecret()).toEqual(["k1", "k0"]);
+    expect(d.jwksSecret()).toEqual(["k0", "k1"]);
     expect(r.authSecret?.removed).toEqual(["EMBER_AUTH_SECRET_R1"]);
   });
 
