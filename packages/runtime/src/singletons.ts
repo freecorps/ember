@@ -50,9 +50,9 @@ interface Als<T> {
   run<R>(store: T, fn: () => R): R;
   getStore(): T | undefined;
 }
-type AlsModule = { AsyncLocalStorage?: new () => Als<SingletonCounts> };
+type AlsModule = { AsyncLocalStorage?: new () => Als<Required<SingletonCounts>> };
 
-let als: Als<SingletonCounts> | null = null;
+let als: Als<Required<SingletonCounts>> | null = null;
 /** The dynamic import of `node:async_hooks` while it is under way (`nodejs_als` without `nodejs_compat`), else null. */
 let alsLoading: Promise<void> | null = null;
 
@@ -114,10 +114,13 @@ export function singletonScope<R>(fn: () => R, fresh = false, on = true): R {
   const a = als;
   if (!on || !a || (!fresh && a.getStore() !== undefined)) return fn();
   scopesOpened = true;
-  return a.run({ global: 0, system: 0, auth: 0 }, fn);
+  return a.run(newScope(), fn);
 }
 
-const totals: Required<SingletonCounts> = { global: 0, system: 0, auth: 0, root: 0 };
+/** A scope's store: the same shape as the totals (every kind, `root` included), so a count is a plain increment. */
+const newScope = (): Required<SingletonCounts> => ({ global: 0, system: 0, auth: 0, root: 0 });
+
+const totals: Required<SingletonCounts> = newScope();
 /** Calls counted since the isolate started (the index of the next one): `singletonTotals().seen`. */
 let seen = 0;
 const RECENT_MAX = 256;
@@ -130,7 +133,7 @@ export function countSingletonCall(kind: SingletonKind, method: string): void {
   if (recent.length >= RECENT_MAX) recent.shift();
   recent.push(`${kind}.${method}`);
   const s = als?.getStore();
-  if (s) s[kind] = (s[kind] ?? 0) + 1;
+  if (s) s[kind]++;
 }
 
 /**
@@ -150,12 +153,16 @@ export function currentSingletonScope(): SingletonCounts | undefined {
   return scopesOpened ? als?.getStore() : undefined;
 }
 
-/** `takeSingletonCounts` for a scope kept by `currentSingletonScope`. */
+/**
+ * `takeSingletonCounts` for a scope kept by `currentSingletonScope`. The returned counts carry `root` only when it is not
+ * zero, so counts made before the root existed keep their shape.
+ */
 export function takeScopeCounts(s: SingletonCounts | undefined): SingletonCounts | null {
-  if (!s || (s.global === 0 && s.system === 0 && s.auth === 0 && !s.root)) return null;
-  const out: SingletonCounts = { global: s.global, system: s.system, auth: s.auth, ...(s.root ? { root: s.root } : {}) };
+  const root = s?.root ?? 0;
+  if (!s || (s.global === 0 && s.system === 0 && s.auth === 0 && root === 0)) return null;
+  const out: SingletonCounts = { global: s.global, system: s.system, auth: s.auth, ...(root ? { root } : {}) };
   s.global = s.system = s.auth = 0;
-  if (s.root) s.root = 0;
+  if (s.root !== undefined) s.root = 0;
   return out;
 }
 
@@ -260,7 +267,7 @@ export function scopeEntryPoints(proto: object, names: readonly string[], on: (i
       const a = als;
       if (!a || !on(this) || a.getStore() !== undefined) return method.apply(this, args);
       scopesOpened = true;
-      return a.run({ global: 0, system: 0, auth: 0 }, () => method.apply(this, args));
+      return a.run(newScope(), () => method.apply(this, args));
     };
     Object.defineProperty(wrapped, "name", { value: name });
     Object.defineProperty(proto, name, { value: wrapped, writable: true, configurable: true, enumerable: false });
