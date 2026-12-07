@@ -49,7 +49,7 @@ export function ensureTables(db: D1Like): Promise<void> {
   return p;
 }
 
-export type AuditOutcome = "started" | "ok" | "error" | "denied";
+export type AuditOutcome = "started" | "ok" | "error" | "denied" | "unknown";
 
 export interface AuditEntry {
   action: string;

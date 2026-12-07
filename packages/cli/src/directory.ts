@@ -120,7 +120,8 @@ const D1_NOW_MS = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
  * quarantine does not hold are reported, not sent; nothing to drop records nothing.
  *
  * The audit row never contradicts the drop: a drop that failed closes it `error` (a close that fails too leaves it
- * `started` and the drop's own error is thrown, not the close's); a drop that happened closes it `ok`, and a close
+ * `started` and the drop's own error is thrown, not the close's); a drop whose answer was lost (a timeout, a broken
+ * connection: the batch may have been applied) closes it `unknown`, naming that batch, never `error`; a drop that happened closes it `ok`, and a close
  * that fails then is returned as `auditWarning` (the row still says `started`), never recorded as `error`.
  */
 export async function pruneQuarantined(t: AdminTarget, names: string[] | "all", audit: PruneAudit): Promise<{ dropped: string[]; missing: string[]; auditId: number | null; auditWarning?: string }> {
@@ -136,17 +137,24 @@ export async function pruneQuarantined(t: AdminTarget, names: string[] | "all", 
   );
   const auditId = Number(rows[0]?.id);
   if (!Number.isSafeInteger(auditId)) throw new Error("ember shards directory prune: the audit_log insert returned no id; nothing was dropped");
-  const finish = (outcome: "ok" | "error", status: number, error: string | null) =>
+  const finish = (outcome: "ok" | "error" | "unknown", status: number, error: string | null) =>
     audit.exec(`UPDATE audit_log SET outcome = ?, status = ?, error = ?, finished_at = ${D1_NOW_MS} WHERE id = ?`, outcome, status, error, auditId);
   const dropped: string[] = [];
+  let batch: string[] = [];
   try {
     for (let i = 0; i < want.length; i += DROP_CHUNK) {
-      const r = await adminRequest<QuarantineReport>(t, "POST", "/api/_ember/shards/quarantine", { drop: want.slice(i, i + DROP_CHUNK), caller: `cli:${audit.actor}` });
+      batch = want.slice(i, i + DROP_CHUNK);
+      const r = await adminRequest<QuarantineReport>(t, "POST", "/api/_ember/shards/quarantine", { drop: batch, caller: `cli:${audit.actor}` });
       dropped.push(...r.dropped);
     }
   } catch (e) {
-    const message = `${String((e as Error).message)}${dropped.length ? ` (${dropped.length} dropped before the failure)` : ""}`;
-    await finish("error", e instanceof AdminApiError ? e.status : 0, message.slice(0, 500)).catch(() => undefined);
+    const before = dropped.length ? ` (${dropped.length} dropped before it)` : "";
+    // No answer (status 0: a timeout, or a connection that broke after the send): the batch may have been dropped.
+    const lost = !(e instanceof AdminApiError) || e.status === 0;
+    const message = lost
+      ? `${String((e as Error).message)}: the answer to the drop of ${batch.length} row${batch.length === 1 ? "" : "s"} ${JSON.stringify((summarizeArgs({ drop: batch }) as { drop: unknown }).drop)} was lost, so whether they were dropped is unknown${before}; \`ember shards directory status --quarantine\` shows what remains`
+      : `${String((e as Error).message)}${before}`;
+    await finish(lost ? "unknown" : "error", e instanceof AdminApiError ? e.status : 0, message.slice(0, 500)).catch(() => undefined);
     throw e;
   }
   try {
