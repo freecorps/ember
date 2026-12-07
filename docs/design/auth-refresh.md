@@ -191,7 +191,7 @@ On a DO renewal the Worker forwards the grant the request carried (`prev`, verif
 | `jwks` AFTER UPDATE WHEN `OLD.expiresAt IS NOT NEW.expiresAt` (a retirement; a re-wrap of `privateKey`, D-b12, writes nothing) | `k:<id>` (§4.2) |
 | `jwks` AFTER DELETE (an emergency deletion) | `kx:<id>` (§4.2) |
 
-#298's recovery (contracts.md "Key rotation") moves `jwks` rows no verifier ever had out of the table: it drops every trigger, index and view on `jwks` before renaming it, recreates them on the new `jwks` after the copy, and drains the moved table without triggers, so neither the copy nor the drain writes a feed row (the triggers on `jwks` survive it, and fire again for every later write).
+#298's recovery (contracts.md "Key rotation") moves `jwks` rows no verifier ever had out of the table: it drops every trigger, index and view that depends on `jwks` (transitively, through views) before renaming it, recreates them on the new `jwks` after the copy, in their original order, and drains the moved table without triggers, so neither the copy nor the drain writes a feed row (the triggers on `jwks` survive it, and fire again for every later write).
 
 A slide writes nothing; a no-op user write (only `updatedAt`) writes nothing; session INSERT writes nothing (a new session has no grant). There is no `member` or `organization` trigger: `claims` cannot read those rows (§2.6), and `org` comes from the session's `activeOrganizationId`.
 
