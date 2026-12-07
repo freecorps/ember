@@ -14,6 +14,10 @@
 //     runtime's own `shardStub` counts it; the public, uncounted one must not be given a singleton name);
 //   - `nativeShardStub` (the uncounted helper `@freecorps/ember-runtime` exports as `shardStub`, for app code) named
 //     anywhere but stubs.ts and the runtime's index.ts;
+//   - a name of the shard catalog's directory objects (#218, catalog C1, W24) outside DIR_FILES: `DIR_ROOT`, a
+//     `dirName(…)` call, or a string or template literal starting with `_dir:`. They are reached only through
+//     `dirStub(env, b)` and `rootStub(env)` (stubs.ts: `idFromName`, never a location hint, the root counted under
+//     `root`); a `shardStub(…, DIR_ROOT)` would escape both;
 // and checks that `SHARD_ENTRY_POINTS` (packages/runtime/src/shard.ts) lists exactly the Shard's public methods (RPC
 // exposes every one that is not `private`/`#private`/`static`; a computed string-literal name, `["query"]()`, counts
 // as its text), so each one runs in a counting scope; a public function-valued field (an arrow property) is refused:
@@ -42,6 +46,12 @@ const STUBS_FILE = "packages/runtime/src/stubs.ts";
 /** Files that may name `nativeShardStub`: where it is defined, and the entry point that exports it as `shardStub`. */
 const NATIVE_STUB_FILES = new Set([STUBS_FILE, "packages/runtime/src/index.ts"]);
 export const SHARD_FILE = "packages/runtime/src/shard.ts";
+/** Files that may name the shard catalog's directory objects (`_dir:root`, `_dir:<b>`). */
+export const DIR_FILES: Record<string, string> = {
+  [STUBS_FILE]: "dirStub / rootStub / isDirectoryId: the only stubs of the directory objects",
+  "packages/runtime/src/directory.ts": "defines DIR_ROOT and dirName and reads a role from a name; it never makes a stub (no binding)",
+};
+const DIR_HELPERS = "the shard catalog's directory objects are reached only through dirStub(env, b) / rootStub(env) (packages/runtime/src/stubs.ts: no location hint, the root counted)";
 
 const ID_METHODS = new Set(["idFromName", "getByName", "idFromString"]);
 /**
@@ -49,10 +59,12 @@ const ID_METHODS = new Set(["idFromName", "getByName", "idFromString"]);
  * `nativeShardStub`; `\\u` and `\\x` keep files with escaped names (`\\u0053YSTEM`, `"\\x53YSTEM"`). Every name a
  * rule looks at must match: the test checks one snippet per rule.
  */
-export const MENTIONS = /idFromName|getByName|idFromString|SHARD|SYSTEM|AUTH|shardStub|ShardStub|\\[ux]/;
+export const MENTIONS = /idFromName|getByName|idFromString|SHARD|SYSTEM|AUTH|shardStub|ShardStub|_dir:|DIR_ROOT|dirName|\\[ux]/;
 const BINDINGS = new Set(["SHARD", "SYSTEM", "AUTH"]);
 /** Arguments that name a singleton instance: the message then points at the helper to use. */
 const SINGLETON_ARG = /^(["'`](system|auth|global:main)["'`]|REPLICATED_SOURCE|.*\binstance\b.*)$/;
+/** Arguments that name a directory object (the message then points at dirStub / rootStub). */
+const DIR_ARG = /["'`]_dir:|\bDIR_ROOT\b|\bdirName\s*\(/;
 
 function parse(path: string, text: string): ts.SourceFile {
   const kind = path.endsWith(".tsx") ? ts.ScriptKind.TSX : path.endsWith(".js") || path.endsWith(".mjs") ? ts.ScriptKind.JS : ts.ScriptKind.TS;
@@ -91,7 +103,9 @@ export function checkFile(path: string, text: string): Violation[] {
         const singleton = SINGLETON_ARG.test(args.trim()) || (receiver !== null && BINDINGS.has(accessedName(receiver) ?? ""));
         add(
           node,
-          singleton
+          DIR_ARG.test(args)
+            ? `a shard catalog directory id, ${name}(${args}): ${DIR_HELPERS}`
+            : singleton
             ? `a singleton Durable Object id, ${name}(${args}): singletons go through singletonStub (packages/runtime/src/stubs.ts) or authStub (packages/auth/src/stub.ts)`
             : `a Durable Object id by name or id string, ${name}(${args}): a singleton (global:main, System, Auth) goes through singletonStub / authStub; another named Durable Object needs a reviewed NAMED_ID_FILES entry in scripts/check-singletons.ts`,
         );
@@ -100,6 +114,12 @@ export function checkFile(path: string, text: string): Violation[] {
         const args = node.arguments.map((a) => a.getText(sf));
         if (args.some((a) => /^REPLICATED_SOURCE$|^["'`]global:main["'`]$/.test(a.trim()))) add(node, `shardStub(${args.join(", ")}) makes a global:main stub outside stubs.ts: use singletonStub(env, "global", manifest)`);
       }
+    }
+    if (!(path in DIR_FILES)) {
+      if (ts.isIdentifier(node) && node.text === "DIR_ROOT" && !ts.isImportSpecifier(node.parent)) add(node, `names DIR_ROOT outside stubs.ts: ${DIR_HELPERS}`);
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "dirName") add(node, `calls dirName(…) outside stubs.ts: ${DIR_HELPERS}`);
+      const literal = ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ? node.text : ts.isTemplateExpression(node) ? node.head.text : null;
+      if (literal !== null && literal.startsWith("_dir:") && !ts.isImportDeclaration(node.parent)) add(node, `names a directory object (${node.getText(sf)}) outside stubs.ts: ${DIR_HELPERS}`);
     }
     if (!NATIVE_STUB_FILES.has(path) && ts.isIdentifier(node) && node.text === "nativeShardStub") {
       add(node, "names nativeShardStub, the uncounted stub helper exported for app code: the runtime and components use shardStub / singletonStub (packages/runtime/src/stubs.ts), which count global:main");

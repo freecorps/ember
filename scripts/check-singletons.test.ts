@@ -160,11 +160,32 @@ export const SHARD_ENTRY_POINTS = [${listed}] as const;`;
       `env.\\u0053YSTEM`,
       `env["\\x53YSTEM"].get(id)`,
       `env["\\x41UTH"]`,
+      `shardStub(env, m, DIR_ROOT)`,
+      `shardStub(env, m, dirName(b))`,
+      `const s = "_dir:root";`,
     ];
     for (const code of snippets) {
       expect(MENTIONS.test(code)).toBe(true);
       expect(messages("packages/runtime/src/x.ts", code).length).toBeGreaterThan(0);
     }
+  });
+
+  test("W24: the directory objects are named only in stubs.ts (dirStub / rootStub) and directory.ts (#218)", () => {
+    const dir = (path: string, code: string) => messages(path, code).filter((m) => m.includes("dirStub(env, b) / rootStub(env)"));
+    // A raw idFromName of a `_dir:` name fails anywhere else, and names the helpers.
+    expect(dir("packages/runtime/src/actions.ts", `env.SHARD.idFromName("_dir:3")`)).toHaveLength(2); // the id and the literal
+    expect(messages("packages/runtime/src/actions.ts", `ns.idFromName(DIR_ROOT)`)[0]).toMatch(/a shard catalog directory id, idFromName\(DIR_ROOT\)/);
+    // An uncounted, location-hinted shardStub to the root or a bucket fails (the review's probe a, b, c).
+    expect(dir("packages/runtime/src/actions.ts", `import { DIR_ROOT } from "./directory.ts";\nshardStub(env, m, DIR_ROOT).dirOccupancy(a);`)).toHaveLength(1);
+    expect(dir("packages/runtime/src/actions.ts", `shardStub(env, m, "_dir:root")`)).toHaveLength(1);
+    expect(dir("packages/runtime/src/actions.ts", `shardStub(env, m, dirName(b))`)).toHaveLength(1);
+    expect(dir("packages/flags/src/x.ts", "shardStub(env, m, `_dir:${b}`)")).toHaveLength(1);
+    // The helpers' file and the definitions pass; so do names that only contain `_dir:` later (`e2ee_dir:<user>`).
+    expect(messages("packages/runtime/src/stubs.ts", `import { DIR_ROOT, dirName } from "./directory.ts";\nenv.SHARD.idFromName(DIR_ROOT); env.SHARD.idFromName(dirName(b));`)).toEqual([]);
+    expect(messages("packages/runtime/src/directory.ts", "export const DIR_ROOT = \"_dir:root\"; export const dirName = (b: number) => `_dir:${b}`;")).toEqual([]);
+    expect(messages("packages/e2ee/src/x.ts", "const s = `e2ee_dir:${userId}`; const t = \"e2ee_dir:a\";")).toEqual([]);
+    // Comments do not count.
+    expect(messages("packages/runtime/src/shard.ts", `// shardStub(env, m, DIR_ROOT) or "_dir:root"\nconst x = 1;`)).toEqual([]);
   });
 
   test("nativeShardStub (the uncounted public helper) is refused outside stubs.ts and the runtime's index.ts", () => {
