@@ -239,6 +239,7 @@ Each mutation is `INSERT INTO docs` (+ `docs_k` index) + `UPSERT counters` (3 ro
    - scrypt is ~90 ms of CPU in production. The auth DO tops out at ~10 hashes/s.
    - Run hashing in the Worker and make sure no `storage.transaction` is open across the hash call. Hash before entering the adapter transaction; this may need a Better Auth `password.hash` hook that pre-hashes in the Worker before forwarding.
    - Alternatively, shard auth across several DOs.
+   - History: since then hashing moved to the Worker. The 2026-12-06 re-measure on today's path is in `auth-r7.md`: no hash runs in the Auth DO any more, and its first limit is JWT refresh at about 390/s.
 
 ## Resources created and deleted
 

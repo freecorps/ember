@@ -82,8 +82,12 @@ function freshToken(): string {
 }
 let token = freshToken();
 const accounts = (await (await fetch("https://api.cloudflare.com/client/v4/accounts", { headers: { authorization: `Bearer ${token}` } })).json()) as any;
-const account = accounts.result[0].id as string;
-const accountName = accounts.result[0].name as string;
+// Pick the FreeCorps account by name; refuse to guess when the token sees several accounts and none matches.
+const candidates = ((accounts.result ?? []) as { id: string; name: string }[]).filter((a) => /freecorps/i.test(a.name));
+const picked = candidates.length === 1 ? candidates[0] : accounts.result?.length === 1 ? accounts.result[0] : null;
+if (!picked) throw new Error(`refusing to pick a Cloudflare account: ${accounts.result?.length ?? 0} visible, ${candidates.length} named FreeCorps`);
+const account = picked.id as string;
+const accountName = picked.name as string;
 let cf = new CfClient({ accountId: account, token });
 const subdomain = ((await cf.request<{ subdomain?: string }>("GET", "/workers/subdomain")).result?.subdomain ?? "") as string;
 const url = `https://${WORKER}.${subdomain}.workers.dev`;

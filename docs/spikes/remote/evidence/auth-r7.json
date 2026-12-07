@@ -1658,8 +1658,1125 @@
         "errors": 0
       }
     ],
+    "readsNote": "Cloudflare GraphQL was read three times after the teardown: 23:28 (empty: the deleted Worker's data had moved to scriptName __unknown__, fixed in the script), 23:38 and 23:41. `steps` and `durableObjectsPerMinute` hold the 23:41 read; `stepsRead2338` holds the 23:38 per-step read (parsed from evidence/auth-r7-log.txt, lines 57-66) and `durableObjectsPerMinuteEarlierRead` its per-minute counters. Worker figures are identical in both reads; DO invocation quantiles and counts differ, because durableObjectsInvocationsAdaptiveGroups is a sampled dataset. All GraphQL counts are estimates.",
+    "stepsRead2338": {
+      "r7-sign-up": {
+        "window": {
+          "start": "2026-12-06T23:16:05.000Z",
+          "end": "2026-12-06T23:16:08.699Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 102,
+          "seconds": [
+            {
+              "t": "2026-12-06T23:16:05Z",
+              "n": 76
+            },
+            {
+              "t": "2026-12-06T23:16:06Z",
+              "n": 102
+            },
+            {
+              "t": "2026-12-06T23:16:07Z",
+              "n": 20
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 198,
+            "errors": 0,
+            "subrequests": 198,
+            "cpuP50ms": 71.458,
+            "cpuP99ms": 143.487,
+            "wallP50ms": 139.778
+          }
+        ],
+        "durableObjects": [
+          {
+            "namespace": "Auth",
+            "colo": "EWR",
+            "requests": 181,
+            "errors": 123,
+            "cpuP50ms": 2.773,
+            "cpuP99ms": 7.006,
+            "wallP50ms": 54.821,
+            "wallP99ms": 238.198
+          },
+          {
+            "namespace": "Shard",
+            "colo": "MIA",
+            "requests": 9,
+            "errors": 0,
+            "cpuP50ms": 1.81,
+            "cpuP99ms": 4.442,
+            "wallP50ms": 89.169,
+            "wallP99ms": 121.553
+          }
+        ]
+      },
+      "r7-sign-in": {
+        "window": {
+          "start": "2026-12-06T23:17:05.000Z",
+          "end": "2026-12-06T23:17:08.975Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 94,
+          "seconds": [
+            {
+              "t": "2026-12-06T23:17:05Z",
+              "n": 66
+            },
+            {
+              "t": "2026-12-06T23:17:06Z",
+              "n": 94
+            },
+            {
+              "t": "2026-12-06T23:17:07Z",
+              "n": 39
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 199,
+            "errors": 0,
+            "subrequests": 398,
+            "cpuP50ms": 72.092,
+            "cpuP99ms": 147.264,
+            "wallP50ms": 165.508
+          }
+        ],
+        "durableObjects": [
+          {
+            "namespace": "Auth",
+            "colo": "EWR",
+            "requests": 392,
+            "errors": 128,
+            "cpuP50ms": 1.295,
+            "cpuP99ms": 10.74,
+            "wallP50ms": 76.736,
+            "wallP99ms": 385.517
+          }
+        ]
+      },
+      "baseline-ok": {
+        "window": {
+          "start": "2026-12-06T23:18:05.000Z",
+          "end": "2026-12-06T23:18:08.566Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 24,
+          "seconds": [
+            {
+              "t": "2026-12-06T23:18:05Z",
+              "n": 19
+            },
+            {
+              "t": "2026-12-06T23:18:06Z",
+              "n": 24
+            },
+            {
+              "t": "2026-12-06T23:18:07Z",
+              "n": 7
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 50,
+            "errors": 0,
+            "subrequests": 50,
+            "cpuP50ms": 0.473,
+            "cpuP99ms": 1.006,
+            "wallP50ms": 45.085
+          }
+        ],
+        "durableObjects": [
+          {
+            "namespace": "Auth",
+            "colo": "EWR",
+            "requests": 47,
+            "errors": 47,
+            "cpuP50ms": 1.031,
+            "cpuP99ms": 57.071,
+            "wallP50ms": 40.508,
+            "wallP99ms": 105.843
+          }
+        ]
+      },
+      "refresh-c20": {
+        "window": {
+          "start": "2026-12-06T23:19:05.000Z",
+          "end": "2026-12-06T23:19:26.031Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 332,
+          "seconds": [
+            {
+              "t": "2026-12-06T23:19:05Z",
+              "n": 323
+            },
+            {
+              "t": "2026-12-06T23:19:06Z",
+              "n": 327
+            },
+            {
+              "t": "2026-12-06T23:19:07Z",
+              "n": 421
+            },
+            {
+              "t": "2026-12-06T23:19:08Z",
+              "n": 308
+            },
+            {
+              "t": "2026-12-06T23:19:09Z",
+              "n": 336
+            },
+            {
+              "t": "2026-12-06T23:19:10Z",
+              "n": 312
+            },
+            {
+              "t": "2026-12-06T23:19:11Z",
+              "n": 328
+            },
+            {
+              "t": "2026-12-06T23:19:12Z",
+              "n": 332
+            },
+            {
+              "t": "2026-12-06T23:19:13Z",
+              "n": 374
+            },
+            {
+              "t": "2026-12-06T23:19:14Z",
+              "n": 399
+            },
+            {
+              "t": "2026-12-06T23:19:15Z",
+              "n": 393
+            },
+            {
+              "t": "2026-12-06T23:19:16Z",
+              "n": 317
+            },
+            {
+              "t": "2026-12-06T23:19:17Z",
+              "n": 404
+            },
+            {
+              "t": "2026-12-06T23:19:18Z",
+              "n": 377
+            },
+            {
+              "t": "2026-12-06T23:19:19Z",
+              "n": 320
+            },
+            {
+              "t": "2026-12-06T23:19:20Z",
+              "n": 328
+            },
+            {
+              "t": "2026-12-06T23:19:21Z",
+              "n": 320
+            },
+            {
+              "t": "2026-12-06T23:19:22Z",
+              "n": 338
+            },
+            {
+              "t": "2026-12-06T23:19:23Z",
+              "n": 315
+            },
+            {
+              "t": "2026-12-06T23:19:24Z",
+              "n": 379
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 6951,
+            "errors": 0,
+            "subrequests": 6951,
+            "cpuP50ms": 0.607,
+            "cpuP99ms": 1.884,
+            "wallP50ms": 57.776
+          }
+        ],
+        "durableObjects": [
+          {
+            "namespace": "Auth",
+            "colo": "EWR",
+            "requests": 2681,
+            "errors": 2266,
+            "cpuP50ms": 1.489,
+            "cpuP99ms": 7.109,
+            "wallP50ms": 46.429,
+            "wallP99ms": 155.784
+          }
+        ]
+      },
+      "refresh-c50": {
+        "window": {
+          "start": "2026-12-06T23:20:05.000Z",
+          "end": "2026-12-06T23:20:26.055Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 391,
+          "seconds": [
+            {
+              "t": "2026-12-06T23:20:05Z",
+              "n": 382
+            },
+            {
+              "t": "2026-12-06T23:20:06Z",
+              "n": 455
+            },
+            {
+              "t": "2026-12-06T23:20:07Z",
+              "n": 426
+            },
+            {
+              "t": "2026-12-06T23:20:08Z",
+              "n": 287
+            },
+            {
+              "t": "2026-12-06T23:20:09Z",
+              "n": 362
+            },
+            {
+              "t": "2026-12-06T23:20:10Z",
+              "n": 409
+            },
+            {
+              "t": "2026-12-06T23:20:11Z",
+              "n": 426
+            },
+            {
+              "t": "2026-12-06T23:20:12Z",
+              "n": 250
+            },
+            {
+              "t": "2026-12-06T23:20:13Z",
+              "n": 440
+            },
+            {
+              "t": "2026-12-06T23:20:14Z",
+              "n": 468
+            },
+            {
+              "t": "2026-12-06T23:20:15Z",
+              "n": 375
+            },
+            {
+              "t": "2026-12-06T23:20:16Z",
+              "n": 379
+            },
+            {
+              "t": "2026-12-06T23:20:17Z",
+              "n": 362
+            },
+            {
+              "t": "2026-12-06T23:20:18Z",
+              "n": 389
+            },
+            {
+              "t": "2026-12-06T23:20:19Z",
+              "n": 407
+            },
+            {
+              "t": "2026-12-06T23:20:20Z",
+              "n": 354
+            },
+            {
+              "t": "2026-12-06T23:20:21Z",
+              "n": 391
+            },
+            {
+              "t": "2026-12-06T23:20:22Z",
+              "n": 499
+            },
+            {
+              "t": "2026-12-06T23:20:23Z",
+              "n": 332
+            },
+            {
+              "t": "2026-12-06T23:20:24Z",
+              "n": 407
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 7800,
+            "errors": 0,
+            "subrequests": 7800,
+            "cpuP50ms": 0.542,
+            "cpuP99ms": 2.022,
+            "wallP50ms": 111.648
+          }
+        ],
+        "durableObjects": [
+          {
+            "namespace": "Auth",
+            "colo": "EWR",
+            "requests": 3502,
+            "errors": 1815,
+            "cpuP50ms": 1.453,
+            "cpuP99ms": 7.815,
+            "wallP50ms": 103.236,
+            "wallP99ms": 239.9
+          }
+        ]
+      },
+      "refresh-c100": {
+        "window": {
+          "start": "2026-12-06T23:21:05.000Z",
+          "end": "2026-12-06T23:21:26.137Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 391,
+          "seconds": [
+            {
+              "t": "2026-12-06T23:21:05Z",
+              "n": 391
+            },
+            {
+              "t": "2026-12-06T23:21:06Z",
+              "n": 303
+            },
+            {
+              "t": "2026-12-06T23:21:07Z",
+              "n": 399
+            },
+            {
+              "t": "2026-12-06T23:21:08Z",
+              "n": 323
+            },
+            {
+              "t": "2026-12-06T23:21:09Z",
+              "n": 377
+            },
+            {
+              "t": "2026-12-06T23:21:10Z",
+              "n": 399
+            },
+            {
+              "t": "2026-12-06T23:21:11Z",
+              "n": 414
+            },
+            {
+              "t": "2026-12-06T23:21:12Z",
+              "n": 388
+            },
+            {
+              "t": "2026-12-06T23:21:13Z",
+              "n": 499
+            },
+            {
+              "t": "2026-12-06T23:21:14Z",
+              "n": 397
+            },
+            {
+              "t": "2026-12-06T23:21:15Z",
+              "n": 303
+            },
+            {
+              "t": "2026-12-06T23:21:16Z",
+              "n": 392
+            },
+            {
+              "t": "2026-12-06T23:21:17Z",
+              "n": 391
+            },
+            {
+              "t": "2026-12-06T23:21:18Z",
+              "n": 503
+            },
+            {
+              "t": "2026-12-06T23:21:19Z",
+              "n": 391
+            },
+            {
+              "t": "2026-12-06T23:21:20Z",
+              "n": 297
+            },
+            {
+              "t": "2026-12-06T23:21:21Z",
+              "n": 305
+            },
+            {
+              "t": "2026-12-06T23:21:22Z",
+              "n": 385
+            },
+            {
+              "t": "2026-12-06T23:21:23Z",
+              "n": 502
+            },
+            {
+              "t": "2026-12-06T23:21:24Z",
+              "n": 403
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 7762,
+            "errors": 0,
+            "subrequests": 7762,
+            "cpuP50ms": 0.579,
+            "cpuP99ms": 2.406,
+            "wallP50ms": 227.547
+          }
+        ],
+        "durableObjects": [
+          {
+            "namespace": "Auth",
+            "colo": "EWR",
+            "requests": 5605,
+            "errors": 2052,
+            "cpuP50ms": 1.412,
+            "cpuP99ms": 14.341,
+            "wallP50ms": 209.658,
+            "wallP99ms": 404.974
+          }
+        ]
+      },
+      "sensitive-warm": {
+        "window": {
+          "start": "2026-12-06T23:22:00.583Z",
+          "end": "2026-12-06T23:22:05.348Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 67,
+          "seconds": [
+            {
+              "t": "2026-12-06T23:22:00Z",
+              "n": 37
+            },
+            {
+              "t": "2026-12-06T23:22:01Z",
+              "n": 67
+            },
+            {
+              "t": "2026-12-06T23:22:02Z",
+              "n": 86
+            },
+            {
+              "t": "2026-12-06T23:22:03Z",
+              "n": 40
+            },
+            {
+              "t": "2026-12-06T23:22:04Z",
+              "n": 1
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 231,
+            "errors": 0,
+            "subrequests": 648,
+            "cpuP50ms": 1.466,
+            "cpuP99ms": 7.895,
+            "wallP50ms": 214.945
+          }
+        ],
+        "durableObjects": [
+          {
+            "namespace": "Auth",
+            "colo": "EWR",
+            "requests": 74,
+            "errors": 9,
+            "cpuP50ms": 0.294,
+            "cpuP99ms": 12.291,
+            "wallP50ms": 28.623,
+            "wallP99ms": 70.321
+          },
+          {
+            "namespace": "Shard",
+            "colo": "ORD",
+            "requests": 21,
+            "errors": 0,
+            "cpuP50ms": 0,
+            "cpuP99ms": 48.195,
+            "wallP50ms": 149.758,
+            "wallP99ms": 344.47
+          },
+          {
+            "namespace": "Shard",
+            "colo": "MIA",
+            "requests": 151,
+            "errors": 0,
+            "cpuP50ms": 0,
+            "cpuP99ms": 35.615,
+            "wallP50ms": 97.86,
+            "wallP99ms": 305.603
+          },
+          {
+            "namespace": "Shard",
+            "colo": "IAD",
+            "requests": 41,
+            "errors": 0,
+            "cpuP50ms": 16.323,
+            "cpuP99ms": 49.972,
+            "wallP50ms": 135.387,
+            "wallP99ms": 267.8
+          },
+          {
+            "namespace": "Shard",
+            "colo": "EWR",
+            "requests": 36,
+            "errors": 0,
+            "cpuP50ms": 14.024,
+            "cpuP99ms": 31.435,
+            "wallP50ms": 144.29,
+            "wallP99ms": 198.931
+          },
+          {
+            "namespace": "Shard",
+            "colo": "ATL",
+            "requests": 37,
+            "errors": 0,
+            "cpuP50ms": 14.678,
+            "cpuP99ms": 45.564,
+            "wallP50ms": 96.162,
+            "wallP99ms": 205.89
+          }
+        ]
+      },
+      "sensitive-c20": {
+        "window": {
+          "start": "2026-12-06T23:23:05.000Z",
+          "end": "2026-12-06T23:23:26.103Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 265,
+          "seconds": [
+            {
+              "t": "2026-12-06T23:23:05Z",
+              "n": 146
+            },
+            {
+              "t": "2026-12-06T23:23:06Z",
+              "n": 228
+            },
+            {
+              "t": "2026-12-06T23:23:07Z",
+              "n": 219
+            },
+            {
+              "t": "2026-12-06T23:23:08Z",
+              "n": 225
+            },
+            {
+              "t": "2026-12-06T23:23:09Z",
+              "n": 243
+            },
+            {
+              "t": "2026-12-06T23:23:10Z",
+              "n": 256
+            },
+            {
+              "t": "2026-12-06T23:23:11Z",
+              "n": 245
+            },
+            {
+              "t": "2026-12-06T23:23:12Z",
+              "n": 272
+            },
+            {
+              "t": "2026-12-06T23:23:13Z",
+              "n": 256
+            },
+            {
+              "t": "2026-12-06T23:23:14Z",
+              "n": 275
+            },
+            {
+              "t": "2026-12-06T23:23:15Z",
+              "n": 239
+            },
+            {
+              "t": "2026-12-06T23:23:16Z",
+              "n": 268
+            },
+            {
+              "t": "2026-12-06T23:23:17Z",
+              "n": 267
+            },
+            {
+              "t": "2026-12-06T23:23:18Z",
+              "n": 265
+            },
+            {
+              "t": "2026-12-06T23:23:19Z",
+              "n": 266
+            },
+            {
+              "t": "2026-12-06T23:23:20Z",
+              "n": 285
+            },
+            {
+              "t": "2026-12-06T23:23:21Z",
+              "n": 315
+            },
+            {
+              "t": "2026-12-06T23:23:22Z",
+              "n": 284
+            },
+            {
+              "t": "2026-12-06T23:23:23Z",
+              "n": 240
+            },
+            {
+              "t": "2026-12-06T23:23:24Z",
+              "n": 282
+            },
+            {
+              "t": "2026-12-06T23:23:25Z",
+              "n": 1
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 5077,
+            "errors": 0,
+            "subrequests": 13765,
+            "cpuP50ms": 1.34,
+            "cpuP99ms": 5.138,
+            "wallP50ms": 70.656
+          }
+        ],
+        "durableObjects": [
+          {
+            "namespace": "Auth",
+            "colo": "EWR",
+            "requests": 3950,
+            "errors": 0,
+            "cpuP50ms": 0.205,
+            "cpuP99ms": 0.544,
+            "wallP50ms": 9.185,
+            "wallP99ms": 47.334
+          },
+          {
+            "namespace": "Shard",
+            "colo": "ORD",
+            "requests": 721,
+            "errors": 0,
+            "cpuP50ms": 0.709,
+            "cpuP99ms": 12.185,
+            "wallP50ms": 44.768,
+            "wallP99ms": 108.324
+          },
+          {
+            "namespace": "Shard",
+            "colo": "MIA",
+            "requests": 1396,
+            "errors": 0,
+            "cpuP50ms": 0.7,
+            "cpuP99ms": 4.127,
+            "wallP50ms": 42.527,
+            "wallP99ms": 80.448
+          },
+          {
+            "namespace": "Shard",
+            "colo": "IAD",
+            "requests": 1021,
+            "errors": 0,
+            "cpuP50ms": 0.691,
+            "cpuP99ms": 12.098,
+            "wallP50ms": 27.389,
+            "wallP99ms": 62.094
+          },
+          {
+            "namespace": "Shard",
+            "colo": "EWR",
+            "requests": 999,
+            "errors": 0,
+            "cpuP50ms": 0.623,
+            "cpuP99ms": 11.572,
+            "wallP50ms": 26.448,
+            "wallP99ms": 65.915
+          },
+          {
+            "namespace": "Shard",
+            "colo": "ATL",
+            "requests": 825,
+            "errors": 0,
+            "cpuP50ms": 0.664,
+            "cpuP99ms": 4.464,
+            "wallP50ms": 23.375,
+            "wallP99ms": 51.376
+          }
+        ]
+      },
+      "sensitive-c50": {
+        "window": {
+          "start": "2026-12-06T23:24:05.000Z",
+          "end": "2026-12-06T23:24:26.931Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 633,
+          "seconds": [
+            {
+              "t": "2026-12-06T23:24:05Z",
+              "n": 437
+            },
+            {
+              "t": "2026-12-06T23:24:06Z",
+              "n": 611
+            },
+            {
+              "t": "2026-12-06T23:24:07Z",
+              "n": 633
+            },
+            {
+              "t": "2026-12-06T23:24:08Z",
+              "n": 602
+            },
+            {
+              "t": "2026-12-06T23:24:09Z",
+              "n": 718
+            },
+            {
+              "t": "2026-12-06T23:24:10Z",
+              "n": 568
+            },
+            {
+              "t": "2026-12-06T23:24:11Z",
+              "n": 625
+            },
+            {
+              "t": "2026-12-06T23:24:12Z",
+              "n": 660
+            },
+            {
+              "t": "2026-12-06T23:24:13Z",
+              "n": 642
+            },
+            {
+              "t": "2026-12-06T23:24:14Z",
+              "n": 607
+            },
+            {
+              "t": "2026-12-06T23:24:15Z",
+              "n": 622
+            },
+            {
+              "t": "2026-12-06T23:24:16Z",
+              "n": 673
+            },
+            {
+              "t": "2026-12-06T23:24:17Z",
+              "n": 727
+            },
+            {
+              "t": "2026-12-06T23:24:18Z",
+              "n": 624
+            },
+            {
+              "t": "2026-12-06T23:24:19Z",
+              "n": 606
+            },
+            {
+              "t": "2026-12-06T23:24:20Z",
+              "n": 672
+            },
+            {
+              "t": "2026-12-06T23:24:21Z",
+              "n": 587
+            },
+            {
+              "t": "2026-12-06T23:24:22Z",
+              "n": 640
+            },
+            {
+              "t": "2026-12-06T23:24:23Z",
+              "n": 648
+            },
+            {
+              "t": "2026-12-06T23:24:24Z",
+              "n": 660
+            },
+            {
+              "t": "2026-12-06T23:24:25Z",
+              "n": 93
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 12655,
+            "errors": 0,
+            "subrequests": 33787,
+            "cpuP50ms": 1.322,
+            "cpuP99ms": 5.282,
+            "wallP50ms": 76.473
+          }
+        ],
+        "durableObjects": [
+          {
+            "namespace": "Auth",
+            "colo": "EWR",
+            "requests": 5375,
+            "errors": 0,
+            "cpuP50ms": 0.162,
+            "cpuP99ms": 0.438,
+            "wallP50ms": 21.463,
+            "wallP99ms": 45.536
+          },
+          {
+            "namespace": "Shard",
+            "colo": "ORD",
+            "requests": 1705,
+            "errors": 0,
+            "cpuP50ms": 0.658,
+            "cpuP99ms": 3.673,
+            "wallP50ms": 45.014,
+            "wallP99ms": 106.542
+          },
+          {
+            "namespace": "Shard",
+            "colo": "MIA",
+            "requests": 3067,
+            "errors": 0,
+            "cpuP50ms": 0.653,
+            "cpuP99ms": 2.444,
+            "wallP50ms": 37.307,
+            "wallP99ms": 92.911
+          },
+          {
+            "namespace": "Shard",
+            "colo": "IAD",
+            "requests": 1943,
+            "errors": 0,
+            "cpuP50ms": 0.621,
+            "cpuP99ms": 3.256,
+            "wallP50ms": 32.342,
+            "wallP99ms": 65.544
+          },
+          {
+            "namespace": "Shard",
+            "colo": "EWR",
+            "requests": 2224,
+            "errors": 0,
+            "cpuP50ms": 0.587,
+            "cpuP99ms": 2.551,
+            "wallP50ms": 37.571,
+            "wallP99ms": 69.375
+          },
+          {
+            "namespace": "Shard",
+            "colo": "ATL",
+            "requests": 1636,
+            "errors": 0,
+            "cpuP50ms": 0.629,
+            "cpuP99ms": 2.213,
+            "wallP50ms": 23.9,
+            "wallP99ms": 63.898
+          }
+        ]
+      },
+      "sensitive-c100": {
+        "window": {
+          "start": "2026-12-06T23:25:05.000Z",
+          "end": "2026-12-06T23:25:32.561Z"
+        },
+        "workerRequestsPerSecond": {
+          "median": 1197,
+          "seconds": [
+            {
+              "t": "2026-12-06T23:25:07Z",
+              "n": 8
+            },
+            {
+              "t": "2026-12-06T23:25:08Z",
+              "n": 233
+            },
+            {
+              "t": "2026-12-06T23:25:09Z",
+              "n": 529
+            },
+            {
+              "t": "2026-12-06T23:25:10Z",
+              "n": 908
+            },
+            {
+              "t": "2026-12-06T23:25:11Z",
+              "n": 1242
+            },
+            {
+              "t": "2026-12-06T23:25:12Z",
+              "n": 1208
+            },
+            {
+              "t": "2026-12-06T23:25:13Z",
+              "n": 1267
+            },
+            {
+              "t": "2026-12-06T23:25:14Z",
+              "n": 1244
+            },
+            {
+              "t": "2026-12-06T23:25:15Z",
+              "n": 1201
+            },
+            {
+              "t": "2026-12-06T23:25:16Z",
+              "n": 1216
+            },
+            {
+              "t": "2026-12-06T23:25:17Z",
+              "n": 1344
+            },
+            {
+              "t": "2026-12-06T23:25:18Z",
+              "n": 1162
+            },
+            {
+              "t": "2026-12-06T23:25:19Z",
+              "n": 1161
+            },
+            {
+              "t": "2026-12-06T23:25:20Z",
+              "n": 1133
+            },
+            {
+              "t": "2026-12-06T23:25:21Z",
+              "n": 1259
+            },
+            {
+              "t": "2026-12-06T23:25:22Z",
+              "n": 1170
+            },
+            {
+              "t": "2026-12-06T23:25:23Z",
+              "n": 1082
+            },
+            {
+              "t": "2026-12-06T23:25:24Z",
+              "n": 1229
+            },
+            {
+              "t": "2026-12-06T23:25:25Z",
+              "n": 1228
+            },
+            {
+              "t": "2026-12-06T23:25:26Z",
+              "n": 1215
+            },
+            {
+              "t": "2026-12-06T23:25:27Z",
+              "n": 1197
+            },
+            {
+              "t": "2026-12-06T23:25:28Z",
+              "n": 913
+            },
+            {
+              "t": "2026-12-06T23:25:29Z",
+              "n": 759
+            },
+            {
+              "t": "2026-12-06T23:25:30Z",
+              "n": 318
+            },
+            {
+              "t": "2026-12-06T23:25:31Z",
+              "n": 35
+            }
+          ]
+        },
+        "worker": [
+          {
+            "status": "success",
+            "requests": 24261,
+            "errors": 0,
+            "subrequests": 65177,
+            "cpuP50ms": 1.293,
+            "cpuP99ms": 5.313,
+            "wallP50ms": 77.79
+          }
+        ],
+        "durableObjects": [
+          {
+            "namespace": "Auth",
+            "colo": "EWR",
+            "requests": 19389,
+            "errors": 0,
+            "cpuP50ms": 0.149,
+            "cpuP99ms": 0.426,
+            "wallP50ms": 23.722,
+            "wallP99ms": 71.119
+          },
+          {
+            "namespace": "Shard",
+            "colo": "ORD",
+            "requests": 4483,
+            "errors": 0,
+            "cpuP50ms": 0.618,
+            "cpuP99ms": 2.744,
+            "wallP50ms": 44.673,
+            "wallP99ms": 110.225
+          },
+          {
+            "namespace": "Shard",
+            "colo": "MIA",
+            "requests": 7705,
+            "errors": 0,
+            "cpuP50ms": 0.613,
+            "cpuP99ms": 2.324,
+            "wallP50ms": 39.278,
+            "wallP99ms": 108.759
+          },
+          {
+            "namespace": "Shard",
+            "colo": "IAD",
+            "requests": 5838,
+            "errors": 0,
+            "cpuP50ms": 0.575,
+            "cpuP99ms": 2.513,
+            "wallP50ms": 30.678,
+            "wallP99ms": 61.108
+          },
+          {
+            "namespace": "Shard",
+            "colo": "EWR",
+            "requests": 6030,
+            "errors": 0,
+            "cpuP50ms": 0.553,
+            "cpuP99ms": 1.959,
+            "wallP50ms": 35.783,
+            "wallP99ms": 68.952
+          },
+          {
+            "namespace": "Shard",
+            "colo": "ATL",
+            "requests": 4885,
+            "errors": 0,
+            "cpuP50ms": 0.585,
+            "cpuP99ms": 2.063,
+            "wallP50ms": 24.034,
+            "wallP99ms": 85.317
+          }
+        ]
+      }
+    },
     "durableObjectsPerMinuteEarlierRead": {
-      "note": "Transcribed exactly from the script's analytics pass at about 23:37 UTC (durableObjectsPeriodicGroups, all four namespaces). Later reads of the same dataset returned fewer minutes for these deleted namespaces (the Auth DO's 23:16, 23:20 and 23:21 minutes disappeared) and different sums for some minutes; the latest read is durableObjectsPerMinute. Both are kept; the write-up gives totals as a range.",
+      "note": "Transcribed exactly from the script's analytics pass at 23:38 UTC (the read whose totals the log shows at 23:38:43: 46,024 rows written) (durableObjectsPeriodicGroups, all four namespaces). Later reads of the same dataset returned fewer minutes for these deleted namespaces (the Auth DO's 23:16, 23:20 and 23:21 minutes disappeared) and different sums for some minutes; the latest read is durableObjectsPerMinute. Both are kept; the write-up gives totals as a range.",
       "rows": [
         {
           "minute": "2026-12-06T23:15:00Z",
@@ -1818,6 +2935,137 @@
         "rowsWritten": 46024,
         "rowsRead": 153580
       }
+    },
+    "authDoInvocationsByStatus": {
+      "note": "Ad hoc query at about 23:39 UTC (durableObjectsInvocationsAdaptiveGroups, Auth namespace, type jsrpc, by status and minute; sampled), transcribed exactly. It shows that the Auth DO's invocation `errors` are all status `clientDisconnected`. The alarm rows (23:16: 1 clientDisconnected, 2 success) are left out.",
+      "rows": [
+        {
+          "minute": "2026-12-06T23:15:00Z",
+          "type": "jsrpc",
+          "status": "success",
+          "requests": 3,
+          "errors": 0
+        },
+        {
+          "minute": "2026-12-06T23:15:00Z",
+          "type": "jsrpc",
+          "status": "clientDisconnected",
+          "requests": 1,
+          "errors": 1
+        },
+        {
+          "minute": "2026-12-06T23:16:00Z",
+          "type": "jsrpc",
+          "status": "clientDisconnected",
+          "requests": 17,
+          "errors": 17
+        },
+        {
+          "minute": "2026-12-06T23:16:00Z",
+          "type": "jsrpc",
+          "status": "success",
+          "requests": 7,
+          "errors": 0
+        },
+        {
+          "minute": "2026-12-06T23:17:00Z",
+          "type": "jsrpc",
+          "status": "clientDisconnected",
+          "requests": 110,
+          "errors": 110
+        },
+        {
+          "minute": "2026-12-06T23:17:00Z",
+          "type": "jsrpc",
+          "status": "success",
+          "requests": 207,
+          "errors": 0
+        },
+        {
+          "minute": "2026-12-06T23:18:00Z",
+          "type": "jsrpc",
+          "status": "clientDisconnected",
+          "requests": 47,
+          "errors": 47
+        },
+        {
+          "minute": "2026-12-06T23:19:00Z",
+          "type": "jsrpc",
+          "status": "success",
+          "requests": 539,
+          "errors": 0
+        },
+        {
+          "minute": "2026-12-06T23:19:00Z",
+          "type": "jsrpc",
+          "status": "clientDisconnected",
+          "requests": 2745,
+          "errors": 2745
+        },
+        {
+          "minute": "2026-12-06T23:20:00Z",
+          "type": "jsrpc",
+          "status": "clientDisconnected",
+          "requests": 1739,
+          "errors": 1739
+        },
+        {
+          "minute": "2026-12-06T23:20:00Z",
+          "type": "jsrpc",
+          "status": "success",
+          "requests": 1963,
+          "errors": 0
+        },
+        {
+          "minute": "2026-12-06T23:21:00Z",
+          "type": "jsrpc",
+          "status": "success",
+          "requests": 3100,
+          "errors": 0
+        },
+        {
+          "minute": "2026-12-06T23:21:00Z",
+          "type": "jsrpc",
+          "status": "clientDisconnected",
+          "requests": 1950,
+          "errors": 1950
+        },
+        {
+          "minute": "2026-12-06T23:22:00Z",
+          "type": "jsrpc",
+          "status": "clientDisconnected",
+          "requests": 20,
+          "errors": 20
+        },
+        {
+          "minute": "2026-12-06T23:22:00Z",
+          "type": "jsrpc",
+          "status": "success",
+          "requests": 122,
+          "errors": 0
+        },
+        {
+          "minute": "2026-12-06T23:23:00Z",
+          "type": "jsrpc",
+          "status": "success",
+          "requests": 2486,
+          "errors": 0
+        },
+        {
+          "minute": "2026-12-06T23:24:00Z",
+          "type": "jsrpc",
+          "status": "success",
+          "requests": 7439,
+          "errors": 0
+        },
+        {
+          "minute": "2026-12-06T23:25:00Z",
+          "type": "jsrpc",
+          "status": "success",
+          "requests": 16501,
+          "errors": 0
+        }
+      ]
     }
   }
 }
