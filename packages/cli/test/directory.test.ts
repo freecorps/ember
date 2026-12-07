@@ -1,34 +1,42 @@
 // `ember shards directory status` (read-only, `unknown` retried) and `prune --quarantined` (#218 slice 2): the
 // admin endpoints faked as the runtime answers them, the account registry's `audit_log` on the fake D1.
 import { describe, expect, it } from "vitest";
-import { directoryStatus, formatDirectoryStatus, pruneQuarantined, type MigrationStatus, type QuarantineReport } from "../src/directory.ts";
+import { directoryStatus, DROP_CHUNK, formatDirectoryStatus, PREDATES, pruneQuarantined, type MigrationStatus, type QuarantineReport } from "../src/directory.ts";
 import { D1Registry } from "../src/registry.ts";
 import { fakeAccount } from "./fake-account.ts";
 
 const GLOBAL: MigrationStatus = { layout: "global", n: null, incarnation: null, root: "none", dirDoId: null, legacy: "global", legacyFrozenAt: null, globalMain: { legacy: "global", legacyFrozenAt: null }, copy: { cursor: 0, maxRowid: 0, batchEnd: null }, quarantined: 0 };
 const BUCKETS: MigrationStatus = { ...GLOBAL, layout: "buckets", n: 32, incarnation: "inc", root: "decided", dirDoId: "d", legacy: "copied", legacyFrozenAt: 1_790_000_000_000, globalMain: { legacy: "copied", legacyFrozenAt: 1_790_000_000_000 }, copy: { cursor: 10, maxRowid: 10, batchEnd: null }, quarantined: 2 };
 
-function fakeWorker(o: { status?: MigrationStatus[]; quarantine?: QuarantineReport; noEndpoint?: boolean; failPost?: boolean } = {}) {
+function fakeWorker(o: { status?: MigrationStatus[]; quarantine?: QuarantineReport; noEndpoint?: boolean; failPost?: boolean; page?: number } = {}) {
   const seen: string[] = [];
+  const posts: Array<{ drop: string[] | "all"; caller: string }> = [];
   const statuses = [...(o.status ?? [GLOBAL])];
   let q: QuarantineReport = o.quarantine ?? { entries: [], drops: [], dropped: [] };
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
-    seen.push(`${init?.method ?? "GET"} ${url.pathname}`);
+    seen.push(`${init?.method ?? "GET"} ${url.pathname}${url.search}`);
     const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
     if (o.noEndpoint) return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
     if (url.pathname === "/api/_ember/shards/migration") return json({ ok: true, ...(statuses.length > 1 ? statuses.shift()! : statuses[0]!) });
     if (url.pathname === "/api/_ember/shards/quarantine") {
-      if (init?.method !== "POST") return json({ ok: true, ...q });
+      if (init?.method !== "POST") {
+        // Paged by row id as the runtime pages it (`after`, `next`), `o.page` entries per page.
+        const after = Number(url.searchParams.get("after") ?? -1);
+        const rest = q.entries.filter((e) => e.rowId > after);
+        const page = rest.slice(0, o.page ?? 1000);
+        return json({ ok: true, entries: page, drops: q.drops, next: rest.length > page.length ? page.at(-1)!.rowId : null, dropped: [] });
+      }
       if (o.failPost) return json({ ok: false, error: { code: "Unavailable", message: "global:main is down" } }, 503);
       const body = JSON.parse(String(init.body)) as { drop: string[] | "all"; caller: string };
+      posts.push(body);
       const dropped = q.entries.map((e) => e.shard).filter((s) => body.drop === "all" || body.drop.includes(s));
       q = { entries: q.entries.filter((e) => !dropped.includes(e.shard)), drops: [...q.drops, ...dropped.map((shard) => ({ shard, at: 1, reason: "pruned", caller: body.caller }))], dropped };
       return json({ ok: true, ...q });
     }
     return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
   }) as typeof fetch;
-  return { target: { url: "https://app.example", adminToken: "adm", fetch: fetchImpl }, seen };
+  return { target: { url: "https://app.example", adminToken: "adm", fetch: fetchImpl }, seen, posts, quarantine: () => q };
 }
 
 const QUARANTINE: QuarantineReport = {
@@ -97,7 +105,51 @@ describe("ember shards directory prune --quarantined", () => {
     expect(Number(row!.at)).toBeGreaterThan(1_700_000_000_000); // D1's clock, in ms
     const all = await pruneQuarantined(w.target, "all", audit);
     expect(all.dropped).toEqual(["bad name:x"]);
-    expect((await rows()).map((x) => x.args)).toEqual([JSON.stringify({ drop: ["nocolon"] }), JSON.stringify({ drop: "all" })]);
+    // `all` is sent as the names the listing showed (a row quarantined after it is not dropped unrecorded).
+    expect(w.posts.map((p) => p.drop)).toEqual([["nocolon"], ["bad name:x"]]);
+    expect((await rows()).map((x) => x.args)).toEqual([JSON.stringify({ drop: ["nocolon"] }), JSON.stringify({ drop: ["bad name:x"], all: true })]);
+  });
+
+  it("pages the listing, sends the names in chunks, and stores args as bounded valid JSON (summarizeArgs)", async () => {
+    const many: QuarantineReport = { entries: Array.from({ length: 2500 }, (_, i) => ({ shard: `bad ${"x".repeat(150)} ${i}`, rowId: i + 1, registeredAt: 1, at: 2 })), drops: [], dropped: [] };
+    const w = fakeWorker({ quarantine: many, page: 1000 });
+    const { audit, rows } = await registry();
+    const r = await pruneQuarantined(w.target, "all", audit);
+    expect(r.dropped).toHaveLength(2500);
+    expect(w.seen.filter((x) => x.startsWith("GET"))).toEqual(["GET /api/_ember/shards/quarantine", "GET /api/_ember/shards/quarantine?after=1000", "GET /api/_ember/shards/quarantine?after=2000"]);
+    expect(w.posts.map((p) => (p.drop as string[]).length)).toEqual([DROP_CHUNK, DROP_CHUNK, 500]);
+    const [row] = await rows();
+    const args = JSON.parse(String(row!.args)) as { drop: string[]; all: boolean };
+    expect(args.all).toBe(true);
+    expect(args.drop).toHaveLength(11); // 10 names and "… 2490 more"
+    expect(args.drop[10]).toBe("… 2490 more");
+    expect(args.drop[0]).toMatch(/… \(\d+ chars\)$/);
+    expect(row).toMatchObject({ target: "2500 quarantined rows", outcome: "ok" });
+  });
+
+  it("a close that fails after the drop happened leaves the row started and warns; it never records error", async () => {
+    const w = fakeWorker({ quarantine: QUARANTINE });
+    const { audit, rows } = await registry();
+    const flaky = { ...audit, exec: (sql: string, ...p: unknown[]) => (sql.startsWith("UPDATE") ? Promise.reject(new Error("D1 blip")) : audit.exec(sql, ...p)) };
+    const r = await pruneQuarantined(w.target, ["nocolon"], flaky);
+    expect(r).toMatchObject({ dropped: ["nocolon"], missing: [], auditWarning: expect.stringMatching(/the drop happened, but closing audit_log #\d+ failed \(D1 blip\)/) });
+    expect(w.quarantine().entries.map((e) => e.shard)).toEqual(["bad name:x"]);
+    expect(await rows()).toEqual([expect.objectContaining({ outcome: "started", error: null, finished_at: null })]);
+  });
+
+  it("a failed drop whose close fails too throws the drop's error, not the close's", async () => {
+    const w = fakeWorker({ quarantine: QUARANTINE, failPost: true });
+    const { audit, rows } = await registry();
+    const flaky = { ...audit, exec: (sql: string, ...p: unknown[]) => (sql.startsWith("UPDATE") ? Promise.reject(new Error("D1 blip")) : audit.exec(sql, ...p)) };
+    await expect(pruneQuarantined(w.target, "all", flaky)).rejects.toThrow(/global:main is down/);
+    expect(await rows()).toEqual([expect.objectContaining({ outcome: "started" })]);
+  });
+
+  it("a runtime below level 21 (no endpoint) is refused with a message, not a bare 404", async () => {
+    const w = fakeWorker({ noEndpoint: true });
+    const { audit, rows } = await registry();
+    await expect(pruneQuarantined(w.target, "all", audit)).rejects.toThrow(PREDATES);
+    expect(await rows()).toEqual([]);
   });
 
   it("nothing to drop (a global environment has no quarantine): no POST, no audit row", async () => {

@@ -133,7 +133,7 @@ Commands:
   shards directory status [--env name | --url URL] [--quarantine] [--json]
                                           The bucketed shard catalog's migration (layout, legacy phase, the freeze,
                                           copy progress, quarantine count; read-only)
-  shards directory prune --quarantined <name…|all> --env name --yes
+  shards directory prune --quarantined <name…|all> [--env name] --yes
                                           Drops legacy rows the copy quarantined (recorded in the registry's audit_log)
   domains add <host> [--env name] [--dry-run]
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
@@ -319,28 +319,33 @@ function accountClient(project: Project | null, account?: string, env?: string):
 
 /** `ember shards directory status|prune` (#218, catalog §9.2): the admin endpoints, and the registry for the audit row. */
 async function shardsDirectory(project: Project, args: string[], values: { env?: string; url?: string; "admin-token"?: string; json?: boolean; registry?: string; quarantine?: boolean; quarantined?: boolean; yes?: boolean }): Promise<number> {
-  const usage = "usage: ember shards directory status [--env name | --url URL] [--quarantine] [--json] | ember shards directory prune --quarantined <name…|all> --env name --yes";
+  const usage = "usage: ember shards directory status [--env name | --url URL] [--quarantine] [--json] | ember shards directory prune --quarantined <name…|all> [--env name] --yes";
   const [cmd, ...names] = args;
   const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
   if (!adminToken) throw new Error("ember shards directory uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
-  const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) });
-  const target = { url, adminToken };
   if (cmd === "status" && !names.length) {
+    const target = { url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) }), adminToken };
     const s = await directoryStatus(target);
     const q = values.quarantine && s ? await quarantineOf(target) : undefined;
     console.log(values.json ? JSON.stringify(q ? { ...s, quarantine: q } : s, null, 2) : formatDirectoryStatus(s, q));
     return 0;
   }
   if (cmd !== "prune" || !values.quarantined || !names.length || (names.includes("all") && names.length > 1)) throw new Error(usage);
-  if (values.url || !values.env) throw new Error("ember shards directory prune records the drop in the account registry's audit_log: pass --env (not --url)");
-  if (!values.yes) throw new Error(`ember shards directory prune drops ${names[0] === "all" ? "every quarantined row" : `${names.length} quarantined row(s)`} of ${values.env}: pass --yes`);
+  if (values.url) throw new Error("ember shards directory prune records the drop in the account registry's audit_log: name the environment with --env (or none for the default), not --url");
   const env = resolveEnv(project, values.env);
+  if (!values.yes) throw new Error(`ember shards directory prune drops ${names[0] === "all" ? "every quarantined row" : `${names.length} quarantined row(s)`} of ${env.name}: pass --yes`);
+  // The default environment (§15 row 5), its deployed URL: the audit row names the environment the drop went to.
+  const target = { url: resolveBaseUrl(project, { env: env.name }), adminToken };
   const client = accountClient(project, undefined, env.name);
   const reg = await D1Registry.open(client, registryName(values.registry), { create: false });
   const actor = await client.call<{ email?: string }>("GET", "/user").then((u) => u.email || "cli", () => "cli");
   const r = await pruneQuarantined(target, names[0] === "all" ? "all" : names, { exec: (sql, ...p) => reg.exec(sql, ...p), actor, project: project.config.project, env: env.name });
   for (const m of r.missing) console.error(`not quarantined: ${JSON.stringify(m)}`);
-  console.log(r.dropped.length ? `dropped ${r.dropped.length} quarantined row(s) (audit_log #${r.auditId})` : "nothing to drop (nothing recorded)");
+  console.log(r.dropped.length ? `dropped ${r.dropped.length} quarantined row(s) (audit_log #${r.auditId})` : r.auditId === null ? "nothing to drop (nothing recorded)" : `dropped nothing: the quarantine no longer held them (audit_log #${r.auditId})`);
+  if (r.auditWarning) {
+    console.error(`warning: ${r.auditWarning}`);
+    return 1;
+  }
   return 0;
 }
 

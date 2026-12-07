@@ -1,9 +1,10 @@
 // `ember shards directory status` and `ember shards directory prune --quarantined` (#218 slice 2, docs/design/catalog.md
 // §9.2, §15 row 33): the bucketed shard catalog's migration as the runtime reports it (`GET /api/_ember/shards/migration`)
-// and the legacy copy's quarantine (`GET`/`POST /api/_ember/shards/quarantine`). `status` only reads. A prune records
-// its drop in the account registry's `audit_log` (the dashboard's table) before sending it and closes the row with the
-// outcome; a prune with nothing to drop (a `global` environment has no quarantine) sends and records nothing.
+// and the legacy copy's quarantine (`GET`/`POST /api/_ember/shards/quarantine`, paged by row id). `status` only reads. A
+// prune records its drop in the account registry's `audit_log` (the dashboard's table) before sending it and closes the
+// row with the outcome; a prune with nothing to drop (a `global` environment has no quarantine) sends and records nothing.
 
+import { summarizeArgs } from "@freecorps/ember-dashboard/audit";
 import { AdminApiError, adminRequest, table, type AdminTarget } from "./shards.ts";
 
 export interface MigrationStatus {
@@ -24,9 +25,18 @@ export interface MigrationStatus {
 
 export interface QuarantineReport {
   entries: Array<{ shard: string; rowId: number; registeredAt: number; at: number }>;
+  /** The most recent drops (the runtime returns the last 100). */
   drops: Array<{ shard: string; at: number; reason: string; caller: string | null }>;
+  /** The row id to page from (`?after=`), null on the last page. */
+  next?: number | null;
   dropped: string[];
 }
+
+/** The names one prune POST carries (the runtime takes a body of up to 1 MiB). */
+export const DROP_CHUNK = 1000;
+
+/** The message for a runtime below admin API level 21, which has no quarantine endpoint. */
+export const PREDATES = "this runtime predates the bucketed catalog: it has no quarantine (its layout is global)";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -50,7 +60,26 @@ export async function directoryStatus(t: AdminTarget, o: { sleep?: (ms: number) 
   throw new Error("unreachable");
 }
 
-export const quarantineOf = (t: AdminTarget) => adminRequest<QuarantineReport>(t, "GET", "/api/_ember/shards/quarantine");
+/** The whole quarantine, every page; a runtime without the endpoint (404) is refused with {@link PREDATES}. */
+export async function quarantineOf(t: AdminTarget): Promise<QuarantineReport> {
+  const out: QuarantineReport = { entries: [], drops: [], next: null, dropped: [] };
+  let after: number | null = null;
+  do {
+    let page: QuarantineReport;
+    try {
+      page = await adminRequest<QuarantineReport>(t, "GET", `/api/_ember/shards/quarantine${after === null ? "" : `?after=${after}`}`);
+    } catch (e) {
+      if (e instanceof AdminApiError && e.status === 404) throw new Error(`ember shards directory: ${PREDATES}`);
+      throw e;
+    }
+    out.entries.push(...page.entries);
+    if (after === null) out.drops = page.drops;
+    const next: number | null = page.next ?? null;
+    if (next !== null && after !== null && next <= after) throw new Error("ember shards directory: the quarantine's paging did not advance");
+    after = next;
+  } while (after !== null);
+  return out;
+}
 
 const when = (ms: number) => new Date(ms).toISOString();
 
@@ -85,16 +114,22 @@ export interface PruneAudit {
 const D1_NOW_MS = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
 
 /**
- * `prune --quarantined <name…|all>` (P1): drops the named entries the quarantine holds. The audit row is inserted
- * first (`started`; if that fails nothing is sent), then the drop, then the row's outcome. Names the quarantine does
- * not hold are reported, not sent; nothing to drop records nothing.
+ * `prune --quarantined` (P1): drops the named entries the quarantine holds (`all`: every entry the listing showed, sent
+ * by name, so a row quarantined after the listing is neither dropped nor missing from the audit). The audit row is
+ * inserted first (`started`; if that fails nothing is sent), then the drop, then the row's outcome. Names the
+ * quarantine does not hold are reported, not sent; nothing to drop records nothing.
+ *
+ * The audit row never contradicts the drop: a drop that failed closes it `error` (a close that fails too leaves it
+ * `started` and the drop's own error is thrown, not the close's); a drop that happened closes it `ok`, and a close
+ * that fails then is returned as `auditWarning` (the row still says `started`), never recorded as `error`.
  */
-export async function pruneQuarantined(t: AdminTarget, names: string[] | "all", audit: PruneAudit): Promise<{ dropped: string[]; missing: string[]; auditId: number | null }> {
+export async function pruneQuarantined(t: AdminTarget, names: string[] | "all", audit: PruneAudit): Promise<{ dropped: string[]; missing: string[]; auditId: number | null; auditWarning?: string }> {
   const held = new Set((await quarantineOf(t)).entries.map((e) => e.shard));
-  const want = names === "all" ? [...held] : names.filter((n) => held.has(n));
+  const want = names === "all" ? [...held] : [...new Set(names.filter((n) => held.has(n)))];
   const missing = names === "all" ? [] : names.filter((n) => !held.has(n));
   if (!want.length) return { dropped: [], missing, auditId: null };
-  const args = JSON.stringify({ drop: names === "all" ? "all" : want }).slice(0, 2000);
+  // Persisted `args` is always valid JSON, bounded as the dashboard's (contracts.md "Audit log").
+  const args = JSON.stringify(summarizeArgs({ drop: want, ...(names === "all" ? { all: true } : {}) }));
   const rows = await audit.exec(
     `INSERT INTO audit_log (at, actor, via, role, project, env, shard, action, target, args, outcome) VALUES (${D1_NOW_MS}, ?, 'cli', 'cli', ?, ?, 'global:main', 'shards.quarantine.prune', ?, ?, 'started') RETURNING id`,
     audit.actor, audit.project, audit.env, `${want.length} quarantined row${want.length === 1 ? "" : "s"}`, args,
@@ -103,12 +138,21 @@ export async function pruneQuarantined(t: AdminTarget, names: string[] | "all", 
   if (!Number.isSafeInteger(auditId)) throw new Error("ember shards directory prune: the audit_log insert returned no id; nothing was dropped");
   const finish = (outcome: "ok" | "error", status: number, error: string | null) =>
     audit.exec(`UPDATE audit_log SET outcome = ?, status = ?, error = ?, finished_at = ${D1_NOW_MS} WHERE id = ?`, outcome, status, error, auditId);
+  const dropped: string[] = [];
   try {
-    const r = await adminRequest<QuarantineReport>(t, "POST", "/api/_ember/shards/quarantine", { drop: names === "all" ? "all" : want, caller: `cli:${audit.actor}` });
-    await finish("ok", 200, null);
-    return { dropped: r.dropped, missing, auditId };
+    for (let i = 0; i < want.length; i += DROP_CHUNK) {
+      const r = await adminRequest<QuarantineReport>(t, "POST", "/api/_ember/shards/quarantine", { drop: want.slice(i, i + DROP_CHUNK), caller: `cli:${audit.actor}` });
+      dropped.push(...r.dropped);
+    }
   } catch (e) {
-    await finish("error", e instanceof AdminApiError ? e.status : 0, String((e as Error).message).slice(0, 500));
+    const message = `${String((e as Error).message)}${dropped.length ? ` (${dropped.length} dropped before the failure)` : ""}`;
+    await finish("error", e instanceof AdminApiError ? e.status : 0, message.slice(0, 500)).catch(() => undefined);
     throw e;
   }
+  try {
+    await finish("ok", 200, null);
+  } catch (e) {
+    return { dropped, missing, auditId, auditWarning: `the drop happened, but closing audit_log #${auditId} failed (${String((e as Error).message).slice(0, 200)}): the row still says started` };
+  }
+  return { dropped, missing, auditId };
 }
