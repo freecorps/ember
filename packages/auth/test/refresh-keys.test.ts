@@ -290,8 +290,13 @@ describe("#298: more than 100 jwks rows in the Auth DO", () => {
     all = await rows(stub);
     expect(all).toHaveLength(96);
     expect(next.keys.map((k) => k.kid).sort()).toEqual(all.map((r) => r.id).sort());
-    // Newest first in the answer (the CLI keeps the newest that fit in EMBER_AUTH_JWKS), and first by rowid.
+    // Newest first in the answer (the CLI keeps the newest that fit in EMBER_AUTH_JWKS), marked so in the set, and first
+    // by rowid; the Auth DO's own <basePath>/jwks (when the Worker's cache cannot answer) is the same marked set.
     expect(next.keys.map((k) => k.kid)).toEqual([...all].reverse().map((r) => r.id));
+    expect(next.order).toBe("newest-first");
+    expect((await stub.getJwks()).order).toBe("newest-first");
+    const served = (await (await stub.handle(new Request("https://app.example/api/auth/jwks"))).json()) as { keys: Array<{ kid: string }>; order?: string };
+    expect(served).toEqual({ keys: next.keys, order: "newest-first" });
     expect(await runInDurableObject(stub, (_i, state) => state.storage.sql.exec(`SELECT "id" FROM "jwks" ORDER BY rowid LIMIT 1`).one().id)).toBe(all.at(-1)!.id);
   }, 60_000);
 
@@ -299,13 +304,14 @@ describe("#298: more than 100 jwks rows in the Auth DO", () => {
     const stub = stubOf(env.AUTH_REFRESH_LAZY, `jwks-outage-${rnd()}`);
     // A real key to sign with (minted through Better Auth), then the table as a version before #298 left it: 100 keys
     // it published (copies, retired), 50,000 it minted one per signature (copies, live, never published), the signing
-    // key last by rowid and newest. The first boot already ran (on the empty table): its record is removed.
+    // key last by rowid and newest. The first boot already ran (on the empty table): its mark is removed, as a version
+    // before #298 never wrote one.
     const signing = (await stub.signingKey()).kid;
     const SURPLUS = 50_000;
     await runInDurableObject(stub, (_i, state) => {
       const sql = state.storage.sql;
       const day = 24 * 60 * 60 * 1000;
-      sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = 'jwks_recovery'`);
+      sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = 'jwks_rowid'`);
       sql.exec(`UPDATE "jwks" SET rowid = 1000000, "createdAt" = ? WHERE "id" = ?`, new Date().toISOString(), signing);
       const copy = (n: number, offset: number, id: string, expiresAt: string | null, at: number) =>
         sql.exec(

@@ -22,24 +22,33 @@ import { resolveAuthOptions } from "../../src/options.ts";
 import { REGISTERED_CLAIMS } from "../../src/refresh/claims.ts";
 import { withoutRegisteredClaims } from "../../src/refresh/claims.ts";
 import {
+  allKids,
   generationOf,
   GrantKeyUnreadable,
+  drainJwks,
   JWKS_BATCH,
-  JWKS_RECOVERY_META,
+  JWKS_ROWID_META,
+  jwksBootWarnings,
   jwksGraceMs,
+  jwksReadLimit,
+  jwksTokenTtlMs,
   jwksNames,
   keyStatus,
   loadSigningKey,
+  JWT_LEEWAY_MS,
   maintainJwks,
   missingKids,
   newestFirst,
   newestLiveJwk,
+  noteJwksRowid,
   planRewrap,
   publishedKids,
   readGrantKey,
   rewrapKeys,
   rotateJwkRows,
+  rotateOnce,
   secretConfigOf,
+  settleJwks,
   UNPUBLISHED_JWKS_TABLE,
   wrappedJwk,
   type SecretConfig,
@@ -87,23 +96,48 @@ function sqlite() {
     },
     reportsChanges: true,
   };
+  /** Savepoints open now, and the most ever open at once (a nested `transaction` opens its own). */
+  let depth = 0;
+  let deepest = 0;
+  let savepoints = 0;
   /** The same executor with transactions of its own, as the DO's (`sqlStorageExecutor(sql, transaction)`). */
   const transactional: SqlExecutor = {
-    ...executor,
+    exec(q, params, o) {
+      return executor.exec(q, params, o);
+    },
+    reportsChanges: true,
     async transaction(fn) {
-      db.exec("SAVEPOINT ember_tx");
+      // One name per savepoint: a nested transaction rolls back only its own writes.
+      const name = `ember_tx_${++savepoints}`;
+      db.exec(`SAVEPOINT ${name}`);
+      deepest = Math.max(deepest, ++depth);
       try {
         const r = await fn(transactional);
-        db.exec("RELEASE ember_tx");
+        db.exec(`RELEASE ${name}`);
         return r;
       } catch (e) {
-        db.exec("ROLLBACK TO ember_tx");
-        db.exec("RELEASE ember_tx");
+        db.exec(`ROLLBACK TO ${name}`);
+        db.exec(`RELEASE ${name}`);
         throw e;
+      } finally {
+        depth--;
       }
     },
   };
-  return { db, sql, executor, transactional };
+  /** A synchronous transaction, as the DO's `transactionSync`: all of `fn`'s writes, DDL included, or none. */
+  const transactionSync = (fn: () => void) => {
+    const name = `ember_sync_${++savepoints}`;
+    db.exec(`SAVEPOINT ${name}`);
+    try {
+      fn();
+      db.exec(`RELEASE ${name}`);
+    } catch (e) {
+      db.exec(`ROLLBACK TO ${name}`);
+      db.exec(`RELEASE ${name}`);
+      throw e;
+    }
+  };
+  return { db, sql, executor, transactional, transactionSync, depth: () => depth, deepest: () => deepest };
 }
 
 type Secrets = { secret: string; secrets?: Array<{ version: number; value: string }> };
@@ -114,30 +148,52 @@ const rotated = (...gens: number[]): Secrets => ({ secret: BASE, secrets: [...ge
 type Claims = (s: AuthSession) => Record<string, unknown>;
 
 /** One Auth DO's database: Better Auth over Ember's adapter, the schema Ember migrates, and `_ember_auth_meta`. */
-function authDO(o: { secrets: Secrets; claims?: Claims; jwtTtl?: string; db?: ReturnType<typeof sqlite>; transactions?: boolean }) {
+function authDO(o: {
+  secrets: Secrets;
+  claims?: Claims;
+  jwtTtl?: string;
+  db?: ReturnType<typeof sqlite>;
+  transactions?: boolean;
+  /** `advanced.database.generateId: "serial"`: numeric ids, the rowid itself. */
+  serial?: boolean;
+  /** `advanced.database.defaultFindManyLimit`. */
+  findManyLimit?: number;
+  /** A version before #298 on this database: no mark kept for the keys it mints (`noteJwksRowid`). */
+  legacy?: boolean;
+}) {
   const store = o.db ?? sqlite();
+  const database = { ...(o.serial ? { generateId: "serial" as const } : {}), ...(o.findManyLimit !== undefined ? { defaultFindManyLimit: o.findManyLimit } : {}) };
   const config = defineAuth({
     emailAndPassword: { enabled: true },
     plugins: [organization()],
+    ...(Object.keys(database).length ? { advanced: { database } } : {}),
     ember: { ...(o.claims ? { claims: o.claims } : {}), ...(o.jwtTtl ? { jwtTtl: o.jwtTtl } : {}) },
   });
-  const options = resolveAuthOptions(config, { project: "acme", ...o.secrets, baseURL: ORIGIN, local: true, database: doSqliteAdapter(o.transactions ? store.transactional : store.executor) });
+  let names: ReturnType<typeof jwksNames> = null;
+  // As the Auth DO: a key minted under `serial` raises the mark (`noteJwksRowid`).
+  const onCreate = (table: string, row: Record<string, unknown>) => {
+    if (!o.legacy && names?.idIsRowid && table === names.table) noteJwksRowid(store.sql, Number(row[names.id]));
+  };
+  const options = resolveAuthOptions(config, { project: "acme", ...o.secrets, baseURL: ORIGIN, local: true, database: doSqliteAdapter(o.transactions ? store.transactional : store.executor, { onCreate }) });
   if (!o.db) {
     migrate(store.sql, options);
     store.sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
   }
   const auth = betterAuth(options);
   const n = jwksNames(options);
+  names = n;
   const c = secretConfigOf(options);
   const signingKey = (memo: Awaited<ReturnType<typeof loadSigningKey>> | null = null) =>
     loadSigningKey({ sql: store.sql, n, c, memo, mint: () => (auth.api as unknown as { signJWT(i: unknown): Promise<unknown> }).signJWT({ body: { payload: { sub: "ember:signing-key" } } }) });
   const graceMs = jwksGraceMs(options);
+  const readLimit = jwksReadLimit(options);
+  const tokenTtlMs = jwksTokenTtlMs(options);
   const signJWT = () => (auth.api as unknown as { signJWT(i: unknown): Promise<unknown> }).signJWT({ body: { payload: { sub: "ember:key-rotation" } } });
   /** What the DO's rotation runs (`rotateJwks` without an id): live keys retired, past-grace rows pruned, one mint. */
-  const rotate = () => rotateJwkRows({ sql: store.sql, n: n!, graceMs, transaction: (fn) => fn(), mint: signJWT });
+  const rotate = () => rotateJwkRows({ sql: store.sql, n: n!, graceMs, transaction: store.transactionSync, mint: signJWT });
   /** What the DO's boot runs: the jwks pass (#298), then D-b12 step 1 (`rewrapKeys`); answers the plan it carried out. */
   const boot = async () => {
-    expect(maintainJwks({ sql: store.sql, n, graceMs, transaction: (fn) => fn() }).error).toBeUndefined();
+    expect(maintainJwks({ sql: store.sql, n, graceMs, readLimit, tokenTtlMs, transaction: store.transactionSync }).error).toBeUndefined();
     const plan = await planRewrap(store.sql, n, c);
     const r = await rewrapKeys({ sql: store.sql, n, c, transaction: (fn) => fn() });
     expect(r.error).toBeUndefined();
@@ -162,7 +218,7 @@ function authDO(o: { secrets: Secrets; claims?: Claims; jwtTtl?: string; db?: Re
     expect(res.status).toBe(200);
     return ((await res.json()) as { token: string }).token;
   };
-  return { store, options, auth, n, c, graceMs, signingKey, rotate, boot, request, signUp, jwks, token, config };
+  return { opts: o, store, options, auth, n, c, graceMs, readLimit, tokenTtlMs, signJWT, signingKey, rotate, boot, request, signUp, jwks, token, config };
 }
 
 const NAMES = ["Ana", "Bo", "Zoë Ñandú", "李雷", "O'Brien \"Q\"", "x".repeat(60)];
@@ -620,27 +676,48 @@ describe("withoutRegisteredClaims", () => {
 describe("#298: more than 100 jwks rows", () => {
   type DO = ReturnType<typeof authDO>;
   const rows = (d: DO, table = "jwks") => d.store.sql.exec(`SELECT "id", "expiresAt" FROM "${table}" ORDER BY rowid`).toArray() as Array<{ id: string; expiresAt: string | null }>;
+  const ids = (d: DO) => rows(d).map((r) => String(r.id));
   const live = (d: DO) => rows(d).filter((r) => r.expiresAt === null || new Date(r.expiresAt).getTime() > Date.now());
   const hasTable = (d: DO, name: string) => d.store.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = ?`, name).toArray().length === 1;
+  const mark = (d: DO) => d.store.sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, JWKS_ROWID_META).toArray()[0]?.value;
+  const maxRowid = (d: DO) => Number(d.store.sql.exec(`SELECT MAX(rowid) AS r FROM "jwks"`).toArray()[0]!.r ?? 0);
   const DAY = 24 * 60 * 60 * 1000;
   /** Sets `expiresAt` of the given rows `ago` ms in the past. */
-  const expire = (d: DO, ids: string[], ago: number) => {
-    for (const id of ids) d.store.sql.exec(`UPDATE "jwks" SET "expiresAt" = ? WHERE "id" = ?`, new Date(Date.now() - ago).toISOString(), id);
+  const expire = (d: DO, list: string[], ago: number) => {
+    for (const id of list) d.store.sql.exec(`UPDATE "jwks" SET "expiresAt" = ? WHERE "id" = ?`, new Date(Date.now() - ago).toISOString(), id);
   };
   const kidsOf = (set: JSONWebKeySet) => set.keys.map((k) => k.kid!);
-  const pass = (d: DO, sql: SqlLike = d.store.sql) => maintainJwks({ sql, n: d.n, graceMs: d.graceMs, transaction: (fn) => fn() });
+  /** The boot's pass, as the Auth DO runs it: a real synchronous transaction, the app's read limit and JWT lifetime. */
+  const pass = (d: DO, sql: SqlLike = d.store.sql, o: { now?: number } = {}) =>
+    maintainJwks({ sql, n: d.n, graceMs: d.graceMs, readLimit: d.readLimit, tokenTtlMs: d.tokenTtlMs, transaction: d.store.transactionSync, ...o });
 
   /**
-   * Better Auth as every version before #298 ran it, on the same database: a whole-table `jwks` read stopped at 100 rows
-   * in rowid order (the executor adds the `LIMIT` the adapter factory used to apply), and the rotation retired the live
-   * keys it read through the adapter, then signed once.
+   * Better Auth as every version before #298 ran it, on the same database and options: a whole-table `jwks` read stopped
+   * at the factory's limit (`defaultFindManyLimit ?? 100`) in rowid order, a new key was appended (never inserted
+   * first), no mark was kept, and the rotation retired the live keys it read through the adapter, then signed once.
+   * The executor rewrites the two statements that changed; both counts are asserted, so a reproduction cannot pass
+   * without the old reads or the old inserts.
    */
   const before298 = (d: DO) => {
-    const truncated: SqlExecutor = {
-      ...d.store.executor,
-      exec: (q, params, o) => d.store.executor.exec(/^SELECT \* FROM "jwks"$/.test(q) ? `${q} LIMIT 100` : q, params, o),
+    const limit = d.opts.findManyLimit ?? 100;
+    let truncated = 0;
+    let appended = 0;
+    const exec: SqlExecutor["exec"] = (q, params, o) => {
+      let x = q;
+      // The adapter's whole-table read of jwks, which has no LIMIT since #298: the one the factory used to apply.
+      if (/^SELECT\s[\s\S]*\sFROM\s+"jwks"(?:\s+WHERE\s[\s\S]*)?$/.test(x) && !/\bLIMIT\b/i.test(x)) {
+        x = `${x} LIMIT ${limit}`;
+        truncated++;
+      }
+      // A key inserted with the table's lowest rowid (#298): appended instead, as before.
+      const first = /^INSERT INTO "jwks" \(rowid, ([^)]*)\) VALUES \(\(SELECT COALESCE\(MIN\(rowid\), 1\) - 1 FROM "jwks"\), /.exec(x);
+      if (first) {
+        x = `INSERT INTO "jwks" (${first[1]}) VALUES (${x.slice(first[0].length)}`;
+        appended++;
+      }
+      return d.store.executor.exec(x, params, o);
     };
-    const old = authDO({ secrets: rotated(1), db: { ...d.store, executor: truncated } });
+    const old = authDO({ ...d.opts, secrets: rotated(1), db: { ...d.store, executor: { ...d.store.executor, exec } }, transactions: false, legacy: true });
     const rotate = async () => {
       const ctx = (await old.auth.$context) as unknown as {
         adapter: { findMany(o: unknown): Promise<Array<{ id: string; expiresAt?: Date | null }>>; update(o: unknown): Promise<unknown> };
@@ -651,9 +728,9 @@ describe("#298: more than 100 jwks rows", () => {
           await ctx.adapter.update({ model: "jwks", where: [{ field: "id", value: k.id }], update: { expiresAt: now } });
         }
       }
-      await (old.auth.api as unknown as { signJWT(i: unknown): Promise<unknown> }).signJWT({ body: { payload: { sub: "ember:key-rotation" } } });
+      await old.signJWT();
     };
-    return { ...old, rotate };
+    return { ...old, rotate, limit, truncated: () => truncated, appended: () => appended };
   };
 
   /**
@@ -683,13 +760,30 @@ describe("#298: more than 100 jwks rows", () => {
     return newest.id;
   };
 
-  /** A version before #298 (a rollback) finds the signing key in its first 100 rows: it signs with it and mints nothing. */
+  /** A version before #298 (a rollback) finds the signing key in the rows it reads: it signs with it and mints nothing. */
   const rollbackSigns = async (d: DO, bearer: string, kid: string) => {
     const old = before298(d);
     const count = rows(d).length;
     expect(kidsOf(await old.jwks())).toContain(kid);
     for (let i = 0; i < 3; i++) expect(decodeProtectedHeader(await old.token(bearer)).kid).toBe(kid);
     expect(rows(d)).toHaveLength(count);
+    expect(old.truncated()).toBeGreaterThan(0);
+  };
+
+  /**
+   * Copies of a real key appended past every row (seeding thousands of mints through Better Auth would take minutes):
+   * ids `<prefix><i>`, or the next rowids under serial; live, or retired at `expiresAt`.
+   */
+  const seed = (d: DO, count: number, prefix: string, from = Date.now() - DAY, expiresAt: string | null = null) => {
+    const template = d.store.sql.exec(`SELECT "publicKey", "privateKey" FROM "jwks" ORDER BY rowid DESC LIMIT 1`).toArray()[0]!;
+    const serial = d.n!.idIsRowid;
+    d.store.db
+      .prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) ` +
+          `INSERT INTO "jwks" (${serial ? "" : `"id", `}"publicKey", "privateKey", "createdAt", "expiresAt", "alg", "crv") ` +
+          `SELECT ${serial ? "" : "? || i, "}?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', (? + i) / 1000.0, 'unixepoch'), ?, 'EdDSA', 'Ed25519' FROM n`,
+      )
+      .run(count, ...(serial ? [] : [prefix]), template.publicKey as string, template.privateKey as string, from, expiresAt);
   };
 
   it("the grace period is Better Auth's: its own expression, (gracePeriod ?? 2592e3) * 1e3, whatever the value", () => {
@@ -700,6 +794,23 @@ describe("#298: more than 100 jwks rows", () => {
     }
     expect(of(Number.NaN)).toBeNaN();
     expect(jwksGraceMs({ plugins: [] } as never)).toBe(30 * DAY);
+  });
+
+  it("the read limit of a version before #298 is the configured defaultFindManyLimit when larger, else 100; the JWT lifetime is the jwt plugin's", () => {
+    const limit = (defaultFindManyLimit: unknown) => jwksReadLimit({ advanced: { database: { defaultFindManyLimit } } } as never);
+    expect(jwksReadLimit({} as never)).toBe(100);
+    expect([undefined, 0, 50, 100, 100.9, 150, 200.5, 1000].map(limit)).toEqual([100, 100, 100, 100, 100, 150, 200, 1000]);
+    // A negative limit is no LIMIT in SQLite, an infinite one too: every row was read and published.
+    expect([-1, Number.POSITIVE_INFINITY].map(limit)).toEqual([null, null]);
+    expect([Number.NaN, "300", null].map(limit)).toEqual([100, 100, 100]);
+    expect(authDO({ secrets: legacy, findManyLimit: 200 }).readLimit).toBe(200);
+    expect(authDO({ secrets: legacy }).tokenTtlMs).toBe(5 * 60_000);
+    expect(authDO({ secrets: legacy, jwtTtl: "90s" }).tokenTtlMs).toBe(90_000);
+    const ttl = (expirationTime: unknown) => jwksTokenTtlMs({ plugins: [{ id: "jwt", options: { jwt: expirationTime === undefined ? {} : { expirationTime } } }] } as never);
+    expect(ttl(undefined)).toBe(15 * 60_000);
+    expect(ttl(9_999_999_999)).toBeNull();
+    // Ember's verifiers allow no clock skew (jose's jwtVerify without clockTolerance): 60 s of margin.
+    expect(JWT_LEEWAY_MS).toBe(60_000);
   });
 
   it("150 rotations: /jwks publishes all 150 keys, the newest included; one key live, first by rowid; signing mints nothing; the Worker minter's key is Better Auth's; a rollback signs with it", async () => {
@@ -727,14 +838,32 @@ describe("#298: more than 100 jwks rows", () => {
       expect(await ctx.adapter.findMany({ model: "verification" })).toHaveLength(100);
       expect(await ctx.adapter.findMany({ model: "verification", limit: 110 })).toHaveLength(110);
       // Without transactions Better Auth hands the callback the factory's own object (`createAsIsTransaction`); with
-      // them, the transaction's adapter (`txAdapter`, built per transaction executor). Both read jwks whole.
+      // them, the transaction's adapter (`txAdapter`, built per transaction executor), and a nested call runs inside
+      // the outer transaction (its savepoint is open during the nested read). Both read jwks whole.
       const inTx = await ctx.adapter.transaction(async (tx) => ({
         jwks: (await tx.findMany({ model: "jwks" })).length,
         limited: (await tx.findMany({ model: "jwks", limit: 5 })).length,
         verification: (await tx.findMany({ model: "verification" })).length,
-        nested: await tx.transaction(async (t2) => (await t2.findMany({ model: "jwks" })).length),
+        nested: await tx.transaction(async (t2) => ({ jwks: (await t2.findMany({ model: "jwks" })).length, depth: d.store.depth() })),
       }));
-      expect(inTx).toEqual({ jwks: 120, limited: 5, verification: 100, nested: 120 });
+      expect(inTx).toEqual({ jwks: 120, limited: 5, verification: 100, nested: { jwks: 120, depth: transactions ? 1 : 0 } });
+      if (transactions) {
+        // The executor's own transactions nest, one savepoint name each: an inner failure undoes only its own writes.
+        d.store.sql.exec(`CREATE TABLE "nest_probe" ("v" TEXT)`);
+        await d.store.transactional.transaction!(async (outer) => {
+          outer.exec(`INSERT INTO "nest_probe" VALUES ('outer')`, []);
+          await expect(
+            outer.transaction!(async (inner) => {
+              inner.exec(`INSERT INTO "nest_probe" VALUES ('inner')`, []);
+              expect(d.store.depth()).toBe(2);
+              throw new Error("inner failure");
+            }),
+          ).rejects.toThrow("inner failure");
+          outer.exec(`INSERT INTO "nest_probe" VALUES ('after')`, []);
+        });
+        expect(d.store.deepest()).toBe(2);
+        expect(d.store.sql.exec(`SELECT "v" FROM "nest_probe" ORDER BY rowid`).toArray()).toEqual([{ v: "outer" }, { v: "after" }]);
+      }
     });
   }
 
@@ -742,7 +871,7 @@ describe("#298: more than 100 jwks rows", () => {
     const d = authDO({ secrets: rotated(1) });
     const bearer = await d.signUp("prune@example.com", "Prune");
     for (let i = 0; i < 40; i++) await d.rotate();
-    const all = rows(d).map((r) => r.id);
+    const all = ids(d);
     const [newest] = all;
     const retired = all.slice(1);
     // 10 keys expired 31 days ago, 10 expired 29 days ago (still published).
@@ -751,7 +880,7 @@ describe("#298: more than 100 jwks rows", () => {
     expect(kidsOf(await d.jwks())).not.toContain(retired[0]);
     expect(kidsOf(await d.jwks())).toContain(retired[10]);
     await d.rotate();
-    const after = rows(d).map((r) => r.id);
+    const after = ids(d);
     expect(after).toHaveLength(41 - 10);
     for (const id of retired.slice(0, 10)) expect(after).not.toContain(id);
     for (const id of [newest!, ...retired.slice(10)]) expect(after).toContain(id);
@@ -760,8 +889,30 @@ describe("#298: more than 100 jwks rows", () => {
     expire(d, retired.slice(10, 15), 30 * DAY + 60_000);
     await d.boot();
     expect(rows(d)).toHaveLength(31 - 5);
-    for (const id of retired.slice(10, 15)) expect(rows(d).map((r) => r.id)).not.toContain(id);
+    for (const id of retired.slice(10, 15)) expect(ids(d)).not.toContain(id);
     await agree(d, bearer);
+  });
+
+  it("every key Ember's adapter inserts takes the lowest rowid (text ids), before any boot or rotation; under serial it is appended and the mark follows it", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const bearer = await d.signUp("first@example.com", "First");
+    for (let i = 0; i < 5; i++) await d.rotate();
+    // Every key retired: Better Auth mints on its own at the next signature.
+    expire(d, live(d).map((r) => r.id), 1000);
+    const count = rows(d).length;
+    const kid = decodeProtectedHeader(await d.token(bearer)).kid;
+    expect(rows(d)).toHaveLength(count + 1);
+    expect(ids(d)[0]).toBe(kid);
+    await rollbackSigns(d, bearer, kid!);
+
+    const s = authDO({ secrets: rotated(1), serial: true });
+    expect(pass(s)).toEqual({ retired: 0, pruned: 0, drained: 0 });
+    expect(mark(s)).toBe("0");
+    const sb = await s.signUp("serial@example.com", "Serial");
+    for (let i = 0; i < 3; i++) await s.rotate();
+    const skid = decodeProtectedHeader(await s.token(sb)).kid;
+    expect(ids(s).at(-1)).toBe(skid);
+    expect(mark(s)).toBe(String(maxRowid(s)));
   });
 
   it("a table left by the truncated reads (rotations, then one key per signature): the first boot keeps the signing key and the keys /jwks published, deletes the rest; a rollback signs with the kept key", async () => {
@@ -772,13 +923,15 @@ describe("#298: more than 100 jwks rows", () => {
     for (let i = 0; i < 101; i++) await old.rotate();
     // The bug, reproduced: rows 1-100 are all retired, so every signature mints, and /jwks lacks the new keys.
     for (let i = 0; i < 4; i++) await old.token(bearer);
+    expect(old.truncated()).toBeGreaterThan(0);
+    expect(old.appended()).toBe(105);
     expect(rows(d)).toHaveLength(105);
     expect(live(d)).toHaveLength(5);
     const stale = await old.jwks();
     expect(stale.keys).toHaveLength(100);
     const signing = newestLiveJwk(d.store.sql, d.n!)!.id;
     expect(kidsOf(stale)).not.toContain(signing);
-    const published = rows(d).slice(0, 100).map((r) => r.id);
+    const published = ids(d).slice(0, 100);
     // 20 of the published keys are also past the grace period.
     expire(d, published.slice(0, 20), 31 * DAY);
 
@@ -786,10 +939,14 @@ describe("#298: more than 100 jwks rows", () => {
     // published, so no verifier ever had them) moved out and deleted; then the 20 past the grace period.
     const r = pass(d);
     expect(r).toEqual({ recovered: { kept: 101, unpublished: 4 }, retired: 0, pruned: 20, drained: 105 });
-    expect(rows(d).map((x) => x.id)).toEqual([signing, ...published.slice(20)]);
+    expect(jwksBootWarnings(r)).toEqual([
+      `ember: auth jwks recovered (#298): kept 101 keys (the signing key and the ones /jwks published); 4 keys no verifier ever had are deleted in batches of ${JWKS_BATCH}`,
+    ]);
+    expect(ids(d)).toEqual([signing, ...published.slice(20)]);
     expect(hasTable(d, UNPUBLISHED_JWKS_TABLE)).toBe(false);
     expect(live(d).map((x) => x.id)).toEqual([signing]);
-    // Once: the next pass writes nothing.
+    expect(mark(d)).toBe(String(maxRowid(d)));
+    // Done: the next pass writes nothing.
     const again = recording(d.store.sql);
     expect(pass(d, again.sql)).toEqual({ retired: 0, pruned: 0, drained: 0 });
     expect(again.writes()).toEqual([]);
@@ -800,7 +957,7 @@ describe("#298: more than 100 jwks rows", () => {
     expect(rows(d)).toHaveLength(82);
     const next = await agree(d, bearer);
     expect(next).not.toBe(signing);
-    expect(rows(d)[0]!.id).toBe(next);
+    expect(ids(d)[0]).toBe(next);
     await rollbackSigns(d, bearer, next);
   });
 
@@ -810,12 +967,161 @@ describe("#298: more than 100 jwks rows", () => {
     const old = before298(d);
     for (let i = 0; i < 101; i++) await old.rotate();
     for (let i = 0; i < 2; i++) await old.token(bearer);
+    expect(old.truncated()).toBeGreaterThan(0);
     const signing = newestLiveJwk(d.store.sql, d.n!)!.id;
     expect(pass(d).recovered).toEqual({ kept: 101, unpublished: 2 });
     expect(rows(d)).toHaveLength(101);
-    expect(rows(d)[0]!.id).toBe(signing);
+    expect(ids(d)[0]).toBe(signing);
     expect(await agree(d, bearer)).toBe(signing);
     await rollbackSigns(d, bearer, signing);
+  });
+
+  it("a rollback that rotates past the rows it reads, then a roll-forward: the boot moves out the keys it minted past them, at once", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const bearer = await d.signUp("rollback@example.com", "Rollback");
+    for (let i = 0; i < 5; i++) await d.rotate();
+    expect(pass(d)).toEqual({ retired: 0, pruned: 0, drained: 0 });
+    // Rolled back: 100 rotations; from the 96th on its new key lands past the 100 rows it reads, so every signature
+    // mints again (#298 back, for as long as the rollback lasts).
+    const old = before298(d);
+    for (let i = 0; i < 100; i++) await old.rotate();
+    for (let i = 0; i < 3; i++) await old.token(bearer);
+    expect(old.truncated()).toBeGreaterThan(0);
+    expect(old.appended()).toBe(103);
+    expect(rows(d)).toHaveLength(108);
+    const stale = await old.jwks();
+    expect(stale.keys).toHaveLength(100);
+    const signing = newestLiveJwk(d.store.sql, d.n!)!.id;
+    expect(kidsOf(stale)).not.toContain(signing);
+    const published = ids(d).slice(0, 100);
+    // Rolled forward: the boot moves out the 7 keys the rollback minted past the rows it read (never published), keeps
+    // the signing key and every published key; /jwks has none of the 7.
+    const r = pass(d);
+    expect(r.recovered).toEqual({ kept: 101, unpublished: 7 });
+    expect(ids(d)).toEqual([signing, ...published]);
+    expect(kidsOf(await d.jwks()).sort()).toEqual([signing, ...published].sort());
+    expect(await agree(d, bearer)).toBe(signing);
+    await rollbackSigns(d, bearer, signing);
+    // This version's own keys past 100 rows are never taken for another version's: 100 more rotations, then a boot.
+    for (let i = 0; i < 100; i++) await d.rotate();
+    expect(rows(d).length).toBeGreaterThan(100);
+    expect(pass(d).recovered).toBeUndefined();
+  }, 60_000);
+
+  it("defaultFindManyLimit 200: a version before #298 published 200 rows, so 150 keys all stay, and the boundary is the 200th row", async () => {
+    const d = authDO({ secrets: rotated(1), findManyLimit: 200 });
+    const bearer = await d.signUp("limit@example.com", "Limit");
+    const old = before298(d);
+    expect(old.limit).toBe(200);
+    for (let i = 0; i < 150; i++) await old.rotate();
+    expect(old.truncated()).toBeGreaterThan(0);
+    // Every one of the 150 keys was published (a fixed boundary of 100 would have moved 50 of them out).
+    expect((await old.jwks()).keys).toHaveLength(150);
+    const before = ids(d);
+    expect(pass(d).recovered).toBeUndefined();
+    expect(ids(d).sort()).toEqual([...before].sort());
+    expect((await d.jwks()).keys).toHaveLength(150);
+    // Rolled back again: 60 rotations, the last 10 past the 200 rows it reads, then 2 signatures.
+    for (let i = 0; i < 60; i++) await old.rotate();
+    for (let i = 0; i < 2; i++) await old.token(bearer);
+    const stale = await old.jwks();
+    expect(stale.keys).toHaveLength(200);
+    const signing = newestLiveJwk(d.store.sql, d.n!)!.id;
+    expect(kidsOf(stale)).not.toContain(signing);
+    const published = ids(d).slice(0, 200);
+    expect(pass(d).recovered).toEqual({ kept: 201, unpublished: 11 });
+    expect(ids(d)).toEqual([signing, ...published]);
+    expect(await agree(d, bearer)).toBe(signing);
+    await rollbackSigns(d, bearer, signing);
+  }, 60_000);
+
+  describe('generateId "serial": the id is the rowid, so the signing key keeps its place', () => {
+    /**
+     * An outage under serial: `limit` rotations as before #298 (the read limit), one more past it, two signatures
+     * past it too. The newest live key (the signing key) would be the row just past the ones a rollback reads.
+     */
+    const outage = async (findManyLimit?: number) => {
+      const d = authDO({ secrets: rotated(1), serial: true, ...(findManyLimit !== undefined ? { findManyLimit } : {}) });
+      const bearer = await d.signUp(`serial${Math.random()}@example.com`, "Serial");
+      const old = before298(d);
+      for (let i = 0; i <= old.limit; i++) await old.rotate();
+      for (let i = 0; i < 2; i++) await old.token(bearer);
+      expect(old.truncated()).toBeGreaterThan(0);
+      expect(rows(d)).toHaveLength(old.limit + 3);
+      const signing = newestLiveJwk(d.store.sql, d.n!)!.id;
+      expect(signing).toBe(String(old.limit + 3));
+      // The oldest retired key; every other one was retired by the rotations just now.
+      const oldest = ids(d)[0]!;
+      // Slightly ahead of the clock, so the keys retired just now are retired at that time too.
+      const at = Date.now() + 1000;
+      const boundary = at - d.tokenTtlMs! - JWT_LEEWAY_MS;
+      d.store.sql.exec(`UPDATE "jwks" SET "expiresAt" = ? WHERE "id" = ?`, new Date(boundary).toISOString(), oldest);
+      return { d, bearer, old, signing, oldest, at };
+    };
+
+    it("the recovery deletes the oldest retired key once every token it signed has expired (expiresAt + JWT lifetime + 60 s, to the millisecond), so a rollback signs with the signing key", async () => {
+      const { d, bearer, old, signing, oldest, at } = await outage();
+      const r = pass(d, d.store.sql, { now: at });
+      expect(r.recovered).toEqual({ kept: 100, unpublished: 2, dropped: oldest });
+      expect(r.serialRollbackUnsafe).toBe(100);
+      expect(jwksBootWarnings(r)).toEqual([
+        `ember: auth jwks recovered (#298): kept 100 keys (the signing key and the ones /jwks published); 2 keys no verifier ever had are deleted in batches of ${JWKS_BATCH}`,
+        `ember: auth jwks recovery (#298, generateId "serial") deleted the expired key ${oldest} before its grace period ended, so the signing key stays within the rows a rollback to a version before #298 reads; every token it signed has expired`,
+        'ember: auth jwks holds 100 keys or more under generateId "serial" (#298): the id is the rowid, so the signing key cannot be moved first; a rollback to a version before #298 (which reads 100 rows) misses it, or loses it at its first rotation, until the table holds fewer than 100 keys',
+      ]);
+      expect(ids(d)).not.toContain(oldest);
+      expect(ids(d).at(-1)).toBe(signing);
+      expect(ids(d).indexOf(signing)).toBe(old.limit - 1);
+      expect(await agree(d, bearer)).toBe(signing);
+      await rollbackSigns(d, bearer, signing);
+    });
+
+    it("one millisecond earlier no key qualifies: 101 rows kept, a warning, and a rollback misses the signing key", async () => {
+      const { d, old, signing, oldest, at } = await outage();
+      const r = pass(d, d.store.sql, { now: at - 1 });
+      expect(r.recovered).toEqual({ kept: 101, unpublished: 2, overLimit: true });
+      expect(jwksBootWarnings(r)).toContain(
+        'ember: auth jwks recovery (#298, generateId "serial") deleted no published key: none has outlived every token it signed, so the signing key is the row just past the ones a rollback to a version before #298 reads',
+      );
+      expect(ids(d)).toContain(oldest);
+      expect(ids(d).indexOf(signing)).toBe(old.limit);
+      expect(kidsOf(await before298(d).jwks())).not.toContain(signing);
+    });
+
+    it("the rule follows a configured read limit (defaultFindManyLimit 120)", async () => {
+      const { d, bearer, old, signing, oldest, at } = await outage(120);
+      expect(old.limit).toBe(120);
+      const r = pass(d, d.store.sql, { now: at });
+      expect(r.recovered).toEqual({ kept: 120, unpublished: 2, dropped: oldest });
+      expect(r.serialRollbackUnsafe).toBe(120);
+      expect(ids(d).indexOf(signing)).toBe(119);
+      await rollbackSigns(d, bearer, signing);
+      // The keys this version mints raise the mark (`noteJwksRowid`): the next boot takes none of them for another version's.
+      await d.rotate();
+      expect(mark(d)).toBe(String(maxRowid(d)));
+      expect(pass(d).recovered).toBeUndefined();
+    });
+
+    it("the boot warns once the table holds as many keys as a rollback reads, never below, never with text ids", async () => {
+      const d = authDO({ secrets: rotated(1), serial: true });
+      for (let i = 0; i < 3; i++) await d.rotate();
+      const retiredAt = new Date(Date.now() - DAY).toISOString();
+      seed(d, 96, "bulk-", Date.now() - 10 * DAY, retiredAt);
+      // 99 rows: a rollback still reads them all, and its first rotation mints the 100th.
+      const below = pass(d);
+      expect(below.serialRollbackUnsafe).toBeUndefined();
+      expect(jwksBootWarnings(below)).toEqual([]);
+      seed(d, 1, "one-more-", Date.now() - 10 * DAY, retiredAt);
+      const at = pass(d);
+      expect(at.serialRollbackUnsafe).toBe(100);
+      expect(jwksBootWarnings(at)).toHaveLength(1);
+      expect(jwksBootWarnings(at)[0]).toMatch(/holds 100 keys or more under generateId "serial"/);
+      // Text ids: the signing key is moved first, so no warning at any size.
+      const t = authDO({ secrets: rotated(1) });
+      for (let i = 0; i < 3; i++) await t.rotate();
+      seed(t, 150, "bulk-", Date.now() - 10 * DAY, retiredAt);
+      expect(pass(t).serialRollbackUnsafe).toBeUndefined();
+    });
   });
 
   it("200,000 keys minted by the truncated reads: the first boot leaves 101 rows at once with no statement answering more than one row, and the rest goes in bounded batches", async () => {
@@ -823,24 +1129,15 @@ describe("#298: more than 100 jwks rows", () => {
     const bearer = await d.signUp("huge@example.com", "Huge");
     const old = before298(d);
     for (let i = 0; i < 101; i++) await old.rotate();
-    // One key per signature, copies of a real key (seeding 200,000 mints through Better Auth would take minutes), older
-    // than the signing key the last signature mints.
+    // One key per signature, copies of a real key, older than the signing key the last signature mints.
     const SURPLUS = 200_000;
-    const template = d.store.sql.exec(`SELECT "publicKey", "privateKey" FROM "jwks" ORDER BY rowid DESC LIMIT 1`).toArray()[0]!;
-    const from = Date.now() - DAY;
-    d.store.db
-      .prepare(
-        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) ` +
-          `INSERT INTO "jwks" ("id", "publicKey", "privateKey", "createdAt", "expiresAt", "alg", "crv") ` +
-          `SELECT 'bug-' || i, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', (? + i) / 1000.0, 'unixepoch'), NULL, 'EdDSA', 'Ed25519' FROM n`,
-      )
-      .run(SURPLUS, template.publicKey as string, template.privateKey as string, from);
+    seed(d, SURPLUS, "bug-");
     await old.token(bearer);
     const signing = newestLiveJwk(d.store.sql, d.n!)!.id;
     const total = 101 + SURPLUS + 1;
     expect(rows(d)).toHaveLength(total);
 
-    // The boot reads no table into memory: every statement answers at most one row.
+    // The boot reads no table into memory: every statement answers at most one row (one per algorithm; Ember has one).
     let widest = 0;
     const counted: SqlLike = {
       exec(q, ...params) {
@@ -853,13 +1150,14 @@ describe("#298: more than 100 jwks rows", () => {
     expect(first.error).toBeUndefined();
     expect(first.recovered).toEqual({ kept: 101, unpublished: SURPLUS + 1 });
     expect(first.drained).toBe(JWKS_BATCH);
+    expect(first.undrained).toBe(true);
     expect(widest).toBeLessThanOrEqual(1);
     // Every hot path reads the 101 rows at once: /jwks, the signing key, Better Auth's signatures.
     expect(rows(d)).toHaveLength(101);
     expect((await d.jwks()).keys).toHaveLength(101);
     expect(await agree(d, bearer)).toBe(signing);
     await rollbackSigns(d, bearer, signing);
-    // The moved table goes JWKS_BATCH rows per boot (or rotation), then is dropped.
+    // The moved table goes JWKS_BATCH rows per boot (or rotation, or drain batch), then is dropped.
     let passes = 1;
     let left = total - JWKS_BATCH;
     while (hasTable(d, UNPUBLISHED_JWKS_TABLE)) {
@@ -874,7 +1172,7 @@ describe("#298: more than 100 jwks rows", () => {
     expect(rows(d)).toHaveLength(101);
   }, 120_000);
 
-  it("a rotation drains the moved table too", async () => {
+  it("a rotation drains the moved table too, and so does a drain batch on its own (the Auth DO's traffic)", async () => {
     const d = authDO({ secrets: rotated(1) });
     const bearer = await d.signUp("drain@example.com", "Drain");
     const old = before298(d);
@@ -886,6 +1184,51 @@ describe("#298: more than 100 jwks rows", () => {
     expect(hasTable(d, UNPUBLISHED_JWKS_TABLE)).toBe(true);
     expect(await d.rotate()).toMatchObject({ drained: 104 });
     expect(hasTable(d, UNPUBLISHED_JWKS_TABLE)).toBe(false);
+
+    const e = authDO({ secrets: rotated(1) });
+    const eb = await e.signUp("drain2@example.com", "Drain");
+    const eold = before298(e);
+    for (let i = 0; i < 101; i++) await eold.rotate();
+    seed(e, 25_000, "bug-");
+    await eold.token(eb);
+    expect(pass(e, { exec: (q, ...p) => (/DELETE FROM "_ember_jwks_unpublished"/.test(q) ? { toArray: () => [] } : e.store.sql.exec(q, ...p)) }).undrained).toBe(true);
+    const batch = () => drainJwks({ sql: e.store.sql, transaction: e.store.transactionSync });
+    expect(batch()).toEqual({ drained: JWKS_BATCH, left: true });
+    expect(batch()).toEqual({ drained: JWKS_BATCH, left: true });
+    expect(batch()).toEqual({ drained: 25_102 - 2 * JWKS_BATCH, left: false });
+    expect(hasTable(e, UNPUBLISHED_JWKS_TABLE)).toBe(false);
+    expect(batch()).toEqual({ drained: 0, left: false });
+  }, 60_000);
+
+  it("the recovery keeps every index, trigger and view on jwks; none fires for the copy or the drain, and the triggers fire on jwks afterwards", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const bearer = await d.signUp("triggers@example.com", "Triggers");
+    const old = before298(d);
+    for (let i = 0; i < 101; i++) await old.rotate();
+    for (let i = 0; i < 3; i++) await old.token(bearer);
+    // The feed triggers auth-refresh.md §3.1 plans (b3), an index and a view.
+    d.store.db.exec(`
+      CREATE TABLE "feed" ("k" TEXT);
+      CREATE INDEX "jwks_created" ON "jwks" ("createdAt");
+      CREATE TRIGGER "jwks_k" AFTER UPDATE OF "expiresAt" ON "jwks" BEGIN INSERT INTO "feed" VALUES ('k:' || new."id"); END;
+      CREATE TRIGGER "jwks_kx" AFTER DELETE ON "jwks" BEGIN INSERT INTO "feed" VALUES ('kx:' || old."id"); END;
+      CREATE VIEW "jwks_live" AS SELECT "id" FROM "jwks" WHERE "expiresAt" IS NULL;
+    `);
+    const objects = () => d.store.sql.exec(`SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name IN ('jwks_created', 'jwks_k', 'jwks_kx', 'jwks_live') ORDER BY name`).toArray();
+    const before = objects();
+    expect(before).toHaveLength(4);
+    const signing = newestLiveJwk(d.store.sql, d.n!)!.id;
+    const r = pass(d);
+    expect(r.recovered).toEqual({ kept: 101, unpublished: 3 });
+    expect(r.drained).toBe(104);
+    expect(objects()).toEqual(before);
+    expect(d.store.sql.exec(`SELECT name FROM sqlite_master WHERE tbl_name = ?`, UNPUBLISHED_JWKS_TABLE).toArray()).toEqual([]);
+    // Nothing fired: not for the copy, nor for the drain's deletes.
+    expect(d.store.sql.exec(`SELECT "k" FROM "feed"`).toArray()).toEqual([]);
+    expect(d.store.sql.exec(`SELECT "id" FROM "jwks_live"`).toArray()).toEqual([{ id: signing }]);
+    // The triggers are on jwks: the next rotation's retirement fires one.
+    await d.rotate();
+    expect(d.store.sql.exec(`SELECT "k" FROM "feed"`).toArray()).toEqual([{ k: `k:${signing}` }]);
   });
 
   it("a table that never passed 100 rows: the first boot writes its one meta row, moves nothing; later boots write nothing", async () => {
@@ -898,34 +1241,113 @@ describe("#298: more than 100 jwks rows", () => {
         expect(pass(d, r.sql), step).toEqual({ retired: 0, pruned: 0, drained: 0 });
         expect(r.writes(), step).toEqual(step === "empty" ? [`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`] : []);
       }
-      expect(d.store.sql.exec(`SELECT "key" FROM "_ember_auth_meta" WHERE "key" = ?`, JWKS_RECOVERY_META).toArray()).toHaveLength(1);
+      expect(mark(d)).toBe(String(maxRowid(d)));
     }
   });
 
   it("two live keys (two mints racing): the boot retires the older and moves the newer first", async () => {
     const d = authDO({ secrets: legacy });
     for (let i = 0; i < 3; i++) await d.rotate();
-    const [kept, ...rest] = rows(d).map((r) => r.id);
-    // Distinct creation times: three rotations can land in the same millisecond, and on a tie the lower rowid is the
-    // newer (Better Auth's stable sort over the table order, which `newestLivePerAlg` follows).
+    const [kept, ...rest] = ids(d);
+    // Distinct creation times (the tie has its own test below).
     const created = String(d.store.sql.exec(`SELECT "createdAt" FROM "jwks" WHERE "id" = ?`, kept!).toArray()[0]!.createdAt);
     d.store.sql.exec(`UPDATE "jwks" SET "expiresAt" = NULL, "createdAt" = ? WHERE "id" = ?`, new Date(Date.parse(created) - 1000).toISOString(), rest[1]!);
     d.store.sql.exec(`UPDATE "jwks" SET rowid = (SELECT MAX(rowid) FROM "jwks") + 1 WHERE "id" = ?`, kept!);
     expect(pass(d)).toEqual({ retired: 1, pruned: 0, drained: 0 });
-    expect(rows(d)[0]!.id).toBe(kept);
+    expect(ids(d)[0]).toBe(kept);
     expect(live(d).map((r) => r.id)).toEqual([kept]);
   });
 
-  it("a failing write rolls the pass back and is answered, never thrown", async () => {
+  it("a tie on createdAt goes to the lower rowid everywhere: Better Auth's signature, newestLiveJwk, newestFirst, the boot's keeper", async () => {
     const d = authDO({ secrets: legacy });
+    const bearer = await d.signUp("tie@example.com", "Tie");
     for (let i = 0; i < 2; i++) await d.rotate();
-    expire(d, rows(d).map((r) => r.id).slice(1), 31 * DAY);
-    const r = pass(d, recording(d.store.sql, true).sql);
-    expect(r.error).toMatch(/injected write failure/);
+    const [a, b] = ids(d);
+    // Both live, created at the same millisecond; b (minted first) moved to the lowest rowid, so the tie follows the
+    // rowid, not the order the keys were minted in.
+    d.store.sql.exec(`UPDATE "jwks" SET "expiresAt" = NULL, "createdAt" = ?`, new Date(Date.now() - 60_000).toISOString());
+    d.store.sql.exec(`UPDATE "jwks" SET rowid = (SELECT MIN(rowid) FROM "jwks") - 1 WHERE "id" = ?`, b!);
+    expect(ids(d)).toEqual([b, a]);
+    expect(decodeProtectedHeader(await d.token(bearer)).kid).toBe(b);
+    expect(newestLiveJwk(d.store.sql, d.n!)!.id).toBe(b);
+    expect(kidsOf(newestFirst({ keys: [...(await d.jwks()).keys].reverse() }, d.store.sql, d.n!))[0]).toBe(b);
     expect(rows(d)).toHaveLength(2);
+    expect(pass(d)).toEqual({ retired: 1, pruned: 0, drained: 0 });
+    expect(live(d).map((r) => r.id)).toEqual([b]);
   });
 
-  it("missingKids names the published kids an answer lacks; newestFirst orders a set live first, then newest", async () => {
+  it("a rotation that minted but failed before its ordering step: the retry with the same rotation id replays, and the replay puts the new key first", async () => {
+    const d = authDO({ secrets: legacy });
+    for (let i = 0; i < 3; i++) await d.rotate();
+    let failOrdering = true;
+    let calls = 0;
+    const call = () => {
+      calls = 0;
+      return rotateOnce({
+        sql: d.store.sql,
+        rotationId: "rotation-1",
+        kids: () => allKids(d.store.sql, d.n!),
+        settle: () => settleJwks({ sql: d.store.sql, n: d.n, transaction: d.store.transactionSync }),
+        rotate: async () => {
+          await rotateJwkRows({
+            sql: d.store.sql,
+            n: d.n!,
+            graceMs: d.graceMs,
+            // The key lands at the end (minted by another adapter, or a rollback's), then the ordering step fails.
+            mint: async () => {
+              await d.signJWT();
+              d.store.sql.exec(`UPDATE "jwks" SET rowid = (SELECT MAX(rowid) FROM "jwks") + 1 WHERE "id" = ?`, newestLiveJwk(d.store.sql, d.n!)!.id);
+            },
+            transaction: (fn) => {
+              if (++calls === 2 && failOrdering) throw new Error("SQLITE_FULL: injected failure of the ordering step");
+              d.store.transactionSync(fn);
+            },
+          });
+        },
+        answer: async () => ({ keys: (await d.jwks()).keys }),
+      });
+    };
+    await expect(call()).rejects.toThrow(/injected failure of the ordering step/);
+    const minted = newestLiveJwk(d.store.sql, d.n!)!.id;
+    expect(ids(d).at(-1)).toBe(minted);
+    failOrdering = false;
+    const retry = await call();
+    expect(retry.replayed).toBe(true);
+    expect(kidsOf(retry)).toContain(minted);
+    expect(ids(d)[0]).toBe(minted);
+    expect(rows(d)).toHaveLength(4);
+    expect(mark(d)).toBe(String(maxRowid(d)));
+  });
+
+  it("a failure after the table was renamed and refilled rolls the whole pass back: the rows, the table names and the mark as before", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const bearer = await d.signUp("rollback-tx@example.com", "Tx");
+    const old = before298(d);
+    for (let i = 0; i < 101; i++) await old.rotate();
+    for (let i = 0; i < 3; i++) await old.token(bearer);
+    const tables = () => d.store.sql.exec(`SELECT type, name, sql FROM sqlite_master ORDER BY type, name`).toArray();
+    const full = () => d.store.sql.exec(`SELECT rowid AS r, * FROM "jwks" ORDER BY rowid`).toArray();
+    const before = { rows: full(), tables: tables(), mark: mark(d) };
+    expect(before.mark).toBeUndefined();
+    // The mark is the pass's last write: the table was renamed, recreated and refilled before it fails.
+    const statements: string[] = [];
+    const failing: SqlLike = {
+      exec(q, ...p) {
+        statements.push(q);
+        if (q.startsWith(`INSERT OR REPLACE INTO "_ember_auth_meta"`)) throw new Error("SQLITE_FULL: injected write failure");
+        return d.store.sql.exec(q, ...p);
+      },
+    };
+    const r = pass(d, failing);
+    expect(r.error).toMatch(/injected write failure/);
+    expect(statements.some((q) => q.startsWith(`ALTER TABLE "jwks" RENAME TO "${UNPUBLISHED_JWKS_TABLE}"`))).toBe(true);
+    expect(statements.some((q) => q.startsWith(`INSERT INTO "jwks" SELECT * FROM "${UNPUBLISHED_JWKS_TABLE}"`))).toBe(true);
+    expect({ rows: full(), tables: tables(), mark: mark(d) }).toEqual(before);
+    // And the next boot recovers as if nothing had happened.
+    expect(pass(d).recovered).toEqual({ kept: 101, unpublished: 3 });
+  });
+
+  it("missingKids names the published kids an answer lacks; newestFirst orders a set live first, then newest, and says so", async () => {
     const d = authDO({ secrets: legacy });
     for (let i = 0; i < 3; i++) await d.rotate();
     const set = await d.jwks();
@@ -934,7 +1356,9 @@ describe("#298: more than 100 jwks rows", () => {
     expect(missingKids({ keys: set.keys.filter((k) => k.kid !== lost) }, d.store.sql, d.n!, d.graceMs)).toEqual([lost]);
     const byAge = d.store.sql.exec(`SELECT "id" FROM "jwks" ORDER BY "createdAt" DESC, rowid`).toArray().map((r) => String(r.id));
     const shuffled = { keys: [...set.keys].reverse() };
-    expect(kidsOf(newestFirst(shuffled, d.store.sql, d.n!))).toEqual(byAge);
-    expect(kidsOf(newestFirst(shuffled, d.store.sql, d.n!))[0]).toBe(newestLiveJwk(d.store.sql, d.n!)!.id);
+    const ordered = newestFirst(shuffled, d.store.sql, d.n!);
+    expect(kidsOf(ordered)).toEqual(byAge);
+    expect(kidsOf(ordered)[0]).toBe(newestLiveJwk(d.store.sql, d.n!)!.id);
+    expect(ordered.order).toBe("newest-first");
   });
 });
