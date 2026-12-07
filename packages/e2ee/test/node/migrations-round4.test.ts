@@ -14,6 +14,11 @@ import { sign } from "../../src/crypto/ed25519.ts";
 import { signer } from "../chains.ts";
 import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
 
+// Compact storage keeps one document per µs: a random µs within the same ms collides about once in 1,000 draws
+// (`DocumentExists { slot: true }`), so ids made in this file take distinct µs from a counter.
+let microSeq = 0;
+const nextMicro = () => microSeq++ % 1000;
+
 type Note = { _id: string; _e2ee?: E2eeEnvelope };
 const kt = (): (() => Promise<KtResult>) => async () => ({ ktStatus: "verified", entry: { chainGen: 1, latestSeq: 1 << 20 }, timestamp: Date.now() }) as unknown as KtResult;
 const get = (w: MigrationWorld, id: string) => w.as("ana").query(w.api.notes.get!, { id } as never, ORG as never) as Promise<Note | null>;
@@ -50,7 +55,7 @@ async function runner(w: MigrationWorld, direction: ClientMigrationOptions["dire
 /** A document a member sealed under `epoch` (its key from `keyring`, default the world's). */
 async function memberDoc(w: MigrationWorld, epoch = 1, fields: Record<string, unknown> = { title: "t", body: "b" }) {
   const key = { wkm: "scope-aes-gcm" as const, scopeKey: w.keyring().scopeKey(w.ref(epoch))! };
-  const id = makeIdMicros("notes", Date.now() * 1000 + Math.floor(Math.random() * 1000), Math.random);
+  const id = makeIdMicros("notes", Date.now() * 1000 + nextMicro(), Math.random);
   const doc = { shard: "org:acme", table: "notes", docId: id };
   const env = await sealEnvelope({ doc, scope: "org:acme", epoch, key, fields });
   await w.as("ana").mutation(w.api.notes.insert!, { doc: { _e2ee: env }, id } as never, ORG as never);

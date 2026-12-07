@@ -22,6 +22,11 @@ import { collectSigchainPages, linkRef, signingKeyId, verifyOrgSigchain, type Si
 import { append, memberKey, pub, signer } from "../chains.ts";
 import { migrationWorld, ORG, type MigrationWorld } from "./migration-app.ts";
 
+// Compact storage keeps one document per µs: a random µs within the same ms collides about once in 1,000 draws
+// (`DocumentExists { slot: true }`), so ids made in this file take distinct µs from a counter.
+let microSeq = 0;
+const nextMicro = () => microSeq++ % 1000;
+
 const enc = new TextEncoder();
 type Vault = { _id: string; title?: string; doc?: E2eeFileRef; either?: string | E2eeFileRef; plain?: string; _e2ee?: E2eeEnvelope };
 type Note = { _id: string; _e2ee?: E2eeEnvelope };
@@ -81,7 +86,7 @@ const sealKey = (w: MigrationWorld, epoch: number) => ({ wkm: "scope-aes-gcm" as
 
 /** A vault document a member sealed (scope-aes-gcm, `epoch`): `fields` as given, `files` its file ids. */
 async function sealedVault(w: MigrationWorld, epoch: number, make: (seal: (d: { shard: string; table: string; docId: string }, f: Record<string, unknown>) => Promise<E2eeEnvelope>, docId: string) => Promise<{ fields: Record<string, unknown>; files: string[] }>) {
-  const id = makeIdMicros("vault", Date.now() * 1000 + Math.floor(Math.random() * 1000), Math.random);
+  const id = makeIdMicros("vault", Date.now() * 1000 + nextMicro(), Math.random);
   const doc = { shard: "org:acme", table: "vault", docId: id };
   const seal = (d: typeof doc, fields: Record<string, unknown>) => sealEnvelope({ doc: d, scope: "org:acme", epoch, key: sealKey(w, epoch), fields });
   const { fields, files } = await make(seal, id);
@@ -350,7 +355,7 @@ describe("#203: EMBERF2 in the client runner (path B)", () => {
     const fv = fieldsVersion(vt.fields);
     // Documents already sealed under this field list (`fv`), one with a bare EMBERF1 id, one with no file.
     const sealedFv = async (make: (seal: (d: { shard: string; table: string; docId: string }, f: Record<string, unknown>) => Promise<E2eeEnvelope>, docId: string) => Promise<{ fields: Record<string, unknown>; files: string[] }>) => {
-      const id = makeIdMicros("vault", Date.now() * 1000 + Math.floor(Math.random() * 1000), Math.random);
+      const id = makeIdMicros("vault", Date.now() * 1000 + nextMicro(), Math.random);
       const doc = { shard: "org:acme", table: "vault", docId: id };
       const { fields, files } = await make((d, f) => sealEnvelope({ doc: d, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields: f }), id);
       await insert(w, { _e2ee: await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields, ...(files.length ? { files } : {}), fv }) }, id);
@@ -507,7 +512,7 @@ describe("#203: EMBERF2 in the client runner (path B)", () => {
     const asRef = { kind: "object", fields: { attachment: { shape: vt.files!.doc!, optional: false } } };
     const manifest = { ...w.manifest, tables: { ...w.manifest.tables, vault: { ...vt, files: { ...vt.files, either: { kind: "union", members: [asText, asRef] } } } } };
     const sealedFv = async (make: (seal: (d: { shard: string; table: string; docId: string }, f: Record<string, unknown>) => Promise<E2eeEnvelope>, docId: string) => Promise<{ fields: Record<string, unknown>; files: string[] }>) => {
-      const docId = makeIdMicros("vault", Date.now() * 1000 + Math.floor(Math.random() * 1000), Math.random);
+      const docId = makeIdMicros("vault", Date.now() * 1000 + nextMicro(), Math.random);
       const doc = { shard: "org:acme", table: "vault", docId };
       const { fields, files } = await make((d, f) => sealEnvelope({ doc: d, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields: f }), docId);
       await insert(w, { _e2ee: await sealEnvelope({ doc, scope: "org:acme", epoch: 1, key: sealKey(w, 1), fields, ...(files.length ? { files } : {}), fv }) }, docId);

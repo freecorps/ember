@@ -16,6 +16,11 @@ import { encodeJsonStable } from "@freecorps/ember-values";
 import { newScopeSecret, scopePublicKey } from "../../src/keys.ts";
 import { makeOrg, makeUser, memberKey, signer, append } from "../chains.ts";
 
+// Compact storage keeps one document per µs: a random µs within the same ms collides about once in 1,000 draws
+// (`DocumentExists { slot: true }`), so ids made in this file take distinct µs from a counter.
+let microSeq = 0;
+const nextMicro = () => microSeq++ % 1000;
+
 const ORG = { shard: "org:acme" };
 const GLOBAL = { shard: "global:main" };
 const replicas = [
@@ -75,7 +80,7 @@ async function setup(o: { appTrigger?: (ctx: unknown, change: { operation: strin
   await rotate(1);
   for (const l of org.chain) await as("ana").mutation(api.chain.appendOrg, { link: l }, ORG);
   const envelope = (docId: string, epoch: number) => sealEnvelope({ doc: { shard: "org:acme", table: "messages", docId }, scope: "org:acme", epoch, key: { wkm: "scope-aes-gcm", scopeKey: randomBytes(32) }, fields: { subject: "s", body: "b" } });
-  const newId = () => makeIdMicros("messages", t.now() * 1000 + Math.floor(Math.random() * 1000), Math.random);
+  const newId = () => makeIdMicros("messages", t.now() * 1000 + nextMicro(), Math.random);
   return { t, api, as, org, ana, rotate, envelope, newId, e2ee, schema };
 }
 
