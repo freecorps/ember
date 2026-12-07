@@ -260,14 +260,15 @@ export function jwksGraceMs(options: BetterAuthOptions): number {
   return ((jwt?.options?.jwks?.gracePeriod ?? 2592e3) as number) * 1e3;
 }
 
-type KeyTimes = { id: string; createdAt: number; expiresAt: number | null };
+type KeyTimes = { id: string; createdAt: number; expiresAt: number | null; pos: number };
 
-/** Every row's id and times (SQL, the table's order). Only on the bounded table: after the boot's recovery (#298). */
+/** Every row's id, times and position (SQL, rowid order). Only on the bounded table: after the boot's recovery (#298). */
 function keyTimes(sql: SqlLike, n: JwksNames): KeyTimes[] {
   return sql
-    .exec(`SELECT ${qi(n.id)} AS id, ${qi(n.createdAt)} AS createdAt, ${n.expiresAt ? qi(n.expiresAt) : "NULL"} AS expiresAt FROM ${qi(n.table)}`)
+    .exec(`SELECT ${qi(n.id)} AS id, ${qi(n.createdAt)} AS createdAt, ${n.expiresAt ? qi(n.expiresAt) : "NULL"} AS expiresAt FROM ${qi(n.table)} ORDER BY rowid`)
     .toArray()
-    .map((r) => ({
+    .map((r, pos) => ({
+      pos,
       id: String(r.id),
       createdAt: new Date(r.createdAt as string).getTime(),
       expiresAt: r.expiresAt === null || r.expiresAt === undefined ? null : new Date(r.expiresAt as string).getTime(),
@@ -295,19 +296,21 @@ export function missingKids(answer: JSONWebKeySet, sql: SqlLike, n: JwksNames, g
 }
 
 /**
- * The JWKS with its keys newest first (`createdAt` descending, live keys ahead; ties and unknown kids keep their
- * order): what the Auth DO answers, so `ember keys rotate` and `ember deploy` can keep the newest keys that fit in
+ * The JWKS with its keys newest first (live keys ahead, then `createdAt` descending; a tie goes to the lower rowid,
+ * as in Better Auth's stable sort over the table order, so the signing key leads; unknown kids last, in their order):
+ * what the Auth DO answers, so `ember keys rotate` and `ember deploy` can keep the newest keys that fit in
  * `EMBER_AUTH_JWKS` (5 KB, contracts.md "Key rotation").
  */
 export function newestFirst(set: JSONWebKeySet, sql: SqlLike, n: JwksNames, now = Date.now()): JSONWebKeySet {
   const times = new Map(keyTimes(sql, n).map((k) => [k.id, k]));
   const rank = (kid: string | undefined) => {
     const k = kid === undefined ? undefined : times.get(kid);
-    if (!k) return { live: 0, at: -Infinity };
-    return { live: k.expiresAt === null || k.expiresAt > now ? 1 : 0, at: Number.isNaN(k.createdAt) ? -Infinity : k.createdAt };
+    if (!k) return { live: 0, at: -Infinity, pos: Infinity };
+    return { live: k.expiresAt === null || k.expiresAt > now ? 1 : 0, at: Number.isNaN(k.createdAt) ? -Infinity : k.createdAt, pos: k.pos };
   };
   const keys = set.keys.map((k, i) => ({ k, i, r: rank(k.kid) }));
-  keys.sort((a, b) => b.r.live - a.r.live || (b.r.at === a.r.at ? 0 : b.r.at > a.r.at ? 1 : -1) || a.i - b.i);
+  const cmp = (x: number, y: number) => (x === y ? 0 : x < y ? -1 : 1);
+  keys.sort((a, b) => b.r.live - a.r.live || cmp(b.r.at, a.r.at) || cmp(a.r.pos, b.r.pos) || a.i - b.i);
   return { ...set, keys: keys.map((x) => x.k) };
 }
 
