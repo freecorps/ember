@@ -44,16 +44,18 @@ One user U moves between three Auth shards (A is G, the shard its id names), wit
 - a #235 command about U, re-sent while its answer is lost, whose dedup row moves with U (CodeRabbit r4830965208);
 - session events to APP, with T's `sessionRekeyed` at activation ordered by U's `sev` (CodeRabbit r4830965226);
 - a former home's `markerCheck` to D before it drops a moved marker (CodeRabbit r4830965246), for U and for V, with D's rehome epoch reset at every change of binding (A4-2);
+- from revision 6, a lost session event (only one with a later event behind it, which APP can see as a gap), a point-in-time restore of APP to a bookmark (its profile row, session state and buffer), and the recovery: APP's gap timer asks G for a resync (`sevResync` → `sessionsResync`), and a restore sends an audit to A, B and C, which resync U (A5-1, RB5-2);
 - further moves and abandons.
 
 The invariants are U1 (no key bound to two users), U2 (D's entry names the holder), W1 (one writer), W2 (no lost write: password, sessions, `uver`, refs, the binding, the API key and O's member row), W3 (revocation reaches every session), W4 (routing resolves within the hop bound, for U's id, the email's entry, every token and the API key's id) W5 (per-user order at APP, deletes included), W7 (a command applies at most once) and, from revision 5, W8 (no pair's queue holds at its head a message its receiver cannot take while another user's message waits behind it). U1 covers U, V and W. W6 is the liveness goal: no INCOMING copy and no open dispute; no waiting message and an empty APP buffer; one active copy, APP current (its `uver` and its session ids), the entry current (V's too, after V moves), org refs complete, no forwarding row left for a deleted API key, and a sent command answered and applied once.
 
 ```sh
 bun docs/spikes/auth-sharding/move-model.ts --job "R7 directory, two moves, rival, delete"
-bun docs/spikes/auth-sharding/move-model.ts --seeded   # 39 seeded bugs: every reviewer scenario and the model's own gaps
+bun docs/spikes/auth-sharding/move-model.ts --seeded   # 44 seeded bugs: every reviewer scenario and the model's own gaps
+bun docs/spikes/auth-sharding/move-model.ts --probes   # variants expected to pass: defence-in-depth rules
 ```
 
-The jobs, with revision 5's state counts (each a pass, one heavy-lock acquisition each; the design note's §11.3.6 has the bounds and times):
+The jobs, with revision 6's state counts (each a pass, one heavy-lock acquisition each; the design note's §11.3.6 has the bounds and times):
 
 | Job | States |
 |---|---|
@@ -71,12 +73,16 @@ The jobs, with revision 5's state counts (each a pass, one heavy-lock acquisitio
 | R10 legacy adopt, delete, rival, move | 646 |
 | R11 command re-sent across two moves | 39,300 |
 | R12 moved markers expire, rival, two moves | 245,547 |
-| R13 session events across two moves | 386,132 |
+| R13 session events across two moves | 2,636,200 |
 | R14 two users: moving rival, markers, waiting messages | 1,387,027 |
-| R15 two users: session events and waiting messages | 90,150 |
+| R15 two users: session events and waiting messages | 436,642 |
 | R16 two users: waiting queries across moves and an abandon | 14,271 |
+| R1c abandon, password change, delete across two moves | 658,174 |
+| R17 session-event gap: a lost event across two moves | 71,649 |
+| R18 restore of APP: profile sync, session events, delete | 1,731,073 |
+| R19 a lost event and a restore of APP, two sessions | 3,230 |
 
-Each seed names the property it must violate (`expect`). Before each seed, the correct model runs at the same bounds and must pass, and a seed caught by another property fails the run (CodeRabbit r4830239443). `R1` is over the 5M-state budget in revision 4 and stays unchecked at its bounds; `R1b` is R1 without the abandon, which R5, R6 and R8 cover. A model R run takes at most 2 sessions (`tk` and the alias bits hold two), and `moveModel` refuses larger bounds (CodeRabbit r4830965274).
+Each seed names the property it must violate (`expect`). Before each seed, the correct model runs at the same bounds and must pass, and a seed caught by another property fails the run (CodeRabbit r4830239443). `R1` is over the 5M-state budget since revision 4 and stays unchecked at its bounds; `R1b` is R1 without the abandon, which R5, R6 and R8 cover, and `R1c` (revision 6, A5-10) is R1 without its profile update, which checks the abandon × password change × delete class. A first R17 and R18 at larger bounds went over the budget and were split into R17–R19. Revision 6 retires the seed `shared-fifo` (it tested the same bug as `wait-at-queue-head`) and adds six seeds for the gap recovery, the waiting tables' replay and A4-2's halves; the probes (`PROBES`) show that the control queue and `markerCheck`'s home test are defence in depth. A model R run takes at most 2 sessions (`tk` and the alias bits hold two), and `moveModel` refuses larger bounds (CodeRabbit r4830965274).
 
 ## Running
 
@@ -84,7 +90,8 @@ Both scripts take the same arguments:
 - none: every job, then every seeded bug;
 - `--job <label>`: one job;
 - `--seeded`: every seeded bug;
-- `--seeded --job <bug>`: one seeded bug.
+- `--seeded --job <bug>`: one seeded bug;
+- `--probes [--job <name>]` (move model only, revision 6): the probes, variants that must **pass** because the rule they remove is defence in depth (`PROBE FAILS` otherwise). A run with no arguments does not include them.
 
 Anything else is refused with exit code 2: an unknown flag, a label that names no job (or no seeded bug, with `--seeded`), or a missing or repeated `--job`. A run that checked nothing exits 1, so a script never reads "nothing ran" as a pass (Mira r4829804724).
 

@@ -70,6 +70,8 @@
 //   W8  no head-of-line wait (revision 5, RB4-3, RB4-4, A4-4, A4-5): a message for another user (V) never waits in a
 //       queue behind one of U's that cannot be delivered yet. Messages for U that must wait (at a FROZEN or INCOMING
 //       copy, or a session event ahead of its `sev`) are taken off the queue into a per-user table at the receiver.
+//       In the correct model no delivery is refused at a queue head, so W8 can fail only in a seed (A5-9): the seeds
+//       `wait-at-queue-head` and `sev-refuse-at-head` show it is not vacuous.
 // Liveness (the checker's F12 pass, client and operator actions are environment steps): the protocol's own steps
 // always reach a quiescent state (no message, no move, no org request in flight), and a quiescent state is consistent:
 //   W6  no INCOMING copy is left, no dispute is open, and: while U lives, one ACTIVE copy, APP holds U's latest
@@ -89,6 +91,20 @@
 //   - API key deletion (bound `keyDels`, RB4-8): `keyGone` goes to every former home that holds a forwarding row for
 //     the key (`kh`, carried in the snapshot), not only to the shard the key's id names.
 //
+// Revision 6 (re-checks A and B of revision 5):
+//   - Session-event gap recovery (A5-1, RB5-2). A gap at APP (a buffered event ahead of `ap.q`) arms a timer; when it
+//     fires (any time: the bound is a delay, which the interleavings cover) APP sends `resync` by U's id, routed like
+//     any message about U, and the serving copy answers `snap { q: its sq, sv: the live sessions' ids, u, dl }` on its
+//     own pair to APP, behind the events it sent. APP applies a snap only if its `q` is newer than `ap.q` (sessions)
+//     and its `u` newer than `ap.u` (profile), drops buffered events up to `q`, applies the rest in order, and records
+//     the resync. Two faults: `losses` drops an acknowledged session event at APP that has a later one behind it (a
+//     loss with nothing behind it is invisible until U's next event, which then opens the gap), and `restores`
+//     rewinds APP to a bookmark (a point-in-time restore: session ids, `sev`, buffered events and profile together).
+//     A restore sends `audit` to every Auth shard; a shard that holds U's rows answers it as a `resync` (a FROZEN or
+//     INCOMING copy holds it in U's waiting table, a former home forwards it, a shard that never had U ignores it).
+//   - Profile sync applies the newest `uver` on arrival (last writer by `uver`), never in strict order (A5-5).
+//   - Probe `one-fifo-per-pair` (RB5-12): control and user messages share one FIFO per pair, with the waiting tables.
+//
 // Revision 4, CodeRabbit on revision 4 (review 6228315064):
 //   - Commands (bound `cmds`): the client sends one command by U's id, and re-sends it (at most `cmds` sends in all)
 //     while it has no ack, which is the lost ack; the dedup row (`dd`) is part of the snapshot.
@@ -100,7 +116,8 @@
 //     `markerOk`: no dispute is open and the entry's last rehome is the move's own or newer (`de >= mk`), so D never
 //     again asks this shard, and no `moved(S)` answer is in flight. At most `markers` checks are sent.
 //
-// Run: `bun docs/spikes/auth-sharding/move-model.ts [--seeded | --job <label>]`, one job per heavy-lock acquisition.
+// Run: `bun docs/spikes/auth-sharding/move-model.ts [--seeded | --probes] [--job <label>]`, one job per heavy-lock
+// acquisition.
 
 import { check, formatStats, Violation, type Model, type Step } from "../../../packages/runtime/test/directory-model/checker.ts";
 
@@ -111,6 +128,8 @@ const O = 3, APP = 4, DIR = 5, V = 6, CL = 7, W = 8;
 const NAME = ["A", "B", "C", "O", "APP", "DIR", "V", "CL", "W"];
 /** V's home once it holds K, in the two-user jobs (bound `vmoves`). */
 const VHOME = 2;
+/** The sequence a deleted user's resync answers with: no later session event can follow (revision 6). */
+const DELETED_SEV = 99;
 const SHARDS = [0, 1, 2];
 /** Per-shard journal sequence base (seeded bug "per-shard-version"): shard A is old, so its sequence is high. */
 const BASE = [10, 0, 0];
@@ -124,8 +143,11 @@ interface Snap { pw: number; ss: number; u: number; rf: number; rv: number; bd: 
  *  session event sequence; kh: the former homes holding a forwarding row for U's API key. wt: U's messages waiting at
  *  this copy (the per-user waiting table, revision 5). */
 interface Copy extends Snap { st: number; ep: number; sc: number; pr: number; ft: number; fk: number; mk: number; wt: Msg[] }
-/** q: a session event's sequence; k: its kind (1 created, 2 revoked, 3 rekeyed, from tag u to tag h). */
-interface Msg { t: string; f: number; d: number; e?: number; x?: number; u?: number; h?: number; v?: number; dl?: number; r?: number; g?: number; q?: number; k?: number; s?: Snap }
+/** q: a session event's sequence; k: its kind (1 created, 2 revoked, 3 rekeyed, from tag u to tag h); sv: a resync
+ *  snapshot's session ids (revision 6). */
+interface Msg { t: string; f: number; d: number; e?: number; x?: number; u?: number; h?: number; v?: number; dl?: number; r?: number; g?: number; q?: number; k?: number; s?: Snap; sv?: number[] }
+/** APP's state at a bookmark: what a point-in-time restore rewinds (revision 6). */
+interface Bookmark { u: number; dl: number; mx: number; sd: number; q: number; sv: number[]; bf: Msg[] }
 interface State {
   c: Copy[];
   gh: number; ge: number; gd: number; // G's forwarding row: home (-1: none), its epoch, U deleted
@@ -137,13 +159,13 @@ interface State {
   mv: { st: number; f: number; to: number; e: number }; // 0 none, 1 frozen, 2 waiting for G, 3 activating, 4 (bug) T active, S not yet handed off
   net: Msg[];
   o: { m: number; cu: number; cs: number; tb: number; rq: number; rv: number; ru: number; rs: number; sq: number };
-  ap: { u: number; dl: number; mx: number; sd: number; q: number; sv: number[]; bf: Msg[] }; // q: last session event applied; sv: per session, the tag of the id APP knows (-1 none); bf: U's buffered events
+  ap: { u: number; dl: number; mx: number; sd: number; q: number; sv: number[]; bf: Msg[]; rs: number; nr: number; bk: Bookmark | null }; // q: last session event applied; sv: per session, the tag of the id APP knows (-1 none); bf: U's buffered events; rs: a resync is outstanding; nr: resyncs recorded; bk: a bookmark (revision 6)
   gs: { live: number; pw: number; ss: number; u: number; rf: number; rv: number; bd: number; kr: number; om: number; sid: number[] }; // the committed truth (om: U is a member on O; sid: per session, its current id's tag)
   cm: { st: number; sn: number; ca: number }; // the client's command: 0 not sent, 1 sent, 2 acknowledged; sends; times applied
   vs: { h: number; e: number; mk: number; me: number; n: number }; // V: home (-1: none), its move epoch, its marker's shard (-1) and epoch, moves
   wh: number; // W holds K
   lg: number; // legacy key: 0 none, 1 the backfill's adopt is in flight, 2 adopted
-  n: { mv: number; si: number; rk: number; pw: number; up: number; dl: number; ad: number; rm: number; cr: number; ab: number; ep: number; rv: number; ak: number; mc: number; w: number; vm: number; kd: number; pk: number };
+  n: { mv: number; si: number; rk: number; pw: number; up: number; dl: number; ad: number; rm: number; cr: number; ab: number; ep: number; rv: number; ak: number; mc: number; w: number; vm: number; kd: number; pk: number; bm: number; rr: number; ls: number };
 }
 
 export type Bug =
@@ -174,8 +196,10 @@ export type Bug =
   | "incoming-hides-g" // gap 1: an INCOMING copy on G answers AUTH_BUSY although G's row names an active home
   | "pending-add-drops-row" // gap 2: O drops a userRow while its add-member is pending
   | "movein-without-epoch-check" // gap 3: T takes any moveIn where it serves no copy, whatever its epoch
-  | "shared-fifo" // gap 4: revision 3's queues: control and user messages share one FIFO per pair, and a user message waits
-  //   at its head. Revision 5's waiting table alone removes this deadlock, so the seed restores both (see SEEDED)
+  // gap 4's seed `shared-fifo` (revision 3's queues: one FIFO per pair and waits at its head) is retired in revision 6
+  // (RB5-12): with the waiting tables a shared FIFO passes (probe `one-fifo-per-pair`), and a wait at a queue head is
+  // `wait-at-queue-head`'s bug, which W8 catches.
+  | "one-fifo-per-pair" // probe, not a seed (RB5-12): one FIFO per pair, with revision 5's waiting tables; expected to pass
   | "abort-unordered" // RB1 case 5: abort does not travel behind its moveIn
   | "gone-drops-user-msg" // RB1 case 4: a former home drops a user message instead of forwarding it
   // Revision 4, CodeRabbit on revision 3:
@@ -192,7 +216,15 @@ export type Bug =
   | "wait-at-queue-head" // RB4-4, A4-5: a message for U waits at the head of its queue while U is FROZEN or INCOMING
   | "sev-refuse-at-head" // A4-4, RB4-3: APP refuses an early session event at the head of the pair's queue
   | "session-event-parks" // A4-4: a session event delivery parks after its retries
-  | "keygone-to-origin-only"; // RB4-8: keyGone goes only to the shard the key's id names
+  | "keygone-to-origin-only" // RB4-8: keyGone goes only to the shard the key's id names
+  // Revision 6:
+  | "gap-waits-for-operator" // A5-1, RB5-2: revision 5: a gap at APP waits for an operator's skip (no resync timer)
+  | "restore-without-audit" // A5-1, RB5-2: a restore of APP sends no audit: events in the rewound window are lost silently
+  | "resync-overwrites-newer" // A5-1: APP applies a resync snapshot whatever its sequence: an older snapshot overwrites a newer one
+  | "handoff-drops-waiting" // RB5-14: the handoff drops S's waiting table instead of forwarding it
+  | "abort-drops-waiting" // RB5-14: the abort drops T's waiting table instead of replaying it
+  | "rehome-epoch-kept" // RB5-13: A4-2's first half only: the entry keeps the last rehome's epoch across a change of binding
+  | "marker-check-ignores-home"; // RB5-13: A4-2's second half only: markerCheck does not test that the entry names another shard
 
 export interface Bounds {
   moves: number; sessions: number; revokes: number; pws: number; updates: number; deletes: number; adds: number; removes: number; crashes: number; abandons: number; member0: number;
@@ -219,6 +251,10 @@ export interface Bounds {
   vmsgs: number;
   /** Revision 5: deletions of U's API key. */
   keyDels: number;
+  /** Revision 6: point-in-time restores of APP to a bookmark (A5-1, RB5-2). */
+  restores: number;
+  /** Revision 6: acknowledged session events lost at APP, each with a later event behind it (A5-1, RB5-2). */
+  losses: number;
 }
 
 const clone = (s: State): State => JSON.parse(JSON.stringify(s)) as State;
@@ -226,8 +262,9 @@ const bit = (x: number) => 1 << (x - 1);
 /** The alias bit of session x's token tagged with shard t. */
 const tok = (x: number, t: number) => 1 << (3 * (x - 1) + t);
 const toks = (x: number) => 7 << (3 * (x - 1));
-/** The move's control messages have their own channel per pair, so a user message waiting for an activation never
- *  blocks the activation behind it (the head-of-line deadlock the model found). */
+/** The move's control messages have their own channel per pair. Revision 3 needed it against a head-of-line deadlock;
+ *  since revision 5 the waiting tables prevent that deadlock, and the probe `one-fifo-per-pair` passes without the
+ *  split, so it is defence in depth (A5-8, RB5-12). */
 const CONTROL = new Set(["moveIn", "prepared", "abort", "activate", "fwdSet", "fwdAck", "rehome"]);
 
 export function moveModel(b: Bounds, bug?: Bug): Model<State> {
@@ -235,7 +272,9 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
   if (b.sessions > 2) throw new Error(`model R tracks at most 2 sessions, got ${b.sessions}`);
   // V has one marker slot.
   if (b.vmoves > 1) throw new Error(`model R moves V at most once, got ${b.vmoves}`);
-  const oldEpochs = bug === "rehome-epoch-across-binding";
+  const oldEpochs = bug === "rehome-epoch-across-binding" || bug === "rehome-epoch-kept";
+  /** RB5-13: markerCheck's second half (the entry must not name the asking shard) can be seeded on its own. */
+  const noHomeTest = bug === "rehome-epoch-across-binding" || bug === "marker-check-ignores-home";
   /** The last-rehome epoch an entry keeps when its binding changes (A4-2: reset; revision 4 kept it). */
   const keepDe = (de: number) => (oldEpochs ? de : 0);
   /** Hands K to the disputing or signing-up user: 2 (V) or 3 (W). */
@@ -251,7 +290,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
   };
   /** Messages for another user than U (V or W): W8's subjects. */
   const otherUser = (m: Msg) => m.t === "vmsg" || ((m.t === "query" || m.t === "held" || m.t === "free" || m.t === "moved") && m.v! >= 2);
-  const pairKey = (m: Msg) => (m.r ? "~" : `${CONTROL.has(m.t) && bug !== "shared-fifo" ? "c" : "u"}${m.f}>${m.d}`);
+  const pairKey = (m: Msg) => (m.r ? "~" : `${CONTROL.has(m.t) && bug !== "one-fifo-per-pair" ? "c" : "u"}${m.f}>${m.d}`);
   const steps = (s: State): Step<State>[] => {
     const out: Step<State>[] = [];
     const env = (label: string, next: State) => out.push({ label, actor: "env", chans: ["*"], kind: "fault", next });
@@ -368,6 +407,34 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         n.net.splice(i, 1);
         env(`the delivery of session event q${s.net[i]!.q} parks`, n);
       }
+    }
+    // Revision 6 (A5-1, RB5-2): a bookmark of APP, and a point-in-time restore to it.
+    if (s.n.bm < b.restores && !s.ap.bk) {
+      const n = clone(s);
+      n.n.bm++;
+      const a = s.ap;
+      n.ap.bk = { u: a.u, dl: a.dl, mx: a.mx, sd: a.sd, q: a.q, sv: [...a.sv], bf: a.bf.map((m) => ({ ...m })) };
+      env(`APP's bookmark (q${a.q}, uver ${a.u})`, n);
+    }
+    if (s.n.rr < b.restores && s.ap.bk) {
+      const n = clone(s);
+      n.n.rr++;
+      const k = s.ap.bk;
+      Object.assign(n.ap, { u: k.u, dl: k.dl, mx: k.mx, sd: k.sd, q: k.q, sv: [...k.sv], bf: k.bf.map((m) => ({ ...m })), bk: null });
+      // The runtime knows a restore was applied: it asks every Auth shard to resync the users it sent events to.
+      if (bug !== "restore-without-audit") for (const t of SHARDS) send(n, { t: "audit", f: APP, d: t, v: 1 });
+      env(`APP is restored to its bookmark (q${k.q}, uver ${k.u})${bug === "restore-without-audit" ? "" : ": audit to A, B, C"}`, n);
+    }
+    // An acknowledged session event lost at APP, with a later event behind it (in flight or buffered).
+    if (s.n.ls < b.losses) {
+      const later = (q: number) => s.net.some((m) => m.t === "sev" && m.q! > q) || s.ap.bf.some((m) => m.q! > q);
+      s.net.forEach((m, i) => {
+        if (m.t !== "sev" || !later(m.q!)) return;
+        const n = clone(s);
+        n.n.ls++;
+        n.net.splice(i, 1);
+        env(`session event q${m.q} is lost at APP after its acknowledgement`, n);
+      });
     }
     if (home >= 0) {
       const h = home;
@@ -576,6 +643,13 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
       n.mv = { st: 0, f: 0, to: 0, e: 0 };
       prog(`${NAME[s.mv.f]} hands off (after T activated)`, NAME[s.mv.f]!, n);
     }
+    // Revision 6 (A5-1, RB5-2): a gap at APP that outlives the bound asks U's home for a resync, by U's id.
+    if (s.ap.bf.length && !s.ap.rs && bug !== "gap-waits-for-operator") {
+      const n = clone(s);
+      n.ap.rs = 1;
+      send(n, { t: "resync", f: APP, d: G, v: 1 });
+      prog(`APP's gap timer fires (expects q${s.ap.q + 1}, holds q${s.ap.bf[0]!.q}): resync by U's id`, "APP", n);
+    }
     const seenPair = new Set<string>();
     for (let i = 0; i < s.net.length; i++) {
       const m = s.net[i]!;
@@ -612,6 +686,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
   /** The handoff on S: S stops serving U, then replays U's waiting messages (they are forwarded). */
   const handoff = (n: State, S: number, T: number, e: number, sendActivate: boolean) => {
     handoff0(n, S, T, e, sendActivate);
+    if (bug === "handoff-drops-waiting") n.c[S]!.wt = [];
     replay(n, S);
   };
   const handoff0 = (n: State, S: number, T: number, e: number, sendActivate: boolean) => {
@@ -719,6 +794,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         const c = n.c[m.d]!;
         if (c.st === INCOMING && c.ep === m.e) {
           c.st = c.pr;
+          if (bug === "abort-drops-waiting") c.wt = [];
           replay(n, m.d);
         }
         return `${at(m.d)} applies abort e${m.e}`;
@@ -808,13 +884,48 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         n.cm.st = 2;
         return `the client gets command 1's answer from ${at(m.f)}`;
       case "cmd":
+      case "resync":
         return userMsg(n, m);
+      case "audit": {
+        // A shard that never held U has no row for U: nothing to resync. Otherwise U's rows answer as a resync.
+        if (n.c[m.d]!.st === NONE) return `${at(m.d)} has no row for U: the audit sends nothing`;
+        return userMsg(n, { ...m, t: "resync" });
+      }
+      case "snap": {
+        const a = n.ap;
+        a.rs = 0;
+        let label = "";
+        if (m.u! > a.u) {
+          a.u = m.u!;
+          a.dl = m.dl!;
+          if (m.dl) a.sd = 1;
+          a.mx = Math.max(a.mx, m.u!);
+          label += ` profile uver ${m.u}${m.dl ? " (delete)" : ""};`;
+        }
+        if (m.q! > a.q || bug === "resync-overwrites-newer") {
+          a.sv = [...m.sv!];
+          a.q = m.q!;
+          a.bf = a.bf.filter((e) => e.q! > a.q);
+          a.nr++;
+          label += ` sessions to q${m.q} (resync recorded)`;
+          while (a.bf.length && a.bf[0]!.q === a.q + 1) {
+            const e = a.bf.shift()!;
+            a.q = e.q!;
+            const x = e.x! - 1;
+            if (e.k === 1) a.sv[x] = e.h!;
+            else if (e.k === 2) a.sv[x] = -1;
+            else if (a.sv[x] === e.u) a.sv[x] = e.h!;
+            label += `; q${e.q} from the buffer`;
+          }
+        } else label += ` sessions: stale snapshot q${m.q} (APP at q${a.q})`;
+        return `APP applies a resync from ${at(m.f)}:${label}`;
+      }
       case "markerCheck": {
         const k = n.ky;
         // D's entry no longer names this former home, nor can it again: its last rehome is this move's or newer, no
         // dispute is open (no query or moved answer in flight), and no legacy adopt is pending.
         // Revision 5 (A4-2): the epoch is the entry's binding's own, and the entry must not name the asking shard.
-        const ok = !k.q && n.lg !== 1 && (k.b !== m.v || (k.de >= m.e! && (oldEpochs || k.h !== m.f)));
+        const ok = !k.q && n.lg !== 1 && (k.b !== m.v || (k.de >= m.e! && (noHomeTest || k.h !== m.f)));
         n.net.push({ t: ok ? "markerOk" : "markerKeep", f: DIR, d: m.f, e: m.e!, v: m.v! });
         return `DIR answers markerCheck e${m.e} from ${at(m.f)}: ${ok ? "ok" : "keep"}`;
       }
@@ -918,12 +1029,20 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
     };
     const deleted = () => {
       if (m.t === "cmd") n.net.push({ t: "cmdAck", f: s, d: CL });
+      // A deleted user has no sessions and no further event (DELETED_SEV: every later one is a duplicate). The copy
+      // that deleted U also re-sends the deletion's profile row; G's row knows only that U is gone.
+      if (m.t === "resync") n.net.push({ t: "snap", f: s, d: APP, q: DELETED_SEV, sv: [-1, -1], u: c.st === DELETED ? c.u : -1, dl: 1 });
       if (m.t === "refAdd") {
         if (bug === "refadd-async") return `${at} ignores refAdd v${m.v}: no such user`;
         reply("refGone");
       }
       return `${at} answers ${m.t} v${m.v}: U deleted`;
     };
+    if (c.st === ACTIVE && m.t === "resync") {
+      const sv = [0, 1].map((x) => (c.ss & bit(x + 1) ? n.gs.sid[x]! : -1));
+      n.net.push({ t: "snap", f: s, d: APP, q: c.sq, sv, u: c.u, dl: 0 });
+      return `${at} answers U's resync: q${c.sq}, uver ${c.u}`;
+    }
     if (c.st === ACTIVE && m.t === "cmd") {
       n.net.push({ t: "cmdAck", f: s, d: CL });
       if (c.dd) return `${at} answers command 1 from its dedup row`;
@@ -945,7 +1064,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
     if (busy) {
       if (m.t === "refDel" || !m.r) {
         // Revision 5: it waits in U's waiting table at this shard, not at the head of the queue (RB4-4).
-        if (bug === "wait-at-queue-head" || bug === "shared-fifo") return null;
+        if (bug === "wait-at-queue-head") return null;
         c.wt.push(m);
         return `${at} holds ${m.t} in U's waiting table (${ST[c.st]})`;
       }
@@ -986,7 +1105,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         return `${NAME[s]} (INCOMING) answers free from its serving copies`;
       }
       // It waits until the activation or the abort, in U's waiting table (RB4-4, A4-15).
-      if (bug === "wait-at-queue-head" || bug === "shared-fifo") return null;
+      if (bug === "wait-at-queue-head") return null;
       c.wt.push(m);
       return `${NAME[s]} holds D's query in U's waiting table (INCOMING)`;
     }
@@ -1139,13 +1258,13 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         mv: { st: 0, f: 0, to: 0, e: 0 },
         net: [],
         o: { m: 0, cu: -1, cs: -1, tb: 0, rq: 0, rv: 0, ru: 0, rs: 0, sq: 0 },
-        ap: { u: 0, dl: 0, mx: 0, sd: 0, q: 0, sv: [-1, -1], bf: [] },
+        ap: { u: 0, dl: 0, mx: 0, sd: 0, q: 0, sv: [-1, -1], bf: [], rs: 0, nr: 0, bk: null },
         gs: { live: 1, pw: 0, ss: 0, u: 0, rf: 0, rv: 0, bd: 1, kr: 0, om: 0, sid: [-1, -1] },
         cm: { st: 0, sn: 0, ca: 0 },
         vs: { h: -1, e: 0, mk: -1, me: 0, n: 0 },
         wh: 0,
         lg: 0,
-        n: { mv: 0, si: 0, rk: 0, pw: 0, up: 0, dl: 0, ad: 0, rm: 0, cr: 0, ab: 0, ep: 0, rv: 0, ak: 0, mc: 0, w: 0, vm: 0, kd: 0, pk: 0 },
+        n: { mv: 0, si: 0, rk: 0, pw: 0, up: 0, dl: 0, ad: 0, rm: 0, cr: 0, ab: 0, ep: 0, rv: 0, ak: 0, mc: 0, w: 0, vm: 0, kd: 0, pk: 0, bm: 0, rr: 0, ls: 0 },
       };
       if (b.member0) {
         // U is already a member of an org on O: the reference and O's copy exist (version 1 of O's counter).
@@ -1186,7 +1305,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
   };
 }
 
-const NOTHING: Bounds = { moves: 1, sessions: 0, revokes: 0, pws: 0, updates: 0, deletes: 0, adds: 0, removes: 0, crashes: 0, abandons: 0, member0: 0, frozen: 0, rivals: 0, keys: 0, legacy: 0, cmds: 0, events: 0, markers: 0, vmoves: 0, third: 0, vmsgs: 0, keyDels: 0 };
+const NOTHING: Bounds = { moves: 1, sessions: 0, revokes: 0, pws: 0, updates: 0, deletes: 0, adds: 0, removes: 0, crashes: 0, abandons: 0, member0: 0, frozen: 0, rivals: 0, keys: 0, legacy: 0, cmds: 0, events: 0, markers: 0, vmoves: 0, third: 0, vmsgs: 0, keyDels: 0, restores: 0, losses: 0 };
 export const JOBS: Array<{ label: string; bounds: Bounds }> = [
   // One move against the user's own actions: sign-ins, refresh grants, a revocation, a password change, a profile
   // update, a delete, and an abandon.
@@ -1235,6 +1354,15 @@ export const JOBS: Array<{ label: string; bounds: Bounds }> = [
   // Revision 5, two users (RB4-4): D's query about U waits at INCOMING copies across two moves and an abandon, while a
   // message for V shares its pairs.
   { label: "R16 two users: waiting queries across moves and an abandon", bounds: { ...NOTHING, moves: 2, abandons: 1, rivals: 1, vmsgs: 1 } },
+  // Revision 6 (A5-10): R1's classes within the budget: two sessions, a revocation, a password change, a delete and an
+  // abandon across two moves; R1 without its profile update, which R1b, R2 and R4 cover.
+  { label: "R1c abandon, password change, delete across two moves", bounds: { ...NOTHING, moves: 2, sessions: 2, revokes: 1, pws: 1, deletes: 1, abandons: 1 } },
+  // Revision 6 (A5-1, RB5-2): session-event gaps recovered with no operator. A loss and a restore together across a move
+  // exceed the 5M-state budget, so three jobs split them: a lost event across two moves; a restore of APP across a move,
+  // with profile sync and a delete; and a loss and a restore together, with two sessions and no move.
+  { label: "R17 session-event gap: a lost event across two moves", bounds: { ...NOTHING, moves: 2, sessions: 1, revokes: 1, events: 1, losses: 1 } },
+  { label: "R18 restore of APP: profile sync, session events, delete", bounds: { ...NOTHING, moves: 1, sessions: 1, events: 1, updates: 1, deletes: 1, restores: 1 } },
+  { label: "R19 a lost event and a restore of APP, two sessions", bounds: { ...NOTHING, moves: 0, sessions: 2, revokes: 1, events: 1, restores: 1, losses: 1 } },
 ];
 
 /** Each seeded bug, the finding it reproduces, its bounds, and the property it must violate (a prefix of the
@@ -1265,9 +1393,6 @@ export const SEEDED: Array<{ bug: Bug; finding: string; bounds: Bounds; expect: 
   { bug: "incoming-hides-g", finding: "RC15, gap 1", bounds: { ...NOTHING, moves: 2, abandons: 1 } , expect: "W4" },
   { bug: "pending-add-drops-row", finding: "RC15, gap 2", bounds: { ...NOTHING, moves: 0, updates: 1, adds: 1 } , expect: "liveness" },
   { bug: "movein-without-epoch-check", finding: "RC15, gap 3", bounds: { ...NOTHING, moves: 3, abandons: 1 } , expect: "W4" },
-  // Revision 5: with the per-user waiting table, a shared FIFO no longer deadlocks at these bounds (a user message never
-  // waits at a queue head), so the seed restores revision 3's queues whole: one FIFO per pair and waits at its head.
-  { bug: "shared-fifo", finding: "RC15, gap 4", bounds: { ...NOTHING, moves: 2, removes: 1, member0: 1 } , expect: "liveness" },
   { bug: "abort-unordered", finding: "RC15, RB1 case 5", bounds: { ...NOTHING, abandons: 1 } , expect: "liveness" },
   { bug: "gone-drops-user-msg", finding: "RC15, RB1 case 4", bounds: { ...NOTHING, moves: 2, adds: 1 } , expect: "liveness" },
   { bug: "movein-without-aliases", finding: "CodeRabbit r4830239382", bounds: { ...NOTHING, sessions: 1 }, expect: "W4" },
@@ -1282,21 +1407,50 @@ export const SEEDED: Array<{ bug: Bug; finding: string; bounds: Bounds; expect: 
   { bug: "sev-refuse-at-head", finding: "A4-4, RB4-3", bounds: { ...NOTHING, sessions: 1, events: 1, vmsgs: 1 }, expect: "W8" },
   { bug: "session-event-parks", finding: "A4-4", bounds: { ...NOTHING, sessions: 1, events: 1 }, expect: "liveness" },
   { bug: "keygone-to-origin-only", finding: "RB4-8", bounds: { ...NOTHING, moves: 2, keys: 1, keyDels: 1 }, expect: "liveness" },
+  // Revision 6.
+  { bug: "gap-waits-for-operator", finding: "A5-1, RB5-2", bounds: { ...NOTHING, moves: 0, sessions: 1, revokes: 1, events: 1, losses: 1 }, expect: "liveness" },
+  { bug: "restore-without-audit", finding: "A5-1, RB5-2", bounds: { ...NOTHING, moves: 0, sessions: 1, events: 1, restores: 1 }, expect: "liveness" },
+  { bug: "resync-overwrites-newer", finding: "A5-1", bounds: { ...NOTHING, moves: 1, sessions: 1, events: 1, restores: 1 }, expect: "liveness" },
+  { bug: "handoff-drops-waiting", finding: "RB5-14", bounds: { ...NOTHING, cmds: 1 }, expect: "liveness" },
+  // D's query waits at an INCOMING copy only on a move back to a former home whose marker D still follows (R16).
+  { bug: "abort-drops-waiting", finding: "RB5-14", bounds: { ...NOTHING, moves: 2, abandons: 1, rivals: 1 }, expect: "liveness" },
+  // A4-2's first half alone: the kept epoch makes D ignore the new binding's rehome (the entry never names V's home);
+  // with the second half also removed, U1 (`rehome-epoch-across-binding`). The second half alone is a probe (passes).
+  { bug: "rehome-epoch-kept", finding: "RB5-13", bounds: { ...NOTHING, deletes: 1, rivals: 1, third: 1, vmoves: 1, markers: 1 }, expect: "liveness" },
+];
+
+/** Probes (revision 6, RB5-12, RB5-13): variants expected to pass, each at a job's bounds. `one-fifo-per-pair` shows
+ *  that the control queue is defence in depth: with the waiting tables, one FIFO per pair passes. */
+export const PROBES: Array<{ name: string; bug: Bug; bounds: Bounds }> = [
+  // RB5-13: A4-2's second half (markerCheck's home test) alone; the epoch reset covers it, so it is defence in depth.
+  { name: "marker-check-ignores-home @ A4-2", bug: "marker-check-ignores-home", bounds: { ...NOTHING, deletes: 1, rivals: 1, third: 1, vmoves: 1, markers: 1 } },
+  { name: "marker-check-ignores-home @ R14", bug: "marker-check-ignores-home", bounds: { ...NOTHING, moves: 1, deletes: 1, rivals: 1, third: 1, vmoves: 1, markers: 2, vmsgs: 1 } },
+  { name: "one-fifo-per-pair @ gap 4", bug: "one-fifo-per-pair", bounds: { ...NOTHING, moves: 2, removes: 1, member0: 1 } },
+  ...["R5 two moves, org member, abandon", "R11 command re-sent across two moves", "R13 session events across two moves", "R16 two users: waiting queries across moves and an abandon", "R17 session-event gap: a lost event across two moves"].map((label) => ({
+    name: `one-fifo-per-pair @ ${label.split(" ")[0]}`,
+    bug: "one-fifo-per-pair" as Bug,
+    bounds: JOBS.find((j) => j.label === label)!.bounds,
+  })),
 ];
 
 /**
  * The command line: no arguments runs every job, then every seeded bug; `--job <label>` runs one job; `--seeded` runs
- * every seeded bug; `--seeded --job <bug>` runs one seeded bug. Anything else (an unknown flag or label, a missing or
- * repeated `--job`) is refused with exit code 2, so a script never reads "nothing ran" as a pass.
+ * every seeded bug; `--seeded --job <bug>` runs one seeded bug; `--probes [--job <name>]` runs the probes (expected to
+ * pass). Anything else (an unknown flag or label, a missing or repeated `--job`) is refused with exit code 2, so a
+ * script never reads "nothing ran" as a pass.
  */
-const parseArgs = (args: string[], jobs: string[], bugs: string[]): { seeded: boolean; only?: string } | string => {
+const parseArgs = (args: string[], jobs: string[], bugs: string[], probes: string[]): { seeded: boolean; probes: boolean; only?: string } | string => {
   let seeded = false;
+  let probing = false;
   let only: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--seeded") {
-      if (seeded) return "--seeded given twice";
+      if (seeded || probing) return "--seeded given twice or with --probes";
       seeded = true;
+    } else if (a === "--probes") {
+      if (seeded || probing) return "--probes given twice or with --seeded";
+      probing = true;
     } else if (a === "--job") {
       const v = args[i + 1];
       if (v === undefined || v.startsWith("--")) return "--job needs a label";
@@ -1305,11 +1459,11 @@ const parseArgs = (args: string[], jobs: string[], bugs: string[]): { seeded: bo
       i++;
     } else return `unknown argument ${JSON.stringify(a)}`;
   }
-  const names = seeded ? bugs : jobs;
+  const names = seeded ? bugs : probing ? probes : jobs;
   if (only !== undefined && !names.includes(only)) {
-    return `no ${seeded ? "seeded bug" : "job"} named ${JSON.stringify(only)}; known: ${names.join(", ")}`;
+    return `no ${seeded ? "seeded bug" : probing ? "probe" : "job"} named ${JSON.stringify(only)}; known: ${names.join(", ")}`;
   }
-  return { seeded, only };
+  return { seeded, probes: probing, only };
 };
 
 const main = () => {
@@ -1323,15 +1477,28 @@ const main = () => {
       proc.exitCode = 1;
     }
   };
-  const parsed = parseArgs(argv.slice(2), JOBS.map((j) => j.label), SEEDED.map((b) => b.bug));
+  const parsed = parseArgs(argv.slice(2), JOBS.map((j) => j.label), SEEDED.map((b) => b.bug), PROBES.map((p) => p.name));
   if (typeof parsed === "string") {
-    console.error(`${parsed}\nusage: bun <model>.ts [--job <label>] | --seeded [--job <bug>]`);
+    console.error(`${parsed}\nusage: bun <model>.ts [--job <label>] | --seeded [--job <bug>] | --probes [--job <name>]`);
     proc.exitCode = 2;
     return;
   }
   const { seeded: seededOnly, only } = parsed;
   // Counts the checks that ran: a run that checked nothing must not exit 0, whatever the arguments were.
   let ran = 0;
+  if (parsed.probes) {
+    for (const { name, bug, bounds } of PROBES) {
+      if (only !== undefined && name !== only) continue;
+      ran++;
+      try {
+        console.log(`probe ${name}: ${formatStats(check(moveModel(bounds, bug), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 900_000 }))}`);
+      } catch (e) {
+        console.log(`${e instanceof Violation ? "PROBE FAILS" : "UNCHECKED"} ${name}: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
+        proc.exitCode = 1;
+      }
+    }
+    return end(ran);
+  }
   if (!seededOnly) {
     for (const { label, bounds } of JOBS) {
       if (only !== undefined && label !== only) continue;
