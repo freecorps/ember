@@ -195,10 +195,11 @@ export function errorInfo(e: unknown, fallback = "Error"): WireError {
   }
   if (e instanceof EmberError) return e.data === undefined ? { code: e.code, message: e.message } : { code: e.code, message: e.message, data: e.data as WireData };
   const code = typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : fallback;
-  // An EmberError that crossed Durable Object RPC: workerd rebuilds a plain Error with its own `name`, `code` and `data`
-  // (`Unavailable { reason }` from `global:main`, #218). Keep `data`, as for the EmberError it was; any other error's
-  // `data` stays out of the wire.
-  if (e instanceof Error && e.name === "EmberError" && code !== fallback) {
+  // An EmberError that crossed Durable Object RPC: workerd rebuilds a plain Error with its own `name`, `code` and `data`,
+  // and marks it `remote: true` (`Unavailable { reason }` from `global:main`, #218). Keep `data`, as for the EmberError
+  // it was. Any other error's `data` stays out of the wire, a local error named `EmberError` included (the client
+  // SDK's, another library's): the name alone does not say that the runtime threw it.
+  if (e instanceof Error && e.name === "EmberError" && (e as { remote?: unknown }).remote === true && code !== fallback) {
     const data = (e as { data?: unknown }).data;
     return data === undefined ? { code, message: e.message } : { code, message: e.message, data: data as WireData };
   }
