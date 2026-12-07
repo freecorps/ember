@@ -153,7 +153,7 @@ export interface DirShardRow {
 }
 
 /** The root's `dirOccupy` answer. */
-export type DirOccupied = DirAnswer<{ adopted: true; p: number; record: DirLayoutRecord; dirDoId: string } | { adopted: false; dirDoId: string }>;
+export type DirOccupied = DirAnswer<{ adopted: true; p: number; record: DirLayoutRecord; dirDoId: string } | { adopted: false; p: number; dirDoId: string }>;
 /** How a bucket reaches the root (the Shard passes `rootStub(env).dirOccupy`). */
 export type OccupyCall = (a: DirOccupyArgs) => Promise<DirOccupied>;
 
@@ -473,7 +473,7 @@ export class DirRoot extends DirectoryObject {
     }
     this.decide();
     const rec = this.record();
-    if (!rec) return { ok: true, adopted: false, dirDoId: this.dirDoId };
+    if (!rec) return { ok: true, adopted: false, p: DIR_PROTOCOL, dirDoId: this.dirDoId };
     if (!Number.isInteger(a.b) || a.b < 0 || a.b >= rec.n) return refuse("DirectoryMismatch", "bucket", `bucket ${String(a.b)} is outside 0..${rec.n - 1}`);
     if (a.layout !== undefined && !sameDirLayout(rec, { layout: "buckets", n: a.layout?.n, incarnation: a.layout?.incarnation })) {
       return refuse("DirectoryMismatch", "layout", `the root holds n = ${rec.n}, incarnation ${rec.incarnation}; the bucket's caller sent n = ${String(a.layout?.n)}, incarnation ${String(a.layout?.incarnation)}`);

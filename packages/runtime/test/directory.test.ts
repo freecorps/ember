@@ -87,7 +87,7 @@ describe("directory roles (catalog §2.1)", () => {
     expect(await schemaOf(root())).toEqual([]);
     // dirOccupy is a deciding caller: the first transaction runs (marker, dir_role, dir_do_id), nothing adopted yet.
     const occ = await root().dirOccupy({ p: DIR_PROTOCOL, b: 0, pairs: [["shards", "org"]] });
-    expect(occ).toMatchObject({ ok: true, adopted: false });
+    expect(occ).toMatchObject({ ok: true, adopted: false, p: DIR_PROTOCOL });
     const meta = await metaOf(root());
     expect(meta).toMatchObject({ rt_schema: "dir", dir_role: "root" });
     expect(meta.dir_do_id).toMatch(/^[0-9a-f-]{36}$/);
