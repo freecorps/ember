@@ -1047,3 +1047,108 @@ describe("the freeze (catalog §9.2, V5, DD7, EE15, FF4)", () => {
     await evictDurableObject(gm());
   });
 });
+
+describe("global:main's write checks run in the write's own synchronous section (CodeRabbit r4832167711, r4832167862, r4832167731)", () => {
+  /**
+   * A LegacyCatalog of its own, inside a fresh scratch object (its real SQLite holds the legacy table; meta in memory),
+   * with a scripted root: nothing here touches this file's root or global:main, so each test runs alone.
+   */
+  async function scratch<T>(
+    o: { phase: LegacyPhase; rootLegacy: LegacyPhase; sizeFromRows?: boolean },
+    fn: (c: { legacy: LegacyCatalog; release: () => void; reads: () => number; rows: () => string[]; settle: () => Promise<void> }) => Promise<T>,
+  ): Promise<T> {
+    return runInDurableObject(byName(`scratch:${crypto.randomUUID().slice(0, 8)}`), async (i: Shard, state) => {
+      const meta = new Map<string, string>([
+        ["dir_legacy", o.phase],
+        ["dir_record", JSON.stringify(REC)],
+      ]);
+      let release = () => {};
+      const held = new Promise<void>((r) => (release = r));
+      let reads = 0;
+      const bg: Array<Promise<unknown>> = [];
+      const rows = () =>
+        state.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = '_ember_shard_directory'").toArray().length
+          ? state.storage.sql.exec("SELECT shard FROM _ember_shard_directory ORDER BY rowid").toArray().map((r) => String(r.shard))
+          : [];
+      const host: LegacyHost = {
+        db: inner(i).driver as unknown as LegacyHost["db"],
+        getMeta: (k) => meta.get(k) ?? null,
+        setMeta: (k, v) => void meta.set(k, v),
+        deleteMeta: (k) => void meta.delete(k),
+        // With `sizeFromRows`, the cap (freezeBytes = 1) is reached once the legacy table holds a row.
+        databaseSize: () => (o.sizeFromRows ? rows().length : 0),
+        dirLegacy: async (a) => {
+          reads++;
+          await held;
+          return { ok: true, p: DIR_PROTOCOL, legacy: legacyRankOf(a.legacy) > legacyRankOf(o.rootLegacy) ? a.legacy! : o.rootLegacy, legacyFrozenAt: a.frozenAt ?? null, record: REC, dirDoId: "root" };
+        },
+        bucket: () => {
+          throw new Error("no bucket call expected");
+        },
+        wake: () => {},
+        background: (p) => void bg.push(p),
+      };
+      const settle = async () => {
+        for (let n = 0; n < 5; n++) await Promise.all(bg.splice(0));
+      };
+      return fn({ legacy: new LegacyCatalog(host), release, reads: () => reads, rows, settle });
+    });
+  }
+  const PHASES: LegacyPhase[] = ["global", "copying", "copied", "retired"];
+  const legacyRankOf = (p: LegacyPhase | undefined) => (p === undefined ? -1 : PHASES.indexOf(p));
+  const targets = () => ({ registered: true, snapshot: false });
+
+  it("a mirror batch whose freeze read commits `retired` is answered `retired` and writes nothing", async () => {
+    const seen = await scratch({ phase: "copied", rootLegacy: "retired" }, async ({ legacy, release, rows }) => {
+      const ans = legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "ret:1", registeredAt: 1 }] });
+      release();
+      return { ans: await ans, phase: legacy.phase, rows: rows() };
+    });
+    expect(seen).toEqual({ ans: { ok: true, state: "retired" }, phase: "retired", rows: [] });
+  });
+
+  it("a registration whose freeze read commits `retired` writes no legacy row", async () => {
+    const seen = await scratch({ phase: "copied", rootLegacy: "retired" }, async ({ legacy, release, rows }) => {
+      const r = legacy.register("ret:2", { registeredAt: 5 }, targets);
+      release();
+      return { r: await r, phase: legacy.phase, rows: rows() };
+    });
+    expect(seen).toEqual({ r: { registered: false, snapshot: false }, phase: "retired", rows: [] });
+  });
+
+  it("registrations waiting on one freeze read: only the first write is under the cap, the next ones skip theirs and start the freeze", async () => {
+    dirTest.freezeBytes = 1;
+    const seen = await scratch({ phase: "copied", rootLegacy: "copied", sizeFromRows: true }, async ({ legacy, release, reads, rows, settle }) => {
+      const rs = ["cap:1", "cap:2", "cap:3"].map((s) => legacy.register(s, { registeredAt: 5 }, targets));
+      release();
+      const out = await Promise.all(rs);
+      await settle();
+      return { registered: out.map((r) => r?.registered), rows: rows(), reads: reads() };
+    });
+    // One row: the cap is reached by the batch that crossed it (§9.2), never by a write that began past it.
+    expect(seen.rows).toEqual(["cap:1"]);
+    expect(seen.registered).toEqual([true, false, false]);
+    expect(seen.reads).toBe(2); // the shared freeze read, then the freeze's root round trip
+  });
+
+  it("a mirror batch never joins a freeze read in flight: the next batch gets Unavailable, so only the first is applied (exact before this round too)", async () => {
+    dirTest.freezeBytes = 1;
+    const seen = await scratch({ phase: "copied", rootLegacy: "copied", sizeFromRows: true }, async ({ legacy, release, rows, settle }) => {
+      const as = ["capm:1", "capm:2"].map((s) => legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: s, registeredAt: 1 }] }));
+      release();
+      const out = await Promise.all(as);
+      await settle();
+      return { out: out.map((a) => (a.ok ? a.state : a.code)), rows: rows() };
+    });
+    expect(seen).toEqual({ out: ["applied", "Unavailable"], rows: ["capm:1"] });
+  });
+
+  it("a mirror batch skips `global:main` (never in the catalog) and applies the rest", async () => {
+    const seen = await scratch({ phase: "copied", rootLegacy: "copied" }, async ({ legacy, release, rows }) => {
+      release();
+      const ans = await legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "global:main", registeredAt: 1 }, { shard: "rest:1", registeredAt: 2 }] });
+      return { ans, rows: rows() };
+    });
+    expect(seen).toEqual({ ans: { ok: true, state: "applied", applied: 1, skipped: ["global:main"] }, rows: ["rest:1"] });
+  });
+});

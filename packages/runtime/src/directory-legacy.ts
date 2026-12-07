@@ -8,7 +8,7 @@
 // `global`, `legacyMirror` refuses and `registerShard` is today's. Pure SQL over the host's driver and meta, plus the
 // RPCs the host passes in: no Cloudflare API, so the Shard owns the stubs (counted, PLAN D16).
 
-import { bucketOf, DIR_PROTOCOL, EmberError, negotiateDirProtocol, type DirLayoutRecord, type SqlDriver, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, EmberError, negotiateDirProtocol, REPLICATED_SOURCE, type DirLayoutRecord, type SqlDriver, type UnavailableData } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
 import { DIR_IMPORT_MAX, DIR_TEST_FLAG, dirTest, legacyRank, MIRROR_BATCH, type DirAnswer, type DirImportArgs, type DirLegacyAnswer, type DirRegisterArgs, type DirRegistered, type DirShardRow, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase } from "./directory.ts";
 import { DIRECTORY_TABLE, ensureBroadcastTables, upsertLegacyRow } from "./replicated.ts";
@@ -220,33 +220,46 @@ export class LegacyCatalog {
   }
 
   /**
-   * Whether a legacy write may happen now (§9.2): not when the freeze is recorded (`frozen`), while a root-first commit
-   * is in flight or the freeze is unread in this boot and the root cannot be read (EE15, FF4), nor at the size cap,
-   * where the first write to find it starts the freeze's root round trip.
+   * A mirror batch's legacy write, if one may happen (§9.2): not after retirement (`retired`), not when the freeze is
+   * recorded (`frozen`), while a root-first commit is in flight or the freeze is unread in this boot and the root
+   * cannot be read (EE15, FF4), nor at the size cap, where the first write to find it starts the freeze's root round
+   * trip. The last checks and `apply` (the write) run in one synchronous section: an await between them would let the
+   * freeze read commit `retired`, or another write cross the cap, after the check (CodeRabbit r4832167711, r4832167862).
    */
-  private async writable(): Promise<true | LegacyMirrorAnswer> {
-    const frozen = (): LegacyMirrorAnswer | null => (this.frozenAt === null ? null : { ok: true, state: "frozen", legacyFrozenAt: this.frozenAt });
-    if (frozen()) return frozen()!;
+  private async writable(apply: () => LegacyMirrorAnswer): Promise<LegacyMirrorAnswer> {
+    const stop = (): LegacyMirrorAnswer | null =>
+      legacyRank(this.phase) >= legacyRank("retired") ? { ok: true, state: "retired" } : this.frozenAt === null ? null : { ok: true, state: "frozen", legacyFrozenAt: this.frozenAt };
+    if (stop()) return stop()!;
     if (this.inflight) return unavailable("global:main's root-first commit is in flight; retry");
-    if (!this.freezeRead && !(await this.readFreeze())) return frozen() ?? unavailable("global:main cannot read the legacy freeze from the directory root; retry");
-    if (frozen()) return frozen()!;
+    if (!this.freezeRead && !(await this.readFreeze())) return stop() ?? unavailable("global:main cannot read the legacy freeze from the directory root; retry");
+    // From here to `apply`, no await.
+    if (stop()) return stop()!;
     if (this.inflight) return unavailable("global:main's root-first commit is in flight; retry");
-    if (this.host.databaseSize() >= (dirTest.freezeBytes ?? LEGACY_FREEZE_BYTES)) {
-      this.host.background(this.rootFirst({ frozenAt: Date.now() }));
-      return unavailable("global:main is recording the legacy freeze in the directory root; retry");
-    }
+    if (this.overCap()) return unavailable("global:main is recording the legacy freeze in the directory root; retry");
+    return apply();
+  }
+
+  /** At the size cap (§9.2): true, and the first caller to find it starts the freeze's root round trip. */
+  private overCap(): boolean {
+    if (this.host.databaseSize() < (dirTest.freezeBytes ?? LEGACY_FREEZE_BYTES)) return false;
+    this.host.background(this.rootFirst({ frozenAt: Date.now() }));
     return true;
   }
 
   /**
    * Whether a registration writes its legacy row before it acks (§4.2 V12, §5): always, but for the freeze, recorded,
    * in its own round trip (EE15), or sent and unacked (`unknown`, FF4). Any other root-first commit in
-   * flight (a read, `copying`, `copied`) is waited out; a freeze that cannot be read refuses the registration (§4.6 m9).
+   * flight (a read, `copying`, `copied`) is waited out; a freeze that cannot be read refuses the registration (§4.6 m9);
+   * after retirement, no legacy row (slice 3a+). The decision and `apply` (the write) run in one synchronous section:
+   * an await between them would let a freeze read commit `retired`, or another registration's write cross the cap,
+   * after the check (CodeRabbit r4832167711, r4832167862).
    */
-  private async legacyWritable(): Promise<boolean> {
+  private async legacyWritable<T>(apply: (writes: boolean) => T): Promise<T> {
     for (;;) {
+      // Every check below runs again after each await (`continue`), so the one that decides is in `apply`'s section.
+      if (legacyRank(this.phase) >= legacyRank("retired")) return apply(false);
       // A freeze sent and not yet acked (pending) may be recorded in the root: a known `unknown` (FF4).
-      if (this.frozenAt !== null || this.freezing || this.pending().frozenAt !== undefined) return false;
+      if (this.frozenAt !== null || this.freezing || this.pending().frozenAt !== undefined) return apply(false);
       // A freeze read in flight is everyone's: its failure refuses every caller waiting on it at once (R4), instead
       // of each starting its own read behind the others.
       const reading = this.freezeRead ? null : this.freezeReading;
@@ -256,14 +269,10 @@ export class LegacyCatalog {
       }
       if (!this.freezeRead) {
         if (await (reading ?? this.readFreeze())) continue;
-        if (this.frozenAt !== null) return false;
+        if (this.frozenAt !== null) return apply(false);
         throw new EmberError("Unavailable", "ember: global:main cannot read the legacy freeze from the directory root; retry", { reason: "directory" } satisfies UnavailableData);
       }
-      if (this.host.databaseSize() >= (dirTest.freezeBytes ?? LEGACY_FREEZE_BYTES)) {
-        this.host.background(this.rootFirst({ frozenAt: Date.now() }));
-        return false;
-      }
-      return true;
+      return apply(!this.overCap());
     }
   }
 
@@ -305,16 +314,15 @@ export class LegacyCatalog {
     if (negotiateDirProtocol(a?.p) === null) return unavailable(`global:main serves directory protocol ${DIR_PROTOCOL}, not ${String(a?.p)}`, "protocol");
     const rows = a.rows as unknown;
     if (!Array.isArray(rows) || rows.length > MIRROR_BATCH) return unavailable(`a legacy mirror batch is an array of 0..${MIRROR_BATCH} rows`, "protocol");
-    if (legacyRank(this.phase) >= legacyRank("retired")) return { ok: true, state: "retired" };
-    // In every phase (buckets exist only once the root adopted a layout): the size cap holds from the first batch.
-    const w = await this.writable();
-    if (w !== true) return w;
     // Per row: a name this version refuses (a stricter `isValidShardName`, §9.2) is skipped and reported, never a
-    // refusal of the batch, which would wedge the bucket's queue behind it.
-    const valid = (r: { shard?: unknown; registeredAt?: unknown }) => typeof r?.shard === "string" && isValidShardName(r.shard) && Number.isSafeInteger(r.registeredAt) && (r.registeredAt as number) >= 0;
+    // refusal of the batch, which would wedge the bucket's queue behind it. `global:main` is never in the catalog
+    // (`dirRegister` and `dirImport` refuse it), so it is skipped too: a legacy row of it would wedge the copy.
+    const valid = (r: { shard?: unknown; registeredAt?: unknown }) =>
+      typeof r?.shard === "string" && isValidShardName(r.shard) && r.shard !== REPLICATED_SOURCE && Number.isSafeInteger(r.registeredAt) && (r.registeredAt as number) >= 0;
     const good = (rows as LegacyMirrorArgs["rows"]).filter(valid);
     const skipped = (rows as LegacyMirrorArgs["rows"]).filter((r) => !valid(r)).map((r) => String(r?.shard));
-    return { ok: true, state: "applied", applied: this.write(good), ...(skipped.length ? { skipped } : {}) };
+    // In every phase (buckets exist only once the root adopted a layout): the size cap holds from the first batch.
+    return this.writable(() => ({ ok: true, state: "applied", applied: this.write(good), ...(skipped.length ? { skipped } : {}) }));
   }
 
   /**
@@ -337,12 +345,14 @@ export class LegacyCatalog {
       at = r.registeredAt;
     }
     // The dual write (also in `global`) and the forward: the row before the ack (V12), but for the freeze; after
-    // retirement no legacy row (slice 3a+).
-    const writes = legacyRank(this.phase) < legacyRank("retired") && (await this.legacyWritable());
+    // retirement no legacy row (slice 3a+). The targets' half runs in the write's transaction either way.
     let out = { registered: false, snapshot: false };
-    const inserted = this.write(writes ? [{ shard, registeredAt: at }] : [], () => {
-      out = targets();
-    });
+    const row = { shard, registeredAt: at };
+    const inserted = await this.legacyWritable((writes) =>
+      this.write(writes ? [row] : [], () => {
+        out = targets();
+      }),
+    );
     return { registered: inserted > 0, snapshot: out.snapshot };
   }
 
@@ -394,7 +404,9 @@ export class LegacyCatalog {
       if (!isValidShardName(shard)) bad.push({ ...row, rowId: Number(r.id), at: Date.now() });
       else if (bucketOf(shard, rec.n) > last) {
         const b = bucketOf(shard, rec.n);
-        groups.set(b, [...(groups.get(b) ?? []), row]);
+        const group = groups.get(b);
+        if (group) group.push(row);
+        else groups.set(b, [row]);
       }
     }
     let rpcs = 0;
