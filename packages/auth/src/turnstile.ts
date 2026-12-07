@@ -15,10 +15,9 @@
  * matching, the `remoteip` it sends, the checks on the answer); `test/node/turnstile-parity.test.ts` runs both against
  * the same fake siteverify.
  */
-
-/** Worker secret holding the Turnstile secret key. */
 import { clientIpHeaders } from "./client-ip.ts";
 
+/** Worker secret holding the Turnstile secret key. */
 export const TURNSTILE_SECRET_ENV = "TURNSTILE_SECRET_KEY";
 
 /** Cloudflare's siteverify endpoint. */

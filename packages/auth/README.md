@@ -112,9 +112,11 @@ export default defineAuth({
       `X-Retry-After` (seconds, a non-standard header); Ember's clients do not read it or back off yet (#289).
     - **Not limited:** `/get-session`, `/token` and `/ok`. The first two already need a valid session token, and are
       what every client, SSR proxy and `remoteAuth` satellite calls to refresh its JWT; `/ok` is the health check.
-      Ember sets them as `customRules: { <path>: false }`, and a `customRules` key of yours that matches the path wins.
-      Requests no endpoint serves (unknown paths, CORS preflights) never reach the limiter: they answer 404 and write
-      nothing. Server-side calls (`auth.api`) are never limited.
+      Ember sets them as `customRules: { <path>: false }`, and a `customRules` key of yours that matches the path wins:
+      a `/**` rule of yours also covers `/token`, `/get-session` and `/ok`, so name them `false` before it if they
+      should stay exempt. Requests no endpoint serves (unknown paths, CORS preflights) never reach the limiter: they
+      answer 404 and write nothing. The exception is a route with a path parameter (`/callback/:id`): any value is
+      served, so each value gets a bucket of its own (#291). Server-side calls (`auth.api`) are never limited.
     - **The client IP** is Cloudflare's `cf-connecting-ip`, never the client-chosen `x-forwarded-for`.
       `advanced.ipAddress.ipAddressHeaders` replaces it (an empty list counts as unset here, where Better Auth would
       fall back to `x-forwarded-for`). The same option decides `session.ipAddress` and the api-key plugin's request
