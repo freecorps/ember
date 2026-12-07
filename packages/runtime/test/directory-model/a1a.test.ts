@@ -22,8 +22,9 @@ function toy(o: { max: number; badAt?: number; loop?: boolean; stuck?: number; f
       if (n === o.max) out.push({ label: "stutter", actor: "a", chans: [], kind: "progress", next: n });
       return out;
     },
-    canonical: (n) => ({ key: String(n), rename: (l) => l }),
-    parse: Number,
+    canonical: (n) => ({ bytes: Uint8Array.of(n), rename: (l) => l }),
+    decode: (b) => b[0]!,
+    show: String,
     invariant: (n) => (n === o.badAt ? `reached ${n}` : null),
     goal: (n) => n === o.max,
     vector: [["n", o.max + 1]],
@@ -78,10 +79,14 @@ describe("A1a at S bounds (registration, gate, backoff; crash fault)", () => {
 describe("seeded bugs (each must produce a counterexample within 30 s)", () => {
   const BUGS: Array<[A1aBug, RegExp]> = [
     [16, /called its bucket while its backoff period was running/],
+    // D-23: the period's attempt kept in memory only; a crash forgets it and the boot calls again (reviewer A's trace).
+    ["16-crash", /more than one bucket call in one period/],
     [1, /committed a gated mutation with no row/],
     [2, /rejected in the buckets layout/],
+    ["bb3", /closed before its period's end/],
+    ["i12", /not answered within one period/],
   ];
-  test.each(BUGS)("bug %i", (bug, property) => {
+  test.each(BUGS)("bug %s", (bug, property) => {
     const t0 = performance.now();
     let found: Violation | null = null;
     for (const sc of a1aSJobs()) {
@@ -96,5 +101,10 @@ describe("seeded bugs (each must produce a counterexample within 30 s)", () => {
     expect(found, `seeded bug ${bug} produced no counterexample: the model is too weak`).not.toBeNull();
     expect(found!.property).toMatch(property);
     console.log(`seeded bug ${bug}: ${found!.property} (${found!.trace.length - 1} steps, ${Math.round(performance.now() - t0)} ms)`);
+  });
+
+  test("D-23: with the attempt persisted, a crash after the period's call makes no second call in that period", () => {
+    // Reviewer A's 13-step counterexample (S job ours/new/none) without the seed: the job passes, ghost kept across crashes.
+    expect(check(a1aModel({ secret: "ours", globalMain: "new", version: "none", fault: "crash" }, A1A_S), { budget: S_BUDGET }).states).toBeGreaterThan(0);
   });
 });

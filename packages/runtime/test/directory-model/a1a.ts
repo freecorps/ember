@@ -2,29 +2,68 @@
 // server side with one client mutation per shard. Slice 1 checks it with the crash fault; slice 4a1 adds the
 // hibernation-eviction jobs (the socket's `hold` field and the boot scan, Z7, AA2, BB3), so `hold` is not modeled here.
 //
-// Actors: shards S0..S(k-1) (same kind, bucket b0; symmetric, so states are canonical under their permutation), b0,
-// b1 (it only receives misrouted calls, I3: a shard whose secret names another layout routes there and is refused),
-// the root as an abstract `dirOccupy` answer (ok, not adopted, failed), and `global:main` (new code: forward to b0
-// and write the legacy row before acking with the layout; old code: today's legacy write and a `global`-mode ack).
+// Actors: shards S0..S(k-1) (same kind, bucket b0; symmetric, so states are canonical under their permutation), b0, b1
+// (it only receives misrouted calls, I3: a shard whose secret names another layout routes there and is refused), the
+// root as an abstract `dirOccupy` answer (ok, not adopted, failed), and `global:main` (new code: forward to b0 and
+// write the legacy row before acking with the layout; old code: today's legacy write and a `global`-mode ack).
 //
 // Every registration trigger (the boot, a due job, an import batch, the idle alarm, a re-announce, a resend, the
-// period's alarm) is one attempt step enabled in every state where it may call the bucket (BB2). An attempt is the
-// §4.2 path: the bucket (b0, or b1 for another layout), then on a refusal the forward through `global:main`. Outside
-// the failure state an attempt sequence has 3 in-shard attempts; their failure enters the failure state (`buckets`
-// layout knowledge) or answers what was held with a final result (`global`, today's gate, K2). In the failure state
-// the clock is a step ("period running" → "period ended"), and only the period's one attempt may run once it ended;
-// its failure doubles the backoff (capped) and closes what was held (1013: the client resends), its success commits.
+// period's alarm) is one attempt step enabled in every state where it may call the bucket (BB2). An attempt is the §4.2
+// path: the bucket (b0, or b1 for another layout), then on a refusal the forward through `global:main`. Outside the
+// failure state an attempt sequence has 3 in-shard attempts; their failure enters the failure state (`buckets` layout
+// knowledge) or answers what was held with a final result (`global`, today's gate, K2). In the failure state the clock
+// is a step ("period running" → "period ended"), and only the period's one attempt may run once it ended; its failure
+// doubles the backoff (capped) and closes what was held (1013: the client resends), its success commits.
+//
+// The period's attempt is persisted (D-23, §5): the attempt step records it (`A`, the 4a1 runtime's meta field beside
+// `dir_reg_backoff`/`dir_reg_until`) in the transaction that sends it, so "one bucket RPC per period" holds across
+// crashes. A boot that finds it recorded and unanswered counts it as the period's failed attempt: the backoff doubles
+// and a new period starts, in one transaction (the answer to the old instance is dropped). Seeded bug "16-crash" keeps
+// the attempt in memory only (a crash forgets it), which reviewer A's 13-step trace showed the checks must catch.
 //
 // Bounds. S: one shard, backoff levels 0..1, one crash. F: two symmetric shards, backoff levels 0..2, one crash.
-// Messages are bounded by construction: one registration in flight per shard instance, plus at most one stale call
-// per crash or version change. Faults: one crash of a shard, b0 or `global:main` per job; a failed RPC (b0, the root
-// or `global:main` unavailable) is a fault step too (F12), unbounded in count; the version change (a rollback to a
-// release without the secret: every actor restarts, persisted state stays) is the job's scenario dimension.
+// Messages are not capped by a rule: a shard's instance has one registration in flight (the protocol's own rule), and
+// every reachable state stays inside the vector, which `outside` enforces (the run throws otherwise). Per shard and
+// instance: ≤ 3 calls in flight or waiting (one live chain of ≤ 2 entries, a forward's two legs, plus ≤ 1 orphaned leg
+// of a crashed `global:main`), with ≤ 3 instances (epochs 0..2: the job's one crash and the rollback's restart). This
+// deviates from §12.1's S bound (≤ 1 message in flight) on purpose: the earlier rule "an attempt waits until no call of
+// the shard, an older instance's included, is in flight" cuts the S job other/new/rollback 21× (4.9·10⁵ → 2.3·10⁴
+// states) but removes the race the instance epoch exists for (a new instance's call while the old one's is still in
+// flight), so a stale answer reaching the new instance is never explored. Measured maxima: 6 calls per shard at S (3
+// per instance), 4 at F rows 0, 1, 3 and 4; one root message in flight. Faults: one crash of a shard, b0 or
+// `global:main` per job; a failed RPC (b0, the root or `global:main` unavailable) is a fault step too (F12), unbounded
+// in count; the version change (a rollback to a release without the secret: every actor restarts, persisted state
+// stays) is the job's scenario dimension.
 //
 // Checks (safety): no rejection in the `buckets` layout (W1), no bucket call while a period runs and at most one per
-// period (X-M1, BB2), a socket closed only at its period's end (BB3), a held mutation answered within one period
-// (I12), every gated commit covered by a row in b0 or in the legacy table (F1, I3). Liveness (F12): every waiting gate
-// opens, every shard registers, every mutation is final.
+// period, across crashes (X-M1, BB2, D-23), a socket closed only at its period's end (BB3), a held mutation answered
+// within one period (I12), every gated commit covered by a row in b0 or in the legacy table (F1, I3). Every check reads
+// a ghost that the protocol's own steps set (never a seed's branch), and a seeded bug shows each is wired. Liveness
+// (F12): every waiting gate opens, every shard registers, every mutation is final.
+//
+// Measured (slice 1, #218; Apple M3, 8 cores, 16 GB, Node 24; the compact checker of D-24, `checker.ts`). §12.1's
+// estimates: ≈ 37 B per state, 2–5·10⁵ transitions/s, A1a F ≤ 9.96·10⁷ states per job (≈ 3.7 GB), S ≤ 3.83·10⁵.
+//   S (`test:model`: the 10 jobs with safety and liveness, the checker's own tests, POR against no POR and the seeded
+//   bugs; 7 s in all): the largest job, other/new/rollback, has 486,483 states (2.1·10⁶ safety and 4.2·10⁶ liveness
+//   transitions, 4.9 s, 9.8·10⁵ transitions/s, 49 B per state, 170 MB peak RSS), 27% over §12.1's S estimate because
+//   of the message bound above and under the 2.5·10⁶ S budget; the next, ours/new/rollback, 100,689. Each seeded bug
+//   is found in ≤ 50 ms (1 to 13 steps).
+//   F (`test:model:f <row>`, one process per row under the heavy lock; POR, safety only, budget 10⁸):
+//     row  scenario                  states        transitions   wall      transitions/s  B/state  peak RSS
+//     0    absent / new / none          283,536      1,232,663     1.8 s   678,344        68       107 MB
+//     1    absent / old / none           21,208         93,236     0.2 s   620,471        164       73 MB
+//     2    ours / new / rollback *   23,475,433     98,685,749   142.6 s   691,998        58      1.87 GB
+//     3    ours / old / none            230,606        958,054     1.3 s   751,139        51       103 MB
+//     4    other / new / none         2,151,982      9,339,040    14.6 s   638,120        76       424 MB
+//     5    other / old / rollback    40,066,146    251,859,375   361.1 s   697,399        66      3.45 GB
+//   * Row 2 runs with `oneCall` (the stated reduction): unreduced it passed 10⁸ states after 876 s at 6.6 GB RSS. The
+//   reduction removes, at F only, the race between a new instance's call and an older instance's call still in
+//   flight; S checks that race exhaustively for one shard, and the other rollback row (5) keeps it at F. Peak RSS is
+//   the process's; the checker's own structures are 1.3 GB (row 2) and 2.5 GB (row 5), the V8 heap ≤ 69 MB.
+//   Bytes per state: 51–76 B at the large rows against §12.1's 37 B, since the visited set is 12 B per slot at a load
+//   factor between 0.25 and 0.5 after a doubling (24–48 B per state, §12.1 counts 16 B), plus a 5 B parent record, a
+//   sleep bitset and the two frontier layers. Transitions/s: 6.2–7.5·10⁵, above §12.1's 2–5·10⁵. The collision
+//   probability (n²/2⁶⁵) of the largest job, row 5, is 4.4·10⁻⁵; row 2's 1.5·10⁻⁵.
 
 import type { Model, Step } from "./checker.ts";
 
@@ -38,146 +77,210 @@ export interface A1aScenario {
 export interface A1aBounds {
   shards: 1 | 2;
   maxBackoff: number;
+  /**
+   * One registration of a shard in the system at a time: an attempt waits until no call of that shard (an earlier
+   * instance's included) is in flight or waiting. A stated reduction for the F jobs that exceed their budget (header);
+   * never at S, where the race it removes is checked.
+   */
+  oneCall?: boolean;
 }
 export const A1A_S: A1aBounds = { shards: 1, maxBackoff: 1 };
 export const A1A_F: A1aBounds = { shards: 2, maxBackoff: 2 };
 
 /**
  * Seeded bugs (catalog §12.1) this sub-model must catch: 16 (a trigger that calls the bucket while the backoff is
- * active), and, as extra A1a variants of B2's two (slice 1 has no B2), 1 (the gate limited to `.e2ee()` schemas) and
- * 2 (a gate failure answered with a final result).
+ * active); "16-crash", its crash variant (D-23: the period's attempt kept in memory only, so a crash forgets it and the
+ * boot calls again in the same period); and, as extra A1a variants of B2's two (slice 1 has no B2), 1 (the gate limited
+ * to `.e2ee()` schemas) and 2 (a gate failure answered with a final result). "bb3" (the third in-shard failure closes
+ * held sockets at once) and "i12" (a failed period leaves what it held held) show the BB3 and I12 checks are wired;
+ * bug 35 proper (a boot closing `hold` sockets at once) needs eviction and comes with 4a1.
  */
-export type A1aBug = 1 | 2 | 16;
+export type A1aBug = 1 | 2 | 16 | "16-crash" | "bb3" | "i12";
 
 /** A mutation: pending (its frame on the way), held, resent (closed with 1013, the resend on the way), committed, rejected. */
 type Mut = "p" | "h" | "r" | "c" | "x";
-type Target = "b0" | "b1" | "gm";
+const MUTS: readonly Mut[] = ["p", "h", "r", "c", "x"];
+/** Targets: b0, b1, `global:main`. */
+const T_B0 = 0;
+const T_B1 = 1;
+const T_GM = 2;
+const TARGET = ["b0", "b1", "gm"] as const;
 
 interface Shard {
   /** Persisted `dir_layout`. */
-  L: 0 | 1;
+  L: number;
   /** Persisted registration: bit 1 `dir_registered`, bit 2 `catalog_registered`. */
   R: number;
   /** Persisted failure state: 0 none, else the backoff level (1 s, 2 s, ... capped). */
   B: number;
   /** The clock: 1 once `now ≥ dir_reg_until`. */
-  E: 0 | 1;
-  /** The registration in flight: null, or [attempt 1..3 of the in-shard sequence (0: the period's attempt), target]. */
-  g: [number, Target] | null;
-  /** Instance epoch (a crash starts a new instance; answers to the old one are dropped). */
-  e: 0 | 1;
+  E: number;
+  /** Persisted: the period's attempt was sent (D-23). */
+  A: number;
+  /** The registration in flight: 0, or 1 + 3·k + target, with k the attempt (1..3 in-shard, 0 the period's). */
+  g: number;
+  /**
+   * Instance epoch 0..2 (a crash starts a new instance; answers to an older one are dropped). Three instances at most:
+   * the job's one crash and the rollback's restart. One bit would alias the first and the third instance (the third
+   * would take the first one's stale answer as its own), which the slice-1 review's rerun found.
+   */
+  e: number;
   m: Mut;
   // Ghosts (the checks' bookkeeping).
-  /** Attempts started in the current period since the last crash. */
+  /** Bucket calls started in the current period (a crash does not reset it; a new period does). */
   a: number;
   /** The commit needed a registration row (gated by the spec's table, §5). */
-  n: 0 | 1;
+  n: number;
   /** Period ends the mutation stayed held through. */
   h: number;
   /** Sticky violations: q a bucket call while a period runs, z a close before the period's end, X a rejection in `buckets`. */
-  q: 0 | 1;
-  z: 0 | 1;
-  X: 0 | 1;
+  q: number;
+  z: number;
+  X: number;
 }
+const inFlight = (k: number, t: number) => 1 + 3 * k + t;
+const kOf = (g: number) => ((g - 1) / 3) | 0;
+const tOf = (g: number) => (g - 1) % 3;
 
-/** Messages, as tuples (the multiset is sorted in the canonical state). Shard indices are numbers. */
-type Msg =
-  | ["b0", number, number, 0 | 1] // dirRegister(shard, epoch, forward)
-  | ["b1", number, number]
-  | ["gm", number, number] // registerShard
-  | ["rt"] // dirOccupy, b0 → root
-  | ["b0r", "ok" | "na" | "f"] // the root's answer to b0
-  | ["S", number, number, "ok" | "mm" | "f" | "B" | "G"] // an answer to a shard (B: buckets-mode ack, G: global-mode ack)
-  | ["gmr", number, number, "ok" | "f"]; // b0's answer to a forward
+// Messages, two bytes each when encoded: type << 6 | shard << 5 | epoch << 3 | payload (the multiset is sorted).
+const M_B0 = 0; // dirRegister(shard, epoch); payload: forward
+const M_B1 = 1;
+const M_GM = 2; // registerShard
+const M_RT = 3; // dirOccupy, b0 → root
+const M_B0R = 4; // the root's answer to b0; payload: 0 ok, 1 not adopted, 2 failed
+const M_S = 5; // an answer to a shard; payload: 0 ok, 1 misrouted, 2 failed, 3 buckets-mode ack, 4 global-mode ack
+const M_GMR = 6; // b0's answer to a forward; payload: 0 ok, 1 failed
+const TYPE = ["b0", "b1", "gm", "rt", "b0r", "S", "gmr"] as const;
+const S_ANS = ["ok", "mm", "f", "B", "G"] as const;
+const B0R_ANS = ["ok", "na", "f"] as const;
+const msg = (type: number, i: number, e: number, payload: number) => (type << 6) | (i << 5) | (e << 3) | payload;
+const mType = (m: number) => m >>> 6;
+const mShard = (m: number) => (m >>> 5) & 1;
+const mEpoch = (m: number) => (m >>> 3) & 3;
+const mPay = (m: number) => m & 7;
+const shardMsg = (t: number) => t !== M_RT && t !== M_B0R;
+/** b0's waiting calls (shard << 3 | epoch << 1 | forward) and `global:main`'s awaited forwards (shard << 2 | epoch). */
+const wait = (i: number, e: number, fwd: number) => (i << 3) | (e << 1) | fwd;
+const wShard = (w: number) => w >>> 3;
+const wEpoch = (w: number) => (w >>> 1) & 3;
+const fwdWait = (i: number, e: number) => (i << 2) | e;
+const qShard = (q: number) => q >>> 2;
+const qEpoch = (q: number) => q & 3;
 
 interface State {
-  sec: Secret;
-  /** The version change happened. */
-  v: 0 | 1;
+  /** The version change happened (the secret is then absent). */
+  v: number;
   /** Crashes used. */
-  f: 0 | 1;
+  f: number;
   /** The schema has `.e2ee()` tables (initial choice). */
-  e2: 0 | 1;
+  e2: number;
   /** The root adopted the layout (initial choice; `adopt` is a progress step). */
-  ra: 0 | 1;
+  ra: number;
   S: Shard[];
   /** b0: rows (bit per shard), the (shards, kind) pair held, a `dirOccupy` in flight, the waiting calls. */
-  b0: { rows: number; k: 0 | 1; o: 0 | 1; w: Array<[number, number, 0 | 1]> };
+  b0: { rows: number; k: number; o: number; w: number[] };
   /** `global:main`: legacy rows (bit per shard) and the forwards it awaits. */
-  gm: { leg: number; q: Array<[number, number]> };
-  M: Msg[];
+  gm: { leg: number; q: number[] };
+  M: number[];
 }
 
-const clone = (s: State): State => JSON.parse(JSON.stringify(s)) as State;
-const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-const sortMsgs = (m: Msg[]) => m.map((x) => JSON.stringify(x)).sort(cmp).map((x) => JSON.parse(x) as Msg);
+const cloneShard = (s: Shard): Shard => ({ L: s.L, R: s.R, B: s.B, E: s.E, A: s.A, g: s.g, e: s.e, m: s.m, a: s.a, n: s.n, h: s.h, q: s.q, z: s.z, X: s.X });
+const clone = (s: State): State => ({ v: s.v, f: s.f, e2: s.e2, ra: s.ra, S: s.S.map(cloneShard), b0: { rows: s.b0.rows, k: s.b0.k, o: s.b0.o, w: [...s.b0.w] }, gm: { leg: s.gm.leg, q: [...s.gm.q] }, M: [...s.M] });
+const removeOne = (a: number[], x: number) => a.splice(a.indexOf(x), 1);
+const byNumber = (x: number, y: number) => x - y;
 
 export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A1aBug> = new Set()): Model<State> {
   const K = bounds.shards;
+  if (bounds.maxBackoff > 3) throw new Error("A1a encodes backoff levels 0..3");
+  const secret = (st: State): Secret => (st.v ? "absent" : sc.secret);
   /** `buckets` layout knowledge (§5): the secret, or a persisted `dir_layout`. */
-  const buckets = (st: State, sh: Shard) => st.sec !== "absent" || sh.L === 1;
+  const buckets = (st: State, sh: Shard) => secret(st) !== "absent" || sh.L === 1;
   const gated = (st: State, sh: Shard) => (buckets(st, sh) ? (bugs.has(1) ? st.e2 === 1 : true) : st.e2 === 1);
   /** The spec's gate (§5), independent of any bug: the commit needs a row. */
   const needsRow = (st: State, sh: Shard) => buckets(st, sh) || st.e2 === 1;
   const open = (st: State, sh: Shard) => (buckets(st, sh) ? sh.R !== 0 : (sh.R & 2) !== 0);
   /** §4.2: the secret's bucket (another layout routes to b1), the persisted layout's, or the forward. */
-  const route = (st: State, sh: Shard): Target => (st.sec === "ours" ? "b0" : st.sec === "other" ? "b1" : sh.L ? "b0" : "gm");
-  const send = (st: State, i: number, e: number, t: Target) => st.M.push(t === "b0" ? ["b0", i, e, 0] : t === "b1" ? ["b1", i, e] : ["gm", i, e]);
+  const route = (st: State, sh: Shard): number => (secret(st) === "ours" ? T_B0 : secret(st) === "other" ? T_B1 : sh.L ? T_B0 : T_GM);
+  const send = (st: State, i: number, e: number, t: number) => st.M.push(msg(t === T_B0 ? M_B0 : t === T_B1 ? M_B1 : M_GM, i, e, 0));
   /** The failure state applies (`buckets` only: `global` keeps today's gate). */
   const failing = (st: State, sh: Shard) => buckets(st, sh) && sh.B > 0;
+  /** Shard `i`'s calls in flight or waiting anywhere (of instance `e`, or any): messages, b0's waiting calls, awaited forwards. */
+  const callsOf = (st: State, i: number, e?: number) =>
+    st.M.filter((m) => shardMsg(mType(m)) && mShard(m) === i && (e === undefined || mEpoch(m) === e)).length +
+    st.b0.w.filter((w) => wShard(w) === i && (e === undefined || wEpoch(w) === e)).length +
+    st.gm.q.filter((q) => qShard(q) === i && (e === undefined || qEpoch(q) === e)).length;
+
+  /** A final rejection of what is held (the W1 ghost is set by the step itself whenever the layout is `buckets`). */
+  function reject(st: State, sh: Shard): void {
+    sh.m = "x";
+    if (buckets(st, sh)) sh.X = 1;
+  }
+  /** Closes the held socket with 1013 (the BB3 ghost: only at a period's end). */
+  function closeHeld(sh: Shard): void {
+    if (!sh.E) sh.z = 1;
+    sh.m = "r";
+  }
 
   function crashShard(st: State, i: number): void {
     const sh = st.S[i]!;
-    sh.e = (sh.e ^ 1) as 0 | 1;
-    sh.g = null;
-    sh.a = 0;
+    sh.e++;
+    sh.g = 0;
     if (sh.m === "h") sh.m = "r"; // a crash closes the socket: the client resends after reconnecting
+    // The boot (D-23): a recorded period attempt with no answer is that period's failure, recorded with the next period.
+    if (sh.A) {
+      sh.A = 0;
+      if (!bugs.has("16-crash") && failing(st, sh)) {
+        sh.B = Math.min(sh.B + 1, bounds.maxBackoff);
+        sh.E = 0;
+        sh.a = 0;
+      }
+    }
   }
   function crashB0(st: State): void {
-    for (const [s, e, fwd] of st.b0.w) st.M.push(fwd ? ["gmr", s, e, "f"] : ["S", s, e, "f"]);
+    for (const w of st.b0.w) st.M.push(w & 1 ? msg(M_GMR, wShard(w), wEpoch(w), 1) : msg(M_S, wShard(w), wEpoch(w), 2));
     st.b0.w = [];
     st.b0.o = 0;
-    st.M = st.M.filter((m) => m[0] !== "rt" && m[0] !== "b0r");
+    st.M = st.M.filter((m) => mType(m) !== M_RT && mType(m) !== M_B0R);
   }
   function crashGm(st: State): void {
-    for (const [s, e] of st.gm.q) st.M.push(["S", s, e, "f"]);
+    for (const q of st.gm.q) st.M.push(msg(M_S, qShard(q), qEpoch(q), 2));
     st.gm.q = [];
   }
 
   /** A shard's registration attempt failed (after any forward). */
   function failed(st: State, i: number): void {
     const sh = st.S[i]!;
-    const k = sh.g![0];
-    sh.g = null;
+    const k = kOf(sh.g);
+    sh.g = 0;
     if (k >= 1 && k < 3) {
       // The next in-shard attempt (backoff 50, 200 ms: a retry is progress, the failure was the fault).
-      sh.g = [k + 1, route(st, sh)];
-      send(st, i, sh.e, route(st, sh));
+      const t = route(st, sh);
+      sh.g = inFlight(k + 1, t);
+      send(st, i, sh.e, t);
       return;
     }
     if (!buckets(st, sh)) {
-      if (sh.m === "h") sh.m = "x"; // `global`: today's final `mres` `Unavailable` (K2)
+      if (sh.m === "h") reject(st, sh); // `global`: today's final `mres` `Unavailable` (K2)
       return;
     }
-    if (k === 0 && sh.m === "h") {
-      if (!sh.E) sh.z = 1;
-      sh.m = "r"; // 1013 at the period's end; the client resends
-    }
-    if (k === 3 && sh.m === "h" && bugs.has(2)) {
-      sh.m = "x";
-      sh.X = 1;
+    if (k === 0 && sh.m === "h" && !bugs.has("i12")) closeHeld(sh); // 1013 at the period's end; the client resends
+    if (k === 3 && sh.m === "h") {
+      if (bugs.has(2)) reject(st, sh);
+      else if (bugs.has("bb3")) closeHeld(sh);
     }
     sh.B = sh.B === 0 ? 1 : Math.min(sh.B + 1, bounds.maxBackoff);
     sh.E = 0;
+    sh.A = 0;
     sh.a = 0;
   }
   function succeeded(st: State, i: number, bit: number, layout: boolean): void {
     const sh = st.S[i]!;
-    sh.g = null;
+    sh.g = 0;
     sh.R |= bit;
     if (layout) sh.L = 1;
     sh.B = 0;
     sh.E = 0;
+    sh.A = 0;
     sh.a = 0;
     if (sh.m === "h") {
       sh.m = "c";
@@ -185,20 +288,25 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
     }
   }
 
+  const label = (m: number) => {
+    const t = mType(m);
+    if (t === M_RT) return "rt";
+    if (t === M_B0R) return `b0r:${B0R_ANS[mPay(m)]}`;
+    const pay = t === M_S ? S_ANS[mPay(m)] : t === M_GMR ? (mPay(m) ? "f" : "ok") : String(mPay(m));
+    return `${TYPE[t]}#${mShard(m)}:e${mEpoch(m)}:${pay}`;
+  };
+
   function steps(s0: State): Step<State>[] {
     const out: Step<State>[] = [];
     const seen = new Set<string>();
-    const add = (label: string, actor: string, chans: string[], kind: "progress" | "fault", f: (st: State) => void) => {
-      if (seen.has(label)) return;
-      seen.add(label);
+    const add = (lbl: string, actor: string, chans: string[], kind: "progress" | "fault", f: (st: State) => void) => {
+      if (seen.has(lbl)) return;
+      seen.add(lbl);
       const st = clone(s0);
       f(st);
-      out.push({ label, actor, chans, kind, next: st });
+      out.push({ label: lbl, actor, chans, kind, next: st });
     };
-    const takeMsg = (st: State, m: Msg) => {
-      const j = st.M.findIndex((x) => JSON.stringify(x) === JSON.stringify(m));
-      st.M.splice(j, 1);
-    };
+    const shardChans = s0.S.map((_, i) => `S#${i}`);
 
     s0.S.forEach((sh, i) => {
       const A = `S#${i}`;
@@ -215,17 +323,20 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
           }
         });
       }
-      // The attempt step: any trigger, sharing the one registration in flight (BB2).
-      const mayCall = !failing(s0, sh) || sh.E === 1 || bugs.has(16);
-      if (sh.g === null && sh.R === 0 && mayCall) {
+      // The attempt step: any trigger, sharing the one registration in flight (BB2); in a period, only once it ended
+      // and only if its attempt is not recorded yet (D-23). With `oneCall` (a stated F reduction), only when no call of
+      // this shard, an older instance's included, is still in flight or waiting.
+      const mayCall = !failing(s0, sh) || (sh.E === 1 && sh.A === 0) || (bugs.has(16) && sh.A === 0);
+      if (sh.g === 0 && sh.R === 0 && mayCall && (!bounds.oneCall || callsOf(s0, i) === 0)) {
         const t = route(s0, sh);
-        add(`${A}:attempt`, A, [A, t], "progress", (st) => {
+        add(`${A}:attempt`, A, [A, TARGET[t]!], "progress", (st) => {
           const x = st.S[i]!;
           if (failing(st, x)) {
             if (!x.E) x.q = 1;
             x.a++;
-            x.g = [0, t];
-          } else x.g = [1, t];
+            x.A = 1; // persisted with the send (D-23)
+            x.g = inFlight(0, t);
+          } else x.g = inFlight(1, t);
           send(st, i, x.e, t);
         });
       }
@@ -247,96 +358,98 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
     });
 
     for (const m of s0.M) {
-      const label = JSON.stringify(m).replace(/^\["([a-z0-9]+)",(\d)/i, (_, a: string, d: string) => `["${a}",#${d}`);
-      switch (m[0]) {
-        case "S": {
-          const [, i, e, ans] = m;
+      const t = mType(m);
+      const i = mShard(m);
+      const e = mEpoch(m);
+      const pay = mPay(m);
+      const lbl = label(m);
+      switch (t) {
+        case M_S: {
           const A = `S#${i}`;
-          add(`${A}:recv ${label}`, A, [A], "progress", (st) => {
-            takeMsg(st, m);
+          // A failure answer may send the next in-shard attempt (b0, b1 or the forward); a misroute sends the forward.
+          add(`${A}:recv ${lbl}`, A, [A, "b0", "b1", "gm"], "progress", (st) => {
+            removeOne(st.M, m);
             const x = st.S[i]!;
-            if (x.e !== e || x.g === null) return; // an answer to an earlier instance
+            if (x.e !== e || x.g === 0) return; // an answer to an earlier instance
+            const ans = S_ANS[pay]!;
             if (ans === "ok" || ans === "B") succeeded(st, i, 1, true);
             else if (ans === "G") succeeded(st, i, 2, false);
             else if (ans === "mm") {
-              x.g = [x.g[0], "gm"];
-              send(st, i, x.e, "gm");
+              x.g = inFlight(kOf(x.g), T_GM);
+              send(st, i, x.e, T_GM);
             } else failed(st, i);
           });
           break;
         }
-        case "b0": {
-          const [, i, e, fwd] = m;
-          const reply = fwd ? "gm" : `S#${i}`;
-          add(`b0:recv ${label}`, "b0", ["b0", reply, "rt"], "progress", (st) => {
-            takeMsg(st, m);
+        case M_B0: {
+          const reply = pay ? "gm" : `S#${i}`;
+          add(`b0:recv ${lbl}`, "b0", ["b0", reply, "rt"], "progress", (st) => {
+            removeOne(st.M, m);
             if (st.b0.k) {
               st.b0.rows |= 1 << i;
-              st.M.push(fwd ? ["gmr", i, e, "ok"] : ["S", i, e, "ok"]);
+              st.M.push(pay ? msg(M_GMR, i, e, 0) : msg(M_S, i, e, 0));
               return;
             }
-            st.b0.w.push([i, e, fwd]);
+            st.b0.w.push(wait(i, e, pay));
             if (!st.b0.o) {
               st.b0.o = 1;
-              st.M.push(["rt"]);
+              st.M.push(msg(M_RT, 0, 0, 0));
             }
           });
-          add(`b0:unavailable ${label}`, "b0", ["b0", reply], "fault", (st) => {
-            takeMsg(st, m);
-            st.M.push(fwd ? ["gmr", i, e, "f"] : ["S", i, e, "f"]);
+          add(`b0:unavailable ${lbl}`, "b0", ["b0", reply], "fault", (st) => {
+            removeOne(st.M, m);
+            st.M.push(pay ? msg(M_GMR, i, e, 1) : msg(M_S, i, e, 2));
           });
           break;
         }
-        case "b0r": {
-          const [, ans] = m;
-          add(`b0:root answer ${ans}`, "b0", ["b0", ...s0.b0.w.map(([i, , fwd]) => (fwd ? "gm" : `S#${i}`))], "progress", (st) => {
-            takeMsg(st, m);
+        case M_B0R: {
+          const ans = B0R_ANS[pay]!;
+          add(`b0:root answer ${ans}`, "b0", ["b0", ...s0.b0.w.map((w) => (w & 1 ? "gm" : `S#${wShard(w)}`))], "progress", (st) => {
+            removeOne(st.M, m);
             st.b0.o = 0;
             if (ans === "ok") st.b0.k = 1;
-            for (const [i, e, fwd] of st.b0.w) {
-              if (ans === "ok") st.b0.rows |= 1 << i;
-              const r = ans === "ok" ? "ok" : "f";
-              st.M.push(fwd ? ["gmr", i, e, r] : ["S", i, e, r]);
+            for (const w of st.b0.w) {
+              const [wi, we, fwd] = [wShard(w), wEpoch(w), w & 1];
+              if (ans === "ok") st.b0.rows |= 1 << wi;
+              st.M.push(fwd ? msg(M_GMR, wi, we, ans === "ok" ? 0 : 1) : msg(M_S, wi, we, ans === "ok" ? 0 : 2));
             }
             st.b0.w = [];
           });
           break;
         }
-        case "rt": {
-          if (s0.ra) add("root:answer ok", "root", ["rt", "b0"], "progress", (st) => (takeMsg(st, m), st.M.push(["b0r", "ok"])));
-          else add("root:answer not adopted", "root", ["rt", "b0"], "fault", (st) => (takeMsg(st, m), st.M.push(["b0r", "na"])));
-          add("root:unavailable", "root", ["rt", "b0"], "fault", (st) => (takeMsg(st, m), st.M.push(["b0r", "f"])));
+        case M_RT: {
+          const answer = (a: number) => (st: State) => (removeOne(st.M, m), st.M.push(msg(M_B0R, 0, 0, a)));
+          if (s0.ra) add("root:answer ok", "root", ["rt", "b0"], "progress", answer(0));
+          else add("root:answer not adopted", "root", ["rt", "b0"], "fault", answer(1));
+          add("root:unavailable", "root", ["rt", "b0"], "fault", answer(2));
           break;
         }
-        case "b1": {
-          const [, i, e] = m;
-          add(`b1:recv ${label}`, "b1", ["b1", `S#${i}`], "progress", (st) => (takeMsg(st, m), st.M.push(["S", i, e, "mm"])));
+        case M_B1: {
+          add(`b1:recv ${lbl}`, "b1", ["b1", `S#${i}`], "progress", (st) => (removeOne(st.M, m), st.M.push(msg(M_S, i, e, 1))));
           break;
         }
-        case "gm": {
-          const [, i, e] = m;
-          add(`gm:recv ${label}`, "gm", ["gm", "b0", `S#${i}`], "progress", (st) => {
-            takeMsg(st, m);
+        case M_GM: {
+          add(`gm:recv ${lbl}`, "gm", ["gm", "b0", `S#${i}`], "progress", (st) => {
+            removeOne(st.M, m);
             if (sc.globalMain === "old") {
               st.gm.leg |= 1 << i;
-              st.M.push(["S", i, e, "G"]);
+              st.M.push(msg(M_S, i, e, 4));
             } else {
-              st.gm.q.push([i, e]);
-              st.M.push(["b0", i, e, 1]);
+              st.gm.q.push(fwdWait(i, e));
+              st.M.push(msg(M_B0, i, e, 1));
             }
           });
-          add(`gm:unavailable ${label}`, "gm", ["gm", `S#${i}`], "fault", (st) => (takeMsg(st, m), st.M.push(["S", i, e, "f"])));
+          add(`gm:unavailable ${lbl}`, "gm", ["gm", `S#${i}`], "fault", (st) => (removeOne(st.M, m), st.M.push(msg(M_S, i, e, 2))));
           break;
         }
-        case "gmr": {
-          const [, i, e, ans] = m;
-          add(`gm:recv ${label}`, "gm", ["gm", `S#${i}`], "progress", (st) => {
-            takeMsg(st, m);
-            const j = st.gm.q.findIndex(([a, b]) => a === i && b === e);
+        case M_GMR: {
+          add(`gm:recv ${lbl}`, "gm", ["gm", `S#${i}`], "progress", (st) => {
+            removeOne(st.M, m);
+            const j = st.gm.q.indexOf(fwdWait(i, e));
             if (j < 0) return; // a forward of an earlier instance of global:main
             st.gm.q.splice(j, 1);
-            if (ans === "ok") st.gm.leg |= 1 << i; // V12: the legacy row before the ack
-            st.M.push(["S", i, e, ans === "ok" ? "B" : "f"]);
+            if (pay === 0) st.gm.leg |= 1 << i; // V12: the legacy row before the ack
+            st.M.push(msg(M_S, i, e, pay === 0 ? 3 : 2));
           });
           break;
         }
@@ -345,13 +458,12 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
 
     if (!s0.ra) add("root:adopt", "root", ["rt"], "progress", (st) => (st.ra = 1));
     if (s0.f === 0) {
-      add("b0:crash", "b0", ["b0", "rt", "gm", ...s0.S.map((_, i) => `S#${i}`), "faults"], "fault", (st) => ((st.f = 1), crashB0(st)));
-      add("gm:crash", "gm", ["gm", ...s0.S.map((_, i) => `S#${i}`), "faults"], "fault", (st) => ((st.f = 1), crashGm(st)));
+      add("b0:crash", "b0", ["b0", "rt", "gm", ...shardChans, "faults"], "fault", (st) => ((st.f = 1), crashB0(st)));
+      add("gm:crash", "gm", ["gm", ...shardChans, "faults"], "fault", (st) => ((st.f = 1), crashGm(st)));
     }
     if (sc.version === "rollback" && s0.v === 0) {
       add("env:rollback", "env", ["*"], "fault", (st) => {
         st.v = 1;
-        st.sec = "absent";
         st.S.forEach((_, i) => crashShard(st, i));
         crashB0(st);
         crashGm(st);
@@ -360,47 +472,124 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
     return out;
   }
 
-  /** Renames shard indices (messages, rows, waiting calls) by `perm` (old index → new index). */
-  function permute(s: State, perm: number[]): State {
-    const st = clone(s);
+  // ---------------------------------------------------------------------------------------------- the encoding
+
+  const SHARD_BYTES = 3;
+  /** The state as bytes with shard indices renamed by `perm` (old index → new index). */
+  function encode(s: State, perm: readonly number[]): Uint8Array {
+    const nw = s.b0.w.length;
+    const nq = s.gm.q.length;
+    const nm = s.M.length;
+    const out = new Uint8Array(2 + K * SHARD_BYTES + 3 + nw + nq + 2 * nm);
     const bits = (x: number) => perm.reduce((acc, to, from) => acc | (x & (1 << from) ? 1 << to : 0), 0);
-    const S: Shard[] = new Array(K);
-    st.S.forEach((sh, i) => (S[perm[i]!] = sh));
-    st.S = S;
-    st.b0.rows = bits(s.b0.rows);
-    st.gm.leg = bits(s.gm.leg);
-    st.b0.w = s.b0.w.map(([i, e, f]) => [perm[i]!, e, f] as [number, number, 0 | 1]).sort((a, b) => cmp(JSON.stringify(a), JSON.stringify(b)));
-    st.gm.q = s.gm.q.map(([i, e]) => [perm[i]!, e] as [number, number]).sort((a, b) => cmp(JSON.stringify(a), JSON.stringify(b)));
-    st.M = sortMsgs(s.M.map((m) => (typeof m[1] === "number" ? ([m[0], perm[m[1]]!, ...m.slice(2)] as unknown as Msg) : m)));
-    return st;
+    out[0] = s.v | (s.f << 1) | (s.e2 << 2) | (s.ra << 3) | (s.b0.k << 4) | (s.b0.o << 5);
+    out[1] = bits(s.b0.rows) | (bits(s.gm.leg) << 2);
+    let at = 2;
+    for (let j = 0; j < K; j++) {
+      const sh = s.S[perm.indexOf(j)]!;
+      out[at++] = sh.L | (sh.R << 1) | (sh.E << 3) | (sh.A << 4) | (sh.e << 5) | (sh.n << 7);
+      out[at++] = sh.B | (MUTS.indexOf(sh.m) << 2) | (sh.q << 5) | (sh.z << 6) | (sh.X << 7);
+      out[at++] = Math.min(sh.a, 3) | (Math.min(sh.h, 3) << 2) | (sh.g << 4);
+    }
+    const list = (xs: number[], shift: number) => {
+      out[at++] = xs.length;
+      const r = xs.map((x) => ((x & ~(1 << shift)) | (perm[(x >>> shift) & 1]! << shift)) >>> 0).sort(byNumber);
+      for (const x of r) out[at++] = x;
+    };
+    list(s.b0.w, 3);
+    list(s.gm.q, 2);
+    out[at++] = nm;
+    const ms = s.M.map((m) => (shardMsg(mType(m)) ? (m & ~(1 << 5)) | (perm[mShard(m)]! << 5) : m)).sort(byNumber);
+    for (const m of ms) {
+      out[at++] = m >>> 8;
+      out[at++] = m & 255;
+    }
+    return out;
+  }
+  function decode(b: Uint8Array): State {
+    let at = 2;
+    const S: Shard[] = [];
+    for (let j = 0; j < K; j++) {
+      const [x, y, z] = [b[at]!, b[at + 1]!, b[at + 2]!];
+      at += SHARD_BYTES;
+      S.push({ L: x & 1, R: (x >>> 1) & 3, E: (x >>> 3) & 1, A: (x >>> 4) & 1, e: (x >>> 5) & 3, n: (x >>> 7) & 1, B: y & 3, m: MUTS[(y >>> 2) & 7]!, q: (y >>> 5) & 1, z: (y >>> 6) & 1, X: (y >>> 7) & 1, a: z & 3, h: (z >>> 2) & 3, g: z >>> 4 });
+    }
+    const list = () => {
+      const n = b[at++]!;
+      const r = Array.from(b.subarray(at, at + n));
+      at += n;
+      return r;
+    };
+    const w = list();
+    const q = list();
+    const nm = b[at++]!;
+    const M: number[] = [];
+    for (let j = 0; j < nm; j++, at += 2) M.push((b[at]! << 8) | b[at + 1]!);
+    return { v: b[0]! & 1, f: (b[0]! >>> 1) & 1, e2: (b[0]! >>> 2) & 1, ra: (b[0]! >>> 3) & 1, S, b0: { rows: b[1]! & 3, k: (b[0]! >>> 4) & 1, o: (b[0]! >>> 5) & 1, w }, gm: { leg: (b[1]! >>> 2) & 3, q }, M };
   }
   const perms = K === 1 ? [[0]] : [
     [0, 1],
     [1, 0],
   ];
+  const identity = (l: string) => l;
+  const lt = (x: Uint8Array, y: Uint8Array) => {
+    for (let i = 0; i < x.length && i < y.length; i++) if (x[i] !== y[i]) return x[i]! < y[i]!;
+    return x.length < y.length;
+  };
+
+  // ---------------------------------------------------------------------------------------------- the vector
+
+  const mb = bounds.maxBackoff + 1;
+  /** One shard's persisted and in-memory fields: L 2 × R 4 × B × E 2 × A 2 × in flight 13 × epoch 3 × mutation 5. */
+  const local = 2 * 4 * mb * 2 * 2 * 13 * 3 * 5;
+  /** Ghosts a, n, h ∈ 0..1 (more is a violation, which ends the run); q, z, X are 0 in every state kept. */
+  const ghosts = 2 * 2 * 2;
+  /**
+   * One shard's calls in flight or waiting, per instance (epoch): ≤ 3 (enforced) of its 14 positions (messages b0 2,
+   * b1 1, gm 1, answers 5, forward answers 2; b0's waiting calls 2; an awaited forward 1), as a multiset. Derivation:
+   * an instance has one live chain, which holds ≤ 2 entries (a forward: `global:main`'s awaited entry and its b0 leg),
+   * plus ≤ 1 orphan (a crash of `global:main` answers the shard while the forward's b0 leg still drains, and the shard's
+   * next attempt starts a new chain beside it). Three instances (epochs 0..2).
+   */
+  const PER_EPOCH = 3;
+  const POSITIONS = 14;
+  const multisets = (n: number, k: number) => {
+    let total = 0;
+    for (let j = 0, c = 1; j <= k; j++, c = (c * (n + j - 1)) / j) total += j === 0 ? 1 : c;
+    return total;
+  };
+  const calls = multisets(POSITIONS, PER_EPOCH) ** 3;
+  const perShard = local * ghosts * calls;
 
   return {
-    name: `A1a(${sc.secret}, global:main ${sc.globalMain}, version ${sc.version}, ${sc.fault}; ${K} shard${K > 1 ? "s" : ""}, backoff ≤ ${bounds.maxBackoff})`,
+    name: `A1a(${sc.secret}, global:main ${sc.globalMain}, version ${sc.version}, ${sc.fault}; ${K} shard${K > 1 ? "s" : ""}, backoff ≤ ${bounds.maxBackoff}${bounds.oneCall ? ", one call per shard" : ""})`,
     initial() {
       const out: State[] = [];
-      for (const e2 of [0, 1] as const)
-        for (const ra of [0, 1] as const) {
-          const sh: Shard = { L: 0, R: 0, B: 0, E: 0, g: null, e: 0, m: "p", a: 0, n: 0, h: 0, q: 0, z: 0, X: 0 };
-          out.push({ sec: sc.secret, v: 0, f: 0, e2, ra, S: Array.from({ length: K }, () => ({ ...sh })), b0: { rows: 0, k: 0, o: 0, w: [] }, gm: { leg: 0, q: [] }, M: [] });
+      for (const e2 of [0, 1])
+        for (const ra of [0, 1]) {
+          const sh: Shard = { L: 0, R: 0, B: 0, E: 0, A: 0, g: 0, e: 0, m: "p", a: 0, n: 0, h: 0, q: 0, z: 0, X: 0 };
+          out.push({ v: 0, f: 0, e2, ra, S: Array.from({ length: K }, () => ({ ...sh })), b0: { rows: 0, k: 0, o: 0, w: [] }, gm: { leg: 0, q: [] }, M: [] });
         }
       return out;
     },
     steps,
     canonical(s) {
-      let best: { key: string; perm: number[] } | null = null;
-      for (const p of perms) {
-        const key = JSON.stringify(permute(s, p));
-        if (!best || key < best.key) best = { key, perm: p };
+      let best = encode(s, perms[0]!);
+      let perm = perms[0]!;
+      for (const p of perms.slice(1)) {
+        const b = encode(s, p);
+        if (lt(b, best)) [best, perm] = [b, p];
       }
-      const perm = best!.perm;
-      return { key: best!.key, rename: (label) => label.replace(/#(\d)/g, (_, d: string) => `#${perm[Number(d)]}`) };
+      const moved = perm.some((to, from) => to !== from);
+      return { bytes: best, rename: moved ? (l) => l.replace(/#(\d)/g, (_, d: string) => `#${perm[Number(d)]}`) : identity };
     },
-    parse: (key) => JSON.parse(key) as State,
+    decode,
+    show(s) {
+      const sh = s.S.map((x, i) => `S${i}{L${x.L} R${x.R} B${x.B} E${x.E} A${x.A} g${x.g ? `${kOf(x.g)}${TARGET[tOf(x.g)]}` : "-"} e${x.e} m:${x.m} a${x.a} n${x.n} h${x.h}${x.q ? " q" : ""}${x.z ? " z" : ""}${x.X ? " X" : ""}}`);
+      const w = s.b0.w.map((x) => `${wShard(x)}e${wEpoch(x)}${x & 1 ? "f" : ""}`);
+      const q = s.gm.q.map((x) => `${qShard(x)}e${qEpoch(x)}`);
+      return `${secret(s)} v${s.v} f${s.f} e2${s.e2} ra${s.ra} ${sh.join(" ")} b0{rows${s.b0.rows} k${s.b0.k} o${s.b0.o} w[${w}]} gm{leg${s.gm.leg} q[${q}]} M[${s.M.map(label).join(" ")}]`;
+    },
     invariant(s) {
       for (const [i, sh] of s.S.entries()) {
         if (sh.X) return `W1: S${i}'s held mutation was rejected in the buckets layout (a gate failure answered with a final result)`;
@@ -412,27 +601,29 @@ export function a1aModel(sc: A1aScenario, bounds: A1aBounds, bugs: ReadonlySet<A
       }
       return null;
     },
+    outside(s) {
+      for (const [i, sh] of s.S.entries()) {
+        if (sh.B > bounds.maxBackoff || sh.a > 1 || sh.h > 1 || sh.e > 2) return `S${i}'s backoff, epoch or ghosts`;
+        for (let e = 0; e < 3; e++) {
+          const c = callsOf(s, i, e);
+          if (c > PER_EPOCH) return `S${i}'s instance ${e} has ${c} calls in flight or waiting`;
+        }
+      }
+      const root = s.M.filter((m) => mType(m) === M_RT || mType(m) === M_B0R).length;
+      return root > 1 ? `${root} root messages in flight` : null;
+    },
     goal: (s) => s.S.every((sh) => sh.R !== 0 && (sh.m === "c" || sh.m === "x")),
     vector: [
-      ...Array.from({ length: K }, (_, i) => [
-        [`S${i}.dir_layout`, 2],
-        [`S${i}.registered`, 4],
-        [`S${i}.backoff`, bounds.maxBackoff + 1],
-        [`S${i}.period_ended`, 2],
-        [`S${i}.in_flight`, 1 + 4 * 3],
-        [`S${i}.epoch`, 2],
-        [`S${i}.mutation`, 5],
-        [`S${i}.ghosts`, 3 * 2 * 3],
-      ] as Array<[string, number]>).flat(),
+      [K === 1 ? `S0 (local ${local} × ghosts ${ghosts} × calls ${calls})` : `S0, S1 symmetric: a multiset of 2 over local ${local} × ghosts ${ghosts} × calls ${calls}`, K === 1 ? perShard : (perShard * (perShard + 1)) / 2],
       ["b0.rows", 2 ** K],
       ["b0.pair_held", 2],
       ["b0.occupy_in_flight", 2],
-      ["b0.waiting", 3 ** (2 * K)],
-      ["global_main.legacy", 2 ** K],
-      ["global_main.forwards", 3 ** (2 * K)],
+      ["root channel (none / dirOccupy / answer ok, not adopted, failed)", 5],
       ["root.adopted", 2],
-      ["messages", 4 ** (3 * K)],
-      ["env.secret×version×crashes×e2ee", 2 * 2 * 2],
+      ["global_main.legacy", 2 ** K],
+      ["env.version (the secret follows)", 2],
+      ["env.crashes", 2],
+      ["env.e2ee", 2],
     ],
   };
 }
@@ -446,12 +637,15 @@ export function a1aSJobs(): A1aScenario[] {
   return out;
 }
 
-/** The F jobs: the scenario dimensions covered pairwise (6 rows; slice 4a1 adds the eviction rows). */
-export const A1A_F_JOBS: A1aScenario[] = [
-  { secret: "absent", globalMain: "new", version: "none", fault: "crash" },
-  { secret: "absent", globalMain: "old", version: "none", fault: "crash" },
-  { secret: "ours", globalMain: "new", version: "rollback", fault: "crash" },
-  { secret: "ours", globalMain: "old", version: "none", fault: "crash" },
-  { secret: "other", globalMain: "new", version: "none", fault: "crash" },
-  { secret: "other", globalMain: "old", version: "rollback", fault: "crash" },
+/**
+ * The F jobs: the scenario dimensions covered pairwise (6 rows; slice 4a1 adds the eviction rows), each with its bounds.
+ * Row 2 runs with `oneCall`, the stated reduction of the header (unreduced it passes 10⁸ states).
+ */
+export const A1A_F_JOBS: ReadonlyArray<{ scenario: A1aScenario; bounds: A1aBounds }> = [
+  { scenario: { secret: "absent", globalMain: "new", version: "none", fault: "crash" }, bounds: A1A_F },
+  { scenario: { secret: "absent", globalMain: "old", version: "none", fault: "crash" }, bounds: A1A_F },
+  { scenario: { secret: "ours", globalMain: "new", version: "rollback", fault: "crash" }, bounds: { ...A1A_F, oneCall: true } },
+  { scenario: { secret: "ours", globalMain: "old", version: "none", fault: "crash" }, bounds: A1A_F },
+  { scenario: { secret: "other", globalMain: "new", version: "none", fault: "crash" }, bounds: A1A_F },
+  { scenario: { secret: "other", globalMain: "old", version: "rollback", fault: "crash" }, bounds: A1A_F },
 ];
