@@ -305,7 +305,7 @@ warm-ups.
 - **Rows written break down as follows.**
   - About 3,400 in the Auth DO for the 201 sign-ups (users, accounts, sessions, journal; about 17 per sign-up).
   - About 6,800 for the first contact of 200 user shards.
-  - The rest for the 42,273 `sensitive` mutations (one small write each). The counters give under one row per mutation, but they are the unstable ones described under "JWT refresh".
+  - The remaining 35,800–39,800 rows (the measured total of 46,024–49,995 minus the two items above) belong to the 42,273 `sensitive` mutations, the only other step that writes. That is 0.85–0.94 rows per mutation, while each mutation writes at least one row. So these counters undercount by roughly 6–15 %: they are the unstable, sampled ones described under "JWT refresh". Read the total as a lower bound; at one row per mutation, the session wrote about 52,500 rows, which is still about $0.05.
 - **The refresh steps wrote nothing.** Refreshes only read (3 rows each), because the rate limiter is off.
 
 | Item | Measured | Price | Cost |
