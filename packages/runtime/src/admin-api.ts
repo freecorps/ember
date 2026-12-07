@@ -19,7 +19,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 20;
+export const ADMIN_API_LEVEL = 21;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -115,6 +115,9 @@ export const ADMIN_FEATURES = [
   // 10..12, metrics.ts, PLAN D16); points of an older runtime have no such doubles, which read as 0, so the dashboard
   // shows its "Singleton RPCs / 1k ops" only for a runtime that lists this ("not reported" otherwise)
   "metrics/singletons",
+  // level 21 (#217): the auth key material's state (`ember keys status`): `{ grantKey, wrappedUnder }`; `keys/rotate`
+  // also answers `wrappedUnder`
+  "auth/status",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -1029,6 +1032,21 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
   if (p === "/api/_ember/replicas" || p === "/api/_ember/replicas/resync") return replicasEndpoint(request, url, deps);
   if (!p.startsWith("/api/_ember/auth/")) return null;
   if (p === "/api/_ember/auth/revoke-sockets") return revokeSocketsEndpoint(request, deps);
+  if (p === "/api/_ember/auth/status") {
+    if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
+    const status = deps.config.auth?.status;
+    if (!status) {
+      // A local Auth DO from an older `@freecorps/ember-auth`: it has keys, but cannot report them.
+      if (deps.config.auth?.rotateKeys && !deps.config.auth.remote) return deps.error(501, "auth_status_unsupported", "this @freecorps/ember-auth does not report its key status: update it and redeploy");
+      return deps.error(404, "no_local_auth", noLocalAuth(deps.config, "no auth keys here"));
+    }
+    try {
+      const s = await status(deps.env);
+      return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder });
+    } catch (e) {
+      return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);
+    }
+  }
   const admin = deps.config.auth?.admin;
   if (!admin) return deps.error(404, "no_local_auth", noLocalAuth(deps.config, "no users here"));
   try {

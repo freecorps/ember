@@ -139,3 +139,35 @@ describe("GET /api/_ember/capabilities", () => {
     expect(((await users.json()) as { error: { code: string } }).error.code).toBe("no_local_auth");
   });
 });
+
+describe("GET /api/_ember/auth/status (#217)", () => {
+  const url = new URL("http://ember/api/_ember/auth/status");
+  const depsWith = (auth: unknown) =>
+    ({
+      config: { auth },
+      env: {},
+      json: (b: unknown, status = 200) => Response.json(b, { status }),
+      error: (status: number, code: string, message: string) => Response.json({ ok: false, error: { code, message } }, { status }),
+    }) as unknown as AdminDeps;
+  const get = async (auth: unknown, method = "GET") => {
+    const res = (await handleAdminApi(new Request(url, { method }), url, depsWith(auth)))!;
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+
+  it("answers the hook's key status; listed as the feature auth/status", async () => {
+    expect(ADMIN_FEATURES).toContain("auth/status");
+    const seen: unknown[] = [];
+    const auth = { verify: () => null, rotateKeys: async () => ({ keys: [] }), status: async (env: unknown) => (seen.push(env), { grantKey: "ok", wrappedUnder: 2, extra: "dropped" }) };
+    expect(await get(auth)).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 2 } });
+    expect(seen).toEqual([{}]);
+    expect((await get(auth, "POST")).status).toBe(405);
+    const failing = { ...auth, status: async () => Promise.reject(new Error("boom")) };
+    expect(await get(failing)).toEqual({ status: 500, body: { ok: false, error: { code: "AuthError", message: "boom" } } });
+  });
+
+  it("an older auth package (keys, no status): 501; no local Auth DO or remote auth: 404 no_local_auth", async () => {
+    expect(await get({ verify: () => null, rotateKeys: async () => ({ keys: [] }) })).toMatchObject({ status: 501, body: { error: { code: "auth_status_unsupported" } } });
+    expect(await get(undefined)).toMatchObject({ status: 404, body: { error: { code: "no_local_auth" } } });
+    expect(await get({ verify: () => null, remote: { from: "https://origin.test" } })).toMatchObject({ status: 404, body: { error: { code: "no_local_auth", message: expect.stringMatching(/^auth is handled by https:\/\/origin\.test/) } } });
+  });
+});

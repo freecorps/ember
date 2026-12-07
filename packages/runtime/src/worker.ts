@@ -682,7 +682,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             if (request.method !== "POST") return error(405, "method_not_allowed", "use POST");
             if (!config.auth?.rotateKeys) return error(404, "no_local_auth", noLocalAuth(config, "nothing to rotate"));
             const jwks = await config.auth.rotateKeys(env);
-            return json({ ok: true, kids: jwks.keys.map((k) => k.kid) });
+            // `wrappedUnder`: the CLI's confirmation before it deletes older auth secret generations (absent from an
+            // older auth package, which the CLI refuses to go on with).
+            return json({ ok: true, kids: jwks.keys.map((k) => k.kid), ...(typeof jwks.wrappedUnder === "number" ? { wrappedUnder: jwks.wrappedUnder } : {}) });
           }
           if (url.pathname === "/api/_ember/env/reveal") {
             // `ember env get NAME --reveal`: Worker secrets are write-only in the API, so the Worker reads its own
