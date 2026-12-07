@@ -96,12 +96,34 @@ async function buildCli(p: Pkg) {
   if (failed) throw failed.reason;
 }
 
+/**
+ * Test-only build-time constants (a Vitest `define`), folded to their shipped value in a package's dist/ so no app
+ * bundler `define` or global can turn them on in published code (#218: the bucketed catalog's slice-2 test flag,
+ * catalog §13, W24). Each source expression must appear exactly once, and no reference may remain after the fold.
+ */
+export const DIST_CONSTANTS: Record<string, Array<{ file: string; from: string; to: string; name: string }>> = {
+  "@freecorps/ember-runtime": [{ file: "dist/directory.js", from: 'typeof __EMBER_DIR_TEST__ === "boolean" && __EMBER_DIR_TEST__', to: "false", name: "__EMBER_DIR_TEST__" }],
+};
+
+export function foldDistConstants(p: Pkg) {
+  for (const c of DIST_CONSTANTS[p.name] ?? []) {
+    const file = join(p.dir, c.file);
+    const src = readFileSync(file, "utf8");
+    if (src.split(c.from).length !== 2) throw new Error(`${p.name}: ${c.file} must hold \`${c.from}\` exactly once (fold of ${c.name})`);
+    writeFileSync(file, src.replace(c.from, c.to));
+    for (const f of new Bun.Glob("dist/**/*.{js,d.ts,map}").scanSync({ cwd: p.dir })) {
+      if (readFileSync(join(p.dir, f), "utf8").includes(c.name)) throw new Error(`${p.name}: ${f} still references ${c.name} after the fold`);
+    }
+  }
+}
+
 async function buildOne(p: Pkg) {
   const t = performance.now();
   rmSync(join(p.dir, "dist"), { recursive: true, force: true });
   if (p.name === "@freecorps/ember-cli") await buildCli(p);
   else await tsc(p.dir);
   if (!existsSync(join(p.dir, "dist/index.js"))) throw new Error(`${p.name}: dist/index.js missing after build`);
+  foldDistConstants(p);
   console.log(`built ${p.name} (${Math.round(performance.now() - t)} ms)`);
 }
 
