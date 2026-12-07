@@ -99,6 +99,8 @@ export class LegacyCatalog {
   /** Freeze proposals queued or in flight (EE15: the only round trip a registration does not wait out). */
   private freezing = 0;
   private freezeRead = false;
+  /** The freeze read in flight, shared by every caller that needs it (§4.6 m9: each is refused if it fails). */
+  private freezeReading: Promise<boolean> | null = null;
   private backoff = 0;
 
   constructor(private readonly host: LegacyHost) {}
@@ -226,7 +228,7 @@ export class LegacyCatalog {
     const frozen = (): LegacyMirrorAnswer | null => (this.frozenAt === null ? null : { ok: true, state: "frozen", legacyFrozenAt: this.frozenAt });
     if (frozen()) return frozen()!;
     if (this.inflight) return unavailable("global:main's root-first commit is in flight; retry");
-    if (!this.freezeRead && !(await this.rootFirst({}))) return frozen() ?? unavailable("global:main cannot read the legacy freeze from the directory root; retry");
+    if (!this.freezeRead && !(await this.readFreeze())) return frozen() ?? unavailable("global:main cannot read the legacy freeze from the directory root; retry");
     if (frozen()) return frozen()!;
     if (this.inflight) return unavailable("global:main's root-first commit is in flight; retry");
     if (this.host.databaseSize() >= (dirTest.freezeBytes ?? LEGACY_FREEZE_BYTES)) {
@@ -245,12 +247,15 @@ export class LegacyCatalog {
     for (;;) {
       // A freeze sent and not yet acked (pending) may be recorded in the root: a known `unknown` (FF4).
       if (this.frozenAt !== null || this.freezing || this.pending().frozenAt !== undefined) return false;
-      if (this.inflight) {
+      // A freeze read in flight is everyone's: its failure refuses every caller waiting on it at once (R4), instead
+      // of each starting its own read behind the others.
+      const reading = this.freezeRead ? null : this.freezeReading;
+      if (!reading && this.inflight) {
         await this.inflight;
         continue;
       }
       if (!this.freezeRead) {
-        if (await this.rootFirst({})) continue;
+        if (await (reading ?? this.readFreeze())) continue;
         if (this.frozenAt !== null) return false;
         throw new EmberError("Unavailable", "ember: global:main cannot read the legacy freeze from the directory root; retry", { reason: "directory" } satisfies UnavailableData);
       }
@@ -260,6 +265,17 @@ export class LegacyCatalog {
       }
       return true;
     }
+  }
+
+  /** The freeze read (§4.6): one in flight at a time, joined by every caller that finds it so. */
+  private readFreeze(): Promise<boolean> {
+    if (this.freezeReading) return this.freezeReading;
+    const read = this.rootFirst({});
+    this.freezeReading = read;
+    void read.then(() => {
+      if (this.freezeReading === read) this.freezeReading = null;
+    });
+    return read;
   }
 
   /** Legacy rows in one transaction; the copy cursor follows them when it was at `max(rowid)` (§9.2). */

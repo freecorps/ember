@@ -492,6 +492,33 @@ describe("the registration's legacy write (V12, m9) and the bucket's alarm (I15)
     expect(await legacyRow(name!)).not.toBeNull();
   });
 
+  it("registrations waiting on a freeze read share it: its failure refuses them all after one root call (m9 kept)", async () => {
+    await evictDurableObject(gm()); // a new instance: the freeze is unread
+    type Counted = LegacyHost & { rootCalls?: number };
+    await runInDurableObject(gm(), (i: Shard) => {
+      const host = legacyOf(i).host as Counted;
+      host.rootCalls = 0;
+      host.dirLegacy = async () => {
+        host.rootCalls!++;
+        while (hold.on) await new Promise((res) => setTimeout(res, 5));
+        throw new Error("the directory root is unreachable");
+      };
+    });
+    // The read fails only once every registration waits on it: each forward's bucket acked (its row is there).
+    hold.on = true;
+    const ns = names("shared", 5);
+    const r = registering(ns);
+    for (let n = 0; n < 400 && (await Promise.all(ns.map(bucketRow))).some((x) => !x); n++) await new Promise((res) => setTimeout(res, 10));
+    await new Promise((res) => setTimeout(res, 50));
+    expect(r.done.size).toBe(0);
+    hold.on = false;
+    expect(await r.all).toEqual(ns.map(() => null));
+    expect(await runInDurableObject(gm(), (i: Shard) => (legacyOf(i).host as Counted).rootCalls)).toBe(1);
+    for (const n of ns) expect(await legacyRow(n), n).toBeNull();
+    await evictDurableObject(gm());
+    for (const n of ns) expect(await register(n), n).not.toBeNull();
+  });
+
   it("the bucket's real alarm drains its queue, also after a reset between the queued row and the arm", async () => {
     // Nothing else queued or armed in this bucket, so no platform alarm runs meanwhile.
     await drain(11);
