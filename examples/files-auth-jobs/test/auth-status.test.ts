@@ -4,8 +4,12 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
-const admin = (path: string, init: { method?: string; token?: string } = {}) =>
-  SELF.fetch(`http://localhost:8787/api/_ember/${path}`, { method: init.method ?? "GET", headers: { authorization: `Bearer ${init.token ?? "admin-secret"}` } });
+const admin = (path: string, init: { method?: string; token?: string; body?: string } = {}) =>
+  SELF.fetch(`http://localhost:8787/api/_ember/${path}`, {
+    method: init.method ?? "GET",
+    headers: { authorization: `Bearer ${init.token ?? "admin-secret"}`, ...(init.body === undefined ? {} : { "content-type": "application/json" }) },
+    ...(init.body === undefined ? {} : { body: init.body }),
+  });
 
 describe("auth key status (admin)", () => {
   it("is listed in capabilities, needs the admin token, and reports the key material", async () => {
@@ -25,5 +29,29 @@ describe("auth key status (admin)", () => {
     expect(status.status).toBe(200);
     // No grant key: Worker-side refresh is off, so nothing generated one.
     expect(await status.json()).toEqual({ ok: true, grantKey: "absent", wrappedUnder: 0 });
+  });
+
+  it("keys/rotate with a rotation id: applied once, a retry answers the recorded rotation; keys are the Auth DO's set", async () => {
+    type Rotated = { ok: boolean; kids: string[]; keys: Array<{ kid: string }>; wrappedUnder?: number; replayed?: boolean };
+    const rotate = async (body?: string) => {
+      const r = await admin("keys/rotate", { method: "POST", ...(body === undefined ? {} : { body }) });
+      return { status: r.status, body: (await r.json()) as Rotated };
+    };
+    const rotationId = `test-${crypto.randomUUID()}`;
+    const first = await rotate(JSON.stringify({ rotationId }));
+    expect(first.status).toBe(200);
+    expect(first.body.replayed).toBeUndefined();
+    expect(first.body.keys.map((k) => k.kid)).toEqual(first.body.kids);
+    const again = await rotate(JSON.stringify({ rotationId }));
+    expect(again.body).toEqual({ ...first.body, replayed: true });
+    // The dashboard's `{}` and an empty body rotate as before: one key each.
+    const plain = await rotate("{}");
+    expect(plain.body.kids).toHaveLength(first.body.kids.length + 1);
+    expect((await rotate()).body.kids).toHaveLength(first.body.kids.length + 2);
+    // A malformed id or body is refused before any rotation.
+    for (const bad of [JSON.stringify({ rotationId: "short" }), JSON.stringify({ rotationId: 42 }), JSON.stringify({ rotationId: "x".repeat(16) + "!" }), "{not json"]) {
+      expect((await rotate(bad)).status, bad).toBe(400);
+    }
+    expect((await rotate(JSON.stringify({ rotationId: `other-${crypto.randomUUID()}` }))).body.kids).toHaveLength(first.body.kids.length + 3);
   });
 });

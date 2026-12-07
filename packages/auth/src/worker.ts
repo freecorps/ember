@@ -33,12 +33,14 @@ import {
   type PasswordRule,
 } from "./password.ts";
 import {
+  allKids,
   GrantKeyUnreadable,
   jwksNames,
   keyStatus,
   loadSigningKey,
   RefreshDisabled,
   rewrapKeys,
+  rotateOnce,
   secretConfigOf,
   type AuthKeyStatus,
   type AuthSigningKey,
@@ -113,8 +115,10 @@ export interface AuthRpc {
   /**
    * Retires the current JWT signing keys and mints a new one (key rotation), re-wraps the grant key under the newest
    * secret generation when it is older; answers the public JWKS and `wrappedUnder` (D-b12, `AuthKeyStatus`).
+   * `rotationId` (`ember keys rotate`, one per run) makes it idempotent: an id already applied answers the recorded
+   * answer (`replayed`) and mints nothing, so a retry never mints a second key (docs/design/auth-refresh.md §4.3).
    */
-  rotateJwks(): Promise<RotatedJwks>;
+  rotateJwks(o?: { rotationId?: string }): Promise<RotatedJwks>;
   /**
    * Internal (#217): the newest live JWT key, decrypted (minted first when none is live), and the grant key (generated at
    * the first call). Throws `RefreshDisabled` unless the Worker-side refresh is on (until b5, only under the internal test flag).
@@ -225,8 +229,9 @@ export interface EmberAuth {
   /**
    * Key rotation: retire the current JWT signing key(s) and mint a new one; returns the public JWKS and `wrappedUnder`,
    * the secret generation the key material is wrapped under (the CLI's confirmation before it deletes older ones).
+   * `rotationId`: idempotent per id (`AuthRpc.rotateJwks`); `replayed` when the id was already applied.
    */
-  rotateKeys(env?: AuthEnv): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number }>;
+  rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
   /** `GET /api/_ember/auth/status`: the grant key's state and `wrappedUnder`. */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
@@ -424,25 +429,43 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * publishing it in /jwks for `jwks.gracePeriod`, 30 days by default, so tokens already issued — 5 min TTL —
      * keep verifying), then one JWT is signed, which mints the new key (encrypted with the current secret).
      */
-    async rotateJwks(): Promise<RotatedJwks> {
-      return bounded(() => this.#rotateJwks());
+    async rotateJwks(o: { rotationId?: string } = {}): Promise<RotatedJwks> {
+      const id = typeof o?.rotationId === "string" ? o.rotationId : undefined;
+      // One rotation at a time per object: a retry with the same id (its first call's answer lost) waits for that call,
+      // still in flight, then answers what it recorded.
+      const run = this.#rotations.then(() => bounded(() => this.#rotateJwks(id)));
+      this.#rotations = run.catch(() => undefined);
+      return run;
     }
 
-    async #rotateJwks(): Promise<RotatedJwks> {
+    #rotations: Promise<unknown> = Promise.resolve();
+
+    async #rotateJwks(rotationId: string | undefined): Promise<RotatedJwks> {
       const ctx = await this.auth.$context;
-      const now = new Date();
-      const keys = (await ctx.adapter.findMany({ model: "jwks" })) as Array<{ id: string; expiresAt?: Date | string | null }>;
-      for (const k of keys) {
-        const exp = k.expiresAt ? new Date(k.expiresAt).getTime() : Infinity;
-        if (exp > now.getTime()) await ctx.adapter.update({ model: "jwks", where: [{ field: "id", value: k.id }], update: { expiresAt: now } });
-      }
-      await this.auth.api.signJWT!({ body: { payload: { sub: "ember:key-rotation" } } });
-      const jwks = await this.getJwks();
-      // D-b12 step 2: the new JWT key is minted under the newest generation; the grant key follows it here too.
+      const sql = this.ctx.storage.sql;
+      const n = jwksNames(this.options);
       const c = ctx.secretConfig as SecretConfig;
-      await this.#rewrapKeys("rotation", c);
-      const { wrappedUnder } = await keyStatus(this.ctx.storage.sql, jwksNames(this.options), c);
-      return wrappedUnder === null ? jwks : { ...jwks, wrappedUnder };
+      return rotateOnce({
+        sql,
+        rotationId,
+        kids: () => (n ? allKids(sql, n) : []),
+        rotate: async () => {
+          const now = new Date();
+          const keys = (await ctx.adapter.findMany({ model: "jwks" })) as Array<{ id: string; expiresAt?: Date | string | null }>;
+          for (const k of keys) {
+            const exp = k.expiresAt ? new Date(k.expiresAt).getTime() : Infinity;
+            if (exp > now.getTime()) await ctx.adapter.update({ model: "jwks", where: [{ field: "id", value: k.id }], update: { expiresAt: now } });
+          }
+          await this.auth.api.signJWT!({ body: { payload: { sub: "ember:key-rotation" } } });
+        },
+        answer: async () => {
+          const jwks = await this.getJwks();
+          // D-b12 step 2: the new JWT key is minted under the newest generation; the grant key follows it here too.
+          await this.#rewrapKeys("rotation", c);
+          const { wrappedUnder } = await keyStatus(sql, n, c);
+          return wrappedUnder === null ? jwks : { ...jwks, wrappedUnder };
+        },
+      });
     }
 
     /**
@@ -846,10 +869,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** `AuthRpc.api`: a server-side call into Better Auth, from the Worker's own code. */
     api: (endpoint: string, input?: AuthApiInput, env: AuthEnv = getEnv()) => stubOf(env).api(endpoint, input),
     /** `EmberAuthHook.rotateKeys`: new JWT signing key; the Worker's verifier drops its cached keys. */
-    rotateKeys: async (env: AuthEnv = getEnv()) => {
-      const jwks = await stubOf(env).rotateJwks();
+    rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string } = {}) => {
+      const jwks = await stubOf(env).rotateJwks(o.rotationId === undefined ? {} : { rotationId: o.rotationId });
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number };
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
     },
     status: (env: AuthEnv = getEnv()) => stubOf(env).authStatus(),
     verifier: getVerifier,

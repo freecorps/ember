@@ -2,9 +2,10 @@
  * #217 slice b1 in workerd (docs/design/auth-refresh.md §4.1, §4.3, §9): `Auth.signingKey()` over RPC, behind the
  * internal test flag, through the full and the lazy `Auth` classes; the imports non-extractable; a JWT rotation while an
  * isolate holds the old key; `rotateJwks`' `wrappedUnder` and the re-wrap at boot and in the rotation (D-b12); an
- * unreadable grant key logged, counted and reported; the lazy class forwarding every argument.
+ * unreadable grant key logged, counted and reported; a rotation id applied once (two calls at once, a restart, a call
+ * that stopped before answering); the lazy class forwarding every argument.
  */
-import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { symmetricEncrypt } from "better-auth/crypto";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import { describe, expect, it, vi } from "vitest";
@@ -159,6 +160,59 @@ describe("D-b12 in the Auth DO: re-wrap at boot and in rotateJwks", () => {
     } finally {
       logged.mockRestore();
     }
+  });
+});
+
+describe("rotateJwks with a rotation id (one per CLI run, §4.3): applied once, its answer replayed", () => {
+  const kids = (stub: DurableObjectStub) => runInDurableObject(stub, (_i, state) => state.storage.sql.exec(`SELECT "id" FROM "jwks" ORDER BY "createdAt"`).toArray().map((r) => String(r.id)));
+  const record = (stub: DurableObjectStub, value: unknown) =>
+    runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('last_rotation', ?)`, JSON.stringify(value));
+    });
+  const id = (c: string) => `run-${c.repeat(22)}`;
+
+  it("two calls at once and a call after a restart, with the same id: one key, the recorded answer replayed", async () => {
+    const stub = stubOf(env.AUTH_REFRESH, `rotation-id-${rnd()}`);
+    await stub.rotateJwks();
+    const before = await kids(stub);
+    const [a, b] = await Promise.all([stub.rotateJwks({ rotationId: id("a") }), stub.rotateJwks({ rotationId: id("a") })]);
+    const after = await kids(stub);
+    expect(after).toHaveLength(before.length + 1);
+    expect([a.replayed, b.replayed].sort()).toEqual([true, undefined]);
+    expect(b.keys).toEqual(a.keys);
+    expect(a.keys.map((k) => k.kid)).toContain(after.at(-1));
+    await evictDurableObject(stub);
+    const c = await stub.rotateJwks({ rotationId: id("a") });
+    expect(c.replayed).toBe(true);
+    expect(c.keys).toEqual(a.keys);
+    expect(c.wrappedUnder).toBe(a.wrappedUnder);
+    expect(await kids(stub)).toEqual(after);
+    // Another id rotates again, and so does a call without one (as before #217).
+    expect((await stub.rotateJwks({ rotationId: id("b") })).replayed).toBeUndefined();
+    await stub.rotateJwks();
+    expect(await kids(stub)).toHaveLength(after.length + 2);
+  });
+
+  it("an id recorded without its answer: after the mint, no second key; before it, one mint", async () => {
+    const stub = stubOf(env.AUTH_REFRESH, `rotation-resume-${rnd()}`);
+    await stub.rotateJwks();
+    await stub.rotateJwks();
+    const all = await kids(stub);
+    // The call that minted the newest key stopped before recording its answer (the object restarted).
+    await record(stub, { id: id("c"), before: all.slice(0, -1) });
+    await evictDurableObject(stub);
+    const r = await stub.rotateJwks({ rotationId: id("c") });
+    expect(r.replayed).toBe(true);
+    expect(await kids(stub)).toEqual(all);
+    expect(r.keys.map((k) => k.kid)).toContain(all.at(-1));
+    // Recorded before its mint, which never happened: this call mints, once.
+    await record(stub, { id: id("d"), before: all });
+    const m = await stub.rotateJwks({ rotationId: id("d") });
+    expect(m.replayed).toBeUndefined();
+    const now = await kids(stub);
+    expect(now).toHaveLength(all.length + 1);
+    expect((await stub.rotateJwks({ rotationId: id("d") })).replayed).toBe(true);
+    expect(await kids(stub)).toEqual(now);
   });
 });
 

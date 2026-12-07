@@ -39,8 +39,11 @@ export interface AuthKeyStatus {
   wrappedUnder: number | null;
 }
 
-/** `rotateJwks`' answer: the public JWKS, plus the generation the readable key material is now wrapped under. */
-export type RotatedJwks = JSONWebKeySet & { wrappedUnder?: number };
+/**
+ * `rotateJwks`' answer: the Auth DO's public JWKS, plus the generation the readable key material is now wrapped under.
+ * `replayed`: the rotation id was already applied (§4.3), so this is the recorded answer of the call that minted.
+ */
+export type RotatedJwks = JSONWebKeySet & { wrappedUnder?: number; replayed?: true };
 
 /**
  * The Auth DO does not serve the Worker-side refresh (§3.2, D-b8): the Worker falls back to the DO path. The message
@@ -154,6 +157,70 @@ export async function newGrantKey(c: SecretConfig): Promise<{ row: string; kid: 
 /** Stores `row` as the grant key unless one exists already (the stored one wins). */
 export function storeGrantKey(sql: SqlLike, row: string): void {
   sql.exec(`INSERT OR IGNORE INTO ${META} ("key", "value") VALUES (?, ?)`, GRANT_KEYS_META, row);
+}
+
+/**
+ * `_ember_auth_meta` key of the last rotation that carried an id (`ember keys rotate` sends one per run, §4.3):
+ * `{ id, before, answer? }`. `before`: every kid before it minted, written before it mints; `answer`: its answer,
+ * written before it answers. One row: rotations must not run concurrently, so only the latest id can come back.
+ */
+const LAST_ROTATION_META = "last_rotation";
+
+type RotationRecord = { id: string; before: string[]; answer?: RotatedJwks };
+
+function readRotation(sql: SqlLike): RotationRecord | null {
+  const row = sql.exec(`SELECT "value" FROM ${META} WHERE "key" = ?`, LAST_ROTATION_META).toArray()[0];
+  if (!row || typeof row.value !== "string") return null;
+  try {
+    const v = JSON.parse(row.value) as { id?: unknown; before?: unknown; answer?: unknown };
+    if (typeof v.id !== "string" || !Array.isArray(v.before) || !v.before.every((k) => typeof k === "string")) return null;
+    const answer = v.answer && typeof v.answer === "object" && Array.isArray((v.answer as JSONWebKeySet).keys) ? (v.answer as RotatedJwks) : undefined;
+    return { id: v.id, before: v.before as string[], ...(answer ? { answer } : {}) };
+  } catch {
+    return null;
+  }
+}
+
+function writeRotation(sql: SqlLike, r: RotationRecord): void {
+  sql.exec(`INSERT OR REPLACE INTO ${META} ("key", "value") VALUES (?, ?)`, LAST_ROTATION_META, JSON.stringify(r));
+}
+
+/**
+ * A key rotation, idempotent per `rotationId` (§4.3): the first call with an id records the kids before it mints, then
+ * its answer before it answers; a call with an id already answered returns the recorded answer and mints nothing; one
+ * that finds the id recorded without an answer (the call that minted stopped before answering, the object restarted)
+ * mints only when no kid appeared since. Without an id, a rotation as before. The caller runs one call at a time.
+ */
+export async function rotateOnce(o: {
+  sql: SqlLike;
+  rotationId: string | undefined;
+  /** Every kid the `jwks` table holds. */
+  kids(): string[];
+  /** Retires the live keys and mints one. */
+  rotate(): Promise<void>;
+  /** The answer once the new key exists. */
+  answer(): Promise<RotatedJwks>;
+}): Promise<RotatedJwks> {
+  const id = o.rotationId;
+  if (id === undefined) {
+    await o.rotate();
+    return o.answer();
+  }
+  const seen = readRotation(o.sql);
+  const same = seen?.id === id ? seen : null;
+  if (same?.answer) return { ...same.answer, replayed: true };
+  const before = same?.before ?? o.kids();
+  if (!same) writeRotation(o.sql, { id, before });
+  const minted = same !== null && o.kids().some((k) => !before.includes(k));
+  if (!minted) await o.rotate();
+  const answer = await o.answer();
+  writeRotation(o.sql, { id, before, answer });
+  return minted ? { ...answer, replayed: true } : answer;
+}
+
+/** Every kid the `jwks` table holds (SQL, not the adapter: no row limit). */
+export function allKids(sql: SqlLike, n: JwksNames): string[] {
+  return sql.exec(`SELECT ${qi(n.id)} AS "id" FROM ${qi(n.table)}`).toArray().map((r) => String(r.id));
 }
 
 /** Physical names of the `jwks` model's columns the key reads use, or null when the model is missing. */

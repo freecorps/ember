@@ -681,10 +681,24 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           if (url.pathname === "/api/_ember/keys/rotate") {
             if (request.method !== "POST") return error(405, "method_not_allowed", "use POST");
             if (!config.auth?.rotateKeys) return error(404, "no_local_auth", noLocalAuth(config, "nothing to rotate"));
-            const jwks = await config.auth.rotateKeys(env);
+            // `{ rotationId }` (optional; the dashboard sends `{}`): the CLI's id for its run, which makes a retry
+            // answer the recorded rotation instead of minting another key (docs/design/auth-refresh.md §4.3).
+            const text = await readLimitedText(request, MAX_HTTP_BODY_BYTES);
+            if (text === null) return tooLarge();
+            let rotationId: unknown;
+            try {
+              rotationId = text.trim() ? (parse(text) as { rotationId?: unknown } | null)?.rotationId : undefined;
+            } catch {
+              return error(400, "bad_request", "the body must be JSON");
+            }
+            if (rotationId !== undefined && (typeof rotationId !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(rotationId))) {
+              return error(400, "bad_request", "rotationId must be 16 to 128 characters of [A-Za-z0-9_-]");
+            }
+            const jwks = await (rotationId === undefined ? config.auth.rotateKeys(env) : config.auth.rotateKeys(env, { rotationId }));
             // `wrappedUnder`: the CLI's confirmation before it deletes older auth secret generations (absent from an
-            // older auth package, which the CLI refuses to go on with).
-            return json({ ok: true, kids: jwks.keys.map((k) => k.kid), ...(typeof jwks.wrappedUnder === "number" ? { wrappedUnder: jwks.wrappedUnder } : {}) });
+            // older auth package, which the CLI refuses to go on with). `keys`: the Auth DO's own JWKS, which the CLI
+            // copies into EMBER_AUTH_JWKS (the public /api/auth/jwks is the serving isolate's cached copy).
+            return json({ ok: true, kids: jwks.keys.map((k) => k.kid), keys: jwks.keys, ...(typeof jwks.wrappedUnder === "number" ? { wrappedUnder: jwks.wrappedUnder } : {}), ...(jwks.replayed === true ? { replayed: true } : {}) });
           }
           if (url.pathname === "/api/_ember/env/reveal") {
             // `ember env get NAME --reveal`: Worker secrets are write-only in the API, so the Worker reads its own

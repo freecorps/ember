@@ -75,9 +75,10 @@ export interface EmberAuthHook {
    * Key rotation (`ember keys rotate --jwt`, admin `POST /api/_ember/keys/rotate`): retire the current JWT signing
    * key(s) and mint a new one; returns the new public JWKS (old keys stay published for their grace period) and
    * `wrappedUnder`, the auth secret generation the key material is now wrapped under (absent from older auth packages):
-   * `ember keys rotate --auth-secret` deletes older generations only once it names the new one.
+   * `ember keys rotate --auth-secret` deletes older generations only once it names the new one. `rotationId` (one per
+   * CLI run) makes it idempotent: an id already applied answers the recorded answer (`replayed`) and mints nothing.
    */
-  rotateKeys?(env: EmberEnv): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number }>;
+  rotateKeys?(env: EmberEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
   /**
    * `GET /api/_ember/auth/status` (`ember keys status`): the grant key's state and the generation the key material is
    * wrapped under (docs/design/auth-refresh.md §4.3).
