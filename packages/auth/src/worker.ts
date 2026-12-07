@@ -55,6 +55,7 @@ import {
   settleJwks,
   type AuthKeyStatus,
   type AuthSigningKey,
+  type JwksNames,
   type OrderedJwks,
   type RotatedJwks,
   type SecretConfig,
@@ -378,6 +379,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Hidden user fields (`hidden.ts`: `returned: false`, `ember.hiddenUserFields`) never reach the profile sync.
       const sync: ProfileSyncHook | undefined = onUserChange && ((event, user, c) => onUserChange(event, withoutHidden(user, this.hiddenUser), c));
       const baseURL = baseURLOf(env);
+      // The jwks names, set as soon as the options resolve: `onCreate` never reads `this.options` itself. Only an insert
+      // calls it, through the adapter `betterAuth()` builds below, so it is set by then; were it not, the note is skipped
+      // (a skipped note only keeps the front or the mark where they were, which keeps rows, never loses one).
+      let jwksTable: JwksNames | null = null;
       this.options = resolveAuthOptions(config, {
         project: settings.project,
         secret: baseSecretOf(settings, env),
@@ -386,7 +391,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         // Every `jwks` key Ember inserts moves the front (first) or the mark (serial: appended) when it may (#298).
         database: doSqliteAdapter(executor, {
           onCreate: (table, row) => {
-            const n = jwksNames(this.options);
+            const n = jwksTable;
             if (n && table === n.table) noteJwksRowid(ctx.storage.sql, n, row[n.id]);
           },
         }),
@@ -396,6 +401,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
         routable: (request) => this.#routable(request),
       });
+      jwksTable = jwksNames(this.options);
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
       this.auth = bounded(() => betterAuth(this.options)) as unknown as AuthInstance;
       const userFields = getAuthTables(this.options).user?.fields ?? {};
