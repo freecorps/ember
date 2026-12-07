@@ -355,6 +355,46 @@ describe("#298: more than 100 jwks rows in the Auth DO", () => {
     expect(await runInDurableObject(stub, (_i, state) => state.storage.sql.exec(`SELECT "id" FROM "jwks" ORDER BY rowid LIMIT 1`).one().id)).toBe(all.at(-1)!.id);
   }, 60_000);
 
+  it("a recovery with more than 100 recorded signing keys binds them as one parameter: the Auth DO's 100-parameter limit never fails it", async () => {
+    const stub = stubOf(env.AUTH_REFRESH_LAZY, `jwks-signed-${rnd()}`);
+    // The table as a rollback left it (100 published keys, 200 minted past them, the signing key last), with 150 of the
+    // 200 recorded as keys this version signed with after a failed pass (`jwks_signed`), and no completed pass since.
+    const signing = (await stub.signingKey()).kid;
+    const SIGNED = 150;
+    await runInDurableObject(stub, (_i, state) => {
+      const sql = state.storage.sql;
+      const day = 24 * 60 * 60 * 1000;
+      sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" IN ('jwks_rowid', 'jwks_front')`);
+      sql.exec(`UPDATE "jwks" SET rowid = 1000000, "createdAt" = ? WHERE "id" = ?`, new Date().toISOString(), signing);
+      const copy = (n: number, offset: number, id: string, expiresAt: string | null, at: number) =>
+        sql.exec(
+          `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) ` +
+            `INSERT INTO "jwks" (rowid, "id", "publicKey", "privateKey", "createdAt", "expiresAt", "alg", "crv") ` +
+            `SELECT ? + i, ? || i, "publicKey", "privateKey", strftime('%Y-%m-%dT%H:%M:%fZ', (? + i) / 1000.0, 'unixepoch'), ?, 'EdDSA', 'Ed25519' FROM n, "jwks" WHERE "id" = ?`,
+          n,
+          offset,
+          id,
+          at,
+          expiresAt,
+          signing,
+        );
+      copy(100, 0, "published-", new Date(Date.now() - day).toISOString(), Date.now() - 3 * day);
+      copy(200, 100, "minted-", new Date(Date.now() - 60_000).toISOString(), Date.now() - 2 * day);
+      const recorded = Array.from({ length: SIGNED }, (_, i) => `minted-${i + 1}`);
+      sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('jwks_signed', ?)`, JSON.stringify(recorded));
+    });
+    expect(await rows(stub)).toHaveLength(301);
+    await evictDurableObject(stub);
+    const jwks = await stub.getJwks();
+    const kids = jwks.keys.map((k) => k.kid!);
+    // Kept: the signing key, the 100 published keys and the 150 recorded ones; the other 50 moved out.
+    expect(await rows(stub)).toHaveLength(1 + 100 + SIGNED);
+    expect(kids).toContain(signing);
+    for (let i = 1; i <= 200; i++) expect(kids.includes(`minted-${i}`), `minted-${i}`).toBe(i <= SIGNED);
+    // The completed pass cleared the record.
+    expect(await runInDurableObject(stub, (_i, state) => state.storage.sql.exec(`SELECT 1 FROM "_ember_auth_meta" WHERE "key" = 'jwks_signed'`).toArray())).toEqual([]);
+  }, 60_000);
+
   it("the first boot after an outage of 50,000 keys: the boot moves them out at once, keeps the signing key first and the published keys; the rest goes in batches", async () => {
     const stub = stubOf(env.AUTH_REFRESH_LAZY, `jwks-outage-${rnd()}`);
     // A real key to sign with (minted through Better Auth), then the table as a version before #298 left it: 100 keys

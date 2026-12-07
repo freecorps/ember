@@ -1498,6 +1498,32 @@ describe("#298: more than 100 jwks rows", () => {
     expect(kidsOf(jwks).filter((x) => before.slice(100).includes(x))).toEqual([k]);
   }, 60_000);
 
+  it("more than 100 keys recorded after a failed boot pass: the recovery keeps them all, and no statement binds more than a few parameters (Durable Object SQL allows 100)", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const bearer = await d.signUp("signed-many@example.com", "Many");
+    const old = before298(d);
+    for (let i = 0; i < 101; i++) await old.rotate();
+    for (let i = 0; i < 3; i++) await old.token(bearer);
+    expect(pass(d, failAlter(d)).error).toBe("injected");
+    // 120 rotations while the rollback's rows wait (no completed pass, no mark yet): the first records the rollback's
+    // newest key, which it retires, and each of this version's 120 keys is recorded at its mint.
+    const k = newestLiveJwk(d.store.sql, d.n!)!.id;
+    for (let i = 0; i < 120; i++) await d.rotate();
+    const recorded = JSON.parse(String(d.store.sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, JWKS_SIGNED_META).toArray()[0]!.value)) as string[];
+    expect(recorded.length).toBe(121);
+    expect(recorded[0]).toBe(k);
+    const statements: Array<{ q: string; params: number }> = [];
+    const r = pass(d, { exec: (q, ...p) => (statements.push({ q, params: p.length }), d.store.sql.exec(q, ...p)) });
+    expect(r.error).toBeUndefined();
+    expect(r.recovered).toBeDefined();
+    const refill = statements.filter((x) => x.q.startsWith(`INSERT INTO "jwks" SELECT * FROM "${UNPUBLISHED_JWKS_PREFIX}_`) && x.q.includes("json_each"));
+    expect(refill).toHaveLength(1);
+    expect(refill[0]!.params).toBe(3);
+    expect(Math.max(...statements.map((x) => x.params))).toBeLessThanOrEqual(4);
+    const kids = kidsOf(await d.jwks());
+    expect(recorded.filter((k) => !kids.includes(k))).toEqual([]);
+  }, 60_000);
+
   it("re-check 2 PROBE1: a rollback while the first recovery's table still drains, then a roll-forward and a rotation: the roll-forward's boot moves the rollback's keys out at once", async () => {
     const d = authDO({ secrets: rotated(1) });
     const bearer = await d.signUp("probe1@example.com", "P1");
