@@ -246,7 +246,8 @@ describe("rotateJwks with a rotation id (one per CLI run, §4.3): applied once, 
 
 describe("#298: more than 100 jwks rows in the Auth DO", () => {
   type Row = { id: string; createdAt: string; expiresAt: string | null };
-  const rows = (stub: DurableObjectStub) => runInDurableObject(stub, (_i, state) => state.storage.sql.exec(`SELECT "id", "createdAt", "expiresAt" FROM "jwks"`).toArray() as Row[]);
+  // Oldest first (rowids are not: each rotation moves its key first by rowid, for a rollback's 100-row reads).
+  const rows = (stub: DurableObjectStub) => runInDurableObject(stub, (_i, state) => state.storage.sql.exec(`SELECT "id", "createdAt", "expiresAt" FROM "jwks" ORDER BY "createdAt", rowid DESC`).toArray() as Row[]);
   const isLive = (r: Row) => r.expiresAt === null || new Date(r.expiresAt).getTime() > Date.now();
   const DAY = 24 * 60 * 60 * 1000;
 
@@ -289,7 +290,72 @@ describe("#298: more than 100 jwks rows in the Auth DO", () => {
     all = await rows(stub);
     expect(all).toHaveLength(96);
     expect(next.keys.map((k) => k.kid).sort()).toEqual(all.map((r) => r.id).sort());
+    // Newest first in the answer (the CLI keeps the newest that fit in EMBER_AUTH_JWKS), and first by rowid.
+    expect(next.keys.map((k) => k.kid)).toEqual([...all].reverse().map((r) => r.id));
+    expect(await runInDurableObject(stub, (_i, state) => state.storage.sql.exec(`SELECT "id" FROM "jwks" ORDER BY rowid LIMIT 1`).one().id)).toBe(all.at(-1)!.id);
   }, 60_000);
+
+  it("the first boot after an outage of 50,000 keys: the boot moves them out at once, keeps the signing key first and the published keys; the rest goes in batches", async () => {
+    const stub = stubOf(env.AUTH_REFRESH_LAZY, `jwks-outage-${rnd()}`);
+    // A real key to sign with (minted through Better Auth), then the table as a version before #298 left it: 100 keys
+    // it published (copies, retired), 50,000 it minted one per signature (copies, live, never published), the signing
+    // key last by rowid and newest. The first boot already ran (on the empty table): its record is removed.
+    const signing = (await stub.signingKey()).kid;
+    const SURPLUS = 50_000;
+    await runInDurableObject(stub, (_i, state) => {
+      const sql = state.storage.sql;
+      const day = 24 * 60 * 60 * 1000;
+      sql.exec(`DELETE FROM "_ember_auth_meta" WHERE "key" = 'jwks_recovery'`);
+      sql.exec(`UPDATE "jwks" SET rowid = 1000000, "createdAt" = ? WHERE "id" = ?`, new Date().toISOString(), signing);
+      const copy = (n: number, offset: number, id: string, expiresAt: string | null, at: number) =>
+        sql.exec(
+          `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) ` +
+            `INSERT INTO "jwks" (rowid, "id", "publicKey", "privateKey", "createdAt", "expiresAt", "alg", "crv") ` +
+            `SELECT ? + i, ? || i, "publicKey", "privateKey", strftime('%Y-%m-%dT%H:%M:%fZ', (? + i) / 1000.0, 'unixepoch'), ?, 'EdDSA', 'Ed25519' FROM n, "jwks" WHERE "id" = ?`,
+          n,
+          offset,
+          id,
+          at,
+          expiresAt,
+          signing,
+        );
+      copy(100, 0, "published-", new Date(Date.now() - day).toISOString(), Date.now() - 3 * day);
+      copy(SURPLUS, 100, "bug-", null, Date.now() - 2 * day);
+    });
+    expect(await rows(stub)).toHaveLength(100 + SURPLUS + 1);
+    await evictDurableObject(stub);
+    const t0 = Date.now();
+    const jwks = await stub.getJwks();
+    const bootMs = Date.now() - t0;
+    // At once: the signing key and the 100 published keys, the signing key first (a rollback's first 100 rows).
+    const all = await rows(stub);
+    expect(all).toHaveLength(101);
+    expect(all.filter(isLive).map((r) => r.id)).toEqual([signing]);
+    expect(jwks.keys).toHaveLength(101);
+    expect(jwks.keys[0]!.kid).toBe(signing);
+    const firstRows = await runInDurableObject(stub, (_i, state) => state.storage.sql.exec(`SELECT "id" FROM "jwks" ORDER BY rowid LIMIT 100`).toArray().map((r) => String(r.id)));
+    expect(firstRows[0]).toBe(signing);
+    expect((await stub.signingKey()).kid).toBe(signing);
+    const signed = await stub.api("signJWT", { body: { payload: { sub: "user-1" } } });
+    expect(decodeProtectedHeader((signed as { value: { token: string } }).value.token).kid).toBe(signing);
+    expect(await rows(stub)).toHaveLength(101);
+    // The moved table: JWKS_BATCH (10,000) rows deleted per boot, then dropped.
+    const left = () =>
+      runInDurableObject(stub, (_i, state) => {
+        const t = state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = '_ember_jwks_unpublished'`).toArray().length;
+        return t ? Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM "_ember_jwks_unpublished"`).one().n) : null;
+      });
+    expect(await left()).toBe(100 + SURPLUS + 1 - 10_000);
+    let boots = 1;
+    while ((await left()) !== null) {
+      await evictDurableObject(stub);
+      await stub.getJwks();
+      boots++;
+    }
+    expect(boots).toBe(Math.ceil((100 + SURPLUS + 1) / 10_000));
+    expect(await rows(stub)).toHaveLength(101);
+    console.log(`#298 workerd: first boot over ${100 + SURPLUS + 1} rows answered getJwks in ${bootMs} ms; drained in ${boots} boots`);
+  }, 120_000);
 });
 
 describe("the lazy Auth class forwards every argument", () => {
