@@ -26,6 +26,7 @@
 // unreadable.
 
 import { randomBytes } from "node:crypto";
+import { embeddedJwks, embeddedJwksNote } from "./auth-jwks.ts";
 import type { CfClient } from "./deploy/cf.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 
@@ -121,7 +122,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
    * only): `POST /api/_ember/keys/rotate` once, never retried, since that handler may ignore the id.
    */
   const rotateJwt = async (once: boolean): Promise<{ wrappedUnder?: unknown }> => {
-    type Answer = { ok?: boolean; kids?: string[]; keys?: unknown[]; wrappedUnder?: unknown; replayed?: unknown; rotationId?: unknown; error?: { code: string; message: string } };
+    type Answer = { ok?: boolean; kids?: string[]; keys?: unknown[]; wrappedUnder?: unknown; replayed?: unknown; rotationId?: unknown; order?: unknown; error?: { code: string; message: string } };
     let body: Answer = {};
     let failure = "";
     let answered = false;
@@ -167,10 +168,16 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     let jwksSecret = false;
     if (names.includes("EMBER_AUTH_JWKS")) {
       // The Worker verifies first with the JWKS embedded at deploy: the Auth DO's set, so the new kid needs no DO round trip.
-      if (Array.isArray(body.keys) && body.keys.length) {
-        await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", JSON.stringify({ keys: body.keys }));
+      // Only the newest keys that fit in a secret (5 KB): the Worker verifies the others through the Auth DO.
+      const fit = Array.isArray(body.keys) && body.keys.length ? embeddedJwks(body.keys as Array<Record<string, unknown>>, body.order === "newest-first") : null;
+      if (fit?.text) {
+        await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", fit.text);
         jwksSecret = true;
-        log(`  jwt: EMBER_AUTH_JWKS refreshed from the Auth DO (${body.keys.length} keys)`);
+        log(`  jwt: EMBER_AUTH_JWKS refreshed from the Auth DO (${fit.kept} keys)`);
+        const note = embeddedJwksNote(fit);
+        if (note) log(`  warning: ${note}`);
+      } else if (fit) {
+        log("  warning: no key of the rotation's answer fits in a secret (5 KB): EMBER_AUTH_JWKS not refreshed; the Worker verifies through the Auth DO");
       } else {
         log("  warning: this runtime's rotation answer carries no keys (an older @freecorps/ember-runtime): EMBER_AUTH_JWKS not refreshed; the Worker verifies the new key through the Auth DO");
       }
