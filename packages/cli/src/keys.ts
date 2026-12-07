@@ -8,8 +8,9 @@
 //
 //   --jwt          new JWT signing key (Auth DO); old keys stay in /api/auth/jwks for Better Auth's grace period (30 d),
 //                  so tokens already issued (5 min TTL) keep verifying; EMBER_AUTH_JWKS is refreshed from the Auth
-//                  DO's answer. No sign-out. Every call of a run carries one rotation id: the Auth DO applies it once
-//                  and answers a retry with the recorded answer, so a run mints at most one key.
+//                  DO's answer. No sign-out. Every call of a run carries one rotation id, which the Auth DO applies
+//                  once, so a retry mints nothing; a failed call is retried only while the Cloudflare API shows one
+//                  version at 100% that answers auth/status (which ships with ids). A run mints at most one key.
 //   --files        new EMBER_STORAGE_SECRET generation (proxy-mode download URLs). No downtime.
 //   --auth-secret  new EMBER_AUTH_SECRET generation + a JWT key minted under it. Signs everybody out of cookie
 //                  sessions (they are signed with the old secret); generation 0 stays bound as Better Auth's legacy
@@ -41,7 +42,17 @@ export interface RotateOptions {
   fetch?: typeof fetch;
   log?: (line: string) => void;
   sleep?: (ms: number) => Promise<void>;
+  /** The clock compared with a deployment's `created_on` (tests). */
+  now?: () => number;
 }
+
+/**
+ * How long a deployment serves before a rotation call is retried: by then no isolate of the version it replaced still
+ * answers (Cloudflare propagates a deployment within seconds). Measured with the local clock against `created_on`.
+ */
+const PROPAGATION_MS = 30_000;
+/** How long the run waits for the live deployment to settle on one version that applies rotation ids. */
+const SETTLE_MS = 90_000;
 
 const GEN = (name: string) => new RegExp(`^${name}(?:_R(\\d+))?$`);
 
@@ -82,6 +93,7 @@ export interface RotateResult {
 export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   const log = o.log ?? ((l: string) => console.log(l));
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = o.now ?? Date.now;
   const f = o.fetch ?? fetch;
   const out: RotateResult = {};
   const kinds = new Set(o.kinds.length ? o.kinds : (["jwt"] as RotateKind[]));
@@ -110,20 +122,62 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   const rotationId = randomBytes(16).toString("base64url");
 
   /**
-   * One JWT key rotation, then `EMBER_AUTH_JWKS` refreshed from its answer (the Auth DO's own JWKS; the public
-   * `/api/auth/jwks` is the serving isolate's cached copy, possibly the one embedded at deploy). `idempotent`: the
-   * runtime knows rotation ids (it answers `auth/status`, shipped with them), so a failed call is retried with the same
-   * id, up to 20 times; otherwise it is not retried (a retry could mint a second key).
+   * Whether a rotation call can only reach a handler that applies rotation ids, the condition for retrying one: the live
+   * deployment (Cloudflare API) serves exactly one version at 100%, that version answers `auth/status` (which ships with
+   * rotation ids; its answer names the version), and it has served for `PROPAGATION_MS`, so no isolate of an older
+   * version is left. A preflight answered by a new version proves nothing about the POST while an older one still
+   * serves part of the traffic (a gradual rollout, a deployment still propagating). `transient`: worth waiting for.
    */
-  const rotateJwt = async (idempotent: boolean): Promise<{ wrappedUnder?: unknown }> => {
-    type Answer = { ok?: boolean; kids?: string[]; keys?: unknown[]; wrappedUnder?: unknown; replayed?: unknown; error?: { code: string; message: string } };
+  const idempotentRoute = async (): Promise<{ ok: true } | { ok: false; reason: string; transient: boolean; waitMs?: number }> => {
+    let head: { created_on?: string; versions?: Array<{ version_id: string; percentage: number }> } | undefined;
+    try {
+      head = (await o.client.call<{ deployments?: Array<typeof head> }>("GET", `/workers/scripts/${o.worker}/deployments`))?.deployments?.[0];
+    } catch (e) {
+      return { ok: false, reason: `the live deployment could not be read (${(e as Error).message})`, transient: false };
+    }
+    const only = head?.versions?.length === 1 && head.versions[0]!.percentage === 100 ? head.versions[0]! : null;
+    if (!only) return { ok: false, reason: "the live deployment is not one version at 100% (a gradual rollout)", transient: true };
+    const created = Date.parse(head?.created_on ?? "");
+    if (!Number.isFinite(created)) return { ok: false, reason: "the live deployment has no creation time", transient: false };
+    const age = now() - created;
+    if (age < PROPAGATION_MS) {
+      return { ok: false, reason: `the live deployment is ${Math.max(0, Math.round(age / 1000))} s old (under ${PROPAGATION_MS / 1000} s)`, transient: true, waitMs: PROPAGATION_MS - age };
+    }
+    const st = await readAuthStatus(f, o.url, o.adminToken);
+    if (!st.ok) return { ok: false, reason: `auth/status: ${st.message}`, transient: !st.permanent };
+    if (!st.version) return { ok: false, reason: "the runtime does not name its version (no EMBER_VERSION binding)", transient: false };
+    if (st.version !== only.version_id) return { ok: false, reason: `auth/status was answered by version ${st.version}, not the live ${only.version_id}`, transient: true };
+    return { ok: true };
+  };
+
+  /**
+   * One JWT key rotation, then `EMBER_AUTH_JWKS` refreshed from its answer (the Auth DO's own JWKS; the public
+   * `/api/auth/jwks` is the serving isolate's cached copy, possibly the one embedded at deploy). A failed call is
+   * retried with the same id (up to 20 times) only while `idempotentRoute()` holds, checked before the first call
+   * (waiting up to `SETTLE_MS` for it) and again before every retry; otherwise the call is sent once and a failure stops
+   * the run: a retry could reach a handler that ignores the id and mint a second key.
+   */
+  const rotateJwt = async (): Promise<{ wrappedUnder?: unknown }> => {
+    type Answer = { ok?: boolean; kids?: string[]; keys?: unknown[]; wrappedUnder?: unknown; replayed?: unknown; rotationId?: unknown; error?: { code: string; message: string } };
+    let route = await idempotentRoute();
+    for (let w = 0, start = now(); !route.ok && route.transient && w < 60 && now() - start < SETTLE_MS; w++, route = await idempotentRoute()) await sleep(Math.min(route.waitMs ?? 1500, SETTLE_MS));
+    let idempotent = route.ok;
+    if (!route.ok) log(`  jwt: ${route.reason}: the rotation is sent once and not retried`);
     let body: Answer = {};
     let failure = "";
     let answered = false;
-    const attempts = idempotent ? 20 : 1;
-    for (let i = 0; i < attempts; i++) {
-      // The Worker may still be rolling out a secret change, or the Auth DO restarting under it.
-      if (i > 0) await sleep(1500);
+    let stopped = "";
+    for (let i = 0; i < 20; i++) {
+      if (i > 0) {
+        if (!idempotent) break;
+        // The Worker may still be rolling out a secret change, or the Auth DO restarting under it.
+        await sleep(1500);
+        const again = await idempotentRoute();
+        if (!again.ok) {
+          stopped = again.reason;
+          break;
+        }
+      }
       try {
         const r = await f(apiUrl(o.url, "/api/_ember/keys/rotate"), {
           method: "POST",
@@ -144,12 +198,19 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     }
     if (!answered) {
       const jwks = names.includes("EMBER_AUTH_JWKS") ? "; EMBER_AUTH_JWKS was not refreshed (the Worker verifies a key it lacks through the Auth DO)" : "";
-      throw new Error(
-        `keys rotate: the rotation did not answer (${failure})${idempotent ? ` after ${attempts} attempts with one rotation id` : " and was not retried (this runtime cannot tell a retry from a new rotation)"}; it may have committed${jwks}`,
-      );
+      const why = stopped
+        ? ` and was not retried (${stopped}: a retry could reach a handler that ignores the rotation id)`
+        : idempotent
+          ? " after 20 attempts with one rotation id"
+          : ` and was not retried (${route.ok ? "" : route.reason}: a retry could reach a handler that ignores the rotation id)`;
+      throw new Error(`keys rotate: the rotation did not answer (${failure})${why}; it may have committed${jwks}`);
+    }
+    if (idempotent && body.rotationId !== rotationId) {
+      idempotent = false;
+      log("  warning: the rotation's answer does not echo its rotation id: the handler that answered did not apply it");
     }
     const kids = body.kids ?? [];
-    log(`  jwt: new signing key${body.replayed === true ? " (an earlier attempt of this run minted it: its recorded answer)" : ""}; published kids: ${kids.join(", ")}`);
+    log(`  jwt: new signing key${body.replayed === true ? " (an earlier attempt of this run minted it)" : ""}; published kids: ${kids.join(", ")}`);
     let jwksSecret = false;
     if (names.includes("EMBER_AUTH_JWKS")) {
       // The Worker verifies first with the JWKS embedded at deploy: the Auth DO's set, so the new kid needs no DO round trip.
@@ -196,10 +257,9 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     // Let the new version (with the new secret) take traffic before minting the key that must be encrypted with it.
     await sleep(8000);
     // A JWT key encrypted with the new secret (the old ones are retired, still published for verification).
-    // Idempotent: the preflight showed a runtime that answers auth/status, which knows rotation ids.
     let rotated: { wrappedUnder?: unknown };
     try {
-      rotated = await rotateJwt(true);
+      rotated = await rotateJwt();
     } catch (e) {
       throw new Error(`${(e as Error).message}. ${plan.next} is bound and signs; ${kept}. ${next}`);
     }
@@ -209,17 +269,34 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     // The Auth DO's confirmation that its readable key material is wrapped under the new generation: only then are
     // older generations deleted (D-b12). Read-only (the boot that binds the new generation re-wraps): no new key.
     let last: AuthKeyStatus | null = null;
+    // The last failed read, kept for the error; one that another read would answer the same (or three reads in a row
+    // with no answer at all: the Worker or the network is down, not rolling out) ends the poll early.
+    let failed: { message: string; permanent: boolean } | null = null;
+    let unanswered = 0;
     for (let i = 0; i < 20; i++) {
       const st = await readAuthStatus(f, o.url, o.adminToken);
       if (st.ok) {
         last = st.status;
+        failed = null;
+        unanswered = 0;
         if (last.grantKey !== "unreadable" && last.wrappedUnder !== null && last.wrappedUnder >= gen) break;
         log(`  auth-secret: the Auth DO reports generation ${String(last.wrappedUnder)}${last.grantKey === "unreadable" ? " and an unreadable grant key" : ""}; waiting for ${gen}`);
+      } else {
+        failed = st;
+        unanswered = st.network ? unanswered + 1 : 0;
+        log(`  auth-secret: auth/status failed: ${st.message}`);
+        if (st.permanent || unanswered >= 3) break;
       }
       if (i < 19) await sleep(1500);
     }
-    if (!last || last.grantKey === "unreadable" || last.wrappedUnder === null || last.wrappedUnder < gen) {
-      const why = !last ? "auth/status did not answer" : last.grantKey === "unreadable" ? "the grant key is unreadable" : `its key material is wrapped under generation ${String(last.wrappedUnder)}`;
+    if (failed || !last || last.grantKey === "unreadable" || last.wrappedUnder === null || last.wrappedUnder < gen) {
+      const why = failed
+        ? `auth/status failed${failed.permanent ? "" : " on the last read"}: ${failed.message}`
+        : !last
+          ? "auth/status did not answer"
+          : last.grantKey === "unreadable"
+            ? "the grant key is unreadable"
+            : `its key material is wrapped under generation ${String(last.wrappedUnder)}`;
       throw new Error(`keys rotate: the Auth DO has not confirmed generation ${gen} (${why}); ${plan.next} is bound and signs; ${kept}. ${next}`);
     }
     out.jwt = { ...out.jwt!, wrappedUnder: last.wrappedUnder };
@@ -230,29 +307,45 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     if (plan.remove.length) log(`  auth-secret: removed ${plan.remove.join(", ")} (see #299: data other than the JWT and grant keys may still need them)`);
     names = await secretNames(o.client, o.worker);
   }
-  // Retried only against a runtime that knows rotation ids (it answers auth/status); an older one gets one call.
-  if (kinds.has("jwt") && !out.jwt) await rotateJwt((await readAuthStatus(f, o.url, o.adminToken)).ok);
+  if (kinds.has("jwt") && !out.jwt) {
+    try {
+      await rotateJwt();
+    } catch (e) {
+      const m = (e as Error).message;
+      throw new Error(m.includes("it may have committed") ? `${m}. Wait for the deployment to settle and check \`ember keys status\`; do not run the rotation again to finish this one (it would mint another key)` : m);
+    }
+  }
   return out;
 }
 
-/** `GET /api/_ember/auth/status`, or why it cannot be used (an older runtime or auth package, an error). */
-async function readAuthStatus(f: typeof fetch, url: string, adminToken: string): Promise<{ ok: true; status: AuthKeyStatus } | { ok: false; message: string }> {
+/**
+ * `GET /api/_ember/auth/status`, with the Worker version that answered (null without the EMBER_VERSION binding), or why
+ * it cannot be used: `permanent` for what another read would answer the same (an older runtime or auth package, a
+ * refused token, an answer it cannot read), `network` when no answer came at all.
+ */
+async function readAuthStatus(
+  f: typeof fetch,
+  url: string,
+  adminToken: string,
+): Promise<{ ok: true; status: AuthKeyStatus; version: string | null } | { ok: false; message: string; permanent: boolean; network?: true }> {
   let r: Response;
   try {
     r = await f(apiUrl(url, "/api/_ember/auth/status"), { headers: { authorization: `Bearer ${adminToken}` } });
   } catch (e) {
-    return { ok: false, message: `GET /api/_ember/auth/status failed: ${(e as Error).message}` };
+    return { ok: false, message: `GET /api/_ember/auth/status failed: ${(e as Error).message}`, permanent: false, network: true };
   }
-  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; error?: { code: string; message: string } };
+  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; version?: unknown; error?: { code: string; message: string } };
   if (!r.ok || !body.ok) {
-    if (r.status === 404 && body.error?.code === "not_found") return { ok: false, message: "this runtime has no auth/status endpoint (an older @freecorps/ember-runtime): update it and redeploy" };
-    if (r.status === 501) return { ok: false, message: "this @freecorps/ember-auth does not report its key status: update it and redeploy" };
-    return { ok: false, message: `${body.error?.code ?? `HTTP ${r.status}`}: ${body.error?.message ?? ""}` };
+    if (r.status === 404 && body.error?.code === "not_found") return { ok: false, message: "this runtime has no auth/status endpoint (an older @freecorps/ember-runtime): update it and redeploy", permanent: true };
+    if (r.status === 501) return { ok: false, message: "this @freecorps/ember-auth does not report its key status: update it and redeploy", permanent: true };
+    // A 4xx other than a timeout or a rate limit answers the same next time (a refused token, no local Auth DO).
+    const permanent = r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429;
+    return { ok: false, message: `${body.error?.code ?? `HTTP ${r.status}`}: ${body.error?.message ?? ""}`, permanent };
   }
   const grantKey = body.grantKey === "ok" || body.grantKey === "unreadable" || body.grantKey === "absent" ? body.grantKey : null;
   const wrappedUnder = typeof body.wrappedUnder === "number" ? body.wrappedUnder : body.wrappedUnder === null ? null : undefined;
-  if (!grantKey || wrappedUnder === undefined) return { ok: false, message: "unexpected answer from GET /api/_ember/auth/status" };
-  return { ok: true, status: { grantKey, wrappedUnder } };
+  if (!grantKey || wrappedUnder === undefined) return { ok: false, message: "unexpected answer from GET /api/_ember/auth/status", permanent: true };
+  return { ok: true, status: { grantKey, wrappedUnder }, version: typeof body.version === "string" && body.version ? body.version : null };
 }
 
 /** The Auth DO's key material (`AuthKeyStatus` of `@freecorps/ember-auth`). */

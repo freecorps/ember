@@ -1,7 +1,14 @@
+import { spawnSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { generations, keysStatus, planRotation, rotateKeys } from "../src/keys.ts";
 import { main } from "../src/main.ts";
 import { cleanup, sampleProject } from "./helpers.ts";
+
+/** `GET /workers/scripts/{worker}/deployments`: one version at 100%, live for an hour (what the rotation's retry needs). */
+const settled = { deployments: [{ created_on: new Date(Date.now() - 3_600_000).toISOString(), versions: [{ version_id: "v1", percentage: 100 }] }] };
 
 describe("key rotation by secret generation", () => {
   it("plans the next generation and drops the ones older than the current", () => {
@@ -18,6 +25,7 @@ describe("key rotation by secret generation", () => {
     const client = {
       call: async (method: string, path: string, body?: any) => {
         calls.push(`${method} ${path}${body?.name ? ` ${body.name}` : ""}`);
+        if (method === "GET" && path.endsWith("/deployments")) return settled;
         if (method === "GET") return names.map((name) => ({ name, type: "secret_text" }));
         if (method === "PUT") names = [...new Set([...names, body.name])];
         if (method === "DELETE") names = names.filter((n) => !path.endsWith(`/${n}`));
@@ -29,7 +37,7 @@ describe("key rotation by secret generation", () => {
       // The runtime confirms the generation its key material is wrapped under (#217): the newest bound one.
       const wrappedUnder = Math.max(0, ...generations(names, "EMBER_AUTH_SECRET").map((g) => g.gen));
       if (p === "/api/_ember/keys/rotate") return Response.json({ ok: true, kids: ["old", "new"], keys: [{ kid: "old" }, { kid: "new" }], wrappedUnder }, { status: init?.method === "POST" ? 200 : 405 });
-      if (p === "/api/_ember/auth/status") return Response.json({ ok: true, grantKey: "absent", wrappedUnder });
+      if (p === "/api/_ember/auth/status") return Response.json({ ok: true, grantKey: "absent", wrappedUnder, version: "v1" });
       if (p === "/api/auth/jwks") return Response.json({ keys: [{ kid: "old" }, { kid: "new" }] });
       return new Response("{}", { status: 404 });
     }) as typeof fetch;
@@ -48,6 +56,7 @@ describe("key rotation by secret generation", () => {
     const client = {
       call: async (method: string, _path: string, body?: any) => {
         if (method === "PUT") puts[body.name] = body.text;
+        if (method === "GET" && _path.endsWith("/deployments")) return settled;
         return method === "GET" ? [{ name: "EMBER_AUTH_JWKS", type: "secret_text" }] : null;
       },
     } as any;
@@ -55,7 +64,7 @@ describe("key rotation by secret generation", () => {
     const fetchImpl = (async (u: URL | string) => {
       const p = new URL(String(u)).pathname;
       reads.push(p);
-      if (p === "/api/_ember/auth/status") return Response.json({ ok: true, grantKey: "absent", wrappedUnder: 0 });
+      if (p === "/api/_ember/auth/status") return Response.json({ ok: true, grantKey: "absent", wrappedUnder: 0, version: "v1" });
       if (p === "/api/_ember/keys/rotate") return Response.json({ ok: true, kids: ["old", "new"], keys: [{ kid: "old" }, { kid: "new" }] });
       // The serving isolate's cache, still the set embedded at deploy.
       if (p === "/api/auth/jwks") return Response.json({ keys: [{ kid: "old" }] });
@@ -72,6 +81,7 @@ describe("key rotation by secret generation", () => {
     const client = {
       call: async (method: string, path: string, body?: any) => {
         calls.push(`${method} ${path}${body?.name ? ` ${body.name}` : ""}`);
+        if (method === "GET" && path.endsWith("/deployments")) return settled;
         return method === "GET" ? [{ name: "EMBER_AUTH_JWKS", type: "secret_text" }] : null;
       },
     } as any;
@@ -92,14 +102,17 @@ describe("key rotation by secret generation", () => {
   });
 
   /**
-   * A fake deployment for `--auth-secret` (#217, D-b12): the Cloudflare secrets, and an Auth DO whose readable key
-   * material is wrapped under the newest generation bound to the version that answers. `stale`: that many status reads
-   * still answer the previous generation (a rollout in progress). `confirms: false`: a runtime whose rotation does not
-   * answer `wrappedUnder`. `statusEndpoint`: an older runtime (`missing`) or auth package (`unsupported`).
-   * `grantKey: "unreadable"`: from the start, or (`"after-rotation"`) from the rotation on. `racer`: another run's
-   * generation, written between this run's listing and its write. The Auth DO applies a rotation id once and replays
-   * its answer (`older`: a runtime without ids or keys in the answer, which mints at every call), one call at a time;
-   * the public `/api/auth/jwks` is the serving isolate's cache, which keeps the set embedded at deploy.
+   * A fake deployment for `--auth-secret` (#217, D-b12): the Cloudflare secrets and deployments, and an Auth DO whose
+   * readable key material is wrapped under the newest generation bound to the version that answers. `stale`: that many
+   * status reads still answer the previous generation (a rollout in progress). `confirms: false`: a runtime whose
+   * rotation does not answer `wrappedUnder`. `statusEndpoint`: an older runtime (`missing`) or auth package
+   * (`unsupported`). `grantKey: "unreadable"`: from the start, or (`"after-rotation"`) from the rotation on. `racer`:
+   * another run's generation, written between this run's listing and its write. The Auth DO applies a rotation id once
+   * and replays it, one call at a time (`older`: the POST is handled by a runtime that ignores ids, mints at every call
+   * and answers no keys); the public `/api/auth/jwks` is the serving isolate's cache, which keeps the set embedded at
+   * deploy. Deployments: every secret write deploys a new version at 100% (`gradual`: split 50/50 with an older
+   * version, from the start; `gradualAfter: n`: from the n-th rotation call on); `auth/status` names the version that
+   * answers it, the previous one for `lagMs` after a deployment (`version: false`: none). The clock moves with `sleep`.
    */
   function deployment(o: {
     names: string[];
@@ -111,10 +124,16 @@ describe("key rotation by secret generation", () => {
     /**
      * What the Worker answers each rotation call, in order (then "ok"): "500"/"lost" fail before the Auth DO is
      * reached; "commit-500"/"lost-committed" after it applied the call; "lost-in-flight" drops the connection while
-     * the Auth DO is still applying it.
+     * the Auth DO is still applying it; "400" refuses it.
      */
-    answers?: Array<"commit-500" | "500" | "lost-committed" | "lost" | "lost-in-flight">;
+    answers?: Array<"commit-500" | "500" | "lost-committed" | "lost" | "lost-in-flight" | "400">;
     older?: boolean;
+    gradual?: boolean;
+    gradualAfter?: number;
+    lagMs?: number;
+    version?: false;
+    /** auth/status after the rotation: refused for good (`forbidden`) or never answering (`network`). */
+    statusFails?: "forbidden" | "network";
   }) {
     let names = [...o.names, "EMBER_AUTH_JWKS"];
     const log: string[] = [];
@@ -122,11 +141,23 @@ describe("key rotation by secret generation", () => {
     let stale = o.stale ?? 0;
     let lists = 0;
     let rotated = false;
+    let calls = 0;
     const minted: string[] = [];
     const ids: unknown[] = [];
     const answers = [...(o.answers ?? [])];
+    let clock = Date.parse("2026-06-01T00:00:00Z");
+    let versions = 1;
+    const split = (v: string) => [{ version_id: "v0", percentage: 50 }, { version_id: v, percentage: 50 }];
+    const deploys = [{ at: clock - 3_600_000, versions: o.gradual ? split("v1") : [{ version_id: "v1", percentage: 100 }] }];
+    const newestVersion = (d: (typeof deploys)[number]) => d.versions.at(-1)!.version_id;
+    // The version that answers auth/status: the newest one, once it has served `lagMs`.
+    const serving = () => (deploys.length > 1 && clock - deploys[0]!.at < (o.lagMs ?? 5000) ? newestVersion(deploys[1]!) : newestVersion(deploys[0]!));
     const client = {
       call: async (method: string, path: string, body?: any) => {
+        if (method === "GET" && path.endsWith("/deployments")) {
+          if (o.gradualAfter !== undefined && calls >= o.gradualAfter && deploys[0]!.versions.length === 1) deploys.unshift({ at: clock, versions: split(`v${++versions}`) });
+          return { deployments: deploys.map((d) => ({ created_on: new Date(d.at).toISOString(), versions: d.versions })) };
+        }
         if (method === "GET") {
           // The racer writes its generation after this run's first listing.
           if (o.racer && ++lists === 2) names = [...names, o.racer];
@@ -136,6 +167,8 @@ describe("key rotation by secret generation", () => {
         if (method === "PUT") {
           names = [...new Set([...names, body.name])];
           puts[body.name] = body.text;
+          const v = `v${++versions}`;
+          deploys.unshift({ at: clock, versions: o.gradual ? split(v) : [{ version_id: v, percentage: 100 }] });
         }
         if (method === "DELETE") names = names.filter((n) => !path.endsWith(`/${n}`));
         return null;
@@ -143,20 +176,26 @@ describe("key rotation by secret generation", () => {
     } as any;
     const newest = () => Math.max(0, ...generations(names, "EMBER_AUTH_SECRET").map((g) => g.gen));
     const grantKey = () => (o.grantKey === "unreadable" || (o.grantKey === "after-rotation" && rotated) ? "unreadable" : "ok");
-    // The Auth DO: one rotation at a time; an id applied once, its answer replayed.
-    const applied = new Map<string, Record<string, unknown>>();
+    // The Auth DO: one rotation at a time; an id applied once, replayed after.
+    const applied = new Set<string>();
     let queue: Promise<unknown> = Promise.resolve();
     const authDo = (id: string | undefined, slow = false) => {
       const run = queue.then(async () => {
         if (slow) await new Promise((r) => setTimeout(r, 20));
-        const done = id === undefined ? undefined : applied.get(id);
-        if (done) return { ...done, replayed: true };
-        rotated = true;
-        minted.push(`k${minted.length + 1}`);
+        const replayed = id !== undefined && applied.has(id);
+        if (!replayed) {
+          rotated = true;
+          minted.push(`k${minted.length + 1}`);
+          if (id !== undefined) applied.add(id);
+        }
         const kids = ["k0", ...minted];
-        const answer = { kids, ...(o.older ? {} : { keys: kids.map((kid) => ({ kid })) }), ...(o.confirms === false ? {} : { wrappedUnder: newest() }) };
-        if (id !== undefined) applied.set(id, answer);
-        return answer;
+        return {
+          kids,
+          ...(o.older ? {} : { keys: kids.map((kid) => ({ kid })) }),
+          ...(o.confirms === false ? {} : { wrappedUnder: newest() }),
+          ...(replayed ? { replayed: true } : {}),
+          ...(id === undefined ? {} : { rotationId: id }),
+        };
       });
       queue = run.catch(() => undefined);
       return run;
@@ -165,12 +204,14 @@ describe("key rotation by secret generation", () => {
       const p = new URL(String(u)).pathname;
       if (p === "/api/_ember/keys/rotate" && init?.method === "POST") {
         log.push("rotate");
+        calls++;
         const sent = (JSON.parse(String(init.body ?? "{}")) as { rotationId?: unknown }).rotationId;
         ids.push(sent);
         const id = o.older || typeof sent !== "string" ? undefined : sent;
         const a = answers.shift() ?? "ok";
         if (a === "lost") throw new TypeError("fetch failed: socket hang up");
         if (a === "500") return Response.json({ ok: false, error: { code: "internal", message: "Durable Object reset because its code was updated" } }, { status: 500 });
+        if (a === "400") return Response.json({ ok: false, error: { code: "bad_request", message: "rotationId must be 16 to 128 characters of [A-Za-z0-9_-]" } }, { status: 400 });
         if (a === "lost-in-flight") {
           void authDo(id, true);
           throw new TypeError("fetch failed: socket hang up");
@@ -187,16 +228,24 @@ describe("key rotation by secret generation", () => {
       if (p === "/api/_ember/auth/status") {
         if (o.statusEndpoint === "missing") return Response.json({ ok: false, error: { code: "not_found", message: "not found" } }, { status: 404 });
         if (o.statusEndpoint === "unsupported") return Response.json({ ok: false, error: { code: "auth_status_unsupported", message: "update it" } }, { status: 501 });
+        if (rotated && o.statusFails) {
+          log.push(`status ✗ ${o.statusFails}`);
+          if (o.statusFails === "network") throw new TypeError("fetch failed: getaddrinfo ENOTFOUND w.example");
+          return Response.json({ ok: false, error: { code: "forbidden", message: "bad admin token" } }, { status: 403 });
+        }
         const wrappedUnder = stale > 0 && rotated ? (stale--, newest() - 1) : newest();
         log.push(`status → ${wrappedUnder}${grantKey() === "unreadable" ? " unreadable" : ""}`);
-        return Response.json({ ok: true, grantKey: grantKey(), wrappedUnder });
+        return Response.json({ ok: true, grantKey: grantKey(), wrappedUnder, version: o.version === false ? null : serving() });
       }
       return new Response("{}", { status: 404 });
     }) as typeof fetch;
+    const sleep = async (ms: number) => {
+      clock += ms;
+    };
     const rotate = (kinds: Array<"auth-secret" | "jwt"> = ["auth-secret"]) =>
-      rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds, yes: true, fetch: fetchImpl, log: () => {}, sleep: async () => {} });
+      rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds, yes: true, fetch: fetchImpl, log: () => {}, sleep, now: () => clock });
     const jwksSecret = () => (JSON.parse(puts.EMBER_AUTH_JWKS!) as { keys: Array<{ kid: string }> }).keys.map((k) => k.kid);
-    return { client, fetchImpl, rotate, log, ids, jwksSecret, names: () => names, minted: () => minted };
+    return { client, fetchImpl, rotate, sleep, now: () => clock, log, ids, jwksSecret, names: () => names, minted: () => minted };
   }
   const R123 = ["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2"];
 
@@ -207,7 +256,8 @@ describe("key rotation by secret generation", () => {
       const r = await d.rotate();
       expect(r.authSecret).toEqual({ added: `EMBER_AUTH_SECRET_R${n}`, removed });
       expect(r.jwt?.wrappedUnder).toBe(n);
-      expect(d.log).toEqual([`status → ${n - 1}`, `PUT EMBER_AUTH_SECRET_R${n}`, "rotate", "PUT EMBER_AUTH_JWKS", `status → ${n}`, ...removed.map((x) => `DELETE ${x}`)]);
+      // The second status read: the check that one version, which applies rotation ids, serves all the traffic.
+      expect(d.log).toEqual([`status → ${n - 1}`, `PUT EMBER_AUTH_SECRET_R${n}`, `status → ${n}`, "rotate", "PUT EMBER_AUTH_JWKS", `status → ${n}`, ...removed.map((x) => `DELETE ${x}`)]);
     }
     expect(d.names().sort()).toEqual(["EMBER_AUTH_JWKS", "EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3"]);
   });
@@ -216,7 +266,7 @@ describe("key rotation by secret generation", () => {
     const d = deployment({ names: R123, stale: 2 });
     const r = await d.rotate();
     expect(r.authSecret?.removed).toEqual(["EMBER_AUTH_SECRET_R1"]);
-    expect(d.log).toEqual(["status → 2", "PUT EMBER_AUTH_SECRET_R3", "rotate", "PUT EMBER_AUTH_JWKS", "status → 2", "status → 2", "status → 3", "DELETE EMBER_AUTH_SECRET_R1"]);
+    expect(d.log).toEqual(["status → 2", "PUT EMBER_AUTH_SECRET_R3", "status → 3", "rotate", "PUT EMBER_AUTH_JWKS", "status → 2", "status → 2", "status → 3", "DELETE EMBER_AUTH_SECRET_R1"]);
     expect(d.log.filter((l) => l === "rotate")).toHaveLength(1);
   });
 
@@ -231,14 +281,15 @@ describe("key rotation by secret generation", () => {
     expect(err?.message).not.toMatch(/run the rotation again/);
     expect(d.log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
     expect(d.log.filter((l) => l === "rotate")).toHaveLength(1);
-    expect(d.log.filter((l) => l.startsWith("status")).length).toBe(1 + 20);
+    // The preflight, the check before the rotation, then 20 polls.
+    expect(d.log.filter((l) => l.startsWith("status")).length).toBe(1 + 1 + 20);
     expect(d.log).toContain("PUT EMBER_AUTH_JWKS");
   });
 
   it("a rotation answer without wrappedUnder stops before any deletion, after refreshing EMBER_AUTH_JWKS", async () => {
     const d = deployment({ names: R123, confirms: false });
     await expect(d.rotate()).rejects.toThrow(/did not confirm .*EMBER_AUTH_SECRET_R3 is bound and signs; kept EMBER_AUTH_SECRET_R1\./);
-    expect(d.log).toEqual(["status → 2", "PUT EMBER_AUTH_SECRET_R3", "rotate", "PUT EMBER_AUTH_JWKS"]);
+    expect(d.log).toEqual(["status → 2", "PUT EMBER_AUTH_SECRET_R3", "status → 3", "rotate", "PUT EMBER_AUTH_JWKS"]);
   });
 
   it("with nothing older to delete, the stop message names none (no empty list)", async () => {
@@ -337,9 +388,68 @@ describe("key rotation by secret generation", () => {
   it("--jwt against an older runtime (no auth/status, no rotation ids) does not retry a failed rotation", async () => {
     const d = deployment({ names: R123, older: true, statusEndpoint: "missing", answers: ["commit-500"] });
     const err = await d.rotate(["jwt"]).then(() => null, (e: Error) => e);
-    expect(err?.message).toMatch(/did not answer \(internal: .*\) and was not retried \(this runtime cannot tell a retry from a new rotation\); it may have committed; EMBER_AUTH_JWKS was not refreshed/);
+    expect(err?.message).toMatch(/did not answer \(internal: .*\) and was not retried \(auth\/status: this runtime has no auth\/status endpoint .*: a retry could reach a handler that ignores the rotation id\); it may have committed; EMBER_AUTH_JWKS was not refreshed/);
+    expect(err?.message).toMatch(/check `ember keys status`; do not run the rotation again/);
     expect(d.minted()).toEqual(["k1"]);
     expect(d.log.filter((l) => l === "rotate")).toHaveLength(1);
+  });
+
+  it("a mixed-version rollout: the new version answers the preflight, an older one handles the POST and its answer is lost: no second POST", async () => {
+    const d = deployment({ names: R123, gradual: true, older: true, answers: ["lost-committed"] });
+    const err = await d.rotate().then(() => null, (e: Error) => e);
+    expect(err?.message).toMatch(/did not answer \(no answer \(fetch failed: socket hang up\)\) and was not retried \(the live deployment is not one version at 100% \(a gradual rollout\): a retry could reach a handler that ignores the rotation id\); it may have committed/);
+    expect(err?.message).toMatch(/check `ember keys status`: it should name generation 3/);
+    expect(err?.message).toMatch(/Do not run --auth-secret again/);
+    expect(d.log.filter((l) => l === "rotate")).toHaveLength(1);
+    expect(d.minted()).toEqual(["k1"]);
+    expect(d.log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
+    // It waited for the rollout to settle (90 s), then sent the one call.
+    expect(d.now() - Date.parse("2026-06-01T00:00:00Z")).toBeGreaterThanOrEqual(90_000);
+  });
+
+  it("a rollout that starts between two attempts: the failed call is not retried", async () => {
+    const d = deployment({ names: R123, gradualAfter: 1, answers: ["500"] });
+    const err = await d.rotate().then(() => null, (e: Error) => e);
+    expect(err?.message).toMatch(/and was not retried \(the live deployment is not one version at 100%/);
+    expect(d.log.filter((l) => l === "rotate")).toHaveLength(1);
+  });
+
+  it("auth/status still answered by the previous version (a deployment propagating): the run waits, then retries safely", async () => {
+    const d = deployment({ names: R123, lagMs: 50_000, answers: ["commit-500"] });
+    const r = await d.rotate();
+    expect(d.minted()).toEqual(["k1"]);
+    expect(d.log.filter((l) => l === "rotate")).toHaveLength(2);
+    expect(r.authSecret?.removed).toEqual(["EMBER_AUTH_SECRET_R1"]);
+    expect(d.now() - Date.parse("2026-06-01T00:00:00Z")).toBeGreaterThanOrEqual(50_000);
+  });
+
+  it("a runtime that does not name its version (no EMBER_VERSION binding): one call, never retried", async () => {
+    const d = deployment({ names: R123, version: false, answers: ["commit-500"] });
+    await expect(d.rotate()).rejects.toThrow(/was not retried \(the runtime does not name its version/);
+    expect(d.log.filter((l) => l === "rotate")).toHaveLength(1);
+    expect(d.minted()).toEqual(["k1"]);
+  });
+
+  it("a rotation refused with a 400 stops at once: one call, the error names it, nothing deleted", async () => {
+    const d = deployment({ names: R123, answers: ["400"] });
+    const err = await d.rotate().then(() => null, (e: Error) => e);
+    expect(err?.message).toMatch(/^keys rotate: bad_request: rotationId must be .*\. EMBER_AUTH_SECRET_R3 is bound and signs; kept EMBER_AUTH_SECRET_R1\./);
+    expect(d.log.filter((l) => l === "rotate")).toHaveLength(1);
+    expect(d.minted()).toEqual([]);
+    expect(d.log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
+  });
+
+  it("the confirmation poll keeps auth/status's failure: a refusal ends it at once, no answer at all after three reads", async () => {
+    const forbidden = deployment({ names: R123, statusFails: "forbidden" });
+    const e1 = await forbidden.rotate().then(() => null, (e: Error) => e);
+    expect(e1?.message).toMatch(/has not confirmed generation 3 \(auth\/status failed: forbidden: bad admin token\); EMBER_AUTH_SECRET_R3 is bound and signs/);
+    expect(forbidden.log.filter((l) => l.startsWith("status ✗"))).toHaveLength(1);
+    expect(forbidden.log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
+    const down = deployment({ names: R123, statusFails: "network" });
+    const e2 = await down.rotate().then(() => null, (e: Error) => e);
+    expect(e2?.message).toMatch(/has not confirmed generation 3 \(auth\/status failed on the last read: GET \/api\/_ember\/auth\/status failed: fetch failed: getaddrinfo ENOTFOUND w\.example\)/);
+    expect(down.log.filter((l) => l.startsWith("status ✗"))).toHaveLength(3);
+    expect(down.log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
   });
 
   it("a generation another run wrote meanwhile is never overwritten: refused before the write", async () => {
@@ -409,5 +519,47 @@ describe("the stop messages' deletion path", () => {
   it("names no command that cannot delete an EMBER_* generation: ember env rm refuses managed names", async () => {
     const { envRm } = await import("../src/env.ts");
     await expect(envRm({} as never, "EMBER_AUTH_SECRET_R1")).rejects.toThrow(/EMBER_\* names are managed by ember/);
+  });
+});
+
+describe("ember keys rotate (the process)", () => {
+  /**
+   * The real `ember` binary, with `fetch` answered in the process by a module loaded first (`--import`): the Cloudflare
+   * API (secrets, deployments) and the deployment, whose rotation always fails after the new secret is written. Timers
+   * run at once.
+   */
+  const FAKE = `
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, _ms, ...a) => realSetTimeout(fn, 0, ...a);
+    const names = ["EMBER_AUTH_SECRET"];
+    const cf = (result) => Response.json({ success: true, result, errors: [] });
+    globalThis.fetch = async (u, init = {}) => {
+      const url = new URL(String(u));
+      const m = init.method ?? "GET";
+      if (url.hostname === "api.cloudflare.com") {
+        if (url.pathname.endsWith("/deployments")) return cf({ deployments: [{ created_on: "2020-01-01T00:00:00Z", versions: [{ version_id: "v1", percentage: 100 }] }] });
+        if (url.pathname.endsWith("/secrets") && m === "GET") return cf(names.map((name) => ({ name, type: "secret_text" })));
+        if (url.pathname.endsWith("/secrets") && m === "PUT") return (names.push(JSON.parse(init.body).name), cf(null));
+        return Response.json({ success: false, errors: [{ code: 1, message: "unexpected " + m + " " + url.pathname }] }, { status: 400 });
+      }
+      if (url.pathname === "/api/_ember/auth/status") return Response.json({ ok: true, grantKey: "absent", wrappedUnder: names.length - 1, version: "v1" });
+      if (url.pathname === "/api/_ember/keys/rotate") return Response.json({ ok: false, error: { code: "internal", message: "boom" } }, { status: 500 });
+      return new Response("{}", { status: 404 });
+    };
+  `;
+
+  it("--auth-secret that fails after writing the new secret exits 1 and says what is bound", () => {
+    const project = sampleProject("keys-rotate-exit");
+    try {
+      const fake = join(project.root, "fake-fetch.mjs");
+      writeFileSync(fake, FAKE);
+      const env = { ...process.env, CLOUDFLARE_ACCOUNT_ID: "acct", CLOUDFLARE_API_TOKEN: "token", EMBER_ADMIN_TOKEN: "admin" };
+      const bin = fileURLToPath(new URL("../bin/ember.js", import.meta.url));
+      const r = spawnSync(process.execPath, ["--import", pathToFileURL(fake).href, bin, "keys", "rotate", "--auth-secret", "--yes", "--url", "https://w.example"], { cwd: project.root, env, encoding: "utf8" });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toMatch(/^ember: keys rotate: the rotation did not answer \(internal: boom\) after 20 attempts with one rotation id; it may have committed.*EMBER_AUTH_SECRET_R1 is bound and signs/m);
+    } finally {
+      cleanup(project);
+    }
   });
 });
