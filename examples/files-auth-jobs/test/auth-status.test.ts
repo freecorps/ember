@@ -28,8 +28,7 @@ describe("auth key status (admin)", () => {
     const status = await admin("auth/status");
     expect(status.status).toBe(200);
     // No grant key: Worker-side refresh is off, so nothing generated one.
-    // `version`: no EMBER_VERSION binding in this test Worker (`ember deploy` binds one), so null.
-    expect(await status.json()).toEqual({ ok: true, grantKey: "absent", wrappedUnder: 0, version: null });
+    expect(await status.json()).toEqual({ ok: true, grantKey: "absent", wrappedUnder: 0 });
   });
 
   it("keys/rotate with a rotation id: applied once, a retry answers the recorded rotation; keys are the Auth DO's set", async () => {
@@ -70,5 +69,30 @@ describe("auth key status (admin)", () => {
       expect((await rotate(bad)).status, bad).toBe(400);
     }
     expect((await rotate(JSON.stringify({ rotationId: `other-${crypto.randomUUID()}` }))).body.kids).toHaveLength(first.body.kids.length + 3);
+  });
+
+  it("keys/rotate-once: the id required (400 without or malformed), applied once, echoed; listed as a feature", async () => {
+    type Rotated = { ok: boolean; kids: string[]; keys: Array<{ kid: string }>; wrappedUnder?: number; replayed?: boolean; rotationId?: string; error?: { code: string } };
+    const once = async (body?: string) => {
+      const r = await admin("keys/rotate-once", { method: "POST", ...(body === undefined ? {} : { body }) });
+      return { status: r.status, body: (await r.json()) as Rotated };
+    };
+    const caps = (await (await admin("capabilities")).json()) as { features: string[] };
+    expect(caps.features).toContain("keys/rotate-once");
+    expect((await admin("keys/rotate-once")).status).toBe(405);
+    const before = (await (await admin("keys/rotate", { method: "POST" })).json()) as Rotated;
+    for (const bad of [undefined, "{}", JSON.stringify({ rotationId: "short" }), JSON.stringify({ rotationId: 42 }), "[]", "{not json", JSON.stringify({ rotationID: `test-${crypto.randomUUID()}` })]) {
+      expect((await once(bad)).status, String(bad)).toBe(400);
+    }
+    const rotationId = `once-${crypto.randomUUID()}`;
+    const first = await once(JSON.stringify({ rotationId }));
+    expect(first.status).toBe(200);
+    expect(first.body).toMatchObject({ ok: true, rotationId });
+    expect(first.body.replayed).toBeUndefined();
+    expect(first.body.kids).toHaveLength(before.kids.length + 1);
+    const again = await once(JSON.stringify({ rotationId }));
+    expect(again.body).toEqual({ ...first.body, replayed: true });
+    // The 400s rotated nothing.
+    expect(again.body.kids).toHaveLength(before.kids.length + 1);
   });
 });

@@ -80,6 +80,12 @@ export interface EmberAuthHook {
    */
   rotateKeys?(env: EmberEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
   /**
+   * `POST /api/_ember/keys/rotate-once` (`ember keys rotate`): `rotateKeys` with its rotation id required and applied
+   * once, through an Auth DO method an older auth package lacks (so nothing is minted by a handler that would ignore the
+   * id). Absent: that route answers 501.
+   */
+  rotateKeysOnce?(env: EmberEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  /**
    * `GET /api/_ember/auth/status` (`ember keys status`): the grant key's state and the generation the key material is
    * wrapped under (docs/design/auth-refresh.md §4.3).
    */

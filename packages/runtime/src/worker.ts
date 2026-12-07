@@ -678,11 +678,15 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             return actions(env).runHttp(hit.route, new Request(new URL(path, url.origin), { headers: { accept: "text/html" } }), null, (p) => ctx.waitUntil(p));
           } });
           if (extra) return extra;
-          if (url.pathname === "/api/_ember/keys/rotate") {
+          if (url.pathname === "/api/_ember/keys/rotate" || url.pathname === "/api/_ember/keys/rotate-once") {
+            // `keys/rotate`: `{ rotationId }` optional (the dashboard sends `{}`, older CLIs no body). `keys/rotate-once`
+            // (the CLI's): the id required, applied once down to the Auth DO (`rotateKeysOnce` → `rotateJwksOnce`), so a
+            // retry mints nothing; a runtime without the route answers 404 and an auth package without the hook 501,
+            // neither minting: whichever version serves a retry, it is safe (docs/design/auth-refresh.md §4.3).
+            const once = url.pathname === "/api/_ember/keys/rotate-once";
             if (request.method !== "POST") return error(405, "method_not_allowed", "use POST");
             if (!config.auth?.rotateKeys) return error(404, "no_local_auth", noLocalAuth(config, "nothing to rotate"));
-            // `{ rotationId }` (optional; the dashboard sends `{}`): the CLI's id for its run, which makes a retry
-            // answer the recorded rotation instead of minting another key (docs/design/auth-refresh.md §4.3).
+            if (once && !config.auth.rotateKeysOnce) return error(501, "rotate_once_unsupported", "this @freecorps/ember-auth cannot apply rotation ids: update it and redeploy; nothing was rotated");
             const text = await readLimitedText(request, MAX_HTTP_BODY_BYTES);
             if (text === null) return tooLarge();
             // Only no body, `{}` or `{ rotationId }`: anything else (not JSON, not an object, another key such as a
@@ -700,7 +704,12 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             if (rotationId !== undefined && (typeof rotationId !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(rotationId))) {
               return error(400, "bad_request", "rotationId must be 16 to 128 characters of [A-Za-z0-9_-]");
             }
-            const jwks = await (rotationId === undefined ? config.auth.rotateKeys(env) : config.auth.rotateKeys(env, { rotationId }));
+            if (once && rotationId === undefined) return error(400, "bad_request", "keys/rotate-once needs { rotationId }");
+            const jwks = await (once
+              ? config.auth.rotateKeysOnce!(env, rotationId as string)
+              : rotationId === undefined
+                ? config.auth.rotateKeys(env)
+                : config.auth.rotateKeys(env, { rotationId }));
             // `wrappedUnder`: the CLI's confirmation before it deletes older auth secret generations (absent from an
             // older auth package, which the CLI refuses to go on with). `keys`: the Auth DO's own JWKS, which the CLI
             // copies into EMBER_AUTH_JWKS (the public /api/auth/jwks is the serving isolate's cached copy). `rotationId`

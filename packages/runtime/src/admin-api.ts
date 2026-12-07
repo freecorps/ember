@@ -118,6 +118,9 @@ export const ADMIN_FEATURES = [
   // level 21 (#217): the auth key material's state (`ember keys status`): `{ grantKey, wrappedUnder }`; `keys/rotate`
   // also answers `wrappedUnder`
   "auth/status",
+  // level 21 (#217): `POST keys/rotate-once` with `{ rotationId }` (required), applied once down to the Auth DO, so a
+  // retry mints nothing; an older runtime answers 404 there (`ember keys rotate` retries), never a second key
+  "keys/rotate-once",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -1043,9 +1046,7 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
     try {
       // Called on the hook (never detached): an implementation may read `this`.
       const s = await auth.status(deps.env);
-      // `version`: the Worker version that answered (null without the EMBER_VERSION binding). Status and rotation ids
-      // ship together, so `ember keys rotate` retries a rotation only once that version serves 100% of the traffic.
-      return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder, version: workerVersion(deps.env) });
+      return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder });
     } catch (e) {
       return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);
     }

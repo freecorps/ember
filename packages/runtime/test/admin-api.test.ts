@@ -142,15 +142,15 @@ describe("GET /api/_ember/capabilities", () => {
 
 describe("GET /api/_ember/auth/status (#217)", () => {
   const url = new URL("http://ember/api/_ember/auth/status");
-  const depsWith = (auth: unknown, env: object = {}) =>
+  const depsWith = (auth: unknown) =>
     ({
       config: { auth },
-      env,
+      env: {},
       json: (b: unknown, status = 200) => Response.json(b, { status }),
       error: (status: number, code: string, message: string) => Response.json({ ok: false, error: { code, message } }, { status }),
     }) as unknown as AdminDeps;
-  const get = async (auth: unknown, method = "GET", env: object = {}) => {
-    const res = (await handleAdminApi(new Request(url, { method }), url, depsWith(auth, env)))!;
+  const get = async (auth: unknown, method = "GET") => {
+    const res = (await handleAdminApi(new Request(url, { method }), url, depsWith(auth)))!;
     return { status: res.status, body: (await res.json()) as Record<string, unknown> };
   };
 
@@ -158,10 +158,9 @@ describe("GET /api/_ember/auth/status (#217)", () => {
     expect(ADMIN_FEATURES).toContain("auth/status");
     const seen: unknown[] = [];
     const auth = { verify: () => null, rotateKeys: async () => ({ keys: [] }), status: async (env: unknown) => (seen.push(env), { grantKey: "ok", wrappedUnder: 2, extra: "dropped" }) };
-    expect(await get(auth)).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 2, version: null } });
+    expect(await get(auth)).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 2 } });
     expect(seen).toEqual([{}]);
-    // The Worker version that answered (EMBER_VERSION): what `ember keys rotate` compares with the live deployment.
-    expect((await get(auth, "GET", { EMBER_VERSION: { id: "v-123" } })).body).toEqual({ ok: true, grantKey: "ok", wrappedUnder: 2, version: "v-123" });
+    expect(ADMIN_FEATURES).toContain("keys/rotate-once");
     expect((await get(auth, "POST")).status).toBe(405);
     // The hook is called with its receiver: a class-based hook reading `this` works.
     class Hook {
@@ -176,7 +175,7 @@ describe("GET /api/_ember/auth/status (#217)", () => {
         return { grantKey: "absent" as const, wrappedUnder: this.#wrappedUnder };
       }
     }
-    expect(await get(new Hook())).toEqual({ status: 200, body: { ok: true, grantKey: "absent", wrappedUnder: 5, version: null } });
+    expect(await get(new Hook())).toEqual({ status: 200, body: { ok: true, grantKey: "absent", wrappedUnder: 5 } });
     const failing = { ...auth, status: async () => Promise.reject(new Error("boom")) };
     expect(await get(failing)).toEqual({ status: 500, body: { ok: false, error: { code: "AuthError", message: "boom" } } });
   });
