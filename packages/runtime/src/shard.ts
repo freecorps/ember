@@ -99,11 +99,11 @@ import {
   type Id,
   type ServerMessage,
 } from "./protocol.ts";
-import { bucketOf, fileSignerFromEnv, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
+import { fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
 import { isDirectoryId, rootStub, shardStub, singletonStub } from "./stubs.ts";
-import { directoryRoleAtBoot, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type DirRootStatus, type DirShardRow } from "./directory.ts";
+import { directoryRoleAtBoot, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type DirRootStatus, type DirShardRow } from "./directory.ts";
 import type { DirLayoutRecord, UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
@@ -278,7 +278,7 @@ export function runtimeSchemaAhead(stored: string | null): boolean {
  * another shard, a newer `n`): the value is then read as today (a non-number refuses with `RuntimeSchemaTooNew`).
  */
 export function catalogMarker(stored: string | null, shard: string | null | undefined): string | null {
-  const m = stored === null ? null : /^(\d+)\+catalog$/.exec(stored);
+  const m = stored === null ? null : /^(0|[1-9]\d*)\+catalog$/.exec(stored);
   return m && shard === REPLICATED_SOURCE && Number(m[1]) <= RUNTIME_SCHEMA ? m[1]! : null;
 }
 
@@ -425,7 +425,7 @@ const JOB_STATES_OF: Record<ScheduledFunctionStateKind, string[]> = {
 
 /** Per-isolate cache: DO id -> schema version already verified in this isolate. */
 const verifiedInIsolate = new Map<string, string>();
-/** Tests: the next boot of `id` in this isolate verifies its storage again (as a fresh isolate would). */
+/** @internal Tests only: the next boot of `id` in this isolate verifies its storage again (as a fresh isolate would). */
 export function forgetVerifiedInIsolate(id: string): void {
   verifiedInIsolate.delete(id);
 }
@@ -1900,7 +1900,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private dirFor(want: { kind: "bucket"; b: number }): DirBucket | DirRefusal;
   private dirFor(want: { kind: "root" }): DirRoot | DirRefusal;
   private dirFor(want: DirRole): DirBucket | DirRoot | DirRefusal {
-    if (want.kind === "bucket" && !(Number.isInteger(want.b) && want.b >= 0 && want.b < 4096)) return refuse("DirectoryRole", "bucket", `not a bucket: ${String(want.b)}`);
+    if (want.kind === "bucket" && !isBucketNumber(want.b)) return refuse("DirectoryRole", "bucket", `not a bucket: ${String(want.b)}`);
     if (this.dirDeferred && !this.appBooting && isDirectoryId(this.env, this.ctx.id, want)) {
       this.dirDeferred = false;
       this.dir = this.openDir(want, false);
@@ -3984,7 +3984,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const batch = this.driver.transaction(() => this.files.gcBegin(Date.now(), 100));
     if (!batch.length) return 0;
     const keys = [...new Set(batch.filter((b) => b.deleteObject).map((b) => b.key))];
-    const bucket = bucketOf(this.env);
+    const bucket = r2BucketOf(this.env);
     try {
       if (keys.length && bucket) await bucket.delete(keys);
     } catch (e) {

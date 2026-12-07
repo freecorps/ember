@@ -7,6 +7,7 @@
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { action, bucketOf, DIR_PROTOCOL, type ActionCtx, type DirLayoutRecord } from "@freecorps/ember-server";
+import { dirRoleOfName } from "../src/directory.ts";
 import { catalogMarker, forgetVerifiedInIsolate, runtimeSchemaAhead, type Shard } from "../src/shard.ts";
 import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
 import { ActionRunner, type EmberConfig, type ShardApi } from "../src/index.ts";
@@ -125,9 +126,57 @@ describe("directory roles (catalog §2.1)", () => {
     expect(await schemaOf(bucket(3))).toEqual(BUCKET_TABLES);
   });
 
-  it("pre-bucket code reads the marker as a newer runtime schema and refuses before any DDL", () => {
-    // `runtimeSchemaAhead` is the pre-bucket boot's check (unchanged for every value but `"<n>+catalog"` on global:main).
-    expect(runtimeSchemaAhead("dir")).toBe(true);
+  it("I9 by statement log: every statement a bucket and the root run names only _ember_rt_meta or _ember_dir_* tables", async () => {
+    await adopted();
+    const b = 21;
+    await bucket(b).dirKinds(b); // booted: its first transaction is checked by the schema test above
+    // Log every statement the two objects run from here on (the instances keep the wrapper until they restart).
+    const tap = (stub: DurableObjectStub<Shard>) =>
+      runInDurableObject(stub, (_i: Shard, state) => {
+        const sql = state.storage.sql as SqlStorage & { log?: string[] };
+        const exec = sql.exec.bind(sql);
+        sql.log = [];
+        sql.exec = ((q: string, ...a: SqlStorageValue[]) => (sql.log!.push(q), exec(q, ...a))) as SqlStorage["exec"];
+      });
+    const logOf = (stub: DurableObjectStub<Shard>) => runInDurableObject(stub, (_i: Shard, state) => [...((state.storage.sql as SqlStorage & { log?: string[] }).log ?? [])]);
+    await tap(bucket(b));
+    await tap(root());
+    const [s1, s2] = namesIn(b, "i9", 2);
+    expect(await bucket(b).dirRegister({ ...L, b, shard: s1! })).toMatchObject({ ok: true });
+    expect(await bucket(b).dirImport({ ...L, b, rows: [{ shard: s2!, registeredAt: 1 }] })).toMatchObject({ ok: true });
+    expect(await bucket(b).dirPage({ ...L, b, ns: "shards", range: "i9" })).toMatchObject({ ok: true });
+    expect(await bucket(b).dirGet({ b, shard: s1! })).toMatchObject({ ok: true });
+    expect(await bucket(b).dirKinds(b)).toMatchObject({ ok: true });
+    expect(await root().dirOccupancy({ p: DIR_PROTOCOL, record: REC, ns: "shards" })).toMatchObject({ ok: true });
+    expect(await root().adopt({ record: REC, fence: 1000 })).toMatchObject({ ok: true });
+    expect(await root().dirRootStatus()).toMatchObject({ ok: true });
+    const statements = [...(await logOf(bucket(b))), ...(await logOf(root()))];
+    expect(statements.length).toBeGreaterThan(10);
+    for (const q of statements) {
+      const tables = [...q.matchAll(/\b(?:FROM|INTO|UPDATE|JOIN|TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ON)\s+([A-Za-z_][A-Za-z0-9_]*)/gi)].map((m) => m[1]!).filter((t) => !/^(CONFLICT|SET)$/i.test(t)); // `ON CONFLICT`, `DO UPDATE SET`
+      expect(tables.length, q).toBeGreaterThan(0);
+      for (const t of tables) expect(t, q).toMatch(/^_ember_(rt_meta|dir_[a-z_]+)$/);
+    }
+  });
+
+  it("a _dir: name past the largest N is no directory role (it can never serve)", () => {
+    expect(dirRoleOfName("_dir:4095")).toEqual({ kind: "bucket", b: 4095 });
+    expect(dirRoleOfName("_dir:4096")).toBeNull();
+    expect(dirRoleOfName("_dir:5000")).toBeNull();
+    expect(dirRoleOfName("_dir:007")).toBeNull();
+    expect(dirRoleOfName("_dir:root")).toEqual({ kind: "root" });
+  });
+
+  it("pre-bucket code reads the marker of a bucket and of the root as a newer runtime schema and refuses before any DDL", async () => {
+    // `runtimeSchemaAhead` is the pre-bucket boot's check, the same function as in v0.10.0 (this slice adds no case to
+    // it: `"<n>+catalog"` is read by `catalogMarker` before it), so an older runtime booting either object refuses it.
+    await adopted();
+    await bucket(4).dirKinds(4);
+    for (const stub of [bucket(4), root()]) {
+      const marker = (await metaOf(stub)).rt_schema;
+      expect(marker).toBe("dir");
+      expect(runtimeSchemaAhead(marker!)).toBe(true);
+    }
     expect(runtimeSchemaAhead("5")).toBe(false);
   });
 
@@ -214,8 +263,14 @@ describe("the root (catalog §4.5, §9.1)", () => {
     const gidxSame = await root().dirOccupancy({ p: DIR_PROTOCOL, record: REC, ns: "gidx", grp: "same" });
     expect(shardsSame).toMatchObject({ ok: true, buckets: [["shards", "same", 1]] });
     expect(gidxSame).toMatchObject({ ok: true, buckets: [["gidx", "same", 1], ["gidx", "same", 2]] });
-    // A reader carrying another record is refused.
+    // A reader carrying another record is refused, and so is an unknown namespace.
     expect(await root().dirOccupancy({ p: DIR_PROTOCOL, record: { ...REC, incarnation: "zz" }, ns: "shards" })).toMatchObject({ ok: false, reason: "layout" });
+    expect(await root().dirOccupancy({ p: DIR_PROTOCOL, record: REC, ns: "nope" })).toMatchObject({ ok: false, reason: "namespace" });
+    // A bucket whose caller sent another layout is refused before the root records anything (#218 review).
+    expect(await root().dirOccupy({ p: DIR_PROTOCOL, b: 3, pairs: [["shards", "wrongly"]], layout: { n: 64, incarnation: REC.incarnation } })).toMatchObject({ ok: false, reason: "layout" });
+    expect(await root().dirOccupy({ p: DIR_PROTOCOL, b: 3, pairs: [["shards", "wrongly"]], layout: { n: N, incarnation: "zz" } })).toMatchObject({ ok: false, reason: "layout" });
+    expect(await root().dirOccupancy({ p: DIR_PROTOCOL, record: REC, ns: "shards", grp: "wrongly" })).toMatchObject({ ok: true, buckets: [] });
+    expect(await root().dirOccupy({ p: DIR_PROTOCOL, b: 3, pairs: [["shards", "wrongly"]], layout: { n: N, incarnation: REC.incarnation } })).toMatchObject({ ok: true, adopted: true });
   });
 
   it("a restart keeps the root's identity and record (dir_do_id is drawn once)", async () => {
@@ -267,6 +322,10 @@ describe("bucket RPCs (catalog §3, §5)", () => {
     expect(await bucket(b).dirRegister({ ...L, n: 64, b, shard: at64 })).toMatchObject({ ok: false, reason: "layout" });
     expect(await bucket(b).dirRegister({ ...L, p: 0, b, shard: mine })).toMatchObject({ ok: false, reason: "protocol" });
     expect(await bucket(b).dirRegister({ ...L, b, shard: "_dir:root" })).toMatchObject({ ok: false, reason: "shard" });
+    // global:main is never in the catalog (today's registerInDirectory refuses it too).
+    const gb = bucketOf("global:main", N);
+    expect(await bucket(gb).dirRegister({ ...L, b: gb, shard: "global:main" })).toMatchObject({ ok: false, reason: "shard" });
+    expect(await bucket(gb).dirImport({ ...L, b: gb, rows: [{ shard: "global:main", registeredAt: 1 }] })).toMatchObject({ ok: false, reason: "shard" });
     expect(await bucket(b).dirGet({ b, shard: other })).toMatchObject({ ok: false, reason: "route" });
     expect(await bucket(b).dirImport({ ...L, b, rows: [{ shard: mine, registeredAt: 1 }, { shard: other, registeredAt: 1 }] })).toMatchObject({ ok: false, reason: "route" });
     expect(await rowsOf(bucket(b), "SELECT * FROM _ember_dir_shards")).toEqual(rows);
@@ -345,8 +404,12 @@ describe("bucket RPCs (catalog §3, §5)", () => {
     await adopted();
     const b = 17;
     const names = namesIn(b, "burst", 12);
-    const calls = await rootCalls(() => Promise.all(names.map((shard) => bucket(b).dirRegister({ ...L, b, shard }))))();
+    // Callers at different protocol levels share the one call: the bucket calls the root with its own protocol, and
+    // each caller gets the bucket's own `p` back (the caller uses the lower one, §4.1).
+    const answers: unknown[] = [];
+    const calls = await rootCalls(() => Promise.all(names.map((shard, i) => bucket(b).dirRegister({ ...L, p: DIR_PROTOCOL + (i % 3), b, shard }).then((a) => answers.push(a)))))();
     expect(calls).toEqual(["root.dirOccupy"]);
+    for (const a of answers) expect(a).toMatchObject({ ok: true, p: DIR_PROTOCOL });
     expect(await rowsOf(bucket(b), "SELECT shards FROM _ember_dir_stats WHERE kind = 'burst'")).toEqual([{ shards: 12 }]);
     // Held now: later registrations of the group make no root call; a new group makes one.
     expect(await rootCalls(() => bucket(b).dirRegister({ ...L, b, shard: namesIn(b, "burst", 13)[12]! }))()).toEqual([]);

@@ -96,7 +96,7 @@ export interface StuckCollectResult {
 
 const str = (x: unknown): string | undefined => (typeof x === "string" && x ? x : undefined);
 
-export function bucketOf(env: EmberEnv): R2Bucket | null {
+export function r2BucketOf(env: EmberEnv): R2Bucket | null {
   return (env.EMBER_FILES as R2Bucket | undefined) ?? null;
 }
 
@@ -136,7 +136,7 @@ export function rotatedSecrets(env: Record<string, unknown>, name: string): stri
  * mount `basePath` in them. Null without a bucket.
  */
 export function fileSignerFromEnv(env: EmberEnv, basePath = ""): FileSigner | null {
-  if (!bucketOf(env)) return null;
+  if (!r2BucketOf(env)) return null;
   const s3 = s3ConfigFromEnv(env);
   if (s3) return s3Signer(s3);
   let secret = rotatedSecrets(env, "EMBER_STORAGE_SECRET")[0];
@@ -358,7 +358,7 @@ function partUrls(signer: FileSigner, key: string, uploadId: string, nums: numbe
 export async function handleStorageRequest(request: Request, url: URL, deps: StorageDeps): Promise<Response | null> {
   if (!url.pathname.startsWith("/api/storage/")) return null;
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
-  const bucket = bucketOf(deps.env);
+  const bucket = r2BucketOf(deps.env);
   if (!bucket) return fail(501, "storage_disabled", "this deployment has no EMBER_FILES bucket");
   const route = url.pathname.slice("/api/storage/".length);
 
@@ -526,7 +526,7 @@ export function isR2Event(body: unknown): body is R2EventMessage {
 export async function handleR2Event(msg: R2EventMessage, deps: StorageDeps): Promise<{ confirmed: string[] }> {
   const confirmed: string[] = [];
   if (/delete/i.test(msg.action) || /lifecycle/i.test(msg.action)) return { confirmed };
-  const bucket = bucketOf(deps.env);
+  const bucket = r2BucketOf(deps.env);
   const parsed = parseFileKey(msg.object.key);
   if (!bucket || !parsed) return { confirmed };
   const shard = deps.checkShard(parsed.shard);
@@ -604,7 +604,7 @@ async function dropUnreferenced(rpc: FileRpc, bucket: R2Bucket, shard: string, k
 
 export function actionStorage(env: EmberEnv, shard: string, rpc: () => FileRpc): ActionStorage {
   const bucket = () => {
-    const b = bucketOf(env);
+    const b = r2BucketOf(env);
     if (!b) throw Object.assign(new Error("storage is not configured (no EMBER_FILES bucket binding)"), { code: "StorageError" });
     return b;
   };

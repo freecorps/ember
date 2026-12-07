@@ -9,7 +9,7 @@
 // Refusals are answers, not exceptions (`DirRefusal`): they cross RPC intact. `DirectoryMismatch` is the internal
 // refusal of catalog §4.1 (W13): a caller that cannot recover maps it to `Unavailable` with `reason: "protocol"`.
 
-import { bucketOf, DIR_PROTOCOL, isDirBuckets, negotiateDirProtocol, sameDirLayout, wellFormed, type DirLayoutRecord } from "@freecorps/ember-server";
+import { bucketOf, DIR_MAX_BUCKETS, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, negotiateDirProtocol, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirLayoutRecord } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
 
 /** The root's instance name, and each bucket's (`b` decimal, unpadded). */
@@ -37,19 +37,25 @@ export type DirAnswer<T> = ({ ok: true } & T) | DirRefusal;
 
 export const refuse = (code: DirRefusalCode, reason: string, message: string): DirRefusal => ({ ok: false, code, reason, message });
 
-/** The role a `_dir:` name gives (`_dir:root`, `_dir:<b>` with `b` decimal and unpadded), else null. */
+/** Whether `b` can be a bucket of some layout: an integer in 0..DIR_MAX_BUCKETS-1. */
+export const isBucketNumber = (b: unknown): b is number => Number.isInteger(b) && (b as number) >= 0 && (b as number) < DIR_MAX_BUCKETS;
+
+/** The bucket `<prefix><b>` names (`b` decimal, unpadded, below DIR_MAX_BUCKETS), else null. */
+function bucketIn(v: string | undefined, prefix: string): DirRole | null {
+  const m = v === undefined || !v.startsWith(prefix) ? null : /^(0|[1-9]\d{0,3})$/.exec(v.slice(prefix.length));
+  const b = m ? Number(m[1]) : NaN;
+  return isBucketNumber(b) ? { kind: "bucket", b } : null;
+}
+
+/** The role a `_dir:` name gives (`_dir:root`, `_dir:<b>` with `b` decimal, unpadded and below 4096), else null. */
 export function dirRoleOfName(name: string | undefined): DirRole | null {
-  if (name === DIR_ROOT) return { kind: "root" };
-  const m = name === undefined ? null : /^_dir:(0|[1-9]\d{0,3})$/.exec(name);
-  return m ? { kind: "bucket", b: Number(m[1]) } : null;
+  return name === DIR_ROOT ? { kind: "root" } : bucketIn(name, "_dir:");
 }
 
 /** `dir_role` as persisted (`bucket:<b>` or `root`). */
 const roleText = (r: DirRole): string => (r.kind === "root" ? "root" : `bucket:${r.b}`);
 function roleOfText(v: string | undefined): DirRole | null {
-  if (v === "root") return { kind: "root" };
-  const m = v === undefined ? null : /^bucket:(0|[1-9]\d{0,3})$/.exec(v);
-  return m ? { kind: "bucket", b: Number(m[1]) } : null;
+  return v === "root" ? { kind: "root" } : bucketIn(v, "bucket:");
 }
 
 export const sameRole = (a: DirRole, b: DirRole): boolean => a.kind === b.kind && (a.kind === "root" || a.b === (b as { b: number }).b);
@@ -204,34 +210,42 @@ export class DirBucket extends DirectoryObject {
     return (this.role as { b: number }).b;
   }
 
-  /** Protocol, route and layout checks shared by the writes and the page (catalog §4.1, I3). */
-  private check(a: DirLayoutArgs, shards: readonly string[]): DirRefusal | number {
-    const p = negotiateDirProtocol(a.p);
-    if (p === null) return refuse("DirectoryMismatch", "protocol", `bucket ${this.b} serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
+  /**
+   * Protocol, route and layout checks shared by the writes and the page (catalog §4.1, I3). The common protocol must be
+   * at or above the floor; the answer carries the bucket's own (`DIR_PROTOCOL`), and the caller uses the lower one.
+   */
+  private check(a: DirLayoutArgs, shards: readonly string[]): DirRefusal | null {
+    if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `bucket ${this.b} serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
     if (!isDirBuckets(a.n) || typeof a.incarnation !== "string") return refuse("DirectoryMismatch", "layout", "a directory call needs a valid n and incarnation");
     for (const s of shards) {
       if (typeof s !== "string" || !isValidShardName(s)) return refuse("DirectoryMismatch", "shard", `not a shard name: ${JSON.stringify(s)}`);
+      // `global:main` is never in the catalog (`list("global")` answers it without one; today's registerInDirectory refuses it too).
+      if (s === REPLICATED_SOURCE) return refuse("DirectoryMismatch", "shard", `${REPLICATED_SOURCE} is not registered in the catalog`);
       if (bucketOf(s, a.n) !== this.b) return refuse("DirectoryMismatch", "route", `${s} belongs to bucket ${bucketOf(s, a.n)} at n = ${a.n}, not ${this.b}`);
     }
     const mine = this.record();
     if (mine && !sameDirLayout(mine, { layout: "buckets", n: a.n, incarnation: a.incarnation })) {
       return refuse("DirectoryMismatch", "layout", `bucket ${this.b} holds n = ${mine.n}, incarnation ${mine.incarnation}; the caller sent n = ${a.n}, incarnation ${a.incarnation}`);
     }
-    return p;
+    return null;
   }
 
   /**
    * Makes sure `(ns, grp)` is in the root's occupancy before a row of it is committed (§4.5): the pair is held, or this
    * awaits the one `dirOccupy` in flight for it (single flight, V8; a failed call clears it and the next write retries).
-   * The answer's record is adopted (sticky) and the root's `dir_do_id` remembered as `root_do_id`.
+   * The answer's record is adopted (sticky) and the root's `dir_do_id` remembered as `root_do_id`. The bucket is the
+   * root's caller: it sends its own highest protocol, whatever its own caller negotiated, so one call serves every
+   * caller of the pair.
    */
-  private async occupy(ns: string, grp: string, p: number): Promise<DirRefusal | null> {
+  private async occupy(ns: string, grp: string, layout: { n: number; incarnation: string }): Promise<DirRefusal | null> {
     if (this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", ns, grp).length) return null;
-    const key = `${ns}\u0000${grp}`;
+    // The caller's layout goes with the call, so the root refuses another layout before it records any occupancy; it is
+    // part of the key (callers that agree share one call, V8; only a misconfigured caller makes its own).
+    const key = `${ns}\u0000${grp}\u0000${layout.n}\u0000${layout.incarnation}`;
     let call = this.occupying.get(key);
     if (!call) {
       const rootDoId = this.meta("root_do_id");
-      call = this.callRoot({ p, b: this.b, pairs: [[ns, grp]], ...(rootDoId ? { rootDoId } : {}) });
+      call = this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs: [[ns, grp]], layout: { n: layout.n, incarnation: layout.incarnation }, ...(rootDoId ? { rootDoId } : {}) });
       this.occupying.set(key, call);
       call.then(
         (ans) => {
@@ -243,6 +257,7 @@ export class DirBucket extends DirectoryObject {
     const ans = await call;
     if (!ans.ok) return ans;
     if (!ans.adopted) return refuse("DirectoryMismatch", "not-adopted", "the directory root has adopted no layout");
+    if (negotiateDirProtocol(ans.p) === null) return refuse("DirectoryMismatch", "protocol", `the directory root answered protocol ${String(ans.p)}, below this bucket's floor`);
     const mine = this.record();
     if (mine && !sameDirLayout(mine, ans.record)) return refuse("DirectoryMismatch", "layout", `bucket ${this.b} holds n = ${mine.n}, incarnation ${mine.incarnation}, the root answered another layout`);
     if (!mine) this.setMeta("dir_layout", JSON.stringify({ layout: "buckets", n: ans.record.n, incarnation: ans.record.incarnation }));
@@ -251,11 +266,9 @@ export class DirBucket extends DirectoryObject {
   }
 
   /** Occupies every group of `kinds`, then re-checks the layout the root's answer may just have adopted. */
-  private async occupyAll(a: DirLayoutArgs, kinds: Iterable<string>, p: number): Promise<DirRefusal | null> {
-    const refused = (await Promise.all([...new Set(kinds)].map((k) => this.occupy(SHARDS, k, p)))).find((r) => r !== null);
-    if (refused) return refused;
-    const again = this.check(a, []);
-    return typeof again === "number" ? null : again;
+  private async occupyAll(a: DirLayoutArgs, kinds: Iterable<string>): Promise<DirRefusal | null> {
+    const refused = (await Promise.all([...new Set(kinds)].map((k) => this.occupy(SHARDS, k, a)))).find((r) => r !== null);
+    return refused ?? this.check(a, []);
   }
 
   /** `count(table, key) += d`, the row deleted when it reaches 0 (the counters hold only values some row has). */
@@ -309,31 +322,31 @@ export class DirBucket extends DirectoryObject {
 
   /** `dirRegister` (catalog §5): the shard's row, after its group's occupancy; the bucket's clock stamps it. */
   async register(a: DirRegisterArgs): Promise<DirAnswer<DirRegistered>> {
-    const p = this.check(a, [a.shard]);
-    if (typeof p !== "number") return p;
+    const bad = this.check(a, [a.shard]);
+    if (bad) return bad;
     const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
     const kind = a.shard.slice(0, a.shard.indexOf(":"));
-    const refused = await this.occupyAll(a, [kind], p);
+    const refused = await this.occupyAll(a, [kind]);
     if (refused) return refused;
     const now = Date.now();
     const r = this.storage.transactionSync(() => {
       this.holdKinds([kind], now);
       return this.upsert(a.shard, now, gen, "shard");
     });
-    return { ok: true, registeredAt: r.registeredAt, gen: r.gen, p, layout: this.record()!, legacy: null };
+    return { ok: true, registeredAt: r.registeredAt, gen: r.gen, p: DIR_PROTOCOL, layout: this.record()!, legacy: null };
   }
 
   /** `dirImport` (the legacy copy, §9.2): rows with their `registeredAt`, `origin = legacy`, in one transaction. */
   async import(a: DirImportArgs): Promise<DirAnswer<{ p: number; inserted: number; existing: number }>> {
     if (!Array.isArray(a.rows) || a.rows.length > DIR_IMPORT_MAX) return refuse("DirectoryMismatch", "batch", `dirImport takes 0..${DIR_IMPORT_MAX} rows`);
-    const p = this.check(
+    const bad = this.check(
       a,
       a.rows.map((r) => r?.shard),
     );
-    if (typeof p !== "number") return p;
+    if (bad) return bad;
     if (a.rows.some((r) => !Number.isSafeInteger(r.registeredAt) || r.registeredAt < 0)) return refuse("DirectoryMismatch", "batch", "dirImport needs an integer registeredAt (ms) per row");
     const kinds = a.rows.map((r) => r.shard.slice(0, r.shard.indexOf(":")));
-    const refused = await this.occupyAll(a, kinds, p);
+    const refused = await this.occupyAll(a, kinds);
     if (refused) return refused;
     const now = Date.now();
     let inserted = 0;
@@ -341,13 +354,13 @@ export class DirBucket extends DirectoryObject {
       this.holdKinds(kinds, now);
       for (const r of a.rows) if (this.upsert(r.shard, r.registeredAt, 0, "legacy").inserted) inserted++;
     });
-    return { ok: true, p, inserted, existing: a.rows.length - inserted };
+    return { ok: true, p: DIR_PROTOCOL, inserted, existing: a.rows.length - inserted };
   }
 
   /** `dirPage` (§3): rows of one kind in order-key order, after `after`, at most `limit`, and whether more follow. */
   page(a: DirPageArgs): DirAnswer<{ p: number; rows: DirShardRow[]; more: boolean }> {
-    const p = this.check(a, []);
-    if (typeof p !== "number") return p;
+    const bad = this.check(a, []);
+    if (bad) return bad;
     if (a.ns !== SHARDS || typeof a.range !== "string") return refuse("DirectoryMismatch", "namespace", `bucket ${this.b} pages the shards namespace by kind`);
     const limit = Math.min(DIR_PAGE_MAX, Math.max(1, Math.floor(Number(a.limit ?? DIR_PAGE_MAX)) || 1));
     const rows = this.rows(
@@ -357,7 +370,7 @@ export class DirBucket extends DirectoryObject {
       limit + 1,
     );
     const more = rows.length > limit;
-    return { ok: true, p, rows: rows.slice(0, limit).map(toRow), more };
+    return { ok: true, p: DIR_PROTOCOL, rows: rows.slice(0, limit).map(toRow), more };
   }
 
   /** `dirGet` (§3): one shard's row, or null. */
@@ -395,14 +408,14 @@ export interface DirOccupyArgs {
   p: number;
   b: number;
   pairs: Array<[string, string]>;
+  /** The layout of the bucket's caller: another one than the root's is refused before anything is recorded. */
+  layout?: { n: number; incarnation: string };
   /** The root identity the bucket remembers (compared with `dir_do_id` from slice 6b, §4.5). */
   rootDoId?: string;
 }
 
 /** The root's admin read (§4.5, Y1): "no root" for empty storage, nothing written. */
 export type DirRootStatus = { root: "none" } | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; maxFence: number; occupied: number };
-
-const INCARNATION = /^[!-9;-~]{1,128}$/;
 
 export class DirRoot extends DirectoryObject {
   /**
@@ -435,7 +448,7 @@ export class DirRoot extends DirectoryObject {
    */
   adopt(a: { record: DirLayoutRecord; fence?: number }): DirAnswer<{ record: DirLayoutRecord; dirDoId: string; maxFence: number }> {
     const rec = a.record;
-    if (!rec || rec.layout !== "buckets" || !isDirBuckets(rec.n) || typeof rec.incarnation !== "string" || !INCARNATION.test(rec.incarnation)) {
+    if (!rec || rec.layout !== "buckets" || !isDirBuckets(rec.n) || !isDirIncarnation(rec.incarnation)) {
       return refuse("DirectoryMismatch", "layout", "adopt needs { layout: 'buckets', n: a power of two in 16..4096, incarnation }");
     }
     if (a.fence !== undefined && (!Number.isSafeInteger(a.fence) || a.fence < 1)) return refuse("DirectoryFenced", "fence", "a fence is a positive integer");
@@ -454,8 +467,7 @@ export class DirRoot extends DirectoryObject {
 
   /** `dirOccupy` (§4.5): inserts the pairs of bucket `b` (insert-only), answers the record and `dir_do_id`. */
   occupy(a: DirOccupyArgs): DirOccupied {
-    const p = negotiateDirProtocol(a.p);
-    if (p === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
+    if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
     if (!Array.isArray(a.pairs) || !a.pairs.every((x) => Array.isArray(x) && DIR_NAMESPACES.has(x[0]) && typeof x[1] === "string" && x[1].length > 0)) {
       return refuse("DirectoryMismatch", "pairs", "dirOccupy takes [namespace, group] pairs of a known namespace");
     }
@@ -463,10 +475,13 @@ export class DirRoot extends DirectoryObject {
     const rec = this.record();
     if (!rec) return { ok: true, adopted: false, dirDoId: this.dirDoId };
     if (!Number.isInteger(a.b) || a.b < 0 || a.b >= rec.n) return refuse("DirectoryMismatch", "bucket", `bucket ${String(a.b)} is outside 0..${rec.n - 1}`);
+    if (a.layout !== undefined && !sameDirLayout(rec, { layout: "buckets", n: a.layout?.n, incarnation: a.layout?.incarnation })) {
+      return refuse("DirectoryMismatch", "layout", `the root holds n = ${rec.n}, incarnation ${rec.incarnation}; the bucket's caller sent n = ${String(a.layout?.n)}, incarnation ${String(a.layout?.incarnation)}`);
+    }
     this.storage.transactionSync(() => {
       for (const [ns, grp] of a.pairs) this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_occupancy (ns, grp, bucket) VALUES (?, ?, ?)", ns, grp, a.b);
     });
-    return { ok: true, adopted: true, p, record: rec, dirDoId: this.dirDoId };
+    return { ok: true, adopted: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId };
   }
 
   /**
@@ -474,8 +489,8 @@ export class DirRoot extends DirectoryObject {
    * (so it is a deciding caller); a different record, or none adopted, is refused.
    */
   occupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string }): DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]> }> {
-    const p = negotiateDirProtocol(a.p);
-    if (p === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
+    if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
+    if (!DIR_NAMESPACES.has(a.ns) || (a.grp !== undefined && (typeof a.grp !== "string" || a.grp.length === 0))) return refuse("DirectoryMismatch", "namespace", "dirOccupancy takes a known namespace and, optionally, a group");
     if (!a.record || a.record.layout !== "buckets") return refuse("DirectoryMismatch", "layout", "dirOccupancy needs the reader's buckets record");
     this.decide();
     const rec = this.record();
@@ -485,7 +500,7 @@ export class DirRoot extends DirectoryObject {
       a.grp === undefined
         ? this.rows("SELECT ns, grp, bucket FROM _ember_dir_occupancy WHERE ns = ? ORDER BY grp, bucket", a.ns)
         : this.rows("SELECT ns, grp, bucket FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? ORDER BY bucket", a.ns, a.grp);
-    return { ok: true, p, record: rec, dirDoId: this.dirDoId, buckets: rows.map((r) => [String(r.ns), String(r.grp), Number(r.bucket)]) };
+    return { ok: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, buckets: rows.map((r) => [String(r.ns), String(r.grp), Number(r.bucket)]) };
   }
 }
 
