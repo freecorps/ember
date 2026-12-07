@@ -4,6 +4,7 @@
 // (forwards queued too, `applied`/`retired`/`frozen`/`Unavailable`, the EE4 upsert, the freeze recorded root-first and
 // read back, crash between the mirror's awaits), the forward's synchronous legacy write, and the admin endpoints,
 // first as a `global` environment sees them.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
@@ -197,23 +198,29 @@ describe("the legacy copy (catalog §9.2)", () => {
     dirTest.copyBatch = 100;
     dirTest.copyRpcs = 4;
     // Drive the alarm (the platform runs it too: every invocation is counted, on the prototype), evicting global:main
-    // every third round; count dirImport per invocation.
+    // every third round; count dirImport per invocation. The platform's alarm and `runDurableObjectAlarm` can overlap
+    // in the test pool, so each invocation counts in its own AsyncLocalStorage scope (one wrapper per host instance):
+    // a wrapper swapped per invocation would count an overlapping invocation's RPCs twice.
     const perTick: number[] = [];
+    const scope = new AsyncLocalStorage<{ c: number }>();
+    const counted = new WeakSet<object>();
     const proto = LegacyCatalog.prototype as unknown as { tick(this: LegacyInner): Promise<void> };
     const realTick = proto.tick;
     proto.tick = async function (this: LegacyInner) {
       const host = this.host;
-      const real = host.bucket;
-      let c = 0;
-      host.bucket = (b) => {
-        const s = real(b);
-        return { dirImport: (a) => (c++, s.dirImport(a)), dirRegister: (a) => s.dirRegister(a), dirGet: (a) => s.dirGet(a) };
-      };
+      if (!counted.has(host)) {
+        counted.add(host);
+        const real = host.bucket;
+        host.bucket = (b) => {
+          const s = real(b);
+          return { dirImport: (a) => (scope.getStore() && scope.getStore()!.c++, s.dirImport(a)), dirRegister: (a) => s.dirRegister(a), dirGet: (a) => s.dirGet(a) };
+        };
+      }
+      const mine = { c: 0 };
       try {
-        await realTick.call(this);
+        await scope.run(mine, () => realTick.call(this));
       } finally {
-        host.bucket = real;
-        perTick.push(c);
+        perTick.push(mine.c);
       }
     };
     try {
