@@ -75,10 +75,11 @@ export const MODEL_PATHS = [
   /^packages\/runtime\/test\/directory-model\//,
   /^packages\/runtime\/vitest\.model\.config\.ts$/,
   /^packages\/runtime\/package\.json$/,
-  // The protocol files A1a describes so far: the directory objects and the pure core (route, layout, protocol), and
-  // today's `global` path it models: the registration gate and `registerShard` (shard.ts), `global:main`'s legacy write
-  // with its `global`-mode ack (replicated.ts).
+  // The protocol files A1a and D describe so far: the directory objects and the pure core (route, layout, protocol),
+  // today's `global` path A1a models: the registration gate and `registerShard` (shard.ts), `global:main`'s legacy write
+  // with its `global`-mode ack (replicated.ts), and D's legacy copy, mirror and freeze (directory-legacy.ts).
   /^packages\/runtime\/src\/directory\.ts$/,
+  /^packages\/runtime\/src\/directory-legacy\.ts$/,
   /^packages\/server\/src\/directory\.ts$/,
   /^packages\/runtime\/src\/shard\.ts$/,
   /^packages\/runtime\/src\/replicated\.ts$/,
