@@ -179,6 +179,10 @@ export const SHARD_ENTRY_POINTS = [${listed}] as const;`;
     expect(dir("packages/runtime/src/actions.ts", `import { DIR_ROOT } from "./directory.ts";\nshardStub(env, m, DIR_ROOT).dirOccupancy(a);`)).toHaveLength(1);
     expect(dir("packages/runtime/src/actions.ts", `shardStub(env, m, "_dir:root")`)).toHaveLength(1);
     expect(dir("packages/runtime/src/actions.ts", `shardStub(env, m, dirName(b))`)).toHaveLength(1);
+    // Aliased imports and a namespace import are the same names (#218 review).
+    expect(dir("packages/runtime/src/actions.ts", `import { DIR_ROOT as ROOT } from "./directory.ts";\nshardStub(env, m, ROOT).dirRootStatus();`)).toHaveLength(1);
+    expect(dir("packages/runtime/src/actions.ts", `import { dirName as dn } from "./directory.ts";\nshardStub(env, m, dn(3));`)).toHaveLength(1);
+    expect(dir("packages/runtime/src/actions.ts", `import * as d from "./directory.ts";\nshardStub(env, m, d.dirName(3)); shardStub(env, m, d.DIR_ROOT);`)).toHaveLength(2);
     expect(dir("packages/flags/src/x.ts", "shardStub(env, m, `_dir:${b}`)")).toHaveLength(1);
     // The helpers' file and the definitions pass; so do names that only contain `_dir:` later (`e2ee_dir:<user>`).
     expect(messages("packages/runtime/src/stubs.ts", `import { DIR_ROOT, dirName } from "./directory.ts";\nenv.SHARD.idFromName(DIR_ROOT); env.SHARD.idFromName(dirName(b));`)).toEqual([]);

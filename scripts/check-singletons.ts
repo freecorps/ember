@@ -87,10 +87,19 @@ export function checkFile(path: string, text: string): Violation[] {
   const bindingOk = path in BINDING_FILES;
   // Local names of the `shardStub` import (`import { shardStub as s } from …`): a call through any of them, or through
   // a namespace (`runtime.shardStub(…)`), is checked like a bare `shardStub(…)`.
+  // The directory names get the same treatment (`import { DIR_ROOT as ROOT, dirName as dn } from …`, #218 review).
   const shardStubNames = new Set(["shardStub"]);
+  const dirRootNames = new Set(["DIR_ROOT"]);
+  const dirNameNames = new Set(["dirName"]);
   for (const st of sf.statements) {
     const named = ts.isImportDeclaration(st) ? st.importClause?.namedBindings : undefined;
-    if (named && ts.isNamedImports(named)) for (const el of named.elements) if ((el.propertyName ?? el.name).text === "shardStub") shardStubNames.add(el.name.text);
+    if (!named || !ts.isNamedImports(named)) continue;
+    for (const el of named.elements) {
+      const imported = (el.propertyName ?? el.name).text;
+      if (imported === "shardStub") shardStubNames.add(el.name.text);
+      if (imported === "DIR_ROOT") dirRootNames.add(el.name.text);
+      if (imported === "dirName") dirNameNames.add(el.name.text);
+    }
   }
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
@@ -116,8 +125,8 @@ export function checkFile(path: string, text: string): Violation[] {
       }
     }
     if (!(path in DIR_FILES)) {
-      if (ts.isIdentifier(node) && node.text === "DIR_ROOT" && !ts.isImportSpecifier(node.parent)) add(node, `names DIR_ROOT outside stubs.ts: ${DIR_HELPERS}`);
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "dirName") add(node, `calls dirName(…) outside stubs.ts: ${DIR_HELPERS}`);
+      if (ts.isIdentifier(node) && dirRootNames.has(node.text) && !ts.isImportSpecifier(node.parent)) add(node, `names DIR_ROOT${node.text === "DIR_ROOT" ? "" : ` (as ${node.text})`} outside stubs.ts: ${DIR_HELPERS}`);
+      if (ts.isCallExpression(node) && ((ts.isIdentifier(node.expression) && dirNameNames.has(node.expression.text)) || accessedName(node.expression) === "dirName")) add(node, `calls dirName(…) outside stubs.ts: ${DIR_HELPERS}`);
       const literal = ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ? node.text : ts.isTemplateExpression(node) ? node.head.text : null;
       if (literal !== null && literal.startsWith("_dir:") && !ts.isImportDeclaration(node.parent)) add(node, `names a directory object (${node.getText(sf)}) outside stubs.ts: ${DIR_HELPERS}`);
     }
