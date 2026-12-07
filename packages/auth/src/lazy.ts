@@ -72,8 +72,8 @@ export interface EmberAuthLazy {
   /** The Auth DO's real stub, uncounted (see `EmberAuth.stub`). */
   stub(env?: AuthEnv): AuthRpc;
   api(endpoint: string, input?: AuthApiInput, env?: AuthEnv): Promise<AuthApiResult>;
-  rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
-  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
+  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
   /** `GET /api/_ember/auth/status` (see `EmberAuth.status`). */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
   admin: EmberAuth["admin"];
@@ -270,14 +270,14 @@ export function emberAuthLazy(
       if (!active) return (await loadOnce()).rotateKeysOnce(env, rotationId);
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" };
     },
     async rotateKeys(env = getEnv(), o = {}) {
       // Without static settings the full verifier is the one in use: let it drop its cached keys itself.
       if (!active) return (await loadOnce()).rotateKeys(env, o);
       const jwks = await stubOf(env).rotateJwks(o.rotationId === undefined ? {} : { rotationId: o.rotationId });
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" };
     },
     status: (env = getEnv()) => stubOf(env).authStatus(),
     admin: {

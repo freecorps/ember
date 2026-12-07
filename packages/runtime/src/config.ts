@@ -78,13 +78,13 @@ export interface EmberAuthHook {
    * `ember keys rotate --auth-secret` deletes older generations only once it names the new one. `rotationId` (one per
    * CLI run) makes it idempotent: an id already applied answers the recorded answer (`replayed`) and mints nothing.
    */
-  rotateKeys?(env: EmberEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  rotateKeys?(env: EmberEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
   /**
    * `POST /api/_ember/keys/rotate-once` (`ember keys rotate`): `rotateKeys` with its rotation id required and applied
    * once, through an Auth DO method an older auth package lacks (so nothing is minted by a handler that would ignore the
    * id). Absent: that route answers 501.
    */
-  rotateKeysOnce?(env: EmberEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  rotateKeysOnce?(env: EmberEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
   /**
    * `GET /api/_ember/auth/status` (`ember keys status`): the grant key's state and the generation the key material is
    * wrapped under (docs/design/auth-refresh.md §4.3).

@@ -14,6 +14,7 @@ import { createAdapterFactory, type DBAdapterDebugLogOption } from "@better-auth
 import type { CleanedWhere, JoinConfig } from "@better-auth/core/db/adapter";
 import type { BetterAuthOptions } from "better-auth";
 import type { DBAdapter } from "@better-auth/core/db/adapter";
+import { tableSpecs, usesNumericIds } from "./ddl.ts";
 
 export type SqlValue = string | number | null | ArrayBuffer;
 export type ExecResult = {
@@ -57,7 +58,40 @@ const MAX_IN = 90;
 
 export type DOSqliteAdapterConfig = {
   debugLogs?: DBAdapterDebugLogOption;
+  /** After every `create`, with the physical table and the row it inserted (the Auth DO: `noteJwksRowid`, #298). */
+  onCreate?: (table: string, row: Record<string, unknown>) => void;
 };
+
+/**
+ * Models whose `findMany` without a `limit` reads every row (#298). Better Auth's adapter factory gives such a read
+ * `advanced.database.defaultFindManyLimit ?? 100`, one setting for every model. Its jwt plugin reads the whole `jwks`
+ * table that way (`getAllKeys`: `/jwks` and JWT verification; `getLatestKey`, `getLatestKeyByAlg`: signing) and sorts
+ * the rows itself: past 100 keys it misses the newest one, so `/jwks` stops publishing it and every signature mints
+ * another key. The table stays small (the Auth DO prunes keys past their grace period and moves out the keys those
+ * reads never published, `refresh/keys.ts`), and Ember's own key reads are SQL with no limit, so both see the same rows.
+ * Every other model keeps Better Auth's limit.
+ */
+const WHOLE_TABLE_MODELS = ["jwks"];
+/** The physical tables of the `WHOLE_TABLE_MODELS` (`jwks`). */
+const wholeTableNames = (options: BetterAuthOptions) => tableSpecs(options).filter((t) => WHOLE_TABLE_MODELS.includes(t.key)).map((t) => t.name);
+/** The `limit` that reads every row (the SQL gets no `LIMIT`). */
+const ALL_ROWS = Number.MAX_SAFE_INTEGER;
+
+/**
+ * `findMany` on a `WHOLE_TABLE_MODELS` model with no `limit` gets `ALL_ROWS`, before the factory would apply its
+ * default. Applied in `build` to every adapter the factory makes, so every adapter Better Auth reads through is covered:
+ * the base one; with an executor that has transactions (the DO's `sqlStorageExecutor`), the one each transaction runs
+ * with (`txAdapter`, built by `build` per transaction executor); without, the factory's own object, which its
+ * `createAsIsTransaction` hands to the callback (patched in place, so that path is covered too).
+ */
+function wholeTableReads(adapter: DBAdapter<BetterAuthOptions>, options: BetterAuthOptions): DBAdapter<BetterAuthOptions> {
+  // The factory resolves a model by its schema key or its table name (`getDefaultModelName`): both are matched.
+  const names = new Set<string>([...WHOLE_TABLE_MODELS, ...wholeTableNames(options)]);
+  const findMany = adapter.findMany.bind(adapter);
+  type FindMany = DBAdapter<BetterAuthOptions>["findMany"];
+  adapter.findMany = ((args: Parameters<FindMany>[0]) => findMany(args.limit === undefined && names.has(args.model) ? { ...args, limit: ALL_ROWS } : args)) as FindMany;
+  return adapter;
+}
 
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 
@@ -72,6 +106,14 @@ const toSqlValue = (v: unknown): SqlValue => {
 
 export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterConfig = {}) => {
   let lazyOptions: BetterAuthOptions | null = null;
+  // The `WHOLE_TABLE_MODELS` tables whose rows `create` inserts first (text ids; a numeric id is the rowid itself).
+  let front: { options: BetterAuthOptions; tables: Set<string> } | null = null;
+  const frontTables = (): Set<string> => {
+    const options = lazyOptions;
+    if (!options) return new Set();
+    if (front?.options !== options) front = { options, tables: new Set(usesNumericIds(options) ? [] : wholeTableNames(options)) };
+    return front.tables;
+  };
   // The adapter a transaction runs with, per executor and options: `sqlStorageExecutor`'s transactions hand the same
   // executor every time, so a sign-up does not build a new adapter factory per transaction.
   const txAdapters = new WeakMap<SqlExecutor, { options: BetterAuthOptions; adapter: DBAdapter<BetterAuthOptions> }>();
@@ -84,8 +126,8 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
     return adapter;
   };
 
-  const build = (exec: SqlExecutor, inTransaction: boolean): ((o: BetterAuthOptions) => DBAdapter<BetterAuthOptions>) =>
-    createAdapterFactory({
+  const build = (exec: SqlExecutor, inTransaction: boolean): ((o: BetterAuthOptions) => DBAdapter<BetterAuthOptions>) => {
+    const factory = createAdapterFactory({
       config: {
         adapterId: "do-sqlite",
         adapterName: "Durable Object SQLite",
@@ -235,10 +277,16 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         return {
           async create({ model, data }) {
             const entries = Object.entries(data as Record<string, unknown>).filter(([, v]) => v !== undefined);
-            const sql = entries.length
-              ? `INSERT INTO ${q(model)} (${entries.map(([k]) => q(k)).join(", ")}) VALUES (${entries.map(() => "?").join(", ")}) RETURNING *`
-              : `INSERT INTO ${q(model)} DEFAULT VALUES RETURNING *`;
+            // A `jwks` key with a text id gets the table's lowest rowid (#298): a version before #298 (a rollback) reads
+            // the first `defaultFindManyLimit` rows (100 by default) by rowid, so it finds the newest key minted here.
+            const first = entries.length > 0 && frontTables().has(model);
+            const sql = first
+              ? `INSERT INTO ${q(model)} (rowid, ${entries.map(([k]) => q(k)).join(", ")}) VALUES ((SELECT COALESCE(MIN(rowid), 1) - 1 FROM ${q(model)}), ${entries.map(() => "?").join(", ")}) RETURNING *`
+              : entries.length
+                ? `INSERT INTO ${q(model)} (${entries.map(([k]) => q(k)).join(", ")}) VALUES (${entries.map(() => "?").join(", ")}) RETURNING *`
+                : `INSERT INTO ${q(model)} DEFAULT VALUES RETURNING *`;
             const { rows } = await run(sql, entries.map(([, v]) => toSqlValue(v)));
+            if (rows[0]) config.onCreate?.(model, rows[0]);
             return rows[0] as any;
           },
           async findOne({ model, modelKey = model, where, select, join }) {
@@ -247,7 +295,8 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
             if (!rows[0]) return null;
             return (await applyJoins(rows, join))[0] as any;
           },
-          async findMany({ model, modelKey = model, where, limit, select, sortBy, offset, join }) {
+          async findMany({ model, modelKey = model, where, limit: given, select, sortBy, offset, join }) {
+            const limit = given === ALL_ROWS ? undefined : given;
             const w = whereSql(modelKey, where);
             let sql = `SELECT ${selectList(modelKey, select)} FROM ${q(model)}${w.sql}`;
             const params = [...w.params];
@@ -339,6 +388,8 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         };
       },
     });
+    return (o) => wholeTableReads(factory(o), o);
+  };
 
   const creator = build(executor, false);
   return (options: BetterAuthOptions) => {

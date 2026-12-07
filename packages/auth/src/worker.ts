@@ -34,16 +34,29 @@ import {
 } from "./password.ts";
 import {
   allKids,
+  drainJwks,
   GrantKeyUnreadable,
+  jwksBootWarnings,
+  jwksGraceMs,
   jwksNames,
+  jwksReadLimit,
   keyStatus,
   loadSigningKey,
+  jwksTokenTtlMs,
+  maintainJwks,
+  missingKids,
+  newestFirst,
+  noteJwksRowid,
   RefreshDisabled,
   rewrapKeys,
+  rotateJwkRows,
   rotateOnce,
   secretConfigOf,
+  settleJwks,
   type AuthKeyStatus,
   type AuthSigningKey,
+  type JwksNames,
+  type OrderedJwks,
   type RotatedJwks,
   type SecretConfig,
   type SigningKeyMemo,
@@ -108,7 +121,8 @@ export interface AuthRpc {
   handle(request: Request, plan?: PasswordPlan): Promise<Response>;
   credentialHash(lookup: CredentialLookup): Promise<string | null>;
   lookupSession(q: SessionQuery): Promise<SessionInfo | null>;
-  getJwks(): Promise<JSONWebKeySet>;
+  /** Newest first, marked `order: "newest-first"` (#298). */
+  getJwks(): Promise<OrderedJwks>;
   stats(): Promise<AuthStats>;
   /** Current user row for profile sync (outbox recovery), or null. */
   userForSync(id: string): Promise<Record<string, unknown> | null>;
@@ -236,9 +250,9 @@ export interface EmberAuth {
    * the secret generation the key material is wrapped under (the CLI's confirmation before it deletes older ones).
    * `rotationId`: idempotent per id (`AuthRpc.rotateJwks`); `replayed` when the id was already applied.
    */
-  rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
   /** `POST /api/_ember/keys/rotate-once`: `rotateKeys` with the id required, through `AuthRpc.rotateJwksOnce`. */
-  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
   /** `GET /api/_ember/auth/status`: the grant key's state and `wrappedUnder`. */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
@@ -365,18 +379,29 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Hidden user fields (`hidden.ts`: `returned: false`, `ember.hiddenUserFields`) never reach the profile sync.
       const sync: ProfileSyncHook | undefined = onUserChange && ((event, user, c) => onUserChange(event, withoutHidden(user, this.hiddenUser), c));
       const baseURL = baseURLOf(env);
+      // The jwks names, set as soon as the options resolve: `onCreate` never reads `this.options` itself. Only an insert
+      // calls it, through the adapter `betterAuth()` builds below, so it is set by then; were it not, the note is skipped
+      // (a skipped note only keeps the front or the mark where they were, which keeps rows, never loses one).
+      let jwksTable: JwksNames | null = null;
       this.options = resolveAuthOptions(config, {
         project: settings.project,
         secret: baseSecretOf(settings, env),
         ...(rotatedOf(env).length ? { secrets: [...rotatedOf(env), { version: 0, value: baseSecretOf(settings, env) }] } : {}),
         ...(baseURL ? { baseURL } : {}),
-        database: doSqliteAdapter(executor),
+        // Every `jwks` key Ember inserts moves the front (first) or the mark (serial: appended) when it may (#298).
+        database: doSqliteAdapter(executor, {
+          onCreate: (table, row) => {
+            const n = jwksTable;
+            if (n && table === n.table) noteJwksRowid(ctx.storage.sql, n, row[n.id]);
+          },
+        }),
         password,
         ...(sync ? { onUserChange: (event, user) => sync(event, user, { storage: ctx.storage, env }) } : {}),
         // Only `ember dev` sets it (never EMBER_ENV, which `ember deploy --env local` would also produce).
         ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
         routable: (request) => this.#routable(request),
       });
+      jwksTable = jwksNames(this.options);
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
       this.auth = bounded(() => betterAuth(this.options)) as unknown as AuthInstance;
       const userFields = getAuthTables(this.options).user?.fields ?? {};
@@ -413,6 +438,22 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
       await this.migrate();
+      // #298, before anything reads `jwks`: the keys no version ever published moved out (whenever another version
+      // appended past the rows it reads); surplus live keys retired, the signing key moved to the lowest rowid (not under
+      // `generateId: "serial"`, where the id is the rowid), a bounded batch of past-grace rows deleted.
+      const kept = maintainJwks({
+        sql: this.ctx.storage.sql,
+        n: jwksNames(this.options),
+        graceMs: jwksGraceMs(this.options),
+        readLimit: jwksReadLimit(this.options),
+        tokenTtlMs: jwksTokenTtlMs(this.options),
+        transaction: (fn) => this.ctx.storage.transactionSync(fn),
+      });
+      for (const line of jwksBootWarnings(kept)) console.warn(line);
+      if (kept.error !== undefined) console.error(`ember: auth jwks maintenance (boot) failed: ${kept.error}`);
+      // The boot's own drain batch counts as this minute's (`#drainSome`).
+      this.#undrained = kept.undrained === true || kept.error !== undefined;
+      this.#drainedAt = Date.now();
       // The boot does not initialize Better Auth: the secret config is recomputed with Better Auth's rules, inside the
       // re-wrap's try (a malformed `BETTER_AUTH_SECRETS` is logged and the re-wrap skipped, never a failed boot).
       await this.#rewrapKeys("boot", () => secretConfigOf(this.options));
@@ -435,7 +476,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /**
      * Key rotation: every live signing key gets `expiresAt = now` (Better Auth stops signing with it but keeps
      * publishing it in /jwks for `jwks.gracePeriod`, 30 days by default, so tokens already issued — 5 min TTL —
-     * keep verifying), then one JWT is signed, which mints the new key (encrypted with the current secret).
+     * keep verifying) and the keys past that grace period are deleted (#298), then one JWT is signed, which mints the
+     * new key (encrypted with the current secret).
      */
     async rotateJwks(o: { rotationId?: string } = {}): Promise<RotatedJwks> {
       const id = typeof o?.rotationId === "string" ? o.rotationId : undefined;
@@ -459,27 +501,40 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const ctx = await this.auth.$context;
       const sql = this.ctx.storage.sql;
       const n = jwksNames(this.options);
+      const graceMs = jwksGraceMs(this.options);
       const c = ctx.secretConfig as SecretConfig;
       return rotateOnce({
         sql,
         rotationId,
         kids: () => (n ? allKids(sql, n) : []),
+        // Before every answer, the replayed one too: a rotation that minted but failed before its ordering step (#298).
+        settle: () => settleJwks({ sql, n, transaction: (fn) => this.ctx.storage.transactionSync(fn) }),
         rotate: async () => {
           if (rotationDelay) await new Promise((r) => setTimeout(r, rotationDelay));
-          const now = new Date();
-          const keys = (await ctx.adapter.findMany({ model: "jwks" })) as Array<{ id: string; expiresAt?: Date | string | null }>;
-          for (const k of keys) {
-            const exp = k.expiresAt ? new Date(k.expiresAt).getTime() : Infinity;
-            if (exp > now.getTime()) await ctx.adapter.update({ model: "jwks", where: [{ field: "id", value: k.id }], update: { expiresAt: now } });
-          }
-          await this.auth.api.signJWT!({ body: { payload: { sub: "ember:key-rotation" } } });
+          if (!n) throw new Error("auth: no jwks table");
+          // SQL, not `ctx.adapter.findMany` (#298): every live key, however many rows the table holds.
+          await rotateJwkRows({
+            sql,
+            n,
+            graceMs,
+            transaction: (fn) => this.ctx.storage.transactionSync(fn),
+            mint: () => this.auth.api.signJWT!({ body: { payload: { sub: "ember:key-rotation" } } }),
+          });
         },
         answer: async () => {
           const jwks = await this.getJwks();
+          // The CLI copies `keys` into EMBER_AUTH_JWKS: an answer lacking a key the table publishes is refused (#298).
+          const missing = n ? missingKids(jwks, sql, n, graceMs) : [];
+          if (missing.length) {
+            const message = `auth: the JWKS lacks ${missing.length} published key(s) of the jwks table (${missing.slice(0, 3).join(", ")}${missing.length > 3 ? ", ..." : ""}); the rotation committed, its answer is refused`;
+            console.error(`ember: ${message}`);
+            throw new Error(message);
+          }
           // D-b12 step 2: the new JWT key is minted under the newest generation; the grant key follows it here too.
           await this.#rewrapKeys("rotation", c);
           const { wrappedUnder } = await keyStatus(sql, n, c);
-          return wrappedUnder === null ? jwks : { ...jwks, wrappedUnder };
+          const ordered: RotatedJwks = jwks;
+          return wrappedUnder === null ? ordered : { ...ordered, wrappedUnder };
         },
       });
     }
@@ -562,7 +617,39 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async handle(request: Request, plan?: PasswordPlan) {
-      return bounded(() => planStore.run(plan, () => this.auth.handler(strictSessionRequest(request, basePath))));
+      this.#drainSome();
+      const response = await bounded(() => planStore.run(plan, () => this.auth.handler(strictSessionRequest(request, basePath))));
+      // Better Auth's own `<basePath>/jwks` (the Worker's cache could not answer): Better Auth answers it (its hooks and
+      // headers), and its set comes in this DO's order, marked (#298).
+      if (request.method === "GET" && new URL(request.url).pathname === `${basePath}/jwks`) return this.#ordered(response);
+      return response;
+    }
+
+    async #ordered(response: Response): Promise<Response> {
+      const n = jwksNames(this.options);
+      if (!n || !response.ok || !(response.headers.get("content-type") ?? "").includes("application/json")) return response;
+      const body = (await response.clone().json().catch(() => null)) as JSONWebKeySet | null;
+      if (!body || typeof body !== "object" || !Array.isArray(body.keys)) return response;
+      const headers = new Headers(response.headers);
+      headers.delete("content-length");
+      return new Response(JSON.stringify(newestFirst(body, this.ctx.storage.sql, n)), { status: response.status, statusText: response.statusText, headers });
+    }
+
+    /** The recovery's unpublished table still holds rows (#298): `#drainSome` deletes the next batch. */
+    #undrained = false;
+    #drainedAt = 0;
+
+    /**
+     * One batch of the recovery's unpublished table (#298, `drainJwks`) on this object's own traffic, at most once a
+     * minute, while rows are left: the table is gone after ⌈rows / JWKS_BATCH⌉ minutes of traffic (an idle object is
+     * evicted, and its next boot drains). About 20 ms per batch; nothing at all once it is gone.
+     */
+    #drainSome(): void {
+      if (!this.#undrained || Date.now() - this.#drainedAt < 60_000) return;
+      this.#drainedAt = Date.now();
+      const r = drainJwks({ sql: this.ctx.storage.sql, transaction: (fn) => this.ctx.storage.transactionSync(fn) });
+      if (r.error !== undefined) console.error(`ember: auth jwks drain failed: ${r.error}`);
+      this.#undrained = r.left;
     }
 
     /** Physical table and column names of the models the direct reads below use (`tableSpecs`), or null. */
@@ -717,8 +804,17 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return toSessionInfo({ session: { id: key.id, expiresAt: Math.min(exp, Date.now() + 5 * 60_000) }, user });
     }
 
-    async getJwks(): Promise<JSONWebKeySet> {
-      return bounded(async () => (await this.auth.api.getJwks!()) as JSONWebKeySet);
+    /**
+     * Better Auth's JWKS, newest key first and marked so (`newestFirst`: the CLI keeps the newest that fit in
+     * EMBER_AUTH_JWKS, whoever relays the set).
+     */
+    async getJwks(): Promise<OrderedJwks> {
+      this.#drainSome();
+      return bounded(async () => {
+        const set = (await this.auth.api.getJwks!()) as JSONWebKeySet;
+        const n = jwksNames(this.options);
+        return n ? newestFirst(set, this.ctx.storage.sql, n) : set;
+      });
     }
 
     async api(endpoint: string, input: AuthApiInput = {}): Promise<AuthApiResult> {
@@ -888,13 +984,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string } = {}) => {
       const jwks = await stubOf(env).rotateJwks(o.rotationId === undefined ? {} : { rotationId: o.rotationId });
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" };
     },
     /** `EmberAuthHook.rotateKeysOnce`: `rotateKeys` with the id required, applied once (`AuthRpc.rotateJwksOnce`). */
     rotateKeysOnce: async (env: AuthEnv, rotationId: string) => {
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" };
     },
     status: (env: AuthEnv = getEnv()) => stubOf(env).authStatus(),
     verifier: getVerifier,

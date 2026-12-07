@@ -3,6 +3,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
 import { buildWorker, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen } from "../codegen/index.ts";
 import { authSettings, queuePartitions, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
@@ -736,15 +737,20 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           break;
         }
         case "auth-jwks": {
-          const keys = await fetchJwks(`${authUrl}/api/auth/jwks`, opts.fetch ?? fetch, opts.jwksTimeoutMs ?? 90_000, opts.sleep);
-          if (!keys) {
+          const fetched = await fetchJwks(`${authUrl}/api/auth/jwks`, opts.fetch ?? fetch, opts.jwksTimeoutMs ?? 90_000, opts.sleep);
+          // Only the newest keys that fit in a secret (5 KB): the Worker verifies the others through the Auth DO.
+          // The set says its order (`order: "newest-first"`, from the Auth DO that ordered it) or is read order-agnostically.
+          const fit = fetched ? embeddedJwks(fetched) : null;
+          const note = fit && embeddedJwksNote(fit);
+          if (!fit?.text) {
             jwks = "failed";
-            log(`  warning: ${authUrl}/api/auth/jwks did not answer; EMBER_AUTH_JWKS not set (the next deploy retries; verify falls back to the Auth DO)`);
+            log(fit ? `  warning: ${note}` : `  warning: ${authUrl}/api/auth/jwks did not answer; EMBER_AUTH_JWKS not set (the next deploy retries; verify falls back to the Auth DO)`);
             break;
           }
-          await client.call(step.method, step.path, { name: "EMBER_AUTH_JWKS", text: JSON.stringify(keys), type: "secret_text" });
+          await client.call(step.method, step.path, { name: "EMBER_AUTH_JWKS", text: fit.text, type: "secret_text" });
           jwks = "embedded";
-          log(`  auth: embedded the JWKS (${keys.keys.length} key${keys.keys.length === 1 ? "" : "s"}) as EMBER_AUTH_JWKS`);
+          log(`  auth: embedded the JWKS (${fit.kept} key${fit.kept === 1 ? "" : "s"}) as EMBER_AUTH_JWKS`);
+          if (note) log(`  warning: ${note}`);
           break;
         }
         case "files-resources":
@@ -871,8 +877,8 @@ async function fetchJwks(url: string, fetchImpl: typeof fetch, timeoutMs: number
     try {
       const res = await fetchImpl(url, { headers: { accept: "application/json" } });
       if (res.ok) {
-        const body = (await res.json()) as { keys?: unknown };
-        if (Array.isArray(body?.keys) && body.keys.length) return body as { keys: Array<Record<string, unknown>> };
+        const body = (await res.json()) as { keys?: unknown; order?: unknown };
+        if (Array.isArray(body?.keys) && body.keys.length) return { keys: body.keys as Array<Record<string, unknown>>, order: body.order };
       }
     } catch {
       // not reachable yet

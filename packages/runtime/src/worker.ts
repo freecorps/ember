@@ -720,6 +720,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
               keys: jwks.keys,
               ...(typeof jwks.wrappedUnder === "number" ? { wrappedUnder: jwks.wrappedUnder } : {}),
               ...(jwks.replayed === true ? { replayed: true } : {}),
+              // The keys come newest first (an auth package with #298): the CLI keeps the newest that fit in EMBER_AUTH_JWKS.
+              ...(jwks.order === "newest-first" ? { order: "newest-first" } : {}),
               ...(rotationId === undefined ? {} : { rotationId }),
             });
           }
