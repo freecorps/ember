@@ -29,20 +29,28 @@ What the run checks:
   - the earlier protocol bugs;
   - `abort-without-cancel`, which is expected to **pass**: the cancel is an optimisation, not a safety rule.
 
+  Each seed names the property it must violate (`why`: U1, U2 or `liveness`). Before each seed, the correct model runs at the same bounds and must pass (`BASELINE FAILS` otherwise), and a seed caught by another property fails the run (`WRONG REASON`, CodeRabbit r4830239443).
+
 ## `move-model.ts`: the rebalance's move protocol (§11.3, model R)
 
-One user U moves between three Auth shards (A is G, the shard its id names), with an org shard O, the app shard APP and the email's directory shard DIR. The move runs concurrently with:
+One user U moves between three Auth shards (A is G, the shard its id names), with an org shard O, the app shard APP, the directory shard DIR of U's key K and, from revision 4, a rival user V who signs up with K. The move runs concurrently with:
 - sign-in, refresh grants, revocation, password changes and profile updates;
+- sign-in and refresh grants against a FROZEN copy (the sign-in is refused, RB3-2);
 - deletion;
 - add-member and remove-member, and a crash of add-member's request;
+- V's sign-ups with K, which dispute D's entry and make D `query` U's binding wherever U lives (RC1, RB3-1);
+- the creation, use and deletion of U's API key, looked up by id as an API-key JWT's `sid` is (RC3);
+- a legacy key whose entry the backfill's adopt creates (CodeRabbit r4830239313);
 - further moves and abandons.
 
-The invariants are W1 (one writer), W2 (no lost write), W3 (revocation reaches every session), W4 (routing resolves within the hop bound) and W5 (per-user order at APP). W6 is the liveness goal: one active copy, APP current, the entry current, and org refs complete.
+The invariants are U1 (no key bound to two users), U2 (D's entry names the holder), W1 (one writer), W2 (no lost write: password, sessions, `uver`, refs, the binding, the API key and O's member row), W3 (revocation reaches every session), W4 (routing resolves within the hop bound, for U's id, the email's entry, every token and the API key's id) and W5 (per-user order at APP, deletes included). W6 is the liveness goal: no INCOMING copy and no open dispute; one active copy, APP current, the entry current and org refs complete.
 
 ```sh
-bun docs/spikes/auth-sharding/move-model.ts --job "R1 one move, user actions"
-bun docs/spikes/auth-sharding/move-model.ts --seeded   # one seeded bug per reviewer scenario (RA1, RA3–RA7, RB1 ×4, RB3)
+bun docs/spikes/auth-sharding/move-model.ts --job "R7 directory, two moves, rival, delete"
+bun docs/spikes/auth-sharding/move-model.ts --seeded   # 31 seeded bugs: every reviewer scenario and the model's own gaps
 ```
+
+Each seed names the property it must violate (`expect`). Before each seed, the correct model runs at the same bounds and must pass, and a seed caught by another property fails the run (CodeRabbit r4830239443). `R1` is over the 5M-state budget in revision 4 and stays unchecked at its bounds; `R1b` is R1 without the abandon, which R5, R6 and R8 cover.
 
 ## Running
 
@@ -58,4 +66,4 @@ Each run exits non-zero when a correct job fails or a seeded bug is not caught. 
 
 Run each job under the shared heavy lock (AGENTS.md), **one job per acquisition**, so queued work can get in between. The design note lists each job's numbers and the bounds that stay unchecked.
 
-Slices c2 and c8 move these models into `packages/auth/test/` (design note §17). Nothing imports this directory.
+Slices c2 and c8a move these models into `packages/auth/test/` (design note §17). Nothing imports this directory.

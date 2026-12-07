@@ -1,25 +1,38 @@
-// Model R: the move protocol of the sharded Auth DO (docs/design/auth-sharding.md §11.3, revision 3). It moves one
-// user U, with its sessions, its org-tier references and its versions, from its home S to a target T, while U signs in,
-// refreshes, is revoked, changes its password and its profile, is added to and removed from an org, and is deleted.
+// Model R: the move protocol of the sharded Auth DO (docs/design/auth-sharding.md §11.3, revision 4). It moves one
+// user U, with its sessions, its org-tier references, its versions, its API key and its directory binding, from its
+// home S to a target T, while U signs in, refreshes, is revoked, changes its password and its profile, is added to and
+// removed from an org, and is deleted, and while a rival user V signs up with U's key K (revision 4: the directory side
+// of the move, re-check findings RC1 and RB3-1).
 //
 // Shards: A, B and C are Auth shards. A is G, the shard U's id names (its tag; shard 0 for a legacy id); U starts on A.
 // O is an org shard holding (or adding) a member row for U, APP is the app shard that receives U's profile sync, DIR
-// is the directory shard of U's email (its entry's `home` is a routing hint here: uniqueness is §5's model).
+// is D(K), the directory shard of U's key K (the email, or any other key U holds).
+//
+// The directory side (§5 and §11.3.3 steps 2, 3, 6 and 7). D's entry for K is (home, binding, epoch of the last
+// rehome, disputed). U's binding b = 1 lives on U's home as a row of `_ember_auth_bindings`; the move copies it, and the
+// handoff leaves a moved marker on S. V's sign-up with K is an environment step at D: a free entry is granted to V
+// (binding 2); an entry held by U is disputed and D sends `query(b)` to its home. A copy that serves U answers `held`;
+// a moved marker answers `moved(successor)`, and D asks the successor; an INCOMING copy makes the query wait; a shard
+// with no binding for b (U deleted there, or never there) fences b and answers `free`, and D grants K to V. `rehome`
+// travels in T's control queue and `release` in its user queue, so a release can overtake the rehome. The protocol of
+// §5 itself (reservations, grants, fencing, crashes) is §5's model; this one checks what a move adds to it.
 //
 // A copy of U on an Auth shard is one of: ACTIVE (serves reads and writes), FROZEN (the source of a move in progress:
 // serves reads, refuses writes with AUTH_BUSY), INCOMING (the target's copy before activation: serves nothing), GONE
 // (a former home: keeps forwarding rows and forwards), DELETED (U was deleted here).
 //
 // The move of U from S to T (each step one SQLite transaction plus the messages it writes to its per-target queue):
-//   freeze (S)            S: FROZEN, epoch e := e + 1; moveIn(e, snapshot) → T
-//   moveIn (T)            T: INCOMING copy of the snapshot (sessions re-keyed, the old tokens kept as aliases), triggers
-//                         suppressed; prepared(e) → S
-//   prepared (S)          handoff: S: GONE (U's rows deleted with triggers suppressed, forwarding rows written for U's id
-//                         and every live session's old token, one `u:` feed row that invalidates every grant S issued);
+//   freeze (S)            S: FROZEN, epoch e := e + 1; moveIn(e, snapshot) → T. While FROZEN, S serves reads and
+//                         issues refresh grants (no slide); a sign-in or any write answers AUTH_BUSY (re-check RB3-2).
+//   moveIn (T)            T: INCOMING copy of the snapshot (sessions re-keyed, the old tokens kept as aliases, U's
+//                         bindings and API keys), journal, replica and uniqueness triggers suppressed; prepared(e) → S
+//   prepared (S)          handoff: S: GONE (U's rows deleted with triggers suppressed, forwarding rows written for U's id,
+//                         every live session's old token and every API key's id and hash, U's bindings kept as moved
+//                         markers, one `u:` feed row that invalidates every grant S issued);
 //                         if S is G, G's row := T locally and activate(e) → T; else fwdSet(e, T) → G
 //   fwdSet (G)            G's row := T if e is newer; fwdAck(e) → S
 //   fwdAck (S)            activate(e) → T
-//   activate (T)          T: ACTIVE; rehome(e) → DIR
+//   activate (T)          T: ACTIVE; rehome(e, b) → DIR (control queue)
 //   abandon (S)           only while FROZEN (before the handoff): S: ACTIVE again; abort(e) → T
 //   abort (T)             an INCOMING copy of epoch e is dropped (T returns to its prior state)
 //
@@ -29,8 +42,8 @@
 // between steps is a delay, which the interleavings cover; what a crash loses is a request in progress (O's add-member,
 // modeled). `refAdd` is a request-time RPC: unordered, possibly late.
 //
-// Routing (the Worker): a request by U's id starts at G; by a session token, at the shard the token's tag names; by
-// email, at the entry's home. A shard that serves U answers; INCOMING answers AUTH_BUSY; a GONE shard forwards: G by
+// Routing (the Worker): a request by U's id starts at G; by a session token or an API key's id, at the shard its tag
+// names; by email, at the entry's home. A shard that serves U answers; INCOMING answers AUTH_BUSY; a GONE shard forwards: G by
 // its row, any other former home to G (or, reached from G, to its own successor). A forwarded message follows the same
 // rule. G's row is current whenever a copy is ACTIVE (activation waits for G's acknowledgement).
 //
@@ -41,19 +54,22 @@
 // `userDeleted` leaves a tombstone on O, and O refuses a member commit for a tombstoned user.
 //
 // Properties, in every reachable state:
+//   U1  no key bound to two users: V never holds K while U lives;
+//   U2  the entry names the holder: while U lives, D's entry for K is U's binding; while V holds K, it is V's;
 //   W1  one writer: at most one copy serves (ACTIVE or FROZEN);
 //   W2  no lost committed write: a serving copy holds the latest committed password, sessions, version and references;
 //   W3  revocation reaches every live session: no grant the Worker would honour names a revoked session;
 //   W4  routing resolves: while U lives, every entry point (U's id, the email's entry, every token a client still holds
-//       for a live session) reaches the serving copy within 2 redirects when a copy is ACTIVE, and otherwise reaches a
+//       for a live session, U's API key) reaches the serving copy within 2 redirects when a copy is ACTIVE, and otherwise reaches a
 //       serving copy or AUTH_BUSY within 3, never a dead end or a loop;
 //   W5  per-user order at APP: an older version is never applied over a newer one, and a deleted user is never
 //       re-created.
 // Liveness (the checker's F12 pass, client and operator actions are environment steps): the protocol's own steps
 // always reach a quiescent state (no message, no move, no org request in flight), and a quiescent state is consistent:
-//   W6  while U lives: one ACTIVE copy, APP holds U's latest version, the email's entry names the home, and O's member
-//       row (if any) has U's latest version and is in the home's references (org refs complete); once U is deleted:
-//       APP holds the deletion, and O holds no member row and no copy of U.
+//   W6  no INCOMING copy is left, no dispute is open, and: while U lives, one ACTIVE copy, APP holds U's latest
+//       version, the entry for K names the home, and O's member row (if any) has U's latest version and is in the home's
+//       references (org refs complete); once U is deleted: APP holds the deletion, and O holds no member row and no
+//       copy of U.
 //
 // Run: `bun docs/spikes/auth-sharding/move-model.ts [--seeded | --job <label>]`, one job per heavy-lock acquisition.
 
@@ -62,27 +78,34 @@ import { check, formatStats, Violation, type Model, type Step } from "../../../p
 const NONE = 0, ACTIVE = 1, FROZEN = 2, INCOMING = 3, GONE = 4, DELETED = 5;
 const ST = ["none", "ACTIVE", "FROZEN", "INCOMING", "GONE", "DELETED"];
 const G = 0; // U's id names shard A
-const O = 3, APP = 4, DIR = 5;
-const NAME = ["A", "B", "C", "O", "APP", "DIR"];
+const O = 3, APP = 4, DIR = 5, V = 6;
+const NAME = ["A", "B", "C", "O", "APP", "DIR", "V"];
 const SHARDS = [0, 1, 2];
 /** Per-shard journal sequence base (seeded bug "per-shard-version"): shard A is old, so its sequence is high. */
 const BASE = [10, 0, 0];
 
-interface Snap { pw: number; ss: number; u: number; rf: number; rv: number }
-interface Copy extends Snap { st: number; ep: number; sc: number; pr: number; ft: number }
+/** What a copy holds: password, sessions, uver, org ref and its version, U's binding for K (bd), U's API key row (kr),
+ *  and the session tokens it accepts (ac: bit 3·(x − 1) + t for session x's token tagged with shard t, its own or an
+ *  alias of a re-keyed one; CodeRabbit r4830239382). */
+interface Snap { pw: number; ss: number; u: number; rf: number; rv: number; bd: number; kr: number; ac: number }
+/** ft: per-session token forwarding rows; fk: the API key's forwarding row (by id and hash), on a former home. */
+interface Copy extends Snap { st: number; ep: number; sc: number; pr: number; ft: number; fk: number }
 interface Msg { t: string; f: number; d: number; e?: number; x?: number; u?: number; h?: number; v?: number; dl?: number; r?: number; g?: number; s?: Snap }
 interface State {
   c: Copy[];
   gh: number; ge: number; gd: number; // G's forwarding row: home (-1: none), its epoch, U deleted
-  dh: number; de: number; // the email entry's home (-1: released) and the epoch of its last rehome
+  ky: { h: number; b: number; de: number; q: number }; // D's entry for K: home (-1 none, V), binding (0 free, 1 U, 2 V), last rehome's epoch, disputed
+  vh: number; // V holds K
+  ak: number; // the shard U's API key id is tagged with (-1: no key)
   gr: number[]; // per shard: sessions with a grant the Worker honours (bit x-1), issued by that shard
   tk: number[]; // per session: the shards whose tagged token for it some client still holds
   mv: { st: number; f: number; to: number; e: number }; // 0 none, 1 frozen, 2 waiting for G, 3 activating, 4 (bug) T active, S not yet handed off
   net: Msg[];
   o: { m: number; cu: number; cs: number; tb: number; rq: number; rv: number; ru: number; rs: number; sq: number };
   ap: { u: number; dl: number; mx: number; sd: number };
-  gs: { live: number; pw: number; ss: number; u: number; rf: number; rv: number }; // the committed truth
-  n: { mv: number; si: number; rk: number; pw: number; up: number; dl: number; ad: number; rm: number; cr: number; ab: number; ep: number };
+  gs: { live: number; pw: number; ss: number; u: number; rf: number; rv: number; bd: number; kr: number; om: number }; // the committed truth (om: U is a member on O)
+  lg: number; // legacy key: 0 none, 1 the backfill's adopt is in flight, 2 adopted
+  n: { mv: number; si: number; rk: number; pw: number; up: number; dl: number; ad: number; rm: number; cr: number; ab: number; ep: number; rv: number; ak: number };
 }
 
 export type Bug =
@@ -100,18 +123,52 @@ export type Bug =
   | "serve-at-movein" // RB1 (4): T serves as soon as moveIn commits, so S (frozen, then unfrozen by an abandon) and T both serve
   | "fwd-not-rewritten" // RB3: G's row is written on the first move only ("a user moves only once")
   | "activate-before-g-ack" // T activates before G's row names it: a token on a former home needs 3 redirects
-  | "free-after-handoff"; // the handoff deletes U's bindings without a forwarding marker: D's query to S answers free
+  | "free-after-handoff" // the handoff deletes U's bindings without a moved marker: D's query to S answers free
+  // Revision 4, the directory side of the move (RC1, RB3-1):
+  | "movein-without-bindings" // the snapshot omits `_ember_auth_bindings`: T answers D's query free
+  | "guard-skips-commit-triggers" // the moving guard covers journal and replica triggers only: §5.1's commit trigger refuses moveIn
+  | "query-incoming-free" // an INCOMING copy answers D's query from its serving copies (none): free
+  | "rehome-without-req-guard" // D applies a rehome whatever its entry's binding: a late rehome re-binds a released key
+  // Revision 4, sign-in while frozen (RB3-2) and API keys (RC3):
+  | "signin-while-frozen" // S serves a sign-in on its FROZEN copy: the session is not in the snapshot
+  | "apikey-fwd-by-hash-only" // the handoff forwards API keys by hash only, not by id (the JWT `sid` of a key)
+  // Revision 4, regressions for the gaps model R found and RB1 case 5's fixes (RC15):
+  | "incoming-hides-g" // gap 1: an INCOMING copy on G answers AUTH_BUSY although G's row names an active home
+  | "pending-add-drops-row" // gap 2: O drops a userRow while its add-member is pending
+  | "movein-without-epoch-check" // gap 3: T takes any moveIn where it serves no copy, whatever its epoch
+  | "shared-fifo" // gap 4: control and user messages share one FIFO per pair
+  | "abort-unordered" // RB1 case 5: abort does not travel behind its moveIn
+  | "gone-drops-user-msg" // RB1 case 4: a former home drops a user message instead of forwarding it
+  // Revision 4, CodeRabbit on revision 3:
+  | "movein-without-aliases" // r4830239382: T re-keys sessions but keeps no alias for the old tokens
+  | "move-deletes-member" // r4830239424: the handoff sends userDeleted to O, which drops a live member
+  | "adopt-checks-home-only" // r4830239313: D adopts a legacy key over an entry with the same home and another binding
+  | "rebalance-before-backfill"; // RB3-12: a move starts while the backfill's adopt is in flight
 
-export interface Bounds { moves: number; sessions: number; revokes: number; pws: number; updates: number; deletes: number; adds: number; removes: number; crashes: number; abandons: number; member0: number }
+export interface Bounds {
+  moves: number; sessions: number; revokes: number; pws: number; updates: number; deletes: number; adds: number; removes: number; crashes: number; abandons: number; member0: number;
+  /** Client steps against a FROZEN copy: refresh grants (served) and sign-ins (AUTH_BUSY). */
+  frozen: number;
+  /** V's sign-up attempts with U's key K. */
+  rivals: number;
+  /** U creates an API key (at most this many times). */
+  keys: number;
+  /** K is a legacy key: D has no entry until the backfill's adopt (queued on G) lands; V's sign-up meanwhile asks the
+   *  legacy probe on shard 0 (= G), and V's row lives on shard 0 too (CodeRabbit r4830239313). */
+  legacy: number;
+}
 
 const clone = (s: State): State => JSON.parse(JSON.stringify(s)) as State;
 const bit = (x: number) => 1 << (x - 1);
+/** The alias bit of session x's token tagged with shard t. */
+const tok = (x: number, t: number) => 1 << (3 * (x - 1) + t);
+const toks = (x: number) => 7 << (3 * (x - 1));
 /** The move's control messages have their own channel per pair, so a user message waiting for an activation never
  *  blocks the activation behind it (the head-of-line deadlock the model found). */
-const CONTROL = new Set(["moveIn", "prepared", "abort", "activate", "fwdSet", "fwdAck"]);
-const pairKey = (m: Msg) => (m.r ? "~" : `${CONTROL.has(m.t) ? "c" : "u"}${m.f}>${m.d}`);
+const CONTROL = new Set(["moveIn", "prepared", "abort", "activate", "fwdSet", "fwdAck", "rehome"]);
 
 export function moveModel(b: Bounds, bug?: Bug): Model<State> {
+  const pairKey = (m: Msg) => (m.r ? "~" : `${CONTROL.has(m.t) && bug !== "shared-fifo" ? "c" : "u"}${m.f}>${m.d}`);
   const steps = (s: State): Step<State>[] => {
     const out: Step<State>[] = [];
     const env = (label: string, next: State) => out.push({ label, actor: "env", chans: ["*"], kind: "fault", next });
@@ -120,7 +177,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
     const send = (n: State, m: Msg) => n.net.push(m);
 
     // ---------------------------------------------------------------- environment: the operator and the clients
-    if (home >= 0 && s.mv.st === 0 && s.n.mv < b.moves) {
+    if (home >= 0 && s.mv.st === 0 && s.n.mv < b.moves && (s.lg !== 1 || bug === "rebalance-before-backfill")) {
       for (const to of SHARDS) {
         if (to === home || s.c[to]!.st === DELETED) continue;
         const n = clone(s);
@@ -129,7 +186,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         n.n.mv++;
         n.n.ep++;
         n.mv = { st: 1, f: home, to, e: n.n.ep };
-        send(n, { t: "moveIn", f: home, d: to, e: n.n.ep, s: { pw: c.pw, ss: c.ss, u: c.u, rf: bug === "movein-without-refs" ? 0 : c.rf, rv: bug === "movein-without-refs" ? 0 : c.rv } });
+        send(n, { t: "moveIn", f: home, d: to, e: n.n.ep, s: { pw: c.pw, ss: c.ss, u: c.u, rf: bug === "movein-without-refs" ? 0 : c.rf, rv: bug === "movein-without-refs" ? 0 : c.rv, bd: bug === "movein-without-bindings" ? 0 : c.bd, kr: c.kr, ac: c.ac } });
         env(`move ${NAME[home]} → ${NAME[to]}: freeze, moveIn e${n.n.ep}`, n);
       }
     }
@@ -138,18 +195,70 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
       const S = s.mv.f;
       n.c[S]!.st = ACTIVE;
       n.n.ab++;
-      send(n, { t: "abort", f: S, d: s.mv.to, e: s.mv.e });
+      send(n, { t: "abort", f: S, d: s.mv.to, e: s.mv.e, ...(bug === "abort-unordered" ? { r: 1 } : {}) });
       n.mv = { st: 0, f: 0, to: 0, e: 0 };
       env(`${NAME[S]} abandons move e${s.mv.e}`, n);
     }
+    // A frozen user (RB3-2): reads are served and refresh grants are issued (the slide is skipped, it is a write); a
+    // sign-in answers AUTH_BUSY and changes nothing, so the model offers it only in the seeded bug that serves it.
+    const frozen = s.c.findIndex((c) => c.st === FROZEN);
+    if (b.frozen && frozen >= 0) {
+      const f = frozen;
+      if (bug === "signin-while-frozen" && s.n.si < b.sessions) {
+        const n = clone(s);
+        const x = ++n.n.si;
+        n.gs.ss |= bit(x);
+        n.c[f]!.ss |= bit(x);
+        n.tk[x - 1] = 1 << f;
+        n.c[f]!.ac |= tok(x, f);
+        n.gr[f]! |= bit(x);
+        env(`sign-in on FROZEN ${NAME[f]}: session ${x}`, n);
+      }
+      for (let x = 1; x <= s.n.si; x++) {
+        if (!(s.gs.ss & bit(x)) || s.gr[f]! & bit(x)) continue;
+        const n = clone(s);
+        n.gr[f]! |= bit(x);
+        env(`refresh of session ${x} on FROZEN ${NAME[f]} (grant, no slide)`, n);
+      }
+    }
+    // V signs up with K at D(K).
+    if (!s.vh && s.ky.q === 0 && s.n.rv < b.rivals) {
+      const n = clone(s);
+      n.n.rv++;
+      if (s.ky.b === 0) {
+        // While the backfill runs, D asks shard 0's legacy probe about a key it has no entry for (§11.2).
+        const g = s.c[G]!;
+        if (s.lg === 1 && (g.st === ACTIVE || g.st === FROZEN) && g.bd) {
+          env(`V signs up with K: no entry, the legacy probe finds U's row on ${NAME[G]}: conflict`, n);
+        } else {
+          n.vh = 1;
+          n.ky = { h: b.legacy ? G : V, b: 2, de: s.ky.de, q: 0 };
+          env(`V signs up with K: the entry is free${s.lg === 1 ? " and the legacy probe finds no row" : ""}, granted`, n);
+        }
+      } else {
+        n.ky.q = 1;
+        send(n, { t: "query", f: DIR, d: s.ky.h, v: 1 });
+        env(`V signs up with K: conflict, DIR queries ${NAME[s.ky.h]} about binding 1`, n);
+      }
+    }
     if (home >= 0) {
       const h = home;
+      if (s.n.ak < b.keys && !s.c[h]!.kr) {
+        const n = clone(s);
+        n.n.ak++;
+        n.c[h]!.kr = 1;
+        n.gs.kr = 1;
+        n.ak = h;
+        env(`U creates an API key on ${NAME[h]} (id tagged ${NAME[h]})`, n);
+      }
       if (s.n.si < b.sessions) {
         const n = clone(s);
         const x = ++n.n.si;
         n.gs.ss |= bit(x);
         n.c[h]!.ss |= bit(x);
-        n.tk[x - 1] = 1 << (bug === "fwd-only-legacy" ? G : h);
+        const tg = bug === "fwd-only-legacy" ? G : h;
+        n.tk[x - 1] = 1 << tg;
+        n.c[h]!.ac |= tok(x, tg);
         n.gr[h]! |= bit(x);
         env(`sign-in on ${NAME[h]}: session ${x}`, n);
       }
@@ -165,6 +274,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
           n.n.rk++;
           n.gs.ss &= ~bit(x);
           n.c[h]!.ss &= ~bit(x);
+          n.c[h]!.ac &= ~toks(x);
           n.gr[h]! &= ~bit(x);
           for (const t of SHARDS) if (t !== h && s.tk[x - 1]! & (1 << t)) send(n, { t: "fwdDrop", f: h, d: t, x });
           env(`revoke session ${x} on ${NAME[h]}`, n);
@@ -211,10 +321,15 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         }
         n.gs.ss = 0;
         c.ss = 0;
+        c.ac = 0;
         n.gr[h] = 0;
+        c.bd = 0;
+        n.gs.bd = 0;
+        c.kr = 0;
+        n.gs.kr = 0;
         send(n, { t: "sync", f: h, d: APP, u: c.u, dl: 1 });
         if (c.rf) send(n, { t: "userDeleted", f: h, d: O });
-        send(n, { t: "release", f: h, d: DIR });
+        send(n, { t: "release", f: h, d: DIR, v: 1 });
         if (h !== G) send(n, { t: "fwdDel", f: h, d: G });
         env(`delete U on ${NAME[h]}`, n);
       }
@@ -227,6 +342,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
           const n = clone(s);
           n.n.ad++;
           n.o.m = 1;
+          n.gs.om = 1;
           n.o.cu = s.c[srv]!.u;
           n.o.cs = BASE[srv]! + s.c[srv]!.u;
           n.o.sq++;
@@ -249,6 +365,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
       const n = clone(s);
       n.n.rm++;
       n.o.m = 0;
+      n.gs.om = 0;
       n.o.cu = -1;
       n.o.cs = -1;
       n.o.sq++;
@@ -277,6 +394,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
       n.o.rq = 0;
       if (!s.o.tb) {
         n.o.m = 1;
+        n.gs.om = 1;
         n.o.cu = s.o.ru;
         n.o.cs = s.o.rs;
         prog(`O commits the member row (uver ${s.o.ru})`, "O", n);
@@ -311,7 +429,10 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
     c.sc = T;
     if (bug !== "handoff-without-feed-row") n.gr[S] = 0;
     if (bug !== "fwd-only-legacy") c.ft |= n.gs.ss;
+    if (c.kr && bug !== "apikey-fwd-by-hash-only") c.fk = 1;
+    c.kr = 0;
     if (bug === "move-fires-triggers") n.net.push({ t: "sync", f: S, d: APP, u: c.u, dl: 1 });
+    if (bug === "move-deletes-member" && c.rf) n.net.push({ t: "userDeleted", f: S, d: O });
     if (!sendActivate) {
       if (S === G) {
         n.gh = T;
@@ -344,9 +465,15 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         const c = n.c[m.d]!;
         // T takes a moveIn only where U is not served, and only one newer than its copy (a late moveIn of an abandoned
         // move must not overwrite a copy that a later move activated: the third gap the model found).
-        if (bug !== "serve-at-movein" && (c.st === ACTIVE || c.st === FROZEN || c.st === DELETED || c.ep >= m.e!)) return `${at(m.d)} refuses stale moveIn e${m.e}`;
+        const stale = c.st === ACTIVE || c.st === FROZEN || c.st === DELETED || (bug !== "movein-without-epoch-check" && c.ep >= m.e!);
+        if (bug !== "serve-at-movein" && stale) return `${at(m.d)} refuses stale moveIn e${m.e}`;
+        // §5.1's commit trigger refuses a key column insert without a grant on this home; the moving guard exempts the copy.
+        if (bug === "guard-skips-commit-triggers" && m.s!.bd) return `${at(m.d)}'s commit trigger aborts moveIn e${m.e} (no grant for K)`;
         const prior = c.st === INCOMING ? c.pr : c.st;
         Object.assign(c, m.s!, { st: bug === "serve-at-movein" ? ACTIVE : INCOMING, ep: m.e!, pr: prior });
+        // Sessions are re-keyed with tokens tagged with T; the old tokens stay as aliases (§11.3.8).
+        if (bug === "movein-without-aliases") c.ac = 0;
+        for (let x = 1; x <= 2; x++) if (c.ss & bit(x)) c.ac |= tok(x, m.d);
         if (bug === "move-fires-triggers") n.net.push({ t: "sync", f: m.d, d: APP, u: c.u, dl: 0 });
         n.net.push({ t: "prepared", f: m.d, d: m.f, e: m.e! });
         return `${at(m.d)} applies moveIn e${m.e} (INCOMING)`;
@@ -380,7 +507,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         if ((c.st === INCOMING || (bug === "serve-at-movein" && c.st === ACTIVE)) && c.ep === m.e) {
           c.st = ACTIVE;
           if (n.mv.e === m.e && n.mv.st >= 3 && bug !== "activate-before-handoff") n.mv = { st: 0, f: 0, to: 0, e: 0 };
-          n.net.push({ t: "rehome", f: m.d, d: DIR, e: m.e! });
+          if (c.bd) n.net.push({ t: "rehome", f: m.d, d: DIR, e: m.e!, v: 1 });
           return `${at(m.d)} activates e${m.e}`;
         }
         return `${at(m.d)} ignores activate e${m.e}`;
@@ -390,15 +517,60 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         if (c.st === INCOMING && c.ep === m.e) c.st = c.pr;
         return `${at(m.d)} applies abort e${m.e}`;
       }
-      case "rehome":
-        if (n.dh !== -1 && m.e! > n.de) {
-          n.dh = m.f;
-          n.de = m.e!;
+      case "rehome": {
+        const k = n.ky;
+        if (bug === "rehome-without-req-guard" ? m.e! > k.de : k.b === m.v && m.e! > k.de) {
+          if (bug === "rehome-without-req-guard" && k.b !== 1) {
+            k.b = 1;
+          }
+          k.h = m.f;
+          k.de = m.e!;
+          return `DIR rehomes K's entry to ${at(m.f)} (e${m.e})`;
         }
-        return `DIR rehomes the email entry to ${at(m.f)} (e${m.e})`;
-      case "release":
-        n.dh = -1;
-        return `DIR releases the email entry`;
+        return `DIR ignores rehome e${m.e} (the entry is no longer binding 1, or is newer)`;
+      }
+      case "release": {
+        const k = n.ky;
+        if (k.b !== m.v) return `DIR ignores release of binding ${m.v}`;
+        if (k.q) {
+          // A dispute is open: V's sign-up is waiting, and the released key goes to it.
+          n.ky = { h: V, b: 2, de: k.de, q: 0 };
+          n.vh = 1;
+          return `DIR releases binding 1 and grants K to V`;
+        }
+        n.ky = { h: -1, b: 0, de: k.de, q: 0 };
+        return `DIR releases binding 1`;
+      }
+      case "query":
+        return query(n, m);
+      case "adopt": {
+        // The backfill's adopt of a legacy key (§11.2): it creates the entry only where D has none. An entry with another
+        // binding wins, whatever its home: its reservation passed the legacy probe, so the adopted row no longer holds K.
+        const k = n.ky;
+        n.lg = 2;
+        if (k.b === 0 || (bug === "adopt-checks-home-only" && k.h === m.f)) {
+          n.ky = { h: m.f, b: m.v!, de: k.de, q: 0 };
+          return `DIR adopts K for binding ${m.v} at ${at(m.f)}`;
+        }
+        return `DIR drops the adopt of binding ${m.v}: the entry holds binding ${k.b}`;
+      }
+      case "held":
+      case "free":
+      case "moved": {
+        const k = n.ky;
+        if (!k.q || k.b !== m.v) return `DIR ignores ${m.t} from ${at(m.f)} (no dispute on binding ${m.v})`;
+        if (m.t === "held") {
+          k.q = 0;
+          return `DIR gets held from ${at(m.f)}: V's sign-up is refused (conflict)`;
+        }
+        if (m.t === "free") {
+          n.ky = { h: V, b: 2, de: k.de, q: 0 };
+          n.vh = 1;
+          return `DIR gets free from ${at(m.f)}: clears binding 1 and grants K to V`;
+        }
+        n.net.push({ t: "query", f: DIR, d: m.h!, v: m.v! });
+        return `DIR gets moved(${at(m.h!)}) from ${at(m.f)}: queries ${at(m.h!)}`;
+      }
       case "fwdDel":
         n.gd = 1;
         return `G's row: U deleted`;
@@ -413,15 +585,20 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         } else if (m.u! > a.u) {
           a.u = m.u!;
           a.dl = m.dl!;
-          if (m.dl && bug === "delete-without-tombstone") a.u = -1;
         } else return `APP skips stale sync uver ${m.u} from ${at(m.f)}`;
         if (m.dl) a.sd = 1;
-        if (!m.dl) a.mx = Math.max(a.mx, m.u!);
+        // mx: the newest version APP ever applied, profile or delete (CodeRabbit r4830239408).
+        a.mx = Math.max(a.mx, m.u!);
+        if (m.dl && bug === "delete-without-tombstone") {
+          // The bug forgets the deleted user, version included.
+          a.u = -1;
+          a.mx = -1;
+        }
         return `APP applies sync uver ${m.u}${m.dl ? " (delete)" : ""} from ${at(m.f)}`;
       }
       case "userRow": {
         const o = n.o;
-        if (!o.m && o.rq !== 0) {
+        if (!o.m && o.rq !== 0 && bug !== "pending-add-drops-row") {
           // An add-member for U is pending: its registration is at the home, so this row is newer than its snapshot
           // or a duplicate. O keeps the newest with the request (revision 3's fix for the race the model found).
           if (m.u! > o.ru) {
@@ -493,7 +670,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
       reply("refOk", { u: c.u, h: BASE[s]! + c.u });
       return `${at} applies ${m.t} v${m.v}`;
     }
-    const busy = c.st === FROZEN || (c.st === INCOMING && (m.g || (s === G && (n.gh < 0 || n.gh === G))));
+    const busy = c.st === FROZEN || (c.st === INCOMING && (bug === "incoming-hides-g" || m.g || (s === G && (n.gh < 0 || n.gh === G))));
     if (busy) {
       if (m.t === "refDel" || !m.r) return null; // waits in the queue until the move ends
       reply("refBusy");
@@ -506,24 +683,56 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
       if (n.gh < 0) return `${at} drops ${m.t} v${m.v}: no forwarding row`;
       return fwd(n.gh, true);
     }
+    if (bug === "gone-drops-user-msg" && was === GONE) return `${at} drops ${m.t} v${m.v} (former home)`;
     if (was === GONE && m.g) return fwd(c.sc, true);
     return fwd(G, false);
   };
 
-  /** Where a request entering at `start` ends: serve (with the serving shard), busy, deleted, dead or loop. */
+  /** D's query about binding b at an Auth shard (§5.2 step 7, §11.3.3 steps 1–3). Null: it waits in the queue. */
+  const query = (n: State, m: Msg): string | null => {
+    const s = m.d;
+    const c = n.c[s]!;
+    const answer = (t: string, extra: Partial<Msg> = {}) => n.net.push({ t, f: s, d: DIR, v: m.v!, ...extra });
+    if (c.st === ACTIVE || c.st === FROZEN) {
+      answer(c.bd ? "held" : "free");
+      return `${NAME[s]} answers ${c.bd ? "held" : "free (no binding: fences b)"}`;
+    }
+    if (c.st === INCOMING) {
+      if (bug !== "query-incoming-free") return null;
+      answer("free");
+      return `${NAME[s]} (INCOMING) answers free from its serving copies`;
+    }
+    const was = c.st;
+    if (was === GONE) {
+      if (bug === "free-after-handoff") {
+        answer("free");
+        return `${NAME[s]} (former home, no marker) answers free`;
+      }
+      answer("moved", { h: c.sc });
+      return `${NAME[s]} answers moved(${NAME[c.sc]}) from its marker`;
+    }
+    answer("free");
+    return `${NAME[s]} has no binding 1 (${ST[c.st]}): fences b, answers free`;
+  };
+
+  /** Where a request entering at `start` ends: serve (with the serving shard), busy, deleted, dead or loop. x: a
+   *  session (> 0), U's id (0), the email entry (-1) or the API key's id (-2). */
   const route = (s: State, start: number, x: number): { r: string; at: number; hops: number } => {
     let at = start;
     let viaG = false;
     for (let hops = 0; hops <= 4; hops++) {
       const c = s.c[at]!;
-      if (c.st === ACTIVE || c.st === FROZEN) return { r: x > 0 && !(c.ss & bit(x)) ? "dead" : "serve", at, hops };
+      if (c.st === ACTIVE || c.st === FROZEN) {
+        const known = x > 0 ? (c.ss & bit(x)) !== 0 && (c.ac & tok(x, start)) !== 0 : x === -2 ? c.kr === 1 : true;
+        return { r: known ? "serve" : "dead", at, hops };
+      }
       // An INCOMING copy serves nothing and hides nothing: it answers AUTH_BUSY only where G's row or a former home's
       // successor names it; otherwise the shard routes as it did before the copy arrived.
-      if (c.st === INCOMING && (viaG || (at === G && (s.gh < 0 || s.gh === G)))) return { r: "busy", at, hops };
+      if (c.st === INCOMING && (bug === "incoming-hides-g" || viaG || (at === G && (s.gh < 0 || s.gh === G)))) return { r: "busy", at, hops };
       if (c.st === DELETED) return { r: "deleted", at, hops };
       const was = c.st === INCOMING ? c.pr : c.st;
-      if (was === GONE && bug === "free-after-handoff" && x === -1) return { r: "free", at, hops };
       if (x > 0 && at === start && was === GONE && !(c.ft & bit(x))) return { r: "dead", at, hops };
+      if (x === -2 && at === start && was === GONE && !c.fk) return { r: "dead", at, hops };
       if (at === G) {
         if (s.gd) return { r: "deleted", at, hops };
         if (s.gh < 0 || s.gh === G) return { r: "dead", at, hops };
@@ -539,20 +748,25 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
   };
 
   const invariant = (s: State): string | null => {
+    if (s.gs.live && s.vh) return `U1 violated: U and V both hold K`;
+    if (s.gs.live && s.ky.b !== 1 && !(s.lg === 1 && s.ky.b === 0)) return `U2 violated: U holds K but the entry is ${s.ky.b === 0 ? "free" : "V's"}`;
+    if (s.vh && s.ky.b !== 2) return `U2 violated: V holds K but the entry is ${s.ky.b === 0 ? "free" : "U's"}`;
     const serving = SHARDS.filter((i) => s.c[i]!.st === ACTIVE || s.c[i]!.st === FROZEN);
     if (serving.length > 1) return `W1 violated: two copies serve (${serving.map((i) => `${NAME[i]} ${ST[s.c[i]!.st]}`).join(", ")})`;
     for (const i of serving) {
       const c = s.c[i]!;
       const g = s.gs;
-      if (c.pw !== g.pw || c.ss !== g.ss || c.u !== g.u || c.rf !== g.rf || c.rv !== g.rv) {
-        return `W2 violated: ${NAME[i]} serves pw ${c.pw} sessions ${c.ss} uver ${c.u} ref ${c.rf}/v${c.rv}, committed pw ${g.pw} sessions ${g.ss} uver ${g.u} ref ${g.rf}/v${g.rv}`;
+      if (c.pw !== g.pw || c.ss !== g.ss || c.u !== g.u || c.rf !== g.rf || c.rv !== g.rv || c.bd !== g.bd || c.kr !== g.kr) {
+        return `W2 violated: ${NAME[i]} serves pw ${c.pw} sessions ${c.ss} uver ${c.u} ref ${c.rf}/v${c.rv} binding ${c.bd} key ${c.kr}, committed pw ${g.pw} sessions ${g.ss} uver ${g.u} ref ${g.rf}/v${g.rv} binding ${g.bd} key ${g.kr}`;
       }
     }
+    if (s.gs.live && s.o.m !== s.gs.om) return `W2 violated: O's member row is ${s.o.m}, but U ${s.gs.om ? "is" : "is not"} a member`;
     for (const i of SHARDS) if (s.gr[i]! & ~s.gs.ss) return `W3 violated: a grant issued by ${NAME[i]} still honours a revoked session (${s.gr[i]! & ~s.gs.ss})`;
     if (s.gs.live) {
       const active = SHARDS.find((i) => s.c[i]!.st === ACTIVE);
       const entries: Array<[string, number, number]> = [["U's id", G, 0]];
-      if (s.dh >= 0) entries.push(["the email entry", s.dh, -1]);
+      if (s.ky.b === 1 && s.ky.h >= 0 && s.ky.h < 3) entries.push(["the entry for K", s.ky.h, -1]);
+      if (s.gs.kr && s.ak >= 0) entries.push(["U's API key id", s.ak, -2]);
       for (let x = 1; x <= s.n.si; x++) {
         if (!(s.gs.ss & bit(x))) continue;
         for (const t of SHARDS) if (s.tk[x - 1]! & (1 << t)) entries.push([`session ${x}'s token tagged ${NAME[t]}`, t, x]);
@@ -564,7 +778,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         } else if ((r.r !== "serve" && r.r !== "busy") || r.hops > 3) return `W4 violated: ${what} routes to ${r.r} at ${NAME[r.at]} in ${r.hops} redirects during a move`;
       }
     }
-    if (!s.ap.dl && s.ap.u < s.ap.mx) return `W5 violated: APP applied uver ${s.ap.u} after uver ${s.ap.mx}`;
+    if (s.ap.u < s.ap.mx) return `W5 violated: APP's current version ${s.ap.u} is older than ${s.ap.mx}, which it applied`;
     if (s.ap.sd && !s.ap.dl) return `W5 violated: APP re-created a deleted user (uver ${s.ap.u})`;
     return null;
   };
@@ -572,16 +786,17 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
   const quiescent = (s: State) => s.net.length === 0 && s.mv.st === 0 && s.o.rq === 0;
   const goal = (s: State) => {
     if (!quiescent(s)) return false;
+    if (s.ky.q || SHARDS.some((i) => s.c[i]!.st === INCOMING)) return false;
     const active = SHARDS.filter((i) => s.c[i]!.st === ACTIVE);
     if (s.gs.live) {
       if (active.length !== 1) return false;
       const h = active[0]!;
       if (s.ap.dl || s.ap.u !== s.gs.u) return false;
-      if (s.dh !== h) return false;
+      if (s.ky.b !== 1 || s.ky.h !== h) return false;
       if (s.o.m && (s.o.cu !== s.gs.u || !s.c[h]!.rf)) return false;
       return true;
     }
-    return active.length === 0 && s.ap.dl === 1 && s.o.m === 0 && s.o.cu === -1;
+    return active.length === 0 && s.ap.dl === 1 && s.o.m === 0 && s.o.cu === -1 && s.ky.b !== 1;
   };
 
   const norm = (s: State): State => {
@@ -597,22 +812,25 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
     return { ...s, net: idx.map((p) => p[0]) };
   };
   const enc = new TextEncoder();
-  const copy0 = (st: number): Copy => ({ st, pw: 0, ss: 0, u: 0, rf: 0, rv: 0, ep: 0, sc: -1, pr: 0, ft: 0 });
+  const copy0 = (st: number): Copy => ({ st, pw: 0, ss: 0, u: 0, rf: 0, rv: 0, bd: st === ACTIVE ? 1 : 0, kr: 0, ac: 0, ep: 0, sc: -1, pr: 0, ft: 0, fk: 0 });
   return {
     name: `move${bug ? `:${bug}` : ""}`,
     initial: () => {
       const s: State = {
         c: [copy0(ACTIVE), copy0(NONE), copy0(NONE)],
         gh: -1, ge: 0, gd: 0,
-        dh: G, de: 0,
+        ky: { h: G, b: 1, de: 0, q: 0 },
+        vh: 0,
+        ak: -1,
         gr: [0, 0, 0],
         tk: [0, 0],
         mv: { st: 0, f: 0, to: 0, e: 0 },
         net: [],
         o: { m: 0, cu: -1, cs: -1, tb: 0, rq: 0, rv: 0, ru: 0, rs: 0, sq: 0 },
         ap: { u: 0, dl: 0, mx: 0, sd: 0 },
-        gs: { live: 1, pw: 0, ss: 0, u: 0, rf: 0, rv: 0 },
-        n: { mv: 0, si: 0, rk: 0, pw: 0, up: 0, dl: 0, ad: 0, rm: 0, cr: 0, ab: 0, ep: 0 },
+        gs: { live: 1, pw: 0, ss: 0, u: 0, rf: 0, rv: 0, bd: 1, kr: 0, om: 0 },
+        lg: 0,
+        n: { mv: 0, si: 0, rk: 0, pw: 0, up: 0, dl: 0, ad: 0, rm: 0, cr: 0, ab: 0, ep: 0, rv: 0, ak: 0 },
       };
       if (b.member0) {
         // U is already a member of an org on O: the reference and O's copy exist (version 1 of O's counter).
@@ -621,6 +839,13 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         s.gs.rf = 1;
         s.gs.rv = 1;
         s.o = { ...s.o, m: 1, cu: 0, cs: BASE[0]!, sq: 1 };
+        s.gs.om = 1;
+      }
+      if (b.legacy) {
+        // A legacy key: U's row on shard 0 has its binding (the backfill wrote it), and its adopt is queued for D.
+        s.ky = { h: -1, b: 0, de: 0, q: 0 };
+        s.lg = 1;
+        s.net.push({ t: "adopt", f: G, d: DIR, v: 1 });
       }
       return [s];
     },
@@ -628,15 +853,15 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
     canonical: (s) => ({ bytes: enc.encode(JSON.stringify(norm(s))), rename: (l: string) => l }),
     decode: (bytes) => JSON.parse(new TextDecoder().decode(bytes)) as State,
     show: (s) => {
-      const c = s.c.map((x, i) => `${NAME[i]}:${ST[x.st]}${x.st === GONE ? `→${NAME[x.sc]}` : ""}(pw${x.pw} s${x.ss} u${x.u} ref${x.rf}/v${x.rv} e${x.ep}${x.ft ? ` ft${x.ft}` : ""})`).join(" ");
+      const c = s.c.map((x, i) => `${NAME[i]}:${ST[x.st]}${x.st === GONE ? `→${NAME[x.sc]}` : ""}(pw${x.pw} s${x.ss} u${x.u} ref${x.rf}/v${x.rv} b${x.bd} k${x.kr} e${x.ep}${x.ft ? ` ft${x.ft}` : ""}${x.fk ? " fk" : ""})`).join(" ");
       const net = s.net.map((m) => `${m.t}${m.e ? `e${m.e}` : ""}${m.v ? `v${m.v}` : ""}${m.u !== undefined ? `u${m.u}` : ""} ${NAME[m.f]}→${NAME[m.d]}`).join(", ");
-      return `${c} | G→${s.gh < 0 ? "-" : NAME[s.gh]}${s.gd ? " deleted" : ""} dir→${s.dh < 0 ? "-" : NAME[s.dh]} grants[${s.gr.join(",")}] tokens[${s.tk.join(",")}] | O{member ${s.o.m} copy u${s.o.cu} tomb ${s.o.tb} req ${s.o.rq}} APP{u${s.ap.u}${s.ap.dl ? " deleted" : ""}} | truth{live ${s.gs.live} pw${s.gs.pw} s${s.gs.ss} u${s.gs.u}} | net[${net}]`;
+      return `${c} | G→${s.gh < 0 ? "-" : NAME[s.gh]}${s.gd ? " deleted" : ""} K→${s.ky.h < 0 ? "-" : NAME[s.ky.h]}/b${s.ky.b}${s.ky.q ? " disputed" : ""}${s.vh ? " (V holds K)" : ""} grants[${s.gr.join(",")}] tokens[${s.tk.join(",")}] | O{member ${s.o.m} copy u${s.o.cu} tomb ${s.o.tb} req ${s.o.rq}} APP{u${s.ap.u}${s.ap.dl ? " deleted" : ""}} | truth{live ${s.gs.live} pw${s.gs.pw} s${s.gs.ss} u${s.gs.u}} | net[${net}]`;
     },
     invariant,
     goal,
     vector: [
-      ["copies", 6 ** 3 * 4 ** 3 * 4 ** 3 * 8 ** 3 * 4 ** 3],
-      ["routing", 4 * 4 * 2 * 4 * 4],
+      ["copies", 6 ** 3 * 4 ** 3 * 4 ** 3 * 8 ** 3 * 4 ** 3 * 4 ** 3 * 2 ** 3],
+      ["routing", 4 * 4 * 2 * 7 * 3 * 4 * 2 * 2 * 4],
       ["sessions", 8 ** 3 * 8 ** 2],
       ["move", 5 * 3 * 3 * 4],
       ["org", 2 * 8 * 2 * 3 * 8],
@@ -646,11 +871,14 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
   };
 }
 
-const NOTHING: Bounds = { moves: 1, sessions: 0, revokes: 0, pws: 0, updates: 0, deletes: 0, adds: 0, removes: 0, crashes: 0, abandons: 0, member0: 0 };
+const NOTHING: Bounds = { moves: 1, sessions: 0, revokes: 0, pws: 0, updates: 0, deletes: 0, adds: 0, removes: 0, crashes: 0, abandons: 0, member0: 0, frozen: 0, rivals: 0, keys: 0, legacy: 0 };
 export const JOBS: Array<{ label: string; bounds: Bounds }> = [
   // One move against the user's own actions: sign-ins, refresh grants, a revocation, a password change, a profile
   // update, a delete, and an abandon.
   { label: "R1 one move, user actions", bounds: { ...NOTHING, moves: 2, sessions: 2, revokes: 1, pws: 1, updates: 1, deletes: 1, abandons: 1 } },
+  // R1 exceeds the 5M-state budget in revision 4 (the directory side adds the entry for K). R1b is R1 without the
+  // abandon, which R5 and R8 cover; R1 stays unchecked at its own bounds.
+  { label: "R1b one move, user actions, no abandon", bounds: { ...NOTHING, moves: 2, sessions: 2, revokes: 1, pws: 1, updates: 1, deletes: 1 } },
   // One move with U a member of an org on O from the start: refs, O's copy and APP follow the move.
   { label: "R2 one move, org member", bounds: { ...NOTHING, moves: 1, sessions: 1, updates: 2, deletes: 1, removes: 1, member0: 1 } },
   // Add-member racing the move and the delete (RA7), with O crashing mid-request.
@@ -659,24 +887,56 @@ export const JOBS: Array<{ label: string; bounds: Bounds }> = [
   { label: "R4 two moves, sessions", bounds: { ...NOTHING, moves: 2, sessions: 2, revokes: 1, updates: 1, deletes: 1 } },
   // Two moves with an org member and an abandon.
   { label: "R5 two moves, org member, abandon", bounds: { ...NOTHING, moves: 3, updates: 1, deletes: 1, removes: 1, abandons: 1, member0: 1 } },
+  // Revision 4. A frozen user (RB3-2): refresh grants on the FROZEN copy, sign-ins refused, revocation after the move.
+  { label: "R6 frozen user, grants and sign-ins", bounds: { ...NOTHING, moves: 2, sessions: 2, revokes: 1, frozen: 1, abandons: 1 } },
+  // Revision 4. The directory side (RC1, RB3-1): a rival signs up with U's key across two moves and U's delete; the
+  // release from the new home can overtake its rehome; D's query follows moved markers.
+  { label: "R7 directory, two moves, rival, delete", bounds: { ...NOTHING, moves: 2, deletes: 1, rivals: 2 } },
+  // Revision 4. The directory with an abandon (the query meets an INCOMING copy that is dropped) and three moves.
+  { label: "R8 directory, three moves, abandon, rival", bounds: { ...NOTHING, moves: 3, abandons: 1, deletes: 1, rivals: 1 } },
+  // Revision 4. An API key across two moves (RC3): its id, the JWT `sid` of a key, keeps routing to the home.
+  { label: "R9 API key, two moves", bounds: { ...NOTHING, moves: 2, sessions: 1, keys: 1, deletes: 1, rivals: 1 } },
+  // Revision 4. A legacy key during the backfill (CodeRabbit r4830239313): the adopt is queued on shard 0, U is deleted
+  // (its release queued behind the adopt), and a rival on shard 0 reserves K by RPC before the adopt lands. The move
+  // waits for the backfill (RB3-12).
+  { label: "R10 legacy adopt, delete, rival, move", bounds: { ...NOTHING, moves: 1, deletes: 1, rivals: 2, legacy: 1 } },
 ];
 
-export const SEEDED: Array<{ bug: Bug; finding: string; bounds: Bounds }> = [
-  { bug: "fwd-only-legacy", finding: "RA1", bounds: { ...NOTHING, sessions: 1 } },
-  { bug: "activate-before-handoff", finding: "RA3", bounds: { ...NOTHING } },
-  { bug: "handoff-without-feed-row", finding: "RA3", bounds: { ...NOTHING, sessions: 1, revokes: 1 } },
-  { bug: "abandon-after-handoff", finding: "RA3", bounds: { ...NOTHING, abandons: 1 } },
-  { bug: "token-fwd-expires", finding: "RA4", bounds: { ...NOTHING, sessions: 1 } },
-  { bug: "movein-without-refs", finding: "RA5", bounds: { ...NOTHING, member0: 1 } },
-  { bug: "delete-without-tombstone", finding: "RA6", bounds: { ...NOTHING, updates: 1, deletes: 1 } },
-  { bug: "refadd-async", finding: "RA7", bounds: { ...NOTHING, moves: 0, deletes: 1, adds: 1 } },
-  { bug: "move-fires-triggers", finding: "RB1 (1)", bounds: { ...NOTHING } },
-  { bug: "sync-without-version", finding: "RB1 (2)", bounds: { ...NOTHING, updates: 2 } },
-  { bug: "per-shard-version", finding: "RB1 (3)", bounds: { ...NOTHING, updates: 1, member0: 1 } },
-  { bug: "serve-at-movein", finding: "RB1 (4)", bounds: { ...NOTHING, abandons: 1 } },
-  { bug: "fwd-not-rewritten", finding: "RB3", bounds: { ...NOTHING, moves: 2, sessions: 1 } },
-  { bug: "activate-before-g-ack", finding: "RB3 (hop bound)", bounds: { ...NOTHING, moves: 2, sessions: 1 } },
-  { bug: "free-after-handoff", finding: "RB1 (4), the binding", bounds: { ...NOTHING } },
+/** Each seeded bug, the finding it reproduces, its bounds, and the property it must violate (a prefix of the
+ *  checker's message: an invariant's name, or "liveness"). CodeRabbit r4830239443: a seed counts only when it fails
+ *  for that reason, and only when the correct model passes at the same bounds. */
+export const SEEDED: Array<{ bug: Bug; finding: string; bounds: Bounds; expect: string }> = [
+  { bug: "fwd-only-legacy", finding: "RA1", bounds: { ...NOTHING, sessions: 1 } , expect: "W4" },
+  { bug: "activate-before-handoff", finding: "RA3", bounds: { ...NOTHING } , expect: "W1" },
+  { bug: "handoff-without-feed-row", finding: "RA3", bounds: { ...NOTHING, sessions: 1, revokes: 1 } , expect: "W3" },
+  { bug: "abandon-after-handoff", finding: "RA3", bounds: { ...NOTHING, abandons: 1 } , expect: "W1" },
+  { bug: "token-fwd-expires", finding: "RA4", bounds: { ...NOTHING, sessions: 1 } , expect: "W4" },
+  { bug: "movein-without-refs", finding: "RA5", bounds: { ...NOTHING, member0: 1 } , expect: "W2" },
+  { bug: "delete-without-tombstone", finding: "RA6", bounds: { ...NOTHING, updates: 1, deletes: 1 } , expect: "W5" },
+  { bug: "refadd-async", finding: "RA7", bounds: { ...NOTHING, moves: 0, deletes: 1, adds: 1 } , expect: "liveness" },
+  { bug: "move-fires-triggers", finding: "RB1 (1)", bounds: { ...NOTHING } , expect: "W5" },
+  { bug: "sync-without-version", finding: "RB1 (2)", bounds: { ...NOTHING, updates: 2 } , expect: "W5" },
+  { bug: "per-shard-version", finding: "RB1 (3)", bounds: { ...NOTHING, updates: 1, member0: 1 } , expect: "liveness" },
+  { bug: "serve-at-movein", finding: "RB1 (4)", bounds: { ...NOTHING, abandons: 1 } , expect: "W1" },
+  { bug: "fwd-not-rewritten", finding: "RB3", bounds: { ...NOTHING, moves: 2, sessions: 1 } , expect: "W4" },
+  { bug: "activate-before-g-ack", finding: "RB3 (hop bound)", bounds: { ...NOTHING, moves: 2, sessions: 1 } , expect: "W4" },
+  { bug: "free-after-handoff", finding: "RB1 (4), the binding", bounds: { ...NOTHING, rivals: 1 } , expect: "U1" },
+  { bug: "movein-without-bindings", finding: "RC1, RB3-1", bounds: { ...NOTHING, rivals: 1 } , expect: "W2" },
+  { bug: "guard-skips-commit-triggers", finding: "RC1, RB3-1", bounds: { ...NOTHING } , expect: "liveness" },
+  { bug: "query-incoming-free", finding: "RC1 (T while INCOMING)", bounds: { ...NOTHING, rivals: 1 } , expect: "U1" },
+  { bug: "rehome-without-req-guard", finding: "RC1 (release before rehome)", bounds: { ...NOTHING, deletes: 1, rivals: 1 } , expect: "U2" },
+  { bug: "signin-while-frozen", finding: "RB3-2, RC8", bounds: { ...NOTHING, sessions: 1, frozen: 1 } , expect: "W2" },
+  { bug: "apikey-fwd-by-hash-only", finding: "RC3", bounds: { ...NOTHING, keys: 1 } , expect: "W4" },
+  { bug: "incoming-hides-g", finding: "RC15, gap 1", bounds: { ...NOTHING, moves: 2, abandons: 1 } , expect: "W4" },
+  { bug: "pending-add-drops-row", finding: "RC15, gap 2", bounds: { ...NOTHING, moves: 0, updates: 1, adds: 1 } , expect: "liveness" },
+  { bug: "movein-without-epoch-check", finding: "RC15, gap 3", bounds: { ...NOTHING, moves: 3, abandons: 1 } , expect: "W4" },
+  { bug: "shared-fifo", finding: "RC15, gap 4", bounds: { ...NOTHING, moves: 2, removes: 1, member0: 1 } , expect: "liveness" },
+  { bug: "abort-unordered", finding: "RC15, RB1 case 5", bounds: { ...NOTHING, abandons: 1 } , expect: "liveness" },
+  { bug: "gone-drops-user-msg", finding: "RC15, RB1 case 4", bounds: { ...NOTHING, moves: 2, adds: 1 } , expect: "liveness" },
+  { bug: "movein-without-aliases", finding: "CodeRabbit r4830239382", bounds: { ...NOTHING, sessions: 1 }, expect: "W4" },
+  { bug: "move-deletes-member", finding: "CodeRabbit r4830239424", bounds: { ...NOTHING, member0: 1 }, expect: "W2" },
+  { bug: "adopt-checks-home-only", finding: "CodeRabbit r4830239313", bounds: { ...NOTHING, moves: 0, deletes: 1, rivals: 1, legacy: 1 }, expect: "U2" },
+  { bug: "rebalance-before-backfill", finding: "RB3-12", bounds: { ...NOTHING, rivals: 1, legacy: 1 }, expect: "U1" },
 ];
 
 /**
@@ -741,9 +1001,17 @@ const main = () => {
     }
   }
   if (only !== undefined && !seededOnly) return end(ran);
-  for (const { bug, finding, bounds } of SEEDED) {
+  for (const { bug, finding, bounds, expect } of SEEDED) {
     if (only !== undefined && bug !== only) continue;
     ran++;
+    // The baseline: the correct model passes at the seed's bounds, so the seed's violation is the bug's.
+    try {
+      check(moveModel(bounds), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 60_000 });
+    } catch (e) {
+      console.log(`BASELINE FAILS for ${bug}: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
+      proc.exitCode = 1;
+      continue;
+    }
     const t0 = performance.now();
     try {
       check(moveModel(bounds, bug), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 60_000 });
@@ -752,6 +1020,11 @@ const main = () => {
     } catch (e) {
       if (!(e instanceof Violation)) {
         console.log(`INCONCLUSIVE ${bug}: ${e instanceof Error ? e.message : String(e)}`);
+        proc.exitCode = 1;
+        continue;
+      }
+      if (!e.property.startsWith(expect)) {
+        console.log(`WRONG REASON ${bug}: expected ${expect}, got ${e.property.split("\n")[0]}`);
         proc.exitCode = 1;
         continue;
       }

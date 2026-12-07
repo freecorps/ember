@@ -575,28 +575,34 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
 // Each seeded bug runs at the smallest bounds that reach it (the checker's liveness pass runs only after the full
 // safety pass, so a bug caught by U3 needs a state space small enough to finish within its time limit).
 const NO_FAULTS = { losses: 0, dups: 0, crashes: 0 };
-export const SEEDED: Array<{ bug: Bug; scenario: Scenario; bounds: Bounds; expect: "caught" | "passes" }> = [
-  { bug: "gc-without-asking", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught" },
-  { bug: "free-without-fence", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught" },
-  { bug: "release-without-binding", scenario: "remote", bounds: { createsA: 2, createsB: 1, tries: 2, losses: 0, dups: 1, crashes: 0 }, expect: "caught" },
-  { bug: "commit-without-grant", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught" },
-  { bug: "confirm-without-request", scenario: "remote", bounds: { createsA: 2, createsB: 0, tries: 1, ...NO_FAULTS }, expect: "caught" },
-  { bug: "takeover-without-asking", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught" },
-  { bug: "delete-without-release", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, ...NO_FAULTS }, expect: "caught" },
-  { bug: "colo-checks-row-only", scenario: "colo", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught" },
-  { bug: "reserve-without-tombstone", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0 }, expect: "caught" },
-  { bug: "reservation-in-transaction", scenario: "remote", bounds: { createsA: 1, createsB: 2, tries: 1, ...NO_FAULTS }, expect: "caught" },
-  { bug: "binding-restarts-per-row", scenario: "remote", bounds: { createsA: 2, createsB: 0, tries: 2, ...NO_FAULTS }, expect: "caught" },
-  { bug: "binding-bumped-by-update", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 2, ...NO_FAULTS }, expect: "caught" },
+// `why` is the property a caught bug must violate (a prefix: U1, U2 or "liveness"); a catch for another reason fails
+// the run (CodeRabbit r4830239443). Each seeded run is preceded by the unmutated model at the same bounds, which must
+// pass, so a catch cannot come from the bounds themselves. One seed is its bounds: `skew-beyond-margin` is the correct
+// protocol with a sender clock outside the margin (tomb - age), so its baseline runs the same shape at the margin
+// (`baseline`), and the seed shows the margin is needed.
+export const SEEDED: Array<{ bug: Bug; scenario: Scenario; bounds: Bounds; expect: "caught" | "passes"; why?: string; baseline?: Bounds }> = [
+  { bug: "gc-without-asking", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "free-without-fence", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  // Revision 4: no competitor (2/0/2), since 2/1/2 with duplicates is over the budget for the baseline (§5.4).
+  { bug: "release-without-binding", scenario: "remote", bounds: { createsA: 2, createsB: 0, tries: 2, losses: 0, dups: 1, crashes: 0 }, expect: "caught", why: "U2" },
+  { bug: "commit-without-grant", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "confirm-without-request", scenario: "remote", bounds: { createsA: 2, createsB: 0, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "takeover-without-asking", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "delete-without-release", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, ...NO_FAULTS }, expect: "caught", why: "liveness" },
+  { bug: "colo-checks-row-only", scenario: "colo", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U1" },
+  { bug: "reserve-without-tombstone", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0 }, expect: "caught", why: "liveness" },
+  { bug: "reservation-in-transaction", scenario: "remote", bounds: { createsA: 1, createsB: 2, tries: 1, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "binding-restarts-per-row", scenario: "remote", bounds: { createsA: 2, createsB: 0, tries: 2, ...NO_FAULTS }, expect: "caught", why: "U2" },
+  { bug: "binding-bumped-by-update", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 2, ...NO_FAULTS }, expect: "caught", why: "U2" },
   // Not a bug: without the cancel, D's timeout query still clears the entry. The run must pass (the cancel only saves
   // the 30 s a same-home retry would otherwise wait, review A14).
   { bug: "abort-without-cancel", scenario: "remote", bounds: { createsA: 2, createsB: 1, tries: 1, ...NO_FAULTS }, expect: "passes" },
   // Revision 3.
-  { bug: "stale-owner", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, ...NO_FAULTS, reruns: 1 }, expect: "caught" },
-  { bug: "rerun-fences", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 2, ...NO_FAULTS, reruns: 1, timely: true, mustCommit: true }, expect: "caught" },
-  { bug: "tomb-expiry-without-age", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 1, tmax: 5 } }, expect: "caught" },
-  { bug: "skew-beyond-margin", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 2, tmax: 6 } }, expect: "caught" },
-  { bug: "resend-refreshes-sentat", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 1, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 0, tmax: 3 } }, expect: "caught" },
+  { bug: "stale-owner", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, ...NO_FAULTS, reruns: 1 }, expect: "caught", why: "U2" },
+  { bug: "rerun-fences", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 2, ...NO_FAULTS, reruns: 1, timely: true, mustCommit: true }, expect: "caught", why: "liveness" },
+  { bug: "tomb-expiry-without-age", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 1, tmax: 5 } }, expect: "caught", why: "liveness" },
+  { bug: "skew-beyond-margin", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 2, tmax: 6 } }, expect: "caught", why: "liveness", baseline: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 1, tmax: 6 } } },
+  { bug: "resend-refreshes-sentat", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 1, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 0, tmax: 3 } }, expect: "caught", why: "liveness" },
 ];
 
 /**
@@ -662,9 +668,18 @@ const main = () => {
     }
   }
   if (only !== undefined && !seededOnly) return end(ran);
-  for (const { bug, scenario, bounds, expect } of SEEDED) {
+  for (const { bug, scenario, bounds, expect, why = "", baseline = bounds } of SEEDED) {
     if (only !== undefined && bug !== only) continue;
     ran++;
+    try {
+      // The correct model at the seed's bounds can be much larger than the seed's run, which stops at the first
+      // violation, so the baseline gets a job's time limit.
+      check(reservationModel(scenario, baseline), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 900_000 });
+    } catch (e) {
+      console.log(`BASELINE FAILS for ${bug}: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
+      proc.exitCode = 1;
+      continue;
+    }
     const t0 = performance.now();
     try {
       check(reservationModel(scenario, bounds, bug), { budget: BUDGET, por: false, liveness: true, timeLimitMs: 60_000 });
@@ -682,6 +697,11 @@ const main = () => {
       }
       if (expect === "passes") {
         console.log(`UNEXPECTED VIOLATION ${bug}: ${e.property.split("\n")[0]}`);
+        proc.exitCode = 1;
+        continue;
+      }
+      if (!e.property.startsWith(why)) {
+        console.log(`WRONG REASON ${bug}: expected ${why}, got ${e.property.split("\n")[0]}`);
         proc.exitCode = 1;
         continue;
       }
