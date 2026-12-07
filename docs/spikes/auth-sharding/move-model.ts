@@ -63,13 +63,28 @@
 //       for a live session, U's API key) reaches the serving copy within 2 redirects when a copy is ACTIVE, and otherwise reaches a
 //       serving copy or AUTH_BUSY within 3, never a dead end or a loop;
 //   W5  per-user order at APP: an older version is never applied over a newer one, and a deleted user is never
-//       re-created.
+//       re-created;
+//   W7  a command applies at most once (CodeRabbit r4830965208): a client command carries an id, the home that applies
+//       it keeps a dedup row for U, and the move copies those rows, so a re-send that reaches T after the move (the ack
+//       from S was lost) is answered from the row instead of applied again.
 // Liveness (the checker's F12 pass, client and operator actions are environment steps): the protocol's own steps
 // always reach a quiescent state (no message, no move, no org request in flight), and a quiescent state is consistent:
 //   W6  no INCOMING copy is left, no dispute is open, and: while U lives, one ACTIVE copy, APP holds U's latest
 //       version, the entry for K names the home, and O's member row (if any) has U's latest version and is in the home's
-//       references (org refs complete); once U is deleted: APP holds the deletion, and O holds no member row and no
-//       copy of U.
+//       references (org refs complete), APP's session ids are the current ones (every `sessionRekeyed` applied after
+//       the session events queued before it, CodeRabbit r4830965226), and a sent command is acknowledged and applied
+//       once; once U is deleted: APP holds the deletion, and O holds no member row and no copy of U.
+//
+// Revision 4, CodeRabbit on revision 4 (review 6228315064):
+//   - Commands (bound `cmds`): the client sends one command by U's id, and re-sends it (at most `cmds` sends in all)
+//     while it has no ack, which is the lost ack; the dedup row (`dd`) is part of the snapshot.
+//   - Session events (bound `events`): the home emits `created` at a sign-in and `revoked` at a revocation, and T emits
+//     one `sessionRekeyed(old → new)` per live session when it activates. Each carries U's event sequence `sq`, which
+//     is part of the snapshot; APP applies only the next one and refuses any other, which the queue retries, so T's
+//     events wait for S's (`ap.q`).
+//   - Moved markers (bound `markers`): a former home's marker is dropped only when D answers `markerCheck` with
+//     `markerOk`: no dispute is open and the entry's last rehome is the move's own or newer (`de >= mk`), so D never
+//     again asks this shard, and no `moved(S)` answer is in flight. At most `markers` checks are sent.
 //
 // Run: `bun docs/spikes/auth-sharding/move-model.ts [--seeded | --job <label>]`, one job per heavy-lock acquisition.
 
@@ -78,8 +93,8 @@ import { check, formatStats, Violation, type Model, type Step } from "../../../p
 const NONE = 0, ACTIVE = 1, FROZEN = 2, INCOMING = 3, GONE = 4, DELETED = 5;
 const ST = ["none", "ACTIVE", "FROZEN", "INCOMING", "GONE", "DELETED"];
 const G = 0; // U's id names shard A
-const O = 3, APP = 4, DIR = 5, V = 6;
-const NAME = ["A", "B", "C", "O", "APP", "DIR", "V"];
+const O = 3, APP = 4, DIR = 5, V = 6, CL = 7;
+const NAME = ["A", "B", "C", "O", "APP", "DIR", "V", "CL"];
 const SHARDS = [0, 1, 2];
 /** Per-shard journal sequence base (seeded bug "per-shard-version"): shard A is old, so its sequence is high. */
 const BASE = [10, 0, 0];
@@ -87,10 +102,13 @@ const BASE = [10, 0, 0];
 /** What a copy holds: password, sessions, uver, org ref and its version, U's binding for K (bd), U's API key row (kr),
  *  and the session tokens it accepts (ac: bit 3·(x − 1) + t for session x's token tagged with shard t, its own or an
  *  alias of a re-keyed one; CodeRabbit r4830239382). */
-interface Snap { pw: number; ss: number; u: number; rf: number; rv: number; bd: number; kr: number; ac: number }
-/** ft: per-session token forwarding rows; fk: the API key's forwarding row (by id and hash), on a former home. */
-interface Copy extends Snap { st: number; ep: number; sc: number; pr: number; ft: number; fk: number }
-interface Msg { t: string; f: number; d: number; e?: number; x?: number; u?: number; h?: number; v?: number; dl?: number; r?: number; g?: number; s?: Snap }
+interface Snap { pw: number; ss: number; u: number; rf: number; rv: number; bd: number; kr: number; ac: number; dd: number; sq: number }
+/** ft: per-session token forwarding rows; fk: the API key's forwarding row (by id and hash), on a former home; mk: the
+ *  moved marker's move epoch (0: none), with the bound `markers` only. Snap's dd: the dedup row of command 1; sq: U's
+ *  session event sequence. */
+interface Copy extends Snap { st: number; ep: number; sc: number; pr: number; ft: number; fk: number; mk: number }
+/** q: a session event's sequence; k: its kind (1 created, 2 revoked, 3 rekeyed, from tag u to tag h). */
+interface Msg { t: string; f: number; d: number; e?: number; x?: number; u?: number; h?: number; v?: number; dl?: number; r?: number; g?: number; q?: number; k?: number; s?: Snap }
 interface State {
   c: Copy[];
   gh: number; ge: number; gd: number; // G's forwarding row: home (-1: none), its epoch, U deleted
@@ -102,10 +120,11 @@ interface State {
   mv: { st: number; f: number; to: number; e: number }; // 0 none, 1 frozen, 2 waiting for G, 3 activating, 4 (bug) T active, S not yet handed off
   net: Msg[];
   o: { m: number; cu: number; cs: number; tb: number; rq: number; rv: number; ru: number; rs: number; sq: number };
-  ap: { u: number; dl: number; mx: number; sd: number };
-  gs: { live: number; pw: number; ss: number; u: number; rf: number; rv: number; bd: number; kr: number; om: number }; // the committed truth (om: U is a member on O)
+  ap: { u: number; dl: number; mx: number; sd: number; q: number; sv: number[] }; // q: last session event applied; sv: per session, the tag of the id APP knows (-1 none)
+  gs: { live: number; pw: number; ss: number; u: number; rf: number; rv: number; bd: number; kr: number; om: number; sid: number[] }; // the committed truth (om: U is a member on O; sid: per session, its current id's tag)
+  cm: { st: number; sn: number; ca: number }; // the client's command: 0 not sent, 1 sent, 2 acknowledged; sends; times applied
   lg: number; // legacy key: 0 none, 1 the backfill's adopt is in flight, 2 adopted
-  n: { mv: number; si: number; rk: number; pw: number; up: number; dl: number; ad: number; rm: number; cr: number; ab: number; ep: number; rv: number; ak: number };
+  n: { mv: number; si: number; rk: number; pw: number; up: number; dl: number; ad: number; rm: number; cr: number; ab: number; ep: number; rv: number; ak: number; mc: number };
 }
 
 export type Bug =
@@ -143,7 +162,11 @@ export type Bug =
   | "movein-without-aliases" // r4830239382: T re-keys sessions but keeps no alias for the old tokens
   | "move-deletes-member" // r4830239424: the handoff sends userDeleted to O, which drops a live member
   | "adopt-checks-home-only" // r4830239313: D adopts a legacy key over an entry with the same home and another binding
-  | "rebalance-before-backfill"; // RB3-12: a move starts while the backfill's adopt is in flight
+  | "rebalance-before-backfill" // RB3-12: a move starts while the backfill's adopt is in flight
+  // Revision 4, CodeRabbit on revision 4 (review 6228315064):
+  | "movein-without-dedup" // r4830965208: the snapshot omits U's command dedup rows: a re-send after the move applies again
+  | "rekey-unordered" // r4830965226: APP applies session events in arrival order: T's rekey overtakes S's queued event
+  | "marker-drop-fixed"; // r4830965246: a moved marker expires at a fixed age, whatever D's entry names
 
 export interface Bounds {
   moves: number; sessions: number; revokes: number; pws: number; updates: number; deletes: number; adds: number; removes: number; crashes: number; abandons: number; member0: number;
@@ -156,6 +179,12 @@ export interface Bounds {
   /** K is a legacy key: D has no entry until the backfill's adopt (queued on G) lands; V's sign-up meanwhile asks the
    *  legacy probe on shard 0 (= G), and V's row lives on shard 0 too (CodeRabbit r4830239313). */
   legacy: number;
+  /** Sends of one client command (0: none; 2: a send and one re-send after a lost ack). */
+  cmds: number;
+  /** 1: session events reach APP (created, revoked, sessionRekeyed). */
+  events: number;
+  /** Moved-marker checks a former home may send to D (0: markers never expire). */
+  markers: number;
 }
 
 const clone = (s: State): State => JSON.parse(JSON.stringify(s)) as State;
@@ -168,6 +197,8 @@ const toks = (x: number) => 7 << (3 * (x - 1));
 const CONTROL = new Set(["moveIn", "prepared", "abort", "activate", "fwdSet", "fwdAck", "rehome"]);
 
 export function moveModel(b: Bounds, bug?: Bug): Model<State> {
+  // Two sessions at most: `tk` has two entries and the alias bits `tok` give each session three (CodeRabbit r4830965274).
+  if (b.sessions > 2) throw new Error(`model R tracks at most 2 sessions, got ${b.sessions}`);
   const pairKey = (m: Msg) => (m.r ? "~" : `${CONTROL.has(m.t) && bug !== "shared-fifo" ? "c" : "u"}${m.f}>${m.d}`);
   const steps = (s: State): Step<State>[] => {
     const out: Step<State>[] = [];
@@ -186,7 +217,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         n.n.mv++;
         n.n.ep++;
         n.mv = { st: 1, f: home, to, e: n.n.ep };
-        send(n, { t: "moveIn", f: home, d: to, e: n.n.ep, s: { pw: c.pw, ss: c.ss, u: c.u, rf: bug === "movein-without-refs" ? 0 : c.rf, rv: bug === "movein-without-refs" ? 0 : c.rv, bd: bug === "movein-without-bindings" ? 0 : c.bd, kr: c.kr, ac: c.ac } });
+        send(n, { t: "moveIn", f: home, d: to, e: n.n.ep, s: { pw: c.pw, ss: c.ss, u: c.u, rf: bug === "movein-without-refs" ? 0 : c.rf, rv: bug === "movein-without-refs" ? 0 : c.rv, bd: bug === "movein-without-bindings" ? 0 : c.bd, kr: c.kr, ac: c.ac, dd: bug === "movein-without-dedup" ? 0 : c.dd, sq: c.sq } });
         env(`move ${NAME[home]} → ${NAME[to]}: freeze, moveIn e${n.n.ep}`, n);
       }
     }
@@ -260,6 +291,10 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         n.tk[x - 1] = 1 << tg;
         n.c[h]!.ac |= tok(x, tg);
         n.gr[h]! |= bit(x);
+        if (b.events) {
+          n.gs.sid[x - 1] = tg;
+          send(n, { t: "sev", f: h, d: APP, x, k: 1, h: tg, q: ++n.c[h]!.sq });
+        }
         env(`sign-in on ${NAME[h]}: session ${x}`, n);
       }
       for (let x = 1; x <= s.n.si; x++) {
@@ -277,6 +312,10 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
           n.c[h]!.ac &= ~toks(x);
           n.gr[h]! &= ~bit(x);
           for (const t of SHARDS) if (t !== h && s.tk[x - 1]! & (1 << t)) send(n, { t: "fwdDrop", f: h, d: t, x });
+          if (b.events) {
+            n.gs.sid[x - 1] = -1;
+            send(n, { t: "sev", f: h, d: APP, x, k: 2, q: ++n.c[h]!.sq });
+          }
           env(`revoke session ${x} on ${NAME[h]}`, n);
         }
         if (!(s.tk[x - 1]! & (1 << h))) {
@@ -332,6 +371,31 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         send(n, { t: "release", f: h, d: DIR, v: 1 });
         if (h !== G) send(n, { t: "fwdDel", f: h, d: G });
         env(`delete U on ${NAME[h]}`, n);
+      }
+    }
+    // The client's command (CodeRabbit r4830965208): sent by U's id, so it enters at G; re-sent while unacknowledged.
+    if (s.cm.sn < b.cmds && s.cm.st !== 2) {
+      const n = clone(s);
+      n.cm.sn++;
+      n.cm.st = 1;
+      send(n, { t: "cmd", f: CL, d: G, v: 1 });
+      env(`the client ${s.cm.sn ? "re-sends" : "sends"} command 1 by U's id`, n);
+    }
+    // Moved markers (CodeRabbit r4830965246): a former home asks D before it drops one; the seeded bug drops it at a
+    // fixed age.
+    if (b.markers) {
+      for (const t of SHARDS) {
+        const c = s.c[t]!;
+        if (c.st !== GONE || !c.mk) continue;
+        const n = clone(s);
+        if (bug === "marker-drop-fixed") {
+          n.c[t]!.mk = 0;
+          env(`${NAME[t]}'s moved marker (e${c.mk}) expires at its fixed age`, n);
+        } else if (s.n.mc < b.markers) {
+          n.n.mc++;
+          send(n, { t: "markerCheck", f: t, d: DIR, e: c.mk });
+          env(`${NAME[t]} asks DIR whether its moved marker (e${c.mk}) is still needed`, n);
+        }
       }
     }
     // O's add-member: register the reference with U's home first (an RPC routed by U's id), commit after the answer.
@@ -427,6 +491,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
     const c = n.c[S]!;
     c.st = GONE;
     c.sc = T;
+    if (b.markers) c.mk = e;
     if (bug !== "handoff-without-feed-row") n.gr[S] = 0;
     if (bug !== "fwd-only-legacy") c.ft |= n.gs.ss;
     if (c.kr && bug !== "apikey-fwd-by-hash-only") c.fk = 1;
@@ -473,7 +538,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         Object.assign(c, m.s!, { st: bug === "serve-at-movein" ? ACTIVE : INCOMING, ep: m.e!, pr: prior });
         // Sessions are re-keyed with tokens tagged with T; the old tokens stay as aliases (§11.3.8).
         if (bug === "movein-without-aliases") c.ac = 0;
-        for (let x = 1; x <= 2; x++) if (c.ss & bit(x)) c.ac |= tok(x, m.d);
+        for (let x = 1; x <= b.sessions; x++) if (c.ss & bit(x)) c.ac |= tok(x, m.d);
         if (bug === "move-fires-triggers") n.net.push({ t: "sync", f: m.d, d: APP, u: c.u, dl: 0 });
         n.net.push({ t: "prepared", f: m.d, d: m.f, e: m.e! });
         return `${at(m.d)} applies moveIn e${m.e} (INCOMING)`;
@@ -508,6 +573,14 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
           c.st = ACTIVE;
           if (n.mv.e === m.e && n.mv.st >= 3 && bug !== "activate-before-handoff") n.mv = { st: 0, f: 0, to: 0, e: 0 };
           if (c.bd) n.net.push({ t: "rehome", f: m.d, d: DIR, e: m.e!, v: 1 });
+          if (b.events) {
+            // One sessionRekeyed per live session, in T's journal, after the events S queued (U's sequence moved).
+            for (let x = 1; x <= b.sessions; x++) {
+              if (!(c.ss & bit(x))) continue;
+              n.net.push({ t: "sev", f: m.d, d: APP, x, k: 3, u: n.gs.sid[x - 1]!, h: m.d, q: ++c.sq });
+              n.gs.sid[x - 1] = m.d;
+            }
+          }
           return `${at(m.d)} activates e${m.e}`;
         }
         return `${at(m.d)} ignores activate e${m.e}`;
@@ -571,6 +644,40 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         n.net.push({ t: "query", f: DIR, d: m.h!, v: m.v! });
         return `DIR gets moved(${at(m.h!)}) from ${at(m.f)}: queries ${at(m.h!)}`;
       }
+      case "sev": {
+        const a = n.ap;
+        if (bug !== "rekey-unordered") {
+          // APP applies U's session events in U's order: a later one is refused, and the queue retries it.
+          if (m.q! !== a.q + 1) return null;
+          a.q = m.q!;
+        }
+        const x = m.x! - 1;
+        if (m.k === 1) a.sv[x] = m.h!;
+        else if (m.k === 2) a.sv[x] = -1;
+        else if (a.sv[x] === m.u) a.sv[x] = m.h!;
+        else return `APP finds no session ${m.x} with id tagged ${NAME[m.u!]}: sessionRekeyed q${m.q ?? 0} is dropped`;
+        return `APP applies session ${m.x}'s ${["", "created", "revoked", "sessionRekeyed"][m.k!]} q${m.q} from ${at(m.f)}`;
+      }
+      case "cmdAck":
+        n.cm.st = 2;
+        return `the client gets command 1's answer from ${at(m.f)}`;
+      case "cmd":
+        return userMsg(n, m);
+      case "markerCheck": {
+        const k = n.ky;
+        // D's entry no longer names this former home, nor can it again: its last rehome is this move's or newer, no
+        // dispute is open (no query or moved answer in flight), and no legacy adopt is pending.
+        const ok = !k.q && n.lg !== 1 && (k.b !== 1 || k.de >= m.e!);
+        n.net.push({ t: ok ? "markerOk" : "markerKeep", f: DIR, d: m.f, e: m.e! });
+        return `DIR answers markerCheck e${m.e} from ${at(m.f)}: ${ok ? "ok" : "keep"}`;
+      }
+      case "markerOk": {
+        const c = n.c[m.d]!;
+        if (c.st === GONE && c.mk === m.e) c.mk = 0;
+        return `${at(m.d)} drops its moved marker (e${m.e})`;
+      }
+      case "markerKeep":
+        return `${at(m.d)} keeps its moved marker (e${m.e})`;
       case "fwdDel":
         n.gd = 1;
         return `G's row: U deleted`;
@@ -654,12 +761,20 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
       if (m.r) n.net.push({ t, f: s, d: O, v: m.v!, r: 1, ...extra });
     };
     const deleted = () => {
+      if (m.t === "cmd") n.net.push({ t: "cmdAck", f: s, d: CL });
       if (m.t === "refAdd") {
         if (bug === "refadd-async") return `${at} ignores refAdd v${m.v}: no such user`;
         reply("refGone");
       }
       return `${at} answers ${m.t} v${m.v}: U deleted`;
     };
+    if (c.st === ACTIVE && m.t === "cmd") {
+      n.net.push({ t: "cmdAck", f: s, d: CL });
+      if (c.dd) return `${at} answers command 1 from its dedup row`;
+      c.dd = 1;
+      n.cm.ca++;
+      return `${at} applies command 1 (dedup row written)`;
+    }
     if (c.st === ACTIVE) {
       if (m.v! > c.rv) {
         c.rf = m.t === "refAdd" ? 1 : 0;
@@ -704,7 +819,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
     }
     const was = c.st;
     if (was === GONE) {
-      if (bug === "free-after-handoff") {
+      if (bug === "free-after-handoff" || (b.markers && !c.mk)) {
         answer("free");
         return `${NAME[s]} (former home, no marker) answers free`;
       }
@@ -780,6 +895,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
     }
     if (s.ap.u < s.ap.mx) return `W5 violated: APP's current version ${s.ap.u} is older than ${s.ap.mx}, which it applied`;
     if (s.ap.sd && !s.ap.dl) return `W5 violated: APP re-created a deleted user (uver ${s.ap.u})`;
+    if (s.cm.ca > 1) return `W7 violated: command 1 applied ${s.cm.ca} times`;
     return null;
   };
 
@@ -794,6 +910,8 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
       if (s.ap.dl || s.ap.u !== s.gs.u) return false;
       if (s.ky.b !== 1 || s.ky.h !== h) return false;
       if (s.o.m && (s.o.cu !== s.gs.u || !s.c[h]!.rf)) return false;
+      for (let x = 0; x < 2; x++) if (s.ap.sv[x] !== s.gs.sid[x]) return false;
+      if (s.cm.st !== 0 && (s.cm.st !== 2 || s.cm.ca !== 1)) return false;
       return true;
     }
     return active.length === 0 && s.ap.dl === 1 && s.o.m === 0 && s.o.cu === -1 && s.ky.b !== 1;
@@ -812,7 +930,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
     return { ...s, net: idx.map((p) => p[0]) };
   };
   const enc = new TextEncoder();
-  const copy0 = (st: number): Copy => ({ st, pw: 0, ss: 0, u: 0, rf: 0, rv: 0, bd: st === ACTIVE ? 1 : 0, kr: 0, ac: 0, ep: 0, sc: -1, pr: 0, ft: 0, fk: 0 });
+  const copy0 = (st: number): Copy => ({ st, pw: 0, ss: 0, u: 0, rf: 0, rv: 0, bd: st === ACTIVE ? 1 : 0, kr: 0, ac: 0, dd: 0, sq: 0, ep: 0, sc: -1, pr: 0, ft: 0, fk: 0, mk: 0 });
   return {
     name: `move${bug ? `:${bug}` : ""}`,
     initial: () => {
@@ -827,10 +945,11 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
         mv: { st: 0, f: 0, to: 0, e: 0 },
         net: [],
         o: { m: 0, cu: -1, cs: -1, tb: 0, rq: 0, rv: 0, ru: 0, rs: 0, sq: 0 },
-        ap: { u: 0, dl: 0, mx: 0, sd: 0 },
-        gs: { live: 1, pw: 0, ss: 0, u: 0, rf: 0, rv: 0, bd: 1, kr: 0, om: 0 },
+        ap: { u: 0, dl: 0, mx: 0, sd: 0, q: 0, sv: [-1, -1] },
+        gs: { live: 1, pw: 0, ss: 0, u: 0, rf: 0, rv: 0, bd: 1, kr: 0, om: 0, sid: [-1, -1] },
+        cm: { st: 0, sn: 0, ca: 0 },
         lg: 0,
-        n: { mv: 0, si: 0, rk: 0, pw: 0, up: 0, dl: 0, ad: 0, rm: 0, cr: 0, ab: 0, ep: 0, rv: 0, ak: 0 },
+        n: { mv: 0, si: 0, rk: 0, pw: 0, up: 0, dl: 0, ad: 0, rm: 0, cr: 0, ab: 0, ep: 0, rv: 0, ak: 0, mc: 0 },
       };
       if (b.member0) {
         // U is already a member of an org on O: the reference and O's copy exist (version 1 of O's counter).
@@ -871,7 +990,7 @@ export function moveModel(b: Bounds, bug?: Bug): Model<State> {
   };
 }
 
-const NOTHING: Bounds = { moves: 1, sessions: 0, revokes: 0, pws: 0, updates: 0, deletes: 0, adds: 0, removes: 0, crashes: 0, abandons: 0, member0: 0, frozen: 0, rivals: 0, keys: 0, legacy: 0 };
+const NOTHING: Bounds = { moves: 1, sessions: 0, revokes: 0, pws: 0, updates: 0, deletes: 0, adds: 0, removes: 0, crashes: 0, abandons: 0, member0: 0, frozen: 0, rivals: 0, keys: 0, legacy: 0, cmds: 0, events: 0, markers: 0 };
 export const JOBS: Array<{ label: string; bounds: Bounds }> = [
   // One move against the user's own actions: sign-ins, refresh grants, a revocation, a password change, a profile
   // update, a delete, and an abandon.
@@ -900,6 +1019,15 @@ export const JOBS: Array<{ label: string; bounds: Bounds }> = [
   // (its release queued behind the adopt), and a rival on shard 0 reserves K by RPC before the adopt lands. The move
   // waits for the backfill (RB3-12).
   { label: "R10 legacy adopt, delete, rival, move", bounds: { ...NOTHING, moves: 1, deletes: 1, rivals: 2, legacy: 1 } },
+  // Revision 4, CodeRabbit on revision 4. A command re-sent across two moves (r4830965208), with an abandon and U's
+  // delete. Commands and session events together exceed the 5M-state budget at these bounds, so R13 checks the events.
+  { label: "R11 command re-sent across two moves", bounds: { ...NOTHING, moves: 2, cmds: 2, abandons: 1, deletes: 1 } },
+  // Revision 4, CodeRabbit on revision 4. Moved markers dropped after D's check (r4830965246), against a rival across
+  // two moves, an abandon and U's delete.
+  { label: "R12 moved markers expire, rival, two moves", bounds: { ...NOTHING, moves: 2, abandons: 1, deletes: 1, rivals: 2, markers: 2 } },
+  // Revision 4, CodeRabbit on revision 4. Session events and their sessionRekeyed across two moves (r4830965226),
+  // against two sign-ins and a revocation.
+  { label: "R13 session events across two moves", bounds: { ...NOTHING, moves: 2, sessions: 2, revokes: 1, events: 1 } },
 ];
 
 /** Each seeded bug, the finding it reproduces, its bounds, and the property it must violate (a prefix of the
@@ -937,6 +1065,9 @@ export const SEEDED: Array<{ bug: Bug; finding: string; bounds: Bounds; expect: 
   { bug: "move-deletes-member", finding: "CodeRabbit r4830239424", bounds: { ...NOTHING, member0: 1 }, expect: "W2" },
   { bug: "adopt-checks-home-only", finding: "CodeRabbit r4830239313", bounds: { ...NOTHING, moves: 0, deletes: 1, rivals: 1, legacy: 1 }, expect: "U2" },
   { bug: "rebalance-before-backfill", finding: "RB3-12", bounds: { ...NOTHING, rivals: 1, legacy: 1 }, expect: "U1" },
+  { bug: "movein-without-dedup", finding: "CodeRabbit r4830965208", bounds: { ...NOTHING, cmds: 2 }, expect: "W7" },
+  { bug: "rekey-unordered", finding: "CodeRabbit r4830965226", bounds: { ...NOTHING, sessions: 1, events: 1 }, expect: "liveness" },
+  { bug: "marker-drop-fixed", finding: "CodeRabbit r4830965246", bounds: { ...NOTHING, rivals: 1, markers: 1 }, expect: "U1" },
 ];
 
 /**

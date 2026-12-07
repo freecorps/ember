@@ -41,16 +41,19 @@ One user U moves between three Auth shards (A is G, the shard its id names), wit
 - V's sign-ups with K, which dispute D's entry and make D `query` U's binding wherever U lives (RC1, RB3-1);
 - the creation, use and deletion of U's API key, looked up by id as an API-key JWT's `sid` is (RC3);
 - a legacy key whose entry the backfill's adopt creates (CodeRabbit r4830239313);
+- a #235 command about U, re-sent while its answer is lost, whose dedup row moves with U (CodeRabbit r4830965208);
+- session events to APP, with T's `sessionRekeyed` at activation ordered by U's `sev` (CodeRabbit r4830965226);
+- a former home's `markerCheck` to D before it drops a moved marker (CodeRabbit r4830965246);
 - further moves and abandons.
 
-The invariants are U1 (no key bound to two users), U2 (D's entry names the holder), W1 (one writer), W2 (no lost write: password, sessions, `uver`, refs, the binding, the API key and O's member row), W3 (revocation reaches every session), W4 (routing resolves within the hop bound, for U's id, the email's entry, every token and the API key's id) and W5 (per-user order at APP, deletes included). W6 is the liveness goal: no INCOMING copy and no open dispute; one active copy, APP current, the entry current and org refs complete.
+The invariants are U1 (no key bound to two users), U2 (D's entry names the holder), W1 (one writer), W2 (no lost write: password, sessions, `uver`, refs, the binding, the API key and O's member row), W3 (revocation reaches every session), W4 (routing resolves within the hop bound, for U's id, the email's entry, every token and the API key's id) W5 (per-user order at APP, deletes included) and W7 (a command applies at most once). W6 is the liveness goal: no INCOMING copy and no open dispute; one active copy, APP current (its `uver` and its session ids), the entry current, org refs complete, and a sent command answered and applied once.
 
 ```sh
 bun docs/spikes/auth-sharding/move-model.ts --job "R7 directory, two moves, rival, delete"
-bun docs/spikes/auth-sharding/move-model.ts --seeded   # 31 seeded bugs: every reviewer scenario and the model's own gaps
+bun docs/spikes/auth-sharding/move-model.ts --seeded   # 34 seeded bugs: every reviewer scenario and the model's own gaps
 ```
 
-Each seed names the property it must violate (`expect`). Before each seed, the correct model runs at the same bounds and must pass, and a seed caught by another property fails the run (CodeRabbit r4830239443). `R1` is over the 5M-state budget in revision 4 and stays unchecked at its bounds; `R1b` is R1 without the abandon, which R5, R6 and R8 cover.
+Each seed names the property it must violate (`expect`). Before each seed, the correct model runs at the same bounds and must pass, and a seed caught by another property fails the run (CodeRabbit r4830239443). `R1` is over the 5M-state budget in revision 4 and stays unchecked at its bounds; `R1b` is R1 without the abandon, which R5, R6 and R8 cover. A model R run takes at most 2 sessions (`tk` and the alias bits hold two), and `moveModel` refuses larger bounds (CodeRabbit r4830965274).
 
 ## Running
 
