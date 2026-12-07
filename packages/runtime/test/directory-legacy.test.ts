@@ -644,6 +644,40 @@ describe("the registration's legacy write (V12, m9) and the bucket's alarm (I15)
     expect(await legacyRow(name!)).not.toBeNull();
   });
 
+  it("a queued row without its catalog row fails the alarm loudly: nothing is sent, nothing dequeued (Mira r4832046084)", async () => {
+    // No such row exists (`register` queues a row only in the transaction that inserts its catalog row, which is never
+    // deleted); this one is made by hand. An `applied` answer used to dequeue it unsent, so the legacy table never had it.
+    await drain(11);
+    const [name] = names("orphan", 1, 11);
+    expect(await bucket(11).dirRegister({ ...L, b: 11, shard: name! })).toMatchObject({ ok: true });
+    const key = name!.slice(name!.indexOf(":") + 1);
+    const seen = await runInDurableObject(bucket(11), async (i: Shard, state) => {
+      const row = state.storage.sql.exec("SELECT * FROM _ember_dir_shards WHERE kind = 'orphan' AND key = ?", key).toArray()[0]!;
+      state.storage.sql.exec("DELETE FROM _ember_dir_shards WHERE kind = 'orphan' AND key = ?", key);
+      state.storage.sql.exec("UPDATE _ember_dir_mirror SET at = at - 120000");
+      const dir = inner(i).dir as unknown as { callLegacy: (a: LegacyMirrorArgs) => Promise<LegacyMirrorAnswer> };
+      const real = dir.callLegacy;
+      const sent: LegacyMirrorArgs[] = [];
+      dir.callLegacy = async (a) => (sent.push(a), { ok: true, state: "applied", applied: a.rows.length });
+      try {
+        const error = await inner(i)
+          .dir.alarm()
+          .then(() => null, (e: unknown) => String((e as Error)?.message ?? e));
+        return { error, sent, queued: state.storage.sql.exec("SELECT key FROM _ember_dir_mirror WHERE kind = 'orphan'").toArray().map((r) => r.key) };
+      } finally {
+        dir.callLegacy = real;
+        // Put the catalog row back, so the queue drains for the tests after this one.
+        const cols = Object.keys(row);
+        state.storage.sql.exec(`INSERT INTO _ember_dir_shards (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...cols.map((c) => row[c] as SqlStorageValue));
+      }
+    });
+    expect(seen.error).toMatch(new RegExp(`bucket 11 holds ${name} in its legacy mirror queue without its catalog row`));
+    expect(seen.sent).toEqual([]);
+    expect(seen.queued).toEqual([key]);
+    expect(await drain(11)).toMatchObject({ queued: 0, stopped: null });
+    expect(await legacyRow(name!)).not.toBeNull();
+  });
+
   it("legacyMirror answers per row: a name this version refuses is skipped and reported, the rest applied", async () => {
     const [good] = names("perrow", 1);
     expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [{ shard: "nocolon", registeredAt: 1 }, { shard: good!, registeredAt: 7 }] })).toEqual({ ok: true, state: "applied", applied: 1, skipped: ["nocolon"] });

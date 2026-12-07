@@ -516,7 +516,17 @@ export class DirBucket extends DirectoryObject {
     if (!head.length) return;
     const oldest = Number(head[0]!.at);
     if (head.length < MIRROR_BATCH && oldest + MIRROR_WAIT_MS > now) return this.arm(oldest + MIRROR_WAIT_MS);
-    const sent = head.filter((r) => r.registered_at !== null);
+    // Every queued row has its catalog row (model D's "mirror rows" check): `register` queues a row only in the
+    // transaction that inserts its catalog row, under the same canonical id, and no catalog row is ever deleted (a
+    // re-registration only updates one). A queued row without one is a bug: the alarm fails loudly and sends and
+    // dequeues nothing, so the batch `applied` dequeues is exactly the batch `global:main` wrote.
+    const orphan = head.find((r) => r.registered_at === null);
+    if (orphan) {
+      throw new Error(
+        `ember: shard catalog: bucket ${this.b} holds ${String(orphan.kind)}:${String(orphan.key)} in its legacy mirror queue without its catalog row (a queued row is inserted with its catalog row, which is never deleted)`,
+      );
+    }
+    const sent = head;
     let ans: LegacyMirrorAnswer;
     try {
       ans = await this.callLegacy({ p: DIR_PROTOCOL, rows: sent.map((r) => ({ shard: `${String(r.kind)}:${String(r.key)}`, registeredAt: Number(r.registered_at) })) });
@@ -524,7 +534,7 @@ export class DirBucket extends DirectoryObject {
       ans = { ok: false, code: "Unavailable", reason: "directory", message: String((e as Error)?.message ?? e) };
     }
     const done = () => {
-      for (const r of head) this.storage.sql.exec("DELETE FROM _ember_dir_mirror WHERE kind = ? AND key = ?", r.kind, r.key);
+      for (const r of sent) this.storage.sql.exec("DELETE FROM _ember_dir_mirror WHERE kind = ? AND key = ?", r.kind, r.key);
     };
     if (ans.ok && ans.state === "applied") {
       this.storage.transactionSync(() => {
