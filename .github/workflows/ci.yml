@@ -46,8 +46,8 @@ jobs:
       types: ${{ steps.detect.outputs.types }}
       pack: ${{ steps.detect.outputs.pack }}
       test_runtime: ${{ steps.detect.outputs.test_runtime }}
-      # Same gate as the runtime suites (the model lives in packages/runtime); its own key for the Check job.
-      test_directory_model: ${{ steps.detect.outputs.test_runtime }}
+      # Its own paths (scripts/ci-changes.mjs MODEL_PATHS), not the runtime suites' gate.
+      test_directory_model: ${{ steps.detect.outputs.test_directory_model }}
       test_cli: ${{ steps.detect.outputs.test_cli }}
       test_auth: ${{ steps.detect.outputs.test_auth }}
       test_e2ee: ${{ steps.detect.outputs.test_e2ee }}
@@ -147,7 +147,9 @@ jobs:
       - uses: ./.github/actions/setup
       - run: bun run --cwd packages/runtime test:workerd --shard=${{ matrix.shard }}/5
 
-  # The shard catalog's model check (docs/design/catalog.md §12.1): Node, pure state machines, its own row.
+  # The shard catalog's model check (docs/design/catalog.md §12.1): Node, pure state machines, its own row. Gated on
+  # its own paths (the checker, the models, and the protocol files they describe); required through `Check` when it
+  # runs. The F-bound jobs run weekly (model-check.yml).
   test_directory_model:
     name: test (directory-model)
     needs: changes
