@@ -56,6 +56,8 @@ export default defineAuth({
 
 A custom claim that reuses a built-in name (`email`) replaces it in the JWT (`ember.claims` is spread last), so that
 name is typed as either value (`string | number` for `email: 123`).
+Registered JWT names (`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`) returned by `ember.claims` are dropped: Ember
+sets them itself (under `ember dev` it says so once).
 
 On the client, any Better Auth client works against `/api/auth/*`; `@freecorps/ember-react-native` has
 `createEmberAuthClient` (session in SecureStore, JWTs for Ember).

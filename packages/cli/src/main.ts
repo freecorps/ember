@@ -29,7 +29,7 @@ import { sentryPrefix, uploadSourceMaps } from "./sentry.ts";
 import { importConvex, verifyConvex, type ConvexImportReport } from "./import-convex.ts";
 import { importConvexDeltas } from "./import-convex-delta.ts";
 import { exportEmber, importEmber } from "./export.ts";
-import { rotateKeys, type RotateKind } from "./keys.ts";
+import { keysStatus, rotateKeys, type RotateKind } from "./keys.ts";
 import { filesOrphans, parseDuration } from "./files.ts";
 import { destroy } from "./destroy.ts";
 import { catalogShards, CatalogUnavailableError, formatShardList, formatShardReport, inspectShard, type CatalogShard } from "./shards.ts";
@@ -264,7 +264,11 @@ Commands:
   env rm <NAME> [--env name] [--var]      Delete a secret (or, with --var / a var name, the ember.json var)
   keys rotate [--env name] [--jwt] [--files] [--auth-secret --yes]
                                           Rotate the JWT signing key (default; no sign-out), the files URL secret,
-                                          or the auth secret (signs everyone out); old generations keep verifying
+                                          or the auth secret (signs everyone out); old generations keep verifying.
+                                          Never run two rotations at once (--auth-secret refuses a generation that
+                                          appeared meanwhile, and checks auth/status before any change)
+  keys status [--env name]                The Auth DO's key material: grant key state, secret generation it is
+                                          wrapped under (exits 1 when the grant key is unreadable)
   dashboard deploy [--name ember-dashboard] [--access --access-email you@x.com [--access-domain x.com]
                    [--access-team T.cloudflareaccess.com] [--host H]] | [--access-team T --access-aud A]
                    [--admin you@x.com|@x.com ...]
@@ -280,7 +284,7 @@ Environment: CLOUDFLARE_API_TOKEN (else \`npx wrangler auth token\`), CLOUDFLARE
 EMBER_ADMIN_TOKEN (uploaded as a Worker secret by deploy; enables GET /api/_ember/status|data|crons and --wait),
 EMBER_METRICS_DATASET (default ember_metrics), EMBER_ANALYTICS_TOKEN / EMBER_TAIL_TOKEN / EMBER_DASHBOARD_TOKEN (dashboard deploy).
 
-Credentials and --url: commands that send the admin token (restore, import, export, migrations, expo, keys rotate,
+Credentials and --url: commands that send the admin token (restore, import, export, migrations, expo, keys rotate|status,
 env get --reveal, deploy --wait), \`run --token\` and \`import convex --from-deployment\` only talk to https:// URLs,
 or to plain http:// on localhost, 127.0.0.1 and [::1] (\`ember dev\`); any other http:// URL is refused before a request
 is made. EMBER_ALLOW_INSECURE_HTTP=1 allows it (a dev runtime on another machine of a trusted network) with a warning.`;
@@ -1270,11 +1274,33 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           "admin-token": { type: "string" },
         },
       });
-      if (positionals[0] !== "rotate") throw new Error("usage: ember keys rotate [--env name] [--jwt] [--files] [--auth-secret --yes]");
+      if (positionals[0] !== "rotate" && positionals[0] !== "status") throw new Error("usage: ember keys rotate [--env name] [--jwt] [--files] [--auth-secret --yes] | ember keys status [--env name]");
+      if (positionals[0] === "status") {
+        const rotateOnly = (["jwt", "files", "auth-secret", "yes"] as const).filter((k) => values[k]);
+        if (rotateOnly.length) throw new Error(`keys status takes no ${rotateOnly.map((k) => `--${k}`).join(", ")} (those are \`keys rotate\` flags)`);
+      }
       const project = loadProject();
       const env = resolveEnv(project, values.env);
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
-      if (!adminToken) throw new Error("keys rotate needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+      if (!adminToken) throw new Error(`keys ${positionals[0]} needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)`);
+      if (positionals[0] === "status") {
+        const worker = workerName(project.config.project, env.name);
+        console.log(`auth keys of ${worker}`);
+        // The Cloudflare account only adds the comparison with the bound generations: optional.
+        let client: ReturnType<typeof accountClient> | undefined;
+        try {
+          client = accountClient(project, undefined, env.name);
+        } catch {
+          client = undefined;
+        }
+        const st = await keysStatus({
+          ...(client ? { client } : {}),
+          worker,
+          url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env: env.name }),
+          adminToken,
+        });
+        return st.grantKey === "unreadable" ? 1 : 0;
+      }
       const kinds: RotateKind[] = [...(values.jwt ? ["jwt" as const] : []), ...(values.files ? ["files" as const] : []), ...(values["auth-secret"] ? ["auth-secret" as const] : [])];
       const worker = workerName(project.config.project, env.name);
       console.log(`rotating ${kinds.join(", ") || "jwt"} on ${worker}`);

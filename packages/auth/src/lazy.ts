@@ -39,25 +39,18 @@ import { turnstileGate } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import type { Verifier, VerifyOptions, VerifyResult } from "./verify.ts";
 import type {
+  AuthKeyStatus,
   AuthApiInput,
   AuthApiResult,
   AuthDurableObject,
-  AuthImport,
-  AuthImportResult,
-  AuthTablesImport,
-  AuthTablesImportResult,
   AuthRpc,
-  AuthStats,
   DeferredAuthClass,
   EmberAuth,
   EmberAuthSettings,
 } from "./worker.ts";
-import type { PasswordPlan, CredentialLookup } from "./password.ts";
-import type { SessionInfo, SessionQuery } from "./verify.ts";
-import type { AdminSession, AdminUser, UserQuery } from "./admin.ts";
-import type { JSONWebKeySet } from "jose";
 
 export type { AuthStaticSettings };
+export type { AuthKeyStatus, AuthSigningKey, RotatedJwks } from "./refresh/keys.ts";
 
 export interface EmberAuthLazySettings extends EmberAuthSettings {
   /** From the CLI (`authStaticSettings(config)`); null or absent: the config is loaded to verify. */
@@ -79,7 +72,10 @@ export interface EmberAuthLazy {
   /** The Auth DO's real stub, uncounted (see `EmberAuth.stub`). */
   stub(env?: AuthEnv): AuthRpc;
   api(endpoint: string, input?: AuthApiInput, env?: AuthEnv): Promise<AuthApiResult>;
-  rotateKeys(env?: AuthEnv): Promise<{ keys: Array<Record<string, unknown>> }>;
+  rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  /** `GET /api/_ember/auth/status` (see `EmberAuth.status`). */
+  status(env?: AuthEnv): Promise<AuthKeyStatus>;
   admin: EmberAuth["admin"];
   /** The full `emberAuth` (loads Better Auth and the config). */
   load(): Promise<EmberAuth>;
@@ -170,44 +166,55 @@ export function emberAuthLazy(
       // What the full class's `fetch` does.
       return this.inner.handle(request);
     }
-    handle(request: Request, plan?: PasswordPlan): Promise<Response> {
-      return this.inner.handle(request, plan);
+    // Every RPC forwards all its arguments (`...args`): an option added to the full class reaches it through this one
+    // too, never dropped (docs/design/auth-refresh.md §2.2, §4.3).
+    handle(...args: Parameters<AuthRpc["handle"]>) {
+      return this.inner.handle(...args);
     }
-    credentialHash(lookup: CredentialLookup): Promise<string | null> {
-      return this.inner.credentialHash(lookup);
+    credentialHash(...args: Parameters<AuthRpc["credentialHash"]>) {
+      return this.inner.credentialHash(...args);
     }
-    lookupSession(q: SessionQuery): Promise<SessionInfo | null> {
-      return this.inner.lookupSession(q);
+    lookupSession(...args: Parameters<AuthRpc["lookupSession"]>) {
+      return this.inner.lookupSession(...args);
     }
-    getJwks(): Promise<JSONWebKeySet> {
-      return this.inner.getJwks();
+    getJwks(...args: Parameters<AuthRpc["getJwks"]>) {
+      return this.inner.getJwks(...args);
     }
-    stats(): Promise<AuthStats> {
-      return this.inner.stats();
+    stats(...args: Parameters<AuthRpc["stats"]>) {
+      return this.inner.stats(...args);
     }
-    userForSync(id: string): Promise<Record<string, unknown> | null> {
-      return this.inner.userForSync(id);
+    userForSync(...args: Parameters<AuthRpc["userForSync"]>) {
+      return this.inner.userForSync(...args);
     }
-    rotateJwks(): Promise<JSONWebKeySet> {
-      return this.inner.rotateJwks();
+    rotateJwks(...args: Parameters<AuthRpc["rotateJwks"]>) {
+      return this.inner.rotateJwks(...args);
     }
-    api(endpoint: string, input?: AuthApiInput): Promise<AuthApiResult> {
-      return this.inner.api(endpoint, input);
+    rotateJwksOnce(...args: Parameters<AuthRpc["rotateJwksOnce"]>) {
+      return this.inner.rotateJwksOnce(...args);
     }
-    importUsers(rows: AuthImport): Promise<AuthImportResult> {
-      return this.inner.importUsers(rows);
+    signingKey(...args: Parameters<AuthRpc["signingKey"]>) {
+      return this.inner.signingKey(...args);
     }
-    importAuthTables(rows: AuthTablesImport): Promise<AuthTablesImportResult> {
-      return this.inner.importAuthTables(rows);
+    authStatus(...args: Parameters<AuthRpc["authStatus"]>) {
+      return this.inner.authStatus(...args);
     }
-    adminUsers(q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }> {
-      return this.inner.adminUsers(q);
+    api(...args: Parameters<AuthRpc["api"]>) {
+      return this.inner.api(...args);
     }
-    adminSessions(userId: string): Promise<AdminSession[]> {
-      return this.inner.adminSessions(userId);
+    importUsers(...args: Parameters<AuthRpc["importUsers"]>) {
+      return this.inner.importUsers(...args);
     }
-    adminRevoke(o: { userId: string; sessionId?: string }): Promise<{ revoked: number }> {
-      return this.inner.adminRevoke(o);
+    importAuthTables(...args: Parameters<AuthRpc["importAuthTables"]>) {
+      return this.inner.importAuthTables(...args);
+    }
+    adminUsers(...args: Parameters<AuthRpc["adminUsers"]>) {
+      return this.inner.adminUsers(...args);
+    }
+    adminSessions(...args: Parameters<AuthRpc["adminSessions"]>) {
+      return this.inner.adminSessions(...args);
+    }
+    adminRevoke(...args: Parameters<AuthRpc["adminRevoke"]>) {
+      return this.inner.adminRevoke(...args);
     }
   }
   Object.defineProperty(Auth, "name", { value: "Auth" });
@@ -259,13 +266,20 @@ export function emberAuthLazy(
     verifyRequestDetailed: async (request, o) => (await getVerifier()).verifyRequestDetailed(request, o),
     stub: (env = getEnv()) => rawStubOf(env),
     api: (endpoint, input, env = getEnv()) => stubOf(env).api(endpoint, input),
-    async rotateKeys(env = getEnv()) {
-      // Without static settings the full verifier is the one in use: let it drop its cached keys itself.
-      if (!active) return (await loadOnce()).rotateKeys(env);
-      const jwks = await stubOf(env).rotateJwks();
+    async rotateKeysOnce(env, rotationId) {
+      if (!active) return (await loadOnce()).rotateKeysOnce(env, rotationId);
+      const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>> };
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
     },
+    async rotateKeys(env = getEnv(), o = {}) {
+      // Without static settings the full verifier is the one in use: let it drop its cached keys itself.
+      if (!active) return (await loadOnce()).rotateKeys(env, o);
+      const jwks = await stubOf(env).rotateJwks(o.rotationId === undefined ? {} : { rotationId: o.rotationId });
+      verifier = null;
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
+    },
+    status: (env = getEnv()) => stubOf(env).authStatus(),
     admin: {
       users: (env, q) => stubOf(env).adminUsers(q),
       sessions: (env, userId) => stubOf(env).adminSessions(userId),

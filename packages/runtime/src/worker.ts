@@ -678,11 +678,50 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             return actions(env).runHttp(hit.route, new Request(new URL(path, url.origin), { headers: { accept: "text/html" } }), null, (p) => ctx.waitUntil(p));
           } });
           if (extra) return extra;
-          if (url.pathname === "/api/_ember/keys/rotate") {
+          if (url.pathname === "/api/_ember/keys/rotate" || url.pathname === "/api/_ember/keys/rotate-once") {
+            // `keys/rotate`: `{ rotationId }` optional (the dashboard sends `{}`, older CLIs no body). `keys/rotate-once`
+            // (the CLI's): the id required, applied once down to the Auth DO (`rotateKeysOnce` → `rotateJwksOnce`), so a
+            // retry mints nothing; a runtime without the route answers 404 and an auth package without the hook 501,
+            // neither minting: whichever version serves a retry, it is safe (docs/design/auth-refresh.md §4.3).
+            const once = url.pathname === "/api/_ember/keys/rotate-once";
             if (request.method !== "POST") return error(405, "method_not_allowed", "use POST");
             if (!config.auth?.rotateKeys) return error(404, "no_local_auth", noLocalAuth(config, "nothing to rotate"));
-            const jwks = await config.auth.rotateKeys(env);
-            return json({ ok: true, kids: jwks.keys.map((k) => k.kid) });
+            if (once && !config.auth.rotateKeysOnce) return error(501, "rotate_once_unsupported", "this @freecorps/ember-auth cannot apply rotation ids: update it and redeploy; nothing was rotated");
+            const text = await readLimitedText(request, MAX_HTTP_BODY_BYTES);
+            if (text === null) return tooLarge();
+            // Only no body, `{}` or `{ rotationId }`: anything else (not JSON, not an object, another key such as a
+            // misspelled id) is a 400, never a rotation that silently ignores it.
+            let body: unknown;
+            try {
+              body = text.trim() ? JSON.parse(text) : {};
+            } catch {
+              return error(400, "bad_request", "the body must be JSON");
+            }
+            if (typeof body !== "object" || body === null || Array.isArray(body)) return error(400, "bad_request", "the body must be an object: {} or { rotationId }");
+            const extra = Object.keys(body).filter((k) => k !== "rotationId");
+            if (extra.length) return error(400, "bad_request", `unknown field(s) ${extra.join(", ")}: the body is {} or { rotationId }`);
+            const rotationId: unknown = (body as { rotationId?: unknown }).rotationId;
+            if (rotationId !== undefined && (typeof rotationId !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(rotationId))) {
+              return error(400, "bad_request", "rotationId must be 16 to 128 characters of [A-Za-z0-9_-]");
+            }
+            if (once && rotationId === undefined) return error(400, "bad_request", "keys/rotate-once needs { rotationId }");
+            const jwks = await (once
+              ? config.auth.rotateKeysOnce!(env, rotationId as string)
+              : rotationId === undefined
+                ? config.auth.rotateKeys(env)
+                : config.auth.rotateKeys(env, { rotationId }));
+            // `wrappedUnder`: the CLI's confirmation before it deletes older auth secret generations (absent from an
+            // older auth package, which the CLI refuses to go on with). `keys`: the Auth DO's own JWKS, which the CLI
+            // copies into EMBER_AUTH_JWKS (the public /api/auth/jwks is the serving isolate's cached copy). `rotationId`
+            // echoed: the handler that answered applied it (an older runtime ignores it and echoes nothing).
+            return json({
+              ok: true,
+              kids: jwks.keys.map((k) => k.kid),
+              keys: jwks.keys,
+              ...(typeof jwks.wrappedUnder === "number" ? { wrappedUnder: jwks.wrappedUnder } : {}),
+              ...(jwks.replayed === true ? { replayed: true } : {}),
+              ...(rotationId === undefined ? {} : { rotationId }),
+            });
           }
           if (url.pathname === "/api/_ember/env/reveal") {
             // `ember env get NAME --reveal`: Worker secrets are write-only in the API, so the Worker reads its own

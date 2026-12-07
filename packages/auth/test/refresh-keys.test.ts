@@ -1,0 +1,261 @@
+/**
+ * #217 slice b1 in workerd (docs/design/auth-refresh.md §4.1, §4.3, §9): `Auth.signingKey()` over RPC, behind the
+ * internal test flag, through the full and the lazy `Auth` classes; the imports non-extractable; a JWT rotation while an
+ * isolate holds the old key; `rotateJwks`' `wrappedUnder` and the re-wrap at boot and in the rotation (D-b12); an
+ * unreadable grant key logged, counted and reported; a rotation id applied once (two calls at once, a restart, a call
+ * that stopped before answering); the lazy class forwarding every argument.
+ */
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
+import { symmetricEncrypt } from "better-auth/crypto";
+import { createLocalJWKSet, jwtVerify } from "jose";
+import { describe, expect, it, vi } from "vitest";
+import { importSigningKey, mintJwt } from "../src/refresh/mint.ts";
+import type { AuthRpc, EmberAuthSettings } from "../src/worker.ts";
+import { ORIGIN, rnd } from "./helpers.ts";
+import { refreshAuth, refreshLazy, ROTATED_SECRET } from "./worker.ts";
+
+const stubOf = (ns: DurableObjectNamespace, name: string) => ns.get(ns.idFromName(name)) as unknown as DurableObjectStub & AuthRpc;
+/**
+ * A refusal, asserted on the object itself: under the test runner, any RPC method that rejects (an existing one like
+ * `lookupSession` too) is also reported as an unhandled rejection of the object's isolate, failing the run.
+ */
+const refused = (stub: DurableObjectStub, re: RegExp) => runInDurableObject(stub, async (instance) => expect((instance as unknown as AuthRpc).signingKey()).rejects.toThrow(re));
+const grantRow = async (stub: DurableObjectStub) =>
+  runInDurableObject(stub, (_i, state) => {
+    const row = state.storage.sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'grant_keys'`).toArray()[0];
+    return row ? (JSON.parse(String(row.value)) as { kid: string; key: string }) : null;
+  });
+
+describe("Auth.signingKey(): the internal test flag", () => {
+  it("refused without it (RefreshDisabled), full and lazy, and nothing is generated", async () => {
+    for (const ns of [env.AUTH, env.AUTH_LAZY]) {
+      const stub = stubOf(ns, "auth");
+      await refused(stub, /RefreshDisabled/);
+      expect(await stub.authStatus()).toMatchObject({ grantKey: "absent" });
+    }
+  });
+
+  it("the refusal reaches a Worker caller over RPC with RefreshDisabled in its message", async () => {
+    const res = await SELF.fetch("https://auth.test/__test/signing-key?ns=AUTH_LAZY&name=auth");
+    const body = (await res.json()) as { ok: boolean; name: string; message: string; text: string };
+    expect(body.ok).toBe(false);
+    expect(body.message).toMatch(/^RefreshDisabled: /);
+    expect(body.text).toMatch(/RefreshDisabled/);
+  });
+
+  it("the public options cannot turn it on: an EmberAuthSettings key or an ember key of the flag's name does nothing", async () => {
+    const stub = stubOf(env.AUTH_PUBLIC_FLAG, `public-${rnd()}`);
+    await refused(stub, /RefreshDisabled/);
+    expect(await stub.authStatus()).toEqual({ grantKey: "absent", wrappedUnder: null });
+    // Not a published option either.
+    // @ts-expect-error the flag is no EmberAuthSettings property (refresh/test-flag.ts)
+    const settings: EmberAuthSettings = { project: "acme", internalRefreshForTests: true };
+    expect(settings).toBeTruthy();
+  });
+});
+
+for (const [name, ns, auth] of [
+  ["emberAuth", () => env.AUTH_REFRESH, refreshAuth],
+  ["emberAuthLazy", () => env.AUTH_REFRESH_LAZY, refreshLazy],
+] as const) {
+  describe(`Auth.signingKey() with the flag (${name})`, () => {
+    it("answers the newest JWT key and a grant key generated once, wrapped at rest; the imports are non-extractable", async () => {
+      const stub = stubOf(ns(), `keys-${rnd()}`);
+      expect(await stub.authStatus()).toEqual({ grantKey: "absent", wrappedUnder: null });
+      const first = await stub.signingKey();
+      expect((await stub.getJwks()).keys.map((k) => k.kid)).toEqual([first.kid]);
+      expect(first.grant.kid).toMatch(/^[0-9a-f]{8}$/);
+      const again = await stub.signingKey();
+      expect(again).toEqual(first);
+      const stored = (await grantRow(stub))!;
+      expect(stored.kid).toBe(first.grant.kid);
+      expect(stored.key).not.toContain(first.grant.key);
+      expect(await stub.authStatus()).toEqual({ grantKey: "ok", wrappedUnder: 0 });
+      expect((await stub.stats()).grantKeyUnreadable).toBe(0);
+
+      const imported = await importSigningKey(first, "acme");
+      expect(imported.key.extractable).toBe(false);
+      expect(imported.key.usages).toEqual(["sign"]);
+      for (const k of Object.values(imported.grant.keys)) {
+        expect(k.extractable).toBe(false);
+        expect(k.algorithm).toMatchObject({ name: "HMAC" });
+      }
+    });
+
+    it("a JWT rotation while an isolate holds the old key: its tokens verify, the next fetch returns the new key, the grant key unchanged", async () => {
+      // The Worker's own verifier and `rotateKeys` reach the DO named "auth".
+      const stub = stubOf(ns(), "auth");
+      const old = await stub.signingKey();
+      const held = await importSigningKey(old, "acme");
+      const iat = Math.floor(Date.now() / 1000);
+      const token = await mintJwt(held, { p: { sid: "s-1", email: "a@example.com", name: "A", emailVerified: true }, sub: "user-1", iat, ttl: 300, issuer: ORIGIN });
+      expect((await auth.verify(token))?.subject).toBe("user-1");
+
+      const rotated = await auth.rotateKeys();
+      expect(rotated.wrappedUnder).toBe(0);
+      const next = await stub.signingKey();
+      expect(next.kid).not.toBe(old.kid);
+      expect(next.grant).toEqual(old.grant);
+      expect(rotated.keys.map((k) => k.kid)).toEqual(expect.arrayContaining([old.kid, next.kid]));
+      // The held key's token still verifies (the retired key stays published), in the Worker and against /jwks.
+      expect((await auth.verify(token))?.subject).toBe("user-1");
+      await expect(jwtVerify(token, createLocalJWKSet(await stub.getJwks()), { issuer: ORIGIN, audience: ORIGIN })).resolves.toBeTruthy();
+      expect(await auth.status()).toEqual({ grantKey: "ok", wrappedUnder: 0 });
+    });
+  });
+}
+
+describe("D-b12 in the Auth DO: re-wrap at boot and in rotateJwks", () => {
+  /** Plants a grant key wrapped as before any rotation (bare hex under generation 0), then runs `fn` in the DO. */
+  async function planted(name: string) {
+    const stub = stubOf(env.AUTH_REFRESH_R1, name);
+    const key = "A".repeat(43);
+    const legacy = await symmetricEncrypt({ key: env.EMBER_AUTH_SECRET, data: key });
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('grant_keys', ?)`, JSON.stringify({ kid: "0badc0de", key: legacy }));
+    });
+    expect(await stub.authStatus()).toEqual({ grantKey: "ok", wrappedUnder: 0 });
+    return { stub, key };
+  }
+
+  it("a boot finding the grant key as bare hex while generation 1 is bound re-wraps it under $ba$1$", async () => {
+    const { stub, key } = await planted(`boot-${rnd()}`);
+    await runInDurableObject(stub, async (instance) => (instance as unknown as { boot(): Promise<void> }).boot());
+    expect((await grantRow(stub))!.key.startsWith("$ba$1$")).toBe(true);
+    expect((await stub.signingKey()).grant).toEqual({ kid: "0badc0de", key });
+    expect((await stub.authStatus()).wrappedUnder).toBe(1);
+  });
+
+  it("rotateJwks re-wraps it too and answers wrappedUnder", async () => {
+    const { stub, key } = await planted(`rotate-${rnd()}`);
+    const r = await stub.rotateJwks();
+    expect(r.wrappedUnder).toBe(1);
+    expect(r.keys.length).toBeGreaterThan(0);
+    expect((await grantRow(stub))!.key.startsWith("$ba$1$")).toBe(true);
+    expect((await stub.signingKey()).grant).toEqual({ kid: "0badc0de", key });
+    // The rotated secret is bound: the new JWT key is minted under it as well.
+    const jwk = await runInDurableObject(stub, (_i, state) => String(state.storage.sql.exec(`SELECT "privateKey" FROM "jwks" ORDER BY "createdAt" DESC LIMIT 1`).one().privateKey));
+    expect(JSON.parse(jwk).startsWith("$ba$1$")).toBe(true);
+  });
+
+  it("an unreadable grant key: signingKey() refuses, logged once per wake, each refusal counted once, reported by authStatus", async () => {
+    const stub = stubOf(env.AUTH_REFRESH, `gone-${rnd()}`);
+    await stub.signingKey();
+    // Wrapped under a generation that is not bound (deleted by hand).
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec(`UPDATE "_ember_auth_meta" SET "value" = ? WHERE "key" = 'grant_keys'`, JSON.stringify({ kid: "deadbeef", key: "$ba$7$00ff" }));
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await refused(stub, /GrantKeyUnreadable/);
+      await refused(stub, /GrantKeyUnreadable/);
+      // Only readable material counts: the JWT key's generation 0, never the grant key's 7.
+      expect(await stub.authStatus()).toEqual({ grantKey: "unreadable", wrappedUnder: 0 });
+      expect(await stub.authStatus()).toEqual({ grantKey: "unreadable", wrappedUnder: 0 });
+      // Two refusals; status reads count nothing; a rotation that cannot re-wrap it counts once.
+      expect((await stub.stats()).grantKeyUnreadable).toBe(2);
+      expect((await stub.rotateJwks()).wrappedUnder).toBe(0);
+      expect((await stub.stats()).grantKeyUnreadable).toBe(3);
+      expect(logged.mock.calls.filter((c) => String(c[0]).includes("grant key unreadable"))).toHaveLength(1);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+});
+
+describe("rotateJwks with a rotation id (one per CLI run, §4.3): applied once, its answer replayed", () => {
+  const kids = (stub: DurableObjectStub) => runInDurableObject(stub, (_i, state) => state.storage.sql.exec(`SELECT "id" FROM "jwks" ORDER BY "createdAt"`).toArray().map((r) => String(r.id)));
+  const record = (stub: DurableObjectStub, value: unknown) =>
+    runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('last_rotation', ?)`, JSON.stringify(value));
+    });
+  const id = (c: string) => `run-${c.repeat(22)}`;
+
+  it("two calls at once (each yielding 30 ms before its mint) and a call after a restart, with the same id: one key, replayed", async () => {
+    // AUTH_REFRESH's rotations wait 30 ms before minting: without the one-at-a-time chain both calls would mint.
+    const stub = stubOf(env.AUTH_REFRESH, `rotation-id-${rnd()}`);
+    await stub.rotateJwks();
+    const before = await kids(stub);
+    const [a, b] = await Promise.all([stub.rotateJwks({ rotationId: id("a") }), stub.rotateJwks({ rotationId: id("a") })]);
+    const after = await kids(stub);
+    expect(after).toHaveLength(before.length + 1);
+    expect([a.replayed, b.replayed].sort()).toEqual([true, undefined]);
+    expect(b.keys).toEqual(a.keys);
+    expect(a.keys.map((k) => k.kid)).toContain(after.at(-1));
+    await evictDurableObject(stub);
+    const c = await stub.rotateJwks({ rotationId: id("a") });
+    expect(c.replayed).toBe(true);
+    expect(c.keys).toEqual(a.keys);
+    expect(c.wrappedUnder).toBe(a.wrappedUnder);
+    expect(await kids(stub)).toEqual(after);
+    // Another id rotates again, and so does a call without one (as before #217).
+    expect((await stub.rotateJwks({ rotationId: id("b") })).replayed).toBeUndefined();
+    await stub.rotateJwks();
+    expect(await kids(stub)).toHaveLength(after.length + 2);
+  });
+
+  it("rotateJwksOnce (keys/rotate-once's method): the id required, applied once, full and lazy", async () => {
+    for (const ns of [env.AUTH_REFRESH, env.AUTH_REFRESH_LAZY]) {
+      const stub = stubOf(ns, `rotate-once-${rnd()}`);
+      await stub.rotateJwks();
+      const before = await kids(stub);
+      const a = await stub.rotateJwksOnce(id("f"));
+      const b = await stub.rotateJwksOnce(id("f"));
+      expect([a.replayed, b.replayed]).toEqual([undefined, true]);
+      expect(await kids(stub)).toHaveLength(before.length + 1);
+      // A missing id is refused before anything is minted (asserted on the object: see `refused`).
+      await runInDurableObject(stub, async (instance) => expect((instance as unknown as AuthRpc).rotateJwksOnce("")).rejects.toThrow(/rotation id is required/));
+      expect(await kids(stub)).toHaveLength(before.length + 1);
+    }
+  });
+
+  it("a replay answers the Auth DO's keys now: a rotation without an id in between (the dashboard's) is in it", async () => {
+    const stub = stubOf(env.AUTH_REFRESH, `rotation-fresh-${rnd()}`);
+    const first = await stub.rotateJwks({ rotationId: id("e") });
+    await stub.rotateJwks();
+    const now = await kids(stub);
+    const again = await stub.rotateJwks({ rotationId: id("e") });
+    expect(again.replayed).toBe(true);
+    expect(await kids(stub)).toEqual(now);
+    expect(again.keys.map((k) => k.kid).sort()).toEqual([...now].sort());
+    expect(again.keys).toHaveLength(first.keys.length + 1);
+  });
+
+  it("an id recorded by a call that stopped: after its mint, no second key; before it, one mint", async () => {
+    const stub = stubOf(env.AUTH_REFRESH, `rotation-resume-${rnd()}`);
+    await stub.rotateJwks();
+    await stub.rotateJwks();
+    const all = await kids(stub);
+    // The call that minted the newest key stopped before answering (the object restarted).
+    await record(stub, { id: id("c"), before: all.slice(0, -1) });
+    await evictDurableObject(stub);
+    const r = await stub.rotateJwks({ rotationId: id("c") });
+    expect(r.replayed).toBe(true);
+    expect(await kids(stub)).toEqual(all);
+    expect(r.keys.map((k) => k.kid)).toContain(all.at(-1));
+    // Recorded before its mint, which never happened: this call mints, once.
+    await record(stub, { id: id("d"), before: all });
+    const m = await stub.rotateJwks({ rotationId: id("d") });
+    expect(m.replayed).toBeUndefined();
+    const now = await kids(stub);
+    expect(now).toHaveLength(all.length + 1);
+    expect((await stub.rotateJwks({ rotationId: id("d") })).replayed).toBe(true);
+    expect(await kids(stub)).toEqual(now);
+  });
+});
+
+describe("the lazy Auth class forwards every argument", () => {
+  it("each RPC reaches the full class with all the arguments it was given", async () => {
+    const methods = ["handle", "credentialHash", "lookupSession", "getJwks", "stats", "userForSync", "rotateJwks", "rotateJwksOnce", "signingKey", "authStatus", "api", "importUsers", "importAuthTables", "adminUsers", "adminSessions", "adminRevoke"] as const;
+    const args = ["a", { b: 1 }, ["c"], "extra"];
+    await runInDurableObject(stubOf(env.AUTH_REFRESH_LAZY, `forward-${rnd()}`), async (instance) => {
+      const lazy = instance as unknown as Record<string, (...a: unknown[]) => Promise<unknown>> & { inner: Record<string, unknown> };
+      for (const m of methods) {
+        const spy = vi.spyOn(lazy.inner as Record<string, () => Promise<unknown>>, m).mockResolvedValue(m);
+        expect(await lazy[m]!(...args)).toBe(m);
+        expect(spy, m).toHaveBeenCalledWith(...args);
+        spy.mockRestore();
+      }
+    });
+  });
+});
