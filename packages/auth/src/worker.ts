@@ -48,7 +48,7 @@ import {
   type SecretConfig,
   type SigningKeyMemo,
 } from "./refresh/keys.ts";
-import { internalRefreshOn } from "./refresh/test-flag.ts";
+import { internalRefreshOn, rotationDelayForTests } from "./refresh/test-flag.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -293,6 +293,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const workerStats = { workerHashes: 0, workerVerifies: 0 };
   // Worker-side refresh (#217): off unless the internal test flag is set (`refresh/test-flag.ts`; b5's option later).
   const refreshOn = internalRefreshOn(settings);
+  const rotationDelay = rotationDelayForTests(settings);
   if (settings.turnstile && (config.plugins ?? []).some((p) => p.id === "captcha")) {
     throw new Error("auth: auth.turnstile (ember.json) and a captcha() plugin in auth.config.ts are mutually exclusive: keep one");
   }
@@ -432,7 +433,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async rotateJwks(o: { rotationId?: string } = {}): Promise<RotatedJwks> {
       const id = typeof o?.rotationId === "string" ? o.rotationId : undefined;
       // One rotation at a time per object: a retry with the same id (its first call's answer lost) waits for that call,
-      // still in flight, then answers what it recorded.
+      // still in flight, then finds its key and mints nothing. Load-bearing as soon as a rotation yields to other events
+      // (an async adapter, a `fetch`); `withRotationDelayForTests` makes it yield in the tests.
       const run = this.#rotations.then(() => bounded(() => this.#rotateJwks(id)));
       this.#rotations = run.catch(() => undefined);
       return run;
@@ -450,6 +452,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         rotationId,
         kids: () => (n ? allKids(sql, n) : []),
         rotate: async () => {
+          if (rotationDelay) await new Promise((r) => setTimeout(r, rotationDelay));
           const now = new Date();
           const keys = (await ctx.adapter.findMany({ model: "jwks" })) as Array<{ id: string; expiresAt?: Date | string | null }>;
           for (const k of keys) {

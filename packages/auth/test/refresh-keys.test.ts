@@ -171,7 +171,8 @@ describe("rotateJwks with a rotation id (one per CLI run, §4.3): applied once, 
     });
   const id = (c: string) => `run-${c.repeat(22)}`;
 
-  it("two calls at once and a call after a restart, with the same id: one key, the recorded answer replayed", async () => {
+  it("two calls at once (each yielding 30 ms before its mint) and a call after a restart, with the same id: one key, replayed", async () => {
+    // AUTH_REFRESH's rotations wait 30 ms before minting: without the one-at-a-time chain both calls would mint.
     const stub = stubOf(env.AUTH_REFRESH, `rotation-id-${rnd()}`);
     await stub.rotateJwks();
     const before = await kids(stub);
@@ -193,12 +194,24 @@ describe("rotateJwks with a rotation id (one per CLI run, §4.3): applied once, 
     expect(await kids(stub)).toHaveLength(after.length + 2);
   });
 
-  it("an id recorded without its answer: after the mint, no second key; before it, one mint", async () => {
+  it("a replay answers the Auth DO's keys now: a rotation without an id in between (the dashboard's) is in it", async () => {
+    const stub = stubOf(env.AUTH_REFRESH, `rotation-fresh-${rnd()}`);
+    const first = await stub.rotateJwks({ rotationId: id("e") });
+    await stub.rotateJwks();
+    const now = await kids(stub);
+    const again = await stub.rotateJwks({ rotationId: id("e") });
+    expect(again.replayed).toBe(true);
+    expect(await kids(stub)).toEqual(now);
+    expect(again.keys.map((k) => k.kid).sort()).toEqual([...now].sort());
+    expect(again.keys).toHaveLength(first.keys.length + 1);
+  });
+
+  it("an id recorded by a call that stopped: after its mint, no second key; before it, one mint", async () => {
     const stub = stubOf(env.AUTH_REFRESH, `rotation-resume-${rnd()}`);
     await stub.rotateJwks();
     await stub.rotateJwks();
     const all = await kids(stub);
-    // The call that minted the newest key stopped before recording its answer (the object restarted).
+    // The call that minted the newest key stopped before answering (the object restarted).
     await record(stub, { id: id("c"), before: all.slice(0, -1) });
     await evictDurableObject(stub);
     const r = await stub.rotateJwks({ rotationId: id("c") });

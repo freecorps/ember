@@ -1,7 +1,7 @@
 import { DurableObject, env } from "cloudflare:workers";
 import { emberAuth, type EmberAuthSettings } from "../src/worker.ts";
 import { emberAuthLazy } from "../src/lazy.ts";
-import { withInternalRefreshForTests } from "../src/refresh/test-flag.ts";
+import { withInternalRefreshForTests, withRotationDelayForTests } from "../src/refresh/test-flag.ts";
 import { defineAuth, resolveAuthConfig } from "../src/define.ts";
 import { authStaticSettings, staticSettingsOfResolved } from "../src/settings.ts";
 import config from "./auth.config.ts";
@@ -42,9 +42,10 @@ export const LazyAuth = lazyAuth.Auth;
 
 /**
  * Worker-side refresh's key handoff (#217 b1): the same config with the internal test flag, in its own Auth DOs (full:
- * `AUTH_REFRESH`; lazy, `emberAuthLazy`'s forwarding: `AUTH_REFRESH_LAZY`).
+ * `AUTH_REFRESH`; lazy, `emberAuthLazy`'s forwarding: `AUTH_REFRESH_LAZY`). `AUTH_REFRESH`'s rotations wait 30 ms before
+ * they mint (`withRotationDelayForTests`): two rotations at once would interleave without the DO's one-at-a-time chain.
  */
-export const refreshAuth = emberAuth(config, withInternalRefreshForTests({ project: "acme", binding: "AUTH_REFRESH" }));
+export const refreshAuth = emberAuth(config, withRotationDelayForTests(withInternalRefreshForTests({ project: "acme", binding: "AUTH_REFRESH" }), 30));
 export const RefreshAuth = refreshAuth.Auth;
 export const refreshLazy = emberAuthLazy(async () => ({ default: config }), withInternalRefreshForTests({ project: "acme", binding: "AUTH_REFRESH_LAZY", static: knownStatic }));
 export const LazyRefreshAuth = refreshLazy.Auth;

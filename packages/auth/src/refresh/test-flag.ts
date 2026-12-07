@@ -15,3 +15,19 @@ export function withInternalRefreshForTests<T extends object>(settings: T): T {
 export function internalRefreshOn(settings: object): boolean {
   return (settings as { [INTERNAL_REFRESH]?: unknown })[INTERNAL_REFRESH] === true;
 }
+
+const ROTATION_DELAY = Symbol("ember.auth.rotationDelayForTests");
+
+/**
+ * `settings` whose Auth DO waits `ms` inside every key rotation, before it mints (tests only): it yields to other
+ * events there, as an async adapter or a `fetch` would, which shows the one-rotation-at-a-time chain is load-bearing.
+ */
+export function withRotationDelayForTests<T extends object>(settings: T, ms: number): T {
+  return { ...settings, [ROTATION_DELAY]: ms };
+}
+
+/** The delay `withRotationDelayForTests` set, or 0. */
+export function rotationDelayForTests(settings: object): number {
+  const ms = (settings as { [ROTATION_DELAY]?: unknown })[ROTATION_DELAY];
+  return typeof ms === "number" && ms > 0 ? ms : 0;
+}
