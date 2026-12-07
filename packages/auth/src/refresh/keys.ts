@@ -488,12 +488,19 @@ function moveFirst(sql: SqlLike, n: JwksNames, id: string): void {
   sql.exec(`UPDATE ${t} SET rowid = (SELECT MIN(rowid) FROM ${t}) - 1 WHERE ${qi(n.id)} = ?`, id);
 }
 
+/**
+ * A list of ids bound as one parameter (a JSON array), for `id IN (SELECT value FROM json_each(?))`: Durable Object SQL
+ * allows at most 100 parameters per statement, and a list (`JWKS_SIGNED_META`, the keepers) has no fixed length.
+ * SQLite applies the column's affinity to the values, so a serial id given as text matches its integer.
+ */
+const IDS = `(SELECT value FROM json_each(?))`;
+const idsParam = (ids: readonly string[]) => JSON.stringify(ids);
+
 /** Retires (`expiresAt = now`) the live keys, all of them or all but `keep`; set-based. */
 function retire(sql: SqlLike, n: JwksNames & { expiresAt: string }, nowIso: string, keep: string[]): number {
-  const not = keep.length ? ` AND ${qi(n.id)} NOT IN (${keep.map(() => "?").join(", ")})` : "";
-  const where = `${liveWhere(n)}${not}`;
-  const c = count(sql, `SELECT COUNT(*) AS n FROM ${qi(n.table)} WHERE ${where}`, nowIso, ...keep);
-  if (c) sql.exec(`UPDATE ${qi(n.table)} SET ${qi(n.expiresAt)} = ? WHERE ${where}`, nowIso, nowIso, ...keep);
+  const where = `${liveWhere(n)} AND ${qi(n.id)} NOT IN ${IDS}`;
+  const c = count(sql, `SELECT COUNT(*) AS n FROM ${qi(n.table)} WHERE ${where}`, nowIso, idsParam(keep));
+  if (c) sql.exec(`UPDATE ${qi(n.table)} SET ${qi(n.expiresAt)} = ? WHERE ${where}`, nowIso, nowIso, idsParam(keep));
   return c;
 }
 
@@ -730,12 +737,11 @@ function recover(sql: SqlLike, n: JwksNames & { expiresAt: string }, now: number
   sql.exec(ddl);
   // The signing keys first: the lowest rowids (`moveFirst`; under serial they keep their ids).
   for (const id of keep) sql.exec(`INSERT INTO ${t} SELECT * FROM ${old} WHERE ${qi(n.id)} = ?`, id);
-  const not = keep.length ? ` AND ${qi(n.id)} NOT IN (${keep.map(() => "?").join(", ")})` : "";
+  const not = ` AND ${qi(n.id)} NOT IN ${IDS}`;
   // Then the rows up to the cut, and the keys this version signed with since the last completed pass
-  // (`JWKS_SIGNED_META`: tokens they signed may still be valid), in rowid order.
+  // (`JWKS_SIGNED_META`: tokens they signed may still be valid), in rowid order; each list one parameter (`IDS`).
   const signers = readSigners(sql).filter((id) => !keep.includes(id));
-  const signed = signers.length ? ` OR ${qi(n.id)} IN (${signers.map(() => "?").join(", ")})` : "";
-  sql.exec(`INSERT INTO ${t} SELECT * FROM ${old} WHERE (rowid <= ?${signed})${not} ORDER BY rowid`, cut, ...signers, ...keep);
+  sql.exec(`INSERT INTO ${t} SELECT * FROM ${old} WHERE (rowid <= ? OR ${qi(n.id)} IN ${IDS})${not} ORDER BY rowid`, cut, idsParam(signers), idsParam(keep));
   let dropped: string | undefined;
   let overLimit: true | undefined;
   if (n.idIsRowid && keep[0] !== undefined) {
@@ -750,7 +756,7 @@ function recover(sql: SqlLike, n: JwksNames & { expiresAt: string }, now: number
               `SELECT ${qi(n.id)} AS id FROM ${t} WHERE rowid < ? AND ${qi(n.expiresAt)} IS NOT NULL AND ${qi(n.expiresAt)} <= ?${not} ORDER BY ${qi(n.expiresAt)}, rowid LIMIT 1`,
               k,
               expired,
-              ...keep,
+              idsParam(keep),
             );
       if (victim) {
         dropped = String(victim.id);
