@@ -88,6 +88,9 @@ function wtf8(b: Uint8Array): string {
   return s;
 }
 
+/** A name column read as `CAST(… AS BLOB)`, decoded (`wtf8`). */
+const storedName = (raw: unknown): string => wtf8(raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer));
+
 const unavailable = (message: string, reason: "directory" | "protocol" = "directory"): LegacyMirrorAnswer => ({ ok: false, code: "Unavailable", reason, message: `ember: ${message}` });
 
 export class LegacyCatalog {
@@ -365,7 +368,7 @@ export class LegacyCatalog {
     const groups = new Map<number, Array<{ shard: string; registeredAt: number }>>();
     const bad: QuarantineEntry[] = [];
     for (const r of db.exec(`SELECT rowid AS id, CAST(shard AS BLOB) AS raw, registered_at FROM ${DIRECTORY_TABLE} WHERE rowid > ? AND rowid <= ? ORDER BY rowid`, cursor, end).rows) {
-      const shard = wtf8(r.raw instanceof Uint8Array ? r.raw : new Uint8Array(r.raw as unknown as ArrayBuffer));
+      const shard = storedName(r.raw);
       const row = { shard, registeredAt: Number(r.registered_at) };
       if (!isValidShardName(shard)) bad.push({ ...row, rowId: Number(r.id), at: Date.now() });
       else if (bucketOf(shard, rec.n) > last) {
@@ -404,7 +407,9 @@ export class LegacyCatalog {
     const due = Number(this.host.getMeta("dir_quarantine_check") ?? 0);
     if (Date.now() < due) return due;
     const after = Number(this.host.getMeta("dir_quarantine_after") ?? 0);
-    const page = this.host.db.exec(`SELECT row_id, shard FROM ${QUARANTINE} WHERE row_id > ? ORDER BY row_id LIMIT ?`, after, COPY_RPCS).rows.map((r) => ({ rowId: Number(r.row_id), shard: String(r.shard) }));
+    // The stored bytes, decoded as the copy does: a lone surrogate read back as text is three U+FFFD, another key in
+    // (usually) another bucket, so the entry would never be found there.
+    const page = this.host.db.exec(`SELECT row_id, CAST(shard AS BLOB) AS raw FROM ${QUARANTINE} WHERE row_id > ? ORDER BY row_id LIMIT ?`, after, COPY_RPCS).rows.map((r) => ({ rowId: Number(r.row_id), shard: storedName(r.raw) }));
     const gone: number[] = [];
     for (const q of page) {
       if (!isValidShardName(q.shard)) continue;

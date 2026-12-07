@@ -639,6 +639,28 @@ describe("the quarantine's exits (P1)", () => {
     expect(alarm!).toBeLessThanOrEqual(due);
   });
 
+  it("an entry whose name holds a lone surrogate leaves by re-registration: the re-check reads the stored bytes", async () => {
+    // Read back as text, the name is three U+FFFD: another key, in another bucket here, where it is never found.
+    const asText = (s: string) => s.replace("\uD800", "\uFFFD\uFFFD\uFFFD");
+    let lsq = "";
+    do lsq = `lsq:${crypto.randomUUID().slice(0, 8)}\uD800b`;
+    while (bucketOf(asText(lsq), N) === bucketOf(lsq, N));
+    await runInDurableObject(gm(), (_i: Shard, state) => {
+      state.storage.sql.exec("INSERT INTO _ember_dir_quarantine (shard, row_id, registered_at, at) VALUES (?, 3000000, 1, 1)", lsq);
+      state.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_quarantine_check', 'dir_quarantine_after')");
+    });
+    const b = bucketOf(lsq, N);
+    expect(await bucket(b).dirRegister({ ...L, b, shard: lsq })).toMatchObject({ ok: true });
+    await evictDurableObject(gm());
+    await gm().dirMigrationStatus();
+    const there = async () => (await rowsOf(gm(), "SELECT 1 FROM _ember_dir_quarantine WHERE row_id = 3000000")).length > 0;
+    for (let n = 0; n < 20 && (await there()); n++) await runDurableObjectAlarm(gm());
+    expect(await there()).toBe(false);
+    // The drop keeps the stored bytes and its reason.
+    const drop = await rowsOf(gm(), "SELECT CAST(shard AS BLOB) AS raw, reason FROM _ember_dir_quarantine_drops WHERE reason = 're-registered' ORDER BY id DESC LIMIT 1");
+    expect(new Uint8Array(drop[0]!.raw as ArrayBuffer)).toEqual(new Uint8Array([...new TextEncoder().encode(lsq.slice(0, -2)), 0xed, 0xa0, 0x80, 0x62]));
+  });
+
   it("an entry whose name holds a lone surrogate is really dropped (matched by row_id, not by the name read back)", async () => {
     await runInDurableObject(gm(), (_i: Shard, state) => void state.storage.sql.exec("INSERT INTO _ember_dir_quarantine (shard, row_id, registered_at, at) VALUES (?, 2000000, 1, 1)", "x:a\uD800 b"));
     const listed = "x:a��� b";
