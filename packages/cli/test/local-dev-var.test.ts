@@ -58,4 +58,23 @@ describe("EMBER_LOCAL_DEV: ember dev only", () => {
     expect(cf.calls).toEqual([]);
     expect(() => componentBindings({ x: { bindings: [{ type: "ratelimit", name: LOCAL_DEV_VAR, limit: 1, period: 60 }] } }, "chat", "prod")).toThrow(/reserved/);
   });
+
+  it("ember deploy refuses a Worker that has it as a secret (uploads keep secrets), before anything is uploaded", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const project = repo();
+    await run(cf, project, "prod");
+    const [worker, ...others] = [...cf.workers.keys()];
+    expect(others).toEqual([]);
+    // Set outside ember (wrangler secret put, the dashboard): `ember env` refuses every EMBER_* name.
+    cf.secretsOf(worker!).set(LOCAL_DEV_VAR, "1");
+    const uploads = cf.calls.filter((c) => c.metadata).length;
+    const writes = cf.calls.filter((c) => c.method !== "GET").length;
+    await expect(run(cf, project, "prod")).rejects.toThrow(new RegExp(`${worker} has a secret EMBER_LOCAL_DEV, which marks the Worker \`ember dev\` runs`));
+    expect(cf.calls.filter((c) => c.metadata).length).toBe(uploads);
+    expect(cf.calls.filter((c) => c.method !== "GET").length).toBe(writes);
+    // Deleted, the next deploy goes through.
+    cf.secretsOf(worker!).delete(LOCAL_DEV_VAR);
+    await run(cf, project, "prod");
+    expect(cf.calls.filter((c) => c.metadata).length).toBeGreaterThan(uploads);
+  });
 });

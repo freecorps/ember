@@ -522,6 +522,11 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   // `ember env`: a name is a secret (on the Worker) or a var (ember.json), never both.
   const clash = Object.keys(env.config.vars ?? {}).filter((n) => (current.secrets ?? []).includes(n));
   if (clash.length) throw new Error(`${clash.join(", ")}: set both as a secret on ${worker} and as a var in ember.json (environments.${env.name}.vars); remove one (\`ember env rm <name>\` or \`ember env rm <name> --var\`)`);
+  // Uploads keep the Worker's secrets (`keep_bindings`), so one set outside ember (wrangler, the dashboard) would turn
+  // the rate limiter off in this version too. Before anything is created or uploaded.
+  if ((current.secrets ?? []).includes(LOCAL_DEV_VAR)) {
+    throw new Error(`${worker} has a secret ${LOCAL_DEV_VAR}, which marks the Worker \`ember dev\` runs (it turns Better Auth's rate limiter off) and every upload keeps; delete it (\`wrangler secret delete ${LOCAL_DEV_VAR} --name ${worker}\`) and deploy again`);
+  }
   // Declared env vars (`defineApp({ env })`): a Worker secret, an ember.json var or one this deploy sends. Checked before
   // anything is created or uploaded. A first deploy cannot have secrets yet (they live on the Worker): it warns.
   const unset = missingEnv(prepared.env ?? [], [...(current.secrets ?? []), ...Object.keys(metaInput.vars ?? {}), ...Object.keys(("secrets" in metaInput ? metaInput.secrets : undefined) ?? {})]);
