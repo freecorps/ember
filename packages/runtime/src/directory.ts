@@ -300,7 +300,10 @@ export class DirBucket extends DirectoryObject {
       );
     }
     const ans = await call;
-    if (!ans.ok) return ans;
+    // The root's refusal goes on as this bucket's own object, never as the RPC result itself: that carries the RPC
+    // layer's disposer (a non-enumerable Symbol.dispose), and an RPC answer returned with one keeps this object's request
+    // open until its caller disposes or collects the answer, so the bucket could neither be evicted nor hibernate.
+    if (!ans.ok) return refuse(ans.code, ans.reason, ans.message);
     if (!ans.adopted) return refuse("DirectoryMismatch", "not-adopted", "the directory root has adopted no layout");
     if (negotiateDirProtocol(ans.p) === null) return refuse("DirectoryMismatch", "protocol", `the directory root answered protocol ${String(ans.p)}, below this bucket's floor`);
     return { record: ans.record, dirDoId: ans.dirDoId };

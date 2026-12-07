@@ -169,6 +169,23 @@ describe("the dual write and the gate (catalog §5)", () => {
     expect(await bucketRow(name!)).toBeNull();
     expect(await legacyRow(name!)).not.toBeNull();
   });
+
+  it("the root's refusal is answered as the bucket's own object (no RPC disposer carried over): the bucket evicts at once", async () => {
+    // An RPC result carries the RPC layer's disposer (a non-enumerable Symbol.dispose). Returned as is from the bucket's
+    // own RPC, it kept the bucket's request open until its caller disposed or collected the answer: until then the
+    // bucket could neither be evicted nor hibernate (an eviction here waited for the caller's GC, up to workerd's 30 s).
+    expect(await root().adopt({ record: REC, fence: 2000 })).toMatchObject({ ok: true }); // the root holds REC (as above)
+    const [name] = names("refusedown", 1);
+    const b = bucketOf(name!, N);
+    const other = { ...L, incarnation: "other-inc", b, shard: name! };
+    const own = await runInDurableObject(bucket(b), async (i: Shard) => {
+      const r = await inner(i).dir.register(other);
+      return { ok: r.ok, symbols: Object.getOwnPropertySymbols(r).map(String) };
+    });
+    expect(own).toEqual({ ok: false, symbols: [] });
+    expect(await bucket(b).dirRegister(other)).toMatchObject({ ok: false, code: "DirectoryMismatch", reason: "layout" });
+    await evictDurableObject(bucket(b));
+  });
 });
 
 describe("the legacy copy (catalog §9.2)", () => {
@@ -548,8 +565,9 @@ describe("the registration's legacy write (V12, m9) and the bucket's alarm (I15)
   });
 
   it("the bucket's real alarm drains its queue, also after a reset between the queued row and the arm", async () => {
-    // It once timed out (20 s) under `check:changed`'s load and has not reproduced since: a failure names the step it
-    // stopped at, with the bucket's queue and alarm, so a recurrence says where it waited.
+    // It once timed out (20 s) at its eviction, as did the `retired` test: an earlier test's refusal had left its bucket's
+    // request open (the root's answer returned with its RPC disposer, fixed in `DirBucket.occupy`, tested above), and the
+    // eviction waits for it. A failure names the step it stopped at, with the bucket's queue and alarm.
     const at = { step: "" };
     const step = <T,>(label: string, p: T): T => ((at.step = label), p);
     onTestFailed(async () => {
