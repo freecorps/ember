@@ -1190,6 +1190,26 @@ describe("global:main's write checks run in the write's own synchronous section 
     expect(seen).toEqual({ ans: { ok: true, state: "retired" }, phase: "retired", rows: [] });
   });
 
+  it("`retired` sent and its answer lost (pending): a mirror batch gets Unavailable and a registration writes no row until the repair commits it", async () => {
+    const seen = await scratch({ phase: "copied", rootLegacy: "copied" }, async ({ legacy, release, rows }) => {
+      release();
+      // The freeze read of this instance, then a `retired` proposal the root merges and whose answer is lost.
+      expect(await legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "pend:0", registeredAt: 1 }] })).toMatchObject({ ok: true, state: "applied" });
+      const inner = legacy as unknown as { rootFirst(p: { legacy?: LegacyPhase }): Promise<boolean>; host: LegacyHost };
+      const real = inner.host.dirLegacy;
+      inner.host.dirLegacy = async (a) => {
+        await real(a);
+        throw new Error("the answer was lost");
+      };
+      expect(await inner.rootFirst({ legacy: "retired" })).toBe(false);
+      inner.host.dirLegacy = real;
+      const mirrored = await legacy.mirror({ p: DIR_PROTOCOL, rows: [{ shard: "pend:1", registeredAt: 1 }] });
+      const registered = await legacy.register("pend:2", { registeredAt: 5 }, targets);
+      return { mirrored, registered, phase: legacy.phase, rows: rows() };
+    });
+    expect(seen).toMatchObject({ mirrored: { ok: false, code: "Unavailable" }, registered: { registered: false }, phase: "copied", rows: ["pend:0"] });
+  });
+
   it("a registration whose freeze read commits `retired` writes no legacy row", async () => {
     const seen = await scratch({ phase: "copied", rootLegacy: "retired" }, async ({ legacy, release, rows }) => {
       const r = legacy.register("ret:2", { registeredAt: 5 }, targets);

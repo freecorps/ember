@@ -235,8 +235,16 @@ export class LegacyCatalog {
     // From here to `apply`, no await.
     if (stop()) return stop()!;
     if (this.inflight) return unavailable("global:main's root-first commit is in flight; retry");
+    // `retired` sent and its answer lost: the root may hold it (as a pending freeze, FF4), so nothing is written until
+    // the repair commits it (the next batch then gets `retired`).
+    if (this.retiring()) return unavailable("global:main's retirement is not yet committed; retry");
     if (this.overCap()) return unavailable("global:main is recording the legacy freeze in the directory root; retry");
     return apply();
+  }
+
+  /** A `retired` proposal the root may have merged and `global:main` has not committed (`dir_root_pending`). */
+  private retiring(): boolean {
+    return legacyRank(this.pending().legacy) >= legacyRank("retired");
   }
 
   /** At the size cap (§9.2): true, and the first caller to find it starts the freeze's root round trip. */
@@ -257,7 +265,8 @@ export class LegacyCatalog {
   private async legacyWritable<T>(apply: (writes: boolean) => T): Promise<T> {
     for (;;) {
       // Every check below runs again after each await (`continue`), so the one that decides is in `apply`'s section.
-      if (legacyRank(this.phase) >= legacyRank("retired")) return apply(false);
+      // Retired, or `retired` sent and unacked (pending: the root may hold it, as a pending freeze, FF4).
+      if (legacyRank(this.phase) >= legacyRank("retired") || this.retiring()) return apply(false);
       // A freeze sent and not yet acked (pending) may be recorded in the root: a known `unknown` (FF4).
       if (this.frozenAt !== null || this.freezing || this.pending().frozenAt !== undefined) return apply(false);
       // A freeze read in flight is everyone's: its failure refuses every caller waiting on it at once (R4), instead
