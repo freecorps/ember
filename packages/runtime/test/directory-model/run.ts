@@ -17,6 +17,7 @@ const proc = (globalThis as unknown as { process: { argv: string[]; exitCode?: n
 const arg = proc.argv[2];
 const row = arg === undefined ? null : /^\d+$/.test(arg) ? `a1a:${arg}` : arg;
 const minutes = Number(proc.argv[3] ?? "240");
+if (!(Number.isFinite(minutes) && minutes > 0)) throw new Error(`minutes must be a positive number, not ${JSON.stringify(proc.argv[3])}`);
 if (row !== null && !JOBS.some((j) => j.id === row)) throw new Error(`row must be one of ${JOBS.map((j) => j.id).join(", ")}`);
 for (const job of JOBS) {
   if (row !== null && job.id !== row) continue;

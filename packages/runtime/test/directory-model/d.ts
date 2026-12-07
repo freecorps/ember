@@ -1,8 +1,10 @@
 // Sub-model D, slice 2 (docs/design/catalog.md §12.1 row D, without retirement): `global:main`'s legacy copy, the
 // buckets' mirror and the freeze, the root's `legacy`, the dual write and the forward, against
 // packages/runtime/src/directory-legacy.ts (and the mirror queue of directory.ts). Slices 3a+ add the reader, the
-// retirement, the marker, the deletion and its cursor, and the versions with different `p`; until then `legacy` stops
-// at `copied` and the version dimension is `global:main`'s own: a rollback to pre-bucket code and the roll forward.
+// retirement, the marker, the deletion and its cursor, and the versions with different `p`; slice 6b adds the root's
+// reset (its `legacy` and freeze `unknown`, V1, FF4) and slice 5b the restore of `global:main` (its meta and legacy table
+// rolled back, DD7's read back). Until then `legacy` stops at `copied` and the version dimension is `global:main`'s
+// own: a rollback to pre-bucket code and the roll forward.
 //
 // Actors: `global:main` (new or old code; a restart gives it a new instance), the root (`legacy`, the freeze), buckets
 // b0 and b1 (rows with their origin, the mirror queue, its batch in flight, `mirror_stopped`), and the shards: L0
@@ -11,26 +13,34 @@
 // i mod 2. At S one registrant, A or F (an initial choice); at F both.
 //
 // What each step is (a DO transaction between awaits, one RPC send, one delivery):
-//   - registration: A calls its bucket (the row, origin shard, queued for the mirror in the same transaction), then
-//     `registerShard` with the bucket's time; F calls `registerShard`. `global:main` in `global` (or old code) writes
-//     today's legacy row; from `copying` on it writes the dual write's row, or forwards F to its bucket and then writes
-//     it (V12), each write subject to `writable()` (below), and acks.
-//   - `writable()`: the freeze recorded → no write (the mirror answers `frozen`); a root-first commit in flight → no
-//     write (`Unavailable`, EE15); the freeze unread in this instance → a root read, whose continuation runs in the
-//     ack's step (JS runs every awaiting continuation before the next input); the threshold → the freeze's root-first
-//     commit and no write (`Unavailable`).
-//   - root-first commits (V2): one at a time; the root merges by maximum and answers its values, which `global:main`
-//     commits on the ack (`start`'s `copying`, the copy's `copied`, the freeze, the read). A lost or failed root call
-//     is a fault.
+//   - registration: A calls its bucket (the row, origin shard, queued for the mirror and the alarm armed in the same
+//     step, before the answer), then `registerShard` with the bucket's time; F calls `registerShard`. Old code, and
+//     new code in `global` without the dual write's time, write today's legacy row; new code writes the dual write's
+//     row (in every phase), or from `copying` on forwards F to its bucket and then writes it, each through
+//     `legacyWritable` (below), and acks.
+//   - `legacyWritable` (V12, m9): the freeze recorded, in its own round trip or pending (FF4) → the ack without the
+//     write; another root call in flight → the request waits for it and runs again; the freeze unread in this instance
+//     → its own read (a failure refuses the registration, m9); the threshold → the freeze's root-first call and the ack
+//     without the write. A continuation runs in the step of the root call it awaited (JS runs every awaiting
+//     continuation before the next input). The mirror's `writable()` answers `Unavailable` instead of waiting.
+//   - root-first calls (V2): one at a time; the root merges by maximum and answers its values, which `global:main`
+//     commits on the ack (`start`'s `copying`, the copy's `copied`, the freeze, a read). A proposal is pending
+//     (persisted) from its send to a commit, and every call carries the pending proposal merged in; a boot with one
+//     pending wakes the alarm, which sends it again first (A7). A lost or failed root call is a fault; the alarm's own
+//     calls are retried by the alarm. The operator's `start` is sent again only after it answered ok:false (a `start`
+//     whose call died with the instance is left to the boot's repair).
 //   - the copy: an alarm invocation computes a batch of 2 legacy rows by rowid (persisting its end), then sends at
 //     most one `dirImport` (the 32-RPC cap, scaled down so a batch spans invocations); each ack persists the last
 //     bucket done; after the last group the cursor advances, invalid names quarantined, in one transaction. Then
 //     `copied`, root-first. A boot from `copying` on wakes the copy when a batch is open or a tail exists (F15).
-//   - the mirror: a bucket sends its queued rows not in flight as one batch, any time (the 60 s wait and the 1,000-row
-//     trigger are clock abstractions); `applied` dequeues, `frozen` stops it for good, `Unavailable` (a fault: old
-//     code has no `legacyMirror`, or EE15) keeps the batch queued.
-//   - faults: one crash per job (`global:main`, a bucket or a registrant), a failed or lost root call (unbounded), and
-//     in the rollback scenario the rollback to pre-bucket code (its roll forward is progress).
+//   - the mirror: a bucket's alarm (armed: a durable bit) sends its queued rows not in flight as one batch (the 60 s
+//     wait and the 1,000-row trigger are clock abstractions); `applied` dequeues, `frozen` stops it for good,
+//     `Unavailable` (a fault: old code has no `legacyMirror`, or EE15) keeps the batch queued; the alarm is armed
+//     again while rows remain. A bucket instance's first delivery boots it, which arms a queue with no alarm (I15).
+//   - faults: one crash per job (`global:main`, a bucket, a registrant, or a bucket reset after a queued row's commit
+//     and before its alarm's arm, whose caller's call fails), a failed or lost root call (unbounded), and in the
+//     rollback scenario the rollback to pre-bucket code (its roll forward is progress). A bucket reset during its
+//     alarm leaves the alarm armed (the platform retries it).
 //
 // Extras (the legacy table's): `quarantine` (L0's name fails `isValidShardName`, so the copy quarantines it) and
 // `freeze` (the threshold is reached once the legacy table holds one row more than the pre-migration rows).
@@ -38,14 +48,19 @@
 // Checks: I11 (the root's `legacy` and freeze never behind `global:main`'s, V2, DD7), the copy (every legacy row the
 // cursor passed is in its bucket or quarantined), legacy completeness within the mirror (a bucket row of origin
 // `shard` is in the legacy table, queued or in flight, or the bucket's mirror stopped: m5, I15), the gate (a
-// registration acked only with its row; the dual write's bucket row first), and no legacy write once the threshold is
-// reached (EE15). Liveness: `copied` in the root and `global:main`, the cursor at the last row, every registrant
-// registered, every queue drained or stopped, nothing in flight, new code.
+// registration acked only with its row; the dual write's bucket row first), no legacy write once the threshold is
+// reached (EE15), and V12 (a ghost checked at the ack: a registration acked without its legacy row, while the freeze
+// is neither recorded, nor in flight, nor pending, is one a legacy-only reader would miss). Liveness: `copied` in the
+// root and `global:main`, the cursor at the last row, every registrant registered, every queue drained or stopped,
+// nothing in flight, new code.
 //
 // Seeded bugs: 12 (`global:main` commits a `legacy` value before the root's ack), 54 (`legacyMirror` applies a batch
 // while the freeze's root-first commit is in flight), and three of this slice: "copy-groups" (the cursor advances once
-// the first bucket group succeeded), "m5" (a forwarded registration is not queued for the mirror) and "f15" (the boot
-// does not look for a tail). §12.1's 19, 20 and 39 need the retirement and the reader (slices 3a+).
+// the first bucket group succeeded), "m5" (a forwarded registration is not queued for the mirror), "f15" (the boot
+// does not look for a tail), "b1-skip" (the old rule: no legacy write while any root call is in flight, and a failed
+// read acks without one; V12), "boot-arm" (no re-arm at boot: a reset before the arm strands the queue) and
+// "boot-pending" (the boot does not repair a pending proposal: a crash after the root's ack of `copying` leaves
+// `global:main` at `global`). §12.1's 19, 20 and 39 need the retirement and the reader (slices 3a+).
 //
 // Reduction (stated, §12.1: a job over its budget is reduced in a stated way): in a rollback job at F, and in the
 // rollback × freeze job at S, the rollback is the job's one crash (no other crash follows it; the rollback is itself
@@ -97,7 +112,7 @@ export interface DBounds {
 }
 export const D_S: DBounds = { legacy: 1, registrants: 1, rollbackIsCrash: false };
 export const D_F: DBounds = { legacy: 2, registrants: 2, rollbackIsCrash: true };
-export type DBug = 12 | 54 | "copy-groups" | "m5" | "f15";
+export type DBug = 12 | 54 | "copy-groups" | "m5" | "f15" | "b1-skip" | "boot-arm" | "boot-pending";
 
 const KIND = ["L", "A", "F"] as const;
 const L = 0;
@@ -106,7 +121,7 @@ const BATCH = 2;
 
 // Messages: type << 12 | a << 8 | b << 4 | c (each field 0..15), two bytes; the multiset is kept sorted.
 const REG = 1; // → bucket of shard a: dirRegister; b = 0 from the shard (c its epoch), 1 + the shard's epoch for a forward (c the gm instance)
-const REGS = 2; // → shard a: the bucket's ack (b its epoch)
+const REGS = 2; // → shard a: the bucket's answer (b its epoch), c = 1 a failure (the bucket crashed before answering)
 const REGG = 3; // → gm: the bucket's ack of a's forward (b the gm instance, c the shard's epoch)
 const RS = 4; // → gm: registerShard(a), b the shard's epoch, c = 1 with the dual write's time
 const RSA = 5; // → shard a: b epoch, c = 1 ok, 0 failed (the callee crashed)
@@ -114,15 +129,17 @@ const IMP = 6; // → bucket a: dirImport, b the gm instance, c the rows (a shar
 const IMPA = 7; // → gm: bucket a's ack, b the gm instance
 const MIR = 8; // → gm: legacyMirror from bucket a, b its instance, c the rows
 const MIRA = 9; // → bucket a: b its instance, c 0 applied, 1 frozen, 2 Unavailable
-const RL = 10; // → root: dirLegacy, a the proposal (1 copying, 2 copied, 3 the freeze, 4 a read), b the gm instance
+const RL = 10; // → root: dirLegacy, a the proposal (legacy rank 0..2 | the freeze << 2; 0 a read), b the gm instance
 const RLA = 11; // → gm: a the instance, b the root's legacy, c its freeze
-const TYPE = ["", "REG", "REGS", "REGG", "RS", "RSA", "IMP", "IMPA", "MIR", "MIRA", "RL", "RLA"] as const;
+const REGF = 12; // → gm: the bucket's failure on a's forward (it crashed before answering), b the gm instance, c the shard's epoch
+const TYPE = ["", "REG", "REGS", "REGG", "RS", "RSA", "IMP", "IMPA", "MIR", "MIRA", "RL", "RLA", "REGF"] as const;
 const msg = (t: number, a = 0, b = 0, c = 0) => (t << 12) | (a << 8) | (b << 4) | c;
 const mT = (m: number) => m >>> 12;
 const mA = (m: number) => (m >>> 8) & 15;
 const mB = (m: number) => (m >>> 4) & 15;
 const mC = (m: number) => m & 15;
-const PROPOSAL = ["", "copying", "copied", "freeze", "read"] as const;
+/** A proposal's text: its `legacy` (0 none) and the freeze. */
+const proposal = (p: number) => [["", "copying", "copied"][p & 3], p & 4 ? "freeze" : ""].filter(Boolean).join("+") || "read";
 
 interface State {
   /** `global:main`'s code (0 new, 1 old), the rollback script (0 before, 1 rolled back, 2 rolled forward), crashes used. */
@@ -140,18 +157,23 @@ interface State {
   done: number;
   mx: number;
   qd: number;
-  /** `global:main` in memory: instance, freeze read in this instance, the root-first commit in flight (proposal), copy woken, `dirImport` in flight (1 + bucket). */
+  /** `dir_root_pending`: the proposal sent and not yet acked by a commit (legacy rank | freeze << 2), carried by every root call. */
+  pd: number;
+  /** `global:main` in memory: instance, freeze read in this instance, the root-first call in flight (0, or 1 + its proposal | 8 when the alarm's), copy woken, `dirImport` in flight (1 + bucket). */
   g: number;
   fr: number;
   inf: number;
   wk: number;
   imp: number;
-  /** Ghost: a legacy write by new code at or past the threshold (EE15). */
+  /** The operator's `start`: 0 not outstanding (never sent, or it answered ok:false), 1 outstanding, 2 answered ok or its call died with the instance. */
+  st: number;
+  /** Ghosts: bit 0 a legacy write by new code at or past the threshold (EE15); bit 1 a registration acked without its legacy row, the freeze neither recorded, nor in flight, nor pending (V12). */
   bad: number;
   /**
    * Per shard: kind, legacy rowid (0 none), bucket row (0 none, 1 origin shard, 2 legacy), registration bits (1
    * dir_registered, 2 catalog_registered), call in flight (1 bucket, 2 gm), epoch, and gm's held requests of that
-   * shard, one per caller instance (each RPC is its own promise): bit e awaiting the forward's ack, bit 2 + e the read.
+   * shard, one per caller instance (each RPC is its own promise): bit e awaiting the forward's ack, bit 2 + e awaiting
+   * a root call (`legacyWritable`), bit 4 + e that root call being its own read of the freeze (refused if it fails, m9).
    */
   kd: number[];
   row: number[];
@@ -160,10 +182,15 @@ interface State {
   call: number[];
   se: number[];
   gs: number[];
-  /** Per bucket: mirror stopped (frozen), instance, gm's held mirror batch (0, or 1 + epoch << 4 | rows). */
+  /**
+   * Per bucket: mirror stopped (frozen), instance, gm's held mirror batch (0, or 1 + epoch << 4 | rows), the alarm
+   * armed (durable), and booted (an instance runs its constructor's re-arm on its first delivery).
+   */
   stop: number[];
   be: number[];
   gb: number[];
+  al: number[];
+  bt: number[];
   /** Shard masks: queued for the mirror, in a batch in flight. */
   Q: number;
   I: number;
@@ -181,50 +208,72 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
   const legacyRows = (t: State) => t.row.filter((r) => r !== 0).length;
   const big = (t: State) => sc.extra === "freeze" && legacyRows(t) >= NL + 1;
   const invalid = (i: number) => sc.extra === "quarantine" && i === 0;
-  /** The stated reduction (§12.1, header): the rollback is the job's one crash in the rollback × freeze job, and at F in every rollback job. */
-  const rollbackIsCrash = sc.version === "rollback" && (sc.extra === "freeze" || bounds.rollbackIsCrash);
-  const clone = (s: State): State => ({ ...s, row: [...s.row], br: [...s.br], rg: [...s.rg], call: [...s.call], se: [...s.se], gs: [...s.gs], stop: [...s.stop], be: [...s.be], gb: [...s.gb], M: [...s.M] });
+  /** The stated reduction (§12.1, header): at F, in every rollback job, the rollback is the job's one crash. */
+  const rollbackIsCrash = sc.version === "rollback" && bounds.rollbackIsCrash;
+  const clone = (s: State): State => ({ ...s, row: [...s.row], br: [...s.br], rg: [...s.rg], call: [...s.call], se: [...s.se], gs: [...s.gs], stop: [...s.stop], be: [...s.be], gb: [...s.gb], al: [...s.al], bt: [...s.bt], M: [...s.M] });
+  /** The in-flight root call: its proposal's freeze (EE15's own round trip), and whether the alarm (the tick) made it. */
+  const freezing = (t: State) => t.inf !== 0 && ((t.inf - 1) & 4) !== 0;
+  const tickCall = (t: State) => t.inf !== 0 && ((t.inf - 1) & 8) !== 0;
 
   // ------------------------------------------------------------------------------------------------- global:main
 
   /** The legacy upsert (EE4) with the cursor rule (§9.2): returns rows inserted. */
   function write(t: State, mask: number, checked: boolean): number {
-    if (checked && big(t)) t.bad = 1;
+    if (checked && big(t)) t.bad |= 1;
     const atMax = t.cur >= t.mx;
     let n = 0;
     for (let i = 0; i < N; i++) if (mask & bit(i) && !t.row[i]) (t.row[i] = ++t.mx), n++;
-    if (atMax && n && t.gl >= 1 && t.code === 0) t.cur = t.mx; // pre-bucket code knows no cursor
+    // The cursor rule is new code's (`LegacyCatalog.write`); pre-bucket code (`code` 1, a rollback) knows no cursor
+    // and leaves it where it was, so the rows it writes stay ahead of it for the tail copy (F15).
+    if (atMax && n && t.gl >= 1 && t.code === 0) t.cur = t.mx;
     return n;
   }
-  function rootFirst(t: State, p: number): void {
-    t.inf = p;
+  /** A root-first call proposing `legacy` rank L and the freeze F, with the pending proposal merged in (persisted first). */
+  function rootFirst(t: State, L: number, F: number, tick = false): void {
+    const p = Math.max(L, t.pd & 3) | ((F | (t.pd >> 2)) << 2);
+    if (p) t.pd = p;
+    t.inf = 1 + (p | (tick ? 8 : 0));
     t.M.push(msg(RL, p, t.g));
-    if (bugs.has(12) && (p === 1 || p === 2)) t.gl = Math.max(t.gl, p);
+    if (bugs.has(12) && L) t.gl = Math.max(t.gl, L);
   }
-  /** `writable()`'s first half for a registration's legacy write (after the forward's ack, or the dual write's call). */
+  /** `registerShard`'s ack of a registration whose legacy write `legacyWritable` decided (V12's ghost checked here). */
+  function ackReg(t: State, s: number, e: number): void {
+    if (!t.row[s] && !t.gf && !freezing(t) && !(t.pd & 4)) t.bad |= 2;
+    t.M.push(msg(RSA, s, e, 1));
+  }
+  /**
+   * A registration's legacy write (`legacyWritable`, after the forward's ack or with the dual write's time): skipped
+   * only for the freeze (recorded, in its own round trip, or pending: FF4); any other root call in flight is waited
+   * out; an unread freeze is read (the caller owns that read: refused if it fails, m9); the threshold starts the freeze.
+   */
   function regLegacy(t: State, s: number, e: number): void {
-    if (t.gf || t.inf) return void t.M.push(msg(RSA, s, e, 1));
-    if (!t.fr) {
-      rootFirst(t, 4);
-      t.gs[s] = t.gs[s]! | bit(2 + e);
-      return;
+    if (bugs.has("b1-skip")) {
+      // The old rule: no write while any root call is in flight, and a failed read acks without one.
+      if (t.gf || t.inf) return ackReg(t, s, e);
+      if (!t.fr) return void (rootFirst(t, 0, 0), (t.gs[s] = t.gs[s]! | bit(2 + e) | bit(4 + e)));
+      return oldRegFinish(t, s, e);
     }
-    regFinish(t, s, e);
+    if (t.gf || freezing(t) || t.pd & 4) return ackReg(t, s, e);
+    if (t.inf) return void (t.gs[s] = t.gs[s]! | bit(2 + e));
+    if (!t.fr) return void (rootFirst(t, 0, 0), (t.gs[s] = t.gs[s]! | bit(2 + e) | bit(4 + e)));
+    if (big(t)) return rootFirst(t, 0, 1), ackReg(t, s, e);
+    write(t, bit(s), true);
+    ackReg(t, s, e);
   }
-  function regFinish(t: State, s: number, e: number): void {
+  function oldRegFinish(t: State, s: number, e: number): void {
     if (t.fr && !t.gf && !t.inf) {
-      if (big(t)) rootFirst(t, 3);
+      if (big(t)) rootFirst(t, 0, 1);
       else write(t, bit(s), true);
     }
-    t.M.push(msg(RSA, s, e, 1));
+    ackReg(t, s, e);
   }
   /** `legacyMirror` (§9.2); true when it answered `Unavailable` (the step is then a fault). */
   function mirror(t: State, b: number, e: number, rows: number): boolean {
     if (t.gf) return void t.M.push(msg(MIRA, b, e, 1)), false;
-    if (bugs.has(54) && t.inf === 3) return void (write(t, rows, true), t.M.push(msg(MIRA, b, e, 0))), false;
+    if (bugs.has(54) && freezing(t)) return void (write(t, rows, true), t.M.push(msg(MIRA, b, e, 0))), false;
     if (t.inf) return void t.M.push(msg(MIRA, b, e, 2)), true;
     if (!t.fr) {
-      rootFirst(t, 4);
+      rootFirst(t, 0, 0);
       t.gb[b] = 1 + ((e << 4) | rows);
       return false;
     }
@@ -235,21 +284,27 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     if (!t.fr || t.inf || big(t)) {
       t.M.push(msg(MIRA, b, e, 2));
       if (!t.fr || t.inf) return true;
-      rootFirst(t, 3); // the threshold: `Unavailable`, and the freeze starts (progress)
+      rootFirst(t, 0, 1); // the threshold: `Unavailable`, and the freeze starts (progress)
       return false;
     }
     write(t, rows, true);
     t.M.push(msg(MIRA, b, e, 0));
     return false;
   }
-  /** The held requests resume in the root call's step (ack or failure); true when one answered `Unavailable`. */
-  function resume(t: State): boolean {
+  /**
+   * The held requests resume in the root call's step (ack or failure): a registration whose own read failed is refused
+   * (m9; or skips the write if frozen), the others run `legacyWritable` again. True when a mirror batch answered `Unavailable`.
+   */
+  function resume(t: State, failed: boolean): boolean {
     let un = false;
     for (let s = 0; s < N; s++)
       for (let e = 0; e < 2; e++)
         if (t.gs[s]! & bit(2 + e)) {
-          t.gs[s] = t.gs[s]! & ~bit(2 + e);
-          regFinish(t, s, e);
+          const own = t.gs[s]! & bit(4 + e);
+          t.gs[s] = t.gs[s]! & ~(bit(2 + e) | bit(4 + e));
+          if (bugs.has("b1-skip")) oldRegFinish(t, s, e);
+          else if (failed && own) t.gf ? ackReg(t, s, e) : t.M.push(msg(RSA, s, e, 0));
+          else regLegacy(t, s, e);
         }
     for (let b = 0; b < 2; b++) {
       const h = t.gb[b]!;
@@ -280,17 +335,45 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     t.imp = 1 + b;
     t.M.push(msg(IMP, b, t.g, rows));
   }
-  /** A new instance: in-memory state gone, held requests failed; new code's boot wakes the copy (F15). */
+  /** A failed root call (unreachable, or its answer lost): the pending proposal stays; the alarm's own call retries. */
+  function rootFailed(t: State): boolean {
+    if (tickCall(t)) t.wk = 1;
+    if (t.st === 1) t.st = 0; // `start` answered ok:false: the operator sends it again
+    t.inf = 0;
+    return resume(t, true);
+  }
+  /**
+   * A new instance: in-memory state gone, held requests failed; new code's boot wakes the alarm for a pending proposal
+   * (V2, A7) and the copy (F15). The operator's outstanding `start` died with the instance and is not sent again.
+   */
   function restart(t: State, boot: boolean): void {
     t.g++;
     t.fr = 0;
     t.inf = 0;
     t.imp = 0;
     t.wk = 0;
+    if (t.st === 1) t.st = 2;
     for (let s = 0; s < N; s++) for (let e = 0; e < 2; e++) if (t.gs[s]! & (bit(e) | bit(2 + e))) t.M.push(msg(RSA, s, e, 0));
     t.gs.fill(0);
     for (let b = 0; b < 2; b++) if (t.gb[b]) t.M.push(msg(MIRA, b, (t.gb[b]! - 1) >>> 4, 2)), (t.gb[b] = 0);
+    if (boot && t.pd && !bugs.has("boot-pending")) t.wk = 1;
     if (boot && t.gl >= 1 && (t.gl === 1 || t.end !== 0 || (!bugs.has("f15") && t.mx > t.cur))) t.wk = 1;
+  }
+
+  // ------------------------------------------------------------------------------------------------- the buckets
+
+  /** A bucket instance's first delivery runs its constructor: a queue with no alarm is armed (I15). */
+  function bootBucket(t: State, b: number): void {
+    if (t.bt[b]) return;
+    t.bt[b] = 1;
+    if (!bugs.has("boot-arm") && !t.stop[b] && t.Q & MB[b]!) t.al[b] = 1;
+  }
+  /** A bucket reset: a new instance; an alarm handler that was running (a batch in flight) is retried by the platform. */
+  function restartBucket(t: State, b: number): void {
+    t.be[b] = t.be[b]! ^ 1;
+    if (t.I & MB[b]!) t.al[b] = 1;
+    t.I &= ~MB[b]!;
+    t.bt[b] = 0;
   }
 
   // ------------------------------------------------------------------------------------------------- the steps
@@ -305,6 +388,7 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     };
     const inbox = (m: number): string => {
       const ty = mT(m);
+      if (ty === REGF) return "gm";
       if (ty === REG || ty === IMP) return `b${ty === REG ? mA(m) % 2 : mA(m)}`;
       if (ty === REGS || ty === RSA) return `s${mA(m)}`;
       if (ty === MIRA) return `b${mA(m)}`;
@@ -322,18 +406,38 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
       const to = inbox(m);
       const label = `${to}:${TYPE[ty]}(${a},${b},${c})`;
       if (ty === REG) {
+        const bk = a % 2;
+        const queues = !s.br[a] && !s.stop[bk] && !(bugs.has("m5") && b === 1);
         add(label, to, [to, b ? "gm" : `s${a}`], "progress", (t) => {
           take(t);
-          if (!t.br[a]) {
-            t.br[a] = 1;
-            if (!t.stop[a % 2] && !(bugs.has("m5") && b === 1)) t.Q |= bit(a);
-          }
+          bootBucket(t, bk);
+          if (!t.br[a]) t.br[a] = 1;
+          // The row, queued in the same transaction, and the alarm armed before the answer (I15).
+          if (queues) (t.Q |= bit(a)), (t.al[bk] = 1);
           t.M.push(b ? msg(REGG, a, c, b - 1) : msg(REGS, a, c));
         });
+        // A reset after the queued row's commit and before the arm (the job's one crash): no alarm, no answer.
+        if (queues && !s.cr)
+          add(`${to}:crash-before-arm(${a},${b},${c})`, to, [to, b ? "gm" : `s${a}`], "fault", (t) => {
+            take(t);
+            bootBucket(t, bk);
+            t.br[a] = 1;
+            t.Q |= bit(a);
+            t.cr = 1;
+            restartBucket(t, bk);
+            t.M.push(b ? msg(REGF, a, c, b - 1) : msg(REGS, a, c, 1));
+          });
       } else if (ty === REGS) {
         add(label, to, [to], "progress", (t) => {
           take(t);
-          if (b === t.se[a] && t.call[a] === 1) (t.rg[a] = t.rg[a]! | 1), (t.call[a] = 0);
+          if (b === t.se[a] && t.call[a] === 1) (t.rg[a] = t.rg[a]! | (c ? 0 : 1)), (t.call[a] = 0);
+        });
+      } else if (ty === REGF) {
+        add(label, "gm", ["gm", `s${a}`], "progress", (t) => {
+          take(t);
+          if (b !== t.g || !(t.gs[a]! & bit(c))) return;
+          t.gs[a] = t.gs[a]! & ~bit(c);
+          t.M.push(msg(RSA, a, c, 0)); // the forward failed: registerShard refuses
         });
       } else if (ty === RSA) {
         add(label, to, [to], "progress", (t) => {
@@ -346,6 +450,7 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
       } else if (ty === IMP) {
         add(label, to, [to, "gm"], "progress", (t) => {
           take(t);
+          bootBucket(t, a);
           for (let i = 0; i < N; i++) if (c & bit(i) && !t.br[i]) t.br[i] = 2;
           t.M.push(msg(IMPA, a, b));
         });
@@ -355,51 +460,50 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
           if (b !== t.be[a]) return;
           const mine = MB[a]!;
           if (c === 0) t.Q &= ~(t.I & mine);
-          if (c === 1) (t.stop[a] = 1), (t.Q &= ~mine);
+          if (c === 1) (t.stop[a] = 1), (t.Q &= ~mine), (t.al[a] = 0);
           t.I &= ~mine;
+          if (c !== 1 && t.Q & mine) t.al[a] = 1; // more queued, or `Unavailable`'s backoff: armed again
         });
       } else if (ty === RL) {
         add(label, "root", ["root", "gm"], "progress", (t) => {
           take(t);
-          if (a === 1 || a === 2) t.rl = Math.max(t.rl, a);
-          if (a === 3) t.rf = 1;
+          t.rl = Math.max(t.rl, a & 3);
+          if (a & 4) t.rf = 1;
           t.M.push(msg(RLA, b, t.rl, t.rf));
         });
-        // A failed root call (unreachable, or its answer lost after the merge): `rootFirst` returns false.
+        // A failed root call (unreachable before the merge): `rootFirst` returns false.
         add(`root:fail(${a},${b})`, "root", ["root", "gm"], "fault", (t) => {
           take(t);
           if (b !== t.g) return;
-          if (t.inf === 2) t.wk = 1; // the copy backs off and runs again
-          t.inf = 0;
-          resume(t);
+          return rootFailed(t);
         });
       } else if (ty === RLA) {
         add(label, "gm", ["gm", "s0", "s1", "s2", "s3", "b0", "b1", "root"], "progress", (t) => {
           take(t);
           if (a !== t.g) return;
-          const p = t.inf;
           if (b > t.gl) t.wk = 1; // a phase committed or read back: the copy runs, or checks it is done
-          else if (p === 2) t.wk = 0;
+          else if (tickCall(t) && ((t.inf - 1) & 3) === 2) t.wk = 0; // `copied` acked: the copy is done
           t.gl = Math.max(t.gl, b);
           if (c) t.gf = 1;
           t.fr = 1;
           t.inf = 0;
-          return resume(t);
+          t.pd = 0; // the commit covers every proposal the root may have merged
+          if (t.st === 1) t.st = 2;
+          // Progress even when a held mirror batch now answers `Unavailable`: the step consumed the root's answer.
+          resume(t, false);
         });
         add(`gm:lost(${a},${b},${c})`, "gm", ["gm", "s0", "s1", "s2", "s3", "b0", "b1"], "fault", (t) => {
           take(t);
           if (a !== t.g) return;
-          if (t.inf === 2) t.wk = 1;
-          t.inf = 0;
-          resume(t);
+          return rootFailed(t);
         });
       } else if (ty === RS) {
         add(label, "gm", ["gm", `s${a}`, `b${a % 2}`, "root"], "progress", (t) => {
           take(t);
-          if (!newCode || t.gl === 0) {
-            write(t, bit(a), false); // today's row (old code; `global`: the dual write's time, same row)
+          if (!newCode || (t.gl === 0 && !c)) {
+            write(t, bit(a), false); // today's row (old code, or `global` without the dual write's time)
             t.M.push(msg(RSA, a, b, 1));
-          } else if (c) regLegacy(t, a, b);
+          } else if (c) regLegacy(t, a, b); // the dual write, in every phase (`global` included)
           else {
             t.M.push(msg(REG, a, 1 + b, t.g)); // the forward (V12)
             t.gs[a] = t.gs[a]! | bit(b);
@@ -431,15 +535,19 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     }
 
     // global:main's own steps.
-    if (newCode && s.gl === 0 && !s.inf) add("cli:start", "gm", ["gm", "root"], "progress", (t) => rootFirst(t, 1));
-    if (newCode && s.wk && s.gl >= 1 && !s.imp) {
+    // The operator's `start` (test scaffolding until 4a1): sent again only after it answered ok:false.
+    if (newCode && s.gl === 0 && !s.inf && s.st === 0) add("cli:start", "gm", ["gm", "root"], "progress", (t) => ((t.st = 1), rootFirst(t, 1, 0)));
+    // The alarm: a pending proposal first (in any phase), then the copy.
+    if (newCode && s.wk && !s.imp && s.pd) {
+      if (!s.inf) add("gm:repair", "gm", ["gm", "root"], "progress", (t) => rootFirst(t, 0, 0, true));
+    } else if (newCode && s.wk && s.gl >= 1 && !s.imp) {
       const open = s.end !== 0 || s.row.some((r) => r > s.cur);
       if (open || s.gl === 2 || !s.inf) {
         add("gm:tick", "gm", ["gm", "b0", "b1", "root"], "progress", (t) => {
           if (!t.end) {
             const next = t.row.filter((r) => r > t.cur).sort(byNumber).slice(0, BATCH);
             if (!next.length) {
-              if (t.gl === 1) rootFirst(t, 2);
+              if (t.gl === 1) rootFirst(t, 2, 0, true);
               else t.wk = 0;
               return;
             }
@@ -456,7 +564,8 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     // Buckets: the mirror's batch.
     for (let b = 0; b < 2; b++) {
       const q = s.Q & MB[b]! & ~s.I;
-      if (q && !(s.I & MB[b]!) && !s.stop[b]) add(`b${b}:mirror`, `b${b}`, [`b${b}`, "gm"], "progress", (t) => ((t.I |= q), void t.M.push(msg(MIR, b, t.be[b], q))));
+      // The alarm fires (and boots the bucket): one batch.
+      if (q && s.al[b] && !(s.I & MB[b]!) && !s.stop[b]) add(`b${b}:mirror`, `b${b}`, [`b${b}`, "gm"], "progress", (t) => ((t.al[b] = 0), (t.bt[b] = 1), (t.I |= q), void t.M.push(msg(MIR, b, t.be[b], q))));
     }
 
     // Registrants.
@@ -471,7 +580,7 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     // One crash per job.
     if (!s.cr) {
       add("gm:crash", "gm", ["*"], "fault", (t) => ((t.cr = 1), restart(t, t.code === 0)));
-      for (let b = 0; b < 2; b++) add(`b${b}:crash`, `b${b}`, [`b${b}`], "fault", (t) => void ((t.cr = 1), (t.be[b] = t.be[b]! ^ 1), (t.I &= ~MB[b]!)));
+      for (let b = 0; b < 2; b++) add(`b${b}:crash`, `b${b}`, [`b${b}`], "fault", (t) => void ((t.cr = 1), restartBucket(t, b)));
       for (let i = NL; i < N; i++) add(`s${i}:crash`, `s${i}`, [`s${i}`], "fault", (t) => void ((t.cr = 1), (t.se[i] = t.se[i]! ^ 1), (t.call[i] = 0)));
     }
     return out;
@@ -479,14 +588,14 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
 
   // ------------------------------------------------------------------------------------------------- the encoding
 
-  const HEAD = 17;
+  const HEAD = 18;
   const PER = 7;
   function encode(s: State): Uint8Array {
     const out = new Uint8Array(HEAD + PER * N + 6 + 2 * s.M.length);
-    out.set([s.code, s.rb, s.cr, s.rl, s.rf, s.gl, s.gf, s.cur, s.end, s.done, s.mx, s.qd, s.g, s.fr, s.inf, s.wk | (s.bad << 1), s.imp]);
+    out.set([s.code, s.rb, s.cr, s.rl, s.rf, s.gl, s.gf, s.cur, s.end, s.done, s.mx, s.qd, s.g, s.fr, s.inf, s.wk | (s.bad << 1) | (s.st << 3), s.imp, s.pd]);
     let at = HEAD;
     for (let i = 0; i < N; i++) for (const v of [s.kd[i]!, s.row[i]!, s.br[i]!, s.rg[i]!, s.call[i]!, s.se[i]!, s.gs[i]!]) out[at++] = v;
-    for (let b = 0; b < 2; b++) out[at++] = s.stop[b]! | (s.be[b]! << 1), (out[at++] = s.gb[b]!);
+    for (let b = 0; b < 2; b++) (out[at++] = s.stop[b]! | (s.be[b]! << 1) | (s.al[b]! << 2) | (s.bt[b]! << 3)), (out[at++] = s.gb[b]!);
     out[at++] = s.Q;
     out[at++] = s.I;
     for (const m of s.M) (out[at++] = m >>> 8), (out[at++] = m & 255);
@@ -499,13 +608,15 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     const stop: number[] = [];
     const be: number[] = [];
     const gb: number[] = [];
-    for (let b = 0; b < 2; b++) stop.push(x[at]! & 1), be.push(x[at++]! >>> 1), gb.push(x[at++]!);
+    const al: number[] = [];
+    const bt: number[] = [];
+    for (let b = 0; b < 2; b++) stop.push(x[at]! & 1), be.push((x[at]! >>> 1) & 1), al.push((x[at]! >>> 2) & 1), bt.push(x[at++]! >>> 3), gb.push(x[at++]!);
     const Q = x[at++]!;
     const I = x[at++]!;
     const M: number[] = [];
     for (; at < x.length; at += 2) M.push((x[at]! << 8) | x[at + 1]!);
-    const [code, rb, cr, rl, rf, gl, gf, cur, end, done, mx, qd, g, fr, inf, wkb, imp] = h as [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number];
-    return { code, rb, cr, rl, rf, gl, gf, cur, end, done, mx, qd, g, fr, inf, wk: wkb & 1, bad: wkb >>> 1, imp, kd: per(0), row: per(1), br: per(2), rg: per(3), call: per(4), se: per(5), gs: per(6), stop, be, gb, Q, I, M };
+    const [code, rb, cr, rl, rf, gl, gf, cur, end, done, mx, qd, g, fr, inf, wkb, imp, pd] = h as [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number];
+    return { code, rb, cr, rl, rf, gl, gf, cur, end, done, mx, qd, pd, g, fr, inf, wk: wkb & 1, bad: (wkb >>> 1) & 3, st: wkb >>> 3, imp, kd: per(0), row: per(1), br: per(2), rg: per(3), call: per(4), se: per(5), gs: per(6), stop, be, gb, al, bt, Q, I, M };
   }
 
   const MAX_MSGS = 10;
@@ -515,11 +626,11 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     initial() {
       const kinds = bounds.registrants === 2 ? [[A, 2]] : [[A], [2]];
       return kinds.map((rk) => ({
-        code: 0, rb: 0, cr: 0, rl: 0, rf: 0, gl: 0, gf: 0, cur: 0, end: 0, done: 0, mx: NL, qd: 0, g: 0, fr: 0, inf: 0, wk: 0, imp: 0, bad: 0,
+        code: 0, rb: 0, cr: 0, rl: 0, rf: 0, gl: 0, gf: 0, cur: 0, end: 0, done: 0, mx: NL, qd: 0, pd: 0, g: 0, fr: 0, inf: 0, wk: 0, imp: 0, st: 0, bad: 0,
         kd: [...Array.from({ length: NL }, () => L), ...rk],
         row: shardIdx.map((i) => (i < NL ? i + 1 : 0)),
         br: shardIdx.map(() => 0), rg: shardIdx.map(() => 0), call: shardIdx.map(() => 0), se: shardIdx.map(() => 0), gs: shardIdx.map(() => 0),
-        stop: [0, 0], be: [0, 0], gb: [0, 0], Q: 0, I: 0, M: [],
+        stop: [0, 0], be: [0, 0], gb: [0, 0], al: [0, 0], bt: [1, 1], Q: 0, I: 0, M: [],
       }));
     },
     steps,
@@ -528,12 +639,13 @@ export function dModel(sc: DScenario, bounds: DBounds, bugs: ReadonlySet<DBug> =
     show(s) {
       const sh = shardIdx.map((i) => `${KIND[s.kd[i]!]}${i}{row${s.row[i]} b${s.br[i]} rg${s.rg[i]} call${s.call[i]} e${s.se[i]} gs${s.gs[i]}${s.Q & bit(i) ? " Q" : ""}${s.I & bit(i) ? " I" : ""}}`);
       const ms = s.M.map((m) => `${TYPE[mT(m)]}(${mA(m)},${mB(m)},${mC(m)})`);
-      return `gm{${s.code ? "old" : "new"} rb${s.rb} g${s.g} legacy${s.gl} frozen${s.gf} cur${s.cur} end${s.end} done${s.done} mx${s.mx} q${s.qd} read${s.fr} inf:${PROPOSAL[s.inf]} wk${s.wk} imp${s.imp}${s.bad ? " BAD" : ""}} root{legacy${s.rl} frozen${s.rf}} b{stop${s.stop} e${s.be} held${s.gb}} ${sh.join(" ")} cr${s.cr} M[${ms.join(" ")}]`;
+      return `gm{${s.code ? "old" : "new"} rb${s.rb} g${s.g} legacy${s.gl} frozen${s.gf} cur${s.cur} end${s.end} done${s.done} mx${s.mx} q${s.qd} pending:${s.pd ? proposal(s.pd) : "-"} read${s.fr} inf:${s.inf ? `${proposal((s.inf - 1) & 7)}${(s.inf - 1) & 8 ? "(alarm)" : ""}` : "-"} wk${s.wk} imp${s.imp} start${s.st}${s.bad ? ` BAD${s.bad}` : ""}} root{legacy${s.rl} frozen${s.rf}} b{stop${s.stop} e${s.be} held${s.gb} armed${s.al} booted${s.bt}} ${sh.join(" ")} cr${s.cr} M[${ms.join(" ")}]`;
     },
     invariant(s) {
       if (s.gl > s.rl) return `V2/I11: global:main committed legacy ${s.gl} while the root holds ${s.rl}`;
       if (s.gf && !s.rf) return "DD7/I11: global:main committed the freeze before the root recorded it";
-      if (s.bad) return "EE15/V5: global:main wrote a legacy row once the threshold was reached";
+      if (s.bad & 1) return "EE15/V5: global:main wrote a legacy row once the threshold was reached";
+      if (s.bad & 2) return "V12: a registration was acked without its legacy row (a legacy-only reader that sees the ack misses the row), the freeze neither recorded, in flight nor pending";
       for (let i = 0; i < N; i++) {
         if (s.row[i] && s.row[i]! <= s.cur && !s.br[i] && !(invalid(i) && s.qd)) return `§9.2: the copy cursor passed ${KIND[s.kd[i]!]}${i}'s legacy row, which is in no bucket and not quarantined`;
         if (s.br[i] === 1 && !s.row[i] && !(s.Q & bit(i)) && !(s.I & bit(i)) && !s.stop[i % 2]) return `m5/I15: ${KIND[s.kd[i]!]}${i} is in its bucket but neither in the legacy table nor queued for the mirror`;
