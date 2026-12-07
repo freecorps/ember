@@ -1,6 +1,6 @@
 # Worker-side JWT refresh: a signed refresh grant and an invalidation feed (#217 slice b)
 
-> **Status:** design, not implemented (revision 2). Slice (b) of #217, part of epic #250 (Hyperscale 0). Slice (a) measured today's path (`docs/spikes/remote/auth-r7.md`, PR #286). Slice (c) (sharding the `Auth` DO) is out of scope. Until the slices in §10 land, contracts.md "Auth" describes the code; each slice updates it for what it ships. The public surface (§11) is option C of #217's own proposal, approved by the manager; §13 lists only what changes a PLAN decision. Code is cited at `origin/main` a5841121; `BA:` is `better-auth@1.7.28/dist/`.
+> **Status:** design, not implemented (revision 2). Slice (b) of #217, part of epic #250 (Hyperscale 0). Slice (a) measured today's path (`docs/spikes/remote/auth-r7.md`, PR #286). Slice (c) (sharding the `Auth` DO) is out of scope. Until the slices in §10 land, contracts.md "Auth" describes the code; each slice updates it for what it ships. The public surface (§11) is option C of #217's own proposal, approved by the manager; §13 lists only what changes a PLAN decision. Review round 1 and how each finding was resolved: [Appendix A](#appendix-a-review-resolutions). Code is cited at `origin/main` a5841121; `BA:` is `better-auth@1.7.28/dist/`.
 
 **Goal.** A signed-in client refreshes its 5-minute JWT without a call to the single `Auth` DO in steady state, so refresh throughput scales with Worker isolates (33,000/s for 10M clients) instead of stopping at ≈ 390/s. Revocation stays bounded and stated; `sensitive` stays exact; no routine event sends the fleet back to the DO at once (D-b9).
 
@@ -464,3 +464,57 @@ Only what changes a PLAN decision:
 
 Follow-ups, not in these slices: verifiers consulting `k:` rows for emergency-rotated `kid`s (bound B instead of ≤ 15 min); `/get-session` returning a grant and its `set-auth-jwt` from the Worker (`auth.ts:268`); the lighter re-grant RPC of §6.3; numeric `jwtTtl` in `"do"` mode (§2.6); #243 (pre-warm on "refresh (JWT mint)") moves to the Worker minter, and #235's auth commands write through the adapter, so the triggers cover them.
 
+## Appendix A: review resolutions
+
+### Round 1
+
+Manager decisions D-b6–D-b9 plus reviews A and B of revision 1 (8def85ca). Section numbers refer to revision 2; B's nits are numbered n1–n6 in the order of its list.
+
+| ID | Defect | Resolution | Sections |
+|---|---|---|---|
+| A-B1 | Grants keyed on the env secret: a leaked secret mints JWTs for anyone, and generation 0 is never removed | D-b6: random grant key in the DO, wrapped at rest like the JWKs, sent with `signingKey()`, own `kid`, replaced by `--emergency`; threat model restated | §0, §2.1, §4.1, §4.3, §4.5 |
+| A-M1 | `th` hashed from the request's bearer while Better Auth may use the cookie: XSS binds the victim's session to a known string | The DO builds the grant from the session row Better Auth loaded; check 1 follows the bearer plugin's precedence; b2 test | §2.2, §2.3, §4.5, §9 |
+| A-M2 | Mode off or divergence: Workers keep minting with no tracking | D-b8: DO authority, epoch deleted with the triggers, `RefreshDisabled` → fallback; proof; I12; bugs 13–14 | §3.2, §6.1, §6.2, §7, §8 |
+| A-M3 | Safe head with a fresh `at` breaks the bound under interleaving | D-b7: safe point's time is when the head became safe; probe shipped as a regression test; proof for both cases; bug 17 | §0, §3.2, §3.5, §5, §8, §9 |
+| A-M4 | Invariants over feed rows: bugs 11–12 cannot fail | Invariants restated over the model's state; I12–I14 added | §7, §8 |
+| A-M5 | Key cache ignores `floor`: a leaked key is used for K after a mass revocation | `key.seq ≥ P.floor` required, refetch otherwise; bug 19 | §4.2, §8 |
+| A-M6 | Routine deploys and mass invalidations stampede the DO | D-b9: epoch only on a real gap, separate feed check, spill, herd table with loads | §3.2, §3.3, §6.3 |
+| A-M7 | Refresh after a live session's revocation is backdated and refused | `authExpired.revoked` → `fetchToken({ fresh })` → `x-ember-grant: none` → DO path; retry once; I14, bug 20 | §5.1, §7, §8, §11 |
+| A-m1 | Dev claims check flags legitimate changes | The DO runs the comparison over its own feed up to `h0` | §2.5 |
+| A-m2 | Expiry not exact (Worker clock) | Check 5 uses `now + S`; I4 against the DO's `expiresAt` | §2.3, §3.5, §7 |
+| A-m3 | `AuthSigningKey` has no epoch | `ep` added | §4.1, §11 |
+| A-m4 | `max(seq)` can go backwards after a prune | Head from `sqlite_sequence` | §3.2 |
+| A-m5 | Skipped `/token` hooks are a contract | Contract item and boot warning | §2.6 |
+| A-m6 | Claims from the organization row stale for 24 h | Rejected: `claims` receives only `{ session, user }` (`define.ts:21-29`), so an org read needs I/O, the "anything else" class that `reconfirmAfter` bounds; no member or org trigger | §2.6, §3.1 |
+| A-m7 | Colo cache has no coalescing | D-b9: jittered thresholds, read-before-fetch, recomputed load, #283 rule | §3.4, §12 |
+| A-n1 | Expiry comparison depends on the date format | `julianday` | §3.1 |
+| A-n2 | Registered claims stripped from the grant only | Dropped in `definePayload` for both paths | §2.6, §4.4 |
+| A-n3 | CORS wording; `adminRevoke` citation | Fixed | §2.4, §3.1 |
+| B-B1 | Safe head paired with a fresh `at` | As A-M3 (D-b7) | §3.2, §3.5 |
+| B-B2 | Mode off or rollback leaves a feed recording nothing | As A-M2 (D-b8) | §3.2, §6.2 |
+| B-M1 | Any trigger re-creation bumps the epoch; herd at scale | As A-M6 (D-b9); real-gap recovery stated (≈ 7.1 h at 10M) with admission and jittered 503 | §2.3, §3.2, §6.3 |
+| B-M2 | Colo tier stampedes | As A-m7 (D-b9) | §3.4, §12 |
+| B-M3 | `session_data` no longer renewed | b4 sends cookie-cache clients to the DO (today's cost); b5 re-issues `session_data` bound by `cd`; costs both ways | §2.4, §10 |
+| B-M4 | `updateAge: 0` signs active users out | `slide` = 0 only for the never-slide cases; otherwise due at once | §2.2, §6.4, §9 |
+| B-M5 | No read-your-writes for own claim changes; stuck re-auth | `x-ember-grant-reset` on own writes; SDKs drop grant and JWT; `fresh` after `authExpired.revoked` | §5.1 |
+| B-M6 | Grant not bound to the session the DO used; api-key | As A-M1; no grant with the api-key header or a non-session token | §2.2, §2.3 |
+| B-M7 | Snapshot assembly across pages unspecified | Composition rule: closed copies below the newest page; bug 18 | §3.3, §8 |
+| B-m1 | Registered claims: Worker and DO tokens diverge | As A-n2 | §2.6 |
+| B-m2 | Numeric `jwtTtl` is an absolute `exp` | One `Duration` type (string or seconds); numeric `jwtTtl` refused in `worker` mode | §2.6, §11 |
+| B-m3 | No lower bound tying `jwtTtl` to B | `jwtTtl ≥ 4 · (A + S + 1 s)`; "+ 1 s" stated | §2.6, §5 |
+| B-m4 | Slide columns and member rows in the claims contract | Contract excludes `expiresAt`/`updatedAt`; member triggers dropped | §0, §2.6, §3.1 |
+| B-m4b | `/token` hooks skipped | As A-m5 | §2.6 |
+| B-m5 | `x-ember-grant` breaks cross-origin preflight | Sent same-origin by default, opt-in otherwise, retry without it once | §2.4, §11 |
+| B-m6 | Grant cookie attributes; not cleared at sign-out | Mirrors the session cookie; expired with it | §2.4 |
+| B-m7 | RN `TokenStore` holds one string | Separate `GrantStore`, memory by default | §11 |
+| B-m8 | Writer table errors; sizing ignores sign-in user writes | Rows corrected; user trigger ignores `updatedAt`-only writes; sizing redone | §3.1, §3.3 |
+| B-m9 | The Auth DO's alarm belongs to the outbox | Age prune runs in `invalidations()`; the cap is a trigger | §3.3 |
+| B-m10 | `signingKey()` is not "exactly" `api("signJWT")`; satellites | Restated; emergency rotation ships in b3, before the mode; satellites `jwtTtl + B` | §4.5, §6.4, §10 |
+| B-m11 | Page MACs carry no secret generation | Moot under D-b6: pages carry the grant key's `kid` | §2.1, §3.3 |
+| B-n1 | I11 contradicts I1 | I11 qualified | §7 |
+| B-n2 | "Expiry is exact" | As A-m2 | §3.5 |
+| B-n3 | "Holds nothing the JWT does not" | Restated | §2.1 |
+| B-n4 | Colo grant cost for older SDKs | Restated | §6.4 |
+| B-n5 | Citations (`sign.mjs`, `apiKeyById`) | Fixed | §2.2, §4.1 |
+| B-n6 | `sameStaticSettings` vs "absent = do" | The Worker path needs `worker` in the static settings; the DO decides the rest | §6.1, §10, §11 |
+| Slicing | b3 not releasable; emergency rotation late; b3 over budget | Re-cut into b1–b6; emergency rotation and client liveness (b3) before the mode (b4); cookie transport split out (b5) | §10 |
