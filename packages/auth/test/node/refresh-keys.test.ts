@@ -28,6 +28,7 @@ import {
   drainJwks,
   JWKS_BATCH,
   JWKS_ROWID_META,
+  JWKS_SIGNED_META,
   jwksBootWarnings,
   jwksGraceMs,
   jwksReadLimit,
@@ -1086,21 +1087,63 @@ describe("#298: more than 100 jwks rows", () => {
         },
       };
       expect(pass(d, failing).error).toBe("injected");
+      // The key this version signs with meanwhile: the rollback's last mint, which the rotation records.
+      const k = newestLiveJwk(d.store.sql, d.n!)!.id;
       await d.rotate();
       expect(mark(d)).toBe(markBefore);
       const signing = newestLiveJwk(d.store.sql, d.n!)!.id;
       expect(signing).toBe(String(maxRowid(d)));
       const r = pass(d);
-      expect(r.recovered).toEqual({ kept: 101, unpublished: 6, overLimit: true });
+      // The rollback's 100 published rows, the new signing key, and k; k and the new key are past the 100 rows a
+      // rollback reads, so no expired key is dropped (the boot warns).
+      expect(r.recovered).toEqual({ kept: 102, unpublished: 5 });
+      expect(r.serialRollbackUnsafe).toBe(100);
       const kids = kidsOf(await d.jwks());
-      expect(kids.sort()).toEqual([signing, ...stay].sort());
-      expect(kids.filter((k) => gone.includes(k))).toEqual([]);
+      expect(kids.sort()).toEqual([signing, k, ...stay].sort());
+      expect(kids.filter((x) => gone.includes(x))).toEqual([k]);
+    });
+
+    it("a key this version mints while a rollback's rows wait above the mark is recorded at its mint: kept by the next recovery even when no rotation retired it", async () => {
+      const d = authDO({ secrets: rotated(1), serial: true });
+      const bearer = await d.signUp("serial-signed@example.com", "Serial");
+      for (let i = 0; i < 3; i++) await d.rotate();
+      expect(pass(d).error).toBeUndefined();
+      const old = before298(d);
+      for (let i = 0; i < 100; i++) await old.rotate();
+      for (let i = 0; i < 2; i++) await old.token(bearer);
+      const failing: SqlLike = {
+        exec: (q, ...p) => {
+          if (q.startsWith("ALTER TABLE")) throw new Error("injected");
+          return d.store.sql.exec(q, ...p);
+        },
+      };
+      expect(pass(d, failing).error).toBe("injected");
+      await d.rotate();
+      const a = newestLiveJwk(d.store.sql, d.n!)!.id;
+      const token = await d.token(bearer);
+      expect(decodeProtectedHeader(token).kid).toBe(a);
+      // A second mint racing a: a is no longer live, and no rotation retired it (here: its expiry set, then a mint).
+      expire(d, [a], 0);
+      await d.signJWT();
+      const b = newestLiveJwk(d.store.sql, d.n!)!.id;
+      expect(b).not.toBe(a);
+      expect(pass(d).error).toBeUndefined();
+      const jwks = await d.jwks();
+      expect(kidsOf(jwks)).toEqual(expect.arrayContaining([a, b]));
+      await expect(jwtVerify(token, createLocalJWKSet(jwks))).resolves.toBeTruthy();
     });
 
     it("the recovery deletes the oldest retired key once every token it signed has expired (expiresAt + JWT lifetime + 60 s, to the millisecond), so a rollback signs with the signing key", async () => {
       const { d, bearer, old, signing, oldest, at } = await outage();
+      const before = ids(d);
       const r = pass(d, d.store.sql, { now: at });
       expect(r.recovered).toEqual({ kept: 100, unpublished: 2, dropped: oldest });
+      // Every row is counted once: kept, moved out unpublished, or the one dropped (which was copied, then deleted).
+      const after = ids(d);
+      const movedOut = before.filter((id) => !after.includes(id) && id !== oldest);
+      expect(movedOut).toEqual(before.slice(old.limit, old.limit + 2));
+      expect(r.recovered!.unpublished).toBe(movedOut.length);
+      expect(before.length).toBe(r.recovered!.kept + r.recovered!.unpublished + 1);
       expect(r.serialRollbackUnsafe).toBe(100);
       expect(jwksBootWarnings(r)).toEqual([
         `ember: auth jwks recovered (#298): kept 100 keys (the signing key and the ones /jwks published); 2 keys no verifier ever had are deleted in batches of ${JWKS_BATCH}`,
@@ -1390,6 +1433,71 @@ describe("#298: more than 100 jwks rows", () => {
   /** Every row's id, with what a rolled-back version left: the kids that must stay published and the ones that must go. */
   const liveIds = (d: DO) => live(d).map((r) => String(r.id));
 
+  const failAlter = (d: DO): SqlLike => ({
+    exec: (q, ...p) => {
+      if (q.startsWith("ALTER TABLE")) throw new Error("injected");
+      return d.store.sql.exec(q, ...p);
+    },
+  });
+
+  it("re-check 3 PROBE3: after a failed boot pass this version signs with the rollback's newest key; a rotation, then a completed boot: that key stays published, and its token verifies", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const bearer = await d.signUp("p3@example.com", "P3");
+    for (let i = 0; i < 3; i++) await d.rotate();
+    expect(pass(d).error).toBeUndefined();
+    const old = before298(d);
+    for (let i = 0; i < 100; i++) await old.rotate();
+    for (let i = 0; i < 3; i++) await old.token(bearer);
+    expect(old.truncated()).toBeGreaterThan(0);
+    const minted = ids(d).slice(100);
+    expect(pass(d, failAlter(d)).error).toBe("injected");
+    const k = newestLiveJwk(d.store.sql, d.n!)!.id;
+    expect(minted).toContain(k);
+    const token = await d.token(bearer);
+    expect(decodeProtectedHeader(token).kid).toBe(k);
+    expect(kidsOf(await d.jwks())).toContain(k);
+    await d.rotate();
+    expect(JSON.parse(String(d.store.sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, JWKS_SIGNED_META).toArray()[0]?.value))).toEqual([k]);
+    const r = pass(d);
+    expect(r.error).toBeUndefined();
+    expect(r.recovered).toEqual({ kept: 102, unpublished: 5 });
+    const jwks = await d.jwks();
+    expect(kidsOf(jwks)).toContain(k);
+    expect(kidsOf(jwks).filter((x) => minted.includes(x))).toEqual([k]);
+    await expect(jwtVerify(token, createLocalJWKSet(jwks))).resolves.toBeTruthy();
+    // The completed pass clears the record.
+    expect(d.store.sql.exec(`SELECT 1 FROM "_ember_auth_meta" WHERE "key" = ?`, JWKS_SIGNED_META).toArray()).toEqual([]);
+  }, 60_000);
+
+  it('re-check 3 PROBE4 (generateId "serial"): after a failed boot pass, two rotations by this version and a token signed with the first new key: both its keys stay published, and the token verifies', async () => {
+    const d = authDO({ secrets: rotated(1), serial: true });
+    const bearer = await d.signUp("p4@example.com", "P4");
+    for (let i = 0; i < 3; i++) await d.rotate();
+    expect(pass(d).error).toBeUndefined();
+    const old = before298(d);
+    for (let i = 0; i < 100; i++) await old.rotate();
+    for (let i = 0; i < 3; i++) await old.token(bearer);
+    expect(old.truncated()).toBeGreaterThan(0);
+    const before = ids(d);
+    expect(pass(d, failAlter(d)).error).toBe("injected");
+    await d.rotate();
+    const a = newestLiveJwk(d.store.sql, d.n!)!.id;
+    expect(before).not.toContain(a);
+    const token = await d.token(bearer);
+    expect(decodeProtectedHeader(token).kid).toBe(a);
+    await d.rotate();
+    const b = newestLiveJwk(d.store.sql, d.n!)!.id;
+    const r = pass(d);
+    expect(r.error).toBeUndefined();
+    expect(r.recovered).toBeDefined();
+    const jwks = await d.jwks();
+    expect(kidsOf(jwks)).toEqual(expect.arrayContaining([a, b]));
+    await expect(jwtVerify(token, createLocalJWKSet(jwks))).resolves.toBeTruthy();
+    // The rollback's keys that no verifier had are gone (its newest, which this version signed with, stays).
+    const k = before.at(-1)!;
+    expect(kidsOf(jwks).filter((x) => before.slice(100).includes(x))).toEqual([k]);
+  }, 60_000);
+
   it("re-check 2 PROBE1: a rollback while the first recovery's table still drains, then a roll-forward and a rotation: the roll-forward's boot moves the rollback's keys out at once", async () => {
     const d = authDO({ secrets: rotated(1) });
     const bearer = await d.signUp("probe1@example.com", "P1");
@@ -1452,13 +1560,19 @@ describe("#298: more than 100 jwks rows", () => {
     expect(pass(d, failing).error).toBe("injected");
     expect(mark(d)).toBeUndefined();
     expect(rows(d)).toHaveLength(5_102);
+    // Meanwhile this version signs with the newest live key, the rollback's last mint: a token it signed stays valid.
+    const k = newestLiveJwk(d.store.sql, d.n!)!.id;
+    const token = await d.token(bearer);
+    expect(decodeProtectedHeader(token).kid).toBe(k);
     await d.rotate();
     expect(mark(d)).toBeUndefined();
     const signing = newestLiveJwk(d.store.sql, d.n!)!.id;
     const r = pass(d);
-    expect(r.recovered).toEqual({ kept: 101, unpublished: 5_002 });
+    // Kept: the new signing key, the 100 published keys, and the key this version signed with in between.
+    expect(r.recovered).toEqual({ kept: 102, unpublished: 5_001 });
     const kids = kidsOf(await d.jwks());
-    expect(kids.sort()).toEqual([signing, ...published].sort());
+    expect(kids.sort()).toEqual([signing, k, ...published].sort());
+    await expect(jwtVerify(token, createLocalJWKSet(await d.jwks()))).resolves.toBeTruthy();
     expect(await agree(d, bearer)).toBe(signing);
     await rollbackSigns(d, bearer, signing);
   }, 60_000);
@@ -1509,7 +1623,9 @@ describe("#298: more than 100 jwks rows", () => {
           },
         };
         expect(pass(d, failing).error, at).toBe(`injected failure of statement ${k}`);
-        // `ember keys rotate`, then the next boot (`maintainJwks` never throws; the Auth DO logs the error).
+        // This version signs (a token still valid after the boot), then `ember keys rotate`, then the next boot
+        // (`maintainJwks` never throws; the Auth DO logs the error).
+        const token = await d.token(bearer);
         await d.rotate();
         const rotated = newestLiveJwk(d.store.sql, d.n!)!.id;
         expect(pass(d).error, at).toBeUndefined();
@@ -1519,11 +1635,14 @@ describe("#298: more than 100 jwks rows", () => {
           at,
         ).toEqual([]);
         expect(kids, at).toContain(rotated);
-        // At most one key of the rollback's stays: the one a recovery that completed before the failure (in the pass's
-        // drain) kept as the signing key then, now retired.
+        // At most one key of the rollback's stays: its newest, which this version signed with, kept either by a recovery
+        // that completed before the failure (in the pass's drain) as the signing key then, or recorded by the rotation
+        // as the key it retired (`JWKS_SIGNED_META`); now retired.
         expect(kids.filter((x) => gone.includes(x)).length, at).toBeLessThanOrEqual(1);
         expect(kids.length, at).toBeLessThanOrEqual(stay.length + 2);
         expect(liveIds(d), at).toEqual([rotated]);
+        expect(kids, at).toContain(decodeProtectedHeader(token).kid);
+        await expect(jwtVerify(token, createLocalJWKSet(await d.jwks())), at).resolves.toBeTruthy();
         d.store.db.exec(`ROLLBACK TO each_round`);
         d.store.db.exec(`RELEASE each_round`);
       }
@@ -1562,7 +1681,7 @@ describe("#298: more than 100 jwks rows", () => {
     expect(kidsOf(await d.jwks()).sort()).toEqual([signing, ...accounted].sort());
   }, 60_000);
 
-  it("a view built on a view of jwks (and a trigger reading it): the recovery drops and creates them again, in order, and completes", async () => {
+  it("a view built on a view of jwks (and a trigger reading it): the recovery drops and creates them again, in their creation order, and completes", async () => {
     const d = authDO({ secrets: rotated(1) });
     const bearer = await d.signUp("views@example.com", "Views");
     const old = before298(d);
@@ -1574,10 +1693,16 @@ describe("#298: more than 100 jwks rows", () => {
       CREATE VIEW "v2" AS SELECT "id" FROM "v1" WHERE "expiresAt" IS NULL;
       CREATE VIEW "v3" AS SELECT COUNT(*) AS n FROM "v2";
       CREATE TRIGGER "audit_count" AFTER INSERT ON "audit" BEGIN INSERT INTO "audit" SELECT 'n:' || n FROM "v3" WHERE new."k" = 'ping'; END;
+      CREATE INDEX "a_jwks_created" ON "jwks" ("createdAt");
+      CREATE VIEW "b_on_v3" AS SELECT n FROM "v3";
     `);
-    const objects = () => d.store.sql.exec(`SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name IN ('v1', 'v2', 'v3', 'audit_count') ORDER BY name`).toArray();
+    // In creation order (sqlite_master's rowid), which neither name order nor type order gives: the index and the last
+    // view come after the trigger.
+    const names = ["v1", "v2", "v3", "audit_count", "a_jwks_created", "b_on_v3"];
+    const objects = () =>
+      d.store.sql.exec(`SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name IN (${names.map(() => "?").join(", ")}) ORDER BY rowid`, ...names).toArray();
     const before = objects();
-    expect(before).toHaveLength(4);
+    expect(before.map((o) => o.name)).toEqual(names);
     // What a dependency left behind would do: SQLite refuses the rename.
     d.store.db.exec(`SAVEPOINT probe`);
     d.store.db.exec(`DROP VIEW "v1"`);
@@ -1592,6 +1717,36 @@ describe("#298: more than 100 jwks rows", () => {
     expect(d.store.sql.exec(`SELECT "id" FROM "v2"`).toArray()).toEqual([{ id: signing }]);
     d.store.sql.exec(`INSERT INTO "audit" VALUES ('ping')`);
     expect(d.store.sql.exec(`SELECT "k" FROM "audit" ORDER BY rowid`).toArray()).toEqual([{ k: "ping" }, { k: "n:1" }]);
+  }, 60_000);
+
+  it("dependents are matched as identifiers: a view named v takes along only what names it; objects whose names or strings contain v, and _cf_ objects, are never touched", async () => {
+    const d = authDO({ secrets: rotated(1) });
+    const bearer = await d.signUp("ident@example.com", "Ident");
+    const old = before298(d);
+    for (let i = 0; i < 101; i++) await old.rotate();
+    for (let i = 0; i < 3; i++) await old.token(bearer);
+    d.store.db.exec(`
+      CREATE TABLE "audit" ("k" TEXT, "vv" TEXT);
+      CREATE VIEW v AS SELECT id FROM jwks;
+      CREATE TRIGGER "audit_reads_v" AFTER INSERT ON "audit" WHEN new."k" = 'count' BEGIN INSERT INTO "audit" ("k") SELECT 'n:' || COUNT(*) FROM v; END;
+      CREATE VIEW "overview" AS SELECT "k", "vv" FROM "audit";
+      CREATE TRIGGER "audit_v" AFTER INSERT ON "audit" WHEN new."k" = 'v' BEGIN INSERT INTO "audit" ("k") VALUES ('saw v'); END;
+      CREATE INDEX "idx_v" ON "audit" ("vv");
+      CREATE VIEW "_cf_jwks_view" AS SELECT "id" FROM "jwks";
+    `);
+    const at = () => Object.fromEntries(d.store.sql.exec(`SELECT name, rowid AS r FROM sqlite_master WHERE name IN ('v', 'audit_reads_v', 'overview', 'audit_v', 'idx_v', '_cf_jwks_view')`).toArray().map((x) => [x.name, x.r]));
+    const before = at();
+    const statements: string[] = [];
+    const r = pass(d, { exec: (q, ...p) => (statements.push(q), d.store.sql.exec(q, ...p)) });
+    expect(r.error).toBeUndefined();
+    expect(r.recovered).toEqual({ kept: 101, unpublished: 3 });
+    // Only v, and the trigger that reads it, are dropped and created again.
+    expect(statements.filter((q) => q.startsWith("DROP ") && !q.startsWith("DROP TABLE"))).toEqual(['DROP TRIGGER IF EXISTS "audit_reads_v"', 'DROP VIEW IF EXISTS "v"']);
+    const after = at();
+    for (const name of ["overview", "audit_v", "idx_v", "_cf_jwks_view"]) expect(after[name], name).toBe(before[name]);
+    for (const name of ["v", "audit_reads_v"]) expect(after[name], name).not.toBe(before[name]);
+    d.store.sql.exec(`INSERT INTO "audit" ("k") VALUES ('count')`);
+    expect(d.store.sql.exec(`SELECT "k" FROM "audit" ORDER BY rowid`).toArray()).toEqual([{ k: "count" }, { k: "n:101" }]);
   }, 60_000);
 
   it("missingKids names the published kids an answer lacks; newestFirst orders a set live first, then newest, and says so", async () => {
