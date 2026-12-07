@@ -169,16 +169,15 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     if (names.includes("EMBER_AUTH_JWKS")) {
       // The Worker verifies first with the JWKS embedded at deploy: the Auth DO's set, so the new kid needs no DO round trip.
       // Only the newest keys that fit in a secret (5 KB): the Worker verifies the others through the Auth DO.
-      const fit = Array.isArray(body.keys) && body.keys.length ? embeddedJwks(body.keys as Array<Record<string, unknown>>, body.order === "newest-first") : null;
+      const fit = Array.isArray(body.keys) && body.keys.length ? embeddedJwks({ keys: body.keys as Array<Record<string, unknown>>, order: body.order }) : null;
       if (fit?.text) {
         await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", fit.text);
         jwksSecret = true;
         log(`  jwt: EMBER_AUTH_JWKS refreshed from the Auth DO (${fit.kept} keys)`);
-        const note = embeddedJwksNote(fit);
-        if (note) log(`  warning: ${note}`);
-      } else if (fit) {
-        log("  warning: no key of the rotation's answer fits in a secret (5 KB): EMBER_AUTH_JWKS not refreshed; the Worker verifies through the Auth DO");
-      } else {
+      }
+      const note = fit && embeddedJwksNote(fit);
+      if (note) log(`  warning: ${note}`);
+      if (!fit) {
         log("  warning: this runtime's rotation answer carries no keys (an older @freecorps/ember-runtime): EMBER_AUTH_JWKS not refreshed; the Worker verifies the new key through the Auth DO");
       }
     }

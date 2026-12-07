@@ -739,20 +739,17 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         case "auth-jwks": {
           const fetched = await fetchJwks(`${authUrl}/api/auth/jwks`, opts.fetch ?? fetch, opts.jwksTimeoutMs ?? 90_000, opts.sleep);
           // Only the newest keys that fit in a secret (5 KB): the Worker verifies the others through the Auth DO.
-          const fit = fetched ? embeddedJwks(fetched.body.keys, fetched.newestFirst) : null;
+          // The set says its order (`order: "newest-first"`, from the Auth DO that ordered it) or is read order-agnostically.
+          const fit = fetched ? embeddedJwks(fetched) : null;
+          const note = fit && embeddedJwksNote(fit);
           if (!fit?.text) {
             jwks = "failed";
-            log(
-              fit
-                ? `  warning: no key of ${authUrl}/api/auth/jwks fits in a secret (5 KB); EMBER_AUTH_JWKS not set (verify falls back to the Auth DO)`
-                : `  warning: ${authUrl}/api/auth/jwks did not answer; EMBER_AUTH_JWKS not set (the next deploy retries; verify falls back to the Auth DO)`,
-            );
+            log(fit ? `  warning: ${note}` : `  warning: ${authUrl}/api/auth/jwks did not answer; EMBER_AUTH_JWKS not set (the next deploy retries; verify falls back to the Auth DO)`);
             break;
           }
           await client.call(step.method, step.path, { name: "EMBER_AUTH_JWKS", text: fit.text, type: "secret_text" });
           jwks = "embedded";
           log(`  auth: embedded the JWKS (${fit.kept} key${fit.kept === 1 ? "" : "s"}) as EMBER_AUTH_JWKS`);
-          const note = embeddedJwksNote(fit);
           if (note) log(`  warning: ${note}`);
           break;
         }
@@ -880,10 +877,8 @@ async function fetchJwks(url: string, fetchImpl: typeof fetch, timeoutMs: number
     try {
       const res = await fetchImpl(url, { headers: { accept: "application/json" } });
       if (res.ok) {
-        const body = (await res.json()) as { keys?: unknown };
-        // The Worker marks a set answered from the Auth DO's, whose keys come newest first (#298, `JWKS_ORDER_HEADER`).
-        const newestFirst = res.headers.get("x-ember-jwks-order") === "newest-first";
-        if (Array.isArray(body?.keys) && body.keys.length) return { body: body as { keys: Array<Record<string, unknown>> }, newestFirst };
+        const body = (await res.json()) as { keys?: unknown; order?: unknown };
+        if (Array.isArray(body?.keys) && body.keys.length) return { keys: body.keys as Array<Record<string, unknown>>, order: body.order };
       }
     } catch {
       // not reachable yet
