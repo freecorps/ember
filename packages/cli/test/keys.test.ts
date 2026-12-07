@@ -153,7 +153,9 @@ describe("key rotation by secret generation", () => {
     const d = deployment({ names: R123, stale: 100 });
     const err = await d.rotate().then(() => null, (e: Error) => e);
     expect(err?.message).toMatch(/has not confirmed generation 3 \(its key material is wrapped under generation 2\); EMBER_AUTH_SECRET_R3 is bound and signs; kept EMBER_AUTH_SECRET_R1\./);
-    expect(err?.message).toMatch(/delete EMBER_AUTH_SECRET_R1 by hand/);
+    // No by-hand deletion (`ember env rm` refuses EMBER_* names): they stay bound until the next confirmed rotation.
+    expect(err?.message).toMatch(/EMBER_AUTH_SECRET_R1 stays bound: that is safe \(older generations only decrypt; EMBER_AUTH_SECRET_R3 signs\), and the next --auth-secret rotation that is confirmed deletes it \(read #299 first/);
+    expect(err?.message).not.toMatch(/env rm|by hand/);
     expect(err?.message).toMatch(/Do not run --auth-secret again/);
     expect(err?.message).not.toMatch(/run the rotation again/);
     expect(d.log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
@@ -172,6 +174,7 @@ describe("key rotation by secret generation", () => {
     const d = deployment({ names: ["EMBER_AUTH_SECRET"], confirms: false });
     const err = await d.rotate().then(() => null, (e: Error) => e);
     expect(err?.message).toMatch(/no older generation was due for deletion/);
+    expect(err?.message).not.toMatch(/stays? bound/);
     expect(err?.message).not.toMatch(/kept :|kept\s*\./);
   });
 
@@ -225,7 +228,8 @@ describe("key rotation by secret generation", () => {
     const d = deployment({ names: R123, answers: Array(20).fill("lost") });
     const err = await d.rotate().then(() => null, (e: Error) => e);
     expect(err?.message).toMatch(/the rotation did not answer \(no answer \(fetch failed: socket hang up\)\); it may have committed; EMBER_AUTH_JWKS refreshed\. EMBER_AUTH_SECRET_R3 is bound and signs; kept EMBER_AUTH_SECRET_R1\./);
-    expect(err?.message).toMatch(/run `ember keys status` until it names generation 3/);
+    expect(err?.message).toMatch(/check `ember keys status`: it should name generation 3/);
+    expect(err?.message).toMatch(/EMBER_AUTH_SECRET_R1 stays bound/);
     expect(err?.message).toMatch(/Do not run --auth-secret again/);
     expect(d.log.filter((l) => l === "rotate")).toHaveLength(20);
     expect(d.log.filter((l) => l.startsWith("DELETE"))).toEqual([]);
@@ -319,5 +323,12 @@ describe("ember keys status (command)", () => {
       if (saved.account !== undefined) process.env.CLOUDFLARE_ACCOUNT_ID = saved.account;
       cleanup(project);
     }
+  });
+});
+
+describe("the stop messages' deletion path", () => {
+  it("names no command that cannot delete an EMBER_* generation: ember env rm refuses managed names", async () => {
+    const { envRm } = await import("../src/env.ts");
+    await expect(envRm({} as never, "EMBER_AUTH_SECRET_R1")).rejects.toThrow(/EMBER_\* names are managed by ember/);
   });
 });

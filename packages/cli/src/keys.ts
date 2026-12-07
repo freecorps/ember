@@ -210,9 +210,13 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     log(`  auth-secret: ${plan.next} signs from now on; cookie sessions signed before are invalid`);
     const gen = Number(plan.next.slice("EMBER_AUTH_SECRET_R".length));
     const kept = plan.remove.length ? `kept ${plan.remove.join(", ")}` : "no older generation was due for deletion";
-    const byHand = plan.remove.length ? `, then delete ${plan.remove.join(", ")} by hand (\`ember env rm\`)` : "";
+    // No command deletes an EMBER_* secret by hand (`ember env rm` refuses managed names): the older generations stay
+    // bound, which is safe (they only decrypt; the new one signs), until the next confirmed rotation deletes them.
+    const leftBound = plan.remove.length
+      ? ` ${plan.remove.join(", ")} stay${plan.remove.length === 1 ? "s" : ""} bound: that is safe (older generations only decrypt; ${plan.next} signs), and the next --auth-secret rotation that is confirmed deletes ${plan.remove.length === 1 ? "it" : "them"} (read #299 first: other encrypted data may still need them).`
+      : "";
     // Do not repeat the rotation: a second --auth-secret adds another generation and signs everyone out again.
-    const next = `Wait for the new version to serve, run \`ember keys status\` until it names generation ${gen} with the grant key not unreadable${byHand}. Do not run --auth-secret again for this: it would sign everyone out again`;
+    const next = `Wait for the new version to serve and check \`ember keys status\`: it should name generation ${gen} with the grant key not unreadable.${leftBound} Do not run --auth-secret again to finish this one: it would sign everyone out again`;
     // Let the new version (with the new secret) take traffic before minting the key that must be encrypted with it.
     await sleep(8000);
     // A JWT key encrypted with the new secret (the old ones are retired, still published for verification).
