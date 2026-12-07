@@ -7,7 +7,9 @@
 // verifying what was signed before — download URLs live ≤ TTL + 5 min, cookies until the next rotation).
 //
 //   --jwt          new JWT signing key (Auth DO); old keys stay in /api/auth/jwks for Better Auth's grace period (30 d),
-//                  so tokens already issued (5 min TTL) keep verifying; EMBER_AUTH_JWKS is refreshed. No sign-out.
+//                  so tokens already issued (5 min TTL) keep verifying; EMBER_AUTH_JWKS is refreshed from the Auth
+//                  DO's answer. No sign-out. Every call of a run carries one rotation id: the Auth DO applies it once
+//                  and answers a retry with the recorded answer, so a run mints at most one key.
 //   --files        new EMBER_STORAGE_SECRET generation (proxy-mode download URLs). No downtime.
 //   --auth-secret  new EMBER_AUTH_SECRET generation + a JWT key minted under it. Signs everybody out of cookie
 //                  sessions (they are signed with the old secret); generation 0 stays bound as Better Auth's legacy
@@ -103,86 +105,64 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   }
   let names = await secretNames(o.client, o.worker);
 
-  /** The kids `/api/auth/jwks` publishes, or null when it cannot be read. */
-  const publishedKids = async (): Promise<Set<string> | null> => {
-    try {
-      const r = await f(apiUrl(o.url, "/api/auth/jwks"), { headers: { accept: "application/json" } });
-      if (!r.ok) return null;
-      const jwks = (await r.json()) as { keys?: Array<{ kid?: unknown }> };
-      return Array.isArray(jwks.keys) ? new Set(jwks.keys.map((k) => String(k.kid))) : null;
-    } catch {
-      return null;
-    }
-  };
-
-  /** Copies `/api/auth/jwks` into `EMBER_AUTH_JWKS` (when the Worker embeds it): the new kid needs no DO round trip. */
-  const refreshJwks = async (): Promise<boolean> => {
-    if (!names.includes("EMBER_AUTH_JWKS")) return false;
-    const r = await f(apiUrl(o.url, "/api/auth/jwks"), { headers: { accept: "application/json" } });
-    // The key is already rotated: say why the embedded JWKS could not be refreshed (re-run deploy to refresh it).
-    if (!r.ok) throw new Error(`keys rotate: the new key is live but GET /api/auth/jwks failed (HTTP ${r.status}): EMBER_AUTH_JWKS not refreshed`);
-    const jwks = (await r.json()) as { keys?: unknown[] };
-    if (!Array.isArray(jwks.keys) || !jwks.keys.length) throw new Error("keys rotate: /api/auth/jwks returned no keys");
-    await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", JSON.stringify(jwks));
-    log(`  jwt: EMBER_AUTH_JWKS refreshed (${jwks.keys.length} keys)`);
-    return true;
-  };
+  // One id for every rotation call of this run: the Auth DO applies an id once and answers its recorded answer to a
+  // retry (docs/design/auth-refresh.md §4.3), so a call that committed without answering is never minted twice.
+  const rotationId = randomBytes(16).toString("base64url");
 
   /**
-   * One JWT key rotation, then `EMBER_AUTH_JWKS` refreshed whatever the caller does next. At most one key per run: a
-   * rotation can commit and still fail to answer (the Auth DO reset by the deploy the new secret started, a lost
-   * response), so before every retry the published kids are compared with `baseline` (read before the first POST) and
-   * a new one means the rotation is done; without a baseline a failed call is not retried. `answered`: the rotation's
-   * own answer came back (with `wrappedUnder` from a current runtime).
+   * One JWT key rotation, then `EMBER_AUTH_JWKS` refreshed from its answer (the Auth DO's own JWKS; the public
+   * `/api/auth/jwks` is the serving isolate's cached copy, possibly the one embedded at deploy). `idempotent`: the
+   * runtime knows rotation ids (it answers `auth/status`, shipped with them), so a failed call is retried with the same
+   * id, up to 20 times; otherwise it is not retried (a retry could mint a second key).
    */
-  const rotateJwt = async (baseline: Set<string> | null): Promise<{ answered: boolean; wrappedUnder?: unknown }> => {
-    let body: { ok?: boolean; kids?: string[]; wrappedUnder?: unknown; error?: { code: string; message: string } } = {};
+  const rotateJwt = async (idempotent: boolean): Promise<{ wrappedUnder?: unknown }> => {
+    type Answer = { ok?: boolean; kids?: string[]; keys?: unknown[]; wrappedUnder?: unknown; replayed?: unknown; error?: { code: string; message: string } };
+    let body: Answer = {};
     let failure = "";
     let answered = false;
-    let committed: Set<string> | null = null;
-    for (let i = 0; i < 20; i++) {
-      if (i > 0) {
-        if (!baseline) break;
-        const now = await publishedKids();
-        if (now && [...now].some((k) => !baseline.has(k))) {
-          committed = now;
-          break;
-        }
-        // Unknown whether it committed: never POST blind, look again.
-        if (!now) {
-          await sleep(1500);
-          continue;
-        }
-      }
-      // The Worker may still be rolling out a secret change: a failed call is retried (after the check above).
+    const attempts = idempotent ? 20 : 1;
+    for (let i = 0; i < attempts; i++) {
+      // The Worker may still be rolling out a secret change, or the Auth DO restarting under it.
+      if (i > 0) await sleep(1500);
       try {
-        const r = await f(apiUrl(o.url, "/api/_ember/keys/rotate"), { method: "POST", headers: { authorization: `Bearer ${o.adminToken}` } });
-        body = (await r.json().catch(() => ({}))) as typeof body;
+        const r = await f(apiUrl(o.url, "/api/_ember/keys/rotate"), {
+          method: "POST",
+          headers: { authorization: `Bearer ${o.adminToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ rotationId }),
+        });
+        body = (await r.json().catch(() => ({}))) as Answer;
         if (r.ok && body.ok) {
           answered = true;
           break;
         }
-        if (r.status === 404 || r.status === 401 || r.status === 403) throw new Error(`keys rotate: ${body.error?.code ?? r.status}: ${body.error?.message ?? ""}`);
+        if (r.status === 400 || r.status === 401 || r.status === 403 || r.status === 404) throw new Error(`keys rotate: ${body.error?.code ?? r.status}: ${body.error?.message ?? ""}`);
         failure = `${body.error?.code ?? `HTTP ${r.status}`}: ${body.error?.message ?? ""}`;
       } catch (e) {
         if ((e as Error).message.startsWith("keys rotate: ")) throw e;
         failure = `no answer (${(e as Error).message})`;
       }
-      await sleep(1500);
     }
-    if (!answered && !committed) {
-      // It may have committed anyway: refresh the embedded JWKS if it can, and say so.
-      const jwks = await refreshJwks().then(
-        (done) => (done ? "EMBER_AUTH_JWKS refreshed" : ""),
-        () => "EMBER_AUTH_JWKS may lack the new key (`ember deploy` refreshes it)",
+    if (!answered) {
+      const jwks = names.includes("EMBER_AUTH_JWKS") ? "; EMBER_AUTH_JWKS was not refreshed (the Worker verifies a key it lacks through the Auth DO)" : "";
+      throw new Error(
+        `keys rotate: the rotation did not answer (${failure})${idempotent ? ` after ${attempts} attempts with one rotation id` : " and was not retried (this runtime cannot tell a retry from a new rotation)"}; it may have committed${jwks}`,
       );
-      throw new Error(`keys rotate: the rotation did not answer (${failure})${baseline ? "" : " and was not retried (the published keys could not be read before it)"}; it may have committed${jwks ? `; ${jwks}` : ""}`);
     }
-    const kids = answered ? body.kids! : [...committed!];
-    log(`  jwt: new signing key${answered ? "" : " (the rotation committed without answering)"}; published kids: ${kids.join(", ")}`);
-    const jwksSecret = await refreshJwks();
-    out.jwt = { kids, jwksSecret, ...(answered && typeof body.wrappedUnder === "number" ? { wrappedUnder: body.wrappedUnder } : {}) };
-    return answered ? { answered, wrappedUnder: body.wrappedUnder } : { answered };
+    const kids = body.kids ?? [];
+    log(`  jwt: new signing key${body.replayed === true ? " (an earlier attempt of this run minted it: its recorded answer)" : ""}; published kids: ${kids.join(", ")}`);
+    let jwksSecret = false;
+    if (names.includes("EMBER_AUTH_JWKS")) {
+      // The Worker verifies first with the JWKS embedded at deploy: the Auth DO's set, so the new kid needs no DO round trip.
+      if (Array.isArray(body.keys) && body.keys.length) {
+        await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", JSON.stringify({ keys: body.keys }));
+        jwksSecret = true;
+        log(`  jwt: EMBER_AUTH_JWKS refreshed from the Auth DO (${body.keys.length} keys)`);
+      } else {
+        log("  warning: this runtime's rotation answer carries no keys (an older @freecorps/ember-runtime): EMBER_AUTH_JWKS not refreshed; the Worker verifies the new key through the Auth DO");
+      }
+    }
+    out.jwt = { kids, jwksSecret, ...(typeof body.wrappedUnder === "number" ? { wrappedUnder: body.wrappedUnder } : {}) };
+    return { wrappedUnder: body.wrappedUnder };
   };
 
   if (kinds.has("files")) {
@@ -196,10 +176,6 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   if (kinds.has("auth-secret")) {
     if (!names.includes("EMBER_AUTH_SECRET")) throw new Error("--auth-secret: this Worker has no EMBER_AUTH_SECRET (no local Auth DO)");
     const plan = planRotation(names, "EMBER_AUTH_SECRET", true);
-    // The kids published before the rotation (read before any change: the old version answers): how a retry knows
-    // whether a rotation that failed to answer committed anyway.
-    const baseline = await publishedKids();
-    if (!baseline) throw new Error("keys rotate --auth-secret: GET /api/auth/jwks failed, so a retried rotation could not be told from a committed one; the auth secret was not changed");
     // Right before the write: a generation another run added meanwhile would be overwritten (rotations must not run
     // concurrently; D-b12 keeps the grant key through it, but the newest JWT key would be lost).
     const fresh = await secretNames(o.client, o.worker);
@@ -220,15 +196,14 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     // Let the new version (with the new secret) take traffic before minting the key that must be encrypted with it.
     await sleep(8000);
     // A JWT key encrypted with the new secret (the old ones are retired, still published for verification).
-    let rotated: { answered: boolean; wrappedUnder?: unknown };
+    // Idempotent: the preflight showed a runtime that answers auth/status, which knows rotation ids.
+    let rotated: { wrappedUnder?: unknown };
     try {
-      rotated = await rotateJwt(baseline);
+      rotated = await rotateJwt(true);
     } catch (e) {
       throw new Error(`${(e as Error).message}. ${plan.next} is bound and signs; ${kept}. ${next}`);
     }
-    // A rotation that committed without answering is confirmed below like any other (the preflight showed a runtime
-    // that reports `wrappedUnder`).
-    if (rotated.answered && typeof rotated.wrappedUnder !== "number") {
+    if (typeof rotated.wrappedUnder !== "number") {
       throw new Error(`keys rotate: the runtime did not confirm which secret generation the Auth DO's keys are wrapped under (an older runtime answered the rotation); ${plan.next} is bound and signs; ${kept}. Update @freecorps/ember-runtime and @freecorps/ember-auth and redeploy. ${next}`);
     }
     // The Auth DO's confirmation that its readable key material is wrapped under the new generation: only then are
@@ -255,7 +230,8 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     if (plan.remove.length) log(`  auth-secret: removed ${plan.remove.join(", ")} (see #299: data other than the JWT and grant keys may still need them)`);
     names = await secretNames(o.client, o.worker);
   }
-  if (kinds.has("jwt") && !out.jwt) await rotateJwt(await publishedKids());
+  // Retried only against a runtime that knows rotation ids (it answers auth/status); an older one gets one call.
+  if (kinds.has("jwt") && !out.jwt) await rotateJwt((await readAuthStatus(f, o.url, o.adminToken)).ok);
   return out;
 }
 
