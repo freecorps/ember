@@ -685,20 +685,34 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
             // answer the recorded rotation instead of minting another key (docs/design/auth-refresh.md §4.3).
             const text = await readLimitedText(request, MAX_HTTP_BODY_BYTES);
             if (text === null) return tooLarge();
-            let rotationId: unknown;
+            // Only no body, `{}` or `{ rotationId }`: anything else (not JSON, not an object, another key such as a
+            // misspelled id) is a 400, never a rotation that silently ignores it.
+            let body: unknown;
             try {
-              rotationId = text.trim() ? (parse(text) as { rotationId?: unknown } | null)?.rotationId : undefined;
+              body = text.trim() ? JSON.parse(text) : {};
             } catch {
               return error(400, "bad_request", "the body must be JSON");
             }
+            if (typeof body !== "object" || body === null || Array.isArray(body)) return error(400, "bad_request", "the body must be an object: {} or { rotationId }");
+            const extra = Object.keys(body).filter((k) => k !== "rotationId");
+            if (extra.length) return error(400, "bad_request", `unknown field(s) ${extra.join(", ")}: the body is {} or { rotationId }`);
+            const rotationId: unknown = (body as { rotationId?: unknown }).rotationId;
             if (rotationId !== undefined && (typeof rotationId !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(rotationId))) {
               return error(400, "bad_request", "rotationId must be 16 to 128 characters of [A-Za-z0-9_-]");
             }
             const jwks = await (rotationId === undefined ? config.auth.rotateKeys(env) : config.auth.rotateKeys(env, { rotationId }));
             // `wrappedUnder`: the CLI's confirmation before it deletes older auth secret generations (absent from an
             // older auth package, which the CLI refuses to go on with). `keys`: the Auth DO's own JWKS, which the CLI
-            // copies into EMBER_AUTH_JWKS (the public /api/auth/jwks is the serving isolate's cached copy).
-            return json({ ok: true, kids: jwks.keys.map((k) => k.kid), keys: jwks.keys, ...(typeof jwks.wrappedUnder === "number" ? { wrappedUnder: jwks.wrappedUnder } : {}), ...(jwks.replayed === true ? { replayed: true } : {}) });
+            // copies into EMBER_AUTH_JWKS (the public /api/auth/jwks is the serving isolate's cached copy). `rotationId`
+            // echoed: the handler that answered applied it (an older runtime ignores it and echoes nothing).
+            return json({
+              ok: true,
+              kids: jwks.keys.map((k) => k.kid),
+              keys: jwks.keys,
+              ...(typeof jwks.wrappedUnder === "number" ? { wrappedUnder: jwks.wrappedUnder } : {}),
+              ...(jwks.replayed === true ? { replayed: true } : {}),
+              ...(rotationId === undefined ? {} : { rotationId }),
+            });
           }
           if (url.pathname === "/api/_ember/env/reveal") {
             // `ember env get NAME --reveal`: Worker secrets are write-only in the API, so the Worker reads its own

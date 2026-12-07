@@ -28,7 +28,8 @@ describe("auth key status (admin)", () => {
     const status = await admin("auth/status");
     expect(status.status).toBe(200);
     // No grant key: Worker-side refresh is off, so nothing generated one.
-    expect(await status.json()).toEqual({ ok: true, grantKey: "absent", wrappedUnder: 0 });
+    // `version`: no EMBER_VERSION binding in this test Worker (`ember deploy` binds one), so null.
+    expect(await status.json()).toEqual({ ok: true, grantKey: "absent", wrappedUnder: 0, version: null });
   });
 
   it("keys/rotate with a rotation id: applied once, a retry answers the recorded rotation; keys are the Auth DO's set", async () => {
@@ -41,6 +42,8 @@ describe("auth key status (admin)", () => {
     const first = await rotate(JSON.stringify({ rotationId }));
     expect(first.status).toBe(200);
     expect(first.body.replayed).toBeUndefined();
+    // The id is echoed: the handler that answered applied it.
+    expect(first.body).toMatchObject({ rotationId });
     expect(first.body.keys.map((k) => k.kid)).toEqual(first.body.kids);
     const again = await rotate(JSON.stringify({ rotationId }));
     expect(again.body).toEqual({ ...first.body, replayed: true });
@@ -49,7 +52,21 @@ describe("auth key status (admin)", () => {
     expect(plain.body.kids).toHaveLength(first.body.kids.length + 1);
     expect((await rotate()).body.kids).toHaveLength(first.body.kids.length + 2);
     // A malformed id or body is refused before any rotation.
-    for (const bad of [JSON.stringify({ rotationId: "short" }), JSON.stringify({ rotationId: 42 }), JSON.stringify({ rotationId: "x".repeat(16) + "!" }), "{not json"]) {
+    // Not JSON, not an object, another key (a misspelled id) or an extra one: never a rotation that ignores it.
+    const valid = `test-${crypto.randomUUID()}`;
+    for (const bad of [
+      JSON.stringify({ rotationId: "short" }),
+      JSON.stringify({ rotationId: 42 }),
+      JSON.stringify({ rotationId: "x".repeat(16) + "!" }),
+      "{not json",
+      "[]",
+      "1",
+      '"x"',
+      "true",
+      "null",
+      JSON.stringify({ rotationID: valid }),
+      JSON.stringify({ rotationId: valid, extra: 1 }),
+    ]) {
       expect((await rotate(bad)).status, bad).toBe(400);
     }
     expect((await rotate(JSON.stringify({ rotationId: `other-${crypto.randomUUID()}` }))).body.kids).toHaveLength(first.body.kids.length + 3);

@@ -1043,7 +1043,9 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
     try {
       // Called on the hook (never detached): an implementation may read `this`.
       const s = await auth.status(deps.env);
-      return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder });
+      // `version`: the Worker version that answered (null without the EMBER_VERSION binding). Status and rotation ids
+      // ship together, so `ember keys rotate` retries a rotation only once that version serves 100% of the traffic.
+      return deps.json({ ok: true, grantKey: s.grantKey, wrappedUnder: s.wrappedUnder, version: workerVersion(deps.env) });
     } catch (e) {
       return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);
     }
