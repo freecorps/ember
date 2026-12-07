@@ -17,5 +17,6 @@ declare namespace Cloudflare {
     EMBER_AUTH_SECRET: string;
     EMBER_AUTH_URL: string;
     AUTH_TEST_BLOCKED: string;
+    EMBER_FEED_COUNT_ROWS: string;
   }
 }
