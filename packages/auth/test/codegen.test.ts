@@ -170,7 +170,8 @@ describe("Auth DO migrations", () => {
     const s = await (stub as unknown as { stats(): Promise<{ migration: string[] }> }).stats();
     expect(s.migration.some((x) => x.startsWith(`CREATE TABLE IF NOT EXISTS "user"`))).toBe(true);
     await runInDurableObject(stub, (_i, state) => {
-      expect(state.storage.sql.exec(`SELECT key FROM "_ember_auth_meta"`).toArray()).toEqual([{ key: "schema" }]);
+      // The schema fingerprint, and #298's one-time jwks recovery marker (written by every first boot).
+      expect(state.storage.sql.exec(`SELECT key FROM "_ember_auth_meta" ORDER BY key`).toArray()).toEqual([{ key: "jwks_recovery" }, { key: "schema" }]);
       // Foreign keys are on in the Auth DO.
       expect(state.storage.sql.exec(`PRAGMA foreign_key_list("session")`).toArray().length).toBe(1);
     });
