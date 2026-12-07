@@ -12,6 +12,15 @@ type Endpoint = { path?: unknown; options?: { method?: unknown; metadata?: { SER
 
 export type AuthRoutes = (request: Request, basePath: string, skipTrailingSlashes: boolean) => boolean;
 
+/**
+ * The base path Better Auth's router strips: `new URL(ctx.baseURL).pathname` (`router()` in `api/index.mjs`). Without a
+ * configured base URL, the handler derives it from the request with `options.basePath || "/api/auth"` (`auth/base.mjs`):
+ * `||`, so an empty `basePath` is the default there.
+ */
+export function routerBasePath(baseURL: string | undefined, basePath: string | undefined): string {
+  return baseURL ? new URL(baseURL).pathname : basePath || "/api/auth";
+}
+
 /** From `auth.api` (Better Auth copies each endpoint's `path` and `options` onto it: `toAuthEndpoints`). */
 export function authRoutes(api: Record<string, unknown>): AuthRoutes {
   const router = createRouter<{ path: string }>();
@@ -23,7 +32,14 @@ export function authRoutes(api: Record<string, unknown>): AuthRoutes {
     for (const method of methods) addRoute(router, method as string, endpoint.path, { path: endpoint.path });
   }
   return (request, basePath, skipTrailingSlashes) => {
-    const pathname = new URL(request.url).pathname;
+    let pathname: string;
+    try {
+      pathname = new URL(request.url).pathname;
+    } catch {
+      // Unparseable: the router throws on it too (a 500, never a 404). Counted: a limiter that a malformed URL skipped
+      // would be a way around it, and an unknown answer is always "limited".
+      return true;
+    }
     const base = basePath && basePath !== "/" ? basePath.replace(/\/+$/, "") : "";
     let path = pathname;
     if (base) {

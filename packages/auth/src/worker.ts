@@ -20,7 +20,7 @@ import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, 
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
 import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type PasswordHooks, type UserChangeEvent } from "./options.ts";
-import { authRoutes, type AuthRoutes } from "./routes.ts";
+import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
   assertPasswordRules,
@@ -324,20 +324,28 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (!opts?.deferBoot) void ctx.blockConcurrencyWhile(() => this.boot());
     }
 
-    #routes: AuthRoutes | undefined;
+    /** The route table and what the router reads from the context, built once (`#routable`). */
+    #router: Promise<{ routes: AuthRoutes; basePath: string; skipTrailingSlashes: boolean }> | undefined;
 
     /**
      * Whether Better Auth's router serves this request (`routes.ts`), asked by the rate limiter's rules: a path no
-     * endpoint serves writes no limiter row. Base path as the router derives it (`new URL(ctx.baseURL).pathname`, the
-     * configured `basePath` when the base URL comes from the request). On any doubt, the request is limited.
+     * endpoint serves writes no limiter row. Base path as the router derives it (`routerBasePath`). On any doubt, the
+     * request is limited.
      */
     async #routable(request: Request): Promise<boolean> {
       try {
-        const ctx = (await this.auth.$context) as { baseURL?: string; options: BetterAuthOptions };
-        this.#routes ??= authRoutes(this.auth.api);
-        const basePath = ctx.baseURL ? new URL(ctx.baseURL).pathname : (ctx.options.basePath ?? DEFAULT_BASE_PATH);
-        return this.#routes(request, basePath, ctx.options.advanced?.skipTrailingSlashes ?? false);
+        this.#router ??= (async () => {
+          const ctx = (await this.auth.$context) as { baseURL?: string; options: BetterAuthOptions };
+          return {
+            routes: authRoutes(this.auth.api),
+            basePath: routerBasePath(ctx.baseURL, ctx.options.basePath),
+            skipTrailingSlashes: ctx.options.advanced?.skipTrailingSlashes ?? false,
+          };
+        })();
+        const { routes, basePath, skipTrailingSlashes } = await this.#router;
+        return routes(request, basePath, skipTrailingSlashes);
       } catch {
+        this.#router = undefined; // a failed init is not cached: the next request tries again
         return true;
       }
     }
