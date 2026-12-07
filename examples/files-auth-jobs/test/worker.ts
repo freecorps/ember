@@ -5,7 +5,7 @@ import { authReplicaSpec } from "@freecorps/ember-auth";
 import { emberAuth } from "@freecorps/ember-auth/worker";
 import { emberAuthLazy } from "@freecorps/ember-auth/lazy";
 import app from "../ember/ember.config.ts";
-import authConfig from "../ember/auth.config.ts";
+import appAuthConfig from "../ember/auth.config.ts";
 import crons from "../ember/crons.ts";
 import createEngine from "@freecorps/ember-server";
 import schema from "../ember/schema.ts";
@@ -14,6 +14,10 @@ import * as orgs from "../ember/orgs.ts";
 import * as rates from "../ember/rates.ts";
 import * as users from "../ember/users.ts";
 import * as testing from "./testing.ts";
+
+// Better Auth's rate limiter is on by default in a deployed app (#285); this harness signs up many users from one
+// (absent) client IP, as `ember dev` does with it off, so it opts out like packages/auth's test configs.
+const authConfig = { ...appAuthConfig, rateLimit: { ...appAuthConfig.rateLimit, enabled: false } };
 
 export { Shard, System } from "@freecorps/ember-runtime";
 

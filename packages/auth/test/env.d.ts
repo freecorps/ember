@@ -5,6 +5,8 @@ declare namespace Cloudflare {
     AUTH_LAZY: DurableObjectNamespace;
     AUTH_PW: DurableObjectNamespace;
     AUTH_NOSYNC: DurableObjectNamespace;
+    AUTH_RL: DurableObjectNamespace;
+    AUTH_RL_LOCAL: DurableObjectNamespace;
     EMBER_AUTH_SECRET: string;
     EMBER_AUTH_URL: string;
     AUTH_TEST_BLOCKED: string;

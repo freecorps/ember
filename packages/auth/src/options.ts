@@ -44,7 +44,20 @@ export interface ResolveOptions {
   /** Replaces `emailAndPassword.password` (the Auth DO passes its pre-hashed lookup here). */
   password?: PasswordHooks;
   onUserChange?: UserChangeHook;
+  /**
+   * The Auth DO runs under `ember dev` (`EMBER_ENV=local`): Better Auth's rate limiter defaults to off. Absent or
+   * false is a deployed app (`ember deploy`, or a Worker that embeds the runtime), where it defaults to on. An explicit
+   * `rateLimit.enabled` in the config wins either way.
+   */
+  local?: boolean;
 }
+
+/**
+ * The header the rate limiter keys on, unless the config names its own (`advanced.ipAddress.ipAddressHeaders`):
+ * Cloudflare sets `cf-connecting-ip` on every request from the internet and a client cannot forge it. Better Auth's own
+ * default, `x-forwarded-for`, is whatever the client sends.
+ */
+export const RATE_LIMIT_IP_HEADERS: readonly string[] = ["cf-connecting-ip"];
 
 const PROJECT_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 
@@ -179,7 +192,15 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
     ...options,
     basePath: options.basePath ?? DEFAULT_BASE_PATH,
     plugins,
-    advanced: { ...options.advanced, cookiePrefix: r.project },
+    advanced: {
+      ...options.advanced,
+      cookiePrefix: r.project,
+      ipAddress: {
+        ...options.advanced?.ipAddress,
+        // Better Auth treats an empty list as unset (`x-forwarded-for`), so it gets the Cloudflare header too.
+        ipAddressHeaders: options.advanced?.ipAddress?.ipAddressHeaders?.length ? options.advanced.ipAddress.ipAddressHeaders : [...RATE_LIMIT_IP_HEADERS],
+      },
+    },
     session: {
       ...options.session,
       cookieCache: {
@@ -189,8 +210,9 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
         strategy,
       },
     },
-    // No secondaryStorage (PLAN §9): rate limits live in the Auth DO's SQLite.
-    rateLimit: { ...options.rateLimit, storage: options.rateLimit?.storage ?? "database" },
+    // No secondaryStorage (PLAN §9): rate limits live in the Auth DO's SQLite. On by default in a deployed app (#285):
+    // Better Auth's own default is `NODE_ENV === "production"`, which no Ember Worker sets. Off under `ember dev`.
+    rateLimit: { ...options.rateLimit, enabled: options.rateLimit?.enabled ?? !r.local, storage: options.rateLimit?.storage ?? "database" },
   };
   if (baseURL) out.baseURL = baseURL;
   if (r.secret) out.secret = r.secret;

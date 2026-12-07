@@ -23,6 +23,8 @@ export { Shard } from "@freecorps/ember-runtime";
 
 const authConfig = defineAuth({
   emailAndPassword: { enabled: true },
+  // On by default in a deployed app (#285); this harness signs up many users from one client, as packages/auth's do.
+  rateLimit: { enabled: false },
   plugins: [organization({ async sendInvitationEmail() {} })],
   ember: { replicate: { organization: true } },
 });

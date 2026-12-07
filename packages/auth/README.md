@@ -99,6 +99,16 @@ export default defineAuth({
 - **What Ember sets, and refuses from you:**
   - `database`, `secret` and `secondaryStorage` are Ember's. Setting one in `auth.config.ts` is an error. Rate limits
     are stored in the `Auth` object's SQLite.
+  - **Rate limiting is on in a deployed app** (`ember deploy`, or a Worker that embeds the runtime) and off under
+    `ember dev`, whatever `NODE_ENV` says. Better Auth's rules apply: 3 requests per 10 s per client IP on sign-in,
+    sign-up, password change and email change, 3 per 60 s on password reset and verification emails, 100 per 10 s on
+    every other endpoint; a refused request answers 429 with `X-Retry-After`. The client IP is Cloudflare's
+    `cf-connecting-ip`, never the client-chosen `x-forwarded-for` (`advanced.ipAddress.ipAddressHeaders` replaces it).
+    A request without that header (a service binding, say) counts against one bucket per path shared by all such
+    requests. Server-side calls (`auth.api`) are never limited. Each request the limiter lets through costs one row
+    write in the `Auth` object (its bucket) on top of the request's own work; a refused one only reads. Change it in
+    `auth.config.ts`: `rateLimit: { enabled: false }` turns it off everywhere, `rateLimit: { enabled: true }` turns it
+    on in `ember dev` too, and `window`, `max` and `customRules` tune it.
   - Ember adds `jwt()` (5-minute tokens verified in the Worker), so adding your own `jwt()` is an error. Ember also adds
     `bearer()` when you leave it out (yours is kept).
   - `session.cookieCache.strategy: "jwt"` is refused. Use `"compact"` (the default) or `"jwe"`.

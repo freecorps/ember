@@ -312,6 +312,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         database: doSqliteAdapter(executor),
         password,
         ...(sync ? { onUserChange: (event, user) => sync(event, user, { storage: ctx.storage, env }) } : {}),
+        // `ember dev` sets EMBER_ENV=local (the runtime's other dev-only paths read the same var): rate limiting off.
+        ...(env.EMBER_ENV === "local" ? { local: true } : {}),
       });
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
       this.auth = bounded(() => betterAuth(this.options)) as unknown as AuthInstance;
