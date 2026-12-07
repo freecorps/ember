@@ -6,7 +6,7 @@
 // first as a `global` environment sees them.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
-import { afterEach, describe, expect, it, onTestFailed } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, onTestFailed } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
 import { DIR_TEST_FLAG, dirTest, type DirBucket, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase } from "../src/directory.ts";
 import { LegacyCatalog, type LegacyHost } from "../src/directory-legacy.ts";
@@ -86,6 +86,65 @@ async function drain(b: number): Promise<{ queued: number; stopped: string | nul
   });
 }
 
+/** The quarantine's entries the copy makes: one invalid name per kind of reason. */
+const INVALID = ["nocolon", "bad name:x", "1digit:x"];
+
+// Each describe's starting state, made by its fixture when a test runs alone (`-t`) and a no-op in the file's order
+// (CodeRabbit r4832167789): the root's layout, the copy done, the quarantine holding INVALID, the freeze recorded.
+
+/** The root holds REC, and global:main its legacy table (as any global:main that registered a shard does); idempotent. */
+async function adopted(): Promise<void> {
+  expect(await root().adopt({ record: REC, fence: 2000 })).toMatchObject({ ok: true, record: REC });
+  await runInDurableObject(gm(), (_i: Shard, state) => {
+    for (const q of BROADCAST_DDL) state.storage.sql.exec(q);
+  });
+}
+
+/** The root and global:main at `copied`, the copy cursor at max(rowid). */
+async function copied(): Promise<void> {
+  await adopted();
+  if ((await gmMeta("dir_legacy")) !== "copied") {
+    await gm().dirLegacyStart();
+    for (let n = 0; n < 100 && (await gmMeta("dir_legacy")) !== "copied"; n++) await runDurableObjectAlarm(gm());
+  }
+  expect(await gmMeta("dir_legacy")).toBe("copied");
+}
+
+/** The quarantine exists, as the copy made it from INVALID (old code's rows, brought in by the tail copy). */
+async function quarantined(): Promise<void> {
+  await copied();
+  if ((await rowsOf(gm(), "SELECT name FROM sqlite_master WHERE name = '_ember_dir_quarantine'")).length) return;
+  await runInDurableObject(gm(), (_i: Shard, state) => {
+    for (const q of BROADCAST_DDL) state.storage.sql.exec(q);
+    for (const s of INVALID) {
+      const colon = s.indexOf(":");
+      state.storage.sql.exec("INSERT INTO _ember_shard_directory (shard, kind, key, registered_at) VALUES (?, ?, ?, 1)", s, colon < 0 ? s : s.slice(0, colon), s.slice(colon + 1));
+    }
+  });
+  await evictDurableObject(gm());
+  await gm().dirMigrationStatus(); // boots it: the tail copy (F15)
+  const held = async () => ((await getJson("/api/_ember/shards/quarantine")) as { entries: Array<{ shard: string }> }).entries.length;
+  for (let n = 0; n < 50 && (await held()) < INVALID.length; n++) await runDurableObjectAlarm(gm());
+  expect(await held()).toBe(INVALID.length);
+}
+
+/** global:main and the root hold the freeze (the first batch at the threshold starts it). */
+async function frozen(): Promise<void> {
+  await copied();
+  if ((await gmMeta("dir_frozen_at")) === null) {
+    dirTest.freezeBytes = 1;
+    try {
+      for (let n = 0; n < 20 && (await gmMeta("dir_frozen_at")) === null; n++) {
+        await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [] });
+        await runInDurableObject(gm(), async (i: Shard) => void (await legacyOf(i).inflight));
+      }
+    } finally {
+      delete dirTest.freezeBytes;
+    }
+  }
+  expect(await gmMeta("dir_frozen_at")).not.toBeNull();
+}
+
 afterEach(() => {
   delete dirTest.layout;
   delete dirTest.freezeBytes;
@@ -123,6 +182,8 @@ describe("a global environment (no layout): the always-on items only", () => {
 });
 
 describe("the dual write and the gate (catalog §5)", () => {
+  beforeAll(adopted);
+
   it("adopts the layout in the root (the copy's and the buckets' precondition)", async () => {
     expect(await root().adopt({ record: REC, fence: 2000 })).toMatchObject({ ok: true, record: REC });
     const m = await getJson("/api/_ember/shards/migration");
@@ -189,9 +250,10 @@ describe("the dual write and the gate (catalog §5)", () => {
 });
 
 describe("the legacy copy (catalog §9.2)", () => {
+  beforeAll(adopted);
   const COPY_ROWS = 300;
   let valid: string[] = [];
-  const invalid = ["nocolon", "bad name:x", "1digit:x"];
+  const invalid = INVALID;
   const astral = "astral:a\uD800b"; // a lone surrogate: valid, not well formed
 
   it("copies every legacy row by rowid, ≤ copyRpcs RPCs per invocation, across evictions, quarantining what the catalog cannot hold", async () => {
@@ -326,6 +388,7 @@ describe("the legacy copy (catalog §9.2)", () => {
   });
 
   it("the tail copy at boot (F15): a row old code wrote after the cursor comes in", async () => {
+    await copied();
     const [late] = names("tail", 1);
     await runInDurableObject(gm(), (_i: Shard, state) => void state.storage.sql.exec("INSERT INTO _ember_shard_directory (shard, kind, key, registered_at) VALUES (?, 'tail', ?, 5)", late!, late!.slice(5)));
     await evictDurableObject(gm());
@@ -335,6 +398,7 @@ describe("the legacy copy (catalog §9.2)", () => {
   });
 
   it("prune --quarantined drops entries and records each drop with its caller", async () => {
+    await quarantined();
     const r = (await getJson("/api/_ember/shards/quarantine", { method: "POST", body: JSON.stringify({ drop: ["nocolon"], caller: "cli:test" }) })) as { dropped: string[]; entries: unknown[]; drops: Array<{ shard: string; reason: string; caller: string }> };
     expect(r.dropped).toEqual(["nocolon"]);
     expect(r.entries).toHaveLength(invalid.length - 1);
@@ -343,6 +407,7 @@ describe("the legacy copy (catalog §9.2)", () => {
 });
 
 describe("the forward and the mirror (catalog §4.2, §9.2)", () => {
+  beforeAll(copied);
   it("a registration without a layout is forwarded to its bucket, and global:main writes the legacy row itself (V12), queued too (m5)", async () => {
     const [name] = names("fwd", 1);
     expect(await register(name!)).not.toBeNull();
@@ -464,6 +529,7 @@ describe("the forward and the mirror (catalog §4.2, §9.2)", () => {
 });
 
 describe("the registration's legacy write (V12, m9) and the bucket's alarm (I15)", () => {
+  beforeAll(copied);
   /** Holds global:main's root calls of one kind (a plain flag: a promise cannot be settled across objects). */
   const hold = { on: false };
   const holdRoot = (match: (a: { legacy?: string; frozenAt?: number }) => boolean) =>
@@ -524,6 +590,9 @@ describe("the registration's legacy write (V12, m9) and the bucket's alarm (I15)
   });
 
   it("a freeze that cannot be read refuses the registration (m9): the gate stays shut, and opens with the row once it can", async () => {
+    // A new instance (the freeze unread), whether or not one runs now: booted, then evicted.
+    await runInDurableObject(gm(), () => {});
+    await evictDurableObject(gm());
     await runInDurableObject(gm(), (i: Shard) => {
       legacyOf(i).host.dirLegacy = async () => {
         throw new Error("the directory root is unreachable");
@@ -778,6 +847,7 @@ describe("the registration's legacy write (V12, m9) and the bucket's alarm (I15)
 });
 
 describe("the copy cursor (Mira's two claims) and a rollback", () => {
+  beforeAll(copied);
   const oldCodeWrites = (shard: string, at = 3) =>
     runInDurableObject(gm(), (_i: Shard, state) => void state.storage.sql.exec("INSERT INTO _ember_shard_directory (shard, kind, key, registered_at) VALUES (?, ?, ?, ?)", shard, shard.slice(0, shard.indexOf(":")), shard.slice(shard.indexOf(":") + 1), at));
   const copyStatus = async () => (await getJson("/api/_ember/shards/migration")).copy as { cursor: number; maxRowid: number; batchEnd: number | null };
@@ -795,7 +865,12 @@ describe("the copy cursor (Mira's two claims) and a rollback", () => {
     // The tail copy brings the old row in; then, at max, a mirror write moves the cursor to its own row.
     await evictDurableObject(gm());
     await gm().dirMigrationStatus();
-    for (let n = 0; n < 50 && !(await bucketRow(old!)); n++) await runDurableObjectAlarm(gm());
+    // Polled on the cursor (persisted after the bucket's import commits), not on the bucket row (CodeRabbit r4832167800).
+    for (let n = 0; n < 50; n++) {
+      const st = await copyStatus();
+      if (st.cursor === st.maxRowid && (await bucketRow(old!))) break;
+      await runDurableObjectAlarm(gm());
+    }
     expect(await bucketRow(old!)).toMatchObject({ origin: "legacy" });
     const copied = await copyStatus();
     expect(copied.cursor).toBe(copied.maxRowid);
@@ -887,6 +962,7 @@ describe("the copy cursor (Mira's two claims) and a rollback", () => {
 });
 
 describe("the quarantine's exits (P1)", () => {
+  beforeAll(quarantined);
   it("the daily re-check is scheduled and pages every entry: a name valid now and back in its bucket leaves", async () => {
     // Entries a stricter older rule quarantined (valid now): 34 re-registered, 6 not.
     const back = names("requar", 34);
@@ -965,6 +1041,7 @@ describe("the quarantine's exits (P1)", () => {
 });
 
 describe("the freeze (catalog §9.2, V5, DD7, EE15, FF4)", () => {
+  beforeAll(copied);
   /** Holds the root's ack of a proposed freeze (a plain flag: a promise cannot be settled across objects). */
   const hold = { on: false };
   const rootDown = (i: Shard) => {
@@ -983,10 +1060,15 @@ describe("the freeze (catalog §9.2, V5, DD7, EE15, FF4)", () => {
     expect(await legacyRow(name!)).toBeNull();
     expect(await gmMeta("dir_frozen_at")).toBeNull();
     expect((await root().dirRootStatus()) as object).not.toHaveProperty("legacyFrozenAt");
+    // The freeze it proposed is pending (persisted before the send) and the root never merged it: cleared, or the next
+    // boot's repair would send it to the real root before the next test holds it (CodeRabbit r4832167830).
+    await runInDurableObject(gm(), (i: Shard) => inner(i).deleteMeta("dir_root_pending"));
     await evictDurableObject(gm()); // the real stubs again
   });
 
   it("the batch that finds the threshold starts the freeze root-first and gets Unavailable; the next one gets `frozen`", async () => {
+    // A clean start: no proposal pending from an earlier test, which the boot's repair would send first.
+    expect(await gmMeta("dir_root_pending")).toBeNull();
     dirTest.freezeBytes = 1;
     const [name] = names("frz", 1, 9);
     expect(await bucket(9).dirRegister({ ...L, b: 9, shard: name! })).toMatchObject({ ok: true });
@@ -1029,6 +1111,7 @@ describe("the freeze (catalog §9.2, V5, DD7, EE15, FF4)", () => {
   });
 
   it("read back (DD7): a global:main whose meta lost the freeze (a restore) re-learns it from the root; unread + root down = Unavailable", async () => {
+    await frozen();
     const frozenAt = Number(await gmMeta("dir_frozen_at"));
     await runInDurableObject(gm(), (i: Shard) => inner(i).deleteMeta("dir_frozen_at"));
     await evictDurableObject(gm());
