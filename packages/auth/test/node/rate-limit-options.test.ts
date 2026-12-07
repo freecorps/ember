@@ -99,6 +99,30 @@ describe("resolveAuthOptions: requests no endpoint serves (`routable`, the Auth 
   });
 });
 
+describe("resolveAuthOptions: the app's rule windows stay visible to Better Auth's prune", () => {
+  type Plugin = { id: string; rateLimit?: { pathMatcher: (path: string) => boolean; window: number; max: number }[] };
+  const windowsPlugin = (c: Parameters<typeof defineAuth>[0], routable = true) =>
+    (resolveAuthOptions(defineAuth(c), { project: "p", ...(routable ? { routable: () => true } : {}) }).plugins as Plugin[]).filter(
+      (p) => p.id === "ember-rate-limit-windows",
+    );
+
+  it("with `routable`, a plugin carries the longest window of the app's object rules under a rule that matches no path", () => {
+    const fn = () => ({ window: 99_999, max: 1 });
+    const [plugin, ...more] = windowsPlugin({ rateLimit: { customRules: { "/a": { window: 3600, max: 1 }, "/b/*": { window: 60, max: 5 }, "/c": false, "/d": fn } } });
+    expect(more).toEqual([]);
+    expect(plugin!.rateLimit).toHaveLength(1);
+    const [rule] = plugin!.rateLimit!;
+    expect(rule).toMatchObject({ window: 3600, max: 1 });
+    for (const path of ["/a", "/b/x", "/sign-in/email", "/", ""]) expect(rule!.pathMatcher(path)).toBe(false);
+  });
+
+  it("no plugin without an app object rule, or without `routable` (Better Auth then sees the object rules itself)", () => {
+    expect(windowsPlugin({})).toEqual([]);
+    expect(windowsPlugin({ rateLimit: { customRules: { "/c": false, "/d": () => ({ window: 1, max: 1 }) } } })).toEqual([]);
+    expect(windowsPlugin({ rateLimit: { customRules: { "/a": { window: 3600, max: 1 } } } }, false)).toEqual([]);
+  });
+});
+
 describe("resolveAuthOptions: the client IP the limiter keys on", () => {
   it("is cf-connecting-ip by default (Better Auth's own default, x-forwarded-for, is client-chosen)", () => {
     expect(RATE_LIMIT_IP_HEADERS).toEqual(["cf-connecting-ip"]);

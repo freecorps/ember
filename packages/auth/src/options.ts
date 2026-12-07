@@ -96,6 +96,24 @@ function rateLimitRules(app: RateLimitRules | undefined, routable: ResolveOption
   return Object.fromEntries(Object.entries(rules).map(([path, rule]) => [path, onlyRoutable(rule)]));
 }
 
+/** The id of the plugin that keeps the app's rule windows visible to Better Auth's prune (`rateLimitWindowsPlugin`). */
+const RATE_LIMIT_WINDOWS_PLUGIN = "ember-rate-limit-windows";
+
+/**
+ * Better Auth deletes `rateLimit` rows older than the longest window it can see (`getConfiguredRateLimitWindows`): the
+ * global window, its special rules, every plugin's `rateLimit` and the `customRules` that are objects, never the ones
+ * that are functions. `rateLimitRules` turns the app's object rules into functions, so without this a rule
+ * `{ window: 3600, max: 1 }` would see its row pruned after about 60 s and allow a request per minute. This plugin
+ * carries the longest of those windows under a rule that matches no path, so the prune keeps their rows. `undefined`
+ * when there is nothing to carry (no `routable`, or no app object rule).
+ */
+function rateLimitWindowsPlugin(app: RateLimitRules | undefined, routable: ResolveOptions["routable"]): BetterAuthPlugin | undefined {
+  if (!routable || !app) return undefined;
+  const windows = Object.values(app).flatMap((rule) => (rule && typeof rule === "object" && Number.isFinite(rule.window) && rule.window > 0 ? [rule.window] : []));
+  if (windows.length === 0) return undefined;
+  return { id: RATE_LIMIT_WINDOWS_PLUGIN, rateLimit: [{ pathMatcher: () => false, window: Math.max(...windows), max: 1 }] };
+}
+
 const PROJECT_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 
 /** The server-only endpoint the Auth DO reads sessions with (`auth.api[EMBER_SESSION_ENDPOINT]`). */
@@ -224,6 +242,8 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
   // `update` would otherwise reach the outbox before the `create` (an upserting `users.sync` would end on the stale row).
   const onUserChange = r.onUserChange;
   if (onUserChange) plugins.unshift(profileSyncPlugin(onUserChange));
+  const windows = rateLimitWindowsPlugin(options.rateLimit?.customRules, r.routable);
+  if (windows) plugins.push(windows);
 
   const out: BetterAuthOptions = {
     ...options,
