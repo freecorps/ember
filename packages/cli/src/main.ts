@@ -33,6 +33,7 @@ import { rotateKeys, type RotateKind } from "./keys.ts";
 import { filesOrphans, parseDuration } from "./files.ts";
 import { destroy } from "./destroy.ts";
 import { catalogShards, CatalogUnavailableError, formatShardList, formatShardReport, inspectShard, type CatalogShard } from "./shards.ts";
+import { directoryStatus, formatDirectoryStatus, pruneQuarantined, quarantineOf } from "./directory.ts";
 import { checkEnvArgs, DEV_VARS_FILE, envGet, envList, envRm, envSet, loadDevVars, readSecretValue, type EnvTarget } from "./env.ts";
 
 const HELP = `ember <command> [options]
@@ -129,6 +130,11 @@ Commands:
                                           One shard, live (admin endpoints): size, schema and commit version,
                                           tables with row counts, open jobs, subscriptions, files, outbox. Without
                                           --env/--url: the running \`ember dev\`
+  shards directory status [--env name | --url URL] [--quarantine] [--json]
+                                          The bucketed shard catalog's migration (layout, legacy phase, the freeze,
+                                          copy progress, quarantine count; read-only)
+  shards directory prune --quarantined <name…|all> --env name --yes
+                                          Drops legacy rows the copy quarantined (recorded in the registry's audit_log)
   domains add <host> [--env name] [--dry-run]
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
                                           the registry for conflicts
@@ -309,6 +315,33 @@ function accountClient(project: Project | null, account?: string, env?: string):
     account ?? (project && env ? envConfig(project, env)?.account : undefined) ?? project?.config.account ?? process.env.CLOUDFLARE_ACCOUNT_ID;
   if (!accountId) throw new Error(`No Cloudflare account: pass --account, set "account" in ember.json or CLOUDFLARE_ACCOUNT_ID.`);
   return new CfClient({ accountId, token: resolveToken() });
+}
+
+/** `ember shards directory status|prune` (#218, catalog §9.2): the admin endpoints, and the registry for the audit row. */
+async function shardsDirectory(project: Project, args: string[], values: { env?: string; url?: string; "admin-token"?: string; json?: boolean; registry?: string; quarantine?: boolean; quarantined?: boolean; yes?: boolean }): Promise<number> {
+  const usage = "usage: ember shards directory status [--env name | --url URL] [--quarantine] [--json] | ember shards directory prune --quarantined <name…|all> --env name --yes";
+  const [cmd, ...names] = args;
+  const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
+  if (!adminToken) throw new Error("ember shards directory uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+  const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) });
+  const target = { url, adminToken };
+  if (cmd === "status" && !names.length) {
+    const s = await directoryStatus(target);
+    const q = values.quarantine && s ? await quarantineOf(target) : undefined;
+    console.log(values.json ? JSON.stringify(q ? { ...s, quarantine: q } : s, null, 2) : formatDirectoryStatus(s, q));
+    return 0;
+  }
+  if (cmd !== "prune" || !values.quarantined || !names.length || (names.includes("all") && names.length > 1)) throw new Error(usage);
+  if (values.url || !values.env) throw new Error("ember shards directory prune records the drop in the account registry's audit_log: pass --env (not --url)");
+  if (!values.yes) throw new Error(`ember shards directory prune drops ${names[0] === "all" ? "every quarantined row" : `${names.length} quarantined row(s)`} of ${values.env}: pass --yes`);
+  const env = resolveEnv(project, values.env);
+  const client = accountClient(project, undefined, env.name);
+  const reg = await D1Registry.open(client, registryName(values.registry), { create: false });
+  const actor = await client.call<{ email?: string }>("GET", "/user").then((u) => u.email || "cli", () => "cli");
+  const r = await pruneQuarantined(target, names[0] === "all" ? "all" : names, { exec: (sql, ...p) => reg.exec(sql, ...p), actor, project: project.config.project, env: env.name });
+  for (const m of r.missing) console.error(`not quarantined: ${JSON.stringify(m)}`);
+  console.log(r.dropped.length ? `dropped ${r.dropped.length} quarantined row(s) (audit_log #${r.auditId})` : "nothing to drop (nothing recorded)");
+  return 0;
 }
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
@@ -612,10 +645,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const { values, positionals } = parseArgs({
         args: rest,
         allowPositionals: true,
-        options: { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, kind: { type: "string" }, json: { type: "boolean" }, registry: { type: "string" } },
+        options: { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, kind: { type: "string" }, json: { type: "boolean" }, registry: { type: "string" }, quarantine: { type: "boolean" }, quarantined: { type: "boolean" }, yes: { type: "boolean" } },
       });
       const [sub, shard] = positionals;
       const project = loadProject();
+      if (sub === "directory") return await shardsDirectory(project, positionals.slice(1), values);
       if ((sub ?? "ls") === "ls") {
         if (values.url) throw new Error("shards ls reads the registry catalog of an environment: pass --env, not --url");
         const env = resolveEnv(project, values.env);
