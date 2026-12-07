@@ -5,7 +5,7 @@
 
 import { describe, expect, test } from "vitest";
 import { BudgetExceeded, check, formatStats, Violation } from "./checker.ts";
-import { dModel, dSJobs, D_S, type DBug, type DScenario } from "./d.ts";
+import { dModel, dSJobs, D_F, D_S, type DBounds, type DBug, type DScenario } from "./d.ts";
 
 /**
  * D's S budget, §12.1's per-job budget exception for D (6·10⁶; every other sub-model but C2 has 2.5·10⁶): B7 requires
@@ -57,6 +57,10 @@ describe("the state vector (Mira r4828496172): `outside` bounds every component,
     expect(model.outside!({ ...s0!, M: [0x2000, 0x1000] })).toMatch(/not sorted/);
     // The domains are the ones the run reaches: a job's states stay within the product (the checker throws otherwise).
     expect(model.vector.reduce((p, [, d]) => p * d, 1)).toBeGreaterThan(1e30);
+    // Every component `outside` checks is also a factor of the product (CodeRabbit r4832167850): each key of the state
+    // is named `(key)` in exactly one of the vector's factors, so one left out of the product fails here.
+    const labels = model.vector.map(([label]) => label);
+    for (const k of Object.keys(s0!)) expect(labels.filter((l) => l.includes(`(${k})`)), k).toHaveLength(1);
   });
 });
 
@@ -64,7 +68,9 @@ describe("seeded bugs (each must produce a counterexample; 30 s per scenario)", 
   // Each bug's scenarios in order: f15's deadlock needs new code to boot again (the rollback's roll forward finds it
   // first); the others show in the first scenario. A scenario that runs out of time is reported, and the next one runs.
   const ROLLBACK_FIRST = [...dSJobs().filter((sc) => sc.version === "rollback"), ...dSJobs().filter((sc) => sc.version === "none")];
-  const BUGS: Array<[DBug, RegExp, DScenario[]]> = [
+  const NONE = dSJobs().filter((sc) => sc.version === "none");
+  const RETIRE: DScenario[] = [{ version: "none", extra: "retire" }];
+  const BUGS: Array<[DBug, RegExp, DScenario[], DBounds?]> = [
     [12, /V2\/I11: global:main committed legacy/, dSJobs()],
     [54, /EE15\/V5: global:main wrote a legacy row once the threshold was reached/, dSJobs()],
     ["copy-groups", /the copy cursor passed .* in no bucket and not quarantined/, dSJobs()],
@@ -74,14 +80,19 @@ describe("seeded bugs (each must produce a counterexample; 30 s per scenario)", 
     ["boot-arm", /deadlock|livelock/, dSJobs()],
     ["boot-pending", /deadlock|livelock/, dSJobs()],
     ["arm-after-answer", /deadlock|livelock/, dSJobs()],
+    ["queue-apart", /mirror rows: .* without its bucket row of origin shard/, dSJobs()],
+    ["retire-recheck", /retired: a legacy row was written once the root held `retired`/, RETIRE],
+    ["no-refusal-fallback", /deadlock|livelock/, NONE],
+    // Two registrations waiting on one freeze read: two registrants, so F bounds (the freeze job).
+    ["cap-apart", /EE15\/V5: global:main wrote a legacy row once the threshold was reached/, [{ version: "none", extra: "freeze" }], D_F],
   ];
-  test.each(BUGS)("bug %s", (bug, property, order) => {
+  test.each(BUGS)("bug %s", (bug, property, order, bounds = D_S) => {
     let found: Violation | null = null;
     const misses: string[] = [];
     const t0 = performance.now();
     for (const sc of order) {
       try {
-        check(dModel(sc, D_S, new Set([bug])), { budget: S_BUDGET, timeLimitMs: 30_000 });
+        check(dModel(sc, bounds, new Set([bug])), { budget: bounds === D_S ? S_BUDGET : 1e8, timeLimitMs: 30_000 });
         misses.push(`${sc.version} / ${sc.extra}: none`);
       } catch (e) {
         if (e instanceof Violation) {

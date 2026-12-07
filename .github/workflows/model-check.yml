@@ -27,7 +27,7 @@ jobs:
       matrix:
         # A1A_F_JOBS in packages/runtime/test/directory-model/a1a.ts and D_F_JOBS in d.ts (measured numbers in each
         # file's header).
-        row: ["a1a:0", "a1a:1", "a1a:2", "a1a:3", "a1a:4", "a1a:5", "d:0", "d:1", "d:2", "d:3", "d:4", "d:5"]
+        row: ["a1a:0", "a1a:1", "a1a:2", "a1a:3", "a1a:4", "a1a:5", "d:0", "d:1", "d:2", "d:3", "d:4", "d:5", "d:6"]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup

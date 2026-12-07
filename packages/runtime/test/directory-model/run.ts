@@ -1,6 +1,6 @@
 // Runs the F jobs (catalog §12.1: weekly, safety only, with partial-order reduction, budget 10⁸ states) of A1a and D,
 // one at a time under the heavy-suite lock locally: `bun run --cwd packages/runtime test:model:f [row] [minutes]`,
-// where a row is `a1a:0..5` (or a bare `0..5`, A1a) or `d:0..5`; without a row, every job of both. Prints each job's
+// where a row is `a1a:0..5` (or a bare `0..5`, A1a) or `d:0..6`; without a row, every job of both. Prints each job's
 // statistics; exits non-zero on a violation, when a state leaves the model's vector, or when a job exceeds its budget
 // or time. `.github/workflows/model-check.yml` runs every row weekly and on demand. The measured numbers and the bounds
 // are in `a1a.ts`'s and `d.ts`'s headers.
