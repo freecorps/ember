@@ -244,6 +244,7 @@ export class DirBucket extends DirectoryObject {
     super(storage, role, persisted);
     // A bucket is persisted before anything else runs (§2.1): its first transaction runs at boot.
     this.firstTransaction(BUCKET_DDL);
+    this.rearmAtBoot();
   }
 
   get b(): number {
@@ -395,16 +396,21 @@ export class DirBucket extends DirectoryObject {
       this.holdKinds([kind], now);
       const up = this.upsert(a.shard, now, gen, "shard");
       // The legacy mirror (§9.2, m5): every row a registration inserts, a forward's included, until the mirror stops.
-      if (up.inserted && this.meta("mirror_stopped") === null) {
+      // Not a malformed name: its canonical form may route elsewhere (§2), and the registration's own legacy write
+      // holds the name as registered.
+      if (up.inserted && this.meta("mirror_stopped") === null && wellFormed(a.shard) === a.shard) {
         if (!this.hasMirror) {
           for (const sql of MIRROR_DDL) this.storage.sql.exec(sql);
           this.setMeta("mirror", "1");
         }
         this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_mirror (kind, key, at) VALUES (?, ?, ?)", ...canonicalId(a.shard), now);
+        return { ...up, queued: true };
       }
-      return up;
+      return { ...up, queued: false };
     });
-    if (r.inserted) this.queued(now);
+    // Armed in this synchronous section, before the answer: the alarm's write is covered by the output gate with
+    // the queued row (and a bucket that boots with a queue and no alarm arms one, `rearmAtBoot`).
+    if (r.queued) this.arm(++this.sinceArmed >= MIRROR_BATCH ? now : now + MIRROR_WAIT_MS);
     return { ok: true, registeredAt: r.registeredAt, gen: r.gen, p: DIR_PROTOCOL, layout: this.record()!, legacy: null };
   }
 
@@ -457,24 +463,34 @@ export class DirBucket extends DirectoryObject {
 
   // ---------------------------------------------------------------------------------------------- the legacy mirror
 
-  /** The alarm as this instance last set it (undefined: not read since boot), and rows queued since it was armed. */
-  private armed: number | null | undefined;
+  /** Rows queued since the alarm last ran (the 1,000-row trigger; in memory, a reset only delays it to the 60 s). */
   private sinceArmed = 0;
 
   private get hasMirror(): boolean {
     return this.meta("mirror") !== null;
   }
 
-  private async arm(at: number): Promise<void> {
-    if (this.armed === undefined) this.armed = await this.storage.getAlarm();
-    if (this.armed !== null && this.armed <= at) return;
-    this.armed = at;
-    await this.storage.setAlarm(at);
+  /**
+   * Arms the alarm at `at` unless this bucket set one at or before it (`mirror_alarm`, cleared when the alarm runs):
+   * synchronous, with no `getAlarm()` first, so it is issued in the caller's section (§9.2, I15).
+   */
+  private arm(at: number): void {
+    const set = this.meta("mirror_alarm");
+    if (set !== null && Number(set) <= at) return;
+    this.setMeta("mirror_alarm", String(at));
+    void this.storage.setAlarm(at);
   }
 
-  /** A row was queued: the drain runs 60 s after the oldest, or now once a batch is full (§9.2). */
-  private queued(now: number): void {
-    void this.arm(++this.sinceArmed >= MIRROR_BATCH ? now : now + MIRROR_WAIT_MS);
+  /** A queue with no alarm (a reset between the queued row and the arm, an alarm that exhausted its retries) is armed at boot. */
+  private rearmAtBoot(): void {
+    if (this.meta("mirror_stopped") !== null || !this.hasMirror) return;
+    const first = this.rows("SELECT at FROM _ember_dir_mirror ORDER BY at, kind, key LIMIT 1")[0];
+    if (!first) return;
+    void this.storage.getAlarm().then((cur) => {
+      if (cur !== null) return;
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'mirror_alarm'");
+      this.arm(Math.max(Date.now(), Number(first.at) + MIRROR_WAIT_MS, Number(this.meta("mirror_retry_at") ?? 0)));
+    });
   }
 
   /**
@@ -484,7 +500,7 @@ export class DirBucket extends DirectoryObject {
    * and the bucket backs off (1 s doubling to 60 s, with jitter), reset by the next ack.
    */
   async alarm(): Promise<void> {
-    this.armed = null;
+    this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'mirror_alarm'");
     this.sinceArmed = 0;
     if (this.meta("mirror_stopped") !== null || !this.record() || !this.hasMirror) return;
     const now = Date.now();
@@ -514,7 +530,8 @@ export class DirBucket extends DirectoryObject {
       });
       const first = this.rows("SELECT at FROM _ember_dir_mirror ORDER BY at, kind, key LIMIT 1")[0];
       const full = this.rows("SELECT 1 FROM _ember_dir_mirror LIMIT 1 OFFSET ?", MIRROR_BATCH - 1).length > 0;
-      if (first) await this.arm(full ? Date.now() : Number(first.at) + MIRROR_WAIT_MS);
+      if (ans.skipped?.length) console.warn(`ember: shard catalog: global:main skipped ${ans.skipped.length} mirrored row(s) its version refuses`, ans.skipped.slice(0, 10));
+      if (first) this.arm(full ? Date.now() : Number(first.at) + MIRROR_WAIT_MS);
       return;
     }
     if (ans.ok) {
@@ -536,7 +553,7 @@ export class DirBucket extends DirectoryObject {
       this.setMeta("mirror_backoff", String(backoff));
       this.setMeta("mirror_retry_at", String(at));
     });
-    await this.arm(at);
+    this.arm(at);
   }
 
   /** The mirror's state, for tests and status: queued rows, whether it stopped, the freeze it persisted. */
@@ -567,7 +584,7 @@ const MIRROR_BACKOFF_MAX_MS = 60_000;
 
 /** `global:main.legacyMirror`'s answer (§9.2): a refusal is an answer, so it crosses RPC intact. */
 export type LegacyMirrorAnswer =
-  | { ok: true; state: "applied"; applied: number }
+  | { ok: true; state: "applied"; applied: number; /** Rows this version refuses (dequeued, logged). */ skipped?: string[] }
   | { ok: true; state: "retired" }
   | { ok: true; state: "frozen"; legacyFrozenAt: number }
   | { ok: false; code: "Unavailable"; reason: "directory" | "protocol"; message: string };
