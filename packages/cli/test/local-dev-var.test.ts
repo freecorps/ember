@@ -1,0 +1,61 @@
+// EMBER_LOCAL_DEV (#285): the one signal that turns Better Auth's rate limiter off by default. Only `ember dev`'s local
+// Worker carries it; a deploy, even of an environment named `local` (which sets EMBER_ENV=local), never does.
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { LOCAL_DEV_VAR as AUTH_LOCAL_DEV_VAR } from "@freecorps/ember-auth";
+import { afterAll, describe, expect, it } from "vitest";
+import { projectFrom, validateConfig, type EmberConfigFile, type Project } from "../src/config.ts";
+import { buildMetadata, componentBindings, deploy, type DeployOptions } from "../src/deploy/index.ts";
+import { LOCAL_DEV_VAR } from "../src/deploy/plan.ts";
+import { miniflareOptions } from "../src/local.ts";
+import { fakeAccount } from "./fake-account.ts";
+import { TMP } from "./helpers.ts";
+
+const root = join(TMP, `local-dev-var-${process.pid}`);
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+let n = 0;
+function repo(extra: Partial<EmberConfigFile> = {}): Project {
+  const dir = join(root, `p${n++}`);
+  mkdirSync(dir, { recursive: true });
+  const config = validateConfig({ project: "chat", compatibilityDate: "2026-10-01", environments: { local: {}, prod: {} }, ...extra });
+  writeFileSync(join(dir, "ember.json"), JSON.stringify(config, null, 2));
+  return projectFrom(dir, config);
+}
+const CODE = "export default { fetch() { return new Response('ok') } }";
+const prebuilt: NonNullable<DeployOptions["prebuilt"]> = {
+  build: { code: CODE, entry: "entry.mjs", outFile: "index.js", bytes: CODE.length, sha256: "f".repeat(64), auth: null },
+  hasCrons: false,
+  schemaVersion: "a".repeat(64),
+};
+const run = (cf: ReturnType<typeof fakeAccount>, project: Project, env: string) =>
+  deploy(project, { env, token: "t", accountId: "acc", fetch: cf.fetchImpl, prebuilt, registry: false, log: () => {} });
+const uploaded = (cf: ReturnType<typeof fakeAccount>) => cf.calls.findLast((c) => c.metadata)!.metadata.bindings as Array<{ type: string; name: string; text?: string }>;
+
+describe("EMBER_LOCAL_DEV: ember dev only", () => {
+  it("is the name @freecorps/ember-auth reads", () => {
+    expect(LOCAL_DEV_VAR).toBe("EMBER_LOCAL_DEV");
+    expect(AUTH_LOCAL_DEV_VAR).toBe(LOCAL_DEV_VAR);
+  });
+
+  it("ember dev's local Worker carries it (with EMBER_ENV=local)", () => {
+    const options = miniflareOptions(repo(), prebuilt.build, { persist: false }) as unknown as { workers: Array<{ config: { env: Record<string, unknown> } }> };
+    expect(options.workers[0]!.config.env).toMatchObject({ EMBER_ENV: { type: "text", value: "local" }, EMBER_LOCAL_DEV: { type: "text", value: "1" } });
+  });
+
+  it("a deploy plan for an environment named `local` does not carry it (EMBER_ENV=local alone does not turn the limiter off)", async () => {
+    const bindings = buildMetadata({ project: "chat", env: "local", compatibilityDate: "2026-10-01", provisionedClasses: [] }).metadata.bindings;
+    expect(bindings).toContainEqual({ type: "plain_text", name: "EMBER_ENV", text: "local" });
+    expect(bindings.map((b) => b.name)).not.toContain(LOCAL_DEV_VAR);
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    await run(cf, repo(), "local");
+    expect(uploaded(cf).map((b) => b.name)).toContain("EMBER_ENV");
+    expect(uploaded(cf).map((b) => b.name)).not.toContain(LOCAL_DEV_VAR);
+  });
+
+  it("ember deploy refuses it in ember.json vars (before any Cloudflare call), and as a component binding", async () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    await expect(run(cf, repo({ environments: { prod: { vars: { EMBER_LOCAL_DEV: "1" } } } }), "prod")).rejects.toThrow(/ember\.json vars: EMBER_LOCAL_DEV marks the Worker `ember dev` runs/);
+    expect(cf.calls).toEqual([]);
+    expect(() => componentBindings({ x: { bindings: [{ type: "ratelimit", name: LOCAL_DEV_VAR, limit: 1, period: 60 }] } }, "chat", "prod")).toThrow(/reserved/);
+  });
+});

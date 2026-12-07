@@ -19,7 +19,8 @@ import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, t
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
-import { EMBER_SESSION_ENDPOINT, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type PasswordHooks, type UserChangeEvent } from "./options.ts";
+import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type PasswordHooks, type UserChangeEvent } from "./options.ts";
+import { authRoutes, type AuthRoutes } from "./routes.ts";
 import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
   assertPasswordRules,
@@ -312,14 +313,33 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         database: doSqliteAdapter(executor),
         password,
         ...(sync ? { onUserChange: (event, user) => sync(event, user, { storage: ctx.storage, env }) } : {}),
-        // `ember dev` sets EMBER_ENV=local (the runtime's other dev-only paths read the same var): rate limiting off.
-        ...(env.EMBER_ENV === "local" ? { local: true } : {}),
+        // Only `ember dev` sets it (never EMBER_ENV, which `ember deploy --env local` would also produce).
+        ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
+        routable: (request) => this.#routable(request),
       });
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
       this.auth = bounded(() => betterAuth(this.options)) as unknown as AuthInstance;
       const userFields = getAuthTables(this.options).user?.fields ?? {};
       this.hiddenUser = hiddenFieldsOf("user", userFields, hiddenUserFieldsOf(config));
       if (!opts?.deferBoot) void ctx.blockConcurrencyWhile(() => this.boot());
+    }
+
+    #routes: AuthRoutes | undefined;
+
+    /**
+     * Whether Better Auth's router serves this request (`routes.ts`), asked by the rate limiter's rules: a path no
+     * endpoint serves writes no limiter row. Base path as the router derives it (`new URL(ctx.baseURL).pathname`, the
+     * configured `basePath` when the base URL comes from the request). On any doubt, the request is limited.
+     */
+    async #routable(request: Request): Promise<boolean> {
+      try {
+        const ctx = (await this.auth.$context) as { baseURL?: string; options: BetterAuthOptions };
+        this.#routes ??= authRoutes(this.auth.api);
+        const basePath = ctx.baseURL ? new URL(ctx.baseURL).pathname : (ctx.options.basePath ?? DEFAULT_BASE_PATH);
+        return this.#routes(request, basePath, ctx.options.advanced?.skipTrailingSlashes ?? false);
+      } catch {
+        return true;
+      }
     }
 
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */

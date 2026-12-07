@@ -12,14 +12,17 @@
       { "name": "AUTH_PW", "class_name": "PwAuth" },
       { "name": "AUTH_NOSYNC", "class_name": "NoSyncAuth" },
       { "name": "AUTH_RL", "class_name": "RateLimitAuth" },
-      { "name": "AUTH_RL_LOCAL", "class_name": "LocalRateLimitAuth" }
+      { "name": "AUTH_RL_LOCAL", "class_name": "LocalRateLimitAuth" },
+      { "name": "AUTH_RL_NAMED", "class_name": "NamedLocalRateLimitAuth" },
+      { "name": "AUTH_RL_LAZY", "class_name": "LazyRateLimitAuth" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Auth", "SqlBox", "LazyAuth"] },
     { "tag": "v2", "new_sqlite_classes": ["PwAuth"] },
     { "tag": "v3", "new_sqlite_classes": ["NoSyncAuth"] },
-    { "tag": "v4", "new_sqlite_classes": ["RateLimitAuth", "LocalRateLimitAuth"] }
+    { "tag": "v4", "new_sqlite_classes": ["RateLimitAuth", "LocalRateLimitAuth"] },
+    { "tag": "v5", "new_sqlite_classes": ["NamedLocalRateLimitAuth", "LazyRateLimitAuth"] }
   ],
   "vars": {
     "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789",

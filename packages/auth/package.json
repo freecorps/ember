@@ -80,7 +80,8 @@
     "@better-auth/core": "~1.7.28",
     "@better-auth/utils": "0.5.1",
     "better-auth": "~1.7.28",
-    "jose": "^6.2.3"
+    "jose": "^6.2.3",
+    "rou3": "^0.9.1"
   },
   "devDependencies": {
     "@better-auth/expo": "~1.7.28",

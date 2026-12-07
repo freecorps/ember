@@ -62,8 +62,10 @@ export const pwLazy = emberAuthLazy(async () => ({ default: passwordsConfig }), 
 /**
  * Better Auth's rate limiter with Ember's defaults (#285): a config that says nothing about `rateLimit`, in its own Auth
  * DO (`AUTH_RL`, requests with `x-auth: rl`). This harness sets no `EMBER_ENV`, as a Worker that embeds the runtime may
- * not: the deployed default. `AUTH_RL_LOCAL` (`x-auth: rl-local`) is the same object under `ember dev`'s
- * `EMBER_ENV=local`.
+ * not: the deployed default. The same config:
+ * - `AUTH_RL_LOCAL` (`x-auth: rl-local`): under `ember dev` (`EMBER_LOCAL_DEV=1`, what `startLocal` sets);
+ * - `AUTH_RL_NAMED` (`x-auth: rl-named`): a deployed environment named `local` (`EMBER_ENV=local` and nothing else);
+ * - `AUTH_RL_LAZY` (`x-auth: rl-lazy`): the generated Worker's form, `emberAuthLazy`.
  */
 const rateLimitConfig = defineAuth({ emailAndPassword: { enabled: true } });
 export const rlAuth = emberAuth(rateLimitConfig, { project: "rl", binding: "AUTH_RL" });
@@ -71,9 +73,17 @@ export const RateLimitAuth = rlAuth.Auth;
 export const rlLocalAuth = emberAuth(rateLimitConfig, { project: "rl", binding: "AUTH_RL_LOCAL" });
 export class LocalRateLimitAuth extends rlLocalAuth.Auth {
   constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
+    super(ctx, { ...env, EMBER_LOCAL_DEV: "1" });
+  }
+}
+export const rlNamedAuth = emberAuth(rateLimitConfig, { project: "rl", binding: "AUTH_RL_NAMED" });
+export class NamedLocalRateLimitAuth extends rlNamedAuth.Auth {
+  constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
     super(ctx, { ...env, EMBER_ENV: "local" });
   }
 }
+export const rlLazyAuth = emberAuthLazy(async () => ({ default: rateLimitConfig }), { project: "rl", binding: "AUTH_RL_LAZY" });
+export const LazyRateLimitAuth = rlLazyAuth.Auth;
 
 /**
  * Plain SQLite DO for the adapter conformance suite (no Better Auth instance, no boot DDL), and where the config's
@@ -97,6 +107,8 @@ export default {
       : which === "pw-lazy" ? pwLazy
       : which === "rl" ? rlAuth
       : which === "rl-local" ? rlLocalAuth
+      : which === "rl-named" ? rlNamedAuth
+      : which === "rl-lazy" ? rlLazyAuth
       : request.headers.get("x-lazy") === "1" ? lazyAuth
       : auth;
     const handled = await a.fetch(request);

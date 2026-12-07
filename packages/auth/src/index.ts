@@ -13,6 +13,9 @@ export {
   DEFAULT_COOKIE_CACHE_MAX_AGE,
   DEFAULT_JWT_TTL,
   jwtIssuer,
+  LOCAL_DEV_VAR,
+  RATE_LIMIT_EXEMPT_PATHS,
+  RATE_LIMIT_IP_HEADERS,
   resolveAuthOptions,
 } from "./options.ts";
 export type { PasswordHooks, ResolveOptions, UserChangeEvent, UserChangeHook } from "./options.ts";

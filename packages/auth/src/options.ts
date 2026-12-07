@@ -9,6 +9,7 @@ import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import { createAuthEndpoint, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { bearer, jwt } from "better-auth/plugins";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
+import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
 
 import { DEFAULT_BASE_PATH, jwtIssuer } from "./settings.ts";
@@ -45,19 +46,55 @@ export interface ResolveOptions {
   password?: PasswordHooks;
   onUserChange?: UserChangeHook;
   /**
-   * The Auth DO runs under `ember dev` (`EMBER_ENV=local`): Better Auth's rate limiter defaults to off. Absent or
-   * false is a deployed app (`ember deploy`, or a Worker that embeds the runtime), where it defaults to on. An explicit
-   * `rateLimit.enabled` in the config wins either way.
+   * The Auth DO runs under `ember dev` (`EMBER_LOCAL_DEV=1`, `LOCAL_DEV_VAR`): Better Auth's rate limiter defaults to
+   * off. Absent or false is a deployed app (`ember deploy`, or a Worker that embeds the runtime), where it defaults to
+   * on. An explicit `rateLimit.enabled` in the config wins either way.
    */
   local?: boolean;
+  /**
+   * Whether Better Auth's router has an endpoint for this request (method and path; the Auth DO answers it from the
+   * router's own table, `routes.ts`). Better Auth runs its rate limiter before routing, so without it a request to a
+   * path no endpoint serves (or a CORS preflight) would write a limiter row before its 404: with it, every
+   * `customRules` entry and a catch-all `/**` skip such requests (the router still answers them, 404).
+   */
+  routable?: (request: Request) => boolean | Promise<boolean>;
 }
 
+export { RATE_LIMIT_IP_HEADERS };
+
 /**
- * The header the rate limiter keys on, unless the config names its own (`advanced.ipAddress.ipAddressHeaders`):
- * Cloudflare sets `cf-connecting-ip` on every request from the internet and a client cannot forge it. Better Auth's own
- * default, `x-forwarded-for`, is whatever the client sends.
+ * The var only `ember dev` sets (`startLocal`, `packages/cli/src/local.ts`) on its local Worker: Better Auth's rate
+ * limiter defaults to off there. `ember deploy` never uploads it (it refuses it in `ember.json` `vars`, and `ember env`
+ * refuses every `EMBER_*` name); a Worker that embeds the runtime must never set it in production.
  */
-export const RATE_LIMIT_IP_HEADERS: readonly string[] = ["cf-connecting-ip"];
+export const LOCAL_DEV_VAR = "EMBER_LOCAL_DEV";
+
+/**
+ * Paths Ember exempts from Better Auth's rate limiter by default (`customRules: { <path>: false }`), relative to
+ * `basePath`. `/get-session` and `/token` need a valid session token already (high entropy, nothing to guess) and are
+ * what every client, SSR proxy and `remoteAuth` satellite calls to refresh its JWT, often many users behind one address;
+ * `/ok` is the health check. A `customRules` key of the app's that matches the path wins (Better Auth uses the first
+ * key that matches, and Ember's come after the app's).
+ */
+export const RATE_LIMIT_EXEMPT_PATHS: readonly string[] = ["/get-session", "/token", "/ok"];
+
+type RateLimitRules = NonNullable<NonNullable<BetterAuthOptions["rateLimit"]>["customRules"]>;
+type RateLimitRule = RateLimitRules[string];
+
+/**
+ * The app's `customRules`, then Ember's exemptions for the paths the app did not name. With `routable` (the Auth DO),
+ * every rule also skips requests no endpoint serves, and a catch-all `/**` (unless the app has one) does the same for
+ * paths no rule names: Better Auth then neither counts nor writes them, and its router answers 404.
+ */
+function rateLimitRules(app: RateLimitRules | undefined, routable: ResolveOptions["routable"]): RateLimitRules {
+  const rules: RateLimitRules = { ...app };
+  for (const path of RATE_LIMIT_EXEMPT_PATHS) if (!Object.hasOwn(rules, path)) rules[path] = false;
+  if (!routable) return rules;
+  if (!Object.hasOwn(rules, "/**")) rules["/**"] = (_request, current) => current;
+  const onlyRoutable = (rule: RateLimitRule): RateLimitRule =>
+    rule === false ? false : async (request, current) => ((await routable(request)) ? (typeof rule === "function" ? rule(request, current) : rule) : false);
+  return Object.fromEntries(Object.entries(rules).map(([path, rule]) => [path, onlyRoutable(rule)]));
+}
 
 const PROJECT_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 
@@ -195,11 +232,9 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
     advanced: {
       ...options.advanced,
       cookiePrefix: r.project,
-      ipAddress: {
-        ...options.advanced?.ipAddress,
-        // Better Auth treats an empty list as unset (`x-forwarded-for`), so it gets the Cloudflare header too.
-        ipAddressHeaders: options.advanced?.ipAddress?.ipAddressHeaders?.length ? options.advanced.ipAddress.ipAddressHeaders : [...RATE_LIMIT_IP_HEADERS],
-      },
+      // Ember reads an empty list as unset (`cf-connecting-ip`), where Better Auth would read it as "no header" and fall
+      // back to the client-chosen `x-forwarded-for` (`client-ip.ts`).
+      ipAddress: { ...options.advanced?.ipAddress, ipAddressHeaders: clientIpHeaders(options.advanced?.ipAddress?.ipAddressHeaders) },
     },
     session: {
       ...options.session,
@@ -212,7 +247,12 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
     },
     // No secondaryStorage (PLAN §9): rate limits live in the Auth DO's SQLite. On by default in a deployed app (#285):
     // Better Auth's own default is `NODE_ENV === "production"`, which no Ember Worker sets. Off under `ember dev`.
-    rateLimit: { ...options.rateLimit, enabled: options.rateLimit?.enabled ?? !r.local, storage: options.rateLimit?.storage ?? "database" },
+    rateLimit: {
+      ...options.rateLimit,
+      enabled: options.rateLimit?.enabled ?? !r.local,
+      storage: options.rateLimit?.storage ?? "database",
+      customRules: rateLimitRules(options.rateLimit?.customRules, r.routable),
+    },
   };
   if (baseURL) out.baseURL = baseURL;
   if (r.secret) out.secret = r.secret;

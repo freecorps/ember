@@ -126,15 +126,21 @@ export function columnDDL(c: ColumnSpec, { withReferences = true }: DDLOptions =
 }
 
 /**
- * Indexes of the Auth DO only (not in `TableSpec.indexes`, so the org shards' replicas and codegen do not change):
- * `user(createdAt)`, the order of the dashboard's user list (`listUsers`: newest first, a page without sorting the
- * table). `CREATE INDEX IF NOT EXISTS`: an existing database gets it on the next boot (the schema fingerprint changes).
+ * Indexes of the Auth DO only (not in `TableSpec.indexes`, so the org shards' replicas and codegen do not change), by
+ * table key and field:
+ * - `user(createdAt)`, the order of the dashboard's user list (`listUsers`: newest first, a page without sorting the
+ *   table);
+ * - `rateLimit(lastRequest)`, Better Auth's prune of expired buckets (`DELETE ... WHERE lastRequest < ?`, run whenever
+ *   a bucket's window restarts), which would otherwise scan every bucket (#285).
+ * `CREATE INDEX IF NOT EXISTS`: an existing database gets it on the next boot (the schema fingerprint changes).
  */
+const EXTRA_INDEXES: Readonly<Record<string, string>> = { user: "createdAt", rateLimit: "lastRequest" };
+
 const extraIndexes = (t: TableSpec): TableSpec["indexes"] => {
-  if (t.key !== "user") return [];
-  const createdAt = t.columns.find((c) => c.field === "createdAt");
-  if (!createdAt || t.indexes.some((i) => i.columns[0] === createdAt.name)) return [];
-  return [{ name: `${t.name}_${createdAt.name}_idx`, columns: [createdAt.name], unique: false }];
+  const field = Object.hasOwn(EXTRA_INDEXES, t.key) ? EXTRA_INDEXES[t.key] : undefined;
+  const col = field === undefined ? undefined : t.columns.find((c) => c.field === field);
+  if (!col || t.indexes.some((i) => i.columns[0] === col.name)) return [];
+  return [{ name: `${t.name}_${col.name}_idx`, columns: [col.name], unique: false }];
 };
 
 const indexDDL = (t: TableSpec) =>
