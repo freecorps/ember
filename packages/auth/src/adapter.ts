@@ -65,8 +65,9 @@ export type DOSqliteAdapterConfig = {
  * `advanced.database.defaultFindManyLimit ?? 100`, one setting for every model. Its jwt plugin reads the whole `jwks`
  * table that way (`getAllKeys`: `/jwks` and JWT verification; `getLatestKey`, `getLatestKeyByAlg`: signing) and sorts
  * the rows itself: past 100 keys it misses the newest one, so `/jwks` stops publishing it and every signature mints
- * another key. The table stays small (the Auth DO prunes keys past their grace period, `refresh/keys.ts`), and
- * Ember's own key reads are SQL with no limit, so both see the same rows. Every other model keeps Better Auth's limit.
+ * another key. The table stays small (the Auth DO prunes keys past their grace period and, once, the keys those reads
+ * never published, `refresh/keys.ts`), and Ember's own key reads are SQL with no limit, so both see the same rows.
+ * Every other model keeps Better Auth's limit.
  */
 const WHOLE_TABLE_MODELS = ["jwks"];
 /** The `limit` that reads every row (the SQL gets no `LIMIT`). */
@@ -74,8 +75,10 @@ const ALL_ROWS = Number.MAX_SAFE_INTEGER;
 
 /**
  * `findMany` on a `WHOLE_TABLE_MODELS` model with no `limit` gets `ALL_ROWS`, before the factory would apply its
- * default. Patched on the factory's own object: its `transaction` without an implementation (`createAsIsTransaction`)
- * hands that same object to the callback, so a read inside a transaction is covered too.
+ * default. Applied in `build` to every adapter the factory makes, so every adapter Better Auth reads through is covered:
+ * the base one; with an executor that has transactions (the DO's `sqlStorageExecutor`), the one each transaction runs
+ * with (`txAdapter`, built by `build` per transaction executor); without, the factory's own object, which its
+ * `createAsIsTransaction` hands to the callback (patched in place, so that path is covered too).
  */
 function wholeTableReads(adapter: DBAdapter<BetterAuthOptions>, options: BetterAuthOptions): DBAdapter<BetterAuthOptions> {
   // The factory resolves a model by its schema key or its table name (`getDefaultModelName`): both are matched.

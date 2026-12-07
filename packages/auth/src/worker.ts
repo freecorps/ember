@@ -35,12 +35,14 @@ import {
 import {
   allKids,
   GrantKeyUnreadable,
+  JWKS_BATCH,
   jwksGraceMs,
   jwksNames,
   keyStatus,
   loadSigningKey,
   maintainJwks,
   missingKids,
+  newestFirst,
   RefreshDisabled,
   rewrapKeys,
   rotateJwkRows,
@@ -240,9 +242,9 @@ export interface EmberAuth {
    * the secret generation the key material is wrapped under (the CLI's confirmation before it deletes older ones).
    * `rotationId`: idempotent per id (`AuthRpc.rotateJwks`); `replayed` when the id was already applied.
    */
-  rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  rotateKeys(env?: AuthEnv, o?: { rotationId?: string }): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
   /** `POST /api/_ember/keys/rotate-once`: `rotateKeys` with the id required, through `AuthRpc.rotateJwksOnce`. */
-  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true }>;
+  rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<{ keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" }>;
   /** `GET /api/_ember/auth/status`: the grant key's state and `wrappedUnder`. */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
@@ -417,8 +419,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Before any event (the constructor's `blockConcurrencyWhile`, or the lazy `Auth` that wraps this one). */
     async boot(): Promise<void> {
       await this.migrate();
-      // #298: surplus live JWT keys retired and keys past `/jwks`' grace period deleted, before anything reads the table.
+      // #298, before anything reads `jwks`: the first boot moves out the keys no earlier version ever published; then
+      // surplus live keys retired, the signing key first by rowid, a bounded batch of past-grace rows deleted.
       const kept = maintainJwks({ sql: this.ctx.storage.sql, n: jwksNames(this.options), graceMs: jwksGraceMs(this.options), transaction: (fn) => this.ctx.storage.transactionSync(fn) });
+      if (kept.recovered) {
+        console.warn(
+          `ember: auth jwks recovered (#298): kept ${kept.recovered.kept} keys (the signing key and the ones /jwks published); ` +
+            `${kept.recovered.unpublished} keys no verifier ever had are deleted in batches of ${JWKS_BATCH}`,
+        );
+      }
       if (kept.error !== undefined) console.error(`ember: auth jwks maintenance (boot) failed: ${kept.error}`);
       // The boot does not initialize Better Auth: the secret config is recomputed with Better Auth's rules, inside the
       // re-wrap's try (a malformed `BETTER_AUTH_SECRETS` is logged and the re-wrap skipped, never a failed boot).
@@ -489,11 +498,16 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           const jwks = await this.getJwks();
           // The CLI copies `keys` into EMBER_AUTH_JWKS: an answer lacking a key the table publishes is refused (#298).
           const missing = n ? missingKids(jwks, sql, n, graceMs) : [];
-          if (missing.length) throw new Error(`auth: the JWKS lacks ${missing.length} published key(s) of the jwks table (${missing.slice(0, 3).join(", ")}${missing.length > 3 ? ", ..." : ""}); not answered`);
+          if (missing.length) {
+            const message = `auth: the JWKS lacks ${missing.length} published key(s) of the jwks table (${missing.slice(0, 3).join(", ")}${missing.length > 3 ? ", ..." : ""}); the rotation committed, its answer is refused`;
+            console.error(`ember: ${message}`);
+            throw new Error(message);
+          }
           // D-b12 step 2: the new JWT key is minted under the newest generation; the grant key follows it here too.
           await this.#rewrapKeys("rotation", c);
           const { wrappedUnder } = await keyStatus(sql, n, c);
-          return wrappedUnder === null ? jwks : { ...jwks, wrappedUnder };
+          const ordered: RotatedJwks = { ...jwks, order: "newest-first" };
+          return wrappedUnder === null ? ordered : { ...ordered, wrappedUnder };
         },
       });
     }
@@ -731,8 +745,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return toSessionInfo({ session: { id: key.id, expiresAt: Math.min(exp, Date.now() + 5 * 60_000) }, user });
     }
 
+    /** Better Auth's JWKS, newest key first (`newestFirst`: the CLI keeps the newest that fit in EMBER_AUTH_JWKS). */
     async getJwks(): Promise<JSONWebKeySet> {
-      return bounded(async () => (await this.auth.api.getJwks!()) as JSONWebKeySet);
+      return bounded(async () => {
+        const set = (await this.auth.api.getJwks!()) as JSONWebKeySet;
+        const n = jwksNames(this.options);
+        return n ? newestFirst(set, this.ctx.storage.sql, n) : set;
+      });
     }
 
     async api(endpoint: string, input: AuthApiInput = {}): Promise<AuthApiResult> {
@@ -902,13 +921,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string } = {}) => {
       const jwks = await stubOf(env).rotateJwks(o.rotationId === undefined ? {} : { rotationId: o.rotationId });
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" };
     },
     /** `EmberAuthHook.rotateKeysOnce`: `rotateKeys` with the id required, applied once (`AuthRpc.rotateJwksOnce`). */
     rotateKeysOnce: async (env: AuthEnv, rotationId: string) => {
       const jwks = await stubOf(env).rotateJwksOnce(rotationId);
       verifier = null;
-      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true };
+      return jwks as unknown as { keys: Array<Record<string, unknown>>; wrappedUnder?: number; replayed?: true; order?: "newest-first" };
     },
     status: (env: AuthEnv = getEnv()) => stubOf(env).authStatus(),
     verifier: getVerifier,
