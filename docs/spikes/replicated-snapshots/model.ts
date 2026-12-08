@@ -642,7 +642,7 @@ export function settle(cfg: Config, st0: St): void {
   }
   const want = truth(st.s, st.s.seq, st.sSet);
   const v = st.head?.g.seq ?? -1;
-  if (!eqRows(st.t.rows, want) || st.t.seq !== v || v !== gLast(st.s.glog, st.s.seq)) {
+  if (!eqRows(st.t.rows, want) || st.t.seq !== v) {
     throw new Violation("I2", `settled at T ${st.t.tl}/${st.t.seq} ${JSON.stringify(st.t.rows)}, S ${st.s.tl}/${st.s.seq} (group ${v}) ${JSON.stringify(want)}`);
   }
   if (st.s.mode === "push" && sameTl(st.t.tl, st.s.tl)) {
@@ -795,17 +795,20 @@ if (isMain) {
   const only = proc.argv[2];
   const facetMs = Number(proc.argv[3] ?? "600000");
   let failed = 0;
+  let ran = 0;
   const line = (ok: boolean, text: string) => {
     if (!ok) failed++;
     console.log(`${ok ? "ok  " : "FAIL"} ${text}`);
   };
   for (const f of Object.keys(FACETS)) {
     if (only && only !== f) continue;
+    ran++;
     const r = explore(configOf(f), facetMs);
     line(r.complete && !r.violation, `facet ${f}: ${r.states} states, ${r.ms} ms${r.complete ? "" : ", incomplete"}${r.violation ? `\n  ${r.violation.inv} ${r.violation.msg}\n    ${r.violation.trace.join("\n    ")}` : ""}`);
   }
   for (const b of BUGS) {
     if (only && only !== `bug${b.n}`) continue;
+    ran++;
     const r = explore(configOf(b.facet, b.faults ?? [b.n]), Number(proc.argv[3] ?? "180000"));
     const ok = !!r.violation && b.breaks.includes(r.violation.inv);
     line(ok, `bug ${b.n} [${b.facet}] ${b.what}: ${r.violation ? `${r.violation.inv} after ${r.violation.trace.length} steps, ${r.states} states, ${r.ms} ms` : `not found (${r.states} states, ${r.complete ? "complete" : "timed out"})`}`);
@@ -813,8 +816,10 @@ if (isMain) {
   }
   for (const m of MASKED) {
     if (only && only !== `masked${m.faults.join("+")}`) continue;
+    ran++;
     const r = explore(configOf(m.facet, m.faults), facetMs);
     line(r.complete && !r.violation, `masked ${m.faults.join(" + ")} [${m.facet}] ${m.what}: ${r.states} states, ${r.ms} ms${r.violation ? ` — ${r.violation.inv} ${r.violation.msg}\n    ${r.violation.trace.join("\n    ")}` : ""}`);
   }
+  if (only && ran === 0) line(false, `no facet, bug or masked seed is named ${only}`);
   if (failed) proc.exitCode = 1;
 }

@@ -536,7 +536,7 @@ Gone since revision 1:
 
 ## 12. Model check
 
-`docs/spikes/replicated-snapshots/model.ts` (≈ 820 lines). Run it with:
+`docs/spikes/replicated-snapshots/model.ts` (≈ 820 lines; a filter that names nothing fails). Run it with:
 
 ```
 node --experimental-transform-types --no-warnings docs/spikes/replicated-snapshots/model.ts [facet|bugN|maskedN] [ms]
@@ -621,7 +621,7 @@ The search is breadth-first and hash-compacted, like `packages/auth/test/refresh
 | 21 the fence stamps, publishes don't: an etag ABA (B2) | zombie | — | I2, 9, 0.3 s |
 | 23 no re-announcement after push stops serving (M4, F1) | push | — | I4, 9, 0.5 s |
 | 24 the switch is not re-validated after the fetch (M3) | switch | — | I3, 16, 0.2 s |
-| 25 a group's version is the publish cut (M7) | steady | — | I2, 2, < 0.01 s |
+| 25 a group's version is the publish cut (M7) | steady | — | I2, 5, 0.02 s (the target never becomes current) |
 | 26 a fuzzy snapshot applied as ready at `c0` (M1, F2) | fuzzy | — | I1, 4, < 0.01 s |
 | 27 push carries no lineage (m1, F1) | pushRestore | — | I1, 20, 43.8 s |
 | 17 + 27 a new lineage keeps old push rows, push without lineage | push | (17 alone: I1, 14) | I1, 15, 12.9 s |
