@@ -104,7 +104,7 @@ export interface EmberAuthHook {
     grantKey: "ok" | "unreadable" | "absent";
     wrappedUnder: number | null;
     /** `ember.refresh` mode "worker" (#217 b5, §11 row 10): the claims version record, live sessions, D-b22's rate. */
-    claimsVersion?: Record<string, unknown>;
+    claimsVersion?: object;
     sessions?: number;
     reconfirmRate?: number;
     beyondSupportedScale?: boolean;

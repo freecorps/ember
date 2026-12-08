@@ -6,10 +6,12 @@
 import { apiKey } from "@better-auth/api-key";
 import { bearer } from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
-import { authRefreshOptions, authStaticSettings, authTablesManifest, defineAuth } from "../../src/index.ts";
+import { authRefreshOptions, authStaticSettings as staticOf, authTablesManifest, defineAuth } from "../../src/index.ts";
 import { refreshOptionsOf } from "../../src/refresh/options.ts";
 import { sameStaticSettings } from "../../src/settings.ts";
 
+/** A config object's static settings (never null for one). */
+const authStaticSettings = (c: Parameters<typeof staticOf>[0]) => staticOf(c)!;
 const bad = (refresh: unknown, extra: Record<string, unknown> = {}) => () => defineAuth({ emailAndPassword: { enabled: true }, ember: { refresh, ...extra } as never });
 
 describe("defineAuth: ember.refresh", () => {
