@@ -25,7 +25,7 @@
 | D-r5 | **Set groups with their own version.** Kinds that receive exactly the same tables share one group, `g` = the hash of those tables' manifests (`replicatedVersion` restricted to them, `replica.ts:174-177`). A group's objects hold only its tables, so a table `.replicated({ to: ["org"] })` never reaches a `user` shard through a shared object (§10). A group's version is the seq of its last row (not the publish cut), and its deltas chain from that version. Today's applier, whose mark moves only with rows (`replica.ts:445`), then never sees a hole and never a phantom lag (M7, seeded bug 25). |
 | D-r6 | **Push is not in #220** (owner scope rule). No criterion needs it: criterion 2's bound is met by pull, and the issue's own DX contract documents freshness as `staleness` plus the fetch. The design of the push fast path below a target threshold is kept in §7 as follow-up F1, because it constrains the core. It sends deltas only, capped at the head, carrying the lineage, with re-announcements. The model keeps checking it. |
 | D-r7 | **When a target checks.** At boot (the first request after the object starts), then at most once per `staleness` (default **25 s**), on a request: HTTP, RPC, a WebSocket message or an app alarm. A shard holding at least one live subscription whose read set includes a `.replicated()` table it receives also arms an alarm at `staleness`. The alarm is disarmed when the last such subscription goes (D-55). The triggering request waits up to `waitMs` (default **250 ms**) for the check and the catch-up. Past that, it runs on the copy it has and the pull finishes in the background. A shard that serves nothing and watches nothing costs nothing (§6.1). |
-| D-r8 | **The head is cached per colo and per isolate, by its read time.** The Cache API entry gets `Expires` = the time of the R2 read + `headTtl` (default **3 s**). The isolate memo expires with the entry (its age comes from the entry's `Date`), behind a single-flight. So a head is never older than `headTtl` + the read's own latency, whichever layer served it (M5). The cache is an optimisation, never needed for correctness (I-r4). Where it does not exist (`*.workers.dev`, or a Durable Object without one, R-r1), reads cost one R2 GET per isolate per `headTtl` (§9). |
+| D-r8 | **The head is cached per colo and per isolate, by its read time.** The Cache API entry gets `Expires` = the time of the R2 read + `headTtl` (default **3 s**), **rounded up to the next whole second**, and carries the exact read time in a header; a reader treats an entry older than `headTtl` by that read time as a miss. (`Expires` is an HTTP date: truncated to the second, the entry would live 2–3 s and cost one more GET per colo inside `headTtl`, R-r1.) The isolate memo expires with the entry (its age comes from the entry's read time), behind a single-flight. So a head is never older than `headTtl` + the read's own latency, whichever layer served it (M5). The cache is an optimisation, never needed for correctness (I-r4). R-r1 measured `caches.default` inside Durable Objects on custom domains and on `*.workers.dev` alike, shared by the namespace's DOs within one colo. Where it is off, reads cost one R2 GET per isolate per `headTtl` (§9). |
 | D-r9 | **A switch is one applier call, re-validated after the fetch.** The target fetches every chunk and verifies the hashes. It then re-checks, synchronously, that its own lineage and mark still call for this snapshot (M3, seeded bug 24). It applies everything in **one** `_ember:replicaApply` call, the existing single-page path (`replica.ts:362`, `first` + `end`): one transaction, so a refused row aborts the whole switch (M8). In #220 a snapshot always fits one call (the size cap, D-r11). The paged switch for larger groups is part of follow-up F2. |
 | D-r10 | **Catch-up is one transaction, coalesced.** A target that fetched several deltas drops the entries at or below its mark, keeps the last op per `(table, _id)` with that op's own seq, and applies them in one applier call. A row changed 50 times while the shard was idle is written once, and a trigger on a replicated table fires once per row per catch-up (m2, documented in contracts.md). |
 | D-r11 | **The publisher is debounced and incremental.** A commit that logs a replicated change arms `global:main`'s alarm at `now + 1 s`, unless it is armed earlier. A publish turn writes one delta per touched group plus the head: **at most (groups touched + 1) class A operations, independent of the targets.** Past 64 deltas the publisher **merges** small deltas into one (O(delta bytes)). It snapshots a group only when the group is new, its set changed, an object is missing, the log has a gap, or its deltas outgrow half the snapshot (M6). A snapshot is read and written in one turn. A group above **20,000 rows or 32 MiB decoded** cannot be snapshotted that way, so in the pull layout a commit that would grow a group past that cap fails (Q6). Fuzzy multi-turn snapshots are part of follow-up F2. |
@@ -412,7 +412,7 @@ Its rows and mark roll back together, so it holds an older version of one lineag
 | Push today: `global:main` CPU (≈ 0.5 ms per delivery) | ≈ 8 min | ≈ 14 h | ≈ 58 days |
 | **Pull:** `global:main` class A (≤ 100 publishes × 2 PUTs, + merges, + one fence per boot) | ≈ 200 ($0.001) | same | same |
 | Pull: head GETs, Cache API working (≤ colos with active targets × 28,800) | ≤ 50 colos: 1.4M ($0.52) | ≤ 300 colos: 8.6M ($3.1) | ≤ 300 colos: 8.6M ($3.1) |
-| Pull: head GETs, isolate memo only (≤ min(isolates × 2,400, active targets × 288)) (m3) | 1k active: ≤ 288k ($0.10) | 100k: ≤ 28.8M ($10) | 10M: ≤ 2.9B ($1,040): **needs the Cache API** (R-r1) |
+| Pull: head GETs, isolate memo only (≤ min(isolates × 2,400, active targets × 288); R-r1 measured ≈ 0.5 isolates per active DO, so the second term binds) (m3) | 1k active: ≤ 288k ($0.10) | 100k: ≤ 28.8M ($10) | 10M: ≤ 2.9B ($1,040): **needs the Cache API**, which DOs have (R-r1) |
 | Pull: delta GETs (each active target fetches ≤ 100 deltas; with the Cache API, once per colo) | ≤ 100k ($0.04) | ≤ 10M ($3.6) | ≤ 1B ($360); with the Cache API ≈ 30k |
 | Pull: rows written on active targets (≤ 20 coalesced rows each) | 20k ($0.02) | 2M ($2) | 200M ($200) |
 | Pull: idle targets with no live replicated subscription | 0 | 0 | 0 |
@@ -423,9 +423,13 @@ Its rows and mark roll back together, so it holds an older version of one lineag
 - **DO time on targets.** A check is a memo or Cache API read (≈ 1 ms wall, ≪ 1 ms CPU) once per `staleness` per active shard, folded into a request that was running anyway, so it adds no DO request. Catch-ups take a few ms. Only the D-55 alarms add requests, and only for shards that show replicated data live: at 30 s, the reviewer's estimate is ≈ $0.43/day per 1,000; at 25 s it is $0.52 plus ≈ $0.05 of duration.
 - **Storage.** A snapshot per group, plus ≤ its size in deltas, plus the grace window: kilobytes for flags-sized data.
 - **The criterion "100 head reads from one colo within the TTL cause ≤ 1 R2 GET"** has two conditions:
-  - It holds where `caches.default` works for the target's Durable Object: on a custom domain, and only if DOs have it at all, which R-r1 checks before slice 2. Within one isolate it holds everywhere (single-flight + memo).
-  - **`caches.default` does not coalesce concurrent misses.** Concurrent reads in several isolates of one colo, right after the entry expires, each go to R2. So the criterion holds for reads staggered after the first fill, and for a burst it holds per isolate (m3; Q5).
-- **Fallback if R-r1 finds no Cache API in DOs.** The Worker entry, which has the Cache API on custom domains, can read the head and pass it with the request. The memo stays for WebSocket messages and alarms.
+  - It holds where `caches.default` works for the target's Durable Object. **R-r1: it does, on a custom domain and on `*.workers.dev`, per colo** (every DO of the namespace in the colo sees the entry; DOs in other colos and the Worker entry do not). Within one isolate it holds everywhere (single-flight + memo).
+  - **`caches.default` does not coalesce concurrent misses.** Concurrent reads in several isolates of one colo, before the first fill lands, each go to R2. So the criterion holds for reads staggered after the first fill, and for a burst it holds per isolate (m3; Q5).
+- **Measured (R-r1, [`replicated-rr1.md`](../spikes/remote/replicated-rr1.md)):** 100 DOs on 88 isolates in three US colos.
+  - Staggered over ≈ 2.4 s: per colo, 1 GET for the fill plus 0–4 for reads that started during it (fill 40–220 ms), then **0 GETs** for the rest of `headTtl` in 30 of 30 colo-rounds, with `Expires` rounded up (D-r8). With `Expires` truncated, 3 of 30 colo-rounds paid one more GET 2.1–2.3 s after the fill.
+  - A true burst (100 reads within ≈ 50 ms): 88 GETs, **1 per isolate**, the same with and without the Cache API.
+  - 1,000 idle-then-active DOs: 444–498 isolates, so the memo-only cost is ≈ 0.5 GETs per active DO when they all read within one `headTtl`.
+- **No fallback is needed.** The Worker-entry fallback (F11, #347) was for a DO without the Cache API; R-r1 found none.
 
 ## 10. Relations
 
@@ -734,10 +738,10 @@ The search is breadth-first and hash-compacted, like `packages/auth/test/refresh
     - the singleton guard's `pull` scenario.
 - **Unchanged:** `packages/flags` (all), `examples/files-auth-jobs/test/replicated.test.ts`.
 - **Remote (bench envelope, ≤ ≈ 1M rows written, an `ember-bench-*` Worker):**
-  - **R-r1** (before slice 2's cache code):
-    - `caches.default` from a Durable Object on a custom domain and on `workers.dev`;
-    - 100 targets in one colo reading the head within `headTtl`, staggered and as one concurrent burst → R2 GETs;
-    - how many isolates host 1,000 idle-then-active DOs (the memo-only fallback's real cost).
+  - **R-r1** (before slice 2's cache code), **done** ([`replicated-rr1.md`](../spikes/remote/replicated-rr1.md)):
+    - `caches.default` from a Durable Object on a custom domain and on `workers.dev`: **works on both, per colo**;
+    - 100 targets reading the head within `headTtl`, staggered and as one concurrent burst → R2 GETs: **per colo, 1 + the reads overlapping the fill when staggered (0 after it, with `Expires` rounded up); 1 per isolate in a burst**;
+    - how many isolates host 1,000 idle-then-active DOs (the memo-only fallback's real cost): **444–498**.
   - **R-r2:**
     - 10,000 targets (10k rows written per write; 20 writes ≈ 200k rows), each kept active by a driver at one request per 5 s, plus 100 holding a live subscription and otherwise idle;
     - write → `replicaStatus.seq` visible-latency distribution (p50, p99, max ≤ 35 s) while a second writer keeps the publisher busy;
@@ -753,12 +757,12 @@ The search is breadth-first and hash-compacted, like `packages/auth/test/refresh
 - **Q2, accepted: one private R2 bucket per environment** (`ember-<project>-<env>-replicas`). `ember deploy` creates it for new environments, and `ember replicas migrate` for existing ones. Accounts without R2 keep today's push, with today's limits and a deploy warning. A separate bucket keeps replicated rows out of any public files setup (§10.1).
 - **Q3, a follow-up** (F3, #340). `replicaStatus.checkedAt` is public API beyond the issue, and no criterion needs it.
 - **Q4, a follow-up** (F10, #346). #220 adds no `ember.json` setting: `staleness`, `headTtl` and `waitMs` stay internal constants, as `pushTargets` would with F1.
-- **Q5, accepted: criterion 4 is restated** as "≤ 1 R2 GET per colo when reads are staggered, ≤ 1 per isolate in a simultaneous burst" (§15; #220's issue body is updated). `caches.default` does not coalesce misses: in a burst, each isolate's first read goes to R2. If R-r1 finds no Cache API in Durable Objects, the per-colo half holds per isolate, and the Worker-entry fallback (§9) is F11 (#347).
+- **Q5, accepted: criterion 4 is restated** as "≤ 1 R2 GET per colo when reads are staggered, ≤ 1 per isolate in a simultaneous burst" (§15; #220's issue body is updated). `caches.default` does not coalesce misses: in a burst, each isolate's first read goes to R2. If R-r1 finds no Cache API in Durable Objects, the per-colo half holds per isolate, and the Worker-entry fallback (§9) is F11 (#347). R-r1 found it, on both hosts (§9).
 - **Q6, accepted: a size cap on replicated groups in the pull layout** (D-r11): 20,000 rows or 32 MiB decoded per group, and a commit that would pass it fails with `LimitExceeded`. Large groups (fuzzy snapshots, paged switches) are F2 (#339). That issue notes F2 may become a prerequisite of the Convex epic. Today's push has no such cap: it pages snapshots per target.
 - **Q7, accepted: the push fast path is deferred** (D-r6, F1, #338). In the pull layout, small apps see writes within ≤ 33 s instead of push's seconds, and live subscribers within the same bound through D-55's alarm. Slice 3 documents the change (§13). F1's design (§7) and its model facets are ready if an app needs seconds of latency.
 
 **Acceptance criteria and the issue's proposal.**
-- C4 as first worded does not hold for a simultaneous burst across isolates. It is restated (Q5), and its per-colo half depends on the Cache API in DOs (R-r1).
+- C4 as first worded does not hold for a simultaneous burst across isolates. It is restated (Q5), and its per-colo half depends on the Cache API in DOs, which R-r1 measured (§9).
 - The proposal's point 4 ("a target whose `rv` is ahead of the head resyncs") is insufficient, and with a second delivery path, harmful:
   - A restored `global:main` writes new rows under seq numbers targets already hold, so a target can be behind *and* wrong, which only the lineage (D-r2) detects (seeded bugs 1, 2 and 6).
   - A target legitimately ahead of a head it read before a delivery must not resync (seeded bugs 15 + 24).
@@ -777,7 +781,7 @@ The search is breadth-first and hash-compacted, like `packages/auth/test/refresh
 | F8 | The publisher as a generic publication for #249 | a comment on #249 | §10.4 | — |
 | F9 | The flags and example test files run a second time with R2 bound | #345 | §11.1 | test only |
 | F10 | `ember.json` `replicated: { staleness?, pushTargets? }` | #346 | §11.4 | 40 |
-| F11 | The Worker entry passes a cached head with the request (only if R-r1 finds no Cache API in DOs) | #347 | §9 | 60 |
+| F11 | The Worker entry passes a cached head with the request (only if R-r1 finds no Cache API in DOs): **not needed**, R-r1 found the Cache API in DOs | #347 | §9 | 60 |
 
 ## Appendix A: invariants
 
