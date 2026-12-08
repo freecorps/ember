@@ -8,16 +8,11 @@ import type { CapturedSession } from "../options.ts";
 import { withoutRegisteredClaims } from "./claims.ts";
 import { hash16 } from "./grant.ts";
 import type { SecretConfig } from "./keys.ts";
+import { bearerToken, GRANT_HEADER, REFRESH_HEADER, RESET_HEADER, signedBy, SKEW_MS, tryDecode } from "./wire.ts";
 
-/** `S` (§3.5): the clock skew every pair of clocks stays within, 1 s. */
-export const SKEW_MS = 1000;
+export { GRANT_HEADER, REFRESH_HEADER, RESET_HEADER, SKEW_MS };
 /** No grant when `p` exceeds this many bytes of JSON (§2.2 step 3). */
 export const MAX_P_BYTES = 3000;
-/** The request header a client sends to force the DO path (`client-fresh`, §5.1). */
-export const GRANT_HEADER = "x-ember-grant";
-/** The internal answer headers (§2.2): the grant, and the reset of the caller's grant (§5.1). Stripped by the Worker. */
-export const REFRESH_HEADER = "x-ember-refresh";
-export const RESET_HEADER = "x-ember-grant-reset";
 
 const utf8 = new TextEncoder();
 
@@ -134,42 +129,15 @@ export function driftedClaims(a: Record<string, unknown>, b: Record<string, unkn
   return [...names].filter((k) => JSON.stringify(a[k]) !== JSON.stringify(b[k])).sort();
 }
 
-const fromAnyB64 = (s: string) => fromB64url(s.replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_"));
-
-/** Whether `sig` (base64 or base64url, padded or not) is HMAC-SHA256(`secret`, `value`), as the bearer plugin checks it. */
-async function signedBy(secret: string, value: string, sig: string): Promise<boolean> {
-  try {
-    const key = await crypto.subtle.importKey("raw", utf8.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-    return await crypto.subtle.verify("HMAC", key, fromAnyB64(sig) as Uint8Array<ArrayBuffer>, utf8.encode(value));
-  } catch {
-    return false;
-  }
-}
-
-const tryDecode = (s: string) => {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return s;
-  }
-};
-
 /**
  * The session token Better Auth would use for this request (§5.1, the precedence of §2.3 check 1): a bearer that
  * verifies (`<token>.<sig>` signed under the secret, URL-decoded; a raw token only when the app's bearer plugin lacks
  * `requireSignature`), whatever cookies the request also carries; else the signed session cookie. Null when neither.
  */
 export async function requestSessionToken(request: Request, o: { secret: string; cookieName: string; requireSignature: boolean }): Promise<string | null> {
-  const auth = request.headers.get("authorization");
-  if (auth && auth.slice(0, 7).toLowerCase() === "bearer ") {
-    const token = auth.slice(7).trim();
-    if (token && !token.includes(".")) {
-      if (!o.requireSignature) return token;
-    } else if (token) {
-      const [value = "", sig = ""] = (token.includes("%") ? tryDecode(token) : token).split(".");
-      if (value && sig && (await signedBy(o.secret, value, sig))) return value;
-    }
-  }
+  const bearer = await bearerToken(request, o);
+  // A bearer the plugin took replaced the session cookie, whether or not the session read then accepts it (b5-2).
+  if (bearer !== "none") return bearer.token;
   for (const part of (request.headers.get("cookie") ?? "").split(";")) {
     const i = part.indexOf("=");
     if (i < 0 || part.slice(0, i).trim() !== o.cookieName) continue;

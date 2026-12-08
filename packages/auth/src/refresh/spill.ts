@@ -11,10 +11,10 @@
  */
 import type { SqlLike } from "../ddl.ts";
 import { FOLDED_TABLE, hashRowKey, PAGE_SIZE, readFeedPoint, SPILL_TABLE, type AuthFeedSpill, type SafePoint } from "./feed.ts";
+import { FILTER_BITS, FILTER_BYTES, filterHas, filterIndex, spillMacInput } from "./wire.ts";
 
-/** Bits of the filter index: 2²³ bits, 1 MiB. */
-export const FILTER_BITS = 23;
-export const FILTER_BYTES = 2 ** FILTER_BITS / 8;
+export { FILTER_BITS, FILTER_BYTES, filterHas, filterIndex, spillMacInput };
+
 /** Pages indexed per transaction while a read fills the folds since the last one. */
 const FILL_PAGES = 4;
 /** Fill rounds before a read gives up (each round takes what folded meanwhile: 256 pages at most). */
@@ -23,23 +23,6 @@ const FILL_ROUNDS = 128;
 const q = (s: string) => `"${s.replaceAll('"', '""')}"`;
 const utf8 = new TextEncoder();
 
-/**
- * A key's filter index: the first 23 bits, big-endian, of its row hash `Kf(k)[0..12]` (the 24 bits of bytes 0–2 shifted
- * right by one), the same hash the pages carry, so the Worker derives it from `Kf("s:" + sid)` and `Kf("u:" + sub)`.
- */
-export function filterIndex(h: Uint8Array): number {
-  return ((h[0]! << 16) | (h[1]! << 8) | h[2]!) >>> 1;
-}
-
-/** Whether bit `i` is set in `bits` (bit `i` is `0x80 >> (i % 8)` of byte `i / 8`). */
-export function filterHas(bits: Uint8Array, i: number): boolean {
-  return (bits[i >> 3]! & (0x80 >> (i & 7))) !== 0;
-}
-
-/** The bytes a filter's `mac` covers: its own tag (b2-16: the pages' is `ember/feed-page/v1`), then every other field. */
-export function spillMacInput(f: Omit<AuthFeedSpill, "mac">): Uint8Array<ArrayBuffer> {
-  return utf8.encode(JSON.stringify(["ember/feed-spill/v1", f.ep, f.kid, f.from, f.to, f.bits])) as Uint8Array<ArrayBuffer>;
-}
 
 const ALPHABET = utf8.encode("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
 const ascii = new TextDecoder();
