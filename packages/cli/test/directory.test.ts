@@ -172,6 +172,23 @@ describe("ember shards directory prune --quarantined", () => {
     expect(String(row!.error)).toMatch(/^batch 1 of 1 \(2 rows\) may have been dropped: .*global:main is down.*; names: /);
   });
 
+  it("the thrown error carries the audit row's context, with the original error as its cause (#310)", async () => {
+    const lost = fakeWorker({ quarantine: QUARANTINE, failPost: 503 });
+    const { audit, rows } = await registry();
+    const e = (await pruneQuarantined(lost.target, "all", audit).then(() => null, (x: unknown) => x)) as Error & { cause?: unknown };
+    expect(await rows()).toEqual([expect.objectContaining({ outcome: "unknown", status: 503 })]);
+    expect(e.message).toMatch(/^ember shards directory prune: batch 1 of 1 \(2 rows\) may have been dropped: .*; 0 rows confirmed dropped before it; `ember shards directory status --quarantine` shows what remains; .*global:main is down/);
+    expect(e.message).toMatch(/ \(audit_log #\d+\)$/);
+    expect(e.cause).toBeInstanceOf(Error);
+    expect((e.cause as { status?: number }).status).toBe(503);
+    expect(String((e.cause as Error).message)).toMatch(/global:main is down/);
+    const refused = fakeWorker({ quarantine: QUARANTINE, failPost: 400 });
+    const r2 = await registry();
+    const e2 = (await pruneQuarantined(refused.target, "all", r2.audit).then(() => null, (x: unknown) => x)) as Error & { cause?: unknown };
+    expect(e2.message).toMatch(/^ember shards directory prune: batch 1 of 1 \(2 rows\) was refused before any drop; /);
+    expect((e2.cause as { status?: number }).status).toBe(400);
+  });
+
   it("long names: the bounded message keeps the batch, the confirmed count and the recovery command, and cuts only the name preview (CodeRabbit r4833492310)", async () => {
     const long = (i: number) => `org:${String(i).padStart(4, "0")}${"x".repeat(190)}`;
     const many: QuarantineReport = { entries: Array.from({ length: DROP_CHUNK + 20 }, (_, i) => ({ shard: long(i), rowId: i + 1, registeredAt: 1, at: 2 })), drops: [], dropped: [] };

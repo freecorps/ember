@@ -164,15 +164,17 @@ export async function pruneQuarantined(t: AdminTarget, names: string[] | "all", 
     const refused = e instanceof AdminApiError && PRE_DROP.has(e.status);
     const rows = `${batch.length} row${batch.length === 1 ? "" : "s"}`;
     // The batch's number, what is confirmed and the recovery command come first; only the name preview is cut.
-    const head =
+    const context =
       `batch ${at / DROP_CHUNK + 1} of ${Math.ceil(want.length / DROP_CHUNK)} (${rows}) ${refused ? "was refused before any drop" : "may have been dropped: its answer was lost or failed, so whether it was is unknown"}; ` +
-      `${dropped.length} row${dropped.length === 1 ? "" : "s"} confirmed dropped before it; \`ember shards directory status --quarantine\` shows what remains; ` +
-      `${String((e as Error).message).slice(0, 160)}`;
+      `${dropped.length} row${dropped.length === 1 ? "" : "s"} confirmed dropped before it; \`ember shards directory status --quarantine\` shows what remains; `;
+    const head = context + String((e as Error).message).slice(0, 160);
     const preview = `; names: ${JSON.stringify((summarizeArgs({ drop: batch }) as { drop: unknown }).drop)}`;
     const room = AUDIT_ERROR_MAX - head.length;
     const message = preview.length <= room ? head + preview : head + (room > 1 ? `${preview.slice(0, room - 1)}…` : "");
     await finish(refused ? "error" : "unknown", e instanceof AdminApiError ? e.status : 0, message).catch(() => undefined);
-    throw e;
+    // The operator sees what the audit row says (whether the batch may have been dropped, how to check), not the bare
+    // error, which stays reachable as `cause` (#310).
+    throw new Error(`ember shards directory prune: ${context}${String((e as Error).message)} (audit_log #${auditId})`, { cause: e });
   }
   try {
     await finish("ok", 200, null);
