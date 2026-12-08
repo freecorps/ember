@@ -16,11 +16,16 @@
 //                         session (the DO path: its first grant);
 //                refresh  `GET /api/auth/token` with `x-ember-grant` at c = 20, 50, 100, 20 s each, 200 sessions;
 //                         at c = 50, 8 s into the step, an agent signs out sessions 0–9 through `/sign-out`, and
-//                         every agent records per watched session its last 200 and first 401.
+//                         every agent records per watched session its last 200 and first 401;
+//                cookie   the cookie transport (b7): `GET /api/auth/token` as a browser, no bearer, a cookie jar per
+//                         session (the sign-in's cookies, then every answer's Set-Cookie), c = 50, 20 s, the 190
+//                         sessions still signed in; the first request of each takes the DO path, which sets the
+//                         grant cookie, every later one the Worker's.
 //   destroy    as auth-r7.ts: `ember destroy`, the load generator deleted, the account listed for `ember-bench-*`.
 //   analytics  Cloudflare's numbers per step: Worker requests per second and CPU, Auth DO requests and CPU.
-// The envelope (§12): ≤ 240,000 requests, ≈ $0.10. `*.workers.dev`'s Cache API stores nothing (the Worker builds no colo tier there), so this proof measures the
-// isolate tier; the colo tier and the colo grant are for the custom-domain proof of #283.
+// The envelope (§12): ≤ 240,000 requests, ≈ $0.10. `*.workers.dev`'s Cache API stores nothing (the Worker builds no
+// colo tier there), so this proof measures the isolate tier and the cookie transport; the colo tier and the colo grant
+// are for the custom-domain proof of #283.
 // Only `ember-bench-*` resources; synthetic users only (`@example.com`); secrets never printed; output redacted.
 
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -44,8 +49,8 @@ const EVIDENCE = join(import.meta.dir, "../evidence");
 const EV_FILE = join(EVIDENCE, "auth-refresh.json");
 const LOG_FILE = join(EVIDENCE, "auth-refresh-log.txt");
 
-// The envelope (§12): 200 sessions, c = 20/50/100 for 20 s each, ≤ 40,000 refreshes per step; with the setup
-// (≈ 600 requests) and the smoke, well under 240,000 requests.
+// The envelope (§12): 200 sessions, c = 20/50/100 for 20 s each plus the cookie step, ≤ 40,000 refreshes per step;
+// with the setup (≈ 600 requests) and the smoke, well under 240,000 requests.
 const USERS = 200;
 const SETUP_CONCURRENCY = 20;
 const STEPS = [20, 50, 100];
@@ -55,9 +60,11 @@ const REVOKE_AT_C = 50;
 const REVOKE_AFTER_MS = 8_000;
 const REVOKED = 10;
 const B_MS = 11_000; // A + S at the defaults (feedMaxAge 10 s, S = 1 s)
+const COOKIE_C = 50;
+const MEASURED_STEPS = STEPS.length + 1; // the bearer steps and the cookie step
 const IP_POOL = 1000;
 const ENVELOPE = 240_000;
-if (USERS > 1000 || STEPS.length > 3 || Math.max(...STEPS) > 100 || STEP_MS > 20_000 || MAX_REQUESTS_PER_STEP * STEPS.length + 4 * USERS + 1_300 > ENVELOPE) throw new Error("outside the envelope");
+if (USERS > 1000 || MEASURED_STEPS > 4 || COOKIE_C > 100 || Math.max(...STEPS) > 100 || STEP_MS > 20_000 || MAX_REQUESTS_PER_STEP * MEASURED_STEPS + 4 * USERS + 1_300 > ENVELOPE) throw new Error("outside the envelope");
 
 const assertBench = (name: string) => {
   if (!/^ember-bench-[a-z0-9-]+$/.test(name)) throw new Error(`refusing a resource not named ember-bench-*: ${name}`);
@@ -141,6 +148,8 @@ const AUTH_CONFIG = SAMPLE_AUTH_CONFIG.replace(
   `  plugins: [organization()],
   // Bench only (docs/spikes/remote/auth-refresh.md): the load agents send each synthetic client's address in x-bench-ip.
   advanced: { ipAddress: { ipAddressHeaders: ["x-bench-ip"] } },
+  // The cookie step's \`session_data\`, which the Worker re-issues with each refresh (#217 b7).
+  session: { cookieCache: { enabled: true, maxAge: 300 } },
   // The Worker refresh (#217): defaults otherwise (feedMaxAge 10 s, reconfirmAfter 24 h).
   ember: { refresh: { mode: "worker" } },`,
 );
@@ -318,7 +327,7 @@ const ipPool = Array.from({ length: IP_POOL }, (_, i) => `198.19.${(i >> 8) & 25
 // ------------------------------------------------------------------ the run
 
 type User = { email: string; password: string; name: string; ip: string };
-type Session = { token: string; ip: string; grant: string | null };
+type Session = { token: string; ip: string; grant: string | null; cookies: string | null };
 
 async function smoke(run: string) {
   // From the laptop: one user end to end; its second /token, sent with the first one's grant, is the Worker's.
@@ -348,23 +357,24 @@ async function setup(users: User[]): Promise<Session[]> {
   startAt = nextMinuteStart();
   await sleep(Math.max(0, startAt - 6_000 - Date.now()));
   const inOut = await runTasks("setup-sign-in", parts.map((p) => ({ kind: "signIn", users: p, keepTokens: true, startAt })));
-  const tokens = new Map<string, string>();
-  for (const x of inOut.results) for (const t of x.tokens ?? []) if (t.token) tokens.set(t.email, t.token);
+  const tokens = new Map<string, { token: string; cookies: string | null }>();
+  for (const x of inOut.results) for (const t of x.tokens ?? []) if (t.token) tokens.set(t.email, { token: t.token, cookies: t.cookies || null });
   for (const x of inOut.results) delete x.tokens;
   const signIn = summarize("setup-sign-in", SETUP_CONCURRENCY, startAt, inOut);
-  const live = users.map((u) => ({ token: tokens.get(u.email) ?? null, ip: u.ip })).filter((s): s is { token: string; ip: string } => !!s.token);
+  const live = users.map((u) => ({ token: tokens.get(u.email)?.token ?? null, cookies: tokens.get(u.email)?.cookies ?? null, ip: u.ip })).filter((s): s is { token: string; cookies: string | null; ip: string } => !!s.token);
   // The first grant of each session: one DO-path /token each, the 200 renewals the proof expects before steady state.
   startAt = nextMinuteStart();
   await sleep(Math.max(0, startAt - 6_000 - Date.now()));
   const gparts = Array.from({ length: SETUP_CONCURRENCY }, (_, a) => live.map((s, i) => ({ s, i })).filter((x) => x.i % SETUP_CONCURRENCY === a));
-  const g = await runTasks("setup-grants", gparts.map((p) => ({ kind: "grants", sessions: p.map((x) => x.s) })));
+  const g = await runTasks("setup-grants", gparts.map((p) => ({ kind: "grants", sessions: p.map((x) => ({ token: x.s.token, ip: x.s.ip })) })));
   const sessions: Session[] = live.map((s) => ({ ...s, grant: null }));
   g.results.forEach((r, a) => (r.grants ?? []).forEach((grant: string | null, k: number) => (sessions[gparts[a]![k]!.i]!.grant = grant)));
   const errs = g.results.flatMap((r) => Object.entries(r.errors ?? {}));
   const withGrant = sessions.filter((s) => s.grant).length;
-  say(`setup: ${live.length} sessions, ${withGrant} with a grant`, errs.length ? errs : "");
+  const withCookies = sessions.filter((s) => s.cookies?.includes(".session_token=")).length;
+  say(`setup: ${live.length} sessions, ${withGrant} with a grant, ${withCookies} with a session cookie`, errs.length ? errs : "");
   save({ windows: [...(state().windows ?? []).filter((w) => w.label !== "setup-grants"), { label: "setup-grants", start: startAt, end: Date.now(), minute: new Date(startAt).toISOString().slice(0, 16) }] });
-  ev.setup = { signUp: up, signIn, sessions: live.length, withGrant, grantErrors: Object.fromEntries(errs) };
+  ev.setup = { signUp: up, signIn, sessions: live.length, withGrant, withCookies, grantErrors: Object.fromEntries(errs) };
   flush();
   return sessions;
 }
@@ -391,7 +401,13 @@ function revocation(signOuts: Array<{ status: number; answeredAt: number }>, res
 async function runPhase() {
   const run = randomBytes(3).toString("hex");
   save({ session: { start: Date.now() } });
-  say(`envelope: ≤ ${MAX_REQUESTS_PER_STEP * STEPS.length} refreshes (cap) + ≈ ${4 * USERS + 1_300} setup and smoke requests ≤ ${ENVELOPE}; ≈ $0.10`);
+  // The account's totals before anything is deployed (the teardown records them again, after).
+  refresh();
+  ev.inventoryBeforeRun = await inventory();
+  say("inventory before the run:", ev.inventoryBeforeRun);
+  if (Object.values(ev.inventoryBeforeRun.emberBench).flat().length) throw new Error("ember-bench-* resources already on the account; refusing to start");
+  flush();
+  say(`envelope: ≤ ${MAX_REQUESTS_PER_STEP * MEASURED_STEPS} refreshes (cap) + ≈ ${4 * USERS + 1_300} setup and smoke requests ≤ ${ENVELOPE}; ≈ $0.10`);
   await deployLoadgen();
   await doDeploy();
   await smoke(run);
@@ -406,7 +422,7 @@ async function runPhase() {
     say(`${label}: start ${new Date(startAt).toISOString()}`);
     await sleep(Math.max(0, startAt - 6_000 - Date.now()));
     const revoke = c === REVOKE_AT_C;
-    const tasks: any[] = Array.from({ length: c }, (_, a) => ({ kind: "refresh", sessions, ips: ipPool, offset: Math.floor((a * sessions.length) / c), durationMs: STEP_MS, maxRequests: perAgent(c), startAt, ...(revoke ? { watch: Array.from({ length: REVOKED }, (_, k) => k) } : {}) }));
+    const tasks: any[] = Array.from({ length: c }, (_, a) => ({ kind: "refresh", sessions: sessions.map(({ token, ip, grant }) => ({ token, ip, grant })), ips: ipPool, offset: Math.floor((a * sessions.length) / c), durationMs: STEP_MS, maxRequests: perAgent(c), startAt, ...(revoke ? { watch: Array.from({ length: REVOKED }, (_, k) => k) } : {}) }));
     if (revoke) tasks.push({ kind: "signOut", sessions: sessions.slice(0, REVOKED).map((s) => ({ token: s.token, ip: s.ip })), at: startAt + REVOKE_AFTER_MS });
     const out = await runTasks(label, tasks);
     const signOuts = revoke ? (out.results.pop()?.signOuts ?? []) : [];
@@ -423,6 +439,29 @@ async function runPhase() {
     flush();
   }
   ev.refresh = steps;
+  flush();
+  // The cookie transport: the sessions still signed in, each with its own jar.
+  const cookieSessions = sessions.slice(REVOKED).filter((s) => s.cookies?.includes(".session_token="));
+  if (cookieSessions.length < (USERS - REVOKED) * 0.9) throw new Error("too few sessions with a session cookie for the cookie step");
+  {
+    const c = COOKIE_C;
+    const startAt = nextMinuteStart();
+    const label = `cookie-c${c}`;
+    say(`${label}: start ${new Date(startAt).toISOString()}, ${cookieSessions.length} sessions`);
+    await sleep(Math.max(0, startAt - 6_000 - Date.now()));
+    // Every agent owns its sessions (a jar is one browser): agent a takes every c-th session, from a.
+    const owned = Array.from({ length: c }, (_, a) => cookieSessions.filter((_, i) => i % c === a).map((s) => ({ cookies: s.cookies!, ip: s.ip })));
+    const out = await runTasks(label, owned.map((p) => ({ kind: "cookieRefresh", sessions: p, ips: ipPool, durationMs: STEP_MS, maxRequests: perAgent(c), startAt })));
+    const s: any = summarize(label, c, startAt, out);
+    s.sessions = cookieSessions.length;
+    s.cookies = out.results.reduce((acc: Record<string, number>, r) => {
+      for (const [k, n] of Object.entries((r.cookies ?? {}) as Record<string, number>)) acc[k] = (acc[k] ?? 0) + n;
+      return acc;
+    }, {});
+    say(`${label} cookies set by the answers:`, s.cookies);
+    ev.cookie = s;
+    flush();
+  }
   save({ session: { ...state().session!, end: Date.now() } });
   flush();
 }
@@ -592,13 +631,16 @@ try {
       failure ??= e;
     }
   }
-  // The lock covers the teardown too.
-  release();
   flush();
 }
-if (order.includes("analytics")) {
-  // GraphQL analytics lag the events by a minute or two.
-  if (order.includes("run")) await sleep(120_000);
-  await analyticsPhase();
+try {
+  if (order.includes("analytics")) {
+    // GraphQL analytics lag the events by a minute or two.
+    if (order.includes("run")) await sleep(120_000);
+    await analyticsPhase();
+  }
+} finally {
+  // The lock covers the whole run: teardown and analytics too.
+  release();
 }
 if (failure) process.exit(1);
