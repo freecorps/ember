@@ -245,6 +245,22 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     expect(s.tokenCalls()).toHaveLength(3);
   });
 
+  it("a plain mint overtaken by a fresh one never replaces its JWT, and answers the fresh one", async () => {
+    const s = server({ grants: true });
+    const auth = client(s);
+    await auth.ready();
+    await settle();
+    s.hold();
+    const plain = auth.fetchToken();
+    await settle();
+    // The fresh one is minted after the plain one and answers first.
+    const fresh = await auth.fetchToken({ fresh: true });
+    s.release();
+    expect(await plain).toBe(fresh);
+    expect(await auth.fetchToken()).toBe(fresh);
+    expect(s.tokenCalls()).toHaveLength(2);
+  });
+
   it("a session change drops the grant", async () => {
     const s = server({ grants: true });
     const store = memoryGrantStore();

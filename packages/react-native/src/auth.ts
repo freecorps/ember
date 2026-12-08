@@ -141,6 +141,9 @@ export class EmberAuthClient {
   private readonly now: () => number;
   private sessionToken: string | null = null;
   private jwt: { token: string; exp: number | null } | null = null;
+  /** Requests numbered as sent, and the number of the one whose JWT is cached: an older answer never replaces a newer one. */
+  private jwtSeq = 0;
+  private jwtApplied = 0;
   private jwtInFlight: Promise<string | null> | null = null;
   /** The mint `jwtInFlight` is, when it is a `fresh` one (a plain call may join it; a fresh call joins only it). */
   private jwtInFlightFresh = false;
@@ -250,8 +253,9 @@ export class EmberAuthClient {
   }
 
   /** `request`, plus `resetHere`: this answer carried the reset (an empty `set-auth-grant`) it applied. */
-  private async exchange<T>(path: string, init: { method?: string; body?: unknown; query?: Record<string, string>; fresh?: boolean }): Promise<{ status: number; data: T; headers: Headers; resetHere: boolean }> {
+  private async exchange<T>(path: string, init: { method?: string; body?: unknown; query?: Record<string, string>; fresh?: boolean }): Promise<{ status: number; data: T; headers: Headers; resetHere: boolean; seq: number }> {
     await this.loaded;
+    const seq = ++this.jwtSeq;
     const method = init.method ?? (init.body === undefined ? "GET" : "POST");
     const headers: Record<string, string> = { accept: "application/json" };
     if (init.body !== undefined) headers["content-type"] = "application/json";
@@ -291,7 +295,7 @@ export class EmberAuthClient {
     // Current: no reset since it was sent but its own (which it postdates).
     const current = sentSession !== null && sentSession === this.sessionToken && sentGen + (resetHere ? 1 : 0) === this.resetGen;
     const jwt = res.headers.get("set-auth-jwt");
-    if (jwt && current) this.jwt = { token: jwt, exp: jwtExpMs(jwt) };
+    if (jwt && current) this.cacheJwt(jwt, seq);
     if (grant && res.ok && current && this.grants && (path === "/token" || path === "/get-session")) {
       this.grant = grant;
       this.grantSeen = true;
@@ -305,7 +309,15 @@ export class EmberAuthClient {
     if (!res.ok) {
       throw new AuthError(res.status, String(data?.code ?? `HTTP_${res.status}`), String(data?.message ?? res.statusText ?? "auth request failed"));
     }
-    return { status: res.status, data: data as T, headers: res.headers, resetHere };
+    return { status: res.status, data: data as T, headers: res.headers, resetHere, seq };
+  }
+
+  /** Caches `token` unless a request sent after `seq` already cached its own (a fresh mint that overtook a plain one). */
+  private cacheJwt(token: string, seq: number): boolean {
+    if (seq < this.jwtApplied) return false;
+    this.jwtApplied = seq;
+    this.jwt = { token, exp: jwtExpMs(token) };
+    return true;
   }
 
   private dropGrant(): void {
@@ -439,7 +451,8 @@ export class EmberAuthClient {
           if (tries < MAX_RESET_REMINTS) continue;
           return t;
         }
-        this.jwt = { token: t, exp: jwtExpMs(t) };
+        // Overtaken: the newer JWT is the answer (never one minted before a revocation the newer one followed).
+        if (!this.cacheJwt(t, r.seq) && this.jwt) return this.jwt.token;
         return t;
       }
     } catch (e) {
