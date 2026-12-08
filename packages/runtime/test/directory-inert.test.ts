@@ -133,6 +133,44 @@ describe("slice 3's readers without the test flag (catalog §13 rows 3a/3b, the 
   });
 });
 
+describe("a restore of global:main in the build that ships (catalog §4.6, V10, V13; slice 4a1's always-on item 2)", () => {
+  const root = () => byName("_dir:root");
+  const restore = () =>
+    SELF.fetch("http://ember/api/_ember/restore", {
+      method: "POST",
+      headers: { authorization: "Bearer admin-secret", "content-type": "application/json" },
+      body: JSON.stringify({ shard: "global:main", bookmark: "0000000a-0000000b-0000000c-0123456789abcdef" }),
+    });
+  const recorded = async () => {
+    const t = await rowsOf(root(), "SELECT name FROM sqlite_master WHERE name = '_ember_dir_restores'");
+    return t.length ? Number((await rowsOf(root(), "SELECT COUNT(*) AS n FROM _ember_dir_restores"))[0]!.n) : 0;
+  };
+
+  it("the root records the restore and raises bcast_floor before anything is scheduled", async () => {
+    const before = await recorded();
+    // Local workerd has no PITR: the scheduling itself fails afterwards (501); the root's record stays.
+    expect((await restore()).status).toBe(501);
+    expect(await recorded()).toBe(before + 1);
+    expect((await rowsOf(root(), "SELECT v FROM _ember_rt_meta WHERE k = 'bcast_floor'"))[0]?.v).toBe("1");
+    expect((await rowsOf(gm(), "SELECT v FROM _ember_rt_meta WHERE k = 'restore_pending'"))[0]).toBeUndefined();
+  });
+
+  it("an unreachable root refuses it: 503 directory_unavailable after 3 attempts, nothing scheduled", async () => {
+    const before = await recorded();
+    // The root's `restorePrepared` shadowed on its instance: every RPC to it throws, as for an unreachable root.
+    await runInDurableObject(root(), (i: Shard) => void Object.defineProperty(i, "restorePrepared", { value: undefined, configurable: true }));
+    try {
+      const res = await restore();
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ ok: false, error: { code: "directory_unavailable" } });
+    } finally {
+      await runInDurableObject(root(), (i: Shard) => void delete (i as unknown as { restorePrepared?: unknown }).restorePrepared);
+    }
+    expect(await recorded()).toBe(before);
+    expect((await rowsOf(gm(), "SELECT v FROM _ember_rt_meta WHERE k = 'restore_pending'"))[0]).toBeUndefined();
+  });
+});
+
 describe("slice 2's directory paths without the test flag (CodeRabbit r4832167755, r4832167768)", () => {
   // A layout adopted by a caller outside this repository (`adopt` and `dirRegister` are slice 1's, always on): the
   // bucket still registers, and nothing of slice 2 runs. Last in the file: the root it adopts stays adopted.

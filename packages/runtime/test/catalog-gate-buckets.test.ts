@@ -6,7 +6,7 @@
 // (BB2), 503 + Retry-After on the HTTP mutation path (BB4), `Unavailable` to RPC callers (X-M3), the idle retry, the
 // persisted layout and the forward (§4.2). A bucket that cannot be reached is `dirTest.failRegister`; time is moved by
 // writing `dir_reg_until`/`dir_reg_due` and running the alarm (no real wait for a period).
-import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
 import { dirTest } from "../src/directory.ts";
@@ -33,9 +33,7 @@ type Inner = {
   holders: Map<WebSocket, "held" | "lost">;
   pending: unknown[];
   cut: WeakSet<WebSocket>;
-  dirBootScan(): void;
   regGate: { inFlight: boolean; run(): Promise<{ ok: boolean }> };
-  catalogKnown: boolean;
   registerOnce(name: string): Promise<void>;
   registrationDue(): boolean;
 };
@@ -371,14 +369,14 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
     expect(sent.until).toMatch(/^\d+$/);
     expect(sent.marker).toBe(sent.until);
     expect(sent.after).toBeNull(); // the failure recorded clears it
-    // The instance dies with the period's attempt in flight: the marker is set, no outcome recorded.
+    // The instance dies with the period's attempt in flight: the marker is set, no outcome recorded. A real eviction,
+    // then a request boots a new instance.
     await runInDurableObject(byName(name), (i: Shard) => inner(i).setMeta("dir_reg_attempt", inner(i).getMeta("dir_reg_until")!));
     dirTest.failRegister = 0;
     dirTest.registerAttempts = 0;
-    const out = await runInDurableObject(byName(name), (i: Shard) => {
-      inner(i).dirBootScan();
-      return { backoff: inner(i).getMeta("dir_reg_backoff"), attempt: inner(i).getMeta("dir_reg_attempt"), until: Number(inner(i).getMeta("dir_reg_until")) };
-    });
+    await evictDurableObject(byName(name));
+    expect((await api("query", { fn: "messages:list", args: { channel: "c" }, shard: name })).status).toBe(200);
+    const out = await runInDurableObject(byName(name), (i: Shard) => ({ backoff: inner(i).getMeta("dir_reg_backoff"), attempt: inner(i).getMeta("dir_reg_attempt"), until: Number(inner(i).getMeta("dir_reg_until")) }));
     expect(out).toMatchObject({ backoff: "4000", attempt: null });
     expect(out.until).toBeGreaterThan(Date.now());
     expect(dirTest.registerAttempts).toBe(0);
@@ -530,19 +528,19 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     send(c, 1, "lost");
     await sleep(50);
     await settled(name);
-    // An eviction: memory (the held entry, the holders, the cut set) is gone; the attachment keeps `hold`.
+    // A hibernation eviction: memory (the held entry, the holders, the cut set) is gone; the socket and its attachment's
+    // `hold` survive. A later mutation of that socket wakes the shard, whose boot scan cuts the socket first: the
+    // mutation must not commit before the client resends the lost one.
+    await evictDurableObject(byName(name));
+    send(c, 2, "after");
+    await sleep(50);
+    expect(c.frames.filter((m) => m.t === "mres")).toEqual([]);
     await runInDurableObject(byName(name), (i: Shard) => {
-      inner(i).pending.length = 0;
-      inner(i).holders.clear();
-      inner(i).dirBootScan();
+      expect(inner(i).pending).toEqual([]);
       const [ws] = (i as unknown as { ctx: DurableObjectState }).ctx.getWebSockets();
       expect(inner(i).cut.has(ws!)).toBe(true);
       expect([...inner(i).holders.values()]).toEqual(["lost"]);
     });
-    // A later mutation of that socket must not commit before the client resends the lost one.
-    send(c, 2, "after");
-    await sleep(50);
-    expect(c.frames.filter((m) => m.t === "mres")).toEqual([]);
     const gone = closed(c);
     await endPeriod(name);
     await runDurableObjectAlarm(byName(name));
@@ -558,15 +556,11 @@ describe("held socket mutations (catalog §5 steps 2 and 3, AA2, AA3)", () => {
     await settled(other);
     const dGone = closed(d);
     dirTest.failRegister = 0;
-    await runInDurableObject(byName(other), (i: Shard) => {
-      inner(i).pending.length = 0;
-      inner(i).holders.clear();
-      inner(i).setMeta("dir_registered", String(Date.now()));
-      inner(i).catalogKnown = false;
-      inner(i).dirBootScan();
-      expect(inner(i).getMeta("dir_reg_backoff")).toBeNull();
-    });
+    await runInDurableObject(byName(other), (i: Shard) => inner(i).setMeta("dir_registered", String(Date.now())));
+    await evictDurableObject(byName(other));
+    expect((await api("query", { fn: "messages:list", args: { channel: "c" }, shard: other })).status).toBe(200);
     expect((await dGone).code).toBe(1013);
+    expect(await meta(other, "dir_reg_backoff")).toBeNull();
   });
 });
 
