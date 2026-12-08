@@ -59,7 +59,8 @@ export interface FakeServerOptions {
   verify?: (token: string) => FakeIdentity | null;
   /**
    * Tokens refused as revoked (`revokeSockets` on the runtime, auth-refresh.md §5.1): a `hello`/`auth` with one is
-   * refused with `revoked: true`, and so is an HTTP call (401). Default: none.
+   * refused with `revoked: true`, and so is an HTTP call (400 for a query or mutation, 401 for an action, each entry
+   * of a batch). Default: none.
    */
   revoked?: (token: string) => boolean;
   /** Strict decoder for client frames (e.g. the runtime's `decodeClientMessage`); throws on bad frames. */
@@ -290,7 +291,13 @@ export class FakeEmberServer {
     let identity: FakeIdentity | null = null;
     if (authorization?.startsWith("Bearer ")) {
       const token = authorization.slice(7);
-      if (this.opts.revoked?.(token)) return json({ ok: false, error: { code: "unauthenticated", message: "access revoked: sign in again", revoked: true } }, 401);
+      if (this.opts.revoked?.(token)) {
+        // As the runtime (#217 b4-1): a query's or mutation's refusal is a 400, an action's a 401, and a batch refuses
+        // each entry in a 200.
+        const refusal = { ok: false, error: { code: "unauthenticated", message: "access revoked: sign in again", revoked: true } };
+        if (url.pathname === "/api/query/batch" && this.opts.queryBatch) return json({ ok: true, results: (body as unknown as { queries: unknown[] }).queries.map(() => refusal) });
+        return json(refusal, url.pathname.startsWith("/api/action") ? 401 : 400);
+      }
       identity = this.verify(token);
       if (!identity) return json({ ok: false, error: { code: "unauthenticated", message: "invalid token" } }, 401);
     }

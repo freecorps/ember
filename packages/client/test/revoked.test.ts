@@ -9,6 +9,7 @@ import { settled, until, useRealTime, useSimulatedTime } from "./sim-time.ts";
 
 const list = unsafeRef<"query">("messages:list");
 const me = unsafeRef<"query">("users:me");
+const send = unsafeRef<"mutation">("messages:send");
 
 beforeEach(useSimulatedTime);
 afterEach(useRealTime);
@@ -63,6 +64,69 @@ describe("revoked refusals over the socket", () => {
     c.close();
   });
 
+  it("a mutation and a subscription sent during the backoff wait for its fresh `auth`: applied once, no plain re-auth", async () => {
+    // The immediate fresh token (#2) is still refused (the Auth DO minted it in the revocation's second): 1 s backoff.
+    let refuseUpTo = 0;
+    const server = messagesServer({ revoked: (t) => Number(t.split(":")[2]) <= refuseUpTo });
+    const tok = fetcher();
+    const c = makeClient(server, { auth: tok.f });
+    const values: unknown[] = [];
+    c.subscribe(me, {}, {}, (s) => void (s.value !== undefined && values.push(s.value)));
+    await until(() => values.includes("ana"));
+    refuseUpTo = 4_000_000_002;
+    const t0 = Date.now();
+    server.revokeSockets(SHARD);
+    const sock = server.open(SHARD)[0]!;
+    const auths = () => sock.sent.filter((m) => (m as { t?: string }).t === "auth").length;
+    await until(() => auths() === 1);
+    await settled(new Promise((r) => setTimeout(r, 300)));
+    // Inside the backoff: both are refused (`auth_expired`) and wait for the step 1 s after the refusal.
+    const errors: unknown[] = [];
+    const lists: unknown[] = [];
+    c.subscribe(list, { channel: "a" }, {}, (s) => {
+      if (s.error) errors.push(s.error);
+      if (s.value !== undefined) lists.push(s.value);
+    });
+    const out = await settled(c.mutation(send, { channel: "a", body: "inside" }), 5_000);
+    expect(out).toMatch(/^messages_/);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(1_000);
+    await until(() => lists.some((v) => Array.isArray(v) && v.includes("inside")));
+    expect(server.rows(SHARD, "messages").map((r) => r.body)).toEqual(["inside"]);
+    expect(errors).toEqual([]);
+    // Every fetch after the revocation was fresh: none plain.
+    expect(tok.calls).toEqual([undefined, true, true]);
+    expect(auths()).toBe(2);
+    c.close();
+  });
+
+  it("a fetcher that hands back the token just refused (it ignores `fresh`) is still retried along the backoff", async () => {
+    let revoked: string | null = null;
+    const server = messagesServer({ revoked: (t) => t === revoked });
+    const at: number[] = [];
+    let n = 1;
+    const c = makeClient(server, {
+      auth: () => {
+        at.push(Date.now());
+        return `user:ana:${4_000_000_000 + n}`;
+      },
+    });
+    const values: unknown[] = [];
+    c.subscribe(me, {}, {}, (s) => void (s.value !== undefined && values.push(s.value)));
+    await until(() => values.includes("ana"));
+    const t0 = Date.now();
+    at.length = 0;
+    revoked = "user:ana:4000000001";
+    server.revokeSockets(SHARD);
+    // The cache keeps answering the same token for 4 s, then a new one.
+    await until(() => at.length >= 3, 10_000);
+    n = 2;
+    await until(() => server.open(SHARD)[0]?.identity?.exp === 4_000_000_002, 10_000);
+    const gaps = at.map((x) => Math.round((x - t0) / 1000));
+    // At once, 1 s, 2 s after that, 4 s after that: every step taken without a refusal to drive it.
+    expect(gaps.slice(0, 4)).toEqual([0, 1, 3, 7]);
+    c.close();
+  });
+
   it("a `hello` refused as revoked restarts the socket with a fresh token (1, 2, 4… s) instead of running signed out", async () => {
     let refuseUpTo = 4_000_000_003;
     const server = messagesServer({ revoked: (t) => Number(t.split(":")[2]) <= refuseUpTo });
@@ -107,10 +171,23 @@ describe("revoked refusals over HTTP", () => {
   const httpClient = (server: ReturnType<typeof messagesServer>, auth: AuthTokenFetcher) =>
     new EmberClient({ url: "https://ember.test", WebSocket: null, fetch: server.fetch, connectivity: null, heartbeat: false, defaultShard: SHARD, auth });
 
-  it("retries with a fresh token, then once more 2 s after a second refusal, then fails with `revoked`", async () => {
+  it("retries with a fresh token, then once more 2 s after a second refusal, then fails with `revoked` (each refusal a 400, as the runtime answers a query)", async () => {
     const server = messagesServer({ revoked: () => true });
     const tok = fetcher();
-    const c = httpClient(server, tok.f);
+    const statuses: number[] = [];
+    const c = new EmberClient({
+      url: "https://ember.test",
+      WebSocket: null,
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const res = await server.fetch(input, init);
+        statuses.push(res.status);
+        return res;
+      }) as typeof fetch,
+      connectivity: null,
+      heartbeat: false,
+      defaultShard: SHARD,
+      auth: tok.f,
+    });
     const t0 = Date.now();
     const e = (await settled(c.query(list, { channel: "a" }).catch((x: unknown) => x), 10_000)) as EmberError;
     expect(e).toBeInstanceOf(EmberError);
@@ -118,6 +195,7 @@ describe("revoked refusals over HTTP", () => {
     expect(e.data).toEqual({ revoked: true });
     expect(tok.calls).toEqual([undefined, true, true]);
     expect(server.httpRequests).toHaveLength(3);
+    expect(statuses).toEqual([400, 400, 400]);
     expect(Date.now() - t0).toBeGreaterThanOrEqual(2_000);
     c.close();
   });
@@ -170,6 +248,40 @@ describe("revoked refusals over HTTP", () => {
     expect((outcome as EmberError).code).toBe("unauthenticated");
     expect(server.httpRequests).toHaveLength(2);
     expect(tok.calls).toEqual([undefined, true]);
+  });
+
+  it("the first revoked retry always asks for a fresh token, even when another call renewed the token meanwhile", async () => {
+    // A plain fetch answers a cached token from before the revocation; only a fresh one gets past it.
+    const calls: Array<boolean | undefined> = [];
+    const plain = "user:ana:4000000001";
+    const server = messagesServer({ revoked: (t) => t !== "user:ana:4000000009" });
+    let first = true;
+    const c = httpClient(server, (o) => {
+      calls.push(o?.fresh);
+      if (o?.fresh) return "user:ana:4000000009";
+      // The first plain fetch: an older token; later plain fetches: the cached one (a concurrent refresh's answer).
+      if (first) {
+        first = false;
+        return "user:ana:4000000000";
+      }
+      return plain;
+    });
+    // Renew to the cached plain token, as a concurrent scheduled refresh would, between the send and the refusal.
+    const fetch0 = server.fetch;
+    let renewed = false;
+    (c as unknown as { fetchImpl: typeof fetch }).fetchImpl = async (input, init) => {
+      const res = await fetch0(input, init);
+      if (!renewed) {
+        renewed = true;
+        await (c as unknown as { fetchToken(): Promise<string | null> }).fetchToken();
+      }
+      return res;
+    };
+    expect(await settled(c.query(list, { channel: "a" }), 5_000)).toEqual([]);
+    expect(calls).toEqual([undefined, undefined, true]);
+    // Two requests: the refused one and the fresh retry, never the plain token in between.
+    expect(server.httpRequests.map((r) => r.authorization)).toEqual(["Bearer user:ana:4000000000", "Bearer user:ana:4000000009"]);
+    c.close();
   });
 
   it("a plain 401 still gets exactly one retry, with no fresh request", async () => {

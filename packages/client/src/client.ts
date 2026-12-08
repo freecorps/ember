@@ -505,6 +505,12 @@ interface Conn {
   freshNext?: boolean;
   /** The fresh `auth` scheduled after an `auth` refused as revoked. */
   revokedTimer?: ReturnType<typeof setTimeout> | null;
+  /**
+   * A refusal as revoked being retried (`retryRevoked`), from the first step to the outcome of the backoff: while it is
+   * set, `conn.reauth` is its `wait`, so a frame refused meanwhile (`mres`, `sub`) waits for that fresh `auth` instead
+   * of starting a plain one (§5.1).
+   */
+  revokedRetry?: { wait: Promise<ReauthOutcome>; done: (r: ReauthOutcome) => void; seq: number } | null;
   /** `reauth` in flight asks for a fresh token. */
   reauthFresh?: boolean;
   /** HTTP first fetches started for the current connection attempt (`httpFirst`). */
@@ -1561,7 +1567,7 @@ export class EmberClient {
    * The server refused a frame because the token expired: fetch a fresh one and send `auth` (once per burst of
    * refusals). Frames sent after that `auth` run under the new identity, as the server handles frames in order.
    */
-  private reauth(conn: Conn, fresh = false): Promise<ReauthOutcome> {
+  private reauth(conn: Conn, fresh = false, quiet = false): Promise<ReauthOutcome> {
     // A fresh one (a refusal as revoked) does not wait for a plain one in flight, which may bring a pre-revocation token.
     if (conn.reauth && (!fresh || conn.reauthFresh)) return conn.reauth;
     const gen = conn.gen;
@@ -1576,7 +1582,7 @@ export class EmberClient {
       if (gen !== conn.gen || !conn.ready) return "gone";
       // No token, or the very one the shard just refused as expired: sending it again would only bounce.
       if (!token || token === conn.lastToken) {
-        this.report(new EmberError("auth_expired", "auth expired and no new token is available"), { shard: conn.shard });
+        if (!quiet) this.report(new EmberError("auth_expired", "auth expired and no new token is available"), { shard: conn.shard });
         return "failed";
       }
       this.sendAuth(conn, token);
@@ -1594,18 +1600,59 @@ export class EmberClient {
    * backoff (`revokedDelay`). False once the backoff gave up.
    */
   private retryRevoked(conn: Conn): boolean {
-    if (conn.revokedTimer || (conn.reauth && conn.reauthFresh)) return true;
-    const delay = this.revokedDelay(conn);
-    if (delay === null) return false;
-    if (delay === 0) {
-      void this.reauth(conn, true);
-      return true;
-    }
+    const cur = conn.revokedRetry;
+    // Its `auth` not sent yet: this refusal is one of the frames it answers.
+    if (cur && conn.authSeq === cur.seq) return true;
+    // An `auth` went out since (its own, or another): refused, so the next step; what waited is sent again under it
+    // and, refused, waits for that step.
+    if (cur) cur.done("sent");
+    else if (conn.reauth && conn.reauthFresh) return true;
+    const first = this.revokedDelay(conn);
+    if (first === null) return false;
     const gen = conn.gen;
-    conn.revokedTimer = setTimeout(() => {
+    const seq = conn.authSeq;
+    let resolve!: (r: ReauthOutcome) => void;
+    const wait = new Promise<ReauthOutcome>((r) => (resolve = r));
+    const retry = {
+      seq,
+      wait,
+      done: (r: ReauthOutcome) => {
+        if (conn.revokedRetry === retry) conn.revokedRetry = null;
+        if (conn.reauth === wait) conn.reauth = null;
+        resolve(r);
+      },
+    };
+    const hold = () => {
+      conn.reauth = wait;
+      conn.reauthFresh = true;
+    };
+    const step = () => {
       conn.revokedTimer = null;
-      if (gen === conn.gen && !this.closed) void this.reauth(conn, true);
-    }, delay);
+      if (conn.revokedRetry !== retry) return;
+      if (gen !== conn.gen || this.closed) return retry.done("gone");
+      // Another `auth` went out meanwhile (`setAuth`, a refresh): frames sent again now run under it, and a refusal of
+      // it starts the next step.
+      if (conn.authSeq !== seq) return retry.done("sent");
+      conn.reauth = null;
+      const sent = this.reauth(conn, true, true);
+      hold();
+      void sent.then((r) => {
+        if (conn.revokedRetry !== retry) return;
+        if (r !== "failed" || gen !== conn.gen || this.closed) return retry.done(r);
+        // The fetcher had nothing newer (the token just refused, or none): no refusal will come back to advance the
+        // backoff, so its next step is taken here (a caching fetcher that ignores `fresh` is retried too).
+        const next = this.revokedDelay(conn);
+        if (next === null) {
+          this.report(new EmberError("auth_expired", "auth expired and no new token is available"), { shard: conn.shard });
+          return retry.done("failed");
+        }
+        conn.revokedTimer = setTimeout(step, next);
+      });
+    };
+    conn.revokedRetry = retry;
+    hold();
+    if (first === 0) step();
+    else conn.revokedTimer = setTimeout(step, first);
     return true;
   }
 
@@ -2606,10 +2653,14 @@ export class EmberClient {
           // Refused as revoked again: the Auth DO's clock may not have passed the revocation by a second yet.
           await this.revokedWait();
           fresh = this.closed ? null : await this.fetchToken(true).catch(() => null);
+        } else if (revoked) {
+          // Fresh every time: a token another call renewed meanwhile may be a plain one, from before the revocation
+          // (fresh fetches in flight are shared all the same).
+          fresh = await this.fetchToken(true).catch(() => null);
         } else {
           // Single-flight: calls refused together share one renewal (`fetchToken` dedupes those in flight), and one
           // refused after another call renewed it already sends that token, without asking the fetcher again.
-          fresh = this.tokenKnown && this.token && this.token !== token ? this.token : await this.fetchToken(revoked).catch(() => null);
+          fresh = this.tokenKnown && this.token && this.token !== token ? this.token : await this.fetchToken().catch(() => null);
         }
         if (fresh && fresh !== token && gen === this.authGen && idGen === this.identityGen && sameOwner(token, fresh)) {
           token = fresh;
@@ -3284,6 +3335,7 @@ export class EmberClient {
     conn.lastToken = undefined;
     if (conn.revokedTimer) clearTimeout(conn.revokedTimer);
     conn.revokedTimer = null;
+    conn.revokedRetry?.done("gone");
     conn.colo = undefined; // RUM: the next socket may land in another colo; samples wait for its `ready`
     conn.rumPingAt = undefined; // its pong never comes
     // Waiting acks stay: the next socket of the same identity sends them (`onReady`).
@@ -3884,10 +3936,13 @@ export class EmberClient {
           this.rumMutAt.delete(String(m.mid));
           this.rumRecord("ack", conn.shard, conn.colo, sentAt);
         };
-        if (!m.ok && m.error.code === "auth_expired" && !p.authRetried) {
-          // Refused before running (not deduped): re-auth, then resend once with the same mid.
-          p.authRetried = true;
-          if (conn.authSeq > p.sentAuthSeq) {
+        if (!m.ok && m.error.code === "auth_expired" && (!p.authRetried || conn.revokedRetry)) {
+          // Refused before running (not deduped): re-auth, then resend once with the same mid. Refused while a revocation
+          // is being retried (§5.1): it waits for that fresh `auth` (`reauth` joins it) and the refusal does not count,
+          // so the backoff, not the one resend, bounds it.
+          const revoked = !!conn.revokedRetry;
+          if (!revoked) p.authRetried = true;
+          if (!revoked && conn.authSeq > p.sentAuthSeq) {
             this.sendMut(conn, p);
             return;
           }
@@ -3931,7 +3986,7 @@ export class EmberClient {
           if (m.code === "auth_expired") {
             // The server dropped this `sub`: subscribe again once a fresh token is sent.
             conn.qids.delete(sub.qid);
-            if (sub.sentAuthSeq !== undefined && conn.authSeq > sub.sentAuthSeq) {
+            if (!conn.revokedRetry && sub.sentAuthSeq !== undefined && conn.authSeq > sub.sentAuthSeq) {
               // An `auth` already went after it (a renewal sent before this refusal came back): the frames run in
               // order, so the `sub` sent again now runs under that token (as a refused `mut` is resent).
               this.sendSub(conn, sub);
