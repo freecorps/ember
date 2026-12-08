@@ -192,6 +192,52 @@ describe("GET /api/_ember/auth/status (#217)", () => {
   });
 });
 
+describe("POST /api/_ember/keys/rotate-emergency (#217 b4)", () => {
+  const url = new URL("http://ember/api/_ember/keys/rotate-emergency");
+  const depsWith = (auth: unknown) =>
+    ({
+      config: { auth },
+      env: {},
+      json: (b: unknown, status = 200) => Response.json(b, { status }),
+      error: (status: number, code: string, message: string) => Response.json({ ok: false, error: { code, message } }, { status }),
+    }) as unknown as AdminDeps;
+  // `body: null`: none.
+  const post = async (auth: unknown, body: string | null = JSON.stringify({ emergency: true }), method = "POST") => {
+    const res = (await handleAdminApi(new Request(url, { method, ...(body === null ? {} : { body }) }), url, depsWith(auth)))!;
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+  const keys = [{ kid: "new", kty: "OKP" }];
+
+  it("is a feature; passes `{ emergency: true }` to the hook and answers the deleted kids, the grant key and the new set", async () => {
+    expect(ADMIN_FEATURES).toContain("keys/rotate-emergency");
+    expect(ADMIN_API_LEVEL).toBeGreaterThanOrEqual(24);
+    const seen: unknown[] = [];
+    const auth = { verify: () => null, rotateKeys: async (_env: unknown, o: unknown) => (seen.push(o), { keys, emergency: true, deletedKids: ["a", "b"], grantKid: "g2", wrappedUnder: 1, embeddedJwksStale: true }) };
+    expect(await post(auth)).toEqual({ status: 200, body: { ok: true, emergency: true, deletedKids: ["a", "b"], grantKid: "g2", kids: ["new"], keys, wrappedUnder: 1 } });
+    expect(seen).toEqual([{ emergency: true }]);
+  });
+
+  it("refuses a body other than exactly { emergency: true } (400), another method (405), no local Auth DO (404); runs nothing", async () => {
+    let calls = 0;
+    const auth = { verify: () => null, rotateKeys: async () => (calls++, { keys, emergency: true, deletedKids: [] }) };
+    for (const bad of [null, "{}", "[]", "{nope", JSON.stringify({ emergency: "true" }), JSON.stringify({ emergency: true, rotationId: "x".repeat(20) })]) {
+      expect((await post(auth, bad)).status, String(bad)).toBe(400);
+    }
+    expect((await post(auth, null, "GET")).status).toBe(405);
+    expect(await post(undefined)).toMatchObject({ status: 404, body: { error: { code: "no_local_auth" } } });
+    expect(calls).toBe(0);
+  });
+
+  it("an answer without `emergency: true` (an older auth package) or an unconfirmed Auth DO is a 502, never a silent plain rotation", async () => {
+    const older = { verify: () => null, rotateKeys: async () => ({ keys }) };
+    expect(await post(older)).toMatchObject({ status: 502, body: { error: { code: "emergency_unconfirmed" } } });
+    const unconfirmed = { verify: () => null, rotateKeys: async () => Promise.reject(new Error("auth: the emergency rotation was not confirmed: the Auth DO answered without emergency: true")) };
+    expect(await post(unconfirmed)).toMatchObject({ status: 502, body: { error: { code: "emergency_unconfirmed" } } });
+    const failing = { verify: () => null, rotateKeys: async () => Promise.reject(new Error("boom")) };
+    expect(await post(failing)).toEqual({ status: 500, body: { ok: false, error: { code: "AuthError", message: "boom" } } });
+  });
+});
+
 describe("GET /api/_ember/shards/migration when global:main cannot be read (#218, Mira r756)", () => {
   const url = new URL("http://ember/api/_ember/shards/migration");
   it("answers 503 `unavailable` with the reason, and never reaches the root", async () => {
