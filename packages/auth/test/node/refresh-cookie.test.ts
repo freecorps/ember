@@ -300,7 +300,10 @@ describe("the Worker's cookie transport (b7)", () => {
     fake.answerHeaders = async () => [["x-ember-refresh", grant], ...a.set.filter((c) => c.startsWith(ba.names.sessionData.name)).map((c) => ["set-cookie", c] as [string, string])];
     const jar = new Map(a.jar);
     jar.delete(ba.names.sessionData.name);
-    const first = await refresh(path, req(header(jar)));
+    // G10 (get-session-worker.md §1.6): decided after check 4, so a request without any grant is `no-grant`, and one whose
+    // grant carries no `b` is `cookie-cache-missing`, as before.
+    expect(await refresh(path, req(header(jar)))).toMatchObject({ minted: false, reason: "no-grant" });
+    const first = await refresh(path, req(header(new Map([...jar, [GRANT, encodeURIComponent(grant)]]))));
     expect(first).toMatchObject({ minted: false, reason: "cookie-cache-missing" });
     expect(path.stats.refreshFallbacks["cookie-cache-missing"]).toBe(1);
     // The DO answer carried the grant: the grant cookie goes with it, for a cookie request.

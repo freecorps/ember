@@ -186,11 +186,20 @@ export async function reissueSessionData(data: SessionData, o: { strategy: "comp
   return chunkSetCookies(o.spec, value, o.cookies);
 }
 
+/** Better Auth's session store `clean()`: every chunk of `spec` the request carried, expired. */
+function expiredChunks(spec: CookieSpec, cookies: Map<string, string>): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const n of cookies.keys()) if (n === spec.name || isChunk(n, spec.name)) out.set(n, serializeCookie(n, "", { ...spec.attributes, maxAge: 0 }));
+  return out;
+}
+
+/** The `Set-Cookie` values that expire the request's `session_data` (with the cookie cache off, `session.mjs:45-48`). */
+export const cleanSetCookies = (spec: CookieSpec, cookies: Map<string, string>): string[] => [...expiredChunks(spec, cookies).values()];
+
 /** Better Auth's session store `chunk()`: the request's own chunks expired, then `value` whole or in chunks (none past 100). */
 export function chunkSetCookies(spec: CookieSpec, value: string, cookies: Map<string, string>): string[] {
   const { name, attributes: attrs } = spec;
-  const out = new Map<string, string>();
-  for (const n of cookies.keys()) if (n === name || isChunk(n, name)) out.set(n, serializeCookie(n, "", { ...attrs, maxAge: 0 }));
+  const out = expiredChunks(spec, cookies);
   const size = MAX_COOKIE_SIZE - serializeCookie(`${name}.99`, "", attrs).length;
   const count = size > 0 ? Math.ceil(value.length / size) : Infinity;
   if (count <= 1) out.set(name, serializeCookie(name, value, attrs));
