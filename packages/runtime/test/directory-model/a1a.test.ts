@@ -95,7 +95,7 @@ describe("sleep-set reduction (safety pass)", () => {
   });
 });
 
-describe("A1a at S bounds (registration, gate, backoff; crash fault)", () => {
+describe("A1a at S bounds (registration, gate, backoff; crash or eviction fault)", () => {
   test.each(a1aSJobs())("%o: safety and liveness", (sc) => {
     const stats = check(a1aModel(sc, A1A_S), { budget: S_BUDGET });
     console.log(formatStats(stats));
@@ -114,6 +114,10 @@ describe("seeded bugs (each must produce a counterexample within 30 s)", () => {
     ["i12", /not answered within one period/],
     // D-28: the answer to a crashed global:main instance's forward settles the new instance's forward of a retry.
     ["gm-fwd", /settled a forward with the answer to an earlier instance's call/],
+    // 4a1 (Z7, AA2, BB3): held mutations in memory only, so an evicted shard's socket is never closed; a boot that
+    // closes the sockets carrying `hold` at once instead of at the period's end.
+    [30, /deadlock|livelock/],
+    [35, /closed before its period's end/],
   ];
   test.each(BUGS)("bug %s", (bug, property) => {
     const t0 = performance.now();
