@@ -271,3 +271,104 @@ describe("a header that is not a grant names no kid (review thread 4839952877)",
     expect(r.calls).toEqual({ signingKey: 0, invalidations: 0, spill: 0, handle: 20 });
   });
 });
+
+describe("re-check round 1 (N1, N2): a fill that brings nothing is paced", () => {
+  /** The DO's feed reads fail (an overloaded DO answers fast with an error). */
+  const failingFeed = () => {
+    fake.invalidations = async (q) => {
+      if ("from" in q) fake.calls.invalidations++;
+      else fake.calls.spill++;
+      throw new Error("overloaded");
+    };
+  };
+
+  it("N1: a grant two pages behind a fresh P, the feed failing: one feed read, then feed-floor at once for A/2", async () => {
+    const path = makePath(fake, clock);
+    const old = await fake.grant(TOKEN);
+    fake.advance(2 * PAGE_SIZE);
+    // A cold isolate: P from the key answer, page(head) only.
+    expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).minted).toBe(true);
+    failingFeed();
+    const r = await herd(path, old);
+    expect(r.value).toEqual(["feed-floor"]);
+    expect(r.calls).toEqual({ signingKey: 0, invalidations: 1, spill: 0, handle: 20 });
+    // A/2 later: P is past its refresh threshold too. One background refresh and one fill, both failing, each then
+    // paced again for A/2: 2 reads for 20 requests.
+    clock.t += A / 2;
+    const again = await herd(path, old);
+    expect(again.value).toEqual(["feed-floor"]);
+    expect(again.calls).toEqual({ signingKey: 0, invalidations: 2, spill: 0, handle: 20 });
+  });
+
+  it("N1: the same with P past A (the stale wait paced): feed-stale at once, the stale wait's one read and no fill", async () => {
+    const path = makePath(fake, clock);
+    const old = await fake.grant(TOKEN);
+    fake.advance(2 * PAGE_SIZE);
+    expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).minted).toBe(true);
+    failingFeed();
+    fake.signingKey = async () => {
+      fake.calls.signingKey++;
+      throw new Error("overloaded");
+    };
+    clock.t += A + 1;
+    const r = await herd(path, old);
+    expect(r.value).toEqual(["feed-stale"]);
+    expect(r.calls).toEqual({ signingKey: 0, invalidations: 1, spill: 0, handle: 20 });
+  });
+
+  it("N2: an emergency rotation while P is within A: the fill's unverifiable page makes the isolate fetch the key, old-kid grants are then bad-grant", async () => {
+    const path = makePath(fake, clock);
+    const old = await fake.grant(TOKEN);
+    fake.advance(2 * PAGE_SIZE);
+    expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).minted).toBe(true);
+    await fake.newGrantKey("g2");
+    const r = await herd(path, old);
+    // The first request: one page read (under g2: unverifiable), then the key (g2), and the grant's kid is not P's.
+    expect(r.value).toEqual(["feed-epoch", "bad-grant"]);
+    expect(r.calls).toEqual({ signingKey: 1, invalidations: 1, spill: 0, handle: 20 });
+    expect(path.feed!.kid).toBe("g2");
+  });
+
+  it("a grant of an epoch the DO has already left (ep2 against a DO on ep3), 40 requests over 12 s: one key fetch per A/2", async () => {
+    const path = makePath(fake, clock);
+    expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).minted).toBe(true);
+    fake.ep = "ep2";
+    clock.t += 10;
+    const g2 = await fake.grant(TOKEN);
+    fake.ep = "ep3";
+    const calls = await callsOf(async () => {
+      const reasons = new Set<string | null>();
+      for (let i = 0; i < 40; i++) {
+        clock.t += 300;
+        reasons.add((await refresh(path, tokenRequest({ grant: g2 }), waitUntil())).reason);
+      }
+      return [...reasons];
+    });
+    expect(calls.value).toEqual(["feed-epoch"]);
+    expect(calls.calls).toEqual({ signingKey: 1, invalidations: 1, spill: 0, handle: 40 });
+    expect(path.P!.ep).toBe("ep3");
+  });
+
+  it("a newer-epoch grant below the key answer's open page, its session revoked after it: invalidated", async () => {
+    const path = makePath(fake, clock);
+    expect((await refresh(path, tokenRequest({ grant: await fake.grant(TOKEN) }))).minted).toBe(true);
+    fake.ep = "ep2";
+    fake.rows = [];
+    fake.head = 0;
+    fake.floor = 0;
+    clock.t += 10;
+    const g2 = await fake.grant(TOKEN);
+    fake.advance(PAGE_SIZE + 5);
+    fake.write("s:s1");
+    const r = await callsOf(async () => {
+      const reasons = new Set<string | null>();
+      for (let i = 0; i < 3; i++) {
+        clock.t += 10;
+        reasons.add((await refresh(path, tokenRequest({ grant: g2 }), waitUntil())).reason);
+      }
+      return [...reasons];
+    });
+    expect(r.value).toEqual(["invalidated"]);
+    expect(r.calls).toEqual({ signingKey: 1, invalidations: 1, spill: 0, handle: 3 });
+  });
+});

@@ -17,6 +17,13 @@ beforeEach(async () => {
 
 const payloadOf = async (grant: string): Promise<GrantPayload> => (await openGrant(grant, () => fake.subkeys.grant))!.payload;
 
+
+/** One refresh of `grant` right after a fill that brought nothing: its reason and the feed reads it made. */
+async function pacedFill(path: ReturnType<typeof makePath>, grant: string) {
+  const before = fake.calls.invalidations + fake.calls.spill;
+  const { reason } = await refresh(path, tokenRequest({ grant }));
+  return { reason, reads: fake.calls.invalidations + fake.calls.spill - before };
+}
 describe("check 1: the token", () => {
   it("x-ember-grant: none is client-fresh, before anything else", async () => {
     const path = makePath(fake, clock, { issuer: () => null });
@@ -180,6 +187,9 @@ describe("check 7: snapshot, coverage, effective point, claims version", () => {
     fake.withhold.add(Math.floor(g.split(".").length && (await payloadOf(g)).seq / PAGE_SIZE) + 1);
     expect((await refresh(path, tokenRequest({ grant: g }))).reason).toBe("feed-floor");
     fake.withhold.clear();
+    // A fill that left the grant missing is paced (N1): for A/2 the answer is feed-floor with no feed read; then served.
+    expect(await pacedFill(path, g)).toEqual({ reason: "feed-floor", reads: 0 });
+    clock.t += A / 2;
     expect((await refresh(path, tokenRequest({ grant: g }))).minted).toBe(true);
     // Below the floor, in the spill range, with the matching filter, but an exact page above the floor missing.
     const low = await fake.grant(TOKEN, { seq: 5 });
@@ -189,6 +199,8 @@ describe("check 7: snapshot, coverage, effective point, claims version", () => {
     const fresh = makePath(fake, clock);
     expect((await refresh(fresh, tokenRequest({ grant: low }))).reason).toBe("feed-floor");
     fake.withhold.clear();
+    expect(await pacedFill(fresh, low)).toEqual({ reason: "feed-floor", reads: 0 });
+    clock.t += A / 2;
     expect((await refresh(fresh, tokenRequest({ grant: low }))).minted).toBe(true);
   });
 
@@ -201,6 +213,8 @@ describe("check 7: snapshot, coverage, effective point, claims version", () => {
     const path = makePath(fake, clock);
     expect((await refresh(path, tokenRequest({ grant: g }))).reason).toBe("feed-floor");
     fake.filterFrom = null;
+    expect(await pacedFill(path, g)).toEqual({ reason: "feed-floor", reads: 0 });
+    clock.t += A / 2;
     expect((await refresh(path, tokenRequest({ grant: g }))).minted).toBe(true);
     fake.spill.keys.push("u:u1");
     expect((await refresh(makePath(fake, clock), tokenRequest({ grant: g }))).reason).toBe("spilled");

@@ -177,6 +177,8 @@ export class RefreshPath {
   #feedFailedAt = -Infinity;
   /** The last refresh an epoch mismatch with a fresh P asked for (at most one per A/2, B1). */
   #epochRefreshAt = -Infinity;
+  /** The last fill that left the grant it ran for still missing (a failing DO, unverifiable pages): paced (N1). */
+  #fillFailedAt = -Infinity;
   #unknownKidAt = -Infinity;
   /** A page under a kid the isolate does not know: the next feed refresh fetches the key (§4.2). */
   #kidChanged = false;
@@ -308,11 +310,22 @@ export class RefreshPath {
         await this.#ensure(() => !!this.P && this.P.ep === g.ep, this.#keyFlight, () => this.#fetchKey(env), deadline);
         P = this.P;
       }
-    } else if (now - P.at > this.#threshold) {
-      // In the background with `ctx.waitUntil`, inline otherwise (§3.4).
-      if (ctx) this.#background(this.#feedFlight, () => this.#refreshFeed(env), ctx);
+    } else if (now - P.at > this.#threshold && now - this.#feedFailedAt >= this.#A / 2) {
+      // In the background with `ctx.waitUntil`, inline otherwise (§3.4). One that threw or adopted nothing starts none
+      // for A/2, as the stale wait (a failing DO is not asked once per request, N1).
+      const job = async () => {
+        const before = this.P;
+        let ok = false;
+        try {
+          await this.#refreshFeed(env);
+          ok = this.P !== before;
+        } finally {
+          if (!ok) this.#feedFailedAt = this.#now();
+        }
+      };
+      if (ctx) this.#background(this.#feedFlight, job, ctx);
       else {
-        await this.#ensure(() => false, this.#feedFlight, () => this.#refreshFeed(env), Date.now() + TIER_WAIT_MS);
+        await this.#ensure(() => false, this.#feedFlight, job, Date.now() + TIER_WAIT_MS);
         P = this.P;
       }
     }
@@ -323,8 +336,10 @@ export class RefreshPath {
       // A page or the matching filter is missing: fetch it, within the wait (§3.3, §3.6), when a fetch can still bring
       // it. A grant below the spill range (or below the floor with no spill) never becomes coverable (the floor and
       // `spill.from` only rise): `feed-floor` at once, with no feed read (B1). A fill that finds the DO has folded
-      // what P lacks adopts the DO's newer snapshot, under which such a grant is not coverable either.
-      if (cov === "missing" && coverable(P, g.seq)) {
+      // what P lacks adopts the DO's newer snapshot, under which such a grant is not coverable either. No fill for a P
+      // past A (the answer is `feed-stale` whatever it brings, and its head-page refetch would be an unpaced refresh),
+      // nor for A/2 after one that left the grant it ran for still missing (a failing DO: N1).
+      if (cov === "missing" && coverable(P, g.seq) && this.#now() - P.at <= this.#A && this.#fillFetchable()) {
         await this.#ensure(() => !!this.P && this.#cover(this.P, g.seq, hashes) !== "missing", this.#feedFlight, () => this.#fill(env, g.seq), deadline);
         P = this.P;
         cov = P && g.seq <= P.head ? this.#cover(P, g.seq, hashes) : "clean";
@@ -439,7 +454,9 @@ export class RefreshPath {
     const imp = await this.#imports.get(a);
     this.#kidChanged = false;
     if (!this.feed || this.feed.kid !== imp.grant.kid) {
-      // A new grant key (an emergency rotation): everything under the old `Kf` goes.
+      // A new grant key (an emergency rotation): everything under the old `Kf` goes. The kid the isolate held is now
+      // a strange one, and asking the DO again within A/2 would answer this same key (N2).
+      if (this.feed) this.#unknownKidAt = this.#now();
       this.feed = { kid: imp.grant.kid, kg: imp.grant.keys.grant, kc: imp.grant.keys.cache, kf: imp.grant.keys.feed };
       this.P = null;
       this.pages.clear();
@@ -505,12 +522,34 @@ export class RefreshPath {
   async #fill(env: Record<string, unknown>, seq: number): Promise<void> {
     const P = this.P;
     if (!P) return this.#refreshFeed(env);
-    await this.#fillFor(env, P, seq);
-    if (this.P === P && seq <= P.head && this.#cover(P, seq, []) === "missing") {
-      await this.#fetchPages(env, pageOf(P.head), Infinity);
+    if (!this.#fillFetchable()) return;
+    let ok = false;
+    try {
+      // Pages under a grant kid the isolate does not know (an emergency rotation) verify under no key it holds: no
+      // further page read, the key now, through the paced `#fetchKey` (N2). Old-kid grants are then `bad-grant`.
+      if (!this.#kidChanged) {
+        await this.#fillFor(env, P, seq);
+        if (!this.#kidChanged && this.P === P && seq <= P.head && this.#cover(P, seq, []) === "missing") {
+          await this.#fetchPages(env, pageOf(P.head), Infinity);
+          const Q = this.P;
+          if (!this.#kidChanged && Q && Q !== P && coverable(Q, seq)) await this.#fillFor(env, Q, seq);
+        }
+      }
+      if (this.#kidChanged) {
+        ok = await this.#fetchKey(env);
+        return;
+      }
+      // Done when the grant is covered, or no snapshot can cover it any more (the DO pruned or folded it).
       const Q = this.P;
-      if (Q && Q !== P && coverable(Q, seq)) await this.#fillFor(env, Q, seq);
+      ok = !Q || seq > Q.head || !coverable(Q, seq) || this.#cover(Q, seq, []) !== "missing";
+    } finally {
+      if (!ok) this.#fillFailedAt = this.#now();
     }
+  }
+
+  /** No fill left the grant it ran for still missing less than A/2 ago (a failing DO, N1; as `#keyFetchable`). */
+  #fillFetchable(): boolean {
+    return this.#now() - this.#fillFailedAt >= this.#A / 2;
   }
 
   async #fillFor(env: Record<string, unknown>, P: Snapshot, seq: number): Promise<void> {
