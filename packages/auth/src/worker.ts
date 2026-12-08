@@ -387,20 +387,24 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
 
   const planStore = new AsyncLocalStorage<PasswordPlan | undefined>();
-  /** The session a JWT-minting answer used (§2.2 step 2), captured by the session plugin's after-hook, per `handle` call. */
   /**
-   * The session a JWT-minting answer used (§2.2): captured only from the hook run of the request `#handleRefresh` handed
-   * to Better Auth (`request`), never from a nested `auth.api` call made inside it (no `ctx.request`, or another one);
-   * two different sessions from that request (`conflict`) issue no grant.
+   * The sessions a JWT-minting answer used (§2.2): captured only from the hook runs of the request `#handleRefresh`
+   * handed to Better Auth (`request`), never from a nested `auth.api` call made inside it (no `ctx.request`, or another
+   * one). One entry per distinct session: two of them (an app hook forwarding `ctx.request` with other credentials)
+   * issue no grant, and the final check runs on each. `synthetic` is decided as the capture runs (`classify`): no
+   * `session` row, no `s:` row after `h0`, and every row since `h0` still kept.
    */
-  type CaptureBox = { request: Request; captured?: CapturedSession; conflict?: boolean };
+  type Captured = { c: CapturedSession; synthetic: boolean };
+  type CaptureBox = { request: Request; classify: ((c: CapturedSession) => boolean) | null; sessions: Captured[] };
   const captureStore = new AsyncLocalStorage<CaptureBox>();
   const captureInto = (c: CapturedSession, request: Request | undefined) => {
     const box = captureStore.getStore();
     if (!box || request !== box.request) return;
-    const prev = box.captured;
-    if (prev && (prev.session.id !== c.session.id || prev.session.token !== c.session.token)) box.conflict = true;
-    box.captured = c;
+    const synthetic = box.classify?.(c) ?? false;
+    const i = box.sessions.findIndex((x) => x.c.session.id === c.session.id && x.c.session.token === c.session.token);
+    // The same session again (a slide): its latest capture, synthetic only if every capture said so.
+    if (i >= 0) box.sessions[i] = { c, synthetic: box.sessions[i]!.synthetic && synthetic };
+    else box.sessions.push({ c, synthetic });
   };
   // `ember.fetchTimeoutMs`: Better Auth's init and every call into it run in this scope (`fetch-timeout.ts`).
   const fetchTimeoutMs = fetchTimeoutOf(config);
@@ -415,6 +419,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Logged once per wake (§2.5, §2.6). */
     #driftLogged = false;
     #selfLogged = false;
+    #noCaptureLogged = false;
     /** `signingKey()`'s decrypted material, by the stored ciphertexts it came from (§4.1). */
     #keyMemo: SigningKeyMemo | null = null;
     #grantUnreadableLogged = false;
@@ -930,10 +935,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const own = point && ownToken !== null ? this.#identityOf(ownToken) : null;
       const replay = mints ? request.clone() : null;
       const handled = strictSessionRequest(request, basePath);
-      const box: CaptureBox = { request: handled };
+      const at = point;
+      const box: CaptureBox = { request: handled, classify: at ? (c) => this.#syntheticAt(c, at) : null, sessions: [] };
       let response = await bounded(() => captureStore.run(box, () => planStore.run(plan, () => this.auth.handler(handled))));
       if (request.method === "GET" && route === "/jwks") response = await this.#ordered(response);
-      const cap = mints && response.status === 200 && !box.conflict ? box.captured : undefined;
+      const caps = mints && response.status === 200 ? box.sessions : [];
+      // A grant only for one session; two (a conflict) block the grant, never the final check.
+      const cap = caps.length === 1 ? caps[0]!.c : undefined;
+      if (route === "/token" && response.status === 200 && caps.length === 0) this.#noteNoCapture();
       let grant: string | null = null;
       if (cap && point && route) {
         try {
@@ -949,18 +958,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Only this code sets the internal headers: one an app or plugin hook set never passes through.
       headers.delete(REFRESH_HEADER);
       headers.delete(RESET_HEADER);
-      if (cap && point) {
-        const t = this.#sessionTable();
-        const live = !!t && sql.exec(`SELECT 1 AS x FROM ${qi(t.name)} WHERE ${qi(t.id)} = ? AND ${qi(t.token)} = ?`, cap.session.id, cap.session.token).toArray().length > 0;
-        // A session end committed after the session read, or rows after `h0` no longer kept (a prune or a new epoch
-        // during a long request: an `s:` row could be gone): Better Auth's answer now, none of this one's headers.
-        if (!live && (this.#wroteRow([`s:${cap.session.id}`], point.head) || !this.#keptSince(point))) {
-          void response.body?.cancel().catch(() => {});
-          return this.#rerun(replay!);
+      if (caps.length > 0 && point) {
+        // Every captured session that is not a row now and was not synthetic when captured ended during the request
+        // (its `s:` row after `h0`, or rows since `h0` no longer kept: a prune or a new epoch during a long request):
+        // Better Auth's answer now, none of this one's headers. A synthetic one (R8) keeps the first answer, no grant.
+        for (const { c, synthetic } of caps) {
+          if (!synthetic && !this.#live(c)) {
+            void response.body?.cancel().catch(() => {});
+            return this.#rerun(replay!);
+          }
         }
-        // Not a row of `session` (R8: the api-key plugin's synthetic session, any plugin's): no grant.
-        if (live && grant) headers.set(REFRESH_HEADER, grant);
-        if (route === "/token" && this.#wroteRow([`s:${cap.session.id}`, `u:${cap.session.userId}`], point.head)) this.#noteSelfInvalidation();
+        if (cap && grant && this.#live(cap)) headers.set(REFRESH_HEADER, grant);
+        if (cap && route === "/token" && this.#wroteRow([`s:${cap.session.id}`, `u:${cap.session.userId}`], point.head)) this.#noteSelfInvalidation();
       }
       if (point && own && this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) headers.set(RESET_HEADER, "1");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
@@ -973,6 +982,23 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const id = col("id");
       const token = col("token");
       return t && id && token ? { name: t.name, id, token } : null;
+    }
+
+    /** Whether the captured session is a row of `session` now (id and token). */
+    #live(c: CapturedSession): boolean {
+      const t = this.#sessionTable();
+      return !!t && this.ctx.storage.sql.exec(`SELECT 1 AS x FROM ${qi(t.name)} WHERE ${qi(t.id)} = ? AND ${qi(t.token)} = ?`, c.session.id, c.session.token).toArray().length > 0;
+    }
+
+    /**
+     * Decided as the capture runs, synchronously: a session that is no row of `session`, wrote no `s:` row after `h0`,
+     * with every row since `h0` still kept, was never a row (R8: the api-key plugin's, any plugin's). A real session that
+     * ended between Better Auth's read and the capture has its `s:` row after `h0`; with history no longer kept, it is
+     * treated as ended. Deciding here keeps the final check from rerunning a synthetic session (its plugin's usage
+     * counted twice).
+     */
+    #syntheticAt(c: CapturedSession, point: FeedPoint): boolean {
+      return !this.#live(c) && !this.#wroteRow([`s:${c.session.id}`], point.head) && this.#keptSince(point);
     }
 
     /** Whether a feed row (exact, or folded into the spill since) for one of `keys` committed in `(after, head]`. */
@@ -1023,9 +1049,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /**
      * The final check's answer (§2.2 step 6): the request again through Better Auth, outside the capture, so the answer
      * is Better Auth's as of now: for a session that ended, its own no-session one (`/token`'s 401, `/get-session`'s
-     * `null` with the session cookies expired by `deleteSessionCookie`); for a synthetic session whose history could not
-     * be read (rows pruned meanwhile), the same answer as the first. Never a grant, and none of the first answer's
-     * headers (its `session_data`, a slid cookie).
+     * `null` with the session cookies expired by `deleteSessionCookie`); for a synthetic session whose history was no
+     * longer kept when it was captured, Better Auth's answer again (its hooks, and a plugin's usage count, run twice).
+     * Never a grant, and none of the first answer's headers (its `session_data`, a slid cookie).
      */
     async #rerun(replay: Request): Promise<Response> {
       const r = await bounded(() => this.auth.handler(strictSessionRequest(replay, basePath)));
@@ -1106,6 +1132,20 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         `ember: auth claims changed at a DO renewal with no feed row and no claimsVersion bump (${changed.join(", ")}): ` +
           "`claims` reads something the refresh feed does not cover (only { session, user }, minus ignoreColumns), or its code changed: " +
           "bump ember.refresh.claimsVersion so tokens get the change before reconfirmAfter (docs/design/auth-refresh.md §2.5)",
+      );
+    }
+
+    /**
+     * A `/token` 200 with no session captured from the request handed to Better Auth: a plugin's `onRequest` replaced
+     * the `Request` (Better Auth's router hands the hooks that one), so neither a grant nor the final check applies.
+     * Logged once per wake.
+     */
+    #noteNoCapture(): void {
+      if (this.#noCaptureLogged) return;
+      this.#noCaptureLogged = true;
+      console.warn(
+        "ember: auth a /token answer used no session the refresh capture saw (a plugin's onRequest replaced the request?): no grant, and no final check on it " +
+          "(docs/design/auth-refresh.md §2.2)",
       );
     }
 
