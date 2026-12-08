@@ -15,6 +15,8 @@ import { getSessionDisabledReason, getSessionStaticOf, wildcardMatches } from ".
 import { grantBodyFor } from "../../src/refresh/issue.ts";
 import { grantSubkeys } from "../../src/refresh/mint.ts";
 import { b64url } from "../../src/refresh/wire.ts";
+import { FakeAuth, ISSUER, makePath, pathOptions, T0, TOKEN } from "./refresh-fake-do.ts";
+import { hash16 } from "../../src/refresh/grant.ts";
 
 const options = (config: Record<string, unknown> = {}) => resolveAuthOptions(defineAuth({ emailAndPassword: { enabled: true }, ...config } as never), { project: "acme", secret: "s".repeat(40), baseURL: "https://app.example", local: true });
 
@@ -170,6 +172,58 @@ describe("the claims-version record with bv (G11)", () => {
     expect(rec("0", null, 4).record).toMatchObject({ cv: "0", cvW: null });
     // A claims bump with the suffix: the ordinary rollout ("auto": 0 live sessions, W 0).
     expect(rec(withBodyVersion("1", hs), visibleNamesOf(hs), 5).record).toMatchObject({ cv: withBodyVersion("1", hs), cvW: 0 });
+  });
+
+  it("a hide always changes cv: bv hashes each hidden list, and a removal changes the names", () => {
+    const base = { type: "string", required: false };
+    const cvOf = (config: Record<string, unknown>) => withBodyVersion("0", outputSchemaOf(options(config)));
+    const shown = cvOf({ user: { additionalFields: { plan: base } }, session: { additionalFields: { tier: base } } });
+    for (const hidden of [
+      { user: { additionalFields: { plan: { ...base, returned: false } } }, session: { additionalFields: { tier: base } } },
+      { user: { additionalFields: { plan: base } }, session: { additionalFields: { tier: { ...base, returned: false } } } },
+      { user: { additionalFields: {} }, session: { additionalFields: { tier: base } } },
+    ]) expect(cvOf(hidden)).not.toBe(shown);
+  });
+
+  it("Q12 on, off, then on again with a field hidden: W = 0 while the on-era grants can still pass check 7, and the Worker refuses their bodies at once", async () => {
+    const R = 86_400_000;
+    const visibleOpts = options({ user: { additionalFields: { plan: { type: "string", required: false } } } });
+    const hiddenOpts = options({ user: { additionalFields: { plan: { type: "string", required: false, returned: false } } } });
+    const [vs, hs] = [outputSchemaOf(visibleOpts), outputSchemaOf(hiddenOpts)];
+    const run = (offFor: number) => {
+      const sql = feedDb();
+      migrate(sql, visibleOpts);
+      sql.exec(`CREATE TABLE "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
+      const rec = (cv: string, visible: ReturnType<typeof visibleNamesOf> | null, now: number) => recordClaimsVersion(sql, visibleOpts, settings(cv), now, visible);
+      rec(withBodyVersion("0", vs), visibleNamesOf(vs), T0 - offFor - 2);
+      expect(rec("0", null, T0 - offFor - 1).record).toMatchObject({ cv: "0", cvW: null });
+      return rec(withBodyVersion("0", hs), visibleNamesOf(hs), T0);
+    };
+    // Within reconfirmAfter of turning it off: the grants on the on-era cv (now cv2) still carry user.plan in b.
+    const back = run(R / 2);
+    expect(back.record).toMatchObject({ cv: withBodyVersion("0", hs), cvAt: T0, cvW: 0, cv1: "0", cv2: withBodyVersion("0", vs) });
+    expect(back.warnings.join("\n")).toMatch(new RegExp(`no longer shows user\\.plan: every grant on claims version 0 or ${withBodyVersion("0", vs)} .*at once, not spread`));
+    // The Worker under that record: such a grant's body is not served, at once (check 7), and the DO answers.
+    const clock = { t: T0 };
+    const fake = await new FakeAuth(clock).init();
+    fake.cv = back.record;
+    const path = makePath(fake, clock, { settings: { ...pathOptions(fake, clock).settings, getSession: { on: true } } });
+    const ISO = "2027-01-01T00:00:00.000Z";
+    const body: GrantBody = {
+      k: "out",
+      s: { expiresAt: ISO, token: "", createdAt: ISO, updatedAt: ISO, ipAddress: "", userAgent: "", userId: "u1", id: "s1" },
+      u: { name: "A", email: "a@example.com", emailVerified: false, image: null, createdAt: ISO, updatedAt: ISO, id: "u1", plan: "pro" },
+      h: [],
+    };
+    const b = await sealBody(fake.subkeys.body, { sid: "s1", th: await hash16(TOKEN) }, body);
+    const g = await fake.grant(TOKEN, { cv: withBodyVersion("0", vs), b, bk: "out" });
+    const r = await path.send(new Request(`${ISSUER}/api/auth/get-session`, { headers: { authorization: `Bearer ${TOKEN}`, "x-ember-grant": g } }), {}, undefined, undefined);
+    expect(path.stats.getSessions).toBe(0);
+    expect(path.stats.getSessionFallbacks["claims-version"]).toBe(1);
+    expect(fake.calls.handle).toBe(1);
+    expect(await r.text()).not.toContain("pro");
+    // Past it, no grant with a body on the old names passes check 7 any more: the toggle takes no rollout.
+    expect(run(R).record).toMatchObject({ cv: withBodyVersion("0", hs), cvW: null });
   });
 });
 
