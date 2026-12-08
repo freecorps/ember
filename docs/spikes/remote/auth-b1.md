@@ -17,9 +17,10 @@ N = 1, with slice (b) and Better Auth's rate limiter on, it measures:
   D-c13). At 1M users, with `/get-session` in the Worker (Q12) and f = 4,
   Q2's budget is **B = 1.06 against C / 2 = 0.31**, 3.5× over. It fails at every point and under every variant
   measured: f = 2, without Q12, and with or without the first grant in sign-in and sign-up. The reconfirmations alone
-  (116/s × t_r, not scaled by f) take 0.37, already more than half a DO. No peak factor gives (ii) at the #217 target.
-- **The note's per-operation estimates are low by 1.4–2.0× at 1M** (k = 1.0–1.5 at 10k). The note's margin with Q12
-  needed them to be 2.1× too high to choose (ii).
+  (116/s × t_r, not scaled by f) take 0.37, 0.39 with the feed's 0.02: 1.27× C / 2 = 0.307 before any peak-scaled
+  term. No peak factor gives (ii) at the #217 target.
+- **The note's per-operation estimates are low by 1.4–2.0× at 1M** (k = 0.99–1.54 at 10k, 1.12–1.77 at 50k: the
+  k table). The note's margin with Q12 needed them to be 2.1× too high to choose (ii).
 - **One Auth DO saturates at 0.61–0.71 CPU-s/s** under the full mix: about 310–380 operations/s of Q2's mix. The rest
   of a saturated DO's second is time CPU does not count.
 - **1M against 50k** (Appendix B's rule):
@@ -230,7 +231,7 @@ CPU-s/s over the step's load, served / offered operations per second, and `/get-
   work. The rest of a saturated second is what CPU does not count: storage reads and writes, the input and output
   gates, the RPC transport.
 - **The 1M step that saturated served 94.1 %, just under the 95 % threshold.** If 1M's real capacity is nearer 50k's
-  0.69, the 1M margin below shrinks from 3.5× to 3.1×. The verdict is the same.
+  0.69, the 1M margin below shrinks from 3.5× (1.06 / 0.307) to 3.1× (1.06 / 0.347). The verdict is the same.
 - **The first pass of the 10k ramp** stopped at u = 0.2 on a latency rule (`gs` p50 over 2× the first step's), at
   0.39 CPU-s/s. Its first step had happened to land on fast colos (33.5 ms against 46.5 ms in the re-run). That rule
   measures a latency knee, not the DO's capacity, so it was replaced by the throughput rule above and the ramp re-run
@@ -245,11 +246,11 @@ same unit. Q12 makes t_gs the limiter's `consume` alone. The note's t_si and t_s
 the session's first grant, which a client gets on its first `/token` or `/get-session` after signing in or up. The
 measured requests do not include it, so the main rows add one t_r to each. The "bare" rows leave it out.
 
-| Point | C / 2 | B, f = 4 | B, f = 2 | **B, f = 4, Q12** | B, f = 2, Q12 | bare B, f = 4, Q12 | Verdict |
-|---|---|---|---|---|---|---|---|
-| 10k | 0.355 | 2.05 | 1.20 | **0.87** | 0.61 | 0.73 | (i) |
-| 50k | 0.347 | 2.15 | 1.26 | **1.02** | 0.70 | 0.87 | (i) |
-| **1M** | **0.307** | 2.35 | 1.37 | **1.06** | 0.73 | 0.90 | **(i)** |
+| Point | C / 2 | B, f = 4 | B, f = 2 | **B, f = 4, Q12** | B, f = 2, Q12 | bare B, f = 4, Q12 | bare B, f = 2, Q12 | Verdict |
+|---|---|---|---|---|---|---|---|---|
+| 10k | 0.355 | 2.05 | 1.20 | **0.87** | 0.61 | 0.73 | 0.54 | (i) |
+| 50k | 0.347 | 2.15 | 1.26 | **1.02** | 0.70 | 0.87 | 0.62 | (i) |
+| **1M** | **0.307** | 2.35 | 1.37 | **1.06** | 0.73 | 0.90 | 0.64 | **(i)** |
 
 **The arithmetic at 1M**, f = 4, with Q12 (t in seconds):
 
@@ -262,28 +263,33 @@ measured requests do not include it, so the main rows add one t_r to each. The "
 
 **Robustness.**
 
-- **The reconfirmations alone break the budget.** Their 0.369 + 0.02 is more than C / 2 before any peak-scaled term.
-  So (ii) fails at the #217 target for any f ≥ 0, with or without Q12.
-- **The envelope points agree.** Q14's one-sided rule lets 10k and 50k confirm (i), and they do: 0.87 and 1.02
-  against 0.35. B1 at 1M can only choose (ii) if its numbers are lower, and they are higher.
+- **The reconfirmations alone break the budget.** Their 0.369 + 0.02 = 0.389 is 1.27× C / 2 = 0.307 before any
+  peak-scaled term. So (ii) fails at the #217 target for any f ≥ 0, with or without Q12.
+- **The envelope points agree.** Q14's one-sided rule lets 10k and 50k confirm (i), and they do: 0.87 against
+  0.355 (2.5×) and 1.02 against 0.347 (2.9×). B1 at 1M can only choose (ii) if its numbers are lower, and they are
+  higher.
 - **Every variant gives (i).** f = 2, the bare definitions, 50k's C at 1M: the smallest ratio of B to C / 2 at 1M
-  is 1.9× (bare, f = 2, with Q12, against 50k's C: 0.643 / 0.347), and 1.5× at 10k (bare, f = 2, with Q12).
+  is 1.9× (bare, f = 2, with Q12, the table's last B column, against 50k's C: 0.643 / 0.347; against 1M's own C,
+  0.643 / 0.307 = 2.1×), and 1.5× at 10k (bare, f = 2, with Q12: 0.535 / 0.355).
+- **Against any C a single object can reach.** One Durable Object runs one thread, so C ≤ 1 CPU-s/s and C / 2 ≤ 0.5.
+  The smallest B at 1M, 0.643, is still 1.29× that bound, and the main reading, 1.06, is 2.1×.
 
 ### Against the note's estimates (k)
 
 One operation holds the DO for t_cpu / C DO-seconds: C CPU-seconds fill one DO-second at saturation. That is the
 note's unit, R7's 390 refreshes/s ≈ 1 DO-s/s. k is the measured value over §1's estimate:
 
-| Operation | Note (§1) | t_eff at 10k | at 50k | at 1M | k at 1M |
-|---|---|---|---|---|---|
-| `/get-session` | 2.9 ms (2.56 + a 0.34 `consume`) | 3.97 | 4.12 | 5.11 | **1.76** |
-| DO-path refresh | 2.56 ms | 3.93 | 4.39 | 5.18 | **2.03** |
-| sign-in, first grant included | 7.9 ms | 7.80 | 8.85 | 11.16 | **1.41** |
-| sign-up, first grant included | 7.9 ms at N = 1 (8.6 with a directory shard) | 9.56 | 10.37 | 13.62 | **1.72** |
-| `sensitive` check | 0.34 ms | 0.35 | 0.42 | 0.52 | **1.54** |
-| limiter `consume` | 0.34 ms | 0.37 | 0.60 | 0.58 | **1.69** |
+| Operation | Note (§1) | t_eff at 10k | at 50k | at 1M | k at 10k | k at 50k | k at 1M |
+|---|---|---|---|---|---|---|---|
+| `/get-session` | 2.9 ms (2.56 + a 0.34 `consume`) | 3.97 | 4.12 | 5.11 | 1.37 | 1.42 | **1.76** |
+| DO-path refresh | 2.56 ms | 3.93 | 4.39 | 5.18 | 1.54 | 1.71 | **2.03** |
+| sign-in, first grant included | 7.9 ms | 7.80 | 8.85 | 11.16 | 0.99 | 1.12 | **1.41** |
+| sign-up, first grant included | 7.9 ms at N = 1 (8.6 with a directory shard) | 9.56 | 10.37 | 13.62 | 1.21 | 1.31 | **1.72** |
+| `sensitive` check | 0.34 ms | 0.35 | 0.42 | 0.52 | 1.03 | 1.22 | **1.54** |
+| limiter `consume` | 0.34 ms | 0.37 | 0.60 | 0.58 | 1.09 | 1.77 | **1.69** |
 
-- At 10k the estimates hold (k = 0.99–1.54). At 1M every operation costs 1.4–2.0× the estimate.
+- At 10k the estimates hold for sign-in and the `sensitive` check and are 1.1–1.5× low for the rest (k = 0.99–1.54).
+  At 1M every operation costs 1.4–2.0× the estimate.
 - Q2's margin needed the opposite for (ii): costs about 2.1× **lower** than estimated with Q12, 4.6× without. In the
   note's unit, B at 1M is 1.73 DO-s/s with Q12 (the note's 1.04 at k = 1) and 3.83 without (the note's 2.23).
 - The note's 2.9 ms for `/get-session` includes a `consume` that does not happen on `main` (see "Ill-defined
@@ -314,7 +320,9 @@ above R7's numbers.
   B-tree pages are as an organic table's. At 1M the session table and its indexes do not fit the DO's cache, and a
   uniform draw touches cold pages. Real traffic is skewed toward recently active users, so 1M's t_gs, t_r and t_se
   may read high against production. That bias works against (i) only if real costs were ≥ 3.5× lower, far more than
-  the 10k-to-1M difference (≈ 1.1–1.3×).
+  the 10k-to-1M difference (≈ 1.1–1.3×). One exception reads the other way: the 1M `r` step requested the same
+  users as the 1M `gs` step (see "The review's findings, checked against the run", 1), so its pages may have been
+  warm, which can only make t_r read low.
 - **Warm pages.** The 10k and 50k points ran on a DO that had just been seeded or redeployed, with tables that fit
   in memory: the envelope's known optimism (Q14).
 - **CPU as DO time.** C and B are in the same unit, so the rule does not depend on how CPU maps to wall time. Only
@@ -386,6 +394,96 @@ The peak factor f stays an assumption (RB5-9). The verdict does not depend on it
 - **One debugging user**, `bench-dbg-1@example.com`, was created by hand with curl during attempt 1. Synthetic, like
   the others.
 
+### The review's findings, checked against the run
+
+Mira's review of the harness (PR #352) raised nine ways the harness could have changed a measured number. Each is
+checked here against the evidence: the log, `deploys`, `resumes`, `harnessChanges`, the per-step counts and windows.
+One happened (1), with no effect on the verdict. Every one is fixed in the code, for B3 and later runs.
+
+1. **Agents drawing the same users.** Every task had its own seed (`agentSeq × 2654435761 mod 2³²`), so the agent's
+   default `seed ?? 1` was never used and no two agents of a step drew the same users. But `agentSeq` restarted at 0
+   in every process, so the first step after a restart reused the seeds of the previous process's first step. Among
+   the kept steps:
+   - **The 1M `r` step**, the first of the 17:22 process, reused the seeds of **the 1M `gs` step**, the first of the
+     17:10 process: five agents each, 1M users, 12/s each. So it requested the same 35,400 users in the same order,
+     12 minutes after `gs`. Their pages may still have been warm, which can only make the measured t_r read low. B
+     grows with t_r, so the true B is at least the measured 1.06, and (i) holds a fortiori. For scale: had t_r risen
+     from 50k as much as `/get-session` (+10 %, 3.35 ms), B would be 1.09; as much as `lookupSession` alone (+27 %,
+     3.87 ms), 1.17. The measured rise is +5 %. At 1M t_r and t_gs agree within 1.3 % (3.18 and 3.14 ms), as at 10k
+     (2.79 and 2.81).
+   - The 10k ramp (15:07 process) reused some seeds of the 10k `gs`–`lk` steps (13:01 process). At 10k every table
+     fits in the DO's memory, and the ramp gives C, not a per-operation time.
+   - No other kept step shares a seed: 50k ran in one process, and the 1M ramp's agents came after 38 others in
+     theirs.
+
+   *Fix:* a fresh random 32-bit seed per task, recorded per step (`seeds`); the agent refuses a task without one.
+2. **Measuring on the seeding build.** Profile sync was off from 15:17:38 to 15:27:15 and from 16:20:41 to 16:38:39
+   (`deploys`). None of the 42 measured windows overlaps either span, and each seeding redeployed with sync on before
+   its point was measured. *Fix:* the deployed mode is saved in the state and restored before a point is measured.
+3. **A resume discarding ramp rows.** One resume interrupted a ramp: the 15:07 restart that changed the stop rule, on
+   purpose. The 10k ramp's first pass (u = 0.1 and 0.2) was re-run under the new rule and kept in
+   `repeats.p10k_rampPass1`. The 50k and 1M ramps each ran in one process. *Fix:* a resumed point keeps its ramp rows
+   and does not re-run a finished ramp.
+4. **The ramp's error rate without skipped requests.** Skipped requests were not ignored: `served` = ok / offered
+   counts them as unserved, and that rule stopped every ramp. The two definitions did differ, though. Every request
+   ends ok, failed or skipped, so "(failed + skipped) / offered > 1 %" is "served < 99 %". The steps before each stop
+   served 99.29 % (10k, u = 0.3), 99.06 % (50k, u = 0.3) and 100 % (1M, u = 0.2), so no ramp would have stopped
+   earlier, and C is unchanged. Failed requests were 0 in every ramp step. *Fix:* one definition everywhere:
+   `errorRate` = failed / offered, plus `skipRate`, with `served` counting both as unserved.
+5. **Requests outliving the step's window.** The last agent of every step ended at most 1.96 s after the step's end
+   (10k, u = 0.4, `gs`); every other within 0.3 s. Fixed steps end at :55 and ramp steps at :58, so every completion
+   stayed in its own minute, and the minute after each step was idle. *Fix:* in-flight requests are aborted 2 s
+   after the end and counted as `late`, not served.
+6. **`mint` read before the agents finished.** `mint` runs inline in the agent, and `/start` answers with its JWTs.
+   The log shows 20,000 of 20,000 minted at every point (13:30, 14:45, 15:55 and 18:08). *Fix:* each agent's answer
+   is checked to carry one JWT entry per id before any is read.
+7. **Fractional per-agent rates.** The agent sends request k at start + k · 1000 / rate, so a fractional rate is
+   honoured exactly, and the shares sum to the step's rate. Every step offered rate × duration: for example
+   46.4/s × 56 s = 2,598 → 2,600 offered over 4 agents, and 8/s × 590 s = 4,720 → 4,720. *Fix:* documented in
+   `split`, which keeps the exact shares (rounding them would change the load).
+8. **Skipped requests: the agents or the target?** An agent skips a tick only when it already has 6 requests in
+   flight, that is, when its requests take longer than 6 / its rate: 400–520 ms at the ramp's 11.6–15/s per agent,
+   1.5–2 s for sign-in and sign-up agents. Its own work per request is one HMAC and one fetch, at ≤ 15/s. Several
+   things point to the target:
+   - The ramps skip more than a handful (7 of 6,136 at 1M, u = 0.1) only from u = 0.3, when the p99 of `gs`, `lk`
+     and `r` rose to 450–620 ms (85–290 ms at u ≤ 0.2).
+   - At the 10k stop step, 33 % more offered load raised the served rate 14 % (326 → 373/s) and the DO's CPU-s/s
+     24 %, with `activeTime` pinned at 1 s/s.
+   - The 50k `okL` step's 965 skips fell in its first two minutes (604, then 359), right after that point's sign-ins
+     and sign-ups had left ≈ 4,800 expired limiter buckets for the next window restart to delete in bulk (the
+     deferred prune, "Rows per operation"). That is a stall at the DO.
+
+   The per-operation times divide CPU by served operations, so skips do not bias them. One indirect effect: 50k's
+   `okL` CPU includes that prune, which is why its `consume` (0.418 ms) reads above 10k's and 1M's. B uses 1M's 0.353;
+   with 10k's 0.263 it would be 1.02, still (i).
+
+   Even if every skip had been the agents' fault, C would barely move. Counting the 1M stop step's skipped requests as
+   served would scale its CPU by at most 18,409 / 17,321, giving C = 0.652, C / 2 = 0.326 and B / (C / 2) = 3.25. No
+   C at all can give (ii) ("Robustness": C ≤ 1 CPU-s/s). *Fix:* the agent also counts the ticks it sends over 50 ms
+   late (`lagged`, the agent-side cause), and a step with more than 1 % of them is refused as measuring the load
+   generator.
+9. **Sign-up emails colliding after a restart.** The emails were `bench-<run>-su<users>-<agent>-<k>`, and agent names
+   restart at `a0` in every process. A collision is a failed request (422 `USER_ALREADY_EXISTS`). Every kept sign-up
+   step had 0 failures: the three fixed steps and the twelve ramp ones. The only collision was the first 10k pass's
+   (two agents of one step; 690 of 1,380), discarded and re-run. The 10k ramp's re-run after the 15:07 restart
+   happened to give its sign-up agent another name (`a6`, not `a34`). *Fix:* the prefix also carries a random
+   per-process nonce.
+
+**Harness fixes with no effect on the numbers** (also from the review):
+- A hard stop now leaves the deployment up unless `destroy` was asked for (`analytics destroy` reads the counters and
+  tears down; a raised cap can `resume`). It records where it stopped, waits for any armed step's agents to finish,
+  and exits non-zero (2; other failures 1). The default `run destroy` still tears down.
+- An agent disarms its task even if writing its result fails, so a retried alarm cannot replay a step. The
+  orchestrator refuses a step with a missing or failed agent.
+- A heavy lock without a pid file is never removed (its holder may not have written it yet); the script waits and
+  says so.
+- `opsPerSec` divides by the agents' measured window.
+- The local project is kept when `ember destroy` failed.
+- Seeded ids and tokens take bytes below 248 only (rejection sampling), so each character is uniform over 62. The
+  old `byte % 62` gave the first 8 characters 5/256 each instead of 4/256. That never mattered to the measurements:
+  tokens are unique opaque keys, and B-tree leaves split by key count, not key value. So a uniform draw of users
+  touched the same number of pages either way.
+
 ## Cost
 
 All counts are Cloudflare's own (GraphQL, `durableObjectsPeriodicGroups` for rows, the invocation and Worker datasets
@@ -396,12 +494,16 @@ for requests). They were read before the teardown, over the whole session from t
 |---|---|---|---|
 | DO rows written | **12,718,841** | $1 per million | $12.72 |
 | DO requests | 1,138,823 | $0.15 per million | $0.17 |
-| DO duration | 101,148 s of `activeTime` ≈ 12,644 GB-s at 128 MB | $12.50 per million GB-s | $0.16 |
+| DO duration | 101,148 s of `activeTime`, summed over every object of the deployment's DO namespaces (below) ≈ 12,644 GB-s at 128 MB | $12.50 per million GB-s | $0.16 |
 | Worker requests | 943,860 | $0.30 per million | $0.28 |
 | DO rows read | 10,166,784 | $0.001 per million | < $0.01 |
 | Storage | under 1 GB for about 2 hours | $0.20 per GB-month | < $0.01 |
 | **Total** | | | **≈ $13.34** |
 
+- **DO duration, by namespace** (over the measured windows, `analytics.authPerMinute` and `otherNamespaces`): the
+  load generator's agents 88,691 s (up to 39 objects at once, each active for its whole step), the Auth DO 9,039 s,
+  the app shards 3,414 s, System under 1 s. The sum is over objects, so it exceeds the run's ≈ 22,700 s of wall time;
+  the one Auth object was active for 9,039 s of it.
 - **Rows written, by phase:**
   - seeding: 150,000 (0 → 10k, journal triggers on) + 480,000 (→ 50k) + 11,400,000 (→ 1M) = 12.03M;
   - everything else: ≈ 0.69M. That covers the measured traffic (the sign-ins, sign-ups and `consume`s, whose rows are
