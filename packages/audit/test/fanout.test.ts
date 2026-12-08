@@ -31,7 +31,16 @@ describe("the page size (pure)", () => {
     return { s, failures, tried };
   };
 
-  test("Free at N = 32 (L ≤ 14): 1000, 500, 250, 125, 62, 31 and 15 fail, 7 fits, 11, 13 and 14 fit, then none fails", () => {
+  test("R18's measured run (a page fits while page + 38 ≤ 1,000): 1000, 968, 964 and 963 fail, it settles at 962", () => {
+    // docs/spikes/remote/catalog-r18.md: the platform's 1,000 Durable Object RPCs per invocation, less the queue
+    // consumer's claim and settle, the write-ahead, the 34 listing calls at N = 32 and the end mutation.
+    const { s, failures, tried } = converge(start, 962);
+    expect(failures).toBe(4);
+    expect(tried.slice(0, 11)).toEqual([1000, 500, 750, 875, 937, 968, 952, 960, 964, 962, 963]);
+    expect(s).toEqual({ page: 962, good: 962, bad: 963 });
+  });
+
+  test("a budget that fits 14 (§9.6's original Free example, before R18): 1000, 500, 250, 125, 62, 31 and 15 fail, 7, 11, 13 and 14 fit", () => {
     const { s, failures, tried } = converge(start, 14);
     expect(failures).toBe(7);
     expect(tried.slice(0, 11)).toEqual([1000, 500, 250, 125, 62, 31, 15, 7, 11, 13, 14]);
@@ -196,6 +205,31 @@ describe("the fan-out over the real engine", () => {
     expect(f.direct("fanEnd", { attempt: 1, outcome: "ok", next: "s05", full: true })).toBe(false);
     expect(f.direct("fanEnd", { attempt: 2, outcome: "budget" })).toBe(false);
     expect(f.state()).toEqual(after);
+  });
+
+  test("a continuation that runs again after its page ended (an unsettled job's lease, R18) starts no page and no second chain", async () => {
+    const f = setup();
+    await f.seed();
+    await f.t.advance(2 * DAY);
+    expect(f.direct("fanBegin")).toBe("started");
+    const db = (f.t.engine("global:main") as unknown as { driver: { exec(q: string, ...p: unknown[]): unknown } }).driver;
+    db.exec(`UPDATE "audit$fanout" SET page = 5, good = 5, bad = 6`);
+    // fanBegin's continuation runs attempt 1 (a full page of 5), whose end schedules the continuation after 1.
+    expect(await f.internal("archive", { page: true, after: 0 })).toEqual({ shards: 5 });
+    expect(f.state()).toMatchObject({ attempt: 1, trying: false, cursor: "s04", page: 5 });
+    // The same job again (its settle was refused): it follows attempt 0, and attempt 1 has started since.
+    expect(await f.internal("archive", { page: true, after: 0 })).toEqual({ shards: 0 });
+    expect(f.state()).toMatchObject({ attempt: 1, trying: false, cursor: "s04" });
+    // Attempt 2 is in flight; attempt 1's continuation runs again: the page in flight is not taken for a failure.
+    expect(f.direct("fanStart", { after: 1 })).toMatchObject({ attempt: 2, page: 5 });
+    expect(await f.internal("archive", { page: true, after: 1 })).toEqual({ shards: 0 });
+    expect(f.state()).toMatchObject({ attempt: 2, trying: true, page: 5, good: 5, bad: 6, watchdog: true });
+    // Its watchdog (after 2) still finds it open: a budget failure, so attempt 3 lists 2; and a continuation scheduled
+    // before `after` existed still runs.
+    expect(await f.internal("archive", { page: true, after: 2 })).toEqual({ shards: 2 });
+    expect(f.state()).toMatchObject({ attempt: 3, trying: false, page: 3, good: 2, bad: 5 });
+    expect(await f.internal("archive", { page: true })).toEqual({ shards: 3 });
+    expect(f.state()).toMatchObject({ attempt: 4 });
   });
 
   test("a page of 1 that runs out (recorded, or found open) waits for the next daily run instead of retrying", async () => {
