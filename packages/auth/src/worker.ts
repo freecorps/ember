@@ -103,7 +103,10 @@ import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant
 import { DRIFT_HEADER, kcOf, withoutInternalHeaders } from "./refresh/wire.ts";
 import { emptyRefreshStats, sharedRefreshPath, type RefreshWorkerStats, type WaitUntil } from "./refresh/worker-path.ts";
 import { answerIdentity, answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
-import { authStub, uncountedAuthStub } from "./stub.ts";
+import { authShardIndexOf, authStub, uncountedAuthStub, type AuthShardAt } from "./stub.ts";
+import { AUTH_MISROUTED, importPlaceKey, queryShard, ROUTED_SHARD_HEADER, routeShard, type PlaceKey } from "./routing.ts";
+import { shardLayoutOf } from "./shards/flag.ts";
+import { createPlacement } from "./shards/placement.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
 import { toSessionInfo, type SessionInfo, type SessionQuery, type Verifier, type VerifyOptions, type VerifyResult } from "./verify.ts";
@@ -283,10 +286,12 @@ type DirectNames = { user: DirectTable; session: DirectTable; account: DirectTab
 
 /**
  * Better Auth session tokens are `generateId(32)` (32 alphanumerics), sent by the bearer plugin as is or signed
- * (`<token>.<sig>`, possibly URL-encoded). The API-key plugin's default keys are `<prefix><64 letters>`, which never
+ * (`<token>.<sig>`, possibly URL-encoded). On Auth shards (#217 c) they are 33: `e` + a 3-character tag + 29
+ * alphanumerics (docs/design/auth-sharding.md §2.2); accepted always (§15 row 1), so a Worker rolled back to this
+ * version still accepts tagged tokens. The API-key plugin's default keys are `<prefix><64 letters>`, which never
  * match; a custom `customKeyGenerator` that issues exactly this shape is not accepted as a bearer (use its header).
  */
-const isSessionTokenShape = (token: string) => /^[A-Za-z0-9]{32}(?:$|[.%])/.test(token);
+export const isSessionTokenShape = (token: string) => /^[A-Za-z0-9]{32,33}(?:$|[.%])/.test(token);
 
 /** Instance of the Auth DO class (what `ctx.exports` / bindings see). */
 export type AuthDurableObject = DurableObject<AuthEnv> & AuthRpc & { readonly options: BetterAuthOptions };
@@ -381,6 +386,13 @@ function triggersCurrent(sql: SqlStorage, ddl: string[]): boolean {
 
 let tokenHooksWarned = false;
 
+/** `request` naming the Auth shard it is routed to (§2.1): the header a client sent is replaced, never kept. */
+export function withRoutedShard(request: Request, shard: number): Request {
+  const headers = new Headers(request.headers);
+  headers.set(ROUTED_SHARD_HEADER, String(shard));
+  return new Request(request, { headers });
+}
+
 export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, settings: EmberAuthSettings): EmberAuth {
   const getEnv = (): AuthEnv => settings.env ?? (workerEnv as unknown as AuthEnv);
   // The function form gets the Worker's env (`cloudflare:workers`, or `settings.env` in tests): the same bindings and
@@ -412,10 +424,24 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const baseURLOf = (env: AuthEnv) =>
     settings.baseURL ?? stringEnv(env, "EMBER_AUTH_URL") ?? (typeof config.baseURL === "string" ? config.baseURL : undefined);
 
-  const stubOf = (env: AuthEnv): AuthRpc => authStub<AuthRpc>(env, bindingName, instance);
+  // Auth shards (#217 c1): only under the internal `testShards` flag with N > 1; null otherwise, and then every stub,
+  // option and hook below is exactly today's.
+  const layout = shardLayoutOf(settings);
+  if (layout && staticSettings.refresh) throw new Error("auth: ember.refresh mode \"worker\" on Auth shards needs per-shard keys and feeds (#217 c4)");
+  const at = (shard: number): AuthShardAt | undefined => (layout ? { shard, ...(layout.locationHint ? { locationHint: layout.locationHint } : {}) } : undefined);
+  const stubOf = (env: AuthEnv, shard = 0): AuthRpc => authStub<AuthRpc>(env, bindingName, instance, at(shard));
   const rawStubOf = (env: AuthEnv): AuthRpc => uncountedAuthStub<AuthRpc>(env, bindingName, instance);
+  let placeKey: Promise<PlaceKey> | null = null;
+  // Imported once per isolate; a failure is not cached (the next create tries again).
+  const placeKeyOf = (key: string): Promise<PlaceKey> =>
+    (placeKey ??= importPlaceKey(key).catch((e: unknown) => {
+      placeKey = null;
+      throw e;
+    }));
 
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
+  /** The shard a session lookup goes to (§3.1 step 1): 0 without shards. */
+  const lookupShard = (q: SessionQuery | undefined): number => (layout && q ? queryShard(q, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
 
   const planStore = new AsyncLocalStorage<PasswordPlan | undefined>();
   /**
@@ -474,9 +500,13 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #feedKey: { raw: string; kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey } | null = null;
     /** The spill filter of `(ep, kid, from, to)`, built once per spill state (§3.3). */
     #filter: { id: string; value: Promise<AuthFeedSpill | null> } | null = null;
+    /** Auth shards (§2.1): this object's index among the N, from its name (null: none of them); undefined at N = 1. */
+    readonly #shard: number | null | undefined;
 
     constructor(ctx: DurableObjectState, env: AuthEnv, opts?: { deferBoot?: boolean }) {
       super(ctx, env);
+      this.#shard = layout ? authShardIndexOf(env, bindingName, instance, ctx.id, layout.n) : undefined;
+      const placement = layout ? createPlacement({ n: layout.n, self: this.#shard ?? null, placeKey: () => placeKeyOf(layout.placeKey) }) : null;
       // While the feed is served, the outermost transaction records its safe point (§3.2) as it opens, and drops it
       // once it has committed or rolled back.
       const transaction: SqlExecutor["transaction"] = (fn) => {
@@ -534,6 +564,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             const n = jwksTable;
             return n && table === n.table ? jwksRowidFloor(ctx.storage.sql, n) : null;
           },
+          ...(placement ? { aroundCreate: placement.aroundCreate } : {}),
         }),
         password,
         ...(sync ? { onUserChange: (event, user) => sync(event, user, { storage: ctx.storage, env }) } : {}),
@@ -544,6 +575,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         ...(refreshSettingsOf(settings, config)
           ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: captureInto } }
           : {}),
+        ...(placement ? { shards: placement } : {}),
       });
       jwksTable = jwksNames(this.options);
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
@@ -982,7 +1014,32 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.handle(request);
     }
 
+    /**
+     * The shard self-check (§2.1): on Auth shards, a request routed to another index (the Worker's
+     * `x-ember-auth-shard`), or any request to an object that is none of the N, is refused with `AuthMisrouted`, a 500
+     * logged with both indexes. Null: this shard serves it.
+     */
+    #misrouted(routed: number | null, what: string): Error | null {
+      if (this.#shard === undefined) return null;
+      if (this.#shard !== null && (routed === null || routed === this.#shard)) return null;
+      console.error(`ember: auth ${AUTH_MISROUTED}: ${what} routed to shard ${routed ?? "?"} reached shard ${this.#shard ?? "none (not one of the Auth shards)"}`);
+      const e = new Error(`${AUTH_MISROUTED}: routed to Auth shard ${routed ?? "?"}, reached ${this.#shard ?? "an object that is no Auth shard"}`);
+      e.name = AUTH_MISROUTED;
+      return e;
+    }
+
     async handle(request: Request, plan?: PasswordPlan, opts?: AuthHandleOptions) {
+      if (this.#shard !== undefined) {
+        const h = request.headers.get(ROUTED_SHARD_HEADER);
+        const routed = h === null ? null : /^\d{1,2}$/.test(h) ? Number(h) : -1;
+        const refused = this.#misrouted(routed, `${request.method} ${new URL(request.url).pathname}`);
+        if (refused) return Response.json({ code: AUTH_MISROUTED, message: refused.message }, { status: 500 });
+        if (h !== null) {
+          const headers = new Headers(request.headers);
+          headers.delete(ROUTED_SHARD_HEADER);
+          request = new Request(request, { headers });
+        }
+      }
       this.#drainSome();
       // §2.2: only with the option (an older Worker never passes it) and only while this DO serves the mode.
       if (typeof opts === "object" && opts !== null && this.#refresh && this.#serving) return this.#handleRefresh(request, plan, opts);
@@ -1451,6 +1508,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     async #lookupSession(q: SessionQuery): Promise<SessionInfo | null> {
+      const refused = this.#misrouted(this.#shard === undefined ? null : lookupShard(q), "lookupSession");
+      if (refused) throw refused;
       if ("sessionId" in q) {
         const n = this.names();
         if (n) {
@@ -1651,7 +1710,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   let verifier: Verifier | null = null;
   const getVerifier = () => {
     if (verifier) return verifier;
-    verifier = makeVerifier({ project: settings.project, settings, config: staticSettings, env: getEnv(), stub: () => stubOf(getEnv()) });
+    verifier = makeVerifier({ project: settings.project, settings, config: staticSettings, env: getEnv(), stub: (q) => stubOf(getEnv(), lookupShard(q)) });
     return verifier;
   };
 
@@ -1686,7 +1745,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     // Captcha next: a rejected request costs no password hash and never reaches the DO.
     const rejected = gate && !gated && !isJwksRequest(request, route) ? await gate(request, env) : null;
     if (rejected) return rejected;
-    const stub = stubOf(env);
+    // Auth shards (§3): the shard the route names, which the request also names so that shard can check it (§2.1).
+    const shard = layout ? routeShard({ route, headers: request.headers, project: settings.project, n: layout.n, apiKeyHeader }) : 0;
+    if (layout) request = withRoutedShard(request, shard);
+    const stub = stubOf(env, shard);
     const { request: forward, plan } = await preparePasswordPlan(request, route, countingHasher, (by) => stub.credentialHash(by), rules);
     if (refreshPath) return refreshPath.send(forward, env, ctx, plan);
     return withoutInternalHeaders(await stub.handle(forward, plan));
