@@ -110,18 +110,25 @@ export class LegacyCatalog {
    * slice 5a records the `legacy` loss it decides, cause `flip:<incarnation>`); then the root adopts the record.
    * Idempotent: a re-run finds the record adopted. Writes nothing in `global:main`. Refused without the test flag
    * (inert until slice 6b's bucket-support marker).
+   *
+   * A restore of `global:main` prepared while `start` waits on the root (the input gate is open during each RPC) is
+   * refused for `start` too: `restoreBusy` is checked again after each wait, so the lossy decision never answers on
+   * restore records read before that restore was recorded. A re-run, once the restore is done, reads it at the root.
    */
   async start(a: { n: number; incarnation: string }): Promise<StartAnswer> {
     if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
     if (!isDirBuckets(a?.n) || !isDirIncarnation(a?.incarnation)) return { ok: false, code: "bad_request", message: "start needs n (a power of two in 16..4096) and an incarnation" };
-    if (this.host.restoreBusy()) return { ok: false, code: "directory_busy", message: "ember: a restore of global:main is in progress; retry once it is done" };
+    const busy: StartAnswer = { ok: false, code: "directory_busy", message: "ember: a restore of global:main is in progress; retry once it is done" };
+    if (this.host.restoreBusy()) return busy;
     const record: DirLayoutRecord = { layout: "buckets", n: a.n, incarnation: a.incarnation };
     const refused = (r: DirRefusal): StartAnswer => ({ ok: false, code: r.reason === "layout" ? "bad_request" : "directory_unavailable", message: `${r.code} (${r.reason}): ${r.message}` });
     const checked = await this.host.rootStart({ p: DIR_PROTOCOL });
     if (!checked.ok) return refused(checked);
+    if (this.host.restoreBusy()) return busy;
     const lossy = !this.host.hasRegistry || checked.restores > 0 || checked.restoresLost || this.host.restoreTraces();
     const adopted = await this.host.adopt({ record });
     if (!adopted.ok) return refused(adopted);
+    if (this.host.restoreBusy()) return busy;
     return { ok: true, lossy, record: adopted.record };
   }
 

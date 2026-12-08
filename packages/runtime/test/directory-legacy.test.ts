@@ -315,6 +315,23 @@ describe("`start` (§9.1 step 2)", () => {
       }
     });
 
+    it("a restore of global:main prepared while `start` waits on the root: `start` answers directory_busy, never a lossy decision made before it", async () => {
+      // The restore reserves during the root's check (F6: `restorePrepare` reserves before its first await): no adoption.
+      let reserved = false;
+      const during = startHost({ restoreBusy: () => reserved, rootStart: async () => ((reserved = true), { ok: true, restores: 0, restoresLost: false }) });
+      expect(await during.legacy.start(START)).toEqual({ ok: false, code: "directory_busy", message: "ember: a restore of global:main is in progress; retry once it is done" });
+      expect(during.calls).toEqual(["rootStart"]);
+      // The restore reserves during the adoption: the record is adopted (sticky), the answer is still directory_busy.
+      reserved = false;
+      const adopting = startHost({ restoreBusy: () => reserved, adopt: async (a) => ((reserved = true), { ok: true, record: a.record }) });
+      expect(await adopting.legacy.start(START)).toEqual({ ok: false, code: "directory_busy", message: "ember: a restore of global:main is in progress; retry once it is done" });
+      expect(adopting.calls).toEqual(["rootStart", "adopt"]);
+      // Once the restore is done, a re-run reads the restore the root recorded meanwhile: lossy.
+      reserved = false;
+      const rerun = startHost({ rootStart: async () => ({ ok: true, restores: 1, restoresLost: false }) });
+      expect(await rerun.legacy.start(START)).toEqual({ ok: true, lossy: true, record: REC });
+    });
+
     it("lossy when any evidence of a lost registration exists: no registry, the root's restore count or its loss, or a restore trace here", async () => {
       const lossyOf = async (o: Parameters<typeof startHost>[0]) => ((await startHost(o).legacy.start(START)) as { lossy?: boolean }).lossy;
       expect(await lossyOf({})).toBe(false);
