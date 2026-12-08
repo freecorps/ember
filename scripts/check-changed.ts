@@ -68,7 +68,7 @@ if (plan.all) {
   }
 }
 
-// The shard catalog's model check runs on its own paths (CI's `test (directory-model)` row), never in `bun run test`.
+// The shard catalog's model check runs on its own paths (CI's `test (directory-model, <job>)` rows, here in one process), never in `bun run test`.
 if (plan.test_directory_model) {
   results.push(runStep("test:model (@freecorps/ember-runtime, directory model)", "bun", ["run", "--cwd", "packages/runtime", "test:model"]));
 }
