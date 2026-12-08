@@ -421,7 +421,7 @@ describe("the legacy copy (catalog §9.2), driven call by call", () => {
     expect(await bucketRow(one!)).toMatchObject({ origin: "legacy", registeredAt: 7 });
     const done = (await (await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ copy: true, ...START, after: body.next!.after }) })).json()) as Record<string, unknown>;
     expect(done).toEqual({ ok: true, next: null, copied: 0, quarantined: [] });
-    for (const bad of [{ copy: true, ...START }, { copy: true, ...START, after: -1 }, { copy: true, ...START, after: 0, end: 0 }, { copy: true, ...START, after: 0, done: 1 }, { copy: true, ...START, after: 0, end: 5, done: N }, { copy: true, ...START, after: 1.5 }]) {
+    for (const bad of [{ copy: true, ...START }, { copy: true, ...START, after: -1 }, { copy: true, ...START, after: 0, end: 0 }, { copy: true, ...START, after: 0, done: 1 }, { copy: true, ...START, after: 0, end: 5, done: N }, { copy: true, ...START, after: 1.5 }, { copy: true, ...START, after: 0, end: -1 }, { copy: true, ...START, after: -9, end: -2 }, { copy: true, ...START, after: 0, end: 5, done: -1 }]) {
       expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify(bad) })).status, JSON.stringify(bad)).toBe(400);
     }
     // A copy on a layout the root does not hold: the bucket's refusal, nothing imported.
