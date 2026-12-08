@@ -6,7 +6,7 @@
 // status. Without the flag the same bindings stay inert: replicated-publish-inert.test.ts.
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { defineSchema, defineShard, defineTable, mutation, v, type MutationCtx } from "@freecorps/ember-server";
+import { defineSchema, defineShard, defineTable, mutation, unsafeRef, v, type MutationCtx } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { HEAD_KEY, REPLICAS_TEST_FLAG, decodeObject, replicasTest, type Head } from "../src/replicated-publish.ts";
 import { ADMIN_API_LEVEL, createEmberWorker, type EmberConfig, type Shard } from "../src/index.ts";
@@ -28,7 +28,7 @@ const functions = {
     later: mutation({
       args: { bases: v.array(v.string()) },
       handler: (ctx: MutationCtx, a: { bases: string[] }) => {
-        for (const base of a.bases) ctx.scheduler.runAfter(0, "t:putRate" as never, { base } as never);
+        for (const base of a.bases) ctx.scheduler.runAfter(0, unsafeRef<"mutation">("t:putRate"), { base });
       },
     }),
   },
