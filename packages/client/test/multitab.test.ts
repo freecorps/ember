@@ -1357,3 +1357,101 @@ describe("multiTab: channels (feature ephemeral)", () => {
     }
   });
 });
+
+// Slice 4c of the bucketed catalog (#218, catalog §5 "Clients (slice 4c)"): a shard that holds mutations until it
+// registers closes the holding socket with 1013 at the end of a failed period. Through the hub that is the shared
+// socket: the code reaches every tab, and no slot or queued attempt survives the close (`end`: members dropped, then
+// `g.mids.clear()`), so each tab resends in its own queue order on its next socket (I14). No hub change: these pin it.
+describe("multiTab: a 1013 close of the shared socket (catalog slice 4c)", () => {
+  /** A messages server that records the order in which mutations run. */
+  const orderedServer = () => {
+    const order: string[] = [];
+    const server = messagesServer({
+      mutations: {
+        "messages:send": (db, { channel, body }) => {
+          order.push(body as string);
+          return db.insert("messages", { channel, body });
+        },
+      },
+    });
+    return { server, order };
+  };
+  const backoff = { initialMs: 100, maxMs: 1_600 };
+  /**
+   * A seeded `random` in [0.9, 1): a reconnection delay is then 95 to 100 % of its cap, and mids (drawn from it) stay
+   * distinct, as one that always answers 1 would not (every mid the same: one slot at the leader).
+   */
+  const nearOne = (seed: number) => () => 0.9 + ((seed = (seed * 48271) % 2147483647) / 2147483647) * 0.1;
+
+  it("the code reaches every tab (both slow their reconnects); no attempt survives; each tab resends in its own order and every mutation runs once", async () => {
+    const browser = new FakeBrowser();
+    const { server, order } = orderedServer();
+    const tabs = { name: "gate-1013" };
+    const a = tabClient(browser, server, { tabs, backoff, random: nearOne(7) });
+    await until(() => a.client.tabRole === "leader");
+    const b = tabClient(browser, server, { tabs, backoff, random: nearOne(11) });
+    const wa = watch(a.client, list, { channel: "g" });
+    const wb = watch(b.client, list, { channel: "g" });
+    await until(() => wa.ok() && wb.ok());
+    server.holdMutations(SHARD);
+    const ps = [a.client.mutation(send, { channel: "g", body: "a1" }), b.client.mutation(send, { channel: "g", body: "b1" }), a.client.mutation(send, { channel: "g", body: "a2" }), b.client.mutation(send, { channel: "g", body: "b2" })];
+    let settledCount = 0;
+    for (const p of ps) void p.finally(() => settledCount++);
+    await until(() => server.heldMutations(SHARD) === 4);
+    // Two failed periods in a row: each tab reconnects after its own backoff, kept across `ready` after a 1013 (100, then
+    // 200 ms caps); without the code reaching the tabs both would come back within 100 ms each time.
+    const back: number[] = [];
+    for (let i = 0; i < 2; i++) {
+      const at = Date.now();
+      expect(server.closeHolding(SHARD)).toBe(1);
+      await until(() => server.heldMutations(SHARD) === 4, 10_000);
+      back.push(Date.now() - at);
+    }
+    expect(back[0]).toBeGreaterThanOrEqual(95);
+    expect(back[0]).toBeLessThan(190);
+    expect(back[1]).toBeGreaterThanOrEqual(190);
+    expect(shardSockets(server)).toHaveLength(1);
+    expect(settledCount).toBe(0);
+    server.releaseMutations(SHARD);
+    await settled(Promise.all(ps));
+    expect(settledCount).toBe(4);
+    expect(order.filter((x) => x.startsWith("a"))).toEqual(["a1", "a2"]);
+    expect(order.filter((x) => x.startsWith("b"))).toEqual(["b1", "b2"]);
+    expect(server.executions).toBe(4);
+  });
+
+  it("a reloaded tab whose earlier attempts are out on the shared socket: its resends wait in the slots, the 1013 close clears them, and it resends in queue order (I14)", async () => {
+    const browser = new FakeBrowser();
+    const { server, order } = orderedServer();
+    const tabs = { name: "gate-reload" };
+    const a = tabClient(browser, server, { tabs });
+    await until(() => a.client.tabRole === "leader");
+    await settled(a.client.ready());
+    const storage = new MemoryPendingStorage();
+    const b = tabClient(browser, server, { tabs, storage });
+    await settled(b.client.ready());
+    server.holdMutations(SHARD);
+    void b.client.mutation(send, { channel: "g", body: "m1" }).catch(() => {});
+    void b.client.mutation(send, { channel: "g", body: "m2" }).catch(() => {});
+    await until(() => server.heldMutations(SHARD) === 2);
+    // The reload: the left member's attempts stay out on the shared socket; the new tab loads the same queue.
+    b.crash();
+    const b2 = tabClient(browser, server, { tabs, storage });
+    const wb = watch(b2.client, list, { channel: "g" });
+    await until(() => wb.ok() && b2.client.connectionState().pendingMutations === 2);
+    // Its resends are queued at the leader behind the attempts out (one attempt of a mid out at a time).
+    await elapse(50);
+    expect(server.heldMutations(SHARD)).toBe(2);
+    expect(sentOf(shardSockets(server)[0]!, "mut")).toHaveLength(2);
+    // The period fails: the shared socket closes with 1013, the slots and their queues go with it, and the tab resends
+    // m1 then m2 on its next socket.
+    expect(server.closeHolding(SHARD)).toBe(1);
+    await until(() => server.heldMutations(SHARD) === 2, 10_000);
+    const fresh = shardSockets(server)[0]!;
+    expect(sentOf(fresh, "mut").map((m) => (m as { args: { body: string } }).args.body)).toEqual(["m1", "m2"]);
+    server.releaseMutations(SHARD);
+    await until(() => b2.client.connectionState().pendingMutations === 0, 10_000);
+    expect(order).toEqual(["m1", "m2"]);
+    expect(server.executions).toBe(2);
+  });
+});

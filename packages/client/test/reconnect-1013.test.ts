@@ -1,0 +1,163 @@
+// Slice 4c of the bucketed catalog (#218, docs/design/catalog.md §5 "Clients (slice 4c)"): a shard that holds
+// mutations until it registers closes the holding sockets with 1013 at the end of each failed period. The client keeps
+// its reconnection `attempt` across the `ready` that follows a 1013 close, until a mutation of that shard gets a final
+// `mres` or a socket stays open 60 s, so consecutive 1013 closes back off instead of reconnecting at the first delay
+// each time. Nothing else changes: held mutations are resent after `ready`, in queue order, and settle once.
+//
+// Simulated time (test/sim-time.ts) with `random: () => 1`, so a reconnection delay is exactly its cap.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { unsafeRef, type EmberClient } from "../src/index.ts";
+import type { FakeEmberServer, FakeSocket } from "../src/testing.ts";
+import { makeClient, messagesServer, SHARD } from "./helpers.ts";
+import { settled, until, useRealTime, useSimulatedTime } from "./sim-time.ts";
+
+const list = unsafeRef<"query">("messages:list");
+const send = unsafeRef<"mutation">("messages:send");
+const BACKOFF = { initialMs: 100, maxMs: 1_600 };
+
+/** A client whose socket constructions are timestamped: `opens[i]` is when socket `i` was created (simulated ms). */
+function setup(server: FakeEmberServer, extra: Parameters<typeof makeClient>[1] = {}) {
+  const opens: number[] = [];
+  const Base = server.WebSocket;
+  const WebSocket = class {
+    constructor(url: string) {
+      opens.push(Date.now());
+      return new Base(url);
+    }
+  } as unknown as new (url: string) => FakeSocket;
+  const client = makeClient(server, { WebSocket, random: () => 1, backoff: BACKOFF, ...extra });
+  // A subscription keeps the shard's connection needed between mutations.
+  client.subscribe(list, { channel: "c" }, undefined, () => {});
+  return { client, opens };
+}
+
+/** Closes the shard's holding sockets with 1013 and waits for the next socket: the reconnection delay. */
+async function closeAndReconnect(server: FakeEmberServer, opens: number[]): Promise<number> {
+  const n = opens.length;
+  const at = Date.now();
+  expect(server.closeHolding(SHARD)).toBe(1);
+  await until(() => opens.length > n && server.open(SHARD).length === 1 && server.heldMutations(SHARD) > 0, 120_000);
+  return opens[n]! - at;
+}
+
+describe("reconnection after a 1013 close (catalog slice 4c)", () => {
+  let server: FakeEmberServer;
+  let client: EmberClient | null = null;
+  beforeEach(() => {
+    useSimulatedTime();
+    server = messagesServer();
+  });
+  afterEach(async () => {
+    await client?.close();
+    client = null;
+    useRealTime();
+  });
+
+  it("consecutive 1013 closes back off across `ready` up to the configured maximum; the held mutation is resent each time and settles once", async () => {
+    const s = setup(server);
+    client = s.client;
+    server.holdMutations(SHARD);
+    let outcomes = 0;
+    const p = client.mutation(send, { channel: "c", body: "hi" }).finally(() => outcomes++);
+    await until(() => server.heldMutations(SHARD) === 1);
+    const delays: number[] = [];
+    for (let i = 0; i < 6; i++) delays.push(await closeAndReconnect(server, s.opens));
+    // 100, 200, 400 … and never past maxMs. A client before slice 4c waits 100 each time (`ready` reset `attempt`).
+    expect(delays).toEqual([100, 200, 400, 800, 1_600, 1_600]);
+    expect(outcomes).toBe(0);
+    server.releaseMutations(SHARD);
+    expect(await settled(p)).toBeTypeOf("string");
+    expect(outcomes).toBe(1);
+    expect(server.rows(SHARD, "messages")).toHaveLength(1);
+  });
+
+  it("a final `mres` of the shard ends the kept backoff", async () => {
+    const s = setup(server);
+    client = s.client;
+    server.holdMutations(SHARD);
+    const p = client.mutation(send, { channel: "c", body: "a" });
+    await until(() => server.heldMutations(SHARD) === 1);
+    expect([await closeAndReconnect(server, s.opens), await closeAndReconnect(server, s.opens)]).toEqual([100, 200]);
+    server.releaseMutations(SHARD);
+    await settled(p);
+    // Held again: the next 1013 close reconnects at the first delay.
+    server.holdMutations(SHARD);
+    void client.mutation(send, { channel: "c", body: "b" }).catch(() => {});
+    await until(() => server.heldMutations(SHARD) === 1);
+    expect(await closeAndReconnect(server, s.opens)).toBe(100);
+  });
+
+  it("a socket open 60 s ends the kept backoff; one open less than that does not", async () => {
+    const s = setup(server);
+    client = s.client;
+    server.holdMutations(SHARD);
+    void client.mutation(send, { channel: "c", body: "a" }).catch(() => {});
+    await until(() => server.heldMutations(SHARD) === 1);
+    expect([await closeAndReconnect(server, s.opens), await closeAndReconnect(server, s.opens)]).toEqual([100, 200]);
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(await closeAndReconnect(server, s.opens)).toBe(400);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await closeAndReconnect(server, s.opens)).toBe(100);
+  });
+
+  it("a close with any other code keeps today's behavior: `ready` resets the backoff", async () => {
+    const s = setup(server);
+    client = s.client;
+    await until(() => server.open(SHARD).length === 1);
+    const delays: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const n = s.opens.length;
+      const at = Date.now();
+      server.open(SHARD)[0]!.drop(1006);
+      await until(() => s.opens.length > n && server.open(SHARD).length === 1, 10_000);
+      delays.push(s.opens[n]! - at);
+    }
+    expect(delays).toEqual([100, 100, 100]);
+  });
+
+  it("a 1013 from anything else (no mutation held) only slows reconnects, within the configured maximum", async () => {
+    const s = setup(server);
+    client = s.client;
+    await until(() => server.open(SHARD).length === 1);
+    const delays: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      const n = s.opens.length;
+      const at = Date.now();
+      server.open(SHARD)[0]!.drop(1013, "try again later");
+      await until(() => s.opens.length > n && server.open(SHARD).length === 1, 10_000);
+      delays.push(s.opens[n]! - at);
+    }
+    expect(delays).toEqual([100, 200, 400, 800, 1_600, 1_600, 1_600]);
+  });
+
+  it("held mutations are resent after `ready` in queue order and each settles exactly once; an app error named Unavailable rejects", async () => {
+    const order: string[] = [];
+    server = messagesServer({
+      mutations: {
+        "messages:send": (db, { channel, body }) => {
+          order.push(body as string);
+          if (body === "unavailable") throw Object.assign(new Error("app says unavailable"), { code: "Unavailable" });
+          return db.insert("messages", { channel, body });
+        },
+      },
+    });
+    const s = setup(server);
+    client = s.client;
+    server.holdMutations(SHARD);
+    const settledOnce: string[] = [];
+    const m1 = client.mutation(send, { channel: "c", body: "one" }).then((v) => (settledOnce.push("one"), v));
+    const m2 = client.mutation(send, { channel: "c", body: "unavailable" }).then(
+      () => settledOnce.push("unavailable:ok"),
+      (e: unknown) => (settledOnce.push("unavailable:rejected"), e),
+    );
+    await until(() => server.heldMutations(SHARD) === 2);
+    await closeAndReconnect(server, s.opens);
+    await until(() => server.heldMutations(SHARD) === 2);
+    server.releaseMutations(SHARD);
+    await settled(m1);
+    const err = await settled(m2);
+    expect(order).toEqual(["one", "unavailable"]);
+    expect(settledOnce).toEqual(["one", "unavailable:rejected"]);
+    expect(err).toMatchObject({ code: "Unavailable" });
+  });
+});

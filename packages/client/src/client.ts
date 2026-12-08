@@ -477,6 +477,13 @@ interface Conn {
   /** Pending qid-less `bad_frame` refusals of `ikPipelined` subs, swallowed instead of reported. */
   ikRefusals?: number;
   attempt: number;
+  /**
+   * The last socket closed with 1013 (a shard holding mutations until it registers, catalog §5 step 3): `attempt` is
+   * kept across the next `ready` until a mutation of this shard gets a final `mres` or a socket stays open
+   * `STEADY_MS` (`steadyTimer`), so consecutive 1013 closes back off instead of reconnecting every ≈ 250 ms.
+   */
+  slowed?: boolean;
+  steadyTimer?: ReturnType<typeof setTimeout> | null;
   epoch: string | null;
   /** Subscriptions registered on the current socket, by qid. */
   qids: Map<string, Sub>;
@@ -593,6 +600,8 @@ const LOCAL_WAIT_MS = 250;
 const UNSUBSCRIBE_GRACE_MAX = 64;
 /** Reconnects after `online`/`foreground` are spread over up to this long (no thundering herd). */
 const RECONNECT_SPREAD_MS = 250;
+/** After a 1013 close, a socket that stays open this long ends the kept backoff (catalog §5, slice 4c). */
+const STEADY_MS = 60_000;
 /** Longest wait between refreshes that keep getting the same token back. */
 const REFRESH_BACKOFF_MAX_MS = 30_000;
 /**
@@ -3285,8 +3294,9 @@ export class EmberClient {
       if (conn.ws !== ws) return;
       inbox.push(ev.data, this.connIdentityKey(conn));
     };
-    ws.onclose = () => {
+    ws.onclose = (ev?: { code?: number }) => {
       if (conn.ws !== ws) return;
+      if (ev?.code === 1013) conn.slowed = true;
       this.onSocketGone(conn);
     };
     ws.onerror = () => {
@@ -3341,6 +3351,8 @@ export class EmberClient {
   private detachSocket(conn: Conn): WebSocketLike | null {
     const ws = conn.ws;
     conn.ws = null;
+    if (conn.steadyTimer) clearTimeout(conn.steadyTimer);
+    conn.steadyTimer = null;
     conn.ready = false;
     conn.helloSent = false;
     conn.ident = false;
@@ -4105,7 +4117,16 @@ export class EmberClient {
     if (conn.rumOpenAt !== undefined) this.rumRecord("connect", conn.shard, conn.colo, conn.rumOpenAt);
     conn.rumOpenAt = undefined;
     conn.ready = true;
-    conn.attempt = 0;
+    if (!conn.slowed) conn.attempt = 0;
+    else {
+      // After a 1013 close (catalog §5): the backoff is kept until a final `mres` of this shard, or this socket stays
+      // open STEADY_MS.
+      const ws = conn.ws;
+      conn.steadyTimer = setTimeout(() => {
+        conn.steadyTimer = null;
+        if (conn.ws === ws) this.unslow(conn);
+      }, STEADY_MS);
+    }
     conn.quickRetry = false;
     conn.epoch = m.epoch;
     conn.ident = m.features?.includes("ident") === true;
@@ -4164,9 +4185,19 @@ export class EmberClient {
     if (!this.needed(conn)) this.release(conn.shard);
   }
 
+  /** Ends the backoff kept after a 1013 close (a final `mres` of this shard, or a socket open STEADY_MS). */
+  private unslow(conn: Conn): void {
+    if (!conn.slowed) return;
+    conn.slowed = false;
+    conn.attempt = 0;
+    if (conn.steadyTimer) clearTimeout(conn.steadyTimer);
+    conn.steadyTimer = null;
+  }
+
   /** The mutation's final answer: remove it, roll back or keep its effects, settle the caller. */
   private settle(conn: Conn, p: Pending, m: Extract<ServerMessage, { t: "mres" }>): void {
     if (this.pendingByMid.get(p.record.mid) !== p) return;
+    this.unslow(conn);
     this.pendingByMid.delete(p.record.mid);
     this.rumMutAt.delete(p.record.mid);
     const i = this.pending.indexOf(p);
