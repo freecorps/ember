@@ -962,7 +962,7 @@ describe("#298: more than 100 jwks rows", () => {
     // Without the floor SQLite hands rowid 1 again: the rotation throws instead of confirming.
     const u = authDO({ secrets: rotated(1), serial: true, noFloor: true });
     for (let i = 0; i < 2; i++) await u.rotate();
-    await expect(emergencyJwkRows({ sql: u.store.sql, n: u.n!, grant: { row: "{}", kid: "g" }, transaction: u.store.transactionSync, mint: u.signJWT })).rejects.toThrow(/deleted kid \(1\)/);
+    await expect(emergencyJwkRows({ sql: u.store.sql, n: u.n!, grant: { row: "{}", kid: "g" }, transaction: u.store.transactionSync, mint: u.signJWT })).rejects.toThrow(/committed \(every old key deleted\), but its new key took a deleted kid \(1\)/);
   });
 
   it("a table left by the truncated reads (rotations, then one key per signature): the first boot keeps the signing key and the keys /jwks published, deletes the rest; a rollback signs with the kept key", async () => {

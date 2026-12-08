@@ -964,7 +964,12 @@ export async function emergencyJwkRows(o: {
   // isolates would take the new key for the deleted one, and the CLI would see the kid still listed.
   const deleted = new Set(deletedKids);
   const reused = allKids(o.sql, n).filter((k) => deleted.has(k));
-  if (reused.length) throw new Error(`auth: the emergency rotation minted a key under a deleted kid (${reused.join(", ")}); not confirmed`);
+  // Committed: the old keys are gone. The caller must not read "nothing changed" into the failure (review N2).
+  if (reused.length) {
+    throw new Error(
+      `auth: the emergency rotation committed (every old key deleted), but its new key took a deleted kid (${reused.join(", ")}): an id generator that repeats ids (auth generateId); not confirmed. Make ids unique, redeploy, then run the emergency rotation again`,
+    );
+  }
   return replaced ? { deletedKids, grantKid: o.grant.kid } : { deletedKids };
 }
 
