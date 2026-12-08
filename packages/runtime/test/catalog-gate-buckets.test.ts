@@ -240,14 +240,16 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
     c.close();
   });
 
-  it("an action whose mutation the gate refuses throws Unavailable: POST /api/action answers 400, not 503 (BB4)", async () => {
+  it("an action whose mutation the gate refuses throws Unavailable: POST /api/action answers 400 with reason registration, not 503 (BB4)", async () => {
     const name = fresh();
     dirTest.failRegister = 100;
     const res = await SELF.fetch("http://ember/api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "typed:viaAction", args: { channel: "c" }, shard: name }) });
-    // ctx.runMutation threw `Unavailable` with `data.reason = "registration"` (`unwrap`, actions.ts); the action's own
-    // failure carries the code and message, as any failed action today.
+    // ctx.runMutation threw `Unavailable` with `data.reason = "registration"` (`unwrap`, actions.ts); the action did not
+    // catch it, so its failure carries that code and data (§10, §15 row 25), never the internal `gate` field.
     expect(res.status).toBe(400);
-    expect(await res.json()).toMatchObject({ ok: false, error: { code: "Unavailable" } });
+    const body = (await res.json()) as { ok: boolean; error: Record<string, unknown> };
+    expect(body).toMatchObject({ ok: false, error: { code: "Unavailable", data: { reason: "registration", retryAfterMs: expect.any(Number) } } });
+    expect(body).not.toHaveProperty("gate");
   });
 
   it("the period's attempt is recorded before it is sent; a boot that finds it unanswered counts it as a failure without calling (D-23)", async () => {
