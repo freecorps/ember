@@ -7,7 +7,8 @@
 // A 401 from /token means the session ended (signed out elsewhere, expired): we forget it. Any other failure throws.
 //
 // With Worker refresh (auth-refresh.md §2.4, §5.1), /token and /get-session also answer a grant in `set-auth-grant`:
-// we send it back on /token as `x-ember-grant`, so the Worker mints the JWT without the Auth DO. An empty
+// we keep it in `storage` beside the session token and send it back on /token and /get-session as `x-ember-grant`, so
+// the Worker answers both without the Auth DO, a reload included (get-session-worker.md G9). An empty
 // `set-auth-grant` (our own write: /update-user, /organization/set-active...) drops the grant and the cached JWT, and a
 // /token answer sent before it is discarded. `fetchToken({ fresh: true })`, which `EmberClient` asks after a `revoked`
 // refusal, skips the cache and sends `x-ember-grant: none` (the Auth DO mints it), once a grant was received.
@@ -24,6 +25,8 @@ export type AuthOptions = {
 };
 
 const KEY = "ember.session";
+/** The grant, beside the session token: not a credential (the Worker refuses it without the token). */
+const GRANT_KEY = "ember.grant";
 const REFRESH_MARGIN_MS = 30_000;
 
 export function createAuth(opts: AuthOptions) {
@@ -31,26 +34,32 @@ export function createAuth(opts: AuthOptions) {
   const listeners = new Set<() => void>();
   let session = opts.storage.getItem(KEY);
   let jwt: { token: string; expiresAt: number } | null = null;
-  let grant: string | null = null;
-  /** A grant came from this server once: only then does `fresh` send `none`. */
-  let grantSeen = false;
+  let grant: string | null = session ? opts.storage.getItem(GRANT_KEY) : null;
+  /** A grant came from this server once (a stored one counts): only then does `fresh` send `none`. */
+  let grantSeen = grant !== null;
   /** Bumped by every reset (an empty `set-auth-grant`). */
   let resets = 0;
   /** `/token` calls numbered as sent, and the number of the one whose JWT is cached (an older one never replaces it). */
   let mints = 0;
   let cached = 0;
 
+  const keep = (g: string | null) => {
+    grant = g;
+    if (g) opts.storage.setItem(GRANT_KEY, g);
+    else opts.storage.removeItem(GRANT_KEY);
+  };
+
   const set = (token: string | null) => {
     const changed = token !== session;
     session = token;
     jwt = null;
-    if (changed) grant = null; // a grant belongs to its session
+    if (changed) keep(null); // a grant belongs to its session
     if (token) opts.storage.setItem(KEY, token);
     else opts.storage.removeItem(KEY);
     if (changed) for (const l of [...listeners]) l();
   };
 
-  async function call(path: string, body?: unknown, grantHeader?: string | null) {
+  async function call(path: string, body?: unknown, grantHeader: string | null = path === "/get-session" && body === undefined ? grant : null) {
     const sent = { session, resets };
     const res = await doFetch(`${opts.baseUrl}/api/auth${path}`, {
       method: body === undefined ? "GET" : "POST",
@@ -66,13 +75,13 @@ export function createAuth(opts: AuthOptions) {
     const g = res.headers.get("set-auth-grant");
     if (g === "" && sent.session === session) {
       resets++;
-      grant = null;
+      keep(null);
       jwt = null;
     } else if (g && res.ok && (path === "/token" || path === "/get-session") && sent.session === session && sent.resets === resets) {
-      grant = g;
+      keep(g);
       grantSeen = true;
-    } else if (g === null && res.ok && path === "/token" && sent.session === session && sent.resets === resets) {
-      grant = null; // a /token that issued none: the held grant is not the latest
+    } else if (g === null && res.ok && (path === "/token" || path === "/get-session") && sent.session === session && sent.resets === resets) {
+      keep(null); // a /token or /get-session that issued none: the held grant is not the latest
     }
     if (!res.ok) throw Object.assign(new Error(data?.message ?? `Request failed (${res.status})`), { status: res.status });
     return { data, token: res.headers.get("set-auth-token") };

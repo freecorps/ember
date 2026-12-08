@@ -58,6 +58,24 @@ describe("auth.fetchToken grants (#217 b4)", () => {
     return storage;
   };
 
+  it("sends the grant on /get-session too and keeps it beside the session: a reload sends it (G9); a reset drops it", async () => {
+    const s = grantServer({ grants: true });
+    const storage = signedIn();
+    const auth = createAuth({ baseUrl: "https://app.test", storage, fetch: s.fetch });
+    await auth.request("/get-session"); // gets g1
+    expect(storage.getItem("ember.grant")).toBe("g1");
+    // A reload: the stored grant goes on the first /get-session and /token.
+    const reloaded = createAuth({ baseUrl: "https://app.test", storage, fetch: s.fetch });
+    await reloaded.request("/get-session"); // sends g1, gets g2
+    await reloaded.fetchToken(); // sends g2, gets g3
+    await reloaded.request("/update-user", { name: "n" });
+    expect(storage.getItem("ember.grant")).toBeNull();
+    await reloaded.request("/get-session");
+    await reloaded.signOut();
+    expect(storage.getItem("ember.grant")).toBeNull();
+    expect(s.sent).toEqual([undefined, "g1", "g2", undefined, undefined]);
+  });
+
   it("against a server without grants: no x-ember-grant, `fresh` skips the cache but sends no `none`", async () => {
     const s = grantServer({ grants: false });
     const auth = createAuth({ baseUrl: "https://app.test", storage: signedIn(), fetch: s.fetch });
