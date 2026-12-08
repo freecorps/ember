@@ -13,7 +13,7 @@ import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
-import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
+import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { REPLICAS_TEST_FLAG } from "./replicated-publish.ts";
 import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
@@ -23,7 +23,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 28;
+export const ADMIN_API_LEVEL = 29;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -153,6 +153,11 @@ export const ADMIN_FEATURES = [
   // CLI-driven migration (catalog §9.1, §15 row 54); `start` adopts the record in state `closed`. Advertised only where
   // it is served, as `shards-migration-start`
   "shards-migrate",
+  // level 29 (#218 slice 5a′): `POST shards/losses { record | ack }` (a loss record or an ack, mirrored into the
+  // directory root; catalog §4.4, §15 row 36), `GET shards?lossy=ok` (an unacknowledged loss answers 503
+  // `directory_lossy` without it, and marks the page `lossy: true` with it) and `GET shards/migration`'s `losses`.
+  // Advertised only where it is served, as `shards-migration-start`
+  "shards-losses",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -197,7 +202,7 @@ export function advertisedFeatures(singletonScopes: boolean): AdminFeature[] {
   return ADMIN_FEATURES.filter(
     (f) =>
       (f !== "metrics/singletons" || singletonScopes) &&
-      ((f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate") || DIR_TEST_FLAG) &&
+      ((f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate" && f !== "shards-losses") || DIR_TEST_FLAG) &&
       (f !== "replicas/publish" || REPLICAS_TEST_FLAG),
   );
 }
@@ -415,6 +420,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   if (url.pathname === "/api/_ember/shards") return handleShards(request, url, deps);
   if (url.pathname === "/api/_ember/shards/migration") return handleShardsMigration(request, deps);
   if (url.pathname === "/api/_ember/shards/migration/verify" && DIR_TEST_FLAG) return handleMigrationVerify(url, request, deps);
+  if (url.pathname === "/api/_ember/shards/losses" && DIR_TEST_FLAG) return handleShardsLosses(request, deps);
   if (url.pathname === "/api/_ember/schema") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     return deps.json({ ok: true, ...schemaSummary(deps.config.schema.manifest) });
@@ -774,16 +780,28 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
   const limit = limitText === null ? SHARDS_PAGE_MAX : Number(limitText);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > SHARDS_PAGE_MAX) return deps.error(400, "bad_request", `limit must be 1..${SHARDS_PAGE_MAX}`);
   const cursor = url.searchParams.get("cursor");
+  const lossyOk = url.searchParams.get("lossy");
+  if (lossyOk !== null && lossyOk !== "ok") return deps.error(400, "bad_request", "lossy takes only `ok`");
   const budget = invocationBudget();
   const layout = dirLayoutOf(deps.env);
-  const read = (range: CatalogRange, after: string | null, n: number) => readCatalogPage(deps.env, layout, deps.stub(REPLICATED_SOURCE), range, { after, limit: n, budget });
+  // Only a reader that knows `buckets` asks the root for loss facts (catalog §4.4): the `global` layout has none.
+  let lossy = false;
+  const read = async (range: CatalogRange, after: string | null, n: number) => {
+    const page = await readCatalogPage(deps.env, layout, deps.stub(REPLICATED_SOURCE), range, { after, limit: n, budget, losses: true });
+    if (page.lossy) lossy = true;
+    return page;
+  };
+  // While lossy (§4.4): 503 `directory_lossy` unless `lossy=ok`, which marks the page; never a page that looks complete.
+  const lossyRefusal = () => deps.error(503, "directory_lossy", "the shard catalog has an unacknowledged loss, so this listing may miss shards: pass lossy=ok to read it anyway (marked lossy), or see `ember shards directory status`");
+  const mark = lossyOk !== null ? () => (lossy ? { lossy: true } : {}) : () => ({});
   try {
     if (all !== null) {
       // This mode's cursor is a shard name (`kind:key`); the kind-by-kind cursor (`<kind index>.<inner>`) starts with a
       // digit, so one mode's cursor handed to the other is refused, never read as a position.
       if (cursor && !/^[A-Za-z][A-Za-z0-9_]*:/.test(cursor)) return deps.error(400, "bad_request", "invalid cursor");
       const page = await read({ all: true }, cursor || null, limit);
-      return deps.json({ ok: true, shards: page.shards, next: page.next });
+      if (lossy && lossyOk === null) return lossyRefusal();
+      return deps.json({ ok: true, shards: page.shards, next: page.next, ...mark() });
     }
     let at = 0;
     let inner: string | null = null;
@@ -796,6 +814,7 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
     const shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }> = [];
     while (at < kinds.length && shards.length < limit) {
       const page = await read({ kind: kinds[at]! }, inner, limit - shards.length);
+      if (lossy && lossyOk === null) return lossyRefusal();
       shards.push(...page.shards);
       if (page.next) {
         // Forward progress or nothing: a cursor that does not move is an error (never a loop, never a skipped kind: the
@@ -809,7 +828,7 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
         inner = null;
       }
     }
-    return deps.json({ ok: true, shards, next: at < kinds.length ? `${at}.${inner ?? ""}` : null });
+    return deps.json({ ok: true, shards, next: at < kinds.length ? `${at}.${inner ?? ""}` : null, ...mark() });
   } catch (e) {
     if (e instanceof EmberError && e.code === "Unavailable") return deps.error(503, "directory_unavailable", e.message);
     throw e;
@@ -870,7 +889,7 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
     root: root ? root.root : "unknown",
     dirDoId: root?.root === "decided" ? root.dirDoId : null,
     maxRowid: gm.maxRowid,
-    ...(DIR_TEST_FLAG ? { state, keepLegacy: gm.keepLegacy, moved: gm.moved } : {}),
+    ...(DIR_TEST_FLAG ? { state, keepLegacy: gm.keepLegacy, moved: gm.moved, losses: root?.root === "decided" ? (root.losses ?? null) : null } : {}),
     ...(root ? {} : { note: "the directory root could not be read: the layout is unknown (advisory in the global layout); retry" }),
     ...(root && dirLayoutOf(deps.env)?.born && !gm.moved && gm.maxRowid > 0 ? { note: "the layout secret says born bucketed, but global:main holds a legacy catalog: run `ember shards directory migrate`" } : {}),
   });
@@ -976,6 +995,44 @@ async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<R
   }
   if (!r.ok) return deps.error(r.code === "bad_request" ? 400 : r.code === "directory_busy" ? 409 : 503, r.code, r.message);
   return deps.json(r);
+}
+
+/** The HTTP status of a loss call's refusal reason (§4.4). */
+const LOSS_STATUS: Record<string, [number, string]> = {
+  bad_request: [400, "bad_request"],
+  "not-adopted": [409, "not_adopted"],
+  loss_conflict: [409, "loss_conflict"],
+  loss_newer: [409, "loss_newer"],
+  registry_allocates: [409, "registry_allocates"],
+};
+
+/**
+ * `POST /shards/losses` (catalog §4.4, §15 row 36, slice 5a′; no fence, D-53): `{ record: { loss?, cause, kind, scope,
+ * gen?, at?, deployedAt? } }` mirrors a loss into the directory root (the registry's number; without `EMBER_REGISTRY`
+ * the root allocates it), `{ ack: { loss, fast? } }` an acknowledgement (the registry's, re-sent with its stored
+ * `ack_fast`; without the registry, the root's own compare-and-set). Answers `{ loss?, since, acked }`.
+ */
+async function handleShardsLosses(request: Request, deps: AdminDeps): Promise<Response> {
+  if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
+  const usage = "body must be { record: { loss?, cause, kind, scope, gen?, at?, deployedAt? } } or { ack: { loss, fast? } }";
+  const text = await readLimitedText(request, 4096);
+  let b: unknown = null;
+  try {
+    b = text === null ? null : parse(text);
+  } catch {
+    // b stays null
+  }
+  const keys = b && typeof b === "object" && !Array.isArray(b) ? Object.keys(b) : [];
+  if (keys.length !== 1 || (keys[0] !== "record" && keys[0] !== "ack") || typeof (b as Record<string, unknown>)[keys[0]!] !== "object") return deps.error(400, "bad_request", usage);
+  let r: DirAnswer<{ loss?: number; since: number; acked: number }>;
+  try {
+    r = await (rootStub(deps.env) as unknown as { dirLosses(a: DirLossesArgs): Promise<typeof r> }).dirLosses(b as DirLossesArgs);
+  } catch (e) {
+    return deps.error(503, "directory_unavailable", `the directory root could not record it: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
+  }
+  if (r.ok) return deps.json(r);
+  const [status, code] = LOSS_STATUS[r.reason] ?? [503, "directory_unavailable"];
+  return deps.error(status, code, r.message);
 }
 
 /** The `no_local_auth` message: with remote auth it names where users, sessions and keys live. */

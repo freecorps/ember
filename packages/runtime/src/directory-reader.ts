@@ -44,6 +44,8 @@ export type CatalogRange = { kind: string } | { all: true };
 export interface CatalogPage {
   shards: CatalogRow[];
   next: string | null;
+  /** The root reported an unacknowledged loss (catalog §4.4): only when the read asked for `losses` (the admin listing). */
+  lossy?: true;
 }
 
 /**
@@ -67,11 +69,11 @@ const message = (e: unknown) => String((e as Error)?.message ?? e);
  * `kinds=all`) and `next` iff a distinct row follows. `layout`: the `buckets` layout the reader knows (null: today's
  * path). Every call spends `budget`. Throws `Unavailable` (`directory`, `subrequests`, `protocol` or `catalog-moved`).
  */
-export async function readCatalogPage(env: EmberEnv, layout: DirLayout | null, gm: LegacyReader, range: CatalogRange, o: { after: string | null; limit: number; budget: RpcBudget }): Promise<CatalogPage> {
+export async function readCatalogPage(env: EmberEnv, layout: DirLayout | null, gm: LegacyReader, range: CatalogRange, o: { after: string | null; limit: number; budget: RpcBudget; losses?: boolean }): Promise<CatalogPage> {
   if (!layout) return legacyOnly(gm, range, o);
   const occ = await attempt(
     "the directory root",
-    () => (rootStub(env) as unknown as { dirOccupancy(a: unknown): Promise<DirOccupancyAnswer> }).dirOccupancy({ p: DIR_PROTOCOL, record: { layout: "buckets", n: layout.n, incarnation: layout.incarnation }, ns: "shards", ...("kind" in range ? { grp: range.kind } : {}) }),
+    () => (rootStub(env) as unknown as { dirOccupancy(a: unknown): Promise<DirOccupancyAnswer> }).dirOccupancy({ p: DIR_PROTOCOL, record: { layout: "buckets", n: layout.n, incarnation: layout.incarnation }, ns: "shards", ...("kind" in range ? { grp: range.kind } : {}), ...(o.losses ? { losses: true } : {}) }),
     o.budget,
     timing(),
   );
@@ -88,7 +90,7 @@ export async function readCatalogPage(env: EmberEnv, layout: DirLayout | null, g
   }));
   const cap = (env as unknown as Record<string, unknown>)[WORKERS_PLAN_VAR] === "paid" ? { limit: o.limit } : { limit: Math.min(o.limit, FREE_PAGE_MAX), sourceMax: FREE_SOURCE_MAX };
   const page = await mergePage(sources, { ...cap, after: o.after, all: "all" in range, budget: o.budget, timing: timing() });
-  return { shards: page.rows.map(plain), next: page.next };
+  return { shards: page.rows.map(plain), next: page.next, ...(o.losses && occ.lossy ? { lossy: true as const } : {}) };
 }
 
 /**
