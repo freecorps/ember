@@ -161,10 +161,12 @@ export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<Di
 async function instanceStep(o: DirectoryDeployOptions, d: DirectoryEnv, live: LiveWorker): Promise<{ send?: string; record?: string; reread?: true }> {
   const { exec, project, env, worker } = o;
   const check = await checkInstance({ exec, project, env, d, live, readVersion: o.readVersion, migration: o.migration ?? (async () => null) });
-  const fix = {
-    secretsOnly: `\`ember shards directory reregister --secrets-only --env ${env} --yes\``,
-    prune: `\`ember shards directory prune --previous-instance --env ${env} --yes\``,
-  };
+  const fix = { prune: `\`ember shards directory prune --previous-instance --env ${env} --yes\`` };
+  // A directory operation's own deploy (`migrate`, `--secrets-only`) never confirms a recreation: that would reset the
+  // state the operation runs on, under its lock.
+  if (o.holder !== undefined && (check.kind === "stale" || check.kind === "recreated")) {
+    throw new RecreationError(`${worker} ${check.kind === "stale" ? "does not exist" : "was recreated"}: a directory operation's deploy never confirms that; nothing was uploaded. Release the operation, then run \`ember deploy --env ${env}\`${check.kind === "recreated" ? ` or ${fix.prune}` : ""}.`);
+  }
   switch (check.kind) {
     case "reserve": {
       const id = await reserveInstance(exec, project, env, { fresh: !live.exists });
@@ -172,9 +174,8 @@ async function instanceStep(o: DirectoryDeployOptions, d: DirectoryEnv, live: Li
       return { send: id, record: id };
     }
     case "stale": {
-      if (o.secretsOnly) throw new RecreationError(`${worker} does not exist: \`ember deploy --env ${env}\` creates it; nothing was uploaded`);
       const id = await confirmRecreation(exec, project, env, d.instanceId);
-      o.log(`  warning: the registry held the state of a previous ${worker} (deleted outside this CLI, or by an older one): its directory state was reset and a new instance reserved; shards it reported are hidden (${fix.prune} deletes their rows)`);
+      o.log(`  warning: the registry held the state of a previous ${worker} (deleted outside this CLI, or by an older one): its directory state was reset and a new instance reserved; shards it reported are hidden from \`--all\` commands (${fix.prune} deletes their rows)`);
       return { send: id, record: id, reread: true };
     }
     case "ok":
@@ -185,17 +186,20 @@ async function instanceStep(o: DirectoryDeployOptions, d: DirectoryEnv, live: Li
       return { send: d.instanceId!, record: d.instanceId! };
     case "unrecorded":
       if (live.shardNs) await recordNamespace(exec, project, env, d.instanceId!, live.shardNs);
-      if (o.secretsOnly) throw new RecreationError(`${worker}'s ${INSTANCE_SECRET} differs from the registry's, which had no Shard namespace to tell whether the Worker was recreated; it is recorded now: re-run to repair it; nothing was uploaded`);
-      o.log(`  note: recreation check unresolved: ${worker}'s ${INSTANCE_SECRET} differs from the registry's, which had no Shard namespace yet (recorded now; the next deploy decides)`);
+      if (o.secretsOnly) throw new RecreationError(`${worker} holds ${INSTANCE_SECRET} but its deployed version reports none, and the registry had no Shard namespace to tell whether the Worker was recreated; it is recorded now: re-run to repair it; nothing was uploaded`);
+      o.log(`  note: recreation check unresolved: ${worker} holds ${INSTANCE_SECRET} but its deployed version reports none, and the registry had no Shard namespace yet (recorded now; the next deploy decides)`);
       return {};
     case "skip":
       if (o.secretsOnly) throw new RecreationError(`cannot tell whether ${worker} was recreated (${check.reason}); nothing was uploaded`);
       o.log(`  note: recreation check skipped: ${check.reason}`);
       return {};
     case "removed":
-      if (o.secretsOnly) return { send: d.instanceId! };
+      // The same Worker (its namespace is the registry's) whose secret was removed by hand: re-sent (D-68).
+      if (!o.secretsOnly) o.log(`  warning: ${worker} has no ${INSTANCE_SECRET}, and its Shard namespace is the registry's (the secret was removed by hand, the Worker was not recreated); this upload re-sends the registry's`);
+      return { send: d.instanceId! };
+    case "foreign":
       throw new RecreationError(
-        `${worker} has no ${INSTANCE_SECRET}, and its Shard namespace is the registry's: the secret was removed by hand (the Worker was not recreated). Nothing was uploaded. Restore it with ${fix.secretsOnly}.`,
+        `${worker} ${check.why}, and the registry recorded no Shard namespace to tell whether the Worker was recreated. Nothing was uploaded. If it was recreated, run ${fix.prune}: it confirms the recreation (resetting the registry's directory state for the new Worker) and deletes the previous instance's registry rows; then deploy again.`,
       );
     case "drift":
       // The same Worker (its namespace is the registry's) still holding the secret: a deployed version reports another
@@ -210,7 +214,7 @@ async function instanceStep(o: DirectoryDeployOptions, d: DirectoryEnv, live: Li
       }
       {
         const id = await confirmRecreation(exec, project, env, d.instanceId);
-        o.log(`  warning: ${worker} was recreated (a new, empty Worker): the registry's directory state was reset and a new instance reserved; shards the previous Worker reported are hidden (${fix.prune} deletes their rows)`);
+        o.log(`  warning: ${worker} was recreated (a new, empty Worker): the registry's directory state was reset and a new instance reserved; shards the previous Worker reported are hidden from \`--all\` commands (${fix.prune} deletes their rows)`);
         return { send: id, record: id, reread: true };
       }
   }

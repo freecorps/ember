@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { wholeCatalog } from "./catalog.ts";
+import { runtimeCatalog, wholeCatalog } from "./catalog.ts";
 import { join } from "node:path";
 // `ember` entry: init | codegen | dev | deploy | run | logs.
 
@@ -117,8 +117,8 @@ Commands:
                                           the registry and checked after; it refuses a runtime without bucket
                                           support, and --gradual between versions unlike in bucket support.
                                           Reserves the Worker's EMBER_INSTANCE_ID secret at its first deploy, and
-                                          refuses a Worker recreated outside this CLI that already holds data, or
-                                          whose EMBER_INSTANCE_ID was removed by hand, naming the fix
+                                          refuses a Worker recreated outside this CLI that already holds data,
+                                          naming the fix (a secret removed by hand is re-sent with a warning)
   deploy --preview <branch> [--destroy] [options]
                                           Ephemeral environment preview-<slug> (Worker ember-<project>-preview-<slug>)
                                           derived from environments.preview: its vars and settings, its own Durable
@@ -152,10 +152,12 @@ Commands:
                                           shard registrations (resumable; no rollback after it opens)
   shards directory prune --previous-instance --env name --yes
                                           Confirm a Worker recreated outside this CLI and delete the registry rows of
-                                          shards that last reported before the current Worker instance (audit_log)
+                                          shards that last reported before the current Worker instance and that the
+                                          live Worker does not list (audit_log)
   shards directory reregister --secrets-only --env name --yes
-                                          Re-deploy the deployed version with the registry's directory secrets and
-                                          EMBER_INSTANCE_ID (one deploy to 100%: every Durable Object resets)
+                                          Re-deploy the deployed version (only a build the registry recorded) with
+                                          the registry's directory secrets and EMBER_INSTANCE_ID (one deploy to
+                                          100%: every Durable Object resets)
   domains add <host> [--env name] [--dry-run]
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
                                           the registry for conflicts
@@ -416,6 +418,7 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
         live: () => liveWorker(client, worker),
         readVersion: versionDirectoryReader({ worker, adminToken, url: async () => url }),
         migration: () => directoryStatus({ url, adminToken, headers: { "x-ember-env": env } }),
+        liveShards: () => runtimeCatalog({ url, adminToken, headers: { "x-ember-env": env } }),
         actor: async () => {
           const u = await client.request<{ email?: string }>("GET", "/user");
           return u.success && typeof u.result?.email === "string" ? u.result.email : null;

@@ -17,7 +17,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { SENTINEL_KEY } from "./directory-migrate.ts";
-import { D1_NOW_MS, DirectoryLock, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "./directory-registry.ts";
+import { D1_NOW_MS, DirectoryLock, lockedMessage, readDirectoryEnv, type DirectoryEnv, type RegistryExec } from "./directory-registry.ts";
 import type { MigrationStatus } from "./directory.ts";
 import type { ReadVersionDirectory } from "./deploy/directory.ts";
 
@@ -45,17 +45,21 @@ export interface LiveWorker {
  * - `stale`: the Worker does not exist and the registry still holds a previous Worker's state (W4): confirmed;
  * - `ok`: not a candidate;
  * - `skip`: something could not be read (W3): not a candidate, nothing reset;
- * - `undelivered`: the secret is missing and no namespace was ever recorded: the reservation never reached the Worker;
- * - `unrecorded`: a candidate whose namespace was never recorded: the live one is recorded, unresolved this run;
- * - `removed`: a candidate on the registry's namespace whose secret is gone: it was removed by hand;
- * - `drift`: a candidate on the registry's namespace that still has the secret, while a deployed version reports
- *   another instance (a version rollback, another tool's deploy, a value changed by hand): the same Worker, so the
- *   registry's value is re-sent (V3's repair; 4b3 departure, see catalog.md "Slice 4b3 as built");
+ * - `undelivered`: the secret is missing and no namespace was ever recorded: the reservation never reached the Worker
+ *   (on an environment with directory state, only when the Worker's directory is the registry's: else `foreign`);
+ * - `unrecorded`: the secret is present, the deployed version reports no instance, and no namespace was ever recorded
+ *   (an upload that carried it but was never deployed): the live namespace is recorded, unresolved this run;
+ * - `foreign`: no namespace was ever recorded and the Worker is not provably the registry's (a deployed version
+ *   reports another instance, or its directory is another one): refused until `prune --previous-instance` confirms it;
+ * - `removed` / `drift`: a candidate on the registry's namespace, so the same Worker: its secret is gone (removed by
+ *   hand) or a deployed version reports another instance (a rollback, another tool's deploy, a value changed by hand);
+ *   the registry's value is re-sent (V3's repair; D-68, catalog.md "Slice 4b3 as built");
  * - `recreated`: a candidate on another namespace, `data` when the new Worker's `global:main` or root holds data.
  */
 export type InstanceCheck =
   | { kind: "reserve" | "stale" | "ok" | "undelivered" | "unrecorded" | "removed" | "drift" }
   | { kind: "skip"; reason: string }
+  | { kind: "foreign"; why: string }
   | { kind: "recreated"; data: boolean };
 
 export interface InstanceCheckInputs {
@@ -100,20 +104,39 @@ export async function checkInstance(o: InstanceCheckInputs): Promise<InstanceChe
   }
   if (hashes.size > 1) return { kind: "skip", reason: "the versions of a gradual split disagree on the instance" };
   const missing = !live.secrets.includes(INSTANCE_SECRET);
-  if (!missing && [...hashes][0] === instanceHash(d.instanceId)) return { kind: "ok" };
+  const deployed = [...hashes][0] ?? null;
+  if (!missing && deployed === instanceHash(d.instanceId)) return { kind: "ok" };
   // A candidate. Corroborated by the `Shard` namespace id (m4), never by a Durable Object's stored identity.
-  if (d.shardNsId === null) return { kind: missing ? "undelivered" : "unrecorded" };
+  if (d.shardNsId === null) {
+    // A non-null foreign instance never came from the registry: the Worker is not provably the registry's.
+    if (!missing && deployed !== null) return { kind: "foreign", why: "runs another EMBER_INSTANCE_ID than the registry's" };
+    if (!missing) return { kind: "unrecorded" };
+    // The reservation never reached a Worker: on an environment with directory state, only the registry's own
+    // directory may receive it (and the directory secrets re-sent with it).
+    if (d.layout === "buckets" || d.rootDoId !== null) {
+      const s = await migrationOf(o);
+      if ("kind" in s) return s;
+      if (s.layout !== d.layout || (d.rootDoId !== null && s.dirDoId !== d.rootDoId)) {
+        return { kind: "foreign", why: `has no EMBER_INSTANCE_ID, and its directory (layout ${s.layout}, root ${s.dirDoId ?? "none"}) is not the registry's (layout ${d.layout}, root ${d.rootDoId ?? "none"})` };
+      }
+    }
+    return { kind: "undelivered" };
+  }
   if (live.shardNs === null) return { kind: "skip", reason: "the Worker's Shard namespace is not listed" };
   if (live.shardNs === d.shardNsId) return { kind: missing ? "removed" : "drift" };
-  let s: MigrationStatus | null;
+  const s = await migrationOf(o);
+  if ("kind" in s) return s;
+  if (s.root === "unknown" || s.maxRowid === null) return { kind: "skip", reason: "the new Worker's directory root or global:main could not be read" };
+  return { kind: "recreated", data: s.layout === "buckets" || s.root !== "none" || s.maxRowid > 0 };
+}
+
+/** `GET /shards/migration`, or the skip an unknown is (W3). */
+async function migrationOf(o: InstanceCheckInputs): Promise<MigrationStatus | { kind: "skip"; reason: string }> {
   try {
-    s = await o.migration();
+    return (await o.migration()) ?? { kind: "skip", reason: "GET /api/_ember/shards/migration answered 404" };
   } catch (e) {
     return { kind: "skip", reason: `GET /api/_ember/shards/migration could not be read (${(e as Error).message})` };
   }
-  if (!s) return { kind: "skip", reason: "GET /api/_ember/shards/migration answered 404" };
-  if (s.root === "unknown" || s.maxRowid === null) return { kind: "skip", reason: "the new Worker's directory root or global:main could not be read" };
-  return { kind: "recreated", data: s.layout === "buckets" || s.root !== "none" || s.maxRowid > 0 };
 }
 
 /**
@@ -162,19 +185,42 @@ export async function recordNamespace(exec: RegistryExec, project: string, env: 
 /** D1 rows deleted per statement (destroy, prune): one statement stays far below D1's limits. */
 const DELETE_BATCH = 5_000;
 
-/**
- * Deletes the environment's D1 `shards` rows in batches: every row (`below` null, `ember destroy`, sentinels included),
- * or those reported before `below` (ms), sentinels kept (`prune --previous-instance`). Returns the count.
- */
-export async function deleteShardRows(exec: RegistryExec, project: string, env: string, below: number | null): Promise<number> {
+/** Every D1 `shards` row of the environment, sentinels included (`ember destroy`), in batches. Returns the count. */
+async function deleteAllShardRows(exec: RegistryExec, project: string, env: string): Promise<number> {
   let n = 0;
   for (;;) {
-    const rows = await exec(
-      `DELETE FROM shards WHERE rowid IN (SELECT rowid FROM shards WHERE project = ? AND env = ?${below === null ? "" : " AND reported_at < ? AND key <> ?"} LIMIT ${DELETE_BATCH}) RETURNING 1 AS x`,
-      ...[project, env, ...(below === null ? [] : [below, SENTINEL_KEY])],
-    );
+    const rows = await exec(`DELETE FROM shards WHERE rowid IN (SELECT rowid FROM shards WHERE project = ? AND env = ? LIMIT ${DELETE_BATCH}) RETURNING 1 AS x`, project, env);
     n += rows.length;
     if (rows.length < DELETE_BATCH) return n;
+  }
+}
+
+/** Shard names per `DELETE … IN (…)`: D1 binds at most 100 parameters per statement. */
+const NAMES_PER_DELETE = 90;
+
+/**
+ * `prune --previous-instance`'s deletion: the D1 rows reported before `below` (ms) that the live Worker's catalog does
+ * not list (`keep`), sentinels kept. A shard of the live Worker that reported before the confirmation and went idle
+ * never reports again (no periodic report, §7.5), so its row stays. Keyset pages on the shard name; returns the count.
+ */
+export async function deletePreviousRows(exec: RegistryExec, project: string, env: string, below: number, keep: ReadonlySet<string>): Promise<number> {
+  let n = 0;
+  for (let after = ""; ; ) {
+    const page = await exec(
+      `SELECT shard FROM shards WHERE project = ? AND env = ? AND shard > ? AND reported_at < ? AND key <> ? ORDER BY shard LIMIT ${DELETE_BATCH}`,
+      project, env, after, below, SENTINEL_KEY,
+    );
+    const gone = page.map((r) => String(r.shard)).filter((x) => !keep.has(x));
+    for (let i = 0; i < gone.length; i += NAMES_PER_DELETE) {
+      const names = gone.slice(i, i + NAMES_PER_DELETE);
+      const rows = await exec(
+        `DELETE FROM shards WHERE project = ? AND env = ? AND reported_at < ? AND key <> ? AND shard IN (${names.map(() => "?").join(", ")}) RETURNING 1 AS x`,
+        project, env, below, SENTINEL_KEY, ...names,
+      );
+      n += rows.length;
+    }
+    if (page.length < DELETE_BATCH) return n;
+    after = String(page.at(-1)!.shard);
   }
 }
 
@@ -182,11 +228,16 @@ export async function deleteShardRows(exec: RegistryExec, project: string, env: 
  * `ember destroy`'s registry step, after the Worker's deletion succeeded (§7.3): the environment's `shards` rows
  * (sentinels included), `shard_buckets` and `dir_deployments` rows, and its directory, instance, `root_do_id` and
  * `shard_ns_id` columns. Idempotent: a destroy that crashed in it is completed by its re-run. The environment's row
- * itself and its deploy history stay.
+ * itself and its deploy history stay. The reset is a compare-and-set on a free directory lock: an operation that took
+ * it since `destroy` checked keeps its state, and nothing is deleted (an error naming it).
  */
 export async function forgetEnvironment(exec: RegistryExec, project: string, env: string): Promise<number> {
-  await exec(`UPDATE environments SET ${RESET}, instance_id = NULL, instance_at = 0 WHERE project = ? AND env = ?`, project, env);
-  const n = await deleteShardRows(exec, project, env, null);
+  const [reset] = await exec(`UPDATE environments SET ${RESET}, instance_id = NULL, instance_at = 0 WHERE project = ? AND env = ? AND dir_op IS NULL RETURNING 1 AS ok`, project, env);
+  if (!reset) {
+    const d = await readDirectoryEnv(exec, project, env);
+    if (d?.op) throw new Error(lockedMessage(project, env, d));
+  }
+  const n = await deleteAllShardRows(exec, project, env);
   await exec("DELETE FROM shard_buckets WHERE project = ? AND env = ?", project, env);
   await exec("DELETE FROM dir_deployments WHERE project = ? AND env = ?", project, env);
   return n;
@@ -201,6 +252,8 @@ export interface PruneDeps {
   live(): Promise<LiveWorker>;
   readVersion: ReadVersionDirectory;
   migration(): Promise<MigrationStatus | null>;
+  /** The live Worker's whole catalog (`GET /api/_ember/shards?kinds=all`); throws when it cannot be read. */
+  liveShards(): Promise<string[]>;
   /** The Cloudflare account's email the CLI is logged in with (best effort; "cli" when unknown). */
   actor(): Promise<string | null>;
   log(line: string): void;
@@ -213,7 +266,8 @@ export class PruneError extends Error {
 /**
  * `ember shards directory prune --previous-instance --yes` (§7.3, §15 row 5): under the registry lock, confirms a
  * candidate recreation (the recreation check, whose new Worker may hold data) and deletes the D1 rows reported before
- * `instance_at` (sentinels kept). Recorded in the registry's `audit_log` (`via = role = "cli"`, D1-stamped times,
+ * `instance_at` that the live Worker's catalog does not list (sentinels kept; nothing when that catalog cannot be read,
+ * D-68). Recorded in the registry's `audit_log` (`via = role = "cli"`, D1-stamped times,
  * the outcome written after). Resumable: a re-run after a crash finds the recreation confirmed and deletes the rest.
  */
 export async function pruneCommand(deps: PruneDeps, o: { yes?: boolean }): Promise<{ deleted: number; confirmed: boolean }> {
@@ -221,7 +275,7 @@ export async function pruneCommand(deps: PruneDeps, o: { yes?: boolean }): Promi
   const where = `${project}/${env}`;
   if (!o.yes) {
     throw new PruneError(
-      `prune --previous-instance deletes ${where}'s registry rows of shards that last reported before the current Worker instance (and confirms a recreated Worker, resetting the registry's directory state for it); shards of the current Worker that have not reported since reappear at their next report. Re-run with --yes.`,
+      `prune --previous-instance deletes ${where}'s registry rows of shards that last reported before the current Worker instance and that the live Worker's catalog does not list (and confirms a recreated Worker, resetting the registry's directory state for it). Re-run with --yes.`,
     );
   }
   // Idempotent, so a re-run takes over the lock a crashed prune left.
@@ -234,8 +288,13 @@ export async function pruneCommand(deps: PruneDeps, o: { yes?: boolean }): Promi
     if (!live.exists) throw new PruneError(`${deps.worker} does not exist: \`ember deploy\` creates it (and resets the previous Worker's registry state); nothing was deleted`);
     const check = await checkInstance({ exec, project, env, d, live, readVersion: deps.readVersion, migration: () => deps.migration() });
     if (check.kind === "skip") throw new PruneError(`cannot tell whether ${deps.worker} was recreated (${check.reason}); nothing was deleted`);
-    if (check.kind === "removed") throw new PruneError(`${deps.worker} is the registry's Worker (same Shard namespace) whose ${INSTANCE_SECRET} was removed by hand: \`ember shards directory reregister --secrets-only --env ${env} --yes\` restores it; nothing was deleted`);
     if (check.kind === "unrecorded") throw new PruneError(`the registry has no Shard namespace for ${deps.worker}'s instance yet: run \`ember deploy --env ${env}\` once (it records it), then prune again; nothing was deleted`);
+    // The rows the live Worker lists are its own, whenever they last reported: kept. Unreadable: nothing is deleted.
+    const keep = new Set(
+      await deps.liveShards().catch((e: unknown) => {
+        throw new PruneError(`the live Worker's shard catalog could not be read (${(e as Error).message}), so its own rows cannot be told from the previous instance's; nothing was deleted`);
+      }),
+    );
     // The audit row first: no deletion without its trace (the dashboard's rule, contracts.md "Dashboard").
     const actor = (await deps.actor().catch(() => null)) || "cli";
     const [row] = await exec(
@@ -245,14 +304,17 @@ export async function pruneCommand(deps: PruneDeps, o: { yes?: boolean }): Promi
     audit = Number(row?.id);
     if (!Number.isSafeInteger(audit)) throw new PruneError("the audit_log row could not be written; nothing was deleted");
     let confirmed = false;
-    if (check.kind === "recreated") {
-      await confirmRecreation(exec, project, env, d.instanceId);
+    if (check.kind === "recreated" || check.kind === "foreign") {
+      const id = await confirmRecreation(exec, project, env, d.instanceId);
+      // A Worker that carries another instance would read as `foreign` again with no namespace recorded: the operator
+      // confirmed it is this environment's, so its namespace is recorded, and the next deploy re-sends the instance.
+      if (check.kind === "foreign" && live.shardNs) await recordNamespace(exec, project, env, id, live.shardNs);
       confirmed = true;
       log(`${where}: confirmed the recreation of ${deps.worker}: the registry's directory state was reset and a new instance reserved (\`ember deploy --env ${env}\` delivers it)`);
     }
     const at = (await readDirectoryEnv(exec, project, env))?.instanceAt ?? 0;
-    const deleted = at > 0 ? await deleteShardRows(exec, project, env, at) : 0;
-    log(at > 0 ? `${where}: deleted ${deleted} registry row(s) of shards that last reported before ${new Date(at).toISOString()}` : `${where}: no recreation was ever confirmed (instance_at = 0): nothing to delete`);
+    const deleted = at > 0 ? await deletePreviousRows(exec, project, env, at, keep) : 0;
+    log(at > 0 ? `${where}: deleted ${deleted} registry row(s) of shards that last reported before ${new Date(at).toISOString()} and that ${deps.worker} does not list` : `${where}: no recreation was ever confirmed (instance_at = 0): nothing to delete`);
     await exec(`UPDATE audit_log SET outcome = 'ok', args = ?, finished_at = ${D1_NOW_MS} WHERE id = ?`, JSON.stringify({ check: check.kind, confirmed, instanceAt: at, deleted }), audit);
     return { deleted, confirmed };
   } catch (e) {
@@ -271,7 +333,8 @@ export interface SecretsOnlyDeps {
   versions(): Promise<{ deployed: string | null; latest: string | null }>;
   /**
    * An `ember deploy` under this lock (`holder`) re-sending the registry's secrets, refused unless its bundle's hash is
-   * `bundleHash` (K16's fallback) and unless the recreation check says the Worker is the registry's.
+   * `bundleHash`, the deployed version's recorded one (K16's fallback), and unless the recreation check says the
+   * Worker is the registry's. It never uploads another build than the deployed one.
    */
   deploySecrets(o: { holder: string; bundleHash: string }): Promise<void>;
   log(line: string): void;
@@ -295,14 +358,12 @@ export async function secretsOnlyCommand(deps: SecretsOnlyDeps, o: { yes?: boole
   try {
     const { deployed, latest } = await deps.versions();
     if (!deployed || deployed !== latest) throw new Error(`${where}: the latest uploaded version is not the one deployed to 100% (a gradual split or a newer upload): deploy, then re-run`);
-    const recorded = "SELECT bundle_hash FROM deployments WHERE project = ? AND env = ? AND bundle_hash IS NOT NULL";
-    let [row] = await exec(`${recorded} AND version_id = ? ORDER BY id DESC LIMIT 1`, project, env, deployed);
+    // Only the deployed version's own recorded build (K16's fallback): never another build (D-68).
+    const [row] = await exec("SELECT bundle_hash FROM deployments WHERE project = ? AND env = ? AND version_id = ? AND bundle_hash IS NOT NULL ORDER BY id DESC LIMIT 1", project, env, deployed);
     if (typeof row?.bundle_hash !== "string") {
-      // Removing a secret by hand (`wrangler secret delete`, the dashboard) deploys a new version of the same code that
-      // no CLI recorded, and `ember deploy` refuses until this command ran: the build this CLI deployed last stands in.
-      [row] = await exec(`${recorded} ORDER BY id DESC LIMIT 1`, project, env);
-      if (typeof row?.bundle_hash !== "string") throw new Error(`${where}: the registry recorded no bundle hash for ${project}/${env} (only uploads by an older CLI or another tool): run \`ember deploy\` once with this CLI, then re-run`);
-      log(`${where}: the deployed version ${deployed} was not uploaded by this CLI (a secret removed by hand deploys a version too): re-uploading the build this CLI deployed last, checked by its bundle hash`);
+      throw new Error(
+        `${where}: the deployed version ${deployed} was not uploaded by this CLI (another tool's deploy, or a secret changed by hand), so its code cannot be proven to be a recorded build and nothing was uploaded. Run \`ember deploy --env ${env}\`: it re-sends ${INSTANCE_SECRET} and the directory secrets with your build.`,
+      );
     }
     await deps.deploySecrets({ holder: lock.holder, bundleHash: row.bundle_hash });
     log(`${where}: the registry's directory secrets and ${INSTANCE_SECRET} are deployed`);

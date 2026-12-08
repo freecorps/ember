@@ -8,7 +8,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { registryShards } from "../src/catalog.ts";
+import { registryShards, runtimeCatalog } from "../src/catalog.ts";
 import { projectFrom, validateConfig, type Project } from "../src/config.ts";
 import { deploy, fetchCurrentState, type DeployOptions } from "../src/deploy/index.ts";
 import { RecreationError, versionDirectoryReader, type VersionDirectory } from "../src/deploy/directory.ts";
@@ -41,7 +41,7 @@ const bundle: NonNullable<DeployOptions["prebuilt"]> = {
 const W = "ember-chat-prod";
 const BASE = `https://${W}.acme.workers.dev`;
 const T0 = 1_800_000_000_000;
-type Migration = { layout: string; root: string; maxRowid: number | null } | 404 | 503;
+type Migration = { layout: string; root: string; maxRowid: number | null; dirDoId?: string } | 404 | 503;
 
 /**
  * The fake account plus the Worker's admin API: `capabilities` answers per pinned version from the secrets that
@@ -51,7 +51,14 @@ type Migration = { layout: string; root: string; maxRowid: number | null } | 404
 function world() {
   const clock = { ms: T0 };
   const cf = fakeAccount({ namespaces: true, versions: true, d1Now: () => clock.ms });
-  const rt = { noDirectory: new Set<string>(), down: new Set<string>(), migration: { layout: "global", root: "none", maxRowid: 0 } as Migration, caps: [] as string[] };
+  const rt = {
+    noDirectory: new Set<string>(),
+    down: new Set<string>(),
+    migration: { layout: "global", root: "none", maxRowid: 0 } as Migration,
+    /** The live Worker's catalog (`GET /api/_ember/shards?kinds=all`), or 503. */
+    liveShards: [] as string[] | 503,
+    caps: [] as string[],
+  };
   /** Called on every request before it is answered (a hook can fail a step: a crash between steps). */
   const hooks: Array<(path: string, init?: RequestInit) => void> = [];
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -63,6 +70,14 @@ function world() {
       if (m === 404) return Response.json({ ok: false, error: { code: "not_found", message: "no route" } }, { status: 404 });
       if (m === 503) return Response.json({ ok: false, error: { code: "unavailable", message: "global:main could not be read" } }, { status: 503 });
       return Response.json({ ok: true, n: null, incarnation: null, dirDoId: null, ...m });
+    }
+    if (url.pathname === "/api/_ember/shards" && url.searchParams.get("kinds") === "all") {
+      if (rt.liveShards === 503) return Response.json({ ok: false, error: { code: "unavailable", message: "a bucket could not be read" } }, { status: 503 });
+      return Response.json({ ok: true, shards: rt.liveShards.map((shard) => ({ shard })), next: null });
+    }
+    // Unpinned (the CLI's feature check): the runtime's features.
+    if (url.pathname === "/api/_ember/capabilities" && !new Headers(init?.headers).has("cloudflare-workers-version-overrides")) {
+      return Response.json({ ok: true, level: 28, features: ["capabilities-directory", "shards-kinds-all"] });
     }
     const pin = /^ember-chat-prod="([^"]+)"$/.exec(new Headers(init?.headers).get("cloudflare-workers-version-overrides") ?? "")?.[1];
     if (!pin || !cf.versionsOf.get(W)?.has(pin)) return new Response("{}", { status: 503 });
@@ -117,6 +132,7 @@ function world() {
     live,
     readVersion,
     migration: () => directoryStatus({ url: BASE, adminToken: "admin", fetch: fetchImpl }, { sleep: async () => {} }),
+    liveShards: () => runtimeCatalog({ url: BASE, adminToken: "admin", fetch: fetchImpl }),
     actor: async () => "ops@example.com",
     log: (l) => lines.push(l),
     ...extra,
@@ -152,7 +168,7 @@ async function deployed() {
 
 const RESERVED = "  instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload";
 const UNDELIVERED = "  instance: sending EMBER_INSTANCE_ID from the registry (reserved, not yet on ember-chat-prod)";
-const notes = (lines: string[]) => lines.filter((l) => /recreation check|  instance: |warning: (the registry held|ember-chat-prod was recreated|a deployed version)/.test(l));
+const notes = (lines: string[]) => lines.filter((l) => /recreation check|  instance: |warning: (the registry held|ember-chat-prod was recreated|ember-chat-prod has no|a deployed version)/.test(l));
 
 describe("EMBER_INSTANCE_ID: reserved by compare-and-set, delivered with the upload (V6)", () => {
   it("a new Worker: reserved with instance_at = D1's clock, carried by the upload, its Shard namespace recorded after", async () => {
@@ -271,7 +287,7 @@ describe("EMBER_INSTANCE_ID: reserved by compare-and-set, delivered with the upl
     w.lines.length = 0;
     await w.run();
     expect(notes(w.lines)).toEqual([
-      "  note: recreation check unresolved: ember-chat-prod's EMBER_INSTANCE_ID differs from the registry's, which had no Shard namespace yet (recorded now; the next deploy decides)",
+      "  note: recreation check unresolved: ember-chat-prod holds EMBER_INSTANCE_ID but its deployed version reports none, and the registry had no Shard namespace yet (recorded now; the next deploy decides)",
     ]);
     expect(w.envRow()).toMatchObject({ instance_id: id, shard_ns_id: w.shardNs() });
     // keep_bindings kept the secret in the version just deployed: the next deploy finds it as the registry says.
@@ -334,33 +350,55 @@ describe("the recreation check (§7.3)", () => {
     });
   }
 
-  it("the secret removed by hand (same Shard namespace): refused before any upload, naming reregister --secrets-only, which repairs it", async () => {
+  it("the secret removed by hand (same Shard namespace): an ordinary deploy re-sends it with a warning (D-68)", async () => {
     const w = await deployed();
     const cols = w.dirCols();
     const id = String(w.envRow().instance_id);
     w.removeSecretByHand();
     const uploads = w.uploads();
-    const err = await w.run().catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(RecreationError);
-    expect((err as Error).message).toBe(
-      "ember-chat-prod has no EMBER_INSTANCE_ID, and its Shard namespace is the registry's: the secret was removed by hand (the Worker was not recreated). Nothing was uploaded. Restore it with `ember shards directory reregister --secrets-only --env prod --yes`.",
-    );
-    expect(w.uploads()).toBe(uploads);
-    expect(w.dirCols()).toEqual(cols);
-    // The repair: the deployed version (uploaded by the secret's removal, so the last CLI build stands in) re-uploaded
-    // with the registry's value, deployed to 100%, under the lock.
-    w.lines.length = 0;
-    await w.secretsOnly();
+    await w.run();
+    expect(notes(w.lines)).toEqual([
+      "  warning: ember-chat-prod has no EMBER_INSTANCE_ID, and its Shard namespace is the registry's (the secret was removed by hand, the Worker was not recreated); this upload re-sends the registry's",
+    ]);
+    expect(w.uploads()).toBe(uploads + 1);
     expect(w.lastSecrets().EMBER_INSTANCE_ID).toBe(id);
     expect(w.cf.versionSecrets.get(w.active())!.get("EMBER_INSTANCE_ID")).toBe(id);
     expect(w.dirCols()).toEqual(cols);
-    expect(w.lines.filter((l) => l.startsWith("chat/prod: "))).toEqual([
-      expect.stringMatching(/^chat\/prod: the deployed version v\d+ was not uploaded by this CLI \(a secret removed by hand deploys a version too\): re-uploading the build this CLI deployed last, checked by its bundle hash$/),
-      "chat/prod: the registry's directory secrets and EMBER_INSTANCE_ID are deployed",
-    ]);
     w.lines.length = 0;
     await w.run();
     expect(notes(w.lines)).toEqual([]);
+  });
+
+  it("reregister --secrets-only never uploads another build: a version this CLI did not record is refused, naming ember deploy (D-68)", async () => {
+    // A secret removed by hand deploys a version no CLI recorded.
+    const w = await deployed();
+    w.removeSecretByHand();
+    const removed = w.active();
+    const uploads = w.uploads();
+    await expect(w.secretsOnly()).rejects.toThrow(
+      `chat/prod: the deployed version ${removed} was not uploaded by this CLI (another tool's deploy, or a secret changed by hand), so its code cannot be proven to be a recorded build and nothing was uploaded. Run \`ember deploy --env prod\`: it re-sends EMBER_INSTANCE_ID and the directory secrets with your build.`,
+    );
+    expect(w.uploads()).toBe(uploads);
+    expect(w.active()).toBe(removed);
+    expect(w.envRow().dir_op).toBeNull();
+  });
+
+  it("a hotfix deployed with wrangler deploy is never undone by reregister --secrets-only", async () => {
+    const w = await deployed();
+    await w.run(); // a version upload this CLI recorded, before the hotfix
+    // `wrangler deploy` of other code: a new version, the secrets kept (keep_bindings), nothing recorded.
+    const hotfix = w.cf.addVersion(W, [{ type: "plain_text", name: "HOTFIX", text: "1" }]);
+    w.cf.deployNow(W, [{ version_id: hotfix, percentage: 100 }]);
+    const uploads = w.uploads();
+    for (let i = 0; i < 2; i++) await expect(w.secretsOnly()).rejects.toThrow(/was not uploaded by this CLI .*Run `ember deploy --env prod`/);
+    expect(w.uploads()).toBe(uploads);
+    expect(w.cf.deployments.get(W)!.versions).toEqual([{ version_id: hotfix, percentage: 100 }]);
+    // On a version this CLI recorded, it re-sends the registry's values with that same build.
+    await w.run();
+    w.lines.length = 0;
+    await w.secretsOnly();
+    expect(w.lastSecrets().EMBER_INSTANCE_ID).toBe(w.envRow().instance_id);
+    expect(w.lines.at(-1)).toBe("chat/prod: the registry's directory secrets and EMBER_INSTANCE_ID are deployed");
   });
 
   it("a deployed version without the instance while the Worker keeps the secret (a rollback, another tool): re-sent from the registry", async () => {
@@ -395,7 +433,7 @@ describe("the recreation check (§7.3)", () => {
     expect(after.shard_ns_id).not.toBe(row.shard_ns_id);
     expect(w.lastSecrets().EMBER_INSTANCE_ID).toBe(after.instance_id);
     expect(notes(w.lines)).toEqual([
-      "  warning: ember-chat-prod was recreated (a new, empty Worker): the registry's directory state was reset and a new instance reserved; shards the previous Worker reported are hidden (`ember shards directory prune --previous-instance --env prod --yes` deletes their rows)",
+      "  warning: ember-chat-prod was recreated (a new, empty Worker): the registry's directory state was reset and a new instance reserved; shards the previous Worker reported are hidden from `--all` commands (`ember shards directory prune --previous-instance --env prod --yes` deletes their rows)",
     ]);
     // D1 rows are kept but hidden from readers: only rows reported since the confirmation count (both ms, W2).
     w.report("org:new", T0 + 60_001);
@@ -468,7 +506,7 @@ describe("strategy create over a stale registry (W4)", () => {
     expect(after).toMatchObject({ instance_at: T0 + 120_000, dir_gen: 0, root_do_id: null, shard_ns_id: w.shardNs() });
     expect(w.lastSecrets().EMBER_INSTANCE_ID).toBe(after.instance_id);
     expect(notes(w.lines)).toEqual([
-      "  warning: the registry held the state of a previous ember-chat-prod (deleted outside this CLI, or by an older one): its directory state was reset and a new instance reserved; shards it reported are hidden (`ember shards directory prune --previous-instance --env prod --yes` deletes their rows)",
+      "  warning: the registry held the state of a previous ember-chat-prod (deleted outside this CLI, or by an older one): its directory state was reset and a new instance reserved; shards it reported are hidden from `--all` commands (`ember shards directory prune --previous-instance --env prod --yes` deletes their rows)",
     ]);
     expect(await registryShards(w.exec, "chat", "prod")).toEqual([]);
   });
@@ -603,16 +641,21 @@ describe("ember shards directory prune --previous-instance (§7.3, X-M5)", () =>
   }
   const audit = (w: World) => w.sql("SELECT at, actor, via, role, project, env, shard, action, target, args, outcome, status, error, finished_at FROM audit_log ORDER BY id");
 
-  it("needs --yes, and refuses (writing nothing) on an unknown or on a secret removed by hand", async () => {
+  it("needs --yes, and refuses (writing nothing) on an unknown or when the live Worker's catalog cannot be read", async () => {
     const w = await deployed();
     await expect(pruneCommand(w.pruneDeps(), {})).rejects.toThrow(/Re-run with --yes\.$/);
     await w.deleteByHand();
     await w.recreateByHand();
     w.rt.migration = 503;
     await expect(pruneCommand(w.pruneDeps(), { yes: true })).rejects.toThrow(/^cannot tell whether ember-chat-prod was recreated \(.*\); nothing was deleted$/);
-    const v = await deployed();
-    v.removeSecretByHand();
-    await expect(pruneCommand(v.pruneDeps(), { yes: true })).rejects.toThrow(/whose EMBER_INSTANCE_ID was removed by hand: `ember shards directory reregister --secrets-only --env prod --yes` restores it; nothing was deleted$/);
+    const v = await recreatedWithData();
+    v.rt.liveShards = 503;
+    const cols = v.dirCols();
+    await expect(pruneCommand(v.pruneDeps(), { yes: true })).rejects.toThrow(
+      /^the live Worker's shard catalog could not be read \(GET \/api\/_ember\/shards answered HTTP 503: a bucket could not be read\), so its own rows cannot be told from the previous instance's; nothing was deleted$/,
+    );
+    expect(v.dirCols()).toEqual({ ...cols, dir_op: null });
+    expect(v.sql("SELECT COUNT(*) AS n FROM shards")[0]!.n).toBe(3);
     for (const x of [w, v]) {
       expect(audit(x)).toEqual([]);
       expect(x.envRow().dir_op).toBeNull();
@@ -622,14 +665,16 @@ describe("ember shards directory prune --previous-instance (§7.3, X-M5)", () =>
   it("confirms the recreation, deletes the previous instance's rows (sentinels kept), records itself in audit_log; deploy then delivers", async () => {
     const w = await recreatedWithData();
     const old = w.envRow();
-    // A row reported before the prune: below the new instance_at too (it reappears at the shard's next report).
+    // A shard of the new Worker that reported before the prune (below the new instance_at too) and went idle: the live
+    // catalog lists it, so its row is kept (it never reports again while idle, D-68).
     w.report("org:early", T0 + 50_000);
+    w.rt.liveShards = ["org:early"];
     const r = await pruneCommand(w.pruneDeps(), { yes: true });
-    expect(r).toEqual({ deleted: 3, confirmed: true });
+    expect(r).toEqual({ deleted: 2, confirmed: true });
     const row = w.envRow();
     expect(row.instance_id).not.toBe(old.instance_id);
     expect(row).toMatchObject({ instance_at: T0 + 100_000, shard_ns_id: null, dir_op: null });
-    expect(w.sql("SELECT shard FROM shards ORDER BY shard").map((x) => x.shard)).toEqual([`org:${SENTINEL_KEY}`]);
+    expect(w.sql("SELECT shard FROM shards ORDER BY shard").map((x) => x.shard)).toEqual([`org:${SENTINEL_KEY}`, "org:early"]);
     expect(audit(w)).toEqual([
       {
         at: T0 + 100_000,
@@ -641,7 +686,7 @@ describe("ember shards directory prune --previous-instance (§7.3, X-M5)", () =>
         shard: null,
         action: "shards.prune_previous_instance",
         target: W,
-        args: JSON.stringify({ check: "recreated", confirmed: true, instanceAt: T0 + 100_000, deleted: 3 }),
+        args: JSON.stringify({ check: "recreated", confirmed: true, instanceAt: T0 + 100_000, deleted: 2 }),
         outcome: "ok",
         status: null,
         error: null,
@@ -685,7 +730,7 @@ describe("ember shards directory prune --previous-instance (§7.3, X-M5)", () =>
   it("a hard crash mid-deletion (lock and audit row left behind): others are refused, the re-run takes over and finishes", async () => {
     const w = await recreatedWithData();
     for (let i = 0; i < 5_001; i++) w.report(`org:bulk${i}`, T0 + 3);
-    // The process dies on its second batch: nothing after it reaches D1 (no audit outcome, no lock release).
+    // The process dies on its second deletion (90 names each): nothing after it reaches D1 (no audit outcome, no lock release).
     let deletes = 0;
     let dead = false;
     const dying: RegistryExec = async (q, ...p) => {
@@ -697,10 +742,10 @@ describe("ember shards directory prune --previous-instance (§7.3, X-M5)", () =>
     };
     await expect(pruneCommand(w.pruneDeps({ exec: dying }), { yes: true })).rejects.toThrow(/process killed/);
     expect(String(w.envRow().dir_op)).toMatch(/^prune:/);
-    expect(w.sql("SELECT COUNT(*) AS n FROM shards")[0]!.n).toBe(5_004 - 5_000);
+    expect(w.sql("SELECT COUNT(*) AS n FROM shards")[0]!.n).toBe(5_004 - 90);
     await expect(DirectoryLock.acquire(w.exec, "chat", "prod", "migrate")).rejects.toThrow(/prune holds the directory lock/);
     await expect(w.run()).rejects.toThrow(/prune holds the directory lock/);
-    expect(await pruneCommand(w.pruneDeps(), { yes: true })).toEqual({ deleted: 3, confirmed: false });
+    expect(await pruneCommand(w.pruneDeps(), { yes: true })).toEqual({ deleted: 5_003 - 90, confirmed: false });
     expect(w.sql("SELECT shard FROM shards").map((x) => x.shard)).toEqual([`org:${SENTINEL_KEY}`]);
     expect(audit(w).map((a) => a.outcome)).toEqual(["started", "ok"]);
     expect(w.envRow().dir_op).toBeNull();
@@ -717,22 +762,29 @@ describe("ember shards directory prune --previous-instance (§7.3, X-M5)", () =>
 });
 
 describe("ember shards directory reregister --secrets-only (§4.3, V6)", () => {
-  it("needs --yes; refuses a newer upload, a recreated Worker and an unknown, uploading nothing and releasing its lock", async () => {
+  it("needs --yes; refuses a newer upload, a Worker this CLI did not upload and an unknown, uploading nothing and releasing its lock", async () => {
     const w = await deployed();
     await expect(w.secretsOnly({})).rejects.toThrow(/every Durable Object resets and every WebSocket reconnects\. Re-run with --yes\.$/);
     w.cf.addVersion(W, []);
     await expect(w.secretsOnly()).rejects.toThrow(/the latest uploaded version is not the one deployed to 100%/);
     expect(w.envRow().dir_op).toBeNull();
 
+    // A Worker recreated by another tool: its version was never recorded, so nothing is uploaded.
     const r = await deployed();
     await r.deleteByHand();
     await r.recreateByHand();
     const uploads = r.uploads();
-    await expect(r.secretsOnly()).rejects.toThrow(/^ember-chat-prod was recreated .*Run `ember shards directory prune --previous-instance --env prod --yes`/);
-    r.rt.migration = 503;
-    await expect(r.secretsOnly()).rejects.toThrow(/^cannot tell whether ember-chat-prod was recreated \(.*\); nothing was uploaded$/);
+    await expect(r.secretsOnly()).rejects.toThrow(/was not uploaded by this CLI .*Run `ember deploy --env prod`/);
     expect(r.uploads()).toBe(uploads);
     expect(r.envRow().dir_op).toBeNull();
+    // A recorded version whose capabilities cannot be read: fail closed.
+    const u = await deployed();
+    await u.run();
+    u.rt.down.add(u.active());
+    const before = u.uploads();
+    await expect(u.secretsOnly()).rejects.toThrow(/^cannot tell whether ember-chat-prod was recreated \(.*\); nothing was uploaded$/);
+    expect(u.uploads()).toBe(before);
+    expect(u.envRow().dir_op).toBeNull();
   });
 
   it("a re-run takes over by compare-and-set to its own holder: the earlier run's release and deploy fail, one of two re-runs wins", async () => {
@@ -760,7 +812,7 @@ describe("ember shards directory reregister --secrets-only (§4.3, V6)", () => {
 
   it("a deploy is refused while it holds the lock; a crashed run's lock is taken over by its re-run", async () => {
     const w = await deployed();
-    w.removeSecretByHand();
+    await w.run(); // a version this CLI recorded
     let during: unknown = null;
     const crashed = w.secretsOnly(
       { yes: true },
@@ -781,5 +833,137 @@ describe("ember shards directory reregister --secrets-only (§4.3, V6)", () => {
     await w.secretsOnly();
     expect(w.envRow().dir_op).toBeNull();
     expect(w.cf.versionSecrets.get(w.active())!.get("EMBER_INSTANCE_ID")).toBe(w.envRow().instance_id);
+  });
+});
+
+describe("review probes (#359 reviewer A, D-68)", () => {
+  it("probe M1: prune keeps the rows the live (new) Worker reported before the confirmation", async () => {
+    const w = await deployed();
+    w.report("org:old1", T0 + 1);
+    await w.deleteByHand();
+    await w.recreateByHand();
+    // The new Worker registers and reports a shard (that is why /shards/migration shows data), then goes idle.
+    w.clock.ms = T0 + 50_000;
+    w.report("org:live", T0 + 50_000);
+    w.rt.migration = { layout: "global", root: "none", maxRowid: 1 };
+    // The live Worker's catalog lists it (the world's catalog is set by the test).
+    w.rt.liveShards = ["org:live"];
+    await expect(w.run()).rejects.toThrow(RecreationError);
+    w.clock.ms = T0 + 100_000;
+    await pruneCommand(w.pruneDeps(), { yes: true });
+    // The previous Worker's row is gone, the live Worker's row is kept (it never reports again while idle).
+    expect(w.sql("SELECT shard FROM shards ORDER BY shard").map((x) => x.shard)).toEqual(["org:live"]);
+  });
+
+  it("probe M2: reregister --secrets-only refuses to replace deployed code this CLI did not build", async () => {
+    const w = await deployed();
+    // Another tool deploys a hotfix (different code); the secrets are kept (keep_bindings). Nothing was removed.
+    const hotfix = w.cf.addVersion(W, []);
+    w.cf.deployNow(W, [{ version_id: hotfix, percentage: 100 }]);
+    const uploads = w.uploads();
+    await expect(w.secretsOnly()).rejects.toThrow();
+    expect(w.uploads()).toBe(uploads);
+  });
+
+  it("probe M3: a Shard namespace that is not listed is an unknown (skip), never a recreation", async () => {
+    const w = await deployed();
+    const d = (await readDirectoryEnv(w.exec, "chat", "prod"))!;
+    const base = await w.live();
+    for (const secrets of [[], base.secrets]) {
+      const c = await checkInstance({ exec: w.exec, project: "chat", env: "prod", d, live: { ...base, secrets: secrets.length ? secrets : [], shardNs: null }, readVersion: w.readVersion, migration: async () => ({ layout: "global", n: null, incarnation: null, root: "none", dirDoId: null, maxRowid: 0 }) });
+      if (secrets.length) expect(c.kind).toBe("ok");
+      else expect(c).toEqual({ kind: "skip", reason: "the Worker's Shard namespace is not listed" });
+    }
+  });
+
+  it("M3 end to end: a namespaces listing without the Shard class skips with a note and resets nothing", async () => {
+    const w = await deployed();
+    await w.deleteByHand();
+    await w.recreateByHand();
+    // The listing omits Shard (more than one page of namespaces, a transient gap).
+    w.cf.nsIds.delete(`${W}/Shard`);
+    const cols = w.dirCols();
+    await w.run({ fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+      const r = await w.fetchImpl(input, init);
+      if (!new URL(String(input)).pathname.endsWith("/workers/durable_objects/namespaces")) return r;
+      const body = (await r.json()) as { result: Array<{ class: string }> };
+      return Response.json({ ...body, result: body.result.filter((n) => n.class !== "Shard") });
+    }) as typeof fetch });
+    expect(w.lines.filter((l) => /recreation check/.test(l))).toEqual(["  note: recreation check skipped: the Worker's Shard namespace is not listed"]);
+    expect(w.dirCols()).toEqual(cols);
+  });
+
+  it("m2: no namespace recorded and a deployed version reporting another instance: refused naming prune, nothing recorded; prune confirms and records it", async () => {
+    const w = await deployed();
+    // Delivery was never recorded (a crash after the deploy), then another tool recreated the Worker with another value.
+    w.sql("UPDATE environments SET shard_ns_id = NULL");
+    w.cf.secretsOf(W).set("EMBER_INSTANCE_ID", "f".repeat(32));
+    w.cf.deployNow(W, [{ version_id: w.cf.addVersion(W, []), percentage: 100 }]);
+    const cols = w.dirCols();
+    const uploads = w.uploads();
+    const err = await w.run().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RecreationError);
+    expect((err as Error).message).toBe(
+      "ember-chat-prod runs another EMBER_INSTANCE_ID than the registry's, and the registry recorded no Shard namespace to tell whether the Worker was recreated. Nothing was uploaded. If it was recreated, run `ember shards directory prune --previous-instance --env prod --yes`: it confirms the recreation (resetting the registry's directory state for the new Worker) and deletes the previous instance's registry rows; then deploy again.",
+    );
+    expect(w.uploads()).toBe(uploads);
+    expect(w.dirCols()).toEqual(cols);
+    // The operator confirms: a new instance, the live namespace recorded; the next deploy re-sends the instance.
+    expect(await pruneCommand(w.pruneDeps(), { yes: true })).toMatchObject({ confirmed: true });
+    const id = String(w.envRow().instance_id);
+    expect(w.envRow().shard_ns_id).toBe(w.shardNs());
+    await w.run();
+    expect(w.lastSecrets().EMBER_INSTANCE_ID).toBe(id);
+    w.lines.length = 0;
+    await w.run();
+    expect(notes(w.lines)).toEqual([]);
+  });
+
+  it("m3: an undelivered instance goes only to the registry's own directory (root recorded)", async () => {
+    const w = await deployed();
+    w.sql("UPDATE environments SET shard_ns_id = NULL, root_do_id = 'root-1'");
+    w.removeSecretByHand();
+    // Another directory (a Worker recreated by another tool in the window): refused, nothing written.
+    w.rt.migration = { layout: "global", root: "decided", maxRowid: 0, dirDoId: "root-2" };
+    const cols = w.dirCols();
+    await expect(w.run()).rejects.toThrow(
+      /^ember-chat-prod has no EMBER_INSTANCE_ID, and its directory \(layout global, root root-2\) is not the registry's \(layout global, root root-1\), and the registry recorded no Shard namespace/,
+    );
+    expect(w.dirCols()).toEqual(cols);
+    // Unreadable: skipped with a note, nothing sent.
+    w.rt.migration = 503;
+    await w.run();
+    expect(w.lines.filter((l) => /recreation check/.test(l))).toEqual([expect.stringMatching(/^  note: recreation check skipped: GET \/api\/_ember\/shards\/migration could not be read/)]);
+    expect(w.lastSecrets().EMBER_INSTANCE_ID).toBeUndefined();
+    // The registry's own directory: sent.
+    w.rt.migration = { layout: "global", root: "decided", maxRowid: 0, dirDoId: "root-1" };
+    w.lines.length = 0;
+    await w.run();
+    expect(notes(w.lines)).toEqual([UNDELIVERED]);
+    expect(w.envRow()).toMatchObject({ shard_ns_id: w.shardNs(), root_do_id: "root-1" });
+  });
+
+  it("m5: a directory operation that takes the lock after destroy's check keeps its state; destroy warns", async () => {
+    const w = await deployed();
+    w.report("org:a", T0 + 1);
+    w.hooks.push((path, init) => {
+      if (init?.method === "DELETE" && path.endsWith(`/workers/scripts/${W}`)) w.sql("UPDATE environments SET dir_op = 'migrate:x', dir_op_at = 1, dir_migrate = '{}'");
+    });
+    const r = await destroy(w.project, { env: "prod", yes: true, token: "t", accountId: "acc", fetch: w.fetchImpl, sleep: async () => {}, log: () => {} });
+    expect(r.warnings).toEqual([expect.stringMatching(/^the registry kept chat\/prod's shard catalog \(chat\/prod: migrate holds the directory lock since .*\): re-run `ember destroy --env prod --yes`$/)]);
+    expect(w.envRow()).toMatchObject({ dir_op: "migrate:x", dir_migrate: "{}" });
+    expect(w.sql("SELECT shard FROM shards").map((x) => x.shard)).toEqual(["org:a"]);
+  });
+
+  it("n2: a directory operation's own deploy never confirms a recreation or a stale registry", async () => {
+    for (const recreate of [true, false]) {
+      const w = await deployed();
+      const lock = await DirectoryLock.acquire(w.exec, "chat", "prod", "migrate");
+      await w.deleteByHand();
+      if (recreate) await w.recreateByHand();
+      const cols = w.dirCols();
+      await expect(w.run({ directory: { holder: lock.holder, bundleHash: "f".repeat(64) } })).rejects.toThrow(/a directory operation's deploy never confirms that; nothing was uploaded/);
+      expect(w.dirCols()).toEqual(cols);
+    }
   });
 });
