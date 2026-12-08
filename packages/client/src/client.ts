@@ -822,6 +822,8 @@ export class EmberClient {
    */
   private queryBatch: boolean | undefined;
   private tokenInFlight: Promise<string | null> | null = null;
+  /** `post`'s waits before a revoked refusal's second retry: each ends its timer and resolves (`close`). */
+  private readonly revokedWaits = new Set<() => void>();
   /** The fetch in flight asks for a fresh token: a plain one may join it, never the reverse. */
   private tokenInFlightFresh = false;
   /** Fetches started, and the newest one whose answer was applied: an older answer never overwrites a newer one. */
@@ -1110,6 +1112,8 @@ export class EmberClient {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    // HTTP calls waiting to retry a revoked refusal (`post`) end now, with that refusal.
+    for (const w of [...this.revokedWaits]) w();
     this.px?.session?.("close", this.host);
     // RUM: what was measured goes out now.
     this.rum?.stop();
@@ -2557,6 +2561,20 @@ export class EmberClient {
    * is retried with a fresh token (`AuthTokenFetcher({ fresh: true })`), and once more, with another fresh token, 2 s
    * after a second such refusal; then the caller sees `unauthenticated` with `revoked: true`.
    */
+  /** `REVOKED_HTTP_RETRY_MS`, or less: `close()` ends it at once (no timer outlives the client). */
+  private revokedWait(): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(t);
+        this.revokedWaits.delete(done);
+        resolve();
+      };
+      const t = setTimeout(done, REVOKED_HTTP_RETRY_MS);
+      this.revokedWaits.add(done);
+    });
+  }
+
   private async post(kind: "query" | "mutation" | "action", payload: string, path: string = kind): Promise<HttpAnswer> {
     if (!this.fetchImpl) throw new EmberError("no_fetch", "no fetch implementation available");
     const gen = this.authGen;
@@ -2586,7 +2604,7 @@ export class EmberClient {
         let fresh: string | null;
         if (revoked && tries === 1) {
           // Refused as revoked again: the Auth DO's clock may not have passed the revocation by a second yet.
-          await new Promise((r) => setTimeout(r, REVOKED_HTTP_RETRY_MS));
+          await this.revokedWait();
           fresh = this.closed ? null : await this.fetchToken(true).catch(() => null);
         } else {
           // Single-flight: calls refused together share one renewal (`fetchToken` dedupes those in flight), and one

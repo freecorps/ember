@@ -2,7 +2,7 @@
 // fresh token (`{ fresh: true }`) and retry: `authExpired`, a refused `auth`, a refused `hello` (the socket starts over
 // with backoff 1, 2, 4, 8, 16, 32 s instead of running signed out), and HTTP calls (a fresh retry, then one more 2 s
 // later). On simulated time: no real waits.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EmberClient, EmberError, unsafeRef, type AuthTokenFetcher } from "../src/index.ts";
 import { makeClient, messagesServer, SHARD } from "./helpers.ts";
 import { settled, until, useRealTime, useSimulatedTime } from "./sim-time.ts";
@@ -148,6 +148,28 @@ describe("revoked refusals over HTTP", () => {
     expect(sent[1]! * 1000).toBeLessThanOrEqual(rAt); // the first fresh token: refused again
     expect(sent[2]! * 1000).toBeGreaterThan(rAt); // 2 s later: accepted
     c.close();
+  });
+
+  it("close() during the 2 s wait ends it at once: no timer left, the call fails with the refusal, nothing sent again", async () => {
+    const server = messagesServer({ revoked: () => true });
+    const tok = fetcher();
+    const c = httpClient(server, tok.f);
+    let outcome: unknown = "pending";
+    c.query(list, { channel: "a" }).then(
+      (v) => (outcome = v),
+      (e: unknown) => (outcome = e),
+    );
+    // The first call and its fresh retry, both refused: the client now waits 2 s.
+    await until(() => server.httpRequests.length === 2);
+    const t0 = Date.now();
+    expect(vi.getTimerCount()).toBe(1);
+    c.close();
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    expect(Date.now()).toBe(t0); // no simulated time passed
+    expect(vi.getTimerCount()).toBe(0);
+    expect((outcome as EmberError).code).toBe("unauthenticated");
+    expect(server.httpRequests).toHaveLength(2);
+    expect(tok.calls).toEqual([undefined, true]);
   });
 
   it("a plain 401 still gets exactly one retry, with no fresh request", async () => {
