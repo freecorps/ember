@@ -55,3 +55,26 @@ describe("masked seeds: each layer of a defence in depth holds alone", () => {
     });
   }
 });
+
+describe("the checker's deadline", () => {
+  // A clock that reads 0 for its first `n` calls, then far past any deadline.
+  const clock = (n: number) => {
+    let calls = 0;
+    return () => (++calls <= n ? 0 : 1_000_000);
+  };
+  const cfg = configOf(facetOf("secrets"));
+  const { states } = explore(cfg, { maxMs: 60_000 });
+
+  it("a search whose frontier is exhausted is complete even when it ends past maxMs", () => {
+    // t0, then one check before each of the `states` expansions, all on time; the end reads late.
+    const r = explore(cfg, { maxMs: 1, now: clock(1 + states) });
+    expect(r).toMatchObject({ complete: true, violation: null, states });
+    expect(r.ms).toBeGreaterThan(1);
+  });
+
+  it("a deadline passed between expansions is a timeout", () => {
+    const r = explore(cfg, { maxMs: 1, now: clock(1 + Math.floor(states / 2)) });
+    expect(r.complete).toBe(false);
+    expect(r.states).toBeLessThan(states + 1);
+  });
+});

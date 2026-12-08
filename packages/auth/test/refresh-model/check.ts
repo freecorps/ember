@@ -1,9 +1,11 @@
 /**
  * Breadth-first search over the model's canonical states (docs/design/auth-refresh.md §8). States are deduplicated by a
  * 64-bit hash of their canonical JSON (hash compaction: a collision can only hide a state, never invent a violation).
- * The chance that any two of n states collide is at most n² / 2⁶⁵: below 1e-7 for the largest facet (< 10⁶ states), so
- * a complete search is exhaustive within its bounds with that probability. Parents are kept by hash so a violation
- * comes back with its trace. A result that arrives after the deadline is reported as a timeout.
+ * If the hash behaved as uniform and independent values, the chance that any two of n states collide would be about
+ * n² / 2⁶⁵ (the birthday estimate): below 1e-7 for every facet (< 10⁶ states). That is an estimate for an idealized
+ * hash, not a guarantee for this fixed function, so "complete" means exhaustive within its bounds unless a collision hid
+ * a state. Parents are kept by hash so a violation comes back with its trace. The deadline is checked between
+ * expansions only: a search whose frontier is exhausted is complete, however long its last expansion took.
  */
 import { canon, initial, successors, Violation, type Config, type Inv, type St } from "./model.ts";
 
@@ -28,8 +30,9 @@ function hash64(str: string): string {
   return `${(h2 >>> 0).toString(36)}.${(h1 >>> 0).toString(36)}`;
 }
 
-export function explore(cfg: Config, o: { maxMs: number; maxStates?: number }): Result {
-  const t0 = Date.now();
+export function explore(cfg: Config, o: { maxMs: number; maxStates?: number; now?: () => number }): Result {
+  const now = o.now ?? Date.now;
+  const t0 = now();
   const parent = new Map<string, [string, string]>();
   let frontier: Array<[string, St]> = [];
   for (const s of initial(cfg)) {
@@ -44,8 +47,8 @@ export function explore(cfg: Config, o: { maxMs: number; maxStates?: number }): 
     for (let x = parent.get(h); x && x[0] !== ""; x = parent.get(x[0])) out.push(x[1]);
     return out.reverse();
   };
-  const late = () => Date.now() - t0 > o.maxMs;
-  const timeout = (): Result => ({ states: parent.size, ms: Date.now() - t0, complete: false, violation: null });
+  const late = () => now() - t0 > o.maxMs;
+  const timeout = (): Result => ({ states: parent.size, ms: now() - t0, complete: false, violation: null });
   while (frontier.length) {
     const next: Array<[string, St]> = [];
     for (const [h, s] of frontier) {
@@ -55,8 +58,7 @@ export function explore(cfg: Config, o: { maxMs: number; maxStates?: number }): 
         succ = successors(cfg, s);
       } catch (e) {
         if (!(e instanceof Violation)) throw e;
-        if (late()) return timeout();
-        return { states: parent.size, ms: Date.now() - t0, complete: false, violation: { inv: e.inv, msg: e.message, trace: trace(h, (e as Violation & { label?: string }).label ?? "?") } };
+        return { states: parent.size, ms: now() - t0, complete: false, violation: { inv: e.inv, msg: e.message, trace: trace(h, (e as Violation & { label?: string }).label ?? "?") } };
       }
       for (const [label, n] of succ) {
         const hn = hash64(canon(cfg, n));
@@ -67,6 +69,5 @@ export function explore(cfg: Config, o: { maxMs: number; maxStates?: number }): 
     }
     frontier = next;
   }
-  if (late()) return timeout();
-  return { states: parent.size, ms: Date.now() - t0, complete: true, violation: null };
+  return { states: parent.size, ms: now() - t0, complete: true, violation: null };
 }
