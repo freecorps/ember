@@ -7,8 +7,12 @@
 // `-act-<i>` / `-idx-<i>`, deploy/partitions.ts, found by name in the queue list; one another consumer reads, or whose
 // delete fails, is kept with a warning and the rest goes on), then the files queue / notifications and bucket (the bucket
 // only when it is empty: R2 refuses otherwise, and objects are not deleted here). Resources of other projects or
-// environments are never matched (see deploy/ai.ts). The account registry row is kept (history). Before any of that,
-// the Ember Dashboard (when it exists and knows this Worker) drops its service binding and its admin token for it.
+// environments are never matched (see deploy/ai.ts). Right after the Worker's deletion succeeded (or found it gone),
+// the registry forgets the environment's shard catalog (#218 slice 4b3, catalog §7.3: its `shards` rows, sentinels
+// included, `shard_buckets` and `dir_deployments` rows, and its directory, instance, `root_do_id` and `shard_ns_id`
+// columns), so a recreated environment lists no dead shard and a failed destroy loses no catalog; the environment's
+// row and its deploy history are kept. A destroy refuses while a directory operation holds the registry lock. Before
+// any of that, the Ember Dashboard (when it exists and knows this Worker) drops its service binding and its admin token for it.
 //
 // Ownership comes first of all (`checkOwner`): Worker names are `ember-<project>-<env>`, so project "chat" env
 // "preview-prod" and project "chat-preview" env "prod" share one. Nothing is touched unless the Worker's own marks
@@ -23,6 +27,8 @@ import { deleteComponentQueues, loadComponentQueueState, saveComponentQueueState
 import { deleteEnvQueue, detachConsumer, envPartitionQueues } from "./deploy/partitions.ts";
 import { unlinkDashboard } from "./dashboard-link.ts";
 import { D1Registry, registryName } from "./registry.ts";
+import { lockedMessage, readDirectoryEnv } from "./directory-registry.ts";
+import { forgetEnvironment } from "./directory-instance.ts";
 
 export interface DestroyOptions {
   env?: string;
@@ -59,6 +65,17 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
   const warnings: string[] = [];
   const kept: string[] = [];
   await checkOwner(client, project, env.name, worker, opts.registryName);
+  // The registry (with its directory columns), or null when the account has none: nothing to forget then. One that
+  // cannot be opened keeps its catalog: the next `ember deploy` creating the Worker resets it (strategy create, W4).
+  const registry = await D1Registry.open(client, registryName(opts.registryName), { create: false }).catch((e: Error) => {
+    if (!/not found/.test(e.message)) warnings.push(`the account registry could not be opened (${e.message}): it keeps ${c.project}/${env.name}'s shard catalog until the next \`ember deploy\` resets it`);
+    return null;
+  });
+  const exec = registry ? (sql: string, ...p: unknown[]) => registry.exec(sql, ...p) : null;
+  if (exec) {
+    const d = await readDirectoryEnv(exec, c.project, env.name);
+    if (d?.op) throw new Error(`ember destroy refuses to delete ${worker}: ${lockedMessage(c.project, env.name, d)} Nothing was deleted.`);
+  }
 
   // Best effort: the dashboard is optional and must not block a destroy (its next deploy drops the binding anyway).
   const unlinked = await unlinkDashboard(client, worker, {
@@ -82,6 +99,15 @@ export async function destroy(project: Project, opts: DestroyOptions = {}): Prom
   const w = await client.request("DELETE", `/workers/scripts/${worker}?force=true`);
   if (w.success) deleted.push(`worker ${worker}`);
   else if (w.status !== 404 && !w.errors.some((e) => e.code === 10007)) throw new Error(`DELETE worker ${worker}: ${w.errors.map((e) => e.message).join("; ")}`);
+  // Only now that the Worker is gone (catalog §7.3): a failure here is a warning, and re-running destroy completes it.
+  if (exec) {
+    try {
+      const rows = await forgetEnvironment(exec, c.project, env.name);
+      deleted.push(`registry catalog of ${c.project}/${env.name} (${rows} shard row${rows === 1 ? "" : "s"})`);
+    } catch (e) {
+      warnings.push(`the registry kept ${c.project}/${env.name}'s shard catalog (${(e as Error).message}): re-run \`ember destroy --env ${env.name} --yes\``);
+    }
+  }
 
   deleted.push(...(await pruneAiResources(client, c.project, env.name, worker, null, log)));
   for (const q of jobQueues) {

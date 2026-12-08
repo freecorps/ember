@@ -17,6 +17,7 @@ import { activeVersionBindings, bindsPartitions, createPartitionQueues, desiredP
 import { ensureAiResources, namespaceWarnings, planAiResources, pruneAiResources, wireIndexingQueue, type AiResources, type AiState, type SchemaManifestLike } from "./ai.ts";
 import { D1Registry, ensureFingerprint, findDatabase, gitRemote, noopRegistry, registryName, type ProjectRegistry } from "../registry.ts";
 import { openDirectoryDeploy, versionDirectoryReader, type DirectoryDeploy } from "./directory.ts";
+import { directoryStatus } from "../directory.ts";
 import { checkSchemaHistory, SchemaRollbackError, schemaHistoryWarning, schemaRollbackLines, type SchemaHistoryCheck } from "./schema-history.ts";
 import { parseAuthFrom, resolveAuthFrom, withAuthFrom, type SsoRegistry } from "../sso.ts";
 import { E2EE_ALLOW_VAR, E2EE_PLANNER_VERSION, formatE2eeAllow, replicatedDeployNotes, type TableManifest } from "@freecorps/ember-server";
@@ -137,8 +138,10 @@ export interface DeployOptions {
    * `ember shards directory migrate`'s deploy of the layout secret (catalog §9.1 step 4): it runs under the directory
    * lock `holder` holds, refuses unless the bundle built here is `bundleHash` (the deployed version's, K16's fallback),
    * and re-checks around its deploy call that its upload is the latest and then the deployed one (§4.1 rule 2).
+   * `secretsOnly`: `ember shards directory reregister --secrets-only`'s (§4.3, slice 4b3), the same deploy re-sending
+   * the registry's instance in any layout.
    */
-  directory?: { holder: string; bundleHash: string };
+  directory?: { holder: string; bundleHash: string; secretsOnly?: true };
 }
 
 /**
@@ -254,7 +257,7 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
   }
   const [d, ns, secrets, sub, set] = await Promise.all([
     deployments,
-    client.request<Array<{ script?: string; class?: string }>>("GET", "/workers/durable_objects/namespaces?per_page=1000"),
+    client.request<Array<{ id?: string; script?: string; class?: string }>>("GET", "/workers/durable_objects/namespaces?per_page=1000"),
     client.request<Array<{ name: string; type: string }>>("GET", `/workers/scripts/${worker}/secrets`),
     // Best effort: unreadable → the deploy sets the route as always.
     client.request<{ enabled?: boolean; previews_enabled?: boolean }>("GET", `/workers/scripts/${worker}/subdomain`).catch(() => null),
@@ -266,6 +269,7 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
   if (!ns.success) throw new CloudflareApiError("GET /workers/durable_objects/namespaces?per_page=1000", ns.status, ns.errors);
   if (!secrets.success) throw new CloudflareApiError(`GET /workers/scripts/${worker}/secrets`, secrets.status, secrets.errors);
   const provisionedClasses = (ns.result ?? []).filter((n) => n.script === worker && n.class).map((n) => n.class!);
+  const shardNs = shardNamespaceOf(ns.result ?? [], worker);
   const s = sub?.success ? sub.result : null;
   const st = set?.success ? set.result : null;
   return {
@@ -273,9 +277,20 @@ export async function fetchCurrentState(client: CfClient, worker: string, o: { v
     provisionedClasses,
     activeVersions: d.result?.deployments?.[0]?.versions ?? [],
     secrets: (secrets.result ?? []).map((x) => x.name),
+    shardNamespace: shardNs,
     ...(s && typeof s.enabled === "boolean" ? { subdomain: { enabled: s.enabled, previews_enabled: s.previews_enabled === true } } : {}),
     ...(st ? { settings: { cpuMs: typeof st.limits?.cpu_ms === "number" ? st.limits.cpu_ms : null, placement: typeof st.placement?.mode === "string" ? st.placement.mode : null } } : {}),
   };
+}
+
+/** The id of `worker`'s `Shard` Durable Object namespace in a namespaces listing (catalog §7.3, m4), or null. */
+const shardNamespaceOf = (list: ReadonlyArray<{ id?: string; script?: string; class?: string }>, worker: string): string | null =>
+  list.find((n) => n.script === worker && n.class === "Shard" && typeof n.id === "string" && n.id)?.id ?? null;
+
+/** The `Shard` namespace id of `worker` as listed now (a Worker this deploy created is listed only after its upload). */
+async function listShardNamespace(client: CfClient, worker: string): Promise<string | null> {
+  const r = await client.request<Array<{ id?: string; script?: string; class?: string }>>("GET", "/workers/durable_objects/namespaces?per_page=1000");
+  return r.success ? shardNamespaceOf(r.result ?? [], worker) : null;
 }
 
 export async function deploy(project: Project, opts: DeployOptions = {}): Promise<DeployResult> {
@@ -744,6 +759,15 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   try {
     if ("exec" in registry) {
       const reg = registry as unknown as SsoRegistry;
+      // The Worker's URL for the directory's admin reads: the one this deploy was given, else the one the registry
+      // recorded for the environment (no Cloudflare call), else its workers.dev route.
+      let recordedUrl: Promise<string | null> | undefined;
+      const registryUrl = () =>
+        (recordedUrl ??= reg
+          .exec("SELECT url FROM environments WHERE project = ? AND env = ?", c.project, env.name)
+          .then((r) => (typeof r[0]?.url === "string" && r[0].url ? r[0].url : null))
+          .catch(() => null));
+      const dirUrl = async () => opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (await registryUrl()) ?? (workersDev ??= await subdomain());
       dir = await openDirectoryDeploy({
         exec: (sql, ...p) => reg.exec(sql, ...p),
         client,
@@ -754,7 +778,16 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
         gradual: opts.gradual !== undefined,
         ...(opts.directory ? { holder: opts.directory.holder } : {}),
         want: resolveDirectory(project, env.name),
-        readVersion: versionDirectoryReader({ worker, adminToken, url: async () => opts.e2eeGuardUrl ?? wait?.url ?? authCfg.url ?? (workersDev ??= await subdomain()), ...(opts.fetch ? { fetch: opts.fetch } : {}) }),
+        readVersion: versionDirectoryReader({ worker, adminToken, url: dirUrl, ...(opts.fetch ? { fetch: opts.fetch } : {}) }),
+        // The recreation check (catalog §7.3, slice 4b3): the Worker as read above; its data flags only when needed.
+        live: { exists: current.exists, secrets: current.secrets ?? [], shardNs: current.shardNamespace ?? null, activeVersions: current.activeVersions },
+        migration: async () => {
+          const base = await dirUrl();
+          if (!adminToken || !base) throw new Error(!adminToken ? "no admin token" : "no deployment URL");
+          return directoryStatus({ url: base, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) }, opts.sleep ? { sleep: opts.sleep } : {});
+        },
+        shardNamespace: () => listShardNamespace(client, worker),
+        ...(opts.directory?.secretsOnly ? { secretsOnly: true } : {}),
         log,
       });
       for (const [name, text] of Object.entries(dir.secrets)) metadata.bindings.push({ type: "secret_text", name, text });
@@ -932,6 +965,8 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           }
           if (registry.databaseId) log(`  registry: recorded ${c.project}/${env.name}`);
           recorded = true;
+          // The namespace the instance went to (catalog §7.3, m4); a failure leaves it for the next deploy to record.
+          await dir?.delivered().catch((err: unknown) => log(`  warning: the Worker's Shard namespace was not recorded (${(err as Error).message}); the next deploy records it`));
           break;
       }
     }

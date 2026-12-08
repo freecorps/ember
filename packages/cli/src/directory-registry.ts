@@ -3,7 +3,7 @@
 // host's clock.
 //
 // The lock: `environments.dir_op` (`<operation>:<nonce>`, NULL when free) and `dir_op_at` (D1 ms). A directory
-// operation (`migrate`, `reregister`, `ack-loss`) takes it with a compare-and-set on `dir_op IS NULL`; it has no expiry
+// operation (`migrate`, `reregister`, `ack-loss`; `prune` and `reregister-secrets` since slice 4b3) takes it with a compare-and-set on `dir_op IS NULL`; it has no expiry
 // and no fence, and the runtime never reads it. `ember deploy` refuses while it is held. Existing environments change
 // layout only through a planned, verified migration step (D-53), so no lease or fencing guards a live cutover.
 
@@ -88,6 +88,12 @@ export interface DirectoryEnv {
   /** D1 ms when the lock was taken; null when free. */
   opAt: number | null;
   instanceId: string | null;
+  /** D1 ms of the last confirmed recreation (readers ignore D1 rows reported before it); 0 = none. */
+  instanceAt: number;
+  /** The directory root's `dir_do_id` as recorded; null = not recorded yet (unknown, never "different"). */
+  rootDoId: string | null;
+  /** The `Shard` class's Durable Object namespace id the instance was delivered to; null = not recorded yet. */
+  shardNsId: string | null;
 }
 
 const int = (v: unknown, fallback: number) => (v === null || v === undefined ? fallback : Number(v));
@@ -110,6 +116,9 @@ export async function readDirectoryEnv(exec: RegistryExec, project: string, env:
     op: text(r.dir_op),
     opAt: r.dir_op_at === null || r.dir_op_at === undefined ? null : Number(r.dir_op_at),
     instanceId: text(r.instance_id),
+    instanceAt: int(r.instance_at, 0),
+    rootDoId: text(r.root_do_id),
+    shardNsId: text(r.shard_ns_id),
   };
 }
 
@@ -151,9 +160,13 @@ export class DirectoryLock {
   /**
    * Takes the lock with a compare-and-set on `dir_op IS NULL`. When the `UPDATE` returns no row, `dir_op` equal to this
    * attempt's own value means the statement committed and only its answer was lost (the client re-sent it): the lock is
-   * this attempt's. Otherwise it is held by another operation (`DirectoryLockError`).
+   * this attempt's. Otherwise it is held by another operation (`DirectoryLockError`), unless `rerun` and it is held by
+   * an earlier run of the same idempotent operation (one that crashed before releasing it): this run takes it over with
+   * a compare-and-set from that holder to its own (`prune --previous-instance`, `reregister --secrets-only`, #218 slice
+   * 4b3). The earlier run's release then changes nothing, its deploy is refused (`openDirectoryDeploy` checks the
+   * holder), and of two concurrent re-runs one wins. No age is checked: that would be a lease (D-53).
    */
-  static async acquire(exec: RegistryExec, project: string, env: string, operation: string): Promise<DirectoryLock> {
+  static async acquire(exec: RegistryExec, project: string, env: string, operation: string, o: { rerun?: boolean } = {}): Promise<DirectoryLock> {
     if (!/^[a-z][a-z-]*$/.test(operation)) throw new Error(`internal: bad directory operation name ${JSON.stringify(operation)}`);
     const holder = `${operation}:${randomUUID()}`;
     const [r] = await exec(`UPDATE environments SET dir_op = ?, dir_op_at = ${D1_NOW_MS} WHERE project = ? AND env = ? AND dir_op IS NULL RETURNING 1 AS ok`, holder, project, env);
@@ -161,6 +174,14 @@ export class DirectoryLock {
     const d = await readDirectoryEnv(exec, project, env);
     if (!d) throw new DirectoryLockError(`the registry has no environment ${project}/${env}`);
     if (d.op === holder) return new DirectoryLock(exec, project, env, holder);
+    if (o.rerun && d.op?.startsWith(`${operation}:`)) {
+      const [took] = await exec(`UPDATE environments SET dir_op = ?, dir_op_at = ${D1_NOW_MS} WHERE project = ? AND env = ? AND dir_op = ? RETURNING 1 AS ok`, holder, project, env, d.op);
+      if (took) return new DirectoryLock(exec, project, env, holder);
+      const again = await readDirectoryEnv(exec, project, env);
+      // The swap committed and only its answer was lost.
+      if (again?.op === holder) return new DirectoryLock(exec, project, env, holder);
+      throw new DirectoryLockError(lockedMessage(project, env, again ?? d));
+    }
     throw new DirectoryLockError(lockedMessage(project, env, d));
   }
 

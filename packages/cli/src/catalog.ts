@@ -66,6 +66,12 @@ export async function runtimeFeatures(t: AdminTarget): Promise<string[]> {
   return Array.isArray(body.features) ? body.features.filter((f): f is string => typeof f === "string") : [];
 }
 
+/** The runtime's whole catalog (`kinds=all`, both layouts); throws when the runtime does not serve it or cannot answer. */
+export async function runtimeCatalog(t: AdminTarget): Promise<string[]> {
+  if (!(await runtimeFeatures(t)).includes(KINDS_ALL_FEATURE)) throw new Error(`the runtime does not serve ${KINDS_ALL_FEATURE}`);
+  return directoryShards({ ...t, kindsAll: true });
+}
+
 /**
  * The whole catalog of an environment (§6.2): `global:main` first, always (whether or not a source lists it: every
  * environment has it), then the union of the registry's rows and the runtime's `kinds=all` stream (when it has the
