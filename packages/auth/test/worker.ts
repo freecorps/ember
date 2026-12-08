@@ -186,7 +186,12 @@ const requiredConfig = defineAuth((e) => {
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
   return { ...c, session: { ...c.session, additionalFields: { deviceLabel: { type: "string", required: true } } } };
 });
-type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested";
+type Variant = "base" | "column" | "required" | "updateAge0" | "short" | "defer" | "apikey" | "jwe" | "nested" | "replacer";
+/** #320: a plugin whose `onRequest` replaces the `Request` (better-call hands the hooks the new one: nothing is captured). */
+const replacerConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
+  return { ...c, plugins: [...(c.plugins ?? []), { id: "replace-request", onRequest: async (request: Request) => ({ request: new Request(request) }) }] };
+});
 /** An app after-hook that, on `/token`, reads another session through Better Auth's hook pipeline (as `auth.api.getSession` does). */
 const nestedConfig = defineAuth((e) => {
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
@@ -218,6 +223,7 @@ const VARIANT_CONFIGS: Record<Variant, ReturnType<typeof defineAuth>> = {
   /** The JWE cookie-cache strategy (`cd` decrypts `session_data`). */
   jwe: sessionVariant({ cookieCache: { enabled: true, strategy: "jwe" } }),
   nested: nestedConfig,
+  replacer: replacerConfig,
 };
 const feedFactories = new Map<string, EmberAuth>();
 /** The `emberAuth` serving the feed object `name` (its Worker side: `fetch` routes to that object). */

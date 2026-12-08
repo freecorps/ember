@@ -595,3 +595,40 @@ describe("the claims drift check reads rows past h0 (review round 1)", () => {
   });
 });
 
+describe("#320: no capture on a minting 200 (a plugin's onRequest replaced the Request)", () => {
+  it("a sign-out committed while claims awaits: the request runs again, Better Auth's 401, no JWT and no grant", async () => {
+    feedSwitch.variant = "replacer";
+    const w = await world();
+    // Without a race the answer stands: a JWT, no grant (nothing captured, logged once per wake).
+    const quiet = await handle(w, "/api/auth/token");
+    expect(quiet.status).toBe(200);
+    expect((quiet.json as { token?: string }).token).toBeTruthy();
+    expect(quiet.headers.get(REFRESH_HEADER)).toBeNull();
+    const hold = holdClaims();
+    const pending = handle(w, "/api/auth/token");
+    await hold.inside();
+    const other = new FeedClient(w.name);
+    other.jar = new Map(w.c.jar);
+    expect((await other.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
+    hold.release();
+    const r = await pending;
+    expect(r.status).toBe(401);
+    expect((r.json as { token?: string } | null)?.token).toBeUndefined();
+    expect(r.headers.get("set-auth-jwt")).toBeNull();
+    expect(r.headers.get(REFRESH_HEADER)).toBeNull();
+  });
+
+  it("another user signing up during the request (its own s: and u: rows): the rerun still answers the JWT", async () => {
+    feedSwitch.variant = "replacer";
+    const w = await world();
+    const hold = holdClaims();
+    const pending = handle(w, "/api/auth/token");
+    await hold.inside();
+    const stranger = new FeedClient(w.name);
+    expect((await stranger.req("/api/auth/sign-up/email", { body: { email: `s-${rnd()}@example.com`, password: "correct horse battery staple", name: "S" } })).status).toBe(200);
+    hold.release();
+    const r = await pending;
+    expect(r.status).toBe(200);
+    expect((r.json as { token?: string }).token).toBeTruthy();
+  });
+});

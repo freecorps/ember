@@ -992,8 +992,29 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         if (cap && grant && this.#live(cap)) headers.set(REFRESH_HEADER, grant);
         if (cap && route === "/token" && this.#wroteRow([`s:${cap.session.id}`, `u:${cap.session.userId}`], point.head)) this.#noteSelfInvalidation();
       }
+      // #320: a JWT-minting 200 with no session captured (a plugin's `onRequest` replaced the `Request`) has no session
+      // to check, so it is Better Auth's answer again, as of now, whenever any `s:` or `u:` row committed after `h0`
+      // (or the rows since `h0` are no longer all kept): a sign-out during the request then never lets its JWT leave.
+      if (point && route && caps.length === 0 && response.status === 200 && (route === "/token" || (route === "/get-session" && response.headers.has("set-auth-jwt")))) {
+        if (this.#identityRowSince(point.head) || !this.#keptSince(point)) {
+          void response.body?.cancel().catch(() => {});
+          return this.#rerun(replay!);
+        }
+      }
       if (point && own && this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) headers.set(RESET_HEADER, "1");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    }
+
+    /** #320: whether any `s:` or `u:` feed row (exact, or folded into the spill since) committed in `(after, head]`. */
+    #identityRowSince(after: number): boolean {
+      const sql = this.ctx.storage.sql;
+      const head = feedHead(sql);
+      if (head <= after) return false;
+      const like = `(substr(k, 1, 2) = 's:' OR substr(k, 1, 2) = 'u:')`;
+      return (
+        sql.exec(`SELECT 1 AS x FROM ${qi(FEED_TABLE)} WHERE seq > ? AND seq <= ? AND ${like} LIMIT 1`, after, head).toArray().length > 0 ||
+        sql.exec(`SELECT 1 AS x FROM ${qi(SPILL_TABLE)} WHERE seq > ? AND ${like} LIMIT 1`, after).toArray().length > 0
+      );
     }
 
     /** The physical session table and the columns the row check reads. */
@@ -1158,14 +1179,14 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /**
      * A `/token` 200 with no session captured from the request handed to Better Auth: a plugin's `onRequest` replaced
-     * the `Request` (Better Auth's router hands the hooks that one), so neither a grant nor the final check applies.
-     * Logged once per wake.
+     * the `Request` (Better Auth's router hands the hooks that one), so no grant, and no final check on a session; the
+     * answer is rerun instead when any `s:`/`u:` row committed during it (#320). Logged once per wake.
      */
     #noteNoCapture(): void {
       if (this.#noCaptureLogged) return;
       this.#noCaptureLogged = true;
       console.warn(
-        "ember: auth a /token answer used no session the refresh capture saw (a plugin's onRequest replaced the request?): no grant, and no final check on it " +
+        "ember: auth a /token answer used no session the refresh capture saw (a plugin's onRequest replaced the request?): no grant, and it is rerun whenever a session or user row changed during it " +
           "(docs/design/auth-refresh.md §2.2)",
       );
     }
