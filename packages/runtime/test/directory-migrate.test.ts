@@ -6,7 +6,7 @@
 // M2 after `open`; the legacy table's batched deletion, `keepLegacy` and `dropLegacy`; the root's registry sentinels.
 // The steps run in order on one environment (isolated storage per file), as one migration would.
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { bucketOf, DIR_PROTOCOL, DocSetHash, type DirLayoutRecord } from "@freecorps/ember-server";
 import { DIR_TEST_FLAG, dirTest, SENTINEL_KEY, type DirRoot, type SentinelSink } from "../src/directory.ts";
 import { GATE_META } from "../src/directory-gate.ts";
@@ -74,6 +74,17 @@ async function copyAll(after = 0): Promise<number> {
   return last;
 }
 
+/** `--abort`'s runtime half as the CLI drives it: the root, then the buckets in pages of 32. */
+async function abortAll(incarnation: string, n: number): Promise<Response> {
+  let res!: Response;
+  for (let from: number | null = 0, k = 0; from !== null && k < 200; k++) {
+    res = await post({ abort: true, incarnation, n, from });
+    if (res.status !== 200) return res;
+    from = ((await res.clone().json()) as { next: number | null }).next;
+  }
+  return res;
+}
+
 type Side = { count: number; sum: string; invalid: string[]; maxRowid: number; held: number; dirDoId?: string; state?: string };
 /** Both sides of the verify, paged and summed as the CLI does (DocSetHash sums are additive). */
 async function verify(side: "legacy" | "buckets"): Promise<Side> {
@@ -121,9 +132,10 @@ describe("`start` closes the registrations (§9.1 step 3)", () => {
     expect(await register(HELD!)).toBeNull();
     expect(await bucketRow(HELD!)).toBeNull();
     const b = bucketOf(HELD!, N);
+    const before = ((await bucket(b).dirSum(b)) as { held: number }).held;
+    expect(before).toBeGreaterThan(0);
     expect(await bucket(b).dirRegister({ p: DIR_PROTOCOL, ...START, b, shard: HELD! })).toMatchObject({ ok: false, code: "DirectoryClosed" });
-    expect(await bucket(b).dirSum(b)).toMatchObject({ ok: true, held: expect.any(Number) });
-    expect(((await bucket(b).dirSum(b)) as { held: number }).held).toBeGreaterThanOrEqual(2);
+    expect(await bucket(b).dirSum(b)).toMatchObject({ ok: true, held: before + 1 });
     // The forward: global:main refuses it while closed (the bucket's refusal), never a legacy row.
     expect(await gm().registerShard(HELD!).then(() => null, (e: unknown) => String(e))).toMatch(/DirectoryClosed/);
     expect(await legacyRow(HELD!)).toBeNull();
@@ -137,33 +149,61 @@ describe("`start` closes the registrations (§9.1 step 3)", () => {
   });
 
   it("`open` is refused until the layout secret is deployed (not_deployed)", async () => {
-    const res = await post({ open: true, maxRowid: (await status()).maxRowid });
+    const res = await post({ open: true, incarnation: REC.incarnation, maxRowid: (await status()).maxRowid });
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ error: { code: "not_deployed" } });
   });
 });
 
-describe("`--abort` before `open` (§9.1 Abort)", () => {
-  it("another incarnation is refused; the right one drops the root's record, occupancy and owed sentinels; registrations are global again", async () => {
+describe("`--abort` before `open` (§9.1 Abort): back to the state before the migration (#351 B1, M2)", () => {
+  /** Legacy rows the aborted copy copied, gone or changed in the legacy table before the re-run (a restore of global:main). */
+  const EXTRA = names("gone", 3);
+
+  it("another incarnation is refused; the right one drops the root's record, occupancy and owed sentinels, then every bucket's rows; registrations are global again", async () => {
     dirTest.layout = SECRET;
-    await copyAll(); // occupancy and sentinels exist, as after a copy
+    await oldCodeWrites(EXTRA.map((shard) => ({ shard, at: 7 })));
+    await copyAll(); // occupancy, sentinels and bucket rows exist, as after a copy
     expect(Number((await rowsOf(root(), "SELECT COUNT(*) AS n FROM _ember_dir_occupancy"))[0]!.n)).toBeGreaterThan(0);
-    expect((await post({ abort: true, incarnation: "other" })).status).toBe(400);
-    const res = await post({ abort: true, incarnation: REC.incarnation });
+    expect((await abortAll("other", N)).status).toBe(400);
+    const res = await abortAll(REC.incarnation, N);
     expect(res.status, await res.clone().text()).toBe(200);
-    expect(await status()).toMatchObject({ layout: "global" });
+    expect(await status()).toMatchObject({ layout: "global", moved: false });
     expect(await rowsOf(root(), "SELECT k FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state')")).toEqual([]);
     expect(await rowsOf(root(), "SELECT 1 FROM _ember_dir_occupancy")).toEqual([]);
     expect(await rowsOf(root(), "SELECT 1 FROM _ember_dir_sentinels")).toEqual([]);
+    for (let b = 0; b < N; b++) {
+      expect(await bucket(b).dirSum(b)).toMatchObject({ ok: true, count: 0, held: 0 });
+      expect(await bucket(b).dirKinds(b)).toEqual({ ok: true, pairs: [] });
+      expect(await rowsOf(bucket(b), "SELECT k FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'root_do_id')")).toEqual([]);
+    }
     // Idempotent; the previous version (no secret) registers through global:main, as before the migration.
-    expect((await post({ abort: true, incarnation: REC.incarnation })).status).toBe(200);
+    expect((await abortAll(REC.incarnation, N)).status).toBe(200);
     delete dirTest.layout;
     const [plain] = names("afterabort", 1);
     expect(await register(plain!)).not.toBeNull();
     expect(await legacyRow(plain!)).not.toBeNull();
-    // A re-run reuses the incarnation (the copied rows are inert and overwritten idempotently): closed again.
+  });
+
+  it("a stale copy of the aborted run is refused, before and after another run starts; a re-run takes another n and incarnation", async () => {
+    const stale = async () => ((await (await post({ copy: true, ...START, after: 0 })).json()) as { ok: boolean }).ok;
+    expect(await stale()).toBe(false);
+    const OTHER = { n: 16, incarnation: "mig-other" };
+    expect((await post({ start: true, ...OTHER })).status).toBe(200);
+    expect(await stale()).toBe(false);
+    for (let b = 0; b < N; b++) expect(await bucket(b).dirSum(b)).toMatchObject({ ok: true, count: 0 });
+    expect((await abortAll(OTHER.incarnation, OTHER.n)).status).toBe(200);
+  });
+
+  it("the legacy table changed after the abort (rows gone, a later registeredAt); the re-run starts closed again on empty buckets", async () => {
+    await runInDurableObject(gm(), (_i: Shard, state) => {
+      for (const shard of EXTRA) state.storage.sql.exec("DELETE FROM _ember_shard_directory WHERE shard = ?", shard);
+      state.storage.sql.exec("UPDATE _ember_shard_directory SET registered_at = registered_at + 1000 WHERE shard = ?", VALID[1]!);
+    });
     expect((await post({ start: true, ...START })).status).toBe(200);
     expect(await status()).toMatchObject({ layout: "buckets", state: "closed" });
+    // Two registrations held in the pause (the second paced: no root call within the second).
+    const b = bucketOf(HELD!, N);
+    for (let k = 0; k < 2; k++) expect(await bucket(b).dirRegister({ p: DIR_PROTOCOL, ...START, b, shard: HELD! })).toMatchObject({ ok: false, code: "DirectoryClosed" });
   });
 });
 
@@ -177,8 +217,7 @@ describe("the copy and the verify (§9.1 steps 5 and 6)", () => {
     const buckets = await verify("buckets");
     expect(legacy.invalid.sort()).toEqual([...INVALID].sort());
     expect(legacy.count).toBe((await legacyCount()) - INVALID.length);
-    expect(buckets).toMatchObject({ count: legacy.count, sum: legacy.sum, state: "closed", dirDoId: (await status()).dirDoId });
-    expect(buckets.held).toBeGreaterThanOrEqual(2);
+    expect(buckets).toMatchObject({ count: legacy.count, sum: legacy.sum, state: "closed", dirDoId: (await status()).dirDoId, held: 2 });
   });
 
   it("a row old code wrote after the copy: max(rowid) moved, the sides differ, the tail's copy makes them agree", async () => {
@@ -216,6 +255,14 @@ describe("the copy and the verify (§9.1 steps 5 and 6)", () => {
     await rowsOf(b, `INSERT INTO _ember_dir_shards (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`, ...(Object.values(row) as SqlStorageValue[]));
     expect(await verify("buckets")).toMatchObject({ count: legacy.count, sum: legacy.sum });
     expect(Number(await bucketRow(name))).toBe(at);
+    // The root's occupancy missing a group a bucket holds (#351 m1): listed by the page that holds it, then whole again.
+    const ob = bucketOf(name, N);
+    const page = () => getJson<{ unoccupied: string[] }>(`/api/_ember/shards/migration/verify?side=buckets&from=${ob - (ob % 32)}`);
+    expect((await page()).unoccupied).toEqual([]);
+    await rowsOf(root(), "DELETE FROM _ember_dir_occupancy WHERE ns = 'shards' AND grp = ? AND bucket = ?", kind, ob);
+    expect((await page()).unoccupied).toEqual([`${kind}@${ob}`]);
+    await rowsOf(root(), "INSERT INTO _ember_dir_occupancy (ns, grp, bucket) VALUES ('shards', ?, ?)", kind, ob);
+    expect((await page()).unoccupied).toEqual([]);
   });
 });
 
@@ -223,21 +270,40 @@ describe("`open` (§9.1 step 7, §9.2)", () => {
   it("refused when max(rowid) moved since the verify (rowid_moved); then the marker, the root `open`, and the held shard registers on its retry", async () => {
     dirTest.layout = SECRET;
     const { maxRowid } = await verify("legacy");
-    const moved = await post({ open: true, maxRowid: maxRowid - 1 });
+    const moved = await post({ open: true, incarnation: REC.incarnation, maxRowid: maxRowid - 1 });
     expect(moved.status).toBe(409);
     expect(await moved.json()).toMatchObject({ error: { code: "rowid_moved" } });
     expect(await status()).toMatchObject({ state: "closed" });
-    // `--keep-legacy`: global:main keeps the table (its alarm deletes nothing until `--drop-legacy`).
-    const res = await post({ open: true, maxRowid, keepLegacy: true });
-    expect(res.status, await res.clone().text()).toBe(200);
-    expect(await res.json()).toMatchObject({ ok: true, lossy: expect.any(Boolean), record: REC });
+    // The pacing (#351 m5), on a frozen clock: a bucket that heard `closed` asks the root nothing within the second,
+    // whatever the kind, so it still refuses right after `open`; a second later it asks again and registers.
+    const [paced] = names("pacedkind", 1);
+    const pb = bucketOf(paced!, N);
+    // Ahead of any `closed` this bucket heard in real time (the copy's imports), so the first call reaches the root.
+    const t0 = Date.now() + 10_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(t0);
+    const reg = () => bucket(pb).dirRegister({ p: DIR_PROTOCOL, ...START, b: pb, shard: paced! });
+    try {
+      expect(await reg()).toMatchObject({ ok: false, code: "DirectoryClosed" });
+      // `--keep-legacy`: global:main keeps the table (its alarm deletes nothing until `--drop-legacy`).
+      const res = await post({ open: true, incarnation: REC.incarnation, maxRowid, keepLegacy: true });
+      expect(res.status, await res.clone().text()).toBe(200);
+      expect(await res.json()).toMatchObject({ ok: true, lossy: false, record: REC });
+      clock.mockReturnValue(t0 + 999);
+      expect(await reg()).toMatchObject({ ok: false, code: "DirectoryClosed" });
+      clock.mockReturnValue(t0 + 1000);
+      expect(await reg()).toMatchObject({ ok: true });
+    } finally {
+      clock.mockRestore();
+    }
     expect(await status()).toMatchObject({ layout: "buckets", state: "open", keepLegacy: true });
     expect(String((await rowsOf(gm(), "SELECT v FROM _ember_rt_meta WHERE k = 'rt_schema'"))[0]!.v)).toMatch(/^\d+\+catalog$/);
     // Idempotent, even with a stale maxRowid (a re-sent open after the alarm deleted rows); `--abort` is refused from
     // now on (no rollback after open).
-    expect((await post({ open: true, maxRowid })).status).toBe(200);
-    expect((await post({ open: true, maxRowid: maxRowid + 5 })).status).toBe(200);
-    const abort = await post({ abort: true, incarnation: REC.incarnation });
+    expect((await post({ open: true, incarnation: REC.incarnation, maxRowid })).status).toBe(200);
+    expect((await post({ open: true, incarnation: REC.incarnation, maxRowid: maxRowid + 5 })).status).toBe(200);
+    expect((await post({ open: true, incarnation: "mig-other", maxRowid })).status).toBe(400);
+    expect(await status()).toMatchObject({ moved: true });
+    const abort = await post({ abort: true, incarnation: REC.incarnation, n: N });
     expect(abort.status).toBe(409);
     expect(await abort.json()).toMatchObject({ error: { code: "directory_open" } });
     // The root's own refusal, whatever global:main says: the root drops nothing once open.
@@ -255,8 +321,24 @@ describe("`open` (§9.1 step 7, §9.2)", () => {
     expect(await bucket(b).dirSum(b)).toMatchObject({ ok: true, state: "open" });
   });
 
+  it("#351 B1: after abort, a re-run and open, the reader lists every copied legacy row (the root's occupancy is whole)", async () => {
+    dirTest.layout = SECRET;
+    const listed: string[] = [];
+    for (let cursor: string | null = null, k = 0; k < 50; k++) {
+      const p: { ok: boolean; shards: Array<{ shard: string }>; next: string | null } = await getJson(`/api/_ember/shards?kinds=all&limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+      expect(p.ok, JSON.stringify(p)).toBe(true);
+      listed.push(...p.shards.map((x) => x.shard));
+      if (!p.next) break;
+      cursor = p.next;
+    }
+    expect(listed.filter((x) => x.startsWith("legacy:")).sort()).toEqual([...VALID].sort());
+    expect(listed.filter((x) => x.startsWith("gone:"))).toEqual([]);
+  });
+
   it("M2: after open, a receiving kind's announcement is still served and a stale-layout shard is forwarded, never held", async () => {
     dirTest.layout = SECRET;
+    // Restarted buckets ask the root at once (no `closed` heard within the second), as after the pause's pacing.
+    for (let b = 0; b < N; b++) await evictDurableObject(bucket(b));
     const [target] = names("receiver", 1);
     expect(await register(target!)).not.toBeNull();
     const at = Number(await bucketRow(target!));

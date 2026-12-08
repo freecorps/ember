@@ -522,7 +522,7 @@ describe('the retirement marker "<n>+catalog" on global:main (W5, §9.2)', () =>
     const register = await runInDurableObject(shardStub(g), async (i: Shard) => i.registerShard("org:a").then(() => null, (e: { code: string; data: unknown }) => ({ code: e.code, data: e.data })));
     expect(register).toEqual({ code: "Unavailable", data: { reason: "catalog-moved" } });
     // Over RPC the caller sees the refusal too.
-    expect(await message(shardStub(g).shardDirectory("org"))).toMatch(/retired into the bucketed directory/);
+    expect(await message(shardStub(g).shardDirectory("org"))).toMatch(/moved into the bucketed directory/);
     // ...and an action whose `ctx.shards.list` lets it propagate returns `data.reason` to its client (§15 row 25).
     const listShards = action({ handler: async (ctx: ActionCtx) => (await ctx.shards.list("org", { limit: 1 })).shards.length });
     const cfg: EmberConfig = { ...config, functions: { ...(config.functions as Record<string, unknown>), w5: { listShards } } };

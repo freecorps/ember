@@ -13,7 +13,7 @@ import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
-import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
+import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
@@ -247,8 +247,8 @@ export interface AdminShardRpc {
   dirMigrationStatus(): Promise<LegacyStatus>;
   dirStart(a: { n: number; incarnation: string }): Promise<StartAnswer>;
   dirCopy(a: CopyArgs): Promise<CopyAnswer>;
-  dirMigrateOpen(a: { maxRowid: number; keepLegacy?: boolean }): Promise<OpenAnswer>;
-  dirMigrateAbort(a: { incarnation: string }): Promise<Awaited<ReturnType<LegacyCatalog["abort"]>>>;
+  dirMigrateOpen(a: { incarnation: string; maxRowid: number; keepLegacy?: boolean }): Promise<OpenAnswer>;
+  dirMigrateAbort(a: { incarnation: string; n: number; from?: number }): Promise<Awaited<ReturnType<LegacyCatalog["abort"]>>>;
   dirDropLegacy(): Promise<ReturnType<LegacyCatalog["dropLegacy"]>>;
   dirVerifyLegacy(a: { after: number }): Promise<VerifyAnswer>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
@@ -860,8 +860,9 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
     root: root ? root.root : "unknown",
     dirDoId: root?.root === "decided" ? root.dirDoId : null,
     maxRowid: gm.maxRowid,
-    ...(DIR_TEST_FLAG ? { state, keepLegacy: gm.keepLegacy } : {}),
+    ...(DIR_TEST_FLAG ? { state, keepLegacy: gm.keepLegacy, moved: gm.moved } : {}),
     ...(root ? {} : { note: "the directory root could not be read: the layout is unknown (advisory in the global layout); retry" }),
+    ...(root && dirLayoutOf(deps.env)?.born && !gm.moved && gm.maxRowid > 0 ? { note: "the layout secret says born bucketed, but global:main holds a legacy catalog: run `ember shards directory migrate`" } : {}),
   });
 }
 
@@ -889,9 +890,14 @@ async function handleMigrationVerify(url: URL, request: Request, deps: AdminDeps
     if (!st.ok) return deps.error(503, "directory_unavailable", `the directory root could not be read: ${st.code} (${st.reason}) ${st.message}; retry`);
     if (st.root !== "decided" || !st.record) return deps.error(409, "not_adopted", "the directory root holds no layout: run start first");
     const n = st.record.n;
+    // The root's occupancy, once per page: every group a bucket holds must be in it, or the reader would skip the bucket (#351 m1).
+    const occ = await (rootStub(deps.env) as unknown as { dirOccupancy(a: unknown): Promise<DirOccupancyAnswer> }).dirOccupancy({ p: DIR_PROTOCOL, record: st.record, ns: "shards" });
+    if (!occ.ok) return deps.error(503, "directory_unavailable", `the directory root's occupancy could not be read: ${occ.code} (${occ.reason}) ${occ.message}; retry`);
+    const occupied = new Set(occ.buckets.map(([, grp, b]) => `${b}\u0000${grp}`));
     let count = 0;
     let held = 0;
     let sum = 0n;
+    const unoccupied: string[] = [];
     const end = Math.min(n, at + VERIFY_BUCKETS);
     for (let b = at; b < end; b++) {
       const r = await (dirStub(deps.env, b) as unknown as { dirSum(b: number): Promise<DirAnswer<DirSum>> }).dirSum(b);
@@ -899,8 +905,9 @@ async function handleMigrationVerify(url: URL, request: Request, deps: AdminDeps
       count += r.count;
       held += r.held;
       sum = (sum + BigInt(`0x${r.sum}`)) % (1n << 128n);
+      for (const k of r.kinds) if (!occupied.has(`${b}\u0000${k}`)) unoccupied.push(`${k}@${b}`);
     }
-    return deps.json({ ok: true, count, sum: sum.toString(16).padStart(32, "0"), held, next: end < n ? end : null, dirDoId: st.dirDoId, state: st.state });
+    return deps.json({ ok: true, count, sum: sum.toString(16).padStart(32, "0"), held, unoccupied, next: end < n ? end : null, dirDoId: st.dirDoId, state: st.state });
   } catch (e) {
     return deps.error(503, "directory_unavailable", `the verify could not read the ${side === "legacy" ? "legacy table" : "buckets"}: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
   }
@@ -912,13 +919,13 @@ const MIGRATION_STATUS: Record<string, number> = { bad_request: 400, directory_b
 /**
  * `POST /shards/migration`: `{ start: true, n, incarnation }` (§9.1 step 3: the lossy decision and the root's adoption
  * in state `closed`), `{ copy: true, n, incarnation, after, end?, done? }` (step 5: one call of the CLI-driven copy),
- * `{ open: true, maxRowid, keepLegacy? }` (step 7), `{ abort: true, incarnation }` ("Abort" step 2) or
+ * `{ open: true, incarnation, maxRowid, keepLegacy? }` (step 7), `{ abort: true, incarnation, n, from? }` ("Abort" steps 2–3) or
  * `{ dropLegacy: true }` (§9.2).
  */
 async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<Response> {
-  const usage = "body must be { start: true, n, incarnation }, { copy: true, n, incarnation, after, end?, done? }, { open: true, maxRowid, keepLegacy? }, { abort: true, incarnation } or { dropLegacy: true }";
+  const usage = "body must be { start: true, n, incarnation }, { copy: true, n, incarnation, after, end?, done? }, { open: true, incarnation, maxRowid, keepLegacy? }, { abort: true, incarnation, n, from? } or { dropLegacy: true }";
   const text = await readLimitedText(request, 4096);
-  type Body = { start?: unknown; copy?: unknown; open?: unknown; abort?: unknown; dropLegacy?: unknown; n?: unknown; incarnation?: unknown; after?: unknown; end?: unknown; done?: unknown; maxRowid?: unknown; keepLegacy?: unknown };
+  type Body = { start?: unknown; copy?: unknown; open?: unknown; abort?: unknown; dropLegacy?: unknown; from?: unknown; n?: unknown; incarnation?: unknown; after?: unknown; end?: unknown; done?: unknown; maxRowid?: unknown; keepLegacy?: unknown };
   let b: Body | null = null;
   try {
     b = text === null ? null : (parse(text) as Body | null);
@@ -928,14 +935,14 @@ async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<R
   const ops = b ? [b.start, b.copy, b.open, b.abort, b.dropLegacy].filter((x) => x === true).length : 0;
   if (!b || ops !== 1) return deps.error(400, "bad_request", usage);
   if (b.open === true || b.abort === true || b.dropLegacy === true) {
-    if (b.open === true && (!Number.isSafeInteger(b.maxRowid) || (b.keepLegacy !== undefined && typeof b.keepLegacy !== "boolean"))) return deps.error(400, "bad_request", usage);
-    if (b.abort === true && typeof b.incarnation !== "string") return deps.error(400, "bad_request", usage);
+    if (b.open === true && (typeof b.incarnation !== "string" || !Number.isSafeInteger(b.maxRowid) || (b.keepLegacy !== undefined && typeof b.keepLegacy !== "boolean"))) return deps.error(400, "bad_request", usage);
+    if (b.abort === true && (typeof b.incarnation !== "string" || !Number.isSafeInteger(b.n) || (b.from !== undefined && !Number.isSafeInteger(b.from)))) return deps.error(400, "bad_request", usage);
     const gm = deps.stub(REPLICATED_SOURCE);
     const what = b.open === true ? "open" : b.abort === true ? "abort" : "drop the legacy table";
     let r: OpenAnswer | Awaited<ReturnType<LegacyCatalog["abort"]>> | ReturnType<LegacyCatalog["dropLegacy"]>;
     try {
-      if (b.open === true) r = await gm.dirMigrateOpen({ maxRowid: b.maxRowid as number, ...(b.keepLegacy === true ? { keepLegacy: true } : {}) });
-      else if (b.abort === true) r = await gm.dirMigrateAbort({ incarnation: b.incarnation as string });
+      if (b.open === true) r = await gm.dirMigrateOpen({ incarnation: b.incarnation as string, maxRowid: b.maxRowid as number, ...(b.keepLegacy === true ? { keepLegacy: true } : {}) });
+      else if (b.abort === true) r = await gm.dirMigrateAbort({ incarnation: b.incarnation as string, n: b.n as number, ...(b.from !== undefined ? { from: b.from as number } : {}) });
       else r = await gm.dirDropLegacy();
     } catch (e) {
       return deps.error(503, "directory_unavailable", `global:main could not ${what}: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);

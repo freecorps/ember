@@ -49,11 +49,13 @@ export interface CatalogPage {
 /**
  * The Free CPU fallback (catalog §2, W18, D-41): R18 measured one page at N = 32 at 10.4 ms of CPU (p90 12.5 ms), above
  * Free's 10 ms, so on a Free or unknown plan a page is at most 200 rows and each source is asked for at most 16. The
- * output and cursors are the merge's (more refills, same rows). No Worker learns a Paid plan yet (R18: the plan cannot be
- * read with the CLI's token), so every bucketed page takes it; `buckets` pages only.
+ * output and cursors are the merge's (more refills, same rows). The plan cannot be read with the CLI's token (R18): a
+ * Worker learns a Paid plan only from `EMBER_WORKERS_PLAN = "paid"`, the plain var `ember deploy` writes from ember.json's
+ * `directory.paidPlan` on every deploy (absent or anything else: Free); `buckets` pages only (#351, 4b2-1).
  */
 export const FREE_PAGE_MAX = 200;
 export const FREE_SOURCE_MAX = 16;
+export const WORKERS_PLAN_VAR = "EMBER_WORKERS_PLAN";
 
 const timing = (): MergeTiming => ({ sleep: (ms) => new Promise((r) => setTimeout(r, ms)), backoffMs: readerLimits.backoffMs });
 
@@ -84,13 +86,14 @@ export async function readCatalogPage(env: EmberEnv, layout: DirLayout | null, g
       return { rows: r.rows, more: r.more };
     },
   }));
-  const page = await mergePage(sources, { limit: Math.min(o.limit, FREE_PAGE_MAX), sourceMax: FREE_SOURCE_MAX, after: o.after, all: "all" in range, budget: o.budget, timing: timing() });
+  const cap = (env as unknown as Record<string, unknown>)[WORKERS_PLAN_VAR] === "paid" ? { limit: o.limit } : { limit: Math.min(o.limit, FREE_PAGE_MAX), sourceMax: FREE_SOURCE_MAX };
+  const page = await mergePage(sources, { ...cap, after: o.after, all: "all" in range, budget: o.budget, timing: timing() });
   return { shards: page.rows.map(plain), next: page.next };
 }
 
 /**
  * The legacy table alone (today's path): one kind through `shardDirectory`, every kind through `legacyPage` (which
- * takes the caller's protocol). A refusal of a retired catalog (`catalog-moved`, W5, once 4b2′'s `open` writes the
+ * takes the caller's protocol). A refusal of a moved catalog (`catalog-moved`, W5, once 4b2′'s `open` writes the
  * marker) is final, never retried.
  */
 async function legacyOnly(gm: LegacyReader, range: CatalogRange, o: { after: string | null; limit: number; budget: RpcBudget }): Promise<CatalogPage> {
@@ -100,7 +103,7 @@ async function legacyOnly(gm: LegacyReader, range: CatalogRange, o: { after: str
       try {
         return "all" in range ? await gm.legacyPage({ after: o.after, limit: o.limit, p: DIR_PROTOCOL }) : await gm.shardDirectory(range.kind, { cursor: o.after, limit: o.limit });
       } catch (e) {
-        if (/shard catalog was retired/.test(message(e))) throw new SourceRefused("catalog-moved", message(e).replace(/^ember: /, ""));
+        if (/shard catalog (moved into|was retired into) the bucketed directory/.test(message(e))) throw new SourceRefused("catalog-moved", message(e).replace(/^ember: /, ""));
         throw e;
       }
     },

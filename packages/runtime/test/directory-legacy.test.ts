@@ -126,7 +126,7 @@ describe("a global environment (no layout): the always-on items only", () => {
     expect(DIR_TEST_FLAG).toBe(true); // the define reached the modules the Worker and the DOs run
     const m = await getJson("/api/_ember/shards/migration");
     // Level 27 (slice 4b2′) adds the migration state and the legacy table's keep flag (under the flag only).
-    expect(m).toEqual({ ok: true, layout: "global", n: null, incarnation: null, root: "none", dirDoId: null, maxRowid: expect.any(Number), state: null, keepLegacy: false });
+    expect(m).toEqual({ ok: true, layout: "global", n: null, incarnation: null, root: "none", dirDoId: null, maxRowid: expect.any(Number), state: null, keepLegacy: false, moved: false });
     expect((await call("/api/_ember/shards/quarantine")).status).toBe(404);
     // Under the flag a POST is `start` or the copy, which needs its body (the shipped build answers 405: directory-inert.test.ts).
     expect((await call("/api/_ember/shards/migration", { method: "POST" })).status).toBe(400);
@@ -393,14 +393,14 @@ describe("`start` (§9.1 step 2)", () => {
 
     it("the marker is written before the root moves to `open` (no restore can be prepared while it is still closed)", async () => {
       const { legacy, calls } = openHost();
-      expect(await legacy.open({ maxRowid: 0 })).toEqual({ ok: true, lossy: false, record: REC, maxRowid: 0 });
+      expect(await legacy.open({ incarnation: REC.incarnation, maxRowid: 0 })).toEqual({ ok: true, lossy: false, record: REC, maxRowid: 0 });
       expect(calls).toEqual(["restoreBusy", "rootStart", "restoreBusy", "marker", "rootOpen"]);
     });
 
     it("a root that holds another layout, or none, refuses before the marker", async () => {
       for (const record of [null, { ...REC, incarnation: "other" }, { ...REC, n: N * 2 }]) {
         const { legacy, calls } = openHost({ record });
-        expect(await legacy.open({ maxRowid: 0 })).toMatchObject({ ok: false, code: "bad_request" });
+        expect(await legacy.open({ incarnation: REC.incarnation, maxRowid: 0 })).toMatchObject({ ok: false, code: "bad_request" });
         expect(calls).not.toContain("marker");
         expect(calls).not.toContain("rootOpen");
       }
@@ -410,19 +410,25 @@ describe("`start` (§9.1 step 2)", () => {
       let fail = true;
       let busy = false;
       const { legacy, calls } = openHost({ busy: () => busy, rootOpen: async () => (fail ? { ok: false, code: "DirectoryMismatch", reason: "unavailable", message: "the root cannot be reached" } : { ok: true, record: REC }) });
-      expect(await legacy.open({ maxRowid: 0 })).toMatchObject({ ok: false, code: "directory_unavailable" });
+      expect(await legacy.open({ incarnation: REC.incarnation, maxRowid: 0 })).toMatchObject({ ok: false, code: "directory_unavailable" });
       expect(calls.filter((c) => c === "marker")).toHaveLength(1);
       fail = false;
       busy = true;
       calls.length = 0;
       // A stale maxRowid too: the alarm may have deleted rows since.
-      expect(await legacy.open({ maxRowid: 9 })).toEqual({ ok: true, lossy: false, record: REC, maxRowid: 9 });
+      expect(await legacy.open({ incarnation: REC.incarnation, maxRowid: 9 })).toEqual({ ok: true, lossy: false, record: REC, maxRowid: 9 });
       expect(calls).toEqual(["rootStart", "rootOpen"]);
+    });
+
+    it("another run's `open` (an incarnation the deployed secret does not name) is refused before anything (#351 m3)", async () => {
+      const { legacy, calls } = openHost();
+      expect(await legacy.open({ incarnation: "other", maxRowid: 0 })).toMatchObject({ ok: false, code: "bad_request" });
+      expect(calls).toEqual([]);
     });
 
     it("a restore in progress refuses the first `open` before the marker", async () => {
       const { legacy, calls } = openHost({ busy: () => true });
-      expect(await legacy.open({ maxRowid: 0 })).toMatchObject({ ok: false, code: "directory_busy" });
+      expect(await legacy.open({ incarnation: REC.incarnation, maxRowid: 0 })).toMatchObject({ ok: false, code: "directory_busy" });
       expect(calls).toEqual(["restoreBusy"]);
     });
   });
@@ -457,7 +463,7 @@ describe("the legacy copy (catalog §9.2), driven call by call", () => {
       let c = 0;
       host.bucket = (b) => {
         const s = real(b);
-        return { dirImport: (x) => (c++, s.dirImport(x)) };
+        return { dirImport: (x) => (c++, s.dirImport(x)), dirWipe: (x) => s.dirWipe(x) };
       };
       try {
         return await realCopy.call(this, a);
@@ -534,6 +540,7 @@ describe("the legacy copy (catalog §9.2), driven call by call", () => {
       host.bucket = (b) => {
         const s = real(b);
         return {
+          dirWipe: (x) => s.dirWipe(x),
           dirImport: async (x) => {
             if (!failed && b === second) {
               failed = true;

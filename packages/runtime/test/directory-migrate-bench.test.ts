@@ -48,7 +48,7 @@ describe.skipIf(env.RUN_LONG !== "1")("U2: migrate's copy rate and pause on loca
     expect(b).toBe(l);
     const verified = Date.now();
     const maxRowid = ((await (await call("/api/_ember/shards/migration")).json()) as { maxRowid: number }).maxRowid;
-    expect((await post({ open: true, maxRowid })).ok).toBe(true);
+    expect((await post({ open: true, incarnation: INC, maxRowid })).ok).toBe(true);
     const opened = Date.now();
     delete dirTest.layout;
     const copyS = (copied - paused) / 1000;

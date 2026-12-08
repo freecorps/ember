@@ -76,12 +76,12 @@ describe("the build without the test flag (the one that ships)", () => {
     expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ copy: true, n: 32, incarnation: "inc", after: 0 }) })).status).toBe(405);
     expect((await call("/api/_ember/shards/quarantine")).status).toBe(404);
     // Level 27 (slice 4b2′): `open`, `abort`, `dropLegacy` and the verify are not served without the flag either.
-    for (const body of [{ open: true, maxRowid: 0 }, { abort: true, incarnation: "inc" }, { dropLegacy: true }]) {
+    for (const body of [{ open: true, incarnation: "inc", maxRowid: 0 }, { abort: true, incarnation: "inc", n: 32 }, { dropLegacy: true }]) {
       expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify(body) })).status, JSON.stringify(body)).toBe(405);
     }
     expect((await call("/api/_ember/shards/migration/verify?side=legacy&after=0")).status).toBe(404);
-    expect(await gm().dirMigrateOpen({ maxRowid: 0 })).toMatchObject({ ok: false, code: "unavailable" });
-    expect(await gm().dirMigrateAbort({ incarnation: "inc" })).toMatchObject({ ok: false, code: "unavailable" });
+    expect(await gm().dirMigrateOpen({ incarnation: "inc", maxRowid: 0 })).toMatchObject({ ok: false, code: "unavailable" });
+    expect(await gm().dirMigrateAbort({ incarnation: "inc", n: 32 })).toMatchObject({ ok: false, code: "unavailable" });
     expect(await gm().dirDropLegacy()).toMatchObject({ ok: false, code: "unavailable" });
     expect(await gm().dirVerifyLegacy({ after: 0 })).toMatchObject({ ok: false, code: "unavailable" });
     expect(m).not.toHaveProperty("state");

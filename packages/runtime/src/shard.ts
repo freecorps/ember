@@ -278,7 +278,7 @@ export function runtimeSchemaAhead(stored: string | null): boolean {
 }
 
 /**
- * The retirement marker `"<n>+catalog"` (docs/design/catalog.md §9.2, W5): `global:main`'s legacy catalog was retired
+ * The W5 marker `"<n>+catalog"` (docs/design/catalog.md §9.2), written by `migrate`'s `open`: `global:main`'s legacy catalog moved
  * into the buckets. Nothing in this runtime writes it: slice 4b2′'s `open` will, once its migration has copied and
  * verified the catalog. Accepted only on `global:main` (`shard`, its stored name) with `n` ≤ RUNTIME_SCHEMA: the runtime
  * schema to upgrade from is `n`, and the suffix is kept when the tables are upgraded. null anywhere else (no marker,
@@ -1009,7 +1009,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private notApp = false;
   private appBooting: Promise<void> | null = null;
   /**
-   * `global:main` carries the retirement marker `"<n>+catalog"` (W5; written only by 4b2′'s `open`): it refuses
+   * `global:main` carries the W5 marker `"<n>+catalog"` (W5; written only by 4b2′'s `open`): it refuses
    * `shardDirectory`, `legacyPage` and `registerShard`.
    */
   private catalogMoved = false;
@@ -1152,7 +1152,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const cached = verifiedInIsolate.get(idKey) === schemaVersion;
     const rtValue = stored?.get("rt_schema") ?? null;
     const raw = rtValue === null || rtValue.trim() === "" ? null : rtValue;
-    // `global:main`'s retirement marker (W5): upgraded from its `n`, kept as a suffix.
+    // `global:main`'s W5 marker (`open`): upgraded from its `n`, kept as a suffix.
     const moved = catalogMarker(raw, stored?.get("shard"));
     this.catalogMoved = moved !== null;
     const storedRt = moved ?? raw;
@@ -1174,6 +1174,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private bornMarker(stored: Map<string, string> | null): void {
     if (this.catalogMoved || this.refused || this.runtimeAhead) return;
     if ((stored?.get("shard") ?? this.ctx.id.name) !== REPLICATED_SOURCE || !dirLayoutOf(this.env)?.born) return;
+    // A legacy table with rows is not a born environment's (a `born` secret set by hand): no marker, so nothing deletes
+    // them; `GET /shards/migration` says the environment needs `migrate` (#351 n4).
+    if (this.legacy.status().maxRowid > 0) return;
     this.setMeta("rt_schema", `${RUNTIME_SCHEMA}+catalog`);
     this.catalogMoved = true;
     // Like every marker write: the legacy deletion's alarm (a no-op here, the table never held a row) is due.
@@ -2335,7 +2338,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const data: UnavailableData = { reason: "catalog-moved" };
     throw new EmberError(
       "Unavailable",
-      `ember: ${REPLICATED_SOURCE}'s shard catalog was retired into the bucketed directory; this runtime cannot read it (deploy a runtime that reads the buckets)`,
+      `ember: ${REPLICATED_SOURCE}'s shard catalog moved into the bucketed directory (migrate's open); this runtime cannot read it (deploy a runtime that reads the buckets)`,
       data,
     );
   }
@@ -2389,6 +2392,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async dirSum(b: number): Promise<DirAnswer<DirSum & { state: DirState }>> {
     const d = this.dirFor({ kind: "bucket", b });
     return d instanceof DirBucket ? d.sum() : d;
+  }
+
+  /** Bucket RPC `dirWipe(b)` (catalog §9.1 "Abort", test flag): an aborted copy's rows dropped, once the root holds no layout. */
+  async dirWipe(b: number): Promise<DirAnswer<{ wiped: number }>> {
+    const d = this.dirFor({ kind: "bucket", b });
+    return d instanceof DirBucket ? d.wipe() : d;
   }
 
   /** Bucket RPC `dirKinds(b)` (catalog §2, V7): the (namespace, group) pairs the bucket holds. */
@@ -2469,14 +2478,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** RPC (admin `POST /shards/migration { open }`, to `global:main`; catalog §9.1 step 7). Test flag only. */
-  async dirMigrateOpen(a: { maxRowid: number; keepLegacy?: boolean }): Promise<OpenAnswer> {
+  async dirMigrateOpen(a: { incarnation: string; maxRowid: number; keepLegacy?: boolean }): Promise<OpenAnswer> {
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
     return this.legacy.open(a);
   }
 
   /** RPC (admin `POST /shards/migration { abort }`, to `global:main`; catalog §9.1 "Abort"). Test flag only. */
-  async dirMigrateAbort(a: { incarnation: string }): Promise<Awaited<ReturnType<LegacyCatalog["abort"]>>> {
+  async dirMigrateAbort(a: { incarnation: string; n: number; from?: number }): Promise<Awaited<ReturnType<LegacyCatalog["abort"]>>> {
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
     return this.legacy.abort(a);
@@ -6273,6 +6282,7 @@ export const SHARD_ENTRY_POINTS = [
   "dirOpen",
   "dirAbort",
   "dirSum",
+  "dirWipe",
   "dirRootStatus",
   "dirStartCheck",
   "restorePrepared",
@@ -6347,7 +6357,7 @@ export const SHARD_ENTRY_POINTS = [
 /** Meta key of the replica target's owed announcement (`announcePending`): `"announce"` or `"resync"`. */
 const BCAST_PENDING = "bcast_pending";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
-export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirSum", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
+export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).
 Shard.guardAppEntryPoints(SHARD_ENTRY_POINTS.filter((n) => !(DIR_ENTRY_POINTS as readonly string[]).includes(n)));
 // Metrics off: no scope (nothing would read its counts).

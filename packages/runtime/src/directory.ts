@@ -280,6 +280,8 @@ export interface DirSum {
   count: number;
   sum: string;
   held: number;
+  /** The kinds whose `shards` group the bucket holds (the verify checks each against the root's occupancy, #351 m1). */
+  kinds: string[];
 }
 
 export class DirBucket extends DirectoryObject {
@@ -411,7 +413,8 @@ export class DirBucket extends DirectoryObject {
    */
   private async closedRefusal(acks: readonly Occupied[], a: DirLayoutArgs): Promise<DirRefusal | null> {
     let closed = acks.some((x) => x.state === "closed");
-    if (!closed && !acks.length && this.meta("dir_state") === "closed") {
+    if (closed) this.storage.transactionSync(() => this.noteState("closed"));
+    else if (!acks.length && this.meta("dir_state") === "closed") {
       closed = true;
       if (Date.now() - this.closedAt >= DIR_CLOSED_REASK_MS) {
         // At most once per second whatever the answer; one the bucket cannot read (an unreachable root, another layout,
@@ -424,9 +427,34 @@ export class DirBucket extends DirectoryObject {
         }
       }
     }
-    if (!closed) return null;
+    return closed ? this.held() : null;
+  }
+
+  /** A registration refused while closed, counted (`dir_held`). */
+  private held(): DirRefusal {
     this.storage.transactionSync(() => this.setMeta("dir_held", String(Number(this.meta("dir_held") ?? "0") + 1)));
     return refuse("DirectoryClosed", "closed", `bucket ${this.b}: the shard catalog is migrating (registrations are paused until \`ember shards directory migrate\` opens them); retry`);
+  }
+
+  /**
+   * `migrate --abort` (catalog §9.1 "Abort", #351 B1/M2): once the root holds no layout, the bucket drops everything an
+   * aborted copy wrote (its rows, counters, held groups and adopted record), so a re-run starts from empty buckets and
+   * may take another n and incarnation. Refused while the root holds a layout, or when a row came from a registration
+   * (a bucketed environment whose root lost its storage, §4.5: never this path). Idempotent.
+   */
+  async wipe(): Promise<DirAnswer<{ wiped: number }>> {
+    if (!DIR_TEST_FLAG) return refuse("DirectoryMismatch", "protocol", "this runtime's buckets take no migration abort");
+    const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs: [] }).catch(() => null);
+    if (!ans?.ok || ans.adopted) return refuse("DirectoryMismatch", "adopted", `bucket ${this.b}: the directory root ${ans?.ok ? "holds a layout" : "could not be read"}: abort the root first`);
+    if (Number(this.rows("SELECT n FROM _ember_dir_origin_counts WHERE origin = 'shard'")[0]?.n ?? 0) > 0) return refuse("DirectoryMismatch", "registered", `bucket ${this.b} holds registered shards: it is not an aborted migration's`);
+    const wiped = Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_shards")[0]?.n ?? 0);
+    this.storage.transactionSync(() => {
+      for (const t of ["_ember_dir_shards", "_ember_dir_schemas", "_ember_dir_stats", "_ember_dir_schema_counts", "_ember_dir_gen_counts", "_ember_dir_origin_counts", "_ember_dir_kinds"]) this.storage.sql.exec(`DELETE FROM ${t}`);
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'root_do_id', 'dir_held')");
+    });
+    this.occupying.clear();
+    this.closedAt = 0;
+    return { ok: true, wiped };
   }
 
   /** `count(table, key) += d`, the row deleted when it reaches 0 (the counters hold only values some row has). */
@@ -481,6 +509,8 @@ export class DirBucket extends DirectoryObject {
     if (bad) return bad;
     const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
     const kind = a.shard.slice(0, a.shard.indexOf(":"));
+    // Paced while closed (§9.1 step 3): within a second of hearing `closed`, no registration reaches the root, whatever its kind.
+    if (this.meta("dir_state") === "closed" && Date.now() - this.closedAt < DIR_CLOSED_REASK_MS) return this.held();
     const acks = await this.occupyAll(a, [kind]);
     if (!Array.isArray(acks)) return acks;
     const closed = await this.closedRefusal(acks, a);
@@ -564,7 +594,8 @@ export class DirBucket extends DirectoryObject {
   sum(): DirAnswer<DirSum & { state: DirState }> {
     const h = new DocSetHash();
     for (const r of this.storage.sql.exec("SELECT kind, key, registered_at FROM _ember_dir_shards")) h.add({ shard: `${String(r.kind)}:${String(r.key)}`, registeredAt: Number(r.registered_at) });
-    return { ok: true, count: h.count, sum: h.sum, held: Number(this.meta("dir_held") ?? "0"), state: this.meta("dir_state") === "closed" ? "closed" : "open" };
+    const kinds = this.rows("SELECT grp FROM _ember_dir_kinds WHERE ns = ? ORDER BY grp", SHARDS).map((r) => String(r.grp));
+    return { ok: true, count: h.count, sum: h.sum, held: Number(this.meta("dir_held") ?? "0"), kinds, state: this.meta("dir_state") === "closed" ? "closed" : "open" };
   }
 
   /** `dirKinds(b)` (§2, V7): the (namespace, group) pairs this bucket holds. */

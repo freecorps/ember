@@ -100,7 +100,7 @@ function fakeLegacy(rows: CatalogRow[], o: { fail?: number; retired?: boolean } 
   let fail = o.fail ?? 0;
   const answer = async (a: unknown) => {
     calls.push(a);
-    if (o.retired) throw new Error("ember: global:main's shard catalog was retired into the bucketed directory; this runtime cannot read it");
+    if (o.retired) throw new Error("ember: global:main's shard catalog moved into the bucketed directory (migrate's open); this runtime cannot read it");
     if (fail > 0 && fail--) throw new Error("injected legacy read failure");
     return { shards: rows, next: null };
   };
@@ -183,6 +183,22 @@ describe("the merge with the root (catalog §6.1)", () => {
     expect(await read({ kind }, null, 3, budget)).toEqual({ shards: want.slice(0, 3), next: want[2]!.key });
     expect(budget.spent).toBe(2);
   });
+  it("the Free CPU fallback: ≤ 200 rows a page and ≤ 16 per source; EMBER_WORKERS_PLAN=paid lifts both (#351, 4b2-1)", async () => {
+    const kind = freshKind("plan");
+    const rows = names(kind, 230, 5).map((shard, i) => ({ shard, registeredAt: 1000 + i })); // one bucket: refills of 16 on Free
+    await inBuckets(rows);
+    const page = async (e: object, budget: RpcBudget) => readCatalogPage(e as never, LAYOUT, gm() as unknown as LegacyReader, { kind }, { after: null, limit: 1000, budget });
+    const free = new RpcBudget(10_000);
+    expect((await page(env, free)).shards).toHaveLength(200);
+    for (const other of [{ ...env, EMBER_WORKERS_PLAN: "free" }, { ...env, EMBER_WORKERS_PLAN: "Paid" }]) expect((await page(other, new RpcBudget(10_000))).shards).toHaveLength(200);
+    const paid = new RpcBudget(10_000);
+    expect((await page({ ...env, EMBER_WORKERS_PLAN: "paid" }, paid)).shards).toEqual(expected(rows, false));
+    // Fewer source calls without the 16-row cap (no refills).
+    expect(paid.spent).toBeLessThan(free.spent);
+    // The file's later kinds=all reads would page through these rows: out again.
+    await runInDurableObject(bucket(5), (_i: Shard, state) => state.storage.sql.exec("DELETE FROM _ember_dir_shards WHERE kind = ?", kind));
+  });
+
 });
 
 describe("retries and the Durable Object RPC budget (catalog §6.1)", () => {
@@ -222,8 +238,8 @@ describe("retries and the Durable Object RPC budget (catalog §6.1)", () => {
     await inLegacy([{ shard: `${kind}:a`, registeredAt: 1 }]);
     await runInDurableObject(gm(), (g: Shard) => void ((g as unknown as { catalogMoved: boolean }).catalogMoved = true));
     try {
-      expect(await reason(gm().shardDirectory(kind, { limit: 10 }))).toMatchObject({ message: expect.stringMatching(/shard catalog was retired/) });
-      expect(await reason(gm().legacyPage({ limit: 10, p: DIR_PROTOCOL }))).toMatchObject({ message: expect.stringMatching(/shard catalog was retired/) });
+      expect(await reason(gm().shardDirectory(kind, { limit: 10 }))).toMatchObject({ message: expect.stringMatching(/shard catalog moved into the bucketed directory/) });
+      expect(await reason(gm().legacyPage({ limit: 10, p: DIR_PROTOCOL }))).toMatchObject({ message: expect.stringMatching(/shard catalog moved into the bucketed directory/) });
       expect(await reason(read({ kind }, null, 10, new RpcBudget(100), null))).toMatchObject({ code: "Unavailable", reason: "catalog-moved" });
     } finally {
       await runInDurableObject(gm(), (g: Shard) => void ((g as unknown as { catalogMoved: boolean }).catalogMoved = false));

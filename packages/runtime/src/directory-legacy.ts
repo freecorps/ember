@@ -18,6 +18,9 @@ import { DIRECTORY_TABLE } from "./replicated.ts";
 
 const COPY_BATCH = 25_600;
 const COPY_RPCS = 32;
+/** Buckets wiped per `abort` call (§9.1 "Abort"): ≤ 32 RPCs, like the verify's pages. */
+const ABORT_BUCKETS = 32;
+
 /** Legacy rows hashed per verify call (§9.1 step 6), and deleted per alarm turn after `open` (§9.2). */
 export const VERIFY_BATCH = 20_000;
 export const DELETE_BATCH = 10_000;
@@ -47,6 +50,7 @@ export interface LegacyHost {
   restoreTraces(): boolean;
   bucket(b: number): {
     dirImport(a: DirImportArgs): Promise<DirAnswer<{ p: number; inserted: number; existing: number }>>;
+    dirWipe(b: number): Promise<DirAnswer<{ wiped: number }>>;
   };
 }
 
@@ -229,11 +233,12 @@ export class LegacyCatalog {
    * layout secret is deployed here and the legacy table's `max(rowid)` is still the one the CLI verified (the CLI then
    * copies the tail and verifies again); then the W5 marker is written and the root moves to `open`. Idempotent.
    */
-  async open(a: { maxRowid: number; keepLegacy?: boolean }): Promise<OpenAnswer> {
+  async open(a: { incarnation: string; maxRowid: number; keepLegacy?: boolean }): Promise<OpenAnswer> {
     if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
-    if (!isRowid(a?.maxRowid) || (a.keepLegacy !== undefined && typeof a.keepLegacy !== "boolean")) return { ok: false, code: "bad_request", message: "open takes maxRowid (the verified max rowid) and an optional keepLegacy" };
+    if (!isDirIncarnation(a?.incarnation) || !isRowid(a.maxRowid) || (a.keepLegacy !== undefined && typeof a.keepLegacy !== "boolean")) return { ok: false, code: "bad_request", message: "open takes the migration's incarnation, maxRowid (the verified max rowid) and an optional keepLegacy" };
     const layout = this.host.layout();
     if (!layout) return { ok: false, code: "not_deployed", message: "ember: this Worker version carries no EMBER_DIR_LAYOUT: deploy the layout secret (migrate's step 4) before open" };
+    if (layout.incarnation !== a.incarnation) return { ok: false, code: "bad_request", message: `ember: the deployed layout is incarnation ${layout.incarnation}, not ${a.incarnation}: another run's open` };
     const busy: OpenAnswer = { ok: false, code: "directory_busy", message: "ember: a restore of global:main is in progress; retry once it is done" };
     // A re-sent `open` (the CLI crashed after it, or the root's answer was lost) finds the marker: it only moves the root
     // to `open` again (idempotent there), even once the alarm deleted rows or a restore of the open environment began.
@@ -262,14 +267,24 @@ export class LegacyCatalog {
     return { ok: true, lossy, record: opened.record, maxRowid: a.maxRowid };
   }
 
-  /** `POST /shards/migration { abort, incarnation }` (§9.1 "Abort" step 2): the root drops its `closed` record. */
-  async abort(a: { incarnation: string }): Promise<{ ok: true } | { ok: false; code: "unavailable" | "bad_request" | "directory_unavailable" | "directory_open"; message: string }> {
+  /**
+   * `POST /shards/migration { abort, incarnation, n, from? }` (§9.1 "Abort" steps 2 and 3, #351 B1/M2): the root drops its
+   * `closed` record (idempotent: a root that holds none is aborted), then buckets `from..from+31` drop what the copy
+   * wrote (`dirWipe`, refused by a bucket while the root holds a layout). `next`: the next bucket, null when done.
+   */
+  async abort(a: { incarnation: string; n: number; from?: number }): Promise<{ ok: true; next: number | null } | { ok: false; code: "unavailable" | "bad_request" | "directory_unavailable" | "directory_open"; message: string }> {
     if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
-    if (!isDirIncarnation(a?.incarnation)) return { ok: false, code: "bad_request", message: "abort takes the migration's incarnation" };
+    const from = a?.from ?? 0;
+    if (!isDirIncarnation(a?.incarnation) || !isDirBuckets(a.n) || !Number.isSafeInteger(from) || from < 0 || from >= a.n) return { ok: false, code: "bad_request", message: "abort takes the migration's incarnation, its n and an optional from (a bucket below n)" };
     if (this.host.marker().moved) return { ok: false, code: "directory_open", message: "ember: the migration is open: there is no rollback to the global layout after open" };
     const r = await this.host.rootAbort({ incarnation: a.incarnation });
     if (!r.ok) return { ok: false, code: r.reason === "open" ? "directory_open" : r.reason === "layout" ? "bad_request" : "directory_unavailable", message: `${r.code} (${r.reason}): ${r.message}` };
-    return { ok: true };
+    const end = Math.min(a.n, from + ABORT_BUCKETS);
+    for (let b = from; b < end; b++) {
+      const w = await this.host.bucket(b).dirWipe(b);
+      if (!w.ok) return { ok: false, code: "directory_unavailable", message: `bucket ${b}: ${w.code} (${w.reason}) ${w.message}` };
+    }
+    return { ok: true, next: end < a.n ? end : null };
   }
 
   /** `POST /shards/migration { dropLegacy }` (§9.2, `migrate --drop-legacy`): the batched deletion starts. */
