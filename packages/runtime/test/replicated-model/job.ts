@@ -25,10 +25,10 @@ const masked = (...faults: number[]): Case => ({ kind: "masked", faults });
  * be split; the others are packed to stay near it, about half of JOB_MS, since CI runners are slower.
  */
 const JOBS: Record<string, Case[]> = {
-  // ≈ 66 s: every core facet and F2's, the seeded bugs found in under 3 s, and F1's bug 8 (≈ 29 s).
+  // ≈ 38 s: every core facet and F2's, and the seeded bugs found in under 3 s.
   core: [
     ...["restore", "steady", "loss", "zombie", "crossing", "deploy", "switch", "fuzzy"].map(facet),
-    ...[1, 2, 4, 5, 6, 8, 9, 12, 13, 16, 18, 19, 20, 21, 23, 24, 25, 26, 1524].map(bug),
+    ...[1, 2, 4, 5, 6, 9, 12, 13, 16, 18, 19, 20, 21, 23, 24, 25, 26, 1524].map(bug),
     masked(15),
   ],
   // ≈ 50 s: F1's push facet, and the combined seeds found in it.
@@ -37,6 +37,8 @@ const JOBS: Record<string, Case[]> = {
   "push-restore": [facet("pushRestore")],
   // ≈ 43 s: m1 (push carries no lineage), found in the pushRestore facet.
   "push-lineage": [bug(27)],
+  // ≈ 29 s (54 s on a CI runner, which took core with it past JOB_MS): F1's bug 8, the push drain before the boot check.
+  "push-drain": [bug(8)],
   // ≈ 39–45 s each: one layer of a defence in depth removed, explored completely.
   "masked-14": [masked(14)],
   "masked-17": [masked(17)],

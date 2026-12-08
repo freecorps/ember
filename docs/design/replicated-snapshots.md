@@ -854,10 +854,11 @@ The search is breadth-first and hash-compacted, like `packages/auth/test/refresh
 
 | Job | Cases | Time |
 |---|---|---|
-| `core` | facets restore, steady, loss, zombie, crossing, deploy, switch, fuzzy; bugs 1, 2, 4, 5, 6, 8, 9, 12, 13, 16, 18, 19, 20, 21, 23, 24, 25, 26, 1524; masked 15 | 67 s |
+| `core` | facets restore, steady, loss, zombie, crossing, deploy, switch, fuzzy; bugs 1, 2, 4, 5, 6, 9, 12, 13, 16, 18, 19, 20, 21, 23, 24, 25, 26, 1524; masked 15 | 37 s |
 | `push` | facet push (395,679 states); bugs 1727, 2227 | 50 s |
 | `push-restore` | facet pushRestore (565,535 states) | 63 s |
 | `push-lineage` | bug 27 | 43 s |
+| `push-drain` | bug 8 (moved out of `core` after a CI run of `core` took 125 s, bug 8 alone 54 s) | 29 s |
 | `masked-14`, `masked-17`, `masked-22` | one masked seed each | 39 s, 45 s, 41 s |
 
 Ten facets, 22 seeded bugs and four masked seeds: 36 cases, each in exactly one job (`job.ts` refuses to start otherwise). Each job is a CI row `test (replicated-model, <job>)` gated on its own paths (`REPLICATED_MODEL_PATHS` in `scripts/ci-changes.mjs`: the model, the runtime's `package.json`, `replicated-publish.ts`, `replicated.ts`, `shard.ts`, the server's `replica.ts`), required through `Check`, and a row of the weekly `model-check.yml`. A job over 2 minutes fails. `bun run check` and `check:changed` run `all`.
