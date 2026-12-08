@@ -431,7 +431,7 @@ The client (slice 4c, always on):
 - **Acquire:** `UPDATE environments SET dir_op = '<operation>:<nonce>', dir_op_at = D1_NOW_MS WHERE … AND dir_op IS NULL`. It has no expiry and no fence, and the runtime never reads it.
 - **Lost answer:** when the `UPDATE` returns no row, the attempt reads the row. A `dir_op` equal to its own value means the statement committed and only its answer was lost, so the attempt adopts the lock. Anything else is refused, naming the holding operation and `dir_op_at`.
 - **Release:** `dir_op = NULL, dir_op_at = NULL WHERE dir_op = <its value>`. A lock broken meanwhile is left alone.
-- The directory operations that take it (`migrate`, `reregister`, `ack-loss`) and its `--unlock` land with their slices. `prune --previous-instance` and `reregister --secrets-only` (slice 4b3) take it too; being idempotent, a re-run of either takes over the lock an earlier run of the same operation left (`acquire(…, { rerun: true })`).
+- The directory operations that take it (`migrate`, `reregister`, `ack-loss`) and its `--unlock` land with their slices. `prune --previous-instance` and `reregister --secrets-only` (slice 4b3) take it too; being idempotent, a re-run of either takes over the lock an earlier run of the same operation left (`acquire(…, { rerun: true })`) by a compare-and-set from that holder to its own, so the earlier run's release changes nothing and its deploy is refused; no age is checked.
 
 **Deploys (`openDirectoryDeploy`, `packages/cli/src/deploy/directory.ts`; with a registry only).**
 - **Every environment.** One read of the registry row before any step. While `dir_op` is set, the deploy refuses before any upload. It takes no lock itself.

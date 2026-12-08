@@ -735,6 +735,29 @@ describe("ember shards directory reregister --secrets-only (§4.3, V6)", () => {
     expect(r.envRow().dir_op).toBeNull();
   });
 
+  it("a re-run takes over by compare-and-set to its own holder: the earlier run's release and deploy fail, one of two re-runs wins", async () => {
+    const w = await deployed();
+    const earlier = await DirectoryLock.acquire(w.exec, "chat", "prod", "reregister-secrets");
+    let rival: unknown = null;
+    // A second re-run reads the same holder and swaps first (between this re-run's read and its own swap).
+    const racing: RegistryExec = async (q, ...p) => {
+      if (rival === null && /SET dir_op = \?, dir_op_at = .* AND dir_op = \?/.test(q)) rival = await DirectoryLock.acquire(w.exec, "chat", "prod", "reregister-secrets", { rerun: true });
+      return w.exec(q, ...p);
+    };
+    await expect(DirectoryLock.acquire(racing, "chat", "prod", "reregister-secrets", { rerun: true })).rejects.toThrow(/reregister-secrets holds the directory lock/);
+    const winner = rival as DirectoryLock;
+    expect(winner.holder).not.toBe(earlier.holder);
+    expect(w.envRow().dir_op).toBe(winner.holder);
+    // The earlier run, still alive: its release changes nothing, and its deploy is refused.
+    expect(await earlier.release()).toBe(false);
+    expect(w.envRow().dir_op).toBe(winner.holder);
+    await expect(w.run({ directory: { holder: earlier.holder, bundleHash: "f".repeat(64), secretsOnly: true } })).rejects.toThrow(/the directory lock is no longer this migration's/);
+    // Another operation is still refused; the winner releases.
+    await expect(DirectoryLock.acquire(w.exec, "chat", "prod", "prune", { rerun: true })).rejects.toThrow(/reregister-secrets holds the directory lock/);
+    expect(await winner.release()).toBe(true);
+    expect(w.envRow().dir_op).toBeNull();
+  });
+
   it("a deploy is refused while it holds the lock; a crashed run's lock is taken over by its re-run", async () => {
     const w = await deployed();
     w.removeSecretByHand();

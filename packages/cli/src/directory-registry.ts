@@ -161,8 +161,10 @@ export class DirectoryLock {
    * Takes the lock with a compare-and-set on `dir_op IS NULL`. When the `UPDATE` returns no row, `dir_op` equal to this
    * attempt's own value means the statement committed and only its answer was lost (the client re-sent it): the lock is
    * this attempt's. Otherwise it is held by another operation (`DirectoryLockError`), unless `rerun` and it is held by
-   * an earlier run of the same idempotent operation (one that crashed before releasing it): this run takes it over
-   * (`prune --previous-instance`, `reregister --secrets-only`, #218 slice 4b3).
+   * an earlier run of the same idempotent operation (one that crashed before releasing it): this run takes it over with
+   * a compare-and-set from that holder to its own (`prune --previous-instance`, `reregister --secrets-only`, #218 slice
+   * 4b3). The earlier run's release then changes nothing, its deploy is refused (`openDirectoryDeploy` checks the
+   * holder), and of two concurrent re-runs one wins. No age is checked: that would be a lease (D-53).
    */
   static async acquire(exec: RegistryExec, project: string, env: string, operation: string, o: { rerun?: boolean } = {}): Promise<DirectoryLock> {
     if (!/^[a-z][a-z-]*$/.test(operation)) throw new Error(`internal: bad directory operation name ${JSON.stringify(operation)}`);
@@ -172,7 +174,14 @@ export class DirectoryLock {
     const d = await readDirectoryEnv(exec, project, env);
     if (!d) throw new DirectoryLockError(`the registry has no environment ${project}/${env}`);
     if (d.op === holder) return new DirectoryLock(exec, project, env, holder);
-    if (o.rerun && d.op?.startsWith(`${operation}:`)) return new DirectoryLock(exec, project, env, d.op);
+    if (o.rerun && d.op?.startsWith(`${operation}:`)) {
+      const [took] = await exec(`UPDATE environments SET dir_op = ?, dir_op_at = ${D1_NOW_MS} WHERE project = ? AND env = ? AND dir_op = ? RETURNING 1 AS ok`, holder, project, env, d.op);
+      if (took) return new DirectoryLock(exec, project, env, holder);
+      const again = await readDirectoryEnv(exec, project, env);
+      // The swap committed and only its answer was lost.
+      if (again?.op === holder) return new DirectoryLock(exec, project, env, holder);
+      throw new DirectoryLockError(lockedMessage(project, env, again ?? d));
+    }
     throw new DirectoryLockError(lockedMessage(project, env, d));
   }
 
