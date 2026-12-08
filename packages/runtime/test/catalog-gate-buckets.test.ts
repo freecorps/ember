@@ -240,6 +240,65 @@ describe("the in-shard attempts and the persisted failure state (X-M1, D-23)", (
     c.close();
   });
 
+  it("a socket closed while a run is in flight after a late ack loses its entries: the run's settlement commits none of them", async () => {
+    const name = fresh();
+    dirTest.attemptMs = 1_000;
+    // Attempt 1 hangs past its deadline; attempt 2 releases it, waits for its ack to land (the shard is registered while
+    // this run is still in flight), then for the test to close the socket, then fails, as does attempt 3.
+    type Late = { released?: boolean; closed?: boolean };
+    await runInDurableObject(byName(name), (i: Shard) => {
+      const real = inner(i).registerOnce.bind(inner(i));
+      const late = i as unknown as Late;
+      let calls = 0;
+      inner(i).registerOnce = async (n: string) => {
+        const k = ++calls;
+        if (k === 1) {
+          while (!late.released) await sleep(5);
+          return real(n);
+        }
+        if (k === 2) {
+          late.released = true;
+          while (!late.closed) await sleep(5);
+        }
+        throw new Error("test: the bucket cannot be reached");
+      };
+    });
+    const c = await socket(name);
+    send(c, 1, "m1");
+    for (let n = 0; (await meta(name, "dir_registered")) === null; n++) {
+      if (n > 300) throw new Error("the late ack never landed");
+      await sleep(10);
+    }
+    c.close();
+    await sleep(50);
+    expect(await runInDurableObject(byName(name), (i: Shard) => inner(i).regGate.inFlight)).toBe(true);
+    await runInDurableObject(byName(name), (i: Shard) => void ((i as unknown as Late).closed = true));
+    await settled(name);
+    await sleep(20);
+    expect(await bodies(name)).toEqual([]);
+    expect(await runInDurableObject(byName(name), (i: Shard) => inner(i).pending.length)).toBe(0);
+  });
+
+  it("a restored replica target's fresh copy stays owed while registration fails, and is asked for once it succeeds", async () => {
+    const name = fresh();
+    // The bucket cannot be reached: the boot's registration fails (the failure state starts).
+    dirTest.failRegister = 100;
+    await runInDurableObject(byName(name), (i: Shard) => inner(i).setShardName(name));
+    await settled(name);
+    // The restore's `registerInCatalog(true)`: the gate refuses, the request stays owed.
+    await runInDurableObject(byName(name), (i: Shard) => inner(i).registerInCatalog(true));
+    expect(await meta(name, "bcast_pending")).toBe("resync");
+    expect(await meta(name, "dir_registered")).toBeNull();
+    expect(await meta(name, "bcast_announced")).toBeNull(); // global:main accepted nothing
+    // A later trigger registers: the owed request goes out at once and is cleared only once global:main accepted it.
+    dirTest.failRegister = 0;
+    await endPeriod(name);
+    await runInDurableObject(byName(name), (i: Shard) => inner(i).registerInCatalog(false));
+    expect(await meta(name, "dir_registered")).not.toBeNull();
+    expect(await meta(name, "bcast_pending")).toBeNull();
+    expect(await meta(name, "bcast_announced")).toBe("1");
+  });
+
   it("an action whose mutation the gate refuses throws Unavailable: POST /api/action answers 400 with reason registration, not 503 (BB4)", async () => {
     const name = fresh();
     dirTest.failRegister = 100;
@@ -476,6 +535,10 @@ describe("one failure-state rule for every trigger (BB2), and the idle retry", (
     const name = fresh();
     dirTest.failRegister = 1000;
     expect((await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard: name })).status).toBe(503);
+    // Idle (nothing held, no job yet: no other alarm source): the alarm is the idle retry at dir_reg_due, past the period.
+    const idle = await runInDurableObject(byName(name), async (i: Shard, s) => ({ alarm: await s.storage.getAlarm(), due: Number(inner(i).getMeta("dir_reg_due")), until: Number(inner(i).getMeta("dir_reg_until")) }));
+    expect(idle.alarm).toBe(idle.due);
+    expect(idle.due).toBeGreaterThan(idle.until);
     const attempts = dirTest.registerAttempts;
     const { id } = await byName(name).enqueueJob(name, { fn: "jobs:record", args: { label: "gated" }, runAt: Date.now() + 60_000 });
     await runInDurableObject(byName(name), async (i: Shard, s) => {
@@ -487,9 +550,6 @@ describe("one failure-state rule for every trigger (BB2), and the idle retry", (
     });
     expect(await byName(name).importBegin(name, { tables: ["messages"] })).toMatchObject({ ok: false, code: "Unavailable" });
     expect(dirTest.registerAttempts).toBe(attempts);
-    // Idle (nothing held): the alarm waits for dir_reg_due, past the period.
-    const armed = await runInDurableObject(byName(name), async (i: Shard, s) => ({ alarm: await s.storage.getAlarm(), due: Number(inner(i).getMeta("dir_reg_due")) }));
-    expect(armed.alarm).not.toBeNull();
     dirTest.failRegister = 0;
     await runInDurableObject(byName(name), (i: Shard) => {
       inner(i).setMeta("dir_reg_due", String(Date.now() - 1));

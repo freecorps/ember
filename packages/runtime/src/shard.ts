@@ -1041,6 +1041,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private bcastDraining: Promise<void> | null = null;
   /** The catalog registration (replicated.ts) of this object instance, once started. */
   private registering: Promise<void> | null = null;
+  /** The replica target's announcement in flight (`announcePending`, catalog §8). */
+  private announcing: Promise<void> | null = null;
   /** The `buckets` layout's registration gate (catalog §5; test flag only) and the persisted layout, read once. */
   private regGateMemo: RegistrationGate | undefined;
   private dirLayoutMemo: DirLayoutRecord | null | undefined;
@@ -1802,6 +1804,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       return;
     }
     if (this.registrationDue()) this.ctx.waitUntil(this.registerInCatalog(false).catch((e: unknown) => console.error(`ember: shard catalog: ${this.shardName} boot registration failed`, e)));
+    else if (DIR_TEST_FLAG && this.getMeta(BCAST_PENDING) !== null) this.ctx.waitUntil(this.announcePending(this.shardName));
   }
 
   /**
@@ -1928,6 +1931,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   private async registerInBuckets(name: string, resync: boolean): Promise<void> {
+    // A restored replica target's fresh copy is owed until `global:main` accepted the request (persisted before any
+    // await: a registration that fails, or an eviction, keeps it for the next registration or boot).
+    if (resync) this.setMeta(BCAST_PENDING, "resync");
     if (this.gatedOnCatalog()) {
       if (!(await this.regGate.run().catch(() => ({ ok: false }))).ok) return;
     } else if (!resync || this.registrationDue()) {
@@ -1936,12 +1942,33 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         .finally(() => (this.registering = null));
       await this.registering;
     }
-    if (!resync) return;
-    try {
-      await (singletonStub(this.env, "global", this.cfg.schema.manifest) as unknown as Shard).registerShard(name, { resync: true });
-    } catch (e) {
-      console.error(`ember: shard catalog: ${name} could not ask ${REPLICATED_SOURCE} for a fresh copy (retried hourly)`, e);
-    }
+    if (!this.gatedOnCatalog()) await this.announcePending(name);
+  }
+
+  /**
+   * The replica target's announcement owed to `global:main` (catalog §8; `global:main.registerShard`, which creates
+   * the target, until slice 5b's `announceTarget`), in the `buckets` layout: `"announce"` after a direct bucket ack of
+   * a receiving kind (slice 2's dual write created the target; a forward through `global:main` still does), `"resync"`
+   * after the shard's own restore. Cleared only once `global:main` accepted it; boot and the maintenance tick retry
+   * it. Never awaited by a gated write.
+   */
+  private announcePending(name: string): Promise<void> {
+    const pending = this.getMeta(BCAST_PENDING);
+    if (pending === null || this.gatedOnCatalog()) return Promise.resolve();
+    return (this.announcing ??= (async () => {
+      try {
+        const registeredAt = Number(this.getMeta("dir_registered"));
+        const gm = singletonStub(this.env, "global", this.cfg.schema.manifest) as unknown as Shard;
+        await gm.registerShard(name, pending === "resync" ? { resync: true } : { dir: { registeredAt } });
+        // A restore that asked for a fresh copy meanwhile keeps its request.
+        if (this.getMeta(BCAST_PENDING) === pending) this.deleteMeta(BCAST_PENDING);
+        this.setMeta("bcast_announced", "1");
+      } catch (e) {
+        console.error(`ember: shard catalog: ${name} could not ${pending === "resync" ? "ask" : "announce itself to"} ${REPLICATED_SOURCE}${pending === "resync" ? " for a fresh copy" : ""} (retried at boot and hourly)`, e);
+      } finally {
+        this.announcing = null;
+      }
+    })());
   }
 
   /** The layout this shard knows (catalog §5): the persisted `dir_layout` from an ack, else the secret. Test flag only. */
@@ -1970,12 +1997,28 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const b = bucketOf(name, rec.n);
       const gen = this.getMeta("dir_gen");
       const r = await (dirStub(this.env, b) as unknown as Shard).dirRegister({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard: name, ...(gen !== null ? { gen: Number(gen) } : {}) });
-      if (r.ok) return this.persistDirAck(r);
+      if (r.ok) {
+        this.persistDirAck(r);
+        // The target a receiving kind's first registration created in `global:main` (catalog §8): owed, sent in the
+        // background, never on the gate's path.
+        if (this.getMeta(BCAST_PENDING) === null && this.getMeta("bcast_announced") === null && kindReceivesReplicated(this.cfg.schema.manifest, shardKindOf(name))) {
+          this.setMeta(BCAST_PENDING, "announce");
+        }
+        if (this.getMeta(BCAST_PENDING) !== null) this.ctx.waitUntil(this.announcePending(name));
+        return;
+      }
       if (r.code !== "DirectoryMismatch") throw new Error(`bucket ${b} refused ${name}: ${r.code} (${r.reason}) ${r.message}`);
       console.warn(`ember: shard catalog: bucket ${b} refused ${name} (${r.reason}): ${r.message}; ${REPLICATED_SOURCE} forwards it`);
     }
     const ack = await (singletonStub(this.env, "global", this.cfg.schema.manifest) as unknown as Shard).registerShard(name);
-    if (ack.dir) return this.persistDirAck(ack.dir);
+    if (ack.dir) {
+      // The forward created the target in the same call (§8).
+      this.persistDirAck(ack.dir);
+      if (this.getMeta(BCAST_PENDING) === "announce") this.deleteMeta(BCAST_PENDING);
+      this.setMeta("bcast_announced", "1");
+      if (this.getMeta(BCAST_PENDING) !== null) this.ctx.waitUntil(this.announcePending(name));
+      return;
+    }
     this.setMeta("catalog_registered", String(Date.now()));
     // A `global`-mode ack opens the gate only while `dir_legacy` is below `retired` (§5): otherwise it did not register.
     if (this.gatedOnCatalog()) throw new Error(`${REPLICATED_SOURCE} answered in \`global\` mode, but ${name} knows the catalog is retired`);
@@ -2094,11 +2137,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * A socket closed by the client while the gate holds its mutations (catalog §5 step 3): its held entries leave
-   * `pending`, and it is cut when it lost at least one. Sockets that held nothing are left as today.
+   * `pending`, and it is cut when it lost at least one. Sockets that held nothing are left as today. Decided by the
+   * socket's own hold and the gate's run, never by the registration alone: an ack that arrives after its attempt's
+   * deadline registers the shard while the next run is still in flight, and that run's settlement would otherwise
+   * commit the closed socket's held entries.
    */
   private dropHeld(ws: WebSocket, sid: string): void {
-    this.holders.delete(ws);
-    if (!this.pending.length || !this.bucketLayout() || !this.gatedOnCatalog()) return;
+    const held = this.holders.delete(ws);
+    if (!this.pending.length || !this.bucketLayout() || (!held && !this.regGate.inFlight && !this.gatedOnCatalog())) return;
     const before = this.pending.length;
     this.pending = this.pending.filter((p) => p.origin?.sid !== sid);
     if (this.pending.length < before) this.cut.add(ws);
@@ -4490,6 +4536,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
     }
     if (this.shardName && !this.isReplicatedSource && this.registrationDue()) await this.registerInCatalog(false);
+    else if (DIR_TEST_FLAG && this.shardName && !this.isReplicatedSource && this.getMeta(BCAST_PENDING) !== null) await this.announcePending(this.shardName);
   }
 
   /**
@@ -6200,6 +6247,8 @@ export const SHARD_ENTRY_POINTS = [
   "fileOrphansDone",
   "fileDelete",
 ] as const satisfies readonly (keyof Shard)[];
+/** Meta key of the replica target's owed announcement (`announcePending`): `"announce"` or `"resync"`. */
+const BCAST_PENDING = "bcast_pending";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
 export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirPage", "dirGet", "dirKinds", "dirOccupy", "dirOccupancy", "adopt", "dirRootStatus", "dirLegacy", "dirStartCheck", "restorePrepared"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).
