@@ -452,6 +452,16 @@ describe("the registration gate (catalog §5, §9.6): t.directory.failRegistrati
     expect(await t.query(napi.notes.list, {}, { shard: "org:d" })).toEqual(["one"]);
   });
 
+  it("buckets: `await using` ends with a mutation still held: it rejects as closed instead of waiting on a period nothing ends (CodeRabbit review 6238166411)", async () => {
+    const t = buckets({ schema: plain, modules: { notes } });
+    t.directory.failRegistration(1);
+    const held = t.mutation(napi.notes.add, { body: "held" }, { shard: "org:g" });
+    const outcome = held.then(() => "committed", (e: Error) => e.message);
+    const disposed = t[Symbol.asyncDispose]().then(() => "disposed");
+    expect(await Promise.race([disposed, new Promise((r) => setTimeout(() => r("still waiting"), 200))])).toBe("disposed");
+    expect(await outcome).toMatch(/harness is closed/);
+  });
+
   it("buckets: a released mutation counts in its own call's usage, and the jobs it schedules run in the same advance (CodeRabbit r4838031087, r4838031110)", async () => {
     const t = buckets({ schema: plain, modules: { notes } });
     t.directory.failRegistration(1);

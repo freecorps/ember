@@ -202,7 +202,8 @@ export interface EmberTest {
      * end of its backoff period. The harness runs today's `global` layout: only a `.e2ee()` schema's shards are gated,
      * and the mutation fails with `Unavailable` (Z12). Under the bucketed layout (this repository's own tests only,
      * through an internal module), `t.mutation` stays pending (held, as a client's mutation is held and resent) until
-     * `t.advance` reaches the end of the period (1 s, doubling up to 60 s) and the attempt there succeeds, then commits
+     * `t.advance` reaches the end of the period (1 s, doubling up to 60 s; with `options.clock`, `t.runScheduled` or the
+     * shard's next call once that clock passed it) and the attempt there succeeds, then commits
      * in call order; an action's `ctx.runMutation` throws `Unavailable` with `data: { reason: "registration",
      * retryAfterMs }`; a scheduled mutation waits 30 s.
      */
@@ -427,12 +428,16 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         .map(({ shard: _s, ...job }) => structuredClone(job)),
   });
 
+  /** Held mutations wait on a period nothing ends once the harness closes: each rejects. */
+  const rejectHeld = () => {
+    for (const q of held.values()) for (const h of q) h.reject(new Error("emberTest: this harness is closed (t.close())"));
+    held.clear();
+  };
   const close = () => {
     if (closed) return;
     closed = true;
     jobs.length = 0;
-    for (const q of held.values()) for (const h of q) h.reject(new Error("emberTest: this harness is closed (t.close())"));
-    held.clear();
+    rejectHeld();
     for (const d of drivers.values()) {
       try {
         d.close();
@@ -900,6 +905,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       close,
       [Symbol.dispose]: close,
       async [Symbol.asyncDispose]() {
+        // A held mutation is in flight until a period's end releases it, which no call will reach any more: rejected
+        // first, so the wait below ends.
+        rejectHeld();
         while (inFlight.size) await Promise.allSettled([...inFlight]);
         close();
       },
