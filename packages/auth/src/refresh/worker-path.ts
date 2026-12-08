@@ -5,12 +5,15 @@
  * fall back, and the transport (`x-ember-grant` in, `set-auth-grant` out). Every failure is the DO path, never a
  * refusal (§3.6). Light: WebCrypto and `jose` (the minter), no Better Auth.
  */
+import { ColoTier, defaultColoCache, type ColoCache } from "./colo.ts";
+import { authCookiesOf, chunkedCookie, decodeSessionData, expires, MAX_GRANT_COOKIE, parseCookies, reissueSessionData, serializeCookie, sessionDataDigest, signedCookie, type AuthCookies } from "./cookie.ts";
 import type { AuthFeedPage, AuthFeedSpill } from "./feed.ts";
 import { hash16, openGrant, signGrant, type GrantPayload } from "./grant.ts";
 import type { AuthSigningKey } from "./keys.ts";
 import { mintJwt, SigningKeyImports, type ImportedSigningKey } from "./mint.ts";
 import type { AuthRefreshStaticSettings } from "../settings.ts";
 import {
+  b64url,
   bearerToken,
   emptyRefreshStats,
   DRIFT_HEADER,
@@ -20,11 +23,14 @@ import {
   fromB64url,
   GRANT_HEADER,
   hashRowKey,
+  kcOf,
+  MAX_PAGES,
   PAGE_SIZE,
   pageMacInput,
   pageOf,
   REFRESH_HEADER,
   RESET_HEADER,
+  resetKcOf,
   ROW_BYTES,
   SET_GRANT_HEADER,
   SKEW_MS,
@@ -60,6 +66,10 @@ export interface RefreshPathOptions {
   turnFraction?: (sid: string) => number;
   /** Admission's hold, real time (tests; default 10 s + U[0, 5) s). */
   hold?: { ms: number; jitterMs: number };
+  /** The colo cache (§3.4; default `caches.default` when the runtime has the Cache API). Null: no colo tier. */
+  cache?: () => ColoCache | null;
+  /** The Auth DO the colo keys name (`sharedRefreshPath` passes `<binding>/<instance name>`). */
+  instance?: string;
 }
 
 /** Per tier (§3.6), and a cold request's whole wait (D-b11). */
@@ -81,7 +91,11 @@ type Copy = { n: number; closed: boolean; at: number; rows: Uint8Array };
 type Coverage = "missing" | "clean" | "exact" | "spill";
 type FeedKeys = { kid: string; kg: CryptoKey; kc: CryptoKey; kf: CryptoKey };
 type Key = { imp: ImportedSigningKey; ep: string; seq: number; at: number; p0: number; fetchedAt: number; hk: Uint8Array; hkx: Uint8Array };
-type Fallback = { reason: RefreshFallbackReason; sid?: string; prev?: string };
+type Fallback = { reason: RefreshFallbackReason; sid?: string };
+/** What a `/token` request carried (check 1): its session token and transport, and whether it sent a grant itself. */
+type Carried = { token: string | null; kind: "bearer" | "cookie" | null; grant: boolean };
+type Filter = { ep: string; kid: string; from: number; to: number; bits: Uint8Array };
+const NO_COOKIES = new Map<string, string>();
 
 const utf8 = new TextEncoder();
 
@@ -164,7 +178,7 @@ export class RefreshPath {
   P: Snapshot | null = null;
   readonly pages = new Map<number, Copy>();
   /** Bound to the epoch and grant kid it was fetched under: `#cover` uses it only for a P of the same. */
-  filter: { ep: string; kid: string; from: number; to: number; bits: Uint8Array } | null = null;
+  filter: Filter | null = null;
   /** `A/2 + j` for the current P (§3.4). */
   #threshold = 0;
   /** The DO refused the mode (`RefreshDisabled`) at this Worker time. */
@@ -189,6 +203,10 @@ export class RefreshPath {
   readonly #q2: object[] = [];
   readonly #recent = new Map<string, number>();
   readonly #logged = new Set<string>();
+  /** The colo tier for the static issuer (§3.4), set by the first `/token` that knows it; null: no Cache API. */
+  #colo: ColoTier | null = null;
+  #coloIssuer: string | null = null;
+  #cookies: { issuer: string; c: AuthCookies } | null = null;
 
   constructor(o: RefreshPathOptions) {
     this.#o = o;
@@ -205,10 +223,11 @@ export class RefreshPath {
   async send(request: Request, env: Record<string, unknown>, ctx: WaitUntil | undefined, plan: unknown): Promise<Response> {
     const path = new URL(request.url).pathname;
     const route = path.startsWith(this.#o.basePath) ? path.slice(this.#o.basePath.length) : path;
-    if (request.method !== "GET" || route !== "/token") return this.answer(await this.#o.stub(env).handle(request, plan, { refresh: false }));
+    if (request.method !== "GET" || route !== "/token") return this.answer(await this.#o.stub(env).handle(request, plan, { refresh: false }), request, env);
     let fb: Fallback;
+    const carried: Carried = { token: null, kind: null, grant: request.headers.has(GRANT_HEADER) };
     try {
-      const r = await this.#refresh(request, env, ctx);
+      const r = await this.#refresh(request, env, ctx, carried);
       if (r instanceof Response) {
         this.stats.refreshes++;
         return r;
@@ -221,23 +240,117 @@ export class RefreshPath {
     this.stats.refreshFallbacks[fb.reason]++;
     const prev = request.headers.get(GRANT_HEADER);
     const opts = { refresh: true, ...(prev && prev !== "none" && prev.length <= 8192 ? { prev } : {}) };
-    return this.#admit(fb.sid, async () => this.answer(await this.#o.stub(env).handle(request, plan, opts)));
+    return this.#admit(fb.sid, async () => this.answer(await this.#o.stub(env).handle(request, plan, opts), request, env, carried));
   }
 
-  /** A DO answer for the client: the internal headers stripped, the grant moved to `set-auth-grant` (§2.4, §5.1). */
-  answer(r: Response): Response {
+  /**
+   * A DO answer for the client (§2.4, §5.1): the internal headers stripped, the grant moved to `set-auth-grant`, and for
+   * the cookie transport (b7) to the grant cookie, which goes whenever the answer expires the session cookie; a reset
+   * deletes the caller's colo grant, and a grant for a request that sent none is put there (b6).
+   */
+  async answer(r: Response, request?: Request, env: Record<string, unknown> = {}, carried?: Carried): Promise<Response> {
     const headers = new Headers(r.headers);
     const grant = headers.get(REFRESH_HEADER);
     const reset = headers.has(RESET_HEADER);
+    const resetKc = resetKcOf(headers.get(RESET_HEADER));
     if (headers.has(DRIFT_HEADER)) this.stats.claimsDrift++;
     for (const h of [REFRESH_HEADER, RESET_HEADER, DRIFT_HEADER, SET_GRANT_HEADER]) headers.delete(h);
     if (reset) headers.set(SET_GRANT_HEADER, "");
     else if (grant) headers.set(SET_GRANT_HEADER, grant);
+    const issuer = request ? this.#o.issuer(env) : null;
+    if (!request || !issuer) return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
+    const ck = this.#cookiesFor(issuer);
+    // The request's token and transport, read only when an answer needs them (outside `/token`, or before check 1 set them).
+    const who = async (): Promise<Carried> => (carried?.kind ? carried : { ...(await this.#carried(request, env, ck)), grant: carried?.grant ?? true });
+    if (ck && (reset || expires(headers.getSetCookie(), ck.sessionToken.name))) headers.append("set-cookie", serializeCookie(ck.grant.name, "", { ...ck.grant.attributes, maxAge: 0 }));
+    else if (ck && grant && (await who()).kind === "cookie") this.#grantCookie(headers, ck, grant, undefined, await this.#forgets(request, env, ck, headers));
+    const tier = this.#tierFor(issuer, request);
+    // A reset deletes the caller's colo grant whatever the route and whether or not this isolate holds a key (§5.1):
+    // the DO names it (`Kc(token)` in the reset header; an older DO's `"1"` needs the key). A delete that fails or
+    // times out leaves the entry: this isolate then refuses it until the snapshot must cover the write (A + S), and
+    // other isolates within that bound may still mint from it (b6-22).
+    if (tier && reset) {
+      const feed = this.feed;
+      const token = resetKc ? null : (await who()).token;
+      const kc = resetKc ?? (feed && token ? await kcOf(feed.kc, token) : null);
+      if (kc && !(await tier.delete(tier.grantKey(kc)))) this.#refuseColoGrant(kc);
+    }
+    // A grant goes to the colo cache only from a `/token` answer to a request that sent none (an older SDK, a jar
+    // that drops the grant cookie).
+    const feed = this.feed;
+    if (tier && feed && !reset && grant && carried && !carried.grant) {
+      const c = await who();
+      const g = c.token ? (await openGrant(grant, (k) => (k === feed.kid ? feed.kg : null)))?.payload : null;
+      if (g) await tier.put(tier.grantKey(await kcOf(feed.kc, c.token!)), grant, Math.min(g.conf + this.#o.settings.reconfirmAfterMs, g.exp) - this.#now());
+    }
     return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
   }
 
+  /** The cookies Better Auth names for this app (b7), or null without the static `cookie` settings. */
+  #cookiesFor(issuer: string): AuthCookies | null {
+    const s = this.#o.settings;
+    if (!s.cookie) return null;
+    if (this.#cookies?.issuer !== issuer) this.#cookies = { issuer, c: authCookiesOf(s.cookie, { prefix: this.#o.project, issuer, basePath: this.#o.basePath, cookieCacheMaxAge: s.cookieCache?.maxAge }) };
+    return this.#cookies.c;
+  }
+
+  /**
+   * The colo tier for `issuer`, or null without a cache, and for a request served on `*.workers.dev`, where
+   * `caches.default` exists but stores nothing (b6-6 and its key wait would cost a DO call and save none).
+   */
+  #tierFor(issuer: string, request: Request): ColoTier | null {
+    if (new URL(request.url).hostname.endsWith(".workers.dev")) return null;
+    if (this.#coloIssuer !== issuer) {
+      this.#coloIssuer = issuer;
+      const cache = (this.#o.cache ?? defaultColoCache)();
+      this.#colo = cache ? new ColoTier(cache, { issuer, instance: `${this.#o.project}/${this.#o.instance ?? "auth"}` }) : null;
+    }
+    return this.#colo;
+  }
+
+  /** The session token and transport of a request outside `/token` (a reset, a grant, an expired session cookie). */
+  async #carried(request: Request, env: Record<string, unknown>, ck: AuthCookies | null): Promise<Carried> {
+    const s = this.#o.settings;
+    const secret = this.#o.secret(env);
+    const bearer = await bearerToken(request, { secret, requireSignature: s.requireSignature });
+    if (bearer !== "none") return { token: bearer.token, kind: "bearer", grant: true };
+    const t = ck ? await signedCookie(parseCookies(request.headers.get("cookie") ?? ""), ck.sessionToken.name, secret) : null;
+    return { token: t, kind: t ? "cookie" : null, grant: true };
+  }
+
+  /**
+   * `Set-Cookie: <prefix>.session_grant` (§2.4): `Max-Age` up to the session's expiry; none past 3,800 bytes. For a
+   * session that is not remembered (`forget`), a browser-session cookie with no `Max-Age`, as Better Auth sets its
+   * session cookie then: the grant carries the user's claims and must not outlive the browser either (b6-16).
+   */
+  #grantCookie(headers: Headers, ck: AuthCookies, grant: string, exp: number | undefined, forget: boolean): void {
+    if (grant.length > MAX_GRANT_COOKIE) return;
+    const at = exp ?? grantExp(grant);
+    if (at === null) return;
+    headers.append("set-cookie", serializeCookie(ck.grant.name, grant, forget ? ck.grant.attributes : { ...ck.grant.attributes, maxAge: Math.max(0, Math.floor((at - this.#now()) / 1000)) }));
+  }
+
+  /**
+   * Whether the session is not remembered: the answer sets `dont_remember` (a sign-in with `rememberMe: false`), or it
+   * does not expire it and the request carries a valid one.
+   */
+  async #forgets(request: Request, env: Record<string, unknown>, ck: AuthCookies, answer?: Headers): Promise<boolean> {
+    const set = answer?.getSetCookie().filter((c) => c.startsWith(`${ck.dontRemember.name}=`)) ?? [];
+    if (set.length) return !expires(set, ck.dontRemember.name);
+    return !!(await signedCookie(parseCookies(request.headers.get("cookie") ?? ""), ck.dontRemember.name, this.#o.secret(env)));
+  }
+
+  /** A colo grant whose delete failed, refused by this isolate until the snapshot must cover the write (b6-22). */
+  #refuseColoGrant(kc: string): void {
+    const now = this.#now();
+    for (const [k, until] of this.#refusedColo) if (until <= now) this.#refusedColo.delete(k);
+    if (this.#refusedColo.size < 10_000) this.#refusedColo.set(kc, now + this.#A + SKEW_MS);
+  }
+
+  readonly #refusedColo = new Map<string, number>();
+
   /** §2.3's checks in order; a `Response` when the Worker mints. */
-  async #refresh(request: Request, env: Record<string, unknown>, ctx: WaitUntil | undefined): Promise<Response | Fallback> {
+  async #refresh(request: Request, env: Record<string, unknown>, ctx: WaitUntil | undefined, carried: Carried): Promise<Response | Fallback> {
     const s = this.#o.settings;
     const S = SKEW_MS;
     const header = request.headers.get(GRANT_HEADER);
@@ -253,34 +366,79 @@ export class RefreshPath {
       return { reason: "api-key" };
     }
     if (s.apiKeyHeaders.some((h) => request.headers.has(h))) return { reason: "api-key" };
-    const bearer = await bearerToken(request, { secret: this.#o.secret(env), requireSignature: s.requireSignature });
-    // A session cookie alone is b7's (cookie requests); a bearer the session read refuses uses no session at all.
-    if (bearer === "none" || bearer.token === null) return { reason: "no-token" };
-    // 2. Grant.
-    if (!header) return { reason: "no-grant" };
+    const secret = this.#o.secret(env);
+    const bearer = await bearerToken(request, { secret, requireSignature: s.requireSignature });
+    // A bearer the session read refuses uses no session at all, whatever cookies the request carries (b5-2).
+    if (bearer !== "none" && bearer.token === null) return { reason: "no-token" };
+    const ck = this.#cookiesFor(issuer);
+    const jar = ck && request.headers.has("cookie") ? parseCookies(request.headers.get("cookie")!) : NO_COOKIES;
+    // A bearer that verifies makes a bearer request whatever cookies it carries (D-b18); else the session cookie under
+    // its exact name, read as better-call's `getSignedCookie` reads it (b7).
+    const token = bearer !== "none" ? bearer.token! : ck ? await signedCookie(jar, ck.sessionToken.name, secret) : null;
+    if (!token) return { reason: "no-token" };
+    const kind = bearer !== "none" ? "bearer" : "cookie";
+    carried.token = token;
+    carried.kind = kind;
+    const cookieGrant = kind === "cookie" && ck ? (jar.get(ck.grant.name) ?? null) : null;
+    carried.grant ||= cookieGrant !== null;
+    // `session_data` (§2.4, b7): a cookie request's, or one a bearer request carries next to the session cookie. Not
+    // for a session that is not remembered: the DO path sets none on `/token` then (`dont_remember`, b6-n).
+    const cc = s.cookieCache;
+    const forget = !!ck && !!(await signedCookie(jar, ck.dontRemember.name, secret));
+    let sd: string | null = null;
+    if (cc && ck && (kind === "cookie" || jar.has(ck.sessionToken.name)) && !forget) {
+      sd = chunkedCookie(jar, ck.sessionData.name);
+      if (!sd) return { reason: "cookie-cache-missing" };
+      if (cc.version === null) {
+        if (kind === "cookie") return { reason: "cookie-cache" };
+        sd = null;
+      }
+    }
+    // 2. Grant: the header, the grant cookie, else the colo grant `Kc(token)`, which needs the key (below).
+    const tier = this.#tierFor(issuer, request);
+    const sent = header ?? cookieGrant;
+    if (!sent && !tier) return { reason: "no-grant" };
     // Cold isolate (D-b11): checks 1–2 ran first; now the key, whose answer is a snapshot by itself.
     // A grant under a kid the isolate does not know refetches the key too (§4.2), at most once per A/2 (anyone can
     // send one), and so does a key fetch that left no usable key.
     const deadline = Date.now() + COLD_WAIT_MS;
-    // Only a header of the grant's shape names a kid: anything else is `bad-grant` below, with no key fetch.
-    const kid = GRANT_SHAPE.exec(header)?.[1] ?? null;
+    // Only a grant of the grant's shape names a kid: anything else is `bad-grant` below, with no key fetch.
+    const kid = sent ? (GRANT_SHAPE.exec(sent)?.[1] ?? null) : null;
     const t0 = this.#now();
     const strange = !!this.feed && kid !== null && kid !== this.feed.kid && t0 - this.#unknownKidAt >= this.#A / 2;
     if (strange || ((!this.feed || this.keyNoPage) && this.#keyFetchable())) {
       if (strange) this.#unknownKidAt = t0;
-      await this.#ensure(() => !!this.feed && kid === this.feed.kid && !this.keyNoPage, this.#keyFlight, () => this.#fetchKey(env), deadline);
+      await this.#ensure(() => !!this.feed && (kid === null || kid === this.feed.kid) && !this.keyNoPage, this.#keyFlight, () => this.#fetchKey(env), deadline);
     }
     if (this.#disabled()) return { reason: "do-disabled" };
     const feed = this.feed;
     // No key, or one without a page (a pre-feed DO, an unreadable feed: §4.1): a keyless request, the DO path.
-    if (!feed || this.keyNoPage) return { reason: "no-key" };
+    if (!feed || this.keyNoPage) return { reason: sent ? "no-key" : "no-grant" };
+    let fromColo = false;
+    let text = sent;
+    if (!text) {
+      // A colo entry that does not open (another app's, planted, an old grant key) is ignored: the tier is skipped.
+      const kc = await kcOf(feed.kc, token);
+      const refused = this.#refusedColo.get(kc);
+      text = refused !== undefined && refused > this.#now() ? null : await tier!.text(tier!.grantKey(kc));
+      if (!text || !(await openGrant(text, (k) => (k === feed.kid ? feed.kg : null)))) return { reason: "no-grant" };
+      fromColo = true;
+    }
     // 3. MAC.
-    const opened = await openGrant(header, (k) => (k === feed.kid ? feed.kg : null));
+    const opened = await openGrant(text, (k) => (k === feed.kid ? feed.kg : null));
     if (!opened) return { reason: "bad-grant" };
     const g = opened.payload;
     // 4. Binding.
-    if (g.th !== (await hash16(bearer.token))) return { reason: "token-mismatch" };
+    if (g.th !== (await hash16(token))) return { reason: "token-mismatch" };
     const fb = (reason: RefreshFallbackReason): Fallback => ({ reason, sid: g.sid });
+    // The `session_data` this answer re-issues: its content must be what the DO set with this grant (`cd`). A cookie
+    // request's that does not match takes the DO path (`cookie-cache`, class 2); a bearer request's is left alone.
+    let reissue: Awaited<ReturnType<typeof decodeSessionData>> = null;
+    if (sd && cc) {
+      const d = await decodeSessionData(sd, { strategy: cc.strategy, secret, version: cc.version!, now: this.#now() });
+      if (d && g.cd && (await sessionDataDigest(d)) === g.cd) reissue = d;
+      else if (kind === "cookie") return { reason: "cookie-cache" };
+    }
     // 5–6. Session time, reconfirmation.
     let now = this.#now();
     if (!(g.exp > now + S)) return fb("expired");
@@ -381,7 +539,14 @@ export class RefreshPath {
     const jwt = await mintJwt(key, { p: g.p, sub: g.sub, iat, ttl: s.jwtTtlS, issuer });
     const next: GrantPayload = { ...g, seq: E.head, at: E.at, iat };
     const grant = await signGrant(feed.kg, feed.kid, next);
-    return new Response(JSON.stringify({ token: jwt }), { status: 200, headers: { "content-type": "application/json", [SET_GRANT_HEADER]: grant } });
+    const headers = new Headers({ "content-type": "application/json", [SET_GRANT_HEADER]: grant });
+    // The cookie transport (b7): the grant cookie, and `session_data` re-issued with a fresh `maxAge`.
+    if (ck && kind === "cookie") this.#grantCookie(headers, ck, grant, next.exp, forget);
+    if (ck && cc && reissue) for (const c of await reissueSessionData(reissue, { strategy: cc.strategy, secret, spec: ck.sessionData, cookies: jar, now: this.#now() })) headers.append("set-cookie", c);
+    // A colo grant is put again only once its point is in the older half of the feed's retention (§2.4): it stays
+    // coverable, without a put per refresh.
+    if (fromColo && tier && now - g.at > s.feedRetentionMs / 2) await tier.put(tier.grantKey(await kcOf(feed.kc, token)), grant, Math.min(next.conf + s.reconfirmAfterMs, next.exp) - now);
+    return new Response(JSON.stringify({ token: jwt }), { status: 200, headers });
   }
 
   /**
@@ -473,7 +638,8 @@ export class RefreshPath {
     this.keyNoPage = false;
     const [hk, hkx] = await Promise.all([hashRowKey(kf, `k:${a.kid}`), hashRowKey(kf, `kx:${a.kid}`)]);
     this.key = { imp, ep: a.page.ep, seq: a.page.head, at: a.page.at, p0: a.page.at, fetchedAt: this.#now(), hk, hkx };
-    this.#adopt(a.page, page);
+    await this.#adoptFeed(env, a.page, page);
+    await this.#putPage(a.page);
     return true;
   }
 
@@ -499,20 +665,124 @@ export class RefreshPath {
     if (this.#kidChanged) await this.#fetchKey(env);
   }
 
-  /** Pages from `from` until the answer holds `page(head)` (a truncated answer only adds closed copies, §3.3). */
-  async #fetchPages(env: Record<string, unknown>, from: number, upTo: number): Promise<void> {
-    for (let n = from, i = 0; i < 64; i++) {
-      const pages = await this.#call(() => this.#o.stub(env).invalidations({ from: n }));
+  /**
+   * Pages from `from` until the answer holds `page(head)` (a truncated answer only adds closed copies, §3.3): from the
+   * colo cache first (§3.4), then the Auth DO from the first page the colo could not give, and the DO's answer is put.
+   */
+  async #fetchPages(env: Record<string, unknown>, from: number, upTo: number, enough?: () => boolean): Promise<void> {
+    let n = await this.#coloPages(from, upTo);
+    if (n === null || enough?.()) return;
+    for (let i = 0; i < 64; i++) {
+      const pages = await this.#call(() => this.#o.stub(env).invalidations({ from: n! }));
       this.stats.feedReads.do++;
       if (!Array.isArray(pages) || pages.length === 0) return;
       for (const p of pages) {
         const rows = await this.#verifyPage(p);
-        if (rows) this.#adopt(p, rows);
+        if (!rows) continue;
+        await this.#adoptFeed(env, p, rows);
+        await this.#putPage(p);
       }
       const last = pages[pages.length - 1]!;
       if (last.n >= pageOf(last.head) || last.n >= upTo) return;
       n = last.n + 1;
     }
+  }
+
+  /**
+   * The colo tier's part of a page fetch (§3.4): closed copies from `from` on, then the copy that holds its head, which
+   * ends the fetch when it is newer than P and within P's threshold (`A/2 + j`). A copy of another epoch or grant kid,
+   * one that fails its MAC, or a miss skips the tier. The page the DO must still serve, or null when none.
+   */
+  async #coloPages(from: number, upTo: number): Promise<number | null> {
+    const tier = this.#colo;
+    const P = this.P;
+    const feed = this.feed;
+    if (!tier || !P || !feed) return from;
+    let n = from;
+    /** The page of a stale head copy: the DO is read from it if the next page does not end the fetch. */
+    let stale: number | null = null;
+    for (let i = 0; n <= upTo && i < MAX_PAGES; n++, i++) {
+      const p = asPage(await tier.get(tier.pageKey(P.ep, n)));
+      if (!p || p.n !== n || p.ep !== P.ep || p.kid !== feed.kid) return stale ?? n;
+      const rows = await this.#verifyPage(p);
+      const head = n === pageOf(p.head);
+      if (!rows || (!head && !p.closed)) return stale ?? n;
+      // Only the copy that holds its head ends the fetch: a closed copy newer than P says nothing of the pages after it.
+      const fresh = head && p.at > P.at && this.#now() - p.at <= this.#threshold;
+      // A copy is adopted whenever it is newer (it is authentic); only a closed one, or a fresh head, saves a DO read.
+      await this.#adoptFeed(null, p, rows);
+      if (fresh) {
+        // A fresh head past a stale one: that page is closed now, and only the DO may have its closed copy, unless
+        // the new snapshot's floor folded it (§3.3).
+        const c = stale === null ? undefined : this.pages.get(stale);
+        if (stale !== null && stale >= pageOf(this.P!.floor) && !c?.closed) return stale;
+        this.stats.feedReads.colo++;
+        return null;
+      }
+      if (!head) this.stats.feedReads.colo++;
+      // A stale head copy: the head may have left this page without a closed copy put (a fold skips it, §3.3), so
+      // the next page is looked at once before the DO is read.
+      if (head && (stale !== null || n >= upTo)) return stale ?? n;
+      if (head) stale = n;
+    }
+    return stale ?? (n > upTo ? null : n);
+  }
+
+  /** Puts a page the DO answered into the colo cache: the open one for A, a closed one for `feedRetention` (§3.4). */
+  async #putPage(p: AuthFeedPage): Promise<void> {
+    const tier = this.#colo;
+    if (tier) await tier.put(tier.pageKey(p.ep, p.n), JSON.stringify(p), p.closed ? this.#o.settings.feedRetentionMs : this.#A);
+  }
+
+  /**
+   * Adopts a verified page; one that holds its head with a spill other than the filter the isolate holds is adopted
+   * with the matching filter fetched first (colo first), so a fold sends no grant to `feed-floor` (§3.4). Without
+   * `env` (a colo copy), or when the fetch brings none, it is adopted alone, as before: grants below the floor fill.
+   */
+  async #adoptFeed(env: Record<string, unknown> | null, p: AuthFeedPage, rows: Uint8Array): Promise<void> {
+    const f = this.filter;
+    const P = this.P;
+    let next: Filter | null = null;
+    if (p.n === pageOf(p.head) && p.spill && f && P && f.ep === P.ep && f.kid === P.kid && p.ep === P.ep && p.kid === P.kid && (f.from !== p.spill.from || f.to !== p.spill.to) && p.at > P.at) {
+      next = await this.#filterFor(env, p.ep, p.spill);
+    }
+    this.#adopt(p, rows);
+    const Q = this.P;
+    if (next && Q && Q.ep === next.ep && Q.kid === next.kid && Q.spill?.from === next.from && Q.spill.to === next.to) this.filter = next;
+  }
+
+  /**
+   * The spill filter `spill` names, verified under the current `Kf` for epoch `ep`: from the colo cache, else (with
+   * `env`) the Auth DO, whose answer is put. Null when neither gives one.
+   */
+  async #filterFor(env: Record<string, unknown> | null, ep: string, spill: { from: number; to: number }): Promise<Filter | null> {
+    const tier = this.#colo;
+    if (tier) {
+      const f = await this.#verifyFilter(await tier.get(tier.spillKey(ep, spill.from, spill.to)), ep);
+      if (f && f.from === spill.from && f.to === spill.to) {
+        this.stats.feedReads.colo++;
+        return f;
+      }
+    }
+    if (!env) return null;
+    const raw = await this.#call(() => this.#o.stub(env).invalidations({ spill: spill.to }));
+    this.stats.feedReads.do++;
+    const f = await this.#verifyFilter(raw, ep);
+    if (f && tier) await tier.put(tier.spillKey(f.ep, f.from, f.to), JSON.stringify(raw), this.#o.settings.feedRetentionMs);
+    return f;
+  }
+
+  /** A spill filter answer when it is one of epoch `ep` under the current grant kid with a valid MAC (§3.3). */
+  async #verifyFilter(v: unknown, ep: string): Promise<Filter | null> {
+    const feed = this.feed;
+    if (!feed || typeof v !== "object" || v === null || Array.isArray(v)) return null;
+    const f = v as AuthFeedSpill;
+    if (f.kid !== feed.kid || f.ep !== ep || typeof f.bits !== "string" || typeof f.mac !== "string" || !Number.isSafeInteger(f.from) || !Number.isSafeInteger(f.to)) return null;
+    const { mac, ...rest } = f;
+    const bits = fromB64url(f.bits);
+    const sig = fromB64url(mac);
+    if (!bits || !sig || bits.length !== FILTER_BYTES || !(await crypto.subtle.verify("HMAC", feed.kf, sig, spillMacInput(rest)))) return null;
+    return { ep: f.ep, kid: f.kid, from: f.from, to: f.to, bits };
   }
 
   /**
@@ -554,27 +824,27 @@ export class RefreshPath {
 
   async #fillFor(env: Record<string, unknown>, P: Snapshot, seq: number): Promise<void> {
     const top = pageOf(P.head);
+    const has = (from: number) => {
+      for (let n = from; n <= top; n++) {
+        const c = this.pages.get(n);
+        if (!c || (n < top && !c.closed)) return false;
+      }
+      return true;
+    };
     for (let n = pageOf(Math.max(seq, P.floor)); n <= top; n++) {
       const c = this.pages.get(n);
       if (!c || (n < top && !c.closed)) {
-        await this.#fetchPages(env, n, top);
+        // The closed copies from the colo cache may be all the grant needs: then no DO read.
+        await this.#fetchPages(env, n, top, () => has(n));
         break;
       }
     }
     const want = P.spill;
     const f0 = this.filter;
     if (seq < P.floor && want && !(f0 && f0.ep === P.ep && f0.kid === P.kid && f0.from === want.from && f0.to === want.to)) {
-      const f = await this.#call(() => this.#o.stub(env).invalidations({ spill: want.to }));
-      this.stats.feedReads.do++;
+      const f = await this.#filterFor(env, P.ep, want);
       // Kept only for the epoch and kid it was built under, and only while the isolate is still on that epoch (m1).
-      if (f && !Array.isArray(f) && this.feed && f.kid === this.feed.kid && f.ep === P.ep && this.P?.ep === f.ep && this.P.kid === f.kid) {
-        const { mac, ...rest } = f;
-        const bits = fromB64url(f.bits);
-        const sig = fromB64url(mac);
-        if (bits && sig && bits.length === FILTER_BYTES && (await crypto.subtle.verify("HMAC", this.feed.kf, sig, spillMacInput(rest)))) {
-          if (this.P?.ep === f.ep && this.P.kid === f.kid) this.filter = { ep: f.ep, kid: f.kid, from: f.from, to: f.to, bits };
-        }
-      }
+      if (f && this.P?.ep === f.ep && this.P.kid === f.kid) this.filter = f;
     }
   }
 
@@ -727,8 +997,27 @@ const paths = new Map<string, RefreshPath>();
 export function sharedRefreshPath(key: { binding: string; instance: string }, o: RefreshPathOptions): RefreshPath {
   const id = JSON.stringify([key.binding, key.instance, o.project, o.basePath, o.settings]);
   let p = paths.get(id);
-  if (!p) paths.set(id, (p = new RefreshPath(o)));
+  // The colo keys name the binding too: two Auth namespaces of one app with the same instance name never share entries.
+  if (!p) paths.set(id, (p = new RefreshPath({ instance: `${key.binding}/${key.instance}`, ...o })));
   return p;
+}
+
+/** A feed page's shape (its MAC is checked by `#verifyPage`), or null: what a colo entry must be to be read. */
+function asPage(v: unknown): AuthFeedPage | null {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return null;
+  const p = v as AuthFeedPage;
+  return typeof p.ep === "string" && typeof p.kid === "string" && Number.isSafeInteger(p.n) && Number.isSafeInteger(p.head) && Number.isFinite(p.at) && typeof p.rows === "string" && typeof p.mac === "string" ? p : null;
+}
+
+/** A grant's `exp` (its session's expiry), read unverified (the DO just issued it), or null. */
+function grantExp(grant: string): number | null {
+  const body = fromB64url(grant.split(".")[2] ?? "");
+  try {
+    const exp = body ? (JSON.parse(new TextDecoder().decode(body)) as { exp?: unknown }).exp : null;
+    return typeof exp === "number" ? exp : null;
+  } catch {
+    return null;
+  }
 }
 
 /** `frac(Kc("cv:" + sid))`: the first 32 bits of the MAC over 2³² (§2.6, b5-3). */

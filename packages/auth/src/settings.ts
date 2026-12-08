@@ -49,6 +49,62 @@ export interface AuthRefreshStaticSettings {
   apiKeyHeaders: string[];
   /** The api-key plugin has a `customAPIKeyGetter` (or its headers could not be read): the Worker path is off. */
   apiKeyCustomGetter: boolean;
+  /** `feedRetention`: the `max-age` of closed pages and the spill filter in the colo cache (§3.4, b6). */
+  feedRetentionMs: number;
+  /** What Better Auth's cookie getter reads (b7): absent when it is not plain data, and then cookie requests are `no-token`. */
+  cookie?: AuthRefreshCookieSettings;
+  /** The cookie cache (`session.cookieCache`, b7); absent when it is off. `version` null: a function, never re-issued. */
+  cookieCache?: { maxAge: number; strategy: "compact" | "jwe"; version: string | null };
+}
+
+/** Cookie attributes as Better Auth merges them (`createCookieGetter`), plain data only. */
+export type RefreshCookieAttributes = { sameSite?: string; path?: string; domain?: string; secure?: boolean; httpOnly?: boolean; partitioned?: boolean; maxAge?: number };
+
+/**
+ * `advanced`'s cookie options (b7), so the Worker names and attributes cookies as Better Auth does (`cookie.ts`'s
+ * `authCookiesOf`). Better Auth's prefix is the project (Ember sets `cookiePrefix`); `useSecureCookies` absent means the
+ * issuer's scheme decides, as Better Auth's string `baseURL` does (the Worker path always has a static issuer, §4.4).
+ */
+export interface AuthRefreshCookieSettings {
+  useSecureCookies?: boolean;
+  /** `crossSubDomainCookies` when enabled: its `domain`, else the issuer's hostname. */
+  crossSubDomain?: { domain?: string };
+  defaultAttributes?: RefreshCookieAttributes;
+  cookies?: { [K in "session_token" | "session_data" | "dont_remember"]?: { name?: string; attributes?: RefreshCookieAttributes } };
+}
+
+const ATTRIBUTE_TYPES: Record<keyof RefreshCookieAttributes, string> = { sameSite: "string", path: "string", domain: "string", secure: "boolean", httpOnly: "boolean", partitioned: "boolean", maxAge: "number" };
+
+/** `v` as plain cookie attributes, or null when any attribute is something the Worker cannot carry (an `expires` Date). */
+function attributesOf(v: unknown): RefreshCookieAttributes | null | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v !== "object" || v === null) return null;
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (x === undefined) continue;
+    if (typeof x !== ATTRIBUTE_TYPES[k as keyof RefreshCookieAttributes]) return null;
+    out[k] = x;
+  }
+  return out as RefreshCookieAttributes;
+}
+
+/** The cookie part of the static settings (b7), or undefined when an option is not plain data. */
+function refreshCookieOf(advanced: unknown): AuthRefreshCookieSettings | undefined {
+  const a = (advanced ?? {}) as { useSecureCookies?: unknown; crossSubDomainCookies?: { enabled?: unknown; domain?: unknown }; defaultCookieAttributes?: unknown; cookies?: Record<string, { name?: unknown; attributes?: unknown } | undefined> };
+  const out: AuthRefreshCookieSettings = {};
+  if (typeof a.useSecureCookies === "boolean") out.useSecureCookies = a.useSecureCookies;
+  if (a.crossSubDomainCookies?.enabled) out.crossSubDomain = typeof a.crossSubDomainCookies.domain === "string" && a.crossSubDomainCookies.domain ? { domain: a.crossSubDomainCookies.domain } : {};
+  const dflt = attributesOf(a.defaultCookieAttributes);
+  if (dflt === null) return undefined;
+  if (dflt) out.defaultAttributes = dflt;
+  for (const k of ["session_token", "session_data", "dont_remember"] as const) {
+    const c = a.cookies?.[k];
+    if (!c) continue;
+    const attributes = attributesOf(c.attributes);
+    if (attributes === null || (c.name !== undefined && typeof c.name !== "string")) return undefined;
+    (out.cookies ??= {})[k] = { ...(typeof c.name === "string" && c.name ? { name: c.name } : {}), ...(attributes ? { attributes } : {}) };
+  }
+  return out;
 }
 
 /**
@@ -75,11 +131,22 @@ function apiKeyHeadersOf(plugin: unknown): { headers: string[]; custom: boolean 
 }
 
 /** `AuthStaticSettings.refresh` of a resolved config: absent unless `ember.refresh.mode` is `"worker"`. */
-export function refreshStaticOf(config: { plugins?: readonly unknown[] | undefined; ember?: { refresh?: unknown; jwtTtl?: unknown } | undefined }): AuthRefreshStaticSettings | undefined {
+export function refreshStaticOf(config: {
+  plugins?: readonly unknown[] | undefined;
+  ember?: { refresh?: unknown; jwtTtl?: unknown; cookieCacheMaxAge?: unknown } | undefined;
+  advanced?: unknown;
+  session?: { cookieCache?: { enabled?: unknown; maxAge?: unknown; strategy?: unknown; version?: unknown } | undefined } | undefined;
+}): AuthRefreshStaticSettings | undefined {
   const r = refreshOptionsOf(config.ember, "auth");
   if (r?.mode !== "worker") return undefined;
   const plugins = (config.plugins ?? []) as Array<{ id?: unknown; options?: { requireSignature?: unknown } }>;
   const keys = plugins.filter((p) => p?.id === "api-key").map(apiKeyHeadersOf);
+  const cookie = refreshCookieOf(config.advanced);
+  // As `resolveAuthOptions` sets it: on unless disabled, `maxAge` from the config, else `ember.cookieCacheMaxAge`, else 300.
+  const cc = config.session?.cookieCache;
+  const maxAge = typeof cc?.maxAge === "number" ? cc.maxAge : typeof config.ember?.cookieCacheMaxAge === "number" ? config.ember.cookieCacheMaxAge : 300;
+  const version = cc?.version === undefined ? "1" : typeof cc.version === "string" ? cc.version : null;
+  const cookieCache = cc?.enabled === false ? undefined : { maxAge, strategy: cc?.strategy === "jwe" ? ("jwe" as const) : ("compact" as const), version };
   return {
     mode: "worker",
     feedMaxAgeMs: r.feedMaxAgeMs,
@@ -88,6 +155,9 @@ export function refreshStaticOf(config: { plugins?: readonly unknown[] | undefin
     requireSignature: plugins.some((p) => p?.id === "bearer" && p.options?.requireSignature === true),
     apiKeyHeaders: [...new Set(keys.flatMap((k) => k.headers))].sort(),
     apiKeyCustomGetter: keys.some((k) => k.custom),
+    feedRetentionMs: r.feedRetentionMs,
+    ...(cookie ? { cookie } : {}),
+    ...(cookieCache ? { cookieCache } : {}),
   };
 }
 

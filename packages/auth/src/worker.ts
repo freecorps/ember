@@ -100,7 +100,7 @@ import {
 import { grantSubkeys } from "./refresh/mint.ts";
 import { buildSpillFilter } from "./refresh/spill.ts";
 import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant.ts";
-import { DRIFT_HEADER, withoutInternalHeaders } from "./refresh/wire.ts";
+import { DRIFT_HEADER, kcOf, withoutInternalHeaders } from "./refresh/wire.ts";
 import { emptyRefreshStats, sharedRefreshPath, type RefreshWorkerStats, type WaitUntil } from "./refresh/worker-path.ts";
 import { answerIdentity, answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, noSessionAnswer, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
@@ -471,7 +471,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Feed reads run one at a time (the in-memory index), and so does the prune between them. */
     #feedChain: Promise<unknown> = Promise.resolve();
     #prunedAt = -Infinity;
-    #feedKey: { raw: string; kid: string; kf: CryptoKey; kg: CryptoKey } | null = null;
+    #feedKey: { raw: string; kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey } | null = null;
     /** The spill filter of `(ep, kid, from, to)`, built once per spill state (§3.3). */
     #filter: { id: string; value: Promise<AuthFeedSpill | null> } | null = null;
 
@@ -695,7 +695,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /** `Kf` of the current grant key (§2.1), derived once per stored key. */
-    async #feed(): Promise<{ kid: string; kf: CryptoKey; kg: CryptoKey }> {
+    async #feed(): Promise<{ kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey }> {
       const raw = readGrantKey(this.ctx.storage.sql)?.raw;
       if (this.#feedKey && this.#feedKey.raw === raw) return this.#feedKey;
       const { sql, c } = await this.#keyContext();
@@ -708,7 +708,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }
       if (!g) throw new Error("auth: no grant key");
       const sub = await grantSubkeys(g.key, settings.project);
-      this.#feedKey = { raw: g.raw, kid: g.kid, kf: sub.feed, kg: sub.grant };
+      this.#feedKey = { raw: g.raw, kid: g.kid, kf: sub.feed, kg: sub.grant, kc: sub.cache };
       return this.#feedKey;
     }
 
@@ -1036,6 +1036,17 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // user its JWT names, read before the synchronous step.
       const uncaptured = !!point && !!route && caps.length === 0 && response.status === 200 && mintsJwt(route, response);
       const minted = uncaptured && route ? await answerIdentity(route, response) : null;
+      // §5.1, b6-22: when the request's own rows were written already, the reset names the caller's colo grant
+      // (`Kc(token)`), so any isolate deletes it, with or without the grant key. A write found only in the synchronous
+      // step below sends `"1"`, as an older DO does.
+      let ownKc: string | null = null;
+      if (point && own && ownToken !== null && this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) {
+        try {
+          ownKc = await kcOf((await this.#feed()).kc, ownToken);
+        } catch {
+          // No readable grant key: the Worker computes it when it can (`"1"`).
+        }
+      }
       // From here on, synchronous: no other event runs before the answer leaves (§2.2 step 6).
       const sql = this.ctx.storage.sql;
       const headers = new Headers(response.headers);
@@ -1068,7 +1079,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           return this.#rerun(replay!, route, point);
         }
       }
-      if (point && own && this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) headers.set(RESET_HEADER, "1");
+      if (point && own && this.#wroteRow([`s:${own.sid}`, `u:${own.sub}`], point.head)) headers.set(RESET_HEADER, ownKc ?? "1");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     }
 

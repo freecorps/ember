@@ -9,7 +9,7 @@ import { resolveAuthConfig, type EmberAuthConfig, type EmberAuthFactory } from "
 import { resolveAuthOptions } from "./options.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf } from "./hidden.ts";
 import { feedDDL } from "./refresh/feed.ts";
-import { refreshOptionsOf } from "./refresh/options.ts";
+import { claimsVersionOf, refreshOptionsOf } from "./refresh/options.ts";
 import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
 
 export const AUTH_TABLE_PREFIX = "auth:";
@@ -106,8 +106,9 @@ export const codegenOptions = (config: EmberAuthConfig | EmberAuthFactory | Bett
  * (`GET /api/_ember/auth/status`, §2.6); null unless the mode is `"worker"`.
  */
 export function authRefreshOptions(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions): { claimsVersion: string; claimsRollout: number | "auto" } | null {
-  const r = refreshOptionsOf((resolveAuthConfig(config, {}) as { ember?: { refresh?: unknown; jwtTtl?: unknown } }).ember, "auth");
-  return r?.mode === "worker" ? { claimsVersion: r.claimsVersion, claimsRollout: r.claimsRollout } : null;
+  const resolved = resolveAuthConfig(config, {});
+  const r = refreshOptionsOf((resolved as { ember?: { refresh?: unknown; jwtTtl?: unknown } }).ember, "auth");
+  return r?.mode === "worker" ? { claimsVersion: claimsVersionOf(r.claimsVersion, resolved), claimsRollout: r.claimsRollout } : null;
 }
 
 export function authTablesManifest(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}): AuthTableDescriptor[] {

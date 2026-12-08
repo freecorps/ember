@@ -143,4 +143,20 @@ export function refreshOptionsOf(ember: { refresh?: unknown; jwtTtl?: unknown } 
   return { mode: o.mode as "do" | "worker", feedMaxAgeMs, reconfirmAfterMs, feedRetentionMs, claimsVersion: String(cv), claimsRollout, ignoreColumns };
 }
 
+/**
+ * The claims version the pages carry (`cv`, D-b10) with `session.cookieCache.version` folded in (b7): a string other
+ * than Better Auth's default `"1"` makes `cv` `<claimsVersion>:<version>`, so changing it sends every grant to the DO
+ * within the rollout, whose answers re-create `session_data` under the new version. The default, and a function (the
+ * Worker never re-issues then), leave `cv` as it was, so turning b7 on is no rollout. Any other value (a number) is
+ * refused: Better Auth would read it as `"1"` (`typeof version === "string"` or a function, else the default), so an
+ * app that changes it would see no rollout and no new `session_data` (`defineAuth` calls this in mode `"worker"`).
+ */
+export function claimsVersionOf(claimsVersion: string, config: unknown, who = "auth"): string {
+  const v = (config as { session?: { cookieCache?: { version?: unknown } } } | null)?.session?.cookieCache?.version;
+  if (v !== undefined && typeof v !== "string" && typeof v !== "function") {
+    throw new Error(`${who}: session.cookieCache.version must be a string or a function (Better Auth reads anything else as "1"), got ${typeof v}`);
+  }
+  return typeof v === "string" && v !== "1" ? `${claimsVersion}:${v}` : claimsVersion;
+}
+
 const REFRESH_KEYS = new Set(["mode", "feedMaxAge", "reconfirmAfter", "feedRetention", "claimsVersion", "claimsRollout", "ignoreColumns"]);

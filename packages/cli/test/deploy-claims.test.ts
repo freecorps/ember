@@ -2,6 +2,7 @@
 // status against the config being deployed, warnings only.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { authRefreshOptions, defineAuth } from "@freecorps/ember-auth";
 import { afterAll, describe, expect, it } from "vitest";
 import type { AuthMode } from "../src/build.ts";
 import { loadProject } from "../src/config.ts";
@@ -39,6 +40,17 @@ describe("claimsVersionWarnings", () => {
     expect((await warn(body, { claimsVersion: "2", claimsRollout: 99_999 })).w).toEqual([expect.stringMatching(/claimsVersion 1 → 2 with claimsRollout 99999 ms: 15000 live sessions/)]);
     expect((await warn(body, { claimsVersion: "2", claimsRollout: 100_000 })).w).toEqual([]);
     expect((await warn(body, { claimsVersion: "2", claimsRollout: "auto" })).w).toEqual([]);
+  });
+
+  it("a changed session.cookieCache.version is a bump (#217 b7): the folded cv the DO reports against the one authRefreshOptions answers", async () => {
+    const refresh = (version?: string) => authRefreshOptions(defineAuth({ session: { cookieCache: { enabled: true, ...(version ? { version } : {}) } }, ember: { refresh: { mode: "worker", claimsVersion: 3 } } } as never))!;
+    const body = (cv: string) => ({ ok: true, claimsVersion: record({ cv }), sessions: 15_000, reconfirmRate: 0, beyondSupportedScale: false });
+    expect(refresh("2")).toEqual({ claimsVersion: "3:2", claimsRollout: "auto" });
+    // Deployed under the default version ("3"), deploying version "2" with a short rollout: warned as a bump.
+    expect((await warn(body("3"), { ...refresh("2"), claimsRollout: 1_000 })).w).toEqual([expect.stringMatching(/claimsVersion 3 → 3:2 with claimsRollout 1000 ms: 15000 live sessions/)]);
+    // The same version again, or the default against the default: no bump, nothing to say.
+    expect((await warn(body("3:2"), { ...refresh("2"), claimsRollout: 1_000 })).w).toEqual([]);
+    expect((await warn(body("3"), { ...refresh(), claimsRollout: 1_000 })).w).toEqual([]);
   });
 
   it("a bump while the rollout before it is open; D-b22's scale whatever the version", async () => {
