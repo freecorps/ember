@@ -46,8 +46,8 @@ describe("ember shards directory status", () => {
   });
 
   it("an answer that does not fit the status is an error, never a status", async () => {
-    for (const bad of [{ ...GLOBAL, layout: "sharded" }, { ...GLOBAL, root: "" }, { ...GLOBAL, n: -1 }, { ...GLOBAL, incarnation: 7 }, { ...GLOBAL, dirDoId: {} }, { maxRowid: 0 }]) {
-      await expect(directoryStatus(fakeWorker({ status: [bad] }).target), JSON.stringify(bad)).rejects.toThrow(/answered an unexpected (layout|root|n|incarnation|dirDoId)/);
+    for (const bad of [{ ...GLOBAL, layout: "sharded" }, { ...GLOBAL, root: "" }, { ...GLOBAL, n: -1 }, { ...GLOBAL, incarnation: 7 }, { ...GLOBAL, dirDoId: {} }, { maxRowid: 0 }, { ...GLOBAL, state: "paused" }, { ...GLOBAL, state: 1 }]) {
+      await expect(directoryStatus(fakeWorker({ status: [bad] }).target), JSON.stringify(bad)).rejects.toThrow(/answered an unexpected (layout|root|n|incarnation|dirDoId|state)/);
     }
   });
 
@@ -73,10 +73,35 @@ describe("ember shards directory status", () => {
 
 describe("`ember shards directory` options", () => {
   it("the removed quarantine flags are refused, by `shards directory` too", async () => {
-    for (const flag of ["--quarantine", "--quarantined", "--yes"]) {
+    for (const flag of ["--quarantined", "--yes"]) {
       await expect(main(["shards", "directory", "status", flag])).rejects.toThrow(`Unknown option '${flag}'`);
       await expect(main(["shards", flag, "directory", "status"])).rejects.toThrow(`Unknown option '${flag}'`);
       await expect(main(["shards", "ls", flag])).rejects.toThrow(`Unknown option '${flag}'`);
+    }
+    // Slice 4b2′ gives `status` its `--quarantine` back with the registry's list (catalog §9.2 H3): `ls` and
+    // `migrate` still refuse it, and `status` refuses `migrate`'s flags.
+    await expect(main(["shards", "ls", "--quarantine"])).rejects.toThrow("Unknown option '--quarantine'");
+    await expect(main(["shards", "directory", "migrate", "--quarantine"])).rejects.toThrow("Unknown option '--quarantine'");
+    for (const flag of ["--dry-run", "--abort", "--unlock", "--accept-quarantined", "--keep-legacy", "--drop-legacy"]) {
+      await expect(main(["shards", "directory", "status", flag])).rejects.toThrow(`Unknown option '${flag}'`);
+    }
+    // Each subcommand takes its own flags past that check: parseArgs leaves an absent flag out of `values` (no
+    // `default` is declared), so `migrate` is not refused for a `--quarantine` it was not given, nor `status` for `--yes`.
+    for (const args of [
+      ["shards", "directory", "status", "--env", "prod"],
+      ["shards", "directory", "status", "--quarantine"],
+      ["shards", "directory", "migrate", "--env", "prod", "--yes"],
+      ["shards", "directory", "migrate", "--abort", "--yes", "--keep-legacy"],
+    ]) {
+      const e = await main(args).then(() => null, (x: unknown) => x);
+      expect(String(e), args.join(" ")).not.toMatch(/Unknown option/);
+    }
+    // `--quarantine` reads an environment's registry: with --url it is refused, never answered for another environment.
+    for (const args of [
+      ["shards", "directory", "status", "--url", "http://127.0.0.1:8787", "--quarantine"],
+      ["shards", "directory", "status", "--quarantine", "--env", "prod", "--url", "http://127.0.0.1:8787"],
+    ]) {
+      await expect(main(args), args.join(" ")).rejects.toThrow("shards directory status --quarantine reads the registry of an environment: pass --env, not --url");
     }
   });
 

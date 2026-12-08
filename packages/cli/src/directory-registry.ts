@@ -164,6 +164,15 @@ export class DirectoryLock {
     throw new DirectoryLockError(lockedMessage(project, env, d));
   }
 
+  /**
+   * Resumes a lock this operation recorded as its own (`ember shards directory migrate`, §9.1: "a re-run by the lock
+   * holder resumes"): null unless `dir_op` still equals `holder`.
+   */
+  static async resume(exec: RegistryExec, project: string, env: string, holder: string): Promise<DirectoryLock | null> {
+    const d = await readDirectoryEnv(exec, project, env);
+    return d?.op === holder ? new DirectoryLock(exec, project, env, holder) : null;
+  }
+
   /** Frees the lock if it is still this holder's (false: it was broken meanwhile). */
   async release(): Promise<boolean> {
     const r = await this.exec("UPDATE environments SET dir_op = NULL, dir_op_at = NULL WHERE project = ? AND env = ? AND dir_op = ? RETURNING 1 AS ok", this.project, this.env, this.holder);

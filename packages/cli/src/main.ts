@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { limitWarnings, queryFunctionStats } from "@freecorps/ember-dashboard/metrics-sql";
 import { codegen } from "./codegen/index.ts";
-import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveEnv, workerName, type Project } from "./config.ts";
+import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, workerName, type Project } from "./config.ts";
+import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
+import { versionDirectoryReader } from "./deploy/directory.ts";
 import { DEFAULT_DASHBOARD_NAME, deployDashboard } from "./dashboard.ts";
 import { deployWithDashboard, destroyDashboard, revealOnce, rotateDashboardToken, type DashboardIo } from "./dashboard-link.ts";
 import { interactive, terminalPrompter } from "./prompt.ts";
@@ -18,7 +20,7 @@ import { streamLogs } from "./logs.ts";
 import { D1Registry, registryName } from "./registry.ts";
 import { deploy, deployExitCode } from "./deploy/index.ts";
 import { preflightDeploy } from "./deploy/preflight.ts";
-import { runtimeVersion } from "./build.ts";
+import { runtimeDirectoryProtocol, runtimeVersion } from "./build.ts";
 import { dev } from "./dev.ts";
 import { init } from "./init.ts";
 import { resolveBaseUrl, run } from "./run.ts";
@@ -135,9 +137,14 @@ Commands:
                                           One shard, live (admin endpoints): size, schema and commit version,
                                           tables with row counts, open jobs, subscriptions, files, outbox. Without
                                           --env/--url: the running \`ember dev\`
-  shards directory status [--env name | --url URL] [--json]
+  shards directory status [--env name | --url URL] [--json] [--quarantine]
                                           The bucketed shard catalog's layout (the directory root's record, the
-                                          legacy catalog's extent; read-only)
+                                          legacy catalog's extent; read-only); --quarantine: the names the migration
+                                          could not copy (registry; --env only)
+  shards directory migrate --env name [--yes] [--dry-run | --abort | --unlock | --drop-legacy]
+                          [--accept-quarantined] [--keep-legacy]
+                                          Bucket the environment's shard catalog under a short planned pause of
+                                          shard registrations (resumable; no rollback after it opens)
   domains add <host> [--env name] [--dry-run]
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
                                           the registry for conflicts
@@ -155,6 +162,9 @@ Commands:
                                           them and the Worker was rolled back) from this runtime: discards everything
                                           written after the bookmark, the newer runtime's writes included (use the
                                           deploy:<version> that brought the newer runtime; undo bookmark printed)
+  restore ... --allow-catalog-rollback    Allow restoring global:main to before its shard catalog moved to buckets,
+                                          or when that move's time cannot be read (brings back the legacy catalog
+                                          table only; needs --yes)
   files orphans [--env name | --url URL] [--grace 24h] [--limit 500] [--delete [--yes]] [--json] [--admin-token T]
                                           Objects of the files bucket that no file row of their shard references
                                           (a failed registration, an upload never confirmed), older than --grace.
@@ -328,15 +338,100 @@ function accountClient(project: Project | null, account?: string, env?: string):
   return new CfClient({ accountId, token: resolveToken() });
 }
 
-/** `ember shards directory status` (#218, catalog §9.2): the admin endpoint. */
-async function shardsDirectory(project: Project, args: string[], values: { env?: string; url?: string; "admin-token"?: string; json?: boolean }): Promise<number> {
-  if (args.length !== 1 || args[0] !== "status") throw new Error("usage: ember shards directory status [--env name | --url URL] [--json]");
+type DirectoryFlags = {
+  env?: string;
+  url?: string;
+  "admin-token"?: string;
+  json?: boolean;
+  registry?: string;
+  yes?: boolean;
+  "dry-run"?: boolean;
+  abort?: boolean;
+  unlock?: boolean;
+  "accept-quarantined"?: boolean;
+  "keep-legacy"?: boolean;
+  "drop-legacy"?: boolean;
+  quarantine?: boolean;
+};
+
+const DIRECTORY_USAGE =
+  "usage: ember shards directory status [--env name | --url URL] [--json] [--quarantine]\n" +
+  "       ember shards directory migrate --env name [--yes] [--dry-run | --abort | --unlock | --drop-legacy] [--accept-quarantined] [--keep-legacy]";
+
+/** `ember shards directory status | migrate` (#218, catalog §9.1, §9.2): the admin endpoints and the registry. */
+async function shardsDirectory(project: Project, args: string[], values: DirectoryFlags): Promise<number> {
+  const sub = args[0];
+  if (args.length !== 1 || (sub !== "status" && sub !== "migrate")) throw new Error(DIRECTORY_USAGE);
   const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
   if (!adminToken) throw new Error("ember shards directory uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
-  const target = { url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) }), adminToken };
-  const s = await directoryStatus(target);
-  console.log(values.json ? JSON.stringify(s, null, 2) : formatDirectoryStatus(s));
+  const registry = (env: string) => D1Registry.open(accountClient(project, undefined, env), registryName(values.registry), { create: false });
+  if (sub === "status") {
+    if (values.quarantine) {
+      // The registry's `dir_migrate.quarantined` (§9.2 H3): names the copy could not hold.
+      const env = resolveEnv(project, values.env).name;
+      const reg = await registry(env);
+      const rec = await readMigrateRecord((sql, ...p) => reg.exec(sql, ...p), project.config.project, env);
+      const q = rec?.quarantined ?? [];
+      console.log(values.json ? JSON.stringify(q, null, 2) : q.length ? q.map((x) => `${JSON.stringify(x.shard)}  rowid ${x.rowId}  registered ${new Date(x.registeredAt).toISOString()}`).join("\n") : "No quarantined names.");
+      return 0;
+    }
+    const target = { url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) }), adminToken };
+    const s = await directoryStatus(target);
+    console.log(values.json ? JSON.stringify(s, null, 2) : formatDirectoryStatus(s));
+    return 0;
+  }
+  if (!values.env || values.url) throw new Error("migrate acts on a deployed environment through the registry: pass --env (not --url)");
+  const env = resolveEnv(project, values.env).name;
+  const want = resolveDirectory(project, env);
+  const client = accountClient(project, undefined, env);
+  const reg = await registry(env);
+  const worker = workerName(project.config.project, env);
+  const url = resolveBaseUrl(project, { env });
+  const readVersion = versionDirectoryReader({ worker, adminToken, url: async () => url });
+  await migrateCommand(
+    {
+      exec: (sql, ...p) => reg.exec(sql, ...p),
+      project: project.config.project,
+      env,
+      admin: { url, adminToken },
+      versions: () => workerVersions(client, worker),
+      versionProtocol: async (id) => {
+        const r = await readVersion(id);
+        return "error" in r ? null : r.protocol;
+      },
+      bundleProtocol: () => runtimeDirectoryProtocol(project.dir),
+      deploySecret: async ({ holder, bundleHash }) => {
+        await deploy(project, { env, adminToken, directory: { holder, bundleHash }, ...(values.registry ? { registryName: values.registry } : {}) });
+      },
+      deployVersion: async (versionId) => {
+        await client.call("POST", `/workers/scripts/${worker}/deployments`, { strategy: "percentage", versions: [{ version_id: versionId, percentage: 100 }], annotations: { "workers/message": "ember shards directory migrate --abort" } });
+      },
+      // R18: the account's plan cannot be read with the CLI's token (403), so it is unknown (catalog §2 W18).
+      plan: async () => "unknown",
+      schemaKinds: Object.keys(((await codegen(project, { check: true })).manifest.schema.shards ?? {}) as Record<string, unknown>),
+      log: (l) => console.log(l),
+    },
+    {
+      n: want.buckets ?? 32,
+      paidPlan: want.paidPlan,
+      ...(values.yes ? { yes: true } : {}),
+      ...(values["dry-run"] ? { dryRun: true } : {}),
+      ...(values.abort ? { abort: true } : {}),
+      ...(values.unlock ? { unlock: true } : {}),
+      ...(values["accept-quarantined"] ? { acceptQuarantined: true } : {}),
+      ...(values["keep-legacy"] ? { keepLegacy: true } : {}),
+      ...(values["drop-legacy"] ? { dropLegacy: true } : {}),
+    },
+  );
   return 0;
+}
+
+/** The version at 100% (null: a gradual split or none) and the latest uploaded one (`migrate`'s preconditions). */
+async function workerVersions(client: CfClient, worker: string): Promise<{ deployed: string | null; latest: string | null }> {
+  const d = await client.call<{ deployments?: Array<{ versions: Array<{ version_id: string; percentage: number }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
+  const head = d?.deployments?.[0]?.versions ?? [];
+  const v = await client.call<{ items?: Array<{ id: string }> }>("GET", `/workers/scripts/${worker}/versions?per_page=1`);
+  return { deployed: head.length === 1 && head[0]!.percentage === 100 ? head[0]!.version_id : null, latest: v?.items?.[0]?.id ?? null };
 }
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
@@ -643,11 +738,21 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       // ignore it (the subcommand is read first, leniently, so the flags may come before it).
       const sharedOptions = { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" }, registry: { type: "string" } } as const;
       const shardsOptions = { ...sharedOptions, kind: { type: "string" } } as const;
+      const flag = { type: "boolean" } as const;
+      const directoryOptions = { ...sharedOptions, yes: flag, "dry-run": flag, abort: flag, unlock: flag, "accept-quarantined": flag, "keep-legacy": flag, "drop-legacy": flag, quarantine: flag } as const;
       const isDirectory = parseArgs({ args: rest, allowPositionals: true, strict: false, options: shardsOptions }).positionals[0] === "directory";
       const { values, positionals } = isDirectory
-        ? parseArgs({ args: rest, allowPositionals: true, options: sharedOptions })
+        ? parseArgs({ args: rest, allowPositionals: true, options: directoryOptions })
         : parseArgs({ args: rest, allowPositionals: true, options: shardsOptions });
       const [sub, shard] = positionals;
+      if (sub === "directory") {
+        // Each subcommand's own flags: `status` takes `--quarantine` only, `migrate` the rest (parseArgs' wording).
+        const own = positionals[1] === "status" ? ["quarantine"] : positionals[1] === "migrate" ? ["yes", "dry-run", "abort", "unlock", "accept-quarantined", "keep-legacy", "drop-legacy"] : [];
+        const other = Object.keys(values).find((k) => k in directoryOptions && !(k in sharedOptions) && !own.includes(k));
+        if (other) throw new TypeError(`Unknown option '--${other}'`);
+        // `--quarantine` reads the registry of an --env: a --url names no environment, so it is refused, never dropped.
+        if ("quarantine" in values && values.quarantine && values.url) throw new Error("shards directory status --quarantine reads the registry of an environment: pass --env, not --url");
+      }
       const project = loadProject();
       if (sub === "directory") return await shardsDirectory(project, positionals.slice(1), values);
       if ((sub ?? "ls") === "ls") {
@@ -739,6 +844,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           to: { type: "string" },
           yes: { type: "boolean" },
           "discard-newer": { type: "boolean" },
+          "allow-catalog-rollback": { type: "boolean" },
           json: { type: "boolean" },
           url: { type: "string" },
           "admin-token": { type: "string" },
@@ -764,6 +870,23 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values.to ? { to: values.to } : {}),
         ...(values.yes ? { yes: true } : {}),
         ...(values["discard-newer"] ? { discardNewer: true } : {}),
+        ...(values["allow-catalog-rollback"] ? { allowCatalogRollback: true } : {}),
+        catalogOpenedAt: async () => {
+          let rec: Awaited<ReturnType<typeof readMigrateRecord>>;
+          try {
+            const reg = await registry();
+            rec = await readMigrateRecord((sql, ...p) => reg.exec(sql, ...p), project.config.project, env.name);
+          } catch (e) {
+            // No registry access: only a runtime that reports the global layout never moved its catalog. One that
+            // predates the endpoint (404) cannot tell (it may be a rollback after the move): fail closed.
+            const s = await directoryStatus({ url, adminToken }).catch(() => undefined);
+            if (s && s.root !== "unknown" && s.layout === "global") return null;
+            throw new Error(s === null ? "no registry access, and this runtime predates the migration endpoint: whether the shard catalog moved cannot be told" : (e as Error).message);
+          }
+          // `open` sent, its answer not recorded (#351 M1): the move's time is unknown, so every bookmark may be before it.
+          if (rec?.step === "opening" && rec.openedAt === undefined) throw new Error("the migration's open was sent and may have run (finish it with `ember shards directory migrate --yes`)");
+          return rec?.openedAt ?? null;
+        },
         ...(values.json ? { json: true } : {}),
         ...(values.concurrency ? { concurrency: Math.max(1, Number(values.concurrency) || 4) } : {}),
         catalog: async () => {

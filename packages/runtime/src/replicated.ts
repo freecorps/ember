@@ -37,7 +37,7 @@ import { parse, stringify } from "./wire.ts";
 /**
  * `global:main`'s legacy shard catalog table.
  * @deprecated Since the bucketed catalog's readers (#218 slice 3, docs/design/catalog.md §15 row 50): a bucketed
- * environment's catalog is the buckets plus this table until retirement, so read it through `ctx.shards` or
+ * environment's catalog is the buckets plus this table until `migrate`'s open, so read it through `ctx.shards` or
  * `GET /api/_ember/shards`. The table's semantics are unchanged; removed in a later major.
  */
 export const DIRECTORY_TABLE = "_ember_shard_directory";

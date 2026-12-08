@@ -18,6 +18,10 @@ export interface MigrationStatus {
    * level 26, its `copy.maxRowid`, or null when it reports none.
    */
   maxRowid: number | null;
+  /** Level 27: the root's migration state (`closed` while `migrate` pauses registrations, `open`); absent before. */
+  state?: "closed" | "open" | null;
+  /** Level 27: `global:main` keeps its legacy table after `open` (`migrate --keep-legacy`). */
+  keepLegacy?: boolean;
   note?: string;
 }
 
@@ -41,7 +45,8 @@ function migrationStatusOf(raw: Answer): MigrationStatus {
   const incarnation = raw.incarnation === null || raw.incarnation === undefined ? null : isText(raw.incarnation) ? raw.incarnation : bad("incarnation");
   const dirDoId = raw.dirDoId === null || raw.dirDoId === undefined ? null : isText(raw.dirDoId) ? raw.dirDoId : bad("dirDoId");
   const maxRowid = isCount(raw.maxRowid) ? raw.maxRowid : isCount(raw.copy?.maxRowid) ? raw.copy.maxRowid : null;
-  return { layout, n, incarnation, root, dirDoId, maxRowid, ...(isText(raw.note) ? { note: raw.note } : {}) };
+  const state = raw.state === "closed" || raw.state === "open" ? raw.state : raw.state === null ? null : raw.state === undefined ? undefined : bad("state");
+  return { layout, n, incarnation, root, dirDoId, maxRowid, ...(state !== undefined ? { state } : {}), ...(typeof raw.keepLegacy === "boolean" ? { keepLegacy: raw.keepLegacy } : {}), ...(isText(raw.note) ? { note: raw.note } : {}) };
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -71,8 +76,9 @@ export function formatDirectoryStatus(s: MigrationStatus | null): string {
   const lines = [
     `layout      ${s.layout === "buckets" ? `buckets (n = ${s.n}, incarnation ${s.incarnation})` : "global"}`,
     `root        ${s.root}${s.dirDoId ? ` (${s.dirDoId})` : ""}`,
-    `legacy      ${s.maxRowid === null ? "unknown" : `max rowid ${s.maxRowid}`} (global:main's catalog table)`,
+    `legacy      ${s.maxRowid === null ? "unknown" : `max rowid ${s.maxRowid}`} (global:main's catalog table${s.keepLegacy ? ", kept: --keep-legacy" : ""})`,
   ];
+  if (s.state) lines.push(`state       ${s.state}${s.state === "closed" ? " (a migration pauses shard registrations: `ember shards directory migrate` resumes it)" : ""}`);
   if (s.note) lines.push(`note        ${s.note}`);
   return lines.join("\n");
 }

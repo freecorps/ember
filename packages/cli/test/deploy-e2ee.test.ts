@@ -343,6 +343,23 @@ describe("ember deploy: the .e2ee() guard", () => {
     }
   });
 
+  it("EMBER_WORKERS_PLAN (#351, 4b2-1): written from directory.paidPlan on every deploy, absent otherwise, refused in ember.json vars", async () => {
+    const planVar = (t: ReturnType<typeof setup>) =>
+      t
+        .uploads(0)
+        .flatMap((c) => (c.metadata?.bindings ?? []) as Array<{ type: string; name: string; text?: string }>)
+        .filter((b) => b.name === "EMBER_WORKERS_PLAN");
+    const paid = setup(null, {}, { directory: { paidPlan: true } });
+    await paid.go(S1, { adminToken: "tok" }, false);
+    expect(planVar(paid)).toEqual([{ type: "plain_text", name: "EMBER_WORKERS_PLAN", text: "paid" }]);
+    const free = setup(null);
+    await free.go(S1, { adminToken: "tok" }, false);
+    expect(free.uploads(0).length).toBeGreaterThan(0);
+    expect(planVar(free)).toEqual([]);
+    const own = setup(null, {}, { vars: { EMBER_WORKERS_PLAN: "paid" } });
+    await expect(own.go(S1, { adminToken: "tok" }, false)).rejects.toThrow(/EMBER_WORKERS_PLAN is set by ember deploy/);
+  });
+
   it("EMBER_E2EE_ALLOW is the deploy's own: an ember.json var by that name is refused", async () => {
     const t = setup(null, {}, { vars: { EMBER_E2EE_ALLOW: `${S2}:downgrade` } });
     await expect(t.go(S2, { adminToken: "tok" })).rejects.toThrow(/EMBER_E2EE_ALLOW is set by ember deploy/);

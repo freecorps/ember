@@ -219,6 +219,13 @@ export interface RestoreCommandOptions extends RestoreClientOptions {
   /** `--all`: shards of this project/env in the registry catalog, and the deploy time of a version (prefix). */
   catalog?: () => Promise<string[]>;
   deployTime?: (versionPrefix: string) => Promise<number | null>;
+  /**
+   * When `global:main`'s shard catalog moved to buckets (`dir_migrate.opened_at`, D1 ms; null: it never did). A restore
+   * of `global:main` to before it, or with `--discard-newer`, is refused unless `allowCatalogRollback` (catalog §9.5).
+   */
+  catalogOpenedAt?: () => Promise<number | null>;
+  /** `--allow-catalog-rollback` (with `--yes`). */
+  allowCatalogRollback?: boolean;
   /** Writes the undo plan of an `--all` restore (default: `<project>/.ember/restores/<time>.json`). */
   project?: Project;
   confirm?: (question: string) => Promise<boolean>;
@@ -234,6 +241,27 @@ const ago = (ms: number) => {
   if (s < 172800) return `${Math.round(s / 3600)}h ago`;
   return `${Math.round(s / 86400)}d ago`;
 };
+
+const CATALOG_ROLLBACK_NOTE =
+  "--allow-catalog-rollback: global:main goes back to before its shard catalog moved to buckets. That brings back its legacy catalog table and drops the marker that makes older runtimes refuse it; the buckets and the directory root are not restored, so the catalog itself survives. Do not deploy a runtime older than the bucketed catalog afterwards: it would read the stale legacy table.";
+
+/**
+ * Why a restore of `shard` to a bookmark recorded at `at` would roll `global:main` back past the catalog's move to
+ * buckets (catalog §9.5, W21): to before `dir_migrate.opened_at`, an unknown time, or with `--discard-newer`. Null: it
+ * does not (another shard, or an environment that never moved).
+ */
+async function catalogRollback(o: RestoreCommandOptions, shard: string, at: number | null): Promise<string | null> {
+  if (shard !== "global:main" || !o.catalogOpenedAt) return null;
+  let opened: number | null;
+  try {
+    opened = await o.catalogOpenedAt();
+  } catch (e) {
+    return `the registry's migration record could not be read (${(e as Error).message}), so a rollback of the shard catalog cannot be ruled out; pass --allow-catalog-rollback --yes to restore anyway`;
+  }
+  if (opened === null) return null;
+  const why = o.discardNewer ? "--discard-newer on global:main" : at === null ? "a bookmark of unknown time" : at < opened ? `a bookmark from before the shard catalog moved to buckets (${iso(opened)})` : null;
+  return why && `${why} would roll the shard catalog back; pass --allow-catalog-rollback --yes to restore anyway (see \`ember restore --help\`)`;
+}
 
 export async function promptYesNo(question: string): Promise<boolean> {
   if (!process.stdin.isTTY) throw new Error("refusing to restore without confirmation: not a terminal (pass --yes)");
@@ -335,6 +363,12 @@ export async function restoreCommand(o: RestoreCommandOptions): Promise<RestoreR
     log(`  ${r.reason}${r.at !== null ? ` recorded ${iso(r.at)} (${ago(now - r.at)})` : " (not one of this shard's recorded bookmarks)"}${target.kind === "time" && !r.exact ? `: the newest bookmark at or before ${iso(target.at)}` : ""}`);
     log("  every write after that point is rolled back (data, jobs, files metadata); an undo bookmark is printed after the restore");
     if (ahead) log(DISCARD_NEWER_NOTE);
+    const rollback = await catalogRollback(o, o.shard, r.at);
+    if (rollback) {
+      if (!o.allowCatalogRollback) throw new Error(`${o.shard}: ${rollback}`);
+      if (!o.yes) throw new Error(`${o.shard}: --allow-catalog-rollback needs --yes`);
+      log(`  ${CATALOG_ROLLBACK_NOTE}`);
+    }
     if (!o.yes && !(await confirm(ahead ? `Restore ${o.shard} and discard what the newer runtime wrote?` : `Restore ${o.shard}?`))) {
       log("cancelled");
       return [];
@@ -364,6 +398,8 @@ export async function restoreCommand(o: RestoreCommandOptions): Promise<RestoreR
       if (state === null) return { shard, note: "cannot restore: could not read the shard's status" };
       const ahead = state === true;
       if (ahead && !o.discardNewer) return { shard, note: "cannot restore: refused by RuntimeSchemaTooNew (pass --discard-newer to discard what the newer runtime wrote)" };
+      const rollback = await catalogRollback(o, shard, r.at);
+      if (rollback && !(o.allowCatalogRollback && o.yes)) return { shard, note: `cannot restore: ${rollback}${o.allowCatalogRollback ? " (--allow-catalog-rollback needs --yes)" : ""}` };
       return { shard, bookmark: r.bookmark, ahead, note: `${r.reason}${r.at !== null ? ` @ ${iso(r.at)}` : ""}${ahead ? " (refused by RuntimeSchemaTooNew: discards what the newer runtime wrote)" : ""}` };
     } catch (e) {
       return { shard, note: `cannot read bookmarks: ${(e as Error).message}` };
@@ -379,6 +415,7 @@ export async function restoreCommand(o: RestoreCommandOptions): Promise<RestoreR
     return [];
   }
   if (todo.some((p) => p.ahead)) log(DISCARD_NEWER_NOTE.replace("this shard is", "shards marked above are"));
+  if (o.allowCatalogRollback && todo.some((p) => p.shard === "global:main")) log(CATALOG_ROLLBACK_NOTE);
   if (!o.yes && !(await confirm(`Restore ${todo.length} shard(s)?`))) {
     log("cancelled");
     return [];

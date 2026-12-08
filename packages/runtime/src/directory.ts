@@ -9,7 +9,7 @@
 // Refusals are answers, not exceptions (`DirRefusal`): they cross RPC intact. `DirectoryMismatch` is the internal
 // refusal of catalog §4.1 (W13): a caller that cannot recover maps it to `Unavailable` with `reason: "protocol"`.
 
-import { bucketOf, compareCodePoints, DIR_MAX_BUCKETS, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
+import { bucketOf, compareCodePoints, DIR_MAX_BUCKETS, DIR_PROTOCOL, DocSetHash, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
 
 /** The root's instance name, and each bucket's (`b` decimal, unpadded). */
@@ -51,6 +51,8 @@ export const dirTest: {
   failRestoreRecord?: number | undefined;
   /** A registration attempt's deadline in place of `GATE_ATTEMPT_MS` (a hung RPC, §5). */
   attemptMs?: number | undefined;
+  /** The legacy table's deletion batch in place of `DELETE_BATCH` (§9.2). */
+  deleteBatch?: number | undefined;
   /** When set, `global:main.registerShard` records each call it receives (its shard and options). */
   registerShardCalls?: Array<{ shard: string; opts: { resync?: boolean; dir?: { registeredAt: number } } }> | undefined;
 } = {};
@@ -69,7 +71,11 @@ export function dirLayoutOf(env: object): DirLayout | null {
 }
 
 export type DirRole = { kind: "bucket"; b: number } | { kind: "root" };
-export type DirRefusalCode = "DirectoryMismatch" | "DirectoryRole";
+/**
+ * `DirectoryClosed`: a bucket refuses a registration while the root says `closed` (`migrate`'s pause, catalog §9.1
+ * step 3). Retryable: the shard's gate holds its first commits and tries again; it never forwards on it.
+ */
+export type DirRefusalCode = "DirectoryMismatch" | "DirectoryRole" | "DirectoryClosed";
 /** A directory RPC's refusal: nothing changed. */
 export interface DirRefusal {
   ok: false;
@@ -143,6 +149,18 @@ const BUCKET_DDL = [
   "CREATE TABLE IF NOT EXISTS _ember_dir_kinds (ns TEXT NOT NULL, grp TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (ns, grp)) WITHOUT ROWID",
 ];
 const ROOT_DDL = ["CREATE TABLE IF NOT EXISTS _ember_dir_occupancy (ns TEXT NOT NULL, grp TEXT NOT NULL, bucket INTEGER NOT NULL, PRIMARY KEY (ns, grp, bucket)) WITHOUT ROWID"];
+/** The kinds whose registry sentinel the root still owes (catalog §7.3, K12); created on first use (a root before 4b2′ has none). */
+const SENTINELS_DDL = "CREATE TABLE IF NOT EXISTS _ember_dir_sentinels (kind TEXT PRIMARY KEY, tries INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID";
+
+/** The registry's sentinel row of a kind (catalog §7.3): its key has spaces, so the name fails `isValidShardName`. */
+export const SENTINEL_KEY = "_ember catalog moved, upgrade the ember CLI";
+
+/** The D1 binding the root writes sentinels through (`EMBER_REGISTRY`), with the environment's names. */
+export interface SentinelSink {
+  db: { prepare(sql: string): { bind(...v: unknown[]): { run(): Promise<unknown> } } } | undefined;
+  project: string;
+  env: string;
+}
 
 type Row = Record<string, SqlStorageValue>;
 
@@ -196,8 +214,14 @@ export interface DirShardRow {
   malformed: boolean;
 }
 
-/** The root's `dirOccupy` answer. */
-export type DirOccupied = DirAnswer<{ adopted: true; p: number; record: DirLayoutRecord; dirDoId: string } | { adopted: false; p: number; dirDoId: string }>;
+/**
+ * The migration state of an adopted record (catalog §9.1): `closed` between `migrate`'s `start` and its `open`, while
+ * buckets refuse registrations; `open` otherwise (a root that never stored a state is `open`).
+ */
+export type DirState = "closed" | "open";
+
+/** The root's `dirOccupy` answer. `state` is absent from a root before #218 slice 4b2′, which is `open`. */
+export type DirOccupied = DirAnswer<{ adopted: true; p: number; record: DirLayoutRecord; dirDoId: string; state?: DirState } | { adopted: false; p: number; dirDoId: string }>;
 /** How a bucket reaches the root (the Shard passes `rootStub(env).dirOccupy`). */
 export type OccupyCall = (a: DirOccupyArgs) => Promise<DirOccupied>;
 
@@ -241,15 +265,30 @@ export interface DirRegistered {
 /** `global:main`'s forward of a registration (§4.2): the bucket's ack, which the shard persists. */
 export type ForwardAck = Pick<DirRegistered, "registeredAt" | "gen" | "layout">;
 
-/** The root's acknowledgment of a pair: the record it adopted and its identity. */
+/** The root's acknowledgment of a pair: the record it adopted, its identity and the migration state. */
 interface Occupied {
   record: DirLayoutRecord;
   dirDoId: string;
+  state: DirState;
+}
+
+/** How often a bucket that holds `closed` asks the root again (catalog §9.1 step 3): at most once per second. */
+export const DIR_CLOSED_REASK_MS = 1000;
+
+/** A bucket's `dirSum` (catalog §9.1 step 6): `DocSetHash` over its rows, and the registrations it refused while closed. */
+export interface DirSum {
+  count: number;
+  sum: string;
+  held: number;
+  /** The kinds whose `shards` group the bucket holds (the verify checks each against the root's occupancy, #351 m1). */
+  kinds: string[];
 }
 
 export class DirBucket extends DirectoryObject {
   /** Single flight per (ns, grp) (V8): the root's first contact in flight, or done, for this instance. */
   private readonly occupying = new Map<string, Promise<DirOccupied>>();
+  /** When this instance last heard `closed` from the root (0: never): a refusal before +1 s asks nothing (§9.1). */
+  private closedAt = 0;
 
   constructor(
     storage: DurableObjectStorage,
@@ -309,7 +348,8 @@ export class DirBucket extends DirectoryObject {
       this.occupying.set(key, call);
       call.then(
         (ans) => {
-          if (!ans.ok || !ans.adopted) this.occupying.delete(key);
+          // A `closed` answer is not kept: the pair's next write asks again (at most once per second, `closedRefusal`).
+          if (!ans.ok || !ans.adopted || ans.state === "closed") this.occupying.delete(key);
         },
         () => this.occupying.delete(key),
       );
@@ -321,7 +361,7 @@ export class DirBucket extends DirectoryObject {
     if (!ans.ok) return refuse(ans.code, ans.reason, ans.message);
     if (!ans.adopted) return refuse("DirectoryMismatch", "not-adopted", "the directory root has adopted no layout");
     if (negotiateDirProtocol(ans.p) === null) return refuse("DirectoryMismatch", "protocol", `the directory root answered protocol ${String(ans.p)}, below this bucket's floor`);
-    return { record: ans.record, dirDoId: ans.dirDoId };
+    return { record: ans.record, dirDoId: ans.dirDoId, state: ans.state === "closed" ? "closed" : "open" };
   }
 
   /**
@@ -346,12 +386,75 @@ export class DirBucket extends DirectoryObject {
     return acks;
   }
 
-  /** Inside the commit's transaction: adopts the acknowledged record (sticky) and remembers the root's `dir_do_id`. */
+  /**
+   * Inside the commit's transaction: adopts the acknowledged record (sticky), remembers the root's `dir_do_id`, and the
+   * migration state it answered (`dir_state = closed`, deleted once `open`), which `register` reads for held groups.
+   */
   private commitOccupied(acks: readonly Occupied[]): void {
     for (const ack of acks) {
       if (!this.record()) this.setMeta("dir_layout", JSON.stringify({ layout: "buckets", n: ack.record.n, incarnation: ack.record.incarnation }));
       if (this.meta("root_do_id") !== ack.dirDoId) this.setMeta("root_do_id", ack.dirDoId);
+      this.noteState(ack.state);
     }
+  }
+
+  private noteState(state: DirState): void {
+    if (state === "closed") {
+      this.closedAt = Date.now();
+      if (this.meta("dir_state") !== "closed") this.setMeta("dir_state", "closed");
+    } else if (this.meta("dir_state") !== null) this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
+  }
+
+  /**
+   * The pause of catalog §9.1 step 3 (≈ 30 lines): while the root says `closed`, a registration is refused
+   * (`DirectoryClosed`, retryable) and counted (`dir_held`). A bucket learns the state from `dirOccupy`'s answers; one
+   * that holds `closed` asks the root again at most once per second (an empty `dirOccupy`), so `open` reaches it at the
+   * next registration after it. Null: registrations are open.
+   */
+  private async closedRefusal(acks: readonly Occupied[], a: DirLayoutArgs): Promise<DirRefusal | null> {
+    let closed = acks.some((x) => x.state === "closed");
+    if (closed) this.storage.transactionSync(() => this.noteState("closed"));
+    else if (!acks.length && this.meta("dir_state") === "closed") {
+      closed = true;
+      if (Date.now() - this.closedAt >= DIR_CLOSED_REASK_MS) {
+        // At most once per second whatever the answer; one the bucket cannot read (an unreachable root, another layout,
+        // no record) keeps the stored `closed`: the registration is refused as retryable, as it was before the re-ask.
+        this.closedAt = Date.now();
+        const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs: [], layout: { n: a.n, incarnation: a.incarnation } }).catch(() => null);
+        if (ans?.ok && ans.adopted && sameDirLayout(ans.record, { layout: "buckets", n: a.n, incarnation: a.incarnation })) {
+          closed = ans.state === "closed";
+          this.storage.transactionSync(() => this.noteState(closed ? "closed" : "open"));
+        }
+      }
+    }
+    return closed ? this.held() : null;
+  }
+
+  /** A registration refused while closed, counted (`dir_held`). */
+  private held(): DirRefusal {
+    this.storage.transactionSync(() => this.setMeta("dir_held", String(Number(this.meta("dir_held") ?? "0") + 1)));
+    return refuse("DirectoryClosed", "closed", `bucket ${this.b}: the shard catalog is migrating (registrations are paused until \`ember shards directory migrate\` opens them); retry`);
+  }
+
+  /**
+   * `migrate --abort` (catalog §9.1 "Abort", #351 B1/M2): once the root holds no layout, the bucket drops everything an
+   * aborted copy wrote (its rows, counters, held groups and adopted record), so a re-run starts from empty buckets and
+   * may take another n and incarnation. Refused while the root holds a layout, or when a row came from a registration
+   * (a bucketed environment whose root lost its storage, §4.5: never this path). Idempotent.
+   */
+  async wipe(): Promise<DirAnswer<{ wiped: number }>> {
+    if (!DIR_TEST_FLAG) return refuse("DirectoryMismatch", "protocol", "this runtime's buckets take no migration abort");
+    const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs: [] }).catch(() => null);
+    if (!ans?.ok || ans.adopted) return refuse("DirectoryMismatch", "adopted", `bucket ${this.b}: the directory root ${ans?.ok ? "holds a layout" : "could not be read"}: abort the root first`);
+    if (Number(this.rows("SELECT n FROM _ember_dir_origin_counts WHERE origin = 'shard'")[0]?.n ?? 0) > 0) return refuse("DirectoryMismatch", "registered", `bucket ${this.b} holds registered shards: it is not an aborted migration's`);
+    const wiped = Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_shards")[0]?.n ?? 0);
+    this.storage.transactionSync(() => {
+      for (const t of ["_ember_dir_shards", "_ember_dir_schemas", "_ember_dir_stats", "_ember_dir_schema_counts", "_ember_dir_gen_counts", "_ember_dir_origin_counts", "_ember_dir_kinds"]) this.storage.sql.exec(`DELETE FROM ${t}`);
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'root_do_id', 'dir_held')");
+    });
+    this.occupying.clear();
+    this.closedAt = 0;
+    return { ok: true, wiped };
   }
 
   /** `count(table, key) += d`, the row deleted when it reaches 0 (the counters hold only values some row has). */
@@ -406,8 +509,12 @@ export class DirBucket extends DirectoryObject {
     if (bad) return bad;
     const gen = Number.isSafeInteger(a.gen) && a.gen! >= 0 ? a.gen! : 0;
     const kind = a.shard.slice(0, a.shard.indexOf(":"));
+    // Paced while closed (§9.1 step 3): within a second of hearing `closed`, no registration reaches the root, whatever its kind.
+    if (this.meta("dir_state") === "closed" && Date.now() - this.closedAt < DIR_CLOSED_REASK_MS) return this.held();
     const acks = await this.occupyAll(a, [kind]);
     if (!Array.isArray(acks)) return acks;
+    const closed = await this.closedRefusal(acks, a);
+    if (closed) return closed;
     const now = Date.now();
     const r = this.storage.transactionSync(() => {
       this.commitOccupied(acks);
@@ -480,6 +587,17 @@ export class DirBucket extends DirectoryObject {
     return { ok: true, row: row ? toRow(row) : null };
   }
 
+  /**
+   * `dirSum(b)` (catalog §9.1 step 6, the verify): `DocSetHash` over `{ shard, registeredAt }` of every row, which
+   * `global:main` hashes the same way over the legacy table; and `held`, the registrations refused while closed.
+   */
+  sum(): DirAnswer<DirSum & { state: DirState }> {
+    const h = new DocSetHash();
+    for (const r of this.storage.sql.exec("SELECT kind, key, registered_at FROM _ember_dir_shards")) h.add({ shard: `${String(r.kind)}:${String(r.key)}`, registeredAt: Number(r.registered_at) });
+    const kinds = this.rows("SELECT grp FROM _ember_dir_kinds WHERE ns = ? ORDER BY grp", SHARDS).map((r) => String(r.grp));
+    return { ok: true, count: h.count, sum: h.sum, held: Number(this.meta("dir_held") ?? "0"), kinds, state: this.meta("dir_state") === "closed" ? "closed" : "open" };
+  }
+
   /** `dirKinds(b)` (§2, V7): the (namespace, group) pairs this bucket holds. */
   kinds(): DirAnswer<{ pairs: Array<[string, string]> }> {
     return { ok: true, pairs: this.rows("SELECT ns, grp FROM _ember_dir_kinds ORDER BY ns, grp").map((r) => [String(r.ns), String(r.grp)]) };
@@ -517,8 +635,8 @@ export interface DirOccupyArgs {
   rootDoId?: string;
 }
 
-/** The root's admin read (§4.5, Y1): "no root" for empty storage, nothing written. */
-export type DirRootStatus = { root: "none" } | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; occupied: number };
+/** The root's admin read (§4.5, Y1): "no root" for empty storage, nothing written. `state` is the record's (§9.1). */
+export type DirRootStatus = { root: "none" } | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; occupied: number; state?: DirState | null };
 
 export class DirRoot extends DirectoryObject {
   /**
@@ -537,15 +655,23 @@ export class DirRoot extends DirectoryObject {
   status(): DirRootStatus {
     if (!this.persisted) return { root: "none" };
     const occupied = Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_occupancy")[0]?.n ?? 0);
-    return { root: "decided", dirDoId: this.dirDoId, record: this.record(), occupied };
+    const record = this.record();
+    // `state` (slice 4b2′) only where `migrate` is served: the shipped build answers as before.
+    return { root: "decided", dirDoId: this.dirDoId, record, occupied, ...(DIR_TEST_FLAG ? { state: record ? this.state() : null } : {}) };
+  }
+
+  /** The record's migration state (§9.1): `closed` from `start` to `open`; a root that stored none is `open`. */
+  private state(): DirState {
+    return this.meta("dir_state") === "closed" ? "closed" : "open";
   }
 
   /**
-   * `adopt(record)` (§9.1 step 2, from `global:main`'s `start` in slice 4a1): the sticky layout record. Idempotent for
-   * the same record; a different one is refused (I7). Unfenced: the migration runs under the registry's plain lock
-   * (`dir_op`), which the CLI takes and checks (D-53, D-56); the runtime keeps no fence.
+   * `adopt(record, closed?)` (§9.1 step 3, from `global:main`'s `start`): the sticky layout record, adopted in state
+   * `closed` when `closed` is set. Idempotent for the same record, and it never closes a record that is `open` (a
+   * re-run of `start` after `open` changes nothing); a different record is refused (I7). Unfenced: the migration runs
+   * under the registry's plain lock (`dir_op`), which the CLI takes and checks (D-53, D-56); the runtime keeps no fence.
    */
-  adopt(a: { record: DirLayoutRecord }): DirAnswer<{ record: DirLayoutRecord; dirDoId: string }> {
+  adopt(a: { record: DirLayoutRecord; closed?: boolean }): DirAnswer<{ record: DirLayoutRecord; dirDoId: string; state?: DirState }> {
     const rec = a.record;
     if (!rec || rec.layout !== "buckets" || !isDirBuckets(rec.n) || !isDirIncarnation(rec.incarnation)) {
       return refuse("DirectoryMismatch", "layout", "adopt needs { layout: 'buckets', n: a power of two in 16..4096, incarnation }");
@@ -554,19 +680,108 @@ export class DirRoot extends DirectoryObject {
     const mine = this.record();
     if (mine && !sameDirLayout(mine, rec)) return refuse("DirectoryMismatch", "layout", `the root holds n = ${mine.n}, incarnation ${mine.incarnation}: a layout never changes`);
     const record: DirLayoutRecord = { layout: "buckets", n: rec.n, incarnation: rec.incarnation };
-    if (!mine) this.setMeta("dir_layout", JSON.stringify(record));
-    return { ok: true, record, dirDoId: this.dirDoId };
+    if (!mine) {
+      this.storage.transactionSync(() => {
+        this.setMeta("dir_layout", JSON.stringify(record));
+        if (a.closed === true) this.setMeta("dir_state", "closed");
+      });
+    }
+    return { ok: true, record, dirDoId: this.dirDoId, ...(DIR_TEST_FLAG ? { state: this.state() } : {}) };
+  }
+
+  /**
+   * `migrate`'s `open` (§9.1 step 7): the record named by `incarnation` moves to `open` (idempotent). From then on a
+   * bucket's next registration hears `open` and the held shards register on their retries.
+   */
+  open(a: { incarnation: string }): DirAnswer<{ record: DirLayoutRecord; dirDoId: string }> {
+    this.decide();
+    const mine = this.record();
+    if (!mine || mine.incarnation !== a?.incarnation) return refuse("DirectoryMismatch", "layout", `the root holds ${mine ? `incarnation ${mine.incarnation}` : "no layout"}, not ${String(a?.incarnation)}`);
+    if (this.state() === "closed") this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
+    return { ok: true, record: mine, dirDoId: this.dirDoId };
+  }
+
+  /**
+   * `migrate --abort`'s step 2 (§9.1 "Abort"): while `closed`, drops the record named by `incarnation`, the occupancy the
+   * copy recorded and the sentinels still owed, so the root is back to "no layout adopted" (the only exception to the
+   * record's stickiness). Refused once `open`. Idempotent: no record adopted is the aborted state. A sentinel write in
+   * flight is awaited first, so none lands after the CLI deletes the registry's sentinels.
+   */
+  async abort(a: { incarnation: string }): Promise<DirAnswer<{ aborted: true }>> {
+    this.decide();
+    const mine = this.record();
+    if (!mine) return { ok: true, aborted: true };
+    if (mine.incarnation !== a?.incarnation) return refuse("DirectoryMismatch", "layout", `the root holds incarnation ${mine.incarnation}, not ${String(a?.incarnation)}`);
+    if (this.state() !== "closed") return refuse("DirectoryMismatch", "open", "the migration is open: there is no rollback to the global layout after open");
+    await this.sentinelWrite;
+    this.storage.transactionSync(() => {
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state')");
+      this.storage.sql.exec("DELETE FROM _ember_dir_occupancy");
+      this.storage.sql.exec(SENTINELS_DDL);
+      this.storage.sql.exec("DELETE FROM _ember_dir_sentinels");
+      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'sentinels_owed'");
+    });
+    return { ok: true, aborted: true };
+  }
+
+  private sentinelWrite: Promise<void> = Promise.resolve();
+
+  /**
+   * The root's alarm (§4.5, §7.3, K12): writes the registry sentinel of each kind it saw occupied for the first time,
+   * through `EMBER_REGISTRY`, off every ack path; a failure is retried (1 min doubling to 1 h). Without the binding
+   * nothing is written now and nothing is dropped: the owed sentinels wait for the next alarm that has it (a kind's
+   * first occupancy arms one). Returns when the next attempt is due (null: none scheduled).
+   */
+  async alarm(sink: SentinelSink): Promise<number | null> {
+    // `sentinels_owed` (meta) says the table exists and holds rows: a root that never owed one reads nothing else.
+    if (!this.persisted || this.meta("sentinels_owed") === null) return null;
+    const owed = this.rows("SELECT kind, tries FROM _ember_dir_sentinels ORDER BY kind LIMIT 40");
+    const done = () => this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'sentinels_owed'");
+    if (!owed.length) {
+      this.storage.transactionSync(() => {
+        this.storage.sql.exec("DELETE FROM _ember_dir_sentinels");
+        done();
+      });
+      return null;
+    }
+    if (!sink.db) return null;
+    const db = sink.db;
+    let retry = 0;
+    const write = (async () => {
+      for (const r of owed) {
+        const kind = String(r.kind);
+        try {
+          await db
+            .prepare("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT (project, env, shard) DO NOTHING")
+            .bind(sink.project, sink.env, `${kind}:${SENTINEL_KEY}`, kind, SENTINEL_KEY)
+            .run();
+          this.storage.sql.exec("DELETE FROM _ember_dir_sentinels WHERE kind = ?", kind);
+        } catch (e) {
+          console.error(`ember: the directory root could not write the registry sentinel of kind ${kind} (retrying)`, e);
+          const tries = Number(r.tries) + 1;
+          this.storage.sql.exec("UPDATE _ember_dir_sentinels SET tries = ? WHERE kind = ?", tries, kind);
+          retry = Math.max(retry, Math.min(3_600_000, 60_000 * 2 ** (tries - 1)));
+        }
+      }
+    })();
+    this.sentinelWrite = write.catch(() => {});
+    await write;
+    if (retry) return Date.now() + retry;
+    if (this.rows("SELECT 1 FROM _ember_dir_sentinels LIMIT 1").length) return Date.now();
+    done();
+    return null;
   }
 
   /**
    * `start`'s first root call (§9.1 step 2): what the lossy decision reads from the root, its restore records (V10).
    * `restoresLost` (a reset of the root's storage, §4.5) comes with slice 6b: false until then.
    */
-  startCheck(a: { p: number }): DirAnswer<{ p: number; restores: number; restoresLost: boolean }> {
+  startCheck(a: { p: number }): DirAnswer<{ p: number; restores: number; restoresLost: boolean; record: DirLayoutRecord | null }> {
     if (!DIR_TEST_FLAG) return refuse("DirectoryMismatch", "protocol", "this runtime's directory root takes no migration start");
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
     this.decide();
-    return { ok: true, p: DIR_PROTOCOL, restores: this.restoreCount(), restoresLost: false };
+    // The adopted record too: `open` writes its marker only for the layout the root holds.
+    return { ok: true, p: DIR_PROTOCOL, restores: this.restoreCount(), restoresLost: false, record: this.record() };
   }
 
   private restoreCount(): number {
@@ -584,6 +799,8 @@ export class DirRoot extends DirectoryObject {
     if (typeof a?.nonce !== "string" || !/^[\w.:-]{1,100}$/.test(a.nonce) || !Number.isSafeInteger(a.at) || a.at < 0) return refuse("DirectoryMismatch", "restore", "restorePrepared takes { nonce, at (ms) }");
     const epoch = Number.isSafeInteger(a.resyncEpoch) && a.resyncEpoch! >= 0 ? a.resyncEpoch! : 0;
     this.decide();
+    // §4.6, F6: no restore of `global:main` rolls the legacy table back under a running copy; finish or abort first.
+    if (this.record() && this.state() === "closed") return refuse("DirectoryMismatch", "closed", "the shard catalog is migrating (the directory root says closed): finish `ember shards directory migrate` or abort it first");
     return this.storage.transactionSync(() => {
       this.storage.sql.exec("CREATE TABLE IF NOT EXISTS _ember_dir_restores (nonce TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID");
       const inserted = this.rows("INSERT OR IGNORE INTO _ember_dir_restores (nonce, at) VALUES (?, ?) RETURNING nonce", a.nonce, a.at).length > 0;
@@ -606,10 +823,22 @@ export class DirRoot extends DirectoryObject {
     if (a.layout !== undefined && !sameDirLayout(rec, { layout: "buckets", n: a.layout?.n, incarnation: a.layout?.incarnation })) {
       return refuse("DirectoryMismatch", "layout", `the root holds n = ${rec.n}, incarnation ${rec.incarnation}; the bucket's caller sent n = ${String(a.layout?.n)}, incarnation ${String(a.layout?.incarnation)}`);
     }
+    let owed = false;
     this.storage.transactionSync(() => {
-      for (const [ns, grp] of a.pairs) this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_occupancy (ns, grp, bucket) VALUES (?, ?, ?)", ns, grp, a.b);
+      for (const [ns, grp] of a.pairs) {
+        // A kind no bucket held before: its registry sentinel is owed (K12), written by the alarm, never on this path.
+        const first = DIR_TEST_FLAG && ns === SHARDS && !this.rows("SELECT 1 FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? LIMIT 1", ns, grp).length;
+        this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_occupancy (ns, grp, bucket) VALUES (?, ?, ?)", ns, grp, a.b);
+        if (first) {
+          this.storage.sql.exec(SENTINELS_DDL);
+          this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_sentinels (kind) VALUES (?)", grp);
+          this.setMeta("sentinels_owed", "1");
+          owed = true;
+        }
+      }
     });
-    return { ok: true, adopted: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId };
+    if (owed) void this.storage.setAlarm(Date.now());
+    return { ok: true, adopted: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, ...(DIR_TEST_FLAG ? { state: this.state() } : {}) };
   }
 
   /**

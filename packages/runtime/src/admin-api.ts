@@ -12,18 +12,18 @@ import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
 import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
-import { hasSystemBinding, rootStub } from "./stubs.ts";
-import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirRootStatus, type LegacyDirectoryPage } from "./directory.ts";
+import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
+import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { REPLICAS_TEST_FLAG } from "./replicated-publish.ts";
 import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
-import type { CopyAnswer, CopyArgs, LegacyStatus, StartAnswer } from "./directory-legacy.ts";
+import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 27;
+export const ADMIN_API_LEVEL = 28;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -148,6 +148,11 @@ export const ADMIN_FEATURES = [
   // lineage, seq, publishedAt, groups, lastError }` (docs/design/replicated-snapshots.md §11.4 row 6). Advertised only
   // where it is served: under the replicated tables' test flag until slice 3
   "replicas/publish",
+  // level 28 (#218 slice 4b2′): `POST shards/migration { open, maxRowid, keepLegacy? } | { abort, incarnation } |
+  // { dropLegacy }` and `GET shards/migration/verify` (`side=legacy&after=` or `side=buckets&from=`), the rest of the
+  // CLI-driven migration (catalog §9.1, §15 row 54); `start` adopts the record in state `closed`. Advertised only where
+  // it is served, as `shards-migration-start`
+  "shards-migrate",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -190,7 +195,10 @@ export type AdminFeature = (typeof ADMIN_FEATURES)[number];
  */
 export function advertisedFeatures(singletonScopes: boolean): AdminFeature[] {
   return ADMIN_FEATURES.filter(
-    (f) => (f !== "metrics/singletons" || singletonScopes) && ((f !== "shards-migration-start" && f !== "shards-migration-copy") || DIR_TEST_FLAG) && (f !== "replicas/publish" || REPLICAS_TEST_FLAG),
+    (f) =>
+      (f !== "metrics/singletons" || singletonScopes) &&
+      ((f !== "shards-migration-start" && f !== "shards-migration-copy" && f !== "shards-migrate") || DIR_TEST_FLAG) &&
+      (f !== "replicas/publish" || REPLICAS_TEST_FLAG),
   );
 }
 
@@ -249,6 +257,10 @@ export interface AdminShardRpc {
   dirMigrationStatus(): Promise<LegacyStatus>;
   dirStart(a: { n: number; incarnation: string }): Promise<StartAnswer>;
   dirCopy(a: CopyArgs): Promise<CopyAnswer>;
+  dirMigrateOpen(a: { incarnation: string; maxRowid: number; keepLegacy?: boolean }): Promise<OpenAnswer>;
+  dirMigrateAbort(a: { incarnation: string; n: number; from?: number }): Promise<Awaited<ReturnType<LegacyCatalog["abort"]>>>;
+  dirDropLegacy(): Promise<ReturnType<LegacyCatalog["dropLegacy"]>>;
+  dirVerifyLegacy(a: { after: number }): Promise<VerifyAnswer>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
   fileStuckCollect(shard: string, ids: string[], o: { graceMs: number }): Promise<FileResult<StuckCollectResult>>;
@@ -402,6 +414,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
   }
   if (url.pathname === "/api/_ember/shards") return handleShards(request, url, deps);
   if (url.pathname === "/api/_ember/shards/migration") return handleShardsMigration(request, deps);
+  if (url.pathname === "/api/_ember/shards/migration/verify" && DIR_TEST_FLAG) return handleMigrationVerify(url, request, deps);
   if (url.pathname === "/api/_ember/schema") {
     if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
     return deps.json({ ok: true, ...schemaSummary(deps.config.schema.manifest) });
@@ -845,35 +858,110 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
   } catch {
     // unknown, below
   }
-  const record = root?.root === "decided" ? root.record : null;
+  // With the root unreadable, the layout is the secret's, or `buckets` once `open` wrote the marker here (#348 N1): never
+  // `global` for an environment that is bucketed (the #203 guard reads it); n and incarnation are then the secret's.
+  const record = root?.root === "decided" ? root.record : root ? null : (dirLayoutOf(deps.env) ?? null);
+  const state: DirState | null = root?.root === "decided" ? root.state ?? (root.record ? "open" : null) : null;
   return deps.json({
     ok: true,
-    layout: record ? "buckets" : "global",
+    layout: record || (!root && gm.moved) ? "buckets" : "global",
     n: record?.n ?? null,
     incarnation: record?.incarnation ?? null,
     root: root ? root.root : "unknown",
     dirDoId: root?.root === "decided" ? root.dirDoId : null,
     maxRowid: gm.maxRowid,
+    ...(DIR_TEST_FLAG ? { state, keepLegacy: gm.keepLegacy, moved: gm.moved } : {}),
     ...(root ? {} : { note: "the directory root could not be read: the layout is unknown (advisory in the global layout); retry" }),
+    ...(root && dirLayoutOf(deps.env)?.born && !gm.moved && gm.maxRowid > 0 ? { note: "the layout secret says born bucketed, but global:main holds a legacy catalog: run `ember shards directory migrate`" } : {}),
   });
 }
 
+/** Buckets summed per verify call (§9.1 step 6): ≤ 32 RPCs, so a call fits Free's budget at any N. */
+const VERIFY_BUCKETS = 32;
+
 /**
- * `POST /shards/migration`: `{ start: true, n, incarnation }` (§9.1 step 2: the lossy decision and the root's adoption)
- * or `{ copy: true, n, incarnation, after, end?, done? }` (§9.2: one call of the CLI-driven copy).
+ * `GET /shards/migration/verify` (catalog §9.1 step 6, §15 row 54): `side=legacy&after=<rowid>` is one page of
+ * `global:main`'s `{ count, sum }` over the legacy table (`next`: the rowid to continue after, null when done);
+ * `side=buckets&from=<b>` sums buckets `from..from+31` of the root's layout (`next`: the next bucket, null when done),
+ * with the registrations they held while `closed`. The CLI adds the pages up (`DocSetHash` sums are additive) and
+ * compares both sides. Read-only.
+ */
+async function handleMigrationVerify(url: URL, request: Request, deps: AdminDeps): Promise<Response> {
+  if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
+  const side = url.searchParams.get("side");
+  const at = Number(url.searchParams.get(side === "legacy" ? "after" : "from") ?? "0");
+  if ((side !== "legacy" && side !== "buckets") || !Number.isSafeInteger(at) || at < 0) return deps.error(400, "bad_request", "verify takes side=legacy&after=<rowid> or side=buckets&from=<bucket>");
+  try {
+    if (side === "legacy") {
+      const r = await deps.stub(REPLICATED_SOURCE).dirVerifyLegacy({ after: at });
+      return r.ok ? deps.json(r) : deps.error(r.code === "bad_request" ? 400 : 503, r.code, r.message);
+    }
+    const st = await (rootStub(deps.env) as unknown as { dirRootStatus(): Promise<DirAnswer<DirRootStatus>> }).dirRootStatus();
+    if (!st.ok) return deps.error(503, "directory_unavailable", `the directory root could not be read: ${st.code} (${st.reason}) ${st.message}; retry`);
+    if (st.root !== "decided" || !st.record) return deps.error(409, "not_adopted", "the directory root holds no layout: run start first");
+    const n = st.record.n;
+    // The root's occupancy, once per page: every group a bucket holds must be in it, or the reader would skip the bucket (#351 m1).
+    const occ = await (rootStub(deps.env) as unknown as { dirOccupancy(a: unknown): Promise<DirOccupancyAnswer> }).dirOccupancy({ p: DIR_PROTOCOL, record: st.record, ns: "shards" });
+    if (!occ.ok) return deps.error(503, "directory_unavailable", `the directory root's occupancy could not be read: ${occ.code} (${occ.reason}) ${occ.message}; retry`);
+    const occupied = new Set(occ.buckets.map(([, grp, b]) => `${b}\u0000${grp}`));
+    let count = 0;
+    let held = 0;
+    let sum = 0n;
+    const unoccupied: string[] = [];
+    const end = Math.min(n, at + VERIFY_BUCKETS);
+    for (let b = at; b < end; b++) {
+      const r = await (dirStub(deps.env, b) as unknown as { dirSum(b: number): Promise<DirAnswer<DirSum>> }).dirSum(b);
+      if (!r.ok) return deps.error(503, "directory_unavailable", `bucket ${b}: ${r.code} (${r.reason}) ${r.message}`);
+      count += r.count;
+      held += r.held;
+      sum = (sum + BigInt(`0x${r.sum}`)) % (1n << 128n);
+      for (const k of r.kinds) if (!occupied.has(`${b}\u0000${k}`)) unoccupied.push(`${k}@${b}`);
+    }
+    return deps.json({ ok: true, count, sum: sum.toString(16).padStart(32, "0"), held, unoccupied, next: end < n ? end : null, dirDoId: st.dirDoId, state: st.state });
+  } catch (e) {
+    return deps.error(503, "directory_unavailable", `the verify could not read the ${side === "legacy" ? "legacy table" : "buckets"}: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
+  }
+}
+
+/** The HTTP status of a migration call's refusal code. */
+const MIGRATION_STATUS: Record<string, number> = { bad_request: 400, directory_busy: 409, rowid_moved: 409, not_deployed: 409, directory_open: 409 };
+
+/**
+ * `POST /shards/migration`: `{ start: true, n, incarnation }` (§9.1 step 3: the lossy decision and the root's adoption
+ * in state `closed`), `{ copy: true, n, incarnation, after, end?, done? }` (step 5: one call of the CLI-driven copy),
+ * `{ open: true, incarnation, maxRowid, keepLegacy? }` (step 7), `{ abort: true, incarnation, n, from? }` ("Abort" steps 2–3) or
+ * `{ dropLegacy: true }` (§9.2).
  */
 async function handleMigrationPost(request: Request, deps: AdminDeps): Promise<Response> {
-  const usage = "body must be { start: true, n, incarnation } or { copy: true, n, incarnation, after, end?, done? }";
+  const usage = "body must be { start: true, n, incarnation }, { copy: true, n, incarnation, after, end?, done? }, { open: true, incarnation, maxRowid, keepLegacy? }, { abort: true, incarnation, n, from? } or { dropLegacy: true }";
   const text = await readLimitedText(request, 4096);
-  type Body = { start?: unknown; copy?: unknown; n?: unknown; incarnation?: unknown; after?: unknown; end?: unknown; done?: unknown };
+  type Body = { start?: unknown; copy?: unknown; open?: unknown; abort?: unknown; dropLegacy?: unknown; from?: unknown; n?: unknown; incarnation?: unknown; after?: unknown; end?: unknown; done?: unknown; maxRowid?: unknown; keepLegacy?: unknown };
   let b: Body | null = null;
   try {
     b = text === null ? null : (parse(text) as Body | null);
   } catch {
     // b stays null
   }
+  const ops = b ? [b.start, b.copy, b.open, b.abort, b.dropLegacy].filter((x) => x === true).length : 0;
+  if (!b || ops !== 1) return deps.error(400, "bad_request", usage);
+  if (b.open === true || b.abort === true || b.dropLegacy === true) {
+    if (b.open === true && (typeof b.incarnation !== "string" || !Number.isSafeInteger(b.maxRowid) || (b.keepLegacy !== undefined && typeof b.keepLegacy !== "boolean"))) return deps.error(400, "bad_request", usage);
+    if (b.abort === true && (typeof b.incarnation !== "string" || !Number.isSafeInteger(b.n) || (b.from !== undefined && !Number.isSafeInteger(b.from)))) return deps.error(400, "bad_request", usage);
+    const gm = deps.stub(REPLICATED_SOURCE);
+    const what = b.open === true ? "open" : b.abort === true ? "abort" : "drop the legacy table";
+    let r: OpenAnswer | Awaited<ReturnType<LegacyCatalog["abort"]>> | ReturnType<LegacyCatalog["dropLegacy"]>;
+    try {
+      if (b.open === true) r = await gm.dirMigrateOpen({ incarnation: b.incarnation as string, maxRowid: b.maxRowid as number, ...(b.keepLegacy === true ? { keepLegacy: true } : {}) });
+      else if (b.abort === true) r = await gm.dirMigrateAbort({ incarnation: b.incarnation as string, n: b.n as number, ...(b.from !== undefined ? { from: b.from as number } : {}) });
+      else r = await gm.dirDropLegacy();
+    } catch (e) {
+      return deps.error(503, "directory_unavailable", `global:main could not ${what}: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
+    }
+    if (!r.ok) return deps.error(MIGRATION_STATUS[r.code] ?? 503, r.code, r.message);
+    return deps.json(r);
+  }
   const int = (v: unknown) => v === undefined || Number.isSafeInteger(v);
-  if (!b || (b.start === true) === (b.copy === true) || !Number.isSafeInteger(b.n) || typeof b.incarnation !== "string") return deps.error(400, "bad_request", usage);
+  if (!Number.isSafeInteger(b.n) || typeof b.incarnation !== "string") return deps.error(400, "bad_request", usage);
   if (b.copy === true && !(Number.isSafeInteger(b.after) && int(b.end) && int(b.done))) return deps.error(400, "bad_request", usage);
   const gm = deps.stub(REPLICATED_SOURCE);
   let r: StartAnswer | CopyAnswer;

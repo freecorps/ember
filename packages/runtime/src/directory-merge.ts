@@ -157,6 +157,8 @@ export interface MergeOptions {
   all: boolean;
   budget: RpcBudget;
   timing: MergeTiming;
+  /** The largest `m` a source is asked for (the Free CPU fallback's 16, catalog §2, W18); absent: no cap. */
+  sourceMax?: number;
   /** @internal Tests: each source's `m` (model E forces refills with 1), and the heap's order (the seeded CR4 bug). */
   test?: { limit?: (s: number) => number; order?: (a: CatalogRow, b: CatalogRow) => number };
 }
@@ -172,7 +174,7 @@ export async function mergePage<R extends CatalogRow>(sources: readonly MergeSou
   const id = (a: CatalogRow, b: CatalogRow) => a.kind === b.kind && a.key === b.key;
   const cursorOf = (r: CatalogRow) => (o.all ? `${r.kind}:${r.key}` : r.key);
   const k = sources.length;
-  const m = (i: number) => o.test?.limit?.(i) ?? sourceLimit(o.limit, k);
+  const m = (i: number) => o.test?.limit?.(i) ?? Math.min(sourceLimit(o.limit, k), o.sourceMax ?? Infinity);
   const fetch = (i: number, after: string | null) => attempt(sources[i]!.name, () => sources[i]!.fetch(after, m(i)), o.budget, o.timing);
 
   // First pages, at most 32 in flight; every slot takes its RPC from the budget before its call (attempt).

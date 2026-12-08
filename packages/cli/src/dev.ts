@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { buildWorker, createWorkerBuildContext, type WorkerBuild } from "./build.ts";
 import { codegen } from "./codegen/index.ts";
 import { TypeOracle } from "./codegen/returnTypes.ts";
-import { CONFIG_FILE, loadProject, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
+import { CONFIG_FILE, loadProject, resolveDirectory, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
 import { DEV_VARS_FILE, loadDevVars } from "./env.ts";
 import { planRemote, remoteEnv, remoteFingerprint, startRemote, type RemoteSession } from "./remote.ts";
 import type { SchemaManifestLike } from "./deploy/ai.ts";
@@ -137,6 +137,9 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
   const removeMarker = () => rmSync(devFile(project), { force: true });
   process.once("exit", removeMarker);
   log(`ember dev: ${url.href}  (state in ${join(project.stateDir, "state")})`);
+  // W16 (catalog §9.6): `environments.local.directory`, else the top-level one. The bundled runtime runs `global` until
+  // it supports buckets (slice 6b′), so a `buckets` request is a pending migration of the local state for now.
+  if (resolveDirectory(project, "local").layout === "buckets") log("note: ember.json asks the buckets layout for the shard catalog; the local state stays global until the runtime supports it (pending migration)");
   let dashboard: DevDashboard | null = null;
   if (opts.dashboard && dashToken) {
     try {

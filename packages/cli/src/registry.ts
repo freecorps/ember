@@ -51,6 +51,8 @@ export interface DeployRecord {
   schemaVersion: string;
   message?: string;
   strategy?: string;
+  /** The uploaded bundle's hash (`WorkerBuild.sha256`), which `migrate`'s K16 fallback compares (catalog §9.1 step 4). */
+  bundleHash?: string;
 }
 
 /** What `ember deploy` needs from the registry. */
@@ -144,8 +146,8 @@ export class D1Registry implements ProjectRegistry {
   async recordDeploy(d: DeployRecord): Promise<void> {
     const now = this.now();
     await this.exec(
-      "INSERT INTO deployments (project, env, worker, version_id, schema_version, url, message, strategy, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      d.project, d.env, d.worker, d.versionId, d.schemaVersion, d.url, d.message ?? null, d.strategy ?? null, now,
+      "INSERT INTO deployments (project, env, worker, version_id, schema_version, url, message, strategy, at, bundle_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      d.project, d.env, d.worker, d.versionId, d.schemaVersion, d.url, d.message ?? null, d.strategy ?? null, now, d.bundleHash ?? null,
     );
     await this.exec(
       "UPDATE environments SET url = COALESCE(?, url), schema_version = ?, version_id = ?, updated_at = ? WHERE project = ? AND env = ?",
