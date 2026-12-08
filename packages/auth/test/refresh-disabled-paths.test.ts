@@ -74,22 +74,27 @@ describe("Worker refresh and Better Auth's disabledPaths (#358)", () => {
     // A cookie request: the grant cookie.
     const cookieFirst = await through(name, false, "full", "/token", { cookie: sessionCookie });
     expect(cookieFirst.status).toBe(200);
-    const grantCookie = cookieNamed(cookieFirst.cookies, "acme.session_grant")!;
-    expect(grantCookie).toMatch(/^acme\.session_grant=eg1\./);
+    expect(cookieNamed(cookieFirst.cookies, "acme.session_grant")).toMatch(/^acme\.session_grant=eg1\./);
+    // The browser's jar after both answers: the session cookie, `session_data`, the grant cookie.
+    const jar = new Map<string, string>();
+    for (const c of [...up.cookies, ...cookieFirst.cookies].map(pair)) jar.set(c.slice(0, c.indexOf("=")), c);
+    const cookie = [...jar.values()].join("; ");
 
     const legs: Record<string, Record<string, string>> = {
       "bearer + grant": { authorization: `Bearer ${session}`, "x-ember-grant": grant },
-      "cookie + grant cookie": { cookie: `${sessionCookie}; ${grantCookie}` },
+      "cookie + grant cookie": { cookie },
       "bearer + colo grant": { authorization: `Bearer ${session}` },
     };
     // Controls: each leg minted in the Worker (no DO call but the feed's own) while /token was served.
     const base = feedWorkerOf(name, false).full;
     for (const [leg, headers] of Object.entries(legs)) {
-      const before = base.workerStats().refreshes;
+      const before = base.workerStats();
       const r = await through(name, false, "full", "/token", headers);
       expect(r.status, leg).toBe(200);
       expect(JSON.parse(r.body).token, leg).toMatch(JWT);
-      expect(base.workerStats().refreshes, leg).toBe(before + 1);
+      const after = base.workerStats();
+      const fellBack = Object.entries(after.refreshFallbacks).filter(([k, n]) => n > before.refreshFallbacks[k as keyof typeof before.refreshFallbacks]).map(([k]) => k);
+      expect({ minted: after.refreshes - before.refreshes, fellBack }, leg).toEqual({ minted: 1, fellBack: [] });
       expect(r.calls, leg).not.toContain("handle");
     }
 
