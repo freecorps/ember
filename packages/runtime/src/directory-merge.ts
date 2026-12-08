@@ -179,7 +179,8 @@ export interface MergeOptions {
 /**
  * One page of the merge (§6.1): every row of every source after `after`, in order, duplicates merged, at most
  * `limit` distinct rows, and `next` (the last row's cursor) iff a distinct row follows. A source refills from its own
- * last row before it is queued again. Throws `Unavailable` (`directory` or `subrequests`) instead of a partial page.
+ * last row before it is queued again, and only while the page is undecided. Throws `Unavailable` (`directory` or
+ * `subrequests`) instead of a partial page.
  */
 export async function mergePage<R extends CatalogRow>(sources: readonly MergeSource<R>[], o: MergeOptions): Promise<{ rows: R[]; next: string | null }> {
   const ord = o.test?.order ?? orderOf(o.all);
@@ -215,6 +216,11 @@ export async function mergePage<R extends CatalogRow>(sources: readonly MergeSou
     const s = heap.pop();
     if (s === undefined) return { rows: out, next: null };
     const r = buf[s]!.shift()!;
+    const last = out.at(-1);
+    const dup = last !== undefined && id(r, last);
+    // A distinct row after a full page decides `next`: the page ends here, before any refill, since no source's next
+    // row can change it (#318: the legacy source, fetched at m = L + 1, can drain on exactly this row).
+    if (!dup && out.length === o.limit) return { rows: out, next: cursorOf(last!) };
     if (!buf[s]!.length && more[s]) {
       // Refill from this source's own last row, never from the page's (§6.1).
       const p = await fetch(s, cursorOf(r));
@@ -222,12 +228,10 @@ export async function mergePage<R extends CatalogRow>(sources: readonly MergeSou
       more[s] = p.more && p.rows.length > 0;
     }
     if (buf[s]!.length) heap.push(s);
-    const last = out.at(-1);
-    if (last && id(r, last)) {
+    if (dup) {
       if (r.registeredAt < last.registeredAt) out[out.length - 1] = { ...last, registeredAt: r.registeredAt };
       continue;
     }
-    if (out.length === o.limit) return { rows: out, next: cursorOf(last!) };
     out.push(r);
   }
 }

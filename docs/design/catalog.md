@@ -353,11 +353,12 @@ page(ranges, after, L):                            // ranges: one kind, several 
   loop:
     if heap = []: next = null; break
     s = heap.pop(); r = buf[s].shift(); pos[s] = r      // pos[s]: the last row s itself returned
+    dup = out ≠ [] and id(r) = id(last(out))            // dual-read duplicate: same kind AND key
+    if not dup and |out| = L: next = cursorOf(last(out)); break   // r is a distinct row that follows: decided,
+                                                        //   no refill (#318)
     if buf[s] = [] and more[s]: buf[s], more[s] = await fetch(s, pos[s], m(s))   // refill before re-queuing
     if buf[s] ≠ []: heap.push(s)
-    if out ≠ [] and id(r) = id(last(out)):              // dual-read duplicate: same kind AND key
-      last(out).registeredAt = MIN(last(out).registeredAt, r.registeredAt); continue
-    if |out| = L: next = cursorOf(last(out)); break     // r is a distinct row that follows
+    if dup: last(out).registeredAt = MIN(last(out).registeredAt, r.registeredAt); continue
     out.push(r)
 
 fetch(s, after, m): dirPage(s, p, n, inc, ranges, after, m), up to 3 attempts (backoff 50, 200 ms), then throw;

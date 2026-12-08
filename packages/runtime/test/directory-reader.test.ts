@@ -286,17 +286,28 @@ describe("ctx.shards, the admin listing and capabilities over the reader", () =>
     });
   };
 
-  it("list pages the merge; list(\"global\") answers locally; fanOut passes the remaining limit; a failed page reaches the action as Unavailable", async () => {
+  /**
+   * 8 rows of a fresh kind with fixed keys (`keys[i]` is row i's), the first 5 in buckets and the last 5 in the legacy
+   * table (rows 3 and 4 in both): the keys pin the merge's order, so the legacy calls a page makes are exact (#318).
+   */
+  async function legacyAndBuckets(keys: string[]): Promise<{ kind: string; rows: Row[] }> {
     dirTest.layout = SECRET;
     const kind = freshKind("ax");
-    const rows = names(kind, 8).map((shard, i) => ({ shard, registeredAt: i }));
+    const rows = keys.map((key, i) => ({ shard: `${kind}:${key}`, registeredAt: i }));
     await inBuckets(rows.slice(0, 5));
     await inLegacy(rows.slice(3));
+    return { kind, rows };
+  }
+  const fanAction = action({ args: { kind: v.string(), limit: v.number() }, handler: async (ctx: ActionCtx, a: { kind: string; limit: number }) => (await ctx.shards.fanOut(a.kind, unsafeRef<"query">("rd:noop"), {}, { limit: a.limit })).map((r) => r.shard) });
+  const noopQuery = query({ args: {}, handler: () => null });
+
+  it("list pages the merge; list(\"global\") answers locally; fanOut passes the remaining limit; a failed page reaches the action as Unavailable", async () => {
+    // Key order a(bucket) b(both) c(bucket) d(both) e(bucket) f g h(legacy): fanOut(limit 3) reads a, b, c and stops on
+    // d, the legacy source's second row, so its first page (L + 1 = 4 rows) is the only legacy call.
+    const { kind, rows } = await legacyAndBuckets(["a", "c", "e", "b", "d", "f", "g", "h"]);
     const calls: Array<{ shard: string; method: string; args: unknown[] }> = [];
     const page = action({ args: { kind: v.string(), cursor: v.optional(v.union(v.string(), v.null())), limit: v.optional(v.number()) }, handler: async (ctx: ActionCtx, a: { kind: string; cursor?: string | null; limit?: number }) => ctx.shards.list(a.kind, { cursor: a.cursor ?? null, ...(a.limit ? { limit: a.limit } : {}) }) });
-    const fan = action({ args: { kind: v.string(), limit: v.number() }, handler: async (ctx: ActionCtx, a: { kind: string; limit: number }) => (await ctx.shards.fanOut(a.kind, unsafeRef<"query">("rd:noop"), {}, { limit: a.limit })).map((r) => r.shard) });
-    const noop = query({ args: {}, handler: () => null });
-    const runner = runnerWith({ page, fan, noop }, (shard, method, args) => calls.push({ shard, method, args }));
+    const runner = runnerWith({ page, fan: fanAction, noop: noopQuery }, (shard, method, args) => calls.push({ shard, method, args }));
     const want = expected(rows, false);
     const p1 = await runner.run("rd:page", { kind, limit: 5 }, "rd:x", null, { internal: true });
     expect(p1).toMatchObject({ ok: true, value: { shards: want.slice(0, 5), next: want[4]!.key } });
@@ -309,10 +320,23 @@ describe("ctx.shards, the admin listing and capabilities over the reader", () =>
     calls.length = 0;
     const out = await runner.run("rd:fan", { kind, limit: 3 }, "rd:x", null, { internal: true });
     expect(out).toMatchObject({ ok: true, value: want.slice(0, 3).map((r) => r.shard) });
-    const legacyCalls = calls.filter((c) => c.method === "shardDirectory");
-    expect(legacyCalls.map((c) => (c.args[1] as { limit: number }).limit)).toEqual([4]);
+    expect(calls.filter((c) => c.method === "shardDirectory").map((c) => c.args)).toEqual([[kind, { cursor: null, limit: 4, p: DIR_PROTOCOL }]]);
     dirTest.failLegacy = 3;
     expect(await runner.run("rd:page", { kind }, "rd:x", null, { internal: true })).toMatchObject({ ok: false, error: { code: "Unavailable", data: { reason: "directory" } } });
+  });
+
+  it("fanOut does not refill a source that drains on the row that ends the page (#318)", async () => {
+    // Key order a b(both) c d(legacy) e f g(bucket) h(legacy): the legacy source's first page (L + 1 = 4 rows) is a, b,
+    // c, d, and d, its last, is the distinct row after a full page of 3. It decides `next`, so the source, drained but
+    // with more to give (h), is not asked again (the merge used to refill it first: a second call, cursor d).
+    const { kind, rows } = await legacyAndBuckets(["e", "f", "g", "a", "b", "c", "d", "h"]);
+    const calls: Array<{ shard: string; method: string; args: unknown[] }> = [];
+    const runner = runnerWith({ fan: fanAction, noop: noopQuery }, (shard, method, args) => calls.push({ shard, method, args }));
+    const want = expected(rows, false);
+    expect(want.map((r) => r.key)).toEqual(["a", "b", "c", "d", "e", "f", "g", "h"]);
+    const out = await runner.run("rd:fan", { kind, limit: 3 }, "rd:x", null, { internal: true });
+    expect(out).toMatchObject({ ok: true, value: want.slice(0, 3).map((r) => r.shard) });
+    expect(calls.filter((c) => c.method === "shardDirectory").map((c) => c.args)).toEqual([[kind, { cursor: null, limit: 4, p: DIR_PROTOCOL }]]);
   });
 
   it("an exhausted budget behaves as the platform's (R18): every RPC counts, the cap's next call and every later one fail with the platform's error, the reader keeps 2", async () => {
