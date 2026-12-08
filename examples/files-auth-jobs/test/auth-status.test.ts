@@ -4,6 +4,11 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
+/** When this file started: the Auth DO it reaches boots after. */
+const T0 = Date.now();
+/** A time in ms between T0 and now (a DO's boot time is not known in advance). */
+const since = { asymmetricMatch: (x: unknown) => Number.isInteger(x) && (x as number) >= T0 && (x as number) <= Date.now(), toString: () => "a time since this file started", toAsymmetricMatcher: () => "a time since this file started" };
+
 const admin = (path: string, init: { method?: string; token?: string; body?: string } = {}) =>
   SELF.fetch(`http://localhost:8787/api/_ember/${path}`, {
     method: init.method ?? "GET",
@@ -33,9 +38,11 @@ describe("auth key status (admin)", () => {
       ok: true,
       grantKey: "ok",
       wrappedUnder: 0,
-      claimsVersion: expect.objectContaining({ cv: "0", open: false, previousOpen: false }),
-      sessions: expect.any(Number),
-      reconfirmRate: expect.any(Number),
+      // claimsVersion 0, never bumped: its record starts at the Auth DO's first boot, in this file.
+      claimsVersion: { cv: "0", cvAt: since, cvW: 0, cv1: null, cvAt1: null, cvW1: null, cv2: null, open: false, previousOpen: false },
+      // No sign-up in this file: no live session, no reconfirmation renewal.
+      sessions: 0,
+      reconfirmRate: 0,
       beyondSupportedScale: false,
     });
   });
