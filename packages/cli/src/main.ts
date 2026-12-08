@@ -269,11 +269,13 @@ Commands:
                                           Whether NAME is set and where; --reveal prints the value (secrets are
                                           read through the Worker's admin endpoint: EMBER_ADMIN_TOKEN)
   env rm <NAME> [--env name] [--var]      Delete a secret (or, with --var / a var name, the ember.json var)
-  keys rotate [--env name] [--jwt] [--files] [--auth-secret --yes]
+  keys rotate [--env name] [--jwt [--emergency --yes]] [--files] [--auth-secret --yes]
                                           Rotate the JWT signing key (default; no sign-out), the files URL secret,
                                           or the auth secret (signs everyone out); old generations keep verifying.
                                           Never run two rotations at once (--auth-secret refuses a generation that
-                                          appeared meanwhile, and checks auth/status before any change)
+                                          appeared meanwhile, and checks auth/status before any change).
+                                          --emergency (an incident): delete the old JWT keys at once, replace the
+                                          grant key, rewrite EMBER_AUTH_JWKS and check /api/auth/jwks
   keys status [--env name]                The Auth DO's key material: grant key state, secret generation it is
                                           wrapped under (exits 1 when the grant key is unreadable)
   dashboard deploy [--name ember-dashboard] [--access --access-email you@x.com [--access-domain x.com]
@@ -1323,14 +1325,16 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           jwt: { type: "boolean" },
           files: { type: "boolean" },
           "auth-secret": { type: "boolean" },
+          emergency: { type: "boolean" },
           yes: { type: "boolean" },
           url: { type: "string" },
           "admin-token": { type: "string" },
         },
       });
-      if (positionals[0] !== "rotate" && positionals[0] !== "status") throw new Error("usage: ember keys rotate [--env name] [--jwt] [--files] [--auth-secret --yes] | ember keys status [--env name]");
+      if (positionals[0] !== "rotate" && positionals[0] !== "status") throw new Error("usage: ember keys rotate [--env name] [--jwt [--emergency --yes]] [--files] [--auth-secret --yes] | ember keys status [--env name]");
+      if (values.emergency && (!values.jwt || values.files || values["auth-secret"])) throw new Error("--emergency goes with --jwt alone: ember keys rotate --jwt --emergency --yes");
       if (positionals[0] === "status") {
-        const rotateOnly = (["jwt", "files", "auth-secret", "yes"] as const).filter((k) => values[k]);
+        const rotateOnly = (["jwt", "files", "auth-secret", "emergency", "yes"] as const).filter((k) => values[k]);
         if (rotateOnly.length) throw new Error(`keys status takes no ${rotateOnly.map((k) => `--${k}`).join(", ")} (those are \`keys rotate\` flags)`);
       }
       const project = loadProject();
@@ -1365,6 +1369,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         adminToken,
         kinds,
         ...(values.yes ? { yes: true } : {}),
+        ...(values.emergency ? { emergency: true } : {}),
       });
       return 0;
     }

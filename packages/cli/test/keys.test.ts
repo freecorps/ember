@@ -569,6 +569,92 @@ describe("key rotation by secret generation", () => {
   });
 });
 
+describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => {
+  type Answer = Record<string, unknown>;
+  const NEW = { kid: "new", kty: "OKP", crv: "Ed25519", x: "x".repeat(43) };
+  /** A runtime with the feature (unless `features` says otherwise) whose /jwks keeps listing the deleted keys `stale` reads. */
+  function runtime(o: { features?: string[]; answer?: Answer | ((n: number) => Response); stale?: number; secret?: boolean } = {}) {
+    const calls: string[] = [];
+    const puts: Record<string, string> = {};
+    let jwksReads = 0;
+    const client = {
+      call: async (method: string, _path: string, body?: any) => {
+        calls.push(`${method} secret${body?.name ? ` ${body.name}` : ""}`);
+        if (method === "PUT") puts[body.name] = body.text;
+        return method === "GET" ? (o.secret === false ? [] : [{ name: "EMBER_AUTH_JWKS", type: "secret_text" }]) : null;
+      },
+    } as any;
+    let posts = 0;
+    const fetchImpl = (async (u: URL | string, init?: RequestInit) => {
+      const p = new URL(String(u)).pathname;
+      calls.push(`${init?.method ?? "GET"} ${p}`);
+      if (p === "/api/_ember/capabilities") return Response.json({ ok: true, level: 24, features: o.features ?? ["auth/status", "keys/rotate-once", "keys/rotate-emergency"] });
+      if (p === "/api/_ember/keys/rotate-emergency") {
+        expect(JSON.parse(String(init?.body))).toEqual({ emergency: true });
+        const a = o.answer ?? { ok: true, emergency: true, deletedKids: ["old1", "old2"], grantKid: "g2", kids: ["new"], keys: [NEW] };
+        return typeof a === "function" ? a(++posts) : Response.json(a);
+      }
+      if (p === "/api/auth/jwks") return Response.json({ keys: jwksReads++ < (o.stale ?? 1) ? [{ kid: "old1" }, NEW] : [NEW] });
+      return new Response("{}", { status: 404 });
+    }) as typeof fetch;
+    const sleeps: number[] = [];
+    const run = (extra: Partial<Parameters<typeof rotateKeys>[0]> = {}) =>
+      rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds: ["jwt"], emergency: true, yes: true, fetch: fetchImpl, log: () => {}, sleep: async (ms) => void sleeps.push(ms), ...extra });
+    return { run, calls, puts, sleeps };
+  }
+
+  it("deletes the keys, replaces the grant key, rewrites EMBER_AUTH_JWKS and waits until /api/auth/jwks drops them", async () => {
+    const rt = runtime({ stale: 2 });
+    const r = await rt.run();
+    expect(r.jwt).toEqual({ kids: ["new"], jwksSecret: true, emergency: { deletedKids: ["old1", "old2"], grantKid: "g2" } });
+    expect(JSON.parse(rt.puts.EMBER_AUTH_JWKS!)).toEqual({ keys: [NEW] });
+    // The feature checked first, one rotation (never retried), the secret rewritten, then /jwks read until it is clean.
+    expect(rt.calls).toEqual(["GET /api/_ember/capabilities", "POST /api/_ember/keys/rotate-emergency", "GET secret", "PUT secret EMBER_AUTH_JWKS", "GET /api/auth/jwks", "GET /api/auth/jwks", "GET /api/auth/jwks"]);
+    expect(rt.sleeps).toEqual([1500, 1500]);
+  });
+
+  it("refused without --yes, against a runtime without keys/rotate-emergency, and before any change", async () => {
+    const noYes = runtime();
+    await expect(noYes.run({ yes: false })).rejects.toThrow(/--yes/);
+    expect(noYes.calls).toEqual([]);
+    const older = runtime({ features: ["auth/status", "keys/rotate-once"] });
+    await expect(older.run()).rejects.toThrow(/does not serve keys\/rotate-emergency.*nothing was changed/);
+    expect(older.calls).toEqual(["GET /api/_ember/capabilities"]);
+  });
+
+  it("an answer without emergency: true (an older Auth DO) is refused: no secret written, /jwks not trusted", async () => {
+    const rt = runtime({ answer: { ok: true, kids: ["old1", "new"], keys: [{ kid: "old1" }, NEW] } });
+    await expect(rt.run()).rejects.toThrow(/does not confirm the emergency rotation/);
+    expect(rt.puts).toEqual({});
+    expect(rt.calls).not.toContain("GET /api/auth/jwks");
+  });
+
+  it("through the lazy entry point when it drops the argument (the runtime's 502 emergency_unconfirmed): refused, nothing written, never retried", async () => {
+    const rt = runtime({ answer: () => Response.json({ ok: false, error: { code: "emergency_unconfirmed", message: "the emergency rotation was not confirmed" } }, { status: 502 }) });
+    await expect(rt.run()).rejects.toThrow(/emergency_unconfirmed/);
+    expect(rt.puts).toEqual({});
+    expect(rt.calls.filter((c) => c.startsWith("POST"))).toHaveLength(1);
+  });
+
+  it("an answer that still lists a deleted kid, and a /jwks that never drops them, are refused", async () => {
+    const listed = runtime({ answer: { ok: true, emergency: true, deletedKids: ["old1"], kids: ["old1", "new"], keys: [{ kid: "old1" }, NEW] } });
+    await expect(listed.run()).rejects.toThrow(/still lists deleted kid\(s\) old1/);
+    const stale = runtime({ stale: Infinity });
+    await expect(stale.run()).rejects.toThrow(/still lists old1/);
+    expect(stale.sleeps).toHaveLength(59);
+    // Without an EMBER_AUTH_JWKS secret there is nothing to rewrite.
+    const noSecret = runtime({ secret: false });
+    expect((await noSecret.run()).jwt).toMatchObject({ jwksSecret: false });
+    expect(noSecret.puts).toEqual({});
+  });
+
+  it("the command: --emergency goes with --jwt alone, and keys status refuses it", async () => {
+    await expect(main(["keys", "rotate", "--emergency", "--yes"])).rejects.toThrow(/--emergency goes with --jwt alone/);
+    await expect(main(["keys", "rotate", "--jwt", "--files", "--emergency", "--yes"])).rejects.toThrow(/--emergency goes with --jwt alone/);
+    await expect(main(["keys", "status", "--emergency"])).rejects.toThrow(/--emergency/);
+  });
+});
+
 describe("ember keys status (command)", () => {
   afterEach(() => vi.unstubAllGlobals());
 
