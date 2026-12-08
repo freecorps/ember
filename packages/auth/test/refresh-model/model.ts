@@ -741,7 +741,7 @@ function snapshotResp(cfg: Config, s: St, i: number): Resp {
   return iso.key && iso.P && iso.P.kr === s.d.kr ? pageResp(cfg, s.d, s.t, page(safePoint(cfg, s.d, s.t).h)) : keyResp(cfg, s.d, s.t);
 }
 
-type Outcome = { minted: false; why: string } | { minted: true; iat: number; grant: Grant };
+export type Outcome = { minted: false; why: string } | { minted: true; iat: number; grant: Grant };
 
 /** A Worker refresh of grant `gi` in isolate `i` (all checks of §2.3 in one step). */
 export function workerRefresh(cfg: Config, s: St, i: number, g: Grant, fresh: boolean): Outcome {
@@ -820,6 +820,18 @@ export function workerRefresh(cfg: Config, s: St, i: number, g: Grant, fresh: bo
   }
   if (iat < g.iat) throw new Violation("I9", `Worker iat ${iat} below the grant's ${g.iat}`);
   return { minted: true, iat, grant: { ...g, seq: E.h, at: has(cfg, 29) ? now : E.at, iat } };
+}
+
+/**
+ * One `refresh` step: isolate `i` refreshes grant `gi` of `s` (a clone of `s0`), keeps the grant it mints, and checks
+ * I13 against `s0`. Also what b5's conformance replay runs (test/node/refresh-conformance.test.ts).
+ */
+export function refreshStep(cfg: Config, s0: St, s: St, i: number, gi: number): Outcome {
+  const g = s.gs[gi]!;
+  const o = workerRefresh(cfg, s, i, g, false);
+  if (o.minted) keepGrant(cfg, s, o.grant);
+  else if (mustServe(cfg, s0, i, g)) throw new Violation("I13", `refresh of ${grantLabel(g)} fell back (${o.why}) although nothing changed`);
+  return o;
 }
 
 /** I13: the conditions under which a refresh must be served by the Worker (fault-free traces). */
@@ -1069,12 +1081,7 @@ export function successors(cfg: Config, s0: St): Next[] {
   if (on(cfg, "refresh") && !(cfg.quietTx && d0.tx)) {
     for (let i = 0; i < s0.iso.length; i++) {
       for (let gi = 0; gi < s0.gs.length; gi++) {
-        step(`refresh(iso${i}, ${grantLabel(s0.gs[gi]!)})`, (s) => {
-          const g = s.gs[gi]!;
-          const o = workerRefresh(cfg, s, i, g, false);
-          if (o.minted) keepGrant(cfg, s, o.grant);
-          else if (mustServe(cfg, s0, i, g)) throw new Violation("I13", `refresh of ${grantLabel(g)} fell back (${o.why}) although nothing changed`);
-        });
+        step(`refresh(iso${i}, ${grantLabel(s0.gs[gi]!)})`, (s) => void refreshStep(cfg, s0, s, i, gi));
       }
     }
   }
