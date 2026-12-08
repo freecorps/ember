@@ -37,9 +37,23 @@ export const DIR_TEST_FLAG: boolean = typeof __EMBER_DIR_TEST__ === "boolean" &&
 /**
  * @internal Tests only, read only under `DIR_TEST_FLAG`: the layout secret as a Worker would carry it (the test pool
  * shares one env), the freeze threshold, the copy's batch and per-invocation RPC cap, lowered so a test reaches them,
- * and a delay before `global:main` answers a legacy page (a stalled legacy call, CR5).
+ * a delay before `global:main` answers a legacy page (a stalled legacy call, CR5), and failed registration and restore
+ * record calls (slice 4a1).
  */
-export const dirTest: { layout?: string | undefined; freezeBytes?: number | undefined; copyBatch?: number | undefined; copyRpcs?: number | undefined; legacyDelayMs?: number | undefined; failLegacy?: number | undefined } = {};
+export const dirTest: {
+  layout?: string | undefined;
+  freezeBytes?: number | undefined;
+  copyBatch?: number | undefined;
+  copyRpcs?: number | undefined;
+  legacyDelayMs?: number | undefined;
+  failLegacy?: number | undefined;
+  /** The next `failRegister` registration attempts fail before their RPC (a bucket that cannot be reached, §5). */
+  failRegister?: number | undefined;
+  /** Registration attempts made (one per pass of §4.2's path), counted while `failRegister` is set. */
+  registerAttempts?: number | undefined;
+  /** The next `failRestoreRecord` `restorePrepared` calls fail (a root that cannot be reached, §4.6). */
+  failRestoreRecord?: number | undefined;
+} = {};
 
 /** A page of `global:main`'s legacy catalog (`shardDirectory`, `legacyPage`); `legacy` and `retired` only for a caller with `p` (§6.1). */
 export interface LegacyDirectoryPage {
@@ -194,7 +208,7 @@ export interface DirShardRow {
 }
 
 /** The root's `dirOccupy` answer. */
-export type DirOccupied = DirAnswer<{ adopted: true; p: number; record: DirLayoutRecord; dirDoId: string } | { adopted: false; p: number; dirDoId: string }>;
+export type DirOccupied = DirAnswer<{ adopted: true; p: number; record: DirLayoutRecord; dirDoId: string; legacy?: LegacyPhase } | { adopted: false; p: number; dirDoId: string }>;
 /** How a bucket reaches the root (the Shard passes `rootStub(env).dirOccupy`). */
 export type OccupyCall = (a: DirOccupyArgs) => Promise<DirOccupied>;
 
@@ -210,6 +224,8 @@ export interface DirRegisterArgs extends DirLayoutArgs {
   shard: string;
   /** The directory generation the caller saw (§4.3): the secret's, or the one `global:main` returned. */
   gen?: number;
+  /** `global:main`'s forward of a shard that does not know the layout (§4.2); informational. */
+  forward?: boolean;
 }
 export interface DirImportArgs extends DirLayoutArgs {
   rows: Array<{ shard: string; registeredAt: number }>;
@@ -225,19 +241,23 @@ export interface DirPageArgs extends DirLayoutArgs {
   limit?: number;
 }
 
-/** The `{ registeredAt, gen, p, layout, legacy }` of catalog §5 (`legacy` comes from the root from slice 4a1). */
+/**
+ * The `{ registeredAt, gen, p, layout, legacy }` of catalog §5: `legacy` is the root's phase as this bucket last learned
+ * it (from `dirOccupy`, or `retired` from the mirror's answer), null when it never learned one.
+ */
 export interface DirRegistered {
   registeredAt: number;
   gen: number;
   p: number;
   layout: DirLayoutRecord;
-  legacy: null;
+  legacy: LegacyPhase | null;
 }
 
-/** The root's acknowledgment of a pair: the record it adopted and its identity. */
+/** The root's acknowledgment of a pair: the record it adopted, its identity and its `legacy` (slice 4a1). */
 interface Occupied {
   record: DirLayoutRecord;
   dirDoId: string;
+  legacy?: LegacyPhase;
 }
 
 export class DirBucket extends DirectoryObject {
@@ -316,7 +336,7 @@ export class DirBucket extends DirectoryObject {
     if (!ans.ok) return refuse(ans.code, ans.reason, ans.message);
     if (!ans.adopted) return refuse("DirectoryMismatch", "not-adopted", "the directory root has adopted no layout");
     if (negotiateDirProtocol(ans.p) === null) return refuse("DirectoryMismatch", "protocol", `the directory root answered protocol ${String(ans.p)}, below this bucket's floor`);
-    return { record: ans.record, dirDoId: ans.dirDoId };
+    return { record: ans.record, dirDoId: ans.dirDoId, ...(legacyRank(ans.legacy) >= 0 ? { legacy: ans.legacy! } : {}) };
   }
 
   /**
@@ -346,7 +366,15 @@ export class DirBucket extends DirectoryObject {
     for (const ack of acks) {
       if (!this.record()) this.setMeta("dir_layout", JSON.stringify({ layout: "buckets", n: ack.record.n, incarnation: ack.record.incarnation }));
       if (this.meta("root_do_id") !== ack.dirDoId) this.setMeta("root_do_id", ack.dirDoId);
+      if (ack.legacy !== undefined && legacyRank(ack.legacy) > legacyRank(this.meta("dir_legacy"))) this.setMeta("dir_legacy", ack.legacy);
     }
+  }
+
+  /** The root's `legacy` as this bucket learned it (§5's ack): from `dirOccupy`, at least `retired` once the mirror heard it. */
+  private legacyKnown(): LegacyPhase | null {
+    const v = this.meta("dir_legacy");
+    const known = legacyRank(v) >= 0 ? (v as LegacyPhase) : null;
+    return this.meta("mirror_stopped") === "retired" && legacyRank(known) < legacyRank("retired") ? "retired" : known;
   }
 
   /** `count(table, key) += d`, the row deleted when it reaches 0 (the counters hold only values some row has). */
@@ -426,7 +454,7 @@ export class DirBucket extends DirectoryObject {
     // Armed in this synchronous section, before the answer: the alarm's write is covered by the output gate with
     // the queued row (and a bucket that boots with a queue and no alarm arms one, `rearmAtBoot`).
     if (r.queued) this.arm(++this.sinceArmed >= MIRROR_BATCH ? now : now + MIRROR_WAIT_MS);
-    return { ok: true, registeredAt: r.registeredAt, gen: r.gen, p: DIR_PROTOCOL, layout: this.record()!, legacy: null };
+    return { ok: true, registeredAt: r.registeredAt, gen: r.gen, p: DIR_PROTOCOL, layout: this.record()!, legacy: this.legacyKnown() };
   }
 
   /** `dirImport` (the legacy copy, §9.2): rows with their `registeredAt`, `origin = legacy`, in one transaction. */
@@ -746,7 +774,7 @@ export class DirRoot extends DirectoryObject {
    * the root's value after it: `global:main` commits a transition or the freeze only once this ack names it. No
    * proposal: a read. Refused before the root adopted a layout (a `global` environment has no phases past `global`).
    */
-  legacy(a: { p: number; legacy?: LegacyPhase; frozenAt?: number }): DirLegacyAnswer {
+  legacy(a: { p: number; legacy?: LegacyPhase; frozenAt?: number; fence?: number }): DirLegacyAnswer {
     // Slice 2's path: inert in the shipped build (nothing merged, nothing persisted).
     if (!DIR_TEST_FLAG) return refuse("DirectoryMismatch", "protocol", "this runtime's directory root takes no legacy phase or freeze");
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
@@ -755,7 +783,11 @@ export class DirRoot extends DirectoryObject {
     // A root never created (a `global` environment) stays empty: nothing to merge without an adopted layout.
     const record = this.persisted ? (this.decide(), this.record()) : null;
     if (!record) return refuse("DirectoryMismatch", "not-adopted", "the directory root has adopted no layout");
+    // The ack of `copying` on behalf of `start` carries its fence (§4.1 rule 3): checked again here, raised with the merge.
+    const fenced = a.fence === undefined ? null : this.fenceRefusal(a.fence);
+    if (fenced) return fenced;
     this.storage.transactionSync(() => {
+      if (a.fence !== undefined) this.raiseFence(a.fence);
       if (a.legacy !== undefined && legacyRank(a.legacy) > legacyRank(this.legacyPhase)) this.setMeta("legacy", a.legacy);
       const had = this.frozenAt;
       if (a.frozenAt !== undefined && (had === null || a.frozenAt < had)) this.setMeta("legacy_frozen_at", String(a.frozenAt));
@@ -777,15 +809,69 @@ export class DirRoot extends DirectoryObject {
     if (a.fence !== undefined && (!Number.isSafeInteger(a.fence) || a.fence < 1)) return refuse("DirectoryFenced", "fence", "a fence is a positive integer");
     this.decide();
     const max = this.maxFence;
-    if (a.fence === undefined ? max !== 0 : a.fence < max) return refuse("DirectoryFenced", "fence", `fence ${a.fence ?? "(none)"} is below the highest seen, ${max}`);
+    const fenced = this.fenceRefusal(a.fence);
+    if (fenced) return fenced;
     const mine = this.record();
     if (mine && !sameDirLayout(mine, rec)) return refuse("DirectoryMismatch", "layout", `the root holds n = ${mine.n}, incarnation ${mine.incarnation}: a layout never changes`);
     const record: DirLayoutRecord = { layout: "buckets", n: rec.n, incarnation: rec.incarnation };
     this.storage.transactionSync(() => {
       if (!mine) this.setMeta("dir_layout", JSON.stringify(record));
-      if (a.fence !== undefined && a.fence > max) this.setMeta("max_fence", String(a.fence));
+      this.raiseFence(a.fence);
     });
     return { ok: true, record, dirDoId: this.dirDoId, maxFence: Math.max(max, a.fence ?? 0) };
+  }
+
+  /**
+   * The fence rule of §4.1 rule 3: a fence below `max_fence` is refused, and a call without one is accepted only while
+   * `max_fence = 0` (no CLI lease ever touched this environment). The registry check of the fence comes with 4b1a.
+   */
+  private fenceRefusal(fence: number | undefined): DirRefusal | null {
+    if (fence !== undefined && (!Number.isSafeInteger(fence) || fence < 1)) return refuse("DirectoryFenced", "fence", "a fence is a positive integer");
+    const max = this.maxFence;
+    return (fence === undefined ? max !== 0 : fence < max) ? refuse("DirectoryFenced", "fence", `fence ${fence ?? "(none)"} is below the highest seen, ${max}`) : null;
+  }
+  /** Inside a transaction, after `fenceRefusal` passed: an accepted fence raises `max_fence`. */
+  private raiseFence(fence: number | undefined): void {
+    if (fence !== undefined && fence > this.maxFence) this.setMeta("max_fence", String(fence));
+  }
+
+  /**
+   * `start`'s first root call (§9.1 step 2, n4): the fence is checked and raised before `global:main` records anything,
+   * and the answer carries what the lossy decision reads from the root: its restore records (V10). `restoresLost` (a
+   * reset of the root's storage, §4.5) comes with slice 6b: false until then.
+   */
+  startCheck(a: { p: number; fence?: number }): DirAnswer<{ p: number; restores: number; restoresLost: boolean; maxFence: number }> {
+    if (!DIR_TEST_FLAG) return refuse("DirectoryMismatch", "protocol", "this runtime's directory root takes no migration start");
+    if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
+    this.decide();
+    const fenced = this.fenceRefusal(a.fence);
+    if (fenced) return fenced;
+    this.storage.transactionSync(() => this.raiseFence(a.fence));
+    return { ok: true, p: DIR_PROTOCOL, restores: this.restoreCount(), restoresLost: false, maxFence: this.maxFence };
+  }
+
+  private restoreCount(): number {
+    if (!this.rows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_ember_dir_restores'").length) return 0;
+    return Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_restores")[0]?.n ?? 0);
+  }
+
+  /**
+   * `restorePrepared(nonce, at)` (§4.6, V10, V13), in both layouts from slice 4a1: `global:main` records a restore it is
+   * about to schedule, in this never-restored root, before scheduling it. Inserts `_ember_dir_restores(nonce, at)` (a
+   * re-sent call of the same restore inserts nothing) and raises `bcast_floor` to `max(bcast_floor, resyncEpoch + 1)`.
+   * In the `global` layout the root then exists holding only these rows and its marker; nothing else calls it.
+   */
+  restorePrepared(a: { nonce: string; at: number; resyncEpoch?: number }): DirAnswer<{ inserted: boolean; bcastFloor: number }> {
+    if (typeof a?.nonce !== "string" || !/^[\w.:-]{1,100}$/.test(a.nonce) || !Number.isSafeInteger(a.at) || a.at < 0) return refuse("DirectoryMismatch", "restore", "restorePrepared takes { nonce, at (ms) }");
+    const epoch = Number.isSafeInteger(a.resyncEpoch) && a.resyncEpoch! >= 0 ? a.resyncEpoch! : 0;
+    this.decide();
+    return this.storage.transactionSync(() => {
+      this.storage.sql.exec("CREATE TABLE IF NOT EXISTS _ember_dir_restores (nonce TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID");
+      const inserted = this.rows("INSERT OR IGNORE INTO _ember_dir_restores (nonce, at) VALUES (?, ?) RETURNING nonce", a.nonce, a.at).length > 0;
+      const floor = Math.max(Number(this.meta("bcast_floor") ?? "0"), epoch + 1);
+      if (String(floor) !== this.meta("bcast_floor")) this.setMeta("bcast_floor", String(floor));
+      return { ok: true as const, inserted, bcastFloor: floor };
+    });
   }
 
   /** `dirOccupy` (§4.5): inserts the pairs of bucket `b` (insert-only), answers the record and `dir_do_id`. */
@@ -804,7 +890,7 @@ export class DirRoot extends DirectoryObject {
     this.storage.transactionSync(() => {
       for (const [ns, grp] of a.pairs) this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_occupancy (ns, grp, bucket) VALUES (?, ?, ?)", ns, grp, a.b);
     });
-    return { ok: true, adopted: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId };
+    return { ok: true, adopted: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, legacy: this.legacyPhase };
   }
 
   /**

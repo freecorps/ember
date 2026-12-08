@@ -94,6 +94,22 @@ describe("PITR bookmarks", () => {
     expect(rows.slice(-1)).toMatchObject([{ reason: "deploy-missed:test-version-1", bookmark: "" }]);
   });
 
+  it("two concurrent prepares: the reservation is taken before the first await, so the second is refused at once (F6)", async () => {
+    const shard = "pitr:concurrent";
+    await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard });
+    let release: (u: string) => void = () => {};
+    await runInDurableObject(shardStub(shard), (_i: Shard, state) => {
+      (state.storage as { onNextSessionRestoreBookmark: (b: string) => Promise<string> }).onNextSessionRestoreBookmark = () => new Promise<string>((r) => (release = r));
+    });
+    const bookmark = (await shardStub(shard).bookmarks(shard))[0]!.bookmark;
+    const first = shardStub(shard).restorePrepare(shard, bookmark, "c1");
+    // The first one is now parked in its scheduling call: the second is answered without waiting for it.
+    for (let n = 0; n < 100 && !(await runInDurableObject(shardStub(shard), (i: Shard) => (i as unknown as { restoring: string | null }).restoring)); n++) await new Promise((r) => setTimeout(r, 5));
+    expect(await failure(shardStub(shard).restorePrepare(shard, bookmark, "c2"))).toMatch(/restore_in_progress/);
+    release(UNDO);
+    expect(await first).toMatchObject({ undo: UNDO });
+  });
+
   it("restore state machine: finish refuses until the restore applied, then completes once per nonce", async () => {
     const shard = "pitr:finish";
     await api("mutation", { fn: "messages:send", args: { channel: "c", body: "x" }, shard });

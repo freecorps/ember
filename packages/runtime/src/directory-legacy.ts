@@ -8,9 +8,9 @@
 // `global`, `legacyMirror` refuses and `registerShard` is today's. Pure SQL over the host's driver and meta, plus the
 // RPCs the host passes in: no Cloudflare API, so the Shard owns the stubs (counted, PLAN D16).
 
-import { bucketOf, DIR_PROTOCOL, EmberError, negotiateDirProtocol, REPLICATED_SOURCE, type DirLayoutRecord, type SqlDriver, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, EmberError, isDirBuckets, isDirIncarnation, negotiateDirProtocol, REPLICATED_SOURCE, type DirLayoutRecord, type SqlDriver, type UnavailableData } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
-import { DIR_IMPORT_MAX, DIR_TEST_FLAG, dirTest, legacyRank, MIRROR_BATCH, type DirAnswer, type DirImportArgs, type DirLegacyAnswer, type DirRegisterArgs, type DirRegistered, type DirShardRow, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase } from "./directory.ts";
+import { DIR_IMPORT_MAX, DIR_TEST_FLAG, dirTest, legacyRank, MIRROR_BATCH, type DirAnswer, type DirImportArgs, type DirLegacyAnswer, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirShardRow, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase } from "./directory.ts";
 import { DIRECTORY_TABLE, ensureBroadcastTables, upsertLegacyRow } from "./replicated.ts";
 
 /** The mirror's size cap (§9.2, V5): 50% of the 7 GB alert. */
@@ -38,7 +38,15 @@ export interface LegacyHost {
   setMeta(k: string, v: string): void;
   deleteMeta(k: string): void;
   databaseSize(): number;
-  dirLegacy(a: { p: number; legacy?: LegacyPhase; frozenAt?: number }): Promise<DirLegacyAnswer>;
+  dirLegacy(a: { p: number; legacy?: LegacyPhase; frozenAt?: number; fence?: number }): Promise<DirLegacyAnswer>;
+  /** `start`'s root calls (§9.1 step 2): the fence check with the restore records, then the fenced adoption. */
+  rootStart(a: { p: number; fence?: number }): Promise<DirAnswer<{ restores: number; restoresLost: boolean }>>;
+  adopt(a: { record: DirLayoutRecord; fence?: number }): Promise<DirAnswer<{ record: DirLayoutRecord }>>;
+  /** A restore of `global:main` is reserved or pending (F6): `start` is refused meanwhile. */
+  restoreBusy(): boolean;
+  /** The lossy decision's local evidence (F7): `EMBER_REGISTRY` bound, and `global:main`'s own restore traces. */
+  hasRegistry: boolean;
+  restoreTraces(): boolean;
   bucket(b: number): {
     dirImport(a: DirImportArgs): Promise<DirAnswer<{ p: number; inserted: number; existing: number }>>;
     dirRegister(a: DirRegisterArgs): Promise<DirAnswer<DirRegistered>>;
@@ -92,6 +100,19 @@ function wtf8(b: Uint8Array): string {
 const storedName = (raw: unknown): string => wtf8(raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer));
 
 const unavailable = (message: string, reason: "directory" | "protocol" = "directory"): LegacyMirrorAnswer => ({ ok: false, code: "Unavailable", reason, message: `ember: ${message}` });
+
+/** `registerShard`'s answer to a forward in `buckets` mode (§4.2): what the shard persists. */
+export interface ForwardAck {
+  registeredAt: number;
+  gen: number;
+  layout: DirLayoutRecord;
+  legacy: LegacyPhase;
+}
+
+/** `start`'s answer (§9.1 step 2): refusals carry the admin error code the endpoint answers with. */
+export type StartAnswer =
+  | { ok: true; legacy: LegacyPhase; lossy: boolean; record: DirLayoutRecord }
+  | { ok: false; code: "unavailable" | "bad_request" | "directory_busy" | "directory_fenced" | "directory_unavailable"; message: string };
 
 export class LegacyCatalog {
   /** The root-first commit in flight (V2: at most one), and whether this boot read the root's freeze (FF4, §4.6). */
@@ -152,7 +173,7 @@ export class LegacyCatalog {
    * proposal (above), so the commit that clears it covers whatever the root may have merged. False when the root did
    * not ack.
    */
-  private rootFirst(proposal: { legacy?: LegacyPhase; frozenAt?: number }): Promise<boolean> {
+  private rootFirst(proposal: { legacy?: LegacyPhase; frozenAt?: number }, fence?: number): Promise<boolean> {
     const freeze = proposal.frozenAt !== undefined;
     if (freeze) this.freezing++;
     const run = (this.inflight ?? Promise.resolve(true)).then(async () => {
@@ -162,8 +183,9 @@ export class LegacyCatalog {
         const frozenAt = pending.frozenAt === undefined ? proposal.frozenAt : proposal.frozenAt === undefined ? pending.frozenAt : Math.min(pending.frozenAt, proposal.frozenAt);
         if (legacy !== undefined || frozenAt !== undefined) this.host.setMeta("dir_root_pending", JSON.stringify({ ...(legacy !== undefined ? { legacy } : {}), ...(frozenAt !== undefined ? { frozenAt } : {}) }));
         const frozen = this.frozenAt;
-        const ans = await this.host.dirLegacy({ p: DIR_PROTOCOL, legacy: legacyRank(legacy) > legacyRank(this.phase) ? legacy! : this.phase, ...(frozenAt !== undefined ? { frozenAt } : frozen !== null ? { frozenAt: frozen } : {}) });
+        const ans = await this.host.dirLegacy({ p: DIR_PROTOCOL, legacy: legacyRank(legacy) > legacyRank(this.phase) ? legacy! : this.phase, ...(frozenAt !== undefined ? { frozenAt } : frozen !== null ? { frozenAt: frozen } : {}), ...(fence !== undefined ? { fence } : {}) });
         if (!ans.ok) {
+          this.rootRefusal = ans;
           // A refusal (no layout adopted, another protocol): the root merged nothing, so nothing this call carried is pending.
           this.host.deleteMeta("dir_root_pending");
           throw new Error(`${ans.code} (${ans.reason}): ${ans.message}`);
@@ -194,15 +216,47 @@ export class LegacyCatalog {
     return run;
   }
 
+  /** The root's last refusal of a root-first call (`start` tells a fenced ack from an unreachable root). */
+  private rootRefusal: DirRefusal | null = null;
+  /** `start`'s reservation (F6): set before its first await; `restorePrepare` of `global:main` is refused meanwhile. */
+  starting = false;
+
   /**
-   * @internal Test scaffolding (slice 4a1's `start` replaces it): `copying`, root-first, once the root adopted a
-   * layout. Refused without the test flag.
+   * `POST /shards/migration { start, n, incarnation, fence? }` (§9.1 step 2), under a reservation set before the first
+   * await and refused while a restore of `global:main` is reserved or pending (F6): the root checks and raises the
+   * fence before anything is recorded (n4); the lossy decision reads the root's restore records and `global:main`'s own
+   * traces (F7; slice 5a records the `legacy` loss it decides, cause `flip:<incarnation>`); the root adopts the record
+   * with the fence; then `copying`, root-first with the fence (V2). Idempotent: a re-run finds the record adopted and
+   * `copying` committed. Refused without the test flag (inert until slice 6b's bucket-support marker).
    */
-  async start(): Promise<{ ok: boolean; legacy: LegacyPhase }> {
-    if (!DIR_TEST_FLAG) throw new EmberError("Unavailable", "ember: the bucketed catalog's migration is not available in this runtime", { reason: "protocol" } satisfies UnavailableData);
-    const ok = this.phase !== "global" || (await this.rootFirst({ legacy: "copying" }));
-    if (ok) this.host.wake(Date.now());
-    return { ok, legacy: this.phase };
+  async start(a: { n: number; incarnation: string; fence?: number }): Promise<StartAnswer> {
+    if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
+    if (!isDirBuckets(a?.n) || !isDirIncarnation(a?.incarnation)) return { ok: false, code: "bad_request", message: "start needs n (a power of two in 16..4096) and an incarnation" };
+    if (a.fence !== undefined && (!Number.isSafeInteger(a.fence) || a.fence < 1)) return { ok: false, code: "bad_request", message: "a fence is a positive integer" };
+    if (this.starting || this.host.restoreBusy()) return { ok: false, code: "directory_busy", message: "ember: a restore of global:main or another migration start is in progress; retry once it is done" };
+    this.starting = true;
+    try {
+      const record: DirLayoutRecord = { layout: "buckets", n: a.n, incarnation: a.incarnation };
+      const fence = a.fence !== undefined ? { fence: a.fence } : {};
+      const refused = (r: DirRefusal): StartAnswer =>
+        r.code === "DirectoryFenced" ? { ok: false, code: "directory_fenced", message: r.message } : { ok: false, code: r.reason === "layout" ? "bad_request" : "directory_unavailable", message: `${r.code} (${r.reason}): ${r.message}` };
+      const checked = await this.host.rootStart({ p: DIR_PROTOCOL, ...fence });
+      if (!checked.ok) return refused(checked);
+      const lossy = !this.host.hasRegistry || checked.restores > 0 || checked.restoresLost || this.host.restoreTraces();
+      const adopted = await this.host.adopt({ record, ...fence });
+      if (!adopted.ok) return refused(adopted);
+      if (this.phase === "global") {
+        this.rootRefusal = null;
+        if (!(await this.rootFirst({ legacy: "copying" }, a.fence))) {
+          const r = this.rootRefusal as DirRefusal | null;
+          return r ? refused(r) : { ok: false, code: "directory_unavailable", message: "ember: the directory root did not ack `copying`; retry" };
+        }
+      }
+      this.host.wake(Date.now());
+      return { ok: true, legacy: this.phase, lossy, record: adopted.record };
+    } finally {
+      this.starting = false;
+    }
   }
 
   /**
@@ -343,10 +397,11 @@ export class LegacyCatalog {
    * Otherwise `register` runs the targets' half with the row written here: the dual write's time (the bucket's), or,
    * from `copying` on, a forward to the shard's bucket first (a refusal refuses the registration) and its time (V12).
    */
-  async register(shard: string, dir: { registeredAt?: unknown } | undefined, targets: () => { registered: boolean; snapshot: boolean }): Promise<{ registered: boolean; snapshot: boolean } | undefined> {
+  async register(shard: string, dir: { registeredAt?: unknown } | undefined, targets: () => { registered: boolean; snapshot: boolean }): Promise<{ registered: boolean; snapshot: boolean; dir?: ForwardAck } | undefined> {
     // `global:main` is never in the catalog (the copy and the mirror skip it): its own registration stays today's no-op.
     if (!DIR_TEST_FLAG || !isValidShardName(shard) || shard === REPLICATED_SOURCE) return undefined;
     let at = Number.isSafeInteger(dir?.registeredAt) && (dir!.registeredAt as number) >= 0 ? (dir!.registeredAt as number) : undefined;
+    let ack: ForwardAck | undefined;
     if (this.phase === "global") {
       // Today's path in `global` without a dual write (K2): before `copying` no shard holds the secret in production
       // (§9.1), so only a test layout reaches a freeze here.
@@ -354,9 +409,12 @@ export class LegacyCatalog {
     } else if (at === undefined) {
       const rec = this.record;
       const b = rec ? bucketOf(shard, rec.n) : -1;
-      const r = rec ? await this.host.bucket(b).dirRegister({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard }) : null;
+      const r = rec ? await this.host.bucket(b).dirRegister({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard, forward: true }) : null;
       if (!r?.ok) throw new EmberError("Unavailable", `ember: global:main could not forward ${shard}'s registration to its bucket${r ? `: ${r.code} (${r.reason}) ${r.message}` : ""}; retry`, { reason: "directory" } satisfies UnavailableData);
       at = r.registeredAt;
+      // The authoritative ack (§4.2): the layout, the root's `legacy` (the higher of the bucket's and this one's) and the
+      // generation; the shard persists `dir_layout` from it.
+      ack = { registeredAt: r.registeredAt, gen: r.gen, layout: r.layout, legacy: legacyRank(r.legacy) > legacyRank(this.phase) ? r.legacy! : this.phase };
     }
     // The dual write (also in `global`) and the forward: the row before the ack (V12), but for the freeze; after
     // retirement no legacy row (slice 3a+). The targets' half runs in the write's transaction either way.
@@ -367,7 +425,7 @@ export class LegacyCatalog {
         out = targets();
       }),
     );
-    return { registered: inserted > 0, snapshot: out.snapshot };
+    return { registered: inserted > 0, snapshot: out.snapshot, ...(ack ? { dir: ack } : {}) };
   }
 
   /**

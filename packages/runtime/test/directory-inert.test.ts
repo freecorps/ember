@@ -53,14 +53,16 @@ describe("the build without the test flag (the one that ships)", () => {
   it("global:main's slice-2 RPCs refuse and write nothing", async () => {
     expect(await gm().legacyMirror({ p: DIR_PROTOCOL, rows: [{ shard: "inert:mirrored", registeredAt: 1 }] })).toMatchObject({ ok: false, code: "Unavailable", reason: "protocol" });
     expect(await rowsOf(gm(), "SELECT shard FROM _ember_shard_directory WHERE shard = 'inert:mirrored'")).toEqual([]);
-    const refused = await gm().dirLegacyStart().then(() => null, (e: unknown) => e);
-    expect(String(refused)).toMatch(/not available in this runtime/);
+    expect(await gm().dirStart({ n: 32, incarnation: "inc", fence: 1 })).toMatchObject({ ok: false, code: "unavailable", message: expect.stringMatching(/not available in this runtime/) });
     expect(await rowsOf(gm(), "SELECT k FROM _ember_rt_meta WHERE k LIKE 'dir_%'")).toEqual([]);
   });
 
   it("the always-on admin endpoints answer a global layout and an empty quarantine", async () => {
     const m = (await (await call("/api/_ember/shards/migration")).json()) as Record<string, unknown>;
     expect(m).toMatchObject({ ok: true, layout: "global", legacy: "global", legacyFrozenAt: null, quarantined: 0 });
+    // `start` (slice 4a1) is not served without the flag: POST stays 405, with or without a body.
+    expect((await call("/api/_ember/shards/migration", { method: "POST" })).status).toBe(405);
+    expect((await call("/api/_ember/shards/migration", { method: "POST", body: JSON.stringify({ start: true, n: 32, incarnation: "inc" }) })).status).toBe(405);
     expect(await (await call("/api/_ember/shards/quarantine")).json()).toEqual({ ok: true, entries: [], drops: [], next: null, dropped: [] });
     expect(await rowsOf(gm(), "SELECT name FROM sqlite_master WHERE name LIKE '_ember_dir_%'")).toEqual([]);
   });

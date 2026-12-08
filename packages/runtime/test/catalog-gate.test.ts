@@ -5,7 +5,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { Shard } from "../src/index.ts";
-import { shardStub } from "./helpers.ts";
+import { api, shardStub } from "./helpers.ts";
 
 /** The private parts of a Shard this test drives. */
 type Inner = {
@@ -87,6 +87,23 @@ describe("#207: the catalog barrier holds for scheduled mutations", () => {
       expect(retry.ok).toBe(true);
       expect(state.storage.sql.exec(`SELECT count(*) AS n FROM "runs" WHERE "label" = 'after-recovery'`).one().n).toBe(1);
     });
+  });
+
+  it("the global layout keeps today's answer over HTTP: a gate failure is 400 Unavailable, never 503 + Retry-After (slice 4a1, K2)", async () => {
+    // Slice 4a1's Worker answers 503 only to a mutation the `buckets` gate refused (its internal `gate` field); this
+    // build has no layout, so the `.e2ee()` gate's failure keeps its final 400.
+    const shard = `gate-http:${crypto.randomUUID()}`;
+    await runInDurableObject(shardStub(shard), async (inst: Shard) => {
+      const inner = inst as unknown as Inner;
+      inner.hasE2eeTablesMemo = true;
+      inner.registerInCatalog = async () => {
+        throw new Error("rpc exploded");
+      };
+    });
+    const r = await api("mutation", { fn: "jobs:record", args: { label: "http-global" }, shard });
+    expect(r.status).toBe(400);
+    expect(r.body).toMatchObject({ ok: false, error: { code: "Unavailable" } });
+    expect(r.body.error.data).toBeUndefined();
   });
 
   it("a job canceled while catalog registration is in flight does not run when registration finishes", async () => {

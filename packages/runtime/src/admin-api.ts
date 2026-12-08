@@ -15,7 +15,7 @@ import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirRootStatus, type LegacyDirectoryPage } from "./directory.ts";
 import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
-import { CALLER_MAX, QUARANTINE_PAGE, type LegacyStatus, type QuarantineDrop, type QuarantineEntry } from "./directory-legacy.ts";
+import { CALLER_MAX, QUARANTINE_PAGE, type LegacyStatus, type QuarantineDrop, type QuarantineEntry, type StartAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
 import { parse } from "./wire.ts";
@@ -232,6 +232,7 @@ export interface AdminShardRpc {
   shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
   legacyPage(o?: { after?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
   dirMigrationStatus(): Promise<LegacyStatus>;
+  dirStart(a: { n: number; incarnation: string; fence?: number }): Promise<StartAnswer>;
   dirQuarantine(o?: { drop?: string[] | "all"; caller?: string | null; after?: number; limit?: number }): Promise<{ entries: QuarantineEntry[]; drops: QuarantineDrop[]; next: number | null; dropped: string[] }>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
@@ -815,6 +816,8 @@ function directoryCapabilities(env: EmberEnv): DirectoryCapabilities {
  * (its root-only fields advisory); a root that cannot be read makes them `unknown`, with a note (X-m1).
  */
 async function handleShardsMigration(request: Request, deps: AdminDeps): Promise<Response> {
+  // `POST { start, n, incarnation, fence? }` (catalog §9.1 step 2, slice 4a1): test flag only until slice 6b's marker.
+  if (request.method === "POST" && DIR_TEST_FLAG) return handleMigrationStart(request, deps);
   if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
   let gm: LegacyStatus;
   try {
@@ -851,6 +854,29 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
  * `GET`/`POST /shards/quarantine` (catalog §9.2, P1): the legacy copy's quarantine, paged (`?after=<rowId>&limit=`,
  * ≤ 1,000; `next`), with the 100 most recent drops; `{ drop: names | "all", caller? }` prunes (`caller` ≤ 200 chars).
  */
+/** `start` (§9.1 step 2): global:main's reservation, the root's fence, the lossy decision, adoption, root-first `copying`. */
+async function handleMigrationStart(request: Request, deps: AdminDeps): Promise<Response> {
+  const usage = "body must be { start: true, n, incarnation, fence? }";
+  const text = await readLimitedText(request, 4096);
+  type Body = { start?: unknown; n?: unknown; incarnation?: unknown; fence?: unknown };
+  let b: Body | null = null;
+  try {
+    b = text === null ? null : (parse(text) as Body | null);
+  } catch {
+    // b stays null
+  }
+  if (!b || b.start !== true || typeof b.n !== "number" || typeof b.incarnation !== "string" || (b.fence !== undefined && typeof b.fence !== "number")) return deps.error(400, "bad_request", usage);
+  let r: StartAnswer;
+  try {
+    r = await deps.stub(REPLICATED_SOURCE).dirStart({ n: b.n, incarnation: b.incarnation, ...(b.fence !== undefined ? { fence: b.fence as number } : {}) });
+  } catch (e) {
+    return deps.error(503, "directory_unavailable", `global:main could not start the migration: ${String((e as Error)?.message ?? e).slice(0, 300)}; retry`);
+  }
+  if (r.ok) return deps.json({ ok: true, legacy: r.legacy, lossy: r.lossy, record: r.record });
+  const status = r.code === "bad_request" ? 400 : r.code === "directory_busy" || r.code === "directory_fenced" ? 409 : 503;
+  return deps.error(status, r.code, r.message);
+}
+
 async function handleShardsQuarantine(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
   const gm = deps.stub(REPLICATED_SOURCE);
   if (request.method === "GET") {
