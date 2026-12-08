@@ -253,7 +253,8 @@ export class FakeEmberServer {
    * Shards whose mutations are held, as a runtime holds them while the shard's registration in the bucketed catalog
    * fails (catalog §5): no `mres`, nothing run. Only `holdMutations` turns it on (existing tests are unchanged).
    */
-  private readonly holding = new Map<string, Array<{ ws: FakeSocket; msg: Extract<ClientMessage, { t: "mut" }> }>>();
+  /** Held mutations per shard, each with the identity and dedup key of its frame's arrival (the runtime's `Pending.ctx` and `dedup`). */
+  private readonly holding = new Map<string, Array<{ ws: FakeSocket; msg: Extract<ClientMessage, { t: "mut" }>; identity: FakeIdentity | null; key: string }>>();
   readonly queries: Record<string, FakeQuery>;
   readonly mutations: Record<string, FakeMutation>;
   readonly sockets = new Set<FakeSocket>();
@@ -385,7 +386,7 @@ export class FakeEmberServer {
   releaseMutations(shard: string): void {
     const q = this.holding.get(shard) ?? [];
     this.holding.delete(shard);
-    for (const h of q) if (h.ws.readyState === 1) this.mut(this.shard(shard), h.ws, h.msg);
+    for (const h of q) if (h.ws.readyState === 1) this.runMut(this.shard(shard), h.ws, h.msg, h.identity, h.key);
   }
 
   /** Open sockets of a shard. */
@@ -697,8 +698,13 @@ export class FakeEmberServer {
     const hit = shard.dedup.get(key);
     if (hit) return this.send(ws, { ...hit, mid: msg.mid });
     const held = this.holding.get(ws.shard);
-    if (held) return void held.push({ ws, msg });
-    const out = this.runMutation(shard, msg.fn, msg.args, ws.identity, { ws, mid: msg.mid });
+    if (held) return void held.push({ ws, msg, identity: ws.identity, key });
+    this.runMut(shard, ws, msg, ws.identity, key);
+  }
+
+  /** Runs a mutation frame as the identity it arrived with, recording its `mres` under that arrival's dedup key. */
+  private runMut(shard: ShardState, ws: FakeSocket, msg: Extract<ClientMessage, { t: "mut" }>, identity: FakeIdentity | null, key: string): void {
+    const out = this.runMutation(shard, msg.fn, msg.args, identity, { ws, mid: msg.mid });
     const mres: Extract<ServerMessage, { t: "mres" }> = out.ok
       ? { t: "mres", mid: msg.mid, ok: true, value: out.value, version: out.version }
       : { t: "mres", mid: msg.mid, ok: false, error: out.error };
