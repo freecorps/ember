@@ -3,8 +3,9 @@ import { emberAuth, type AuthDurableObject, type AuthRpc, type EmberAuth, type E
 import type { InternalRefreshForTests } from "../src/refresh/test-flag.ts";
 import { emberAuthLazy } from "../src/lazy.ts";
 import { withInternalRefreshForTests, withRotationDelayForTests } from "../src/refresh/test-flag.ts";
-import { defineAuth, resolveAuthConfig } from "../src/define.ts";
+import { defineAuth, resolveAuthConfig, type EmberAuthConfig } from "../src/define.ts";
 import { authStaticSettings, staticSettingsOfResolved } from "../src/settings.ts";
+import { apiKey } from "@better-auth/api-key";
 import config from "./auth.config.ts";
 import passwordsConfig from "./passwords.config.ts";
 
@@ -90,6 +91,12 @@ export const feedSwitch = {
   /** Added to `Date.now()` for the feed's clock (prune, safe point). */
   offset: 0,
   beforeKeyPage: undefined as (() => Promise<void>) | undefined,
+  /** b3: the config variant of the next object a test creates (`updateAge: 0`, `deferSessionRefresh`, api keys). */
+  variant: undefined as Variant | undefined,
+  /** b3: awaited inside `ember.claims` (a sign-out committing while `claims` awaits: the final check). */
+  claimsHold: undefined as (() => Promise<void>) | undefined,
+  /** b3: `ember.claims` also reads `user.image` (a claim on a column `ignoreColumns` leaves out: the drift check). */
+  claimsImage: false,
 };
 export const feedDefaults = { ...feedSwitch };
 const feedFlag: InternalRefreshForTests = {
@@ -119,11 +126,47 @@ const feedFlag: InternalRefreshForTests = {
  * `changeEmail`); `columnConfig` adds a session column (`deviceLabel`): "a re-create with a new session column".
  */
 const feedConfig = defineAuth((e) => {
-  const c = resolveAuthConfig(config, e as Record<string, unknown>);
+  const c = resolveAuthConfig(config, e as Record<string, unknown>) as EmberAuthConfig;
+  const claims = c.ember!.claims!;
   return {
     ...c,
     emailAndPassword: { ...c.emailAndPassword!, revokeSessionsOnPasswordReset: true },
     user: { ...c.user, changeEmail: { enabled: true, updateEmailWithoutVerification: true } },
+    ember: {
+      ...c.ember,
+      claims: async (s) => {
+        await feedSwitch.claimsHold?.();
+        return { ...(await claims(s)), ...(feedSwitch.claimsImage ? { img: (s.user as { image?: string | null }).image ?? null } : {}) };
+      },
+    },
+  };
+});
+/** b3's issuance variants of the feed config. */
+const sessionVariant = (session: Record<string, unknown>) =>
+  defineAuth((e) => {
+    const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
+    return { ...c, session: { ...c.session, ...session } };
+  });
+/** The api-key plugin with a second header and a custom getter that reads the bearer, keys of 32 alphanumerics (a session token's shape). */
+export const API_KEY_HEADERS = ["x-api-key", "x-second-key"];
+const apiKeyConfig = defineAuth((e) => {
+  const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
+  const alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  return {
+    ...c,
+    plugins: [
+      ...(c.plugins ?? []).filter((p) => p.id !== "api-key"),
+      apiKey({
+        enableSessionForAPIKeys: true,
+        apiKeyHeaders: API_KEY_HEADERS,
+        defaultKeyLength: 32,
+        customKeyGenerator: () => Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => alnum[b % alnum.length]).join(""),
+        customAPIKeyGetter: (ctx) => {
+          const h = ctx.headers?.get("authorization") ?? "";
+          return h.toLowerCase().startsWith("bearer ") ? h.slice(7).trim() : (API_KEY_HEADERS.map((n) => ctx.headers?.get(n)).find(Boolean) ?? null);
+        },
+      }),
+    ],
   };
 });
 const columnConfig = defineAuth((e) => {
@@ -135,23 +178,30 @@ const requiredConfig = defineAuth((e) => {
   const c = resolveAuthConfig(feedConfig, e as Record<string, unknown>);
   return { ...c, session: { ...c.session, additionalFields: { deviceLabel: { type: "string", required: true } } } };
 });
-type Variant = "base" | "column" | "required";
-const variantOf = (): Variant => (feedSwitch.rebuild ? "required" : feedSwitch.column ? "column" : "base");
+type Variant = "base" | "column" | "required" | "updateAge0" | "defer" | "apikey";
+const variantOf = (): Variant => feedSwitch.variant ?? (feedSwitch.rebuild ? "required" : feedSwitch.column ? "column" : "base");
+const VARIANT_CONFIGS: Record<Variant, ReturnType<typeof defineAuth>> = {
+  base: feedConfig,
+  column: columnConfig,
+  required: requiredConfig,
+  updateAge0: sessionVariant({ updateAge: 0 }),
+  defer: sessionVariant({ deferSessionRefresh: true }),
+  apikey: apiKeyConfig,
+};
 const feedFactories = new Map<string, EmberAuth>();
 /** The `emberAuth` serving the feed object `name` (its Worker side: `fetch` routes to that object). */
 export function feedAuthOf(name: string, variant: Variant = variantOf()): EmberAuth {
   const key = `${name}:${variant}`;
   let a = feedFactories.get(key);
   if (!a) {
-    const c = variant === "required" ? requiredConfig : variant === "column" ? columnConfig : feedConfig;
-    a = emberAuth(c, withInternalRefreshForTests({ project: "acme", binding: "AUTH_FEED", instance: name, strictHashing: true }, feedFlag));
+    a = emberAuth(VARIANT_CONFIGS[variant], withInternalRefreshForTests({ project: "acme", binding: "AUTH_FEED", instance: name, strictHashing: true }, feedFlag));
     feedFactories.set(key, a);
   }
   return a;
 }
 type Inner = AuthDurableObject & { boot(): Promise<void> };
 type InnerClass = new (ctx: DurableObjectState, env: Record<string, unknown>, o: { deferBoot: true }) => Inner;
-const VARIANTS: Variant[] = ["base", "column", "required"];
+const VARIANTS = Object.keys(VARIANT_CONFIGS) as Variant[];
 export class FeedAuth extends DurableObject {
   inner!: Inner;
   constructor(ctx: DurableObjectState, e: Record<string, unknown>) {

@@ -8,7 +8,23 @@ import { describe, expect, it } from "vitest";
 import { migrate, type SqlLike } from "../../src/ddl.ts";
 import { defineAuth } from "../../src/define.ts";
 import { resolveAuthOptions } from "../../src/options.ts";
-import { dropFeed, FEED_TABLE, feedDDL, feedHead, installFeed, PAGE_SIZE, PRUNE_PAGES_PER_CALL, pruneFeed, recordClaimsVersion, SafePoint, type FeedSettings } from "../../src/refresh/feed.ts";
+import {
+  dropFeed,
+  FEED_TABLE,
+  feedDDL,
+  feedHead,
+  FOLDED_TABLE,
+  installFeed,
+  PAGE_SIZE,
+  PRUNE_FOLDED_PER_CALL,
+  PRUNE_PAGES_PER_CALL,
+  pruneFeed,
+  recordClaimsVersion,
+  SafePoint,
+  SPILL_TABLE,
+  WINDOW_PAGES,
+  type FeedSettings,
+} from "../../src/refresh/feed.ts";
 
 function db() {
   const d = new DatabaseSync(":memory:");
@@ -88,7 +104,7 @@ describe("refresh/feed.ts", () => {
     sql.exec(`UPDATE "user" SET "name" = 'C' WHERE "id" = 'u1'`);
     expect(feedHead(sql)).toBe(1);
     // A prune past retention of everything: page(head) stays, so the head and its row stay.
-    tx(() => expect(pruneFeed(sql, { head: 1, retentionMs: 1, now: Date.now() + 10_000 })).toBe(0));
+    tx(() => expect(pruneFeed(sql, { head: 1, retentionMs: 1, now: Date.now() + 10_000 }).floor).toBe(0));
     expect(sql.exec(`SELECT k FROM "${FEED_TABLE}"`).toArray()).toEqual([{ k: "u:u1" }]);
     sql.exec(`INSERT INTO "${FEED_TABLE}" (k, at) VALUES ('x', 0)`);
     sql.exec(`DELETE FROM "${FEED_TABLE}"`);
@@ -105,18 +121,26 @@ describe("refresh/feed.ts", () => {
     expect(sql.exec(`SELECT k FROM "${FEED_TABLE}" ORDER BY seq`).toArray().map((r) => r.k)).toEqual(["u:u2", "u:u1", "u:u2"]);
   });
 
-  it(`the prune deletes at most ${PRUNE_PAGES_PER_CALL} pages per call, scanning by seq`, () => {
+  it(`the prune: step 1 drops at most ${PRUNE_FOLDED_PER_CALL} folded pages per call, step 3 waits for an empty spill, then ${PRUNE_PAGES_PER_CALL} exact pages`, () => {
     const { sql, options, tx } = db();
     tx(() => installFeed(sql, feedDDL(options, {}), true));
-    const pages = PRUNE_PAGES_PER_CALL + 4;
+    const pages = 2 * PRUNE_FOLDED_PER_CALL + WINDOW_PAGES - 8;
     sql.exec(`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) INSERT INTO "${FEED_TABLE}" (k, at) SELECT 's:' || x, 0 FROM c`, pages * PAGE_SIZE + 3);
     const head = feedHead(sql);
     const now = Date.now();
-    let floor = 0;
-    tx(() => (floor = pruneFeed(sql, { head, retentionMs: 1, now })));
-    expect(floor).toBe(PRUNE_PAGES_PER_CALL * PAGE_SIZE);
-    tx(() => (floor = pruneFeed(sql, { head, retentionMs: 1, now })));
-    expect(floor).toBe(pages * PAGE_SIZE);
+    const folded = () => Number(sql.exec(`SELECT count(*) AS n FROM "${FOLDED_TABLE}"`).toArray()[0]!.n);
+    // The fold trigger kept the newest 16 pages exact (page(head) among them) and folded the rest.
+    const exactFrom = (pages - WINDOW_PAGES + 1) * PAGE_SIZE;
+    expect(folded()).toBe(pages - WINDOW_PAGES + 1);
+    let r = { floor: 0, spillChanged: false };
+    tx(() => (r = pruneFeed(sql, { head, retentionMs: 1, now })));
+    expect(r).toEqual({ floor: exactFrom, spillChanged: true });
+    expect(folded()).toBe(pages - WINDOW_PAGES + 1 - PRUNE_FOLDED_PER_CALL);
+    tx(() => (r = pruneFeed(sql, { head, retentionMs: 1, now })));
+    // The spill drained in this call, so step 3 ran in it too, up to page(head).
+    expect(folded()).toBe(0);
+    expect(sql.exec(`SELECT count(*) AS n FROM "${SPILL_TABLE}"`).toArray()[0]!.n).toBe(0);
+    expect(r.floor).toBe(pages * PAGE_SIZE);
     expect(sql.exec(`SELECT min(seq) AS s FROM "${FEED_TABLE}"`).toArray()[0]!.s).toBe(pages * PAGE_SIZE);
     // The scan is on the primary key's range, never on `at`.
     const plan = sql.exec(`EXPLAIN QUERY PLAN SELECT max(at) AS at FROM "${FEED_TABLE}" WHERE seq >= 0 AND seq < 4096`).toArray().map((r) => String(r.detail));

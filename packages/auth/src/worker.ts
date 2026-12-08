@@ -19,7 +19,7 @@ import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, t
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
 import { withFetchTimeout } from "./fetch-timeout.ts";
 import { hiddenFieldsOf, hiddenUserFieldsOf, withoutHidden } from "./hidden.ts";
-import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type PasswordHooks, type UserChangeEvent } from "./options.ts";
+import { EMBER_SESSION_ENDPOINT, LOCAL_DEV_VAR, resolveAuthOptions, strictSessionRequest, userPasswordHooks, type CapturedSession, type PasswordHooks, type UserChangeEvent } from "./options.ts";
 import { authRoutes, routerBasePath, type AuthRoutes } from "./routes.ts";
 import { baseSecretOf, DEFAULT_BASE_PATH, isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, rotatedSecretsOf, staticSettingsOfResolved, stringEnv, type AuthStaticSettings } from "./settings.ts";
 import {
@@ -81,12 +81,17 @@ import {
   FeedPointStale,
   readFeedPoint,
   recordClaimsVersion,
+  FEED_TABLE,
+  SPILL_TABLE,
   SafePoint,
   type AuthFeedPage,
   type AuthFeedSpill,
   type FeedPoint,
 } from "./refresh/feed.ts";
 import { grantSubkeys } from "./refresh/mint.ts";
+import { buildSpillFilter, type BuiltFilter } from "./refresh/spill.ts";
+import { openGrant, signGrant, hash16, type GrantPayload } from "./refresh/grant.ts";
+import { answerJwt, cookieDigest, driftedClaims, GRANT_HEADER, pFits, REFRESH_HEADER, requestSessionToken, RESET_HEADER, setCookieValue, SKEW_MS, slideOf } from "./refresh/issue.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import type { Identity } from "./types.ts";
@@ -142,8 +147,20 @@ export interface EmberAuthSettings {
 }
 
 /** RPC surface of the Auth DO used by the Worker (narrow on purpose: Better Auth types are huge). */
+/**
+ * `AuthRpc.handle`'s third argument (docs/design/auth-refresh.md §2.2, #217 b3): the Worker in `worker` mode passes it
+ * on every auth request (an older Worker never does). With it, and only while the Auth DO serves the mode, the answer
+ * may carry the internal headers `x-ember-refresh` (a grant) and `x-ember-grant-reset`, and a JWT-minting answer runs
+ * the final check. `refresh`: the Worker asks for a grant (`/token`; `false` elsewhere); `prev`: the grant the request
+ * carried (§2.5's claims drift check).
+ */
+export interface AuthHandleOptions {
+  refresh: boolean;
+  prev?: string;
+}
+
 export interface AuthRpc {
-  handle(request: Request, plan?: PasswordPlan): Promise<Response>;
+  handle(request: Request, plan?: PasswordPlan, opts?: AuthHandleOptions): Promise<Response>;
   credentialHash(lookup: CredentialLookup): Promise<string | null>;
   lookupSession(q: SessionQuery): Promise<SessionInfo | null>;
   /** Newest first, marked `order: "newest-first"` (#298). */
@@ -170,10 +187,11 @@ export interface AuthRpc {
   signingKey(): Promise<AuthSigningKey>;
   /**
    * Internal (#217 b2): the invalidation feed's pages `from`, `from + 1`, … up to `MAX_PAGES` (8) or up to the head's page, under one
-   * safe point (docs/design/auth-refresh.md §3.3); `from` is clamped to the exact pages. Slice b3 widens it with `{ spill }`.
+   * safe point (docs/design/auth-refresh.md §3.3); `from` is clamped to the exact pages. `{ spill }` (b3): the current spill
+   * filter (whatever `to` asks; the Worker pins it by its `(from, to)`), or null when nothing is folded.
    * Throws `RefreshDisabled` unless this Auth DO serves the Worker-side refresh (D-b8).
    */
-  invalidations(q: { from: number }): Promise<AuthFeedPage[]>;
+  invalidations(q: { from: number } | { spill: number }): Promise<AuthFeedPage[] | AuthFeedSpill | null>;
   /** The grant key's state and the generation the key material is wrapped under (`GET /api/_ember/auth/status`). */
   authStatus(): Promise<AuthKeyStatus>;
   /**
@@ -224,6 +242,10 @@ export type AuthStats = {
    * refused `signingKey()`, per boot and per rotation that could not re-wrap it. Status reads do not count.
    */
   grantKeyUnreadable: number;
+  /** `/token` answers that wrote their own session's `s:`/`u:` row (§2.6: the signature of an unlisted hot column). */
+  tokenSelfInvalidations: number;
+  /** DO renewals whose signed claims differ from the grant they renewed, with no row or version bump to explain it (§2.5). */
+  claimsDrift: number;
 };
 
 export type { AuthFeedPage, AuthFeedSpill, AuthKeyStatus, AuthSigningKey, RotatedJwks };
@@ -364,6 +386,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   const apiKeyHeader = settings.apiKeys ? ((typeof settings.apiKeys === "object" ? settings.apiKeys.header : undefined) ?? "x-api-key").toLowerCase() : null;
 
   const planStore = new AsyncLocalStorage<PasswordPlan | undefined>();
+  /** The session a JWT-minting answer used (§2.2 step 2), captured by the session plugin's after-hook, per `handle` call. */
+  const captureStore = new AsyncLocalStorage<{ captured?: CapturedSession }>();
   // `ember.fetchTimeoutMs`: Better Auth's init and every call into it run in this scope (`fetch-timeout.ts`).
   const fetchTimeoutMs = fetchTimeoutOf(config);
   const bounded = <T>(fn: () => T): T => withFetchTimeout(fetchTimeoutMs, fn);
@@ -373,7 +397,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     readonly options: BetterAuthOptions;
     /** `user` fields that never leave the DO (`hidden.ts`). */
     private hiddenUser: ReadonlySet<string> = new Set();
-    private counters = { localHashes: 0, plannedHashes: 0, plannedVerifies: 0, grantKeyUnreadable: 0 };
+    private counters = { localHashes: 0, plannedHashes: 0, plannedVerifies: 0, grantKeyUnreadable: 0, tokenSelfInvalidations: 0, claimsDrift: 0 };
+    /** Logged once per wake (§2.5, §2.6). */
+    #driftLogged = false;
+    #selfLogged = false;
     /** `signingKey()`'s decrypted material, by the stored ciphertexts it came from (§4.1). */
     #keyMemo: SigningKeyMemo | null = null;
     #grantUnreadableLogged = false;
@@ -389,7 +416,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Feed reads run one at a time (the in-memory index), and so does the prune between them. */
     #feedChain: Promise<unknown> = Promise.resolve();
     #prunedAt = -Infinity;
-    #feedKey: { raw: string; kid: string; kf: CryptoKey } | null = null;
+    #feedKey: { raw: string; kid: string; kf: CryptoKey; kg: CryptoKey } | null = null;
+    /** The spill filter of `(ep, kid, from, to)`, built once per spill state (§3.3). */
+    #filter: { id: string; value: Promise<BuiltFilter | null> } | null = null;
 
     constructor(ctx: DurableObjectState, env: AuthEnv, opts?: { deferBoot?: boolean }) {
       super(ctx, env);
@@ -452,6 +481,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         // Only `ember dev` sets it (never EMBER_ENV, which `ember deploy --env local` would also produce).
         ...(env[LOCAL_DEV_VAR] === "1" ? { local: true } : {}),
         routable: (request) => this.#routable(request),
+        // Only with the refresh on (the internal test flag until b5): the shipped build adds no hook.
+        ...(internalRefreshSettings(settings)
+          ? { captureSession: { wanted: () => captureStore.getStore() !== undefined, capture: (c: CapturedSession) => void ((captureStore.getStore() ?? {}).captured = c) } }
+          : {}),
       });
       jwksTable = jwksNames(this.options);
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
@@ -596,7 +629,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     /** `Kf` of the current grant key (§2.1), derived once per stored key. */
-    async #feed(): Promise<{ kid: string; kf: CryptoKey }> {
+    async #feed(): Promise<{ kid: string; kf: CryptoKey; kg: CryptoKey }> {
       const raw = readGrantKey(this.ctx.storage.sql)?.raw;
       if (this.#feedKey && this.#feedKey.raw === raw) return this.#feedKey;
       const { sql, c } = await this.#keyContext();
@@ -608,7 +641,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         throw e;
       }
       if (!g) throw new Error("auth: no grant key");
-      this.#feedKey = { raw: g.raw, kid: g.kid, kf: (await grantSubkeys(g.key, settings.project)).feed };
+      const sub = await grantSubkeys(g.key, settings.project);
+      this.#feedKey = { raw: g.raw, kid: g.kid, kf: sub.feed, kg: sub.grant };
       return this.#feedKey;
     }
 
@@ -622,16 +656,17 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return buildPages({ sql: this.ctx.storage.sql, index: this.#index, kf, kid, point, from, ...(max === undefined ? {} : { max }) });
     }
 
-    async invalidations(q: { from: number }): Promise<AuthFeedPage[]> {
+    async invalidations(q: { from: number } | { spill: number }): Promise<AuthFeedPage[] | AuthFeedSpill | null> {
       return bounded(() => this.#invalidations(q));
     }
 
-    async #invalidations(q: { from: number } | { spill: number }): Promise<AuthFeedPage[]> {
+    async #invalidations(q: { from: number } | { spill: number }): Promise<AuthFeedPage[] | AuthFeedSpill | null> {
       const r = this.#refresh;
       if (!r || !this.#serving) throw new RefreshDisabled();
-      if (typeof q !== "object" || q === null || !("from" in q)) throw new TypeError("invalidations: { from } (the spill filter ships in slice b3)");
-      const from = q.from;
-      if (!Number.isSafeInteger(from) || from < 0) throw new TypeError("invalidations: from must be a page number");
+      const spill = typeof q === "object" && q !== null && "spill" in q;
+      if (typeof q !== "object" || q === null || (!spill && !("from" in q))) throw new TypeError("invalidations: { from } or { spill }");
+      const n = spill ? (q as { spill: number }).spill : (q as { from: number }).from;
+      if (!Number.isSafeInteger(n) || n < 0) throw new TypeError(`invalidations: ${spill ? "spill" : "from"} must be a non-negative integer`);
       return this.#feedRead(async () => {
         // The prune (§3.3), at most once a minute, before this answer's safe point.
         if (this.#now() - this.#prunedAt >= PRUNE_EVERY_MS) {
@@ -639,18 +674,47 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           const sql = this.ctx.storage.sql;
           try {
             const head = this.#point().head;
-            let floor = 0;
-            this.ctx.storage.transactionSync(() => (floor = pruneFeed(sql, { head, retentionMs: r.feedRetentionMs, now })));
+            this.ctx.storage.transactionSync(() => void pruneFeed(sql, { head, retentionMs: r.feedRetentionMs, now }));
             // Only a prune that ran counts as this minute's: a failed one is retried by the next call.
             this.#prunedAt = now;
-            this.#index.dropBelow(pageOf(floor));
           } catch (e) {
             // Housekeeping: its failure (rolled back) is logged and costs this answer nothing.
             console.error(`ember: auth refresh feed (prune) failed: ${e instanceof Error ? e.message : String(e)}`);
           }
         }
-        return this.#pages(this.#point(), from);
+        // Folds move the floor too (the fold trigger, on any write): pages below it leave the index.
+        const point = this.#point();
+        this.#index.dropBelow(pageOf(point.floor));
+        if (spill) return this.#spillFilter(point);
+        // A fold during this answer's hashing awaits makes its point stale (`buildPages`): read a new one.
+        for (let attempt = 0; ; attempt++) {
+          try {
+            return await this.#pages(attempt ? this.#point() : point, n);
+          } catch (e) {
+            if (!(e instanceof FeedPointStale) || attempt >= 2) throw e;
+          }
+        }
       });
+    }
+
+    /** The spill filter (§3.3), built once per `(ep, kid, from, to)`, extended from the last one after folds; null when nothing is folded. */
+    async #spillFilter(point: FeedPoint): Promise<AuthFeedSpill | null> {
+      if (!point.spill) return null;
+      const { kid, kf } = await this.#feed();
+      const idOf = (f: { ep: string; kid: string; from: number; to: number }) => `${f.ep} ${f.kid} ${f.from} ${f.to}`;
+      const id = idOf({ ep: point.ep, kid, ...point.spill });
+      if (this.#filter?.id === id) return (await this.#filter.value)?.filter ?? null;
+      // Feed reads are serialized (`#feedRead`): the last build has settled by now.
+      const prev = this.#filter ? await this.#filter.value.catch(() => null) : null;
+      const value = buildSpillFilter({ sql: this.ctx.storage.sql, kf, kid, safe: this.#safe, now: this.#now(), transaction: (fn) => this.ctx.storage.transactionSync(fn), prev });
+      this.#filter = { id, value };
+      const built = await value.catch((e: unknown) => {
+        this.#filter = null;
+        throw e;
+      });
+      // Built for the state it read, which a fold during its awaits may have moved past `id`: cached under its own range.
+      if (built && idOf(built.filter) !== id) this.#filter = { id: idOf(built.filter), value: Promise.resolve(built) };
+      return built?.filter ?? null;
     }
 
     /**
@@ -822,13 +886,199 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.handle(request);
     }
 
-    async handle(request: Request, plan?: PasswordPlan) {
+    async handle(request: Request, plan?: PasswordPlan, opts?: AuthHandleOptions) {
       this.#drainSome();
+      // §2.2: only with the option (an older Worker never passes it) and only while this DO serves the mode.
+      if (typeof opts === "object" && opts !== null && this.#refresh && this.#serving) return this.#handleRefresh(request, plan, opts);
       const response = await bounded(() => planStore.run(plan, () => this.auth.handler(strictSessionRequest(request, basePath))));
       // Better Auth's own `<basePath>/jwks` (the Worker's cache could not answer): Better Auth answers it (its hooks and
       // headers), and its set comes in this DO's order, marked (#298).
       if (request.method === "GET" && new URL(request.url).pathname === `${basePath}/jwks`) return this.#ordered(response);
       return response;
+    }
+
+    /**
+     * The DO path in `worker` mode (§2.2, §5.1): the safe point `(h0, at0)` read before Better Auth runs; the endpoint
+     * unchanged; on a JWT-minting 200 the grant built from the session the endpoint used; then, synchronously as the
+     * answer leaves, the final check on that row, `x-ember-grant-reset` and the own-write count.
+     */
+    async #handleRefresh(request: Request, plan: PasswordPlan | undefined, opts: AuthHandleOptions): Promise<Response> {
+      const path = new URL(request.url).pathname;
+      const route = path.startsWith(basePath) ? path.slice(basePath.length).replace(/\/+$/, "") : null;
+      const mints = route === "/token" || route === "/get-session";
+      let point: FeedPoint | null = null;
+      try {
+        point = this.#point();
+      } catch (e) {
+        console.error(`ember: auth refresh feed (handle) failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      const replay = mints ? request.clone() : null;
+      const box: { captured?: CapturedSession } = {};
+      let response = await bounded(() => captureStore.run(box, () => planStore.run(plan, () => this.auth.handler(strictSessionRequest(request, basePath)))));
+      if (request.method === "GET" && route === "/jwks") response = await this.#ordered(response);
+      const cap = mints && response.status === 200 ? box.captured : undefined;
+      let grant: string | null = null;
+      if (cap && point && route) {
+        try {
+          grant = await this.#grantFor(request, response, route, cap, point, opts.prev);
+        } catch (e) {
+          // No grant is never an error: the next refresh takes the DO path again.
+          console.error(`ember: auth refresh grant failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      const token = point && route !== "/token" ? await this.#ownToken(request) : null;
+      // From here on, synchronous: no other event runs before the answer leaves (§2.2 step 6).
+      const sql = this.ctx.storage.sql;
+      const headers = new Headers(response.headers);
+      if (cap && point) {
+        const t = this.#sessionTable();
+        const live = !!t && sql.exec(`SELECT 1 AS x FROM ${qi(t.name)} WHERE ${qi(t.id)} = ? AND ${qi(t.token)} = ?`, cap.session.id, cap.session.token).toArray().length > 0;
+        if (!live && this.#wroteRow([`s:${cap.session.id}`], point.head)) {
+          // A session end committed after the session read: Better Auth's own no-session answer, none of this one's headers.
+          return this.#noSession(replay!);
+        }
+        // Not a row of `session` (R8: the api-key plugin's synthetic session, any plugin's): no grant.
+        if (live && grant) headers.set(REFRESH_HEADER, grant);
+        if (route === "/token" && this.#wroteRow([`s:${cap.session.id}`, `u:${cap.session.userId}`], point.head)) this.#noteSelfInvalidation();
+      }
+      if (point && token !== null && this.#ownRowWritten(token, point.head)) headers.set(RESET_HEADER, "1");
+      return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    }
+
+    /** The physical session table and the columns the row check reads. */
+    #sessionTable(): { name: string; id: string; token: string } | null {
+      const t = tableSpecs(this.options).find((x) => x.key === "session");
+      const col = (f: string) => t?.columns.find((c) => c.field === f)?.name;
+      const id = col("id");
+      const token = col("token");
+      return t && id && token ? { name: t.name, id, token } : null;
+    }
+
+    /** Whether a feed row (exact, or folded into the spill since) for one of `keys` committed in `(after, head]`. */
+    #wroteRow(keys: string[], after: number): boolean {
+      const sql = this.ctx.storage.sql;
+      const head = feedHead(sql);
+      if (head <= after) return false;
+      const list = JSON.stringify(keys);
+      return (
+        sql.exec(`SELECT 1 AS x FROM ${qi(FEED_TABLE)} WHERE seq > ? AND seq <= ? AND k IN (SELECT value FROM json_each(?)) LIMIT 1`, after, head, list).toArray().length > 0 ||
+        sql.exec(`SELECT 1 AS x FROM ${qi(SPILL_TABLE)} WHERE seq > ? AND k IN (SELECT value FROM json_each(?)) LIMIT 1`, after, list).toArray().length > 0
+      );
+    }
+
+    /** §5.1: the request's own session wrote its `s:` or `u:` row during the answer. One SQL read for `(sid, sub)`. */
+    #ownRowWritten(token: string, h0: number): boolean {
+      if (feedHead(this.ctx.storage.sql) <= h0) return false;
+      const n = this.names();
+      if (!n) return false;
+      const { session: t } = n;
+      const tok = t.col("token");
+      if (!tok) return false;
+      const row = this.ctx.storage.sql.exec(`SELECT ${qi(t.col("id")!)} AS sid, ${qi(t.col("userId")!)} AS sub FROM ${qi(t.name)} WHERE ${qi(tok)} = ? LIMIT 1`, token).toArray()[0];
+      return !!row && this.#wroteRow([`s:${String(row.sid)}`, `u:${String(row.sub)}`], h0);
+    }
+
+    /** The session token Better Auth would use for this request (bearer first, then the session cookie). */
+    async #ownToken(request: Request): Promise<string | null> {
+      try {
+        const ctx = (await this.auth.$context) as { secret: string; authCookies: { sessionToken: { name: string } } };
+        const bearer = (this.options.plugins ?? []).find((p) => p.id === "bearer") as { options?: { requireSignature?: boolean } } | undefined;
+        return await requestSessionToken(request, { secret: ctx.secret, cookieName: ctx.authCookies.sessionToken.name, requireSignature: !!bearer?.options?.requireSignature });
+      } catch {
+        return null;
+      }
+    }
+
+    /**
+     * The final check's answer (§2.2 step 6): the request again through Better Auth, now that its session is gone, so
+     * the answer is Better Auth's own no-session one (`/token`'s 401, `/get-session`'s `null` with the session cookies
+     * expired by `deleteSessionCookie`), and none of the first answer's headers (its `session_data`, a slid cookie).
+     */
+    async #noSession(replay: Request): Promise<Response> {
+      const r = await bounded(() => this.auth.handler(strictSessionRequest(replay, basePath)));
+      const headers = new Headers(r.headers);
+      headers.delete("set-auth-jwt");
+      return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
+    }
+
+    /**
+     * The grant for a JWT-minting answer (§2.2 steps 3–4), or null: `sid`, `sub`, `th` from the captured session row,
+     * `(seq, at)` = `conf` the safe point read before the endpoint, `cv` the current claims version, `p` from the JWT the
+     * answer carries (none over `MAX_P_BYTES`), `iat` backdated by S (the JWT's own on `client-fresh`), `cd` from the
+     * `session_data` it set. The row check is the caller's, as the answer leaves. Runs the claims drift check (§2.5).
+     */
+    async #grantFor(request: Request, response: Response, route: string, cap: CapturedSession, point: FeedPoint, prev: string | undefined): Promise<string | null> {
+      const jwt = await answerJwt(route, response);
+      if (!jwt) return null;
+      let keys: { kid: string; kg: CryptoKey };
+      try {
+        keys = await this.#feed();
+      } catch (e) {
+        // `#feed` counted and logged an unreadable grant key (b1-7: from b3, `handle` logs it too).
+        if (e instanceof GrantKeyUnreadable) return null;
+        throw e;
+      }
+      const th = await hash16(cap.session.token);
+      if (typeof prev === "string") await this.#checkDrift(prev, keys, cap, th, jwt.p, point);
+      if (!pFits(jwt.p)) return null;
+      const fresh = request.headers.get(GRANT_HEADER) === "none";
+      const secret = ((await this.auth.$context) as { secretConfig: SecretConfig }).secretConfig;
+      const cd = await cookieDigest(setCookieValue(response.headers.getSetCookie(), cap.sessionDataCookie), cap.cookieStrategy, secret);
+      const payload: GrantPayload = {
+        v: 1,
+        sid: cap.session.id,
+        sub: cap.session.userId,
+        th,
+        ...(cd ? { cd } : {}),
+        cv: point.record.cv,
+        ep: point.ep,
+        seq: point.head,
+        at: point.at,
+        iat: fresh ? jwt.iat : Math.floor((point.at - SKEW_MS) / 1000),
+        exp: cap.session.expiresAt,
+        slide: slideOf(cap, point.at),
+        conf: point.at,
+        p: jwt.p,
+      };
+      return signGrant(keys.kg, keys.kid, payload);
+    }
+
+    /**
+     * §2.5: `prev`, MAC-valid under the current grant key, for the same session row (`sid`, `th`), epoch and claims
+     * version, at or above the floor and with no `s:`/`u:` row of its own in `(prev.seq, h0]`, must carry the claims
+     * just signed. A difference means `claims` read something the triggers do not cover, or its code changed without a
+     * `claimsVersion` bump.
+     */
+    async #checkDrift(prev: string, keys: { kid: string; kg: CryptoKey }, cap: CapturedSession, th: string, p: Record<string, unknown>, point: FeedPoint): Promise<void> {
+      const g = (await openGrant(prev, (kid) => (kid === keys.kid ? keys.kg : null)))?.payload;
+      if (!g || g.sid !== cap.session.id || g.th !== th || g.ep !== point.ep || g.cv !== point.record.cv || g.seq < point.floor || g.seq > point.head) return;
+      const sql = this.ctx.storage.sql;
+      const list = JSON.stringify([`s:${g.sid}`, `u:${g.sub}`]);
+      const touched =
+        sql.exec(`SELECT 1 AS x FROM ${qi(FEED_TABLE)} WHERE seq > ? AND seq <= ? AND k IN (SELECT value FROM json_each(?)) LIMIT 1`, g.seq, point.head, list).toArray().length > 0 ||
+        sql.exec(`SELECT 1 AS x FROM ${qi(SPILL_TABLE)} WHERE seq > ? AND k IN (SELECT value FROM json_each(?)) LIMIT 1`, g.seq, list).toArray().length > 0;
+      if (touched) return;
+      const changed = driftedClaims(g.p, p);
+      if (!changed.length) return;
+      this.counters.claimsDrift++;
+      const local = this.env[LOCAL_DEV_VAR] === "1";
+      if (!local && this.#driftLogged) return;
+      this.#driftLogged = true;
+      console.warn(
+        `ember: auth claims changed at a DO renewal with no feed row and no claimsVersion bump (${changed.join(", ")}): ` +
+          "`claims` reads something the refresh feed does not cover (only { session, user }, minus ignoreColumns), or its code changed: " +
+          "bump ember.refresh.claimsVersion so tokens get the change before reconfirmAfter (docs/design/auth-refresh.md §2.5)",
+      );
+    }
+
+    #noteSelfInvalidation(): void {
+      this.counters.tokenSelfInvalidations++;
+      if (this.#selfLogged || this.env[LOCAL_DEV_VAR] !== "1") return;
+      this.#selfLogged = true;
+      console.warn(
+        "ember: auth a /token answer wrote its own session's or user's row, which invalidates the grant it issues: a column a /token hook writes " +
+          "should be in ember.refresh.ignoreColumns (docs/design/auth-refresh.md §2.6)",
+      );
     }
 
     async #ordered(response: Response): Promise<Response> {
