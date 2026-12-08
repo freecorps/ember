@@ -6,14 +6,17 @@
 // (replicated.test.ts does the same for the push path). The Shard's wiring, under the test flag, is
 // replicated-publish-shard.test.ts; the flag off, replicated-publish-inert.test.ts.
 import { env, runInDurableObject } from "cloudflare:test";
-import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, v, type RowChange } from "@freecorps/ember-server";
+import { createEngine, defineSchema, defineShard, defineTable, mutationGeneric, replicatedSnapshot, v, type RowChange } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { DoSqlDriver } from "../src/index.ts";
 import { BROADCAST_LOG, currentSeq, ensureBroadcastTables, logReplicated, replicatedSet } from "../src/replicated.ts";
+import { parse, stringify } from "../src/wire.ts";
 import {
   CapCounter,
   decodeObject,
+  encodeLine,
   encodeObject,
+  GROUP_MAX_BYTES,
   GROUP_MAX_ROWS,
   HEAD_KEY,
   headKeys,
@@ -22,9 +25,11 @@ import {
   Publisher,
   REPAIR_EVERY_MS,
   replicatedGroups,
+  utf8Length,
   type Head,
   type ObjectLine,
   type ReplicaBucket,
+  type TurnResult,
 } from "../src/replicated-publish.ts";
 
 const box = () => env.OUTBOX.get(env.OUTBOX.idFromName(`publish-${crypto.randomUUID()}`));
@@ -61,6 +66,8 @@ class FakeR2 implements ReplicaBucket {
   failHead = 0;
   /** The next head PUT lands, then its caller gets an error (a response lost on the network). */
   loseHeadAck = false;
+  /** The next head PUT fails with an error without landing (an R2 5xx). */
+  throwHead = false;
   async get(key: string) {
     this.ops.get++;
     const o = this.objects.get(key);
@@ -70,7 +77,7 @@ class FakeR2 implements ReplicaBucket {
   async head(key: string) {
     this.ops.head++;
     const o = this.objects.get(key);
-    return o ? { etag: o.etag } : null;
+    return o ? { etag: o.etag, size: o.body.length } : null;
   }
   async put(key: string, value: string | Uint8Array, options?: { onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string } }) {
     this.ops.put++;
@@ -92,6 +99,10 @@ class FakeR2 implements ReplicaBucket {
     if (key === HEAD_KEY && this.failHead > 0) {
       this.failHead--;
       return null;
+    }
+    if (key === HEAD_KEY && this.throwHead) {
+      this.throwHead = false;
+      throw new Error("r2: 500 internal error");
     }
     if (key === HEAD_KEY && this.loseHeadAck) {
       this.loseHeadAck = false;
@@ -136,7 +147,8 @@ async function world(storage: DurableObjectStorage) {
       });
     },
     put: (table: string, doc: Record<string, unknown>) => w.run("w:put", { table, doc }),
-    publisher: (o: { graceMs?: number } = {}) => new Publisher({ bucket, db: driver, manifest: () => schema.manifest, now: () => clock, graceMs: o.graceMs ?? 0 }),
+    publisher: (o: { graceMs?: number; maxRows?: number; turnBytes?: number } = {}) =>
+      new Publisher({ bucket, db: driver, manifest: () => schema.manifest, now: () => clock, graceMs: o.graceMs ?? 0, maxRows: o.maxRows, turnBytes: o.turnBytes }),
     sql: (q: string, ...p: Array<string | number | null>) => driver.exec(q, ...p).rows,
     checkpoint(): Map<string, Array<Record<string, unknown>>> {
       const out = new Map<string, Array<Record<string, unknown>>>();
@@ -186,12 +198,15 @@ async function replay(w: World, g: string): Promise<{ seq: number; rows: Map<str
   return { seq, rows };
 }
 
-/** What the source holds now for a group's tables. */
+/** What the source holds now for a group's tables: every row and its document, as the wire carries it. */
 function truth(w: World, g: string): Map<string, Record<string, unknown>> {
   const def = replicatedGroups(schema.manifest).find((x) => x.g === g)!;
   const out = new Map<string, Record<string, unknown>>();
   for (const t of def.tables) {
-    for (const r of w.sql(`SELECT _id FROM "${t}"`)) out.set(`${t}/${String(r._id)}`, {});
+    const m = schema.manifest.tables[t]!;
+    for (const r of replicatedSnapshot((q, ...p) => w.sql(q, ...p), { tables: { [t]: m } }, m.replicated?.to?.[0] ?? "*")) {
+      out.set(`${t}/${r.id}`, parse(stringify(r.doc)) as Record<string, unknown>);
+    }
   }
   return out;
 }
@@ -295,7 +310,7 @@ describe("group versions (D-r5, M7)", () => {
       expect(h3.groups[gOf("user")]!.deltas.map((d) => [d.from, d.to])).toEqual([[1, 3], [3, 4]]);
       for (const kind of ["org", "user", "room"]) {
         const r = await replay(w, gOf(kind));
-        expect([...r.rows.keys()].sort()).toEqual([...truth(w, gOf(kind)).keys()].sort());
+        expect(r.rows).toEqual(truth(w, gOf(kind)));
       }
     });
   });
@@ -453,7 +468,7 @@ describe("intent before every PUT (I-r2)", () => {
     });
   });
 
-  it("a head PUT that landed but whose answer was lost: the check starts a new lineage, and nothing is lost", async () => {
+  it("a head PUT that landed but whose answer was lost: the check finds its own stamp and keeps the lineage (review m2)", async () => {
     await inBox(async (w) => {
       const p = w.publisher();
       w.put("rates", { base: "A", rate: 1 });
@@ -464,11 +479,32 @@ describe("intent before every PUT (I-r2)", () => {
       await p.turn();
       expect(p.lastError).toMatch(/lost/);
       expect(p.isBooted).toBe(false);
-      // The head names seq 2 > the intent of the last fence (1): conservatively a new lineage (§5.1's defence in depth).
+      // The head names seq 2 > the intent of the last fence (1), but carries the stamp of the PUT in doubt: its own.
       await turn(p);
-      expect(w.bucket.head_().tl[0]).toBe(tl[0] + 1);
+      expect(w.bucket.head_()).toMatchObject({ tl, seq: 2 });
       const r = await replay(w, gOf("room"));
       expect([...r.rows.values()].map((d) => d.base).sort()).toEqual(["A", "B"]);
+    });
+  });
+
+  it("an R2 error on a head PUT that did not land: retried with backoff in the same lineage (review m2)", async () => {
+    await inBox(async (w) => {
+      const p = w.publisher();
+      w.put("rates", { base: "A", rate: 1 });
+      await turn(p);
+      w.put("rates", { base: "B", rate: 1 });
+      await turn(p); // published since the fence: its head is above the fence's intent
+      const tl = w.bucket.head_().tl;
+      w.put("rates", { base: "C", rate: 1 });
+      w.bucket.throwHead = true;
+      await p.turn();
+      expect(p.lastError).toMatch(/500/);
+      expect(w.bucket.head_().seq).toBe(2);
+      w.tick(1_000); // the backoff
+      await turn(p);
+      expect(w.bucket.head_()).toMatchObject({ tl, seq: 3 });
+      const r = await replay(w, gOf("room"));
+      expect([...r.rows.values()].map((d) => d.base).sort()).toEqual(["A", "B", "C"]);
     });
   });
 });
@@ -492,7 +528,7 @@ describe("the log-gap check (B1, seeded bug 19)", () => {
       for (const kind of ["org", "user", "room"]) {
         expect(h2.groups[gOf(kind)]).toMatchObject({ deltas: [], older: [] });
         const r = await replay(w, gOf(kind));
-        expect([...r.rows.keys()].sort()).toEqual([...truth(w, gOf(kind)).keys()].sort());
+        expect(r.rows).toEqual(truth(w, gOf(kind)));
       }
     });
   });
@@ -569,7 +605,7 @@ describe("merging, compaction and retention (§4.3)", () => {
       expect(e.older.at(-1)!.to).toBe(e.base);
       for (let i = 1; i < e.older.length; i++) expect(e.older[i]!.from).toBe(e.older[i - 1]!.to);
       const r = await replay(w, gOf("org"));
-      expect(r.rows.size).toBe(truth(w, gOf("org")).size);
+      expect(r.rows).toEqual(truth(w, gOf("org")));
     });
   });
 
@@ -633,14 +669,14 @@ describe("the cap (D-r11, Q6)", () => {
     await inBox(async (w) => {
       const cap = new CapCounter();
       const groups = replicatedGroups(schema.manifest);
-      let version = 0;
-      // The counter's own commit path: the engine's changes, then the check, in one transaction.
+      // The counter's own commit path (the Shard's `recordCommit`): the engine's changes, their log rows, then the check,
+      // in one transaction.
       const checked = (fn: string, args: unknown) => {
         const engine = createEngine({ schema, functions, driver: w.driver, shardName: () => "global:main" });
         return w.driver.transaction(() => {
           const r = engine.runMutation(fn, args);
-          cap.check(w.driver, schema.manifest, groups, r.changes as RowChange[], version + 1, version);
-          version++;
+          logReplicated(w.driver, replicatedSet(schema.manifest), r.changes as RowChange[]);
+          cap.check(w.driver, schema.manifest, groups, r.changes as RowChange[]);
           return r.value;
         });
       };
@@ -658,6 +694,213 @@ describe("the cap (D-r11, Q6)", () => {
       checked("w:del", { id: one });
       checked("w:put", { table: "plans", doc: { name: "fits" } });
       expect(() => checked("w:put", { table: "plans", doc: { name: "over" } })).toThrow(expect.objectContaining({ code: "LimitExceeded" }));
+    });
+  });
+});
+
+/** A group whose delta merging needs: 64 deltas of `plans`, then the one past them (`MAX_DELTAS`). */
+async function fullChain(w: World, p: Publisher): Promise<string> {
+  const id = w.put("plans", { name: "v0" });
+  w.put("perks", { name: "p0" });
+  await turn(p);
+  for (let i = 1; i <= MAX_DELTAS; i++) {
+    w.run("w:patch", { id, doc: { name: `v${i}` } });
+    await turn(p);
+  }
+  expect(w.bucket.head_().groups[gOf("org")]!.deltas.length).toBe(MAX_DELTAS);
+  return id;
+}
+
+describe("a merge input lost or corrupt (review M1)", () => {
+  it("P1: a lost delta that merging needs must not stall every group's publishing until the hourly check", async () => {
+    await inBox(async (w) => {
+      const p = w.publisher();
+      const id = w.put("plans", { name: "v0" });
+      w.put("perks", { name: "p0" });
+      await turn(p);
+      for (let i = 1; i <= MAX_DELTAS; i++) {
+        w.run("w:patch", { id, doc: { name: `v${i}` } });
+        await turn(p);
+      }
+      expect(w.bucket.head_().groups[gOf("org")]!.deltas.length).toBe(MAX_DELTAS);
+      w.bucket.objects.delete(w.bucket.head_().groups[gOf("org")]!.deltas[0]!.key);
+      w.run("w:patch", { id, doc: { name: "next" } }); // the 65th delta: a merge that needs the lost one
+      w.put("perks", { name: "other-group" });
+      const seqBefore = w.bucket.head_().seq;
+      for (let i = 0; i < 5; i++) {
+        w.tick(61_000); // past any backoff, far below REPAIR_EVERY_MS
+        await p.turn();
+      }
+      expect(p.lastError).toBeNull();
+      expect(w.bucket.head_().seq).toBeGreaterThan(seqBefore);
+    });
+  });
+
+  it("a corrupt delta (its SHA-256 does not match) is a loss: the other groups publish in that turn, its group is snapshotted at the next", async () => {
+    await inBox(async (w) => {
+      const p = w.publisher();
+      const id = await fullChain(w, p);
+      const bad = w.bucket.head_().groups[gOf("org")]!.deltas[3]!.key;
+      w.bucket.objects.set(bad, { body: (await encodeObject('{"s":1,"t":"plans","id":"x","op":"delete"}')).body, etag: "replaced" });
+      w.run("w:patch", { id, doc: { name: "next" } });
+      w.put("perks", { name: "other-group" });
+      const before = w.bucket.head_();
+      const first = await turn(p);
+      expect(first).toMatchObject({ published: true, merged: 0, snapshots: 0, deltas: 2 });
+      const mid = w.bucket.head_();
+      expect(mid.groups[gOf("user")]!.seq).toBeGreaterThan(before.groups[gOf("user")]!.seq);
+      expect(mid.groups[gOf("org")]!.deltas.length).toBe(MAX_DELTAS + 1); // whole, not merged
+      // The repair comes at once, not at the hourly check.
+      expect(p.nextAt()).toBe(w.now());
+      expect(await turn(p)).toMatchObject({ snapshots: 1 });
+      const after = w.bucket.head_();
+      expect(after.tl).toEqual(before.tl);
+      expect(headKeys(after).has(bad)).toBe(false);
+      expect(after.groups[gOf("org")]).toMatchObject({ deltas: [], older: [] });
+      expect((await replay(w, gOf("org"))).rows).toEqual(truth(w, gOf("org")));
+      expect((await replay(w, gOf("user"))).rows).toEqual(truth(w, gOf("user")));
+    });
+  });
+
+  it("the hourly check finds an object replaced by one of another size (the head's `bytes`), not only a missing one", async () => {
+    await inBox(async (w) => {
+      const p = w.publisher();
+      w.put("plans", { name: "a" });
+      await turn(p);
+      const chunk = w.bucket.head_().groups[gOf("org")]!.snap.chunks[0]!.key;
+      w.bucket.objects.set(chunk, { body: new Uint8Array(3), etag: "truncated" });
+      w.tick(REPAIR_EVERY_MS);
+      expect(await turn(p)).toMatchObject({ snapshots: 1 });
+      expect(headKeys(w.bucket.head_()).has(chunk)).toBe(false);
+      expect((await replay(w, gOf("org"))).rows).toEqual(truth(w, gOf("org")));
+    });
+  });
+});
+
+describe("a snapshot turn's memory (review M2)", () => {
+  /** What one table's snapshot lines weigh as the publisher holds them: UTF-8 of each line, plus its newline. */
+  const weight = (w: World, t: string) => {
+    const m = schema.manifest.tables[t]!;
+    return replicatedSnapshot((q, ...p) => w.sql(q, ...p), { tables: { [t]: m } }, m.replicated?.to?.[0] ?? "*").reduce((n, r) => n + utf8Length(encodeLine({ t, id: String(r.id), op: "upsert", doc: r.doc })) + 1, 0);
+  };
+
+  it("reads each table once per turn, and past `turnBytes` leaves the groups still waiting to the next turn, across a restart", async () => {
+    await inBox(async (w) => {
+      // `rates` (no `to`) is in every group; each group alone is far below the cap.
+      for (let i = 0; i < 30; i++) w.put("rates", { base: `R${i}`, rate: i });
+      for (let i = 0; i < 10; i++) w.put("plans", { name: `plan ${i} ✓` }); // non-ASCII: counted in UTF-8
+      for (let i = 0; i < 10; i++) w.put("perks", { name: `perk ${i}` });
+      const p = w.publisher({ turnBytes: 1 });
+      // A new lineage: every group needs a snapshot. Groups in order: org (rates, plans), user (rates, perks), * (rates).
+      const t1: TurnResult = await turn(p);
+      expect(t1).toMatchObject({ snapshots: 2, deferred: 1, tableReads: 2 });
+      expect(t1.heldBytes).toBe(weight(w, "rates") + weight(w, "plans"));
+      expect(Object.keys(w.bucket.head_().groups).sort()).toEqual([gOf("org"), gOf("room")].sort());
+      // Due at once; a restart (a new incarnation) resumes where the last turn stopped, holding no more than one turn.
+      expect(p.nextAt()).toBe(w.now());
+      const p2 = w.publisher({ turnBytes: 1 });
+      const t2 = await turn(p2);
+      expect(t2).toMatchObject({ snapshots: 1, deferred: 0, tableReads: 2 });
+      expect(t2.heldBytes).toBe(weight(w, "rates") + weight(w, "perks"));
+      const h = w.bucket.head_();
+      expect(Object.keys(h.groups).sort()).toEqual([gOf("org"), gOf("user"), gOf("room")].sort());
+      for (const kind of ["org", "user", "room"]) expect((await replay(w, gOf(kind))).rows).toEqual(truth(w, gOf(kind)));
+    });
+  });
+
+  it("with the default budget, a turn snapshotting every group reads `rates` once and holds each table's rows once", async () => {
+    await inBox(async (w) => {
+      for (let i = 0; i < 30; i++) w.put("rates", { base: `R${i}`, rate: i });
+      w.put("plans", { name: "p" });
+      w.put("perks", { name: "q" });
+      const t = await turn(w.publisher());
+      expect(t).toMatchObject({ snapshots: 3, deferred: 0, tableReads: 3 });
+      expect(t.heldBytes).toBe(weight(w, "rates") + weight(w, "plans") + weight(w, "perks"));
+    });
+  });
+});
+
+describe("a group above the cap after a deploy (review m4)", () => {
+  it("is left out of the head and reported in the status, without reading it; checked again hourly", async () => {
+    await inBox(async (w) => {
+      const p = w.publisher({ maxRows: 2 });
+      // Rows the commit path did not check (they predate the cap, or a deploy merged tables into one group).
+      for (const name of ["a", "b", "c"]) w.put("plans", { name });
+      w.put("perks", { name: "fine" });
+      const t = await turn(p);
+      expect(t).toMatchObject({ snapshots: 2, tableReads: 2 }); // rates and perks; `plans` is counted, never read
+      expect(Object.keys(w.bucket.head_().groups).sort()).toEqual([gOf("user"), gOf("room")].sort());
+      expect(p.status().oversize).toEqual([{ g: gOf("org"), tables: ["rates", "plans"], rows: 3, bytes: null, maxRows: 2, maxBytes: GROUP_MAX_BYTES }]);
+      // Back under the cap: picked up at the hourly check, not before.
+      w.run("w:del", { id: String(w.sql(`SELECT _id FROM plans LIMIT 1`)[0]!._id) });
+      await turn(p);
+      expect(w.bucket.head_().groups[gOf("org")]).toBeUndefined();
+      w.tick(REPAIR_EVERY_MS);
+      expect(await turn(p)).toMatchObject({ snapshots: 1 });
+      expect(p.status().oversize).toEqual([]);
+      expect((await replay(w, gOf("org"))).rows).toEqual(truth(w, gOf("org")));
+    });
+  });
+});
+
+describe("probes (review A)", () => {
+  it("P2: a log gap of exactly one seq (min = head.seq + 2) is a gap: the snapshot holds the lost row", async () => {
+    await inBox(async (w) => {
+      const p = w.publisher();
+      w.put("plans", { name: "a" }); // 1
+      await turn(p);
+      w.put("plans", { name: "lost" }); // 2
+      w.put("plans", { name: "c" }); // 3
+      w.driver.exec(`DELETE FROM ${BROADCAST_LOG} WHERE seq = 2`);
+      await turn(p);
+      const r = await replay(w, gOf("org"));
+      expect([...r.rows.values()].map((d) => d.name).sort()).toEqual(["a", "c", "lost"]);
+    });
+  });
+
+  it("P3: the cap counter adopts a rolled-back commit's totals when another commit reuses its version", async () => {
+    await inBox(async (w) => {
+      const cap = new CapCounter(3);
+      const groups = replicatedGroups(schema.manifest);
+      const engine = createEngine({ schema, functions, driver: w.driver, shardName: () => "global:main" });
+      w.run("w:put", { table: "plans", doc: { name: "1" } });
+      w.run("w:put", { table: "plans", doc: { name: "2" } });
+      expect(() =>
+        w.driver.transaction(() => {
+          const r = engine.runMutation("w:put", { table: "plans", doc: { name: "rolled-back" } });
+          cap.check(w.driver, schema.manifest, groups, r.changes as RowChange[]);
+          throw new Error("something after the check failed");
+        }),
+      ).toThrow(/after the check/);
+      expect(w.sql(`SELECT COUNT(*) AS n FROM plans`)).toEqual([{ n: 2 }]);
+      w.run("w:put", { table: "notes", doc: { body: "x" } }); // takes v=1, no check
+      // 2 + 1 = 3 ≤ 3 must pass (the review's head counted 4 rows here and threw LimitExceeded).
+      w.driver.transaction(() => {
+        const r = engine.runMutation("w:put", { table: "plans", doc: { name: "3" } });
+        cap.check(w.driver, schema.manifest, groups, r.changes as RowChange[]);
+      });
+    });
+  });
+
+  it("P3 on the Shard's path (log rows before the check): a rolled-back commit's totals never count", async () => {
+    await inBox(async (w) => {
+      const cap = new CapCounter(3);
+      const groups = replicatedGroups(schema.manifest);
+      const tables = replicatedSet(schema.manifest);
+      const engine = createEngine({ schema, functions, driver: w.driver, shardName: () => "global:main" });
+      const commit = (doc: Record<string, unknown>, after?: () => void) =>
+        w.driver.transaction(() => {
+          const r = engine.runMutation("w:put", { table: "plans", doc });
+          logReplicated(w.driver, tables, r.changes as RowChange[]);
+          cap.check(w.driver, schema.manifest, groups, r.changes as RowChange[]);
+          after?.();
+        });
+      commit({ name: "1" });
+      commit({ name: "2" });
+      expect(() => commit({ name: "rolled-back" }, () => { throw new Error("something after the check failed"); })).toThrow(/after the check/);
+      w.run("w:put", { table: "notes", doc: { body: "x" } });
+      commit({ name: "3" }); // 3 ≤ 3
+      expect(() => commit({ name: "4" })).toThrow(expect.objectContaining({ code: "LimitExceeded", data: expect.objectContaining({ rows: 4 }) }));
     });
   });
 });

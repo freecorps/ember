@@ -40,9 +40,14 @@ export const replicasTest: {
 
 export const PUBLISH_PREFIX = "rep/v1/";
 export const HEAD_KEY = `${PUBLISH_PREFIX}head.json`;
-/** A group's cap in the pull layout (Q6): a snapshot is read and written in one turn. */
+/** A group's cap in the pull layout (Q6): a snapshot is read and written in one turn. Bytes: UTF-8 of the wire JSON. */
 export const GROUP_MAX_ROWS = 20_000;
 export const GROUP_MAX_BYTES = 32 * 1024 * 1024;
+/**
+ * The snapshot rows one turn holds before it leaves the groups still waiting for a snapshot to the next turn (at once):
+ * a turn holds at most this plus one group (§4.3, review M2). Each table is read once per turn, whatever its groups.
+ */
+export const SNAPSHOT_TURN_BYTES = GROUP_MAX_BYTES;
 /** One object per chunk of at most this much (§4.2). */
 export const CHUNK_MAX_ROWS = 20_000;
 export const CHUNK_MAX_BYTES = 8 * 1024 * 1024;
@@ -155,11 +160,10 @@ export function replicatedGroups(m: Manifest): GroupDef[] {
   return [...byTables.values()];
 }
 
-/** Every row of a group's tables, oldest first, as `replicatedSnapshot` reads them (one synchronous pass). */
-function groupRows(db: Db, m: Manifest, g: GroupDef) {
-  const sub = { tables: Object.fromEntries(g.tables.map((t) => [t, m.tables[t]!])) };
-  // Every table of the subset is received by "*" (no `to`) or by the group's first named kind.
-  return replicatedSnapshot((sql, ...p) => rows(db, sql, ...p), sub, g.kinds[0]!);
+/** Every row of one replicated table, oldest first, as `replicatedSnapshot` reads them (one synchronous pass). */
+function tableRows(db: Db, m: Manifest, t: string) {
+  // A table without `to` is received by "*", one with `to` by its first kind.
+  return replicatedSnapshot((sql, ...p) => rows(db, sql, ...p), { tables: { [t]: m.tables[t]! } }, m.tables[t]!.replicated?.to?.[0] ?? "*");
 }
 
 // ------------------------------------------------------------------------------------------------ codec
@@ -171,6 +175,18 @@ export type ObjectLine = { s?: number; t: string; id: string; op: "upsert" | "de
 const deltaLine = (seq: number, table: string, id: string, op: string, doc: string | null): string =>
   op === "delete" ? `{"s":${seq},"t":${JSON.stringify(table)},"id":${JSON.stringify(id)},"op":"delete"}` : `{"s":${seq},"t":${JSON.stringify(table)},"id":${JSON.stringify(id)},"op":"upsert","doc":${doc ?? "{}"}}`;
 export const encodeLine = (l: ObjectLine): string => stringify(l);
+
+/** UTF-8 length of a string without encoding it (the cap and the chunks count bytes, not UTF-16 units). */
+export function utf8Length(s: string): number {
+  let n = s.length;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) i++; // a surrogate pair: 4 bytes, counted 2 + 2
+    else if (c >= 0x800) n += 2;
+    else if (c >= 0x80) n += 1;
+  }
+  return n;
+}
 
 const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
 
@@ -194,25 +210,32 @@ export async function decodeObject(body: ArrayBuffer | Uint8Array, sha256: strin
   return text ? text.split("\n").map((l) => parse(l) as ObjectLine) : [];
 }
 
-/** Splits lines into chunks of at most `CHUNK_MAX_ROWS` lines and `CHUNK_MAX_BYTES` of text. */
-export function chunkLines(lines: readonly string[]): string[] {
-  const out: string[] = [];
+/**
+ * Chunks of at most `CHUNK_MAX_ROWS` lines and `CHUNK_MAX_BYTES` of UTF-8, one at a time (the caller writes each before
+ * the next is joined). An empty input is one empty chunk.
+ */
+export function* chunkLines(parts: Iterable<readonly string[]>): Generator<string> {
   let cur: string[] = [];
   let size = 0;
-  for (const l of lines) {
-    if (cur.length && (cur.length >= CHUNK_MAX_ROWS || size + l.length + 1 > CHUNK_MAX_BYTES)) {
-      out.push(cur.join("\n"));
-      cur = [];
-      size = 0;
+  let yielded = false;
+  for (const lines of parts) {
+    for (const l of lines) {
+      const n = utf8Length(l) + 1;
+      if (cur.length && (cur.length >= CHUNK_MAX_ROWS || size + n > CHUNK_MAX_BYTES)) {
+        yielded = true;
+        yield cur.join("\n");
+        cur = [];
+        size = 0;
+      }
+      cur.push(l);
+      size += n;
     }
-    cur.push(l);
-    size += l.length + 1;
   }
-  if (cur.length || !out.length) out.push(cur.join("\n"));
-  return out;
+  if (cur.length || !yielded) yield cur.join("\n");
 }
 
-const snapKey = (g: string, tl: Lineage, boot: string, seq: number, i: number) => `${PUBLISH_PREFIX}snap/${g}/${tl[0]}-${tl[1]}/${boot}/${seq}/${i}.ndjson.gz`;
+/** `n` counts this boot's snapshots: a repair at the version of an earlier snapshot never reuses its keys (I-r1). */
+const snapKey = (g: string, tl: Lineage, boot: string, seq: number, n: number, i: number) => `${PUBLISH_PREFIX}snap/${g}/${tl[0]}-${tl[1]}/${boot}/${seq}-${n}/${i}.ndjson.gz`;
 const deltaKey = (g: string, tl: Lineage, boot: string, from: number, to: number) => `${PUBLISH_PREFIX}delta/${g}/${tl[0]}-${tl[1]}/${boot}/${from}-${to}.ndjson.gz`;
 
 // ------------------------------------------------------------------------------------------------ the bucket
@@ -220,7 +243,8 @@ const deltaKey = (g: string, tl: Lineage, boot: string, from: number, to: number
 /** What the publisher uses of an R2 bucket (`EMBER_REPLICAS`); tests pass a fake with MD5 etags and CAS. */
 export interface ReplicaBucket {
   get(key: string): Promise<{ etag: string; arrayBuffer(): Promise<ArrayBuffer>; text(): Promise<string> } | null>;
-  head(key: string): Promise<{ etag: string } | null>;
+  /** `size`: the stored bytes, compared with the head's `bytes` (a truncated or replaced object is a loss, §5.3). */
+  head(key: string): Promise<{ etag: string; size: number } | null>;
   put(key: string, value: string | Uint8Array, options?: { onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string } }): Promise<{ etag: string } | null>;
   delete(keys: string | string[]): Promise<void>;
 }
@@ -228,34 +252,40 @@ export interface ReplicaBucket {
 // ------------------------------------------------------------------------------------------------ the cap
 
 /**
- * Rows and decoded bytes per replicated table, for the cap (D-r11, Q6). Counted once by a scan (the first replicated
- * commit of an incarnation), then moved by each commit's changes. A commit's totals count only once its version is the
- * Shard's: a commit that rolled back leaves them pending, and the next check scans again.
+ * Rows and bytes (UTF-8 of the wire JSON) per replicated table, for the cap (D-r11, Q6). Counted once by a scan (the
+ * first replicated commit of an incarnation), then moved by each commit's changes. A commit's totals count only once the
+ * log shows it committed (`check`); otherwise the next check scans again.
  */
 export class CapCounter {
-  constructor(private readonly maxRows = GROUP_MAX_ROWS) {}
+  constructor(readonly maxRows = GROUP_MAX_ROWS) {}
   private totals: Map<string, { rows: number; bytes: number }> | null = null;
-  private pending: { v: number; totals: Map<string, { rows: number; bytes: number }> } | null = null;
+  /** The last check's totals, and the log seq its commit ends at. */
+  private pending: { seq: number; totals: Map<string, { rows: number; bytes: number }> } | null = null;
 
   /**
-   * Inside the commit's transaction, after its writes: throws `LimitExceeded` when a group it grows ends above the cap.
-   * `v` is the commit's version, `committed` the Shard's version before it.
+   * Inside the commit's transaction, after its writes and their log rows (`logReplicated`, one per change to a
+   * replicated table): throws `LimitExceeded` when a group it grows ends above the cap.
    */
-  check(db: Db, m: Manifest, groups: readonly GroupDef[], changes: readonly RowChange[], v: number, committed: number): void {
-    if (this.pending) {
-      if (committed >= this.pending.v) this.totals = this.pending.totals;
-      else this.totals = null; // rolled back: what it counted is unknown, count again
-      this.pending = null;
-    }
+  check(db: Db, m: Manifest, groups: readonly GroupDef[], changes: readonly RowChange[]): void {
     const delta = new Map<string, { rows: number; bytes: number }>();
+    let logged = 0;
     for (const c of changes) {
       if (!m.tables[c.table]?.replicated) continue;
+      logged++;
       const d = delta.get(c.table) ?? { rows: 0, bytes: 0 };
       d.rows += (c.after ? 1 : 0) - (c.before ? 1 : 0);
-      d.bytes += (c.after ? stringify(c.after).length : 0) - (c.before ? stringify(c.before).length : 0);
+      d.bytes += (c.after ? utf8Length(stringify(c.after)) : 0) - (c.before ? utf8Length(stringify(c.before)) : 0);
       delta.set(c.table, d);
     }
     if (!delta.size) return;
+    // The log before this commit's rows. The commit that left `pending` ended the log at `pending.seq` if it committed:
+    // a rolled-back commit takes its log rows and the AUTOINCREMENT counter with it, and a commit without replicated
+    // changes (which may reuse its version) does not move the log. Any other seq: its totals never counted, scan again.
+    const before = currentSeq(db) - logged;
+    if (this.pending) {
+      this.totals = before === this.pending.seq ? this.pending.totals : null;
+      this.pending = null;
+    }
     let after: Map<string, { rows: number; bytes: number }>;
     if (this.totals) {
       after = new Map(this.totals);
@@ -268,9 +298,9 @@ export class CapCounter {
       after = new Map();
       for (const t of replicatedTablesOf(m)) {
         const tot = { rows: 0, bytes: 0 };
-        for (const r of groupRows(db, m, { g: "", kinds: [m.tables[t]!.replicated?.to?.[0] ?? "*"], tables: [t] })) {
+        for (const r of tableRows(db, m, t)) {
           tot.rows++;
-          tot.bytes += stringify(r.doc).length;
+          tot.bytes += utf8Length(stringify(r.doc));
         }
         after.set(t, tot);
       }
@@ -293,7 +323,7 @@ export class CapCounter {
         );
       }
     }
-    this.pending = { v, totals: after };
+    this.pending = { seq: before + logged, totals: after };
   }
 }
 
@@ -302,9 +332,17 @@ export class CapCounter {
 export interface PublishStatus {
   layout: "pull";
   lineage: Lineage | null;
-  seq: number;
+  /** The head's seq; null until this incarnation has read or written the head. */
+  seq: number | null;
+  /** `pub_intent`: the cut of the last turn that began writing (≥ `seq`, above it after a turn that did not finish). */
+  intent: number;
   publishedAt: number | null;
   groups: Array<{ g: string; kinds: string[]; seq: number; base: number; deltas: number; bytes: number; rows: number }>;
+  /**
+   * Groups the publisher does not snapshot because they are above the cap (a deploy made them so: commits cannot, D-r11).
+   * They are left out of the head and checked again hourly; `ember deploy` refuses such a manifest from #220 slice 3.
+   */
+  oversize: Array<{ g: string; tables: string[]; rows: number; bytes: number | null; maxRows: number; maxBytes: number }>;
   lastError: string | null;
 }
 
@@ -316,11 +354,13 @@ export interface PublisherOptions {
   graceMs?: number | undefined;
   debounceMs?: number | undefined;
   maxRows?: number | undefined;
+  /** In place of `SNAPSHOT_TURN_BYTES` (tests reach it with a few rows). */
+  turnBytes?: number | undefined;
   /** Between the objects' PUTs and the head's: tests only. */
   beforeHeadPut?: (() => Promise<void>) | undefined;
 }
 
-/** What a turn wrote to R2 (tests count it: ≤ groups touched + 1 class A operations without snapshots or merges). */
+/** What a turn did (tests count it: ≤ groups touched + 1 class A operations without snapshots or merges). */
 export interface TurnResult {
   puts: number;
   snapshots: number;
@@ -328,6 +368,12 @@ export interface TurnResult {
   merged: number;
   collected: number;
   published: boolean;
+  /** Tables read for snapshots (each at most once per turn). */
+  tableReads: number;
+  /** The most snapshot rows (UTF-8 bytes of their lines) held at once. */
+  heldBytes: number;
+  /** Groups whose snapshot waits for the next turn (`turnBytes` reached). */
+  deferred: number;
 }
 
 /** `global:main`'s publisher (one per object instance). `turn` runs in its alarm, one at a time. */
@@ -338,17 +384,23 @@ export class Publisher {
   private readonly now: () => number;
   private readonly graceMs: number;
   private readonly debounceMs: number;
+  private readonly turnBytes: number;
   private readonly beforeHeadPut: (() => Promise<void>) | undefined;
   /** This boot's id (D-r4): in every object key and every head stamp. New at each boot check. */
   private boot = "";
   private stamps = 0;
+  private snaps = 0;
   private booted = false;
   /** The head as last read or written, and its etag (the CAS's). */
   private view: { head: Head; etag: string } | null = null;
   /** `intent` at the last successful fence: a later boot check compares the head with it (§5.1). */
   private fenceIntent: number | null = null;
-  /** Groups whose named objects R2 lost: snapshotted at the next publish (§5.3). */
+  /** The stamp of a head PUT whose outcome is unknown (it threw): finding it in R2 means this incarnation wrote it. */
+  private doubt: string | null = null;
+  /** Groups whose named objects R2 lost or corrupted: snapshotted at the next publish (§5.3). */
   private readonly repair = new Set<string>();
+  /** Groups above the cap: left out of the head until `retryAt` (m4). */
+  private readonly oversize = new Map<string, { tables: string[]; rows: number; bytes: number | null; retryAt: number }>();
   private repairAt = 0;
   private dueAt: number | null = null;
   private gcAt: number | null | undefined = undefined;
@@ -366,6 +418,7 @@ export class Publisher {
     this.now = o.now ?? Date.now;
     this.graceMs = o.graceMs ?? GC_GRACE_MS;
     this.debounceMs = o.debounceMs ?? PUBLISH_DEBOUNCE_MS;
+    this.turnBytes = o.turnBytes ?? SNAPSHOT_TURN_BYTES;
     this.beforeHeadPut = o.beforeHeadPut;
     this.cap = new CapCounter(o.maxRows);
   }
@@ -446,11 +499,14 @@ export class Publisher {
       const tl = this.lineage();
       // After a CAS failure in this incarnation, compare with the intent of the last successful fence (§5.1).
       const intent = this.fenceIntent ?? this.intent();
+      // A head stamped by this incarnation (its last confirmed PUT, or one whose answer was lost) is its own write, at a
+      // seq its intent covers: an R2 error keeps the lineage (review m2). §5.1's comparison is for any other head.
+      const own = !!head && (head.put === this.view?.head.put || head.put === this.doubt);
       let next: Head;
       let keep: number;
-      if (head && sameTl(head.tl, tl) && head.seq <= intent) {
+      if (head && sameTl(head.tl, tl) && (head.seq <= intent || own)) {
         next = { ...head, put: this.stamp() };
-        keep = intent;
+        keep = Math.max(intent, head.seq);
       } else {
         if (!head && tl) console.error("ember: replicated tables: head.json is missing from R2: starting a new lineage, every target reloads a snapshot");
         const gen = Math.max(head?.tl[0] ?? 0, tl?.[0] ?? 0) + 1;
@@ -464,10 +520,11 @@ export class Publisher {
       }
       if (await this.putHead(next, obj ? obj.etag : null)) {
         this.fenceIntent = keep;
+        this.doubt = null;
         this.booted = true;
         this.repair.clear();
         this.repairAt = 0; // the boot's object check (§5.3)
-        this.db.transaction(() => this.reconcile(next));
+        this.db.transaction(() => this.reconcile(next, null));
         return;
       }
     }
@@ -485,7 +542,7 @@ export class Publisher {
   }
 
   private async runTurn(): Promise<TurnResult> {
-    const out: TurnResult = { puts: 0, snapshots: 0, deltas: 0, merged: 0, collected: 0, published: false };
+    const out: TurnResult = { puts: 0, snapshots: 0, deltas: 0, merged: 0, collected: 0, published: false, tableReads: 0, heldBytes: 0, deferred: 0 };
     this.dueAt = null;
     try {
       if (!this.booted) await this.bootCheck();
@@ -506,12 +563,17 @@ export class Publisher {
     return out;
   }
 
-  /** §5.3: HEAD every object the head names (at boot, then hourly); a group with a missing one gets a snapshot. */
+  /**
+   * §5.3: HEAD every object the head names (at boot, then hourly); a group with one missing, or whose stored size is not
+   * the head's (truncated or replaced), gets a snapshot. A corrupt object of the right size is found when it is read
+   * (merging) and repaired the same way.
+   */
   private async checkObjects(): Promise<void> {
     const h = this.view!.head;
     for (const [g, e] of Object.entries(h.groups)) {
-      for (const key of named(e)) {
-        if (!(await this.bucket.head(key))) {
+      for (const ref of [...e.snap.chunks, ...e.deltas, ...e.older]) {
+        const o = await this.bucket.head(ref.key);
+        if (!o || o.size !== ref.bytes) {
           this.repair.add(g);
           break;
         }
@@ -521,17 +583,26 @@ export class Publisher {
     if (this.repair.size) this.schedule(this.now());
   }
 
-  /** The ledger after a head was written: objects it does not name are unreferenced from now (§4.3 step 6). */
-  private reconcile(h: Head): void {
+  /**
+   * The ledger after a head was written: objects it does not name are unreferenced from now (§4.3 step 6), and the
+   * groups' mirror follows it. After a fence (`prev` null) every live ledger row and group row is checked; after a
+   * publish only the keys the previous head named or the turn wrote, and the groups that changed.
+   */
+  private reconcile(h: Head, prev: Head | null, written: readonly string[] = []): void {
     const keep = headKeys(h);
     const now = this.now();
-    for (const r of rows(this.db, `SELECT key FROM ${OBJECTS_TABLE} WHERE unref_at IS NULL`)) {
-      if (!keep.has(String(r.key))) this.db.exec(`UPDATE ${OBJECTS_TABLE} SET unref_at = ? WHERE key = ?`, now, String(r.key));
-    }
-    this.db.exec(`DELETE FROM ${GROUPS_TABLE}`);
+    const candidates = prev ? [...headKeys(prev), ...written] : rows(this.db, `SELECT key FROM ${OBJECTS_TABLE} WHERE unref_at IS NULL`).map((r) => String(r.key));
+    for (const k of candidates) if (!keep.has(k)) this.db.exec(`UPDATE ${OBJECTS_TABLE} SET unref_at = ? WHERE key = ? AND unref_at IS NULL`, now, k);
+    if (!prev) this.db.exec(`DELETE FROM ${GROUPS_TABLE}`);
+    for (const g of Object.keys(prev?.groups ?? {})) if (!h.groups[g]) this.db.exec(`DELETE FROM ${GROUPS_TABLE} WHERE g = ?`, g);
     for (const [g, e] of Object.entries(h.groups)) {
+      if (prev && JSON.stringify(prev.groups[g]) === JSON.stringify(e)) continue;
       const bytes = [...e.snap.chunks, ...e.deltas].reduce((n, o) => n + o.bytes, 0);
-      this.db.exec(`INSERT INTO ${GROUPS_TABLE} (g, kinds, set_hash, seq, base, last_at, deltas, bytes, rows) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, g, JSON.stringify(e.kinds), e.set, e.seq, e.base, h.at, e.deltas.length, bytes, e.snap.rows);
+      this.db.exec(
+        `INSERT INTO ${GROUPS_TABLE} (g, kinds, set_hash, seq, base, last_at, deltas, bytes, rows) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (g) DO UPDATE SET kinds = excluded.kinds, set_hash = excluded.set_hash, seq = excluded.seq, base = excluded.base, last_at = excluded.last_at, deltas = excluded.deltas, bytes = excluded.bytes, rows = excluded.rows`,
+        g, JSON.stringify(e.kinds), e.set, e.seq, e.base, h.at, e.deltas.length, bytes, e.snap.rows,
+      );
     }
     this.gcAt = undefined;
   }
@@ -567,7 +638,6 @@ export class Publisher {
     const minRow = rows(this.db, `SELECT MIN(seq) AS m FROM ${BROADCAST_LOG}`)[0]?.m;
     // B1: the log must still hold every seq in (head.seq, cut]; something else collected it otherwise.
     const gap = cut > head.seq && (minRow === null || minRow === undefined || Number(minRow) > head.seq + 1);
-    const dropped = Object.keys(head.groups).filter((g) => !groups.some((x) => x.g === g));
     const entries = new Map<string, string[]>();
     const lastRow = new Map<string, number>();
     if (cut > head.seq && !gap) {
@@ -583,95 +653,167 @@ export class Publisher {
         }
       }
     }
-    type Plan = { def: GroupDef; prev: HeadGroup | undefined; snap: { seq: number; lines: string[] } | null; delta: { from: number; to: number; text: string } | null; keepOlder: boolean };
+    // Snapshot rows (review M2): read here, at the cut, one table at a time and each table once per turn (a table without
+    // `to` is in every group). Once `turnBytes` are held, the groups still waiting for a snapshot wait for the next turn.
+    const lines = new Map<string, { lines: string[]; bytes: number }>();
+    let held = 0;
+    const read = (t: string): { lines: string[]; bytes: number } => {
+      const known = lines.get(t);
+      if (known) return known;
+      const r = { lines: [] as string[], bytes: 0 };
+      for (const row of tableRows(this.db, m, t)) {
+        const doc = stringify(row.doc);
+        r.lines.push(`{"t":${JSON.stringify(row.table)},"id":${JSON.stringify(String(row.id))},"op":"upsert","doc":${doc}}`);
+        r.bytes += utf8Length(doc);
+        held += utf8Length(r.lines[r.lines.length - 1]!) + 1;
+      }
+      lines.set(t, r);
+      out.tableReads++;
+      out.heldBytes = Math.max(out.heldBytes, held);
+      return r;
+    };
+    const count = (t: string): number => lines.get(t)?.lines.length ?? Number(rows(this.db, `SELECT COUNT(*) AS n FROM "${t.replaceAll('"', '""')}"`)[0]?.n ?? 0);
+    type Plan = { def: GroupDef; prev: HeadGroup | undefined; snap: { seq: number; rows: number } | null; delta: { from: number; to: number; text: string } | null; keepOlder: boolean };
     const plans: Plan[] = [];
     for (const def of groups) {
       const prev = head.groups[def.g];
-      const lines = entries.get(def.g);
+      const gl = entries.get(def.g);
       const own = !!prev && !gap;
-      const delta = own && lines?.length ? { from: prev.seq, to: lastRow.get(def.g)!, text: lines.join("\n") } : null;
+      const delta = own && gl?.length ? { from: prev.seq, to: lastRow.get(def.g)!, text: gl.join("\n") } : null;
       const deltaBytes = prev ? prev.deltas.reduce((n, d) => n + d.bytes, 0) : 0;
       const snapBytes = prev ? prev.snap.chunks.reduce((n, c) => n + c.bytes, 0) : 0;
       const tooBig = !!prev && deltaBytes > Math.max(SNAPSHOT_MIN_DELTA_BYTES, snapBytes / 2);
       const repair = this.repair.has(def.g);
-      const snapshot = !prev || gap || repair || tooBig;
-      // The snapshot's version: the group's last row when it is known (its entry, then this turn's rows), else the cut.
-      const v = own ? (delta ? delta.to : prev.seq) : cut;
-      const snap = snapshot ? { seq: v, lines: groupRows(this.db, m, def).map((r) => stringify({ t: r.table, id: String(r.id), op: "upsert", doc: r.doc })) } : null;
+      // A new group or a gap cannot do without its snapshot; a repair or a compaction can wait for it.
+      const required = !prev || gap;
+      let snap: Plan["snap"] = null;
+      if (required || repair || tooBig) {
+        const big = this.oversize.get(def.g);
+        if (big && big.retryAt > now) {
+          // m4: above the cap; checked again hourly.
+        } else if (def.tables.some((t) => !lines.has(t)) && held >= this.turnBytes) {
+          out.deferred++;
+        } else {
+          // The snapshot's version: the group's last row when it is known (its entry, then this turn's rows), else the cut.
+          const v = own ? (delta ? delta.to : prev.seq) : cut;
+          const n = def.tables.reduce((x, t) => x + count(t), 0);
+          const bytes = n > this.cap.maxRows ? null : def.tables.reduce((x, t) => x + read(t).bytes, 0);
+          if (bytes === null || bytes > GROUP_MAX_BYTES) {
+            if (!big) console.error(`ember: replicated tables: the group of ${def.tables.join(", ")} holds ${n} rows${bytes === null ? "" : ` and ${bytes} bytes`}, above the cap of ${this.cap.maxRows} rows or ${GROUP_MAX_BYTES} bytes: it is left out of the head (a deploy made it so; reduce it, or split its tables by \`to\`)`);
+            this.oversize.set(def.g, { tables: def.tables, rows: n, bytes, retryAt: now + REPAIR_EVERY_MS });
+          } else {
+            snap = { seq: v, rows: n };
+          }
+        }
+        // Without its snapshot, a new or gapped group stays out of the head; its targets wait for it (§6).
+        if (!snap && required) continue;
+      }
       // A compaction keeps the chain it replaces as `older`, this turn's delta included; a repair or a gap cannot (an
       // object or rows are gone), and a new group has none.
-      const keepOlder = tooBig && !repair;
-      plans.push({ def, prev, snap, delta: snapshot && !keepOlder ? null : delta, keepOlder });
+      const keepOlder = !!snap && tooBig && !repair;
+      plans.push({ def, prev, snap, delta: snap && !keepOlder ? null : delta, keepOlder });
     }
-    const changed = plans.some((p) => p.snap || p.delta) || dropped.length > 0;
+    for (const g of this.oversize.keys()) if (!groups.some((x) => x.g === g)) this.oversize.delete(g);
+    if (out.deferred) this.schedule(now);
+    const changed = plans.some((p) => p.snap || p.delta) || Object.keys(head.groups).some((g) => !plans.some((p) => p.def.g === g));
     if (cut === head.seq && !changed) return;
     // I-r2: the intent is committed before any PUT, with a value no larger than the log's seq now.
     this.db.transaction(() => this.setMeta("pub_intent", String(cut)));
 
-    // ---- asynchronous: encode, merge, write the objects
-    type Obj = { key: string; g: string; kind: "snap" | "delta"; from: number; to: number; text: string };
-    const objs: Obj[] = [];
+    // ---- asynchronous: write the objects one at a time (each joined, encoded, put, then dropped), merge, the head
+    const written: string[] = [];
+    const write = async (o: { key: string; g: string; kind: "snap" | "delta"; from: number; to: number }, text: string): Promise<ObjectRef> => {
+      const enc = await encodeObject(text);
+      // The ledger row before the PUT: an object R2 holds is always in the ledger (GC finds it).
+      this.db.transaction(() =>
+        this.db.exec(
+          `INSERT INTO ${OBJECTS_TABLE} (key, g, kind, tl, from_seq, to_seq, bytes, sha256, created_at, unref_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+           ON CONFLICT (key) DO UPDATE SET unref_at = NULL`,
+          o.key, o.g, o.kind, JSON.stringify(tl), o.from, o.to, enc.body.length, enc.sha256, now,
+        ),
+      );
+      await this.bucket.put(o.key, enc.body);
+      written.push(o.key);
+      out.puts++;
+      return { key: o.key, bytes: enc.body.length, sha256: enc.sha256 };
+    };
+    // A table's lines are dropped once the last group snapshotting it is written.
+    const users = new Map<string, number>();
+    for (const p of plans) if (p.snap) for (const t of p.def.tables) users.set(t, (users.get(t) ?? 0) + 1);
     const groupsOut: Record<string, HeadGroup> = {};
-    const snapRefs = new Map<string, ObjectRef[]>();
-    const deltaRefs = new Map<string, DeltaRef>();
     for (const p of plans) {
-      if (p.delta) objs.push({ key: deltaKey(p.def.g, tl, this.boot, p.delta.from, p.delta.to), g: p.def.g, kind: "delta", from: p.delta.from, to: p.delta.to, text: p.delta.text });
+      const g = p.def.g;
+      const d: DeltaRef | null = p.delta ? { ...(await write({ key: deltaKey(g, tl, this.boot, p.delta.from, p.delta.to), g, kind: "delta", from: p.delta.from, to: p.delta.to }, p.delta.text)), from: p.delta.from, to: p.delta.to, at: now } : null;
       if (p.snap) {
-        chunkLines(p.snap.lines).forEach((text, i) => objs.push({ key: snapKey(p.def.g, tl, this.boot, p.snap!.seq, i), g: p.def.g, kind: "snap", from: p.snap!.seq, to: p.snap!.seq, text }));
-        if (p.snap.lines.length > GROUP_MAX_ROWS) console.error(`ember: replicated tables: the group of ${p.def.tables.join(", ")} holds ${p.snap.lines.length} rows, above the cap of ${GROUP_MAX_ROWS}`);
-      }
-    }
-    const encoded = await Promise.all(objs.map(async (o) => ({ ...o, ...(await encodeObject(o.text)) })));
-    for (const o of encoded) {
-      if (o.kind === "snap") snapRefs.set(o.g, [...(snapRefs.get(o.g) ?? []), { key: o.key, bytes: o.body.length, sha256: o.sha256 }]);
-      else deltaRefs.set(o.g, { key: o.key, bytes: o.body.length, sha256: o.sha256, from: o.from, to: o.to, at: now });
-    }
-    for (const p of plans) {
-      const d = deltaRefs.get(p.def.g);
-      if (p.snap) {
+        const seq = p.snap.seq;
+        const n = ++this.snaps;
+        const chunks: ObjectRef[] = [];
+        let i = 0;
+        for (const text of chunkLines(p.def.tables.map((t) => lines.get(t)!.lines))) chunks.push(await write({ key: snapKey(g, tl, this.boot, seq, n, i++), g, kind: "snap", from: seq, to: seq }, text));
+        for (const t of p.def.tables) {
+          const left = users.get(t)! - 1;
+          users.set(t, left);
+          if (!left) lines.delete(t);
+        }
         const chain = p.keepOlder && p.prev ? [...p.prev.deltas, ...(d ? [d] : [])] : [];
-        groupsOut[p.def.g] = { set: p.def.g, kinds: p.def.kinds, seq: p.snap.seq, base: p.snap.seq, snap: { seq: p.snap.seq, rows: p.snap.lines.length, chunks: snapRefs.get(p.def.g)! }, deltas: [], retainFrom: chain.length ? p.prev!.base : p.snap.seq, older: chain };
+        groupsOut[g] = { set: g, kinds: p.def.kinds, seq, base: seq, snap: { seq, rows: p.snap.rows, chunks }, deltas: [], retainFrom: chain.length ? p.prev!.base : seq, older: chain };
+        this.oversize.delete(g);
         out.snapshots++;
       } else {
         const prev = p.prev!;
-        groupsOut[p.def.g] = { ...prev, kinds: p.def.kinds, seq: d ? d.to : prev.seq, deltas: d ? [...prev.deltas, d] : prev.deltas };
+        groupsOut[g] = { ...prev, kinds: p.def.kinds, seq: d ? d.to : prev.seq, deltas: d ? [...prev.deltas, d] : prev.deltas };
       }
       if (d) out.deltas++;
     }
-    // §4.3 step 5: past MAX_DELTAS, the oldest are merged into one (the last op per row, with its own seq).
+    // §4.3 step 5: past MAX_DELTAS, the oldest are merged into one (the last op per row, with its own seq). Review M1: a
+    // group whose merge cannot read an input waits alone; the other groups publish. A lost or corrupt input (§5.3) is
+    // that group's repair at the next turn, at once; an R2 error reading it, a merge at a later turn. Its chain stays
+    // whole meanwhile, a few deltas past MAX_DELTAS.
+    let repairNext = false;
     for (const [g, e] of Object.entries(groupsOut)) {
       if (e.deltas.length <= MAX_DELTAS) continue;
       const take = e.deltas.slice(0, e.deltas.length - MAX_DELTAS / 2);
       const last = new Map<string, ObjectLine>();
+      let fault: "lost" | "unread" | null = null;
       for (const ref of take) {
-        const obj = await this.bucket.get(ref.key);
-        if (!obj) throw new Error(`replicated tables: delta ${ref.key} is missing (repaired at the next turn)`);
-        for (const l of await decodeObject(await obj.arrayBuffer(), ref.sha256)) {
+        let body: ArrayBuffer;
+        try {
+          const obj = await this.bucket.get(ref.key);
+          if (!obj) {
+            fault = "lost";
+            break;
+          }
+          body = await obj.arrayBuffer();
+        } catch {
+          fault = "unread";
+          break;
+        }
+        let ls: ObjectLine[];
+        try {
+          ls = await decodeObject(body, ref.sha256);
+        } catch {
+          fault = "lost"; // corrupt: as lost
+          break;
+        }
+        for (const l of ls) {
           const k = `${l.t}\0${l.id}`;
           last.delete(k);
           last.set(k, l);
         }
       }
+      if (fault === "lost") {
+        console.error(`ember: replicated tables: a delta of the group of ${groups.find((x) => x.g === g)?.tables.join(", ") ?? g} is missing or corrupt in R2: snapshotting that group`);
+        this.repair.add(g);
+        repairNext = true;
+      }
+      if (fault) continue;
       const merged = [...last.values()].sort((a, b) => a.s! - b.s!);
       const from = take[0]!.from;
       const to = take[take.length - 1]!.to;
-      const key = deltaKey(g, tl, this.boot, from, to);
-      const enc = await encodeObject(merged.map(encodeLine).join("\n"));
-      encoded.push({ key, g, kind: "delta", from, to, text: "", ...enc });
-      e.deltas = [{ key, bytes: enc.body.length, sha256: enc.sha256, from, to, at: now }, ...e.deltas.slice(take.length)];
+      const ref = await write({ key: deltaKey(g, tl, this.boot, from, to), g, kind: "delta", from, to }, merged.map(encodeLine).join("\n"));
+      e.deltas = [{ ...ref, from, to, at: now }, ...e.deltas.slice(take.length)];
       out.merged++;
     }
-    this.db.transaction(() => {
-      for (const o of encoded) {
-        this.db.exec(
-          `INSERT INTO ${OBJECTS_TABLE} (key, g, kind, tl, from_seq, to_seq, bytes, sha256, created_at, unref_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-           ON CONFLICT (key) DO UPDATE SET unref_at = NULL`,
-          o.key, o.g, o.kind, JSON.stringify(tl), o.from, o.to, o.body.length, o.sha256, now,
-        );
-      }
-    });
-    for (const o of encoded) await this.bucket.put(o.key, o.body);
-    out.puts += encoded.length;
 
     // ---- the head, under CAS
     const next: Head = { v: 1, tl, seq: cut, at: now, put: this.stamp(), groups: groupsOut };
@@ -680,7 +822,9 @@ export class Publisher {
     try {
       ok = await this.putHead(next, this.view!.etag);
     } catch (e) {
-      this.booted = false; // the PUT's outcome is unknown: check again
+      // The PUT's outcome is unknown: check the head again; finding this stamp there, it is this incarnation's (m2).
+      this.doubt = next.put;
+      this.booted = false;
       throw e;
     }
     out.puts++;
@@ -692,24 +836,29 @@ export class Publisher {
     }
     out.published = true;
     for (const p of plans) if (p.snap) this.repair.delete(p.def.g);
+    if (repairNext) this.schedule(this.now());
     this.db.transaction(() => {
-      this.reconcile(next);
+      this.reconcile(next, head, written);
       // The log's GC (§4.3): up to the head just written, in this incarnation, after its boot check.
       this.db.exec(`DELETE FROM ${BROADCAST_LOG} WHERE seq <= ?`, next.seq);
     });
   }
 
-  /** The admin status's `publish` (§11.4 row 6): from the head this incarnation wrote, else from the ledger's mirror. */
+  /** The admin status's `publish` (§11.4 row 6): from the head this incarnation read or wrote, else the ledger's mirror. */
   status(): PublishStatus {
     this.ensureTables();
+    const groups = this.groups();
+    const oversize = [...this.oversize].filter(([g]) => groups.some((x) => x.g === g)).map(([g, o]) => ({ g, tables: o.tables, rows: o.rows, bytes: o.bytes, maxRows: this.cap.maxRows, maxBytes: GROUP_MAX_BYTES }));
     const h = this.view?.head;
     if (h) {
       return {
         layout: "pull",
         lineage: h.tl,
         seq: h.seq,
+        intent: this.intent(),
         publishedAt: h.at,
         groups: Object.entries(h.groups).map(([g, e]) => ({ g, kinds: e.kinds, seq: e.seq, base: e.base, deltas: e.deltas.length, bytes: [...e.snap.chunks, ...e.deltas].reduce((n, o) => n + o.bytes, 0), rows: e.snap.rows })),
+        oversize,
         lastError: this.lastError,
       };
     }
@@ -717,9 +866,11 @@ export class Publisher {
     return {
       layout: "pull",
       lineage: this.lineage(),
-      seq: this.intent(),
+      seq: null,
+      intent: this.intent(),
       publishedAt: gs.length ? Math.max(...gs.map((r) => Number(r.last_at))) : null,
       groups: gs.map((r) => ({ g: String(r.g), kinds: JSON.parse(String(r.kinds)) as string[], seq: Number(r.seq), base: Number(r.base), deltas: Number(r.deltas), bytes: Number(r.bytes), rows: Number(r.rows) })),
+      oversize,
       lastError: this.lastError,
     };
   }

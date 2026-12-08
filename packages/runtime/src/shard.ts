@@ -3527,7 +3527,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const pub = this.publisher;
         if (pub) {
           // The pull layout's cap (Q6): throws `LimitExceeded`, which rolls the commit back.
-          pub.cap.check(this.driver, this.cfg.schema.manifest, pub.groups(), changes, v, this.version);
+          pub.cap.check(this.driver, this.cfg.schema.manifest, pub.groups(), changes);
           pub.schedule();
         }
         if (this.devPerf) this.replicatedAdvice(changes, now);

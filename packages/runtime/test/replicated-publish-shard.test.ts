@@ -261,8 +261,10 @@ describe("global:main publishes under the test flag", () => {
       layout: "pull",
       lineage: h.tl,
       seq: 1,
+      intent: 1,
       publishedAt: h.at,
       groups: Object.entries(h.groups).map(([g, e]) => ({ g, kinds: ["*"], seq: 1, base: e.base, deltas: e.deltas.length, bytes: [...e.snap.chunks, ...e.deltas].reduce((n, o) => n + o.bytes, 0), rows: e.snap.rows })),
+      oversize: [],
       lastError: null,
     });
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
