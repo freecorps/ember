@@ -319,6 +319,14 @@ describe("ember deploy against the registry", () => {
     expect(w.caps).toEqual([]);
   });
 
+  it("a registry row removed between the claim and the read is no directory state", async () => {
+    const w = await deployed();
+    const del: RegistryExec = async (q, ...p) => (/^SELECT \* FROM environments WHERE/.test(q) ? [] : w.exec(q, ...p));
+    const { openDirectoryDeploy } = await import("../src/deploy/directory.ts");
+    const d = await openDirectoryDeploy({ exec: del, client: w.cf.client, project: "chat", env: "prod", worker: W, bundleProtocol: null, gradual: true, readVersion: async () => ({ error: "unused" }), log: () => {} });
+    expect(d.secrets).toEqual({});
+  });
+
   it("without a registry nothing is read (deploy({ registry: false }) is unchanged)", async () => {
     const w = await deployed();
     const from = w.statements().length;
@@ -391,5 +399,8 @@ describe("the drift comparison (Y4)", () => {
     const read = (f: typeof fetch) => versionDirectoryReader({ worker: W, adminToken: "a", url: async () => BASE, fetch: f });
     expect(await read(answer({ ok: true, version: "v9" }))("v1")).toEqual({ error: "answered as version v9" });
     expect(await read(answer({ ok: true, version: "v1" }))("v1")).toMatchObject({ layout: "global", protocol: null });
+    // Nothing but a Worker name and a version id goes into the version-override header.
+    expect(await read(answer({ ok: true, version: 'v1"' }))('v1"')).toEqual({ error: "not a Worker name and version id" });
+    expect(await read(answer({ ok: true, version: "v1\n" }))("v1\n")).toEqual({ error: "not a Worker name and version id" });
   });
 });

@@ -322,7 +322,7 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
   if (env.config.vars && Object.hasOwn(env.config.vars, QUEUE_PARTITIONS_VAR)) throw new Error(`ember.json vars: ${QUEUE_PARTITIONS_VAR} is set by ember deploy from "queues.partitions"; remove it`);
   // EMBER_ACTIONS_<i> / EMBER_INDEXING_<i> / EMBER_QUEUE_DRAINING: the queue partitions' bindings, before any Cloudflare call.
   const dirVars = Object.keys(env.config.vars ?? {}).filter(isDirectoryReserved);
-  if (dirVars.length) throw new Error(`ember.json vars: ${dirVars.join(", ")} ${dirVars.length === 1 ? "is a name" : "are names"} the shard catalog reserves (EMBER_DIR* and EMBER_INSTANCE_ID are secrets ember deploy writes; a var with a secret's name deletes the secret); rename or remove ${dirVars.length === 1 ? "it" : "them"}`);
+  if (dirVars.length) throw new Error(`ember.json vars: ${dirVars.join(", ")} ${dirVars.length === 1 ? "is a name" : "are names"} the shard catalog reserves (the EMBER_DIR prefix and EMBER_INSTANCE_ID are reserved for the secrets ember deploy writes; a var with a secret's name deletes the secret); rename or remove ${dirVars.length === 1 ? "it" : "them"}`);
   const partVars = Object.keys(env.config.vars ?? {}).filter(isPartitionReserved);
   if (partVars.length) throw new Error(`ember.json vars: ${partVars.join(", ")} ${partVars.length === 1 ? "is a name" : "are names"} ember deploy reserves for the queue partitions ("queues.partitions"); rename or remove ${partVars.length === 1 ? "it" : "them"}`);
   const schemaHasE2ee = Object.values(((prepared.schema as { tables?: Record<string, { e2ee?: unknown }> } | undefined)?.tables ?? {})).some((t) => !!t.e2ee);

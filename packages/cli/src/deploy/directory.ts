@@ -39,6 +39,8 @@ export const instanceHash = (id: string) => createHash("sha256").update(`ember-i
 export function versionDirectoryReader(o: { worker: string; url: () => Promise<string | null>; adminToken: string | undefined; fetch?: typeof fetch; timeoutMs?: number }): ReadVersionDirectory {
   return async (versionId) => {
     if (!o.adminToken) return { error: "no admin token (EMBER_ADMIN_TOKEN)" };
+    // Both go into a header value: a Worker name and a Cloudflare version id never hold anything else.
+    if (!/^[A-Za-z0-9_-]+$/.test(o.worker) || !/^[A-Za-z0-9-]+$/.test(versionId)) return { error: "not a Worker name and version id" };
     const base = await o.url().catch(() => null);
     if (!base) return { error: "no deployment URL" };
     try {
@@ -95,7 +97,8 @@ export interface DirectoryDeploy {
  */
 export async function openDirectoryDeploy(o: DirectoryDeployOptions): Promise<DirectoryDeploy> {
   const d = await readDirectoryEnv(o.exec, o.project, o.env);
-  if (!d) throw new Error(`internal: the registry has no environment ${o.project}/${o.env}`);
+  // No row (`deploy()` claims it first, so only a row removed meanwhile): no directory state, nothing to re-send.
+  if (!d) return { secrets: {}, verify: async () => {} };
   if (d.op !== null) throw new DirectoryLockError(lockedMessage(o.project, o.env, d));
   if (d.layout !== "buckets") return { secrets: {}, verify: async () => {} };
   await checkBucketSupport(o);
