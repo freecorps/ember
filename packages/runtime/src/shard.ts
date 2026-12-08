@@ -1176,6 +1176,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if ((stored?.get("shard") ?? this.ctx.id.name) !== REPLICATED_SOURCE || !dirLayoutOf(this.env)?.born) return;
     this.setMeta("rt_schema", `${RUNTIME_SCHEMA}+catalog`);
     this.catalogMoved = true;
+    // Like every marker write: the legacy deletion's alarm (a no-op here, the table never held a row) is due.
+    this.legacyDeleteDue = undefined;
+    this.armAlarm();
   }
 
   private async bootCurrent(create: NonNullable<EmberConfig["createEngine"]>, schemaVersion: string, idKey: string, cached: boolean, stored: Map<string, string> | null, storedRt: string | null): Promise<void> {
@@ -2232,14 +2235,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       rootOpen: (a) => (rootStub(this.env) as unknown as Shard).dirOpen(a),
       rootAbort: (a) => (rootStub(this.env) as unknown as Shard).dirAbort(a),
       layout: () => dirLayoutOf(this.env),
-      writeMarker: (keep) =>
+      writeMarker: (keep) => {
         this.driver.transaction(() => {
           this.setMeta("rt_schema", `${RUNTIME_SCHEMA}+catalog`);
           if (keep) this.setMeta("keep_legacy", "1");
-          this.catalogMoved = true;
-          this.legacyDeleteDue = undefined;
-          this.armAlarm();
-        }),
+        });
+        // Once committed: the in-memory flag and the deletion's alarm follow the stored marker, never ahead of it.
+        this.catalogMoved = true;
+        this.legacyDeleteDue = undefined;
+        this.armAlarm();
+      },
       marker: () => ({ moved: this.catalogMoved, keepLegacy: this.getMeta("keep_legacy") !== null }),
       dropKeep: () => {
         this.deleteMeta("keep_legacy");
@@ -2429,7 +2434,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** Root RPC (catalog §9.1 step 2): the restore records `start`'s lossy decision reads. */
-  async dirStartCheck(a: { p: number }): Promise<DirAnswer<{ p: number; restores: number; restoresLost: boolean }>> {
+  async dirStartCheck(a: { p: number }): Promise<DirAnswer<{ p: number; restores: number; restoresLost: boolean; record: DirLayoutRecord | null }>> {
     const d = this.dirFor({ kind: "root" });
     return d instanceof DirRoot ? d.startCheck(a) : d;
   }

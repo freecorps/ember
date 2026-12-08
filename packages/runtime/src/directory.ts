@@ -414,8 +414,11 @@ export class DirBucket extends DirectoryObject {
     if (!closed && !acks.length && this.meta("dir_state") === "closed") {
       closed = true;
       if (Date.now() - this.closedAt >= DIR_CLOSED_REASK_MS) {
-        const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs: [], layout: { n: a.n, incarnation: a.incarnation } });
-        if (ans.ok && ans.adopted && sameDirLayout(ans.record, { layout: "buckets", n: a.n, incarnation: a.incarnation })) {
+        // At most once per second whatever the answer; one the bucket cannot read (an unreachable root, another layout,
+        // no record) keeps the stored `closed`: the registration is refused as retryable, as it was before the re-ask.
+        this.closedAt = Date.now();
+        const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs: [], layout: { n: a.n, incarnation: a.incarnation } }).catch(() => null);
+        if (ans?.ok && ans.adopted && sameDirLayout(ans.record, { layout: "buckets", n: a.n, incarnation: a.incarnation })) {
           closed = ans.state === "closed";
           this.storage.transactionSync(() => this.noteState(closed ? "closed" : "open"));
         }
@@ -740,11 +743,12 @@ export class DirRoot extends DirectoryObject {
    * `start`'s first root call (§9.1 step 2): what the lossy decision reads from the root, its restore records (V10).
    * `restoresLost` (a reset of the root's storage, §4.5) comes with slice 6b: false until then.
    */
-  startCheck(a: { p: number }): DirAnswer<{ p: number; restores: number; restoresLost: boolean }> {
+  startCheck(a: { p: number }): DirAnswer<{ p: number; restores: number; restoresLost: boolean; record: DirLayoutRecord | null }> {
     if (!DIR_TEST_FLAG) return refuse("DirectoryMismatch", "protocol", "this runtime's directory root takes no migration start");
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
     this.decide();
-    return { ok: true, p: DIR_PROTOCOL, restores: this.restoreCount(), restoresLost: false };
+    // The adopted record too: `open` writes its marker only for the layout the root holds.
+    return { ok: true, p: DIR_PROTOCOL, restores: this.restoreCount(), restoresLost: false, record: this.record() };
   }
 
   private restoreCount(): number {

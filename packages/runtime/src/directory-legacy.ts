@@ -26,7 +26,7 @@ export const DELETE_BATCH = 10_000;
 export interface LegacyHost {
   db: Pick<SqlDriver, "exec">;
   /** `start`'s root call (§9.1 step 2): the restore records the lossy decision reads. */
-  rootStart(a: { p: number }): Promise<DirAnswer<{ restores: number; restoresLost: boolean }>>;
+  rootStart(a: { p: number }): Promise<DirAnswer<{ restores: number; restoresLost: boolean; record: DirLayoutRecord | null }>>;
   adopt(a: { record: DirLayoutRecord; closed?: boolean }): Promise<DirAnswer<{ record: DirLayoutRecord }>>;
   /** `open`'s root call (§9.1 step 7): the record moves to `open`. */
   rootOpen(a: { incarnation: string }): Promise<DirAnswer<{ record: DirLayoutRecord }>>;
@@ -227,7 +227,7 @@ export class LegacyCatalog {
    * lossy decision again, as `start` did (#348 M1: a restore of `global:main` anywhere between `start` and `open` is
    * seen, from the root's durable restore records), refuses while a restore is reserved or pending, refuses unless the
    * layout secret is deployed here and the legacy table's `max(rowid)` is still the one the CLI verified (the CLI then
-   * copies the tail and verifies again); then the root moves to `open` and the W5 marker is written. Idempotent.
+   * copies the tail and verifies again); then the W5 marker is written and the root moves to `open`. Idempotent.
    */
   async open(a: { maxRowid: number; keepLegacy?: boolean }): Promise<OpenAnswer> {
     if (!DIR_TEST_FLAG) return { ok: false, code: "unavailable", message: "ember: the bucketed catalog's migration is not available in this runtime" };
@@ -235,21 +235,31 @@ export class LegacyCatalog {
     const layout = this.host.layout();
     if (!layout) return { ok: false, code: "not_deployed", message: "ember: this Worker version carries no EMBER_DIR_LAYOUT: deploy the layout secret (migrate's step 4) before open" };
     const busy: OpenAnswer = { ok: false, code: "directory_busy", message: "ember: a restore of global:main is in progress; retry once it is done" };
-    if (this.host.restoreBusy()) return busy;
+    // A re-sent `open` (the CLI crashed after it, or the root's answer was lost) finds the marker: it only moves the root
+    // to `open` again (idempotent there), even once the alarm deleted rows or a restore of the open environment began.
+    const reopen = this.host.marker().moved;
+    if (!reopen && this.host.restoreBusy()) return busy;
     const refused = (r: DirRefusal): OpenAnswer => ({ ok: false, code: r.reason === "layout" ? "bad_request" : "directory_unavailable", message: `${r.code} (${r.reason}): ${r.message}` });
     const checked = await this.host.rootStart({ p: DIR_PROTOCOL });
     if (!checked.ok) return refused(checked);
-    if (this.host.restoreBusy()) return busy;
     const lossy = !this.host.hasRegistry || checked.restores > 0 || checked.restoresLost || this.host.restoreTraces();
-    // A re-sent `open` (the CLI crashed after it) finds the marker: idempotent, even once the alarm deleted rows.
-    const reopen = this.host.marker().moved;
-    const now = reopen ? a.maxRowid : this.maxRowid();
-    if (now !== a.maxRowid) return { ok: false, code: "rowid_moved", message: `ember: the legacy table's max rowid is ${now}, not the verified ${a.maxRowid}: copy the tail and verify again` };
+    if (!reopen) {
+      if (this.host.restoreBusy()) return busy;
+      // The irreversible marker only for the layout the root adopted (a secret naming another refuses, nothing written).
+      const held = checked.record;
+      if (!held || held.layout !== "buckets" || held.n !== layout.n || held.incarnation !== layout.incarnation) {
+        return { ok: false, code: "bad_request", message: `ember: the directory root holds ${held ? `n = ${held.n}, incarnation ${held.incarnation}` : "no layout"}, not the deployed secret's n = ${layout.n}, incarnation ${layout.incarnation}` };
+      }
+      const now = this.maxRowid();
+      if (now !== a.maxRowid) return { ok: false, code: "rowid_moved", message: `ember: the legacy table's max rowid is ${now}, not the verified ${a.maxRowid}: copy the tail and verify again` };
+      // The marker first, while the root is still `closed`: no restore of global:main can be prepared then (the root
+      // refuses it), so nothing lands between the checks above and the marker. The root's `open` follows; a failure there
+      // leaves the marker, and the CLI's re-sent `open` takes the branch above.
+      this.host.writeMarker(a.keepLegacy === true);
+    }
     const opened = await this.host.rootOpen({ incarnation: layout.incarnation });
     if (!opened.ok) return refused(opened);
-    if (this.host.restoreBusy()) return busy;
-    this.host.writeMarker(a.keepLegacy === true);
-    return { ok: true, lossy, record: opened.record, maxRowid: now };
+    return { ok: true, lossy, record: opened.record, maxRowid: a.maxRowid };
   }
 
   /** `POST /shards/migration { abort, incarnation }` (§9.1 "Abort" step 2): the root drops its `closed` record. */

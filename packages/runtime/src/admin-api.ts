@@ -886,7 +886,8 @@ async function handleMigrationVerify(url: URL, request: Request, deps: AdminDeps
       return r.ok ? deps.json(r) : deps.error(r.code === "bad_request" ? 400 : 503, r.code, r.message);
     }
     const st = await (rootStub(deps.env) as unknown as { dirRootStatus(): Promise<DirAnswer<DirRootStatus>> }).dirRootStatus();
-    if (!st.ok || st.root !== "decided" || !st.record) return deps.error(409, "not_adopted", "the directory root holds no layout: run start first");
+    if (!st.ok) return deps.error(503, "directory_unavailable", `the directory root could not be read: ${st.code} (${st.reason}) ${st.message}; retry`);
+    if (st.root !== "decided" || !st.record) return deps.error(409, "not_adopted", "the directory root holds no layout: run start first");
     const n = st.record.n;
     let count = 0;
     let held = 0;

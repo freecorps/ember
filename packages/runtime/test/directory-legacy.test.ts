@@ -272,7 +272,7 @@ describe("`start` (§9.1 step 2)", () => {
         bucket: () => {
           throw new Error("no bucket call expected");
         },
-        rootStart: async (a) => (calls.push("rootStart"), o.rootStart ? o.rootStart(a) : { ok: true, restores: 0, restoresLost: false }),
+        rootStart: async (a) => (calls.push("rootStart"), o.rootStart ? o.rootStart(a) : { ok: true, restores: 0, restoresLost: false, record: null }),
         adopt: async (a) => (calls.push("adopt"), o.adopt ? o.adopt(a) : { ok: true, record: a.record }),
         restoreBusy: o.restoreBusy ?? (() => false),
         hasRegistry: o.hasRegistry ?? true,
@@ -333,7 +333,7 @@ describe("`start` (§9.1 step 2)", () => {
     it("a restore of global:main prepared while `start` waits on the root: `start` answers directory_busy, never a lossy decision made before it", async () => {
       // The restore reserves during the root's check (F6: `restorePrepare` reserves before its first await): no adoption.
       let reserved = false;
-      const during = startHost({ restoreBusy: () => reserved, rootStart: async () => ((reserved = true), { ok: true, restores: 0, restoresLost: false }) });
+      const during = startHost({ restoreBusy: () => reserved, rootStart: async () => ((reserved = true), { ok: true, restores: 0, restoresLost: false, record: null }) });
       expect(await during.legacy.start(START)).toEqual({ ok: false, code: "directory_busy", message: "ember: a restore of global:main is in progress; retry once it is done" });
       expect(during.calls).toEqual(["rootStart"]);
       // The restore reserves during the adoption: the record is adopted (sticky), the answer is still directory_busy.
@@ -343,7 +343,7 @@ describe("`start` (§9.1 step 2)", () => {
       expect(adopting.calls).toEqual(["rootStart", "adopt"]);
       // Once the restore is done, a re-run reads the restore the root recorded meanwhile: lossy.
       reserved = false;
-      const rerun = startHost({ rootStart: async () => ({ ok: true, restores: 1, restoresLost: false }) });
+      const rerun = startHost({ rootStart: async () => ({ ok: true, restores: 1, restoresLost: false, record: null }) });
       expect(await rerun.legacy.start(START)).toEqual({ ok: true, lossy: true, record: REC });
     });
 
@@ -351,9 +351,79 @@ describe("`start` (§9.1 step 2)", () => {
       const lossyOf = async (o: Parameters<typeof startHost>[0]) => ((await startHost(o).legacy.start(START)) as { lossy?: boolean }).lossy;
       expect(await lossyOf({})).toBe(false);
       expect(await lossyOf({ hasRegistry: false })).toBe(true);
-      expect(await lossyOf({ rootStart: async () => ({ ok: true, restores: 1, restoresLost: false }) })).toBe(true);
-      expect(await lossyOf({ rootStart: async () => ({ ok: true, restores: 0, restoresLost: true }) })).toBe(true);
+      expect(await lossyOf({ rootStart: async () => ({ ok: true, restores: 1, restoresLost: false, record: null }) })).toBe(true);
+      expect(await lossyOf({ rootStart: async () => ({ ok: true, restores: 0, restoresLost: true, record: null }) })).toBe(true);
       expect(await lossyOf({ restoreTraces: () => true })).toBe(true);
+    });
+  });
+
+  describe("`open`'s order (§9.1 step 7), over an in-memory host", () => {
+    /** A host whose root holds `record`, whose marker is `moved`, and whose restore state is `busy`; the calls in order. */
+    const openHost = (o: { record?: DirLayoutRecord | null; moved?: boolean; busy?: () => boolean; rootOpen?: () => Promise<{ ok: true; record: DirLayoutRecord } | { ok: false; code: "DirectoryMismatch"; reason: string; message: string }> } = {}) => {
+      const calls: string[] = [];
+      let moved = o.moved ?? false;
+      const host: LegacyHost = {
+        db: { exec: () => ({ rows: [] }) as unknown as ReturnType<LegacyHost["db"]["exec"]> },
+        bucket: () => {
+          throw new Error("no bucket call expected");
+        },
+        rootStart: async () => (calls.push("rootStart"), { ok: true, restores: 0, restoresLost: false, record: o.record === undefined ? REC : o.record }),
+        adopt: async () => {
+          throw new Error("no adoption expected");
+        },
+        restoreBusy: () => (calls.push("restoreBusy"), o.busy?.() ?? false),
+        hasRegistry: true,
+        restoreTraces: () => false,
+        rootOpen: async () => (calls.push("rootOpen"), o.rootOpen ? o.rootOpen() : { ok: true, record: REC }),
+        rootAbort: async () => {
+          throw new Error("no abort expected");
+        },
+        layout: () => ({ ...REC, born: false }),
+        writeMarker: () => {
+          calls.push("marker");
+          moved = true;
+        },
+        marker: () => ({ moved, keepLegacy: false }),
+        dropKeep: () => {
+          throw new Error("no drop expected");
+        },
+      };
+      return { legacy: new LegacyCatalog(host), calls };
+    };
+
+    it("the marker is written before the root moves to `open` (no restore can be prepared while it is still closed)", async () => {
+      const { legacy, calls } = openHost();
+      expect(await legacy.open({ maxRowid: 0 })).toEqual({ ok: true, lossy: false, record: REC, maxRowid: 0 });
+      expect(calls).toEqual(["restoreBusy", "rootStart", "restoreBusy", "marker", "rootOpen"]);
+    });
+
+    it("a root that holds another layout, or none, refuses before the marker", async () => {
+      for (const record of [null, { ...REC, incarnation: "other" }, { ...REC, n: N * 2 }]) {
+        const { legacy, calls } = openHost({ record });
+        expect(await legacy.open({ maxRowid: 0 })).toMatchObject({ ok: false, code: "bad_request" });
+        expect(calls).not.toContain("marker");
+        expect(calls).not.toContain("rootOpen");
+      }
+    });
+
+    it("the root's `open` fails after the marker: the re-sent `open` only moves the root, whatever the restore state", async () => {
+      let fail = true;
+      let busy = false;
+      const { legacy, calls } = openHost({ busy: () => busy, rootOpen: async () => (fail ? { ok: false, code: "DirectoryMismatch", reason: "unavailable", message: "the root cannot be reached" } : { ok: true, record: REC }) });
+      expect(await legacy.open({ maxRowid: 0 })).toMatchObject({ ok: false, code: "directory_unavailable" });
+      expect(calls.filter((c) => c === "marker")).toHaveLength(1);
+      fail = false;
+      busy = true;
+      calls.length = 0;
+      // A stale maxRowid too: the alarm may have deleted rows since.
+      expect(await legacy.open({ maxRowid: 9 })).toEqual({ ok: true, lossy: false, record: REC, maxRowid: 9 });
+      expect(calls).toEqual(["rootStart", "rootOpen"]);
+    });
+
+    it("a restore in progress refuses the first `open` before the marker", async () => {
+      const { legacy, calls } = openHost({ busy: () => true });
+      expect(await legacy.open({ maxRowid: 0 })).toMatchObject({ ok: false, code: "directory_busy" });
+      expect(calls).toEqual(["restoreBusy"]);
     });
   });
 });
