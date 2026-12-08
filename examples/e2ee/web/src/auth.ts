@@ -10,7 +10,7 @@
 // we send it back on /token as `x-ember-grant`, so the Worker mints the JWT without the Auth DO. An empty
 // `set-auth-grant` (our own write: /update-user, /organization/set-active...) drops the grant and the cached JWT, and a
 // /token answer sent before it is discarded. `fetchToken({ fresh: true })`, which `EmberClient` asks after a `revoked`
-// refusal, skips the cache and sends `x-ember-grant: none` (the Auth DO mints it), once a grant was received. Any other failure throws.
+// refusal, skips the cache and sends `x-ember-grant: none` (the Auth DO mints it), once a grant was received.
 
 type Storage = { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
 
@@ -68,6 +68,8 @@ export function createAuth(opts: AuthOptions) {
     } else if (g && res.ok && (path === "/token" || path === "/get-session") && sent.session === session && sent.resets === resets) {
       grant = g;
       grantSeen = true;
+    } else if (g === null && res.ok && path === "/token" && sent.session === session && sent.resets === resets) {
+      grant = null; // a /token that issued none: the held grant is not the latest
     }
     if (!res.ok) throw Object.assign(new Error(data?.message ?? `Request failed (${res.status})`), { status: res.status });
     return { data, token: res.headers.get("set-auth-token") };
@@ -111,8 +113,12 @@ export function createAuth(opts: AuthOptions) {
           const { data } = await call("/token", undefined, o?.fresh ? (grantSeen ? "none" : null) : grant);
           const token = data?.token;
           if (!token) return null;
-          // A reset arrived while it was in flight: its claims may predate our write, so it is minted again.
-          if (before !== resets && tries < 3) continue;
+          // A reset arrived while it was in flight: its claims may predate our write, so it is minted again; past the
+          // budget it is answered but never cached (the next call mints).
+          if (before !== resets) {
+            if (tries < 3) continue;
+            return token;
+          }
           const exp = (JSON.parse(atob(token.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))) as { exp: number }).exp;
           if (used === session) jwt = { token, expiresAt: exp * 1000 };
           return token;

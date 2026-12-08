@@ -288,6 +288,11 @@ export class EmberAuthClient {
       this.grant = grant;
       this.grantSeen = true;
       void this.grants.set(grant).catch(() => undefined);
+    } else if (grant === null && res.ok && current && path === "/token" && this.grant !== null) {
+      // A `/token` 200 that issued none (the mode off, a rollback, a claims payload too large for one): the held grant
+      // is not this session's latest, so it is not sent again.
+      this.grant = null;
+      void this.grants?.clear().catch(() => undefined);
     }
     if (!res.ok) {
       throw new AuthError(res.status, String(data?.code ?? `HTTP_${res.status}`), String(data?.message ?? res.statusText ?? "auth request failed"));
@@ -420,8 +425,12 @@ export class EmberAuthClient {
         const t = r.data?.token;
         if (!t) throw new AuthError(r.status, "NO_TOKEN", "auth: /token returned no token");
         if (session !== this.sessionToken) return t;
-        // A reset arrived while it was in flight: its claims may predate the caller's write, so it is minted again.
-        if (gen !== this.resetGen && tries < MAX_RESET_REMINTS) continue;
+        // A reset arrived while it was in flight: its claims may predate the caller's write, so it is minted again; past
+        // the budget it is answered but never cached (the next call mints).
+        if (gen !== this.resetGen) {
+          if (tries < MAX_RESET_REMINTS) continue;
+          return t;
+        }
         this.jwt = { token: t, exp: jwtExpMs(t) };
         return t;
       }

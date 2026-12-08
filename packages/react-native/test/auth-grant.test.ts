@@ -16,7 +16,7 @@ interface Call {
  * A Better Auth with a refresh-mode Worker in front: `grants` on, `/token` and `/get-session` answer `set-auth-grant`
  * (`g<n>`); `/update-user` is the caller's own write (an empty `set-auth-grant`). `hold` parks the next `/token`.
  */
-function server(o: { grants: boolean; failWithGrant?: boolean }) {
+function server(o: { grants: boolean; failWithGrant?: boolean; onToken?: (() => Promise<unknown>) | undefined }) {
   const calls: Call[] = [];
   let n = 0;
   let held: { release: () => void } | null = null;
@@ -34,6 +34,7 @@ function server(o: { grants: boolean; failWithGrant?: boolean }) {
       case "/token": {
         // The claims are read when the request arrives, the answer comes back when released.
         const token = makeJwt("u1");
+        await o.onToken?.();
         if (holdNext) {
           holdNext = false;
           await new Promise<void>((release) => (held = { release }));
@@ -160,6 +161,39 @@ describe("EmberAuthClient grants (#217 b4)", () => {
     expect(t).toContain(b64url({ alg: "EdDSA" }));
     expect(JSON.parse(atob(t!.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))).n).toBe(minted);
     expect(await auth.fetchToken()).toBe(t);
+  });
+
+  it("a /token answer that issued no grant drops the held one (not the JWT): it is not sent again", async () => {
+    const o = { grants: true };
+    const s = server(o);
+    const store = memoryGrantStore();
+    const auth = client(s, { grantStore: store, jwtRefreshMarginMs: 600_000 });
+    await auth.ready();
+    await settle();
+    await auth.fetchToken(); // sends g1, gets g2
+    o.grants = false;
+    await auth.fetchToken(); // sends g2, gets none
+    expect(await store.get()).toBeNull();
+    await auth.fetchToken();
+    await auth.fetchToken({ fresh: true }); // a grant was received once: still `none`
+    expect(s.tokenCalls().map((c) => c.grant)).toEqual(["g1", "g2", undefined, "none"]);
+  });
+
+  it("past the re-mint budget (a reset during every mint) the token is answered but never cached", async () => {
+    const o: { grants: boolean; onToken?: (() => Promise<unknown>) | undefined } = { grants: true };
+    const s = server(o);
+    const auth = client(s);
+    await auth.ready();
+    await settle();
+    o.onToken = () => auth.request("/update-user", { body: { name: "n" } });
+    const t = await auth.fetchToken();
+    expect(t).toBeTruthy();
+    expect(s.tokenCalls()).toHaveLength(4); // the first mint and 3 re-mints
+    o.onToken = undefined;
+    const next = await auth.fetchToken();
+    expect(s.tokenCalls()).toHaveLength(5); // minted again, not the raced token from the cache
+    expect(next).not.toBe(t);
+    expect(await auth.fetchToken()).toBe(next);
   });
 
   it("a fresh call does not join a plain mint in flight; a plain call joins a fresh one", async () => {

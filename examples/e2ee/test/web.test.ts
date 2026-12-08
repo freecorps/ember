@@ -101,4 +101,33 @@ describe("auth.fetchToken grants (#217 b4)", () => {
     expect(s.sent).toEqual([undefined, "none", "none"]); // the held mint, then the re-mint (still fresh)
     expect(await auth.fetchToken()).toBe(t);
   });
+  it("a /token answer that issued no grant drops the held one; past the re-mint budget the token is never cached", async () => {
+    const opts = { grants: true, ttl: 10 }; // a 10 s JWT is inside the 30 s margin: never served from the cache
+    const sent: Array<string | undefined> = [];
+    let n = 0;
+    let onToken: (() => Promise<unknown>) | undefined;
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/auth/update-user") return new Response("{}", { status: 200, headers: { "set-auth-grant": "" } });
+      sent.push((init?.headers as Record<string, string>)["x-ember-grant"]);
+      const token = jwt(Date.now() / 1000 + opts.ttl + sent.length);
+      await onToken?.();
+      return new Response(JSON.stringify({ token }), { status: 200, headers: opts.grants ? { "set-auth-grant": `g${++n}` } : {} });
+    }) as typeof globalThis.fetch;
+    const auth = createAuth({ baseUrl: "https://app.test", storage: signedIn(), fetch });
+    await auth.fetchToken(); // gets g1
+    await auth.fetchToken(); // sends g1, gets g2
+    opts.grants = false;
+    await auth.fetchToken(); // sends g2, gets none: g2 dropped
+    await auth.fetchToken();
+    expect(sent).toEqual([undefined, "g1", "g2", undefined]);
+    // A reset during every mint: answered after 3 re-mints, but never cached (a 300 s JWT would be).
+    opts.ttl = 300;
+    onToken = () => auth.request("/update-user", { name: "n" });
+    const t = await auth.fetchToken({ fresh: true });
+    expect(sent).toHaveLength(8);
+    onToken = undefined;
+    expect(await auth.fetchToken()).not.toBe(t);
+    expect(sent).toHaveLength(9);
+  });
 });
