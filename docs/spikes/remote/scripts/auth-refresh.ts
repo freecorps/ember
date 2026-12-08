@@ -504,11 +504,18 @@ async function revocationPhase() {
   const signOuts = out.results.pop()?.signOuts ?? [];
   const s: any = summarize(label, c, startAt, out);
   s.grantsDropped = out.results.reduce((a, r) => a + (r.grantsDropped ?? 0), 0);
+  // Every sign-out must have answered: without them there is nothing to measure (and `revocation` reads each).
+  if (signOuts.length !== REVOKED) {
+    s.verdict = "invalid";
+    ev.revocation = s;
+    flush();
+    throw new Error(`revocation step: invalid, ${signOuts.length} of ${REVOKED} sign-outs answered`);
+  }
   s.revocation = revocation(signOuts, out.results);
   // The window must outlast every sign-out's answer by B and a margin: else the step proves nothing about B.
   const ends = out.results.map((r) => r.endedAt).filter((t): t is number => typeof t === "number");
-  const lastAnswer = Math.max(...signOuts.map((o: any) => o.answeredAt));
-  s.windowAfterLastSignOutMs = ends.length ? Math.min(...ends) - lastAnswer : null;
+  const lastAnswer = signOuts.length ? Math.max(...signOuts.map((o: any) => o.answeredAt)) : null;
+  s.windowAfterLastSignOutMs = ends.length && lastAnswer !== null ? Math.min(...ends) - lastAnswer : null;
   const late = s.revocation.filter((r: any) => r.lastOkAfterSignOutMs !== null && r.lastOkAfterSignOutMs > B_MS);
   const unseen = s.revocation.filter((r: any) => r.firstUnauthorizedAfterSignOutMs === null || r.firstUnauthorizedAfterSignOutMs > B_MS);
   const after = s.revocation.reduce((a: number, r: any) => a + r.okAfterUnauthorized, 0);
