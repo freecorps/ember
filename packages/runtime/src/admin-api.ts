@@ -886,7 +886,8 @@ async function handleShardsQuarantine(request: Request, url: URL, deps: AdminDep
  * a 502, which tells the operator the old keys may still be published.
  */
 async function rotateEmergencyEndpoint(request: Request, deps: AdminDeps): Promise<Response> {
-  if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
+  if (request.method === "GET") return currentJwksEndpoint(deps);
+  if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST (GET: the Auth DO's current keys)");
   const auth = deps.config.auth;
   if (!auth?.rotateKeys || auth.remote) return deps.error(404, "no_local_auth", noLocalAuth(deps.config, "nothing to rotate"));
   const text = await readLimitedText(request, 1024);
@@ -921,6 +922,28 @@ async function rotateEmergencyEndpoint(request: Request, deps: AdminDeps): Promi
     ...(typeof r.wrappedUnder === "number" ? { wrappedUnder: r.wrappedUnder } : {}),
     ...(r.order === "newest-first" ? { order: "newest-first" } : {}),
   });
+}
+
+/**
+ * `GET /api/_ember/keys/rotate-emergency` (same feature, `keys/rotate-emergency`): the Auth DO's current public JWKS
+ * (`EmberAuthHook.jwks`), the source `ember keys rotate --jwt --emergency --resume` rewrites `EMBER_AUTH_JWKS` from.
+ * Authenticated and `no-store`: never the public `/api/auth/jwks`, which an isolate answers from its copy and a cache
+ * in front may keep for its `max-age`.
+ */
+async function currentJwksEndpoint(deps: AdminDeps): Promise<Response> {
+  const auth = deps.config.auth;
+  if (!auth || auth.remote || (!auth.rotateKeys && !auth.jwks)) return deps.error(404, "no_local_auth", noLocalAuth(deps.config, "no keys here"));
+  if (!auth.jwks) return deps.error(501, "jwks_read_unsupported", "this @freecorps/ember-auth cannot read the Auth DO's current keys: update it and redeploy");
+  let set: Awaited<ReturnType<NonNullable<EmberConfig["auth"]>["jwks"] & {}>>;
+  try {
+    // Called on the hook (never detached): an implementation may read `this`.
+    set = await auth.jwks(deps.env);
+  } catch (e) {
+    return deps.json({ ok: false, error: { code: (e as { code?: string }).code ?? "AuthError", message: (e as Error).message } }, 500);
+  }
+  const res = deps.json({ ok: true, keys: set.keys, ...(set.order === "newest-first" ? { order: "newest-first" } : {}) });
+  res.headers.set("cache-control", "no-store");
+  return res;
 }
 
 export function noLocalAuth(config: EmberConfig, what: string): string {

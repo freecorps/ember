@@ -316,6 +316,8 @@ export interface EmberAuth {
   rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<RotatedKeys>;
   /** `GET /api/_ember/auth/status`: the grant key's state and `wrappedUnder`. */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
+  /** `GET /api/_ember/keys/rotate-emergency`: the Auth DO's current public JWKS, read from it (`AuthRpc.getJwks`). */
+  jwks(env?: AuthEnv): Promise<OrderedJwks>;
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
   admin: {
     users(env: AuthEnv, q?: UserQuery): Promise<{ users: AdminUser[]; total: number; next: number | null }>;
@@ -1646,6 +1648,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return jwks as unknown as RotatedKeys;
     },
     status: (env: AuthEnv = getEnv()) => stubOf(env).authStatus(),
+    jwks: (env: AuthEnv = getEnv()) => stubOf(env).getJwks(),
     verifier: getVerifier,
     workerStats: () => ({ ...workerStats }),
     staticSettings,

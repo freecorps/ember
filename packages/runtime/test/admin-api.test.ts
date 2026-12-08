@@ -223,7 +223,7 @@ describe("POST /api/_ember/keys/rotate-emergency (#217 b4)", () => {
     for (const bad of [null, "{}", "[]", "{nope", JSON.stringify({ emergency: "true" }), JSON.stringify({ emergency: true, rotationId: "x".repeat(20) })]) {
       expect((await post(auth, bad)).status, String(bad)).toBe(400);
     }
-    expect((await post(auth, null, "GET")).status).toBe(405);
+    expect((await post(auth, null, "PUT")).status).toBe(405);
     expect(await post(undefined)).toMatchObject({ status: 404, body: { error: { code: "no_local_auth" } } });
     expect(calls).toBe(0);
   });
@@ -236,6 +236,36 @@ describe("POST /api/_ember/keys/rotate-emergency (#217 b4)", () => {
     expect(await post(unconfirmed)).toMatchObject({ status: 502, body: { error: { code: "emergency_unconfirmed" } } });
     const failing = { verify: () => null, rotateKeys: async () => Promise.reject(new Error("boom")) };
     expect(await post(failing)).toEqual({ status: 500, body: { ok: false, error: { code: "AuthError", message: "boom" } } });
+  });
+});
+
+describe("GET /api/_ember/keys/rotate-emergency: the Auth DO's current keys (#217 b4, --resume)", () => {
+  const url = new URL("http://ember/api/_ember/keys/rotate-emergency");
+  const depsWith = (auth: unknown) =>
+    ({
+      config: { auth },
+      env: {},
+      json: (b: unknown, status = 200) => Response.json(b, { status }),
+      error: (status: number, code: string, message: string) => Response.json({ ok: false, error: { code, message } }, { status }),
+    }) as unknown as AdminDeps;
+  const get = async (auth: unknown) => {
+    const res = (await handleAdminApi(new Request(url), url, depsWith(auth)))!;
+    return { status: res.status, cache: res.headers.get("cache-control"), body: (await res.json()) as Record<string, unknown> };
+  };
+
+  it("answers the hook's set, no-store, and never rotates", async () => {
+    let rotations = 0;
+    const keys = [{ kid: "new", kty: "OKP" }];
+    const auth = { verify: () => null, rotateKeys: async () => (rotations++, { keys }), jwks: async () => ({ keys, order: "newest-first" as const }) };
+    expect(await get(auth)).toEqual({ status: 200, cache: "no-store", body: { ok: true, keys, order: "newest-first" } });
+    expect(rotations).toBe(0);
+  });
+
+  it("an auth package without the read is a 501; no local Auth DO a 404; a failing read a 500", async () => {
+    expect(await get({ verify: () => null, rotateKeys: async () => ({ keys: [] }) })).toMatchObject({ status: 501, body: { error: { code: "jwks_read_unsupported" } } });
+    expect(await get(undefined)).toMatchObject({ status: 404, body: { error: { code: "no_local_auth" } } });
+    expect(await get({ verify: () => null, remote: { from: "https://origin.test" }, jwks: async () => ({ keys: [] }) })).toMatchObject({ status: 404 });
+    expect(await get({ verify: () => null, jwks: async () => Promise.reject(new Error("boom")) })).toMatchObject({ status: 500, body: { error: { message: "boom" } } });
   });
 });
 

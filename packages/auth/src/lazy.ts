@@ -33,6 +33,7 @@
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import type { AuthEnv } from "./define.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
+import type { OrderedJwks } from "./refresh/keys.ts";
 import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, type AuthStaticSettings } from "./settings.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
@@ -78,6 +79,8 @@ export interface EmberAuthLazy {
   rotateKeysOnce(env: AuthEnv, rotationId: string): Promise<RotatedKeys>;
   /** `GET /api/_ember/auth/status` (see `EmberAuth.status`). */
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
+  /** See `EmberAuth.jwks`. */
+  jwks(env?: AuthEnv): Promise<OrderedJwks>;
   admin: EmberAuth["admin"];
   /** The full `emberAuth` (loads Better Auth and the config). */
   load(): Promise<EmberAuth>;
@@ -292,6 +295,7 @@ export function emberAuthLazy(
       return jwks as unknown as RotatedKeys;
     },
     status: (env = getEnv()) => stubOf(env).authStatus(),
+    jwks: (env = getEnv()) => stubOf(env).getJwks(),
     admin: {
       users: (env, q) => stubOf(env).adminUsers(q),
       sessions: (env, userId) => stubOf(env).adminSessions(userId),

@@ -153,6 +153,21 @@ describe("EmberAuth.rotateKeys(env, { emergency: true })", () => {
     } as never;
   };
 
+  it("full and lazy: jwks() reads the Auth DO's current set (what --resume writes), the deleted keys gone, newest first", async () => {
+    const name = `emergency-jwks-${rnd()}`;
+    const auth = feedAuthOf(name);
+    const stub = env.AUTH_FEED.get(env.AUTH_FEED.idFromName(name)) as unknown as FeedStub;
+    await stub.rotateJwks();
+    const r = await auth.rotateKeys(env as never, { emergency: true });
+    const set = await auth.jwks(env as never);
+    expect(set.keys.map((k) => k.kid)).toEqual(r.keys.map((k) => k.kid));
+    expect(set.keys.some((k) => r.deletedKids!.includes(String(k.kid)))).toBe(false);
+    expect(set.order).toBe("newest-first");
+    const lazyName = `emergency-jwks-lazy-${rnd()}`;
+    const lr = await refreshLazy.rotateKeys(lazyEnv(lazyName, false), { emergency: true });
+    expect((await refreshLazy.jwks(lazyEnv(lazyName, false))).keys.map((k) => k.kid)).toEqual(lr.keys.map((k) => k.kid));
+  });
+
   it("lazy: answers embeddedJwksStale; an entry point that drops the argument (a plain rotation) is refused, never read as an emergency", async () => {
     const name = `emergency-lazy-${rnd()}`;
     const ok = await refreshLazy.rotateKeys(lazyEnv(name, false), { emergency: true });

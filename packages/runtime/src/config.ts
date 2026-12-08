@@ -99,6 +99,11 @@ export interface EmberAuthHook {
    */
   status?(env: EmberEnv): Promise<{ grantKey: "ok" | "unreadable" | "absent"; wrappedUnder: number | null }>;
   /**
+   * `GET /api/_ember/keys/rotate-emergency` (`ember keys rotate --jwt --emergency --resume`): the Auth DO's current
+   * public JWKS, read from it, never from a cached copy (an isolate's, or a cache in front of `/api/auth/jwks`).
+   */
+  jwks?(env: EmberEnv): Promise<{ keys: Array<Record<string, unknown>>; order?: "newest-first" }>;
+  /**
    * Remote auth (`remoteAuth`: SSO, or the backend an app is moving from, PLAN §22 L14): where users, sessions and
    * signing keys live. The admin endpoints answer `no_local_auth` naming it, and the dashboard shows that.
    */
