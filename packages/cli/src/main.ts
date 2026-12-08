@@ -162,8 +162,9 @@ Commands:
                                           them and the Worker was rolled back) from this runtime: discards everything
                                           written after the bookmark, the newer runtime's writes included (use the
                                           deploy:<version> that brought the newer runtime; undo bookmark printed)
-  restore ... --allow-catalog-rollback    Allow restoring global:main to before its shard catalog moved to buckets
-                                          (brings back the legacy catalog table only; needs --yes)
+  restore ... --allow-catalog-rollback    Allow restoring global:main to before its shard catalog moved to buckets,
+                                          or when that move's time cannot be read (brings back the legacy catalog
+                                          table only; needs --yes)
   files orphans [--env name | --url URL] [--grace 24h] [--limit 500] [--delete [--yes]] [--json] [--admin-token T]
                                           Objects of the files bucket that no file row of their shard references
                                           (a failed registration, an upload never confirmed), older than --grace.
