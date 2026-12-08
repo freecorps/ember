@@ -92,6 +92,7 @@ export { stableHash, partitionOf } from "./hash.ts";
 export {
   bucketOf,
   wellFormed,
+  compareCodePoints,
   isDirBuckets,
   isDirIncarnation,
   parseDirLayout,

@@ -4,6 +4,7 @@
 // rolled back: nothing is written. Exit 1 when any shard would refuse the schema or could not be checked, or when the
 // schema is a rollback (schema-history.ts) without --allow-schema-rollback, as the deploy itself would stop.
 
+import { directoryStatus, quarantineOf } from "../directory.ts";
 import { apiUrl, checkCredentialUrl } from "../secure-url.ts";
 import { checkSchemaHistory, schemaHistoryWarning, schemaRollbackLines, type DeployHistoryRow, type SchemaHistoryCheck } from "./schema-history.ts";
 
@@ -97,6 +98,8 @@ export interface PreflightOptions {
    * cannot be read leaves every shard unchecked (fail closed: the registry alone is best effort).
    */
   directory?: boolean;
+  /** Waits between `GET /shards/migration` retries (tests pass a fake). */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /** Admin feature the endpoint is listed under in `GET /api/_ember/capabilities`. */
@@ -143,7 +146,7 @@ function tokenError(res: Response, body: Body | null): Error | null {
 export const PREFLIGHT_TIMEOUT_MS = 15_000;
 const deadline = (o: Pick<PreflightOptions, "timeoutMs">): AbortSignal => AbortSignal.timeout(o.timeoutMs ?? PREFLIGHT_TIMEOUT_MS);
 
-export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs">): Promise<{ supported: boolean; level: number; e2ee?: boolean; version?: string; e2eePlannerVersion?: number; features?: string[] }> {
+export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs">): Promise<{ supported: boolean; level: number; e2ee?: boolean; version?: string; e2eePlannerVersion?: number; features?: string[]; directory?: { protocol: number | null } }> {
   checkCredentialUrl(o.url);
   let res: Response;
   try {
@@ -162,7 +165,9 @@ export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminT
   const e2ee = (body as { e2ee?: unknown }).e2ee;
   const version = (body as { version?: unknown }).version;
   const planner = (body as { e2eePlannerVersion?: unknown }).e2eePlannerVersion;
+  const directory = (body as { directory?: { protocol?: unknown } }).directory;
   return {
+    ...(directory && typeof directory === "object" ? { directory: { protocol: typeof directory.protocol === "number" ? directory.protocol : null } } : {}),
     supported: features.includes(PREFLIGHT_FEATURE),
     level: Number(body.level) || 2,
     features,
@@ -176,14 +181,16 @@ export async function preflightSupport(o: Pick<PreflightOptions, "url" | "adminT
 export const SHARDS_FEATURE = "shards";
 
 /**
- * Every shard of global:main's catalog (`GET /api/_ember/shards`, pages until `next` is null), on the pinned version
- * (`headers`). Throws when a page cannot be read.
+ * Every shard of the runtime's catalog (`GET /api/_ember/shards`, pages until `next` is null), on the pinned version
+ * (`headers`). `kindsAll` (a runtime with `shards-kinds-all`, catalog §6.2): every kind the catalog holds, the ones
+ * dropped from the schema included; else the deployed schema's kinds. Throws when a page cannot be read.
  */
-export async function directoryShards(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs"> & { headers?: Record<string, string> }): Promise<string[]> {
+export async function directoryShards(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs"> & { headers?: Record<string, string>; kindsAll?: boolean }): Promise<string[]> {
   const out: string[] = [];
   let cursor: string | null = null;
   for (let pages = 0; pages < 100_000; pages++) {
-    const path: string = `/api/_ember/shards${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`;
+    const query = [...(o.kindsAll ? ["kinds=all"] : []), ...(cursor ? [`cursor=${encodeURIComponent(cursor)}`] : [])];
+    const path: string = `/api/_ember/shards${query.length ? `?${query.join("&")}` : ""}`;
     const res = await (o.fetch ?? fetch)(apiUrl(o.url, path), { headers: { ...(o.headers ?? {}), authorization: `Bearer ${o.adminToken}` }, signal: deadline(o) });
     const body = (await getJson(res)) as (Body & { shards?: Array<{ shard?: unknown }>; next?: unknown }) | null;
     const bad = tokenError(res, body);
@@ -492,7 +499,8 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
   if (o.directory && !o.shards?.length) {
     try {
       if (!(support.features ?? []).includes(SHARDS_FEATURE)) throw new Error("the deployed runtime has no GET /api/_ember/shards (admin level 19)");
-      shards = [...new Set([...shards, ...(await directoryShards({ ...o, headers: pin }))])];
+      // `kinds=all` adds the shards of kinds dropped from the schema (catalog §13 slice 3a: stricter, never less complete).
+      shards = [...new Set([...shards, ...(await directoryShards({ ...o, headers: pin, kindsAll: (support.features ?? []).includes("shards-kinds-all") }))])];
     } catch (e) {
       const error = `global:main's shard catalog could not be read (${(e as Error).message})`;
       if (o.arm) return { shards: 0, refusals: [], unchecked: [{ shard: "*", error }], ...deployed, ...(plannerMismatch ? { plannerMismatch } : {}), complete: false };
@@ -500,15 +508,56 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
       log(`  warning: e2ee deploy guard: ${error}; only the registry's shards are asked`);
     }
   }
-  const outcomes = await pool(shards, o.concurrency ?? 8, (s) => askShard({ ...o, headers: pin }, s));
+  // The single rule's directory conditions (catalog §6.3), in both layouts.
+  // Independent reads: the directory conditions run while the shards are asked.
+  const gapsRead = o.directory && !o.shards?.length && directoryRead ? catalogGaps(o, support, pin, log) : Promise.resolve([]);
+  const [gaps, outcomes] = await Promise.all([gapsRead, pool(shards, o.concurrency ?? 8, (s) => askShard({ ...o, headers: pin }, s))]);
   const refusals = e2eeRefusals(outcomes);
   const unchecked = [
+    ...gaps,
     ...unknown.map((shard) => ({ shard, error: "not in the registry catalog" })),
     ...outcomes.flatMap((x) => (x.state === "error" ? [{ shard: x.shard, error: x.error }] : x.state === "unchecked" && x.answer.result.status === "unchecked" ? [{ shard: x.shard, error: x.answer.result.message }] : [])),
     // Armed: a shard that planned `ok` but did not record the token would not apply the allowance (it keeps its refusal).
     ...(o.arm ? outcomes.flatMap((x) => (x.state === "ok" && (x.answer as ShardPreflight & { armed?: unknown }).armed !== true ? [{ shard: x.shard, error: "it did not record the deploy's arm token (an older runtime)" }] : [])) : []),
   ];
   return { shards: outcomes.length, refusals, unchecked, ...deployed, ...(plannerMismatch ? { plannerMismatch } : {}), complete: !!o.catalog && !o.shards?.length && directoryRead && unchecked.length === 0 };
+}
+
+/**
+ * The directory conditions of the guard's single rule (catalog §6.3), as unchecked entries (each makes the guard not
+ * complete): `GET /shards/migration` unreadable after its retries; in the `buckets` layout, a root that did not answer
+ * as decided, no occupancy cross-check (`shards-occupancy-check`, slice 6b: bucketed environments before it are
+ * experimental) or a pinned version without bucket support; every quarantined legacy row. In the `global` layout the
+ * root's fields are advisory (X-m1): an unreachable root is a note, never a gap. A runtime without the endpoint is in
+ * the `global` layout with no root (W3).
+ */
+async function catalogGaps(o: PreflightOptions, support: { features?: string[]; directory?: { protocol: number | null } }, pin: Record<string, string>, log: (l: string) => void): Promise<Array<{ shard: string; error: string }>> {
+  if (!(support.features ?? []).includes("shards-migration")) return [];
+  // The guard's own deadline per request, not the admin client's longer default.
+  const t = { url: o.url, adminToken: o.adminToken, headers: pin, timeoutMs: o.timeoutMs ?? PREFLIGHT_TIMEOUT_MS, ...(o.fetch ? { fetch: o.fetch } : {}) };
+  let s: Awaited<ReturnType<typeof directoryStatus>>;
+  try {
+    s = await directoryStatus(t, o.sleep ? { sleep: o.sleep } : {});
+  } catch (e) {
+    return [{ shard: "*", error: `GET /api/_ember/shards/migration could not be read (${(e as Error).message}): the catalog's completeness is unknown` }];
+  }
+  if (!s) return [];
+  const out: Array<{ shard: string; error: string }> = [];
+  if (s.layout === "global") {
+    if (s.root === "unknown") log("  note: e2ee deploy guard: directory root unreachable: restore records not checked");
+  } else {
+    if (s.root !== "decided") out.push({ shard: "*", error: `the directory root answered "${s.root}", not decided` });
+    if (!(support.features ?? []).includes("shards-occupancy-check")) out.push({ shard: "*", error: "this runtime cannot cross-check the bucketed catalog's occupancy (shards-occupancy-check): a bucketed environment is not checked complete before it" });
+    if (support.directory?.protocol == null) out.push({ shard: "*", error: "the pinned version reports no bucket support: it would read the legacy table alone" });
+  }
+  if (s.quarantined > 0) {
+    try {
+      for (const q of (await quarantineOf(t)).entries) out.push({ shard: q.shard, error: "quarantined by the legacy copy (`ember shards directory status --quarantine`)" });
+    } catch (e) {
+      out.push({ shard: "*", error: `${s.quarantined} quarantined legacy row(s) could not be listed (${(e as Error).message})` });
+    }
+  }
+  return out;
 }
 
 /** Throws the guard's error for `report` (nothing when no `.e2ee()` refusal). */

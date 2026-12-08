@@ -1015,7 +1015,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         [...byShard].map(async ([shard, all]) => {
           for (let i = 0; i < all.length; i += MAX_LEASE_BATCH) {
             const group = all.slice(i, i + MAX_LEASE_BATCH);
-            const owner = stub(env, shard) as unknown as LeaseRpc;
+            // Counted: the claim and the settles are RPCs of this invocation, under the cap its actions share (catalog
+            // §6.1; R18 measured them in the 1,000).
+            const owner = runner.count(stub(env, shard) as unknown as LeaseRpc);
             const sentAt = Date.now();
             // null: that job's claim failed (one RPC each, a shard of the runtime before the batch): its delivery is
             // tried again on its own, and the claims granted next to it run.

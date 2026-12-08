@@ -24,6 +24,7 @@ import { encodeJson } from "@freecorps/ember-values";
 import { archiveKey, gunzipNdjson, gzipNdjson, type R2BucketLike } from "./archive.ts";
 import { REDACTED } from "./diff.ts";
 import { isE2eeSystemField, summarizeEnvelopes } from "./e2ee.ts";
+import { afterBudgetFailure, afterSuccess, FANOUT_MAX_PAGE, FANOUT_NO_BAD, FANOUT_PROBE_MS, FANOUT_WATCHDOG_MS, isBudgetError, probed, type PageSize } from "./fanout.ts";
 
 export const DEFAULT_RETAIN_DAYS = 30;
 export const DEFAULT_BATCH_SIZE = 1000;
@@ -86,6 +87,26 @@ const schema = defineSchema({
      * so the second reads what the first wrote (with the conditional `put`, which also covers scrubs from other shards).
      */
     scrubLocks: defineTable({ key: v.string(), owner: v.string(), until: v.number() }).index("by_key", ["key"]),
+    /**
+     * One row in the cron's shard: the archive fan-out's position and page size (#218, fanout.ts). `kind`/`cursor`:
+     * the next page (`cursor` null: the kind's start); `running`: a continuation (or its watchdog) is scheduled;
+     * `trying`/`attempt`: the page in flight, recorded before it (DD3); `lap` 2: a run that resumed mid-catalog goes
+     * round once more, so every shard is archived by it.
+     */
+    fanout: defineTable({
+      kind: v.string(),
+      cursor: v.union(v.string(), v.null()),
+      page: v.number(),
+      good: v.number(),
+      bad: v.number(),
+      attempt: v.number(),
+      trying: v.boolean(),
+      watchdog: v.union(v.string(), v.null()),
+      running: v.boolean(),
+      lap: v.number(),
+      probedAt: v.number(),
+      at: v.number(),
+    }),
   },
 });
 
@@ -223,6 +244,13 @@ function list(ctx: QCtx, a: ListArgs) {
 }
 
 const archiveRef = "lib:archive";
+/** `config.shardKinds` in order, each once: the fan-out walks kinds by position, so a repeated kind would never end. */
+const fanKinds = (ctx: { component: { config: Config } }): string[] => [...new Set(ctx.component.config?.shardKinds ?? [])];
+const fanBeginRef = unsafeRef<"mutation">("lib:fanBegin");
+const fanStartRef = unsafeRef<"mutation">("lib:fanStart");
+const fanEndRef = unsafeRef<"mutation">("lib:fanEnd");
+/** A running fan-out writes its row at least every {@link FANOUT_WATCHDOG_MS}; one silent this long has no live continuation. */
+const FANOUT_STALE_MS = 60 * 60_000;
 const claimRef = unsafeRef<"mutation">("lib:claim");
 const rowsRef = unsafeRef<"query">("lib:batchRows");
 const commitRef = unsafeRef<"mutation">("lib:commit");
@@ -241,6 +269,40 @@ const GEN_META = "purgeGen";
 
 /** This shard's purge generation (0 before any purge). */
 const purgeGenOf = (ctx: QCtx | MCtx): number => ctx.db.query("purges").first()?.gen ?? 0;
+
+/**
+ * One fan-out page (catalog §9.6): the write-ahead mutation, the listing with the learned size, one scheduling call per
+ * listed shard, then the end mutation with the outcome. A failure the end cannot record (the platform's budget ran out
+ * for good) is left to the watchdog. Returns the shards scheduled, and the failure it recorded.
+ */
+async function fanPage(ctx: ActCtx, after: number | undefined): Promise<{ shards: number; failed?: string }> {
+  const w = (await ctx.runMutation(fanStartRef, after === undefined ? {} : { after })) as { attempt: number; kind: string; cursor: string | null; page: number } | null;
+  if (!w) return { shards: 0 };
+  let scheduled = 0;
+  let next: string | null;
+  let full: boolean;
+  try {
+    const page: { shards: Array<{ shard: string }>; next: string | null } = await ctx.shards.list(w.kind, { cursor: w.cursor, limit: w.page });
+    full = page.shards.length >= w.page;
+    for (const s of page.shards) {
+      if (s.shard === ctx.shard) continue;
+      await ctx.onShard(s.shard).scheduler.runAfter(0, archiveRef, {});
+      scheduled++;
+    }
+    next = page.next;
+  } catch (e) {
+    // Recorded, the failure is handled (the next page, or the next daily run); unrecorded (the platform's budget ran
+    // out for good), it is rethrown and the watchdog finds the attempt open (§9.6 step 1).
+    try {
+      await ctx.runMutation(fanEndRef, { attempt: w.attempt, outcome: isBudgetError(e) ? "budget" : "other" });
+    } catch {
+      throw e;
+    }
+    return { shards: scheduled, failed: String((e as Error)?.message ?? e).slice(0, 300) };
+  }
+  await ctx.runMutation(fanEndRef, { attempt: w.attempt, outcome: "ok", next, full });
+  return { shards: scheduled };
+}
 
 /**
  * One batch: claim (or resume) → write the object unless it is already there → delete its rows.
@@ -642,29 +704,127 @@ export const functions = {
       },
     }),
     /**
-     * The cron (and its continuations): archives one batch of rows older than `retainDays` in this shard; the delete
-     * schedules the next batch while old rows remain. With `fanOut` (the cron's own run) it also starts the archive on
-     * every shard of `config.shardKinds`.
+     * The cron, its continuations and the fan-out's pages. `{}`: archives one batch of rows older than `retainDays` in
+     * this shard; the delete schedules the next batch while old rows remain. `fanOut` (the cron's own run): this shard
+     * first, then starts (or resumes) the fan-out over `config.shardKinds`. `page`: one fan-out page (catalog §9.6):
+     * recorded before it is listed, its shards' archives scheduled, its outcome recorded after (fanout.ts). `after`: the
+     * attempt the continuation follows, so a continuation that runs again (an unsettled job's lease) starts no page.
      */
     archive: internalAction({
-      args: { fanOut: v.optional(v.boolean()) },
-      handler: async (ctx, a): Promise<ArchiveRunResult & { shards: number }> => {
-        let shards = 0;
-        if (a.fanOut) {
-          for (const kind of ctx.component.config?.shardKinds ?? []) {
-            let cursor: string | null = null;
-            do {
-              const page: { shards: Array<{ shard: string }>; next: string | null } = await ctx.shards.list(kind, { cursor, limit: 1000 });
-              for (const s of page.shards) {
-                if (s.shard === ctx.shard) continue;
-                await ctx.onShard(s.shard).scheduler.runAfter(0, archiveRef, {});
-                shards++;
-              }
-              cursor = page.next;
-            } while (cursor);
-          }
+      args: { fanOut: v.optional(v.boolean()), page: v.optional(v.boolean()), after: v.optional(v.number()) },
+      handler: async (ctx, a): Promise<(ArchiveRunResult & { shards: number }) | { shards: number; failed?: string }> => {
+        if (a.page) return fanPage(ctx, a.after);
+        const own = await archiveOnce(ctx);
+        if (a.fanOut && ctx.component.config?.shardKinds?.length) await ctx.runMutation(fanBeginRef, {});
+        return { ...own, shards: 0 };
+      },
+    }),
+    /** The daily run's start of the fan-out: resumes an interrupted one (going round once more), else from the start. */
+    fanBegin: internalMutation({
+      args: {},
+      handler: (ctx) => {
+        const kinds = fanKinds(ctx);
+        if (!kinds.length) return null;
+        const row = ctx.db.query("fanout").first();
+        if (!row) {
+          ctx.db.insert("fanout", { kind: kinds[0]!, cursor: null, page: FANOUT_MAX_PAGE, good: 0, bad: FANOUT_NO_BAD, attempt: 0, trying: false, watchdog: null, running: true, lap: 1, probedAt: ctx.now, at: ctx.now });
+          ctx.scheduler.runAfter(0, archiveRef, { page: true, after: 0 });
+          return "started";
         }
-        return { ...(await archiveOnce(ctx)), shards };
+        // A live run (its continuation or watchdog is scheduled) is left alone: one chain per install.
+        if (row.running && ctx.now - row.at < FANOUT_STALE_MS) return "running";
+        const known = kinds.includes(row.kind);
+        const atStart = known && row.kind === kinds[0] && row.cursor === null;
+        // The weekly probe (EE16): `probedAt` moves only on the run that doubles `bad`.
+        const probe = ctx.now - row.probedAt >= FANOUT_PROBE_MS;
+        const size: PageSize = probe ? probed(row) : row;
+        ctx.db.patch(row._id, {
+          ...(known ? {} : { kind: kinds[0]!, cursor: null }),
+          page: size.page,
+          good: size.good,
+          bad: size.bad,
+          ...(probe ? { probedAt: ctx.now } : {}),
+          running: true,
+          lap: known && !atStart ? 2 : 1,
+          at: ctx.now,
+        });
+        ctx.scheduler.runAfter(0, archiveRef, { page: true, after: row.attempt });
+        return known && !atStart ? "resumed" : "started";
+      },
+    }),
+    /** The fan-out's row (tests, operators): position, page size and the attempt in flight; null before the first run. */
+    fanState: internalQuery({
+      args: {},
+      handler: (ctx) => {
+        const row = ctx.db.query("fanout").first();
+        if (!row) return null;
+        const { _id, _creationTime, watchdog, ...rest } = row;
+        void _id;
+        void _creationTime;
+        return { ...rest, watchdog: watchdog !== null };
+      },
+    }),
+    /**
+     * A page's write-ahead (§9.6 step 1): an attempt found open counts as a budget failure, then this attempt is
+     * recorded and its watchdog continuation scheduled, so nothing after needs an RPC for the run to go on. `after`
+     * (absent on a continuation scheduled before it existed): the attempt the continuation follows; once another attempt
+     * started, the continuation is stale and starts nothing. A job whose page ended but whose settle the platform's cap
+     * refused runs again when its lease ends (R18): it must neither take the page in flight for a failure nor start a
+     * second chain.
+     */
+    fanStart: internalMutation({
+      args: { after: v.optional(v.number()) },
+      handler: (ctx, a) => {
+        const row = ctx.db.query("fanout").first();
+        if (!row?.running) return null;
+        if (a.after !== undefined && a.after !== row.attempt) return null;
+        if (row.watchdog) ctx.scheduler.cancel(row.watchdog);
+        // A page of 1 that ran out is a real outage (§9.6): the kind waits for the next daily run.
+        if (row.trying && row.page <= 1) {
+          ctx.db.patch(row._id, { ...afterBudgetFailure(row), trying: false, watchdog: null, running: false, at: ctx.now });
+          return null;
+        }
+        const size: PageSize = row.trying ? afterBudgetFailure(row) : row;
+        const attempt = row.attempt + 1;
+        const watchdog = ctx.scheduler.runAfter(FANOUT_WATCHDOG_MS, archiveRef, { page: true, after: attempt });
+        ctx.db.patch(row._id, { page: size.page, good: size.good, bad: size.bad, trying: true, attempt, watchdog, at: ctx.now });
+        return { attempt, kind: row.kind, cursor: row.cursor, page: size.page };
+      },
+    }),
+    /**
+     * A page's end (§9.6 steps 2-4), a no-op unless `attempt` is still the row's (a watchdog that took over makes a late
+     * end change nothing). `ok`: the cursor advances (the next kind, or the run ends) and the next page may grow;
+     * `budget`: the page shrinks and the next one runs at once; `other`: cursor and size kept, the kind waits for the
+     * next daily run.
+     */
+    fanEnd: internalMutation({
+      args: { attempt: v.number(), outcome: v.union(v.literal("ok"), v.literal("budget"), v.literal("other")), next: v.optional(v.union(v.string(), v.null())), full: v.optional(v.boolean()) },
+      handler: (ctx, a) => {
+        const row = ctx.db.query("fanout").first();
+        if (!row || row.attempt !== a.attempt || !row.trying) return false;
+        if (row.watchdog) ctx.scheduler.cancel(row.watchdog);
+        const base = { trying: false, watchdog: null, at: ctx.now };
+        if (a.outcome === "other") {
+          ctx.db.patch(row._id, { ...base, running: false });
+          return true;
+        }
+        // Only a full page proves its size fits: a kind's short last page keeps the size (else it would grow on no evidence).
+        const size: PageSize = a.outcome === "budget" ? afterBudgetFailure(row) : a.full ? afterSuccess(row) : row;
+        let pos: { kind: string; cursor: string | null; lap: number } = { kind: row.kind, cursor: row.cursor, lap: row.lap };
+        if (a.outcome === "ok") {
+          const kinds = fanKinds(ctx);
+          const i = kinds.indexOf(row.kind);
+          // A kind the config no longer lists (a deploy mid-run): this run starts over from the first kind, once round.
+          if (i < 0) pos = { kind: kinds[0] ?? row.kind, cursor: null, lap: 1 };
+          else if (a.next) pos = { ...pos, cursor: a.next };
+          else if (i >= 0 && i + 1 < kinds.length) pos = { ...pos, kind: kinds[i + 1]!, cursor: null };
+          else pos = { kind: kinds[0] ?? row.kind, cursor: null, lap: row.lap - 1 };
+        }
+        // A page of 1 that ran out waits for the next daily run (§9.6), as an outage does.
+        const running = pos.lap > 0 && !(a.outcome === "budget" && row.page <= 1);
+        ctx.db.patch(row._id, { ...base, page: size.page, good: size.good, bad: size.bad, kind: pos.kind, cursor: pos.cursor, lap: Math.max(1, pos.lap), running });
+        if (running) ctx.scheduler.runAfter(0, archiveRef, { page: true, after: row.attempt });
+        return true;
       },
     }),
     /** Names the next batch (or returns the pending one: a run that stopped resumes it). */

@@ -9,7 +9,7 @@
 // Refusals are answers, not exceptions (`DirRefusal`): they cross RPC intact. `DirectoryMismatch` is the internal
 // refusal of catalog §4.1 (W13): a caller that cannot recover maps it to `Unavailable` with `reason: "protocol"`.
 
-import { bucketOf, DIR_MAX_BUCKETS, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
+import { bucketOf, compareCodePoints, DIR_MAX_BUCKETS, DIR_PROTOCOL, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
 import { isValidShardName } from "./config.ts";
 
 /** The root's instance name, and each bucket's (`b` decimal, unpadded). */
@@ -36,9 +36,17 @@ export const DIR_TEST_FLAG: boolean = typeof __EMBER_DIR_TEST__ === "boolean" &&
 
 /**
  * @internal Tests only, read only under `DIR_TEST_FLAG`: the layout secret as a Worker would carry it (the test pool
- * shares one env), the freeze threshold, and the copy's batch and per-invocation RPC cap, lowered so a test reaches them.
+ * shares one env), the freeze threshold, the copy's batch and per-invocation RPC cap, lowered so a test reaches them,
+ * and a delay before `global:main` answers a legacy page (a stalled legacy call, CR5).
  */
-export const dirTest: { layout?: string | undefined; freezeBytes?: number | undefined; copyBatch?: number | undefined; copyRpcs?: number | undefined } = {};
+export const dirTest: { layout?: string | undefined; freezeBytes?: number | undefined; copyBatch?: number | undefined; copyRpcs?: number | undefined; legacyDelayMs?: number | undefined; failLegacy?: number | undefined } = {};
+
+/** A page of `global:main`'s legacy catalog (`shardDirectory`, `legacyPage`); `legacy` and `retired` only for a caller with `p` (§6.1). */
+export interface LegacyDirectoryPage {
+  shards: Array<{ shard: string; kind: string; key: string; registeredAt: number; retired?: true }>;
+  next: string | null;
+  legacy?: LegacyPhase;
+}
 
 /** The layout a runtime knows from its secret (catalog §4.2): null without the flag, without a secret, or malformed. */
 export function dirLayoutOf(env: object): DirLayout | null {
@@ -208,9 +216,11 @@ export interface DirImportArgs extends DirLayoutArgs {
 }
 export interface DirPageArgs extends DirLayoutArgs {
   ns: string;
-  /** The range: a kind, for the `shards` namespace. */
+  /** The range: a kind, for the `shards` namespace (ignored with `all`). */
   range: string;
-  /** The order key to start after (a key of that kind), exclusive. */
+  /** Every kind the bucket holds, ordered by full shard name (`kinds=all`, catalog §6.1); `after` is then a shard name. */
+  all?: boolean;
+  /** The order key to start after (a key of that kind, or a full shard name with `all`), exclusive. */
   after?: string | null;
   limit?: number;
 }
@@ -442,19 +452,35 @@ export class DirBucket extends DirectoryObject {
     return { ok: true, p: DIR_PROTOCOL, inserted, existing: a.rows.length - inserted };
   }
 
-  /** `dirPage` (§3): rows of one kind in order-key order, after `after`, at most `limit`, and whether more follow. */
+  /**
+   * `dirPage` (§3): rows of one kind in order-key order, after `after`, at most `limit`, and whether more follow. With
+   * `all` (§6.1, `kinds=all`), every kind's rows by full shard name: the kinds sorted by `kind + ":"` (a kind that is a
+   * prefix of another, `org`/`org2`, sorts after it), each walked by its primary key, so no query scans the table.
+   */
   page(a: DirPageArgs): DirAnswer<{ p: number; rows: DirShardRow[]; more: boolean }> {
     this.retryArm();
     const bad = this.check(a, []);
     if (bad) return bad;
-    if (a.ns !== SHARDS || typeof a.range !== "string") return refuse("DirectoryMismatch", "namespace", `bucket ${this.b} pages the shards namespace by kind`);
+    if (a.ns !== SHARDS || (typeof a.range !== "string" && a.all !== true)) return refuse("DirectoryMismatch", "namespace", `bucket ${this.b} pages the shards namespace by kind`);
     const limit = Math.min(DIR_PAGE_MAX, Math.max(1, Math.floor(Number(a.limit ?? DIR_PAGE_MAX)) || 1));
-    const rows = this.rows(
-      "SELECT kind, key, registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key > ? ORDER BY key LIMIT ?",
-      a.range,
-      typeof a.after === "string" ? a.after : "",
-      limit + 1,
-    );
+    const after = typeof a.after === "string" ? a.after : "";
+    const byKind = (kind: string, from: string, n: number) =>
+      this.rows("SELECT kind, key, registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key > ? ORDER BY key LIMIT ?", kind, from, n);
+    let rows: Row[];
+    if (a.all === true) {
+      // A kind has no ':' (isValidShardName), so its names are exactly [kind + ":", kind + ";") and kinds sorted by
+      // `kind + ":"` give the full-name order (§6.1). Names after the cursor: a whole kind that starts after it, the
+      // keys after it in the kind it falls in, nothing from a kind that ends before it.
+      const kinds = this.rows("SELECT grp FROM _ember_dir_kinds WHERE ns = ?", SHARDS)
+        .map((r) => String(r.grp))
+        .sort((x, y) => compareCodePoints(`${x}:`, `${y}:`));
+      rows = [];
+      for (const k of kinds) {
+        if (rows.length > limit) break;
+        if (compareCodePoints(after, `${k}:`) < 0) rows.push(...byKind(k, "", limit + 1 - rows.length));
+        else if (after.startsWith(`${k}:`)) rows.push(...byKind(k, after.slice(k.length + 1), limit + 1 - rows.length));
+      }
+    } else rows = byKind(a.range, after, limit + 1);
     const more = rows.length > limit;
     return { ok: true, p: DIR_PROTOCOL, rows: rows.slice(0, limit).map(toRow), more };
   }
@@ -785,7 +811,7 @@ export class DirRoot extends DirectoryObject {
    * `dirOccupancy` (§4.5, §6.1): one uncached read per reader page. The reader carries the `buckets` record it knows
    * (so it is a deciding caller); a different record, or none adopted, is refused.
    */
-  occupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string }): DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]> }> {
+  occupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string }): DirOccupancyAnswer {
     if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `the root serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
     if (!DIR_NAMESPACES.has(a.ns) || (a.grp !== undefined && (typeof a.grp !== "string" || a.grp.length === 0))) return refuse("DirectoryMismatch", "namespace", "dirOccupancy takes a known namespace and, optionally, a group");
     if (!a.record || a.record.layout !== "buckets") return refuse("DirectoryMismatch", "layout", "dirOccupancy needs the reader's buckets record");
@@ -797,9 +823,13 @@ export class DirRoot extends DirectoryObject {
       a.grp === undefined
         ? this.rows("SELECT ns, grp, bucket FROM _ember_dir_occupancy WHERE ns = ? ORDER BY grp, bucket", a.ns)
         : this.rows("SELECT ns, grp, bucket FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? ORDER BY bucket", a.ns, a.grp);
-    return { ok: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, buckets: rows.map((r) => [String(r.ns), String(r.grp), Number(r.bucket)]) };
+    // `legacy` (§6.1): the root's phase, which readers use (§4.1) to decide whether a page merges the legacy table.
+    return { ok: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, buckets: rows.map((r) => [String(r.ns), String(r.grp), Number(r.bucket)]), legacy: this.legacyPhase };
   }
 }
+
+/** `dirOccupancy`'s answer (§6.1): the occupied `[ns, grp, bucket]` triples and the root's `legacy`. */
+export type DirOccupancyAnswer = DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]>; legacy: LegacyPhase }>;
 
 /** The directory object for `role` (a bucket runs its first transaction now, a root on its first deciding call). */
 export function openDirectory(storage: DurableObjectStorage, role: DirRole, persisted: boolean, callRoot: OccupyCall, callLegacy: LegacyMirrorCall): DirBucket | DirRoot {

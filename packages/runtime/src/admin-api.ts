@@ -5,7 +5,7 @@
 // front of an older runtime shows "update the runtime" instead of failing on a 404. A runtime without this endpoint
 // is level 1 (the endpoints listed in `LEGACY_ADMIN_FEATURES` of the dashboard).
 
-import { E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, fileKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "@freecorps/ember-server";
+import { DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VERSION, isE2eeArmToken, checkReadOnlySql, errorCodesOf, fileKey, STUCK_PAGE_MAX, type StuckPage, SQL_PARAMS_MAX, SQL_ROWS_MAX, SQL_TEXT_MAX, type DashboardManifest, flattenFunctions, manifestProblem, type PreflightResult, replicatedTablesOf, REPLICATED_SOURCE, type ActionStorage, type ForeignIds, type Identity, type ImportBatchResult, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "@freecorps/ember-server";
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
@@ -13,7 +13,8 @@ import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { hasSystemBinding, rootStub } from "./stubs.ts";
-import type { DirAnswer, DirRootStatus } from "./directory.ts";
+import { dirLayoutOf, DIR_TEST_FLAG, type DirAnswer, type DirRootStatus, type LegacyDirectoryPage } from "./directory.ts";
+import { invocationBudget, readCatalogPage, type CatalogRange } from "./directory-reader.ts";
 import { CALLER_MAX, QUARANTINE_PAGE, type LegacyStatus, type QuarantineDrop, type QuarantineEntry } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
@@ -21,7 +22,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 22;
+export const ADMIN_API_LEVEL = 23;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -127,6 +128,10 @@ export const ADMIN_FEATURES = [
   // the legacy copy's quarantine (list, prune). A `global` environment answers `layout: "global"` and an empty list
   "shards-migration",
   "shards-quarantine",
+  // level 23 (#218 slice 3): `GET shards?kinds=all`, every kind the catalog holds (dropped ones included) by full shard
+  // name with the shard name as cursor; `capabilities` answers `directory` (advisory, read with no RPC)
+  "shards-kinds-all",
+  "capabilities-directory",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -178,6 +183,11 @@ export interface AdminCapabilities {
   auth: boolean;
   /** With remote auth (`remoteAuth`: SSO, or the backend the app is moving from): where users and sessions live. */
   authFrom?: string;
+  /**
+   * The shard catalog's directory as this version sees it (level 23, `capabilities-directory`, catalog §4.1): advisory,
+   * read from the bundle and the secrets with no RPC. `protocol` is null until the runtime supports buckets.
+   */
+  directory?: DirectoryCapabilities;
   /** Whether files (R2) are bound. */
   files: boolean;
   /** Whether the system DO (crons, restore journal) is bound. */
@@ -214,7 +224,8 @@ export interface AdminShardRpc {
   importMeta(shard: string): Promise<ImportOutcome<ImportMeta>>;
   importExport(shard: string, table: string, after: number, limit: number): Promise<ImportOutcome<ImportExportPage>>;
   preflight(shard: string, schema: unknown, e2eeAllow?: { migration?: boolean; downgrade?: boolean }, arm?: string): Promise<ShardPreflight>;
-  shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number }): Promise<{ shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }>; next: string | null }>;
+  shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
+  legacyPage(o?: { after?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
   dirMigrationStatus(): Promise<LegacyStatus>;
   dirQuarantine(o?: { drop?: string[] | "all"; caller?: string | null; after?: number; limit?: number }): Promise<{ entries: QuarantineEntry[]; drops: QuarantineDrop[]; next: number | null; dropped: string[] }>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
@@ -364,6 +375,7 @@ export async function handleAdminApi(request: Request, url: URL, deps: AdminDeps
       e2ee: (deps.env as unknown as Record<string, unknown>).EMBER_E2EE_SEEN === "1" || Object.values(deps.config.schema?.manifest?.tables ?? {}).some((t) => !!(t as { e2ee?: unknown }).e2ee),
       e2eePlannerVersion: E2EE_PLANNER_VERSION,
       version: workerVersion(deps.env),
+      directory: directoryCapabilities(deps.env),
     };
     return deps.json(body);
   }
@@ -710,13 +722,18 @@ async function handlePreflight(request: Request, deps: AdminDeps): Promise<Respo
 export const SHARDS_PAGE_MAX = 1000;
 
 /**
- * `GET /api/_ember/shards?kind&cursor&limit` (level 19, #203): global:main's shard catalog (`_ember_shard_directory`,
- * where every shard registers; a shard of a `.e2ee()` schema before its first mutation), a page at a time over every
- * shard kind of the deployed schema (or only `kind`). `next`: pass it as `cursor` (`<kind index>.<that kind's
- * cursor>`); null at the end. What `ember deploy`'s `.e2ee()` guard unions with the registry's list.
+ * `GET /api/_ember/shards?kind&cursor&limit` (level 19, #203): the shard catalog (where every shard registers; a shard
+ * of a `.e2ee()` schema before its first mutation), a page at a time over every shard kind of the deployed schema (or
+ * only `kind`). `next`: pass it as `cursor` (`<kind index>.<that kind's cursor>`); null at the end. What `ember
+ * deploy`'s `.e2ee()` guard unions with the registry's list. `kinds=all` (level 23): every kind the catalog holds,
+ * dropped ones included, by full shard name, the cursor being the last shard name (catalog §6.2). A reader that knows
+ * the `buckets` layout merges the occupied buckets (catalog §6.1); a page that cannot be read answers 503
+ * `directory_unavailable`, never a partial page.
  */
 async function handleShards(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
   if (request.method !== "GET") return deps.error(405, "method_not_allowed", "use GET");
+  const all = url.searchParams.get("kinds");
+  if (all !== null && (all !== "all" || url.searchParams.has("kind"))) return deps.error(400, "bad_request", "kinds takes only `all`, without kind");
   const only = url.searchParams.get("kind");
   const kinds = only !== null ? [only] : Object.keys(deps.config.schema.manifest.shards ?? {}).filter((k) => k !== "global").sort();
   if (only !== null && (only === "global" || !Object.hasOwn(deps.config.schema.manifest.shards ?? {}, only))) return deps.error(400, "bad_request", `unknown shard kind ${JSON.stringify(only)}`);
@@ -724,31 +741,67 @@ async function handleShards(request: Request, url: URL, deps: AdminDeps): Promis
   const limit = limitText === null ? SHARDS_PAGE_MAX : Number(limitText);
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > SHARDS_PAGE_MAX) return deps.error(400, "bad_request", `limit must be 1..${SHARDS_PAGE_MAX}`);
   const cursor = url.searchParams.get("cursor");
-  let at = 0;
-  let inner: string | null = null;
-  if (cursor) {
-    const m = /^(\d{1,6})\.(.*)$/s.exec(cursor);
-    if (!m || Number(m[1]) >= kinds.length) return deps.error(400, "bad_request", "invalid cursor");
-    at = Number(m[1]);
-    inner = m[2] || null;
-  }
-  const shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }> = [];
-  const dir = deps.stub(REPLICATED_SOURCE);
-  while (at < kinds.length && shards.length < limit) {
-    const page = await dir.shardDirectory(kinds[at]!, { cursor: inner, limit: limit - shards.length });
-    shards.push(...page.shards);
-    if (page.next) {
-      // Forward progress or nothing: a cursor that does not move is an error (never a loop, never a skipped kind: the
-      // `.e2ee()` deploy guard must not miss a shard), and an empty page with a new cursor ends this response there.
-      if (page.next === inner) return deps.error(500, "internal", `global:main's shard catalog did not advance past ${JSON.stringify(`${at}.${inner}`)}`);
-      inner = page.next;
-      if (!page.shards.length) break;
-    } else {
-      at++;
-      inner = null;
+  const budget = invocationBudget();
+  const layout = dirLayoutOf(deps.env);
+  const read = (range: CatalogRange, after: string | null, n: number) => readCatalogPage(deps.env, layout, deps.stub(REPLICATED_SOURCE), range, { after, limit: n, budget });
+  try {
+    if (all !== null) {
+      // This mode's cursor is a shard name (`kind:key`); the kind-by-kind cursor (`<kind index>.<inner>`) starts with a
+      // digit, so one mode's cursor handed to the other is refused, never read as a position.
+      if (cursor && !/^[A-Za-z][A-Za-z0-9_]*:/.test(cursor)) return deps.error(400, "bad_request", "invalid cursor");
+      const page = await read({ all: true }, cursor || null, limit);
+      return deps.json({ ok: true, shards: page.shards, next: page.next });
     }
+    let at = 0;
+    let inner: string | null = null;
+    if (cursor) {
+      const m = /^(\d{1,6})\.(.*)$/s.exec(cursor);
+      if (!m || Number(m[1]) >= kinds.length) return deps.error(400, "bad_request", "invalid cursor");
+      at = Number(m[1]);
+      inner = m[2] || null;
+    }
+    const shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }> = [];
+    while (at < kinds.length && shards.length < limit) {
+      const page = await read({ kind: kinds[at]! }, inner, limit - shards.length);
+      shards.push(...page.shards);
+      if (page.next) {
+        // Forward progress or nothing: a cursor that does not move is an error (never a loop, never a skipped kind: the
+        // `.e2ee()` deploy guard must not miss a shard), and an empty page with a new cursor ends this response there.
+        if (page.next === inner) return deps.error(500, "internal", `the shard catalog did not advance past ${JSON.stringify(`${at}.${inner}`)}`);
+        inner = page.next;
+        if (!page.shards.length) break;
+      } else {
+        // Today's kind-boundary quirk, kept (catalog §6.1): a page that fills on a kind's last row still names the next kind.
+        at++;
+        inner = null;
+      }
+    }
+    return deps.json({ ok: true, shards, next: at < kinds.length ? `${at}.${inner ?? ""}` : null });
+  } catch (e) {
+    if (e instanceof EmberError && e.code === "Unavailable") return deps.error(503, "directory_unavailable", e.message);
+    throw e;
   }
-  return deps.json({ ok: true, shards, next: at < kinds.length ? `${at}.${inner ?? ""}` : null });
+}
+
+/** `capabilities.directory` (catalog §4.1, §15 row 34): no RPC; the layout this version uses, not merely the secret's. */
+export interface DirectoryCapabilities {
+  layout: "global" | "buckets";
+  n: number | null;
+  /** The bundled directory protocol; null while this runtime does not support buckets (until slice 6b). */
+  protocol: number | null;
+  gen: number;
+  spread_s: number | null;
+  born: boolean;
+  /** A hash of `EMBER_INSTANCE_ID` (the value itself is never exposed), or null without one. */
+  instance: string | null;
+}
+
+function directoryCapabilities(env: EmberEnv): DirectoryCapabilities {
+  const layout = dirLayoutOf(env);
+  const raw = env as unknown as Record<string, unknown>;
+  const gen = typeof raw.EMBER_DIR_GEN === "string" && /^(0|[1-9]\d{0,14})$/.test(raw.EMBER_DIR_GEN) ? Number(raw.EMBER_DIR_GEN) : 0;
+  const instance = typeof raw.EMBER_INSTANCE_ID === "string" && raw.EMBER_INSTANCE_ID ? sha256Hex(`ember-instance:${raw.EMBER_INSTANCE_ID}`).slice(0, 32) : null;
+  return { layout: layout ? "buckets" : "global", n: layout?.n ?? null, protocol: DIR_TEST_FLAG ? DIR_PROTOCOL : null, gen: layout ? gen : 0, spread_s: layout?.spreadS ?? null, born: layout?.born ?? false, instance };
 }
 
 /**

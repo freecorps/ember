@@ -29,7 +29,6 @@ import {
   type ScheduledFunction,
   type WireError,
   type FanOutResult,
-  type ShardEntry,
   type ShardsApi,
 } from "@freecorps/ember-server";
 import { validate, withDefaults } from "@freecorps/ember-values";
@@ -41,6 +40,9 @@ import { reportFunctionError } from "./on-error.ts";
 import type { aiSearch, ExternalIndexRpc, SearchDeps, vectorSearch } from "./ai-indexes.ts";
 import type { JobInput, MutationOutcome } from "./shard.ts";
 import { stringify } from "./wire.ts";
+import { dirLayoutOf, type LegacyDirectoryPage } from "./directory.ts";
+import type { RpcBudget } from "./directory-merge.ts";
+import { invocationBudget, readCatalogPage, readerLimits } from "./directory-reader.ts";
 
 /** What an action needs from a shard: the Shard DO's RPC surface (a stub, or the DO itself). */
 export interface ShardApi extends FileRpc, ExternalIndexRpc {
@@ -50,8 +52,33 @@ export interface ShardApi extends FileRpc, ExternalIndexRpc {
   cancelJob(shard: string, id: string): Promise<boolean>;
   getScheduled(shard: string, id: string): Promise<ScheduledFunction | null>;
   listScheduled(shard: string, o?: ListScheduledOptions): Promise<ScheduledFunction[]>;
-  /** `global:main` only: a page of the shard catalog (replicated.ts). */
-  shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number }): Promise<{ shards: ShardEntry[]; next: string | null }>;
+  /** `global:main` only: a page of the legacy shard catalog (replicated.ts), by caller (`p`, catalog §6.1). */
+  shardDirectory(kind: string, opts?: { cursor?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
+  /** `global:main` only: the legacy catalog across kinds, by full shard name (catalog §6.1). */
+  legacyPage(o?: { after?: string | null; limit?: number; p?: number }): Promise<LegacyDirectoryPage>;
+}
+
+/** The platform's refusal past its Durable Object RPC cap, word for word (docs/spikes/remote/catalog-r18.md). */
+export const DO_RPC_CAP_ERROR = "Too many API requests by single Worker invocation.";
+
+/**
+ * Counts every call made through `api` against the invocation's Durable Object RPC budget (catalog §6.1, X-m6): each
+ * one is an RPC, which the platform caps per invocation. Under the tests' `readerLimits.standIn`, a call past the cap
+ * throws the platform's error, as Cloudflare does (and so does every later one).
+ */
+function counted<T extends object>(api: T, budget: RpcBudget): T {
+  return new Proxy(api, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop) as unknown;
+      if (typeof v !== "function") return v;
+      return (...args: unknown[]) => {
+        if (readerLimits.standIn && budget.spent >= budget.cap) return Promise.reject(new Error(`${DO_RPC_CAP_ERROR} (ember test stand-in: ${budget.cap} calls)`));
+        budget.spent++;
+        // Reflect.apply, never `v.apply`: on an RPC stub's method, `apply` is a remote property like any other.
+        return Reflect.apply(v as (...a: unknown[]) => unknown, target, args);
+      };
+    },
+  });
 }
 
 /** `ctx.shards.fanOut`: default and highest concurrency. */
@@ -157,11 +184,32 @@ export function lazyBrowser(env: Record<string, unknown>, importBrowser: () => P
 }
 
 export class ActionRunner {
+  /**
+   * This invocation's Durable Object RPCs (catalog §6.1): every shard RPC below spends one, the catalog reader its own,
+   * and the queue consumer its claim and settle (`count`).
+   */
+  private readonly budget: RpcBudget;
+  private readonly shardApi: (shard: string) => ShardApi;
+
   constructor(
     private readonly config: EmberConfig,
     private readonly env: EmberEnv,
-    private readonly shardApi: (shard: string) => ShardApi,
-  ) {}
+    /** Uncounted: the catalog reader spends the budget per call itself. */
+    private readonly rawApi: (shard: string) => ShardApi,
+    /**
+     * `local`: the shard whose calls are not RPCs (an action job run by its own shard reaches it directly), so they
+     * are not counted. `budget`: an invocation's budget shared by several runners (one alarm running several jobs).
+     */
+    o: { local?: string; budget?: RpcBudget } = {},
+  ) {
+    this.budget = o.budget ?? invocationBudget();
+    this.shardApi = (shard) => (shard === o.local ? rawApi(shard) : counted(rawApi(shard), this.budget));
+  }
+
+  /** `api`'s calls counted against this invocation's RPC budget (the queue consumer's claim and settle). */
+  count<T extends object>(api: T): T {
+    return counted(api, this.budget);
+  }
 
   /** Visibility/type check, same rules as queries and mutations (contracts.md). */
   check(fn: string, internal: boolean): { code: string; message: string } | null {
@@ -365,13 +413,20 @@ export class ActionRunner {
     } as unknown as ActionCtx;
   }
 
-  /** `ctx.shards` (PLAN §22 L5): the catalog `global:main` keeps, and a bounded fan-out over it. */
+  /**
+   * `ctx.shards` (PLAN §22 L5): the shard catalog and a bounded fan-out over it. A page reads `global:main`'s legacy
+   * table, or, for a reader that knows the `buckets` layout, the merge of the occupied buckets (catalog §6.1). It is
+   * retried within the invocation's Durable Object RPC budget, then throws `Unavailable` (`reason: "directory"` or
+   * `"subrequests"`). `list("global")` is answered here, with no RPC.
+   */
   private shards(identity: Identity | null, scope: Scope, system: boolean): ShardsApi {
     const list: ShardsApi["list"] = async (kind, o = {}) => {
       if (typeof kind !== "string" || !/^[A-Za-z][A-Za-z0-9_]*$/.test(kind)) throw new ActionCallError("ValidationError", `ctx.shards.list: invalid shard kind ${JSON.stringify(kind)}`);
       const limit = o.limit ?? 100;
       if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new ActionCallError("ValidationError", "ctx.shards.list: limit must be an integer in 1..1000");
-      return this.shardApi(REPLICATED_SOURCE).shardDirectory(kind, { cursor: o.cursor ?? null, limit });
+      if (kind === "global") return { shards: [{ shard: REPLICATED_SOURCE, kind: "global", key: "main", registeredAt: 0 }], next: null };
+      // A failed page throws the reader's `Unavailable` as is: its `data.reason` reaches the caller (errorInfo).
+      return readCatalogPage(this.env, dirLayoutOf(this.env), this.rawApi(REPLICATED_SOURCE), { kind }, { after: o.cursor ?? null, limit, budget: this.budget });
     };
     return {
       list,
@@ -384,7 +439,8 @@ export class ActionRunner {
         const type = this.typeOf(scope, ref);
         const targets: string[] = [];
         for (let cursor: string | null = null; ; ) {
-          const page = await list(kind, { cursor, limit: 1000 });
+          // The remaining limit, not always 1000 (catalog §6.1): a smaller page reads fewer rows from each source.
+          const page = await list(kind, { cursor, limit: o.limit === undefined ? 1000 : Math.min(1000, o.limit - targets.length) });
           for (const s of page.shards) if (o.limit === undefined || targets.length < o.limit) targets.push(s.shard);
           cursor = page.next;
           if (!cursor || (o.limit !== undefined && targets.length >= o.limit)) break;

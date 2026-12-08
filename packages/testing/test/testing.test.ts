@@ -280,6 +280,58 @@ describe(".replicated() tables and ctx.shards", () => {
     ]);
   });
 
+  it("the catalog (#218): code-point order, a cursor, deterministic registeredAt from the test clock, failNext", async () => {
+    const page = action({
+      args: { kind: v.string(), cursor: v.optional(v.union(v.string(), v.null())), limit: v.optional(v.number()) },
+      handler: async (ctx, a) => ctx.shards.list(a.kind, { cursor: a.cursor ?? null, ...(a.limit !== undefined ? { limit: a.limit } : {}) }),
+    });
+    const fan = action({ args: {}, handler: async (ctx) => ctx.shards.fanOut("org", unsafeRef<"query">("rates:count"), {}) });
+    const cat = { page, fan };
+    const capi = anyApi as unknown as ApiFromModules<{ cat: typeof cat }>;
+    const run = () => {
+      const t = emberTest({ schema: rschema, modules: { rates, cat } });
+      return t;
+    };
+    const t = run();
+    // U+FF5E sorts after U+1F600 by code point (SQLite BINARY over UTF-8), before it by UTF-16 code unit.
+    const keys = ["b", "a", "\u{1F600}", "\uFF5E", "Z"];
+    for (const k of keys) {
+      await t.query(rapi.rates.count, {}, { shard: `org:${k}` });
+      await t.advance(1000);
+    }
+    const all = (await t.action(capi.cat.page, { kind: "org" })) as { shards: Array<{ key: string; registeredAt: number }>; next: string | null };
+    expect(all.shards.map((s) => s.key)).toEqual(["Z", "a", "b", "\uFF5E", "\u{1F600}"]);
+    expect(all.next).toBeNull();
+    // registeredAt: the test clock when each shard was first touched, the same on every run.
+    const at = Object.fromEntries(all.shards.map((s) => [s.key, s.registeredAt]));
+    const t0 = at.b!;
+    expect(keys.map((k) => at[k]! - t0)).toEqual([0, 1000, 2000, 3000, 4000]);
+    const again = run();
+    for (const k of keys) {
+      await again.query(rapi.rates.count, {}, { shard: `org:${k}` });
+      await again.advance(1000);
+    }
+    expect(((await again.action(capi.cat.page, { kind: "org" })) as typeof all).shards.map((s) => s.registeredAt)).toEqual(all.shards.map((s) => s.registeredAt));
+    // Pages: the cursor is the last key, compared by code point.
+    const p1 = (await t.action(capi.cat.page, { kind: "org", limit: 3 })) as typeof all;
+    expect(p1.shards.map((s) => s.key)).toEqual(["Z", "a", "b"]);
+    expect(p1.next).toBe("b");
+    const p2 = (await t.action(capi.cat.page, { kind: "org", cursor: p1.next, limit: 3 })) as typeof all;
+    expect(p2.shards.map((s) => s.key)).toEqual(["\uFF5E", "\u{1F600}"]);
+    expect(p2.next).toBeNull();
+    // failNext: the next reads throw Unavailable (list and fanOut's listing); list("global") reads nothing and never fails.
+    t.directory.failNext(2);
+    await expect(t.action(capi.cat.page, { kind: "global" })).resolves.toMatchObject({ shards: [{ shard: "global:main", registeredAt: 0 }] });
+    await expect(t.action(capi.cat.page, { kind: "org" })).rejects.toMatchObject({ code: "Unavailable", data: { reason: "directory" } });
+    await expect(t.action(capi.cat.fan, {})).rejects.toMatchObject({ code: "Unavailable", data: { reason: "directory" } });
+    expect((await t.action(capi.cat.page, { kind: "org" })) as typeof all).toEqual(all);
+    t.directory.failNext(1, "subrequests");
+    await expect(t.action(capi.cat.page, { kind: "org" })).rejects.toMatchObject({ code: "Unavailable", data: { reason: "subrequests" } });
+    expect(() => t.directory.failNext(-1)).toThrow(/non-negative/);
+    // The runtime's limit bounds: a ValidationError, never a TypeError from an empty page.
+    for (const limit of [0, 1001, 1.5]) await expect(t.action(capi.cat.page, { kind: "org", limit })).rejects.toMatchObject({ code: "ValidationError" });
+  });
+
   it("many mutations at the same frozen timestamp never collide on generated _id", async () => {
     const t = emberTest({ schema: rschema, modules: { rates } });
     const ids = new Set<string>();

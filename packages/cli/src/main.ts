@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { wholeCatalog } from "./catalog.ts";
 import { join } from "node:path";
 // `ember` entry: init | codegen | dev | deploy | run | logs.
 
@@ -524,8 +525,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           ...(env
             ? {
                 env: env.name,
-                catalog: async () =>
-                  (await (await registry(env.name)).exec("SELECT shard FROM shards WHERE project = ? AND env = ? ORDER BY shard", project.config.project, env.name)).map((r) => String(r.shard)),
+                catalog: async () => {
+                  const reg = await registry(env.name);
+                  return wholeCatalog({ exec: (sql, ...p) => reg.exec(sql, ...p), project: project.config.project, env: env.name, target: { url, adminToken } });
+                },
                 history: async () => (await registry(env.name)).deployHistory(project.config.project, env.name),
               }
             : {}),
@@ -780,8 +783,13 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values["discard-newer"] ? { discardNewer: true } : {}),
         ...(values.json ? { json: true } : {}),
         ...(values.concurrency ? { concurrency: Math.max(1, Number(values.concurrency) || 4) } : {}),
-        catalog: async () =>
-          (await (await registry()).exec("SELECT shard FROM shards WHERE project = ? AND env = ? ORDER BY shard", project.config.project, env.name)).map((r) => String(r.shard)),
+        catalog: async () => {
+          const reg = await registry();
+          // Recovery after a runtime rollback: global:main may be runtime-ahead and refuse the catalog read, so
+          // --discard-newer goes on with the registry's rows (CodeRabbit r4834972394); every other --all fails closed.
+          const runtimeFallback = values["discard-newer"] ? (why: string) => console.error(`  warning: ${why}`) : undefined;
+          return wholeCatalog({ exec: (sql, ...p) => reg.exec(sql, ...p), project: project.config.project, env: env.name, target: { url, adminToken }, ...(runtimeFallback ? { runtimeFallback } : {}) });
+        },
         deployTime: async (prefix) => {
           const [row] = await (await registry()).exec(
             "SELECT MIN(at) AS at FROM deployments WHERE project = ? AND env = ? AND version_id LIKE ?",
@@ -959,7 +967,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values.concurrency ? { concurrency: Math.max(1, num("concurrency") || 8) } : {}),
         catalog: async () => {
           if (!env) throw new Error("--all needs --env (the registry catalog lists deployed shards)");
-          return (await (await registry()).exec("SELECT shard FROM shards WHERE project = ? AND env = ? ORDER BY shard", project.config.project, env.name)).map((r) => String(r.shard));
+          const reg = await registry();
+          return wholeCatalog({ exec: (sql, ...p) => reg.exec(sql, ...p), project: project.config.project, env: env.name, target: { url, adminToken } });
         },
       };
       const direction = values.direction as E2eeDirection;
@@ -1042,7 +1051,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values.concurrency ? { concurrency: Math.max(1, Number(values.concurrency) || 8) } : {}),
         catalog: async () => {
           if (!env) throw new Error("--all needs --env (the registry catalog lists deployed shards)");
-          return (await (await registry()).exec("SELECT shard FROM shards WHERE project = ? AND env = ? ORDER BY shard", project.config.project, env.name)).map((r) => String(r.shard));
+          const reg = await registry();
+          return wholeCatalog({ exec: (sql, ...p) => reg.exec(sql, ...p), project: project.config.project, env: env.name, target: { url, adminToken } });
         },
       };
       if (sub === "cancel") {
@@ -1214,7 +1224,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (values.all) {
         const env = resolveEnv(project, values.env);
         const reg = await D1Registry.open(accountClient(project, undefined, env.name), registryName(values.registry), { create: false });
-        shards = (await reg.exec("SELECT shard FROM shards WHERE project = ? AND env = ? ORDER BY shard", project.config.project, env.name)).map((r) => String(r.shard));
+        shards = await wholeCatalog({ exec: (sql, ...p) => reg.exec(sql, ...p), project: project.config.project, env: env.name, target: { url, adminToken } });
       }
       const m = await exportEmber({ project, target: { url, adminToken }, shards, out: values.out, log: (l) => console.error(l) });
       console.log(`${values.out}: ${m.shards.length} shard(s)`);

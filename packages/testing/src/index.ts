@@ -27,6 +27,7 @@ import {
   splitFunctionName,
   SYSTEM_AUTH,
   failApi,
+  compareCodePoints,
   errorFromWire,
   errorInfo,
   flattenFunctions,
@@ -187,6 +188,15 @@ export interface EmberTest {
    * job `finishScheduled`/`advance`/`runScheduled` ran), or null before any.
    */
   lastStats(): ExecutionStats | null;
+  /** The shard catalog `ctx.shards` reads (docs/design/catalog.md §9.6). */
+  directory: {
+    /**
+     * The next `n` catalog reads (`ctx.shards.list` pages, `fanOut`'s listing; not `list("global")`, answered without
+     * one) throw `Unavailable` with `data.reason` (default `"directory"`, a page whose buckets cannot be read;
+     * `"subrequests"`, a page the invocation's subrequest budget stopped).
+     */
+    failNext(n: number, reason?: "directory" | "subrequests"): void;
+  };
   /**
    * Frees the harness: closes its SQLite databases, drops pending jobs and stored files. Later calls throw. Also
    * `using t = emberTest(...)`, or `await using` to wait for calls still running first.
@@ -206,6 +216,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   };
   const defaultShard = options.defaultShard ?? "global:main";
   const engines = new Map<string, Engine>();
+  /** Each shard's catalog `registeredAt`: the test clock's time of its first touch (deterministic, catalog W23). */
+  const touched = new Map<string, number>();
+  /** Catalog reads left to fail (`t.directory.failNext`). */
+  let failReads = 0;
+  let failReason: "directory" | "subrequests" = "directory";
   const composed = options.app ? composeApp({ schema: options.schema, functions: options.modules, app: options.app, http: options.http ?? null }) : null;
   /**
    * App routes, then the components' under their mounts (each runs in its own scope), as the Worker matches them. Read
@@ -345,6 +360,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       });
       e.migrate();
       engines.set(shard, e);
+      if (!touched.has(shard)) touched.set(shard, now());
     }
     return e;
   };
@@ -492,21 +508,32 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       });
       const list = async (kind: string, o: { cursor?: string | null; limit?: number } = {}) => {
         const limit = o.limit ?? 100;
+        // The runtime's bounds (actions.ts `ctx.shards.list`).
+        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw errorFromWire({ code: "ValidationError", message: "ctx.shards.list: limit must be an integer in 1..1000" });
+        return listPage(kind, o.cursor ?? null, limit);
+      };
+      const listPage = async (kind: string, cursor: string | null, limit: number) => {
+        if (kind !== "global" && failReads > 0) {
+          failReads--;
+          throw errorFromWire({ code: "Unavailable", message: `ember: the shard catalog could not be read (t.directory.failNext); retry`, data: { reason: failReason } });
+        }
+        // Code-point order, as SQLite's BINARY collation gives the runtime's catalog (catalog §6.1).
         const all =
           kind === "global"
             ? [{ shard: REPLICATED_SOURCE, kind: "global", key: "main", registeredAt: 0 }]
             : [...engines.keys()]
                 .filter((s) => shardKindOf(s) === kind)
-                .map((s) => ({ shard: s, kind, key: s.slice(kind.length + 1), registeredAt: 0 }))
-                .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-                .filter((x) => x.key > (o.cursor ?? ""));
+                .map((s) => ({ shard: s, kind, key: s.slice(kind.length + 1), registeredAt: touched.get(s) ?? now() }))
+                .sort((a, b) => compareCodePoints(a.key, b.key))
+                .filter((x) => compareCodePoints(x.key, cursor ?? "") > 0);
         const page = all.slice(0, limit);
-        return { shards: page, next: all.length > limit ? page[page.length - 1]!.key : null };
+        const last = page.at(-1);
+        return { shards: page, next: all.length > limit && last ? last.key : null };
       };
       const fanOut = async (kind: string, ref: AnyFunctionReference, args: unknown, o: { concurrency?: number; limit?: number } = {}) => {
         const f = fns.get(getFunctionName(ref));
         if (!f || (f.type !== "query" && f.type !== "mutation")) throw new Error(`ctx.shards.fanOut runs a query or a mutation: ${getFunctionName(ref)}`);
-        let targets = (await list(kind, { limit: Number.MAX_SAFE_INTEGER })).shards.map((x) => x.shard);
+        let targets = (await listPage(kind, null, Number.MAX_SAFE_INTEGER)).shards.map((x) => x.shard);
         if (o.limit !== undefined) targets = targets.slice(0, o.limit);
         const out = [];
         for (const s of targets) {
@@ -723,6 +750,14 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         return { value, stats: statsOf(c) };
       },
       lastStats: () => (last ? { ...last } : null),
+      directory: {
+        failNext(n: number, reason: "directory" | "subrequests" = "directory") {
+          if (!Number.isInteger(n) || n < 0) throw new Error("t.directory.failNext: n must be a non-negative integer");
+          if (reason !== "directory" && reason !== "subrequests") throw new Error('t.directory.failNext: reason must be "directory" or "subrequests"');
+          failReads = n;
+          failReason = reason;
+        },
+      },
       close,
       [Symbol.dispose]: close,
       async [Symbol.asyncDispose]() {

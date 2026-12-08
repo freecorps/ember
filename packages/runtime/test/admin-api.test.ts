@@ -88,6 +88,11 @@ describe("GET /api/_ember/capabilities", () => {
       if (cursor === null) break;
     }
     expect(seen).toEqual(["org:a", "org:b", "org:c", "team:x"]);
+    // Today's kind-boundary quirk, pinned (catalog §6.1, #218): a page that fills on a kind's last row names the next
+    // kind's start, and that page holds the rest.
+    const full = await get("/api/_ember/shards?limit=3");
+    expect(full.body).toMatchObject({ ok: true, shards: [{ shard: "org:a" }, { shard: "org:b" }, { shard: "org:c" }], next: "1." });
+    expect((await get(`/api/_ember/shards?limit=3&cursor=${full.body.next}`)).body).toMatchObject({ shards: [{ shard: "team:x" }], next: null });
     expect(calls.every((c) => c.kind !== "global")).toBe(true);
     expect((await get("/api/_ember/shards?kind=team")).body.shards.map((x: { shard: string }) => x.shard)).toEqual(["team:x"]);
     for (const bad of ["kind=global", "kind=nope", "limit=0", "limit=5000", "cursor=9.x", "cursor=zz"]) expect((await get(`/api/_ember/shards?${bad}`)).status, bad).toBe(400);

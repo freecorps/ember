@@ -75,6 +75,8 @@ import {
   type LocalSearch,
 } from "./ai-indexes.ts";
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
+import type { RpcBudget } from "./directory-merge.ts";
+import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
   DEFAULT_CREATE_ENGINE,
@@ -104,8 +106,8 @@ import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
 import { dirStub, isDirectoryId, rootStub, shardStub, singletonStub } from "./stubs.ts";
 import { LegacyCatalog, type LegacyStatus, type QuarantineDrop, type QuarantineEntry } from "./directory-legacy.ts";
-import { directoryRoleAtBoot, dirLayoutOf, DIR_TEST_FLAG, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirLegacyAnswer, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type DirRootStatus, type DirShardRow } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
+import { directoryRoleAtBoot, dirLayoutOf, DIR_TEST_FLAG, dirTest, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirLegacyAnswer, type LegacyMirrorAnswer, type LegacyMirrorArgs, type LegacyPhase, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirRole, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type LegacyDirectoryPage } from "./directory.ts";
+import { bucketOf, DIR_PROTOCOL, negotiateDirProtocol, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -114,6 +116,7 @@ import {
   ensureBroadcastTables,
   listDirectory,
   logReplicated,
+  DIRECTORY_TABLE,
   nextBroadcastAt,
   registerShard as registerInDirectory,
   replicatedSet,
@@ -906,6 +909,15 @@ function withoutDeliveries(text: string): string | null {
   const kept = parsed.filter((m) => !isDelivery(m));
   if (!kept.length) return null;
   return kept.length === parsed.length ? text : JSON.stringify(kept);
+}
+
+/** The catalog tests' hooks on the legacy reads (`DIR_TEST_FLAG` only): a delay, then injected failures. */
+async function legacyReadHooks(): Promise<void> {
+  if (dirTest.legacyDelayMs) await new Promise((r) => setTimeout(r, dirTest.legacyDelayMs));
+  if (dirTest.failLegacy) {
+    dirTest.failLegacy--;
+    throw new Error("injected legacy read failure (dirTest.failLegacy)");
+  }
 }
 
 export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalIndexRpc, RestoreRpc {
@@ -1922,13 +1934,43 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r;
   }
 
-  /** RPC (to `global:main`): a page of the catalog (`ctx.shards.list`). */
-  async shardDirectory(kind: string, opts: { cursor?: string | null; limit?: number } = {}): Promise<{ shards: Array<{ shard: string; kind: string; key: string; registeredAt: number }>; next: string | null }> {
+  /**
+   * RPC (to `global:main`): a page of the legacy catalog (`ctx.shards.list`), answered by caller (catalog §6.1). Without
+   * `p` (a reader that does not know `buckets`) it is today's answer, refused with `catalog-moved` after retirement.
+   * With `p` (a bucket-aware reader merging the legacy source) it also names `legacy`, and after retirement keeps
+   * returning the rows, each flagged `retired` (m6).
+   */
+  async shardDirectory(kind: string, opts: { cursor?: string | null; limit?: number; p?: number } = {}): Promise<LegacyDirectoryPage> {
     this.setShardName(REPLICATED_SOURCE);
     this.assertNotAhead();
-    this.assertCatalogHere();
+    const p = opts.p === undefined ? null : negotiateDirProtocol(opts.p);
+    if (p === null) this.assertCatalogHere();
     if (kind === "global") return { shards: [{ shard: REPLICATED_SOURCE, kind: "global", key: "main", registeredAt: 0 }], next: null };
-    return listDirectory(this.driver, kind, opts);
+    if (DIR_TEST_FLAG) await legacyReadHooks();
+    const page = listDirectory(this.driver, kind, opts);
+    return p === null ? page : this.byCaller(page);
+  }
+
+  /**
+   * RPC (to `global:main`) `legacyPage` (catalog §6.1): the legacy catalog across every kind, by full shard name (the
+   * admin `kinds=all` stream). It always takes the caller's `p`: a reader without one is refused (`protocol`).
+   */
+  async legacyPage(o: { after?: string | null; limit?: number; p?: number } = {}): Promise<LegacyDirectoryPage> {
+    this.setShardName(REPLICATED_SOURCE);
+    this.assertNotAhead();
+    if (negotiateDirProtocol(o.p) === null) throw new EmberError("Unavailable", `ember: legacyPage needs the caller's directory protocol (${DIR_PROTOCOL})`, { reason: "protocol" } satisfies UnavailableData);
+    if (DIR_TEST_FLAG) await legacyReadHooks();
+    ensureBroadcastTables(this.driver);
+    const limit = Math.max(1, Math.min(1000, Math.floor(o.limit ?? 100) || 1));
+    const rows = this.driver.exec(`SELECT shard, kind, key, registered_at FROM ${DIRECTORY_TABLE} WHERE shard > ? ORDER BY shard LIMIT ?`, o.after ?? "", limit + 1).rows;
+    const shards = rows.slice(0, limit).map((r) => ({ shard: String(r.shard), kind: String(r.kind), key: String(r.key), registeredAt: Number(r.registered_at) }));
+    return this.byCaller({ shards, next: rows.length > limit ? shards.at(-1)!.shard : null });
+  }
+
+  /** A legacy page for a bucket-aware caller: `legacy`, and after retirement each row flagged `retired` (m6). */
+  private byCaller(page: { shards: LegacyDirectoryPage["shards"]; next: string | null }): LegacyDirectoryPage {
+    if (!this.catalogMoved) return { ...page, legacy: this.legacy.phase };
+    return { shards: page.shards.map((r) => ({ ...r, retired: true })), next: page.next, legacy: "retired" };
   }
 
   /**
@@ -2003,7 +2045,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** Root RPC `dirOccupancy` (catalog §4.5, §6.1): the occupied buckets of a namespace (and group). */
-  async dirOccupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string }): Promise<DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]> }>> {
+  async dirOccupancy(a: { p: number; record: DirLayoutRecord; ns: string; grp?: string }): Promise<DirOccupancyAnswer> {
     const d = this.dirFor({ kind: "root" });
     return d instanceof DirRoot ? d.occupancy(a) : d;
   }
@@ -3996,10 +4038,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.armAlarm(undefined, true);
   }
 
-  /** Actions run from this shard: calls to this shard skip the RPC hop. */
+  /**
+   * The current alarm turn's Durable Object RPC budget (catalog §6.1): one invocation, so the action jobs it runs one
+   * after another share the platform's cap.
+   */
+  private alarmBudget: RpcBudget | null = null;
+
+  /** Actions run from this shard: calls to this shard skip the RPC hop, so they are not counted against the cap. */
   private actionRunner(): ActionRunner {
     const self: ShardApi = this;
-    return new ActionRunner(this.cfg, this.env, (shard) => (shard === this.shardName ? self : (shardStub(this.env, this.cfg.schema.manifest, shard) as unknown as ShardApi)));
+    const raw = (shard: string) => (shard === this.shardName ? self : (shardStub(this.env, this.cfg.schema.manifest, shard) as unknown as ShardApi));
+    return new ActionRunner(this.cfg, this.env, raw, { ...(this.shardName ? { local: this.shardName } : {}), ...(this.alarmBudget ? { budget: this.alarmBudget } : {}) });
   }
 
   override async alarm(): Promise<void> {
@@ -4008,6 +4057,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // setAlarm because its target equals the one that just fired.
     this.lastArmed = undefined;
     this.resetAlarmCache();
+    this.alarmBudget = invocationBudget();
     let ran = 0;
     try {
       if (this.refused) {
@@ -4071,6 +4121,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } catch (e) {
       console.error("ember: alarm failed", e);
     }
+    this.alarmBudget = null;
     this.lastArmed = undefined;
     this.resetAlarmCache();
     this.armAlarm();
@@ -5753,6 +5804,7 @@ export const SHARD_ENTRY_POINTS = [
   "dirMigrationStatus",
   "dirQuarantine",
   "shardDirectory",
+  "legacyPage",
   "replicaResync",
   "replicaStatus",
   "getScheduled",

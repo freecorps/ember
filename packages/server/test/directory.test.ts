@@ -4,7 +4,7 @@
 
 import { describe, expect, test } from "vitest";
 import { murmur3x86_32 } from "../src/hash.ts";
-import { bucketOf, DIR_P_FLOOR, DIR_PROTOCOL, isDirBuckets, negotiateDirProtocol, parseDirLayout, sameDirLayout, wellFormed } from "../src/directory.ts";
+import { bucketOf, compareCodePoints, DIR_P_FLOOR, DIR_PROTOCOL, isDirBuckets, negotiateDirProtocol, parseDirLayout, sameDirLayout, wellFormed } from "../src/directory.ts";
 import * as server from "../src/index.ts";
 
 const UTF8 = new TextEncoder();
@@ -80,6 +80,54 @@ describe("bucketOf (C2)", () => {
     expect(server.isDirIncarnation("a:b")).toBe(false);
     expect(server.isDirIncarnation("a b")).toBe(false);
     expect(server.isDirIncarnation("x".repeat(129))).toBe(false);
+  });
+});
+
+describe("compareCodePoints (#218 slice 3, catalog §6.1: SQLite BINARY over UTF-8)", () => {
+  /** The reference: the strings' UTF-8 bytes, compared as SQLite's BINARY collation does. */
+  const enc = new TextEncoder();
+  const bytes = (a: string, b: string) => {
+    const x = enc.encode(a);
+    const y = enc.encode(b);
+    for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i]! - y[i]!;
+    return x.length - y.length;
+  };
+  const sign = (n: number) => Math.sign(n);
+
+  test("orders U+E000..U+FFFF below astral characters, where UTF-16 code units put them above", () => {
+    expect(compareCodePoints("\uFF5E", "\u{1F600}")).toBeLessThan(0);
+    expect("\uFF5E" < "\u{1F600}").toBe(false);
+    expect(compareCodePoints("\uE000", "\uD7FF")).toBeGreaterThan(0);
+    expect(compareCodePoints("\u{10000}", "\u{10FFFF}")).toBeLessThan(0);
+    expect(compareCodePoints("a", "ab")).toBeLessThan(0);
+    expect(compareCodePoints("org2:z", "org:a")).toBeLessThan(0);
+    expect(compareCodePoints("x", "x")).toBe(0);
+  });
+
+  test("agrees with the UTF-8 byte order on random well-formed strings (BMP, U+E000..U+FFFF, astral)", () => {
+    const pool = [0x30, 0x3a, 0x41, 0x7a, 0xe9, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xf8ff, 0xff5e, 0xffff, 0x10000, 0x1f600, 0x10ffff];
+    let seed = 7;
+    const rand = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x80000000);
+    const str = () => String.fromCodePoint(...Array.from({ length: Math.floor(rand() * 5) }, () => pool[Math.floor(rand() * pool.length)]!));
+    for (let i = 0; i < 20_000; i++) {
+      const a = str();
+      const b = str();
+      expect(sign(compareCodePoints(a, b)), `${JSON.stringify(a)} vs ${JSON.stringify(b)}`).toBe(sign(bytes(a, b)));
+    }
+  });
+
+  test("on ill-formed strings, agrees with SQLite once canonicalized: callers compare `wellFormed` keys (catalog §2)", () => {
+    // TextEncoder (like the SQLite binding) turns a lone surrogate into U+FFFD; the catalog stores and compares the
+    // canonical key, so compareCodePoints is only ever asked about well-formed strings.
+    const units = [0x41, 0xe9, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xfffd, 0xffff];
+    let seed = 11;
+    const rand = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x80000000);
+    const str = () => String.fromCharCode(...Array.from({ length: Math.floor(rand() * 5) }, () => units[Math.floor(rand() * units.length)]!));
+    for (let i = 0; i < 20_000; i++) {
+      const a = str();
+      const b = str();
+      expect(sign(compareCodePoints(wellFormed(a), wellFormed(b))), `${JSON.stringify(a)} vs ${JSON.stringify(b)}`).toBe(sign(bytes(a, b)));
+    }
   });
 });
 

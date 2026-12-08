@@ -1,0 +1,15 @@
+// Test-only Worker for the audit fan-out's exhausted-budget test (budget.workerd.test.ts). Never deployed.
+{
+  "name": "ember-audit-budget-it",
+  "main": "budget-worker.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "SHARD", "class_name": "Shard" },
+      { "name": "SYSTEM", "class_name": "System" }
+    ]
+  },
+  "r2_buckets": [{ "binding": "EMBER_FILES", "bucket_name": "ember-audit-budget-it" }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System"] }]
+}
