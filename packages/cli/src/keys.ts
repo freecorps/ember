@@ -354,7 +354,10 @@ async function rotateEmergency(o: RotateOptions, log: (l: string) => void, sleep
     try {
       await putSecret(o.client, o.worker, "EMBER_AUTH_JWKS", fit.text);
     } catch (e) {
-      throw new Error(`keys rotate --emergency: the rotation committed, but EMBER_AUTH_JWKS could not be rewritten (${(e as Error).message}): run \`ember keys rotate --jwt --emergency --yes\` again or redeploy, or new isolates keep trusting the deleted keys`);
+      // Never "run it again": that is a second emergency rotation (the key just minted deleted, the grant key replaced again).
+      throw new Error(
+        `keys rotate --emergency: the rotation committed, but EMBER_AUTH_JWKS could not be rewritten (${(e as Error).message}): redeploy (\`ember deploy\` writes it from the Auth DO's keys) so new isolates stop trusting the deleted keys; do not run the emergency rotation again`,
+      );
     }
     jwksSecret = true;
     log(`  jwt: EMBER_AUTH_JWKS rewritten from the Auth DO (${fit.kept} key${fit.kept === 1 ? "" : "s"})`);

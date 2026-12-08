@@ -573,13 +573,14 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
   type Answer = Record<string, unknown>;
   const NEW = { kid: "new", kty: "OKP", crv: "Ed25519", x: "x".repeat(43) };
   /** A runtime with the feature (unless `features` says otherwise) whose /jwks keeps listing the deleted keys `stale` reads. */
-  function runtime(o: { features?: string[]; answer?: Answer | ((n: number) => Response); stale?: number; secret?: boolean } = {}) {
+  function runtime(o: { features?: string[]; answer?: Answer | ((n: number) => Response); stale?: number; secret?: boolean; putFails?: boolean } = {}) {
     const calls: string[] = [];
     const puts: Record<string, string> = {};
     let jwksReads = 0;
     const client = {
       call: async (method: string, _path: string, body?: any) => {
         calls.push(`${method} secret${body?.name ? ` ${body.name}` : ""}`);
+        if (method === "PUT" && o.putFails) throw new Error("Cloudflare API 500");
         if (method === "PUT") puts[body.name] = body.text;
         return method === "GET" ? (o.secret === false ? [] : [{ name: "EMBER_AUTH_JWKS", type: "secret_text" }]) : null;
       },
@@ -642,6 +643,13 @@ describe("ember keys rotate --jwt --emergency (#217 b4, a fake runtime)", () => 
     const stale = runtime({ stale: Infinity });
     await expect(stale.run()).rejects.toThrow(/still lists old1/);
     expect(stale.sleeps).toHaveLength(59);
+    // EMBER_AUTH_JWKS not rewritten: the way out is a redeploy, never a second emergency rotation.
+    const failedPut = runtime({ putFails: true });
+    const e = (await failedPut.run().catch((x: unknown) => x)) as Error;
+    expect(e.message).toMatch(/could not be rewritten \(Cloudflare API 500\): redeploy \(`ember deploy`/);
+    expect(e.message).toMatch(/do not run the emergency rotation again/);
+    expect(e.message).not.toMatch(/--emergency --yes/);
+    expect(failedPut.calls.filter((c) => c.startsWith("POST"))).toHaveLength(1);
     // Without an EMBER_AUTH_JWKS secret there is nothing to rewrite.
     const noSecret = runtime({ secret: false });
     expect((await noSecret.run()).jwt).toMatchObject({ jwksSecret: false });
