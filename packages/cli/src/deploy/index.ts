@@ -803,9 +803,16 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           log(`  deployed ${versions.map((v) => `${v.version_id.slice(0, 8)}@${v.percentage}%`).join(" + ")}`);
           live = true;
           // ... and after it: its version must be the deployed one; once more, then stop and report.
-          if (opts.directory && (await activeVersion(client, worker)) !== versionId) {
-            await client.call(step.method, step.path, body);
-            if ((await activeVersion(client, worker)) !== versionId) throw new Error(`${versionId} is not the deployed version after deploying it twice (another deploy ran meanwhile): the migration stops; check \`ember shards directory status\` and re-run migrate`);
+          // Null (an unreadable list, or a split another deploy made) is sent again too: re-deploying the same version
+          // is harmless, and it undoes a split. Still null after it: its own message, never "another deploy ran".
+          if (opts.directory) {
+            let active = await activeVersion(client, worker);
+            if (active !== versionId) {
+              await client.call(step.method, step.path, body);
+              active = await activeVersion(client, worker);
+            }
+            if (active === null) throw new Error(`cannot tell which single version is deployed after deploying ${versionId} twice (the deployments list is unreadable or split): the migration stops; check \`ember shards directory status\` and re-run migrate`);
+            if (active !== versionId) throw new Error(`${versionId} is not the deployed version after deploying it twice (another deploy ran meanwhile): the migration stops; check \`ember shards directory status\` and re-run migrate`);
           }
           break;
         }
