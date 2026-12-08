@@ -51,6 +51,8 @@ export class FakeAuth implements RefreshStub {
   /** Set: `signingKey()` waits for it (a slow or hung key fetch). */
   keyGate: Promise<void> | null = null;
   handleGate: Promise<void> | null = null;
+  /** Run by `handle` before it answers (a delay, a throw): the DO path's own timing and failures. */
+  handleHook: (() => Promise<void>) | null = null;
   handled: Array<{ refresh?: boolean; prev?: string }> = [];
   subkeys!: GrantSubkeys;
   /** Row hashes by grant kid and key, as the DO keeps recent pages hashed (§3.3). */
@@ -154,6 +156,7 @@ export class FakeAuth implements RefreshStub {
     this.calls.handle++;
     this.handled.push(opts ?? {});
     if (this.handleGate) await this.handleGate;
+    if (this.handleHook) await this.handleHook();
     return new Response(JSON.stringify({ token: "from-the-do" }), { status: 200, headers: { "content-type": "application/json" } });
   }
 

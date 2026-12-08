@@ -106,12 +106,13 @@ class Flight {
   #gen = 0;
   #running: { gen: number; at: number } | null = null;
   settled = 0;
-  run(job: () => Promise<void>): { gen: number; p: Promise<void> | null } {
+  run(job: () => Promise<unknown>): { gen: number; p: Promise<void> | null } {
     const r = this.#running;
     if (r && Date.now() - r.at < STUCK_MS) return { gen: r.gen, p: null };
     const gen = ++this.#gen;
     this.#running = { gen, at: Date.now() };
     const p = job()
+      .then(() => undefined)
       .catch((e: unknown) => console.error(`ember: auth refresh fetch failed: ${e instanceof Error ? e.message : String(e)}`))
       .finally(() => {
         if (this.#running?.gen === gen) this.#running = null;
@@ -139,6 +140,12 @@ function rowsHit(c: Copy, from: number, head: number, hashes: Uint8Array[]): boo
   return false;
 }
 
+/** `eg1.<kid>.<payload>.<mac>` (§2.1): the kid of a header of that shape. */
+const GRANT_SHAPE = /^eg1\.([A-Za-z0-9_-]{1,64})\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+/** Whether some fetch can still cover a grant at `seq` under P: the floor and `spill.from` only rise (B1). */
+const coverable = (P: Snapshot, seq: number) => seq >= P.floor || (!!P.spill && seq >= P.spill.from);
+
 const isDisabled = (e: unknown) => e instanceof Error && e.message.startsWith("RefreshDisabled");
 
 /** The isolate's refresh state and the `/token` path over it (one per `emberAuth`/`emberAuthLazy` per isolate). */
@@ -156,13 +163,20 @@ export class RefreshPath {
   /** The snapshot P (§3.3), its page copies, and the spill filter it pins. */
   P: Snapshot | null = null;
   readonly pages = new Map<number, Copy>();
-  filter: { from: number; to: number; bits: Uint8Array } | null = null;
+  /** Bound to the epoch and grant kid it was fetched under: `#cover` uses it only for a P of the same. */
+  filter: { ep: string; kid: string; from: number; to: number; bits: Uint8Array } | null = null;
   /** `A/2 + j` for the current P (§3.4). */
   #threshold = 0;
   /** The DO refused the mode (`RefreshDisabled`) at this Worker time. */
   #off = -Infinity;
   /** The last key fetch that left no usable key (failed, no page), and the last one a strange kid asked for. */
   #keyFailedAt = -Infinity;
+  /** The key fetch running now, joined by any other (M2). */
+  #keyPending: Promise<boolean> | null = null;
+  /** The last refresh a stale snapshot waited for that left none within A (paced like a key fetch, b5-9). */
+  #feedFailedAt = -Infinity;
+  /** The last refresh an epoch mismatch with a fresh P asked for (at most one per A/2, B1). */
+  #epochRefreshAt = -Infinity;
   #unknownKidAt = -Infinity;
   /** A page under a kid the isolate does not know: the next feed refresh fetches the key (§4.2). */
   #kidChanged = false;
@@ -246,10 +260,11 @@ export class RefreshPath {
     // A grant under a kid the isolate does not know refetches the key too (§4.2), at most once per A/2 (anyone can
     // send one), and so does a key fetch that left no usable key.
     const deadline = Date.now() + COLD_WAIT_MS;
-    const kid = header.split(".")[1];
+    // Only a header of the grant's shape names a kid: anything else is `bad-grant` below, with no key fetch.
+    const kid = GRANT_SHAPE.exec(header)?.[1] ?? null;
     const t0 = this.#now();
-    const strange = !!this.feed && kid !== this.feed.kid && t0 - this.#unknownKidAt >= this.#A / 2;
-    if (strange || ((!this.feed || this.keyNoPage) && t0 - this.#keyFailedAt >= this.#A / 2)) {
+    const strange = !!this.feed && kid !== null && kid !== this.feed.kid && t0 - this.#unknownKidAt >= this.#A / 2;
+    if (strange || ((!this.feed || this.keyNoPage) && this.#keyFetchable())) {
       if (strange) this.#unknownKidAt = t0;
       await this.#ensure(() => !!this.feed && kid === this.feed.kid && !this.keyNoPage, this.#keyFlight, () => this.#fetchKey(env), deadline);
     }
@@ -270,13 +285,29 @@ export class RefreshPath {
     if (g.slide !== 0 && !(g.slide > now + S)) return fb("slide-due");
     if (now - g.conf > s.reconfirmAfterMs) return fb("reconfirm");
     const hashes = [await hashRowKey(feed.kf, `s:${g.sid}`), await hashRowKey(feed.kf, `u:${g.sub}`)];
-    // 7. The snapshot: within A, else wait for the isolate's refresh (D-b20); past A/2 + j, refresh in the background.
-    // The request decides on the snapshot it has; one a background refresh adopts meanwhile serves the next (§3.4).
-    // No await between reading P and its coverage: the page copies are P's (a newer snapshot drops rows below its floor).
+    // 7. The snapshot. None, or older than A: wait for the isolate's refresh (D-b20), unless the last such wait left
+    // none within A less than A/2 ago (a failing DO is not asked once per request). Within A but of another epoch
+    // than the grant: a grant the DO issued before P (`g.at` and `P.at` are both DO times) is from an older feed, and
+    // no refresh can serve it: `feed-epoch` at once, so after a gap the old-epoch herd costs the DO one call each, as
+    // today (§3.6). A grant issued after P may come from a feed re-created since: one refresh per A/2 per isolate is
+    // waited for, any other request decides at once (B1). Past A/2 + j, refresh in the background. The request decides on the snapshot it has; one a
+    // background refresh adopts meanwhile serves the next (§3.4). No await between reading P and its coverage: the
+    // page copies are P's (a newer snapshot drops rows below its floor, b5-17).
     let P = this.P;
-    if (!P || now - P.at > this.#A || g.ep !== P.ep) {
-      await this.#ensure(() => !!this.P && this.#now() - this.P.at <= this.#A && g.ep === this.P.ep, this.#feedFlight, () => this.#refreshFeed(env), deadline);
+    if (!P || now - P.at > this.#A) {
+      if (now - this.#feedFailedAt >= this.#A / 2) {
+        await this.#ensure(() => !!this.P && this.#now() - this.P.at <= this.#A, this.#feedFlight, () => this.#refreshFeed(env), deadline);
+        if (!this.P || this.#now() - this.P.at > this.#A) this.#feedFailedAt = this.#now();
+      }
       P = this.P;
+    } else if (g.ep !== P.ep) {
+      if (g.at >= P.at && now - this.#epochRefreshAt >= this.#A / 2) {
+        this.#epochRefreshAt = now;
+        // The key answer: a snapshot of the DO's epoch by itself, and the key re-bound to it (a key is bound to the
+        // epoch whose `k:`/`kx:` rows it is checked against, §4.2): one DO call where pages, then the key, made two.
+        await this.#ensure(() => !!this.P && this.P.ep === g.ep, this.#keyFlight, () => this.#fetchKey(env), deadline);
+        P = this.P;
+      }
     } else if (now - P.at > this.#threshold) {
       // In the background with `ctx.waitUntil`, inline otherwise (§3.4).
       if (ctx) this.#background(this.#feedFlight, () => this.#refreshFeed(env), ctx);
@@ -289,8 +320,11 @@ export class RefreshPath {
     let cov: Coverage = "clean";
     if (P && P.ep === g.ep && P.kid === opened.kid && g.seq <= P.head) {
       cov = this.#cover(P, g.seq, hashes);
-      if (cov === "missing") {
-        // A page or the matching filter is missing: fetch it, within the wait (§3.3, §3.6).
+      // A page or the matching filter is missing: fetch it, within the wait (§3.3, §3.6), when a fetch can still bring
+      // it. A grant below the spill range (or below the floor with no spill) never becomes coverable (the floor and
+      // `spill.from` only rise): `feed-floor` at once, with no feed read (B1). A fill that finds the DO has folded
+      // what P lacks adopts the DO's newer snapshot, under which such a grant is not coverable either.
+      if (cov === "missing" && coverable(P, g.seq)) {
         await this.#ensure(() => !!this.P && this.#cover(this.P, g.seq, hashes) !== "missing", this.#feedFlight, () => this.#fill(env, g.seq), deadline);
         P = this.P;
         cov = P && g.seq <= P.head ? this.#cover(P, g.seq, hashes) : "clean";
@@ -310,16 +344,24 @@ export class RefreshPath {
     // 9. iat (R5).
     const iat = Math.floor((E.at - S) / 1000);
     if (iat < g.iat) return fb("iat-behind");
-    // 10. Key.
-    // The key against the newest snapshot (a background refresh may have adopted one since): it sees every `k:` row P does.
+    // 10. Key. Against the newest snapshot (a background refresh may have adopted one since): it sees every `k:` row
+    // P does. Every key fetch is paced: none for A/2 after one that left no usable key (b5-9, M2); the K or grace
+    // refetch runs in the background with `ctx.waitUntil`, inline otherwise (§3.4).
     let k = this.#keyCheck(this.P ?? P, now);
-    if (k.refetch) this.#background(this.#keyFlight, () => this.#fetchKey(env), ctx);
+    if (k.refetch && this.#keyFetchable()) {
+      if (ctx) this.#background(this.#keyFlight, () => this.#fetchKey(env), ctx);
+      else await this.#ensure(() => false, this.#keyFlight, () => this.#fetchKey(env), Date.now() + TIER_WAIT_MS);
+    }
     if (!k.key) {
-      await this.#ensure(() => !!this.P && this.#keyCheck(this.P, this.#now()).key !== null, this.#keyFlight, () => this.#fetchKey(env), deadline);
+      if (this.#keyFetchable()) await this.#ensure(() => !!this.P && this.#keyCheck(this.P, this.#now()).key !== null, this.#keyFlight, () => this.#fetchKey(env), deadline);
       // The refetch adopted a newer snapshot: the effective point stays P's (E is a safe point of P, §5).
       k = this.P ? this.#keyCheck(this.P, this.#now()) : { key: null, refetch: false };
       if (!k.key || this.feed !== feed) return fb("no-key");
     }
+    // The checks above may have waited (the claims version, the key): the mint is at a Worker time when P and E are
+    // still within A (§3.5), never decided on an age read before the wait (M1).
+    now = this.#now();
+    if (now - P.at > this.#A || now - E.at > this.#A) return fb("feed-stale");
     const key = k.key;
     const jwt = await mintJwt(key, { p: g.p, sub: g.sub, iat, ttl: s.jwtTtlS, issuer });
     const next: GrantPayload = { ...g, seq: E.head, at: E.at, iat };
@@ -331,7 +373,7 @@ export class RefreshPath {
    * Waits until `done()`, at most 250 ms per run and until `deadline`, starting or joining `job` on `flight` (joined:
    * by its published generation). Once a run of its own settles, it stops: one fetch per request at most.
    */
-  async #ensure(done: () => boolean, flight: Flight, job: () => Promise<void>, deadline: number): Promise<void> {
+  async #ensure(done: () => boolean, flight: Flight, job: () => Promise<unknown>, deadline: number): Promise<void> {
     for (let i = 0; i < 2 && !done(); i++) {
       const left = Math.min(TIER_WAIT_MS, deadline - Date.now());
       if (left <= 0) return;
@@ -342,7 +384,7 @@ export class RefreshPath {
   }
 
   /** Starts `job` unless one runs; `ctx.waitUntil` keeps it alive past the request (§3.4). */
-  #background(flight: Flight, job: () => Promise<void>, ctx: WaitUntil | undefined): void {
+  #background(flight: Flight, job: () => Promise<unknown>, ctx: WaitUntil | undefined): void {
     const t = flight.run(job);
     if (t.p) ctx?.waitUntil(t.p);
   }
@@ -363,19 +405,37 @@ export class RefreshPath {
     }
   }
 
-  /** `signingKey()` (§4.1): the key, the grant subkeys, and its open page, a snapshot by itself. */
-  async #fetchKey(env: Record<string, unknown>): Promise<void> {
-    try {
-      await this.#loadKey(env);
-    } finally {
-      // A fetch that left no usable key is not started again for A/2 (a request may still join a running one).
-      if (!this.key || this.keyNoPage) this.#keyFailedAt = this.#now();
-    }
+  /** No key fetch left the isolate without a usable key less than A/2 ago (b5-9, M2). */
+  #keyFetchable(): boolean {
+    return this.#now() - this.#keyFailedAt >= this.#A / 2;
   }
 
-  async #loadKey(env: Record<string, unknown>): Promise<void> {
+  /**
+   * `signingKey()` (§4.1): the key, the grant subkeys, and its open page, a snapshot by itself. Whether it left a
+   * usable key; one that did not (it failed, the DO refused, no page) starts no key fetch for A/2 (b5-9). Every key
+   * fetch goes through here, whichever flight runs it (the feed refresh's K refetch, the key check's, a cold or
+   * strange-kid wait): one at a time per isolate, a caller during one joins it, and none starts while paced (M2).
+   */
+  #fetchKey(env: Record<string, unknown>): Promise<boolean> {
+    if (this.#keyPending) return this.#keyPending;
+    if (!this.#keyFetchable()) return Promise.resolve(false);
+    const p = (async () => {
+      let ok = false;
+      try {
+        ok = await this.#loadKey(env);
+      } finally {
+        if (!ok) this.#keyFailedAt = this.#now();
+        this.#keyPending = null;
+      }
+      return ok;
+    })();
+    this.#keyPending = p;
+    return p;
+  }
+
+  async #loadKey(env: Record<string, unknown>): Promise<boolean> {
     const a = await this.#call(() => this.#o.stub(env).signingKey());
-    if (!a) return;
+    if (!a) return false;
     const imp = await this.#imports.get(a);
     this.#kidChanged = false;
     if (!this.feed || this.feed.kid !== imp.grant.kid) {
@@ -391,20 +451,33 @@ export class RefreshPath {
     if (!a.page || !page) {
       this.key = null;
       this.keyNoPage = true;
-      return;
+      return false;
     }
     this.keyNoPage = false;
     const [hk, hkx] = await Promise.all([hashRowKey(kf, `k:${a.kid}`), hashRowKey(kf, `kx:${a.kid}`)]);
     this.key = { imp, ep: a.page.ep, seq: a.page.head, at: a.page.at, p0: a.page.at, fetchedAt: this.#now(), hk, hkx };
     this.#adopt(a.page, page);
+    return true;
   }
 
-  /** The isolate's feed refresh (§3.4): the key when it is due (K) or missing, else the pages from P's head on. */
+  /**
+   * The isolate's feed refresh (§3.4): the key when it is missing, due (K) or under a new grant kid, else the pages
+   * from P's head on. Key fetches are paced (b5-9): a key that fails to refresh leaves the pages to refresh on the
+   * key the isolate holds, whose validity rests on the feed, not on K (§4.2, M2).
+   */
   async #refreshFeed(env: Record<string, unknown>): Promise<void> {
-    const keyless = !this.feed || !this.key || this.keyNoPage || !this.P;
-    if (keyless && this.#now() - this.#keyFailedAt < this.#A / 2) return;
-    if (keyless || this.#kidChanged || this.#now() - this.key!.fetchedAt > KEY_REFETCH_MS) return this.#fetchKey(env);
-    await this.#fetchPages(env, pageOf(this.P!.head), Infinity);
+    if (!this.feed || !this.key || this.keyNoPage || !this.P) {
+      await this.#fetchKey(env);
+      return;
+    }
+    if (this.#keyFetchable() && (this.#kidChanged || this.#now() - this.key.fetchedAt > KEY_REFETCH_MS)) {
+      const ok = await this.#fetchKey(env).catch((e: unknown) => {
+        console.error(`ember: auth refresh fetch failed: ${e instanceof Error ? e.message : String(e)}`);
+        return false;
+      });
+      if (ok || !this.P) return;
+    }
+    await this.#fetchPages(env, pageOf(this.P.head), Infinity);
     // Pages under a grant kid the isolate does not know (an emergency rotation): the key, in the same refresh.
     if (this.#kidChanged) await this.#fetchKey(env);
   }
@@ -435,7 +508,8 @@ export class RefreshPath {
     await this.#fillFor(env, P, seq);
     if (this.P === P && seq <= P.head && this.#cover(P, seq, []) === "missing") {
       await this.#fetchPages(env, pageOf(P.head), Infinity);
-      if (this.P && this.P !== P) await this.#fillFor(env, this.P, seq);
+      const Q = this.P;
+      if (Q && Q !== P && coverable(Q, seq)) await this.#fillFor(env, Q, seq);
     }
   }
 
@@ -449,15 +523,17 @@ export class RefreshPath {
       }
     }
     const want = P.spill;
-    if (seq < P.floor && want && (this.filter?.from !== want.from || this.filter?.to !== want.to)) {
+    const f0 = this.filter;
+    if (seq < P.floor && want && !(f0 && f0.ep === P.ep && f0.kid === P.kid && f0.from === want.from && f0.to === want.to)) {
       const f = await this.#call(() => this.#o.stub(env).invalidations({ spill: want.to }));
       this.stats.feedReads.do++;
-      if (f && !Array.isArray(f) && this.feed && f.kid === this.feed.kid && f.ep === P.ep) {
+      // Kept only for the epoch and kid it was built under, and only while the isolate is still on that epoch (m1).
+      if (f && !Array.isArray(f) && this.feed && f.kid === this.feed.kid && f.ep === P.ep && this.P?.ep === f.ep && this.P.kid === f.kid) {
         const { mac, ...rest } = f;
         const bits = fromB64url(f.bits);
         const sig = fromB64url(mac);
         if (bits && sig && bits.length === FILTER_BYTES && (await crypto.subtle.verify("HMAC", this.feed.kf, sig, spillMacInput(rest)))) {
-          this.filter = { from: f.from, to: f.to, bits };
+          if (this.P?.ep === f.ep && this.P.kid === f.kid) this.filter = { ep: f.ep, kid: f.kid, from: f.from, to: f.to, bits };
         }
       }
     }
@@ -512,7 +588,7 @@ export class RefreshPath {
     }
     if (from < P.floor) {
       const f = this.filter;
-      if (!P.spill || from < P.spill.from || !f || f.from !== P.spill.from || f.to !== P.spill.to) return "missing";
+      if (!P.spill || from < P.spill.from || !f || f.ep !== P.ep || f.kid !== P.kid || f.from !== P.spill.from || f.to !== P.spill.to) return "missing";
       if (!hit && hashes.some((h) => filterHas(f.bits, filterIndex(h)))) hit = "spill";
     }
     return hit ?? "clean";
@@ -547,6 +623,11 @@ export class RefreshPath {
     return { key: now - k.p0 <= this.#A ? k.imp : null, refetch: true };
   }
 
+  /** Admission's state (for tests): slots in use and requests held. */
+  admission(): { inFlight: number; held: number } {
+    return { inFlight: this.#slots, held: this.#q1.length + this.#q2.length };
+  }
+
   /**
    * Admission (§2.3): 4 slots per isolate; class 1 (a grant that passed checks 3–4, once per session per 10 s) before
    * class 2; a request with no slot waits up to 10 s + U[0, 5) s, then goes to the DO anyway.
@@ -557,12 +638,18 @@ export class RefreshPath {
       if (t - at < CLASS1_WINDOW_MS) break;
       this.#recent.delete(k);
     }
+    // The session's class-1 turn is taken on entry, slot or not: §2.3 bounds what a session puts into the queue (k
+    // sessions, at most k class-1 requests per 10 s), and a request that waits out its hold still reaches the DO.
     const first = sid !== undefined && !this.#recent.has(sid);
     if (first) this.#recent.set(sid, t);
     const q = first ? this.#q1 : this.#q2;
+    // A slot is taken in the same synchronous step that finds it free (and this request at the head), and given back
+    // once, in the `finally` below: none is taken after the request left the queue.
     let slot = false;
-    if (this.#slots < SLOTS && !this.#q1.length && !this.#q2.length) slot = true;
-    else {
+    if (this.#slots < SLOTS && !this.#q1.length && !this.#q2.length) {
+      this.#slots++;
+      slot = true;
+    } else {
       this.stats.admissionHeld++;
       const me = {};
       q.push(me);
@@ -570,13 +657,14 @@ export class RefreshPath {
       const holdEnd = t + hold.ms + this.#random() * hold.jitterMs;
       await until(() => {
         const head = this.#q1.length ? this.#q1[0] : this.#q2[0];
-        slot = this.#slots < SLOTS && head === me;
-        return slot;
+        if (head !== me || this.#slots >= SLOTS) return false;
+        this.#slots++;
+        slot = true;
+        return true;
       }, holdEnd - Date.now());
       q.splice(q.indexOf(me), 1);
     }
     if (!slot) return run();
-    this.#slots++;
     try {
       return await run();
     } finally {

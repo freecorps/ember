@@ -451,6 +451,59 @@ describe("admission (D-b11, D-b13)", () => {
   });
 });
 
+describe("admission's bookkeeping under load", () => {
+  /** Resolves once `cond()` holds (the test's own timeout bounds it). */
+  const waitFor = async (cond: () => boolean) => {
+    while (!cond()) await new Promise((r) => setTimeout(r, 2));
+  };
+
+  it("many concurrent fallbacks, DO calls that take time or throw, holds that run out: every slot given back once, nothing held", async () => {
+    // A seeded stream for the request mix and the holds (0 to 40 ms, real timers: the queue polls them).
+    let x = 7;
+    const rnd = () => (x = (x * 1_103_515_245 + 12_345) % 2 ** 31) / 2 ** 31;
+    const path = makePath(fake, clock, { hold: { ms: 0, jitterMs: 40 }, random: rnd });
+    // The DO path: every 7th call throws, each takes 0 to 12 ms (by its number: the same calls every run).
+    let calls = 0;
+    fake.handleHook = async () => {
+      const k = ++calls;
+      await new Promise((r) => setTimeout(r, k % 13));
+      if (k % 7 === 0) throw new Error("the DO's overload");
+    };
+    // The first 4 calls hold their slots until the holds behind them have run out: those go to the DO without one.
+    const blocked = gate<void>();
+    fake.handleGate = blocked.p;
+    const grants = await Promise.all(Array.from({ length: 12 }, (_, i) => fake.grant(TOKEN, { sid: `s${i}`, exp: clock.t })));
+    const N = 240;
+    const all: Array<Promise<Response>> = [];
+    for (let i = 0; i < N; i++) {
+      // Class 1 (a session's first expired grant; its repeats class 2), junk and grant-less requests.
+      const k = i % 4;
+      const req = k < 2 ? tokenRequest({ grant: grants[i % grants.length]! }) : k === 2 ? tokenRequest({ grant: "junk" }) : tokenRequest();
+      const sent = path.send(req, {}, undefined, undefined);
+      // Handled from the start (a rejection before `allSettled` below is not an unhandled one); checked there.
+      sent.catch(() => undefined);
+      all.push(sent);
+      if (i % 3 === 0) await new Promise((r) => setTimeout(r, i % 5));
+      // Never more slots in use than there are.
+      expect(path.admission().inFlight).toBeLessThanOrEqual(4);
+      if (i === 40) {
+        await waitFor(() => fake.calls.handle > 8);
+        expect(path.admission().inFlight).toBe(4);
+        fake.handleGate = null;
+        blocked.resolve();
+      }
+    }
+    const settled = await Promise.allSettled(all);
+    // Every request got the DO's answer or its error, once: none waits forever.
+    expect(fake.calls.handle).toBe(N);
+    expect(settled.filter((r) => r.status === "fulfilled")).toHaveLength(N - Math.floor(N / 7));
+    expect(settled.filter((r) => r.status === "rejected").map((r) => (r as PromiseRejectedResult).reason.message)).toEqual(Array(Math.floor(N / 7)).fill("the DO's overload"));
+    expect(path.stats.admissionHeld).toBeGreaterThan(0);
+    // Back to where it started.
+    expect(path.admission()).toEqual({ inFlight: 0, held: 0 });
+  });
+});
+
 describe("transport and counters", () => {
   it("DO answers: x-ember-refresh becomes set-auth-grant, a reset empties it, the drift header is counted; all three stripped", async () => {
     const path = makePath(fake, clock);
