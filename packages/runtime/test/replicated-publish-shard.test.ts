@@ -86,7 +86,9 @@ async function settled(): Promise<void> {
   for (let n = 0; n < 600; n++) {
     last = await runInDurableObject(gm(), (i: Shard, s) => {
       const p = (i as unknown as { publisherMemo?: { running: unknown; nextAt(): number | null } | null }).publisherMemo;
-      const log = Number(s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log").one().n);
+      // No log table yet (no replicated write since the object's storage was created): nothing to publish.
+      const hasLog = s.storage.sql.exec("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = '_ember_bcast_log'").one().n === 1;
+      const log = hasLog ? Number(s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_bcast_log").one().n) : 0;
       return { publisher: !!p, running: p?.running != null, nextAt: p?.nextAt() ?? null, log };
     });
     if (last.publisher && !last.running && (last.nextAt === null || last.nextAt > Date.now() + 1_000) && last.log === 0) return;
@@ -185,6 +187,11 @@ describe("global:main publishes under the test flag", () => {
   it("C3: a deploy that changes the replicated set costs global:main the same at boot at 5 and 500 targets", async () => {
     const deploy = async (n: number) => {
       await fresh(v1);
+      // A first request that writes no replicated row boots the publisher; its first turn (the boot check and an empty
+      // snapshot) then runs before the replicated write, so global:main's head is the same (a snapshot and one delta) at
+      // every n. Otherwise the write lands before or after that turn, and the deploy unreferences one or two objects.
+      expect((await write("t:note", { body: "boot" })).ok).toBe(true);
+      await settled();
       await write("t:putRate", { base: "EUR" });
       await settled();
       await targets(0, n);
