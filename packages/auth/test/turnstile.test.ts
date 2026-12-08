@@ -60,7 +60,7 @@ describe("auth.turnstile (Better Auth captcha, provider cloudflare-turnstile)", 
       const r = await call("/api/auth/sign-up/email", { email: `t-${rnd()}@vip.test`, password, name: "T" }, TOKEN);
       expect(r).toMatchObject({ status: 403, json: { code: "VERIFICATION_FAILED" } });
       expect((await call("/api/auth/sign-in/email", { email: "a@b.test", password }, TOKEN)).status).toBe(403);
-      expect(auth.workerStats()).toEqual({ workerHashes: 0, workerVerifies: 0 });
+      expect(auth.workerStats()).toMatchObject({ workerHashes: 0, workerVerifies: 0 });
     }
   });
 

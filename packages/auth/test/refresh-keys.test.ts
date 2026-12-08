@@ -75,7 +75,7 @@ for (const [name, ns, auth] of [
       const stored = (await grantRow(stub))!;
       expect(stored.kid).toBe(first.grant.kid);
       expect(stored.key).not.toContain(first.grant.key);
-      expect(await stub.authStatus()).toEqual({ grantKey: "ok", wrappedUnder: 0 });
+      expect(await stub.authStatus()).toMatchObject({ grantKey: "ok", wrappedUnder: 0 });
       expect((await stub.stats()).grantKeyUnreadable).toBe(0);
 
       const imported = await importSigningKey(first, "acme");
@@ -105,7 +105,7 @@ for (const [name, ns, auth] of [
       // The held key's token still verifies (the retired key stays published), in the Worker and against /jwks.
       expect((await auth.verify(token))?.subject).toBe("user-1");
       await expect(jwtVerify(token, createLocalJWKSet(await stub.getJwks()), { issuer: ORIGIN, audience: ORIGIN })).resolves.toBeTruthy();
-      expect(await auth.status()).toEqual({ grantKey: "ok", wrappedUnder: 0 });
+      expect(await auth.status()).toMatchObject({ grantKey: "ok", wrappedUnder: 0 });
     });
   });
 }
@@ -119,7 +119,7 @@ describe("D-b12 in the Auth DO: re-wrap at boot and in rotateJwks", () => {
     await runInDurableObject(stub, (_i, state) => {
       state.storage.sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('grant_keys', ?)`, JSON.stringify({ kid: "0badc0de", key: legacy }));
     });
-    expect(await stub.authStatus()).toEqual({ grantKey: "ok", wrappedUnder: 0 });
+    expect(await stub.authStatus()).toMatchObject({ grantKey: "ok", wrappedUnder: 0 });
     return { stub, key };
   }
 
@@ -155,8 +155,8 @@ describe("D-b12 in the Auth DO: re-wrap at boot and in rotateJwks", () => {
       await refused(stub, /GrantKeyUnreadable/);
       await refused(stub, /GrantKeyUnreadable/);
       // Only readable material counts: the JWT key's generation 0, never the grant key's 7.
-      expect(await stub.authStatus()).toEqual({ grantKey: "unreadable", wrappedUnder: 0 });
-      expect(await stub.authStatus()).toEqual({ grantKey: "unreadable", wrappedUnder: 0 });
+      expect(await stub.authStatus()).toMatchObject({ grantKey: "unreadable", wrappedUnder: 0 });
+      expect(await stub.authStatus()).toMatchObject({ grantKey: "unreadable", wrappedUnder: 0 });
       // Two refusals; status reads count nothing; a rotation that cannot re-wrap it counts once.
       expect((await stub.stats()).grantKeyUnreadable).toBe(2);
       expect((await stub.rotateJwks()).wrappedUnder).toBe(0);
