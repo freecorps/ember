@@ -461,7 +461,7 @@ describe("the final check when the sign-out's row moved (review round 1)", () =>
     expect(setCookieValue(r.headers.getSetCookie(), "acme.session_data")).toBeNull();
   });
 
-  it("an api-key session whose history was pruned during the request: the rerun answers as Better Auth does (a JWT), no grant", async () => {
+  it("an api-key session whose history was pruned before its capture: not taken as synthetic, the rerun answers as Better Auth does (a JWT), no grant", async () => {
     feedSwitch.variant = "apikey";
     const w = await world();
     const key = ((await w.c.req("/api/auth/api-key/create", { body: { name: "k" } })).json as { key: string }).key;
@@ -534,6 +534,43 @@ describe("the capture binds the outer request's session (review round 1)", () =>
     expect(g.sid).toBe(a.session.id);
     expect(g.th).toBe(await hash16(a.session.token));
     void b;
+  });
+});
+
+describe("a capture conflict blocks the grant, never the final check (re-check N1)", () => {
+  /** An app after-hook on `/token` reads a second session of a's object through the hook pipeline, forwarding `ctx.request`. */
+  async function conflicting() {
+    feedSwitch.variant = "nested";
+    const a = await world();
+    const second = new FeedClient(a.name);
+    expect((await second.req("/api/auth/sign-in/email", { body: { email: a.email, password: a.password } })).status).toBe(200);
+    feedSwitch.nestedCookie = second.cookieHeader();
+    feedSwitch.nestedForward = true;
+    return a;
+  }
+
+  it("two sessions captured from the request: the JWT answer stands, with no grant", async () => {
+    const a = await conflicting();
+    const r = await handle(a, "/api/auth/token");
+    expect(r.status, r.text).toBe(200);
+    expect((r.json as { token?: string }).token).toBeTruthy();
+    expect(r.headers.get(REFRESH_HEADER)).toBeNull();
+  });
+
+  it("the outer session signed out while claims awaits: Better Auth's 401, no JWT, no grant", async () => {
+    const a = await conflicting();
+    const hold = holdClaims();
+    const pending = handle(a, "/api/auth/token");
+    await hold.inside();
+    const other = new FeedClient(a.name);
+    other.jar = new Map(a.c.jar);
+    expect((await other.req("/api/auth/sign-out", { body: {} })).status).toBe(200);
+    hold.release();
+    const r = await pending;
+    expect(r.status, r.text).toBe(401);
+    expect((r.json as { token?: string } | null)?.token).toBeUndefined();
+    expect(r.headers.get("set-auth-jwt")).toBeNull();
+    expect(r.headers.get(REFRESH_HEADER)).toBeNull();
   });
 });
 

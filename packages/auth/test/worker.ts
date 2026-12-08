@@ -100,6 +100,8 @@ export const feedSwitch = {
   claimsImage: false,
   /** b3, variant `nested`: the cookie header an app after-hook on `/token` reads another session with (`auth.api`-style dispatch). */
   nestedCookie: undefined as string | undefined,
+  /** b3, variant `nested`: the after-hook's dispatch forwards `ctx.request` (the outer request) with `nestedCookie`'s credentials. */
+  nestedForward: false,
   /** b3, variant `nested`: awaited by an app before-hook on `/token`, after the safe point and before the session read. */
   beforeHold: undefined as (() => Promise<void>) | undefined,
 };
@@ -197,7 +199,8 @@ const nestedConfig = defineAuth((e) => {
       }),
       after: createAuthMiddleware(async (ctx) => {
         if (ctx.path !== "/token" || !feedSwitch.nestedCookie) return;
-        await dispatchAuthEndpoint(getSession(), { context: ctx.context, headers: new Headers({ cookie: feedSwitch.nestedCookie }), query: { disableCookieCache: true } } as never);
+        const forward = feedSwitch.nestedForward ? { request: ctx.request } : {};
+        await dispatchAuthEndpoint(getSession(), { context: ctx.context, headers: new Headers({ cookie: feedSwitch.nestedCookie }), query: { disableCookieCache: true }, ...forward } as never);
       }),
     },
   };

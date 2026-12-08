@@ -156,7 +156,8 @@ describe("the filter after successive folds", () => {
     expect(Number((await sql<{ n: number }>(stub, `SELECT count(*) AS n FROM "${SPILL_TABLE}" WHERE k = 'u:re-1'`))[0]!.n)).toBe(2);
     await addRows(stub, 3 * PAGE_SIZE);
     const f3 = await expectExact();
-    // The filter a fresh wake builds from scratch (no cache) is the cached one, bit for bit.
+    // A fresh wake (no cache) ORs the same stored `ix` again: it agrees with the cached filter, bit for bit. The
+    // independent check is `expectExact()` above, which hashes every spill key with the test's own HMAC.
     await reboot(stub);
     const again = (await filter(stub, 0))!;
     expect([again.from, again.to, again.bits]).toEqual([f3.from, f3.to, f3.bits]);
