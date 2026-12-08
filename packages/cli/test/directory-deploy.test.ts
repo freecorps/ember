@@ -334,6 +334,33 @@ describe("ember deploy against the registry", () => {
   });
 });
 
+describe("a migration's deploy: the stale-upload re-check (§4.1 rule 2) fails closed (#351)", () => {
+  it("deploys its own upload; refuses before deploying when another version is newer or the list cannot be read", async () => {
+    const VERSIONS = `/workers/scripts/${W}/versions`;
+    for (const answer of ["own", "newer", "unreadable"] as const) {
+      const w = await deployed();
+      const lock = await DirectoryLock.acquire(w.exec, "chat", "prod", "migrate");
+      const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(String(input));
+        if (answer !== "own" && (init?.method ?? "GET") === "GET" && url.pathname.endsWith(VERSIONS) && url.searchParams.get("per_page") === "1") {
+          if (answer === "unreadable") return Response.json({ success: false, errors: [{ code: 10013, message: "unavailable" }], result: null }, { status: 503 });
+          return Response.json({ success: true, errors: [], messages: [], result: { items: [{ id: "v-someone-else" }] } });
+        }
+        return w.fetchImpl(input, init);
+      }) as typeof fetch;
+      const deploys = w.deploys();
+      const run = w.run(w.project, { fetch: fetchImpl, directory: { holder: lock.holder, bundleHash: "f".repeat(64) } });
+      if (answer === "own") {
+        await run;
+        expect(w.deploys()).toBe(deploys + 1);
+        continue;
+      }
+      await expect(run, answer).rejects.toThrow(answer === "newer" ? /another version was uploaded after/ : /cannot read the Worker's latest version/);
+      expect(w.deploys(), answer).toBe(deploys);
+    }
+  });
+});
+
 describe("bucket support on a bucketed environment (§9.5, W10)", () => {
   it("a bundle without bucket support is refused, before any upload", async () => {
     const w = await deployed();

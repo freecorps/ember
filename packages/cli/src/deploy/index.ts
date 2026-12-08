@@ -225,13 +225,13 @@ export function workerForm(metadata: WorkerMetadata, code: string, map?: string,
   return fd;
 }
 
-/** The version an unsplit deployment serves (one GET); null when it cannot tell. */
 /** The Worker's most recently uploaded version (null when unreadable: a migration's re-check then refuses). */
 async function latestVersion(client: CfClient, worker: string): Promise<string | null> {
   const r = await client.request<{ items?: Array<{ id: string }> }>("GET", `/workers/scripts/${worker}/versions?per_page=1`);
   return r.success ? (r.result?.items?.[0]?.id ?? null) : null;
 }
 
+/** The version an unsplit deployment serves (one GET); null when it cannot tell. */
 async function activeVersion(client: CfClient, worker: string): Promise<string | null> {
   const d = await client.request<{ deployments: Array<{ versions: Array<{ version_id: string; percentage: number }> }> }>("GET", `/workers/scripts/${worker}/deployments`);
   const versions = d.success ? (d.result?.deployments?.[0]?.versions ?? []) : [];
@@ -792,7 +792,12 @@ export async function deploy(project: Project, opts: DeployOptions = {}): Promis
           if (!versionId) throw new Error("internal: no version to deploy");
           const versions = step.versions.map((v) => ({ ...v, version_id: v.version_id === NEW_VERSION ? versionId! : v.version_id }));
           // A migration's stale-upload re-check (catalog §4.1 rule 2): another upload since this one aborts the deploy.
-          if (opts.directory && (await latestVersion(client, worker)) !== versionId) throw new Error(`another version was uploaded after ${versionId}: the migration's deploy stops before deploying it; re-run migrate`);
+          // It fails closed: an unreadable list stops it too (migrate resumes on a re-run), each with its own message.
+          if (opts.directory) {
+            const latest = await latestVersion(client, worker);
+            if (latest === null) throw new Error(`cannot read the Worker's latest version to check ${versionId} is still the latest upload: the migration's deploy stops before deploying it; re-run migrate`);
+            if (latest !== versionId) throw new Error(`another version was uploaded after ${versionId}: the migration's deploy stops before deploying it; re-run migrate`);
+          }
           const body = { strategy: "percentage", versions, annotations: { "workers/message": message.slice(0, 100) } };
           await client.call(step.method, step.path, body);
           log(`  deployed ${versions.map((v) => `${v.version_id.slice(0, 8)}@${v.percentage}%`).join(" + ")}`);
