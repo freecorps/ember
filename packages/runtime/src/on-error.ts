@@ -6,6 +6,7 @@
 // same failure would be reported on every invalidation); the query that first fails is.
 
 import { isReportableError, type FunctionErrorHandler, type FunctionErrorKind } from "@freecorps/ember-server";
+import { appEnv } from "./config.ts";
 
 export interface FailedCall {
   fn: string;
@@ -27,7 +28,7 @@ export function reportFunctionError(onError: FunctionErrorHandler | undefined, e
   const report = { fn: call.fn, kind: call.kind, shard: call.shard ?? "", code: call.error.code, message: call.error.message ?? "", ...(stack ? { stack } : {}), at: now };
   const failed = (e: unknown) => console.error(`ember: onError failed for ${call.fn}: ${e instanceof Error ? e.message : String(e)}`);
   try {
-    const out = onError(report, env);
+    const out = onError(report, appEnv(env));
     return out && typeof (out as Promise<void>).then === "function" ? Promise.resolve(out).then(() => undefined, failed) : undefined;
   } catch (e) {
     failed(e);

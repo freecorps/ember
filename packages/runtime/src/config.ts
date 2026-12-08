@@ -255,10 +255,27 @@ export interface EmberEnv {
   EMBER_FILES?: R2Bucket;
   /**
    * The replicated tables' bucket of the pull layout (#220, docs/design/replicated-snapshots.md D-r4). Read only by
-   * `global:main`'s publisher, and only under the test flag until slice 3: a deployed Worker ignores it.
+   * `global:main`'s publisher and the targets' pulls, and only under the test flag until slice 3: a deployed Worker
+   * ignores it. Never in app or component code's `ctx.env` (`appEnv`, D-r18).
    */
   EMBER_REPLICAS?: R2Bucket;
   [k: string]: unknown;
+}
+
+const appEnvs = new WeakMap<object, Record<string, unknown>>();
+
+/**
+ * The env app and component code sees (`ctx.env`, `onError`'s): the runtime's internal bindings left out. One `put` of
+ * `EMBER_REPLICAS`' head would rewrite every target's replicated tables, so no action may hold it (D-r18, m6).
+ */
+export function appEnv(env: Record<string, unknown>): Record<string, unknown> {
+  if (env.EMBER_REPLICAS === undefined) return env;
+  let out = appEnvs.get(env);
+  if (!out) {
+    const { EMBER_REPLICAS: _internal, ...rest } = env;
+    appEnvs.set(env, (out = rest));
+  }
+  return out;
 }
 
 let current: EmberConfig | null = null;
