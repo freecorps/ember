@@ -251,8 +251,8 @@ describe("ember deploy: the .e2ee() guard asks a real shard", () => {
     // The CLI's admin calls refuse redirects (`redirect: "error"`, Node and Bun); workerd's fetch does not implement
     // that value, so this stand-in asks for "manual" and refuses a 3xx itself, as the CLI's runtime would.
     const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const refuse = init?.redirect === "error";
-      const res = await SELF.fetch(input, refuse ? { ...init, redirect: "manual" } : init);
+      const refuse = (init?.redirect ?? (input instanceof Request ? input.redirect : undefined)) === "error";
+      const res = await SELF.fetch(input instanceof Request && refuse ? new Request(input, { redirect: "manual" }) : input, refuse ? { ...init, redirect: "manual" } : init);
       if (refuse && res.status >= 300 && res.status < 400) throw new TypeError(`redirect refused (HTTP ${res.status})`);
       return res;
     }) as typeof globalThis.fetch;

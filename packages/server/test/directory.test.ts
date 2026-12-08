@@ -115,6 +115,20 @@ describe("compareCodePoints (#218 slice 3, catalog §6.1: SQLite BINARY over UTF
       expect(sign(compareCodePoints(a, b)), `${JSON.stringify(a)} vs ${JSON.stringify(b)}`).toBe(sign(bytes(a, b)));
     }
   });
+
+  test("on ill-formed strings, agrees with SQLite once canonicalized: callers compare `wellFormed` keys (catalog §2)", () => {
+    // TextEncoder (like the SQLite binding) turns a lone surrogate into U+FFFD; the catalog stores and compares the
+    // canonical key, so compareCodePoints is only ever asked about well-formed strings.
+    const units = [0x41, 0xe9, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xfffd, 0xffff];
+    let seed = 11;
+    const rand = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x80000000);
+    const str = () => String.fromCharCode(...Array.from({ length: Math.floor(rand() * 5) }, () => units[Math.floor(rand() * units.length)]!));
+    for (let i = 0; i < 20_000; i++) {
+      const a = str();
+      const b = str();
+      expect(sign(compareCodePoints(wellFormed(a), wellFormed(b))), `${JSON.stringify(a)} vs ${JSON.stringify(b)}`).toBe(sign(bytes(a, b)));
+    }
+  });
 });
 
 describe("wellFormed", () => {
