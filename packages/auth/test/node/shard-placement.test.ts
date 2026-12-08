@@ -104,9 +104,15 @@ async function shard(o: { n: number; self: number | null; hooks?: "none" | "plac
   });
   migrate(store.sql, options);
   const auth = betterAuth(options);
+  // Every endpoint, plugins' included, typed loosely (Better Auth's inferred type of this config omits the plugins').
+  const api = auth.api as unknown as Api;
   const rows = (table: string) => store.db.prepare(`SELECT * FROM "${table}"`).all() as Record<string, unknown>[];
-  return { auth, options, store, rows, placement, placeKey: await placeKey };
+  return { auth, api, options, store, rows, placement, placeKey: await placeKey };
 }
+
+/** The endpoints these tests call. */
+type Endpoint = (input?: unknown) => Promise<any>;
+type Api = Record<"signUpEmail" | "signInEmail" | "createOrganization" | "createInvitation" | "createTeam" | "addTeamMember" | "signInAnonymous" | "getToken" | "signInMagicLink", Endpoint>;
 
 const bearer = (token: string) => new Headers({ authorization: `Bearer ${token}`, origin: ORIGIN });
 const userBucket = async (k: CryptoKey, email: string, self: number, n: number) => keepHighBits(await place(k, "email:" + email.toLowerCase()), self, n);
@@ -148,7 +154,7 @@ describe("placement on shard X of N (§2.3)", () => {
   it("a sign-up: the user in its email's bucket on X, its session (id and token) and account in the user's", async () => {
     const s = await shard({ n, self });
     const email = "Alice@Example.com";
-    const r = await s.auth.api.signUpEmail({ body: { email, password: "password-123456", name: "Alice" } });
+    const r = await s.api.signUpEmail({ body: { email, password: "password-123456", name: "Alice" } });
     const v = await userBucket(s.placeKey, email, self, n);
     expect(bucketOfTag(r.user.id)).toBe(v);
     expect(shardOf(r.user.id, n)).toBe(self);
@@ -160,7 +166,7 @@ describe("placement on shard X of N (§2.3)", () => {
     expect(account!.userId).toBe(r.user.id);
     expect(bucketOfTag(account!.id)).toBe(v);
     // A second session (a sign-in) is placed the same way.
-    const again = await s.auth.api.signInEmail({ body: { email, password: "password-123456" } });
+    const again = await s.api.signInEmail({ body: { email, password: "password-123456" } });
     expect(bucketOfTag(again.token)).toBe(v);
     expect(s.rows("session").every((x) => bucketOfTag(x.id) === v && bucketOfTag(x.token) === v)).toBe(true);
   });
@@ -168,30 +174,30 @@ describe("placement on shard X of N (§2.3)", () => {
   it("the session hook runs after the app's own: Ember's id and token win, and the app can still refuse", async () => {
     const s = await shard({ n, self });
     appSessionHook.token = "app-chosen-token";
-    const r = await s.auth.api.signUpEmail({ body: { email: "hook@x.test", password: "password-123456", name: "H" } });
+    const r = await s.api.signUpEmail({ body: { email: "hook@x.test", password: "password-123456", name: "H" } });
     expect(appSessionHook.calls).toBe(1);
     expect(r.token).not.toBe("app-chosen-token");
     expect(bucketOfTag(r.token)).toBe(bucketOfTag(r.user.id));
     appSessionHook.refuse = true;
-    await expect(s.auth.api.signInEmail({ body: { email: "hook@x.test", password: "password-123456" } })).rejects.toThrow();
+    await expect(s.api.signInEmail({ body: { email: "hook@x.test", password: "password-123456" } })).rejects.toThrow();
     expect(s.rows("session")).toHaveLength(1);
   });
 
   it("organization rows: the org by its slug's bucket on X, members, invitations, teams and team members in the org's", async () => {
     const s = await shard({ n, self });
-    const { token, user } = await s.auth.api.signUpEmail({ body: { email: "owner@org.test", password: "password-123456", name: "O" } });
+    const { token, user } = await s.api.signUpEmail({ body: { email: "owner@org.test", password: "password-123456", name: "O" } });
     const headers = bearer(token);
-    const org = (await s.auth.api.createOrganization({ body: { name: "Acme", slug: "acme-co" }, headers }))!;
+    const org = (await s.api.createOrganization({ body: { name: "Acme", slug: "acme-co" }, headers }))!;
     const vo = keepHighBits(await place(s.placeKey, "slug:acme-co"), self, n);
     expect(bucketOfTag(org.id)).toBe(vo);
     const members = s.rows("member");
     expect(members).toHaveLength(1);
     expect(bucketOfTag(members[0]!.id)).toBe(vo);
-    const inv = await s.auth.api.createInvitation({ body: { email: "guest@org.test", role: "member", organizationId: org.id }, headers });
+    const inv = await s.api.createInvitation({ body: { email: "guest@org.test", role: "member", organizationId: org.id }, headers });
     expect(bucketOfTag(inv.id)).toBe(vo);
-    const team = await s.auth.api.createTeam({ body: { name: "Core", organizationId: org.id }, headers });
+    const team = await s.api.createTeam({ body: { name: "Core", organizationId: org.id }, headers });
     expect(bucketOfTag(team.id)).toBe(vo);
-    await s.auth.api.addTeamMember({ body: { teamId: team.id, userId: user.id }, headers });
+    await s.api.addTeamMember({ body: { teamId: team.id, userId: user.id }, headers });
     const tms = s.rows("teamMember");
     expect(tms.length).toBeGreaterThan(0);
     for (const tm of tms) expect(bucketOfTag(tm.id)).toBe(vo);
@@ -212,15 +218,15 @@ describe("placement on shard X of N (§2.3)", () => {
 
   it("an anonymous user on X; jwks (the JWS kid) and magic-link tokens on X", async () => {
     const s = await shard({ n, self });
-    const anon = await s.auth.api.signInAnonymous({ headers: new Headers({ origin: ORIGIN }) });
+    const anon = await s.api.signInAnonymous({ headers: new Headers({ origin: ORIGIN }) });
     expect(shardOf(anon!.user.id, n)).toBe(self);
     expect(bucketOfTag(anon!.token)).toBe(bucketOfTag(anon!.user.id));
-    const { token } = await s.auth.api.signUpEmail({ body: { email: "kid@x.test", password: "password-123456", name: "K" } });
-    const { token: jwt } = await s.auth.api.getToken({ headers: bearer(token) });
+    const { token } = await s.api.signUpEmail({ body: { email: "kid@x.test", password: "password-123456", name: "K" } });
+    const { token: jwt } = await s.api.getToken({ headers: bearer(token) });
     const kid = decodeProtectedHeader(jwt).kid;
     expect(bucketOfTag(kid)).toBe(self);
     expect(s.rows("jwks").map((r) => r.id)).toEqual([kid]);
-    await s.auth.api.signInMagicLink({ body: { email: "kid@x.test" }, headers: new Headers({ origin: ORIGIN }) });
+    await s.api.signInMagicLink({ body: { email: "kid@x.test" }, headers: new Headers({ origin: ORIGIN }) });
     const mt = magicTokens.at(-1)!;
     expect(mt.length).toBe(TAGGED_LENGTH);
     expect(bucketOfTag(mt)).toBe(self);
@@ -249,9 +255,9 @@ describe("N = 1 is today's (§2.2, §15 row 5)", () => {
       t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
       return (t ^ (t >>> 14)) >>> 0;
     };
-    vi.spyOn(globalThis.crypto, "getRandomValues").mockImplementation(<T extends ArrayBufferView | null>(arr: T): T => {
-      const view = arr as unknown as Uint8Array;
-      const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+    const webcrypto = (globalThis as unknown as { crypto: { getRandomValues(a: ArrayBufferView): ArrayBufferView } }).crypto;
+    vi.spyOn(webcrypto, "getRandomValues").mockImplementation((arr: ArrayBufferView) => {
+      const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
       for (let i = 0; i < bytes.length; i++) bytes[i] = next() & 0xff;
       return arr;
     });
@@ -263,7 +269,7 @@ describe("N = 1 is today's (§2.2, §15 row 5)", () => {
   async function run(settings: object) {
     const s = await shard({ n: 1, self: 0, hooks: hooksFor(settings) });
     expect(s.options.advanced?.database?.generateId).toBeUndefined();
-    const r = await s.auth.api.signUpEmail({ body: { email: "same@x.test", password: "password-123456", name: "S" } });
+    const r = await s.api.signUpEmail({ body: { email: "same@x.test", password: "password-123456", name: "S" } });
     const ids = { user: r.user.id, token: r.token, session: s.rows("session")[0]!.id, account: s.rows("account")[0]!.id };
     return ids;
   }
