@@ -77,6 +77,18 @@ describe("auth.fetchToken grants (#217 b4)", () => {
     expect(s.sent).toEqual([undefined, "none", undefined]);
   });
 
+  it("a plain mint overtaken by a fresh one never replaces its JWT, and answers the fresh one", async () => {
+    const s = grantServer({ grants: false });
+    const auth = createAuth({ baseUrl: "https://app.test", storage: signedIn(), fetch: s.fetch });
+    s.hold();
+    const plain = auth.fetchToken();
+    const fresh = await auth.fetchToken({ fresh: true });
+    s.release();
+    expect(await plain).toBe(fresh);
+    expect(await auth.fetchToken()).toBe(fresh);
+    expect(s.sent).toHaveLength(2);
+  });
+
   it("discards a /token answer sent before a reset and mints again", async () => {
     const s = grantServer({ grants: true });
     const auth = createAuth({ baseUrl: "https://app.test", storage: signedIn(), fetch: s.fetch });

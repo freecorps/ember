@@ -36,6 +36,9 @@ export function createAuth(opts: AuthOptions) {
   let grantSeen = false;
   /** Bumped by every reset (an empty `set-auth-grant`). */
   let resets = 0;
+  /** `/token` calls numbered as sent, and the number of the one whose JWT is cached (an older one never replaces it). */
+  let mints = 0;
+  let cached = 0;
 
   const set = (token: string | null) => {
     const changed = token !== session;
@@ -110,6 +113,7 @@ export function createAuth(opts: AuthOptions) {
       try {
         for (let tries = 0; ; tries++) {
           const before = resets;
+          const mine = ++mints;
           const { data } = await call("/token", undefined, o?.fresh ? (grantSeen ? "none" : null) : grant);
           const token = data?.token;
           if (!token) return null;
@@ -120,7 +124,11 @@ export function createAuth(opts: AuthOptions) {
             return token;
           }
           const exp = (JSON.parse(atob(token.split(".")[1]!.replaceAll("-", "+").replaceAll("_", "/"))) as { exp: number }).exp;
-          if (used === session) jwt = { token, expiresAt: exp * 1000 };
+          if (used !== session) return token;
+          // A fresh mint sent later already answered: its JWT stays, and is the answer.
+          if (mine < cached && jwt) return jwt.token;
+          cached = mine;
+          jwt = { token, expiresAt: exp * 1000 };
           return token;
         }
       } catch (e) {
