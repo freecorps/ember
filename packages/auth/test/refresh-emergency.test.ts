@@ -127,6 +127,19 @@ describe("EmberAuth.rotateKeys(env, { emergency: true })", () => {
     expect([...r.deletedKids!].sort()).toEqual([...before].sort());
   });
 
+  it("full and lazy: a rotation id next to `emergency` is refused before anything is sent, never dropped", async () => {
+    const name = `emergency-id-${rnd()}`;
+    const stub = env.AUTH_FEED.get(env.AUTH_FEED.idFromName(name)) as unknown as FeedStub;
+    await stub.rotateJwks();
+    const before = await kidsOf(stub);
+    await expect(feedAuthOf(name).rotateKeys(env as never, { emergency: true, rotationId: "incident-1" })).rejects.toThrow(TypeError);
+    expect(await kidsOf(stub)).toEqual(before);
+    const lazyName = `emergency-id-lazy-${rnd()}`;
+    await expect(refreshLazy.rotateKeys(lazyEnv(lazyName, false), { emergency: true, rotationId: "incident-1" })).rejects.toThrow(/takes no rotation id/);
+    const lazy = env.AUTH_REFRESH_LAZY.get(env.AUTH_REFRESH_LAZY.idFromName(lazyName)) as unknown as FeedStub;
+    expect(await kidsOf(lazy)).toEqual([]);
+  });
+
   /** An env whose `AUTH_REFRESH_LAZY` reaches a fresh object; `drop`: the stub's `rotateJwks` loses its argument. */
   const lazyEnv = (name: string, drop: boolean) => {
     const ns = env.AUTH_REFRESH_LAZY;

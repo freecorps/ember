@@ -32,7 +32,7 @@
  */
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
 import type { AuthEnv } from "./define.ts";
-import { confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
+import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import { isAuthPath, isJwksRequest, jwksFromVerifier, makeVerifier, sameStaticSettings, type AuthStaticSettings } from "./settings.ts";
 import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRule } from "./password-rules.ts";
 import { authStub, uncountedAuthStub } from "./stub.ts";
@@ -278,6 +278,7 @@ export function emberAuthLazy(
       return jwks as unknown as RotatedKeys;
     },
     async rotateKeys(env = getEnv(), o = {}) {
+      checkRotateOptions(o);
       // Without static settings the full verifier is the one in use: let it drop its cached keys itself.
       if (!active) return (await loadOnce()).rotateKeys(env, o);
       // §4.3: the emergency reaches the Auth DO, and its answer must confirm it (never a plain rotation read as one).

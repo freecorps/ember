@@ -67,7 +67,7 @@ import {
   type SecretConfig,
   type SigningKeyMemo,
 } from "./refresh/keys.ts";
-import { confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
+import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import { internalRefreshSettings, rotationDelayForTests } from "./refresh/test-flag.ts";
 import {
   buildPages,
@@ -1592,6 +1592,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * `EMBER_AUTH_JWKS`, so run `ember keys rotate --jwt --emergency` (which does) or redeploy.
      */
     rotateKeys: async (env: AuthEnv = getEnv(), o: { rotationId?: string; emergency?: boolean } = {}): Promise<RotatedKeys> => {
+      checkRotateOptions(o);
       if (o.emergency === true) {
         const r = await stubOf(env).rotateJwks({ emergency: true });
         verifier = null;

@@ -19,6 +19,14 @@ export type RotatedKeys = {
 };
 
 /**
+ * `EmberAuth.rotateKeys`' options, checked before anything is sent: an emergency takes no rotation id (it is never
+ * replayed), so one given with it is refused, never dropped (repeating the call would delete the keys again).
+ */
+export function checkRotateOptions(o: { rotationId?: string; emergency?: boolean }): void {
+  if (o.emergency === true && o.rotationId !== undefined) throw new TypeError("rotateKeys: an emergency rotation takes no rotation id");
+}
+
+/**
  * `EmberAuth.rotateKeys(env, { emergency: true })` (§4.3): the Auth DO's answer must confirm the emergency. One without
  * `emergency: true` (an older Auth DO, an entry point that dropped the argument) ran a plain rotation at most: a failure,
  * never a success that reads as an emergency.
